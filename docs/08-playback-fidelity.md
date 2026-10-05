@@ -252,3 +252,48 @@ event was therefore rejected as implausible and all 90 songs fell back to the 12
 still reporting a period. It compiled, ran, and looked correct. `tools/psfinfo --tempo` now prints the
 whole map and `tests/tempo_map.cpp` asserts the four conversions over a synthetic two-tempo sequence,
 fixture-free.
+---
+
+## 8.10 The file's own playback window
+
+Every one of the 90 songs declares a `length` tag and 80 declare a `fade`. Both were being ignored, so a
+looping song played for ever instead of ending the way the file says. 101 The Prelude makes the point
+exactly: it declares 4:19 against a 2:34 sequence, so it is meant to loop and then fade.
+
+`psf::parseTagSeconds` reads the convention's forms — `ss`, `ss.xxx`, `mm:ss`, `mm:ss.xxx` — and reports
+anything else as ABSENT rather than guessing. `std::stod` would accept `1e3` and ` 12abc`, and a misread
+length plays a song for the wrong time or not at all. Zero stays a value, because zero is a real answer
+("no fade") and treating it as an absence would be a different lie in the other direction.
+
+`PlayerOptions::playbackSeconds` and `fadeSeconds` give the Player a window that REPLACES the sequence's
+own end, a linear fade applied to the finished mix, and silence past it. The counted loop only runs
+inside the window: past it the song is fading, and wrapping back would contradict the file's own length
+tag.
+
+### 8.10.1 A note-off that silenced the rest of a track
+
+The test for the above failed with the level fine for three tenths of a second and then zero, which
+reads like a fade bug and was not one. The sweep it prints located it in one line:
+
+```
+rms per 0.1 s: 987 2629 2743 0 0 0 0 ...
+```
+
+The synthetic notes had their off and the next on at the SAME tick. The cue sort's final key is the cue
+kind's **enum order**, and that enum had `NoteOn` before `NoteOff` — so the new note started and was
+immediately stopped, and the line went silent from there on.
+
+The comment above that sort claimed the opposite:
+
+> "A NoteOff that shares a frame with a NoteOn must not silence the new note, so NoteOff is emitted
+> before NoteOn for equal frames"
+
+**The comment described the intent and the code encoded its negation.** The enum now matches the
+comment, so `NoteOff` precedes `NoteOn` while `Adsr` and `Drum` still precede both. The decoder's
+`delta - 2` normally keeps off and on apart, but at tempo two ticks can round to the same frame, so this
+was reachable in real songs at speed.
+
+After, with the same sequence: `987 2629 2765 1787 3478 987 2629 2765 1787 3478 | 840 1789 1506 489 349 |
+0 0 0 0 0` — every note fires, the fade falls monotonically, and past the window it is silence. The
+repeat of the first ten windows is the point: the pattern is identical twice because all of its notes
+now fire, where before only the first did.
