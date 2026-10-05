@@ -95,6 +95,10 @@ struct AppState {
   // misleading: it claimed the machine had no audio before anything had been attempted.
   std::string audioStatus = "not started (press space)";
   std::string bankName = "preview";
+  // The main window, so functions that do not take it as a parameter can still restart the play timer
+  // after a rebuild. Loading a song and editing one both replace the Player, and both used to leave
+  // playback stopped - which is indistinguishable from the load having failed.
+  HWND window = nullptr;
   std::vector<std::int16_t> scratch;
 #ifdef AKSEQ_HAS_AUDIO
   std::unique_ptr<akseq::audio::AudioOutput> output;
@@ -438,10 +442,10 @@ bool loadSong(int index) {
   g_app.notationZoom = 0;  // fit the new song's pane on first paint
   rebuildArrangement(file.filename().string());
 
-  // Stop the device before replacing the Player: the render callback holds a pointer to it.
-  stopAudio();
-  g_app.playing = false;
-  // Parse the sample bank once and keep it: rebuilding it on every edit would rescan 1.9 MB.
+  // The device is stopped and restarted inside rebuildFromModel, which is the one place a Player is
+  // built, and playback is preserved there too. Clearing `playing` here as well would hide from that
+  // function whether the song had been playing - which is exactly what it needs to know, and exactly
+  // what went wrong the first time this was written.
   if (!g_app.bank) {
     if (auto found = akseq::play::AkaoBank::find(program.value.image)) {
       g_app.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
@@ -832,6 +836,22 @@ int tickAtNotationX(int x) {
 // Rebuild everything that depends on the model. Split from the undo bookkeeping so undoing can
 // reuse it without recording a new history entry (which would make undo itself undoable, forever).
 void rebuildFromModel() {
+  // Keep the audio device alive across a rebuild.
+  //
+  // Replacing the Player means stopping the device first, because its render callback holds a pointer
+  // to the Player. It was stopped and NEVER STARTED AGAIN - so the first song opened had sound and
+  // every song after it was silent. Pressing Space still advanced the playhead, because the
+  // no-device fallback advances the real Player without producing output, so the song looked loaded
+  // and simply made no noise. That is exactly the report "only 101 The Prelude plays".
+  //
+  // Every edit had the same fault, because this is the one place a Player is built.
+  //
+  // Playback is also PRESERVED across the rebuild, from the same position. Stopping the music when
+  // the user edits a note or picks another song is the other half of "it did not load": the app went
+  // quiet, and quiet is what a failed load sounds like.
+  const bool wasRunning = g_app.audioRunning;
+  const bool wasPlaying = g_app.playing;
+  const double resumeTick = g_app.playTick;
   stopAudio();
   g_app.playing = false;
   akseq::play::PlayerOptions playOptions;
@@ -852,6 +872,17 @@ void rebuildFromModel() {
   options.title = g_app.sourcePath.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
   rebuildArrangement(g_app.sourcePath.filename().string());
+  // Put the device back, pointed at the new Player, and put the playhead back where it was if the
+  // song was playing. Without this the app plays exactly one song per launch and is silent for every
+  // other one, which reads as the song failing to load.
+  if (wasPlaying) {
+    g_app.player->seekToTick(static_cast<std::int32_t>(resumeTick));
+    g_app.playing = true;
+    startAudio();
+    if (g_app.window != nullptr) SetTimer(g_app.window, kPlayTimer, kPlayTimerMs, nullptr);
+  } else if (wasRunning) {
+    startAudio();
+  }
   g_app.dirty = true;
 }
 
@@ -2134,6 +2165,7 @@ void togglePlay(HWND hwnd) {
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
     case WM_CREATE: {
+      g_app.window = hwnd;
       g_app.list = CreateWindowExW(
           0, L"LISTBOX", L"",
           WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_CLIPSIBLINGS,
