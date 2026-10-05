@@ -15,6 +15,7 @@
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/song_edit.h"
 
 #include <cstddef>
 #include <string>
@@ -38,6 +39,15 @@ class UndoStack {
   // — the standard behaviour, and the one that stops "undo, edit, redo" from resurrecting a state
   // the user abandoned.
   void commit(const Sequence& state, std::string label);
+
+  // The same, for a LENGTH-CHANGING edit. A note inserted or removed moves every byte after it, so
+  // the record of those moves has to travel with the state: undoing to a sequence while keeping the
+  // current shifts would leave the next export reading preserved bytes from wherever the shift left
+  // that address, which is a silent corruption of exactly the bytes nobody models.
+  void commit(const Sequence& state, std::vector<Shift> shifts, std::string label);
+
+  // The shifts belonging to the state `current()` returns, ready to hand to exportSong.
+  [[nodiscard]] const std::vector<Shift>& shifts() const noexcept { return entries_[index_].shifts; }
 
   [[nodiscard]] bool canUndo() const noexcept { return index_ > 0; }
   [[nodiscard]] bool canRedo() const noexcept { return index_ + 1 < entries_.size(); }
@@ -65,6 +75,7 @@ class UndoStack {
  private:
   struct Entry {
     Sequence state;
+    std::vector<Shift> shifts;
     std::string label;
   };
 

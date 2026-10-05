@@ -2130,6 +2130,179 @@ int setMeter(const fs::path& in, int numerator, int denominator, const fs::path&
   return 0;
 }
 
+// Insert or remove a note and prove the edit did not retime anything.
+//
+// A note byte carries its own duration, so the tick of every later event is the running sum of those
+// durations. The operations in akseq::edit therefore subdivide and merge rather than splice, and this
+// checks the property that makes that worth doing: after the edit, EVERY OTHER EVENT IS STILL AT THE
+// SAME TICK. A note editor that moves the rest of the song when you add a note is not an editor.
+int editNote(const fs::path& in, std::size_t track, std::size_t eventIndex, bool insert, int key,
+             const fs::path& out) {
+  auto chain = loadChain(in);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+  if (track >= decoded.value.tracks.size()) {
+    std::printf("error: no track %zu (the song has %zu)\n", track, decoded.value.tracks.size());
+    return 1;
+  }
+
+  // Snapshot the timeline before the edit. This is the reference the check compares against.
+  struct Snap {
+    std::int32_t tick;
+    int category;
+    int key;
+    std::int32_t duration;
+  };
+  std::vector<std::vector<Snap>> before;
+  before.reserve(decoded.value.tracks.size());
+  for (const auto& tr : decoded.value.tracks) {
+    std::vector<Snap> row;
+    row.reserve(tr.events.size());
+    for (const auto& e : tr.events) {
+      row.push_back(Snap{e.tick, static_cast<int>(e.category), e.key, e.duration});
+    }
+    before.push_back(std::move(row));
+  }
+  const std::uint32_t sizeBefore = decoded.value.size;
+
+  std::vector<akseq::edit::Shift> shifts;
+  const auto result = insert
+                          ? akseq::edit::insertNote(decoded.value, track, eventIndex, key, &shifts)
+                          : akseq::edit::deleteNote(decoded.value, track, eventIndex, &shifts);
+  if (!result.ok()) {
+    std::printf("error: %s: %s\n", codeName(result.error.code), result.error.detail.c_str());
+    return 1;
+  }
+  const auto& edit = result.value;
+  std::printf("%s  : track %zu event %zu, %+d byte at 0x%X\n", insert ? "insert" : "delete",
+              edit.track, edit.eventIndex, edit.delta, edit.offset);
+  std::printf("          predecessor %d -> %d ticks, note itself %d ticks, key %d\n",
+              edit.predecessorTicksBefore, edit.predecessorTicksAfter, edit.insertedTicks, edit.key);
+  std::printf("          sequence %u -> %u bytes\n", sizeBefore,
+              static_cast<unsigned>(decoded.value.size));
+
+  auto report =
+      akseq::edit::exportSong(in, decoded.value, program.value.image, out, shifts);
+  if (!report.ok()) {
+    std::printf("error: export: %s: %s\n", codeName(report.error.code), report.error.detail.c_str());
+    return 1;
+  }
+  std::printf("exported: %s (%zu bytes)\n", out.string().c_str(), report.value.bytesWritten);
+
+  // --- reload and verify --------------------------------------------------------------
+  auto chain2 = loadChain(out);
+  if (!chain2.ok()) {
+    std::printf("FAIL: the exported file will not load: %s\n", chain2.error.detail.c_str());
+    return 1;
+  }
+  auto program2 = flatten(chain2.value);
+  if (!program2.ok()) {
+    std::printf("FAIL: the exported file will not flatten: %s\n", program2.error.detail.c_str());
+    return 1;
+  }
+  auto decoded2 = akao::decode(program2.value.image, program2.value.loadVma);
+  if (!decoded2.ok()) {
+    std::printf("FAIL: the exported file will not decode: %s\n", decoded2.error.detail.c_str());
+    return 1;
+  }
+
+  if (decoded2.value.tracks.size() != before.size()) {
+    std::printf("FAIL: the reloaded song has %zu track(s), not %zu\n", decoded2.value.tracks.size(),
+                before.size());
+    return 1;
+  }
+  const int expectedDelta = insert ? 1 : -1;
+  if (static_cast<int>(edit.delta) != expectedDelta) {
+    std::printf("FAIL: the edit reported delta %d\n", edit.delta);
+    return 1;
+  }
+
+  // Every track but the edited one must be untouched, and the edited one must differ by exactly the
+  // one event - with every surviving event at the tick it had.
+  std::size_t movedTicks = 0;
+  for (std::size_t t = 0; t < before.size(); ++t) {
+    const auto& nowRow = decoded2.value.tracks[t].events;
+    if (t != track) {
+      bool same = nowRow.size() == before[t].size();
+      for (std::size_t i = 0; same && i < nowRow.size(); ++i) {
+        same = nowRow[i].tick == before[t][i].tick && nowRow[i].key == before[t][i].key &&
+               nowRow[i].duration == before[t][i].duration;
+      }
+      if (!same) {
+        std::printf("FAIL: track %zu changed, and it was not the edited one\n", t);
+        return 1;
+      }
+      continue;
+    }
+
+    // The edited track: the same events, plus or minus the one at `eventIndex`, all at their old
+    // ticks. Compared by walking both lists rather than by index, because the inserted event shifts
+    // every later index by one.
+    std::vector<Snap> after;
+    after.reserve(nowRow.size());
+    for (const auto& e : nowRow) {
+      after.push_back(Snap{e.tick, static_cast<int>(e.category), e.key, e.duration});
+    }
+    if (after.size() != before[t].size() + static_cast<std::size_t>(expectedDelta)) {
+      std::printf("FAIL: the edited track has %zu event(s), expected %zu\n", after.size(),
+                  before[t].size() + static_cast<std::size_t>(expectedDelta));
+      return 1;
+    }
+    std::size_t a = 0;
+    std::size_t b = 0;
+    while (a < after.size() || b < before[t].size()) {
+      if (insert && a < after.size() && b < before[t].size() && a == edit.eventIndex) {
+        ++a;  // the inserted event
+        continue;
+      }
+      if (!insert && b < before[t].size() && b == edit.eventIndex) {
+        ++b;  // the removed event
+        continue;
+      }
+      if (a >= after.size() || b >= before[t].size()) {
+        std::printf("FAIL: the edited track's events do not line up\n");
+        return 1;
+      }
+      if (after[a].tick != before[t][b].tick) {
+        ++movedTicks;
+      }
+      ++a;
+      ++b;
+    }
+  }
+
+  if (movedTicks != 0) {
+    std::printf("FAIL: %zu event(s) moved to a different tick; a note edit must not retime the "
+                "song\n",
+                movedTicks);
+    return 1;
+  }
+
+  const int noteDelta = static_cast<int>(decoded2.value.noteCount) -
+                        static_cast<int>(decoded.value.noteCount);
+  std::printf("verify  : notes %zu -> %zu (%+d), every other event still at its original tick\n",
+              decoded.value.noteCount, decoded2.value.noteCount, noteDelta);
+  if (noteDelta != (insert ? 1 : -1)) {
+    std::printf("FAIL: the reloaded song's note count moved by %d, not %d\n", noteDelta,
+                insert ? 1 : -1);
+    return 1;
+  }
+  std::printf("PASS: the note edit reloads, and nothing was retimed\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -2208,6 +2381,32 @@ int main(int argc, char** argv) {
       return 2;
     }
     return histogram(fs::path(argv[2]));
+  }
+  if (arg1 == "--edit-note") {
+    // --edit-note <in> <track> <event> add <key> <out>
+    // --edit-note <in> <track> <event> del <out>
+    // argv[1] is the mode, so the input is argv[2].
+    if (argc < 7) {
+      std::printf("error: --edit-note needs <in> <track> <event> add <key> <out> "
+                  "or <in> <track> <event> del <out>\n");
+      return 2;
+    }
+    const fs::path input(argv[2]);
+    const auto track = static_cast<std::size_t>(std::atoi(argv[3]));
+    const auto event = static_cast<std::size_t>(std::atoi(argv[4]));
+    const std::string verb(argv[5]);
+    if (verb == "add") {
+      if (argc < 8) {
+        std::printf("error: --edit-note add needs a key and an output path\n");
+        return 2;
+      }
+      return editNote(input, track, event, true, std::atoi(argv[6]), fs::path(argv[7]));
+    }
+    if (verb == "del") {
+      return editNote(input, track, event, false, 0, fs::path(argv[6]));
+    }
+    std::printf("error: --edit-note expects 'add' or 'del', not '%s'\n", verb.c_str());
+    return 2;
   }
   if (arg1 == "--set-meter") {
     if (argc < 6) {

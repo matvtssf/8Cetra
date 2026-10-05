@@ -49,6 +49,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace akseq::edit {
 
@@ -131,6 +132,56 @@ struct MeterChange {
 [[nodiscard]] std::span<const std::pair<int, int>> knownMeters() noexcept;
 
 // ---------------------------------------------------------------------------
+// Note insertion and deletion - the length-changing edits
+// ---------------------------------------------------------------------------
+
+// A note in AKAO VERSION_1_0 is ONE byte, and that byte carries its own duration: it is
+// `pitchClass * 11 + durationIndex`, and the duration comes from a fixed 11-entry table. The tick of
+// every later event is the running sum of those durations, so inserting a byte in the middle of a
+// track would move every note after it.
+//
+// Both operations below therefore PRESERVE THE TIMELINE. A note is inserted by SUBDIVIDING its
+// predecessor's time and deleted by MERGING into it, so the total across the edit is unchanged and
+// every other event keeps the tick it had. That is the difference between "insert a note" and "move
+// the rest of the song", and it is the invariant the verification asserts.
+//
+// The split is only possible when BOTH resulting durations are expressible in the table
+// (192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4). When they are not, the operation is REFUSED rather than
+// rounded, because a rounded duration silently retimes the track.
+//
+// Note the field that matters for timing is `deltaTime` (the tick advance the byte encodes), not
+// `duration` (the sounding length, which is `deltaTime - 2` unless the track is slurred or legato).
+struct NoteEdit {
+  std::size_t track = 0;
+  std::size_t eventIndex = 0;  // the event inserted, or the one removed
+  std::uint32_t offset = 0;    // where it was inserted, or where the removed one was
+  int delta = 0;               // +1 byte inserted, -1 removed
+  int predecessorTicksBefore = 0;
+  int predecessorTicksAfter = 0;
+  int insertedTicks = 0;
+  int key = -1;
+};
+
+// A length-changing edit moves every byte after `at`. Recorded so the export can move the source
+// image in step with the sequence, keeping preserved (unmodelled) bytes pointing at the code they
+// came from rather than at whatever slid into their place.
+struct Shift {
+  std::uint32_t at = 0;    // sequence-relative offset
+  std::int32_t delta = 0;  // +1 or -1
+};
+
+// Insert a note of `key` immediately before event `eventIndex`, by halving its predecessor. The
+// predecessor must be a note, tie or rest with enough time to split, and the key must land inside
+// the octave in force at that point.
+[[nodiscard]] Result<NoteEdit> insertNote(Sequence& seq, std::size_t track, std::size_t eventIndex,
+                                          int key, std::vector<Shift>* shifts);
+
+// Remove event `eventIndex` and give its time to its predecessor, so nothing after it moves. Only a
+// note, tie or rest can be removed this way, and only when the merged duration is expressible.
+[[nodiscard]] Result<NoteEdit> deleteNote(Sequence& seq, std::size_t track, std::size_t eventIndex,
+                                          std::vector<Shift>* shifts);
+
+// ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------
 
@@ -150,9 +201,18 @@ struct ExportReport {
 // `flattened` must be the flattened program the edited sequence was decoded from, so the overlay
 // can supply the bytes the model does not determine. The container's tags, reserved bytes and
 // version are preserved; the program is recompressed because it changed, and the CRC recomputed.
+// Write `edited` back out as a PSF, patching the sequence into the song's OWN program (never a shared
+// library) and re-serialising the container.
+//
+// `shifts` reports any length-changing edits made since the decode. A note inserted or removed moves
+// every byte after it, so both the song's program and the flattened source it was decoded from must
+// move by the same amount at the same relative position - otherwise an unmodelled byte preserved from
+// the source would be read from wherever happened to slide into its place. Pass an empty list for a
+// length-preserving edit.
 [[nodiscard]] Result<ExportReport> exportSong(const std::filesystem::path& sourcePath,
                                               const Sequence& edited,
                                               std::span<const std::uint8_t> flattened,
-                                              const std::filesystem::path& outPath);
+                                              const std::filesystem::path& outPath,
+                                              std::span<const Shift> shifts = {});
 
 }  // namespace akseq::edit

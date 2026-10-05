@@ -101,7 +101,10 @@ struct AppState {
   std::vector<std::uint8_t> flattened;
   fs::path sourcePath;
   int selectedTrack = -1;
-  std::size_t selectedEvent = 0;
+  // -1 means "no note selected", which is a real state and has to be representable: deleting a note
+  // leaves nothing selected, and an unsigned sentinel would silently read as event 0 - the first
+  // event of the track - so the next keystroke would edit something the user never pointed at.
+  int selectedEvent = -1;
   bool dirty = false;
   std::string statusMessage;
   RECT exportRect{};  // where the transport's Export button was drawn, so the click matches it
@@ -543,6 +546,76 @@ void applyModelChange(const char* label) {
   g_app.undo.commit(g_app.seq, label);
 }
 
+// A length-changing edit: a note inserted or removed moves every byte after it, so the shifts that
+// describe those moves are committed WITH the state. Keeping them out would let undo restore a
+// sequence while leaving the current shifts in place, and the next export would read preserved bytes
+// from wherever the shift left that address - a silent corruption of exactly the bytes nobody models.
+void applyLengthChangingEdit(const char* label, const std::vector<akseq::edit::Shift>& added) {
+  std::vector<akseq::edit::Shift> all = g_app.undo.shifts();
+  all.insert(all.end(), added.begin(), added.end());
+  rebuildFromModel();
+  g_app.undo.commit(g_app.seq, std::move(all), label);
+}
+
+// Insert or remove a note at the selection.
+//
+// Both go through the subdivide/merge operations in akseq::edit, so neither retimes the track. The
+// key is taken from the selected note rather than asked for, which makes "duplicate this note's
+// pitch next to it" one keystroke; [ and ] already move pitch.
+void editNoteAtSelection(bool insert) {
+  if (!g_app.loaded || g_app.selectedTrack < 0 || g_app.selectedEvent < 0) {
+    showStatus("click a note first");
+    return;
+  }
+  const auto track = static_cast<std::size_t>(g_app.selectedTrack);
+  const auto event = static_cast<std::size_t>(g_app.selectedEvent);
+  if (event >= g_app.seq.tracks[track].events.size()) return;
+
+  if (insert) {
+    const auto& at = g_app.seq.tracks[track].events[event];
+    const int key = at.key >= 0 ? at.key : 0;
+    // Split the SELECTED note, not the one before it. Taking the time from the previous event only
+    // works when that event happens to be a note - and in a real track it is often a volume, pan or
+    // octave change, so "insert a note here" would mostly refuse. Halving the note the user pointed
+    // at is both the operation they meant and one that can almost always be done.
+    if (event + 1 > g_app.seq.tracks[track].events.size()) {
+      showStatus("cannot insert: nothing after the selected note to split");
+      return;
+    }
+    std::vector<akseq::edit::Shift> added;
+    auto result = akseq::edit::insertNote(g_app.seq, track, event + 1, key, &added);
+    if (!result.ok()) {
+      showStatus(std::string("cannot insert: ") + result.error.detail);
+      return;
+    }
+    applyLengthChangingEdit("insert note", added);
+    char buffer[224];
+    std::snprintf(buffer, sizeof(buffer),
+                  "inserted key %d at tick %d: split the selected note's %d ticks into %d + %d",
+                  key, g_app.seq.tracks[track].events[event + 1].tick,
+                  result.value.predecessorTicksBefore, result.value.predecessorTicksAfter,
+                  result.value.insertedTicks);
+    showStatus(buffer);
+    g_app.selectedEvent = static_cast<int>(event) + 1;  // the new note is the selection now
+    return;
+  }
+
+  std::vector<akseq::edit::Shift> added;
+  auto result = akseq::edit::deleteNote(g_app.seq, track, event, &added);
+  if (!result.ok()) {
+    showStatus(std::string("cannot delete: ") + result.error.detail);
+    return;
+  }
+  applyLengthChangingEdit("delete note", added);
+  char buffer[192];
+  std::snprintf(buffer, sizeof(buffer),
+                "removed the note at tick %d: its %d ticks went to the note before it (%d -> %d)",
+                result.value.predecessorTicksBefore, result.value.insertedTicks,
+                result.value.predecessorTicksBefore, result.value.predecessorTicksAfter);
+  showStatus(buffer);
+  g_app.selectedEvent = -1;
+}
+
 void undoEdit() {
   if (!g_app.loaded) return;
   const auto* state = g_app.undo.undo();
@@ -615,9 +688,9 @@ void pickNote(int screenX, int screenY) {
     return;
   }
   g_app.selectedTrack = static_cast<int>(best->track);
-  g_app.selectedEvent = best->eventIndex;
+  g_app.selectedEvent = static_cast<int>(best->eventIndex);
   char buffer[160];
-  std::snprintf(buffer, sizeof(buffer), "selected track %d, note %zu (key %d, tick %u)%s",
+  std::snprintf(buffer, sizeof(buffer), "selected track %d, note %d (key %d, tick %u)%s",
                 g_app.selectedTrack, g_app.selectedEvent, best->key, best->tick,
                 bestDistance == 0 ? "" : " [snapped]");
   showStatus(buffer);
@@ -656,7 +729,7 @@ void transposeSelection(int semitones, bool wholeSong) {
   }
   applyModelChange("note");
   char buffer[192];
-  std::snprintf(buffer, sizeof(buffer), "note %zu: key %d -> %d", g_app.selectedEvent,
+  std::snprintf(buffer, sizeof(buffer), "note %d: key %d -> %d", g_app.selectedEvent,
                 changed.value.keyBefore, changed.value.keyAfter);
   showStatus(buffer);
 }
@@ -671,7 +744,8 @@ void exportEdited() {
   }
   const fs::path out = g_app.sourcePath.parent_path() /
                        (g_app.sourcePath.stem().string() + "_edited.minipsf");
-  auto report = akseq::edit::exportSong(g_app.sourcePath, g_app.seq, g_app.flattened, out);
+  auto report = akseq::edit::exportSong(g_app.sourcePath, g_app.seq, g_app.flattened, out,
+                                        g_app.undo.shifts());
   if (!report.ok()) {
     showStatus(std::string("export failed: ") + report.error.detail);
     return;
@@ -1674,6 +1748,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_KEYDOWN: {
       switch (wParam) {
+        case VK_INSERT:  // insert a note before the selection, taking its time from the note before
+          editNoteAtSelection(true);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        case VK_DELETE:  // remove the selected note, giving its time back to the note before it
+          editNoteAtSelection(false);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
         case VK_F2: {  // switch language: en <-> ja, and persist nothing yet
           const auto next = akseq::loc::locale() == akseq::loc::Locale::English
                                 ? akseq::loc::Locale::Japanese
