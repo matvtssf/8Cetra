@@ -232,18 +232,32 @@ user-visible defect in this project so far.
   no way back except knowing to resize. Now clamped, verified by asking for four sizes in turn:
   900x600, 480x360, 360x280 and 200x150 give 900x600, then 684x393 three times.
 
-### NOT verified
+### Verified working (corrected in round 58)
 
-- **Scrollbar dragging.** `scrollFromPointer` and the three drag targets read correctly, and the
-  bars are drawn unconditionally with their rects cached for the hit-test. But synthesized clicks at
-  the computed coordinates produced no visible change, and the bar could not be located in a
-  screenshot to correct the coordinates - a pixel scan of the expected rows was inconclusive
-  because the throwaway PNG decoder used for it produced nonsense colours.
+- **Scrollbar dragging.** Clicking along the notation pane's horizontal track jumps the scroll and
+  moves the thumb. Measured, not eyeballed: the busiest row of the scrollbar before the click spans
+  x 336..448 and after it x 546..658 - 210 pixels, as designed.
 
-  **So this is untested, not broken.** Recording it because "I read the code and it looks right" is
-  how the fade shipped broken twice, and the next person should start from the coordinates rather
-  than from the assumption that it works. Auto-scroll during playback, which drives the same
-  `scrollX` through a different path, IS verified.
+  This was recorded as NOT VERIFIED in round 57 and that was wrong, in an instructive way. At the
+  default zoom the notation pane is **fit to pane**, so the content fits, there is nothing to
+  scroll, and `drawScrollBar` fills the track and draws no thumb - correctly. Round 57's clicks
+  therefore did nothing *because there was nothing to do*. Two things hid that: the scan that would
+  have shown it had a bug of its own (PNG colour type 6 is RGBA, four bytes per pixel, not three),
+  and the natural fix - zoom in with Ctrl+= - cannot be synthesized, because the handler reads
+  `GetKeyState` for the modifier and that reflects the real keyboard, not posted messages.
+
+  The lesson: when a control does nothing, the first question is whether it *should* have done
+  something. Shrinking the window was enough to make the content wider than the pane and settle it.
+
+### Harness limitations worth knowing
+
+- **`PostMessage` cannot synthesize Ctrl+key.** The app reads `GetKeyState(VK_CONTROL)`, which
+  reflects the real keyboard state, so posted `WM_KEYDOWN` messages for the modifier are invisible.
+  Plain keys work (Space, F2, F3, F1, N, L, Insert work this way). Any test needing a modifier must
+  either use `SendInput` with the app foreground, or avoid the modifier - which is why the scrollbar
+  was settled by shrinking the window rather than by zooming.
+- **`PostMessage` mouse messages DO work**, including for drags: the app takes coordinates from
+  `lParam` rather than `GetCursorPos`, so a synthesized drag is indistinguishable from a real one.
 
 ### A note on method
 
