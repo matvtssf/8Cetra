@@ -138,6 +138,15 @@ struct AppState {
   // Zoom buttons, one pair per pane. The keyboard has had Ctrl+- and Ctrl+= all along and nothing
   // said so; a control nobody can find is not a control.
   RECT arrZoomOut{}, arrZoomIn{}, notaZoomOut{}, notaZoomIn{};
+  // The mixer, beside each channel number: volume 0..127 (as the song's own 0xA3 events are) and pan
+  // 0..127 with 64 at centre (as its 0xAA events are, and 64 is by far the most common value). -1
+  // means the song still decides. These live here rather than on the Player so they survive a rebuild.
+  // NOT zero-initialised: 0 is a real volume and a real pan, so "the song decides" has to be a value
+  // the user cannot dial in by accident. Set to -1 in WM_CREATE and on every load.
+  int trackGain[64];
+  int trackPan[64];
+  RECT trackGainRect[64];   // what was drawn, so the click uses exactly that
+  RECT trackPanRect[64];
   // The help overlay (F1). The controls that matter most are the readouts themselves - the BPM, the
   // meter, the ruler - and nothing in the app said so. A README is not where someone looks while
   // using the program.
@@ -266,6 +275,16 @@ void rebuildFromModel();
 // a mute must not do - the user reaches for it while listening.
 void applyMute() {
   if (g_app.player) g_app.player->setMutedTracks(effectiveMuteMask());
+}
+
+// The same for the mixer: the values live in AppState so they survive a rebuild, and are pushed to
+// whatever Player currently exists.
+void applyMixer() {
+  if (!g_app.player) return;
+  for (int t = 0; t < 64; ++t) {
+    g_app.player->setTrackGain(t, g_app.trackGain[t]);
+    g_app.player->setTrackPan(t, g_app.trackPan[t]);
+  }
 }
 
 std::string decodeSystemCodePage(std::string_view input) {
@@ -457,6 +476,12 @@ bool loadSong(int index) {
 
   g_app.current = index;
   g_app.sourcePath = file;
+  // A new song starts with its own mix: the faders are per track, and carrying one song's settings
+  // onto another would silently alter music the user never touched.
+  for (int t = 0; t < 64; ++t) {
+    g_app.trackGain[t] = -1;
+    g_app.trackPan[t] = -1;
+  }
   g_app.flattened = program.value.image;  // kept for the export's overlay
   g_app.selectedTrack = -1;
   g_app.statusMessage.clear();
@@ -869,7 +894,9 @@ void rebuildFromModel() {
   g_app.bankName = g_app.player->bankName();
   // Mute and solo are per-song state on the Player, not construction options, so they have to be
   // reapplied to a Player that was just rebuilt - otherwise editing a note would unmute everything.
+  // The mixer is the same.
   applyMute();
+  applyMixer();
   g_app.scratch.assign(4096, 0);
   PianoRollOptions options;
   options.title = g_app.sourcePath.filename().string();
@@ -1620,6 +1647,50 @@ void drawApp(HWND hwnd, HDC target) {
       }
       DeleteObject(blipBrush);
 
+      // The mixer, beside the channel number: a volume bar and a pan marker. Both are drawn from the
+      // same rectangles that the click handler tests, so what is on screen is what responds.
+      const int mixLeft = arr.left + 6 + 34;
+      const int mixRight = std::min(static_cast<int>(arr.right) - 8,
+                                    static_cast<int>(arr.left) + 6 +
+                                        static_cast<int>(g_app.songLayout.labelWidth));
+      if (mixRight - mixLeft > 24 && row.track < 64) {
+        const int midY = y + row.height / 2;
+        g_app.trackGainRect[row.track] = RECT{mixLeft, midY - 7, mixRight - 14, midY - 1};
+        g_app.trackPanRect[row.track] = RECT{mixRight - 12, midY - 7, mixRight, midY - 1};
+
+        const int gain = g_app.trackGain[row.track];
+        const int shown = gain >= 0 ? gain : 100;  // 100 of 127 when the song decides
+        HBRUSH track = CreateSolidBrush(RGB(30, 34, 44));
+        FillRect(target, &g_app.trackGainRect[row.track], track);
+        DeleteObject(track);
+        RECT fill = g_app.trackGainRect[row.track];
+        fill.right = fill.left + (fill.right - fill.left) * shown / 127;
+        HBRUSH bar = CreateSolidBrush(gain >= 0 ? RGB(126, 186, 255) : RGB(72, 82, 100));
+        FillRect(target, &fill, bar);
+        DeleteObject(bar);
+
+        // Pan: a line with the centre marked and a dot at the current position. A pan value with no
+        // visible centre cannot be read back.
+        HBRUSH panTrack = CreateSolidBrush(RGB(30, 34, 44));
+        FillRect(target, &g_app.trackPanRect[row.track], panTrack);
+        DeleteObject(panTrack);
+        const int pan = g_app.trackPan[row.track];
+        const int pshown = pan >= 0 ? pan : 64;
+        const int panW = g_app.trackPanRect[row.track].right - g_app.trackPanRect[row.track].left;
+        const int centreX = g_app.trackPanRect[row.track].left + panW / 2;
+        RECT centre{centreX, g_app.trackPanRect[row.track].top, centreX + 1,
+                    g_app.trackPanRect[row.track].bottom};
+        HBRUSH centreBrush = CreateSolidBrush(RGB(96, 106, 128));
+        FillRect(target, &centre, centreBrush);
+        DeleteObject(centreBrush);
+        const int dotX = g_app.trackPanRect[row.track].left + panW * pshown / 127;
+        RECT dot{dotX - 1, g_app.trackPanRect[row.track].top, dotX + 2,
+                 g_app.trackPanRect[row.track].bottom};
+        HBRUSH dotBrush = CreateSolidBrush(pan >= 0 ? RGB(255, 214, 140) : RGB(120, 132, 156));
+        FillRect(target, &dot, dotBrush);
+        DeleteObject(dotBrush);
+      }
+
       SetTextColor(target, g_app.player && g_app.player->isTrackMuted(row.track)
                                ? RGB(104, 110, 126)
                                : (g_app.soloTrack == row.track
@@ -1634,7 +1705,7 @@ void drawApp(HWND hwnd, HDC target) {
         label = "S  " + label;
       }
       const std::wstring label2 = toWide(label);
-      RECT lr{arr.left + 8, y, arrBlockLeft - 12, y + row.height};
+      RECT lr{arr.left + 8, y, arr.left + 6 + 30, y + row.height};
       DrawTextW(target, label2.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     }
 
@@ -2213,6 +2284,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
   switch (message) {
     case WM_CREATE: {
       g_app.window = hwnd;
+      for (int t = 0; t < 64; ++t) {
+        g_app.trackGain[t] = -1;  // the song decides
+        g_app.trackPan[t] = -1;
+      }
       g_app.list = CreateWindowExW(
           0, L"LISTBOX", L"",
           WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_CLIPSIBLINGS,
@@ -2437,6 +2512,37 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         g_app.draggingDivider = true;
         SetCapture(hwnd);
         return 0;
+      }
+      // The mixer bars sit inside the arrangement pane, beside the channel numbers, so they are
+      // tested before the row selection. Clicking along a bar sets the value at that point, which is
+      // enough for a control this size and needs no drag state to get stuck.
+      if (g_app.loaded && hit(g_app.arrangementPane)) {
+        for (std::size_t t = 0; t < g_app.songLayout.rows.size() && t < 64; ++t) {
+          const std::size_t track = g_app.songLayout.rows[t].track;
+          if (track >= 64) continue;
+          const RECT g = g_app.trackGainRect[track];
+          const RECT p = g_app.trackPanRect[track];
+          if (g.right > g.left && hit(g)) {
+            const int span = static_cast<int>(g.right - g.left);
+            g_app.trackGain[track] = std::clamp((x - static_cast<int>(g.left)) * 127 / span, 0, 127);
+            applyMixer();
+            showStatus(akseq::loc::tr("status.mix.gain",
+                                      {{"track", std::to_string(track)},
+                                       {"value", std::to_string(g_app.trackGain[track])}}));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (p.right > p.left && hit(p)) {
+            const int span = static_cast<int>(p.right - p.left);
+            g_app.trackPan[track] = std::clamp((x - static_cast<int>(p.left)) * 127 / span, 0, 127);
+            applyMixer();
+            showStatus(akseq::loc::tr("status.mix.pan",
+                                      {{"track", std::to_string(track)},
+                                       {"value", std::to_string(g_app.trackPan[track])}}));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
       }
       // Upper pane: clicking a region selects that region. Shift adds it to the selection, which is
       // what makes the lower pane draw several channels at once.

@@ -130,6 +130,10 @@ std::uint16_t pitchFor(int key, const PreviewInstrument& instrument,
 }
 
 Player::Player(const Sequence& sequence, const PlayerOptions& options) {
+  // -1 is "no override", so the song's own volume and pan drive everything until the user moves a
+  // control.
+  for (auto& g : gainOverride_) g.store(-1, std::memory_order_relaxed);
+  for (auto& p : panOverride_) p.store(-1, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
@@ -648,6 +652,9 @@ void Player::apply(const Cue& cue) noexcept {
       // octave*12 + relative, so the relative part is key % 12 and the drum key is 24 + that.
       std::int32_t gain = gainOfTrack_[cue.track];
       std::int32_t pan = panOfTrack_[cue.track];
+      // The mixer, where the user has touched it, wins over the song's own volume and pan events.
+      if (const int g = trackGain(static_cast<int>(cue.track)); g >= 0) gain = g;
+      if (const int p = trackPan(static_cast<int>(cue.track)); p >= 0) pan = p;
       bool drumHandled = false;
       const int kitIndex = drumKitOfTrack_[cue.track];
       if (bank_ && !bank_->empty() && kitIndex >= 0 &&

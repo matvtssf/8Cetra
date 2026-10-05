@@ -141,6 +141,32 @@ class Player {
     return track < 64 && (mutedTracks() & (std::uint64_t{1} << track)) != 0;
   }
 
+  // Per-track mixer overrides, -1 meaning "the song decides". Nothing changes until the user moves a
+  // control, so a song's own volume and pan events are left alone by default.
+  //
+  // Atomic and lock-free, for the same reason as the mute mask: the interface thread writes these
+  // while the audio thread reads them at every note-on, and a mixer move must not rebuild the Player,
+  // because rebuilding restarts the song underneath the user's cursor.
+  static constexpr int kMixerTracks = 64;
+  void setTrackGain(int track, int gain) noexcept {
+    if (track >= 0 && track < kMixerTracks) {
+      gainOverride_[track].store(gain, std::memory_order_relaxed);
+    }
+  }
+  void setTrackPan(int track, int pan) noexcept {
+    if (track >= 0 && track < kMixerTracks) {
+      panOverride_[track].store(pan, std::memory_order_relaxed);
+    }
+  }
+  [[nodiscard]] int trackGain(int track) const noexcept {
+    return (track >= 0 && track < kMixerTracks) ? gainOverride_[track].load(std::memory_order_relaxed)
+                                                : -1;
+  }
+  [[nodiscard]] int trackPan(int track) const noexcept {
+    return (track >= 0 && track < kMixerTracks) ? panOverride_[track].load(std::memory_order_relaxed)
+                                                : -1;
+  }
+
   [[nodiscard]] double totalSeconds() const noexcept {
     // The declared window when there is one, because that - not the sequence's own end - is how long
     // the file says the song should play. A transport showing the wrong total is a transport the user
@@ -309,6 +335,8 @@ class Player {
   // depended on the render chunk size - a difference at exactly the second the fade begins.
   std::uint64_t elapsedFrames_ = 0;
   std::atomic<std::uint64_t> mutedTracks_{0};
+  std::atomic<int> gainOverride_[kMixerTracks];
+  std::atomic<int> panOverride_[kMixerTracks];
   // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
   std::int32_t loopStartTick_ = 0;
   std::int32_t loopEndTick_ = 0;

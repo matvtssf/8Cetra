@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 99> kCatalog = {{
+inline constexpr std::array<Entry, 101> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -58,6 +58,8 @@ inline constexpr std::array<Entry, 99> kCatalog = {{
     {"status.looping.on", "looping on", "ループを有効にしました"},
     {"status.meter.changed", "meter {before} -> {after} (ticksPerBeat {beforeTicks} -> {afterTicks})", "拍子 {before} → {after}（ticksPerBeat {beforeTicks} → {afterTicks}）"},
     {"status.meter.refused", "cannot change the meter: {detail}", "拍子を変更できません: {detail}"},
+    {"status.mix.gain", "channel {track} volume {value} of 127", "チャンネル {track} の音量 {value} / 127"},
+    {"status.mix.pan", "channel {track} pan {value} of 127 (64 is centre)", "チャンネル {track} のパン {value} / 127（64 が中央）"},
     {"status.move.refused", "cannot move: {detail}", "移動できません: {detail}"},
     {"status.note.clickfirst", "click a note first", "先に音符をクリックしてください"},
     {"status.paused", "paused", "停止中"},
