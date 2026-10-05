@@ -14,10 +14,12 @@
 #include "akseq/psf/psf_file.h"
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/emu/mips.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -28,6 +30,7 @@
 namespace fs = std::filesystem;
 using namespace akseq::psf;
 namespace akao = akseq::codec::akao;
+namespace emu = akseq::emu;
 
 namespace {
 
@@ -733,6 +736,134 @@ int digest(const fs::path& dir, const fs::path& reference) {
   return (g_fail == 0 && failed == 0) ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// Reference emulator groundwork (milestone M3)
+// ---------------------------------------------------------------------------
+
+// Disassemble the driver from its entry point, and look for the idle self-branch the PSF spec
+// documents. Both are cheap checks that the addresses the container gave us really hold code.
+int mips(const fs::path& path, std::size_t count, std::uint32_t atAddress) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s: %s\n", codeName(program.error.code), program.error.detail.c_str());
+    return 1;
+  }
+
+  // The entry point comes from the deepest library — the driver, not the song overlay.
+  auto driver = parseExe(chain.value.front().exe);
+  if (!driver.ok()) {
+    std::printf("error: driver EXE: %s\n", driver.error.detail.c_str());
+    return 1;
+  }
+  const std::uint32_t entryPc = (atAddress != 0) ? atAddress : driver.value.initialPc;
+
+  std::printf("image       : %zu bytes at 0x%08X .. 0x%08X\n", program.value.image.size(),
+              program.value.loadVma, program.value.endVma);
+  std::printf("driver text : 0x%08X .. 0x%08X (%u bytes)\n", driver.value.textVma,
+              driver.value.textVma + driver.value.textSize, driver.value.textSize);
+  std::printf("initial PC  : 0x%08X\n", driver.value.initialPc);
+  std::printf("disassembling from 0x%08X%s\n", entryPc,
+              atAddress != 0 ? " (explicit address)" : "");
+
+  if (entryPc < program.value.loadVma || entryPc >= program.value.endVma) {
+    std::printf("error: entry PC is outside the flattened image\n");
+    return 1;
+  }
+
+  const auto idleLoops = emu::findIdleLoops(program.value.image, program.value.loadVma);
+  std::printf("idle loops  : %zu self-branch+nop pattern(s)%s\n", idleLoops.size(),
+              idleLoops.empty() ? "" : "  (the pattern the PSF spec documents)");
+  for (std::size_t i = 0; i < idleLoops.size() && i < 4; ++i) {
+    std::printf("              0x%08X\n", idleLoops[i]);
+  }
+
+  std::printf("\ndisassembly:\n");
+  const auto wordAt = [&program](std::uint32_t address) -> std::uint32_t {
+    const std::size_t index = address - program.value.loadVma;
+    const std::uint8_t* p = program.value.image.data() + index;
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+  };
+
+  std::size_t biosCalls = 0;
+  std::size_t syscalls = 0;
+  std::size_t gteOps = 0;
+  std::size_t illegal = 0;
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::uint32_t address = entryPc + static_cast<std::uint32_t>(i * 4);
+    if (address + 4 > program.value.endVma) break;
+    const emu::Instruction insn = emu::decode(address, wordAt(address));
+
+    std::printf("  0x%08X  %08X  %s", insn.address, insn.word, insn.text.c_str());
+    if (insn.isBiosCall) {
+      std::printf("        ; BIOS call");
+      ++biosCalls;
+    } else if (insn.isSyscall) {
+      std::printf("        ; syscall");
+      ++syscalls;
+    } else if (insn.isGte) {
+      std::printf("        ; GTE (out of scope)");
+      ++gteOps;
+    } else if (insn.isIllegal) {
+      std::printf("        ; NOT a MIPS I instruction we expect here");
+      ++illegal;
+    } else if (insn.idle == emu::Idle::SelfBranch) {
+      std::printf("        ; idle self-branch");
+    }
+    std::printf("\n");
+  }
+
+  std::printf("\nsummary over %zu instruction(s): %zu BIOS call(s), %zu syscall(s), %zu GTE, %zu unexpected\n",
+              count, biosCalls, syscalls, gteOps, illegal);
+  return 0;
+}
+
+// Enumerate the BIOS syscalls the driver depends on. This bounds the HLE BIOS surface: we do not
+// need to emulate a PlayStation, only the kernel functions actually reached.
+int bios(const fs::path& path) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s: %s\n", codeName(program.error.code), program.error.detail.c_str());
+    return 1;
+  }
+
+  const auto stubs = emu::findBiosStubs(program.value.image, program.value.loadVma);
+  std::map<std::pair<unsigned, unsigned>, unsigned> distinct;
+  unsigned unknownFunctions = 0;
+  for (const auto& stub : stubs) {
+    if (!stub.functionKnown) ++unknownFunctions;
+    ++distinct[{stub.vector, stub.function}];
+  }
+
+  std::printf("driver image : %zu bytes at 0x%08X\n", program.value.image.size(),
+              program.value.loadVma);
+  std::printf("BIOS stubs   : %zu found, %zu distinct vector/function pair(s)", stubs.size(),
+              distinct.size());
+  if (unknownFunctions != 0) std::printf(", %u with an unreadable function number",
+                                         unknownFunctions);
+  std::printf("\n\n");
+
+  std::printf("  vector  function  thunks\n");
+  std::printf("  ------  --------  ------\n");
+  for (const auto& [key, count] : distinct) {
+    std::printf("  0x%02X    0x%02X      %u\n", key.first, key.second, count);
+  }
+
+  std::printf("\nThese are the kernel calls the HLE BIOS must provide (dossier 2.6).\n");
+  return 0;
+}
+
 void usage() {
   std::printf(
       "psfinfo -- inspect PSF1 files and decode AKAO sequences\n\n"
@@ -742,6 +873,8 @@ void usage() {
       "  psfinfo --decode <dir>        acceptance gate M2 (AKAO decode) over every .minipsf\n"
       "  psfinfo --digest <dir> [ref]  content digest per song; verifies against [ref] if given\n"
       "  psfinfo --golden <dir> <out>  write per-song event-stream dumps (do NOT commit these)\n"
+      "  psfinfo --mips <file> [n] [at] disassemble the driver (M3 groundwork)\n"
+      "  psfinfo --bios <file>         list the BIOS syscalls the driver depends on\n"
       "  psfinfo --help                this text\n\n"
       "Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped)\n");
 }
@@ -796,6 +929,22 @@ int main(int argc, char** argv) {
       return 2;
     }
     return golden(fs::path(argv[2]), fs::path(argv[3]));
+  }
+  if (arg1 == "--mips") {
+    if (argc < 3) {
+      std::printf("error: --mips needs a file\n");
+      return 2;
+    }
+    const std::size_t count = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
+    const std::uint32_t at = (argc > 4) ? static_cast<std::uint32_t>(std::strtoul(argv[4], nullptr, 0)) : 0;
+    return mips(fs::path(argv[2]), count, at);
+  }
+  if (arg1 == "--bios") {
+    if (argc < 3) {
+      std::printf("error: --bios needs a file\n");
+      return 2;
+    }
+    return bios(fs::path(argv[2]));
   }
   return info(fs::path(arg1));
 }

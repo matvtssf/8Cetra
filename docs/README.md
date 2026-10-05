@@ -1,6 +1,6 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved. M1 (PSF container) and M2 (AKAO decode) complete — five gates green. M3 (reference emulator) next.**
+**Status: Phase 0 (design) approved. M1 (PSF container) and M2 (AKAO decode) complete — five gates green. M3 (reference emulator) in progress: decoder and HLE surface done, CPU core next.**
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -87,6 +87,9 @@ recollection that was never checked.
 
 | M2 | Golden regression net designed around D9 | The full event stream is a **transcription of the music** — 90 songs produce **21.8 MB** of note-level text, which must never be committed. What is committed instead is `tests/decode-digest.txt`: one SHA-256 per song over its canonical serialization, ~9 KB, no musical content. **Falsified deliberately** — corrupting one hash makes the gate fail `89 matched, 1 failed` with a non-zero exit, so it is not vacuous. See 04-verification §4.6 |
 | M2 | SHA-256 primitive added and checked against published vectors | `akseq::base::Sha256` verified against all five FIPS 180-4 vectors, including the one-million-character case, plus chunked-versus-one-shot agreement (where buffering bugs actually live). See `tests/unit_checks.cpp` |
+
+| M3 | Driver disassembled from its entry point | The entry is textbook Psy-Q `__start` — BSS zero-fill, `gp` setup, `fp = sp`, then a call. **400 consecutive instructions decoded with zero unexpected**, which a wrong decode could not survive. Exactly **one** idle self-branch site in the 1.9 MB image, at `0x801B81C8` |
+| M3 | HLE kernel surface enumerated from the driver itself | **54 distinct kernel functions** (21 A0, 32 B0, 1 C0), found by scanning for the syscall-stub pattern. Also revealed the `jal` target is the stub table, so the HLE contract is concrete: intercept PC at `0xA0`/`0xB0`/`0xC0`, dispatch on `$t1`, return in `$v0`. Bounds risk R-12. See 02-formats §2.17 |
 
 ## The one-paragraph summary
 

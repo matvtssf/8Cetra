@@ -594,3 +594,81 @@ all 14 tracks with no loop at all.
 exactly the PPQN, giving 4/4. A wrong operand interpretation would not yield a meaningful time
 signature, so this doubles as independent confirmation that the operand layout is right — the
 kind of self-consistency check the format sometimes offers and that §4.11 asks us to look for.
+
+### 2.17 Verified: the driver is a Psy-Q program, and its kernel surface is bounded
+
+M3 groundwork. The PSF program is not a bare music driver — it is a **complete Psy-Q C runtime
+plus linked libraries**, and knowing that changes how we build the reference emulator.
+
+#### The entry point is C runtime startup
+
+Disassembling from the entry PC (`0x800110C0`, page `0x800110C0`):
+
+```
+0x800110C0  lui   $v0, 0x8006        ; BSS start
+0x800110C4  addiu $v0, $v0, 11788
+0x800110C8  lui   $v1, 0x800A        ; BSS end
+0x800110CC  addiu $v1, $v1, -364
+0x800110D0  sw    $zero, 0($v0)      ; zero-fill loop
+0x800110D4  addiu $v0, $v0, 4
+0x800110D8  sltu  $at, $v0, $v1
+0x800110DC  bne   $at, $zero, -4
+0x800110E0  nop
+...
+0x80011140  lui   $gp, 0x8006        ; global pointer setup
+0x80011144  addiu $gp, $gp, 11588
+0x80011148  addu  $fp, $sp, $zero    ; frame pointer = stack pointer
+0x8001114C  jal   0x80042990         ; call into the library stubs
+0x80011150  addi  $a0, $a0, 4        ; delay slot
+```
+
+BSS zeroing, `gp` initialisation, `fp = sp`, then a call. That is textbook `__start`, which means
+the driver expects a working heap, a stack it computed itself, and a functioning kernel.
+
+#### The `jal` target is the BIOS syscall stub table
+
+```
+0x80042990  addiu $t2, $zero, 160    ; $t2 = 0xA0 — the kernel's A0 entry vector
+0x80042994  jr    $t2                ; transfer to the kernel
+0x80042998  addiu $t1, $zero, 57     ; delay slot: function number 0x39
+0x8004299C  nop
+```
+
+The C runtime emits one such thunk per kernel function. This is exactly how the HLE BIOS must
+work: **intercept PC at `0xA0`/`0xB0`/`0xC0` and dispatch on `$t1` (R9)**, returning in `$v0` (R2).
+
+#### What we found in the image
+
+| Check | Result |
+|---|---|
+| Linear disassembly from the entry point | **400 consecutive instructions, zero unexpected** — a wrong decode would derail almost immediately |
+| Idle self-branch (`beq $zero,$zero,-1` + `nop`) — the pattern the spec documents | **Exactly one**, at `0x801B81C8`, in the whole 1.9 MB image |
+
+#### The kernel surface, enumerated
+
+Scanning for the stub pattern yields **54 distinct kernel functions**: 21 on the `A0` vector, 32 on
+`B0`, 1 on `C0`. Function names below are from Nocash's
+[PSXSPX BIOS Function Summary](https://www.problemkaputt.de/psxspx-bios-function-summary.htm). **[V]**
+
+| Vector | Functions the driver links |
+|---|---|
+| **A0** (21) | `13` SaveState · `17` strcmp · `18` strncmp · `1B` strlen · `27` bcopy · `2A` memcpy · `2B` memset · `2E` memchr · `2F` rand · `30` srand · `39` **InitHeap** · `3F` printf · `44` FlushCache · `49` GPU_cw · `70` _bu_init · `72` CdRemove · `9F` SetMemSize · `A1` SystemErrorBootOrDiskFailure · `AB` _card_info · `AC` _card_async_load_directory · `AD` set_card_auto_format |
+| **B0** (32) | `07` DeliverEvent · `08` OpenEvent · `09` CloseEvent · `0A` WaitEvent · `0B` TestEvent · `0C` EnableEvent · `0D` DisableEvent · `12` InitPad · `13` StartPad · `14` StopPad · `15` OutdatedPadInitAndStart · `16` OutdatedPadGetButtons · `17` ReturnFromException · `18` SetDefaultExitFromException · `19` SetCustomExitFromException · `20` UnDeliverEvent · `32` FileOpen · `34` FileRead · `35` FileWrite · `36` FileClose · `38` exit · `3F` std_out_puts · `41` FormatDevice · `42` firstfile · `43` nextfile · `45` FileDelete · `4A` InitCard · `4B` StartCard · `4C` StopCard · `4E` write_card_sector · `50` allow_new_card · `5B` ChangeClearPad |
+| **C0** (1) | `0A` ChangeClearRCnt |
+
+**Read this as an upper bound, not a to-do list.** Pad, memory-card, CD-ROM, file and GPU
+functions are present because the *linker* pulled in whole libraries — their presence does not mean
+the music path calls them. Which ones are actually reached is something only running the code can
+tell us, and that is precisely what M3 is for. **[C]**
+
+Two consequences for M3:
+
+1. **The HLE BIOS surface is bounded and known.** We are not emulating a PlayStation; we are
+   providing a specific, finite set of kernel calls, which is what risk R-12 asked for.
+2. **Some of those functions must be harmless no-ops, not faithful implementations.** The PSF spec
+   forbids the driver from touching the GPU, CD-ROM and SIO (§2.6). If a linked-in stub is reached
+   anyway, the HLE must return a safe value rather than attempt real hardware.
+
+The event functions (`OpenEvent`, `WaitEvent`, …) and `ChangeClearRCnt` are the ones that matter
+most: they are how a PS1 program waits for VBlank and root-counter interrupts, which is the clock
+the sequencer runs on.
