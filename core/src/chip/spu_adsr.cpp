@@ -1,8 +1,9 @@
 // Akao Sequencer — SPU ADSR envelope generator.
 //
 // Model, sources and uncertainties are documented in spu_adsr.h; read that first. In short: the
-// register fields and the rate equations come from nocash's psx-spx SPU page; the update timer is
-// modelled as the free-running counter that hardware-tested emulators use (uncertainty U-1 there).
+// register fields and the rate equations come from nocash's psx-spx SPU page, and the update interval
+// is taken literally from that page's `AdsrCycles` (uncertainty U-1 there is the largest
+// approximation in this file).
 
 #include "akseq/chip/spu_adsr.h"
 

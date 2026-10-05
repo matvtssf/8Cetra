@@ -25,12 +25,16 @@
 //
 // NOT established from a primary source, and therefore modelled rather than claimed:
 //
-//   U-1. Whether the "cycles" of the equation reset after every level update. [S1] reads as an
-//        interval between updates; every hardware-tested emulator instead free-runs a counter that
-//        wraps. The two models agree on the update interval but can differ by one sample in phase.
-//        This implementation free-runs the counter (see tick()), because that is what has been
-//        validated against hardware; if a future oracle (dossier O-2) contradicts it, the counter
-//        is the thing to change, not the step equation.
+//   U-1. How the "cycles" of the equation relate to a hardware counter. This implementation takes
+//        [S1] literally: an update interval of `cycles` samples, counted from scratch for each
+//        update. Hardware-tested emulators instead free-run a 16-bit counter, which agrees on the
+//        interval but can differ in phase by up to one sample, and they realise the exponential
+//        increase differently again (they scale a counter increment rather than the interval, which
+//        is why their rates for a given register value can differ from these by a factor of two).
+//        The literal model is used here because it is the one that has a written source and because
+//        the counter-scaling variant is easy to implement in a way that stalls the ramp entirely.
+//        This is the single largest approximation in the envelope; if a future oracle (dossier O-2)
+//        contradicts it, the interval handling in Ramp::reset/tick is what to change.
 //   U-2. The rounding of the exponential decrement `AdsrStep*AdsrLevel/8000h`. Truncation toward
 //        zero and floor differ by at most 1 LSB per update; floor is used here. No source states it.
 //   U-3. The step encoding's exact bit widths for decay/release. [S1] gives the decay shift as
@@ -39,6 +43,11 @@
 //   U-4. The "rate 0x7F never ticks" special case. It appears in hardware-tested emulators but is
 //        not in [S1]; it is implemented because it is the safer failure mode (a segment that would
 //        otherwise be able to hang), and is flagged as unverified.
+//   U-5. What the segment transition does when decay overshoots the sustain level. The step is a
+//        fixed step rather than a remaining-distance calculation, so the level can land BELOW the
+//        target; Sustain's step is derived from 7-step and is never zero, so it then ramps back up
+//        towards the ceiling. That follows from the equations, and test_spu_adsr pins it, but no
+//        source describes the case and it is not obviously what a musical envelope should do.
 //
 // Design choice: the register decoding is exposed through a small `Register` struct rather than
 // taking the raw 32-bit word, so the encoding of the word lives in one place (fromRegister).
