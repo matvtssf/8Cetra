@@ -1540,6 +1540,12 @@ int histogram(const fs::path& dir) {
     std::printf("  %-16s : %d .. %d\n", names[i], adsrRanges[i][0], adsrRanges[i][1]);
   }
 
+  std::printf("\nControl opcodes present (0xA0+), by opcode:\n");
+  for (const auto& [op, count] : opcodes) {
+    if (op < 0xA0) continue;
+    std::printf("  0x%02X  %8zu\n", op, count);
+  }
+
   std::printf("\nTop opcodes:\n");
   std::vector<std::pair<std::size_t, int>> sorted;
   for (const auto& [op, count] : opcodes) sorted.emplace_back(count, op);

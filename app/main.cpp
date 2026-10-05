@@ -27,6 +27,7 @@
 #include "akseq/view/piano_roll.h"
 #include "akseq/play/player.h"
 #include "akseq/edit/song_edit.h"
+#include "akseq/edit/undo.h"
 
 // The WASAPI backend is another workstream's; it is compiled in only when its target exists, so
 // this file links either way. Without it the app still runs and drives the same Player silently,
@@ -99,6 +100,9 @@ struct AppState {
   bool dirty = false;
   std::string statusMessage;
   RECT exportRect{};  // where the transport's Export button was drawn, so the click matches it
+  RECT undoRect{};
+  RECT redoRect{};
+  akseq::edit::UndoStack undo;
 
   int scrollX = 0;
   int scrollY = 0;
@@ -246,6 +250,7 @@ bool loadSong(int index) {
   g_app.selectedTrack = -1;
   g_app.dirty = false;
   g_app.statusMessage.clear();
+  g_app.undo.reset(g_app.seq);  // the loaded song is the furthest back undo can go
   g_app.scrollX = 0;
   g_app.scrollY = 0;
   g_app.playTick = 0.0;
@@ -274,10 +279,9 @@ void clampScroll(HWND hwnd) {
 
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
 
-// Rebuild the player and the roll after a model change. The Player is constructed from the model,
-// so an edit is not audible until it is replaced — and the roll must be rebuilt or the user sees
-// the old pitches while hearing the new ones.
-void applyModelChange(const char* what) {
+// Rebuild everything that depends on the model. Split from the undo bookkeeping so undoing can
+// reuse it without recording a new history entry (which would make undo itself undoable, forever).
+void rebuildFromModel() {
   stopAudio();
   g_app.playing = false;
   akseq::play::PlayerOptions playOptions;
@@ -287,7 +291,43 @@ void applyModelChange(const char* what) {
   options.title = g_app.sourcePath.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
   g_app.dirty = true;
-  (void)what;
+}
+
+void applyModelChange(const char* label) {
+  rebuildFromModel();
+  g_app.undo.commit(g_app.seq, label);
+}
+
+void undoEdit() {
+  if (!g_app.loaded) return;
+  const auto* state = g_app.undo.undo();
+  if (state == nullptr) {
+    showStatus("nothing left to undo");
+    return;
+  }
+  g_app.seq = *state;
+  rebuildFromModel();
+  char buffer[160];
+  std::snprintf(buffer, sizeof(buffer), "undid %s  (%zu step(s) left)",
+                g_app.undo.label().empty() ? "the edit" : g_app.undo.label().c_str(),
+                g_app.undo.undoDepth());
+  showStatus(buffer);
+}
+
+void redoEdit() {
+  if (!g_app.loaded) return;
+  const auto* state = g_app.undo.redo();
+  if (state == nullptr) {
+    showStatus("nothing to redo");
+    return;
+  }
+  g_app.seq = *state;
+  rebuildFromModel();
+  char buffer[160];
+  std::snprintf(buffer, sizeof(buffer), "redid %s  (%zu step(s) forward)",
+                g_app.undo.label().empty() ? "the edit" : g_app.undo.label().c_str(),
+                g_app.undo.redoDepth());
+  showStatus(buffer);
 }
 
 void pickNote(int screenX, int screenY) {
@@ -598,18 +638,43 @@ void drawApp(HWND hwnd, HDC target) {
                 static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
                 middle.c_str());
 
-  // An actual button, not just a hint: a keyboard-only path is undiscoverable and, as it turned
-  // out, hard to exercise. Its rect is stored so the click handler uses exactly what was drawn.
-  const int buttonW = 92;
+  // Actual buttons, not hints: a keyboard-only path is undiscoverable and, as it turned out, hard
+  // to exercise. Each rect is stored so the click handler uses exactly what was drawn.
   const int buttonH = kTransportHeight - 10;
-  g_app.exportRect = RECT{width - buttonW - 14, height - kTransportHeight + 5,
-                          width - 14, height - kTransportHeight + 5 + buttonH};
-  HBRUSH buttonBrush = CreateSolidBrush(g_app.dirty ? RGB(46, 96, 64) : RGB(46, 50, 62));
-  FillRect(target, &g_app.exportRect, buttonBrush);
-  DeleteObject(buttonBrush);
-  SetTextColor(target, g_app.dirty ? RGB(220, 255, 230) : RGB(120, 128, 145));
-  RECT buttonText = g_app.exportRect;
-  DrawTextW(target, L"Export PSF", -1, &buttonText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  const int buttonTop = height - kTransportHeight + 5;
+  auto drawButton = [&](int right, int w, const wchar_t* label, bool enabled, COLORREF bgOn,
+                        COLORREF fgOn) -> RECT {
+    RECT r{right - w, buttonTop, right, buttonTop + buttonH};
+    HBRUSH brush = CreateSolidBrush(enabled ? bgOn : RGB(34, 37, 46));
+    FillRect(target, &r, brush);
+    DeleteObject(brush);
+    SetTextColor(target, enabled ? fgOn : RGB(92, 98, 112));
+    RECT text = r;
+    DrawTextW(target, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    return r;
+  };
+
+  const int buttonGap = 6;
+  int buttonRight = width - 14;
+  g_app.exportRect = drawButton(buttonRight, 92, L"Export PSF", g_app.dirty, RGB(46, 96, 64),
+                                RGB(220, 255, 230));
+  buttonRight = g_app.exportRect.left - buttonGap;
+  g_app.redoRect = drawButton(buttonRight, 62, L"Redo", g_app.undo.canRedo(), RGB(44, 48, 62),
+                              RGB(205, 214, 232));
+  buttonRight = g_app.redoRect.left - buttonGap;
+  g_app.undoRect = drawButton(buttonRight, 62, L"Undo", g_app.undo.canUndo(), RGB(44, 48, 62),
+                              RGB(205, 214, 232));
+
+  // How much history is available, so a user can see the editor is remembering.
+  if (g_app.loaded && (g_app.undo.canUndo() || g_app.undo.canRedo())) {
+    SetTextColor(target, RGB(150, 158, 175));
+    RECT history{g_app.undoRect.left - 190, buttonTop, g_app.undoRect.left - 10,
+                 buttonTop + buttonH};
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "history %zu back / %zu fwd", g_app.undo.undoDepth(),
+                  g_app.undo.redoDepth());
+    DrawTextA(target, buffer, -1, &history, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+  }
   const std::wstring wideTransport = toWide(transportText);
   SetTextColor(target, g_app.playing ? RGB(140, 240, 170) : RGB(154, 163, 178));
   oldFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
@@ -725,9 +790,21 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
-      if (x >= g_app.exportRect.left && x < g_app.exportRect.right && y >= g_app.exportRect.top &&
-          y < g_app.exportRect.bottom) {
+      auto hit = [&](const RECT& r) {
+        return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+      };
+      if (hit(g_app.exportRect)) {
         exportEdited();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (hit(g_app.undoRect)) {
+        undoEdit();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (hit(g_app.redoRect)) {
+        redoEdit();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -762,6 +839,22 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case VK_OEM_6:  // ]
           transposeSelection(+1, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
           InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        case 'Z':
+          if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+              redoEdit();
+            } else {
+              undoEdit();
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
+        case 'Y':
+          if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            redoEdit();
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
           return 0;
         case 'S':
           if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
