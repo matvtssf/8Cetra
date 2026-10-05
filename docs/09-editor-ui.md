@@ -186,8 +186,16 @@ The existing layering holds and should not be bent:
 | **U7** | **Editable** meter and tempo | ✅ **DONE, both.** The meter cycles through the 14 the FF7 set actually uses; the tempo is an inline field you click and type into. Both are length-preserving two-operand edits through the same verified export path. `psfinfo --set-meter` proves the meter byte for byte. `psfinfo --set-tempo` proves the tempo **two ways**, because they can fail separately: the byte diff (2 bytes changed, both intended) and the MEANING — it rebuilds a Player over the reloaded file and checks it reports the tempo that was asked for, and that the song's length moved the right way. That second check exists because `setTempo` writes with `periodForBpm` and playback reads with `bpmForPeriod`; if those disagree the edit writes one tempo and plays another, and a byte diff alone would still pass. Verified in the app: The Prelude at 81.49 BPM reads `02:34.13`; typing `60` into the field gives `60.00 bpm` and `03:29.33` — 209.33 s, identical to the tool's prediction. |
 
 U1 and U2 are the pair that turns the app into the thing the user described; U5 is where the
-transport stops being a status line. **U7 is the first editor feature that needs something the
-player cannot yet do**, which is why it is last.
+transport stops being a status line. **U7 was last because it needed something the player could not
+yet do** — a tempo edit is meaningless while playback fixes the rate from the first event — and that
+dependency is now satisfied: [08-playback-fidelity.md](08-playback-fidelity.md) §8.9 replaced the
+single rate with a tempo map, and 16 of the 90 songs had been playing at the wrong speed because of it.
+
+**The interface specified in §9.1 is complete.** U1–U7 are all built and verified. What remains of the
+editor is not interface work: note insertion and deletion exist and preserve the timeline, the meter and
+tempo are editable, and the outstanding playback items are vibrato and reverb rather than anything a
+control would expose. The two localization edges in [07-localization.md](07-localization.md) §7.11 —
+the PSF code-page bridge and IME text input — are the next things that are *not* polish.
 
 ## 9.14 Verification
 
