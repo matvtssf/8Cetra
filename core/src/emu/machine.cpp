@@ -969,6 +969,14 @@ RunStats Machine::run(std::size_t maxInstructions) {
   for (std::size_t i = 0; i < maxInstructions; ++i) {
     if (fatal_) break;
     if ((i & 63u) == 0u) ++pcSamples_[pc_];  // sampled so the cost stays negligible
+    if (tracePc_ != 0 && pc_ == tracePc_ && traceCount_ < traceLimit_) {
+      char buf[256];
+      std::snprintf(buf, sizeof(buf),
+                    "pc=0x%08X v0=0x%08X v1=0x%08X a0=0x%08X a1=0x%08X a2=0x%08X s3=0x%08X s4=0x%08X gp=0x%08X",
+                    pc_, gpr_[2], gpr_[3], gpr_[4], gpr_[5], gpr_[6], gpr_[19], gpr_[20], gpr_[28]);
+      traceLog_.emplace_back(buf);
+      ++traceCount_;
+    }
     step();
     tickSpuTransfer();
     tickTimers();

@@ -868,7 +868,8 @@ int bios(const fs::path& path) {
 
 // Run the driver on the reference machine. This is how we discover which kernel calls it really
 // makes, as opposed to which ones the linker merely pulled in.
-int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t peekAddress) {
+int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t peekAddress,
+               std::uint32_t traceAddress, unsigned traceLimit) {
   auto chain = loadChain(path);
   if (!chain.ok()) {
     std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
@@ -888,6 +889,7 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
   emu::Machine machine;
   machine.loadImage(program.value.image, program.value.loadVma);
   machine.setEntry(driver.value.initialPc, driver.value.initialSp);
+  if (traceAddress != 0) machine.setTracePc(traceAddress, traceLimit);
 
   const emu::RunStats stats = machine.run(maxInstructions);
 
@@ -904,6 +906,11 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
               stats.unmappedReads, stats.unmappedWrites, stats.unknownOpcodes);
   if (peekAddress != 0) {
     std::printf("peek 0x%08X : 0x%08X\n", peekAddress, machine.read32(peekAddress));
+  }
+  if (traceAddress != 0) {
+    std::printf("trace 0x%08X (%zu hit(s), limit %u):\n", traceAddress, machine.traceLog().size(),
+                traceLimit);
+    for (const auto& line : machine.traceLog()) std::printf("  %s\n", line.c_str());
   }
 
   std::printf("syscalls    : %zu executed\n", machine.syscallCount());
@@ -1118,7 +1125,10 @@ int main(int argc, char** argv) {
         (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 2000000;
     const std::uint32_t peek =
         (argc > 4) ? static_cast<std::uint32_t>(std::strtoul(argv[4], nullptr, 0)) : 0;
-    return runProgram(fs::path(argv[2]), count, peek);
+    const std::uint32_t trace =
+        (argc > 5) ? static_cast<std::uint32_t>(std::strtoul(argv[5], nullptr, 0)) : 0;
+    const unsigned traceLimit = (argc > 6) ? static_cast<unsigned>(std::atoi(argv[6])) : 12;
+    return runProgram(fs::path(argv[2]), count, peek, trace, traceLimit);
   }
   return info(fs::path(arg1));
 }

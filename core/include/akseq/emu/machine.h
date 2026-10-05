@@ -116,6 +116,16 @@ class Machine {
   [[nodiscard]] std::vector<std::pair<std::uint32_t, std::uint32_t>> hotPcs(
       std::size_t count) const;
 
+  // Register snapshot whenever execution reaches a chosen address. Far more direct than reading
+  // disassembly when the question is "why does this comparison keep failing?".
+  void setTracePc(std::uint32_t pc, unsigned limit) noexcept {
+    tracePc_ = pc;
+    traceLimit_ = limit;
+    traceCount_ = 0;
+    traceLog_.clear();
+  }
+  [[nodiscard]] const std::vector<std::string>& traceLog() const noexcept { return traceLog_; }
+
   // Region determines the refresh rate, and the refresh rate is the sequencer's clock — the
   // PSF spec makes this explicit (dossier 2.3): North America and Japan are 60Hz, Europe 50Hz.
   void setRefreshRate(unsigned hz) noexcept { refreshHz_ = hz == 50 ? 50u : 60u; }
@@ -264,6 +274,10 @@ class Machine {
   std::size_t nextVblankCycle_ = kCpuClock / 60u;
   std::size_t vblanks_ = 0;
   mutable std::unordered_map<std::uint32_t, std::uint32_t> pcSamples_;
+  std::uint32_t tracePc_ = 0;
+  unsigned traceLimit_ = 0;
+  unsigned traceCount_ = 0;
+  std::vector<std::string> traceLog_;
 
   bool fatal_ = false;
   std::string fatalReason_;
