@@ -76,12 +76,12 @@ being explicit that it is genuinely absent from this format.
 | # | Question | Blocks | Owner |
 |---|---|---|---|
 | **OQ-1** | **Which UI toolkit?** Flutter+FFI or JUCE. Deferred to M8 by design (D6), decided on the measured criteria in §3.8 — with the Japanese IME test run first | M8 | User + measurement |
-| **OQ-2** | **Is Windows the first target platform, and is cross-platform required?** Affects build setup, font strategy, and audio backend choice | M1 build setup | User |
-| **OQ-3** | **Closed-source commercial, or open source?** Affects licence hygiene, what we may borrow, and whether the zlib attribution obligations are the only ones | Overall | User |
+| ~~**OQ-2**~~ | ~~Windows first, and is cross-platform required?~~ **Resolved (D11)**: Windows first; the engine stays portable so other platforms can be contributed | — | User |
+| **OQ-3** | **Open source — but under which licence?** Settled as open source (D12); the specific licence is still open. All current dependencies are permissive (zlib, MIT, ISC), so MIT and zlib are both compatible | Before first public release | User |
 | **OQ-4** | **Is SPC ever an export destination?** If import-only, Phase 3 is dramatically cheaper. Determines whether we ever need to write back into an unknown SNES driver | Phase 3 scope | User |
 | **OQ-5** | **Bundled Japanese font, or system-font fallback?** Bundling is large (~10MB+ per weight) unless subsetted; fallback depends on the host OS having a suitable face | M9 | User + measurement |
 | **OQ-6** | **Which reference player is authoritative for gate G4?** | M7 | Derived at M7 |
-| **OQ-7** | **Does the FF7 fixture set include every song, including the psflib, in the expected form?** Needed before G1 can be green | M1 | User |
+| ~~**OQ-7**~~ | ~~Is the fixture set complete?~~ **Resolved (D13)**: 90 MiniPSF plus one `.psflib`, and gate G1 is green over all 91 | — | User |
 | **OQ-8** | **Default code page on export** when the source was detected as UTF-8 but a tag is edited — preserve UTF-8, or prefer CP932 for interoperability with Japanese players? | M7 | User |
 | **OQ-9** | **Should the UI show a visible code-page indicator for tag text,** or is that noise for most users? | M8 | User |
 

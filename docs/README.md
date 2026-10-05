@@ -1,6 +1,6 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design). No implementation has begun, and none may begin until this dossier is approved.**
+**Status: Phase 0 (design) approved. Milestone M1 (PSF container) implemented, gate G1 green.**
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -53,6 +53,9 @@ Decisions already made. Each one is binding until the user changes it.
 | D8 | **A document is the canonical score model + the original source blob + a fidelity map**, not just the score. This is what makes surgical export possible. | Derived |
 | D9 | **No copyrighted sample data in the repository, the binary, or CI artifacts — ever.** Engineering rules in 06-risks-legal-and-open-questions.md. | User + derived |
 | D10 | **Every format claim gets an oracle-backed test.** No claim is accepted on the basis of "it looked right." | Derived |
+| D11 | **Windows is the first target platform, and `core/` stays portable.** Build with CMake; no Windows-only APIs in the engine, so other platforms can be contributed later. | User |
+| D12 | **The project is open source.** All dependencies are permissively licensed (zlib, MIT, ISC), so any common permissive licence is compatible. The specific licence is still open — `OQ-3`. | User |
+| D13 | **The fixture set is present and complete**: 90 MiniPSF plus one `.psflib` (91 files), supplied by the user under `FF7PSF/` and **never committed** — the repository ships `tests/fixtures.manifest` (names, sizes, SHA-256) instead. | User |
 
 ## Verification log
 
@@ -71,6 +74,11 @@ recollection that was never checked.
 | Phase 0 | VGMTrans `Akao/AkaoSeq.h` read | Captured the AKAO event vocabulary (~110 types), the header/track-pointer structure, the **stateful delta-time model**, and 4-deep loop nesting. Also recorded the events VGMTrans itself has not identified — the frontier for our own M4 oracle. See 02-formats §2.13 |
 
 | Phase 0 | Reference-implementation licences checked: `psflib`, `openpsf`, `vgmstream` | All permissive — **`psflib` MIT**, **`openpsf` MIT**, **`vgmstream` ISC-style**. `psflib` is a dedicated `_lib`-chain implementation, which **corrected the M1 plan again** (from "all ours to write" to "chain is use-or-port"). See 02-formats §2.7.1. Risk R-6 downgraded |
+
+| M1 | Container implemented; gate G1 run against the real fixture set | **G1 GREEN: 272 assertions, 0 failures, over 91 files** (90 MiniPSF + one `.psflib`). Byte-exact re-emit and re-compress round-trip for every file; `_lib` chain resolves to two members; every overlay lands inside the library address range; initial PC/SP correctly taken from the deepest library (`0x800110C0`) |
+| M1 | CRC claim re-tested on the user's own files | **91/91** stored CRC-32 values match the CRC computed over the *compressed* program. U-1 is now confirmed empirically, not only against a reference implementation |
+| M1 | Tag encoding examined in real files | Every one of the 90 MiniPSFs carries a non-standard **`utf8=1`** tag, so tag-text encoding is *signalled* rather than guessed. Refines 07-localization §7.8 |
+| M1 | Re-compression behaviour measured on real data | Re-deflating at level 6 yields *different* sizes (e.g. 1184 → 1195 bytes), confirming that byte-identical export requires preserve-original-stream mode. Gate G1's two-mode design is validated by data, not assumption |
 
 ## The one-paragraph summary
 

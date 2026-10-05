@@ -67,7 +67,7 @@ roadmap.
 | NFR-2 | Rendering is deterministic and free of wall-clock dependence | Required for gate G3 and for reproducible golden masters |
 | NFR-3 | Offline render must exceed realtime by a comfortable margin | Bounce and batch testing must not be painful |
 | NFR-4 | The format parser must survive arbitrary malformed input without crashing | It will be fed fuzzed and truncated files |
-| NFR-5 | Windows is the first target platform | **[?]** Confirm; see open question OQ-2 |
+| NFR-5 | Windows is the first target platform, and `core/` stays portable so other platforms can be contributed | Confirmed (D11). CMake build; no Windows-only APIs in the engine |
 | NFR-6 | Two UI languages ship in Phase 1, fully translated — no untranslated fallback strings in the Japanese build | D3 |
 | NFR-7 | Core is independent of the UI toolkit | Enables the deferred UI decision (D6) and headless testing (D7) |
 

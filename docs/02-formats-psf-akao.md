@@ -45,6 +45,9 @@ do not match, the remainder of the file may be regarded as invalid and discarded
 > `16 + reserved_size` **before** calling its zlib decompress, and throws
 > `"CRC32 mismatch, data is corrupt"` on disagreement. U-1 is closed and risk R-2 is discharged.
 >
+> **Confirmed independently on the user's own files (M1):** all 91 fixtures — 90 MiniPSF and the
+> `.psflib` — store a CRC-32 that matches the CRC computed over their compressed program bytes.
+>
 > **Consequence for the exporter.** Because the checksum covers the *compressed* stream, any
 > re-compression invalidates it, so the CRC must always be recomputed over the newly compressed
 > bytes. Preserve-original-stream mode (§3.3) therefore copies the original compressed bytes
@@ -131,6 +134,30 @@ coefficient, default 1.0, may be negative); `length` and `fade` (accepting `seco
 > were historically written in Shift-JIS/CP932. If we write UTF-8 tags, Japanese players may
 > render mojibake and round-tripping a Japanese tag will corrupt it. This is both a format issue
 > and a localization requirement (L-8). Tracked as risk R-3.
+
+**Verified on the real fixture set: the encoding is signalled, not guessed.** All 90 FF7 MiniPSFs
+carry a non-standard `utf8=1` tag, and their tag text is UTF-8. So the detection policy in
+07-localization §7.8 does not have to guess — check `utf8=1` first, then strict UTF-8 validation,
+then CP932. A representative tag block, from `101 The Prelude.minipsf`:
+
+```
+utf8=1
+_lib=Final Fantasy 7.psflib
+game=Final Fantasy 7
+artist=Nobuo Uematsu
+psfby=Neill Corlett
+year=1997
+copyright=Squaresoft
+volume=1
+title=The Prelude
+length=4:19
+fade=9
+genre=RPG
+comment=Opening Credits
+```
+
+`utf8` does not begin with an underscore, so the spec does not reserve it — it is a de-facto
+convention. Treat it as a hint, and preserve it verbatim on export. **[V]**
 
 ### 2.6 PSF1 emulation notes (what a reference emulator must provide)
 

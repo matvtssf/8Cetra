@@ -117,7 +117,7 @@ The part unique to this project. See §2.5 for the format facts and §3.3 for th
 | Stage | Requirement |
 |---|---|
 | Read | Tag bytes are decoded from the correct code page to Unicode. There is no BOM and no reliable in-file marker, so detection needs a policy — not a guess |
-| Detection | Prefer strict UTF-8 validation; on failure fall back to CP932/Shift-JIS. Record the **detected or chosen code page on the document**, so the decision is visible and reversible in the UI |
+| Detection | **Check the `utf8=1` tag first** — all 90 FF7 fixtures carry it and are UTF-8, so the common case is signalled rather than guessed (02-formats §2.5). Otherwise validate strictly as UTF-8, then fall back to CP932/Shift-JIS. Record the detected or chosen code page on the document, so the decision is visible and reversible in the UI |
 | Display | Decoded Unicode goes to the UI. If decoding cannot produce a sensible result, show an explicit, visible indication — never mojibake presented as text (L-7) |
 | Preserve | The **raw tag bytes** are kept in the source blob (§3.3). An unedited Japanese tag is re-emitted byte-for-byte, not round-tripped through Unicode and back (L-8) |
 | Write | Only an actually-edited tag is re-encoded. The target code page is selectable, defaulting to whatever was read |
