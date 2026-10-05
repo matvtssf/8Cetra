@@ -84,7 +84,7 @@ struct AppState {
   // on screen is what is being rendered — not a parallel clock that drifts away from the audio.
   std::unique_ptr<akseq::play::Player> player;
   std::shared_ptr<const akseq::play::AkaoBank> bank;  // parsed once, reused across edits
-  double ticksPerFrame = 0.0;
+  double ticksPerFrame = 0.0;  // legacy: no longer computed, see rebuildFromModel
   bool audioRunning = false;
   // Neutral until the device is actually tried. Saying "silent (no device backend)" here was
   // misleading: it claimed the machine had no audio before anything had been attempted.
@@ -296,9 +296,9 @@ bool loadSong(int index) {
   playOptions.bank = g_app.bank;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
   g_app.bankName = g_app.player->bankName();
-  const double ppqn = g_app.seq.ppqn > 0 ? static_cast<double>(g_app.seq.ppqn) : 48.0;
-  g_app.ticksPerFrame =
-      (g_app.player->effectiveBpm() * ppqn / 60.0) / static_cast<double>(kSampleRate);
+  // There is deliberately no "ticks per frame" here any more. With 16 of the 90 songs changing tempo
+  // mid-song, a single rate is not a property of the song, and every conversion between ticks and
+  // time now goes through the player's tempo map: tickAtFrame, frameAtTick and secondsAtTick.
   g_app.scratch.assign(4096, 0);
 
   g_app.current = index;
@@ -864,10 +864,11 @@ void drawApp(HWND hwnd, HDC target) {
       DeleteObject(ink);
     }
 
-    const double ticksPerSecond = g_app.ticksPerFrame * static_cast<double>(kSampleRate);
-    const double seconds = ticksPerSecond > 0.0 ? g_app.playTick / ticksPerSecond : 0.0;
-    const double totalSeconds =
-        (g_app.player && ticksPerSecond > 0.0) ? g_app.player->totalSeconds() : 0.0;
+    // Through the tempo map, so the elapsed time is right in a song that changes tempo rather than
+    // merely proportional to the tick count.
+    const double seconds =
+        g_app.player ? g_app.player->secondsAtTick(static_cast<std::int32_t>(g_app.playTick)) : 0.0;
+    const double totalSeconds = g_app.player ? g_app.player->totalSeconds() : 0.0;
 
     char elapsedText[32];
     char totalText[32];
@@ -884,7 +885,8 @@ void drawApp(HWND hwnd, HDC target) {
                   static_cast<unsigned long long>(g_app.layout.lastTick));
     char bpmText[32];
     std::snprintf(bpmText, sizeof(bpmText), "%.2f",
-                  g_app.player ? g_app.player->effectiveBpm() : 0.0);
+                  g_app.player ? g_app.player->bpmAtTick(static_cast<std::int32_t>(g_app.playTick))
+                               : 0.0);
 
     // Composed from whole catalog entries rather than one format string, because Japanese word order
     // differs: each field is its own sentence with its own named placeholders, and the spacing is
@@ -1274,10 +1276,11 @@ void drawApp(HWND hwnd, HDC target) {
   FillRect(target, &transport, tb);
   DeleteObject(tb);
 
-  // ticks per output frame; ticksPerSecond is this times the sample rate, NOT its reciprocal —
-  // getting that backwards made the time readout ~4.8x too fast at 120 bpm / ppqn 48.
-  const double ticksPerSecond = g_app.ticksPerFrame * static_cast<double>(kSampleRate);
-  const double seconds = ticksPerSecond > 0.0 ? g_app.playTick / ticksPerSecond : 0.0;
+  // Through the tempo map, not by a single ticks-per-frame rate: that rate is not a property of a
+  // song that changes tempo. (An earlier version had this backwards as well, which made the time
+  // readout ~4.8x too fast at 120 bpm / ppqn 48.)
+  const double seconds =
+      g_app.player ? g_app.player->secondsAtTick(static_cast<std::int32_t>(g_app.playTick)) : 0.0;
   char transportText[320];
   const std::string middle = !g_app.statusMessage.empty()
                                  ? g_app.statusMessage
@@ -1499,7 +1502,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           g_app.player->render(g_app.scratch.data(), frames);
         }
         if (g_app.player->finished()) g_app.player->rewind();
-        g_app.playTick = static_cast<double>(g_app.player->positionFrames()) * g_app.ticksPerFrame;
+        g_app.playTick = static_cast<double>(g_app.player->tickAtFrame(
+            g_app.player->positionFrames()));
         // Follow the playhead. `playTick` is in TICKS and `scrollX` is in PIXELS, so the two are
         // converted here rather than compared: the previous version compared a tick count against a
         // pixel scroll and assigned one from the other, which threw the view somewhere arbitrary the

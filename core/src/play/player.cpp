@@ -216,29 +216,102 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // meant to reject nonsense ACCEPTED the low byte as a BPM. 15330 (0x3BE2) was read as 226 BPM, a
   // factor of 3.2 out. Songs with a tempo event played at the wrong speed entirely.
   const double ppqn = sequence.ppqn > 0 ? static_cast<double>(sequence.ppqn) : 48.0;
-  bpm_ = options.defaultBpm;
-  bool sawTempo = false;
   std::int32_t maxTick = 0;
   for (std::size_t t = 0; t < trackCount; ++t) {
     for (const Event& e : sequence.tracks[t].events) {
       maxTick = std::max(maxTick, e.tick + std::max(e.duration, 0));
-      if (e.opcode == 0xE8 && !sawTempo) {
-        const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
-        if (period != 0) {
-          constexpr double kFreqV1 = 0x43D1;
-          constexpr double kClockPer8 = 33868800.0 / 8.0;
-          const double bpm =
-              60.0 / (ppqn * (65536.0 / static_cast<double>(period)) * (kFreqV1 / kClockPer8));
-          if (bpm >= 20.0 && bpm <= 400.0) {
-            bpm_ = bpm;
-            sawTempo = true;
-          }
-        }
-      }
     }
   }
-  secondsPerTick_ = 60.0 / (bpm_ * ppqn);
-  totalSeconds_ = static_cast<double>(maxTick) * secondsPerTick_;
+
+  // --- the tempo map -----------------------------------------------------------------------
+  //
+  // AKAO gives the tempo as a 16-bit period, not a BPM, so it has to be converted through the SPU
+  // clock (VGMTrans AkaoSeq::getTempoInBPM, VERSION_1_0 branch):
+  //
+  //   freq = 0x43D1, clock = 33868800 / 8
+  //   bpm  = 60 / (ppqn * (65536 / tempo) * (freq / clock))
+  //
+  // which at ppqn 48 is bpm = tempo * 0.0046512, i.e. roughly tempo / 215. The operands of the 90 FF7
+  // songs run 6570..41172, giving about 30..191 BPM.
+  //
+  // This previously read `e.operand`, which is ONE byte. That truncated the 16-bit value, and the
+  // leftover low byte happened to fall inside the 20..400 plausibility window - so the check meant to
+  // reject nonsense ACCEPTED the low byte as a BPM. 15330 (0x3BE2) was read as 226 BPM, a factor of
+  // 3.2 out.
+  //
+  // EVERY tempo event is kept, not just the first. 16 of the 90 songs change tempo mid-song and the
+  // shapes are musical rather than noise: 203 "Good Night, Until Tomorrow!" is a ritardando, 204 "On
+  // That Day, 5 Years Ago" an accelerando-decelerando swell, 201 "Main Theme" a four-step flourish.
+  // Using only the first event does not produce a small error - it makes every cue after the first
+  // change land at the wrong time, so the song drifts further out of time the longer it plays.
+  tempoMap_.clear();
+  {
+    std::vector<std::pair<std::int32_t, std::uint16_t>> points;
+    for (const auto& track : sequence.tracks) {
+      for (const Event& e : track.events) {
+        if (e.opcode != 0xE8) continue;
+        const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+        if (period != 0) points.emplace_back(e.tick, period);
+      }
+    }
+    std::sort(points.begin(), points.end());
+
+    // Returns the BPM for a period, or 0 when it is outside the plausible range.
+    //
+    // The expression below IS the BPM - not seconds per tick. The first version of this tested the
+    // range against `60 / (bpm * ppqn)`, which is seconds per tick, so every tempo event looked
+    // implausible and was rejected: every song silently fell back to the 120 BPM default while still
+    // reporting a period. The check has to be applied to the quantity it describes.
+    const auto bpmFor = [&](std::uint16_t period) -> double {
+      constexpr double kFreqV1 = 0x43D1;
+      constexpr double kClockPer8 = 33868800.0 / 8.0;
+      const double bpm =
+          60.0 / (ppqn * (65536.0 / static_cast<double>(period)) * (kFreqV1 / kClockPer8));
+      if (bpm < 20.0 || bpm > 400.0) return 0.0;
+      return bpm;
+    };
+
+    TempoPoint initial;
+    initial.tick = 0;
+    initial.bpm = options.defaultBpm;
+    initial.secondsPerTick = 60.0 / (initial.bpm * ppqn);
+    tempoMap_.push_back(initial);
+
+    for (const auto& [tick, period] : points) {
+      const double bpm = bpmFor(period);
+      if (bpm <= 0.0) continue;
+      if (tick < 0) continue;
+      const double perTick = 60.0 / (bpm * ppqn);
+      if (tempoMap_.back().tick == tick) {
+        // Several tracks can set the tempo on the same tick; the last one read wins, which matches
+        // the order the events are applied in.
+        tempoMap_.back().secondsPerTick = perTick;
+        tempoMap_.back().bpm = bpm;
+      } else if (tick > tempoMap_.back().tick) {
+        TempoPoint point;
+        point.tick = tick;
+        point.secondsPerTick = perTick;
+        point.bpm = bpm;
+        tempoMap_.push_back(point);
+      }
+    }
+
+    // Prefix sums, so a position can be found by binary search rather than by re-integrating.
+    double seconds = 0.0;
+    for (std::size_t i = 0; i < tempoMap_.size(); ++i) {
+      if (i > 0) {
+        seconds += static_cast<double>(tempoMap_[i].tick - tempoMap_[i - 1].tick) *
+                   tempoMap_[i - 1].secondsPerTick;
+      }
+      tempoMap_[i].startSeconds = seconds;
+      tempoMap_[i].startFrame = static_cast<std::uint64_t>(seconds * sampleRate_ + 0.5);
+    }
+  }
+  // The song's opening tempo, for anything that wants one number. `bpmAtTick` gives the tempo in
+  // force at a position, which is what a transport should show while playing.
+  secondsPerTick_ = tempoMap_.front().secondsPerTick;
+  bpm_ = tempoMap_.front().bpm;
+  totalSeconds_ = secondsAtTick(maxTick);
   // Loop range, in ticks.
   //
   // `loopPoint` and `loopEnd` are BYTE offsets within the sequence. The previous code assigned the
@@ -264,16 +337,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       loopEndTick_ = end;
     }
     loopEnabled_ = options.loop && loopEndTick_ > loopStartTick_;
-    const double framesPerTick = secondsPerTick_ * static_cast<double>(sampleRate_);
-    loopStartFrame_ = static_cast<std::uint64_t>(static_cast<double>(loopStartTick_) * framesPerTick);
-    loopEndFrame_ = static_cast<std::uint64_t>(static_cast<double>(loopEndTick_) * framesPerTick);
+    loopStartFrame_ = frameAtTick(loopStartTick_);
+    loopEndFrame_ = frameAtTick(loopEndTick_);
   }
 
-  const double framesPerTick = secondsPerTick_ * static_cast<double>(options.sampleRate);
-  const auto frameOf = [&](std::int32_t tick) -> std::uint64_t {
-    if (tick <= 0) return 0;
-    return static_cast<std::uint64_t>(static_cast<double>(tick) * framesPerTick);
-  };
+  // Every cue is positioned through the tempo map, so a song that changes tempo lands its cues at the
+  // times the sequence asks for rather than at the times the opening tempo would have produced.
+  const auto frameOf = [this](std::int32_t tick) -> std::uint64_t { return frameAtTick(tick); };
 
   cues_.reserve(sequence.tracks.size() * 64);
   const bool honourAdsr = options.honourSequenceAdsr;
@@ -404,6 +474,73 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   });
 
   totalFrames_ = static_cast<std::uint64_t>(totalSeconds_ * options.sampleRate);
+}
+
+// --- the tempo map -----------------------------------------------------------------------
+//
+// A linear scan is fine for a handful of points (the busiest FF7 song has 27) and is clearer than a
+// binary search whose boundary conditions would need their own test. These run once per cue when the
+// song is built and once per UI frame for the playhead.
+
+std::uint64_t Player::frameAtTick(std::int32_t tick) const noexcept {
+  if (tempoMap_.empty() || tick <= 0) return 0;
+  std::size_t index = 0;
+  for (std::size_t i = 1; i < tempoMap_.size(); ++i) {
+    if (tempoMap_[i].tick <= tick) {
+      index = i;
+    } else {
+      break;
+    }
+  }
+  const TempoPoint& point = tempoMap_[index];
+  const double frames = static_cast<double>(point.startFrame) +
+                        static_cast<double>(tick - point.tick) * point.secondsPerTick *
+                            static_cast<double>(sampleRate_);
+  return static_cast<std::uint64_t>(frames < 0.0 ? 0.0 : frames);
+}
+
+std::int32_t Player::tickAtFrame(std::uint64_t frame) const noexcept {
+  if (tempoMap_.empty()) return 0;
+  std::size_t index = 0;
+  for (std::size_t i = 1; i < tempoMap_.size(); ++i) {
+    if (tempoMap_[i].startFrame <= frame) {
+      index = i;
+    } else {
+      break;
+    }
+  }
+  const TempoPoint& point = tempoMap_[index];
+  const double framesPerTick = point.secondsPerTick * static_cast<double>(sampleRate_);
+  if (framesPerTick <= 0.0) return point.tick;
+  const double ticks = static_cast<double>(frame - point.startFrame) / framesPerTick;
+  return point.tick + static_cast<std::int32_t>(ticks);
+}
+
+double Player::secondsAtTick(std::int32_t tick) const noexcept {
+  if (tempoMap_.empty() || tick <= 0) return 0.0;
+  std::size_t index = 0;
+  for (std::size_t i = 1; i < tempoMap_.size(); ++i) {
+    if (tempoMap_[i].tick <= tick) {
+      index = i;
+    } else {
+      break;
+    }
+  }
+  const TempoPoint& point = tempoMap_[index];
+  return point.startSeconds + static_cast<double>(tick - point.tick) * point.secondsPerTick;
+}
+
+double Player::bpmAtTick(std::int32_t tick) const noexcept {
+  if (tempoMap_.empty()) return bpm_;
+  std::size_t index = 0;
+  for (std::size_t i = 1; i < tempoMap_.size(); ++i) {
+    if (tempoMap_[i].tick <= tick) {
+      index = i;
+    } else {
+      break;
+    }
+  }
+  return tempoMap_[index].bpm;
 }
 
 void Player::applyRewind() noexcept {
@@ -593,8 +730,9 @@ void Player::resetToLoopStart() noexcept { resetToFrame(loopStartFrame_); }
 
 void Player::applySeek(std::int32_t tick) noexcept {
   if (tick < 0) tick = 0;
-  const double framesPerTick = secondsPerTick_ * static_cast<double>(sampleRate_);
-  auto frame = static_cast<std::uint64_t>(static_cast<double>(tick) * framesPerTick);
+  // Through the tempo map, not by multiplying: with a tempo change in the song, "seconds per tick"
+  // is not one number, so a multiplication would land the playhead somewhere the user did not click.
+  auto frame = frameAtTick(tick);
   if (frame > totalFrames_) frame = totalFrames_;
   framesRendered_ = frame;
   finished_ = false;

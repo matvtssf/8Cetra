@@ -27,6 +27,16 @@ add_executable(loc_catalog loc_catalog.cpp)
 target_link_libraries(loc_catalog PRIVATE akseq_core)
 target_compile_definitions(loc_catalog PRIVATE "AKSEQ_LOCALES_DIR=\"${CMAKE_SOURCE_DIR}/locales\"")
 
+# The tempo map (multi-tempo scheduling). Fixture-free: it builds a synthetic two-tempo sequence and
+# asserts the four tick/time conversions, because the first version of the map silently made every
+# song fall back to the default tempo and that looked like working code.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(tempo_map tempo_map.cpp)
+  target_link_libraries(tempo_map PRIVATE akseq_core)
+  target_compile_options(tempo_map PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME tempo_map COMMAND tempo_map)
+endif()
+
 foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)

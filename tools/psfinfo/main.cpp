@@ -1648,6 +1648,8 @@ int tempoReport(const fs::path& dir) {
   }
   std::size_t withTempo = 0;
   std::size_t total = 0;
+  std::size_t songsThatChange = 0;
+  std::size_t shown = 0;
   for (const auto& file : files) {
     auto chain = loadChain(file);
     if (!chain.ok()) continue;
@@ -1656,29 +1658,55 @@ int tempoReport(const fs::path& dir) {
     auto decoded = akao::decode(program.value.image, program.value.loadVma);
     if (!decoded.ok()) continue;
 
+    // Count EVERY tempo event, not just the first. A song whose tempo changes mid-way is one the
+    // player cannot currently render correctly, because it fixes the rate from the first event and
+    // then schedules every cue at an absolute frame computed from it.
     std::uint16_t firstPeriod = 0;
+    std::size_t tempoEvents = 0;
+    std::vector<std::pair<std::int32_t, std::uint16_t>> points;  // tick, period
     for (const auto& track : decoded.value.tracks) {
       for (const auto& e : track.events) {
-        if (e.opcode == 0xE8) {
-          firstPeriod = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
-          break;
-        }
+        if (e.opcode != 0xE8) continue;
+        const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+        if (period == 0) continue;
+        ++tempoEvents;
+        if (firstPeriod == 0) firstPeriod = period;
+        points.emplace_back(e.tick, period);
       }
-      if (firstPeriod != 0) break;
     }
+    std::sort(points.begin(), points.end());
+    bool varies = false;
+    for (const auto& p : points) {
+      if (p.second != firstPeriod) varies = true;
+    }
+    if (varies) ++songsThatChange;
 
     akseq::play::PlayerOptions options;
     akseq::play::Player player(decoded.value, options);
     ++total;
     if (firstPeriod != 0) ++withTempo;
     if (firstPeriod != 0 || total <= 6) {
-      std::printf("%-42s period %6u -> %6.2f BPM   %7.2f s\n",
+      std::printf("%-42s period %6u -> %6.2f BPM   %7.2f s   %zu tempo event(s)%s\n",
                   file.filename().string().c_str(), firstPeriod, player.effectiveBpm(),
-                  player.totalSeconds());
+                  player.totalSeconds(), tempoEvents, varies ? "   <-- CHANGES MID-SONG" : "");
+    }
+    // A few of the changing ones in full, because the shape of the change is what matters.
+    if (varies && shown < 6) {
+      ++shown;
+      std::printf("      tick -> period (BPM):");
+      for (const auto& p : points) {
+        const double bpm = 60.0 / (48.0 * (65536.0 / p.second) * (0x43D1 / (33868800.0 / 8.0)));
+        std::printf("  %d->%u(%.1f)", p.first, p.second, bpm);
+      }
+      std::printf("\n");
     }
   }
   std::printf("\n%zu of %zu songs carry a Tempo event (the rest use the %.1f BPM default)\n",
               withTempo, total, akseq::play::PlayerOptions{}.defaultBpm);
+  std::printf("%zu of %zu songs CHANGE TEMPO MID-SONG. All tempo events are honoured now, so the\n"
+              "cues after a change land where the sequence asks for rather than where the opening\n"
+              "tempo would have put them.\n",
+              songsThatChange, total);
   return 0;
 }
 #endif  // AKSEQ_NO_CHIP

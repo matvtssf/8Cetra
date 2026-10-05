@@ -139,6 +139,33 @@ class Player {
   [[nodiscard]] std::size_t drumKitsFound() const noexcept { return drumKits_.size(); }
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
   [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
+
+  // ---------------------------------------------------------------------------
+  // The tempo map
+  // ---------------------------------------------------------------------------
+  //
+  // 16 of the 90 FF7 songs change tempo mid-song, and the shapes are musical: 203 "Good Night, Until
+  // Tomorrow!" is a ritardando (61.1 -> 51.9 BPM over ten steps), 204 "On That Day, 5 Years Ago" an
+  // accelerando-decelerando swell, 201 "Main Theme" a four-step flourish. Playing those from the
+  // first tempo alone is not a small error: every cue after the first change lands at the wrong time,
+  // so the song drifts further out of time the longer it plays.
+  //
+  // A tick is therefore no longer convertible to a frame by multiplying. `frameAtTick` integrates the
+  // map and `tickAtFrame` inverts it, and everything that schedules or reports a position uses those.
+  struct TempoPoint {
+    std::int32_t tick = 0;
+    double secondsPerTick = 0.0;
+    double bpm = 120.0;
+    std::uint64_t startFrame = 0;
+    double startSeconds = 0.0;
+  };
+
+  [[nodiscard]] const std::vector<TempoPoint>& tempoMap() const noexcept { return tempoMap_; }
+  [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept;
+  [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
+  [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept;
+  // The tempo in force at a position, which is what a transport should show while playing.
+  [[nodiscard]] double bpmAtTick(std::int32_t tick) const noexcept;
   // The loop range in ticks, so a front end can draw it and say whether looping is on.
   [[nodiscard]] bool hasLoop() const noexcept { return loopEndTick_ > loopStartTick_; }
   [[nodiscard]] std::int32_t loopStartTick() const noexcept { return loopStartTick_; }
@@ -226,6 +253,7 @@ class Player {
   double bpm_ = 120.0;
   unsigned sampleRate_ = 44100;
   double secondsPerTick_ = 0.0;
+  std::vector<TempoPoint> tempoMap_;
   double totalSeconds_ = 0.0;
   std::uint32_t loopTick_ = 0;
   // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
