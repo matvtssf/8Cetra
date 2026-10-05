@@ -168,3 +168,38 @@ automated test rather than by a Japanese speaker using the app.
 | `OQ-5` | Bundle a subsetted Japanese face, or rely on system-font fallback? Size versus consistency | M9 |
 | `OQ-8` | Which code page should be the **default on export** when the source was detected as UTF-8 but the user edits a tag — preserve UTF-8, or prefer CP932 for interoperability with Japanese players? | M7 |
 | `OQ-9` | Should tag text be shown with a visible code-page indicator in the UI, or is that noise for most users? | M8 |
+
+---
+
+## 7.11 Status
+
+**Implemented.** This plan's rules are enforced by code and by a gate, not by intention.
+
+| Plan item | Where it lives now |
+|---|---|
+| Source of truth is a toolkit-neutral catalog (L-12) | `locales/en.txt`, `locales/ja.txt` — plain `key = value`, with `#.` translator context notes |
+| Keys are stable identifiers, sorted, clean-diffed (7.3) | `tools/locgen` refuses to emit when the key sets disagree, when a key is duplicated, or when placeholder braces do not balance |
+| Missing key in `ja` fails rather than falling back (7.2, L-1) | `tests/loc_catalog.cpp` — key parity, placeholder parity, no empty values, sort order, and the generated table matching the catalogs. 371 assertions, fixture-free |
+| No silent placeholder loss | An unresolved `{name}` is left VISIBLE in the output, never deleted: an empty gap hides a bug |
+| Plurals from CLDR-style rules, never hand-rolled (7.3) | `trPlural()` selects `key.one` when the count is 1 and otherwise `key`; the code never branches on count, so it cannot be wrong about a language's rules. Japanese's single form is a catalog where `.one` and the base key are identical |
+| Named placeholders, never positional | `tr(key, {{"count", n}})`; `tr()` substitutes by scanning, so a value containing braces cannot be re-substituted |
+| Keys in tight UI spots carry a length note | `#.` notes on `transport.loop.*` and the error strings |
+| CJK faces are chosen, not guessed (7.5) | The app selects a Japanese face in the `ja` locale rather than relying on GDI font linking, whose fallback differs between Yu Gothic, Meiryo and MS Gothic |
+
+**What the catalog gate caught on its first run.** The English singular forms spelled out
+"1 note" and "1 channel" while the Japanese ones used `{count}`. A caller satisfying English would
+therefore have left a literal `{count}` on screen in Japanese. The rule that fixes it is the general
+one: both languages must take the same substitution set, and a singular differs in wording, not in
+which values it needs.
+
+**Still to do.** The window title, the song-list heading, the transport's readouts, the pane header and
+the action buttons are wired. The transient status messages are in the catalog but not yet all routed
+through it; they are mechanical and are being moved as those code paths are next touched.
+
+**Edge 1 (the format/encoding bridge, 7.1) is not yet done.** PSF tag text is in the system code page,
+not UTF-8, so a Japanese PSF tag must be decoded on the way in and re-encoded on the way out. This is
+the part of localization that touches the format layer, and it is the next piece of this plan rather
+than a cosmetic follow-up.
+
+**Edge 2 (IME text input, 7.1) is not started**, and remains the reason OQ-1 is unresolved: editing
+song titles needs a real IME, and IME handling is the first measured criterion for the toolkit decision.

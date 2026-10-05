@@ -1,7 +1,8 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved; Phase 1 well under way. Gate suite 14/14 GREEN in BOTH Release
+**Status: Phase 0 (design) approved; Phase 1 well under way. Gate suite 16/16 GREEN in BOTH Release
 and Debug.** M1 (container), M2 (decode), M5 (encoder, G2), M6 (SPU DSP) are complete and verified.
+The editing interface (docs/09 U1–U6, and U7's meter half) is built and running.
 
 **The decoder is complete.** The previously recorded 78.8% coverage — and then 21.2% unmodelled — was
 a single bug: `0xC9 LoopUntil` was treated as the end of a track rather than a counted loop, so
@@ -22,13 +23,24 @@ documented unit) and **reverb** (no reverb engine). Both are blocked on the emul
 built and runs the driver cleanly but **cannot yet play a song** — a MiniPSF's own overlay is pure
 data, and nothing calls the driver's "start sequence" entry. See docs/08 §8.2.1.
 
-**Still missing:** English/Japanese localization (an approved Phase 1 requirement, untouched), note
-insertion and deletion, vibrato and reverb, and the two-pane editing interface specified in docs/09.
+**The interface is the one the user specified** (docs/09): an upper pane of channel rows each carrying a
+zoomed-out summary of its whole track, a lower pane showing the selected region's notation (shift+click
+adds more), a movable divider, per-pane zoom and scrollbars, a measure ruler, and a **transport ribbon at
+the top** showing the sequence's own tempo and time signature — and the meter is **editable**, proved to
+the byte: 4/4 → 3/4 changes exactly one byte, 4/4 → 6/8 exactly two, both one the edit intended.
 
-Gates: **14 of 14 passing in Release and Debug** — G1, M2 decode, M2 golden digest, G2 round-trip,
-decoder coverage, robustness, unit known-answers, edit undo, the five SPU DSP tests, and the audio
-ring buffer. `tools/verify_both.ps1` runs both configurations in one command, because a gate green in
-Release alone once hid an out-of-bounds read for eight rounds.
+**Localization exists** (docs/07): `locales/en.txt` and `locales/ja.txt` are the source of truth,
+`tools/locgen` transcribes them, and `tests/loc_catalog.cpp` **fails when Japanese is incomplete** —
+never a silent English fallback. F2 switches language in the app. 371 assertions; it caught a real
+placeholder bug the first time it ran.
+
+**Still missing:** note insertion and deletion, tempo editing (which needs multi-tempo playback),
+vibrato and reverb, and the remaining status strings still being moved into the catalog.
+
+Gates: **16 of 16 passing in Release and Debug** — G1, M2 decode, M2 golden digest, G2 round-trip,
+decoder coverage, robustness, unit known-answers, edit undo, song layout, loc catalog, the five SPU DSP
+tests, and the audio ring buffer. `tools/verify_both.ps1` runs both configurations in one command,
+because a gate green in Release alone once hid an out-of-bounds read for eight rounds.
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
