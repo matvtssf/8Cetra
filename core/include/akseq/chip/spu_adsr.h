@@ -98,11 +98,24 @@ inline constexpr std::int32_t kEnvelopeMax = 0x7FFF;
 
 // One linear/exponential ramp segment. Exposed separately from the state machine because the same
 // generator also drives the volume sweep registers, and because it is the part worth unit-testing.
+//
+// The model is [S1]'s rate equation in its literal form:
+//
+//     cycles = 1 << max(0, shift - 11)          samples between level updates
+//     step   = stepValue << max(0, 11 - shift)  how far the level moves per update
+//     level  = level + step                     applied once per `cycles` samples, saturated 0..7FFF
+//
+// so a larger shift means a finer but more frequent-step ramp and the overall slope stays comparable.
+// For exponential increase, [S1] quadruples `cycles` above 0x6000. Since with a coarse step the
+// interval is already one sample, that quartering is instead applied to the STEP in that case,
+// decided once at reset() rather than compounded per update — compounding it drives the step to zero
+// and stalls the attack part-way up, which an earlier version of this file did and test_spu_adsr now
+// guards against.
 struct Ramp {
-  std::int32_t counter = 0;
-  std::uint16_t counterIncrement = 0;  // 0 means "this segment never updates"
+  std::uint32_t counter = 0;  // samples elapsed in the current update interval
+  std::uint32_t cycles = 1;   // samples per update; 0 means "this segment never updates"
   std::int32_t step = 0;
-  std::uint8_t rate = 0;   // shift<<2 | step, as used by the rate equations
+  std::uint8_t rate = 0;  // shift<<2 | step, as used by the rate equations
   bool decreasing = false;
   bool exponential = false;
 

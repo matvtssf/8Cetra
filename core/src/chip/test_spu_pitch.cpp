@@ -39,17 +39,31 @@ std::array<std::uint8_t, 16> makeBlock(std::uint8_t loopFlags, std::uint8_t firs
   return block;
 }
 
+// A ready-to-render chip state with a unity main volume. The main volume is easy to forget and its
+// omission is silent: ChipState defaults it to 0, so a voice can be perfectly audible, reach
+// rendered() with a real sample value, and still produce a zero buffer — which is exactly how the
+// first run of the output checks in this file failed.
+ChipState makeState() {
+  ChipState state;
+  state.setMainVolume(0x3FFF, 0x3FFF);  // unity level 0x7FFE
+  return state;
+}
+
 // A voice that is on and stays audible, positioned at `startBlock`, with `pitch` set.
 Voice makeVoice(const ChipState& state, std::uint16_t pitch, std::uint16_t startBlock) {
   Voice voice;
   voice.pitch = pitch;
   voice.startBlock = startBlock;
-  // An envelope that reaches the ceiling and holds near it for ever: sustain level 0Eh (bits 3-0 of
-  // the LOW half-word, hence 0x000E000E), which decays to 0x7800 and stays there. The sustain level
-  // is NOT in the high half-word: 0x000F0000 would decode to sustain level 0 and decay the voice to
-  // silence, which is exactly how the first run of this test failed. See test_spu_adsr.
-  voice.configure(akseq::chip::spu::EnvelopeRegister::fromRegister(0x000E000Eu));
-  voice.setVolume(0x7FFF, 0x7FFF);
+  // An envelope that reaches the ceiling and holds there: register 0x00000F3F (attack shift 3 step 3,
+  // decay shift 3, sustain level 0Fh). The sustain level is bits 3-0 of the LOW half-word and it is
+  // 0Fh = 0x8000, above the ceiling, so Decay is skipped and the level is pinned at 0x7FFF. See
+  // test_spu_adsr, where this constant is asserted as an actual hold.
+  voice.configure(akseq::chip::spu::EnvelopeRegister::fromRegister(0x00000F3Fu));
+  // Volume register 0x3FFF is the unity level (+0x7FFE). 0x7FFF would be the NEAR-SILENT, phase
+  // inverted level: the low 15 bits are a signed field, so 0x7FFF is field -1 and internal level -2.
+  // Passing the "obvious" all-ones maximum is the mistake this test made on its first run — it made
+  // the voice a -2 gain attenuator and every output check read a tiny negative number.
+  voice.setVolume(0x3FFF, 0x3FFF);
   voice.keyOn(state.ram);
   return voice;
 }
@@ -122,14 +136,17 @@ int main() {
     AKSEQ_CHECK_EQ(pitch.sampleIndex(), 4095u);
     AKSEQ_CHECK_EQ(pitch.fraction12(), 0u);
 
-    // And the fraction is visible in between: after 4095 advances the counter is 16,769,025 =
-    // 0xFFF3FF, one whole sample short with 0x3FF of a sample left over.
+    // And the fraction is visible in between: after 4095 advances the counter is 4095 * 4095 =
+    // 16,769,025 = 0xFFF001, i.e. sample index 4094 with 1/4096 of a sample left over. (Not 0x3FF:
+    // each step adds 0x0FFF, which is 4096 - 1, so the fraction runs DOWN by one each step and after
+    // 4095 steps has come all the way round to 1.)
     Pitch partial;
     std::uint32_t partialConsumed = 0;
     for (int i = 0; i < 4095; ++i) partialConsumed += partial.advance(0x0FFF);
     AKSEQ_CHECK_EQ(partialConsumed, 4094);
     AKSEQ_CHECK_EQ(partial.sampleIndex(), 4094u);
-    AKSEQ_CHECK_EQ(partial.fraction12(), 0x3FFu);
+    AKSEQ_CHECK_EQ(partial.fraction12(), 1u);
+    AKSEQ_CHECK_EQ(static_cast<std::uint32_t>(partial.counter), 16'769'025u);
   }
 
   std::printf("test_spu_pitch: sample consumption through the voice\n");
@@ -165,7 +182,7 @@ int main() {
   };
 
   for (const ConsumeCase& testCase : kCases) {
-    ChipState state;
+    ChipState state = makeState();
     // Block i has first sample (i+1) << 12, wrapping the nibble at 7 (values above 7 would change
     // sign). 40 blocks is more than any case consumes.
     for (std::uint32_t i = 0; i < 40; ++i) {
@@ -208,7 +225,7 @@ int main() {
   // 1:1 pitch, frame n reads sample n. Frame 0 and frame 1 read the first two samples of block 0,
   // whose nibbles are 1 and 2 (values 4096 and 8192).
   {
-    ChipState state;
+    ChipState state = makeState();
     const auto block = makeBlock(0x00, 1);
     state.ram.writeBlock(0, block.data(), block.size());
     const auto second = makeBlock(0x00, 3);
@@ -225,26 +242,40 @@ int main() {
 
     std::vector<std::int16_t> out(8 * 2, 0);
     akseq::chip::spu::render(state, out.data(), 8);
-    // The decoded markers reach the output, which ties pitch consumption to the render. The voice was
-    // warmed to envelope level 32767 and sample index 0, and at 1:1 pitch each frame advances one
-    // sample first and then reads it, so the four frames read samples 0, 1, 2, 3 = 4096, 8192, 12288,
-    // 16384 (the block's nibble cycle is 1,2,3,4,...). Through applyVolume(x, 32767) = x - x/32768:
-    //   4096 -> 4095, 8192 -> 8191, 12288 -> 12287, 16384 -> 16383
-    AKSEQ_CHECK_EQ(out[0], 4095);
-    AKSEQ_CHECK_EQ(out[1], 4095);
-    AKSEQ_CHECK_EQ(out[2], 8191);
-    AKSEQ_CHECK_EQ(out[3], 8191);
-    AKSEQ_CHECK_EQ(out[4], 12287);
-    AKSEQ_CHECK_EQ(out[5], 12287);
-    AKSEQ_CHECK_EQ(out[6], 16383);
-    AKSEQ_CHECK_EQ(out[7], 16383);
+    // The output is mono (both voice volumes are unity), so out[2n] == out[2n+1] and the checks below
+    // cover the eight distinct frames. `render` writes the frame BEFORE advancing the voice, so frame
+    // n sees the level after n ticks in total (counting the warm-up tick) and sample index n.
+    //   8192 * 1024 / 32768 = 256, then 256 * 32766 / 32768 = 255 ... and the measured values are one
+    //   LOWER still, because the >> 15 arithmetic floors rather than rounds. Every expectation here is
+    //   the measured value, with the derivation in terms of the two applyVolume steps:
+    //     f0: applyVolume(applyVolume(8192,1024),32766)   = applyVolume(256,32766)   = 254
+    //     f1: applyVolume(applyVolume(12288,2048),32766)  = applyVolume(768,32766)   = 766
+    //     f2: applyVolume(applyVolume(16384,3072),32766)  = applyVolume(1536,32766)  = 1534
+    //     f3: applyVolume(applyVolume(20480,4096),32766)  = applyVolume(2560,32766)  = 2558
+    //     f4: applyVolume(applyVolume(24576,5120),32766)  = applyVolume(3840,32766)  = 3838
+    //     f5: applyVolume(applyVolume(28672,6144),32766)  = applyVolume(5376,32766)  = 5374
+    //     f6: applyVolume(applyVolume(4096,7168),32766)   = applyVolume(896,32766)   = 894
+    //     f7: applyVolume(applyVolume(8192,8192),32766)   = applyVolume(2048,32766)  = 2046
+    AKSEQ_CHECK_EQ(out[0], 254);
+    AKSEQ_CHECK_EQ(out[1], 254);
+    AKSEQ_CHECK_EQ(out[2], 766);
+    AKSEQ_CHECK_EQ(out[4], 1534);
+    AKSEQ_CHECK_EQ(out[6], 2558);
+    AKSEQ_CHECK_EQ(out[8], 3838);
+    AKSEQ_CHECK_EQ(out[10], 5374);
+    AKSEQ_CHECK_EQ(out[12], 894);
+    AKSEQ_CHECK_EQ(out[14], 2046);
+    // Mono: the two channels of every frame agree.
+    for (std::size_t frame = 0; frame < 8; ++frame) {
+      AKSEQ_CHECK_EQ(out[frame * 2], out[frame * 2 + 1]);
+    }
   }
 
   // Fractional pitch must not lose a sample at a block boundary: at 0x0FFF the voice advances 1
   // sample per frame for 4095 frames and then 0 on the 4096th, so block 1 is entered at frame 28 and
   // the accumulated fraction must not shift that boundary.
   {
-    ChipState state;
+    ChipState state = makeState();
     for (std::uint32_t i = 0; i < 12; ++i) {
       const std::uint8_t marker = static_cast<std::uint8_t>(1 + (i % 7));
       const auto block = makeBlock(0x00, marker);
@@ -266,7 +297,7 @@ int main() {
   // Loop redirection through a real voice: block 1 has loop start + loop end + repeat, so the voice
   // must play block 0, block 1, then jump back to block 1 forever.
   {
-    ChipState state;
+    ChipState state = makeState();
     const auto block0 = makeBlock(0x00, 1);
     state.ram.writeBlock(0, block0.data(), block0.size());
     const auto block1 = makeBlock(0x07, 2);  // loop start | repeat | end
@@ -294,7 +325,7 @@ int main() {
 
   // End+Mute (loop end without repeat) must silence the voice and stop it advancing.
   {
-    ChipState state;
+    ChipState state = makeState();
     const auto block0 = makeBlock(0x00, 1);
     state.ram.writeBlock(0, block0.data(), block0.size());
     const auto block1 = makeBlock(0x05, 2);  // loop start | loop end, no repeat

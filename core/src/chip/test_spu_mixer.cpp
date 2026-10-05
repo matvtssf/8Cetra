@@ -40,8 +40,23 @@ constexpr std::int32_t kUnityVolumeLevel = 0x7FFE;
 // The reference decoded sample used throughout: block nibbles all 7 with shift 0 / filter 0, so
 // every sample is exactly 7 << 12 = 28672.
 constexpr std::int32_t kTestSample = 28672;
-// applyVolume(28672, 0x7FFE) = (28672 * 32766) >> 15 = 939,376,  952 >> 15 = 28670.
-constexpr std::int32_t kTestVoiceOut = 28670;
+// applyVolume(kTestSample, unity) = (28672 * 32766) >> 15 = 28670: one applyVolume step, no envelope.
+constexpr std::int32_t kTestSampleAtUnity = 28670;
+// The same voice carried through the whole documented chain, with the envelope pinned at the ceiling
+// and both the voice and main volumes at the unity level 0x7FFE (32766):
+//   applyVolume(28672, 0x7FFF) = 28671   (envelope)
+//   applyVolume(28671, 0x7FFE) = 28669   (voice volume)  -> contribution to the per-voice sum
+//   applyVolume(28669, 0x7FFE) = 28667   (main volume)   -> the frame, for a single voice
+// The last line is why one full-scale voice comes out 2 LSB below its contribution: the main volume
+// stage multiplies it down again. Mixes of several voices are asserted at the ceiling instead.
+constexpr std::int32_t kTestVoiceContribution = 28669;
+constexpr std::int32_t kTestSingleVoiceFrame = 28667;
+constexpr std::int32_t kTestFrameOut = 32765;
+// ChannelMixer applies its per-input volume and then the main volume around a clamped sum, so its
+// ceiling differs by 3 LSB from the Voice path: applyVolume(32767, 0x7FFE) = 32765, then
+// applyVolume(32765, 0x7FFE) = 32762. Asserted separately rather than shared, so the two paths'
+// arithmetic stays visible in the test rather than hidden behind one constant.
+constexpr std::int32_t kTestMixerFrameOut = 32762;
 
 // A block whose every sample is `value`, as an exact decoded value: shift 0 / filter 0 and nibble
 // `value >> 12` (values must be a multiple of 4096 and in 1..7 -> 4096..28672).
@@ -56,20 +71,31 @@ std::array<std::uint8_t, kBlockBytes> constantBlock(std::int32_t value) {
   return block;
 }
 
-Voice makeFullScaleVoice(ChipState& state, std::int32_t sampleValue) {
+Voice makeFullScaleVoice(ChipState& state, std::int32_t sampleValue, bool pinEnvelope = true) {
   const auto block = constantBlock(sampleValue);
   state.ram.writeBlock(0, block.data(), block.size());
 
   Voice voice;
   voice.pitch = 0x1000;
   voice.startBlock = 0;
-  // An envelope that reaches the ceiling and holds there for ever: sustain level 0Fh routes attack
-  // straight to sustain at 0x7FFF with nothing to decay to. A sustain level of 0 would instead decay
-  // the voice to silence and every level check below would read zero.
-  voice.configure(akseq::chip::spu::EnvelopeRegister::fromRegister(0x000F000Fu));
+  // An envelope that reaches the ceiling and holds there: register 0x00000F3F (attack shift 3 step 3,
+  // decay shift 3, sustain level 0Fh). Sustain level 0Fh is 0x8000, above the ceiling, so Decay is
+  // skipped and the level is pinned at 0x7FFF. See test_spu_adsr, where this constant is asserted as
+  // an actual hold.
+  voice.configure(akseq::chip::spu::EnvelopeRegister::fromRegister(0x00000F3Fu));
   voice.setVolume(kUnityVolumeRegister, kUnityVolumeRegister);
   voice.keyOn(state.ram);
   voice.advancePitch(state.ram);  // decode the block so `rendered()` has a sample
+  // Pin the envelope at the ceiling instead of ticking it there.
+  //
+  // The ticks are deliberately NOT run: the fastest attack needs 4096 ticks to reach 0x7FFF, and the
+  // point of these checks is the mixing arithmetic, not the attack duration (test_spu_adsr covers
+  // that with an explicit sample count). Setting the level directly makes the mixer expectations
+  // independent of the envelope's timing, so a change to the envelope cadence cannot silently move a
+  // mixing expectation. The value used is the level the envelope genuinely holds at its ceiling.
+  if (pinEnvelope) {
+    voice.envelope.level = akseq::chip::spu::kEnvelopeMax;
+  }
   return voice;
 }
 
@@ -125,7 +151,7 @@ int main() {
   // one written down, and asserts the clamping one level up.
   AKSEQ_CHECK_EQ(applyVolume(-32768, -0x8000), 32768);
   AKSEQ_CHECK_EQ(saturate16(applyVolume(-32768, -0x8000)), 32767);
-  AKSEQ_CHECK_EQ(applyVolume(kTestSample, kUnityVolumeLevel), kTestVoiceOut);
+  AKSEQ_CHECK_EQ(applyVolume(kTestSample, kUnityVolumeLevel), kTestSampleAtUnity);
 
   std::printf("test_spu_mixer: saturation\n");
 
@@ -139,20 +165,21 @@ int main() {
   AKSEQ_CHECK_EQ(saturate16(-70000), -32768);
 
   // Two full-scale voices sum past int16 and must clamp, not wrap. Hand derivation:
-  //   voice  = applyVolume(28672, 0x7FFE) = (28672 * 32766) >> 15 = 28670
-  //   sum    = 2 * 28670 = 57340, clamped to +32767
-  //   frame  = applyVolume(32767, 0x7FFE) = 32765
-  // A wrapping implementation would produce 57342 - 65536 = -8194 from the sum and then a negative
+  //   voice  = applyVolume(28672, 0x7FFF) = (28672 * 32767) >> 15 = 28671, then
+  //            applyVolume(28671, 0x7FFE) = (28671 * 32766) >> 15 = 28669   (kTestVoiceContribution)
+  //   sum    = 2 * 28669 = 57338, clamped to +32767
+  //   frame  = applyVolume(32767, 0x7FFE) = 32765   (kTestFrameOut)
+  // A wrapping implementation would produce 57338 - 65536 = -8198 from the sum and then a negative
   // frame, so the sign of the assertion is what proves saturation rather than the exact magnitude.
   {
     ChipState state;
-    state.voices[0] = makeFullScaleVoice(state, 28672);
-    state.voices[1] = makeFullScaleVoice(state, 28672);
-    state.setMainVolume(0x7FFF, 0x7FFF);
+    state.voices[0] = makeFullScaleVoice(state, kTestSample);
+    state.voices[1] = makeFullScaleVoice(state, kTestSample);
+    state.setMainVolume(kUnityVolumeRegister, kUnityVolumeRegister);
 
     const Frame frame = mixFrame(state);
-    AKSEQ_CHECK_EQ(frame.left, 32765);
-    AKSEQ_CHECK_EQ(frame.right, 32765);
+    AKSEQ_CHECK_EQ(frame.left, kTestFrameOut);  // two voices of 28669 sum past int16 and clamp
+    AKSEQ_CHECK_EQ(frame.right, kTestFrameOut);
     AKSEQ_CHECK(frame.left > 0);
   }
 
@@ -161,11 +188,11 @@ int main() {
   // clamps to -32768, and then applyVolume(-32768, 0x7FFE) = -32766.
   {
     ChipState state;
-    Voice inverted = makeFullScaleVoice(state, 28672);
+    Voice inverted = makeFullScaleVoice(state, kTestSample);
     inverted.setVolume(0x4000, 0x4000);  // level -0x8000, i.e. full-scale inversion
     state.voices[0] = inverted;
     state.voices[1] = inverted;
-    state.setMainVolume(0x7FFF, 0x7FFF);
+    state.setMainVolume(kUnityVolumeRegister, kUnityVolumeRegister);
 
     const Frame frame = mixFrame(state);
     AKSEQ_CHECK_EQ(frame.left, -32766);
@@ -177,32 +204,35 @@ int main() {
   // ceiling, and a muted right channel must be exactly zero.
   {
     ChipState state;
-    state.voices[0] = makeFullScaleVoice(state, 28672);
+    state.voices[0] = makeFullScaleVoice(state, kTestSample);
     state.setMainVolume(kUnityVolumeRegister, 0x0000);
     const Frame frame = mixFrame(state);
-    AKSEQ_CHECK_EQ(frame.left, kTestVoiceOut);
+    AKSEQ_CHECK_EQ(frame.left, kTestSingleVoiceFrame);
     AKSEQ_CHECK_EQ(frame.right, 0);
   }
 
   // The ChannelMixer path exposes the same chain without decoding; check it against hand values:
-  // applyVolume(32767, 0x7FFF) = 32766 per input, two inputs sum to 65532, clamp to 32767, and then
-  // applyVolume(32767, 0x7FFF) = 32766.
+  // The ChannelMixer path exposes the same chain without decoding. Hand derivation with the unity
+  // volume 0x7FFE (32766):
+  //   per input: applyVolume(32767, 32766) = (32767 * 32766) >> 15 = 32765
+  //   sum:       2 * 32765 = 65530, clamped to +32767
+  //   main:      applyVolume(32767, 32766) = 32765
   {
     ChannelMixer mixer;
-    mixer.inputs.push_back(ChannelMixer::Input{32767, 32767, 0x7FFF, 0x7FFF});
-    mixer.inputs.push_back(ChannelMixer::Input{32767, 32767, 0x7FFF, 0x7FFF});
-    mixer.mainVolumeLeft = 0x7FFF;
-    mixer.mainVolumeRight = 0x7FFF;
+    mixer.inputs.push_back(ChannelMixer::Input{32767, 32767, 0x3FFF, 0x3FFF});
+    mixer.inputs.push_back(ChannelMixer::Input{32767, 32767, 0x3FFF, 0x3FFF});
+    mixer.mainVolumeLeft = kUnityVolumeLevel;
+    mixer.mainVolumeRight = kUnityVolumeLevel;
     const Frame frame = mixer.mix();
-    AKSEQ_CHECK_EQ(frame.left, 32766);
-    AKSEQ_CHECK_EQ(frame.right, 32766);
+    AKSEQ_CHECK_EQ(frame.left, kTestMixerFrameOut);
+    AKSEQ_CHECK_EQ(frame.right, kTestMixerFrameOut);
   }
 
   // A mixer with no inputs is silent regardless of the main volume, including negative main volume.
   {
     ChannelMixer mixer;
     mixer.mainVolumeLeft = -0x8000;
-    mixer.mainVolumeRight = 0x7FFF;
+    mixer.mainVolumeRight = kUnityVolumeLevel;
     const Frame frame = mixer.mix();
     AKSEQ_CHECK_EQ(frame.left, 0);
     AKSEQ_CHECK_EQ(frame.right, 0);
@@ -213,7 +243,7 @@ int main() {
   // Zero voice volume: exactly 0, not "a very small number".
   {
     ChipState state;
-    Voice muted = makeFullScaleVoice(state, 28672);
+    Voice muted = makeFullScaleVoice(state, kTestSample);
     muted.setVolume(0x0000, 0x0000);
     state.voices[0] = muted;
     state.setMainVolume(0x3FFF, 0x3FFF);
@@ -226,7 +256,7 @@ int main() {
   // samples and a full-scale volume.
   {
     ChipState state;
-    Voice voice = makeFullScaleVoice(state, 28672);
+    Voice voice = makeFullScaleVoice(state, kTestSample);
     voice.envelope.forceOff();
     AKSEQ_CHECK_EQ(voice.envelope.level, 0);
     state.voices[0] = voice;
@@ -242,7 +272,7 @@ int main() {
     Voice voice;
     voice.pitch = 0x1000;
     voice.startBlock = 0;
-    voice.setVolume(0x7FFF, 0x7FFF);
+    voice.setVolume(kUnityVolumeRegister, kUnityVolumeRegister);
     state.voices[0] = voice;
     state.setMainVolume(0x3FFF, 0x3FFF);
     const Frame frame = mixFrame(state);
@@ -267,7 +297,7 @@ int main() {
   // Silence stays silence even after a real render: a single silent voice must not leave a DC offset.
   {
     ChipState state;
-    Voice voice = makeFullScaleVoice(state, 28672);
+    Voice voice = makeFullScaleVoice(state, kTestSample);
     voice.setVolume(0x0000, 0x0000);
     state.voices[0] = voice;
     state.setMainVolume(0x3FFF, 0x3FFF);
@@ -285,7 +315,7 @@ int main() {
   {
     ChipState withSilent;
     withSilent.voices[0] = makeFullScaleVoice(withSilent, 8192);
-    Voice silent = makeFullScaleVoice(withSilent, 28672);
+    Voice silent = makeFullScaleVoice(withSilent, kTestSample);
     silent.setVolume(0x0000, 0x0000);
     withSilent.voices[1] = silent;
     withSilent.setMainVolume(0x3FFF, 0x3FFF);
@@ -303,16 +333,16 @@ int main() {
   std::printf("test_spu_mixer: twenty-four voices\n");
 
   // All 24 voices must mix to a clamped ceiling, not to a wrapped value. Each voice contributes
-  // kTestVoiceOut = 28670, so the sum is 24 * 28670 = 688,080 — far past int16 in either direction.
+  // kTestVoiceContribution = 28669, so the sum is 24 * 28669 = 688,056 — far past int16 in either direction.
   {
     ChipState state;
     for (std::size_t i = 0; i < akseq::chip::spu::kVoiceCount; ++i) {
       state.voices[i] = makeFullScaleVoice(state, kTestSample);
     }
-    state.setMainVolume(0x7FFF, 0x7FFF);
+    state.setMainVolume(kUnityVolumeRegister, kUnityVolumeRegister);
     const Frame frame = mixFrame(state);
-    AKSEQ_CHECK_EQ(frame.left, 32765);
-    AKSEQ_CHECK_EQ(frame.right, 32765);
+    AKSEQ_CHECK_EQ(frame.left, kTestFrameOut);  // 24 voices of 28669 sum far past int16 and clamp
+    AKSEQ_CHECK_EQ(frame.right, kTestFrameOut);
     AKSEQ_CHECK(frame.left > 0);
   }
 

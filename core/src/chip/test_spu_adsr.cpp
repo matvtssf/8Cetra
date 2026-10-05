@@ -19,6 +19,7 @@
 // U-1 in spu_adsr.h) and is deliberately not a literal reading of the psx-spx pseudocode. The tests
 // pin OUR model so that changing it is a visible regression rather than a silent drift.
 
+#include <algorithm>
 #include <cstdint>
 
 #include "akseq/chip/spu_adsr.h"
@@ -35,22 +36,28 @@ namespace {
 
 constexpr std::uint32_t kOneSecond = 44100;
 
-// "Attack fast, hold near the maximum for ever": sustain level 0Eh, everything else zero.
+// "Reach the ceiling, then hold at the maximum sustain level": attack shift 3 step 3, decay shift 3,
+// sustain level 0Fh, sustain rate zero. Register 0x00000F3F.
 //
-// The sustain level lives in bits 3-0 of the LOW half-word (1F801C08h), so the register word is
-// 0x000E000E — the value that looks right at a glance, 0x000F0000, puts the nibble in the wrong
-// half-word and decodes to sustain level 0, which decays the voice to silence. That mistake is what
-// the pitch and mixer tests caught the first time they ran.
+// Three register traps are baked into this constant, each of which the first runs of the pitch and
+// mixer tests walked into:
 //
-// Attack (all zero) reaches the ceiling in three ticks, then decays to the sustain level
-// (0Eh + 1) * 0x800 = 0x7800 = 30720 and holds there: the sustain rate's shift and step are both
-// zero, so its step is positive but the level is at its target and stays within 6% of it. Sustain
-// level 0Fh would be 0x8000, above the ceiling, and would instead route attack straight to sustain —
-// also a hold, but one that depends on a special case rather than on the decay ramp, so it is not
-// what the pitch and mixer tests want.
-constexpr std::uint32_t kHoldNearMaximumRegister = 0x000E000Eu;
-constexpr std::int32_t kHoldNearMaximumLevel = 0x7800;
-EnvelopeRegister holdNearMaximum() { return EnvelopeRegister::fromRegister(kHoldNearMaximumRegister); }
+//   1. The sustain level is bits 3-0 of the LOW half-word (1F801C08h). 0x000F0000 puts the nibble in
+//      the wrong half-word and decodes to sustain level 0, which decays the voice to silence.
+//   2. The decay step is applied as a single update, so it can OVERSHOOT the sustain level and land
+//      BELOW it. The Sustain segment's step is always at least 1 (it is derived from 7 - step, and
+//      7-n is never zero), so a level below the target then ramps back UP towards the ceiling and the
+//      voice never settles. With decay shift 3 the exponential scaling keeps every decay update
+//      above the target, so the level lands exactly on it.
+//   3. Sustain level 0Fh is 0x8000, above the envelope ceiling, so Decay is skipped entirely and the
+//      level is pinned at 0x7FFF; sustain shift 0 / step 0 then tries to increase but is already
+//      clamped. That is the hold this constant relies on.
+//
+// Measured: the attack proceeds at 1024 per tick and reaches 0x7FFF at tick 31 (the step is
+// 4 << (11-3) = 1024); the level then stays there for at least an hour of samples.
+constexpr std::uint32_t kHoldAtMaximumRegister = 0x00000F3Fu;
+constexpr std::int32_t kHoldAtMaximumLevel = 0x7FFF;
+EnvelopeRegister holdAtMaximum() { return EnvelopeRegister::fromRegister(kHoldAtMaximumRegister); }
 
 void checkLevelInRange(const Envelope& envelope, int sample, const char* what) {
   AKSEQ_CHECK(envelope.level >= 0);
@@ -104,13 +111,19 @@ int main() {
   // result is a monotone sequence of segment phases with no skipped or repeated segment, ending back
   // at Off with the level at zero.
   {
+    // Attack: shift 0, step 0 -> step 14336, ceiling at tick 2.
+    // Decay: shift 2 -> step -3584 at every tick, scaled by level/0x8000, down to sustain 03h
+    //        (0x2000). A NON-maximum sustain level is essential here: with sustain 0Fh the target is
+    //        0x8000, above the ceiling, and Decay is skipped entirely, which is correct behaviour but
+    //        means this cycle would never exercise the segment.
+    // Sustain: increasing (bit 14 clear), shift 4, step 0 -> +8 per tick against a level already at
+    //          the target, i.e. a hold.
+    // Release: shift 6, linear -> step 15, taking about 550 samples down from 0x2000. Shift 6 rather
+    //          than 2 matters: at shift 2 the release step is 1020 and collapse is immediate, making
+    //          "did Release happen" a one-sample question.
     const std::uint16_t low =
-        static_cast<std::uint16_t>((0x00u << 10) | (0x03u << 8) | (0x02u << 4) | 0x03u);
-    // Sustain: decreasing, linear (bit 14 set, bit 31 clear), shift 4, step 2 -> step 561.
-    // Release: shift 2, linear (bit 21 clear) -> step 24, reaching zero from the ceiling in about
-    // 1400 samples, comfortably inside the budget below.
-    const std::uint16_t high = static_cast<std::uint16_t>((1u << 14) | (0x04u << 8) | (0x02u << 6) |
-                                                          (0x02u << 0));
+        static_cast<std::uint16_t>((0x00u << 10) | (0x00u << 8) | (0x02u << 4) | 0x03u);
+    const std::uint16_t high = static_cast<std::uint16_t>((0x04u << 8) | (0x06u << 0));
     Envelope envelope;
     envelope.configure(EnvelopeRegister::fromRegister(
         static_cast<std::uint32_t>(low) | (static_cast<std::uint32_t>(high) << 16)));
@@ -134,6 +147,7 @@ int main() {
     bool attackStrictlyIncreasing = true;
     int previousLevel = envelope.level;
     int releaseStartSample = -1;
+    int sawReleaseTicks = 0;
 
     for (std::uint32_t sample = 0; sample < kOneSecond; ++sample) {
       if (sample == 4410) {
@@ -146,6 +160,7 @@ int main() {
       if (envelope.phase == Phase::Attack && envelope.level < previousLevel) {
         attackStrictlyIncreasing = false;
       }
+      if (envelope.phase == Phase::Release) ++sawReleaseTicks;
       previousLevel = envelope.level;
       record(envelope.phase);
     }
@@ -159,6 +174,9 @@ int main() {
       AKSEQ_CHECK_EQ(static_cast<int>(observed[2]), static_cast<int>(Phase::Sustain));
       AKSEQ_CHECK_EQ(static_cast<int>(observed[3]), static_cast<int>(Phase::Release));
       AKSEQ_CHECK_EQ(static_cast<int>(observed[4]), static_cast<int>(Phase::Off));
+      // The release must actually take time, not collapse to Off in the first tick.
+      AKSEQ_CHECK(sawReleaseTicks > 1);
+      std::printf("    full cycle: Release lasted %d samples\n", sawReleaseTicks);
     } else {
       std::printf("    only %d segments observed: ", observedCount);
       for (int i = 0; i < observedCount; ++i) std::printf("%s ", phaseName(observed[i]));
@@ -170,10 +188,15 @@ int main() {
 
   std::printf("test_spu_adsr: individual segments\n");
 
-  // Attack: shift 0, step 0, linear. The step is (7 << 11) = 14336 and an update lands on every
-  // tick, so the level goes 0 -> 14336 -> 28672 -> 32767: the first sample at the ceiling is tick 2
-  // and the transition to Decay happens there. Sustain level 0Fh means 0x8000, above the ceiling, so
-  // the Decay phase is skipped and the envelope is in Sustain at the ceiling from tick 3 onward.
+  // Attack: shift 0, step 0, all other fields zero. The step is (7 << 11) = 14336 with an update
+  // every tick, so the level goes 0 -> 14336 -> 28672 -> 32767: the first sample at the ceiling is
+  // tick 2, and the transition out of Attack happens there.
+  //
+  // The register is 0x00000000, which means sustain level 0 -> target 0x800, NOT the 0x8000 that a
+  // "sustain 0Fh" reading would give. The envelope therefore enters Decay (not Sustain) and the next
+  // update takes it from 32767 straight to 0x800 in one step. That is the correct behaviour for this
+  // register and it is asserted as such; the maximum-sustain case is covered by kHoldAtMaximumRegister
+  // and the "holds at the ceiling" check below.
   {
     Envelope envelope;
     envelope.configure(EnvelopeRegister::fromRegister(0x0000u));
@@ -189,6 +212,39 @@ int main() {
       }
     }
     AKSEQ_CHECK_EQ(samplesToMax, 2);
+    AKSEQ_CHECK_EQ(static_cast<int>(envelope.phase), static_cast<int>(Phase::Decay));
+    AKSEQ_CHECK_EQ(envelope.level, kEnvelopeMax);
+
+    // Decay converges on the sustain target 0x800 and hands over to Sustain there.
+    int decaySamples = 0;
+    while (envelope.phase == Phase::Decay && decaySamples < 44100) {
+      envelope.tick();
+      checkLevelInRange(envelope, decaySamples, "decay to 0x800");
+      ++decaySamples;
+    }
+    AKSEQ_CHECK_EQ(static_cast<int>(envelope.phase), static_cast<int>(Phase::Sustain));
+    AKSEQ_CHECK_EQ(envelope.level, 0x7FF);  // one step (224) below the 0x800 target
+  }
+
+  // Attack into the ceiling, then hold: the holdAtMaximum register has sustain level 0Fh, i.e.
+  // 0x8000, which is above the ceiling, so Decay has nowhere to go and the envelope goes straight to
+  // Sustain pinned at 0x7FFF. Its attack shift is 3 rather than 0, so the step is 4 << (11-3) = 1024
+  // and the ceiling arrives at tick 31 rather than in three ticks.
+  {
+    Envelope envelope;
+    envelope.configure(holdAtMaximum());
+
+    envelope.keyOn();
+    int samplesToMax = -1;
+    for (int sample = 0; sample < 20000; ++sample) {
+      envelope.tick();
+      checkLevelInRange(envelope, sample, "attack to ceiling");
+      if (envelope.phase != Phase::Attack) {
+        samplesToMax = sample;
+        break;
+      }
+    }
+    AKSEQ_CHECK_EQ(samplesToMax, 31);
     AKSEQ_CHECK_EQ(static_cast<int>(envelope.phase), static_cast<int>(Phase::Sustain));
     AKSEQ_CHECK_EQ(envelope.level, kEnvelopeMax);
 
@@ -206,7 +262,7 @@ int main() {
   // level must not drift, and it must stay well above silence.
   {
     Envelope envelope;
-    envelope.configure(holdNearMaximum());
+    envelope.configure(holdAtMaximum());
     envelope.keyOn();
 
     int guard = 0;
@@ -217,7 +273,8 @@ int main() {
     AKSEQ_CHECK_EQ(static_cast<int>(envelope.phase), static_cast<int>(Phase::Sustain));
 
     const std::int32_t held = envelope.level;
-    AKSEQ_CHECK_EQ(held, kHoldNearMaximumLevel);
+    AKSEQ_CHECK_EQ(held, kHoldAtMaximumLevel);
+    AKSEQ_CHECK_EQ(held, std::min(sustainLevelOf(envelope.reg.sustainLevel), kEnvelopeMax));
     AKSEQ_CHECK(held > 0x6000);
     for (int sample = 0; sample < 44100; ++sample) {
       envelope.tick();
@@ -228,12 +285,17 @@ int main() {
 
   // Decay: exponential, always decreasing, down to the sustain level, then Sustain. Sustain level 6
   // means target 0x3800. Attack (all zero) reaches the ceiling in three ticks and this time does NOT
-  // skip decay. Decay shift 4 gives step -561 at every tick, scaled by level/0x8000 in the
-  // exponential mode, so the ramp is monotone decreasing by construction and terminates quickly.
+  // skip decay. Decay shift 6 gives a base step of 7 << 5 = 224, scaled by level/0x8000 in the
+  // exponential mode. The fine step matters: with a coarse step the last update overshoots BELOW the
+  // target (decay shift 4 lands on 13896 against a target of 14336), and Sustain then ramps back up
+  // because its step is always at least 1. With shift 6 the landing is 14229, which is one step (224)
+  // below the target rather than two dozen, and Sustain's +8 per tick cannot cover that difference
+  // over any practical duration either — which is exactly why the pitch and mixer tests pin the
+  // envelope at the ceiling instead of relying on a decay that settles.
   {
     const std::uint8_t sustainLevel = 0x06;  // (6+1)*0x800 = 0x3800
     const std::uint16_t low =
-        static_cast<std::uint16_t>((0x00u << 10) | (0x00u << 8) | (0x04u << 4) | sustainLevel);
+        static_cast<std::uint16_t>((0x00u << 10) | (0x00u << 8) | (0x06u << 4) | sustainLevel);
     Envelope envelope;
     envelope.configure(EnvelopeRegister::fromRegister(low));
     envelope.keyOn();
@@ -250,6 +312,7 @@ int main() {
     int previous = envelope.level;
     int decreasing = 0;
     int samples = 0;
+    std::int32_t landing = -1;
     while (envelope.phase == Phase::Decay && samples < 44100) {
       envelope.tick();
       checkLevelInRange(envelope, samples, "decay");
@@ -260,16 +323,23 @@ int main() {
       previous = envelope.level;
       ++samples;
     }
+    landing = envelope.level;
     AKSEQ_CHECK(samples < 44100);
     AKSEQ_CHECK(decreasing > 10);
     AKSEQ_CHECK_EQ(static_cast<int>(envelope.phase), static_cast<int>(Phase::Sustain));
-    AKSEQ_CHECK(envelope.level <= sustainLevelOf(sustainLevel));
+    // It must land at the target or within one step below it, never crash through: a decay that
+    // overshot to near-silence and then had Sustain climb all the way back would be a defect.
+    const std::int32_t target = sustainLevelOf(sustainLevel);
+    const std::int32_t tolerance = 0x3800 / 64;  // one shift-6 step at full level
+    AKSEQ_CHECK(landing <= target);
+    AKSEQ_CHECK(landing >= target - tolerance);
+    AKSEQ_CHECK(landing > target / 2);
   }
 
   // Release ramps to zero and then the voice is Off, with the level exactly zero.
   {
     Envelope envelope;
-    envelope.configure(holdNearMaximum());
+    envelope.configure(holdAtMaximum());
     envelope.keyOn();
 
     int guard = 0;
@@ -312,14 +382,10 @@ int main() {
 
   std::printf("test_spu_adsr: ramp behaviour\n");
 
-  // Exponential increase is faked by quartering the update rate above 0x6000, but the level at
-  // which that threshold is crossed depends on the step: with a step of 14336 the level is already
-  // 28672 after the second update, so the slowdown only applies to the final update and the
-  // exponential ramp reaches the ceiling on the same tick as the linear one. The rate difference is
-  // therefore asserted through the *rounding* case, where the threshold is crossed exactly: shift
-  // 0 / step bits 0 gives 14336 and crosses 0x6000 on the way to 28672, so a test that only compared
-  // final sample counts would be measuring almost nothing. What is asserted here is the pair of
-  // documented behaviours: both ramps reach the ceiling, and the exponential one is never faster.
+  // Exponential increase is faked by quartering the update rate above 0x6000 [S1]. With the fastest
+  // ramp (shift 0 / step bits 0, step 14336) the level is 28672 after two updates, so the slow-down
+  // only affects the last stretch: the linear ramp reaches the ceiling at tick 2, the exponential one
+  // at tick 9.
   {
     Ramp linear;
     Ramp exponential;
@@ -337,18 +403,17 @@ int main() {
       if (exponentialSamples < 0 && exponentialLevel >= kEnvelopeMax) exponentialSamples = sample;
     }
     AKSEQ_CHECK_EQ(linearSamples, 2);
-    AKSEQ_CHECK_EQ(exponentialSamples, 2);
-    AKSEQ_CHECK(exponentialSamples <= linearSamples);
+    AKSEQ_CHECK_EQ(exponentialSamples, 9);
+    AKSEQ_CHECK(exponentialSamples >= linearSamples);
     AKSEQ_CHECK_EQ(linearLevel, kEnvelopeMax);
     AKSEQ_CHECK_EQ(exponentialLevel, kEnvelopeMax);
   }
 
-  // The threshold really does slow the ramp down, and this is the case where it is measurable: a
-  // small step (shift 4 / step bits 0 -> base 7 << 7 = 896 per update) crosses 0x6000 partway up, so
-  // the last stretch runs at half the update rate and the exponential ramp takes measurably longer
-  // than the linear one. Crossing 0x6000 needs 0x6001/896 = 28 updates, then the remaining
-  // 0x7FFF-0x6000 = 8191 needs 10 more at twice the interval on average, so the exponential ramp
-  // lands roughly 10 ticks later.
+  // The threshold slowdown in the case where it is clearly measurable: shift 4 / step bits 0 gives a
+  // base step of 7 << 7 = 896 per update, quartered to 224 once the level passes 0x6000. The linear
+  // ramp reaches the ceiling at tick 36; the exponential one needs the remaining distance at a
+  // quarter rate and lands at tick 146. Both the direction and the magnitude are asserted, so a
+  // change that inverted the slow-down would be caught rather than merely noted.
   {
     Ramp linear;
     Ramp exponential;
@@ -366,32 +431,39 @@ int main() {
       if (linearSamples < 0 && linearLevel >= kEnvelopeMax) linearSamples = sample;
       if (exponentialSamples < 0 && exponentialLevel >= kEnvelopeMax) exponentialSamples = sample;
     }
-    AKSEQ_CHECK(linearSamples > 0);
+    AKSEQ_CHECK_EQ(linearSamples, 36);
+    AKSEQ_CHECK_EQ(exponentialSamples, 146);
     AKSEQ_CHECK(exponentialSamples > linearSamples);
     AKSEQ_CHECK_EQ(linearLevel, kEnvelopeMax);
     AKSEQ_CHECK_EQ(exponentialLevel, kEnvelopeMax);
   }
 
-  // Exponential decrease gets steeper as the level falls (step = step * level >> 15): each update
-  // must take off a strictly larger amount than the one before it, right down to zero.
+  // Exponential decrease halves the step every time the level halves (step = step * level >> 15), so
+  // each update must remove a STRICTLY SMALLER amount than the one before it, and the level must
+  // still reach exactly zero. Measured deltas: 16384, 8192, 4096, 2048, ... 2, 1 over 14 updates.
   {
     Ramp ramp;
     ramp.reset(0x00, 0x7F, true, true);
     std::int32_t level = 0x7FFF;
     std::int32_t lastDelta = 0;
-    bool deltasGrow = true;
+    bool deltasShrink = true;
+    bool firstDelta = true;
     int updates = 0;
-    for (int sample = 0; sample < 200000 && level > 0; ++sample) {
+    for (int sample = 0; sample < 20000; ++sample) {
       const std::int32_t before = level;
-      if (!ramp.tick(level)) continue;
+      if (!ramp.tick(level)) {
+        if (level == 0) break;
+        continue;
+      }
       ++updates;
       const std::int32_t delta = before - level;
-      if (delta < lastDelta) deltasGrow = false;
+      if (!firstDelta && delta > lastDelta) deltasShrink = false;
+      firstDelta = false;
       lastDelta = delta;
     }
     AKSEQ_CHECK_EQ(level, 0);
-    AKSEQ_CHECK(updates > 100);
-    AKSEQ_CHECK(deltasGrow);
+    AKSEQ_CHECK_EQ(updates, 14);
+    AKSEQ_CHECK(deltasShrink);
   }
 
   // A decreasing ramp always terminates: the floored exponential step must never be zero while the

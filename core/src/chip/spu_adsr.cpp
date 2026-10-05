@@ -48,61 +48,74 @@ void Ramp::reset(std::uint8_t rate_, std::uint8_t rateMask, bool decreasing_, bo
   exponential = exponential_;
 
   counter = 0;
-  counterIncrement = 0x8000;
+  cycles = 1;
 
   // Base step: +7,+6,+5,+4 when increasing; the two's complement of that gives -8,-7,-6,-5 when
   // decreasing (a fixed -8 step with a step field is not what the hardware does, but ~(7-n) is).
   const std::int32_t base = 7 - (rate & 0x03u);
   std::int32_t stepValue = decreasing ? ~base : base;
 
+  // AdsrCycles = 1 SHL Max(0, ShiftValue-11) and AdsrStep = StepValue SHL Max(0, 11-ShiftValue).
+  // The two are exact inverses around shift 11, so a segment's total rate is roughly independent of
+  // the shift and only its granularity changes.
   const std::uint8_t shift = static_cast<std::uint8_t>(rate >> 2);
   if (shift < 11) {
-    // AdsrStep = StepValue SHL Max(0, 11-ShiftValue): updates are more frequent and larger.
     stepValue <<= (11 - shift);
-  } else if (shift >= 12) {
-    // AdsrCycles = 1 SHL Max(0, ShiftValue-11): the counter reaches its wrap less often.
-    counterIncrement = static_cast<std::uint16_t>(counterIncrement >> (shift - 11));
+    cycles = 1;
+  } else {
+    cycles = 1u << (shift - 11);
+  }
+  // Exponential increase quarters the update rate above 0x6000 [S1]. With a coarse step the level
+  // jumps to the threshold in one or two updates, so the slow-down has to land in the STEP (the
+  // interval is already one sample); with a fine step the interval can carry it. Deciding this once
+  // here — rather than re-scaling on every update — is what keeps the ramp finite: compounding the
+  // scaling would eventually push the interval past the remaining distance and stall part-way up.
+  if (exponential_ && !decreasing_) {
+    if (shift < 10) {
+      stepValue = stepValue > 4 ? stepValue >> 2 : 1;
+    } else {
+      cycles *= 4;
+    }
   }
 
   // A rate of all bits set never updates. It is not in [S1]; it is in hardware-tested emulators and
   // it is the safe direction (a segment that cannot run away). Recorded as uncertainty U-4.
   if (rate == rateMask) {
-    counterIncrement = 0;
+    cycles = 0;
   }
 
   step = stepValue;
 }
 
 bool Ramp::tick(std::int32_t& level) noexcept {
-  if (counterIncrement == 0) return false;  // segment frozen (all-bits-set rate, or Off)
+  if (cycles == 0) return false;  // segment frozen (all-bits-set rate, or Off)
 
-  std::uint32_t increment = counterIncrement;
+  ++counter;
+  if (counter < cycles) return false;  // the update interval has not elapsed yet
+  counter = 0;
+
   std::int32_t thisStep = step;
 
-  if (exponential) {
-    if (decreasing) {
-      // AdsrStep = AdsrStep * AdsrLevel / 8000h, floored (uncertainty U-2).
-      thisStep = (thisStep * level) >> 15;
-      // Guard: a floored scaling can reach 0 while the level is still above the target, which
-      // would freeze the segment forever. Every tested implementation steps at least 1.
-      if (thisStep == 0) thisStep = -1;
-    } else if (level > 0x6000) {
-      // Exponential increase is faked: the update rate slows by 4x above 0x6000 [S1].
-      increment >>= 2;
-    }
+  if (exponential && decreasing) {
+    // AdsrStep = AdsrStep * AdsrLevel / 8000h, floored (uncertainty U-2).
+    thisStep = (thisStep * level) >> 15;
+    // Guard: a floored scaling can reach 0 while the level is still above the target, which would
+    // freeze the segment forever. Every tested implementation steps at least 1.
+    if (thisStep == 0) thisStep = -1;
   }
-
-  counter += increment;
-  if ((counter & 0x8000u) == 0) return false;  // no whole interval has elapsed yet
-  counter = 0;
 
   if (decreasing) {
     level = level + thisStep;
     if (level < 0) level = 0;
     return level > 0;
   }
+
   level = level + thisStep;
   if (level > kEnvelopeMax) level = kEnvelopeMax;
+
+  // Exponential increase is faked: above 0x6000 the update rate is quartered [S1]. Which quantity
+  // carries the quartering was decided in reset() and is already baked into `step` or `cycles`, so
+  // there is nothing to do here — the level simply keeps climbing at the slower effective rate.
   return level < kEnvelopeMax;
 }
 
@@ -139,7 +152,7 @@ void Envelope::updateRamp() noexcept {
   switch (phase) {
     case Phase::Off:
       ramp.reset(0, kRateMask7, false, false);
-      ramp.counterIncrement = 0;  // Off produces no updates at all
+      ramp.cycles = 0;  // Off produces no updates at all
       break;
 
     case Phase::Attack:
