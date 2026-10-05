@@ -3,73 +3,169 @@
 A music editor for Final Fantasy VII's original PlayStation soundtrack.
 
 It opens your own PSF/MiniPSF files and their `.psflib` sample library, decodes the AKAO
-sequence into an editable score, shows that score as a piano-roll sequencer, plays it back
-through an emulated PlayStation SPU using the original sample bank, and exports the edited
-result back to a valid PSF that other players can load.
+sequence into an editable score, shows that score as a two-pane piano-roll sequencer, plays it
+back through an emulated PlayStation SPU using the original sample bank, and exports the edited
+result as a valid PSF — or as a WAV.
 
-The defining constraint is **fidelity**: editing happens on a model that can be re-encoded to
-the original bytes exactly, so an untouched song round-trips byte-for-byte.
+The defining constraint is **fidelity**: editing happens on a model that re-encodes to the
+original bytes exactly, so an untouched song round-trips byte-for-byte.
 
-## Status
+## What works
 
-**Phase 0 (design) complete. Milestone M1 (PSF container) in progress.**
+This is a working desktop application, not a prototype. Verified against all 90 FF7 songs
+(96,411 notes, 245,107 events, 0 unmodelled):
 
-Nothing user-facing exists yet. The work so far:
-
-| Area | State |
+| | |
 |---|---|
-| Design dossier (`docs/`) | Complete — scope, formats, architecture, verification, roadmap, risks, localization |
-| M1 — PSF container | Read, `_lib` chain resolution, overlay flattening, byte-exact re-emit |
-| M2 onward | Not started — see `docs/05-roadmap-and-milestones.md` |
+| **Read** | PSF1 container, `_lib` chain, overlay flattening, AKAO VERSION_1_0 decode, byte-exact round-trip |
+| **Play** | Emulated SPU with the real sample bank, per-song tempo map, counted loops, the file's own `length` and `fade` |
+| **Edit** | Drag a note to change pitch; drag its edge to change duration; transpose a track or the song; insert and delete notes; change the meter; set the tempo; unlimited undo/redo |
+| **Export** | PSF, byte-diffable against the original; WAV, through the same path that playback uses |
+| **Interface** | Two-pane arrangement and notation view, transport ribbon, seek ruler, scrollbars, folder picker |
+| **Language** | English and Japanese, complete — switch with F2 |
+| **Settings** | Window geometry, language, code page and last song persist to `%APPDATA%\AkaoSequencer\settings.txt` |
+
+## What does not work yet
+
+Stated plainly, because a README that oversells is worse than none:
+
+- **Vibrato and reverb are not emulated.** 88 of the 90 songs use vibrato (`0xB4`, 1,463 events)
+  and there are 1,911 events across the three reverb opcodes (`0xC2`, `0xC3`, `0xEA`), and neither
+  affects the audio. This is the largest fidelity gap. Characterising them properly needs the
+  original driver's behaviour, which is a reverse-engineering problem — see
+  `docs/08-playback-fidelity.md`.
+- **Japanese text input (IME) is not wired up.** The Japanese interface renders correctly; you
+  cannot type Japanese into the tempo field.
+- **FF8 and FF9 AKAO are out of scope.** So are SPC import and custom sample banks.
 
 ## You must supply your own fixtures
 
 This repository contains **no** music, sample, or PSF data. FF7's music and its sample bank are
 Square Enix property, and much of the original sample material is itself sourced from commercial
-sample libraries. We do not redistribute it in any form.
+sample libraries. We do not redistribute it in any form — not even as test fixtures. The
+repository ships a hash manifest instead.
 
-The test suite needs the FF7 PSF set and its `.psflib`. Place them in `testdata/` (git-ignored):
+Put the FF7 PSF set and its `.psflib` in `FF7PSF/` (git-ignored):
 
 ```
-testdata/
+FF7PSF/
   Final Fantasy 7.psflib
   101 The Prelude.minipsf
+  102a Opening ~ Bombing Mission.minipsf
   ...
 ```
 
-Tests that need fixtures **skip loudly** when the fixtures are absent. A skipped test is never
+The directory name matters for the tests: they look in `FF7PSF/`, and a test that cannot find its
+fixtures **skips loudly** rather than passing. The app starts in `FF7PSF/` too, then remembers
+whichever folder you last opened. If your files live elsewhere, launch the app and use
+**Folder...** in the sidebar, or pass the folder on the command line.
+
+Tests that need fixtures **skip loudly** when they are absent, and a skipped test is never
 reported as a pass.
 
 ## Building
 
-Requires a C++20 compiler and CMake 3.20+. zlib is used for the system copy if present;
-otherwise a pinned zlib is fetched at configure time.
+Requires a C++20 compiler and CMake 3.20+. zlib is used from the system if present; otherwise a
+pinned zlib is fetched at configure time.
 
 ```sh
 cmake -S . -B build
 cmake --build build
 ```
 
-On Windows with Visual Studio installed, configure from a developer shell so `cl` is on `PATH`.
+The application is `build/app/akseq.exe` (Windows). Start it with no arguments — it opens the
+folder you last used, or `FF7PSF/` the first time — or pass a folder:
 
-## Usage
+```sh
+build/app/akseq.exe "D:/games/ff7-psf"
+```
+
+On Windows, configure from a Visual Studio developer shell so `cl.exe` is on `PATH`. If CMake is
+not on your `PATH` either, it ships with Visual Studio — under
+`Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe` — and `vcvars64.bat` works
+without a developer shell:
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S . -B build
+cmake --build build
+```
+
+### Running the tests
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+`tools/verify_both.ps1` builds and tests **both** Release and Debug into separate directories.
+Both configurations are required to pass: a check that only holds in one of them is not a check.
+
+## Using it
+
+Everything is clickable. The transport ribbon at the top of the right pane has buttons for
+play/stop, undo, redo, **Export WAV** and **Export PSF**. In the sidebar, **Folder...** picks a
+different song directory.
+
+**Some controls are the readouts themselves, which is not obvious:**
+
+| Click | To |
+|---|---|
+| the **BPM** number | type a tempo, then Enter (Escape cancels) |
+| the **meter** (`4/4`) | cycle through the supported meters |
+| the **ruler** above the piano roll | seek there; drag to scrub |
+
+### Keyboard
+
+| Key | Action |
+|---|---|
+| `Space` | play / stop |
+| `Insert` | insert a note before the selection, taking its time from the note before it |
+| `Delete` | remove the selected note, giving its time back to the note before it |
+| `[` / `]` | transpose the selection down / up a semitone; with `Shift`, the whole song |
+| `Ctrl+Z` | undo (`Ctrl+Shift+Z` and `Ctrl+Y` redo) |
+| `Ctrl+S` | export the edited song as a PSF |
+| `N` | cycle the playhead snap: off → beat → measure |
+| `L` | toggle looping for this song |
+| `F2` | switch language: English ↔ Japanese |
+| `F3` | cycle the tag code page: system → Shift-JIS → UTF-8 |
+| `Ctrl` `+` / `-` | zoom the notation pane; `Ctrl+Shift` zooms the arrangement |
+| `Ctrl` `0` | fit the notation to the pane |
+| arrows, `PgUp`/`PgDn` | scroll |
+| `Home` | return to the start of the song |
+
+## Command-line tools
 
 ```sh
 # Inspect one file: header, PS-X EXE fields, tags, `_lib` chain, flattened layout
-psfinfo "testdata/101 The Prelude.minipsf"
+build/tools/psfinfo.exe "FF7PSF/101 The Prelude.minipsf"
 
-# Verify the M1 acceptance gate (G1) over every MiniPSF in a directory
-psfinfo --verify testdata
+# Verify the container over every MiniPSF in a directory
+build/tools/psfinfo.exe --verify FF7PSF
+
+# Decode diagnostics, tempo maps, coverage, rendering, and the edit operations
+build/tools/psfinfo.exe --coverage FF7PSF
+build/tools/psfinfo.exe --tempo "FF7PSF/101 The Prelude.minipsf"
+build/tools/psfinfo.exe --render "FF7PSF/101 The Prelude.minipsf" 0
 ```
+
+`psfinfo --help` lists every mode. The tool and the application share the same core, so a fix
+in one is a fix in both.
 
 ## Layout
 
 ```
-core/    the engine: no UI, no toolkit types
-  include/akseq/psf/   PSF1 container (read/write)
-  src/psf/
-tools/   command-line front ends
-docs/    the design dossier — read docs/README.md first
+core/       the engine: no UI, no toolkit types
+  include/akseq/psf/     PSF1 container (read/write)
+  include/akseq/codec/   AKAO decode and re-encode
+  include/akseq/play/    the Player, the SPU, the sample bank
+  include/akseq/edit/    the edit operations and the undo stack
+  include/akseq/view/    piano-roll and song layout geometry
+  include/akseq/loc/     localization
+app/        the Windows desktop application (all platform code lives here)
+tools/      command-line front ends
+tests/      the gates
+locales/    en.txt and ja.txt, the source of truth for every user-visible string
+docs/       the design dossier — read docs/README.md first
 ```
 
 ## Documentation
@@ -77,6 +173,10 @@ docs/    the design dossier — read docs/README.md first
 Start at [docs/README.md](docs/README.md). Its decision log records every binding design
 decision, and its verification log distinguishes claims checked against primary sources from
 claims merely recalled.
+
+Two documents are worth reading before changing anything: `docs/03-architecture.md` explains why
+this is a re-synthesiser rather than an emulator, and `docs/04-verification-strategy.md` explains
+the rule that a skipped test is never a pass.
 
 ## Licence
 
