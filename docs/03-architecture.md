@@ -227,6 +227,9 @@ decision is about UI, text, and typography — not about who owns the audio thre
 
 ## 3.10 Naming
 
-The product is **Akao Sequencer**. Internal namespaces must not be AKAO-specific (`D5`): use
-`core::chip::spu`, `core::codec::akao`, `core::emu::r3000` — not `akao::spu`. Renaming later is
-churn with no benefit, and the roadmap reaches SNES.
+The product is **Akao Sequencer**. The namespace root is **`akseq`**, and component namespaces stay
+format- and chip-neutral (`D5`): `akseq::psf`, and later `akseq::codec::akao`, `akseq::chip::spu`,
+`akseq::emu::r3000` — never `akao::spu`. Renaming later is churn with no benefit, and the roadmap
+reaches SNES.
+
+Implemented as of M1: `akseq::psf`, in `core/include/akseq/psf/` and `core/src/psf/`.
