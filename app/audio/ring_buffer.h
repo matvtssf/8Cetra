@@ -108,10 +108,30 @@ class SampleRing {
     return take;
   }
 
-  // Copies audio already in memory. Used by tests, and by a producer that has its own staging
-  // block. Always all-or-nothing: if the ring cannot take the whole block, nothing is copied and
-  // the remainder is counted as overrun rather than silently accepted (see the test's exact
-  // accounting cases). `samples` must hold `frames * channels` values.
+  // Copies audio already in memory, whole or not at all. This is the API a producer should use when
+  // its own frame indexing must stay in step with what the ring holds (a sequencer, a file reader,
+  // a test harness): a refused block is retried unchanged, so the stream stays gap-free and the
+  // k-th frame out is the k-th frame in. Returns `frames` when accepted, 0 when refused.
+  //
+  // The distinction matters and is not cosmetic. With the best-effort form below, the refused tail
+  // of a partly-fitting block is gone; a producer that advanced its index by the *requested* size
+  // would then believe the ring holds frames it does not, and every later block would sit at a
+  // different offset than the producer's ledger claims. That is a producer bug, not a ring bug --
+  // which is why both forms exist and are named for what they do.
+  std::size_t tryPushFrames(const std::int16_t* samples, std::size_t frames) {
+    if (frames == 0) return 0;
+    if (frames > freeFrames()) {
+      overruns_.fetch_add(1, std::memory_order_relaxed);
+      overrunFrames_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
+      return 0;
+    }
+    return writeBlock(samples, frames);
+  }
+
+  // Copies audio already in memory, best effort: appends what fits and counts the rest as dropped.
+  // This is the device-side behaviour -- dropping the tail of one period is preferable to dropping
+  // a whole period -- and its accounting is asserted exactly by the test. A producer whose frame
+  // numbering must stay exact wants `tryPushFrames`. `samples` must hold `frames * channels`.
   std::size_t pushFrames(const std::int16_t* samples, std::size_t frames) {
     if (frames == 0) return 0;
     const std::size_t take = frames < freeFrames() ? frames : freeFrames();
@@ -120,25 +140,13 @@ class SampleRing {
       overrunFrames_.fetch_add(static_cast<std::uint64_t>(frames), std::memory_order_relaxed);
       return 0;
     }
-
-    const std::size_t w = writePos_.load(std::memory_order_relaxed);
-    const std::size_t start = w & mask();
-    const std::size_t first = take < capacityFrames_ - start ? take : capacityFrames_ - start;
-    const std::size_t second = take - first;
-
-    const std::size_t samplesFirst = first * channels_;
-    for (std::size_t i = 0; i < samplesFirst; ++i) storage_[start * channels_ + i] = samples[i];
-    if (second != 0) {
-      for (std::size_t i = 0; i < second * channels_; ++i) storage_[i] = samples[samplesFirst + i];
-    }
-
-    writePos_.store(w + take, std::memory_order_release);
-
-    if (take != frames) {
+    const std::size_t accepted = writeBlock(samples, take);
+    if (accepted != frames) {
       overruns_.fetch_add(1, std::memory_order_relaxed);
-      overrunFrames_.fetch_add(static_cast<std::uint64_t>(frames - take), std::memory_order_relaxed);
+      overrunFrames_.fetch_add(static_cast<std::uint64_t>(frames - accepted),
+                               std::memory_order_relaxed);
     }
-    return take;
+    return accepted;
   }
 
   // --- consumer side -------------------------------------------------------------------------
@@ -219,6 +227,24 @@ class SampleRing {
 
  private:
   [[nodiscard]] std::size_t mask() const { return capacityFrames_ - 1; }
+
+  // The single copy path shared by both push forms. `frames` must already fit; this does not check.
+  std::size_t writeBlock(const std::int16_t* samples, std::size_t frames) {
+    const std::size_t w = writePos_.load(std::memory_order_relaxed);
+    const std::size_t start = w & mask();
+    const std::size_t first = frames < capacityFrames_ - start ? frames : capacityFrames_ - start;
+    const std::size_t second = frames - first;
+
+    const std::size_t samplesFirst = first * channels_;
+    for (std::size_t i = 0; i < samplesFirst; ++i) storage_[start * channels_ + i] = samples[i];
+    if (second != 0) {
+      for (std::size_t i = 0; i < second * channels_; ++i) storage_[i] = samples[samplesFirst + i];
+    }
+
+    // Release: publishes the sample writes above to the consumer.
+    writePos_.store(w + frames, std::memory_order_release);
+    return frames;
+  }
 
   const unsigned channels_;
   const std::size_t capacityFrames_;  // a power of two, >= 1

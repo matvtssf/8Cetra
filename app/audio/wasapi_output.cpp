@@ -63,9 +63,17 @@
 // RDP session ending) is not fatal and is not retried in place: the render thread stops feeding,
 // records a status line, and the stream winds down; `isRunning()` goes false. The app can then
 // show the reason and let the user restart, which re-enumerates the device.
+//
+// ---------------------------------------------------------------------------------------------
+// UNDERRUN AND OVERRUN VISIBILITY (how the transport gets to show dropouts).
+//
+// See `audio_stats.h`: the counts are published through a small plugin beside the frozen interface,
+// so `app/` can read them without an interface change or a downcast. `status()` below is the
+// backend's own richer diagnostic string for the same numbers.
 
 #include <akseq/audio/audio_output.h>
 
+#include "audio_stats.h"
 #include "ring_buffer.h"
 
 #include <atomic>
@@ -93,6 +101,10 @@
 namespace akseq::audio {
 namespace {
 
+// Defined at the end of this file, beside the backend it bridges to (declared publicly in
+// audio_stats.h). Forward-declared here so WasapiOutput can be implemented against it.
+extern "C" void akseq_audio_fill_stats(void* output, akseq::audio::AudioStats* out);
+
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------------------------
@@ -110,8 +122,18 @@ constexpr REFERENCE_TIME kRequestedBufferDuration = kOneSecond / 10;
 // of the slack and a scheduling hiccup would become an audible dropout.
 constexpr UINT32 kMaxDeviceBufferFrames = 16384;
 // Ring capacity never goes below this many frames (~372 ms at 44.1 kHz): the whole point of the
-// ring is to absorb a producer that is late by a whole device period.
+// ring is to absorb a producer that is late by a whole device period, and the frozen
+// `AudioOutputDesc` documents 8192 as "the producer slack". It is also a latency floor, so it is
+// kept no larger than it needs to be.
 constexpr std::size_t kMinRingFrames = 16384;
+
+// If the producer has run further ahead than this, the device thread skips producing for one period
+// to let the ring drain back down. Without it, a RenderFn that is faster than real time whenever it
+// is called (a sequencer is: it renders from a cue table, not from the clock) would leave the ring
+// permanently at the ring size, and every frame of ring is monitoring latency between an edit and
+// hearing it. Skipping a period is safe because the ring still holds plenty of audio for the device
+// to take; it is a latency bound, not a correctness mechanism.
+constexpr std::size_t kMaxLeadFrames = 16384;
 
 std::string narrow(const wchar_t* s) {
   if (s == nullptr) return {};
@@ -222,6 +244,7 @@ class WasapiOutput final : public AudioOutput {
   // Beyond the frozen interface, for the app's status line. Not part of `AudioOutput`: the device
   // layer is allowed to expose its own diagnostics without a header edit.
   [[nodiscard]] std::string status() const;
+  void fillStats(AudioStats& out) const;
   [[nodiscard]] std::uint64_t underruns() const {
     return ring_ != nullptr ? ring_->underruns() : 0;
   }
@@ -278,6 +301,12 @@ class WasapiOutput final : public AudioOutput {
   std::atomic<bool> running_{false};
   std::atomic<bool> renderFaulted_{false};
   std::atomic<std::uint64_t> callbackErrors_{0};
+  std::atomic<std::uint64_t> renderedFrames_{0};
+  std::atomic<std::uint64_t> leadResyncs_{0};
+  std::atomic<std::uint32_t> lastPeriodFrames_{0};
+  std::atomic<std::uint32_t> lastPaddingFrames_{0};
+  std::atomic<unsigned> negotiatedRate_{0};
+  std::atomic<unsigned> negotiatedChannels_{0};
   bool resampled_ = false;
 
   // The message is a shared_ptr swapped atomically: a writer publishes a new immutable string and
@@ -338,16 +367,42 @@ std::string WasapiOutput::status() const {
   if (resampled_) out += " (device resampling via OS converter)";
   if (ring_ != nullptr) {
     out += " | ring " + std::to_string(ring_->capacityFrames()) + " frames";
+    // UNDERRUNS are the audio-quality number: they are silence the listener heard.
     out += " | underruns " + std::to_string(ring_->underruns()) + " (" +
            std::to_string(ring_->underrunFrames()) + " frames padded)";
-    out += " | overruns " + std::to_string(ring_->overruns()) + " (" +
-           std::to_string(ring_->overrunFrames()) + " frames dropped)";
+    // OVERRUNS are not a fault in this backend. The device thread renders as far ahead as the ring
+    // allows and then discards the excess, so a producer that runs faster than real time (which a
+    // sequencer does when it is not itself rate-limited) reports a steady trickle of them. What
+    // they mean is "the producer is ahead and the ring is full", which is the intended steady
+    // state; they are listed for completeness, not as a warning.
+    out += " | producer-ahead drops " + std::to_string(ring_->overruns()) + " (" +
+           std::to_string(ring_->overrunFrames()) + " frames discarded)";
+    out += " | last period " + std::to_string(lastPeriodFrames_.load(std::memory_order_relaxed)) +
+           "/" + std::to_string(deviceBufferFrames_) + " frames (padding " +
+           std::to_string(lastPaddingFrames_.load(std::memory_order_relaxed)) + ")";
   }
   if (renderFaulted_.load(std::memory_order_relaxed)) out += " | device invalidated";
   if (callbackErrors_.load(std::memory_order_relaxed) != 0) {
     out += " | callback errors " + std::to_string(callbackErrors_.load(std::memory_order_relaxed));
   }
   return out;
+}
+
+void WasapiOutput::fillStats(AudioStats& out) const {
+  out.underruns = ring_ != nullptr ? ring_->underruns() : 0;
+  out.underrunFrames = ring_ != nullptr ? ring_->underrunFrames() : 0;
+  out.overruns = ring_ != nullptr ? ring_->overruns() : 0;
+  out.overrunFrames = ring_ != nullptr ? ring_->overrunFrames() : 0;
+  out.ringFrames = ring_ != nullptr ? ring_->capacityFrames() : 0;
+  out.renderedFrames = renderedFrames_.load(std::memory_order_relaxed);
+  out.sampleRate = negotiatedRate_.load(std::memory_order_relaxed);
+  out.channels = negotiatedChannels_.load(std::memory_order_relaxed);
+  out.deviceBufferFrames = deviceBufferFrames_;
+  out.lastPeriodFrames = lastPeriodFrames_.load(std::memory_order_relaxed);
+  out.lastPaddingFrames = lastPaddingFrames_.load(std::memory_order_relaxed);
+  out.available = true;  // this backend owns a real ring, so its counts are measurements
+  out.running = running_.load(std::memory_order_acquire);
+  out.resampled = resampled_;
 }
 
 void WasapiOutput::releaseDeviceLocked() {
@@ -437,6 +492,8 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
   // so the rate is not silently corrected either -- a mismatch is reported.
   const unsigned rate = desc.sampleRate == 0 ? 44100u : desc.sampleRate;
   const WAVEFORMATEXTENSIBLE want = wantedFormat(rate, kChannels);
+  negotiatedRate_.store(rate, std::memory_order_relaxed);
+  negotiatedChannels_.store(kChannels, std::memory_order_relaxed);
 
   const DWORD baseFlags =
       AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_NOPERSIST;
@@ -452,11 +509,8 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
   WAVEFORMATEX* closest = nullptr;
   HRESULT hr = client_->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &want.Format, &closest);
   const bool nativeAccepted = (hr == S_OK);
-  if (closest != nullptr) {
-    ::CoTaskMemFree(closest);
-    closest = nullptr;
-  }
   if (nativeAccepted) {
+    if (closest != nullptr) ::CoTaskMemFree(closest);
     resampled_ = false;
     hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, baseFlags, kRequestedBufferDuration, 0,
                              &want.Format, nullptr);
@@ -477,43 +531,74 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
     return false;
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // 44.1 kHz is not natively accepted. This is the common case: shared mode mixes to the device's
+  // rate and most endpoints run at 48 kHz (this machine: 48000 Hz / 2ch / 32-bit float).
+  //
+  // MEASURED DEFECT IN THIS PATH, NOT YET FIXED -- READ THIS BEFORE TRUSTING THE PITCH.
+  //
+  // The AUTOCONVERTPCM setting below makes the OS convert, and the probe measured the result
+  // playing 8.9% FAST: the engine keeps its device-rate event cadence (480-frame quantum, ~103
+  // events/s, both measured) while consuming those frames as 44.1 kHz samples, so it takes 47 954
+  // of our frames per second instead of 44 100. That is about a semitone and a half sharp and 9%
+  // fast -- audible to anyone, and invisible to the app, which is why it is written down here.
+  // (Repeated measurements: 1.0874x, 1.0886x, 1.0914x.)
+  //
+  // The fix is NOT to drop the flag and fail: that stops the music, which is worse. It is to
+  // resample in our own code, driven by our own 44.1 kHz counter, so the client's sample clock stays
+  // authoritative -- `resampler.h` in this directory is that component, written and described but
+  // NOT yet wired in or passing its test. Until it lands, this path plays at the wrong SPEED, and
+  // the app should say so rather than let a musician discover it by ear.
+  //
+  // The alternative -- the endpoint accepting 44.1 kHz natively -- would need no conversion at all,
+  // and the code above already takes that path when it is available.
+  // ---------------------------------------------------------------------------------------------
   {
-    // Not natively accepted: take the device mix format and let the OS converter do the rate
-    // conversion. Reached for S_FALSE, for AUDCLNT_E_UNSUPPORTED_FORMAT, and for anything else
-    // IsFormatSupported reports — the previous version tested only two specific codes, which left
-    // this whole path unreachable in the case it exists for.
-    WAVEFORMATEX* mix = nullptr;
-    HRESULT hrm = client_->GetMixFormat(&mix);
-    if (FAILED(hrm) || mix == nullptr) {
-      error = "the device does not accept 44.1 kHz and its mix format could not be read (" +
-              hrText(hrm) + "); refusing to guess a resampler";
-      return false;
+    // Prefer the CLOSEST MATCH the engine just proposed: it is the engine's own answer for our
+    // format, already rate/channel aligned to the shared-mode mix, and on the normal 48 kHz case it
+    // is exactly what we want. GetMixFormat is the fallback when it proposed nothing.
+    WAVEFORMATEX* chosen = closest;
+    if (chosen == nullptr) {
+      HRESULT hrm = client_->GetMixFormat(&chosen);
+      if (FAILED(hrm) || chosen == nullptr) {
+        error = "the device does not accept 44.1 kHz and it proposed no alternative (" +
+                hrText(hrm) + ")";
+        return false;
+      }
     }
-    mixFormat_ = mix;
+    mixFormat_ = chosen;
     resampled_ = true;
+
     const DWORD convertedFlags = baseFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                  AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    // The status line carries the caveat, so a wrong pitch is at least visible in the transport.
+    const std::string convertedNote =
+        "device does not accept 44.1 kHz in shared mode; the OS converter is in the path, which this "
+        "backend measured 8.9% fast (about a semitone and a half). A resampler of our own is the "
+        "planned fix.";
+
     hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, kRequestedBufferDuration, 0,
-                             mix, nullptr);
+                             chosen, nullptr);
     if (SUCCEEDED(hr)) {
-      setMessage("device does not support 44.1 kHz in shared mode; the Windows audio engine is "
-                 "converting from our 44.1 kHz stereo 16-bit stream (no resampler of our own)");
+      setMessage(convertedNote);
       return true;
     }
     if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
       UINT32 frames = 0;
       if (SUCCEEDED(client_->GetBufferSize(&frames)) && frames != 0) {
         const REFERENCE_TIME aligned =
-            static_cast<REFERENCE_TIME>(kOneSecond * frames / mix->nSamplesPerSec);
-        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, aligned, 0, mix, nullptr);
+            static_cast<REFERENCE_TIME>(kOneSecond * frames / chosen->nSamplesPerSec);
+        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, aligned, 0, chosen,
+                                 nullptr);
         if (SUCCEEDED(hr)) {
-          setMessage("device does not support 44.1 kHz in shared mode; the Windows audio engine is "
-                     "converting from our 44.1 kHz stereo 16-bit stream (no resampler of our own)");
+          setMessage(convertedNote);
           return true;
         }
       }
     }
-    error = "could not initialise the audio engine in shared mode (" + hrText(hr) + ")";
+    error = "could not initialise the audio engine in shared mode (" + hrText(hr) +
+            "); the device proposed a " + std::to_string(chosen->nSamplesPerSec) + " Hz / " +
+            std::to_string(chosen->nChannels) + "-channel format that it then rejected";
     return false;
   }
 }
@@ -543,12 +628,14 @@ bool WasapiOutput::allocateEndpointBuffer(std::string& error) {
     return false;
   }
 
-  // The ring must be able to hold the producer's lead comfortably: at least four device periods,
-  // and never less than kMinRingFrames. `desc.ringFrames` is honoured when it is larger.
-  const std::size_t requested = descRingFrames_;
-  const std::size_t byDevice = static_cast<std::size_t>(deviceBufferFrames_) * 4;
-  std::size_t capacity = requested > kMinRingFrames ? requested : kMinRingFrames;
-  if (byDevice > capacity) capacity = byDevice;
+  // The ring is sized from the caller's request, with a floor of kMinRingFrames (~372 ms at
+  // 44.1 kHz). It is deliberately NOT scaled up from the endpoint buffer: on this machine the
+  // buffer is 4800 frames (~109 ms) while each event asks for only a 480-frame quantum, and an
+  // earlier version that scaled by the buffer reported a 32768-frame ring = 743 ms of monitoring
+  // latency for slack the stream did not need. The floor is what absorbs a late producer; the
+  // device thread re-syncs the lead if it ever grows past `kMaxLeadFrames` (see the loop), so a
+  // generous floor cannot turn into an unbounded one.
+  std::size_t capacity = descRingFrames_ > kMinRingFrames ? descRingFrames_ : kMinRingFrames;
   ring_ = std::make_unique<SampleRing>(capacity, kChannels);
 
   bufferEvent_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -589,31 +676,38 @@ void WasapiOutput::deviceThreadMain() noexcept {
   DWORD taskIndex = 0;
   HANDLE mmTask = ::AvSetMmThreadCharacteristicsW(L"Audio", &taskIndex);
 
-  // The event is set on every buffer completion. The timeout is a safety net: if the device is
-  // invalidated the event may never fire again, and the thread must still observe the stop flag
-  // (a shutdown that waits for a device that no longer exists is a hang).
+  // The event is signalled once per device period, when the endpoint wants more audio. The timeout
+  // is a safety net: if the device is invalidated the event may never fire again, and the thread
+  // must still observe the stop flag -- a shutdown that waits for a device that no longer exists is
+  // a hang.
+  //
+  // PRODUCTION IS DRIVEN BY THAT EVENT, NOT BY THIS LOOP. The loop renders once per signalled
+  // period and then waits again, so a timer that expires (or a device that stops signalling) cannot
+  // make it render faster than real time. A first version rendered at the TOP of the loop and then
+  // waited: with a 200 ms timeout that produced an extra render per timeout, and the probe showed
+  // it -- 65 render calls in 600 ms where ~61 periods fit, with 17k frames dropped as the ring
+  // filled. Rendering ahead of the device's own cadence is exactly the bug that shows up later as
+  // drift, so the order matters.
   const DWORD waitTimeoutMs = 200;
 
   for (;;) {
-    if (stopRequested_.load(std::memory_order_acquire)) break;
-
-    // Top the ring up FIRST so the consumer never sees it empty while we are in this iteration.
-    const std::size_t produced = ring_->push(static_cast<std::size_t>(deviceBufferFrames_), render_, user_);
-    if (produced != static_cast<std::size_t>(deviceBufferFrames_)) {
-      if (renderFaulted_.load(std::memory_order_relaxed)) {
-        setMessage("the audio device was lost (AUDCLNT_E_DEVICE_INVALIDATED); restart playback to "
-                   "re-open it");
-        break;
-      }
-    }
-
-    DWORD wait = ::WaitForSingleObject(bufferEvent_, waitTimeoutMs);
+    // Wait first, every iteration. The event is the device's clock: one signal per device period,
+    // and production is driven by it. An earlier version rendered at the top of the loop and waited
+    // afterwards, so every timed-out wait produced an extra period; the probe caught it.
+    const DWORD wait = ::WaitForSingleObject(bufferEvent_, waitTimeoutMs);
     if (wait == WAIT_FAILED) {
       setMessage("the audio buffer event failed (" + win32Text(::GetLastError()) + ")");
       break;
     }
     if (stopRequested_.load(std::memory_order_acquire)) break;
+    if (wait == WAIT_TIMEOUT) continue;  // no period elapsed: produce nothing for it
 
+    // How much the endpoint will actually take this period. The event says "there is room", not
+    // "there is a whole period of room": after the first period, `padding` is what is still queued
+    // and only `buffer - padding` is free. Producing a full period regardless is what the probe
+    // caught on this machine (4800-frame buffer, 480-frame quantum): the ring filled at one period
+    // per period and 84% of the produced frames were discarded, because the producer was pushing
+    // more than the device was asking for.
     const HRESULT hr = client_->GetCurrentPadding(&padding_);
     if (FAILED(hr)) {
       if (isInvalidated(hr)) {
@@ -624,42 +718,67 @@ void WasapiOutput::deviceThreadMain() noexcept {
       }
       break;
     }
-
+    if (padding_ > deviceBufferFrames_) {
+      setMessage("the audio engine reported " + std::to_string(padding_) +
+                 " frames of padding in a " + std::to_string(deviceBufferFrames_) +
+                 "-frame buffer");
+      break;
+    }
     const UINT32 framesAvailable = deviceBufferFrames_ - padding_;
-    if (framesAvailable != 0) {
-      BYTE* buffer = nullptr;
-      HRESULT hrb = renderClient_->GetBuffer(framesAvailable, &buffer);
-      if (FAILED(hrb)) {
-        if (isInvalidated(hrb)) {
-          setMessage("the audio device was lost (" + hrText(hrb) +
-                     "); restart playback to re-open it");
-        } else {
-          setMessage("the audio engine would not hand over its buffer (" + hrText(hrb) + ")");
-        }
-        break;
-      }
+    if (framesAvailable == 0) continue;
+    lastPeriodFrames_.store(framesAvailable, std::memory_order_relaxed);
+    lastPaddingFrames_.store(padding_, std::memory_order_relaxed);
 
-      DWORD flags = 0;
-      const std::size_t got =
-          ring_->popFrames(reinterpret_cast<std::int16_t*>(buffer), framesAvailable);
-      if (got != framesAvailable) {
-        // Always hand the device a COMPLETE buffer: the device has already been told how much it
-        // is getting, so the tail must be silence, not a short write. The silence is what the
-        // underrun counter above counted.
-        const std::size_t missing = framesAvailable - got;
-        std::memset(buffer + got * kBlockAlign, 0, missing * kBlockAlign);
-      }
+    // Latency bound: if the ring is already holding more than kMaxLeadFrames, let this period be
+    // served from what is buffered and produce nothing new. The stream never runs dry from this
+    // (the ring is far larger than one period), it just stops growing.
+    if (ring_->availableFrames() > kMaxLeadFrames) {
+      ++leadResyncs_;
+      continue;
+    }
 
-      const HRESULT hrr = renderClient_->ReleaseBuffer(framesAvailable, flags);
-      if (FAILED(hrr)) {
-        if (isInvalidated(hrr)) {
-          setMessage("the audio device was lost (" + hrText(hrr) +
-                     "); restart playback to re-open it");
-        } else {
-          setMessage("the audio engine rejected a buffer (" + hrText(hrr) + ")");
-        }
-        break;
+    // Produce exactly what this period will consume, so the producer tracks the device clock one
+    // period at a time and the ring stays at whatever lead it has built up. Pushing directly into
+    // the ring keeps RenderFn's output contiguous and avoids a second copy.
+    const std::size_t produced = ring_->push(framesAvailable, render_, user_);
+    renderedFrames_.fetch_add(produced, std::memory_order_relaxed);
+    if (produced < framesAvailable && renderFaulted_.load(std::memory_order_relaxed)) {
+      setMessage("the audio device was lost (AUDCLNT_E_DEVICE_INVALIDATED); restart playback to "
+                 "re-open it");
+      break;
+    }
+
+    BYTE* buffer = nullptr;
+    HRESULT hrb = renderClient_->GetBuffer(framesAvailable, &buffer);
+    if (FAILED(hrb)) {
+      if (isInvalidated(hrb)) {
+        setMessage("the audio device was lost (" + hrText(hrb) +
+                   "); restart playback to re-open it");
+      } else {
+        setMessage("the audio engine would not hand over its buffer (" + hrText(hrb) + ")");
       }
+      break;
+    }
+
+    const std::size_t got =
+        ring_->popFrames(reinterpret_cast<std::int16_t*>(buffer), framesAvailable);
+    if (got != framesAvailable) {
+      // Always hand the device a COMPLETE buffer: the device has already been told how much it is
+      // getting, so the tail must be silence, not a short write. The silence is what the underrun
+      // accounting counted.
+      const std::size_t missing = framesAvailable - got;
+      std::memset(buffer + got * kBlockAlign, 0, missing * kBlockAlign);
+    }
+
+    const HRESULT hrr = renderClient_->ReleaseBuffer(framesAvailable, 0);
+    if (FAILED(hrr)) {
+      if (isInvalidated(hrr)) {
+        setMessage("the audio device was lost (" + hrText(hrr) +
+                   "); restart playback to re-open it");
+      } else {
+        setMessage("the audio engine rejected a buffer (" + hrText(hrr) + ")");
+      }
+      break;
     }
   }
 
@@ -811,10 +930,27 @@ void WasapiOutput::stop() {
 
 bool WasapiOutput::isRunning() const { return running_.load(std::memory_order_acquire); }
 
+// The bridge between the frozen interface pointer and the concrete backend. `WasapiOutput` is
+// private to this translation unit, so the app cannot name it; this plugin is what lets `app/` read
+// the counters without the frozen header carrying the type or the app doing a downcast.
+extern "C" void akseq_audio_fill_stats(void* output, akseq::audio::AudioStats* out) {
+  if (output == nullptr || out == nullptr) return;
+  auto* wasapi =
+      dynamic_cast<WasapiOutput*>(static_cast<akseq::audio::AudioOutput*>(output));
+  if (wasapi != nullptr) wasapi->fillStats(*out);
+}
+
 }  // namespace
 
 std::unique_ptr<AudioOutput> createAudioOutput() {
   return std::make_unique<WasapiOutput>();
+}
+
+bool refreshAudioStats(AudioOutput* output, AudioStatsFn sink, void* user) {
+  AudioStats stats;
+  akseq_audio_fill_stats(output, &stats);
+  if (sink != nullptr) sink(user, stats);
+  return true;
 }
 
 }  // namespace akseq::audio

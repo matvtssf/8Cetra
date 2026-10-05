@@ -14,25 +14,27 @@
 //      buffer, padding silence on underrun, and count what it padded;
 //   5. it is deterministic and needs no fixture, so it must never skip (docs/04 §4.5, §4.10).
 //
-// THE PRODUCER CONTRACT USED BY THE THREADED TESTS. A correct single-producer ring has two ways to
-// handle a push that does not fit, and they are not interchangeable:
+// THE PRODUCER CONTRACT USED BY THE THREADED TESTS. The ring offers two push forms, and which one a
+// producer uses decides whether its own frame numbering can stay exact:
 //
-//   * the producer may refuse the whole block (`accepted == 0`) and retry it later, which is what
-//     the threaded tests here do. The frame stream the consumer sees is then exactly contiguous,
-//     so the mirror check can be absolute: the k-th frame out must be the k-th frame in, and any
-//     deviation is a ring bug;
-//   * the producer may accept the part that fits (`accepted < frames`, used by the WASAPI backend,
-//     where the alternative is dropping a whole device period). Then the refused frames are a GAP
-//     in the stream -- they were never offered -- so the consumer's mirror must be gap-aware. The
-//     single-threaded boundary cases and the device pull loop (test [4]) exercise that path, and
-//     test [4] walks data straight across the wrap with it.
+//   * `tryPushFrames` is whole-block-or-nothing, and that is what the threaded tests use. A refused
+//     block is retried unchanged, so the stream the consumer sees has no gaps and the mirror check
+//     can be absolute: the k-th frame out must be the k-th frame in, and any deviation is a ring
+//     bug. (This distinction is real, not pedantic: a first version of these tests used the
+//     best-effort form while advancing the producer's index by the requested size, and the test
+//     correctly caught the resulting offset drift as wrong *contents* at frame 18816.)
+//   * `pushFrames` is best effort -- it appends what fits and counts the rest as dropped -- which is
+//     what the WASAPI backend wants, because dropping the tail of one device period beats dropping
+//     the whole period. Its exact accounting is asserted by the boundary cases and by the oversized
+//     push in test [4].
 //
 // A NOTE ON WHAT "UNDERRUN" MEANS HERE. The ring is a pull model: a consumer that fetches an empty
 // ring records an underrun, because in the backend that fetch IS a device period that had no audio
-// ready. The threaded tests therefore do not assert "no underruns" -- a fetch that lands before the
-// producer's first push is a legitimate empty read. Where the semantics are asserted exactly (test
-// [4], and the paused-producer case [5]) the test forces the ring empty first, so the count is a
-// fact about the buffer rather than a fact about scheduling.
+// ready. A consumer that spins on an empty ring therefore inflates that counter without limit -- a
+// fact about the caller, not about the ring. The threaded tests accordingly do not assert "no
+// underruns"; the counts that are asserted exactly (test [4], and the paused-producer case [5])
+// come from forcing the ring empty first, so they are facts about the buffer rather than about
+// scheduling. An inflated padded-frame count is a caller that fetched too often, not a measurement.
 //
 // WHAT THIS DOES NOT TEST. Anything about WASAPI: no device is opened, no samples are heard. The
 // backend's device handling needs a real endpoint and a human ear (see the report accompanying this
@@ -315,6 +317,32 @@ void testBoundaries() {
     check(framesMatch(out, ring, 1000, 16), "probe: values written by the callback survived the wrap");
   }
 
+  // -- the two push forms differ exactly where they are documented to --------------------------
+  {
+    SampleRing ring(16, 2);
+    const std::vector<std::int16_t> block(8 * 2, 7);
+
+    // tryPushFrames: whole block or nothing, so a producer's frame numbering cannot drift
+    checkEq(ring.tryPushFrames(block.data(), 8), 8, "tryPushFrames accepts a block that fits");
+    checkEq(ring.availableFrames(), 8, "tryPushFrames wrote exactly the block");
+    checkEq(ring.tryPushFrames(block.data(), 16), 0, "tryPushFrames refuses a block that does not fit");
+    checkEq(ring.availableFrames(), 8, "the refused block wrote nothing");
+    checkEq(ring.overruns(), 1, "the refusal is one overrun event");
+    checkEq(ring.overrunFrames(), 16, "the refusal counts all 16 frames as dropped");
+
+    // pushFrames: best effort, so the device path never throws away a whole period
+    std::vector<std::int16_t> big(16 * 2, 9);
+    checkEq(ring.pushFrames(big.data(), 16), 8, "pushFrames accepts the 8 frames that still fit");
+    checkEq(ring.availableFrames(), 16, "pushFrames filled the ring");
+    checkEq(ring.overrunFrames(), 24, "pushFrames counted only the 8 frames it dropped");
+    checkEq(ring.overruns(), 2, "pushFrames counted one more overrun event");
+
+    std::vector<std::int16_t> out(16 * 2, 0);
+    checkEq(ring.popFrames(out.data(), 16), 16, "drain after both forms");
+    check(out[0] == 7, "tryPushFrames data is at the front");
+    check(out[8 * 2] == 9, "pushFrames data follows it");
+  }
+
   // -- a capacity that is not a power of two is rounded up, never truncated ---------------------
   {
     SampleRing ring(17, 2);
@@ -422,7 +450,11 @@ struct RecordingProducer {
       // an unrecorded block in the ring is momentarily invisible rather than wrong -- the consumer
       // waits for the entry (see its loop). Recording first instead would leave phantom entries for
       // pushes the ring refused.
-      const std::size_t accepted = ring.pushFrames(block.data(), want);
+      //
+      // `tryPushFrames`, not `pushFrames`: whole-block-or-nothing is what keeps this producer's
+      // frame numbering in step with the ring's contents. The best-effort form would drop the tail
+      // of a partly-fitting block and silently shift every later block.
+      const std::size_t accepted = ring.tryPushFrames(block.data(), want);
       if (accepted == 0) {
         refusals.fetch_add(1, std::memory_order_relaxed);
         // Bounded: if the consumer has stopped (the run hit its own deadline), the producer must
@@ -628,15 +660,15 @@ void testConcurrentMirror() {
 
   // Underruns are deliberately NOT asserted zero: this is a pull loop, so a fetch that lands before
   // the producer's first push is a real empty read (see the file header). What must hold is that
-  // every underrun event padded at least the single frame it claims.
+  // every underrun event padded at least the single frame it claims. The padded-frame total here is
+  // a function of how often this loop fetched an empty ring, which is a property of the test's
+  // spinning, not of the ring -- so it is not printed as though it were a measurement.
   check(r.underruns == 0 || r.padded >= r.underruns,
         "mirror run: every underrun event padded at least one frame");
 
-  std::printf("      verified %llu frames in order; %llu pulls, %llu underrun events / %llu padded "
-              "frames, 0 dropped or refused\n",
-              static_cast<unsigned long long>(r.received), static_cast<unsigned long long>(r.pulls),
-              static_cast<unsigned long long>(r.underruns),
-              static_cast<unsigned long long>(r.padded));
+  std::printf("      verified %llu frames in order; %llu pulls, 0 dropped or refused\n",
+              static_cast<unsigned long long>(r.received),
+              static_cast<unsigned long long>(r.pulls));
 }
 
 // ============================================================================================

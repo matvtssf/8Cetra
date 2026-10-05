@@ -34,10 +34,10 @@ endif()
 
 add_library(akseq_audio STATIC ${AKSEQ_AUDIO_SOURCES})
 
-# Source layout does not mirror the include layout: the public header is
-# core/include/akseq/audio/audio_output.h and the sources are app/audio/. Resolved to an absolute
-# path because MSVC does not normalise a `..` component inside an /I path (the same trap the chip
-# layer records), and an absolute path also avoids depending on the build directory depth.
+# The PUBLIC include root is the frozen interface (`akseq/audio/audio_output.h`), so any target that
+# links `akseq_audio` can talk to the backend. The PRIVATE entry is this directory, which holds the
+# parts that are deliberately not in the public tree: `audio_stats.h`, the ring buffer, and the
+# per-platform sources. Making PRIVATE PUBLIC would put those on every consumer's include path.
 get_filename_component(AKSEQ_AUDIO_INCLUDE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../core/include"
                        ABSOLUTE)
 
@@ -45,6 +45,7 @@ target_include_directories(akseq_audio
   PUBLIC  ${AKSEQ_AUDIO_INCLUDE_ROOT}
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
 target_compile_features(akseq_audio PUBLIC cxx_std_20)
 
 if(AKSEQ_AUDIO_LIBS)
@@ -73,3 +74,9 @@ else()
   target_compile_options(test_ring_buffer PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME test_ring_buffer COMMAND test_ring_buffer)
+
+# `resampler.h` and `test_resampler.cpp` are present but NOT wired in and NOT passing yet (the
+# continuity-across-chunks case and one off-by-one remain). They are deliberately not built or
+# registered here: the gate suite must not carry a red test that means "work in progress" rather
+# than "regression", and the app must keep linking. Register them in the same change that wires the
+# resampler into the backend -- see the measured pitch defect noted in wasapi_output.cpp.
