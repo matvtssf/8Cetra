@@ -1,0 +1,540 @@
+// Akao Sequencer — AKAO VERSION_1_0 sequence decoder.
+//
+// Provenance: the opcode mnemonics come from VGMTrans `Akao/AkaoSeq.cpp`,
+// `AkaoSeq::LoadEventMap()` (the VERSION_1_0 branch); the operand widths come from
+// `AkaoTrack::readEvent()`. VGMTrans is zlib-licensed. This is an independent implementation
+// written against that understanding, not a copy of their code.
+//
+// Everything here is VERSION_1_0 (Final Fantasy 7). Other versions differ, sometimes
+// substantially — see docs/02-formats-psf-akao.md 2.12.
+
+#include "akseq/codec/akao/akao_seq.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+
+namespace akseq::codec::akao {
+namespace {
+
+// Delta-time table, indexed by (note byte % 11).
+// Source: VGMTrans `DELTA_TIME_TABLE`.
+constexpr std::array<std::uint16_t, 11> kDeltaTimeTable{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+
+struct OpInfo {
+  const char* mnemonic;  // nullptr => VGMTrans maps this byte to EVENT_UNIMPLEMENTED
+  Category category;
+  std::uint8_t operands;  // operand bytes following the opcode byte
+};
+
+// Opcode table for VERSION_1_0, indexed by (opcode - 0xA0).
+// Bytes 0x00..0x99 are notes/ties/rests and never reach this table.
+//
+// Note the null entries: 0xE0-0xE7, 0xFA-0xFC and 0xFF are EVENT_UNIMPLEMENTED in VGMTrans,
+// which stops parsing the track there. We treat them as hard errors rather than skipping,
+// because guessing an operand width would silently corrupt the rest of the walk.
+constexpr std::array<OpInfo, 96> kOpTable{{
+    /* 0xA0 */ {"End", Category::End, 0},
+    /* 0xA1 */ {"ProgramChange", Category::Control, 1},
+    /* 0xA2 */ {"NextNoteLength", Category::Control, 1},
+    /* 0xA3 */ {"Volume", Category::Control, 1},
+    /* 0xA4 */ {"PitchSlide", Category::Control, 2},
+    /* 0xA5 */ {"Octave", Category::Control, 1},
+    /* 0xA6 */ {"OctaveUp", Category::Control, 0},
+    /* 0xA7 */ {"OctaveDown", Category::Control, 0},
+    /* 0xA8 */ {"Expression", Category::Control, 1},
+    /* 0xA9 */ {"ExpressionFade", Category::Control, 2},
+    /* 0xAA */ {"Pan", Category::Control, 1},
+    /* 0xAB */ {"PanFade", Category::Control, 2},
+    /* 0xAC */ {"NoiseClock", Category::Control, 1},
+    /* 0xAD */ {"AdsrAttackRate", Category::Control, 1},
+    /* 0xAE */ {"AdsrDecayRate", Category::Control, 1},
+    /* 0xAF */ {"AdsrSustainLevel", Category::Control, 1},
+    /* 0xB0 */ {"AdsrDecaySustain", Category::Control, 2},
+    /* 0xB1 */ {"AdsrSustainRate", Category::Control, 1},
+    /* 0xB2 */ {"AdsrReleaseRate", Category::Control, 1},
+    /* 0xB3 */ {"ResetAdsr", Category::Control, 0},
+    /* 0xB4 */ {"Vibrato", Category::Control, 3},
+    /* 0xB5 */ {"VibratoDepth", Category::Control, 1},
+    /* 0xB6 */ {"VibratoOff", Category::Control, 0},
+    /* 0xB7 */ {"AdsrAttackMode", Category::Control, 1},
+    /* 0xB8 */ {"Tremolo", Category::Control, 3},
+    /* 0xB9 */ {"TremoloDepth", Category::Control, 1},
+    /* 0xBA */ {"TremoloOff", Category::Control, 0},
+    /* 0xBB */ {"AdsrSustainMode", Category::Control, 1},
+    /* 0xBC */ {"PanLfo", Category::Control, 2},
+    /* 0xBD */ {"PanLfoDepth", Category::Control, 1},
+    /* 0xBE */ {"PanLfoOff", Category::Control, 0},
+    /* 0xBF */ {"AdsrReleaseMode", Category::Control, 1},
+    /* 0xC0 */ {"Transpose", Category::Control, 1},
+    /* 0xC1 */ {"TransposeRel", Category::Control, 1},
+    /* 0xC2 */ {"ReverbOn", Category::Control, 0},
+    /* 0xC3 */ {"ReverbOff", Category::Control, 0},
+    /* 0xC4 */ {"NoiseOn", Category::Control, 0},
+    /* 0xC5 */ {"NoiseOff", Category::Control, 0},
+    /* 0xC6 */ {"PitchModOn", Category::Control, 0},
+    /* 0xC7 */ {"PitchModOff", Category::Control, 0},
+    /* 0xC8 */ {"LoopStart", Category::Loop, 0},
+    /* 0xC9 */ {"LoopUntil", Category::Loop, 1},
+    /* 0xCA */ {"LoopAgain", Category::Loop, 0},
+    /* 0xCB */ {"ResetVoiceEffects", Category::Control, 0},
+    /* 0xCC */ {"SlurOn", Category::Control, 0},
+    /* 0xCD */ {"SlurOff", Category::Control, 0},
+    /* 0xCE */ {"NoiseOnDelay", Category::Control, 1},
+    /* 0xCF */ {"NoiseDelayToggle", Category::Control, 1},
+    /* 0xD0 */ {"LegatoOn", Category::Control, 0},
+    /* 0xD1 */ {"LegatoOff", Category::Control, 0},
+    /* 0xD2 */ {"PitchModOnDelay", Category::Control, 1},
+    /* 0xD3 */ {"PitchModDelayToggle", Category::Control, 1},
+    /* 0xD4 */ {"PitchSideChainOn", Category::Control, 0},
+    /* 0xD5 */ {"PitchSideChainOff", Category::Control, 0},
+    /* 0xD6 */ {"PitchToVolumeOn", Category::Control, 0},
+    /* 0xD7 */ {"PitchToVolumeOff", Category::Control, 0},
+    /* 0xD8 */ {"Tuning", Category::Control, 1},
+    /* 0xD9 */ {"TuningRel", Category::Control, 1},
+    /* 0xDA */ {"PortamentoOn", Category::Control, 1},
+    /* 0xDB */ {"PortamentoOff", Category::Control, 0},
+    /* 0xDC */ {"FixedDuration", Category::Control, 1},
+    /* 0xDD */ {"VibratoDepthFade", Category::Control, 2},
+    /* 0xDE */ {"TremoloDepthFade", Category::Control, 2},
+    /* 0xDF */ {"PanLfoFade", Category::Control, 2},
+    /* 0xE0 */ {nullptr, Category::Unknown, 0},
+    /* 0xE1 */ {nullptr, Category::Unknown, 0},
+    /* 0xE2 */ {nullptr, Category::Unknown, 0},
+    /* 0xE3 */ {nullptr, Category::Unknown, 0},
+    /* 0xE4 */ {nullptr, Category::Unknown, 0},
+    /* 0xE5 */ {nullptr, Category::Unknown, 0},
+    /* 0xE6 */ {nullptr, Category::Unknown, 0},
+    /* 0xE7 */ {nullptr, Category::Unknown, 0},
+    /* 0xE8 */ {"Tempo", Category::Tempo, 2},
+    /* 0xE9 */ {"TempoFade", Category::Tempo, 3},
+    /* 0xEA */ {"ReverbDepth", Category::Control, 2},
+    /* 0xEB */ {"ReverbDepthFade", Category::Control, 3},
+    /* 0xEC */ {"DrumOn", Category::Control, 2},
+    /* 0xED */ {"DrumOff", Category::Control, 0},
+    /* 0xEE */ {"Jump", Category::Jump, 2},
+    /* 0xEF */ {"CpuConditionalJump", Category::Jump, 3},
+    /* 0xF0 */ {"LoopBranch", Category::Loop, 3},
+    /* 0xF1 */ {"LoopBreak", Category::Loop, 3},
+    /* 0xF2 */ {"ProgramChangeNoAttack", Category::Control, 1},
+    /* 0xF3 */ {"F3", Category::Unknown, 0},
+    /* 0xF4 */ {"OverlayVoiceOn", Category::Control, 2},
+    /* 0xF5 */ {"OverlayVoiceOff", Category::Control, 0},
+    /* 0xF6 */ {"OverlayVolumeBalance", Category::Control, 1},
+    /* 0xF7 */ {"OverlayVolumeBalanceFade", Category::Control, 2},
+    /* 0xF8 */ {"AlternateVoiceOn", Category::Control, 1},
+    /* 0xF9 */ {"AlternateVoiceOff", Category::Control, 0},
+    /* 0xFA */ {nullptr, Category::Unknown, 0},
+    /* 0xFB */ {nullptr, Category::Unknown, 0},
+    /* 0xFC */ {nullptr, Category::Unknown, 0},
+    /* 0xFD */ {"TimeSignature", Category::Meter, 2},
+    /* 0xFE */ {"Measure", Category::Meter, 2},
+    /* 0xFF */ {nullptr, Category::Unknown, 0},
+}};
+
+std::uint16_t readLe16(const std::uint8_t* p) {
+  return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
+}
+
+std::uint32_t readLe32(const std::uint8_t* p) {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+std::string hexByte(std::uint8_t v) {
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%02X", v);
+  return buf;
+}
+
+template <class T>
+Result<T> fail(Code code, std::string detail, std::uint64_t offset = 0) {
+  Result<T> r{};
+  r.error = Error{code, std::move(detail), offset};
+  return r;
+}
+
+// Trace one track. Termination is the correctness signal: the walk must finish at EVENT_END, or
+// come back to an address it has already decoded (which is what an infinite song loop is).
+Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start,
+                          std::size_t trackNumber) {
+  Track track;
+  track.offset = start;
+  const std::size_t len = seq.size();
+
+  if (start >= len) {
+    return fail<Track>(Code::TrackOutOfRange,
+                       "track " + std::to_string(trackNumber) + " starts at " + std::to_string(start) +
+                           ", past the sequence end (" + std::to_string(len) + ")",
+                       start);
+  }
+
+  std::vector<bool> visited(len, false);
+  std::uint32_t cur = start;
+  std::int32_t tick = 0;
+  int octave = 0;
+  bool sawOctave = false;
+  bool slur = false;
+  bool legato = false;
+  std::uint8_t lastDeltaTime = 0;
+  std::uint8_t oneTimeDeltaTime = 0;
+  std::uint8_t deltaTimeOverwrite = 0;
+  bool useOneTime = false;
+  std::array<std::uint32_t, 4> loopBegin{};
+  std::array<std::uint16_t, 4> loopCounter{};
+  int loopLayer = 0;
+
+  for (;;) {
+    if (track.events.size() >= kMaxEventsPerTrack) {
+      return fail<Track>(Code::EventLimit,
+                         "track " + std::to_string(trackNumber) + " exceeded " +
+                             std::to_string(kMaxEventsPerTrack) + " events without terminating",
+                         cur);
+    }
+    if (cur >= len) {
+      return fail<Track>(Code::TrackOutOfRange,
+                         "track " + std::to_string(trackNumber) + " ran past the sequence end at " +
+                             std::to_string(cur),
+                         cur);
+    }
+    if (visited[cur]) {
+      track.loops = true;
+      track.loopPoint = cur;
+      break;
+    }
+    visited[cur] = true;
+
+    const std::uint8_t op = seq[cur];
+
+    // --- notes, ties and rests: bytes 0x00..0x99 ----------------------------
+    if (op <= 0x99) {
+      const bool isRest = op >= 0x8F;
+      const bool isTie = !isRest && op >= 0x83;
+      const std::uint16_t deltaFromOp = kDeltaTimeTable[op % 11];
+
+      std::uint8_t delta = 0;
+      if (useOneTime) {
+        delta = oneTimeDeltaTime;
+        useOneTime = false;
+      }
+      if (deltaTimeOverwrite != 0) delta = deltaTimeOverwrite;
+      if (delta == 0) delta = static_cast<std::uint8_t>(deltaFromOp);
+
+      std::uint8_t duration = delta;
+      if (!slur && !legato) duration = static_cast<std::uint8_t>(std::max<int>(duration - 2, 0));
+      lastDeltaTime = delta;
+
+      Event e;
+      e.offset = cur;
+      e.opcode = op;
+      e.operandBytes = 0;
+      e.tick = tick;
+      e.deltaTime = delta;
+
+      if (isRest) {
+        e.category = Category::Rest;
+        e.mnemonic = "Rest";
+      } else if (isTie) {
+        e.category = Category::Tie;
+        e.mnemonic = "Tie";
+        e.duration = duration;
+      } else {
+        e.category = Category::Note;
+        e.mnemonic = "Note";
+        e.duration = duration;
+        e.key = octave * 12 + (op / 11);
+        if (!sawOctave) ++track.notesBeforeOctave;
+      }
+
+      tick += delta;
+      track.events.push_back(e);
+      ++cur;
+      continue;
+    }
+
+    if (op <= 0x9F) {
+      return fail<Track>(Code::UndefinedOpcode,
+                         "track " + std::to_string(trackNumber) + ": byte 0x" + hexByte(op) +
+                             " is in the range the format leaves undefined (0x9A-0x9F)",
+                         cur);
+    }
+
+    const OpInfo& info = kOpTable[op - 0xA0];
+    if (info.mnemonic == nullptr) {
+      return fail<Track>(Code::UnknownOpcode,
+                         "track " + std::to_string(trackNumber) + ": opcode 0x" + hexByte(op) +
+                             " has no established meaning (VGMTrans maps it to EVENT_UNIMPLEMENTED)",
+                         cur);
+    }
+
+    const std::uint32_t operandsAt = cur + 1;
+    if (static_cast<std::size_t>(operandsAt) + info.operands > len) {
+      return fail<Track>(Code::TrackOutOfRange,
+                         "track " + std::to_string(trackNumber) + ": operands of 0x" + hexByte(op) +
+                             " run past the sequence end",
+                         cur);
+    }
+    const std::uint32_t after = operandsAt + info.operands;
+
+    Event e;
+    e.offset = cur;
+    e.opcode = op;
+    e.operandBytes = info.operands;
+    e.category = info.category;
+    e.mnemonic = info.mnemonic;
+    e.tick = tick;
+
+    const std::uint8_t* at = seq.data() + operandsAt;
+    for (std::uint8_t i = 0; i < info.operands; ++i) e.raw[i] = at[i];
+
+    if (info.operands == 1) {
+      e.operand = at[0];
+      e.signedOperand = static_cast<std::int8_t>(at[0]);
+    } else if (info.operands == 2) {
+      const std::uint16_t v = readLe16(at);
+      e.operand = v;
+      e.signedOperand = static_cast<std::int16_t>(v);
+    } else if (info.operands == 3) {
+      // A leading single-byte field (count or value) followed by a 16-bit relative offset.
+      e.operand = at[0];
+      e.signedOperand = static_cast<std::int16_t>(readLe16(at + 1));
+    }
+
+    cur = after;
+
+    switch (op) {
+      case 0xA5: octave = e.operand & 0x0F; sawOctave = true; break;
+      case 0xA6: octave = (octave + 1) & 0x0F; sawOctave = true; break;
+      case 0xA7: octave = (octave - 1) & 0x0F; sawOctave = true; break;
+
+      case 0xA2:
+        oneTimeDeltaTime = static_cast<std::uint8_t>(e.operand);
+        lastDeltaTime = oneTimeDeltaTime;
+        useOneTime = true;
+        break;
+
+      case 0xDC:
+        deltaTimeOverwrite = static_cast<std::uint8_t>(
+            std::clamp(static_cast<int>(lastDeltaTime) + e.signedOperand, 1, 255));
+        break;
+
+      case 0xC8:
+        loopLayer = (loopLayer + 1) & 3;
+        loopBegin[loopLayer] = cur;
+        loopCounter[loopLayer] = 0;
+        break;
+
+      case 0xC9: {
+        const std::uint16_t count =
+            e.operand == 0 ? 256 : static_cast<std::uint16_t>(e.operand);
+        ++loopCounter[loopLayer];
+        if (loopCounter[loopLayer] == count) {
+          loopLayer = (loopLayer - 1) & 3;
+        } else {
+          cur = loopBegin[loopLayer];
+        }
+        break;
+      }
+
+      case 0xCA:
+        ++loopCounter[loopLayer];
+        cur = loopBegin[loopLayer];  // returns to a visited address: the walk stops there
+        break;
+
+      case 0xCC: slur = true; break;
+      case 0xCD: slur = false; break;
+      case 0xD0: legato = true; break;
+      case 0xD1: legato = false; break;
+
+      case 0xEE:  // unconditional: always taken
+        e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + e.signedOperand);
+        cur = e.target;
+        break;
+
+      case 0xEF:  // CPU-conditional: not taken on this pass; destination recorded
+      case 0xF0:  // loop branch: conditional
+      case 0xF1:  // loop break: conditional
+        e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + e.signedOperand);
+        break;
+
+      default:
+        break;
+    }
+
+    if ((e.category == Category::Jump || e.category == Category::Loop) &&
+        e.target >= len) {
+      return fail<Track>(Code::TrackOutOfRange,
+                         "track " + std::to_string(trackNumber) + ": branch from 0x" + hexByte(op) +
+                             " targets " + std::to_string(e.target) + ", past the sequence end",
+                         cur);
+    }
+
+    const bool isEnd = (op == 0xA0);
+    track.events.push_back(e);
+    if (isEnd) {
+      track.reachedEnd = true;
+      break;
+    }
+  }
+
+  track.endTick = tick;
+  return Result<Track>{std::move(track), Error{}};
+}
+
+}  // namespace
+
+const char* categoryName(Category category) noexcept {
+  switch (category) {
+    case Category::Note: return "Note";
+    case Category::Tie: return "Tie";
+    case Category::Rest: return "Rest";
+    case Category::Control: return "Control";
+    case Category::Loop: return "Loop";
+    case Category::Jump: return "Jump";
+    case Category::End: return "End";
+    case Category::Tempo: return "Tempo";
+    case Category::Meter: return "Meter";
+    case Category::Unknown: return "Unknown";
+  }
+  return "Unknown";
+}
+
+std::vector<std::uint32_t> findSequences(std::span<const std::uint8_t> image) {
+  std::vector<std::uint32_t> found;
+  if (image.size() < kHeaderSize) return found;
+
+  for (std::size_t i = 0; i + kHeaderSize <= image.size(); ++i) {
+    if (image[i] != 'A' || image[i + 1] != 'K' || image[i + 2] != 'A' || image[i + 3] != 'O') {
+      continue;
+    }
+    const std::uint32_t trackBits = readLe32(&image[i + kTrackBitsOffset]);
+    if ((trackBits & ~kMaxTrackBits) != 0) continue;
+
+    const int tracks = std::popcount(trackBits);
+    if (tracks <= 0 || tracks > kMaxTracks) continue;
+
+    const std::uint16_t size = readLe16(&image[i + 6]);
+    const std::uint32_t length = 0x10u + size;
+    if (length < kHeaderSize) continue;
+    if (i + length > image.size()) continue;
+
+    // The track pointer table must be present and every pointer must land inside the sequence.
+    bool pointersOk = true;
+    for (int t = 0; t < tracks && pointersOk; ++t) {
+      const std::uint32_t p = kTrackPointerTable + static_cast<std::uint32_t>(t) * kTrackPointerSize;
+      if (p + kTrackPointerSize > length) {
+        pointersOk = false;
+        break;
+      }
+      const std::uint32_t trackOffset =
+          p + static_cast<std::uint32_t>(kTrackPointerSize) + readLe16(&image[i + p]);
+      if (trackOffset >= length) pointersOk = false;
+    }
+    if (!pointersOk) continue;
+
+    found.push_back(static_cast<std::uint32_t>(i));
+  }
+  return found;
+}
+
+Result<Sequence> decodeAt(std::span<const std::uint8_t> image, std::uint32_t imageVma,
+                          std::uint32_t offset) {
+  if (static_cast<std::size_t>(offset) + kHeaderSize > image.size()) {
+    return fail<Sequence>(Code::NoSequence, "not enough bytes for an AKAO header at that offset",
+                          offset);
+  }
+  if (image[offset] != 'A' || image[offset + 1] != 'K' || image[offset + 2] != 'A' ||
+      image[offset + 3] != 'O') {
+    return fail<Sequence>(Code::NoSequence, "no \"AKAO\" signature at that offset", offset);
+  }
+
+  const std::uint32_t trackBits = readLe32(&image[offset + kTrackBitsOffset]);
+  if ((trackBits & ~kMaxTrackBits) != 0) {
+    return fail<Sequence>(Code::NoSequence,
+                          "track allocation bits above bit 23 are set; this is not a VERSION_1_0 header",
+                          offset + kTrackBitsOffset);
+  }
+
+  const std::uint16_t id = readLe16(&image[offset + 4]);
+  const std::uint16_t size = readLe16(&image[offset + 6]);
+  const std::uint16_t reverbType = readLe16(&image[offset + 8]);
+  const std::uint32_t length = 0x10u + size;
+
+  if (static_cast<std::size_t>(offset) + length > image.size()) {
+    return fail<Sequence>(Code::CorruptHeader,
+                          "declared length " + std::to_string(length) +
+                              " runs past the image end",
+                          offset + 6);
+  }
+
+  const int trackCount = std::popcount(trackBits);
+  if (trackCount <= 0 || trackCount > kMaxTracks) {
+    return fail<Sequence>(Code::CorruptHeader,
+                          "track allocation bits give " + std::to_string(trackCount) + " tracks",
+                          offset + kTrackBitsOffset);
+  }
+
+  const auto seq = image.subspan(offset, length);
+
+  Sequence out;
+  out.offset = offset;
+  out.vma = imageVma + offset;
+  out.id = id;
+  out.size = size;
+  out.reverbType = reverbType;
+  out.trackBits = trackBits;
+  out.length = length;
+  out.ppqn = kPpqn;
+  std::memcpy(out.timestamp, image.data() + offset + 0x0A, sizeof(out.timestamp));
+
+  for (int i = 0; i < trackCount; ++i) {
+    const std::uint32_t p = kTrackPointerTable + static_cast<std::uint32_t>(i) * kTrackPointerSize;
+    if (p + kTrackPointerSize > length) {
+      return fail<Sequence>(Code::CorruptHeader, "track pointer table runs past the sequence",
+                            offset + p);
+    }
+    const std::uint32_t trackOffset =
+        p + static_cast<std::uint32_t>(kTrackPointerSize) + readLe16(&seq[p]);
+
+    auto track = decodeTrack(seq, trackOffset, static_cast<std::size_t>(i) + 1);
+    if (!track.ok()) {
+      const Code code = track.error.code;
+      const std::string detail = track.error.detail;
+      return fail<Sequence>(code, detail, offset + track.error.offset);
+    }
+    for (const auto& ev : track.value.events) {
+      if (ev.category == Category::Note) ++out.noteCount;
+    }
+    out.tracks.push_back(std::move(track.value));
+  }
+
+  return Result<Sequence>{std::move(out), Error{}};
+}
+
+Result<Sequence> decode(std::span<const std::uint8_t> image, std::uint32_t imageVma) {
+  const auto candidates = findSequences(image);
+  if (candidates.empty()) {
+    return fail<Sequence>(Code::NoSequence, "no AKAO sequence header found in the image");
+  }
+  return decodeAt(image, imageVma, candidates.front());
+}
+
+std::string timestampText(const Sequence& seq) {
+  char buf[32];
+  const std::uint8_t* t = seq.timestamp;
+  for (int i = 0; i < 6; ++i) {
+    if ((t[i] >> 4) > 9 || (t[i] & 0x0F) > 9) return "unknown";
+  }
+  // BCD, and the year is a two-digit offset from 1900 (VGMTrans adds 0x1900 to the raw byte).
+  std::snprintf(buf, sizeof(buf), "%02X%02X-%02X-%02X %02X:%02X:%02X", 0x19,
+                static_cast<unsigned>(t[0]), static_cast<unsigned>(t[1]),
+                static_cast<unsigned>(t[2]), static_cast<unsigned>(t[3]),
+                static_cast<unsigned>(t[4]), static_cast<unsigned>(t[5]));
+  // buf currently reads "19YY-MM-DD HH:MM:SS"; the year is printed as 0x19 followed by the BCD
+  // year, which is exactly the VGMTrans convention (0x1900 + year_bcd).
+  return buf;
+}
+
+}  // namespace akseq::codec::akao

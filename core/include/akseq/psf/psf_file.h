@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "akseq/base/error.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -29,44 +31,17 @@ namespace akseq::psf {
 
 // ---------------------------------------------------------------------------
 // Error handling
+//
+// The codes, Error and Result live in akseq::base so that every module shares one vocabulary.
+// They are brought in here so existing call sites read as psf::Code / psf::Result.
 // ---------------------------------------------------------------------------
 
-enum class Code : std::uint8_t {
-  Ok = 0,
-  TooSmall,            // fewer bytes than a PSF header
-  BadSignature,        // first three bytes are not "PSF"
-  UnsupportedVersion,  // version byte is not 0x01 (PSF2/SSF/DSF are out of scope)
-  CorruptHeader,       // size fields are inconsistent with the actual length
-  CrcMismatch,         // stored CRC-32 does not match the compressed program
-  Inflate,             // zlib could not decompress the program
-  BadPsxExe,           // decompressed program is not a PS-X EXE image
-  Io,                  // file could not be read
-  LibMissing,          // a _lib / _libN tag names a file that cannot be loaded
-  LibDepthExceeded,    // _lib recursion exceeded the spec's limit
-};
-
-[[nodiscard]] const char* codeName(Code code) noexcept;
-
-struct Error {
-  Code code = Code::Ok;
-  std::string detail;
-  std::uint64_t offset = 0;
-
-  [[nodiscard]] bool ok() const noexcept { return code == Code::Ok; }
-  explicit operator bool() const noexcept { return ok(); }
-};
+using base::Code;
+using base::codeName;
+using base::Error;
 
 template <class T>
-struct Result {
-  T value{};
-  Error error{};
-
-  [[nodiscard]] bool ok() const noexcept { return error.ok(); }
-  [[nodiscard]] const T& operator*() const noexcept { return value; }
-  [[nodiscard]] T& operator*() noexcept { return value; }
-  [[nodiscard]] const T* operator->() const noexcept { return &value; }
-  [[nodiscard]] T* operator->() noexcept { return &value; }
-};
+using Result = base::Result<T>;
 
 // ---------------------------------------------------------------------------
 // Tags

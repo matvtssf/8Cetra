@@ -12,6 +12,7 @@
 // Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped, never "pass").
 
 #include "akseq/psf/psf_file.h"
+#include "akseq/codec/akao/akao_seq.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,6 +24,7 @@
 
 namespace fs = std::filesystem;
 using namespace akseq::psf;
+namespace akao = akseq::codec::akao;
 
 namespace {
 
@@ -268,12 +270,278 @@ int verify(const fs::path& dir) {
   return g_fail == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// AKAO decoding (milestone M2)
+// ---------------------------------------------------------------------------
+
+// Interpret an event's operand bytes.
+//
+// The codec hands over raw bytes on purpose: several opcodes pack two or three independent
+// fields rather than one value, so treating every operand pair as a little-endian word is wrong
+// for many of them. Deciding the meaning is the consumer's job — here, and later the score layer.
+std::string describeOperands(const akao::Event& e) {
+  const std::uint8_t* r = e.raw.data();
+  const std::uint16_t le16 = static_cast<std::uint16_t>(r[1] | (r[2] << 8));
+  const unsigned len0 = r[0] == 0 ? 256u : r[0];  // 0 means 256 for every length field
+  char buf[160];
+
+  switch (e.opcode) {
+    case 0xB4:  // Vibrato: delay, rate, type
+    case 0xB8:  // Tremolo: delay, rate, type
+      std::snprintf(buf, sizeof(buf), "delay %u  rate %u  type %u", r[0],
+                    r[1] == 0 ? 256u : r[1], r[2]);
+      break;
+    case 0xBC:  // Pan LFO: rate, type
+      std::snprintf(buf, sizeof(buf), "rate %u  type %u", r[0] == 0 ? 256u : r[0], r[1]);
+      break;
+    case 0xFD:  // Time signature: ticks per beat, beats per measure
+      std::snprintf(buf, sizeof(buf), "ticksPerBeat %u  beatsPerMeasure %u", r[0], r[1]);
+      break;
+    case 0xA4:  // Pitch slide: length, semitones (signed)
+      std::snprintf(buf, sizeof(buf), "length %u  semitones %d", len0,
+                    static_cast<int>(static_cast<std::int8_t>(r[1])));
+      break;
+    case 0xA9:  // Expression fade: length, target
+    case 0xAB:  // Pan fade
+    case 0xDD:  // Vibrato depth fade
+    case 0xDE:  // Tremolo depth fade
+    case 0xDF:  // Pan LFO depth fade
+    case 0xF7:  // Overlay volume balance fade
+      std::snprintf(buf, sizeof(buf), "length %u  target %u", len0, r[1]);
+      break;
+    case 0xB0:  // ADSR decay rate and sustain level
+      std::snprintf(buf, sizeof(buf), "decayRate %u  sustainLevel %u", r[0], r[1]);
+      break;
+    case 0xF4:  // Overlay voice on: primary and secondary program numbers
+      std::snprintf(buf, sizeof(buf), "primary %u  secondary %u", r[0], r[1]);
+      break;
+    case 0xE9:  // Tempo fade: length, tempo
+      std::snprintf(buf, sizeof(buf), "length %u  tempo %u", len0, le16);
+      break;
+    case 0xEB:  // Reverb depth fade: length, depth (signed)
+      std::snprintf(buf, sizeof(buf), "length %u  depth %d", len0,
+                    static_cast<int>(static_cast<std::int16_t>(le16)));
+      break;
+    case 0xEF:  // CPU-conditional jump: value, destination
+      std::snprintf(buf, sizeof(buf), "value %u  target +0x%X", r[0], e.target);
+      break;
+    case 0xF0:  // Loop branch: count, destination
+    case 0xF1:  // Loop break: count, destination
+      std::snprintf(buf, sizeof(buf), "count %u  target +0x%X", len0, e.target);
+      break;
+    case 0xE8:  // Tempo
+      std::snprintf(buf, sizeof(buf), "tempo %u", e.operand);
+      break;
+    case 0xEA:  // Reverb depth (signed 16-bit)
+      std::snprintf(buf, sizeof(buf), "depth %d", e.signedOperand);
+      break;
+    case 0xEC:  // Drum kit on: a self-relative offset
+      std::snprintf(buf, sizeof(buf), "relative 0x%X", e.signedOperand);
+      break;
+    case 0xFE:  // Measure marker
+      std::snprintf(buf, sizeof(buf), "measure %u", e.operand);
+      break;
+    default:
+      if (e.operandBytes == 0) {
+        buf[0] = '\0';
+      } else if (e.operandBytes == 1) {
+        std::snprintf(buf, sizeof(buf), "value %u", e.operand);
+      } else {
+        std::snprintf(buf, sizeof(buf), "value %u (0x%X)", e.operand, e.operand);
+      }
+      break;
+  }
+  return buf;
+}
+
+// Load a MiniPSF, resolve its `_lib` chain, flatten the overlay, and decode the sequence.
+int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s: %s\n", codeName(program.error.code), program.error.detail.c_str());
+    return 1;
+  }
+
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s (at +0x%llX)\n", codeName(decoded.error.code),
+                decoded.error.detail.c_str(),
+                static_cast<unsigned long long>(decoded.error.offset));
+    return 1;
+  }
+  const akao::Sequence& seq = decoded.value;
+
+  std::printf("image       : %zu bytes at 0x%08X\n", program.value.image.size(),
+              program.value.loadVma);
+  std::printf("sequence    : +0x%X (vma 0x%08X)\n", seq.offset, seq.vma);
+  std::printf("id / size   : %u / 0x%X\n", seq.id, seq.size);
+  std::printf("reverb type : %u\n", seq.reverbType);
+  std::printf("timestamp   : %s\n", akao::timestampText(seq).c_str());
+  std::printf("ppqn        : %d\n", seq.ppqn);
+  std::printf("track bits  : 0x%06X -> %zu track(s)\n", seq.trackBits, seq.tracks.size());
+
+  std::size_t totalEvents = 0;
+  std::size_t ended = 0;
+  std::size_t loops = 0;
+  std::size_t notesBeforeOctave = 0;
+  for (const auto& track : seq.tracks) {
+    totalEvents += track.events.size();
+    if (track.reachedEnd) ++ended;
+    if (track.loops) ++loops;
+    notesBeforeOctave += track.notesBeforeOctave;
+  }
+  std::printf("events      : %zu   notes: %zu\n", totalEvents, seq.noteCount);
+  std::printf("termination : %zu at EVENT_END, %zu at a loop point, %zu unresolved\n", ended, loops,
+              seq.tracks.size() - ended - loops);
+  if (notesBeforeOctave != 0) {
+    std::printf("note        : %zu note(s) decoded before any Octave event "
+                "(initial octave assumed 0)\n",
+                notesBeforeOctave);
+  }
+
+  for (std::size_t ti = 0; ti < seq.tracks.size(); ++ti) {
+    const akao::Track& track = seq.tracks[ti];
+    std::printf("\ntrack %2zu  offset +0x%-5X events %-5zu endTick %-6d %s", ti + 1, track.offset,
+                track.events.size(), track.endTick,
+                track.reachedEnd ? "EVENT_END" : (track.loops ? "loops" : "unresolved"));
+    if (track.loops) std::printf(" (returns to +0x%X)", track.loopPoint);
+    std::printf("\n");
+
+    const std::size_t shown = std::min(maxEventsPerTrack, track.events.size());
+    for (std::size_t i = 0; i < shown; ++i) {
+      const akao::Event& e = track.events[i];
+      std::printf("    +0x%-5X op %02X  %-22s tick %-6d", e.offset, e.opcode, e.mnemonic, e.tick);
+      switch (e.category) {
+        case akao::Category::Note:
+          std::printf("key %-3d dur %-3d d %d\n", e.key, e.duration, e.deltaTime);
+          break;
+        case akao::Category::Tie:
+          std::printf("dur %-3d d %d\n", e.duration, e.deltaTime);
+          break;
+        case akao::Category::Rest:
+          std::printf("d %d\n", e.deltaTime);
+          break;
+        case akao::Category::Jump:
+        case akao::Category::Loop:
+          std::printf("target +0x%X\n", e.target);
+          break;
+        default: {
+          const std::string desc = describeOperands(e);
+          std::printf("%s\n", desc.c_str());
+          break;
+        }
+      }
+    }
+    if (track.events.size() > shown) {
+      std::printf("    ... %zu more\n", track.events.size() - shown);
+    }
+  }
+  return 0;
+}
+
+int decodeDir(const fs::path& dir, bool verbose) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    std::printf("      Point the build at your PSF set with -DAKSEQ_FIXTURE_DIR=<dir>.\n");
+    std::printf("      A skipped gate is not a passing gate.\n");
+    return 3;
+  }
+
+  std::vector<fs::path> files;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (!entry.is_regular_file()) continue;
+    if (lowered(entry.path().extension().string()) == ".minipsf") files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::printf("gate M2 (AKAO decode) over %zu file(s) in %s\n\n", files.size(),
+              dir.string().c_str());
+
+  std::size_t passed = 0;
+  std::size_t failed = 0;
+  std::size_t allTracks = 0;
+  std::size_t allEvents = 0;
+  std::size_t allNotes = 0;
+  std::size_t allEnded = 0;
+  std::size_t allLoops = 0;
+
+  for (const auto& file : files) {
+    const std::string name = file.filename().string();
+
+    auto chain = loadChain(file);
+    if (!chain.ok()) {
+      fail(name, std::string("chain: ") + codeName(chain.error.code) + ": " + chain.error.detail);
+      continue;
+    }
+    auto program = flatten(chain.value);
+    if (!program.ok()) {
+      fail(name, std::string("flatten: ") + program.error.detail);
+      continue;
+    }
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) {
+      fail(name, std::string("decode: ") + codeName(decoded.error.code) + ": " +
+                     decoded.error.detail);
+      continue;
+    }
+
+    const akao::Sequence& seq = decoded.value;
+    std::size_t ended = 0;
+    std::size_t loops = 0;
+    std::size_t events = 0;
+    for (const auto& track : seq.tracks) {
+      if (track.reachedEnd) ++ended;
+      if (track.loops) ++loops;
+      events += track.events.size();
+    }
+
+    allTracks += seq.tracks.size();
+    allEvents += events;
+    allNotes += seq.noteCount;
+    allEnded += ended;
+    allLoops += loops;
+
+    // The M2 acceptance signal: every track must resolve, either at EVENT_END or at a loop.
+    if (ended + loops != seq.tracks.size()) {
+      fail(name, std::to_string(seq.tracks.size() - ended - loops) +
+                     " track(s) neither ended nor looped");
+      continue;
+    }
+
+    ++passed;
+    if (verbose) {
+      std::printf("  [ ok ] %-46s tracks %2zu  events %5zu  notes %5zu  (%zu end, %zu loop)\n",
+                  name.c_str(), seq.tracks.size(), events, seq.noteCount, ended, loops);
+    }
+  }
+
+  std::printf("\n----------------------------------------\n");
+  std::printf("files     : %zu decoded, %zu failed\n", passed, failed);
+  std::printf("tracks    : %zu (%zu terminated at EVENT_END, %zu at a loop point)\n", allTracks,
+              allEnded, allLoops);
+  std::printf("events    : %zu\n", allEvents);
+  std::printf("notes     : %zu\n", allNotes);
+  if (failed == 0) std::printf("M2 DECODE GREEN\n");
+  return failed == 0 ? 0 : 1;
+}
+
 void usage() {
   std::printf(
-      "psfinfo -- inspect PSF1 files\n\n"
-      "  psfinfo <file>           dump header, PS-X EXE fields, tags, `_lib` chain, flattened layout\n"
-      "  psfinfo --verify <dir>   run acceptance gate G1 over every .minipsf/.psflib in <dir>\n"
-      "  psfinfo --help           this text\n\n"
+      "psfinfo -- inspect PSF1 files and decode AKAO sequences\n\n"
+      "  psfinfo <file>                dump header, PS-X EXE fields, tags, `_lib` chain, layout\n"
+      "  psfinfo --disasm <file>       decode the AKAO sequence and dump the event stream\n"
+      "  psfinfo --verify <dir>        acceptance gate G1 (container round-trip)\n"
+      "  psfinfo --decode <dir>        acceptance gate M2 (AKAO decode) over every .minipsf\n"
+      "  psfinfo --help                this text\n\n"
       "Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped)\n");
 }
 
@@ -296,6 +564,23 @@ int main(int argc, char** argv) {
       return 2;
     }
     return verify(fs::path(argv[2]));
+  }
+  if (arg1 == "--disasm") {
+    if (argc < 3) {
+      std::printf("error: --disasm needs a file\n");
+      return 2;
+    }
+    const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
+    const int rc = disasm(fs::path(argv[2]), maxEvents);
+    return rc;
+  }
+  if (arg1 == "--decode") {
+    if (argc < 3) {
+      std::printf("error: --decode needs a directory\n");
+      return 2;
+    }
+    const bool verbose = (argc > 3 && std::string(argv[3]) == "--verbose");
+    return decodeDir(fs::path(argv[2]), verbose);
   }
   return info(fs::path(arg1));
 }

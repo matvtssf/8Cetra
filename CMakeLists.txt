@@ -60,3 +60,9 @@ set(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/testdata"
 add_test(NAME gate_g1_psf_container
          COMMAND psfinfo --verify "${AKSEQ_FIXTURE_DIR}")
 set_tests_properties(gate_g1_psf_container PROPERTIES SKIP_RETURN_CODE 3)
+
+# Gate M2: every track of every song must decode to a resolution — EVENT_END, or a return to an
+# already-decoded address (which is what a song's infinite loop is). Anything else is a desync.
+add_test(NAME gate_m2_akao_decode
+         COMMAND psfinfo --decode "${AKSEQ_FIXTURE_DIR}")
+set_tests_properties(gate_m2_akao_decode PROPERTIES SKIP_RETURN_CODE 3)

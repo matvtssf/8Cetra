@@ -439,9 +439,9 @@ Recorded explicitly so they are not assumed away.
 | # | Unknown | Resolved by |
 |---|---|---|
 | ~~U-1~~ | ~~CRC-32 is over compressed or decompressed program data~~ | **Resolved in Phase 0** — it covers the compressed data (§2.2) |
-| U-2 | The byte→event **opcode table** and operand widths. The event *vocabulary* is now known (§2.13); the encoding is not | M2 |
-| U-3 | The exact tick and tempo model. Partly informed: tempo is 16-bit with a BPM conversion, and delta time is stateful (§2.13) | M2 |
-| U-4 | Whether every FF7 song is `VERSION_1_0`. VGMTrans names FF7 as `1_0`, but version `1_x` carries a **FF7-specific `F3` opcode**, so the version is not uniform across its siblings (§2.12, §2.13) | M2 |
+| ~~U-2~~ | ~~The byte→event opcode table and operand widths~~ | **Resolved in M2** — the full table is in §2.16, and all 90 songs decode against it |
+| ~~U-3~~ | ~~The tick and tempo model~~ | **Resolved in M2** — PPQN 48, an eleven-entry delta table, stateful duration, BCD timestamp (§2.16) |
+| ~~U-4~~ | ~~Whether every FF7 song is `VERSION_1_0`~~ | **Resolved in M2** — all 90 songs accept the `VERSION_1_0` header and decode; no other version occurs in the set |
 | U-5 | How instrument definitions map to SPU RAM, and whether the bank is relocated at load | M3 |
 | U-6 | Whether any FF7 MiniPSF contains additional data beyond the overlay | M1, over the full set |
 | U-7 | Whether the driver validates sequence size or checksums (affects patching) | M3 |
@@ -484,3 +484,113 @@ The method, in dependency order:
 8. **Fail loudly on unknown bytes.** An unrecognised opcode aborts with offset and context as a
    structured, localized error (§4.8, L-9). It must never produce plausible-looking wrong notes —
    that failure mode is the one this whole method exists to prevent.
+
+### 2.16 Verified: the FF7 sequence format and opcode table (VERSION_1_0)
+
+Reconstructed from VGMTrans `Akao/AkaoSeq.cpp` — `AkaoSeq::LoadEventMap()` for the mnemonics (the
+`VERSION_1_0` branch) and `AkaoTrack::readEvent()` for every operand width — then verified by
+decoding all 90 songs to a resolution. **[V]**
+
+#### Locating a sequence
+
+A sequence begins with the ASCII signature **`AKAO`**; VGMTrans tests it as the big-endian word
+`0x414B414F`. In the FF7 set it sits at the very start of the overlay (89 of 90 files), or at
+`+0x10000` in the one file whose overlay is three times larger.
+
+#### Header — `VERSION_1_0`, 0x14 bytes
+
+| Offset | Size | Field |
+|---|---|---|
+| 0x00 | 4 | `AKAO` |
+| 0x04 | 2 | Sequence ID |
+| 0x06 | 2 | Size, excluding the first 16 bytes |
+| 0x08 | 2 | Reverb type |
+| 0x0A | 6 | Timestamp, BCD: year, month, day, hour, minute, second |
+| 0x10 | 4 | Track allocation bits, one per track; only the low 24 bits are meaningful |
+
+- **Sequence length = `0x10 + size`.**
+- **PPQN = 48** (`setPPQN(0x30)`).
+- Track count = popcount of the allocation bits; maximum 24.
+- Track pointer table at **0x14**, one 16-bit relative pointer per track:
+  **track data offset = `0x14 + i*2 + 2 + relative`.**
+
+#### Notes, ties and rests — bytes 0x00–0x99
+
+Every byte from 0x00 to 0x99 is a note, a tie or a rest, and carries no operands.
+
+| Range | Meaning |
+|---|---|
+| 0x00–0x82 | Note: `relative key = byte / 11`, delta index = `byte % 11` |
+| 0x83–0x8E | Tie, extending the previous note |
+| 0x8F–0x99 | Rest |
+| 0x9A–0x9F | **Undefined by the format** — VGMTrans aborts the track here, and so do we |
+
+Delta time comes from an eleven-entry table indexed by `byte % 11`:
+**`{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4}`**
+
+Absolute key = `octave * 12 + byte / 11`. The octave starts at 0 and is set by an `Octave` event;
+every FF7 track that plays notes sets it explicitly before its first note.
+
+Duration is stateful: it defaults to the delta, reduced by 2 unless *slur* or *legato* is active;
+`NextNoteLength` overrides the next note only; `FixedDuration` overwrites the running delta. This
+is the round-trip trap described in §2.13.
+
+#### Opcodes — 0xA0–0xFF
+
+**No operands:** `A0` End · `A6` OctaveUp · `A7` OctaveDown · `B3` ResetAdsr · `B6` VibratoOff ·
+`BA` TremoloOff · `BE` PanLfoOff · `C2` ReverbOn · `C3` ReverbOff · `C4` NoiseOn · `C5` NoiseOff ·
+`C6` PitchModOn · `C7` PitchModOff · `C8` LoopStart · `CA` LoopAgain · `CB` ResetVoiceEffects ·
+`CC` SlurOn · `CD` SlurOff · `D0` LegatoOn · `D1` LegatoOff · `D4` PitchSideChainOn ·
+`D5` PitchSideChainOff · `D6` PitchToVolumeOn · `D7` PitchToVolumeOff · `DB` PortamentoOff ·
+`ED` DrumOff · `F3` F3 (unknown meaning, but harmless) · `F5` OverlayVoiceOff ·
+`F9` AlternateVoiceOff
+
+**One operand byte:** `A1` ProgramChange · `A2` NextNoteLength · `A3` Volume · `A5` Octave ·
+`A8` Expression · `AA` Pan · `AC` NoiseClock · `AD` AdsrAttackRate · `AE` AdsrDecayRate ·
+`AF` AdsrSustainLevel · `B1` AdsrSustainRate · `B2` AdsrReleaseRate · `B5` VibratoDepth ·
+`B7` AdsrAttackMode · `B9` TremoloDepth · `BB` AdsrSustainMode · `BD` PanLfoDepth ·
+`BF` AdsrReleaseMode · `C0` Transpose · `C1` TransposeRel · `C9` LoopUntil · `CE` NoiseOnDelay ·
+`CF` NoiseDelayToggle · `D2` PitchModOnDelay · `D3` PitchModDelayToggle · `D8` Tuning ·
+`D9` TuningRel · `DA` PortamentoOn · `DC` FixedDuration · `F2` ProgramChangeNoAttack ·
+`F6` OverlayVolumeBalance · `F8` AlternateVoiceOn
+
+**Two operand bytes:** `A4` PitchSlide *(length, signed semitones)* · `A9` ExpressionFade ·
+`AB` PanFade · `B0` AdsrDecaySustain · `BC` PanLfo *(rate, type)* · `DD` VibratoDepthFade ·
+`DE` TremoloDepthFade · `DF` PanLfoFade · `E8` Tempo *(u16)* · `EA` ReverbDepth *(s16)* ·
+`EC` DrumOn *(s16 relative)* · `EE` Jump *(s16 relative)* · `F4` OverlayVoiceOn ·
+`FD` TimeSignature *(ticks per beat, beats per measure)* · `FE` Measure *(u16)* ·
+`F7` OverlayVolumeBalanceFade
+
+**Three operand bytes:** `B4` Vibrato *(delay, rate, type)* · `B8` Tremolo *(delay, rate, type)* ·
+`E9` TempoFade *(length, u16 tempo)* · `EB` ReverbDepthFade *(length, s16 depth)* ·
+`EF` CpuConditionalJump *(value, s16 relative)* · `F0` LoopBranch *(count, s16 relative)* ·
+`F1` LoopBreak *(count, s16 relative)*
+
+**No established meaning — VGMTrans maps these to `EVENT_UNIMPLEMENTED` and stops parsing:**
+`E0`–`E7`, `FA`, `FB`, `FC`, `FF`. We treat them as hard errors rather than skipping, because
+guessing an operand width would silently corrupt the rest of the walk. None of them occur
+anywhere in the FF7 set, which is why every song decodes.
+
+> **Two u8 fields are not a u16.** `Vibrato`, `Tremolo`, `PanLfo`, `TimeSignature` and several
+> fades pack *independent* single-byte fields. Reading the pair as a little-endian word — the
+> obvious shortcut — produces plausible but wrong values. The decoder therefore hands consumers
+> the **raw operand bytes** and interpretation is done per opcode.
+
+#### Gate result
+
+The decoder is a **tracing disassembler**, so correctness is termination: a correct walk ends at
+`End`, or returns to an address it has already decoded (which is what a song's infinite loop *is*).
+
+**Gate M2: all 90 songs decode — 1244 tracks, 193,608 events, 75,923 notes; 119 tracks terminate
+at `End` and 1125 at a loop point; zero unknown opcodes, zero desyncs.** **[V]**
+
+Two things fall out of that for free. Loop points are now known for 1125 tracks — useful for the
+piano roll and for export. And jingles behave as expected: `203 Good Night, Until Tomorrow!` ends
+all 14 tracks with no loop at all.
+
+#### A sanity check worth keeping
+
+`101 The Prelude` decodes its `TimeSignature` as **`ticksPerBeat 48, beatsPerMeasure 4`**. 48 is
+exactly the PPQN, giving 4/4. A wrong operand interpretation would not yield a meaningful time
+signature, so this doubles as independent confirmation that the operand layout is right — the
+kind of self-consistency check the format sometimes offers and that §4.11 asks us to look for.

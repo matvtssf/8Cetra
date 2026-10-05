@@ -1,6 +1,6 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved. Milestone M1 (PSF container) complete — gates G1 and robustness both green. M2 next.**
+**Status: Phase 0 (design) approved. M1 (PSF container) complete; M2 (AKAO decode) decoding complete, text goldens outstanding — gates G1, robustness and M2 all green. M3 (reference emulator) next.**
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -81,6 +81,9 @@ recollection that was never checked.
 | M1 | Re-compression behaviour measured on real data | Re-deflating at level 6 yields *different* sizes (e.g. 1184 → 1195 bytes), confirming that byte-identical export requires preserve-original-stream mode. Gate G1's two-mode design is validated by data, not assumption |
 
 | M1 | Robustness gate (malformed input, §4.8) | **23 checks green.** 17 malformed-input cases each return the correct structured error code; a `_lib` cycle returns `LibDepthExceeded` instead of recursing forever; 5,000 deterministic fuzz mutants handled without crashing. Needs no fixtures, so unlike G1 it runs on any machine. Two lessons recorded in §4.8: a test that cannot build its own fixtures must fail loudly, and the platform temp directory is not reliably writable to a spawned process |
+
+| M2 | AKAO opcode table declared from source and verified by decoding | **Gate M2 green: all 90 songs, 1244 tracks, 193,608 events, 75,923 notes; zero unknown opcodes, zero desyncs.** The table came from VGMTrans `LoadEventMap()` plus `readEvent()` operand widths, and is recorded at 02-formats §2.16. Terminations: 119 tracks at `End`, 1125 at a loop point |
+| M2 | Operand interpretation corrected after a spot check | The obvious shortcut — treating every two-byte operand as a little-endian word — is **wrong** for `Vibrato`, `Tremolo`, `PanLfo`, `TimeSignature` and several fades, which pack independent single-byte fields. Operand *widths* were right (so the walk was correct), but values were misreported. The decoder now hands over raw bytes and interpretation is per opcode. Confirmed by `TimeSignature` decoding to `ticksPerBeat 48, beatsPerMeasure 4` — 48 being exactly the PPQN, i.e. 4/4 |
 
 ## The one-paragraph summary
 

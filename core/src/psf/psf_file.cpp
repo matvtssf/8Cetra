@@ -194,23 +194,6 @@ std::string readCString(std::span<const std::uint8_t> b) {
 // public helpers
 // ---------------------------------------------------------------------------
 
-const char* codeName(Code code) noexcept {
-  switch (code) {
-    case Code::Ok: return "Ok";
-    case Code::TooSmall: return "TooSmall";
-    case Code::BadSignature: return "BadSignature";
-    case Code::UnsupportedVersion: return "UnsupportedVersion";
-    case Code::CorruptHeader: return "CorruptHeader";
-    case Code::CrcMismatch: return "CrcMismatch";
-    case Code::Inflate: return "Inflate";
-    case Code::BadPsxExe: return "BadPsxExe";
-    case Code::Io: return "Io";
-    case Code::LibMissing: return "LibMissing";
-    case Code::LibDepthExceeded: return "LibDepthExceeded";
-  }
-  return "Unknown";
-}
-
 std::uint32_t crc32(std::span<const std::uint8_t> data) {
   return static_cast<std::uint32_t>(
       ::crc32(::crc32(0L, Z_NULL, 0), reinterpret_cast<const Bytef*>(data.data()),

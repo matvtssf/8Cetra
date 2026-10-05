@@ -1,0 +1,116 @@
+// Akao Sequencer — AKAO sequence decoder (Square PS1 sound driver, VERSION_1_0 / Final Fantasy 7).
+//
+// Reconstructed from VGMTrans `Akao/AkaoSeq.cpp` (zlib licence) and verified against the FF7
+// fixture set. The byte -> event table and every operand width live in `akao_seq.cpp`, each
+// carryng a citation. See docs/02-formats-psf-akao.md sections 2.12, 2.13 and 2.16.
+//
+// The decoder is a *tracing* disassembler. Correctness is checked by termination: a correct
+// walk ends exactly at EVENT_END, or returns to an already-decoded address (which is what a
+// song's infinite loop looks like). Anything else means an operand width is wrong. Desync is
+// the detector (dossier 2.15).
+
+#pragma once
+
+#include "akseq/base/error.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::akao {
+
+using base::Code;
+using base::codeName;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+// --- VERSION_1_0 layout constants (FF7) ------------------------------------
+inline constexpr std::uint32_t kHeaderSize = 0x14;   // sig + ID + size + reverb + timestamp + bits
+inline constexpr std::uint32_t kTrackBitsOffset = 0x10;
+inline constexpr std::uint32_t kTrackPointerTable = 0x14;
+inline constexpr std::uint32_t kMaxTrackBits = 0xFFFFFF;  // only 24 bits are meaningful
+inline constexpr std::int32_t kPpqn = 48;                 // VGMTrans: setPPQN(0x30)
+inline constexpr std::size_t kTrackPointerSize = 2;
+inline constexpr int kMaxTracks = 24;
+inline constexpr std::size_t kMaxEventsPerTrack = 200000;
+
+enum class Category : std::uint8_t {
+  Note,
+  Tie,
+  Rest,
+  Control,   // parameter change: volume, pan, ADSR, LFO, reverb, ...
+  Loop,      // loop start / until / again / branch / break
+  Jump,      // unconditional or conditional branch
+  End,       // EVENT_END, terminates the track
+  Tempo,
+  Meter,     // time signature / measure marker
+  Unknown,   // recognised as an opcode, meaning not established
+};
+
+struct Event {
+  std::uint32_t offset = 0;        // index within the sequence
+  std::uint8_t opcode = 0;
+  std::uint8_t operandBytes = 0;
+
+  // The operand bytes exactly as stored. This is the ground truth: several opcodes pack two or
+  // three independent fields rather than one value, so interpretation belongs to the consumer
+  // (see the per-opcode description in psfinfo, and the score layer later).
+  std::array<std::uint8_t, 3> raw{};
+
+  Category category = Category::Unknown;
+  const char* mnemonic = "?";
+  std::int32_t tick = 0;           // tick at which the event occurs
+  std::int32_t deltaTime = 0;      // for notes/ties/rests
+  std::int32_t duration = 0;       // note or tie length in ticks
+  std::int32_t key = -1;           // absolute key for notes, -1 otherwise
+  std::int32_t operand = 0;        // convenience: first operand, or the little-endian pair
+  std::int32_t signedOperand = 0;  // convenience: same, interpreted as signed
+  std::uint32_t target = 0;        // destination index for branches
+};
+
+struct Track {
+  std::uint32_t offset = 0;        // index within the sequence
+  std::vector<Event> events;
+  std::int32_t endTick = 0;
+  bool reachedEnd = false;         // terminated at EVENT_END
+  bool loops = false;              // returned to an already-decoded address
+  std::uint32_t loopPoint = 0;     // where it returns to, when loops is true
+  std::size_t notesBeforeOctave = 0;  // notes emitted before any OCTAVE event
+};
+
+struct Sequence {
+  std::uint32_t offset = 0;   // index of "AKAO" within the image
+  std::uint32_t vma = 0;      // absolute address of that index
+  std::uint16_t id = 0;
+  std::uint16_t size = 0;     // "size excluding the first 16 bytes"
+  std::uint16_t reverbType = 0;
+  std::uint32_t trackBits = 0;
+  std::uint8_t timestamp[6] = {};  // BCD: year, month, day, hour, minute, second
+  std::uint32_t length = 0;        // 0x10 + size
+  std::int32_t ppqn = kPpqn;
+  std::vector<Track> tracks;
+  std::vector<std::string> diagnostics;
+  std::size_t noteCount = 0;
+};
+
+// Every index in the image at which a plausible VERSION_1_0 header begins.
+[[nodiscard]] std::vector<std::uint32_t> findSequences(std::span<const std::uint8_t> image);
+
+// Decode the first plausible sequence in the image.
+[[nodiscard]] Result<Sequence> decode(std::span<const std::uint8_t> image, std::uint32_t imageVma);
+
+// Decode the sequence whose header starts at `offset` (an index into `image`).
+[[nodiscard]] Result<Sequence> decodeAt(std::span<const std::uint8_t> image, std::uint32_t imageVma,
+                                        std::uint32_t offset);
+
+// "1996-12-18 22:46:34" from the BCD timestamp, or "unknown" if the fields are not valid BCD.
+[[nodiscard]] std::string timestampText(const Sequence& seq);
+
+[[nodiscard]] const char* categoryName(Category category) noexcept;
+
+}  // namespace akseq::codec::akao
