@@ -53,6 +53,8 @@ action.undo = Undo
 action.redo = Redo
 action.export = Export PSF
 #. Writes the edited song out as a PSF file.
+action.folder = Folder...
+#. Opens a folder chooser for the song collection. Keep it short - it sits in the sidebar.
 
 # --- status messages ----------------------------------------------------------------------
 status.stopped = stopped

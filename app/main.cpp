@@ -41,6 +41,7 @@
 #endif
 
 #include <windows.h>
+#include <shobjidl.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -57,6 +58,8 @@ using akseq::view::PianoRollOptions;
 namespace {
 
 constexpr int kSidebarWidth = 268;
+// The strip at the bottom of the sidebar holding the folder button.
+constexpr int kFolderBarHeight = 34;
 constexpr int kTitleHeight = 26;
 constexpr int kRibbonHeight = 34;
 // Title strip plus the transport ribbon, which sits at the top as specified.
@@ -120,6 +123,7 @@ struct AppState {
   RECT stopRect{};
   RECT meterRect{};   // clickable: the sequence's time signature
   RECT bpmRect{};     // clickable: the sequence's tempo
+  RECT folderRect{};  // clickable: choose the song folder
   // Inline tempo entry. A field you click and type into, rather than a modal dialog: a tempo is a
   // single number the user already has in mind, and a dialog for one number is more ceremony than
   // the edit.
@@ -434,7 +438,9 @@ void layoutSidebar(HWND hwnd) {
   RECT rc{};
   GetClientRect(hwnd, &rc);
   const int top = 40;
-  const int height = std::max(static_cast<int>(rc.bottom) - top - kTransportHeight - 8, 60);
+  // Leave a strip at the bottom for the folder button, which is how a collection is chosen at all.
+  const int height =
+      std::max(static_cast<int>(rc.bottom) - top - kTransportHeight - 8 - kFolderBarHeight, 60);
   SetWindowPos(g_app.list, nullptr, 12, top, kSidebarWidth - 24, height,
                SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -567,6 +573,39 @@ akseq::config::Settings currentSettings(HWND hwnd) {
     }
   }
   return s;
+}
+
+// A native folder picker.
+//
+// The app could only be pointed at a collection by a command-line argument, and settings could
+// remember a folder but nothing could CHANGE one - so a user with their music somewhere else had no
+// way in. That is the difference between a demo and something someone can actually open.
+std::optional<fs::path> pickFolder(HWND owner) {
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dialog)))) {
+    return std::nullopt;
+  }
+  std::optional<fs::path> chosen;
+  DWORD options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    // FOS_FORCEFILESYSTEM so the result is a real path rather than a virtual shell item: a library
+    // view or a search result has no directory to scan.
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+  }
+  if (SUCCEEDED(dialog->Show(owner))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        chosen = fs::path(path);
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  return chosen;
 }
 
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
@@ -819,6 +858,39 @@ void editNoteAtSelection(bool insert) {
                 result.value.predecessorTicksBefore, result.value.predecessorTicksAfter);
   showStatus(buffer);
   g_app.selectedEvent = -1;
+}
+
+// Point the app at a different collection.
+//
+// The chosen folder is saved immediately rather than at exit: it is the kind of choice a user makes
+// once and expects to stick, and losing it to a crash would be worse than losing an edit, which is at
+// least visible on screen.
+void chooseFolder(HWND hwnd) {
+  if (g_app.list == nullptr) return;
+  const auto chosen = pickFolder(hwnd);
+  if (!chosen) {
+    showStatus("folder unchanged");
+    return;
+  }
+  g_app.folder = *chosen;
+  scanSongs();
+  SendMessageW(g_app.list, LB_RESETCONTENT, 0, 0);
+  for (const fs::path& song : g_app.songs) {
+    const std::wstring name = toWide(song.filename().string());
+    SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+  }
+  g_app.current = -1;
+  g_app.loaded = false;
+  if (!g_app.songs.empty()) {
+    SendMessageW(g_app.list, LB_SETCURSEL, 0, 0);
+    loadSong(0);
+  }
+  (void)writeSettings(currentSettings(hwnd));
+  char buffer[320];
+  std::snprintf(buffer, sizeof(buffer), "%zu song(s) in %s", g_app.songs.size(),
+                g_app.folder.string().c_str());
+  showStatus(buffer);
+  InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 void undoEdit() {
@@ -1194,6 +1266,24 @@ void drawApp(HWND hwnd, HDC target) {
   SetTextColor(target, RGB(120, 128, 145));
   RECT sideHead{16, 12, kSidebarWidth - 12, 32};
   DrawTextW(target, toWide(akseq::loc::tr("app.songs")).c_str(), -1, &sideHead, DT_LEFT | DT_SINGLELINE);
+
+  // The folder button, at the bottom of the sidebar. Without it a collection can only be chosen on the
+  // command line, which is no way to open an application.
+  {
+    RECT bar{0, height - kTransportHeight - kFolderBarHeight, kSidebarWidth, height - kTransportHeight};
+    HBRUSH bb = CreateSolidBrush(RGB(22, 25, 32));
+    FillRect(target, &bar, bb);
+    DeleteObject(bb);
+    g_app.folderRect = RECT{12, bar.top + 5, kSidebarWidth - 12, bar.bottom - 5};
+    HBRUSH fb = CreateSolidBrush(RGB(44, 48, 62));
+    FillRect(target, &g_app.folderRect, fb);
+    DeleteObject(fb);
+    SetTextColor(target, RGB(196, 206, 224));
+    const std::string label = akseq::loc::tr("action.folder");
+    RECT lr{20, g_app.folderRect.top, kSidebarWidth - 20, g_app.folderRect.bottom};
+    DrawTextW(target, toWide(label).c_str(), -1, &lr,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  }
   SelectObject(target, oldFont);
   DeleteObject(smallFont);
 
@@ -1891,6 +1981,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         stopTransport(hwnd);
         return 0;
       }
+      if (hit(g_app.folderRect)) {
+        chooseFolder(hwnd);
+        return 0;
+      }
       if (hit(g_app.bpmRect)) {
         g_app.editingTempo = true;
         char current[32];
@@ -2274,6 +2368,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
+  // COM, for the folder picker. Apartment-threaded because the dialog is a UI object.
+  const HRESULT comInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  (void)comInit;
   // Install the system-code-page decoder before anything reads a tag. Core cannot have one - it must
   // stay portable - and it deliberately has no default, because silently assuming UTF-8 is the bug
   // this seam exists to prevent.

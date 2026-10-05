@@ -16,7 +16,8 @@ endif()
 
 add_executable(akseq WIN32 main.cpp)
 
-target_link_libraries(akseq PRIVATE akseq_core user32 gdi32)
+target_link_libraries(akseq PRIVATE akseq_core user32 gdi32 ole32 shell32)
+# ole32/shell32 are for the folder picker: IFileOpenDialog, so a collection can be chosen from the UI.
 
 # With a backend present the app plays through it; without one it still runs, drives the same
 # Player silently, and says so in the transport bar. The define is what selects the path.

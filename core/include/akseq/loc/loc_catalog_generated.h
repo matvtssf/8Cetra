@@ -11,8 +11,9 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 50> kCatalog = {{
+inline constexpr std::array<Entry, 51> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
+    {"action.folder", "Folder...", "フォルダ..."},
     {"action.redo", "Redo", "やり直す"},
     {"action.undo", "Undo", "元に戻す"},
     {"app.songs", "SONGS", "曲一覧"},
