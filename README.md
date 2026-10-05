@@ -94,8 +94,13 @@ cmake --build build
 ### Running the tests
 
 ```sh
-ctest --test-dir build --output-on-failure
+cmake --build build --target test
 ```
+
+That form needs only `cmake` on your `PATH`. If `ctest` is available, `ctest --test-dir build
+--output-on-failure` is the same thing with per-test output; note that CMake installs `ctest`
+*beside* `cmake`, so if you are invoking CMake by full path, `ctest` is in that same directory
+and is probably not on your `PATH`.
 
 `tools/verify_both.ps1` builds and tests **both** Release and Debug into separate directories.
 Both configurations are required to pass: a check that only holds in one of them is not a check.
