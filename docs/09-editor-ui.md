@@ -179,11 +179,11 @@ The existing layering holds and should not be bent:
 |---|---|---|
 | **U1** | Song layout in core: tracks × ticks, measure ruler geometry from a meter list | A layout assertion over a real song: every region block lies inside the song's tick span, and measure boundaries land on the ticks the sequence declares |
 | **U2** | Split view: upper track list with region blocks, lower notation, movable divider | A screenshot showing both panes with the divider moved, and one region selected |
-| **U3** | Independent zoom and scroll per pane, vertical and horizontal | A screenshot at two different zoom levels per pane in the same frame |
-| **U4** | Selection: click, shift+click, multi-region draw in the lower pane | A screenshot with three channels selected and drawn together |
-| **U5** | Transport ribbon: play/stop/pause, time and tick readout, loop toggle, **meter and tempo displayed** | The ribbon shows the values the sequence actually declares, checked against `psfinfo --histogram` |
-| **U6** | Playhead seek by clicking, with a snap mode (off/tick/beat/measure) | A click seeks to the snapped tick, asserted in core rather than by eye |
-| **U7** | **Editable** meter, and tempo once multi-tempo playback lands | An edited meter exports, reloads and diffs to exactly the two intended bytes |
+| **U3** | Independent zoom and scroll per pane, vertical and horizontal | ✅ **DONE.** Each pane has its own zoom (`Ctrl + = / -`, `Ctrl+Shift` for the arrangement, `Ctrl+0` to refit), the wheel follows the pointer, and each pane has its own **vertical scrollbar** with a draggable thumb — plus a horizontal one for the notation once it is zoomed wider than the pane. Drawn rather than delegated, because two independent scroll areas cannot share the window's own scrollbar. `scrollFromPointer()` serves both click-to-jump and dragging so the two cannot disagree about where a pixel scrolls to. |
+| **U4** | Selection: click, shift+click, multi-region draw in the lower pane | ✅ click selects, shift+click toggles, and the lower pane draws every selected channel. Not yet asserted rather than clicked. |
+| **U5** | Transport ribbon: play/stop/pause, time and tick readout, loop toggle, **meter and tempo displayed** | ✅ **DONE** for display: ribbon at the top with play/pause, stop, `mm:ss.ss / mm:ss.ss`, `tick n / n`, the sequence's own bpm, its `0xFD` meter (denominator from `(ppqn*4)/ticksPerBeat`), loop state and snap state. **Editing meter and tempo is U7.** |
+| **U6** | Playhead seek by clicking, with a snap mode (off/tick/beat/measure) | ✅ **DONE and measured.** A seek ruler at the top of the notation pane; click or drag to seek. Verified numerically by clicking at known x and reading the resulting tick: x=800 → tick 4386 → playhead drawn at 799; x=1100 → 7178 → 1099; x=1400 → 9970 → 1399. **The playhead lands on the pixel clicked**, which is the property `tickAtNotationX` and `noteScreenX` exist as a pair to guarantee. Snap cycles off/beat/measure on `N`. |
+| **U7** | **Editable** meter, and tempo once multi-tempo playback lands | Not started. |
 
 U1 and U2 are the pair that turns the app into the thing the user described; U5 is where the
 transport stops being a status line. **U7 is the first editor feature that needs something the

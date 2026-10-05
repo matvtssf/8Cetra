@@ -109,6 +109,15 @@ struct AppState {
   RECT playRect{};    // transport ribbon buttons
   RECT stopRect{};
   bool draggingPlayhead = false;
+  // Custom scrollbars, one per pane. Two independent scroll areas cannot share the window's own
+  // scrollbar, so these are drawn rather than delegated to the system.
+  RECT arrangementScrollBar{};
+  RECT notationScrollBar{};
+  RECT notationHScrollBar{};
+  int scrollDragTarget = 0;   // 0 none, 1 arrangement, 2 notation, 3 notation horizontal
+  int scrollDragStartY = 0;
+  int scrollDragStartX = 0;
+  int scrollDragStartScroll = 0;
   // Snapping for the playhead. Designed in rather than added later: every seek goes through one
   // function that applies it, so a snap cannot be forgotten at a new call site.
   SnapMode snapMode = SnapMode::Off;
@@ -345,11 +354,60 @@ void invalidatePanes(HWND hwnd) {
 
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
 
+// A scrollbar: a track with a thumb whose length is the visible fraction and whose position is the
+// scroll fraction. Drawn rather than delegated because there are two independent scroll areas.
+// Returns the thumb rectangle so the caller can store it for hit-testing — the same discipline as
+// the buttons: what is drawn is what is clicked.
+RECT drawScrollBar(HDC target, const RECT& track, int viewport, int content, int offset,
+                   bool horizontal) {
+  HBRUSH tb = CreateSolidBrush(RGB(26, 29, 37));
+  FillRect(target, &track, tb);
+  DeleteObject(tb);
+
+  const int span = horizontal ? (track.right - track.left) : (track.bottom - track.top);
+  if (content <= viewport || span <= 0) {
+    RECT thumb = track;
+    return thumb;  // nothing to scroll: the thumb fills the track and drags do nothing
+  }
+  int thumbLength = static_cast<int>(static_cast<long long>(span) * viewport / content);
+  if (thumbLength < 24) thumbLength = 24;
+  if (thumbLength > span) thumbLength = span;
+  const int maxOffset = content - viewport;
+  const int travel = span - thumbLength;
+  const int pos = maxOffset > 0 ? static_cast<int>(static_cast<long long>(travel) * offset / maxOffset)
+                                : 0;
+
+  RECT thumb{};
+  if (horizontal) {
+    thumb = RECT{track.left + pos, track.top + 2, track.left + pos + thumbLength, track.bottom - 2};
+  } else {
+    thumb = RECT{track.left + 2, track.top + pos, track.right - 2, track.top + pos + thumbLength};
+  }
+  HBRUSH hb = CreateSolidBrush(RGB(84, 94, 116));
+  FillRect(target, &thumb, hb);
+  DeleteObject(hb);
+  return thumb;
+}
+
+// Pointer position -> scroll offset, with the thumb centred under the cursor. Used for both
+// click-to-jump and dragging, so the two cannot disagree about where a given pixel scrolls to.
+int scrollFromPointer(int pointer, int trackStart, int trackSpan, int viewport, int content) {
+  if (content <= viewport || trackSpan <= 0) return 0;
+  int thumbLength = static_cast<int>(static_cast<long long>(trackSpan) * viewport / content);
+  if (thumbLength < 24) thumbLength = 24;
+  if (thumbLength > trackSpan) thumbLength = trackSpan;
+  const int travel = trackSpan - thumbLength;
+  const int maxOffset = content - viewport;
+  const int pos = std::clamp(pointer - trackStart - thumbLength / 2, 0, travel);
+  return travel > 0 ? static_cast<int>(static_cast<long long>(pos) * maxOffset / travel) : 0;
+}
+
 // --- two-pane geometry (docs/09) ---------------------------------------------------------
 //
 // One function computes the panes, and both drawing and hit-testing call it. That is deliberate:
 // the divider, the row rectangles and the click handlers must agree to the pixel, and the way that
 // goes wrong is by computing the split twice with slightly different arithmetic.
+constexpr int kScrollBarThickness = 11;
 constexpr int kDividerHeight = 6;
 constexpr int kMinPaneHeight = 90;
 constexpr int kArrangementRulerHeight = 22;
@@ -906,6 +964,15 @@ void drawApp(HWND hwnd, HDC target) {
 
     SelectClipRgn(target, nullptr);
     DeleteObject(arrClip);
+
+    // The upper pane's own vertical scrollbar, drawn last so it sits above the rows.
+    {
+      RECT track{arr.right - kScrollBarThickness, rulerBottom, arr.right, arr.bottom};
+      const int viewport = std::max(static_cast<int>(arr.bottom - rulerBottom), 1);
+      const int content = std::max(g_app.songLayout.height - g_app.songLayout.rulerHeight, 1);
+      g_app.arrangementScrollBar = track;
+      (void)drawScrollBar(target, track, viewport, content, g_app.arrangementScrollY, false);
+    }
   }
 
   // ==================== THE DIVIDER ====================
@@ -1072,6 +1139,22 @@ void drawApp(HWND hwnd, HDC target) {
 
   SelectClipRgn(target, nullptr);
   DeleteObject(clip);
+
+  // The lower pane's scrollbars: vertical for the pitch range, horizontal for the song once the
+  // notation is zoomed wider than the pane.
+  {
+    const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+    RECT vtrack{nota.right - kScrollBarThickness, rollTop, nota.right, nota.bottom - kScrollBarThickness};
+    const int vcontent = std::max(g_app.layout.rollHeight, 1);
+    g_app.notationScrollBar = vtrack;
+    (void)drawScrollBar(target, vtrack, std::max(rollViewH, 1), vcontent, g_app.scrollY, false);
+
+    RECT htrack{originX + axisW, nota.bottom - kScrollBarThickness, nota.right - kScrollBarThickness,
+                nota.bottom};
+    const int hcontent = std::max(g_app.layout.rollWidth * zoom / 100, 1);
+    g_app.notationHScrollBar = htrack;
+    (void)drawScrollBar(target, htrack, std::max(rollViewW, 1), hcontent, g_app.scrollX, true);
+  }
 
   // --- transport ------------------------------------------------------------
   RECT transport{kSidebarWidth, height - kTransportHeight, width, height};
@@ -1319,6 +1402,48 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      // Scrollbars sit ON TOP of their panes, so they are tested before the pane content.
+      {
+        const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+        if (hit(g_app.arrangementScrollBar)) {
+          g_app.scrollDragTarget = 1;
+          g_app.arrangementScrollY =
+              scrollFromPointer(y, g_app.arrangementScrollBar.top,
+                                static_cast<int>(g_app.arrangementScrollBar.bottom -
+                                                 g_app.arrangementScrollBar.top),
+                                std::max(static_cast<int>(g_app.arrangementPane.bottom -
+                                                          g_app.arrangementPane.top -
+                                                          kArrangementRulerHeight),
+                                         1),
+                                std::max(g_app.songLayout.height - g_app.songLayout.rulerHeight, 1));
+          SetCapture(hwnd);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (hit(g_app.notationScrollBar)) {
+          g_app.scrollDragTarget = 2;
+          g_app.scrollY = scrollFromPointer(
+              y, g_app.notationScrollBar.top,
+              static_cast<int>(g_app.notationScrollBar.bottom - g_app.notationScrollBar.top),
+              std::max(static_cast<int>(g_app.notationPane.bottom - g_app.notationPane.top -
+                                        kNotationRulerHeight - kScrollBarThickness),
+                       1),
+              std::max(g_app.layout.rollHeight, 1));
+          SetCapture(hwnd);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (hit(g_app.notationHScrollBar)) {
+          g_app.scrollDragTarget = 3;
+          g_app.scrollX = scrollFromPointer(
+              x, g_app.notationHScrollBar.left,
+              static_cast<int>(g_app.notationHScrollBar.right - g_app.notationHScrollBar.left),
+              std::max(visibleRollWidth(hwnd), 1), std::max(g_app.layout.rollWidth * zoom / 100, 1));
+          SetCapture(hwnd);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       // The divider drags.
       // Transport ribbon: play/pause and stop.
       if (hit(g_app.playRect)) {
@@ -1377,6 +1502,38 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_MOUSEMOVE:
+      if (g_app.scrollDragTarget != 0) {
+        const int px = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int py = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+        if (g_app.scrollDragTarget == 1) {
+          g_app.arrangementScrollY = scrollFromPointer(
+              py, g_app.arrangementScrollBar.top,
+              static_cast<int>(g_app.arrangementScrollBar.bottom - g_app.arrangementScrollBar.top),
+              std::max(static_cast<int>(g_app.arrangementPane.bottom - g_app.arrangementPane.top -
+                                        kArrangementRulerHeight),
+                       1),
+              std::max(g_app.songLayout.height - g_app.songLayout.rulerHeight, 1));
+          if (g_app.arrangementScrollY < 0) g_app.arrangementScrollY = 0;
+        } else if (g_app.scrollDragTarget == 2) {
+          g_app.scrollY = scrollFromPointer(
+              py, g_app.notationScrollBar.top,
+              static_cast<int>(g_app.notationScrollBar.bottom - g_app.notationScrollBar.top),
+              std::max(static_cast<int>(g_app.notationPane.bottom - g_app.notationPane.top -
+                                        kNotationRulerHeight - kScrollBarThickness),
+                       1),
+              std::max(g_app.layout.rollHeight, 1));
+          clampScroll(hwnd);
+        } else {
+          g_app.scrollX = scrollFromPointer(
+              px, g_app.notationHScrollBar.left,
+              static_cast<int>(g_app.notationHScrollBar.right - g_app.notationHScrollBar.left),
+              std::max(visibleRollWidth(hwnd), 1), std::max(g_app.layout.rollWidth * zoom / 100, 1));
+          clampScroll(hwnd);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.draggingDivider) {
         const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         g_app.dividerY = y;
@@ -1391,6 +1548,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_LBUTTONUP:
+      if (g_app.scrollDragTarget != 0) {
+        g_app.scrollDragTarget = 0;
+        ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.draggingDivider) {
         g_app.draggingDivider = false;
         ReleaseCapture();
