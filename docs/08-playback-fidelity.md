@@ -353,3 +353,46 @@ The lesson generalises past this bug: *a variable that means "a position" is not
 means "elapsed time"*, and the two only coincide when nothing ever rewinds. This is the same family as
 the loop point that was a byte offset in a tick variable and the auto-scroll that compared ticks to
 pixels — three times now, the units or the clock, not the arithmetic.
+---
+
+## 8.11 Vibrato and tremolo
+
+88 of the 90 songs use vibrato (`0xB4`, 1,463 events; `0xB5` depth, 1,458; `0xB6` off, 44) and
+tremolo uses the same shape at `0xB8`/`0xB9`/`0xBA`. Neither affected the audio.
+
+**Vibrato** moves the voice's pitch; **tremolo** moves its per-side volume. Both are applied once per
+64-frame step and both are computed from the note's *own* pitch and volumes, captured at key-on, so a
+step is recomputed from scratch rather than compounding on its own last output.
+
+### The units are the one inference in the Player
+
+The operands are documented: VGMTrans names them delay, rate and depth, and the observed ranges are
+1..20 and 1..12. What the driver *does* with them is not, because VGMTrans converts to MIDI, where
+pitch bend and volume are different quantities — so it confirms the operands and not the arithmetic.
+
+What is used here, and why:
+
+| operand | reading | evidence |
+|---|---|---|
+| **rate** | cycles per second | the range 1..20 is where a vibrato lives |
+| **depth** | sixteenths | 10, by far the most common `VibratoDepth`, is 0.63 of a semitone; 6, the most common `Vibrato` depth, is 0.38. Both are sizes a string section actually uses, and no other simple divisor puts the common values in a musical range |
+| **delay** | ticks before the LFO starts | the common value 96 is about 1.5 s |
+
+`kModulationDepth` (in the divisor) is the single number to change if it sounds wrong.
+
+### The step had to be absolute
+
+A test asserts the modulated output is identical whether the caller renders it in one call or in
+1,021-frame pieces, because that is what makes the exported WAV the same as what the device played.
+It failed twice:
+
+| difference | cause |
+|---|---|
+| 5,646 samples | step boundaries relative to each call's start |
+| 1,940 samples | steps made absolute, but still applied off-boundary |
+| **0** | applied only when the frame is a multiple of the step |
+
+The second failure is the one worth keeping: a caller's chunk can end mid-step, and applying the LFO
+there samples it at a point that depends on where the call happened to stop. The first difference was
+at frame 1029 — one chunk past the 1,021-frame boundary. This is the same shape as §8.10.3: the
+modulation has a clock, and it must not be the caller's.

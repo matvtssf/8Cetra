@@ -265,3 +265,40 @@ Every fix in this project that mattered came from running the program and lookin
 attempt to reason from the code about whether something worked has been less reliable than one
 screenshot - and this round is a reminder of the converse: a screenshot you cannot read is not
 evidence either, and saying "not verified" is better than a confident guess in either direction.
+---
+
+## 9.13 Playback findings, round 61+
+
+### Fixed
+
+- **Playback stopped on every song switch and every edit.** `startAudio()` binds the device
+  callback to `g_app.player.get()`, so replacing the Player requires stopping the device first - and
+  it was stopped and never started again. The first song of a session had sound and every song after
+  it was silent, while pressing Space still advanced the playhead through the no-device fallback.
+  Reported as "clicking song names does not load them"; clicking was never broken. Playback is now
+  preserved across the rebuild, from the same position.
+- **Ties were discarded.** `0x83..0x8E` have their own event category and the player handled only
+  `Category::Note`, so every tied note stopped at its first delta. `0x86` alone occurs 5,128 times
+  in the set. Reported as "I have notes that are stopping playing".
+- **Vibrato and tremolo did not exist**; both are now implemented (see 8.11).
+- **Rewind and seek did not restore the modulation**, which is a bug the vibrato work introduced:
+  `applyRewind` reset every other per-track value, and `resetToFrame` had no case for the modulation
+  cues at all.
+
+### Verified correct, having suspected otherwise
+
+- **No voice collision.** The SPU has 24 voices and the player maps one track per voice. The maximum
+  in the FF7 set is exactly 24 (`417 World Crisis`) and no song exceeds it, so nothing is stolen.
+- **ADSR sustain polarity.** `spu_adsr.h` documents sustain level as `(N+1)*0x800`, so a higher N is
+  a *higher* level, which is the hardware's behaviour. The sequence's own 0xB0 events set it and the
+  emulation follows them.
+- **Editing while playing.** Click a note, press Insert, press Delete, all during playback: the app
+  survives, the edit applies (`inserted key 55 at tick 5118: split the selected note's 12 ticks into
+  6 + 6`), and the playhead keeps running.
+
+### Still open
+
+- **Reverb.** 1,911 events across `0xC2`, `0xC3` and `0xEA`. The SPU's reverb unit is public hardware
+  and belongs in the chip model, but which preset the FF7 driver selects is not derivable from the
+  data, and a wrong reverb is worse than none.
+- **The modulation units are an inference** - see 8.11. Only listening can settle them.
