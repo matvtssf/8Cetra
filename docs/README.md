@@ -1,6 +1,6 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved. M1 (PSF container) and M2 (AKAO decode) complete — five gates green. M3 (reference emulator) in progress: decoder and HLE surface done, CPU core next.**
+**Status: Phase 0 (design) approved. M1 (PSF container) and M2 (AKAO decode) complete — five gates green. M3 (reference emulator) in progress: the CPU runs the real driver; interrupt and event delivery next.**
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -90,6 +90,8 @@ recollection that was never checked.
 
 | M3 | Driver disassembled from its entry point | The entry is textbook Psy-Q `__start` — BSS zero-fill, `gp` setup, `fp = sp`, then a call. **400 consecutive instructions decoded with zero unexpected**, which a wrong decode could not survive. Exactly **one** idle self-branch site in the 1.9 MB image, at `0x801B81C8` |
 | M3 | HLE kernel surface enumerated from the driver itself | **54 distinct kernel functions** (21 A0, 32 B0, 1 C0), found by scanning for the syscall-stub pattern. Also revealed the `jal` target is the stub table, so the HLE contract is concrete: intercept PC at `0xA0`/`0xB0`/`0xC0`, dispatch on `$t1`, return in `$v0`. Bounds risk R-12. See 02-formats §2.17 |
+
+| M3 | R3000 core and HLE kernel execute the real driver | **5,000,000 instructions, 0 unmapped reads, 0 unmapped writes, 0 unknown opcodes**, identical output across runs. Reaches its init sequence — InitHeap, OpenEvent, EnableEvent, ChangeClearRCnt — and issues **182 SPU register writes across 167 registers**. Then spin-waits on a flag (`lhu $v0,196($gp)` / `bne`), which is the concrete reason interrupt delivery is next rather than a guess. Only **8 of the 54 linked-in kernel functions are ever called** — the enumeration was an upper bound. See 02-formats §2.18 |
 
 ## The one-paragraph summary
 

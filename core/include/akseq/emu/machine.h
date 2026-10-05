@@ -1,0 +1,161 @@
+// Akao Sequencer — reference PlayStation machine (dossier milestone M3).
+//
+// Scope is deliberately narrow and is the surface the PSF spec documents (dossier 2.6): a R3000
+// CPU, 2 MB of RAM, the 1 KB scratchpad, the kernel entry vectors, and enough I/O to observe the
+// SPU. No GTE, GPU, CD-ROM, SIO or DMA channels other than 4 — none of which PSF playback needs.
+//
+// This is the oracle the rest of the project is verified against, so the CPU core is written for
+// accuracy rather than speed: branch delay slots and the MIPS I load delay are both modelled,
+// because either one being wrong would corrupt the register-write trace we intend to trust.
+//
+// Current state (M3, in progress): the CPU, the memory map and the HLE kernel run. Interrupt and
+// event delivery — how a PS1 program actually waits for VBlank, which is the sequencer's clock —
+// is the next piece and is NOT yet implemented. HLE calls that are not yet implemented return 0
+// and are logged, so running the driver tells us which ones it really needs.
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::emu {
+
+// A read or write that landed in SPU register space (0x1F801C00..0x1F801DFF). This is the raw
+// material for oracle O-1: the driver's own key-on/key-off and parameter writes.
+struct SpuAccess {
+  std::uint32_t address = 0;
+  std::uint32_t value = 0;
+  bool isWrite = false;
+  std::size_t instruction = 0;
+};
+
+struct HleCall {
+  std::uint8_t vector = 0;  // 0xA0, 0xB0, 0xC0
+  std::uint8_t function = 0;
+  std::uint32_t args[4] = {0, 0, 0, 0};  // $a0..$a3
+  std::size_t instruction = 0;
+};
+
+struct RunStats {
+  std::size_t instructions = 0;
+  std::size_t cycles = 0;
+  std::size_t hleCalls = 0;
+  std::size_t spuReads = 0;
+  std::size_t spuWrites = 0;
+  std::size_t ioWrites = 0;
+  std::size_t unmappedReads = 0;
+  std::size_t unmappedWrites = 0;
+  std::size_t unknownOpcodes = 0;
+  std::size_t idleIterations = 0;
+  std::uint32_t finalPc = 0;
+  std::string stopReason;
+};
+
+class Machine {
+ public:
+  static constexpr std::size_t kRamSize = 2u * 1024u * 1024u;
+  static constexpr std::size_t kScratchpadSize = 1024u;
+
+  Machine();
+
+  void reset();
+
+  // Load a program image at `vma` and set the initial PC and SP, exactly as the PSF container
+  // describes them (PC/SP come from the deepest library).
+  void loadImage(std::span<const std::uint8_t> image, std::uint32_t vma);
+  void setEntry(std::uint32_t pc, std::uint32_t sp);
+
+  // Execute at most `maxInstructions`, stopping early on an idle loop, an unknown opcode, or a
+  // fatal memory fault. Never throws.
+  RunStats run(std::size_t maxInstructions);
+
+  [[nodiscard]] std::uint32_t pc() const noexcept { return pc_; }
+  [[nodiscard]] std::uint32_t gpr(unsigned index) const noexcept { return gpr_[index & 31u]; }
+  [[nodiscard]] std::uint32_t hi() const noexcept { return hi_; }
+  [[nodiscard]] std::uint32_t lo() const noexcept { return lo_; }
+
+  [[nodiscard]] const std::vector<SpuAccess>& spuAccesses() const noexcept { return spuAccesses_; }
+  [[nodiscard]] const std::vector<HleCall>& hleCalls() const noexcept { return hleCalls_; }
+  [[nodiscard]] const std::array<std::uint32_t, 32>& cop0() const noexcept { return cop0_; }
+
+  // Guest memory, for tests and for reading strings out of the image.
+  [[nodiscard]] std::uint8_t read8(std::uint32_t address);
+  [[nodiscard]] std::uint32_t read32(std::uint32_t address);
+  [[nodiscard]] std::string readCString(std::uint32_t address, std::size_t maxLength = 256);
+
+ private:
+  // --- memory ------------------------------------------------------------
+  [[nodiscard]] static std::uint32_t physical(std::uint32_t address) noexcept {
+    return address & 0x1FFFFFFFu;
+  }
+  [[nodiscard]] std::uint16_t read16(std::uint32_t address);
+  void write8(std::uint32_t address, std::uint8_t value);
+  void write16(std::uint32_t address, std::uint16_t value);
+  void write32(std::uint32_t address, std::uint32_t value);
+  [[nodiscard]] std::uint32_t readIo(std::uint32_t address);
+  void writeIo(std::uint32_t address, std::uint32_t value);
+  [[nodiscard]] bool isSpuAddress(std::uint32_t address) const noexcept {
+    return address >= 0x1F801C00u && address <= 0x1F801DFFu;
+  }
+
+  // --- cpu ---------------------------------------------------------------
+  void step();
+  void noteUnknownOpcode(std::uint32_t pc, std::uint32_t word);
+
+  // --- hle ---------------------------------------------------------------
+  void hleCall(std::uint8_t vector);
+  [[nodiscard]] std::uint32_t hleAlloc(std::uint32_t size);
+
+  std::vector<std::uint8_t> ram_;
+  std::array<std::uint8_t, kScratchpadSize> scratchpad_{};
+
+  std::array<std::uint32_t, 32> gpr_{};
+  std::uint32_t hi_ = 0;
+  std::uint32_t lo_ = 0;
+  std::uint32_t pc_ = 0;
+  std::uint32_t nextPc_ = 0;
+  std::array<std::uint32_t, 32> cop0_{};
+
+  // MIPS I load delay: a load's result is not visible to the immediately following instruction.
+  int pendingLoadRegister_ = -1;
+  std::uint32_t pendingLoadValue_ = 0;
+
+  // Branch delay slot handling.
+  bool branchPending_ = false;
+  std::uint32_t branchTarget_ = 0;
+
+  // Interrupt controller and root counters (I_STAT, I_MASK at 0x1F801070/74).
+  std::uint32_t iStat_ = 0;
+  std::uint32_t iMask_ = 0;
+
+  // HLE allocation arena. We HLE the BIOS, so the first 64 KB of RAM — which on real hardware
+  // belongs to the kernel — is ours to hand out for kernel objects such as event control blocks.
+  std::uint32_t hleHeapNext_ = 0x80000100u;
+  static constexpr std::uint32_t kHleHeapEnd = 0x8000F000u;
+
+  std::vector<SpuAccess> spuAccesses_;
+  std::vector<HleCall> hleCalls_;
+  std::size_t spuWriteCount_ = 0;
+
+  // Running counters, folded into the RunStats snapshot that run() returns.
+  std::size_t instructionsRun_ = 0;
+  std::size_t cycles_ = 0;
+  std::size_t unmappedReads_ = 0;
+  std::size_t unmappedWrites_ = 0;
+  std::size_t unknownOpcodes_ = 0;
+  std::size_t ioWrites_ = 0;
+  std::size_t idleRun_ = 0;  // consecutive executions of the documented idle self-branch
+
+  // Root counters 0..2, and the current counter value derived from the cycle count.
+  std::array<std::uint32_t, 3> rcntMode_{};
+  std::array<std::uint32_t, 3> rcntTarget_{};
+
+  bool fatal_ = false;
+  std::string fatalReason_;
+};
+
+}  // namespace akseq::emu

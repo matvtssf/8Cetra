@@ -672,3 +672,53 @@ Two consequences for M3:
 The event functions (`OpenEvent`, `WaitEvent`, …) and `ChangeClearRCnt` are the ones that matter
 most: they are how a PS1 program waits for VBlank and root-counter interrupts, which is the clock
 the sequencer runs on.
+
+### 2.18 Verified: the driver executes on the reference machine
+
+M3 progress. The R3000 core, the memory map and the HLE kernel now run the real driver, within the
+surface the PSF spec documents (§2.6): CPU, 2 MB RAM, scratchpad, kernel vectors, SPU observation.
+
+| Check | Result |
+|---|---|
+| Instructions executed | **5,000,000** with **0 unmapped reads, 0 unmapped writes, 0 unknown opcodes** |
+| Determinism | two identical runs produce identical output (NFR-2) |
+| Kernel calls reached | **8** — out of the 54 the driver links against |
+
+Those 8 are the initialisation sequence, and they confirm §2.17's framing that the enumeration was
+an upper bound rather than a to-do list: **46 of the 54 linked-in kernel functions are never
+called at all.**
+
+| Vector | Function | Call |
+|---|---|---|
+| A0 | `13` | SaveState |
+| A0 | `39` | **InitHeap** |
+| A0 | `72` | CdRemove |
+| B0 | `08` | **OpenEvent** |
+| B0 | `0C` | **EnableEvent** |
+| B0 | `19` | SetCustomExitFromException |
+| B0 | `5B` | ChangeClearPad |
+| C0 | `0A` | **ChangeClearRCnt** |
+
+It also issued **182 SPU register writes across 167 distinct registers** — voice parameter
+initialisation, not yet note activity.
+
+#### Where it stops, and why that is the expected answer
+
+The driver settles into a spin-wait and never leaves it:
+
+```
+0x800294A4  lhu   $v0, 196($gp)     ; load a flag
+0x800294AC  bne   $v0, $zero, -3    ; loop until it becomes non-zero
+0x800294B0  nop                     ; <- where it sits
+0x800294B4  jr    $ra
+```
+
+`ChangeClearRCnt`, `OpenEvent` and `EnableEvent` were all called, so the driver registered for an
+interrupt and is now polling a flag that **the interrupt handler we have not written yet** would
+set. Interrupt and event delivery is the next piece of M3, and this loop is the concrete reason
+for it rather than a guess.
+
+Worth noting for later: this polling loop is *not* the idle self-branch of §2.13 — that pattern is
+`beq $zero,$zero,-1`, a single-instruction spin. The driver uses both kinds of wait, so host-time
+conservation should eventually recognise tight polling loops generally and not only the documented
+literal pattern.

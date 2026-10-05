@@ -3,6 +3,7 @@ add_library(akseq_core STATIC
   src/psf/psf_file.cpp
   src/codec/akao/akao_seq.cpp
   src/emu/mips.cpp
+  src/emu/machine.cpp
 )
 
 target_include_directories(akseq_core PUBLIC include)

@@ -15,6 +15,7 @@
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/emu/mips.h"
+#include "akseq/emu/machine.h"
 
 #include <algorithm>
 #include <cctype>
@@ -864,6 +865,73 @@ int bios(const fs::path& path) {
   return 0;
 }
 
+// Run the driver on the reference machine. This is how we discover which kernel calls it really
+// makes, as opposed to which ones the linker merely pulled in.
+int runProgram(const fs::path& path, std::size_t maxInstructions) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s: %s\n", codeName(program.error.code), program.error.detail.c_str());
+    return 1;
+  }
+  auto driver = parseExe(chain.value.front().exe);
+  if (!driver.ok()) {
+    std::printf("error: driver EXE: %s\n", driver.error.detail.c_str());
+    return 1;
+  }
+
+  emu::Machine machine;
+  machine.loadImage(program.value.image, program.value.loadVma);
+  machine.setEntry(driver.value.initialPc, driver.value.initialSp);
+
+  const emu::RunStats stats = machine.run(maxInstructions);
+
+  std::printf("loaded      : %zu bytes at 0x%08X\n", program.value.image.size(),
+              program.value.loadVma);
+  std::printf("entry       : PC 0x%08X  SP 0x%08X\n", driver.value.initialPc,
+              driver.value.initialSp);
+  std::printf("executed    : %zu instructions, %zu cycles\n", stats.instructions, stats.cycles);
+  std::printf("final PC    : 0x%08X\n", stats.finalPc);
+  std::printf("stopped     : %s", stats.stopReason.c_str());
+  if (stats.idleIterations != 0) std::printf(" (%zu idle iterations)", stats.idleIterations);
+  std::printf("\n");
+  std::printf("faults      : %zu unmapped read(s), %zu unmapped write(s), %zu unknown opcode(s)\n",
+              stats.unmappedReads, stats.unmappedWrites, stats.unknownOpcodes);
+
+  // Which kernel calls were actually reached?
+  std::map<std::pair<unsigned, unsigned>, unsigned> hleHistogram;
+  for (const auto& call : machine.hleCalls()) ++hleHistogram[{call.vector, call.function}];
+  std::printf("\nkernel calls : %zu total, %zu distinct\n", machine.hleCalls().size(),
+              hleHistogram.size());
+  if (!hleHistogram.empty()) {
+    std::printf("  vector  function  calls\n");
+    for (const auto& [key, count] : hleHistogram) {
+      std::printf("  0x%02X    0x%02X      %u\n", key.first, key.second, count);
+    }
+  }
+
+  // SPU traffic: the raw material for the register-tap oracle (O-1).
+  std::map<std::uint32_t, unsigned> spuWriteHistogram;
+  for (const auto& access : machine.spuAccesses()) {
+    if (access.isWrite) ++spuWriteHistogram[access.address];
+  }
+  std::printf("\nSPU writes  : %zu total, %zu distinct register(s)\n",
+              static_cast<std::size_t>(stats.spuWrites), spuWriteHistogram.size());
+  unsigned shown = 0;
+  for (const auto& [address, count] : spuWriteHistogram) {
+    if (shown++ >= 12) {
+      std::printf("  ... %zu more\n", spuWriteHistogram.size() - 12);
+      break;
+    }
+    std::printf("  0x%08X  %u\n", address, count);
+  }
+  return 0;
+}
+
 void usage() {
   std::printf(
       "psfinfo -- inspect PSF1 files and decode AKAO sequences\n\n"
@@ -875,6 +943,7 @@ void usage() {
       "  psfinfo --golden <dir> <out>  write per-song event-stream dumps (do NOT commit these)\n"
       "  psfinfo --mips <file> [n] [at] disassemble the driver (M3 groundwork)\n"
       "  psfinfo --bios <file>         list the BIOS syscalls the driver depends on\n"
+      "  psfinfo --run <file> [n]      run the driver on the reference machine (M3)\n"
       "  psfinfo --help                this text\n\n"
       "Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped)\n");
 }
@@ -945,6 +1014,15 @@ int main(int argc, char** argv) {
       return 2;
     }
     return bios(fs::path(argv[2]));
+  }
+  if (arg1 == "--run") {
+    if (argc < 3) {
+      std::printf("error: --run needs a file\n");
+      return 2;
+    }
+    const std::size_t count =
+        (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 2000000;
+    return runProgram(fs::path(argv[2]), count);
   }
   return info(fs::path(arg1));
 }
