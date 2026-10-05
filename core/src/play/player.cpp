@@ -1,0 +1,369 @@
+#include "akseq/play/player.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+
+namespace akseq::play {
+namespace {
+
+using codec::akao::Category;
+using codec::akao::Event;
+using codec::akao::Sequence;
+using chip::spu::VoiceVolume;
+
+constexpr unsigned kBlocksPerCycle = 8;
+constexpr unsigned kCycleSamples = kBlocksPerCycle * 28;  // 224 samples per waveform cycle
+constexpr std::uint32_t kBankStartBlock = 0x100;          // byte 0x1000, the usual sample area
+constexpr std::uint8_t kLoopStartFlag = 0x04;             // flags bit 2
+constexpr std::uint8_t kLoopEndRepeatFlags = 0x03;        // flags bits 0 and 1
+constexpr std::int32_t kVolumeUnity = 0x3FFF;             // per spu_voice.h
+
+// A waveform as a fraction in [-1, 1]. Six shapes so different programs are audibly different.
+double shape(int which, double x) {
+  switch (which % 6) {
+    case 0: return std::sin(2.0 * 3.14159265358979323846 * x);
+    case 1: return 1.0 - 4.0 * std::fabs(x - 0.5);                       // triangle
+    case 2: return 2.0 * x - 1.0;                                        // saw
+    case 3: return x < 0.5 ? 1.0 : -1.0;                                 // square
+    case 4: return x < 0.25 ? 1.0 : -1.0;                                // pulse
+    default: {
+      const double a = std::sin(2.0 * 3.14159265358979323846 * x);
+      const double b = std::sin(4.0 * 3.14159265358979323846 * x);
+      return 0.75 * a + 0.25 * b;                                        // brighter
+    }
+  }
+}
+
+// The 4-bit signed value the decoder will produce at position `index` of waveform `which`.
+std::int8_t nibbleAt(int which, unsigned index) {
+  const double x = static_cast<double>(index) / static_cast<double>(kCycleSamples);
+  long value = std::lround(7.0 * shape(which, x));
+  if (value > 7) value = 7;
+  if (value < -8) value = -8;
+  return static_cast<std::int8_t>(value);
+}
+
+// Envelope registers for the six preview instruments, chosen to be audibly distinct: two pads, an
+// organ, a plucked shape and two percussive ones. These are our own values, not FF7's.
+chip::spu::EnvelopeRegister adsrFor(std::size_t which) {
+  chip::spu::EnvelopeRegister r{};
+  switch (which % 6) {
+    case 0:  // slow pad
+      r.attackShift = 12; r.attackStep = 2; r.decayShift = 6; r.sustainLevel = 10; r.releaseShift = 12;
+      break;
+    case 1:  // medium pad
+      r.attackShift = 10; r.attackStep = 2; r.decayShift = 5; r.sustainLevel = 8; r.releaseShift = 10;
+      break;
+    case 2:  // organ: near-instant attack, long sustain
+      r.attackShift = 6; r.attackStep = 3; r.decayShift = 4; r.sustainLevel = 14; r.releaseShift = 9;
+      break;
+    case 3:  // plucked
+      r.attackShift = 5; r.attackStep = 3; r.decayShift = 3; r.sustainLevel = 6; r.releaseShift = 8;
+      break;
+    case 4:  // percussive
+      r.attackShift = 4; r.attackStep = 3; r.decayShift = 2; r.sustainLevel = 2; r.releaseShift = 7;
+      break;
+    default:  // short blip
+      r.attackShift = 4; r.attackStep = 3; r.decayShift = 2; r.sustainLevel = 0; r.releaseShift = 6;
+      break;
+  }
+  return r;
+}
+
+}  // namespace
+
+const std::vector<PreviewInstrument>& previewInstruments() noexcept {
+  static const std::vector<PreviewInstrument> instruments = [] {
+    static const char* names[] = {"sine", "triangle", "saw", "square", "pulse", "bright"};
+    std::vector<PreviewInstrument> out;
+    for (std::size_t i = 0; i < 6; ++i) {
+      PreviewInstrument inst;
+      inst.name = names[i];
+      inst.startBlock = kBankStartBlock + static_cast<std::uint32_t>(i) * kBlocksPerCycle;
+      inst.cycleSamples = kCycleSamples;
+      inst.adsr = adsrFor(i);
+      out.push_back(inst);
+    }
+    return out;
+  }();
+  return instruments;
+}
+
+void uploadPreviewBank(chip::spu::Ram& ram) noexcept {
+  const auto& instruments = previewInstruments();
+  for (std::size_t which = 0; which < instruments.size(); ++which) {
+    const PreviewInstrument& inst = instruments[which];
+    for (unsigned block = 0; block < kBlocksPerCycle; ++block) {
+      std::uint8_t bytes[16]{};
+      // Filter 0 and shift 0: the decoder's output is exactly nibble << 12, so the waveform written
+      // here is the waveform heard. That makes this bank checkable by reading it back.
+      bytes[0] = 0x00;
+      std::uint8_t flags = 0;
+      if (block == 0) flags |= kLoopStartFlag;                       // record the repeat address
+      if (block + 1 == kBlocksPerCycle) flags |= kLoopEndRepeatFlags;  // loop end, repeat
+      bytes[1] = flags;
+      for (unsigned k = 0; k < 14; ++k) {
+        const unsigned n0 = block * 28 + k * 2;
+        const unsigned n1 = n0 + 1;
+        const auto hi = static_cast<std::uint8_t>(nibbleAt(static_cast<int>(which), n0) & 0x0F);
+        const auto lo = static_cast<std::uint8_t>(nibbleAt(static_cast<int>(which), n1) & 0x0F);
+        bytes[2 + k] = static_cast<std::uint8_t>((hi << 4) | lo);
+      }
+      ram.writeFileBlock(inst.startBlock + block, bytes);
+    }
+  }
+}
+
+std::uint16_t pitchFor(int key, const PreviewInstrument& instrument,
+                       unsigned sampleRate) noexcept {
+  if (instrument.cycleSamples == 0) return chip::spu::kPitchUnity;
+  const double unityHz = static_cast<double>(sampleRate) / static_cast<double>(instrument.cycleSamples);
+  const double noteHz = 440.0 * std::pow(2.0, (static_cast<double>(key) - 69.0) / 12.0);
+  long value = std::lround(static_cast<double>(chip::spu::kPitchUnity) * (noteHz / unityHz));
+  if (value < 1) value = 1;
+  if (value >= chip::spu::kPitchMax) value = chip::spu::kPitchMax - 1;
+  return static_cast<std::uint16_t>(value);
+}
+
+Player::Player(const Sequence& sequence, const PlayerOptions& options) {
+  sampleRate_ = options.sampleRate;
+  const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
+  tracks_ = trackCount;
+  programOfTrack_.assign(trackCount, 0);
+  voiceOfTrack_.resize(trackCount);
+  gainOfTrack_.assign(trackCount, kVolumeUnity);
+  panOfTrack_.assign(trackCount, 64);
+  for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
+
+  uploadPreviewBank(chip_.ram);
+
+  const std::int32_t mainLevel = static_cast<std::int32_t>(
+      std::clamp(options.masterGain, 0.0, 1.0) * static_cast<double>(kVolumeUnity));
+  chip_.mainVolumeLeft = mainLevel;
+  chip_.mainVolumeRight = mainLevel;
+
+  // Tempo: the FIRST plausible Tempo event sets the rate for the whole song. Later tempo changes are
+  // NOT honoured, because cues carry absolute frame positions and a mid-song tempo change would move
+  // every later cue. Documented rather than silently ignored.
+  bpm_ = options.defaultBpm;
+  bool sawTempo = false;
+  std::int32_t maxTick = 0;
+  for (std::size_t t = 0; t < trackCount; ++t) {
+    for (const Event& e : sequence.tracks[t].events) {
+      maxTick = std::max(maxTick, e.tick + std::max(e.duration, 0));
+      if (e.opcode == 0xE8 && !sawTempo) {
+        const std::int32_t candidate = e.operand;
+        if (candidate >= 20 && candidate <= 400) {
+          bpm_ = static_cast<double>(candidate);
+          sawTempo = true;
+        }
+      }
+    }
+  }
+  const double ppqn = sequence.ppqn > 0 ? static_cast<double>(sequence.ppqn) : 48.0;
+  secondsPerTick_ = 60.0 / (bpm_ * ppqn);
+  totalSeconds_ = static_cast<double>(maxTick) * secondsPerTick_;
+  for (const auto& track : sequence.tracks) {
+    if (track.loops) loopTick_ = std::max(loopTick_, track.loopPoint);
+  }
+
+  const double framesPerTick = secondsPerTick_ * static_cast<double>(options.sampleRate);
+  const auto frameOf = [&](std::int32_t tick) -> std::uint64_t {
+    if (tick <= 0) return 0;
+    return static_cast<std::uint64_t>(static_cast<double>(tick) * framesPerTick);
+  };
+
+  cues_.reserve(sequence.tracks.size() * 64);
+  for (std::size_t t = 0; t < trackCount; ++t) {
+    for (const Event& e : sequence.tracks[t].events) {
+      const auto track = static_cast<std::uint8_t>(t);
+      switch (e.opcode) {
+        case 0xA1:  // ProgramChange
+        case 0xF2:  // ProgramChangeNoAttack
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.operand, 0});
+          break;
+        case 0xA3:  // Volume
+        case 0xA8:  // Expression
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Volume, track, e.operand, 0});
+          break;
+        case 0xAA:  // Pan
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Pan, track, e.operand, 0});
+          break;
+        case 0xE8:  // Tempo (applied globally above)
+          break;
+        default:
+          break;
+      }
+      if (e.category == Category::Note && e.key >= 0) {
+        const std::int32_t hold = std::max(e.duration, 1);
+        cues_.push_back(Cue{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0});
+        cues_.push_back(Cue{frameOf(e.tick + hold), CueKind::NoteOff, track, e.key, 0});
+      }
+    }
+  }
+
+  // Stable sort so that, within one frame, cues keep their track then event order. A NoteOff that
+  // shares a frame with a NoteOn must not silence the new note, so NoteOff is emitted before NoteOn
+  // for equal frames — the playing order is what a monophonic track needs.
+  std::stable_sort(cues_.begin(), cues_.end(), [](const Cue& a, const Cue& b) {
+    if (a.frame != b.frame) return a.frame < b.frame;
+    if (a.track != b.track) return a.track < b.track;
+    return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+  });
+
+  totalFrames_ = static_cast<std::uint64_t>(totalSeconds_ * options.sampleRate);
+}
+
+void Player::rewind() noexcept {
+  nextCue_ = 0;
+  framesRendered_ = 0;
+  finished_ = false;
+  notesTriggered_ = 0;
+  cuesApplied_ = 0;
+  for (auto& voice : chip_.voices) {
+    voice.on = false;
+    voice.envelope = chip::spu::Envelope{};
+    voice.pitchCounter = chip::spu::Pitch{};
+    voice.history = chip::spu::History{};
+    voice.loop = chip::spu::LoopState{};
+    voice.hasSamples = false;
+  }
+}
+
+void Player::apply(const Cue& cue) noexcept {
+  if (cue.track >= tracks_) return;
+  const std::size_t voiceIndex = voiceOfTrack_[cue.track];
+  if (voiceIndex >= chip::spu::kVoiceCount) return;
+  auto& voice = chip_.voices[voiceIndex];
+  const auto& instruments = previewInstruments();
+
+  switch (cue.kind) {
+    case CueKind::Program: {
+      const std::int32_t program = cue.a < 0 ? 0 : cue.a;
+      programOfTrack_[cue.track] = static_cast<std::uint8_t>(program % 6);
+      const PreviewInstrument& inst = instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
+      voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+      voice.configure(inst.adsr);
+      break;
+    }
+    case CueKind::NoteOn: {
+      const PreviewInstrument& inst =
+          instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
+      voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+      voice.configure(inst.adsr);
+      voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+      voice.pitchCounter = chip::spu::Pitch{};
+      // Per-voice volumes from the current gain and pan.
+      const std::int32_t gain = gainOfTrack_[cue.track];
+      const std::int32_t pan = panOfTrack_[cue.track];
+      const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+      const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+      voice.volumeLeft.level =
+          std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * leftGain), 0, kVolumeUnity);
+      voice.volumeRight.level =
+          std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * rightGain), 0, kVolumeUnity);
+      voice.keyOn(chip_.ram);
+      ++notesTriggered_;
+      break;
+    }
+    case CueKind::NoteOff:
+      voice.keyOff();
+      break;
+    case CueKind::Volume: {
+      const std::int32_t value = std::clamp(cue.a, 0, 127);
+      gainOfTrack_[cue.track] =
+          static_cast<std::int32_t>(static_cast<double>(value) / 127.0 * kVolumeUnity);
+      break;
+    }
+    case CueKind::Pan:
+      panOfTrack_[cue.track] = std::clamp(cue.a, 0, 127);
+      break;
+    case CueKind::Tempo:
+      break;
+  }
+}
+
+void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::uint64_t current = framesRendered_ + done;
+    while (nextCue_ < cues_.size() && cues_[nextCue_].frame <= current) {
+      apply(cues_[nextCue_]);
+      ++nextCue_;
+      ++cuesApplied_;
+    }
+    std::size_t chunk = frames - done;
+    if (nextCue_ < cues_.size()) {
+      const std::uint64_t next = cues_[nextCue_].frame;
+      if (next > current) {
+        chunk = std::min<std::size_t>(chunk, static_cast<std::size_t>(next - current));
+      }
+    }
+    if (chunk == 0) chunk = 1;  // never spin on a cue we just applied
+    chip::spu::render(chip_, interleaved + done * 2, chunk);
+    done += chunk;
+  }
+  framesRendered_ += frames;
+  if (framesRendered_ >= totalFrames_) finished_ = true;
+}
+
+std::vector<std::int16_t> renderPcm(const Sequence& sequence, const PlayerOptions& options,
+                                    double maxSeconds) {
+  Player player(sequence, options);
+  const double seconds = std::max(0.0, std::min(player.totalSeconds(), maxSeconds));
+  const std::size_t frames =
+      static_cast<std::size_t>(seconds * static_cast<double>(options.sampleRate)) +
+      static_cast<std::size_t>(options.sampleRate) / 10;  // a little tail for the release
+  std::vector<std::int16_t> pcm(frames * 2, 0);
+  if (frames > 0) player.render(pcm.data(), frames);
+  return pcm;
+}
+
+bool writeWav(const std::string& path, const std::vector<std::int16_t>& pcm,
+              unsigned sampleRate) {
+  std::ofstream out(path, std::ios::binary);
+  if (!out) return false;
+
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(pcm.size() * sizeof(std::int16_t));
+  const std::uint32_t riffBytes = 36u + dataBytes;
+  const std::uint16_t channels = 2;
+  const std::uint16_t bitsPerSample = 16;
+  const std::uint32_t byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const std::uint16_t blockAlign = static_cast<std::uint16_t>(channels * (bitsPerSample / 8));
+
+  const auto write32 = [&](std::uint32_t v) {
+    const std::uint8_t b[4] = {static_cast<std::uint8_t>(v & 0xFF),
+                               static_cast<std::uint8_t>((v >> 8) & 0xFF),
+                               static_cast<std::uint8_t>((v >> 16) & 0xFF),
+                               static_cast<std::uint8_t>((v >> 24) & 0xFF)};
+    out.write(reinterpret_cast<const char*>(b), 4);
+  };
+  const auto write16 = [&](std::uint16_t v) {
+    const std::uint8_t b[2] = {static_cast<std::uint8_t>(v & 0xFF),
+                               static_cast<std::uint8_t>((v >> 8) & 0xFF)};
+    out.write(reinterpret_cast<const char*>(b), 2);
+  };
+
+  out.write("RIFF", 4);
+  write32(riffBytes);
+  out.write("WAVE", 4);
+  out.write("fmt ", 4);
+  write32(16);            // PCM chunk size
+  write16(1);             // PCM
+  write16(channels);
+  write32(sampleRate);
+  write32(byteRate);
+  write16(blockAlign);
+  write16(bitsPerSample);
+  out.write("data", 4);
+  write32(dataBytes);
+  out.write(reinterpret_cast<const char*>(pcm.data()),
+            static_cast<std::streamsize>(pcm.size() * sizeof(std::int16_t)));
+  return out.good();
+}
+
+}  // namespace akseq::play

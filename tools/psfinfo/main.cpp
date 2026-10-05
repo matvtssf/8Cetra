@@ -15,12 +15,14 @@
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/view/piano_roll.h"
+#include "akseq/play/player.h"
 #include "akseq/emu/mips.h"
 #include "akseq/emu/machine.h"
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -1209,6 +1211,64 @@ int pianoRoll(const fs::path& path, const fs::path& outPath) {
   return 0;
 }
 
+// Render a song to a WAV file through the SPU engine, and report whether it actually contains
+// audio. Written for verification: "it produced a file" is not evidence, so this measures peak and
+// RMS and fails if the result is silent.
+int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+
+  akseq::play::PlayerOptions options;
+  const auto pcm = akseq::play::renderPcm(decoded.value, options, maxSeconds);
+
+  long long peak = 0;
+  long long nonzero = 0;
+  double sumSquares = 0.0;
+  for (const std::int16_t sample : pcm) {
+    const long long magnitude = sample < 0 ? -static_cast<long long>(sample) : sample;
+    if (magnitude > peak) peak = magnitude;
+    if (sample != 0) ++nonzero;
+    sumSquares += static_cast<double>(sample) * static_cast<double>(sample);
+  }
+  const double rms = pcm.empty() ? 0.0 : std::sqrt(sumSquares / static_cast<double>(pcm.size()));
+  const double seconds = static_cast<double>(pcm.size() / 2) / 44100.0;
+
+  std::printf("rendered    : %s\n", path.filename().string().c_str());
+  std::printf("frames      : %zu stereo (%.2f s at 44100 Hz)\n", pcm.size() / 2, seconds);
+  std::printf("peak        : %lld / 32767\n", peak);
+  std::printf("rms         : %.1f\n", rms);
+  std::printf("non-zero    : %lld sample(s) (%.1f%%)\n", nonzero,
+              pcm.empty() ? 0.0 : 100.0 * static_cast<double>(nonzero) / static_cast<double>(pcm.size()));
+
+  if (!outPath.empty()) {
+    if (!akseq::play::writeWav(outPath.string(), pcm, 44100)) {
+      std::printf("error: cannot write %s\n", outPath.string().c_str());
+      return 1;
+    }
+    std::printf("wrote       : %s\n", outPath.string().c_str());
+  }
+
+  if (pcm.empty() || peak == 0) {
+    std::printf("FAIL: rendered audio is silent\n");
+    return 1;
+  }
+  std::printf("PASS: audio produced\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1235,6 +1295,15 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--render") {
+    if (argc < 3) {
+      std::printf("error: --render needs a .minipsf file [out.wav] [maxSeconds]\n");
+      return 2;
+    }
+    const fs::path out = argc > 3 ? fs::path(argv[3]) : fs::path();
+    const double seconds = argc > 4 ? std::strtod(argv[4], nullptr) : 1.0e9;
+    return renderSong(fs::path(argv[2]), out, seconds);
   }
   if (arg1 == "--pianoroll") {
     if (argc < 3) {

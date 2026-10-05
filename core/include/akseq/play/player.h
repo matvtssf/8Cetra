@@ -1,0 +1,150 @@
+// Akao Sequencer — playback: decoded AKAO events drive the SPU chip.
+//
+// This is the missing link between the decoder and the audio device. The AKAO events are already
+// fully understood (`0xA1` ProgramChange, `0xA3` Volume, `0xAA` Pan, `0xE8` Tempo, `0xAD`-`0xB2`
+// ADSR, and notes as bytes 0x00-0x99 with the octave from `0xA5`), and the SPU voice engine is
+// complete and tested. What was missing was the thing in between.
+//
+// =============================================================================
+// The one honest gap: the real instrument bank
+// =============================================================================
+//
+// A note says "play key K on the current program", and ProgramChange selects an instrument number.
+// Nothing in the sequence says *where in sound RAM that instrument lives*, or its envelope and
+// tuning. On real hardware the AKAO driver resolves a program number through a table in the
+// driver's own data — dossier unknown U-5, still unidentified.
+//
+// So this renders through the REAL SPU engine (ADPCM decode, ADSR, pitch, per-voice and main
+// volume, saturation) driving a **synthetic preview bank**: six short looping waveforms written
+// into sound RAM as genuine ADPCM blocks, with a program number each. That is a deliberate choice
+// and not a shortcut around the DSP:
+//
+//   * the audio path is the real one, end to end — only the sample *data* is a placeholder;
+//   * swapping in the FF7 sample bank later is a data change (a different `upload`), not a rewrite
+//     of the engine or the scheduler;
+//   * it makes the pipeline verifiable now: the claims "this produces audible, correctly-timed
+//     audio" and "this reproduces FF7's exact timbres" are separate, and only the first is being
+//     made here.
+//
+// The tuning is exact despite the placeholder samples, because the pitch register scales playback
+// rate: `pitchFor` computes the register for any key from the sample's own cycle length, so a
+// wrong-root sample still plays in tune across the keyboard.
+//
+// Only `chip::spu` is used; nothing here is platform-specific, so it is testable off-device.
+
+#pragma once
+
+#include "akseq/chip/spu_voice.h"
+#include "akseq/codec/akao/akao_seq.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace akseq::play {
+
+using codec::akao::Sequence;
+
+struct PlayerOptions {
+  unsigned sampleRate = 44100;  // the SPU's native rate
+  double defaultBpm = 120.0;    // used until (and unless) a Tempo event gives a plausible value
+  double masterGain = 1.0;      // applied to the SPU main volume, for a level trim
+  bool useRealSampleBank = false;  // reserved: false selects the preview bank (see the note above)
+};
+
+// One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
+struct PreviewInstrument {
+  const char* name = "";
+  std::uint32_t startBlock = 0;         // in 16-byte SPU blocks
+  unsigned cycleSamples = 0;            // decoded samples in one loop
+  chip::spu::EnvelopeRegister adsr{};
+};
+
+// Six waveforms, each a whole number of ADPCM blocks, looping.
+[[nodiscard]] const std::vector<PreviewInstrument>& previewInstruments() noexcept;
+
+// The SPU pitch register for `key` on `instrument`, so playback is in tune regardless of the
+// sample's own length. Returns kPitchUnity for the instrument's reference point.
+[[nodiscard]] std::uint16_t pitchFor(int key, const PreviewInstrument& instrument,
+                                     unsigned sampleRate) noexcept;
+
+// Write the preview bank into sound RAM as real ADPCM blocks (filter 0, so the decoded waveform is
+// exactly the nibble pattern). Deterministic.
+void uploadPreviewBank(chip::spu::Ram& ram) noexcept;
+
+// ---------------------------------------------------------------------------
+// Player
+// ---------------------------------------------------------------------------
+
+// Interprets a decoded sequence into chip state and renders PCM.
+//
+// `render` is called on the device thread, so it allocates nothing and locks nothing: every cue is
+// prepared in the constructor and the render path only indexes a preallocated array (dossier
+// docs/03 section 3.5).
+class Player {
+ public:
+  Player(const Sequence& sequence, const PlayerOptions& options);
+
+  // Write exactly `frames` interleaved stereo int16 frames. Always fills the buffer, writing
+  // silence past the end of the song, so a caller never has to handle a short write.
+  void render(std::int16_t* interleaved, std::size_t frames) noexcept;
+
+  [[nodiscard]] bool finished() const noexcept { return finished_; }
+  [[nodiscard]] double totalSeconds() const noexcept { return totalSeconds_; }
+  [[nodiscard]] std::uint64_t framesRendered() const noexcept { return framesRendered_; }
+  [[nodiscard]] std::uint64_t notesTriggered() const noexcept { return notesTriggered_; }
+  [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
+  [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
+  [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
+
+  // Seek back to the start, as if newly constructed. Lets the app loop a song.
+  void rewind() noexcept;
+
+  // The song's own loop point, if the decoder found one (tick), else 0.
+  [[nodiscard]] std::uint32_t loopTick() const noexcept { return loopTick_; }
+
+ private:
+  enum class CueKind : std::uint8_t { Program, NoteOn, NoteOff, Volume, Pan, Tempo };
+
+  struct Cue {
+    std::uint64_t frame = 0;
+    CueKind kind = CueKind::Program;
+    std::uint8_t track = 0;
+    std::int32_t a = 0;  // key / program / value
+    std::int32_t b = 0;  // end frame for NoteOff, else unused
+  };
+
+  void apply(const Cue& cue) noexcept;
+
+  chip::spu::ChipState chip_{};
+  std::vector<Cue> cues_;
+  std::size_t nextCue_ = 0;
+  std::size_t tracks_ = 0;
+  std::vector<std::uint8_t> programOfTrack_;
+  std::vector<std::uint8_t> voiceOfTrack_;
+  std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
+  std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
+  double bpm_ = 120.0;
+  unsigned sampleRate_ = 44100;
+  double secondsPerTick_ = 0.0;
+  double totalSeconds_ = 0.0;
+  std::uint32_t loopTick_ = 0;
+  std::uint64_t framesRendered_ = 0;
+  std::uint64_t totalFrames_ = 0;
+  std::uint64_t notesTriggered_ = 0;
+  std::uint64_t cuesApplied_ = 0;
+  bool finished_ = false;
+};
+
+// Render the whole song (or `maxSeconds`, whichever is shorter) to interleaved stereo PCM. For
+// offline verification and for WAV export; the live path uses the Player directly.
+[[nodiscard]] std::vector<std::int16_t> renderPcm(const Sequence& sequence,
+                                                  const PlayerOptions& options,
+                                                  double maxSeconds);
+
+// Write interleaved stereo int16 PCM as a canonical 44-byte-header RIFF/WAVE file.
+[[nodiscard]] bool writeWav(const std::string& path, const std::vector<std::int16_t>& pcm,
+                            unsigned sampleRate);
+
+}  // namespace akseq::play

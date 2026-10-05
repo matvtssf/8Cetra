@@ -1,4 +1,13 @@
-add_library(akseq_core STATIC
+# The chip layer (SPU voices, ADPCM, envelope, mixing, pitch) is a real dependency of the core now:
+# `src/play/player.cpp` drives it. The option therefore has to be declared before the source list,
+# because without the chip layer the player cannot be built at all.
+#
+# It exists so a concurrently-edited chip layer can be excluded while someone works on the rest of
+# the tree, or so a headless build can skip it. Excluding it drops the player too, and the chip
+# tests with it.
+option(AKSEQ_NO_CHIP "Build without the chip layer and the player that drives it" OFF)
+
+set(AKSEQ_CORE_SOURCES
   src/base/sha256.cpp
   src/psf/psf_file.cpp
   src/codec/akao/akao_seq.cpp
@@ -7,6 +16,12 @@ add_library(akseq_core STATIC
   src/emu/machine.cpp
   src/view/piano_roll.cpp
 )
+
+if(NOT AKSEQ_NO_CHIP)
+  list(APPEND AKSEQ_CORE_SOURCES src/play/player.cpp)
+endif()
+
+add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})
 
 target_include_directories(akseq_core PUBLIC include)
 target_compile_features(akseq_core PUBLIC cxx_std_20)
@@ -18,14 +33,9 @@ else()
   target_compile_options(akseq_core PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
-# The chip layer (SPU voices, ADPCM, envelope, mixing) has its own directory and its own
-# CMakeLists, so a separate workstream can build on it without editing this shared file.
-#
-# Guarded by an option so a concurrent workstream's half-finished sources cannot block anyone
-# else's build: `cmake -DAKSEQ_NO_CHIP=ON` configures the tree without the chip layer at all.
-# This exists because a workstream that stops mid-edit otherwise makes the shared build fail for
-# everybody, which in practice prevented the Lead from running the verification gates.
-option(AKSEQ_NO_CHIP "Build without the chip layer (for working around another workstream's WIP)" OFF)
 if(NOT AKSEQ_NO_CHIP)
   add_subdirectory(src/chip)
+  # The player is part of akseq_core and calls into the SPU engine, so the dependency is PUBLIC:
+  # anything linking akseq_core and using the player needs akseq_chip's objects too.
+  target_link_libraries(akseq_core PUBLIC akseq_chip)
 endif()
