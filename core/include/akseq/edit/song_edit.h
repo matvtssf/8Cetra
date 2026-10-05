@@ -24,10 +24,11 @@
 //     OCTAVE event changed, which shifts every later note in that track — a musical decision, not a
 //     byte edit, so it is not done silently here.
 //   * Duration can only take the eleven values in the delta table.
-//   * This is a *byte-level* editor. It does not restructure tracks, add or remove events, or
-//     re-time anything, because all of those would change `size` and require the pointer table,
-//     the overlays and the container to be rebuilt together. Keeping edits length-preserving is
-//     what makes export trustworthy today.
+//   * Length-changing edits ARE supported now, but only the ones that preserve the timeline:
+//     `insertNote` subdivides and `deleteNote` merges, and both refuse when the format cannot express
+//     the resulting durations. Arbitrary re-timing — moving a note to a different tick, changing
+//     tempo, restructuring a track — is still not done, because those change the timeline rather than
+//     the bytes and need a musical decision behind them.
 //
 // =============================================================================
 // Why the export is safe to trust

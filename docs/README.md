@@ -34,8 +34,14 @@ the byte: 4/4 → 3/4 changes exactly one byte, 4/4 → 6/8 exactly two, both on
 never a silent English fallback. F2 switches language in the app. 371 assertions; it caught a real
 placeholder bug the first time it ran.
 
-**Still missing:** note insertion and deletion, tempo editing (which needs multi-tempo playback),
-vibrato and reverb, and the remaining status strings still being moved into the catalog.
+**Still missing:** tempo editing (which needs multi-tempo playback), vibrato and reverb, and the
+remaining status strings still being moved into the catalog.
+
+**Editing is now length-changing.** Note insertion and deletion subdivide and merge rather than
+splice, so they preserve the timeline exactly and every other event keeps its tick — verified by
+round trip, where insert-then-delete returns the sequence to a bit-identical digest. That required
+shifting every offset, every track offset and every branch target together, keeping the export's
+source image aligned with the sequence, and carrying the shift record through undo.
 
 Gates: **16 of 16 passing in Release and Debug** — G1, M2 decode, M2 golden digest, G2 round-trip,
 decoder coverage, robustness, unit known-answers, edit undo, song layout, loc catalog, the five SPU DSP
