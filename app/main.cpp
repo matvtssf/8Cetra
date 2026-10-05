@@ -29,6 +29,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
+#include "akseq/text/encoding.h"
 #include "akseq/view/song_layout.h"
 
 // The WASAPI backend is another workstream's; it is compiled in only when its target exists, so
@@ -100,6 +101,8 @@ struct AppState {
   // so an edit can never silently lose them.
   std::vector<std::uint8_t> flattened;
   fs::path sourcePath;
+  std::string songTitle;     // the tag's `title`, DECODED for display
+  std::string songTitleRaw;  // the same tag's bytes, so changing the code page needs no reload
   int selectedTrack = -1;
   // -1 means "no note selected", which is a real state and has to be representable: deleting a note
   // leaves nothing selected, and an unsigned sentinel would silently read as event 0 - the first
@@ -159,6 +162,63 @@ struct AppState {
 };
 
 AppState g_app;
+
+// The tag code page.
+//
+// PSF tags are in the SYSTEM code page by default (docs/07 §7.1), and historically Japanese PSF files
+// are Shift-JIS. On a Japanese Windows the system code page IS CP932 and everything lines up - but on a
+// Western one it is CP1252, so a Japanese file's title comes out as mojibake even though the code is
+// behaving exactly as the spec says. Measured while building this: a Shift-JIS `テスト` read through
+// CP1252 renders as `ƒeƒXƒg`.
+//
+// So the code page has to be something the user can set, which is what docs/07 means by the override
+// being "user-visible, persisted". The default is the system's, because that is correct for files that
+// follow the spec on the machine that produced them.
+enum class TagCodePage { System, ShiftJis, Utf8 };
+TagCodePage g_tagCodePage = TagCodePage::System;
+
+UINT tagCodePageId() {
+  switch (g_tagCodePage) {
+    case TagCodePage::ShiftJis:
+      return 932;
+    case TagCodePage::Utf8:
+      return CP_UTF8;
+    default:
+      return CP_ACP;
+  }
+}
+
+const char* tagCodePageName() {
+  switch (g_tagCodePage) {
+    case TagCodePage::ShiftJis:
+      return "Shift-JIS (CP932)";
+    case TagCodePage::Utf8:
+      return "UTF-8";
+    default:
+      return "system default";
+  }
+}
+
+// The host's system-code-page decoder (docs/07 §7.1). Core decides WHICH encoding applies and has no
+// platform dependencies; this supplies the actual conversion.
+std::string decodeSystemCodePage(std::string_view input) {
+  if (input.empty()) return {};
+  const UINT codePage = tagCodePageId();
+  const DWORD flags = codePage == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+  const int wideCount =
+      MultiByteToWideChar(codePage, flags, input.data(), static_cast<int>(input.size()), nullptr, 0);
+  if (wideCount <= 0) return {};
+  std::wstring wide(static_cast<std::size_t>(wideCount), L'\0');
+  MultiByteToWideChar(codePage, flags, input.data(), static_cast<int>(input.size()), wide.data(),
+                      wideCount);
+  // Then wide -> UTF-8, so everything above this point deals in one encoding.
+  const int utf8Count = WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideCount, nullptr, 0, nullptr,
+                                            nullptr);
+  if (utf8Count <= 0) return {};
+  std::string out(static_cast<std::size_t>(utf8Count), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), wideCount, out.data(), utf8Count, nullptr, nullptr);
+  return out;
+}
 
 std::wstring toWide(const std::string& utf8) {
   if (utf8.empty()) return {};
@@ -278,6 +338,23 @@ bool loadSong(int index) {
   }
 
   g_app.seq = std::move(decoded.value);
+
+  // The song's own title, if it declares one. Tag TEXT is not UTF-8 by default: the PSF spec says the
+  // system code page unless the file carries `utf8=1`, and historical files are Shift-JIS. Reading
+  // those bytes as UTF-8 is what produced mojibake, so the decision goes through akseq::text.
+  //
+  // Measured: all 90 files in the FF7 fixture set have zero bytes >= 0x80 in their tags, so this path
+  // is exercised by files the user may obtain later rather than by their current set.
+  g_app.songTitle.clear();
+  g_app.songTitleRaw.clear();
+  {
+    const auto& tags = chain.value.back().tags;
+    if (auto tag = tags.find("title"); tag && !tag->empty()) {
+      g_app.songTitleRaw = *tag;
+      g_app.songTitle = akseq::text::toUtf8(*tag, akseq::text::tagEncoding(tags.declaresUtf8));
+    }
+  }
+
   PianoRollOptions options;
   options.title = file.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
@@ -795,11 +872,14 @@ void drawApp(HWND hwnd, HDC target) {
                                 DEFAULT_PITCH, uiFace());
   HGDIOBJ oldFont = SelectObject(target, titleFont);
 
-  const std::string title = g_app.current >= 0
-                                ? g_app.songs[static_cast<std::size_t>(g_app.current)]
-                                      .filename()
-                                      .string()
-                                : std::string("Akao Sequencer");
+  // The song's own title when it has one, the file name otherwise. A PSF tag beats a file name for
+  // the same reason it exists: someone wrote it deliberately.
+  const std::string title =
+      g_app.current >= 0
+          ? (!g_app.songTitle.empty()
+                 ? g_app.songTitle
+                 : g_app.songs[static_cast<std::size_t>(g_app.current)].filename().string())
+          : std::string("Akao Sequencer");
   const std::wstring wideTitle = toWide(title);
   RECT titleRect{kSidebarWidth + 14, 3, width - 12, kTitleHeight};
   DrawTextW(target, wideTitle.c_str(), -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1873,6 +1953,28 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           editNoteAtSelection(false);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
+        case VK_F3: {  // cycle the tag code page: system -> Shift-JIS -> UTF-8
+          switch (g_tagCodePage) {
+            case TagCodePage::System:
+              g_tagCodePage = TagCodePage::ShiftJis;
+              break;
+            case TagCodePage::ShiftJis:
+              g_tagCodePage = TagCodePage::Utf8;
+              break;
+            case TagCodePage::Utf8:
+              g_tagCodePage = TagCodePage::System;
+              break;
+          }
+          // Re-decode from the stored bytes rather than reloading: the tag's bytes are the truth and
+          // only their interpretation changed.
+          if (!g_app.songTitleRaw.empty()) {
+            g_app.songTitle =
+                akseq::text::toUtf8(g_app.songTitleRaw, akseq::text::TagEncoding::SystemCodePage);
+          }
+          showStatus(std::string("tag code page: ") + tagCodePageName());
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         case VK_F2: {  // switch language: en <-> ja, and persist nothing yet
           const auto next = akseq::loc::locale() == akseq::loc::Locale::English
                                 ? akseq::loc::Locale::Japanese
@@ -2025,6 +2127,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
+  // Install the system-code-page decoder before anything reads a tag. Core cannot have one - it must
+  // stay portable - and it deliberately has no default, because silently assuming UTF-8 is the bug
+  // this seam exists to prevent.
+  akseq::text::setSystemCodePageDecoder(&decodeSystemCodePage);
+
   // An optional folder argument, so the app can be pointed at any PSF collection — and so an edit
   // can be tested against a copy rather than the user's own files. A MiniPSF's export lands beside
   // its source (its `_lib` must be adjacent), so this also keeps test exports out of the fixtures.

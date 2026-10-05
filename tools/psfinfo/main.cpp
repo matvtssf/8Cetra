@@ -2064,6 +2064,19 @@ int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t fo
 // A meter change is two operand bytes inside one 0xFD event, so the strongest available check is the
 // same one the note edit uses: reload the written file, compare the two sequence images byte for
 // byte, and assert that exactly the bytes the edit intended are the ones that moved.
+// An edit must not touch the tag section.
+//
+// It is stored as raw bytes and written back verbatim, so a difference here means the container was
+// rebuilt wrongly. Worth checking on the user's own files rather than only reasoning about it: the tag
+// section is where the title and the author live, and it is also where a code-page bug would show up
+// last and worst, since a re-encode would mangle exactly the text nobody can read back.
+bool verifyTagSection(const Psf& before, const Psf& after, const char* what) {
+  if (before.tagSection == after.tagSection) return true;
+  std::printf("FAIL: %s changed the tag section (%zu -> %zu bytes)\n", what,
+              before.tagSection.size(), after.tagSection.size());
+  return false;
+}
+
 int setMeter(const fs::path& in, int numerator, int denominator, const fs::path& out) {
   auto chain = loadChain(in);
   if (!chain.ok()) {
@@ -2123,12 +2136,13 @@ int setMeter(const fs::path& in, int numerator, int denominator, const fs::path&
     return 1;
   }
 
+  if (!verifyTagSection(chain.value.back(), chain2.value.back(), "--set-meter")) return 1;
+
   std::size_t changed = 0;
   std::size_t unexpected = 0;
   std::uint32_t firstUnexpected = 0;
   for (std::uint32_t i = 0; i < decoded.value.length; ++i) {
-    const std::uint8_t before = program.value.image[decoded.value.offset + i];
-    const std::uint8_t nowByte = program2.value.image[decoded2.value.offset + i];
+    const std::uint8_t before = program.value.image[decoded.value.offset + i];    const std::uint8_t nowByte = program2.value.image[decoded2.value.offset + i];
     if (before == nowByte) continue;
     ++changed;
     // The event's own opcode byte is at `offset`; its two operands are the next two bytes.
@@ -2401,6 +2415,8 @@ int setTempo(const fs::path& in, double bpm, const fs::path& out) {
     std::printf("FAIL: the exported file will not decode: %s\n", decoded2.error.detail.c_str());
     return 1;
   }
+
+  if (!verifyTagSection(chain.value.back(), chain2.value.back(), "--set-tempo")) return 1;
 
   std::size_t changed = 0;
   std::size_t unexpected = 0;

@@ -196,10 +196,34 @@ which values it needs.
 the action buttons are wired. The transient status messages are in the catalog but not yet all routed
 through it; they are mechanical and are being moved as those code paths are next touched.
 
-**Edge 1 (the format/encoding bridge, 7.1) is not yet done.** PSF tag text is in the system code page,
-not UTF-8, so a Japanese PSF tag must be decoded on the way in and re-encoded on the way out. This is
-the part of localization that touches the format layer, and it is the next piece of this plan rather
-than a cosmetic follow-up.
+**Edge 1 (the format/encoding bridge, 7.1) is DONE, and the reading half of it turned out to be more
+interesting than expected.**
+
+Writing is safe *by construction*: `psf::Psf::tagSection` holds the tag section as raw bytes and
+`psf::serialize` writes it back verbatim, so an export cannot re-encode a tag even by accident. That is
+stronger than a correct round-trip, and the edit tools now assert it rather than leaving it as an
+argument (`verifyTagSection` in `psfinfo --set-meter` and `--set-tempo`).
+
+Reading is where the work was. `app/main.cpp` converted every tag with `CP_UTF8`, so any tag not in
+UTF-8 became mojibake. `akseq::text` now decides *which* encoding applies — the spec's rule, `utf8=1`
+means UTF-8 and anything else means the system code page — validates UTF-8 strictly, and converts
+through a host-supplied seam, because core must stay portable. `tests/encoding.cpp` asserts 41 things
+about that, most of them rejections: overlong forms, CESU-8 surrogates, truncated sequences, code points
+past U+10FFFF.
+
+**Measured first, and it changed the framing: all 90 files in the FF7 fixture set have ZERO bytes
+>= 0x80 in their tags.** So this was not a fix for the user's current data. It is insurance for files
+they might obtain later — and the demonstration of that came from a file built to exercise it.
+
+**The finding worth keeping.** A Shift-JIS `テスト` rendered as `ƒeƒXƒg`, because on a Western Windows
+`CP_ACP` is CP1252, not CP932. The code was behaving exactly as the spec says and the result was still
+unreadable — which means a Western user opening Japanese PSF files gets mojibake with no way out. The
+code page is therefore a user-visible setting (`F3` cycles system -> Shift-JIS -> UTF-8), which is what
+this document already asked for when it said the locale override must be persisted and visible. One
+keystroke turns `ƒeƒXƒg` into `テスト`.
+
+That is the shape of the remaining localization work: the spec is not enough on its own, because the
+spec's default is the *producing* machine's code page and the file travels.
 
 **Edge 2 (IME text input, 7.1) is not started**, and remains the reason OQ-1 is unresolved: editing
 song titles needs a real IME, and IME handling is the first measured criterion for the toolkit decision.

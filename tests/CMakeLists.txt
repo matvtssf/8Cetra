@@ -37,7 +37,11 @@ if(NOT AKSEQ_NO_CHIP)
   add_test(NAME tempo_map COMMAND tempo_map)
 endif()
 
-foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog)
+# Text encoding / the PSF tag code-page bridge (docs/07 7.1). Fixture-free: bytes in, decision out.
+add_executable(encoding encoding.cpp)
+target_link_libraries(encoding PRIVATE akseq_core)
+
+foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -51,6 +55,7 @@ add_test(NAME unit_known_answers COMMAND unit_checks)
 add_test(NAME edit_undo COMMAND edit_undo)
 add_test(NAME song_layout COMMAND song_layout)
 add_test(NAME loc_catalog COMMAND loc_catalog)
+add_test(NAME encoding COMMAND encoding)
 
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped

@@ -19,6 +19,7 @@ set(AKSEQ_CORE_SOURCES
   src/edit/song_edit.cpp
   src/edit/undo.cpp
   src/loc/loc.cpp
+  src/text/encoding.cpp
 )
 
 if(NOT AKSEQ_NO_CHIP)
