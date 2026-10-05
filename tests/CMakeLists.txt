@@ -45,6 +45,14 @@ target_link_libraries(encoding PRIVATE akseq_core)
 add_executable(settings settings.cpp)
 target_link_libraries(settings PRIVATE akseq_core)
 
+# The PSF playback window (length and fade). Fixture-free.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(playback_window playback_window.cpp)
+  target_link_libraries(playback_window PRIVATE akseq_core)
+  target_compile_options(playback_window PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME playback_window COMMAND playback_window)
+endif()
+
 foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding settings)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)

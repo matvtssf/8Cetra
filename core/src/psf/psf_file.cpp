@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <string>
 
 namespace akseq::psf {
 namespace {
@@ -198,6 +199,62 @@ std::uint32_t crc32(std::span<const std::uint8_t> data) {
   return static_cast<std::uint32_t>(
       ::crc32(::crc32(0L, Z_NULL, 0), reinterpret_cast<const Bytef*>(data.data()),
               static_cast<uInt>(data.size())));
+}
+
+std::optional<double> parseTagSeconds(std::string_view value) noexcept {
+  while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+  while (!value.empty() &&
+         (value.back() == ' ' || value.back() == '\t' || value.back() == '\r')) {
+    value.remove_suffix(1);
+  }
+  if (value.empty()) return std::nullopt;
+
+  double total = 0.0;
+  std::string_view secondsPart = value;
+  if (const std::size_t colon = value.find(':'); colon != std::string_view::npos) {
+    // mm:ss - the part before the colon is whole minutes.
+    const std::string_view minutesPart = value.substr(0, colon);
+    if (minutesPart.empty()) return std::nullopt;
+    double minutes = 0.0;
+    for (const char c : minutesPart) {
+      if (c < '0' || c > '9') return std::nullopt;
+      minutes = minutes * 10.0 + static_cast<double>(c - '0');
+    }
+    total = minutes * 60.0;
+    secondsPart = value.substr(colon + 1);
+  }
+  if (secondsPart.empty()) return std::nullopt;
+
+  // The seconds part must be digits with at most one dot and nothing else. std::stod accepts "1e3"
+  // and " 12abc", and a duration tag is not a place to be permissive: a misread length plays a song
+  // for the wrong time, or not at all.
+  bool seenDot = false;
+  std::size_t integerDigits = 0;
+  std::size_t fractionalDigits = 0;
+  for (const char c : secondsPart) {
+    if (c == '.') {
+      if (seenDot) return std::nullopt;
+      seenDot = true;
+    } else if (c >= '0' && c <= '9') {
+      if (seenDot) {
+        ++fractionalDigits;
+      } else {
+        ++integerDigits;
+      }
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (integerDigits == 0) return std::nullopt;
+  if (seenDot && fractionalDigits == 0) return std::nullopt;
+
+  try {
+    total += std::stod(std::string(secondsPart));
+  } catch (...) {
+    return std::nullopt;
+  }
+  if (!(total >= 0.0)) return std::nullopt;
+  return total;
 }
 
 std::optional<std::string> Tags::find(std::string_view name) const {

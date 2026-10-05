@@ -464,16 +464,37 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     }
   }
 
-  // Stable sort so that, within one frame, cues keep their track then event order. A NoteOff that
-  // shares a frame with a NoteOn must not silence the new note, so NoteOff is emitted before NoteOn
-  // for equal frames — the playing order is what a monophonic track needs.
+  // Sorted by frame, then track, then cue kind. The KEY is the kind's enum order — which is why that
+  // order is documented on the enum and not here.
+  //
+  // This comment used to claim "a NoteOff that shares a frame with a NoteOn must not silence the new
+  // note, so NoteOff is emitted before NoteOn", while the enum ordered NoteOn first and the
+  // comparison below therefore did the opposite. The comment described the intent and the code
+  // encoded its negation, so a monophonic line whose off coincided with the next on went silent from
+  // that point on. Found by a synthetic sequence: the level was fine for three tenths of a second and
+  // then zero, which reads like a fade bug and is not one.
   std::stable_sort(cues_.begin(), cues_.end(), [](const Cue& a, const Cue& b) {
     if (a.frame != b.frame) return a.frame < b.frame;
     if (a.track != b.track) return a.track < b.track;
     return static_cast<int>(a.kind) < static_cast<int>(b.kind);
   });
 
-  totalFrames_ = static_cast<std::uint64_t>(totalSeconds_ * options.sampleRate);
+  // The PSF's declared playback window. When one is given it REPLACES the sequence's own end: the
+  // file is saying how long to play, and for a looping song that is longer than the sequence - 101 The
+  // Prelude declares 4:19 against a 2:34 sequence, so it is meant to loop and then fade.
+  if (options.playbackSeconds > 0.0) {
+    windowLengthFrames_ = static_cast<std::uint64_t>(options.playbackSeconds *
+                                                     static_cast<double>(options.sampleRate));
+    fadeFrames_ = options.fadeSeconds > 0.0
+                      ? static_cast<std::uint64_t>(options.fadeSeconds *
+                                                   static_cast<double>(options.sampleRate))
+                      : 0;
+    totalFrames_ = windowLengthFrames_ + fadeFrames_;
+  } else {
+    windowLengthFrames_ = 0;
+    fadeFrames_ = 0;
+    totalFrames_ = static_cast<std::uint64_t>(totalSeconds_ * options.sampleRate);
+  }
 }
 
 // --- the tempo map -----------------------------------------------------------------------
@@ -814,8 +835,12 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // Loop the song's counted loop. Checked at the top of each chunk so the wrap lands on a cue
     // boundary and the section re-enters exactly where the driver would: rewind by one loop length,
     // which keeps any overshoot, then restore the state that was in force at the loop point.
+    // The loop only runs inside the declared window. Past it the song is fading, and wrapping back to
+    // the loop point would contradict the file's own length tag.
+    const std::uint64_t loopLimit =
+        windowLengthFrames_ > 0 ? windowLengthFrames_ : ~static_cast<std::uint64_t>(0);
     if (loopEnabled_ && loopEndFrame_ > loopStartFrame_ &&
-        framesRendered_ + done >= loopEndFrame_) {
+        framesRendered_ + done < loopLimit && framesRendered_ + done >= loopEndFrame_) {
       framesRendered_ -= static_cast<std::uint64_t>(loopEndFrame_ - loopStartFrame_);
       ++loopCount_;
       resetToLoopStart();
@@ -842,6 +867,26 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     }
     chip::spu::render(chip_, interleaved + done * 2, chunk);
     done += chunk;
+  }
+  // The fade the PSF's own `fade` tag asks for, applied to the finished mix so it is one linear ramp
+  // per sample and cannot interact with anything the sequence does. Past the window it is silence
+  // rather than a decaying tail: "the song ended" must not leave a drone hanging on the last chord.
+  if (fadeFrames_ > 0) {
+    const std::uint64_t start = framesRendered_;
+    for (std::size_t i = 0; i < frames; ++i) {
+      const std::uint64_t at = start + i;
+      if (at < windowLengthFrames_) continue;
+      const std::uint64_t into = at - windowLengthFrames_;
+      if (into >= fadeFrames_) {
+        interleaved[i * 2] = 0;
+        interleaved[i * 2 + 1] = 0;
+        continue;
+      }
+      const double gain = 1.0 - static_cast<double>(into) / static_cast<double>(fadeFrames_);
+      interleaved[i * 2] = static_cast<std::int16_t>(static_cast<double>(interleaved[i * 2]) * gain);
+      interleaved[i * 2 + 1] =
+          static_cast<std::int16_t>(static_cast<double>(interleaved[i * 2 + 1]) * gain);
+    }
   }
   framesRendered_ += frames;
   if (framesRendered_ >= totalFrames_) finished_ = true;

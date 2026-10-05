@@ -109,6 +109,8 @@ struct AppState {
   std::string songTitleRaw;  // the same tag's bytes, so changing the code page needs no reload
   fs::path settingsPath;     // where settings were read from and will be written back to
   int startupSong = -1;      // the song to open at launch, from the settings
+  double playbackSeconds = 0.0;  // the file's `length` tag; 0 means play the sequence to its end
+  double fadeSeconds = 0.0;      // the file's `fade` tag
   int selectedTrack = -1;
   // -1 means "no note selected", which is a real state and has to be representable: deleting a note
   // leaves nothing selected, and an unsigned sentinel would silently read as event 0 - the first
@@ -375,11 +377,23 @@ bool loadSong(int index) {
   // is exercised by files the user may obtain later rather than by their current set.
   g_app.songTitle.clear();
   g_app.songTitleRaw.clear();
+  g_app.playbackSeconds = 0.0;
+  g_app.fadeSeconds = 0.0;
   {
     const auto& tags = chain.value.back().tags;
     if (auto tag = tags.find("title"); tag && !tag->empty()) {
       g_app.songTitleRaw = *tag;
       g_app.songTitle = akseq::text::toUtf8(*tag, akseq::text::tagEncoding(tags.declaresUtf8));
+    }
+    // The file's own playback window. All 90 songs in the fixture set declare `length` and 80 declare
+    // `fade`, and ignoring them played a looping song for ever instead of ending the way the file
+    // says. A tag that cannot be parsed is left as "no window" rather than becoming zero seconds,
+    // because zero is a meaningful answer and would be a lie.
+    if (auto tag = tags.find("length"); tag) {
+      if (const auto seconds = akseq::psf::parseTagSeconds(*tag)) g_app.playbackSeconds = *seconds;
+    }
+    if (auto tag = tags.find("fade"); tag) {
+      if (const auto seconds = akseq::psf::parseTagSeconds(*tag)) g_app.fadeSeconds = *seconds;
     }
   }
 
@@ -795,6 +809,9 @@ void rebuildFromModel() {
   // The drum kits (0xEC) live in the sequence overlay, not the sample bank, so the player needs the
   // image it was decoded from as well.
   playOptions.image = g_app.flattened;
+  // The playback window the file declares, so the song ends the way its own tags say it should.
+  playOptions.playbackSeconds = g_app.playbackSeconds;
+  playOptions.fadeSeconds = g_app.fadeSeconds;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
   PianoRollOptions options;
   options.title = g_app.sourcePath.filename().string();

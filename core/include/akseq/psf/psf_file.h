@@ -128,6 +128,13 @@ struct WriteOptions {
 [[nodiscard]] Result<std::vector<Psf>> loadChain(const std::filesystem::path& psfPath,
                                                  int maxDepth = kMaxLibDepth);
 
+// A PSF `length` or `fade` value as seconds.
+//
+// The convention allows "ss", "ss.xxx", "mm:ss" and "mm:ss.xxx". Anything else is NOT a duration and is
+// reported as absent rather than guessed at - a tag the player cannot read must not silently become
+// zero, because zero is a meaningful answer ("no fade") and would then be a lie.
+[[nodiscard]] std::optional<double> parseTagSeconds(std::string_view value) noexcept;
+
 // The executable image a player would build: the deepest library's text as the base, with
 // each subsequent member's text superimposed at its own text start address. Initial PC and
 // SP come from the deepest library. [dossier 2.4]

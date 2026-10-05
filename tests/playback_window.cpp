@@ -1,0 +1,217 @@
+// Akao Sequencer — the PSF playback window (`length` and `fade`).
+//
+// All 90 songs in the FF7 fixture set declare a `length` tag and 80 declare a `fade`. Ignoring them
+// played a looping song for ever instead of ending the way the file says it should, and 101 The
+// Prelude makes the point exactly: it declares 4:19 against a 2:34 sequence, so it is meant to loop
+// and then fade.
+//
+// Two things are tested and they fail separately:
+//   * the TAG PARSER, which is where a permissive reading does damage - std::stod accepts "1e3" and
+//     " 12abc", and a misread length plays a song for the wrong time or not at all;
+//   * the WINDOW AND FADE in the Player, which is where the arithmetic lives.
+//
+// Fixture-free: synthetic sequences and synthetic tag strings.
+
+#include "akseq/play/player.h"
+#include "akseq/psf/psf_file.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", what.c_str());
+  }
+}
+
+void checkNear(double got, double want, double tolerance, const std::string& what) {
+  ++g_checks;
+  if (std::fabs(got - want) > tolerance) {
+    ++g_failures;
+    std::printf("  FAIL: %s (got %.6f, want %.6f)\n", what.c_str(), got, want);
+  }
+}
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+Event noteEvent(std::int32_t tick, std::int32_t duration, std::uint32_t offset) {
+  Event e;
+  e.offset = offset;
+  e.opcode = 0x0B;  // a note byte
+  e.operandBytes = 0;
+  e.category = Category::Note;
+  e.mnemonic = "Note";
+  e.tick = tick;
+  e.duration = duration;
+  e.deltaTime = duration;
+  e.key = 60;
+  return e;
+}
+
+// A sequence with plenty of notes, so a fade over it has something to fade. Silence would make the
+// envelope checks below vacuous, and the test says so rather than passing on nothing.
+Sequence busySequence(std::int32_t notes, std::int32_t spacing) {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 8192;
+  seq.size = 8192 - 0x10;
+  Track track;
+  track.offset = 0x20;
+  std::uint32_t offset = 0x20;
+  for (std::int32_t i = 0; i < notes; ++i) {
+    track.events.push_back(noteEvent(i * spacing, spacing, offset));
+    offset += 1;
+  }
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
+double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::size_t toFrame) {
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (std::size_t f = fromFrame; f < toFrame && (f * 2 + 1) < pcm.size(); ++f) {
+    const double l = static_cast<double>(pcm[f * 2]);
+    const double r = static_cast<double>(pcm[f * 2 + 1]);
+    sum += l * l + r * r;
+    n += 2;
+  }
+  return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+}
+
+}  // namespace
+
+int main() {
+  using akseq::psf::parseTagSeconds;
+  std::printf("playback_window: the PSF length and fade tags\n");
+
+  std::printf("[1] the accepted duration forms\n");
+  {
+    checkNear(parseTagSeconds("259").value_or(-1.0), 259.0, 1e-9, "plain seconds");
+    checkNear(parseTagSeconds("9").value_or(-1.0), 9.0, 1e-9, "a one-digit fade");
+    checkNear(parseTagSeconds("259.5").value_or(-1.0), 259.5, 1e-9, "seconds with a fraction");
+    checkNear(parseTagSeconds("4:19").value_or(-1.0), 259.0, 1e-9, "mm:ss");
+    checkNear(parseTagSeconds("4:19.25").value_or(-1.0), 259.25, 1e-9, "mm:ss.ff");
+    checkNear(parseTagSeconds("0:09").value_or(-1.0), 9.0, 1e-9, "a zero minute part");
+    checkNear(parseTagSeconds("10:00").value_or(-1.0), 600.0, 1e-9, "ten minutes");
+    checkNear(parseTagSeconds("  12  ").value_or(-1.0), 12.0, 1e-9, "surrounding space is trimmed");
+    checkNear(parseTagSeconds("12\r").value_or(-1.0), 12.0, 1e-9, "a trailing CR is trimmed");
+    check(parseTagSeconds("0").has_value(), "zero is a value, not an absence");
+    checkNear(parseTagSeconds("0").value_or(-1.0), 0.0, 1e-9, "and it is zero");
+  }
+
+  std::printf("[2] what is NOT a duration is reported absent, never guessed\n");
+  {
+    // std::stod would accept several of these, and a misread length plays a song for the wrong time.
+    check(!parseTagSeconds("").has_value(), "the empty string");
+    check(!parseTagSeconds("abc").has_value(), "letters");
+    check(!parseTagSeconds("1e3").has_value(), "scientific notation is not a duration");
+    check(!parseTagSeconds(" 12abc").has_value(), "trailing junk");
+    check(!parseTagSeconds("4:19x").has_value(), "junk after mm:ss");
+    check(!parseTagSeconds("1:2:3").has_value(), "two colons");
+    check(!parseTagSeconds("4:").has_value(), "a colon with no seconds");
+    check(!parseTagSeconds(":19").has_value(), "a colon with no minutes");
+    check(!parseTagSeconds("1.").has_value(), "a dot with no fraction");
+    check(!parseTagSeconds(".5").has_value(), "a fraction with no integer part");
+    check(!parseTagSeconds("1..5").has_value(), "two dots");
+    check(!parseTagSeconds("-4").has_value(), "a negative duration");
+    check(!parseTagSeconds("4:-19").has_value(), "a negative seconds part");
+    check(!parseTagSeconds("4:1a").has_value(), "a letter in the seconds part");
+  }
+
+  std::printf("[3] no window means the sequence's own end\n");
+  {
+    Sequence seq = busySequence(40, 24);
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    akseq::play::Player player(seq, options);
+    check(player.tempoMap().size() >= 1, "the player built");
+    const double end = player.totalSeconds();
+    check(end > 0.0, "the sequence has a length");
+    // The window is unset, so the total is the sequence's own end and must not be zero.
+    options.playbackSeconds = 0.0;
+    akseq::play::Player plain(seq, options);
+    checkNear(plain.totalSeconds(), end, 1e-9, "totalSeconds is the sequence's end with no window");
+  }
+
+  std::printf("[4] a window REPLACES the sequence's end, and total is length + fade\n");
+  {
+    Sequence seq = busySequence(40, 24);
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.playbackSeconds = 2.0;
+    options.fadeSeconds = 0.5;
+    akseq::play::Player player(seq, options);
+    checkNear(player.totalSeconds(), 2.5, 1e-9, "length + fade");
+
+    options.fadeSeconds = 0.0;
+    akseq::play::Player noFade(seq, options);
+    checkNear(noFade.totalSeconds(), 2.0, 1e-9, "with no fade the total is the length");
+
+    // A window LONGER than the sequence is the normal case for a looping song.
+    Sequence shortSeq = busySequence(4, 24);
+    akseq::play::PlayerOptions longWindow;
+    longWindow.sampleRate = 44100;
+    longWindow.playbackSeconds = 30.0;
+    akseq::play::Player looping(shortSeq, longWindow);
+    checkNear(looping.totalSeconds(), 30.0, 1e-9, "a window longer than the sequence is honoured");
+  }
+
+  std::printf("[5] the fade really fades, and the window really ends\n");
+  {
+    Sequence seq = busySequence(400, 24);
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.playbackSeconds = 1.0;
+    options.fadeSeconds = 0.5;
+    akseq::play::Player player(seq, options);
+
+    const std::size_t rate = 44100;
+    const std::size_t total = rate * 2;  // 2 s covers the 1 s window and 1 s past it
+    std::vector<std::int16_t> pcm(total * 2, 0);
+    player.render(pcm.data(), total);
+    check(player.finished(), "the song finished at the end of its window");
+
+    const double inLength = rms(pcm, 0, rate / 2);           // first half of the length
+    const double earlyFade = rms(pcm, rate, rate + rate / 10);        // start of the fade
+    const double lateFade = rms(pcm, rate + rate * 4 / 10, rate + rate / 2);  // end of the fade
+    const double pastEnd = rms(pcm, rate * 3 / 2, total);    // past the window
+
+    // A sweep, printed rather than asserted, because it is what located the problem when the fade
+    // first ran: the level was fine inside the length and silent from the first fade sample, which is
+    // a cliff rather than a ramp and says where to look.
+    std::printf("      rms per 0.1 s:");
+    for (std::size_t i = 0; i < 20; ++i) {
+      std::printf(" %.0f", rms(pcm, i * rate / 10, (i + 1) * rate / 10));
+    }
+    std::printf("\n");
+
+    if (inLength <= 0.0) {
+      // The envelope check would be vacuous on silence, and a vacuous pass is worse than a skip.
+      std::printf("      NOTE: the synthetic sequence rendered silence, so the envelope check is "
+                  "skipped rather than passed on nothing\n");
+    } else {
+      std::printf("      rms: length %.1f, early fade %.1f, late fade %.1f, past end %.1f\n", inLength,
+                  earlyFade, lateFade, pastEnd);
+      check(earlyFade < inLength, "the fade starts below the full level");
+      check(lateFade < earlyFade, "and the fade keeps falling");
+      checkNear(pastEnd, 0.0, 1e-9, "past the window it is silence, not a decaying tail");
+    }
+  }
+
+  std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

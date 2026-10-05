@@ -58,6 +58,12 @@ struct PlayerOptions {
   // operand is a relative offset to a drum kit living in the same overlay as the sequence — the
   // kit is not in the sample bank, so the bank alone cannot answer it.
   std::span<const std::uint8_t> image{};
+  // The PSF's own playback window, from its `length` and `fade` tags: play for `playbackSeconds` and
+  // then fade to silence over `fadeSeconds`. All 90 songs in the FF7 fixture set declare a length and
+  // 80 declare a fade, and a player that ignores them plays a looping song for ever instead of ending
+  // the way the file says it should. Zero means "no window": play the sequence to its own end.
+  double playbackSeconds = 0.0;
+  double fadeSeconds = 0.0;
   // Apply the sequence's own ADSR events (0xAD..0xB2, 0xB7, 0xBB, 0xBF) over the articulation's
   // stored envelope, which is how the driver works: a program change loads the instrument's ADSR as
   // the default and the sequence then edits it field by field.
@@ -118,7 +124,16 @@ class Player {
   void render(std::int16_t* interleaved, std::size_t frames) noexcept;
 
   [[nodiscard]] bool finished() const noexcept { return finished_.load(std::memory_order_relaxed); }
-  [[nodiscard]] double totalSeconds() const noexcept { return totalSeconds_; }
+  [[nodiscard]] double totalSeconds() const noexcept {
+    // The declared window when there is one, because that - not the sequence's own end - is how long
+    // the file says the song should play. A transport showing the wrong total is a transport the user
+    // cannot trust.
+    if (windowLengthFrames_ > 0) {
+      return static_cast<double>(windowLengthFrames_ + fadeFrames_) /
+             static_cast<double>(sampleRate_);
+    }
+    return totalSeconds_;
+  }
 
   // Position of the audio cursor, in output frames. Safe to read from the UI thread while the
   // device thread renders — this is what a playhead must follow, rather than a timer that drifts
@@ -196,10 +211,16 @@ class Player {
   [[nodiscard]] std::uint32_t loopTick() const noexcept { return loopTick_; }
 
  private:
-  // Order matters: cues that share a frame are applied in this order, so Adsr sits before NoteOn —
-  // an envelope change on the same tick as a note must be in force for that note, not after it.
-  // Drum likewise: 0xEC switches the track onto a drum kit before the notes that use it.
-  enum class CueKind : std::uint8_t { Program, Adsr, Drum, NoteOn, NoteOff, Volume, Pan, Tempo };
+  // Order matters: cues that share a frame are applied in this order, so Adsr sits before NoteOn — an
+  // envelope change on the same tick as a note must be in force for that note, not after it. Drum
+  // likewise: 0xEC switches the track onto a drum kit before the notes that use it.
+  //
+  // NoteOff sits BEFORE NoteOn for the same kind of reason, and it was the other way round. A note's
+  // hold is `delta - 2` so its off normally lands two ticks before the next on, but not always: where
+  // they coincide, NoteOn-then-NoteOff starts the new note and immediately stops it, and the line goes
+  // silent from that point on. Found by a synthetic sequence that did exactly that - the level was
+  // fine for the first three tenths of a second and then zero.
+  enum class CueKind : std::uint8_t { Program, Adsr, Drum, NoteOff, NoteOn, Volume, Pan, Tempo };
 
   struct Cue {
     std::uint64_t frame = 0;
@@ -256,6 +277,10 @@ class Player {
   std::vector<TempoPoint> tempoMap_;
   double totalSeconds_ = 0.0;
   std::uint32_t loopTick_ = 0;
+  // The declared window, in frames. `windowLengthFrames_` is 0 when no window was given, which is why
+  // the loop guard tests against it explicitly rather than treating 0 as "loop for no time".
+  std::uint64_t windowLengthFrames_ = 0;
+  std::uint64_t fadeFrames_ = 0;
   // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
   std::int32_t loopStartTick_ = 0;
   std::int32_t loopEndTick_ = 0;
