@@ -1232,6 +1232,21 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   }
 
   akseq::play::PlayerOptions options;
+  // Use the real FF7 sample bank when the flatten chain produced one. This is the difference
+  // between "the right notes at the right times" and "FF7".
+  if (auto bank = akseq::play::AkaoBank::find(program.value.image)) {
+    options.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
+    std::printf("bank        : FF7  dest=0x%04X size=%u  %zu articulation(s)\n",
+                options.bank->spuDest, options.bank->sampleSize,
+                options.bank->articulationCount());
+    for (std::size_t i = 0; i < std::min<std::size_t>(3, options.bank->articulationCount()); ++i) {
+      const auto& a = options.bank->articulations[i];
+      std::printf("              art %zu start=0x%05X loop=0x%05X unityKey=%d fine=%d\n", i,
+                  a.spuStart, a.spuLoop, a.unityKey, a.fineTuneCents);
+    }
+  } else {
+    std::printf("bank        : preview (no AKAO sample bank located)\n");
+  }
   akseq::play::Player player(decoded.value, options);
   const double ppqn = decoded.value.ppqn > 0 ? decoded.value.ppqn : 48.0;
   const double ticksPerSecond = player.effectiveBpm() * ppqn / 60.0;

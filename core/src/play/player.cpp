@@ -140,6 +140,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
 
   uploadPreviewBank(chip_.ram);
+  bank_ = options.bank;
+  if (bank_ && !bank_->empty()) {
+    bank_->upload(chip_.ram);  // the real FF7 samples replace the preview waveforms wholesale
+  }
 
   const std::int32_t mainLevel = static_cast<std::int32_t>(
       std::clamp(options.masterGain, 0.0, 1.0) * static_cast<double>(kVolumeUnity));
@@ -244,18 +248,35 @@ void Player::apply(const Cue& cue) noexcept {
   switch (cue.kind) {
     case CueKind::Program: {
       const std::int32_t program = cue.a < 0 ? 0 : cue.a;
-      programOfTrack_[cue.track] = static_cast<std::uint8_t>(program % 6);
-      const PreviewInstrument& inst = instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
-      voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
-      voice.configure(inst.adsr);
+      if (bank_ && !bank_->empty()) {
+        programOfTrack_[cue.track] = static_cast<std::uint8_t>(
+            static_cast<std::size_t>(program) % bank_->articulationCount());
+        const AkaoArticulation& art = bank_->articulations[programOfTrack_[cue.track]];
+        voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+        voice.configure(art.adsr);
+      } else {
+        programOfTrack_[cue.track] = static_cast<std::uint8_t>(program % 6);
+        const PreviewInstrument& inst =
+            instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
+        voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+        voice.configure(inst.adsr);
+      }
       break;
     }
     case CueKind::NoteOn: {
-      const PreviewInstrument& inst =
-          instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
-      voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
-      voice.configure(inst.adsr);
-      voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+      if (bank_ && !bank_->empty()) {
+        const std::size_t artIndex = programOfTrack_[cue.track];
+        const AkaoArticulation& art = bank_->articulations[artIndex];
+        voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+        voice.configure(art.adsr);
+        voice.pitch = bank_->pitchFor(cue.a, artIndex);
+      } else {
+        const PreviewInstrument& inst =
+            instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
+        voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+        voice.configure(inst.adsr);
+        voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+      }
       voice.pitchCounter = chip::spu::Pitch{};
       // Per-voice volumes from the current gain and pan.
       const std::int32_t gain = gainOfTrack_[cue.track];

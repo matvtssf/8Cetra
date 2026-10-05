@@ -36,10 +36,12 @@
 
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -51,7 +53,11 @@ struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
   double defaultBpm = 120.0;    // used until (and unless) a Tempo event gives a plausible value
   double masterGain = 1.0;      // applied to the SPU main volume, for a level trim
-  bool useRealSampleBank = false;  // reserved: false selects the preview bank (see the note above)
+
+  // The real FF7 sample bank, when one could be located in the psflib image. Null means this
+  // plays the synthetic preview bank instead, which is the honest fallback rather than a failure:
+  // the timing is identical either way and the difference is purely which samples are heard.
+  std::shared_ptr<const AkaoBank> bank;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -109,6 +115,8 @@ class Player {
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
   [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
+  // Which bank is in use, for a status line: "FF7" or "preview".
+  [[nodiscard]] const char* bankName() const noexcept { return bank_ ? "FF7 sample bank" : "preview"; }
 
   // Ask the player to restart from the beginning. Safe to call from the UI thread while the device
   // thread is rendering: the request is honoured by the render thread, so nothing is mutated
@@ -133,6 +141,7 @@ class Player {
   void applyRewind() noexcept;
 
   chip::spu::ChipState chip_{};
+  std::shared_ptr<const AkaoBank> bank_;
   std::vector<Cue> cues_;
   std::size_t nextCue_ = 0;
   std::size_t tracks_ = 0;

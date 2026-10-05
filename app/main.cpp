@@ -74,6 +74,7 @@ struct AppState {
   double ticksPerFrame = 0.0;
   bool audioRunning = false;
   std::string audioStatus = "silent (no device backend)";
+  std::string bankName = "preview";
   std::vector<std::int16_t> scratch;
 #ifdef AKSEQ_HAS_AUDIO
   std::unique_ptr<akseq::audio::AudioOutput> output;
@@ -196,7 +197,13 @@ bool loadSong(int index) {
   stopAudio();
   g_app.playing = false;
   akseq::play::PlayerOptions playOptions;
+  // Use the real FF7 sample bank when one is present in the psflib. Falling back to the synthetic
+  // preview bank is not a failure: the timing is identical either way, and only the samples differ.
+  if (auto bank = akseq::play::AkaoBank::find(program.value.image)) {
+    playOptions.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
+  }
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
+  g_app.bankName = g_app.player->bankName();
   const double ppqn = g_app.seq.ppqn > 0 ? static_cast<double>(g_app.seq.ppqn) : 48.0;
   g_app.ticksPerFrame =
       (g_app.player->effectiveBpm() * ppqn / 60.0) / static_cast<double>(kSampleRate);
@@ -398,13 +405,13 @@ void drawApp(HWND hwnd, HDC target) {
   const double seconds = ticksPerSecond > 0.0 ? g_app.playTick / ticksPerSecond : 0.0;
   char transportText[288];
   std::snprintf(transportText, sizeof(transportText),
-                "%s   tick %llu / %llu   |   %02d:%05.2f   |   audio: %s   |   space: play/pause   "
-                "wheel: scroll   shift+wheel: pan   home: rewind",
+                "%s   tick %llu / %llu   |   %02d:%05.2f   |   bank: %s   |   audio: %s   |   "
+                "space: play/pause   wheel: scroll   home: rewind",
                 g_app.playing ? "PLAYING" : "paused",
                 static_cast<unsigned long long>(g_app.playTick),
                 static_cast<unsigned long long>(g_app.layout.lastTick),
                 static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
-                g_app.audioStatus.c_str());
+                g_app.bankName.c_str(), g_app.audioStatus.c_str());
   const std::wstring wideTransport = toWide(transportText);
   SetTextColor(target, g_app.playing ? RGB(140, 240, 170) : RGB(154, 163, 178));
   oldFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
