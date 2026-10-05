@@ -10,6 +10,11 @@
 namespace akseq::play {
 namespace {
 
+// The modulation step. Vibrato is a waveform and has to be sampled often enough to be one: 64 frames
+// at 44.1 kHz is 1.45 ms, which is 0.7% of the period of even a 20 Hz rate. The render loop only
+// takes steps this short while something is actually modulating.
+constexpr std::size_t kModulationStep = 64;
+
 using codec::akao::Category;
 using codec::akao::Event;
 using codec::akao::Sequence;
@@ -137,6 +142,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   sampleRate_ = options.sampleRate;
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
+  modulation_.assign(trackCount, Modulation{});
+  voiceBasePitch_.assign(trackCount, 0);
+  voiceBaseLeft_.assign(trackCount, 0);
+  voiceBaseRight_.assign(trackCount, 0);
   programOfTrack_.assign(trackCount, 0);
   adsrOfTrack_.assign(trackCount, std::array<std::uint8_t, 8>{});
   if (options.bank && !options.bank->empty()) {
@@ -462,6 +471,32 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             cues_.push_back(Cue{frameOf(e.tick), CueKind::Adsr, track, e.opcode, 0});
           }
           break;
+        // --- modulation ---------------------------------------------------------------------
+        //
+        // The delay is folded into the cue's FRAME rather than carried as an operand: the cue is
+        // simply placed later. That keeps the payload to rate and depth, which is all the two `a`
+        // and `b` fields hold, and it means the delay is converted to frames through the tempo map
+        // like every other tick-to-frame conversion in this file.
+        case 0xB4:  // Vibrato: delay, rate, depth
+          cues_.push_back(Cue{frameOf(e.tick + std::max<int>(e.raw[0], 0)), CueKind::Vibrato, track,
+                              e.raw[1], e.raw[2]});
+          break;
+        case 0xB5:  // Vibrato depth alone
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Vibrato, track, 0, e.raw[0]});
+          break;
+        case 0xB6:  // Vibrato off
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::VibratoOff, track, 0, 0});
+          break;
+        case 0xB8:  // Tremolo: delay, rate, depth
+          cues_.push_back(Cue{frameOf(e.tick + std::max<int>(e.raw[0], 0)), CueKind::Tremolo, track,
+                              e.raw[1], e.raw[2]});
+          break;
+        case 0xB9:  // Tremolo depth alone
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Tremolo, track, 0, e.raw[0]});
+          break;
+        case 0xBA:  // Tremolo off
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloOff, track, 0, 0});
+          break;
         default:
           break;
       }
@@ -614,6 +649,54 @@ void Player::applyRewind() noexcept {
   }
 }
 
+void Player::refreshModulationArmed() noexcept {
+  bool any = false;
+  for (const Modulation& m : modulation_) {
+    if (m.vibrato || m.tremolo) {
+      any = true;
+      break;
+    }
+  }
+  modulationArmed_.store(any, std::memory_order_relaxed);
+}
+
+// Vibrato moves the voice's pitch; tremolo moves its per-side volume. Both are applied to the note's
+// own values, captured when it started, so a step can be recomputed from scratch rather than
+// compounding on the previous one.
+void Player::applyModulation(std::uint64_t frame) noexcept {
+  const double seconds = static_cast<double>(frame) / static_cast<double>(sampleRate_);
+  for (std::size_t t = 0; t < modulation_.size(); ++t) {
+    const Modulation& m = modulation_[t];
+    if (!m.vibrato && !m.tremolo) continue;
+    const std::size_t voiceIndex = voiceOfTrack_[t];
+    if (voiceIndex >= chip::spu::kVoiceCount) continue;
+    auto& voice = chip_.voices[voiceIndex];
+    const double since = seconds - m.startSeconds;
+    if (since < 0.0) continue;  // still inside the delay
+    const double wave = std::sin(6.283185307179586 * m.rateHz * since);
+    if (m.vibrato && voiceBasePitch_[t] > 0) {
+      // depth is in sixteenths of a semitone.
+      const double semitones = (m.depth / 16.0) * wave;
+      const double ratio = std::pow(2.0, semitones / 12.0);
+      const double pitched =
+          std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
+      voice.pitch = static_cast<std::uint16_t>(pitched);
+    }
+    if (m.tremolo) {
+      // depth is in sixteenths of full scale, and the dip is one-sided: tremolo goes quiet, never
+      // louder than the note.
+      const double dip = std::clamp((m.depth / 16.0) * (1.0 - wave) * 0.5, 0.0, 1.0);
+      const double keep = 1.0 - dip;
+      voice.volumeLeft.level = static_cast<std::int32_t>(
+          std::clamp(static_cast<double>(voiceBaseLeft_[t]) * keep, 0.0,
+                     static_cast<double>(kVolumeUnity)));
+      voice.volumeRight.level = static_cast<std::int32_t>(
+          std::clamp(static_cast<double>(voiceBaseRight_[t]) * keep, 0.0,
+                     static_cast<double>(kVolumeUnity)));
+    }
+  }
+}
+
 void Player::apply(const Cue& cue) noexcept {
   if (cue.track >= tracks_) return;
   const std::size_t voiceIndex = voiceOfTrack_[cue.track];
@@ -724,6 +807,11 @@ void Player::apply(const Cue& cue) noexcept {
       voice.volumeRight.level =
           std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * rightGain), 0, kVolumeUnity);
       voice.keyOn(chip_.ram);
+      // Remember the note's own pitch and per-side volumes, so modulation has a base to move from
+      // rather than compounding on its own last output.
+      voiceBasePitch_[cue.track] = voice.pitch;
+      voiceBaseLeft_[cue.track] = voice.volumeLeft.level;
+      voiceBaseRight_[cue.track] = voice.volumeRight.level;
       ++notesTriggered_;
       break;
     }
@@ -743,6 +831,33 @@ void Player::apply(const Cue& cue) noexcept {
     }
     case CueKind::Pan:
       panOfTrack_[cue.track] = std::clamp(cue.a, 0, 127);
+      break;
+    case CueKind::Vibrato: {
+      Modulation& m = modulation_[cue.track];
+      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
+      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      m.vibrato = true;
+      // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
+      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      refreshModulationArmed();
+      break;
+    }
+    case CueKind::VibratoOff:
+      modulation_[cue.track].vibrato = false;
+      refreshModulationArmed();
+      break;
+    case CueKind::Tremolo: {
+      Modulation& m = modulation_[cue.track];
+      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
+      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      m.tremolo = true;
+      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      refreshModulationArmed();
+      break;
+    }
+    case CueKind::TremoloOff:
+      modulation_[cue.track].tremolo = false;
+      refreshModulationArmed();
       break;
     case CueKind::Drum:
       drumKitOfTrack_[cue.track] = cue.a;
@@ -903,6 +1018,18 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       }
     }
     if (chunk == 0) chunk = 1;  // never spin on a cue we just applied
+    // Modulation is applied once per step, and a step of a whole cue-length chunk would be slower
+    // than the vibrato it is meant to produce - a 5 Hz wave sampled every 250 ms is not a wave.
+    if (modulationArmed_.load(std::memory_order_relaxed)) {
+      // The step boundary is ABSOLUTE - a multiple of kModulationStep in elapsed frames, not 64
+      // frames from wherever this call happened to start. Relative steps made the LFO's sample
+      // points depend on how the caller chopped the render, so the exported file differed from what
+      // the device played: 5,646 samples of it, in the test that caught this.
+      const std::uint64_t at = elapsedFrames_ + done;
+      const std::size_t toBoundary =
+          static_cast<std::size_t>(kModulationStep - (at % kModulationStep));
+      chunk = std::min<std::size_t>(chunk, toBoundary);
+    }
     if (elapsedFrames_ + done >= totalFrames_) {
       // Clamp the final chunk to the song's end so the tail is exact, not overrun. On the ELAPSED
       // clock, because that is the clock the end is defined on.
@@ -912,6 +1039,12 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     }
     chip::spu::render(chip_, interleaved + done * 2, chunk);
     done += chunk;
+    // Advance the modulation to the frame the next chunk starts at - but ONLY when that frame is a
+    // step boundary. A caller's chunk can end mid-step, and applying the LFO there would sample it
+    // at a point that depends on where the call happened to stop.
+    if (const std::uint64_t at = elapsedFrames_ + done; at % kModulationStep == 0) {
+      applyModulation(at);
+    }
   }
   // The fade the PSF's own `fade` tag asks for, applied to the finished mix so it is one linear ramp
   // per sample and cannot interact with anything the sequence does. Past the window it is silence

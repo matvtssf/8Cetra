@@ -263,7 +263,12 @@ class Player {
   // they coincide, NoteOn-then-NoteOff starts the new note and immediately stops it, and the line goes
   // silent from that point on. Found by a synthetic sequence that did exactly that - the level was
   // fine for the first three tenths of a second and then zero.
-  enum class CueKind : std::uint8_t { Program, Adsr, Drum, NoteOff, NoteOn, Volume, Pan, Tempo };
+  enum class CueKind : std::uint8_t {
+    Program, Adsr, Drum, NoteOff, NoteOn, Volume, Pan, Tempo,
+    // Modulation. Appended rather than inserted: the enum order IS the within-frame application
+    // order, and the note ordering above it is deliberate and load-bearing.
+    Vibrato, VibratoOff, Tremolo, TremoloOff
+  };
 
   struct Cue {
     std::uint64_t frame = 0;
@@ -274,6 +279,9 @@ class Player {
   };
 
   void apply(const Cue& cue) noexcept;
+  // Vibrato and tremolo, applied once per modulation step rather than once per chunk.
+  void applyModulation(std::uint64_t frame) noexcept;
+  void refreshModulationArmed() noexcept;
   void applyRewind() noexcept;
   // Re-enter the loop: silence the voices, restore the per-track state as of the loop point, and
   // point the cue cursor at it. Used by render() when the position reaches the loop end.
@@ -334,6 +342,37 @@ class Player {
   // The fade used the first one, so it moved whenever the song wrapped, and the exported audio
   // depended on the render chunk size - a difference at exactly the second the fade begins.
   std::uint64_t elapsedFrames_ = 0;
+  // Modulation, per track: 0xB4/0xB5/0xB6 vibrato and 0xB8/0xB9/0xBA tremolo.
+  //
+  // THE UNITS ARE AN INFERENCE, and the only part of this file that is. The opcodes' operands are
+  // documented (VGMTrans names them delay, rate and depth, and the ranges are 1..20 and 1..12), but
+  // what the driver does with them is not: VGMTrans converts to MIDI, where pitch bend and volume
+  // are different quantities, so it confirms the operands and not the arithmetic. What is used here:
+  //
+  //   rate  - cycles per second. The operands run 1..20, which is the range a vibrato lives in.
+  //   depth - sixteenths. 10, by far the most common VibratoDepth, is 0.63 of a semitone; 6, the
+  //           most common Vibrato depth, is 0.38. Both are sizes a string section actually uses,
+  //           and no other simple divisor puts the common values in a musical range.
+  //   delay - ticks before the modulation starts, which the common value of 96 makes about 1.5 s.
+  //
+  // If it sounds wrong, kModulationDepth is the single number to change.
+  struct Modulation {
+    bool vibrato = false;
+    bool tremolo = false;
+    double rateHz = 5.0;
+    double depth = 0.0;       // in sixteenths
+    double startSeconds = 0.0;
+  };
+  std::vector<Modulation> modulation_;
+  // The unmodulated pitch and per-side volume of each track's current note, so modulation applies
+  // to the note's own values instead of compounding on its own output each step.
+  std::vector<std::uint16_t> voiceBasePitch_;
+  std::vector<std::int32_t> voiceBaseLeft_;
+  std::vector<std::int32_t> voiceBaseRight_;
+  // True while any track is modulating, so the render loop knows it must take small steps. The
+  // modulation is applied once per step, and a step of a whole cue-length chunk would be slower than
+  // the vibrato it is meant to produce.
+  std::atomic<bool> modulationArmed_{false};
   std::atomic<std::uint64_t> mutedTracks_{0};
   std::atomic<int> gainOverride_[kMixerTracks];
   std::atomic<int> panOverride_[kMixerTracks];

@@ -152,6 +152,37 @@ Sequence tiedNoteSequence() {
   return seq;
 }
 
+// One long note, optionally with a vibrato in front of it. The note is 480 ticks - five seconds at
+// 120 bpm - so the LFO has room to move.
+Sequence sustainedSequence(int modulationOpcode) {  // 0 = none, 0xB4 = vibrato, 0xB8 = tremolo
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  Track track;
+  track.offset = 0x20;
+  if (modulationOpcode != 0) {
+    Event v;
+    v.offset = 0x20;
+    v.opcode = static_cast<std::uint8_t>(modulationOpcode);
+    v.operandBytes = 3;
+    v.category = Category::Control;
+    v.mnemonic = modulationOpcode == 0xB4 ? "Vibrato" : "Tremolo";
+    v.tick = 0;
+    v.raw[0] = 0;   // delay, in ticks: none
+    v.raw[1] = 5;   // rate, in Hz
+    v.raw[2] = 12;  // depth, in sixteenths
+    track.events.push_back(v);
+  }
+  Event note = noteEvent(0, 480, modulationOpcode != 0 ? 0x23 : 0x20);
+  note.duration = 478;
+  note.key = 60;
+  track.events.push_back(note);
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
 double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::size_t toFrame) {
   double sum = 0.0;
   std::size_t n = 0;
@@ -563,6 +594,75 @@ int main() {
             "the note is still sounding past its own duration, because of the tie");
       check(afterTieEnds < afterOwnHold, "and it releases once the tie has run out");
     }
+  }
+
+  std::printf("[11] vibrato reaches the audio, and does not depend on the chunk size\n");
+  {
+    // The one thing that can be checked without ears is that the modulation is IN the samples and
+    // that it is the same samples however the caller chops the render. The second half matters
+    // because the LFO is sampled at fixed steps, and a step boundary that moved with the chunk size
+    // would make the exported file differ from what the device played - the bug that took two
+    // rounds to find the last time.
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    const std::size_t total = 44100 * 3;
+
+    std::vector<std::int16_t> plain(total * 2, 0);
+    {
+      akseq::play::Player player(sustainedSequence(0), options);
+      player.render(plain.data(), total);
+    }
+    std::vector<std::int16_t> modulated(total * 2, 0);
+    {
+      akseq::play::Player player(sustainedSequence(0xB4), options);
+      player.render(modulated.data(), total);
+    }
+
+    std::size_t differs = 0;
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+      if (plain[i] != modulated[i]) ++differs;
+    }
+    std::printf("      %zu of %zu samples changed by the vibrato\n", differs, plain.size());
+    check(rms(plain, 0, total) > 0.0, "the sustained note makes a sound at all");
+    check(differs > 0, "adding a vibrato event changes the rendered samples");
+
+    std::vector<std::int16_t> chunked(total * 2, 0);
+    {
+      akseq::play::Player player(sustainedSequence(0xB4), options);
+      std::size_t done = 0;
+      while (done < total) {
+        const std::size_t n = std::min<std::size_t>(1021, total - done);
+        player.render(chunked.data() + done * 2, n);
+        done += n;
+      }
+    }
+    std::size_t chunkDiffers = 0;
+    std::size_t firstChunkDiff = 0;
+    for (std::size_t i = 0; i < modulated.size(); ++i) {
+      if (modulated[i] != chunked[i]) {
+        if (chunkDiffers == 0) firstChunkDiff = i / 2;
+        ++chunkDiffers;
+      }
+    }
+    if (chunkDiffers != 0) {
+      std::printf("      %zu samples differ, first at frame %zu (%.4f s)\n", chunkDiffers,
+                  firstChunkDiff, static_cast<double>(firstChunkDiff) / 44100.0);
+    }
+    check(chunkDiffers == 0, "modulated output is the same whatever the chunk size");
+
+    // Tremolo is the same machinery driving the volume instead of the pitch, and it was asked for by
+    // name, so it gets its own check rather than riding on the vibrato's.
+    std::vector<std::int16_t> tremolo(total * 2, 0);
+    {
+      akseq::play::Player player(sustainedSequence(0xB8), options);
+      player.render(tremolo.data(), total);
+    }
+    std::size_t tremoloDiffers = 0;
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+      if (plain[i] != tremolo[i]) ++tremoloDiffers;
+    }
+    std::printf("      %zu of %zu samples changed by the tremolo\n", tremoloDiffers, plain.size());
+    check(tremoloDiffers > 0, "adding a tremolo event changes the rendered samples");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
