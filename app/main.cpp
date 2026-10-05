@@ -145,6 +145,10 @@ struct AppState {
   // the user cannot dial in by accident. Set to -1 in WM_CREATE and on every load.
   int trackGain[64];
   int trackPan[64];
+  // How much of the inferred vibrato/tremolo depth to apply, as a percentage. F4 cycles it. The
+  // depths are the one inferred quantity in the player, and only listening can settle them, so it has
+  // to be changeable while a song plays.
+  int modulationScale = 100;
   RECT trackGainRect[64];   // what was drawn, so the click uses exactly that
   RECT trackPanRect[64];
   // The help overlay (F1). The controls that matter most are the readouts themselves - the BPM, the
@@ -285,6 +289,7 @@ void applyMixer() {
     g_app.player->setTrackGain(t, g_app.trackGain[t]);
     g_app.player->setTrackPan(t, g_app.trackPan[t]);
   }
+  g_app.player->setModulationScale(g_app.modulationScale);
 }
 
 std::string decodeSystemCodePage(std::string_view input) {
@@ -2079,7 +2084,7 @@ void drawApp(HWND hwnd, HDC target) {
     const char* headings[] = {"help.mouse", "help.keys"};
     const std::vector<std::vector<const char*>> entries = {
         {"help.mouse.1", "help.mouse.2", "help.mouse.3", "help.mouse.4"},
-        {"help.keys.1", "help.keys.2", "help.keys.3", "help.keys.4"},
+        {"help.keys.1", "help.keys.2", "help.keys.3", "help.keys.4", "help.keys.5"},
     };
 
     const int lineHeight = 20;
@@ -2843,6 +2848,24 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           editNoteAtSelection(false);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
+        case VK_F4: {  // how much vibrato and tremolo depth to apply
+          static constexpr int kSteps[] = {100, 50, 200, 0};
+          int next = kSteps[0];
+          for (std::size_t i = 0; i < std::size(kSteps); ++i) {
+            if (kSteps[i] == g_app.modulationScale) {
+              next = kSteps[(i + 1) % std::size(kSteps)];
+              break;
+            }
+          }
+          g_app.modulationScale = next;
+          if (g_app.player) g_app.player->setModulationScale(next);
+          showStatus(next == 0
+                         ? akseq::loc::tr("status.mod.off")
+                         : akseq::loc::tr("status.mod.scale",
+                                          {{"percent", std::to_string(next)}}));
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         case VK_F3: {  // cycle the tag code page: system -> Shift-JIS -> UTF-8
           switch (g_tagCodePage) {
             case TagCodePage::System:

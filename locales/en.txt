@@ -146,6 +146,8 @@ status.track.solo = soloing track {track}
 status.track.solo.off = solo off
 status.mix.gain = channel {track} volume {value} of 127
 status.mix.pan = channel {track} pan {value} of 127 (64 is centre)
+status.mod.off = vibrato and tremolo off (F4 cycles)
+status.mod.scale = vibrato and tremolo depth {percent}% (F4 cycles)
 #. The in-app help overlay (F1). The mouse section exists because the most useful controls are the
 #. readouts themselves - the BPM, the meter, the ruler - and nothing else in the app says so.
 help.title = Akao Sequencer - controls
@@ -160,3 +162,4 @@ help.keys.1 = Space play/stop    Ins insert    Del delete    [ ] transpose (Shif
 help.keys.2 = Ctrl+Z undo    Ctrl+S export PSF    N snap    L loop
 help.keys.3 = F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit
 help.keys.4 = M mute track    S solo track    F1 this help
+help.keys.5 = F4 vibrato/tremolo depth: 100% -> 50% -> 200% -> off

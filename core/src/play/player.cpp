@@ -705,6 +705,9 @@ void Player::refreshModulationArmed() noexcept {
 // compounding on the previous one.
 void Player::applyModulation(std::uint64_t frame) noexcept {
   const double seconds = static_cast<double>(frame) / static_cast<double>(sampleRate_);
+  // The depth scale is a percentage so it can be changed while a song is playing. It is the one
+  // inferred quantity in the player, and listening is the only way to settle it.
+  const double scale = static_cast<double>(modulationScale()) / 100.0;
   for (std::size_t t = 0; t < modulation_.size(); ++t) {
     const Modulation& m = modulation_[t];
     if (!m.vibrato && !m.tremolo) continue;
@@ -716,7 +719,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     const double wave = std::sin(6.283185307179586 * m.rateHz * since);
     if (m.vibrato && voiceBasePitch_[t] > 0) {
       // depth is in sixteenths of a semitone.
-      const double semitones = (m.depth / 16.0) * wave;
+      const double semitones = (m.depth / 16.0) * scale * wave;
       const double ratio = std::pow(2.0, semitones / 12.0);
       const double pitched =
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
@@ -725,7 +728,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     if (m.tremolo) {
       // depth is in sixteenths of full scale, and the dip is one-sided: tremolo goes quiet, never
       // louder than the note.
-      const double dip = std::clamp((m.depth / 16.0) * (1.0 - wave) * 0.5, 0.0, 1.0);
+      const double dip = std::clamp((m.depth / 16.0) * scale * (1.0 - wave) * 0.5, 0.0, 1.0);
       const double keep = 1.0 - dip;
       voice.volumeLeft.level = static_cast<std::int32_t>(
           std::clamp(static_cast<double>(voiceBaseLeft_[t]) * keep, 0.0,

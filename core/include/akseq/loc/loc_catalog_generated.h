@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 101> kCatalog = {{
+inline constexpr std::array<Entry, 104> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -26,6 +26,7 @@ inline constexpr std::array<Entry, 101> kCatalog = {{
     {"help.keys.2", "Ctrl+Z undo    Ctrl+S export PSF    N snap    L loop", "Ctrl+Z 元に戻す　　Ctrl+S PSF書き出し　　N スナップ　　L ループ"},
     {"help.keys.3", "F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit", "F2 表示言語　　F3 タグのコードページ　　Ctrl +/- ズーム　　Ctrl+0 全体表示"},
     {"help.keys.4", "M mute track    S solo track    F1 this help", "M トラックをミュート　　S トラックをソロ　　F1 このヘルプ"},
+    {"help.keys.5", "F4 vibrato/tremolo depth: 100% -> 50% -> 200% -> off", "F4 ビブラート／トレモロの深さ: 100% → 50% → 200% → オフ"},
     {"help.mouse", "Mouse", "マウス"},
     {"help.mouse.1", "drag a note to change its pitch", "音符をドラッグすると音程が変わります"},
     {"help.mouse.2", "drag a note's right edge to change its length", "音符の右端をドラッグすると長さが変わります"},
@@ -60,6 +61,8 @@ inline constexpr std::array<Entry, 101> kCatalog = {{
     {"status.meter.refused", "cannot change the meter: {detail}", "拍子を変更できません: {detail}"},
     {"status.mix.gain", "channel {track} volume {value} of 127", "チャンネル {track} の音量 {value} / 127"},
     {"status.mix.pan", "channel {track} pan {value} of 127 (64 is centre)", "チャンネル {track} のパン {value} / 127（64 が中央）"},
+    {"status.mod.off", "vibrato and tremolo off (F4 cycles)", "ビブラートとトレモロはオフです（F4 で切り替え）"},
+    {"status.mod.scale", "vibrato and tremolo depth {percent}% (F4 cycles)", "ビブラートとトレモロの深さ {percent}%（F4 で切り替え）"},
     {"status.move.refused", "cannot move: {detail}", "移動できません: {detail}"},
     {"status.note.clickfirst", "click a note first", "先に音符をクリックしてください"},
     {"status.paused", "paused", "停止中"},

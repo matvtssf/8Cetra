@@ -141,6 +141,17 @@ class Player {
     return track < 64 && (mutedTracks() & (std::uint64_t{1} << track)) != 0;
   }
 
+  // How much of the inferred modulation depth to apply, as a percentage. The depths are the one
+  // inference in this file - the operands are documented but what the driver does with them is not -
+  // so the one number that could be wrong is adjustable WITHOUT A REBUILD, which is the only way
+  // anyone can settle it by listening. 0 disables modulation entirely and is a useful A/B.
+  void setModulationScale(int percent) noexcept {
+    modulationScale_.store(std::clamp(percent, 0, 400), std::memory_order_relaxed);
+  }
+  [[nodiscard]] int modulationScale() const noexcept {
+    return modulationScale_.load(std::memory_order_relaxed);
+  }
+
   // Per-track mixer overrides, -1 meaning "the song decides". Nothing changes until the user moves a
   // control, so a song's own volume and pan events are left alone by default.
   //
@@ -376,6 +387,7 @@ class Player {
   // modulation is applied once per step, and a step of a whole cue-length chunk would be slower than
   // the vibrato it is meant to produce.
   std::atomic<bool> modulationArmed_{false};
+  std::atomic<int> modulationScale_{100};
   std::atomic<std::uint64_t> mutedTracks_{0};
   std::atomic<int> gainOverride_[kMixerTracks];
   std::atomic<int> panOverride_[kMixerTracks];
