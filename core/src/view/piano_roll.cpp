@@ -64,13 +64,16 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     std::uint32_t duration;
     int key;
     std::size_t track;
+    std::size_t eventIndex;
   };
   std::vector<Raw> raw;
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
-    for (const Event& e : seq.tracks[t].events) {
+    const auto& events = seq.tracks[t].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      const Event& e = events[i];
       if (e.category != Category::Note || e.key < 0) continue;
       raw.push_back(Raw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
-                        static_cast<std::uint32_t>(std::max(e.duration, 0)), e.key, t});
+                        static_cast<std::uint32_t>(std::max(e.duration, 0)), e.key, t, i});
     }
   }
 
@@ -132,7 +135,8 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     int w = static_cast<int>(n.duration * ticksToPixels);
     if (w < 2) w = 2;  // a zero-duration note is shown, not dropped
     layout.notes.push_back(NoteRect{xForTick(n.tick), yForKey(n.key) - layout.rowHeight + 1, w,
-                                    std::max(layout.rowHeight - 1, 1), n.key, n.tick, n.track});
+                                    std::max(layout.rowHeight - 1, 1), n.key, n.tick, n.track,
+                                    n.eventIndex});
   }
 
   // --- legend ---------------------------------------------------------------

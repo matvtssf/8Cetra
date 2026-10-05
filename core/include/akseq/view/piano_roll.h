@@ -38,6 +38,9 @@ struct NoteRect {
   int key = 0;
   std::uint32_t tick = 0;
   std::size_t track = 0;
+  // Index of the source event within `Track::events`. Carried so a front end can turn a click back
+  // into a model change — an editor needs the identity of the note, not just where it is drawn.
+  std::size_t eventIndex = 0;
 };
 
 struct PitchRow {

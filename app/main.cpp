@@ -26,6 +26,7 @@
 #include "akseq/psf/psf_file.h"
 #include "akseq/view/piano_roll.h"
 #include "akseq/play/player.h"
+#include "akseq/edit/song_edit.h"
 
 // The WASAPI backend is another workstream's; it is compiled in only when its target exists, so
 // this file links either way. Without it the app still runs and drives the same Player silently,
@@ -53,6 +54,11 @@ namespace {
 constexpr int kSidebarWidth = 268;
 constexpr int kHeaderHeight = 52;
 constexpr int kTransportHeight = 34;
+constexpr int kAxisWidth = 48;
+// Where the roll's x=0 line lands on screen, and where the roll area starts. Drawing and hit
+// testing both go through these, so a click cannot drift away from what was drawn.
+constexpr int kNotesLeft = kSidebarWidth + 12 + kAxisWidth;
+constexpr int kRollTop = kHeaderHeight;
 constexpr unsigned kSampleRate = 44100;  // the SPU's native rate
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr int kPlayTimerMs = 16;
@@ -71,14 +77,28 @@ struct AppState {
   // Playback. The playhead and the transport both read the Player's own frame cursor, so what is
   // on screen is what is being rendered — not a parallel clock that drifts away from the audio.
   std::unique_ptr<akseq::play::Player> player;
+  std::shared_ptr<const akseq::play::AkaoBank> bank;  // parsed once, reused across edits
   double ticksPerFrame = 0.0;
   bool audioRunning = false;
-  std::string audioStatus = "silent (no device backend)";
+  // Neutral until the device is actually tried. Saying "silent (no device backend)" here was
+  // misleading: it claimed the machine had no audio before anything had been attempted.
+  std::string audioStatus = "not started (press space)";
   std::string bankName = "preview";
   std::vector<std::int16_t> scratch;
 #ifdef AKSEQ_HAS_AUDIO
   std::unique_ptr<akseq::audio::AudioOutput> output;
 #endif
+
+  // Editing. `flattened` is the program the song was decoded from and is kept because the export
+  // needs it: the encoder preserves the bytes the model does not determine from exactly this image,
+  // so an edit can never silently lose them.
+  std::vector<std::uint8_t> flattened;
+  fs::path sourcePath;
+  int selectedTrack = -1;
+  std::size_t selectedEvent = 0;
+  bool dirty = false;
+  std::string statusMessage;
+  RECT exportRect{};  // where the transport's Export button was drawn, so the click matches it
 
   int scrollX = 0;
   int scrollY = 0;
@@ -112,6 +132,15 @@ COLORREF parseColour(const char* hex) {
   const int g = hexDigit(hex[3]) * 16 + hexDigit(hex[4]);
   const int b = hexDigit(hex[5]) * 16 + hexDigit(hex[6]);
   return RGB(r, g, b);
+}
+
+// Screen position of a layout coordinate. One implementation, used by both drawing and hit
+// testing, so a click can never disagree with what the user is looking at.
+int noteScreenX(int layoutX) {
+  return kNotesLeft + layoutX - g_app.layout.marginLeft - g_app.scrollX;
+}
+int noteScreenY(int layoutY) {
+  return kRollTop + layoutY - g_app.layout.marginTop - g_app.scrollY;
 }
 
 void scanSongs() {
@@ -197,11 +226,13 @@ bool loadSong(int index) {
   stopAudio();
   g_app.playing = false;
   akseq::play::PlayerOptions playOptions;
-  // Use the real FF7 sample bank when one is present in the psflib. Falling back to the synthetic
-  // preview bank is not a failure: the timing is identical either way, and only the samples differ.
-  if (auto bank = akseq::play::AkaoBank::find(program.value.image)) {
-    playOptions.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
+  // Parse the sample bank once and keep it: rebuilding it on every edit would rescan 1.9 MB.
+  if (!g_app.bank) {
+    if (auto found = akseq::play::AkaoBank::find(program.value.image)) {
+      g_app.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+    }
   }
+  playOptions.bank = g_app.bank;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
   g_app.bankName = g_app.player->bankName();
   const double ppqn = g_app.seq.ppqn > 0 ? static_cast<double>(g_app.seq.ppqn) : 48.0;
@@ -210,6 +241,11 @@ bool loadSong(int index) {
   g_app.scratch.assign(4096, 0);
 
   g_app.current = index;
+  g_app.sourcePath = file;
+  g_app.flattened = program.value.image;  // kept for the export's overlay
+  g_app.selectedTrack = -1;
+  g_app.dirty = false;
+  g_app.statusMessage.clear();
   g_app.scrollX = 0;
   g_app.scrollY = 0;
   g_app.playTick = 0.0;
@@ -234,6 +270,133 @@ void clampScroll(HWND hwnd) {
   const int maxY = std::max(0, g_app.layout.rollHeight - visibleRollHeight(hwnd));
   g_app.scrollX = std::clamp(g_app.scrollX, 0, maxX);
   g_app.scrollY = std::clamp(g_app.scrollY, 0, maxY);
+}
+
+void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
+
+// Rebuild the player and the roll after a model change. The Player is constructed from the model,
+// so an edit is not audible until it is replaced — and the roll must be rebuilt or the user sees
+// the old pitches while hearing the new ones.
+void applyModelChange(const char* what) {
+  stopAudio();
+  g_app.playing = false;
+  akseq::play::PlayerOptions playOptions;
+  playOptions.bank = g_app.bank;
+  g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
+  PianoRollOptions options;
+  options.title = g_app.sourcePath.filename().string();
+  g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
+  g_app.dirty = true;
+  (void)what;
+}
+
+void pickNote(int screenX, int screenY) {
+  if (!g_app.loaded) return;
+  g_app.selectedTrack = -1;
+
+  // A note is 2-14 pixels tall, so demanding the cursor be inside it makes selection feel broken.
+  // Search backwards (later notes are drawn on top) for an exact hit, and otherwise take the
+  // nearest note within a small radius — the snap an editor is expected to have.
+  constexpr int kSnapX = 10;
+  constexpr int kSnapY = 8;
+  int bestDistance = 1 << 30;
+  const akseq::view::NoteRect* best = nullptr;
+
+  for (std::size_t i = g_app.layout.notes.size(); i-- > 0;) {
+    const auto& n = g_app.layout.notes[i];
+    const int x = noteScreenX(n.x);
+    const int y = noteScreenY(n.y);
+    const int w = std::max(n.w, 3);
+    const int h = std::max(n.h, 3);
+
+    if (screenX >= x && screenX < x + w && screenY >= y && screenY < y + h) {
+      best = &n;
+      bestDistance = 0;
+      break;
+    }
+    const int dx = screenX < x ? x - screenX : (screenX >= x + w ? screenX - (x + w) : 0);
+    const int dy = screenY < y ? y - screenY : (screenY >= y + h ? screenY - (y + h) : 0);
+    if (dx <= kSnapX && dy <= kSnapY) {
+      const int distance = dx * dx + dy * dy;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = &n;
+      }
+    }
+  }
+
+  if (best == nullptr) {
+    showStatus("no note near there");
+    return;
+  }
+  g_app.selectedTrack = static_cast<int>(best->track);
+  g_app.selectedEvent = best->eventIndex;
+  char buffer[160];
+  std::snprintf(buffer, sizeof(buffer), "selected track %d, note %zu (key %d, tick %u)%s",
+                g_app.selectedTrack, g_app.selectedEvent, best->key, best->tick,
+                bestDistance == 0 ? "" : " [snapped]");
+  showStatus(buffer);
+}
+
+void transposeSelection(int semitones, bool wholeSong) {
+  if (!g_app.loaded) return;
+
+  if (wholeSong) {
+    std::size_t skipped = 0;
+    const std::size_t moved = akseq::edit::transposeAll(g_app.seq, semitones, &skipped);
+    if (moved == 0) {
+      showStatus("nothing could move");
+      return;
+    }
+    applyModelChange("transpose");
+    char buffer[192];
+    std::snprintf(buffer, sizeof(buffer), "song %+d: %zu note(s) moved, %zu skipped (would leave "
+                                          "their octave)",
+                  semitones, moved, skipped);
+    showStatus(buffer);
+    return;
+  }
+
+  if (g_app.selectedTrack < 0) {
+    showStatus("click a note first (or use shift+[ / shift+] for the whole song)");
+    return;
+  }
+  const auto track = static_cast<std::size_t>(g_app.selectedTrack);
+  const int currentKey = g_app.seq.tracks[track].events[g_app.selectedEvent].key;
+  auto changed = akseq::edit::setNoteKey(g_app.seq, track, g_app.selectedEvent,
+                                         currentKey + semitones);
+  if (!changed.ok()) {
+    showStatus(std::string("cannot move: ") + changed.error.detail);
+    return;
+  }
+  applyModelChange("note");
+  char buffer[192];
+  std::snprintf(buffer, sizeof(buffer), "note %zu: key %d -> %d", g_app.selectedEvent,
+                changed.value.keyBefore, changed.value.keyAfter);
+  showStatus(buffer);
+}
+
+// Write the edited song out. Beside the source, because a MiniPSF's `_lib` tag names a file that
+// must sit next to it — writing it elsewhere produces a file that looks fine and will not load.
+void exportEdited() {
+  if (!g_app.loaded) return;
+  if (!g_app.dirty) {
+    showStatus("nothing to export: no edits yet");
+    return;
+  }
+  const fs::path out = g_app.sourcePath.parent_path() /
+                       (g_app.sourcePath.stem().string() + "_edited.minipsf");
+  auto report = akseq::edit::exportSong(g_app.sourcePath, g_app.seq, g_app.flattened, out);
+  if (!report.ok()) {
+    showStatus(std::string("export failed: ") + report.error.detail);
+    return;
+  }
+  char buffer[256];
+  std::snprintf(buffer, sizeof(buffer), "wrote %s (%zu bytes, %d%% from the model)",
+                out.filename().string().c_str(), report.value.bytesWritten,
+                report.value.eventCoveragePercent);
+  showStatus(buffer);
+  g_app.dirty = false;
 }
 
 void drawApp(HWND hwnd, HDC target) {
@@ -360,17 +523,35 @@ void drawApp(HWND hwnd, HDC target) {
     DeleteObject(b);
   }
 
-  // Notes, clipped to the viewport.
-  const int notesLeft = originX + axisW;
+  // Notes, clipped to the viewport. Drawn through the same helpers hit testing uses.
   for (const auto& note : g_app.layout.notes) {
-    const int x = notesLeft + note.x - g_app.layout.marginLeft - g_app.scrollX;
-    if (x + note.w < notesLeft || x > notesLeft + rollViewW) continue;
-    const int y = rollTop + note.y - g_app.layout.marginTop - g_app.scrollY;
-    if (y + note.h < rollTop || y > rollTop + rollViewH) continue;
-    RECT nr{x, y, x + note.w, y + note.h};
+    const int x = noteScreenX(note.x);
+    const int w = std::max(note.w, 2);
+    if (x + w < kNotesLeft || x > kNotesLeft + rollViewW) continue;
+    const int y = noteScreenY(note.y);
+    const int h = std::max(note.h, 2);
+    if (y + h < kRollTop || y > kRollTop + rollViewH) continue;
+    RECT nr{x, y, x + w, y + h};
     HBRUSH b = CreateSolidBrush(parseColour(akseq::view::trackColour(note.track)));
     FillRect(target, &nr, b);
     DeleteObject(b);
+
+    // The selection, as an outline rather than a recolour, so the note's instrument colour stays
+    // readable while it is selected.
+    if (g_app.selectedTrack >= 0 &&
+        static_cast<std::size_t>(g_app.selectedTrack) == note.track &&
+        g_app.selectedEvent == note.eventIndex) {
+      HBRUSH sel = CreateSolidBrush(RGB(255, 255, 255));
+      RECT top{x, y, x + std::max(w, 3), y + 1};
+      RECT bottom{x, y + h - 1, x + std::max(w, 3), y + h};
+      RECT leftEdge{x, y, x + 1, y + h};
+      RECT rightEdge{x + std::max(w, 3) - 1, y, x + std::max(w, 3), y + h};
+      FillRect(target, &top, sel);
+      FillRect(target, &bottom, sel);
+      FillRect(target, &leftEdge, sel);
+      FillRect(target, &rightEdge, sel);
+      DeleteObject(sel);
+    }
   }
 
   SelectObject(target, oldFont);
@@ -382,9 +563,9 @@ void drawApp(HWND hwnd, HDC target) {
       g_app.layout.lastTick > 0
           ? static_cast<double>(g_app.layout.rollWidth) / static_cast<double>(g_app.layout.lastTick)
           : 0.0;
-  const int playX = notesLeft + static_cast<int>(g_app.playTick * ticksToPixels) - g_app.scrollX;
-  if (playX >= notesLeft && playX <= notesLeft + rollViewW) {
-    RECT ph{playX, rollTop, playX + 2, rollTop + rollViewH};
+  const int playX = kNotesLeft + static_cast<int>(g_app.playTick * ticksToPixels) - g_app.scrollX;
+  if (playX >= kNotesLeft && playX <= kNotesLeft + rollViewW) {
+    RECT ph{playX, kRollTop, playX + 2, kRollTop + rollViewH};
     HBRUSH b = CreateSolidBrush(RGB(255, 96, 96));
     FillRect(target, &ph, b);
     DeleteObject(b);
@@ -403,15 +584,30 @@ void drawApp(HWND hwnd, HDC target) {
   // getting that backwards made the time readout ~4.8x too fast at 120 bpm / ppqn 48.
   const double ticksPerSecond = g_app.ticksPerFrame * static_cast<double>(kSampleRate);
   const double seconds = ticksPerSecond > 0.0 ? g_app.playTick / ticksPerSecond : 0.0;
-  char transportText[288];
+  char transportText[320];
+  const std::string middle = !g_app.statusMessage.empty()
+                                 ? g_app.statusMessage
+                                 : ("bank: " + g_app.bankName + "   |   audio: " + g_app.audioStatus);
   std::snprintf(transportText, sizeof(transportText),
-                "%s   tick %llu / %llu   |   %02d:%05.2f   |   bank: %s   |   audio: %s   |   "
-                "space: play/pause   wheel: scroll   home: rewind",
-                g_app.playing ? "PLAYING" : "paused",
+                "%s%s  tick %llu / %llu  |  %02d:%05.2f  |  %s  |  [ ] note   shift+[ ] song",
+                g_app.playing ? "PLAYING  " : "paused  ", g_app.dirty ? "*edited  " : "",
                 static_cast<unsigned long long>(g_app.playTick),
                 static_cast<unsigned long long>(g_app.layout.lastTick),
                 static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
-                g_app.bankName.c_str(), g_app.audioStatus.c_str());
+                middle.c_str());
+
+  // An actual button, not just a hint: a keyboard-only path is undiscoverable and, as it turned
+  // out, hard to exercise. Its rect is stored so the click handler uses exactly what was drawn.
+  const int buttonW = 92;
+  const int buttonH = kTransportHeight - 10;
+  g_app.exportRect = RECT{width - buttonW - 14, height - kTransportHeight + 5,
+                          width - 14, height - kTransportHeight + 5 + buttonH};
+  HBRUSH buttonBrush = CreateSolidBrush(g_app.dirty ? RGB(46, 96, 64) : RGB(46, 50, 62));
+  FillRect(target, &g_app.exportRect, buttonBrush);
+  DeleteObject(buttonBrush);
+  SetTextColor(target, g_app.dirty ? RGB(220, 255, 230) : RGB(120, 128, 145));
+  RECT buttonText = g_app.exportRect;
+  DrawTextW(target, L"Export PSF", -1, &buttonText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
   const std::wstring wideTransport = toWide(transportText);
   SetTextColor(target, g_app.playing ? RGB(140, 240, 170) : RGB(154, 163, 178));
   oldFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
@@ -524,6 +720,23 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
     }
 
+    case WM_LBUTTONDOWN: {
+      const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+      const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      if (x >= g_app.exportRect.left && x < g_app.exportRect.right && y >= g_app.exportRect.top &&
+          y < g_app.exportRect.bottom) {
+        exportEdited();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (x >= kNotesLeft && y >= kRollTop && g_app.loaded) {
+        pickNote(x, y);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      SetFocus(hwnd);
+      return 0;
+    }
+
     case WM_MOUSEWHEEL: {
       const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
       const int steps = delta / WHEEL_DELTA;
@@ -540,6 +753,20 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_KEYDOWN: {
       switch (wParam) {
         case VK_SPACE: togglePlay(hwnd); return 0;
+        case VK_OEM_4:  // [
+          transposeSelection(-1, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        case VK_OEM_6:  // ]
+          transposeSelection(+1, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        case 'S':
+          if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+            exportEdited();
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
         case VK_HOME:
           g_app.playTick = 0.0;
           g_app.scrollX = 0;
@@ -590,8 +817,19 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
+  // An optional folder argument, so the app can be pointed at any PSF collection — and so an edit
+  // can be tested against a copy rather than the user's own files. A MiniPSF's export lands beside
+  // its source (its `_lib` must be adjacent), so this also keeps test exports out of the fixtures.
   g_app.folder = fs::path(L"FF7PSF");
+  if (commandLine != nullptr && commandLine[0] != L'\0') {
+    std::wstring text(commandLine);
+    const std::size_t first = text.find_first_not_of(L" \t\"");
+    if (first != std::wstring::npos) {
+      std::size_t last = text.find_last_not_of(L" \t\"");
+      g_app.folder = fs::path(text.substr(first, last - first + 1));
+    }
+  }
   std::error_code ec;
   if (!fs::is_directory(g_app.folder, ec)) {
     // Fall back to a folder beside the executable, so the app is usable from any working dir.
