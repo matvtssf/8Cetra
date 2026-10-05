@@ -211,3 +211,43 @@ number will do.**
 * Every edit path goes through the **verified export**: edit, write, reload, diff, and assert that
   only the intended bytes changed. The meter edit in U7 is a two-byte change and should be provable
   to the byte.
+
+---
+
+## 9.12 Interaction audit, round 57
+
+Driving the running application, rather than reading the code, because that is what has found every
+user-visible defect in this project so far.
+
+### Verified working
+
+- **Track selection.** Clicking a row in the arrangement pane highlights it *and* switches the
+  notation pane to that track's notes. Checked twice, on two different rows.
+
+### Verified broken, and fixed
+
+- **No minimum window size.** Nothing set `WM_GETMINMAXINFO`, so the window could be dragged down
+  until the fixed 268-pixel sidebar filled it. At 344x241 the transport buttons were pushed left
+  across the sidebar and the piano roll was a sliver. Nothing crashed; it simply became unusable with
+  no way back except knowing to resize. Now clamped, verified by asking for four sizes in turn:
+  900x600, 480x360, 360x280 and 200x150 give 900x600, then 684x393 three times.
+
+### NOT verified
+
+- **Scrollbar dragging.** `scrollFromPointer` and the three drag targets read correctly, and the
+  bars are drawn unconditionally with their rects cached for the hit-test. But synthesized clicks at
+  the computed coordinates produced no visible change, and the bar could not be located in a
+  screenshot to correct the coordinates - a pixel scan of the expected rows was inconclusive
+  because the throwaway PNG decoder used for it produced nonsense colours.
+
+  **So this is untested, not broken.** Recording it because "I read the code and it looks right" is
+  how the fade shipped broken twice, and the next person should start from the coordinates rather
+  than from the assumption that it works. Auto-scroll during playback, which drives the same
+  `scrollX` through a different path, IS verified.
+
+### A note on method
+
+Every fix in this project that mattered came from running the program and looking at it. Every
+attempt to reason from the code about whether something worked has been less reliable than one
+screenshot - and this round is a reminder of the converse: a screenshot you cannot read is not
+evidence either, and saying "not verified" is better than a confident guess in either direction.
