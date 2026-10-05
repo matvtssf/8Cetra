@@ -113,3 +113,46 @@ For anything in the ✗ column, the question is not "does it sound plausible" bu
 driver"** — and the driver is runnable. A feature marked ✓ above on the strength of reading a
 reference implementation is a hypothesis; the ones marked "stepped cues" and "ADSR" are exactly
 that, and they are switchable or measurable so they can be checked rather than believed.
+
+## 8.6 When this goal is complete
+
+Asked plainly, so the answer is a checklist and not a feeling. The goal is complete when all six
+hold. Until then it stays open.
+
+1. **Reading — DONE.** Every reachable byte of all 90 songs is modelled: 0 unmodelled, 90/90 fully
+   modelled, 0 unknown reachable opcodes, with a 100% coverage floor so a regression fails a gate
+   rather than passing quietly. (Was 78.8% when the encoder gate was written, then 21.2% unmodelled
+   until the counted-loop fix in round 34.)
+
+2. **Playback fidelity.** Every control event in the census above is either implemented, or
+   declared out of scope in this document with a reason. Implemented events are validated against
+   `emu::Machine` — the real driver — not only against the reference implementation. Concretely
+   outstanding: **drum kits** (0xEC, percussion), **vibrato** (0xB4/0xB5, the pitch modulation FF7
+   actually uses), **reverb** (0xC2/0xC3/0xEA), **song looping** (0xC8/0xC9 — songs currently play
+   through and stop, which is wrong for FF7).
+
+3. **Editing.** Transposition, duration and undo/redo work. Either note insertion and deletion land,
+   or they are declared out of scope for v1 in writing and the interface says so instead of implying
+   an editor that cannot add a note. Length-changing edits need the pointer table, the overlay
+   extents and the container rebuilt together; that is a milestone, not an afternoon.
+
+4. **Export.** Already verified surgical: the written file is reloaded and diffed, and the only bytes
+   that change are the ones the edit intended. Must stay byte-exact (gate G2) and should grow a
+   standalone export that does not depend on a `_lib` sitting next to it.
+
+5. **Localization.** English and Japanese, a Phase 1 requirement in the approved dossier (docs/07),
+   currently untouched. Not optional, and not a Phase 2 nicety.
+
+6. **The app.** A window that opens a song, shows the piano roll, plays, edits, undoes and exports —
+   **all of which it does today**. This item is about the interface being honest: every capability
+   present or explicitly marked absent, and a MIDI-sequencer-style editing surface once playback
+   fidelity is settled.
+
+### The honest estimate
+
+We are at round 34 of a 60-round budget. On current evidence: playback fidelity 2–4 rounds, oracle
+validation alongside it 1–2, localization 1–2, editing scope 1–3, interface work 2–4. That puts a
+realistic completion around **round 45–50**, and the largest single risk to that estimate is not any
+item above — it is that **every listening report so far has found a real defect**, four of them
+major, none of which any gate would have caught. The bugs that mattered were heard, not asserted.
+
