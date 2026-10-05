@@ -1434,6 +1434,126 @@ int transposeSong(const fs::path& in, int semitones, const fs::path& out) {
   return 0;
 }
 
+// What values the control opcodes actually carry across the fixture set.
+//
+// This exists to settle interpretation questions with data instead of assumption: whether a
+// ProgramChange operand indexes the sample bank directly or needs a base offset, and what ranges
+// Volume, Expression and Pan really use. Guessing those wrong is audible and easy to miss.
+int histogram(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::map<std::uint8_t, std::size_t> opcodes;
+  std::map<int, std::size_t> program;
+  int programMin = 1 << 30;
+  int programMax = -1;
+  int volumeMin = 1 << 30, volumeMax = -1;
+  int expressionMin = 1 << 30, expressionMax = -1;
+  int panMin = 1 << 30, panMax = -1;
+  std::map<int, std::size_t> panValues;
+  std::size_t songs = 0;
+  std::size_t tempoEvents = 0;
+  std::map<int, std::size_t> tempos;
+  int adsrRanges[6][2] = {{1 << 30, -1}, {1 << 30, -1}, {1 << 30, -1},
+                          {1 << 30, -1}, {1 << 30, -1}, {1 << 30, -1}};
+  const std::uint8_t adsrOpcodes[6] = {0xAD, 0xAE, 0xAF, 0xB1, 0xB2, 0xB7};
+
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program_ = flatten(chain.value);
+    if (!program_.ok()) continue;
+    auto decoded = akao::decode(program_.value.image, program_.value.loadVma);
+    if (!decoded.ok()) continue;
+    ++songs;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& e : track.events) {
+        ++opcodes[e.opcode];
+        switch (e.opcode) {
+          case 0xA1:
+          case 0xF2:
+            ++program[e.operand];
+            programMin = std::min(programMin, e.operand);
+            programMax = std::max(programMax, e.operand);
+            break;
+          case 0xA3:
+            volumeMin = std::min(volumeMin, e.operand);
+            volumeMax = std::max(volumeMax, e.operand);
+            break;
+          case 0xA8:
+            expressionMin = std::min(expressionMin, e.operand);
+            expressionMax = std::max(expressionMax, e.operand);
+            break;
+          case 0xAA:
+            ++panValues[e.operand];
+            panMin = std::min(panMin, e.operand);
+            panMax = std::max(panMax, e.operand);
+            break;
+          case 0xE8:
+            ++tempoEvents;
+            ++tempos[e.operand];
+            break;
+          default:
+            for (int i = 0; i < 6; ++i) {
+              if (e.opcode == adsrOpcodes[i]) {
+                adsrRanges[i][0] = std::min(adsrRanges[i][0], e.operand);
+                adsrRanges[i][1] = std::max(adsrRanges[i][1], e.operand);
+              }
+            }
+            break;
+        }
+      }
+    }
+  }
+
+  std::printf("songs       : %zu\n", songs);
+  std::printf("opcodes used: %zu distinct\n", opcodes.size());
+
+  std::printf("\nProgramChange (0xA1/0xF2) operand:\n");
+  std::printf("  range     : %d .. %d   (%zu distinct value(s))\n", programMin, programMax,
+              program.size());
+  std::printf("  per value : ");
+  for (const auto& [value, count] : program) std::printf("%d:%zu ", value, count);
+  std::printf("\n");
+
+  std::printf("\nVolume 0xA3 : %d .. %d\n", volumeMin, volumeMax);
+  std::printf("Expression 0xA8 : %d .. %d\n", expressionMin, expressionMax);
+  std::printf("Pan 0xAA    : %d .. %d   (%zu distinct value(s))\n", panMin, panMax,
+              panValues.size());
+  std::printf("  pan values: ");
+  for (const auto& [value, count] : panValues) std::printf("%d(%zu) ", value, count);
+  std::printf("\n");
+  std::printf("Tempo 0xE8  : %zu event(s), values ", tempoEvents);
+  for (const auto& [value, count] : tempos) std::printf("%d(%zu) ", value, count);
+  std::printf("\n");
+  const char* names[6] = {"AttackRate AD", "DecayRate AE", "SustainLevel AF",
+                          "SustainRate B1", "ReleaseRate B2", "AttackMode B7"};
+  std::printf("\nADSR operands:\n");
+  for (int i = 0; i < 6; ++i) {
+    std::printf("  %-16s : %d .. %d\n", names[i], adsrRanges[i][0], adsrRanges[i][1]);
+  }
+
+  std::printf("\nTop opcodes:\n");
+  std::vector<std::pair<std::size_t, int>> sorted;
+  for (const auto& [op, count] : opcodes) sorted.emplace_back(count, op);
+  std::sort(sorted.rbegin(), sorted.rend());
+  for (std::size_t i = 0; i < std::min<std::size_t>(sorted.size(), 16); ++i) {
+    const int op = sorted[i].second;
+    const char* name = "?";
+    if (op <= 0x99) name = "note/tie/rest";
+    else if (op >= 0xA0) name = akao::categoryName(akao::Category::Unknown);
+    std::printf("  0x%02X  %8zu  %s\n", op, sorted[i].first, name);
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1460,6 +1580,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--histogram") {
+    if (argc < 3) {
+      std::printf("error: --histogram needs a directory\n");
+      return 2;
+    }
+    return histogram(fs::path(argv[2]));
   }
   if (arg1 == "--transpose") {
     if (argc < 5) {

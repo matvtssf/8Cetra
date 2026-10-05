@@ -80,7 +80,15 @@ void Voice::keyOn(const Ram& ram) noexcept {
   history = History{};
   hasSamples = false;
   sampleIndex = 0;
-  loop = LoopState{};
+  // key on clears ENDX and the mute latch, but NOT the repeat address.
+  //
+  // On hardware the repeat-address register is a plain register that persists across key-ons; the
+  // driver writes it from the articulation record before keying the voice on. Clearing it here made
+  // every loop jump to address 0 - silent RAM - and it also silently defeated the Player's fix that
+  // sets the repeat address from the articulation, so samples did not loop and notes cut off. Reset
+  // the two flags, keep the address.
+  loop.endx = false;
+  loop.muted = false;
   envelope.configure(adsrRegister);
   envelope.keyOn();
   on = true;

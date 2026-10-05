@@ -254,6 +254,7 @@ void Player::apply(const Cue& cue) noexcept {
         const AkaoArticulation& art = bank_->articulations[programOfTrack_[cue.track]];
         voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
         voice.configure(art.adsr);
+        voice.loop.repeatAddress = art.spuLoop / 16u;
       } else {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(program % 6);
         const PreviewInstrument& inst =
@@ -270,6 +271,16 @@ void Player::apply(const Cue& cue) noexcept {
         voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
         voice.configure(art.adsr);
         voice.pitch = bank_->pitchFor(cue.a, artIndex);
+        // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
+        // latches it into the voice's repeat-address register and the blocks only carry the
+        // loop-end/repeat flags. Measured on the real bank, the block at the articulation's loop
+        // point has the "repeat" flag and the block at the end has "loop end | repeat", but NO
+        // block anywhere carries the "loop start" flag that would set the repeat address.
+        //
+        // So without this the repeat address stays at its default of 0 and every looped sample
+        // jumps to SPU address 0 — silent RAM. That is heard as "the sample does not loop and cuts
+        // off almost immediately", and it is exactly what was reported.
+        voice.loop.repeatAddress = art.spuLoop / 16u;
       } else {
         const PreviewInstrument& inst =
             instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
