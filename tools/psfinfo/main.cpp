@@ -2331,6 +2331,130 @@ int editNote(const fs::path& in, std::size_t track, std::size_t eventIndex, bool
   return 0;
 }
 
+// Change a song's tempo and prove the edit is surgical AND that it means what it says.
+//
+// Two independent things are checked, because they can fail separately:
+//   * the bytes: reload the written file and confirm exactly the two tempo operands moved;
+//   * the meaning: build a Player over the reloaded file and confirm its `effectiveBpm` is the tempo
+//     that was asked for. `setTempo` writes the period with `periodForBpm` and playback reads it back
+//     with `bpmForPeriod`; if those two disagree, the edit writes one tempo and plays another, and
+//     the byte diff above would still pass. That is the same shape of mistake as the tempo map that
+//     rejected every event while reporting a period.
+int setTempo(const fs::path& in, double bpm, const fs::path& out) {
+  auto chain = loadChain(in);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+
+  std::uint16_t wasPeriod = 0;
+  double wasBpm = 0.0;
+  const bool had = akseq::edit::findTempo(decoded.value, &wasPeriod, &wasBpm);
+  std::printf("tempo before: %s\n",
+              had ? (std::to_string(wasBpm) + " BPM (period " + std::to_string(wasPeriod) + ")")
+                        .c_str()
+                  : "none declared");
+
+  akseq::play::PlayerOptions beforeOptions;
+  akseq::play::Player before(decoded.value, beforeOptions);
+  const double secondsBefore = before.totalSeconds();
+
+  auto change = akseq::edit::setTempo(decoded.value, bpm);
+  if (!change.ok()) {
+    std::printf("error: %s: %s\n", codeName(change.error.code), change.error.detail.c_str());
+    return 1;
+  }
+  std::printf("edit        : %.2f -> period %u = %.2f BPM at sequence byte 0x%X\n",
+              change.value.bpmRequested, change.value.periodAfter, change.value.bpmAfter,
+              change.value.offset);
+
+  auto report = akseq::edit::exportSong(in, decoded.value, program.value.image, out);
+  if (!report.ok()) {
+    std::printf("error: export: %s: %s\n", codeName(report.error.code), report.error.detail.c_str());
+    return 1;
+  }
+  std::printf("exported    : %s (%zu bytes)\n", out.string().c_str(), report.value.bytesWritten);
+
+  // --- reload ---------------------------------------------------------------------------
+  auto chain2 = loadChain(out);
+  if (!chain2.ok()) {
+    std::printf("FAIL: the exported file will not load: %s\n", chain2.error.detail.c_str());
+    return 1;
+  }
+  auto program2 = flatten(chain2.value);
+  if (!program2.ok()) {
+    std::printf("FAIL: the exported file will not flatten: %s\n", program2.error.detail.c_str());
+    return 1;
+  }
+  auto decoded2 = akao::decode(program2.value.image, program2.value.loadVma);
+  if (!decoded2.ok()) {
+    std::printf("FAIL: the exported file will not decode: %s\n", decoded2.error.detail.c_str());
+    return 1;
+  }
+
+  std::size_t changed = 0;
+  std::size_t unexpected = 0;
+  std::uint32_t firstUnexpected = 0;
+  for (std::uint32_t i = 0; i < decoded.value.length; ++i) {
+    const std::uint8_t a = program.value.image[decoded.value.offset + i];
+    const std::uint8_t b = program2.value.image[decoded2.value.offset + i];
+    if (a == b) continue;
+    ++changed;
+    const bool intended = i == change.value.offset + 1 || i == change.value.offset + 2;
+    if (!intended) {
+      if (unexpected == 0) firstUnexpected = i;
+      ++unexpected;
+    }
+  }
+  std::printf("verify bytes: %zu changed, %zu of them the two tempo operands\n", changed,
+              changed - unexpected);
+  if (unexpected != 0) {
+    std::printf("FAIL: %zu byte(s) changed that the edit did not intend (first at 0x%X)\n",
+                unexpected, firstUnexpected);
+    return 1;
+  }
+
+  // --- does it MEAN what it says? ---------------------------------------------------------
+  akseq::play::PlayerOptions afterOptions;
+  akseq::play::Player after(decoded2.value, afterOptions);
+  const double played = after.effectiveBpm();
+  const double secondsAfter = after.totalSeconds();
+  std::printf("verify play : the reloaded song plays at %.2f BPM over %.2f s (was %.2f BPM / "
+              "%.2f s)\n",
+              played, secondsAfter, wasBpm, secondsBefore);
+
+  if (std::fabs(played - change.value.bpmAfter) > 0.01) {
+    std::printf("FAIL: the player reads back %.4f BPM but the edit wrote %.4f - the writer and the "
+                "reader disagree\n",
+                played, change.value.bpmAfter);
+    return 1;
+  }
+  if (!had || std::fabs(played - bpm) > std::max(0.05, bpm * 0.001)) {
+    std::printf("FAIL: asked for %.2f BPM and got %.2f\n", bpm, played);
+    return 1;
+  }
+  // Slower must mean longer, and faster shorter. A tempo edit that does not move the duration is
+  // not being applied to playback at all.
+  const bool slower = bpm < wasBpm;
+  if ((slower && !(secondsAfter > secondsBefore)) || (!slower && !(secondsAfter < secondsBefore))) {
+    std::printf("FAIL: %.2f BPM should have made the song %s, but it went from %.2f s to %.2f s\n",
+                bpm, slower ? "longer" : "shorter", secondsBefore, secondsAfter);
+    return 1;
+  }
+  std::printf("PASS: two operand bytes, and the reloaded song plays at the tempo that was set\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -2435,6 +2559,13 @@ int main(int argc, char** argv) {
     }
     std::printf("error: --edit-note expects 'add' or 'del', not '%s'\n", verb.c_str());
     return 2;
+  }
+  if (arg1 == "--set-tempo") {
+    if (argc < 5) {
+      std::printf("error: --set-tempo needs <in.minipsf> <bpm> <out.minipsf>\n");
+      return 2;
+    }
+    return setTempo(fs::path(argv[2]), std::atof(argv[3]), fs::path(argv[4]));
   }
   if (arg1 == "--set-meter") {
     if (argc < 6) {

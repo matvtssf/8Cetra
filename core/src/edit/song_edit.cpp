@@ -689,4 +689,82 @@ Result<NoteEdit> deleteNote(Sequence& seq, std::size_t track, std::size_t eventI
   return Result<NoteEdit>{edit, Error{}};
 }
 
+std::uint16_t periodForBpm(double bpm, int ppqn) noexcept {
+  if (bpm <= 0.0 || ppqn <= 0) return 0;
+  constexpr double kFreqV1 = 0x43D1;
+  constexpr double kClockPer8 = 33868800.0 / 8.0;
+  const double period = 65536.0 * static_cast<double>(ppqn) * (kFreqV1 / kClockPer8) * bpm / 60.0;
+  if (period < 1.0) return 1;
+  if (period > 65535.0) return 65535;
+  return static_cast<std::uint16_t>(period + 0.5);
+}
+
+double bpmForPeriod(std::uint16_t period, int ppqn) noexcept {
+  if (period == 0 || ppqn <= 0) return 0.0;
+  constexpr double kFreqV1 = 0x43D1;
+  constexpr double kClockPer8 = 33868800.0 / 8.0;
+  return 60.0 / (static_cast<double>(ppqn) * (65536.0 / static_cast<double>(period)) *
+                 (kFreqV1 / kClockPer8));
+}
+
+bool findTempo(const Sequence& seq, std::uint16_t* period, double* bpm) {
+  const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
+  for (const auto& track : seq.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode != 0xE8) continue;
+      const auto value = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      if (value == 0) continue;
+      if (period != nullptr) *period = value;
+      if (bpm != nullptr) *bpm = bpmForPeriod(value, ppqn);
+      return true;
+    }
+  }
+  return false;
+}
+
+Result<TempoChange> setTempo(Sequence& seq, double bpm) {
+  if (!(bpm >= 20.0 && bpm <= 400.0)) {
+    return Result<TempoChange>{
+        TempoChange{}, Error{Code::UnsupportedValue,
+                             "setTempo: " + std::to_string(bpm) +
+                                 " BPM is outside the 20..400 the format can express"}};
+  }
+  const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
+  const auto period = periodForBpm(bpm, ppqn);
+  if (period == 0) {
+    return Result<TempoChange>{
+        TempoChange{}, Error{Code::UnsupportedValue, "setTempo: no period for that tempo"}};
+  }
+
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    auto& events = seq.tracks[t].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      Event& e = events[i];
+      if (e.opcode != 0xE8) continue;
+
+      TempoChange change;
+      change.track = t;
+      change.eventIndex = i;
+      change.offset = e.offset;
+      change.periodBefore = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      change.periodAfter = period;
+      change.bpmBefore = bpmForPeriod(change.periodBefore, ppqn);
+      change.bpmAfter = bpmForPeriod(period, ppqn);
+      change.bpmRequested = bpm;
+
+      // The two operand bytes ARE the edit, exactly as for the meter, so the sequence length and
+      // every offset are untouched. `operand` mirrors them and is updated with them: leaving it
+      // stale would make the model disagree with its own bytes.
+      e.raw[0] = static_cast<std::uint8_t>(period & 0xFF);
+      e.raw[1] = static_cast<std::uint8_t>((period >> 8) & 0xFF);
+      e.operand = period;
+      return Result<TempoChange>{change, Error{}};
+    }
+  }
+  return Result<TempoChange>{
+      TempoChange{}, Error{Code::UnsupportedValue,
+                           "setTempo: the sequence declares no 0xE8 Tempo event, so there is no byte "
+                           "to change and adding one would change its length"}};
+}
+
 }  // namespace akseq::edit

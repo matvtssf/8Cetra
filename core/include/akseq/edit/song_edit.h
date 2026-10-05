@@ -133,6 +133,49 @@ struct MeterChange {
 [[nodiscard]] std::span<const std::pair<int, int>> knownMeters() noexcept;
 
 // ---------------------------------------------------------------------------
+// Tempo
+// ---------------------------------------------------------------------------
+
+// The tempo is not stored as a BPM either. The 0xE8 event carries a 16-bit PERIOD, and the BPM
+// follows from it through the SPU clock:
+//
+//   bpm = 60 / (ppqn * (65536 / period) * (freq / clock)),  freq = 0x43D1, clock = 33868800 / 8
+//
+// inverting that:
+//
+//   period = 65536 * ppqn * (freq / clock) * bpm / 60
+//
+// A period is a whole number, so a requested tempo is QUANTISED to the nearest one the format can
+// express. `bpmAfter` reports what was actually achieved rather than what was asked for, because on a
+// slow song one step of period is worth a noticeable fraction of a BPM and silently showing the
+// request would be a lie.
+struct TempoChange {
+  std::size_t track = 0;
+  std::size_t eventIndex = 0;
+  std::uint32_t offset = 0;
+  std::uint16_t periodBefore = 0;
+  std::uint16_t periodAfter = 0;
+  double bpmBefore = 0.0;
+  double bpmAfter = 0.0;
+  double bpmRequested = 0.0;
+};
+
+// Change the sequence's FIRST Tempo event, which is the one playback starts from.
+//
+// Fails with UnsupportedValue when the sequence declares no tempo - there is no byte to edit and
+// adding one would change the sequence's length.
+[[nodiscard]] Result<TempoChange> setTempo(Sequence& seq, double bpm);
+
+// What a sequence declares, for a transport that has to show it.
+[[nodiscard]] bool findTempo(const Sequence& seq, std::uint16_t* period, double* bpm);
+
+// The period that produces a given BPM, and the BPM a period produces. One definition, used by the
+// editor and by the playback map, so an edited tempo cannot mean one thing when written and another
+// when played.
+[[nodiscard]] std::uint16_t periodForBpm(double bpm, int ppqn) noexcept;
+[[nodiscard]] double bpmForPeriod(std::uint16_t period, int ppqn) noexcept;
+
+// ---------------------------------------------------------------------------
 // Note insertion and deletion - the length-changing edits
 // ---------------------------------------------------------------------------
 

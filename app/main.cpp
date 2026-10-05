@@ -113,6 +113,12 @@ struct AppState {
   RECT playRect{};    // transport ribbon buttons
   RECT stopRect{};
   RECT meterRect{};   // clickable: the sequence's time signature
+  RECT bpmRect{};     // clickable: the sequence's tempo
+  // Inline tempo entry. A field you click and type into, rather than a modal dialog: a tempo is a
+  // single number the user already has in mind, and a dialog for one number is more ceremony than
+  // the edit.
+  bool editingTempo = false;
+  std::string tempoEntry;
   bool draggingPlayhead = false;
   // Custom scrollbars, one per pane. Two independent scroll areas cannot share the window's own
   // scrollbar, so these are drawn rather than delegated to the system.
@@ -891,15 +897,37 @@ void drawApp(HWND hwnd, HDC target) {
     // Composed from whole catalog entries rather than one format string, because Japanese word order
     // differs: each field is its own sentence with its own named placeholders, and the spacing is
     // layout rather than text (docs/07 7.3, "no sentence concatenation").
-    const std::string readout =
+    //
+    // The tempo is drawn in its OWN rectangle so it can be clicked and typed into. Sharing a
+    // rectangle with the position readout would have meant guessing where inside it the tempo sits,
+    // which is the kind of estimate that drifts the moment a translation changes length.
+    const std::string positionAndTick =
         akseq::loc::tr("transport.position", {{"elapsed", elapsedText}, {"total", totalText}}) +
-        "    " + akseq::loc::tr("transport.tick", {{"tick", tickText}, {"last", lastText}}) + "    " +
-        akseq::loc::tr("transport.bpm", {{"value", bpmText}}) + "    ";
+        "    " + akseq::loc::tr("transport.tick", {{"tick", tickText}, {"last", lastText}});
     SetTextColor(target, RGB(226, 232, 242));
-    RECT readoutRect{cursorX, kTitleHeight, cursorX + 430, kHeaderHeight};
-    DrawTextW(target, toWide(readout).c_str(), -1, &readoutRect,
+    RECT readoutRect{cursorX, kTitleHeight, cursorX + 350, kHeaderHeight};
+    DrawTextW(target, toWide(positionAndTick).c_str(), -1, &readoutRect,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    cursorX += 434;
+    cursorX += 354;
+
+    // The tempo, editable. While it is being typed the field shows the entry instead of the playing
+    // value, so there is no ambiguity about whether a keystroke was accepted.
+    {
+      const std::string shown =
+          g_app.editingTempo
+              ? (g_app.tempoEntry + "_")
+              : akseq::loc::tr("transport.bpm", {{"value", bpmText}});
+      g_app.bpmRect = RECT{cursorX - 4, kTitleHeight + 4, cursorX + 96, kHeaderHeight - 4};
+      if (g_app.editingTempo) {
+        HBRUSH b = CreateSolidBrush(RGB(58, 68, 90));
+        FillRect(target, &g_app.bpmRect, b);
+        DeleteObject(b);
+      }
+      SetTextColor(target, g_app.editingTempo ? RGB(255, 226, 150) : RGB(196, 206, 224));
+      RECT bpmDraw{cursorX, kTitleHeight, cursorX + 96, kHeaderHeight};
+      DrawTextW(target, toWide(shown).c_str(), -1, &bpmDraw, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+      cursorX += 100;
+    }
 
     // Meter, from the sequence's own 0xFD. Numerator is beatsPerMeasure; the denominator is the
     // reference implementation's (ppqn * 4) / ticksPerBeat.
@@ -1405,6 +1433,43 @@ void seekToTick(std::int32_t tick) {
 // through exactly the same verified path as a note change: edit the model, re-encode, patch the
 // song's own overlay, re-serialise. A chooser that offered arbitrary numbers could propose a meter
 // the format cannot express; these are the ones the format demonstrably can.
+// Commit the inline tempo entry.
+//
+// The edit is the same two operand bytes as the meter, so it goes through the same verified export
+// path, and the Player is rebuilt so the change is audible immediately rather than at the next load.
+void commitTempoEntry() {
+  if (!g_app.editingTempo) return;
+  const std::string text = g_app.tempoEntry;
+  g_app.editingTempo = false;
+  g_app.tempoEntry.clear();
+  if (text.empty()) {
+    showStatus("tempo unchanged");
+    return;
+  }
+  double bpm = 0.0;
+  try {
+    bpm = std::stod(text);
+  } catch (...) {
+    showStatus("tempo not changed: \"" + text + "\" is not a number");
+    return;
+  }
+  auto change = akseq::edit::setTempo(g_app.seq, bpm);
+  if (!change.ok()) {
+    showStatus(std::string("cannot set the tempo: ") + change.error.detail);
+    return;
+  }
+  applyModelChange("tempo");
+  char buffer[224];
+  // Report the tempo ACHIEVED, not the one asked for. A period is a whole number, so the request is
+  // quantised and on a slow song one step is a visible fraction of a BPM.
+  std::snprintf(buffer, sizeof(buffer),
+                "tempo %.2f -> %.2f BPM (period %u; asked for %.2f, quantised to what the format can "
+                "express)",
+                change.value.bpmBefore, change.value.bpmAfter, change.value.periodAfter,
+                change.value.bpmRequested);
+  showStatus(buffer);
+}
+
 void cycleMeter() {
   if (!g_app.loaded) return;
   int perBeat = 0, numerator = 0, denominator = 0;
@@ -1605,6 +1670,16 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         stopTransport(hwnd);
         return 0;
       }
+      if (hit(g_app.bpmRect)) {
+        g_app.editingTempo = true;
+        char current[32];
+        std::snprintf(current, sizeof(current), "%.2f",
+                      g_app.player ? g_app.player->bpmAtTick(0) : 120.0);
+        g_app.tempoEntry = current;
+        showStatus("type a tempo in BPM, then Enter (Escape cancels)");
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (hit(g_app.meterRect)) {
         cycleMeter();
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1750,7 +1825,45 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
     }
 
+    case WM_CHAR:
+      // Inline tempo entry. WM_CHAR rather than WM_KEYDOWN because this is text, and going through
+      // TranslateMessage means the field accepts whatever the keyboard layout produces rather than
+      // assuming a US one.
+      if (g_app.editingTempo) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch == L'\r' || ch == L'\n') {
+          commitTempoEntry();
+        } else if (ch == 0x1B) {  // Escape
+          g_app.editingTempo = false;
+          g_app.tempoEntry.clear();
+          showStatus("tempo unchanged");
+        } else if (ch == L'\b') {
+          if (!g_app.tempoEntry.empty()) g_app.tempoEntry.pop_back();
+        } else if ((ch >= L'0' && ch <= L'9') || ch == L'.') {
+          if (g_app.tempoEntry.size() < 8) g_app.tempoEntry.push_back(static_cast<char>(ch));
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      return 0;
+
     case WM_KEYDOWN: {
+      // While the tempo field is being typed into it owns the keyboard: otherwise [ and ] would
+      // transpose the song behind the entry, and a stray Space would start playback in the middle of
+      // typing a number.
+      if (g_app.editingTempo) {
+        if (wParam == VK_RETURN) {
+          commitTempoEntry();
+        } else if (wParam == VK_ESCAPE) {
+          g_app.editingTempo = false;
+          g_app.tempoEntry.clear();
+          showStatus("tempo unchanged");
+        } else if (wParam == VK_BACK) {
+          if (!g_app.tempoEntry.empty()) g_app.tempoEntry.pop_back();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       switch (wParam) {
         case VK_INSERT:  // insert a note before the selection, taking its time from the note before
           editNoteAtSelection(true);
