@@ -192,3 +192,42 @@ realistic completion around **round 45–50**, and the largest single risk to th
 item above — it is that **every listening report so far has found a real defect**, four of them
 major, none of which any gate would have caught. The bugs that mattered were heard, not asserted.
 
+
+---
+
+## 8.9 Tempo is a map, not a rate
+
+Recorded here because it was listed as known debt for many rounds: the Player fixed the rate from the
+FIRST tempo event and then scheduled every cue at an absolute frame computed from it. A song that
+changes tempo therefore played correctly up to the change and then drifted further out of time the
+longer it went.
+
+**Measured: 16 of the 90 FF7 songs change tempo mid-song**, and the shapes are musical rather than
+noise, which is why this was worth doing rather than tolerating:
+
+| Song | Shape | Duration before → after |
+|---|---|---|
+| 203 Good Night, Until Tomorrow! | a ritardando, 61.1 → 51.9 BPM over ten steps | 7.98 → 8.49 s |
+| 204 On That Day, 5 Years Ago | accelerando–decelerando swell, 69.3 → 85.6 → 65.2 | 94.42 → 95.99 s |
+| 201 Main Theme of Final Fantasy VII | a four-step flourish, 86.6 → 74.4 → 86.6 | 343.72 → 366.26 s |
+| 207 Electric de Chocobo | 178.3 → 163.0 | 87.52 → 95.60 s |
+| 102a Opening ~ Bombing Mission | 99.8 → 135.5 | 276.49 → 222.07 s |
+| 417 World Crisis | speeds up | 575.38 → 482.36 s |
+| 418 Staff Roll | slows right down | 259.08 → 419.44 s |
+
+`Player` now holds a tempo map of every `(tick, secondsPerTick)` point, and `frameAtTick`,
+`tickAtFrame`, `secondsAtTick` and `bpmAtTick` all go through it. Every cue, the loop range, a seek and
+the transport readouts use those. The app no longer has a "ticks per frame" constant at all — with a
+tempo change in the song, that is not a property of the song, and leaving it in place would have been a
+trap for the next person.
+
+**The check that could have failed.** The 74 songs with a single tempo event have byte-identical
+durations to before, and all 16 of the changing songs moved, each in a musically explicable direction.
+A regression that quietly flattened the map would have changed all 90.
+
+**How the bug was nearly shipped.** The first version of the map tested its plausibility range against
+`60 / (bpm * ppqn)` — seconds per tick — while the expression under test *is* the BPM. Every tempo
+event was therefore rejected as implausible and all 90 songs fell back to the 120 BPM default while
+still reporting a period. It compiled, ran, and looked correct. `tools/psfinfo --tempo` now prints the
+whole map and `tests/tempo_map.cpp` asserts the four conversions over a synthetic two-tempo sequence,
+fixture-free.

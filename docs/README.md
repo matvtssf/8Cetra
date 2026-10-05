@@ -17,9 +17,11 @@ whole song, change a duration, undo/redo), and **exports a PSF**. Playback is ve
 clock at 0.998 of real time, and export is verified by reloading the written file and diffing: only the
 intended bytes change.
 
-**Playback fidelity** (docs/08) is complete for tempo, sample looping, ADSR, volume×expression,
-expression and pan fades, **drum kits** and **song looping**. Outstanding: **vibrato** (its rate has no
-documented unit) and **reverb** (no reverb engine). Both are blocked on the emulator oracle, which is
+**Playback fidelity** (docs/08) is complete for tempo — including **every mid-song tempo change**: 16 of
+the 90 songs change tempo, and they were playing at the wrong speed after the first change until the
+tempo map landed. Also complete: sample looping, ADSR, volume×expression, expression and pan fades,
+**drum kits** and **song looping**. Outstanding: **vibrato** (its rate has no documented unit) and
+**reverb** (no reverb engine). Both are blocked on the emulator oracle, which is
 built and runs the driver cleanly but **cannot yet play a song** — a MiniPSF's own overlay is pure
 data, and nothing calls the driver's "start sequence" entry. See docs/08 §8.2.1.
 
@@ -34,8 +36,8 @@ the byte: 4/4 → 3/4 changes exactly one byte, 4/4 → 6/8 exactly two, both on
 never a silent English fallback. F2 switches language in the app. 371 assertions; it caught a real
 placeholder bug the first time it ran.
 
-**Still missing:** tempo editing (which needs multi-tempo playback), vibrato and reverb, and the
-remaining status strings still being moved into the catalog.
+**Still missing:** tempo *editing* (playback honours every tempo change now, so the edit is no longer
+blocked), vibrato and reverb, and the remaining status strings still being moved into the catalog.
 
 **Editing is now length-changing.** Note insertion and deletion subdivide and merge rather than
 splice, so they preserve the timeline exactly and every other event keeps its tick — verified by
