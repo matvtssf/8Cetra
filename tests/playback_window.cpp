@@ -80,6 +80,28 @@ Sequence busySequence(std::int32_t notes, std::int32_t spacing) {
   return seq;
 }
 
+// A sequence whose loop body is NOT periodic inside itself: distinct pitches, so the repeat period is
+// the whole loop and nothing shorter. A test that repeats the same note every beat would pass even if
+// the wrap were several samples late, because the audio would look periodic anyway.
+Sequence varyingSequence(std::int32_t notes, std::int32_t spacing) {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 8192;
+  seq.size = 8192 - 0x10;
+  Track track;
+  track.offset = 0x20;
+  std::uint32_t offset = 0x20;
+  for (std::int32_t i = 0; i < notes; ++i) {
+    Event e = noteEvent(i * spacing, spacing, offset);
+    e.key = 48 + (i % 13);  // a different pitch each beat, so no shorter period exists
+    track.events.push_back(e);
+    offset += 1;
+  }
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
 double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::size_t toFrame) {
   double sum = 0.0;
   std::size_t n = 0;
@@ -327,6 +349,77 @@ int main() {
     }
     check(differences == 0,
           "one big render and many 1024-frame renders produce identical samples");
+  }
+
+  std::printf("[8] the loop wraps exactly, so the repeat period is the loop length\n");
+  {
+    // The wrap is checked BEFORE a chunk is rendered, so a chunk that straddled the loop end would
+    // play part of the section's tail before jumping back - a glitch at every repeat, and a period
+    // longer than the loop. A chunk-independence check would NOT see that, because it is consistently
+    // wrong.
+    //
+    // It is exact, and the reason is worth knowing: each chunk is clamped to the next cue, and the
+    // loop end is always at a cue, so a chunk never crosses it. That is an EMERGENT property rather
+    // than a designed one - a future change to the cue clamping would break the loop silently - which
+    // is precisely why this check exists rather than a comment somewhere.
+    Sequence seq = varyingSequence(200, 24);
+    Track& track = seq.tracks[0];
+    track.loops = true;
+    track.loopPoint = track.events.front().offset;
+    for (const auto& e : track.events) {
+      if (e.tick >= 480) {  // a loop body of ten beats
+        track.loopEnd = e.offset;
+        break;
+      }
+    }
+    if (track.loopEnd == 0) track.loopEnd = track.events.back().offset;
+
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.loop = true;
+    // No window and no fade: this is about the loop's own timing, not the file's ending.
+    options.playbackSeconds = 0.0;
+    options.fadeSeconds = 0.0;
+    akseq::play::Player player(seq, options);
+    if (!player.hasLoop()) {
+      std::printf("      NOTE: the synthetic loop did not register, so this check is skipped\n");
+    } else {
+      const std::size_t rate = 44100;
+      const std::int32_t loopFrames = static_cast<std::int32_t>(
+          player.frameAtTick(player.loopEndTick()) - player.frameAtTick(player.loopStartTick()));
+      const std::size_t total = rate * 20;  // several wraps, so the steady state is really steady
+      std::vector<std::int16_t> pcm(total * 2, 0);
+      std::size_t done = 0;
+      // A chunk size that divides neither the loop nor the sample rate.
+      while (done < total) {
+        const std::size_t n = std::min<std::size_t>(1021, total - done);
+        player.render(pcm.data() + done * 2, n);
+        done += n;
+      }
+      std::printf("      loop is %d frames (%.3f s), %llu wraps, %zu frames rendered\n", loopFrames,
+                  static_cast<double>(loopFrames) / static_cast<double>(rate),
+                  static_cast<unsigned long long>(player.loopCount()), total);
+
+      // Compare the steady state: from two loop lengths in, the audio must repeat exactly every
+      // loop length.
+      std::size_t mismatches = 0;
+      std::size_t compared = 0;
+      for (std::size_t i = static_cast<std::size_t>(loopFrames) * 2;
+           i + static_cast<std::size_t>(loopFrames) < total; ++i) {
+        for (std::size_t ch = 0; ch < 2; ++ch) {
+          ++compared;
+          if (pcm[i * 2 + ch] != pcm[(i + static_cast<std::size_t>(loopFrames)) * 2 + ch]) {
+            ++mismatches;
+          }
+        }
+      }
+      if (mismatches != 0) {
+        std::printf("      %zu of %zu samples do not repeat after one loop length (%.4f%%)\n",
+                    mismatches, compared,
+                    100.0 * static_cast<double>(mismatches) / static_cast<double>(compared));
+      }
+      check(mismatches == 0, "the audio repeats exactly every loop length");
+    }
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

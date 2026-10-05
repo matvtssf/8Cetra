@@ -102,3 +102,5 @@ status.hints = [ ] 音符　shift+[ ] 曲全体
 status.wav.nothing = 書き出す曲が読み込まれていません
 status.wav.failed = {file} を書き出せませんでした
 status.wav.wrote = {file} を書き出しました（{size} MB、{length}）
+status.load.failed = 読み込みに失敗しました: {detail}
+status.empty = {folder} に {count} 曲 - 一覧から選んでください

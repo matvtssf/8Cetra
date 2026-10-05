@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 80> kCatalog = {{
+inline constexpr std::array<Entry, 82> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -30,6 +30,7 @@ inline constexpr std::array<Entry, 80> kCatalog = {{
     {"status.channel.toggled.one", "channel {channel} toggled - {count} channel shown", "チャンネル {channel} を切り替え - {count} チャンネル表示"},
     {"status.delete.refused", "cannot delete: {detail}", "削除できません: {detail}"},
     {"status.edited", "*edited", "*編集中"},
+    {"status.empty", "{count} song(s) in {folder} - open one from the list", "{folder} に {count} 曲 - 一覧から選んでください"},
     {"status.export.failed", "export failed: {detail}", "書き出しに失敗しました: {detail}"},
     {"status.export.nothing", "nothing to export: no edits yet", "書き出す編集がありません"},
     {"status.export.wrote", "wrote {file} ({bytes} bytes)", "{file} を書き出しました（{bytes} バイト）"},
@@ -38,6 +39,7 @@ inline constexpr std::array<Entry, 80> kCatalog = {{
     {"status.insert.nothing", "cannot insert: nothing after the selected note to split", "挿入できません: 選択した音符の後に分割できるものがありません"},
     {"status.insert.refused", "cannot insert: {detail}", "挿入できません: {detail}"},
     {"status.length.unchanged", "length unchanged: already {ticks} ticks", "長さは変更していません: すでに {ticks} ティックです"},
+    {"status.load.failed", "load failed: {detail}", "読み込みに失敗しました: {detail}"},
     {"status.locale", "locale: {name}", "表示言語: {name}"},
     {"status.looping.none", "this song has no counted loop", "この曲にはループがありません"},
     {"status.looping.off", "looping off", "ループを無効にしました"},

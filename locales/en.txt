@@ -135,3 +135,7 @@ status.hints = [ ] note   shift+[ ] song
 status.wav.nothing = nothing to render: no song is loaded
 status.wav.failed = could not write {file}
 status.wav.wrote = wrote {file} ({size} MB, {length})
+status.load.failed = load failed: {detail}
+#. Shown in the pane area when a file will not load. It must be impossible to mistake for the app
+#. simply doing nothing, which is what a blank window looks like.
+status.empty = {count} song(s) in {folder} - open one from the list

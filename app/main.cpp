@@ -1399,16 +1399,12 @@ void drawApp(HWND hwnd, HDC target) {
               DT_LEFT | DT_SINGLELINE | DT_VCENTER);
   }
 
-  if (!g_app.loaded) {
-    SetTextColor(target, RGB(139, 147, 163));
-    RECT detailRect{kSidebarWidth + 14, kHeaderHeight + 6, width - 12, kHeaderHeight + 26};
-    const std::string message = !g_app.loadError.empty()
-                                    ? ("load failed: " + g_app.loadError)
-                                    : (std::to_string(g_app.songs.size()) + " song(s) in " +
-                                       g_app.folder.string());
-    DrawTextW(target, toWide(message).c_str(), -1, &detailRect,
-              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-  }
+  // NOTE: the "nothing is loaded" message is drawn at the END of this function, not here.
+  //
+  // It used to be here, immediately below the header - and the arrangement pane's background was
+  // filled afterwards, straight over it. A file that failed to load therefore produced a completely
+  // blank application with no explanation of why, which reads as the app being broken rather than the
+  // file. Drawing last is the whole fix.
 
   // --- sidebar heading ------------------------------------------------------
   SetTextColor(target, RGB(120, 128, 145));
@@ -1435,7 +1431,33 @@ void drawApp(HWND hwnd, HDC target) {
   SelectObject(target, oldFont);
   DeleteObject(smallFont);
 
-  if (!g_app.loaded) return;
+  // Nothing is loaded: say why, and return. Drawn HERE and not at the end of the function, because
+  // this return is above the pane and transport drawing and everything after it is unreachable.
+  //
+  // It has been in both wrong places: first just below the header, where the arrangement pane's
+  // background painted over it, and then at the end of the function, which this return makes
+  // unreachable. Both produced a blank application for a file that will not load, which reads as the
+  // app being broken rather than the file - and "it did nothing" has to look different from "it
+  // failed and said so".
+  if (!g_app.loaded) {
+    RECT area{kSidebarWidth, kHeaderHeight, width, height - kTransportHeight};
+    HBRUSH shade = CreateSolidBrush(RGB(24, 27, 34));
+    FillRect(target, &area, shade);
+    DeleteObject(shade);
+
+    const std::string message =
+        !g_app.loadError.empty()
+            ? akseq::loc::tr("status.load.failed", {{"detail", g_app.loadError}})
+            : akseq::loc::tr("status.empty", {{"count", std::to_string(g_app.songs.size())},
+                                              {"folder", g_app.folder.string()}});
+    HGDIOBJ messageFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+    SetTextColor(target, g_app.loadError.empty() ? RGB(139, 147, 163) : RGB(232, 168, 168));
+    RECT messageRect{kSidebarWidth + 24, kHeaderHeight + 20, width - 24, kHeaderHeight + 42};
+    DrawTextW(target, toWide(message).c_str(), -1, &messageRect,
+              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(target, messageFont);
+    return;
+  }
 
   // --- two-pane arrangement view (docs/09) ----------------------------------
   const Panes panes = paneRects(hwnd);
@@ -1795,7 +1817,8 @@ void drawApp(HWND hwnd, HDC target) {
   // and it is why the Japanese build still had "[ ] note   shift+[ ] song" in the bottom bar.
   char transportText[512];
   char tickText[32];
-  char lastTickText[32];  std::snprintf(tickText, sizeof(tickText), "%llu",
+  char lastTickText[32];
+  std::snprintf(tickText, sizeof(tickText), "%llu",
                 static_cast<unsigned long long>(g_app.playTick));
   std::snprintf(lastTickText, sizeof(lastTickText), "%llu",
                 static_cast<unsigned long long>(g_app.layout.lastTick));
@@ -1862,6 +1885,7 @@ void drawApp(HWND hwnd, HDC target) {
   RECT tr{kSidebarWidth + 14, height - kTransportHeight + 8, width - 12, height};
   DrawTextW(target, wideTransport.c_str(), -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
   SelectObject(target, oldFont);
+
 }
 
 void paintWindow(HWND hwnd) {
