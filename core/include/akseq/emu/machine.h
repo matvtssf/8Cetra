@@ -121,10 +121,15 @@ class Machine {
   void write16(std::uint32_t address, std::uint16_t value);
   void write32(std::uint32_t address, std::uint32_t value);
   [[nodiscard]] std::uint32_t readIo(std::uint32_t address);
-  void writeIo(std::uint32_t address, std::uint32_t value);
+  void writeIo(std::uint32_t address, std::uint32_t value, unsigned width);
   [[nodiscard]] bool isSpuAddress(std::uint32_t address) const noexcept {
-    return address >= 0x1F801C00u && address <= 0x1F801DFFu;
+    return address >= kSpuBase && address < kSpuEnd;
   }
+  [[nodiscard]] std::uint32_t spuRegisterIndex(std::uint32_t address) const noexcept {
+    return (address - kSpuBase) / 2u;
+  }
+  [[nodiscard]] std::uint16_t spuStatus() const noexcept;
+  void tickSpuTransfer();
 
   // --- cpu ---------------------------------------------------------------
   void step();
@@ -197,8 +202,25 @@ class Machine {
 
   // SPU transfer state. We do not yet synthesise audio; we only need enough of the transfer
   // handshake for the driver's completion callback to fire.
+  //
+  // The register file matters: the driver polls registers back rather than assuming its writes
+  // took effect. `command 2` in the transfer dispatcher spins until the transfer address
+  // register reads back the value it just wrote (0x80036AB8), so a write-only log deadlocks it.
+  static constexpr std::uint32_t kSpuBase = 0x1F801C00u;
+  static constexpr std::uint32_t kSpuEnd = 0x1F801E00u;
+  static constexpr std::uint32_t kSpuSize = kSpuEnd - kSpuBase;
+  static constexpr std::uint32_t kSpuCntAddress = 0x1F801DAAu;   // SPUCNT
+  static constexpr std::uint32_t kSpuStatAddress = 0x1F801DAEu;  // SPUSTAT
+  static constexpr std::uint32_t kSpuTransferAddress = 0x1F801DA6u;
+  static constexpr std::uint32_t kSpuTransferData = 0x1F801DA8u;
+  static constexpr std::uint32_t kSpuTransferControl = 0x1F801DACu;
+  static constexpr std::uint16_t kSpuCntTransferBusy = 0x0030u;  // SPUCNT bits 4 and 5
+
+  std::array<std::uint16_t, kSpuSize / 2> spuRegs_{};
   std::uint32_t spuTransferAddress_ = 0;
   unsigned spuTransferWords_ = 0;
+  bool spuTransferActive_ = false;
+  std::size_t spuTransferCompletesAt_ = 0;  // cycle count at which the transfer finishes
 
   bool fatal_ = false;
   std::string fatalReason_;

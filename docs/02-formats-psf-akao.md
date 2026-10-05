@@ -853,3 +853,57 @@ completion and the callback that clears the busy flag never runs.
 
 Next step is therefore concrete: model the SPU transfer handshake — what SPUSTAT reports while a
 transfer is pending and when it completes — rather than treating the SPU as a write-only log.
+
+#### Progress: the SPU register file, and the driver's own diagnostics
+
+The SPU is now a real register file rather than a write-only log, and the driver's behaviour
+changed immediately. The reason a log was not enough is visible in its code:
+
+```
+0x80036AB8  lhu   $v0, 0x1A6($a1)   ; read the transfer start address back
+0x80036AC8  beq   $v0, $a0, +9      ; wait until it matches what was written
+0x80036AD4  sltiu $v0, $v1, 3841    ; with a 3841-iteration timeout
+```
+
+The driver **polls registers back** instead of assuming its writes took effect. A write-only log
+returned 0 forever, so the poll ran to its timeout on every transfer.
+
+Two register facts fell out of the same disassembly:
+
+| Register | Finding |
+|---|---|
+| `0x1F801DAA` | **SPUCNT**, not `0x1F801D80` as assumed. Its **bits 4 and 5 (`0x30`) are the transfer busy flags** — set to start a transfer, cleared when it completes |
+| `0x1F801DAE` | SPUSTAT: bits 0–5 transfer address, bit 6 IRQ flag, **bit 10 data-transfer busy**, bits 11–15 mirror SPUCNT |
+
+**The driver also prints exactly what it is waiting for.** Its timeout helper emits
+`SPU:T/O [%s]`, and the format arguments in the image enumerate its wait conditions:
+
+```
+wait (reset)          wait (wrdy H -> L)
+wait (dmaf clear/W)   wait (IRQ/ON)        wait (IRQ/OFF)
+```
+
+Observed during the stall: **`SPU:T/O [wait (dmaf clear/W)]`**.
+
+#### The remaining blocker: DMA channel 4
+
+With the register file in place, the driver now reaches a stage it never reached before — it
+starts a real DMA transfer:
+
+| Address | Register |
+|---|---|
+| `0x1F8010C0` | DMA channel 4 MADR (source address) |
+| `0x1F8010C4` | DMA channel 4 BCR (block control) |
+| `0x1F8010C8` | DMA channel 4 CHCR (channel control — transfer start) |
+| `0x1F801014` | SPU delay / transfer trigger |
+
+It then waits for that transfer to complete and **times out**, because we do not perform channel-4
+DMA at all. So the sequence is fully mapped: SPU register init → transfer address and data setup →
+**DMA channel 4 transfer**, which is where it stops.
+
+This closes the loop with §2.6: the PSF specification explicitly lists **"DMA channel 4 (SPU)"** as
+part of the emulation surface, and it turns out to be exactly the missing piece. The scope note
+written in Phase 0 was right — the omission was ours, not the spec's.
+
+Also consistent: the driver enables `I_MASK = 0x00000009`, i.e. **VBLANK (bit 0) and DMA (bit 3)**.
+The DMA interrupt being enabled now makes sense — it is waiting on a DMA completion.

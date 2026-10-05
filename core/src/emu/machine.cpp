@@ -66,8 +66,11 @@ void Machine::reset() {
   syscallCount_ = 0;
   callbackDeliveriesSkipped_ = 0;
   interruptDeliveries_ = 0;
+  spuRegs_.fill(0);
   spuTransferAddress_ = 0;
   spuTransferWords_ = 0;
+  spuTransferActive_ = false;
+  spuTransferCompletesAt_ = 0;
   // We HLE the BIOS, so we must also stand in for its boot state. The real kernel leaves
   // interrupts enabled; without this nothing would ever be delivered.
   cop0_[12] = 0x00000001u;  // SR: IEc set
@@ -138,7 +141,7 @@ void Machine::write8(std::uint32_t address, std::uint8_t value) {
   }
   if (p >= 0x1F801000u && p < 0x1F803000u) {
     const std::uint32_t old = readIo(p);
-    writeIo(p, (old & ~0xFFu) | value);
+    writeIo(p, (old & ~0xFFu) | value, 1);
     return;
   }
   ++unmappedWrites_;
@@ -154,7 +157,7 @@ void Machine::write16(std::uint32_t address, std::uint16_t value) {
   }
   if (p >= 0x1F801000u && p < 0x1F803000u) {
     const std::uint32_t old = readIo(p);
-    writeIo(p, (old & ~0xFFFFu) | value);
+    writeIo(p, (old & ~0xFFFFu) | value, 2);
     return;
   }
   ++unmappedWrites_;
@@ -171,7 +174,7 @@ void Machine::write32(std::uint32_t address, std::uint32_t value) {
     return;
   }
   if (p >= 0x1F801000u && p < 0x1F803000u) {
-    writeIo(p, value);
+    writeIo(p, value, 4);
     return;
   }
   ++unmappedWrites_;
@@ -180,9 +183,8 @@ void Machine::write32(std::uint32_t address, std::uint32_t value) {
 std::uint32_t Machine::readIo(std::uint32_t address) {
   if (isSpuAddress(address)) {
     spuAccesses_.push_back(RegisterAccess{address, 0, false, instructionsRun_});
-    // SPUSTAT: report the transfer engine as idle, so a driver polling for readiness proceeds.
-    if (address == 0x1F801DAEu) return 0;
-    return 0;
+    if (address == kSpuStatAddress) return spuStatus();
+    return spuRegs_[spuRegisterIndex(address)];
   }
   if (address == kIoIStat) return iStat_;
   if (address == kIoIMask) return iMask_;
@@ -194,24 +196,57 @@ std::uint32_t Machine::readIo(std::uint32_t address) {
   return 0;
 }
 
-void Machine::writeIo(std::uint32_t address, std::uint32_t value) {
+// SPUSTAT (1F801DAE). Per PSXSPX: bits 0-5 hold the low bits of the transfer address, bit 6 is
+// the IRQ flag, bit 10 is the data-transfer busy flag, and bits 11-15 mirror SPUCNT.
+std::uint16_t Machine::spuStatus() const noexcept {
+  std::uint16_t status = 0;
+  status |= static_cast<std::uint16_t>((spuTransferAddress_ >> 3) & 0x3Fu);
+  if ((iStat_ & (1u << 9)) != 0) status |= 0x0040u;  // SPU IRQ pending
+  if (spuTransferActive_) status |= 0x0400u;         // bit 10: transfer busy
+  status |= static_cast<std::uint16_t>(spuRegs_[spuRegisterIndex(kSpuCntAddress)] & 0xF800u);
+  return status;
+}
+
+// A transfer started by setting SPUCNT bits 4/5 finishes after a short delay, then clears the
+// busy bits and raises the SPU interrupt. Modelling completion rather than returning instantly
+// keeps the ordering a real driver sees.
+void Machine::tickSpuTransfer() {
+  if (!spuTransferActive_) return;
+  if (cycles_ < spuTransferCompletesAt_) return;
+
+  spuTransferActive_ = false;
+  spuRegs_[spuRegisterIndex(kSpuCntAddress)] &= static_cast<std::uint16_t>(~kSpuCntTransferBusy);
+  raiseInterrupt(9);
+}
+
+void Machine::writeIo(std::uint32_t address, std::uint32_t value, unsigned width) {
   ++ioWrites_;
   if (isSpuAddress(address)) {
+    // Store the halfword(s) — see the note in machine.h: the driver reads these registers back.
+    const std::uint32_t index = spuRegisterIndex(address);
+    spuRegs_[index] = static_cast<std::uint16_t>(value & 0xFFFFu);
+    if (width >= 4 && index + 1 < spuRegs_.size()) {
+      spuRegs_[index + 1] = static_cast<std::uint16_t>((value >> 16) & 0xFFFFu);
+    }
+
     spuAccesses_.push_back(RegisterAccess{address, value, true, instructionsRun_});
     ++spuWriteCount_;
-    switch (address) {
-      case 0x1F801DA6u:  // transfer start address
-        spuTransferAddress_ = value & 0xFFFFu;
-        spuTransferWords_ = 0;
-        break;
-      case 0x1F801DA8u:  // transfer data word
-        ++spuTransferWords_;
-        break;
-      case 0x1F801DACu:  // transfer control: treat as the completion of the transfer
-        raiseInterrupt(9);  // IRQ9, the SPU interrupt
-        break;
-      default:
-        break;
+
+    if (address == kSpuTransferAddress) {
+      spuTransferAddress_ = value & 0xFFFFu;
+      spuTransferWords_ = 0;
+    } else if (address == kSpuTransferData) {
+      ++spuTransferWords_;
+      // Writing data advances the transfer address, as the SPU does.
+      spuTransferAddress_ = static_cast<std::uint32_t>(
+          (spuTransferAddress_ + 2u) & 0xFFFFu);
+      spuRegs_[spuRegisterIndex(kSpuTransferAddress)] =
+          static_cast<std::uint16_t>(spuTransferAddress_);
+    } else if (address == kSpuCntAddress) {
+      if ((spuRegs_[index] & kSpuCntTransferBusy) != 0 && !spuTransferActive_) {
+        spuTransferActive_ = true;
+        spuTransferCompletesAt_ = cycles_ + 512;  // a short, deterministic delay
+      }
     }
     return;
   }
@@ -833,6 +868,7 @@ RunStats Machine::run(std::size_t maxInstructions) {
   for (std::size_t i = 0; i < maxInstructions; ++i) {
     if (fatal_) break;
     step();
+    tickSpuTransfer();
     // A pending IRQ is delivered as soon as interrupts permit and an event is listening. That
     // mirrors the hardware taking the exception at the first opportunity, and it means an event
     // enabled after the IRQ was raised still fires.

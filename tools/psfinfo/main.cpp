@@ -945,8 +945,19 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
 
   // SPU traffic: the raw material for the register-tap oracle (O-1).
   std::map<std::uint32_t, unsigned> spuWriteHistogram;
+  std::map<std::uint32_t, unsigned> spuReadHistogram;
   for (const auto& access : machine.spuAccesses()) {
     if (access.isWrite) ++spuWriteHistogram[access.address];
+    else ++spuReadHistogram[access.address];
+  }
+  std::printf("\nSPU reads   : %zu distinct register(s) polled\n", spuReadHistogram.size());
+  unsigned readShown = 0;
+  for (const auto& [address, count] : spuReadHistogram) {
+    if (readShown++ >= 16) {
+      std::printf("  ... %zu more\n", spuReadHistogram.size() - 16);
+      break;
+    }
+    std::printf("  0x%08X  %u\n", address, count);
   }
   std::printf("\nSPU writes  : %zu total, %zu distinct register(s)\n",
               static_cast<std::size_t>(stats.spuWrites), spuWriteHistogram.size());
