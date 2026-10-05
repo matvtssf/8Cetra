@@ -1,0 +1,101 @@
+# FF7 PSF fixture set - reference manifest
+#
+# This file contains NO copyrighted content: only file names, byte sizes and
+# SHA-256 digests of a fixture set the user supplies themselves. It exists so a
+# passing gate means something, and so a mismatched fixture set is detected
+# rather than silently accepted.  See docs/04-verification-and-testing.md.
+#
+# Regenerate with:  tools/make-fixture-manifest.ps1
+#
+# sha256                                                             size  name
+47ce399809384d31d1c8fbe80ae7ad6e2871468c424644dda34f9cdd70d3b87e      1413  101 The Prelude.minipsf
+1c75422518c12c6ea060a8bd3413cd85e5ad9b99eef015be8d2a437b8d61ad15      2952  102a Opening ~ Bombing Mission.minipsf
+a8206ef235eefdd299daa00cf308aefa1676be94ce7395ce96972e118912cb80      2188  102b Bombing Mission.minipsf
+8aedc47c0a00f0695b554a2f6da513705c9a8d453164d961c96bcfb68f441869      1353  103 Mako Reactor.minipsf
+b6bc3b0a5a6af57398511ddd9955353fef95daa5d4cbf249a57277405c793696      1293  104 Anxious Heart.minipsf
+51d44e8f985e639ee52393902da68e379de82835efd0308486546752604814f5      1363  105 Tifa's Theme.minipsf
+e14717c64b982ad62f7893063d34deb6acce10218218edc2cb8df7bbc0b16a88      1271  106 Barret's Theme.minipsf
+beeb141a1b3ca8142c57ccae1370600c2201c8cd35aa0c42d2454556707a0544      1427  107 Hurry!.minipsf
+99c99f8e4c10b321939409151eed1c19aa0ba5159b792547933af4825e5f99b0      1240  108 Lurking in the Darkness.minipsf
+9037a86c055a20dad3c36ebf35bae11dae7a09c828706b4104a92392f9addbbb      1098  109 Shinra Corporation.minipsf
+97f9d4fc73d1b2e0067a8ed7ebe054c013091536f39279ecdecaa1c7503d7cf3      2085  110 Fighting.minipsf
+83b7c48b98cfe08ed513b4bf43ee2f342bf1be35b4855c4e32abb76744f00dce      1095  111 Fanfare.minipsf
+0e635afaf97b4a14b6d94b4906191a8daf163768c66bfbec64efea9438f1ce6f      1141  112 Flowers Blooming in the Church.minipsf
+19e00e5b473bd22272ddd27154fe9222d1ab38267098952cf5d2a41e6a3c2cf8       930  113 Turks' Theme.minipsf
+9feb466f9c62cb0f19c270e84310aa921c8413b942201509b58d5a1594991470      1304  114 Underneath the Rotting Pizza.minipsf
+69409ecd5bd357385dd704dcf9934d244d903ef7e667a38949c069dfc81390a1      1189  115 Oppressed People.minipsf
+779ad67d363d4f8b8f8fa00634e636124c53e0082cf1da7d1456a05a244183ec      1375  116 Honeybee Manor.minipsf
+2f475d23b7652874c3eb07e149b5d663a8588f7b29176ff2b55734198362ccfe       595  117 Who Are You.minipsf
+6668980abfac0c7f14b3280d4557dae22a0d2b481a3c666952b49009b1b21d7c      1222  118 Don of the Slums.minipsf
+49b35f9e8e6f14c915020689838d6cc2698486c1917d7a4c347053cff00f1651       885  119 Infiltrating Shinra Tower.minipsf
+7578fc2028f089ae9cfe18f6a0c04e057b53d36b7c53d71fa737bf35d189013b      2448  120 Still More Fighting.minipsf
+ed36248c42166998cb1eb65015105dd924adb1b9f67bab29f5ec990019cf6638      1014  121 Red XIII's Theme.minipsf
+d4dbbed06e6e9d615caab88464452b9b77b6e8b12edfc339244d0ee9c4382668      1633  122 Crazy Motorcycle Chase.minipsf
+833bfeaa774d7c1176c71466a0e9031e2ea9944010b88bed9ef2bda6380b54bd      1299  123 Holding My Thoughts in My Heart.minipsf
+73891c4bbc39e2f7f436c95a8bd8afd0ca40c0e8ee2529f7cfdfceec4267b8b7      3407  201 Main Theme of Final Fantasy VII.minipsf
+f4808a98650baa13d81bc8c15debadd2ee9e4209dc93680d61f474e9bd968de7      1288  202 Ahead on Our Way.minipsf
+5dd41baa680629472a7e03494a3600b781a0ce70f197614811ae8f6902ac464c       718  203 Good Night, Until Tomorrow!.minipsf
+9eed66622a6243eb7a4663778d5cc93b41396f69ac0b8f170407fb8a7a1e9da4      1226  204 On That Day, 5 Years Ago.minipsf
+440276c8cc8ffeda269bda418656bde467fa9a472de154d23418d22d279a7a6e      1160  205 Farm Boy.minipsf
+87c70d15e95627c30f7ee4beda9cfc65c5d625bfd00bfd02a860034b98a50aa4      1004  206 Waltz de Chocobo.minipsf
+246b13b85ecd697ba932ca5a6824eaa0b6fc52c2d4ec3d77cd1974e857374b29      1783  207 Electric de Chocobo.minipsf
+eaf7ad77d60c9117e51a835ddcd627e31375c33c7d66dc9b0431857b9e0050f3      1715  208 Cinco de Chocobo.minipsf
+daee3432a55e9818744a62d3713c1e48b75a3df9486832bd4eb04bf54b6cf710      1562  209 Chasing the Black-Caped Man.minipsf
+974f94a89468009d296eaa0b6e5fbd71542579a73fe6879641488c38ad6a9c73      1838  210 Fortress of the Condor.minipsf
+33b15f1456066ae5869382f94c6f7dcd9e42a3c1786f9f29aac441ecf65a59a3      1445  211 Rufus' Welcoming Ceremony.minipsf
+c5130c0c88ce68ce6f0eff6747ec60964f865884e30e78988799c85e334cd4ec      1494  212 It's Difficult to Stand on Both Feet, Isn't It.minipsf
+3a086f5cfac1841dd15897c2a5b38b1479a3b7bda729315f3f4338ac99122b0d      1177  213 Trail of Blood.minipsf
+a53cb64b2731dc2e90c94c2644077519dd1b13660df29c78eb9e5e6fdeeb4396      1932  214 J-E-N-O-V-A.minipsf
+cfd08e61c9517ac452d01eca0d5e44bfee60a211067f48aed5a1cee77ade71e0      1255  215 Continue.minipsf
+d44306bdfc08475ea466bc369c6c372734c932063a8f21e6558639d2ed313af5      1099  216 Costa del Sol.minipsf
+3fcde67545ff3a0fc8e550fbd95e387926474c6cdac849e2d015f3db6ddd261b       841  217 Mark of the Traitor.minipsf
+77d3a5dbd11be5103da06951a9a91af4b1b0884924a66b23c418ec4833152e91       896  218 Mining Town.minipsf
+793db9859264d461ac89956ac98565d01ea5aa2bd132ad89be342d557eb3aa4f      1082  219 Gold Saucer.minipsf
+9d83276ac9ef814cfeb18a20772043d1342db132447b02c365ffea1969e31be9      1508  220 Cait Sith's Theme.minipsf
+098570f71d6bb1fb2605890cb99f887d636e1aff4c4e966429a4bbef9fd0998f      1075  221 Sandy Badlands.minipsf
+5a46532e4fe1dc746837e721762767e374564f476b9fd355e25143b26e4b077c      1483  301 Cosmo Canyon.minipsf
+b97226157bb97bb9b419218531d61c0c36419b7d2bf27e01f1a86e20b88285a3      1158  302 Life Stream.minipsf
+16ee5f7a5a7411c12a8f11461e85991ce45c88ab8d8b048719a73ba4cf9c50d6      1263  303 Great Warrior.minipsf
+dddc7bf0373332a73f7026731389608f1c84cb45cf34b051a19e9fecb69fb9cc      1213  304 Descendant of Shinobi.minipsf
+aa22ca208f515aea09bccfd05b3ad002bf4834486586fde0ffa555b1026fb0e6       995  305a Those Chosen By the Planet.minipsf
+e9a2c7bb576f28dc97b0ade25e3e69a8a28db8d9330a2609daa320d939c5897a      1010  305b Those Chosen By the Planet (No Intro).minipsf
+7d89722f8e0756ab8efce39c372fc47a7c4ba184edee9f8a38c4e158d88ba86b       839  306 The Nightmare's Beginning.minipsf
+338e2461d7d8f61a0a620ebacc385dc21444b5484eee707536c603e8c4649ec7      1140  307 Cid's Theme.minipsf
+0140060f26451844a88ae45af3de8cfda886cd7bcac693165c1443b9f3ad1f62      1555  308 Steal the Tiny Bronco!.minipsf
+fde5921c603ba09baff1884065b36719052424d45ab8cfc4274ba6c61ee44571      1218  309 Wutai.minipsf
+7a8e8dd0b1665a537bbc5d3306892622801baa9a3ff406a7c1e244e17fcc3a74       781  310 Stolen Materia.minipsf
+493104f05b074de17ee01d53e0eb40bac2ed75e519491b9a6dcac774ae423732      1041  311 Racing Chocobos ~ Place Your Bets!.minipsf
+495eb753f77992aac4fc0fa64e9c9f6626f4867c212d3c472ffc77ad5f29ef2b      1700  312 Fiddle de Chocobo.minipsf
+cbebb33cb645a161bfad4e8374bc913269eb20a8665d411f2c5db4ac1ba73d14       653  313 A Great Success.minipsf
+5052509d576ed78881ad84cc5a1e4e39f90691af16bd911514fca39526a8b312       838  314 Tango of Tears.minipsf
+7383d944a9e4629c9a49d4d9aec95b35403fe1c9154fa7eab1d9edb963c52ede       936  315 Debut.minipsf
+1ff553e1eb395548d65fb5c68b65a1a0976b846a22468498f0f747612aa2fcfd      1132  316 Interrupted by Fireworks.minipsf
+05cdd09035a2f4d064ef1c67ad3b21b27ec88aa35df478332be776c80721251a      1201  317 Forested Temple.minipsf
+a1fb1abdc158e8e546297cca903a6b3ee600f6e98bf5628fd8ff95544d80fc2e      1071  318 You Can Hear the Cry of the Planet.minipsf
+a2ab5eb526f7dedf8b2912a2fbf896c0fd59b9718e57197adc2cbf8604491691      1603  319 Aeris' Theme.minipsf
+dc2e84bb78a6b3f7db38f71b837760993c3738f54940f2bee84debaa481a9831      1204  320 Buried in the Snow.minipsf
+2790cddfb370adae5871ae0e97ad59db09f35388ffdb507ca603e2afd955813f      1142  321 The Great Northern Cave.minipsf
+488dd47c2586412ea11c1e8a4c172d8ee9851ae4b30f62535f27dbea48f2dbca      1664  322 Reunion.minipsf
+805bc9a016959986dec0c510d6b80d02b3c2c764793a3975eafdc4824a7f547d       941  323 Who Am I.minipsf
+b994ba6b3a7dcce8f6d9be4ce8c67a5813af7933dbefe6d5e4d76826391c5db4      1796  401 Full-Scale Attack.minipsf
+161c8fd08ec54014966ab26ec61bf50258238afd51b8d8ad4fce721fb56be63d      1519  402 Weapon Raid.minipsf
+d1c065964efe31d9d9ae56145e41d01be1f025487b3a3e085346ed53eb5381bc      2151  403 The Highwind Takes to the Skies.minipsf
+d2b5c902054e22b623de60427998f4b78c3833b55e550c1201877b27a2fa8ffc      1119  404 A Secret Sleeping in the Deep Sea.minipsf
+8ee950a85a2e7779cc52ac6e2325eb89eb8b62330585855cc8b0be36264d4383      1167  405 Parochial Town.minipsf
+564d10915c5a104a59fd53cc883e5c052598ffd9c7605f5740a9a082e1461697       923  406 Off the Edge of Despair.minipsf
+c0fb4ac01db6452b8708238baca7ada67a796b30fcde0c70a07fbdb672d3faab       810  407 On the Other Side of the Mountain.minipsf
+00307e3fb3a730d7f91ea53e532d1f583c325f2681d06ab234dafd7022afa518      1998  408 Hurry, Faster!.minipsf
+761ade04a03d24a3ec24544b856bcbba248015d439106550c3aadedbd8474299      1062  409 Sending a Dream into the Universe.minipsf
+55b743a414f590f886adf294ab06c98986b8a40660033fc8e3b7ba446504e87f      1323  410 The Countdown Begins.minipsf
+b6a572c47929d301f9c056f127593c69a9ce21b5b587345e4df81cceff9cfb26      1069  411 If You Open Your Heart....minipsf
+bf653850156974c4f2cc9c3bc8f9f7e636546d6fa50b10edc028027e77be5619       839  412a The Mako Cannon Fires!.minipsf
+2ca6b62b5e825b21da812fe88254b0d7905c0ede046de89133b693cc762c6dc0       893  412b Attacking Weapon!.minipsf
+1aaeb562eaf404d6ad7575a0e399ff9ede79204ff14d43623217a7e5a93073b0       671  412c Shinra Explodes.minipsf
+fa165ce7cd4380d6114490f8bd0345b0f04ceb1342e3eb3b423944da97a247e3      1571  413 Judgement Day.minipsf
+7e48fd53358de821c7a1c25dc7bbf8989beed7720c6edf213de5a1ab5b71e3c1      1631  414 Jenova Absolute.minipsf
+e2b313ec729111c3b05b8f49a637155ac754e373bf314f14ffc81a0312c76e67      2151  415 The Birth of God.minipsf
+5adc144dee545e8913af97e2c680d9c132de4e5346616bbbdbc18f12a5835212      4010  416 One-Winged Angel.minipsf
+1021e0dabce44552527a4dac1f5492b91caed9987c4309ef3052de19c9495db9      4901  417 World Crisis.minipsf
+ad66d5ce55a1e1cf259d328010a33d64dbbbf8fc6c34f9551263a31159142cef      4104  418 Staff Roll.minipsf
+e023aa74008bc11731a9d8b653bab53f68f91790536cda625af7d3d06ca6b6a7       567  901 The Special Pose!.minipsf
+1d5e21314e7308f07509e9bf3e866353c97178c6c237b3ab763a916762caad30    717347  Final Fantasy 7.psflib

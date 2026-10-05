@@ -1,0 +1,29 @@
+# Build output
+/build/
+/out/
+/.vs/
+/.vscode/
+CMakeUserPresets.json
+*.obj
+*.o
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# User-supplied copyrighted fixtures — NEVER committed (dossier D9).
+# The FF7 PSF set, its .psflib sample bank, and any extracted audio are
+# third-party content. The repository ships a hash manifest instead.
+FF7PSF/
+/testdata/
+*.psf
+*.minipsf
+*.psflib
+*.wav
+*.flac
+*.ogg
+*.spc
+
+# Scratch / reconnaissance
+/scratch/

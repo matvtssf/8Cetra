@@ -1,0 +1,503 @@
+// Akao Sequencer — PSF1 container implementation. See psf_file.h for design notes.
+
+#include "akseq/psf/psf_file.h"
+
+#include <zlib.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <limits>
+
+namespace akseq::psf {
+namespace {
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+std::uint32_t readLe32(std::span<const std::uint8_t> b, std::size_t off) {
+  return static_cast<std::uint32_t>(b[off]) | (static_cast<std::uint32_t>(b[off + 1]) << 8) |
+         (static_cast<std::uint32_t>(b[off + 2]) << 16) |
+         (static_cast<std::uint32_t>(b[off + 3]) << 24);
+}
+
+void appendLe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFF));
+  out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFF));
+}
+
+char lowerAscii(char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool nameEquals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (lowerAscii(a[i]) != lowerAscii(b[i])) return false;
+  }
+  return true;
+}
+
+bool startsWith(std::span<const std::uint8_t> b, std::string_view sig) {
+  if (b.size() < sig.size()) return false;
+  for (std::size_t i = 0; i < sig.size(); ++i) {
+    if (b[i] != static_cast<std::uint8_t>(sig[i])) return false;
+  }
+  return true;
+}
+
+std::string hex32(std::uint32_t v) {
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0x%08X", v);
+  return buf;
+}
+
+std::string hexSize(std::size_t v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%zu (0x%zX)", v, v);
+  return buf;
+}
+
+template <class T>
+Result<T> failResult(Code code, std::string detail, std::uint64_t offset = 0) {
+  Result<T> r{};
+  r.error = Error{code, std::move(detail), offset};
+  return r;
+}
+
+Error makeError(Code code, std::string detail, std::uint64_t offset = 0) {
+  return Error{code, std::move(detail), offset};
+}
+
+// ---------------------------------------------------------------------------
+// zlib
+// ---------------------------------------------------------------------------
+
+Result<std::vector<std::uint8_t>> inflateAll(std::span<const std::uint8_t> in,
+                                             std::size_t maxOutput) {
+  std::vector<std::uint8_t> out;
+  if (in.empty()) return Result<std::vector<std::uint8_t>>{std::move(out), Error{}};
+
+  z_stream zs{};
+  if (inflateInit(&zs) != Z_OK) {
+    return failResult<std::vector<std::uint8_t>>(Code::Inflate, "inflateInit failed");
+  }
+
+  zs.next_in = const_cast<Bytef*>(reinterpret_cast<const Bytef*>(in.data()));
+  zs.avail_in = static_cast<uInt>(in.size());
+
+  constexpr std::size_t kChunk = 64 * 1024;
+  for (;;) {
+    const std::size_t oldSize = out.size();
+    if (oldSize >= maxOutput) {
+      inflateEnd(&zs);
+      return failResult<std::vector<std::uint8_t>>(
+          Code::Inflate, "decompressed program exceeds the PSF spec limit");
+    }
+    out.resize(oldSize + kChunk);
+    zs.next_out = reinterpret_cast<Bytef*>(out.data() + oldSize);
+    zs.avail_out = static_cast<uInt>(kChunk);
+
+    const int rc = inflate(&zs, Z_NO_FLUSH);
+    const std::size_t produced = kChunk - zs.avail_out;
+
+    if (rc == Z_STREAM_END) {
+      out.resize(oldSize + produced);
+      inflateEnd(&zs);
+      return Result<std::vector<std::uint8_t>>{std::move(out), Error{}};
+    }
+    if (rc != Z_OK) {
+      inflateEnd(&zs);
+      return failResult<std::vector<std::uint8_t>>(
+          Code::Inflate, std::string("zlib error: ") + (zs.msg ? zs.msg : "truncated or corrupt stream"));
+    }
+    out.resize(oldSize + produced);
+  }
+}
+
+Result<std::vector<std::uint8_t>> deflateAll(std::span<const std::uint8_t> in, int level) {
+  uLongf bound = compressBound(static_cast<uLong>(in.size()));
+  std::vector<std::uint8_t> out(bound);
+  const int rc = compress2(out.data(), &bound, in.data(), static_cast<uLong>(in.size()), level);
+  if (rc != Z_OK) {
+    return failResult<std::vector<std::uint8_t>>(Code::Inflate, "compress2 failed");
+  }
+  out.resize(bound);
+  return Result<std::vector<std::uint8_t>>{std::move(out), Error{}};
+}
+
+// ---------------------------------------------------------------------------
+// tags
+// ---------------------------------------------------------------------------
+
+// PSF spec v1.4 tag rules: lines split on 0x0A; 0x01-0x20 are whitespace; "variable=value";
+// consecutive lines repeating a name are joined with a newline.
+Tags parseTagText(std::span<const std::uint8_t> text) {
+  Tags tags;
+  std::size_t i = 0;
+  while (i <= text.size()) {
+    std::size_t lineEnd = i;
+    while (lineEnd < text.size() && text[lineEnd] != 0x0A) ++lineEnd;
+
+    std::size_t b = i, e = lineEnd;
+    while (b < e && text[b] <= 0x20) ++b;
+    while (e > b && text[e - 1] <= 0x20) --e;
+
+    std::size_t eq = b;
+    while (eq < e && text[eq] != '=') ++eq;
+
+    if (eq < e) {
+      std::size_t nb = b, ne = eq;
+      std::size_t vb = eq + 1, ve = e;
+      while (nb < ne && text[nb] <= 0x20) ++nb;
+      while (ne > nb && text[ne - 1] <= 0x20) --ne;
+      while (vb < ve && text[vb] <= 0x20) ++vb;
+      while (ve > vb && text[ve - 1] <= 0x20) --ve;
+
+      std::string name(reinterpret_cast<const char*>(text.data() + nb), ne - nb);
+      std::string value(reinterpret_cast<const char*>(text.data() + vb), ve - vb);
+
+      if (!tags.items.empty() && nameEquals(tags.items.back().first, name)) {
+        tags.items.back().second += "\n";
+        tags.items.back().second += value;
+      } else if (!name.empty()) {
+        tags.items.emplace_back(std::move(name), std::move(value));
+      }
+    }
+
+    if (lineEnd >= text.size()) break;
+    i = lineEnd + 1;
+  }
+
+  for (const auto& [name, value] : tags.items) {
+    if (nameEquals(name, "utf8") && value == "1") tags.declaresUtf8 = true;
+  }
+  return tags;
+}
+
+std::string readCString(std::span<const std::uint8_t> b) {
+  std::string s;
+  for (std::uint8_t c : b) {
+    if (c == 0) break;
+    s.push_back(static_cast<char>(c));
+  }
+  return s;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// public helpers
+// ---------------------------------------------------------------------------
+
+const char* codeName(Code code) noexcept {
+  switch (code) {
+    case Code::Ok: return "Ok";
+    case Code::TooSmall: return "TooSmall";
+    case Code::BadSignature: return "BadSignature";
+    case Code::UnsupportedVersion: return "UnsupportedVersion";
+    case Code::CorruptHeader: return "CorruptHeader";
+    case Code::CrcMismatch: return "CrcMismatch";
+    case Code::Inflate: return "Inflate";
+    case Code::BadPsxExe: return "BadPsxExe";
+    case Code::Io: return "Io";
+    case Code::LibMissing: return "LibMissing";
+    case Code::LibDepthExceeded: return "LibDepthExceeded";
+  }
+  return "Unknown";
+}
+
+std::uint32_t crc32(std::span<const std::uint8_t> data) {
+  return static_cast<std::uint32_t>(
+      ::crc32(::crc32(0L, Z_NULL, 0), reinterpret_cast<const Bytef*>(data.data()),
+              static_cast<uInt>(data.size())));
+}
+
+std::optional<std::string> Tags::find(std::string_view name) const {
+  for (const auto& [n, v] : items) {
+    if (nameEquals(n, name)) return v;
+  }
+  return std::nullopt;
+}
+
+void Tags::set(std::string name, std::string value) {
+  for (auto& [n, v] : items) {
+    if (nameEquals(n, name)) {
+      v = std::move(value);
+      return;
+    }
+  }
+  items.emplace_back(std::move(name), std::move(value));
+}
+
+// ---------------------------------------------------------------------------
+// parsing
+// ---------------------------------------------------------------------------
+
+Result<PsxExe> parseExe(std::span<const std::uint8_t> exe) {
+  if (exe.size() < 0x800) {
+    return failResult<PsxExe>(Code::BadPsxExe,
+                              "program is " + hexSize(exe.size()) + ", smaller than a PS-X EXE header (0x800)");
+  }
+  if (!startsWith(exe, "PS-X EXE")) {
+    return failResult<PsxExe>(Code::BadPsxExe, "missing \"PS-X EXE\" signature at offset 0");
+  }
+
+  PsxExe out;
+  out.initialPc = readLe32(exe, 0x10);
+  out.textVma = readLe32(exe, 0x18);
+  out.textSize = readLe32(exe, 0x1C);
+  out.initialSp = readLe32(exe, 0x30);
+  out.region = readCString(exe.subspan(0x4C, 0x800 - 0x4C));
+
+  const std::uint64_t end = static_cast<std::uint64_t>(0x800) + out.textSize;
+  if (end > exe.size()) {
+    return failResult<PsxExe>(Code::BadPsxExe,
+                              "text section (0x800+" + hex32(out.textSize) + ") runs past the program end (" +
+                                  hexSize(exe.size()) + ")");
+  }
+  out.text = exe.subspan(0x800, out.textSize);
+  return Result<PsxExe>{std::move(out), Error{}};
+}
+
+Result<Psf> parse(std::span<const std::uint8_t> fileBytes) {
+  if (fileBytes.size() < kHeaderSize) {
+    return failResult<Psf>(Code::TooSmall,
+                           "file is " + hexSize(fileBytes.size()) + ", smaller than the 16-byte PSF header");
+  }
+  if (!startsWith(fileBytes, "PSF")) {
+    return failResult<Psf>(Code::BadSignature, "first three bytes are not \"PSF\"");
+  }
+
+  const std::uint8_t version = fileBytes[3];
+  if (version != kPsf1Version) {
+    return failResult<Psf>(Code::UnsupportedVersion,
+                           "version byte is 0x" + std::to_string(version) +
+                               "; only PSF1 (0x01) is supported (PSF2/SSF/DSF are out of scope)",
+                           3);
+  }
+
+  const std::uint32_t reservedSize = readLe32(fileBytes, 4);
+  const std::uint32_t programSize = readLe32(fileBytes, 8);
+  const std::uint32_t storedCrc = readLe32(fileBytes, 12);
+
+  if (programSize > kMaxProgramSize) {
+    return failResult<Psf>(Code::CorruptHeader,
+                           "program size " + hexSize(programSize) + " exceeds the PSF spec limit " +
+                               hexSize(kMaxProgramSize),
+                           8);
+  }
+
+  const std::uint64_t need = static_cast<std::uint64_t>(kHeaderSize) + reservedSize + programSize;
+  if (need > fileBytes.size()) {
+    return failResult<Psf>(Code::CorruptHeader,
+                           "header describes " + hexSize(static_cast<std::size_t>(need)) +
+                               " but the file is " + hexSize(fileBytes.size()),
+                           4);
+  }
+
+  const auto reserved = fileBytes.subspan(kHeaderSize, reservedSize);
+  const auto program = fileBytes.subspan(kHeaderSize + reservedSize, programSize);
+
+  // The CRC covers the *compressed* program bytes. [dossier 2.2, U-1]
+  const std::uint32_t actualCrc = crc32(program);
+  if (actualCrc != storedCrc) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "stored CRC-32 0x%08X, computed 0x%08X over %u compressed bytes",
+                  storedCrc, actualCrc, programSize);
+    return failResult<Psf>(Code::CrcMismatch, buf, 12);
+  }
+
+  Result<Psf> parsed{};
+  parsed.value.header = Header{version, reservedSize, programSize, storedCrc};
+  parsed.value.reserved.assign(reserved.begin(), reserved.end());
+  parsed.value.program.assign(program.begin(), program.end());
+
+  auto inflated = inflateAll(program, kMaxProgramSize);
+  if (!inflated.ok()) {
+    inflated.error.detail = "while decompressing the program: " + inflated.error.detail;
+    return failResult<Psf>(inflated.error.code, inflated.error.detail, 16 + reservedSize);
+  }
+  parsed.value.exe = std::move(inflated.value);
+
+  const auto tail = fileBytes.subspan(kHeaderSize + reservedSize + programSize);
+  parsed.value.tagSection.assign(tail.begin(), tail.end());
+  if (startsWith(tail, "[TAG]")) {
+    parsed.value.hasTagSection = true;
+    parsed.value.tags = parseTagText(tail.subspan(kTagSignatureSize));
+  }
+
+  return parsed;
+}
+
+Result<Psf> parseFile(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) {
+    return failResult<Psf>(Code::Io, "cannot open " + path.string());
+  }
+  const std::streamoff size = in.tellg();
+  if (size < 0) return failResult<Psf>(Code::Io, "cannot size " + path.string());
+  in.seekg(0);
+
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+  if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) {
+    return failResult<Psf>(Code::Io, "short read on " + path.string());
+  }
+
+  auto result = parse(bytes);
+  if (!result.ok()) {
+    result.error.detail = path.filename().string() + ": " + result.error.detail;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// writing
+// ---------------------------------------------------------------------------
+
+Result<std::vector<std::uint8_t>> serialize(const Psf& psf, const WriteOptions& options) {
+  std::vector<std::uint8_t> program;
+  const bool mayPreserve = options.preserveOriginalProgram && !psf.program.empty();
+
+  if (mayPreserve) {
+    // Copy the stored compressed stream. Re-deflating does not generally reproduce the
+    // original bytes, so this is what makes an unmodified file identical to its source.
+    program = psf.program;
+  } else {
+    auto deflated = deflateAll(psf.exe, options.compressionLevel);
+    if (!deflated.ok()) return failResult<std::vector<std::uint8_t>>(deflated.error.code, deflated.error.detail);
+    program = std::move(deflated.value);
+  }
+
+  if (program.size() > kMaxProgramSize) {
+    return failResult<std::vector<std::uint8_t>>(
+        Code::CorruptHeader, "compressed program " + hexSize(program.size()) + " exceeds the spec limit");
+  }
+
+  std::vector<std::uint8_t> out;
+  out.reserve(kHeaderSize + psf.reserved.size() + program.size() + psf.tagSection.size());
+
+  out.push_back('P');
+  out.push_back('S');
+  out.push_back('F');
+  out.push_back(kPsf1Version);
+  appendLe32(out, static_cast<std::uint32_t>(psf.reserved.size()));
+  appendLe32(out, static_cast<std::uint32_t>(program.size()));
+  // Always recompute: the checksum is defined over the compressed bytes actually written.
+  appendLe32(out, crc32(program));
+  out.insert(out.end(), psf.reserved.begin(), psf.reserved.end());
+  out.insert(out.end(), program.begin(), program.end());
+  out.insert(out.end(), psf.tagSection.begin(), psf.tagSection.end());
+
+  return Result<std::vector<std::uint8_t>>{std::move(out), Error{}};
+}
+
+// ---------------------------------------------------------------------------
+// `_lib` chain
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::vector<std::string> collectLibNames(const Tags& tags) {
+  std::vector<std::string> names;
+  if (auto lib = tags.find("_lib")) names.push_back(*lib);
+  for (int n = 2;; ++n) {
+    auto name = tags.find("_lib" + std::to_string(n));
+    if (!name) break;
+    names.push_back(*name);
+  }
+  return names;
+}
+
+Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int maxDepth, int depth) {
+  if (depth > maxDepth) {
+    return failResult<std::vector<Psf>>(
+        Code::LibDepthExceeded,
+        "`_lib` recursion exceeded " + std::to_string(maxDepth) + " levels at " + path.filename().string());
+  }
+
+  auto selfResult = parseFile(path);
+  if (!selfResult.ok()) return failResult<std::vector<Psf>>(selfResult.error.code, selfResult.error.detail);
+
+  Psf self = std::move(selfResult.value);
+  const std::vector<std::string> libNames = collectLibNames(self.tags);
+  const std::filesystem::path dir = path.parent_path();
+
+  std::vector<Psf> chain;
+
+  // Deepest library first, then this file, then the numbered libraries — the ordering
+  // documented by psflib and required by the superimposition rules in the PSF spec.
+  for (std::size_t i = 0; i < libNames.size(); ++i) {
+    if (i == 1) chain.push_back(self);
+    const std::filesystem::path libPath = dir / libNames[i];
+    if (!std::filesystem::exists(libPath)) {
+      return failResult<std::vector<Psf>>(
+          Code::LibMissing, path.filename().string() + " references `" + libNames[i] +
+                                "`, which does not exist next to it (" + libPath.string() + ")");
+    }
+    auto sub = loadChainRec(libPath, maxDepth, depth + 1);
+    if (!sub.ok()) return failResult<std::vector<Psf>>(sub.error.code, sub.error.detail);
+    for (auto& member : sub.value) chain.push_back(std::move(member));
+  }
+
+  if (libNames.size() < 2) chain.push_back(std::move(self));
+  return Result<std::vector<Psf>>{std::move(chain), Error{}};
+}
+
+}  // namespace
+
+Result<std::vector<Psf>> loadChain(const std::filesystem::path& psfPath, int maxDepth) {
+  return loadChainRec(psfPath, maxDepth, 0);
+}
+
+Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
+  if (chainDeepestFirst.empty()) {
+    return failResult<Program>(Code::CorruptHeader, "empty `_lib` chain");
+  }
+
+  std::vector<PsxExe> exes;
+  exes.reserve(chainDeepestFirst.size());
+  for (const auto& member : chainDeepestFirst) {
+    auto exe = parseExe(member.exe);
+    if (!exe.ok()) return failResult<Program>(exe.error.code, exe.error.detail);
+    exes.push_back(std::move(exe.value));
+  }
+
+  std::uint32_t start = exes.front().textVma;
+  std::uint32_t end = exes.front().textVma + exes.front().textSize;
+  for (const auto& e : exes) {
+    start = std::min(start, e.textVma);
+    end = std::max(end, static_cast<std::uint32_t>(e.textVma + e.textSize));
+  }
+  if (end <= start) {
+    return failResult<Program>(Code::BadPsxExe, "flattened image would be empty");
+  }
+
+  Program program;
+  // Initial PC and SP come from the deepest library, not from the overlay. [dossier 2.4]
+  program.initialPc = exes.front().initialPc;
+  program.initialSp = exes.front().initialSp;
+  program.loadVma = start;
+  program.endVma = end;
+  program.image.assign(static_cast<std::size_t>(end - start), 0);
+
+  // Apply in order, so a later member overwrites an earlier one: the overlay replaces the
+  // placeholder region inside the library image.
+  for (const auto& e : exes) {
+    if (e.textVma < start || static_cast<std::uint64_t>(e.textVma) + e.textSize > end) {
+      return failResult<Program>(Code::BadPsxExe,
+                                 "text section " + hex32(e.textVma) + "+" + hex32(e.textSize) +
+                                     " does not fit the image range " + hex32(start) + ".." + hex32(end));
+    }
+    std::copy(e.text.begin(), e.text.end(),
+              program.image.begin() + static_cast<std::ptrdiff_t>(e.textVma - start));
+  }
+
+  return Result<Program>{std::move(program), Error{}};
+}
+
+}  // namespace akseq::psf

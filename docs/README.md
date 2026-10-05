@@ -1,0 +1,84 @@
+# Akao Sequencer — Phase 0 Dossier
+
+**Status: Phase 0 (design). No implementation has begun, and none may begin until this dossier is approved.**
+
+This dossier is the written plan for an application that reads, edits, plays back, and exports
+Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
+irreversible decisions — the format understanding and the core architecture — are settled and
+reviewable before a line of product code is written.
+
+The project is explicitly a **marathon, not a race**. The plan below is therefore weighted
+toward *verifiability*: every format claim we make has to be backed by a test with an independent
+oracle, because a format bug that goes unnoticed early is indistinguishable from a design bug
+later.
+
+---
+
+## How to read this dossier
+
+| File | Contents |
+|---|---|
+| [01-scope-and-requirements.md](01-scope-and-requirements.md) | What we are building, what we are explicitly **not** building, and the numbered requirements |
+| [02-formats-psf-akao.md](02-formats-psf-akao.md) | Everything currently known about the PSF container and the AKAO format, with confidence levels |
+| [03-architecture.md](03-architecture.md) | Core layering, the document model, audio/UI boundary, localization architecture |
+| [04-verification-and-testing.md](04-verification-and-testing.md) | The oracles, the acceptance gates, and the fixture policy |
+| [05-roadmap-and-milestones.md](05-roadmap-and-milestones.md) | M0–M9 with explicit exit criteria and effort sizing |
+| [06-risks-legal-and-open-questions.md](06-risks-legal-and-open-questions.md) | Technical risks, licensing and copyright boundaries, unresolved decisions |
+| [07-localization.md](07-localization.md) | The English/Japanese plan: catalogs, fonts, layout, IME, and the PSF tag code-page bridge |
+
+## Verification legend
+
+Every factual claim in this dossier is tagged, because the difference between "the spec says" and
+"I remember" is the difference between a working decoder and three weeks lost.
+
+| Tag | Meaning |
+|---|---|
+| **[V]** | **Verified** against a primary source. The source is cited inline. |
+| **[C]** | **Community claim** — from forums, wikis, or second-hand reports. Plausible, not authoritative. Must be confirmed against a real file or reference implementation before it is relied upon. |
+| **[?]** | **To verify** — an explicit open question, listed so that it is not silently assumed. |
+
+## Decision log
+
+Decisions already made. Each one is binding until the user changes it.
+
+| # | Decision | Source |
+|---|---|---|
+| D1 | **Phase 1 targets FF7 only.** FF8/FF9 are a later phase (same AKAO family). SPC/SNES import is a future feature, not now. | User |
+| D2 | **Reuse the user-supplied FF7 psflib sample bank.** No custom sample banks and no sample-bank linker in Phase 1; new notes may use the existing instruments only. | User |
+| D3 | **English and Japanese localization is a Phase 1 requirement**, built in from the start rather than retrofitted. | User |
+| D4 | **Editing requires a native AKAO codec.** Emulation alone cannot support an editable piano roll, because an emulated driver cannot be seeked and register taps give no editable handle. Emulation is retained for playback, analysis, and verification. | Derived |
+| D5 | **The core is chip-neutral from day one**, even though only PS1/SPU is implemented in Phase 1, because the stated roadmap reaches SNES/S-DSP. | Derived |
+| D6 | **The UI shell (Flutter vs JUCE vs other) is deliberately deferred** to milestone M8 and decided on measured evidence, not preference. See the decision criteria in 03-architecture.md. | Derived |
+| D7 | **Headless-first.** No UI work until the core decodes, re-encodes byte-exactly, and renders audio from the command line. | Derived |
+| D8 | **A document is the canonical score model + the original source blob + a fidelity map**, not just the score. This is what makes surgical export possible. | Derived |
+| D9 | **No copyrighted sample data in the repository, the binary, or CI artifacts — ever.** Engineering rules in 06-risks-legal-and-open-questions.md. | User + derived |
+| D10 | **Every format claim gets an oracle-backed test.** No claim is accepted on the basis of "it looked right." | Derived |
+
+## Verification log
+
+This dossier separates recalled detail from verified detail (see the legend above). The log
+records what has actually been checked — in a marathon, the expensive failure is a confident
+recollection that was never checked.
+
+| When | Checked | Result |
+|---|---|---|
+| Phase 0 | PSF spec v1.4 read in full | Confirmed header layout, MiniPSF overlay algorithm, tag rules, and the emulation surface. The CRC field's wording flagged as ambiguous (risk R-2) |
+| Phase 0 | VGMTrans `LICENSE` read | **zlib**, not GPL as initially assumed. Commercial and closed-source use permitted. Also asserted in every AKAO source header |
+| Phase 0 | VGMTrans repository tree inspected at commit `33673176917c122627d4c317b69130c4ffbdffcc` | **Corrected a fabricated filename**: `AkaoColl` is a class in `AkaoFormat.h`, not a file. Found `AkaoFormatVersion.h`, `AkaoSnes/`, `PSFFile`, `SPCFile`, and a generic sequence model. See 02-formats §2.7 |
+| Phase 0 | `AkaoFormatVersion.h` and `AkaoSnesFormat.h` read | **Corrected the roadmap in both directions**: FF8/FF9 sit five AKAO versions from FF7 (harder than assumed); FF4/FF5/FF6 SNES semantics already exist upstream (easier than assumed). See 05-roadmap §5.6 |
+
+| Phase 0 | VGMTrans `components/PSFFile.cpp` read | **Resolved U-1 and discharged risk R-2**: the CRC-32 covers the *compressed* program data, so the spec's wording is correct. Also found that `PSFFile` implements neither the `_libN` chain nor the overlay superimposition — MiniPSF loading is ours to implement, not to port |
+| Phase 0 | VGMTrans `Akao/AkaoSeq.h` read | Captured the AKAO event vocabulary (~110 types), the header/track-pointer structure, the **stateful delta-time model**, and 4-deep loop nesting. Also recorded the events VGMTrans itself has not identified — the frontier for our own M4 oracle. See 02-formats §2.13 |
+
+| Phase 0 | Reference-implementation licences checked: `psflib`, `openpsf`, `vgmstream` | All permissive — **`psflib` MIT**, **`openpsf` MIT**, **`vgmstream` ISC-style**. `psflib` is a dedicated `_lib`-chain implementation, which **corrected the M1 plan again** (from "all ours to write" to "chain is use-or-port"). See 02-formats §2.7.1. Risk R-6 downgraded |
+
+## The one-paragraph summary
+
+FF7's music is not MIDI. It is AKAO, a byte-opcode sequence format played by Square's own sound
+driver, distributed as PSF files: a zlib-compressed PlayStation executable plus tag metadata.
+The FF7 PSFs are MiniPSFs — the driver and sample bank live in a shared `.psflib`, and each song
+is a small overlay placed at a fixed address. Because of that overlay mechanism, **no MIPS
+compiler is needed to produce a valid PSF**; editing a song is a byte patch and a container
+rewrite. The hard part is not the container — it is understanding AKAO well enough to decode it
+losslessly, edit it safely, and re-encode it byte-for-byte. That understanding, and the test
+apparatus that proves it, is Phase 1.

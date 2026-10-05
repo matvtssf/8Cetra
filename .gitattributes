@@ -1,0 +1,15 @@
+# Normalize line endings so the repository behaves identically on Windows,
+# macOS and Linux — the project is developed on Windows but meant to be usable
+# (and buildable) anywhere.
+* text=auto eol=lf
+
+# Windows-native scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets must never be touched.
+*.psf    binary
+*.minipsf binary
+*.psflib binary
+*.wav    binary
+*.spc    binary

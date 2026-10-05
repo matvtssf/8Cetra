@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.20)
+project(AkaoSequencer VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# ---------------------------------------------------------------------------
+# zlib: use the system copy if there is one, otherwise fetch a pinned release.
+# Pinned so builds are reproducible and independent of the host's packages.
+# ---------------------------------------------------------------------------
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+  message(STATUS "akseq: zlib from system (${ZLIB_VERSION_STRING})")
+  set(AKSEQ_ZLIB_TARGET ZLIB::ZLIB)
+else()
+  message(STATUS "akseq: zlib not found; fetching pinned v1.3.1")
+  include(FetchContent)
+  set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(zlib
+    GIT_REPOSITORY https://github.com/madler/zlib.git
+    GIT_TAG v1.3.1
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(zlib)
+  if(TARGET zlibstatic)
+    set(AKSEQ_ZLIB_TARGET zlibstatic)
+  elseif(TARGET zlib)
+    set(AKSEQ_ZLIB_TARGET zlib)
+  else()
+    message(FATAL_ERROR "akseq: fetched zlib but found no usable target")
+  endif()
+  message(STATUS "akseq: zlib target = ${AKSEQ_ZLIB_TARGET}")
+endif()
+
+enable_testing()
+
+add_subdirectory(core)
+add_subdirectory(tools)
+
+# ---------------------------------------------------------------------------
+# Acceptance gates (docs/04-verification-and-testing.md).
+#
+# Fixtures are user-supplied and never committed (dossier D9), so this gate
+# needs a path to them:
+#     cmake -S . -B build -DAKSEQ_FIXTURE_DIR=FF7PSF
+# When the fixtures are absent psfinfo exits 3, which CTest reports as SKIPPED.
+# A skipped gate is never a passing gate.
+# ---------------------------------------------------------------------------
+set(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/testdata"
+    CACHE PATH "Directory holding the user-supplied PSF fixtures")
+
+add_test(NAME gate_g1_psf_container
+         COMMAND psfinfo --verify "${AKSEQ_FIXTURE_DIR}")
+set_tests_properties(gate_g1_psf_container PROPERTIES SKIP_RETURN_CODE 3)

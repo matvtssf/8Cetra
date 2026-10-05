@@ -1,0 +1,459 @@
+# 02 — Formats: PSF and AKAO
+
+This is the knowledge base for the project. The PSF container is **documented and verified**. The
+AKAO format is **not published** and must be derived. This asymmetry is the central fact of the
+project: the easy part is already solved, and all of the risk is in AKAO.
+
+---
+
+## Part A — The PSF container (verified)
+
+Source: *PSF (Playstation Sound Format) specification v1.4*, Neill Corlett —
+<https://gist.github.com/SaxxonPike/11618bd321a45a70c01febae43ff564e>
+
+### 2.1 General structure
+
+A PSF is a zlib-compressed program plus optional tag text. The spec's own framing is the most
+useful thing to hold onto:
+
+> "A PSF file contains a zlib-compressed program which, if executed on the real console, would
+> simply play the music." **[V]**
+
+Note also, from the same spec: **alignment to any data type larger than a byte is not
+guaranteed**, and the reserved area must be left intact. **[V]**
+
+### 2.2 Header layout
+
+All multi-byte values are little-endian.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0x00 | 3 | ASCII signature `PSF` (case sensitive) |
+| 0x03 | 1 | Version byte — `0x01` PSF1, `0x02` PSF2, `0x11` SSF, `0x12` DSF |
+| 0x04 | 4 | Reserved area size `R` |
+| 0x08 | 4 | Compressed program length `N` |
+| 0x0C | 4 | CRC-32 of the program data |
+| 0x10 | `R` | Reserved area |
+| ... | `N` | Compressed program, in zlib `compress()` format |
+
+Then, optionally, the 5 bytes `[TAG]` followed by uncompressed ASCII tag data. If those 5 bytes
+do not match, the remainder of the file may be regarded as invalid and discarded. **[V]**
+
+> **Resolved — the CRC covers the compressed program data. [V]** The spec's wording ("the program
+> data *after* compression") is confirmed by a reference implementation. VGMTrans
+> `src/main/components/PSFFile.cpp` computes `crc32(..., exe_begin, exe_size)` over the bytes at
+> `16 + reserved_size` **before** calling its zlib decompress, and throws
+> `"CRC32 mismatch, data is corrupt"` on disagreement. U-1 is closed and risk R-2 is discharged.
+>
+> **Consequence for the exporter.** Because the checksum covers the *compressed* stream, any
+> re-compression invalidates it, so the CRC must always be recomputed over the newly compressed
+> bytes. Preserve-original-stream mode (§3.3) therefore copies the original compressed bytes
+> **and** the original CRC together — never one without the other.
+
+Version byte `0x02` means PSF2, which shares the outer header but has a **completely different**
+program/reserved interpretation (a virtual filesystem, IOP modules). We must detect and reject
+non-`0x01` versions rather than misinterpret them. **[V]**
+
+### 2.3 PSF1 program section: a PS-X EXE
+
+The program section is a complete PlayStation consumer-format executable **including its own
+header**. **[V]**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0x000 | 8 | ASCII `PS-X EXE` |
+| 0x010 | 4 | Initial PC |
+| 0x018 | 4 | Text section start address (the load VMA) |
+| 0x01C | 4 | Text section size |
+| 0x030 | 4 | Initial SP (`$29`) |
+| 0x04C | — | ASCII region marker, e.g. `Sony Computer Entertainment Inc. for North America area` |
+| 0x800 | — | Start of the text section |
+
+Constraints and consequences: **[V]**
+
+- Header is `0x800` bytes; the text section follows.
+- The text section should be a multiple of 2048 bytes.
+- Uncompressed size of the executable must not exceed **2,033,664 bytes**.
+- Everything else in the header is zero.
+- The region marker determines the **refresh rate** — North America 60Hz, Japan 60Hz, Europe 50Hz.
+  This matters because VBlank drives the sequencer's timing. A 50Hz/60Hz misdetection changes
+  playback speed.
+- The `_refresh` tag overrides the region marker entirely (`_refresh=50` or `_refresh=60`).
+
+### 2.4 MiniPSF and PSFLib — the mechanism that matters most
+
+FF7's songs are MiniPSFs: small files that import a shared driver and sample bank from one or
+more `.psflib` files in the same directory, via `_lib`, `_lib2`, `_lib3`, … **[V]**
+
+The spec prescribes the loading algorithm exactly:
+
+1. Load the MiniPSF's EXE data — this becomes the current EXE.
+2. If a `_lib` tag is present:
+   - recursively load that library's EXE (limit recursion to ~10 levels),
+   - make the **library's** EXE the current one — **we inherit the library's initial PC and SP**,
+   - **superimpose** the originally loaded PSF's EXE on top of it, using its text start address
+     and text size.
+3. For each `_libN`, N = 2, 3, … (stop at the first tag name that does not exist): recursively
+   load and superimpose onto the current EXE. **Do not modify the current PC/SP.**
+4. When superimposing, grow the target start/end as necessary and **fill unused space with
+   zeroes**. EXEs must always be contiguous.
+
+Filenames in `_lib*` are relative to the PSF's own directory, and **both forward and backward
+slashes are path separators**. Region info in library headers is ignored — only the original
+EXE's region counts.
+
+> **This is the single most important fact in the project.** "Building a PSF" is
+> *placing bytes at a fixed virtual address*. There is no linker and no compiler in the loop. An
+> edited song is produced by patching bytes in the overlay image. The closest thing to a build
+> step is the **sample bank linker**, which Phase 1 does not need (D2).
+
+### 2.5 Tag format
+
+Lines of `variable=value`. **[V]**
+
+- Characters `0x01`–`0x20` are **whitespace**; `0x0A` is the newline.
+- **Null bytes are forbidden** — behaviour is undefined if one is present.
+- Variable names are case-insensitive and must be valid C identifiers.
+- Whitespace around the line and around `=` is ignored; blank lines are ignored.
+- Multi-line values repeat the variable name on consecutive lines.
+- **Tag text is encoded or decoded using the default system code page** — *not* UTF-8.
+- Tag data over ~50,000 bytes may be truncated by design.
+
+Predefined variables: `title`, `artist`, `game`, `year`, `genre`, `comment`, `copyright`
+(self-explanatory); `psfby` (creator of the PSF, not the driver author); `volume` (scale
+coefficient, default 1.0, may be negative); `length` and `fade` (accepting `seconds.decimal`,
+`minutes:seconds.decimal`, or `hours:minutes:seconds.decimal`, and commas as decimal separators).
+
+**Anything beginning with `_` is reserved** for information crucial to playing — notably `_lib*`.
+`filedir`, `filename`, and `fileext` have special meanings in Highly Experimental. **[V]**
+
+> **Gotcha — code page.** The spec says "default system code page," which means Japanese PSF tags
+> were historically written in Shift-JIS/CP932. If we write UTF-8 tags, Japanese players may
+> render mojibake and round-tripping a Japanese tag will corrupt it. This is both a format issue
+> and a localization requirement (L-8). Tracked as risk R-3.
+
+### 2.6 PSF1 emulation notes (what a reference emulator must provide)
+
+The spec describes the intended emulation surface (`PSXCore0008`) — useful because it defines a
+**bounded, documented target** rather than "emulate a PlayStation": **[V]**
+
+- **Available:** R3000 CPU; interrupts and syscalls; 2MB RAM (mirrored throughout the first 8MB);
+  1KB scratchpad; SPU; DMA channel 4 (SPU); root counters 0, 1, 2; VBlank IRQs; all kernel
+  functions.
+- **Not available, must not be used or accessed:** overflow exceptions, breakpoints, GTE
+  instructions, GPU, CDROM, SIO and other hardware unrelated to sound, and DMA channels other
+  than 4.
+- **Documented idle pattern** we may detect to conserve host CPU: a jump or branch to the current
+  line, followed by `nop`.
+
+That the spec names an HLE (high-level emulated) kernel-function surface is why PSF playback is
+tractable at all: the driver believes it is running under the real BIOS, while we supply the
+kernel calls it makes.
+
+### 2.7 Reference implementations and their licences
+
+| Project | Role | Licence |
+|---|---|---|
+| [VGMTrans](https://github.com/vgmtrans/vgmtrans) | **Primary reference.** Decodes AKAO sequences and instruments; C++ | **zlib** — verified |
+| [**kode54/psflib**](https://github.com/kode54/psflib) | **The `_lib` chain.** Small C library for reading PSF files | **MIT** — verified; see §2.7.1 |
+| [myst6re/openpsf](https://github.com/myst6re/openpsf) | Tiny C++ PSF streaming lib with a C API and a PSX filter | **MIT** — verified (GitHub-reported) |
+| [vgmstream](https://vgmstream.org/) | Independent parser/player; second opinion for G3/G4 | **ISC-style permissive** — verified from `COPYING` |
+| Highly Experimental (Corlett) | PSF1/PSF2 player; the historical reference for playback behaviour | licence **unchecked [?]** — legacy Winamp/XMPlay plugin, awkward as an automated oracle |
+| [psx-spx](https://problemkaputt.de/psx-spx.htm) (Nocash) | Authoritative PS1 hardware/SPU/CPU documentation | reference only |
+
+**Verified inventory of the relevant VGMTrans paths.** Read from the repository tree at commit
+`33673176917c122627d4c317b69130c4ffbdffcc`. Every path below was observed, not recalled. **[V]**
+
+| Path | Relevance |
+|---|---|
+| `src/main/formats/Akao/AkaoFormatVersion.h` | The AKAO **version enumeration** — arguably the single most useful file in the repository for us (§2.12) |
+| `src/main/formats/Akao/AkaoSeq.{h,cpp}` | PS1 sequence decoding — the opcode table |
+| `src/main/formats/Akao/AkaoInstr.{h,cpp}` | Instrument and sample-collection decoding |
+| `src/main/formats/Akao/AkaoFormat.{h,cpp}` | Declares `AkaoFormat` and the `AkaoColl` **class**; references `AkaoSampColl` and `AkaoArt` |
+| `src/main/formats/Akao/AkaoScanner.{h,cpp}`, `AkaoMatcher.{h,cpp}` | Locating AKAO data inside a binary |
+| `src/main/components/PSFFile.{h,cpp}` | **PSF container** loading — read the scope caveat below before relying on it |
+| `src/main/components/SPCFile.{h,cpp}` | **SPC container** loading (future phase) |
+| `src/main/components/seq/VGMSeq.{h,cpp}`, `SeqTrack`, `SeqEvent`, `SeqEventTimeIndex` | A **platform-neutral sequence model** — direct precedent for 03-architecture §3.3 |
+| `src/main/components/seq/automation/` (`SeqTrackAutomation`, `SeqMidiAutomation`, `SeqMotion`) | A worked design for parameter curves (pitch, volume) — directly relevant to piano-roll automation lanes |
+| `src/main/components/VGMSampColl.{h,cpp}`, `components/instr/VGMSamp.{h,cpp}` | Sample collection and sample model |
+| `src/main/conversion/SF2Conversion.{h,cpp}` | SoundFont export — relevant only to a much later, unplanned feature |
+
+> **Correction recorded.** An earlier revision of this dossier listed `AkaoColl` as a *file*. It is
+> a **class** defined in `AkaoFormat.h`, not a file of its own. `AkaoFormatVersion.h`, `PSFFile.h`
+> and the generic sequence model were not mentioned at all, and each matters more than the name
+> that was wrong. This is §2.11's rule applied to our own writing: recalled detail is not verified
+> detail.
+
+**Scope caveat: `PSFFile` is not a complete reference for MiniPSF.** Verified by reading it: it
+checks the signature, reads the reserved area, CRC-validates the compressed program, decompresses
+it, and parses tags — exposing only `primaryLibName()`, which looks for `_lib` and `_Lib`. It does
+**not** implement the `_lib2`/`_libN` chain, and it does **not** perform the overlay
+superimposition algorithm of §2.4. **[V]** But see §2.7.1: the `_lib` chain *does* have a dedicated
+MIT-licensed implementation, which **corrects this dossier's earlier conclusion** that all of
+MiniPSF loading was ours to write. Chain resolution is solved and permissively licensed; the PS-X
+EXE header parse and the overlay superimposition remain ours.
+
+**VGMTrans is zlib-licensed.** Verified from the repository's `LICENSE`: *Copyright (c) 2002-2025
+The VGMTrans Team*, with the three standard zlib restrictions — do not misrepresent origin, mark
+altered source versions as altered, and do not remove the notice. Commercial and closed-source
+use is permitted and attribution is not even required. **[V]**
+
+The same terms are asserted **inside the source files** — the AKAO headers carry *"VGMTrans (c) -
+2002-2021 / Licensed under the zlib license / See the included LICENSE for more information"* —
+which is stronger evidence than the top-level `LICENSE` alone. **[V]**
+
+This is significant: we may port `AkaoSeq` / `AkaoInstr` / PSX SPU logic into our core rather
+than re-deriving everything. Two obligations follow, and they are cheap: keep the notice, and
+**plainly mark any file we derive from it as altered** (risk R-6).
+
+> **Caveat [?]** The repository's top-level licence governs the repository, but vendored or
+> bundled third-party components can carry their own terms. Audit before copying anything.
+
+#### 2.7.1 Verified: `psflib` implements the `_lib` chain, under MIT
+
+The most consequential find of Phase 0 for milestone M1. Verified by reading
+[`psflib.h`](https://github.com/kode54/psflib) at commit `95509e0c`. **[V]**
+
+**Licence: MIT.** `LICENSE` reads *"PSFLIB - The MIT License (MIT), Copyright (c) 2012-2015
+Christopher Snowhill"*. GitHub's API reports `NOASSERTION` for this repository only because the
+`PSFLIB - ` prefix defeats its licence detector — the terms are plain MIT and fully permissive.
+
+**It does the `_lib` work.** `psf_load()` is documented as receiving "exe and reserved bodies, with
+deepest `_lib`→`_lib`→`_lib` etc head first, followed by the specified file itself, then followed by
+numbered library chains", with a worked example: for `a.psf` having `_lib=b.psf` and `_lib2=c.psf`,
+where `b.psf` has `_lib=d.psf`, the callback is passed **`d.psf`, then `b.psf`, then `a.psf`, then
+`c.psf`**. That is §2.4's algorithm — recursion, both chain kinds, correct priority order — already
+implemented in ~19KB of C, and actively maintained.
+
+**It does not do everything.** `psf_load` hands the caller each chain member's `exe` and `reserved`
+bodies; the **PS-X EXE header parse and the overlay superimposition remain the consumer's job**.
+`psf_load` also accepts an `allowed_version`, matching our need to probe for and reject non-`0x01`
+versions (§2.2). So M1 is smaller than "write the container from scratch" and larger than "call one
+function" — and this time the boundary is taken from the library's own documentation rather than
+inferred, which is the mistake this dossier has already made twice.
+
+**Its file abstraction matters for localization.** `psf_file_callbacks` lets the caller supply
+`fopen`/`fread`/`fseek`/`fclose`/`ftell`, declares the path-separator set explicitly (covering the
+spec's forward/backward-slash rule), and its `fopen` callback is documented as **accepting UTF-8
+paths** — precisely the Japanese-`_lib`-filename case in 07-localization §7.8.
+
+---
+
+## Part B — AKAO (must be derived)
+
+### 2.8 What AKAO is
+
+AKAO is Square's PlayStation sound driver and sequence format family, named for the composer and
+sound programmer Minoru Akao. It is the format FF7's music actually uses — it is **not** MIDI,
+and the common statement that "FF7 had to be translated" out of it reflects that. **[C]** —
+Reddit discussion: <https://www.reddit.com/r/FFVIIRemake/comments/t54cw6/ff7_sound_chip/>
+
+VGMTrans' own README lists *"SquareSoft's format known as AKAO – sequences and instruments"*
+under PlayStation support, which confirms both that sequences and instrument definitions are
+distinct structures and that they are the two things we must decode. **[V]**
+
+### 2.9 The three layers
+
+| Layer | Lives in | What it is |
+|---|---|---|
+| **Driver code** | `.psflib` (and/or the overlay) | The AKAO playback engine: a PlayStation program that reads sequences, drives voices, and services VBlank |
+| **Sequence data** | The MiniPSF overlay | Per-channel byte-opcode streams plus control structures. Community reports describe music as using many channels, each with a separate sequence **[C]** |
+| **Instrument definitions** | Driver/bank data | Per-instrument parameters referencing sample data at absolute **SPU RAM addresses**, plus envelope, pitch, and volume information |
+
+The third layer is why D2 (reuse the existing bank) is the right Phase 1 call: instrument
+definitions point into SPU RAM by absolute address, so introducing new samples means re-laying-out
+the bank and rewriting those pointers. That is a linker. It is deferred.
+
+### 2.10 What must be reverse-engineered
+
+1. **The opcode table** — every opcode, its operand width, and its exact semantics.
+2. **Timing** — how delay/duration fields map to ticks, what sets the tick rate, and how the
+   refresh rate (50/60Hz) participates.
+3. **Channel/track structure** — how sequences are enumerated, how they are started and stopped.
+4. **Note semantics** — key-on, duration, key-off, velocity/volume, pitch and pitch-bend, pan.
+5. **Loop and jump control flow** — where a song loops, and how a "song end" is expressed.
+6. **Instrument → SPU RAM mapping** — how an instrument identifier resolves to a sample address
+   and playback parameters.
+7. **Version dispatch** — FF7's AKAO is not FF8's or FF9's, and the gap is wider than it sounds.
+   The verified enumeration is in §2.12. Whether every song *within* FF7 shares one version
+   remains open (U-4).
+
+### 2.11 Sources for the derivation
+
+| Source | Use |
+|---|---|
+| **VGMTrans source** (`AkaoSeq`, `AkaoInstr`, `AkaoColl`, PSX SPU) | The machine-readable opcode reference. This is our primary source and it is permissively licensed **[V]** |
+| Qhimm forums | Long-running FF7 modding community; AKAO opcode threads and archived opcode listings **[C]** |
+| HCS forum (hcs64.com) | Sample-bank and PSF research; reportedly used PSF rips plus scripts to map instruments **[C]** |
+| Our own trace + register-tap diff (M4) | The authority. Sources disagree; the real driver does not. See 04-verification §4.4 |
+
+> **Discipline:** we do **not** invent opcode semantics. Every opcode is entered into the table
+> with a source citation and a test that exercises it. Where sources conflict, the emulated real
+> driver is the tiebreaker.
+
+### 2.12 Verified: AKAO version enumeration and game coverage
+
+Read from VGMTrans `master` at commit `33673176917c122627d4c317b69130c4ffbdffcc`,
+`src/main/formats/Akao/AkaoFormatVersion.h`. This converts "version dispatch is probably needed"
+from speculation into a table. **[V]**
+
+| Enum | Games named in the source | Structural note |
+|---|---|---|
+| `VERSION_1_0` | **Final Fantasy 7** | The family baseline |
+| `VERSION_1_1` | SaGa Frontier | Headered AKAO samples; `0xFC` opcode specifies articulation zones |
+| `VERSION_1_2` | Front Mission 2, Chocobo's Mysterious Dungeon | `0xFC xx` meta event introduced |
+| `VERSION_2` | Parasite Eve | **Header size increased to 0x20 bytes** |
+| `VERSION_3_0` | Another Mind | **Header size 0x40**; sample file header layout changed |
+| `VERSION_3_1` | Chocobo Dungeon 2, **Final Fantasy 8**, Chocobo Racing, SaGa Frontier 2, Racing Lagoon | Sample attribute data layout changed |
+| `VERSION_3_2` | Legend of Mana, Front Mission 3, Chrono Cross, Vagrant Story, **Final Fantasy 9**, Final Fantasy Origins – FF2 | Slight breaking changes to opcode mapping |
+
+Three consequences that matter to this project:
+
+1. **FF7 is `VERSION_1_0`, the earliest version in the family.** We are starting at the simplest
+   end, which is fortunate.
+2. **FF8 (`VERSION_3_1`) and FF9 (`VERSION_3_2`) are not near neighbours of FF7.** Five versions
+   separate them, along with two header sizes and at least two sample-layout changes. Phase 2 is
+   therefore **not** the small increment an earlier revision of the roadmap assumed — see
+   05-roadmap §5.6, revised after this find.
+3. **Version is not a sequence-only concern.** The version governs the sample and instrument
+   header layout too, so `codec/akao` must dispatch on version in *both* the sequence and the
+   instrument layers. D5's versioning seam was the right call.
+
+**A sibling exists: Square's SNES AKAO.** VGMTrans also implements it
+(`src/main/formats/AkaoSnes/`), and its version enumeration names exactly the games in our future
+scope — Final Fantasy 4 (`AKAOSNES_V1`), Final Fantasy 5 (`AKAOSNES_V3`), Final Fantasy 6
+(`AKAOSNES_V4`) — plus a second "minor version" axis for per-game differences. That is directly
+relevant to the FF4/FF5/FF6 goal; see 05-roadmap §5.6, where it lowered the Phase 3 estimate. It
+is out of scope for Phase 1.
+
+### 2.13 Verified: AKAO sequence structure and event vocabulary
+
+Read from VGMTrans `src/main/formats/Akao/AkaoSeq.h` at commit
+`33673176917c122627d4c317b69130c4ffbdffcc` (zlib-licensed; see §2.7). This is the **semantic
+vocabulary** of AKAO — what the format can express. It is not yet the byte→event mapping, which
+lives in `AkaoSeq.cpp`'s `LoadEventMap()`. Everything here is a source-level fact; the byte table
+remains M2 work. **[V]**
+
+#### Sequence structure
+
+| Fact | Detail |
+|---|---|
+| Header, then track pointers | `AkaoSeq` implements `parseHeader()` then `parseTrackPointers()` — there is a **track pointer table** |
+| Track-allocation bits offset | Versions `1_0/1_1/1_2` and `2` → `0x10`; versions `3_x` → `0x20`. **FF7 reads this at `0x10`** |
+| Sequence identity | `seq_id` (u16) |
+| Referenced collections | `instrument_set_offset` **and** `drum_set_offset` — a sequence points at both an instrument set and a drum set |
+| Per-song instruments | `bUsesIndividualArts` — some sequences carry per-song ("individual") instrument definitions |
+| Locating AKAO in a binary | Static helpers `isPossibleAkaoSeq(file, offset)` and `guessVersion(file, offset)` exist — directly relevant to finding the sequence inside the PSF program image (M2) |
+| Tempo | `getTempoInBPM(u16 tempo)` — tempo is a **16-bit** value with a BPM conversion; `EVENT_TEMPO` and `EVENT_TEMPO_FADE` exist |
+| Bar structure | `EVENT_TIME_SIGNATURE` and `EVENT_MEASURE` exist — the format carries meter and bar lines, so a piano roll can display musical bars natively rather than inventing them |
+
+#### Timing model — informs U-3
+
+`AkaoTrack` carries `last_delta_time`, `delta_time_overwrite`, `use_one_time_delta_time` and
+`one_time_delta_time`. Duration is therefore **stateful**: a track can reuse the previous delta,
+override the delta exactly once, or overwrite the running delta.
+
+This is what makes AKAO compact, and it is the central trap for round-tripping: an edit changes
+`last_delta_time` for every subsequent event unless the encoder reproduces the state machine
+exactly. Any edit model that stores an absolute tick per note must still lower back into this
+stateful form. This is the concrete meaning of constraint R-7 and roadmap §5.5.
+
+#### Control flow
+
+- Loops: `EVENT_LOOP_START`, `EVENT_LOOP_UNTIL`, `EVENT_LOOP_AGAIN`, `EVENT_LOOP_BRANCH`, `EVENT_LOOP_BREAK`
+- Jumps: `EVENT_UNCONDITIONAL_JUMP`, `EVENT_CPU_CONDITIONAL_JUMP`, with a `condition` byte on the sequence
+- Patterns: `EVENT_PATTERN` / `EVENT_END_PATTERN`, with `pattern_return_offset` on the track
+- `AkaoTrack` holds `loop_begin_loc[4]`, `loop_counter[4]` and `loop_layer` — **nested loops, four deep**
+
+#### Event vocabulary
+
+Roughly 110 event types. Grouped by what they mean to an editor:
+
+| Domain | Events |
+|---|---|
+| Note duration | `ONE_TIME_DURATION`, `FIXED_DURATION`, `SLUR_ON/OFF`, `LEGATO_ON/OFF`, `PORTAMENTO_ON/OFF` |
+| Program | `PROGCHANGE`, `PROGCHANGE_NO_ATTACK`, `PROGCHANGE_KEY_SPLIT_V1/V2` |
+| Volume | `VOLUME`, `VOLUME_FADE`, `EXPRESSION`, `EXPRESSION_FADE`, `EXPRESSION_FADE_PER_NOTE` |
+| Pan | `PAN`, `PAN_FADE` |
+| Pitch | `PITCH_SLIDE`, `OCTAVE`, `INCREMENT_OCTAVE`, `DECREMENT_OCTAVE`, `TRANSPOSE_ABS/REL`, `TUNING_ABS/REL`, `PITCH_MOD_ON/OFF`, `PITCH_SIDE_CHAIN_ON/OFF`, `PITCH_TO_VOLUME_SIDE_CHAIN_ON/OFF` |
+| Envelope | `ADSR_ATTACK_RATE`, `ADSR_DECAY_RATE`, `ADSR_SUSTAIN_LEVEL`, `ADSR_DECAY_RATE_AND_SUSTAIN_LEVEL`, `ADSR_SUSTAIN_RATE`, `ADSR_RELEASE_RATE`, `RESET_ADSR`, plus `ADSR_ATTACK/SUSTAIN/RELEASE_MODE` |
+| Modulation | `VIBRATO` and its `_DEPTH` / `_OFF` / `_DEPTH_FADE` / `_RATE_FADE` variants; the same family for `TREMOLO` and `PAN_LFO` |
+| Noise | `NOISE_CLOCK`, `NOISE_ON/OFF`, `NOISE_ON_DELAY_TOGGLE`, `NOISE_DELAY_TOGGLE` |
+| Reverb | `REVERB_ON/OFF`, `REVERB_DEPTH`, `REVERB_DEPTH_FADE` |
+| Tempo and meter | `TEMPO`, `TEMPO_FADE`, `TIME_SIGNATURE`, `MEASURE` |
+| Percussion | `DRUM_ON_V1`, `DRUM_ON_V2`, `DRUM_OFF` |
+| Voice allocation | `ALLOC_RESERVED_VOICES`, `FREE_RESERVED_VOICES`, `USE_RESERVED_VOICES`, `USE_NO_RESERVED_VOICES` |
+| Voice layering | `OVERLAY_VOICE_ON/OFF`, `OVERLAY_VOLUME_BALANCE(+_FADE)`, `ALTERNATE_VOICE_ON/OFF` |
+| Unresolved upstream | `F3_FF7`, `F3_SAGAFRO`, `FE_*_CHRONO_CROSS`, `FE_*_VAGRANT_STORY`, `FC_0B`–`FC_18` (several), `E0`–`E2`, `UNIMPLEMENTED`, `END` |
+
+Two observations that shape the work.
+
+**`EVENT_F3_FF7` exists alongside `EVENT_F3_SAGAFRO`.** Version `1_x` still contains per-game opcode
+quirks, so FF7 is not interchangeable with its version siblings even inside the same major version.
+This is `U-4` refined rather than closed.
+
+**The unresolved rows are the honest frontier.** The `FC_*`, `FE_*`, `E0`–`E2` and `UNIMPLEMENTED`
+entries are events that VGMTrans itself has not fully identified. That is the boundary of public
+knowledge, and it is precisely where our own trace-and-diff oracle (M4, §4.4) has to do original
+work rather than port existing understanding.
+
+#### What this means for the editor (R-7)
+
+The vocabulary is richer than a piano roll naively assumes: it carries real bar structure and time
+signature, fades with durations, LFO and envelope parameter lanes, and voice-layering controls. So
+the edit model should be layered — **notes and timing first**, with parameter lanes (volume, pan,
+pitch, ADSR, LFO, reverb) as a second tier. And the per-opcode "legal to write back" analysis
+required by R-7 is bounded precisely by this table.
+
+### 2.14 Known unknowns
+
+Recorded explicitly so they are not assumed away.
+
+| # | Unknown | Resolved by |
+|---|---|---|
+| ~~U-1~~ | ~~CRC-32 is over compressed or decompressed program data~~ | **Resolved in Phase 0** — it covers the compressed data (§2.2) |
+| U-2 | The byte→event **opcode table** and operand widths. The event *vocabulary* is now known (§2.13); the encoding is not | M2 |
+| U-3 | The exact tick and tempo model. Partly informed: tempo is 16-bit with a BPM conversion, and delta time is stateful (§2.13) | M2 |
+| U-4 | Whether every FF7 song is `VERSION_1_0`. VGMTrans names FF7 as `1_0`, but version `1_x` carries a **FF7-specific `F3` opcode**, so the version is not uniform across its siblings (§2.12, §2.13) | M2 |
+| U-5 | How instrument definitions map to SPU RAM, and whether the bank is relocated at load | M3 |
+| U-6 | Whether any FF7 MiniPSF contains additional data beyond the overlay | M1, over the full set |
+| U-7 | Whether the driver validates sequence size or checksums (affects patching) | M3 |
+| U-8 | Which reference player is authoritative for export validation | M8 gate G4 |
+
+### 2.15 Method: how the opcode table will be derived (M2)
+
+This section describes **procedure only**. The byte table itself is M2 work and sits behind the
+approval gate — §2.13 recorded the event *vocabulary* from source headers, and deliberately stopped
+short of the encoding.
+
+The method, in dependency order:
+
+1. **Locate the sequence in the program image.** VGMTrans exposes `isPossibleAkaoSeq(file, offset)`
+   and `guessVersion(file, offset)` (§2.13), which gives a starting heuristic. We then confirm
+   addresses against the **real driver**: under emulation, watch the driver read its own sequence
+   data, which yields the true base address rather than a guess.
+2. **Declare the table from source, not from memory.** Read VGMTrans' `LoadEventMap()` and
+   `sub_event_map` (`AkaoSeq.cpp`) and record every opcode as: byte value, event name, operand
+   width, operand meaning, and version applicability. Each row gets a source citation — the rule in
+   §2.11 applied literally.
+3. **Walk with a stateful tracing disassembler.** The walk must model what the format actually does,
+   not a simplified view: the stateful delta time (`last_delta_time`, `delta_time_overwrite`,
+   `use_one_time_delta_time`, `one_time_delta_time`), the four-deep loop stack, the pattern stack,
+   and conditional-jump destinations. **Desync is the primary detector** — a correct walk terminates
+   exactly at `EVENT_END` with empty stacks and no bytes consumed past the end. Anything else means
+   an operand width is wrong.
+4. **Diff against the real driver.** Run the PSF under the reference emulator (M3) and log SPU
+   key-on/key-off, volume and pitch writes per tick. Diff that against our decoded event stream
+   (M4, §4.4). Disagreements are resolved in favour of the driver — it cannot be wrong about itself.
+5. **Require byte-exact re-encoding.** Encode and compare (gate G2). Any opcode that cannot be
+   re-encoded exactly is recorded as such rather than silently approximated.
+6. **Record encodability per opcode, not just meaning.** For each opcode, note what is *legal to
+   write back*: valid operand ranges and the constraint that changing a duration mutates
+   `last_delta_time` for all following events (R-7, roadmap §5.5).
+7. **Treat the unresolved frontier as opaque.** For the events VGMTrans marks unidentified —
+   `FC_0B`–`FC_18`, the `FE_*` families, `E0`–`E2` — preserve the byte ranges **verbatim** through
+   the source blob and surgical-patch export. Decode only what the oracle confirms. Never invent
+   semantics to make a walk complete.
+8. **Fail loudly on unknown bytes.** An unrecognised opcode aborts with offset and context as a
+   structured, localized error (§4.8, L-9). It must never produce plausible-looking wrong notes —
+   that failure mode is the one this whole method exists to prevent.

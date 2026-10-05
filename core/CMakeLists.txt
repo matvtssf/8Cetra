@@ -1,0 +1,13 @@
+add_library(akseq_core STATIC
+  src/psf/psf_file.cpp
+)
+
+target_include_directories(akseq_core PUBLIC include)
+target_compile_features(akseq_core PUBLIC cxx_std_20)
+target_link_libraries(akseq_core PRIVATE ${AKSEQ_ZLIB_TARGET})
+
+if(MSVC)
+  target_compile_options(akseq_core PRIVATE /W4 /permissive-)
+else()
+  target_compile_options(akseq_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
