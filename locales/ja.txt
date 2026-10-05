@@ -71,3 +71,30 @@ status.transpose.refused = 移動できません: {detail}
 
 # --- errors -------------------------------------------------------------------------------
 error.load.failed = 読み込みに失敗しました: {detail}
+
+# --- status messages added when the remaining literals were routed through the catalog ------------
+status.note.clickfirst = 先に音符をクリックしてください
+status.insert.nothing = 挿入できません: 選択した音符の後に分割できるものがありません
+status.folder.unchanged = フォルダは変更していません
+status.tempo.unchanged = テンポは変更していません
+status.tempo.notnumber = テンポを変更できません: 「{text}」は数値ではありません
+status.tempo.prompt = BPM を入力して Enter（Escape で取消）
+status.length.unchanged = 長さは変更していません: すでに {ticks} ティックです
+status.snapmode.off = なし
+status.snapmode.beat = 拍
+status.snapmode.measure = 小節
+status.insert.refused = 挿入できません: {detail}
+status.delete.refused = 削除できません: {detail}
+status.move.refused = 移動できません: {detail}
+status.tempo.refused = テンポを設定できません: {detail}
+status.meter.refused = 拍子を変更できません: {detail}
+status.resize.refused = 長さを変更できません: {detail}
+status.tagcodepage = タグのコードページ: {name}
+status.locale = 表示言語: {name}
+status.playing = 再生中
+status.paused = 停止中
+status.edited = *編集中
+status.tickof = ティック {tick} / {last}
+status.bank = 音源: {name}
+status.audio = 音声: {state}
+status.hints = [ ] 音符　shift+[ ] 曲全体

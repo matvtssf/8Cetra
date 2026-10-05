@@ -93,3 +93,40 @@ status.transpose.refused = cannot move: {detail}
 # --- errors shown to the user -------------------------------------------------------------
 #. Error CODES stay stable and untranslated (docs/07 §7.4); these are the sentences beside them.
 error.load.failed = load failed: {detail}
+
+# --- status messages added when the remaining literals were routed through the catalog ------------
+status.note.clickfirst = click a note first
+status.insert.nothing = cannot insert: nothing after the selected note to split
+status.folder.unchanged = folder unchanged
+status.tempo.unchanged = tempo unchanged
+status.tempo.notnumber = tempo not changed: "{text}" is not a number
+status.tempo.prompt = type a tempo in BPM, then Enter (Escape cancels)
+status.length.unchanged = length unchanged: already {ticks} ticks
+#. The three words that follow "snap:" in the status line. They are separate keys rather than one
+#. sentence because a translator may need to reorder them.
+status.snapmode.off = off
+status.snapmode.beat = beat
+status.snapmode.measure = measure
+#. A refusal followed by the core's own explanation. Each is a WHOLE sentence with a placeholder
+#. rather than a prefix glued to a detail string, because word order differs and a translator cannot
+#. reorder half a sentence.
+status.insert.refused = cannot insert: {detail}
+status.delete.refused = cannot delete: {detail}
+status.move.refused = cannot move: {detail}
+status.tempo.refused = cannot set the tempo: {detail}
+status.meter.refused = cannot change the meter: {detail}
+status.resize.refused = cannot resize: {detail}
+status.tagcodepage = tag code page: {name}
+#. {name} is a code page identifier such as "Shift-JIS (CP932)" or "system default", left as-is: it
+#. names a technical thing, like an error code, rather than describing one.
+status.locale = locale: {name}
+#. The bottom status bar. It carries a state word, a dirty marker, the position and the key hints, and
+#. every one of them is its own entry so a translator can reorder the bar rather than guess at a
+#. format string with English inside it.
+status.playing = PLAYING
+status.paused = paused
+status.edited = *edited
+status.tickof = tick {tick} / {last}
+status.bank = bank: {name}
+status.audio = audio: {state}
+status.hints = [ ] note   shift+[ ] song

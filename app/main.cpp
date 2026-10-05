@@ -850,7 +850,7 @@ void applyLengthChangingEdit(const char* label, const std::vector<akseq::edit::S
 // pitch next to it" one keystroke; [ and ] already move pitch.
 void editNoteAtSelection(bool insert) {
   if (!g_app.loaded || g_app.selectedTrack < 0 || g_app.selectedEvent < 0) {
-    showStatus("click a note first");
+    showStatus(akseq::loc::tr("status.note.clickfirst"));
     return;
   }
   const auto track = static_cast<std::size_t>(g_app.selectedTrack);
@@ -865,13 +865,13 @@ void editNoteAtSelection(bool insert) {
     // octave change, so "insert a note here" would mostly refuse. Halving the note the user pointed
     // at is both the operation they meant and one that can almost always be done.
     if (event + 1 > g_app.seq.tracks[track].events.size()) {
-      showStatus("cannot insert: nothing after the selected note to split");
+      showStatus(akseq::loc::tr("status.insert.nothing"));
       return;
     }
     std::vector<akseq::edit::Shift> added;
     auto result = akseq::edit::insertNote(g_app.seq, track, event + 1, key, &added);
     if (!result.ok()) {
-      showStatus(std::string("cannot insert: ") + result.error.detail);
+      showStatus(akseq::loc::tr("status.insert.refused", {{"detail", result.error.detail}}));
       return;
     }
     applyLengthChangingEdit("insert note", added);
@@ -889,7 +889,7 @@ void editNoteAtSelection(bool insert) {
   std::vector<akseq::edit::Shift> added;
   auto result = akseq::edit::deleteNote(g_app.seq, track, event, &added);
   if (!result.ok()) {
-    showStatus(std::string("cannot delete: ") + result.error.detail);
+    showStatus(akseq::loc::tr("status.delete.refused", {{"detail", result.error.detail}}));
     return;
   }
   applyLengthChangingEdit("delete note", added);
@@ -911,7 +911,7 @@ void chooseFolder(HWND hwnd) {
   if (g_app.list == nullptr) return;
   const auto chosen = pickFolder(hwnd);
   if (!chosen) {
-    showStatus("folder unchanged");
+    showStatus(akseq::loc::tr("status.folder.unchanged"));
     return;
   }
   g_app.folder = *chosen;
@@ -939,7 +939,7 @@ void undoEdit() {
   if (!g_app.loaded) return;
   const auto* state = g_app.undo.undo();
   if (state == nullptr) {
-    showStatus("nothing left to undo");
+    showStatus(akseq::loc::tr("status.undo.none"));
     return;
   }
   g_app.seq = *state;
@@ -955,7 +955,7 @@ void redoEdit() {
   if (!g_app.loaded) return;
   const auto* state = g_app.undo.redo();
   if (state == nullptr) {
-    showStatus("nothing to redo");
+    showStatus(akseq::loc::tr("status.redo.none"));
     return;
   }
   g_app.seq = *state;
@@ -1067,7 +1067,7 @@ void pickNote(int screenX, int screenY) {
   }
 
   if (best == nullptr) {
-    showStatus("no note near there");
+    showStatus(akseq::loc::tr("status.selected.none"));
     return;
   }
   g_app.selectedTrack = static_cast<int>(best->track);
@@ -1086,7 +1086,7 @@ void transposeSelection(int semitones, bool wholeSong) {
     std::size_t skipped = 0;
     const std::size_t moved = akseq::edit::transposeAll(g_app.seq, semitones, &skipped);
     if (moved == 0) {
-      showStatus("nothing could move");
+      showStatus(akseq::loc::tr("status.transpose.nothing"));
       return;
     }
     applyModelChange("transpose");
@@ -1099,7 +1099,7 @@ void transposeSelection(int semitones, bool wholeSong) {
   }
 
   if (g_app.selectedTrack < 0) {
-    showStatus("click a note first (or use shift+[ / shift+] for the whole song)");
+    showStatus(akseq::loc::tr("status.transpose.clickfirst"));
     return;
   }
   const auto track = static_cast<std::size_t>(g_app.selectedTrack);
@@ -1112,7 +1112,7 @@ void transposeSelection(int semitones, bool wholeSong) {
   auto changed = akseq::edit::setNoteKeyAcrossOctaves(g_app.seq, track, g_app.selectedEvent,
                                                      currentKey + semitones, &added);
   if (!changed.ok()) {
-    showStatus(std::string("cannot move: ") + changed.error.detail);
+    showStatus(akseq::loc::tr("status.move.refused", {{"detail", changed.error.detail}}));
     return;
   }
   if (added.empty()) {
@@ -1134,7 +1134,7 @@ void transposeSelection(int semitones, bool wholeSong) {
 void exportEdited() {
   if (!g_app.loaded) return;
   if (!g_app.dirty) {
-    showStatus("nothing to export: no edits yet");
+    showStatus(akseq::loc::tr("status.export.nothing"));
     return;
   }
   const fs::path out = g_app.sourcePath.parent_path() /
@@ -1142,7 +1142,7 @@ void exportEdited() {
   auto report = akseq::edit::exportSong(g_app.sourcePath, g_app.seq, g_app.flattened, out,
                                         g_app.undo.shifts());
   if (!report.ok()) {
-    showStatus(std::string("export failed: ") + report.error.detail);
+    showStatus(akseq::loc::tr("status.export.failed", {{"detail", report.error.detail}}));
     return;
   }
   char buffer[256];
@@ -1747,17 +1747,30 @@ void drawApp(HWND hwnd, HDC target) {
   // readout ~4.8x too fast at 120 bpm / ppqn 48.)
   const double seconds =
       g_app.player ? g_app.player->secondsAtTick(static_cast<std::int32_t>(g_app.playTick)) : 0.0;
-  char transportText[320];
-  const std::string middle = !g_app.statusMessage.empty()
-                                 ? g_app.statusMessage
-                                 : ("bank: " + g_app.bankName + "   |   audio: " + g_app.audioStatus);
-  std::snprintf(transportText, sizeof(transportText),
-                "%s%s  tick %llu / %llu  |  %02d:%05.2f  |  %s  |  [ ] note   shift+[ ] song",
-                g_app.playing ? "PLAYING  " : "paused  ", g_app.dirty ? "*edited  " : "",
-                static_cast<unsigned long long>(g_app.playTick),
-                static_cast<unsigned long long>(g_app.layout.lastTick),
-                static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
-                middle.c_str());
+
+  // Composed from whole catalog entries, not one format string with English words inside it. This was
+  // the last place in the app where a sentence was built in C++ rather than read from the catalog,
+  // and it is why the Japanese build still had "[ ] note   shift+[ ] song" in the bottom bar.
+  char transportText[512];
+  char tickText[32];
+  char lastTickText[32];  std::snprintf(tickText, sizeof(tickText), "%llu",
+                static_cast<unsigned long long>(g_app.playTick));
+  std::snprintf(lastTickText, sizeof(lastTickText), "%llu",
+                static_cast<unsigned long long>(g_app.layout.lastTick));
+  char clockText[32];
+  std::snprintf(clockText, sizeof(clockText), "%02d:%05.2f", static_cast<int>(seconds) / 60,
+                seconds - 60.0 * (static_cast<int>(seconds) / 60));
+  const std::string middle =
+      !g_app.statusMessage.empty()
+          ? g_app.statusMessage
+          : (akseq::loc::tr("status.bank", {{"name", g_app.bankName}}) + "   |   " +
+             akseq::loc::tr("status.audio", {{"state", g_app.audioStatus}}));
+  const std::string transportLine =
+      std::string(g_app.playing ? akseq::loc::tr("status.playing") : akseq::loc::tr("status.paused")) +
+      "  " + (g_app.dirty ? akseq::loc::tr("status.edited") : "") + "  " +
+      akseq::loc::tr("status.tickof", {{"tick", tickText}, {"last", lastTickText}}) + "  |  " +
+      clockText + "  |  " + middle + "  |  " + akseq::loc::tr("status.hints");
+  std::snprintf(transportText, sizeof(transportText), "%s", transportLine.c_str());
 
   // Actual buttons, not hints: a keyboard-only path is undiscoverable and, as it turned out, hard
   // to exercise. Each rect is stored so the click handler uses exactly what was drawn.
@@ -1835,7 +1848,7 @@ void stopTransport(HWND hwnd) {
   KillTimer(hwnd, kPlayTimer);
   g_app.player->rewind();
   g_app.playTick = 0;
-  showStatus("stopped");
+  showStatus(akseq::loc::tr("status.stopped"));
   InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -1881,19 +1894,19 @@ void commitTempoEntry() {
   g_app.editingTempo = false;
   g_app.tempoEntry.clear();
   if (text.empty()) {
-    showStatus("tempo unchanged");
+    showStatus(akseq::loc::tr("status.tempo.unchanged"));
     return;
   }
   double bpm = 0.0;
   try {
     bpm = std::stod(text);
   } catch (...) {
-    showStatus("tempo not changed: \"" + text + "\" is not a number");
+    showStatus(akseq::loc::tr("status.tempo.notnumber", {{"text", text}}));
     return;
   }
   auto change = akseq::edit::setTempo(g_app.seq, bpm);
   if (!change.ok()) {
-    showStatus(std::string("cannot set the tempo: ") + change.error.detail);
+    showStatus(akseq::loc::tr("status.tempo.refused", {{"detail", change.error.detail}}));
     return;
   }
   applyModelChange("tempo");
@@ -1925,7 +1938,7 @@ void cycleMeter() {
   const auto target = meters[index];
   auto change = akseq::edit::setTimeSignature(g_app.seq, target.first, target.second);
   if (!change.ok()) {
-    showStatus(std::string("cannot change the meter: ") + change.error.detail);
+    showStatus(akseq::loc::tr("status.meter.refused", {{"detail", change.error.detail}}));
     return;
   }
   applyModelChange("meter");
@@ -2125,7 +2138,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         std::snprintf(current, sizeof(current), "%.2f",
                       g_app.player ? g_app.player->bpmAtTick(0) : 120.0);
         g_app.tempoEntry = current;
-        showStatus("type a tempo in BPM, then Enter (Escape cancels)");
+        showStatus(akseq::loc::tr("status.tempo.prompt"));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -2292,14 +2305,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           if (ticks == was) {
             // Nothing to do. Committing anyway would put an undo step in the history that restores
             // exactly what is already there, which is worse than useless in a list of edits.
-            showStatus("length unchanged: already " + std::to_string(was) + " ticks");
+            showStatus(akseq::loc::tr("status.length.unchanged", {{"ticks", std::to_string(was)}}));
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
           }
           auto changed = akseq::edit::setNoteDuration(g_app.seq, static_cast<std::size_t>(track),
                                                       static_cast<std::size_t>(event), ticks);
           if (!changed.ok()) {
-            showStatus(std::string("cannot resize: ") + changed.error.detail);
+            showStatus(akseq::loc::tr("status.resize.refused", {{"detail", changed.error.detail}}));
           } else {
             applyModelChange("note length");
             g_app.selectedTrack = track;
@@ -2336,7 +2349,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
               g_app.seq, static_cast<std::size_t>(track), static_cast<std::size_t>(event),
               startKey + semitones, &added);
           if (!changed.ok()) {
-            showStatus(std::string("cannot move: ") + changed.error.detail);
+            showStatus(akseq::loc::tr("status.move.refused", {{"detail", changed.error.detail}}));
           } else {
             if (added.empty()) {
               applyModelChange("drag note");
@@ -2413,7 +2426,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         } else if (ch == 0x1B) {  // Escape
           g_app.editingTempo = false;
           g_app.tempoEntry.clear();
-          showStatus("tempo unchanged");
+          showStatus(akseq::loc::tr("status.tempo.unchanged"));
         } else if (ch == L'\b') {
           if (!g_app.tempoEntry.empty()) g_app.tempoEntry.pop_back();
         } else if ((ch >= L'0' && ch <= L'9') || ch == L'.') {
@@ -2434,7 +2447,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         } else if (wParam == VK_ESCAPE) {
           g_app.editingTempo = false;
           g_app.tempoEntry.clear();
-          showStatus("tempo unchanged");
+          showStatus(akseq::loc::tr("status.tempo.unchanged"));
         } else if (wParam == VK_BACK) {
           if (!g_app.tempoEntry.empty()) g_app.tempoEntry.pop_back();
         }
@@ -2468,7 +2481,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             g_app.songTitle =
                 akseq::text::toUtf8(g_app.songTitleRaw, akseq::text::TagEncoding::SystemCodePage);
           }
-          showStatus(std::string("tag code page: ") + tagCodePageName());
+          showStatus(akseq::loc::tr("status.tagcodepage", {{"name", tagCodePageName()}}));
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
@@ -2477,7 +2490,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                                 ? akseq::loc::Locale::Japanese
                                 : akseq::loc::Locale::English;
           akseq::loc::setLocale(next);
-          showStatus(std::string("locale: ") + akseq::loc::localeName(next));
+          showStatus(akseq::loc::tr("status.locale", {{"name", akseq::loc::localeName(next)}}));
           // The title bar is set by the window itself, so it has to be re-set rather than repainted.
           SetWindowTextW(hwnd, toWide(akseq::loc::tr("app.title")).c_str());
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -2487,15 +2500,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           switch (g_app.snapMode) {
             case SnapMode::Off:
               g_app.snapMode = SnapMode::Beat;
-              showStatus("snap: beat");
+              showStatus(akseq::loc::tr("status.snap", {{"mode", akseq::loc::tr("status.snapmode.beat")}}));
               break;
             case SnapMode::Beat:
               g_app.snapMode = SnapMode::Measure;
-              showStatus("snap: measure");
+              showStatus(akseq::loc::tr("status.snap", {{"mode", akseq::loc::tr("status.snapmode.measure")}}));
               break;
             case SnapMode::Measure:
               g_app.snapMode = SnapMode::Off;
-              showStatus("snap: off");
+              showStatus(akseq::loc::tr("status.snap", {{"mode", akseq::loc::tr("status.snapmode.off")}}));
               break;
           }
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -2504,7 +2517,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case 'L':  // toggle song looping - a per-song property, and a user choice
           if (g_app.player) {
             if (!g_app.player->hasLoop()) {
-              showStatus("this song has no counted loop");
+              showStatus(akseq::loc::tr("status.looping.none"));
             } else {
               g_app.player->setLooping(!g_app.player->looping());
               showStatus(g_app.player->looping() ? "looping on" : "looping off");
@@ -2548,7 +2561,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
           if (wParam == '0') {
             g_app.notationZoom = 0;
-            showStatus("notation zoom: fit to pane");
+            showStatus(akseq::loc::tr("status.zoom.fit"));
           } else {
             const int step = (wParam == VK_OEM_PLUS) ? 10 : -10;
             if (shift) {
