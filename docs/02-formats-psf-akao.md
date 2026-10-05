@@ -1068,3 +1068,44 @@ the honest options are to extend the model or to declare the gap — which is wh
 does, with an explicit `SourceOverlay` that copies only byte ranges no decoded event claims. An
 overlay range that overlaps an event-determined byte is rejected, so a decoding regression cannot
 hide behind the copy.
+
+#### The gap, measured
+
+`akao_seq.h` now exposes `measureCoverage()`, which walks the sequence twice — once from the
+decoded model, once following **both** arms of every conditional branch — and reports the
+difference. `psfinfo --coverage` prints it per song and `--coverage-gate` asserts it.
+
+Over all 90 songs:
+
+| Measure | Bytes |
+|---|---|
+| Determined by the decoded model | 230,618 |
+| Reachable through the format's control flow | 292,788 |
+| **Unmodelled gap** | **62,170 (21.2% of reachable)** |
+| Structural (per-track index table) | 2,488 |
+| **Reachable bytes with no established opcode** | **0** |
+
+28 of 90 songs are fully modelled. The distribution is very uneven:
+
+| Song | Modelled | Reachable | Coverage |
+|---|---|---|---|
+| 417 World Crisis | 17,013 | 17,547 | 97.0% |
+| 901 The Special Pose! | 181 | 211 | 85.8% |
+| 415 The Birth of God | 5,847 | 7,812 | 74.8% |
+| 418 Staff Roll | 5,070 | 13,460 | 37.7% |
+| **416 One-Winged Angel** | **3,284** | **12,031** | **27.3%** |
+
+The `unknown reachable = 0` result is itself a strong check on the opcode table: **every one of the
+292,788 reachable bytes decodes to an opcode with an established meaning**, including all the code
+the traced walk never visits. A single wrong operand width anywhere in the table would desynchronise
+the walk and produce unknown opcodes.
+
+**The practical consequence is larger than a re-encoding inconvenience.** One-Winged Angel's model
+covers only 27% of its reachable code, so the transcription for that song — and, less severely, for
+the 62 songs with any gap — is missing events. The note counts in §2.19 (193,608 events, 75,923
+notes) are therefore a floor, not a total, and per-song figures are unreliable for the badly
+covered songs.
+
+**Gate**: `gate_decoder_coverage` asserts that every reachable byte decodes and that coverage stays
+at or above 78%. It asserts a floor rather than zero on purpose — the gap is known and real, and
+raising the floor is how closing it gets locked in. See docs/04.

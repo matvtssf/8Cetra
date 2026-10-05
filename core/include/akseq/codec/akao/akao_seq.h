@@ -121,4 +121,40 @@ struct Sequence {
 
 [[nodiscard]] const char* categoryName(Category category) noexcept;
 
+// --- byte coverage ---------------------------------------------------------
+//
+// The walk in `decodeTrack` follows ONE arm of each conditional branch. That is the right model
+// for "what this track plays", but it means the decoded model does NOT determine every byte of the
+// image: code reachable only through a conditional destination — `0xEF` CpuConditionalJump,
+// `0xF0` LoopBranch, `0xF1` LoopBreak — is never visited.
+//
+// That matters for two reasons. An encoder cannot reproduce those bytes from the model alone, and
+// notes that only execute on a later loop iteration or an alternate branch are absent from the
+// transcription.
+//
+// This measures both walks so the gap is a number rather than a belief:
+//
+//   tracedBytes    bytes the decoded model claims (union of each Event's opcode + operand extent)
+//   reachableBytes bytes reachable when conditional branches are followed BOTH ways
+//   structural     [kHeaderSize, first event byte) — the per-track index table is not a stream
+struct CoverageReport {
+  std::size_t length = 0;                // sequence length in bytes
+  std::size_t eventFirst = 0;            // first byte that can be an event
+  std::size_t structuralBytes = 0;       // index table between header and first event
+  std::size_t tracedBytes = 0;           // claimed by the decoded model
+  std::size_t reachableBytes = 0;        // claimed by a full multi-successor walk
+  std::size_t unknownReachable = 0;      // reachable offsets whose opcode has no meaning
+  std::uint32_t firstUnknownOffset = 0;  // 0 when there is none
+  bool budgetExhausted = false;          // the reachability walk hit its step budget
+
+  // Bytes reachable but not in the model: the part an encoder must preserve from the source.
+  [[nodiscard]] std::size_t unmodelledBytes() const noexcept {
+    return reachableBytes > tracedBytes ? reachableBytes - tracedBytes : 0;
+  }
+};
+
+// Requires `seq` to have been decoded from `image` (seq.offset indexes into it).
+[[nodiscard]] CoverageReport measureCoverage(std::span<const std::uint8_t> image,
+                                            const Sequence& seq);
+
 }  // namespace akseq::codec::akao

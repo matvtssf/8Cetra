@@ -585,6 +585,117 @@ std::vector<fs::path> collectMiniPsf(const fs::path& dir) {
 
 }  // namespace
 
+// How much of each sequence the decoded model actually determines.
+//
+// The decoder follows one arm of each conditional branch, so it does not reach code that only a
+// conditional destination reaches (0xEF / 0xF0 / 0xF1). This measures the gap over the whole
+// fixture set so it is a number we can act on, instead of a claim either way.
+int coverage(const fs::path& dir, bool asGate) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::size_t songs = 0;
+  std::size_t totalTraced = 0;
+  std::size_t totalReachable = 0;
+  std::size_t totalStructural = 0;
+  std::size_t totalUnknown = 0;
+  std::size_t fullyModelled = 0;
+  std::size_t worstGap = 0;
+  std::string worstSong;
+
+  std::printf("%-40s %8s %8s %8s %7s\n", "song", "traced", "reach", "gap", "cover");
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program = flatten(chain.value);
+    if (!program.ok()) continue;
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) {
+      std::printf("%-40s DECODE FAILED: %s\n", file.filename().string().c_str(),
+                  decoded.error.detail.c_str());
+      continue;
+    }
+    const auto report = akao::measureCoverage(program.value.image, decoded.value);
+
+    ++songs;
+    totalTraced += report.tracedBytes;
+    totalReachable += report.reachableBytes;
+    totalStructural += report.structuralBytes;
+    totalUnknown += report.unknownReachable;
+    if (report.unmodelledBytes() == 0) ++fullyModelled;
+    if (report.unmodelledBytes() > worstGap) {
+      worstGap = report.unmodelledBytes();
+      worstSong = file.filename().string();
+    }
+
+    const double cover = report.reachableBytes == 0
+                             ? 0.0
+                             : 100.0 * static_cast<double>(report.tracedBytes) /
+                                   static_cast<double>(report.reachableBytes);
+    // Flushed per song: if a later song faults, we still know how far we got.
+    std::printf("%-40s %8zu %8zu %8zu %6.1f%%\n", file.filename().string().c_str(),
+                report.tracedBytes, report.reachableBytes, report.unmodelledBytes(), cover);
+    std::fflush(stdout);
+  }
+
+  std::printf("\n--- totals over %zu song(s) ---\n", songs);
+  std::printf("model-determined bytes : %zu\n", totalTraced);
+  std::printf("reachable bytes        : %zu\n", totalReachable);
+  std::printf("unmodelled (gap)       : %zu  (%.1f%% of reachable)\n",
+              totalReachable - totalTraced,
+              totalReachable == 0 ? 0.0
+                                  : 100.0 * static_cast<double>(totalReachable - totalTraced) /
+                                        static_cast<double>(totalReachable));
+  std::printf("structural (index tbl) : %zu\n", totalStructural);
+  std::printf("unknown reachable      : %zu\n", totalUnknown);
+  std::printf("songs fully modelled   : %zu / %zu\n", fullyModelled, songs);
+  if (!worstSong.empty()) {
+    std::printf("largest gap            : %zu bytes (%s)\n", worstGap, worstSong.c_str());
+  }
+
+  if (!asGate) return 0;
+
+  // As a gate this asserts the two properties that must hold, and one floor that catches a
+  // regression in the walk. It deliberately does NOT assert the 21% gap is zero: the gap is a
+  // known, measured limitation of the single-path walk, and pretending otherwise by weakening the
+  // assertion is exactly what this project's verification plan forbids. When the decoder learns to
+  // follow both arms, raise the floor to lock the improvement in.
+  bool failed = false;
+  if (songs == 0) {
+    std::printf("FAIL: no song decoded\n");
+    failed = true;
+  }
+  if (totalUnknown != 0) {
+    std::printf("FAIL: %zu reachable byte(s) decode to an opcode with no established meaning\n",
+                totalUnknown);
+    failed = true;
+  }
+  if (totalReachable == 0) {
+    std::printf("FAIL: no reachable bytes measured\n");
+    failed = true;
+  } else {
+    const double tracedPercent =
+        100.0 * static_cast<double>(totalTraced) / static_cast<double>(totalReachable);
+    constexpr double kCoverageFloorPercent = 78.0;
+    if (tracedPercent < kCoverageFloorPercent) {
+      std::printf("FAIL: model coverage %.1f%% is below the %.1f%% floor\n", tracedPercent,
+                  kCoverageFloorPercent);
+      failed = true;
+    } else {
+      std::printf("PASS: coverage %.1f%% (floor %.1f%%), 0 unknown reachable opcode(s)\n",
+                  tracedPercent, kCoverageFloorPercent);
+    }
+  }
+  return failed ? 1 : 0;
+}
+
 int golden(const fs::path& dir, const fs::path& outDir) {
   if (!fs::is_directory(dir)) {
     std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
@@ -1081,6 +1192,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--coverage" || arg1 == "--coverage-gate") {
+    if (argc < 3) {
+      std::printf("error: %s needs a directory\n", arg1.c_str());
+      return 2;
+    }
+    return coverage(fs::path(argv[2]), arg1 == "--coverage-gate");
   }
   if (arg1 == "--decode") {
     if (argc < 3) {

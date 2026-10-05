@@ -386,6 +386,120 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
 
 }  // namespace
 
+CoverageReport measureCoverage(std::span<const std::uint8_t> image, const Sequence& seq) {
+  CoverageReport report;
+  report.length = seq.length;
+  if (seq.offset >= image.size() || seq.length == 0) return report;
+
+  const std::size_t available = std::min<std::size_t>(seq.length, image.size() - seq.offset);
+  const std::uint8_t* base = image.data() + seq.offset;
+
+  // What the decoded model claims: each event's opcode byte plus its operand bytes.
+  std::vector<bool> traced(available, false);
+  std::size_t eventFirst = available;
+  for (const Track& track : seq.tracks) {
+    for (const Event& e : track.events) {
+      if (e.offset < eventFirst) eventFirst = e.offset;
+      const std::size_t width = 1u + e.operandBytes;
+      for (std::size_t i = 0; i < width && e.offset + i < available; ++i) {
+        traced[e.offset + i] = true;
+      }
+    }
+  }
+  for (std::size_t i = 0; i < available; ++i) {
+    if (traced[i]) ++report.tracedBytes;
+  }
+  report.eventFirst = eventFirst;
+  report.structuralBytes = eventFirst > kHeaderSize ? eventFirst - kHeaderSize : 0;
+
+  // The full walk: from every track entry, follow BOTH arms of every conditional branch.
+  //
+  // `visited` tracks instruction starts so the walk terminates; `claimed` tracks byte ownership,
+  // because an operand byte can also be a legitimate branch destination and must still be decoded
+  // as an instruction when control reaches it.
+  std::vector<bool> visited(available, false);
+  std::vector<bool> claimed(available, false);
+  std::vector<bool> queued(available, false);
+  std::vector<std::uint32_t> worklist;
+  for (const Track& track : seq.tracks) {
+    if (track.offset < available && !queued[track.offset]) {
+      queued[track.offset] = true;
+      worklist.push_back(track.offset);
+    }
+  }
+
+  constexpr std::size_t kStepBudget = 4000000;
+  std::size_t steps = 0;
+
+  while (!worklist.empty()) {
+    const std::uint32_t cur = worklist.back();
+    worklist.pop_back();
+    if (cur >= available || visited[cur]) continue;
+    visited[cur] = true;
+    if (++steps > kStepBudget) {
+      report.budgetExhausted = true;
+      break;
+    }
+
+    const std::uint8_t op = base[cur];
+    std::size_t width = 1;
+    bool hasTarget = false;
+    std::uint32_t target = 0;
+
+    if (op > 0x99) {
+      if (op <= 0x9F) {
+        // The format leaves this range undefined, so the instruction width is unknowable and the
+        // walk cannot continue past it.
+        ++report.unknownReachable;
+        if (report.firstUnknownOffset == 0) report.firstUnknownOffset = cur;
+        claimed[cur] = true;
+        continue;
+      }
+      const OpInfo& info = kOpTable[op - 0xA0];
+      if (info.mnemonic == nullptr) {
+        ++report.unknownReachable;
+        if (report.firstUnknownOffset == 0) report.firstUnknownOffset = cur;
+        claimed[cur] = true;
+        continue;
+      }
+      width = 1u + info.operands;
+
+      // The four branch opcodes carry a 16-bit relative offset in their trailing two bytes:
+      // 0xEE alone (operands == 2), the conditional ones after a leading count byte (== 3).
+      if (op == 0xEE || op == 0xEF || op == 0xF0 || op == 0xF1) {
+        if (info.operands == 2) {
+          const std::int16_t rel = static_cast<std::int16_t>(readLe16(base + cur + 1));
+          target = static_cast<std::uint32_t>(static_cast<std::int64_t>(cur) + width + rel);
+          hasTarget = true;
+        } else if (info.operands == 3) {
+          const std::int16_t rel = static_cast<std::int16_t>(readLe16(base + cur + 2));
+          target = static_cast<std::uint32_t>(static_cast<std::int64_t>(cur) + width + rel);
+          hasTarget = true;
+        }
+      }
+    }
+
+    for (std::size_t i = 0; i < width && cur + i < available; ++i) claimed[cur + i] = true;
+
+    const auto enqueue = [&](std::uint32_t at) {
+      if (at < available && !queued[at]) {
+        queued[at] = true;
+        worklist.push_back(at);
+      }
+    };
+
+    // 0xEE is unconditional. Every other opcode, including the conditional branches, falls
+    // through as well — which is exactly the arm the single-path walk never explores.
+    if (hasTarget) enqueue(target);
+    if (op != 0xEE && op != 0xA0) enqueue(static_cast<std::uint32_t>(cur + width));
+  }
+
+  for (std::size_t i = 0; i < available; ++i) {
+    if (claimed[i]) ++report.reachableBytes;
+  }
+  return report;
+}
+
 const char* categoryName(Category category) noexcept {
   switch (category) {
     case Category::Note: return "Note";
