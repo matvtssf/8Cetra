@@ -320,6 +320,29 @@ void clampScroll(HWND hwnd) {
   g_app.scrollY = std::clamp(g_app.scrollY, 0, maxY);
 }
 
+// The song list fills the sidebar, and only the PANES are invalidated at animation rate.
+//
+// Repainting the whole window every frame meant the parent's double-buffered BitBlt painted over the
+// list box 60 times a second, which is what made the song list flicker and become unusable. Two
+// fixes: WS_CLIPCHILDREN on the main window so the parent's DC excludes its children at all, and
+// invalidating only the region that actually changes.
+void layoutSidebar(HWND hwnd) {
+  if (g_app.list == nullptr) return;
+  RECT rc{};
+  GetClientRect(hwnd, &rc);
+  const int top = 40;
+  const int height = std::max(static_cast<int>(rc.bottom) - top - kTransportHeight - 8, 60);
+  SetWindowPos(g_app.list, nullptr, 12, top, kSidebarWidth - 24, height,
+               SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void invalidatePanes(HWND hwnd) {
+  RECT rc{};
+  GetClientRect(hwnd, &rc);
+  RECT panes{kSidebarWidth, 0, rc.right, rc.bottom};
+  InvalidateRect(hwnd, &panes, FALSE);
+}
+
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
 
 // --- two-pane geometry (docs/09) ---------------------------------------------------------
@@ -1196,7 +1219,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_CREATE: {
       g_app.list = CreateWindowExW(
           0, L"LISTBOX", L"",
-          WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+          WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_CLIPSIBLINGS,
           12, 40, kSidebarWidth - 24, 600, hwnd, reinterpret_cast<HMENU>(1), nullptr, nullptr);
       HFONT listFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
@@ -1220,10 +1243,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_SIZE: {
-      if (g_app.list != nullptr) {
-        MoveWindow(g_app.list, 12, 40, kSidebarWidth - 24,
-                   std::max<int>(static_cast<int>(HIWORD(lParam)) - 52, 60), TRUE);
-      }
+      layoutSidebar(hwnd);
       clampScroll(hwnd);
       return 0;
     }
@@ -1272,7 +1292,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             clampScroll(hwnd);
           }
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        invalidatePanes(hwnd);
       }
       return 0;
     }
@@ -1585,9 +1605,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   wc.lpszClassName = L"AkaoSequencerWindow";
   if (RegisterClassExW(&wc) == 0) return 1;
 
-  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Akao Sequencer", WS_OVERLAPPEDWINDOW,
-                              CW_USEDEFAULT, CW_USEDEFAULT, 1440, 900, nullptr, nullptr, instance,
-                              nullptr);
+  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Akao Sequencer",
+                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                              1440, 900, nullptr, nullptr, instance, nullptr);
   if (hwnd == nullptr) return 1;
 
   ShowWindow(hwnd, SW_SHOW);
