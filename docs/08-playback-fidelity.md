@@ -324,3 +324,32 @@ Measured on the real export afterwards:
 `tests/playback_window.cpp` [6] renders a **looping** sequence with a window longer than its loop and
 asserts the envelope falls and the tail is silent — the case that was broken, and one the earlier tests
 could not reach because their sequences did not loop.
+### 8.10.3 Two clocks
+
+The live path renders in device-sized chunks; the WAV export renders the whole song in one call. Test
+[7] in `tests/playback_window.cpp` asks whether the result depends on the chunk size — because if it
+does, the exported file is not what the user heard.
+
+**It did.** The first difference was at frame 176411 of 264600: **4.000 s in**, which is exactly the
+fade's start, and 168400 samples differed.
+
+The cause is one variable doing two jobs:
+
+| | `framesRendered_` | `elapsedFrames_` |
+|---|---|---|
+| what it means | position on the **cue timeline** | how much has been **played** |
+| a loop wrap | **rewinds** it — the notes after a wrap are the ones at the loop point | must **not** rewind |
+| used by | cue scheduling, loop detection | the declared length, the fade, the end of the song, the chunk budget |
+
+The declared `length` and `fade` are wall-clock properties of the song, not of where the sequencer's
+cursor happens to be, so every wrap was moving the fade. The fix before this one captured the buffer's
+start frame at the top of the call — right for one big render, still wrong for a chunked one, since each
+chunk then takes its own incorrect origin.
+
+A seek sets **both**: it moves the playhead *and* uses up that much of the window. Moving only one would
+make the ending depend on where the user clicked.
+
+The lesson generalises past this bug: *a variable that means "a position" is not always a variable that
+means "elapsed time"*, and the two only coincide when nothing ever rewinds. This is the same family as
+the loop point that was a byte offset in a tick variable and the auto-scroll that compared ticks to
+pixels — three times now, the units or the clock, not the arithmetic.
