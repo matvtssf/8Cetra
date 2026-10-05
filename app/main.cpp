@@ -29,6 +29,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
+#include "akseq/config/settings.h"
 #include "akseq/text/encoding.h"
 #include "akseq/view/song_layout.h"
 
@@ -103,6 +104,8 @@ struct AppState {
   fs::path sourcePath;
   std::string songTitle;     // the tag's `title`, DECODED for display
   std::string songTitleRaw;  // the same tag's bytes, so changing the code page needs no reload
+  fs::path settingsPath;     // where settings were read from and will be written back to
+  int startupSong = -1;      // the song to open at launch, from the settings
   int selectedTrack = -1;
   // -1 means "no note selected", which is a real state and has to be representable: deleting a note
   // leaves nothing selected, and an unsigned sentinel would silently read as event 0 - the first
@@ -149,6 +152,9 @@ struct AppState {
   RECT arrangementPane{};             // written by paneRects(), read by drawing AND hit-testing
   RECT notationPane{};
   int dividerY = 0;                   // client y of the divider's top edge; 0 means "not placed yet"
+  // The divider as a percentage of the pane area, which is what gets SAVED: a pixel offset would put
+  // the split in a different musical place on a different-sized window.
+  int dividerPercent = 42;
   bool draggingDivider = false;
   int arrangementScrollY = 0;
   int arrangementScrollX = 0;
@@ -447,6 +453,122 @@ const wchar_t* uiFace() {
   return akseq::loc::locale() == akseq::loc::Locale::Japanese ? L"Meiryo UI" : L"Segoe UI";
 }
 
+// --- where settings live ----------------------------------------------------------------
+//
+// %APPDATA% first, because that is where a Windows application's settings belong, with a fallback
+// beside the executable. The fallback is not decoration: a portable install has no business writing to
+// the user profile, and a confined or read-only environment cannot - and a settings feature that
+// silently fails to save is worse than none, because it looks like it worked.
+fs::path executableDirectory() {
+  wchar_t buffer[MAX_PATH] = {};
+  const DWORD length = GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+  if (length == 0) return fs::current_path();
+  return fs::path(std::wstring(buffer, length)).parent_path();
+}
+
+fs::path preferredSettingsPath() {
+  // The wide API rather than getenv, so a profile path with non-ASCII characters in it does not
+  // depend on the process code page.
+  wchar_t appData[MAX_PATH] = {};
+  const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+  if (length > 0 && length < MAX_PATH) {
+    return fs::path(appData) / "AkaoSequencer" / "settings.txt";
+  }
+  return executableDirectory() / "akseq-settings.txt";
+}
+
+fs::path fallbackSettingsPath() { return executableDirectory() / "akseq-settings.txt"; }
+
+const char* tagCodePageSettingName() {
+  switch (g_tagCodePage) {
+    case TagCodePage::ShiftJis:
+      return "shift-jis";
+    case TagCodePage::Utf8:
+      return "utf-8";
+    default:
+      return "system";
+  }
+}
+
+void applyTagCodePageSetting(const std::string& name) {
+  if (name == "shift-jis") {
+    g_tagCodePage = TagCodePage::ShiftJis;
+  } else if (name == "utf-8") {
+    g_tagCodePage = TagCodePage::Utf8;
+  } else {
+    g_tagCodePage = TagCodePage::System;
+  }
+}
+
+// Read the settings, preferring the first path and falling back to the second when the first holds no
+// file at all. A file that EXISTS but cannot be read is reported rather than silently replaced.
+akseq::config::Settings readStartupSettings(HWND* /*unused*/, fs::path& chosen) {
+  chosen = preferredSettingsPath();
+  auto loaded = akseq::config::loadSettings(chosen);
+  if (loaded.ok()) {
+    std::error_code ec;
+    if (std::filesystem::exists(chosen, ec)) return loaded.value;
+  }
+  const fs::path fallback = fallbackSettingsPath();
+  auto second = akseq::config::loadSettings(fallback);
+  if (second.ok()) {
+    std::error_code ec;
+    if (std::filesystem::exists(fallback, ec)) {
+      chosen = fallback;
+      return second.value;
+    }
+  }
+  return akseq::config::Settings{};
+}
+
+// Write the settings, falling back to the executable's directory when the preferred path cannot be
+// written. Returns the path actually used, so the app can say where its settings went.
+fs::path writeSettings(const akseq::config::Settings& settings) {
+  const fs::path preferred = preferredSettingsPath();
+  if (akseq::config::saveSettings(preferred, settings).ok()) return preferred;
+  const fs::path fallback = fallbackSettingsPath();
+  if (akseq::config::saveSettings(fallback, settings).ok()) return fallback;
+  return {};
+}
+
+// Snapshot the live state as settings. Called on exit, which is the one moment the values are final.
+akseq::config::Settings currentSettings(HWND hwnd) {
+  akseq::config::Settings s;
+  s.locale = akseq::loc::localeName(akseq::loc::locale());
+  s.tagCodePage = tagCodePageSettingName();
+  s.songFolder = g_app.folder.string();
+  s.lastSong = g_app.current;
+  s.notationZoom = g_app.notationZoom;
+  s.arrangementZoom = g_app.arrangementZoom;
+  if (g_app.player) s.loop = g_app.player->looping();
+
+  // The NORMAL placement, not the current rectangle: saving a maximized window's rect would restore
+  // it maximized-sized but un-maximized, which is how a window ends up larger than the screen.
+  WINDOWPLACEMENT placement{};
+  placement.length = sizeof(placement);
+  if (GetWindowPlacement(hwnd, &placement)) {
+    s.windowMaximized = placement.showCmd == SW_SHOWMAXIMIZED;
+    const RECT& r = placement.rcNormalPosition;
+    s.windowX = r.left;
+    s.windowY = r.top;
+    s.windowW = r.right - r.left;
+    s.windowH = r.bottom - r.top;
+  }
+
+  // The divider as a percentage, so it means the same musical position in a different window size.
+  RECT rc{};
+  if (GetClientRect(hwnd, &rc)) {
+    const int top = kHeaderHeight;
+    const int bottom = static_cast<int>(rc.bottom) - kTransportHeight;
+    if (bottom > top) {
+      s.dividerPercent = std::clamp((g_app.dividerY - top) * 100 / (bottom - top),
+                                    akseq::config::kMinDividerPercent,
+                                    akseq::config::kMaxDividerPercent);
+    }
+  }
+  return s;
+}
+
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
 
 // A scrollbar: a track with a thumb whose length is the visible fraction and whose position is the
@@ -524,7 +646,7 @@ Panes paneRects(HWND hwnd) {
   const int bottom = rc.bottom - kTransportHeight;
 
   int split = g_app.dividerY;
-  if (split == 0) split = top + (bottom - top) * 42 / 100;  // default: arrangement 42%
+  if (split == 0) split = top + (bottom - top) * g_app.dividerPercent / 100;
   const int low = top + kMinPaneHeight;
   const int high = bottom - kDividerHeight - kMinPaneHeight;
   if (high > low) split = std::clamp(split, low, high);
@@ -1609,8 +1731,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
       }
       if (!g_app.songs.empty()) {
-        SendMessageW(g_app.list, LB_SETCURSEL, 0, 0);
-        loadSong(0);
+        // Reopen the song the user was last on. Only honoured when the folder also came from the
+        // settings: an index means nothing against a different collection, and a command-line folder
+        // is an instruction for this run.
+        int start = 0;
+        if (g_app.startupSong >= 0 && g_app.startupSong < static_cast<int>(g_app.songs.size())) {
+          start = g_app.startupSong;
+        }
+        SendMessageW(g_app.list, LB_SETCURSEL, start, 0);
+        loadSong(start);
       }
       // The list box is the only focusable child, so Windows gives it focus — which means the
       // transport shortcuts (space, arrows, home, PgUp/PgDn) went to the list and never reached the
@@ -2114,6 +2243,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_DESTROY:
+      // Save before quitting, and report where it went: a settings file the user cannot find is a
+      // settings file they cannot fix.
+      if (g_app.loaded || g_app.current >= 0) {
+        const fs::path written = writeSettings(currentSettings(hwnd));
+        if (!written.empty()) g_app.settingsPath = written;
+      }
       KillTimer(hwnd, kPlayTimer);
       PostQuitMessage(0);
       return 0;
@@ -2132,17 +2267,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   // this seam exists to prevent.
   akseq::text::setSystemCodePageDecoder(&decodeSystemCodePage);
 
+  // Settings first, so the locale and the tag code page are in force before anything is drawn or
+  // decoded. A command-line folder still wins over the saved one: an explicit argument is an
+  // instruction for this run, and silently ignoring it would make the app unusable for testing.
+  const akseq::config::Settings startup = readStartupSettings(nullptr, g_app.settingsPath);
+  akseq::loc::setLocale(startup.locale == "ja" ? akseq::loc::Locale::Japanese
+                                               : akseq::loc::Locale::English);
+  applyTagCodePageSetting(startup.tagCodePage);
+
   // An optional folder argument, so the app can be pointed at any PSF collection — and so an edit
   // can be tested against a copy rather than the user's own files. A MiniPSF's export lands beside
   // its source (its `_lib` must be adjacent), so this also keeps test exports out of the fixtures.
   g_app.folder = fs::path(L"FF7PSF");
+  bool folderFromCommandLine = false;
   if (commandLine != nullptr && commandLine[0] != L'\0') {
     std::wstring text(commandLine);
     const std::size_t first = text.find_first_not_of(L" \t\"");
     if (first != std::wstring::npos) {
       std::size_t last = text.find_last_not_of(L" \t\"");
       g_app.folder = fs::path(text.substr(first, last - first + 1));
+      folderFromCommandLine = true;
     }
+  }
+  if (!folderFromCommandLine && !startup.songFolder.empty()) {
+    g_app.folder = fs::path(startup.songFolder);
+    g_app.startupSong = startup.lastSong;
   }
   std::error_code ec;
   if (!fs::is_directory(g_app.folder, ec)) {
@@ -2164,11 +2313,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   if (RegisterClassExW(&wc) == 0) return 1;
 
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, toWide(akseq::loc::tr("app.title")).c_str(),
-                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                              1440, 900, nullptr, nullptr, instance, nullptr);
+                              WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                              startup.windowX >= 0 ? startup.windowX : CW_USEDEFAULT,
+                              startup.windowY >= 0 ? startup.windowY : CW_USEDEFAULT,
+                              startup.windowW, startup.windowH, nullptr, nullptr, instance, nullptr);
   if (hwnd == nullptr) return 1;
 
-  ShowWindow(hwnd, SW_SHOW);
+  // The saved divider percentage, applied before the first paint so the panes open where they were.
+  g_app.dividerPercent = startup.dividerPercent;
+  g_app.notationZoom = startup.notationZoom;
+  g_app.arrangementZoom = startup.arrangementZoom;
+  if (g_app.player) g_app.player->setLooping(startup.loop);
+
+  ShowWindow(hwnd, startup.windowMaximized ? SW_SHOWMAXIMIZED : SW_SHOW);
   UpdateWindow(hwnd);
 
   MSG msg{};

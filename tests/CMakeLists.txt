@@ -41,7 +41,11 @@ endif()
 add_executable(encoding encoding.cpp)
 target_link_libraries(encoding PRIVATE akseq_core)
 
-foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding)
+# Persisted settings. Fixture-free, and it touches the filesystem only in its own temp directory.
+add_executable(settings settings.cpp)
+target_link_libraries(settings PRIVATE akseq_core)
+
+foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding settings)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -56,6 +60,7 @@ add_test(NAME edit_undo COMMAND edit_undo)
 add_test(NAME song_layout COMMAND song_layout)
 add_test(NAME loc_catalog COMMAND loc_catalog)
 add_test(NAME encoding COMMAND encoding)
+add_test(NAME settings COMMAND settings)
 
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped
