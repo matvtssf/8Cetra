@@ -47,8 +47,15 @@ add_subdirectory(tests)
 
 # The desktop application. Guarded so a headless or non-Windows build of the core and the gates
 # does not need a GUI toolchain: `cmake -DAKSEQ_NO_APP=ON`.
+#
+# Also excluded under AKSEQ_NO_CHIP: the app IS a player, so without the player there is nothing for
+# it to drive. Skipping the target says that plainly, where building it and failing to link would
+# have blamed the linker for a configuration choice.
 option(AKSEQ_NO_APP "Build without the desktop application" OFF)
-if(NOT AKSEQ_NO_APP AND WIN32)
+if(AKSEQ_NO_CHIP AND NOT AKSEQ_NO_APP)
+  message(STATUS "akseq: app skipped - it needs the player, which AKSEQ_NO_CHIP removes")
+endif()
+if(NOT AKSEQ_NO_APP AND WIN32 AND NOT AKSEQ_NO_CHIP)
   add_subdirectory(app)
 endif()
 

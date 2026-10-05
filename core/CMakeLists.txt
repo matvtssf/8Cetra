@@ -40,4 +40,15 @@ if(NOT AKSEQ_NO_CHIP)
   # The player is part of akseq_core and calls into the SPU engine, so the dependency is PUBLIC:
   # anything linking akseq_core and using the player needs akseq_chip's objects too.
   target_link_libraries(akseq_core PUBLIC akseq_chip)
+else()
+  # Tell the code, not just the build, that the player is absent.
+  #
+  # This was the missing half of the escape hatch. Skipping the chip and player SOURCES left every
+  # caller of akseq::play still compiled, so a -DAKSEQ_NO_CHIP=ON tree failed to link psfinfo and
+  # the app — which defeats the point of an escape hatch: it is supposed to keep the tree usable
+  # when one layer is broken, not to move the breakage from a build error to a link error.
+  #
+  # PUBLIC because tools/ and app/ consume akseq_core and must see it too.
+  target_compile_definitions(akseq_core PUBLIC AKSEQ_NO_CHIP=1)
+  message(STATUS "akseq: AKSEQ_NO_CHIP is ON - the chip, the player and their callers are excluded")
 endif()

@@ -15,7 +15,9 @@
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/view/piano_roll.h"
+#ifndef AKSEQ_NO_CHIP
 #include "akseq/play/player.h"
+#endif
 #include "akseq/edit/song_edit.h"
 #include "akseq/emu/mips.h"
 #include "akseq/emu/machine.h"
@@ -1215,6 +1217,7 @@ int pianoRoll(const fs::path& path, const fs::path& outPath) {
 // Render a song to a WAV file through the SPU engine, and report whether it actually contains
 // audio. Written for verification: "it produced a file" is not evidence, so this measures peak and
 // RMS and fails if the result is silent.
+#ifndef AKSEQ_NO_CHIP
 int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds) {
   auto chain = loadChain(path);
   if (!chain.ok()) {
@@ -1310,6 +1313,7 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   std::printf("PASS: audio produced\n");
   return 0;
 }
+#endif  // AKSEQ_NO_CHIP
 
 // Edit a song and write it out as a PSF, then PROVE the export is surgical: reload the written file,
 // decode it, and check that the only bytes that changed are the ones the edit was supposed to
@@ -1563,6 +1567,7 @@ int histogram(const fs::path& dir) {
 // Per-song tempo: the raw operand and the BPM it converts to, plus how long the song runs. Exists
 // because the tempo conversion is easy to get wrong in a way that is invisible in the event dump —
 // reading one byte of a two-byte operand produced a plausible-looking but completely wrong BPM.
+#ifndef AKSEQ_NO_CHIP
 int tempoReport(const fs::path& dir) {
   if (!fs::is_directory(dir)) {
     std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
@@ -1608,6 +1613,7 @@ int tempoReport(const fs::path& dir) {
               withTempo, total, akseq::play::PlayerOptions{}.defaultBpm);
   return 0;
 }
+#endif  // AKSEQ_NO_CHIP
 
 int main(int argc, char** argv) {
   if (argc < 2) {
@@ -1641,7 +1647,13 @@ int main(int argc, char** argv) {
       std::printf("error: --tempo needs a directory\n");
       return 2;
     }
+#ifdef AKSEQ_NO_CHIP
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so the player (and with "
+                "it the tempo report) was not compiled in\n");
+    return 2;
+#else
     return tempoReport(fs::path(argv[2]));
+#endif
   }
   if (arg1 == "--histogram") {
     if (argc < 3) {
@@ -1664,7 +1676,15 @@ int main(int argc, char** argv) {
     }
     const fs::path out = argc > 3 ? fs::path(argv[3]) : fs::path();
     const double seconds = argc > 4 ? std::strtod(argv[4], nullptr) : 1.0e9;
+#ifdef AKSEQ_NO_CHIP
+    (void)out;
+    (void)seconds;
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so the player was not "
+                "compiled in and there is nothing to render with\n");
+    return 2;
+#else
     return renderSong(fs::path(argv[2]), out, seconds);
+#endif
   }
   if (arg1 == "--pianoroll") {
     if (argc < 3) {
