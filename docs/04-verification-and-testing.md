@@ -146,6 +146,26 @@ The parser will be handed malformed input. Required behaviour is **never crash**
 Every rejection path returns a structured, localized error — not an assert, not a silent
 fallback.
 
+**Status: green as of M1** (`tests/psf_robustness.cpp`, 23 checks, needs no fixtures).
+Verified: empty and sub-header input; bad signature; version bytes `0x00` and `0x02`; lying
+reserved-area and program-size fields; program size above the spec limit; CRC mismatch; data that
+is not a zlib stream (*with a valid CRC*, so decompression is what fails); a truncated zlib
+stream; non-`PS-X EXE` programs; wrong EXE magic; an EXE whose text section runs past its own
+buffer; a `_lib` naming a missing file; a **`_lib` cycle**, which returns `LibDepthExceeded`
+rather than recursing forever; and **5,000 deterministic fuzz mutants** (byte flips, truncations,
+appended noise) handled without a crash.
+
+Two lessons from writing it, both worth keeping:
+
+1. **A test that cannot set up its own fixtures must fail loudly.** The first version swallowed
+   directory-creation failures and then reported the resulting `cannot open` errors as though the
+   *container* had misbehaved. A test-environment problem looked exactly like a product bug. This
+   is the same hazard as a silently skipping gate (§4.5), and it is why fixture setup is now
+   asserted rather than assumed.
+2. **Do not assume the platform temp directory is writable.** A process spawned under a
+   restricted build environment can be denied it even when the interactive shell is allowed.
+   Scratch output goes to a relative directory, overridable via `argv[1]`.
+
 ## 4.9 Test pyramid
 
 | Level | Scope | Examples |

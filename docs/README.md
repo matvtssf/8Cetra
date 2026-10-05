@@ -1,6 +1,6 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved. Milestone M1 (PSF container) implemented, gate G1 green.**
+**Status: Phase 0 (design) approved. Milestone M1 (PSF container) complete — gates G1 and robustness both green. M2 next.**
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -79,6 +79,8 @@ recollection that was never checked.
 | M1 | CRC claim re-tested on the user's own files | **91/91** stored CRC-32 values match the CRC computed over the *compressed* program. U-1 is now confirmed empirically, not only against a reference implementation |
 | M1 | Tag encoding examined in real files | Every one of the 90 MiniPSFs carries a non-standard **`utf8=1`** tag, so tag-text encoding is *signalled* rather than guessed. Refines 07-localization §7.8 |
 | M1 | Re-compression behaviour measured on real data | Re-deflating at level 6 yields *different* sizes (e.g. 1184 → 1195 bytes), confirming that byte-identical export requires preserve-original-stream mode. Gate G1's two-mode design is validated by data, not assumption |
+
+| M1 | Robustness gate (malformed input, §4.8) | **23 checks green.** 17 malformed-input cases each return the correct structured error code; a `_lib` cycle returns `LibDepthExceeded` instead of recursing forever; 5,000 deterministic fuzz mutants handled without crashing. Needs no fixtures, so unlike G1 it runs on any machine. Two lessons recorded in §4.8: a test that cannot build its own fixtures must fail loudly, and the platform temp directory is not reliably writable to a spawned process |
 
 ## The one-paragraph summary
 
