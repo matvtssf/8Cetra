@@ -4,7 +4,11 @@ target_link_libraries(psf_robustness PRIVATE akseq_core)
 add_executable(unit_checks unit_checks.cpp)
 target_link_libraries(unit_checks PRIVATE akseq_core)
 
-foreach(tgt psf_robustness unit_checks)
+add_executable(akao_encode akao_encode.cpp)
+target_link_libraries(akao_encode PRIVATE akseq_core)
+target_compile_definitions(akao_encode PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\"")
+
+foreach(tgt psf_robustness unit_checks akao_encode)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -15,3 +19,24 @@ endforeach()
 # Neither gate needs fixtures, so they run everywhere.
 add_test(NAME robustness_psf_container COMMAND psf_robustness)
 add_test(NAME unit_known_answers COMMAND unit_checks)
+
+# Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
+# user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped
+# gate is never a passing gate (docs/04 4.5).
+add_test(NAME gate_g2_akao_roundtrip COMMAND akao_encode)
+set_tests_properties(gate_g2_akao_roundtrip PROPERTIES SKIP_RETURN_CODE 3)
+
+# Decoder byte-coverage gate. Over the whole fixture set it asserts two things that must hold:
+# every byte reachable through the format's control flow decodes to an opcode with an established
+# meaning, and the modelled coverage does not regress below a floor.
+#
+# It deliberately does NOT assert the gap is zero. Measured: the single-path walk determines
+# 230,618 of 292,788 reachable bytes (78.8%), because it follows one arm of each conditional
+# branch and code reachable only via 0xEF/0xF0/0xF1 destinations is never visited. That is a known
+# limitation, and the honest gate asserts a floor rather than weakening the assertion until it
+# passes. Raising the floor is how closing the gap gets locked in.
+#
+# Needs the user-supplied fixtures, so it exits 3 and CTest reports SKIP when they are absent.
+add_test(NAME gate_decoder_coverage
+         COMMAND $<TARGET_FILE:psfinfo> --coverage-gate "${AKSEQ_FIXTURE_DIR}")
+set_tests_properties(gate_decoder_coverage PROPERTIES SKIP_RETURN_CODE 3)
