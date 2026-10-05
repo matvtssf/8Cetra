@@ -135,6 +135,9 @@ struct AppState {
   RECT bpmRect{};     // clickable: the sequence's tempo
   RECT folderRect{};  // clickable: choose the song folder
   RECT wavRect{};     // clickable: render the song to a WAV
+  // Zoom buttons, one pair per pane. The keyboard has had Ctrl+- and Ctrl+= all along and nothing
+  // said so; a control nobody can find is not a control.
+  RECT arrZoomOut{}, arrZoomIn{}, notaZoomOut{}, notaZoomIn{};
   // The help overlay (F1). The controls that matter most are the readouts themselves - the BPM, the
   // meter, the ruler - and nothing in the app said so. A README is not where someone looks while
   // using the program.
@@ -1651,6 +1654,28 @@ void drawApp(HWND hwnd, HDC target) {
     SelectClipRgn(target, nullptr);
     DeleteObject(arrClip);
 
+    // The arrangement pane's own zoom pair, in its ruler strip just left of its scrollbar.
+    {
+      HGDIOBJ f = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+      const int bw = 20;
+      const int bh = kArrangementRulerHeight - 4;
+      const int by = arr.top + 2;
+      const int right = arr.right - kScrollBarThickness - 6;
+      g_app.arrZoomIn = RECT{right - bw, by, right, by + bh};
+      g_app.arrZoomOut = RECT{g_app.arrZoomIn.left - bw - 2, by, g_app.arrZoomIn.left - 2, by + bh};
+      auto zoomButton = [&](const RECT& r, const wchar_t* glyph) {
+        HBRUSH b = CreateSolidBrush(RGB(40, 46, 60));
+        FillRect(target, &r, b);
+        DeleteObject(b);
+        SetTextColor(target, RGB(200, 212, 234));
+        RECT t = r;
+        DrawTextW(target, glyph, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      };
+      zoomButton(g_app.arrZoomOut, L"\x2212");
+      zoomButton(g_app.arrZoomIn, L"+");
+      SelectObject(target, f);
+    }
+
     // The upper pane's own vertical scrollbar, drawn last so it sits above the rows.
     {
       RECT track{arr.right - kScrollBarThickness, rulerBottom, arr.right, arr.bottom};
@@ -1853,6 +1878,28 @@ void drawApp(HWND hwnd, HDC target) {
 
   SelectClipRgn(target, nullptr);
   DeleteObject(clip);
+
+  // The notation pane's zoom pair, in the ruler strip above the roll.
+  {
+    HGDIOBJ f = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+    const int bw = 18;
+    const int bh = kNotationRulerHeight - 2;
+    const int by = nota.top + 1;
+    const int right = nota.right - kScrollBarThickness - 6;
+    g_app.notaZoomIn = RECT{right - bw, by, right, by + bh};
+    g_app.notaZoomOut = RECT{g_app.notaZoomIn.left - bw - 2, by, g_app.notaZoomIn.left - 2, by + bh};
+    auto zoomButton = [&](const RECT& r, const wchar_t* glyph) {
+      HBRUSH b = CreateSolidBrush(RGB(40, 46, 60));
+      FillRect(target, &r, b);
+      DeleteObject(b);
+      SetTextColor(target, RGB(200, 212, 234));
+      RECT t = r;
+      DrawTextW(target, glyph, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    };
+    zoomButton(g_app.notaZoomOut, L"\x2212");
+    zoomButton(g_app.notaZoomIn, L"+");
+    SelectObject(target, f);
+  }
 
   // The lower pane's scrollbars: vertical for the pitch range, horizontal for the song once the
   // notation is zoomed wider than the pane.
@@ -2278,6 +2325,28 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       }
       if (hit(g_app.redoRect)) {
         redoEdit();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      // The zoom buttons live in the panes' own ruler strips, so they are tested before the pane
+      // content. Each pane zooms itself: the arrangement's summaries get wider, the notation's notes
+      // get wider, and neither should move because the other changed.
+      if (hit(g_app.arrZoomIn) || hit(g_app.arrZoomOut) || hit(g_app.notaZoomIn) ||
+          hit(g_app.notaZoomOut)) {
+        const int step = (hit(g_app.arrZoomIn) || hit(g_app.notaZoomIn)) ? 10 : -10;
+        if (hit(g_app.arrZoomIn) || hit(g_app.arrZoomOut)) {
+          g_app.arrangementZoom = std::clamp(g_app.arrangementZoom + step, 25, 800);
+          showStatus(akseq::loc::tr("status.zoom.arrangement",
+                                    {{"percent", std::to_string(g_app.arrangementZoom)}}));
+        } else {
+          // 0 means "fit to the pane", which is a real state rather than a zoom level, so the first
+          // click starts from 100 rather than from zero.
+          const int from = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+          g_app.notationZoom = std::clamp(from + step, 25, 800);
+          showStatus(akseq::loc::tr("status.zoom.notation",
+                                    {{"percent", std::to_string(g_app.notationZoom)}}));
+        }
+        clampScroll(hwnd);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
