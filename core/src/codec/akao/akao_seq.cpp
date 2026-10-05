@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
@@ -535,6 +536,57 @@ std::string timestampText(const Sequence& seq) {
   // buf currently reads "19YY-MM-DD HH:MM:SS"; the year is printed as 0x19 followed by the BCD
   // year, which is exactly the VGMTrans convention (0x1900 + year_bcd).
   return buf;
+}
+
+namespace {
+
+void appendLine(std::string& out, const char* format, ...) {
+  char buf[256];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(buf, sizeof(buf), format, args);
+  va_end(args);
+  out += buf;
+  out += '\n';
+}
+
+}  // namespace
+
+std::string toText(const Sequence& seq, bool includeEvents) {
+  std::string out;
+  out.reserve(includeEvents ? std::size_t{1} << 20 : std::size_t{512});
+
+  appendLine(out, "akao-sequence");
+  appendLine(out, "id %u", seq.id);
+  appendLine(out, "size 0x%X", seq.size);
+  appendLine(out, "reverb %u", seq.reverbType);
+  appendLine(out, "length 0x%X", seq.length);
+  appendLine(out, "timestamp %s", timestampText(seq).c_str());
+  appendLine(out, "ppqn %d", seq.ppqn);
+  appendLine(out, "trackBits 0x%06X", seq.trackBits);
+  appendLine(out, "tracks %zu", seq.tracks.size());
+  appendLine(out, "notes %zu", seq.noteCount);
+
+  for (std::size_t ti = 0; ti < seq.tracks.size(); ++ti) {
+    const Track& track = seq.tracks[ti];
+    appendLine(out,
+               "track %zu offset 0x%X events %zu endTick %d resolution %s loopPoint 0x%X "
+               "notesBeforeOctave %zu",
+               ti + 1, track.offset, track.events.size(), track.endTick,
+               track.reachedEnd ? "end" : (track.loops ? "loop" : "unresolved"), track.loopPoint,
+               track.notesBeforeOctave);
+    if (!includeEvents) continue;
+
+    for (const Event& e : track.events) {
+      appendLine(out,
+                 "event t=%zu off=0x%X op=0x%02X tick=%d cat=%s name=%s d=%d dur=%d key=%d "
+                 "op1=%d sop=%d target=0x%X raw=%02X%02X%02X",
+                 ti + 1, e.offset, e.opcode, e.tick, categoryName(e.category), e.mnemonic,
+                 e.deltaTime, e.duration, e.key, e.operand, e.signedOperand, e.target, e.raw[0],
+                 e.raw[1], e.raw[2]);
+    }
+  }
+  return out;
 }
 
 }  // namespace akseq::codec::akao

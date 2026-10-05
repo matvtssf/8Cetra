@@ -28,3 +28,8 @@ FF7PSF/
 # Scratch / reconnaissance
 /scratch/
 psf-robustness-scratch/
+
+# Decoded event-stream goldens: these transcribe the music, so they are generated locally and
+# never committed (dossier D9). Only tests/decode-digest.txt - hashes and names - is committed.
+tests/goldens/
+*.events.txt

@@ -66,3 +66,11 @@ set_tests_properties(gate_g1_psf_container PROPERTIES SKIP_RETURN_CODE 3)
 add_test(NAME gate_m2_akao_decode
          COMMAND psfinfo --decode "${AKSEQ_FIXTURE_DIR}")
 set_tests_properties(gate_m2_akao_decode PROPERTIES SKIP_RETURN_CODE 3)
+
+# Gate M2 goldens: a committed digest of each song's canonical event stream. The event streams
+# themselves are a transcription of the music and are never committed (D9); the digest is 9 KB
+# and is what makes a decoding regression visible and attributable to one song.
+add_test(NAME gate_m2_golden_digest
+         COMMAND psfinfo --digest "${AKSEQ_FIXTURE_DIR}"
+                                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/decode-digest.txt")
+set_tests_properties(gate_m2_golden_digest PROPERTIES SKIP_RETURN_CODE 3)

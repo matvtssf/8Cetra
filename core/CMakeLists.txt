@@ -1,4 +1,5 @@
 add_library(akseq_core STATIC
+  src/base/sha256.cpp
   src/psf/psf_file.cpp
   src/codec/akao/akao_seq.cpp
 )

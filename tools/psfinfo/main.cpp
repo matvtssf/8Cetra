@@ -12,6 +12,7 @@
 // Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped, never "pass").
 
 #include "akseq/psf/psf_file.h"
+#include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
 
 #include <algorithm>
@@ -19,7 +20,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -534,6 +537,202 @@ int decodeDir(const fs::path& dir, bool verbose) {
   return failed == 0 ? 0 : 1;
 }
 
+// ---------------------------------------------------------------------------
+// Goldens and content digests (the M2 regression net)
+//
+// The full event stream is a transcription of the music, so it must never be committed
+// (dossier D9). What *is* committable is a digest of it: 90 lines of hash and file name, no
+// musical content. A digest change localises a decoding regression to one song, and the full
+// dump can then be regenerated locally to diff.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool decodeOne(const fs::path& file, akao::Sequence& outSeq, std::string& outError) {
+  auto chain = loadChain(file);
+  if (!chain.ok()) {
+    outError = std::string("chain: ") + codeName(chain.error.code) + ": " + chain.error.detail;
+    return false;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    outError = "flatten: " + program.error.detail;
+    return false;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    outError = std::string("decode: ") + codeName(decoded.error.code) + ": " + decoded.error.detail;
+    return false;
+  }
+  outSeq = std::move(decoded.value);
+  return true;
+}
+
+std::vector<fs::path> collectMiniPsf(const fs::path& dir) {
+  std::vector<fs::path> files;
+  for (const auto& entry : fs::directory_iterator(dir)) {
+    if (!entry.is_regular_file()) continue;
+    if (lowered(entry.path().extension().string()) == ".minipsf") files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  return files;
+}
+
+}  // namespace
+
+int golden(const fs::path& dir, const fs::path& outDir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::error_code ec;
+  fs::create_directories(outDir, ec);
+  if (ec) {
+    std::printf("error: cannot create %s (%s)\n", outDir.string().c_str(), ec.message().c_str());
+    return 2;
+  }
+
+  std::printf("writing event-stream goldens to %s\n\n", outDir.string().c_str());
+  std::printf("NOTE: these files transcribe the music and must not be committed (dossier D9).\n"
+              "      Commit the digest from --digest instead.\n\n");
+
+  std::size_t written = 0;
+  for (const auto& file : files) {
+    akao::Sequence seq;
+    std::string error;
+    if (!decodeOne(file, seq, error)) {
+      fail(file.filename().string(), error);
+      continue;
+    }
+    std::string name = file.stem().string();
+    for (char& c : name) {
+      if (c == ':' || c == '/' || c == '\\' || c == '*') c = '_';
+    }
+    const fs::path out = outDir / (name + ".events.txt");
+    std::ofstream stream(out, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+      fail(file.filename().string(), "cannot write " + out.string());
+      continue;
+    }
+    const std::string text = akao::toText(seq, true);
+    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (!stream.good()) {
+      fail(file.filename().string(), "short write on " + out.string());
+      continue;
+    }
+    ++written;
+  }
+
+  std::printf("\n----------------------------------------\n");
+  std::printf("goldens : %zu written, %d failed\n", written, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}
+
+int digest(const fs::path& dir, const fs::path& reference) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  // Compute a digest of the canonical event-stream text for every song.
+  std::vector<std::pair<std::string, std::string>> computed;  // name -> hash
+  std::size_t failed = 0;
+  for (const auto& file : files) {
+    akao::Sequence seq;
+    std::string error;
+    if (!decodeOne(file, seq, error)) {
+      fail(file.filename().string(), error);
+      ++failed;
+      continue;
+    }
+    computed.emplace_back(file.filename().string(),
+                          akseq::base::Sha256::hexOf(akao::toText(seq, true)));
+  }
+
+  if (reference.empty()) {
+    std::printf("# AKAO decode digest - one SHA-256 per song over its canonical event stream.\n");
+    std::printf("# Contains no musical content: hashes and file names only (dossier D9).\n");
+    std::printf("# Regenerate against your own fixture set:\n");
+    std::printf("#   psfinfo --digest <fixtureDir> tests/decode-digest.txt\n");
+    for (const auto& [name, hash] : computed) {
+      std::printf("%s  %s\n", hash.c_str(), name.c_str());
+    }
+    return failed == 0 ? 0 : 1;
+  }
+
+  // Bootstrap: if the reference does not exist, write it.
+  if (!fs::exists(reference)) {
+    std::ofstream out(reference, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::printf("error: cannot create %s\n", reference.string().c_str());
+      return 2;
+    }
+    out << "# AKAO decode digest - one SHA-256 per song over its canonical event stream.\n"
+           "# Contains no musical content: hashes and file names only (dossier D9).\n"
+           "# Regenerate:  psfinfo --digest <fixtureDir> tests/decode-digest.txt\n";
+    for (const auto& [name, hash] : computed) out << hash << "  " << name << '\n';
+    std::printf("created %s with %zu entries; re-run to verify\n", reference.string().c_str(),
+                computed.size());
+    return failed == 0 ? 0 : 1;
+  }
+
+  // Verify against the committed reference.
+  std::map<std::string, std::string> expected;
+  {
+    std::ifstream in(reference);
+    if (!in) {
+      std::printf("error: cannot read %s\n", reference.string().c_str());
+      return 2;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty() || line[0] == '#') continue;
+      const std::size_t split = line.find("  ");
+      if (split == std::string::npos) continue;
+      expected[line.substr(split + 2)] = line.substr(0, split);
+    }
+  }
+
+  std::printf("M2 digest check against %s\n\n", reference.string().c_str());
+  for (const auto& [name, hash] : computed) {
+    const auto it = expected.find(name);
+    if (it == expected.end()) {
+      fail(name, "not present in the reference digest");
+    } else if (it->second != hash) {
+      fail(name, "digest changed: " + it->second.substr(0, 16) + "... -> " + hash.substr(0, 16) +
+                     "...  (regenerate the goldens locally and diff)");
+    } else {
+      pass(name + " " + hash.substr(0, 16) + "...");
+    }
+  }
+  for (const auto& [name, hash] : expected) {
+    bool present = false;
+    for (const auto& [n, h] : computed) {
+      if (n == name) {
+        present = true;
+        break;
+      }
+    }
+    if (!present) fail(name, "in the reference digest but absent from the fixture set");
+  }
+
+  std::printf("\n----------------------------------------\n");
+  std::printf("digest: %d matched, %d failed\n", g_pass, g_fail);
+  if (g_fail == 0) std::printf("M2 GOLDEN DIGEST GREEN\n");
+  return (g_fail == 0 && failed == 0) ? 0 : 1;
+}
+
 void usage() {
   std::printf(
       "psfinfo -- inspect PSF1 files and decode AKAO sequences\n\n"
@@ -541,6 +740,8 @@ void usage() {
       "  psfinfo --disasm <file>       decode the AKAO sequence and dump the event stream\n"
       "  psfinfo --verify <dir>        acceptance gate G1 (container round-trip)\n"
       "  psfinfo --decode <dir>        acceptance gate M2 (AKAO decode) over every .minipsf\n"
+      "  psfinfo --digest <dir> [ref]  content digest per song; verifies against [ref] if given\n"
+      "  psfinfo --golden <dir> <out>  write per-song event-stream dumps (do NOT commit these)\n"
       "  psfinfo --help                this text\n\n"
       "Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped)\n");
 }
@@ -581,6 +782,20 @@ int main(int argc, char** argv) {
     }
     const bool verbose = (argc > 3 && std::string(argv[3]) == "--verbose");
     return decodeDir(fs::path(argv[2]), verbose);
+  }
+  if (arg1 == "--digest") {
+    if (argc < 3) {
+      std::printf("error: --digest needs a directory\n");
+      return 2;
+    }
+    return digest(fs::path(argv[2]), argc > 3 ? fs::path(argv[3]) : fs::path{});
+  }
+  if (arg1 == "--golden") {
+    if (argc < 4) {
+      std::printf("error: --golden needs a fixture directory and an output directory\n");
+      return 2;
+    }
+    return golden(fs::path(argv[2]), fs::path(argv[3]));
   }
   return info(fs::path(arg1));
 }

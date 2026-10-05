@@ -111,6 +111,14 @@ struct Sequence {
 // "1996-12-18 22:46:34" from the BCD timestamp, or "unknown" if the fields are not valid BCD.
 [[nodiscard]] std::string timestampText(const Sequence& seq);
 
+// Deterministic, reviewable text rendering: stable ordering and integer formatting only, with no
+// locale or floating-point dependence, so a content digest over it detects any change in decoding.
+//
+// With `includeEvents` false this is a compact per-track summary. With it true the output is a
+// **transcription of the music** — which means it must never be committed (dossier D9). Only a
+// digest of it may be.
+[[nodiscard]] std::string toText(const Sequence& seq, bool includeEvents);
+
 [[nodiscard]] const char* categoryName(Category category) noexcept;
 
 }  // namespace akseq::codec::akao

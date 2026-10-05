@@ -1,6 +1,6 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved. M1 (PSF container) complete; M2 (AKAO decode) decoding complete, text goldens outstanding — gates G1, robustness and M2 all green. M3 (reference emulator) next.**
+**Status: Phase 0 (design) approved. M1 (PSF container) and M2 (AKAO decode) complete — five gates green. M3 (reference emulator) next.**
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -84,6 +84,9 @@ recollection that was never checked.
 
 | M2 | AKAO opcode table declared from source and verified by decoding | **Gate M2 green: all 90 songs, 1244 tracks, 193,608 events, 75,923 notes; zero unknown opcodes, zero desyncs.** The table came from VGMTrans `LoadEventMap()` plus `readEvent()` operand widths, and is recorded at 02-formats §2.16. Terminations: 119 tracks at `End`, 1125 at a loop point |
 | M2 | Operand interpretation corrected after a spot check | The obvious shortcut — treating every two-byte operand as a little-endian word — is **wrong** for `Vibrato`, `Tremolo`, `PanLfo`, `TimeSignature` and several fades, which pack independent single-byte fields. Operand *widths* were right (so the walk was correct), but values were misreported. The decoder now hands over raw bytes and interpretation is per opcode. Confirmed by `TimeSignature` decoding to `ticksPerBeat 48, beatsPerMeasure 4` — 48 being exactly the PPQN, i.e. 4/4 |
+
+| M2 | Golden regression net designed around D9 | The full event stream is a **transcription of the music** — 90 songs produce **21.8 MB** of note-level text, which must never be committed. What is committed instead is `tests/decode-digest.txt`: one SHA-256 per song over its canonical serialization, ~9 KB, no musical content. **Falsified deliberately** — corrupting one hash makes the gate fail `89 matched, 1 failed` with a non-zero exit, so it is not vacuous. See 04-verification §4.6 |
+| M2 | SHA-256 primitive added and checked against published vectors | `akseq::base::Sha256` verified against all five FIPS 180-4 vectors, including the one-million-character case, plus chunked-versus-one-shot agreement (where buffering bugs actually live). See `tests/unit_checks.cpp` |
 
 ## The one-paragraph summary
 

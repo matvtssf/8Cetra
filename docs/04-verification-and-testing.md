@@ -108,17 +108,36 @@ round-trip test that reports success is the most dangerous artifact this project
 
 ## 4.6 Golden masters
 
-Derived artifacts are stored as **hashes and structured text**, not as audio or binary blobs:
+Golden artifacts split into two tiers, and the split is forced by decision D9.
 
-| Artifact | Stored as |
-|---|---|
-| Decompressed program image | SHA-256 per song |
-| Decoded event stream | Text (track, tick, voice, note, velocity) — diffable in review |
-| Rendered audio | SHA-256, with the render settings recorded alongside |
-| SPU register write log | Text, sampled or windowed to bound size |
+| Tier | Artifact | Where it lives |
+|---|---|---|
+| **Committed** | A content digest per song — 90 lines of SHA-256 plus file name, ~9 KB | `tests/decode-digest.txt` |
+| **Local only** | The full canonical event stream per song, as text | `tests/goldens/`, git-ignored |
+| **Committed** | Fixture manifest: names, sizes, SHA-256 | `tests/fixtures.manifest` |
 
-Storing the event stream as text is deliberate: a regression appears as a readable diff in code
-review, which is how a wrong operand width gets noticed by a human.
+**Why the split.** The full event stream is a *transcription of the music*. All 90 songs produce
+**21.8 MB** of note-level text — exactly the material D9 forbids us to redistribute, so it must
+never be committed. The digest over that same text is ~9 KB, contains no musical content, and
+still catches every decoding change.
+
+This is the general rule for the project: **derived content that is a transcription or a sample
+stays local; only hashes, counts and source code are committed.**
+
+**Why digests still work.** The digest is taken over a canonical serialization — stable ordering,
+integer formatting only, and no locale or floating-point influence — so any change in decoding
+moves it. A mismatch names the exact song, after which:
+
+```
+psfinfo --golden FF7PSF tests/goldens     # regenerate locally, then diff two files
+```
+
+**Verified by falsification, not assumed.** Corrupting a single stored hash makes the gate fail
+with `89 matched, 1 failed` and a non-zero exit. A gate that cannot fail is not a gate.
+
+Storing a human-reviewable text form remains deliberate: when a digest moves, the diff is what
+tells the reviewer whether the change was a fix or a regression — which is how a wrong operand
+width gets noticed by a person rather than by a checksum.
 
 ## 4.7 Determinism rules
 
