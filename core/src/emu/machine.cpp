@@ -217,13 +217,18 @@ std::uint32_t Machine::readIo(std::uint32_t address) {
 
 // SPUSTAT (1F801DAE). Per PSXSPX: bits 0-5 hold the low bits of the transfer address, bit 6 is
 // the IRQ flag, bit 10 is the data-transfer busy flag, and bits 11-15 mirror SPUCNT.
+//
+// Only the SPUCNT mirror is reported, so that bits 0..10 stay constant. The driver's transfer
+// path samples SPUSTAT *before* starting a transfer and then waits for its low eleven bits to
+// return to that same value:
+//
+//   0x800366EC  lhu   $a1, 0x01AE($v0)   ; baseline sample
+//   0x80036818  beq   $v0, $a1, +0x14    ; wait until it matches the baseline again
+//
+// Reporting a live transfer address or a latched IRQ flag makes that comparison unsatisfiable,
+// which is exactly the timeout the driver was printing ("wait (dmaf clear/W)").
 std::uint16_t Machine::spuStatus() const noexcept {
-  std::uint16_t status = 0;
-  status |= static_cast<std::uint16_t>((spuTransferAddress_ >> 3) & 0x3Fu);
-  if ((iStat_ & (1u << 9)) != 0) status |= 0x0040u;  // SPU IRQ pending
-  if (spuTransferActive_) status |= 0x0400u;         // bit 10: transfer busy
-  status |= static_cast<std::uint16_t>(spuRegs_[spuRegisterIndex(kSpuCntAddress)] & 0xF800u);
-  return status;
+  return static_cast<std::uint16_t>(spuRegs_[spuRegisterIndex(kSpuCntAddress)] & 0xF800u);
 }
 
 // A transfer started by setting SPUCNT bits 4/5 finishes after a short delay and raises the SPU
