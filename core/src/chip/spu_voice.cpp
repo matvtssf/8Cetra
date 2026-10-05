@@ -14,32 +14,47 @@ std::int32_t applyVolume(std::int32_t sample, std::int32_t volume) noexcept {
   return (sample * volume) >> 15;
 }
 
+namespace {
+
+// The fixed-volume field is 15 bits (bits 0-14) and SIGNED, with bit 14 as the sign. Casting it to
+// int16_t would NOT sign-extend it, because the sign bit of the field is bit 14 and the sign bit of
+// int16_t is bit 15 — 0x4000 would come out as +16384 instead of -16384. The field has to be widened
+// first and then re-interpreted as a 16-bit value shifted up by one: (field << 1) as int16, >> 1.
+[[nodiscard]] inline std::int32_t signed15(std::uint16_t field) noexcept {
+  const std::int32_t shifted = static_cast<std::int32_t>(field & 0x7FFFu) << 1;
+  const std::int16_t widened = static_cast<std::int16_t>(shifted);
+  return static_cast<std::int32_t>(widened) >> 1;
+}
+
+[[nodiscard]] inline std::int32_t clampLevel(std::int32_t level) noexcept {
+  if (level > 0x7FFF) return 0x7FFF;
+  if (level < -0x8000) return -0x8000;
+  return level;
+}
+
+}  // namespace
+
 VoiceVolume VoiceVolume::fromRegister(std::uint16_t word) noexcept {
   VoiceVolume volume;
   if ((word & 0x8000u) != 0) {
-    // Sweep mode. The sweep generator is a second envelope and is out of M6 scope; the register's
-    // starting level is approximated by the fixed-mode reading of the same bits, and the value is
-    // documented as an approximation rather than presented as the hardware's sweep behaviour.
+    // Sweep mode: bit 15 is the sweep flag, so bit 14 in this word is the sweep's *phase* bit and is
+    // not part of any level. The sweep generator is a second envelope and is out of M6 scope.
     //
-    // [S1] gives sweep shift as bits 7-11, which overlaps the step field at bits 0-1; the bit map
-    // on the same page is self-inconsistent, so no attempt is made to decode the sweep rate here.
-    const std::uint16_t magnitude = static_cast<std::uint16_t>(word & 0x7FFFu);
-    const std::int32_t value = static_cast<std::int32_t>(magnitude) - 0x4000;
-    volume.level = (value * 2) & ~1;
-    // (The odd trailing bit is meaningless; normalise so a sweep-derived level is always even, as
-    // an internal level can be.)
-    if (volume.level > 0x7FFF) volume.level = 0x7FFF;
-    if (volume.level < -0x8000) volume.level = -0x8000;
+    // What is done here is the minimum that keeps the value in range and keeps a sweep register from
+    // silently reading as full-scale silence: the current level is left at 0 until the sweep is told
+    // to do something. That is a stand-in, not a model of the hardware, and it is recorded as such in
+    // the report rather than dressed up as an implementation. [S1] is also self-inconsistent about
+    // the sweep fields (it gives the shift as bits 7-11, which overlaps the step bits 0-1), so no
+    // attempt is made to decode a sweep rate.
+    volume.level = 0;
     return volume;
   }
 
-  // Fixed mode: sign-extend the low 15 bits (bit 14 is the sign) and double into the internal
-  // 16-bit level. See the volume uncertainty note in spu_voice.h: this makes +3FFFh unity gain,
-  // which is the reading hardware-tested emulators agree on; [S1]'s "volume/2" wording cannot be
-  // reconciled with its own "15 bits" bit map, so it is recorded as uncertain.
-  const std::int32_t field = static_cast<std::int32_t>(static_cast<std::int16_t>(word & 0x7FFFu));
-  volume.level = field << 1;
-  if (volume.level > 0x7FFF) volume.level = 0x7FFF;
+  // Fixed mode: the low 15 bits are a signed field and the internal level is that value doubled. See
+  // the volume uncertainty note in spu_voice.h: this makes +3FFFh unity gain, which is the reading
+  // hardware-tested emulators agree on; [S1]'s "volume/2" wording cannot be reconciled with its own
+  // "15 bits" bit map, so it is recorded as uncertain.
+  volume.level = clampLevel(signed15(word) * 2);
   return volume;
 }
 

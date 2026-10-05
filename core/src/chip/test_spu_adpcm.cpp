@@ -1,12 +1,18 @@
 // Akao Sequencer — known-answer tests for SPU ADPCM block decoding.
 //
 // The oracle here is arithmetic done by hand from the published algorithm (spu_adpcm.h cites the
-// sources), never the decoder's own output: each expected array below was derived independently and
-// the derivation for the first samples of every case is written out in the comments. The decoder is
-// then required to reproduce them.
+// sources), never the decoder's own output. Every expected array below was derived independently, and
+// the derivation of the first samples of each case is written out in the comments so a reader can
+// check the data against the code without running anything.
 //
 // This is the most important test in the chip layer: a decoder that is subtly wrong still produces
 // plausible audio, which is exactly the failure mode docs/04 §4.1 is about.
+//
+// The predictor is the split-product form:
+//     pred = ((old * pos) >> 6) + ((older * neg) >> 6)
+// with (pos, neg) = (0,0), (60,0), (115,-52), (98,-55), (122,-60). See spu_adpcm.cpp for why this
+// form and not a single rounded division, and note in particular that the two products are TRUNCATED
+// SEPARATELY: rounding them together changes samples 3..27 of case B and every value in case A.
 
 #include <array>
 #include <cstdint>
@@ -27,7 +33,7 @@ struct CoefficientPair {
   std::int32_t negative;
 };
 
-// shift/filter, the 16 raw bytes, history in, 28 expected samples, history out.
+// header, flags, 14 data bytes, history in, 28 expected samples, history out.
 struct Vector {
   const char* name;
   std::uint8_t header;
@@ -70,97 +76,94 @@ void runVector(const Vector& vector) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Case A — a full block, all 28 samples, shift 8, filter 4.
+// Case A — the five filters isolated. shift 0, history (1000,-500), nibbles
+// 3,4,5,6,7,E,D,C,B,A,9,8,... (packed low nibble first, so the bytes are 0x43, 0x65, ...).
 //
-// Header 0x48: low nibble 8 = shift, high nibble 4 = filter. Flags 0x00.
-// Hand derivation of the first three samples (expected[0] = 343, expected[1] = 237,
-// expected[2] = 81):
-//   old=392, older=465, nibbles 2, -3, -3, ...
-//   s0 = (2 << 12) >> 8 = 32 ; pred = (392*122)>>6 + (465*-60)>>6 = 747 - 436 = 311 ; 32+311 = 343
-//   s1 = (-3 << 12) >> 8 = -48 ; pred = (343*122)>>6 + (392*-60)>>6 = 653 - 368 = 285 ; -48+285 = 237
-//   s2 = -48 ; pred = (237*122)>>6 + (343*-60)>>6 = 451 - 322 = 129 ; -48+129 = 81
+// First sample for each filter, by hand (shift 0 means the raw term is the nibble << 12 = 3 << 12 =
+// 12288):
+//   filter 0: 12288 + ((1000*0)>>6)   + ((-500*0)>>6)   = 12288 +     0 +     0 = 12288
+//   filter 1: 12288 + ((1000*60)>>6)  + ((-500*0)>>6)   = 12288 +   937 +     0 = 13225
+//   filter 2: 12288 + ((1000*115)>>6) + ((-500*-52)>>6) = 12288 +  1796 +   406 = 14490
+//   filter 3: 12288 + ((1000*98)>>6)  + ((-500*-55)>>6) = 12288 +  1531 +   429 = 14248
+//   filter 4: 12288 + ((1000*122)>>6) + ((-500*-60)>>6) = 12288 +  1906 +   468 = 14662
+// Those five values are the coefficient table made visible: no two filters may agree on sample 0.
 // ---------------------------------------------------------------------------------------------
-const Vector kCaseA = {
-    "A: shift 8 filter 4, history (392,465)",
-    0x48,
-    0x00,
-    {0xD2, 0x4D, 0xEF, 0xF0, 0xE3, 0x3C, 0x1F, 0xED, 0xF4, 0x2F, 0x2E, 0xEF, 0xE3, 0x13},
-    392,
-    465,
-    {343,  237,  81,   -5,   -102, -223, -331, -438, -477, -532, -632, -659, -681, -666,
-     -680, -705, -643, -582, -524, -422, -346, -233, -137, -76,  31,   98,   204,  312},
-    312,
-    204,
-};
+const std::array<std::uint8_t, 14> kCaseAData = {0x43, 0x65, 0xE7, 0xCD, 0xAB, 0x89, 0x67,
+                                                 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89};
 
-// ---------------------------------------------------------------------------------------------
-// Case B — the five filters, isolated. shift 0, history (1000,-500), nibbles
-// 3,4,5,6,7,E,D,C,B,A,9,8,7,6,5,4,3,2,1,0,F,E,D,C,B,A,9,8  (packed low nibble first).
-//
-// Hand derivation of sample 0 for each filter (shift 0, so the raw term is nibble << 12):
-//   B0 filter 0: pred = 0 + 0 = 0                                  ; 12288 + 0 = 12288
-//   B1 filter 1: pred = (1000*60)>>6 + 0 = 937                     ; 12288 + 937 = 13225
-//   B2 filter 2: pred = (1000*115)>>6 + (-500*-52)>>6 = 1796 + 406 = 2202 ; 12288+2202 = 14490
-//   B3 filter 3: pred = (1000*98)>>6 + (-500*-55)>>6 = 1531 + 429  = 1960 ; 12288+1960 = 14248
-//   B4 filter 4: pred = (1000*122)>>6 + (-500*-60)>>6 = 1906 + 468 = 2374 ; 12288+2374 = 14662
-// ---------------------------------------------------------------------------------------------
-const Vector kCaseB0 = {
-    "B0: shift 0 filter 0", 0x00, 0x00,
-    {0x43, 0x65, 0xE7, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89},
-    1000, -500,
-    {12288, 16384, 20480, 24576, 28672, -8192, -12288, -16384, -20480, -24576, -28672, -32768,
-     28672, 24576, 20480, 16384, 12288, 8192, 4096, 0, -4096, -8192, -12288, -16384, -20480,
-     -24576, -28672, -32768},
+const Vector kCaseA0 = {
+    "A0: filter 0", 0x00, 0x00, kCaseAData, 1000, -500,
+    {12288, 16384, 20480, 24576, 28672, -8192, -12288, -16384, -20480, -24576, -28672, -32768, 28672,
+     24576, 20480, 16384, 12288, 8192, 4096, 0, -4096, -8192, -12288, -16384, -20480, -24576, -28672,
+     -32768},
     -32768, -28672};
 
-const Vector kCaseB1 = {
-    "B1: shift 0 filter 1", 0x10, 0x00,
-    {0x43, 0x65, 0xE7, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89},
-    1000, -500,
+const Vector kCaseA1 = {
+    "A1: filter 1", 0x10, 0x00, kCaseAData, 1000, -500,
     {13225, 28782, 32767, 32767, 32767, 22527, 8831, -8105, -28079, -32768, -32768, -32768, -2048,
      22656, 32767, 32767, 32767, 32767, 32767, 30719, 24703, 14967, 1743, -14750, -32768, -32768,
      -32768, -32768},
     -32768, -32768};
 
-const Vector kCaseB2 = {
-    "B2: shift 0 filter 2", 0x20, 0x00,
-    {0x43, 0x65, 0xE7, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89},
-    1000, -500,
-    {14490, 32767, 32767, 32767, 32767, 24062, 4324, -28166, -32768, -32768, -32768, -32768,
-     -3584, 32767, 32767, 32767, 32767, 32767, 32767, 32254, 27236, 14540, -8292, -32768, -32768,
-     -32768, -32768, -32768},
+const Vector kCaseA2 = {
+    "A2: filter 2", 0x20, 0x00, kCaseAData, 1000, -500,
+    {14490, 32767, 32767, 32767, 32767, 24062, 4324, -28166, -32768, -32768, -32768, -32768, -3584,
+     32767, 32767, 32767, 32767, 32767, 32767, 32254, 27236, 14540, -8292, -32768, -32768, -32768,
+     -32768, -32768},
     -32768, -32768};
 
-const Vector kCaseB3 = {
-    "B3: shift 0 filter 3", 0x30, 0x00,
-    {0x43, 0x65, 0xE7, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89},
-    1000, -500,
-    {14248, 32767, 32767, 32767, 32767, 13822, -19284, -32768, -32768, -32768, -32768, -32768,
-     6656, 32767, 32767, 32767, 32767, 30206, 22188, 8016, -10890, -31757, -32768, -32768, -32768,
-     -32768, -32768, -32768},
+const Vector kCaseA3 = {
+    "A3: filter 3", 0x30, 0x00, kCaseAData, 1000, -500,
+    {14248, 32767, 32767, 32767, 32767, 13822, -19284, -32768, -32768, -32768, -32768, -32768, 6656,
+     32767, 32767, 32767, 32767, 30206, 22188, 8016, -10890, -31757, -32768, -32768, -32768, -32768,
+     -32768, -32768},
     -32768, -32768};
 
-const Vector kCaseB4 = {
-    "B4: shift 0 filter 4", 0x40, 0x00,
-    {0x43, 0x65, 0xE7, 0xCD, 0xAB, 0x89, 0x67, 0x45, 0x23, 0x01, 0xEF, 0xCD, 0xAB, 0x89},
-    1000, -500,
-    {14662, 32767, 32767, 32767, 32767, 23550, 1884, -32768, -32768, -32768, -32768, -32768,
-     -3072, 32767, 32767, 32767, 32767, 32767, 32767, 31742, 25692, 11024, -15361, -32768, -32768,
-     -32768, -32768, -32768},
+const Vector kCaseA4 = {
+    "A4: filter 4", 0x40, 0x00, kCaseAData, 1000, -500,
+    {14662, 32767, 32767, 32767, 32767, 23550, 1884, -32768, -32768, -32768, -32768, -32768, -3072,
+     32767, 32767, 32767, 32767, 32767, 32767, 31742, 25692, 11024, -15361, -32768, -32768, -32768,
+     -32768, -32768},
     -32768, -32768};
 
 // ---------------------------------------------------------------------------------------------
-// Case C — history feedback. shift 0, filter 0, history (0,0).
-// Nibbles, low nibble first, read straight out of the bytes 88 77 11 00...:
-//   -8, -8, 7, 7, 1, 1, then zeros.
-//   s0: raw nibble -8 -> (-8 << 12) as int16 = -32768 ; -32768 >> 0 = -32768
-//   s1: same                                                              = -32768
-//   s2: raw nibble +7 -> (7 << 12) = 28672                                = +28672
-//   s3: same (the high nibble of the same byte)                           = +28672
-//   s4/s5: nibble +1 -> 4096
-//   s6..27: zero nibbles and filter 0, so exactly 0 forever.
-// Note that the raw nibble -8 at shift 0 does NOT produce -32768 by scaling -8 down; the 16-bit sign
-// extension happens before the shift, which is the published behaviour ("16b sign extend + scale").
+// Case B — a full block, all 28 samples, shift 8, filter 4. Header 0x48: low nibble 8 = shift, high
+// nibble 4 = filter. Flags 0x00. Nibbles 2, -3, -3, 4, -1, -2, 0, -1, 3, -2, -4, 3, -1, 1, ...
+//
+// Hand derivation (old=392, older=465):
+//   s0: nibble  2 -> (2 << 12) >> 8 = 32      pred = ((392*122)>>6) + ((465*-60)>>6) = 747 - 436 = 311
+//                                             -> 32 + 311 = 343
+//   s1: nibble -3 -> (-3 << 12) >> 8 = -48    pred = ((343*122)>>6) + ((392*-60)>>6) = 653 - 368 = 285
+//                                             -> -48 + 285 = 237
+//   s2: nibble -3 -> -48                      pred = ((237*122)>>6) + ((343*-60)>>6) = 451 - 322 = 129
+//                                             -> -48 + 129 = 81
+//   s3: nibble  4 -> (4 << 12) >> 8 = 64      pred = ((81*122)>>6) + ((237*-60)>>6) = 154 - 223 = -69
+//                                             -> 64 - 69 = -5
+// s3 is the sample that separates the two candidate predictors: the single-rounded-division variant
+// computes -10 + -222 = -232 and lands on -4, while the split-product variant computes -69 and lands
+// on -5, which is the asserted value. Four hand-derived values, covering every branch of the
+// decoder's design decisions.
+// ---------------------------------------------------------------------------------------------
+const Vector kCaseB = {
+    "B: shift 8 filter 4, history (392,465)", 0x48, 0x00,
+    {0xD2, 0x4D, 0xEF, 0xF0, 0xE3, 0x3C, 0x1F, 0xED, 0xF4, 0x2F, 0x2E, 0xEF, 0xE3, 0x13},
+    392, 465,
+    {343,  237,  81,   -5,   -102, -223, -331, -438, -477, -532, -632, -659, -681, -666,
+     -680, -705, -643, -582, -524, -422, -346, -233, -137, -76,  31,   98,   204,  312},
+    312, 204};
+
+// ---------------------------------------------------------------------------------------------
+// Case C — history feedback, shift 0, filter 0, history (0,0). Nibbles read straight out of the bytes
+// 88 77 11 00..., low nibble first: -8, -8, 7, 7, 1, 1, then zeros.
+//   s0: (-8 << 12) as int16 = -32768, >> 0 = -32768
+//   s1: same                                = -32768
+//   s2: (7 << 12)                           = +28672
+//   s3: same (high nibble of the same byte) = +28672
+//   s4/s5: (1 << 12)                        = +4096
+//   s6..27: zero nibbles with filter 0      = exactly 0 for ever
+// The raw nibble -8 at shift 0 giving -32768 (not -32768 by scaling) is the published 16-bit sign
+// extension happening before the shift.
+// ---------------------------------------------------------------------------------------------
 const Vector kCaseC = {
     "C: shift 0 filter 0, history (0,0)", 0x00, 0x00,
     {0x88, 0x77, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
@@ -178,22 +181,33 @@ const Vector kCaseE = {
      1157, 560, 22, -444, -916, -1379, -1763, -2061, -2293, -2456, -2477, -2364, -2249, -2136},
     -2136, -2249};
 
-// Case F — saturation of the accumulator rather than wraparound. filter 4, shift 0, history at the
-// extremes. Hand derivation of sample 0: (7 << 12) >> 0 = 28672;
-//   pred = (32767*122)>>6 + (-32768*-60)>>6 = 62462 + 30720 = 93182; 28672 + 93182 = 121854,
-//   clamped to +32767. Sample 2 of the vector has nibble 7 -> -32768, so the clamp must work in the
-//   negative direction too:
-//   pred = (32767*122)>>6 + (32767*-60)>>6 = 62462 - 30720 = 31742; -32768 + 31742 = -1026.
+// ---------------------------------------------------------------------------------------------
+// Case F — saturation, filter 4, shift 0, history (32767, -32768), all nibbles 7.
+//
+// Hand derivation. Note the sign of the `older` term carefully: `older` is -32768, and the filter-4
+// coefficient -60 times a NEGATIVE history is a POSITIVE contribution of 1,966,080, which shifts to
+// +30,720. (An earlier version of this vector derived with older = +32767, which makes that term
+// negative; the vector and its own comment disagreed. The asserted values now match the history the
+// vector actually declares.)
+//   s0: raw (7<<12) = 28672; pred = ((32767*122)>>6) + ((-32768*-60)>>6) = 62462 + 30720 = 93182
+//       sum = 121854, clamped to +32767
+//   s1: raw 28672; old=32767, older=32767 -> pred = 62462 + ((32767*-60)>>6) = 62462 - 30720 = 31742
+//       sum = 60414, clamped to +32767
+//   ... and so on: once both history samples have saturated at +32767 the predictor is a constant
+//       +31742 against a raw +28672, so the output stays pinned at the ceiling for the whole block.
+// The value of this case is that it proves the clamp is applied per sample AND fed back, rather than
+// wrapping: an implementation that wrapped would produce large negative samples here.
+// ---------------------------------------------------------------------------------------------
 const Vector kCaseF = {
     "F: filter 4 shift 0, history (32767,-32768)", 0x40, 0x00,
     {0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77, 0x77},
     32767, -32768,
-    {32767, 32767, -1026, -808, 992, 7400, 15068, 21766, 25766, 23919, 15453, 4090, -6033, -11907,
-     -12385, -7777, -244, 6426, 11760, 14126, 12981, 8685, 3325, -1468, -5098, -7035, -7353, -6507},
-    -6507, -7353};
+    {32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767,
+     32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767},
+    32767, 32767};
 
-// Case D — shift values. filter 0, all nibbles 15 (raw -1 before shifting), so the output is exactly
-// `(-1 << 12) >> shift`:  shift 0 -> -4096, 6 -> -64, 9 -> -8, 12 -> -1, and 13/15 -> -8 (as 9).
+// Case D — shift values. filter 0, every nibble 15, so the raw term is (15 << 12) as int16 = -4096
+// and the output is exactly (-4096) >> shift, with no prediction.
 struct ShiftCase {
   const char* name;
   std::uint8_t shift;
@@ -201,8 +215,8 @@ struct ShiftCase {
 };
 
 const ShiftCase kShiftCases[] = {
-    {"shift 0", 0, -4096},  {"shift 6", 6, -64},   {"shift 9", 9, -8},
-    {"shift 12", 12, -1},   {"shift 13 -> 9", 13, -8}, {"shift 15 -> 9", 15, -8},
+    {"shift 0", 0, -4096},   {"shift 6", 6, -64},    {"shift 9", 9, -8},
+    {"shift 12", 12, -1},    {"shift 13 -> 9", 13, -8}, {"shift 15 -> 9", 15, -8},
 };
 
 }  // namespace
@@ -217,12 +231,12 @@ int main() {
   }
 
   std::printf("test_spu_adpcm: known-answer vectors\n");
-  runVector(kCaseA);
-  runVector(kCaseB0);
-  runVector(kCaseB1);
-  runVector(kCaseB2);
-  runVector(kCaseB3);
-  runVector(kCaseB4);
+  runVector(kCaseA0);
+  runVector(kCaseA1);
+  runVector(kCaseA2);
+  runVector(kCaseA3);
+  runVector(kCaseA4);
+  runVector(kCaseB);
   runVector(kCaseC);
   runVector(kCaseE);
   runVector(kCaseF);
@@ -265,9 +279,8 @@ int main() {
     AKSEQ_CHECK_EQ(history.older, 0);
   }
 
-  // Block-to-block history: decoding the same bytes twice from the same start must agree only if the
-  // history is reset; decoding in sequence must carry the history forward. Pins the fact that the
-  // filter reads decoded (clamped) output, not raw nibbles.
+  // Block-to-block history: the filter reads the DECODED (clamped) output, not the raw nibbles, so
+  // the same bytes decoded from a different history must differ.
   {
     std::array<std::uint8_t, kBlockBytes> raw{};
     raw[0] = 0x40;  // filter 4, shift 0
@@ -322,9 +335,16 @@ int main() {
     AKSEQ_CHECK(!control.muteVoice);
 
     control = akseq::chip::spu::applyLoopFlags(endMuteBlock, 9, state);
-    AKSEQ_CHECK_EQ(control.nextBlock, 5);
+    AKSEQ_CHECK_EQ(control.nextBlock, 5u);
     AKSEQ_CHECK(control.muteVoice);
     AKSEQ_CHECK(state.muted);
+
+    // A block with no flags simply advances.
+    Block plain;
+    control = akseq::chip::spu::applyLoopFlags(plain, 3, state);
+    AKSEQ_CHECK_EQ(control.nextBlock, 4u);
+    AKSEQ_CHECK(!control.endxSet);
+    AKSEQ_CHECK(!control.muteVoice);
   }
 
   return akseq::chip::test::finish("test_spu_adpcm");

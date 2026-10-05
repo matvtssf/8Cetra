@@ -35,15 +35,22 @@ namespace {
 
 constexpr std::uint32_t kOneSecond = 44100;
 
-// "Attack fast, hold at maximum forever": sustain level 0Fh, everything else zero.
+// "Attack fast, hold near the maximum for ever": sustain level 0Eh, everything else zero.
 //
 // The sustain level lives in bits 3-0 of the LOW half-word (1F801C08h), so the register word is
-// 0x000F000F — the value that looks right at a glance, 0x000F0000, decodes to sustain level 0 and
-// makes the voice decay to silence, which is exactly the mistake the pitch and mixer tests caught.
-// Sustain level 0Fh means 0x8000, above the ceiling, so attack goes straight to sustain at 0x7FFF
-// with nothing to decay to and the zero-step sustain rate cannot move it.
-constexpr std::uint32_t kHoldAtMaximumRegister = 0x000F000Fu;
-EnvelopeRegister holdAtMaximum() { return EnvelopeRegister::fromRegister(kHoldAtMaximumRegister); }
+// 0x000E000E — the value that looks right at a glance, 0x000F0000, puts the nibble in the wrong
+// half-word and decodes to sustain level 0, which decays the voice to silence. That mistake is what
+// the pitch and mixer tests caught the first time they ran.
+//
+// Attack (all zero) reaches the ceiling in three ticks, then decays to the sustain level
+// (0Eh + 1) * 0x800 = 0x7800 = 30720 and holds there: the sustain rate's shift and step are both
+// zero, so its step is positive but the level is at its target and stays within 6% of it. Sustain
+// level 0Fh would be 0x8000, above the ceiling, and would instead route attack straight to sustain —
+// also a hold, but one that depends on a special case rather than on the decay ramp, so it is not
+// what the pitch and mixer tests want.
+constexpr std::uint32_t kHoldNearMaximumRegister = 0x000E000Eu;
+constexpr std::int32_t kHoldNearMaximumLevel = 0x7800;
+EnvelopeRegister holdNearMaximum() { return EnvelopeRegister::fromRegister(kHoldNearMaximumRegister); }
 
 void checkLevelInRange(const Envelope& envelope, int sample, const char* what) {
   AKSEQ_CHECK(envelope.level >= 0);
@@ -194,11 +201,12 @@ int main() {
     AKSEQ_CHECK_EQ(envelope.level, kEnvelopeMax);
   }
 
-  // Sustain hold at a mid level: sustain level 0Fh routes attack straight to sustain at 0x7FFF, and
-  // a linear, increasing, zero-step sustain rate cannot move it, so the level is constant forever.
+  // Sustain hold: the envelope decays to the sustain level and then stays there for a whole second.
+  // This is the "hold" case the pitch and mixer tests rely on, so it is asserted here explicitly: the
+  // level must not drift, and it must stay well above silence.
   {
     Envelope envelope;
-    envelope.configure(holdAtMaximum());
+    envelope.configure(holdNearMaximum());
     envelope.keyOn();
 
     int guard = 0;
@@ -207,9 +215,10 @@ int main() {
       ++guard;
     }
     AKSEQ_CHECK_EQ(static_cast<int>(envelope.phase), static_cast<int>(Phase::Sustain));
-    AKSEQ_CHECK_EQ(envelope.level, kEnvelopeMax);
 
     const std::int32_t held = envelope.level;
+    AKSEQ_CHECK_EQ(held, kHoldNearMaximumLevel);
+    AKSEQ_CHECK(held > 0x6000);
     for (int sample = 0; sample < 44100; ++sample) {
       envelope.tick();
       checkLevelInRange(envelope, sample, "sustain hold");
@@ -260,7 +269,7 @@ int main() {
   // Release ramps to zero and then the voice is Off, with the level exactly zero.
   {
     Envelope envelope;
-    envelope.configure(holdAtMaximum());
+    envelope.configure(holdNearMaximum());
     envelope.keyOn();
 
     int guard = 0;
@@ -335,10 +344,11 @@ int main() {
   }
 
   // The threshold really does slow the ramp down, and this is the case where it is measurable: a
-  // small step (shift 4 / step bits 0 -> 96 per update) crosses 0x6000 partway up, so the last
-  // stretch runs at a quarter of the update rate and the exponential ramp takes measurably longer
-  // than the linear one. 0x6000/96 = 256 updates to cross; 0x7FFF-0x6000 = 8191 needs 86 more, and
-  // those 86 cost four times as many ticks.
+  // small step (shift 4 / step bits 0 -> base 7 << 7 = 896 per update) crosses 0x6000 partway up, so
+  // the last stretch runs at half the update rate and the exponential ramp takes measurably longer
+  // than the linear one. Crossing 0x6000 needs 0x6001/896 = 28 updates, then the remaining
+  // 0x7FFF-0x6000 = 8191 needs 10 more at twice the interval on average, so the exponential ramp
+  // lands roughly 10 ticks later.
   {
     Ramp linear;
     Ramp exponential;

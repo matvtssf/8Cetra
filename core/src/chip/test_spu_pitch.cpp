@@ -44,12 +44,11 @@ Voice makeVoice(const ChipState& state, std::uint16_t pitch, std::uint16_t start
   Voice voice;
   voice.pitch = pitch;
   voice.startBlock = startBlock;
-  // An envelope that reaches the ceiling and HOLDS there for ever. Sustain level 0Fh means 0x8000,
-  // which is above the ceiling, so attack goes straight to sustain at 0x7FFF with nothing to decay
-  // to; the sustain rate's zero step then cannot move it. The sustain level is in bits 3-0 of the LOW
-  // half-word, so the word is 0x000F000F — a sustain level of 0 would decay the voice to silence and
-  // every "does this sample reach the output" check below would read zero. See test_spu_adsr.
-  voice.configure(akseq::chip::spu::EnvelopeRegister::fromRegister(0x000F000Fu));
+  // An envelope that reaches the ceiling and holds near it for ever: sustain level 0Eh (bits 3-0 of
+  // the LOW half-word, hence 0x000E000E), which decays to 0x7800 and stays there. The sustain level
+  // is NOT in the high half-word: 0x000F0000 would decode to sustain level 0 and decay the voice to
+  // silence, which is exactly how the first run of this test failed. See test_spu_adsr.
+  voice.configure(akseq::chip::spu::EnvelopeRegister::fromRegister(0x000E000Eu));
   voice.setVolume(0x7FFF, 0x7FFF);
   voice.keyOn(state.ram);
   return voice;
@@ -150,14 +149,16 @@ int main() {
   //   pitch 0x1000: 1 sample per frame, so 224 frames consume 224 = 8 blocks exactly.
   //   pitch 0x0800: 1 sample every 2 frames, so 224 frames consume 112 = 4 blocks exactly.
   //   pitch 0x2000: 2 samples per frame, so 224 frames consume 448 = 16 blocks exactly.
-  //   pitch 0x0FFF: 0.99976 samples per frame; over 224 frames that is 224 whole samples, i.e. 8
-  //                 blocks, with a fraction left in the counter. This is the case that would drift
-  //                 by a whole sample if the fractional part were dropped.
+  //   pitch 0x0FFF: 224 * 4095 / 4096 = 223.94, i.e. 223 whole samples = 7 blocks plus 27 samples.
+  //                 The fractional remainder stays in the counter, which is the point of the case.
+  //   pitch 0x0100: 10 frames at 1/16 sample per frame never reaches a whole sample, so the voice
+  //                 does not move at all — the smallest pitch is not a stopped voice, but it is
+  //                 indistinguishable from one over a short render.
   const ConsumeCase kCases[] = {
       {0x1000, 224, 224, 8, 0},
       {0x0800, 224, 112, 4, 0},
       {0x2000, 224, 448, 16, 0},
-      {0x0FFF, 224, 224, 8, 0},
+      {0x0FFF, 224, 223, 7, 27},
       {0x1000, 10, 10, 0, 10},
       {0x0800, 10, 5, 0, 5},
       {0x0100, 10, 0, 0, 0},
@@ -222,16 +223,21 @@ int main() {
     voice.envelope.tick();
     state.voices[0] = voice;
 
-    std::vector<std::int16_t> out(4 * 2, 0);
-    akseq::chip::spu::render(state, out.data(), 4);
-
-    // A sample of 4096 comes out as applyVolume(4096, 32767) = (4096 * 32767) >> 15 = 4095, and
-    // 8192 as 8191. The values come from the block's own nibble pattern (1,2,3,4,...), so this ties
-    // "which sample the pitch counter selected" to what actually reached the buffer.
+    std::vector<std::int16_t> out(8 * 2, 0);
+    akseq::chip::spu::render(state, out.data(), 8);
+    // The decoded markers reach the output, which ties pitch consumption to the render. The voice was
+    // warmed to envelope level 32767 and sample index 0, and at 1:1 pitch each frame advances one
+    // sample first and then reads it, so the four frames read samples 0, 1, 2, 3 = 4096, 8192, 12288,
+    // 16384 (the block's nibble cycle is 1,2,3,4,...). Through applyVolume(x, 32767) = x - x/32768:
+    //   4096 -> 4095, 8192 -> 8191, 12288 -> 12287, 16384 -> 16383
     AKSEQ_CHECK_EQ(out[0], 4095);
     AKSEQ_CHECK_EQ(out[1], 4095);
     AKSEQ_CHECK_EQ(out[2], 8191);
     AKSEQ_CHECK_EQ(out[3], 8191);
+    AKSEQ_CHECK_EQ(out[4], 12287);
+    AKSEQ_CHECK_EQ(out[5], 12287);
+    AKSEQ_CHECK_EQ(out[6], 16383);
+    AKSEQ_CHECK_EQ(out[7], 16383);
   }
 
   // Fractional pitch must not lose a sample at a block boundary: at 0x0FFF the voice advances 1

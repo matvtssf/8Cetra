@@ -79,8 +79,12 @@ int main() {
   std::printf("test_spu_mixer: volume conversion\n");
 
   // Fixed-mode volume: the low 15 bits are a signed field (bit 14 is the sign) and the internal level
-  // is that value doubled. Hand values: 0x0000 -> 0; 0x3FFF -> +0x3FFF -> 0x7FFE; 0x4000 -> sign bit
-  // 14 set -> -0x4000 -> -0x8000; 0x7FFF -> -1 -> -2.
+  // is that value doubled. Hand values:
+  //   0x0000 -> field    0 -> 0
+  //   0x3FFF -> field +0x3FFF -> 0x7FFE (the unity level)
+  //   0x4000 -> field -0x4000 -> -0x8000 (full-scale inversion; note this is NOT +16384, which is the
+  //             sign-extension mistake the first version of this test caught in the implementation)
+  //   0x7FFF -> field     -1 -> -2
   {
     AKSEQ_CHECK_EQ(VoiceVolume::fromRegister(0x0000).level, 0);
     AKSEQ_CHECK_EQ(VoiceVolume::fromRegister(0x3FFF).level, kUnityVolumeLevel);
@@ -88,6 +92,16 @@ int main() {
     AKSEQ_CHECK_EQ(VoiceVolume::fromRegister(0x7FFF).level, -2);
     // Applying -0x8000 to a full-scale positive sample is exact phase inversion.
     AKSEQ_CHECK_EQ(applyVolume(28672, -0x8000), -28672);
+  }
+
+  // Sweep mode (bit 15 set) is NOT implemented, and the test says so rather than pinning invented
+  // behaviour: the sweep generator is a second envelope and is out of M6 scope. What is asserted is
+  // only the contracted stand-in — the level stays in range and stays at zero until a sweep is
+  // modelled. When this becomes a real feature, this check is the one to replace.
+  {
+    AKSEQ_CHECK_EQ(VoiceVolume::fromRegister(0x8000).level, 0);
+    AKSEQ_CHECK_EQ(VoiceVolume::fromRegister(0xC000).level, 0);
+    AKSEQ_CHECK_EQ(VoiceVolume::fromRegister(0xFFFF).level, 0);
   }
 
   // applyVolume is (sample * volume) >> 15 with no rounding, so negative results round toward
