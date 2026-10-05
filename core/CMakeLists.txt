@@ -18,6 +18,7 @@ set(AKSEQ_CORE_SOURCES
   src/view/song_layout.cpp
   src/edit/song_edit.cpp
   src/edit/undo.cpp
+  src/loc/loc.cpp
 )
 
 if(NOT AKSEQ_NO_CHIP)
@@ -27,6 +28,9 @@ endif()
 add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})
 
 target_include_directories(akseq_core PUBLIC include)
+# The generated catalog contains UTF-8 Japanese. Without /utf-8 MSVC would read it in the host code
+# page and mangle it, which is exactly the class of bug docs/07 exists to prevent.
+target_compile_options(akseq_core PUBLIC /utf-8)
 target_compile_features(akseq_core PUBLIC cxx_std_20)
 target_link_libraries(akseq_core PRIVATE ${AKSEQ_ZLIB_TARGET})
 

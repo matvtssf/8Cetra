@@ -28,6 +28,7 @@
 #include "akseq/play/player.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
+#include "akseq/loc/loc.h"
 #include "akseq/view/song_layout.h"
 
 // The WASAPI backend is another workstream's; it is compiled in only when its target exists, so
@@ -351,6 +352,13 @@ void invalidatePanes(HWND hwnd) {
   GetClientRect(hwnd, &rc);
   RECT panes{kSidebarWidth, 0, rc.right, rc.bottom};
   InvalidateRect(hwnd, &panes, FALSE);
+}
+
+// The UI face. Latin faces carry no CJK glyphs at all (docs/07 §7.5), so the Japanese locale asks
+// for a Japanese face rather than leaving GDI's font linking to guess: metrics and rendering differ
+// between Yu Gothic, Meiryo and MS Gothic, and a guessed fallback makes layout unpredictable.
+const wchar_t* uiFace() {
+  return akseq::loc::locale() == akseq::loc::Locale::Japanese ? L"Meiryo UI" : L"Segoe UI";
 }
 
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
@@ -704,7 +712,7 @@ void drawApp(HWND hwnd, HDC target) {
 
   HFONT titleFont = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH, L"Segoe UI");
+                                DEFAULT_PITCH, uiFace());
   HGDIOBJ oldFont = SelectObject(target, titleFont);
 
   const std::string title = g_app.current >= 0
@@ -721,7 +729,7 @@ void drawApp(HWND hwnd, HDC target) {
 
   HFONT smallFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                DEFAULT_PITCH, L"Segoe UI");
+                                DEFAULT_PITCH, uiFace());
   oldFont = SelectObject(target, smallFont);
 
   // --- transport ribbon (docs/09 9.8) ---------------------------------------
@@ -787,15 +795,30 @@ void drawApp(HWND hwnd, HDC target) {
     const double totalSeconds =
         (g_app.player && ticksPerSecond > 0.0) ? g_app.player->totalSeconds() : 0.0;
 
-    char readout[256];
-    std::snprintf(readout, sizeof(readout),
-                  "%02d:%05.2f / %02d:%05.2f    tick %llu / %llu    %.2f bpm    ",
-                  static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
+    char elapsedText[32];
+    char totalText[32];
+    std::snprintf(elapsedText, sizeof(elapsedText), "%02d:%05.2f",
+                  static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60));
+    std::snprintf(totalText, sizeof(totalText), "%02d:%05.2f",
                   static_cast<int>(totalSeconds) / 60,
-                  totalSeconds - 60.0 * (static_cast<int>(totalSeconds) / 60),
-                  static_cast<unsigned long long>(g_app.playTick),
-                  static_cast<unsigned long long>(g_app.layout.lastTick),
+                  totalSeconds - 60.0 * (static_cast<int>(totalSeconds) / 60));
+    char tickText[32];
+    char lastText[32];
+    std::snprintf(tickText, sizeof(tickText), "%llu",
+                  static_cast<unsigned long long>(g_app.playTick));
+    std::snprintf(lastText, sizeof(lastText), "%llu",
+                  static_cast<unsigned long long>(g_app.layout.lastTick));
+    char bpmText[32];
+    std::snprintf(bpmText, sizeof(bpmText), "%.2f",
                   g_app.player ? g_app.player->effectiveBpm() : 0.0);
+
+    // Composed from whole catalog entries rather than one format string, because Japanese word order
+    // differs: each field is its own sentence with its own named placeholders, and the spacing is
+    // layout rather than text (docs/07 7.3, "no sentence concatenation").
+    const std::string readout =
+        akseq::loc::tr("transport.position", {{"elapsed", elapsedText}, {"total", totalText}}) +
+        "    " + akseq::loc::tr("transport.tick", {{"tick", tickText}, {"last", lastText}}) + "    " +
+        akseq::loc::tr("transport.bpm", {{"value", bpmText}}) + "    ";
     SetTextColor(target, RGB(226, 232, 242));
     RECT readoutRect{cursorX, kTitleHeight, cursorX + 430, kHeaderHeight};
     DrawTextW(target, toWide(readout).c_str(), -1, &readoutRect,
@@ -804,10 +827,13 @@ void drawApp(HWND hwnd, HDC target) {
 
     // Meter, from the sequence's own 0xFD. Numerator is beatsPerMeasure; the denominator is the
     // reference implementation's (ppqn * 4) / ticksPerBeat.
-    char meter[32] = "meter n/a";
+    std::string meter = akseq::loc::tr("transport.meter.none");
     if (g_app.loaded && g_app.songLayout.firstTicksPerBeat > 0) {
       const int denom = (g_app.seq.ppqn * 4) / g_app.songLayout.firstTicksPerBeat;
-      std::snprintf(meter, sizeof(meter), "%d/%d", g_app.songLayout.firstBeatsPerMeasure, denom);
+      char meterText[32];
+      std::snprintf(meterText, sizeof(meterText), "%d/%d", g_app.songLayout.firstBeatsPerMeasure,
+                    denom);
+      meter = meterText;
     }
     SetTextColor(target, RGB(168, 210, 176));
     g_app.meterRect = RECT{cursorX, kTitleHeight, cursorX + 70, kHeaderHeight};
@@ -816,18 +842,19 @@ void drawApp(HWND hwnd, HDC target) {
     cursorX += 74;
 
     if (g_app.player && g_app.player->hasLoop()) {
-      const std::string loopText =
-          std::string("loop ") + (g_app.player->looping() ? "on" : "off");
+      const std::string loopText = akseq::loc::tr(g_app.player->looping() ? "transport.loop.on"
+                                                                          : "transport.loop.off");
       SetTextColor(target, g_app.player->looping() ? RGB(226, 196, 140) : RGB(126, 134, 152));
-      RECT loopRect{cursorX, kTitleHeight, cursorX + 80, kHeaderHeight};
+      RECT loopRect{cursorX, kTitleHeight, cursorX + 110, kHeaderHeight};
       DrawTextW(target, toWide(loopText).c_str(), -1, &loopRect,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-      cursorX += 84;
+      cursorX += 114;
     }
 
-    const char* snapText = g_app.snapMode == SnapMode::Off     ? "snap off"
-                           : g_app.snapMode == SnapMode::Beat ? "snap beat"
-                                                             : "snap measure";
+    const char* snapKey = g_app.snapMode == SnapMode::Off     ? "transport.snap.off"
+                          : g_app.snapMode == SnapMode::Beat ? "transport.snap.beat"
+                                                             : "transport.snap.measure";
+    const std::string snapText = akseq::loc::tr(snapKey);
     SetTextColor(target, g_app.snapMode == SnapMode::Off ? RGB(126, 134, 152) : RGB(180, 196, 226));
     RECT snapRect{cursorX, kTitleHeight, cursorX + 110, kHeaderHeight};
     DrawTextW(target, toWide(snapText).c_str(), -1, &snapRect,
@@ -848,7 +875,7 @@ void drawApp(HWND hwnd, HDC target) {
   // --- sidebar heading ------------------------------------------------------
   SetTextColor(target, RGB(120, 128, 145));
   RECT sideHead{16, 12, kSidebarWidth - 12, 32};
-  DrawTextW(target, L"SONGS", -1, &sideHead, DT_LEFT | DT_SINGLELINE);
+  DrawTextW(target, toWide(akseq::loc::tr("app.songs")).c_str(), -1, &sideHead, DT_LEFT | DT_SINGLELINE);
   SelectObject(target, oldFont);
   DeleteObject(smallFont);
 
@@ -888,6 +915,15 @@ void drawApp(HWND hwnd, HDC target) {
     SelectClipRgn(target, arrClip);
 
     // Ruler: the sequence's own measure markers, which carry absolute bar numbers.
+    //
+    // The left margin carries the header the pane is named by, so the numbers can be read as bar
+    // numbers rather than as bare digits (docs/09 §9.2: measures listed in the top pane's header).
+    {
+      SetTextColor(target, RGB(120, 128, 145));
+      RECT label{arr.left + 6, arr.top, arrBlockLeft - 6, rulerBottom};
+      DrawTextW(target, toWide(akseq::loc::tr("pane.measures")).c_str(), -1, &label,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
     SetTextColor(target, RGB(150, 158, 176));
     int lastLabelX = -1000;
     for (const auto& mark : g_app.songLayout.measures) {
@@ -1019,7 +1055,7 @@ void drawApp(HWND hwnd, HDC target) {
 
     HFONT rulerFont = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                  DEFAULT_PITCH, L"Segoe UI");
+                                  DEFAULT_PITCH, uiFace());
     HGDIOBJ previous = SelectObject(target, rulerFont);
     int lastX = -1000;
     for (const auto& mark : g_app.songLayout.measures) {
@@ -1054,7 +1090,7 @@ void drawApp(HWND hwnd, HDC target) {
 
   HFONT tinyFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                               DEFAULT_PITCH, L"Segoe UI");
+                               DEFAULT_PITCH, uiFace());
   oldFont = SelectObject(target, tinyFont);
 
   // Octave rows and labels.
@@ -1198,13 +1234,13 @@ void drawApp(HWND hwnd, HDC target) {
 
   const int buttonGap = 6;
   int buttonRight = width - 14;
-  g_app.exportRect = drawButton(buttonRight, 92, L"Export PSF", g_app.dirty, RGB(46, 96, 64),
+  g_app.exportRect = drawButton(buttonRight, 92, toWide(akseq::loc::tr("action.export")).c_str(), g_app.dirty, RGB(46, 96, 64),
                                 RGB(220, 255, 230));
   buttonRight = g_app.exportRect.left - buttonGap;
-  g_app.redoRect = drawButton(buttonRight, 62, L"Redo", g_app.undo.canRedo(), RGB(44, 48, 62),
+  g_app.redoRect = drawButton(buttonRight, 62, toWide(akseq::loc::tr("action.redo")).c_str(), g_app.undo.canRedo(), RGB(44, 48, 62),
                               RGB(205, 214, 232));
   buttonRight = g_app.redoRect.left - buttonGap;
-  g_app.undoRect = drawButton(buttonRight, 62, L"Undo", g_app.undo.canUndo(), RGB(44, 48, 62),
+  g_app.undoRect = drawButton(buttonRight, 62, toWide(akseq::loc::tr("action.undo")).c_str(), g_app.undo.canUndo(), RGB(44, 48, 62),
                               RGB(205, 214, 232));
 
   // How much history is available, so a user can see the editor is remembering.
@@ -1343,7 +1379,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           12, 40, kSidebarWidth - 24, 600, hwnd, reinterpret_cast<HMENU>(1), nullptr, nullptr);
       HFONT listFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                   DEFAULT_PITCH, L"Segoe UI");
+                                   DEFAULT_PITCH, uiFace());
       SendMessageW(g_app.list, WM_SETFONT, reinterpret_cast<WPARAM>(listFont), TRUE);
 
       for (const fs::path& song : g_app.songs) {
@@ -1638,6 +1674,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_KEYDOWN: {
       switch (wParam) {
+        case VK_F2: {  // switch language: en <-> ja, and persist nothing yet
+          const auto next = akseq::loc::locale() == akseq::loc::Locale::English
+                                ? akseq::loc::Locale::Japanese
+                                : akseq::loc::Locale::English;
+          akseq::loc::setLocale(next);
+          showStatus(std::string("locale: ") + akseq::loc::localeName(next));
+          // The title bar is set by the window itself, so it has to be re-set rather than repainted.
+          SetWindowTextW(hwnd, toWide(akseq::loc::tr("app.title")).c_str());
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         case 'N': {  // cycle the playhead snap: off -> beat -> measure
           switch (g_app.snapMode) {
             case SnapMode::Off:
@@ -1810,7 +1857,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   wc.lpszClassName = L"AkaoSequencerWindow";
   if (RegisterClassExW(&wc) == 0) return 1;
 
-  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Akao Sequencer",
+  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, toWide(akseq::loc::tr("app.title")).c_str(),
                               WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                               1440, 900, nullptr, nullptr, instance, nullptr);
   if (hwnd == nullptr) return 1;

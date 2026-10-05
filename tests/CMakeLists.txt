@@ -19,7 +19,15 @@ add_executable(song_layout song_layout.cpp)
 target_link_libraries(song_layout PRIVATE akseq_core)
 target_link_libraries(edit_undo PRIVATE akseq_core)
 
-foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout)
+# Localization catalog coverage (docs/07). Fixture-free: it reads the source-of-truth catalogs and
+# the generated table and compares them, so it runs on any machine. It is the gate that makes
+# "Japanese is complete" a requirement rather than an intention - docs/07 7.2 says a missing
+# Japanese string must fail, never fall back to English silently.
+add_executable(loc_catalog loc_catalog.cpp)
+target_link_libraries(loc_catalog PRIVATE akseq_core)
+target_compile_definitions(loc_catalog PRIVATE "AKSEQ_LOCALES_DIR=\"${CMAKE_SOURCE_DIR}/locales\"")
+
+foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -32,6 +40,7 @@ add_test(NAME robustness_psf_container COMMAND psf_robustness)
 add_test(NAME unit_known_answers COMMAND unit_checks)
 add_test(NAME edit_undo COMMAND edit_undo)
 add_test(NAME song_layout COMMAND song_layout)
+add_test(NAME loc_catalog COMMAND loc_catalog)
 
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped

@@ -1,0 +1,93 @@
+# Akao Sequencer — English catalog.
+#
+# SOURCE OF TRUTH for user-visible text (docs/07 §7.3). Toolkit-neutral on purpose: the UI toolkit is
+# still an open decision (OQ-1), so the translations must not live in a toolkit-specific format or
+# choosing a different toolkit would invalidate them.
+#
+# Format, one entry per key:
+#     key = text
+#     #. context note for the translator (optional, immediately below the key)
+#
+# Rules the catalog-coverage test enforces:
+#   * every key here exists in ja.txt and vice versa — a missing Japanese key FAILS, it never falls
+#     back to English silently, because a silent fallback is invisible in testing and ships;
+#   * placeholders are NAMED ({count}, {file}), never positional, so a translator can reorder clauses;
+#   * keys are stable identifiers, never English text, so improving the English does not orphan a
+#     translation.
+
+# --- application chrome -------------------------------------------------------------------
+app.title = Akao Sequencer
+#. Window title bar. Product name — do not translate.
+app.songs = SONGS
+#. Sidebar heading above the list of songs.
+
+# --- transport ribbon (docs/09 §9.8) ------------------------------------------------------
+transport.play = Play
+#. Transport verb. NOT the noun "play" as in a play button in a list.
+transport.pause = Pause
+transport.stop = Stop
+transport.loop.on = loop on
+#. Short status in the ribbon, lower case, ~7 characters of room.
+transport.loop.off = loop off
+transport.loop.none = no loop
+#. Shown when the sequence declares no counted loop, so there is nothing to loop.
+transport.snap.off = snap off
+transport.snap.beat = snap beat
+transport.snap.measure = snap measure
+transport.bpm = {value} bpm
+transport.position = {elapsed} / {total}
+#. Two timecodes separated by a slash. Both are mm:ss.ss.
+transport.tick = tick {tick} / {last}
+transport.meter.none = meter n/a
+#. Shown when the sequence declares no time signature.
+
+# --- panes (docs/09 §9.2) -----------------------------------------------------------------
+pane.channel = {number}
+#. Channel number in the track list. Digits only in English; Japanese may want a counter suffix,
+#. which is exactly why this is a key rather than a bare number formatted in code.
+pane.measures = MEASURES
+#. Header of the measure ruler above the track list.
+
+# --- file actions -------------------------------------------------------------------------
+action.undo = Undo
+action.redo = Redo
+action.export = Export PSF
+#. Writes the edited song out as a PSF file.
+
+# --- status messages ----------------------------------------------------------------------
+status.stopped = stopped
+status.undo.none = nothing left to undo
+status.redo.none = nothing to redo
+status.undid = undid {label}
+status.redid = redid {label}
+status.looping.on = looping on
+status.looping.off = looping off
+status.looping.none = this song has no counted loop
+status.snap = snap: {mode}
+status.export.wrote = wrote {file} ({bytes} bytes)
+#. {file} is a file name, {bytes} a count. Keep the parentheses.
+status.export.failed = export failed: {detail}
+status.export.nothing = nothing to export: no edits yet
+status.selected.none = no note near there
+status.selected = selected track {track}, note {note} (key {key}, tick {tick})
+status.selected.snapped = selected track {track}, note {note} (key {key}, tick {tick}) [snapped]
+status.channel.selected = channel {channel} selected - {count} channels shown
+#. The singular still carries {count} rather than spelling out "1": both languages must take the same
+#. substitution set, or a caller that satisfies English would leave a literal {count} in Japanese.
+status.channel.selected.one = channel {channel} selected - {count} channel shown
+status.channel.toggled = channel {channel} toggled - {count} channels shown
+status.channel.toggled.one = channel {channel} toggled - {count} channel shown
+status.zoom.notation = notation zoom: {percent}%
+status.zoom.arrangement = arrangement zoom: {percent}%
+status.zoom.fit = notation zoom: fit to pane
+status.meter.changed = meter {before} -> {after} (ticksPerBeat {beforeTicks} -> {afterTicks})
+status.transpose.song = song {semitones}: {moved} notes moved, {skipped} skipped
+status.transpose.song.one = song {semitones}: {moved} note moved, {skipped} skipped
+status.transpose.note = note {note}: key {before} -> {after}
+status.transpose.nothing = nothing could move
+status.transpose.clickfirst = click a note first, or use shift+[ and shift+] for the whole song
+status.transpose.refused = cannot move: {detail}
+
+# --- errors shown to the user -------------------------------------------------------------
+#. Error CODES stay stable and untranslated (docs/07 §7.4); these are the sentences beside them.
+error.load.failed = load failed: {detail}

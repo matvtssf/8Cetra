@@ -1,0 +1,72 @@
+# Akao Sequencer — 日本語カタログ / Japanese catalog.
+#
+# Must contain EXACTLY the keys in en.txt. The catalog-coverage test fails the build when a key is
+# missing, because a silent English fallback in a Japanese build is invisible in testing and ships
+# (docs/07 §7.2, NFR-6, L-1).
+#
+# Placeholders are named and must match en.txt; a translator may reorder them freely.
+
+# --- application chrome -------------------------------------------------------------------
+app.title = Akao Sequencer
+#. Product name. Do not translate.
+app.songs = 曲一覧
+
+# --- transport ribbon ---------------------------------------------------------------------
+transport.play = 再生
+transport.pause = 一時停止
+transport.stop = 停止
+transport.loop.on = ループ有効
+transport.loop.off = ループ無効
+transport.loop.none = ループなし
+transport.snap.off = スナップなし
+transport.snap.beat = スナップ:拍
+transport.snap.measure = スナップ:小節
+transport.bpm = {value} BPM
+transport.position = {elapsed} / {total}
+transport.tick = ティック {tick} / {last}
+transport.meter.none = 拍子なし
+
+# --- panes --------------------------------------------------------------------------------
+pane.channel = チャンネル{number}
+pane.measures = 小節
+
+# --- file actions -------------------------------------------------------------------------
+action.undo = 元に戻す
+action.redo = やり直す
+action.export = PSF書き出し
+
+# --- status messages ----------------------------------------------------------------------
+status.stopped = 停止しました
+status.undo.none = 元に戻す操作はありません
+status.redo.none = やり直す操作はありません
+status.undid = {label} を元に戻しました
+status.redid = {label} をやり直しました
+status.looping.on = ループを有効にしました
+status.looping.off = ループを無効にしました
+status.looping.none = この曲にはループがありません
+status.snap = スナップ: {mode}
+status.export.wrote = {file} を書き出しました（{bytes} バイト）
+status.export.failed = 書き出しに失敗しました: {detail}
+status.export.nothing = 書き出す編集がありません
+status.selected.none = 近くに音符がありません
+status.selected = トラック {track}、音符 {note}（キー {key}、ティック {tick}）
+status.selected.snapped = トラック {track}、音符 {note}（キー {key}、ティック {tick}）［スナップ］
+status.channel.selected = チャンネル {channel} を選択 - {count} チャンネル表示
+#. Japanese has no plural distinction, so the `.one` form is identical on purpose: the key exists so
+#. the English catalog can express the distinction without the code branching on count itself.
+status.channel.selected.one = チャンネル {channel} を選択 - {count} チャンネル表示
+status.channel.toggled = チャンネル {channel} を切り替え - {count} チャンネル表示
+status.channel.toggled.one = チャンネル {channel} を切り替え - {count} チャンネル表示
+status.zoom.notation = 譜面ズーム: {percent}%
+status.zoom.arrangement = 配列ズーム: {percent}%
+status.zoom.fit = 譜面ズーム: 画面に合わせる
+status.meter.changed = 拍子 {before} → {after}（ticksPerBeat {beforeTicks} → {afterTicks}）
+status.transpose.song = 曲を {semitones} 移調: {moved} 音符を移動、{skipped} はスキップ
+status.transpose.song.one = 曲を {semitones} 移調: {moved} 音符を移動、{skipped} はスキップ
+status.transpose.note = 音符 {note}: キー {before} → {after}
+status.transpose.nothing = 移動できる音符がありません
+status.transpose.clickfirst = 先に音符をクリックしてください。曲全体は shift+[ と shift+] です
+status.transpose.refused = 移動できません: {detail}
+
+# --- errors -------------------------------------------------------------------------------
+error.load.failed = 読み込みに失敗しました: {detail}
