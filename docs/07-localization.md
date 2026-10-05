@@ -196,6 +196,14 @@ which values it needs.
 the action buttons are wired. The transient status messages are in the catalog but not yet all routed
 through it; they are mechanical and are being moved as those code paths are next touched.
 
+**The locale and the tag code page are now PERSISTED** (docs/07 §7.2 asks for the override to be
+user-visible and persisted, and only the first half existed). `akseq::config` reads and writes a text
+settings file - text so the user can read and repair it - in `%APPDATA%\AkaoSequencer\settings.txt`, with
+a fallback beside the executable for a portable install or a confined environment. A malformed line is a
+diagnostic rather than a failure, so one bad character cannot reset everything, and values are clamped so
+a hand-edited file cannot produce a window the user cannot reach. Verified by restarting: the language,
+the code page, the window geometry and the remembered song all came back.
+
 **Edge 1 (the format/encoding bridge, 7.1) is DONE, and the reading half of it turned out to be more
 interesting than expected.**
 

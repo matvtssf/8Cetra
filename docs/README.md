@@ -36,8 +36,9 @@ the byte: 4/4 → 3/4 changes exactly one byte, 4/4 → 6/8 exactly two, both on
 never a silent English fallback. F2 switches language in the app. 371 assertions; it caught a real
 placeholder bug the first time it ran.
 
-**Still missing:** tempo *editing* (playback honours every tempo change now, so the edit is no longer
-blocked), vibrato and reverb, and the remaining status strings still being moved into the catalog.
+**Still missing:** vibrato and reverb (both blocked on the emulator oracle rather than on effort),
+IME text input (which is still why the toolkit question OQ-1 is open), and the remaining status strings
+still being moved into the catalog. Settings, the interface language and the tag code page are persisted.
 
 **Editing is now length-changing.** Note insertion and deletion subdivide and merge rather than
 splice, so they preserve the timeline exactly and every other event keeps its tick — verified by
