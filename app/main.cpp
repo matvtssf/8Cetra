@@ -2768,6 +2768,24 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_ERASEBKGND:
       return 1;  // we paint every pixel ourselves
 
+    // A minimum size, because without one the window can be dragged down until the fixed 268-pixel
+    // sidebar fills it and the panes have nothing left - at 344x241 the transport buttons are pushed
+    // left across the sidebar and the piano roll is a sliver. Nothing crashes; it just becomes
+    // unusable with no way back except knowing to resize.
+    //
+    // The numbers are the chrome the layout actually has, plus room for a pane worth looking at, and
+    // they are converted from client to window coordinates with the window's real style so the frame
+    // is accounted for rather than guessed at.
+    case WM_GETMINMAXINFO: {
+      RECT wanted{0, 0, kSidebarWidth + 400, kHeaderHeight + kTransportHeight + 260};
+      const LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+      AdjustWindowRect(&wanted, static_cast<DWORD>(style), FALSE);
+      auto* info = reinterpret_cast<MINMAXINFO*>(lParam);
+      info->ptMinTrackSize.x = wanted.right - wanted.left;
+      info->ptMinTrackSize.y = wanted.bottom - wanted.top;
+      return 0;
+    }
+
     case WM_PAINT:
       paintWindow(hwnd);
       return 0;
