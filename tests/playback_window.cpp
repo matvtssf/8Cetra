@@ -663,6 +663,25 @@ int main() {
     }
     std::printf("      %zu of %zu samples changed by the tremolo\n", tremoloDiffers, plain.size());
     check(tremoloDiffers > 0, "adding a tremolo event changes the rendered samples");
+
+    // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
+    // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
+    // song no longer occupied, so replaying a song gave different audio the second time.
+    {
+      const std::size_t span = 44100 * 2;
+      std::vector<std::int16_t> first(span * 2, 0);
+      std::vector<std::int16_t> second(span * 2, 0);
+      akseq::play::Player player(sustainedSequence(0xB4), options);
+      player.render(first.data(), span);
+      player.rewind();
+      player.render(second.data(), span);
+      std::size_t rewound = 0;
+      for (std::size_t i = 0; i < first.size(); ++i) {
+        if (first[i] != second[i]) ++rewound;
+      }
+      std::printf("      %zu samples differ between the play and the replay\n", rewound);
+      check(rewound == 0, "rewinding restores the modulation, so a replay is identical");
+    }
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

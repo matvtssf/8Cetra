@@ -639,6 +639,15 @@ void Player::applyRewind() noexcept {
     fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
                                         : std::array<std::uint8_t, 8>{};
   }
+  // Modulation is part of "the song from the start" too, and leaving it alone was a bug: a track that
+  // had vibrato armed kept it across a rewind, with a start time pointing at a position the song no
+  // longer occupied. The captured note values go with it, because a stale one would be applied to a
+  // voice that has not been keyed yet.
+  for (Modulation& m : modulation_) m = Modulation{};
+  std::fill(voiceBasePitch_.begin(), voiceBasePitch_.end(), static_cast<std::uint16_t>(0));
+  std::fill(voiceBaseLeft_.begin(), voiceBaseLeft_.end(), 0);
+  std::fill(voiceBaseRight_.begin(), voiceBaseRight_.end(), 0);
+  refreshModulationArmed();
   for (auto& voice : chip_.voices) {
     voice.on = false;
     voice.envelope = chip::spu::Envelope{};
@@ -647,6 +656,37 @@ void Player::applyRewind() noexcept {
     voice.loop = chip::spu::LoopState{};
     voice.hasSamples = false;
   }
+}
+
+void Player::applyModulationCue(const Cue& cue) noexcept {
+  // One implementation, used by both the live cue path and the seek/loop state replay. A seek that
+  // restored the instrument and volume but not the vibrato would land in the middle of a phrase with
+  // the modulation of wherever the playhead happened to be.
+  Modulation& m = modulation_[cue.track];
+  switch (cue.kind) {
+    case CueKind::Vibrato:
+      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
+      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      m.vibrato = true;
+      // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
+      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      break;
+    case CueKind::VibratoOff:
+      m.vibrato = false;
+      break;
+    case CueKind::Tremolo:
+      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
+      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      m.tremolo = true;
+      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      break;
+    case CueKind::TremoloOff:
+      m.tremolo = false;
+      break;
+    default:
+      break;
+  }
+  refreshModulationArmed();
 }
 
 void Player::refreshModulationArmed() noexcept {
@@ -832,32 +872,11 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::Pan:
       panOfTrack_[cue.track] = std::clamp(cue.a, 0, 127);
       break;
-    case CueKind::Vibrato: {
-      Modulation& m = modulation_[cue.track];
-      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
-      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
-      m.vibrato = true;
-      // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
-      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
-      refreshModulationArmed();
-      break;
-    }
+    case CueKind::Vibrato:
     case CueKind::VibratoOff:
-      modulation_[cue.track].vibrato = false;
-      refreshModulationArmed();
-      break;
-    case CueKind::Tremolo: {
-      Modulation& m = modulation_[cue.track];
-      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
-      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
-      m.tremolo = true;
-      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
-      refreshModulationArmed();
-      break;
-    }
+    case CueKind::Tremolo:
     case CueKind::TremoloOff:
-      modulation_[cue.track].tremolo = false;
-      refreshModulationArmed();
+      applyModulationCue(cue);
       break;
     case CueKind::Drum:
       drumKitOfTrack_[cue.track] = cue.a;
@@ -950,6 +969,12 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::Pan:
       case CueKind::Tempo:
         apply(cue);
+        break;
+      case CueKind::Vibrato:
+      case CueKind::VibratoOff:
+      case CueKind::Tremolo:
+      case CueKind::TremoloOff:
+        applyModulationCue(cue);
         break;
       case CueKind::NoteOn:
       case CueKind::NoteOff:

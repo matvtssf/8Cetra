@@ -279,6 +279,9 @@ class Player {
   };
 
   void apply(const Cue& cue) noexcept;
+  // One implementation of the four modulation cues, shared by the live cue path and the seek/loop
+  // state replay, so a seek cannot restore the instrument and the volume but forget the vibrato.
+  void applyModulationCue(const Cue& cue) noexcept;
   // Vibrato and tremolo, applied once per modulation step rather than once per chunk.
   void applyModulation(std::uint64_t frame) noexcept;
   void refreshModulationArmed() noexcept;
