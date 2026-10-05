@@ -1,6 +1,16 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved. M1 (PSF container) and M2 (AKAO decode) complete — five gates green. M3 (reference emulator) in progress: the CPU runs the real driver; interrupt and event delivery next.**
+**Status: Phase 0 (design) approved; Phase 1 in progress, incomplete.** M1 (container) and M5 (encoder)
+are complete and verified. M2 (decoder) reads all 90 songs but its walk is single-path and reaches only
+**78.8%** of reachable code, so its event and note counts are a **floor, not a total** — extending the walk
+is required work, not an optional improvement. M3 (emulator) is **timeboxed**: the real driver boots
+fault-free through SPU init and DMA, then stalls on a handler-dispatch mechanism we could not identify.
+M6 (SPU engine) compiles clean with genuine known-answer tests, four of which are **red**. M4, M7, M8 and
+M9 are not started.
+
+**There is no audio, no export and no user interface yet.** Gate suite: **8 of 12 passing** — green: G1,
+M2 decode, M2 golden digest, robustness, unit known-answers, **G2 round-trip**, decoder coverage, SPU
+determinism; red: four SPU tests (`adpcm`, `adsr`, `pitch`, `mixer`).
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -93,7 +103,14 @@ recollection that was never checked.
 
 | M3 | R3000 core and HLE kernel execute the real driver | **5,000,000 instructions, 0 unmapped reads, 0 unmapped writes, 0 unknown opcodes**, identical output across runs. Reaches its init sequence — InitHeap, OpenEvent, EnableEvent, ChangeClearRCnt — and issues **182 SPU register writes across 167 registers**. Then spin-waits on a flag (`lhu $v0,196($gp)` / `bne`), which is the concrete reason interrupt delivery is next rather than a guess. Only **8 of the 54 linked-in kernel functions are ever called** — the enumeration was an upper bound. See 02-formats §2.18 |
 
-## The one-paragraph summary
+| M5 | Encoder implemented; gate G2 run and its OUTPUT read, not just its exit code | **G2 GREEN: 90/90 songs byte-exact, 26 checks passed, 1244 tracks, 193,608 events.** 230,618 bytes (77.2%) re-encoded **from the model alone**; 63,890 (21.4%) preserved from source through an explicit `SourceOverlay`. The gate is falsifiable and was checked to be: a mutated operand and a mutated opcode are each caught at the right byte offset, 14 malformed-model cases are rejected with specific codes, and a synthetic 35-byte sequence round-trips from the model alone (so the encoder is real, not a copy of the source). `encode()` alone *fails* on a byte no event claims rather than inventing one |
+| M2/M5 | Byte coverage measured by two independent implementations | The encoder's 230,618 model-determined bytes and `measureCoverage()`'s 230,618 agree **exactly**, from separately written code. `akao_seq.h` now walks each sequence twice — once from the model, once following **both** arms of every conditional branch. Over 90 songs: 230,618 model / 292,788 reachable / **62,170 gap (21.2%)**; **0 reachable bytes with no established opcode** — which is strong evidence for the opcode table, since one wrong operand width would desynchronise the walk immediately. 28/90 songs fully modelled; **416 One-Winged Angel only 27.3%**, so its transcription is materially incomplete. `gate_decoder_coverage` pins the floor at 78% and asserts a floor rather than zero, deliberately |
+| M3 | `B0:0x19` identified, then **disproved** | An earlier round concluded `B0:0x19` was `HookEntryInt` installing an exception dispatcher, read a handler from `struct+4` and jumped to it — which faulted. The documented kernel table shows `B(0x19)` is **`SetCustomExitFromException`**, whose structure is a SaveState block and whose `+04` is the **exception stacktop**, not code; the `0x800514C4` there is a stack. Also `B(0x5B)` is `ChangeClearPAD`, so the second suspicious call was unrelated. The wrong fix and the machinery it motivated were reverted in full; the driver returned to a clean non-faulting run. **The mechanism that walks the driver's per-IRQ handler table (`0x800504B0`) remains unidentified** — nothing in the psflib reads it, and nothing in any of the 90 overlays does either. Recorded as a correction rather than quietly dropped |
+| M3 | Emulator work timeboxed | Eleven rounds produced a driver that boots, initialises, registers kernel events, sets up the SPU and completes a real DMA channel-4 transfer, all fault-free and deterministic — but never reaches playback. M3 exists to be a *verification oracle*, not the product, and M4 (the event-diff oracle) is therefore **not reachable**. Stopping was a judgement call, recorded as one |
+| M6 | SPU voice engine built; tests are RED for a good reason | Library plus five test executables compile clean at `/W4`. `test_spu_determinism` passes; `adpcm`, `adsr`, `pitch` and `mixer` fail on **hand-derived known-answer vectors**. That is the discipline working — it is the only thing that catches a subtle DSP error. The `adpcm` failure was diagnosed by hand and is a **vector bug, not a decoder bug**: the vector declares history `(32767, -32768)` but its own comment derives the expectation using `older = +32767`. With the declared value the prediction is `62462 + 30720 = 93182`, which saturates to `32767` — exactly what the implementation returns, and why samples 0-1 agree before diverging at sample 2. The workstream was told explicitly **not** to adjust the decoder to match a self-contradictory vector |
+| Integration | Both workstreams landed together and the suite run on the merged tree by the Lead | One coherent commit; **8/12 green**. Red tests are committed rather than hidden, because a gate that cannot fail is worth nothing. `AKSEQ_NO_CHIP` was added after a workstream's half-finished sources blocked everyone's build — which had prevented gate runs entirely for two rounds, and cost more time than any single defect |
+
+
 
 FF7's music is not MIDI. It is AKAO, a byte-opcode sequence format played by Square's own sound
 driver, distributed as PSF files: a zlib-compressed PlayStation executable plus tag metadata.
