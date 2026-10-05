@@ -127,6 +127,10 @@ struct AppState {
   RECT bpmRect{};     // clickable: the sequence's tempo
   RECT folderRect{};  // clickable: choose the song folder
   RECT wavRect{};     // clickable: render the song to a WAV
+  // The help overlay (F1). The controls that matter most are the readouts themselves - the BPM, the
+  // meter, the ruler - and nothing in the app said so. A README is not where someone looks while
+  // using the program.
+  bool showHelp = false;
   // Inline tempo entry. A field you click and type into, rather than a modal dialog: a tempo is a
   // single number the user already has in mind, and a dialog for one number is more ceremony than
   // the edit.
@@ -1886,6 +1890,64 @@ void drawApp(HWND hwnd, HDC target) {
   DrawTextW(target, wideTransport.c_str(), -1, &tr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
   SelectObject(target, oldFont);
 
+  // --- help overlay (F1) ----------------------------------------------------
+  if (g_app.showHelp) {
+    const char* headings[] = {"help.mouse", "help.keys"};
+    const std::vector<std::vector<const char*>> entries = {
+        {"help.mouse.1", "help.mouse.2", "help.mouse.3", "help.mouse.4"},
+        {"help.keys.1", "help.keys.2", "help.keys.3"},
+    };
+
+    const int lineHeight = 20;
+    int lines = 0;
+    for (const auto& group : entries) lines += static_cast<int>(group.size()) + 2;  // heading + gap
+
+    RECT panel{kSidebarWidth + 40, kHeaderHeight + 30, std::min(width - 40, kSidebarWidth + 900),
+               kHeaderHeight + 30 + 46 + lines * lineHeight};
+    HBRUSH backing = CreateSolidBrush(RGB(20, 23, 30));
+    FillRect(target, &panel, backing);
+    DeleteObject(backing);
+    HBRUSH edge = CreateSolidBrush(RGB(92, 104, 132));
+    RECT border{panel.left, panel.top, panel.right, panel.top + 1};
+    FillRect(target, &border, edge);
+    border = {panel.left, panel.bottom - 1, panel.right, panel.bottom};
+    FillRect(target, &border, edge);
+    border = {panel.left, panel.top, panel.left + 1, panel.bottom};
+    FillRect(target, &border, edge);
+    border = {panel.right - 1, panel.top, panel.right, panel.bottom};
+    FillRect(target, &border, edge);
+    DeleteObject(edge);
+
+    HGDIOBJ helpFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(target, TRANSPARENT);
+    SetTextColor(target, RGB(232, 238, 250));
+    RECT helpTitle{panel.left + 18, panel.top + 12, panel.right - 18, panel.top + 34};
+    DrawTextW(target, toWide(akseq::loc::tr("help.title")).c_str(), -1, &helpTitle,
+              DT_LEFT | DT_SINGLELINE);
+    SetTextColor(target, RGB(126, 136, 158));
+    RECT subtitle{panel.left + 18, panel.top + 32, panel.right - 18, panel.top + 52};
+    DrawTextW(target, toWide(akseq::loc::tr("help.close")).c_str(), -1, &subtitle,
+              DT_LEFT | DT_SINGLELINE);
+
+    int y = panel.top + 62;
+    for (std::size_t s = 0; s < entries.size(); ++s) {
+      SetTextColor(target, RGB(150, 200, 250));
+      RECT heading{panel.left + 18, y, panel.right - 18, y + lineHeight};
+      DrawTextW(target, toWide(akseq::loc::tr(headings[s])).c_str(), -1, &heading,
+                DT_LEFT | DT_SINGLELINE);
+      y += lineHeight;
+      SetTextColor(target, RGB(206, 212, 226));
+      for (const char* key : entries[s]) {
+        RECT line{panel.left + 34, y, panel.right - 18, y + lineHeight};
+        DrawTextW(target, toWide(akseq::loc::tr(key)).c_str(), -1, &line,
+                  DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += lineHeight;
+      }
+      y += lineHeight;  // a blank line between the groups
+    }
+    SelectObject(target, helpFont);
+  }
+
 }
 
 void paintWindow(HWND hwnd) {
@@ -2601,6 +2663,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
           }
           return 0;
+        case VK_F1:  // the help overlay; F1 or Escape closes it
+          g_app.showHelp = !g_app.showHelp;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        case VK_ESCAPE:
+          if (g_app.showHelp) {
+            g_app.showHelp = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          break;
         case VK_SPACE: togglePlay(hwnd); return 0;
         case VK_OEM_4:  // [
           transposeSelection(-1, (GetKeyState(VK_SHIFT) & 0x8000) != 0);

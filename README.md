@@ -111,7 +111,8 @@ Everything is clickable. The transport ribbon at the top of the right pane has b
 play/stop, undo, redo, **Export WAV** and **Export PSF**. In the sidebar, **Folder...** picks a
 different song directory.
 
-**Some controls are the readouts themselves, which is not obvious:**
+**Some controls are the readouts themselves, which is not obvious. Press `F1` in the app** for the
+same list below, over the piano roll:
 
 | Click | To |
 |---|---|
@@ -131,6 +132,7 @@ different song directory.
 | `Ctrl+S` | export the edited song as a PSF |
 | `N` | cycle the playhead snap: off → beat → measure |
 | `L` | toggle looping for this song |
+| `F1` | show the controls overlay (`F1` or `Escape` closes it) |
 | `F2` | switch language: English ↔ Japanese |
 | `F3` | cycle the tag code page: system → Shift-JIS → UTF-8 |
 | `Ctrl` `+` / `-` | zoom the notation pane; `Ctrl+Shift` zooms the arrangement |

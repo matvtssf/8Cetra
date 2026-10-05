@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 82> kCatalog = {{
+inline constexpr std::array<Entry, 93> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -20,6 +20,17 @@ inline constexpr std::array<Entry, 82> kCatalog = {{
     {"app.songs", "SONGS", "曲一覧"},
     {"app.title", "Akao Sequencer", "Akao Sequencer"},
     {"error.load.failed", "load failed: {detail}", "読み込みに失敗しました: {detail}"},
+    {"help.close", "F1 or Escape closes this", "F1 または Escape で閉じます"},
+    {"help.keys", "Keyboard", "キーボード"},
+    {"help.keys.1", "Space play/stop    Ins insert    Del delete    [ ] transpose (Shift: whole song)", "Space 再生/停止　　Ins 挿入　　Del 削除　　[ ] 移調（Shift で曲全体）"},
+    {"help.keys.2", "Ctrl+Z undo    Ctrl+S export PSF    N snap    L loop", "Ctrl+Z 元に戻す　　Ctrl+S PSF書き出し　　N スナップ　　L ループ"},
+    {"help.keys.3", "F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit", "F2 表示言語　　F3 タグのコードページ　　Ctrl +/- ズーム　　Ctrl+0 全体表示"},
+    {"help.mouse", "Mouse", "マウス"},
+    {"help.mouse.1", "drag a note to change its pitch", "音符をドラッグすると音程が変わります"},
+    {"help.mouse.2", "drag a note's right edge to change its length", "音符の右端をドラッグすると長さが変わります"},
+    {"help.mouse.3", "click the ruler to seek, the BPM to type a tempo, the meter to change it", "ルーラーでシーク、BPM で数値入力、拍子で変更"},
+    {"help.mouse.4", "click a track to select it", "トラックをクリックすると選択します"},
+    {"help.title", "Akao Sequencer - controls", "Akao Sequencer - 操作一覧"},
     {"pane.channel", "{number}", "チャンネル{number}"},
     {"pane.measures", "MEASURES", "小節"},
     {"status.audio", "audio: {state}", "音声: {state}"},
