@@ -231,6 +231,11 @@ const char* tagCodePageName() {
 
 // The host's system-code-page decoder (docs/07 §7.1). Core decides WHICH encoding applies and has no
 // platform dependencies; this supplies the actual conversion.
+// One place builds a Player, the layout and the arrangement from the model. loadSong calls it too,
+// so a load and an edit cannot produce different players - which they did: the playback window was
+// added to one path only, and the app honoured the `length` tag after an edit and ignored it on load.
+void rebuildFromModel();
+
 std::string decodeSystemCodePage(std::string_view input) {
   if (input.empty()) return {};
   const UINT codePage = tagCodePageId();
@@ -411,32 +416,32 @@ bool loadSong(int index) {
   // Stop the device before replacing the Player: the render callback holds a pointer to it.
   stopAudio();
   g_app.playing = false;
-  akseq::play::PlayerOptions playOptions;
   // Parse the sample bank once and keep it: rebuilding it on every edit would rescan 1.9 MB.
   if (!g_app.bank) {
     if (auto found = akseq::play::AkaoBank::find(program.value.image)) {
       g_app.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
     }
   }
-  playOptions.bank = g_app.bank;
-  g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
-  g_app.bankName = g_app.player->bankName();
-  // There is deliberately no "ticks per frame" here any more. With 16 of the 90 songs changing tempo
-  // mid-song, a single rate is not a property of the song, and every conversion between ticks and
-  // time now goes through the player's tempo map: tickAtFrame, frameAtTick and secondsAtTick.
-  g_app.scratch.assign(4096, 0);
 
   g_app.current = index;
   g_app.sourcePath = file;
   g_app.flattened = program.value.image;  // kept for the export's overlay
   g_app.selectedTrack = -1;
-  g_app.dirty = false;
   g_app.statusMessage.clear();
   g_app.undo.reset(g_app.seq);  // the loaded song is the furthest back undo can go
   g_app.scrollX = 0;
   g_app.scrollY = 0;
   g_app.playTick = 0.0;
   g_app.loaded = true;
+
+  // ONE place builds a Player, and this is it.
+  //
+  // loadSong used to construct one directly with its own copy of the options, and the two sites
+  // drifted: the playback window was added to rebuildFromModel only, so the app honoured the `length`
+  // tag after any edit and ignored it on load. A duplicated initialiser does not stay equal to its
+  // original, and the symptom was a transport reading 02:34 for a song that declares 4:19.
+  rebuildFromModel();
+  g_app.dirty = false;  // a freshly loaded song has no edits to export
   return true;
 }
 
@@ -813,6 +818,8 @@ void rebuildFromModel() {
   playOptions.playbackSeconds = g_app.playbackSeconds;
   playOptions.fadeSeconds = g_app.fadeSeconds;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
+  g_app.bankName = g_app.player->bankName();
+  g_app.scratch.assign(4096, 0);
   PianoRollOptions options;
   options.title = g_app.sourcePath.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
