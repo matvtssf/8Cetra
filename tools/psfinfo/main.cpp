@@ -18,6 +18,7 @@
 #include "akseq/emu/machine.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -867,7 +868,7 @@ int bios(const fs::path& path) {
 
 // Run the driver on the reference machine. This is how we discover which kernel calls it really
 // makes, as opposed to which ones the linker merely pulled in.
-int runProgram(const fs::path& path, std::size_t maxInstructions) {
+int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t peekAddress) {
   auto chain = loadChain(path);
   if (!chain.ok()) {
     std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
@@ -901,16 +902,30 @@ int runProgram(const fs::path& path, std::size_t maxInstructions) {
   std::printf("\n");
   std::printf("faults      : %zu unmapped read(s), %zu unmapped write(s), %zu unknown opcode(s)\n",
               stats.unmappedReads, stats.unmappedWrites, stats.unknownOpcodes);
+  if (peekAddress != 0) {
+    std::printf("peek 0x%08X : 0x%08X\n", peekAddress, machine.read32(peekAddress));
+  }
 
-  // Which kernel calls were actually reached?
+  // Which kernel calls were actually reached, and with what arguments? The arguments are how we
+  // find out what the driver registered for rather than guessing.
   std::map<std::pair<unsigned, unsigned>, unsigned> hleHistogram;
-  for (const auto& call : machine.hleCalls()) ++hleHistogram[{call.vector, call.function}];
+  std::map<std::pair<unsigned, unsigned>, std::array<std::uint32_t, 4>> firstArgs;
+  for (const auto& call : machine.hleCalls()) {
+    const auto key = std::make_pair(static_cast<unsigned>(call.vector),
+                                    static_cast<unsigned>(call.function));
+    ++hleHistogram[key];
+    if (firstArgs.find(key) == firstArgs.end()) {
+      firstArgs[key] = {call.args[0], call.args[1], call.args[2], call.args[3]};
+    }
+  }
   std::printf("\nkernel calls : %zu total, %zu distinct\n", machine.hleCalls().size(),
               hleHistogram.size());
   if (!hleHistogram.empty()) {
-    std::printf("  vector  function  calls\n");
+    std::printf("  vector  func  calls   args on first call ($a0, $a1, $a2, $a3)\n");
     for (const auto& [key, count] : hleHistogram) {
-      std::printf("  0x%02X    0x%02X      %u\n", key.first, key.second, count);
+      const auto& a = firstArgs[key];
+      std::printf("  0x%02X    0x%02X  %5u   0x%08X 0x%08X 0x%08X 0x%08X\n", key.first, key.second,
+                  count, a[0], a[1], a[2], a[3]);
     }
   }
 
@@ -921,10 +936,45 @@ int runProgram(const fs::path& path, std::size_t maxInstructions) {
   }
   std::printf("\nSPU writes  : %zu total, %zu distinct register(s)\n",
               static_cast<std::size_t>(stats.spuWrites), spuWriteHistogram.size());
+  // Did the driver install its own exception handler at the kernel vector? If nothing is there,
+  // delivering an interrupt would vector into empty RAM, so this decides the approach.
+  std::printf("\nexception vector 0x80000080 region:\n");
+  unsigned nonZero = 0;
+  for (unsigned i = 0; i < 32; ++i) {
+    const std::uint32_t value = machine.read32(0x80000000u + i * 4);
+    if (value != 0) ++nonZero;
+  }
+  if (nonZero == 0) {
+    std::printf("  empty - the driver relies on the kernel's own handler (which we HLE)\n");
+  } else {
+    for (unsigned i = 0; i < 32; i += 4) {
+      std::printf("  0x%08X: %08X %08X %08X %08X\n", 0x80000000u + i * 4,
+                  machine.read32(0x80000000u + i * 4), machine.read32(0x80000000u + (i + 1) * 4),
+                  machine.read32(0x80000000u + (i + 2) * 4), machine.read32(0x80000000u + (i + 3) * 4));
+    }
+  }
+
+  // Non-SPU I/O traffic: DMA, timers, the interrupt controller. Tells us what hardware the driver
+  // actually depends on, as opposed to what the linker pulled in.
+  std::map<std::uint32_t, unsigned> ioWriteHistogram;
+  for (const auto& access : machine.ioAccesses()) {
+    if (access.isWrite) ++ioWriteHistogram[access.address];
+  }
+  std::printf("\nI/O writes  : %zu total, %zu distinct register(s)\n",
+              machine.ioAccesses().size(), ioWriteHistogram.size());
+  unsigned ioShown = 0;
+  for (const auto& [address, count] : ioWriteHistogram) {
+    if (ioShown++ >= 20) {
+      std::printf("  ... %zu more\n", ioWriteHistogram.size() - 20);
+      break;
+    }
+    std::printf("  0x%08X  %u\n", address, count);
+  }
+
   unsigned shown = 0;
   for (const auto& [address, count] : spuWriteHistogram) {
-    if (shown++ >= 12) {
-      std::printf("  ... %zu more\n", spuWriteHistogram.size() - 12);
+    if (shown++ >= 200) {
+      std::printf("  ... %zu more\n", spuWriteHistogram.size() - 200);
       break;
     }
     std::printf("  0x%08X  %u\n", address, count);
@@ -1022,7 +1072,9 @@ int main(int argc, char** argv) {
     }
     const std::size_t count =
         (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 2000000;
-    return runProgram(fs::path(argv[2]), count);
+    const std::uint32_t peek =
+        (argc > 4) ? static_cast<std::uint32_t>(std::strtoul(argv[4], nullptr, 0)) : 0;
+    return runProgram(fs::path(argv[2]), count, peek);
   }
   return info(fs::path(arg1));
 }

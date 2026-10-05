@@ -169,7 +169,7 @@ void Machine::write32(std::uint32_t address, std::uint32_t value) {
 
 std::uint32_t Machine::readIo(std::uint32_t address) {
   if (isSpuAddress(address)) {
-    spuAccesses_.push_back(SpuAccess{address, 0, false, instructionsRun_});
+    spuAccesses_.push_back(RegisterAccess{address, 0, false, instructionsRun_});
     return 0;
   }
   if (address == kIoIStat) return iStat_;
@@ -185,10 +185,11 @@ std::uint32_t Machine::readIo(std::uint32_t address) {
 void Machine::writeIo(std::uint32_t address, std::uint32_t value) {
   ++ioWrites_;
   if (isSpuAddress(address)) {
-    spuAccesses_.push_back(SpuAccess{address, value, true, instructionsRun_});
+    spuAccesses_.push_back(RegisterAccess{address, value, true, instructionsRun_});
     ++spuWriteCount_;
     return;
   }
+  ioAccesses_.push_back(RegisterAccess{address, value, true, instructionsRun_});
   if (address == kIoIStat) {
     iStat_ &= ~value;  // writing one bits acknowledges them
     return;

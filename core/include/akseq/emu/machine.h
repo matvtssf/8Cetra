@@ -24,9 +24,9 @@
 
 namespace akseq::emu {
 
-// A read or write that landed in SPU register space (0x1F801C00..0x1F801DFF). This is the raw
-// material for oracle O-1: the driver's own key-on/key-off and parameter writes.
-struct SpuAccess {
+// A read or write to a memory-mapped register. For the SPU range (0x1F801C00..0x1F801DFF) this
+// is the raw material for oracle O-1: the driver's own key-on/key-off and parameter writes.
+struct RegisterAccess {
   std::uint32_t address = 0;
   std::uint32_t value = 0;
   bool isWrite = false;
@@ -78,7 +78,12 @@ class Machine {
   [[nodiscard]] std::uint32_t hi() const noexcept { return hi_; }
   [[nodiscard]] std::uint32_t lo() const noexcept { return lo_; }
 
-  [[nodiscard]] const std::vector<SpuAccess>& spuAccesses() const noexcept { return spuAccesses_; }
+  [[nodiscard]] const std::vector<RegisterAccess>& spuAccesses() const noexcept {
+    return spuAccesses_;
+  }
+  [[nodiscard]] const std::vector<RegisterAccess>& ioAccesses() const noexcept {
+    return ioAccesses_;
+  }
   [[nodiscard]] const std::vector<HleCall>& hleCalls() const noexcept { return hleCalls_; }
   [[nodiscard]] const std::array<std::uint32_t, 32>& cop0() const noexcept { return cop0_; }
 
@@ -137,7 +142,8 @@ class Machine {
   std::uint32_t hleHeapNext_ = 0x80000100u;
   static constexpr std::uint32_t kHleHeapEnd = 0x8000F000u;
 
-  std::vector<SpuAccess> spuAccesses_;
+  std::vector<RegisterAccess> spuAccesses_;
+  std::vector<RegisterAccess> ioAccesses_;
   std::vector<HleCall> hleCalls_;
   std::size_t spuWriteCount_ = 0;
 

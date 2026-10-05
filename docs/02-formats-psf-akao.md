@@ -722,3 +722,87 @@ Worth noting for later: this polling loop is *not* the idle self-branch of §2.1
 `beq $zero,$zero,-1`, a single-instruction spin. The driver uses both kinds of wait, so host-time
 conservation should eventually recognise tight polling loops generally and not only the documented
 literal pattern.
+
+### 2.19 The driver's transfer architecture, and why the HLE must deliver interrupts
+
+Continuing M3. The spin-wait of §2.18 turned out to be the end of a chain worth documenting,
+because it names precisely what the emulator is missing.
+
+#### The wait is for an asynchronous transfer callback
+
+| Address | What it does |
+|---|---|
+| `0x80062E08` | The busy flag, `196($gp)` with `$gp = 0x80062D44` |
+| `0x800293F4` | Sets the flag to **1**, stores a callback, then calls `0x80038FEC(0x800293D0)` |
+| `0x800293D0` | The callback: **clears** the flag to 0 |
+| `0x80038FEC` | Callback setter — stores its argument at `0x8005AB2C` |
+| `0x80038F04` | Transfer entry: clamps the length to `0x7EFF0`, calls `0x80036CA8` |
+| `0x80036CA8` | Dispatch wrapper issuing commands 1, 2 and 3 to `0x80036A18` |
+| `0x800294A4` | The waiting loop: `lhu $v0,196($gp)` / `bne $v0,$zero,-3` |
+
+Note the branch polarity: `bne` means it loops **while the flag is non-zero**, so it is waiting for
+the flag to *clear*. Measured during the stall, the flag reads **1**. So: an asynchronous transfer
+was submitted, a completion callback was registered, and the driver is waiting for that callback to
+run. It never does, because nothing in our machine completes the transfer.
+
+#### The kernel's interrupt mechanism, from the source of record
+
+From Nocash's PSXSPX pages — [Event Functions](https://problemkaputt.de/psxspx-bios-event-functions.htm),
+[Control Blocks](https://problemkaputt.de/psxspx-bios-control-blocks.htm) and
+[Interrupt/Exception Handling](https://problemkaputt.de/psxspx-bios-interrupt-exception-handling.htm) — **[V]**
+
+**EvCB layout** (0x1C bytes):
+
+| Offset | Field |
+|---|---|
+| 0x00 | class |
+| 0x04 | status — `0` free, `0x1000` disabled, `0x2000` enabled/busy, `0x4000` enabled/ready |
+| 0x08 | spec |
+| 0x0C | mode — `0x1000` run the callback and stay busy; `0x2000` no callback, mark ready |
+| 0x10 | callback function pointer |
+
+**Event classes that matter here:** `F0000001` IRQ0 VBLANK · `F0000004` IRQ3 DMA · `F0000005`
+IRQ4 RCnt0 · `F0000006` IRQ5/6 RCnt1 · `F0000008` IRQ7 controller · **`F0000009` IRQ9 SPU** ·
+`F0000010` exception · `F2000000/1/2/3` root counters 0–3.
+
+**Specs:** `0001` counter reached zero · `0002` interrupted · `0020` command completed · `1000`
+general interrupt · `4000` syscall instruction.
+
+`DeliverEvent(class, spec)` triggers every enabled event whose class and spec match: mode `0x1000`
+runs the callback, mode `0x2000` marks the event ready.
+
+#### What the driver registered for
+
+Its single `OpenEvent` call is:
+
+```
+class = 0xF0000009   IRQ9, the SPU interrupt
+spec  = 0x00000020   "command completed"
+mode  = 0x00002000   ready-flag mode, no callback
+func  = 0
+```
+
+So this is **not** a VBlank callback. The driver waits on SPU completion.
+
+#### The finding that decides the design
+
+**The exception vector region at `0x80000080` is empty** — the driver installs no handler and
+relies entirely on the kernel's, which is the part we HLE. Confirmed by inspecting
+`0x80000000`–`0x8000007F` after the run: every word is zero.
+
+Therefore interrupt delivery **cannot** work by vectoring the CPU into the kernel's exception
+entry — there is no code there. The HLE must perform the kernel's interrupt-to-event delivery
+itself: raise the IRQ, and call `DeliverEvent` with the matching class and spec.
+
+That is the next piece of M3, and it is now a precisely specified task rather than a guess:
+
+1. `OpenEvent`/`CloseEvent`/`EnableEvent`/`DisableEvent`/`TestEvent`/`WaitEvent`/`DeliverEvent`/
+   `UnDeliverEvent` against real `EvCB` structures in guest RAM.
+2. An interrupt controller: `I_STAT`/`I_MASK` gating, `SYS(01)`/`SYS(02)` critical sections via
+   COP0 `SR` bits 2 and 10.
+3. SPU transfer completion raising IRQ9 and delivering `(F0000009, 0020)`, which should let the
+   driver's registered callback run and clear the busy flag.
+
+The current stub returns 0 from `OpenEvent`, so the driver then called `EnableEvent(0)` with a
+bogus handle — meaning its event path has never actually worked in our machine. Fixing the event
+functions may change behaviour well beyond this one stall.
