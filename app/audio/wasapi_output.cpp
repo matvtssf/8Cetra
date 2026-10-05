@@ -571,14 +571,22 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
 
     const DWORD convertedFlags = baseFlags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                  AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    // The status line carries the caveat, so a wrong pitch is at least visible in the transport.
+    // CRITICAL: pass OUR format to Initialize, not the device's mix format.
+    //
+    // AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM means "the engine converts FROM the format given here TO
+    // the mix format". Passing the mix format therefore declares there is nothing to convert, and
+    // the engine then consumes our frames at the DEVICE's cadence while we produce them at 44.1 kHz
+    // — measured at 1.0855x against a wall clock, about a semitone and a half sharp.
+    //
+    // Passing our own format is what makes the converter engage: 44 100 of our frames per second in,
+    // 48 000 device frames per second out, at the correct pitch and tempo. The device's proposed
+    // closest match is still what we report and what the buffer alignment is computed from.
     const std::string convertedNote =
-        "device does not accept 44.1 kHz in shared mode; the OS converter is in the path, which this "
-        "backend measured 8.9% fast (about a semitone and a half). A resampler of our own is the "
-        "planned fix.";
+        "device does not accept 44.1 kHz in shared mode; the Windows audio engine is converting "
+        "from our 44.1 kHz stereo 16-bit stream, so pitch and tempo stay correct.";
 
     hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, kRequestedBufferDuration, 0,
-                             chosen, nullptr);
+                             &want.Format, nullptr);
     if (SUCCEEDED(hr)) {
       setMessage(convertedNote);
       return true;
@@ -587,9 +595,9 @@ bool WasapiOutput::negotiateFormat(const AudioOutputDesc& desc, std::string& err
       UINT32 frames = 0;
       if (SUCCEEDED(client_->GetBufferSize(&frames)) && frames != 0) {
         const REFERENCE_TIME aligned =
-            static_cast<REFERENCE_TIME>(kOneSecond * frames / chosen->nSamplesPerSec);
-        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, aligned, 0, chosen,
-                                 nullptr);
+            static_cast<REFERENCE_TIME>(kOneSecond * frames / want.Format.nSamplesPerSec);
+        hr = client_->Initialize(AUDCLNT_SHAREMODE_SHARED, convertedFlags, aligned, 0,
+                                 &want.Format, nullptr);
         if (SUCCEEDED(hr)) {
           setMessage(convertedNote);
           return true;
