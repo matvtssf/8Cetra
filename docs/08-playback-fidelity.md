@@ -74,6 +74,27 @@ not have**, not on effort. AKAO's vibrato depth is documented precisely (two sca
 cents at maximum) but its **rate** has no stated unit anywhere; guessing a frequency would produce
 something that sounds like vibrato and cannot be shown to be right.
 
+**The vibrato operands, measured** (`psfinfo --vibrato`, over all 90 songs). 88 of the 90 use a vibrato
+opcode, so this is a whole-soundtrack feature rather than a curiosity. The operand ROLES are now
+identified from their distributions rather than assumed:
+
+| opcode | operands | measured shape |
+|---|---|---|
+| `0xB4` Vibrato | 3 | `(delay, rate, depth)` — operand 0 is 96 in 1,372 of 1,463 events, which is two beats at ppqn 48; operand 1 takes 5 distinct values in 1..20 and operand 2 takes 4 in 1..12 |
+| `0xB5` VibratoDepth | 1 | a 0..127 controller, 11 distinct values, most often 10 |
+| `0xB6` VibratoOff | 0 | 44 events |
+| `0xDD` VibratoDepthFade | 2 | `(36, 0)` in all 14 events |
+
+So the first two operands of `0xB4` are a delay and a rate, and the third is a depth — and a `0xB4`
+followed later by a `0xB5` is the "start it, then open it up" shape the census count shows (1,463
+against 1,458).
+
+**What is still missing is the rate's UNIT**, and the data cannot supply it: 1..20 could be ticks, a
+divider, or an index into a driver table, and it is the most common value 1 that is fastest if the
+music is anything to go by. That one mapping is what the oracle would settle, and it is worth being
+explicit that the operand work did not settle it — a guessed vibrato would make the audio worse, which
+is the opposite of the point.
+
 ## 8.3 The census
 
 Status is what the **player** does, at 2026-10-04. `decoder` means the event's effect is already
