@@ -926,16 +926,28 @@ void transposeSelection(int semitones, bool wholeSong) {
   }
   const auto track = static_cast<std::size_t>(g_app.selectedTrack);
   const int currentKey = g_app.seq.tracks[track].events[g_app.selectedEvent].key;
-  auto changed = akseq::edit::setNoteKey(g_app.seq, track, g_app.selectedEvent,
-                                         currentKey + semitones);
+  // Across octaves. A note byte only names a pitch class, so `setNoteKey` refuses once the move leaves
+  // the note's octave - which the user meets the first time they drag a line a few semitones. This
+  // inserts an octave change and restores it afterwards, which is safe because ONLY note, tie and rest
+  // bytes advance the tick, so no other event moves in time.
+  std::vector<akseq::edit::Shift> added;
+  auto changed = akseq::edit::setNoteKeyAcrossOctaves(g_app.seq, track, g_app.selectedEvent,
+                                                     currentKey + semitones, &added);
   if (!changed.ok()) {
     showStatus(std::string("cannot move: ") + changed.error.detail);
     return;
   }
-  applyModelChange("note");
+  if (added.empty()) {
+    applyModelChange("note");
+  } else {
+    applyLengthChangingEdit("note", added);
+  }
+  // The edit may have moved the note's index by inserting events before it.
+  g_app.selectedEvent = static_cast<int>(changed.value.eventIndex);
   char buffer[192];
-  std::snprintf(buffer, sizeof(buffer), "note %d: key %d -> %d", g_app.selectedEvent,
-                changed.value.keyBefore, changed.value.keyAfter);
+  std::snprintf(buffer, sizeof(buffer), "note %d: key %d -> %d%s", g_app.selectedEvent,
+                changed.value.keyBefore, changed.value.keyAfter,
+                added.empty() ? "" : " (octave change inserted and restored)");
   showStatus(buffer);
 }
 

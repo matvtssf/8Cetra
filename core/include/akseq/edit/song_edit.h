@@ -225,6 +225,29 @@ struct Shift {
 [[nodiscard]] Result<NoteEdit> deleteNote(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                           std::vector<Shift>* shifts);
 
+// Move a note to ANY key, crossing octaves when it has to.
+//
+// `setNoteKey` is limited to the note's current octave because a note byte stores only a pitch class
+// within an octave - the octave itself comes from the last 0xA5/0xA6/0xA7. Moving further therefore
+// needs an octave event, and inserting one is safe for a reason worth stating:
+//
+//   ONLY NOTE, TIE AND REST BYTES ADVANCE THE TICK. Control events carry no timing, so inserting an
+//   octave change before a note and restoring the previous octave after it moves nothing. The edit is
+//   timeline-preserving by construction rather than by a duration split that could fail.
+//
+// It does change the sequence length, so the shifts are reported for the export and for undo.
+[[nodiscard]] Result<NoteChange> setNoteKeyAcrossOctaves(Sequence& seq, std::size_t track,
+                                                         std::size_t eventIndex, int newKey,
+                                                         std::vector<Shift>* shifts);
+
+// Insert a control event (opcode plus up to two operand bytes) before `eventIndex`, keeping the
+// timeline intact and shifting every later offset. Exposed because it is the primitive the octave
+// crossing is built from, and it is worth being able to assert on its own.
+[[nodiscard]] Result<NoteEdit> insertControlEvent(Sequence& seq, std::size_t track,
+                                                  std::size_t eventIndex, std::uint8_t opcode,
+                                                  std::uint8_t operand0, std::uint8_t operand1,
+                                                  std::vector<Shift>* shifts);
+
 // ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------

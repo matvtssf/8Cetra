@@ -2354,6 +2354,90 @@ int editNote(const fs::path& in, std::size_t track, std::size_t eventIndex, bool
 //     with `bpmForPeriod`; if those two disagree, the edit writes one tempo and plays another, and
 //     the byte diff above would still pass. That is the same shape of mistake as the tempo map that
 //     rejected every event while reporting a period.
+// A census of the vibrato opcodes.
+//
+// docs/08 has recorded vibrato as blocked on "an undocumented rate unit" for many rounds. That claim
+// is worth testing rather than repeating: if the operands cluster into a small set of musical values,
+// the unit can be inferred from the data, which is exactly how the meter and tempo were unblocked.
+//
+// 0xB4 Vibrato has THREE operand bytes and 0xB5 VibratoDepth has one, so the first question is which
+// operand is which - a distribution that takes only a handful of distinct values per position says so.
+int vibratoReport(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  struct Census {
+    std::size_t events = 0;
+    // Per operand position, how often each byte value occurs.
+    std::array<std::map<int, std::size_t>, 3> values;
+    std::size_t operandBytes = 0;
+  };
+  std::map<int, Census> byOpcode;  // opcode -> census
+  std::size_t songs = 0;
+  std::size_t songsWithVibrato = 0;
+
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program = flatten(chain.value);
+    if (!program.ok()) continue;
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) continue;
+    ++songs;
+    bool saw = false;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode != 0xB4 && e.opcode != 0xB5 && e.opcode != 0xB6 && e.opcode != 0xDD) continue;
+        Census& c = byOpcode[e.opcode];
+        ++c.events;
+        c.operandBytes = e.operandBytes;
+        for (std::uint8_t k = 0; k < e.operandBytes && k < 3; ++k) ++c.values[k][e.raw[k]];
+        saw = true;
+      }
+    }
+    if (saw) ++songsWithVibrato;
+  }
+
+  std::printf("vibrato census over %zu song(s), %zu with a vibrato opcode\n\n", songs,
+              songsWithVibrato);
+  for (const auto& [opcode, c] : byOpcode) {
+    const char* name = opcode == 0xB4   ? "Vibrato (0xB4)"
+                       : opcode == 0xB5 ? "VibratoDepth (0xB5)"
+                       : opcode == 0xB6 ? "VibratoOff (0xB6)"
+                                        : "VibratoDepthFade (0xDD)";
+    std::printf("%-24s %6zu event(s), %u operand byte(s)\n", name, c.events,
+                static_cast<unsigned>(c.operandBytes));
+    for (std::size_t k = 0; k < c.operandBytes && k < 3; ++k) {
+      const auto& m = c.values[k];
+      if (m.empty()) continue;
+      int lo = 255;
+      int hi = 0;
+      for (const auto& [value, count] : m) {
+        lo = std::min(lo, value);
+        hi = std::max(hi, value);
+      }
+      std::printf("    operand %zu: %zu distinct, range %d..%d", k, m.size(), lo, hi);
+      // The most common few, so the shape is visible rather than only the extremes.
+      std::vector<std::pair<std::size_t, int>> ranked;
+      for (const auto& [value, count] : m) ranked.emplace_back(count, value);
+      std::sort(ranked.rbegin(), ranked.rend());
+      std::printf("   most common:");
+      for (std::size_t i = 0; i < ranked.size() && i < 6; ++i) {
+        std::printf(" %d(x%zu)", ranked[i].second, ranked[i].first);
+      }
+      std::printf("\n");
+    }
+  }
+  return 0;
+}
+
 int setTempo(const fs::path& in, double bpm, const fs::path& out) {
   auto chain = loadChain(in);
   if (!chain.ok()) {
@@ -2471,6 +2555,147 @@ int setTempo(const fs::path& in, double bpm, const fs::path& out) {
   return 0;
 }
 
+// Retune one note to any key, crossing octaves if it has to, and prove nothing else moved.
+//
+// Two things must hold and they fail independently:
+//   * NO TICK MOVES. A note byte carries its own duration, so inserting anything into a track is
+//     normally a timing edit. Control events carry no timing, so an octave event does not - and that
+//     is the whole reason this is safe rather than a duration split that might not be expressible.
+//   * NO OTHER NOTE CHANGES PITCH. The octave has to be set back afterwards or every later note in
+//     the track moves with it. That is the failure this check exists for, and a tick comparison alone
+//     would not catch it.
+int retuneNote(const fs::path& in, std::size_t track, std::size_t eventIndex, int newKey,
+               const fs::path& out) {
+  auto chain = loadChain(in);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+  if (track >= decoded.value.tracks.size() ||
+      eventIndex >= decoded.value.tracks[track].events.size()) {
+    std::printf("error: no such event\n");
+    return 1;
+  }
+
+  struct Snap {
+    std::int32_t tick;
+    int key;
+    int category;
+  };
+  std::vector<std::vector<Snap>> before;
+  for (const auto& tr : decoded.value.tracks) {
+    std::vector<Snap> row;
+    for (const auto& e : tr.events) row.push_back(Snap{e.tick, e.key, static_cast<int>(e.category)});
+    before.push_back(std::move(row));
+  }
+  const int keyBefore = decoded.value.tracks[track].events[eventIndex].key;
+  const std::uint32_t sizeBefore = decoded.value.size;
+
+  std::vector<akseq::edit::Shift> shifts;
+  auto result = akseq::edit::setNoteKeyAcrossOctaves(decoded.value, track, eventIndex, newKey,
+                                                    &shifts);
+  if (!result.ok()) {
+    std::printf("error: %s: %s\n", codeName(result.error.code), result.error.detail.c_str());
+    return 1;
+  }
+  std::printf("retune : track %zu event %zu, key %d -> %d, %zu byte(s) inserted at 0x%X\n", track,
+              result.value.eventIndex, result.value.keyBefore, result.value.keyAfter, shifts.size(),
+              result.value.offset);
+  std::printf("         sequence %u -> %u bytes\n", sizeBefore,
+              static_cast<unsigned>(decoded.value.size));
+
+  auto report = akseq::edit::exportSong(in, decoded.value, program.value.image, out, shifts);
+  if (!report.ok()) {
+    std::printf("error: export: %s: %s\n", codeName(report.error.code), report.error.detail.c_str());
+    return 1;
+  }
+  auto chain2 = loadChain(out);
+  if (!chain2.ok()) {
+    std::printf("FAIL: the exported file will not load: %s\
+", chain2.error.detail.c_str());
+    return 1;
+  }
+  if (!verifyTagSection(chain.value.back(), chain2.value.back(), "--edit-note key")) return 1;
+  auto program2 = flatten(chain2.value);
+  if (!program2.ok()) {
+    std::printf("FAIL: the exported file will not flatten: %s\n", program2.error.detail.c_str());
+    return 1;
+  }
+  auto decoded2 = akao::decode(program2.value.image, program2.value.loadVma);
+  if (!decoded2.ok()) {
+    std::printf("FAIL: the exported file will not decode: %s\n", decoded2.error.detail.c_str());
+    return 1;
+  }
+
+  // Compare track by track, allowing for the two control events that were inserted.
+  std::size_t movedTicks = 0;
+  std::size_t changedKeys = 0;
+  for (std::size_t t = 0; t < before.size() && t < decoded2.value.tracks.size(); ++t) {
+    // Walk both event lists by TICK, not by index: the inserted control events share a tick with the
+    // note they bracket, so an index comparison would misalign every later event.
+    std::vector<Snap> after;
+    for (const auto& e : decoded2.value.tracks[t].events) {
+      after.push_back(Snap{e.tick, e.key, static_cast<int>(e.category)});
+    }
+    // Every original event must still be present, at its tick, with its key - except the one retuned.
+    std::size_t a = 0;
+    for (std::size_t b = 0; b < before[t].size(); ++b) {
+      const Snap& want = before[t][b];
+      // Find the next event at or after this tick that has the wanted category.
+      while (a < after.size() &&
+             (after[a].tick < want.tick ||
+              (after[a].tick == want.tick && after[a].category != want.category))) {
+        ++a;
+      }
+      if (a >= after.size()) {
+        std::printf("FAIL: track %zu lost an event at tick %d\n", t, want.tick);
+        return 1;
+      }
+      if (after[a].tick != want.tick) {
+        ++movedTicks;
+      }
+      const bool isTarget = (t == track && b == eventIndex);
+      if (!isTarget && want.category == static_cast<int>(akseq::codec::akao::Category::Note) &&
+          after[a].key != want.key) {
+        ++changedKeys;
+      }
+      if (isTarget && after[a].key != newKey) {
+        std::printf("FAIL: the note was moved to key %d, not %d\n", after[a].key, newKey);
+        return 1;
+      }
+      ++a;
+    }
+  }
+
+  if (movedTicks != 0) {
+    std::printf("FAIL: %zu event(s) moved to a different tick\n", movedTicks);
+    return 1;
+  }
+  if (changedKeys != 0) {
+    std::printf("FAIL: %zu OTHER note(s) changed pitch - the octave was not restored\n", changedKeys);
+    return 1;
+  }
+  if (decoded2.value.noteCount != decoded.value.noteCount) {
+    std::printf("FAIL: the note count changed (%zu -> %zu)\n", decoded.value.noteCount,
+                decoded2.value.noteCount);
+    return 1;
+  }
+  std::printf("verify : key %d -> %d, every other note unchanged, no tick moved, %zu notes\n",
+              keyBefore, newKey, decoded2.value.noteCount);
+  std::printf("PASS: the note crosses octaves, and nothing else moved\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -2570,11 +2795,25 @@ int main(int argc, char** argv) {
       }
       return editNote(input, track, event, true, std::atoi(argv[6]), fs::path(argv[7]));
     }
+    if (verb == "key") {
+      if (argc < 8) {
+        std::printf("error: --edit-note key needs a new key and an output path\n");
+        return 2;
+      }
+      return retuneNote(input, track, event, std::atoi(argv[6]), fs::path(argv[7]));
+    }
     if (verb == "del") {
       return editNote(input, track, event, false, 0, fs::path(argv[6]));
     }
-    std::printf("error: --edit-note expects 'add' or 'del', not '%s'\n", verb.c_str());
+    std::printf("error: --edit-note expects 'add', 'key' or 'del', not '%s'\n", verb.c_str());
     return 2;
+  }
+  if (arg1 == "--vibrato") {
+    if (argc < 3) {
+      std::printf("error: --vibrato needs a fixture directory\n");
+      return 2;
+    }
+    return vibratoReport(fs::path(argv[2]));
   }
   if (arg1 == "--set-tempo") {
     if (argc < 5) {

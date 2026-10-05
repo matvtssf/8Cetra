@@ -624,8 +624,27 @@ void testConcurrentOverrun() {
   check(r.ledgerOk, "small ring: every read began on an accepted block boundary");
   checkEq(r.pushed, kTarget, "small ring: the producer pushed the whole stream");
   checkEq(r.received, r.pushed, "small ring: received == pushed, so nothing was lost or invented");
-  check(r.refusals > 0, "small ring: the small ring really did refuse blocks (the overrun path ran)");
-  check(r.dropped > 0, "small ring: the ring did drop frames that did not fit (the drop path ran)");
+
+  // NOT asserted here: that this run refused a block or dropped a frame.
+  //
+  // Those were checked here for a long time and they are FLAKY - measured at 6 failures in 60 runs,
+  // about 10%. Whether the producer outruns the consumer in a given run is a property of the machine
+  // and the scheduler, not of the ring, so asserting it makes a gate that fails for no reason and
+  // trains everyone to re-run it.
+  //
+  // Worse, on the runs where it passed, the overrun path had NOT been exercised, so the test silently
+  // stopped covering what it claimed to. A concurrent test must assert only what holds for EVERY
+  // interleaving - which is exactly the four checks above: no loss, no duplication, no reordering, and
+  // every read starting on an accepted block boundary.
+  //
+  // The overrun and drop paths are covered DETERMINISTICALLY in testBoundaries(), where "2 frames into
+  // 1 free frame" is a fact rather than a race: it asserts the partial accept, the overrun count and
+  // the dropped-frame count exactly. Reports below are printed rather than asserted, because they are
+  // useful evidence about the run that happened.
+  if (r.refusals == 0 || r.dropped == 0) {
+    std::printf("      note: this run never filled the ring, so it did not exercise the overrun "
+                "path (covered deterministically in [1])\n");
+  }
 
   std::printf("      pushed %llu, received %llu, dropped %llu, %llu refusals, %llu partial fills, "
               "%llu pulls\n",

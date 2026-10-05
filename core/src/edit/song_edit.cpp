@@ -767,4 +767,135 @@ Result<TempoChange> setTempo(Sequence& seq, double bpm) {
                            "to change and adding one would change its length"}};
 }
 
+Result<NoteEdit> insertControlEvent(Sequence& seq, std::size_t track, std::size_t eventIndex,
+                                    std::uint8_t opcode, std::uint8_t operand0, std::uint8_t operand1,
+                                    std::vector<Shift>* shifts) {
+  if (track >= seq.tracks.size()) {
+    return Result<NoteEdit>{NoteEdit{},
+                            Error{Code::TrackOutOfRange, "insertControlEvent: no such track"}};
+  }
+  auto& events = seq.tracks[track].events;
+  if (eventIndex > events.size()) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::UnsupportedValue, "insertControlEvent: index past the end"}};
+  }
+  // A control event's operand count comes from its opcode; only 0xA5 (set octave) is needed here and
+  // it takes one. Anything else would need the operand table, and guessing a width is what the
+  // decoder explicitly refuses to do.
+  if (opcode != 0xA5) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::UnsupportedValue,
+                          "insertControlEvent: only 0xA5 SetOctave is supported, because its operand "
+                          "count is not a guess"}};
+  }
+  if (static_cast<std::uint32_t>(seq.size) >= 0xFFFFu) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::EventLimit, "insertControlEvent: the 16-bit size field is full"}};
+  }
+
+  // Where the new byte goes: immediately before the event it precedes, or at the end of the track.
+  const std::uint32_t at =
+      eventIndex < events.size() ? events[eventIndex].offset
+                                 : (events.empty() ? seq.tracks[track].offset : events.back().offset + 1);
+
+  // The width of what is being inserted. 0xA5 carries one operand, so it occupies TWO bytes - and
+  // shifting by one left its operand sitting on top of the event it was meant to push aside. The
+  // encoder reported that as "two events claiming one byte", which is exactly what it was.
+  constexpr std::uint32_t kSpan = 2;
+
+  Event inserted;
+  inserted.opcode = opcode;
+  inserted.operandBytes = 1;
+  inserted.raw[0] = operand0;
+  inserted.raw[1] = operand1;
+  inserted.category = Category::Control;
+  inserted.mnemonic = "SetOctave";
+  inserted.operand = operand0;
+  // A control event carries no timing, so it takes the tick of whatever it precedes.
+  inserted.tick = eventIndex < events.size() ? events[eventIndex].tick
+                                             : (events.empty() ? 0 : events.back().tick);
+  inserted.offset = at;
+
+  if (!shiftFrom(seq, at, static_cast<int>(kSpan))) {
+    return Result<NoteEdit>{NoteEdit{},
+                            Error{Code::CorruptHeader, "insertControlEvent: size underflow"}};
+  }
+  events.insert(events.begin() + static_cast<std::ptrdiff_t>(eventIndex), inserted);
+  if (shifts != nullptr) shifts->push_back(Shift{at, static_cast<std::int32_t>(kSpan)});
+
+  NoteEdit edit;
+  edit.track = track;
+  edit.eventIndex = eventIndex;
+  edit.offset = at;
+  edit.delta = static_cast<int>(kSpan);
+  return Result<NoteEdit>{edit, Error{}};
+}
+
+Result<NoteChange> setNoteKeyAcrossOctaves(Sequence& seq, std::size_t track, std::size_t eventIndex,
+                                           int newKey, std::vector<Shift>* shifts) {
+  if (track >= seq.tracks.size()) {
+    return Result<NoteChange>{NoteChange{}, Error{Code::TrackOutOfRange, "setNoteKey: no such track"}};
+  }
+  if (newKey < 0) {
+    return Result<NoteChange>{NoteChange{},
+                              Error{Code::UnsupportedValue, "setNoteKey: key below 0"}};
+  }
+  auto& events = seq.tracks[track].events;
+  if (eventIndex >= events.size()) {
+    return Result<NoteChange>{NoteChange{},
+                              Error{Code::UnsupportedValue, "setNoteKey: no such event"}};
+  }
+  if (events[eventIndex].category != Category::Note) {
+    return Result<NoteChange>{NoteChange{},
+                              Error{Code::UnsupportedValue, "setNoteKey: not a note"}};
+  }
+
+  const int fromKey = events[eventIndex].key;
+  const int octave = octaveAt(seq.tracks[track], eventIndex);
+  const int pitchClass = newKey - octave * 12;
+
+  if (pitchClass >= 0 && pitchClass <= 11) {
+    // Already reachable: this is the existing single-byte edit, and it stays exactly that.
+    return setNoteKey(seq, track, eventIndex, newKey);
+  }
+
+  // Crossing an octave. The note byte can only name a pitch class, so the octave in force has to
+  // change - and it has to change BACK afterwards, or every later note in the track moves with it.
+  const int targetOctave = newKey / 12;
+  const int targetClass = newKey - targetOctave * 12;
+  if (targetOctave < 0 || targetOctave > 15) {
+    // 0xA5 stores the octave in four bits.
+    return Result<NoteChange>{
+        NoteChange{}, Error{Code::UnsupportedValue,
+                            "setNoteKey: octave " + std::to_string(targetOctave) +
+                                " does not fit the four bits an octave event carries"}};
+  }
+
+  // Restore AFTER the note first, so inserting it cannot move the note's own index. Then set the
+  // octave BEFORE it, which moves both - and the note is then at eventIndex + 1.
+  auto restore = insertControlEvent(seq, track, eventIndex + 1, 0xA5,
+                                    static_cast<std::uint8_t>(octave), 0, shifts);
+  if (!restore.ok()) return Result<NoteChange>{NoteChange{}, restore.error};
+  auto set = insertControlEvent(seq, track, eventIndex, 0xA5, static_cast<std::uint8_t>(targetOctave),
+                                0, shifts);
+  if (!set.ok()) return Result<NoteChange>{NoteChange{}, set.error};
+
+  const std::size_t moved = eventIndex + 1;
+  const int encodedClass = targetClass;
+  const std::uint8_t durationIndex = static_cast<std::uint8_t>(events[moved].opcode % 11);
+
+  NoteChange change;
+  change.track = track;
+  change.eventIndex = moved;
+  change.offset = events[moved].offset;
+  change.keyBefore = fromKey;
+  change.keyAfter = newKey;
+  change.before = events[moved].opcode;
+
+  events[moved].opcode = static_cast<std::uint8_t>(encodedClass * 11 + durationIndex);
+  events[moved].key = newKey;
+  change.after = events[moved].opcode;
+  return Result<NoteChange>{change, Error{}};
+}
+
 }  // namespace akseq::edit
