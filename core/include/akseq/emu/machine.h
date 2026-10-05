@@ -87,6 +87,25 @@ class Machine {
   [[nodiscard]] const std::vector<HleCall>& hleCalls() const noexcept { return hleCalls_; }
   [[nodiscard]] const std::array<std::uint32_t, 32>& cop0() const noexcept { return cop0_; }
 
+  // --- kernel events and interrupts --------------------------------------
+  // The kernel's interrupt path cannot be reached by vectoring the CPU: the driver installs no
+  // handler and the exception vector is empty (dossier 2.19). So the HLE must perform the
+  // kernel's interrupt-to-event delivery itself.
+  static constexpr unsigned kMaxEvents = 16;
+  static constexpr std::uint32_t kEvcbSize = 0x1C;
+
+  [[nodiscard]] unsigned eventCount() const noexcept { return eventCount_; }
+  [[nodiscard]] std::uint32_t eventAddress(unsigned index) const noexcept {
+    return index < kMaxEvents ? events_[index] : 0;
+  }
+  [[nodiscard]] std::size_t syscallCount() const noexcept { return syscallCount_; }
+  [[nodiscard]] std::size_t callbackDeliveriesSkipped() const noexcept {
+    return callbackDeliveriesSkipped_;
+  }
+  [[nodiscard]] std::size_t interruptDeliveries() const noexcept { return interruptDeliveries_; }
+  [[nodiscard]] std::uint32_t iStat() const noexcept { return iStat_; }
+  [[nodiscard]] std::uint32_t iMask() const noexcept { return iMask_; }
+
   // Guest memory, for tests and for reading strings out of the image.
   [[nodiscard]] std::uint8_t read8(std::uint32_t address);
   [[nodiscard]] std::uint32_t read32(std::uint32_t address);
@@ -114,6 +133,15 @@ class Machine {
   // --- hle ---------------------------------------------------------------
   void hleCall(std::uint8_t vector);
   [[nodiscard]] std::uint32_t hleAlloc(std::uint32_t size);
+
+  // --- kernel events and interrupts --------------------------------------
+  unsigned deliverEvent(std::uint32_t eventClass, std::uint32_t spec);
+  void raiseInterrupt(unsigned irq);
+  void serviceInterrupts();
+  [[nodiscard]] bool isLiveEvent(std::uint32_t address) const noexcept;
+  [[nodiscard]] bool interruptsEnabled() const noexcept { return (cop0_[12] & 0x1u) != 0; }
+  [[nodiscard]] static std::uint32_t eventClassForIrq(unsigned irq) noexcept;
+  [[nodiscard]] static std::uint32_t eventSpecForIrq(unsigned irq) noexcept;
 
   std::vector<std::uint8_t> ram_;
   std::array<std::uint8_t, kScratchpadSize> scratchpad_{};
@@ -159,6 +187,18 @@ class Machine {
   // Root counters 0..2, and the current counter value derived from the cycle count.
   std::array<std::uint32_t, 3> rcntMode_{};
   std::array<std::uint32_t, 3> rcntTarget_{};
+
+  // Kernel event table: guest addresses of live EvCB structures (0 = free).
+  std::array<std::uint32_t, kMaxEvents> events_{};
+  unsigned eventCount_ = 0;
+  std::size_t syscallCount_ = 0;
+  std::size_t callbackDeliveriesSkipped_ = 0;
+  std::size_t interruptDeliveries_ = 0;
+
+  // SPU transfer state. We do not yet synthesise audio; we only need enough of the transfer
+  // handshake for the driver's completion callback to fire.
+  std::uint32_t spuTransferAddress_ = 0;
+  unsigned spuTransferWords_ = 0;
 
   bool fatal_ = false;
   std::string fatalReason_;

@@ -906,6 +906,20 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
     std::printf("peek 0x%08X : 0x%08X\n", peekAddress, machine.read32(peekAddress));
   }
 
+  std::printf("syscalls    : %zu executed\n", machine.syscallCount());
+  std::printf("interrupts  : %zu delivered, %zu callback delivery(s) skipped\n",
+              machine.interruptDeliveries(), machine.callbackDeliveriesSkipped());
+  std::printf("I_STAT      : 0x%08X   I_MASK: 0x%08X\n", machine.iStat(), machine.iMask());
+  std::printf("kernel events: %u live\n", machine.eventCount());
+  for (unsigned i = 0; i < emu::Machine::kMaxEvents; ++i) {
+    const std::uint32_t address = machine.eventAddress(i);
+    if (address == 0) continue;
+    std::printf("  EvCB 0x%08X  class=0x%08X status=0x%04X spec=0x%04X mode=0x%04X func=0x%08X\n",
+                address, machine.read32(address), machine.read32(address + 4) & 0xFFFFu,
+                machine.read32(address + 8) & 0xFFFFu, machine.read32(address + 12) & 0xFFFFu,
+                machine.read32(address + 16));
+  }
+
   // Which kernel calls were actually reached, and with what arguments? The arguments are how we
   // find out what the driver registered for rather than guessing.
   std::map<std::pair<unsigned, unsigned>, unsigned> hleHistogram;

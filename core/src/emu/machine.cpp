@@ -61,6 +61,16 @@ void Machine::reset() {
   ioWrites_ = 0;
   rcntMode_.fill(0);
   rcntTarget_.fill(0);
+  events_.fill(0);
+  eventCount_ = 0;
+  syscallCount_ = 0;
+  callbackDeliveriesSkipped_ = 0;
+  interruptDeliveries_ = 0;
+  spuTransferAddress_ = 0;
+  spuTransferWords_ = 0;
+  // We HLE the BIOS, so we must also stand in for its boot state. The real kernel leaves
+  // interrupts enabled; without this nothing would ever be delivered.
+  cop0_[12] = 0x00000001u;  // SR: IEc set
   fatal_ = false;
   fatalReason_.clear();
 }
@@ -170,6 +180,8 @@ void Machine::write32(std::uint32_t address, std::uint32_t value) {
 std::uint32_t Machine::readIo(std::uint32_t address) {
   if (isSpuAddress(address)) {
     spuAccesses_.push_back(RegisterAccess{address, 0, false, instructionsRun_});
+    // SPUSTAT: report the transfer engine as idle, so a driver polling for readiness proceeds.
+    if (address == 0x1F801DAEu) return 0;
     return 0;
   }
   if (address == kIoIStat) return iStat_;
@@ -187,6 +199,20 @@ void Machine::writeIo(std::uint32_t address, std::uint32_t value) {
   if (isSpuAddress(address)) {
     spuAccesses_.push_back(RegisterAccess{address, value, true, instructionsRun_});
     ++spuWriteCount_;
+    switch (address) {
+      case 0x1F801DA6u:  // transfer start address
+        spuTransferAddress_ = value & 0xFFFFu;
+        spuTransferWords_ = 0;
+        break;
+      case 0x1F801DA8u:  // transfer data word
+        ++spuTransferWords_;
+        break;
+      case 0x1F801DACu:  // transfer control: treat as the completion of the transfer
+        raiseInterrupt(9);  // IRQ9, the SPU interrupt
+        break;
+      default:
+        break;
+    }
     return;
   }
   ioAccesses_.push_back(RegisterAccess{address, value, true, instructionsRun_});
@@ -231,6 +257,89 @@ std::uint32_t Machine::hleAlloc(std::uint32_t size) {
   return address;
 }
 
+// ---------------------------------------------------------------------------
+// kernel events and interrupts
+// ---------------------------------------------------------------------------
+
+std::uint32_t Machine::eventClassForIrq(unsigned irq) noexcept {
+  switch (irq) {
+    case 0: return 0xF0000001u;   // VBLANK
+    case 1: return 0xF0000002u;   // GPU
+    case 2: return 0xF0000003u;   // CDROM decoder
+    case 3: return 0xF0000004u;   // DMA
+    case 4: return 0xF0000005u;   // root counter 0
+    case 5: return 0xF0000006u;   // root counter 1
+    case 6: return 0xF0000007u;   // root counter 2
+    case 7: return 0xF0000008u;   // controller
+    case 8: return 0xF000000Bu;   // SIO
+    case 9: return 0xF0000009u;   // SPU
+    case 10: return 0xF000000Au;  // PIO
+    default: return 0xF0000000u;
+  }
+}
+
+std::uint32_t Machine::eventSpecForIrq(unsigned irq) noexcept {
+  // "command completed" for the sources that report transfer completion, "interrupted" for the
+  // rest. Event Specs, PSXSPX BIOS Event Functions.
+  return (irq == 3 || irq == 9) ? 0x0020u : 0x0002u;
+}
+
+bool Machine::isLiveEvent(std::uint32_t address) const noexcept {
+  if (address == 0) return false;
+  for (unsigned i = 0; i < kMaxEvents; ++i) {
+    if (events_[i] == address) return true;
+  }
+  return false;
+}
+
+void Machine::raiseInterrupt(unsigned irq) {
+  if (irq >= 11) return;
+  iStat_ |= (1u << irq);
+  // Deliver straight away if an event is already listening. If not, the flag stays pending in
+  // I_STAT so a later EnableEvent can still pick it up — the IRQ must not be consumed just
+  // because nobody was listening yet.
+  serviceInterrupts();
+}
+
+unsigned Machine::deliverEvent(std::uint32_t eventClass, std::uint32_t spec) {
+  unsigned delivered = 0;
+  for (unsigned i = 0; i < kMaxEvents; ++i) {
+    const std::uint32_t address = events_[i];
+    if (address == 0) continue;
+
+    const std::uint32_t status = read32(address + 0x04);
+    if ((status & 0x2000u) == 0) continue;  // must be enabled/busy
+    if (read32(address + 0x00) != eventClass) continue;
+    if (read32(address + 0x08) != spec) continue;
+
+    if ((read32(address + 0x0Cu) & 0x1000u) != 0) {
+      // Callback mode would require invoking guest code from inside the HLE. That call
+      // mechanism does not exist yet, so this is counted rather than silently dropped.
+      ++callbackDeliveriesSkipped_;
+    } else {
+      write32(address + 0x04, (status & ~0xF000u) | 0x4000u);  // enabled/ready
+      ++delivered;
+    }
+  }
+  return delivered;
+}
+
+void Machine::serviceInterrupts() {
+  if (!interruptsEnabled()) return;
+  // Deliberately NOT gated by I_MASK. The kernel's DefaultInterruptHandler is documented as
+  // "randomly triggering Events" (PSXSPX BIOS Interrupt/Exception Handling), and this driver
+  // registers for the SPU interrupt while enabling only VBLANK and DMA in I_MASK — so gating
+  // event delivery on I_MASK would mean its event never fires. The pending flag is left set in
+  // I_STAT for software to acknowledge, rather than being consumed by this delivery.
+  const std::uint32_t pending = iStat_ & 0x7FFu;
+  if (pending == 0) return;
+
+  for (unsigned irq = 0; irq < 11; ++irq) {
+    if ((pending & (1u << irq)) == 0) continue;
+    interruptDeliveries_ += deliverEvent(eventClassForIrq(irq), eventSpecForIrq(irq));
+  }
+}
+
 void Machine::hleCall(std::uint8_t vector) {
   const std::uint8_t function = static_cast<std::uint8_t>(gpr_[9] & 0xFFu);  // $t1
   HleCall call;
@@ -243,6 +352,7 @@ void Machine::hleCall(std::uint8_t vector) {
   const std::uint32_t a0 = gpr_[4];
   const std::uint32_t a1 = gpr_[5];
   const std::uint32_t a2 = gpr_[6];
+  const std::uint32_t a3 = gpr_[7];
   std::uint32_t result = 0;
 
   if (vector == kVectorA0) {
@@ -312,9 +422,113 @@ void Machine::hleCall(std::uint8_t vector) {
       case 0x9F: break;  // SetMemSize
       default: break;    // unimplemented: returns 0 and is logged above
     }
+  } else if (vector == kVectorB0) {
+    // The kernel event functions. EvCB layout (PSXSPX BIOS Control Blocks):
+    //   +00 class, +04 status, +08 spec, +0C mode, +10 callback
+    // status: 0 free, 0x1000 disabled, 0x2000 enabled/busy, 0x4000 enabled/ready
+    switch (function) {
+      case 0x07:  // DeliverEvent(class, spec)
+        deliverEvent(a0, a1);
+        break;
+
+      case 0x08: {  // OpenEvent(class, spec, mode, func)
+        unsigned slot = kMaxEvents;
+        for (unsigned i = 0; i < kMaxEvents; ++i) {
+          if (events_[i] == 0) { slot = i; break; }
+        }
+        const std::uint32_t address = (slot < kMaxEvents) ? hleAlloc(kEvcbSize) : 0;
+        if (address == 0) {
+          result = 0xFFFFFFFFu;  // the documented failure value
+        } else {
+          write32(address + 0x00, a0);     // class
+          write32(address + 0x04, 0x1000); // disabled initially
+          write32(address + 0x08, a1);     // spec
+          write32(address + 0x0C, a2);     // mode
+          write32(address + 0x10, a3);     // callback
+          events_[slot] = address;
+          ++eventCount_;
+          result = address;
+        }
+        break;
+      }
+
+      case 0x09:  // CloseEvent — documented to always return 1, even for a stale handle
+        if (isLiveEvent(a0)) {
+          write32(a0 + 0x04, 0);
+          for (unsigned i = 0; i < kMaxEvents; ++i) {
+            if (events_[i] == a0) {
+              events_[i] = 0;
+              if (eventCount_ > 0) --eventCount_;
+              break;
+            }
+          }
+        }
+        result = 1;
+        break;
+
+      case 0x0A: {  // WaitEvent
+        if (!isLiveEvent(a0)) {
+          result = 0;
+          break;
+        }
+        const std::uint32_t status = read32(a0 + 0x04);
+        if ((status & 0x4000u) != 0) {
+          write32(a0 + 0x04, (status & ~0xF000u) | 0x2000u);
+          result = 1;
+        } else {
+          // A busy event would block the caller until ready. A single-threaded HLE must not
+          // spin on the guest's behalf, so this returns "not ready" instead.
+          result = 0;
+        }
+        break;
+      }
+
+      case 0x0B: {  // TestEvent
+        if (!isLiveEvent(a0)) {
+          result = 0;
+          break;
+        }
+        const std::uint32_t status = read32(a0 + 0x04);
+        if ((status & 0x4000u) != 0) {
+          write32(a0 + 0x04, (status & ~0xF000u) | 0x2000u);
+          result = 1;
+        } else {
+          result = 0;
+        }
+        break;
+      }
+
+      case 0x0C:  // EnableEvent
+        if (isLiveEvent(a0)) {
+          write32(a0 + 0x04, 0x2000);
+          // An interrupt may already be pending from before this event existed; pick it up now.
+          serviceInterrupts();
+        }
+        result = 1;
+        break;
+
+      case 0x0D:  // DisableEvent
+        if (isLiveEvent(a0)) write32(a0 + 0x04, 0x1000);
+        result = 1;
+        break;
+
+      case 0x20:  // UnDeliverEvent: ready events matching class and spec go back to busy
+        for (unsigned i = 0; i < kMaxEvents; ++i) {
+          const std::uint32_t address = events_[i];
+          if (address == 0) continue;
+          const std::uint32_t status = read32(address + 0x04);
+          if ((status & 0x4000u) == 0) continue;
+          if (read32(address + 0x00) != a0) continue;
+          if (read32(address + 0x08) != a1) continue;
+          write32(address + 0x04, (status & ~0xF000u) | 0x2000u);
+        }
+        break;
+
+      default:
+        break;  // recorded above; returns 0
+    }
   } else {
-    // B0 and C0: recorded and treated as returning 0 for now. Which of these the driver actually
-    // reaches is exactly what running it is meant to reveal (dossier 2.17).
+    // C0 functions are recorded and return 0 for now.
   }
 
   gpr_[2] = result;  // $v0
@@ -409,10 +623,18 @@ void Machine::step() {
           cycles = 2;
           break;
         }
-        case 0x0C:  // syscall — the kernel critical-section calls arrive here
-          // SYS(01) EnterCriticalSection / SYS(02) ExitCriticalSection need no state in a
-          // single-threaded emulator; anything else is simply resumed.
+        case 0x0C: {  // syscall — SYS functions, number in $a0 (R4)
+          ++syscallCount_;
+          const std::uint32_t code = readReg(4);
+          if (code == 0x01u) {  // SYS(01) EnterCriticalSection: clear SR bits 2 and 10
+            const bool bothWereSet = (cop0_[12] & 0x404u) == 0x404u;
+            cop0_[12] &= ~0x405u;  // and IEc, which the kernel copies from bit 2
+            writeReg(2, bothWereSet ? 1u : 0u);
+          } else if (code == 0x02u) {  // SYS(02) ExitCriticalSection: set SR bits 2 and 10
+            cop0_[12] |= 0x405u;
+          }
           break;
+        }
         case 0x0D: break;  // break
         case 0x10: writeReg(rd, hi_); break;
         case 0x11: hi_ = readReg(rs); break;
@@ -611,6 +833,10 @@ RunStats Machine::run(std::size_t maxInstructions) {
   for (std::size_t i = 0; i < maxInstructions; ++i) {
     if (fatal_) break;
     step();
+    // A pending IRQ is delivered as soon as interrupts permit and an event is listening. That
+    // mirrors the hardware taking the exception at the first opportunity, and it means an event
+    // enabled after the IRQ was raised still fires.
+    serviceInterrupts();
     if (idleRun_ > 1000) {
       stats.idleIterations = idleRun_;
       stats.stopReason = "settled into the documented idle self-branch loop";

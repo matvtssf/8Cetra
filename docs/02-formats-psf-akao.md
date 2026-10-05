@@ -806,3 +806,50 @@ That is the next piece of M3, and it is now a precisely specified task rather th
 The current stub returns 0 from `OpenEvent`, so the driver then called `EnableEvent(0)` with a
 bogus handle — meaning its event path has never actually worked in our machine. Fixing the event
 functions may change behaviour well beyond this one stall.
+
+#### Progress: the event path now works
+
+The kernel event functions are implemented against real `EvCB` structures in guest RAM, and the
+change is visible immediately in the trace:
+
+| | Before | After |
+|---|---|---|
+| `OpenEvent(0xF0000009, 0x20, 0x2000, 0)` returns | `0` (stub) | **`0x80000100`** — a live `EvCB` |
+| `EnableEvent` receives | `0` — a bogus handle | **`0x80000100`** — the real one |
+| Event status after the SPU IRQ | — | **`0x4000`, enabled/ready** |
+
+Three implementation points that mattered, each found by measurement rather than reasoning:
+
+1. **Invalid handles must be ignored, not acted on.** The kernel documents `CloseEvent`,
+   `EnableEvent` and `DisableEvent` as returning 1 even for a stale handle. Writing a status word
+   through a handle of `0` would have silently corrupted low RAM.
+2. **An IRQ must not be consumed just because nobody was listening yet.** The SPU interrupt is
+   raised during transfer setup, *before* `OpenEvent` runs. Acknowledging it at that point threw
+   it away permanently. The pending flag is now left in `I_STAT` so a later `EnableEvent` still
+   picks it up.
+3. **Event delivery is not gated by `I_MASK`.** The driver registers for the SPU interrupt (IRQ9)
+   but enables only VBLANK and DMA in `I_MASK` (final value `0x00000009`). Gating on `I_MASK`
+   would mean its event can never fire. This is consistent with the documented behaviour of the
+   kernel's `DefaultInterruptHandler`, which is described as "totally bugged" and as randomly
+   triggering events.
+
+#### Remaining blocker: the transfer routine polls SPUSTAT
+
+The stall itself is unchanged, because marking the event ready is not what clears the driver's
+busy flag. Disassembling the transfer path shows what it is waiting on:
+
+```
+0x800366C0  lui   $v0, 0x8005
+0x800366C4  lw    $v0, 0xAAF4($v0)     ; SPU base (0x1F801C00) held in a global
+0x800366CC  lhu   $v1, 0xAB0C($v1)
+0x800366EC  lhu   $a1, 0x01AE($v0)     ; read SPUSTAT  (0x1F801DAE)
+0x800366F4  sh    $v1, 0x01A6($v0)     ; write transfer start address (0x1F801DA6)
+0x800366FC  andi  $s3, $a1, 0x07FF     ; keep SPUSTAT bits 0..10
+```
+
+So the transfer routine reads **SPUSTAT and inspects its low eleven bits**. Our machine returns 0
+for that register unconditionally, which is almost certainly why the transfer never reports
+completion and the callback that clears the busy flag never runs.
+
+Next step is therefore concrete: model the SPU transfer handshake — what SPUSTAT reports while a
+transfer is pending and when it completes — rather than treating the SPU as a write-only log.
