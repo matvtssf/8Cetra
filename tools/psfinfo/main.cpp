@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1907,6 +1908,87 @@ int loopReport(const fs::path& dir) {
   return 0;
 }
 
+// Run the driver and report what it does to the SPU registers.
+//
+// `Machine` already records every SPU access with its value and instruction index - its own header
+// calls this "the raw material for oracle O-1". This prints it. The point is to answer questions the
+// FORMAT DOCUMENTATION does not: AKAO's vibrato rate has no stated unit, and the only honest way to
+// learn it is to watch the driver move the pitch register.
+int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t focusAddress,
+             std::size_t showCount) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto driver = parseExe(chain.value.front().exe);
+  if (!driver.ok()) {
+    std::printf("error: driver EXE: %s\n", driver.error.detail.c_str());
+    return 1;
+  }
+
+  emu::Machine machine;
+  machine.loadImage(program.value.image, program.value.loadVma);
+  machine.setEntry(driver.value.initialPc, driver.value.initialSp);
+  const emu::RunStats stats = machine.run(maxInstructions);
+
+  const auto& accesses = machine.spuAccesses();
+  std::printf("executed    : %zu instructions, %zu cycles, %zu VBlank(s)\n", stats.instructions,
+              stats.cycles, machine.vblanks());
+  std::printf("final PC    : 0x%08X   stopped: %s\n", stats.finalPc, stats.stopReason.c_str());
+  std::printf("SPU accesses: %zu (%zu write(s))\n", accesses.size(),
+              std::count_if(accesses.begin(), accesses.end(),
+                            [](const emu::RegisterAccess& a) { return a.isWrite; }));
+
+  // Group writes by register so the shape of the driver's behaviour is visible: which registers it
+  // touches at all is as informative as the values.
+  std::map<std::uint32_t, std::vector<std::pair<std::uint32_t, std::size_t>>> writes;
+  for (const auto& a : accesses) {
+    if (a.isWrite) writes[a.address].emplace_back(a.value, a.instruction);
+  }
+  std::printf("\nSPU registers written (%zu distinct):\n", writes.size());
+  std::size_t shown = 0;
+  for (const auto& [address, values] : writes) {
+    if (shown++ >= 200) {
+      std::printf("  ... %zu more\n", writes.size() - 200);
+      break;
+    }
+    std::printf("  0x%08X  %5zu write(s)", address, values.size());
+    if (address >= 0x1F801C00u && address < 0x1F801E00u) {
+      const std::uint32_t offset = (address - 0x1F801C00u) % 0x10u;
+      const char* what = offset == 0x0 ? "volL" : offset == 0x2 ? "volR"
+                          : offset == 0x4 ? "pitch" : offset == 0x6 ? "startAddr"
+                          : offset == 0x8 ? "adsr1" : offset == 0xA ? "adsr2"
+                          : offset == 0xC ? "repeatAddr" : "?";
+      const std::uint32_t voice = (address - 0x1F801C00u) / 0x10u;
+      std::printf("  voice %2u %s", voice, what);
+    }
+    std::printf("\n");
+  }
+
+  if (focusAddress != 0) {
+    const auto it = writes.find(focusAddress);
+    if (it == writes.end()) {
+      std::printf("\n0x%08X was never written by the driver.\n", focusAddress);
+      return 1;
+    }
+    std::printf("\n0x%08X - %zu write(s), in order (instruction, value):\n", focusAddress,
+                it->second.size());
+    for (std::size_t i = 0; i < std::min(showCount, it->second.size()); ++i) {
+      std::printf("  %8zu  0x%04X\n", it->second[i].second, it->second[i].first);
+    }
+    std::set<std::uint32_t> distinct;
+    for (const auto& [value, instruction] : it->second) distinct.insert(value);
+    std::printf("  ... %zu distinct value(s) over %zu write(s)\n", distinct.size(), it->second.size());
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1933,6 +2015,17 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--spu") {
+    if (argc < 3) {
+      std::printf("error: --spu needs a .minipsf file [instructions] [focusAddress] [show]\n");
+      return 2;
+    }
+    const std::size_t count = argc > 3 ? std::strtoull(argv[3], nullptr, 0) : 2000000;
+    const std::uint32_t focus =
+        argc > 4 ? static_cast<std::uint32_t>(std::strtoul(argv[4], nullptr, 0)) : 0;
+    const std::size_t show = argc > 5 ? std::strtoull(argv[5], nullptr, 0) : 40;
+    return spuTrace(fs::path(argv[2]), count, focus, show);
   }
   if (arg1 == "--loops") {
     if (argc < 3) {

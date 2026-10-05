@@ -37,15 +37,42 @@ got all four right by accident.
 `core/src/emu/` implements an R3000 interpreter with an HLE kernel, interrupts, DMA and VBlank.
 `Machine` records every SPU register access with its value and instruction index
 (`spuAccesses()`), which its own header calls *"the raw material for oracle O-1: the driver's own
-key-on/key-off and parameter writes."*
+key-on/key-off and parameter writes."* `psfinfo --spu <file> [instructions]` now prints it.
 
-Verified working on a real song: 2,000,000 instructions, **0 faults, 0 unknown opcodes**, 3 syscalls,
-a DMA into SPU RAM, VBlanks delivered.
+### 8.2.1 What the driver actually does when run from a PSF, and why the oracle is not yet usable
 
-It is reachable only through `psfinfo --mips` / `--run`, and it has **not yet been used to validate
-playback**. That is the single largest gap in this document: for every "✗" below, the driver's real
-behaviour is observable rather than guessable. Making these features *matches the driver* instead of
-*looks plausible* means running the oracle and reading the registers it writes.
+Measured, not assumed. Running `107 Hurry!` for **20,000,000 instructions** (24,970,519 cycles,
+44 VBlanks, 0 faults):
+
+```
+SPU accesses: 375 (183 writes)
+SPU registers written (167 distinct)  — and every one is a VOICE register
+  0x1F801C00 volL, 0x1F801C02 volR, 0x1F801C04 pitch, 0x1F801C06 startAddr,
+  0x1F801C08 adsr1, 0x1F801C0A adsr2 ... and the same six for each of the 24 voices,
+  each written exactly ONCE.
+```
+
+**Nothing else.** No `0x1F801D80` (main volume), no `0x1F801DAA` (control), no `0x1F801DC0..DFF`
+(reverb configuration), no second write to any voice. The driver initialises the voices once and
+then sits in a wait loop at `0x800294A8`, absorbing VBlanks.
+
+Why: **a MiniPSF's own overlay is pure DATA.** For `107 Hurry!`, its first byte is `41 4B 41 4F`
+("AKAO") and its initial PC (`0x80010000`) is not even inside its own text (`0x801D0000`+). The
+psflib is the program, and its entry (`0x800110C0`) is the driver's *initialisation*. In the real
+game, the **game code** calls the driver's "start sequence" entry with a sequence pointer. Nothing
+in the PSF does that.
+
+So the oracle currently answers "what does the driver's init do" and cannot yet answer "how does
+the driver play this song". Before it can validate anything — vibrato's rate, the volume/pan
+curves, the reverb preset — the driver's sequence-start entry has to be found and called with the
+sequence address. That is the specific piece of work standing between this project and a reference
+that can check our re-synthesis against the real thing, and it is worth its own round rather than
+being assumed.
+
+The practical consequence for the ✗ column below: those items are blocked on **documented units I do
+not have**, not on effort. AKAO's vibrato depth is documented precisely (two scales, ~50 or ~700
+cents at maximum) but its **rate** has no stated unit anywhere; guessing a frequency would produce
+something that sounds like vibrato and cannot be shown to be right.
 
 ## 8.3 The census
 
