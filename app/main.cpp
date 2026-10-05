@@ -130,6 +130,16 @@ struct AppState {
   bool editingTempo = false;
   std::string tempoEntry;
   bool draggingPlayhead = false;
+  // Pitch dragging. Vertical only, and that is not a shortcut: a note byte carries its own duration,
+  // so moving a note ALONG the timeline would retime every later note in the track. Moving it in pitch
+  // is a byte edit, and crossing an octave inserts and restores an octave event - which is what makes
+  // this possible at all.
+  bool draggingNote = false;
+  int dragTrack = -1;
+  int dragEvent = -1;
+  int dragStartKey = 0;
+  int dragStartY = 0;
+  int dragSemitones = 0;  // pending, applied on release so a drag is ONE undo step
   // Custom scrollbars, one per pane. Two independent scroll areas cannot share the window's own
   // scrollbar, so these are drawn rather than delegated to the system.
   RECT arrangementScrollBar{};
@@ -925,6 +935,23 @@ void redoEdit() {
   showStatus(buffer);
 }
 
+// Begin a pitch drag, if the click landed on a note.
+void startNoteDrag(int screenY) {
+  g_app.draggingNote = false;
+  g_app.dragSemitones = 0;
+  if (g_app.selectedTrack < 0 || g_app.selectedEvent < 0) return;
+  const auto track = static_cast<std::size_t>(g_app.selectedTrack);
+  const auto event = static_cast<std::size_t>(g_app.selectedEvent);
+  if (track >= g_app.seq.tracks.size() || event >= g_app.seq.tracks[track].events.size()) return;
+  const auto& e = g_app.seq.tracks[track].events[event];
+  if (e.category != akseq::codec::akao::Category::Note || e.key < 0) return;
+  g_app.draggingNote = true;
+  g_app.dragTrack = static_cast<int>(track);
+  g_app.dragEvent = static_cast<int>(event);
+  g_app.dragStartKey = e.key;
+  g_app.dragStartY = screenY;
+}
+
 void pickNote(int screenX, int screenY) {
   if (!g_app.loaded) return;
   g_app.selectedTrack = -1;
@@ -1550,6 +1577,22 @@ void drawApp(HWND hwnd, HDC target) {
     FillRect(target, &nr, b);
     DeleteObject(b);
 
+    // The drag preview: an outline where the note WILL land, drawn from the pending semitone count so
+    // the model stays untouched until the button comes up.
+    if (g_app.draggingNote && g_app.dragSemitones != 0 &&
+        g_app.dragTrack == static_cast<int>(note.track) &&
+        g_app.dragEvent == static_cast<int>(note.eventIndex)) {
+      const int step = std::max(g_app.layout.rowHeight, 1);
+      const int ghostY = y - g_app.dragSemitones * step;
+      HBRUSH ghost = CreateSolidBrush(parseColour(akseq::view::trackColour(note.track)));
+      HGDIOBJ oldPen = SelectObject(target, GetStockObject(NULL_PEN));
+      HGDIOBJ oldBrush = SelectObject(target, ghost);
+      Rectangle(target, x, ghostY, x + w, ghostY + h);
+      SelectObject(target, oldBrush);
+      SelectObject(target, oldPen);
+      DeleteObject(ghost);
+    }
+
     // The selection, as an outline rather than a recolour, so the note's instrument colour stays
     // readable while it is selected.
     if (g_app.selectedTrack >= 0 &&
@@ -2041,6 +2084,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // Lower pane: pick a note in the selected region(s).
       if (g_app.loaded && hit(g_app.notationPane)) {
         pickNote(x, y);
+        // Picking also arms a pitch drag, so the same press selects and can then move the note.
+        startNoteDrag(y);
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       SetFocus(hwnd);
@@ -2048,6 +2093,22 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_MOUSEMOVE:
+      if (g_app.draggingNote) {
+        // One row is one key, which is what the roll's row height IS. Negative because screen y grows
+        // downward and pitch grows upward.
+        const int rowHeight = std::max(g_app.layout.rowHeight, 1);
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const int semitones = (g_app.dragStartY - y) / rowHeight;
+        if (semitones != g_app.dragSemitones) {
+          g_app.dragSemitones = semitones;
+          char buffer[160];
+          std::snprintf(buffer, sizeof(buffer), "key %d -> %d", g_app.dragStartKey,
+                        g_app.dragStartKey + semitones);
+          showStatus(buffer);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (g_app.scrollDragTarget != 0) {
         const int px = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         const int py = static_cast<int>(static_cast<short>(HIWORD(lParam)));
@@ -2094,6 +2155,42 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_LBUTTONUP:
+      if (g_app.draggingNote) {
+        const int semitones = g_app.dragSemitones;
+        const int track = g_app.dragTrack;
+        const int event = g_app.dragEvent;
+        const int startKey = g_app.dragStartKey;
+        g_app.draggingNote = false;
+        g_app.dragSemitones = 0;
+        // Applied on RELEASE, not during the drag: the preview is drawn from dragSemitones alone, so
+        // the model is untouched until the user commits and a whole drag is ONE undo step rather than
+        // one per semitone crossed.
+        if (semitones != 0 && track >= 0 && event >= 0 && g_app.loaded) {
+          std::vector<akseq::edit::Shift> added;
+          auto changed = akseq::edit::setNoteKeyAcrossOctaves(
+              g_app.seq, static_cast<std::size_t>(track), static_cast<std::size_t>(event),
+              startKey + semitones, &added);
+          if (!changed.ok()) {
+            showStatus(std::string("cannot move: ") + changed.error.detail);
+          } else {
+            if (added.empty()) {
+              applyModelChange("drag note");
+            } else {
+              applyLengthChangingEdit("drag note", added);
+            }
+            // After the rebuild, which may have reset the selection.
+            g_app.selectedTrack = track;
+            g_app.selectedEvent = static_cast<int>(changed.value.eventIndex);
+            char buffer[192];
+            std::snprintf(buffer, sizeof(buffer), "moved the note: key %d -> %d%s",
+                          changed.value.keyBefore, changed.value.keyAfter,
+                          added.empty() ? "" : " (octave change inserted and restored)");
+            showStatus(buffer);
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.scrollDragTarget != 0) {
         g_app.scrollDragTarget = 0;
         ReleaseCapture();
