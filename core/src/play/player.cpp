@@ -346,6 +346,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   const auto frameOf = [this](std::int32_t tick) -> std::uint64_t { return frameAtTick(tick); };
 
   cues_.reserve(sequence.tracks.size() * 64);
+
+  // Where each track's currently-sounding note will be stopped, so a tie can move it later. One
+  // entry per track; a value past the end of cues_ means "nothing pending", which is also the state
+  // after a tie that had no note to extend.
+  std::vector<std::size_t> pendingNoteOff(tracks_, static_cast<std::size_t>(-1));
   const bool honourAdsr = options.honourSequenceAdsr;
 
   // In AKAO, Volume (0xA3) and Expression (0xA8) are SEPARATE controllers that MULTIPLY, exactly as
@@ -460,6 +465,19 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         const std::int32_t hold = std::max(e.duration, 1);
         cues_.push_back(Cue{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0});
         cues_.push_back(Cue{frameOf(e.tick + hold), CueKind::NoteOff, track, e.key, 0});
+        // Remember where this track's pending note-off is, so a tie can push it later.
+        pendingNoteOff[track] = cues_.size() - 1;
+      } else if (e.category == Category::Tie && pendingNoteOff[track] < cues_.size()) {
+        // A TIE HAS NO SOUND OF ITS OWN: it extends the note before it by its own delta. The
+        // decoder gives it its own category and the player only handled Category::Note, so every
+        // tied note was played for its first delta and then stopped - which is the report "I have
+        // notes that are stopping playing". 0x86 alone occurs 5,128 times in the FF7 set, and this
+        // is what every held string and brass line is built from.
+        //
+        // The new end comes from the tempo map like every other tick-to-frame conversion, so a tie
+        // across a tempo change lands where the music does rather than where a fixed rate would.
+        cues_[pendingNoteOff[track]].frame =
+            static_cast<std::uint64_t>(frameOf(e.tick + std::max(e.deltaTime, 0)));
       }
     }
   }

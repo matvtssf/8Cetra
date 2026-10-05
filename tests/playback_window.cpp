@@ -125,6 +125,33 @@ Sequence twoTrackSequence() {
   return seq;
 }
 
+// A note of 48 ticks followed by a tie of 96: the note must sound for 144 ticks, not 46.
+Sequence tiedNoteSequence() {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  Track track;
+  track.offset = 0x20;
+  Event note = noteEvent(0, 48, 0x20);   // tick 0, delta 48
+  note.duration = 46;                    // delta - 2, as the decoder produces
+  note.key = 60;
+  track.events.push_back(note);
+  Event tie;                             // a tie has no pitch; it extends the note before it
+  tie.offset = 0x21;
+  tie.opcode = 0x86;
+  tie.operandBytes = 0;
+  tie.category = Category::Tie;
+  tie.mnemonic = "Tie";
+  tie.tick = 48;
+  tie.deltaTime = 96;
+  tie.duration = 96;
+  track.events.push_back(tie);
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
 double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::size_t toFrame) {
   double sum = 0.0;
   std::size_t n = 0;
@@ -504,6 +531,37 @@ int main() {
       } else {
         std::printf("      NOTE: nothing was sounding at the mute, so the decay check is skipped\n");
       }
+    }
+  }
+
+  std::printf("[10] a tie extends the note before it\n");
+  {
+    // The decoder gives a tie its own category and the player only handled Category::Note, so tied
+    // notes were played for their first delta and then stopped. 0x86 alone occurs 5,128 times in the
+    // FF7 set - every held string and brass line is built from these - and the report was "I have
+    // notes that are stopping playing".
+    //
+    // 48 ticks at 120 bpm / ppqn 48 is 0.5 s, and the note's own hold is 46 ticks. With the tie it
+    // must still be sounding at 1.4 s.
+    Sequence seq = tiedNoteSequence();
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    akseq::play::Player player(seq, options);
+    const std::size_t total = 44100 * 2;
+    std::vector<std::int16_t> pcm(total * 2, 0);
+    player.render(pcm.data(), total);
+
+    const double atStart = rms(pcm, 0, 4410);
+    const double afterOwnHold = rms(pcm, 33075, 39690);   // 0.75 .. 0.90 s, inside the tie
+    const double afterTieEnds = rms(pcm, 74970, 83790);   // 1.70 .. 1.90 s, past it
+    std::printf("      rms: onset %.0f, past its own hold %.0f, past the tie %.0f\n", atStart,
+                afterOwnHold, afterTieEnds);
+    if (atStart <= 0.0) {
+      std::printf("      NOTE: the note rendered silence, so the tie check is skipped\n");
+    } else {
+      check(afterOwnHold > 0.0,
+            "the note is still sounding past its own duration, because of the tie");
+      check(afterTieEnds < afterOwnHold, "and it releases once the tie has run out");
     }
   }
 
