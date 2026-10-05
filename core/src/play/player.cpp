@@ -209,6 +209,15 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 
   cues_.reserve(sequence.tracks.size() * 64);
   const bool honourAdsr = options.honourSequenceAdsr;
+
+  // In AKAO, Volume (0xA3) and Expression (0xA8) are SEPARATE controllers that MULTIPLY, exactly as
+  // MIDI CC7 and CC11 do. Treating them as one value that the later event overwrites is wrong: a
+  // track that sets Volume 100 and then Expression 80 should play at 100*80/127, not at 80. These
+  // track both, per track, so the fade steps below can also start from the right place.
+  std::vector<int> volumeOfTrack(trackCount, 127);
+  std::vector<int> expressionOfTrack(trackCount, 127);
+  std::vector<int> panStateOfTrack(trackCount, 64);
+
   for (std::size_t t = 0; t < trackCount; ++t) {
     for (const Event& e : sequence.tracks[t].events) {
       const auto track = static_cast<std::uint8_t>(t);
@@ -218,11 +227,48 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.operand, 0});
           break;
         case 0xA3:  // Volume
-        case 0xA8:  // Expression
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::Volume, track, e.operand, 0});
+          volumeOfTrack[t] = e.operand & 0x7F;
+          // `b` always carries the expression in force, never 0-means-unset: a real expression of 0
+          // IS silence, and a sentinel would silently turn it into full volume.
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Volume, track, volumeOfTrack[t],
+                              expressionOfTrack[t]});
           break;
+        case 0xA8:  // Expression
+          expressionOfTrack[t] = e.operand & 0x7F;
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Volume, track, volumeOfTrack[t],
+                              expressionOfTrack[t]});
+          break;
+        // A fade is a linear slide to a target over `length` ticks (a raw length of 0 means 256).
+        // The player has no ramp machinery and does not need any: emitting the slide as a run of
+        // instant values at ~15 ms spacing produces the same audible result with no change to the
+        // audio path, which is where a new mechanism would be riskiest.
+        case 0xA9:  // Expression fade
+        case 0xAB:  // Pan fade
+        {
+          const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+          const int target = static_cast<int>(e.raw[1] & 0x7F);
+          const bool isPan = e.opcode == 0xAB;
+          const int start = isPan ? panStateOfTrack[t] : expressionOfTrack[t];
+          const int steps = std::clamp(length, 1, 64);
+          for (int s = 1; s <= steps; ++s) {
+            const int value = start + (target - start) * s / steps;
+            const std::int32_t tick = e.tick + (length * s) / steps;
+            if (isPan) {
+              cues_.push_back(Cue{frameOf(tick), CueKind::Pan, track, value, 0});
+            } else {
+              cues_.push_back(Cue{frameOf(tick), CueKind::Volume, track, volumeOfTrack[t], value});
+            }
+          }
+          if (isPan) {
+            panStateOfTrack[t] = target;
+          } else {
+            expressionOfTrack[t] = target;
+          }
+          break;
+        }
         case 0xAA:  // Pan
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::Pan, track, e.operand, 0});
+          panStateOfTrack[t] = e.operand & 0x7F;
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Pan, track, panStateOfTrack[t], 0});
           break;
         case 0xE8:  // Tempo (applied globally above)
           break;
@@ -374,9 +420,14 @@ void Player::apply(const Cue& cue) noexcept {
       voice.keyOff();
       break;
     case CueKind::Volume: {
-      const std::int32_t value = std::clamp(cue.a, 0, 127);
-      gainOfTrack_[cue.track] =
-          static_cast<std::int32_t>(static_cast<double>(value) / 127.0 * kVolumeUnity);
+      // Volume x Expression, then scaled to the chip's unity. AKAO's 0xA3 and 0xA8 are separate
+      // controllers that multiply, as MIDI CC7 and CC11 do; treating them as one value that the
+      // later event overwrites is wrong. Both arrive in every Volume cue.
+      const std::int32_t volume = std::clamp(cue.a, 0, 127);
+      const std::int32_t expression = std::clamp(cue.b, 0, 127);
+      const double combined = static_cast<double>(volume) / 127.0 *
+                              (static_cast<double>(expression) / 127.0);
+      gainOfTrack_[cue.track] = static_cast<std::int32_t>(combined * kVolumeUnity);
       break;
     }
     case CueKind::Pan:
