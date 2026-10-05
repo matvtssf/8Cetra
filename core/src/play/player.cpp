@@ -239,8 +239,34 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   }
   secondsPerTick_ = 60.0 / (bpm_ * ppqn);
   totalSeconds_ = static_cast<double>(maxTick) * secondsPerTick_;
-  for (const auto& track : sequence.tracks) {
-    if (track.loops) loopTick_ = std::max(loopTick_, track.loopPoint);
+  // Loop range, in ticks.
+  //
+  // `loopPoint` and `loopEnd` are BYTE offsets within the sequence. The previous code assigned the
+  // byte offset straight to a tick variable and then never read it, so songs played through and
+  // stopped. The conversion is the whole point: find the event at each byte offset and take its
+  // tick, which is what the player schedules in.
+  {
+    std::optional<std::int32_t> start;
+    std::int32_t end = 0;
+    for (const auto& track : sequence.tracks) {
+      if (!track.loops) continue;
+      for (const auto& e : track.events) {
+        if (e.offset == track.loopPoint) {
+          start = start ? std::min(*start, e.tick) : e.tick;
+        }
+        if (e.offset == track.loopEnd) {
+          end = std::max(end, e.tick + std::max(e.duration, 1));
+        }
+      }
+    }
+    if (start && end > *start) {
+      loopStartTick_ = *start;
+      loopEndTick_ = end;
+    }
+    loopEnabled_ = options.loop && loopEndTick_ > loopStartTick_;
+    const double framesPerTick = secondsPerTick_ * static_cast<double>(sampleRate_);
+    loopStartFrame_ = static_cast<std::uint64_t>(static_cast<double>(loopStartTick_) * framesPerTick);
+    loopEndFrame_ = static_cast<std::uint64_t>(static_cast<double>(loopEndTick_) * framesPerTick);
   }
 
   const double framesPerTick = secondsPerTick_ * static_cast<double>(options.sampleRate);
@@ -563,6 +589,54 @@ void Player::apply(const Cue& cue) noexcept {
   }
 }
 
+void Player::resetToLoopStart() noexcept {
+  // Silence everything: the loop re-triggers the section's notes, and any voice that is not
+  // re-keyed would otherwise drone through the repeat.
+  for (auto& voice : chip_.voices) {
+    voice.on = false;
+    voice.envelope = chip::spu::Envelope{};
+    voice.pitchCounter = chip::spu::Pitch{};
+    voice.history = chip::spu::History{};
+    voice.loop = chip::spu::LoopState{};
+    voice.hasSamples = false;
+  }
+
+  // Restore the per-track state that was in force AT THE LOOP POINT, not the song's initial state.
+  // Half the songs loop from a point that is not tick 0, so replaying the state-setting cues up to
+  // that frame is the difference between looping correctly and looping into the wrong instrument
+  // at the wrong volume. Only state cues are replayed - nothing is rendered and no note is
+  // triggered, because the notes will be re-triggered by the cue cursor below.
+  std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
+  std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
+  std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
+  std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
+  for (auto& fields : adsrOfTrack_) {
+    fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
+                                        : std::array<std::uint8_t, 8>{};
+  }
+  std::size_t index = 0;
+  while (index < cues_.size() && cues_[index].frame < loopStartFrame_) {
+    const Cue& cue = cues_[index];
+    switch (cue.kind) {
+      case CueKind::Program:
+        apply(cue);
+        break;
+      case CueKind::Adsr:
+      case CueKind::Drum:
+      case CueKind::Volume:
+      case CueKind::Pan:
+      case CueKind::Tempo:
+        apply(cue);
+        break;
+      case CueKind::NoteOn:
+      case CueKind::NoteOff:
+        break;  // replay state only; the section's notes fire from the cursor
+    }
+    ++index;
+  }
+  nextCue_ = index;
+}
+
 void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   if (rewindRequested_.exchange(false, std::memory_order_relaxed)) applyRewind();
 
@@ -577,6 +651,16 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
 
   std::size_t done = 0;
   while (done < frames) {
+    // Loop the song's counted loop. Checked at the top of each chunk so the wrap lands on a cue
+    // boundary and the section re-enters exactly where the driver would: rewind by one loop length,
+    // which keeps any overshoot, then restore the state that was in force at the loop point.
+    if (loopEnabled_ && loopEndFrame_ > loopStartFrame_ &&
+        framesRendered_ + done >= loopEndFrame_) {
+      framesRendered_ -= static_cast<std::uint64_t>(loopEndFrame_ - loopStartFrame_);
+      ++loopCount_;
+      resetToLoopStart();
+      continue;
+    }
     const std::uint64_t current = framesRendered_ + done;
     while (nextCue_ < cues_.size() && cues_[nextCue_].frame <= current) {
       apply(cues_[nextCue_]);

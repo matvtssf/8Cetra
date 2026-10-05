@@ -356,6 +356,9 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
           if (track.loopPoint == 0) {
             track.loopPoint = static_cast<std::int32_t>(loopBegin[loopLayer]);
           }
+          // Record where the loop CLOSES as well as where it starts. Without the end there is no
+          // loop range, only a point, and playback cannot know when to jump back.
+          track.loopEnd = e.offset;
         }
         break;
       }

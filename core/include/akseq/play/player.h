@@ -69,6 +69,10 @@ struct PlayerOptions {
   // sequence asks for sustain levels of 1..7. So the sequence is where the shaping lives. If it
   // sounds worse rather than better, this is the switch to flip.
   bool honourSequenceAdsr = true;
+  // Loop the song's counted loop, when it has one. 62 of the 90 FF7 songs do, and FF7's own tracks
+  // loop - but a sequencer user may want to hear a song through once, so it is a switch rather
+  // than a hard-coded behaviour.
+  bool loop = true;
 
   // The real FF7 sample bank, when one could be located in the psflib image. Null means this
   // plays the synthetic preview bank instead, which is the honest fallback rather than a failure:
@@ -135,6 +139,15 @@ class Player {
   [[nodiscard]] std::size_t drumKitsFound() const noexcept { return drumKits_.size(); }
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
   [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
+  // The loop range in ticks, so a front end can draw it and say whether looping is on.
+  [[nodiscard]] bool hasLoop() const noexcept { return loopEndTick_ > loopStartTick_; }
+  [[nodiscard]] std::int32_t loopStartTick() const noexcept { return loopStartTick_; }
+  [[nodiscard]] std::int32_t loopEndTick() const noexcept { return loopEndTick_; }
+  [[nodiscard]] bool looping() const noexcept { return loopEnabled_; }
+  void setLooping(bool on) noexcept { loopEnabled_ = on && hasLoop(); }
+  // How many times playback has wrapped onto the loop. Counted rather than inferred: two windows of
+  // a repeating song correlate whether or not the loop ran, so audio similarity cannot prove this.
+  [[nodiscard]] std::uint64_t loopCount() const noexcept { return loopCount_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
   // Which bank is in use, for a status line: "FF7" or "preview".
   [[nodiscard]] const char* bankName() const noexcept { return bank_ ? "FF7 sample bank" : "preview"; }
@@ -163,6 +176,9 @@ class Player {
 
   void apply(const Cue& cue) noexcept;
   void applyRewind() noexcept;
+  // Re-enter the loop: silence the voices, restore the per-track state as of the loop point, and
+  // point the cue cursor at it. Used by render() when the position reaches the loop end.
+  void resetToLoopStart() noexcept;
 
   // A VERSION_1_0 drum kit: twelve 5-byte records mapping drum keys 24..35 onto articulations.
   // 0xEC's operand is a relative offset to one of these, and the kit lives in the sequence overlay
@@ -199,6 +215,13 @@ class Player {
   double secondsPerTick_ = 0.0;
   double totalSeconds_ = 0.0;
   std::uint32_t loopTick_ = 0;
+  // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
+  std::int32_t loopStartTick_ = 0;
+  std::int32_t loopEndTick_ = 0;
+  std::uint64_t loopStartFrame_ = 0;
+  std::uint64_t loopEndFrame_ = 0;
+  bool loopEnabled_ = true;
+  std::uint64_t loopCount_ = 0;
   // Written by the device thread, read by the UI thread. Relaxed ordering is enough: the UI only
   // needs a roughly-current position, and every other field is set before the first render.
   std::atomic<std::uint64_t> framesRendered_{0};

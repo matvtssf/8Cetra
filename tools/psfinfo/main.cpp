@@ -1229,7 +1229,7 @@ int pianoRoll(const fs::path& path, const fs::path& outPath) {
 // audio. Written for verification: "it produced a file" is not evidence, so this measures peak and
 // RMS and fails if the result is silent.
 #ifndef AKSEQ_NO_CHIP
-int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds) {
+int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds, bool loop = true) {
   auto chain = loadChain(path);
   if (!chain.ok()) {
     std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
@@ -1264,7 +1264,14 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   } else {
     std::printf("bank        : preview (no AKAO sample bank located)\n");
   }
+  options.loop = loop;
   akseq::play::Player player(decoded.value, options);
+  std::printf("loop        : %s", player.hasLoop() ? "yes" : "no counted loop");
+  if (player.hasLoop()) {
+    std::printf("  ticks %d..%d  (%s)", player.loopStartTick(), player.loopEndTick(),
+                player.looping() ? "on" : "off");
+  }
+  std::printf("\n");
   const double ppqn = decoded.value.ppqn > 0 ? decoded.value.ppqn : 48.0;
   const double ticksPerSecond = player.effectiveBpm() * ppqn / 60.0;
 
@@ -1295,6 +1302,7 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   std::printf("notes       : %llu, of which drum kit : %llu  (%zu kit(s) parsed)\n",
               static_cast<unsigned long long>(player.notesTriggered()),
               static_cast<unsigned long long>(player.drumNotesTriggered()), player.drumKitsFound());
+  std::printf("loop wraps  : %llu\n", static_cast<unsigned long long>(player.loopCount()));
 
   long long peak = 0;
   long long nonzero = 0;
@@ -1840,6 +1848,65 @@ int drumReport(const fs::path& dir) {
   return confirmed ? 0 : 1;
 }
 
+// Where each song loops, in ticks.
+//
+// The decoder records the loop as BYTE offsets. Playback schedules in ticks, so the conversion is
+// the thing that matters - and how much of the song is inside the loop decides whether re-entering
+// it needs full per-track state restored or is simply a restart.
+int loopReport(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::size_t songs = 0;
+  std::size_t withLoop = 0;
+  std::size_t startsAtZero = 0;
+  std::size_t wholeSong = 0;
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program = flatten(chain.value);
+    if (!program.ok()) continue;
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) continue;
+    ++songs;
+
+    std::optional<std::int32_t> start;
+    std::int32_t end = 0;
+    std::int32_t last = 0;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& e : track.events) {
+        last = std::max(last, e.tick + std::max(e.duration, 1));
+        if (!track.loops) continue;
+        if (e.offset == track.loopPoint) start = start ? std::min(*start, e.tick) : e.tick;
+        if (e.offset == track.loopEnd) end = std::max(end, e.tick);
+      }
+    }
+    if (!start || end <= *start) {
+      std::printf("%-44s no counted loop\n", file.filename().string().c_str());
+      continue;
+    }
+    ++withLoop;
+    if (*start == 0) ++startsAtZero;
+    if (end >= last - 1) ++wholeSong;
+    std::printf("%-44s loop %6d .. %6d of %6d ticks  (%.0f%% of the song)%s\n",
+                file.filename().string().c_str(), *start, end, last,
+                last ? 100.0 * (end - *start) / last : 0.0, *start == 0 ? "  [from the start]" : "");
+  }
+
+  std::printf("\nsongs                 : %zu\n", songs);
+  std::printf("with a counted loop   : %zu\n", withLoop);
+  std::printf("  starting at tick 0  : %zu\n", startsAtZero);
+  std::printf("  spanning to the end : %zu\n", wholeSong);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1866,6 +1933,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--loops") {
+    if (argc < 3) {
+      std::printf("error: --loops needs a directory\n");
+      return 2;
+    }
+    return loopReport(fs::path(argv[2]));
   }
   if (arg1 == "--drums") {
     if (argc < 3) {
@@ -1915,14 +1989,16 @@ int main(int argc, char** argv) {
     }
     const fs::path out = argc > 3 ? fs::path(argv[3]) : fs::path();
     const double seconds = argc > 4 ? std::strtod(argv[4], nullptr) : 1.0e9;
+    const bool loop = !(argc > 5 && std::string(argv[5]) == "noloop");
 #ifdef AKSEQ_NO_CHIP
     (void)out;
     (void)seconds;
+    (void)loop;
     std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so the player was not "
                 "compiled in and there is nothing to render with\n");
     return 2;
 #else
-    return renderSong(fs::path(argv[2]), out, seconds);
+    return renderSong(fs::path(argv[2]), out, seconds, loop);
 #endif
   }
   if (arg1 == "--pianoroll") {

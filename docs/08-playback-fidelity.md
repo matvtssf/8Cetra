@@ -76,7 +76,7 @@ folded into the model (note keys and durations), so the player needs to do nothi
 | 0xC0,0xC1 | Transpose | 4 | ✗ (negligible) |
 | 0xC2,0xC3 | ReverbOn/Off | 1,635 | ✗ no reverb engine |
 | 0xC6,0xC7 | PitchModOn/Off | 2 | ✗ |
-| 0xC8,0xC9 | LoopStart/LoopUntil | 806 | ✗ player plays through and stops |
+| 0xC8,0xC9 | LoopStart/LoopUntil | 806 | ✓ playback loops |
 | 0xCC,0xCD | Slur on/off | 2,354 | ✓ decoder |
 | 0xD0,0xD1 | Legato on/off | 92 | ✓ decoder |
 | 0xD8,0xD9 | Tuning | 42 | ✗ |
@@ -104,9 +104,15 @@ Ordered by (audible impact × count), not by count alone.
    dedicated PitchMod events appear twice in the whole game.
 3. **Reverb (0xC2/0xC3/0xEA, 1,732).** 1,600+ songs' worth of reverb sends into an engine that has
    none. Large perceived difference, and a real feature rather than a fix-up.
-4. **Song looping (0xC8/0xC9, 806).** The decoder now records `track.loops`/`track.loopPoint` for
-   every counted loop, so the information is in the model; the player still plays through and stops,
-   which is wrong for FF7.
+4. **Song looping (0xC8/0xC9, 806).** ✅ **DONE.** 62 of the 90 songs have a counted loop, but only
+   **31 start at tick 0** — the rest loop from inside the song (The Prelude loops ticks 3072..6145 of
+   10049), so a naive restart would be wrong for half of them. The player restores the per-track
+   state that was in force *at the loop point* before re-entering, and the range is switchable (the
+   `L` key in the app) because a sequencer user may want to hear a song through once. Verified by
+   counting wraps, not by listening: for a loop of 47.1 s ending at 94.2 s, a 50 s render wraps
+   **0** times, 110 s wraps **1**, 200 s wraps **2**, and with looping off **0**. Audio similarity
+   could not have shown this — a repeating song correlates with itself whether or not it looped,
+   which is exactly the trap the first attempt fell into.
 5. **PitchSlide / Tuning / Tremolo / PanLFO.** Small counts, cheap once the LFO machinery exists.
 6. **Overlay and alternate voices (0xF4..0xF9).** 163 events; a layering feature.
 

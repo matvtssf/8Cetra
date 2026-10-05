@@ -78,8 +78,12 @@ struct Track {
   std::vector<Event> events;
   std::int32_t endTick = 0;
   bool reachedEnd = false;         // terminated at EVENT_END
-  bool loops = false;              // returned to an already-decoded address
-  std::uint32_t loopPoint = 0;     // where it returns to, when loops is true
+  bool loops = false;              // has a counted loop (0xC9 LoopUntil)
+  // Both are BYTE offsets within the sequence, not ticks - a distinction the player got wrong once
+  // already, and one that silently produces a nonsense loop point rather than an error. Map them
+  // through the event list to get ticks.
+  std::uint32_t loopPoint = 0;     // the 0xC8 LoopStart the loop returns to
+  std::uint32_t loopEnd = 0;       // the 0xC9 LoopUntil that closes it
   std::size_t notesBeforeOctave = 0;  // notes emitted before any OCTAVE event
 };
 

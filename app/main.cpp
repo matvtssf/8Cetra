@@ -495,10 +495,13 @@ void drawApp(HWND hwnd, HDC target) {
   if (g_app.loaded) {
     std::snprintf(detail, sizeof(detail),
                   "%zu note(s)  |  %zu track(s)  |  %llu ticks  |  ppqn %d  |  %.2f bpm  |  "
-                  "decoded model only",
+                  "loop %s  |  decoded model only",
                   g_app.layout.noteCount, g_app.layout.trackCount,
                   static_cast<unsigned long long>(g_app.layout.lastTick), g_app.seq.ppqn,
-                  g_app.player ? g_app.player->effectiveBpm() : 0.0);
+                  g_app.player ? g_app.player->effectiveBpm() : 0.0,
+                  g_app.player && g_app.player->hasLoop()
+                      ? (g_app.player->looping() ? "on" : "off")
+                      : "none");
   } else if (!g_app.loadError.empty()) {
     std::snprintf(detail, sizeof(detail), "load failed: %s", g_app.loadError.c_str());
   } else {
@@ -834,6 +837,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_KEYDOWN: {
       switch (wParam) {
+        case 'L':  // toggle song looping - a per-song property, and a user choice
+          if (g_app.player) {
+            if (!g_app.player->hasLoop()) {
+              showStatus("this song has no counted loop");
+            } else {
+              g_app.player->setLooping(!g_app.player->looping());
+              showStatus(g_app.player->looping() ? "looping on" : "looping off");
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
         case VK_SPACE: togglePlay(hwnd); return 0;
         case VK_OEM_4:  // [
           transposeSelection(-1, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
