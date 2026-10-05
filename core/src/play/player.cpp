@@ -567,6 +567,7 @@ double Player::bpmAtTick(std::int32_t tick) const noexcept {
 void Player::applyRewind() noexcept {
   nextCue_ = 0;
   framesRendered_ = 0;
+  elapsedFrames_ = 0;
   finished_ = false;
   notesTriggered_ = 0;
   cuesApplied_ = 0;
@@ -756,6 +757,10 @@ void Player::applySeek(std::int32_t tick) noexcept {
   auto frame = frameAtTick(tick);
   if (frame > totalFrames_) frame = totalFrames_;
   framesRendered_ = frame;
+  // Both clocks move on a seek: the playhead is now at this position in the song, and this much of the
+  // file's declared window has been used up. Moving only the cue cursor would make the fade start at
+  // the wrong moment after a seek, which is a way to make the ending depend on where the user clicked.
+  elapsedFrames_ = frame;
   finished_ = false;
   // Leaving the loop sequence resets the wrap count: it counts how many times playback has come
   // round since the playhead was last placed.
@@ -823,33 +828,33 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
 
   // Past the end of the song: silence. Rendering the decaying voices further would leave a drone
   // hanging on the last chord, which is exactly what "the song ended" must not sound like.
-  if (framesRendered_ >= totalFrames_) {
+  //
+  // Measured against ELAPSED frames: the window is how long the file says to play, and a loop must not
+  // be able to postpone the end of the song for ever.
+  if (elapsedFrames_ >= totalFrames_) {
     std::memset(interleaved, 0, frames * 2 * sizeof(std::int16_t));
     framesRendered_ += frames;
+    elapsedFrames_ += frames;
     finished_ = true;
     return;
   }
 
   std::size_t done = 0;
-  // The frame this BUFFER starts at.
-  //
-  // Not the same as `framesRendered_` at the end of the call: the loop below rewinds that by a loop
-  // length on every wrap, so reading it afterwards gives the position inside the loop rather than the
-  // position in the buffer. The fade used to do that, and a song that loops during a call therefore
-  // faded at the wrong place - or, when the rewound position was small, appeared not to fade at all,
-  // which is how a 268-second export came out ending at full volume.
-  const std::uint64_t bufferStart = framesRendered_;
+  // The ELAPSED frame this buffer starts at. Monotonic, so it is the same whether the caller renders
+  // the whole song in one call or a thousand frames at a time - which is the property the export
+  // depends on.
+  const std::uint64_t bufferStart = elapsedFrames_;
 
   while (done < frames) {
     // Loop the song's counted loop. Checked at the top of each chunk so the wrap lands on a cue
     // boundary and the section re-enters exactly where the driver would: rewind by one loop length,
     // which keeps any overshoot, then restore the state that was in force at the loop point.
-    // The loop only runs inside the declared window. Past it the song is fading, and wrapping back to
-    // the loop point would contradict the file's own length tag.
+    // The loop only runs inside the declared window, measured on the ELAPSED clock: past it the song
+    // is fading, and wrapping back would contradict the file's own length tag.
     const std::uint64_t loopLimit =
         windowLengthFrames_ > 0 ? windowLengthFrames_ : ~static_cast<std::uint64_t>(0);
     if (loopEnabled_ && loopEndFrame_ > loopStartFrame_ &&
-        framesRendered_ + done < loopLimit && framesRendered_ + done >= loopEndFrame_) {
+        elapsedFrames_ + done < loopLimit && framesRendered_ + done >= loopEndFrame_) {
       framesRendered_ -= static_cast<std::uint64_t>(loopEndFrame_ - loopStartFrame_);
       ++loopCount_;
       resetToLoopStart();
@@ -869,9 +874,11 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       }
     }
     if (chunk == 0) chunk = 1;  // never spin on a cue we just applied
-    if (framesRendered_ + done >= totalFrames_) {
-      // Clamp the final chunk to the song's end so the tail is exact, not overrun.
-      const std::size_t remaining = static_cast<std::size_t>(totalFrames_ - (framesRendered_ + done));
+    if (elapsedFrames_ + done >= totalFrames_) {
+      // Clamp the final chunk to the song's end so the tail is exact, not overrun. On the ELAPSED
+      // clock, because that is the clock the end is defined on.
+      const std::size_t remaining =
+          static_cast<std::size_t>(totalFrames_ - (elapsedFrames_ + done));
       chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
     }
     chip::spu::render(chip_, interleaved + done * 2, chunk);
@@ -898,7 +905,8 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     }
   }
   framesRendered_ += frames;
-  if (framesRendered_ >= totalFrames_) finished_ = true;
+  elapsedFrames_ += frames;
+  if (elapsedFrames_ >= totalFrames_) finished_ = true;
 }
 
 std::vector<std::int16_t> renderPcm(const Sequence& sequence, const PlayerOptions& options,

@@ -281,6 +281,16 @@ class Player {
   // the loop guard tests against it explicitly rather than treating 0 as "loop for no time".
   std::uint64_t windowLengthFrames_ = 0;
   std::uint64_t fadeFrames_ = 0;
+  // TWO CLOCKS, and conflating them was a bug.
+  //
+  // `framesRendered_` is the position on the CUE TIMELINE: a loop rewinds it, because the notes after
+  // a wrap are the ones at the loop point. `elapsedFrames_` is how much has been PLAYED and only ever
+  // advances, because the file's declared length and fade are wall-clock properties of the song, not
+  // of where the sequencer's cursor happens to be.
+  //
+  // The fade used the first one, so it moved whenever the song wrapped, and the exported audio
+  // depended on the render chunk size - a difference at exactly the second the fade begins.
+  std::uint64_t elapsedFrames_ = 0;
   // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
   std::int32_t loopStartTick_ = 0;
   std::int32_t loopEndTick_ = 0;

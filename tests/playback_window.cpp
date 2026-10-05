@@ -265,6 +265,70 @@ int main() {
     }
   }
 
+  std::printf("[7] the output does not depend on the chunk size\n");
+  {
+    // The live path renders in device-sized chunks; the WAV export renders the whole song in ONE call.
+    // If the result depends on the chunk size then the exported file is not what the user heard - the
+    // exact divergence the export claims to avoid.
+    //
+    // It is a real risk rather than a theoretical one: the loop wrap is checked BEFORE a chunk is
+    // rendered and is not clamped to the loop end, so a coarse chunk defers the wrap by up to
+    // chunk-1 samples and everything after it shifts.
+    Sequence seq = busySequence(200, 24);
+    Track& track = seq.tracks[0];
+    track.loops = true;
+    track.loopPoint = track.events.front().offset;
+    for (const auto& e : track.events) {
+      if (e.tick >= 96) {
+        track.loopEnd = e.offset;
+        break;
+      }
+    }
+    if (track.loopEnd == 0) track.loopEnd = track.events.back().offset;
+
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.loop = true;
+    options.playbackSeconds = 4.0;
+    options.fadeSeconds = 1.0;
+
+    const std::size_t rate = 44100;
+    const std::size_t total = rate * 6;
+    std::vector<std::int16_t> whole(total * 2, 0);
+    std::vector<std::int16_t> chunked(total * 2, 0);
+
+    {
+      akseq::play::Player player(seq, options);
+      player.render(whole.data(), total);
+    }
+    {
+      // 1024 frames, which is a plausible device buffer and not a divisor of anything here.
+      akseq::play::Player player(seq, options);
+      std::size_t done = 0;
+      while (done < total) {
+        const std::size_t n = std::min<std::size_t>(1024, total - done);
+        player.render(chunked.data() + done * 2, n);
+        done += n;
+      }
+    }
+
+    std::size_t firstDifference = 0;
+    std::size_t differences = 0;
+    for (std::size_t i = 0; i < whole.size(); ++i) {
+      if (whole[i] != chunked[i]) {
+        if (differences == 0) firstDifference = i / 2;
+        ++differences;
+      }
+    }
+    if (differences != 0) {
+      std::printf("      first difference at frame %zu of %zu (%zu samples differ, %.3f s in)\n",
+                  firstDifference, total, differences,
+                  static_cast<double>(firstDifference) / static_cast<double>(rate));
+    }
+    check(differences == 0,
+          "one big render and many 1024-frame renders produce identical samples");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
