@@ -134,6 +134,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
   programOfTrack_.assign(trackCount, 0);
+  adsrOfTrack_.assign(trackCount, std::array<std::uint8_t, 8>{});
+  if (options.bank && !options.bank->empty()) {
+    // Seed every track from articulation 0, which is the program the tracks start on.
+    for (std::size_t i = 0; i < trackCount; ++i) adsrOfTrack_[i] = options.bank->articulations[0].adsrFields;
+  }
   voiceOfTrack_.resize(trackCount);
   gainOfTrack_.assign(trackCount, kVolumeUnity);
   panOfTrack_.assign(trackCount, 64);
@@ -203,6 +208,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   };
 
   cues_.reserve(sequence.tracks.size() * 64);
+  const bool honourAdsr = options.honourSequenceAdsr;
   for (std::size_t t = 0; t < trackCount; ++t) {
     for (const Event& e : sequence.tracks[t].events) {
       const auto track = static_cast<std::uint8_t>(t);
@@ -219,6 +225,33 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           cues_.push_back(Cue{frameOf(e.tick), CueKind::Pan, track, e.operand, 0});
           break;
         case 0xE8:  // Tempo (applied globally above)
+          break;
+        // The sequence's own ADSR events override the articulation's envelope field by field.
+        // Ignoring them left every instrument on its stored envelope, so a part written staccato
+        // or with a long release simply did not get it.
+        case 0xAD:  // Attack Rate (0..127)
+        case 0xAE:  // Decay Rate (0..15)
+        case 0xAF:  // Sustain Level (0..15)
+        case 0xB1:  // Sustain Rate (0..127)
+        case 0xB2:  // Release Rate (0..127)
+        case 0xB7:  // Attack Mode
+        case 0xBB:  // Sustain Mode
+        case 0xBF:  // Release Mode
+          if (honourAdsr) {
+            cues_.push_back(Cue{frameOf(e.tick), CueKind::Adsr, track, e.opcode, e.raw[0]});
+          }
+          break;
+        case 0xB0:  // Decay Rate and Sustain Level, in one event
+          if (honourAdsr) {
+            cues_.push_back(Cue{frameOf(e.tick), CueKind::Adsr, track, e.opcode,
+                                static_cast<std::int32_t>(e.raw[0]) |
+                                    (static_cast<std::int32_t>(e.raw[1]) << 8)});
+          }
+          break;
+        case 0xB3:  // Reset ADSR: back to the articulation's own fields
+          if (honourAdsr) {
+            cues_.push_back(Cue{frameOf(e.tick), CueKind::Adsr, track, e.opcode, 0});
+          }
           break;
         default:
           break;
@@ -249,6 +282,16 @@ void Player::applyRewind() noexcept {
   finished_ = false;
   notesTriggered_ = 0;
   cuesApplied_ = 0;
+  // Per-track state is part of "the song from the start" too. Leaving it alone meant a rewind kept
+  // whatever program, volume, pan and envelope the END of the song had left behind, and the music
+  // would start on the wrong instrument unless an event happened to reset it at tick 0.
+  std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
+  std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
+  std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
+  for (auto& fields : adsrOfTrack_) {
+    fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
+                                        : std::array<std::uint8_t, 8>{};
+  }
   for (auto& voice : chip_.voices) {
     voice.on = false;
     voice.envelope = chip::spu::Envelope{};
@@ -276,6 +319,8 @@ void Player::apply(const Cue& cue) noexcept {
         voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
         voice.configure(art.adsr);
         voice.loop.repeatAddress = art.spuLoop / 16u;
+        // A program change resets the track's envelope to the new articulation's own fields.
+        adsrOfTrack_[cue.track] = art.adsrFields;
       } else {
         programOfTrack_[cue.track] = static_cast<std::uint8_t>(program % 6);
         const PreviewInstrument& inst =
@@ -290,7 +335,9 @@ void Player::apply(const Cue& cue) noexcept {
         const std::size_t artIndex = programOfTrack_[cue.track];
         const AkaoArticulation& art = bank_->articulations[artIndex];
         voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
-        voice.configure(art.adsr);
+        // Compose from the TRACK's fields, which a sequence ADSR event may have changed since the
+        // program change - not from the articulation's stored register.
+        voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
         voice.pitch = bank_->pitchFor(cue.a, artIndex);
         // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
         // latches it into the voice's repeat-address register and the blocks only carry the
@@ -337,6 +384,31 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     case CueKind::Tempo:
       break;
+    case CueKind::Adsr: {
+      if (!bank_ || bank_->empty()) break;
+      auto& fields = adsrOfTrack_[cue.track];
+      switch (cue.a) {
+        case 0xB3:  // Reset ADSR
+          fields = bank_->articulations[programOfTrack_[cue.track]].adsrFields;
+          break;
+        case 0xB0:  // Decay Rate (low byte) and Sustain Level (high byte)
+          fields[1] = static_cast<std::uint8_t>(cue.b & 0x0F);
+          fields[2] = static_cast<std::uint8_t>((cue.b >> 8) & 0x0F);
+          break;
+        case 0xAD: fields[0] = static_cast<std::uint8_t>(cue.b & 0x7F); break;
+        case 0xAE: fields[1] = static_cast<std::uint8_t>(cue.b & 0x0F); break;
+        case 0xAF: fields[2] = static_cast<std::uint8_t>(cue.b & 0x0F); break;
+        case 0xB1: fields[3] = static_cast<std::uint8_t>(cue.b & 0x7F); break;
+        case 0xB2: fields[4] = static_cast<std::uint8_t>(cue.b & 0x7F); break;
+        case 0xB7: fields[5] = static_cast<std::uint8_t>(cue.b); break;
+        case 0xBB: fields[6] = static_cast<std::uint8_t>(cue.b); break;
+        case 0xBF: fields[7] = static_cast<std::uint8_t>(cue.b); break;
+        default: break;
+      }
+      // Stored only; the register is composed at note-on. Changing a sounding note's envelope
+      // mid-flight would restart its attack, which is not what the driver does and would click.
+      break;
+    }
   }
 }
 

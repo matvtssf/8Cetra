@@ -15,10 +15,12 @@ std::uint32_t readLe32(const std::uint8_t* p) noexcept {
          (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
 }
 
+}  // namespace
+
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, exactly as VGMTrans
 // does. The bit positions are the documented ones (see chip/spu_adsr.h): attack is shift 14-10 and
 // step 9-8, so the 7-bit AKAO attack rate spans bits 14-8 directly; likewise sustain spans 12-6.
-chip::spu::EnvelopeRegister adsrFromAkao(const std::uint8_t* b) noexcept {
+chip::spu::EnvelopeRegister adsrFromFields(const std::uint8_t* b) noexcept {
   const std::uint8_t attackRate = b[0];
   const std::uint8_t decayRate = b[1];
   const std::uint8_t sustainLevel = b[2];
@@ -40,6 +42,8 @@ chip::spu::EnvelopeRegister adsrFromAkao(const std::uint8_t* b) noexcept {
   const std::uint32_t word = (static_cast<std::uint32_t>(adsr2) << 16) | adsr1;
   return chip::spu::EnvelopeRegister::fromRegister(word);
 }
+
+namespace {
 
 // A record is plausible when its addresses land inside the sample section, the sustain level field
 // is clean, and enough of its twelve base pitches look like fixed-point rates rather than noise.
@@ -120,7 +124,8 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
         AkaoArticulation art;
         art.spuStart = readLe32(p);
         art.spuLoop = readLe32(p + 4);
-        art.adsr = adsrFromAkao(p + 8);
+        art.adsr = adsrFromFields(p + 8);
+        std::memcpy(art.adsrFields.data(), p + 8, art.adsrFields.size());
 
         // Base pitch for C: the sample's natural playback rate as a 12.4-ish fixed point, where
         // 4096 means "plays at its own rate". Mirrors VGMTrans's unity-key derivation.

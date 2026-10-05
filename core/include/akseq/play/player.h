@@ -38,6 +38,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,17 @@ struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
   double defaultBpm = 120.0;    // used until (and unless) a Tempo event gives a plausible value
   double masterGain = 1.0;      // applied to the SPU main volume, for a level trim
+  // Apply the sequence's own ADSR events (0xAD..0xB2, 0xB7, 0xBB, 0xBF) over the articulation's
+  // stored envelope, which is how the driver works: a program change loads the instrument's ADSR as
+  // the default and the sequence then edits it field by field.
+  //
+  // Kept switchable because the *inference* is mine, not the reference implementation's: VGMTrans
+  // only logs these events (MIDI has no envelope), so it confirms the operand semantics but not the
+  // override behaviour. The evidence for it is in the data — all 93 FF7 instrument records carry
+  // sustain level 15 and differ only in rates, i.e. they are a "hold at full" template, while the
+  // sequence asks for sustain levels of 1..7. So the sequence is where the shaping lives. If it
+  // sounds worse rather than better, this is the switch to flip.
+  bool honourSequenceAdsr = true;
 
   // The real FF7 sample bank, when one could be located in the psflib image. Null means this
   // plays the synthetic preview bank instead, which is the honest fallback rather than a failure:
@@ -127,7 +139,9 @@ class Player {
   [[nodiscard]] std::uint32_t loopTick() const noexcept { return loopTick_; }
 
  private:
-  enum class CueKind : std::uint8_t { Program, NoteOn, NoteOff, Volume, Pan, Tempo };
+  // Order matters: cues that share a frame are applied in this order, so Adsr sits before NoteOn —
+  // an envelope change on the same tick as a note must be in force for that note, not after it.
+  enum class CueKind : std::uint8_t { Program, Adsr, NoteOn, NoteOff, Volume, Pan, Tempo };
 
   struct Cue {
     std::uint64_t frame = 0;
@@ -146,6 +160,10 @@ class Player {
   std::size_t nextCue_ = 0;
   std::size_t tracks_ = 0;
   std::vector<std::uint8_t> programOfTrack_;
+  // Per-track ADSR fields, seeded from the articulation on a program change and then edited one
+  // field at a time by the sequence's own ADSR events. The register is recomposed from these at
+  // note-on, which is what applies them.
+  std::vector<std::array<std::uint8_t, 8>> adsrOfTrack_;
   std::vector<std::uint8_t> voiceOfTrack_;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre

@@ -34,6 +34,7 @@
 
 #include "akseq/chip/spu_voice.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -46,9 +47,19 @@ struct AkaoArticulation {
   std::uint32_t spuStart = 0;  // absolute SPU byte address
   std::uint32_t spuLoop = 0;   // absolute SPU byte address
   chip::spu::EnvelopeRegister adsr{};
+  // The eight raw ADSR fields the register above was composed from:
+  // attackRate, decayRate, sustainLevel, sustainRate, releaseRate, attackMode, sustainMode,
+  // releaseMode. Kept because the SEQUENCE can override them one field at a time (0xAD..0xB2,
+  // 0xB7, 0xBB, 0xBF), and a composed register cannot be edited field-wise without decomposing it.
+  std::array<std::uint8_t, 8> adsrFields{};
   int unityKey = 72;           // the key that plays the sample at its natural rate
   int fineTuneCents = 0;       // residual tuning, in cents
 };
+
+// Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, as the reference
+// implementation does. Public so the player can recompose a register after a sequence event has
+// changed one field.
+[[nodiscard]] chip::spu::EnvelopeRegister adsrFromFields(const std::uint8_t* fields) noexcept;
 
 struct AkaoBank {
   std::uint32_t spuDest = 0;             // where the sample section belongs in SPU RAM
