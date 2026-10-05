@@ -14,6 +14,7 @@
 #include "akseq/psf/psf_file.h"
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/akao/akao_encode.h"
 #include "akseq/view/piano_roll.h"
 #ifndef AKSEQ_NO_CHIP
 #include "akseq/play/player.h"
@@ -511,10 +512,17 @@ int decodeDir(const fs::path& dir, bool verbose) {
     const akao::Sequence& seq = decoded.value;
     std::size_t ended = 0;
     std::size_t loops = 0;
+    std::size_t unresolved = 0;
     std::size_t events = 0;
     for (const auto& track : seq.tracks) {
       if (track.reachedEnd) ++ended;
       if (track.loops) ++loops;
+      // Per track, not by sum. A track may legitimately BOTH loop and then reach an End - a
+      // repeated phrase followed by a proper ending is ordinary AKAO - so `ended + loops` can
+      // exceed the track count, and computing `tracks - ended - loops` then underflowed to
+      // 18446744073709551612 and reported it as a failure. The real question is whether any single
+      // track resolved by NEITHER route.
+      if (!track.reachedEnd && !track.loops) ++unresolved;
       events += track.events.size();
     }
 
@@ -524,10 +532,9 @@ int decodeDir(const fs::path& dir, bool verbose) {
     allEnded += ended;
     allLoops += loops;
 
-    // The M2 acceptance signal: every track must resolve, either at EVENT_END or at a loop.
-    if (ended + loops != seq.tracks.size()) {
-      fail(name, std::to_string(seq.tracks.size() - ended - loops) +
-                     " track(s) neither ended nor looped");
+    // The M2 acceptance signal: every track must resolve, at EVENT_END or at a loop.
+    if (unresolved != 0) {
+      fail(name, std::to_string(unresolved) + " track(s) neither ended nor looped");
       continue;
     }
 
@@ -689,7 +696,11 @@ int coverage(const fs::path& dir, bool asGate) {
   } else {
     const double tracedPercent =
         100.0 * static_cast<double>(totalTraced) / static_cast<double>(totalReachable);
-    constexpr double kCoverageFloorPercent = 78.0;
+    // Raised from 78% to 100% when the counted-loop walk was fixed. It can be exact now because
+    // the model accounts for EVERY reachable byte of all 90 songs, with 0 unknown reachable
+    // opcodes — so a floor below 100 would only hide a regression rather than tolerate a known
+    // gap. The number is proof of the fix, not a hope: it was 21.2% unmodelled before.
+    constexpr double kCoverageFloorPercent = 100.0;
     if (tracedPercent < kCoverageFloorPercent) {
       std::printf("FAIL: model coverage %.1f%% is below the %.1f%% floor\n", tracedPercent,
                   kCoverageFloorPercent);
@@ -1615,6 +1626,113 @@ int tempoReport(const fs::path& dir) {
 }
 #endif  // AKSEQ_NO_CHIP
 
+// Print the byte ranges of a sequence that no event determines.
+//
+// This is the decoder's blind spot made visible. Audio cannot play a note that is not in the model,
+// and several songs decode at under 30% — so "a part is missing" and "these ranges are unclaimed"
+// are the same statement, and the second one is actionable.
+int gapReport(const fs::path& file) {
+  auto chain = loadChain(file);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+  auto ranges = akao::measure(decoded.value);
+  if (!ranges.ok()) {
+    std::printf("error: measure: %s\n", ranges.error.detail.c_str());
+    return 1;
+  }
+
+  const auto& seq = decoded.value;
+  std::size_t total = 0;
+  for (const auto& r : ranges.value) total += r.end - r.begin;
+
+  std::printf("%s\n", file.filename().string().c_str());
+  std::printf("sequence    : %u bytes, %zu track(s), at image+%u (VMA 0x%08X)\n", seq.length,
+              seq.tracks.size(), seq.offset, seq.vma);
+  std::printf("unclaimed   : %zu byte(s) in %zu range(s)  = %.1f%% of the sequence\n", total,
+              ranges.value.size(),
+              seq.length ? 100.0 * static_cast<double>(total) / seq.length : 0.0);
+
+  // Where does the first track start? Bytes before it are the pointer/index table, which is not an
+  // event stream and is expected to be unclaimed.
+  std::uint32_t firstTrack = 0xFFFFFFFFu;
+  for (const auto& track : seq.tracks) firstTrack = std::min(firstTrack, track.offset);
+  std::printf("first track : 0x%X  (bytes before it are table, not code)\n", firstTrack);
+
+  std::vector<akao::ByteRange> sorted = ranges.value;
+  std::sort(sorted.begin(), sorted.end(), [](const akao::ByteRange& a, const akao::ByteRange& b) {
+    return (a.end - a.begin) > (b.end - b.begin);
+  });
+  std::size_t tableBytes = 0;
+  std::size_t otherBytes = 0;
+  for (const auto& r : sorted) {
+    if (r.end <= firstTrack) {
+      tableBytes += r.end - r.begin;
+    } else {
+      otherBytes += r.end - r.begin;
+    }
+  }
+  std::printf("  before the first track (pointer/index table): %zu byte(s)\n", tableBytes);
+  std::printf("  inside or after the tracks (code not walked): %zu byte(s)\n", otherBytes);
+
+  std::printf("\nlargest unclaimed ranges after the first track:\n");
+  std::size_t shown = 0;
+  for (const auto& r : sorted) {
+    if (r.end <= firstTrack) continue;
+    if (shown++ >= 30) break;
+    std::printf("  0x%06X .. 0x%06X  %6u byte(s)\n", r.begin, r.end, r.end - r.begin);
+  }
+
+  // Per-track: how far the walk got versus how much room the track occupies before the next one
+  // starts. A track with a handful of events and a large span is a walk that STOPPED EARLY, which
+  // is the difference between "the song has no more notes" and "we stopped reading".
+  std::printf("\nper-track walk extent (end = next track's start, or the sequence end):\n");
+  std::printf("   #   start     end    span   events   walked  unwalked\n");
+  std::vector<std::pair<std::uint32_t, std::size_t>> order;
+  for (std::size_t i = 0; i < seq.tracks.size(); ++i) order.emplace_back(seq.tracks[i].offset, i);
+  std::sort(order.begin(), order.end());
+  for (std::size_t k = 0; k < order.size(); ++k) {
+    const std::size_t i = order[k].second;
+    const auto& track = seq.tracks[i];
+    const std::uint32_t begin = track.offset;
+    const std::uint32_t end = (k + 1 < order.size()) ? order[k + 1].first : seq.length;
+    std::uint32_t lastByte = begin;
+    for (const auto& e : track.events) {
+      lastByte = std::max(lastByte, e.offset + 1u + e.operandBytes);
+    }
+    const std::uint32_t span = end > begin ? end - begin : 0;
+    const std::uint32_t walked = lastByte > begin ? lastByte - begin : 0;
+    std::printf("  %2zu  0x%05X 0x%05X %6u %8zu %8u %9u%s\n", i, begin, end, span,
+                track.events.size(), walked, span > walked ? span - walked : 0,
+                (span > walked + 64) ? "   <-- stopped early" : "");
+    // Why did it stop? The last event before the halt is the answer, so print it rather than guess.
+    if (span > walked + 64 && !track.events.empty()) {
+      const auto& last = track.events.back();
+      auto j = order.begin();
+      (void)j;
+      std::printf("        last event: 0x%05X op=0x%02X %-20s target=0x%05X  next byte=0x%02X\n",
+                  last.offset, last.opcode, last.mnemonic ? last.mnemonic : "?",
+                  last.target,
+                  static_cast<unsigned>(last.offset + 1 + last.operandBytes < seq.length
+                                            ? program.value.image[seq.offset + last.offset + 1 +
+                                                                  last.operandBytes]
+                                            : 0));
+    }
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1641,6 +1759,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--gaps") {
+    if (argc < 3) {
+      std::printf("error: --gaps needs a .minipsf file\n");
+      return 2;
+    }
+    return gapReport(fs::path(argv[2]));
   }
   if (arg1 == "--tempo") {
     if (argc < 3) {

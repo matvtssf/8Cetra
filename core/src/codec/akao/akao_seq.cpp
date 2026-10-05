@@ -331,10 +331,31 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
         const std::uint16_t count =
             e.operand == 0 ? 256 : static_cast<std::uint16_t>(e.operand);
         ++loopCounter[loopLayer];
-        if (loopCounter[loopLayer] == count) {
+        if (loopCounter[loopLayer] >= count) {
           loopLayer = (loopLayer - 1) & 3;
         } else {
-          cur = loopBegin[loopLayer];
+          // A counted loop repeats its body, but the MODEL records each byte exactly once.
+          //
+          // This used to set cur = loopBegin and let the `visited` guard end the track, on the
+          // reading that "control returned to an address we have seen, so the track has looped".
+          // That is wrong for a counted loop: the walk stopped dead at the LoopUntil and never
+          // decoded anything after it. Where the loop body is only part of a track - which is how
+          // FF7 writes a repeated phrase - the code after the LoopUntil IS the rest of the music.
+          //
+          // The damage was large and it is what "the strings cut out" sounds like: 11 of
+          // One-Winged Angel's 16 tracks stopped after ~30 bytes, leaving 72% of that sequence
+          // undecoded, and 110 Fighting, 109 Shinra Corporation and 408 Hurry, Faster! were all
+          // under 30%. Those absent parts were not mis-played samples; they were never read.
+          //
+          // Not unrolled, deliberately. Iterating here would re-emit the body's events with the
+          // same offsets, and the encoder requires a track's event offsets to strictly increase -
+          // gate G2 caught exactly that. An editor needs each byte to appear once too. The repeat
+          // is a PLAYBACK fact, so it is recorded as such: the walk falls through to the code after
+          // the LoopUntil and the back-edge is remembered in track.loops / track.loopPoint.
+          track.loops = true;
+          if (track.loopPoint == 0) {
+            track.loopPoint = static_cast<std::int32_t>(loopBegin[loopLayer]);
+          }
         }
         break;
       }
