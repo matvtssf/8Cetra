@@ -1576,6 +1576,48 @@ int histogram(const fs::path& dir) {
     std::printf("  0x%02X  %8zu\n", op, count);
   }
 
+  std::printf("\nTimeSignature (0xFD) and Measure (0xFE):\n");
+  {
+    // These are read as operand PAIRS, so they need raw[0]/raw[1] rather than the one-byte operand.
+    // The transport ribbon has to display a meter, so what the data actually contains matters.
+    std::size_t sigEvents = 0;
+    std::size_t measureEvents = 0;
+    std::map<std::pair<int, int>, std::size_t> sigs;
+    int measureMin = 1 << 30;
+    int measureMax = -1;
+    for (const auto& file : files) {
+      auto chain = loadChain(file);
+      if (!chain.ok()) continue;
+      auto meterProgram = flatten(chain.value);
+      if (!meterProgram.ok()) continue;
+      auto decoded = akao::decode(meterProgram.value.image, meterProgram.value.loadVma);
+      if (!decoded.ok()) continue;
+      for (const auto& track : decoded.value.tracks) {
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xFD) {
+            ++sigEvents;
+            ++sigs[{static_cast<int>(e.raw[0]), static_cast<int>(e.raw[1])}];
+          } else if (e.opcode == 0xFE) {
+            ++measureEvents;
+            const int value = static_cast<int>(e.raw[0] | (e.raw[1] << 8));
+            measureMin = std::min(measureMin, value);
+            measureMax = std::max(measureMax, value);
+          }
+        }
+      }
+    }
+    std::printf("  TimeSignature events : %zu\n", sigEvents);
+    std::printf("    distinct (ticksPerBeat, beatsPerMeasure): ");
+    for (const auto& [pair, count] : sigs) {
+      std::printf("%d/%d(x%zu) ", pair.first, pair.second, count);
+    }
+    std::printf("\n  Measure events       : %zu", measureEvents);
+    if (measureEvents != 0) {
+      std::printf("   value range %d..%d", measureMin, measureMax);
+    }
+    std::printf("\n");
+  }
+
   std::printf("\nTop opcodes:\n");
   std::vector<std::pair<std::size_t, int>> sorted;
   for (const auto& [op, count] : opcodes) sorted.emplace_back(count, op);

@@ -1,20 +1,34 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved; Phase 1 in progress. Gate suite 12/12 GREEN.** M1 (container), M2
-decode, **M5 encoder (G2)** and **M6 SPU DSP** are complete and verified. The decoder still walks a single
-path and reaches only **78.8%** of reachable code, so its event and note counts remain a **floor** —
-closing that is the outstanding correctness work. M3 (emulator) is timeboxed and M4 is unreachable
-under it.
+**Status: Phase 0 (design) approved; Phase 1 well under way. Gate suite 14/14 GREEN in BOTH Release
+and Debug.** M1 (container), M2 (decode), M5 (encoder, G2), M6 (SPU DSP) are complete and verified.
 
-**There is now an application.** `akseq.exe` opens the FF7 set, lists the songs, decodes one and draws
-its piano roll, with a working playhead. Verified by running it and reading the window, not by
-assertion: 2,755 notes across 13 tracks for `101 The Prelude`, and a `PLAYING tick 155 / 10046 |
-00:01.62` frame captured mid-playback.
+**The decoder is complete.** The previously recorded 78.8% coverage — and then 21.2% unmodelled — was
+a single bug: `0xC9 LoopUntil` was treated as the end of a track rather than a counted loop, so
+everything after a counted loop was never read. Fixed; the figures are now **0 unmodelled, 90/90 songs
+fully modelled, 0 unknown reachable opcodes**, with the coverage floor raised to 100% so a regression
+fails a gate. That bug is why 11 of One-Winged Angel's 16 tracks stopped after ~30 bytes, and it
+accounted for **+20,488 notes** across the soundtrack (75,923 → **96,411**).
 
-Still missing: **audio is not wired to the app** (the SPU engine is complete but nothing drives it from
-the player), **no editing**, and **no export**. Gate suite: **12 of 12 passing** — G1, M2 decode, M2
-golden digest, G2 round-trip, decoder coverage, robustness, unit known-answers, and the five SPU
-DSP tests.
+**There is a working application.** `akseq.exe` opens the FF7 set, lists the songs, draws a piano roll,
+**plays through the Windows audio engine with FF7's real sample bank**, edits (transpose a note or a
+whole song, change a duration, undo/redo), and **exports a PSF**. Playback is verified against a wall
+clock at 0.998 of real time, and export is verified by reloading the written file and diffing: only the
+intended bytes change.
+
+**Playback fidelity** (docs/08) is complete for tempo, sample looping, ADSR, volume×expression,
+expression and pan fades, **drum kits** and **song looping**. Outstanding: **vibrato** (its rate has no
+documented unit) and **reverb** (no reverb engine). Both are blocked on the emulator oracle, which is
+built and runs the driver cleanly but **cannot yet play a song** — a MiniPSF's own overlay is pure
+data, and nothing calls the driver's "start sequence" entry. See docs/08 §8.2.1.
+
+**Still missing:** English/Japanese localization (an approved Phase 1 requirement, untouched), note
+insertion and deletion, vibrato and reverb, and the two-pane editing interface specified in docs/09.
+
+Gates: **14 of 14 passing in Release and Debug** — G1, M2 decode, M2 golden digest, G2 round-trip,
+decoder coverage, robustness, unit known-answers, edit undo, the five SPU DSP tests, and the audio
+ring buffer. `tools/verify_both.ps1` runs both configurations in one command, because a gate green in
+Release alone once hid an out-of-bounds read for eight rounds.
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -39,6 +53,8 @@ later.
 | [05-roadmap-and-milestones.md](05-roadmap-and-milestones.md) | M0–M9 with explicit exit criteria and effort sizing |
 | [06-risks-legal-and-open-questions.md](06-risks-legal-and-open-questions.md) | Technical risks, licensing and copyright boundaries, unresolved decisions |
 | [07-localization.md](07-localization.md) | The English/Japanese plan: catalogs, fonts, layout, IME, and the PSF tag code-page bridge |
+| [08-playback-fidelity.md](08-playback-fidelity.md) | What playback simulates and what it does not: a measured census of every control event, what "complete" means, and why the emulator oracle cannot answer yet |
+| [09-editor-ui.md](09-editor-ui.md) | The editing interface: two panes, region blocks, transport ribbon, meter and tempo, zoom and scroll, and the milestones that build it |
 
 ## Verification legend
 
