@@ -14,6 +14,7 @@
 #include "akseq/psf/psf_file.h"
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/view/piano_roll.h"
 #include "akseq/emu/mips.h"
 #include "akseq/emu/machine.h"
 
@@ -1166,6 +1167,48 @@ void usage() {
 
 }  // namespace
 
+// Render one song as an SVG piano roll. This is the first output in the project a human can
+// simply look at, and it needs no toolkit decision and no window: the dossier's Flutter-vs-JUCE
+// question (OQ-1) is still open pending the Japanese IME test, and this deliberately does not
+// pre-empt it.
+//
+// D9: the result is a rendering of the music. Never commit it; write it under out/ or build-*/.
+int pianoRoll(const fs::path& path, const fs::path& outPath) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+
+  akseq::view::PianoRollOptions options;
+  options.title = path.filename().string();
+  const std::string svg = akseq::view::renderPianoRollSvg(decoded.value, options);
+
+  if (outPath.empty()) {
+    std::fwrite(svg.data(), 1, svg.size(), stdout);
+    return 0;
+  }
+  std::ofstream out(outPath, std::ios::binary);
+  if (!out) {
+    std::printf("error: cannot write %s\n", outPath.string().c_str());
+    return 1;
+  }
+  out.write(svg.data(), static_cast<std::streamsize>(svg.size()));
+  std::printf("wrote %s (%zu bytes) from %s\n", outPath.string().c_str(), svg.size(),
+              path.filename().string().c_str());
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1192,6 +1235,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--pianoroll") {
+    if (argc < 3) {
+      std::printf("error: --pianoroll needs a .minipsf file [output.svg]\n");
+      return 2;
+    }
+    return pianoRoll(fs::path(argv[2]), argc > 3 ? fs::path(argv[3]) : fs::path());
   }
   if (arg1 == "--coverage" || arg1 == "--coverage-gate") {
     if (argc < 3) {

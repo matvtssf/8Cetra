@@ -5,6 +5,7 @@ add_library(akseq_core STATIC
   src/codec/akao/akao_encode.cpp
   src/emu/mips.cpp
   src/emu/machine.cpp
+  src/view/piano_roll.cpp
 )
 
 target_include_directories(akseq_core PUBLIC include)
