@@ -126,6 +126,7 @@ struct AppState {
   RECT meterRect{};   // clickable: the sequence's time signature
   RECT bpmRect{};     // clickable: the sequence's tempo
   RECT folderRect{};  // clickable: choose the song folder
+  RECT wavRect{};     // clickable: render the song to a WAV
   // Inline tempo entry. A field you click and type into, rather than a modal dialog: a tempo is a
   // single number the user already has in mind, and a dialog for one number is more ceremony than
   // the edit.
@@ -933,6 +934,47 @@ void chooseFolder(HWND hwnd) {
                 g_app.folder.string().c_str());
   showStatus(buffer);
   InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Render the song to a WAV beside its source.
+//
+// The core already does this — `psfinfo --render` uses the same two functions — and a four-minute song
+// takes 0.27 s, so it runs on the UI thread without a freeze worth avoiding a thread for.
+//
+// It uses the SAME PlayerOptions the live playback uses, including the file's own length and fade, so
+// the file contains the tempo map, the sample bank and the ending the user just heard. An export that
+// differed from playback would be worse than no export: it would be a second, silently divergent
+// interpretation of the same song.
+void exportWav() {
+  if (!g_app.loaded) {
+    showStatus(akseq::loc::tr("status.wav.nothing"));
+    return;
+  }
+  const fs::path out =
+      g_app.sourcePath.parent_path() / (g_app.sourcePath.stem().string() + ".wav");
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kSampleRate;
+  options.bank = g_app.bank;
+  options.image = g_app.flattened;
+  options.playbackSeconds = g_app.playbackSeconds;
+  options.fadeSeconds = g_app.fadeSeconds;
+
+  // A generous ceiling, so the Player's own end decides: its declared window when the file has one,
+  // and the sequence's end when it does not.
+  const std::vector<std::int16_t> pcm = akseq::play::renderPcm(g_app.seq, options, 1.0e9);
+  if (pcm.empty() || !akseq::play::writeWav(out.string(), pcm, kSampleRate)) {
+    showStatus(akseq::loc::tr("status.wav.failed", {{"file", out.filename().string()}}));
+    return;
+  }
+  const double seconds =
+      static_cast<double>(pcm.size() / 2) / static_cast<double>(kSampleRate);
+  char size[32];
+  std::snprintf(size, sizeof(size), "%.1f", static_cast<double>(pcm.size() * 2) / (1024.0 * 1024.0));
+  char length[32];
+  std::snprintf(length, sizeof(length), "%d:%04.1f", static_cast<int>(seconds) / 60,
+                seconds - 60.0 * (static_cast<int>(seconds) / 60));
+  showStatus(akseq::loc::tr("status.wav.wrote",
+                            {{"file", out.filename().string()}, {"size", size}, {"length", length}}));
 }
 
 void undoEdit() {
@@ -1793,6 +1835,11 @@ void drawApp(HWND hwnd, HDC target) {
   g_app.exportRect = drawButton(buttonRight, 92, toWide(akseq::loc::tr("action.export")).c_str(), g_app.dirty, RGB(46, 96, 64),
                                 RGB(220, 255, 230));
   buttonRight = g_app.exportRect.left - buttonGap;
+  // WAV export. Enabled whenever a song is loaded, because it needs no edits: the point is to hear the
+  // song as the app plays it, edited or not.
+  g_app.wavRect = drawButton(buttonRight, 92, toWide(akseq::loc::tr("action.exportWav")).c_str(),
+                             g_app.loaded, RGB(44, 62, 84), RGB(206, 224, 250));
+  buttonRight = g_app.wavRect.left - buttonGap;
   g_app.redoRect = drawButton(buttonRight, 62, toWide(akseq::loc::tr("action.redo")).c_str(), g_app.undo.canRedo(), RGB(44, 48, 62),
                               RGB(205, 214, 232));
   buttonRight = g_app.redoRect.left - buttonGap;
@@ -2061,6 +2108,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       auto hit = [&](const RECT& r) {
         return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
       };
+      if (hit(g_app.wavRect)) {
+        exportWav();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (hit(g_app.exportRect)) {
         exportEdited();
         InvalidateRect(hwnd, nullptr, FALSE);

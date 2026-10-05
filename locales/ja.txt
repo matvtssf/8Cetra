@@ -35,6 +35,7 @@ action.undo = 元に戻す
 action.redo = やり直す
 action.export = PSF書き出し
 action.folder = フォルダ...
+action.exportWav = WAV書き出し
 
 # --- status messages ----------------------------------------------------------------------
 status.stopped = 停止しました
@@ -98,3 +99,6 @@ status.tickof = ティック {tick} / {last}
 status.bank = 音源: {name}
 status.audio = 音声: {state}
 status.hints = [ ] 音符　shift+[ ] 曲全体
+status.wav.nothing = 書き出す曲が読み込まれていません
+status.wav.failed = {file} を書き出せませんでした
+status.wav.wrote = {file} を書き出しました（{size} MB、{length}）

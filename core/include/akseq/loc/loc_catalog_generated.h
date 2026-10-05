@@ -11,8 +11,9 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 76> kCatalog = {{
+inline constexpr std::array<Entry, 80> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
+    {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
     {"action.redo", "Redo", "やり直す"},
     {"action.undo", "Undo", "元に戻す"},
@@ -72,6 +73,9 @@ inline constexpr std::array<Entry, 76> kCatalog = {{
     {"status.transpose.song.one", "song {semitones}: {moved} note moved, {skipped} skipped", "曲を {semitones} 移調: {moved} 音符を移動、{skipped} はスキップ"},
     {"status.undid", "undid {label}", "{label} を元に戻しました"},
     {"status.undo.none", "nothing left to undo", "元に戻す操作はありません"},
+    {"status.wav.failed", "could not write {file}", "{file} を書き出せませんでした"},
+    {"status.wav.nothing", "nothing to render: no song is loaded", "書き出す曲が読み込まれていません"},
+    {"status.wav.wrote", "wrote {file} ({size} MB, {length})", "{file} を書き出しました（{size} MB、{length}）"},
     {"status.zoom.arrangement", "arrangement zoom: {percent}%", "配列ズーム: {percent}%"},
     {"status.zoom.fit", "notation zoom: fit to pane", "譜面ズーム: 画面に合わせる"},
     {"status.zoom.notation", "notation zoom: {percent}%", "譜面ズーム: {percent}%"},

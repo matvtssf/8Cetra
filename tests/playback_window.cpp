@@ -212,6 +212,59 @@ int main() {
     }
   }
 
+  std::printf("[6] a LOOPING song fades at its window, not at its loop position\n");
+  {
+    // The regression this exists for. `framesRendered_` is REWOUND by a loop length on every wrap
+    // during a render call, so reading it afterwards to find where the buffer started gives the
+    // position inside the loop instead. The fade used that, and a 268-second export of a real song
+    // came out ending at full volume with the fade somewhere in the middle. A window longer than the
+    // sequence is exactly the case that wraps.
+    Sequence seq = busySequence(200, 24);
+    // A counted loop over the first two seconds: the Player reads these fields rather than the events.
+    Track& track = seq.tracks[0];
+    track.loops = true;
+    track.loopPoint = track.events.front().offset;
+    for (const auto& e : track.events) {
+      if (e.tick >= 96) {
+        track.loopEnd = e.offset;
+        break;
+      }
+    }
+    if (track.loopEnd == 0) track.loopEnd = track.events.back().offset;
+
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.loop = true;
+    options.playbackSeconds = 4.0;  // longer than the 2-second loop, so it wraps
+    options.fadeSeconds = 1.0;
+    akseq::play::Player player(seq, options);
+    check(player.hasLoop(), "the synthetic song has a counted loop");
+
+    const std::size_t rate = 44100;
+    const std::size_t total = rate * 6;  // 4 s window + 1 s fade + 1 s past it
+    std::vector<std::int16_t> pcm(total * 2, 0);
+    player.render(pcm.data(), total);
+
+    const std::size_t loopWraps = player.loopCount();
+    check(loopWraps > 0, "the song really did wrap during the render");
+
+    const double beforeFade = rms(pcm, rate * 2, rate * 3);
+    const double midFade = rms(pcm, rate * 4 + rate / 4, rate * 4 + rate / 2);
+    const double lateFade = rms(pcm, rate * 4 + rate * 3 / 4, rate * 5);
+    const double pastEnd = rms(pcm, rate * 5, total);
+    std::printf("      rms: before fade %.1f, mid fade %.1f, late fade %.1f, past end %.1f\n",
+                beforeFade, midFade, lateFade, pastEnd);
+
+    if (beforeFade <= 0.0) {
+      std::printf("      NOTE: the looping sequence rendered silence before the fade, so the "
+                  "envelope check is skipped rather than passed on nothing\n");
+    } else {
+      check(midFade < beforeFade, "the fade starts below the looping level");
+      check(lateFade < midFade, "and keeps falling");
+      checkNear(pastEnd, 0.0, 1e-9, "past the window it is silence, wherever the loop was");
+    }
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -831,6 +831,15 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   }
 
   std::size_t done = 0;
+  // The frame this BUFFER starts at.
+  //
+  // Not the same as `framesRendered_` at the end of the call: the loop below rewinds that by a loop
+  // length on every wrap, so reading it afterwards gives the position inside the loop rather than the
+  // position in the buffer. The fade used to do that, and a song that loops during a call therefore
+  // faded at the wrong place - or, when the rewound position was small, appeared not to fade at all,
+  // which is how a 268-second export came out ending at full volume.
+  const std::uint64_t bufferStart = framesRendered_;
+
   while (done < frames) {
     // Loop the song's counted loop. Checked at the top of each chunk so the wrap lands on a cue
     // boundary and the section re-enters exactly where the driver would: rewind by one loop length,
@@ -872,7 +881,7 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   // per sample and cannot interact with anything the sequence does. Past the window it is silence
   // rather than a decaying tail: "the song ended" must not leave a drone hanging on the last chord.
   if (fadeFrames_ > 0) {
-    const std::uint64_t start = framesRendered_;
+    const std::uint64_t start = bufferStart;
     for (std::size_t i = 0; i < frames; ++i) {
       const std::uint64_t at = start + i;
       if (at < windowLengthFrames_) continue;

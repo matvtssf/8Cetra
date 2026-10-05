@@ -55,6 +55,8 @@ action.export = Export PSF
 #. Writes the edited song out as a PSF file.
 action.folder = Folder...
 #. Opens a folder chooser for the song collection. Keep it short - it sits in the sidebar.
+action.exportWav = Export WAV
+#. Renders the song to a .wav file beside it, through the same path playback uses.
 
 # --- status messages ----------------------------------------------------------------------
 status.stopped = stopped
@@ -130,3 +132,6 @@ status.tickof = tick {tick} / {last}
 status.bank = bank: {name}
 status.audio = audio: {state}
 status.hints = [ ] note   shift+[ ] song
+status.wav.nothing = nothing to render: no song is loaded
+status.wav.failed = could not write {file}
+status.wav.wrote = wrote {file} ({size} MB, {length})

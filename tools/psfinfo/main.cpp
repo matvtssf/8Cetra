@@ -1266,6 +1266,18 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     std::printf("bank        : preview (no AKAO sample bank located)\n");
   }
   options.loop = loop;
+  // The file's own playback window, so the tool renders what the app actually plays rather than a
+  // different, longer song. All 90 FF7 songs declare a `length` and 80 declare a `fade`.
+  if (auto tag = chain.value.back().tags.find("length"); tag) {
+    if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) options.playbackSeconds = *parsed;
+  }
+  if (auto tag = chain.value.back().tags.find("fade"); tag) {
+    if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) options.fadeSeconds = *parsed;
+  }
+  if (options.playbackSeconds > 0.0) {
+    std::printf("window      : %.1f s + %.1f s fade = %.1f s\n", options.playbackSeconds,
+                options.fadeSeconds, options.playbackSeconds + options.fadeSeconds);
+  }
   akseq::play::Player player(decoded.value, options);
   std::printf("loop        : %s", player.hasLoop() ? "yes" : "no counted loop");
   if (player.hasLoop()) {
