@@ -1,41 +1,95 @@
-// Akao Sequencer — piano-roll rendering (SVG).
+// Akao Sequencer — piano-roll layout and rendering.
 //
-// The first thing in this project a human can look at. It renders a decoded AKAO sequence as a
-// piano roll: x is time in ticks, y is pitch, one rectangle per note, coloured per track.
+// The layout is computed once, in portable code, and consumed by two very different front ends:
+// an SVG serializer (for a quick look, and for anything without a window) and the Win32 app, which
+// draws it with GDI. Geometry lives here so the two cannot drift apart.
 //
-// Why SVG and not a window: it needs no toolkit decision, no windowing dependency and no
-// platform code, and it turns the decoded model into something visible immediately. The dossier's
-// UI-toolkit question (OQ-1, Flutter vs JUCE) is still open and still needs the Japanese IME test
-// to settle it; this deliberately does not pre-empt that. A native window is M8 proper.
-//
-// PROVENANCE / D9: the SVG is a rendering of the music. It encodes note positions and therefore
-// must never be committed, exactly like the full event transcription. Write it to an ignored path
-// (`out/`, `build-*/`) or a scratch directory. Only code, and digests over content, are committed.
+// Why a native window rather than a toolkit: the dossier's Flutter-vs-JUCE question (OQ-1) still
+// needs the Japanese IME test to settle, and that test should decide the *editing* UI. A window
+// that opens a song and shows the music should not wait on it. The UI here is a thin shell over
+// `akseq_core`, which stays portable, so replacing the shell later is a contained job.
 
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace akseq::view {
 
 struct PianoRollOptions {
   std::string title;            // drawn in the header; pass the song name
-  double targetWidth = 2400.0;  // width of the roll area in SVG units
+  double targetWidth = 2400.0;  // width of the roll area, in pixels
   double minRowHeight = 3.0;
   double maxRowHeight = 14.0;
-  double targetHeight = 900.0;  // height of the roll area in SVG units
+  double targetHeight = 900.0;  // height of the roll area, in pixels
   bool showTrackLabels = true;
-  bool showGrid = true;         // octave lines and a beat grid
+  bool showGrid = true;         // bar lines and octave rows
 };
 
-// Render `seq` as a standalone SVG document.
+struct NoteRect {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  int key = 0;
+  std::uint32_t tick = 0;
+  std::size_t track = 0;
+};
+
+struct PitchRow {
+  int y = 0;
+  int key = 0;
+  bool isOctave = false;  // a C — drawn brighter and labelled
+};
+
+struct GridLine {
+  int x = 0;
+  std::uint32_t tick = 0;
+};
+
+struct TrackLegendEntry {
+  std::size_t track = 0;
+  std::size_t noteCount = 0;
+  int x = 0;
+  int y = 0;
+};
+
+struct PianoRollLayout {
+  int width = 0;
+  int height = 0;
+  int marginLeft = 0;
+  int marginTop = 0;
+  int rollWidth = 0;
+  int rollHeight = 0;
+  int rowHeight = 0;
+  int keyLow = 0;
+  int keyHigh = 0;
+  std::uint32_t lastTick = 0;
+  std::size_t noteCount = 0;
+  std::size_t trackCount = 0;
+  std::vector<NoteRect> notes;
+  std::vector<PitchRow> rows;
+  std::vector<GridLine> grid;
+  std::vector<TrackLegendEntry> legend;
+};
+
+// Portable geometry for a decoded sequence. No drawing, no platform, no allocation beyond the
+// returned vectors.
+[[nodiscard]] PianoRollLayout buildPianoRollLayout(const codec::akao::Sequence& seq,
+                                                   const PianoRollOptions& options);
+
+// A stable colour per track index, so an instrument stays identifiable across the roll.
+[[nodiscard]] const char* trackColour(std::size_t track) noexcept;
+
+// Serialize the layout as a standalone SVG document.
 //
-// Tracks are coloured by index so an instrument can be followed across the roll. Notes are drawn
-// from `Event::tick` with `Event::duration`, so a note that is decoded but has no duration (a
-// malformed model) still appears as a minimum-width marker rather than vanishing silently.
+// PROVENANCE / D9: the SVG is a rendering of the music. It encodes note positions and must never be
+// committed, exactly like the full event transcription. Write it to an ignored path (`out/`,
+// `build-*/`) or a scratch directory.
 [[nodiscard]] std::string renderPianoRollSvg(const codec::akao::Sequence& seq,
                                              const PianoRollOptions& options);
 

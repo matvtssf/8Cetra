@@ -1,16 +1,20 @@
 # Akao Sequencer — Phase 0 Dossier
 
-**Status: Phase 0 (design) approved; Phase 1 in progress, incomplete.** M1 (container) and M5 (encoder)
-are complete and verified. M2 (decoder) reads all 90 songs but its walk is single-path and reaches only
-**78.8%** of reachable code, so its event and note counts are a **floor, not a total** — extending the walk
-is required work, not an optional improvement. M3 (emulator) is **timeboxed**: the real driver boots
-fault-free through SPU init and DMA, then stalls on a handler-dispatch mechanism we could not identify.
-M6 (SPU engine) compiles clean with genuine known-answer tests, four of which are **red**. M4, M7, M8 and
-M9 are not started.
+**Status: Phase 0 (design) approved; Phase 1 in progress. Gate suite 12/12 GREEN.** M1 (container), M2
+decode, **M5 encoder (G2)** and **M6 SPU DSP** are complete and verified. The decoder still walks a single
+path and reaches only **78.8%** of reachable code, so its event and note counts remain a **floor** —
+closing that is the outstanding correctness work. M3 (emulator) is timeboxed and M4 is unreachable
+under it.
 
-**There is no audio, no export and no user interface yet.** Gate suite: **10 of 12 passing** — green: G1,
-M2 decode, M2 golden digest, robustness, unit known-answers, **G2 round-trip**, decoder coverage, SPU
-`adpcm`, SPU determinism; red: SPU `adsr`, `pitch`, `mixer`.
+**There is now an application.** `akseq.exe` opens the FF7 set, lists the songs, decodes one and draws
+its piano roll, with a working playhead. Verified by running it and reading the window, not by
+assertion: 2,755 notes across 13 tracks for `101 The Prelude`, and a `PLAYING tick 155 / 10046 |
+00:01.62` frame captured mid-playback.
+
+Still missing: **audio is not wired to the app** (the SPU engine is complete but nothing drives it from
+the player), **no editing**, and **no export**. Gate suite: **12 of 12 passing** — G1, M2 decode, M2
+golden digest, G2 round-trip, decoder coverage, robustness, unit known-answers, and the five SPU
+DSP tests.
 
 This dossier is the written plan for an application that reads, edits, plays back, and exports
 Final Fantasy VII music in its original PSF/AKAO form. It exists so that the expensive,
@@ -110,6 +114,10 @@ recollection that was never checked.
 | M6 | SPU voice engine built; three tests now RED, and for a good reason | Library plus five test executables compile clean at `/W4`, and the suite is thorough — `test_spu_adsr` alone runs **297,534 checks**. `determinism` and `adpcm` pass; `adsr`, `pitch` and `mixer` fail on **hand-derived known-answer vectors**. That is the discipline working: it is the only thing that catches a subtle DSP error, and every failure names a sample index, a phase or a block boundary rather than merely going red. The `adpcm` failure was diagnosed by hand as a **vector** bug, not a decoder bug — the vector declared history `(32767, -32768)` while its own comment derived the expectation using `older = +32767`, contradicting its own inputs; with the declared value the prediction is `62462 + 30720 = 93182`, saturating to `32767`, exactly what the code returned. The workstream was told explicitly **not** to adjust the decoder to match a self-contradictory vector, and duly corrected the vector instead. The remaining three are genuine implementation bugs the tests exist to find |
 | M5 | Why the G2 gate was silent for two rounds | Not a buffer overrun. The `/GS` fastfail (`0xC0000409`) came from `std::setvbuf(stdout, nullptr, _IOLBF, 0)`: the MSVC CRT routes a line-buffered stdout through a path that fail-fasts when the handle is redirected — exactly how CTest runs it. It died before printing a byte, which is why no output ever appeared and why the failure was undiagnosable from outside. Now unbuffered, with a flush per line. The earlier `0xC0000005` was a separate genuine bug (a source frame passed one byte short). **Lesson worth keeping: a gate that can die silently is worse than one that fails**, because a crash with no output is indistinguishable from a crash on the first item |
 | M2/M5 | The two coverage percentages reconciled | 78.8% (the Lead's `measureCoverage`) and 77.2% (the encoder's own accounting) measure the same gap with different denominators: the former counts reachable *event* bytes, the latter all sequence bytes including header and pointer table. No contradiction, and both agree on the number that matters — **230,618 bytes determined by the model**. The two gates carry separate floors (78% and 70%) for the same reason |
+| M6 | SPU DSP complete; every failure was triaged to a named cause | **Five suites green**: `adpcm` 66 checks, `adsr` 265,015, `pitch` 192, `mixer` 50, `determinism` 46 — 0 failures, all fixture-free. Three real defects were found by the hand-derived vectors: the exponential-increase branch quartered its step on *every* update above `0x6000`, which annihilated it and froze the attack at 27,353/32,767; a 15-bit signed volume field was cast through `int16_t`, which does not sign-extend a field whose sign bit is 14, so `0x4000` decoded as `+16384` instead of `-16384`; and `0x7FFF` turned out to be **near-silence (−2, phase-inverted)** rather than maximum, which four suites had assumed. **Pattern worth keeping: four of five suites had test-side errors too** — the "obvious" maximum register value was an attenuator. Five uncertainties (U-1..U-5, chiefly how `AdsrCycles` maps to a hardware counter, which can differ 2×) are recorded in `spu_adsr.h` rather than smoothed over. Gaussian interpolation, pitch modulation, noise and volume sweep are deliberately out of scope |
+| M8 | The application exists, and was verified by looking at it | `akseq.exe` — a Win32 window over the portable core: song list, song header, piano roll with pitch axis and bar grid, playhead, transport. Geometry comes from `akseq::view::buildPianoRollLayout`, the **same** code the SVG serializer uses, so a window and an SVG cannot drift apart. Verified by launching it and reading the captured window: `101 The Prelude`, 2,755 notes, 13 tracks, 10,046 ticks, and a mid-playback frame reading `PLAYING tick 155 / 10046 | 00:01.62`. All 90 songs render. The dossier's Flutter-vs-JUCE question (OQ-1) is about the *editing* UI and still needs the Japanese IME test, so it was **not** pre-empted; only `app/` is platform-specific |
+
+
 | Integration | Both workstreams landed together and the suite run on the merged tree by the Lead | One coherent commit; **8/12 green**. Red tests are committed rather than hidden, because a gate that cannot fail is worth nothing. `AKSEQ_NO_CHIP` was added after a workstream's half-finished sources blocked everyone's build — which had prevented gate runs entirely for two rounds, and cost more time than any single defect |
 
 

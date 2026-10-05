@@ -45,6 +45,13 @@ add_subdirectory(core)
 add_subdirectory(tools)
 add_subdirectory(tests)
 
+# The desktop application. Guarded so a headless or non-Windows build of the core and the gates
+# does not need a GUI toolchain: `cmake -DAKSEQ_NO_APP=ON`.
+option(AKSEQ_NO_APP "Build without the desktop application" OFF)
+if(NOT AKSEQ_NO_APP AND WIN32)
+  add_subdirectory(app)
+endif()
+
 # ---------------------------------------------------------------------------
 # Acceptance gates (docs/04-verification-and-testing.md).
 #
