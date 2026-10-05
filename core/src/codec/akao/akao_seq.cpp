@@ -500,6 +500,8 @@ CoverageReport measureCoverage(std::span<const std::uint8_t> image, const Sequen
   return report;
 }
 
+std::span<const std::uint16_t> deltaTimeTable() noexcept { return kDeltaTimeTable; }
+
 const char* categoryName(Category category) noexcept {
   switch (category) {
     case Category::Note: return "Note";

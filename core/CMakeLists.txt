@@ -15,6 +15,7 @@ set(AKSEQ_CORE_SOURCES
   src/emu/mips.cpp
   src/emu/machine.cpp
   src/view/piano_roll.cpp
+  src/edit/song_edit.cpp
 )
 
 if(NOT AKSEQ_NO_CHIP)

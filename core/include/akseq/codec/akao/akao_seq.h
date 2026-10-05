@@ -121,6 +121,12 @@ struct Sequence {
 
 [[nodiscard]] const char* categoryName(Category category) noexcept;
 
+// The eleven note-length values, indexed by `opcode % 11`. A note byte carries its pitch and its
+// duration together, so this is the exact set of lengths a note can take — an editor should offer
+// these rather than invent values the format cannot express. Exposed so there is one copy of the
+// table (dossier 2.16, VGMTrans DELTA_TIME_TABLE) instead of a second one drifting alongside it.
+[[nodiscard]] std::span<const std::uint16_t> deltaTimeTable() noexcept;
+
 // --- byte coverage ---------------------------------------------------------
 //
 // The walk in `decodeTrack` follows ONE arm of each conditional branch. That is the right model

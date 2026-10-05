@@ -32,6 +32,13 @@ enum class Code : std::uint8_t {
   UndefinedOpcode,  // a byte range the format itself leaves undefined
   TrackOutOfRange,  // a track pointer or branch left the sequence
   EventLimit,       // decoding produced an implausible number of events
+
+  // --- editing ---
+  // An edit the format cannot express, as opposed to anything being corrupt: a note length with no
+  // delta-time index near it, or a pitch change that would need the OCTAVE event moved. Kept
+  // separate from the parse errors because the caller's remedy is different — choose another value
+  // rather than repair a file. Appended last so no existing value shifts.
+  UnsupportedValue,
 };
 
 [[nodiscard]] inline const char* codeName(Code code) noexcept {
@@ -52,6 +59,7 @@ enum class Code : std::uint8_t {
     case Code::UndefinedOpcode: return "UndefinedOpcode";
     case Code::TrackOutOfRange: return "TrackOutOfRange";
     case Code::EventLimit: return "EventLimit";
+    case Code::UnsupportedValue: return "UnsupportedValue";
   }
   return "Unknown";
 }

@@ -16,6 +16,7 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/view/piano_roll.h"
 #include "akseq/play/player.h"
+#include "akseq/edit/song_edit.h"
 #include "akseq/emu/mips.h"
 #include "akseq/emu/machine.h"
 
@@ -1310,6 +1311,129 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   return 0;
 }
 
+// Edit a song and write it out as a PSF, then PROVE the export is surgical: reload the written file,
+// decode it, and check that the only bytes that changed are the ones the edit was supposed to
+// change. An exporter that quietly rewrites bytes it was not asked to touch is worse than one that
+// fails, because the damage is silent.
+int transposeSong(const fs::path& in, int semitones, const fs::path& out) {
+  auto chain = loadChain(in);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+
+  const auto before = decoded.value;  // a copy, to diff the edit against
+  std::size_t skipped = 0;
+  const std::size_t moved = akseq::edit::transposeAll(decoded.value, semitones, &skipped);
+
+  // Every sequence byte the edit was allowed to change.
+  std::vector<std::uint32_t> intendedOffsets;
+  for (std::size_t t = 0; t < before.tracks.size(); ++t) {
+    const auto& a = before.tracks[t].events;
+    const auto& b = decoded.value.tracks[t].events;
+    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+      if (a[i].opcode != b[i].opcode) intendedOffsets.push_back(a[i].offset);
+    }
+  }
+  std::sort(intendedOffsets.begin(), intendedOffsets.end());
+
+  std::printf("edit        : transpose %+d semitone(s)\n", semitones);
+  std::printf("notes moved : %zu (skipped %zu that would cross an octave)\n", moved, skipped);
+
+  auto report = akseq::edit::exportSong(in, decoded.value, program.value.image, out);
+  if (!report.ok()) {
+    std::printf("error: export: %s: %s\n", codeName(report.error.code), report.error.detail.c_str());
+    return 1;
+  }
+  std::printf("exported    : %s (%zu bytes)\n", out.string().c_str(), report.value.bytesWritten);
+  std::printf("sequence    : %zu bytes, %zu from the model, %zu preserved, coverage %d%%\n",
+              report.value.sequenceBytes, report.value.eventBytesFromModel,
+              report.value.preservedFromSource, report.value.eventCoveragePercent);
+
+  // --- verification: reload what we wrote and diff it against the original -------------
+  auto chain2 = loadChain(out);
+  if (!chain2.ok()) {
+    std::printf("FAIL: the exported file will not load: %s\n", chain2.error.detail.c_str());
+    return 1;
+  }
+  auto program2 = flatten(chain2.value);
+  if (!program2.ok()) {
+    std::printf("FAIL: the exported file will not flatten: %s\n", program2.error.detail.c_str());
+    return 1;
+  }
+  auto decoded2 = akao::decode(program2.value.image, program2.value.loadVma);
+  if (!decoded2.ok()) {
+    std::printf("FAIL: the exported file will not decode: %s\n", decoded2.error.detail.c_str());
+    return 1;
+  }
+
+  if (decoded2.value.tracks.size() != before.tracks.size() ||
+      decoded2.value.length != before.length) {
+    std::printf("FAIL: the reloaded song has a different shape\n");
+    return 1;
+  }
+
+  std::size_t changed = 0;
+  std::size_t unexpected = 0;
+  std::uint32_t firstUnexpected = 0;
+  for (std::uint32_t i = 0; i < before.length; ++i) {
+    const std::uint8_t was = program.value.image[before.offset + i];
+    const std::uint8_t now = program2.value.image[decoded2.value.offset + i];
+    if (was == now) continue;
+    ++changed;
+    if (!std::binary_search(intendedOffsets.begin(), intendedOffsets.end(), i)) {
+      if (unexpected == 0) firstUnexpected = i;
+      ++unexpected;
+    }
+  }
+
+  // And the notes really did move.
+  std::size_t keysShifted = 0;
+  std::size_t keysWrong = 0;
+  for (std::size_t t = 0; t < before.tracks.size(); ++t) {
+    const auto& a = before.tracks[t].events;
+    const auto& b = decoded2.value.tracks[t].events;
+    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+      if (a[i].category != akseq::codec::akao::Category::Note) continue;
+      if (b[i].key == a[i].key + semitones) {
+        ++keysShifted;
+      } else if (b[i].key != a[i].key) {
+        ++keysWrong;
+      }
+    }
+  }
+
+  std::printf("verify      : %zu byte(s) changed, %zu of them intended\n", changed,
+              changed - unexpected);
+  std::printf("              %zu note(s) shifted by %+d, %zu shifted wrongly\n", keysShifted,
+              semitones, keysWrong);
+  if (unexpected != 0) {
+    std::printf("FAIL: %zu byte(s) changed that the edit did not intend (first at 0x%X)\n",
+                unexpected, firstUnexpected);
+    return 1;
+  }
+  if (keysWrong != 0) {
+    std::printf("FAIL: %zu note(s) did not land where the edit asked\n", keysWrong);
+    return 1;
+  }
+  if (moved == 0 && semitones != 0) {
+    std::printf("FAIL: no note moved\n");
+    return 1;
+  }
+  std::printf("PASS: the export changed exactly the intended bytes, and it reloads\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1336,6 +1460,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--transpose") {
+    if (argc < 5) {
+      std::printf("error: --transpose needs <in.minipsf> <semitones> <out.minipsf>\n");
+      return 2;
+    }
+    return transposeSong(fs::path(argv[2]), std::atoi(argv[3]), fs::path(argv[4]));
   }
   if (arg1 == "--render") {
     if (argc < 3) {
