@@ -964,3 +964,62 @@ clear/W)]` message still firing, so the transfer completion path is still not sa
 Next: trace the `dmaf` wait specifically. It is not a poll of any I/O address (only 3 distinct I/O
 reads occur, each once) and it is not SPUSTAT (never read), so it is polling memory — and the
 hot-PC method above is how to find which address.
+
+#### The interrupt architecture, fully traced — and the cause of the stall
+
+This is the answer to the M3 stall, and it was visible in our own kernel-call log the whole time.
+
+The driver runs its own interrupt subsystem. Registration is `0x8003D51C(irq, handler)`, which
+saves `I_MASK`, clears it, stores the handler, and re-enables the IRQ:
+
+```
+0x8003D534  addiu $a1, $a1, 1200     ; per-IRQ handler table base = 0x800504B0
+0x8003D53C  addu  $a0, $v0, $a1      ; &table[irq]
+0x8003D57C  lhu   $v1, 0($v0)        ; read I_MASK (cached at 0x8005153C = 0x1F801074)
+0x8003D580  sh    $zero, 0($v0)      ; *I_MASK = 0    (critical section)
+0x8003D594  sw    $s2, 0($a0)        ; table[irq] = handler
+0x8003D5A4  sh    $v0, 44($a1)       ; I_MASK |= 1 << irq
+```
+
+The layout it uses, confirmed by reading guest RAM after a run:
+
+| Address | Contents |
+|---|---|
+| `0x800504AC` | `0x00000001` |
+| `0x800504B0` | handler[0] = `0x8003D828` (VBlank) |
+| `0x800504BC` | **handler[3] = `0x8003D948` (DMA)** — the one we are waiting for |
+| `0x800504DC` | `I_MASK` shadow (11 entries × 4 bytes from `0x800504B0`) |
+| `0x800504E4` | the `HookEntryInt` structure |
+| `0x800504E8` | **`0x800514C4`** — the driver's own exception dispatcher |
+
+That dispatcher is installed with a kernel call. From our kernel-call log:
+
+```
+0xB0  0x5B  1   0x00000000  0x800504B0
+0xB0  0x19  1   0x800504E4  0x0000041A
+```
+
+`B0:0x19` is **`HookEntryInt`**, and the argument is the structure at `0x800504E4` — which sits
+exactly where it should, immediately after the eleven-entry handler table. Our HLE does not
+implement it; it falls through the `default` arm, is recorded as an unknown call, and returns 0.
+The hook is therefore never installed.
+
+**Two independent defects, either of which alone would explain the stall:**
+
+1. `HookEntryInt` (B0:0x19) is not implemented, so the driver's dispatcher is never registered.
+2. More fundamentally, the HLE never transfers control into guest code on an interrupt. It only
+   marks kernel events ready. So even a correctly registered handler could never run.
+
+The driver's flow is now fully understood: register a DMA-completion handler
+(`table[3] = 0x8003D948`), enable IRQ3 in `I_MASK`, start the transfer, and wait for the handler to
+clear its busy flag. We complete the DMA and raise IRQ3, but nothing ever dispatches it, so the
+handler never runs and the wait never ends.
+
+**The fix is concrete and bounded**: implement `HookEntryInt`, and dispatch interrupts into guest
+code — on a pending, enabled IRQ, invoke the hooked handler with a valid return path, let it run to
+completion, then acknowledge `I_STAT`. The dispatched handler will walk the driver's table, call
+`0x8003D948`, and clear the flag.
+
+Why this was missed for so long: the two calls look like noise in a list of nine kernel calls, and
+`0x800504B0` appears **only** in its own registrar, so static searching for its reader finds
+nothing — precisely because its reader is reached through the kernel hook we failed to install.
