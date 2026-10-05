@@ -82,7 +82,7 @@ folded into the model (note keys and durations), so the player needs to do nothi
 | 0xD8,0xD9 | Tuning | 42 | ✗ |
 | 0xE8 | Tempo | 224 | ✓ |
 | 0xEA | ReverbDepth | 97 | ✗ |
-| 0xEC,0xED | DrumOn/Off | 53 | ✗ **percussion** |
+| 0xEC,0xED | DrumOn/Off | 53 | ✓ percussion |
 | 0xEE | Jump | 739 | ✓ decoder |
 | 0xF0 | LoopBranch | 8 | ✓ decoder |
 | 0xF2 | ProgramChangeNoAttack | 106 | ✓ |
@@ -94,16 +94,19 @@ folded into the model (note keys and durations), so the player needs to do nothi
 
 Ordered by (audible impact × count), not by count alone.
 
-1. **Drum kits (0xEC).** Only 53 events, but percussion is binary: either the drum sample plays or a
-   melodic instrument does. A drum kit is a separate articulation table, and `0xEC`'s operand is a
-   relative offset to it — the same "which region of the sample data does this note start in"
-   question as key-split instruments. This is the nearest thing in the data to a **sample offset**
-   feature and it is the most likely remaining "that instrument is wrong" cause.
+1. **Drum kits (0xEC).** ✅ **DONE.** The structure was confirmed by the data before a line was
+   written: 23 songs, 50 kits, 290 non-empty records, and **290 of 290 articulation IDs inside the
+   0..92 articulation space** where random bytes would land there only about a third of the time.
+   `psfinfo --drums` prints it. Verified by counting rather than by listening: 107 Hurry! plays 161
+   notes of which **45 come through a drum kit**, and 101 The Prelude — which has no `DrumOn` —
+   parses zero kits and plays zero drum notes, so there are no false positives.
 2. **Vibrato (0xB4/0xB5, 2,698).** The **pitch modulation** the format actually uses in FF7; the
    dedicated PitchMod events appear twice in the whole game.
 3. **Reverb (0xC2/0xC3/0xEA, 1,732).** 1,600+ songs' worth of reverb sends into an engine that has
    none. Large perceived difference, and a real feature rather than a fix-up.
-4. **Song looping (0xC8/0xC9, 806).** Songs currently play through and stop; FF7 tracks loop.
+4. **Song looping (0xC8/0xC9, 806).** The decoder now records `track.loops`/`track.loopPoint` for
+   every counted loop, so the information is in the model; the player still plays through and stops,
+   which is wrong for FF7.
 5. **PitchSlide / Tuning / Tremolo / PanLFO.** Small counts, cheap once the LFO machinery exists.
 6. **Overlay and alternate voices (0xF4..0xF9).** 163 events; a layering feature.
 

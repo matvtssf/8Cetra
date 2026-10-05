@@ -286,6 +286,9 @@ void rebuildFromModel() {
   g_app.playing = false;
   akseq::play::PlayerOptions playOptions;
   playOptions.bank = g_app.bank;
+  // The drum kits (0xEC) live in the sequence overlay, not the sample bank, so the player needs the
+  // image it was decoded from as well.
+  playOptions.image = g_app.flattened;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
   PianoRollOptions options;
   options.title = g_app.sourcePath.filename().string();

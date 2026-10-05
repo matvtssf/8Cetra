@@ -144,6 +144,48 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   panOfTrack_.assign(trackCount, 64);
   for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
 
+  drumKitOfTrack_.assign(trackCount, -1);
+  // Drum kits (0xEC). The operand is a relative offset, computed from the byte AFTER its two
+  // operands, to a kit in the same overlay as the sequence - not in the sample bank, which is why
+  // the flattened image is needed here. Parse each distinct kit once; several DrumOn events in one
+  // song routinely point at the same kit.
+  if (!options.image.empty()) {
+    for (const auto& track : sequence.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode != 0xEC) continue;
+        const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+        const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+        if (target < 0) continue;
+        bool known = false;
+        for (const auto& kit : drumKits_) {
+          if (kit.target == static_cast<std::uint32_t>(target)) {
+            known = true;
+            break;
+          }
+        }
+        if (known) continue;
+        const std::int64_t at = static_cast<std::int64_t>(sequence.offset) + target;
+        if (at < 0 || at + 12 * 5 > static_cast<std::int64_t>(options.image.size())) continue;
+        DrumKit kit;
+        kit.target = static_cast<std::uint32_t>(target);
+        for (int k = 0; k < 12; ++k) {
+          const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * 5;
+          DrumRecord record;
+          record.articulation = options.image[o + 0];
+          record.relUnityKey = options.image[o + 1];
+          record.attenuation = static_cast<std::uint16_t>(options.image[o + 2] |
+                                                          (options.image[o + 3] << 8));
+          record.pan = static_cast<std::uint8_t>(options.image[o + 4] & 0x7F);
+          record.used = !(options.image[o + 0] == 0 && options.image[o + 1] == 0 &&
+                          options.image[o + 2] == 0 && options.image[o + 3] == 0 &&
+                          options.image[o + 4] == 0);
+          kit.records[static_cast<std::size_t>(k)] = record;
+        }
+        drumKits_.push_back(kit);
+      }
+    }
+  }
+
   uploadPreviewBank(chip_.ram);
   bank_ = options.bank;
   if (bank_ && !bank_->empty()) {
@@ -225,6 +267,22 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         case 0xA1:  // ProgramChange
         case 0xF2:  // ProgramChangeNoAttack
           cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.operand, 0});
+          break;
+        case 0xEC: {  // DrumOn: switch this track onto a drum kit
+          const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+          const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+          int kitIndex = -1;
+          for (std::size_t k = 0; k < drumKits_.size(); ++k) {
+            if (target >= 0 && drumKits_[k].target == static_cast<std::uint32_t>(target)) {
+              kitIndex = static_cast<int>(k);
+              break;
+            }
+          }
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Drum, track, kitIndex, 0});
+          break;
+        }
+        case 0xED:  // DrumOff: back to the melodic program
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Drum, track, -1, 0});
           break;
         case 0xA3:  // Volume
           volumeOfTrack[t] = e.operand & 0x7F;
@@ -334,6 +392,7 @@ void Player::applyRewind() noexcept {
   std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
+  std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
   for (auto& fields : adsrOfTrack_) {
     fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
                                         : std::array<std::uint8_t, 8>{};
@@ -377,35 +436,73 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     }
     case CueKind::NoteOn: {
-      if (bank_ && !bank_->empty()) {
-        const std::size_t artIndex = programOfTrack_[cue.track];
-        const AkaoArticulation& art = bank_->articulations[artIndex];
-        voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
-        // Compose from the TRACK's fields, which a sequence ADSR event may have changed since the
-        // program change - not from the articulation's stored register.
-        voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
-        voice.pitch = bank_->pitchFor(cue.a, artIndex);
-        // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
-        // latches it into the voice's repeat-address register and the blocks only carry the
-        // loop-end/repeat flags. Measured on the real bank, the block at the articulation's loop
-        // point has the "repeat" flag and the block at the end has "loop end | repeat", but NO
-        // block anywhere carries the "loop start" flag that would set the repeat address.
-        //
-        // So without this the repeat address stays at its default of 0 and every looped sample
-        // jumps to SPU address 0 — silent RAM. That is heard as "the sample does not loop and cuts
-        // off almost immediately", and it is exactly what was reported.
-        voice.loop.repeatAddress = art.spuLoop / 16u;
-      } else {
-        const PreviewInstrument& inst =
-            instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
-        voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
-        voice.configure(inst.adsr);
-        voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+      // A drum note is not a pitch: 0xEC switches the track onto a kit, the octave is ignored, and
+      // the note's position within its octave selects one of twelve records. The model's key is
+      // octave*12 + relative, so the relative part is key % 12 and the drum key is 24 + that.
+      std::int32_t gain = gainOfTrack_[cue.track];
+      std::int32_t pan = panOfTrack_[cue.track];
+      bool drumHandled = false;
+      const int kitIndex = drumKitOfTrack_[cue.track];
+      if (bank_ && !bank_->empty() && kitIndex >= 0 &&
+          static_cast<std::size_t>(kitIndex) < drumKits_.size()) {
+        const int drumKey = ((cue.a % 12) + 12) % 12;
+        const DrumRecord& rec =
+            drumKits_[static_cast<std::size_t>(kitIndex)].records[static_cast<std::size_t>(drumKey)];
+        if (rec.used && rec.articulation < bank_->articulationCount()) {
+          const AkaoArticulation& art = bank_->articulations[rec.articulation];
+          voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+          // A drum kit record carries no ADSR of its own in VERSION_1_0, so the instrument's
+          // envelope is the right one here - not the track's, which belongs to the melodic program.
+          voice.configure(art.adsr);
+          // The drum's pitch comes from the record's own relative unity key, not from the key
+          // played: a kick is a kick whatever note triggered it.
+          voice.pitch = bank_->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60, rec.articulation);
+          voice.loop.repeatAddress = art.spuLoop / 16u;
+          // Attenuation is 0..127*128 in the record; 0 means no attenuation rather than silence.
+          const double attenuation =
+              rec.attenuation == 0 ? 1.0 : static_cast<double>(rec.attenuation) / (127.0 * 128.0);
+          gain = std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * attenuation), 0,
+                            kVolumeUnity);
+          pan = rec.pan;
+          drumHandled = true;
+          ++drumNotes_;
+        }
+      }
+      if (!drumHandled && drumKitOfTrack_[cue.track] >= 0) {
+        // A drum key with no record is silence, not a melodic note played at that pitch: falling
+        // back would put a piano on the drum part, which is worse than an empty slot.
+        break;
+      }
+
+      if (!drumHandled) {
+        if (bank_ && !bank_->empty()) {
+          const std::size_t artIndex = programOfTrack_[cue.track];
+          const AkaoArticulation& art = bank_->articulations[artIndex];
+          voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+          // Compose from the TRACK's fields, which a sequence ADSR event may have changed since the
+          // program change - not from the articulation's stored register.
+          voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
+          voice.pitch = bank_->pitchFor(cue.a, artIndex);
+          // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
+          // latches it into the voice's repeat-address register and the blocks only carry the
+          // loop-end/repeat flags. Measured on the real bank, the block at the articulation's loop
+          // point has the "repeat" flag and the block at the end has "loop end | repeat", but NO
+          // block anywhere carries the "loop start" flag that would set the repeat address.
+          //
+          // So without this the repeat address stays at its default of 0 and every looped sample
+          // jumps to SPU address 0 — silent RAM. That is heard as "the sample does not loop and cuts
+          // off almost immediately", and it is exactly what was reported.
+          voice.loop.repeatAddress = art.spuLoop / 16u;
+        } else {
+          const PreviewInstrument& inst =
+              instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
+          voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+          voice.configure(inst.adsr);
+          voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+        }
       }
       voice.pitchCounter = chip::spu::Pitch{};
       // Per-voice volumes from the current gain and pan.
-      const std::int32_t gain = gainOfTrack_[cue.track];
-      const std::int32_t pan = panOfTrack_[cue.track];
       const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
       const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
       voice.volumeLeft.level =
@@ -432,6 +529,9 @@ void Player::apply(const Cue& cue) noexcept {
     }
     case CueKind::Pan:
       panOfTrack_[cue.track] = std::clamp(cue.a, 0, 127);
+      break;
+    case CueKind::Drum:
+      drumKitOfTrack_[cue.track] = cue.a;
       break;
     case CueKind::Tempo:
       break;

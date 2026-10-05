@@ -54,6 +54,10 @@ struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
   double defaultBpm = 120.0;    // used until (and unless) a Tempo event gives a plausible value
   double masterGain = 1.0;      // applied to the SPU main volume, for a level trim
+  // The flattened program the sequence was decoded from. Needed to resolve DrumOn (0xEC), whose
+  // operand is a relative offset to a drum kit living in the same overlay as the sequence — the
+  // kit is not in the sample bank, so the bank alone cannot answer it.
+  std::span<const std::uint8_t> image{};
   // Apply the sequence's own ADSR events (0xAD..0xB2, 0xB7, 0xBB, 0xBF) over the articulation's
   // stored envelope, which is how the driver works: a program change loads the instrument's ADSR as
   // the default and the sequence then edits it field by field.
@@ -124,6 +128,11 @@ class Player {
   [[nodiscard]] std::uint64_t totalFrames() const noexcept { return totalFrames_; }
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return framesRendered_; }
   [[nodiscard]] std::uint64_t notesTriggered() const noexcept { return notesTriggered_; }
+  // Notes played through a drum kit rather than as a pitched instrument. Counted so "drums work"
+  // can be checked rather than assumed - a drum path that silently falls through sounds plausible
+  // and is wrong.
+  [[nodiscard]] std::uint64_t drumNotesTriggered() const noexcept { return drumNotes_; }
+  [[nodiscard]] std::size_t drumKitsFound() const noexcept { return drumKits_.size(); }
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
   [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
@@ -141,7 +150,8 @@ class Player {
  private:
   // Order matters: cues that share a frame are applied in this order, so Adsr sits before NoteOn —
   // an envelope change on the same tick as a note must be in force for that note, not after it.
-  enum class CueKind : std::uint8_t { Program, Adsr, NoteOn, NoteOff, Volume, Pan, Tempo };
+  // Drum likewise: 0xEC switches the track onto a drum kit before the notes that use it.
+  enum class CueKind : std::uint8_t { Program, Adsr, Drum, NoteOn, NoteOff, Volume, Pan, Tempo };
 
   struct Cue {
     std::uint64_t frame = 0;
@@ -154,6 +164,21 @@ class Player {
   void apply(const Cue& cue) noexcept;
   void applyRewind() noexcept;
 
+  // A VERSION_1_0 drum kit: twelve 5-byte records mapping drum keys 24..35 onto articulations.
+  // 0xEC's operand is a relative offset to one of these, and the kit lives in the sequence overlay
+  // rather than the sample bank.
+  struct DrumRecord {
+    std::uint8_t articulation = 0;
+    std::uint8_t relUnityKey = 0;   // the drum's own pitch, independent of the key played
+    std::uint16_t attenuation = 0;  // 0..127*128, per the reference implementation
+    std::uint8_t pan = 64;
+    bool used = false;              // an all-zero record is an unused key, not key 0
+  };
+  struct DrumKit {
+    std::uint32_t target = 0;  // sequence-relative offset of the kit
+    std::array<DrumRecord, 12> records{};
+  };
+
   chip::spu::ChipState chip_{};
   std::shared_ptr<const AkaoBank> bank_;
   std::vector<Cue> cues_;
@@ -164,6 +189,8 @@ class Player {
   // field at a time by the sequence's own ADSR events. The register is recomposed from these at
   // note-on, which is what applies them.
   std::vector<std::array<std::uint8_t, 8>> adsrOfTrack_;
+  std::vector<DrumKit> drumKits_;
+  std::vector<int> drumKitOfTrack_;  // -1 when the track is not on a drum kit
   std::vector<std::uint8_t> voiceOfTrack_;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
@@ -177,6 +204,7 @@ class Player {
   std::atomic<std::uint64_t> framesRendered_{0};
   std::uint64_t totalFrames_ = 0;
   std::uint64_t notesTriggered_ = 0;
+  std::uint64_t drumNotes_ = 0;
   std::uint64_t cuesApplied_ = 0;
   std::atomic<bool> finished_{false};
   std::atomic<bool> rewindRequested_{false};

@@ -1247,6 +1247,8 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   }
 
   akseq::play::PlayerOptions options;
+  // Needed for the drum kits (0xEC), which live in the sequence overlay rather than the bank.
+  options.image = program.value.image;
   // Use the real FF7 sample bank when the flatten chain produced one. This is the difference
   // between "the right notes at the right times" and "FF7".
   if (auto bank = akseq::play::AkaoBank::find(program.value.image)) {
@@ -1289,6 +1291,10 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
     player.render(pcm.data() + done * 2, total - done);
     done = total;
   }
+
+  std::printf("notes       : %llu, of which drum kit : %llu  (%zu kit(s) parsed)\n",
+              static_cast<unsigned long long>(player.notesTriggered()),
+              static_cast<unsigned long long>(player.drumNotesTriggered()), player.drumKitsFound());
 
   long long peak = 0;
   long long nonzero = 0;
@@ -1733,6 +1739,107 @@ int gapReport(const fs::path& file) {
   return 0;
 }
 
+// Drum kits: what 0xEC DrumOn actually points at.
+//
+// The opcode carries a 16-bit relative offset to a drum kit, computed from the byte after its two
+// operands. For VERSION_1_0 a kit is twelve 5-byte records - articulation ID, relative unity key,
+// 16-bit attenuation, pan - mapping drum keys 24..35 onto articulations. Nothing about that is
+// guessable from the sequence alone, so this prints what is really there: if the offsets, the
+// articulation IDs and the pans are all in range across the whole fixture set, the structure is
+// confirmed and can be implemented; if they are noise, the interpretation is wrong.
+int drumReport(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::size_t songsWithDrums = 0;
+  std::size_t kits = 0;
+  std::size_t records = 0;
+  std::size_t artInRange = 0;
+  std::size_t panInRange = 0;
+  std::size_t zeroRecords = 0;
+  int maxArt = -1;
+  int minArt = 1 << 30;
+
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program = flatten(chain.value);
+    if (!program.ok()) continue;
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) continue;
+    const auto& seq = decoded.value;
+    const auto& image = program.value.image;
+
+    bool printedSong = false;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode != 0xEC) continue;
+        const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+        const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+        ++kits;
+        if (!printedSong) {
+          ++songsWithDrums;
+          printedSong = true;
+        }
+        const std::int64_t imageOffset = static_cast<std::int64_t>(seq.offset) + target;
+        const bool inRange = target >= 0 && imageOffset >= 0 &&
+                             imageOffset + 12 * 5 <= static_cast<std::int64_t>(image.size());
+        if (kits <= 8) {
+          std::printf("%-40s DrumOn at seq+0x%04X -> kit at seq+0x%04X (image+0x%06X) %s\n",
+                      file.filename().string().c_str(), e.offset, static_cast<unsigned>(target),
+                      static_cast<unsigned>(imageOffset), inRange ? "" : "OUT OF RANGE");
+        }
+        if (!inRange) continue;
+
+        for (int k = 0; k < 12; ++k) {
+          const std::size_t o = static_cast<std::size_t>(imageOffset) + static_cast<std::size_t>(k) * 5;
+          const std::uint8_t artId = image[o + 0];
+          const std::uint8_t relKey = image[o + 1];
+          const std::uint16_t attenuation =
+              static_cast<std::uint16_t>(image[o + 2] | (image[o + 3] << 8));
+          const std::uint8_t pan = image[o + 4];
+          const bool empty = (artId == 0 && relKey == 0 && attenuation == 0 && pan == 0);
+          if (empty) {
+            ++zeroRecords;
+            continue;
+          }
+          ++records;
+          if (artId < 93) {
+            ++artInRange;
+            maxArt = std::max(maxArt, static_cast<int>(artId));
+            minArt = std::min(minArt, static_cast<int>(artId));
+          }
+          if (pan <= 127) ++panInRange;
+          if (kits <= 2) {
+            std::printf("      key %2d (midi %2d): art %3u  relUnity %3u  atten %5u  pan %3u\n",
+                        k, 24 + k, artId, relKey, attenuation, pan);
+          }
+        }
+      }
+    }
+  }
+
+  std::printf("\nsongs with a DrumOn     : %zu\n", songsWithDrums);
+  std::printf("kits                    : %zu\n", kits);
+  std::printf("non-empty drum records  : %zu  (empty: %zu)\n", records, zeroRecords);
+  if (records != 0) {
+    std::printf("articulation id in 0..92: %zu / %zu   (range %d..%d)\n", artInRange, records,
+                minArt == 1 << 30 ? -1 : minArt, maxArt);
+    std::printf("pan in 0..127           : %zu / %zu\n", panInRange, records);
+  }
+  const bool confirmed = records > 0 && artInRange * 100 >= records * 95;
+  std::printf("\n%s: the 12x5-byte drum kit layout is %s by the data\n", confirmed ? "CONFIRMED" : "NOT CONFIRMED",
+              confirmed ? "supported" : "NOT supported");
+  return confirmed ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1759,6 +1866,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--drums") {
+    if (argc < 3) {
+      std::printf("error: --drums needs a directory\n");
+      return 2;
+    }
+    return drumReport(fs::path(argv[2]));
   }
   if (arg1 == "--gaps") {
     if (argc < 3) {
