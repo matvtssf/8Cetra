@@ -297,3 +297,30 @@ After, with the same sequence: `987 2629 2765 1787 3478 987 2629 2765 1787 3478 
 0 0 0 0 0` — every note fires, the fade falls monotonically, and past the window it is silence. The
 repeat of the first ten windows is the point: the pattern is identical twice because all of its notes
 now fire, where before only the first did.
+### 8.10.2 The fade was in the wrong place
+
+The first WAV export was the right length — 268.10 s, the declared 4:19 plus 9 s — and ended at full
+volume, with the fade somewhere else entirely. The cause is one line, read at the END of `render()`:
+
+```cpp
+const std::uint64_t start = framesRendered_;
+```
+
+`framesRendered_` is **rewound by a loop length on every wrap during the call**, so reading it
+afterwards gives the position *inside the loop* rather than the position *in the buffer*. A window
+longer than the sequence is exactly the case that wraps, so the fade's origin was wrong for every song
+that loops — which is most of them. Captured at the top of the call instead.
+
+Measured on the real export afterwards:
+
+| second | rms |
+|---|---|
+| 259..260 | 1378.3 |
+| 263..264 | 881.1 |
+| 266..267 | 281.3 |
+| 267..268 | 87.1 |
+| 268..269 | **0.0**, and the last frames are exactly `0 0` |
+
+`tests/playback_window.cpp` [6] renders a **looping** sequence with a window longer than its loop and
+asserts the envelope falls and the tail is silent — the case that was broken, and one the earlier tests
+could not reach because their sequences did not loop.
