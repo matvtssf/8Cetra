@@ -475,6 +475,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         SendMessageW(g_app.list, LB_SETCURSEL, 0, 0);
         loadSong(0);
       }
+      // The list box is the only focusable child, so Windows gives it focus — which means the
+      // transport shortcuts (space, arrows, home, PgUp/PgDn) went to the list and never reached the
+      // window procedure. That read as "the shortcuts are broken". Focus belongs on the main window;
+      // the list is driven by the mouse, and selection is handled in WM_COMMAND.
+      SetFocus(hwnd);
       return 0;
     }
 
@@ -493,6 +498,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         loadSong(sel);
         InvalidateRect(hwnd, nullptr, FALSE);
       }
+      // Clicking the list gives it focus; hand it back so the transport shortcuts keep working.
+      SetFocus(hwnd);
       return 0;
     }
 
