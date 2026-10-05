@@ -124,6 +124,23 @@ class Player {
   void render(std::int16_t* interleaved, std::size_t frames) noexcept;
 
   [[nodiscard]] bool finished() const noexcept { return finished_.load(std::memory_order_relaxed); }
+  // Muted tracks, as a bitmask (tracks 0..63; a song with more simply cannot mute the extra ones).
+  //
+  // ATOMIC, because the interface thread sets it and the audio thread reads it - the same discipline
+  // as the seek and rewind requests, and for the same reason: toggling a mute must NOT rebuild the
+  // Player, because rebuilding restarts the song from the beginning underneath the user's cursor.
+  void setMutedTracks(std::uint64_t mask) noexcept {
+    mutedTracks_.store(mask, std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t mutedTracks() const noexcept {
+    return mutedTracks_.load(std::memory_order_relaxed);
+  }
+  // Takes the track index as the model gives it. An `int` parameter here produced conversion
+  // warnings at every call site, because a track index is unsigned everywhere it comes from.
+  [[nodiscard]] bool isTrackMuted(std::size_t track) const noexcept {
+    return track < 64 && (mutedTracks() & (std::uint64_t{1} << track)) != 0;
+  }
+
   [[nodiscard]] double totalSeconds() const noexcept {
     // The declared window when there is one, because that - not the sequence's own end - is how long
     // the file says the song should play. A transport showing the wrong total is a transport the user
@@ -291,6 +308,7 @@ class Player {
   // The fade used the first one, so it moved whenever the song wrapped, and the exported audio
   // depended on the render chunk size - a difference at exactly the second the fade begins.
   std::uint64_t elapsedFrames_ = 0;
+  std::atomic<std::uint64_t> mutedTracks_{0};
   // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
   std::int32_t loopStartTick_ = 0;
   std::int32_t loopEndTick_ = 0;

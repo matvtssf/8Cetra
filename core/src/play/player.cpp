@@ -621,6 +621,10 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     }
     case CueKind::NoteOn: {
+      // A muted track is heard no more, but it still receives every OTHER cue: muting during a held
+      // note must let that note's NoteOff stop it rather than leaving it ringing, and unmuting
+      // mid-phrase works at once because the track's program, volume and pan never went stale.
+      if (isTrackMuted(cue.track)) break;
       // A drum note is not a pitch: 0xEC switches the track onto a kit, the octave is ignored, and
       // the note's position within its octave selects one of twelve records. The model's key is
       // octave*12 + relative, so the relative part is key % 12 and the drum key is 24 + that.

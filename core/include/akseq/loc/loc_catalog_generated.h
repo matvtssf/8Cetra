@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 93> kCatalog = {{
+inline constexpr std::array<Entry, 99> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -25,6 +25,7 @@ inline constexpr std::array<Entry, 93> kCatalog = {{
     {"help.keys.1", "Space play/stop    Ins insert    Del delete    [ ] transpose (Shift: whole song)", "Space 再生/停止　　Ins 挿入　　Del 削除　　[ ] 移調（Shift で曲全体）"},
     {"help.keys.2", "Ctrl+Z undo    Ctrl+S export PSF    N snap    L loop", "Ctrl+Z 元に戻す　　Ctrl+S PSF書き出し　　N スナップ　　L ループ"},
     {"help.keys.3", "F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit", "F2 表示言語　　F3 タグのコードページ　　Ctrl +/- ズーム　　Ctrl+0 全体表示"},
+    {"help.keys.4", "M mute track    S solo track    F1 this help", "M トラックをミュート　　S トラックをソロ　　F1 このヘルプ"},
     {"help.mouse", "Mouse", "マウス"},
     {"help.mouse.1", "drag a note to change its pitch", "音符をドラッグすると音程が変わります"},
     {"help.mouse.2", "drag a note's right edge to change its length", "音符の右端をドラッグすると長さが変わります"},
@@ -78,6 +79,11 @@ inline constexpr std::array<Entry, 93> kCatalog = {{
     {"status.tempo.refused", "cannot set the tempo: {detail}", "テンポを設定できません: {detail}"},
     {"status.tempo.unchanged", "tempo unchanged", "テンポは変更していません"},
     {"status.tickof", "tick {tick} / {last}", "ティック {tick} / {last}"},
+    {"status.track.muted", "track {track} muted", "トラック {track} をミュートしました"},
+    {"status.track.none", "select a track first: click a row in the arrangement pane", "先にトラックを選んでください: アレンジペインの行をクリック"},
+    {"status.track.solo", "soloing track {track}", "トラック {track} をソロにしました"},
+    {"status.track.solo.off", "solo off", "ソロを解除しました"},
+    {"status.track.unmuted", "track {track} unmuted", "トラック {track} のミュートを解除しました"},
     {"status.transpose.clickfirst", "click a note first, or use shift+[ and shift+] for the whole song", "先に音符をクリックしてください。曲全体は shift+[ と shift+] です"},
     {"status.transpose.note", "note {note}: key {before} -> {after}", "音符 {note}: キー {before} → {after}"},
     {"status.transpose.nothing", "nothing could move", "移動できる音符がありません"},

@@ -112,6 +112,10 @@ struct AppState {
   double playbackSeconds = 0.0;  // the file's `length` tag; 0 means play the sequence to its end
   double fadeSeconds = 0.0;      // the file's `fade` tag
   int selectedTrack = -1;
+  // Mute and solo. Solo is expressed to the Player as "mute everything else" rather than as a second
+  // mode, so the Player needs to know one thing and the two controls cannot disagree.
+  std::uint64_t mutedMask = 0;
+  int soloTrack = -1;
   // -1 means "no note selected", which is a real state and has to be representable: deleting a note
   // leaves nothing selected, and an unsigned sentinel would silently read as event 0 - the first
   // event of the track - so the next keystroke would edit something the user never pointed at.
@@ -240,6 +244,22 @@ const char* tagCodePageName() {
 // so a load and an edit cannot produce different players - which they did: the playback window was
 // added to one path only, and the app honoured the `length` tag after an edit and ignored it on load.
 void rebuildFromModel();
+
+// The mask the Player should use: the tracks the user muted, plus - while something is soloed -
+// every other track.
+[[nodiscard]] std::uint64_t effectiveMuteMask() {
+  std::uint64_t mask = g_app.mutedMask;
+  if (g_app.soloTrack >= 0 && g_app.soloTrack < 64) {
+    mask |= ~(std::uint64_t{1} << g_app.soloTrack);
+  }
+  return mask;
+}
+
+// Pushed to the Player rather than rebuilt. Rebuilding would restart the song, which is the one thing
+// a mute must not do - the user reaches for it while listening.
+void applyMute() {
+  if (g_app.player) g_app.player->setMutedTracks(effectiveMuteMask());
+}
 
 std::string decodeSystemCodePage(std::string_view input) {
   if (input.empty()) return {};
@@ -824,6 +844,9 @@ void rebuildFromModel() {
   playOptions.fadeSeconds = g_app.fadeSeconds;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
   g_app.bankName = g_app.player->bankName();
+  // Mute and solo are per-song state on the Player, not construction options, so they have to be
+  // reapplied to a Player that was just rebuilt - otherwise editing a note would unmute everything.
+  applyMute();
   g_app.scratch.assign(4096, 0);
   PianoRollOptions options;
   options.title = g_app.sourcePath.filename().string();
@@ -1563,10 +1586,22 @@ void drawApp(HWND hwnd, HDC target) {
       }
       DeleteObject(blipBrush);
 
-      SetTextColor(target, selected ? RGB(240, 244, 250) : RGB(150, 158, 176));
-      const std::wstring label = toWide(row.label);
+      SetTextColor(target, g_app.player && g_app.player->isTrackMuted(row.track)
+                               ? RGB(104, 110, 126)
+                               : (g_app.soloTrack == row.track
+                                      ? RGB(255, 214, 140)
+                                      : (selected ? RGB(240, 244, 250) : RGB(150, 158, 176))));
+      // The marker is a PREFIX on the row label rather than a colour alone: the state has to be
+      // visible without knowing which shade means what, and it is the only place mute and solo show.
+      std::string label = row.label;
+      if (g_app.player && g_app.player->isTrackMuted(row.track)) {
+        label = "M  " + label;
+      } else if (g_app.soloTrack == row.track) {
+        label = "S  " + label;
+      }
+      const std::wstring label2 = toWide(label);
       RECT lr{arr.left + 8, y, arrBlockLeft - 12, y + row.height};
-      DrawTextW(target, label.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+      DrawTextW(target, label2.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     }
 
     // The playhead, shared with the lower pane: one position, drawn in both.
@@ -1895,7 +1930,7 @@ void drawApp(HWND hwnd, HDC target) {
     const char* headings[] = {"help.mouse", "help.keys"};
     const std::vector<std::vector<const char*>> entries = {
         {"help.mouse.1", "help.mouse.2", "help.mouse.3", "help.mouse.4"},
-        {"help.keys.1", "help.keys.2", "help.keys.3"},
+        {"help.keys.1", "help.keys.2", "help.keys.3", "help.keys.4"},
     };
 
     const int lineHeight = 20;
@@ -2729,12 +2764,38 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
-        case 'S':
+        case 'S':  // Ctrl+S exports the song; bare S solos the selected track
           if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
             exportEdited();
-            InvalidateRect(hwnd, nullptr, FALSE);
+          } else {
+            const int track = g_app.selectedTrack;
+            if (track < 0 || track >= 64) {
+              showStatus(akseq::loc::tr("status.track.none"));
+            } else {
+              g_app.soloTrack = g_app.soloTrack == track ? -1 : track;
+              applyMute();
+              showStatus(g_app.soloTrack < 0
+                             ? akseq::loc::tr("status.track.solo.off")
+                             : akseq::loc::tr("status.track.solo",
+                                              {{"track", std::to_string(g_app.soloTrack)}}));
+            }
           }
+          InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
+        case 'M': {  // mute or unmute the selected track
+          const int track = g_app.selectedTrack;
+          if (track < 0 || track >= 64) {
+            showStatus(akseq::loc::tr("status.track.none"));
+          } else {
+            g_app.mutedMask ^= (std::uint64_t{1} << track);
+            applyMute();
+            const bool muted = (g_app.mutedMask & (std::uint64_t{1} << track)) != 0;
+            showStatus(akseq::loc::tr(muted ? "status.track.muted" : "status.track.unmuted",
+                                      {{"track", std::to_string(track)}}));
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         case VK_HOME:
           g_app.playTick = 0.0;
           g_app.scrollX = 0;

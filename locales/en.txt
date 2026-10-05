@@ -139,6 +139,11 @@ status.load.failed = load failed: {detail}
 #. Shown in the pane area when a file will not load. It must be impossible to mistake for the app
 #. simply doing nothing, which is what a blank window looks like.
 status.empty = {count} song(s) in {folder} - open one from the list
+status.track.none = select a track first: click a row in the arrangement pane
+status.track.muted = track {track} muted
+status.track.unmuted = track {track} unmuted
+status.track.solo = soloing track {track}
+status.track.solo.off = solo off
 #. The in-app help overlay (F1). The mouse section exists because the most useful controls are the
 #. readouts themselves - the BPM, the meter, the ruler - and nothing else in the app says so.
 help.title = Akao Sequencer - controls
@@ -152,3 +157,4 @@ help.keys = Keyboard
 help.keys.1 = Space play/stop    Ins insert    Del delete    [ ] transpose (Shift: whole song)
 help.keys.2 = Ctrl+Z undo    Ctrl+S export PSF    N snap    L loop
 help.keys.3 = F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit
+help.keys.4 = M mute track    S solo track    F1 this help

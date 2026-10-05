@@ -119,6 +119,7 @@ same list below, over the piano roll:
 | the **BPM** number | type a tempo, then Enter (Escape cancels) |
 | the **meter** (`4/4`) | cycle through the supported meters |
 | the **ruler** above the piano roll | seek there; drag to scrub |
+| a **track row** in the arrangement | select that track for the notation pane |
 
 ### Keyboard
 
@@ -132,6 +133,8 @@ same list below, over the piano roll:
 | `Ctrl+S` | export the edited song as a PSF |
 | `N` | cycle the playhead snap: off → beat → measure |
 | `L` | toggle looping for this song |
+| `M` | mute / unmute the selected track |
+| `S` | solo the selected track (or clear the solo); `Ctrl+S` still exports |
 | `F1` | show the controls overlay (`F1` or `Escape` closes it) |
 | `F2` | switch language: English ↔ Japanese |
 | `F3` | cycle the tag code page: system → Shift-JIS → UTF-8 |

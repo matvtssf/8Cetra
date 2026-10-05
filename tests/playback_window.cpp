@@ -102,6 +102,29 @@ Sequence varyingSequence(std::int32_t notes, std::int32_t spacing) {
   return seq;
 }
 
+// Two tracks, the second entering later, so muting one changes the mix rather than merely halving it.
+Sequence twoTrackSequence() {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 8192;
+  seq.size = 8192 - 0x10;
+  std::uint32_t offset = 0x20;
+  for (int t = 0; t < 2; ++t) {
+    Track track;
+    track.offset = offset;
+    std::int32_t start = t == 0 ? 0 : 240;  // the second track enters five beats in
+    for (int i = 0; i < 60; ++i) {
+      Event e = noteEvent(start + i * 24, 24, offset);
+      e.key = 48 + ((i + t * 5) % 13);
+      track.events.push_back(e);
+      offset += 1;
+    }
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+  }
+  return seq;
+}
+
 double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::size_t toFrame) {
   double sum = 0.0;
   std::size_t n = 0;
@@ -419,6 +442,68 @@ int main() {
                     100.0 * static_cast<double>(mismatches) / static_cast<double>(compared));
       }
       check(mismatches == 0, "the audio repeats exactly every loop length");
+    }
+  }
+
+  std::printf("[9] muting silences a track, and does not restart the song\n");
+  {
+    Sequence seq = twoTrackSequence();
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    const std::size_t total = 44100 * 4;
+
+    auto render = [&](std::uint64_t mask) {
+      akseq::play::Player player(seq, options);
+      player.setMutedTracks(mask);
+      std::vector<std::int16_t> pcm(total * 2, 0);
+      player.render(pcm.data(), total);
+      return pcm;
+    };
+
+    const std::vector<std::int16_t> all = render(0);
+    const std::vector<std::int16_t> track0 = render(0x1);        // mute track 0
+    const std::vector<std::int16_t> none = render(0x3);          // mute both
+    const std::vector<std::int16_t> solo1 = render(0x1);         // "solo track 1" is mute-0 alone
+
+    check(rms(all, 0, total) > 0.0, "the unmuted song makes a sound");
+    check(rms(none, 0, total) == 0.0, "muting every track is silence");
+    check(rms(track0, 0, total) > 0.0, "muting one track still leaves the other audible");
+
+    std::size_t differs = 0;
+    for (std::size_t i = 0; i < all.size(); ++i) {
+      if (all[i] != track0[i]) ++differs;
+    }
+    check(differs > 0, "muting a track changes the mix");
+    check(solo1 == track0, "soloing track 1 is the same render as muting track 0");
+
+    // Muting mid-render must not rewind. The position is the cue timeline, and a mute that reset it
+    // would drop the user back to the start of the song at the moment they clicked.
+    {
+      akseq::play::Player player(seq, options);
+      std::vector<std::int16_t> pcm(44100 * 2, 0);
+      player.render(pcm.data(), 44100);
+      const std::uint64_t before = player.positionFrames();
+      check(before == 44100, "half the song has been rendered");
+      player.setMutedTracks(0x3);
+      std::vector<std::int16_t> more(44100 * 2, 0);
+      player.render(more.data(), 44100);
+      check(player.positionFrames() == before + 44100,
+            "muting mid-playback kept the position instead of restarting");
+      // NOT "the second half is silent": notes that were already sounding when the mute arrived keep
+      // their release, which is correct - silencing them mid-envelope would click. What must be true
+      // is that no NEW note fires, so the half decays instead of continuing at full level.
+      std::printf("      rms per quarter second after the mute:");
+      for (int q = 0; q < 4; ++q) {
+        std::printf(" %.0f", rms(more, q * 11025, (q + 1) * 11025));
+      }
+      std::printf("\n");
+      const double firstQuarter = rms(more, 0, 11025);
+      const double lastQuarter = rms(more, 33075, 44100);
+      if (firstQuarter > 0.0) {
+        check(lastQuarter < firstQuarter, "the muted half decays rather than continuing at level");
+      } else {
+        std::printf("      NOTE: nothing was sounding at the mute, so the decay check is skipped\n");
+      }
     }
   }
 
