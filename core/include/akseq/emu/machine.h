@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace akseq::emu {
@@ -105,6 +107,19 @@ class Machine {
   [[nodiscard]] std::size_t interruptDeliveries() const noexcept { return interruptDeliveries_; }
   [[nodiscard]] std::uint32_t iStat() const noexcept { return iStat_; }
   [[nodiscard]] std::uint32_t iMask() const noexcept { return iMask_; }
+  [[nodiscard]] std::size_t dmaTransfers() const noexcept { return dmaTransfers_; }
+  [[nodiscard]] std::size_t dmaWords() const noexcept { return dmaWords_; }
+  [[nodiscard]] std::size_t vblanks() const noexcept { return vblanks_; }
+
+  // Where is the CPU actually spending its time? A tight polling loop shows up here as a
+  // handful of addresses with enormous counts, which is how we find what a wait is spinning on.
+  [[nodiscard]] std::vector<std::pair<std::uint32_t, std::uint32_t>> hotPcs(
+      std::size_t count) const;
+
+  // Region determines the refresh rate, and the refresh rate is the sequencer's clock — the
+  // PSF spec makes this explicit (dossier 2.3): North America and Japan are 60Hz, Europe 50Hz.
+  void setRefreshRate(unsigned hz) noexcept { refreshHz_ = hz == 50 ? 50u : 60u; }
+  [[nodiscard]] unsigned refreshRate() const noexcept { return refreshHz_; }
 
   // Guest memory, for tests and for reading strings out of the image.
   [[nodiscard]] std::uint8_t read8(std::uint32_t address);
@@ -130,6 +145,24 @@ class Machine {
   }
   [[nodiscard]] std::uint16_t spuStatus() const noexcept;
   void tickSpuTransfer();
+  void tickTimers();
+
+  // --- memory-mapped I/O -------------------------------------------------
+  // The driver polls registers back rather than assuming its writes took effect (see the SPU
+  // note below), so ordinary I/O registers are stored too, not just counted.
+  static constexpr std::uint32_t kIoBase = 0x1F801000u;
+  static constexpr std::uint32_t kIoEnd = 0x1F802000u;
+  static constexpr std::uint32_t kIoSize = kIoEnd - kIoBase;
+  static constexpr std::uint32_t kDmaCh4Madr = 0x1F8010C0u;
+  static constexpr std::uint32_t kDmaCh4Bcr = 0x1F8010C4u;
+  static constexpr std::uint32_t kDmaCh4Chcr = 0x1F8010C8u;
+  static constexpr std::uint32_t kChcrBusy = 0x01000000u;     // bit 24, transfer busy
+  static constexpr std::uint32_t kChcrTrigger = 0x10000000u;  // bit 28, start/trigger
+
+  [[nodiscard]] std::uint32_t ioIndex(std::uint32_t address) const noexcept {
+    return (address - kIoBase) / 2u;
+  }
+  void performSpuDma();
 
   // --- cpu ---------------------------------------------------------------
   void step();
@@ -217,10 +250,20 @@ class Machine {
   static constexpr std::uint16_t kSpuCntTransferBusy = 0x0030u;  // SPUCNT bits 4 and 5
 
   std::array<std::uint16_t, kSpuSize / 2> spuRegs_{};
+  std::array<std::uint16_t, kIoSize / 2> ioRegs_{};
   std::uint32_t spuTransferAddress_ = 0;
   unsigned spuTransferWords_ = 0;
   bool spuTransferActive_ = false;
   std::size_t spuTransferCompletesAt_ = 0;  // cycle count at which the transfer finishes
+  std::size_t dmaTransfers_ = 0;
+  std::size_t dmaWords_ = 0;
+
+  // VBlank (IRQ0) is the sequencer's clock; without it a music driver has nothing to tick on.
+  static constexpr std::size_t kCpuClock = 33868800u;
+  unsigned refreshHz_ = 60;
+  std::size_t nextVblankCycle_ = kCpuClock / 60u;
+  std::size_t vblanks_ = 0;
+  mutable std::unordered_map<std::uint32_t, std::uint32_t> pcSamples_;
 
   bool fatal_ = false;
   std::string fatalReason_;

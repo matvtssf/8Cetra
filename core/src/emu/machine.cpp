@@ -67,10 +67,15 @@ void Machine::reset() {
   callbackDeliveriesSkipped_ = 0;
   interruptDeliveries_ = 0;
   spuRegs_.fill(0);
+  ioRegs_.fill(0);
   spuTransferAddress_ = 0;
   spuTransferWords_ = 0;
   spuTransferActive_ = false;
   spuTransferCompletesAt_ = 0;
+  dmaTransfers_ = 0;
+  dmaWords_ = 0;
+  nextVblankCycle_ = kCpuClock / (refreshHz_ != 0 ? refreshHz_ : 60u);
+  vblanks_ = 0;
   // We HLE the BIOS, so we must also stand in for its boot state. The real kernel leaves
   // interrupts enabled; without this nothing would ever be delivered.
   cop0_[12] = 0x00000001u;  // SR: IEc set
@@ -112,6 +117,7 @@ std::uint16_t Machine::read16(std::uint32_t address) {
     const std::size_t i = p & (kRamSize - 1);
     return readLe16(ram_.data() + i);
   }
+  if (p >= kIoBase && p < 0x1F803000u) return static_cast<std::uint16_t>(readIo(p));
   const std::uint8_t lo = read8(address);
   const std::uint8_t hi = read8(address + 1);
   return static_cast<std::uint16_t>(lo | (hi << 8));
@@ -193,6 +199,19 @@ std::uint32_t Machine::readIo(std::uint32_t address) {
     const unsigned counter = (address - kIoRcntBase) / 0x10;
     if (counter < 3) return static_cast<std::uint32_t>(cycles_ & 0xFFFFu);
   }
+  if (address >= kIoBase && address + 2u <= kIoEnd) {
+    // Logged as well: a polling loop shows up here as a large count, which is how we find out
+    // what a wait helper is actually spinning on.
+    ioAccesses_.push_back(RegisterAccess{address, 0, false, instructionsRun_});
+    const std::uint32_t index = ioIndex(address & ~1u);
+    std::uint32_t value = ioRegs_[index];
+    if (index + 1 < ioRegs_.size()) {
+      value |= static_cast<std::uint32_t>(ioRegs_[index + 1]) << 16;
+    }
+    // A DMA that we complete instantly is never busy by the time it is polled.
+    if ((address & ~1u) == kDmaCh4Chcr) value &= ~kChcrBusy;
+    return value;
+  }
   return 0;
 }
 
@@ -207,16 +226,41 @@ std::uint16_t Machine::spuStatus() const noexcept {
   return status;
 }
 
-// A transfer started by setting SPUCNT bits 4/5 finishes after a short delay, then clears the
-// busy bits and raises the SPU interrupt. Modelling completion rather than returning instantly
-// keeps the ordering a real driver sees.
+// A transfer started by setting SPUCNT bits 4/5 finishes after a short delay and raises the SPU
+// interrupt.
+//
+// It deliberately does NOT clear bits 4/5. The driver's transfer path waits until those bits
+// EQUAL a specific pattern before proceeding:
+//
+//   0x80036BA8  lhu   $v0, 426($a1)     ; read SPUCNT
+//   0x80036BB0  andi  $v0, $v0, 0x0030  ; mask bits 4/5
+//   0x80036BB4  beq   $v0, $a0, +9      ; wait until they equal 0x20 or 0x30
+//
+// Clearing them here made that comparison unsatisfiable, so every transfer ran to its
+// 3841-iteration timeout and the driver printed "SPU:T/O [wait (dmaf clear/W)]".
 void Machine::tickSpuTransfer() {
   if (!spuTransferActive_) return;
   if (cycles_ < spuTransferCompletesAt_) return;
 
   spuTransferActive_ = false;
-  spuRegs_[spuRegisterIndex(kSpuCntAddress)] &= static_cast<std::uint16_t>(~kSpuCntTransferBusy);
   raiseInterrupt(9);
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> Machine::hotPcs(std::size_t count) const {
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> all(pcSamples_.begin(), pcSamples_.end());
+  std::sort(all.begin(), all.end(),
+            [](const auto& a, const auto& b) { return a.second > b.second; });
+  if (all.size() > count) all.resize(count);
+  return all;
+}
+
+void Machine::tickTimers() {
+  const std::size_t frameCycles = kCpuClock / (refreshHz_ != 0 ? refreshHz_ : 60u);
+  while (cycles_ >= nextVblankCycle_) {
+    nextVblankCycle_ += frameCycles;
+    ++vblanks_;
+    raiseInterrupt(0);  // IRQ0, VBLANK
+  }
 }
 
 void Machine::writeIo(std::uint32_t address, std::uint32_t value, unsigned width) {
@@ -251,6 +295,17 @@ void Machine::writeIo(std::uint32_t address, std::uint32_t value, unsigned width
     return;
   }
   ioAccesses_.push_back(RegisterAccess{address, value, true, instructionsRun_});
+
+  // Store the register so it can be read back. The driver polls registers rather than assuming
+  // its writes took effect, so an unreadable register means a timeout (see machine.h).
+  if (address >= kIoBase && address + 2u <= kIoEnd) {
+    const std::uint32_t index = ioIndex(address & ~1u);
+    ioRegs_[index] = static_cast<std::uint16_t>(value & 0xFFFFu);
+    if (width >= 4 && index + 1 < ioRegs_.size()) {
+      ioRegs_[index + 1] = static_cast<std::uint16_t>((value >> 16) & 0xFFFFu);
+    }
+  }
+
   if (address == kIoIStat) {
     iStat_ &= ~value;  // writing one bits acknowledges them
     return;
@@ -266,8 +321,49 @@ void Machine::writeIo(std::uint32_t address, std::uint32_t value, unsigned width
     if (counter < 3 && reg == 0x8) rcntTarget_[counter] = value;
     return;
   }
-  // GPU, DMA and everything else: recorded as an I/O write and ignored. PSF playback is not
-  // permitted to depend on these (dossier 2.6).
+
+  // DMA channel 4 (SPU). Setting the busy or trigger bit starts a transfer; we complete it
+  // immediately, clear the busy bit and raise the DMA interrupt.
+  //
+  // This is the piece the PSF spec named all along: it lists "DMA channel 4 (SPU)" in the
+  // required emulation surface (dossier 2.6), and the driver's own timeout message says
+  // "SPU:T/O [wait (dmaf clear/W)]" — it is waiting for exactly this transfer.
+  if ((address & ~1u) == kDmaCh4Chcr) {
+    const std::uint32_t chcr = ioRegs_[ioIndex(kDmaCh4Chcr)] |
+                               (static_cast<std::uint32_t>(ioRegs_[ioIndex(kDmaCh4Chcr) + 1]) << 16);
+    if ((chcr & (kChcrBusy | kChcrTrigger)) != 0) performSpuDma();
+    return;
+  }
+}
+
+void Machine::performSpuDma() {
+  const std::uint32_t madr = ioRegs_[ioIndex(kDmaCh4Madr)] |
+                             (static_cast<std::uint32_t>(ioRegs_[ioIndex(kDmaCh4Madr) + 1]) << 16);
+  const std::uint32_t bcr = ioRegs_[ioIndex(kDmaCh4Bcr)] |
+                            (static_cast<std::uint32_t>(ioRegs_[ioIndex(kDmaCh4Bcr) + 1]) << 16);
+
+  std::uint32_t words = bcr & 0xFFFFu;
+  if (words == 0) words = 0x10000u;  // a zero block size means the full 64K block
+
+  std::uint32_t source = madr & 0x1FFFFCu;  // always inside RAM
+  for (std::uint32_t i = 0; i < words; ++i) {
+    const std::uint32_t data = read32(source);
+    // The SPU consumes the block as 16-bit halfwords through its transfer data register, and
+    // advances its own transfer address as it goes.
+    spuRegs_[spuRegisterIndex(kSpuTransferData)] = static_cast<std::uint16_t>(data & 0xFFFFu);
+    spuTransferAddress_ = (spuTransferAddress_ + 2u) & 0xFFFFu;
+    spuRegs_[spuRegisterIndex(kSpuTransferData)] = static_cast<std::uint16_t>((data >> 16) & 0xFFFFu);
+    spuTransferAddress_ = (spuTransferAddress_ + 2u) & 0xFFFFu;
+    source += 4;
+  }
+  spuRegs_[spuRegisterIndex(kSpuTransferAddress)] = static_cast<std::uint16_t>(spuTransferAddress_);
+  ++dmaTransfers_;
+  dmaWords_ += static_cast<std::size_t>(words) * 2u;
+
+  // Clear the busy bit (bit 24 lives in the high halfword) and report the interrupt.
+  ioRegs_[ioIndex(kDmaCh4Chcr) + 1] &=
+      static_cast<std::uint16_t>(~((kChcrBusy >> 16) & 0xFFFFu));
+  raiseInterrupt(3);  // IRQ3, the DMA interrupt
 }
 
 std::string Machine::readCString(std::uint32_t address, std::size_t maxLength) {
@@ -867,8 +963,10 @@ RunStats Machine::run(std::size_t maxInstructions) {
 
   for (std::size_t i = 0; i < maxInstructions; ++i) {
     if (fatal_) break;
+    if ((i & 63u) == 0u) ++pcSamples_[pc_];  // sampled so the cost stays negligible
     step();
     tickSpuTransfer();
+    tickTimers();
     // A pending IRQ is delivered as soon as interrupts permit and an event is listening. That
     // mirrors the hardware taking the exception at the first opportunity, and it means an event
     // enabled after the IRQ was raised still fires.

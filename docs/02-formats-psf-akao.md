@@ -907,3 +907,60 @@ written in Phase 0 was right — the omission was ours, not the spec's.
 
 Also consistent: the driver enables `I_MASK = 0x00000009`, i.e. **VBLANK (bit 0) and DMA (bit 3)**.
 The DMA interrupt being enabled now makes sense — it is waiting on a DMA completion.
+
+#### Progress: channel-4 DMA, readable I/O, VBlank, and an instrumented way to find blockers
+
+Four pieces landed, and the last one changes how we debug this.
+
+| Piece | Evidence it works |
+|---|---|
+| **DMA channel 4 (SPU)** | On a CHCR start bit, the block is copied into the SPU transfer data register, the busy bit clears and IRQ3 is raised. Observed: **1 transfer, 32 halfwords into SPU RAM** |
+| **Readable I/O registers** | Ordinary I/O is now stored, not just counted — because the driver polls registers back rather than trusting writes |
+| **VBlank (IRQ0)** | **26 VBlanks over 14.97 M cycles** — 14.97 M / 33.8688 MHz × 60 Hz = 26.5, so the rate is right. The refresh rate comes from the region marker (§2.3) |
+| **Hot-PC sampling** | Answers "where is it actually spinning?" directly |
+
+That last one is the most useful addition. Sampling the PC every 64 instructions shows:
+
+```
+0x800294AC  180166 sample(s)      <- the stall
+0x800110E0     977 sample(s)
+0x800110D0     977 sample(s)
+```
+
+**99% of all execution is one instruction.** That turns "the driver is stuck somewhere" into a
+single address, and it is the method to reach for whenever a wait is suspected.
+
+It also settles a misreading of mine: the flag at `0x80062E08` is set by
+
+```
+0x800293F8  ori   $v0, $zero, 0x0001
+0x80029408  sh    $v0, 196($gp)      ; writes 1 — "sh $2" is $v0, which is 1
+```
+
+so the value is consistent with only two writers (1 to set, 0 to clear). The stall is genuinely
+"the completion callback never runs".
+
+#### A bug of ours, found by reading the wait condition
+
+The transfer path waits for a *specific* SPUCNT value, not for a flag to clear:
+
+```
+0x80036BA8  lhu   $v0, 426($a1)     ; read SPUCNT
+0x80036BB0  andi  $v0, $v0, 0x0030  ; mask bits 4/5
+0x80036BB4  beq   $v0, $a0, +9      ; wait until they EQUAL 0x20 or 0x30
+0x80036BD4  bne   $v0, $a0, -7      ; loop while they differ
+```
+
+Our first SPUCNT model *cleared* bits 4/5 when a transfer "completed", which made that comparison
+unsatisfiable — a self-inflicted timeout. That is fixed, but the driver still times out, so at
+least one more expectation is unmet.
+
+#### Status
+
+Channel-4 DMA, readable I/O registers, VBlank and the sampling instrumentation are all in and
+verified individually. The driver still stalls at `0x800294AC`, with its `SPU:T/O [wait (dmaf
+clear/W)]` message still firing, so the transfer completion path is still not satisfied.
+
+Next: trace the `dmaf` wait specifically. It is not a poll of any I/O address (only 3 distinct I/O
+reads occur, each once) and it is not SPUSTAT (never read), so it is polling memory — and the
+hot-PC method above is how to find which address.

@@ -907,6 +907,13 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
   }
 
   std::printf("syscalls    : %zu executed\n", machine.syscallCount());
+  std::printf("DMA ch4     : %zu transfer(s), %zu halfword(s) into SPU RAM\n",
+              machine.dmaTransfers(), machine.dmaWords());
+  std::printf("VBlank      : %zu at %u Hz\n", machine.vblanks(), machine.refreshRate());
+  std::printf("hot PCs     :\n");
+  for (const auto& [address, count] : machine.hotPcs(8)) {
+    std::printf("  0x%08X  %u sample(s)\n", address, count);
+  }
   std::printf("interrupts  : %zu delivered, %zu callback delivery(s) skipped\n",
               machine.interruptDeliveries(), machine.callbackDeliveriesSkipped());
   std::printf("I_STAT      : 0x%08X   I_MASK: 0x%08X\n", machine.iStat(), machine.iMask());
@@ -982,9 +989,21 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
   // Non-SPU I/O traffic: DMA, timers, the interrupt controller. Tells us what hardware the driver
   // actually depends on, as opposed to what the linker pulled in.
   std::map<std::uint32_t, unsigned> ioWriteHistogram;
+  std::map<std::uint32_t, unsigned> ioReadHistogram;
   for (const auto& access : machine.ioAccesses()) {
     if (access.isWrite) ++ioWriteHistogram[access.address];
+    else ++ioReadHistogram[access.address];
   }
+  std::printf("\nI/O reads   : %zu distinct register(s) polled\n", ioReadHistogram.size());
+  unsigned ioReadShown = 0;
+  for (const auto& [address, count] : ioReadHistogram) {
+    if (ioReadShown++ >= 12) {
+      std::printf("  ... %zu more\n", ioReadHistogram.size() - 12);
+      break;
+    }
+    std::printf("  0x%08X  %u\n", address, count);
+  }
+
   std::printf("\nI/O writes  : %zu total, %zu distinct register(s)\n",
               machine.ioAccesses().size(), ioWriteHistogram.size());
   unsigned ioShown = 0;
