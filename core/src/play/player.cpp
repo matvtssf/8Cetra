@@ -589,7 +589,22 @@ void Player::apply(const Cue& cue) noexcept {
   }
 }
 
-void Player::resetToLoopStart() noexcept {
+void Player::resetToLoopStart() noexcept { resetToFrame(loopStartFrame_); }
+
+void Player::applySeek(std::int32_t tick) noexcept {
+  if (tick < 0) tick = 0;
+  const double framesPerTick = secondsPerTick_ * static_cast<double>(sampleRate_);
+  auto frame = static_cast<std::uint64_t>(static_cast<double>(tick) * framesPerTick);
+  if (frame > totalFrames_) frame = totalFrames_;
+  framesRendered_ = frame;
+  finished_ = false;
+  // Leaving the loop sequence resets the wrap count: it counts how many times playback has come
+  // round since the playhead was last placed.
+  loopCount_ = 0;
+  resetToFrame(frame);
+}
+
+void Player::resetToFrame(std::uint64_t frame) noexcept {
   // Silence everything: the loop re-triggers the section's notes, and any voice that is not
   // re-keyed would otherwise drone through the repeat.
   for (auto& voice : chip_.voices) {
@@ -615,7 +630,7 @@ void Player::resetToLoopStart() noexcept {
                                         : std::array<std::uint8_t, 8>{};
   }
   std::size_t index = 0;
-  while (index < cues_.size() && cues_[index].frame < loopStartFrame_) {
+  while (index < cues_.size() && cues_[index].frame < frame) {
     const Cue& cue = cues_[index];
     switch (cue.kind) {
       case CueKind::Program:
@@ -638,7 +653,14 @@ void Player::resetToLoopStart() noexcept {
 }
 
 void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
-  if (rewindRequested_.exchange(false, std::memory_order_relaxed)) applyRewind();
+  // A seek supersedes a rewind: applying both would place the playhead twice, and the second one
+  // would win for reasons the user cannot see.
+  if (seekRequested_.exchange(false, std::memory_order_relaxed)) {
+    rewindRequested_.store(false, std::memory_order_relaxed);
+    applySeek(seekRequestTick_.load(std::memory_order_relaxed));
+  } else if (rewindRequested_.exchange(false, std::memory_order_relaxed)) {
+    applyRewind();
+  }
 
   // Past the end of the song: silence. Rendering the decaying voices further would leave a drone
   // hanging on the last chord, which is exactly what "the song ended" must not sound like.

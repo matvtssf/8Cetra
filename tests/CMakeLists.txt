@@ -13,7 +13,13 @@ target_compile_definitions(akao_encode PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXT
 add_executable(edit_undo edit_undo.cpp)
 target_link_libraries(edit_undo PRIVATE akseq_core)
 
-foreach(tgt psf_robustness unit_checks akao_encode edit_undo)
+# Arrangement layout for the two-pane editor. No fixtures: it is pure geometry over a
+# Sequence, so it must be provable without a song file.
+add_executable(song_layout song_layout.cpp)
+target_link_libraries(song_layout PRIVATE akseq_core)
+target_link_libraries(edit_undo PRIVATE akseq_core)
+
+foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)
   else()
@@ -25,6 +31,7 @@ endforeach()
 add_test(NAME robustness_psf_container COMMAND psf_robustness)
 add_test(NAME unit_known_answers COMMAND unit_checks)
 add_test(NAME edit_undo COMMAND edit_undo)
+add_test(NAME song_layout COMMAND song_layout)
 
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped

@@ -157,6 +157,14 @@ class Player {
   // underneath a render in progress.
   void rewind() noexcept { rewindRequested_.store(true, std::memory_order_relaxed); }
 
+  // Seek to a tick. A REQUEST, like rewind(): the render thread applies it. Doing it from the UI
+  // thread would rewrite the cue cursor and the per-track state while the device callback is reading
+  // them, which is a data race dressed up as a feature.
+  void seekToTick(std::int32_t tick) noexcept {
+    seekRequestTick_.store(tick, std::memory_order_relaxed);
+    seekRequested_.store(true, std::memory_order_relaxed);
+  }
+
   // The song's own loop point, if the decoder found one (tick), else 0.
   [[nodiscard]] std::uint32_t loopTick() const noexcept { return loopTick_; }
 
@@ -179,6 +187,11 @@ class Player {
   // Re-enter the loop: silence the voices, restore the per-track state as of the loop point, and
   // point the cue cursor at it. Used by render() when the position reaches the loop end.
   void resetToLoopStart() noexcept;
+  // The one implementation of "put the playhead here and restore the state as of that position". A
+  // loop re-entry and a seek are the same operation, so they share it rather than each having a
+  // version that can drift.
+  void resetToFrame(std::uint64_t frame) noexcept;
+  void applySeek(std::int32_t tick) noexcept;
 
   // A VERSION_1_0 drum kit: twelve 5-byte records mapping drum keys 24..35 onto articulations.
   // 0xEC's operand is a relative offset to one of these, and the kit lives in the sequence overlay
@@ -231,6 +244,8 @@ class Player {
   std::uint64_t cuesApplied_ = 0;
   std::atomic<bool> finished_{false};
   std::atomic<bool> rewindRequested_{false};
+  std::atomic<bool> seekRequested_{false};
+  std::atomic<std::int32_t> seekRequestTick_{0};
 };
 
 // Render the whole song (or `maxSeconds`, whichever is shorter) to interleaved stereo PCM. For

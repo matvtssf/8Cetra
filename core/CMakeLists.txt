@@ -15,6 +15,7 @@ set(AKSEQ_CORE_SOURCES
   src/emu/mips.cpp
   src/emu/machine.cpp
   src/view/piano_roll.cpp
+  src/view/song_layout.cpp
   src/edit/song_edit.cpp
   src/edit/undo.cpp
 )

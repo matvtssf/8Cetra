@@ -28,6 +28,7 @@
 #include "akseq/play/player.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
+#include "akseq/view/song_layout.h"
 
 // The WASAPI backend is another workstream's; it is compiled in only when its target exists, so
 // this file links either way. Without it the app still runs and drives the same Player silently,
@@ -53,16 +54,19 @@ using akseq::view::PianoRollOptions;
 namespace {
 
 constexpr int kSidebarWidth = 268;
-constexpr int kHeaderHeight = 52;
+constexpr int kTitleHeight = 26;
+constexpr int kRibbonHeight = 34;
+// Title strip plus the transport ribbon, which sits at the top as specified.
+constexpr int kHeaderHeight = kTitleHeight + kRibbonHeight;
 constexpr int kTransportHeight = 34;
 constexpr int kAxisWidth = 48;
-// Where the roll's x=0 line lands on screen, and where the roll area starts. Drawing and hit
-// testing both go through these, so a click cannot drift away from what was drawn.
-constexpr int kNotesLeft = kSidebarWidth + 12 + kAxisWidth;
-constexpr int kRollTop = kHeaderHeight;
 constexpr unsigned kSampleRate = 44100;  // the SPU's native rate
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr int kPlayTimerMs = 16;
+
+// Snapping for the playhead, at file scope so every seek can name it. The point of one enum and one
+// seek function is that a new call site cannot forget to snap.
+enum class SnapMode { Off, Beat, Measure };
 
 struct AppState {
   fs::path folder;
@@ -102,10 +106,31 @@ struct AppState {
   RECT exportRect{};  // where the transport's Export button was drawn, so the click matches it
   RECT undoRect{};
   RECT redoRect{};
+  RECT playRect{};    // transport ribbon buttons
+  RECT stopRect{};
+  bool draggingPlayhead = false;
+  // Snapping for the playhead. Designed in rather than added later: every seek goes through one
+  // function that applies it, so a snap cannot be forgotten at a new call site.
+  SnapMode snapMode = SnapMode::Off;
   akseq::edit::UndoStack undo;
 
   int scrollX = 0;
   int scrollY = 0;
+
+  // --- two-pane arrangement view (docs/09) ------------------------------------------------
+  // The upper pane lists one row per channel with a zoomed-out region block; the lower pane draws
+  // the selected region(s) in notation. Row selection is by TRACK INDEX, not by screen position, so
+  // it survives scrolling and editing.
+  akseq::view::SongLayout songLayout;
+  std::vector<bool> rowSelected;      // one per track; which regions the lower pane draws
+  RECT arrangementPane{};             // written by paneRects(), read by drawing AND hit-testing
+  RECT notationPane{};
+  int dividerY = 0;                   // client y of the divider's top edge; 0 means "not placed yet"
+  bool draggingDivider = false;
+  int arrangementScrollY = 0;
+  int arrangementScrollX = 0;
+  int arrangementZoom = 100;          // percent, the upper pane's own zoom
+  int notationZoom = 0;               // percent; 0 means "fit the pane", resolved on first paint
 
   bool playing = false;
   double playTick = 0.0;
@@ -138,13 +163,20 @@ COLORREF parseColour(const char* hex) {
   return RGB(r, g, b);
 }
 
-// Screen position of a layout coordinate. One implementation, used by both drawing and hit
-// testing, so a click can never disagree with what the user is looking at.
+// Screen position of a layout coordinate, inside the NOTATION pane. One implementation, used by
+// both drawing and hit testing, so a click can never disagree with what the user is looking at.
+//
+// The notation pane has its own zoom, applied here and nowhere else: the roll is authored at a fixed
+// width, and the pane scales it. A zoom of 0 means "not chosen yet" and is resolved to fit by the
+// paint, so a song opens showing all of itself rather than an arbitrary left-hand slice.
 int noteScreenX(int layoutX) {
-  return kNotesLeft + layoutX - g_app.layout.marginLeft - g_app.scrollX;
+  const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+  const int scaled = layoutX * zoom / 100;
+  return g_app.notationPane.left + 12 + kAxisWidth + scaled - (g_app.layout.marginLeft * zoom / 100) -
+         g_app.scrollX;
 }
 int noteScreenY(int layoutY) {
-  return kRollTop + layoutY - g_app.layout.marginTop - g_app.scrollY;
+  return g_app.notationPane.top + layoutY - g_app.layout.marginTop - g_app.scrollY;
 }
 
 void scanSongs() {
@@ -196,6 +228,10 @@ void stopAudio() {
   g_app.audioRunning = false;
 }
 
+// Defined below, next to the pane geometry it belongs to; declared here because loading a song has
+// to build the arrangement as well as the piano roll.
+void rebuildArrangement(const std::string& title);
+
 bool loadSong(int index) {
   if (index < 0 || index >= static_cast<int>(g_app.songs.size())) return false;
   g_app.loaded = false;
@@ -225,6 +261,13 @@ bool loadSong(int index) {
   PianoRollOptions options;
   options.title = file.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
+  // Build the arrangement too, and select an initial region. Without this the upper pane has no rows
+  // and the lower pane has no selected track, so both panes come up empty - which is what the first
+  // run of the split view looked like.
+  g_app.rowSelected.clear();
+  g_app.selectedTrack = -1;
+  g_app.notationZoom = 0;  // fit the new song's pane on first paint
+  rebuildArrangement(file.filename().string());
 
   // Stop the device before replacing the Player: the render callback holds a pointer to it.
   stopAudio();
@@ -279,6 +322,114 @@ void clampScroll(HWND hwnd) {
 
 void showStatus(std::string text) { g_app.statusMessage = std::move(text); }
 
+// --- two-pane geometry (docs/09) ---------------------------------------------------------
+//
+// One function computes the panes, and both drawing and hit-testing call it. That is deliberate:
+// the divider, the row rectangles and the click handlers must agree to the pixel, and the way that
+// goes wrong is by computing the split twice with slightly different arithmetic.
+constexpr int kDividerHeight = 6;
+constexpr int kMinPaneHeight = 90;
+constexpr int kArrangementRulerHeight = 22;
+// The notation pane's own seek ruler. Clicking or dragging in it moves the playhead, which is what
+// "the indicator line should be clickable to change position" needs in order to be discoverable
+// rather than a puzzle about which pixels count.
+constexpr int kNotationRulerHeight = 16;
+
+struct Panes {
+  RECT arrangement;
+  RECT divider;
+  RECT notation;
+};
+
+Panes paneRects(HWND hwnd) {
+  RECT rc{};
+  GetClientRect(hwnd, &rc);
+  const int top = kHeaderHeight;
+  const int bottom = rc.bottom - kTransportHeight;
+
+  int split = g_app.dividerY;
+  if (split == 0) split = top + (bottom - top) * 42 / 100;  // default: arrangement 42%
+  const int low = top + kMinPaneHeight;
+  const int high = bottom - kDividerHeight - kMinPaneHeight;
+  if (high > low) split = std::clamp(split, low, high);
+  g_app.dividerY = split;  // write back, so dragging cannot push the split out of range
+
+  Panes panes;
+  panes.arrangement = RECT{kSidebarWidth, top, rc.right, split};
+  panes.divider = RECT{kSidebarWidth, split, rc.right, split + kDividerHeight};
+  panes.notation = RECT{kSidebarWidth, split + kDividerHeight, rc.right, bottom};
+  // Cached so the click handlers and the note helpers use exactly the rectangles that were drawn.
+  g_app.arrangementPane = panes.arrangement;
+  g_app.notationPane = panes.notation;
+  return panes;
+}
+
+// Rebuild the arrangement layout and keep the row selection sane. Selection is by track index, so a
+// rebuilt layout cannot invalidate it; only a different song can, and that clears it.
+void rebuildArrangement(const std::string& title) {
+  akseq::view::SongLayoutOptions options;
+  options.blockWidth = std::max(320, 1400);
+  g_app.songLayout = akseq::view::buildSongLayout(g_app.seq, options);
+  if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
+    g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
+    // Open on the first track that actually has notes: opening on an empty channel would make the
+    // lower pane look broken on a song whose first track is silent.
+    for (std::size_t i = 0; i < g_app.seq.tracks.size(); ++i) {
+      if (!g_app.seq.tracks[i].events.empty()) {
+        g_app.rowSelected[i] = true;
+        g_app.selectedTrack = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  (void)title;
+}
+
+std::size_t selectedTrackCount() {
+  std::size_t n = 0;
+  for (bool on : g_app.rowSelected) {
+    if (on) ++n;
+  }
+  return n;
+}
+
+bool isTrackSelected(std::size_t track) {
+  return track < g_app.rowSelected.size() && g_app.rowSelected[track];
+}
+
+// Where a track row is drawn, and which row a client y is in — the two directions of ONE mapping,
+// in one place. The classic failure of a list like this is a click selecting a different row than
+// the one drawn under it, and the way that happens is by deriving the arithmetic twice.
+int arrangementRowScreenY(const akseq::view::TrackRow& row) {
+  return g_app.arrangementPane.top + kArrangementRulerHeight +
+         (row.y - g_app.songLayout.rulerHeight) - g_app.arrangementScrollY;
+}
+
+int arrangementRowAt(int clientY) {
+  const int layoutY =
+      clientY - g_app.arrangementPane.top - kArrangementRulerHeight +
+      g_app.arrangementScrollY + g_app.songLayout.rulerHeight;
+  return akseq::view::trackRowAt(g_app.songLayout, layoutY);
+}
+
+// The INVERSE of noteScreenX: which tick is at this x in the notation pane. Written next to its
+// partner and derived from it, because a seek that lands somewhere other than where the user clicked
+// is exactly the bug that comes from doing this arithmetic twice.
+int tickAtNotationX(int x) {
+  const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+  const int base = g_app.notationPane.left + 12 + kAxisWidth;
+  const int scaled = x - base + (g_app.layout.marginLeft * zoom / 100) + g_app.scrollX;
+  const int layoutX = scaled * 100 / zoom;
+  const double ticksToPixels =
+      g_app.layout.lastTick > 0
+          ? static_cast<double>(g_app.layout.rollWidth) / static_cast<double>(g_app.layout.lastTick)
+          : 0.0;
+  if (ticksToPixels <= 0.0) return 0;
+  const int tick =
+      static_cast<int>((static_cast<double>(layoutX - g_app.layout.marginLeft)) / ticksToPixels);
+  return std::max(tick, 0);
+}
+
 // Rebuild everything that depends on the model. Split from the undo bookkeeping so undoing can
 // reuse it without recording a new history entry (which would make undo itself undoable, forever).
 void rebuildFromModel() {
@@ -293,6 +444,7 @@ void rebuildFromModel() {
   PianoRollOptions options;
   options.title = g_app.sourcePath.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
+  rebuildArrangement(g_app.sourcePath.filename().string());
   g_app.dirty = true;
 }
 
@@ -459,7 +611,7 @@ void drawApp(HWND hwnd, HDC target) {
   FillRect(target, &body, bodyBrush);
   DeleteObject(bodyBrush);
 
-  // --- header ---------------------------------------------------------------
+  // --- title strip ----------------------------------------------------------
   RECT header{kSidebarWidth, 0, width, kHeaderHeight};
   HBRUSH headerBrush = CreateSolidBrush(RGB(28, 32, 42));
   FillRect(target, &header, headerBrush);
@@ -468,7 +620,7 @@ void drawApp(HWND hwnd, HDC target) {
   SetBkMode(target, TRANSPARENT);
   SetTextColor(target, RGB(242, 244, 248));
 
-  HFONT titleFont = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+  HFONT titleFont = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                 DEFAULT_PITCH, L"Segoe UI");
   HGDIOBJ oldFont = SelectObject(target, titleFont);
@@ -479,39 +631,136 @@ void drawApp(HWND hwnd, HDC target) {
                                       .string()
                                 : std::string("Akao Sequencer");
   const std::wstring wideTitle = toWide(title);
-  RECT titleRect{kSidebarWidth + 16, 6, width - 12, 30};
+  RECT titleRect{kSidebarWidth + 14, 3, width - 12, kTitleHeight};
   DrawTextW(target, wideTitle.c_str(), -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
   SelectObject(target, oldFont);
   DeleteObject(titleFont);
 
-  SetTextColor(target, RGB(139, 147, 163));
   HFONT smallFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                 DEFAULT_PITCH, L"Segoe UI");
   oldFont = SelectObject(target, smallFont);
 
-  char detail[256];
-  if (g_app.loaded) {
-    std::snprintf(detail, sizeof(detail),
-                  "%zu note(s)  |  %zu track(s)  |  %llu ticks  |  ppqn %d  |  %.2f bpm  |  "
-                  "loop %s  |  decoded model only",
-                  g_app.layout.noteCount, g_app.layout.trackCount,
-                  static_cast<unsigned long long>(g_app.layout.lastTick), g_app.seq.ppqn,
-                  g_app.player ? g_app.player->effectiveBpm() : 0.0,
-                  g_app.player && g_app.player->hasLoop()
-                      ? (g_app.player->looping() ? "on" : "off")
-                      : "none");
-  } else if (!g_app.loadError.empty()) {
-    std::snprintf(detail, sizeof(detail), "load failed: %s", g_app.loadError.c_str());
-  } else {
-    std::snprintf(detail, sizeof(detail), "%zu song(s) in %s", g_app.songs.size(),
-                  g_app.folder.string().c_str());
+  // --- transport ribbon (docs/09 9.8) ---------------------------------------
+  //
+  // At the top, as specified. It carries the controls and the sequence's OWN tempo and meter, which
+  // the format declares rather than us inferring: 0xE8 for the tempo and 0xFD for the meter, whose
+  // denominator is (ppqn * 4) / ticksPerBeat.
+  {
+    RECT ribbon{kSidebarWidth, kTitleHeight, width, kHeaderHeight};
+    HBRUSH ribbonBrush = CreateSolidBrush(RGB(34, 39, 51));
+    FillRect(target, &ribbon, ribbonBrush);
+    DeleteObject(ribbonBrush);
+
+    const int buttonH = 22;
+    const int buttonY = kTitleHeight + (kRibbonHeight - buttonH) / 2;
+    int cursorX = kSidebarWidth + 12;
+
+    auto drawTransportButton = [&](int w, bool enabled) -> RECT {
+      RECT r{cursorX, buttonY, cursorX + w, buttonY + buttonH};
+      HBRUSH b = CreateSolidBrush(enabled ? RGB(58, 68, 90) : RGB(40, 45, 56));
+      FillRect(target, &r, b);
+      DeleteObject(b);
+      cursorX += w + 6;
+      return r;
+    };
+
+    // Play / pause: a triangle when stopped, two bars when playing. Drawn rather than a glyph
+    // because a missing font character turns a transport into a box.
+    g_app.playRect = drawTransportButton(34, true);
+    {
+      HBRUSH ink = CreateSolidBrush(g_app.playing ? RGB(255, 176, 96) : RGB(150, 226, 170));
+      const int cx = (g_app.playRect.left + g_app.playRect.right) / 2;
+      const int cy = (g_app.playRect.top + g_app.playRect.bottom) / 2;
+      if (g_app.playing) {
+        RECT a{cx - 5, cy - 6, cx - 2, cy + 6};
+        RECT b{cx + 2, cy - 6, cx + 5, cy + 6};
+        FillRect(target, &a, ink);
+        FillRect(target, &b, ink);
+      } else {
+        POINT tri[3] = {{cx - 4, cy - 6}, {cx - 4, cy + 6}, {cx + 6, cy}};
+        HGDIOBJ pen = SelectObject(target, GetStockObject(NULL_PEN));
+        HGDIOBJ brush = SelectObject(target, ink);
+        Polygon(target, tri, 3);
+        SelectObject(target, brush);
+        SelectObject(target, pen);
+      }
+      DeleteObject(ink);
+    }
+
+    // Stop: a square, and it rewinds — "stop" that only pauses is a pause button with two names.
+    g_app.stopRect = drawTransportButton(30, g_app.loaded);
+    {
+      HBRUSH ink = CreateSolidBrush(RGB(220, 128, 128));
+      const int cx = (g_app.stopRect.left + g_app.stopRect.right) / 2;
+      const int cy = (g_app.stopRect.top + g_app.stopRect.bottom) / 2;
+      RECT sq{cx - 5, cy - 5, cx + 5, cy + 5};
+      FillRect(target, &sq, ink);
+      DeleteObject(ink);
+    }
+
+    const double ticksPerSecond = g_app.ticksPerFrame * static_cast<double>(kSampleRate);
+    const double seconds = ticksPerSecond > 0.0 ? g_app.playTick / ticksPerSecond : 0.0;
+    const double totalSeconds =
+        (g_app.player && ticksPerSecond > 0.0) ? g_app.player->totalSeconds() : 0.0;
+
+    char readout[256];
+    std::snprintf(readout, sizeof(readout),
+                  "%02d:%05.2f / %02d:%05.2f    tick %llu / %llu    %.2f bpm    ",
+                  static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
+                  static_cast<int>(totalSeconds) / 60,
+                  totalSeconds - 60.0 * (static_cast<int>(totalSeconds) / 60),
+                  static_cast<unsigned long long>(g_app.playTick),
+                  static_cast<unsigned long long>(g_app.layout.lastTick),
+                  g_app.player ? g_app.player->effectiveBpm() : 0.0);
+    SetTextColor(target, RGB(226, 232, 242));
+    RECT readoutRect{cursorX, kTitleHeight, cursorX + 430, kHeaderHeight};
+    DrawTextW(target, toWide(readout).c_str(), -1, &readoutRect,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    cursorX += 434;
+
+    // Meter, from the sequence's own 0xFD. Numerator is beatsPerMeasure; the denominator is the
+    // reference implementation's (ppqn * 4) / ticksPerBeat.
+    char meter[32] = "meter n/a";
+    if (g_app.loaded && g_app.songLayout.firstTicksPerBeat > 0) {
+      const int denom = (g_app.seq.ppqn * 4) / g_app.songLayout.firstTicksPerBeat;
+      std::snprintf(meter, sizeof(meter), "%d/%d", g_app.songLayout.firstBeatsPerMeasure, denom);
+    }
+    SetTextColor(target, RGB(168, 210, 176));
+    RECT meterRect{cursorX, kTitleHeight, cursorX + 70, kHeaderHeight};
+    DrawTextW(target, toWide(meter).c_str(), -1, &meterRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    cursorX += 74;
+
+    if (g_app.player && g_app.player->hasLoop()) {
+      const std::string loopText =
+          std::string("loop ") + (g_app.player->looping() ? "on" : "off");
+      SetTextColor(target, g_app.player->looping() ? RGB(226, 196, 140) : RGB(126, 134, 152));
+      RECT loopRect{cursorX, kTitleHeight, cursorX + 80, kHeaderHeight};
+      DrawTextW(target, toWide(loopText).c_str(), -1, &loopRect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+      cursorX += 84;
+    }
+
+    const char* snapText = g_app.snapMode == SnapMode::Off     ? "snap off"
+                           : g_app.snapMode == SnapMode::Beat ? "snap beat"
+                                                             : "snap measure";
+    SetTextColor(target, g_app.snapMode == SnapMode::Off ? RGB(126, 134, 152) : RGB(180, 196, 226));
+    RECT snapRect{cursorX, kTitleHeight, cursorX + 110, kHeaderHeight};
+    DrawTextW(target, toWide(snapText).c_str(), -1, &snapRect,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
   }
-  const std::wstring wideDetail = toWide(detail);
-  RECT detailRect{kSidebarWidth + 16, 30, width - 12, kHeaderHeight - 4};
-  DrawTextW(target, wideDetail.c_str(), -1, &detailRect,
-            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+  if (!g_app.loaded) {
+    SetTextColor(target, RGB(139, 147, 163));
+    RECT detailRect{kSidebarWidth + 14, kHeaderHeight + 6, width - 12, kHeaderHeight + 26};
+    const std::string message = !g_app.loadError.empty()
+                                    ? ("load failed: " + g_app.loadError)
+                                    : (std::to_string(g_app.songs.size()) + " song(s) in " +
+                                       g_app.folder.string());
+    DrawTextW(target, toWide(message).c_str(), -1, &detailRect,
+              DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+  }
 
   // --- sidebar heading ------------------------------------------------------
   SetTextColor(target, RGB(120, 128, 145));
@@ -522,14 +771,187 @@ void drawApp(HWND hwnd, HDC target) {
 
   if (!g_app.loaded) return;
 
-  // --- roll -----------------------------------------------------------------
-  const int rollTop = kHeaderHeight;
-  const int rollViewH = visibleRollHeight(hwnd);
-  const int rollViewW = visibleRollWidth(hwnd);
-  const int originX = kSidebarWidth + 12;
+  // --- two-pane arrangement view (docs/09) ----------------------------------
+  const Panes panes = paneRects(hwnd);
+  const RECT arr = panes.arrangement;
+  const RECT nota = panes.notation;
 
-  // Pitch axis, drawn fixed on the left of the roll viewport.
-  const int axisW = 48;
+  // ==================== UPPER PANE: the track list ====================
+  {
+    HBRUSH arrBrush = CreateSolidBrush(RGB(21, 24, 31));
+    FillRect(target, &arr, arrBrush);
+    DeleteObject(arrBrush);
+
+    const int rulerBottom = arr.top + kArrangementRulerHeight;
+    RECT ruler{arr.left, arr.top, arr.right, rulerBottom};
+    HBRUSH rulerBrush = CreateSolidBrush(RGB(30, 34, 44));
+    FillRect(target, &ruler, rulerBrush);
+    DeleteObject(rulerBrush);
+
+    // The block column: the whole song fitted to the pane, scaled by THIS pane's own zoom. The
+    // region block is a summary, so fitting it is the default and zoom is what makes it wider than
+    // the pane and needing the horizontal scroll.
+    const int arrBlockLeft = arr.left + g_app.songLayout.labelWidth + 6;
+    const int arrBlockAvail = std::max(static_cast<int>(arr.right - arrBlockLeft - 10), 40);
+    const int blockW = std::max(g_app.songLayout.blockWidth, 1);
+    const double blockScale =
+        (static_cast<double>(arrBlockAvail) * g_app.arrangementZoom / 100.0) / blockW;
+    const auto arrX = [&](float blockX) {
+      return arrBlockLeft + static_cast<int>(static_cast<double>(blockX) * blockScale) -
+             g_app.arrangementScrollX;
+    };
+
+    HRGN arrClip = CreateRectRgn(arr.left, arr.top, arr.right, arr.bottom);
+    SelectClipRgn(target, arrClip);
+
+    // Ruler: the sequence's own measure markers, which carry absolute bar numbers.
+    SetTextColor(target, RGB(150, 158, 176));
+    int lastLabelX = -1000;
+    for (const auto& mark : g_app.songLayout.measures) {
+      const int x = arrX(static_cast<float>(mark.x));
+      if (x < arrBlockLeft - 2) continue;
+      if (x > arr.right) break;
+      RECT line{x, rulerBottom - 7, x + 1, rulerBottom};
+      HBRUSH b = CreateSolidBrush(RGB(74, 84, 104));
+      FillRect(target, &line, b);
+      DeleteObject(b);
+      if (x - lastLabelX >= 30) {
+        char label[16];
+        std::snprintf(label, sizeof(label), "%s%d", mark.labelled ? "" : "~", mark.number);
+        const std::wstring w = toWide(label);
+        RECT lr{x + 3, arr.top, x + 60, rulerBottom - 8};
+        DrawTextW(target, w.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        lastLabelX = x;
+      }
+    }
+
+    // One row per channel: the number, then the compressed whole-track summary.
+    const int rowTop = rulerBottom;
+    for (const auto& row : g_app.songLayout.rows) {
+      const int y = arrangementRowScreenY(row);
+      if (y + row.height < rowTop || y > arr.bottom) continue;
+      const bool selected = isTrackSelected(row.track);
+
+      RECT labelRect{arr.left, y, arrBlockLeft - 6, y + row.height};
+      HBRUSH lb = CreateSolidBrush(selected ? RGB(44, 54, 74) : RGB(25, 28, 36));
+      FillRect(target, &labelRect, lb);
+      DeleteObject(lb);
+
+      RECT blockRect{arrBlockLeft, y + 2,
+                     arrBlockLeft + std::max(static_cast<int>(blockW * blockScale), 8),
+                     y + row.height - 3};
+      if (blockRect.right > arr.right) blockRect.right = arr.right;
+      HBRUSH bb = CreateSolidBrush(selected ? RGB(30, 36, 48) : RGB(25, 28, 36));
+      FillRect(target, &blockRect, bb);
+      DeleteObject(bb);
+
+      // The blips. A summary that rounded notes away would lie about which parts are dense, so
+      // song_layout guarantees each is at least a pixel wide.
+      HBRUSH blipBrush = CreateSolidBrush(selected ? RGB(126, 186, 255) : RGB(92, 106, 130));
+      for (const auto& blip : row.block.blips) {
+        const int x0 = arrX(blip.left);
+        int x1 = arrX(blip.right);
+        if (x1 <= x0) x1 = x0 + 1;
+        if (x1 < blockRect.left || x0 > blockRect.right) continue;
+        RECT r{std::max(x0, static_cast<int>(blockRect.left)),
+               y + 2 + static_cast<int>(blip.top),
+               std::min(x1, static_cast<int>(blockRect.right)),
+               y + 3 + static_cast<int>(blip.bottom)};
+        if (r.bottom <= r.top) r.bottom = r.top + 1;
+        FillRect(target, &r, blipBrush);
+      }
+      DeleteObject(blipBrush);
+
+      SetTextColor(target, selected ? RGB(240, 244, 250) : RGB(150, 158, 176));
+      const std::wstring label = toWide(row.label);
+      RECT lr{arr.left + 8, y, arrBlockLeft - 12, y + row.height};
+      DrawTextW(target, label.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    }
+
+    // The playhead, shared with the lower pane: one position, drawn in both.
+    {
+      const double ticksToBlockPixels = blockW / static_cast<double>(
+          std::max<std::uint32_t>(g_app.songLayout.lastTick, 1));
+      const int x = arrX(static_cast<float>(g_app.playTick * ticksToBlockPixels));
+      if (x >= arr.left && x <= arr.right) {
+        RECT ph{x, rulerBottom, x + 2, arr.bottom};
+        HBRUSH b = CreateSolidBrush(RGB(255, 96, 96));
+        FillRect(target, &ph, b);
+        DeleteObject(b);
+      }
+    }
+
+    SelectClipRgn(target, nullptr);
+    DeleteObject(arrClip);
+  }
+
+  // ==================== THE DIVIDER ====================
+  {
+    HBRUSH db = CreateSolidBrush(RGB(52, 60, 76));
+    FillRect(target, &panes.divider, db);
+    DeleteObject(db);
+    // A grip, so it reads as draggable rather than as a gap between two panes.
+    const int midX = (panes.divider.left + panes.divider.right) / 2;
+    RECT grip{midX - 26, panes.divider.top + 2, midX + 26, panes.divider.bottom - 2};
+    HBRUSH gb = CreateSolidBrush(RGB(92, 104, 128));
+    FillRect(target, &grip, gb);
+    DeleteObject(gb);
+  }
+
+  // ==================== LOWER PANE: notation ====================
+  const int rollTop = nota.top + kNotationRulerHeight;
+  const int rollViewH = std::max(static_cast<int>(nota.bottom - nota.top), 1);
+  const int originX = nota.left + 12;
+  const int axisW = kAxisWidth;
+  const int rollViewW = std::max(static_cast<int>(nota.right - (originX + axisW)), 1);
+
+  // Resolve "fit the pane" before anything is measured: a song should open showing all of itself.
+  if (g_app.notationZoom <= 0 && g_app.layout.rollWidth > 0) {
+    const int available = std::max(static_cast<int>(nota.right - (nota.left + 12 + kAxisWidth)), 100);
+    g_app.notationZoom = std::clamp(available * 100 / std::max(g_app.layout.rollWidth, 1), 5, 400);
+  }
+
+  // Ticks -> pixels for the notation pane, computed once and used by the seek ruler AND the
+  // playhead, so the two cannot disagree about where a tick is.
+  const double ticksToPixels =
+      g_app.layout.lastTick > 0
+          ? static_cast<double>(g_app.layout.rollWidth) / static_cast<double>(g_app.layout.lastTick)
+          : 0.0;
+
+  // Seek ruler. Click or drag here to move the playhead.
+  {
+    RECT seekRuler{nota.left, nota.top, nota.right, rollTop};
+    HBRUSH rb = CreateSolidBrush(RGB(30, 34, 44));
+    FillRect(target, &seekRuler, rb);
+    DeleteObject(rb);
+
+    HFONT rulerFont = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH, L"Segoe UI");
+    HGDIOBJ previous = SelectObject(target, rulerFont);
+    int lastX = -1000;
+    for (const auto& mark : g_app.songLayout.measures) {
+      const int x =
+          noteScreenX(g_app.layout.marginLeft + static_cast<int>(mark.tick * ticksToPixels));
+      if (x < originX + axisW - 40 || x > nota.right) continue;
+      RECT line{x, rollTop - 5, x + 1, rollTop};
+      HBRUSH b = CreateSolidBrush(RGB(70, 80, 100));
+      FillRect(target, &line, b);
+      DeleteObject(b);
+      if (x - lastX >= 34) {
+        SetTextColor(target, RGB(140, 148, 166));
+        char label[16];
+        std::snprintf(label, sizeof(label), "%d", mark.number);
+        RECT lr{x + 3, nota.top, x + 50, rollTop - 4};
+        DrawTextW(target, toWide(label).c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        lastX = x;
+      }
+    }
+    SelectObject(target, previous);
+    DeleteObject(rulerFont);
+  }
+
+  // Pitch axis, drawn fixed on the left of the notation viewport.
   RECT axisRect{originX, rollTop, originX + axisW, rollTop + rollViewH};
   HBRUSH axisBrush = CreateSolidBrush(RGB(24, 27, 34));
   FillRect(target, &axisRect, axisBrush);
@@ -561,9 +983,9 @@ void drawApp(HWND hwnd, HDC target) {
     DrawTextW(target, w.c_str(), -1, &lr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
   }
 
-  // Bar grid.
+  // Bar grid. Through the same helper the notes use, so the grid and the notes cannot drift apart.
   for (const auto& g : g_app.layout.grid) {
-    const int x = originX + axisW + g.x - g_app.layout.marginLeft - g_app.scrollX;
+    const int x = noteScreenX(g.x);
     if (x < originX + axisW || x > originX + axisW + rollViewW) continue;
     RECT line{x, rollTop, x + 1, rollTop + rollViewH};
     HBRUSH b = CreateSolidBrush(RGB(30, 36, 49));
@@ -573,12 +995,20 @@ void drawApp(HWND hwnd, HDC target) {
 
   // Notes, clipped to the viewport. Drawn through the same helpers hit testing uses.
   for (const auto& note : g_app.layout.notes) {
+    // The lower pane draws only the SELECTED regions (docs/09). With one channel selected that is
+    // the point of the arrangement view: work on a single part without the others in the way. With
+    // several selected they are drawn together, distinguished by the per-channel colour.
+    if (!isTrackSelected(note.track)) continue;
     const int x = noteScreenX(note.x);
     const int w = std::max(note.w, 2);
-    if (x + w < kNotesLeft || x > kNotesLeft + rollViewW) continue;
+    // Culled against the NOTATION pane, not against the window. These two checks still used the
+    // old single-pane constants (kRollTop = the header height), so everything below y = 52 + pane
+    // height was skipped and the lower pane drew its grid and nothing else.
+    const int notesLeft = originX + axisW;
+    if (x + w < notesLeft || x > notesLeft + rollViewW) continue;
     const int y = noteScreenY(note.y);
     const int h = std::max(note.h, 2);
-    if (y + h < kRollTop || y > kRollTop + rollViewH) continue;
+    if (y + h < rollTop || y > rollTop + rollViewH) continue;
     RECT nr{x, y, x + w, y + h};
     HBRUSH b = CreateSolidBrush(parseColour(akseq::view::trackColour(note.track)));
     FillRect(target, &nr, b);
@@ -606,14 +1036,12 @@ void drawApp(HWND hwnd, HDC target) {
   DeleteObject(tinyFont);
 
   // --- playhead -------------------------------------------------------------
-  // Positioned from the layout's own tick scale, so it lines up with the bar grid exactly.
-  const double ticksToPixels =
-      g_app.layout.lastTick > 0
-          ? static_cast<double>(g_app.layout.rollWidth) / static_cast<double>(g_app.layout.lastTick)
-          : 0.0;
-  const int playX = kNotesLeft + static_cast<int>(g_app.playTick * ticksToPixels) - g_app.scrollX;
-  if (playX >= kNotesLeft && playX <= kNotesLeft + rollViewW) {
-    RECT ph{playX, kRollTop, playX + 2, kRollTop + rollViewH};
+  // Positioned from the layout's own tick scale (computed once, above), so it lines up with the bar
+  // grid and with the seek ruler exactly.
+  const int playX = noteScreenX(g_app.layout.marginLeft +
+                                static_cast<int>(g_app.playTick * ticksToPixels));
+  if (playX >= g_app.notationPane.left && playX <= g_app.notationPane.right) {
+    RECT ph{playX, rollTop, playX + 2, rollTop + rollViewH};
     HBRUSH b = CreateSolidBrush(RGB(255, 96, 96));
     FillRect(target, &ph, b);
     DeleteObject(b);
@@ -711,6 +1139,45 @@ void paintWindow(HWND hwnd) {
   EndPaint(hwnd, &ps);
 }
 
+void stopTransport(HWND hwnd) {
+  if (!g_app.loaded || g_app.player == nullptr) return;
+  // Stop means stop: rewind to the loop start AND silence. A button that only pauses is a pause
+  // button with two names, and the user asked for play / stop / pause as three things.
+  g_app.playing = false;
+  stopAudio();
+  KillTimer(hwnd, kPlayTimer);
+  g_app.player->rewind();
+  g_app.playTick = 0;
+  showStatus("stopped");
+  InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Seek the playhead to a tick, honouring the snap mode. Seeks are expressed in ticks so they survive
+// zoom and scroll, and so a snap lands on a musical position rather than a pixel.
+void seekToTick(std::int32_t tick) {
+  if (!g_app.loaded || g_app.player == nullptr) return;
+  const std::int32_t last = static_cast<std::int32_t>(g_app.layout.lastTick);
+  tick = std::clamp(tick, 0, std::max(last, 0));
+  if (g_app.snapMode != SnapMode::Off) {
+    std::int32_t step = 1;
+    if (g_app.snapMode == SnapMode::Beat) {
+      step = g_app.songLayout.firstTicksPerBeat > 0 ? g_app.songLayout.firstTicksPerBeat
+                                                    : g_app.seq.ppqn;
+    } else if (g_app.snapMode == SnapMode::Measure) {
+      const int perBeat = g_app.songLayout.firstTicksPerBeat > 0 ? g_app.songLayout.firstTicksPerBeat
+                                                                 : g_app.seq.ppqn;
+      const int beats = g_app.songLayout.firstBeatsPerMeasure > 0
+                            ? g_app.songLayout.firstBeatsPerMeasure
+                            : 4;
+      step = perBeat * beats;
+    }
+    if (step > 0) tick = (tick / step) * step;
+  }
+  g_app.player->seekToTick(tick);
+  g_app.playTick = tick;
+  InvalidateRect(nullptr, nullptr, FALSE);
+}
+
 void togglePlay(HWND hwnd) {
   if (!g_app.loaded || g_app.player == nullptr) return;
   g_app.playing = !g_app.playing;
@@ -783,10 +1250,27 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         }
         if (g_app.player->finished()) g_app.player->rewind();
         g_app.playTick = static_cast<double>(g_app.player->positionFrames()) * g_app.ticksPerFrame;
-        const double rel = g_app.playTick;
-        if (rel < g_app.scrollX || rel > g_app.scrollX + visibleRollWidth(hwnd) - 40) {
-          g_app.scrollX = static_cast<int>(rel) - visibleRollWidth(hwnd) / 3;
-          clampScroll(hwnd);
+        // Follow the playhead. `playTick` is in TICKS and `scrollX` is in PIXELS, so the two are
+        // converted here rather than compared: the previous version compared a tick count against a
+        // pixel scroll and assigned one from the other, which threw the view somewhere arbitrary the
+        // moment playback started. Same family as the loop point that was a byte offset in a tick
+        // variable - two numbers that both mean "a position" and do not mean the same units.
+        {
+          const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+          const double ttp =
+              g_app.layout.lastTick > 0
+                  ? static_cast<double>(g_app.layout.rollWidth) /
+                        static_cast<double>(g_app.layout.lastTick)
+                  : 0.0;
+          const int margin = g_app.layout.marginLeft * zoom / 100;
+          const int playPixels =
+              static_cast<int>((g_app.layout.marginLeft + g_app.playTick * ttp) * zoom / 100) - margin;
+          const int viewWidth = visibleRollWidth(hwnd);
+          const int onScreen = playPixels - g_app.scrollX;
+          if (onScreen < 0 || onScreen > viewWidth - 40) {
+            g_app.scrollX = playPixels - viewWidth / 3;
+            clampScroll(hwnd);
+          }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
       }
@@ -796,6 +1280,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      const Panes panes = paneRects(hwnd);
       auto hit = [&](const RECT& r) {
         return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
       };
@@ -814,7 +1299,56 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
-      if (x >= kNotesLeft && y >= kRollTop && g_app.loaded) {
+      // The divider drags.
+      // Transport ribbon: play/pause and stop.
+      if (hit(g_app.playRect)) {
+        togglePlay(hwnd);
+        return 0;
+      }
+      if (hit(g_app.stopRect)) {
+        stopTransport(hwnd);
+        return 0;
+      }
+      // The notation pane's seek ruler: click or drag to move the playhead. Snapping is applied by
+      // seekToTick, so there is one place it can be forgotten and it is not here.
+      {
+        RECT seekRuler{g_app.notationPane.left, g_app.notationPane.top,
+                       g_app.notationPane.right, g_app.notationPane.top + kNotationRulerHeight};
+        if (g_app.loaded && hit(seekRuler)) {
+          g_app.draggingPlayhead = true;
+          SetCapture(hwnd);
+          seekToTick(tickAtNotationX(x));
+          return 0;
+        }
+      }
+      if (hit(panes.divider)) {
+        g_app.draggingDivider = true;
+        SetCapture(hwnd);
+        return 0;
+      }
+      // Upper pane: clicking a region selects that region. Shift adds it to the selection, which is
+      // what makes the lower pane draw several channels at once.
+      if (g_app.loaded && hit(g_app.arrangementPane)) {
+        const int index = arrangementRowAt(y);
+        if (index >= 0) {
+          const std::size_t track =
+              g_app.songLayout.rows[static_cast<std::size_t>(index)].track;
+          const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+          if (!shift) std::fill(g_app.rowSelected.begin(), g_app.rowSelected.end(), false);
+          g_app.rowSelected[track] = shift ? !g_app.rowSelected[track] : true;
+          g_app.selectedTrack = static_cast<int>(track);
+          g_app.selectedEvent = 0;
+          char buffer[160];
+          std::snprintf(buffer, sizeof(buffer), "channel %zu%s  -  %zu channel(s) shown",
+                        track + 1, shift ? " toggled" : " selected", selectedTrackCount());
+          showStatus(buffer);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        SetFocus(hwnd);
+        return 0;
+      }
+      // Lower pane: pick a note in the selected region(s).
+      if (g_app.loaded && hit(g_app.notationPane)) {
         pickNote(x, y);
         InvalidateRect(hwnd, nullptr, FALSE);
       }
@@ -822,10 +1356,52 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
     }
 
+    case WM_MOUSEMOVE:
+      if (g_app.draggingDivider) {
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        g_app.dividerY = y;
+        paneRects(hwnd);  // clamps and caches, so drawing and hit-testing stay in step while dragging
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (g_app.draggingPlayhead) {
+        seekToTick(tickAtNotationX(static_cast<int>(static_cast<short>(LOWORD(lParam)))));
+        return 0;
+      }
+      return 0;
+
+    case WM_LBUTTONUP:
+      if (g_app.draggingDivider) {
+        g_app.draggingDivider = false;
+        ReleaseCapture();
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      if (g_app.draggingPlayhead) {
+        g_app.draggingPlayhead = false;
+        ReleaseCapture();
+      }
+      return 0;
+
     case WM_MOUSEWHEEL: {
       const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
       const int steps = delta / WHEEL_DELTA;
-      if ((GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0) {
+      // Which pane the pointer is over decides what scrolls. The wheel following the pointer is
+      // what makes two independently scrollable panes usable rather than a guessing game.
+      POINT cursor{static_cast<LONG>(static_cast<short>(LOWORD(lParam))),
+                   static_cast<LONG>(static_cast<short>(HIWORD(lParam)))};
+      ScreenToClient(hwnd, &cursor);
+      const bool overArrangement =
+          cursor.y >= g_app.arrangementPane.top && cursor.y < g_app.arrangementPane.bottom &&
+          cursor.x >= g_app.arrangementPane.left;
+      if (overArrangement) {
+        if ((GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0) {
+          g_app.arrangementScrollX -= steps * 60;
+          if (g_app.arrangementScrollX < 0) g_app.arrangementScrollX = 0;
+        } else {
+          g_app.arrangementScrollY -= steps * g_app.songLayout.rowHeight;
+          if (g_app.arrangementScrollY < 0) g_app.arrangementScrollY = 0;
+        }
+      } else if ((GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0) {
         g_app.scrollX -= steps * 90;
       } else {
         g_app.scrollY -= steps * 48;
@@ -837,6 +1413,24 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_KEYDOWN: {
       switch (wParam) {
+        case 'N': {  // cycle the playhead snap: off -> beat -> measure
+          switch (g_app.snapMode) {
+            case SnapMode::Off:
+              g_app.snapMode = SnapMode::Beat;
+              showStatus("snap: beat");
+              break;
+            case SnapMode::Beat:
+              g_app.snapMode = SnapMode::Measure;
+              showStatus("snap: measure");
+              break;
+            case SnapMode::Measure:
+              g_app.snapMode = SnapMode::Off;
+              showStatus("snap: off");
+              break;
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         case 'L':  // toggle song looping - a per-song property, and a user choice
           if (g_app.player) {
             if (!g_app.player->hasLoop()) {
@@ -873,6 +1467,36 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             InvalidateRect(hwnd, nullptr, FALSE);
           }
           return 0;
+        case VK_OEM_PLUS:   // '=' / '+'
+        case VK_OEM_MINUS:  // '-' / '_'
+        case '0': {
+          // Zoom, one control per pane as specified. Ctrl+Shift zooms the ARRANGEMENT (its block
+          // summaries get wider); Ctrl alone zooms the notation; Ctrl+0 fits the notation to the
+          // pane again.
+          const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+          if (!ctrl) return 0;
+          const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+          if (wParam == '0') {
+            g_app.notationZoom = 0;
+            showStatus("notation zoom: fit to pane");
+          } else {
+            const int step = (wParam == VK_OEM_PLUS) ? 10 : -10;
+            if (shift) {
+              g_app.arrangementZoom = std::clamp(g_app.arrangementZoom + step, 25, 800);
+              char b[96];
+              std::snprintf(b, sizeof(b), "arrangement zoom: %d%%", g_app.arrangementZoom);
+              showStatus(b);
+            } else {
+              const int current = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+              g_app.notationZoom = std::clamp(current + step, 5, 400);
+              char b[96];
+              std::snprintf(b, sizeof(b), "notation zoom: %d%%", g_app.notationZoom);
+              showStatus(b);
+            }
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         case 'S':
           if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
             exportEdited();
