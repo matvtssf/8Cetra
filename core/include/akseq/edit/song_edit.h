@@ -85,6 +85,16 @@ struct NoteChange {
 [[nodiscard]] Result<NoteChange> setNoteDuration(Sequence& seq, std::size_t track,
                                                  std::size_t eventIndex, int ticks);
 
+// The SOUNDING lengths this note can actually take, in ticks, ascending.
+//
+// The eleven table values are delta times, and the sounding length is the delta plus the note's own
+// context adjustment - typically -2, and different under slur or legato. So the achievable set depends
+// on the note, and a caller that clamps a request to the raw table is asking for 192 when only 190
+// exists. That is exactly what the app's resize did, and the core rightly refused every drag past the
+// maximum. Exposed so the UI snaps to the real set instead of re-deriving it and disagreeing.
+[[nodiscard]] std::vector<int> achievableDurations(const Sequence& seq, std::size_t track,
+                                                   std::size_t eventIndex);
+
 // Transpose every note in one track by `semitones`, skipping (not clamping) notes that would leave
 // their octave. Returns how many notes actually moved, so a caller can report the gap rather than
 // imply the whole track moved.

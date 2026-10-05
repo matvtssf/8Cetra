@@ -140,6 +140,14 @@ struct AppState {
   int dragStartKey = 0;
   int dragStartY = 0;
   int dragSemitones = 0;  // pending, applied on release so a drag is ONE undo step
+  // Duration dragging, on the note's right edge. The companion to the pitch drag: between them the
+  // two things a note byte carries - its pitch class and its duration index - can both be changed by
+  // direct manipulation.
+  bool resizingNote = false;
+  int resizeTrack = -1;
+  int resizeEvent = -1;
+  int resizeStartTick = 0;
+  int resizeTicks = 0;  // pending, applied on release
   // Custom scrollbars, one per pane. Two independent scroll areas cannot share the window's own
   // scrollbar, so these are drawn rather than delegated to the system.
   RECT arrangementScrollBar{};
@@ -935,6 +943,53 @@ void redoEdit() {
   showStatus(buffer);
 }
 
+// How close to a note's right edge a press counts as grabbing the edge rather than the note.
+constexpr int kResizeHandle = 5;
+
+// Begin a duration resize, if the press landed on the SELECTED note's right edge. Returns true when it
+// did, in which case the pitch drag must not also start.
+bool startNoteResize(int screenX, int screenY) {
+  g_app.resizingNote = false;
+  // Search for an EDGE, not for the note the picker would snap to.
+  //
+  // The first version checked the picked note's right edge, and that is wrong on a dense row: the
+  // picker snaps within 10 px while the handle is 5, so a press on a note's edge can select its
+  // NEIGHBOUR and then refuse the resize. Measured: clicking at x=1238 selected a note whose right
+  // edge was 1247, nine pixels away. An edge zone that loses to the body is not an edge zone.
+  const akseq::view::NoteRect* best = nullptr;
+  int bestDistance = kResizeHandle + 1;
+  for (const auto& n : g_app.layout.notes) {
+    if (!isTrackSelected(n.track)) continue;
+    const int right = noteScreenX(n.x) + std::max(n.w, 2);
+    const int top = noteScreenY(n.y);
+    const int height = std::max(n.h, 2);
+    if (screenY < top || screenY >= top + height) continue;
+    const int distance = std::abs(screenX - right);
+    if (distance <= kResizeHandle && distance < bestDistance) {
+      bestDistance = distance;
+      best = &n;
+    }
+  }
+  if (best == nullptr) return false;
+  if (best->track >= g_app.seq.tracks.size() ||
+      best->eventIndex >= g_app.seq.tracks[best->track].events.size()) {
+    return false;
+  }
+  if (g_app.seq.tracks[best->track].events[best->eventIndex].category !=
+      akseq::codec::akao::Category::Note) {
+    return false;
+  }
+  // Grabbing the edge selects the note too, so the resize and the selection cannot disagree.
+  g_app.selectedTrack = static_cast<int>(best->track);
+  g_app.selectedEvent = static_cast<int>(best->eventIndex);
+  g_app.resizingNote = true;
+  g_app.resizeTrack = static_cast<int>(best->track);
+  g_app.resizeEvent = static_cast<int>(best->eventIndex);
+  g_app.resizeStartTick = g_app.seq.tracks[best->track].events[best->eventIndex].tick;
+  g_app.resizeTicks = g_app.seq.tracks[best->track].events[best->eventIndex].duration;
+  return true;
+}
+
 // Begin a pitch drag, if the click landed on a note.
 void startNoteDrag(int screenY) {
   g_app.draggingNote = false;
@@ -1577,8 +1632,20 @@ void drawApp(HWND hwnd, HDC target) {
     FillRect(target, &nr, b);
     DeleteObject(b);
 
-    // The drag preview: an outline where the note WILL land, drawn from the pending semitone count so
-    // the model stays untouched until the button comes up.
+    // The resize preview: the note extended or shortened to where its edge has been dragged to. The
+    // dragged edge is a tick position, so the width is that many ticks through the same scale the
+    // notes use.
+    if (g_app.resizingNote && g_app.resizeTrack == static_cast<int>(note.track) &&
+        g_app.resizeEvent == static_cast<int>(note.eventIndex)) {
+      const int previewW =
+          std::max(static_cast<int>(static_cast<double>(g_app.resizeTicks) * ticksToPixels), 2);
+      RECT pr{x, y, x + previewW, y + h};
+      HBRUSH pv = CreateSolidBrush(RGB(255, 226, 150));
+      FrameRect(target, &pr, pv);
+      DeleteObject(pv);
+    }
+    // The pitch-drag preview: an outline where the note WILL land, drawn from the pending semitone
+    // count so the model stays untouched until the button comes up.
     if (g_app.draggingNote && g_app.dragSemitones != 0 &&
         g_app.dragTrack == static_cast<int>(note.track) &&
         g_app.dragEvent == static_cast<int>(note.eventIndex)) {
@@ -2083,9 +2150,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       }
       // Lower pane: pick a note in the selected region(s).
       if (g_app.loaded && hit(g_app.notationPane)) {
-        pickNote(x, y);
-        // Picking also arms a pitch drag, so the same press selects and can then move the note.
-        startNoteDrag(y);
+        // The right edge resizes, and grabbing it selects the note; otherwise the press picks a note
+        // and arms a pitch drag. The edge is tested first because it is the narrower target.
+        if (!startNoteResize(x, y)) {
+          pickNote(x, y);
+          startNoteDrag(y);
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       SetFocus(hwnd);
@@ -2093,6 +2163,37 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_MOUSEMOVE:
+      if (g_app.resizingNote) {
+        // The dragged edge IS a tick position, so the new length is where the pointer is - clamped to
+        // the lengths this NOTE can actually take, asked of the core rather than re-derived here.
+        //
+        // The eleven table values are DELTAS and the sounding length is the delta plus the note's own
+        // adjustment, so they are not the same set. Clamping to the raw table asked for 192 when only
+        // 190 exists, and the core refused every drag past the maximum - correctly, because it will
+        // not silently write a length nobody asked for.
+        const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int wanted = tickAtNotationX(x) - g_app.resizeStartTick;
+        int ticks = g_app.resizeTicks;
+        if (g_app.resizeTrack >= 0 && g_app.resizeEvent >= 0) {
+          const auto allowed = akseq::edit::achievableDurations(
+              g_app.seq, static_cast<std::size_t>(g_app.resizeTrack),
+              static_cast<std::size_t>(g_app.resizeEvent));
+          if (!allowed.empty()) {
+            ticks = allowed.front();
+            for (const int candidate : allowed) {
+              if (std::abs(candidate - wanted) < std::abs(ticks - wanted)) ticks = candidate;
+            }
+          }
+        }
+        if (ticks != g_app.resizeTicks) {
+          g_app.resizeTicks = ticks;
+          char buffer[160];
+          std::snprintf(buffer, sizeof(buffer), "length -> %d ticks", ticks);
+          showStatus(buffer);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (g_app.draggingNote) {
         // One row is one key, which is what the roll's row height IS. Negative because screen y grows
         // downward and pitch grows upward.
@@ -2155,6 +2256,46 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_LBUTTONUP:
+      if (g_app.resizingNote) {
+        const int ticks = g_app.resizeTicks;
+        const int track = g_app.resizeTrack;
+        const int event = g_app.resizeEvent;
+        g_app.resizingNote = false;
+        if (track >= 0 && event >= 0 && g_app.loaded && ticks > 0 &&
+            static_cast<std::size_t>(track) < g_app.seq.tracks.size() &&
+            static_cast<std::size_t>(event) < g_app.seq.tracks[track].events.size()) {
+          const int was = g_app.seq.tracks[track].events[event].duration;
+          if (ticks == was) {
+            // Nothing to do. Committing anyway would put an undo step in the history that restores
+            // exactly what is already there, which is worse than useless in a list of edits.
+            showStatus("length unchanged: already " + std::to_string(was) + " ticks");
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          auto changed = akseq::edit::setNoteDuration(g_app.seq, static_cast<std::size_t>(track),
+                                                      static_cast<std::size_t>(event), ticks);
+          if (!changed.ok()) {
+            showStatus(std::string("cannot resize: ") + changed.error.detail);
+          } else {
+            applyModelChange("note length");
+            g_app.selectedTrack = track;
+            g_app.selectedEvent = event;
+            const int now = g_app.seq.tracks[track].events[event].duration;
+            char buffer[224];
+            // The ACHIEVED length, and the eleven values quoted are DELTAS rather than lengths: a
+            // sounding length is a delta plus this note's own adjustment, which is why 192 in the
+            // table is 190 here. Saying "the format can express 192" next to a length of 190 invites
+            // exactly the confusion that made the first version clamp to the wrong set.
+            std::snprintf(buffer, sizeof(buffer),
+                          "length %d -> %d ticks (the eleven delta values become 190, 94, 46, 22, 10, "
+                          "4, 1, 30, 14, 6, 2 as lengths for this note)",
+                          was, now);
+            showStatus(buffer);
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.draggingNote) {
         const int semitones = g_app.dragSemitones;
         const int track = g_app.dragTrack;

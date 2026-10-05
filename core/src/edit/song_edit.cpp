@@ -97,6 +97,27 @@ Result<NoteChange> setNoteKey(Sequence& seq, std::size_t track, std::size_t even
   return Result<NoteChange>{change, Error{}};
 }
 
+std::vector<int> achievableDurations(const Sequence& seq, std::size_t track,
+                                     std::size_t eventIndex) {
+  std::vector<int> out;
+  if (track >= seq.tracks.size() || eventIndex >= seq.tracks[track].events.size()) return out;
+  const Event& e = seq.tracks[track].events[eventIndex];
+  if (e.category != Category::Note && e.category != Category::Tie && e.category != Category::Rest) {
+    return out;
+  }
+  const auto table = deltaTimeTable();
+  const int currentIndex = e.opcode % 11;
+  const int adjustment = e.duration - static_cast<int>(table[static_cast<std::size_t>(currentIndex)]);
+  out.reserve(table.size());
+  for (const auto value : table) {
+    const int achieved = static_cast<int>(value) + adjustment;
+    if (achieved > 0) out.push_back(achieved);
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
 Result<NoteChange> setNoteDuration(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                    int ticks) {
   auto found = noteAt(seq, track, eventIndex, "setNoteDuration");
