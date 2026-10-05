@@ -150,9 +150,25 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   chip_.mainVolumeLeft = mainLevel;
   chip_.mainVolumeRight = mainLevel;
 
-  // Tempo: the FIRST plausible Tempo event sets the rate for the whole song. Later tempo changes are
-  // NOT honoured, because cues carry absolute frame positions and a mid-song tempo change would move
+  // Tempo: the FIRST Tempo event sets the rate for the whole song. Later tempo changes are NOT
+  // honoured, because cues carry absolute frame positions and a mid-song tempo change would move
   // every later cue. Documented rather than silently ignored.
+  //
+  // An AKAO VERSION_1_0 Tempo operand is NOT a BPM. It is a 16-bit period that has to be converted
+  // through the SPU clock. Formula taken from the reference implementation
+  // (VGMTrans AkaoSeq::getTempoInBPM, VERSION_1_0 branch):
+  //
+  //   freq = 0x43D1, clock = 33868800 / 8
+  //   bpm  = 60 / (ppqn * (65536 / tempo) * (freq / clock))
+  //
+  // which at ppqn 48 is bpm = tempo * 0.0046512, i.e. roughly tempo / 215. The operands of the 93
+  // FF7 songs run 6570..41172, giving about 30..191 BPM.
+  //
+  // This code previously read `e.operand`, which is ONE byte. That truncated the 16-bit value, and
+  // the leftover low byte happened to fall inside the old 20..400 plausibility window — so the check
+  // meant to reject nonsense ACCEPTED the low byte as a BPM. 15330 (0x3BE2) was read as 226 BPM, a
+  // factor of 3.2 out. Songs with a tempo event played at the wrong speed entirely.
+  const double ppqn = sequence.ppqn > 0 ? static_cast<double>(sequence.ppqn) : 48.0;
   bpm_ = options.defaultBpm;
   bool sawTempo = false;
   std::int32_t maxTick = 0;
@@ -160,15 +176,20 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     for (const Event& e : sequence.tracks[t].events) {
       maxTick = std::max(maxTick, e.tick + std::max(e.duration, 0));
       if (e.opcode == 0xE8 && !sawTempo) {
-        const std::int32_t candidate = e.operand;
-        if (candidate >= 20 && candidate <= 400) {
-          bpm_ = static_cast<double>(candidate);
-          sawTempo = true;
+        const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+        if (period != 0) {
+          constexpr double kFreqV1 = 0x43D1;
+          constexpr double kClockPer8 = 33868800.0 / 8.0;
+          const double bpm =
+              60.0 / (ppqn * (65536.0 / static_cast<double>(period)) * (kFreqV1 / kClockPer8));
+          if (bpm >= 20.0 && bpm <= 400.0) {
+            bpm_ = bpm;
+            sawTempo = true;
+          }
         }
       }
     }
   }
-  const double ppqn = sequence.ppqn > 0 ? static_cast<double>(sequence.ppqn) : 48.0;
   secondsPerTick_ = 60.0 / (bpm_ * ppqn);
   totalSeconds_ = static_cast<double>(maxTick) * secondsPerTick_;
   for (const auto& track : sequence.tracks) {

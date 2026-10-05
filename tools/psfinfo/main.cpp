@@ -1554,6 +1554,55 @@ int histogram(const fs::path& dir) {
   return 0;
 }
 
+// Per-song tempo: the raw operand and the BPM it converts to, plus how long the song runs. Exists
+// because the tempo conversion is easy to get wrong in a way that is invisible in the event dump —
+// reading one byte of a two-byte operand produced a plausible-looking but completely wrong BPM.
+int tempoReport(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+  std::size_t withTempo = 0;
+  std::size_t total = 0;
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program = flatten(chain.value);
+    if (!program.ok()) continue;
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) continue;
+
+    std::uint16_t firstPeriod = 0;
+    for (const auto& track : decoded.value.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xE8) {
+          firstPeriod = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+          break;
+        }
+      }
+      if (firstPeriod != 0) break;
+    }
+
+    akseq::play::PlayerOptions options;
+    akseq::play::Player player(decoded.value, options);
+    ++total;
+    if (firstPeriod != 0) ++withTempo;
+    if (firstPeriod != 0 || total <= 6) {
+      std::printf("%-42s period %6u -> %6.2f BPM   %7.2f s\n",
+                  file.filename().string().c_str(), firstPeriod, player.effectiveBpm(),
+                  player.totalSeconds());
+    }
+  }
+  std::printf("\n%zu of %zu songs carry a Tempo event (the rest use the %.1f BPM default)\n",
+              withTempo, total, akseq::play::PlayerOptions{}.defaultBpm);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -1580,6 +1629,13 @@ int main(int argc, char** argv) {
     const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
+  }
+  if (arg1 == "--tempo") {
+    if (argc < 3) {
+      std::printf("error: --tempo needs a directory\n");
+      return 2;
+    }
+    return tempoReport(fs::path(argv[2]));
   }
   if (arg1 == "--histogram") {
     if (argc < 3) {

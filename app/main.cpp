@@ -451,9 +451,11 @@ void drawApp(HWND hwnd, HDC target) {
   char detail[256];
   if (g_app.loaded) {
     std::snprintf(detail, sizeof(detail),
-                  "%zu note(s)  |  %zu track(s)  |  %llu ticks  |  ppqn %d  |  decoded model only",
+                  "%zu note(s)  |  %zu track(s)  |  %llu ticks  |  ppqn %d  |  %.2f bpm  |  "
+                  "decoded model only",
                   g_app.layout.noteCount, g_app.layout.trackCount,
-                  static_cast<unsigned long long>(g_app.layout.lastTick), g_app.seq.ppqn);
+                  static_cast<unsigned long long>(g_app.layout.lastTick), g_app.seq.ppqn,
+                  g_app.player ? g_app.player->effectiveBpm() : 0.0);
   } else if (!g_app.loadError.empty()) {
     std::snprintf(detail, sizeof(detail), "load failed: %s", g_app.loadError.c_str());
   } else {
