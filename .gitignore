@@ -2,6 +2,10 @@
 /build/
 /build-*/
 /out/
+
+# Local scratch space (per-workstream scratch dirs included)
+/scratch/
+/scratch-*/
 /.vs/
 /.vscode/
 CMakeUserPresets.json
