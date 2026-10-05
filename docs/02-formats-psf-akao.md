@@ -1023,3 +1023,48 @@ completion, then acknowledge `I_STAT`. The dispatched handler will walk the driv
 Why this was missed for so long: the two calls look like noise in a list of nine kernel calls, and
 `0x800504B0` appears **only** in its own registrar, so static searching for its reader finds
 nothing — precisely because its reader is reached through the kernel hook we failed to install.
+
+### Correction: `B0:0x19` is not an interrupt hook
+
+The paragraph above is superseded. Chasing it one step further, with the documented kernel
+function table, showed the identification was wrong:
+
+* `B(0x19)` is **`SetCustomExitFromException(addr)`**, not an entry-point hook. It sets the "Exit"
+  structure the kernel applies once its exception handler finishes. The structure is a
+  SaveState-format register block: `+00 r31/ra`, **`+04 r28/sp` (exception stacktop − 4)**,
+  `+08 r30/fp`, `+0C r16..r23`, `+2C gp`.
+* So the `0x800514C4` at `+04` is a **stack pointer, not code**. Jumping to it — which an earlier
+  attempt here did — executed a zero-filled region and ran off the end into data, faulting with
+  `unknown opcode 0x00000001 at 0x800515B4`.
+* `B(0x5B)` is `ChangeClearPAD`, so the second suspicious call is unrelated to interrupts; its
+  `0x800504B0` in `$a1` is leftover register content, not an argument.
+
+The attempted fix was reverted in full, including the guest-interrupt-dispatch machinery that the
+misreading had motivated, because it would have been dead code. **The mechanism by which the
+driver's own per-IRQ handler table (`0x800504B0`) is walked therefore remains unidentified** —
+nothing in the psflib reads it, and nothing in any of the 90 song overlays does either.
+
+### Limitation found by the M5 encoder: the decoder's walk is a single path
+
+Gate G2 (M5) surfaced a real limitation in M2's completeness, and it is recorded here rather than
+left in a gate's output.
+
+The decoder walks **one arm of each conditional branch** and stops at the first address it has
+already visited. Measured over the full fixture set, that walk accounts for roughly **78% of the
+event region**. A further **~21%** is code the format's own control-flow rules reach — computed
+branch destinations (`EE`/`EF`/`F0`/`F1`) and their fall-through — but which the traced path never
+visits, sitting in alternate paths and repeated loop bodies. The residue is structural: the
+per-track index table in `[0x18, first track start)`.
+
+**This qualifies M2's green result.** The M2 gate proves that every byte the walk reaches decodes
+with a known opcode, that no track desynchronises, and that the event stream terminates — it does
+**not** prove that the walk reaches every event in the image. Events living only on untaken
+branches are not in the decoded model, and therefore are not in the 193,608-event / 75,923-note
+figures.
+
+Closing the gap is **decoder work, not encoder work**: follow every control-flow transfer rather
+than one path. Until that is done, no encoder can reproduce those bytes from the model alone, and
+the honest options are to extend the model or to declare the gap — which is what the M5 encoder
+does, with an explicit `SourceOverlay` that copies only byte ranges no decoded event claims. An
+overlay range that overlaps an event-determined byte is rejected, so a decoding regression cannot
+hide behind the copy.
