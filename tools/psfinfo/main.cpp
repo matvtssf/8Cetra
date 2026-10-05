@@ -1232,7 +1232,33 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
   }
 
   akseq::play::PlayerOptions options;
-  const auto pcm = akseq::play::renderPcm(decoded.value, options, maxSeconds);
+  akseq::play::Player player(decoded.value, options);
+  const double ppqn = decoded.value.ppqn > 0 ? decoded.value.ppqn : 48.0;
+  const double ticksPerSecond = player.effectiveBpm() * ppqn / 60.0;
+
+  const double seconds = std::max(0.0, std::min(player.totalSeconds(), maxSeconds));
+  const std::size_t total = static_cast<std::size_t>(seconds * 44100.0);
+  std::vector<std::int16_t> pcm(total * 2, 0);
+
+  // Render a second at a time and print the cursor, so the timing is checkable rather than
+  // asserted: after N seconds of audio the position must be N seconds and N * ticksPerSecond ticks.
+  const std::size_t chunk = 44100;
+  std::size_t done = 0;
+  std::printf("timing      : %.3f ticks/s  (%.1f bpm, ppqn %.0f, %.1f s total)\n", ticksPerSecond,
+              player.effectiveBpm(), ppqn, player.totalSeconds());
+  std::printf("  audio-pos   ticks     cues   notes\n");
+  while (done + chunk <= total) {
+    player.render(pcm.data() + done * 2, chunk);
+    done += chunk;
+    const double ticks = player.positionSeconds(44100) * ticksPerSecond;
+    std::printf("  %7.3fs  %8.1f  %6llu  %5llu\n", player.positionSeconds(44100), ticks,
+                static_cast<unsigned long long>(player.cuesApplied()),
+                static_cast<unsigned long long>(player.notesTriggered()));
+  }
+  if (done < total) {
+    player.render(pcm.data() + done * 2, total - done);
+    done = total;
+  }
 
   long long peak = 0;
   long long nonzero = 0;
@@ -1244,10 +1270,10 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds)
     sumSquares += static_cast<double>(sample) * static_cast<double>(sample);
   }
   const double rms = pcm.empty() ? 0.0 : std::sqrt(sumSquares / static_cast<double>(pcm.size()));
-  const double seconds = static_cast<double>(pcm.size() / 2) / 44100.0;
+  const double rendered = static_cast<double>(pcm.size() / 2) / 44100.0;
 
   std::printf("rendered    : %s\n", path.filename().string().c_str());
-  std::printf("frames      : %zu stereo (%.2f s at 44100 Hz)\n", pcm.size() / 2, seconds);
+  std::printf("frames      : %zu stereo (%.2f s at 44100 Hz)\n", pcm.size() / 2, rendered);
   std::printf("peak        : %lld / 32767\n", peak);
   std::printf("rms         : %.1f\n", rms);
   std::printf("non-zero    : %lld sample(s) (%.1f%%)\n", nonzero,

@@ -218,7 +218,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   totalFrames_ = static_cast<std::uint64_t>(totalSeconds_ * options.sampleRate);
 }
 
-void Player::rewind() noexcept {
+void Player::applyRewind() noexcept {
   nextCue_ = 0;
   framesRendered_ = 0;
   finished_ = false;
@@ -288,6 +288,17 @@ void Player::apply(const Cue& cue) noexcept {
 }
 
 void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
+  if (rewindRequested_.exchange(false, std::memory_order_relaxed)) applyRewind();
+
+  // Past the end of the song: silence. Rendering the decaying voices further would leave a drone
+  // hanging on the last chord, which is exactly what "the song ended" must not sound like.
+  if (framesRendered_ >= totalFrames_) {
+    std::memset(interleaved, 0, frames * 2 * sizeof(std::int16_t));
+    framesRendered_ += frames;
+    finished_ = true;
+    return;
+  }
+
   std::size_t done = 0;
   while (done < frames) {
     const std::uint64_t current = framesRendered_ + done;
@@ -304,6 +315,11 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       }
     }
     if (chunk == 0) chunk = 1;  // never spin on a cue we just applied
+    if (framesRendered_ + done >= totalFrames_) {
+      // Clamp the final chunk to the song's end so the tail is exact, not overrun.
+      const std::size_t remaining = static_cast<std::size_t>(totalFrames_ - (framesRendered_ + done));
+      chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
+    }
     chip::spu::render(chip_, interleaved + done * 2, chunk);
     done += chunk;
   }

@@ -37,6 +37,7 @@
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -90,16 +91,29 @@ class Player {
   // silence past the end of the song, so a caller never has to handle a short write.
   void render(std::int16_t* interleaved, std::size_t frames) noexcept;
 
-  [[nodiscard]] bool finished() const noexcept { return finished_; }
+  [[nodiscard]] bool finished() const noexcept { return finished_.load(std::memory_order_relaxed); }
   [[nodiscard]] double totalSeconds() const noexcept { return totalSeconds_; }
+
+  // Position of the audio cursor, in output frames. Safe to read from the UI thread while the
+  // device thread renders — this is what a playhead must follow, rather than a timer that drifts
+  // away from what is actually being heard.
+  [[nodiscard]] std::uint64_t positionFrames() const noexcept {
+    return framesRendered_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] double positionSeconds(unsigned sampleRate) const noexcept {
+    return static_cast<double>(positionFrames()) / static_cast<double>(sampleRate);
+  }
+  [[nodiscard]] std::uint64_t totalFrames() const noexcept { return totalFrames_; }
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return framesRendered_; }
   [[nodiscard]] std::uint64_t notesTriggered() const noexcept { return notesTriggered_; }
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
   [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
 
-  // Seek back to the start, as if newly constructed. Lets the app loop a song.
-  void rewind() noexcept;
+  // Ask the player to restart from the beginning. Safe to call from the UI thread while the device
+  // thread is rendering: the request is honoured by the render thread, so nothing is mutated
+  // underneath a render in progress.
+  void rewind() noexcept { rewindRequested_.store(true, std::memory_order_relaxed); }
 
   // The song's own loop point, if the decoder found one (tick), else 0.
   [[nodiscard]] std::uint32_t loopTick() const noexcept { return loopTick_; }
@@ -116,6 +130,7 @@ class Player {
   };
 
   void apply(const Cue& cue) noexcept;
+  void applyRewind() noexcept;
 
   chip::spu::ChipState chip_{};
   std::vector<Cue> cues_;
@@ -130,11 +145,14 @@ class Player {
   double secondsPerTick_ = 0.0;
   double totalSeconds_ = 0.0;
   std::uint32_t loopTick_ = 0;
-  std::uint64_t framesRendered_ = 0;
+  // Written by the device thread, read by the UI thread. Relaxed ordering is enough: the UI only
+  // needs a roughly-current position, and every other field is set before the first render.
+  std::atomic<std::uint64_t> framesRendered_{0};
   std::uint64_t totalFrames_ = 0;
   std::uint64_t notesTriggered_ = 0;
   std::uint64_t cuesApplied_ = 0;
-  bool finished_ = false;
+  std::atomic<bool> finished_{false};
+  std::atomic<bool> rewindRequested_{false};
 };
 
 // Render the whole song (or `maxSeconds`, whichever is shorter) to interleaved stereo PCM. For

@@ -25,12 +25,21 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/psf/psf_file.h"
 #include "akseq/view/piano_roll.h"
+#include "akseq/play/player.h"
+
+// The WASAPI backend is another workstream's; it is compiled in only when its target exists, so
+// this file links either way. Without it the app still runs and drives the same Player silently,
+// which keeps the playhead honest rather than inventing a timer of its own.
+#ifdef AKSEQ_HAS_AUDIO
+#include "akseq/audio/audio_output.h"
+#endif
 
 #include <windows.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,6 +53,7 @@ namespace {
 constexpr int kSidebarWidth = 268;
 constexpr int kHeaderHeight = 52;
 constexpr int kTransportHeight = 34;
+constexpr unsigned kSampleRate = 44100;  // the SPU's native rate
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr int kPlayTimerMs = 16;
 
@@ -57,6 +67,17 @@ struct AppState {
   std::string loadError;
 
   PianoRollLayout layout;
+
+  // Playback. The playhead and the transport both read the Player's own frame cursor, so what is
+  // on screen is what is being rendered — not a parallel clock that drifts away from the audio.
+  std::unique_ptr<akseq::play::Player> player;
+  double ticksPerFrame = 0.0;
+  bool audioRunning = false;
+  std::string audioStatus = "silent (no device backend)";
+  std::vector<std::int16_t> scratch;
+#ifdef AKSEQ_HAS_AUDIO
+  std::unique_ptr<akseq::audio::AudioOutput> output;
+#endif
 
   int scrollX = 0;
   int scrollY = 0;
@@ -103,6 +124,44 @@ void scanSongs() {
   std::sort(g_app.songs.begin(), g_app.songs.end());
 }
 
+#ifdef AKSEQ_HAS_AUDIO
+// Called on the device thread. Must not allocate or lock — it only calls into the Player.
+void audioRenderThunk(void* user, std::int16_t* out, std::size_t frames) {
+  auto* player = static_cast<akseq::play::Player*>(user);
+  if (player != nullptr) player->render(out, frames);
+}
+#endif
+
+bool startAudio() {
+#ifdef AKSEQ_HAS_AUDIO
+  if (g_app.player == nullptr) return false;
+  if (g_app.output == nullptr) g_app.output = akseq::audio::createAudioOutput();
+  if (g_app.output == nullptr) {
+    g_app.audioStatus = "silent (no device backend)";
+    return false;
+  }
+  akseq::audio::AudioOutputDesc desc;
+  if (!g_app.output->start(desc, &audioRenderThunk, g_app.player.get())) {
+    g_app.audioStatus = "silent: " + g_app.output->lastError();
+    g_app.audioRunning = false;
+    return false;
+  }
+  g_app.audioRunning = true;
+  g_app.audioStatus = "WASAPI 44100 Hz stereo";
+  return true;
+#else
+  g_app.audioStatus = "silent (no device backend)";
+  return false;
+#endif
+}
+
+void stopAudio() {
+#ifdef AKSEQ_HAS_AUDIO
+  if (g_app.output != nullptr && g_app.audioRunning) g_app.output->stop();
+#endif
+  g_app.audioRunning = false;
+}
+
 bool loadSong(int index) {
   if (index < 0 || index >= static_cast<int>(g_app.songs.size())) return false;
   g_app.loaded = false;
@@ -132,11 +191,21 @@ bool loadSong(int index) {
   PianoRollOptions options;
   options.title = file.filename().string();
   g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
+
+  // Stop the device before replacing the Player: the render callback holds a pointer to it.
+  stopAudio();
+  g_app.playing = false;
+  akseq::play::PlayerOptions playOptions;
+  g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
+  const double ppqn = g_app.seq.ppqn > 0 ? static_cast<double>(g_app.seq.ppqn) : 48.0;
+  g_app.ticksPerFrame =
+      (g_app.player->effectiveBpm() * ppqn / 60.0) / static_cast<double>(kSampleRate);
+  g_app.scratch.assign(4096, 0);
+
   g_app.current = index;
   g_app.scrollX = 0;
   g_app.scrollY = 0;
   g_app.playTick = 0.0;
-  g_app.playing = false;
   g_app.loaded = true;
   return true;
 }
@@ -301,15 +370,18 @@ void drawApp(HWND hwnd, HDC target) {
   DeleteObject(tinyFont);
 
   // --- playhead -------------------------------------------------------------
-  const double leftTick = static_cast<double>(g_app.scrollX);
-  const int playX = notesLeft + static_cast<int>(g_app.playTick) - g_app.scrollX;
+  // Positioned from the layout's own tick scale, so it lines up with the bar grid exactly.
+  const double ticksToPixels =
+      g_app.layout.lastTick > 0
+          ? static_cast<double>(g_app.layout.rollWidth) / static_cast<double>(g_app.layout.lastTick)
+          : 0.0;
+  const int playX = notesLeft + static_cast<int>(g_app.playTick * ticksToPixels) - g_app.scrollX;
   if (playX >= notesLeft && playX <= notesLeft + rollViewW) {
     RECT ph{playX, rollTop, playX + 2, rollTop + rollViewH};
     HBRUSH b = CreateSolidBrush(RGB(255, 96, 96));
     FillRect(target, &ph, b);
     DeleteObject(b);
   }
-  (void)leftTick;
 
   SelectClipRgn(target, nullptr);
   DeleteObject(clip);
@@ -320,16 +392,19 @@ void drawApp(HWND hwnd, HDC target) {
   FillRect(target, &transport, tb);
   DeleteObject(tb);
 
-  const double ticksPerSecond = static_cast<double>(g_app.seq.ppqn) * 2.0;  // ~120 bpm
+  // ticks per output frame; ticksPerSecond is this times the sample rate, NOT its reciprocal —
+  // getting that backwards made the time readout ~4.8x too fast at 120 bpm / ppqn 48.
+  const double ticksPerSecond = g_app.ticksPerFrame * static_cast<double>(kSampleRate);
   const double seconds = ticksPerSecond > 0.0 ? g_app.playTick / ticksPerSecond : 0.0;
-  char transportText[192];
+  char transportText[288];
   std::snprintf(transportText, sizeof(transportText),
-                "%s   tick %llu / %llu   |   %02d:%05.2f   |   space: play/pause   wheel: scroll   "
-                "shift+wheel: pan   home: rewind",
+                "%s   tick %llu / %llu   |   %02d:%05.2f   |   audio: %s   |   space: play/pause   "
+                "wheel: scroll   shift+wheel: pan   home: rewind",
                 g_app.playing ? "PLAYING" : "paused",
                 static_cast<unsigned long long>(g_app.playTick),
                 static_cast<unsigned long long>(g_app.layout.lastTick),
-                static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60));
+                static_cast<int>(seconds) / 60, seconds - 60.0 * (static_cast<int>(seconds) / 60),
+                g_app.audioStatus.c_str());
   const std::wstring wideTransport = toWide(transportText);
   SetTextColor(target, g_app.playing ? RGB(140, 240, 170) : RGB(154, 163, 178));
   oldFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
@@ -361,11 +436,13 @@ void paintWindow(HWND hwnd) {
 }
 
 void togglePlay(HWND hwnd) {
-  if (!g_app.loaded) return;
+  if (!g_app.loaded || g_app.player == nullptr) return;
   g_app.playing = !g_app.playing;
   if (g_app.playing) {
+    startAudio();  // falls back to silent-but-real rendering when there is no device
     SetTimer(hwnd, kPlayTimer, kPlayTimerMs, nullptr);
   } else {
+    stopAudio();
     KillTimer(hwnd, kPlayTimer);
   }
   InvalidateRect(hwnd, nullptr, FALSE);
@@ -413,13 +490,16 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_TIMER: {
-      if (wParam == kPlayTimer && g_app.playing) {
-        const double ticksPerSecond = static_cast<double>(g_app.seq.ppqn) * 2.0;
-        g_app.playTick += ticksPerSecond * (kPlayTimerMs / 1000.0);
-        if (g_app.playTick >= static_cast<double>(g_app.layout.lastTick)) {
-          g_app.playTick = 0.0;  // loop the song, as the format itself does
+      if (wParam == kPlayTimer && g_app.playing && g_app.player != nullptr) {
+        if (!g_app.audioRunning) {
+          // No device: advance the real Player so the playhead follows the actual render instead of
+          // an independent clock that would drift away from it. 16 ms of audio at 44.1 kHz.
+          const std::size_t frames = kSampleRate / 60;
+          if (g_app.scratch.size() < frames * 2) g_app.scratch.assign(frames * 2, 0);
+          g_app.player->render(g_app.scratch.data(), frames);
         }
-        // Keep the playhead in view.
+        if (g_app.player->finished()) g_app.player->rewind();
+        g_app.playTick = static_cast<double>(g_app.player->positionFrames()) * g_app.ticksPerFrame;
         const double rel = g_app.playTick;
         if (rel < g_app.scrollX || rel > g_app.scrollX + visibleRollWidth(hwnd) - 40) {
           g_app.scrollX = static_cast<int>(rel) - visibleRollWidth(hwnd) / 3;
