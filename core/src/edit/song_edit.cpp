@@ -275,4 +275,90 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   return Result<ExportReport>{report, Error{}};
 }
 
+bool findTimeSignature(const Sequence& seq, int* ticksPerBeat, int* numerator, int* denominator) {
+  for (const auto& track : seq.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode != 0xFD) continue;
+      const int perBeat = static_cast<int>(e.raw[0]);
+      const int beats = static_cast<int>(e.raw[1]);
+      if (perBeat == 0 || beats == 0) continue;
+      const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
+      if (ticksPerBeat != nullptr) *ticksPerBeat = perBeat;
+      if (numerator != nullptr) *numerator = beats;
+      if (denominator != nullptr) *denominator = (ppqn * 4) / perBeat;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::span<const std::pair<int, int>> knownMeters() noexcept {
+  // Measured over the 90 FF7 fixtures with `psfinfo --histogram`: 14 distinct meters, 4/4 dominant.
+  // Offering these rather than arbitrary numbers means a chooser cannot propose a meter the format
+  // cannot express.
+  static constexpr std::pair<int, int> kMeters[] = {
+      {4, 4}, {3, 4}, {2, 4}, {1, 4}, {5, 4}, {6, 4},  {7, 4},
+      {8, 4}, {6, 8}, {5, 8}, {3, 8}, {7, 8}, {9, 8}, {10, 8},
+  };
+  return kMeters;
+}
+
+Result<MeterChange> setTimeSignature(Sequence& seq, int numerator, int denominator) {
+  if (numerator <= 0 || numerator > 255 || denominator <= 0) {
+    return Result<MeterChange>{MeterChange{},
+                               Error{Code::UnsupportedValue, "setTimeSignature: bad meter"}};
+  }
+  const int ppqn = seq.ppqn > 0 ? seq.ppqn : 48;
+  const int whole = ppqn * 4;
+  if (whole % denominator != 0) {
+    return Result<MeterChange>{
+        MeterChange{},
+        Error{Code::UnsupportedValue,
+              "setTimeSignature: " + std::to_string(numerator) + "/" + std::to_string(denominator) +
+                  " is not expressible; ticksPerBeat would be " + std::to_string(whole) + "/" +
+                  std::to_string(denominator) + ", which is not a whole number"}};
+  }
+  const int ticksPerBeat = whole / denominator;
+  if (ticksPerBeat <= 0 || ticksPerBeat > 255) {
+    return Result<MeterChange>{
+        MeterChange{}, Error{Code::UnsupportedValue,
+                             "setTimeSignature: ticksPerBeat " + std::to_string(ticksPerBeat) +
+                                 " does not fit in the operand byte"}};
+  }
+
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    auto& events = seq.tracks[t].events;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      Event& e = events[i];
+      if (e.opcode != 0xFD) continue;
+      const int beforePerBeat = static_cast<int>(e.raw[0]);
+      const int beforeBeats = static_cast<int>(e.raw[1]);
+
+      MeterChange change;
+      change.track = t;
+      change.eventIndex = i;
+      change.offset = e.offset;
+      change.ticksPerBeatBefore = beforePerBeat;
+      change.ticksPerBeatAfter = ticksPerBeat;
+      change.numeratorBefore = beforeBeats;
+      change.numeratorAfter = numerator;
+      change.denominatorBefore = beforePerBeat > 0 ? whole / beforePerBeat : 0;
+      change.denominatorAfter = denominator;
+
+      // The two operand bytes ARE the edit. `operand` mirrors them as a little-endian 16-bit value,
+      // so it is updated too: leaving it stale would make the model disagree with its own bytes, and
+      // the encoder writes `raw`.
+      e.raw[0] = static_cast<std::uint8_t>(ticksPerBeat);
+      e.raw[1] = static_cast<std::uint8_t>(numerator);
+      e.operand = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      return Result<MeterChange>{change, Error{}};
+    }
+  }
+  return Result<MeterChange>{
+      MeterChange{},
+      Error{Code::UnsupportedValue,
+            "setTimeSignature: the sequence declares no 0xFD TimeSignature event, so there is no byte "
+            "to change and adding one would change its length"}};
+}
+
 }  // namespace akseq::edit

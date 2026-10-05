@@ -2031,6 +2031,105 @@ int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t fo
   return 0;
 }
 
+// Change a song's time signature and write it out, then PROVE the edit is surgical.
+//
+// A meter change is two operand bytes inside one 0xFD event, so the strongest available check is the
+// same one the note edit uses: reload the written file, compare the two sequence images byte for
+// byte, and assert that exactly the bytes the edit intended are the ones that moved.
+int setMeter(const fs::path& in, int numerator, int denominator, const fs::path& out) {
+  auto chain = loadChain(in);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+
+  int wasPerBeat = 0, wasNum = 0, wasDen = 0;
+  const bool had = akseq::edit::findTimeSignature(decoded.value, &wasPerBeat, &wasNum, &wasDen);
+  if (had) {
+    std::printf("meter before: %d/%d  (ticksPerBeat %d)\n", wasNum, wasDen, wasPerBeat);
+  } else {
+    std::printf("meter before: none declared\n");
+  }
+
+  auto change = akseq::edit::setTimeSignature(decoded.value, numerator, denominator);
+  if (!change.ok()) {
+    std::printf("error: %s: %s\n", codeName(change.error.code), change.error.detail.c_str());
+    return 1;
+  }
+  std::printf("edit        : %d/%d -> %d/%d at sequence byte 0x%X (track %zu, event %zu)\n",
+              change.value.numeratorBefore, change.value.denominatorBefore,
+              change.value.numeratorAfter, change.value.denominatorAfter, change.value.offset,
+              change.value.track, change.value.eventIndex);
+
+  auto report = akseq::edit::exportSong(in, decoded.value, program.value.image, out);
+  if (!report.ok()) {
+    std::printf("error: export: %s: %s\n", codeName(report.error.code), report.error.detail.c_str());
+    return 1;
+  }
+  std::printf("exported    : %s (%zu bytes)\n", out.string().c_str(), report.value.bytesWritten);
+
+  // --- verification: reload and diff ---------------------------------------------------
+  auto chain2 = loadChain(out);
+  if (!chain2.ok()) {
+    std::printf("FAIL: the exported file will not load: %s\n", chain2.error.detail.c_str());
+    return 1;
+  }
+  auto program2 = flatten(chain2.value);
+  if (!program2.ok()) {
+    std::printf("FAIL: the exported file will not flatten: %s\n", program2.error.detail.c_str());
+    return 1;
+  }
+  auto decoded2 = akao::decode(program2.value.image, program2.value.loadVma);
+  if (!decoded2.ok()) {
+    std::printf("FAIL: the exported file will not decode: %s\n", decoded2.error.detail.c_str());
+    return 1;
+  }
+
+  std::size_t changed = 0;
+  std::size_t unexpected = 0;
+  std::uint32_t firstUnexpected = 0;
+  for (std::uint32_t i = 0; i < decoded.value.length; ++i) {
+    const std::uint8_t before = program.value.image[decoded.value.offset + i];
+    const std::uint8_t nowByte = program2.value.image[decoded2.value.offset + i];
+    if (before == nowByte) continue;
+    ++changed;
+    // The event's own opcode byte is at `offset`; its two operands are the next two bytes.
+    const bool intended = i == change.value.offset + 1 || i == change.value.offset + 2;
+    if (!intended) {
+      if (unexpected == 0) firstUnexpected = i;
+      ++unexpected;
+    }
+  }
+  int afterPerBeat = 0, afterNum = 0, afterDen = 0;
+  const bool isNow = akseq::edit::findTimeSignature(decoded2.value, &afterPerBeat, &afterNum, &afterDen);
+  std::printf("verify      : %zu byte(s) changed, %zu of them the two meter operands\n", changed,
+              changed - unexpected);
+  if (isNow) std::printf("              reloaded meter: %d/%d\n", afterNum, afterDen);
+  (void)afterPerBeat;
+
+  if (unexpected != 0) {
+    std::printf("FAIL: %zu byte(s) changed that the edit did not intend (first at 0x%X)\n",
+                unexpected, firstUnexpected);
+    return 1;
+  }
+  if (!isNow || afterNum != numerator || afterDen != denominator) {
+    std::printf("FAIL: the reloaded meter is not the one that was asked for\n");
+    return 1;
+  }
+  std::printf("PASS: the meter edit changed exactly its two operand bytes, and it reloads\n");
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     usage();
@@ -2109,6 +2208,13 @@ int main(int argc, char** argv) {
       return 2;
     }
     return histogram(fs::path(argv[2]));
+  }
+  if (arg1 == "--set-meter") {
+    if (argc < 6) {
+      std::printf("error: --set-meter needs <in.minipsf> <numerator> <denominator> <out.minipsf>\n");
+      return 2;
+    }
+    return setMeter(fs::path(argv[2]), std::atoi(argv[3]), std::atoi(argv[4]), fs::path(argv[5]));
   }
   if (arg1 == "--transpose") {
     if (argc < 5) {

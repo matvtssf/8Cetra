@@ -48,6 +48,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <utility>
 
 namespace akseq::edit {
 
@@ -90,6 +91,44 @@ struct NoteChange {
 // Transpose every track. Returns the number of notes moved; notes that would cross an octave are
 // left alone and counted in `skipped`.
 [[nodiscard]] std::size_t transposeAll(Sequence& seq, int semitones, std::size_t* skipped = nullptr);
+
+// ---------------------------------------------------------------------------
+// Meter
+// ---------------------------------------------------------------------------
+
+// A time signature change. Like a note edit this is LENGTH-PRESERVING: the 0xFD event carries
+// (ticksPerBeat, beatsPerMeasure) in its two operand bytes, so only those bytes move and the pointer
+// table, the overlays and the container header are untouched.
+//
+// The DENOMINATOR is not stored. The sequence stores ticks per beat and the denominator follows from
+// it as `(ppqn * 4) / ticksPerBeat`, which is the reference implementation's formula. So a caller
+// asks for 6/8 and this converts: ticksPerBeat = ppqn*4/8 = 24.
+struct MeterChange {
+  std::size_t track = 0;
+  std::size_t eventIndex = 0;
+  std::uint32_t offset = 0;
+  int ticksPerBeatBefore = 0;
+  int ticksPerBeatAfter = 0;
+  int numeratorBefore = 0;
+  int numeratorAfter = 0;
+  int denominatorBefore = 0;
+  int denominatorAfter = 0;
+};
+
+// Change the sequence's FIRST TimeSignature event, which is the one the transport displays.
+//
+// Fails with UnsupportedValue when the sequence declares no meter at all - there is no byte to edit
+// and adding one would change the sequence's length - or when the denominator does not divide
+// `ppqn * 4` evenly, because the format cannot express it.
+[[nodiscard]] Result<MeterChange> setTimeSignature(Sequence& seq, int numerator, int denominator);
+
+// What a sequence declares, for a transport that has to show it.
+[[nodiscard]] bool findTimeSignature(const Sequence& seq, int* ticksPerBeat, int* numerator,
+                                     int* denominator);
+
+// The meters that actually occur across the fixture set, as (numerator, denominator) pairs, so a
+// chooser offers real musical options rather than arbitrary numbers.
+[[nodiscard]] std::span<const std::pair<int, int>> knownMeters() noexcept;
 
 // ---------------------------------------------------------------------------
 // Export

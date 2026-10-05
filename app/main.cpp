@@ -108,6 +108,7 @@ struct AppState {
   RECT redoRect{};
   RECT playRect{};    // transport ribbon buttons
   RECT stopRect{};
+  RECT meterRect{};   // clickable: the sequence's time signature
   bool draggingPlayhead = false;
   // Custom scrollbars, one per pane. Two independent scroll areas cannot share the window's own
   // scrollbar, so these are drawn rather than delegated to the system.
@@ -809,7 +810,8 @@ void drawApp(HWND hwnd, HDC target) {
       std::snprintf(meter, sizeof(meter), "%d/%d", g_app.songLayout.firstBeatsPerMeasure, denom);
     }
     SetTextColor(target, RGB(168, 210, 176));
-    RECT meterRect{cursorX, kTitleHeight, cursorX + 70, kHeaderHeight};
+    g_app.meterRect = RECT{cursorX, kTitleHeight, cursorX + 70, kHeaderHeight};
+    RECT meterRect = g_app.meterRect;
     DrawTextW(target, toWide(meter).c_str(), -1, &meterRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     cursorX += 74;
 
@@ -1284,6 +1286,41 @@ void seekToTick(std::int32_t tick) {
   InvalidateRect(nullptr, nullptr, FALSE);
 }
 
+// Cycle the time signature through the meters that actually occur in the FF7 set.
+//
+// A meter is two operand bytes in one 0xFD event, so this is a length-preserving edit that goes
+// through exactly the same verified path as a note change: edit the model, re-encode, patch the
+// song's own overlay, re-serialise. A chooser that offered arbitrary numbers could propose a meter
+// the format cannot express; these are the ones the format demonstrably can.
+void cycleMeter() {
+  if (!g_app.loaded) return;
+  int perBeat = 0, numerator = 0, denominator = 0;
+  const bool has = akseq::edit::findTimeSignature(g_app.seq, &perBeat, &numerator, &denominator);
+  const auto meters = akseq::edit::knownMeters();
+  std::size_t index = 0;
+  if (has) {
+    for (std::size_t i = 0; i < meters.size(); ++i) {
+      if (meters[i].first == numerator && meters[i].second == denominator) {
+        index = (i + 1) % meters.size();
+        break;
+      }
+    }
+  }
+  const auto target = meters[index];
+  auto change = akseq::edit::setTimeSignature(g_app.seq, target.first, target.second);
+  if (!change.ok()) {
+    showStatus(std::string("cannot change the meter: ") + change.error.detail);
+    return;
+  }
+  applyModelChange("meter");
+  char buffer[192];
+  std::snprintf(buffer, sizeof(buffer), "meter %d/%d -> %d/%d   (ticksPerBeat %d -> %d)",
+                change.value.numeratorBefore, change.value.denominatorBefore,
+                change.value.numeratorAfter, change.value.denominatorAfter,
+                change.value.ticksPerBeatBefore, change.value.ticksPerBeatAfter);
+  showStatus(buffer);
+}
+
 void togglePlay(HWND hwnd) {
   if (!g_app.loaded || g_app.player == nullptr) return;
   g_app.playing = !g_app.playing;
@@ -1452,6 +1489,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       }
       if (hit(g_app.stopRect)) {
         stopTransport(hwnd);
+        return 0;
+      }
+      if (hit(g_app.meterRect)) {
+        cycleMeter();
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
       // The notation pane's seek ruler: click or drag to move the playhead. Snapping is applied by
