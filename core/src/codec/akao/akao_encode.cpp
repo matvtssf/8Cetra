@@ -221,9 +221,34 @@ Result<std::vector<std::uint8_t>> emit(const Sequence& seq, const Geometry& g,
   std::uint32_t eventNumber = 0;
   for (int i = 0; i < g.trackCount; ++i) {
     for (const Event& e : seq.tracks[static_cast<std::size_t>(i)].events) {
+      // `emit` is the function that READS `raw` and WRITES `out`, so it validates the span itself
+      // instead of trusting a sibling pass to have done it. `claimedMask` checks the operand count;
+      // this loop did not, and with operandBytes = 4 the read of `raw[3]` ran one byte past a 3-byte
+      // std::array. In Release that read whatever was adjacent and the encoder "rejected" the event
+      // by luck; in Debug it tripped the /GS stack cookie and the process died with 0xC0000409 after
+      // several minutes of work. A latent out-of-bounds read that only some builds detect is exactly
+      // why gates have to be run in more than one configuration.
+      if (e.operandBytes > e.raw.size()) {
+        return fail<std::vector<std::uint8_t>>(
+            Code::CorruptHeader,
+            "track " + std::to_string(i + 1) + ": event at 0x" + hex(e.offset, 6) + " records " +
+                std::to_string(e.operandBytes) + " operand bytes; at most " +
+                std::to_string(e.raw.size()) + " can be reproduced from `raw`",
+            e.offset);
+      }
+      const std::uint32_t span = 1u + e.operandBytes;
+      // The same argument for the destination: an event that reaches past the end would index `out`
+      // and `owner` out of range, which is a write, not just a read.
+      if (e.offset > length || span > length - e.offset) {
+        return fail<std::vector<std::uint8_t>>(
+            Code::CorruptHeader,
+            "track " + std::to_string(i + 1) + ": event at 0x" + hex(e.offset, 6) + " spans " +
+                std::to_string(span) + " byte(s) past the sequence end at " +
+                std::to_string(length),
+            e.offset);
+      }
       ++eventNumber;
       ++stats.events;
-      const std::uint32_t span = 1u + e.operandBytes;
       for (std::uint32_t k = 0; k < span; ++k) {
         const std::uint32_t at = e.offset + k;
         const std::uint8_t value = (k == 0) ? e.opcode : e.raw[k - 1];

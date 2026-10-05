@@ -392,7 +392,6 @@ void testEncoderRejectsBadModels() {
                   akao::encodePreservingSource(extended, overlay), Code::CorruptHeader);
   }
 
-  // Two events claiming one byte with different values: the model does not determine the byte.
   // Track 2's data starts after track 1's, so pointing a copied event back at track 1's first byte
   // collides with the Octave event, which writes 0xA5 there.
   {
@@ -408,7 +407,6 @@ void testEncoderRejectsBadModels() {
                   Code::CorruptHeader);
   }
 
-  // The benign case: two events covering the same bytes with the *same* values is reported as
   // ambiguous rather than rejected, because the model still determines every byte.
   {
     akao::Sequence shared = good;
@@ -429,8 +427,9 @@ void testEncoderRejectsBadModels() {
   {
     akao::Sequence wide = good;
     wide.tracks[0].events[0].operandBytes = 4;
+    auto wideResult = akao::encode(wide);
     expectFailure("an event with more operand bytes than `raw` holds is rejected",
-                  akao::encode(wide), Code::CorruptHeader);
+                  wideResult, Code::CorruptHeader);
   }
 
   // size/length disagreement.
