@@ -111,6 +111,10 @@ class Machine {
   [[nodiscard]] std::size_t dmaWords() const noexcept { return dmaWords_; }
   [[nodiscard]] std::size_t vblanks() const noexcept { return vblanks_; }
 
+  // B0:0x19 SetCustomExitFromException(struct*). Recorded rather than acted on: the structure is
+  // a SaveState-style register block that the kernel applies when its exception handler finishes.
+  [[nodiscard]] std::uint32_t customExitStructure() const noexcept { return customExitStructure_; }
+
   // Where is the CPU actually spending its time? A tight polling loop shows up here as a
   // handful of addresses with enormous counts, which is how we find what a wait is spinning on.
   [[nodiscard]] std::vector<std::pair<std::uint32_t, std::uint32_t>> hotPcs(
@@ -278,6 +282,8 @@ class Machine {
   unsigned traceLimit_ = 0;
   unsigned traceCount_ = 0;
   std::vector<std::string> traceLog_;
+
+  std::uint32_t customExitStructure_ = 0;
 
   bool fatal_ = false;
   std::string fatalReason_;

@@ -74,6 +74,7 @@ void Machine::reset() {
   spuTransferCompletesAt_ = 0;
   dmaTransfers_ = 0;
   dmaWords_ = 0;
+  customExitStructure_ = 0;
   nextVblankCycle_ = kCpuClock / (refreshHz_ != 0 ? refreshHz_ : 60u);
   vblanks_ = 0;
   // We HLE the BIOS, so we must also stand in for its boot state. The real kernel leaves
@@ -648,6 +649,21 @@ void Machine::hleCall(std::uint8_t vector) {
         result = 1;
         break;
 
+      case 0x19: {  // SetCustomExitFromException(struct*)
+        // NOT an interrupt hook. Documented (PSXSPX BIOS Interrupt/Exception Handling) as
+        // setting the "Exit" structure the kernel applies once the exception handler finishes.
+        // The structure is a SaveState-style register block:
+        //   +00 r31/ra, +04 r28/sp (exception stacktop - 4), +08 r30/fp, +0C r16..r23, +2C gp
+        //
+        // An earlier attempt here read +04 and jumped to it as an exception dispatcher. That was
+        // wrong: +04 is a stack top, not code. The driver's structure at 0x800504E4 holds
+        // 0x800514C4 there, a zero-filled region, so execution ran off the end of it into data
+        // and hit "unknown opcode 0x00000001 at 0x800515B4".
+        customExitStructure_ = a0;
+        result = 0;
+        break;
+      }
+
       case 0x20:  // UnDeliverEvent: ready events matching class and spec go back to busy
         for (unsigned i = 0; i < kMaxEvents; ++i) {
           const std::uint32_t address = events_[i];
@@ -982,7 +998,6 @@ RunStats Machine::run(std::size_t maxInstructions) {
     tickTimers();
     // A pending IRQ is delivered as soon as interrupts permit and an event is listening. That
     // mirrors the hardware taking the exception at the first opportunity, and it means an event
-    // enabled after the IRQ was raised still fires.
     serviceInterrupts();
     if (idleRun_ > 1000) {
       stats.idleIterations = idleRun_;

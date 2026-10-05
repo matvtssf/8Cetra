@@ -923,6 +923,10 @@ int runProgram(const fs::path& path, std::size_t maxInstructions, std::uint32_t 
   }
   std::printf("interrupts  : %zu delivered, %zu callback delivery(s) skipped\n",
               machine.interruptDeliveries(), machine.callbackDeliveriesSkipped());
+  if (machine.customExitStructure() != 0) {
+    std::printf("exit struct : 0x%08X  (B0:0x19 SetCustomExitFromException)\n",
+                machine.customExitStructure());
+  }
   std::printf("I_STAT      : 0x%08X   I_MASK: 0x%08X\n", machine.iStat(), machine.iMask());
   std::printf("kernel events: %u live\n", machine.eventCount());
   for (unsigned i = 0; i < emu::Machine::kMaxEvents; ++i) {
