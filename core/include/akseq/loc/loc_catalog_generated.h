@@ -81,7 +81,7 @@ inline constexpr std::array<Entry, 105> kCatalog = {{
     {"status.stopped", "stopped", "停止しました"},
     {"status.tagcodepage", "tag code page: {name}", "タグのコードページ: {name}"},
     {"status.tempo.notnumber", "tempo not changed: \"{text}\" is not a number", "テンポを変更できません: 「{text}」は数値ではありません"},
-    {"status.tempo.prompt", "type a tempo in BPM, then Enter (Escape cancels)", "BPM を入力して Enter（Escape で取消）"},
+    {"status.tempo.prompt", "type a tempo in BPM (now {current}), then Enter; Escape cancels", "BPM を入力（現在 {current}）して Enter、Escape で取消"},
     {"status.tempo.refused", "cannot set the tempo: {detail}", "テンポを設定できません: {detail}"},
     {"status.tempo.unchanged", "tempo unchanged", "テンポは変更していません"},
     {"status.tickof", "tick {tick} / {last}", "ティック {tick} / {last}"},

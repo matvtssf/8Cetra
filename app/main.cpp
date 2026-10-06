@@ -2847,11 +2847,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       }
       if (hit(g_app.bpmRect)) {
         g_app.editingTempo = true;
+        // START EMPTY. Pre-filling with the current tempo made typing APPEND to it: clicking the
+        // readout at 81.49 and typing 144 produced 81.49144, which then committed silently. The
+        // prompt says "type a tempo in BPM", so typing has to replace rather than extend. The current
+        // value is still reported, but in the prompt where it is information rather than content.
+        g_app.tempoEntry.clear();
         char current[32];
         std::snprintf(current, sizeof(current), "%.2f",
                       g_app.player ? g_app.player->bpmAtTick(0) : 120.0);
-        g_app.tempoEntry = current;
-        showStatus(akseq::loc::tr("status.tempo.prompt"));
+        showStatus(akseq::loc::tr("status.tempo.prompt", {{"current", current}}));
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }

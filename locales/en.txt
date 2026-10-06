@@ -102,7 +102,7 @@ status.insert.nothing = cannot insert: nothing after the selected note to split
 status.folder.unchanged = folder unchanged
 status.tempo.unchanged = tempo unchanged
 status.tempo.notnumber = tempo not changed: "{text}" is not a number
-status.tempo.prompt = type a tempo in BPM, then Enter (Escape cancels)
+status.tempo.prompt = type a tempo in BPM (now {current}), then Enter; Escape cancels
 status.length.unchanged = length unchanged: already {ticks} ticks
 #. The three words that follow "snap:" in the status line. They are separate keys rather than one
 #. sentence because a translator may need to reorder them.

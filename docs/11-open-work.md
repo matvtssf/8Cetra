@@ -592,3 +592,36 @@ not, and nothing would have said so.
 **Also confirmed while doing it**: a command-line folder still wins over the saved `songFolder`, which
 is what stops a saved setting from sending an export into the user's real fixtures — the failure this
 project hit once already.
+
+## 11.9 The BPM field worked, and appended instead of replacing — FIXED
+
+The F1 overlay says *"click the BPM to type a tempo"*. That path had never been exercised: the meter
+had been, the transport buttons had, the tempo field had not.
+
+**It works.** Clicking opens an entry in the transport row with a visible cursor, digits are taken,
+Backspace deletes, and Enter commits. Typing 144 and pressing Enter gives `144.00 bpm`.
+
+**But it APPENDED.** The click handler pre-filled the entry with the current tempo:
+
+```
+g_app.tempoEntry = current;      // "81.49"
+```
+
+so clicking the readout at `81.49` and typing `144` produced **`81.49144`** — which then **committed
+silently**, a tempo of 81.49 to two decimal places. The user has to delete the old value first, and
+nothing says so. The prompt right next to it reads *"type a tempo in BPM, then Enter"*, which says the
+opposite: typing replaces.
+
+**Fixed**: the entry now starts **empty**, so typing replaces rather than extends, and the current value
+moved into the prompt where it is information rather than content:
+
+```
+status.tempo.prompt = type a tempo in BPM (now {current}), then Enter; Escape cancels
+```
+
+**Verified by doing it both ways.** The first run needed **eight Backspaces** to reach `144.00 bpm`; the
+second needed **none** and reached the same value. Same outcome, different procedure — which is exactly
+what the fix was meant to change.
+
+**How it was found**: by exercising a path nothing completed, which is the same reasoning that turned up
+the settings persistence gap in 11.8. Two rounds, two paths nobody had run, one real defect.
