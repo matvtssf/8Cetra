@@ -370,3 +370,37 @@ recording because they are easy to repeat:
 
 Only comparing the body, with the filename line removed, gives the true answer. The measurement was
 right both times; my comparison was not.
+
+## 10.12 The driver's init COMPLETES, which is why the reverb level is an inference
+
+Earlier rounds recorded that the driver "idles at 0x800294A8". Disassembling that address shows it is
+**not** the idle at all — it is `bne $v0, $zero, -3`, a **wait-for-flag** inside a subroutine, followed by
+`jr $ra`. The tool reports the real idle separately, and it is worth reading:
+
+```
+0x801B81C8  1000FFFF  beq $zero, $zero, -1     ; branch to ITSELF
+0x801B81CC  00000000  nop
+0x801B81D0 ..  all zeros                       ; padding
+```
+
+`beq $zero, $zero, -1` is an **unconditional branch to its own address** — `while (true);`. That is the
+PSF spec's documented idle loop, and its meaning is **not "waiting" but "finished"**: the program has
+run to completion and parked.
+
+**So the driver's initialisation genuinely completes**, and it never writes the 32 reverb registers
+during that run. The reverb is configured when a **song** starts, which is driven by the game loop —
+code the emulation never executes, because the emulator is handed the driver without the game.
+
+Two consequences:
+
+1. **The preset table's role and the wet level are inferences**, and they stay that way. That is not a
+   gap in effort; it is a gap in reachable code. docs/08 8.12 says the same about the level, and it is
+   why the level became a **setting** (`reverbWet`) rather than a defended constant.
+2. **The earlier "idle" claim was imprecise.** `0x800294A8` is a spin, but it is a *subroutine's* spin,
+   not the program's end. Reading the right address took one extra command, and the two look identical
+   if you only see "the PC stops moving".
+
+**A note on how to tell them apart**, because it matters for anyone reading the emulator's output: a
+self-branch with an offset of `-1` and no exit (`beq $zero,$zero,-1`) is the program parking; a
+conditional branch on a register (`bne $v0,$zero,-3`) is a wait, and something is expected to change
+that register. `psfinfo --mips` labels the first one and not the second.
