@@ -1228,6 +1228,8 @@ void usage() {
       "\n"
       "AUDIO\n"
       "  psfinfo --render <file> [out.wav] [maxSeconds]\n"
+"  psfinfo --audition <file> <outdir> [secondsPerNote]\n"
+"                                   render every bank articulation to its own WAV + manifest.tsv\n"
       "                                   render to WAV, honouring the file's length and fade\n"
       "\n"
       "EDIT (writes to <out>; put it beside the source, because a MiniPSF's `_lib` must sit next to\n"
@@ -1425,6 +1427,139 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     return 1;
   }
   std::printf("PASS: audio produced\n");
+  return 0;
+}
+
+// Render EVERY articulation in the bank to its own WAV, one note each, plus a manifest.
+//
+// Why this exists: the FF7 bank is ONE shared bank with 93 articulations, and naming them needs each
+// one heard in isolation. A song render cannot do that - it is 93 instruments mixed together - so this
+// builds a one-note sequence per articulation and renders that. The output is a directory of WAVs plus
+// a manifest, which is what tools/sample_namer.py walks.
+//
+// The note is played AT THE ARTICULATION'S UNITY KEY, so the sample is heard at its natural rate
+// rather than transposed by some arbitrary choice. A silent articulation is reported as SILENT rather
+// than written quietly: 93 files where three are empty is a puzzle, and naming it is not.
+int audition(const fs::path& path, const fs::path& outDir, double secondsPerNote) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto located = akseq::play::AkaoBank::find(program.value.image);
+  if (!located) {
+    std::printf("error: no AKAO sample bank in %s\n", path.string().c_str());
+    return 1;
+  }
+  // Shared, because every Player below holds it for the life of its articulation.
+  auto bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*located));
+
+  std::error_code ec;
+  fs::create_directories(outDir, ec);
+  if (ec) {
+    std::printf("error: cannot create %s: %s\n", outDir.string().c_str(), ec.message().c_str());
+    return 1;
+  }
+
+  const std::size_t count = bank->articulationCount();
+  std::printf("bank        : %zu articulation(s)\n", count);
+  std::printf("out         : %s\n", outDir.string().c_str());
+  std::printf("per note    : %.2f s\n\n", secondsPerNote);
+  std::printf("  idx   peak  unityKey  fine  file\n");
+
+  std::string manifest = "index\twav\tunityKey\tfineCents\tspuStart\tspuLoop\tadsr\n";
+  std::size_t silent = 0;
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const akseq::play::AkaoArticulation& art = bank->articulations[i];
+
+    akao::Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 4096;
+    seq.size = static_cast<std::uint16_t>(4096 - 0x10);
+    akao::Track track;
+    track.offset = 0x20;
+
+    akao::Event change;
+    change.offset = 0x21;
+    change.opcode = 0xA1;  // ProgramChange
+    change.operandBytes = 1;
+    change.category = akao::Category::Control;
+    change.mnemonic = "ProgramChange";
+    change.tick = 0;
+    change.operand = static_cast<std::int32_t>(i);
+    track.events.push_back(change);
+
+    akao::Event note;
+    note.offset = 0x22;  // distinct from the program change, for the reason the tests record
+    note.opcode = 0x0B;  // a note byte
+    note.operandBytes = 0;
+    note.category = akao::Category::Note;
+    note.mnemonic = "Note";
+    note.tick = 6;
+    note.duration = 4000;  // long enough that the window, not the note, decides the length
+    note.deltaTime = 4000;
+    note.key = art.unityKey;
+    track.events.push_back(note);
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+
+    akseq::play::PlayerOptions options;
+    options.bank = bank;
+    options.image = program.value.image;
+    options.loop = false;
+    // The window comes from here. Left unset, the song's own end decides it, and a one-note sequence
+    // ends almost immediately - the mistake that cost a round on 0xA4 (docs/11 11.17).
+    options.playbackSeconds = secondsPerNote;
+    options.fadeSeconds = 0.0;
+    akseq::play::Player player(seq, options);
+
+    const std::size_t frames = static_cast<std::size_t>(secondsPerNote * 44100.0);
+    std::vector<std::int16_t> pcm(frames * 2, 0);
+    player.render(pcm.data(), frames);
+
+    long long peak = 0;
+    for (const std::int16_t sample : pcm) {
+      const long long magnitude = sample < 0 ? -static_cast<long long>(sample) : sample;
+      if (magnitude > peak) peak = magnitude;
+    }
+    if (peak == 0) ++silent;
+
+    char name[32];
+    std::snprintf(name, sizeof(name), "%03zu.wav", i);
+    if (!akseq::play::writeWav((outDir / name).string(), pcm, 44100)) {
+      std::printf("error: cannot write %s\n", (outDir / name).string().c_str());
+      return 1;
+    }
+
+    char row[320];
+    std::snprintf(row, sizeof(row), "%zu\t%s\t%d\t%d\t0x%05X\t0x%05X\t%u %u %u %u %u %u %u %u\n", i,
+                  name, art.unityKey, art.fineTuneCents, art.spuStart, art.spuLoop,
+                  art.adsrFields[0], art.adsrFields[1], art.adsrFields[2], art.adsrFields[3],
+                  art.adsrFields[4], art.adsrFields[5], art.adsrFields[6], art.adsrFields[7]);
+    manifest += row;
+
+    std::printf("  %3zu  %5lld  %8d  %+4d  %s%s\n", i, peak, art.unityKey, art.fineTuneCents, name,
+                peak == 0 ? "   *** SILENT ***" : "");
+  }
+
+  const fs::path manifestPath = outDir / "manifest.tsv";
+  std::ofstream out(manifestPath);
+  if (!out) {
+    std::printf("error: cannot write %s\n", manifestPath.string().c_str());
+    return 1;
+  }
+  out << manifest;
+  out.close();
+  std::printf("\nmanifest    : %s\n", manifestPath.string().c_str());
+  if (silent != 0) {
+    std::printf("WARNING     : %zu articulation(s) rendered silent\n", silent);
+  }
   return 0;
 }
 #endif  // AKSEQ_NO_CHIP
@@ -3161,6 +3296,23 @@ int main(int argc, char** argv) {
     return 2;
 #else
     return renderSong(fs::path(argv[2]), out, seconds, loop);
+#endif
+  }
+  if (arg1 == "--audition") {
+    if (argc < 4) {
+      std::printf("error: --audition needs <file.minipsf> <outdir> [secondsPerNote]\n");
+      return 2;
+    }
+    const fs::path outDir(argv[3]);
+    const double seconds = argc > 4 ? std::strtod(argv[4], nullptr) : 1.6;
+#ifdef AKSEQ_NO_CHIP
+    (void)outDir;
+    (void)seconds;
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so there is nothing to "
+                "render the articulations with\n");
+    return 2;
+#else
+    return audition(fs::path(argv[2]), outDir, seconds);
 #endif
   }
   if (arg1 == "--pianoroll") {
