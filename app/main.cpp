@@ -821,12 +821,20 @@ void layoutSidebar(HWND hwnd) {
   // {0,0,0,0} one would be, by a click at the origin.
   g_app.folderRect = RECT{0, 0, -1, -1};
 
-  if (g_app.sidebarTab != 2) {
-    // Tab 1 keeps the list in the body's left half, beside its detail.
+  if (g_app.sidebarTab == 1) {
+    // THE INSTRUMENTS TAB: below the header, like the songs.
+    //
+    // It used to start at y=10, which is INSIDE the header - so the list was drawn UNDER the transport
+    // bar and its first rows were hidden behind it. That is what "the instruments are still not showing"
+    // was: they were there, behind the transport. The SONGS tab was fixed in 11.52 and this one was left
+    // with the old position, which is the same fault in the same place one tab over.
     ShowWindow(g_app.list, SW_SHOW);
+    const int bodyLeft = kSidebarWidth + 12;
+    const int listTop = kHeaderHeight + 8;
     const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
     const int width = std::max(mid - kSidebarWidth - 20, 80);
-    SetWindowPos(g_app.list, nullptr, kSidebarWidth + 12, 10, width, std::max(bottom - 16, 80),
+    const int listHeight = std::min(std::max(bottom - listTop - 8, 80), 420);
+    SetWindowPos(g_app.list, nullptr, bodyLeft, listTop, width, listHeight,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     return;
   }
