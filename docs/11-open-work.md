@@ -1647,3 +1647,53 @@ measuring cannot correct a wrong *unit* — only reading can.
 
 **`0xC6`/`0xC7` are "FM (Pitch LFO) On/Off"**, and the reference logs them without implementing them,
 so they remain beyond it along with `0xF8`.
+
+## 11.24 Does it reach the real songs? A sweep with a control
+
+Every test for the synthesis work uses a **synthetic** sequence, so they prove the machinery and say
+nothing about the wiring. `0xD8` is the newest feature and the one whose unit was wrong for several
+rounds, so it was worth asking directly: **does removing it change any real song?**
+
+**Method.** Render all 90 songs to a WAV (8 s, `noloop`), hash each, delete it; then disable the feature,
+rebuild, and repeat. ~4.5 s per pass.
+
+**The control comes first, and it is not optional**: the same build swept twice gave **0 differences out
+of 90**. Without that, any difference could be nondeterminism, and the result would be worthless.
+
+**Result**: removing `0xD8` changes the audio of **11 of 90 songs**.
+
+| group | songs |
+|---|---|
+| min `0xD8` tick **0**, audio changed | **11** — 101, 103, 117, 121, 122, 202, 213, 309, 311, 318, 321 |
+| min tick 0, audio unchanged | 5 — values of ±1–2 units, or the track is not audible in the window |
+| min tick **> 0** | **5 — every one unchanged** |
+
+**Every song with its first event beyond the window is unchanged, and every changed song has one at tick
+0.** The five that are unchanged despite a tick-0 event are inferred to be a small value (0.09–0.19
+semitones) or a track that has not entered yet; that part is an explanation rather than a measurement,
+and is marked as one.
+
+### 11.24.1 Two measurement mistakes on the way, both mine
+
+**1. The reconciliation table was sorted by the wrong thing.** It listed the first `0xD8` **by byte
+offset** and called it the first in time, which made `103 Mako Reactor` look like a contradiction — an
+8-second window appearing to respond to a tick-3072 event. Sorting by the **minimum tick** shows `103`
+has an event at tick 0 as well. The anomaly was in the table, not the audio.
+
+**2. The first sweep silently produced nothing.** `Write-Output` inside a PowerShell function goes into
+the **pipeline**, so the caller received an array of the log message and the hashtable rather than the
+hashtable — and `$base.Count` was 2. **This is the same trap as §11.11.1**, ten rounds after it was
+written down. `Write-Host` for messages, one value on the pipeline.
+
+Also: the build failed once with `LNK1104: cannot open app\akseq.exe` because the running app held the
+lock — the trap this project has documented since round 60 and which still catches me.
+
+### 11.24.2 Why this belongs in the routine
+
+The `0xA4` and `0xDD` rounds both ended with code that compiled, passed a synthetic check, and did
+nothing at all in practice — one lost a cue to a missing switch, the other had its cue filtered out. A
+synthetic test cannot see either. **This sweep can**, in ten seconds, and it produces a list of songs
+rather than a yes.
+
+It is worth keeping as a tool. The synthetic tests still matter — they isolate and they are fast — but
+the question "did this reach the music" needs the music.
