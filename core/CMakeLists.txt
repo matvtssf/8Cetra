@@ -21,6 +21,7 @@ set(AKSEQ_CORE_SOURCES
   src/loc/loc.cpp
   src/text/encoding.cpp
   src/config/settings.cpp
+  src/config/instrument_names.cpp
 )
 
 if(NOT AKSEQ_NO_CHIP)

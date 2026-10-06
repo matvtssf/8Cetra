@@ -70,6 +70,15 @@ add_executable(modulation modulation.cpp)
 target_link_libraries(modulation PRIVATE akseq_core)
 target_compile_options(modulation PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME modulation COMMAND modulation)
+
+# The articulation-name file. Fixture-free: text in, names out. Mostly about the ways USER-AUTHORED
+# data goes wrong - a stray comma, a truncated entry, a key that is not a number - because none of
+# those may throw or discard the entries that were fine.
+add_executable(instrument_names instrument_names.cpp)
+target_link_libraries(instrument_names PRIVATE akseq_core)
+target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME instrument_names COMMAND instrument_names)
+
 foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding settings)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)

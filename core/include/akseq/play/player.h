@@ -250,6 +250,13 @@ class Player {
   // a repeating song correlate whether or not the loop ran, so audio similarity cannot prove this.
   [[nodiscard]] std::uint64_t loopCount() const noexcept { return loopCount_; }
   [[nodiscard]] std::size_t voiceCount() const noexcept { return tracks_; }
+  // The articulation a track is currently using, which is what a front end needs to label a channel
+  // row with the instrument's NAME rather than its number. Live rather than a first-program scan: a
+  // song changes program mid-track (0xA1 fires 1635 times across the FF7 set) and the label should
+  // follow what is sounding. Returns 0 for an unknown track.
+  [[nodiscard]] std::uint8_t programOfTrack(std::size_t track) const noexcept {
+    return track < programOfTrack_.size() ? programOfTrack_[track] : 0;
+  }
   // Which bank is in use, for a status line: "FF7" or "preview".
   [[nodiscard]] const char* bankName() const noexcept { return bank_ ? "FF7 sample bank" : "preview"; }
 

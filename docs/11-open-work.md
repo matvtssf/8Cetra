@@ -1734,3 +1734,57 @@ answer through a different code path, which is the most useful thing a second im
 **This belongs in the routine for every synthesis change from now on.** The synthetic tests stay: they
 are fast, they isolate, and they can be falsified by disabling one thing. But "did this reach the
 music" needs the music, and it now costs four seconds to ask.
+
+## 11.26 The instrument database, first half: the names reach the app
+
+The user is transcribing the 1998 PC port's articulation names by hand — 34 of the 93 are done — and
+until now the app had **nowhere to put them**: it has only ever shown the articulation NUMBER, and never
+asked for a name file at all.
+
+**`akseq::config::InstrumentNames`** reads the flat `{"<index>": "<name>"}` object that
+`tools/sample_namer.py` writes, and the header now shows the **selected** track's instrument as
+`<number>  <name>`.
+
+**Where the file lives, and why**: `names.json` in the **bank's own directory**, not the repository.
+The names describe a particular bank — a different one would need different names — so they belong
+beside it. `FF7PSF/` is gitignored, so the user's transcriptions are not committed by construction
+rather than by remembering (D9).
+
+**A MISSING NAME IS NOT AN ERROR.** 62 of 93 are unnamed, so every label falls back to the number, and
+an unnamed articulation reads exactly as it did before this existed. The field is dimmed when unnamed,
+which makes "named" and "not named yet" distinguishable without a second label.
+
+**Number first, name second**, deliberately: the field reads the same either way, and it needs **no
+translated sentence around it** — docs/07 §7.3 forbids composing one, and a new catalog key would have
+had to be added to both catalogs or `loc_catalog` fails.
+
+### 11.26.1 User-authored data, so the checks are about the ways it goes wrong
+
+`tests/instrument_names.cpp` is 23 checks, and most of them are malformed input: a stray comma, a
+missing value, a key that is not a number, a file truncated mid-entry, an empty file, a JSON array. The
+rule is the settings file's rule — **a bad entry is skipped and counted, never fatal and never allowed
+to discard the entries that were fine.** A name keyed by a word is rejected rather than defaulting to
+index 0, which would silently mislabel an instrument.
+
+### 11.26.2 The label is live, not a first-event scan
+
+`Player::programOfTrack(track)` exposes the articulation the track is **currently** using. A scan for
+each track's *first* `0xA1` would have been simpler and wrong: `0xA1` fires **1635 times** across the
+FF7 set, so a song changes instrument mid-track and the label should follow what is sounding.
+
+### 11.26.3 Verified by looking at it
+
+A unit test proves the parser; it says nothing about whether the app displays anything. Captured the
+window with `PrintWindow` and read the image:
+
+```
+The Prelude
+[play] [stop]  00:00.00 / 04:28.00   tick 0 / 10046    81.49 bpm   4/4   loop on   snap off   0  Sine Wave Mid
+```
+
+`0  Sine Wave Mid` — the number and the user's own name, in the app.
+
+**One thing this round got wrong twice, in the same way**: a crop that ran off the bitmap (`x=16 +
+width 1424 > 1424`), and before it a crop 39 pixels too high — `PrintWindow` draws the FRAME, so the
+client origin sits at (16, 39) in the captured image. Both values are already written down in this
+project's notes, and both were still misapplied. Reading a number is not the same as using it.

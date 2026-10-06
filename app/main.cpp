@@ -31,6 +31,7 @@
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
 #include "akseq/config/settings.h"
+#include "akseq/config/instrument_names.h"
 #include "akseq/text/encoding.h"
 #include "akseq/view/song_layout.h"
 
@@ -117,6 +118,10 @@ struct AppState {
   double playbackSeconds = 0.0;  // the file's `length` tag; 0 means play the sequence to its end
   double fadeSeconds = 0.0;      // the file's `fade` tag
   int selectedTrack = -1;
+  // The FF7 PC port's articulation names, read from names.json beside the bank (see scanSongs). Empty
+  // until the user supplies them, in which case every label falls back to the number.
+  akseq::config::InstrumentNames instrumentNames;
+  std::string namesPath;
   // Mute and solo. Solo is expressed to the Player as "mute everything else" rather than as a second
   // mode, so the Player needs to know one thing and the two controls cannot disagree.
   std::uint64_t mutedMask = 0;
@@ -402,6 +407,18 @@ void scanSongs() {
     if (entry.path().extension() == ".minipsf") g_app.songs.push_back(entry.path());
   }
   std::sort(g_app.songs.begin(), g_app.songs.end());
+  // The articulation names the user transcribed from the 1998 PC port, read from the BANK's own
+  // directory. They describe that bank, so a different folder gets different names - and a folder with
+  // no names.json simply shows numbers, as every build did before this existed. A failure here is not
+  // worth a status line: the file is optional by design and 62 of the 93 articulations are unnamed.
+  g_app.instrumentNames = akseq::config::InstrumentNames{};
+  const std::string namesPath =
+      akseq::config::InstrumentNames::defaultPathFor(g_app.folder.string());
+  if (g_app.instrumentNames.loadFile(namesPath)) {
+    g_app.namesPath = namesPath;
+  } else {
+    g_app.namesPath.clear();
+  }
 }
 
 #ifdef AKSEQ_HAS_AUDIO
@@ -1617,6 +1634,27 @@ void drawApp(HWND hwnd, HDC target) {
     RECT snapRect{cursorX, kTitleHeight, cursorX + 110, kHeaderHeight};
     DrawTextW(target, toWide(snapText).c_str(), -1, &snapRect,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    // The SELECTED track's instrument: its number, and the FF7 PC port's own name for it where the
+    // user has supplied one. This is the only place the app says what a track is playing at all, and
+    // before instrument_names existed there was nowhere it could have said it.
+    //
+    // Number first and name second, deliberately, so the field reads the same whether or not a name
+    // exists - and so it needs no translated sentence around it (docs/07 7.3 forbids composing one).
+    // Dimmed when the name is missing, which makes the difference between "named Brass" and "not named
+    // yet" visible without a second label.
+    if (g_app.selectedTrack >= 0 && g_app.player != nullptr) {
+      const int articulation = static_cast<int>(
+          g_app.player->programOfTrack(static_cast<std::size_t>(g_app.selectedTrack)));
+      const std::string& named = g_app.instrumentNames.find(articulation);
+      const std::string shown =
+          named.empty() ? std::to_string(articulation)
+                        : std::to_string(articulation) + "  " + named;
+      SetTextColor(target, named.empty() ? RGB(126, 134, 152) : RGB(226, 210, 170));
+      RECT instRect{cursorX + 114, kTitleHeight, cursorX + 330, kHeaderHeight};
+      DrawTextW(target, toWide(shown).c_str(), -1, &instRect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
   }
 
   // NOTE: the "nothing is loaded" message is drawn at the END of this function, not here.
