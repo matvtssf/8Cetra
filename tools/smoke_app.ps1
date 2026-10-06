@@ -261,7 +261,10 @@ if ($idleA -ne $idleHash) {
 Start-Sleep -Milliseconds 2500
 $playingHash = TransportHash $h
 [Smoke]::Click($h, 347, $ribbonY)          # stop
-Start-Sleep -Milliseconds 2600             # past the 1.4s ring-out
+# PAST THE RING-OUT. This was 2600 ms for a 1.4 second window; the window is 3.0 seconds now, because
+# 1.4 was SHORTER than the ADSR release on these banks and cut the tail - which is what the user heard as
+# "abruptly stopped". THIS CHECK CAUGHT THAT CHANGE and failed correctly, which is the whole point of it.
+Start-Sleep -Milliseconds 4200
 $stoppedHash = TransportHash $h
 Write-Output "smoke: transport idle $idleHash  playing $playingHash  stopped $stoppedHash"
 if ($playingHash -eq $idleHash) {

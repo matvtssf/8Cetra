@@ -1823,6 +1823,51 @@ int main() {
     check(fadedLate < plainLate * 0.9,
           "an ExpressionFade to silence leaves the note quieter than the same note without it");
   }
+  // --- A STOP RELEASES THE NOTES, AND THE WINDOW OUTLASTS THE RELEASE ------------------------------
+  //
+  // THE USER'S DESCRIPTION, which corrected a misdiagnosis: "the notes ringing out using their release
+  // in the ADSR would work too, it's just the sound didn't act like key offs, they acted like it clicked
+  // quiet then continued playing, then abruptly stopped."
+  //
+  // So there are TWO things to assert and the first version of this test asserted neither:
+  //
+  //   * the notes RELEASE - they do not stop dead and they are not faded artificially. A key-off leaves
+  //     the sample sounding through its own ADSR release, and that is correct;
+  //   * and the RENDER OUTLASTS THAT RELEASE. The bug was never the release; it was the application
+  //     stopping the audio device on a 1.4 second wall-clock timer, which CUT a tail that was still
+  //     sounding. "Then abruptly stopped."
+  {
+    akseq::play::PlayerOptions opts;
+    opts.playbackSeconds = 0.0;
+    opts.fadeSeconds = 0.0;
+    akseq::play::Player player(sustainedSequence(0), opts);
+    std::vector<std::int16_t> pcm(44100 * 4 * 2, 0);
+    player.render(pcm.data(), 44100);   // one second of the note sounding
+
+    auto rms = [&](std::size_t from, std::size_t span) {
+      double energy = 0.0;
+      for (std::size_t f = from; f < from + span && (f * 2 + 1) < pcm.size(); ++f) {
+        const double sample = pcm[f * 2];
+        energy += sample * sample;
+      }
+      return std::sqrt(energy / static_cast<double>(span));
+    };
+    const double sounding = rms(44100 * 3 / 4, 4410);
+
+    player.releaseAllVoices(3.0);       // the window the application now uses
+    std::fill(pcm.begin(), pcm.end(), 0);
+    player.render(pcm.data(), 44100 * 3);
+
+    const double afterRequest = rms(2205, 2205);          // ~50..100 ms after the key-off
+    const double atWindowEnd = rms(44100 * 3 - 4410, 4410);  // the last tenth of the window
+    std::printf("      stop: RMS %.0f sounding, %.0f just after the key-off, %.0f at the window's end\n",
+                sounding, afterRequest, atWindowEnd);
+    check(sounding > 100.0, "the note really was sounding before the stop");
+    check(afterRequest > sounding * 0.2,
+          "a stop RELEASES the note - it is still sounding just after, as a key-off should be");
+    check(atWindowEnd < sounding * 0.05,
+          "and the ring-out window OUTLASTS that release, so nothing is cut off mid-tail");
+  }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

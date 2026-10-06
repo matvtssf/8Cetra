@@ -29,7 +29,7 @@
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/slur_spans.h"
-#include "akseq/edit/volume_lane.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
@@ -185,7 +185,8 @@ struct AppState {
   // The selected track's volume/expression breakpoints, for the effect lane in the piano roll. The
   // breakpoints are what the AUDIO uses - which they only became once the Volume cue was made to update
   // the sounding voice (docs/12 12.4). A lane drawn from a value the player ignores would be decoration.
-  std::vector<akseq::edit::VolumePoint> volumePoints;
+  // Every effect this track uses, as breakpoints, for the stacked lanes in the piano roll.
+  std::vector<akseq::edit::EffectLane> effectLanes;
   // Stop and pause release the voices and let the reverb ring out, then finish. Stopping the device at
   // once truncated the tail, which is what made stop sound like a switch.
   bool ringingOut = false;
@@ -446,6 +447,36 @@ COLORREF parseColour(const char* hex) {
 // The notation pane has its own zoom, applied here and nowhere else: the roll is authored at a fixed
 // width, and the pane scales it. A zoom of 0 means "not chosen yet" and is resolved to fit by the
 // paint, so a song opens showing all of itself rather than an arbitrary left-hand slice.
+// WHAT COLOUR AN EFFECT IS, IN ONE PLACE.
+//
+// A lane and its badge have to agree about which effect is which, and the way two views stop agreeing is
+// by each repeating the same literals. The vibrato and tremolo values are the ones the modulation badges
+// already used; the rest are chosen to sit beside them.
+COLORREF effectColour(akseq::edit::EffectKind kind) {
+  switch (kind) {
+    case akseq::edit::EffectKind::Volume:
+      return RGB(150, 200, 255);
+    case akseq::edit::EffectKind::Pan:
+      return RGB(198, 150, 236);
+    case akseq::edit::EffectKind::VibratoDepth:
+      return RGB(150, 226, 170);
+    case akseq::edit::EffectKind::TremoloDepth:
+      return RGB(226, 176, 96);
+    case akseq::edit::EffectKind::ReverbDepth:
+      return RGB(120, 200, 232);
+    case akseq::edit::EffectKind::Count:
+      break;
+  }
+  return RGB(150, 200, 255);
+}
+
+// The modulation badges predate EffectKind and carry a bool, so the mapping lives here rather than being
+// written out again at each of their call sites.
+COLORREF modulationColour(bool isTremolo) {
+  return effectColour(isTremolo ? akseq::edit::EffectKind::TremoloDepth
+                                : akseq::edit::EffectKind::VibratoDepth);
+}
+
 int noteScreenX(int layoutX) {
   const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
   const int scaled = layoutX * zoom / 100;
@@ -1129,7 +1160,7 @@ void rebuildArrangement(const std::string& title) {
   // moves its block, and neither can go stale against the other.
   g_app.loopRegions = akseq::edit::loopRegions(g_app.seq);
   g_app.slurSpans = akseq::edit::slurSpans(g_app.seq);
-  g_app.volumePoints = akseq::edit::volumeLane(g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)));
+  g_app.effectLanes = akseq::edit::effectLanes(g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)));
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -2446,7 +2477,7 @@ void drawApp(HWND hwnd, HDC target) {
           const int top = y + 2;
           const int bottom = y + row.height - 3;
           // Vibrato and tremolo get different hues so a row carrying both is readable at a glance.
-          const COLORREF onColour = span.isTremolo ? RGB(226, 176, 96) : RGB(150, 226, 170);
+          const COLORREF onColour = modulationColour(span.isTremolo);
 
           if (onX >= blockRect.left - 2 && onX <= blockRect.right + 2) {
             RECT r{onX - 2, top, onX + 3, bottom};
@@ -2812,80 +2843,90 @@ void drawApp(HWND hwnd, HDC target) {
   // notation is zoomed wider than the pane.
   {
     const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
-    // ---- THE EFFECT LANE ---------------------------------------------------------------------------
+    // ---- THE EFFECT LANES --------------------------------------------------------------------------
   //
-  // Volume and expression over time for the selected track, drawn as a band at the foot of the roll.
-  // This is the first effect lane.
+  // One band per effect the selected track uses, stacked upward from the foot of the roll: volume first
+  // (the one every song has), then pan, then the depths. Each is drawn as straight segments between the
+  // breakpoints its model gives.
   //
-  // IT IS ONLY WORTH DRAWING BECAUSE OF §12.4. Until the Volume cue was made to update the SOUNDING
-  // voice, a fade was emitted as 64 cues and filed away - so a lane drawn from these breakpoints would
-  // have shown a ramp the player never played. A lane is honest only when the value it draws is a value
-  // the audio uses.
+  // THEY SCROLL WITH THE MUSIC rather than floating over it, because a lane pinned to the window would
+  // lie about where a fade happens. They sit inside the pane clip for the same reason.
   //
-  // Drawn above the scrollbars and inside the pane clip, so it scrolls with the music rather than
-  // floating over it - a lane pinned to the window would lie about where a fade happens.
+  // AND THEY ARE ONLY WORTH DRAWING BECAUSE OF §12.4: until the Volume cue updated the SOUNDING voice, a
+  // fade was emitted as 64 cues and filed away, so this would have drawn a ramp the player never played.
   {
-    const int laneBottom = nota.bottom - kScrollBarThickness - 4;
-    const int laneTop = laneBottom - 44;
-    if (laneBottom > rollTop + 60) {
-      const int laneLeft = originX + axisW;
-      const int laneRight = nota.right - kScrollBarThickness;
-      RECT band{laneLeft, laneTop, laneRight, laneBottom};
+    const int laneBottomLimit = nota.bottom - kScrollBarThickness - 4;
+    constexpr int kLaneHeight = 34;
+    constexpr int kLaneGap = 2;
+    const int available = laneBottomLimit - rollTop - 40;
+    const int room = std::max(available / std::max(kLaneHeight + kLaneGap, 1), 0);
+    const int shown = std::min(static_cast<int>(g_app.effectLanes.size()), room);
+    for (int laneIndex = 0; laneIndex < shown; ++laneIndex) {
+      const auto& lane = g_app.effectLanes[static_cast<std::size_t>(laneIndex)];
+      const int bottom = laneBottomLimit - laneIndex * (kLaneHeight + kLaneGap);
+      const int top = bottom - kLaneHeight;
+      const int left = originX + axisW;
+      const int right = nota.right - kScrollBarThickness;
+      if (left >= right) break;
+
+      RECT band{left, top, right, bottom};
       HBRUSH bandBrush = CreateSolidBrush(RGB(16, 19, 25));
       FillRect(target, &band, bandBrush);
       DeleteObject(bandBrush);
       HBRUSH edgeBrush = CreateSolidBrush(RGB(46, 54, 70));
-      RECT topEdge{laneLeft, laneTop, laneRight, laneTop + 1};
+      RECT topEdge{left, top, right, top + 1};
       FillRect(target, &topEdge, edgeBrush);
       DeleteObject(edgeBrush);
 
-      SetTextColor(target, RGB(132, 142, 162));
-      RECT laneLabel{laneLeft + 6, laneTop + 2, laneLeft + 120, laneTop + 16};
-      DrawTextW(target, toWide("Volume").c_str(), -1, &laneLabel,
+      // The LABEL carries the colour as well as the line, because a constant effect draws a flat line and
+      // a flat line has no colour to read. The whole band then says which effect it is at a glance.
+      SetTextColor(target, effectColour(lane.kind));
+      RECT laneLabel{left + 6, top + 2, left + 130, top + 16};
+      DrawTextW(target, toWide(akseq::edit::effectKindName(lane.kind)).c_str(), -1, &laneLabel,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-      if (g_app.layout.lastTick > 0 && !g_app.volumePoints.empty()) {
-        const double laneTtp = static_cast<double>(g_app.layout.rollWidth) /
-                               static_cast<double>(g_app.layout.lastTick);
-        // Level = volume x expression, which is what the player multiplies. 0..127 in, 0..1 out.
-        const auto levelAt = [](const akseq::edit::VolumePoint& point) {
-          return (static_cast<double>(point.volume) / 127.0) *
-                 (static_cast<double>(point.expression) / 127.0);
-        };
-        const int laneHeight = laneBottom - laneTop - 18;
-        int lastX = 0;
-        int lastY = 0;
-        bool haveLast = false;
-        for (const auto& point : g_app.volumePoints) {
-          const int x = noteScreenX(
-              g_app.layout.marginLeft + static_cast<int>(static_cast<double>(point.tick) * laneTtp));
-          const int y = laneBottom - 2 - static_cast<int>(levelAt(point) * laneHeight);
-          // The segment is filled a column at a time, so it reads as a line at any zoom without a path
-          // API. Guarded on x != lastX: a zero-width segment would divide by zero, and a volume and an
-          // expression arriving on the same tick legitimately produce two points at one x.
-          if (haveLast && x != lastX) {
-            const int fromX = std::min(lastX, x);
-            const int toX = std::max(lastX, x);
-            for (int cx = fromX; cx <= toX; ++cx) {
-              const double along =
-                  static_cast<double>(cx - lastX) / static_cast<double>(x - lastX);
-              const int cy = lastY + static_cast<int>(static_cast<double>(y - lastY) * along);
-              if (cx < laneLeft || cx >= laneRight) continue;
-              RECT dot{cx, cy, cx + 1, cy + 2};
-              HBRUSH line = CreateSolidBrush(RGB(150, 200, 255));
-              FillRect(target, &dot, line);
-              DeleteObject(line);
-            }
-          } else if (!haveLast && x >= laneLeft && x < laneRight) {
-            RECT dot{x, y, x + 1, y + 2};
-            HBRUSH line = CreateSolidBrush(RGB(150, 200, 255));
+      if (g_app.layout.lastTick <= 0 || lane.points.size() < 2) continue;
+      const double laneTtp = static_cast<double>(g_app.layout.rollWidth) /
+                             static_cast<double>(g_app.layout.lastTick);
+      // Pan and the depths run 0..127; reverb is 16-bit, so it is scaled by its own largest value.
+      double peak = 127.0;
+      for (const auto& point : lane.points) {
+        peak = std::max(peak, static_cast<double>(std::abs(point.value)));
+      }
+      const int plotTop = top + 16;
+      const int plotHeight = std::max(bottom - plotTop - 2, 2);
+      int lastX = 0;
+      int lastY = 0;
+      bool haveLast = false;
+      for (const auto& point : lane.points) {
+        const int x = noteScreenX(
+            g_app.layout.marginLeft + static_cast<int>(static_cast<double>(point.tick) * laneTtp));
+        const double level = std::clamp(static_cast<double>(point.value) / peak, 0.0, 1.0);
+        const int y = bottom - 2 - static_cast<int>(level * plotHeight);
+        // A column at a time, so it reads as a line at any zoom without a path API. Guarded on x != lastX:
+        // a zero-width segment would divide by zero, and a volume and an expression on the same tick
+        // legitimately produce two points at one x.
+        if (haveLast && x != lastX) {
+          const int fromX = std::min(lastX, x);
+          const int toX = std::max(lastX, x);
+          for (int cx = fromX; cx <= toX; ++cx) {
+            if (cx < left || cx >= right) continue;
+            const double along = static_cast<double>(cx - lastX) / static_cast<double>(x - lastX);
+            const int cy = lastY + static_cast<int>(static_cast<double>(y - lastY) * along);
+            RECT dot{cx, cy, cx + 1, cy + 2};
+            HBRUSH line = CreateSolidBrush(effectColour(lane.kind));
             FillRect(target, &dot, line);
             DeleteObject(line);
           }
-          lastX = x;
-          lastY = y;
-          haveLast = true;
+        } else if (!haveLast && x >= left && x < right) {
+          RECT dot{x, y, x + 1, y + 2};
+          HBRUSH line = CreateSolidBrush(effectColour(lane.kind));
+          FillRect(target, &dot, line);
+          DeleteObject(line);
         }
+        lastX = x;
+        lastY = y;
+        haveLast = true;
       }
     }
   }
@@ -3130,7 +3171,7 @@ void drawModulationModal(HDC dc) {
     const std::size_t span_ = form->count - 3;
     const int width = m.shapeArea.right - m.shapeArea.left - 1;
     const int half = (m.shapeArea.bottom - m.shapeArea.top) / 2 - 4;
-    HPEN curve = CreatePen(PS_SOLID, 1, span.isTremolo ? RGB(226, 176, 96) : RGB(150, 226, 170));
+    HPEN curve = CreatePen(PS_SOLID, 1, modulationColour(span.isTremolo));
     SelectObject(dc, curve);
     bool started = false;
     for (std::size_t i = 0; i < samples; ++i) {
@@ -3235,7 +3276,10 @@ void stopTransport(HWND hwnd) {
   // RING OUT, do not guillotine. RELEASING THE VOICES STOPS THE MUSIC AT ONCE - every note's own release
   // runs - and only the reverb tail continues, which is what was asked for. The device is stopped and
   // the playhead rewound once that tail has run, in the timer.
-  constexpr double kRingOutSeconds = 1.4;
+  // LONG ENOUGH FOR THE RELEASE TO FINISH. This was 1.4 seconds - SHORTER than the ADSR release on these
+  // banks - so the tail was still sounding when the device was stopped, and THAT is what the user heard
+  // as "abruptly stopped". The window has to outlast the sound, not the other way round.
+  constexpr double kRingOutSeconds = 3.0;
   g_app.player->releaseAllVoices(kRingOutSeconds);
   g_app.ringingOut = true;
   g_app.ringOutRewinds = true;
@@ -3350,7 +3394,10 @@ void togglePlay(HWND hwnd) {
   if (!g_app.loaded || g_app.player == nullptr) return;
   const bool wasPlaying = g_app.playing;
   g_app.playing = !g_app.playing;
-  constexpr double kRingOutSeconds = 1.4;
+  // LONG ENOUGH FOR THE RELEASE TO FINISH - 1.4 seconds was SHORTER than the ADSR release on these banks,
+  // so the tail was still sounding when the device was stopped, which is what the user heard as "abruptly
+  // stopped". The window has to outlast the sound, not the other way round.
+  constexpr double kRingOutSeconds = 3.0;
   if (g_app.playing) {
     startAudio();  // falls back to silent-but-real rendering when there is no device
     SetTimer(hwnd, kPlayTimer, kPlayTimerMs, nullptr);
@@ -3442,7 +3489,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // "rewound and silent". The timer is deliberately NOT killed when stop is pressed, because it is
       // what keeps the audio callback fed while the tail decays.
       if (wParam == kPlayTimer && g_app.ringingOut && g_app.player != nullptr) {
-        if (GetTickCount64() >= g_app.ringOutDoneAt) {
+        // FINISH ON THE PLAYER'S OWN END, not only on the clock. The render is extended by the ring-out,
+        // so finished() means the voices AND the reverb have both run out, which is the honest signal.
+        // The clock stays as a safety net in case the device never renders again.
+        if (g_app.player->finished() || GetTickCount64() >= g_app.ringOutDoneAt) {
           g_app.ringingOut = false;
           if (g_app.ringOutRewinds) {
             g_app.player->rewind();

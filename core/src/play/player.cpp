@@ -1502,6 +1502,28 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   // It EXTENDS totalFrames_ rather than special-casing the render, which leaves the end-of-song
   // behaviour above untouched - a song that simply finishes still ends in silence, as it must.
   if (ringOutRequested_.exchange(false, std::memory_order_relaxed)) {
+    // THE DRY SIGNAL STOPS NOW; ONLY THE REVERB TAILS.
+    //
+    // This used to call keyOff() and nothing else, which starts each voice's own ADSR RELEASE - and these
+    // samples have releases measured in seconds, so a stop faded the notes out over that long. The user
+    // asked for the REVERB to ring out, not the notes: "stopping a song keeps it playing for a few
+    // seconds before it stops."
+    //
+    // Zeroing the voice levels silences the dry signal at once. The reverb's tail is ALREADY IN ITS OWN
+    // BUFFER, so it decays into the extended frames on its own - and that is the part that was asked for.
+    // KEY OFF, AND LET THE ADSR RELEASE DO ITS JOB.
+    //
+    // This was briefly changed to zero the voice levels outright, on a MISDIAGNOSIS: the report was "it
+    // keeps playing for a few seconds", which sounded like a slow release. The user corrected it - "the
+    // notes ringing out using their release in the ADSR would work too, it's just the sound didn't act
+    // like key offs, they acted like it clicked quiet then continued playing, then abruptly stopped".
+    //
+    // THAT IS A DIFFERENT BUG AND IT WAS NEVER IN THIS LOOP. The notes were released, kept sounding
+    // through their release, and then THE DEVICE WAS STOPPED ON A WALL-CLOCK TIMER by the application -
+    // which cut whatever was still ringing. Zeroing the levels made it worse by adding the click.
+    //
+    // So: release the voices here, and let the ring-out run until the RENDER says it has finished rather
+    // than until a clock says so.
     for (auto& voice : chip_.voices) {
       voice.keyOff();
     }

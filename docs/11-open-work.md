@@ -3650,3 +3650,53 @@ poll for results.
 
 **The rule holds and is now the more useful half: a failure that moves between runs is not flakiness
 until it has been shown to be timing.**
+
+## 12.7 Stop: the release was right all along, and the window was cutting it
+
+**I misdiagnosed this, and the user corrected it in one sentence:**
+
+> *"the notes ringing out using their release in the ADSR would work too, it's just the sound didn't act
+> like key offs, they acted like it clicked quiet then continued playing, then abruptly stopped"*
+
+**That description does not fit a slow release** - and I had already "fixed" it as one, by zeroing every
+voice's level on stop. That was wrong twice over: the ADSR release is the **correct** behaviour, and the
+zeroing added the **click** the user heard.
+
+**What the description does fit, exactly:**
+
+1. the notes were released and **kept sounding through their release** - "it ... continued playing";
+2. the application then **stopped the audio device on a 1.4 second wall-clock timer** - and 1.4 seconds is
+   **shorter than the release on these banks**, so the tail was still sounding - "then abruptly stopped".
+
+**The bug was never in the player's ring-out. It was the clock in the application.**
+
+### 12.7.1 Fixed
+
+* **the zeroing is reverted** - a plain `keyOff()`, and the sample's own ADSR release rings;
+* **the window is 3.0 seconds**, because the window has to outlast the sound rather than the other way
+  round;
+* **the ring-out finishes on `player->finished()`**, not on a clock. The render is extended by the
+  ring-out, so `finished()` means the voices *and* the reverb have both run out - which is the honest
+  signal. The clock remains only as a safety net in case the device never renders again.
+
+### 12.7.2 The test said the opposite, and had to be rewritten
+
+The check written for the misdiagnosis asserted the dry signal was **silent within 50 ms**. With the
+correct behaviour restored it reported `4448` and **failed** - which was the test being wrong, not the
+sound. It now asserts the two things that are actually true:
+
+| | measured |
+|---|---|
+| sounding before the stop | 5115 |
+| **just after the key-off** | **3080** - still sounding, as a key-off should be |
+| **at the end of the window** | **0** - nothing cut off mid-tail |
+
+**The transport check in the smoke test also caught this change**: the ring-out grew from 1.4 s to 3.0 s
+and the check, which waited 2.6 s, failed with *"STOP DID NOT STOP"*. That is the check doing exactly what
+it was built for in §11.59 - it is the same check that would have caught the original bug, and this time
+it caught my own change to the timing. The wait is now 4.2 seconds.
+
+**Still open, and the user's larger concern: songs desyncing and breaking in the region blocks.** The
+suggested approach - export to `.mid` with VGMTrans and compare against this application - is the right
+one and is the next round's work. It is the same shape as every other hard thing here: a mechanism proven
+against itself, and a reference to compare it to.
