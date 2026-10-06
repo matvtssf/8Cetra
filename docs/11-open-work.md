@@ -852,3 +852,32 @@ tidied: a capture taken shortly after a note drag showed `history 1 back` with `
 `exportEdited` guarding on `dirty`, a grey button and a successful export cannot both be true at the
 same instant — so the likely reading is that the capture was taken before the edit had been committed,
 but that was not established and is not claimed.
+
+### 11.11.3 The stale-capture hypothesis is eliminated
+
+The previous round left one observation unexplained: a capture after a note drag showed
+`history 1 back` with **Export PSF grey**. With `exportEdited` guarding on `dirty`, a grey button and a
+successful export cannot both be true at the same instant, so I suspected the capture itself was
+returning a frame from before the edit.
+
+**It is not.** Clicking the meter and capturing four times — immediately, after `InvalidateRect` +
+`UpdateWindow`, and again after 800 ms — gives:
+
+```
+  s0  before the click                94C7A18755ED23A9
+  s1  immediately after               0280280354C75109
+  s2  after a forced repaint          0280280354C75109
+  s3  800 ms later                    0280280354C75109
+```
+
+**The first capture after the click is already correct**, and a forced repaint changes nothing.
+`PrintWindow` is not lagging, so the hypothesis is dead rather than merely unsupported.
+
+**That leaves the round-104 observation genuinely unexplained**, and it is recorded that way. What is
+known: the `dirty` bug was real and is fixed; `PrintWindow` is not stale; and the grey-with-history
+state was seen once, on a build that no longer exists.
+
+**Why record a negative result at all**: the hypothesis was the natural one and would have been easy to
+assume rather than test — "screenshots sometimes lag" is true of many tools. It cost one command to
+kill, and leaving it standing would have sent a future investigation down a dead end while sounding
+like an explanation.
