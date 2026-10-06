@@ -468,53 +468,46 @@ implementation runs at a different rate.
   at 44100 with a 22050 reverb the conversion is part of getting the decay right.
 - **The main-volume routing.** The reverb is fed from the same voices, and how much of each voice
   reaches it is a separate question from how much reaches the dry output.
-### 8.12.1 Where the DSP stopped, and why — CORRECTED
+### 8.12.1 The DSP is IMPLEMENTED — and the diagnosis recorded here first was wrong
 
-**The diagnosis first recorded here was wrong, and this replaces it.** It said the algorithm reads four
-comb addresses (`mLCOMB1..4`) that are never written, so the network is silent. The observation was
-true; the conclusion drawn from it was not.
+**This section used to say the reverb could not be built.** It said the algorithm reads four comb
+addresses (`mLCOMB1..4`) that are never written, so the network is silent. That observation was
+**wrong**, and the reverb is now built, tested and audible.
 
-Two independent research passes settled it. The comb taps are **read-only pointers by design**: psx-spx
-types them `src` in its register table, where the reflection and all-pass addresses are typed `src/dst`
-— read *and* written. Nothing writes the comb taps at runtime, in the driver or in the hardware. They
-are **static offsets belonging to the preset**, loaded exactly like the others, and ipatix's plugin
-does load them (`psx_rev->mLCOMB1 = (preset->mLCOMB1 << 2) * stretch_factor;`).
+The correction, which matters more than the feature: **`mLCOMB1..4` are not comb *taps*, they are the
+accumulator SOURCES** (`ACC_SRC_A0..D1`). What fills them is the `MIX_DEST` accumulators — which in the
+preset table are the fields this project happens to call `mLAPF1/2` and `mRAPF1/2`. Both register lists
+are in register order, so a preset field maps to a register **by position**, and once that mapping is
+written down the algorithm is Corlett's, verbatim.
 
-So they are not zero, and they do not need writing. They contain something because **the reverb buffer
-wraps**:
+| preset field | psx-spx register | | preset field | psx-spx register |
+|---|---|---|---|---|
+| `dAPF1`, `dAPF2` | `FB_SRC_A`, `FB_SRC_B` | | `dLSAME`, `dRSAME` | `IIR_SRC_A0/A1` |
+| `vIIR` | `IIR_ALPHA` | | `mLDIFF`, `mRDIFF` | `IIR_DEST_B0/B1` |
+| `vCOMB1..4` | `ACC_COEF_A..D` | | `dLDIFF`, `dRDIFF` | `IIR_SRC_B1/B0` |
+| `vWALL` | `IIR_COEF` | | `mLAPF1/2`, `mRAPF1/2` | **`MIX_DEST_A0..B1`** |
+| `vAPF1`, `vAPF2` | `FB_ALPHA`, `FB_X` | | `vLIN`, `vRIN` | `IN_COEF_L/R` |
+| `mLSAME`, `mRSAME` | `IIR_DEST_A0/A1` | | `mLCOMB1..4` | `ACC_SRC_A0..D1` |
 
-```
-BufferAddress = MAX(mBASE, (BufferAddress + 2) AND 7FFFEh)
-```
+The buffer is **one mono delay line** in halfwords wrapping over the SPU's reverb region — psx-spx's
+"end address is fixed at 7FFFEh" — with the work address advancing two halfwords per 22050 Hz step
+while the output runs at twice that. Two things about it are easy to get wrong and both are
+load-bearing: it is **not** a stereo pair, and the **wrap is what makes the reads see the writes**.
 
-That wrap is what makes the network work at all. In the Room preset `mLCOMB1` is `0x03F0` and `mLSAME`
-is `0x04D6` — the comb tap sits *below* the reflection write, so `mLCOMB1 + address` can only reach a
-location the reflection wrote on a **previous pass around the buffer**. Remove the wrap, or wrap at the
-wrong size, and the early-echo stage reads locations nothing has reached yet. That is silence, and it
-is what actually happened here.
+**Implementation**: `SpuReverb` in `core/include/akseq/chip/spu_reverb.h`, a port of Corlett's PeOPS
+reverb. Configured from `Sequence::reverbType` on every player build, switched on by `0xC2` and off by
+`0xC3`, with the depth from `0xEA`.
 
-The correct model, from psx-spx's published register map and algorithm:
+**Verified**: `tests/spu_reverb.cpp` (71 checks) runs every preset and requires each to be finite, not
+to blow up, to **produce sound**, and to decay — the non-silence check exists because silence is what
+the first attempt produced and silence passes every stability check. `tests/playback_window.cpp` then
+checks the **wiring**: a song with `0xC2` renders differently from the same song without it
+(174188 of 176400 samples), the reverb **adds** energy rather than replacing the signal, and an
+unresolvable reverb type falls back to dry rather than failing.
 
-| | |
-|---|---|
-| address unit | **8 bytes** ("Address in sound buffer divided by eight") |
-| addressing | `src`/`dst` are **relative to the current buffer address**, not absolute |
-| `disp` fields | relative to their `src` register, which is why `[mLAPF1 - dAPF1]` subtracts |
-| buffer | `mBASE` .. `0x7FFFE`, wrapping; `mBASE >= 0x60000` |
-| advance | one step per 22050 Hz, **whether or not reverb is on** |
-| layout | **two halves — L,L,L,L… then R,R,R,R…, NOT interleaved** |
+**The downsample filter is a guess.** Corlett's own eight coefficients, which he states are his
+approximation because he could not derive the SPU's bandlimiting. Everything downstream of it is his
+algorithm. If the reverb sounds wrong, that filter is the first thing to suspect.
 
-That last line is the one most easily got wrong, and this document had it wrong too: the buffer is not
-a stereo delay line but a mono one with the two channels in separate halves.
-
-Three things follow for anyone resuming. The authoritative algorithm is psx-spx's, quoted verbatim in
-the research notes, not ipatix's. The register order is `1DC0..1DFE` under psx-spx's names, and this
-project's `ReverbPreset` field order already matches it. And the remaining unknown is **not the taps**
-but **how the FF7 driver supplies the 32 register values**: `--spu` shows it writing the reverb base,
-output volume and on/off and never the coefficients (§10.6.1), so either something writes them through
-a path the emulation does not model, or the preset table at `0x3B3F4` is applied by code that has not
-run by the time the machine stops.
-
-**Recorded at length because this is the second time in this project that a true observation produced a
-false conclusion, and both times the fix was to go and read the hardware documentation rather than to
-reason from the implementation in front of me.**
+**What is still an inference**: how `0xEA`'s depth maps to wet level. The code treats the observed
+10240 as full wet. Listening is the only way to settle it.

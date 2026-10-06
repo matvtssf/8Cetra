@@ -326,6 +326,14 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   secondsPerTick_ = tempoMap_.front().secondsPerTick;
   bpm_ = tempoMap_.front().bpm;
   totalSeconds_ = secondsAtTick(maxTick);
+  // The reverb's preset comes from the SEQUENCE HEADER - `reverbType`, which is 1..4 across the FF7
+  // set - and indexes the driver's own table of seven standard PSX presets. Configured here, on every
+  // build, so a rebuild for a song with a different type cannot keep the previous room. It starts
+  // DISABLED: the songs turn it on with 0xC2, which is also what the driver does.
+  {
+    const chip::spu::ReverbPreset* preset = chip::spu::reverbPresetForType(sequence.reverbType);
+    reverb_.configure(preset, static_cast<double>(sampleRate_));
+  }
   // Loop range, in ticks.
   //
   // `loopPoint` and `loopEnd` are BYTE offsets within the sequence. The previous code assigned the
@@ -518,6 +526,19 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           break;
         case 0xBA:  // Tremolo off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloOff, track, 0, 0});
+          break;
+        // The SPU reverb. `a` is 1 for on and 0 for off, and 2 for "leave that alone" so a depth
+        // change does not also switch the effect on. `b` is the depth, or -1 to leave it.
+        case 0xC2:  // ReverbOn
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Reverb, track, 1, -1});
+          break;
+        case 0xC3:  // ReverbOff
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Reverb, track, 0, -1});
+          break;
+        case 0xEA:  // ReverbDepth: a 16-bit value in two operands, little-endian
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Reverb, track, 2,
+                              static_cast<std::int32_t>(e.raw[0]) |
+                                  (static_cast<std::int32_t>(e.raw[1]) << 8)});
           break;
         default:
           break;
@@ -712,6 +733,17 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       break;
     case CueKind::TremoloOff:
       m.tremolo = false;
+      break;
+    // The reverb lives here rather than in its own handler because this function is the one thing both
+    // the live cue path and the seek/loop state replay call. Putting it anywhere else is how a seek
+    // ends up restoring the instrument and the vibrato but not the reverb.
+    case CueKind::Reverb:
+      if (cue.a == 0) {
+        reverb_.setEnabled(false);
+      } else if (cue.a == 1) {
+        reverb_.setEnabled(true);
+      }
+      if (cue.b >= 0) reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
       break;
     default:
       break;
@@ -951,6 +983,7 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::TremoloOff:
     case CueKind::VibratoDepth:
     case CueKind::TremoloDepth:
+    case CueKind::Reverb:
       applyModulationCue(cue);
       break;
     case CueKind::Drum:
@@ -1051,6 +1084,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::TremoloOff:
       case CueKind::VibratoDepth:
       case CueKind::TremoloDepth:
+      case CueKind::Reverb:
         applyModulationCue(cue);
         break;
       case CueKind::NoteOn:
@@ -1140,6 +1174,34 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
     }
     chip::spu::render(chip_, interleaved + done * 2, chunk);
+    // The reverb runs over the SUMMED voices, which is what the hardware does - it is a global effect
+    // on the SPU's output, not a per-voice one. Added to the dry signal and clamped, because the wet
+    // can push a loud passage past full scale and wrapping there would be audible as a click rather
+    // than as clipping.
+    if (reverb_.enabled()) {
+      std::int16_t* out = interleaved + done * 2;
+      for (std::size_t f = 0; f < chunk; ++f) {
+        const float dryL = static_cast<float>(out[f * 2]) / 32768.0f;
+        const float dryR = static_cast<float>(out[f * 2 + 1]) / 32768.0f;
+        float wetL = 0.0f;
+        float wetR = 0.0f;
+        reverb_.process(dryL, dryR, &wetL, &wetR);
+        out[f * 2] = static_cast<std::int16_t>(std::clamp(
+            static_cast<int>((dryL + wetL) * 32768.0f), -32768, 32767));
+        out[f * 2 + 1] = static_cast<std::int16_t>(std::clamp(
+            static_cast<int>((dryR + wetR) * 32768.0f), -32768, 32767));
+      }
+    } else {
+      // Still advance the reverb's input history even when it is off, so that switching it on mid-song
+      // does not start with a step change - and so the downsampler's window is warm.
+      float wetL = 0.0f;
+      float wetR = 0.0f;
+      std::int16_t* out = interleaved + done * 2;
+      for (std::size_t f = 0; f < chunk; ++f) {
+        reverb_.process(static_cast<float>(out[f * 2]) / 32768.0f,
+                        static_cast<float>(out[f * 2 + 1]) / 32768.0f, &wetL, &wetR);
+      }
+    }
     done += chunk;
     // Advance the modulation to the frame the next chunk starts at - but ONLY when that frame is a
     // step boundary. A caller's chunk can end mid-step, and applying the LFO there would sample it

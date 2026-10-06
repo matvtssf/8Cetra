@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include "akseq/chip/spu_reverb.h"
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
@@ -288,7 +289,11 @@ class Player {
     // let a shape index - 6, in 976 of 1077 vibrato events - overwrite the real depth of 10 that
     // arrives separately in 0xB5. The counts are what give it away: 0xB4 fires 1077 times and 0xB5
     // 1075 times, paired, and a third operand that were the depth would make 0xB5 redundant.
-    Vibrato, VibratoOff, Tremolo, TremoloOff, VibratoDepth, TremoloDepth
+    Vibrato, VibratoOff, Tremolo, TremoloOff, VibratoDepth, TremoloDepth,
+    // 0xC2 ReverbOn / 0xC3 ReverbOff, and 0xEA ReverbDepth. Appended for the same reason as the rest:
+    // the enum order is the within-frame application order. `a` is 1 for on, 0 for off; `b` carries a
+    // 16-bit depth, or -1 to leave the depth as it is.
+    Reverb
   };
 
   struct Cue {
@@ -398,6 +403,10 @@ class Player {
     int vibratoShape = 6;
     int tremoloShape = 6;
   };
+  // The SPU reverb. Configured from the sequence header's reverb type whenever the player is built:
+  // the preset is per-song data, so rebuilding for a song with a different type must not leave the
+  // previous room in place. Off until a 0xC2 turns it on, which is what the songs do.
+  chip::spu::SpuReverb reverb_;
   std::vector<Modulation> modulation_;
   // The unmodulated pitch and per-side volume of each track's current note, so modulation applies
   // to the note's own values instead of compounding on its own output each step.

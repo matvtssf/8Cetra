@@ -196,7 +196,11 @@ class SpuReverb {
     stepIncrement_ = 22050.0 / (sampleRate > 0.0 ? sampleRate : 44100.0);
     outLeft_ = 0.0f;
     outRight_ = 0.0f;
-    enabled_ = true;
+    // STARTS DISABLED. The songs turn it on with 0xC2, which is what the driver does, so configuring
+    // the unit must not switch the effect on by itself. Setting enabled_ = true here made the reverb
+    // always on, which showed up as a test where turning it on with 0xC2 changed nothing - because it
+    // was already on in both renders.
+    enabled_ = false;
     return true;
   }
 

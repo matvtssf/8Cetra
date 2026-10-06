@@ -747,6 +747,65 @@ int main() {
     }
   }
 
+  std::printf("[12] the reverb reaches the audio, and nothing else changes it\n");
+  {
+    // The DSP is tested on its own (tests/spu_reverb.cpp) and it is wired here. This is the check that
+    // the WIRING works: a song that turns the reverb on with 0xC2 must render differently from the same
+    // song with it off. Without this, a Player that never touched the unit would pass every other test
+    // in this file, because the synthetic songs have no reverb events at all.
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    const std::size_t total = 44100 * 2;
+
+    auto renderWith = [&](int reverbType, bool turnOn) {
+      Sequence seq = sustainedSequence(0);
+      seq.reverbType = static_cast<std::uint16_t>(reverbType);
+      if (turnOn) {
+        Event on;
+        on.offset = 0x20;
+        on.opcode = 0xC2;  // ReverbOn
+        on.operandBytes = 0;
+        on.category = Category::Control;
+        on.mnemonic = "ReverbOn";
+        on.tick = 0;
+        seq.tracks[0].events.insert(seq.tracks[0].events.begin(), on);
+      }
+      std::vector<std::int16_t> pcm(total * 2, 0);
+      akseq::play::Player player(seq, options);
+      player.render(pcm.data(), total);
+      return pcm;
+    };
+
+    // Type 3 is Studio Large, which the FF7 set uses in 33 songs.
+    const std::vector<std::int16_t> dry = renderWith(3, false);
+    const std::vector<std::int16_t> wet = renderWith(3, true);
+    std::size_t differs = 0;
+    double dryEnergy = 0.0;
+    double wetEnergy = 0.0;
+    for (std::size_t i = 0; i < dry.size(); ++i) {
+      if (dry[i] != wet[i]) ++differs;
+      dryEnergy += std::abs(dry[i]);
+      wetEnergy += std::abs(wet[i]);
+    }
+    std::printf("      %zu of %zu samples changed by the reverb; energy %.0f dry -> %.0f wet\n",
+                differs, dry.size(), dryEnergy, wetEnergy);
+    check(dryEnergy > 0.0, "the dry render makes a sound");
+    check(differs > 0, "turning the reverb on with 0xC2 changes the rendered samples");
+    // A reverb adds a tail, so the total energy must go UP, not merely change.
+    check(wetEnergy > dryEnergy, "and the reverb ADDS energy rather than replacing the signal");
+
+    // And an unresolvable reverb type must not stop the song playing: the preset is absent, so the
+    // effect is off and the render is the dry one. This is the case where a wrong nullptr check would
+    // crash rather than fall back.
+    const std::vector<std::int16_t> unknown = renderWith(0, true);
+    std::size_t unknownDiffers = 0;
+    for (std::size_t i = 0; i < dry.size(); ++i) {
+      if (dry[i] != unknown[i]) ++unknownDiffers;
+    }
+    check(unknownDiffers == 0,
+          "a reverb type with no preset falls back to dry instead of failing");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
