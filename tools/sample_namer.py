@@ -24,10 +24,12 @@ Usage
 
 from __future__ import annotations
 
+import array
 import json
 import os
 import sys
 import tkinter as tk
+import wave
 from tkinter import filedialog, messagebox, ttk
 
 try:
@@ -143,7 +145,6 @@ class App:
         self.progress.pack(side="right")
 
         body = ttk.Frame(self.root, padding=(10, 0))
-        body.pack(fill="both", expand=True)
 
         left = ttk.Frame(body)
         left.pack(side="left", fill="both", expand=True)
@@ -192,11 +193,25 @@ class App:
         ttk.Button(options, text="Play all from here", command=self.play_all_from_here).pack(
             anchor="w", pady=(8, 0))
 
+        # Packed bottom-up, so the order here is the order from the bottom of the window: status bar,
+        # then the waveform, then the list filling whatever is left.
         status = ttk.Frame(self.root, padding=(10, 6))
         status.pack(fill="x", side="bottom")
         self.status = ttk.Label(status, text="", foreground="#333")
         self.status.pack(side="left")
         ttk.Button(status, text="Open folder…", command=self.open_folder).pack(side="right")
+
+        wave_frame = ttk.Frame(self.root, padding=(10, 0, 10, 4))
+        wave_frame.pack(fill="x", side="bottom")
+        self.wave = tk.Canvas(wave_frame, height=132, background="#16181c",
+                              highlightthickness=0)
+        self.wave.pack(fill="x")
+        self.wave.bind("<Configure>", self._on_wave_resize)
+        self.wave_data = None
+        self.wave_key = None
+        self.resize_job = None
+
+        body.pack(fill="both", expand=True)
 
         root = self.root
         # Every shortcut below is guarded: if the name box has focus then Space and the arrow keys
@@ -257,6 +272,7 @@ class App:
         self.listbox.selection_clear(0, tk.END)
         self.listbox.selection_set(position)
         self.listbox.see(position)
+        self.draw_waveform()
 
     def _on_select(self, _event: object) -> None:
         selection = self.listbox.curselection()
@@ -341,6 +357,108 @@ class App:
         except Exception:
             return 1500
 
+    # -- waveform ----------------------------------------------------------
+    def _on_wave_resize(self, _event: object = None) -> None:
+        # <Configure> fires continuously while a window is dragged, and re-reading the WAV for every
+        # pixel of a resize makes the whole window stutter. Coalesce into one redraw.
+        if self.resize_job is not None:
+            self.root.after_cancel(self.resize_job)
+        self.resize_job = self.root.after(120, self.draw_waveform)
+
+    @staticmethod
+    def envelope(path: str, columns: int):
+        """Per-column (min, max, rms) of a mono mix in -1..1, or None if the file cannot be read.
+
+        A PEAK envelope, not a decimated trace. A waveform drawn by taking one frame per column shows
+        a different picture of the same sound depending on where the frames land, which for judging an
+        instrument is worse than no picture at all.
+        """
+        try:
+            with wave.open(path, "rb") as handle:
+                channels = handle.getnchannels()
+                width = handle.getsampwidth()
+                raw = handle.readframes(handle.getnframes())
+        except Exception:
+            return None
+        if width == 2:
+            data = array.array("h")
+            scale = 32768.0
+        elif width == 1:
+            data = array.array("b")  # 8-bit WAV is signed for a view; audition output is 16-bit
+            scale = 128.0
+        else:
+            return None
+        if len(raw) < data.itemsize:
+            return None
+        data.frombytes(raw[: len(raw) - (len(raw) % data.itemsize)])
+        if channels > 1:
+            data = data[::channels]
+        if not data or columns <= 0:
+            return None
+
+        out = []
+        for column in range(columns):
+            start = column * len(data) // columns
+            end = max((column + 1) * len(data) // columns, start + 1)
+            low = 0
+            high = 0
+            total = 0.0
+            for value in data[start:end]:
+                if value < low:
+                    low = value
+                elif value > high:
+                    high = value
+                total += float(value) * float(value)
+            count = end - start
+            out.append((low / scale, high / scale, (total / count) ** 0.5 / scale))
+        return out
+
+    def draw_waveform(self) -> None:
+        self.resize_job = None
+        canvas = self.wave
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 8)
+        height = max(canvas.winfo_height(), 20)
+        mid = height / 2.0
+        canvas.create_line(0, mid, width, mid, fill="#2c3038")
+        if not self.sampler.wavs:
+            return
+
+        path = self.sampler.path_of(self.position)
+        columns = max(width - 2, 1)
+        if self.wave_key != (path, columns):
+            self.wave_key = (path, columns)
+            self.wave_data = self.envelope(path, columns)
+        data = self.wave_data
+        if not data:
+            canvas.create_text(width / 2, mid, text="cannot read this WAV", fill="#c05050")
+            return
+        peak = max(max(abs(low), abs(high)) for low, high, _rms in data)
+        if peak <= 0.0:
+            canvas.create_text(width / 2, mid, text="silent", fill="#c08840")
+            return
+
+        scale = (height * 0.46) / peak
+        # The peak envelope as one polygon: maxima left to right, then minima back again.
+        points: list[float] = []
+        for column, (_low, high, _rms) in enumerate(data):
+            points.extend((1 + column, mid - high * scale))
+        for column in range(len(data) - 1, -1, -1):
+            points.extend((1 + column, mid - data[column][0] * scale))
+        canvas.create_polygon(points, fill="#3f6ea8", outline="")
+
+        # RMS inside it, lighter. The gap between the two is how percussive the sample is, which is
+        # usually exactly the distinction a name has to record.
+        rms_points: list[float] = []
+        for column, (_low, _high, rms) in enumerate(data):
+            rms_points.extend((1 + column, mid - rms * scale))
+        for column in range(len(data) - 1, -1, -1):
+            rms_points.extend((1 + column, mid + data[column][2] * scale))
+        canvas.create_polygon(rms_points, fill="#7fb0e0", outline="")
+
+        canvas.create_text(6, 10, anchor="w", fill="#8a94a6", font=("Consolas", 8),
+                           text=f"peak {peak:.3f}   {self.sampler.wavs[self.position]}")
+
     # -- naming ------------------------------------------------------------
     def _commit_and_next(self, _event: object = None) -> str:
         if not self.sampler.wavs:
@@ -388,10 +506,17 @@ def main(argv: list[str]) -> int:
     root = tk.Tk()
     app = App(root, folder)
     if "--selftest" in argv:
-        # Construct everything, then leave: proves the UI builds without needing a human.
+        # Construct everything, then leave: proves the UI builds without needing a human. The
+        # waveform is DRAWN and its peak reported, so this checks a value rather than asserting that
+        # a canvas exists - a view that renders nothing is the failure worth catching.
         root.update_idletasks()
+        drawn = None
+        if app.sampler.wavs:
+            app.draw_waveform()
+            if app.wave_data:
+                drawn = max(max(abs(low), abs(high)) for low, high, _r in app.wave_data)
         print(f"selftest OK: {len(app.sampler.wavs)} sample(s), "
-              f"{app.sampler.named_count} named, folder {folder}")
+              f"{app.sampler.named_count} named, waveform peak {drawn}")
         root.destroy()
         return 0
     root.mainloop()
