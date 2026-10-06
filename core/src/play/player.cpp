@@ -408,6 +408,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // honest starting state, not "maximum depth".
   std::vector<int> vibratoDepthOfTrack(trackCount, 0);
   std::vector<int> tremoloDepthOfTrack(trackCount, 0);
+  std::vector<int> pitchSlideOfTrack(trackCount, 0);
 
   for (std::size_t t = 0; t < trackCount; ++t) {
     for (const Event& e : sequence.tracks[t].events) {
@@ -565,6 +566,23 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           } else {
             vibratoDepthOfTrack[t] = target;
           }
+          break;
+        }
+        // 0xA4 PITCHSLIDE: glide the note's pitch by `semitones` over `length` ticks. 164 events across
+        // 12 songs, and the common shape is `length 42, semitones 12` - a full octave. The operand is
+        // SIGNED (the set contains -24 and -5), so it is read through int8_t.
+        case 0xA4:
+        {
+          const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+          const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[1])) * 16;
+          const int start = pitchSlideOfTrack[t];
+          const int steps = std::clamp(length, 1, 64);
+          for (int s = 1; s <= steps; ++s) {
+            const int value = start + (target - start) * s / steps;
+            const std::int32_t tick = e.tick + (length * s) / steps;
+            cues_.push_back(Cue{frameOf(tick), CueKind::PitchSlide, track, value, 0});
+          }
+          pitchSlideOfTrack[t] = target;
           break;
         }
         // The SPU reverb. `a` is 1 for on and 0 for off, and 2 for "leave that alone" so a depth
@@ -774,6 +792,10 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     case CueKind::TremoloOff:
       m.tremolo = false;
       break;
+    case CueKind::PitchSlide:
+      m.pitchSlide = static_cast<double>(cue.a) / 16.0;
+      break;
+
     // The reverb lives here rather than in its own handler because this function is the one thing both
     // the live cue path and the seek/loop state replay call. Putting it anywhere else is how a seek
     // ends up restoring the instrument and the vibrato but not the reverb.
@@ -794,7 +816,7 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
 void Player::refreshModulationArmed() noexcept {
   bool any = false;
   for (const Modulation& m : modulation_) {
-    if (m.vibrato || m.tremolo) {
+    if (m.vibrato || m.tremolo || m.pitchSlide != 0.0) {
       any = true;
       break;
     }
@@ -812,7 +834,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
   const double scale = static_cast<double>(modulationScale()) / 100.0;
   for (std::size_t t = 0; t < modulation_.size(); ++t) {
     const Modulation& m = modulation_[t];
-    if (!m.vibrato && !m.tremolo) continue;
+    if (!m.vibrato && !m.tremolo && m.pitchSlide == 0.0) continue;
     const std::size_t voiceIndex = voiceOfTrack_[t];
     if (voiceIndex >= chip::spu::kVoiceCount) continue;
     auto& voice = chip_.voices[voiceIndex];
@@ -841,7 +863,11 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       // indices that occur in the FF7 set are all carried.
       wave = std::sin(6.283185307179586 * m.rateHz * since);
     }
-    if (m.vibrato && voiceBasePitch_[t] > 0) {
+    // The 0xA4 slide DISPLACES the note rather than modulating it, so it applies whether or not a
+    // vibrato is armed - which is why this branch no longer tests `m.vibrato` alone. Combined into one
+    // ratio so the two compose instead of one overwriting the other.
+    const double slideRatio = m.pitchSlide != 0.0 ? std::pow(2.0, m.pitchSlide / 12.0) : 1.0;
+    if (voiceBasePitch_[t] > 0 && (m.vibrato || slideRatio != 1.0)) {
       // DEPTH, from the driver's own documentation rather than from a guess. The most significant bit
       // of the depth byte selects the RANGE and the low seven bits scale within it:
       //
@@ -852,11 +878,14 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       // is 10/128 of it: a vibrato of under four cents. This project previously read the byte as
       // sixteenths of a semitone, which made it 0.625 semitones - sixteen times too deep - and that is
       // the sort of thing that is audible without being obvious. Replaced with the published rule.
-      const double raw = m.vibratoDepth;
-      const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 700.0 : 50.0;
-      const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
-      const double semitones = (centsRange / 100.0) * fraction * scale * wave;
-      const double ratio = std::pow(2.0, semitones / 12.0);
+      double semitones = 0.0;
+      if (m.vibrato) {
+        const double raw = m.vibratoDepth;
+        const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 700.0 : 50.0;
+        const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
+        semitones = (centsRange / 100.0) * fraction * scale * wave;
+      }
+      const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio;
       const double pitched =
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
       voice.pitch = static_cast<std::uint16_t>(pitched);
@@ -1023,6 +1052,7 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::TremoloOff:
     case CueKind::VibratoDepth:
     case CueKind::TremoloDepth:
+    case CueKind::PitchSlide:
     case CueKind::Reverb:
       applyModulationCue(cue);
       break;
@@ -1124,6 +1154,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::TremoloOff:
       case CueKind::VibratoDepth:
       case CueKind::TremoloDepth:
+      case CueKind::PitchSlide:
       case CueKind::Reverb:
         applyModulationCue(cue);
         break;

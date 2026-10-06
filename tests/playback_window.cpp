@@ -769,6 +769,48 @@ int main() {
       check(fadeDiffers > 0, "a 0xDD VibratoDepthFade changes the rendered samples");
     }
 
+    // 0xA4 PITCHSLIDE is the largest genuinely unimplemented opcode in the set: 164 events across 12
+    // songs, and the common shape is `length 42, semitones 12`, a full octave. It DISPLACES the note
+    // rather than modulating it, so it must work with NO vibrato armed - which is the part a careless
+    // implementation gets wrong by leaving it inside the `if (m.vibrato)` branch, and then again by
+    // leaving it out of the two places that decide whether the modulation block runs at all.
+    {
+      Sequence slid = sustainedSequence(0);  // deliberately no vibrato: the harder case
+      {
+        Event s;
+        s.offset = 0x22;  // distinct from the note's offset, for the reason the depth event records
+        s.opcode = 0xA4;
+        s.operandBytes = 2;
+        s.category = Category::Control;
+        s.mnemonic = "PitchSlide";
+        s.tick = 96;
+        s.raw[0] = 96;                              // length, in ticks
+        s.raw[1] = static_cast<std::uint8_t>(12);   // +12 semitones
+        slid.tracks[0].events.push_back(s);
+      }
+      std::vector<std::int16_t> flat(total * 2, 0);
+      std::vector<std::int16_t> glide(total * 2, 0);
+      {
+        akseq::play::Player player(sustainedSequence(0), options);
+        player.render(flat.data(), total);
+      }
+      {
+        akseq::play::Player player(slid, options);
+        player.render(glide.data(), total);
+      }
+      std::size_t slideDiffers = 0;
+      std::size_t firstSlideDiff = 0;
+      for (std::size_t i = 0; i < flat.size(); ++i) {
+        if (flat[i] != glide[i]) {
+          if (slideDiffers == 0) firstSlideDiff = i / 2;
+          ++slideDiffers;
+        }
+      }
+      std::printf("      %zu of %zu samples changed by the 0xA4 pitch slide, first at frame %zu\n",
+                  slideDiffers, flat.size(), firstSlideDiff);
+      check(slideDiffers > 0, "a 0xA4 PitchSlide changes the rendered samples with NO vibrato armed");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.

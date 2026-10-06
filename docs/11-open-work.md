@@ -1155,7 +1155,7 @@ appear in either wrong version, and 27 of the 28 entries in the first version di
 as good as the definition of "unhandled" behind it. "The Player has no case for it" and "nothing consumes
 it" are different claims, and only the second is about the audio.
 
-## 11.17 `0xA4` PitchSlide: specified, attempted, reverted
+## 11.17 `0xA4` PitchSlide: implemented
 
 `0xA4` is the largest entry on the §11.16 gap list — **164 events across 12 songs** — and it is now
 fully specified even though it is not implemented:
@@ -1176,18 +1176,62 @@ instant `PitchSlide` cues carrying the offset in sixteenths of a semitone, and m
 `voiceBasePitch_` by `pow(2, semitones/12)` in the same block that computes the vibrato ratio. An
 `int8_t` read gives the sign.
 
-**It was written, and it did not work, and it was reverted.** The cue was emitted correctly —
-`target=192` for 12 semitones, confirmed by trace — and the render block was correct, but
-`applyModulationCue` was never called for it. `render` returns early at
+**IT IS NOW IMPLEMENTED — and the first attempt's diagnosis was wrong.**
 
-```cpp
-if (elapsedFrames_ >= totalFrames_) { ... return; }
+The first attempt was reverted with the explanation that the test fixture "never entered the cue loop"
+because of the early return at `if (elapsedFrames_ >= totalFrames_)`. **That was not the cause.** The
+fixture was measured directly:
+
+```
+TRACE render: frames=264600 elapsed=0 total=220500 window=176400 cues=12
 ```
 
-and the synthetic fixture used to test it never entered the cue loop at all. **The code may well have
-been right; the measurement was not, and shipping code that cannot be shown to do anything is exactly
-what this document keeps finding reasons not to do.** So the three files were reverted rather than left
-in place looking finished.
+**`total = 220500` frames — a perfectly good window**, and `cues=12` is the `sustainedSequence(0xB4)`
+base. The early return never fired.
+
+**The real cause was that there are THREE switches a cue kind has to be registered in, and the first
+attempt edited two of them:**
+
+| line | switch | what it drives | first attempt |
+|---|---|---|---|
+| 779 | `applyModulationCue` | the state change itself | added |
+| **1055** | **`apply()`** | **the LIVE render path** | **MISSING** |
+| 1156 | `resetToFrame` | the seek/replay path | added |
+
+`resetToFrame` looked like the live path — it has a cue loop, a cursor and a `switch (cue.kind)` — but
+it runs on seek. The render path is far away, in `apply()`, reached from
+
+```cpp
+while (nextCue_ < cues_.size() && cues_[nextCue_].frame <= current) { apply(cues_[nextCue_]); }
+```
+
+**So the cue was built, dispatched into the seek path, and never applied while playing** — which is
+exactly the symptom: emitted, never applied.
+
+**Verified, and falsified.** With the case in all three places, `tests/playback_window.cpp` reports
+**160912 of 264600 samples changed, first at frame 44618** — 1.01 s, against a slide placed at tick 96,
+which is two beats, which at 120 BPM is 1.0 s. With the `applyModulationCue` case disabled it reports
+**0** and fails. 72 checks pass.
+
+**The lesson is a design one**: a new cue kind must be registered in three switches, two of which are
+easy to mistake for each other, and nothing in the type system says so. The opcode table has one entry;
+the cue machinery has three.
+
+### 11.17.2 Two traces that lied, in the same investigation
+
+Both trace instruments built in this round failed for the same reason as §11.15.2 — a filter that
+discards output is not a measurement:
+
+1. **A throttled trace**: `if (++traceCount <= 3 || traceCount % 200 == 0)`. The player being
+   investigated was the **fourth** constructed in the test binary, so its calls were silently dropped
+   and the trace appeared to show the loop never running.
+2. **A trace in the wrong place**: the `REACHED` marker was put in the `resetToFrame` loop — the
+   switch that *dispatches* the cue — so it correctly printed nothing while playing, and was read as
+   "the cue never arrives" when it meant "this is the seek path".
+
+Unthrottled traces at the emission point, the dispatch point **for each switch separately**, and the
+application point is what finally showed `EMITTED: 1, APPLIED: 0` and named the missing line.
+
 
 ### 11.17.1 The instrument that hid the answer
 

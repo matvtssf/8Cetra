@@ -297,7 +297,10 @@ class Player {
     // 0xC2 ReverbOn / 0xC3 ReverbOff, and 0xEA ReverbDepth. Appended for the same reason as the rest:
     // the enum order is the within-frame application order. `a` is 1 for on, 0 for off; `b` carries a
     // 16-bit depth, or -1 to leave the depth as it is.
-    Reverb
+    Reverb,
+    // 0xA4 PitchSlide: `a` is a signed semitone offset in sixteenths, the target of a glide. Emitted
+    // as a run of cues the same way the 0xA9/0xAB/0xDD/0xDE fades are.
+    PitchSlide
   };
 
   struct Cue {
@@ -406,6 +409,9 @@ class Player {
     // a guess. Every shape currently renders as a sine.
     int vibratoShape = 6;
     int tremoloShape = 6;
+    // 0xA4 PitchSlide, in SEMITONES, signed. It DISPLACES the note rather than modulating it, so it
+    // applies even with no vibrato armed. 164 events across 12 of the 90 songs.
+    double pitchSlide = 0.0;
   };
   // The SPU reverb. Configured from the sequence header's reverb type whenever the player is built:
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the
