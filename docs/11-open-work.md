@@ -3257,3 +3257,33 @@ that does, and only the report separates them.**
 happened.** The gate was green, the tests passed, and the feature did not exist. That is the Origin
 field's shape again, and this time it was caught by the only instrument that could catch it - the user,
 using the program.
+
+## 11.57 The "articulations show as unnamed" report, re-checked in its own scenario
+
+The subagent's report came round again, so it was tested **in the exact conditions it describes** rather
+than from this session's usual launch: **no folder argument, working directory `build\app`**.
+
+**The names load and display.** The Instruments tab lists `0 Sine Wave Mid`, `1 Bsine`, `2 prophet`,
+`3 moog`, `4 resonantnoise`, `5 pinknoise`, `6 cnoise`, `7 gun1`, and the detail pane reads
+`Sine Wave Mid / ADSR A28 D15 S15 R6 / Sample 4112.4144` - **not dimmed**.
+
+**And that is because of the bug the report led to, not in spite of it.** Its claim was that
+`names.json` was complete and the app was not showing it; the file *was* complete (93 keys, 0 empty
+values) and the app *was* showing it. What its first hypothesis found instead was the real defect:
+`g_app.folder` is the **relative** path `FF7PSF`, and the fallback pointed at `<exe dir>\FF7PSF` while
+the executable lives in `build\app` - **the same miss twice**, so the app opened with no songs at all
+when started from anywhere but the repository root. Fixed in §11.53 by walking up from the executable.
+
+**So the scenario in the report is now exactly the scenario that works**, and the names would not have
+shown before that fix - not because of the names lookup, but because the folder was never resolved.
+
+### 11.57.1 The diagnostic it asked for was not needed
+
+The report requested a one-line print of the resolved names path, the load result and the articulation
+index. All three were reasonable and none were necessary: **the screen answers the question in one
+second**, and it had been answering it the whole time. The report's own evidence ruled out staleness, the
+parser and missing keys - thoroughly - and did not include the step of looking at the tab.
+
+**That is the same lesson as §11.46 and §11.50.2 in this document, arriving from the other direction: a
+measurement can be careful, well-reasoned and orthogonal.** The subagent measured everything about the
+file and nothing about the display.
