@@ -333,6 +333,12 @@ class Player {
     std::uint8_t track = 0;
     std::int32_t a = 0;  // key / program / value
     std::int32_t b = 0;  // end frame for NoteOff, else unused
+    // 0xCC SlurOn / 0xCD SlurOff were in force when this NoteOn was built. A slurred note does NOT
+    // retrigger: the voice that is already sounding is bent to the new key instead, so the envelope,
+    // the sample and the loop carry over - which is the entire audible point of a slur. Marked at BUILD
+    // time rather than tracked during the render because the state belongs to the event stream, and a
+    // seek replays cues rather than events.
+    bool slur = false;
   };
 
   void apply(const Cue& cue) noexcept;

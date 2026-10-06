@@ -215,6 +215,60 @@ double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::siz
 
 }  // namespace
 
+// --- slur / legato --------------------------------------------------------------------------------
+//
+// 0xCC SlurOn makes the notes after it NOT retrigger: the voice that is already sounding is bent to the
+// new key, so the envelope and the sample carry over. The user's description is the specification -
+// "it plays the starting note, then instantly pitch bends to the next note the frame it is triggered on"
+// - and the observable that separates the two behaviours is the count of notes TRIGGERED, which the
+// player already exposes. A slurred note must not add to it.
+Sequence slurSequence(bool slurOn, bool slurOff) {
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  Track track;
+  track.offset = 0x20;
+  if (slurOn) {
+    Event on;
+    on.offset = 0x20;
+    on.opcode = 0xCC;
+    on.operandBytes = 0;
+    on.category = Category::Control;
+    on.mnemonic = "SlurOn";
+    on.tick = 0;
+    track.events.push_back(on);
+  }
+  Event first = noteEvent(0, 48, 0x21);
+  first.key = 60;
+  track.events.push_back(first);
+  if (slurOff) {
+    Event off;
+    off.offset = 0x22;
+    off.opcode = 0xCD;
+    off.operandBytes = 0;
+    off.category = Category::Control;
+    off.mnemonic = "SlurOff";
+    off.tick = 48;
+    track.events.push_back(off);
+  }
+  Event second = noteEvent(48, 48, 0x23);
+  second.key = 67;  // a fifth up, so a bend to it is unmistakable
+  track.events.push_back(second);
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+  return seq;
+}
+
+int notesTriggeredIn(const Sequence& sequence) {
+  akseq::play::PlayerOptions opts;
+  opts.playbackSeconds = 0.0;
+  opts.fadeSeconds = 0.0;
+  akseq::play::Player player(sequence, opts);
+  std::vector<std::int16_t> buffer(44100 * 2 * 2, 0);
+  player.render(buffer.data(), 44100 * 2);
+  return static_cast<int>(player.notesTriggered());
+}
 int main() {
   using akseq::psf::parseTagSeconds;
   std::printf("playback_window: the PSF length and fade tags\n");
@@ -1401,6 +1455,13 @@ int main() {
           "a half-length render triggers FEWER notes, so the count tracks the render");
   }
 
-  std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+    // Slur: the mechanism, its negative control, and the switch that turns it back off.
+  check(notesTriggeredIn(slurSequence(false, false)) == 2,
+        "two plain notes trigger twice");
+  check(notesTriggeredIn(slurSequence(true, false)) == 1,
+        "a slurred second note does NOT retrigger - it bends the sounding voice");
+  check(notesTriggeredIn(slurSequence(true, true)) == 2,
+        "SlurOff restores retriggering, so the flag is really read per note");
+std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

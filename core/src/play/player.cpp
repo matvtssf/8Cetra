@@ -475,6 +475,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> tremoloDepthOfTrack(trackCount, 0);
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
   std::vector<int> panDepthOfTrack(trackCount, 0);
+  // 0xCC SlurOn / 0xCD SlurOff, sticky per track like every other driver register.
+  std::vector<bool> slurOfTrack(trackCount, false);
+  // Where the previous note on this track ends. A slur bends the note that is ALREADY SOUNDING into
+  // the next key, so it needs one: the first note after SlurOn must play normally, because there is
+  // nothing to bend from. Getting this wrong slurred the first note too, which silenced it entirely -
+  // slurred 0 of the 2 notes rather than 1 of 2.
+  std::vector<std::int32_t> prevNoteEndOfTrack(trackCount, -1);
 
   // The cue build reads the EXPANDED timeline, so the extra loop passes get their cues too.
   for (std::size_t t = 0; t < trackCount; ++t) {
@@ -717,10 +724,24 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         default:
           break;
       }
+      // Slur is a STATE, not an event: 0xCC turns it on and 0xCD off, and every note between them is
+      // slurred. Read here, where the events are walked in order, so the flag on each NoteOn is the
+      // state as of that note.
+      if (e.opcode == 0xCC) {
+        slurOfTrack[t] = true;
+        continue;
+      }
+      if (e.opcode == 0xCD) {
+        slurOfTrack[t] = false;
+        continue;
+      }
       if (e.category == Category::Note && e.key >= 0) {
         const std::int32_t hold = std::max(e.duration, 1);
-        cues_.push_back(Cue{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0});
+        Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
+        noteOn.slur = slurOfTrack[t] && prevNoteEndOfTrack[t] >= e.tick;
+        cues_.push_back(noteOn);
         cues_.push_back(Cue{frameOf(e.tick + hold), CueKind::NoteOff, track, e.key, 0});
+        prevNoteEndOfTrack[t] = e.tick + hold;
         // Remember where this track's pending note-off is, so a tie can push it later.
         pendingNoteOff[track] = cues_.size() - 1;
       } else if (e.category == Category::Tie && pendingNoteOff[track] < cues_.size()) {
@@ -1156,6 +1177,26 @@ void Player::apply(const Cue& cue) noexcept {
       // note must let that note's NoteOff stop it rather than leaving it ringing, and unmuting
       // mid-phrase works at once because the track's program, volume and pan never went stale.
       if (isTrackMuted(cue.track)) break;
+      // SLUR (0xCC/0xCD). The user's description is exact - "it plays the starting note, then instantly
+      // pitch bends to the next note the frame it is triggered on" - which is portamento at the highest
+      // speed. So the glide completes in the frame the note arrives: the already-sounding voice is
+      // retuned, and nothing else about it changes. No keyOn, so the attack does not restart and the
+      // sample does not jump back to its start; no ++notesTriggered_, because a slur is not a new note.
+      //
+      // The pitch uses the SAME call the melodic path below uses, on purpose: a slur must land on exactly
+      // the pitch the note would have had, or the bend arrives somewhere the player would not have
+      // played.
+      if (cue.slur) {
+        if (bank_ && !bank_->empty()) {
+          const std::size_t artIndex = programOfTrack_[cue.track];
+          const PreviewInstrument& inst = instruments[artIndex];
+          voice.pitch = pitchFor(cue.a, inst, sampleRate_);
+          // Keep the modulation base in step, or a vibrato would bend from the pitch of the note BEFORE
+          // the slur and drag the whole phrase out of tune.
+          voiceBasePitch_[cue.track] = voice.pitch;
+        }
+        break;
+      }
       // A drum note is not a pitch: 0xEC switches the track onto a kit, the octave is ignored, and
       // the note's position within its octave selects one of twelve records. The model's key is
       // octave*12 + relative, so the relative part is key % 12 and the drum key is 24 + that.

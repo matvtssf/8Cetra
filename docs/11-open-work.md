@@ -2787,3 +2787,53 @@ steps, clean stderr.
 **A stale build tree reported a failure in a step I had not touched**, and the temptation was to go
 hunting in the tempo code. The same class as the stale `before.xml` baseline from round 126: **an
 artefact of the build, read as a fact about the program.**
+
+## 11.48 Slur and legato work — 0xCC/0xCD now bend the sounding voice instead of retriggering it
+
+The opcodes were already decoded and named; only the **held note** part was implemented (the decoder
+shortens a note by 2 ticks unless slur or legato is on). What was missing is the pitch behaviour, and
+the user's description was the specification:
+
+> *"it plays the starting note, then instantly pitch bends to the next note the frame it's triggered on"*
+
+which is portamento at the highest speed. Three pieces:
+
+* **State.** `0xCC SlurOn` / `0xCD SlurOff` are sticky per track, read where the event stream is walked,
+  and carried onto each NoteOn cue as `Cue::slur`. Marked at **build** time rather than tracked during
+  the render because the state belongs to the events, and a seek replays cues rather than events.
+* **The bend.** A slurred NoteOn **retunes the already-sounding voice** and does nothing else: no
+  `keyOn`, so the attack does not restart and the sample does not jump back to its start; no
+  `++notesTriggered_`, because a slur is not a new note. The glide completes in the frame the note
+  arrives, which is the "instantly" the user asked for.
+* **The pitch** comes from the **same call the normal note-on path uses** - `pitchFor(key, inst, rate)` -
+  on purpose. A slur has to land on exactly the pitch the note would have had, or the bend arrives
+  somewhere the player would never have played. `voiceBasePitch_` is updated too, or a vibrato would
+  bend from the pitch *before* the slur and drag the phrase out of tune.
+
+### 11.48.1 The bug the test caught, and the assumption behind it
+
+The first version failed, and my **assumption about why** was wrong in a way worth recording: I read
+`FAIL: a slurred second note does NOT retrigger` as "it triggered 2", when the count was almost
+certainly **0**. I had reasoned about the number instead of printing it, which is the same mistake as
+the `count 5` round.
+
+The real fault: **the first note after `SlurOn` has nothing to slur FROM**, and my branch slurred it
+anyway, so the starting note never sounded at all. A slur bends a voice that is **already sounding**;
+the first note must play normally.
+
+Fixed at build time by tracking where each note ends, so a slur requires a note still sounding at the
+new note's tick. No new render state, and the rule is expressed in the same place the state it depends
+on already lives.
+
+`tests/playback_window.cpp`, three checks, all equality and all passing:
+
+| case | notes triggered |
+|---|---|
+| two plain notes | **2** |
+| a slurred second note | **1** — the first sounds, the second bends |
+| `SlurOff` between them | **2** — the flag is read per note |
+
+The middle check is the mechanism and the third is its negative control: without the switch, a flag that
+was simply always on would pass the first two.
+
+**Still to come:** drawing the slur as an arc in the notation pane, so what the ear hears is visible.
