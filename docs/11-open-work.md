@@ -2366,3 +2366,54 @@ in isolation, and a measurement on real data that does not confirm it.
 
 **Next: compare the cue count `psfinfo --render` reports for a song with loops before and after the
 expansion, and for `112` specifically.** That is the measurement that was skipped here.
+
+## 11.39 The loops ARE expanded for real songs — and for `112` that changes nothing audible
+
+§11.38 left one question: the expansion changes 35 of 90 songs while 62 carry a loop opcode, and `112
+Flowers Blooming in the Church` looked like a clean counter-example. The measurement prescribed there
+settles it, and the answer is not what either possibility predicted.
+
+**`psfinfo --render` reports a cue and a note count per second, so the expansion's reach into a real
+song is directly observable.** For `112`, over 8 seconds:
+
+| | cues | notes |
+|---|---|---|
+| **with** the expansion | **253** | **60** |
+| **without** | 201 | 42 |
+
+**The expansion does fire on the real song** — 52 more cues, 18 more note-ons. It is not failing to
+reach the cue build, which was one of the two possibilities.
+
+**And the rendered audio is bit-for-bit identical:**
+
+```
+with    : 74B8E372BB6C8D4F
+without : 74B8E372BB6C8D4F
+```
+
+**So the extra events produce exactly zero sound.** Not "little", not "hard to hear": identical to the
+byte, which means the repeated passes are silent — a repeated phrase on a track at zero volume, or one
+that doubles something already sounding. The mechanism works and, for this song, it is inaudible.
+
+### 11.39.1 What that means for the 35-of-90 figure
+
+The earlier framing was wrong in an important way. "35 changed against 62 with loops" was read as a
+defect — an expansion that reaches less than half the songs that need it. **It may simply be the correct
+figure**: 62 songs carry a loop, and in 35 of them the loop is audible.
+
+**One measured case is not a general rule**, and n=1 is exactly the kind of evidence this document has
+been burned by. But the direction is now specific and testable: **for each remaining loop-bearing song,
+compare the cue count with and without the expansion, and hash the audio.** If the cue count rises and
+the hash does not, the figure is right and the work is done; if the cue count does not rise, there is a
+real gap.
+
+**That is a per-song measurement, not a batch one, and it is the next step** — starting with the songs
+where a loop sits on a track that is obviously audible in the first eight seconds.
+
+### 11.39.2 The instrument list from this stretch, honestly
+
+Four rounds on loops produced one real bug (the song length), one correct mechanism (the expansion,
+proven for counts 1, 2, 3 and 5), and **three broken instruments of my own**: a disassembler that could
+not print the operand I needed, a substitution that half-applied and refuted a true hypothesis, and a
+sweep whose "changed" set I read as the expansion's reach. **Every one of the three was found by running
+something, and none by reasoning about it.**
