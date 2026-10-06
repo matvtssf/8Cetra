@@ -29,6 +29,32 @@ endif()
 
 add_library(akseq_core STATIC ${AKSEQ_CORE_SOURCES})
 
+# THE LOCALE TABLE IS GENERATED, AND IT MUST NOT BE ABLE TO GO STALE.
+#
+# It was a manual `locgen` step until an edit to `help.keys.2` sat un-generated for two and a half
+# hours and `loc_catalog` caught it by failing. A generated file that nothing rebuilds is a trap: the
+# source of truth and the compiled string drift apart, and the only thing that notices is a test.
+#
+# locgen refuses to emit anything when en and ja disagree about their key set, so a missing Japanese
+# string stops the build rather than falling back to English silently (docs/07 L-1). Depending on both
+# .txt files means editing either one rebuilds the header.
+set(AKSEQ_LOCALES_DIR "${CMAKE_SOURCE_DIR}/locales")
+set(AKSEQ_LOC_CATALOG "${CMAKE_CURRENT_SOURCE_DIR}/include/akseq/loc/loc_catalog_generated.h")
+add_executable(locgen "${CMAKE_SOURCE_DIR}/tools/locgen/main.cpp")
+if(MSVC)
+  target_compile_options(locgen PRIVATE /W4 /permissive-)
+else()
+  target_compile_options(locgen PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_custom_command(
+  OUTPUT "${AKSEQ_LOC_CATALOG}"
+  COMMAND locgen "${AKSEQ_LOCALES_DIR}" "${AKSEQ_LOC_CATALOG}"
+  DEPENDS locgen "${AKSEQ_LOCALES_DIR}/en.txt" "${AKSEQ_LOCALES_DIR}/ja.txt"
+  COMMENT "locgen: locales -> loc_catalog_generated.h"
+  VERBATIM)
+add_custom_target(akseq_loc_catalog DEPENDS "${AKSEQ_LOC_CATALOG}")
+add_dependencies(akseq_core akseq_loc_catalog)
+
 target_include_directories(akseq_core PUBLIC include)
 # The generated catalog contains UTF-8 Japanese. Without /utf-8 MSVC would read it in the host code
 # page and mangle it, which is exactly the class of bug docs/07 exists to prevent.

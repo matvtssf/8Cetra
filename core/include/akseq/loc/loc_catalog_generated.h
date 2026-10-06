@@ -23,7 +23,7 @@ inline constexpr std::array<Entry, 104> kCatalog = {{
     {"help.close", "F1 or Escape closes this", "F1 または Escape で閉じます"},
     {"help.keys", "Keyboard", "キーボード"},
     {"help.keys.1", "Space play/stop    Ins insert    Del delete    [ ] transpose (Shift: whole song)", "Space 再生/停止　　Ins 挿入　　Del 削除　　[ ] 移調（Shift で曲全体）"},
-    {"help.keys.2", "Ctrl+Z undo    Ctrl+S export PSF    N snap    L loop", "Ctrl+Z 元に戻す　　Ctrl+S PSF書き出し　　N スナップ　　L ループ"},
+    {"help.keys.2", "Ctrl+Z undo    Ctrl+Y redo    Ctrl+S export PSF    N snap    L loop", "Ctrl+Z 元に戻す　　Ctrl+Y やり直す　　Ctrl+S PSF書き出し　　N スナップ　　L ループ"},
     {"help.keys.3", "F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit", "F2 表示言語　　F3 タグのコードページ　　Ctrl +/- ズーム　　Ctrl+0 全体表示"},
     {"help.keys.4", "M mute track    S solo track    F1 this help", "M トラックをミュート　　S トラックをソロ　　F1 このヘルプ"},
     {"help.keys.5", "F4 vibrato/tremolo depth: 100% -> 50% -> 200% -> off", "F4 ビブラート／トレモロの深さ: 100% → 50% → 200% → オフ"},

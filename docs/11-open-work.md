@@ -316,3 +316,38 @@ restoring an experiment, always.
   sixteenths of a semitone, which made it about **sixteen times too deep**.
 - **`0xDD`/`0xDE` are contested**: akao2mml's FF7 section calls them **LFO effective time**; vgmtrans
   calls them **depth fade**. Unresolved, and recorded as unresolved.
+
+### 11.4.2 The same mistake three times: the measurement was right, the comparison was wrong
+
+Three times in this project I have drawn a confident and **wrong** conclusion from a correct
+measurement, by comparing the wrong things:
+
+1. **"The reverb caused the slow render."** I compared two *different songs* and called it a comparison
+   of two code paths. 102a has 16 tracks; the song I used against it has fewer.
+2. **"All 90 songs have distinct banks"** — twice. First by grouping on `string.GetHashCode`, which is
+   not a content hash. Then by comparing the *whole* dump, whose first line is the song's own filename,
+   so every dump differs trivially.
+3. **"Seven advertised shortcuts do not exist"**, reported as CONFIRMED with a table. I grepped for
+   `VK_Z`, `VK_0`, `VK_M` and found none. The handlers use **character literals** — `case 'Z':`,
+   `case '0':`, `case 'M':`. All seven exist, and `case 'S':` handles *both* `Ctrl+S export` and bare
+   `S solo`.
+
+**The measurement was cheap and correct every time. The error was always in the JOIN between the
+measurement and the claim.** So the rule worth keeping:
+
+> Before writing "CONFIRMED", ask what **else** the evidence is consistent with.
+
+In case 3, "there is no `VK_Z` in the file" is equally consistent with "the code spells it `'Z'`", and
+one more grep would have shown it. In case 1, "the two renders differ by 65 seconds" was equally
+consistent with "these are different songs".
+
+**What this round did establish**, since the audit was worth running anyway:
+
+- the tool's usage block is now correct for **every** flag (four were fixed; the other fifteen, plus
+  `--spu` and `--run`, were verified against their arguments);
+- `locales/en.txt` and `locales/ja.txt` hold the **same 104 keys**, so nothing falls back silently;
+- the **F1 help overlay is accurate** — every key it lists is handled, including the ones I wrongly
+  reported missing;
+- the one real gap found was the opposite direction: **`Ctrl+Y` redo worked but was undocumented**, and
+  it is now in both locales. The arrow keys, Home and PgUp/PgDn are handled and deliberately not listed;
+  they are navigation rather than editing.
