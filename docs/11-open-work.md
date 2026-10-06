@@ -281,6 +281,17 @@ advance landed back on the same block, so the audio came out right and only the 
 For two songs it landed somewhere else and the **audio was corrupted** as well — 27% of the file in
 102a, with a 28%-of-full-scale jump at 14.678 s.
 
+**THE FIX CLOSES IT ACROSS THE WHOLE SET.** The same sweep, run again with the 64-bit counter:
+
+```
+  all 90 songs, 40 s of audio each: total 13.9 s, average 0.155 s, worst 0.22 s
+  no song took over 1 second
+```
+
+Against **669.6 s** before. The worst song in the collection now renders its first 40 seconds in
+**0.22 s** — about **258x real time** — so nothing can stall playback any more. This is the check that
+found the bug, run again to confirm it is gone, and it is the one to re-run if a performance problem is
+ever reported again.
 **An 11-second freeze, and in two songs a loud click followed by a wrong-sounding note, is exactly what
 "notes stopping / cutting off during playback" describes.** That is the strongest evidence this project
 has that the reported fault is fixed.
