@@ -2516,3 +2516,41 @@ away with it because its public type does not name an event.
 **Both were immediate build failures rather than silent ones**, which is the difference between this
 round and the three broken instruments in §11.40. A compiler that refuses is a better colleague than a
 measurement that agrees.
+
+## 11.42 The loop region count is editable in the model — and the control is deliberately not wired yet
+
+§11.41 drew one block per loop region with its repeat count. A block that shows a number is a block
+someone will want to change, so the model now supports it: **`akseq::edit::setLoopCount(sequence,
+region, count)`** finds the `LoopUntil` that closes the reported region and rewrites its operand.
+
+Three decisions in it are worth stating, because each is a way an edit like this goes wrong:
+
+* **Matched on `(track, startTick, endTick)`, not by index.** An index into a vector the caller rebuilt
+  is a handle that goes stale silently. A region whose ticks no longer match is **refused**, not
+  loosely matched onto whichever pair now sits where it used to.
+* **256 is written as a raw 0**, because it does not fit in the operand. Writing 256's low byte would
+  also give 0, which is exactly why the rule is stated rather than left to fall out of a cast — the same
+  mistake would read back as "repeat 256 times" by accident and as "repeat never" if the reader's rule
+  were ever changed.
+* **A count outside 1..256 is refused and changes nothing.** 0 is not "repeat zero times"; it is the
+  format's way of writing 256.
+
+`tests/loop_regions.cpp` went from 12 checks to **24**: the round trip for an ordinary count and for
+256, both refusals, and the stale-region case.
+
+### 11.42.1 The control was built, found half-wired, and reverted
+
+The plan was to make the drawn block clickable, the way modulation badges already are. The wiring was
+half-applied by scripted replacements — a member was **referenced but never declared**, and the
+`clear()` that keeps a scrolled-out block from being clickable never landed either. The build would
+have failed, but the state that mattered was worse than a build failure: a partially applied edit whose
+remaining half looks finished.
+
+**Reverted.** `app/main.cpp` is byte-identical to the previous commit and no half-wired control ships.
+
+That is the Origin-field failure from §11.32 recognised **before** it shipped this time, and the
+difference is worth recording: there, a control was drawn, accepted a click, and silently did nothing
+for several rounds. Here the same shape was visible in the diff and the change was thrown away instead.
+
+**The wiring is the next round's work, and it should be one edit with its own verification step, not
+folded in beside a model change** — which is how it went wrong here.

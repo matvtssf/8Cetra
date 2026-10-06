@@ -115,6 +115,36 @@ int main() {
     check(loopRegions(other).empty(), "a LoopUntil with no LoopStart yields no region");
   }
 
+  {
+    // The edit. A count must survive the round trip, including 256 - which is written as 0 and read
+    // back as 256, so writing it wrong would silently change the phrase to "repeat forever" or to
+    // "repeat zero times" depending on which way the mistake went.
+    Sequence seq = oneTrack();
+    seq.tracks[0].events.push_back(marker(0xC8, 0, 0x20, 0));
+    seq.tracks[0].events.push_back(marker(0xC9, 96, 0x21, 3));
+    auto regions = loopRegions(seq);
+    check(regions.size() == 1, "one region to edit");
+
+    check(akseq::edit::setLoopCount(seq, regions[0], 7), "the count is set");
+    check(seq.tracks[0].events[1].operand == 7, "the operand carries the new count");
+    check(loopRegions(seq)[0].count == 7, "and reading it back gives the same number");
+
+    check(akseq::edit::setLoopCount(seq, regions[0], 256), "256 is accepted");
+    check(seq.tracks[0].events[1].raw[0] == 0, "256 is written as a raw 0, not as a truncated byte");
+    check(loopRegions(seq)[0].count == 256, "and reads back as 256");
+
+    // Refusals change nothing.
+    check(!akseq::edit::setLoopCount(seq, regions[0], 0), "a count of 0 is refused");
+    check(!akseq::edit::setLoopCount(seq, regions[0], 257), "257 is refused");
+    check(loopRegions(seq)[0].count == 256, "a refused edit leaves the count alone");
+
+    // A stale region - one whose ticks no longer match - must not rewrite some other pair.
+    akseq::edit::LoopRegion stale = regions[0];
+    stale.startTick = 12345;
+    check(!akseq::edit::setLoopCount(seq, stale, 4), "a stale region is refused rather than matched loosely");
+    check(loopRegions(seq)[0].count == 256, "and the real region is untouched");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

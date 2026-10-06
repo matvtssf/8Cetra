@@ -39,6 +39,18 @@ struct LoopRegion {
 // would put a wrong number on screen.
 [[nodiscard]] std::vector<LoopRegion> loopRegions(const Sequence& sequence);
 
+// Rewrite one region's repeat count, in place, by finding the LoopUntil that closes it.
+//
+// Matched on (track, startTick, endTick) rather than by index, because an index into a vector that the
+// caller rebuilt is the kind of handle that goes stale silently - and this project has a rule about
+// that (docs/09: drawing and hit-testing must key on the same numbers). The raw byte is written with
+// the format's rule INVERTED: a count of 256 is written as 0, not as 256, which does not fit in the
+// operand.
+//
+// Returns false and changes nothing when the region cannot be found, or when the count is outside
+// 1..256 - a count of 0 would mean "do not play this at all", which is not what a loop count says.
+[[nodiscard]] bool setLoopCount(Sequence& sequence, const LoopRegion& region, int count);
+
 }  // namespace akseq::edit
 
 #endif  // AKSEQ_EDIT_LOOP_REGIONS_H
