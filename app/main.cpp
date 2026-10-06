@@ -1747,22 +1747,27 @@ void drawApp(HWND hwnd, HDC target) {
           const COLORREF onColour = span.isTremolo ? RGB(226, 176, 96) : RGB(150, 226, 170);
 
           if (onX >= blockRect.left - 2 && onX <= blockRect.right + 2) {
-            RECT r{onX - 1, top, onX + 2, bottom};
+            RECT r{onX - 2, top, onX + 3, bottom};
             HBRUSH b = CreateSolidBrush(onColour);
             FillRect(target, &r, b);
             DeleteObject(b);
-            g_app.modulationBadges.push_back({RECT{onX - 3, top, onX + 4, bottom}, si, false});
+            // The click target is much wider than the bar. A 5-pixel bar is readable but is not a
+            // thing a mouse can be aimed at: the first version stored the drawn rectangle and a click
+            // one pixel off fell through to the row underneath it, which selected the track instead of
+            // describing the modulator. Only badges that were drawn get a target, so an off-screen
+            // badge cannot be clicked.
+            g_app.modulationBadges.push_back({RECT{onX - 12, top, onX + 12, bottom}, si, false});
           }
           if (offX >= blockRect.left - 2 && offX <= blockRect.right + 2) {
             // The OFF marker is a notch top and bottom rather than a bar, so on and off are not
             // confused when they land close together.
             HBRUSH b = CreateSolidBrush(RGB(120, 128, 140));
-            RECT r{offX - 1, top, offX + 2, top + 3};
+            RECT r{offX - 2, top, offX + 3, top + 3};
             FillRect(target, &r, b);
-            RECT r2{offX - 1, bottom - 3, offX + 2, bottom};
+            RECT r2{offX - 2, bottom - 3, offX + 3, bottom};
             FillRect(target, &r2, b);
             DeleteObject(b);
-            g_app.modulationBadges.push_back({RECT{offX - 3, top, offX + 4, bottom}, si, true});
+            g_app.modulationBadges.push_back({RECT{offX - 12, top, offX + 12, bottom}, si, true});
           }
         }
       }
@@ -2672,6 +2677,32 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // Upper pane: clicking a region selects that region. Shift adds it to the selection, which is
       // what makes the lower pane draw several channels at once.
       if (g_app.loaded && hit(g_app.arrangementPane)) {
+        // A modulation badge takes the click before the row does, so pressing one describes the
+        // modulator instead of also moving the region selection out from under it. The rectangles are
+        // the ones the drawing code recorded, so a badge that is not on screen cannot be clicked.
+        bool consumedByBadge = false;
+        for (const auto& badge : g_app.modulationBadges) {
+          if (x < badge.rect.left || x > badge.rect.right || y < badge.rect.top ||
+              y > badge.rect.bottom) {
+            continue;
+          }
+          const auto& span = g_app.modulation[badge.span];
+          char buffer[240];
+          std::snprintf(buffer, sizeof(buffer),
+                        "%s on track %u at tick %d: %s  delay %d  rate %d  shape %d  depth %d%s",
+                        span.isTremolo ? "Tremolo" : "Vibrato",
+                        static_cast<unsigned>(span.track) + 1, span.startTick,
+                        badge.isEnd ? "switched off here" : "starts here", span.delay, span.rate,
+                        span.shape, span.depth,
+                        span.depth == 0 ? "  (no depth: modulates nothing)" : "");
+          showStatus(buffer);
+          consumedByBadge = true;
+          break;
+        }
+        if (consumedByBadge) {
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         const int index = arrangementRowAt(y);
         if (index >= 0) {
           const std::size_t track =
