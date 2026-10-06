@@ -46,6 +46,7 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <fstream>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -60,6 +61,11 @@ using akseq::view::PianoRollOptions;
 namespace {
 
 constexpr int kSidebarWidth = 268;
+// Each vertical tab is a full-width row. Tall enough to click, short enough that three of them cost
+// less than the horizontal strip did in truncation alone.
+constexpr int kSidebarTabHeight = 26;
+// Where the list starts: below the three stacked tabs.
+constexpr int kSidebarTabTop = 8 + 3 * kSidebarTabHeight + 4;
 // The strip at the bottom of the sidebar holding the folder button.
 constexpr int kFolderBarHeight = 34;
 constexpr int kTitleHeight = 26;
@@ -147,6 +153,25 @@ struct AppState {
   RECT meterRect{};   // clickable: the sequence's time signature
   RECT bpmRect{};     // clickable: the sequence's tempo
   RECT folderRect{};  // clickable: choose the song folder
+  // The sidebar is TABBED. `sidebarTab` is the single source of truth for which one is showing, so the
+  // drawing and the click handling cannot disagree about where a click lands - the same discipline the
+  // note helpers follow, for the same reason.
+  int sidebarTab = 0;  // 0 songs, 1 instruments, 2 sequencer
+  RECT tabRect[3]{};
+  // Tab 2: which articulation is being inspected. The origin notes are a SECOND flat string map beside
+  // names.json - the same shape, one string per articulation, read by the same tolerant reader - so an
+  // origin is stored in a format that already exists and is already tested, rather than in a richer one
+  // this project would have to get right.
+  int instrumentSelected = 0;
+  akseq::config::InstrumentNames origins;
+  std::string originsPath;
+  bool editingOrigin = false;
+  std::string originEntry;
+  RECT originRect{};
+  // The decoded waveform of the selected articulation, cached and keyed by index: decoding a sample
+  // every frame to draw a 200-pixel picture would be absurd, and the sample never changes.
+  int waveFor = -1;
+  std::vector<std::int16_t> waveSamples;
   RECT wavRect{};     // clickable: render the song to a WAV
   // Zoom buttons, one pair per pane. The keyboard has had Ctrl+- and Ctrl+= all along and nothing
   // said so; a control nobody can find is not a control.
@@ -398,6 +423,78 @@ int noteScreenY(int layoutY) {
   return g_app.notationPane.top + layoutY - g_app.layout.marginTop - g_app.scrollY;
 }
 
+// Where each sample CAME FROM, as free text the user writes. Kept beside the names and in the same
+// shape - a flat JSON object of one string per articulation - so one tolerant reader serves both files
+// and an origin cannot be lost to a format this project has not written yet.
+//
+// Nothing parses the text. Its whole purpose is that the user knows the provenance of these samples and
+// has nowhere to put it; a field that is only ever displayed should not pretend to be structured.
+void loadOrigins() {
+  g_app.origins = akseq::config::InstrumentNames{};
+  g_app.originsPath = akseq::config::InstrumentNames::defaultPathFor(g_app.folder.string());
+  const std::string::size_type slash = g_app.originsPath.find_last_of("/\\");
+  if (slash != std::string::npos) {
+    g_app.originsPath = g_app.originsPath.substr(0, slash + 1) + "origins.json";
+  }
+  g_app.origins.loadFile(g_app.originsPath);
+}
+
+// Written the moment an origin is committed, not on exit: the app writes settings only on a clean
+// close, and a crash or a forced kill would otherwise discard text the user typed by hand. Names and
+// origins are the user's own work and are the one thing here that cannot be regenerated.
+void saveOrigins() {
+  if (g_app.originsPath.empty()) return;
+  std::string text = "{\n";
+  bool first = true;
+  for (int i = 0; i < 1024; ++i) {
+    const std::string& origin = g_app.origins.find(i);
+    if (origin.empty()) continue;
+    if (!first) text += ",\n";
+    first = false;
+    std::string escaped;
+    for (const char c : origin) {
+      if (c == '"' || c == '\\') escaped.push_back('\\');
+      if (c == '\n') {
+        escaped += "\\n";
+        continue;
+      }
+      escaped.push_back(c);
+    }
+    text += " \"" + std::to_string(i) + "\": \"" + escaped + "\"";
+  }
+  text += "\n}\n";
+  std::ofstream out(g_app.originsPath, std::ios::binary | std::ios::trunc);
+  if (out) out << text;
+}
+
+// Decode the selected articulation's raw sample to PCM, once per selection.
+//
+// This is the SAME data the songs play - the bank's own SPU ADPCM through the core's decoder - not a
+// re-render and not an approximation, so what is drawn is what the hardware would fetch. The sample
+// runs from spuStart to spuLoop, which is its attack and body; the loop that follows is deliberately
+// not drawn, because a waveform view of a sustaining loop says nothing the first pass does not.
+void buildWaveform() {
+  g_app.waveSamples.clear();
+  g_app.waveFor = g_app.instrumentSelected;
+  if (!g_app.bank || g_app.bank->empty()) return;
+  const int count = static_cast<int>(g_app.bank->articulationCount());
+  if (g_app.instrumentSelected < 0 || g_app.instrumentSelected >= count) return;
+  const auto& art = g_app.bank->articulations[static_cast<std::size_t>(g_app.instrumentSelected)];
+  if (art.spuStart < g_app.bank->spuDest) return;
+  const std::size_t offset = art.spuStart - g_app.bank->spuDest;
+  if (offset >= g_app.bank->samples.size()) return;
+  const std::size_t loopOffset =
+      art.spuLoop >= g_app.bank->spuDest ? art.spuLoop - g_app.bank->spuDest : offset;
+  const std::size_t end = std::min<std::size_t>(loopOffset, g_app.bank->samples.size());
+  if (end <= offset) return;
+  akseq::chip::spu::History history;
+  for (std::size_t pos = offset; pos + 16 <= end && g_app.waveSamples.size() < 400000; pos += 16) {
+    akseq::chip::spu::Block block;
+    akseq::chip::spu::decodeBlock(g_app.bank->samples.data() + pos, block, history);
+    for (const std::int16_t value : block.samples) g_app.waveSamples.push_back(value);
+  }
+}
+
 void scanSongs() {
   g_app.songs.clear();
   std::error_code ec;
@@ -419,6 +516,7 @@ void scanSongs() {
   } else {
     g_app.namesPath.clear();
   }
+  loadOrigins();
 }
 
 #ifdef AKSEQ_HAS_AUDIO
@@ -457,10 +555,28 @@ LRESULT CALLBACK listProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
     const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
     const int item = static_cast<int>(LOWORD(hit));
-    if (HIWORD(hit) == 0 && item >= 0 && item < static_cast<int>(g_app.songs.size())) {
-      SendMessageW(hwnd, LB_SETCURSEL, item, 0);
-      loadSong(item);
-      if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
+    if (HIWORD(hit) == 0 && item >= 0) {
+      if (g_app.sidebarTab == 1) {
+        // Tab 2: picking an articulation, which decodes its sample for the waveform view.
+        const int count = g_app.bank ? static_cast<int>(g_app.bank->articulationCount()) : 0;
+        if (item < count) {
+          SendMessageW(hwnd, LB_SETCURSEL, item, 0);
+          g_app.instrumentSelected = item;
+          buildWaveform();
+          if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
+        }
+      } else if (g_app.sidebarTab == 2) {
+        // Tab 3: the channel list is a view of the arrangement, so a click selects that track.
+        if (item < static_cast<int>(g_app.seq.tracks.size())) {
+          g_app.selectedTrack = item;
+          SendMessageW(hwnd, LB_SETCURSEL, item, 0);
+          if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
+        }
+      } else if (item < static_cast<int>(g_app.songs.size())) {
+        SendMessageW(hwnd, LB_SETCURSEL, item, 0);
+        loadSong(item);
+        if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
+      }
     }
   }
 
@@ -641,10 +757,15 @@ void layoutSidebar(HWND hwnd) {
   if (g_app.list == nullptr) return;
   RECT rc{};
   GetClientRect(hwnd, &rc);
-  const int top = 40;
+  // The tab strip sits above the list. Tab 1 also splits the column: the list on top and the detail
+  // panel for the selected articulation below it, because a waveform and eight ADSR fields need room
+  // the list would otherwise take.
+  const int top = kSidebarTabTop;
+  const int bottom =
+      std::max(static_cast<int>(rc.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
+  int height = std::max(bottom - top, 60);
+  if (g_app.sidebarTab == 1) height = std::max(height * 45 / 100, 90);
   // Leave a strip at the bottom for the folder button, which is how a collection is chosen at all.
-  const int height =
-      std::max(static_cast<int>(rc.bottom) - top - kTransportHeight - 8 - kFolderBarHeight, 60);
   SetWindowPos(g_app.list, nullptr, 12, top, kSidebarWidth - 24, height,
                SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -1143,6 +1264,66 @@ void editNoteAtSelection(bool insert) {
 // The chosen folder is saved immediately rather than at exit: it is the kind of choice a user makes
 // once and expects to stick, and losing it to a crash would be worse than losing an edit, which is at
 // least visible on screen.
+// ONE list box, three tabs, and one place that fills it.
+//
+// Every path that changes the tab comes through here, and nothing else calls LB_ADDSTRING. That is
+// what keeps the strip, the selection and the click handling from drifting apart - the failure this
+// project has hit most often is a control that is drawn in one place and tested for in another.
+//
+// The tab NUMBER and the content are deliberately in the same function: a tab that exists in the strip
+// but has no content is invisible, and content with no tab is unreachable.
+void refreshSidebarList() {
+  if (g_app.list == nullptr) return;
+  SendMessageW(g_app.list, LB_RESETCONTENT, 0, 0);
+
+  if (g_app.sidebarTab == 1) {
+    // The instrument bank. Every articulation the bank carries, named where the user has named it and
+    // numbered where they have not, so the list doubles as the list of work remaining.
+    const int count = g_app.bank ? static_cast<int>(g_app.bank->articulationCount()) : 0;
+    for (int i = 0; i < count; ++i) {
+      const std::string& named = g_app.instrumentNames.find(i);
+      char text[160];
+      std::snprintf(text, sizeof(text), "%3d  %s", i,
+                    named.empty() ? akseq::loc::tr("instrument.unnamed").c_str() : named.c_str());
+      const std::wstring wide = toWide(text);
+      SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
+    }
+    if (count > 0) {
+      g_app.instrumentSelected = std::clamp(g_app.instrumentSelected, 0, count - 1);
+      SendMessageW(g_app.list, LB_SETCURSEL, g_app.instrumentSelected, 0);
+    }
+    return;
+  }
+
+  if (g_app.sidebarTab == 2) {
+    // The song's own channels: what each one is, and its mute state. The arrangement pane already shows
+    // these horizontally against time; this is the same information as a plain list, which is what the
+    // left column is for.
+    for (std::size_t t = 0; t < g_app.seq.tracks.size(); ++t) {
+      char text[32];
+      std::snprintf(text, sizeof(text), "%2zu", t + 1);
+      std::string label = text;
+      if (g_app.player != nullptr) {
+        const std::string& named = g_app.instrumentNames.find(
+            static_cast<int>(g_app.player->declaredProgramOfTrack(t)));
+        if (!named.empty()) label += "  " + named;
+        if (g_app.player->isTrackMuted(t)) label = "M  " + label;
+      }
+      const std::wstring wide = toWide(label);
+      SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
+    }
+    return;
+  }
+
+  for (const fs::path& song : g_app.songs) {
+    const std::wstring name = toWide(song.filename().string());
+    SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+  }
+  if (g_app.current >= 0 && g_app.current < static_cast<int>(g_app.songs.size())) {
+    SendMessageW(g_app.list, LB_SETCURSEL, g_app.current, 0);
+  }
+}
+
 void chooseFolder(HWND hwnd) {
   if (g_app.list == nullptr) return;
   const auto chosen = pickFolder(hwnd);
@@ -1152,11 +1333,8 @@ void chooseFolder(HWND hwnd) {
   }
   g_app.folder = *chosen;
   scanSongs();
-  SendMessageW(g_app.list, LB_RESETCONTENT, 0, 0);
-  for (const fs::path& song : g_app.songs) {
-    const std::wstring name = toWide(song.filename().string());
-    SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
-  }
+  loadOrigins();
+  refreshSidebarList();
   g_app.current = -1;
   g_app.loaded = false;
   if (!g_app.songs.empty()) {
@@ -1668,10 +1846,154 @@ void drawApp(HWND hwnd, HDC target) {
   // blank application with no explanation of why, which reads as the app being broken rather than the
   // file. Drawing last is the whole fix.
 
-  // --- sidebar heading ------------------------------------------------------
-  SetTextColor(target, RGB(120, 128, 145));
-  RECT sideHead{16, 12, kSidebarWidth - 12, 32};
-  DrawTextW(target, toWide(akseq::loc::tr("app.songs")).c_str(), -1, &sideHead, DT_LEFT | DT_SINGLELINE);
+  // --- instrument detail (tab 2) --------------------------------------------
+  //
+  // Everything the bank knows about one articulation, in the room below the list. The waveform is the
+  // decoded sample rather than a drawing of an idea, so a wrong spuStart would be visible here.
+  if (g_app.sidebarTab == 1) {
+    RECT rc{};
+    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &rc);
+    const int bottom =
+        std::max(static_cast<int>(rc.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
+    const int top = kSidebarTabTop;
+    int listHeight = std::max(bottom - top, 60);
+    listHeight = std::max(listHeight * 45 / 100, 90);
+    const int panelTop = top + listHeight + 6;
+    RECT panel{6, panelTop, kSidebarWidth - 6, bottom - 4};
+    HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
+    FillRect(target, &panel, pb);
+    DeleteObject(pb);
+
+    const int count = g_app.bank ? static_cast<int>(g_app.bank->articulationCount()) : 0;
+    const int selected = std::clamp(g_app.instrumentSelected, 0, std::max(count - 1, 0));
+    int y = panel.top + 6;
+
+    if (count > 0) {
+      const auto& art = g_app.bank->articulations[static_cast<std::size_t>(selected)];
+      const std::string& named = g_app.instrumentNames.find(selected);
+
+      char head[192];
+      std::snprintf(head, sizeof(head), "%d  %s", selected,
+                    named.empty() ? akseq::loc::tr("instrument.unnamed").c_str() : named.c_str());
+      SetTextColor(target, named.empty() ? RGB(140, 148, 166) : RGB(232, 214, 168));
+      RECT hr{panel.left + 8, y, panel.right - 8, y + 18};
+      DrawTextW(target, toWide(head).c_str(), -1, &hr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      y += 20;
+
+      char adsr[192];
+      std::snprintf(adsr, sizeof(adsr), "%s A%d D%d S%d R%d  u%d %+dct",
+                    akseq::loc::tr("instrument.adsr").c_str(), art.adsrFields[0], art.adsrFields[1],
+                    art.adsrFields[2], art.adsrFields[4], art.unityKey, art.fineTuneCents);
+      SetTextColor(target, RGB(150, 158, 176));
+      RECT ar{panel.left + 8, y, panel.right - 8, y + 16};
+      DrawTextW(target, toWide(adsr).c_str(), -1, &ar,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      y += 18;
+
+      char sample[192];
+      std::snprintf(sample, sizeof(sample), "%s %u..%u", akseq::loc::tr("instrument.sample").c_str(),
+                    art.spuStart, art.spuLoop);
+      RECT sr{panel.left + 8, y, panel.right - 8, y + 16};
+      DrawTextW(target, toWide(sample).c_str(), -1, &sr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      y += 18;
+
+      // The waveform. Decoded lazily on selection, then cached: the sample never changes, and decoding
+      // it every frame to draw 250 columns would be absurd.
+      if (g_app.waveFor != selected) buildWaveform();
+      RECT wave{panel.left + 8, y, panel.right - 8, y + 56};
+      HBRUSH wb = CreateSolidBrush(RGB(16, 18, 24));
+      FillRect(target, &wave, wb);
+      DeleteObject(wb);
+      const int columns = wave.right - wave.left;
+      if (columns > 0 && !g_app.waveSamples.empty()) {
+        std::int16_t peak = 1;
+        for (const std::int16_t value : g_app.waveSamples) {
+          const std::int16_t magnitude = static_cast<std::int16_t>(value < 0 ? -value : value);
+          if (magnitude > peak) peak = magnitude;
+        }
+        const double centre = (wave.top + wave.bottom) * 0.5;
+        const double half = (wave.bottom - wave.top) * 0.5 - 2.0;
+        HBRUSH ink = CreateSolidBrush(RGB(126, 186, 255));
+        for (int c = 0; c < columns; ++c) {
+          const std::size_t from =
+              g_app.waveSamples.size() * static_cast<std::size_t>(c) / static_cast<std::size_t>(columns);
+          const std::size_t to = std::max<std::size_t>(
+              from + 1, g_app.waveSamples.size() * static_cast<std::size_t>(c + 1) /
+                            static_cast<std::size_t>(columns));
+          std::int16_t lo = 32767;
+          std::int16_t hi = -32768;
+          for (std::size_t i = from; i < to && i < g_app.waveSamples.size(); ++i) {
+            lo = std::min(lo, g_app.waveSamples[i]);
+            hi = std::max(hi, g_app.waveSamples[i]);
+          }
+          if (lo > hi) continue;
+          const int y0 = static_cast<int>(centre - half * hi / peak);
+          const int y1 = static_cast<int>(centre - half * lo / peak);
+          RECT column{wave.left + c, std::min(y0, y1), wave.left + c + 1, std::max(y0, y1) + 1};
+          FillRect(target, &column, ink);
+        }
+        DeleteObject(ink);
+      } else if (g_app.waveSamples.empty()) {
+        SetTextColor(target, RGB(108, 116, 134));
+        DrawTextW(target, L"(no sample)", -1, &wave, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+      }
+      y = wave.bottom + 6;
+
+      // The origin. Free text, editable, saved the moment it is committed - the one field here that
+      // cannot be regenerated from anything.
+      const std::string& origin = g_app.origins.find(selected);
+      const std::string shown =
+          g_app.editingOrigin
+              ? (g_app.originEntry + "_")
+              : (origin.empty() ? akseq::loc::tr("instrument.origin") + ": -"
+                                : akseq::loc::tr("instrument.origin") + ": " + origin);
+      g_app.originRect = RECT{panel.left + 8, y, panel.right - 8, y + 18};
+      if (g_app.editingOrigin) {
+        HBRUSH eb = CreateSolidBrush(RGB(52, 62, 84));
+        FillRect(target, &g_app.originRect, eb);
+        DeleteObject(eb);
+      }
+      SetTextColor(target, g_app.editingOrigin ? RGB(255, 226, 150)
+                                               : (origin.empty() ? RGB(120, 128, 145)
+                                                                 : RGB(196, 206, 224)));
+      RECT orr = g_app.originRect;
+      DrawTextW(target, toWide(shown).c_str(), -1, &orr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+  }
+
+  // --- sidebar tabs ---------------------------------------------------------
+  //
+  // VERTICAL, stacked down the column rather than three-across. Three-across gave each label 85 pixels
+  // and truncated "INSTRUMENTS" to "INSTRUME...", which is what a horizontal strip costs in a 268px
+  // column; stacked, every label has the full width. The strip IS the heading - a separate title above
+  // it would take a row to say what the selected tab already says.
+  {
+    static const char* const kTabKeys[3] = {"app.songs", "app.tab.instruments", "app.tab.sequencer"};
+    for (int i = 0; i < 3; ++i) {
+      RECT r{6, 8 + i * kSidebarTabHeight, kSidebarWidth - 6,
+             8 + i * kSidebarTabHeight + kSidebarTabHeight - 2};
+      g_app.tabRect[i] = r;
+      const bool active = g_app.sidebarTab == i;
+      HBRUSH b = CreateSolidBrush(active ? RGB(46, 56, 76) : RGB(28, 31, 40));
+      FillRect(target, &r, b);
+      DeleteObject(b);
+      if (active) {
+        // A bar on the leading edge, so the selected tab is identifiable by shape and not only by a
+        // shade - the same reason the mute/solo markers are a prefix rather than a colour.
+        RECT mark{r.left, r.top, r.left + 3, r.bottom};
+        HBRUSH mb = CreateSolidBrush(RGB(126, 186, 255));
+        FillRect(target, &mark, mb);
+        DeleteObject(mb);
+      }
+      SetTextColor(target, active ? RGB(232, 238, 248) : RGB(132, 140, 158));
+      RECT text{r.left + 12, r.top, r.right - 8, r.bottom};
+      DrawTextW(target, toWide(akseq::loc::tr(kTabKeys[i])).c_str(), -1, &text,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+  }
 
   // The folder button, at the bottom of the sidebar. Without it a collection can only be chosen on the
   // command line, which is no way to open an application.
@@ -2694,10 +3016,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                                    DEFAULT_PITCH, uiFace());
       SendMessageW(g_app.list, WM_SETFONT, reinterpret_cast<WPARAM>(listFont), TRUE);
 
-      for (const fs::path& song : g_app.songs) {
-        const std::wstring name = toWide(song.filename().string());
-        SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
-      }
+      // One filler for all three tabs. This used to fill the list directly, which is how a tab switch
+      // could leave the previous tab's rows on screen: two places writing one control.
       if (!g_app.songs.empty()) {
         // Reopen the song the user was last on. Only honoured when the folder also came from the
         // settings: an index means nothing against a different collection, and a command-line folder
@@ -2709,6 +3029,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         SendMessageW(g_app.list, LB_SETCURSEL, start, 0);
         loadSong(start);
       }
+      // AFTER loadSong, not before: the instrument tab lists the BANK's articulations, and the bank is
+      // parsed while loading the first song. Filling first left that tab with an empty list, which
+      // looks like a broken tab rather than a lifecycle mistake.
+      refreshSidebarList();
       // The list box is the only focusable child, so Windows gives it focus — which means the
       // transport shortcuts (space, arrows, home, PgUp/PgDn) went to the list and never reached the
       // window procedure. That read as "the shortcuts are broken". Focus belongs on the main window;
@@ -2776,6 +3100,34 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      // The sidebar's tabs and the origin field come first, and are guarded on the modal - which owns
+      // the mouse while it is open, so a click that belongs to the panel never also changes a tab.
+      if (!g_app.modModal.open) {
+        const auto inside = [&](const RECT& r) {
+          return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        };
+        for (int i = 0; i < 3; ++i) {
+          if (!inside(g_app.tabRect[i])) continue;
+          if (g_app.sidebarTab != i) {
+            g_app.sidebarTab = i;
+            g_app.editingOrigin = false;
+            if (g_app.sidebarTab == 1 && g_app.waveFor != g_app.instrumentSelected) {
+              buildWaveform();
+            }
+            refreshSidebarList();
+            layoutSidebar(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
+        }
+        if (g_app.sidebarTab == 1 && g_app.originRect.right > 0 && inside(g_app.originRect)) {
+          g_app.editingOrigin = true;
+          g_app.originEntry = g_app.origins.find(g_app.instrumentSelected);
+          SetFocus(hwnd);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       // THE MODAL OWNS THE MOUSE WHILE IT IS OPEN. That is what makes it modal: without consuming
       // every click here, pressing a button would also select a track or move the playhead behind the
       // panel, and the modal would be a picture rather than a dialogue.

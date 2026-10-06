@@ -127,3 +127,20 @@ help.keys.3 = F2 表示言語　　F3 タグのコードページ　　Ctrl +/- 
 help.keys.4 = M トラックをミュート　　S トラックをソロ　　F1 このヘルプ
 help.keys.5 = F4 ビブラート／トレモロの深さ: 100% → 50% → 200% → オフ
 status.settings.repaired = 設定: {count} 行を読み取れず既定値を使用しました。最初の内容: {first}
+
+# --- sidebar tabs (docs/09) ---------------------------------------------------------------
+#. Tab labels sit three-across in a 268px column, so they must stay short. Tab 1 reuses app.songs.
+app.tab.instruments = 音色
+#. The instrument bank: the 93 articulations the songs address, and the names for them.
+app.tab.sequencer = シーケンサー
+#. The song's own channels, with their instrument, mute and solo state.
+instrument.name = 名前
+#. A label in the instrument detail panel.
+instrument.adsr = ADSR
+instrument.sample = サンプル
+instrument.origin = 由来
+#. Where the sample came from. Free text the user writes; nothing parses it.
+instrument.unnamed = (未命名)
+#. Shown where a name would be, when this articulation has none.
+instrument.hint = 名前をクリックすると入力、由来をクリックすると出典を記入できます
+

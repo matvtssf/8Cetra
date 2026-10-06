@@ -11,13 +11,15 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 105> kCatalog = {{
+inline constexpr std::array<Entry, 113> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
     {"action.redo", "Redo", "やり直す"},
     {"action.undo", "Undo", "元に戻す"},
     {"app.songs", "SONGS", "曲一覧"},
+    {"app.tab.instruments", "INSTRUMENTS", "音色"},
+    {"app.tab.sequencer", "SEQUENCER", "シーケンサー"},
     {"app.title", "Akao Sequencer", "Akao Sequencer"},
     {"error.load.failed", "load failed: {detail}", "読み込みに失敗しました: {detail}"},
     {"help.close", "F1 or Escape closes this", "F1 または Escape で閉じます"},
@@ -33,6 +35,12 @@ inline constexpr std::array<Entry, 105> kCatalog = {{
     {"help.mouse.3", "click either ruler to seek, the BPM to type a tempo, the meter to change it", "どちらのルーラーでもシーク、BPM で数値入力、拍子で変更"},
     {"help.mouse.4", "click a track to select it", "トラックをクリックすると選択します"},
     {"help.title", "Akao Sequencer - controls", "Akao Sequencer - 操作一覧"},
+    {"instrument.adsr", "ADSR", "ADSR"},
+    {"instrument.hint", "click a name to type it, an origin to describe where the sample came from", "名前をクリックすると入力、由来をクリックすると出典を記入できます"},
+    {"instrument.name", "Name", "名前"},
+    {"instrument.origin", "Origin", "由来"},
+    {"instrument.sample", "Sample", "サンプル"},
+    {"instrument.unnamed", "(not named yet)", "(未命名)"},
     {"pane.channel", "{number}", "チャンネル{number}"},
     {"pane.measures", "MEASURES", "小節"},
     {"status.audio", "audio: {state}", "音声: {state}"},

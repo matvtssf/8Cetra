@@ -164,3 +164,20 @@ help.keys.3 = F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit
 help.keys.4 = M mute track    S solo track    F1 this help
 help.keys.5 = F4 vibrato/tremolo depth: 100% -> 50% -> 200% -> off
 status.settings.repaired = settings: {count} line(s) could not be read and used defaults; first: {first}
+
+# --- sidebar tabs (docs/09) ---------------------------------------------------------------
+#. Tab labels sit three-across in a 268px column, so they must stay short. Tab 1 reuses app.songs.
+app.tab.instruments = INSTRUMENTS
+#. The instrument bank: the 93 articulations the songs address, and the names for them.
+app.tab.sequencer = SEQUENCER
+#. The song's own channels, with their instrument, mute and solo state.
+instrument.name = Name
+#. A label in the instrument detail panel.
+instrument.adsr = ADSR
+instrument.sample = Sample
+instrument.origin = Origin
+#. Where the sample came from. Free text the user writes; nothing parses it.
+instrument.unnamed = (not named yet)
+#. Shown where a name would be, when this articulation has none.
+instrument.hint = click a name to type it, an origin to describe where the sample came from
+
