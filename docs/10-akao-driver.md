@@ -186,6 +186,74 @@ operands — observed `10240`), `0xEB` ReverbDepthFade (3 operands).
 it never writes, so the network is silent. See `docs/08` §8.12.1 for the full account of where that
 stopped and what would unblock it.
 
+### 10.6.1 What running the driver does and does not reveal
+
+The reference machine can execute the driver and record every SPU register it writes, which ought to be
+the direct route to the reverb coefficients. It is not, and that is worth recording so nobody spends
+another afternoon on it.
+
+`psfinfo --spu` runs the driver and reports its SPU accesses. At the default 2,000,000 instructions:
+
+```
+executed    : 2000000 instructions, 2470519 cycles, 4 VBlank(s)
+final PC    : 0x800294A8   stopped: instruction budget exhausted
+SPU accesses: 375 (183 write(s)); 167 distinct registers
+```
+
+Raising the budget fifteen-fold to 30,000,000 — 66 VBlanks — changes **nothing**:
+
+```
+executed    : 30000000 instructions, 37470519 cycles, 66 VBlank(s)
+final PC    : 0x800294A8   stopped: instruction budget exhausted
+SPU accesses: 375 (183 write(s)); 167 distinct registers
+```
+
+Identical access count, identical final PC. The driver reaches `0x800294A8` and stays there, so it is
+past initialisation and looping. Everything it was ever going to write, it has written by 2,000,000
+instructions.
+
+**And what it writes does not include the reverb coefficients.** The 183 writes are almost entirely the
+24 voices (volL, volR, pitch, startAddr, adsr1, adsr2). The only reverb-related registers are:
+
+| register | actual role | writes |
+|---|---|---|
+| `0x1F801DA2` | reverb work-area base | 1 |
+| `0x1F801DA6` | SPU transfer address | 2 |
+| `0x1F801DA8` | SPU transfer data | 8 |
+| `0x1F801DAA` | reverb output volume | 5 |
+| `0x1F801DAC` | reverb on/off | 1 |
+
+**The tool mislabels all of these as voice-26 and voice-27 registers** — it assumes the SPU register
+space is a contiguous run of per-voice blocks, and `0x1F801DA2` onwards is not. The names in the table
+above are the hardware's, not the tool's.
+
+So the driver sets the reverb's **base address, on/off and output volume**, and never the 32
+coefficients. Why is not known. Either the coefficients are written somewhere this emulation does not
+see — through DMA, or through the transfer port at `0x1F801DA6`/`0x1F801DA8`, which is written only ten
+times — or the driver expects them to be left from something else, or the preset table at `0x3B3F4` is
+read and applied by a path that has not run by the time the machine stops.
+
+**Until that is resolved, the preset table's role is an inference**: it exists in the image, it is in
+the standard order, `reverbType` indexes it, and none of that proves the driver reads it.
+
+### 10.6.2 The driver's data area
+
+Searching the region around the preset table found further structures, none of them yet identified.
+They are recorded because they are there, not because they are understood.
+
+Immediately **after** the preset table, at `0x3B658`, is a **16-bit linear ramp**: it begins
+`0, 6, 13, 19, 25, 31, 38, …` and increments by 6 or 7 — an average of about 6.36 — for thousands of
+entries, passing 1362 by `0x3B800`. It is linear rather than exponential, so it is **not** a pitch or
+note table; those double per octave. The two halfwords immediately before it are `0x8000, 0x8000`,
+which are the last preset's `vLIN`/`vRIN` — confirming that reading of the field.
+
+Before the preset table, from about `0x3B310`, are runs of 32-bit values — `2, 3, 8, 7, 1, 0`, sixteen
+consecutive `7`s, then a run of large negatives descending `-2, -1240, -1000, -2312, -3580 …`. They
+have the look of parameter tables and none of them has been identified.
+
+**None of this is the modulator shapes.** The search for those looked for wave-shaped runs of bytes and
+found only noise, which is what a weak heuristic on undescribed data looks like. See §10.4.
+
 ## 10.7 Tempo
 
 `0xE8` Tempo (two operands) and `0xE9` TempoFade (three). The player drives elapsed time through the
