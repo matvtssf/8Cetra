@@ -1113,3 +1113,44 @@ verified against a real file, a missing path, and a real directory — the last 
 `Select-String` and `-First N` all hide what they do not match, and an empty filtered result is
 indistinguishable from a command that said nothing. When a result is going to become a claim, look at
 the **exit code** and at the **unfiltered output**, in the same command that produces them.
+
+## 11.16 A real gap list, after two wrong ones
+
+The open-work list has twice carried items that were not gaps (§11.14: noise, used by nothing;
+§11.4.1: `0xDD`/`0xDE`, already answered elsewhere). So the obvious question is **which opcodes genuinely
+do nothing**, and it took three attempts to ask it correctly.
+
+**Wrong method 1: compare the Player's `case` labels against the census.** That produced 28 "unhandled"
+opcodes led by `0xA6`/`0xA7` OctaveUp/Down at 8639 and 8496 events. **All of them are handled — by the
+decoder**, which folds octave changes into the note's key before the Player ever sees a note. `case`
+labels describe where the PLAYER acts; they say nothing about whether an event reached the audio by
+another route. Checking only because the numbers looked too large to be true is what stopped this
+becoming a fabricated work list.
+
+**Wrong method 2: trust one example.** `0xD0`/`0xD1` Legato are not in the Player's switch either, and
+they are the user's own requested feature — but they are consumed at `akao_seq.cpp:227`, in the duration
+rule (`if (!slur && !legato) duration -= 2`). Handled.
+
+**The method that works: find opcodes mentioned exactly once in `core/`** — that single mention is the
+opcode TABLE entry, and a name with no consumer anywhere. Every opcode's mentions were counted across
+`core/`, and the list below is the ones with one mention, ranked by how many events they represent:
+
+| opcode | name | events | what it would do |
+|---|---|---|---|
+| **`0xA4`** | **PitchSlide** | **164** | glide the pitch — **the largest real gap** |
+| `0xF7` | OverlayVolumeBalanceFade | 85 | fade an overlay voice's balance |
+| **`0xD8`** | **Tuning** | **59** | a detune offset |
+| `0xF6` | OverlayVolumeBalance | 23 | set an overlay voice's balance |
+| **`0xBC`** | **PanLfo** | **20** | modulate the pan |
+| `0xBD` | PanLfoDepth | 15 | its depth |
+| `0xF4` / `0xF5` | OverlayVoiceOn / Off | 5 / 5 | a second voice on the same channel |
+| `0xC6` / `0xC7` | PitchModOn / Off | 1 / 1 | the `214 J-E-N-O-V-A` effect |
+| `0xF9` | AlternateVoiceOff | 1 | |
+
+**This is the first list in this document where every entry is a measurement rather than a suspicion**,
+and it is a very different list from the two that came before it. `PitchSlide` at 164 events did not
+appear in either wrong version, and 27 of the 28 entries in the first version did not survive.
+
+**The general lesson, which is §11.14's applied to method rather than to content**: a gap list is only
+as good as the definition of "unhandled" behind it. "The Player has no case for it" and "nothing consumes
+it" are different claims, and only the second is about the audio.
