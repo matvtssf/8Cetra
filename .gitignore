@@ -42,3 +42,8 @@ tests/goldens/
 # Research artifacts: third-party source (PEOPS/audacious, GPL) and images from social media. Downloaded
 # for reading, never redistributed. D9 forbids committing content this project does not own.
 .research/
+# Python build artifacts. tools/sample_namer.py is a helper, not part of the build, but importing it
+# writes a .pyc beside it - and one reached a commit because the D9 guard only REPORTS, it does not
+# block. The guard is right to complain; this rule is what makes it stop.
+__pycache__/
+*.pyc
