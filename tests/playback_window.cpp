@@ -846,6 +846,53 @@ int main() {
       check(transposeDiffers > 0, "a 0xC0 Transpose changes the rendered samples");
     }
 
+    // 0xBC/0xBD/0xBE PanLfo: a BALANCE modulation, so it moves the two sides in opposite directions.
+    // The reference gives 0xBC TWO operands - rate and shape, with no delay, unlike 0xB4/0xB8 - and
+    // 0xBD a plain depth. It does not give the depth a scale, and the only unit this format measures
+    // pan in is 0xAA's 0..127, so that is what is used; the depth here is deliberately large (100) so
+    // the check is about whether the machinery works rather than whether the effect is subtle.
+    {
+      Sequence panned = sustainedSequence(0);
+      {
+        Event on;
+        on.offset = 0x22;
+        on.opcode = 0xBC;
+        on.operandBytes = 2;
+        on.category = Category::Control;
+        on.mnemonic = "PanLfo";
+        on.tick = 6;
+        on.raw[0] = 8;  // rate
+        on.raw[1] = 1;  // shape
+        panned.tracks[0].events.push_back(on);
+
+        Event depth;
+        depth.offset = 0x23;
+        depth.opcode = 0xBD;
+        depth.operandBytes = 1;
+        depth.category = Category::Control;
+        depth.mnemonic = "PanLfoDepth";
+        depth.tick = 6;
+        depth.raw[0] = 100;  // depth, in pan units
+        panned.tracks[0].events.push_back(depth);
+      }
+      std::vector<std::int16_t> fixed(total * 2, 0);
+      std::vector<std::int16_t> swaying(total * 2, 0);
+      {
+        akseq::play::Player player(sustainedSequence(0), options);
+        player.render(fixed.data(), total);
+      }
+      {
+        akseq::play::Player player(panned, options);
+        player.render(swaying.data(), total);
+      }
+      std::size_t panDiffers = 0;
+      for (std::size_t i = 0; i < fixed.size(); ++i) {
+        if (fixed[i] != swaying[i]) ++panDiffers;
+      }
+      std::printf("      %zu of %zu samples changed by the 0xBC PanLfo\n", panDiffers, fixed.size());
+      check(panDiffers > 0, "a 0xBC PanLfo changes the rendered samples");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.

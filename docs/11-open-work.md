@@ -1476,3 +1476,60 @@ implementation, and whose documented half is already true here.
 **That is the third item this stretch to dissolve on inspection** — after noise (§11.14, used by no
 song) and `0xDD`/`0xDE` (§11.4.1, answered in another doc) — and the first where the answer came from
 the reference rather than from our own data.
+
+## 11.21 PanLfo implemented, and the reference has now corrected two inferences and confirmed three
+
+`0xBC`/`0xBD`/`0xBE` are implemented. The reference gave the shape exactly:
+
+```cpp
+case EVENT_PAN_LFO: {
+  const u8 raw_rate = readByte(curOffset++);   // 0 -> 256
+  const u8 type = readByte(curOffset++);       // 0-15 LFO shape
+case EVENT_PAN_LFO_DEPTH:  const u8 depth = readByte(...);
+case EVENT_PAN_LFO_OFF:
+```
+
+**Two operands, not three.** `0xB4`/`0xB8` carry `delay, rate, type`; `0xBC` carries `rate, type` and
+no delay. Reading three would have consumed the next opcode as an operand, so this is the kind of thing
+that has to be looked up rather than inferred.
+
+**Three inferences confirmed by reading it:**
+
+| inference | reference | this build |
+|---|---|---|
+| vibrato depth: bit 7 picks the range | "15/256 scale, approx 50 cents" / "1/1 scale, approx 700 cents" | 49.6 / 694 cents at maximum |
+| `0xC0 TransposeAbs` is signed | `const s8 key = readByte(...)` | `static_cast<std::int8_t>(e.raw[0])` |
+| `0xF4` overlays a secondary voice | only the primary is applied | nothing needed — see §11.20.2 |
+
+**And one thing it does not give, which is the one that matters here**: `EVENT_PAN_LFO_DEPTH` reads a
+bare `depth` with **no scale**. The observed depths in the FF7 set are **5 and 8**, so the mapping
+decides whether this effect is audible at all. Pan is measured in exactly one unit in this format —
+`0xAA`'s 0..127 — so that is what is used, and it is recorded as an **inference** rather than presented
+as a reading. At depth 5 it is a slight swing either way.
+
+**It gets its own rate, shape and start** rather than sharing `rateHz`/`startSeconds`. Vibrato and
+tremolo *do* share those, which is a pre-existing defect: a track using both takes whichever came last
+for the rate, and a later tremolo restarts the vibrato's LFO phase. A third modulator should not
+inherit that, so it does not. **The shared pair is left as a known issue** rather than quietly widened.
+
+### 11.21.1 The compile-time guard paid for itself already
+
+Three new `CueKind`s had to be registered in three switches. **The build passing is now proof that they
+were** — `/we4062` (added in §11.17.3) turns a missing enumerator into an error, so the successful build
+certifies exhaustiveness and no manual audit is needed. That is exactly what the round that added the
+flag was for.
+
+**Verified and falsified**: `123704 of 264600 samples changed` with the pan block present; **0 and a
+failure** with it disabled; restored, 74 checks pass.
+
+### 11.21.2 What reading the reference has been worth
+
+Two rounds, one download. It has:
+
+- **corrected two** confident wrong inferences — `0xF8`'s operand (a release rate, not a program) and
+  the entire overlay family's significance (a no-op);
+- **confirmed three** others exactly — the vibrato depth rule, `0xC0`'s signedness, and `0xBC`'s arity;
+- and **bounded one** — PanLfo, where the one undefined quantity is also the one that decides the
+  effect's size.
+
+Reading beat inferring on every count. The download is one command; the inferences took rounds.

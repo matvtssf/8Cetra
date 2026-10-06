@@ -300,7 +300,10 @@ class Player {
     Reverb,
     // 0xA4 PitchSlide: `a` is a signed semitone offset in sixteenths, the target of a glide. Emitted
     // as a run of cues the same way the 0xA9/0xAB/0xDD/0xDE fades are.
-    PitchSlide
+    PitchSlide,
+    // 0xBC PanLfo (rate, shape), 0xBD PanLfoDepth (depth) and 0xBE PanLfoOff. Appended for the same
+    // reason as the rest: the enum order is the within-frame application order.
+    PanLfo, PanLfoOff, PanLfoDepth
   };
 
   struct Cue {
@@ -412,6 +415,18 @@ class Player {
     // 0xA4 PitchSlide, in SEMITONES, signed. It DISPLACES the note rather than modulating it, so it
     // applies even with no vibrato armed. 164 events across 12 of the 90 songs.
     double pitchSlide = 0.0;
+    // 0xBC/0xBD/0xBE PanLfo. Given its OWN rate and start rather than sharing `rateHz` with the
+    // vibrato and tremolo: those two already share one, which is a pre-existing defect, and copying it
+    // into a third modulator would make a track that uses a pan LFO and a vibrato pick one rate for
+    // both. `panDepth` is in pan units (0..127), the same units 0xAA uses - which is the only unit
+    // this format measures pan in, and therefore the least invented choice. The reference documents
+    // the operand as a bare "Depth" with no scale, so that mapping is an inference; the observed
+    // depths are 5 and 8, so the effect is a slight swing either way.
+    bool panLfo = false;
+    double panRateHz = 5.0;
+    double panDepth = 0.0;
+    int panShape = 1;  // the shape 0xBC names in the FF7 set, against the vibrato's usual 6
+    double panStartSeconds = 0.0;
   };
   // The SPU reverb. Configured from the sequence header's reverb type whenever the player is built:
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the

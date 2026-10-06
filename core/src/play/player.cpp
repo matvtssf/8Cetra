@@ -409,6 +409,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> vibratoDepthOfTrack(trackCount, 0);
   std::vector<int> tremoloDepthOfTrack(trackCount, 0);
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
+  std::vector<int> panDepthOfTrack(trackCount, 0);
 
   for (std::size_t t = 0; t < trackCount; ++t) {
     for (const Event& e : sequence.tracks[t].events) {
@@ -538,6 +539,19 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           break;
         case 0xBA:  // Tremolo off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloOff, track, 0, 0});
+          break;
+        // 0xBC PanLfo: rate and SHAPE, TWO operands - unlike 0xB4/0xB8 there is no delay, which the
+        // reference confirms (it reads raw_rate then type). 0xBD is the depth, 0xBE turns it off.
+        // 20 and 15 events across four songs.
+        case 0xBC:
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfo, track, e.raw[0], e.raw[1]});
+          break;
+        case 0xBD:  // Pan LFO depth, on its own
+          panDepthOfTrack[t] = e.raw[0];
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfoDepth, track, e.raw[0], 0});
+          break;
+        case 0xBE:  // Pan LFO off
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfoOff, track, 0, 0});
           break;
         // 0xDD/0xDE: a DEPTH FADE - slide the vibrato or tremolo depth to a target over `length`
         // ticks, with a raw length of 0 meaning 256, exactly like the 0xA9/0xAB fades above.
@@ -806,6 +820,20 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     case CueKind::TremoloOff:
       m.tremolo = false;
       break;
+    case CueKind::PanLfo:
+      // a is the rate, b is the SHAPE, and there is no delay - 0xBC carries two operands, which the
+      // reference confirms by reading raw_rate then type and nothing else.
+      if (cue.a > 0) m.panRateHz = static_cast<double>(cue.a);
+      if (cue.b > 0) m.panShape = cue.b;
+      m.panLfo = true;
+      m.panStartSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      break;
+    case CueKind::PanLfoDepth:
+      if (cue.a > 0) m.panDepth = static_cast<double>(cue.a);
+      break;
+    case CueKind::PanLfoOff:
+      m.panLfo = false;
+      break;
     case CueKind::PitchSlide:
       m.pitchSlide = static_cast<double>(cue.a) / 16.0;
       break;
@@ -837,7 +865,7 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
 void Player::refreshModulationArmed() noexcept {
   bool any = false;
   for (const Modulation& m : modulation_) {
-    if (m.vibrato || m.tremolo || m.pitchSlide != 0.0) {
+    if (m.vibrato || m.tremolo || m.pitchSlide != 0.0 || m.panLfo) {
       any = true;
       break;
     }
@@ -855,7 +883,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
   const double scale = static_cast<double>(modulationScale()) / 100.0;
   for (std::size_t t = 0; t < modulation_.size(); ++t) {
     const Modulation& m = modulation_[t];
-    if (!m.vibrato && !m.tremolo && m.pitchSlide == 0.0) continue;
+    if (!m.vibrato && !m.tremolo && m.pitchSlide == 0.0 && !m.panLfo) continue;
     const std::size_t voiceIndex = voiceOfTrack_[t];
     if (voiceIndex >= chip::spu::kVoiceCount) continue;
     auto& voice = chip_.voices[voiceIndex];
@@ -928,6 +956,42 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       voice.volumeRight.level = static_cast<std::int32_t>(
           std::clamp(static_cast<double>(voiceBaseRight_[t]) * keep, 0.0,
                      static_cast<double>(kVolumeUnity)));
+    }
+    if (m.panLfo && m.panDepth > 0.0) {
+      // A pan LFO is a BALANCE modulation, so it scales the two sides in OPPOSITE directions. It is
+      // applied as a ratio on the note's own per-side volumes rather than by rewriting an absolute pan,
+      // which keeps it working around whatever pan the track set.
+      //
+      // Its own rate, shape and start are used, not the vibrato's: sharing them is a pre-existing
+      // defect in this struct and a third modulator should not inherit it.
+      //
+      // The depth is used in pan units (0..127) because that is the only unit this format measures pan
+      // in. The reference calls the operand a bare "Depth" with no scale, so that mapping is an
+      // inference - and the depths that occur are 5 and 8, so it is a slight swing either way.
+      const double panSince = seconds - m.panStartSeconds;
+      if (panSince >= 0.0) {
+        double panWave = 0.0;
+        const LfoForm* panForm = lfoForm(m.panShape);
+        if (panForm != nullptr && panForm->count > 3) {
+          const double loopLength = static_cast<double>(panForm->count - 3 - panForm->loopStart);
+          if (loopLength > 0.0) {
+            const double phase = panSince * m.panRateHz * loopLength;
+            const double bounded = phase < 4.0e9 ? phase : 4.0e9;
+            panWave = static_cast<double>(panForm->value(static_cast<std::uint32_t>(bounded))) / 32768.0;
+          }
+        } else {
+          panWave = std::sin(6.283185307179586 * m.panRateHz * panSince);
+        }
+        const double swing = (m.panDepth / 127.0) * panWave * scale;
+        const double leftScale = std::clamp(1.0 - swing, 0.0, 1.0);
+        const double rightScale = std::clamp(1.0 + swing, 0.0, 1.0);
+        voice.volumeLeft.level = static_cast<std::int32_t>(
+            std::clamp(static_cast<double>(voiceBaseLeft_[t]) * leftScale, 0.0,
+                       static_cast<double>(kVolumeUnity)));
+        voice.volumeRight.level = static_cast<std::int32_t>(
+            std::clamp(static_cast<double>(voiceBaseRight_[t]) * rightScale, 0.0,
+                       static_cast<double>(kVolumeUnity)));
+      }
     }
   }
 }
@@ -1074,6 +1138,9 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::VibratoDepth:
     case CueKind::TremoloDepth:
     case CueKind::PitchSlide:
+    case CueKind::PanLfo:
+    case CueKind::PanLfoOff:
+    case CueKind::PanLfoDepth:
     case CueKind::Reverb:
       applyModulationCue(cue);
       break;
@@ -1176,6 +1243,9 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::VibratoDepth:
       case CueKind::TremoloDepth:
       case CueKind::PitchSlide:
+      case CueKind::PanLfo:
+      case CueKind::PanLfoOff:
+      case CueKind::PanLfoDepth:
       case CueKind::Reverb:
         applyModulationCue(cue);
         break;
