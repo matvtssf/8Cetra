@@ -698,3 +698,27 @@ The fix was not more guesses but **arithmetic from the source**: `paneRects` giv
 `notation.top = split + kDividerHeight` with `split = top + (bottom - top) * dividerPercent / 100`,
 which with a 1424x861 client, `dividerPercent` 41, `kHeaderHeight` 60 and `kTransportHeight` 34 puts
 the seek ruler at **client y 380..396**. One computed click, and it worked first time.
+
+### 11.10.2 The drag path, exercised
+
+`playheadDragIsNotation` was written to stop a drag along the arrangement ruler being translated by the
+notation arithmetic. It was **coded and then left untested**, which is the one thing that field exists
+to prevent — so the drag was run.
+
+**Press on the arrangement ruler and drag along it:**
+
+| x | tick |
+|---|---|
+| 500 (press) | 3232 |
+| 1200 (drag) | **7994** |
+
+**7994 is exactly right**: the two clicks above give 900 -> 5118 and 1200 -> 7994, a slope of **9.59
+ticks per pixel**, and 5118 + 300 x 9.59 = 7995. A mapping using the notation inverse would land
+somewhere else entirely, because the notation pane scales by its own `rollWidth`.
+
+**And the release releases**: after `WM_LBUTTONUP`, moving the pointer to x=300 produced a
+**byte-identical** capture — the same screenshot, so no seek happened. The identical hash is the
+evidence; "it looked unchanged" would not have been.
+
+That closes the ruler work: both rulers seek, each by its own mapping, the drag follows the ruler it
+started on, the zoom buttons on the same strip still zoom, and the help says "either ruler".
