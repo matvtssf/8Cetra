@@ -1588,3 +1588,62 @@ A forty-fold swing in the 25 Hz bin. That is a measurement.
 what caught that — the smoke test's unread listbox selection (§11.13.1), the `0xDD` check that needed
 the case absent, and now two versions of this one. The habit of disabling the thing and expecting
 failure is the single most productive thing in this document.
+
+## 11.23 `0xD8` Tuning implemented — and §11.18.3 was wrong about it by a factor of sixty
+
+§11.18.3 dismissed Tuning as inaudible:
+
+> even the largest value, 60, is 60 parts in 65536 if it is a fraction of the SPU's 16.16 pitch
+> register — **0.09 cents.** The whole opcode is a sub-cent detune.
+
+**That is wrong, and it was wrong in the unit rather than the arithmetic.** The reference records the
+range directly:
+
+```cpp
+case EVENT_TUNING_ABS:
+  // signed data byte.  range of 1 octave (0x7F = +1 octave, 0x80 = -1 octave)
+```
+
+**128 units to an octave**, so `60` is +0.47 octave — **about +5.6 semitones**, not 0.09 cents. The
+figure was off by a factor of sixty, and it was produced by assuming the byte fed the pitch register
+without checking what the driver does with it.
+
+**It is now implemented**, as a separate `tuning` field rather than folded into `pitchSlide`: transpose
+and tuning are independent registers in the driver, so a `0xC0` transpose reset must not wipe out a
+detune. 59 events across 19 of the 90 songs.
+
+### 11.23.1 A check that verifies the UNIT, not just that something moved
+
+"Did the audio change" would have passed for the right unit, the wrong unit, and the old sub-cent
+assumption alike. So the check measures the **pitch**:
+
+| build | zero crossings | pitch ratio |
+|---|---|---|
+| implemented, divide by 128 | 1569 → 2159 | **1.376** (predicted 1.384) |
+| the §11.18.3 assumption, divide by 65536 | 1569 → **1569** | **1.000** |
+
+**The falsification reproduces the old claim exactly**: "effectively none" is literally a ratio of
+1.000. A dismissal and a working implementation are now distinguishable by a number.
+
+### 11.23.2 The reference disagrees with itself on the negative half
+
+Its comment says `0x80` is −1 octave; its code divides negatives by 256, which would make it −0.5. The
+magnitudes that occur in the FF7 set cannot separate the two, so the **documented** range is used —
+symmetric, divide by 128 — and the discrepancy is recorded rather than silently picked.
+
+### 11.23.3 What reading the reference has now done, in four rounds
+
+| round | what the reference did |
+|---|---|
+| 122 | **corrected** `0xF8`'s operand (a release rate, not a program) |
+| 122 | **dissolved** the overlay family (a no-op) |
+| 123 | **confirmed** the vibrato depth rule, `0xC0`'s signedness, `0xBC`'s arity |
+| 124 | — (found a larger bug than the note recorded) |
+| **125** | **reversed a dismissal** — Tuning is audible, not sub-cent |
+
+**Five times, and one of them was a conclusion this document had already written down and believed.**
+The download is one command. The wrong conclusion survived several rounds of measurement because
+measuring cannot correct a wrong *unit* — only reading can.
+
+**`0xC6`/`0xC7` are "FM (Pitch LFO) On/Off"**, and the reference logs them without implementing them,
+so they remain beyond it along with `0xF8`.

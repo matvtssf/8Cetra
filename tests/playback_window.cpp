@@ -987,6 +987,63 @@ int main() {
             "the tremolo modulates the volume at ITS OWN rate, not the vibrato's");
     }
 
+    // 0xD8 TUNING: a signed byte spanning ONE OCTAVE, so `60` is +5.6 semitones - NOT the "0.09 cents"
+    // that docs/11 11.18.3 claimed while assuming it fed the SPU's 16.16 pitch register.
+    //
+    // The check measures the PITCH rather than merely that the audio changed. Zero crossings should
+    // rise by 2^(5.625/12) = 1.38; the old sub-cent reading would leave them at 1.00, and a wrong
+    // divisor would put them somewhere else again. "Did it change" would pass for all three.
+    {
+      Sequence detuned = sustainedSequence(0);
+      {
+        Event t;
+        t.offset = 0x22;
+        t.opcode = 0xD8;
+        t.operandBytes = 1;
+        t.category = Category::Control;
+        t.mnemonic = "Tuning";
+        t.tick = 6;
+        t.raw[0] = 60;  // +60 of 128 units = +0.47 octave = +5.625 semitones
+        detuned.tracks[0].events.push_back(t);
+      }
+      std::vector<std::int16_t> plain(total * 2, 0);
+      std::vector<std::int16_t> sharp(total * 2, 0);
+      {
+        akseq::play::Player player(sustainedSequence(0), options);
+        player.render(plain.data(), total);
+      }
+      {
+        akseq::play::Player player(detuned, options);
+        player.render(sharp.data(), total);
+      }
+      const auto crossings = [](const std::vector<std::int16_t>& pcm) {
+        std::size_t count = 0;
+        bool positive = false;
+        bool started = false;
+        for (std::size_t i = 0; i + 1 < pcm.size(); i += 2) {
+          const double value = 0.5 * (static_cast<double>(pcm[i]) + static_cast<double>(pcm[i + 1]));
+          if (value > 0.0) {
+            if (started && !positive) ++count;
+            positive = true;
+            started = true;
+          } else if (value < 0.0) {
+            if (started && positive) ++count;
+            positive = false;
+            started = true;
+          }
+        }
+        return count;
+      };
+      const std::size_t baseCrossings = crossings(plain);
+      const std::size_t sharpCrossings = crossings(sharp);
+      const double ratio = static_cast<double>(sharpCrossings) /
+                           static_cast<double>(baseCrossings ? baseCrossings : 1);
+      std::printf("      zero crossings %zu -> %zu, pitch ratio %.3f (expect 1.38)\n", baseCrossings,
+                  sharpCrossings, ratio);
+      check(ratio > 1.25 && ratio < 1.50,
+            "0xD8 of 60 raises the pitch by about 5.6 semitones, so the unit is 128 per octave");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.

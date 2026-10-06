@@ -303,7 +303,11 @@ class Player {
     PitchSlide,
     // 0xBC PanLfo (rate, shape), 0xBD PanLfoDepth (depth) and 0xBE PanLfoOff. Appended for the same
     // reason as the rest: the enum order is the within-frame application order.
-    PanLfo, PanLfoOff, PanLfoDepth
+    PanLfo, PanLfoOff, PanLfoDepth,
+    // 0xD8 Tuning: `a` is the offset in sixteenths of a semitone. Kept SEPARATE from PitchSlide, which
+    // 0xC0 Transpose also drives: transpose and tuning are independent registers in the driver, and
+    // folding them together would let a transpose reset wipe out a detune.
+    Tuning
   };
 
   struct Cue {
@@ -434,6 +438,14 @@ class Player {
     double panDepth = 0.0;
     int panShape = 1;  // the shape 0xBC names in the FF7 set, against the vibrato's usual 6
     double panStartSeconds = 0.0;
+    // 0xD8 Tuning, in SEMITONES, signed and absolute. 59 events across 19 of the 90 songs.
+    //
+    // docs/11 11.18.3 dismissed this as "60 parts in 65536, about 0.09 cents" and therefore inaudible.
+    // That assumed the byte fed the SPU's 16.16 pitch register. It does not: the reference records the
+    // range as ONE OCTAVE, so the byte is divided by 128, and the 60 that occurs in 309 Wutai is about
+    // FIVE AND A HALF SEMITONES. The earlier note was wrong by a factor of sixty, and wrong about the
+    // unit rather than the arithmetic.
+    double tuning = 0.0;
   };
   // The SPU reverb. Configured from the sequence header's reverb type whenever the player is built:
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the

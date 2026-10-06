@@ -553,6 +553,28 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         case 0xBE:  // Pan LFO off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PanLfoOff, track, 0, 0});
           break;
+        // 0xD8 TUNING (absolute): a signed byte spanning ONE OCTAVE, so it is divided by 128 rather
+        // than scaled against the SPU's pitch register. 59 events across 19 songs, and the values that
+        // occur - 60 and 196 in 309 Wutai - are about +5.6 and -5.6 semitones.
+        //
+        // docs/11 11.18.3 dismissed this as inaudible at "0.09 cents", which assumed the byte fed the
+        // 16.16 pitch register. Wrong unit, and wrong by a factor of sixty.
+        //
+        // Carried in sixteenths of a semitone, like every other pitch offset here, so the sub-semitone
+        // values the set actually uses (255, 254, 253 ... = -1, -2, -3 units) survive the conversion.
+        //
+        // The reference's comment says 0x80 is -1 octave but its arithmetic divides negatives by 256,
+        // which would make it -0.5. The two disagree and these magnitudes cannot separate them, so the
+        // DOCUMENTED range is used - symmetric, divide by 128 - and the discrepancy is recorded rather
+        // than silently picked.
+        case 0xD8:
+        {
+          const int raw = static_cast<int>(static_cast<std::int8_t>(e.raw[0]));
+          const long rounded = std::lround(static_cast<double>(raw) / 128.0 * 12.0 * 16.0);
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Tuning, track,
+                              static_cast<std::int32_t>(rounded), 0});
+          break;
+        }
         // 0xDD/0xDE: a DEPTH FADE - slide the vibrato or tremolo depth to a target over `length`
         // ticks, with a raw length of 0 meaning 256, exactly like the 0xA9/0xAB fades above.
         //
@@ -834,6 +856,11 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     case CueKind::PanLfoOff:
       m.panLfo = false;
       break;
+    case CueKind::Tuning:
+      // Absolute, so it replaces rather than accumulates. Kept apart from pitchSlide so a 0xC0
+      // transpose reset cannot wipe out a detune.
+      m.tuning = static_cast<double>(cue.a) / 16.0;
+      break;
     case CueKind::PitchSlide:
       m.pitchSlide = static_cast<double>(cue.a) / 16.0;
       break;
@@ -865,7 +892,7 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
 void Player::refreshModulationArmed() noexcept {
   bool any = false;
   for (const Modulation& m : modulation_) {
-    if (m.vibrato || m.tremolo || m.pitchSlide != 0.0 || m.panLfo) {
+    if (m.vibrato || m.tremolo || m.pitchSlide != 0.0 || m.panLfo || m.tuning != 0.0) {
       any = true;
       break;
     }
@@ -883,7 +910,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
   const double scale = static_cast<double>(modulationScale()) / 100.0;
   for (std::size_t t = 0; t < modulation_.size(); ++t) {
     const Modulation& m = modulation_[t];
-    if (!m.vibrato && !m.tremolo && m.pitchSlide == 0.0 && !m.panLfo) continue;
+    if (!m.vibrato && !m.tremolo && m.pitchSlide == 0.0 && !m.panLfo && m.tuning == 0.0) continue;
     const std::size_t voiceIndex = voiceOfTrack_[t];
     if (voiceIndex >= chip::spu::kVoiceCount) continue;
     auto& voice = chip_.voices[voiceIndex];
@@ -924,7 +951,10 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     // vibrato is armed - which is why this branch no longer tests `m.vibrato` alone. Combined into one
     // ratio so the two compose instead of one overwriting the other.
     const double slideRatio = m.pitchSlide != 0.0 ? std::pow(2.0, m.pitchSlide / 12.0) : 1.0;
-    if (voiceBasePitch_[t] > 0 && ((m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0)) {
+    // 0xD8 tuning composes with the transpose: they are separate registers in the driver, so a track
+    // with both gets both.
+    const double tuningRatio = m.tuning != 0.0 ? std::pow(2.0, m.tuning / 12.0) : 1.0;
+    if (voiceBasePitch_[t] > 0 && ((m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0 || tuningRatio != 1.0)) {
       // DEPTH, from the driver's own documentation rather than from a guess. The most significant bit
       // of the depth byte selects the RANGE and the low seven bits scale within it:
       //
@@ -942,7 +972,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
         const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
         semitones = (centsRange / 100.0) * fraction * scale * wave;
       }
-      const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio;
+      const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
       const double pitched =
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
       voice.pitch = static_cast<std::uint16_t>(pitched);
@@ -1149,6 +1179,7 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::PanLfo:
     case CueKind::PanLfoOff:
     case CueKind::PanLfoDepth:
+    case CueKind::Tuning:
     case CueKind::Reverb:
       applyModulationCue(cue);
       break;
@@ -1254,6 +1285,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::PanLfo:
       case CueKind::PanLfoOff:
       case CueKind::PanLfoDepth:
+      case CueKind::Tuning:
       case CueKind::Reverb:
         applyModulationCue(cue);
         break;
