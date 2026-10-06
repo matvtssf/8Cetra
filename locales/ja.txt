@@ -147,3 +147,5 @@ instrument.hint = 名前をクリックすると入力、由来をクリック�
 # --- status lines added with the Songs tab (docs/09) ---------------------------------------
 status.clean = 変更なし
 status.nothing.loaded = 曲が読み込まれていません
+app.tab.mml = MML
+mml.placeholder = MML 出力は未実装です。AKAO はバイナリ形式のため MML は生成する必要があり、方言は検討中です。

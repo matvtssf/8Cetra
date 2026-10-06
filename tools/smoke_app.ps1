@@ -230,6 +230,24 @@ function TransportHash([IntPtr]$win) {
 # rectangle reports "STOP DID NOT STOP" about a stop that worked - which is exactly what the first version
 # of this check did. A check that cannot tell "the crop is unstable" from "the feature is broken" is worse
 # than no check at all.
+# THE WINDOW MUST BE LAID OUT FIRST. This check sits ABOVE the steps, so it runs soon after the process
+# starts - and GetClientRect answers 0x0 until the window has been sized, which makes the crop throw
+# "Parameter is not valid" rather than failing a check. Moving the check earlier for a different reason
+# introduced this race; waiting for a real client rect removes it.
+for ($w = 0; $w -lt 60; ++$w) {
+  $ready = New-Object Smoke+R
+  [void][Smoke]::GetClientRect($h, [ref]$ready)
+  if ($ready.Rt -gt 0 -and $ready.B -gt 0) { break }
+  Start-Sleep -Milliseconds 250
+}
+$ready = New-Object Smoke+R
+[void][Smoke]::GetClientRect($h, [ref]$ready)
+if ($ready.Rt -le 0 -or $ready.B -le 0) {
+  Write-Output "smoke: FAIL -- the window never laid out, so its transport cannot be read"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+
 $idleA = TransportHash $h
 Start-Sleep -Milliseconds 800
 $idleHash = TransportHash $h
@@ -359,11 +377,21 @@ $steps = @(
 )
 
 $died = $null
-foreach ($step in $steps) {
-  & $step.f
-  Start-Sleep -Milliseconds 450
-  $proc.Refresh()
-  if ($proc.HasExited) { $died = $step.n; break }
+# A THROWN STEP MUST NOT LEAVE THE APPLICATION RUNNING. The user asked for this directly: a harness that
+# exits on a failure and leaves a window sitting on their desktop is a harness they have to clean up
+# after. The catch kills it and re-reports, so the step's own message is not lost.
+try {
+  foreach ($step in $steps) {
+    & $step.f
+    Start-Sleep -Milliseconds 450
+    $proc.Refresh()
+    if ($proc.HasExited) { $died = $step.n; break }
+  }
+} catch {
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Write-Output "smoke: FAIL -- $($_.Exception.Message)"
+  Write-Output "smoke: application closed"
+  exit 1
 }
 
 if ($died) {

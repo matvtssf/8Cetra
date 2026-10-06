@@ -186,3 +186,5 @@ status.clean = clean
 #. Shown in the Songs tab when the loaded song has no unsaved edits. status.edited already exists.
 status.nothing.loaded = no song loaded
 #. The Songs tab's detail panel when nothing is open.
+app.tab.mml = MML
+mml.placeholder = MML export is not implemented yet - AKAO is a binary format, so MML has to be generated, and the dialect is still being decided.

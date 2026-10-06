@@ -29,6 +29,7 @@
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/slur_spans.h"
+#include "akseq/edit/volume_lane.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
@@ -159,7 +160,12 @@ struct AppState {
   // drawing and the click handling cannot disagree about where a click lands - the same discipline the
   // note helpers follow, for the same reason.
   int sidebarTab = 0;  // 0 songs, 1 instruments, 2 sequencer
-  RECT tabRect[3]{};
+  // FOUR, not three. The MML tab made this a four-tab strip and the array was left at three, so the paint
+  // wrote `tabRect[3]` PAST THE END of it - sixteen bytes of stack corruption, which is why the smoke test
+  // began dying on a DIFFERENT STEP each run: 'transpose [ no note', then 'mute M', and it would have been
+  // something else next. A fixed-size array indexed by a loop is not checked by the compiler, and a
+  // corrupt stack does not fail where it is written.
+  RECT tabRect[4]{};
   // Tab 2: which articulation is being inspected. The origin notes are a SECOND flat string map beside
   // names.json - the same shape, one string per articulation, read by the same tolerant reader - so an
   // origin is stored in a format that already exists and is already tested, rather than in a richer one
@@ -176,6 +182,10 @@ struct AppState {
   // Slur spans, drawn as a curve between the two notes a 0xCC connects. The model is shared with the
   // Player's rule through tests rather than through code - see slur_spans.h for why that is deliberate.
   std::vector<akseq::edit::SlurSpan> slurSpans;
+  // The selected track's volume/expression breakpoints, for the effect lane in the piano roll. The
+  // breakpoints are what the AUDIO uses - which they only became once the Volume cue was made to update
+  // the sounding voice (docs/12 12.4). A lane drawn from a value the player ignores would be decoration.
+  std::vector<akseq::edit::VolumePoint> volumePoints;
   // Stop and pause release the voices and let the reverb ring out, then finish. Stopping the device at
   // once truncated the tail, which is what made stop sound like a switch.
   bool ringingOut = false;
@@ -1119,6 +1129,7 @@ void rebuildArrangement(const std::string& title) {
   // moves its block, and neither can go stale against the other.
   g_app.loopRegions = akseq::edit::loopRegions(g_app.seq);
   g_app.slurSpans = akseq::edit::slurSpans(g_app.seq);
+  g_app.volumePoints = akseq::edit::volumeLane(g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)));
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -2151,8 +2162,9 @@ void drawApp(HWND hwnd, HDC target) {
   // column; stacked, every label has the full width. The strip IS the heading - a separate title above
   // it would take a row to say what the selected tab already says.
   {
-    static const char* const kTabKeys[3] = {"app.songs", "app.tab.instruments", "app.tab.sequencer"};
-    for (int i = 0; i < 3; ++i) {
+    static const char* const kTabKeys[4] = {"app.songs", "app.tab.instruments", "app.tab.sequencer",
+                                          "app.tab.mml"};
+    for (int i = 0; i < 4; ++i) {
       RECT r{6, 8 + i * kSidebarTabHeight, kSidebarWidth - 6,
              8 + i * kSidebarTabHeight + kSidebarTabHeight - 2};
       g_app.tabRect[i] = r;
@@ -2210,6 +2222,20 @@ void drawApp(HWND hwnd, HDC target) {
   }
 
   // --- two-pane arrangement view (docs/09) ----------------------------------
+  if (g_app.sidebarTab == 3) {
+    // THE MML TAB, DELIBERATELY EMPTY.
+    //
+    // AKAO VERSION_1_0 is a BINARY format and contains no MML text, so this cannot be a view of stored
+    // MML - it would mean GENERATING it from the model. The dialect is still an open question, so the
+    // tab exists and says where it is going rather than looking broken.
+    RECT mmlBounds{};
+    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &mmlBounds);
+    RECT msg{kSidebarWidth + 24, kHeaderHeight + 24, mmlBounds.right - 24, kHeaderHeight + 54};
+    SetTextColor(target, RGB(150, 158, 176));
+    DrawTextW(target, toWide(akseq::loc::tr("mml.placeholder")).c_str(), -1, &msg,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  }
+
   if (g_app.sidebarTab == 2) {
   const Panes panes = paneRects(hwnd);
   const RECT arr = panes.arrangement;
@@ -3399,7 +3425,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const auto inside = [&](const RECT& r) {
           return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
         };
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
           if (!inside(g_app.tabRect[i])) continue;
           if (g_app.sidebarTab != i) {
             // Commit rather than discard: switching tabs with text in the origin field must not throw
@@ -4159,11 +4185,20 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           return 0;
         case VK_F1:  // the help overlay; F1 or Escape closes it
           g_app.showHelp = !g_app.showHelp;
+          // THE LIST IS A CHILD WINDOW AND PAINTS OVER THE OVERLAY. Drawing the help on the parent
+          // cannot win against a child control, so the list steps aside while it is up - the same
+          // mechanism the SEQUENCER tab uses, and the only fix that does not need a second window.
+          if (g_app.showHelp) {
+            ShowWindow(g_app.list, SW_HIDE);
+          } else {
+            layoutSidebar(hwnd);
+          }
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         case VK_ESCAPE:
           if (g_app.showHelp) {
             g_app.showHelp = false;
+            layoutSidebar(hwnd);  // and the list comes back for whichever tab is showing
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
           }

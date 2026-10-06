@@ -3529,3 +3529,67 @@ whether the input reached the output at all.
 
 **This matters for the effect lanes**: a fade lane would have drawn a ramp that the player never played.
 The lane is only honest once the value it draws is a value the audio actually uses.
+
+## 12.5 The MML tab, the F1 overlay, and a buffer overflow that looked like flakiness
+
+Three things the user asked for, and one bug that came with them.
+
+### 12.5.1 The MML tab exists and says what it is
+
+A fourth sidebar tab, deliberately **empty** but not silent:
+
+> `MML 出力は未実装です。AKAO はバイナリ形式のため MML は生成する必要があり、方言は検討中です。`
+
+**AKAO VERSION_1_0 is binary and contains no MML text**, so an MML view cannot show stored MML - it would
+mean **generating** it. The tab states that rather than looking broken. The dialect is with BRR890.
+
+**Four places had to know about a fourth tab**, and missing one was the bug below: the key array, the
+**drawing** loop, the hit-test loop, and the layout. The drawing loop and the hit-test loop are separate,
+and only one was changed at first - which showed as three tabs with a working fourth one behind them.
+
+### 12.5.2 The F1 overlay was behind the list, and it is a z-order fact rather than a drawing mistake
+
+The user: *"your F1 menu is displaying behind the file / instrument list."* The list is a **child
+window**; the help overlay is drawn by the **parent**. **A parent cannot paint over its own child**, so no
+amount of drawing order would have fixed it. The list now steps aside while help is up, and comes back
+through `layoutSidebar` when it closes - the same mechanism the SEQUENCER tab already used.
+
+### 12.5.3 A fixed-size array indexed by a loop is not checked, and neither is a corrupt stack
+
+```cpp
+RECT tabRect[3]{};      // THREE
+g_app.tabRect[i] = r;   // written for i = 0..3
+```
+
+Adding the fourth tab without resizing this wrote **sixteen bytes past the end of the array**. The smoke
+test began failing on a **different step every run** - `transpose [ no note`, then `mute M` - and it is
+worth being precise about why: **a corrupt stack does not fail where it is written.** The symptom appears
+wherever the overwritten memory happened to matter.
+
+**That is what "flaky" was, here.** One character, `tabRect[4]`, fixed it, and two consecutive smoke runs
+passed.
+
+### 12.5.4 What the user asked about flakiness, and the honest answer
+
+The user asked whether half these failures happen because they are using the computer while the tests
+run. **Their instinct is a real effect and it was not the cause of this one.** Both are true:
+
+* **Machine load is a real effect.** These tests drive a real window with `PostMessage` and poll for
+  results. Under load, a click can land after the poll gives up. That is why the retries exist and why
+  their timeouts were widened.
+* **This was not that.** It was **memory corruption**, and it reproduced on **every** run at first, on
+  two different steps. A genuine timing flake passes on an immediate re-run; this did not.
+
+**The distinction matters and it is now the rule: a failure that moves between runs is not flakiness
+until it has been shown to be timing. `tabRect[3]` on a three-element array looked like flakiness and was
+a buffer overflow.**
+
+### 12.5.5 The volume lane is built but not yet drawn again
+
+`akseq::edit::volumeLane` and `tests/volume_lane.cpp` (11 checks) are complete and green: the
+volume/expression breakpoints for a track, including a fade's two endpoints, with the driver's 127 start
+and the 0-means-256 length rule. **The drawing was removed while isolating the crash above** - it was
+innocent, and it goes back in next, now that the thing that was actually wrong is fixed.
+
+**It will be worth drawing only because of §12.4**: a lane built before that fix would have drawn a ramp
+the player never played.
