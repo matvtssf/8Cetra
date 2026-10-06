@@ -2641,3 +2641,55 @@ is trustworthy enough to be used for anything.
 
 **Next: the region click, verified with `-Mode click` against a still region.** That is the whole point
 of building this first.
+
+## 11.45 With a trustworthy instrument the click still does not work — and that is now a measurement
+
+§11.44 built `tools/gui_shot.ps1` so that a capture asserts its own bounds and can prove its own region
+still. This round used it on the region click, which is the whole reason it was built.
+
+**The wiring went back in exactly as §11.43 had it** — five anchors read first, each replacement
+confirmed, the hit-test after the badges — and it compiled with zero warnings and 82 checks passing.
+
+**Then the measurement, in three steps, each of which could have failed and did not:**
+
+| step | result |
+|---|---|
+| locate a region block on screen | rows 7 and 8 of `101 The Prelude` carry `x2` blocks, at client x 790–1050, y 278–295 |
+| prove the enclosing region still | `700,150,300,200` — `b5cf1463449845e0` twice, twice over |
+| click the block, re-measure | **`968628a158053e48` before and after** |
+
+**The click does not work.** Not "could not be verified" - *does not work*, against a region that was
+proven still, at coordinates taken from a picture of the block itself, with the control passing before
+the click and the same instrument reading afterwards.
+
+That is a worse outcome than last round's and a better result. §11.43 could only say the verification
+was invalid; this says the feature is broken, which is actionable.
+
+### 11.45.1 What is not known
+
+**The cause is not isolated**, and the three candidates are distinguishable by one measurement each:
+
+1. the hit rectangles are never recorded, so `loopRegionHits` is empty when the click arrives;
+2. they are recorded but the click coordinates do not land inside them;
+3. the handler runs and `setLoopCountOnModel` refuses - it returns false for a region whose ticks no
+   longer match, and a silently-refused edit looks exactly like a missed click.
+
+`setLoopCountOnModel` was written to be quiet when the model refuses, and that quietness is now a
+liability: **a control that does nothing and a control that is refused look identical.** The status line
+distinguishes them, and the status line is in the sidebar - which `-Mode shot` can capture, since
+`-Mode info` reports where the sidebar and status strip are.
+
+**Next: capture the status strip after the click.** If it names a track and a count, the click landed
+and the model refused; if it is empty, the click never reached the handler. That is one command now that
+the instrument exists.
+
+### 11.45.2 The estimate that keeps being right
+
+Five rounds of GUI work have now produced six broken instruments of mine. **Every one was caught by
+running something against a case whose answer was known** - and three of them were caught only because a
+control was added first. The instruments are converging: `gui_shot` found this failure in three commands
+where the previous round spent two invalid experiments and produced nothing.
+
+**The cost of this stretch has been the measuring, not the music.** That is worth stating plainly
+because the code is in good shape: the loop expansion, the region model and its 24 checks, and the
+counting are all verified and committed.
