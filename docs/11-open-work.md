@@ -4858,3 +4858,43 @@ SECOND articulation collection at 0x158000/0x196000 for art ids 53..127; (5) and
 override, which carries the reference's own "TODO ... simply a guess".
 
 Steps 1-4 need no guesswork.
+
+### 16.5 A QUALIFICATION OF 16.4, BEFORE IT HARDENS
+
+16.4 called `0xF8` "the unified cause". The operand values do not support the mechanism I assumed, and this
+is recorded rather than left to look settled.
+
+**MEASURED - what `0xF8` actually carries:**
+
+```
+112 Flowers Blooming in the Church:
+  +0x03F  op F8 AlternateVoiceOn  value 12   tick 0
+  +0x187  op F8 AlternateVoiceOn  value 12   tick 0
+  +0x2D2  op F8 AlternateVoiceOn  value 14   tick 0
+  ... six more, all value 14, ALL AT TICK 0
+102a:
+  +0x163C op F8 AlternateVoiceOn  value 12   tick 0
+  +0x16AE op F9 AlternateVoiceOff            tick 5952
+```
+
+**VALUES 12 AND 14, EVERY ONE AT TICK 0.** That reads as a VOICE NUMBER, not an instrument address - and
+the reference's own sub-event map carries `EVENT_USE_RESERVED_VOICES` / `EVENT_USE_NO_RESERVED_VOICES`,
+which is voice-allocation vocabulary, not sample-set vocabulary.
+
+**SO WHAT IS ESTABLISHED AND WHAT IS NOT:**
+
+* **ESTABLISHED, by grep rather than inference: the opcodes are decoded and dropped.** `AlternateVoiceOn`,
+  `AlternateVoiceOff`, `OverlayVoiceOn`, `OverlayVoiceOff` are named in the opcode table and referenced
+  NOWHERE in `player.cpp`. That is a fact about our engine.
+* **NOT ESTABLISHED: that implementing them selects an alternate instrument set, and therefore that this is
+  the cause of the choir and the wrong samples.** The operand shape argues against it.
+
+**WHAT WOULD SETTLE IT:** `AkaoTrack::readEvent`'s `EVENT_ALTERNATE_VOICE_ON` handler in `AkaoSeq.cpp`.
+That file is 59,659 bytes and the fetch truncated at 50,000 characters, so the handler is past what was
+retrieved. **Read that handler before implementing anything against this opcode** - and if it is voice
+allocation, then the alternate instrument set is reached some OTHER way and 16.3's conclusion needs
+revisiting too.
+
+**THE GENERAL POINT, which is the reason this section exists:** 16.4 was a story that fitted all three
+symptoms neatly, and neat fits are exactly what this project has been burned by. The census is evidence;
+the explanation I hung on it is not, and the two are now recorded separately.
