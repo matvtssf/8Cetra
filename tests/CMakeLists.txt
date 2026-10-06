@@ -53,6 +53,13 @@ if(NOT AKSEQ_NO_CHIP)
   add_test(NAME playback_window COMMAND playback_window)
 endif()
 
+# The SPU reverb preset table: the driver's own values, and the unit arithmetic. Fixture-free.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(spu_reverb spu_reverb.cpp)
+  target_link_libraries(spu_reverb PRIVATE akseq_core)
+  target_compile_options(spu_reverb PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME spu_reverb COMMAND spu_reverb)
+endif()
 foreach(tgt psf_robustness unit_checks akao_encode edit_undo song_layout loc_catalog encoding settings)
   if(MSVC)
     target_compile_options(${tgt} PRIVATE /W4 /permissive-)

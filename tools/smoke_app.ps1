@@ -33,6 +33,9 @@ $fixturePath = Join-Path $root $Fixtures
 if (-not (Test-Path $exePath)) { Write-Output "smoke: no such executable: $exePath"; exit 1 }
 if (-not (Test-Path $fixturePath)) { Write-Output "smoke: no fixtures at $fixturePath"; exit 1 }
 
+# Recorded before anything runs, and compared at the end. See the note there.
+$fixtureBefore = @(Get-ChildItem $fixturePath -File | Select-Object -ExpandProperty Name | Sort-Object)
+
 # A fresh settings file, so the application starts on a known song rather than whatever the last run
 # left behind. Without this the note-click coordinates below mean different things on every run.
 Remove-Item (Join-Path $env:APPDATA "AkaoSequencer\settings.txt") -Force -ErrorAction SilentlyContinue
@@ -330,6 +333,22 @@ if ($noise) {
   $noise | Select-Object -First 20
   exit 1
 }
+
+# --- and the user's own fixtures must be EXACTLY as they were ---------------------------------------
+#
+# This script runs against a copy, but the application writes an export beside its SOURCE, and its
+# source comes from a saved setting if no folder was given. A run that pointed it at the real fixtures
+# left a 101 The Prelude_edited.minipsf among them, which broke the golden-digest gate - correctly, but
+# a day later and for a reason that looked nothing like the cause. Comparing the directory before and
+# after turns that into an immediate, obvious failure.
+$after = @(Get-ChildItem $fixturePath -File | Select-Object -ExpandProperty Name | Sort-Object)
+$diff = Compare-Object $fixtureBefore $after
+if ($diff) {
+  Write-Output "smoke: FAIL -- the run changed the REAL fixtures, which it must never do"
+  $diff | ForEach-Object { Write-Output ("  {0} {1}" -f $_.SideIndicator, $_.InputObject) }
+  exit 1
+}
+Write-Output "smoke: the real fixtures are unchanged ($($after.Count) files)"
 
 Write-Output "smoke: PASS -- survived all $($steps.Count) steps with a clean stderr"
 exit 0
