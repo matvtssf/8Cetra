@@ -1348,3 +1348,69 @@ which is the check that the per-song scan is not inventing or losing events — 
 defect. Here, a *measured* one is ranked by event count when the question a listener asks is "how much
 of the music would change". Those are different numbers, and only the second one decides what to do
 next.
+
+## 11.19 A third method for "unhandled", and the third one to over-count
+
+§11.16 listed the unhandled opcodes by counting how many times each was mentioned in `core/` — an
+opcode mentioned exactly once is a table entry with no consumer. That missed things, so this round did
+it the other way: **every control opcode whose census count is non-zero, checked for a `case 0xNN:`
+anywhere in `core/src`.**
+
+**15 opcodes have no `case` at all, carrying 765 events between them** — a far more complete
+enumeration than before. And it over-counts in exactly the same way:
+
+| opcode | name | events | why it is not a gap |
+|---|---|---|---|
+| `0xA0` | END | 154 | the end-of-track marker; the decoder stops on it |
+| `0xFD` | TIME_SIGNATURE | 193 | consumed — the app's meter reads it |
+| `0xFE` | MEASURE | 150 | a bar marker, consumed structurally |
+
+So **three attempts, three over-counts**, each by a different route: "the Player has no case" counted
+the decoder's work as missing; "mentioned once" counted a mention in a comment as consumption; "no
+`case` anywhere" counts structural markers as unhandled. The only sound test is tracing each opcode to
+whatever consumes it, and none of these three is that test.
+
+**What the method DID find is worth having.** Two opcodes the earlier lists missed entirely:
+
+| opcode | name | events | songs |
+|---|---|---|---|
+| **`0xF8`** | **AlternateVoiceOn** | **48** | **18** |
+| **`0xC0`** | **TransposeAbs** | **5** | 1 (`103 Mako Reactor`) |
+
+`0xF8` is the larger oversight: **48 events across 18 of the 90 songs**, more than `0xF6` (23), `0xBC`
+(20) and `0xBD` (15), which the previous list *did* carry. It belongs to the same voice-layering family
+as the overlay voice, and it is now the biggest single item on the honest list.
+
+### 11.19.1 `0xC0` transpose implemented, and it was missing entirely
+
+The Player applied **no transpose at all**. `103 Mako Reactor` uses it five times as a reset:
+
+```
++0xA21  op C0  Transpose   tick 768  value 0      <- loop start
++0xA23  op C8  LoopStart   tick 768
++0xA24  op 2C  Note        key 16
++0xA25  op C9  LoopUntil   tick 960
++0xA29  op C0  Transpose   tick 960  value 255    <- -1, after the loop
+```
+
+**Signed semitones** — `255` is `-1` read as a signed byte — which is the same quantity `0xA4` glides
+towards, so it shares that state and that cue rather than duplicating them. Implemented as eight lines
+in the cue builder and nothing else, because the three switches that dispatch `PitchSlide` were already
+carrying it.
+
+**Verified, and the test proved itself first**: with the case missing the check reported **0 of 264600
+samples changed** and failed; with it, **162620 changed** and 73 checks pass.
+
+### 11.19.2 What the reference implementation confirms
+
+VGMTrans' `AkaoSeq::LoadEventMap` settles several things this project had inferred:
+
+- `0xFD`/`0xFE` are `TIME_SIGNATURE`/`MEASURE`, and `0xA0` is `END` — matching this decoder.
+- `0xF4`–`0xF9` are the voice-layering family: `OVERLAY_VOICE_ON/OFF`, `OVERLAY_VOLUME_BALANCE(+_FADE)`,
+  `ALTERNATE_VOICE_ON/OFF`.
+- `0xD8`/`0xD9` are `TUNING_ABS`/`TUNING_REL` — **absolute**, which is what the sub-cent argument in
+  §11.18.3 assumed.
+- `0xDF` is `PAN_LFO_FADE`, and the census shows it never occurs.
+- **The whole overlay family is `VERSION_1_0` only.** For `VERSION_1_1` and later those opcodes are
+  `UNIMPLEMENTED`. FF7 is `VERSION_1_0`, which is why they appear here at all — and it means they
+  cannot be validated against any later game.

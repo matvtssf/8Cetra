@@ -585,6 +585,20 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           pitchSlideOfTrack[t] = target;
           break;
         }
+        // 0xC0 TRANSPOSE (absolute): a signed semitone offset applied at once rather than glided. The
+        // FF7 set uses it to reset to 0 and to restore -1 around loop bodies - "value 255" is -1 read
+        // as a signed byte - and 5 events of it are in 103 Mako Reactor. Until now the Player applied
+        // NO transpose at all, so the passage after the reset played a semitone high.
+        //
+        // It shares the PitchSlide state deliberately: 0xA4 glides TO a transpose and 0xC0 jumps to
+        // one, and both are the same absolute quantity, so they must not be tracked separately.
+        case 0xC0:
+        {
+          const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[0])) * 16;
+          pitchSlideOfTrack[t] = target;
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, target, 0});
+          break;
+        }
         // The SPU reverb. `a` is 1 for on and 0 for off, and 2 for "leave that alone" so a depth
         // change does not also switch the effect on. `b` is the depth, or -1 to leave it.
         case 0xC2:  // ReverbOn

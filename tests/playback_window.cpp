@@ -811,6 +811,41 @@ int main() {
       check(slideDiffers > 0, "a 0xA4 PitchSlide changes the rendered samples with NO vibrato armed");
     }
 
+    // 0xC0 TRANSPOSE (absolute) is the same quantity as 0xA4's target, applied at once instead of
+    // glided - and the Player applied no transpose at all before this. 5 events in 103 Mako Reactor,
+    // where a passage follows a reset to 0 and therefore played a semitone high.
+    {
+      Sequence shifted = sustainedSequence(0);
+      {
+        Event t;
+        t.offset = 0x22;
+        t.opcode = 0xC0;
+        t.operandBytes = 1;
+        t.category = Category::Control;
+        t.mnemonic = "Transpose";
+        t.tick = 96;
+        t.raw[0] = static_cast<std::uint8_t>(-1);  // signed: one semitone DOWN
+        shifted.tracks[0].events.push_back(t);
+      }
+      std::vector<std::int16_t> plain(total * 2, 0);
+      std::vector<std::int16_t> lower(total * 2, 0);
+      {
+        akseq::play::Player player(sustainedSequence(0), options);
+        player.render(plain.data(), total);
+      }
+      {
+        akseq::play::Player player(shifted, options);
+        player.render(lower.data(), total);
+      }
+      std::size_t transposeDiffers = 0;
+      for (std::size_t i = 0; i < plain.size(); ++i) {
+        if (plain[i] != lower[i]) ++transposeDiffers;
+      }
+      std::printf("      %zu of %zu samples changed by the 0xC0 transpose\n", transposeDiffers,
+                  plain.size());
+      check(transposeDiffers > 0, "a 0xC0 Transpose changes the rendered samples");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.
