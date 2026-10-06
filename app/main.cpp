@@ -1,7 +1,10 @@
-// Materia - Win32 shell.
+// Cetra - Win32 shell.
 //
-// Named for the FF7 material you slot into weapons and armour, which is also what this application does
-// with effects: the format is AKAO, after Minoru Akao, who wrote the driver this reads.
+// Named for the Ancients: the race in FF7 who sang to the Planet, which is the closest thing the game
+// has to a musician. Chosen over "Materia" because materia is a generic Latin word and FF7 has dozens
+// of them, so it named nothing in particular.
+//
+// The format underneath is AKAO, after Minoru Akao, who wrote the driver this reads.
 //
 // A thin native window over `akseq_core`: pick a song on the left, see its piano roll on the
 // right, and watch a playhead move over it. All the geometry comes from
@@ -1710,7 +1713,7 @@ void rackActivateRow(int row) {
     }
   }
   if (kind == akseq::edit::EffectKind::Velocity) {
-    showStatus("velocity is Materia's own, not AKAO's: drag a note in the velocity lane to set one");
+    showStatus("velocity is Cetra's own, not AKAO's: drag a note in the velocity lane to set one");
     return;
   }
   if (!inUse || !on) {
@@ -2260,7 +2263,7 @@ void drawApp(HWND hwnd, HDC target) {
           ? (!g_app.songTitle.empty()
                  ? g_app.songTitle
                  : g_app.songs[static_cast<std::size_t>(g_app.current)].filename().string())
-          : std::string("Materia");
+          : std::string("Cetra");
   const std::wstring wideTitle = toWide(title);
   RECT titleRect{kSidebarWidth + 14, 3, width - 12, kTitleHeight};
   DrawTextW(target, wideTitle.c_str(), -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);

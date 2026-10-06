@@ -4150,7 +4150,7 @@ part and they are all here.
 **AKAO has no per-note velocity.** A note is one byte carrying a pitch class and a duration; the reference
 hard-codes `NOTE_VELOCITY = 127`, and level is shaped by the articulation's envelope plus the track's
 0xA3 Volume and 0xA8 Expression. So a velocity here is not AKAO's, and the lane is labelled
-**"Velocity (Materia)"** in the piano roll rather than pretending to round-trip into the format.
+**"Velocity (Cetra)"** in the piano roll rather than pretending to round-trip into the format.
 
 * the model is a side table keyed by (track, the note event's BYTE OFFSET), not by event index: an index
   does not survive an edit that moves the events, and offsets are what the effect lanes already key on;
@@ -4224,7 +4224,7 @@ from it, not only switched off), each row one button:
 * **`hide Name`** - in force and the format has NO off event (a volume or a pan is an absolute level, not
   a switch): a VIEW switch. Saying "stop" there would promise an edit that never happens. Reverb's view
   switch also drives the existing bypass, so that one is audible;
-* **`+ Velocity (Materia)`** - says it is the editor's own and points at the lane.
+* **`+ Velocity (Cetra)`** - says it is the editor's own and points at the lane.
 
 New primitive in `core/edit`: `insertControlEventBytes`, which takes an EXPLICIT operand count and
 mnemonic. `insertControlEvent` refuses anything but 0xA5 so it never GUESSES a width; the width is now a
@@ -4404,7 +4404,7 @@ and a `velocities()` accessor); `app/main.cpp` passes `g_app.velocities` at ever
 `undoEdit`/`redoEdit`. The default argument is `{}` for callers that have no velocity table - a convenience
 for the simple case, and a trap for a front end that HAS one and forgets, so the header says so.
 
-**Measured, in the application:** drag a velocity handle down -> status `Velocity (Materia) = 20`,
+**Measured, in the application:** drag a velocity handle down -> status `Velocity (Cetra) = 20`,
 `history 1 back / 0 fwd`; click Undo -> status `undid the edit (0 step(s) left)`, `history 0 back / 1 fwd`,
 and the captured lane image is **byte-identical to the capture taken before the drag** (same SHA-256 of the
 crop, `225cd7cb203dac48`). That is the whole round trip: the drag is one edit and undo puts the velocity,
