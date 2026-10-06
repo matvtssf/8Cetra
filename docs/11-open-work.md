@@ -1154,3 +1154,58 @@ appear in either wrong version, and 27 of the 28 entries in the first version di
 **The general lesson, which is §11.14's applied to method rather than to content**: a gap list is only
 as good as the definition of "unhandled" behind it. "The Player has no case for it" and "nothing consumes
 it" are different claims, and only the second is about the audio.
+
+## 11.17 `0xA4` PitchSlide: specified, attempted, reverted
+
+`0xA4` is the largest entry on the §11.16 gap list — **164 events across 12 songs** — and it is now
+fully specified even though it is not implemented:
+
+```
++0x12DA  op A4  PitchSlide  tick 2118  length 42  semitones 12
++0xA38   op A4  PitchSlide  tick 962   length 4   semitones 1
++0xBDD   op A4  PitchSlide  tick 3356  length 8   semitones 65
+```
+
+**Operands: `length` in ticks, `semitones` signed.** The common shape is `length 42, semitones 12` — a
+full octave — in `102a`, `102b` and `416 One-Winged Angel`; `103 Mako Reactor` uses `length 4,
+semitones 1`. The operand is **signed**: `108` has `-5` and `312` has `-24`, so reading it unsigned
+would glide up by 232 semitones where the song asks for two octaves down.
+
+The implementation is a **mirror of the 0xDD/0xDE depth fade**, which is already in place: emit a run of
+instant `PitchSlide` cues carrying the offset in sixteenths of a semitone, and multiply
+`voiceBasePitch_` by `pow(2, semitones/12)` in the same block that computes the vibrato ratio. An
+`int8_t` read gives the sign.
+
+**It was written, and it did not work, and it was reverted.** The cue was emitted correctly —
+`target=192` for 12 semitones, confirmed by trace — and the render block was correct, but
+`applyModulationCue` was never called for it. `render` returns early at
+
+```cpp
+if (elapsedFrames_ >= totalFrames_) { ... return; }
+```
+
+and the synthetic fixture used to test it never entered the cue loop at all. **The code may well have
+been right; the measurement was not, and shipping code that cannot be shown to do anything is exactly
+what this document keeps finding reasons not to do.** So the three files were reverted rather than left
+in place looking finished.
+
+### 11.17.1 The instrument that hid the answer
+
+The trace added to find this printed only the first three calls and every two-hundredth after that:
+
+```cpp
+if (++traceCount <= 3 || traceCount % 200 == 0) { ... }
+```
+
+The run being investigated was the **fourth** player constructed in the test file, so its calls were
+silently dropped and the trace appeared to show the loop never running. Removing the counter and
+printing every call is what showed only **one** cue loop in the whole run — `index=0 of 12` — and that
+the 68-cue player's was not among them.
+
+**This is §11.15.2 again, from inside the tooling**: a filter that discards output is not a
+measurement. A trace is a measurement, and a trace with a throttle is a trace that lies about the one
+case you added it for. The cost was most of a round.
+
+**Next time**: the fixture must set a playback window (or be checked to produce a non-trivial
+`totalFrames_`) before any effect that lands later than tick 0 can be tested at all. That is the
+prerequisite, and it is the thing to establish first.
