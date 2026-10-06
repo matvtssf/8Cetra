@@ -744,3 +744,43 @@ inverses were identical**. The slopes are a consistency check, not a distinctnes
 **What actually shows the two mappings differ is the same x giving different ticks**: at client x=900
 the arrangement ruler lands on **5118** and the notation ruler on **5316**. Different arithmetic,
 different answers - which is why `playheadDragIsNotation` has to exist at all.
+
+## 11.11 The note drag works; Export PSF looks disabled while an edit is pending
+
+Testing the F1 overlay's first promise, *"drag a note to change its pitch"*. It works: dragging the long
+note in the notation pane upward by 38 px gave **`history 1 back / 0 fwd`** in the status bar and a
+bright **Undo** button, which is the edit registering.
+
+**But two things need recording, and neither is resolved.**
+
+**1. `Export PSF` is drawn GREY while an edit is pending.** The same capture shows `Undo` bright and
+`Redo` grey, so the app knows there is something to undo — and `Export PSF` is still dim, while
+`Export WAV` beside it is bright. Pressing it **does** write `101 The Prelude_edited.minipsf`, so the
+button is live: **its appearance says disabled and its behaviour says enabled.** That is worth
+investigating, because a control that looks dead and works is as bad as one that looks live and does
+not — which is the complaint that started the zoom-button work.
+
+**2. The first press produced no file, a later one did.** With identical coordinates, an export against
+an unedited song wrote nothing, and an export after the drag wrote 1425 bytes. The most likely
+explanation is the obvious one — **an unedited song has nothing to export**, so the button is correctly
+inert — but that does not fit `Export PSF` being grey *after* the edit as well, so the two observations
+disagree and **the cause is not established**. What is established is that an edit followed by an export
+writes a file with the edit in it.
+
+### 11.11.1 Five fake results in one session, all PowerShell
+
+This round produced five measurements that looked like answers and were not, and every one was a
+**PowerShell shape** rather than a mistake about the application:
+
+| what it looked like | what happened |
+|---|---|
+| "seven shortcuts do not exist" | grepped `VK_Z`; the code spells it `'Z'` |
+| "the two exports differ" | the first export wrote no file, so the variable was empty and empty != hash |
+| "the drag changed the song: YES" | `Write-Output` inside a function went into the pipeline, so the variable was an **array** of message + hash, and arrays always differ |
+| "captured the status bar" | `Add-Type` failed to compile; every signature was an empty string |
+| "app relaunched" | the build had failed; it launched the previous binary |
+
+**The rule this session keeps re-learning**: make the check produce a value you can see, and confirm
+that a deliberately broken input changes it. A comparison against an empty or array value is not a
+comparison. `Write-Host` for messages, one value on the pipeline, and a printed hash on both sides
+would have caught four of these five immediately.
