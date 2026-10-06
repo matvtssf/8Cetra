@@ -3880,3 +3880,64 @@ one pass out of `count`.
 
 The finding is **recorded at the site in `decodeTrack`** as well as here, so the next reader does not have
 to find it twice. The user has the application open to identify a song to test against.
+
+## 12.11 THE DESYNC, FOUND: 0xF0 skips its own loop's tail on the final pass
+
+The lead from §12.9 is confirmed structurally, in all three of `110 Fighting`'s branches, and it explains
+the report exactly.
+
+### 12.11.1 The shape, from the disassembly
+
+```
++0x3B1   op F0  LoopBranch   tick 3264   target +0x3BB
++0x3B5   op 39  Note         tick 3264   dur 46            <- runs on every pass BUT the last
++0x3B6   op 87  Tie          tick 3312   dur 22
++0x3B7   op 92  Rest         tick 3336   d 24
++0x3B8   op 90  Rest         tick 3360   d 96
++0x3B9   op C9  LoopUntil    tick 3456   count 2           <- THE LOOP'S OWN END
++0x3BB   op 39  Note         tick 3456                     <- THE TARGET, decoded, just past the C9
+```
+
+The same shape repeats at `+0x4B9 -> +0x4C3` and `+0x58E -> +0x598`, each followed by a `C9 LoopUntil
+count 2`. **Every `0xF0` sits INSIDE a `C8..C9` loop and jumps PAST its own `C9`.**
+
+### 12.11.2 What the two implementations do with it
+
+**The reference** (`AkaoSeq.cpp`):
+
+* non-final passes: fall through, play `0x3B5..0x3B8`, reach `C9`, repeat;
+* **final pass: jump straight to `0x3BB`, SKIPPING ITS OWN TAIL ENTIRELY.**
+
+**Ours**: `0xF0` is grouped with `0xEF` as "not taken", and the unrolling repeats the whole `C8..C9` body
+`count` times.
+
+**So on the final pass we play `0x3B5..0x3B8` when the reference plays nothing.**
+
+### 12.11.3 Why that is audible rather than academic
+
+The skipped tail is **a note, a tie and two rests** - `dur 46` plus `22` plus `96` + `24` ticks, so about
+**188 ticks per track per loop pass** - played where the reference is silent. `110 Fighting` has three of
+these and `120 Still More Fighting` four, and every one of them is a note that should not sound and a gap
+that should not exist. **That is "desyncing and breaking like crazy".**
+
+### 12.11.4 The fix, and where it goes
+
+**In the unrolling in the player**, which is the only code that knows which pass it is on:
+
+* on the **final** pass of a `C8..C9` loop, an `0xF0` inside the body **truncates** the body there and
+  execution continues at its destination;
+* the destination is a **byte offset**, and the events already carry their own `offset`, so it is found by
+  matching `events[k].offset == e.target` - no second address space is needed.
+
+**Not written yet.** The finding is recorded at the site in `decodeTrack` as well as here, and it is the
+next thing to implement.
+
+### 12.11.5 What this cost, honestly
+
+**Two rounds on the wrong instrument.** The expansion was measured against itself, then against the
+reference's *structure* (which matched perfectly), before the difference was found by reading the two
+implementations side by side and then **looking at the actual disassembly of the actual song**. The
+disassembly had `0xF0` in it the whole time - the census in §12.10 printed the counts - and what was
+missing was reading the **context** around one of them.
+
+**Four lines of disassembly contain the whole bug.** I spent a round and a half before printing them.
