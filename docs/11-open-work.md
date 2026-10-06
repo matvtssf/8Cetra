@@ -374,3 +374,50 @@ was no such proof, and the output looked like a pass.
 deliberately broken input changes it. The Escape behaviour is not in doubt — it is four lines of
 `if (g_app.showHelp) { g_app.showHelp = false; ... }` — but the point is that the check as written
 could not have told anyone either way.
+
+### 11.4.4 Testing "notes cutting off" directly — and the trap in the obvious test
+
+The user's item (2) is broad, and everything done for it so far attacks specific causes: the tie-chain
+truncation, and the pitch-counter wrap that stalled every tied passage. It is fair to ask what **else**
+"notes cutting off" could be, so the obvious direct test is: **does the player trigger as many notes as
+the sequence contains?**
+
+The obvious way to run it is wrong, and it produced a table that looked damning:
+
+```
+  101 The Prelude                    model   138   rendered   189   ok
+  102a Opening ~ Bombing Mission     model   146   rendered     9   DIFFERENCE 137
+  110 Fighting                       model   224   rendered   451   ok
+  120 Still More Fighting            model   236   rendered   218   DIFFERENCE 18
+  302 Life Stream                    model    48   rendered    12   DIFFERENCE  36
+  417 World Crisis                   model   302   rendered    34   DIFFERENCE 268
+```
+
+**It is apples to oranges.** `model` counts notes in the **whole sequence**; `rendered` counts notes
+triggered in a **12-second window**. That is why 417 "drops" 268 of 302 — it is simply a long song
+sampled briefly. The two rows that read `ok` are not okay either: they exceed the model because the
+counted loop **repeats** the notes, so the relationship is `rendered ≈ model x passes`, and a shortfall
+is only meaningful if the window covers at least one full pass.
+
+**This is the fourth instance of the same failure** (see 11.4.2): a correct measurement, joined to a
+claim it does not support. The numbers were right; the comparison was not.
+
+**Three attempts, three artifacts.** The second attempt fixed the window: whole declared window,
+looping off — and got `MORE by N` on every song, consistently about twenty times over. That
+consistency is the tell. The model count came from `--disasm`, which **caps its output at 825 lines**
+(a fact already recorded in this project), so `model` was standing in for "the first 825 events", not
+the sequence. 138 lines-worth of notes against 2767 actually triggered.
+
+The third attempt is the one that has to be done differently rather than repeated. **The counts cannot
+be compared through the CLI**, because every source of a model count is either capped, windowed, or
+looping, and the render side already repeats. The right place is a **unit test**, where the sequence is
+built by hand, the window is exact, looping is off by construction, and `notesTriggered()` can be
+compared with the number of notes the fixture was given. That test has not been written.
+
+**So item (2) is still answered only by its specific causes** — the tie truncation and the pitch-counter
+wrap — and not by a direct count. Stating that plainly is better than the two tables above, both of
+which looked like evidence and were not.
+
+**And `--render` DOES have a `noloop` argument**, as its fifth parameter. The first version of this
+section claimed it needed adding. I inferred that from the usage line instead of reading the dispatch
+twelve lines below it — which is the 11.4.2 mistake again, in its mildest form.
