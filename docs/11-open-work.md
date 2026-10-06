@@ -234,6 +234,36 @@ worst difference at 14.805 s:  old 8174   new -1036     -> a 9210-unit jump
 Everything after that point differs too, 27% of the file, because the voice had jumped to the wrong
 place in the sample and stayed there. So the audible result is a **loud click followed by a
 wrong-sounding note**, which is what *"notes stopping / cutting off during playback"* sounds like.
+**HOW FAR IT REACHED, measured over all 90 songs.** Every song was rendered for 40 seconds with the
+counter temporarily narrowed back to 32 bits, then again with the fix, and the results compared two
+ways.
+
+**By time** — the same 90 renders, same build options, same output paths:
+
+```
+  with the 32-bit counter : 669.6 s   (7.4 s per song)
+  with the 64-bit counter :  13.4 s   (0.15 s per song)
+```
+
+**656 seconds of stalls.** At roughly 11 seconds per occurrence that is **about 60 of the 90 songs**
+freezing for ~11 seconds each during their first 40 seconds. This is not disk: creating the files was
+timed separately and is 0.13 s whether the file is new or being overwritten.
+
+**By audio** — comparing MD5 of every rendered pair:
+
+```
+  DIFFER:     2 songs    102a Opening ~ Bombing Mission, 302 Life Stream
+  IDENTICAL: 88 songs
+```
+
+**So the two measures say different things, and both are true.** For most affected songs the runaway
+advance landed back on the same block, so the audio came out right and only the **stall** was audible.
+For two songs it landed somewhere else and the **audio was corrupted** as well — 27% of the file in
+102a, with a 28%-of-full-scale jump at 14.678 s.
+
+**An 11-second freeze, and in two songs a loud click followed by a wrong-sounding note, is exactly what
+"notes stopping / cutting off during playback" describes.** That is the strongest evidence this project
+has that the reported fault is fixed.
 **The golden digests did not catch it** because the reference renders are shorter than the wrap point.
 A digest test only protects the audio it actually covers.
 
