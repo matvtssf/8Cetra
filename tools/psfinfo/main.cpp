@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1343,14 +1344,19 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
   std::size_t done = 0;
   std::printf("timing      : %.3f ticks/s  (%.1f bpm, ppqn %.0f, %.1f s total)\n", ticksPerSecond,
               player.effectiveBpm(), ppqn, player.totalSeconds());
-  std::printf("  audio-pos   ticks     cues   notes\n");
+  std::printf("  audio-pos   ticks     cues   notes      ms\n");
   while (done + chunk <= total) {
+    const auto sliceStart = std::chrono::steady_clock::now();
     player.render(pcm.data() + done * 2, chunk);
+    const auto sliceEnd = std::chrono::steady_clock::now();
     done += chunk;
     const double ticks = player.positionSeconds(44100) * ticksPerSecond;
-    std::printf("  %7.3fs  %8.1f  %6llu  %5llu\n", player.positionSeconds(44100), ticks,
+    // The wall time for this one second of audio. A column that is flat and then spikes names the
+    // moment an expensive operation happens, which reading the code did not.
+    const double ms = std::chrono::duration<double, std::milli>(sliceEnd - sliceStart).count();
+    std::printf("  %7.3fs  %8.1f  %6llu  %5llu  %7.1f\n", player.positionSeconds(44100), ticks,
                 static_cast<unsigned long long>(player.cuesApplied()),
-                static_cast<unsigned long long>(player.notesTriggered()));
+                static_cast<unsigned long long>(player.notesTriggered()), ms);
   }
   if (done < total) {
     player.render(pcm.data() + done * 2, total - done);

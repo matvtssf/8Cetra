@@ -174,10 +174,49 @@ operation reaching a threshold, not of per-sample work.
 
 **What would localise it**: printing wall-clock time at each second of rendered audio inside
 `Player::render`, which would name the operation by naming the moment. Failing that, a sampling
-profiler. Neither has been done.
+profiler. **Done — see 11.3.1.**
 
-**It is NOT the loops work.** 102a's loop was fixed in round 69 like every other song's, and the wrap
-count is zero here, so this predates or is independent of that change.
+### 11.3.1 Localised to one second of audio, and to two notes
+
+`psfinfo --render` now prints the wall time for each second of audio, and the column is flat and then
+spikes. The whole cost sits in a single slice:
+
+```
+  audio-pos   ticks     cues   notes      ms
+   14.000s    1118.0     540     14      2.8
+   15.000s    1197.9     571     16  11051.4     <-- 11 seconds, inside one second of audio
+   16.000s    1277.7     605     20      3.5
+```
+
+Every other second is 1.5–4 ms. So this is **not** per-sample work and not a slow build-up: it is one
+operation, once.
+
+**The counters say what triggers it.** Across that slice the cue count rises by 31 — ordinary — while
+the **note count rises by only 2**. Two notes cost 5.5 seconds each.
+
+The `ticks` column puts the slice at ticks 1118–1197, and the events at tick 1152 are:
+
+```
++0x63    op A9  ExpressionFade   tick 1152  length 192  target 34
++0x66    op 84  Tie              tick 1152  dur 190 d 192
++0x1844  op 21  Note             tick 1152  key 87  dur 190 d 192
++0x1966  op 18  Note             tick 1152  key 26  dur 46  d 48
+```
+
+**This measurement also rules out**, by evidence rather than by reading:
+
+- **the constructor**, including `uploadPreviewBank` — it runs once at construction, and a 14-second
+  render is fast. Whatever this is, it happens *during* the render.
+- **ExpressionFade** — its cue builder clamps to at most 64 steps (`std::clamp(length, 1, 64)`), and the
+  cue count over the slice rises by 31, which is consistent with that and nothing larger.
+- **the tempo map** — one entry, so `frameOf` is not scanning.
+
+**What is left** is the NoteOn path for one of those two notes: `key 87` for 190 ticks, or `key 26` for
+46. The next step is a test that builds a sequence containing exactly one of them and times it, which
+separates "this note" from "this song". That is small and has not been done.
+
+**The timing column stays.** It turned a three-round dead end into a one-second answer and costs one
+`std::chrono` call per second of audio.
 
 ## 11.4 Corrections made this round, recorded so they are not re-derived
 
