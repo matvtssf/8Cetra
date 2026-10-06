@@ -757,15 +757,23 @@ void layoutSidebar(HWND hwnd) {
   if (g_app.list == nullptr) return;
   RECT rc{};
   GetClientRect(hwnd, &rc);
-  // The tab strip sits above the list. Tab 1 also splits the column: the list on top and the detail
-  // panel for the selected articulation below it, because a waveform and eight ADSR fields need room
-  // the list would otherwise take.
-  const int top = kSidebarTabTop;
   const int bottom =
       std::max(static_cast<int>(rc.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
-  int height = std::max(bottom - top, 60);
-  if (g_app.sidebarTab == 1) height = std::max(height * 45 / 100, 90);
-  // Leave a strip at the bottom for the folder button, which is how a collection is chosen at all.
+
+  if (g_app.sidebarTab != 2) {
+    // Tabs 0 and 1 own the BODY: the list takes its left half, beside the detail. The tab strip keeps
+    // the left column, which is what makes the tab identifiable at a glance while its content has room.
+    const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
+    const int width = std::max(mid - kSidebarWidth - 20, 80);
+    SetWindowPos(g_app.list, nullptr, kSidebarWidth + 12, 10, width, std::max(bottom - 16, 80),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    return;
+  }
+
+  // Tab 2 keeps its channel list in the column, which is where a channel list belongs - it is a
+  // vertical list of tracks beside the tracks themselves.
+  const int top = kSidebarTabTop;
+  const int height = std::max(bottom - top, 60);
   SetWindowPos(g_app.list, nullptr, 12, top, kSidebarWidth - 24, height,
                SWP_NOZORDER | SWP_NOACTIVATE);
 }
@@ -1858,8 +1866,10 @@ void drawApp(HWND hwnd, HDC target) {
     const int top = kSidebarTabTop;
     int listHeight = std::max(bottom - top, 60);
     listHeight = std::max(listHeight * 45 / 100, 90);
-    const int panelTop = top + listHeight + 6;
-    RECT panel{6, panelTop, kSidebarWidth - 6, bottom - 4};
+    // The detail sits in the BODY, beside the list, not in the 268px column. A waveform needs width,
+    // and cramming it into the corner is the thing this layout exists to fix.
+    const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
+    RECT panel{mid + 8, 10, static_cast<int>(rc.right) - 10, bottom - 4};
     HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
     FillRect(target, &panel, pb);
     DeleteObject(pb);
@@ -1902,7 +1912,8 @@ void drawApp(HWND hwnd, HDC target) {
       // The waveform. Decoded lazily on selection, then cached: the sample never changes, and decoding
       // it every frame to draw 250 columns would be absurd.
       if (g_app.waveFor != selected) buildWaveform();
-      RECT wave{panel.left + 8, y, panel.right - 8, y + 56};
+      RECT wave{panel.left + 8, y, panel.right - 8,
+                std::max(static_cast<int>(panel.bottom) - y - 34, y + 40)};
       HBRUSH wb = CreateSolidBrush(RGB(16, 18, 24));
       FillRect(target, &wave, wb);
       DeleteObject(wb);
@@ -2043,7 +2054,22 @@ void drawApp(HWND hwnd, HDC target) {
     return;
   }
 
+  // --- tab body -------------------------------------------------------------
+  //
+  // THE TABS OWN THE WHOLE RIGHT PANE. Three tabs crammed into a 268px column wasted the rest of the
+  // window, which is the opposite of what a tab is for - especially the instrument view, whose whole
+  // point is a waveform.
+  if (g_app.sidebarTab != 2) {
+    const int bodyTop = 0;
+    const int bodyBottom = std::max(static_cast<int>(height) - kTransportHeight, 60);
+    RECT body{kSidebarWidth, bodyTop, width, bodyBottom};
+    HBRUSH bb = CreateSolidBrush(RGB(18, 20, 26));
+    FillRect(target, &body, bb);
+    DeleteObject(bb);
+  }
+
   // --- two-pane arrangement view (docs/09) ----------------------------------
+  if (g_app.sidebarTab == 2) {
   const Panes panes = paneRects(hwnd);
   const RECT arr = panes.arrangement;
   const RECT nota = panes.notation;
@@ -2546,6 +2572,9 @@ void drawApp(HWND hwnd, HDC target) {
     g_app.notationHScrollBar = htrack;
     (void)drawScrollBar(target, htrack, std::max(rollViewW, 1), hcontent, g_app.scrollX, true);
   }
+
+  }
+  // (closes `if (g_app.sidebarTab == 2)`, the two-pane view)
 
   // --- transport ------------------------------------------------------------
   RECT transport{kSidebarWidth, height - kTransportHeight, width, height};
