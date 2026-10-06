@@ -4767,3 +4767,48 @@ the RIGHT file**; what it lacks is the SECOND collection and the instrument laye
 `AkaoScanner` calls `seq->createInstrSet()` - **the instrument set is created FROM THE SEQUENCE**, by
 `AkaoSeq::createInstrSet`. That is the last read needed for step 1 of 15.5: not a scan, not a table, but
 a construction the sequence performs on itself.
+
+### 16.3 THE COMPLETE PICTURE - instrument addresses come from the SEQUENCE
+
+`AkaoSeq::createInstrSet` settles step 1 of 15.5:
+
+```cpp
+if (version() >= AkaoPs1Version::VERSION_3_0) { ... }
+else {
+  return std::make_unique<AkaoInstrSet>(rawFile(), offset() + length(), version(),
+                                        custom_instrument_addresses, drum_instrument_addresses, seq_id);
+}
+```
+
+**For FF7 the instrument set is built from `custom_instrument_addresses` - addresses the SEQUENCE ITSELF
+names and that are collected as the track is read.** That is why there is no table to find, and why the
+probe in 15.6 correctly returned zero candidates: there was never a table.
+
+**AND THE EVENT MAP NAMES THE OPCODES THAT CARRY THEM:**
+
+```
+0xf3 = EVENT_F3_FF7              FF7-specific
+0xf4 = EVENT_OVERLAY_VOICE_ON    overlay voices - a SEPARATE instrument and sample set
+0xf5 = EVENT_OVERLAY_VOICE_OFF
+0xf8 = EVENT_ALTERNATE_VOICE_ON  alternate voices - likewise
+0xf9 = EVENT_ALTERNATE_VOICE_OFF
+```
+
+**`0xF4`/`0xF8` ARE HOW A SONG REACHES A SECOND SET OF INSTRUMENTS - and that is how One-Winged Angel
+reaches the choir.** The user's two reports are the same missing mechanism seen from two directions: a
+note that selects the wrong articulation (the sample), and a song that reaches for a collection nothing
+loads (the choir).
+
+**THE WHOLE PICTURE:**
+
+| layer | where |
+|---|---|
+| instrument addresses | named by the sequence (`0xF3`/`0xF4`/`0xF8`), in the song's overlay |
+| instruments, with regions | at those addresses; regions carry artNum, keyLow/High and the rate fields |
+| articulation sets | TWO: 0xE0000/0x156000 (ids 0..127) and the choir at 0x158000/0x196000 (ids 53..127) |
+| samples | the shared `.psflib` |
+
+**NOTE FOR WHOEVER IMPLEMENTS IT:** FF7 is VERSION_1_0, which has **NO `sub_event_map`** - the `0xFC`/`0xFD`
+/`0xFE` sub-opcode dispatch exists only from VERSION_1_2. In FF7 `0xFD` is TimeSignature and `0xFE` is
+Measure directly. Our decoder already treats them that way, so the event map above is a cross-check rather
+than a correction.
