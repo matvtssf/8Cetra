@@ -164,7 +164,7 @@ audio, and the per-second column is flat:
 audible: a loud glitch or a note cutting off. **A note only wraps the counter if it is HELD long
 enough**, and that length falls with pitch: 102a hit it at 15 seconds on a note at `key 87`, roughly
 19 semitones above its unity key, which wraps in about **8 seconds** rather than 24. So the exposure is
-sustained notes and long ties rather than whole songs — see 11.3.2 for the arithmetic. It remains a
+sustained notes and long ties rather than whole songs — see 11.3.3 for the arithmetic. It remains a
 strong candidate for the reported *"notes stopping / cutting off during playback"*.
 
 The golden-digest gates did **not** catch it because the reference renders are shorter than the wrap
@@ -192,7 +192,27 @@ that could wrap.
 
 **The timing column stays.** It costs one `std::chrono` call per second of audio.
 
-### 11.3.2 The audit: it was the only one, and how far it reached
+### 11.3.2 The invariant was in a comment, and there is only one like it
+
+The runaway was possible because `advancePitch` **trusted a delta it never checked**. The comment said
+the counter "may move forward by at most 0x3FFF", and the whole loop is bounded by that being true. It
+was not true, and nothing enforced it.
+
+**Every comment in the core that asserts an arithmetic invariant was then audited**, looking for the
+same trap. There is exactly one: that one. The others are prose about a model (`song_edit.h` — a note
+byte can name only a pitch class), a documented API contract (`machine.h` — execute at most N
+instructions), a provenance note (`piano_roll.h`), a parser rule (`psf_file.cpp`) or test commentary.
+`undo.h` says its cost "is bounded by capacity", which is a real bound and is enforced.
+
+So the assumption was both load-bearing and unique, and it is now fixed at the root: the counter is 64
+bits, and `test_spu_pitch.cpp` asserts `advance` never returns more than a legal four whole samples,
+which is the property the loop actually needs.
+
+**A defensive bound was also added**, because this class of bug is expensive to diagnose — it cost
+three wrong hypotheses and two rounds. `advancePitch` clamps the delta at four. The clamp is
+**unreachable** while the counter is 64 bits and the test holds, and it is written to say so; its value
+is that any future surprise becomes a bounded glitch instead of an 11-second freeze.
+### 11.3.3 The audit: it was the only one, and how far it reached
 
 **Every other accumulator in the chip was checked.** The only one that grows without bound was the pitch
 counter. `Ramp` in `spu_adsr.h` also holds a `std::uint32_t counter`, and it is **correct**: `tick`

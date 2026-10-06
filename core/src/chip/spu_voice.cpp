@@ -104,16 +104,28 @@ void Voice::nextBlock() noexcept {
   hasSamples = false;
 }
 
+// The most whole samples one output sample can move the voice: the step is clamped to 0x4000 and the
+// counter's whole part is `counter >> 12`, so 0x4000 >> 12 == 4. Four block boundaries at most.
+inline constexpr std::uint32_t kMaxAdvancePerSample = 4;
+
 void Voice::advancePitch(const Ram& ram) noexcept {
   // Invariant on entry: the voice sits inside `currentBlock` with `sampleIndex` in [0, 27], or has
-  // no decoded block yet. The counter may move forward by at most 0x3FFF, i.e. three whole
-  // samples, so at most four block boundaries can be crossed in one call at the maximum pitch.
+  // no decoded block yet. A legal step moves the counter by at most 0x4000, i.e. four whole samples,
+  // so at most four block boundaries can be crossed in one call.
   if (!hasSamples) {
     decodeCurrentBlock(ram);
     sampleIndex = 0;
   }
 
   std::uint32_t moved = pitchCounter.advance(pitch);
+  // DEFENSIVE, and it has earned its place. `advance` returns a delta that this loop trusts to be
+  // small - the whole loop is bounded by it. It returned about 2^20 once, when the pitch counter
+  // wrapped at 32 bits, and this loop then decoded a million ADPCM blocks inside a SINGLE output
+  // sample: an 11-second stall in roughly 60 of the 90 songs, and in two of them a corrupted note as
+  // well (docs/11 11.3). The counter is 64 bits now and a test asserts the delta stays legal, so this
+  // should never fire - but a bound here turns any future surprise into a bounded glitch rather than
+  // a freeze, and that is a much better failure to debug.
+  if (moved > kMaxAdvancePerSample) moved = kMaxAdvancePerSample;
 
   while (moved > 0) {
     const std::uint32_t toEnd = static_cast<std::uint32_t>(kSamplesPerBlock - 1 - sampleIndex);
