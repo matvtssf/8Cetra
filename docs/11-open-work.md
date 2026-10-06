@@ -994,3 +994,34 @@ however, test what it was added to test, and that is now written down rather tha
 **This is the §11.4.2 mistake again, from the other side.** There, a measurement was joined to a claim
 it did not support. Here, a *fix* was joined to a justification it did not support — and a fix with a
 wrong reason is exactly the kind of thing that gets "confirmed" later by a test that cannot fail.
+
+## 11.14 Opcode census: noise is used by NOTHING, so the noise gap is closed
+
+`psfinfo --histogram FF7PSF` over all 90 songs. This is a direct count, not an estimate, and for the
+opcodes this file has been listing as "decoded but not synthesised" it settles the matter:
+
+| opcode(s) | meaning | occurrences in 90 songs |
+|---|---|---|
+| `0xAC` `0xC4` `0xC5` `0xCE` `0xCF` | NoiseClock, NoiseOn, NoiseOff, NoiseOnDelay, NoiseDelayToggle | **none — absent** |
+| `0xD2` `0xD3` | PitchModOnDelay, PitchModDelayToggle | **none — absent** |
+| `0xC6` / `0xC7` | PitchModOn / PitchModOff | **1 / 1** |
+| `0xDD` / `0xDE` | unresolved (LFO time, or depth fade) | **14 / 14** |
+
+**Noise appears in none of the 90 songs.** The synthesis was never missing anything on this material,
+and "noise is decoded but not synthesised" should stop being carried as an open item — it is not a gap,
+it is unused. That is worth stating plainly because it had been repeated for many rounds as though it
+were a defect.
+
+**Pitch modulation appears in exactly one song: `214 J-E-N-O-V-A`**, whose `PitchModOn` sits at
+`+0x130C` on tick 2304 alongside `VibratoDepth 15`, `Expression 88`, `Octave 6` and `SlurOn`. One song
+in 90, and a recognisable one, so it is worth doing eventually — but it is a much smaller thing than
+the open-work list implied.
+
+**`0xDD` and `0xDE` are always paired, 14 and 14**, which fits both readings on record (either "LFO
+effective time" or "depth fade" would be enabled and then turned off) so it does not resolve them. It
+is a new fact about them, not an answer.
+
+**And a lesson about the shape of the list**: "decoded but not synthesised" reads like a defect, and two
+of the three items under it cost nothing at all. A census took one command and would have said so many
+rounds ago. **Impact is a measurement, and it belongs next to a limitation before that limitation is
+scheduled as work.**
