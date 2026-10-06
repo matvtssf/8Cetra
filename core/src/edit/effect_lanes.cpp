@@ -20,12 +20,33 @@ std::int32_t fadeLength(const Event& e) {
 // Pushes the point a fade starts from and the one it lands on, so a lane can draw the ramp as one line.
 void fadePoints(std::vector<EffectPoint>& points, const Event& e, std::int32_t fromTick, int fromValue,
                 int target) {
-  points.push_back(EffectPoint{fromTick, fromValue});
-  points.push_back(EffectPoint{e.tick + fadeLength(e), target});
+  // The pair is "where it starts" and "where it lands". Only the second is a value a user sets by
+  // dragging up and down; the first is not a setting at all, it is the level already in force - so it is
+  // marked read-only by carrying no source operand of its own. The SPAN between them is the fade's
+  // length, which is the other thing a user edits, and it is edited by dragging sideways.
+  EffectPoint start;
+  start.tick = fromTick;
+  start.value = fromValue;
+  start.offset = e.offset;
+  start.rawValue = static_cast<int>(e.raw[0]);  // the LENGTH, which is what the start point owns
+  points.push_back(start);
+
+  EffectPoint end;
+  end.tick = e.tick + fadeLength(e);
+  end.value = target;
+  end.offset = e.offset;
+  end.rawValue = target;
+  end.fadeEnd = true;
+  points.push_back(end);
 }
 
-void addPoint(std::vector<EffectPoint>& points, std::int32_t tick, int value) {
-  points.push_back(EffectPoint{tick, value});
+void addPoint(std::vector<EffectPoint>& points, const Event& e, std::int32_t tick, int value, int raw) {
+  EffectPoint point;
+  point.tick = tick;
+  point.value = value;
+  point.offset = e.offset;
+  point.rawValue = raw;
+  points.push_back(point);
 }
 
 }  // namespace
@@ -76,7 +97,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
     switch (e.opcode) {
       case 0xAA:  // Pan
         panValue = static_cast<int>(e.operand) & 0x7F;
-        addPoint(pan.points, e.tick, panValue);
+        addPoint(pan.points, e, e.tick, panValue, panValue);
         havePan = true;
         break;
       case 0xAB:  // PanFade
@@ -86,7 +107,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         break;
       case 0xB5:  // VibratoDepth
         vibratoValue = static_cast<int>(e.operand) & 0x7F;
-        addPoint(vibrato.points, e.tick, vibratoValue);
+        addPoint(vibrato.points, e, e.tick, vibratoValue, vibratoValue);
         haveVibrato = true;
         break;
       case 0xDD:  // VibratoDepthFade
@@ -96,7 +117,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         break;
       case 0xB9:  // TremoloDepth
         tremoloValue = static_cast<int>(e.operand) & 0x7F;
-        addPoint(tremolo.points, e.tick, tremoloValue);
+        addPoint(tremolo.points, e, e.tick, tremoloValue, tremoloValue);
         haveTremolo = true;
         break;
       case 0xDE:  // TremoloDepthFade
@@ -108,12 +129,12 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         break;    // is why switching it on does not move the lane
       case 0xC3:  // ReverbOff - the depth goes quiet, so the lane drops to zero and stays there
         reverbValue = 0;
-        addPoint(reverb.points, e.tick, 0);
+        addPoint(reverb.points, e, e.tick, 0, 0);
         haveReverb = true;
         break;
       case 0xEA:  // ReverbDepth, 16-bit little-endian
         reverbValue = static_cast<int>(e.raw[0]) | (static_cast<int>(e.raw[1]) << 8);
-        addPoint(reverb.points, e.tick, reverbValue);
+        addPoint(reverb.points, e, e.tick, reverbValue, reverbValue);
         haveReverb = true;
         break;
       case 0xEB: {  // ReverbDepthFade: length, then a 16-bit target
@@ -135,8 +156,18 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
     volume.kind = EffectKind::Volume;
     for (const auto& point : volumePoints) {
       // volume x expression, in 0..127, which is what the player multiplies.
-      const int combined = (point.volume * point.expression) / 127;
-      volume.points.push_back(EffectPoint{point.tick, combined});
+      EffectPoint combinedPoint;
+      combinedPoint.tick = point.tick;
+      combinedPoint.value = (point.volume * point.expression) / 127;
+      // A combined point owns TWO operands, so it carries both events and both raw values. Editing it
+      // has to write both back or the lane and the audio stop agreeing - which is the whole failure this
+      // project keeps finding: two views of one number drifting apart.
+      combinedPoint.offset = point.volumeOffset;
+      combinedPoint.rawValue = point.volume;
+      combinedPoint.combined = true;
+      combinedPoint.secondaryRaw = point.expression;
+      combinedPoint.secondaryOffset = point.expressionOffset;
+      volume.points.push_back(combinedPoint);
     }
     lanes.push_back(std::move(volume));
   }

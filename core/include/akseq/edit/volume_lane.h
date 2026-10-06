@@ -26,6 +26,12 @@ struct VolumePoint {
   std::int32_t tick = 0;
   int volume = 127;      // 0xA3, the track's own level
   int expression = 127;  // 0xA8, multiplied on top of it
+  // WHICH EVENT EACH HALF CAME FROM, so an edit can be written back to the operand that produced it.
+  // A byte offset rather than an index: the player COPIES events when it unrolls loops, so an index into
+  // the copy is not an index into the sequence. 0xFFFFFFFF means "no such event", which is the honest
+  // state at tick 0 where the value is the driver's own default and no operand exists to edit.
+  std::uint32_t volumeOffset = 0xFFFFFFFFu;
+  std::uint32_t expressionOffset = 0xFFFFFFFFu;
 };
 
 // The breakpoints, in tick order, beginning with the driver's starting state at tick 0.

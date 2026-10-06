@@ -171,6 +171,30 @@ int main() {
       }
     }
   }
+  // --- the points know WHICH EVENT they came from, so an edit can be written back -------------------
+  //
+  // Without this the editor would have to GUESS which 0xA3 produced a breakpoint, and a guess that is
+  // right until two events share a tick is the kind of thing that produces a lane disagreeing with the
+  // audio. The starting point at tick 0 deliberately has NO event - it is the driver's default, not a
+  // setting - and says so with 0xFFFFFFFF rather than pointing at something arbitrary.
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xA3, 0, 0x20, 1, 90, 0));
+    seq.tracks[0].events.push_back(control(0xA8, 24, 0x21, 1, 80, 0));
+    seq.tracks[0].events.push_back(control(0xA9, 48, 0x22, 2, 24, 60));
+    const auto lane = akseq::edit::volumeLane(seq, 0);
+    check(lane.size() == 5, "volume, expression and both fade ends make five points");
+    if (lane.size() == 5) {
+      check(lane[0].tick == 0 && lane[0].volumeOffset == 0xFFFFFFFFu,
+            "the tick-0 default carries no event, because it is not a setting");
+      check(lane[1].volumeOffset == 0x20, "the volume point names the 0xA3 that produced it");
+      check(lane[2].expressionOffset == 0x21, "the expression point names the 0xA8");
+      check(lane[3].expressionOffset == 0x22 && lane[3].tick == 48,
+            "the fade's START names the fade event");
+      check(lane[4].expressionOffset == 0x22 && lane[4].tick == 72,
+            "and so does its end, which lands length ticks later");
+    }
+  }
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

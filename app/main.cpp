@@ -189,6 +189,24 @@ struct AppState {
   // the sounding voice (docs/12 12.4). A lane drawn from a value the player ignores would be decoration.
   // Every effect this track uses, as breakpoints, for the stacked lanes in the piano roll.
   std::vector<akseq::edit::EffectLane> effectLanes;
+  // WHICH EFFECT LANE IS EXPANDED, and the rectangles the paint produced for them. A collapsed lane is a
+  // 34-pixel strip that shows the SHAPE of an effect; an expanded one is tall enough to read and drag
+  // the values, because a lane you cannot edit is a picture of a feature rather than the feature.
+  int expandedLane = -1;
+  RECT effectLaneRect[8]{};
+  // The point being dragged, if any: which lane, which breakpoint, and where it started.
+  int laneDragLane = -1;
+  int laneDragPoint = -1;
+  int laneDragStartValue = 0;
+  int laneDragStartY = 0;
+  // The handle rectangles the PAINT produced. A drag grabs from the same rectangle the user can see and
+  // aim at, which is the rule the mute buttons and the gain sliders already follow.
+  RECT laneHandleRect[8][64]{};
+  int laneHandleCount[8]{};
+  // The geometry of the open lane, so a drag can turn a y back into a value.
+  double laneValuePeak[8]{};
+  int lanePlotTop[8]{};
+  int lanePlotBottom[8]{};
   // Stop and pause release the voices and let the reverb ring out, then finish. Stopping the device at
   // once truncated the tail, which is what made stop sound like a switch.
   bool ringingOut = false;
@@ -392,6 +410,59 @@ void rebuildFromModel();
 // a mute must not do - the user reaches for it while listening.
 void applyMute() {
   if (g_app.player) g_app.player->setMutedTracks(effectiveMuteMask());
+}
+
+// WRITE A LANE POINT'S VALUE BACK TO THE OPERAND THAT PRODUCED IT.
+//
+// The operand layout differs per opcode and getting it wrong writes into a DIFFERENT field of the same
+// event, which is the kind of corruption that looks like a music bug. So each case here is written from
+// the operand counts the decoder already declares, and nothing is inferred.
+//
+// A COMBINED point is a 0xA3 Volume and a 0xA8 Expression on one tick - one point on the lane, two
+// events in the sequence - and BOTH are written, because a lane that shows a number the audio does not
+// use is worse than no lane at all.
+bool writeEffectPointValue(int track, const akseq::edit::EffectPoint& point, int value) {
+  if (track < 0 || static_cast<std::size_t>(track) >= g_app.seq.tracks.size()) return false;
+  const int clamped = std::clamp(value, 0, 65535);
+  bool wrote = false;
+  auto writeOne = [&](std::uint32_t offset, int operand) {
+    if (offset == 0xFFFFFFFFu) return;
+    for (auto& e : g_app.seq.tracks[track].events) {
+      if (e.offset != offset) continue;
+      switch (e.opcode) {
+        case 0xEA:  // ReverbDepth, 16-bit little-endian
+          e.raw[0] = static_cast<std::uint8_t>(operand & 0xFF);
+          e.raw[1] = static_cast<std::uint8_t>((operand >> 8) & 0xFF);
+          break;
+        case 0xEB:  // ReverbDepthFade: its target is the second and third operands
+          e.raw[1] = static_cast<std::uint8_t>(operand & 0xFF);
+          e.raw[2] = static_cast<std::uint8_t>((operand >> 8) & 0xFF);
+          break;
+        case 0xAB:  // PanFade
+        case 0xDD:  // VibratoDepthFade
+        case 0xDE:  // TremoloDepthFade
+          // The LENGTH is the first operand and the TARGET is the second, exactly as the player reads
+          // them. Getting this order wrong is what made the first fade measurement rise instead of fall.
+          e.raw[1] = static_cast<std::uint8_t>(std::clamp(operand, 0, 127) & 0x7F);
+          break;
+        default:  // the single-operand controllers
+          e.operand = static_cast<std::uint8_t>(std::clamp(operand, 0, 255));
+          break;
+      }
+      wrote = true;
+      break;
+    }
+  };
+  writeOne(point.offset, point.combined ? point.rawValue : clamped);
+  if (point.combined) writeOne(point.secondaryOffset, point.secondaryRaw);
+  return wrote;
+}
+
+// Recomputes just the lanes, for a drag. `rebuildFromModel` would restart the song on every mouse move,
+// which is unusable for the one gesture where responsiveness IS the feature.
+void refreshEffectLanes() {
+  g_app.effectLanes = akseq::edit::effectLanes(
+      g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)));
 }
 
 // Pushed rather than rebuilt, for the same reason as the mute: a bypass must not restart the song.
@@ -2902,13 +2973,26 @@ void drawApp(HWND hwnd, HDC target) {
     const int available = laneBottomLimit - rollTop - 40;
     const int room = std::max(available / std::max(kLaneHeight + kLaneGap, 1), 0);
     const int shown = std::min(static_cast<int>(g_app.effectLanes.size()), room);
+    int laneCursor = laneBottomLimit;
     for (int laneIndex = 0; laneIndex < shown; ++laneIndex) {
       const auto& lane = g_app.effectLanes[static_cast<std::size_t>(laneIndex)];
-      const int bottom = laneBottomLimit - laneIndex * (kLaneHeight + kLaneGap);
-      const int top = bottom - kLaneHeight;
+      const bool expanded = laneIndex == g_app.expandedLane;
+      // An expanded lane has to be tall enough to show and grab its values; the collapsed height is what
+      // makes a stack of lanes fit at all.
+      //
+      // THE STACK IS ACCUMULATED, not computed from the index. The first version offset only the open
+      // lane, so opening one drew it straight over the lane above it - a lane is not a fixed grid, its
+      // height changes, and every lane after it has to move by that much.
+      const int thisHeight = expanded ? 96 : kLaneHeight;
+      const int bottom = laneCursor;
+      const int top = bottom - thisHeight;
+      laneCursor = top - kLaneGap;
+      // (the rectangle is stored below, once left and right are known)
       const int left = originX + axisW;
       const int right = nota.right - kScrollBarThickness;
       if (left >= right) break;
+      // Stored from the numbers actually painted, so the click uses the band the user sees.
+      if (laneIndex < 8) g_app.effectLaneRect[laneIndex] = RECT{left, top, right, bottom};
 
       RECT band{left, top, right, bottom};
       HBRUSH bandBrush = CreateSolidBrush(RGB(16, 19, 25));
@@ -2968,6 +3052,48 @@ void drawApp(HWND hwnd, HDC target) {
         lastX = x;
         lastY = y;
         haveLast = true;
+      }
+
+      if (!expanded) continue;
+      g_app.laneHandleCount[laneIndex] = 0;
+      g_app.laneValuePeak[laneIndex] = peak;
+      g_app.lanePlotTop[laneIndex] = top + 16;
+      g_app.lanePlotBottom[laneIndex] = bottom;
+      // EXPANDED: a readout and a grab handle at every breakpoint, and the tick under each. This is the
+      // difference between a lane that shows you an effect and a lane you can edit.
+      for (const auto& point : lane.points) {
+        const int x = noteScreenX(
+            g_app.layout.marginLeft + static_cast<int>(static_cast<double>(point.tick) * laneTtp));
+        const double level = std::clamp(static_cast<double>(point.value) / peak, 0.0, 1.0);
+        const int y = bottom - 2 - static_cast<int>(level * plotHeight);
+        if (x < left || x >= right) continue;
+        // A vertical guide, so a value can be read against the ruler above it.
+        HBRUSH guide = CreateSolidBrush(RGB(40, 48, 62));
+        RECT line{x, top + 16, x + 1, bottom};
+        FillRect(target, &line, guide);
+        DeleteObject(guide);
+        // The handle: 7x7, which is small enough not to hide the curve and large enough to grab.
+        RECT handle{x - 3, y - 3, x + 4, y + 4};
+        HBRUSH handleBrush = CreateSolidBrush(effectColour(lane.kind));
+        FillRect(target, &handle, handleBrush);
+        DeleteObject(handleBrush);
+        if (laneIndex < 8 && g_app.laneHandleCount[laneIndex] < 64) {
+          g_app.laneHandleRect[laneIndex][g_app.laneHandleCount[laneIndex]] = handle;
+          ++g_app.laneHandleCount[laneIndex];
+        }
+        // The value, right of the handle, in the effect's own colour.
+        char valueText[32];
+        std::snprintf(valueText, sizeof(valueText), "%d", point.value);
+        SetTextColor(target, effectColour(lane.kind));
+        RECT valueRect{x + 7, y - 8, x + 62, y + 8};
+        DrawTextW(target, toWide(valueText).c_str(), -1, &valueRect,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        // And the tick, so an edit can be placed against the music.
+        char tickText[32];
+        std::snprintf(tickText, sizeof(tickText), "t%d", point.tick);
+        SetTextColor(target, RGB(110, 120, 140));
+        RECT tickRect{x - 20, bottom - 13, x + 26, bottom - 1};
+        DrawTextW(target, toWide(tickText).c_str(), -1, &tickRect, DT_CENTER | DT_SINGLELINE);
       }
     }
   }
@@ -3599,6 +3725,56 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      // EFFECT LANES: a click expands one to show and edit its values, and a click on the open one closes
+      // it again. This comes BEFORE everything else that lives in the notation pane, because the lanes
+      // sit at the foot of it and a click there must not also drop a note - which it did, and the status
+      // bar said "no note nearby" while the lane the user aimed at did nothing at all.
+      if (!g_app.modModal.open) {
+        const int laneCount =
+            std::min(static_cast<int>(g_app.effectLanes.size()), static_cast<int>(8));
+        for (int li = 0; li < laneCount; ++li) {
+          const RECT& laneBox = g_app.effectLaneRect[li];
+          if (laneBox.right <= laneBox.left) continue;
+          if (x >= laneBox.left && x <= laneBox.right && y >= laneBox.top && y <= laneBox.bottom) {
+            // THE LABEL TOGGLES; THE BODY EDITS.
+            //
+            // Aiming at a 7-pixel handle was the first design and it was unusable: pressing anywhere a
+            // few pixels away silently CLOSED the lane instead, so the gesture people would try first -
+            // grab the line and pull it - did nothing at all. Now a press on the label opens or closes
+            // the lane, and a press anywhere in the open body grabs the NEAREST value and drags it.
+            if (x <= laneBox.left + 130) {
+              g_app.expandedLane = g_app.expandedLane == li ? -1 : li;
+              InvalidateRect(hwnd, nullptr, FALSE);
+              return 0;
+            }
+            if (g_app.expandedLane == li && li < 8 && g_app.laneHandleCount[li] > 0) {
+              // The nearest handle in x, which is what the user is pointing at.
+              int best = 0;
+              int bestDistance = 1 << 30;
+              for (int pi = 0; pi < g_app.laneHandleCount[li]; ++pi) {
+                const RECT& handleBox = g_app.laneHandleRect[li][pi];
+                const int centre = (handleBox.left + handleBox.right) / 2;
+                const int distance = std::abs(centre - x);
+                if (distance < bestDistance) {
+                  bestDistance = distance;
+                  best = pi;
+                }
+              }
+              g_app.laneDragLane = li;
+              g_app.laneDragPoint = best;
+              g_app.laneDragStartY = y;
+              g_app.laneDragStartValue =
+                  g_app.effectLanes[static_cast<std::size_t>(li)].points[static_cast<std::size_t>(best)]
+                      .value;
+              SetCapture(hwnd);
+              return 0;
+            }
+            g_app.expandedLane = g_app.expandedLane == li ? -1 : li;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
+      }
 
       // The sidebar's tabs and the origin field come first, and are guarded on the modal - which owns
       // the mouse while it is open, so a click that belongs to the panel never also changes a tab.
@@ -4014,6 +4190,36 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_MOUSEMOVE:
+      // A LANE VALUE BEING DRAGGED. Handled first, and while the mouse is captured, so a drag that
+      // wanders out of the band keeps editing rather than silently stopping.
+      if (g_app.laneDragLane >= 0 && g_app.laneDragLane < 8) {
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const int li = g_app.laneDragLane;
+        const int plotTop = g_app.lanePlotTop[li];
+        const int plotBottom = g_app.lanePlotBottom[li];
+        const double peak = g_app.laneValuePeak[li] > 0 ? g_app.laneValuePeak[li] : 127.0;
+        const double span = std::max(plotBottom - 2 - plotTop, 1);
+        const double level =
+            std::clamp(static_cast<double>(plotBottom - 2 - y) / span, 0.0, 1.0);
+        const int value = static_cast<int>(level * peak + 0.5);
+        if (li < static_cast<int>(g_app.effectLanes.size()) &&
+            g_app.laneDragPoint <
+                static_cast<int>(g_app.effectLanes[static_cast<std::size_t>(li)].points.size())) {
+          const auto& point = g_app.effectLanes[static_cast<std::size_t>(li)]
+                                  .points[static_cast<std::size_t>(g_app.laneDragPoint)];
+          if (writeEffectPointValue(std::max(g_app.selectedTrack, 0), point, value)) {
+            refreshEffectLanes();
+            char text[96];
+            std::snprintf(text, sizeof(text), "%s = %d",
+                          akseq::edit::effectKindName(point.combined ? akseq::edit::EffectKind::Volume
+                                                                     : g_app.effectLanes[static_cast<std::size_t>(li)].kind),
+                          value);
+            showStatus(text);
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.resizingNote) {
         // The dragged edge IS a tick position, so the new length is where the pointer is - clamped to
         // the lengths this NOTE can actually take, asked of the core rather than re-derived here.
@@ -4108,6 +4314,19 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_LBUTTONUP:
+      if (g_app.laneDragLane >= 0) {
+        const int li = g_app.laneDragLane;
+        g_app.laneDragLane = -1;
+        g_app.laneDragPoint = -1;
+        ReleaseCapture();
+        // ONE commit for the whole drag, through the path every other edit uses - so undo restores the
+        // value the drag started from rather than one step per mouse move.
+        if (li >= 0 && li < static_cast<int>(g_app.effectLanes.size())) {
+          applyModelChange("an effect lane value");
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.resizingNote) {
         const int ticks = g_app.resizeTicks;
         const int track = g_app.resizeTrack;

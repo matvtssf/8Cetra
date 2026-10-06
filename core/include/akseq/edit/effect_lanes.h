@@ -42,6 +42,27 @@ struct EffectPoint {
   std::int32_t tick = 0;
   // A fade contributes TWO points, at its start and at its end. The lane draws the line between them.
   int value = 0;
+  // WHICH EVENT THIS POINT CAME FROM, so an edit can be written back to the one thing that produced it.
+  //
+  // A byte offset rather than an index, because the expansion in the player COPIES events and an index
+  // into the copy is not an index into the sequence. The offset is what survives that, and it is what
+  // the branch opcodes already use as an address.
+  std::uint32_t offset = 0xFFFFFFFFu;
+  // The value the point was read from, before any combining. For Volume this differs from `value`, which
+  // is volume x expression; the editor needs the number that goes back into the operand.
+  int rawValue = 0;
+  // True for the second point of a fade - the one at the far end - because editing THAT means editing
+  // the fade's target rather than its length.
+  bool fadeEnd = false;
+  // True for a combined Volume point, whose two operands (0xA3 and 0xA8) both exist and must be written
+  // back together.
+  bool combined = false;
+  int secondaryRaw = 0;
+  // The SECOND event's offset and operand, for a combined point. A 0xA3 Volume and a 0xA8 Expression
+  // arriving on the same tick are ONE point on the lane and TWO events in the sequence, and editing the
+  // point means writing both back - otherwise the lane and the audio stop agreeing, which is the failure
+  // this project keeps finding.
+  std::uint32_t secondaryOffset = 0xFFFFFFFFu;
 };
 
 struct EffectLane {
