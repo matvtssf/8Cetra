@@ -138,7 +138,48 @@ measured as "no count given" everywhere, no FF7 song asks for a finite N — so 
 defect, but it would be for any game that does. **Do not build the repeat-count UI**: there is no count
 to show.
 
-## 11.3 Corrections made this round, recorded so they are not re-derived
+## 11.3 A song that renders 200 times slower than the others — OPEN
+
+`102a Opening ~ Bombing Mission` takes **11 seconds of CPU to render 20 seconds of audio**. Every other
+song measured takes about **0.1 s** for the same work. Measured with `psfinfo --render` and a stopwatch:
+
+```
+   0.07 s   101 The Prelude
+  10.97 s   102a Opening ~ Bombing Mission     <-- 150x the others
+   0.06 s   102b Bombing Mission
+   0.08 s   103 Mako Reactor
+   0.07 s   104 Anxious Heart
+   0.08 s   105 Tifa's Theme
+   0.09 s   106 Barret's Theme
+   0.07 s   107 Hurry!
+```
+
+**The audio is CORRECT — this is a speed defect, not a fidelity one.** But at 0.55x real time the song
+would stutter during playback, so it matters.
+
+**What was ruled out, each by measurement rather than by reading:**
+
+| ruled out | how |
+|---|---|
+| **the reverb** | stubbing `SpuReverb::process()` to return immediately changed the time from 76.89 s to 78.52 s — i.e. not at all. The comparison that first implicated it was confounded: 102a has 16 tracks and the song it was compared against has fewer. |
+| **the counted loop** | `loop wraps: 0` during a 20 s render, and 102a's loop end is at tick 22080 of a 342-second window, so it does not wrap that early. |
+| **the filename** | copying the song to `plain.minipsf`, with no `~` anywhere, is equally slow (10.95 s). |
+| **the event count** | `--coverage` reports 6805 events for 102a against 5042 for 102b, which is fast. Not an order of magnitude. |
+| **the tempo map** | 102a has **one** tempo event. The most in the set is 15. |
+| **render length** | 16 s and 20 s both take ~11 s, and 14 s takes 0.05 s. The cost is a single event between 14 and 16 seconds of audio, and it does not grow with the render. |
+
+**What is known about the shape of it**: the cost is **fixed**, appears at a **specific point** in the
+audio (~15 s), and does not scale with anything measured. That is the signature of one expensive
+operation reaching a threshold, not of per-sample work.
+
+**What would localise it**: printing wall-clock time at each second of rendered audio inside
+`Player::render`, which would name the operation by naming the moment. Failing that, a sampling
+profiler. Neither has been done.
+
+**It is NOT the loops work.** 102a's loop was fixed in round 69 like every other song's, and the wrap
+count is zero here, so this predates or is independent of that change.
+
+## 11.4 Corrections made this round, recorded so they are not re-derived
 
 - **The reverb diagnosis in `docs/08` §8.12.1 was wrong** and has been replaced. The comb taps are
   read-only by design and *are* loaded from the preset; the silence came from the **buffer wrap** and
