@@ -7,7 +7,7 @@
 # Placeholders are named and must match en.txt; a translator may reorder them freely.
 
 # --- application chrome -------------------------------------------------------------------
-app.title = Akao Sequencer
+app.title = Cetra
 #. Product name. Do not translate.
 app.songs = 曲一覧
 

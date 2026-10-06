@@ -22,7 +22,7 @@ inline constexpr std::array<Entry, 120> kCatalog = {{
     {"app.tab.instruments", "INSTRUMENTS", "音色"},
     {"app.tab.mml", "MML", "MML"},
     {"app.tab.sequencer", "SEQUENCER", "シーケンサー"},
-    {"app.title", "Akao Sequencer", "Akao Sequencer"},
+    {"app.title", "Cetra", "Cetra"},
     {"error.load.failed", "load failed: {detail}", "読み込みに失敗しました: {detail}"},
     {"help.close", "F1 or Escape closes this", "F1 または Escape で閉じます"},
     {"help.keys", "Keyboard", "キーボード"},

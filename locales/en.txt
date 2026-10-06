@@ -16,7 +16,7 @@
 #     translation.
 
 # --- application chrome -------------------------------------------------------------------
-app.title = Akao Sequencer
+app.title = Cetra
 #. Window title bar. Product name — do not translate.
 app.songs = SONGS
 #. Sidebar heading above the list of songs.
