@@ -2591,3 +2591,53 @@ them, which is exactly why it can be committed while the control cannot.
 whose bounds are asserted against the bitmap before it is taken, or an observable read back through a
 message rather than an image. The first step next round is to make the harness assert
 `crop.right <= bitmap.width && crop.bottom <= bitmap.height` and fail loudly when it does not.
+
+## 11.44 `tools/gui_shot.ps1` — a capture that refuses to lie, and it corrects the last round
+
+Five rounds of GUI work produced five broken instruments of mine, and the last two were both in capture
+code: a crop starting at y=870 on a window 861 tall (stable because it was **blank**), and a
+whole-window hash comparison against a window I had claimed was animating. Both are one-line mistakes
+that are invisible in their result.
+
+`tools/gui_shot.ps1` exists so they cannot recur. It does three things a raw `PrintWindow` call does not:
+
+* **It asserts its own bounds.** Every region is checked against the capture before the crop, and a
+  region that does not fit is a loud failure that explains what it means: *"a crop that does not fit
+  produces a blank image, and a blank image is stable - which is how this went unnoticed before."*
+* **It can check its own stability.** `-Mode control` captures twice and says whether **that region** is
+  still. A moving region is not usable as an observable, and finding that out costs one command.
+* **It reports what it actually captured** — window, client, and the frame offset it **derived** rather
+  than hard-coded. `(16, 39)` has been written into this project in several places and been wrong.
+
+`-Mode info` lists the bands the app draws in, so a region is chosen from knowledge rather than
+guesswork: sidebar, status strip, header, panes.
+
+### 11.44.1 Falsified before it was trusted
+
+| test | expected | got |
+|---|---|---|
+| region `0,870,700,26` on an 861-tall client | fail loudly | **FAIL**, with the blank-image explanation |
+| the tab strip `0,0,268,40` | still | **still** — same hash twice |
+| the transport area `300,0,400,100` | animating | **still** |
+
+**The third one corrects §11.43.** I concluded there that the window animates, and used it to declare
+the whole-window comparison invalid. It was invalid for a different reason than I gave: the transport
+clock only advances **during playback**, and playback was stopped. The hash difference I saw across two
+whole-window captures came from something else, and I never found out what - so the honest statement is
+that the whole-window comparison is unusable, not that it is unusable *because of the clock*.
+
+**The useful consequence is that the region click is verifiable after all.** It needs a region that
+`-Mode control` reports as still, and with playback stopped most of the arrangement qualifies.
+
+### 11.44.2 Two bugs in the tool itself, both caught by testing it
+
+A stray `Parse-Pair` call in `Region-Bitmap` demanded two comma-separated values where the region has
+four, so **every** region failed. And my exit codes were read *after* a pipeline, so they belonged to
+the pipeline rather than to `pwsh` — the first falsification reported "exit 0" for a run that had
+correctly failed.
+
+Both were found by running the tool against a case whose answer was known, which is the only reason it
+is trustworthy enough to be used for anything.
+
+**Next: the region click, verified with `-Mode click` against a still region.** That is the whole point
+of building this first.
