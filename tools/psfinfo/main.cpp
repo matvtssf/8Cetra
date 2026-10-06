@@ -15,10 +15,14 @@
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_encode.h"
+// Outside the AKSEQ_NO_CHIP guard: this tool builds without the chip, and the modulation-span analysis
+// has no chip dependency.
+#include "akseq/edit/modulation.h"
 #include "akseq/view/piano_roll.h"
 #ifndef AKSEQ_NO_CHIP
 #include "akseq/play/player.h"
 #endif
+#include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/emu/mips.h"
 #include "akseq/emu/machine.h"
@@ -1180,6 +1184,7 @@ void usage() {
       "  psfinfo --histogram <dir>        opcode census over the whole collection\n"
       "  psfinfo --gaps <dir>             bytes the decoder never reaches\n"
       "  psfinfo --vibrato <dir>          vibrato operand census (0xB4, 0xB5, 0xB6, 0xDD)\n"
+      "  psfinfo --modulation <dir>       modulation spans: where vibrato/tremolo is on\n"
       "  psfinfo --drums <dir>            drum-kit census (0xEC)\n"
       "  psfinfo --loops <dir>            counted-loop census (0xC9)\n"
       "  psfinfo --spu <dir>              sample-bank and SPU state summary\n"
@@ -2439,6 +2444,84 @@ int editNote(const fs::path& in, std::size_t track, std::size_t eventIndex, bool
 //
 // 0xB4 Vibrato has THREE operand bytes and 0xB5 VibratoDepth has one, so the first question is which
 // operand is which - a distribution that takes only a handful of distinct values per position says so.
+// Modulation SPANS over the whole collection: where each track's vibrato or tremolo is switched on and
+// off, with the settings in force. This is what the track list's badges and the modal will read, so it
+// is checked against the real songs before any of that is built - the data layer is the part that can
+// be wrong in a way the UI would faithfully draw.
+int modulationReport(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+    return 3;
+  }
+  const auto files = collectMiniPsf(dir);
+  if (files.empty()) {
+    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    return 3;
+  }
+
+  std::size_t songs = 0;
+  std::size_t songsWithSpans = 0;
+  std::size_t spans = 0;
+  std::size_t vibrato = 0;
+  std::size_t tremolo = 0;
+  std::size_t stillOn = 0;
+  std::map<int, std::size_t> shapes;
+  std::map<int, std::size_t> rates;
+  std::map<int, std::size_t> depths;
+  std::size_t longestSpan = 0;
+  std::string longestWhere;
+  // A span that never had a depth modulate nothing, so counting them is a sanity check on both this
+  // analysis and the operand reading: if 0xB5 is really the depth, they should be rare.
+  std::size_t zeroDepth = 0;
+
+  for (const auto& file : files) {
+    auto chain = loadChain(file);
+    if (!chain.ok()) continue;
+    auto program = flatten(chain.value);
+    if (!program.ok()) continue;
+    auto decoded = akao::decode(program.value.image, program.value.loadVma);
+    if (!decoded.ok()) continue;
+    ++songs;
+
+    const auto found = akseq::edit::modulationSpans(decoded.value);
+    if (!found.empty()) ++songsWithSpans;
+    for (const auto& s : found) {
+      ++spans;
+      if (s.isTremolo) ++tremolo; else ++vibrato;
+      if (s.stillOn) ++stillOn;
+      ++shapes[s.shape];
+      ++rates[s.rate];
+      ++depths[s.depth];
+      if (s.depth == 0) ++zeroDepth;
+      const std::size_t length = static_cast<std::size_t>(std::max(s.endTick - s.startTick, 0));
+      if (length > longestSpan) {
+        longestSpan = length;
+        longestWhere = file.filename().string() + " track " + std::to_string(s.track);
+      }
+    }
+  }
+
+  std::printf("modulation spans over %zu song(s), %zu with at least one span\n\n", songs,
+              songsWithSpans);
+  std::printf("spans        : %zu  (%zu vibrato, %zu tremolo)\n", spans, vibrato, tremolo);
+  std::printf("still on at the end of their track : %zu\n", stillOn);
+  std::printf("with no depth (modulate nothing)   : %zu\n", zeroDepth);
+  std::printf("longest span : %zu ticks  (%s)\n", longestSpan, longestWhere.c_str());
+  auto dump = [](const char* what, const std::map<int, std::size_t>& m) {
+    std::printf("%s:", what);
+    std::size_t shown = 0;
+    for (const auto& [value, count] : m) {
+      if (shown++ == 12) { std::printf(" ..."); break; }
+      std::printf(" %d x%zu", value, count);
+    }
+    std::printf("\n");
+  };
+  dump("shapes used  ", shapes);
+  dump("rates used   ", rates);
+  dump("depths used  ", depths);
+  return 0;
+}
+
 int vibratoReport(const fs::path& dir) {
   if (!fs::is_directory(dir)) {
     std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
@@ -2891,6 +2974,13 @@ int main(int argc, char** argv) {
       return 2;
     }
     return vibratoReport(fs::path(argv[2]));
+  }
+  if (arg1 == "--modulation") {
+    if (argc < 3) {
+      std::printf("error: --modulation needs a fixture directory\n");
+      return 2;
+    }
+    return modulationReport(fs::path(argv[2]));
   }
   if (arg1 == "--set-tempo") {
     if (argc < 5) {

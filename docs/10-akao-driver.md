@@ -121,8 +121,8 @@ reasons:
    real usage census looks like when two opcodes belong together.
 
 The earlier code read that third operand as the depth, which had two consequences at once: the
-modulator **shape was discarded**, and a shape index — **6, in 976 of the 1077 events** — **overwrote
-the real depth of 10** that arrived separately. The observed operand values:
+modulator **shape was discarded**, and a shape index — **6, in 976 of the 1077 `0xB4` events** —
+**overwrote the real depth of 10** that arrived separately. The observed operand values:
 
 ```
 0xB4:  delay 96  rate 1  shape 6     ×976        (then delay 48, delay 24, shape 1, shape 5, shape 0)

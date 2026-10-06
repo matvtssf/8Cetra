@@ -124,9 +124,12 @@ int main() {
     const LfoForm* triangle = lfoForm(9);
     if (triangle != nullptr) {
       check(triangle->count - 3 == 16, "shape 9 is a sixteen-entry cycle");
-      std::int16_t peakAt = 0;
+      std::size_t peakAt = 0;
       for (std::size_t i = 0; i < 16; ++i) {
-        if (triangle->value(i) > triangle->value(peakAt)) peakAt = static_cast<std::int16_t>(i);
+        if (triangle->value(static_cast<std::uint32_t>(i)) >
+            triangle->value(static_cast<std::uint32_t>(peakAt))) {
+          peakAt = i;
+        }
       }
       check(peakAt == 4, "shape 9 peaks four entries into the cycle");
       check(triangle->value(4) == 0x7FFF, "shape 9 peaks at full scale");
