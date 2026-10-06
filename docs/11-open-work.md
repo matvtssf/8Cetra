@@ -4519,3 +4519,62 @@ the loop can only come from the block flags.
 **The consequence for the open "full strings" question: the ADSR comparison I intended is not available
 this way.** The next attempt should render audio and measure the ENVELOPE SHAPE directly - the level over
 time on a sustained note - rather than asking the driver what envelope it would have used.
+
+## 15. The instrument indirection we do not have
+
+**THE ANSWER TO "playing full strings", and it comes from the reference rather than from our code.**
+
+VGMTrans' `AkaoInstr.cpp` shows TWO different objects where we have one:
+
+```
+AkaoInstrSet::parseInstrPointers()          // a PROGRAM -> INSTRUMENT POINTER TABLE
+  for (int i = 0; i < 16; ++i) {
+    u16 instrPtr = readShort(instrSetOff + i * 2);
+    if (instrPtr == 0xFFFF || (instrPtr == 0 && i != 0)) continue;
+    addInstr<AkaoInstr>(this, instrSetOff + 0x20 + instrPtr, 0, 1, i);
+  }
+
+AkaoRgn::loadRgn()                          // an instrument holds KEY-RANGE REGIONS
+  artNum = readByte(offset() + 0);          //   ...each naming "Associated Articulation ID"
+
+AkaoSampColl / AkaoArt                      // the articulation carries the SAMPLE
+  art.sample_offset = sample_start_address - spu_dest_address;
+  art.loop_point    = loop_start_address - sample_start_address;
+  art.ADSR1 = composePSXADSR1(...); art.artID = starting_art_id + i;
+```
+
+**The chain is: program -> INSTRUMENT (via a 16-entry pointer table) -> REGION (chosen by KEY) ->
+ARTICULATION ID -> sample, loop and ADSR.**
+
+**Ours is `programOfTrack_ = program % bank_->articulationCount()`** (`player.cpp:1393-1394`) - a direct
+program-to-articulation map that **skips the instrument table AND the key-range regions.** A note plays
+whichever articulation shares its index with the program, not the one the program's instrument selects by
+key. **When those coincide it works; when they do not, the note plays the WRONG SAMPLE** - which is what
+"offsetted samples with envelopes set ... playing full strings" describes, and it is the eighth and last
+candidate mechanism standing after seven were eliminated by measurement.
+
+### 15.1 AND OUR BANK PARSING IS OTHERWISE FAITHFUL
+
+Checked field for field against the reference's `VERSION_1_0` reader, because a difference in the
+indirection is only interesting if everything under it agrees:
+
+| field | VGMTrans | ours |
+|---|---|---|
+| `+0x00` sample start, `+0x04` loop point | yes | yes |
+| `+0x08..0x0C` ar, dr, sl, sr, rr | yes | yes, same order |
+| `+0x0D..0x0F` attack/sustain/release mode | yes | yes |
+| `+0x10` base pitch, `unityKey = 72 - coarse` | yes | yes |
+| `composePSXADSR1((a_mode & 4) >> 2, ar, dr, sl)` | yes | yes |
+| `sample_offset = start - spu_dest`, `loop_point = loop - start` | yes | yes |
+
+**So the articulation decoding is right, the ADSR composition is right, the pitch derivation is right, and
+the tuning, the loop address and the envelope were all correctly implemented.** The missing piece is
+structural: an indirection between "which program" and "which sample".
+
+### 15.2 What a fix has to establish first
+
+The FF7 PSF path may not even use `parseInstrPointers` - VGMTrans has a separate `custom_instrument_addresses`
+path and an `usesIndividualArts()` check for collections that carry their own articulation sets. **So the
+first question is which path FF7 takes, not what the pointer table looks like.** Answer that before
+writing any code: an instrument table built for the wrong path would be a plausible-looking structure that
+changes nothing.
