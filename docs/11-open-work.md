@@ -1996,3 +1996,48 @@ SoundFont's `pad` sample (2 of 3 scorers, margin 0.171), while index **62** matc
 `Jstr` sample almost exactly (waveform r = 0.98). `names.json` therefore holds `Jstr` at both 62 and
 67. The subagent left 67 untouched as instructed. **One of the two is a mis-transcription and only
 listening can settle which.**
+
+## 11.32 The Origin field: it accepted a click and ignored every keystroke
+
+The Instruments tab has shown an Origin field since §11.26, and it was half a control. It rendered,
+and clicking it entered edit mode — and then:
+
+* **`saveOrigins()` had no caller at all.** It was written, compiled, and never invoked;
+* there was **no `WM_CHAR` or `WM_KEYDOWN` handling** for it, so every keystroke was discarded.
+
+That is the control-is-there-but-does-nothing failure this project keeps meeting, this time built by me
+in the same round that produced the field. The check is not "does it draw" — it is "does the value
+survive".
+
+**Finished the way the tempo field works**: `WM_CHAR` takes printable characters (free text, not
+digits — nothing parses an origin), `WM_KEYDOWN` takes Enter to commit and Escape to abandon, and
+switching tabs **commits rather than discards** so text is not thrown away by a tab click. The file is
+written on commit, not on exit, for the same reason the settings are not relied on.
+
+**Verified end to end, including across a restart:**
+
+```
+typed "SNES perc" + Enter   ->  FF7PSF/origins.json = { "0": "SNES perc" }
+relaunched, opened tab 2    ->  Origin: SNES perc
+```
+
+### 11.32.1 And a fill that painted over the whole panel
+
+The first capture after wiring it showed the panel **completely empty**. The cause was mine from the
+previous round: a "tab body" fill added to give the tabs the right pane was painting over the
+instrument detail, which is drawn earlier in the same function. The original body fill at the top of
+`drawApp` already did that job — mine was **redundant and harmful**.
+
+**The compiler had said so.** The gate had been printing:
+
+```
+app/main.cpp(2065): warning C4456: declaration of 'body' hides previous local declaration
+```
+
+I had read that as "just a warning" twice. It was the same mistake as the bug: a second `body` where
+one already existed. The shell is kept clean under `/W4` precisely so that a new warning is a signal,
+and I treated one as noise.
+
+**Removed**, and the build is back to **zero warnings**. The lesson is narrow and worth keeping: when a
+warning names a thing you just added, read it as a bug report from the compiler rather than as
+housekeeping.

@@ -495,6 +495,18 @@ void buildWaveform() {
   }
 }
 
+// Commit the origin field and write the file immediately.
+//
+// Written on commit rather than on exit, for the same reason the settings are not relied on: the app
+// writes those only after a CLEAN close, so a crash or a forced kill would discard text the user typed
+// by hand. This is the one thing in the app that cannot be regenerated from anything.
+void commitOriginEntry() {
+  g_app.editingOrigin = false;
+  g_app.origins.set(g_app.instrumentSelected, g_app.originEntry);
+  g_app.originEntry.clear();
+  saveOrigins();
+}
+
 void scanSongs() {
   g_app.songs.clear();
   std::error_code ec;
@@ -2054,20 +2066,6 @@ void drawApp(HWND hwnd, HDC target) {
     return;
   }
 
-  // --- tab body -------------------------------------------------------------
-  //
-  // THE TABS OWN THE WHOLE RIGHT PANE. Three tabs crammed into a 268px column wasted the rest of the
-  // window, which is the opposite of what a tab is for - especially the instrument view, whose whole
-  // point is a waveform.
-  if (g_app.sidebarTab != 2) {
-    const int bodyTop = 0;
-    const int bodyBottom = std::max(static_cast<int>(height) - kTransportHeight, 60);
-    RECT body{kSidebarWidth, bodyTop, width, bodyBottom};
-    HBRUSH bb = CreateSolidBrush(RGB(18, 20, 26));
-    FillRect(target, &body, bb);
-    DeleteObject(bb);
-  }
-
   // --- two-pane arrangement view (docs/09) ----------------------------------
   if (g_app.sidebarTab == 2) {
   const Panes panes = paneRects(hwnd);
@@ -3139,6 +3137,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         for (int i = 0; i < 3; ++i) {
           if (!inside(g_app.tabRect[i])) continue;
           if (g_app.sidebarTab != i) {
+            // Commit rather than discard: switching tabs with text in the origin field must not throw
+            // it away, and it is written to disk as it is committed.
+            if (g_app.editingOrigin) commitOriginEntry();
             g_app.sidebarTab = i;
             g_app.editingOrigin = false;
             if (g_app.sidebarTab == 1 && g_app.waveFor != g_app.instrumentSelected) {
@@ -3714,6 +3715,24 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      // The origin field owns the keyboard the same way, and takes FREE TEXT rather than digits: it is
+      // a provenance note and nothing parses it. Printable characters only, so a stray control code
+      // cannot end up in a file the user has to read.
+      if (g_app.editingOrigin) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch == L'\r' || ch == L'\n') {
+          commitOriginEntry();
+        } else if (ch == 0x1B) {  // Escape
+          g_app.editingOrigin = false;
+          g_app.originEntry.clear();
+        } else if (ch == L'\b') {
+          if (!g_app.originEntry.empty()) g_app.originEntry.pop_back();
+        } else if (ch >= 0x20 && ch < 0x7F && g_app.originEntry.size() < 96) {
+          g_app.originEntry.push_back(static_cast<char>(ch));
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       return 0;
 
     case WM_KEYDOWN: {
@@ -3740,6 +3759,21 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           showStatus(akseq::loc::tr("status.tempo.unchanged"));
         } else if (wParam == VK_BACK) {
           if (!g_app.tempoEntry.empty()) g_app.tempoEntry.pop_back();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      // And the origin field, which otherwise swallows every keystroke: the click that opened it
+      // worked and nothing else did, which is the control-is-there-but-does-nothing failure this
+      // project keeps meeting. Enter commits and writes the file, Escape abandons the edit.
+      if (g_app.editingOrigin) {
+        if (wParam == VK_RETURN) {
+          commitOriginEntry();
+        } else if (wParam == VK_ESCAPE) {
+          g_app.editingOrigin = false;
+          g_app.originEntry.clear();
+        } else if (wParam == VK_BACK) {
+          if (!g_app.originEntry.empty()) g_app.originEntry.pop_back();
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
