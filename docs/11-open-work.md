@@ -1829,3 +1829,36 @@ right thing the first time.
 **UNVERIFIED, not working.** It will be tested with the smoke test's click helper, which was correct
 throughout. Nothing in this commit changes behaviour: the temporary `TABDBG` status lines were added
 and removed, so `app/main.cpp` is byte-identical to the previous commit and git had nothing to stage.
+
+## 11.28 A live harness, and the tab click still does not fire
+
+§11.27 concluded the harness was posting the wrong message. It was — `wParam = 0` instead of
+`MK_LBUTTON` — but fixing that **did not make the click land**, so the conclusion was necessary and
+not sufficient. This round built a harness that proves itself before it measures anything, and it
+found out where the truth actually is.
+
+**Three controls, in order:**
+
+| control | result |
+|---|---|
+| capture twice with NO click | **byte-identical** — a stable baseline, so a difference means something |
+| `F1` via `PostMessage` (`WM_KEYDOWN`) | **changed the capture** — the help overlay opened |
+| click at client (100,46) with `wParam = MK_LBUTTON` | **no change at all** |
+
+The second and third together are the useful part. **The capture is live** — so the identical renders I
+had been reading as "the click was flaky" were identical because **nothing had changed**, which is now
+measured rather than assumed. And **keystrokes reach the main window procedure**, so `PostMessage` to
+that window handle is not the problem either.
+
+**So the tab click genuinely does not take effect**, and the cause is not yet isolated. The candidates
+are the tab rectangles being empty at click time, the handler being in the wrong procedure, or the
+click coordinates not being what I think — and the first is testable in one line, by reporting
+`tabRect` in the status bar on any click.
+
+**What this round got right that the last one did not**: it proved the instrument before trusting it.
+Three controls, each cheap, and the third one is what turned "the click is flaky" into "the click does
+not work, and the capture is fine". A harness that cannot tell you whether it is working will always
+produce a plausible answer.
+
+**State: the tab click is UNVERIFIED and, as far as this harness can see, not working.** The keyboard
+half of the app is verified and unaffected.
