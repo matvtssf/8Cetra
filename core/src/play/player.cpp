@@ -1202,14 +1202,26 @@ void Player::apply(const Cue& cue) noexcept {
       // the pitch the note would have had, or the bend arrives somewhere the player would not have
       // played.
       if (cue.slur) {
+        // THE PITCH MUST BE COMPUTED EXACTLY AS THE NORMAL NOTE-ON WOULD, ON WHICHEVER PATH APPLIES.
+        //
+        // The first version of this used the PREVIEW formula unconditionally and behind a `bank_` guard,
+        // which was wrong twice over: with a real bank it applied the wrong formula, and with no bank it
+        // set NOTHING - so the retrigger was suppressed (the note did not re-attack, which is what the
+        // tests checked) while the pitch never moved. The melody came out on the previous note's pitch.
+        //
+        // Measured, not reasoned: a slurred key-60 -> key-72 pair rendered 392.5 Hz then 397.5 Hz, a
+        // ratio of 1.01 where an octave is 2.00. THE SLUR HAD NEVER WORKED. Three earlier checks and an
+        // A/B on a real song all passed, because none of them looked at pitch - and a note that does not
+        // retrigger is not a slur, it is a tied note.
+        const std::size_t artIndex = programOfTrack_[cue.track];
         if (bank_ && !bank_->empty()) {
-          const std::size_t artIndex = programOfTrack_[cue.track];
-          const PreviewInstrument& inst = instruments[artIndex];
-          voice.pitch = pitchFor(cue.a, inst, sampleRate_);
-          // Keep the modulation base in step, or a vibrato would bend from the pitch of the note BEFORE
-          // the slur and drag the whole phrase out of tune.
-          voiceBasePitch_[cue.track] = voice.pitch;
+          voice.pitch = bank_->pitchFor(cue.a, artIndex);
+        } else {
+          voice.pitch = pitchFor(cue.a, instruments[artIndex], sampleRate_);
         }
+        // Keep the modulation base in step, or a vibrato would bend from the pitch of the note BEFORE
+        // the slur and drag the whole phrase out of tune.
+        voiceBasePitch_[cue.track] = voice.pitch;
         break;
       }
       // A drum note is not a pitch: 0xEC switches the track onto a kit, the octave is ignored, and

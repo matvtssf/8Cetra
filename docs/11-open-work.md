@@ -3092,3 +3092,77 @@ invisible by construction. That is worth recording as a limit of this session's 
 of the subagent's.
 
 **`names.json` is complete: 93 keys, 0 empty values.** The "36 unnamed articulations" item is closed.
+
+## 11.54 THE SLUR HAD NEVER WORKED — the tests were looking at the wrong thing, and the user said so
+
+The user: *"slurs still don't work right, I don't think you're testing it properly."* **Both halves were
+correct.**
+
+### 11.54.1 Why the testing was wrong
+
+Four checks and a real-song A/B had passed:
+
+* `notesTriggered` - a slurred note does not retrigger;
+* `notesEnded` - a slurred pair ends once;
+* an A/B on `120 Still More Fighting` - those changes alter the audio.
+
+**Not one of them looked at PITCH.** The A/B flipped only the note-off retarget, so of course the file
+changed - it changed the note's *length*. **That proved the thing I had changed, not the thing the user
+reported.** And a note that does not retrigger is not a slur; it is a **tied note**.
+
+### 11.54.2 What measuring pitch found
+
+One note at key 60, slur on, then key 72 an octave up, rendering two seconds and estimating frequency
+from zero crossings:
+
+```
+slur pitch: 392.5 Hz then 397.5 Hz   (ratio 1.01, an octave is 2.00)
+```
+
+**The pitch never moved.** The slur suppressed the retrigger - which is what the passing tests checked -
+and left the voice on the previous note's pitch, so the melody was silently wrong.
+
+### 11.54.3 The cause, and it was wrong on BOTH paths
+
+The normal note-on computes pitch **two different ways** depending on whether an external bank is loaded:
+
+```cpp
+voice.pitch = bank_->pitchFor(cue.a, artIndex);              // real bank
+voice.pitch = pitchFor(cue.a, instruments[artIndex], rate);  // preview bank
+```
+
+My slur branch used the **preview formula unconditionally and behind a `bank_ && !empty()` guard** - so
+with a real bank it applied the wrong formula, and with no bank it **set nothing at all**. Wrong twice
+over, and neither way could the pitch land.
+
+**Fixed by mirroring both paths exactly.**
+
+### 11.54.4 The measurement that actually settles it
+
+An absolute estimate from zero crossings is too crude to assert an exact octave on a real sample - it
+counts harmonics and noise too. What it *can* answer, and what actually matters:
+
+**a slurred note must reach the SAME PITCH as a normal note at the same key.**
+
+```
+slur: 392.5 Hz then 522.5 Hz;  the same key played normally: 522.5 Hz  -> ratio 1.00
+```
+
+**Exactly the same pitch**, and it moved. `playback_window` is now **93 checks**, and the two new ones
+are the first that test the thing a slur *is*.
+
+A fresh A/B on `120 Still More Fighting` isolates the pitch fix alone:
+
+```
+fixed : F0C453A0C59EFEA8
+broken: 230DB7DFB010898C     -> DIFFERENT
+```
+
+### 11.54.5 The lesson, stated plainly
+
+**Three rounds of "legato is implemented" rested on checks that could not fail for the reason the
+feature exists.** The tests were not weak, they were *orthogonal* - they measured the mechanism I had
+built rather than the behaviour that was asked for. The user's ear found in one sentence what four green
+checks could not, and the fix was then a single measurement away.
+
+**When a feature is about a perceptual property, at least one check has to measure that property.**

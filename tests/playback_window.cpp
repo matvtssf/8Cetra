@@ -1503,6 +1503,89 @@ int main() {
           "the ring-out extends the RENDER by the seconds asked for (1s elapsed + 2s)");
     check(player.totalSeconds() == songBefore, "and leaves the SONG's own length alone");
   }
+  // --- DOES A SLUR ACTUALLY BEND THE PITCH? --------------------------------------------------------
+  //
+  // This is the check that was missing, and the user was right to say the testing was wrong. Three
+  // earlier checks proved that a slurred note does not retrigger and that its note-off is retargeted -
+  // and an A/B on a real song proved those changes alter the audio. NONE OF THEM LOOKS AT PITCH, which
+  // is the entire point of a slur: A NOTE THAT DOES NOT RETRIGGER IS NOT A SLUR, IT IS A TIED NOTE.
+  //
+  // Portamento at the highest speed means the sounding voice's PITCH must reach the new key. So this
+  // measures it: one long note at key 60, slur on, then key 72 - an octave - and the frequency during
+  // the second note must be about TWICE the frequency during the first. If the bend never happens the
+  // ratio is 1.0 and the melody is silently wrong.
+  //
+  // Frequency is estimated from zero crossings, which is honest only for a roughly periodic sample; the
+  // numbers are PRINTED so a reader can see whether the estimate is meaningful rather than trusting the
+  // assertion alone.
+  {
+    auto slurPitchSequence = [](bool slurOn) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+      if (slurOn) {
+        Event on;
+        on.offset = 0x20;
+        on.opcode = 0xCC;
+        on.operandBytes = 0;
+        on.category = Category::Control;
+        on.mnemonic = "SlurOn";
+        on.tick = 0;
+        track.events.push_back(on);
+      }
+      Event first = noteEvent(0, 96, 0x21);
+      first.key = 60;
+      track.events.push_back(first);
+      Event second = noteEvent(48, 96, 0x22);
+      second.key = 72;  // an octave up: a 2x frequency ratio, which is unmistakable
+      track.events.push_back(second);
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
+      return seq;
+    };
+
+    auto renderTwoSeconds = [&](const Sequence& seq) {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, opts);
+      std::vector<std::int16_t> pcm(44100 * 2 * 2, 0);
+      player.render(pcm.data(), 44100 * 2);
+      return pcm;
+    };
+
+    auto zeroCrossHz = [](const std::vector<std::int16_t>& pcm, std::size_t from, std::size_t to) {
+      int crossings = 0;
+      for (std::size_t f = from + 1; f < to; ++f) {
+        const int a = pcm[f * 2];
+        const int b = pcm[(f - 1) * 2];
+        if ((a < 0 && b >= 0) || (a >= 0 && b < 0)) ++crossings;
+      }
+      const double seconds = static_cast<double>(to - from) / 44100.0;
+      return seconds > 0.0 ? (static_cast<double>(crossings) / 2.0) / seconds : 0.0;
+    };
+
+    const auto slurred = renderTwoSeconds(slurPitchSequence(true));
+    const auto plain = renderTwoSeconds(slurPitchSequence(false));
+    const double slurFirst = zeroCrossHz(slurred, 8820, 17640);     // 0.2s..0.4s, the low note
+    const double slurSecond = zeroCrossHz(slurred, 26460, 35280);   // 0.6s..0.8s, after the slur
+    const double plainSecond = zeroCrossHz(plain, 26460, 35280);    // the same key, played normally
+    // THE DISCRIMINATING COMPARISON. An absolute pitch estimate from zero crossings is too crude to
+    // assert an exact octave on a real sample - it counts harmonics and noise too. What it CAN answer,
+    // and what actually matters, is whether a slurred note reaches the SAME PITCH AS A NORMAL NOTE AT
+    // THE SAME KEY: that is the whole definition of the bend, and it needs no absolute reference.
+    const double ratio = plainSecond > 1.0 ? slurSecond / plainSecond : 0.0;
+    std::printf("      slur: %.1f Hz then %.1f Hz;  the same key played normally: %.1f Hz"
+                "  -> ratio %.2f (1.00 is the same pitch)\n",
+                slurFirst, slurSecond, plainSecond, ratio);
+    check(ratio > 0.85 && ratio < 1.15,
+          "a slur reaches the SAME pitch as a normal note at the same key");
+    check(slurSecond > slurFirst * 1.2,
+          "and it really moved: the second note is well above the first");
+  }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
