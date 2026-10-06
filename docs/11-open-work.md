@@ -4660,3 +4660,34 @@ read for the layer above.
    "TODO: confirm the actual logic. This is simply a guess."** Verify it separately, after step 3.
 
 Steps 1-3 need no guesswork. Step 4 does.
+
+### 15.6 FF7 HAS NO INSTRUMENT POINTER TABLE - measured, by elimination
+
+`AkaoInstrSet::parseInstrPointers` describes a 16-entry `u16` pointer table at `instrSetOff`, with
+instrument data at `instrSetOff + 0x20 + ptr` and a `0xFFFF` terminator. **I probed the song's own overlay
+for it and there is no such table.**
+
+The first probe was worthless and worth recording as such: filtering on "`+0x00 < 0x80` and
+`keyLow <= keyHigh`" matched **ordinary ASCII text**, and 26 candidate positions, all of them the PS-X EXE
+header's `Sony Computer Entertainment...` region string. **A filter that plausible bytes satisfy is not a
+filter.**
+
+The second probe applied INVARIANTS THE FORMAT GUARANTEES rather than "bytes that look plausible":
+every region's `+0x00` must be an articulation ID inside the bank's 0..92 window, the regions must TILE the
+keyboard (first `keyLow == 0`, none inverted, none past 0x7F), and an instrument needs at least two
+regions. **RESULT: ZERO candidates across the whole overlay.**
+
+**THEREFORE FF7 TAKES THE OTHER PATH.** `AkaoInstrSet` has a second constructor taking
+`custom_instrument_addresses` and `drum_instrument_addresses`, which adds instruments at EXPLICIT
+addresses with no table at all - so those addresses are collected from where the driver references them,
+and **step 1 is a read of `AkaoFormat.cpp`'s collection construction and `AkaoColl`, which is where the
+`AkaoInstrDatLocation` (instrAllOffset, instrDatOffset, numArticulations, startingArticulationId) is
+built.** Not `AkaoSeq.cpp`'s header. That is a narrowing, which is what a probe is for.
+
+### 15.7 THE LESSON FROM TWENTY ROUNDS ON ONE BUG
+
+Eight candidate mechanisms were eliminated by measurement and **all eight were correct**. The root cause
+was a layer ABOVE every one of them: an indirection between "which program" and "which sample" that no
+probe was aimed at. **When every candidate comes back clean, the thing to question is not the next
+candidate but the LEVEL you are searching at.** Every measurement below the indirection told the truth -
+that the code below it was fine.
