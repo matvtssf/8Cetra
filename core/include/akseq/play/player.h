@@ -278,7 +278,17 @@ class Player {
     Program, Adsr, Drum, NoteOff, NoteOn, Volume, Pan, Tempo,
     // Modulation. Appended rather than inserted: the enum order IS the within-frame application
     // order, and the note ordering above it is deliberate and load-bearing.
-    Vibrato, VibratoOff, Tremolo, TremoloOff
+    //
+    // Vibrato and Tremolo carry the DELAY (folded into the cue's frame), the RATE and the SHAPE.
+    // VibratoDepth and TremoloDepth carry the DEPTH, and are separate cues because they are separate
+    // opcodes: 0xB4/0xB8 have three operands and 0xB5/0xB9 have one.
+    //
+    // This distinction was got wrong at first, and the census that settled it is in docs/10. In short:
+    // 0xB4's third operand was being read as the depth, which both discarded the modulator shape and
+    // let a shape index - 6, in 976 of 1077 vibrato events - overwrite the real depth of 10 that
+    // arrives separately in 0xB5. The counts are what give it away: 0xB4 fires 1077 times and 0xB5
+    // 1075 times, paired, and a third operand that were the depth would make 0xB5 redundant.
+    Vibrato, VibratoOff, Tremolo, TremoloOff, VibratoDepth, TremoloDepth
   };
 
   struct Cue {
@@ -374,8 +384,19 @@ class Player {
     bool vibrato = false;
     bool tremolo = false;
     double rateHz = 5.0;
-    double depth = 0.0;       // in sixteenths
+    // Separate depths, because they arrive in separate opcodes - 0xB5 for vibrato and 0xB9 for
+    // tremolo - and sharing one field meant whichever came last silenced the other. Tremolo is rare
+    // in the FF7 set (9 events against 1077) but it is still wrong to let it overwrite a vibrato
+    // depth, and vice versa.
+    double vibratoDepth = 0.0;  // in sixteenths of a semitone
+    double tremoloDepth = 0.0;  // in sixteenths of full scale
     double startSeconds = 0.0;
+    // The modulator SHAPE, as the driver's 0xB4/0xB8 third operand. Carried rather than ignored: the
+    // values actually used across the FF7 set are 6 (976 of 1077 vibrato events), then 1, 5, 0 and 10,
+    // and what those select is not yet known - docs/10 records that as an open question rather than
+    // a guess. Every shape currently renders as a sine.
+    int vibratoShape = 6;
+    int tremoloShape = 6;
   };
   std::vector<Modulation> modulation_;
   // The unmodulated pitch and per-side volume of each track's current note, so modulation applies

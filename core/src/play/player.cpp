@@ -477,22 +477,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // simply placed later. That keeps the payload to rate and depth, which is all the two `a`
         // and `b` fields hold, and it means the delay is converted to frames through the tempo map
         // like every other tick-to-frame conversion in this file.
-        case 0xB4:  // Vibrato: delay, rate, depth
+        // 0xB4 Vibrato: delay, rate, SHAPE. Not depth - the depth arrives in 0xB5, and reading the
+        // shape as a depth both lost the shape and overwrote the real depth. docs/10 has the census.
+        case 0xB4:
           cues_.push_back(Cue{frameOf(e.tick + std::max<int>(e.raw[0], 0)), CueKind::Vibrato, track,
                               e.raw[1], e.raw[2]});
           break;
-        case 0xB5:  // Vibrato depth alone
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::Vibrato, track, 0, e.raw[0]});
+        case 0xB5:  // Vibrato depth, on its own
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::VibratoDepth, track, e.raw[0], 0});
           break;
         case 0xB6:  // Vibrato off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::VibratoOff, track, 0, 0});
           break;
-        case 0xB8:  // Tremolo: delay, rate, depth
+        // 0xB8 Tremolo: delay, rate, SHAPE - the same three operands as vibrato, and the same
+        // correction applies: the depth is 0xB9's, not this one's.
+        case 0xB8:
           cues_.push_back(Cue{frameOf(e.tick + std::max<int>(e.raw[0], 0)), CueKind::Tremolo, track,
                               e.raw[1], e.raw[2]});
           break;
-        case 0xB9:  // Tremolo depth alone
-          cues_.push_back(Cue{frameOf(e.tick), CueKind::Tremolo, track, 0, e.raw[0]});
+        case 0xB9:  // Tremolo depth, on its own
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloDepth, track, e.raw[0], 0});
           break;
         case 0xBA:  // Tremolo off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloOff, track, 0, 0});
@@ -665,20 +669,28 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
   Modulation& m = modulation_[cue.track];
   switch (cue.kind) {
     case CueKind::Vibrato:
-      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
+      // a is the rate, b is the SHAPE. The depth is deliberately NOT touched here: it belongs to the
+      // separate 0xB5 cue, and setting it from this one was the bug docs/10 describes.
       if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      if (cue.b > 0) m.vibratoShape = cue.b;
       m.vibrato = true;
       // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
       m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      break;
+    case CueKind::VibratoDepth:
+      if (cue.a > 0) m.vibratoDepth = static_cast<double>(cue.a);
       break;
     case CueKind::VibratoOff:
       m.vibrato = false;
       break;
     case CueKind::Tremolo:
-      if (cue.b > 0) m.depth = static_cast<double>(cue.b);
       if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      if (cue.b > 0) m.tremoloShape = cue.b;
       m.tremolo = true;
       m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      break;
+    case CueKind::TremoloDepth:
+      if (cue.a > 0) m.tremoloDepth = static_cast<double>(cue.a);
       break;
     case CueKind::TremoloOff:
       m.tremolo = false;
@@ -719,7 +731,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     const double wave = std::sin(6.283185307179586 * m.rateHz * since);
     if (m.vibrato && voiceBasePitch_[t] > 0) {
       // depth is in sixteenths of a semitone.
-      const double semitones = (m.depth / 16.0) * scale * wave;
+      const double semitones = (m.vibratoDepth / 16.0) * scale * wave;
       const double ratio = std::pow(2.0, semitones / 12.0);
       const double pitched =
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
@@ -728,7 +740,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     if (m.tremolo) {
       // depth is in sixteenths of full scale, and the dip is one-sided: tremolo goes quiet, never
       // louder than the note.
-      const double dip = std::clamp((m.depth / 16.0) * scale * (1.0 - wave) * 0.5, 0.0, 1.0);
+      const double dip = std::clamp((m.tremoloDepth / 16.0) * scale * (1.0 - wave) * 0.5, 0.0, 1.0);
       const double keep = 1.0 - dip;
       voice.volumeLeft.level = static_cast<std::int32_t>(
           std::clamp(static_cast<double>(voiceBaseLeft_[t]) * keep, 0.0,
@@ -879,6 +891,8 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::VibratoOff:
     case CueKind::Tremolo:
     case CueKind::TremoloOff:
+    case CueKind::VibratoDepth:
+    case CueKind::TremoloDepth:
       applyModulationCue(cue);
       break;
     case CueKind::Drum:
@@ -977,6 +991,8 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::VibratoOff:
       case CueKind::Tremolo:
       case CueKind::TremoloOff:
+      case CueKind::VibratoDepth:
+      case CueKind::TremoloDepth:
         applyModulationCue(cue);
         break;
       case CueKind::NoteOn:

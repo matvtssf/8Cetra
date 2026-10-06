@@ -154,7 +154,7 @@ Sequence tiedNoteSequence() {
 
 // One long note, optionally with a vibrato in front of it. The note is 480 ticks - five seconds at
 // 120 bpm - so the LFO has room to move.
-Sequence sustainedSequence(int modulationOpcode) {  // 0 = none, 0xB4 = vibrato, 0xB8 = tremolo
+Sequence sustainedSequence(int modulationOpcode, bool withDepth = true) {  // 0 = none, 0xB4 = vibrato, 0xB8 = tremolo
   Sequence seq;
   seq.ppqn = 48;
   seq.length = 4096;
@@ -170,9 +170,27 @@ Sequence sustainedSequence(int modulationOpcode) {  // 0 = none, 0xB4 = vibrato,
     v.mnemonic = modulationOpcode == 0xB4 ? "Vibrato" : "Tremolo";
     v.tick = 0;
     v.raw[0] = 0;   // delay, in ticks: none
-    v.raw[1] = 5;   // rate, in Hz
-    v.raw[2] = 12;  // depth, in sixteenths
+    v.raw[1] = 5;   // rate
+    // The third operand is the modulator SHAPE, not the depth. This helper used to put the depth
+    // here, which is the misconception docs/10 records - and it made the vibrato test pass while the
+    // real vibrato depth was being overwritten by a shape index.
+    v.raw[2] = 6;
     track.events.push_back(v);
+
+    // The depth arrives in its OWN opcode. Real songs pair them: across the FF7 set 0xB4 fires 1077
+    // times and 0xB5 1075 times. `withDepth = false` models a song that sets a shape and a rate but
+    // never a depth, which is the case that must remain silent.
+    if (withDepth) {
+      Event d;
+      d.offset = 0x21;  // distinct from the other events: the same offset twice made the depth vanish
+      d.opcode = static_cast<std::uint8_t>(modulationOpcode == 0xB4 ? 0xB5 : 0xB9);
+      d.operandBytes = 1;
+      d.category = Category::Control;
+      d.mnemonic = modulationOpcode == 0xB4 ? "VibratoDepth" : "TremoloDepth";
+      d.tick = 0;
+      d.raw[0] = 12;  // depth, in sixteenths
+      track.events.push_back(d);
+    }
   }
   Event note = noteEvent(0, 480, modulationOpcode != 0 ? 0x23 : 0x20);
   note.duration = 478;
@@ -625,6 +643,22 @@ int main() {
     std::printf("      %zu of %zu samples changed by the vibrato\n", differs, plain.size());
     check(rms(plain, 0, total) > 0.0, "the sustained note makes a sound at all");
     check(differs > 0, "adding a vibrato event changes the rendered samples");
+
+    // And the corrected model's own guard: a rate and a shape with NO depth must be silent. Before the
+    // fix this test could not exist, because 0xB4's shape operand was being used as the depth - so a
+    // song that set only a shape still modulated, and the real depth from 0xB5 was overwritten.
+    std::vector<std::int16_t> shapeOnly(total * 2, 0);
+    {
+      akseq::play::Player player(sustainedSequence(0xB4, false), options);
+      player.render(shapeOnly.data(), total);
+    }
+    std::size_t shapeOnlyDiffers = 0;
+    for (std::size_t i = 0; i < plain.size(); ++i) {
+      if (plain[i] != shapeOnly[i]) ++shapeOnlyDiffers;
+    }
+    std::printf("      %zu of %zu samples changed by a rate and shape with no depth\n",
+                shapeOnlyDiffers, plain.size());
+    check(shapeOnlyDiffers == 0, "a vibrato rate and shape with no depth modulate nothing");
 
     std::vector<std::int16_t> chunked(total * 2, 0);
     {
