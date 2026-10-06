@@ -24,6 +24,10 @@ namespace {
 // Source: VGMTrans `DELTA_TIME_TABLE`.
 constexpr std::array<std::uint16_t, 11> kDeltaTimeTable{192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
 
+// The octave a drum kit's note bytes are fixed to. VGMTrans, `AkaoTrack::readEvent`: a drum note is
+// `drum_octave * 12 + note / 11`, with `drum_octave = 2`, regardless of the octave register.
+constexpr int kDrumOctave = 2;
+
 struct OpInfo {
   const char* mnemonic;  // nullptr => VGMTrans maps this byte to EVENT_UNIMPLEMENTED
   Category category;
@@ -179,6 +183,9 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
   bool sawOctave = false;
   bool slur = false;
   bool legato = false;
+  // 0xEC DrumOn / 0xED DrumOff, sticky per track like every other driver register. It changes how a
+  // note byte becomes a key - see the drum rule at the note site below.
+  bool drum = false;
   std::uint8_t lastDeltaTime = 0;
   std::uint8_t oneTimeDeltaTime = 0;
   std::uint8_t deltaTimeOverwrite = 0;
@@ -245,7 +252,17 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
         e.category = Category::Note;
         e.mnemonic = "Note";
         e.duration = duration;
-        e.key = octave * 12 + (op / 11);
+        // THE DRUM RULE. On a drum track the note byte does NOT select a pitch by octave: a drum kit
+        // ignores the octave register and maps the twelve relative keys onto its twelve records, so the
+        // key is `24 + note/11` - fixed octave 2 - whatever 0xA5/0xA6/0xA7 last said. Provenance:
+        // VGMTrans `AkaoTrack::readEvent`, `if (version <= VERSION_2) key = drum ? 24 + rel : octave*12 + rel`.
+        //
+        // This was unconditional `octave * 12 + note / 11`, which put every drum note one or two octaves
+        // out whenever the track had set an octave: measured against the reference, 23 of the 90 files
+        // diverged and EVERY divergence was a drum note, off by a whole 12 or 24. Playback survived it by
+        // accident - the player reads `key % 12` for its drum records - but the piano roll, the editor
+        // and any MIDI export took the key as absolute and displayed and edited the wrong pitch.
+        e.key = drum ? kDrumOctave * 12 + (op / 11) : octave * 12 + (op / 11);
         if (!sawOctave) ++track.notesBeforeOctave;
       }
 
@@ -372,6 +389,9 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
       case 0xCD: slur = false; break;
       case 0xD0: legato = true; break;
       case 0xD1: legato = false; break;
+
+      case 0xEC: drum = true; break;   // DrumOn: the kit's keys ignore the octave register
+      case 0xED: drum = false; break;  // DrumOff: back to pitched notes
 
       case 0xEE:  // unconditional: always taken
         e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + e.signedOperand);
