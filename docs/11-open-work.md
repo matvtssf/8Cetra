@@ -3026,3 +3026,26 @@ the application.
 * move the **Folder** button onto the **Song list** tab;
 * the smoke test still spends 7 of its 53 steps on the inline tempo field and covers none of the features
   added since - loop blocks, slurs, the ring-out, the instrument panel.
+
+## 11.52 The Folder button and the file list move onto the Song list tab, below the header
+
+The user: *"Move the file list below the pane that shows the song name. Make it shorter. Move the Folder
+button to the Song list tab."*
+
+Both were wrong in the same way - the Song list tab was the only tab whose contents were somewhere else:
+
+* **the list started at y=10**, which is *inside* the header, so it sat under the pane that names the
+  song rather than below it;
+* **the Folder button was a bar pinned to the bottom of the sidebar**, as far from the songs it chooses
+  as the column allows, and drawn on every tab rather than the one it belongs to.
+
+Now, on the SONGS tab: the Folder button sits directly above the list, both below the header, and the
+list is **capped at 300 pixels** rather than filling the column. The old sidebar bar is gone.
+
+**The rectangles are set in `layoutSidebar`, not while painting**, and that is deliberate: this project
+has paid more than once for drawing one rectangle and hit-testing another. On any other tab
+`folderRect` is set to `{0, 0, -1, -1}` - an **inverted** rectangle, which cannot be hit. A `{0,0,0,0}`
+one would be, by a click at the origin.
+
+Verified by capture: Folder above the list, list below the title and transport ribbon, capped, with the
+song detail still beside it. Gate green, zero warnings.

@@ -789,9 +789,34 @@ void layoutSidebar(HWND hwnd) {
   const int bottom =
       std::max(static_cast<int>(rc.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
 
+  if (g_app.sidebarTab == 0) {
+    // THE SONGS TAB: the FOLDER BUTTON and the file list, both BELOW the header that names the song, and
+    // the list deliberately SHORT rather than filling the column.
+    //
+    // Both used to be wrong. The list started at y=10, which is inside the header, so it sat under the
+    // pane that names the song; and the folder control was a bar pinned to the bottom of the sidebar, as
+    // far from the songs it chooses as the column allows. The rectangles are set HERE, in layout, rather
+    // than while painting - this project has paid more than once for drawing one rectangle and
+    // hit-testing another.
+    ShowWindow(g_app.list, SW_SHOW);
+    const int bodyLeft = kSidebarWidth + 12;
+    const int buttonTop = kHeaderHeight + 8;
+    g_app.folderRect = RECT{bodyLeft, buttonTop, bodyLeft + 190, buttonTop + 28};
+    const int listTop = buttonTop + 28 + 10;
+    const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
+    const int width = std::max(mid - kSidebarWidth - 20, 80);
+    const int listHeight = std::min(std::max(bottom - listTop, 60), 300);
+    SetWindowPos(g_app.list, nullptr, bodyLeft, listTop, width, listHeight,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    return;
+  }
+
+  // Any other tab: the button is not ours to draw, and an EMPTY-INVERTED rectangle cannot be hit. A
+  // {0,0,0,0} one would be, by a click at the origin.
+  g_app.folderRect = RECT{0, 0, -1, -1};
+
   if (g_app.sidebarTab != 2) {
-    // Tabs 0 and 1 own the BODY: the list takes its left half, beside the detail. The tab strip keeps
-    // the left column, which is what makes the tab identifiable at a glance while its content has room.
+    // Tab 1 keeps the list in the body's left half, beside its detail.
     ShowWindow(g_app.list, SW_SHOW);
     const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
     const int width = std::max(mid - kSidebarWidth - 20, 80);
@@ -1898,6 +1923,18 @@ void drawApp(HWND hwnd, HDC target) {
   // is data the app already holds - the decoded tag, the tempo map, the loop, the bank - and none of
   // it had anywhere to be read.
   if (g_app.sidebarTab == 0) {
+    // The Folder button, on the tab whose songs it chooses. Drawn from g_app.folderRect, which
+    // layoutSidebar sets, so this and the hit-test cannot drift apart.
+    {
+      HBRUSH fb = CreateSolidBrush(RGB(44, 48, 62));
+      FillRect(target, &g_app.folderRect, fb);
+      DeleteObject(fb);
+      SetTextColor(target, RGB(196, 206, 224));
+      RECT lr{g_app.folderRect.left + 10, g_app.folderRect.top, g_app.folderRect.right - 8,
+              g_app.folderRect.bottom};
+      DrawTextW(target, toWide(akseq::loc::tr("action.folder")).c_str(), -1, &lr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
     RECT bounds{};
     GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &bounds);
     const int bottom = std::max(
@@ -2124,23 +2161,9 @@ void drawApp(HWND hwnd, HDC target) {
     }
   }
 
-  // The folder button, at the bottom of the sidebar. Without it a collection can only be chosen on the
-  // command line, which is no way to open an application.
-  {
-    RECT bar{0, height - kTransportHeight - kFolderBarHeight, kSidebarWidth, height - kTransportHeight};
-    HBRUSH bb = CreateSolidBrush(RGB(22, 25, 32));
-    FillRect(target, &bar, bb);
-    DeleteObject(bb);
-    g_app.folderRect = RECT{12, bar.top + 5, kSidebarWidth - 12, bar.bottom - 5};
-    HBRUSH fb = CreateSolidBrush(RGB(44, 48, 62));
-    FillRect(target, &g_app.folderRect, fb);
-    DeleteObject(fb);
-    SetTextColor(target, RGB(196, 206, 224));
-    const std::string label = akseq::loc::tr("action.folder");
-    RECT lr{20, g_app.folderRect.top, kSidebarWidth - 20, g_app.folderRect.bottom};
-    DrawTextW(target, toWide(label).c_str(), -1, &lr,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  }
+  // The folder button is NOT drawn here any more: it belongs on the Song list tab, beside the songs it
+  // chooses, and layoutSidebar gives it a rectangle only while that tab is showing. Drawing it in the
+  // sidebar put it as far from the songs as the column allows, on every tab.
   SelectObject(target, oldFont);
   DeleteObject(smallFont);
 
