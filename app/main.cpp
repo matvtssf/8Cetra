@@ -482,11 +482,15 @@ bool loadSong(int index) {
   g_app.current = index;
   g_app.sourcePath = file;
   // A new song starts with its own mix: the faders are per track, and carrying one song's settings
-  // onto another would silently alter music the user never touched.
+  // onto another would silently alter music the user never touched. The same goes for MUTE - and that
+  // one is worse than it looks, because a muted channel is not obviously muted: the song simply plays
+  // with a part missing, which reads as the song being broken.
   for (int t = 0; t < 64; ++t) {
     g_app.trackGain[t] = -1;
     g_app.trackPan[t] = -1;
   }
+  g_app.mutedMask = 0;
+  g_app.soloTrack = -1;
   g_app.flattened = program.value.image;  // kept for the export's overlay
   g_app.selectedTrack = -1;
   g_app.statusMessage.clear();
