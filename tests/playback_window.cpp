@@ -875,6 +875,98 @@ int main() {
     check(betweenPlayers == 0, "two players from the same sequence agree");
   }
 
+  std::printf("[14] the player triggers every note the sequence contains\n");
+  {
+    // THE DIRECT TEST OF "notes cutting off", and it has to be here rather than through the CLI.
+    //
+    // Three command-line attempts at this all failed, each in a different way: a whole-song count
+    // against a 12-second window; then a whole-window count whose model side came from `--disasm`,
+    // which caps its output at 825 lines and was standing in for "the first 825 events"; and a
+    // PowerShell parsing bug that turned every count into null. Every CLI source of a model count is
+    // capped, windowed, or looping, and the render side repeats.
+    //
+    // Here the sequence is built by hand, the window is derived from the player itself, looping is off
+    // by construction, and BOTH counts come from the same object. If a note can be dropped, this is
+    // where it shows.
+    Sequence seq = sustainedSequence(0);
+    // ONE note would make this test nearly unfailable, which is the thing to avoid. So the fixture is
+    // filled out: notes at tick 0, across the middle, at the very last tick the sequence allows, at
+    // both ends of the key range, with short and long holds, and interleaved with TIES. A tie is not a
+    // note - it has no key and only pushes the pending note-off later - so the model count below uses
+    // the same rule the cue builder does, key >= 0.
+    std::uint32_t offset = 0x200;
+    auto addNote = [&](std::int32_t tick, int key, std::int32_t duration) {
+      Event n;
+      n.offset = offset++;
+      n.opcode = 0x18;
+      n.operandBytes = 0;
+      n.category = Category::Note;
+      n.mnemonic = "Note";
+      n.tick = tick;
+      n.key = key;
+      n.duration = duration;
+      seq.tracks[0].events.push_back(n);
+    };
+    auto addTie = [&](std::int32_t tick) {
+      Event t;
+      t.offset = offset++;
+      t.opcode = 0x86;  // tie: extends the previous note, and must NOT count as one of its own
+      t.operandBytes = 0;
+      t.category = Category::Note;
+      t.mnemonic = "Tie";
+      t.tick = tick;
+      t.key = -1;
+      t.duration = 48;
+      seq.tracks[0].events.push_back(t);
+    };
+
+    const std::int32_t lastTick = static_cast<std::int32_t>(seq.length / 48) - 1;
+    addNote(0, 60, 48);           // first possible tick
+    addNote(48, 72, 24);
+    addTie(72);                   // a tie in the middle of a held note
+    addTie(120);
+    addNote(200, 36, 480);        // a long low note
+    addNote(400, 96, 12);         // the top of the range, very short
+    for (int i = 0; i < 24; ++i) addNote(600 + i * 37, 48 + (i % 24), 20);  // a dense run
+    addNote(lastTick * 48, 64, 48);  // the last tick the sequence allows
+    std::size_t notesInModel = 0;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.category == Category::Note && e.key >= 0) ++notesInModel;
+      }
+    }
+    check(notesInModel > 20, "the fixture is dense enough for this test to mean something");
+
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    akseq::play::Player player(seq, options);
+    player.setLooping(false);  // one pass, so the two counts are comparable
+    // Enough frames for the whole song plus a second, so a note on the very last tick still fires.
+    const std::size_t total =
+        static_cast<std::size_t>(std::max(player.totalSeconds(), 0.0) * 44100.0) + 44100;
+    std::vector<std::int16_t> pcm(total * 2, 0);
+    player.render(pcm.data(), total);
+
+    std::printf("      model %zu notes, triggered %llu, wraps %llu\n", notesInModel,
+                static_cast<unsigned long long>(player.notesTriggered()),
+                static_cast<unsigned long long>(player.loopCount()));
+    check(player.loopCount() == 0, "looping is off, so this is exactly one pass");
+    check(player.notesTriggered() == notesInModel,
+          "every note in the sequence was triggered, and none twice");
+
+    // NEGATIVE CONTROL. The assertion above is only worth something if it can fail, so the same
+    // sequence is rendered through HALF its window and the count must come out LOWER. If a future bug
+    // made notesTriggered() report something unrelated to the render, this catches it.
+    akseq::play::Player half(seq, options);
+    half.setLooping(false);
+    std::vector<std::int16_t> halfPcm((total / 2) * 2, 0);
+    half.render(halfPcm.data(), total / 2);
+    std::printf("      half a window: %llu notes (the full pass had %zu)\n",
+                static_cast<unsigned long long>(half.notesTriggered()), notesInModel);
+    check(half.notesTriggered() < notesInModel,
+          "a half-length render triggers FEWER notes, so the count tracks the render");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

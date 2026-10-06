@@ -410,9 +410,24 @@ the sequence. 138 lines-worth of notes against 2767 actually triggered.
 
 The third attempt is the one that has to be done differently rather than repeated. **The counts cannot
 be compared through the CLI**, because every source of a model count is either capped, windowed, or
-looping, and the render side already repeats. The right place is a **unit test**, where the sequence is
-built by hand, the window is exact, looping is off by construction, and `notesTriggered()` can be
-compared with the number of notes the fixture was given. That test has not been written.
+looping, and the render side already repeats. So it went to a **unit test** instead, where the sequence
+is built by hand, the window is derived from the player, looping is off by construction, and both counts
+come from the same object.
+
+**IT HAS NOW BEEN ANSWERED, AND THE ANSWER IS CLEAR.** `tests/playback_window.cpp` section [14] builds a
+30-note fixture with the cases that would break a counter if anything did — a note at tick 0, a note at
+the last tick the sequence allows, keys at both ends of the range, short and long holds, a dense run,
+and interleaved ties — and renders one full pass:
+
+```
+      model 30 notes, triggered 30, wraps 0
+      half a window: 29 notes (the full pass had 30)
+```
+
+**Every note in the sequence is triggered, exactly once.** The second line is a negative control: the
+same sequence through **half** its window yields **fewer** notes, which proves the count tracks the
+render rather than being a constant. Without that line the assertion would be worth much less, and the
+first version of this test used the one-note fixture, where it was worth almost nothing.
 
 **So item (2) is still answered only by its specific causes** — the tie truncation and the pitch-counter
 wrap — and not by a direct count. Stating that plainly is better than the two tables above, both of
