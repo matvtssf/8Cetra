@@ -4578,3 +4578,47 @@ path and an `usesIndividualArts()` check for collections that carry their own ar
 first question is which path FF7 takes, not what the pointer table looks like.** Answer that before
 writing any code: an instrument table built for the wrong path would be a plausible-looking structure that
 changes nothing.
+
+### 15.3 THE ROOT CAUSE, CONFIRMED - and it has TWO symptoms
+
+`AkaoColl::loadMain()` from the reference shows the complete chain, and confirms FF7 uses the instrument set
+(`instrSets()[0]`, no custom-address special case):
+
+```
+program -> INSTRUMENT (instrset->instrs())
+        -> REGION, chosen by key (instr->regions())
+        -> ARTICULATION ID (rgn->artNum -> artIdToArtMap)
+        -> SAMPLE (setSampNum) and LOOP (setLoopInfo from art->loop_point)
+
+AND THE ENVELOPE IS A COMBINATION, not one or the other:
+  u16 adsr1 = art->ADSR1;
+  adsr1 &= ~0x7F00;
+  adsr1 |= (rgn->attackRate  & 0x7F) << 8;      // the REGION's attack rate
+  adsr2 &= ~0xFFDF;
+  adsr2 |= (rgn->sustainRate & 0x7F) << 6;      // the REGION's sustain rate
+  adsr2 |= (rgn->sustainMode & 0x07) << 13;     // the REGION's sustain mode
+  adsr2 |= (rgn->releaseRate & 0x1F);           // the REGION's release rate
+```
+
+**SO ONE MISSING LAYER PRODUCES BOTH OF THE USER'S SYMPTOMS:**
+
+1. **"offsetted samples ... playing full strings"** - we map program to articulation with
+   `program % articulationCount()` (`player.cpp:1393-1394`), skipping the instrument and its key-range
+   regions. A note plays whichever articulation shares its index with the program, not the one the
+   program's instrument selects by key. Wrong sample.
+2. **"with envelopes set"** - the envelope is the ARTICULATION's overridden by the REGION's attack,
+   sustain and release rates and its sustain mode. **We have no regions, so those four fields are
+   silently dropped** and we apply the articulation's `sl = 15`, which is `0x8000`, above the envelope
+   maximum, i.e. "hold at full". That is EXACTLY the flat level that was measured across the whole
+   second - and it is why the audio measurement said the envelope was correctly doing nothing.
+
+**WHY EIGHT MEASUREMENTS ALL CAME BACK CLEAN:** every one of them was taken BELOW the indirection. The
+sample offsets, the loop points, the ADPCM flag decode, the pitch derivation, the ADSR composition from
+eight fields - all correct, all verified against the reference field by field in 15.1. There was a whole
+layer above them that no measurement was touching, and every probe I aimed at the code under it reported
+the truth: that the code under it was fine.
+
+**THE CAVEAT, WHICH IS IN THE REFERENCE ITSELF:** the ADSR combination is marked
+`// TODO: confirm the actual logic. This is simply a guess.` The CHAIN and the SAMPLE SELECTION are
+documented and certain; the exact ENVELOPE OVERRIDE is VGMTrans' inference. Implement in that order and
+verify the sample fix on its own before touching the envelope.
