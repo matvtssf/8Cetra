@@ -5005,3 +5005,54 @@ the 128 articulations. **That is the choir, and it is the same gap as the wrong 
 
 **STEPS 1 AND 2 ARE THE CHOIR FIX AND ARE SELF-CONTAINED.** They need no new understanding, only a second
 `AkaoInstrDatLocation` - and the values are in the reference: `(0x158000, 0x196000, 53, 75)`.
+
+### 16.10 I WAS WRONG AGAIN, AND THE USER WAS RIGHT: THE CHOIR IS NOT IN THIS `_lib`
+
+16.8 and 16.9 said the choir was a second collection we simply do not read. **It is not there.** Reading the
+psflib's own image at the offsets the reference hard-codes:
+
+```
+CHOIR (OWA): samples 0x158000, articulations 0x196000, startId 53, count 75
+   art 53: spuStart 0x000000  spuLoop 0x000000  adsr [0,0,0,0,0,0,0,0]
+   art 54: ... all zero
+   75 of 75 records have a "clean" sustain-level byte - trivially, every byte is 0x00
+```
+
+**THE CHOIR COLLECTION IS ENTIRELY ZEROS. THE DATA IS NOT IN THIS `.psflib` AT ALL.**
+
+**SO THE USER'S FIRST INSTINCT WAS CORRECT AND MY CORRECTION WAS NOT:** "they might be in a different
+bank ... the PC version had the choir samples in its own soundfont". **The choir is a different bank, and it
+is not the one in the fixture.** VGMTrans having that loader COMMENTED OUT is consistent with this: the
+comment says "It is unlikely that any other song will load this sample collection in actual gameplay",
+which reads as a loader for collections that are not in the standard PSF.
+
+**AND A SECOND THING FELL OUT OF THE SAME PROBE, WHICH MATTERS MORE:**
+
+```
+first collection: samples 0xE0000
+   word at samples+0 = 0x0000   - correct, the documented sixteen zero bytes
+   word at artics+0  = 0x12E0046  - NOT 0x1010, and the records are GARBAGE:
+     art 0: spuStart 0x12E0046 spuLoop 0xFF1121F adsr [34,16,212,12,35,49,239,35]
+```
+
+**THE REFERENCE'S HARD-CODED `instrDatOffset = 0x156000` DOES NOT POINT AT THE ARTICULATION TABLE IN THIS
+FILE.** `0xE0000` is right - the sixteen zero bytes are there and `psfinfo` independently reports the sample
+section at `image + 0xE0010` - but `0x156000` lands on noise. **Our loader finds the articulation table
+STRUCTURALLY** (0x40-byte records, clean sustain-level nibble, plausible address ranges) and reports 93
+records, and **that is why it works while the reference's constant does not.** The structural search was
+the right call and should stay.
+
+**WHAT THIS MEANS FOR THE FIX:**
+
+* **The second-collection step of 16.9 is DROPPED** - there is nothing to read.
+* **`bUsesIndividualArts` (16.6) still stands** as the mechanism by which a song names articulations
+  directly, and it is worth implementing on its own merits.
+* **The wrong samples ("offsetted samples ... playing full strings") are STILL UNEXPLAINED** and remain the
+  open question. The choir and the wrong samples are NOT the same gap after all.
+* **The choir needs DATA, not code.** The user should be asked where the choir samples live - a different
+  psflib, a PC soundfont, or the FF7 PSF set that includes them.
+
+**THE PATTERN, WHICH IS NOW THE MOST VALUABLE THING IN THIS DOCUMENT:** 16.4 was a neat story, refuted by
+operand values. 16.8/16.9 replaced it with another neat story - "a collection we do not read" - refuted by
+a probe of that collection. BOTH were built from the reference's constants rather than from the fixture's
+bytes. **READ THE DATA BEFORE BELIEVING THE STRUCTURE.**
