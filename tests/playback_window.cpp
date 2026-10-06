@@ -1748,80 +1748,80 @@ int main() {
     (void)shallow;
     (void)wide;
   }
-  // --- IS A FADE A RAMP OR A STEP? -----------------------------------------------------------------
+  // --- IS THE FADE REACHING THE AUDIO AT ALL? ------------------------------------------------------
   //
-  // The user's question, and it decides what an effect lane can draw. The player's comment says a fade
-  // is "a linear slide to a target over `length` ticks, emitted as a run of instant values", which is a
-  // RAMP - and a ramp is exactly what a lane wants. This checks the claim against the audio rather than
-  // against the comment.
+  // The previous attempt measured ONE run and got 1306 -> 5098 -> 5118 - RISING - and, worse,
+  // BYTE-IDENTICAL numbers with the operands reversed. Identical output from different inputs means the
+  // inputs do not matter, and there were two candidate explanations: the fade never reaches the audio,
+  // or the window the RMS was taken over is dominated by the instrument's own envelope whatever the
+  // expression does.
   //
-  // A sustained note with 0xA9 ExpressionFade to silence over 96 ticks. If the envelope falls away
-  // smoothly it is a ramp; if it holds and then drops, it is a toggle wearing a fade's name.
+  // AN A/B SEPARATES THEM. Same sequence, same note, same measurement points - one run WITH the fade and
+  // one WITHOUT. If the two agree everywhere the fade is missing; if the faded run is quieter anywhere,
+  // the fade arrives and the earlier test was looking at the wrong part of the envelope.
   {
-    Sequence seq;
-    seq.ppqn = 48;
-    seq.length = 4096;
-    seq.size = 4096 - 0x10;
-    Track track;
-    track.offset = 0x20;
-    Event fade;
-    fade.offset = 0x20;
-    fade.opcode = 0xA9;
-    fade.operandBytes = 2;
-    fade.category = Category::Control;
-    fade.mnemonic = "ExpressionFade";
-    fade.tick = 0;
-    // OPERAND ORDER: length first, then target. The player reads `length = raw[0]` (0 meaning 256) and
-    // `target = raw[1] & 0x7F`. The first version of this test had them the other way round and asked
-    // for a fade TO 96, which is why it measured the volume RISING - the application was right and the
-    // test was backwards.
-    fade.raw[0] = 96;  // length in ticks
-    fade.raw[1] = 0;   // target: silence
-    track.events.push_back(fade);
-    Event note = noteEvent(0, 480, 0x21);
-    note.duration = 478;
-    note.key = 60;
-    track.events.push_back(note);
-    track.reachedEnd = true;
-    seq.tracks.push_back(std::move(track));
+    auto renderFadeCase = [&](bool withFade) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+      if (withFade) {
+        Event fade;
+        fade.offset = 0x20;
+        fade.opcode = 0xA9;  // ExpressionFade
+        fade.operandBytes = 2;
+        fade.category = Category::Control;
+        fade.mnemonic = "ExpressionFade";
+        fade.tick = 0;
+        // OPERAND ORDER: length first, then target. The player reads length = raw[0] (0 meaning 256)
+        // and target = raw[1] & 0x7F.
+        fade.raw[0] = 96;  // length in ticks
+        fade.raw[1] = 0;   // target: silence
+        track.events.push_back(fade);
+      }
+      Event note = noteEvent(0, 480, 0x21);
+      note.duration = 478;
+      note.key = 60;
+      track.events.push_back(note);
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
 
-    akseq::play::PlayerOptions opts;
-    opts.playbackSeconds = 0.0;
-    opts.fadeSeconds = 0.0;
-    akseq::play::Player player(seq, opts);
-    std::vector<std::int16_t> pcm(44100 * 3 * 2, 0);
-    player.render(pcm.data(), 44100 * 3);
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, opts);
+      std::vector<std::int16_t> pcm(44100 * 3 * 2, 0);
+      player.render(pcm.data(), 44100 * 3);
+      return pcm;
+    };
 
-    auto rmsAt = [&](double seconds) {
+    auto rmsAt = [](const std::vector<std::int16_t>& pcm, double seconds) {
       const std::size_t from = static_cast<std::size_t>(seconds * 44100.0);
+      const std::size_t span = 4410;
       double energy = 0.0;
-      for (std::size_t f = from; f < from + 2205; ++f) {
+      for (std::size_t f = from; f < from + span && (f * 2 + 1) < pcm.size(); ++f) {
         const double sample = pcm[f * 2];
         energy += sample * sample;
       }
-      return std::sqrt(energy / 2205.0);
+      return std::sqrt(energy / static_cast<double>(span));
     };
 
-    const double quarter = rmsAt(0.05);   // early: the fade has barely started
-    const double half = rmsAt(0.35);      // mid way through a 96-tick fade
-    const double late = rmsAt(0.75);
-    std::printf("      expression fade RMS: %.0f -> %.0f -> %.0f\n", quarter, half, late);
-    // NOT ASSERTED YET, and the reason is a real finding that is not yet pinned down.
-    //
-    // THE SAME THREE NUMBERS CAME OUT WITH THE OPERANDS REVERSED - 1306 / 5098 / 5118 either way - and
-    // identical output from different inputs means THE INPUTS DO NOT MATTER. So one of two things is
-    // true and this test does not yet tell them apart:
-    //
-    //   * the 0xA9 fade never reaches the audio, despite being decoded, cued and applied in code; or
-    //   * this synthetic sequence does not exercise it - the note's own envelope may dominate the
-    //     window the RMS is taken from, whatever the expression does.
-    //
-    // The player DOES emit a run of Volume cues for a fade, so the mechanism exists on paper. Whether it
-    // arrives is the next measurement, and it is the difference between "the format's fades are missing"
-    // and "the test is looking at the wrong part of the envelope".
-    (void)quarter;
-    (void)half;
-    (void)late;
+    const auto plain = renderFadeCase(false);
+    const auto faded = renderFadeCase(true);
+    std::printf("      expression fade A/B, RMS at 0.3 / 0.6 / 0.9 / 1.2 s\n");
+    std::printf("        without: %.0f  %.0f  %.0f  %.0f\n", rmsAt(plain, 0.3), rmsAt(plain, 0.6),
+                rmsAt(plain, 0.9), rmsAt(plain, 1.2));
+    std::printf("        with   : %.0f  %.0f  %.0f  %.0f\n", rmsAt(faded, 0.3), rmsAt(faded, 0.6),
+                rmsAt(faded, 0.9), rmsAt(faded, 1.2));
+
+    // Asserted only where it is unambiguous: if the fade works AT ALL, the faded run is quieter at the
+    // END of the ramp, where the fade has had its full length to act.
+    const double plainLate = rmsAt(plain, 1.2);
+    const double fadedLate = rmsAt(faded, 1.2);
+    check(fadedLate < plainLate * 0.9,
+          "an ExpressionFade to silence leaves the note quieter than the same note without it");
   }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

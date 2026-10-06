@@ -1322,6 +1322,35 @@ void Player::apply(const Cue& cue) noexcept {
       const double combined = static_cast<double>(volume) / 127.0 *
                               (static_cast<double>(expression) / 127.0);
       gainOfTrack_[cue.track] = static_cast<std::int32_t>(combined * kVolumeUnity);
+
+      // AND THE VOICE THAT IS ALREADY SOUNDING.
+      //
+      // Setting the gain alone only affects the NEXT note-on: the volume is latched into the voice when
+      // it starts. So a volume or expression change during a HELD note did nothing at all, and that is
+      // why 0xA9 ExpressionFade - the opcode behind every fade in the game - was inaudible. The cue build
+      // emitted the whole ramp and the render filed it away.
+      //
+      // MEASURED, after three rounds of getting this wrong by reasoning: a note with a fade to silence
+      // and the same note without one were IDENTICAL TO THE DIGIT, 5094 / 5093 / 5092 / 5091. The cue
+      // build was confirmed to be emitting 64 Volume cues (127 -> 0 over 96 ticks) with a temporary
+      // print, which left the render as the only place the ramp could be lost.
+      //
+      // The same arithmetic the note-on path uses, and the base volumes are updated with it so a tremolo
+      // modulates from the faded level rather than from the level the note started at.
+      if (cue.track < chip_.voices.size()) {
+        const std::int32_t pan = panOfTrack_[cue.track];
+        const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+        const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+        auto& soundingVoice = chip_.voices[cue.track];
+        soundingVoice.volumeLeft.level = std::clamp(
+            static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * leftGain), 0,
+            kVolumeUnity);
+        soundingVoice.volumeRight.level = std::clamp(
+            static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * rightGain), 0,
+            kVolumeUnity);
+        voiceBaseLeft_[cue.track] = soundingVoice.volumeLeft.level;
+        voiceBaseRight_[cue.track] = soundingVoice.volumeRight.level;
+      }
       break;
     }
     case CueKind::Pan:

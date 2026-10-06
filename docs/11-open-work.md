@@ -3469,3 +3469,63 @@ is missing; if they differ, the test was looking at the wrong part of the envelo
 range, the low seven bits scale within it, and the FF7 set uses a depth of 10 in 977 events). A musical
 vibrato is normally twenty to fifty cents. The instrument here cannot resolve a quarter-sample period
 change, so it is a printed number rather than a closed question, and it wants an ear.
+
+## 12.4 FOUND: every volume change during a held note was inaudible - so no fade in the game worked
+
+§12.1 left a finding that was not pinned down: a note with an `0xA9` ExpressionFade to silence and the
+same note without one measured **identical to the digit** (5094 / 5093 / 5092 / 5091). The A/B that
+settles it says the same thing, and the cause is a real bug in the render.
+
+**The cue build was right.** A temporary print in the fade case proved it emits the whole ramp:
+
+```
+FADEDBG opcode A9 length 96 target 0 start 127 steps 64 tick 0
+```
+
+64 Volume cues, expression 127 -> 0 over 96 ticks. The ramp was being generated correctly and then
+**filed away**, because the render's Volume case did this and nothing else:
+
+```cpp
+gainOfTrack_[cue.track] = static_cast<std::int32_t>(combined * kVolumeUnity);
+break;
+```
+
+**`gainOfTrack_` is read ONCE, when a note starts.** A volume or expression change during a *held* note
+updated a variable that nothing read again. So:
+
+* `0xA9 ExpressionFade` - the opcode behind **every fade in the game** - was silent;
+* `0xA3`/`0xA8` volume and expression changes mid-note were silent;
+* and any song that ducks a held string or brass line did not duck.
+
+**The user asked about this before any of it was investigated** - *"Fade ins and fade outs, I don't think
+they're done via a continuous controller"* - and the honest answer turned out to be that they were
+**decoded as continuous controllers and then never applied to anything**.
+
+**Fixed** by updating the sounding voice with the same arithmetic the note-on path uses, and updating
+`voiceBaseLeft_`/`voiceBaseRight_` with it so a tremolo modulates from the faded level rather than from
+the level the note started at.
+
+**The A/B, after the fix** - same note, same points, with and without:
+
+| | 0.3 s | 0.6 s | 0.9 s | 1.2 s |
+|---|---|---|---|---|
+| without the fade | 5094 | 5093 | 5092 | 5091 |
+| **with the fade** | **3368** | **1829** | **322** | **0** |
+
+**A clean ramp to silence.** And on real music: `101 The Prelude` renders differently with the fix
+(`F07E06DBA084D1E6` against `3136B27557BC72E5`).
+
+### 12.4.1 Why it took three attempts to find
+
+1. **A single-run measurement** that rose instead of falling - and the numbers were **identical with the
+   operands reversed**, which is what made it clear the inputs did not matter.
+2. **An A/B** with the same note and the same points - which proved the fade was missing but not where.
+3. **A temporary print in the cue build** - which showed the ramp being emitted, leaving the render as
+   the only place it could be lost.
+
+**Two of the three were needed only because I reasoned past them.** The reverse-operand result was
+already saying "the input is irrelevant"; I spent a build interpreting the numbers instead of testing
+whether the input reached the output at all.
+
+**This matters for the effect lanes**: a fade lane would have drawn a ramp that the player never played.
+The lane is only honest once the value it draws is a value the audio actually uses.
