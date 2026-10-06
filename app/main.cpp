@@ -1237,7 +1237,12 @@ void transposeSelection(int semitones, bool wholeSong) {
     return;
   }
 
-  if (g_app.selectedTrack < 0) {
+  if (g_app.selectedTrack < 0 || g_app.selectedEvent < 0) {
+    // BOTH have to be checked. `selectedTrack` alone is not enough: deleting a note sets
+    // selectedEvent to -1 while leaving the track selected, so transposing after a delete read
+    // events[-1] - an out-of-bounds read on a std::vector. It did not crash in a Release build,
+    // which is exactly what undefined behaviour looks like; a Debug build's iterator checking would
+    // have asserted.
     showStatus(akseq::loc::tr("status.transpose.clickfirst"));
     return;
   }
