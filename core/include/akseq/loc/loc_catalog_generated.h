@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 113> kCatalog = {{
+inline constexpr std::array<Entry, 115> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -49,6 +49,7 @@ inline constexpr std::array<Entry, 113> kCatalog = {{
     {"status.channel.selected.one", "channel {channel} selected - {count} channel shown", "チャンネル {channel} を選択 - {count} チャンネル表示"},
     {"status.channel.toggled", "channel {channel} toggled - {count} channels shown", "チャンネル {channel} を切り替え - {count} チャンネル表示"},
     {"status.channel.toggled.one", "channel {channel} toggled - {count} channel shown", "チャンネル {channel} を切り替え - {count} チャンネル表示"},
+    {"status.clean", "clean", "変更なし"},
     {"status.delete.refused", "cannot delete: {detail}", "削除できません: {detail}"},
     {"status.edited", "*edited", "*編集中"},
     {"status.empty", "{count} song(s) in {folder} - open one from the list", "{folder} に {count} 曲 - 一覧から選んでください"},
@@ -73,6 +74,7 @@ inline constexpr std::array<Entry, 113> kCatalog = {{
     {"status.mod.scale", "vibrato and tremolo depth {percent}% (F4 cycles)", "ビブラートとトレモロの深さ {percent}%（F4 で切り替え）"},
     {"status.move.refused", "cannot move: {detail}", "移動できません: {detail}"},
     {"status.note.clickfirst", "click a note first", "先に音符をクリックしてください"},
+    {"status.nothing.loaded", "no song loaded", "曲が読み込まれていません"},
     {"status.paused", "paused", "停止中"},
     {"status.playing", "PLAYING", "再生中"},
     {"status.redid", "redid {label}", "{label} をやり直しました"},

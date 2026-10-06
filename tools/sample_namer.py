@@ -1,25 +1,47 @@
 #!/usr/bin/env python3
-"""Play a folder of audition WAVs and name each one.
+"""Play a folder of audition WAVs and name each one, with candidate suggestions.
 
 Built for the FF7 sample bank, which is ONE shared bank of 93 articulations, but it works on any
 directory of WAVs. Pair it with:
 
     psfinfo --audition <a song.minipsf> <outdir>      # writes NNN.wav + manifest.tsv
 
-Names are saved to names.json in the same directory after EVERY name, so closing the window or a
-crash cannot lose work already done.
+Names are saved to names.json after EVERY name, so closing the window or a crash cannot lose work
+already done.
+
+CANDIDATES ("Probables")
+    The matcher in scratch/sf2/ compares every articulation against every sample of a SoundFont
+    and writes a ranked list of candidates to a JSON file. With --candidates the window shows that
+    list for the current articulation, and the buttons below it are the point of the whole thing:
+
+        Play bank       the audition WAV (what our bank sounds like)
+        Play candidate  the SoundFont sample the matcher is proposing
+        A -> B          play them back to back, so the two can be compared by ear
+        Use candidate   write the candidate's name into names.json and move on
+
+    The matcher is a guess, not an answer. Every proposal is meant to be confirmed with those two
+    buttons, and "All samples" widens the list from the ranked top 10 to every sample in the
+    SoundFont, because the right answer is sometimes ranked low.
 
 Controls
-    click a row      play it (if Auto-play is on)
-    Space            replay the current sample
-    Ctrl+Space       play the current sample on a loop, so a sustained instrument can be judged
-    Enter            save the name and move to the next unnamed one
-    Esc              stop playback
-    F2               jump to the name box
-    left / right     previous / next sample
+    click a row        play it (if Auto-play is on)
+    Space              replay the current sample
+    Ctrl+Space         play the current sample on a loop, so a sustained instrument can be judged
+    Enter              save the name and move to the next unnamed one
+    Esc                stop playback
+    F2                 jump to the name box
+    left / right       previous / next sample
+    C                  play the first candidate
+    Ctrl+Enter         accept the selected candidate's name
 
 Usage
-    python sample_namer.py [folder]         (default: scratch/audition)
+    python sample_namer.py [folder] [--names PATH] [--candidates PATH]
+
+    --names       where names are read and written. Defaults to FF7PSF/names.json when that exists
+                  (the bank's own directory, which is where the application reads them from),
+                  otherwise names.json in the audition folder. Names found only in the folder's
+                  own names.json are folded in, so an older working copy is never lost.
+    --candidates  the matcher's proposals. Defaults to scratch/sf2/candidates.json when it exists.
 """
 
 from __future__ import annotations
@@ -38,16 +60,44 @@ except ImportError:  # pragma: no cover - the project is Windows-first
     winsound = None
 
 DEFAULT_FOLDER = os.path.join("scratch", "audition")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The application reads articulation names from the bank's own directory (see
+# core/include/akseq/config/instrument_names.h), so that is where the namer writes by default.
+DEFAULT_NAMES = os.path.join(REPO_ROOT, "FF7PSF", "names.json")
+DEFAULT_CANDIDATES = os.path.join(REPO_ROOT, "scratch", "sf2", "candidates.json")
+
+
+def _option(argv: list[str], name: str):
+    """--name VALUE or --name=VALUE, or None."""
+    if name in argv:
+        position = argv.index(name)
+        if position + 1 < len(argv):
+            return argv[position + 1]
+    for item in argv:
+        if item.startswith(name + "="):
+            return item.split("=", 1)[1]
+    return None
 
 
 class Sampler:
-    """Owns the list of samples and the names, and knows nothing about the UI."""
+    """Owns the list of samples, the names and the matcher's candidate list.
 
-    def __init__(self, folder: str) -> None:
+    Knows nothing about the UI. `names_path` is where names are read AND written; it defaults to
+    names.json beside the WAVs, but the application reads them from the bank's own directory, so
+    main() points it at FF7PSF/names.json when that exists.
+    """
+
+    def __init__(self, folder: str, names_path: str | None = None,
+                 candidates_path: str | None = None) -> None:
         self.folder = folder
+        self.names_path = names_path or os.path.join(folder, "names.json")
+        self.candidates_path = candidates_path
         self.wavs: list[str] = []
         self.rows: dict[int, dict[str, str]] = {}
         self.names: dict[str, str] = {}
+        # index -> list of {"name", "score", "path", ...}, best first.
+        self.candidates: dict[int, list[dict]] = {}
+        self.inherited = 0
         self.load()
 
     # -- loading -----------------------------------------------------------
@@ -72,10 +122,85 @@ class Sampler:
                         "spuLoop": parts[5],
                         "adsr": parts[6].strip(),
                     }
-        names_path = os.path.join(self.folder, "names.json")
-        if os.path.exists(names_path):
-            with open(names_path, "r", encoding="utf-8") as handle:
-                self.names = json.load(handle)
+        self.names = {}
+        self.inherited = 0
+        # The folder's own names.json is an older working copy of the same list; it is read FIRST so
+        # that the authoritative file can overwrite it, and any name that exists only there survives.
+        local = os.path.join(self.folder, "names.json")
+        if os.path.exists(local) and os.path.abspath(local) != os.path.abspath(self.names_path):
+            self.names.update(self._read_names(local))
+        if os.path.exists(self.names_path):
+            self.names.update(self._read_names(self.names_path))
+        self.load_candidates()
+
+    @staticmethod
+    def _read_names(path: str) -> dict[str, str]:
+        """A flat {"<index>": "<name>"} object. A file that does not parse leaves the list alone."""
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out = {}
+        for key, value in data.items():
+            try:
+                index = int(key)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, str) and value.strip():
+                out[str(index)] = value
+        return out
+
+    def load_candidates(self) -> None:
+        """The matcher's proposals, resolved to absolute WAV paths.
+
+        Shape: {"articulations": {"<index>": {"candidates": [{"name", "wav", "score", ...}]}}}
+        A missing or malformed file simply leaves the list empty - the namer still works by ear.
+        """
+        self.candidates = {}
+        if not self.candidates_path or not os.path.exists(self.candidates_path):
+            return
+        try:
+            with open(self.candidates_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return
+        base = os.path.dirname(os.path.abspath(self.candidates_path))
+        arts = data.get("articulations") if isinstance(data, dict) else None
+        if not isinstance(arts, dict):
+            return
+        for key, entry in arts.items():
+            try:
+                index = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(entry, dict):
+                continue
+            rows = []
+            for cand in entry.get("candidates", []):
+                if not isinstance(cand, dict):
+                    continue
+                name = cand.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                wav = cand.get("wav")
+                path = None
+                if isinstance(wav, str) and wav:
+                    path = wav if os.path.isabs(wav) else os.path.join(base, wav)
+                    if not os.path.exists(path):
+                        path = None
+                rows.append({
+                    "name": name.strip(),
+                    "path": path,
+                    "score": float(cand.get("score") or 0.0),
+                    "margin": float(cand.get("margin") or 0.0),
+                    "votes": int(cand.get("votes") or 0),
+                    "sample": str(cand.get("sf2_sample") or ""),
+                })
+            if rows:
+                self.candidates[index] = rows
 
     def index_of_wav(self, wav: str) -> int:
         try:
@@ -97,9 +222,15 @@ class Sampler:
         self.save()
 
     def save(self) -> None:
-        path = os.path.join(self.folder, "names.json")
+        path = self.names_path
+        folder = os.path.dirname(os.path.abspath(path))
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(self.names, handle, indent=1, sort_keys=True, ensure_ascii=False)
+
+    def candidates_of(self, index: int) -> list[dict]:
+        return self.candidates.get(index, [])
 
     @property
     def named_count(self) -> int:
@@ -118,13 +249,18 @@ class Sampler:
 
 
 class App:
-    def __init__(self, root: tk.Tk, folder: str) -> None:
+    def __init__(self, root: tk.Tk, folder: str, names_path: str | None = None,
+                 candidates_path: str | None = None) -> None:
         self.root = root
-        self.sampler = Sampler(folder)
+        self.sampler = Sampler(folder, names_path, candidates_path)
         self.position = 0
         self.looping = False
         self.play_all = False
         self.rate = 44100
+        self.cand_list = None
+        self.cand_all = tk.BooleanVar(value=False)
+        self.compare_job = None
+
         # One cycle by default. A sustained articulation renders as its attack plus the SAME loop body
         # repeated until the window ends, so drawing the whole 1.6 s shows one shape eleven times over
         # and says nothing about the instrument.
@@ -187,6 +323,32 @@ class App:
                    command=self._commit_and_next).pack(side="left")
         ttk.Button(actions, text="Skip", command=self.next_sample).pack(side="left", padx=6)
 
+        # -- the matcher's proposals, for comparing the two by ear --------------
+        # Deliberately a plain ranked list with a play button on each side rather than anything
+        # automatic: the matcher is wrong often enough that a human ear has to confirm every name,
+        # so the job here is to make "is it this one?" take two keystrokes.
+        cand_box = ttk.LabelFrame(right, text="Probables (SoundFont samples)", padding=(8, 4))
+        cand_box.pack(anchor="w", fill="x", pady=(6, 0))
+        self.cand_list = tk.Listbox(cand_box, height=9, width=46, activestyle="none",
+                                    exportselection=False, font=("Consolas", 9))
+        self.cand_list.pack(fill="x")
+        self.cand_list.bind("<Double-Button-1>", lambda _e: self.use_candidate())
+        self.cand_list.bind("<Return>", lambda _e: self.use_candidate())
+        row1 = ttk.Frame(cand_box)
+        row1.pack(anchor="w", pady=(4, 2))
+        ttk.Button(row1, text="Play bank", width=11,
+                   command=self.play_current).pack(side="left")
+        ttk.Button(row1, text="Play candidate", width=13,
+                   command=self.play_candidate).pack(side="left", padx=4)
+        ttk.Button(row1, text="A -> B", width=7,
+                   command=self.compare_sounds).pack(side="left")
+        row2 = ttk.Frame(cand_box)
+        row2.pack(anchor="w", pady=(0, 2))
+        ttk.Button(row2, text="Use candidate  (Ctrl+Enter)",
+                   command=self.use_candidate).pack(side="left")
+        ttk.Checkbutton(row2, text="All samples", variable=self.cand_all,
+                        command=self.refresh_candidates).pack(side="left", padx=6)
+
         self.info = ttk.Label(right, text="", justify="left", font=("Consolas", 9),
                               foreground="#444")
         self.info.pack(anchor="w", pady=(12, 0))
@@ -231,6 +393,8 @@ class App:
         root.bind("<F2>", lambda _e: self.entry.focus_set())
         root.bind("<Right>", self._shortcut(lambda _e: self.next_sample()))
         root.bind("<Left>", self._shortcut(lambda _e: self.previous_sample()))
+        root.bind("<c>", self._shortcut(lambda _e: self.play_candidate()))
+        root.bind("<Control-Return>", lambda _e: self.use_candidate())
 
     def _shortcut(self, action):
         """Wrap a shortcut so it stands down while the name box is being typed in."""
@@ -256,7 +420,7 @@ class App:
         self.header.config(text=f"{os.path.abspath(self.sampler.folder)}      {named} / {total} named")
         self.progress.config(maximum=max(total, 1), value=named)
         if named == total and total:
-            self.status.config(text="Every sample named. names.json is written next to the WAVs.")
+            self.status.config(text=f"Every sample named. Writing {self.sampler.names_path}")
 
     def _show(self, position: int) -> None:
         if not self.sampler.wavs:
@@ -280,6 +444,7 @@ class App:
         self.listbox.selection_clear(0, tk.END)
         self.listbox.selection_set(position)
         self.listbox.see(position)
+        self.refresh_candidates()
         self.draw_waveform()
 
     def _on_select(self, _event: object) -> None:
@@ -692,12 +857,90 @@ class App:
         if self.sampler.wavs:
             self._show((self.position - 1) % len(self.sampler.wavs))
 
+    # -- candidates --------------------------------------------------------
+    def refresh_candidates(self) -> None:
+        """Redraw the proposal list for the current articulation."""
+        if self.cand_list is None:
+            return
+        self.cand_list.delete(0, tk.END)
+        if not self.sampler.wavs:
+            return
+        index = self.sampler.index_of_wav(self.sampler.wavs[self.position])
+        rows = self.candidates_shown(index)
+        if not rows:
+            self.cand_list.insert(tk.END, "  no proposals - start with --candidates PATH")
+            return
+        current = self.sampler.names.get(str(index), "").strip().lower()
+        for row in rows:
+            mark = " <- current" if current and current == row["name"].lower() else ""
+            label = row["sample"] or row["name"]
+            self.cand_list.insert(tk.END, "%5.2f  %-16s %s%s" % (
+                row["score"], label[:16], row["name"], mark))
+        self.cand_list.selection_clear(0, tk.END)
+        self.cand_list.selection_set(0)
+
+    def candidates_shown(self, index: int) -> list[dict]:
+        """The ranked list, or all of it when 'All samples' is ticked."""
+        rows = self.sampler.candidates_of(index)
+        return rows if self.cand_all.get() else rows[:10]
+
+    def _selected_candidate(self):
+        if self.cand_list is None or not self.sampler.wavs:
+            return None
+        selection = self.cand_list.curselection()
+        if not selection:
+            return None
+        index = self.sampler.index_of_wav(self.sampler.wavs[self.position])
+        rows = self.candidates_shown(index)
+        position = int(selection[0])
+        if 0 <= position < len(rows):
+            return rows[position]
+        return None
+
+    def play_candidate(self) -> None:
+        row = self._selected_candidate()
+        if row is None:
+            return
+        if not row.get("path"):
+            self.status.config(text=f"no WAV for {row['name']} (re-run the exporter)")
+            return
+        self._play(row["path"])
+
+    def compare_sounds(self) -> None:
+        """The bank's render, then the selected SoundFont sample, back to back.
+
+        Scheduled by duration because winsound has no completion callback; the candidate is played
+        as a plain file, at its own rate, so the only difference left to hear is the instrument.
+        """
+        if self.compare_job is not None:
+            try:
+                self.root.after_cancel(self.compare_job)
+            except Exception:
+                pass
+            self.compare_job = None
+        row = self._selected_candidate()
+        self.play_current()
+        if row is None or not row.get("path"):
+            return
+        delay = self._duration_ms(self.sampler.path_of(self.position)) + 150
+        self.compare_job = self.root.after(delay, lambda: self._play(row["path"]))
+        self.status.config(text=f"bank, then {row['name']}")
+
+    def use_candidate(self) -> None:
+        """Write the selected proposal's name and move on to the next unnamed articulation."""
+        row = self._selected_candidate()
+        if row is None:
+            return
+        self.entry.delete(0, tk.END)
+        self.entry.insert(0, row["name"])
+        self._commit_and_next()
+
     def open_folder(self) -> None:
         folder = filedialog.askdirectory(initialdir=self.sampler.folder or ".")
         if not folder:
             return
         self.stop()
-        self.sampler = Sampler(folder)
+        self.sampler = Sampler(folder, self.sampler.names_path, self.sampler.candidates_path)
         self.position = 0
         self.root.title(f"Sample namer — {os.path.abspath(folder)}")
         self._refresh_list()
@@ -711,13 +954,26 @@ class App:
 
 
 def main(argv: list[str]) -> int:
-    folder = argv[1] if len(argv) > 1 else DEFAULT_FOLDER
+    names_path = _option(argv, "--names")
+    candidates_path = _option(argv, "--candidates")
+    consumed = set()
+    for flag in ("--names", "--candidates"):
+        if flag in argv and argv.index(flag) + 1 < len(argv):
+            consumed.add(argv[argv.index(flag) + 1])
+    positional = [a for a in argv[1:] if not a.startswith("--") and a not in consumed]
+    folder = positional[0] if positional else DEFAULT_FOLDER
     if not os.path.isdir(folder):
         print(f"error: no such folder: {folder}", file=sys.stderr)
         print("Render some first:  psfinfo --audition <song.minipsf> <folder>", file=sys.stderr)
         return 1
+    # The application reads the names from the bank's own directory, so that is the default here
+    # too; the folder's own names.json is still read and folded in, so nothing is lost.
+    if names_path is None and os.path.exists(DEFAULT_NAMES):
+        names_path = DEFAULT_NAMES
+    if candidates_path is None and os.path.exists(DEFAULT_CANDIDATES):
+        candidates_path = DEFAULT_CANDIDATES
     root = tk.Tk()
-    app = App(root, folder)
+    app = App(root, folder, names_path, candidates_path)
     if "--selftest" in argv:
         # Construct everything, then leave: proves the UI builds without needing a human. The waveform
         # is DRAWN and both its peak and its detected cycle are reported, so this checks a value rather
@@ -733,8 +989,12 @@ def main(argv: list[str]) -> int:
             loaded = app.samples_of(app.sampler.path_of(app.position))
             if loaded:
                 cycle = app.one_cycle(loaded[0], app.rate)
+        shown = len(app.candidates_shown(
+            app.sampler.index_of_wav(app.sampler.wavs[app.position]))) if app.sampler.wavs else 0
         print(f"selftest OK: {len(app.sampler.wavs)} sample(s), "
-              f"{app.sampler.named_count} named, waveform peak {peak}, "
+              f"{app.sampler.named_count} named, names -> {app.sampler.names_path}, "
+              f"{len(app.sampler.candidates)} candidate list(s) shown {shown}, "
+              f"waveform peak {peak}, "
               f"cycle {cycle if cycle is None else f'{cycle[0]}..{cycle[0] + cycle[1]}'}")
         root.destroy()
         return 0

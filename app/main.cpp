@@ -1866,22 +1866,102 @@ void drawApp(HWND hwnd, HDC target) {
   // blank application with no explanation of why, which reads as the app being broken rather than the
   // file. Drawing last is the whole fix.
 
+  // --- song detail (tab 1) --------------------------------------------------
+  //
+  // The Songs tab owned the whole right pane and showed only a list in its left half. Everything here
+  // is data the app already holds - the decoded tag, the tempo map, the loop, the bank - and none of
+  // it had anywhere to be read.
+  if (g_app.sidebarTab == 0) {
+    RECT bounds{};
+    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &bounds);
+    const int bottom = std::max(
+        static_cast<int>(bounds.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
+    const int mid = kSidebarWidth + (static_cast<int>(bounds.right) - kSidebarWidth) / 2;
+    RECT panel{mid + 8, 10, static_cast<int>(bounds.right) - 10, bottom - 4};
+    HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
+    FillRect(target, &panel, pb);
+    DeleteObject(pb);
+
+    int y = panel.top + 8;
+    const auto line = [&](const std::string& text, COLORREF colour) {
+      if (y + 16 > panel.bottom) return;
+      SetTextColor(target, colour);
+      RECT r{panel.left + 10, y, panel.right - 10, y + 16};
+      DrawTextW(target, toWide(text).c_str(), -1, &r,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      y += 18;
+    };
+
+    if (!g_app.loaded) {
+      line(akseq::loc::tr("status.empty.none"), RGB(120, 128, 145));
+    } else {
+      line(g_app.sourcePath.filename().string(), RGB(150, 158, 176));
+      y += 4;
+      line(g_app.songTitle.empty() ? g_app.sourcePath.filename().string() : g_app.songTitle,
+           RGB(232, 214, 168));
+      y += 6;
+
+      if (g_app.player != nullptr) {
+        const double seconds = g_app.player->totalSeconds();
+        char buffer[192];
+        std::snprintf(buffer, sizeof(buffer), "%.2f s   %.2f bpm   ppqn %d", seconds,
+                      g_app.player->bpmAtTick(0), g_app.seq.ppqn);
+        line(buffer, RGB(196, 206, 224));
+
+        if (g_app.songLayout.firstTicksPerBeat > 0) {
+          const int denom = (g_app.seq.ppqn * 4) / g_app.songLayout.firstTicksPerBeat;
+          std::snprintf(buffer, sizeof(buffer), "%d/%d   last tick %llu",
+                        g_app.songLayout.firstBeatsPerMeasure, denom,
+                        static_cast<unsigned long long>(g_app.songLayout.lastTick));
+        } else {
+          std::snprintf(buffer, sizeof(buffer), "meter unknown   last tick %llu",
+                        static_cast<unsigned long long>(g_app.songLayout.lastTick));
+        }
+        line(buffer, RGB(196, 206, 224));
+
+        if (g_app.player->hasLoop()) {
+          std::snprintf(buffer, sizeof(buffer), "loop %d..%d ticks  (%llu wrap%s)",
+                        g_app.player->loopStartTick(), g_app.player->loopEndTick(),
+                        static_cast<unsigned long long>(g_app.player->loopCount()),
+                        g_app.player->loopCount() == 1 ? "" : "s");
+        } else {
+          std::snprintf(buffer, sizeof(buffer), "no counted loop");
+        }
+        line(buffer, RGB(226, 196, 140));
+      }
+
+      char buffer[192];
+      std::snprintf(buffer, sizeof(buffer), "%zu track(s) shown, %zu listed   bank %s",
+                    g_app.songLayout.rows.size(), g_app.seq.tracks.size(), g_app.bankName.c_str());
+      line(buffer, RGB(168, 210, 176));
+
+      if (!g_app.instrumentNames.empty()) {
+        std::snprintf(buffer, sizeof(buffer), "%zu of 93 articulation(s) named",
+                      g_app.instrumentNames.size());
+        line(buffer, RGB(150, 158, 176));
+      }
+      if (!g_app.dirty) {
+        line(akseq::loc::tr("status.clean"), RGB(126, 134, 152));
+      } else {
+        line(akseq::loc::tr("status.edited"), RGB(255, 214, 140));
+      }
+    }
+  }
+
   // --- instrument detail (tab 2) --------------------------------------------
   //
   // Everything the bank knows about one articulation, in the room below the list. The waveform is the
   // decoded sample rather than a drawing of an idea, so a wrong spuStart would be visible here.
   if (g_app.sidebarTab == 1) {
-    RECT rc{};
-    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &rc);
-    const int bottom =
-        std::max(static_cast<int>(rc.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
-    const int top = kSidebarTabTop;
-    int listHeight = std::max(bottom - top, 60);
-    listHeight = std::max(listHeight * 45 / 100, 90);
-    // The detail sits in the BODY, beside the list, not in the 268px column. A waveform needs width,
-    // and cramming it into the corner is the thing this layout exists to fix.
-    const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
-    RECT panel{mid + 8, 10, static_cast<int>(rc.right) - 10, bottom - 4};
+    // `panelBounds`, not `rc`: the compiler flagged a second `rc` here as hiding the one above, and the
+    // sibling of that warning - a `body` hiding another `body` - turned out to be a fill painting over
+    // this panel. A warning that names something you just added is a bug report, not housekeeping.
+    RECT panelBounds{};
+    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &panelBounds);
+    const int bottom = std::max(
+        static_cast<int>(panelBounds.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
+    const int mid = kSidebarWidth + (static_cast<int>(panelBounds.right) - kSidebarWidth) / 2;
+    RECT panel{mid + 8, 10, static_cast<int>(panelBounds.right) - 10, bottom - 4};
     HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
     FillRect(target, &panel, pb);
     DeleteObject(pb);

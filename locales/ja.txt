@@ -144,3 +144,6 @@ instrument.unnamed = (未命名)
 #. Shown where a name would be, when this articulation has none.
 instrument.hint = 名前をクリックすると入力、由来をクリックすると出典を記入できます
 
+# --- status lines added with the Songs tab (docs/09) ---------------------------------------
+status.clean = 変更なし
+status.nothing.loaded = 曲が読み込まれていません
