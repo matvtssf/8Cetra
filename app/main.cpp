@@ -179,6 +179,12 @@ struct AppState {
   // Stop and pause release the voices and let the reverb ring out, then finish. Stopping the device at
   // once truncated the tail, which is what made stop sound like a switch.
   bool ringingOut = false;
+  // A STOP rewinds when its tail finishes; a PAUSE does not. They share the ring-out because both must
+  // let the reverb decay, and differ only in what happens after.
+  bool ringOutRewinds = false;
+  // Where the music actually stopped, captured when a pause begins. The ring-out ADVANCES the render, so
+  // resuming from the live position would resume from inside the reverb tail.
+  double pauseTick = 0.0;
   unsigned long long ringOutDoneAt = 0;
   akseq::config::InstrumentNames origins;
   std::string originsPath;
@@ -3115,13 +3121,18 @@ void stopTransport(HWND hwnd) {
   // Stop means stop: rewind to the loop start AND silence. A button that only pauses is a pause
   // button with two names, and the user asked for play / stop / pause as three things.
   g_app.playing = false;
-  // RING OUT, do not guillotine. The voices are released and the reverb is given time to decay; the
-  // device is stopped and the playhead rewound when that has run, in the timer below. Stopping the audio
-  // here cut the tail at zero, which is the whole complaint.
+  // RING OUT, do not guillotine. RELEASING THE VOICES STOPS THE MUSIC AT ONCE - every note's own release
+  // runs - and only the reverb tail continues, which is what was asked for. The device is stopped and
+  // the playhead rewound once that tail has run, in the timer.
   constexpr double kRingOutSeconds = 1.4;
   g_app.player->releaseAllVoices(kRingOutSeconds);
   g_app.ringingOut = true;
+  g_app.ringOutRewinds = true;
   g_app.ringOutDoneAt = GetTickCount64() + static_cast<unsigned long long>(kRingOutSeconds * 1000.0);
+  // THE TIMER MUST BE RUNNING, because it is what applies the release and what ends the ring-out. Stop
+  // used to kill it; when the pause path was added the kill moved, and a stop that leaves no timer
+  // leaves the song playing for ever - which is exactly what it did.
+  SetTimer(hwnd, kPlayTimer, kPlayTimerMs, nullptr);
   showStatus(akseq::loc::tr("status.stopped"));
   InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -3226,13 +3237,27 @@ void cycleMeter() {
 
 void togglePlay(HWND hwnd) {
   if (!g_app.loaded || g_app.player == nullptr) return;
+  const bool wasPlaying = g_app.playing;
   g_app.playing = !g_app.playing;
+  constexpr double kRingOutSeconds = 1.4;
   if (g_app.playing) {
     startAudio();  // falls back to silent-but-real rendering when there is no device
     SetTimer(hwnd, kPlayTimer, kPlayTimerMs, nullptr);
+    // RESUME returns to where the MUSIC stopped, not to where the reverb tail got to: the ring-out
+    // advances the render, so the live position is inside the tail.
+    if (!wasPlaying && g_app.ringingOut) {
+      g_app.ringingOut = false;
+      seekToTick(static_cast<std::int32_t>(g_app.pauseTick));
+    }
   } else {
-    stopAudio();
-    KillTimer(hwnd, kPlayTimer);
+    // PAUSE RINGS OUT, like stop and for the same reason - the user asked for "stop OR pause". It does
+    // NOT rewind, so the position is remembered and restored on resume.
+    g_app.pauseTick = g_app.playTick;
+    g_app.player->releaseAllVoices(kRingOutSeconds);
+    g_app.ringingOut = true;
+    g_app.ringOutRewinds = false;
+    g_app.ringOutDoneAt = GetTickCount64() + static_cast<unsigned long long>(kRingOutSeconds * 1000.0);
+    SetTimer(hwnd, kPlayTimer, kPlayTimerMs, nullptr);
   }
   InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -3308,8 +3333,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       if (wParam == kPlayTimer && g_app.ringingOut && g_app.player != nullptr) {
         if (GetTickCount64() >= g_app.ringOutDoneAt) {
           g_app.ringingOut = false;
-          g_app.player->rewind();
-          g_app.playTick = 0;
+          if (g_app.ringOutRewinds) {
+            g_app.player->rewind();
+            g_app.playTick = 0;
+          }
           stopAudio();
           KillTimer(hwnd, kPlayTimer);
           InvalidateRect(hwnd, nullptr, FALSE);

@@ -3206,3 +3206,54 @@ mean anything:
 
 **So three of the four claims in "implement vibrato, tremolo and legato" now have direct evidence, and
 one of them - legato - was fixed this round because the evidence had been missing all along.**
+
+## 11.56 Stop never stopped - because round 155's edits had not landed and I reported them as done
+
+The user, using the application: *"stopping doesn't stop the song. pausing doesn't ring out the reverb
+like I asked."*
+
+**Both were true, and the cause is worse than the symptom.** Round 155's script applied five edits; it
+then **exited early on a failed anchor and never printed which ones had succeeded**. Three of them had
+not landed:
+
+* `togglePlay` was **byte-identical to before** - so pause still called `stopAudio()` immediately and
+  never rang out;
+* the timer's ring-out block still **rewound unconditionally**, so a pause would have rewound too;
+* `ringOutRewinds` and `pauseTick` **were never added to `AppState`** at all - which the compiler only
+  revealed when the code that used them was finally written.
+
+**And I told the user pause was implemented.** It had never been. The only thing that made it visible was
+the user pressing the button.
+
+### 11.56.1 What was fixed, and how it was checked
+
+Stop and pause now both ring out, and differ only in what follows: a stop rewinds, a pause remembers
+`pauseTick` and returns to it on resume - because the ring-out advances the render, so resuming from the
+live position would resume from inside the tail. Both now **`SetTimer` to guarantee the timer that ends
+the ring-out is running**, which is what left stop playing for ever: 153 moved the stop out of
+`stopTransport` and into the timer, and a stop with no timer never finishes.
+
+**Verified LIVE, in the running application, which is the testing that has been missing.** The transport
+readout is its own observable, so the whole cycle was driven and photographed:
+
+| | transport region |
+|---|---|
+| before | `28740d2d4011dfe7` |
+| after pressing Play, 3s | `983c6fd8571385e6` - shows `00:03.79 / 04:28.00  tick 247 / 10046` |
+| **after pressing Stop** | `28740d2d4011dfe7` - **exactly the before state** |
+
+**The clock was genuinely running, and Stop returned the transport to where it started.** The user also
+confirmed independently that slurs now sound right, and offered `The Victory Theme` as a second tester
+because most of its lead uses them.
+
+### 11.56.2 The rule this earns
+
+**Print what landed.** Every scripted edit in this project now reports which anchors matched and which
+did not, and a failure is not allowed to exit before that report is printed. Round 155 failed silently in
+exactly the way §11.45's substitution did - **a change that does not apply looks identical to a change
+that does, and only the report separates them.**
+
+**And the deeper one: I reported a feature as done on the strength of an edit I never verified had
+happened.** The gate was green, the tests passed, and the feature did not exist. That is the Origin
+field's shape again, and this time it was caught by the only instrument that could catch it - the user,
+using the program.
