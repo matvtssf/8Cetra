@@ -396,3 +396,75 @@ The second failure is the one worth keeping: a caller's chunk can end mid-step, 
 there samples it at a point that depends on where the call happened to stop. The first difference was
 at frame 1029 — one chunk past the 1,021-frame boundary. This is the same shape as §8.10.3: the
 modulation has a clock, and it must not be the caller's.
+---
+
+## 8.12 Reverb — solved from the data, not inferred
+
+### The preset is in the file, and the values are in the driver
+
+Reverb was recorded here as blocked because AKAO has no preset-selection opcode: only `0xC2 ReverbOn`,
+`0xC3 ReverbOff`, `0xEA ReverbDepth` (2 operands) and `0xEB ReverbDepthFade`. That is true, and it
+does not matter — **the preset is in the sequence header**. `Sequence::reverbType` is parsed from it
+already, and across the FF7 set it is:
+
+| type | songs | preset |
+|---|---|---|
+| 1 | 45 | Studio Small |
+| 2 | 3 | Studio Medium |
+| 3 | 33 | Studio Large |
+| 4 | 9 | Hall |
+
+**And the register values are in the driver image**, in a table of seven standard presets, found by
+searching the psflib for the known patterns:
+
+| preset | offset in the flattened image |
+|---|---|
+| Room | 0x3B3F4 |
+| Studio Small | 0x3B438 |
+| Studio Medium | 0x3B47C |
+| Studio Large | 0x3B4C0 |
+| Hall | 0x3B504 |
+| Space Echo | 0x3B548 |
+| Half Echo | 0x3B614 |
+
+Each entry is 0x44 bytes — 32 halfwords and padding — and the order matches the standard PSX preset
+order, so `reverbType` indexes it directly. This is a **read of the game's own data**, not a guess:
+the driver ships the table and the sequence names the entry.
+
+### The algorithm
+
+The SPU's reverb is public hardware, fully specified, and implemented in the open source
+[lv2-psx-reverb](https://github.com/ipatix/lv2-psx-reverb) by Michael Panzlaff (ISC). Per sample:
+
+```
+mem(idx) = buffer[(idx + address) & mask]
+
+Lin = vLIN * left;  Rin = vRIN * right
+
+mem(mLSAME) = (Lin + mem(dLSAME) * vWALL - mem(mLSAME - 1)) * vIIR + mem(mLSAME - 1)
+mem(mRSAME) = (Rin + mem(dRSAME) * vWALL - mem(mRSAME - 1)) * vIIR + mem(mRSAME - 1)
+mem(mLDIFF) = (Lin + mem(dRDIFF) * vWALL - mem(mLDIFF - 1)) * vIIR + mem(mLDIFF - 1)
+mem(mRDIFF) = (Rin + mem(dLDIFF) * vWALL - mem(mRDIFF - 1)) * vIIR + mem(mRDIFF - 1)
+
+Lout = vCOMB1*mem(mLCOMB1) + vCOMB2*mem(mLCOMB2) + vCOMB3*mem(mLCOMB3) + vCOMB4*mem(mLCOMB4)
+Rout = ... same with the R fields
+
+Lout -= vAPF1 * mem(mLAPF1 - dAPF1); mem(mLAPF1) = Lout; Lout = Lout*vAPF1 + mem(mLAPF1 - dAPF1)
+Lout -= vAPF2 * mem(mLAPF2 - dAPF2); mem(mLAPF2) = Lout; Lout = Lout*vAPF2 + mem(mLAPF2 - dAPF2)
+(and the same pair for R)
+
+out = Lout * wet + Lin * dry
+```
+
+**The reverb runs at 22050 Hz in hardware, not 44100** — the SPU spends one 44100-cycle on left and
+the next on right. The delay and address fields are in halfwords and have to be scaled if the
+implementation runs at a different rate.
+
+### What is still unknown, and is written down rather than guessed
+
+- **How `0xEA`'s depth maps to wet/dry.** The observed value is 10240 for every song seen so far;
+  the operand pair needs a census before it can be trusted.
+- **Whether `vIIR` is pre-corrected.** The reference implementation converts it to the host rate;
+  at 44100 with a 22050 reverb the conversion is part of getting the decay right.
+- **The main-volume routing.** The reverb is fed from the same voices, and how much of each voice
+  reaches it is a separate question from how much reaches the dry output.
