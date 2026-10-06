@@ -220,18 +220,43 @@ instructions.
 | `0x1F801DA2` | reverb work-area base | 1 |
 | `0x1F801DA6` | SPU transfer address | 2 |
 | `0x1F801DA8` | SPU transfer data | 8 |
-| `0x1F801DAA` | reverb output volume | 5 |
-| `0x1F801DAC` | reverb on/off | 1 |
+| `0x1F801DAA` | SPU control | 5 |
 
-**The tool mislabels all of these as voice-26 and voice-27 registers** — it assumes the SPU register
-space is a contiguous run of per-voice blocks, and `0x1F801DA2` onwards is not. The names in the table
-above are the hardware's, not the tool's.
+**The tool used to mislabel all of these as voice-26 and voice-27 registers**, because it assumed the
+SPU register space is a contiguous run of per-voice blocks. It is not: voice registers stop at
+`0x1F801D7E` (voice 23) and voices 24-31 live at `0x1F801E00`, so **everything from `0x1F801D80` to
+`0x1F801DFF` is the control and reverb block**. That is named properly now, and the VALUES are printed
+rather than only the write counts — which is what made the following readable.
 
-So the driver sets the reverb's **base address, on/off and output volume**, and never the 32
-coefficients. Why is not known. Either the coefficients are written somewhere this emulation does not
-see — through DMA, or through the transfer port at `0x1F801DA6`/`0x1F801DA8`, which is written only ten
-times — or the driver expects them to be left from something else, or the preset table at `0x3B3F4` is
-read and applied by a path that has not run by the time the machine stops.
+### 10.6.2 What the driver actually writes, with values
+
+```
+0x1F801D80  main volume left            values: 0x0000 0x0000
+0x1F801D82  main volume right           values: 0x0000 0x0000
+0x1F801D84  REVERB OUTPUT VOLUME left   values: 0x0000
+0x1F801D86  REVERB OUTPUT VOLUME right  values: 0x0000
+0x1F801D8A  key on, voices 8-15         values: 0x00FF
+0x1F801D8E  key on, voices 24-31        values: 0xFFFF 0x00FF
+0x1F801DA2  reverb work-area base       values: 0xFFFE
+0x1F801DA6  SPU transfer address        values: 0x0200 0x0202
+0x1F801DA8  SPU transfer data           values: 0x0707 (eight times)
+0x1F801DAA  SPU control                 values: 0x0000 0x0010 0x0000 0xC000 0xC020
+```
+
+**The reverb is switched off and its output volume is zero.** Bit 7 of `0x1F801DAA` is the reverb
+master enable and it is never set — `0xC000` and `0xC020` set bits 15 and 14, not bit 7. And the
+work-area base is written as `0xFFFE`, which in 8-byte units is `0x7FFF0`, the very top of SPU RAM:
+psx-spx says writing the base also resets the work address to it, so this parks the reverb at the end
+of memory, which is what "no reverb" looks like.
+
+So **the driver's init does not set the reverb up at all**, and never writes the coefficients. It is
+configured when a song starts, which the emulation does not reach — the driver idles at `0x800294A8`
+and further budget changes nothing (§10.6.1).
+
+**That leaves two things as inferences rather than readings**, and they are recorded as such: the
+preset table's role, and this project's reverb wet level, which uses `0xEA`'s observed 10240 as full
+wet. The driver cannot settle that number, because it never writes the register in the window we can
+reach.
 
 **Until that is resolved, the preset table's role is an inference**: it exists in the image, it is in
 the standard order, `reverbType` indexes it, and none of that proves the driver reads it.
