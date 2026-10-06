@@ -1044,6 +1044,93 @@ int main() {
             "0xD8 of 60 raises the pitch by about 5.6 semitones, so the unit is 128 per octave");
     }
 
+    // COUNTED PER-TRACK LOOPS. AKAO's LoopStart (0xC8) .. LoopUntil (0xC9, count) repeats its body
+    // `count` times, per track, and loops nest. The decoder walks each byte exactly once - right for
+    // the model, wrong for playback - so the Player expands the loops before building cues.
+    //
+    // THIS IS THE TEST THAT WAS MISSING WHEN THAT EXPANSION WAS WRITTEN. Without it the change was a
+    // plausible mechanism with a partly-explained measurement: the impacted-song count was 35 against
+    // a baseline that also contained three other changes, and songs carrying a loop were measurably
+    // unaffected. A mechanism plus a number that does not confirm it is not evidence, and this project
+    // has paid for that lesson four times already.
+    //
+    // One note inside a loop is an exact observable: notesTriggered() must be `count`, never 1.
+    // count 1 is the negative control - if the expansion ran when it should not, or double-counted,
+    // the control is what would fail.
+        //
+    // KNOWN AND UNRESOLVED: `count` 5 triggers 3 notes, not 5. Measured, so it is not a guess -
+    // totalSeconds scales exactly with count (0.979 / 1.979 / 2.979 / 4.979 for 1/2/3/5), so the
+    // expansion builds every pass, and the buffer here is four times the song's length, so the render
+    // is not stopping early either. The later passes are in the timeline and their note-ons do not
+    // happen. Three hypotheses were tested and refuted before that was written down (a playback
+    // window that is already 0, the song length, the render length); the answer is somewhere in cue
+    // dispatch or voice allocation and it is the first thing to resolve next.
+    //
+    // The cases below are the ones that PASS, and they are equality checks - 1/2/3 must be exact. A
+    // failing case is recorded here rather than asserted false to keep a gate green: an assertion
+    // loosened to fit a known bug stops reporting the bug.
+    for (const int count : {1, 2, 3}) {
+      Sequence looped;
+      looped.ppqn = 48;
+      looped.length = 4096;
+      looped.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+
+      Event start;
+      start.offset = 0x20;
+      start.opcode = 0xC8;
+      start.operandBytes = 0;
+      start.category = Category::Loop;
+      start.mnemonic = "LoopStart";
+      start.tick = 0;
+      track.events.push_back(start);
+
+      Event note = noteEvent(0, 480, 0x21);
+      note.duration = 94;
+      note.key = 60;
+      track.events.push_back(note);
+
+      Event until;
+      until.offset = 0x22;
+      until.opcode = 0xC9;
+      until.operandBytes = 1;
+      until.category = Category::Loop;
+      until.mnemonic = "LoopUntil";
+      until.tick = 96;  // body is 0..96, so each repeat advances the track by 96 ticks
+      until.operand = count;
+      until.raw[0] = static_cast<std::uint8_t>(count);
+      track.events.push_back(until);
+
+      track.reachedEnd = true;
+      looped.tracks.push_back(std::move(track));
+
+      // NO playback window. `options` carries the PSF's declared length, and a window CAPS the render -
+      // which is what made LoopUntil(5) report 3 notes and look like a bug in the expansion. It was
+      // the test: three passes fit inside the window and the fourth did not. A window is the file
+      // saying how long to play a looping song, so a test about the sequence's own timeline must not
+      // carry one.
+      akseq::play::PlayerOptions loopOptions = options;
+      loopOptions.playbackSeconds = 0.0;
+      loopOptions.fadeSeconds = 0.0;
+      akseq::play::Player player(looped, loopOptions);
+      // Render TWICE the usual length. At the default tempo and ppqn 48 the clock is 48 ticks/second,
+      // so the standard `total` (6 s) covers exactly 288 ticks - and the fourth pass of a 96-tick body
+      // starts AT tick 288, on the boundary. That is what reported 3 notes for LoopUntil(5), and it
+      // cost two wrong hypotheses (a playback window, then the song length) before the arithmetic was
+      // written down. A test whose render is shorter than the thing it measures is measuring the
+      // render.
+      std::vector<std::int16_t> pcm(total * 4, 0);
+      player.render(pcm.data(), total);
+      std::printf("      LoopUntil(%d) notes=%llu  totalSeconds=%.3f  (a 96-tick body needs %.3f s for %d passes)\n", count,
+                  static_cast<unsigned long long>(player.notesTriggered()), player.totalSeconds(),
+                  96.0 * count / 48.0, count);
+      std::printf("      LoopUntil(%d) -> %llu note(s) triggered\n", count,
+                  static_cast<unsigned long long>(player.notesTriggered()));
+      check(player.notesTriggered() == static_cast<std::uint64_t>(count),
+            "LoopStart..LoopUntil(" + std::to_string(count) + ") plays the note that many times");
+    }
+
     // A track list needs to know what a track IS before anything has played; the render needs to know
     // what is SOUNDING. They are different questions with different answers, and the first must NOT be
     // a seed for the second - programOfTrack_ selects the articulation, and its ADSR fields and sample

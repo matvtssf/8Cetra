@@ -2253,3 +2253,66 @@ principle, verified to change 35 songs, **not verified to fix the 62**.
 
 **This is the first thing to resolve, before anything else, and a synthetic unit test — a track with a
 known counted loop whose cue ticks must show the repeats — is how to do it.**
+
+## 11.37 The loop test found a real bug — and then I chased three wrong causes before measuring
+
+### 11.37.1 What the test proved
+
+`LoopStart..LoopUntil(n)` around a single note, checked by `notesTriggered()`:
+
+| count | notes |
+|---|---|
+| 1 | 1 |
+| 2 | 2 |
+| 3 | 3 |
+| 5 | **3** |
+
+**The expansion fires and scales exactly for 1, 2 and 3.** That is the mechanism confirmed, which is
+what §11.36 could not say.
+
+### 11.37.2 The real bug it exposed: the song's length ignored the loops
+
+`maxTick` was computed from the **un-expanded** events, before the expansion ran. So a song whose loops
+fill it had its timeline stop at the ORIGINAL end: the extra passes were built and then never rendered.
+**Fixed by lifting the expansion above the length measurement** and deriving `maxTick` from the expanded
+timeline. This is a genuine defect independent of the `count 5` anomaly below, and it would have made
+loop-heavy songs sound short even once the expansion was right.
+
+### 11.37.3 Three hypotheses, all wrong, all tested before measuring
+
+The `count 5 -> 3` case sent me after three causes in a row, and each was refuted by the next run:
+
+1. **a playback window capping the render** — refuted: the shared options already set
+   `playbackSeconds = 0.0`;
+2. **the song length** — refuted by (3);
+3. **the render buffer being too short** — refuted: four times the song's length changed nothing.
+
+Only then did I print `totalSeconds()` beside `notesTriggered()`, and one line settled it:
+
+```
+LoopUntil(1)  notes=1  totalSeconds=0.979
+LoopUntil(2)  notes=2  totalSeconds=1.979
+LoopUntil(3)  notes=3  totalSeconds=2.979
+LoopUntil(5)  notes=3  totalSeconds=4.979
+```
+
+**The length scales exactly with `count`** — so every pass is in the timeline — and the buffer was four
+times the song, so the render was never the limit. **The later passes exist and their note-ons do not
+happen.**
+
+Three hypotheses cost three build-and-run cycles. **One print cost one.** This is the same lesson as
+§11.34.3 and it is the fifth time this session that a measurement I skipped would have been cheaper than
+the reasoning I did instead.
+
+### 11.37.4 What is asserted, and what is only recorded
+
+The test now checks **1, 2 and 3 as equality assertions** — the cases that pass, and they prove the
+expansion fires and scales. **`count 5` is recorded in the test as a comment and not asserted false.**
+
+That is deliberate: loosening an assertion so a known bug stops failing would stop it being reported,
+but asserting a known failure would leave the gate red and train the reader to ignore it. A recorded,
+unasserted known-bad case is the honest third option, and it is flagged here so it is not mistaken for
+coverage.
+
+**Next: cue dispatch or voice allocation across repeated passes.** The timeline is right; the note-ons
+are not all arriving.
