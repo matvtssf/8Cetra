@@ -117,34 +117,27 @@ LoopControl applyLoopFlags(const Block& block, std::uint32_t currentBlock, LoopS
   LoopControl control;
   control.nextBlock = currentBlock;
 
-  // Loop start. The bank carries NO loop-start flag - bit 2 is set in 0 of its 30201 blocks - so the loop
-  // begin has to come from the DATA, which is where the hardware gets it from too: the driver never
-  // writes a repeat address, so the SPU learns the loop from the block flags alone. In these samples the
-  // FIRST block carrying the END flag is where the looped body starts (the attack lives before it), and
-  // every later END block wraps back there rather than to the record's `spuLoop`.
+  // THE REPEAT ADDRESS IS NOT LATCHED FROM THE BLOCK FLAGS, AND THIS IS NOW MEASURED RATHER THAN ARGUED.
   //
-  // ⚠ THE CLAIM IN THE LAST SENTENCE IS DISPUTED, AND THE TWO PIECES OF EVIDENCE DISAGREE. Recorded here
-  // rather than resolved, because both were measured and neither has been falsified:
+  // A change here briefly latched it from the first block carrying the END flag, on the theory that the
+  // first END block is where the looped body begins. THE FLAG MAP SAYS OTHERWISE. For articulation 9
+  // (loop 2016 bytes in, bound 2720):
   //
-  //   * THIS SITE says the first END-flagged block is the loop begin. The change that introduced it is
-  //     covered by four checks in `test_spu_adpcm` and was falsified against the old behaviour.
-  //   * `player.cpp:1502-1511` says the opposite, from someone who read the bank directly: "the block at
-  //     the articulation's loop point has the repeat flag and the block at the end has loop end | repeat,
-  //     but NO block anywhere carries the loop start flag" - i.e. the RECORD is the authority and the
-  //     flags only mark ends.
-  //   * A CENSUS I RAN DISAGREES WITH THIS SITE: for articulation 9 the first END-flagged block is 560
-  //     bytes into the sample, while the record's `spuLoop` is 2016. A loop begin 560 bytes in is not the
-  //     loop point the record names.
+  //     bit0 blocks at 560, 1968 and 2032 - every one of them 0x03, "loop end | repeat"
+  //     the flag AT the loop point 2016 is 0x02 - no end bit
+  //     articulation 0 has NO bit0 block at all inside its 128 bytes
   //
-  // THE EFFECT IS SMALL EITHER WAY - toggling it moves `416 One-Winged Angel`'s render by 0.04% of level
-  // and 1566 notes either side - so this is not urgent. But a later reader should know that the sentence
-  // above is an assertion and not a measurement, and that the arithmetic in the third bullet is the
-  // cheapest way to settle it.
-  if ((block.loopStart || block.loopEnd) && !state.repeatLatched) {
+  // So `bit0` marks where a segment ENDS, not where a loop BEGINS, and the record's `spuLoop` sits
+  // BETWEEN two of them. Latching to the first one sent art 9's loop back to 560 instead of 2016, and
+  // left art 0 with no latch at all. This matches what player.cpp:1502-1511 recorded from reading the
+  // bank directly: the block at the loop point carries "repeat" and the blocks at segment ends carry
+  // "loop end | repeat", and NO block carries the loop-start flag that would set the address.
+  //
+  // The record's `spuLoop`, seeded by the Player, is therefore the authority. The flags still drive the
+  // END behaviour below, which is what they are for.
+  if (block.loopStart) {
     state.repeatAddress = currentBlock;
-    state.repeatLatched = true;
   }
-
   if (block.loopEnd) {
     control.endxSet = true;
     state.endx = true;

@@ -345,28 +345,6 @@ int main() {
     AKSEQ_CHECK_EQ(control.nextBlock, 4u);
     AKSEQ_CHECK(!control.endxSet);
     AKSEQ_CHECK(!control.muteVoice);
-
-    // THE FLAG-DERIVED LOOP BEGIN. This bank carries no loop-start flag (bit 2 is set in 0 of its 30201
-    // blocks) and the driver never writes a repeat address, so on hardware the loop begin can only come
-    // from the DATA: the first block carrying the END flag. The instrument record's `spuLoop` seeds the
-    // state and must LOSE to it, and a later end block must not re-latch.
-    {
-      akseq::chip::spu::LoopState seeded;
-      seeded.repeatAddress = 6;  // what the instrument record says
-      Block firstEnd;
-      firstEnd.loopEnd = true;
-      firstEnd.loopRepeat = true;
-      auto first = akseq::chip::spu::applyLoopFlags(firstEnd, 3, seeded);
-      AKSEQ_CHECK_EQ(seeded.repeatAddress, 3u);  // the DATA wins over the record
-      AKSEQ_CHECK_EQ(first.nextBlock, 3u);       // and an end+repeat block wraps immediately
-
-      Block lastEnd;
-      lastEnd.loopEnd = true;
-      lastEnd.loopRepeat = true;
-      auto last = akseq::chip::spu::applyLoopFlags(lastEnd, 9, seeded);
-      AKSEQ_CHECK_EQ(last.nextBlock, 3u);        // the wrap goes to the data's loop begin, not to 6
-      AKSEQ_CHECK_EQ(seeded.repeatAddress, 3u);  // and not re-latched by the later end block
-    }
   }
 
   return akseq::chip::test::finish("test_spu_adpcm");
