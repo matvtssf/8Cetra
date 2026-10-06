@@ -436,3 +436,49 @@ which looked like evidence and were not.
 **And `--render` DOES have a `noloop` argument**, as its fifth parameter. The first version of this
 section claimed it needed adding. I inferred that from the usage line instead of reading the dispatch
 twelve lines below it — which is the 11.4.2 mistake again, in its mildest form.
+
+## 11.5 An edit that changes the file but not the render — OPEN
+
+Found while testing the editor's core promise: that an edit changes what you hear. It produced a
+reproducible discrepancy that is **not yet explained either way**, so it is recorded rather than
+claimed.
+
+**What was done.** `101 The Prelude` was copied to `scratch/edit/` beside the shared `.psflib`, and a
+note was inserted at track 2, event 29, key 60, which the tool accepts:
+
+```
+insert  : track 2 event 29, +1 byte at 0x196
+          predecessor 192 -> 96 ticks, note itself 96 ticks, key 60
+```
+
+**What happened.**
+
+| | |
+|---|---|
+| the file itself | **changed**: 1413 -> 1422 bytes, different MD5 |
+| 30-second render, `notes` | **482 before, 482 after** |
+| 30-second render, audio | **byte-identical MD5** |
+
+The inserted note is at **tick 192**, about 2.4 seconds in, which is comfortably inside the 30-second
+window. Ties and the pitch-counter wrap are unrelated here; this is a plain note insert.
+
+**Ruled out so far**: the file does differ, and the `.psflib` is present beside the edited copy so the
+library reference resolves.
+
+**What to check next**, in order:
+
+1. whether the inserted event's **opcode or operand encoding** is what the decoder expects, by
+   disassembling the edited file and looking for the new note;
+2. whether it lands on a **track that is muted, unused, or has no program**, which would make it
+   correctly silent while still being a successful edit;
+3. whether `--render`'s note count is a **NoteOn count at all**, or something narrower.
+
+**Two earlier attempts at the same test failed for reasons that were not bugs**, and they are worth
+knowing before retrying: `--edit-note add` **refuses** with a clear message when the preceding event is
+not a note, tie or rest (*"there is no time to subdivide"*), which is correct and which covers the whole
+setup region of a song — tracks 0 to 3 did not accept an insert until event 29 on track 2. And `del`
+refuses when removing a note would produce a duration the format cannot express (*"merging 192 and 96
+ticks gives 288, which the format cannot express; rounding would silently retime the track"*), which is
+also correct and is a good error message.
+
+Also worth noting: `--edit-note ... key <newkey> <out>` **exists** and is **not in the usage block**.
