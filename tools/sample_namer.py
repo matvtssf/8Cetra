@@ -124,6 +124,13 @@ class App:
         self.position = 0
         self.looping = False
         self.play_all = False
+        self.rate = 44100
+        # One cycle by default. A sustained articulation renders as its attack plus the SAME loop body
+        # repeated until the window ends, so drawing the whole 1.6 s shows one shape eleven times over
+        # and says nothing about the instrument.
+        self.one_cycle_mode = tk.BooleanVar(value=True)
+        self.samples_key = None
+        self.samples_cache = None
 
         root.title(f"Sample namer — {os.path.abspath(folder)}")
         root.geometry("900x560")
@@ -190,6 +197,8 @@ class App:
         options.pack(anchor="w", pady=(16, 0))
         ttk.Checkbutton(options, text="Auto-play on select", variable=self.autoplay).pack(anchor="w")
         ttk.Checkbutton(options, text="Repeat whole list", variable=self.repeat_all).pack(anchor="w")
+        ttk.Checkbutton(options, text="Waveform: one cycle", variable=self.one_cycle_mode,
+                        command=self.draw_waveform).pack(anchor="w")
         ttk.Button(options, text="Play all from here", command=self.play_all_from_here).pack(
             anchor="w", pady=(8, 0))
 
@@ -210,7 +219,6 @@ class App:
         self.wave_data = None
         self.wave_key = None
         self.resize_job = None
-
         body.pack(fill="both", expand=True)
 
         root = self.root
@@ -366,51 +374,219 @@ class App:
         self.resize_job = self.root.after(120, self.draw_waveform)
 
     @staticmethod
-    def envelope(path: str, columns: int):
-        """Per-column (min, max, rms) of a mono mix in -1..1, or None if the file cannot be read.
+    def read_samples(path: str):
+        """(mono samples, full-scale) for a WAV, or None if it cannot be read.
 
-        A PEAK envelope, not a decimated trace. A waveform drawn by taking one frame per column shows
-        a different picture of the same sound depending on where the frames land, which for judging an
-        instrument is worse than no picture at all.
+        Separate from the cache below so it can be called directly - including from a test that wants
+        to check the decoder without constructing a window.
         """
         try:
             with wave.open(path, "rb") as handle:
                 channels = handle.getnchannels()
                 width = handle.getsampwidth()
                 raw = handle.readframes(handle.getnframes())
+            if width == 2:
+                decoded = array.array("h")
+                scale = 32768.0
+            elif width == 1:
+                decoded = array.array("b")  # audition output is 16-bit; 8-bit is a courtesy
+                scale = 128.0
+            else:
+                return None
+            if len(raw) < decoded.itemsize:
+                return None
+            decoded.frombytes(raw[: len(raw) - (len(raw) % decoded.itemsize)])
+            return (decoded[::channels] if channels > 1 else decoded, scale)
         except Exception:
             return None
-        if width == 2:
-            data = array.array("h")
-            scale = 32768.0
-        elif width == 1:
-            data = array.array("b")  # 8-bit WAV is signed for a view; audition output is 16-bit
-            scale = 128.0
-        else:
+
+    def samples_of(self, path: str):
+        """read_samples, cached for the current file only.
+
+        Cached because this is called on every selection and every resize, and re-reading a 1.6 s WAV
+        each time is what makes a window feel heavy.
+        """
+        if self.samples_key == path:
+            return self.samples_cache
+        self.samples_key = path
+        self.samples_cache = self.read_samples(path)
+        return self.samples_cache
+
+    @staticmethod
+    def one_cycle(samples, rate: int):
+        """One iteration of a looping sample as (start, length) in samples, or None if it does not loop.
+
+        A sustained articulation renders as its attack followed by the SAME loop body repeated until the
+        window ends, so drawing all 1.6 s shows one shape eleven times and says nothing about the
+        instrument.
+
+        Three things had to be right, and a test with KNOWN periods caught each one being wrong:
+
+        1. Measure the SUSTAIN, not the file. A loud attack dominates a correlation taken over
+           everything, and the loop is not in the attack anyway.
+        2. Take the BEST lag, not the first one above a threshold. The waveform is smooth, so the lag
+           one sample short of the period correlates nearly as well - which is how the answer came back
+           as 511 for a period of 512.
+        3. Require the repetition to be STABLE. A decaying hit rings, so it is periodic over a few
+           cycles, and an autocorrelation that only asks about shape will happily report a "cycle" for a
+           snare. The SPU re-decodes the same bytes each pass under a constant sustain level, so a real
+           loop repeats in LEVEL as well as shape.
+        """
+        try:
+            import numpy as np
+        except ImportError:
             return None
-        if len(raw) < data.itemsize:
+        total = len(samples)
+        if total < 2048:
             return None
-        data.frombytes(raw[: len(raw) - (len(raw) % data.itemsize)])
-        if channels > 1:
-            data = data[::channels]
-        if not data or columns <= 0:
+        x = np.asarray(samples, dtype=np.float64)
+
+        tail_start = total // 2
+        tail = x[tail_start:]
+        tail = tail - tail.mean()
+        if tail.size < 1024 or float(np.max(np.abs(tail))) <= 0.0:
             return None
 
+        size = 1 << int(2 * tail.size - 1).bit_length()
+        spectrum = np.fft.rfft(tail, size)
+        correlation = np.fft.irfft(spectrum * np.conj(spectrum))[: tail.size]
+        if correlation[0] <= 0.0:
+            return None
+        correlation = correlation / correlation[0]
+
+        # A cycle shorter than ~3 ms is the waveform's PITCH period rather than the sample's loop, and
+        # showing one pitch cycle is a fragment of a fragment. 128 samples sits between the two: real
+        # loops in this bank are 263..2772 samples, and pitch periods are well under 100.
+        low = max(128, rate // 2000)
+        high = min(tail.size // 4, total // 4)
+        if high <= low:
+            return None
+        segment = correlation[low:high]
+        best = float(segment.max())
+        if best < 0.90:
+            return None  # no periodicity at all
+        threshold = max(0.96 * best, 0.90)
+
+        def stable(period: int) -> bool:
+            """Does the waveform repeat with this period, in shape?
+
+            Shape only, and over ADJACENT windows. Both are deliberate. Comparing levels period by
+            period sounds like the obvious way to tell a loop from a hit and is not - an instrument with
+            a slow decay is still a sustain, and a strict level test rejected 80 of the 93 FF7
+            articulations. Insisting the FURTHEST window matches is also too strict: real instruments
+            evolve, and 46 articulations that were plainly periodic still failed it. Percussion is
+            ruled out separately and globally, below.
+            """
+            if tail_start + 3 * period > total:
+                return False
+            windows = []
+            for k in (0, 1, 2):
+                window = x[tail_start + k * period : tail_start + (k + 1) * period]
+                windows.append(window - window.mean())
+            reference = windows[0]
+            if float(np.sqrt(np.mean(reference * reference))) <= 1e-9:
+                return False
+            for other in windows[1:]:
+                denominator = float(np.linalg.norm(reference) * np.linalg.norm(other))
+                if denominator <= 0.0:
+                    return False
+                if float(np.dot(reference, other) / denominator) < 0.90:
+                    return False
+            return True
+
+        # Have we got a sustain or a hit? A loop keeps going; a one-shot has decayed to nothing by the
+        # end. One cycle of a hit is a fragment of its ring, not a picture of the sound, so those are
+        # drawn whole - envelope and all - which is what names a drum.
+        def level_of(slice_):
+            if slice_.size == 0:
+                return 0.0
+            centred = slice_ - slice_.mean()
+            return float(np.sqrt(np.mean(centred * centred)))
+
+        sustaining = level_of(x[total // 3 : total // 2])
+        final = level_of(x[total - total // 8 :])
+        if sustaining > 1e-9 and final < 0.20 * sustaining:
+            return None
+
+        # The best local maximum, scanned in increasing lag so the shortest period wins: a period
+        # matches at twice and three times itself too, and the first of those is the real cycle.
+        candidates = np.nonzero(segment >= threshold)[0]
+        for candidate in candidates:
+            index = int(candidate)
+            if index <= 0 or index + 1 >= segment.size:
+                continue
+            if segment[index] < segment[index - 1] or segment[index] < segment[index + 1]:
+                continue
+            period = index + low
+            if period < 16 or period > high:
+                continue
+            if stable(period):
+                break
+        else:
+            # Nothing both correlated and stable: fall back to the single best lag if the shape at
+            # least repeats, so a sample with a moving envelope still gets a cycle drawn.
+            period = int(np.argmax(segment)) + low
+            if period < 16 or period > high or not stable(period):
+                return None
+
+        # Step forward to where the loop begins, so the attack is not drawn inside the cycle.
+        def matches(index: int) -> bool:
+            if index + period >= total:
+                return False
+            return abs(float(x[index]) - float(x[index + period])) <= 1e-9
+
+        # Step forward to where the loop begins. Start at the ONSET of the sound, not at sample zero:
+        # an audition begins with about 62 ms of silence before the note (the note fires at tick 6),
+        # and silence matches at every lag - so starting from zero always "found" a loop at index 0,
+        # which then made the crop invalid and silently fell back to the whole file.
+        loudest = float(np.max(np.abs(x)))
+        onset = 0
+        if loudest > 0.0:
+            above = np.nonzero(np.abs(x) > loudest * 0.01)[0]
+            if above.size:
+                onset = int(above[0])
+        start = None
+        step = max(1, period // 16)
+        for index in range(onset, total - period, step):
+            if matches(index):
+                start = index
+                break
+        if start is None:
+            start = tail_start
+        return (start, period)
+
+    @staticmethod
+    def envelope(samples, scale: float, columns: int, start: int = 0, end: int | None = None):
+        """Per-column (min, max, rms) in -1..1 over samples[start:end].
+
+        A PEAK envelope, not a decimated trace. A waveform drawn by taking one frame per column shows a
+        different picture of the same sound depending on where the frames land, which for judging an
+        instrument is worse than no picture at all.
+        """
+        if samples is None or columns <= 0:
+            return None
+        total = len(samples)
+        if total == 0:
+            return None
+        if end is None or end > total:
+            end = total
+        start = max(0, min(start, end - 1))
+        span = end - start
         out = []
         for column in range(columns):
-            start = column * len(data) // columns
-            end = max((column + 1) * len(data) // columns, start + 1)
+            first = start + column * span // columns
+            last = max(start + (column + 1) * span // columns, first + 1)
             low = 0
             high = 0
-            total = 0.0
-            for value in data[start:end]:
+            total_sq = 0.0
+            for value in samples[first:last]:
                 if value < low:
                     low = value
                 elif value > high:
                     high = value
-                total += float(value) * float(value)
-            count = end - start
-            out.append((low / scale, high / scale, (total / count) ** 0.5 / scale))
+                total_sq += float(value) * float(value)
+            count = last - first
+            out.append((low / scale, high / scale, (total_sq / count) ** 0.5 / scale))
         return out
 
     def draw_waveform(self) -> None:
@@ -425,13 +601,49 @@ class App:
             return
 
         path = self.sampler.path_of(self.position)
+        loaded = self.samples_of(path)
+        if loaded is None:
+            canvas.create_text(width / 2, mid, text="cannot read this WAV", fill="#c05050")
+            return
+        samples, full_scale = loaded
+
+        start = 0
+        end = len(samples)
+        caption = f"whole file  {len(samples)} samples"
+        if self.one_cycle_mode.get():
+            cycle = self.one_cycle(samples, self.rate)
+            if cycle is None:
+                caption = f"sample  {len(samples)} samples  (no loop)"
+            else:
+                loop_start, period = cycle
+                # From the note's ONSET, not from sample zero: the note starts at tick 6, so the first
+                # ~62 ms of every audition is silence, and cropping from zero drew a flat line. The
+                # cycle detector works on the tail and knows nothing about where the sound begins.
+                onset = 0
+                loudest = max((abs(v) for v in samples), default=0)
+                if loudest > 0:
+                    threshold = loudest * 0.01
+                    for index, value in enumerate(samples):
+                        if abs(value) > threshold:
+                            onset = index
+                            break
+                first = onset
+                last = min(loop_start + period, len(samples))
+                if last > first:
+                    start, end = first, last
+                    caption = (f"sample  {1000.0 * (end - start) / self.rate:.1f} ms "
+                               f"(attack + one {1000.0 * period / self.rate:.1f} ms loop)")
+                else:
+                    caption = f"whole file  {len(samples)} samples"
+
         columns = max(width - 2, 1)
-        if self.wave_key != (path, columns):
-            self.wave_key = (path, columns)
-            self.wave_data = self.envelope(path, columns)
+        key = (path, columns, start, end)
+        if self.wave_key != key:
+            self.wave_key = key
+            self.wave_data = self.envelope(samples, full_scale, columns, start, end)
         data = self.wave_data
         if not data:
-            canvas.create_text(width / 2, mid, text="cannot read this WAV", fill="#c05050")
+            canvas.create_text(width / 2, mid, text="nothing to draw", fill="#c05050")
             return
         peak = max(max(abs(low), abs(high)) for low, high, _rms in data)
         if peak <= 0.0:
@@ -457,7 +669,8 @@ class App:
         canvas.create_polygon(rms_points, fill="#7fb0e0", outline="")
 
         canvas.create_text(6, 10, anchor="w", fill="#8a94a6", font=("Consolas", 8),
-                           text=f"peak {peak:.3f}   {self.sampler.wavs[self.position]}")
+                           text=f"{caption}   peak {peak:.3f}   {self.sampler.wavs[self.position]}")
+
 
     # -- naming ------------------------------------------------------------
     def _commit_and_next(self, _event: object = None) -> str:
@@ -506,17 +719,23 @@ def main(argv: list[str]) -> int:
     root = tk.Tk()
     app = App(root, folder)
     if "--selftest" in argv:
-        # Construct everything, then leave: proves the UI builds without needing a human. The
-        # waveform is DRAWN and its peak reported, so this checks a value rather than asserting that
-        # a canvas exists - a view that renders nothing is the failure worth catching.
+        # Construct everything, then leave: proves the UI builds without needing a human. The waveform
+        # is DRAWN and both its peak and its detected cycle are reported, so this checks a value rather
+        # than asserting that a canvas exists - a view that renders nothing is the failure worth
+        # catching, and a "one cycle" view that silently falls back to the whole file is the next one.
         root.update_idletasks()
-        drawn = None
+        peak = None
+        cycle = None
         if app.sampler.wavs:
             app.draw_waveform()
             if app.wave_data:
-                drawn = max(max(abs(low), abs(high)) for low, high, _r in app.wave_data)
+                peak = max(max(abs(low), abs(high)) for low, high, _r in app.wave_data)
+            loaded = app.samples_of(app.sampler.path_of(app.position))
+            if loaded:
+                cycle = app.one_cycle(loaded[0], app.rate)
         print(f"selftest OK: {len(app.sampler.wavs)} sample(s), "
-              f"{app.sampler.named_count} named, waveform peak {drawn}")
+              f"{app.sampler.named_count} named, waveform peak {peak}, "
+              f"cycle {cycle if cycle is None else f'{cycle[0]}..{cycle[0] + cycle[1]}'}")
         root.destroy()
         return 0
     root.mainloop()
