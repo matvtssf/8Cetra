@@ -3409,3 +3409,63 @@ mean?** That is an ear's question. The user has the dguitar and knows how the or
 pitch, the tremolo moves the level, and the legato bends. Three of the four claims in "implement
 vibrato, tremolo and legato" are measured; the fourth - whether the depth is musically right - is now
 a specific number rather than an unknown.
+
+# 12. The refinement phase
+
+The core objective is complete (docs/11 to §11.60): reading, editing, playback and export of FF7
+PSK/AKAO against the user's own psflib, with all five of the user's outstanding items done and measured.
+Refinements now, in the user's words.
+
+## 12.1 The fade question, and a finding that is not yet pinned down
+
+The user asked whether fades are **effect toggles** rather than continuous controllers, which decides
+what an effect badge and an effect lane can draw.
+
+**They are not toggles in this implementation.** The format has eight fade opcodes and the player emits
+each as a **run of instant values** - the code's own words: *"a fade is a linear slide to a target over
+`length` ticks (a raw length of 0 means 256)"*.
+
+```
+0xA9 ExpressionFade    0xAB PanFade        0xDD VibratoDepthFade   0xDE TremoloDepthFade
+0xDF PanLfoFade        0xE9 TempoFade      0xEB ReverbDepthFade    0xF7 OverlayVolumeBalanceFade
+```
+
+**But measuring the envelope did not confirm it.** A sustained note with an `0xA9` fade to silence gave:
+
+```
+expression fade RMS: 1306 -> 5098 -> 5118      (rising, not falling)
+```
+
+and - the part that matters - **byte-identical numbers with the operands reversed**. Identical output
+from different inputs means **the inputs do not matter**, so exactly one of these is true and the test
+does not yet say which:
+
+* the `0xA9` fade **never reaches the audio**, despite being decoded, cued and applied in the code; or
+* the synthetic sequence **does not exercise it** - the note's own envelope may dominate the window the
+  RMS is measured over, whatever the expression does.
+
+**Next measurement**: take the RMS over a window where the instrument is already in its sustain, and
+compare a run **with** the fade against one **without** it, at the same points. If they match, the fade
+is missing; if they differ, the test was looking at the wrong part of the envelope.
+
+## 12.2 The effects layer the user asked for
+
+1. **Effect badges** in the arrangement, drawn and hit-tested like the modulation badges that already
+   work - one per effect, opening the settings on click.
+2. **Effect lanes in the piano roll**, one per active effect, showing its value over time: volume as a
+   level line, vibrato as the pitch depth, pan as position, reverb as its depth, fades as their ramp.
+   **This is the piece that makes an effect visible while it plays**, and the model already carries every
+   value - the fades emit a run of cues, so the data for a lane is literally already there.
+3. **A reverb badge** showing the settings; reverb is already a first-class cue kind with on/off/depth.
+4. **An effect rack where the transport currently is** - add any effect, toggle it off without deleting
+   its events, and stop it.
+5. **MML** - deferred. **AKAO VERSION_1_0 is binary and contains no MML text**, so this cannot be a view
+   of stored MML: it means **generating** MML from the model. The user is asking BRR890 about the
+   dialect before any of it is built.
+
+## 12.3 Still open from the core phase
+
+**The vibrato depth is 3.9 cents** - the published rule applied exactly (bit 7 picks a 50 or 700 cent
+range, the low seven bits scale within it, and the FF7 set uses a depth of 10 in 977 events). A musical
+vibrato is normally twenty to fifty cents. The instrument here cannot resolve a quarter-sample period
+change, so it is a printed number rather than a closed question, and it wants an ear.
