@@ -39,7 +39,17 @@ inline constexpr std::uint16_t kPitchMax = 0x4000;
 // DuckStation's SampleVoice about carry out of bit 12); the extra bits are unreachable at
 // step <= 0x4000 but keep the arithmetic obviously overflow-free.
 struct Pitch {
-  std::uint32_t counter = 0;
+  // 64-BIT ON PURPOSE, and narrowing this back to 32 breaks a real song.
+  //
+  // The counter only ever grows: the whole part is read as a position and never consumed, because the
+  // voice tracks its block position separately. That is fine until it overflows, and then `advance`
+  // computes `(counter >> 12) - before` on a wrapped value and UNDERFLOWS to about 2^20. The caller
+  // loops once per returned sample, so one output sample decodes a million ADPCM blocks.
+  //
+  // That is not hypothetical: `102a Opening ~ Bombing Mission` took 11 seconds of CPU to render 20
+  // seconds of audio, with the entire cost inside a single second, because a note above unity pitch
+  // pushed the counter past 2^32 about 15 seconds in. Every other song was fine. See docs/11 11.3.
+  std::uint64_t counter = 0;
 
   [[nodiscard]] static std::uint16_t clampStep(std::uint16_t step) noexcept {
     return step > kPitchMax ? kPitchMax : step;
@@ -52,13 +62,14 @@ struct Pitch {
   // (0..3 with a legal step). The fractional part stays in the counter, so repeated calls are
   // exactly equivalent to one call with the accumulated step — a property a test asserts.
   [[nodiscard]] std::uint32_t advance(std::uint16_t step) noexcept {
-    const std::uint32_t before = counter >> 12;
+    const std::uint64_t before = counter >> 12;
     counter += clampStep(step);
-    return (counter >> 12) - before;
+    // The delta is small even though the counter is not; the cast is of the difference, not the total.
+    return static_cast<std::uint32_t>((counter >> 12) - before);
   }
 
   // Whole sample positions the counter currently sits past a block boundary.
-  [[nodiscard]] std::uint32_t sampleIndex() const noexcept { return counter >> 12; }
+  [[nodiscard]] std::uint64_t sampleIndex() const noexcept { return counter >> 12; }
 
   // Consume whole sample positions, leaving the fractional part untouched.
   void consume(std::uint32_t whole) noexcept { counter -= whole << 12; }

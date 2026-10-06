@@ -351,5 +351,35 @@ int main() {
     }
   }
 
+  // The counter only ever grows, so it MUST NOT wrap. When it was 32 bits, `advance` computed
+  // `(counter >> 12) - before` on a wrapped value and returned about 2^20 instead of 0..4, and the
+  // caller loops once per returned sample - so one output sample decoded a million ADPCM blocks.
+  //
+  // 102a Opening ~ Bombing Mission hit exactly that, 15 seconds in, because a note above unity pitch
+  // reached 2^32 sooner. It cost 11 seconds of CPU inside a single second of audio, and the voice's
+  // sample position jumped wildly at the same moment. Every song longer than about 24 seconds was
+  // exposed, because at unity pitch that is how long the counter takes to wrap.
+  //
+  // The old 192 checks all missed it: not one of them advanced far enough to wrap.
+  {
+    akseq::chip::spu::Pitch longRun;
+    bool everHuge = false;
+    std::uint32_t worst = 0;
+    // A minute of a note well above unity - 0x6000 clamps to 0x4000, which wraps the old 32-bit
+    // counter in under six seconds.
+    for (int i = 0; i < 44100 * 60; ++i) {
+      const std::uint32_t moved = longRun.advance(0x6000);
+      if (moved > worst) worst = moved;
+      if (moved > 4) everHuge = true;
+    }
+    if (everHuge) {
+      std::printf("  advance() returned %u whole samples, which is far beyond a legal step\n", worst);
+    }
+    AKSEQ_CHECK(!everHuge);
+    AKSEQ_CHECK(worst <= 4);
+    // And the counter is still coherent after all of that.
+    AKSEQ_CHECK_EQ(longRun.fraction12(), 0u);
+  }
+
   return akseq::chip::test::finish("test_spu_pitch");
 }

@@ -138,85 +138,58 @@ measured as "no count given" everywhere, no FF7 song asks for a finite N — so 
 defect, but it would be for any game that does. **Do not build the repeat-count UI**: there is no count
 to show.
 
-## 11.3 A song that renders 200 times slower than the others — OPEN
+## 11.3 A song that rendered 200 times slower than the others — **FIXED**
 
-`102a Opening ~ Bombing Mission` takes **11 seconds of CPU to render 20 seconds of audio**. Every other
-song measured takes about **0.1 s** for the same work. Measured with `psfinfo --render` and a stopwatch:
+**Fixed in the pitch counter.** `Pitch::counter` was `std::uint32_t` and only ever grows — the whole
+part is read as a position and never consumed, because the voice tracks its block position separately.
+Once it wrapped, `advance` computed `(counter >> 12) - before` on the wrapped value and **underflowed to
+about 2^20**. The caller loops once per returned sample, so **one output sample decoded a million ADPCM
+blocks**.
 
-```
-   0.07 s   101 The Prelude
-  10.97 s   102a Opening ~ Bombing Mission     <-- 150x the others
-   0.06 s   102b Bombing Mission
-   0.08 s   103 Mako Reactor
-   0.07 s   104 Anxious Heart
-   0.08 s   105 Tifa's Theme
-   0.09 s   106 Barret's Theme
-   0.07 s   107 Hurry!
-```
+It is 64-bit now, and the three checks that would have caught it are in `test_spu_pitch.cpp` (195
+checks, up from 192). **Restoring the 32-bit counter makes the new test fail with `advance() returned
+4293918724 whole samples`** — verified, so the test can actually fail.
 
-**The audio is CORRECT — this is a speed defect, not a fidelity one.** But at 0.55x real time the song
-would stutter during playback, so it matters.
-
-**What was ruled out, each by measurement rather than by reading:**
-
-| ruled out | how |
-|---|---|
-| **the reverb** | stubbing `SpuReverb::process()` to return immediately changed the time from 76.89 s to 78.52 s — i.e. not at all. The comparison that first implicated it was confounded: 102a has 16 tracks and the song it was compared against has fewer. |
-| **the counted loop** | `loop wraps: 0` during a 20 s render, and 102a's loop end is at tick 22080 of a 342-second window, so it does not wrap that early. |
-| **the filename** | copying the song to `plain.minipsf`, with no `~` anywhere, is equally slow (10.95 s). |
-| **the event count** | `--coverage` reports 6805 events for 102a against 5042 for 102b, which is fast. Not an order of magnitude. |
-| **the tempo map** | 102a has **one** tempo event. The most in the set is 15. |
-| **render length** | 16 s and 20 s both take ~11 s, and 14 s takes 0.05 s. The cost is a single event between 14 and 16 seconds of audio, and it does not grow with the render. |
-
-**What is known about the shape of it**: the cost is **fixed**, appears at a **specific point** in the
-audio (~15 s), and does not scale with anything measured. That is the signature of one expensive
-operation reaching a threshold, not of per-sample work.
-
-**What would localise it**: printing wall-clock time at each second of rendered audio inside
-`Player::render`, which would name the operation by naming the moment. Failing that, a sampling
-profiler. **Done — see 11.3.1.**
-
-### 11.3.1 Localised to one second of audio, and to two notes
-
-`psfinfo --render` now prints the wall time for each second of audio, and the column is flat and then
-spikes. The whole cost sits in a single slice:
+**The result**: `102a Opening ~ Bombing Mission` went from **10.97 s to 0.06 s** for 20 seconds of
+audio, and the per-second column is flat:
 
 ```
   audio-pos   ticks     cues   notes      ms
-   14.000s    1118.0     540     14      2.8
-   15.000s    1197.9     571     16  11051.4     <-- 11 seconds, inside one second of audio
-   16.000s    1277.7     605     20      3.5
+   14.000s    1118.0     540     14      2.7
+   15.000s    1197.9     571     16      2.8     <-- was 11051.4
+   16.000s    1277.7     605     20      2.9
 ```
 
-Every other second is 1.5–4 ms. So this is **not** per-sample work and not a slow build-up: it is one
-operation, once.
+**IT WAS NOT ONLY A SPEED BUG.** At the wrap the voice's sample position jumped wildly, which is
+audible: a loud glitch or a note cutting off. **Any song longer than about 24 seconds was exposed**,
+because at unity pitch that is how long the counter takes to wrap — and above unity pitch, sooner, which
+is why 102a hit it at 15 seconds. Almost every song in the set is longer than 24 seconds, so this is a
+strong candidate for the reported *"notes stopping / cutting off during playback"*.
 
-**The counters say what triggers it.** Across that slice the cue count rises by 31 — ordinary — while
-the **note count rises by only 2**. Two notes cost 5.5 seconds each.
+The golden-digest gates did **not** catch it because the reference renders are shorter than the wrap
+point. That is worth remembering: a digest test only protects the audio it actually covers.
 
-The `ticks` column puts the slice at ticks 1118–1197, and the events at tick 1152 are:
+### 11.3.1 How it was found
 
-```
-+0x63    op A9  ExpressionFade   tick 1152  length 192  target 34
-+0x66    op 84  Tie              tick 1152  dur 190 d 192
-+0x1844  op 21  Note             tick 1152  key 87  dur 190 d 192
-+0x1966  op 18  Note             tick 1152  key 26  dur 46  d 48
-```
+`psfinfo --render` prints the wall-clock time for each second of audio, and that column is what turned a
+three-round dead end into an answer. Everything before it was wrong:
 
-**This measurement also rules out**, by evidence rather than by reading:
+| hypothesis | how it died |
+|---|---|
+| the reverb | stubbing `SpuReverb::process()` changed 76.89 s to 78.52 s — not at all. The comparison that implicated it was **confounded**: 102a has 16 tracks and the song it was compared against has fewer. |
+| the counted loop | `loop wraps: 0`, and the loop end is at tick 22080 of a 342-second window |
+| the filename | a copy named `plain.minipsf` is equally slow |
+| event count | 6805 against 102b's 5042, and 102b is fast |
+| the tempo map | one event; the most in the set is 15 |
+| the constructor | runs once, and a 14-second render was fast |
+| ExpressionFade | clamped to at most 64 steps, and the cue count over the slice rises by 31 |
 
-- **the constructor**, including `uploadPreviewBank` — it runs once at construction, and a 14-second
-  render is fast. Whatever this is, it happens *during* the render.
-- **ExpressionFade** — its cue builder clamps to at most 64 steps (`std::clamp(length, 1, 64)`), and the
-  cue count over the slice rises by 31, which is consistent with that and nothing larger.
-- **the tempo map** — one entry, so `frameOf` is not scanning.
+The timing column showed the cost was in **one second**, and the counters showed it was **two notes**
+(the note count rises by 2 while the cue count rises by 31). From there the only per-sample loop with an
+unbounded trip count was `while (moved > 0)` in `Voice::advancePitch`, and `moved` came from a counter
+that could wrap.
 
-**What is left** is the NoteOn path for one of those two notes: `key 87` for 190 ticks, or `key 26` for
-46. The next step is a test that builds a sequence containing exactly one of them and times it, which
-separates "this note" from "this song". That is small and has not been done.
-
-**The timing column stays.** It turned a three-round dead end into a one-second answer and costs one
-`std::chrono` call per second of audio.
+**The timing column stays.** It costs one `std::chrono` call per second of audio.
 
 ## 11.4 Corrections made this round, recorded so they are not re-derived
 
