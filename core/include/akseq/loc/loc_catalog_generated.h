@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 104> kCatalog = {{
+inline constexpr std::array<Entry, 105> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -73,6 +73,7 @@ inline constexpr std::array<Entry, 104> kCatalog = {{
     {"status.selected", "selected track {track}, note {note} (key {key}, tick {tick})", "トラック {track}、音符 {note}（キー {key}、ティック {tick}）"},
     {"status.selected.none", "no note near there", "近くに音符がありません"},
     {"status.selected.snapped", "selected track {track}, note {note} (key {key}, tick {tick}) [snapped]", "トラック {track}、音符 {note}（キー {key}、ティック {tick}）［スナップ］"},
+    {"status.settings.repaired", "settings: {count} line(s) could not be read and used defaults; first: {first}", "設定: {count} 行を読み取れず既定値を使用しました。最初の内容: {first}"},
     {"status.snap", "snap: {mode}", "スナップ: {mode}"},
     {"status.snapmode.beat", "beat", "拍"},
     {"status.snapmode.measure", "measure", "小節"},

@@ -127,6 +127,10 @@ struct AppState {
   int selectedEvent = -1;
   bool dirty = false;
   std::string statusMessage;
+  // A notice raised BEFORE the first song loads, which `loadSong` must not wipe. The settings
+  // diagnostics are the only thing here: they are known before any song is opened, and `loadSong`
+  // clears `statusMessage` at startup, so putting them there meant they were never seen on screen.
+  std::string startupNotice;
   RECT exportRect{};  // where the transport's Export button was drawn, so the click matches it
   RECT undoRect{};
   RECT redoRect{};
@@ -2159,6 +2163,8 @@ void drawApp(HWND hwnd, HDC target) {
   const std::string middle =
       !g_app.statusMessage.empty()
           ? g_app.statusMessage
+      : !g_app.startupNotice.empty()
+          ? g_app.startupNotice
           : (akseq::loc::tr("status.bank", {{"name", g_app.bankName}}) + "   |   " +
              akseq::loc::tr("status.audio", {{"state", g_app.audioStatus}}));
   const std::string transportLine =
@@ -3515,6 +3521,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   akseq::loc::setLocale(startup.locale == "ja" ? akseq::loc::Locale::Japanese
                                                : akseq::loc::Locale::English);
   applyTagCodePageSetting(startup.tagCodePage);
+
+  // SURFACE THE SETTINGS DIAGNOSTICS, which nothing did before.
+  //
+  // `parseSettings` records every malformed line in `Settings::diagnostics`, `clampSettings` repairs
+  // every out-of-range value, and `settings.h` states the intent plainly: "the whole point of clamping
+  // and diagnostics is that nonsense is visible". It was not visible. The vector was populated,
+  // tested, and then dropped on the floor at this call site, so a user with a hand-edited or truncated
+  // settings file got silent repairs and no way to know why their window position or zoom had reset.
+  //
+  // Reported AFTER setLocale, so it is in the user's language, and through showStatus, which is just a
+  // string - the window does not exist yet, and the message is drawn when it first paints.
+  if (!startup.diagnostics.empty()) {
+    g_app.startupNotice = akseq::loc::tr("status.settings.repaired",
+                                         {{"count", std::to_string(startup.diagnostics.size())},
+                                          {"first", startup.diagnostics.front()}});
+  }
 
   // An optional folder argument, so the app can be pointed at any PSF collection — and so an edit
   // can be tested against a copy rather than the user's own files. A MiniPSF's export lands beside

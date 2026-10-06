@@ -515,3 +515,43 @@ strings, and the catalog holds an unused `error.load.failed` — which together 
 untranslated error path. It is not: the string is wrapped where it is drawn. Reading the three
 assignments without following `loadError` to its use was that same mistake again, and this time the
 check happened before the claim rather than after.
+
+## 11.7 The settings diagnostics were recorded, tested, and never shown — FIXED
+
+`settings.h` states the intent plainly: *"VALUES ARE VALIDATED, NOT TRUSTED... the whole point of
+clamping and diagnostics is that nonsense is visible."* `parseSettings` records every malformed line in
+`Settings::diagnostics`, `clampSettings` repairs every out-of-range value, and the test asserts both —
+*"exactly one diagnostic"*, *"and it says what was wrong"*.
+
+**None of it reached the user.** `diagnostics` was referenced only inside `settings.h`, `settings.cpp`
+and their test. `app/main.cpp` had **zero** references. A hand-edited or truncated settings file got
+silent repairs and no way to find out why a window position or zoom had reset.
+
+**Fixed, and it took three attempts because two things were in the way:**
+
+1. The first wiring called `showStatus`, which was correct-looking and produced nothing on screen.
+2. `loadSong` **clears `statusMessage`** (`app/main.cpp:568`), and the app loads its first song during
+   window setup — **after** the settings are read — so the notice was wiped before anything painted.
+3. The fix therefore needed its own field, `AppState::startupNotice`, which `loadSong` does not touch,
+   and the status bar now prefers `explicit message -> startup notice -> bank and audio state`.
+
+**Verified by looking at it**, not by reasoning: launched with a deliberately corrupt settings file
+(out-of-range integers, `42abc`, a negative track count, a keyless line, a line with no `=` at all) and
+captured the status bar:
+
+```
+paused  tick 0 / 10046 | 00:00:00 | settings: 1 line(s) could not be read and used
+defaults; first: no '=' in: this line has no equals sign  | [ ] note  shift+[ ] song
+```
+
+One diagnostic, because the other seven lines were either valid pairs or **unknown keys** — and an
+unknown key is deliberately *not* an error, so a newer version's settings file still loads
+(`settings.cpp:147` asserts exactly that).
+
+**Also worth noting**: the app only writes settings on a **clean exit**, which is why the file is
+usually absent — every test in this project force-kills it. `build/app/akseq-settings.txt` appears only
+after a normal close, which is why the smoke test deletes it as a leftover.
+
+**And the locale key added for this regenerated automatically**, through the dependency added in 11.4:
+`[1/1] locgen: locales -> loc_catalog_generated.h  105 keys, en and ja complete`. That fix is already
+paying for itself.
