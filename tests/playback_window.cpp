@@ -1044,6 +1044,37 @@ int main() {
             "0xD8 of 60 raises the pitch by about 5.6 semitones, so the unit is 128 per octave");
     }
 
+    // A track list needs to know what a track IS before anything has played; the render needs to know
+    // what is SOUNDING. They are different questions with different answers, and the first must NOT be
+    // a seed for the second - programOfTrack_ selects the articulation, and its ADSR fields and sample
+    // are applied to the voice at note-on, so filling it in for display would change what you hear
+    // before the song's own first 0xA1. Both halves of that are checked here.
+    {
+      Sequence declared = sustainedSequence(0);
+      {
+        Event pc;
+        pc.offset = 0x26;
+        pc.opcode = 0xA1;
+        pc.operandBytes = 1;
+        pc.category = Category::Control;
+        pc.mnemonic = "ProgramChange";
+        pc.tick = 24;
+        // 5 survives BOTH normalisations - the preview bank has 6 instruments and the real one 93 - so
+        // the expectation below does not depend on which bank the test carries.
+        pc.raw[0] = 5;
+        // BOTH fields: the cue builder reads e.operand for a program change while other opcodes read
+        // e.raw, and the decoder fills both. A fixture that sets only one tests the wrong thing -
+        // which is exactly what happened here first time and made the check fail for a false reason.
+        pc.operand = 5;
+        declared.tracks[0].events.push_back(pc);
+      }
+      akseq::play::Player player(declared, options);
+      check(player.declaredProgramOfTrack(0) == 5,
+            "the DECLARED program is readable before a single frame is rendered");
+      check(player.programOfTrack(0) == 0,
+            "and the SOUNDING program is untouched, because it drives the articulation and ADSR");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.

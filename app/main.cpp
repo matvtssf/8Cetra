@@ -911,6 +911,10 @@ Panes paneRects(HWND hwnd) {
 void rebuildArrangement(const std::string& title) {
   akseq::view::SongLayoutOptions options;
   options.blockWidth = std::max(320, 1400);
+  // Wider than the 92 the channel number alone needed, because the row label now carries the
+  // instrument's NAME from the user's names.json as well. The mixer bars keep to the right of the
+  // name, so the column is number, name, volume, pan - left to right, in the order they are read.
+  options.labelWidth = 240;
   g_app.songLayout = akseq::view::buildSongLayout(g_app.seq, options);
   // Modulation spans come from the same model the layout did, in the same place, so an edit that moves
   // a 0xB4 moves its badge with it rather than leaving a stale marker behind.
@@ -1645,7 +1649,7 @@ void drawApp(HWND hwnd, HDC target) {
     // yet" visible without a second label.
     if (g_app.selectedTrack >= 0 && g_app.player != nullptr) {
       const int articulation = static_cast<int>(
-          g_app.player->programOfTrack(static_cast<std::size_t>(g_app.selectedTrack)));
+          g_app.player->declaredProgramOfTrack(static_cast<std::size_t>(g_app.selectedTrack)));
       const std::string& named = g_app.instrumentNames.find(articulation);
       const std::string shown =
           named.empty() ? std::to_string(articulation)
@@ -1873,7 +1877,7 @@ void drawApp(HWND hwnd, HDC target) {
 
       // The mixer, beside the channel number: a volume bar and a pan marker. Both are drawn from the
       // same rectangles that the click handler tests, so what is on screen is what responds.
-      const int mixLeft = arr.left + 6 + 34;
+      const int mixLeft = arr.left + 6 + 162;
       const int mixRight = std::min(static_cast<int>(arr.right) - 8,
                                     static_cast<int>(arr.left) + 6 +
                                         static_cast<int>(g_app.songLayout.labelWidth));
@@ -1928,9 +1932,18 @@ void drawApp(HWND hwnd, HDC target) {
       } else if (g_app.soloTrack == row.track) {
         label = "S  " + label;
       }
+      // Then the instrument, by the name the user transcribed where one exists. `row.label` is already
+      // the channel number, so an unnamed articulation reads exactly as it did before names existed
+      // rather than gaining a second number.
+      if (g_app.player != nullptr && row.track < 64) {
+        const std::string& named = g_app.instrumentNames.find(
+            static_cast<int>(g_app.player->declaredProgramOfTrack(row.track)));
+        if (!named.empty()) label += "  " + named;
+      }
       const std::wstring label2 = toWide(label);
-      RECT lr{arr.left + 8, y, arr.left + 6 + 30, y + row.height};
-      DrawTextW(target, label2.c_str(), -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+      RECT lr{arr.left + 8, y, arr.left + 6 + 156, y + row.height};
+      DrawTextW(target, label2.c_str(), -1, &lr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
     // The playhead, shared with the lower pane: one position, drawn in both.

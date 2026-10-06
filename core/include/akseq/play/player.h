@@ -257,6 +257,16 @@ class Player {
   [[nodiscard]] std::uint8_t programOfTrack(std::size_t track) const noexcept {
     return track < programOfTrack_.size() ? programOfTrack_[track] : 0;
   }
+  // The articulation the track DECLARES, from its first program change, for labelling a track list
+  // before anything has played.
+  //
+  // This has to be a SEPARATE value rather than a seed for programOfTrack: that one drives the audio -
+  // it selects the articulation, and its ADSR fields and sample are applied to the voice at note-on -
+  // so filling it in for display would change what you hear before the song's own first 0xA1.
+  // A track list wants to know what a track IS; the render wants to know what is SOUNDING.
+  [[nodiscard]] std::uint8_t declaredProgramOfTrack(std::size_t track) const noexcept {
+    return track < declaredProgram_.size() ? declaredProgram_[track] : 0;
+  }
   // Which bank is in use, for a status line: "FF7" or "preview".
   [[nodiscard]] const char* bankName() const noexcept { return bank_ ? "FF7 sample bank" : "preview"; }
 
@@ -363,6 +373,9 @@ class Player {
   std::size_t nextCue_ = 0;
   std::size_t tracks_ = 0;
   std::vector<std::uint8_t> programOfTrack_;
+  // What each track's first program change selects. Read-only, and deliberately not what the render
+  // uses - see declaredProgramOfTrack.
+  std::vector<std::uint8_t> declaredProgram_;
   // Per-track ADSR fields, seeded from the articulation on a program change and then edited one
   // field at a time by the sequence's own ADSR events. The register is recomposed from these at
   // note-on, which is what applies them.

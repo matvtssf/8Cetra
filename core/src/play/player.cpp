@@ -687,6 +687,29 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     return static_cast<int>(a.kind) < static_cast<int>(b.kind);
   });
 
+  // What each track DECLARES as its instrument, from its earliest program change, for labelling a
+  // track list before anything has played. The cues are sorted by frame above, so the first Program
+  // cue seen per track is its earliest.
+  //
+  // Normalised exactly as apply() normalises it, so the label names the articulation that will
+  // actually sound rather than the raw byte.
+  declaredProgram_.assign(trackCount, 0);
+  {
+    const std::size_t articulationCount =
+        (bank_ && !bank_->empty()) ? bank_->articulationCount() : 6u;
+    std::vector<bool> seen(trackCount, false);
+    for (const Cue& cue : cues_) {
+      if (cue.kind != CueKind::Program) continue;
+      if (cue.track >= trackCount || seen[cue.track]) continue;
+      seen[cue.track] = true;
+      const std::int32_t program = cue.a < 0 ? 0 : cue.a;
+      declaredProgram_[cue.track] =
+          articulationCount == 0
+              ? 0
+              : static_cast<std::uint8_t>(static_cast<std::size_t>(program) % articulationCount);
+    }
+  }
+
   // The PSF's declared playback window. When one is given it REPLACES the sequence's own end: the
   // file is saying how long to play, and for a looping song that is longer than the sequence - 101 The
   // Prelude declares 4:19 against a 2:34 sequence, so it is meant to loop and then fade.
