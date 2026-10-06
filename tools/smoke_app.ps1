@@ -39,12 +39,28 @@ Remove-Item (Join-Path $env:APPDATA "AkaoSequencer\settings.txt") -Force -ErrorA
 Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 400
 
-$tmp = Join-Path $env:TEMP "akseq-smoke"
-New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+# Run against a COPY of the fixtures, never the real ones. The application writes an exported song
+# beside its source - and a WAV export is tens of megabytes - so a mis-aimed click here would litter
+# the user's own collection. It did, once: a wrong button coordinate sent "undo" to Export WAV and
+# left a 45 MB file in FF7PSF.
+#
+# The copy lives INSIDE the workspace, not in %TEMP%. Under a confined harness the application cannot
+# write to %TEMP% at all - it reports "cannot write <path>" and refuses, correctly - and the export
+# check below then fails for a reason that has nothing to do with the application.
+$tmp = Join-Path $root "scratch\smoke"
+Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+$songs = Join-Path $tmp "songs"
+New-Item -ItemType Directory -Force -Path $songs | Out-Null
+Copy-Item (Join-Path $fixturePath "*.psflib") $songs -Force
+Get-ChildItem $fixturePath -Filter "*.minipsf" | Select-Object -First 12 | ForEach-Object {
+  Copy-Item $_.FullName $songs -Force
+}
+Write-Output "smoke: using a copy of the fixtures at $songs"
+
 $errLog = Join-Path $tmp "stderr.txt"
 Remove-Item $errLog -Force -ErrorAction SilentlyContinue
 
-Start-Process -FilePath $exePath -ArgumentList "`"$fixturePath`"" -WorkingDirectory $root `
+Start-Process -FilePath $exePath -ArgumentList "`"$songs`"" -WorkingDirectory $root `
   -RedirectStandardOutput (Join-Path $tmp "stdout.txt") -RedirectStandardError $errLog
 Start-Sleep -Seconds 6
 
@@ -58,6 +74,8 @@ public class Smoke {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rt,B; }
   public static IntPtr Main(uint want) { IntPtr f=IntPtr.Zero;
     EnumWindows((h,l)=>{ uint pid; GetWindowThreadProcessId(h,out pid);
       if(pid==want){ var c=new StringBuilder(256); GetClassName(h,c,256);
@@ -74,6 +92,18 @@ public class Smoke {
     PostMessage(h, 0x0201, (IntPtr)1, lp); PostMessage(h, 0x0202, (IntPtr)0, lp); }
   public static void Key(IntPtr h, int vk) {
     PostMessage(h, 0x0100, (IntPtr)vk, (IntPtr)0); PostMessage(h, 0x0101, (IntPtr)vk, (IntPtr)0); }
+  public static void Char(IntPtr h, int ch) {
+    PostMessage(h, 0x0102, (IntPtr)ch, (IntPtr)0); }
+  public static void Type(IntPtr h, string s) {
+    foreach (char c in s) { Char(h, (int)c); } }
+  public static void Drag(IntPtr h, int x0, int y0, int x1, int y1) {
+    IntPtr d = (IntPtr)((y0 << 16) | (x0 & 0xFFFF));
+    PostMessage(h, 0x0201, (IntPtr)1, d);
+    IntPtr mid = (IntPtr)((((y0 + y1) / 2) << 16) | (((x0 + x1) / 2) & 0xFFFF));
+    PostMessage(h, 0x0200, (IntPtr)1, mid);
+    IntPtr up = (IntPtr)((y1 << 16) | (x1 & 0xFFFF));
+    PostMessage(h, 0x0200, (IntPtr)1, up);
+    PostMessage(h, 0x0202, (IntPtr)0, up); }
 }
 "@
 
@@ -86,6 +116,35 @@ if (-not $proc) {
 $h = [Smoke]::Main([uint32]$proc.Id)
 $list = [Smoke]::List([uint32]$proc.Id)
 Write-Output "smoke: driving $Exe (pid $($proc.Id))"
+
+# Button centres, derived from the layout rather than read off a screenshot. See the note by the undo
+# steps below for why this is spelled out.
+#
+# The ribbon is at CLIENT y 26..60 (kTitleHeight to kHeaderHeight) and is laid out left to right from
+# cursorX = kSidebarWidth + 12 = 280: play (+34+6), stop (+30+6), position readout (+354), then the
+# tempo field at 706..802 and the meter at 810..880. A first version of this file used y=78 for both,
+# which came from measuring a SCREENSHOT - and PrintWindow draws the window, frame and all, into a
+# client-sized bitmap, so image coordinates are not client coordinates. The meter click hit nothing.
+$clientRect = New-Object Smoke+R
+[void][Smoke]::GetClientRect($h, [ref]$clientRect)
+$rowY = [int]($clientRect.B - 17)
+$exportRight = [int]$clientRect.Rt - 14
+$wavRight = $exportRight - 92 - 6
+$redoRight = $wavRight - 92 - 6
+$undoRight = $redoRight - 62 - 6
+$undoX = $undoRight - 31
+$redoX = $redoRight - 31
+$exportX = $exportRight - 46
+$bpmX = 754
+$meterX = 845
+$ribbonY = 43
+# The panes: top = kHeaderHeight, bottom = client height - kTransportHeight, split = top + 42% of it.
+$top = 60
+$bottom = [int]$clientRect.B - 34
+$split = $top + [int](($bottom - $top) * 42 / 100)
+$notationRulerY = $split + 6 + 8
+$dividerY = $split + 3
+Write-Output "smoke: client $($clientRect.Rt)x$($clientRect.B) undo=$undoX redo=$redoX export=$exportX bpm=$bpmX meter=$meterX split=$split"
 
 # Each step is a thing a user can do. Order matters: a note is selected before the edit keys, and the
 # out-of-bounds case is reached by transposing AFTER a delete, which is the whole point of that pair.
@@ -107,15 +166,51 @@ $steps = @(
   @{ n = "play Space";           f = { [Smoke]::Key($h, 0x20) } },
   @{ n = "mixer volume click";   f = { [Smoke]::Click($h, 380, 202) } },
   @{ n = "mixer pan click";      f = { [Smoke]::Click($h, 495, 202) } },
-  @{ n = "notation zoom in";     f = { [Smoke]::Click($h, 1406, 396) } },
-  @{ n = "arrangement zoom out"; f = { [Smoke]::Click($h, 1886, 99) } },
+  @{ n = "notation zoom in";     f = { [Smoke]::Click($h, 1398, $notationRulerY) } },
+  @{ n = "arrangement zoom out"; f = { [Smoke]::Click($h, 1397, 70) } },
   @{ n = "select track row 6";   f = { [Smoke]::Click($h, 420, 270) } },
   @{ n = "switch song";          f = { [void][Smoke]::SendMessage($list, 0x0186, [IntPtr]7, [IntPtr]0); [void][Smoke]::PostMessage($h, 0x0111, [IntPtr](1 -bor (1 -shl 16)), $list) } },
   @{ n = "another song";         f = { [void][Smoke]::SendMessage($list, 0x0186, [IntPtr]20, [IntPtr]0); [void][Smoke]::PostMessage($h, 0x0111, [IntPtr](1 -bor (1 -shl 16)), $list) } },
   @{ n = "stop Space";           f = { [Smoke]::Key($h, 0x20) } },
   @{ n = "Home";                 f = { [Smoke]::Key($h, 0x24) } },
   @{ n = "arrow keys";           f = { [Smoke]::Key($h, 0x25); [Smoke]::Key($h, 0x26); [Smoke]::Key($h, 0x27); [Smoke]::Key($h, 0x28) } },
-  @{ n = "PageDown";             f = { [Smoke]::Key($h, 0x22) } }
+  @{ n = "PageDown";             f = { [Smoke]::Key($h, 0x22) } },
+  # The inline tempo field is the only place the application parses text the user types, so all three
+  # of its outcomes get exercised: a value, a refusal, and a cancel.
+  @{ n = "tempo: type 140";      f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "140") } },
+  @{ n = "tempo: Enter";         f = { [Smoke]::Key($h, 0x0D) } },
+  @{ n = "tempo: type 12x";      f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "12x") } },
+  @{ n = "tempo: Enter (bad)";   f = { [Smoke]::Key($h, 0x0D) } },
+  @{ n = "tempo: type junk";     f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "....") } },
+  @{ n = "tempo: Enter (junk)";  f = { [Smoke]::Key($h, 0x0D) } },
+  @{ n = "tempo: open+Escape";   f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Key($h, 0x1B) } },
+  @{ n = "tempo: backspace";     f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "999"); [Smoke]::Key($h, 0x08); [Smoke]::Key($h, 0x0D) } },
+  @{ n = "meter click";          f = { [Smoke]::Click($h, $meterX, $ribbonY) } },
+  @{ n = "meter click again";    f = { [Smoke]::Click($h, $meterX, $ribbonY) } },
+  @{ n = "seek ruler click";     f = { [Smoke]::Click($h, 700, $notationRulerY) } },
+  @{ n = "seek ruler drag";      f = { [Smoke]::Drag($h, 700, $notationRulerY, 900, $notationRulerY) } },
+  @{ n = "divider drag";         f = { [Smoke]::Drag($h, 700, $dividerY, 700, $dividerY - 60) } },
+  @{ n = "divider drag back";    f = { [Smoke]::Drag($h, 700, $dividerY - 60, 700, $dividerY + 20) } },
+  # Undo and redo of a LENGTH-CHANGING edit, through the toolbar buttons rather than Ctrl+Z, because
+  # the handler reads GetKeyState for the modifier and posted keys cannot set that. An insert moves
+  # every byte after it, and the shifts that describe those moves are committed WITH the state - so
+  # undoing must restore them too. Getting that wrong corrupts exactly the bytes nobody models.
+  #
+  # The coordinates come from the layout arithmetic, NOT from guessing at a screenshot: the buttons are
+  # laid out right to left from width-14, each consuming its width plus a 6px gap. For a 1424-wide
+  # client that is Undo 1084..1146, Redo 1152..1214, Export WAV 1220..1312, Export PSF 1318..1410.
+  # An earlier version of this file used 1311 and 1379 for undo and redo, which are Export WAV and
+  # Export - so it clicked the wrong buttons, tested nothing, and wrote a 45 MB WAV into the fixtures.
+  @{ n = "select a note";        f = { [Smoke]::Click($h, 874, 717) } },
+  @{ n = "Insert (length)";      f = { [Smoke]::Key($h, 0x2D) } },
+  @{ n = "undo the insert";      f = { [Smoke]::Click($h, $undoX, $rowY) } },
+  @{ n = "undo again";           f = { [Smoke]::Click($h, $undoX, $rowY) } },
+  @{ n = "redo";                 f = { [Smoke]::Click($h, $redoX, $rowY) } },
+  @{ n = "redo again";           f = { [Smoke]::Click($h, $redoX, $rowY) } },
+  @{ n = "undo (empty stack)";   f = { [Smoke]::Click($h, $undoX, $rowY) } },
+  @{ n = "Insert after undo";    f = { [Smoke]::Key($h, 0x2D) } },
+  @{ n = "Delete after that";    f = { [Smoke]::Key($h, 0x2E) } },
+  @{ n = "undo the delete";      f = { [Smoke]::Click($h, $undoX, $rowY) } }
 )
 
 $died = $null
@@ -126,13 +221,104 @@ foreach ($step in $steps) {
   if ($proc.HasExited) { $died = $step.n; break }
 }
 
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
-
 if ($died) {
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
   Write-Output "smoke: FAIL -- the application died on '$died'"
   Write-Output "smoke: stderr follows"
   Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -First 20
   exit 1
+}
+
+# --- does the application still EXPORT correctly after an edit and an undo? ------------------------
+#
+# Survival is not correctness, and this checks a real OUTCOME.
+#
+# The assertion is NOT "the undone export equals the original FILE". It does not, and it should not:
+# the export re-compresses, so even a no-op edit produces a different file (1413 -> 1424 bytes on the
+# first song). Comparing file hashes measures zlib, not the song, and an earlier version of this check
+# failed for exactly that reason while the undo was in fact correct.
+#
+# The right reference is an export of the SAME song that was never edited, produced by the command
+# line tool. If undoing restores the model and the shifts, the two files must be identical - and that
+# IS a byte-for-byte comparison, just against the right thing.
+$songsBefore = @(Get-ChildItem $songs -Filter "*.minipsf" | Where-Object { $_.Name -notlike "*_edited*" })
+if ($songsBefore.Count -eq 0) {
+  Write-Output "smoke: no songs in the temp copy; skipping the export check"
+} else {
+  $source = $songsBefore[0].FullName
+  $editedPath = Join-Path $songs ($songsBefore[0].BaseName + "_edited.minipsf")
+  $referencePath = Join-Path $tmp "reference.minipsf"
+
+  # The reference: the same song, exported through the same core function, with nothing changed.
+  # A meter change to the meter it already has is a no-op.
+  $tool = Join-Path $root "build\tools\psfinfo.exe"
+  if (-not (Test-Path $tool)) { $tool = Join-Path $root "build-verify-release\tools\psfinfo.exe" }
+  $referenceHash = $null
+  if (Test-Path $tool) {
+    & $tool --set-meter $source 4 4 $referencePath 2>&1 | Out-Null
+    if (Test-Path $referencePath) { $referenceHash = (Get-FileHash $referencePath -Algorithm SHA256).Hash }
+  }
+  if (-not $referenceHash) {
+    Write-Output "smoke: could not build a reference export; skipping the export check"
+  } else {
+    Write-Output ("smoke: reference (never edited) {0}..." -f $referenceHash.Substring(0, 16))
+
+  # The SAME instance the steps above drove. Restarting it here was a bug in this script: the new
+  # process had different state and a different song, so the script reported that the application had
+  # not exported when in fact it had never been asked to.
+  $proc = Get-Process akseq -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $proc) {
+    Write-Output "smoke: FAIL -- the application is not running for the export check"
+    exit 1
+  }
+  $h2 = $h
+  $list2 = $list
+  # Select the first song explicitly rather than relying on which one the steps above left open.
+  [void][Smoke]::SendMessage($list2, 0x0186, [IntPtr]0, [IntPtr]0)
+  [void][Smoke]::PostMessage($h2, 0x0111, [IntPtr](1 -bor (1 -shl 16)), $list2)
+  Start-Sleep -Seconds 2
+
+  Remove-Item $editedPath -Force -ErrorAction SilentlyContinue
+  # The METER button, not a note click: cycling the meter is an edit that needs no selection, and the
+  # Export button is disabled until there is one. A note click depends on hitting a note at the right
+  # pixel and on the song that happens to be open.
+  [Smoke]::Click($h2, $meterX, $ribbonY); Start-Sleep -Milliseconds 900     # meter -> an edit
+  [Smoke]::Click($h2, $exportX, $rowY); Start-Sleep -Seconds 3    # Export PSF
+  $afterEdit = if (Test-Path $editedPath) { (Get-FileHash $editedPath -Algorithm SHA256).Hash } else { $null }
+
+  [Smoke]::Click($h2, $undoX, $rowY); Start-Sleep -Milliseconds 900 # Undo
+  Remove-Item $editedPath -Force -ErrorAction SilentlyContinue
+  [Smoke]::Click($h2, $exportX, $rowY); Start-Sleep -Seconds 3
+  $afterUndo = if (Test-Path $editedPath) { (Get-FileHash $editedPath -Algorithm SHA256).Hash } else { $null }
+
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+
+  Write-Output ("smoke: export after edit  {0}" -f $(if ($afterEdit) { "written" } else { "NOT WRITTEN" }))
+  Write-Output ("smoke: export after undo  {0}" -f $(if ($afterUndo) { "written" } else { "NOT WRITTEN" }))
+  if ($afterEdit -and $afterUndo) {
+    Write-Output ("smoke:   the two exports differ from EACH OTHER: {0}  (if false, the undo click did nothing)" -f ($afterEdit -ne $afterUndo))
+  }
+  if ($afterEdit) { Write-Output ("smoke:   edited {0}..." -f $afterEdit.Substring(0, 16)) }
+  if ($afterUndo) { Write-Output ("smoke:   undone {0}..." -f $afterUndo.Substring(0, 16)) }
+
+  $exportOk = $true
+  if (-not $afterEdit) {
+    Write-Output "smoke: FAIL -- the export after an edit produced no file"
+    $exportOk = $false
+  } elseif ($afterEdit -eq $referenceHash) {
+    Write-Output "smoke: FAIL -- the export after an edit equals the never-edited reference, so the edit did not take"
+    $exportOk = $false
+  }
+  if (-not $afterUndo) {
+    Write-Output "smoke: FAIL -- the export after undo produced no file"
+    $exportOk = $false
+  } elseif ($afterUndo -ne $referenceHash) {
+    Write-Output "smoke: FAIL -- undo did not restore the song: the export differs from the never-edited reference"
+    $exportOk = $false
+  }
+  if (-not $exportOk) { exit 1 }
+  Write-Output "smoke: the edit changed the export and the undo restored it, byte-for-byte against the reference"
+  }
 }
 
 # stderr is checked even on a clean exit: an assert that the debug CRT routes to a dialog rather than
