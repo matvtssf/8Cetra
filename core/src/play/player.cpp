@@ -142,15 +142,17 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   for (auto& g : gainOverride_) g.store(-1, std::memory_order_relaxed);
   for (auto& p : panOverride_) p.store(-1, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
-  // TELL THE CHIP THE RATE THE CALLER ACTUALLY CONSUMES. The ADSR envelope and the noise frame step
-  // are hardware WALL-CLOCK quantities, so the chip clocks its native 44100 Hz against this rate rather
-  // than ticking once per output frame. Without it a 48000 Hz caller renders envelopes against a chip
-  // that believes it is being read at 44100, and every ADSR segment is out by 48000/44100 = 8.81%.
+  // TELL THE CHIP THE RATE THE CALLER ACTUALLY CONSUMES, and this line is LOAD-BEARING, not tidiness.
   //
-  // It is a no-op for the 44100 callers (psfinfo, the tests, the PlayerOptions default) because
-  // `spu::kDefaultOutputRate` is already 44100 - measured, not assumed. `oversample` is deliberately
-  // NOT set here: `kDefaultOversample` is already 2, so the line would be a no-op too, and hard-coding
-  // it would remove the chip's only switch for turning oversampling off.
+  // The chip's default output rate is `spu::kDefaultOutputRate` = 48000 (spu_rate.h), while
+  // `PlayerOptions::sampleRate` defaults to 44100 - which is what psfinfo, the tests and this app's
+  // playback path actually consume. The ADSR envelope and the noise frame step are hardware WALL-CLOCK
+  // quantities, so the chip clocks its native 44100 Hz against `outputRate` rather than ticking once per
+  // output frame. Left unset, every ADSR segment runs 48000/44100 = 8.81% fast: an attack that reaches
+  // the ceiling in 8192 frames at 44100 takes 8917 at 48000 (8916.5 expected).
+  //
+  // `oversample` is deliberately NOT set here. It is configuration for a caller that wants the quality
+  // trade (`kDefaultOversample` is 2), and hard-coding it in the Player would take that switch away.
   chip_.outputRate = options.sampleRate;
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;

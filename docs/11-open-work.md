@@ -3956,3 +3956,365 @@ disassembly had `0xF0` in it the whole time - the census in §12.10 printed the 
 missing was reading the **context** around one of them.
 
 **Four lines of disassembly contain the whole bug.** I spent a round and a half before printing them.
+
+## 12.12 THE DESYNC, FIXED: the loop's shift was never carried past the `LoopUntil`
+
+§12.11 fixed `0xF0` - and then `102a` rendered **byte-identical** with and without that fix, which was
+correct and useless as evidence. **The reason is worth recording: in `102a` the only `0xF0` sits AFTER the
+note and tie and skips only a REST. Rests emit no cues, so skipping one changes nothing audible.** A fix
+can be right and inaudible, and an A/B that says "no change" then says nothing about the fix.
+
+`102a` was broken for a different reason, and it was in the same twenty lines.
+
+### 12.12.1 The cause: the timeline folded
+
+The expansion in `Player` repeats each `0xC8..0xC9` body `count` times, and then emitted everything after
+the `0xC9` at the **enclosing pass's shift** - so the events after a loop were scheduled *earlier* than
+events the loop had already emitted. **The timeline folded back on itself.**
+
+`tests/diag_song.cpp` measured it directly (a byte-for-byte replica of the constructor's expansion, with
+monotonicity recorded per track):
+
+```
+102a: 14 of 16 tracks emit an event EARLIER than the one before it; worst backward step 9928 ticks
+whole set: 62 of 90 songs fold
+worst: 414 Jenova Absolute 14640, 413 Judgement Day 13320, 122 Crazy Motorcycle 11316
+caps: 0 event-cap hits, 0 tick-cap refusals. Largest expansion 19072 of 400000 events
+```
+
+### 12.12.2 The rule, from the reference and then from our own data
+
+VGMTrans settles it: `EVENT_LOOP_UNTIL` sets `curOffset = loop_begin_loc[loop_layer]` and **re-reads the
+body**, and every pass runs its note and rest deltas through `addTime()`. So when the counter reaches
+`count`, **the code after the `LoopUntil` continues from where the LAST pass stopped.**
+
+Three parts, each forced by a measurement rather than by taste:
+
+1. **the walk returns the shift in force where it stopped**, and the caller continues with it;
+2. **the body's pass length is measured in the EXPANDED timeline** - the decoded span with each nested
+   counted loop's first pass replaced by its repeats. The decoded span alone made nested passes overlap
+   (still 5 tracks folding, worst 224); the `deltaTime` sum instead broke a synthetic whose ticks and
+   deltas disagree, which is a reason not to depend on the disagreement rather than a reason to change
+   the formula;
+3. **a taken `0xF0` takes NO time.** It is a jump: the destination happens at the same instant as the
+   branch, so the decoded time the jump skipped comes OFF the shift the destination is emitted with.
+   Without this, `102a`'s track 12 kept its loop point at **8448 while the other fifteen sat at 8256** -
+   differing by exactly the 192-tick rest the branch skips. That number is what finally named the rule.
+
+The loop start and end ticks also had to move: they were read from the **decoded** events while every cue
+is scheduled in the **expanded** timeline, so `102a` looped from tick **2160** when the music at that loop
+point actually happens at **8256** - the wrap jumped back 6096 ticks, a minute and a quarter, to a bar the
+song had already passed.
+
+### 12.12.3 The evidence, none of it fitted
+
+```
+folded timelines:            62 of 90  ->  0 of 90
+102a's loop-start tick:      5 distinct values spread over 5760 ticks
+                          -> 13 of 13 measurable tracks, ONE value: 8256
+102a's 0xEE jump tick:       4272..22080 spread over 16 tracks
+                          -> all 16 at 22080
+period every track reports:  13824 ticks, independently
+```
+
+**Sixteen tracks agreeing on a loop point and an end tick is not something a wrong model produces.**
+
+`tests/playback_window.cpp` carries it as two checks, synthetic and fixture-free: a four-pass loop whose
+tail must be scheduled AFTER the passes (5 notes by tick 109, 6 by tick 125 - the folded reading gives 6
+and 6), and a loop point after a counted loop whose start must be tick 120, not the decoded 48.
+**Falsified**: commenting the one line out makes both fail exactly as predicted.
+
+### 12.12.4 A/B, because "the fix is right" is not "the audio changed"
+
+60 s of `102a`, one line toggled, everything else identical:
+
+```
+BEFORE (shift not carried) D40F236CC68A48F07B74C873C28F15CAE52753FBBD38AA1E5F800D1F48686AE9
+                           loop 2496..22080, 1206 notes in 60 s
+AFTER  (shift carried)     75EEBA212E091759AA4E27D76A22F058616B9DC05788FCEA478DE83E0006D364
+                           loop 8256..22080,  614 notes in 60 s
+```
+
+### 12.12.5 The number the whole thing rested on was read from the wrong field
+
+This was designed on top of `docs/10` 10.8's "the `0xC9` count is always absent, 387 of 387 operand 0",
+which is **wrong**: the census printed `target`, always `0` for a `0xC9`, and read the zero as "no count".
+The real figures are **1225 events, every one with a real count, 2..208, in 62 songs**; `102a` alone has
+86. See the correction in 11.2. A measurement that cannot show the number you need is not a measurement -
+and because it agreed with itself 387 times, it looked like evidence.
+
+## 12.13 THE LAST DECODER DIVERGENCE: a drum kit ignores the octave register
+
+`--sweep` against the reference (the VGMTrans port in `tools/vgmref/`) said **23 of 90 files diverge**, and
+every divergence was a drum note off by a whole 12 or 24: `op 50 ours 43 ref 31`, `op 0D ours 49 ref 25`,
+`op 71 ours 46 ref 34`. Durations identical, read order clean.
+
+**The cause**, from `AkaoTrack::readEvent`:
+
+```cpp
+if (version <= AkaoPs1Version::VERSION_2) {
+  constexpr u8 drum_octave = 2;
+  key = drum ? (drum_octave * 12) + relative_key : real_key;   // 24 + note/11
+}
+```
+
+A drum kit ignores the octave register entirely - the twelve relative keys ARE the twelve kit records -
+and ours was unconditional `octave * 12 + note / 11`, so any drum track that had set an octave was one or
+two octaves out.
+
+**Playback survived it by accident**: the player reads `key % 12` for its drum records, which is unchanged.
+But the piano roll, the editor and any MIDI export take the key as absolute, so **every drum track in a
+quarter of the set was displayed and edited at the wrong pitch.**
+
+**Fixed** by tracking `0xEC DrumOn` / `0xED DrumOff` per track and applying the rule at the note site.
+`tests/unit_checks.cpp` checks it with a fixture-free hand-built two-track AKAO image whose tracks differ
+**only** by the `0xEC`, so the check cannot pass for the wrong reason - the pitched track must read key 37,
+the drum track 25, and after `0xED` 37 again. **Falsified**: removing the rule fails the drum check while
+both controls still pass.
+
+**Verified against the reference, which is the point of having one:**
+
+```
+23 of 90 song digests changed, exactly the drum files      (tests/decode-digest.txt regenerated)
+sweep of 90 file(s) [single-pass alignment mode]
+sweep result: 0 of 90 file(s) with a parse-level divergence
+```
+
+**`0 of 90` turns that harness from "finds differences" into "proves correctness", and it is the first time
+the decoder has had a whole-set proof rather than a sample.**
+
+## 12.14 METRIC FAILURES, twice in the same file: a passing check that could not fail
+
+Two checks in `playback_window` were **green and meaningless**, and both were found while fixing something
+else.
+
+### 12.14.1 The stale buffer
+
+> **It rendered its reference into `plain`, a buffer left over from an earlier section, leaving its own
+> `unshifted` dead - so it compared a stale render and passed by luck.**
+
+That is the `0xD8` tuning check, and it is the fifth time this document has had to write that the code was
+measured and **the measurement was orthogonal**. A passing test that cannot fail is worse than no test, and
+the only reason this one was found is that a chip change moved the stale buffer's numbers and the check
+started failing differently.
+
+### 12.14.2 Zero crossings are not a pitch estimator
+
+The `0xD8` tuning check, the slur's "it really moved" and the vibrato pitch check all counted **zero
+crossings** and called the count a pitch. Zero crossings count a waveform's **harmonics**, and
+interpolation and band-limiting change which survive: after the chip gained Gaussian interpolation the
+same key-60 note read **507 Hz where it had read 392**, while key 72 still read 525 - an octave of error
+that says nothing about the audio and everything about the metric. The same effect moved the vibrato's
+spread from 0.280 to 0.115 against a 0.061 noise floor, so a real wobble stopped separating from noise.
+
+**Replaced with an autocorrelation fundamental with sub-sample (parabolic) refinement**, and every
+assertion is a RATIO so the estimator's bias cancels:
+
+```
+0xD8 of 60:        268.9 -> 370.6 Hz, ratio 1.378   (expected 1.383 = +5.625 semitones)
+slur, normal:      268.9 -> 537.8 Hz, ratio 2.00x   <- the estimator's own calibration control
+slur, slurred:     268.9 -> 537.8 Hz, ratio 2.00x   <- the bend is real; the AUDIO was right
+```
+
+**The slur really does bend a full octave.** The metric was wrong, not the engine, and the calibration
+control - a normal octave must measure 2.00x - is what makes that statement safe.
+
+### 12.14.3 The vibrato depth: implemented per the rule, and the rule is shallow
+
+The vibrato check is now a real pitch measurement, and its control is the discriminating one - a
+**tremolo**, which is a level-only modulator and must leave the pitch alone:
+
+```
+fundamental spread: 0.00000 plain, 0.00613 vibrato, 0.00000 tremolo   (fraction of the mean)
+```
+
+The published rule at depth 12 is `50 * 12/128` = **4.7 cents**, which is **0.55% peak to peak**;
+measured **0.61%**. So the rule is being applied faithfully - and **the rule itself is shallow**. A musical
+vibrato is twenty to fifty cents. **This is a taste question for the user's ear, not a bug**, and the
+tremolo control at exactly zero is what makes that defensible rather than an excuse. The check's window is
+deliberately **shorter than the vibrato period**: a 145 ms window spans seven cycles of a 5 Hz vibrato and
+averages the wobble away (measured: 0.00000 spread on a render that clearly wobbles).
+
+**Both new pitch checks were falsified**: zeroing the tuning operand gives a ratio of 1.000 and fails;
+rendering the vibrato with no modulator gives a spread of 0.00000 and fails.
+## 13. THE VIEW: a velocity lane, the panbrello band, an effect rack, live channel names
+
+Work on `app/main.cpp` and `core/{include/akseq,src}/edit/`, driven by the user's own words: "we should
+have a velocity lane for the notation", "I wonder what we should do with the pan lane when panbrello is
+on?", an effect rack at the transport, and "extremely robust with editable knobs, tracks, fields" for the
+instrument view. Every number below was printed or a pixel was counted; the mistakes are the interesting
+part and they are all here.
+
+### 13.1 Velocity is a MATERIA EXTENSION, and the UI says so
+
+**AKAO has no per-note velocity.** A note is one byte carrying a pitch class and a duration; the reference
+hard-codes `NOTE_VELOCITY = 127`, and level is shaped by the articulation's envelope plus the track's
+0xA3 Volume and 0xA8 Expression. So a velocity here is not AKAO's, and the lane is labelled
+**"Velocity (Materia)"** in the piano roll rather than pretending to round-trip into the format.
+
+* the model is a side table keyed by (track, the note event's BYTE OFFSET), not by event index: an index
+  does not survive an edit that moves the events, and offsets are what the effect lanes already key on;
+* 127 is the default and is **not stored** - setting a note back to 127 removes the entry, so "the user set
+  this to full" and "nobody touched this" cannot disagree. Setting 999 clamps to 127, and 0 clamps to 1
+  (0 is not a quiet note, it is a note that never sounds);
+* the lane is emitted only when the front end supplies a table, so a caller without the extension gets NO
+  lane rather than a lane of fictional 127s;
+* a quiet note also draws a dark cap across its head in the piano roll, proportional to the velocity
+  deficit, so the value is visible without reading the lane.
+
+**Applied to playback without touching `Sequence`.** `expandVelocityForPlayback` returns a RENDER-ONLY
+copy in which every note of a track that has any velocity gets an appended 0xA3/0xA8 pair carrying
+`songVolume` and `songExpression x velocity / 127`. The model, and therefore the exported PSF, is never
+touched: a PSF must not gain events the format never had.
+
+Measured, in `tests/volume_lane.cpp`, through the real renderer: **a velocity of 48 renders at 0.378 of
+full level** (48/127 = 0.3780). Falsified by replacing the scale with `songExpression` - the ratio became
+1.000 and three checks failed. A song nobody has edited is copied through event for event, which is
+asserted too.
+
+**TWO APPENDED EVENTS PER NOTE, and the second one is why.** The first version appended only the
+expression. The Player's Volume cue carries the volume its WALK is in at that point, and appended events
+are walked after every original one - so an appended 0xA8 alone would be multiplied by the volume at the
+END of the track. Every FF7 song fades to silence at the end, so that version would have rendered every
+velocity-edited note SILENT. Caught by reading the cue build before it shipped; the structural check for it
+("the volume in force is restated for the note") now fails if the pair ever becomes a single event.
+
+Appending rather than inserting is deliberate: an insertion moves every byte offset after it, and the edit
+primitives do not maintain `Track::loopPoint`/`loopEnd` (grep: the edit layer never touches them), so an
+insert would silently move a song's loop point. The appended events carry synthetic offsets >= 0x00100000,
+which collide with nothing because the only offsets anything looks up are inside the sequence.
+
+### 13.2 PANBRELLO: the pan lane becomes a BAND, and it draws what the player does
+
+The user's question was "I wonder what we should do with the pan lane when panbrello is on?" The answer
+implemented: **one lane, no second line.** With no LFO the lane is a line; with the LFO in force each
+point carries `bandLow`/`bandHigh` = centre -/+ depth (clamped 0..127) and the lane is drawn as a band with
+the centre line on top of it.
+
+**ARMING IS 0xBC ALONE.** The first model armed the LFO on 0xBD PanLfoDepth as well, and the test written
+against `player.cpp` caught it: the Player sets its `panLfo` flag in `CueKind::PanLfo` (0xBC) and nowhere
+else, and `applyModulation` requires `panLfo && panDepth > 0`. A track that sets a depth and never a
+rate/shape wobbles NOTHING, so a band there would be drawing a wobble the audio does not have. The first
+run of the new test failed on exactly this, which is the point of writing it.
+
+### 13.3 TWO LANE BUGS FOUND BY LOOKING AT PIXELS, NOT AT THE MODEL
+
+The model tests passed and the lane still drew nothing. A pixel census of the pan lane's rows (PIL, over a
+`gui_shot` capture) found **no pixel of the lane's own colour outside its label text**. Two causes:
+
+1. **A lane with ONE point was skipped entirely** (`points.size() < 2`). A track whose only pan event is a
+   single 0xAA has a pan of that value for the whole song, and the lane drew nothing - which reads as
+   "this track has no pan" rather than "pan never changes".
+2. **The line stopped at the last breakpoint**, as if the value expired there. A breakpoint states the
+   value from its tick ONWARDS.
+
+Both are fixed by sweeping KNOTS with a tail knot at the pane's right edge carrying the last point's
+value, for the line and for the band. The project's own rule earned itself again: the model was right and
+the picture was wrong, and only a screenshot could say so.
+
+### 13.4 The effect RACK at the transport
+
+A strip at the foot of the notation pane, one row per effect (always all seven, so an effect can be ADDED
+from it, not only switched off), each row one button:
+
+* **`+ Name`** - not in this track: inserts the format's own on-events at the playhead (0xC2+0xEA for
+  reverb, 0xBC+0xBD for panbrello, 0xAA for pan, 0xA3+0xA8 for volume);
+* **`stop Name`** - in force and the format HAS an off event (0xC3 reverb, 0xB6 vibrato, 0xBA tremolo,
+  0xBE panbrello): writes it at the playhead. A real edit, on the undo stack, in the export;
+* **`hide Name`** - in force and the format has NO off event (a volume or a pan is an absolute level, not
+  a switch): a VIEW switch. Saying "stop" there would promise an edit that never happens. Reverb's view
+  switch also drives the existing bypass, so that one is audible;
+* **`+ Velocity (Materia)`** - says it is the editor's own and points at the lane.
+
+New primitive in `core/edit`: `insertControlEventBytes`, which takes an EXPLICIT operand count and
+mnemonic. `insertControlEvent` refuses anything but 0xA5 so it never GUESSES a width; the width is now a
+parameter the caller states. The span shifted is `1 + operands`, and a three-operand 0xB4 (vibrato) can be
+inserted - asserted, with the sequence size growing by exactly 4 bytes.
+
+**MEASURED: THE STRIP PAINTED OVER THE BOTTOM LANE.** The first build drew it at
+`height - kTransportHeight - 3`, which covered the top of the horizontal scrollbar and the bottom five
+pixels of the "Volume" lane - visible in a screenshot as a half-hidden label. It is painted at the END (so
+nothing paints over it), which is exactly why the lane stack had to RESERVE its band: `kRackStripHeight`
+and `kRackStripGap` are declared once and used by both. "If something is not visible, something later
+painted over it" runs in both directions.
+
+### 13.5 The channel list: the visible surface was not where it was expected
+
+The item was "the sidebar's channel list does not follow the patch". Implemented: the playback timer
+compares every track's `soundingProgramOfTrack` and mute state against what the listbox is showing and
+rewrites only the changed rows in place (LB_DELETESTRING/LB_INSERTSTRING; LB_SETCURSEL does not notify),
+through ONE label builder shared with the initial fill. `applyMute` calls the same comparison, so a mute
+appears at once rather than at the next playback tick.
+
+**BUT THE TAB-2 LISTBOX IS HIDDEN.** `layoutSidebar` does `ShowWindow(g_app.list, SW_HIDE)` for the
+sequencer tab - "SEQUENCER has NO list... the user asked for it to go" - so the tab-2 channel list this
+refreshes is not on screen from any tab. The visible "channel list" is the ARRANGEMENT pane's row labels,
+which already read `soundingProgramOfTrack` and are repainted every tick by `invalidatePanes`.
+
+**Measured end to end, because that is the honest proof:** 101 The Prelude, played for 30 s, screen-captured
+before and after. Every row label changed from the preview-bank fallback to the real FF7 articulation the
+track had switched to: `Sine Wave Mid` -> `oboe2`, `clarinet`, `bassoon`, `horn`, `horn`, `strings`,
+`strings`. The transport at the same moment read `tick 1958 / 10046  00:30.03`.
+
+### 13.6 The instrument tab: editable envelope fields, and a robust waveform
+
+Four fields (A, D, S, R) drawn as bars with their values, each DRAGGED with the mouse and TYPED into after
+a click, plus Up/Down for one unit per press. The ranges are the SPU register's own bit widths
+(attack 127, decay 15, sustain level 15, release 31), and **every write is clamped to the field's width**:
+typing `999` into R and pressing Enter produced `R = 31 (of 31)` - measured on screen. A drag shows the
+pending value and commits on RELEASE, so the bank and the Player are rebuilt once per gesture rather than
+once per mouse move. The bank is held as `shared_ptr<const AkaoBank>` everywhere it is read, so an edit
+makes a NEW image (`adsrFromFields` recomposes the register) and rebuilds the Player; `dirty` is restored
+afterwards, because an articulation's envelope is the BANK's data and must not arm the PSF export.
+
+The waveform was hardened where it could actually fail:
+
+* the peak was computed as `-value` on an `int16`, and **`-(-32768)` does not fit the type it came from** -
+  a sample whose loudest point was exactly -32768 was scaled by 1 instead of 32768 and drew as a solid
+  block. Computed in an `int` now, and printed: `56 samples  peak 1536`;
+* columns are clamped to the box, so a rounding error at the edge cannot paint over the panel border;
+* the rectangle is valid at any panel size (a panel smaller than the rows above it used to produce
+  `bottom < top`, and every column then landed outside it), and an empty bank says "(no sample)".
+
+### 13.7 48000 Hz, one constant for the Player and the device
+
+The app was built with `kSampleRate = 44100` while the CHIP now clocks its envelope and noise against the
+rate it is handed, so a Player at one rate and a device at another is an 8.81% error in every envelope
+segment - silently. Both sides now take the same constant: `kSampleRate = 48000`, `playOptions.sampleRate`
+(the live Player), `desc.sampleRate` (the WASAPI request) and the WAV export. `44100` no longer appears in
+`app/main.cpp`. Measured on screen while playing: **`WASAPI 48000 Hz stereo`**, which is the endpoint
+accepting the rate natively rather than the engine converting.
+
+### 13.8 The instruments this round added, and two falsifications
+
+`tools/gui_drag.ps1` - `gui_shot.ps1` only posts a CLICK, and the two features that had to be verified by
+hand (a lane value dragged, an envelope field dragged) are drags. A press-and-release test would have
+passed whether or not the drag code worked. The new script posts down, N interpolated moves, and up.
+
+Falsified, each time by breaking the thing the check tests and watching it fail:
+
+* `expandVelocityForPlayback`'s scale replaced by `songExpression` -> "the expression carries the velocity"
+  and "an expression of 64 and a velocity of 48 compose to 24" failed, and the rendered ratio went 0.378 ->
+  **1.000**;
+* `markBand`'s depth forced to 0 -> five band checks failed (the band, its clamping, and the lane's
+  `banded` flag).
+
+`tests/volume_lane.cpp` is now **82 checks, 0 failures**, including the audio measurement. They are
+falsifiable checks rather than structural ones: the ratio check cannot pass if the renderer ignores the
+extension, because the UNEXPANDED sequence is measured in the same test and must stay at full level.
+
+### 13.9 What was NOT done, and why
+
+* **Rubber-band note selection, copy/paste, quantise, note-length presets, per-note solo/mute.** Quantise
+  and any "move a note in time" edit change the timeline, and `song_edit.h` refuses them for a stated
+  reason (the note byte carries its own duration). Doing them well is a milestone, not a feature slot, and
+  half a quantise that silently retimes a track is the exact failure this codebase keeps paying for.
+  Snap toggles, transpose in octaves, zoom, mute/solo and loop regions already exist.
+* **A velocity SCALE operation** (multiply a track's velocities): the per-note drag and the lane are in;
+  a scale operation needs a home and a decision about what it does to the default 127, and I would rather
+  ship the drag than a second half-feature.
+* **Making the panbrello DEPTH editable.** The rack can add the LFO at the driver's own depth (8) and stop
+  it; the depth itself is only editable in the events. The band shows it faithfully.
+* **Inserting any control event anywhere.** The new primitive takes the operand count from the caller, but
+  the RACK still only inserts the effects it knows: a three-operand 0xB4/0xB8 needs delay/rate/shape
+  chosen, and the modulation modal is where those belong.
