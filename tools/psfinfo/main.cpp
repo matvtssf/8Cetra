@@ -2295,13 +2295,24 @@ int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t fo
       std::printf("  ... %zu more\n", writes.size() - 200);
       break;
     }
+    // THE VALUES, not just the count. Which registers the driver touches is the shape of its behaviour;
+    // the VALUES are what the hardware actually used, which is what settles a question about where a
+    // sample starts, loops and ends. Printing only "1 write(s)" left the one number that matters on
+    // the floor.
     std::printf("  0x%08X  %5zu write(s)", address, values.size());
+    if (!values.empty()) {
+      std::printf("  first=0x%04X", values.front().first);
+      if (values.size() > 1) std::printf(" last=0x%04X", values.back().first);
+    }
     if (address >= 0x1F801C00u && address < 0x1F801D80u) {
       const std::uint32_t offset = (address - 0x1F801C00u) % 0x10u;
+      // 0x0C is the voice's ADSR CURRENT VOLUME, not the repeat address - the repeat address is 0x0E.
+      // Every voice register pair is 0x10 apart, so the eight are 0x0 volL, 0x2 volR, 0x4 pitch,
+      // 0x6 startAddr, 0x8 adsr1, 0xA adsr2, 0xC adsrCurVol, 0xE repeatAddr.
       const char* what = offset == 0x0 ? "volL" : offset == 0x2 ? "volR"
                           : offset == 0x4 ? "pitch" : offset == 0x6 ? "startAddr"
                           : offset == 0x8 ? "adsr1" : offset == 0xA ? "adsr2"
-                          : offset == 0xC ? "repeatAddr" : "?";
+                          : offset == 0xC ? "adsrCurVol" : offset == 0xE ? "repeatAddr" : "?";
       const std::uint32_t voice = (address - 0x1F801C00u) / 0x10u;
       std::printf("  voice %2u %s", voice, what);
     } else if (address >= 0x1F801D80u && address < 0x1F801E00u) {
