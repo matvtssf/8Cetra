@@ -625,3 +625,50 @@ what the fix was meant to change.
 
 **How it was found**: by exercising a path nothing completed, which is the same reasoning that turned up
 the settings persistence gap in 11.8. Two rounds, two paths nobody had run, one real defect.
+
+## 11.10 Seeking works; the help was ambiguous about WHICH ruler
+
+The F1 overlay says *"click the ruler to seek"*. There are **two** rulers, both showing measures:
+
+| ruler | what it does |
+|---|---|
+| arrangement pane, `kArrangementRulerHeight` = 22 | carries the zoom buttons; **does not seek** |
+| notation pane, `kNotationRulerHeight` = 16 | **the seek ruler** — click or drag moves the playhead |
+
+Clicking the notation ruler at client x=900 moved the playhead from tick 0 to **5316**, with the
+transport reading `01:21.54 / 04:28.00`. So it works, and it works well.
+
+**The help was the problem**: with two rulers on screen and only one of them seeking, *"click the
+ruler"* is ambiguous, and the arrangement ruler is the more obvious target because it sits directly
+under the transport and carries numbers. **Clarified** in both languages:
+
+```
+help.mouse.3 = click the notation ruler to seek, the BPM to type a tempo, the meter to change it
+help.mouse.3 = 記譜ルーラーでシーク、BPM で数値入力、拍子で変更
+```
+
+**Making the arrangement ruler seek too is the natural follow-up** and is deliberately NOT done here:
+the arrangement pane's x-axis is measured in **blocks**, not in the notation pane's `ticksToPixels`,
+so it needs its own inverse mapping. That is a real change rather than a wording fix, and it belongs in
+a round of its own.
+
+### 11.10.1 Three failed attempts, all from guessing coordinates
+
+The seek test failed three times before it passed, and **none of the failures were the app's fault**:
+
+| clicked (client) | result |
+|---|---|
+| (900, 72) | nothing — the arrangement ruler, which does not seek |
+| (900, 485) | nothing — 89 px below the seek ruler |
+| (900, 471) | nothing — 75 px below it |
+| **(900, 388)** | **tick 0 -> 5316** |
+
+The real mistake was reading **image** coordinates as **client** coordinates. `GetWindowRect` minus
+`GetClientRect` gives the frame offset — here **x=16, y=39** — and the window's own screenshot includes
+that frame. This project has known this since the first capture, and the note is in the working
+practices: **use code-derived coordinates, not image ones.**
+
+The fix was not more guesses but **arithmetic from the source**: `paneRects` gives
+`notation.top = split + kDividerHeight` with `split = top + (bottom - top) * dividerPercent / 100`,
+which with a 1424x861 client, `dividerPercent` 41, `kHeaderHeight` 60 and `kTransportHeight` 34 puts
+the seek ruler at **client y 380..396**. One computed click, and it worked first time.

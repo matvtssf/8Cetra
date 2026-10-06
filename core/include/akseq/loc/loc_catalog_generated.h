@@ -30,7 +30,7 @@ inline constexpr std::array<Entry, 105> kCatalog = {{
     {"help.mouse", "Mouse", "マウス"},
     {"help.mouse.1", "drag a note to change its pitch", "音符をドラッグすると音程が変わります"},
     {"help.mouse.2", "drag a note's right edge to change its length", "音符の右端をドラッグすると長さが変わります"},
-    {"help.mouse.3", "click the ruler to seek, the BPM to type a tempo, the meter to change it", "ルーラーでシーク、BPM で数値入力、拍子で変更"},
+    {"help.mouse.3", "click the notation ruler to seek, the BPM to type a tempo, the meter to change it", "記譜ルーラーでシーク、BPM で数値入力、拍子で変更"},
     {"help.mouse.4", "click a track to select it", "トラックをクリックすると選択します"},
     {"help.title", "Akao Sequencer - controls", "Akao Sequencer - 操作一覧"},
     {"pane.channel", "{number}", "チャンネル{number}"},
