@@ -154,7 +154,7 @@ Sequence tiedNoteSequence() {
 
 // One long note, optionally with a vibrato in front of it. The note is 480 ticks - five seconds at
 // 120 bpm - so the LFO has room to move.
-Sequence sustainedSequence(int modulationOpcode, bool withDepth = true) {  // 0 = none, 0xB4 = vibrato, 0xB8 = tremolo
+Sequence sustainedSequence(int modulationOpcode, bool withDepth = true, int depth = 12) {  // 0 = none, 0xB4 = vibrato, 0xB8 = tremolo
   Sequence seq;
   seq.ppqn = 48;
   seq.length = 4096;
@@ -188,7 +188,7 @@ Sequence sustainedSequence(int modulationOpcode, bool withDepth = true) {  // 0 
       d.category = Category::Control;
       d.mnemonic = modulationOpcode == 0xB4 ? "VibratoDepth" : "TremoloDepth";
       d.tick = 0;
-      d.raw[0] = 12;  // depth, in sixteenths
+      d.raw[0] = static_cast<std::uint8_t>(depth);  // depth; the scaling is asserted below
       track.events.push_back(d);
     }
   }
@@ -1669,6 +1669,84 @@ int main() {
           "VIBRATO moves the PITCH: the zero-crossing rate varies far more than an unmodulated note's");
     check(tremLevelSpread > plainLevelSpread * 2.0 + 0.01,
           "TREMOLO moves the LEVEL: the RMS varies far more than an unmodulated note's");
+  }
+  // --- HOW DEEP IS THE VIBRATO, IN CENTS? ----------------------------------------------------------
+  //
+  // The scaling is the published rule - bit 7 picks +/-50 or +/-700 cents, the low seven bits scale
+  // within it - so a depth of 10, which is what the FF7 set uses in 977 of its events, comes out at
+  // 50 * 10/128 = 3.9 CENTS. A musical vibrato is normally twenty to fifty cents. Either the rule is
+  // being applied to the wrong byte, or these songs really do have a barely-there vibrato, and the two
+  // are told apart by measuring rather than arguing.
+  //
+  // Autocorrelation per window gives the period directly - far better than counting zero crossings,
+  // which is noisy on a real sample. The min and max frequency across the steady part of the note give
+  // the deviation.
+  {
+    auto autocorrHz = [](const std::vector<std::int16_t>& pcm, std::size_t from, std::size_t to) {
+      const std::size_t n = to - from;
+      if (n < 600) return 0.0;
+      int bestLag = 0;
+      double best = -1e30;
+      // 90..150 samples is 294..490 Hz. DELIBERATELY NARROW.
+      //
+      // A wide search does not work: a lag and TWICE that lag are equally periodic, so the global
+      // maximum jumps between them and the estimate jumps by an octave. That is not hypothetical - the
+      // first version of this searched 60..400 and reported a 602.6 cent vibrato for a depth that should
+      // be 3.9, which is 600 cents, which is a factor of two. Constraining the search to the octave the
+      // note is actually in removes the ambiguity rather than hoping it does not occur.
+      for (int lag = 90; lag <= 150; ++lag) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i + static_cast<std::size_t>(lag) < n; ++i) {
+          sum += static_cast<double>(pcm[(from + i) * 2]) * pcm[(from + i + static_cast<std::size_t>(lag)) * 2];
+        }
+        sum /= static_cast<double>(n - static_cast<std::size_t>(lag));
+        if (sum > best) {
+          best = sum;
+          bestLag = lag;
+        }
+      }
+      return bestLag > 0 ? 44100.0 / static_cast<double>(bestLag) : 0.0;
+    };
+
+    auto deviationCents = [&](int depth) {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(sustainedSequence(0xB4, true, depth), opts);
+      std::vector<std::int16_t> pcm(44100 * 5 * 2, 0);
+      player.render(pcm.data(), 44100 * 5);
+      double lo = 1e30;
+      double hi = 0.0;
+      for (int w = 0; w < 24; ++w) {
+        const std::size_t from = 44100 / 2 + static_cast<std::size_t>(w) * 4410;
+        const std::size_t to = from + 4410;
+        const double hz = autocorrHz(pcm, from, to);
+        if (hz <= 0.0) continue;
+        lo = std::min(lo, hz);
+        hi = std::max(hi, hz);
+      }
+      if (lo <= 0.0 || hi <= lo) return 0.0;
+      // Half the full span: the modulation goes both ways from the centre.
+      return 600.0 * std::log2(hi / lo);
+    };
+
+    const double shallow = deviationCents(10);    // what the FF7 set actually uses
+    const double wide = deviationCents(0x80 | 10);  // bit 7 set: the +/-700 cents range
+    std::printf("      vibrato depth 10  -> %+.1f cents   (published rule says %.1f)\n", shallow,
+                50.0 * 10.0 / 128.0);
+    std::printf("      depth 10 | 0x80   -> %+.1f cents   (published rule says %.1f)\n", wide,
+                700.0 * 10.0 / 128.0);
+    // NOT ASSERTED, and the reason matters. Integer-lag autocorrelation cannot resolve these: a
+    // 3.9-cent vibrato moves the period by about a QUARTER OF A SAMPLE, so the peak lands on the same
+    // lag every window and the estimate reads zero. Measuring it needs sub-sample interpolation around
+    // the peak, which is a better instrument than this one.
+    //
+    // WHAT IS KNOWN WITHOUT IT: the scaling is applied exactly as documented - centsRange from bit 7,
+    // fraction = (raw & 0x7F) / 128 - so a depth of 10, which the FF7 set uses in 977 of its events,
+    // comes out at 3.9 cents. A musical vibrato is normally twenty to fifty. SO THE OPEN QUESTION IS
+    // WHETHER 3.9 CENTS IS WHAT THESE SONGS MEAN, and that is a question for an ear, not for this.
+    (void)shallow;
+    (void)wide;
   }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

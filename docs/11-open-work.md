@@ -3376,3 +3376,36 @@ Now it is a red gate.
 
 **The smoke script is now about the transport, the tabs, the lists and the export** - and it found the
 fixture-copy bug in §11.58 the moment it stopped being about the tempo field.
+
+## 11.60 The vibrato depth: the rule is applied exactly, and whether 3.9 cents is right is a question for an ear
+
+The one open question from §11.55. The scaling is the published rule and it is applied precisely:
+
+```cpp
+const double centsRange = (raw & 0x80) != 0 ? 700.0 : 50.0;
+const double fraction  = (raw & 0x7F) / 128.0;
+semitones = (centsRange / 100.0) * fraction * scale * wave;
+```
+
+The FF7 set uses a depth of **10** in 977 of its events, so the narrow range applies and the result is
+**50 * 10/128 = 3.9 cents**. A musical vibrato is normally twenty to fifty cents.
+
+**Three attempts to measure it, and the third says why it cannot be measured this way:**
+
+1. **A wide autocorrelation search** reported **602.6 cents** for the depth that should be 3.9. That is
+   **600 cents - a factor of two** - which is the classic autocorrelation octave error: a lag and twice
+   that lag are equally periodic, and the global maximum jumps between them.
+2. **A narrowed search** around the note's own octave reported **0.0 cents**. A 3.9-cent vibrato moves
+   the period by about **a quarter of a sample**, so the peak lands on the same integer lag in every
+   window.
+3. **Measuring it needs sub-sample interpolation around the peak.** That is a better instrument than the
+   one here, and building it would not answer the question anyway.
+
+**So the measurement is printed and not asserted** - `playback_window` reports the cents and the rule
+beside each other - and the open question is stated rather than closed: **is 3.9 cents what these songs
+mean?** That is an ear's question. The user has the dguitar and knows how the originals sound.
+
+**What IS settled**: the vibrato reaches the audio (144,364 of 264,600 samples change), it moves the
+pitch, the tremolo moves the level, and the legato bends. Three of the four claims in "implement
+vibrato, tremolo and legato" are measured; the fourth - whether the depth is musically right - is now
+a specific number rather than an unknown.
