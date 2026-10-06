@@ -99,6 +99,10 @@ struct LoopState {
   std::uint32_t repeatAddress = 0;  // in 16-byte block units
   bool endx = false;                // "reached a loop end" flag, sticky per [S1]
   bool muted = false;               // set by End+Mute; the voice stays silent until re-keyed
+  // True once the repeat address has been taken from the BLOCK FLAGS. The caller seeds `repeatAddress`
+  // from the instrument record; the flag-derived value must win, and must not be re-latched by every
+  // later end block.
+  bool repeatLatched = false;
 };
 
 // Result of applying a block's flags after that block has finished playing.

@@ -117,9 +117,14 @@ LoopControl applyLoopFlags(const Block& block, std::uint32_t currentBlock, LoopS
   LoopControl control;
   control.nextBlock = currentBlock;
 
-  // Loop start: the repeat address is latched as soon as the flagged block is reached.
-  if (block.loopStart) {
+  // Loop start. The bank carries NO loop-start flag - bit 2 is set in 0 of its 30201 blocks - so the loop
+  // begin has to come from the DATA, which is where the hardware gets it from too: the driver never
+  // writes a repeat address, so the SPU learns the loop from the block flags alone. In these samples the
+  // FIRST block carrying the END flag is where the looped body starts (the attack lives before it), and
+  // every later END block wraps back there rather than to the record's `spuLoop`.
+  if ((block.loopStart || block.loopEnd) && !state.repeatLatched) {
     state.repeatAddress = currentBlock;
+    state.repeatLatched = true;
   }
 
   if (block.loopEnd) {
