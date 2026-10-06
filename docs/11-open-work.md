@@ -20,6 +20,29 @@ round 68 the actual **shapes are carried in code** (`core/include/akseq/play/lfo
 from the driver's own tables). So the modal's picture can be drawn from `LfoForm::value()` directly
 rather than from an illustration.
 
+### Progress
+
+| part | state |
+|---|---|
+| spans: where modulation is on, per track | **done** — `edit::modulationSpans`, validated against all 90 songs by `psfinfo --modulation` |
+| badges on the arrangement rows | **done and seen on screen** — green for vibrato, grey notches for off |
+| badge click | **done** — reports delay, rate, shape and depth |
+| editable settings | **done** — `edit::setModulation` rewrites the operands in place |
+| **the modal window itself** | **not started** |
+
+The editable half was done before the window deliberately: writing a setting back is the part that can
+be wrong in a way no window would reveal. `setModulation` returns false and changes **nothing** when the
+span's event indices are missing or point at the wrong opcode, because writing operands over whatever
+event happened to sit at an index would corrupt a stream that still encodes and still plays — the worst
+kind of wrong. 35 checks cover it, including that an edit adds and removes no event and changes no
+operand count, so the encoder still reproduces the rest of the stream.
+
+What the window still needs:
+
+- a popup drawn from `LfoForm::value()`, which is the driver's own waveform rather than an illustration;
+- the four settings as text, wired to `setModulation`, then committed through the app's existing
+  `applyModelChange` so an edit joins the undo stack like every other edit.
+
 Not started.
 
 ## 11.2 Requested: repeated regions shown as blocks with a repeat count

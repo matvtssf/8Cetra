@@ -23,6 +23,7 @@ using akseq::codec::akao::Sequence;
 using akseq::codec::akao::Track;
 using akseq::edit::ModulationSpan;
 using akseq::edit::modulationSpans;
+using akseq::edit::setModulation;
 
 int g_checks = 0;
 int g_failures = 0;
@@ -144,6 +145,67 @@ int main() {
       check(spans[0].track == 0 && spans[0].startTick == 0, "the earlier one first");
       check(spans[1].track == 1 && spans[1].startTick == 100, "then the later");
     }
+  }
+
+  std::printf("[6] the settings are editable, and a refusal changes nothing\n");
+  {
+    // The point of the setter: the user asked for a modal with EDITABLE settings, and writing back is
+    // the half that can be wrong in a way no window would show.
+    Sequence seq = sequenceOf({{control(0, 0xB4, 96, 1, 6, 3), control(0, 0xB5, 10),
+                                control(480, 0xB6)}});
+    const auto before = modulationSpans(seq);
+    check(before.size() == 1, "one span to edit");
+    if (before.size() == 1) {
+      check(before[0].onEvent != ModulationSpan::kNoEvent, "the span knows its 0xB4");
+      check(before[0].depthEvent != ModulationSpan::kNoEvent, "and its 0xB5");
+      check(setModulation(seq, before[0], 24, 3, 9, 40), "the edit is accepted");
+
+      // Round-trip: re-deriving the spans must show the new values, which is what the UI would draw.
+      const auto after = modulationSpans(seq);
+      check(after.size() == 1, "still one span after the edit");
+      if (after.size() == 1) {
+        check(after[0].delay == 24 && after[0].rate == 3 && after[0].shape == 9 && after[0].depth == 40,
+              "the new delay, rate, shape and depth are all in force");
+        check(after[0].startTick == 0 && after[0].endTick == 480,
+              "and the span still covers the same ticks");
+      }
+      // The operands are inline, so an edit must not change the event's size or its byte offset -
+      // which is what lets the encoder reproduce the rest of the stream untouched.
+      const auto& ev = seq.tracks[0].events;
+      check(ev.size() == 3, "no event was added or removed");
+      check(ev[0].operandBytes == 3 && ev[1].operandBytes == 1, "and no operand count changed");
+    }
+
+    // A span whose song never sets a depth: asking to change one is refused rather than dropped, and
+    // the refusal must leave the sequence EXACTLY as it was.
+    Sequence noDepth = sequenceOf({{control(0, 0xB4, 96, 1, 6, 3)}});
+    const auto spansNoDepth = modulationSpans(noDepth);
+    check(spansNoDepth.size() == 1, "a span with no depth is still a span");
+    if (spansNoDepth.size() == 1) {
+      const std::uint8_t opBefore = noDepth.tracks[0].events[0].opcode;
+      const std::uint8_t dBefore = noDepth.tracks[0].events[0].raw[0];
+      check(!setModulation(noDepth, spansNoDepth[0], 10, 2, 6, 50),
+            "changing a depth that has no event is refused");
+      check(noDepth.tracks[0].events[0].opcode == opBefore &&
+                noDepth.tracks[0].events[0].raw[0] == dBefore,
+            "and the refusal changed nothing at all");
+      // The settings that CAN be changed still can.
+      check(setModulation(noDepth, spansNoDepth[0], 10, 2, 6, 0),
+            "but delay, rate and shape can be changed without a depth event");
+    }
+
+    // An index that is not the span's own event must be refused rather than written over: corrupting
+    // the stream in a way that still encodes and still plays is the worst kind of wrong.
+    Sequence wrong = sequenceOf({{control(0, 0xB4, 96, 1, 6, 3)}});
+    ModulationSpan forged;
+    forged.track = 0;
+    forged.onEvent = 99;
+    check(!setModulation(wrong, forged, 1, 1, 1, 0), "an out-of-range event index is refused");
+    ModulationSpan wrongOpcode;
+    wrongOpcode.track = 0;
+    wrongOpcode.onEvent = 0;
+    wrongOpcode.isTremolo = true;  // the event there is a 0xB4, not a 0xB8
+    check(!setModulation(wrong, wrongOpcode, 1, 1, 1, 0), "an opcode mismatch is refused");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
