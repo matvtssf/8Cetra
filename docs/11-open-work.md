@@ -2148,3 +2148,63 @@ The editor keeps showing each region **once**, with its repeat count — which i
 asked for on screen, as a block with the count in its corner.
 
 **Not started. This is the next round's work and it should be the only thing in it.**
+
+## 11.35 The naming pass, reconciled — and a commit-hygiene correction
+
+### 11.35.1 Two writers, one file, no loss
+
+`FF7PSF/names.json` was written by two agents in the same session: this one merged three hand names
+(§11.31), and the subagent then finished a second, better matching pass. The risk was that one write
+would silently undo the other, so the file was checked key by key rather than by trusting either claim:
+
+| check | result |
+|---|---|
+| total keys | **57** |
+| the subagent's newest — `24 moveTri`, `36 Rsnare`, `51 pizz` | present; the merge did not clobber them |
+| `14` — deliberately withdrawn as unsupportable | absent |
+| the three hand names merged here — `26 Ocym2`, `31 oboe2`, `74 organ` | present |
+| the 34 original hand transcriptions | **byte-identical** |
+| the 36 it lists as unnamed | all 36 absent, exactly as claimed |
+| `tools/sample_namer.py --selftest` | passes, `57 named` |
+
+The arithmetic is consistent: 52 + 3 = 55, then its write added 3 and removed 1 → 57. **Two writers
+composed because each read before writing**, which is the only reason this is a footnote rather than a
+restoration.
+
+### 11.35.2 The 310 namer lines were the subagent's, at the user's request
+
+§11.35 corrects §11.33's own statement. Round 135 committed 310 lines of `tools/sample_namer.py` it
+had not written and reported them as "someone else's work I have not reviewed". They are the
+subagent's, and it says plainly it edited that file **because the user asked for it directly**, which
+put it outside the `names.json` + `scratch` scope it had been given. What it built there is the
+**Probables panel**: ranked SoundFont candidates for the current articulation with
+Play bank / Play candidate / A→B / Use candidate, writing to the file the app reads.
+
+So the round-135 alarm was correct about the facts and wrong about the tone: this was commissioned
+work, not stray edits.
+
+### 11.35.3 The actual lesson is about `git add -A`
+
+**A blanket `git add -A` swept a concurrent writer's file into my commit.** In a session where the
+user, a subagent and this agent all work in one tree, `-A` is not safe by default: it commits work
+whose state I have not checked, under a message that describes only my own changes — which is exactly
+how a commit's message stops matching its contents.
+
+**From here, stage what I changed by name, and read `git status` before staging rather than after.**
+That is a one-line discipline and it removes a whole class of misattribution.
+
+### 11.35.4 What the second pass measured
+
+Worth recording because it is a case of a fix that looked like a threshold problem and was not. The
+under-filling was caused by the **playback-speed estimate**, not the confidence rule: the true ratio
+between this project's decode and the SoundFont copy is often nowhere near what the f0 or harmonic comb
+suggests — 0.74× for `cutting`, 0.78× for `epiano`, 1.54× for `choir`, 2.28× for `lpiano` — while the
+search allowed ±3%. **The lock was outside the search space, and no threshold could have rescued it.**
+A wide coarse scan (0.40×–2.50×) then fine refinement took top-1 on the 38 known names from 30/38 to
+**33/38**.
+
+The remaining half is genuinely ambiguous: the SoundFont's own instrument table contains
+`Hstr/Hstr1/Hstr2/Hstr3`, `Jstr/Jstr2`, `strings1/stringsF/stringsF1/stringsF2`, `Gstr/Gstr2` — near
+identical sustained families whose top-1 margins are 0.01–0.15 — plus noise-like percussion.
+
+**36 articulations remain unnamed, every one with ranked candidates in the tool.**
