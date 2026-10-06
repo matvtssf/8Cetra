@@ -511,6 +511,79 @@ struct SongResult {
   int coverage = 100;
 };
 
+// ---------------------------------------------------------------------------
+// Note length: the driver's cut, and the two switches that suppress it
+//
+// AKAO's default is to CUT a note shortly before the next one starts. The encoder side of that is the
+// constant 2 subtracted from an encoded duration, and it is suppressed when either Slur (0xCC/0xCD) or
+// Legato (0xD0/0xD1) is on. The user's own description of the driver - "the akao driver also cuts
+// notes before the next note plays", with legato "a trigger switch that turns legato on and off" - is
+// what this checks against the bytes.
+//
+// This had NO TEST at all until now, on an item that was on the user's list of what was wrong.
+//
+// The note byte 0x0A has duration index 10, so kDeltaTimeTable[10] = 4. With the cut it sounds for 2
+// ticks; with legato or slur, 4.
+// ---------------------------------------------------------------------------
+void testNoteLength() {
+  std::printf("\nnote length: the cut, legato and slur\n");
+
+  struct Case {
+    const char* what;
+    std::vector<std::uint8_t> track;
+    std::uint16_t expectedFirst;
+    std::uint16_t expectedSecond;  // 0 when the case has only one note
+  };
+
+  // 0x0A is a note (below the tie threshold 0x83 and the rest threshold 0x8F): pitch class 0,
+  // duration index 10, so deltaTime 4.
+  const Case cases[] = {
+      {"a plain note is cut two ticks short", {0x0A, 0xA0}, 2, 0},
+      {"LegatoOn suppresses the cut", {0xD0, 0x0A, 0xA0}, 4, 0},
+      {"SlurOn suppresses the cut too", {0xCC, 0x0A, 0xA0}, 4, 0},
+      // The one that proves it is a STATE and not a per-note flag: the first note is long, the second
+      // is short again, from the same two bytes in the same track.
+      {"LegatoOff restores the cut", {0xD0, 0x0A, 0xD1, 0x0A, 0xA0}, 4, 2},
+      {"SlurOff restores the cut", {0xCC, 0x0A, 0xCD, 0x0A, 0xA0}, 4, 2},
+  };
+
+  for (const Case& c : cases) {
+    const TrackBytes t1{c.track};
+    const std::vector<std::uint8_t> image = buildSequence(11, 0, kTimestamp, {t1});
+    auto decoded = akao::decode(image, 0);
+    if (!decoded.ok()) {
+      fail(c.what, std::string("decode failed: ") + decoded.error.detail);
+      continue;
+    }
+    const akao::Sequence& seq = decoded.value;
+    if (seq.tracks.size() != 1) {
+      fail(c.what, "expected one track");
+      continue;
+    }
+    // Notes only: the control opcodes are events too and have no duration of their own.
+    std::vector<const akao::Event*> notes;
+    for (const akao::Event& e : seq.tracks[0].events) {
+      if (e.category == akao::Category::Note) notes.push_back(&e);
+    }
+    if (notes.size() != (c.expectedSecond == 0 ? 1u : 2u)) {
+      fail(c.what, "expected " + std::to_string(c.expectedSecond == 0 ? 1 : 2) + " note(s), got " +
+                       std::to_string(notes.size()));
+      continue;
+    }
+    if (notes[0]->duration != c.expectedFirst) {
+      fail(c.what, "first note sounds for " + std::to_string(notes[0]->duration) +
+                       " tick(s), expected " + std::to_string(c.expectedFirst));
+      continue;
+    }
+    if (c.expectedSecond != 0 && notes.size() > 1 && notes[1]->duration != c.expectedSecond) {
+      fail(c.what, "second note sounds for " + std::to_string(notes[1]->duration) +
+                       " tick(s), expected " + std::to_string(c.expectedSecond));
+      continue;
+    }
+    pass(c.what);
+  }
+}
+
 void testFixtures() {
   const fs::path dir(g_fixtureDir);
   if (!fs::is_directory(dir)) {
@@ -738,6 +811,9 @@ int main(int argc, char** argv) {
   testGateCanFail();
   testEncoderRejectsBadModels();
   testDecoderRejectsItsOwnGarbage();
+  // Before testFixtures(), which exits 3 when the fixtures are absent. A check placed after it would
+  // never run on a machine without them, and a skipped gate is not a passing gate.
+  testNoteLength();
   std::printf("fixture-free checks: %d passed, %d failed\n", g_pass, g_fail);
   std::fflush(stdout);
 
