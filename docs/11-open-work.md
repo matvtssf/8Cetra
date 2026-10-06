@@ -4622,3 +4622,41 @@ the truth: that the code under it was fine.
 `// TODO: confirm the actual logic. This is simply a guess.` The CHAIN and the SAMPLE SELECTION are
 documented and certain; the exact ENVELOPE OVERRIDE is VGMTrans' inference. Implement in that order and
 verify the sample fix on its own before touching the envelope.
+
+### 15.4 WHERE THE INSTRUMENTS ARE - the `_lib` chain, measured
+
+`psfinfo <file>` prints the container, and it settles where each half lives:
+
+```
+program out : 100352 bytes decompressed
+_lib chain: 2 member(s), deepest first
+    [0] (base)     program=1968128  vma=0x80010000  size=0x001E0000
+    [1] (overlay)  program=100352   vma=0x801C0000  size=0x00018000
+flattened   : 1966080 bytes, 0x80010000 .. 0x801F0000
+              initial PC 0x800110C0, initial SP 0x801FFFF0 (from the deepest library)
+```
+
+**EVERY SONG CARRIES ITS OWN ~98 KB OVERLAY at 0x801C0000; the shared `.psflib` is the 1.9 MB base.**
+And the initial PC comes from the BASE - so **the driver code lives in the shared library**, while the
+song's own image holds the sequence.
+
+**THEREFORE: the instrument set is in the SONG'S OVERLAY, and the articulations and samples are in the
+SHARED BANK** - the half `AkaoBank` reads. That is exactly the split the reference's `AkaoInstrDatLocation`
+describes (`.all` for samples, `.dat` for articulations, instruments resolved through the sequence's own
+collection), and it explains why our loader is right about everything it reads and has nothing at all to
+read for the layer above.
+
+### 15.5 THE FOUR STEPS, IN ORDER
+
+1. **Locate the instrument table inside the song's overlay**, at or near 0x801C0000. This is the one
+   unknown left, and it is a read of how the sequence header or the collection names it - not a search.
+2. **Parse instruments and their key-range regions**, each region naming an articulation ID at +0x00 of
+   its record.
+3. **Map program -> instrument -> region (by key) -> articulation**, replacing
+   `program % articulationCount()` at player.cpp:1393-1394. **THE SAMPLE FIX. CERTAIN: documented in
+   `AkaoColl::loadMain` with no caveat.**
+4. **Then** apply the region's attack rate, sustain rate, sustain mode and release rate over the
+   articulation's ADSR. **THE ENVELOPE FIX - AND IT CARRIES THE REFERENCE'S OWN
+   "TODO: confirm the actual logic. This is simply a guess."** Verify it separately, after step 3.
+
+Steps 1-3 need no guesswork. Step 4 does.
