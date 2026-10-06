@@ -4428,3 +4428,66 @@ lead rather than fixed here: those files are another owner's.
 **One warning, not from these files:** C4244 in `xutility(5604)`, a `_Ty` -> `short` conversion, in both
 configurations. `app/main.cpp`, `effect_lanes.cpp`, `song_edit.cpp`, `undo.cpp` and `volume_lane.cpp` each
 compile clean at `/W4 /permissive-`.
+
+## 14. The AKAO sample layout, measured from the driver itself
+
+`psfinfo --spu` runs the real PS-X EXE and now prints the **values** of the driver's SPU register
+writes, not just the register names. That one change answered a question six rounds of reading source
+could not.
+
+### 14.1 The driver never relocates
+
+132 VBlanks of trace (60,000,000 instructions, about 2.2 seconds) on `416 One-Winged Angel`:
+
+```
+0x1F801C06  voice  0 startAddr  first=0x0200   (1 write)
+0x1F801C16  voice  1 startAddr  first=0x0200   (1 write)
+... every voice, 0x200, EXACTLY ONE WRITE EACH
+```
+
+`0x200 * 8 = 0x1000`, which is the bank's sample-section base. **Every voice points at the same address,
+written once, and never changed. And `repeatAddr` (0x1F801C0E) is never written at all — not once in 2.2
+seconds.**
+
+**Therefore `spuStart` and `spuLoop` are NOT SPU addresses the driver plays at.** They are SOURCE offsets:
+where each sample lives in the PSF image. The driver relocates a sample into `0x1000` and the SPU plays
+from there, and the only way the SPU can know where to loop is the ADPCM flags in the copied data,
+because the driver never tells it otherwise. That is a structural fact about AKAO/FF7 that was written
+down nowhere in this project before now.
+
+### 14.2 The consequence, and the open question
+
+`applyLoopFlags` only latches `repeatAddress` when a block carries `loopStart` (flag bit 2). **That bit is
+set in ZERO of the bank's 30201 blocks.** So our `repeatAddress` always comes from the record's `spuLoop`
+— and on hardware it could only come from the flags.
+
+Those two disagree. Art 9's first `bit0` block sits **560 bytes** into the sample; the record's `spuLoop`
+says **2016**. The record is internally consistent (`spuLoop` is inside `bound` on every instrument
+checked: 2016/2720, 5088/9936, 10048/13200), and the flags are not obviously so.
+
+**So: our use of `spuLoop` as the repeat address is an approximation the hardware does not make.** Whether
+replacing it with the flag position fixes the reported "full strings" or breaks something else has NOT
+been determined, and two fixes on this bug were proposed and retracted during the session. The next step
+is an experiment, not a reading: flip the repeat address to the flag position, render `416 One-Winged
+Angel`, and listen.
+
+### 14.3 Two process notes worth keeping
+
+* **A census count is not a position.** "92 `bit0` blocks" looked like one per 93 samples and was read as
+  "the sample ends". Checking POSITIONS showed art 0 has no `bit0` inside its own bound at all. This is
+  the same mistake as reading `target` instead of the count, which is what produced the 0xC9
+  mis-measurement documented in 12.11.
+* **A register the tool cannot name is a register nobody checks.** The voice-register label table had
+  0x0C down as `repeatAddr` (it is `adsrCurVol`) and let 0x0E fall through to `"?"` — so the one register
+  holding the loop address was the one the tool could not identify, and the loop was investigated for
+  three rounds without it.
+
+### 14.4 Still queued, with file references
+
+Centring the position indicator while playing (suspend the follow during any drag). Persisting every
+changeable APP setting, not song state. The instrument view as ONE column, with the list in the sidebar,
+the waveform at the top fitted to the whole sample by default, loop and start-offset indicators, and a
+graph of the envelope beside the A/D/S/R fields. Effect lanes separated by TABS along the bottom rather
+than stacked. The missing choir samples: `FF7PSF` holds ONE `.psflib` at 0.7 MB with 483 KB of sample
+data across 93 articulations, which is almost certainly a reduced set — the user should be asked to
+supply the full one.
