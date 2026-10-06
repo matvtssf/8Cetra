@@ -555,3 +555,40 @@ after a normal close, which is why the smoke test deletes it as a leftover.
 **And the locale key added for this regenerated automatically**, through the dependency added in 11.4:
 `[1/1] locgen: locales -> loc_catalog_generated.h  105 keys, en and ja complete`. That fix is already
 paying for itself.
+
+## 11.8 Settings persistence — verified end to end, and it had never been exercised
+
+Found while fixing 11.7: the app writes its settings **only on a clean exit**, and **every test in this
+project force-kills it**. So the file was normally absent and the round trip had never actually run.
+
+**Half one: it is written.** Launched, then posted `WM_CLOSE` instead of killing the process. It closed
+immediately with clean stderr and wrote:
+
+```
+# Akao Sequencer settings. Written by the app; safe to read and edit by hand.
+# Delete this file to return to defaults.
+locale=en            tagCodePage=system
+songFolder=C:\AI_Work\Akao_Sequencer\FF7PSF      lastSong=0
+windowX=104  windowY=104  windowW=1440  windowH=900  windowMaximized=0
+dividerPercent=41    notationZoom=45    arrangementZoom=100    loop=1
+```
+
+**Half two: it is read back and applied.** The saved position was edited by hand to a distinctive value
+and the app relaunched:
+
+```
+  edited:        windowX=271  windowY=163
+  actual window: 271,163  1440x900
+  restored the edited position: YES
+```
+
+So the round trip works, and the file's own claim — *"safe to read and edit by hand"* — is true rather
+than aspirational. That is now shown rather than assumed.
+
+**Why this is worth recording**: a persistence path that no test and no manual run ever completes is a
+path that is only assumed to work. It happened to work. It would not have been surprising if it had
+not, and nothing would have said so.
+
+**Also confirmed while doing it**: a command-line folder still wins over the saved `songFolder`, which
+is what stops a saved setting from sending an export into the user's real fixtures — the failure this
+project hit once already.
