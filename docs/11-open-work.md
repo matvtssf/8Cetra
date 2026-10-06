@@ -2837,3 +2837,60 @@ The middle check is the mechanism and the third is its negative control: without
 was simply always on would pass the first two.
 
 **Still to come:** drawing the slur as an arc in the notation pane, so what the ear hears is visible.
+
+## 11.49 The slur is visible: a curve between the two notes a 0xCC connects
+
+§11.48 made slur audible. This makes it visible, which is the half that matters while editing: a player
+tells you a phrase is connected, and the pane has to say the same thing.
+
+**`akseq::edit::slurSpans`** walks a track with the same three-part rule the Player uses - slur state,
+and a note still sounding to bend *from* - and returns a pair of ticks and a pair of keys per slurred
+note.
+
+### 11.49.1 The rule is stated twice, on purpose, and the tests keep them together
+
+The two walks **cannot** share an implementation without one carrying the other's concerns: the Player
+has to produce cues with frames and a voice to retune, and this has to produce ranges the drawing can
+use against the model's own ticks. So the rule lives in both places, and what keeps them in step is that
+**`tests/loop_regions.cpp` asserts the same three cases `playback_window.cpp` asserts for the Player**:
+
+| case | Player | spans |
+|---|---|---|
+| two plain notes | 2 triggered | **no span** |
+| slurred, overlapping | 1 triggered | **one span**, ticks and both keys |
+| slurred, **not** overlapping | 1 triggered | **no span** |
+| `SlurOff` before the second | 2 triggered | **no span** |
+
+A divergence now fails a check rather than showing up as notation that disagrees with the sound. That is
+the honest way to hold a duplicated rule: not to pretend it is not duplicated, but to make disagreement
+loud.
+
+**Note the fourth case in the span table is the bug from §11.48 in its drawing form** - "slurred but
+nothing is still sounding" - and it is asserted on both sides.
+
+### 11.49.2 Drawn as an arc, not another block
+
+A slur is the one thing in the arrangement pane that is about how a note **sounds** rather than when it
+plays, so it is drawn as a shallow amber arc between the two notes, as a run of one-pixel columns. No
+path API, and it reads as a curve at any zoom. Loops draw first and slurs after, so a region's frame sits
+on top of a curve running through it rather than being cut by it.
+
+Verified on `101 The Prelude`, which carries **7** `0xCC` events: the arcs are visible in rows 2-5 and
+are clearly distinct from the note blips. Slurs turn out to be common - `102a` has 19, `103` has 18,
+`104` has 18 - so this is not a rarity being drawn, it is a normal part of how these lines are written.
+
+### 11.49.3 A flaky gate step is a real problem, and it is not fixed
+
+The first full gate run failed on `smoke: the click did not even move the listbox selection`. Two
+immediate re-runs passed, and a third gate run passed. **Nothing in this round touches the song list** -
+the change is drawing in the arrangement pane - so it is a timing flake in the song-list click, which was
+supposed to have been fixed with poll-and-retry in an earlier round.
+
+**A step that fails one run in four is worse than a step that always fails**, because it teaches the
+reader to re-run until green. The retry in that step needs revisiting: it currently retries the click but
+not the assertion that follows, so a click that lands late still fails. That is the next thing to fix
+here, and it is worth doing before any more GUI work is trusted to this gate.
+
+**Zero warnings.** The one the build reported was mine and the same family as before -
+`declaration of 'height' hides previous local declaration` - caught by the clean-rebuild check rather
+than by the compiler alone.

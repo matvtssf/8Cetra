@@ -881,7 +881,7 @@ int main() {
         t.raw[0] = static_cast<std::uint8_t>(-1);  // signed: one semitone DOWN
         shifted.tracks[0].events.push_back(t);
       }
-      std::vector<std::int16_t> plain(total * 2, 0);
+      std::vector<std::int16_t> unshifted(total * 2, 0);
       std::vector<std::int16_t> lower(total * 2, 0);
       {
         akseq::play::Player player(sustainedSequence(0), options);
@@ -1060,7 +1060,7 @@ int main() {
         t.raw[0] = 60;  // +60 of 128 units = +0.47 octave = +5.625 semitones
         detuned.tracks[0].events.push_back(t);
       }
-      std::vector<std::int16_t> plain(total * 2, 0);
+      std::vector<std::int16_t> unshifted(total * 2, 0);
       std::vector<std::int16_t> sharp(total * 2, 0);
       {
         akseq::play::Player player(sustainedSequence(0), options);

@@ -5,6 +5,7 @@
 // and the nesting depth are both asserted rather than assumed.
 
 #include "akseq/edit/loop_regions.h"
+#include "akseq/edit/slur_spans.h"
 
 #include <cstdio>
 #include <string>
@@ -143,6 +144,46 @@ int main() {
     stale.startTick = 12345;
     check(!akseq::edit::setLoopCount(seq, stale, 4), "a stale region is refused rather than matched loosely");
     check(loopRegions(seq)[0].count == 256, "and the real region is untouched");
+  }
+
+  {
+    // Slur spans. The SAME three cases the Player's test asserts, because the rule is stated twice -
+    // once for playback and once for drawing - and a divergence between them would show as notation
+    // that disagrees with the sound.
+    auto withSlur = [](bool slurOn, bool slurOff, bool overlapping) {
+      Sequence seq = oneTrack();
+      if (slurOn) seq.tracks[0].events.push_back(marker(0xCC, 0, 0x20, 0));
+      Event first = marker(0x0B, 0, 0x21, 0);
+      first.category = Category::Note;
+      first.key = 60;
+      first.duration = overlapping ? 96 : 46;
+      seq.tracks[0].events.push_back(first);
+      if (slurOff) seq.tracks[0].events.push_back(marker(0xCD, 48, 0x22, 0));
+      Event second = marker(0x0B, 48, 0x23, 0);
+      second.category = Category::Note;
+      second.key = 67;
+      second.duration = 46;
+      seq.tracks[0].events.push_back(second);
+      return seq;
+    };
+
+    // Plain: no span, because nothing is slurred.
+    check(akseq::edit::slurSpans(withSlur(false, false, true)).empty(),
+          "two plain notes make no slur span");
+    // Slurred and overlapping: exactly one span, from the first note to the second.
+    const auto slurred = akseq::edit::slurSpans(withSlur(true, false, true));
+    check(slurred.size() == 1, "a slurred overlapping pair makes one span");
+    if (slurred.size() == 1) {
+      check(slurred[0].fromTick == 0 && slurred[0].toTick == 48, "the span runs first note to second");
+      check(slurred[0].fromKey == 60 && slurred[0].toKey == 67, "and carries both keys");
+    }
+    // THE NEGATIVE CONTROL, and the bug the Player had: slurred but NOT overlapping, so the first note
+    // has already stopped and there is nothing to bend. No span.
+    check(akseq::edit::slurSpans(withSlur(true, false, false)).empty(),
+          "a slurred note with nothing still sounding makes NO span");
+    // SlurOff before the second note: the flag is read per note.
+    check(akseq::edit::slurSpans(withSlur(true, true, true)).empty(),
+          "SlurOff before the second note makes no span");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

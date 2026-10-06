@@ -28,6 +28,7 @@
 #include "akseq/play/player.h"
 #include "akseq/edit/modulation.h"
 #include "akseq/edit/loop_regions.h"
+#include "akseq/edit/slur_spans.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
@@ -172,6 +173,9 @@ struct AppState {
     std::size_t index = 0;
   };
   std::vector<RegionHit> loopRegionHits;
+  // Slur spans, drawn as a curve between the two notes a 0xCC connects. The model is shared with the
+  // Player's rule through tests rather than through code - see slur_spans.h for why that is deliberate.
+  std::vector<akseq::edit::SlurSpan> slurSpans;
   akseq::config::InstrumentNames origins;
   std::string originsPath;
   bool editingOrigin = false;
@@ -1071,6 +1075,7 @@ void rebuildArrangement(const std::string& title) {
   // The counted loop regions, from the same model and in the same place: an edit that moves a 0xC8
   // moves its block, and neither can go stale against the other.
   g_app.loopRegions = akseq::edit::loopRegions(g_app.seq);
+  g_app.slurSpans = akseq::edit::slurSpans(g_app.seq);
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -2276,6 +2281,38 @@ void drawApp(HWND hwnd, HDC target) {
       // Counted loop regions. ONE BLOCK PER PAIR, drawn with its repeat count in the corner rather than
       // unrolled: the expansion is the Player's job, and an editor showing a phrase 256 times would be
       // showing the expansion instead of the music. This is the region block the user asked for.
+      // Slurs, before the loop frames so a region's border sits on top of a curve that runs through it.
+      // A slur is the one thing in this pane that is about how a note SOUNDS rather than when it plays,
+      // so it is drawn as a curve between the two notes rather than as another block.
+      if (g_app.songLayout.lastTick > 0) {
+        const double slurTicks =
+            static_cast<double>(g_app.songLayout.blockWidth) / g_app.songLayout.lastTick;
+        for (const auto& span : g_app.slurSpans) {
+          if (span.track != row.track) continue;
+          if (span.toTick < 0 ||
+              static_cast<std::uint32_t>(span.toTick) > g_app.songLayout.lastTick) {
+            continue;
+          }
+          const int x0 = arrX(static_cast<float>(span.fromTick * slurTicks));
+          const int x1 = arrX(static_cast<float>(span.toTick * slurTicks));
+          if (x1 < blockRect.left || x0 > blockRect.right) continue;
+          // A shallow arc, drawn as a run of one-pixel columns so it reads as a curve at any zoom
+          // without pulling in a path API. `arc` peaks in the middle; the ends land on the rows the two
+          // notes occupy, which is what makes it read as "these are connected".
+          const int midY = y + 4;
+          const int span_ = std::max(x1 - x0, 1);
+          const int arcHeight = std::min(span_ / 3 + 2, std::max(row.height / 3, 3));
+          HBRUSH slurBrush = CreateSolidBrush(RGB(236, 196, 120));
+          for (int x = x0; x <= x1; ++x) {
+            const double t01 = static_cast<double>(x - x0) / static_cast<double>(span_);
+            const int lift = static_cast<int>(4.0 * t01 * (1.0 - t01) * arcHeight);
+            RECT seg{x, midY + arcHeight - lift, x + 1, midY + arcHeight - lift + 1};
+            FillRect(target, &seg, slurBrush);
+          }
+          DeleteObject(slurBrush);
+        }
+      }
+
       if (g_app.songLayout.lastTick > 0) {
         const double regionTicks =
             static_cast<double>(g_app.songLayout.blockWidth) / g_app.songLayout.lastTick;
