@@ -1788,3 +1788,44 @@ The Prelude
 width 1424 > 1424`), and before it a crop 39 pixels too high — `PrintWindow` draws the FRAME, so the
 client origin sits at (16, 39) in the captured image. Both values are already written down in this
 project's notes, and both were still misapplied. Reading a number is not the same as using it.
+
+## 11.27 The tab click was never broken — my harness posted the wrong message
+
+Round 129 recorded the tab click as "switched in one run and did not in another, cause unknown", and
+called it intermittent. **It was neither intermittent nor the application.**
+
+The smoke test has always posted clicks like this:
+
+```powershell
+PostMessage($h, 0x0201, (IntPtr)1, $lp);   # WM_LBUTTONDOWN, wParam = MK_LBUTTON
+PostMessage($h, 0x0202, (IntPtr)0, $lp);   # WM_LBUTTONUP
+```
+
+My ad-hoc capture harness posted **`wParam = 0`**. That is a different message — the flag is what says
+the left button is down — and the application is entitled to ignore it. My clicks never arrived.
+
+**The proof was in my own captures and I did not look at it.** Two runs of the instrument tab produced
+**byte-identical PNGs** — same SHA-256, same 61639 bytes. Nothing had reached the window. I read that
+as a flaky control.
+
+Worse: the one capture that appeared to show the click working was taken in a run where I had
+**hardcoded `sidebarTab = 1`** for a different experiment. **It never demonstrated a click.** I
+reported the feature as working on the strength of a build variable I had set myself.
+
+### 11.27.1 What would have caught it in one step
+
+Hashing the same capture twice. The instrument was available, cheap, and unused — and I had already
+written "a comparison against an empty/array value is not a comparison" into this document a dozen
+rounds earlier. The rule was there; I did not apply it to an image.
+
+**That is the fifth instrument failure this session** — after the unread listbox selection (§11.13.1),
+the filtered `--histogram` output, the trace that hid the player, the peak-counting test that passed
+while proving nothing (§11.22.1), and now a harness whose clicks never landed. Every one was caught by
+comparing against something, and every one would have been caught sooner by comparing against the
+right thing the first time.
+
+### 11.27.2 State of the tab click
+
+**UNVERIFIED, not working.** It will be tested with the smoke test's click helper, which was correct
+throughout. Nothing in this commit changes behaviour: the temporary `TABDBG` status lines were added
+and removed, so `app/main.cpp` is byte-identical to the previous commit and git had nothing to stage.
