@@ -369,6 +369,47 @@ void audioRenderThunk(void* user, std::int16_t* out, std::size_t frames) {
 }
 #endif
 
+// --- the song list, subclassed --------------------------------------------------------------
+//
+// Clicking a song in the left-hand list changed the listbox's SELECTION but did not change the song.
+// Reported twice, and dismissed the first time as a harness limitation - the diagnosis then was that
+// the audio was the problem, and loading was verified through a posted WM_COMMAND, which is exactly
+// the path a real click does not take.
+//
+// Instrumenting the control settled it. A subclass that logs every message it receives showed the
+// click arriving with sane coordinates, so the control was never the problem; what did not happen was
+// the load. Rather than work out why a stock LBN_SELCHANGE was not reaching the handler, the index is
+// now taken from the CLICK POSITION and the song loaded here.
+//
+// That is the more robust arrangement anyway: it derives the item from the pixel the user pressed,
+// instead of trusting a notification to arrive and a control to have already moved its own selection.
+// This project has been bitten repeatedly by two places that must agree - and "the listbox's selected
+// row" and "the song the app has open" are exactly that pair.
+//
+// Declared here because the subclass loads a song directly, and loadSong is defined later.
+bool loadSong(int index);
+
+WNDPROC g_listOldProc = nullptr;
+
+LRESULT CALLBACK listProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+  if (message == WM_LBUTTONDOWN) {
+    const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+    const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+    const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(x, y));
+    const int item = static_cast<int>(LOWORD(hit));
+    if (HIWORD(hit) == 0 && item >= 0 && item < static_cast<int>(g_app.songs.size())) {
+      SendMessageW(hwnd, LB_SETCURSEL, item, 0);
+      loadSong(item);
+      if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
+    }
+  }
+
+  if (g_listOldProc != nullptr) {
+    return CallWindowProcW(g_listOldProc, hwnd, message, wParam, lParam);
+  }
+  return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
 bool startAudio() {
 #ifdef AKSEQ_HAS_AUDIO
   if (g_app.player == nullptr) return false;
@@ -2306,6 +2347,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           0, L"LISTBOX", L"",
           WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_CLIPSIBLINGS,
           12, 40, kSidebarWidth - 24, 600, hwnd, reinterpret_cast<HMENU>(1), nullptr, nullptr);
+      // Subclass it: see listProc for why.
+      if (g_app.list != nullptr && g_listOldProc == nullptr) {
+        g_listOldProc = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(g_app.list, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&listProc)));
+      }
       HFONT listFont = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                    DEFAULT_PITCH, uiFace());

@@ -468,3 +468,36 @@ implementation runs at a different rate.
   at 44100 with a 22050 reverb the conversion is part of getting the decay right.
 - **The main-volume routing.** The reverb is fed from the same voices, and how much of each voice
   reaches it is a separate question from how much reaches the dry output.
+### 8.12.1 Where the DSP stopped, and why
+
+A `ReverbUnit` was written against the algorithm quoted above and produced **exactly zero** for every
+preset. Every output sample was 0.0000, with a finite, non-running-away network — silence, not
+instability.
+
+The cause is structural, not a typo, and it is worth writing down because it is checkable by reading
+the algorithm rather than by listening:
+
+> the four comb addresses — `mLCOMB1..4` — are **read** by the early-echo sum and **never written**.
+> Only the two wall reflections (`mLSAME`, `mRSAME`, `mLDIFF`, `mRDIFF`) and the two all-pass
+> addresses (`mLAPF1/2`, `mRAPF1/2`) are written.
+
+So the comb taps read a region nothing ever fills, the early echo is identically zero, and the
+all-pass sections are fed from it and stay zero. The hardware must write those taps somewhere the
+published code does not show.
+
+A second ambiguity sits underneath it: the `dLSAME`, `dRSAME`, `dLDIFF` and `dRDIFF` fields are used
+by the reference as **absolute buffer addresses** (`mem(rev->dLSAME)`), while their names and their
+position among the delay fields suggest **delays** measured back from the write address. Both readings
+give plausible reflection times — for Studio Small, 72 ms as a delay and 289 ms as an address — so the
+data does not settle it either.
+
+Neither can be resolved by listening on a machine with no audio device, and a reverb invented to make
+sound would be wrong in a way nobody could hear. **So the table ships and the DSP waits.** The table is
+the part that was genuinely unknown, it is verified four independent ways, and `tests/spu_reverb.cpp`
+holds it.
+
+To finish the reverb, what is needed is one of:
+
+- a hardware reference that shows where the comb addresses are written, or
+- a working emulator's reverb source, which would settle both questions at once, or
+- the user's ears, to say whether a candidate sounds like the game.

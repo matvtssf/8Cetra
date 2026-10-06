@@ -55,7 +55,7 @@ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 $songs = Join-Path $tmp "songs"
 New-Item -ItemType Directory -Force -Path $songs | Out-Null
 Copy-Item (Join-Path $fixturePath "*.psflib") $songs -Force
-Get-ChildItem $fixturePath -Filter "*.minipsf" | Select-Object -First 12 | ForEach-Object {
+Get-ChildItem $fixturePath -Filter "*.minipsf" | Select-Object -First 30 | ForEach-Object {
   Copy-Item $_.FullName $songs -Force
 }
 Write-Output "smoke: using a copy of the fixtures at $songs"
@@ -78,6 +78,8 @@ public class Smoke {
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rt,B; }
   public static IntPtr Main(uint want) { IntPtr f=IntPtr.Zero;
     EnumWindows((h,l)=>{ uint pid; GetWindowThreadProcessId(h,out pid);
@@ -93,6 +95,11 @@ public class Smoke {
   public static void Click(IntPtr h, int x, int y) {
     IntPtr lp = (IntPtr)((y << 16) | (x & 0xFFFF));
     PostMessage(h, 0x0201, (IntPtr)1, lp); PostMessage(h, 0x0202, (IntPtr)0, lp); }
+  // A click ON the song list, which is NOT the same thing as a click on the main window and was the
+  // difference between this test passing and the application being broken.
+  public static void ClickList(IntPtr list, int x, int y) {
+    IntPtr lp = (IntPtr)((y << 16) | (x & 0xFFFF));
+    PostMessage(list, 0x0201, (IntPtr)1, lp); PostMessage(list, 0x0202, (IntPtr)0, lp); }
   public static void Key(IntPtr h, int vk) {
     PostMessage(h, 0x0100, (IntPtr)vk, (IntPtr)0); PostMessage(h, 0x0101, (IntPtr)vk, (IntPtr)0); }
   public static void Char(IntPtr h, int ch) {
@@ -232,6 +239,72 @@ if ($died) {
   exit 1
 }
 
+# --- does clicking the song list actually change the song? -------------------------------------------
+#
+# This is the check that was missing, and its absence is why the application shipped broken twice with
+# this test green. The steps above clicked the list, but nothing looked at the result - and earlier
+# versions switched songs by POSTING the notification, which worked perfectly while clicking did
+# nothing. The listbox moved its own selection and the application never loaded the song.
+#
+# What the user sees is the song title in the header, so that is what is compared: click two different
+# rows and require the title to differ. A no-op leaves it identical, which is exactly the failure.
+Add-Type -AssemblyName System.Drawing
+function HeaderHash([IntPtr]$win) {
+  $r = New-Object Smoke+R
+  [void][Smoke]::GetWindowRect($win, [ref]$r)
+  $bmp = New-Object System.Drawing.Bitmap(($r.Rt - $r.L), ($r.B - $r.T))
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $dc = $g.GetHdc()
+  [void][Smoke]::PrintWindow($win, $dc, 2)
+  $g.ReleaseHdc($dc)
+  $g.Dispose()
+  $crop = $bmp.Clone((New-Object System.Drawing.Rectangle(285, 34, 420, 24)), $bmp.PixelFormat)
+  $ms = New-Object System.IO.MemoryStream
+  $crop.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+  $bytes = $ms.ToArray()
+  $ms.Dispose(); $crop.Dispose(); $bmp.Dispose()
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+  $sha.Dispose()
+  return $hash.Substring(0, 16)
+}
+$headerClickOk = $true
+# Choose the target row from the ACTUAL item count and the current selection, not from fixed pixels.
+# Two earlier versions of this check were wrong in ways that looked like application bugs:
+#   * two fixed rows, one of which the steps above had already selected, so re-selecting the same song
+#     correctly left the title unchanged;
+#   * a fixed y=480, which is item 24 - past the end of a 12-song copy - so the click landed below the
+#     last row and the application correctly ignored it.
+$count = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)      # LB_GETCOUNT
+$current = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)    # LB_GETCURSEL
+$itemHeight = [int][Smoke]::SendMessage($list, 0x01A1, [IntPtr]0, [IntPtr]0) # LB_GETITEMHEIGHT
+if ($itemHeight -le 0) { $itemHeight = 20 }
+$targetItem = if ($current -lt [int]($count / 2)) { $count - 1 } else { 0 }
+$targetY = ($targetItem * $itemHeight) + [int]($itemHeight / 2)
+$startHeader = HeaderHash $h
+[Smoke]::ClickList($list, 70, $targetY)
+Start-Sleep -Seconds 2
+$headerAfter = HeaderHash $h
+$nowSelected = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)
+Write-Output "smoke: $count songs; was showing $current, clicked item $targetItem (y=$targetY), now $nowSelected"
+Write-Output "smoke: header before $startHeader"
+Write-Output "smoke: header after  $headerAfter"
+if ($nowSelected -ne $targetItem) {
+  Write-Output "smoke: FAIL -- the click did not even move the listbox selection"
+  $headerClickOk = $false
+} elseif ($headerAfter -eq $startHeader) {
+  Write-Output "smoke: FAIL -- clicking a different song in the list did not change the displayed song"
+  $headerClickOk = $false
+}
+if ($headerClickOk) { Write-Output "smoke: clicking the song list changes the song" }
+# The application is left RUNNING: the export check below drives this same instance, and killing it
+# here made that check report "the application is not running" - a fault of this script's ordering, not
+# of the application.
+if (-not $headerClickOk) {
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+
 # --- does the application still EXPORT correctly after an edit and an undo? ------------------------
 #
 # Survival is not correctness, and this checks a real OUTCOME.
@@ -276,9 +349,8 @@ if ($songsBefore.Count -eq 0) {
   }
   $h2 = $h
   $list2 = $list
-  # Select the first song explicitly rather than relying on which one the steps above left open.
-  [void][Smoke]::SendMessage($list2, 0x0186, [IntPtr]0, [IntPtr]0)
-  [void][Smoke]::PostMessage($h2, 0x0111, [IntPtr](1 -bor (1 -shl 16)), $list2)
+  # Select the first song by CLICKING it - see the note by the click steps above.
+  [Smoke]::ClickList($list2, 70, 10)
   Start-Sleep -Seconds 2
 
   Remove-Item $editedPath -Force -ErrorAction SilentlyContinue
@@ -348,7 +420,21 @@ if ($diff) {
   $diff | ForEach-Object { Write-Output ("  {0} {1}" -f $_.SideIndicator, $_.InputObject) }
   exit 1
 }
-Write-Output "smoke: the real fixtures are unchanged ($($after.Count) files)"
+
+# And an invariant, not just a comparison: the fixture directory holds songs and the sample bank, and
+# nothing else. Comparing before and after only catches what a run creates itself, and a stray export
+# can be written by ANY run of the application - one launched by hand with no folder argument picks up
+# its saved setting and writes beside a real song. That is how 101 The Prelude_edited.minipsf got in
+# here at 5:31 PM and broke the golden-digest gate.
+$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' }
+if ($unexpected) {
+  Write-Output "smoke: FAIL -- the fixture directory holds files that are not songs or sample banks"
+  $unexpected | ForEach-Object { Write-Output "  $_" }
+  Write-Output "smoke: (an export written beside a real song lands here; launch the application with an"
+  Write-Output "smoke:  explicit folder so it cannot pick up a saved one pointing at these fixtures)"
+  exit 1
+}
+Write-Output "smoke: the real fixtures are unchanged and hold only songs and sample banks ($($after.Count) files)"
 
 Write-Output "smoke: PASS -- survived all $($steps.Count) steps with a clean stderr"
 exit 0

@@ -19,9 +19,11 @@
 
 #include "akseq/chip/spu_reverb.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace {
 

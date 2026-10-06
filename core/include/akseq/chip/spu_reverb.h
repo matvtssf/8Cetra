@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace akseq::chip::spu {
 
@@ -145,6 +146,18 @@ inline constexpr std::size_t kReverbPresetCount = sizeof(kReverbPresets) / sizeo
   return static_cast<std::size_t>(largest) * 8u;
 }
 
+// THE DSP IS NOT HERE YET, and this is why.
+//
+// A ReverbUnit was written against the published algorithm and produced EXACTLY ZERO for every preset.
+// The cause is structural, not a typo: that algorithm READS the four comb addresses (`mLCOMB1..4`) but
+// never writes them. Only the two wall reflections and the two all-pass addresses are written, so the
+// early-echo taps read a region nothing ever fills and the network is silent from the first sample.
+// The hardware must write those taps somewhere the published code does not show.
+//
+// That is a missing reference, not something to guess at. A reverb invented to make sound would be
+// wrong in a way nobody can hear on a machine with no audio device, and the whole point of taking this
+// slowly was to avoid exactly that. So the TABLE ships - it is verified, gated, and it is the part that
+// was genuinely unknown - and the DSP waits for a source that shows where the comb taps are written.
 }  // namespace akseq::chip::spu
 
 #endif  // AKSEQ_CHIP_SPU_REVERB_H
