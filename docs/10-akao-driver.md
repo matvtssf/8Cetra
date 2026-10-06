@@ -319,10 +319,11 @@ deliberately diverges from a strict driver reading, and why.
   table of periods, or a frequency, is not established.
 - **The depth unit.** Read here as sixteenths of a semitone for vibrato and of full scale for tremolo,
   which is an inference, not a reading.
-- **`0xDD` VibratoDepthFade and `0xDE` TremoloDepthFade** — one event each, two operands, and the
-  operands are **`(36, 0)` in all 14 events**, which is what a fade from depth 36 to depth 0 looks
-  like. **The names are settled** (docs/11 §11.4.1 removed them from the contested list). What is
-  **unhandled** is applying the fade, so a vibrato that should ramp down holds instead.
+- ~~**`0xDD` VibratoDepthFade and `0xDE` TremoloDepthFade**~~ — **implemented**. The operands are
+  `length` and `target` (a raw length of 0 meaning 256), and every event in the collection is
+  `length 36, target 0` preceded by a maximum depth: a strong vibrato that settles as the note holds.
+  Applied in the Player as a run of instant depth values, mirroring the `0xA9` fade. **All 14 are in
+  `408 Hurry, Faster!`.** docs/11 §11.15.
 - **The reverb send routing**, and how `0xEA`'s depth maps to wet and dry.
 - **`0xC2` ReverbOn appearing 1755 times**, usually at tick 0. Whether repeated ReverbOn is idempotent
   or restarts something is not known.

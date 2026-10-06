@@ -727,6 +727,48 @@ int main() {
     std::printf("      %zu of %zu samples changed by the tremolo\n", tremoloDiffers, plain.size());
     check(tremoloDiffers > 0, "adding a tremolo event changes the rendered samples");
 
+    // 0xDD/0xDE are DEPTH FADES: slide the vibrato or tremolo depth to a target over a length. Every
+    // occurrence in the collection is `length 36, target 0` and is preceded by a maximum depth, so the
+    // driver is asking for a strong vibrato that decays to nothing as the note settles. Until this was
+    // implemented the depth simply held, so the whole note was more modulated than it should be.
+    // Without this check the opcode could be "handled" by ignoring it and nothing would notice.
+    {
+      Sequence faded = sustainedSequence(0xB4);
+      {
+        Event f;
+        f.offset = 0x22;  // a distinct offset, for the reason the depth event's own comment records
+        f.opcode = 0xDD;
+        f.operandBytes = 2;
+        f.category = Category::Control;
+        f.mnemonic = "VibratoDepthFade";
+        f.tick = 96;
+        f.raw[0] = 96;  // length, in ticks
+        f.raw[1] = 0;   // target depth: none
+        faded.tracks[0].events.push_back(f);
+      }
+      std::vector<std::int16_t> held(total * 2, 0);
+      std::vector<std::int16_t> ramped(total * 2, 0);
+      {
+        akseq::play::Player player(sustainedSequence(0xB4), options);
+        player.render(held.data(), total);
+      }
+      {
+        akseq::play::Player player(faded, options);
+        player.render(ramped.data(), total);
+      }
+      std::size_t fadeDiffers = 0;
+      std::size_t firstFadeDiff = 0;
+      for (std::size_t i = 0; i < held.size(); ++i) {
+        if (held[i] != ramped[i]) {
+          if (fadeDiffers == 0) firstFadeDiff = i / 2;
+          ++fadeDiffers;
+        }
+      }
+      std::printf("      %zu of %zu samples changed by the 0xDD depth fade, first at frame %zu\n",
+                  fadeDiffers, held.size(), firstFadeDiff);
+      check(fadeDiffers > 0, "a 0xDD VibratoDepthFade changes the rendered samples");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.

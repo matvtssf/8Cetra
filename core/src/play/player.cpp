@@ -401,6 +401,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> volumeOfTrack(trackCount, 127);
   std::vector<int> expressionOfTrack(trackCount, 127);
   std::vector<int> panStateOfTrack(trackCount, 64);
+  // The vibrato and tremolo DEPTHS, tracked per track for the same reason: 0xDD/0xDE are fades that
+  // slide the depth to a target, and a slide needs to know where it starts. Every fade in the
+  // collection is preceded by a 0xB5/0xB9 that sets the depth explicitly, so the initial value here is
+  // never actually used - it is 0 rather than 127 because "no vibrato depth has been set" is the
+  // honest starting state, not "maximum depth".
+  std::vector<int> vibratoDepthOfTrack(trackCount, 0);
+  std::vector<int> tremoloDepthOfTrack(trackCount, 0);
 
   for (std::size_t t = 0; t < trackCount; ++t) {
     for (const Event& e : sequence.tracks[t].events) {
@@ -512,6 +519,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
                               e.raw[1], e.raw[2]});
           break;
         case 0xB5:  // Vibrato depth, on its own
+          vibratoDepthOfTrack[t] = e.raw[0];
           cues_.push_back(Cue{frameOf(e.tick), CueKind::VibratoDepth, track, e.raw[0], 0});
           break;
         case 0xB6:  // Vibrato off
@@ -524,11 +532,41 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
                               e.raw[1], e.raw[2]});
           break;
         case 0xB9:  // Tremolo depth, on its own
+          tremoloDepthOfTrack[t] = e.raw[0];
           cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloDepth, track, e.raw[0], 0});
           break;
         case 0xBA:  // Tremolo off
           cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloOff, track, 0, 0});
           break;
+        // 0xDD/0xDE: a DEPTH FADE - slide the vibrato or tremolo depth to a target over `length`
+        // ticks, with a raw length of 0 meaning 256, exactly like the 0xA9/0xAB fades above.
+        //
+        // The operands were recorded in docs/08 8 as (36, 0) in all 14 events and are really
+        // `length 36, target 0`: every occurrence is preceded by a depth of maximum, so the driver is
+        // asking for a strong vibrato that decays to nothing as the note settles. Emitted the same way
+        // as the other fades - a run of instant values rather than a new ramp in the audio path.
+        case 0xDD:  // Vibrato depth fade
+        case 0xDE:  // Tremolo depth fade
+        {
+          const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+          const int target = static_cast<int>(e.raw[1] & 0x7F);
+          const bool isTremolo = e.opcode == 0xDE;
+          const int start = isTremolo ? tremoloDepthOfTrack[t] : vibratoDepthOfTrack[t];
+          const int steps = std::clamp(length, 1, 64);
+          for (int s = 1; s <= steps; ++s) {
+            const int value = start + (target - start) * s / steps;
+            const std::int32_t tick = e.tick + (length * s) / steps;
+            cues_.push_back(Cue{frameOf(tick),
+                                isTremolo ? CueKind::TremoloDepth : CueKind::VibratoDepth, track, value,
+                                0});
+          }
+          if (isTremolo) {
+            tremoloDepthOfTrack[t] = target;
+          } else {
+            vibratoDepthOfTrack[t] = target;
+          }
+          break;
+        }
         // The SPU reverb. `a` is 1 for on and 0 for off, and 2 for "leave that alone" so a depth
         // change does not also switch the effect on. `b` is the depth, or -1 to leave it.
         case 0xC2:  // ReverbOn

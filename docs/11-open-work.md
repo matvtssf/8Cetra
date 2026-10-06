@@ -1033,3 +1033,50 @@ operands are a from → to range rather than a duration. **Resolved** — see §
 of the three items under it cost nothing at all. A census took one command and would have said so many
 rounds ago. **Impact is a measurement, and it belongs next to a limitation before that limitation is
 scheduled as work.**
+
+## 11.15 The depth fades are implemented, and the count that nearly sent me the wrong way
+
+**`0xDD`/`0xDE` now apply.** The decoder had always named and emitted them; the **Player** ignored them,
+so a vibrato asked to decay held at full depth for the whole note. Every occurrence in the collection is
+`length 36, target 0` and is preceded by a maximum depth:
+
+```
++0xCCF   op B5  VibratoDepth        tick 3120  value 127
++0xCD1   op DD  VibratoDepthFade    tick 3120  length 36  target 0
++0xCD8   op B9  TremoloDepth        tick 3120  value 120
++0xCDA   op DE  TremoloDepthFade    tick 3120  length 36  target 0
+```
+
+A strong vibrato that settles as the note is held. **The operands are `length` and `target`** — a raw
+length of 0 meaning 256, exactly like the `0xA9`/`0xAB` fades that were already handled — and the
+implementation is a mirror of that case, emitting a run of instant depth values rather than adding a
+ramp to the audio path.
+
+**All 14 events are in ONE song, `408 Hurry, Faster!`**, not spread over four as §11.14 implied; the
+earlier per-song counts were counting hex digits in addresses.
+
+### 11.15.1 The count that nearly sent me the wrong way
+
+Before writing any of this I measured, and the census printed:
+
+```
+  0xA9      7603
+  0xA9      7603  Unknown
+```
+
+I read that as **`ExpressionFade` — 7603 events — unimplemented**, and began writing it up as the
+biggest fidelity gap found in many rounds. It was wrong on both halves:
+
+1. **`0xA9` is implemented**, in the `0xA9`/`0xAB` fade case, and always has been.
+2. The second row is a **different opcode** the histogram could not name, printed without a name.
+
+**And the "0 of 90 songs" that went with it was a misuse of the tool**: `--histogram` takes a
+**directory**, and I passed it a **file**, so it reported nothing for every song in the loop and I read
+the empty result as "absent". A command that answers a question it was not asked, in the shape of an
+answer, is the same failure as the five fake results in §11.11.1 — and it was caught only by opening the
+code to see how the fade was handled before claiming it was not.
+
+**The check that settled the real work** is in `tests/playback_window.cpp`, and it was falsified:
+disabling the new case gives **0 of 264600 samples changed** and a failure. With it, 54662 samples
+change, the first at frame 49382 — **1.12 s**, against a fade placed at tick 96, which is 2 beats, which
+at 120 BPM is **1.0 s**. The measurement lands where the arithmetic says it should.
