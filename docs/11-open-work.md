@@ -2316,3 +2316,53 @@ coverage.
 
 **Next: cue dispatch or voice allocation across repeated passes.** The timeline is right; the note-ons
 are not all arriving.
+
+## 11.38 The `count 5` anomaly was my own broken experiment, and the expansion was right all along
+
+§11.37 recorded `LoopStart..LoopUntil(5)` triggering 3 notes and listed three refuted hypotheses. The
+third — "the render buffer is too short" — was **refuted by a test that never ran.**
+
+```cpp
+std::vector<std::int16_t> pcm(total * 4, 0);   // the buffer was widened
+player.render(pcm.data(), total);              // the RENDER CALL was not
+```
+
+A string replacement changed one line and silently failed on the other, and I read the unchanged result
+as evidence that the render was not the limit. It was. **A falsification that silently does not run is
+worse than no falsification: it converts a true hypothesis into a refuted one, and it does it with the
+authority of a measurement.**
+
+Correcting it also exposed a second error of my own: `pcm` holds **int16 samples**, two per frame, so
+`render(total * 4)` needs `total * 8` elements. My first correction crashed the test outright — a heap
+overrun, silent because the binary produced no output at all.
+
+With both fixed:
+
+| count | notes | totalSeconds |
+|---|---|---|
+| 1 | 1 | 0.979 |
+| 2 | 2 | 1.979 |
+| 3 | 3 | 2.979 |
+| **5** | **5** | 4.979 |
+
+**All four cases pass, and the expansion has been correct for every count throughout.** The test now
+asserts 1, 2, 3 **and 5** as equality checks, and `playback_window` is 82 checks.
+
+### 11.38.1 What is actually left
+
+The song-length fix of §11.37 stands: `maxTick` now comes from the expanded timeline, so a song whose
+loops fill it no longer stops at its original end.
+
+**What is not explained is the impact figure.** The expansion changes **35 of 90** songs, and 62 carry a
+loop opcode. `112 Flowers Blooming in the Church` is a clean example: `LoopStart tick 0` .. `LoopUntil
+tick 288 count 2`, so the body repeats from tick 288 — about 3 s in, well inside the 8-second window the
+sweep renders — and its audio does not change.
+
+So either those songs' loops are on tracks that are inaudible in the first eight seconds, or the
+expanded events are reaching the cue build and not the chip for some of them. **The synthetic test says
+the mechanism is right; the collection says it is not being reached everywhere.** That difference is the
+whole remaining question, and it is the same shape as the `0xA4` and `0xDD` rounds: a mechanism proven
+in isolation, and a measurement on real data that does not confirm it.
+
+**Next: compare the cue count `psfinfo --render` reports for a song with loops before and after the
+expansion, and for `112` specifically.** That is the measurement that was skipped here.

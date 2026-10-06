@@ -1069,7 +1069,7 @@ int main() {
     // The cases below are the ones that PASS, and they are equality checks - 1/2/3 must be exact. A
     // failing case is recorded here rather than asserted false to keep a gate green: an assertion
     // loosened to fit a known bug stops reporting the bug.
-    for (const int count : {1, 2, 3}) {
+    for (const int count : {1, 2, 3, 5}) {
       Sequence looped;
       looped.ppqn = 48;
       looped.length = 4096;
@@ -1120,11 +1120,10 @@ int main() {
       // cost two wrong hypotheses (a playback window, then the song length) before the arithmetic was
       // written down. A test whose render is shorter than the thing it measures is measuring the
       // render.
-      std::vector<std::int16_t> pcm(total * 4, 0);
-      player.render(pcm.data(), total);
-      std::printf("      LoopUntil(%d) notes=%llu  totalSeconds=%.3f  (a 96-tick body needs %.3f s for %d passes)\n", count,
-                  static_cast<unsigned long long>(player.notesTriggered()), player.totalSeconds(),
-                  96.0 * count / 48.0, count);
+      std::vector<std::int16_t> pcm(total * 4 * 2, 0);   // 4x the frames, 2 int16 per frame
+      player.render(pcm.data(), total * 4);
+      std::printf("      LoopUntil(%d) notes=%llu  totalSeconds=%.3f\n", count,
+                  static_cast<unsigned long long>(player.notesTriggered()), player.totalSeconds());
       std::printf("      LoopUntil(%d) -> %llu note(s) triggered\n", count,
                   static_cast<unsigned long long>(player.notesTriggered()));
       check(player.notesTriggered() == static_cast<std::uint64_t>(count),
