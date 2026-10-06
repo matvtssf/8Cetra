@@ -4954,3 +4954,54 @@ the instrument-address mechanism, and - via a shallow clone when a fetch truncat
 **AND WHEN A FETCH TRUNCATES, CLONE.** `--depth 1 --filter=blob:none --sparse` into `scratch/` took seconds
 and made the whole reference greppable. Two rounds of "the answer is past what I can retrieve" would have
 been one command.
+
+### 16.8 THE MECHANISM IN FULL - and the fix is simpler than 16.4 thought
+
+`AkaoInstrSet::useColl`, read from the local clone:
+
+```cpp
+void AkaoInstrSet::useColl(const VGMColl* coll) {
+  if (seq == nullptr || !seq->usesIndividualArts()) return;      // THE FLAG GATES EVERYTHING
+
+  auto mappings = akaoColl->mapSampleCollections();
+  auto& artIdToSampleNumMap = std::get<1>(mappings);
+
+  for (auto* vgmsampcoll : coll->sampColls()) {                  // ALL COLLECTIONS
+    for (size_t i = 0; i < sampcoll->akArts.size(); i++) {
+      auto newInstr = std::make_unique<AkaoInstr>(this, 0, 0, 0,
+                        sampcoll->starting_art_id + static_cast<u32>(i));   // PROGRAM = ART ID
+      auto* rgn = rawInstr->addRgn<AkaoRgn>(rawInstr, 0, 0);
+      ...
+```
+
+**WHEN `bUsesIndividualArts` IS SET, EVERY ARTICULATION IN EVERY SAMPLE COLLECTION BECOMES ITS OWN
+INSTRUMENT, NUMBERED `starting_art_id + i`.** So a "program number" IS an articulation ID - which means
+**`program % articulationCount()` IS THE RIGHT SHAPE.** That was never the bug.
+
+`bUsesIndividualArts` is set at three sites (`AkaoSeq.cpp:660`, `:1354`, `:1374`), one of which is the
+`0xF4` handler whose two operands are program numbers.
+
+**THE MISSING PIECE IS THE SECOND COLLECTION.** The loop iterates **all** sample collections, so:
+
+| collection | art ids | creates instruments |
+|---|---|---|
+| first (`0xE0000`/`0x156000`) | 0..127 | 0..127 |
+| **the choir (`0x158000`/`0x196000`)** | **53..127** | **53..127 - OVERLAPPING the first for 53..92** |
+
+**Programs in that range should resolve into the choir.** Ours resolve into the first collection for
+53..92 and **do not exist at all for 93..127** - because our loader reads ONE collection and finds 93 of
+the 128 articulations. **That is the choir, and it is the same gap as the wrong samples.**
+
+### 16.9 THE FIX, FINALLY, AND IT IS SMALL
+
+1. **Read the SECOND sample collection** at image 0x158000 (articulations at 0x196000), art ids 53..127.
+   `psfinfo --bank` already has the locating logic; it needs to accept a second location.
+2. **Index articulations by ABSOLUTE id across both collections**, second taking precedence in the
+   overlap - which is exactly `starting_art_id + i`.
+3. **`bUsesIndividualArts` from `0xF4`** - its operands are program numbers and it gates the whole
+   individual-arts mapping. Implement it as the flag it is.
+4. **The instrument/region path** for songs that do NOT set the flag - the key-range test from 15.8.
+5. **`0xF8` is a release rate** (16.6) - completeness, not a cause.
+
+**STEPS 1 AND 2 ARE THE CHOIR FIX AND ARE SELF-CONTAINED.** They need no new understanding, only a second
+`AkaoInstrDatLocation` - and the values are in the reference: `(0x158000, 0x196000, 53, 75)`.
