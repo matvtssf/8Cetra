@@ -784,3 +784,44 @@ This round produced five measurements that looked like answers and were not, and
 that a deliberately broken input changes it. A comparison against an empty or array value is not a
 comparison. `Write-Host` for messages, one value on the pipeline, and a printed hash on both sides
 would have caught four of these five immediately.
+
+### 11.11.2 Two bugs, and why the button both looked dead and worked
+
+**The first observation was a different bug from the second, and they cancelled out.**
+
+**Bug one: `applyModelChange` never set `dirty`.** That function is the path every
+**non-length-changing** edit takes — a pitch drag, a volume change, a modulation setting. It rebuilds
+and commits the undo entry, and stopped there. The **only** assignment to `dirty = true` was the last
+line of the length-changing path, which inserts and deletes use. So dragging a note's pitch gave
+`history 1 back / 0 fwd` and a bright Undo, while `dirty` stayed false — which is why **Export PSF was
+drawn grey with an edit pending**.
+
+**Bug two: the click handler never checked `dirty`.** `hit(exportRect)` called `exportEdited()`
+unconditionally, so the greyed button **wrote a file anyway**. That is why an export appeared to work
+after an edit: it was working all along, and the grey was a lie.
+
+**Together they read as "the button looks disabled and does nothing, then works later".** Each was a
+one-line defect and neither would have been found from the other.
+
+**Fixed:**
+
+```cpp
+void applyModelChange(const char* label) {
+  rebuildFromModel();
+  g_app.undo.commit(g_app.seq, label);
+  g_app.dirty = true;          // was missing: non-length-changing edits were never marked
+}
+
+if (hit(g_app.exportRect)) {
+  if (!g_app.dirty) showStatus(tr("status.export.clean"));   // a greyed button must not act
+  else exportEdited();
+}
+```
+
+**Verified both ways**: with the song unedited, clicking Export PSF writes **nothing**; after dragging
+a note it writes `101 The Prelude_edited.minipsf` (1425 bytes). And the button itself goes from grey to
+**green**, so appearance and behaviour now share one condition.
+
+**The lesson is the one the zoom buttons taught**: a control's appearance and its behaviour must come
+from the same condition, and neither may be inferred from the other. Here one was drawn from `dirty` and
+the other ignored it, and the two errors hid each other.

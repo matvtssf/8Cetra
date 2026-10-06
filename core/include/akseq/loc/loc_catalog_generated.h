@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 105> kCatalog = {{
+inline constexpr std::array<Entry, 106> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -44,6 +44,7 @@ inline constexpr std::array<Entry, 105> kCatalog = {{
     {"status.delete.refused", "cannot delete: {detail}", "削除できません: {detail}"},
     {"status.edited", "*edited", "*編集中"},
     {"status.empty", "{count} song(s) in {folder} - open one from the list", "{folder} に {count} 曲 - 一覧から選んでください"},
+    {"status.export.clean", "nothing to export: the song has not been edited", "書き出すものがありません: 曲は編集されていません"},
     {"status.export.failed", "export failed: {detail}", "書き出しに失敗しました: {detail}"},
     {"status.export.nothing", "nothing to export: no edits yet", "書き出す編集がありません"},
     {"status.export.wrote", "wrote {file} ({bytes} bytes)", "{file} を書き出しました（{bytes} バイト）"},

@@ -1036,6 +1036,12 @@ void rebuildFromModel() {
 void applyModelChange(const char* label) {
   rebuildFromModel();
   g_app.undo.commit(g_app.seq, label);
+  // MARK THE SONG DIRTY. This is the path every NON-length-changing edit takes - a pitch drag, a
+  // volume change, a modulation setting - and it set the undo history without setting this flag. The
+  // result was visible: after dragging a note's pitch the status bar said "history 1 back" and Undo
+  // lit up, while Export PSF stayed grey because `dirty` was still false. The only assignment to
+  // `dirty = true` was on the length-changing path below, which inserts and deletes take.
+  g_app.dirty = true;
 }
 
 // A length-changing edit: a note inserted or removed moves every byte after it, so the shifts that
@@ -2782,7 +2788,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
       }
       if (hit(g_app.exportRect)) {
-        exportEdited();
+        // The button is DRAWN disabled when the song is unedited, so it must BEHAVE disabled too.
+        // It did not: the handler called exportEdited() unconditionally, so a greyed Export PSF still
+        // wrote a file. Appearance and behaviour now share one condition.
+        if (!g_app.dirty) {
+          showStatus(akseq::loc::tr("status.export.clean"));
+        } else {
+          exportEdited();
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }

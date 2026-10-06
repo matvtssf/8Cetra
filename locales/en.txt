@@ -164,3 +164,4 @@ help.keys.3 = F2 language    F3 tag code page    Ctrl +/- zoom    Ctrl+0 fit
 help.keys.4 = M mute track    S solo track    F1 this help
 help.keys.5 = F4 vibrato/tremolo depth: 100% -> 50% -> 200% -> off
 status.settings.repaired = settings: {count} line(s) could not be read and used defaults; first: {first}
+status.export.clean = nothing to export: the song has not been edited
