@@ -81,7 +81,18 @@ struct AkaoBank {
   void upload(chip::spu::Ram& ram) const noexcept;
 
   // The SPU pitch register for `key` on an articulation, relative to its own natural rate.
-  [[nodiscard]] std::uint16_t pitchFor(int key, std::size_t articulation) const noexcept;
+  //
+  // `outputRate` IS NOT DECORATION. VxPitch is a step in SOURCE SAMPLES PER OUTPUT SAMPLE
+  // (spu_rate.h), and the bank's samples are 44100 Hz ADPCM, so 0x1000 means "the sample plays at its
+  // recorded rate" only when the output rate IS the chip's 44100. At 48000 a register of 0x1000 makes
+  // the voice consume 48000 source samples a second instead of 44100, which plays the music
+  // 48000/44100 = 1.0884x fast - +147 cents, nearly a semitone and a half sharp. So the register is
+  // scaled by kSpuNativeRate/outputRate and 0x1000 means 44100 Hz at any output rate.
+  //
+  // The default is the native rate, so a 44100 caller is unaffected and a caller that forgets cannot
+  // silently detune: it gets the hardware's own answer rather than 48000/44100 of a semitone.
+  [[nodiscard]] std::uint16_t pitchFor(int key, std::size_t articulation,
+                                       unsigned outputRate = chip::spu::kSpuNativeRate) const noexcept;
 };
 
 }  // namespace akseq::play

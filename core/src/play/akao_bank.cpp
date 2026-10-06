@@ -153,12 +153,29 @@ void AkaoBank::upload(chip::spu::Ram& ram) const noexcept {
   }
 }
 
-std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation) const noexcept {
+std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate) const noexcept {
   if (articulations.empty()) return chip::spu::kPitchUnity;
   const AkaoArticulation& art = articulations[std::min(articulation, articulations.size() - 1)];
   const double semitones = static_cast<double>(key - art.unityKey) + art.fineTuneCents / 100.0;
   const double ratio = std::pow(2.0, semitones / 12.0);
-  long value = std::lround(static_cast<double>(chip::spu::kPitchUnity) * ratio);
+  // THE STEP IS IN SOURCE SAMPLES PER OUTPUT SAMPLE, SO UNITY IS ONLY 0x1000 AT 44100 Hz.
+  //
+  // This used to be `kPitchUnity * ratio` and nothing else, which is the hardware's answer only when
+  // the output rate is the chip's own. The preview path (player.cpp's pitchFor) divides by
+  // `sampleRate`; this one did not, because it did not know the rate at all. The consequence, measured
+  // through the real Player: every song using the real bank played 48000/44100 = 1.08844x fast at
+  // 48000 Hz - +147.0 cents, which is what "a bit sharp" was. At 44100 the factor is exactly 1, which
+  // is why psfinfo, every test and every 44100 render were all correct and the fault only appeared
+  // once this app moved to 48000.
+  //
+  // A voice at register p consumes (p / 0x1000) * outputRate source samples a second, so scaling the
+  // register by kSpuNativeRate/outputRate makes that (p/0x1000) * 44100 - the sample's own rate,
+  // independent of the host's - and 0x1000 means 44100 Hz again, as spu_pitch.h defines it.
+  const double rateScale = outputRate > 0
+                               ? static_cast<double>(chip::spu::kSpuNativeRate) /
+                                     static_cast<double>(outputRate)
+                               : 1.0;
+  long value = std::lround(static_cast<double>(chip::spu::kPitchUnity) * ratio * rateScale);
   if (value < 1) value = 1;
   if (value >= chip::spu::kPitchMax) value = chip::spu::kPitchMax - 1;
   return static_cast<std::uint16_t>(value);

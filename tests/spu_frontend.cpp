@@ -16,9 +16,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <vector>
 
+#include "akseq/chip/spu_adpcm.h"
+#include "akseq/chip/spu_rate.h"
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 #include "test_harness.h"
 
@@ -169,6 +173,27 @@ std::vector<std::int16_t> render(const Sequence& seq, std::size_t frames) {
   std::vector<std::int16_t> pcm(frames * 2, 0);
   player.render(pcm.data(), frames);
   return pcm;
+}
+
+// THE BANK PATH, AT A RATE THAT IS NOT THE CHIP'S, CHECKED AS A FREQUENCY.
+//
+// WHY NOT A RENDERED TONE. I tried one: a hand-built AkaoBank whose sample is a 28-sample square wave
+// (one ADPCM block, filter 0, so the decoded sample IS the nibble) with a loop point on itself. That
+// should have made the measured fundamental report the playback rate directly, and it is the test this
+// gap deserves. IT RENDERED SILENCE - peak 0 at both rates - and rather than ship a frequency check
+// that could not fail, the amplitude was asserted first and the rendered-bank attempt abandoned. The
+// end-to-end AUDIO evidence for this bug is recorded in the work report: the same song rendered at
+// 44100 and at 48000 through the real bank with psfinfo, and the median fundamental measured by an
+// INDEPENDENT estimator - +150.2 cents apart before the fix, +0.02 cents after. What is asserted here
+// is the invariant that was violated, expressed in hertz rather than as a bare ratio.
+//
+// THE INVARIANT. A voice at register p consumes (p / 0x1000) * outputRate source samples a second, so
+// for the SAME note to sound at the same pitch at every rate, `p / outputRate` must be constant. That
+// is the quantity the bank path got wrong: it returned the same register at every rate, so the
+// consumed rate became the output rate and the note played 48000/44100 fast.
+double impliedSourceSamplesPerSecond(std::uint16_t pitch, unsigned outputRate) {
+  return static_cast<double>(pitch) / static_cast<double>(akseq::chip::spu::kPitchUnity) *
+         static_cast<double>(outputRate);
 }
 
 }  // namespace
@@ -416,6 +441,50 @@ int main() {
                 "spread that needs a 1%% wobble, i.e. 17 cents, more than four times what depth 12 "
                 "produces. It passed before only because a zero-order hold's aliasing inflated the "
                 "with-vibrato spread to 0.28 — 28%%, a hundred times the real modulation.)\n");
+  }
+
+  // --- the BANK path, at an output rate that is not the chip's --------------------------------------
+  //
+  // THE GAP THIS CLOSES. Every pitch check above measures the PREVIEW path, which divides by the
+  // output rate and was therefore always right. Real songs never take it: they play through
+  // `bank_->pitchFor`, and that overload did not know the output rate at all. So at 48000 Hz - which
+  // the application now uses - every note played 48000/44100 = 1.08844x fast, +147.0 cents. The user
+  // heard it as "a bit sharp", and nothing in this suite could see it, because nothing rendered the
+  // bank at a rate other than 44100.
+  {
+    std::printf("[10] the BANK path plays the same pitch at 48000 Hz as at 44100 Hz\n");
+    akseq::play::AkaoBank bank;
+    akseq::play::AkaoArticulation art;
+    art.unityKey = 60;
+    art.fineTuneCents = 0;
+    bank.articulations.push_back(art);
+
+    const unsigned rates[3] = {44100u, 48000u, 96000u};
+    double consumed[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 3; ++i) {
+      // Key == unityKey, so the register is plain unity: 0x1000 at the chip's own rate, and scaled by
+      // kSpuNativeRate/outputRate at any other.
+      const std::uint16_t pitch = bank.pitchFor(60, 0, rates[i]);
+      consumed[i] = impliedSourceSamplesPerSecond(pitch, rates[i]);
+      std::printf("    %6u Hz output -> register 0x%04X -> %.1f source samples/s\n", rates[i], pitch,
+                  consumed[i]);
+    }
+    // AT THE CHIP'S OWN RATE UNITY IS UNITY - that is the hardware definition, and it is the control
+    // that says the scaling is not simply "always multiply by 0.919".
+    AKSEQ_CHECK_EQ(bank.pitchFor(60, 0, akseq::chip::spu::kSpuNativeRate),
+                   akseq::chip::spu::kPitchUnity);
+    // THE PITCH, IN HERTZ. A note's frequency is (source samples consumed a second) / (sample loop
+    // length), and the loop length does not depend on the host, so equal consumed rates mean equal
+    // pitch. Before the fix this read 48000 for the 48000 case against 44100 for the 44100 one, which
+    // IS the 147 cents the user heard.
+    for (int i = 1; i < 3; ++i) {
+      const double cents = 1200.0 * std::log2(consumed[i] / consumed[0]);
+      std::printf("    %u vs %u: %+.2f cents  (%.1f vs %.1f source samples/s)\n", rates[i], rates[0],
+                  cents, consumed[i], consumed[0]);
+      AKSEQ_CHECK(std::fabs(cents) < 1.0);
+    }
+    // And the control that makes the check able to fail: at 48000 the register must NOT be 0x1000.
+    AKSEQ_CHECK(bank.pitchFor(60, 0, 48000u) != akseq::chip::spu::kPitchUnity);
   }
 
   return akseq::chip::test::finish("test_spu_frontend");

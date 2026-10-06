@@ -1435,7 +1435,9 @@ void Player::apply(const Cue& cue) noexcept {
         // retrigger is not a slur, it is a tied note.
         const std::size_t artIndex = programOfTrack_[cue.track];
         if (bank_ && !bank_->empty()) {
-          voice.pitch = bank_->pitchFor(cue.a, artIndex);
+          // The rate is passed because the register is a step per OUTPUT sample - see the note on
+          // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
+          voice.pitch = bank_->pitchFor(cue.a, artIndex, sampleRate_);
         } else {
           voice.pitch = pitchFor(cue.a, instruments[artIndex], sampleRate_);
         }
@@ -1467,7 +1469,8 @@ void Player::apply(const Cue& cue) noexcept {
           voice.configure(art.adsr);
           // The drum's pitch comes from the record's own relative unity key, not from the key
           // played: a kick is a kick whatever note triggered it.
-          voice.pitch = bank_->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60, rec.articulation);
+          voice.pitch = bank_->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60, rec.articulation,
+                                        sampleRate_);
           voice.loop.repeatAddress = art.spuLoop / 16u;
           // Attenuation is 0..127*128 in the record; 0 means no attenuation rather than silence.
           const double attenuation =
@@ -1493,7 +1496,9 @@ void Player::apply(const Cue& cue) noexcept {
           // Compose from the TRACK's fields, which a sequence ADSR event may have changed since the
           // program change - not from the articulation's stored register.
           voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
-          voice.pitch = bank_->pitchFor(cue.a, artIndex);
+          // The rate is passed because the register is a step per OUTPUT sample - see the note on
+          // AkaoBank::pitchFor. Without it the bank path is 147 cents sharp at 48000 Hz.
+          voice.pitch = bank_->pitchFor(cue.a, artIndex, sampleRate_);
           // The loop address lives in the ARTICULATION RECORD, not in the sample data: the driver
           // latches it into the voice's repeat-address register and the blocks only carry the
           // loop-end/repeat flags. Measured on the real bank, the block at the articulation's loop

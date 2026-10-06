@@ -1236,7 +1236,7 @@ void usage() {
       "  psfinfo --coverage-gate <dir>    decode coverage against the floor\n"
       "\n"
       "AUDIO\n"
-      "  psfinfo --render <file> [out.wav] [maxSeconds]\n"
+      "  psfinfo --render <file> [out.wav] [maxSeconds] [noloop] [rateHz]\n"
 "  psfinfo --audition <file> <outdir> [secondsPerNote]\n"
 "                                   render every bank articulation to its own WAV + manifest.tsv\n"
       "                                   render to WAV, honouring the file's length and fade\n"
@@ -1312,7 +1312,12 @@ int pianoRoll(const fs::path& path, const fs::path& outPath) {
 // audio. Written for verification: "it produced a file" is not evidence, so this measures peak and
 // RMS and fails if the result is silent.
 #ifndef AKSEQ_NO_CHIP
-int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds, bool loop = true) {
+// `rate` exists because the app plays at 48000 and this tool rendered at 44100, so the two were never
+// compared on the thing the user hears: PITCH. A bank path that ignored the output rate was therefore
+// correct here and 147 cents sharp in the application, and no test or tool could see it. Rendering the
+// same song at both rates and measuring the fundamental of the same passage is the check.
+int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds, bool loop = true,
+               unsigned rate = 44100) {
   auto chain = loadChain(path);
   if (!chain.ok()) {
     std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
@@ -1348,6 +1353,9 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     std::printf("bank        : preview (no AKAO sample bank located)\n");
   }
   options.loop = loop;
+  // THE RATE THE PLAYER RENDERS AT, and therefore the rate the pitch register is normalised against.
+  // Left at the PlayerOptions default (44100) this tool cannot reproduce a 48000-only fault.
+  options.sampleRate = rate;
   // The file's own playback window, so the tool renders what the app actually plays rather than a
   // different, longer song. All 90 FF7 songs declare a `length` and 80 declare a `fade`.
   if (auto tag = chain.value.back().tags.find("length"); tag) {
@@ -1371,12 +1379,12 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
   const double ticksPerSecond = player.effectiveBpm() * ppqn / 60.0;
 
   const double seconds = std::max(0.0, std::min(player.totalSeconds(), maxSeconds));
-  const std::size_t total = static_cast<std::size_t>(seconds * 44100.0);
+  const std::size_t total = static_cast<std::size_t>(seconds * static_cast<double>(rate));
   std::vector<std::int16_t> pcm(total * 2, 0);
 
   // Render a second at a time and print the cursor, so the timing is checkable rather than
   // asserted: after N seconds of audio the position must be N seconds and N * ticksPerSecond ticks.
-  const std::size_t chunk = 44100;
+  const std::size_t chunk = rate;
   std::size_t done = 0;
   std::printf("timing      : %.3f ticks/s  (%.1f bpm, ppqn %.0f, %.1f s total)\n", ticksPerSecond,
               player.effectiveBpm(), ppqn, player.totalSeconds());
@@ -1386,11 +1394,11 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     player.render(pcm.data() + done * 2, chunk);
     const auto sliceEnd = std::chrono::steady_clock::now();
     done += chunk;
-    const double ticks = player.positionSeconds(44100) * ticksPerSecond;
+    const double ticks = player.positionSeconds(rate) * ticksPerSecond;
     // The wall time for this one second of audio. A column that is flat and then spikes names the
     // moment an expensive operation happens, which reading the code did not.
     const double ms = std::chrono::duration<double, std::milli>(sliceEnd - sliceStart).count();
-    std::printf("  %7.3fs  %8.1f  %6llu  %5llu  %7.1f\n", player.positionSeconds(44100), ticks,
+    std::printf("  %7.3fs  %8.1f  %6llu  %5llu  %7.1f\n", player.positionSeconds(rate), ticks,
                 static_cast<unsigned long long>(player.cuesApplied()),
                 static_cast<unsigned long long>(player.notesTriggered()), ms);
   }
@@ -1414,17 +1422,17 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     sumSquares += static_cast<double>(sample) * static_cast<double>(sample);
   }
   const double rms = pcm.empty() ? 0.0 : std::sqrt(sumSquares / static_cast<double>(pcm.size()));
-  const double rendered = static_cast<double>(pcm.size() / 2) / 44100.0;
+  const double rendered = static_cast<double>(pcm.size() / 2) / static_cast<double>(rate);
 
   std::printf("rendered    : %s\n", path.filename().string().c_str());
-  std::printf("frames      : %zu stereo (%.2f s at 44100 Hz)\n", pcm.size() / 2, rendered);
+  std::printf("frames      : %zu stereo (%.2f s at %u Hz)\n", pcm.size() / 2, rendered, rate);
   std::printf("peak        : %lld / 32767\n", peak);
   std::printf("rms         : %.1f\n", rms);
   std::printf("non-zero    : %lld sample(s) (%.1f%%)\n", nonzero,
               pcm.empty() ? 0.0 : 100.0 * static_cast<double>(nonzero) / static_cast<double>(pcm.size()));
 
   if (!outPath.empty()) {
-    if (!akseq::play::writeWav(outPath.string(), pcm, 44100)) {
+    if (!akseq::play::writeWav(outPath.string(), pcm, rate)) {
       std::printf("error: cannot write %s\n", outPath.string().c_str());
       return 1;
     }
@@ -3296,6 +3304,18 @@ int main(int argc, char** argv) {
     const fs::path out = argc > 3 ? fs::path(argv[3]) : fs::path();
     const double seconds = argc > 4 ? std::strtod(argv[4], nullptr) : 1.0e9;
     const bool loop = !(argc > 5 && std::string(argv[5]) == "noloop");
+    // The 6th argument is the OUTPUT RATE. 44100 is the chip's own clock and was this tool's only mode;
+    // the application renders at 48000, and a rate-dependent pitch bug lives in exactly that gap.
+    unsigned rate = 44100;
+    if (argc > 6) {
+      const long parsed = std::strtol(argv[6], nullptr, 10);
+      if (parsed >= 8000 && parsed <= 192000) {
+        rate = static_cast<unsigned>(parsed);
+      } else {
+        std::printf("error: rate %s is out of range (8000..192000)\n", argv[6]);
+        return 2;
+      }
+    }
 #ifdef AKSEQ_NO_CHIP
     (void)out;
     (void)seconds;
@@ -3304,7 +3324,7 @@ int main(int argc, char** argv) {
                 "compiled in and there is nothing to render with\n");
     return 2;
 #else
-    return renderSong(fs::path(argv[2]), out, seconds, loop);
+    return renderSong(fs::path(argv[2]), out, seconds, loop, rate);
 #endif
   }
   if (arg1 == "--audition") {
