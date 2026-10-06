@@ -161,9 +161,10 @@ audio, and the per-second column is flat:
 ```
 
 **IT WAS NOT ONLY A SPEED BUG.** At the wrap the voice's sample position jumped wildly, which is
-audible: a loud glitch or a note cutting off. **Any song longer than about 24 seconds was exposed**,
-because at unity pitch that is how long the counter takes to wrap — and above unity pitch, sooner, which
-is why 102a hit it at 15 seconds. Almost every song in the set is longer than 24 seconds, so this is a
+audible: a loud glitch or a note cutting off. **A note only wraps the counter if it is HELD long
+enough**, and that length falls with pitch: 102a hit it at 15 seconds on a note at `key 87`, roughly
+19 semitones above its unity key, which wraps in about **8 seconds** rather than 24. So the exposure is
+sustained notes and long ties rather than whole songs — see 11.3.2 for the arithmetic. It remains a
 strong candidate for the reported *"notes stopping / cutting off during playback"*.
 
 The golden-digest gates did **not** catch it because the reference renders are shorter than the wrap
@@ -191,6 +192,35 @@ that could wrap.
 
 **The timing column stays.** It costs one `std::chrono` call per second of audio.
 
+### 11.3.2 The audit: it was the only one, and how far it reached
+
+**Every other accumulator in the chip was checked.** The only one that grows without bound was the pitch
+counter. `Ramp` in `spu_adsr.h` also holds a `std::uint32_t counter`, and it is **correct**: `tick`
+early-returns when `cycles == 0`, so the counter is never even incremented on a frozen segment, and it
+resets `counter = 0` as soon as the interval elapses. That is the pattern done right, and the pitch
+counter lacked both halves of it.
+
+**How far the bug reached.** `pitchCounter.reset()` *is* called on every key-on, so the counter restarts
+per note — a note only wraps it if it is held long enough, and that length depends on pitch:
+
+| | step | samples to wrap | held for |
+|---|---|---|---|
+| at unity pitch | 0x1000 | 2^20 | **23.8 s** |
+| `key 87` in 102a, ~19 semitones above a unity key of 68 | ~0x3000 | ~2^19 | **~8 s** |
+
+So the exposure is **any note held longer than roughly 8-24 seconds** — sustained pads and long ties,
+which FF7 songs have plenty of — and each such note glitches **once**, at the moment the counter crosses
+2^32. That is a click or a truncated note rather than a wrong pitch, which is why it reads as *"notes
+stopping / cutting off"* rather than as detuning.
+
+**The golden digests did not catch it** because the reference renders are shorter than the wrap point.
+A digest test only protects the audio it actually covers.
+
+**One process note.** The regression test reported a failure immediately after the fix, and it was a
+**stale binary**: the counter had been temporarily narrowed back to 32 bits to prove the test could
+fail, and the header was restored *without rebuilding*. `ctest` does not build. `tools/verify_both.ps1`
+does, which is why the runs that go through it were valid and the bare `ctest` was not. Rebuild after
+restoring an experiment, always.
 ## 11.4 Corrections made this round, recorded so they are not re-derived
 
 - **The reverb diagnosis in `docs/08` §8.12.1 was wrong** and has been replaced. The comb taps are
