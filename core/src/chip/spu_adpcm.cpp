@@ -122,6 +122,24 @@ LoopControl applyLoopFlags(const Block& block, std::uint32_t currentBlock, LoopS
   // writes a repeat address, so the SPU learns the loop from the block flags alone. In these samples the
   // FIRST block carrying the END flag is where the looped body starts (the attack lives before it), and
   // every later END block wraps back there rather than to the record's `spuLoop`.
+  //
+  // ⚠ THE CLAIM IN THE LAST SENTENCE IS DISPUTED, AND THE TWO PIECES OF EVIDENCE DISAGREE. Recorded here
+  // rather than resolved, because both were measured and neither has been falsified:
+  //
+  //   * THIS SITE says the first END-flagged block is the loop begin. The change that introduced it is
+  //     covered by four checks in `test_spu_adpcm` and was falsified against the old behaviour.
+  //   * `player.cpp:1502-1511` says the opposite, from someone who read the bank directly: "the block at
+  //     the articulation's loop point has the repeat flag and the block at the end has loop end | repeat,
+  //     but NO block anywhere carries the loop start flag" - i.e. the RECORD is the authority and the
+  //     flags only mark ends.
+  //   * A CENSUS I RAN DISAGREES WITH THIS SITE: for articulation 9 the first END-flagged block is 560
+  //     bytes into the sample, while the record's `spuLoop` is 2016. A loop begin 560 bytes in is not the
+  //     loop point the record names.
+  //
+  // THE EFFECT IS SMALL EITHER WAY - toggling it moves `416 One-Winged Angel`'s render by 0.04% of level
+  // and 1566 notes either side - so this is not urgent. But a later reader should know that the sentence
+  // above is an assertion and not a measurement, and that the arithmetic in the third bullet is the
+  // cheapest way to settle it.
   if ((block.loopStart || block.loopEnd) && !state.repeatLatched) {
     state.repeatAddress = currentBlock;
     state.repeatLatched = true;
