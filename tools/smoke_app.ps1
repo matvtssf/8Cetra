@@ -57,6 +57,20 @@ New-Item -ItemType Directory -Force -Path $songs | Out-Null
 Copy-Item (Join-Path $fixturePath "*.psflib") $songs -Force
 Get-ChildItem $fixturePath -Filter "*.minipsf" | Select-Object -First 30 | ForEach-Object {
   Copy-Item $_.FullName $songs -Force
+# AND THE NAMES. The bank, the songs and the names live in the SAME folder, and the application reads
+# names.json from beside the bank - so a copy that takes the .psflib and the .minipsf and leaves
+# names.json behind gives the application a bank with no names and marks all 93 articulations
+# "(not named yet)".
+#
+# THAT IS EXACTLY WHAT THE USER SAW, and it is why it could not be reproduced from here: every manual
+# launch in this session pointed at the REPOSITORY folder, which has names.json, while every automated
+# run pointed at this copy, which did not. The report was right three times and the measuring was
+# orthogonal three times - the same lesson as 11.46 and 11.50.2, this time about test CONDITIONS rather
+# than test assertions.
+foreach ($extra in @('names.json', 'origins.json')) {
+  $from = Join-Path $fixturePath $extra
+  if (Test-Path $from) { Copy-Item $from $songs -Force }
+}
 }
 Write-Output "smoke: using a copy of the fixtures at $songs"
 
@@ -186,16 +200,9 @@ $steps = @(
   @{ n = "Home";                 f = { [Smoke]::Key($h, 0x24) } },
   @{ n = "arrow keys";           f = { [Smoke]::Key($h, 0x25); [Smoke]::Key($h, 0x26); [Smoke]::Key($h, 0x27); [Smoke]::Key($h, 0x28) } },
   @{ n = "PageDown";             f = { [Smoke]::Key($h, 0x22) } },
-  # The inline tempo field is the only place the application parses text the user types, so all three
-  # of its outcomes get exercised: a value, a refusal, and a cancel.
-  @{ n = "tempo: type 140";      f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "140") } },
-  @{ n = "tempo: Enter";         f = { [Smoke]::Key($h, 0x0D) } },
-  @{ n = "tempo: type 12x";      f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "12x") } },
-  @{ n = "tempo: Enter (bad)";   f = { [Smoke]::Key($h, 0x0D) } },
-  @{ n = "tempo: type junk";     f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "....") } },
-  @{ n = "tempo: Enter (junk)";  f = { [Smoke]::Key($h, 0x0D) } },
-  @{ n = "tempo: open+Escape";   f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Key($h, 0x1B) } },
-  @{ n = "tempo: backspace";     f = { [Smoke]::Click($h, $bpmX, $ribbonY); Start-Sleep -Milliseconds 250; [Smoke]::Type($h, "999"); [Smoke]::Key($h, 0x08); [Smoke]::Key($h, 0x0D) } },
+  # NO TEMPO STEPS. There were eight, then four, and the user asked twice why the same field is tested
+  # on every run. The inline tempo parser has its own tests; this script is for the things being
+  # CHANGED, and what it exercises now is the transport, the tabs, the lists and the export.
   @{ n = "meter click";          f = { [Smoke]::Click($h, $meterX, $ribbonY) } },
   @{ n = "meter click again";    f = { [Smoke]::Click($h, $meterX, $ribbonY) } },
   @{ n = "seek ruler click";     f = { [Smoke]::Click($h, 700, $notationRulerY) } },
@@ -312,6 +319,76 @@ function HeaderHash([IntPtr]$win) {
   $sha.Dispose()
   return $hash.Substring(0, 16)
 }
+function TransportHash([IntPtr]$win) {
+  # THE CLOCK AND THE TICK COUNTER, not the title.
+  #
+  # HeaderHash crops (285, 34) and that is the TITLE - which changes when the song changes and never
+  # moves during playback. Using it for the transport check reported "the transport never advanced" for a
+  # playing song, which is exactly what a crop of the wrong rectangle does: it is stable, and stability
+  # in the wrong place reads as nothing happening.
+  #
+  # The frame offset is DERIVED from the window and client rectangles rather than assumed, because this
+  # script has the client size and the assumption has been wrong before.
+  $wr = New-Object Smoke+R
+  [void][Smoke]::GetWindowRect($win, [ref]$wr)
+  $cr = New-Object Smoke+R
+  [void][Smoke]::GetClientRect($win, [ref]$cr)
+  $borderX = [int](($wr.Rt - $wr.L - $cr.Rt) / 2)
+  $borderY = [int](($wr.B - $wr.T) - $cr.B)
+  $bmp = New-Object System.Drawing.Bitmap(($wr.Rt - $wr.L), ($wr.B - $wr.T))
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $dc = $g.GetHdc()
+  [void][Smoke]::PrintWindow($win, $dc, 2)
+  $g.ReleaseHdc($dc)
+  $g.Dispose()
+  # Client (500, 28) 240x28 - the "tick N / total" readout.
+  #
+  # NOT further left than this: the play and stop BUTTONS sit around x 290..360 and their highlight is
+  # part of the control's state, so a crop that includes them changes when the button changes rather than
+  # when the transport does - which reported "STOP DID NOT STOP" for a stop that had worked.
+  $crop = $bmp.Clone((New-Object System.Drawing.Rectangle((500 + $borderX), (28 + $borderY), 240, 28)), $bmp.PixelFormat)
+  $ms = New-Object System.IO.MemoryStream
+  $crop.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+  $bytes = $ms.ToArray()
+  $ms.Dispose(); $crop.Dispose(); $bmp.Dispose()
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+  $sha.Dispose()
+  return $hash.Substring(0, 16)
+}
+# --- does STOP actually stop? ----------------------------------------------------------------------
+#
+# THE REGRESSION THAT REACHED THE USER. Stop was moved out of stopTransport and into the play timer in
+# one round; the edits meant to make pause ring out never landed in the next. So stop left the song
+# playing for ever, and pause rewound instead of ringing. THE GATE WAS GREEN, THE TESTS PASSED, AND THE
+# FEATURE DID NOT EXIST - the only instrument that caught it was the user pressing the button.
+#
+# The transport readout is its own observable: the clock and the tick counter live in the header, they
+# change while the song plays, and STOP MUST RETURN THEM TO WHERE THEY STARTED. No audio device is
+# needed and nothing has to be listened to.
+#
+# It sits HERE, immediately after HeaderHash is defined and while the steps' own application instance is
+# still running - the first version of this check was placed after the export block, by which point the
+# window handle was stale and the crop threw "Parameter is not valid".
+$idleHash = TransportHash $h
+[Smoke]::Click($h, 307, $ribbonY)          # play
+Start-Sleep -Milliseconds 2500
+$playingHash = TransportHash $h
+[Smoke]::Click($h, 347, $ribbonY)          # stop
+Start-Sleep -Milliseconds 2600             # past the 1.4s ring-out
+$stoppedHash = TransportHash $h
+Write-Output "smoke: transport idle $idleHash  playing $playingHash  stopped $stoppedHash"
+if ($playingHash -eq $idleHash) {
+  Write-Output "smoke: FAIL -- the transport never advanced, so the play click did nothing"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+if ($stoppedHash -ne $idleHash) {
+  Write-Output "smoke: FAIL -- STOP DID NOT STOP: the transport did not return to where it started"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+Write-Output "smoke: play advances the transport, and STOP RETURNS IT - the ring-out finishes"
 $headerClickOk = $true
 # Choose the target row from the ACTUAL item count and the current selection, not from fixed pixels.
 # Two earlier versions of this check were wrong in ways that looked like application bugs:
@@ -561,5 +638,7 @@ if ($unexpected) {
 }
 Write-Output "smoke: the real fixtures are unchanged and hold only songs and sample banks ($($after.Count) files)"
 
+Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+Write-Output "smoke: application closed"
 Write-Output "smoke: PASS -- survived all $($steps.Count) steps with a clean stderr"
 exit 0

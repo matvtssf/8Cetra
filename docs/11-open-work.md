@@ -3287,3 +3287,47 @@ parser and missing keys - thoroughly - and did not include the step of looking a
 **That is the same lesson as §11.46 and §11.50.2 in this document, arriving from the other direction: a
 measurement can be careful, well-reasoned and orthogonal.** The subagent measured everything about the
 file and nothing about the display.
+
+## 11.58 "The instruments say they are not named" - and it was the harness's fixture copy
+
+The user, for the third time: *"why do the instruments keep saying that they're not named when they
+are?"* - and then the sentence that ended it: **"it literally starts every time you do your tests."**
+
+**They were right, and the cause was mine, in the harness.**
+
+```
+scratch\smoke\songs\        <- the folder every automated run points the app at
+  30 minipsf + Final Fantasy 7.psflib
+  names.json  ->  ABSENT
+```
+
+The smoke harness built its copy with `*.psflib` and `*.minipsf` - **and never `names.json`**. The bank,
+the songs and the names live in the same folder, and the application reads `names.json` from beside the
+bank. So **every app the tests launched saw a bank with no names and marked all 93 articulations
+`(not named yet)`** - which in the user's Japanese locale reads `(未命名)`.
+
+**And that is why I could not reproduce it.** Every manual launch in this session pointed at the
+**repository** folder, which has `names.json`; every automated run pointed at **this copy**, which did
+not. I read all 93 rows, found them named, and reported the report unreproducible - **three times, with
+the measuring orthogonal every time.**
+
+Two rounds ago this document even recorded the general form of it, about the folder bug: *"this session
+always launches with an explicit absolute folder, so from here the bug is invisible by construction."*
+**The same sentence applies to the fixture folder, and I did not apply it.**
+
+**Fixed**: the copy now takes `names.json` and `origins.json` with the rest. Verified by launching the
+app on that copy and reading every row out of the list box - **93 rows, zero unnamed**, including
+`Dguitar` at index 86.
+
+### 11.58.1 Why the earlier checks could not have caught it
+
+* the **unit tests** never touch the display;
+* the **Instruments tab capture** I did was of the repository folder, which has the file;
+* `instrument.unnamed` is drawn in exactly two places, both in that tab, and both only fire when the
+  lookup misses - which it never did from here;
+* the parser test passes on the same 93-key file, which was never the problem.
+
+**The failure was in the test's CONDITIONS, not its assertions** - the third variant of this lesson in
+this document, after §11.46 (a crop of the wrong rectangle) and §11.50.2 (a retry that did not restore
+what the retry depended on). **A test that sets up different conditions from the user's is not testing
+the user's program.**
