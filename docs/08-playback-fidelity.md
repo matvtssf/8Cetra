@@ -468,36 +468,53 @@ implementation runs at a different rate.
   at 44100 with a 22050 reverb the conversion is part of getting the decay right.
 - **The main-volume routing.** The reverb is fed from the same voices, and how much of each voice
   reaches it is a separate question from how much reaches the dry output.
-### 8.12.1 Where the DSP stopped, and why
+### 8.12.1 Where the DSP stopped, and why — CORRECTED
 
-A `ReverbUnit` was written against the algorithm quoted above and produced **exactly zero** for every
-preset. Every output sample was 0.0000, with a finite, non-running-away network — silence, not
-instability.
+**The diagnosis first recorded here was wrong, and this replaces it.** It said the algorithm reads four
+comb addresses (`mLCOMB1..4`) that are never written, so the network is silent. The observation was
+true; the conclusion drawn from it was not.
 
-The cause is structural, not a typo, and it is worth writing down because it is checkable by reading
-the algorithm rather than by listening:
+Two independent research passes settled it. The comb taps are **read-only pointers by design**: psx-spx
+types them `src` in its register table, where the reflection and all-pass addresses are typed `src/dst`
+— read *and* written. Nothing writes the comb taps at runtime, in the driver or in the hardware. They
+are **static offsets belonging to the preset**, loaded exactly like the others, and ipatix's plugin
+does load them (`psx_rev->mLCOMB1 = (preset->mLCOMB1 << 2) * stretch_factor;`).
 
-> the four comb addresses — `mLCOMB1..4` — are **read** by the early-echo sum and **never written**.
-> Only the two wall reflections (`mLSAME`, `mRSAME`, `mLDIFF`, `mRDIFF`) and the two all-pass
-> addresses (`mLAPF1/2`, `mRAPF1/2`) are written.
+So they are not zero, and they do not need writing. They contain something because **the reverb buffer
+wraps**:
 
-So the comb taps read a region nothing ever fills, the early echo is identically zero, and the
-all-pass sections are fed from it and stay zero. The hardware must write those taps somewhere the
-published code does not show.
+```
+BufferAddress = MAX(mBASE, (BufferAddress + 2) AND 7FFFEh)
+```
 
-A second ambiguity sits underneath it: the `dLSAME`, `dRSAME`, `dLDIFF` and `dRDIFF` fields are used
-by the reference as **absolute buffer addresses** (`mem(rev->dLSAME)`), while their names and their
-position among the delay fields suggest **delays** measured back from the write address. Both readings
-give plausible reflection times — for Studio Small, 72 ms as a delay and 289 ms as an address — so the
-data does not settle it either.
+That wrap is what makes the network work at all. In the Room preset `mLCOMB1` is `0x03F0` and `mLSAME`
+is `0x04D6` — the comb tap sits *below* the reflection write, so `mLCOMB1 + address` can only reach a
+location the reflection wrote on a **previous pass around the buffer**. Remove the wrap, or wrap at the
+wrong size, and the early-echo stage reads locations nothing has reached yet. That is silence, and it
+is what actually happened here.
 
-Neither can be resolved by listening on a machine with no audio device, and a reverb invented to make
-sound would be wrong in a way nobody could hear. **So the table ships and the DSP waits.** The table is
-the part that was genuinely unknown, it is verified four independent ways, and `tests/spu_reverb.cpp`
-holds it.
+The correct model, from psx-spx's published register map and algorithm:
 
-To finish the reverb, what is needed is one of:
+| | |
+|---|---|
+| address unit | **8 bytes** ("Address in sound buffer divided by eight") |
+| addressing | `src`/`dst` are **relative to the current buffer address**, not absolute |
+| `disp` fields | relative to their `src` register, which is why `[mLAPF1 - dAPF1]` subtracts |
+| buffer | `mBASE` .. `0x7FFFE`, wrapping; `mBASE >= 0x60000` |
+| advance | one step per 22050 Hz, **whether or not reverb is on** |
+| layout | **two halves — L,L,L,L… then R,R,R,R…, NOT interleaved** |
 
-- a hardware reference that shows where the comb addresses are written, or
-- a working emulator's reverb source, which would settle both questions at once, or
-- the user's ears, to say whether a candidate sounds like the game.
+That last line is the one most easily got wrong, and this document had it wrong too: the buffer is not
+a stereo delay line but a mono one with the two channels in separate halves.
+
+Three things follow for anyone resuming. The authoritative algorithm is psx-spx's, quoted verbatim in
+the research notes, not ipatix's. The register order is `1DC0..1DFE` under psx-spx's names, and this
+project's `ReverbPreset` field order already matches it. And the remaining unknown is **not the taps**
+but **how the FF7 driver supplies the 32 register values**: `--spu` shows it writing the reverb base,
+output volume and on/off and never the coefficients (§10.6.1), so either something writes them through
+a path the emulation does not model, or the preset table at `0x3B3F4` is applied by code that has not
+run by the time the machine stops.
+
+**Recorded at length because this is the second time in this project that a true observation produced a
+false conclusion, and both times the fix was to go and read the hardware documentation rather than to
+reason from the implementation in front of me.**

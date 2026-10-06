@@ -1,3 +1,4 @@
+#include "akseq/play/lfo_forms.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
@@ -728,19 +729,59 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     auto& voice = chip_.voices[voiceIndex];
     const double since = seconds - m.startSeconds;
     if (since < 0.0) continue;  // still inside the delay
-    const double wave = std::sin(6.283185307179586 * m.rateHz * since);
+    // The waveform is the driver's OWN table, not a sine. Each form is a sequence of amplitudes with a
+    // loop point, and several of them - including shape 6, which 976 of the 1077 FF7 vibrato events
+    // select - are RAMPS that play once and then repeat their loudest sub-cycle. See lfo_forms.h.
+    //
+    // The phase advances by `rate * loopLength` entries per second. That makes the first pass through
+    // a form take one cycle per sub-cycle: shape 6 has four sub-cycles at 1 Hz, so it ramps up over
+    // four seconds and then holds full depth. RATE IS STILL IN CYCLES PER SECOND, which is what it
+    // meant before this table arrived, so this change alters the SHAPE and not the SPEED.
+    const bool isTremolo = m.tremolo && !m.vibrato;
+    const LfoForm* form = lfoForm(isTremolo ? m.tremoloShape : m.vibratoShape);
+    double wave = 0.0;
+    if (form != nullptr && form->count > 3) {
+      const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
+      if (loopLength > 0.0) {
+        const double phase = since * m.rateHz * loopLength;
+        const double bounded = phase < 4.0e9 ? phase : 4.0e9;  // a long note must not overflow
+        wave = static_cast<double>(form->value(static_cast<std::uint32_t>(bounded))) / 32768.0;
+      }
+    } else {
+      // An index this build does not carry. A sine is a better answer than silence, and the shape
+      // indices that occur in the FF7 set are all carried.
+      wave = std::sin(6.283185307179586 * m.rateHz * since);
+    }
     if (m.vibrato && voiceBasePitch_[t] > 0) {
-      // depth is in sixteenths of a semitone.
-      const double semitones = (m.vibratoDepth / 16.0) * scale * wave;
+      // DEPTH, from the driver's own documentation rather than from a guess. The most significant bit
+      // of the depth byte selects the RANGE and the low seven bits scale within it:
+      //
+      //   bit 7 clear -> up to about +/- 50 cents
+      //   bit 7 set   -> up to about +/- 700 cents
+      //
+      // The FF7 set uses depth 10 in 977 of the events, so the range is the narrow one and the depth
+      // is 10/128 of it: a vibrato of under four cents. This project previously read the byte as
+      // sixteenths of a semitone, which made it 0.625 semitones - sixteen times too deep - and that is
+      // the sort of thing that is audible without being obvious. Replaced with the published rule.
+      const double raw = m.vibratoDepth;
+      const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 700.0 : 50.0;
+      const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
+      const double semitones = (centsRange / 100.0) * fraction * scale * wave;
       const double ratio = std::pow(2.0, semitones / 12.0);
       const double pitched =
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
       voice.pitch = static_cast<std::uint16_t>(pitched);
     }
     if (m.tremolo) {
-      // depth is in sixteenths of full scale, and the dip is one-sided: tremolo goes quiet, never
-      // louder than the note.
-      const double dip = std::clamp((m.tremoloDepth / 16.0) * scale * (1.0 - wave) * 0.5, 0.0, 1.0);
+      // Tremolo depth is a fraction of full scale, not a pitch offset, so the same byte means a
+      // different thing: 0x80 clear gives a shallow dip, set gives a deep one. The observed tremolo
+      // depths are 20..120, all with bit 7 clear.
+      const double raw = m.tremoloDepth;
+      const double ceiling = (static_cast<int>(raw) & 0x80) != 0 ? 1.0 : 0.5;
+      const double dip =
+          std::clamp((static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0) * ceiling * scale *
+                         (1.0 - wave) * 0.5,
+                     0.0, 1.0);
       const double keep = 1.0 - dip;
       voice.volumeLeft.level = static_cast<std::int32_t>(
           std::clamp(static_cast<double>(voiceBaseLeft_[t]) * keep, 0.0,

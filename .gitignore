@@ -38,3 +38,7 @@ psf-robustness-scratch/
 # never committed (dossier D9). Only tests/decode-digest.txt - hashes and names - is committed.
 tests/goldens/
 *.events.txt
+
+# Research artifacts: third-party source (PEOPS/audacious, GPL) and images from social media. Downloaded
+# for reading, never redistributed. D9 forbids committing content this project does not own.
+.research/
