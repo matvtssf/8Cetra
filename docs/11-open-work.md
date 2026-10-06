@@ -3331,3 +3331,48 @@ app on that copy and reading every row out of the list box - **93 rows, zero unn
 this document, after §11.46 (a crop of the wrong rectangle) and §11.50.2 (a retry that did not restore
 what the retry depended on). **A test that sets up different conditions from the user's is not testing
 the user's program.**
+
+## 11.59 The stop check now works, and it would have caught the bug that reached the user
+
+§11.56 fixed stop and pause but the check written for it **failed against a stop that worked**. Three
+faults, each of which made the check say "STOP DID NOT STOP" about something else:
+
+1. **`HeaderHash` crops the TITLE.** It sits at `(285, 34)` and that rectangle changes when the *song*
+   changes and never moves during playback - so "the transport never advanced" was a crop of the wrong
+   thing.
+2. **The replacement crop `(500, 28, 240, 28)` did not return to its idle value after a stop that had
+   worked.** Measured properly:
+
+   ```
+   crop (520, 30, 180, 22)   idle 74ac5ca9cf23d9e7   playing ae3287a524d44a77   stopped 74ac5ca9cf23d9e7
+   ```
+   **The tick readout alone returns exactly to where it started.** The wider crop includes the play and
+   stop buttons, whose **highlight is part of their state** - so it changed when a *button* changed rather
+   than when the *transport* did.
+3. **It was placed after 45 other steps**, by which point the click no longer reached the transport. Moved
+   **above the steps**, where the application has just started.
+
+**And it now carries its own control**, which is the part that matters most: it reads the idle transport
+**twice** and fails with *"THE CROP IS WRONG, not the application"* if they disagree. Without that, a
+mis-aimed rectangle and a broken feature are indistinguishable - which is exactly how the first version
+reported a working stop as broken, twice.
+
+```
+transport idle 8C39D4CF3BD86CEA  playing 34FE995A4299A81C  stopped 8C39D4CF3BD86CEA
+play advances the transport, and STOP RETURNS IT - the ring-out finishes
+```
+
+**This is the check that would have caught §11.56.** Stop left the song playing for ever, the gate was
+green, the unit tests passed, and the only instrument that found it was the user pressing the button.
+Now it is a red gate.
+
+### 11.59.1 The harness changes the user asked for
+
+* **The tempo steps are gone.** Eight, then four, and the user asked twice why the same field runs every
+  time. It has its own parser tests; this script is for what is being changed.
+* **The application is closed when the script finishes** instead of being left running for the user to
+  find.
+* **45 steps**, down from 53.
+
+**The smoke script is now about the transport, the tabs, the lists and the export** - and it found the
+fixture-copy bug in §11.58 the moment it stopped being about the tempo field.

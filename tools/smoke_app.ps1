@@ -173,6 +173,90 @@ Write-Output "smoke: client $($clientRect.Rt)x$($clientRect.B) undo=$undoX redo=
 
 # Each step is a thing a user can do. Order matters: a note is selected before the edit keys, and the
 # out-of-bounds case is reached by transposing AFTER a delete, which is the whole point of that pair.
+Add-Type -AssemblyName System.Drawing
+
+function TransportHash([IntPtr]$win) {
+  # THE CLOCK AND THE TICK COUNTER, not the title.
+  #
+  # HeaderHash crops (285, 34) and that is the TITLE - which changes when the song changes and never
+  # moves during playback. Using it for the transport check reported "the transport never advanced" for a
+  # playing song, which is exactly what a crop of the wrong rectangle does: it is stable, and stability
+  # in the wrong place reads as nothing happening.
+  #
+  # The frame offset is DERIVED from the window and client rectangles rather than assumed, because this
+  # script has the client size and the assumption has been wrong before.
+  $wr = New-Object Smoke+R
+  [void][Smoke]::GetWindowRect($win, [ref]$wr)
+  $cr = New-Object Smoke+R
+  [void][Smoke]::GetClientRect($win, [ref]$cr)
+  $borderX = [int](($wr.Rt - $wr.L - $cr.Rt) / 2)
+  $borderY = [int](($wr.B - $wr.T) - $cr.B)
+  $bmp = New-Object System.Drawing.Bitmap(($wr.Rt - $wr.L), ($wr.B - $wr.T))
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  $dc = $g.GetHdc()
+  [void][Smoke]::PrintWindow($win, $dc, 2)
+  $g.ReleaseHdc($dc)
+  $g.Dispose()
+  # Client (500, 28) 240x28 - the "tick N / total" readout.
+  #
+  # NOT further left than this: the play and stop BUTTONS sit around x 290..360 and their highlight is
+  # part of the control's state, so a crop that includes them changes when the button changes rather than
+  # when the transport does - which reported "STOP DID NOT STOP" for a stop that had worked.
+  $crop = $bmp.Clone((New-Object System.Drawing.Rectangle((520 + $borderX), (30 + $borderY), 180, 22)), $bmp.PixelFormat)
+  $ms = New-Object System.IO.MemoryStream
+  $crop.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+  $bytes = $ms.ToArray()
+  $ms.Dispose(); $crop.Dispose(); $bmp.Dispose()
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
+  $sha.Dispose()
+  return $hash.Substring(0, 16)
+}
+# --- does STOP actually stop? ----------------------------------------------------------------------
+#
+# THE REGRESSION THAT REACHED THE USER. Stop was moved out of stopTransport and into the play timer in
+# one round; the edits meant to make pause ring out never landed in the next. So stop left the song
+# playing for ever, and pause rewound instead of ringing. THE GATE WAS GREEN, THE TESTS PASSED, AND THE
+# FEATURE DID NOT EXIST - the only instrument that caught it was the user pressing the button.
+#
+# The transport readout is its own observable: the clock and the tick counter live in the header, they
+# change while the song plays, and STOP MUST RETURN THEM TO WHERE THEY STARTED. No audio device is
+# needed and nothing has to be listened to.
+#
+# It sits HERE, immediately after HeaderHash is defined and while the steps' own application instance is
+# still running - the first version of this check was placed after the export block, by which point the
+# window handle was stale and the crop threw "Parameter is not valid".
+# THE CONTROL FIRST. Two reads while nothing is happening must agree. Without this, a crop of the wrong
+# rectangle reports "STOP DID NOT STOP" about a stop that worked - which is exactly what the first version
+# of this check did. A check that cannot tell "the crop is unstable" from "the feature is broken" is worse
+# than no check at all.
+$idleA = TransportHash $h
+Start-Sleep -Milliseconds 800
+$idleHash = TransportHash $h
+if ($idleA -ne $idleHash) {
+  Write-Output "smoke: FAIL -- the transport crop is not stable while idle ($idleA then $idleHash), so it"
+  Write-Output "            cannot attribute anything to a click. THE CROP IS WRONG, not the application."
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+[Smoke]::Click($h, 307, $ribbonY)          # play
+Start-Sleep -Milliseconds 2500
+$playingHash = TransportHash $h
+[Smoke]::Click($h, 347, $ribbonY)          # stop
+Start-Sleep -Milliseconds 2600             # past the 1.4s ring-out
+$stoppedHash = TransportHash $h
+Write-Output "smoke: transport idle $idleHash  playing $playingHash  stopped $stoppedHash"
+if ($playingHash -eq $idleHash) {
+  Write-Output "smoke: FAIL -- the transport never advanced, so the play click did nothing"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+if ($stoppedHash -ne $idleHash) {
+  Write-Output "smoke: FAIL -- STOP DID NOT STOP: the transport did not return to where it started"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
+Write-Output "smoke: play advances the transport, and STOP RETURNS IT - the ring-out finishes"
 $steps = @(
   @{ n = "click a note";         f = { [Smoke]::Click($h, 874, 717) } },
   @{ n = "Insert";               f = { [Smoke]::Key($h, 0x2D) } },
@@ -319,76 +403,6 @@ function HeaderHash([IntPtr]$win) {
   $sha.Dispose()
   return $hash.Substring(0, 16)
 }
-function TransportHash([IntPtr]$win) {
-  # THE CLOCK AND THE TICK COUNTER, not the title.
-  #
-  # HeaderHash crops (285, 34) and that is the TITLE - which changes when the song changes and never
-  # moves during playback. Using it for the transport check reported "the transport never advanced" for a
-  # playing song, which is exactly what a crop of the wrong rectangle does: it is stable, and stability
-  # in the wrong place reads as nothing happening.
-  #
-  # The frame offset is DERIVED from the window and client rectangles rather than assumed, because this
-  # script has the client size and the assumption has been wrong before.
-  $wr = New-Object Smoke+R
-  [void][Smoke]::GetWindowRect($win, [ref]$wr)
-  $cr = New-Object Smoke+R
-  [void][Smoke]::GetClientRect($win, [ref]$cr)
-  $borderX = [int](($wr.Rt - $wr.L - $cr.Rt) / 2)
-  $borderY = [int](($wr.B - $wr.T) - $cr.B)
-  $bmp = New-Object System.Drawing.Bitmap(($wr.Rt - $wr.L), ($wr.B - $wr.T))
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $dc = $g.GetHdc()
-  [void][Smoke]::PrintWindow($win, $dc, 2)
-  $g.ReleaseHdc($dc)
-  $g.Dispose()
-  # Client (500, 28) 240x28 - the "tick N / total" readout.
-  #
-  # NOT further left than this: the play and stop BUTTONS sit around x 290..360 and their highlight is
-  # part of the control's state, so a crop that includes them changes when the button changes rather than
-  # when the transport does - which reported "STOP DID NOT STOP" for a stop that had worked.
-  $crop = $bmp.Clone((New-Object System.Drawing.Rectangle((500 + $borderX), (28 + $borderY), 240, 28)), $bmp.PixelFormat)
-  $ms = New-Object System.IO.MemoryStream
-  $crop.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
-  $bytes = $ms.ToArray()
-  $ms.Dispose(); $crop.Dispose(); $bmp.Dispose()
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  $hash = [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '')
-  $sha.Dispose()
-  return $hash.Substring(0, 16)
-}
-# --- does STOP actually stop? ----------------------------------------------------------------------
-#
-# THE REGRESSION THAT REACHED THE USER. Stop was moved out of stopTransport and into the play timer in
-# one round; the edits meant to make pause ring out never landed in the next. So stop left the song
-# playing for ever, and pause rewound instead of ringing. THE GATE WAS GREEN, THE TESTS PASSED, AND THE
-# FEATURE DID NOT EXIST - the only instrument that caught it was the user pressing the button.
-#
-# The transport readout is its own observable: the clock and the tick counter live in the header, they
-# change while the song plays, and STOP MUST RETURN THEM TO WHERE THEY STARTED. No audio device is
-# needed and nothing has to be listened to.
-#
-# It sits HERE, immediately after HeaderHash is defined and while the steps' own application instance is
-# still running - the first version of this check was placed after the export block, by which point the
-# window handle was stale and the crop threw "Parameter is not valid".
-$idleHash = TransportHash $h
-[Smoke]::Click($h, 307, $ribbonY)          # play
-Start-Sleep -Milliseconds 2500
-$playingHash = TransportHash $h
-[Smoke]::Click($h, 347, $ribbonY)          # stop
-Start-Sleep -Milliseconds 2600             # past the 1.4s ring-out
-$stoppedHash = TransportHash $h
-Write-Output "smoke: transport idle $idleHash  playing $playingHash  stopped $stoppedHash"
-if ($playingHash -eq $idleHash) {
-  Write-Output "smoke: FAIL -- the transport never advanced, so the play click did nothing"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
-  exit 1
-}
-if ($stoppedHash -ne $idleHash) {
-  Write-Output "smoke: FAIL -- STOP DID NOT STOP: the transport did not return to where it started"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
-  exit 1
-}
-Write-Output "smoke: play advances the transport, and STOP RETURNS IT - the ring-out finishes"
 $headerClickOk = $true
 # Choose the target row from the ACTUAL item count and the current selection, not from fixed pixels.
 # Two earlier versions of this check were wrong in ways that looked like application bugs:
