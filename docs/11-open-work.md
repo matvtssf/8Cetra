@@ -1862,3 +1862,63 @@ produce a plausible answer.
 
 **State: the tab click is UNVERIFIED and, as far as this harness can see, not working.** The keyboard
 half of the app is verified and unaffected.
+
+## 11.29 The tab click works. My harness was adding a frame offset to CLIENT coordinates.
+
+`WM_LBUTTONDOWN`'s `lParam` carries coordinates in **client** space. Every click I had posted added
+the window frame offset first — `screen = client + (34, 65)` — so the application received a point
+34 pixels right and 65 pixels below where I meant. The tab strip is 26 pixels tall, so every click
+landed in the list beneath it. `WM_KEYDOWN` carries no coordinates, which is why F1 worked and the
+clicks did not: the tell was there in §11.28 and I read past it.
+
+The smoke test's helper has built `lParam` from raw coordinates since it was written:
+
+```csharp
+public static void Click(IntPtr h, int x, int y) {
+  IntPtr lp = (IntPtr)((y << 16) | (x & 0xFFFF));
+  PostMessage(h, 0x0201, (IntPtr)1, lp); PostMessage(h, 0x0202, (IntPtr)0, lp); }
+```
+
+**Three tabs, verified by a round trip in one run** — INSTRUMENTS, then SEQUENCER, then SONGS:
+
+| after | SHA-256 prefix | |
+|---|---|---|
+| SONGS (baseline) | `DB0D15A6BE096EFE` | |
+| INSTRUMENTS | `96F057CD7AF06FB8` | changed |
+| SEQUENCER | `7D19B0DAB5AB883C` | changed again |
+| SONGS again | `DB0D15A6BE096EFE` | **back to the baseline exactly** |
+
+The last row is the strongest evidence: the state is restored bit for bit, so the three switches are
+each doing what they claim and the harness is reading a live window.
+
+### 11.29.1 Now a gate step, not a hand test
+
+Three steps added to `tools/smoke_app.ps1`, verified through the **list control's own state** rather
+than through a picture — the same read-back discipline that caught the song-list bug originally:
+
+```
+smoke:   instruments tab lists 93 rows
+smoke:   sequencer tab lists 15 rows
+smoke:   songs tab lists 30 rows
+```
+
+### 11.29.2 The smoke test is not a gate, and it is failing
+
+While checking that my new steps had not broken anything, the smoke test failed on a check that has
+nothing to do with them:
+
+```
+smoke: FAIL -- clicking a different song in the list did not change the displayed song
+```
+
+**It fails identically with my steps reverted** — so it is pre-existing. And **`verify_both.ps1` never
+runs it**: the smoke test is a separate script, so this has been failing with nobody watching. The
+check it fails on is the end-to-end cover for the user's item (1), the song list, which is the one
+thing in this project that was reported as fixed and then found not to be.
+
+**That is the sixth instrument failure this session and the worst shape of them**: the instrument
+exists, it is correct, it is aimed at the right thing — and nothing runs it. A test that is not in the
+gate is a comment.
+
+**Not fixed here.** Adding it to the gate would turn the gates red, which is honest but is a decision
+about the next round's work rather than this one's.

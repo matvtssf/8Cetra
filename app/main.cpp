@@ -3129,6 +3129,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+
       // The sidebar's tabs and the origin field come first, and are guarded on the modal - which owns
       // the mouse while it is open, so a click that belongs to the panel never also changes a tab.
       if (!g_app.modModal.open) {

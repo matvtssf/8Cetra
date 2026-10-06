@@ -220,7 +220,30 @@ $steps = @(
   @{ n = "undo (empty stack)";   f = { [Smoke]::Click($h, $undoX, $rowY) } },
   @{ n = "Insert after undo";    f = { [Smoke]::Key($h, 0x2D) } },
   @{ n = "Delete after that";    f = { [Smoke]::Key($h, 0x2E) } },
-  @{ n = "undo the delete";      f = { [Smoke]::Click($h, $undoX, $rowY) } }
+  @{ n = "undo the delete";      f = { [Smoke]::Click($h, $undoX, $rowY) } },
+  # The sidebar tabs. Verified through the list control's own state rather than through a picture of
+  # the window: the tab that is showing decides what that control holds, so LB_GETCOUNT answers the
+  # question directly. Coordinates are CLIENT - PostMessage's lParam is client space, and adding the
+  # frame offset here would send every click 30-odd pixels down and to the right, which is exactly the
+  # mistake a hand-run harness made while this was being built.
+  @{ n = "tab instruments"; f = {
+       [Smoke]::Click($h, 100, 46); Start-Sleep -Milliseconds 900
+       $n = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)
+       Write-Output "smoke:   instruments tab lists $n rows"
+       if ($n -lt 2) { throw "the instruments tab listed $n rows; it should list the bank's articulations" }
+     } },
+  @{ n = "tab sequencer"; f = {
+       [Smoke]::Click($h, 100, 72); Start-Sleep -Milliseconds 900
+       $n = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)
+       Write-Output "smoke:   sequencer tab lists $n rows"
+       if ($n -lt 1) { throw "the sequencer tab listed $n rows; it should list the song's channels" }
+     } },
+  @{ n = "tab songs again"; f = {
+       [Smoke]::Click($h, 100, 20); Start-Sleep -Milliseconds 900
+       $n = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)
+       Write-Output "smoke:   songs tab lists $n rows"
+       if ($n -lt 1) { throw "the songs tab listed $n rows after switching back" }
+     } }
 )
 
 $died = $null
