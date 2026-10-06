@@ -18,11 +18,13 @@
 // Outside the AKSEQ_NO_CHIP guard: this tool builds without the chip, and the modulation-span analysis
 // has no chip dependency.
 #include "akseq/edit/modulation.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/view/piano_roll.h"
 #ifndef AKSEQ_NO_CHIP
 #include "akseq/play/player.h"
 #endif
 #include "akseq/edit/modulation.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/emu/mips.h"
 #include "akseq/emu/machine.h"
@@ -1185,6 +1187,7 @@ void usage() {
       "  psfinfo --gaps <dir>             bytes the decoder never reaches\n"
       "  psfinfo --vibrato <dir>          vibrato operand census (0xB4, 0xB5, 0xB6, 0xDD)\n"
       "  psfinfo --modulation <dir>       modulation spans: where vibrato/tremolo is on\n"
+      "  psfinfo --bank <file>            every articulation: start, loop, size, key, ADSR\n"
       "  psfinfo --drums <dir>            drum-kit census (0xEC)\n"
       "  psfinfo --loops <dir>            counted-loop census (0xC9)\n"
       "  psfinfo --spu <dir>              sample-bank and SPU state summary\n"
@@ -2444,6 +2447,56 @@ int editNote(const fs::path& in, std::size_t track, std::size_t eventIndex, bool
 //
 // 0xB4 Vibrato has THREE operand bytes and 0xB5 VibratoDepth has one, so the first question is which
 // operand is which - a distribution that takes only a handful of distinct values per position says so.
+// The sample bank: every articulation, as a table.
+//
+// Written because the user said they would map FF7's samples by hand. Everything needed for that is
+// already in AkaoBank - where each articulation's sample starts, where it loops, the eight ADSR fields,
+// and the key that plays it at its natural rate - but nothing printed it as a table, and the bank is
+// not in the sequence: it is found structurally in the flattened driver image.
+//
+// The LENGTH printed is the distance to the next articulation's start. That is an upper bound rather
+// than the sample's real length: articulations can share a sample, and the true end is in the ADPCM
+// blocks' end flags. It is printed because a rough size is more useful than none, and labelled a bound.
+int bankReport(const fs::path& path) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s\n", chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto bank = akseq::play::AkaoBank::find(program.value.image);
+  if (!bank.has_value()) {
+    std::printf("%s\n  no sample bank found in the flattened image\n",
+                path.filename().string().c_str());
+    return 1;
+  }
+  const auto& b = bank.value();
+  std::printf("%s\n", path.filename().string().c_str());
+  std::printf("  SPU destination 0x%05X   sample section %zu bytes at image +0x%X\n", b.spuDest,
+              b.samples.size(), b.sampleOffsetInImage);
+  std::printf("  %zu articulation(s)\n\n", b.articulationCount());
+  std::printf("  idx   SPU start   SPU loop    bound  unity  fine   ADSR fields (ar dr sl sr rr am sm rm)\n");
+  for (std::size_t i = 0; i < b.articulations.size(); ++i) {
+    const auto& a = b.articulations[i];
+    // The next DISTINCT start, not simply the next record: several articulations sharing one sample
+    // would otherwise all report a bound of zero.
+    std::uint32_t next = b.spuDest + static_cast<std::uint32_t>(b.samples.size());
+    for (const auto& other : b.articulations) {
+      if (other.spuStart > a.spuStart && other.spuStart < next) next = other.spuStart;
+    }
+    const std::uint32_t bound = next > a.spuStart ? next - a.spuStart : 0;
+    std::printf("  %4zu   0x%06X   0x%06X  %6u  %5d  %+4d   ", i, a.spuStart, a.spuLoop, bound,
+                a.unityKey, a.fineTuneCents);
+    for (std::uint8_t f : a.adsrFields) std::printf("%3u ", f);
+    std::printf("\n");
+  }
+  return 0;
+}
+
 // Modulation SPANS over the whole collection: where each track's vibrato or tremolo is switched on and
 // off, with the settings in force. This is what the track list's badges and the modal will read, so it
 // is checked against the real songs before any of that is built - the data layer is the part that can
@@ -2974,6 +3027,13 @@ int main(int argc, char** argv) {
       return 2;
     }
     return vibratoReport(fs::path(argv[2]));
+  }
+  if (arg1 == "--bank") {
+    if (argc < 3) {
+      std::printf("error: --bank needs a .minipsf\n");
+      return 2;
+    }
+    return bankReport(fs::path(argv[2]));
   }
   if (arg1 == "--modulation") {
     if (argc < 3) {
