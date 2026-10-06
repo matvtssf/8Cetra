@@ -437,48 +437,48 @@ which looked like evidence and were not.
 section claimed it needed adding. I inferred that from the usage line instead of reading the dispatch
 twelve lines below it — which is the 11.4.2 mistake again, in its mildest form.
 
-## 11.5 An edit that changes the file but not the render — OPEN
+## 11.5 The editor's core promise — VERIFIED, and it was never broken
 
-Found while testing the editor's core promise: that an edit changes what you hear. It produced a
-reproducible discrepancy that is **not yet explained either way**, so it is recorded rather than
-claimed.
+Testing that an edit changes what you hear. It does, end to end, and the earlier "discrepancy" recorded
+here was **my misreading of a tool's report**, not a defect. Left in as a worked example because the
+misreading is the instructive part.
 
-**What was done.** `101 The Prelude` was copied to `scratch/edit/` beside the shared `.psflib`, and a
-note was inserted at track 2, event 29, key 60, which the tool accepts:
+**THE TEST.** `101 The Prelude` copied beside its shared `.psflib`, then a note inserted at track 2,
+event 29, key 60:
 
 ```
 insert  : track 2 event 29, +1 byte at 0x196
           predecessor 192 -> 96 ticks, note itself 96 ticks, key 60
 ```
 
-**What happened.**
+**THE RESULT, at every level:**
 
-| | |
-|---|---|
-| the file itself | **changed**: 1413 -> 1422 bytes, different MD5 |
-| 30-second render, `notes` | **482 before, 482 after** |
-| 30-second render, audio | **byte-identical MD5** |
+| level | before | after |
+|---|---|---|
+| the file | 1413 bytes | **1422 bytes**, different MD5 |
+| the decoded model | 4535 events, 2767 notes | **4536 events, 2768 notes** |
+| a whole-window render | 2767 notes triggered | **2768** |
+| the rendered audio | one MD5 | **a different MD5** |
 
-The inserted note is at **tick 192**, about 2.4 seconds in, which is comfortably inside the 30-second
-window. Ties and the pitch-counter wrap are unrelated here; this is a plain note insert.
+The disassembly shows the mechanism plainly: the predecessor's `dur 190 d 192` becomes `dur 94 d 96`,
+and a new `op 01 Note tick 3552 key 60 dur 94` appears between it and the next event. **Exactly one note
+added, the predecessor split to make room, nothing else touched.**
 
-**Ruled out so far**: the file does differ, and the `.psflib` is present beside the edited copy so the
-library reference resolves.
+**THE MISREADING.** I first ran this with a 30-second render and reported that the file changed while
+the audio did not. The inserted note is at **tick 3552**, which at 154.13 seconds per 10046 ticks is
+about **54.5 seconds in** — outside a 30-second window. The tool's message said *"predecessor 192 -> 96
+ticks"*, and I read **192 as the note's tick** when it is the predecessor's **duration**. Two renders
+at 30 s and 60 s settle it: 482/482 notes at 30 s, and **1005/1006 at 60 s**.
 
-**What to check next**, in order:
+That is the fifth time in this project that a correct measurement was joined to a claim it did not
+support (see 11.4.2). The specific shape here is new and worth naming: **a number read out of context
+from a tool's own output.** The remedy is the same as always — check what the number refers to before
+building anything on it, and if a result is surprising, vary the one thing that should matter. A
+60-second window was one command away.
 
-1. whether the inserted event's **opcode or operand encoding** is what the decoder expects, by
-   disassembling the edited file and looking for the new note;
-2. whether it lands on a **track that is muted, unused, or has no program**, which would make it
-   correctly silent while still being a successful edit;
-3. whether `--render`'s note count is a **NoteOn count at all**, or something narrower.
+**Two refusals along the way were correct behaviour**, and both are good messages: `add` refuses when
+the preceding event is not a note, tie or rest (*"there is no time to subdivide"*), which covers a
+song's entire setup region; and `del` refuses when removal would need a duration the format cannot
+express (*"merging 192 and 96 ticks gives 288... rounding would silently retime the track"*).
 
-**Two earlier attempts at the same test failed for reasons that were not bugs**, and they are worth
-knowing before retrying: `--edit-note add` **refuses** with a clear message when the preceding event is
-not a note, tie or rest (*"there is no time to subdivide"*), which is correct and which covers the whole
-setup region of a song — tracks 0 to 3 did not accept an insert until event 29 on track 2. And `del`
-refuses when removing a note would produce a duration the format cannot express (*"merging 192 and 96
-ticks gives 288, which the format cannot express; rounding would silently retime the track"*), which is
-also correct and is a good error message.
-
-Also worth noting: `--edit-note ... key <newkey> <out>` **exists** and is **not in the usage block**.
+**Still to note**: `--edit-note ... key <newkey> <out>` exists and is missing from the usage block.
