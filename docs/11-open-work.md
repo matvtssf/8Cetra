@@ -4724,3 +4724,46 @@ real articulation every time. **It just is not the RIGHT one**, because the rout
 not a 16-entry pointer table in the song's overlay, so it is on the `custom_instrument_addresses` path -
 and that address collection is built somewhere other than `AkaoFormat.cpp`, which contains only
 `mapSampleCollections` and `loadMain` and no construction of `AkaoInstrDatLocation` at all.
+
+## 16. THE CHOIR, AND THE FF7 LAYOUT - answered from the scanner
+
+`AkaoScanner::scan` carries a hard-coded loader for FF7 PSF, gated on `file->size() >= 0x1A8000` (our
+`.psflib` is 1,968,128 bytes, so it applies):
+
+```cpp
+const AkaoInstrDatLocation instrLocation(0xe0000, 0x156000, 0, 128);
+const AkaoInstrDatLocation instr2Location(0x158000, 0x196000, 53, 75); // One-Winged Angel
+
+// Add choir samples for One-Winged Angel.
+// It is unlikely that any other song will load this sample collection in actual gameplay.
+// if (file->readWord(instr2Location.instrAllOffset) == 0x38560 &&
+//     file->readWord(instr2Location.instrDatOffset) == 0x38560)
+//   instrLocations.push_back(instr2Location);
+```
+
+**THE CHOIR IS A SECOND SAMPLE COLLECTION:**
+
+| | samples | articulations | art IDs |
+|---|---|---|---|
+| the one we read | 0xE0000 | 0x156000 | 0..127 |
+| **the choir** | **0x158000** | **0x196000** | **53..127** (75 arts) |
+
+**AND IT IS LABELLED `// One-Winged Angel` - the exact song reported.** The user's suspicion was right on
+both counts: it is a DIFFERENT BANK, it is the CHOIR, and it covers articulations 53-127 while our loader
+reads only the first collection and finds 93 of the 128 articulations that exist. **The choir is not
+missing from the `_lib`; it is in a section nothing looks at.**
+
+**AND VGMTRANS HAS THAT LOADER COMMENTED OUT**, so the reference does not play the choir either. Worth
+knowing before treating its output as the arbiter for anything in that range.
+
+### 16.1 The layout, confirmed against our own tool
+
+`instrAllOffset = 0xE0000` matches `psfinfo`'s "sample section 483216 bytes at image +0xE0010" -
+0xE0000 + 0x10, the documented sixteen zero bytes. **So our bank loader is reading the RIGHT section of
+the RIGHT file**; what it lacks is the SECOND collection and the instrument layer above both.
+
+### 16.2 Where the instrument set comes from
+
+`AkaoScanner` calls `seq->createInstrSet()` - **the instrument set is created FROM THE SEQUENCE**, by
+`AkaoSeq::createInstrSet`. That is the last read needed for step 1 of 15.5: not a scan, not a table, but
+a construction the sequence performs on itself.
