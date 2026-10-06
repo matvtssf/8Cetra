@@ -350,6 +350,15 @@ if ($songsBefore.Count -eq 0) {
   $h2 = $h
   $list2 = $list
   # Select the first song by CLICKING it - see the note by the click steps above.
+  #
+  # AND MOVE AWAY AND BACK FIRST. The steps above include an Insert and a Delete, which are
+  # LENGTH-CHANGING edits, and those set the song's dirty flag; nothing in this script cleared it, and
+  # re-clicking the song that is already open is a no-op, so loadSong never ran and dirty stayed true.
+  # That made the export check below blind to whether the METER click alone marks the song dirty -
+  # proved by disabling that assignment in applyModelChange and watching this script still pass.
+  # Clicking a different song forces a real load, so dirty genuinely starts false.
+  [Smoke]::ClickList($list2, 70, 42)
+  Start-Sleep -Seconds 2
   [Smoke]::ClickList($list2, 70, 10)
   Start-Sleep -Seconds 2
 

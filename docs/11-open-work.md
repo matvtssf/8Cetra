@@ -922,3 +922,47 @@ rather than treated as "unset", because silencing the effect is a legitimate thi
 **This is the answer to an open item that could not be closed by reasoning.** The level needed an ear,
 so the ear gets a control instead of an argument. Two inferences remain on the record - this one and
 the downsample filter - and both are now marked as such rather than quietly treated as fact.
+
+### 11.13 The falsification that did not falsify: the dirty flag has more than one setter
+
+Round 105 concluded that `applyModelChange` failing to set `dirty` was a real bug, on the evidence that
+a meter click marked the song dirty **after** the fix. That is not evidence — it shows the fix does not
+*prevent* the flag being set, not that the flag was ever unset without it.
+
+So it was tested properly: **the assignment was disabled and the smoke test re-run**, on the theory that
+the smoke test's own export check (which clicks the meter, then Export PSF) would fail. It did not:
+
+```
+  with dirty = true disabled  ->  "export after edit  written"  ...  PASS
+```
+
+**The smoke test's earlier steps set the flag anyway.** Insert and Delete are length-changing edits and
+set it on that path; the re-click of the already-open song was a no-op, so `loadSong` never cleared it.
+That was diagnosed and a **real song switch** was added before the meter step, forcing a load — and the
+disabled build **still passed**:
+
+```
+  with dirty = true disabled, and a forced reload  ->  "export after edit  written"  ...  PASS
+```
+
+**So there is at least one other thing in that sequence setting `dirty`**, and the meter click is not
+the isolated case the last round assumed. The most likely candidate is that `cycleMeter` is itself a
+**length-changing** edit — the meter lives in the sequence header, and rewriting the header moves bytes
+— in which case it takes the path that always set the flag, and the earlier "confirmation" was reading
+the *other* setter.
+
+**What stands, and what does not:**
+
+| claim | status |
+|---|---|
+| `applyModelChange` should mark the song dirty | **kept.** It is correct on its own terms — a non-length-changing edit is an edit — and the code says so. |
+| it was causing a visible bug | **NOT established.** No test here distinguishes builds with and without it. |
+| the meter click proves it | **retracted.** The meter is probably a length-changing edit. |
+
+**The change to `tools/smoke_app.ps1` stays anyway**: forcing a real load before the export check makes
+the flag's state explicit instead of accidental, which is what let this go unnoticed. It does not,
+however, test what it was added to test, and that is now written down rather than assumed.
+
+**This is the §11.4.2 mistake again, from the other side.** There, a measurement was joined to a claim
+it did not support. Here, a *fix* was joined to a justification it did not support — and a fix with a
+wrong reason is exactly the kind of thing that gets "confirmed" later by a test that cannot fail.
