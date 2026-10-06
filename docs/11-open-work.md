@@ -1697,3 +1697,40 @@ rather than a yes.
 
 It is worth keeping as a tool. The synthetic tests still matter — they isolate and they are fast — but
 the question "did this reach the music" needs the music.
+
+## 11.25 The sweep is now a tool, with the control built in
+
+`tools/impact_sweep.ps1` — four commands:
+
+```
+pwsh tools/impact_sweep.ps1 control        # sweep the SAME build twice: MUST report 0
+pwsh tools/impact_sweep.ps1 save    before # sweep now, keep it
+... make a change, rebuild ...
+pwsh tools/impact_sweep.ps1 compare before # which songs' audio actually changed
+pwsh tools/impact_sweep.ps1 list           # saved sweeps
+```
+
+`control` **exits 1** if the render is not deterministic, because without that check a difference could
+be nondeterminism and every comparison against it would be worthless. A full 90-song pass takes about
+four seconds, so the control costs nothing.
+
+**The PowerShell trap is designed out.** Every message goes through `Write-Host` and exactly one value
+goes on the pipeline, with a comment saying why — `Write-Output` inside a function returns through the
+pipeline, which is how a sweep once reported a count of 2 instead of 90 (§11.24.1). That trap has now
+cost two rounds; it should not cost a third.
+
+**Verified, and falsified:**
+
+| run | result |
+|---|---|
+| `control`, twice on the same build | **0 of 90** |
+| `compare` against its own baseline | **0 of 90** |
+| `0xD8` disabled, then `compare` | **11 of 90** |
+| restored, `compare` again | **0 of 90** |
+
+The eleven songs it named are **the same eleven** as §11.24's hand-run sweep, song for song — the same
+answer through a different code path, which is the most useful thing a second implementation can do.
+
+**This belongs in the routine for every synthesis change from now on.** The synthetic tests stay: they
+are fast, they isolate, and they can be falsified by disabling one thing. But "did this reach the
+music" needs the music, and it now costs four seconds to ask.
