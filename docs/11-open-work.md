@@ -4491,3 +4491,31 @@ graph of the envelope beside the A/D/S/R fields. Effect lanes separated by TABS 
 than stacked. The missing choir samples: `FF7PSF` holds ONE `.psflib` at 0.7 MB with 483 KB of sample
 data across 93 articulations, which is almost certainly a reduced set — the user should be asked to
 supply the full one.
+
+### 14.5 `--spu` traces START-UP, not the music - measured
+
+Running the driver for **2214 VBlanks** (1,000,000,000 instructions, ~37 seconds of emulation) produces
+**exactly the same trace as 4 VBlanks**:
+
+```
+SPU accesses: 375 (183 write(s))
+```
+
+The count does not move. Every write is initialisation: every voice's `startAddr` set once to 0x0200,
+`adsr1`/`adsr2` written once each as 0x0000, `pitch` once each as 0x3FFF, a two-block transfer at 0x0200,
+and then `0x1F801D8C = 0xFFFF` / `0x1F801D8E = 0xFFFF, 0x00FF` - **key off, all voices**. `repeatAddr`
+(0x1F801C0E) is never written at all.
+
+**So the driver initialises the SPU and then produces no further writes for 37 seconds of emulated time.**
+VBlanks are firing (2214 of them), so the interrupt is reaching the machine - but whatever drives the
+music engine is not happening in this emulator. **`--spu` answers questions about the driver's SET-UP and
+cannot answer questions about per-note behaviour.** Anyone reaching for it to settle an envelope or
+per-note loop question should know that before spending a round, as I just did.
+
+**What it did establish, and it stands:** the SPU's play address is 0x1000 for every voice, written once
+and never changed, and no repeat address is ever written - so `spuStart`/`spuLoop` are source offsets and
+the loop can only come from the block flags.
+
+**The consequence for the open "full strings" question: the ADSR comparison I intended is not available
+this way.** The next attempt should render audio and measure the ENVELOPE SHAPE directly - the level over
+time on a sustained note - rather than asking the driver what envelope it would have used.
