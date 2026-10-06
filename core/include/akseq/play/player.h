@@ -206,6 +206,11 @@ class Player {
   [[nodiscard]] std::uint64_t totalFrames() const noexcept { return totalFrames_; }
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return framesRendered_; }
   [[nodiscard]] std::uint64_t notesTriggered() const noexcept { return notesTriggered_; }
+  // How many note-offs the render applied. A SLUR IS ONE VOICE, so a slurred pair must end ONCE: the
+  // note being bent away from has its note-off retargeted to the end of the chain rather than being left
+  // to fire. Without this counter the difference is inaudible to a test that only counts note-ONS, which
+  // is how the cut below shipped.
+  [[nodiscard]] std::uint64_t notesEnded() const noexcept { return notesEnded_; }
   // Notes played through a drum kit rather than as a pitched instrument. Counted so "drums work"
   // can be checked rather than assumed - a drum path that silently falls through sounds plausible
   // and is wrong.
@@ -503,6 +508,7 @@ class Player {
   std::atomic<std::uint64_t> framesRendered_{0};
   std::uint64_t totalFrames_ = 0;
   std::uint64_t notesTriggered_ = 0;
+  std::uint64_t notesEnded_ = 0;
   std::uint64_t drumNotes_ = 0;
   std::uint64_t cuesApplied_ = 0;
   std::atomic<bool> finished_{false};

@@ -737,13 +737,27 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       }
       if (e.category == Category::Note && e.key >= 0) {
         const std::int32_t hold = std::max(e.duration, 1);
+        const bool slurred = slurOfTrack[t] && prevNoteEndOfTrack[t] >= e.tick;
         Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
-        noteOn.slur = slurOfTrack[t] && prevNoteEndOfTrack[t] >= e.tick;
+        noteOn.slur = slurred;
         cues_.push_back(noteOn);
-        cues_.push_back(Cue{frameOf(e.tick + hold), CueKind::NoteOff, track, e.key, 0});
+        // A SLUR IS ONE VOICE, SO IT GETS ONE NOTE-OFF. The note-off already scheduled for the note
+        // being slurred away from is RETARGETED to the end of this note, and no second one is pushed.
+        //
+        // Without this the previous note's own note-off still arrived - on the slurred note's own frame,
+        // or before it - and CUT the voice the slur had just bent. The mechanism counted as working
+        // because a slurred note does not retrigger, which is exactly what the test checked; what it
+        // SOUNDED like was the note being cut. Reported against "Still More Fighting", where the dguit
+        // line slurs and the note dies instead of carrying: a test that only counts note-ons cannot see a
+        // note-off that should not be there.
+        if (slurred && pendingNoteOff[track] < cues_.size()) {
+          cues_[pendingNoteOff[track]].frame = frameOf(e.tick + hold);
+          cues_[pendingNoteOff[track]].a = e.key;
+        } else {
+          cues_.push_back(Cue{frameOf(e.tick + hold), CueKind::NoteOff, track, e.key, 0});
+          pendingNoteOff[track] = cues_.size() - 1;
+        }
         prevNoteEndOfTrack[t] = e.tick + hold;
-        // Remember where this track's pending note-off is, so a tie can push it later.
-        pendingNoteOff[track] = cues_.size() - 1;
       } else if (e.category == Category::Tie && pendingNoteOff[track] < cues_.size()) {
         // A TIE HAS NO SOUND OF ITS OWN: it extends the note before it by its own delta. The
         // decoder gives it its own category and the player only handled Category::Note, so every
@@ -888,6 +902,7 @@ void Player::applyRewind() noexcept {
   elapsedFrames_ = 0;
   finished_ = false;
   notesTriggered_ = 0;
+  notesEnded_ = 0;
   cuesApplied_ = 0;
   // Per-track state is part of "the song from the start" too. Leaving it alone meant a rewind kept
   // whatever program, volume, pan and envelope the END of the song had left behind, and the music
@@ -1284,6 +1299,7 @@ void Player::apply(const Cue& cue) noexcept {
     }
     case CueKind::NoteOff:
       voice.keyOff();
+      ++notesEnded_;
       break;
     case CueKind::Volume: {
       // Volume x Expression, then scaled to the chip's unity. AKAO's 0xA3 and 0xA8 are separate

@@ -234,7 +234,16 @@ $steps = @(
        if ($n -lt 2) { throw "the instruments tab listed $n rows; it should list the bank's articulations" }
      } },
   @{ n = "tab sequencer"; f = {
-       [Smoke]::Click($h, 100, 72); Start-Sleep -Milliseconds 900
+       # RETRY THE TAB CLICK. A single click here left the tab unchanged often enough that the list was
+       # still visible - and because the previous version of this step only counted rows, and LB_GETCOUNT
+       # answers for a HIDDEN listbox, it passed while the tab had never switched. The failure then
+       # appeared much later as "the click did not even move the listbox selection", pointing at the
+       # click instead of at the tab. Retry until the list is actually hidden, then assert.
+       for ($i = 0; $i -lt 12 -and [Smoke]::IsWindowVisible($list); $i++) {
+         [Smoke]::Click($h, 100, 72)
+         Start-Sleep -Milliseconds 250
+       }
+       Start-Sleep -Milliseconds 400
        # The SEQUENCER tab deliberately has NO list: the arrangement pane already puts every channel on
        # its own row, so a second numbered list of the same tracks was duplication and the user asked
        # for it to go. Hiding it also has to be checked, because a list that is merely empty but still
@@ -247,8 +256,14 @@ $steps = @(
   @{ n = "tab songs again"; f = {
        [Smoke]::Click($h, 100, 20); Start-Sleep -Milliseconds 900
        $n = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)
-       Write-Output "smoke:   songs tab lists $n rows"
+       # VISIBLE, not merely populated. LB_GETCOUNT answers for a hidden listbox, so asserting the row
+       # count here passed while the list was still hidden by the SEQUENCER tab - and the failure did not
+       # appear until much later, as "the click did not even move the listbox selection", which pointed
+       # at the click instead of at the tab that never switched back.
+       $vis = [Smoke]::IsWindowVisible($list)
+       Write-Output "smoke:   songs tab lists $n rows, visible=$vis"
        if ($n -lt 1) { throw "the songs tab listed $n rows after switching back" }
+       if (-not $vis) { throw "the songs tab did not bring the list back; it is still hidden" }
      } }
 )
 
@@ -304,6 +319,18 @@ $headerClickOk = $true
 #     correctly left the title unchanged;
 #   * a fixed y=480, which is item 24 - past the end of a 12-song copy - so the click landed below the
 #     last row and the application correctly ignored it.
+# THE PRECONDITION THE CLICK DEPENDS ON. The list has to be VISIBLE to be clicked, and the SONGS tab is
+# what shows it - so if it is not visible here, switch to that tab and re-check rather than clicking into
+# a hidden control and reporting that the click did nothing.
+for ($i = 0; $i -lt 20 -and -not [Smoke]::IsWindowVisible($list); $i++) {
+  [Smoke]::Click($h, 100, 20)
+  Start-Sleep -Milliseconds 250
+}
+if (-not [Smoke]::IsWindowVisible($list)) {
+  Write-Output "smoke: FAIL -- the song list is not visible, so nothing can be clicked in it"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 1
+}
 $count = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)      # LB_GETCOUNT
 $current = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)    # LB_GETCURSEL
 $itemHeight = [int][Smoke]::SendMessage($list, 0x01A1, [IntPtr]0, [IntPtr]0) # LB_GETITEMHEIGHT
@@ -323,6 +350,13 @@ $startHeader = HeaderHash $h
 # proxy that fails under load - which is how this script produced three different symptoms across three
 # runs of the same build. SendMessage is processed by the application, so reading the selection back is
 # a real answer rather than a guess; the click is re-sent if it has not taken.
+#
+# THE SCROLL IS RE-APPLIED BEFORE EVERY RETRY, and that is the fix for the flake this step had. It used
+# to be set once, above the loop - but the application rebuilds the list when the model changes, and a
+# rebuild resets the top index. So the target row drifted away from the top, every retry aimed at the
+# same y and hit whatever was there instead, and the step failed with "the click did not even move the
+# listbox selection" at roughly one run in four. The retry was retrying the click without restoring the
+# condition the click depended on, which is not a retry.
 $nowSelected = $current
 $headerAfter = $startHeader
 for ($i = 0; $i -lt 40; $i++) {
@@ -330,7 +364,11 @@ for ($i = 0; $i -lt 40; $i++) {
   $nowSelected = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)
   $headerAfter = HeaderHash $h
   if ($nowSelected -eq $targetItem -and $headerAfter -ne $startHeader) { break }
-  if ($nowSelected -ne $targetItem -and ($i % 8) -eq 7) { [Smoke]::ClickList($list, 70, $targetY) }
+  if ($nowSelected -ne $targetItem -and ($i % 8) -eq 7) {
+    [void][Smoke]::SendMessage($list, 0x0197, [IntPtr]$targetItem, [IntPtr]0)  # LB_SETTOPINDEX
+    Start-Sleep -Milliseconds 120
+    [Smoke]::ClickList($list, 70, $targetY)
+  }
 }
 Write-Output "smoke: $count songs; was showing $current, clicked item $targetItem (y=$targetY), now $nowSelected"
 Write-Output "smoke: header before $startHeader"

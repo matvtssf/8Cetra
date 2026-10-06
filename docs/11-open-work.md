@@ -2894,3 +2894,76 @@ here, and it is worth doing before any more GUI work is trusted to this gate.
 **Zero warnings.** The one the build reported was mine and the same family as before -
 `declaration of 'height' hides previous local declaration` - caught by the clean-rebuild check rather
 than by the compiler alone.
+
+## 11.50 The legato WAS broken on real music, and the test could not see it
+
+The user reported it directly: *"I also already know your legato doesn't work, Still More Fighting if you
+play it, you can hear the legato that plays in dguit cuts the note instead of playing it properly."*
+
+**They were right, and §11.48's three green checks were not wrong so much as blind.** That test counted
+**note-ons**, and a slurred note correctly does not retrigger - so it passed while the sound was wrong.
+What it could not see is a note-off that should not be there.
+
+**A slur is ONE VOICE, so it must have ONE note-off.** The cue build pushed a note-off for every note,
+including the one being slurred away from - so that note-off arrived on the slurred note's own frame and
+**cut the voice the slur had just bent**. The fix retargets the sounding note's note-off to the end of
+the chain and pushes no second one.
+
+### 11.50.1 Measured on the song the user named
+
+```
+120 Still More Fighting — 38 SlurOn events
+  with the fix:   924A2C2623932BCE
+  without:        EB45A9555248C87B     -> DIFFERENT
+```
+
+The A/B flips **only** the retarget, so the difference is the fix and nothing else. This is the check
+that was missing at §11.48: a mechanism proven on a synthetic pair, and no confirmation that it changed
+what a real song sounds like. **Same gap as the 35-of-90 rounds.**
+
+**`notesEnded()` was added for this.** Counting note-ons cannot see a note-off that should not exist;
+counting note-offs can:
+
+| case | triggered | ended |
+|---|---|---|
+| two plain notes | 2 | 2 |
+| a slurred pair | 1 | **1** |
+
+`playback_window` is now **87 checks**.
+
+### 11.50.2 Three rounds of guessing, because the gate hid its own error
+
+The flake was chased for three rounds on inference. The actual message took one command to see, and the
+reason it was invisible is worth recording:
+
+**`verify_both.ps1` filtered the smoke output for the literal string `FAIL`.** A step that **throws**
+prints no FAIL line - it prints a PowerShell exception - so a failing gate printed *"the GUI smoke test
+failed"* and **nothing else**. Every diagnosis in those rounds was made without the message.
+
+**And I made it worse myself**: my own `Select-Object -Last 4` was cutting off the lines the gate did
+print.
+
+Two real bugs were found once the tail was shown:
+
+1. **The gate drove the WRONG BINARY.** It printed *"GUI smoke test (the Release binary)"* while calling
+   the script with no `-Exe`, and that script **defaults to `build-verify-debug`**. A mislabelled gate is
+   worse than a slow one.
+2. **My fix for that passed an ABSOLUTE path**, and the smoke script resolves its `-Exe` against its own
+   root - so it looked for `C:\...\C:\...\build-verify-release\app\akseq.exe` and reported **no such
+   executable**. My own bug, introduced while fixing the first one, and invisible for the same reason.
+
+The remaining flake was a **tab click that did not switch tabs**, which left the list visible. The step
+that should have caught it asserted a **row count**, and **`LB_GETCOUNT` answers for a hidden listbox** -
+so it passed while the tab had never changed, and the failure surfaced later as *"the click did not even
+move the listbox selection"*, pointing at the wrong thing entirely. The step now retries the click until
+the list is actually hidden.
+
+**The gate prints the smoke output's tail now, and passes.**
+
+### 11.50.3 Still outstanding
+
+* the user's three UI changes: move the file list below the song-name pane and shorten it, move the
+  Folder button onto the Song list tab, and let the reverb ring out on stop or pause;
+* the smoke test still spends 7 of its 53 steps on the inline tempo field, one per bug fixed rather than
+  on the space of outcomes, and none of the features added since - loop blocks, slurs, the instrument
+  panel - are covered by it at all.

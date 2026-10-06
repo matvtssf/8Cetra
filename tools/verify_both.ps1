@@ -112,13 +112,19 @@ $smoke = Join-Path $repo 'tools\smoke_app.ps1'
 if (-not (Test-Path $smoke)) {
   $failures += 'the GUI smoke test script is missing'
 } else {
-  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" 2>&1"
+  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" `"build-verify-release\app\akseq.exe`" 2>&1"
   $code = $LASTEXITCODE
   $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' |
     ForEach-Object { Write-Host "  $_" }
   if ($code -ne 0) {
     $failures += "the GUI smoke test failed (exit $code)"
-    $output | Select-String -Pattern 'FAIL' | Select-Object -First 6 | ForEach-Object { Write-Host "    $_" }
+    # THE TAIL, NOT A SEARCH FOR THE WORD "FAIL". A step that THROWS prints no FAIL line at all - it
+    # prints a PowerShell exception - so filtering the output for 'FAIL' showed nothing and the gate
+    # reported only "the GUI smoke test failed". Every diagnosis in the two rounds before this one was
+    # made without the actual message, which is the whole reason they were guesses.
+    $tail = @($output) | Where-Object { "$_".Trim().Length -gt 0 } | Select-Object -Last 10
+    if ($tail.Count -eq 0) { Write-Host "    (the smoke script produced no output at all)" }
+    $tail | ForEach-Object { Write-Host "    $_" }
   }
 }
 

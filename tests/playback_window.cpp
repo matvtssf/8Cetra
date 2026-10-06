@@ -260,6 +260,16 @@ Sequence slurSequence(bool slurOn, bool slurOff) {
   return seq;
 }
 
+int notesEndedIn(const Sequence& sequence) {
+  akseq::play::PlayerOptions opts;
+  opts.playbackSeconds = 0.0;
+  opts.fadeSeconds = 0.0;
+  akseq::play::Player player(sequence, opts);
+  std::vector<std::int16_t> buffer(44100 * 2 * 2, 0);
+  player.render(buffer.data(), 44100 * 2);
+  return static_cast<int>(player.notesEnded());
+}
+
 int notesTriggeredIn(const Sequence& sequence) {
   akseq::play::PlayerOptions opts;
   opts.playbackSeconds = 0.0;
@@ -1462,6 +1472,12 @@ int main() {
         "a slurred second note does NOT retrigger - it bends the sounding voice");
   check(notesTriggeredIn(slurSequence(true, true)) == 2,
         "SlurOff restores retriggering, so the flag is really read per note");
+  // THE CHECK THAT WAS MISSING, and the reason the cut shipped. Counting note-ons cannot see a note-off
+  // that should not be there; counting note-offs can. A slur is ONE VOICE from the first note to the
+  // last, so the pair must END once - a second note-off is the voice being cut.
+  check(notesEndedIn(slurSequence(false, false)) == 2, "two plain notes end twice");
+  check(notesEndedIn(slurSequence(true, false)) == 1,
+        "a slurred pair ends ONCE - the note-off is retargeted, not left to cut the voice");
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
