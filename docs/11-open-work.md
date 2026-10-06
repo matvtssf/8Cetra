@@ -314,8 +314,15 @@ restoring an experiment, always.
 - **The vibrato depth rule is documented, not guessed**: bit 7 of the depth byte selects the range
   (±50 cents or ±700 cents) and the low seven bits scale within it. This project previously read it as
   sixteenths of a semitone, which made it about **sixteen times too deep**.
-- **`0xDD`/`0xDE` are contested**: akao2mml's FF7 section calls them **LFO effective time**; vgmtrans
-  calls them **depth fade**. Unresolved, and recorded as unresolved.
+- **`0xDD`/`0xDE` are RESOLVED as depth fades, on evidence this project had already recorded
+  elsewhere.** akao2mml's FF7 section calls them **LFO effective time**; vgmtrans calls them **depth
+  fade**. That was written down as contested and left there. But
+  [08-playback-fidelity.md](08-playback-fidelity.md) §8 records their operands as **`(36, 0)` in all 14
+  events** — a **from → to range**, which is what a fade is and is not what a duration is. A duration
+  would be one value; an LFO's "effective time" would not be a pair ending at zero.
+  **So they are `VibratoDepthFade` and `TremoloDepthFade`, exactly as the decoder has always named
+  them**, and the 14/14 pairing recorded in §11.14 is the same fact from another angle: a fade has to be
+  started and then stopped. **The only thing unresolved was which document was believed.**
 
 ### 11.4.2 The same mistake three times: the measurement was right, the comparison was wrong
 
@@ -1005,7 +1012,7 @@ opcodes this file has been listing as "decoded but not synthesised" it settles t
 | `0xAC` `0xC4` `0xC5` `0xCE` `0xCF` | NoiseClock, NoiseOn, NoiseOff, NoiseOnDelay, NoiseDelayToggle | **none — absent** |
 | `0xD2` `0xD3` | PitchModOnDelay, PitchModDelayToggle | **none — absent** |
 | `0xC6` / `0xC7` | PitchModOn / PitchModOff | **1 / 1** |
-| `0xDD` / `0xDE` | unresolved (LFO time, or depth fade) | **14 / 14** |
+| `0xDD` / `0xDE` | VibratoDepthFade / TremoloDepthFade — **RESOLVED**, see 11.4.1 | **14 / 14** |
 
 **Noise appears in none of the 90 songs.** The synthesis was never missing anything on this material,
 and "noise is decoded but not synthesised" should stop being carried as an open item — it is not a gap,
@@ -1017,9 +1024,10 @@ were a defect.
 in 90, and a recognisable one, so it is worth doing eventually — but it is a much smaller thing than
 the open-work list implied.
 
-**`0xDD` and `0xDE` are always paired, 14 and 14**, which fits both readings on record (either "LFO
-effective time" or "depth fade" would be enabled and then turned off) so it does not resolve them. It
-is a new fact about them, not an answer.
+**`0xDD` and `0xDE` are always paired, 14 and 14**, and combined with the operands recorded in
+[08-playback-fidelity.md](08-playback-fidelity.md) §8 as **`(36, 0)` in every event**, that pairing is
+a third piece of evidence that they are **depth fades**: a fade is started and then stopped, and its
+operands are a from → to range rather than a duration. **Resolved** — see §11.4.1.
 
 **And a lesson about the shape of the list**: "decoded but not synthesised" reads like a defect, and two
 of the three items under it cost nothing at all. A census took one command and would have said so many
