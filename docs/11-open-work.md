@@ -4691,3 +4691,36 @@ was a layer ABOVE every one of them: an indirection between "which program" and 
 probe was aimed at. **When every candidate comes back clean, the thing to question is not the next
 candidate but the LEVEL you are searching at.** Every measurement below the indirection told the truth -
 that the code below it was fine.
+
+### 15.8 THE MISSING STEP IS THE KEY-RANGE TEST, NOT THE PROGRAM NUMBER
+
+Reading `AkaoColl::loadMain` again for what it does rather than for the envelope:
+
+```
+for (auto *vgminstr : instrset->instrs())          // program -> INSTRUMENT, by NUMBER
+  for (auto *vgmregion : instr->regions()) {       //      -> REGION - AND THIS IS THE MISSING STEP
+    auto itArt = artIdToArtMap.find(rgn->artNum);  //      -> rgn->artNum IS THE ARTICULATION
+```
+
+**The articulation is named by the region's `artNum`. It is NOT the program number.** And the region is
+chosen **BY KEY** - that is what `AkaoRgn::keyLow`/`keyHigh` exist for, and what `loadRgn` reads at `+0x01`
+and `+0x02` of each 8-byte region record.
+
+**AND `artId == index` HOLDS FOR FF7, which is why the modulo was never obviously insane.**
+`mapSampleCollections` sets `artId = sampcoll->starting_art_id + i`, and FF7 has ONE sample collection with
+`starting_art_id = 0` and 93 articulations - so articulation IDs ARE 0..92 and `program % 93` lands on a
+real articulation every time. **It just is not the RIGHT one**, because the route the format defines is:
+
+**program -> instrument -> REGION CHOSEN BY KEY -> that region's artNum -> sample, loop and envelope.**
+
+**SO THE FIX IS TWO STEPS, NOT ONE:**
+1. Parse the instruments and their region lists, and record each region's `artNum`, `keyLow`, `keyHigh`,
+   `attackRate`, `sustainRate`, `sustainMode`, `releaseRate`.
+2. On a note, select the region whose `keyLow <= key <= keyHigh` for the program's instrument, and use ITS
+   `artNum` to pick the articulation. **That replaces `program % articulationCount()` and is the sample
+   fix.** The region's rate fields are the envelope fix, and they come free with the same parse.
+
+**THE ONE REMAINING UNKNOWN IS WHERE THE INSTRUMENT DATA IS, NOT WHAT TO DO WITH IT.** 15.6 proved it is
+not a 16-entry pointer table in the song's overlay, so it is on the `custom_instrument_addresses` path -
+and that address collection is built somewhere other than `AkaoFormat.cpp`, which contains only
+`mapSampleCollections` and `loadMain` and no construction of `AkaoInstrDatLocation` at all.
