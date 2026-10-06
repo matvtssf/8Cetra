@@ -26,24 +26,33 @@ rather than from an illustration.
 |---|---|
 | spans: where modulation is on, per track | **done** — `edit::modulationSpans`, validated against all 90 songs by `psfinfo --modulation` |
 | badges on the arrangement rows | **done and seen on screen** — green for vibrato, grey notches for off |
-| badge click | **done** — reports delay, rate, shape and depth |
+| badge click | **done** — opens the modal |
 | editable settings | **done** — `edit::setModulation` rewrites the operands in place |
-| **the modal window itself** | **not started** |
+| **the modal window** | **done and seen on screen** |
 
-The editable half was done before the window deliberately: writing a setting back is the part that can
-be wrong in a way no window would reveal. `setModulation` returns false and changes **nothing** when the
-span's event indices are missing or point at the wrong opcode, because writing operands over whatever
-event happened to sit at an index would corrupt a stream that still encodes and still plays — the worst
-kind of wrong. 35 checks cover it, including that an edit adds and removes no event and changes no
-operand count, so the encoder still reproduces the rest of the stream.
+The modal is drawn as an **overlay in the main window**, not as a second `HWND`. It has to block the
+arrangement pane's own clicks to be modal at all, and consuming them in the existing mouse handler is
+both less code and harder to get wrong than a nested message loop. While it is open it owns the mouse
+and the keyboard; Escape or the Close button dismisses it.
 
-What the window still needs:
+**The curve is the driver's own waveform, not an illustration of one.** `LfoForm::value()` reads the
+table the FF7 driver ships, so what is plotted is what will be played — and the difference is visible.
+Pressing `shape` + on a span using shape 6 redraws it as shape 7, and the picture goes from a sine that
+**grows from small to full amplitude** to a **constant full sine**. That is exactly what the two forms
+are, and it is visible rather than asserted.
 
-- a popup drawn from `LfoForm::value()`, which is the driver's own waveform rather than an illustration;
-- the four settings as text, wired to `setModulation`, then committed through the app's existing
-  `applyModelChange` so an edit joins the undo stack like every other edit.
+Each setting has a decrement and an increment. A change goes through `setModulation` and then
+`applyModelChange`, so it joins the undo stack and the badges follow it like every other edit. It is not
+a length-changing edit: the operands are inline, so no byte moves and no shift is needed.
 
-Not started.
+**Deliberately done in this order.** The editable half came before the window because writing a setting
+back is the part that can be wrong in a way no window would reveal. `setModulation` returns false and
+changes **nothing** when the span's event indices are missing or point at the wrong opcode, because
+writing operands over whatever event happened to sit at an index would corrupt a stream that still
+encodes and still plays — the worst kind of wrong.
+
+Still open on this request: nothing. The badges, the click, the modal, the picture and the editing are
+all in and seen working.
 
 ## 11.2 Requested: repeated regions shown as blocks with a repeat count
 

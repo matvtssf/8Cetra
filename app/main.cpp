@@ -214,6 +214,24 @@ struct AppState {
     bool isEnd = false;  // true for the badge where it is switched OFF
   };
   std::vector<ModulationBadge> modulationBadges;
+  // The modulation modal.
+  //
+  // Drawn as an overlay in this same window rather than as a second HWND. It has to block the
+  // arrangement pane's own clicks to be modal at all, and consuming them in the existing mouse handler
+  // is both less code and harder to get wrong than a nested message loop. The rectangles are written by
+  // the drawing code and read by the click handler, so what is on screen is what responds.
+  struct ModModal {
+    bool open = false;
+    std::size_t span = 0;
+    RECT panel{};
+    RECT shapeArea{};          // where the waveform is plotted
+    // Four settings, each with a decrement and an increment. Order: delay, rate, shape, depth.
+    static constexpr int kSettings = 4;
+    RECT minus[kSettings]{};
+    RECT plus[kSettings]{};
+    RECT close{};
+  };
+  ModModal modModal;
   std::vector<bool> rowSelected;      // one per track; which regions the lower pane draws
   RECT arrangementPane{};             // written by paneRects(), read by drawing AND hit-testing
   RECT notationPane{};
@@ -2259,6 +2277,156 @@ void drawApp(HWND hwnd, HDC target) {
 
 }
 
+// --- the modulation modal ---------------------------------------------------------------------
+//
+// A picture of the modulator and its four settings, each with a decrement and an increment.
+//
+// The curve is the driver's OWN waveform, not an illustration of one: LfoForm::value() reads the table
+// the FF7 driver ships, so what is plotted is what will be played. For shape 6 - the one 1065 of the
+// 1114 spans in the set select - that means the amplitude ramp is visible as it happens, which a plain
+// sine would not show.
+//
+// Drawn as an overlay in the main window rather than as a second HWND. See AppState::ModModal.
+void drawModulationModal(HDC dc) {
+  auto& m = g_app.modModal;
+  if (!m.open) return;
+  if (m.span >= g_app.modulation.size()) {
+    m.open = false;
+    return;
+  }
+  const auto& span = g_app.modulation[m.span];
+
+  RECT client{};
+  GetClientRect(g_app.window, &client);
+  const int w = 440;
+  const int h = 300;
+  const int left = (client.right - w) / 2;
+  const int top = (client.bottom - h) / 2;
+  m.panel = RECT{left, top, left + w, top + h};
+
+  HBRUSH panel = CreateSolidBrush(RGB(24, 27, 34));
+  FillRect(dc, &m.panel, panel);
+  DeleteObject(panel);
+
+  HBRUSH border = CreateSolidBrush(RGB(120, 150, 200));
+  RECT edge{left, top, left + w, top + 1};
+  FillRect(dc, &edge, border);
+  edge = RECT{left, top + h - 1, left + w, top + h};
+  FillRect(dc, &edge, border);
+  edge = RECT{left, top, left + 1, top + h};
+  FillRect(dc, &edge, border);
+  edge = RECT{left + w - 1, top, left + w, top + h};
+  FillRect(dc, &edge, border);
+  DeleteObject(border);
+
+  HFONT font = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                           uiFace());
+  HGDIOBJ oldFont = SelectObject(dc, font);
+  SetBkMode(dc, TRANSPARENT);
+
+  wchar_t heading[128];
+  std::swprintf(heading, 128, L"%s  -  track %u  -  tick %d",
+                span.isTremolo ? L"Tremolo" : L"Vibrato", static_cast<unsigned>(span.track) + 1,
+                span.startTick);
+  SetTextColor(dc, RGB(226, 232, 242));
+  RECT head{left + 14, top + 10, left + w - 14, top + 32};
+  DrawTextW(dc, heading, -1, &head, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+  // The waveform. Two cycles of the form, which for the ramping shapes shows the ramp on the first
+  // pass and the sustain after it - the behaviour these tables exist to capture.
+  m.shapeArea = RECT{left + 14, top + 40, left + w - 14, top + 40 + 110};
+  HBRUSH back = CreateSolidBrush(RGB(14, 16, 22));
+  FillRect(dc, &m.shapeArea, back);
+  DeleteObject(back);
+  const int midY = (m.shapeArea.top + m.shapeArea.bottom) / 2;
+  HPEN axis = CreatePen(PS_SOLID, 1, RGB(60, 68, 84));
+  HGDIOBJ oldPen = SelectObject(dc, axis);
+  MoveToEx(dc, m.shapeArea.left, midY, nullptr);
+  LineTo(dc, m.shapeArea.right, midY);
+  DeleteObject(axis);
+
+  const akseq::play::LfoForm* form = akseq::edit::spanShape(span);
+  if (form != nullptr && form->count > 3) {
+    const std::size_t loopLength = form->count - 3 - form->loopStart;
+    const std::size_t samples = loopLength > 0 ? std::min<std::size_t>(loopLength * 2, 512) : 0;
+    // The first pass plays the whole form, including any ramp; after that it loops. Sampling the form
+    // rather than the loop is what makes the ramp visible.
+    const std::size_t span_ = form->count - 3;
+    const int width = m.shapeArea.right - m.shapeArea.left - 1;
+    const int half = (m.shapeArea.bottom - m.shapeArea.top) / 2 - 4;
+    HPEN curve = CreatePen(PS_SOLID, 1, span.isTremolo ? RGB(226, 176, 96) : RGB(150, 226, 170));
+    SelectObject(dc, curve);
+    bool started = false;
+    for (std::size_t i = 0; i < samples; ++i) {
+      const std::size_t step = i < span_ ? i : form->loopStart + ((i - span_) % std::max<std::size_t>(loopLength, 1));
+      const int v = form->values[step < form->count ? step : form->count - 1];
+      const int x = m.shapeArea.left + static_cast<int>(static_cast<double>(i) / samples * width);
+      const int y = midY - static_cast<int>(static_cast<double>(v) / 32768.0 * half);
+      if (!started) {
+        MoveToEx(dc, x, y, nullptr);
+        started = true;
+      } else {
+        LineTo(dc, x, y);
+      }
+    }
+    SelectObject(dc, oldPen);
+    DeleteObject(curve);
+  } else {
+    SetTextColor(dc, RGB(200, 160, 140));
+    RECT none{left + 20, midY - 10, left + w - 20, midY + 10};
+    DrawTextW(dc, L"shape not carried by this build", -1, &none, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+  }
+
+  // The settings. Each row is: label, value, then minus and plus buttons.
+  const wchar_t* labels[AppState::ModModal::kSettings] = {L"delay", L"rate", L"shape", L"depth"};
+  const int values[AppState::ModModal::kSettings] = {span.delay, span.rate, span.shape, span.depth};
+  const int rowTop = m.shapeArea.bottom + 12;
+  const int rowHeight = 26;
+  for (int i = 0; i < AppState::ModModal::kSettings; ++i) {
+    const int y = rowTop + i * rowHeight;
+    wchar_t line[96];
+    std::swprintf(line, 96, L"%s", labels[i]);
+    SetTextColor(dc, RGB(170, 180, 196));
+    RECT lr{left + 20, y, left + 110, y + rowHeight};
+    DrawTextW(dc, line, -1, &lr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+    std::swprintf(line, 96, L"%d", values[i]);
+    SetTextColor(dc, RGB(226, 232, 242));
+    RECT vr{left + 112, y, left + 190, y + rowHeight};
+    DrawTextW(dc, line, -1, &vr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+
+    m.minus[i] = RECT{left + 202, y + 3, left + 228, y + rowHeight - 3};
+    m.plus[i] = RECT{left + 234, y + 3, left + 260, y + rowHeight - 3};
+    HBRUSH button = CreateSolidBrush(RGB(44, 50, 64));
+    FillRect(dc, &m.minus[i], button);
+    FillRect(dc, &m.plus[i], button);
+    DeleteObject(button);
+    SetTextColor(dc, RGB(210, 218, 232));
+    RECT mr = m.minus[i];
+    DrawTextW(dc, L"-", -1, &mr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    RECT pr = m.plus[i];
+    DrawTextW(dc, L"+", -1, &pr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  }
+
+  // The hint, and the close button.
+  m.close = RECT{left + w - 84, top + h - 34, left + w - 14, top + h - 12};
+  HBRUSH closeBrush = CreateSolidBrush(RGB(52, 58, 74));
+  FillRect(dc, &m.close, closeBrush);
+  DeleteObject(closeBrush);
+  SetTextColor(dc, RGB(226, 232, 242));
+  RECT cr = m.close;
+  DrawTextW(dc, L"Close", -1, &cr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+  SetTextColor(dc, RGB(140, 150, 168));
+  RECT hint{left + 16, top + h - 34, left + w - 96, top + h - 12};
+  DrawTextW(dc, L"Escape closes.  Changes apply immediately.", -1, &hint,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+  SelectObject(dc, oldFont);
+  DeleteObject(font);
+}
+
 void paintWindow(HWND hwnd) {
   PAINTSTRUCT ps{};
   HDC dc = BeginPaint(hwnd, &ps);
@@ -2272,6 +2440,9 @@ void paintWindow(HWND hwnd) {
   HGDIOBJ oldBitmap = SelectObject(mem, bitmap);
 
   drawApp(hwnd, mem);
+
+  // The modal last, so it sits over everything the app drew.
+  drawModulationModal(mem);
 
   BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
 
@@ -2509,6 +2680,63 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      // THE MODAL OWNS THE MOUSE WHILE IT IS OPEN. That is what makes it modal: without consuming
+      // every click here, pressing a button would also select a track or move the playhead behind the
+      // panel, and the modal would be a picture rather than a dialogue.
+      if (g_app.modModal.open) {
+        auto& m = g_app.modModal;
+        auto inside = [&](const RECT& r) {
+          return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        };
+        if (inside(m.close) || !inside(m.panel)) {
+          m.open = false;
+        } else if (m.span < g_app.modulation.size()) {
+          const auto& span = g_app.modulation[m.span];
+          // A step per setting, small enough to be usable and large enough to hear. The delay is in
+          // ticks, the depth is a byte whose top bit selects the range, and the shape wraps over the
+          // driver's sixteen forms.
+          int delay = span.delay;
+          int rate = span.rate;
+          int shape = span.shape;
+          int depth = span.depth;
+          bool changed = false;
+          for (int i = 0; i < AppState::ModModal::kSettings; ++i) {
+            const int step = inside(m.plus[i]) ? 1 : (inside(m.minus[i]) ? -1 : 0);
+            if (step == 0) continue;
+            changed = true;
+            switch (i) {
+              case 0: delay = std::clamp(delay + step * 8, 0, 255); break;
+              case 1: rate = std::clamp(rate + step, 0, 255); break;
+              case 2: shape = (shape + step + 16) % 16; break;
+              case 3: depth = std::clamp(depth + step, 0, 255); break;
+              default: break;
+            }
+          }
+          if (changed) {
+            if (akseq::edit::setModulation(g_app.seq, span, delay, rate, shape, depth)) {
+              // Through applyModelChange, so this edit joins the undo stack and the badges follow it
+              // exactly like every other edit. Not a length-changing edit: the operands are inline, so
+              // no byte moves.
+              applyModelChange("modulation");
+              // The spans were recomputed, so the modal must point at the same one by position rather
+              // than keep an index that may now mean a different span.
+              const auto after = akseq::edit::modulationSpans(g_app.seq);
+              for (std::size_t i = 0; i < after.size(); ++i) {
+                if (after[i].track == span.track && after[i].startTick == span.startTick &&
+                    after[i].isTremolo == span.isTremolo) {
+                  g_app.modModal.span = i;
+                  break;
+                }
+              }
+              showStatus("modulation changed");
+            } else {
+              showStatus("this modulation cannot be changed here");
+            }
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       const Panes panes = paneRects(hwnd);
       auto hit = [&](const RECT& r) {
         return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -2696,6 +2924,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                         span.shape, span.depth,
                         span.depth == 0 ? "  (no depth: modulates nothing)" : "");
           showStatus(buffer);
+          // And open the modal, which is what the user asked a badge to do: the status line is a
+          // one-line summary, the modal is the picture and the editable settings.
+          g_app.modModal.open = true;
+          g_app.modModal.span = badge.span;
           consumedByBadge = true;
           break;
         }
@@ -2955,6 +3187,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // Inline tempo entry. WM_CHAR rather than WM_KEYDOWN because this is text, and going through
       // TranslateMessage means the field accepts whatever the keyboard layout produces rather than
       // assuming a US one.
+      if (g_app.modModal.open && wParam == VK_ESCAPE) {
+        g_app.modModal.open = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.editingTempo) {
         const wchar_t ch = static_cast<wchar_t>(wParam);
         if (ch == L'\r' || ch == L'\n') {
@@ -2974,9 +3211,20 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_KEYDOWN: {
+      // The modal owns the keyboard while it is open, and Escape closes it.
+      if (g_app.modModal.open && wParam == VK_ESCAPE) {
+        g_app.modModal.open = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       // While the tempo field is being typed into it owns the keyboard: otherwise [ and ] would
       // transpose the song behind the entry, and a stray Space would start playback in the middle of
       // typing a number.
+      if (g_app.modModal.open && wParam == VK_ESCAPE) {
+        g_app.modModal.open = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.editingTempo) {
         if (wParam == VK_RETURN) {
           commitTempoEntry();
