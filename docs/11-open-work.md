@@ -796,9 +796,24 @@ line of the length-changing path, which inserts and deletes use. So dragging a n
 `history 1 back / 0 fwd` and a bright Undo, while `dirty` stayed false — which is why **Export PSF was
 drawn grey with an edit pending**.
 
-**Bug two: the click handler never checked `dirty`.** `hit(exportRect)` called `exportEdited()`
-unconditionally, so the greyed button **wrote a file anyway**. That is why an export appeared to work
-after an edit: it was working all along, and the grey was a lie.
+**Bug two: I WAS WRONG ABOUT THIS ONE, and checking rather than assuming is what showed it.**
+`hit(exportRect)` does call `exportEdited()` without a guard — but **`exportEdited` guards itself**,
+at the top:
+
+```cpp
+void exportEdited() {
+  if (!g_app.loaded) return;
+  if (!g_app.dirty) { showStatus(tr("status.export.nothing")); return; }   // already there
+```
+
+So the greyed button never wrote anything, and there was a second bug **only in my reading**. The
+handler guard I first added was a **duplicate of a condition that already existed**, and the locale key
+I added duplicated `status.export.nothing`. Both were reverted.
+
+**The audit that settled it** compared every `drawButton`'s enabled condition against its handler. Four
+buttons exist — Export PSF (`dirty`), Export WAV (`loaded`), Undo (`canUndo()`), Redo (`canRedo()`) —
+and `undoEdit`, `redoEdit` and `exportWav` all guard internally with their own status messages. That is
+a fine pattern; it just means an unguarded handler is not evidence of a bug on its own.
 
 **Together they read as "the button looks disabled and does nothing, then works later".** Each was a
 one-line defect and neither would have been found from the other.
@@ -825,3 +840,15 @@ a note it writes `101 The Prelude_edited.minipsf` (1425 bytes). And the button i
 **The lesson is the one the zoom buttons taught**: a control's appearance and its behaviour must come
 from the same condition, and neither may be inferred from the other. Here one was drawn from `dirty` and
 the other ignored it, and the two errors hid each other.
+
+**AND BUG ONE IS CONFIRMED REAL, by the case that proves it.** `applyModelChange` is called by
+`transpose`, `note`, `tempo`, **`meter`**, `modulation`, `note length` and `drag note` — every one of
+which left `dirty` false. Clicking the meter now turns **Export PSF green**; before the fix it stayed
+grey and `exportEdited` refuse to write. A meter change was a perfectly ordinary edit that could not be
+exported.
+
+**One observation from the previous round remains unexplained** and is left standing rather than
+tidied: a capture taken shortly after a note drag showed `history 1 back` with `Export PSF` grey. With
+`exportEdited` guarding on `dirty`, a grey button and a successful export cannot both be true at the
+same instant — so the likely reading is that the capture was taken before the edit had been committed,
+but that was not established and is not claimed.

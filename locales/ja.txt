@@ -127,4 +127,3 @@ help.keys.3 = F2 表示言語　　F3 タグのコードページ　　Ctrl +/- 
 help.keys.4 = M トラックをミュート　　S トラックをソロ　　F1 このヘルプ
 help.keys.5 = F4 ビブラート／トレモロの深さ: 100% → 50% → 200% → オフ
 status.settings.repaired = 設定: {count} 行を読み取れず既定値を使用しました。最初の内容: {first}
-status.export.clean = 書き出すものがありません: 曲は編集されていません

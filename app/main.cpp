@@ -2788,14 +2788,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
       }
       if (hit(g_app.exportRect)) {
-        // The button is DRAWN disabled when the song is unedited, so it must BEHAVE disabled too.
-        // It did not: the handler called exportEdited() unconditionally, so a greyed Export PSF still
-        // wrote a file. Appearance and behaviour now share one condition.
-        if (!g_app.dirty) {
-          showStatus(akseq::loc::tr("status.export.clean"));
-        } else {
-          exportEdited();
-        }
+        // No guard here on purpose: exportEdited() already refuses when the song is unedited and says
+        // so with status.export.nothing. Adding a second copy of that condition in the handler would
+        // be two places to keep in step, which is the mistake this round was hunting for, not a fix
+        // for it.
+        exportEdited();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
