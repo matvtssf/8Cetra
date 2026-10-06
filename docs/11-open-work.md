@@ -482,3 +482,36 @@ song's entire setup region; and `del` refuses when removal would need a duration
 express (*"merging 192 and 96 ticks gives 288... rounding would silently retime the track"*).
 
 **Still to note**: `--edit-note ... key <newkey> <out>` exists and is missing from the usage block.
+
+## 11.6 Locale audit: no missing keys, and one dead string
+
+`locgen` checks that **en and ja agree with each other** about their key set, and refuses to emit when
+they disagree. Nothing checked the OTHER direction: whether the keys **used in the code** exist at all.
+A missing one would surface to the user as a raw identifier.
+
+**Every `tr("...")` literal in `app/` and `core/` was extracted and compared with the catalog:**
+
+```
+  keys used as literals: 64    defined: 104    missing: 0
+```
+
+**So no literal lookup can fail.** The dynamic ones are covered too, by having looked at the app: the
+F1 overlay holds its keys in a table (`{"help.mouse", "help.keys"}` and four entry rows) and looks them
+up by variable, and the F1 screenshot shows real translated text rather than raw keys.
+
+**THE AUDIT'S OWN LIMIT, which is the useful part.** My first pass reported **40 defined-but-unused
+keys**, and that was wrong. The keys are reached through **tables and variables**, which no static
+search for `tr("literal")` can see — the F1 overlay and the transport controls both work that way. So
+"defined but unused" is not a conclusion this method can reach; only "used but not defined" is.
+
+**A real, if small, result**: `error.load.failed` is a **dead duplicate** of `status.load.failed`. Both
+say `load failed: {detail}`; only the second is referenced. The load-error path itself is correct —
+`app/main.cpp:1627` wraps the diagnostic detail in `tr("status.load.failed", ...)` and colours it for
+both languages, so a failed load **is** translated. The raw `chain:`/`flatten:`/`decode:` prefixes are
+the diagnostic detail inside it, which is the right thing for them to be.
+
+**NEARLY CLAIMED AS A BUG.** The three assignments at `main.cpp:488, 493, 498` build raw English
+strings, and the catalog holds an unused `error.load.failed` — which together look exactly like an
+untranslated error path. It is not: the string is wrapped where it is drawn. Reading the three
+assignments without following `loadError` to its use was that same mistake again, and this time the
+check happened before the claim rather than after.
