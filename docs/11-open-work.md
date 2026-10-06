@@ -201,17 +201,24 @@ resets `counter = 0` as soon as the interval elapses. That is the pattern done r
 counter lacked both halves of it.
 
 **How far the bug reached.** `pitchCounter.reset()` *is* called on every key-on, so the counter restarts
-per note — a note only wraps it if it is held long enough, and that length depends on pitch:
+per note. The length that matters is **how long the VOICE is held**, and in AKAO that is not the note's
+duration: a **tie** produces no NoteOn at all. It pushes the track's pending note-off later
+(`player.cpp:550`), so a tied chain keeps one voice sounding, **without re-keying**, for the sum of all
+its segments. That is the real exposure:
 
-| | step | samples to wrap | held for |
-|---|---|---|---|
-| at unity pitch | 0x1000 | 2^20 | **23.8 s** |
-| `key 87` in 102a, ~19 semitones above a unity key of 68 | ~0x3000 | ~2^19 | **~8 s** |
+| | step | samples to wrap |
+|---|---|---|
+| at unity pitch | 0x1000 | 2^20 = **23.8 s** |
+| `key 87`, ~19 semitones above a unity key of 68 | ~0x3000 | ~2^19 = **~8 s** |
 
-So the exposure is **any note held longer than roughly 8-24 seconds** — sustained pads and long ties,
-which FF7 songs have plenty of — and each such note glitches **once**, at the moment the counter crosses
-2^32. That is a click or a truncated note rather than a wrong pitch, which is why it reads as *"notes
-stopping / cutting off"* rather than as detuning.
+So **a tied passage held past 8-24 seconds wraps the counter**, and each voice does it **once**, at the
+moment it crosses 2^32. The output is a click or a truncated note rather than a wrong pitch, which is why
+it reads as *"notes stopping / cutting off"* rather than detuning.
+
+**This makes the tie machinery the direct link to the user's report**, and 102a is the proof: its slow
+slice sat at tick 1152, where the disassembly shows `op 84 Tie` with `dur 190` — and 190 ticks is only
+about 2.4 seconds, far too short to wrap on its own. It wrapped because ties **extend** it. The model's
+`0x86` tie byte occurs 5,128 times across the set.
 
 **The golden digests did not catch it** because the reference renders are shorter than the wrap point.
 A digest test only protects the audio it actually covers.
