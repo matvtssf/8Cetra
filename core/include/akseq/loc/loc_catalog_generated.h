@@ -11,11 +11,12 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 117> kCatalog = {{
+inline constexpr std::array<Entry, 120> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
     {"action.redo", "Redo", "やり直す"},
+    {"action.reverb", "Reverb off", "リバーブ OFF"},
     {"action.undo", "Undo", "元に戻す"},
     {"app.songs", "SONGS", "曲一覧"},
     {"app.tab.instruments", "INSTRUMENTS", "音色"},
@@ -82,6 +83,8 @@ inline constexpr std::array<Entry, 117> kCatalog = {{
     {"status.redid", "redid {label}", "{label} をやり直しました"},
     {"status.redo.none", "nothing to redo", "やり直す操作はありません"},
     {"status.resize.refused", "cannot resize: {detail}", "長さを変更できません: {detail}"},
+    {"status.reverb.off", "reverb bypassed - the song's own reverb events are ignored", "リバーブをバイパスしました"},
+    {"status.reverb.on", "reverb on - the song's reverb events apply again", "リバーブを有効にしました"},
     {"status.selected", "selected track {track}, note {note} (key {key}, tick {tick})", "トラック {track}、音符 {note}（キー {key}、ティック {tick}）"},
     {"status.selected.none", "no note near there", "近くに音符がありません"},
     {"status.selected.snapped", "selected track {track}, note {note} (key {key}, tick {tick}) [snapped]", "トラック {track}、音符 {note}（キー {key}、ティック {tick}）［スナップ］"},

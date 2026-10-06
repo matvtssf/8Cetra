@@ -154,6 +154,8 @@ struct AppState {
   RECT playRect{};    // transport ribbon buttons
   RECT stopRect{};
   RECT meterRect{};   // clickable: the sequence's time signature
+  RECT reverbRect{};  // clickable: bypass the SPU reverb
+  bool reverbBypassed = false;
   RECT bpmRect{};     // clickable: the sequence's tempo
   RECT folderRect{};  // clickable: choose the song folder
   // The sidebar is TABBED. `sidebarTab` is the single source of truth for which one is showing, so the
@@ -223,6 +225,10 @@ struct AppState {
   int modulationScale = 100;
   RECT trackGainRect[64];   // what was drawn, so the click uses exactly that
   RECT trackPanRect[64];
+  // Mute and solo were only ever a text prefix and a shade. The state existed and the click did not,
+  // which is half a feature: a user cannot mute a track they cannot press.
+  RECT trackMuteRect[64];
+  RECT trackSoloRect[64];
   // The help overlay (F1). The controls that matter most are the readouts themselves - the BPM, the
   // meter, the ruler - and nothing in the app said so. A README is not where someone looks while
   // using the program.
@@ -386,6 +392,11 @@ void rebuildFromModel();
 // a mute must not do - the user reaches for it while listening.
 void applyMute() {
   if (g_app.player) g_app.player->setMutedTracks(effectiveMuteMask());
+}
+
+// Pushed rather than rebuilt, for the same reason as the mute: a bypass must not restart the song.
+void applyReverbBypass() {
+  if (g_app.player) g_app.player->setReverbBypassed(g_app.reverbBypassed);
 }
 
 // The same for the mixer: the values live in AppState so they survive a rebuild, and are pushed to
@@ -1925,6 +1936,17 @@ void drawApp(HWND hwnd, HDC target) {
     DrawTextW(target, toWide(meter).c_str(), -1, &meterRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     cursorX += 74;
 
+    // The reverb button's RECTANGLE is computed here, with the other header readouts, but it is DRAWN
+    // at the very end of the paint. The header's right-hand side is covered by the Songs tab's detail
+    // panel, which paints after this block - so a button drawn here exists and cannot be seen. The
+    // rectangle still has to be set here because this is where the other header rects are set.
+    {
+      RECT whole{};
+      GetClientRect(hwnd, &whole);
+      g_app.reverbRect =
+          RECT{whole.right - 14 - 96, kTitleHeight + 3, whole.right - 14, kHeaderHeight - 3};
+    }
+
     if (g_app.player && g_app.player->hasLoop()) {
       const std::string loopText = akseq::loc::tr(g_app.player->looping() ? "transport.loop.on"
                                                                           : "transport.loop.off");
@@ -2556,12 +2578,31 @@ void drawApp(HWND hwnd, HDC target) {
                                       : (selected ? RGB(240, 244, 250) : RGB(150, 158, 176))));
       // The marker is a PREFIX on the row label rather than a colour alone: the state has to be
       // visible without knowing which shade means what, and it is the only place mute and solo show.
-      std::string label = row.label;
-      if (g_app.player && g_app.player->isTrackMuted(row.track)) {
-        label = "M  " + label;
-      } else if (g_app.soloTrack == row.track) {
-        label = "S  " + label;
+      // TWO BUTTONS, at the head of the row. Drawn before the label and stored, so the click uses the
+      // rectangle that was actually painted - this project has paid more than once for drawing one
+      // rectangle and hit-testing another.
+      {
+        const int boxTop = y + (row.height - 15) / 2;
+        g_app.trackMuteRect[row.track] = RECT{arr.left + 6, boxTop, arr.left + 21, boxTop + 15};
+        g_app.trackSoloRect[row.track] = RECT{arr.left + 24, boxTop, arr.left + 39, boxTop + 15};
+        const bool muted = g_app.player != nullptr && g_app.player->isTrackMuted(row.track);
+        const bool soloed = g_app.soloTrack == row.track;
+        HBRUSH mBrush = CreateSolidBrush(muted ? RGB(214, 96, 96) : RGB(38, 42, 54));
+        FillRect(target, &g_app.trackMuteRect[row.track], mBrush);
+        DeleteObject(mBrush);
+        HBRUSH sBrush = CreateSolidBrush(soloed ? RGB(226, 176, 96) : RGB(38, 42, 54));
+        FillRect(target, &g_app.trackSoloRect[row.track], sBrush);
+        DeleteObject(sBrush);
+        SetTextColor(target, muted ? RGB(255, 236, 236) : RGB(150, 158, 176));
+        RECT mr{g_app.trackMuteRect[row.track].left, g_app.trackMuteRect[row.track].top,
+                g_app.trackMuteRect[row.track].right, g_app.trackMuteRect[row.track].bottom};
+        DrawTextW(target, L"M", -1, &mr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+        SetTextColor(target, soloed ? RGB(48, 36, 16) : RGB(150, 158, 176));
+        RECT sr{g_app.trackSoloRect[row.track].left, g_app.trackSoloRect[row.track].top,
+                g_app.trackSoloRect[row.track].right, g_app.trackSoloRect[row.track].bottom};
+        DrawTextW(target, L"S", -1, &sr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
       }
+      std::string label = row.label;
       // Then the instrument, by the name the user transcribed where one exists. `row.label` is already
       // the channel number, so an unnamed articulation reads exactly as it did before names existed
       // rather than gaining a second number.
@@ -2571,7 +2612,7 @@ void drawApp(HWND hwnd, HDC target) {
         if (!named.empty()) label += "  " + named;
       }
       const std::wstring label2 = toWide(label);
-      RECT lr{arr.left + 8, y, arr.left + 6 + 156, y + row.height};
+      RECT lr{arr.left + 46, y, arr.left + 6 + 156, y + row.height};
       DrawTextW(target, label2.c_str(), -1, &lr,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
@@ -3034,6 +3075,19 @@ void drawApp(HWND hwnd, HDC target) {
   SelectObject(target, oldFont);
 
   // --- help overlay (F1) ----------------------------------------------------
+  // REVERB BYPASS, drawn LAST so the detail panel cannot cover it.
+  //
+  // It is a BYPASS rather than an edit: the song's own 0xC2/0xC3 are the music's instructions and this
+  // overrides them. Turning it on does not touch the events, so it is undone by turning it off.
+  if (g_app.reverbRect.right > g_app.reverbRect.left) {
+    HBRUSH rb = CreateSolidBrush(g_app.reverbBypassed ? RGB(150, 86, 56) : RGB(36, 40, 52));
+    FillRect(target, &g_app.reverbRect, rb);
+    DeleteObject(rb);
+    SetTextColor(target, g_app.reverbBypassed ? RGB(255, 224, 198) : RGB(150, 158, 176));
+    DrawTextW(target, toWide(akseq::loc::tr("action.reverb")).c_str(), -1, &g_app.reverbRect,
+              DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  }
+
   if (g_app.showHelp) {
     const char* headings[] = {"help.mouse", "help.keys"};
     const std::vector<std::vector<const char*>> entries = {
@@ -3777,6 +3831,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      if (g_app.reverbRect.right > g_app.reverbRect.left && hit(g_app.reverbRect)) {
+        g_app.reverbBypassed = !g_app.reverbBypassed;
+        applyReverbBypass();
+        showStatus(g_app.reverbBypassed ? akseq::loc::tr("status.reverb.off")
+                                        : akseq::loc::tr("status.reverb.on"));
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       // The notation pane's seek ruler: click or drag to move the playhead. Snapping is applied by
       // seekToTick, so there is one place it can be forgotten and it is not here.
       {
@@ -3888,6 +3950,41 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         if (index >= 0) {
           const std::size_t track =
               g_app.songLayout.rows[static_cast<std::size_t>(index)].track;
+          // MUTE AND SOLO, before the row selection: a press on either button is a press on the
+          // BUTTON, not a new selection. The rectangles are the ones the paint filled in, so the thing
+          // clicked and the thing drawn are one number.
+          const int trackIndex = static_cast<int>(track);
+          if (trackIndex >= 0 && trackIndex < 64) {
+            // `inside` belongs to the modal-check block above and is out of scope here, so the test is
+            // written against the click coordinates this handler already parsed.
+            const auto inBox = [&](const RECT& r) {
+              return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+            };
+            if (inBox(g_app.trackMuteRect[trackIndex])) {
+              g_app.mutedMask ^= (std::uint64_t{1} << trackIndex);
+              applyMute();
+              char muteText[128];
+              std::snprintf(muteText, sizeof(muteText), "track %d %s", trackIndex + 1,
+                            (g_app.mutedMask & (std::uint64_t{1} << trackIndex)) != 0 ? "muted"
+                                                                                       : "unmuted");
+              showStatus(muteText);
+              InvalidateRect(hwnd, nullptr, FALSE);
+              return 0;
+            }
+            if (inBox(g_app.trackSoloRect[trackIndex])) {
+              g_app.soloTrack = g_app.soloTrack == trackIndex ? -1 : trackIndex;
+              applyMute();
+              char soloText[128];
+              if (g_app.soloTrack < 0) {
+                std::snprintf(soloText, sizeof(soloText), "solo off");
+              } else {
+                std::snprintf(soloText, sizeof(soloText), "solo: track %d", g_app.soloTrack + 1);
+              }
+              showStatus(soloText);
+              InvalidateRect(hwnd, nullptr, FALSE);
+              return 0;
+            }
+          }
           const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
           if (!shift) std::fill(g_app.rowSelected.begin(), g_app.rowSelected.end(), false);
           g_app.rowSelected[track] = shift ? !g_app.rowSelected[track] : true;
@@ -4115,6 +4212,21 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       const bool overArrangement =
           cursor.y >= g_app.arrangementPane.top && cursor.y < g_app.arrangementPane.bottom &&
           cursor.x >= g_app.arrangementPane.left;
+      // CTRL+WHEEL ZOOMS the pane under the pointer - the gesture every editor uses, and the one a user
+      // tries first. Plain and Shift wheel still scroll, so nothing is taken away.
+      if ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 && steps != 0) {
+        const int step = steps * 10;
+        if (overArrangement) {
+          const int base = g_app.arrangementZoom > 0 ? g_app.arrangementZoom : 100;
+          g_app.arrangementZoom = std::clamp(base + step, 25, 800);
+        } else {
+          const int base = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
+          g_app.notationZoom = std::clamp(base + step, 25, 800);
+        }
+        clampScroll(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (overArrangement) {
         if ((GET_KEYSTATE_WPARAM(wParam) & MK_SHIFT) != 0) {
           g_app.arrangementScrollX -= steps * 60;

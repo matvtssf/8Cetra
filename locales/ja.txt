@@ -149,3 +149,6 @@ status.clean = 変更なし
 status.nothing.loaded = 曲が読み込まれていません
 app.tab.mml = MML
 mml.placeholder = MML 出力は未実装です。AKAO はバイナリ形式のため MML は生成する必要があり、方言は検討中です。
+action.reverb = リバーブ OFF
+status.reverb.off = リバーブをバイパスしました
+status.reverb.on = リバーブを有効にしました

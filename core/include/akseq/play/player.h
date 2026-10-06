@@ -287,6 +287,13 @@ class Player {
   // measured in hundreds of milliseconds and it was being truncated at zero, which is what made stop and
   // pause sound like a switch rather than an ending. A REQUEST, like rewind(): the render thread applies
   // it, because releasing voices from the UI thread would race the thread that owns them.
+  void setReverbBypassed(bool bypassed) noexcept {
+    reverbBypassed_.store(bypassed, std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool reverbBypassed() const noexcept {
+    return reverbBypassed_.load(std::memory_order_relaxed);
+  }
+
   void releaseAllVoices(double seconds) noexcept {
     ringOutSeconds_.store(seconds, std::memory_order_relaxed);
     ringOutRequested_.store(true, std::memory_order_relaxed);
@@ -531,6 +538,10 @@ class Player {
   std::uint64_t cuesApplied_ = 0;
   std::atomic<bool> finished_{false};
   std::atomic<bool> rewindRequested_{false};
+  // REVERB BYPASS, for the header button. A bypass is not the same as the song's own 0xC2/0xC3: those
+  // are the music's instructions and the user's switch has to override them, so the render clears the
+  // effect on every chunk while this is set rather than trying to out-order the cue stream.
+  std::atomic<bool> reverbBypassed_{false};
   // The ring-out, written by the UI thread and applied by the device thread.
   std::atomic<bool> ringOutRequested_{false};
   std::atomic<bool> ringOutActive_{false};

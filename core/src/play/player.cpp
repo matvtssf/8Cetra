@@ -254,11 +254,34 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   for (std::size_t t = 0; t < trackCount; ++t) {
     const auto& events = sequence.tracks[t].events;
     std::vector<Event>& out = expanded[t];
-    std::function<void(std::size_t, std::size_t, std::int32_t, std::size_t)> expand =
-        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth) {
+    std::function<void(std::size_t, std::size_t, std::int32_t, std::size_t, bool)> expand =
+        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth, bool finalPass) {
           std::size_t i = begin;
           while (i < end && out.size() < kMaxUnrolledEvents) {
             const Event& e = events[i];
+            // 0xF0 LoopBranch IS TAKEN ON THE FINAL PASS, and ours was grouped with 0xEF - the
+            // CPU-conditional, which really is skipped. See docs/12 12.11 and decodeTrack.
+            //
+            // It sits INSIDE a 0xC8..0xC9 loop and jumps PAST that loop's own 0xC9, so on every pass
+            // but the last the code after it runs, and on the last pass it does not. Playing it anyway
+            // put about 188 ticks of note, tie and rests into every final pass of every such loop -
+            // which is the user's "desyncing and breaking like crazy". 110 Fighting has three of them
+            // and 120 Still More Fighting four.
+            if (finalPass && e.opcode == 0xF0) {
+              // The destination is a BYTE OFFSET and the events carry their own, so it needs no second
+              // address space. A destination outside this body means the body ends here and the caller
+              // carries on past the loop's own C9 - which is exactly where these branches point.
+              std::size_t destination = end;
+              for (std::size_t k = 0; k < events.size(); ++k) {
+                if (events[k].offset == e.target) {
+                  destination = k;
+                  break;
+                }
+              }
+              if (destination <= i || destination >= end) return;
+              i = destination;
+              continue;
+            }
             if (e.opcode == 0xC8 && depth < 4) {
               // The LoopUntil closing THIS LoopStart: nesting counts, so the first 0xC9 at nest depth
               // zero is the match.
@@ -278,7 +301,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
                 const std::int32_t reach = shift + static_cast<std::int32_t>(count) * bodyLength;
                 if (bodyLength > 0 && reach <= kMaxUnrolledTicks) {
                   for (int k = 0; k < count; ++k) {
-                    expand(i + 1, j, shift + static_cast<std::int32_t>(k) * bodyLength, depth + 1);
+                    // Only the LAST pass is the one on which an 0xF0 inside the body is taken.
+                    expand(i + 1, j, shift + static_cast<std::int32_t>(k) * bodyLength, depth + 1,
+                           k == count - 1);
                   }
                   i = j + 1;
                   continue;
@@ -291,7 +316,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             ++i;
           }
         };
-    expand(0, events.size(), 0, 0);
+    expand(0, events.size(), 0, 0, false);
   }
 
   // The song's length, from the EXPANDED timeline - the extra passes are part of the music.
@@ -1501,6 +1526,12 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
   //
   // It EXTENDS totalFrames_ rather than special-casing the render, which leaves the end-of-song
   // behaviour above untouched - a song that simply finishes still ends in silence, as it must.
+  // The bypass wins over the music's own reverb cues, checked every chunk rather than at cue time so a
+  // press takes effect at once instead of at the next 0xC2.
+  if (reverbBypassed_.load(std::memory_order_relaxed)) {
+    reverb_.setEnabled(false);
+  }
+
   if (ringOutRequested_.exchange(false, std::memory_order_relaxed)) {
     // THE DRY SIGNAL STOPS NOW; ONLY THE REVERB TAILS.
     //
