@@ -1478,6 +1478,31 @@ int main() {
   check(notesEndedIn(slurSequence(false, false)) == 2, "two plain notes end twice");
   check(notesEndedIn(slurSequence(true, false)) == 1,
         "a slurred pair ends ONCE - the note-off is retargeted, not left to cut the voice");
+  // --- the ring-out -------------------------------------------------------------------------------
+  //
+  // Stop and pause must let the reverb decay rather than cutting it. The observable is the RENDER's own
+  // length: it grows by the seconds requested, which is what makes the frames exist for the voices' ADSR
+  // releases and the reverb tail to occupy. The SONG's length must not change - the tail is not music,
+  // and a run-out that lengthened the song would move every downstream length calculation.
+  {
+    Sequence seq = slurSequence(false, false);
+    akseq::play::PlayerOptions opts;
+    opts.playbackSeconds = 0.0;
+    opts.fadeSeconds = 0.0;
+    akseq::play::Player player(seq, opts);
+    const double songBefore = player.totalSeconds();
+    check(!player.ringingOut(), "not ringing out until something asks for it");
+
+    std::vector<std::int16_t> buffer(44100 * 2, 0);
+    player.render(buffer.data(), 44100);   // one second, so elapsed is known
+    player.releaseAllVoices(2.0);
+    player.render(buffer.data(), 4410);    // the request is applied at the next render
+
+    check(player.ringingOut(), "the player reports that it is ringing out");
+    check(player.renderSeconds() >= 2.9,
+          "the ring-out extends the RENDER by the seconds asked for (1s elapsed + 2s)");
+    check(player.totalSeconds() == songBefore, "and leaves the SONG's own length alone");
+  }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -1454,6 +1454,25 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     applyRewind();
   }
 
+  // A ring-out request, applied BEFORE the end check so the extra frames exist for it. The voices are
+  // released and the render's end is pushed out: their ADSR releases run and the reverb decays into the
+  // tail instead of the device being stopped under a sound that is still going.
+  //
+  // It EXTENDS totalFrames_ rather than special-casing the render, which leaves the end-of-song
+  // behaviour above untouched - a song that simply finishes still ends in silence, as it must.
+  if (ringOutRequested_.exchange(false, std::memory_order_relaxed)) {
+    for (auto& voice : chip_.voices) {
+      voice.keyOff();
+    }
+    const double seconds = ringOutSeconds_.load(std::memory_order_relaxed);
+    if (seconds > 0.0 && sampleRate_ > 0) {
+      const auto extra = static_cast<std::uint64_t>(seconds * static_cast<double>(sampleRate_));
+      if (elapsedFrames_ + extra > totalFrames_) totalFrames_ = elapsedFrames_ + extra;
+      ringOutActive_.store(true, std::memory_order_relaxed);
+      finished_.store(false, std::memory_order_relaxed);
+    }
+  }
+
   // Past the end of the song: silence. Rendering the decaying voices further would leave a drone
   // hanging on the last chord, which is exactly what "the song ended" must not sound like.
   //

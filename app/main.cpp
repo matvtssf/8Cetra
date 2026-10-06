@@ -176,6 +176,10 @@ struct AppState {
   // Slur spans, drawn as a curve between the two notes a 0xCC connects. The model is shared with the
   // Player's rule through tests rather than through code - see slur_spans.h for why that is deliberate.
   std::vector<akseq::edit::SlurSpan> slurSpans;
+  // Stop and pause release the voices and let the reverb ring out, then finish. Stopping the device at
+  // once truncated the tail, which is what made stop sound like a switch.
+  bool ringingOut = false;
+  unsigned long long ringOutDoneAt = 0;
   akseq::config::InstrumentNames origins;
   std::string originsPath;
   bool editingOrigin = false;
@@ -3088,10 +3092,13 @@ void stopTransport(HWND hwnd) {
   // Stop means stop: rewind to the loop start AND silence. A button that only pauses is a pause
   // button with two names, and the user asked for play / stop / pause as three things.
   g_app.playing = false;
-  stopAudio();
-  KillTimer(hwnd, kPlayTimer);
-  g_app.player->rewind();
-  g_app.playTick = 0;
+  // RING OUT, do not guillotine. The voices are released and the reverb is given time to decay; the
+  // device is stopped and the playhead rewound when that has run, in the timer below. Stopping the audio
+  // here cut the tail at zero, which is the whole complaint.
+  constexpr double kRingOutSeconds = 1.4;
+  g_app.player->releaseAllVoices(kRingOutSeconds);
+  g_app.ringingOut = true;
+  g_app.ringOutDoneAt = GetTickCount64() + static_cast<unsigned long long>(kRingOutSeconds * 1000.0);
   showStatus(akseq::loc::tr("status.stopped"));
   InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -3272,6 +3279,20 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_TIMER: {
+      // The ring-out finishes here, and only here: this is where the device is stopped and stop become
+      // "rewound and silent". The timer is deliberately NOT killed when stop is pressed, because it is
+      // what keeps the audio callback fed while the tail decays.
+      if (wParam == kPlayTimer && g_app.ringingOut && g_app.player != nullptr) {
+        if (GetTickCount64() >= g_app.ringOutDoneAt) {
+          g_app.ringingOut = false;
+          g_app.player->rewind();
+          g_app.playTick = 0;
+          stopAudio();
+          KillTimer(hwnd, kPlayTimer);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (wParam == kPlayTimer && g_app.playing && g_app.player != nullptr) {
         if (!g_app.audioRunning) {
           // No device: advance the real Player so the playhead follows the actual render instead of

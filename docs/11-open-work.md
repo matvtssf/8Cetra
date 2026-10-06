@@ -2967,3 +2967,62 @@ the list is actually hidden.
 * the smoke test still spends 7 of its 53 steps on the inline tempo field, one per bug fixed rather than
   on the space of outcomes, and none of the features added since - loop blocks, slurs, the instrument
   panel - are covered by it at all.
+
+## 11.51 Stop and pause ring out instead of cutting the reverb
+
+The user: *"if someone presses stop or pauses, the reverb rings out."*
+
+`stopTransport` called `stopAudio()` immediately, which kills the device under a sound that is still
+going. The SPU reverb has a tail measured in hundreds of milliseconds, and it was being truncated at
+zero - which is why stop sounded like a switch rather than an ending.
+
+**`Player::releaseAllVoices(seconds)`** releases every voice (so its own ADSR release runs) and
+**extends the render** by that many seconds, so the reverb decays into the extra frames. It is a
+**request**, like `rewind()`, because releasing voices from the UI thread would race the thread that
+owns them.
+
+**It extends `totalFrames_` rather than special-casing the render**, which is the part that matters: the
+end-of-song path is untouched, so a song that simply finishes still ends in silence. A ring-out is
+something the user asks for, not something that happens at the end of every song.
+
+The device is stopped **after** the tail, in the play timer - which is deliberately **not** killed when
+stop is pressed, because it is what keeps the audio callback fed while the tail decays. Stop then
+rewinds, so stop stays "rewound and silent" rather than becoming a second pause button.
+
+Four checks, `playback_window` now **91**:
+
+* it is not ringing out until something asks it to;
+* it reports ringing out once asked;
+* **the RENDER grows by the seconds requested** - 1 s elapsed plus 2 s gives a render of 3 s;
+* **the SONG's length does not change.** The tail is not music, and a ring-out that lengthened the song
+  would move every downstream length calculation.
+
+### 11.51.1 The last flake was the test asserting the wrong thing
+
+With the gate finally printing its tail, the failure was readable in one line:
+
+```
+30 songs; was showing 8, clicked item 29 (y=8), now 0
+header before 6B658C27112FC66A
+header after  2E5C63A866AB6312     <- the song HAD changed
+FAIL -- the click did not even move the listbox selection
+```
+
+**The click worked.** The assertion demanded the selection be exactly row 29; the application rebuilds
+the list when the model changes, a rebuild resets the top index, and the click landed on row 0. **The
+step was asserting the listbox's scroll state, not the behaviour it exists to check** - "clicking a
+different song loads a different song". It now requires a *different* selection and a *changed* header,
+which is the actual property.
+
+**That is the third distinct fault in that one step**: a hard-coded y past the end of a 12-song list; a
+row-count assertion that `LB_GETCOUNT` answers even for a hidden listbox; and now a target row that the
+application is entitled to scroll away from. **All three were faults of the test, and the application was
+right each time.** Worth stating plainly, because the instinct across those rounds was to go looking in
+the application.
+
+### 11.51.2 Still outstanding
+
+* move the file list **below** the song-name pane and make it **shorter**;
+* move the **Folder** button onto the **Song list** tab;
+* the smoke test still spends 7 of its 53 steps on the inline tempo field and covers none of the features
+  added since - loop blocks, slurs, the ring-out, the instrument panel.

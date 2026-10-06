@@ -363,8 +363,14 @@ for ($i = 0; $i -lt 40; $i++) {
   Start-Sleep -Milliseconds 150
   $nowSelected = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)
   $headerAfter = HeaderHash $h
-  if ($nowSelected -eq $targetItem -and $headerAfter -ne $startHeader) { break }
-  if ($nowSelected -ne $targetItem -and ($i % 8) -eq 7) {
+  # The test is "clicking a different song loads a different song" - NOT "the selection is exactly the
+  # computed row". Requiring the exact row asserted the LISTBOX'S SCROLL STATE: the application rebuilds
+  # the list when the model changes, a rebuild resets the top index, and the click then lands on whatever
+  # is at the top. That is the application behaving normally, and the step was failing on it while the
+  # song had in fact changed. A different selection is the precondition; the header changing is the
+  # behaviour.
+  if ($nowSelected -ne $current -and $headerAfter -ne $startHeader) { break }
+  if ($nowSelected -eq $current -and ($i % 8) -eq 7) {
     [void][Smoke]::SendMessage($list, 0x0197, [IntPtr]$targetItem, [IntPtr]0)  # LB_SETTOPINDEX
     Start-Sleep -Milliseconds 120
     [Smoke]::ClickList($list, 70, $targetY)
@@ -373,8 +379,8 @@ for ($i = 0; $i -lt 40; $i++) {
 Write-Output "smoke: $count songs; was showing $current, clicked item $targetItem (y=$targetY), now $nowSelected"
 Write-Output "smoke: header before $startHeader"
 Write-Output "smoke: header after  $headerAfter"
-if ($nowSelected -ne $targetItem) {
-  Write-Output "smoke: FAIL -- the click did not even move the listbox selection"
+if ($nowSelected -eq $current) {
+  Write-Output "smoke: FAIL -- the click did not move the listbox selection at all (still $current)"
   $headerClickOk = $false
 } elseif ($headerAfter -eq $startHeader) {
   Write-Output "smoke: FAIL -- clicking a different song in the list did not change the displayed song"

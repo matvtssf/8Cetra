@@ -280,6 +280,24 @@ class Player {
   // underneath a render in progress.
   void rewind() noexcept { rewindRequested_.store(true, std::memory_order_relaxed); }
 
+  // LET THE SOUND FINISH INSTEAD OF CUTTING IT. Every voice is released - so its own ADSR release runs -
+  // and the render is extended by `seconds` so the SPU reverb decays into those frames.
+  //
+  // This exists because stopping the audio device outright is a guillotine: the reverb has a tail
+  // measured in hundreds of milliseconds and it was being truncated at zero, which is what made stop and
+  // pause sound like a switch rather than an ending. A REQUEST, like rewind(): the render thread applies
+  // it, because releasing voices from the UI thread would race the thread that owns them.
+  void releaseAllVoices(double seconds) noexcept {
+    ringOutSeconds_.store(seconds, std::memory_order_relaxed);
+    ringOutRequested_.store(true, std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool ringingOut() const noexcept { return ringOutActive_.load(std::memory_order_relaxed); }
+  // How long this player will render for, which a ring-out extends. Distinct from totalSeconds(), which
+  // is the SONG's length and does not change: the extra frames are tail, not music.
+  [[nodiscard]] double renderSeconds() const noexcept {
+    return sampleRate_ > 0 ? static_cast<double>(totalFrames_) / sampleRate_ : 0.0;
+  }
+
   // Seek to a tick. A REQUEST, like rewind(): the render thread applies it. Doing it from the UI
   // thread would rewrite the cue cursor and the per-track state while the device callback is reading
   // them, which is a data race dressed up as a feature.
@@ -513,6 +531,10 @@ class Player {
   std::uint64_t cuesApplied_ = 0;
   std::atomic<bool> finished_{false};
   std::atomic<bool> rewindRequested_{false};
+  // The ring-out, written by the UI thread and applied by the device thread.
+  std::atomic<bool> ringOutRequested_{false};
+  std::atomic<bool> ringOutActive_{false};
+  std::atomic<double> ringOutSeconds_{0.0};
   std::atomic<bool> seekRequested_{false};
   std::atomic<std::int32_t> seekRequestTick_{0};
 };
