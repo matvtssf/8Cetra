@@ -63,9 +63,15 @@ target_compile_features(akseq_core PUBLIC cxx_std_20)
 target_link_libraries(akseq_core PRIVATE ${AKSEQ_ZLIB_TARGET})
 
 if(MSVC)
-  target_compile_options(akseq_core PRIVATE /W4 /permissive-)
+  # /we4062 turns C4062 - "enumerator not handled in switch" - into an ERROR. It is NOT part of /W4,
+  # which is how a new CueKind went missing from one of the three switches that dispatch cues and
+  # silently did nothing at all (docs/11 11.17). A cue that is emitted and never applied produces no
+  # warning, no wrong number and no crash: the only thing that can see it is a test that measures the
+  # audio, and only once one exists. Making the compiler say so is cheaper than remembering.
+  target_compile_options(akseq_core PRIVATE /W4 /permissive- /we4062)
 else()
-  target_compile_options(akseq_core PRIVATE -Wall -Wextra -Wpedantic)
+  # -Wswitch is already part of -Wall; this makes it binding rather than advisory.
+  target_compile_options(akseq_core PRIVATE -Wall -Wextra -Wpedantic -Werror=switch)
 endif()
 
 if(NOT AKSEQ_NO_CHIP)

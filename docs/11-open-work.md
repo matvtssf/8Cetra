@@ -1253,3 +1253,41 @@ case you added it for. The cost was most of a round.
 **Next time**: the fixture must set a playback window (or be checked to produce a non-trivial
 `totalFrames_`) before any effect that lands later than tick 0 can be tested at all. That is the
 prerequisite, and it is the thing to establish first.
+
+### 11.17.3 The omission is now a compile error, because /W4 does not include C4062
+
+`0xA4` was lost for a round because a new `CueKind` was missing from one of three switches, and **nothing
+said so**: no warning, no wrong number, no crash. A cue that is emitted and never applied is invisible to
+every test except one that measures the audio.
+
+The first instinct was that the compiler should have caught it. It should have — **and it doesn't**:
+
+```
+$ cmake --build build        # with PitchSlide removed from apply()
+build exit: 0
+warning lines: 0
+```
+
+**MSVC's C4062, "enumerator not handled in switch", is not enabled by `/W4`.** It has to be asked for.
+So it is now asked for, as an **error**:
+
+```cmake
+target_compile_options(akseq_core PRIVATE /W4 /permissive- /we4062)     # MSVC
+target_compile_options(akseq_core PRIVATE ... -Werror=switch)           # GCC/Clang
+```
+
+**Verified by falsification** — removing `CueKind::PitchSlide` from `apply()` now gives:
+
+```
+error C4062: enumerator 'akseq::play::Player::CueKind::PitchSlide' in switch of enum
+             'akseq::play::Player::CueKind' is not handled
+build exit: 2
+```
+
+naming the enumerator and the line. **The class of bug that cost a round cannot recur silently.**
+
+**One thing had to be handled**: `applyModulationCue`'s switch is **partial by design** — only
+modulation cues reach it — so it keeps its `default:` and is deliberately excluded. Removing that
+default as well produced a wall of errors about `Program`, `Adsr`, `Drum` and the notes, which is the
+compiler being right about the wrong switch. The two switches that must be exhaustive are `apply()` and
+`resetToFrame()`, and those are the two the flag now guards.

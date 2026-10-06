@@ -807,6 +807,13 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       }
       if (cue.b >= 0) reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
       break;
+    // This switch is PARTIAL BY DESIGN: only the modulation cues reach this function, and the others
+    // are handled in apply(). The default is therefore required here, and it is what stops C4062 from
+    // firing - which is correct, because the enum telling us "Program is not handled" would be noise.
+    //
+    // apply() and resetToFrame() are the switches that must be exhaustive, and with C4062 enabled as
+    // an error (core/CMakeLists.txt) an omitted case there is a COMPILE ERROR. That is the guard this
+    // round added, after a new cue kind went missing from one of them and silently did nothing.
     default:
       break;
   }
