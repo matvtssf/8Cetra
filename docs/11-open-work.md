@@ -1080,3 +1080,36 @@ code to see how the fade was handled before claiming it was not.
 disabling the new case gives **0 of 264600 samples changed** and a failure. With it, 54662 samples
 change, the first at frame 49382 — **1.12 s**, against a fade placed at tick 96, which is 2 beats, which
 at 120 BPM is **1.0 s**. The measurement lands where the arithmetic says it should.
+
+### 11.15.2 The tool was right, and I misread it twice
+
+§11.15.1 blamed `--histogram` for silently reporting nothing when handed a file. That was wrong. Run
+without a filter it had been saying this, ninety times, and returning the skip code:
+
+```
+SKIP: fixture directory does not exist: FF7PSF\101 The Prelude.minipsf
+exit code: 3
+```
+
+**The tool was correct throughout.** I had piped it through `Select-String`, so the SKIP line never
+matched the pattern, and I read the empty result as "absent". Then, when checking the fix, I measured
+the exit code **through another pipeline** and reported `3` for a successful run — the real value is
+`0`. **The same mistake twice in one round: reading a filtered view as though it were the output.**
+
+**One real improvement came out of it anyway.** The message said "fixture directory does not exist"
+whether the path was missing or was a **file that plainly exists**, and that wording sent me after a
+nonexistent-file theory. All four directory-taking modes now distinguish the two:
+
+```
+error: expected a DIRECTORY but this is a file: FF7PSF\101 The Prelude.minipsf
+      These modes census a whole collection - pass the FOLDER, not one song.
+      A skipped gate is not a passing gate.
+```
+
+verified against a real file, a missing path, and a real directory — the last of which still censuses
+90 songs and exits 0.
+
+**THE RULE THIS ADDS**: filtering a command's output is a transformation, not a reading. `Select-Object`,
+`Select-String` and `-First N` all hide what they do not match, and an empty filtered result is
+indistinguishable from a command that said nothing. When a result is going to become a claim, look at
+the **exit code** and at the **unfiltered output**, in the same command that produces them.

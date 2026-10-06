@@ -170,13 +170,30 @@ int info(const fs::path& path) {
   return 0;
 }
 
-int verify(const fs::path& dir) {
-  if (!fs::is_directory(dir)) {
-    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+// A directory-taking mode was handed the wrong KIND of path.
+//
+// Returning 3 is correct - that is the SKIP code, and a skipped gate must never look like a pass - but
+// the message used to read "fixture directory does not exist" whether the path was missing or was a
+// FILE that plainly exists. That wording sent one investigation off after a nonexistent-file theory
+// when the real mistake was passing a single song where a folder was wanted, and because the caller was
+// filtering output, the SKIP line was never read at all. The two cases are now distinguished, because
+// the fix for each is different.
+int notADirectory(const fs::path& dir) {
+  if (fs::exists(dir)) {
+    std::printf("error: expected a DIRECTORY but this is a file: %s\n", dir.string().c_str());
+    std::printf("      These modes census a whole collection - pass the FOLDER, not one song.\n");
+  } else {
+    std::printf("SKIP: directory does not exist: %s\n", dir.string().c_str());
     std::printf("      Fixtures are user-supplied and never committed (dossier D9).\n");
     std::printf("      Point the build at them with -DAKSEQ_FIXTURE_DIR=<dir>.\n");
-    std::printf("      A skipped gate is not a passing gate.\n");
-    return 3;
+  }
+  std::printf("      A skipped gate is not a passing gate.\n");
+  return 3;
+}
+
+int verify(const fs::path& dir) {
+  if (!fs::is_directory(dir)) {
+    return notADirectory(dir);
   }
 
   std::vector<fs::path> files;
@@ -469,10 +486,7 @@ int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
 
 int decodeDir(const fs::path& dir, bool verbose) {
   if (!fs::is_directory(dir)) {
-    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
-    std::printf("      Point the build at your PSF set with -DAKSEQ_FIXTURE_DIR=<dir>.\n");
-    std::printf("      A skipped gate is not a passing gate.\n");
-    return 3;
+    return notADirectory(dir);
   }
 
   std::vector<fs::path> files;
@@ -723,8 +737,7 @@ int coverage(const fs::path& dir, bool asGate) {
 
 int golden(const fs::path& dir, const fs::path& outDir) {
   if (!fs::is_directory(dir)) {
-    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
-    return 3;
+    return notADirectory(dir);
   }
   const auto files = collectMiniPsf(dir);
   if (files.empty()) {
@@ -1546,8 +1559,7 @@ int transposeSong(const fs::path& in, int semitones, const fs::path& out) {
 // Volume, Expression and Pan really use. Guessing those wrong is audible and easy to miss.
 int histogram(const fs::path& dir) {
   if (!fs::is_directory(dir)) {
-    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
-    return 3;
+    return notADirectory(dir);
   }
   const auto files = collectMiniPsf(dir);
   if (files.empty()) {
