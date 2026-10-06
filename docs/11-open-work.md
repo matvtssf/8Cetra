@@ -70,11 +70,41 @@ number with `(must be 0)` beside it so a regression is visible rather than infer
 
 ### What is still open here
 
-**Inline repeats are not unrolled.** If a `0xC8`/`0xC9` pair encloses a phrase that should play N times
-before the music continues, this player does not do that — it loops the whole tail instead. The count is
-`suspect: 0xC9's operand reads +0x0 in every song sampled`, which does not match its usual description
-as a repeat-count byte. Until that is settled, **do not build the repeat-count UI**: showing counts the
-player does not honour would document a bug rather than fix one.
+**The `0xC9` count is SETTLED, and the answer is uncomfortable.** Measured across the whole set:
+
+```
+0xC9 LoopUntil events: 387
+  operand 0x0: 387        every single one
+```
+
+The decoder reads `operand == 0 ? 256 : operand`, and the MML convention is that a repeat bracket with
+**no number** means "loop forever". So `0` is not a count of zero and not a count of 256: it is **no
+count given**, i.e. the body repeats indefinitely and the music after the `LoopUntil` is reached only
+after the loop is abandoned.
+
+**That means the tail is normally unreachable in the driver**, and this project's loop model is a
+deliberate divergence from it:
+
+| | first pass | then repeats |
+|---|---|---|
+| strict driver model | intro, body forever — the tail is never reached | body |
+| **this project** | **the whole sequence, tail included** | body, from the `LoopStart` |
+
+The divergence is deliberate and the reasoning is on the record: the user reported that *"some music
+doesn't play correctly because the sequence goes out of sync"*, and the original code rewound at the
+`LoopUntil` tick **on the first pass**, so everything after it was never heard at all. Playing the whole
+sequence once and then looping from the `LoopStart` skips nothing. A strict driver model would skip the
+tail by design.
+
+**If a listener ever says a song has a section the game never plays, this is why, and this is where to
+change it.** The alternative is to rewind at the `LoopUntil` tick on every pass including the first,
+which is what the code did before round 69.
+
+**Inline repeats are still not unrolled.** If a `0xC8`/`0xC9` pair encloses a phrase that should play N
+times before the music continues, the player loops from the repeat point instead. With the count
+measured as "no count given" everywhere, no FF7 song asks for a finite N — so this is not currently a
+defect, but it would be for any game that does. **Do not build the repeat-count UI**: there is no count
+to show.
 
 ## 11.3 Corrections made this round, recorded so they are not re-derived
 

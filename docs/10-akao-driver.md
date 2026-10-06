@@ -260,7 +260,34 @@ found only noise, which is what a weak heuristic on undescribed data looks like.
 tempo map rather than assuming proportionality to the tick count, so a song that changes tempo reports
 correct times.
 
-## 10.8 What is still unknown
+## 10.8 Loops and the `LoopUntil` count
+
+`0xC8 LoopStart` opens a repeat, `0xC9 LoopUntil` closes it, and `0xCA LoopAgain` repeats twice. The
+decoder keeps a four-deep stack of `loopBegin`/`loopCounter` per layer, so loops nest.
+
+**The `0xC9` operand is a repeat count, and in this set it is always absent.** Measured over all 90
+songs:
+
+```
+0xC9 LoopUntil events: 387
+  operand 0x0: 387
+```
+
+The decoder maps `0 -> 256`. The MML convention is that a bracket with no number means "loop forever",
+so `0` should be read as **no count given** rather than as 256 specifically: the body repeats
+indefinitely and any code after the `LoopUntil` is reached only if the loop is abandoned.
+
+**The decoder deliberately does not unroll the body.** Re-emitting its events would give them the same
+byte offsets, and gate G2 requires a track's event offsets to strictly increase — the gate caught
+exactly that when it was tried. An editor also needs each byte to appear once. So the repeat is treated
+as a **playback** fact and recorded on the track: `Track::loops`, `Track::loopPoint` (the byte offset of
+the `0xC8`) and `Track::loopEnd` (the byte offset of the `0xC9`). The player maps both through the event
+list to ticks.
+
+`tests/playback_window.cpp` asserts this, and `docs/11` §11.2 records where the project's loop model
+deliberately diverges from a strict driver reading, and why.
+
+## 10.9 What is still unknown
 
 - **The modulator shapes** (§10.4). Which of 0, 1, 5, 6, 10 is a triangle, a sine, a saw or a step.
 - **The rate unit.** `0xB4`'s rate is observed as 1 almost always. Whether that is an index into a
