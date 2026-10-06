@@ -326,7 +326,7 @@ deliberately diverges from a strict driver reading, and why.
 - **Noise** (`0xC4`/`0xC5`, `0xAC` NoiseClock, `0xCE`/`0xCF` delays) and **pitch modulation**
   (`0xC6`/`0xC7`, `0xD2`/`0xD3`) are decoded but not synthesised.
 
-## 10.9 Sources
+## 10.10 Sources
 
 - The sequence format, opcode table, note encoding and every census figure in this document: this
   project's own decoder and tooling, over the user's own FF7 PSF set.
@@ -334,3 +334,39 @@ deliberately diverges from a strict driver reading, and why.
   Panzlaff (ISC), which documents itself as carrying the presets "used in most games". The seven
   entries in the FF7 driver were located by searching the flattened image for those known patterns.
 - The delay/speed/depth structure of FF4/FF5/FF6 vibrato: the user's own knowledge of that driver.
+
+## 10.11 The sample bank is SHARED — document it once, not 90 times
+
+**All 90 songs in the set use exactly one bank.** `psfinfo --bank` over every song, comparing the full
+dump **except its first line** (which is the song's own filename), produces **one** distinct result:
+
+```
+distinct BANKS (ignoring the filename line): 1 out of 90 songs
+  90 song(s), e.g. 101 The Prelude.minipsf
+```
+
+Every song reports the same header and the same 93 articulations:
+
+```
+  SPU destination 0x01010   sample section 483216 bytes at image +0xE0010
+  93 articulation(s)
+```
+
+That is what a shared `.psflib` means: the sample bank lives in the library beside the songs, and each
+`.minipsf` is a sequence that points at it. **So the manual pass over FF7's samples is 93
+articulations, not 90 x 93** — one table, and it is already printed by:
+
+```
+psfinfo --bank "101 The Prelude.minipsf"
+```
+
+**Two wrong answers were produced before this one**, both by comparing the wrong thing, and both worth
+recording because they are easy to repeat:
+
+1. Grouping by a hash of the articulation rows reported **90 distinct banks**, because
+   `string.GetHashCode` is not a stable content hash across instances the way one expects.
+2. Comparing the **whole** dump reported **90 distinct banks** again, because the dump's first line is
+   the song's filename — so every dump differs trivially.
+
+Only comparing the body, with the filename line removed, gives the true answer. The measurement was
+right both times; my comparison was not.
