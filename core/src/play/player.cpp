@@ -2,6 +2,7 @@
 #include "akseq/play/player.h"
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -411,8 +412,74 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
   std::vector<int> panDepthOfTrack(trackCount, 0);
 
+  // ---- counted per-track loops ---------------------------------------------------------------
+  //
+  // AKAO's LoopStart (0xC8) .. LoopUntil (0xC9, count) repeats its body `count` times, PER TRACK, and
+  // loops NEST - the reference keeps a four-deep stack and jumps back to the innermost begin address
+  // until its counter reaches the count.
+  //
+  // The decoder walks each byte exactly once. That is right for the MODEL - events must not be
+  // double-counted for editing - and wrong for playback: without this expansion a repeated phrase
+  // sounds a single time and every later event on that track lands early relative to the notes it has
+  // to line up with. Measured over the FF7 set: 62 of 90 songs use a loop opcode, 1225 LoopUntil
+  // events, counts from 2 to 208. It is not a subtle defect; it is most of the collection.
+  //
+  // The expansion is recursive so nesting composes: a body that contains a loop expands that loop
+  // inside each of its own passes, rather than one level being flattened into the other.
+  //
+  // Two bounds, because a nest of count 256 four deep is 4 billion passes on paper. The loops in this
+  // collection repeat to fill their song, so a correct expansion is close to the song's own length -
+  // the caps are there to make a malformed sequence slow rather than fatal, not to shape real data.
+  constexpr std::size_t kMaxUnrolledEvents = 400000;
+  constexpr std::int32_t kMaxUnrolledTicks = 1000000;
+
   for (std::size_t t = 0; t < trackCount; ++t) {
-    for (const Event& e : sequence.tracks[t].events) {
+    const auto& events = sequence.tracks[t].events;
+    std::vector<Event> unrolled;
+    std::function<void(std::size_t, std::size_t, std::int32_t, std::size_t)> expand =
+        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth) {
+          std::size_t i = begin;
+          while (i < end && unrolled.size() < kMaxUnrolledEvents) {
+            const Event& e = events[i];
+            if (e.opcode == 0xC8 && depth < 4) {
+              // Find the LoopUntil that closes THIS LoopStart: nesting counts, so the first 0xC9 seen
+              // at nest depth zero is the match.
+              std::size_t j = i + 1;
+              int nest = 0;
+              for (; j < end; ++j) {
+                if (events[j].opcode == 0xC8) {
+                  ++nest;
+                } else if (events[j].opcode == 0xC9) {
+                  if (nest == 0) break;
+                  --nest;
+                }
+              }
+              if (j < end) {
+                // The body's length in ticks is the distance between the two markers, which is what
+                // the linear walk already put on them. A zero-length body would repeat nothing, so it
+                // is left as a single pass rather than looping forever.
+                const std::int32_t bodyLength = events[j].tick - e.tick;
+                const int count = events[j].operand == 0 ? 256 : events[j].operand;
+                const std::int32_t reach =
+                    shift + static_cast<std::int32_t>(count) * bodyLength;
+                if (bodyLength > 0 && reach <= kMaxUnrolledTicks) {
+                  for (int k = 0; k < count; ++k) {
+                    expand(i + 1, j, shift + static_cast<std::int32_t>(k) * bodyLength, depth + 1);
+                  }
+                  i = j + 1;
+                  continue;
+                }
+              }
+            }
+            Event copy = e;
+            copy.tick = e.tick + shift;
+            unrolled.push_back(copy);
+            ++i;
+          }
+        };
+    expand(0, events.size(), 0, 0);
+
+    for (const Event& e : unrolled) {
       const auto track = static_cast<std::uint8_t>(t);
       switch (e.opcode) {
         case 0xA1:  // ProgramChange

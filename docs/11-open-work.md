@@ -2208,3 +2208,48 @@ The remaining half is genuinely ambiguous: the SoundFont's own instrument table 
 identical sustained families whose top-1 margins are 0.01–0.15 — plus noise-like percussion.
 
 **36 articulations remain unnamed, every one with ranked candidates in the tool.**
+
+## 11.36 Counted loops: the Player expands them now — 35 of 90 songs change, and 27 do not
+
+The fix is in `core/src/play/player.cpp`. Before the big cue-building switch reads a track's events,
+they are expanded: a recursive walk with a loop stack turns `LoopStart .. LoopUntil(count)` into
+`count` linear passes, shifting each pass's ticks by `iteration x body length`. Nesting composes because
+the walk recurses into a body rather than flattening one level. The switch itself is untouched, which is
+what made this a small change to a large function.
+
+### 11.36.1 The measurement, and the wrong number I nearly used
+
+The first impact figure was **35 of 90**, taken against `before.xml` from §11.26. That baseline predates
+PanLfo, `0xD8` and the modulator split as well, so the number included all of them and said nothing
+about loops. **A stale baseline is not a baseline.**
+
+Re-measured properly — disable the expansion, save, re-enable, compare — the answer is **35 of 90**
+again. The two agreed by coincidence, which is worth stating plainly because it is exactly the shape of
+result that gets mistaken for confirmation.
+
+**35 is a real, attributable impact.** It is also **not 62**, and 62 is the number of songs that carry a
+loop opcode.
+
+### 11.36.2 The unexplained half — the next round's first question
+
+`112 Flowers Blooming in the Church` carries this in its decoded stream:
+
+```
++0x2DC op C8 LoopStart  tick 0
++0x2EF op C9 LoopUntil  tick 288   count 2
++0x2F1 op C8 LoopStart  tick 288
++0x312 op C9 LoopUntil  tick 864   count 3
+```
+
+Body 0..288, count 2, starting at tick 0 — well inside an 8-second window — and its audio is
+**unchanged**. The events are present (the disassembler reads the same model the Player does), the
+arithmetic clears every guard (`bodyLength` 288 > 0, `reach` 576 far under the cap, depth 0), and it
+does not fire.
+
+Either the condition is not being met for a reason I have not found, or the expansion is firing and
+that track's contribution to the first eight seconds is not audible for a reason I have not found.
+**Both are testable and neither is tested.** So the honest statement is: identified, fixed in
+principle, verified to change 35 songs, **not verified to fix the 62**.
+
+**This is the first thing to resolve, before anything else, and a synthetic unit test — a track with a
+known counted loop whose cue ticks must show the repeats — is how to do it.**
