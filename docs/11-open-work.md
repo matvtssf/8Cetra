@@ -2554,3 +2554,40 @@ for several rounds. Here the same shape was visible in the diff and the change w
 
 **The wiring is the next round's work, and it should be one edit with its own verification step, not
 folded in beside a model change** — which is how it went wrong here.
+
+## 11.43 The region click was wired, verified twice, and both verifications were invalid — so it was reverted
+
+§11.42 ended by saying the region click should be **one edit with its own verification step**. It was
+built that way: four anchors read before touching them, each replacement confirmed to have landed, the
+hit-test placed **after** the modulation badges because a region block is large and would otherwise
+swallow every marker inside a loop, and the count change routed through `applyModelChange` so it joins
+the undo stack. It compiled with zero warnings and the 25-test gate passed.
+
+**Then both attempts to verify it were worthless, in different ways.**
+
+* **The whole-window comparison.** Two captures with *no click* returned different hashes
+  (`0DC4F36C…` then `B89803E4…`). The window animates: the transport clock and the playhead move every
+  frame. So "the hash changed after the click" proves nothing at all, and the run that reported
+  *"CHANGED — the block responded"* was reporting the clock.
+* **The status-line comparison.** The click writes a status line, which does not animate, and that is the
+  right observable. Its control passed — stable across two captures — and then the click changed
+  nothing. But the crop began at `y = 870` on a window **861 pixels tall**: out of bounds, so both
+  captures were empty and the stable control was stable because it was blank. **The same bounds error
+  this project has made four times**, including twice in the round that introduced the capture helper.
+
+**Two controls, and both of them controlled the wrong thing.** A control proves the *instrument* is
+stable; it does not prove the instrument is looking anywhere. That distinction is the whole lesson here
+and it is narrower than the earlier ones: I have been adding controls, and they have been passing, and
+this time passing meant nothing because the crop was outside the image.
+
+**So the wiring is out.** `app/main.cpp` is back to its committed state and no unverified control ships.
+The Origin field (§11.32) was drawn, clicked, and silently did nothing for several rounds; that is the
+failure this revert avoids, and it is worth more than the feature would have been.
+
+**The model change from §11.42 stands and is unaffected** — it is tested by 24 checks with no GUI in
+them, which is exactly why it can be committed while the control cannot.
+
+**The region click needs a verification whose subject is bounded and known to be on screen**: a crop
+whose bounds are asserted against the bitmap before it is taken, or an observable read back through a
+message rather than an image. The first step next round is to make the harness assert
+`crop.right <= bitmap.width && crop.bottom <= bitmap.height` and fail loudly when it does not.
