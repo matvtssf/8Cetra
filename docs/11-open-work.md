@@ -351,3 +351,26 @@ consistent with "these are different songs".
 - the one real gap found was the opposite direction: **`Ctrl+Y` redo worked but was undocumented**, and
   it is now in both locales. The arrow keys, Home and PgUp/PgDn are handled and deliberately not listed;
   they are navigation rather than editing.
+
+### 11.4.3 A check that cannot fail proves nothing — twice in one round
+
+Two near-misses in the same round, both the same shape.
+
+**The help overlay was verified by looking at it.** Pressing F1 and capturing the window shows the
+overlay rendering correctly, with every line present and no overflow, including the `Ctrl+Y redo` entry
+added this round. That is a real check.
+
+**Then a second check that was not.** A follow-up tried to confirm that Escape closes the overlay by
+comparing a pixel signature of the window before and after. The C# helper would not compile — `Add-Type`
+needs the assembly passed as `-ReferencedAssemblies`, not just loaded — so every signature came back as
+an **empty string**, and the comparisons printed "matches" and "UNCHANGED" because empty equals empty.
+
+**A check whose failure mode is indistinguishable from success is worse than no check**, and this is the
+same lesson as the `SpuReverb::process` stub two rounds ago, where "the render is still slow" was
+meaningful only because the stub was proved to be active by its unreachable-code warnings. Here there
+was no such proof, and the output looked like a pass.
+
+**The rule**: before trusting a check, make it produce a value you can see, and confirm that a
+deliberately broken input changes it. The Escape behaviour is not in doubt — it is four lines of
+`if (g_app.showHelp) { g_app.showHelp = false; ... }` — but the point is that the check as written
+could not have told anyone either way.
