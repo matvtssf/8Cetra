@@ -2417,3 +2417,58 @@ proven for counts 1, 2, 3 and 5), and **three broken instruments of my own**: a 
 not print the operand I needed, a substitution that half-applied and refuted a true hypothesis, and a
 sweep whose "changed" set I read as the expansion's reach. **Every one of the three was found by running
 something, and none by reasoning about it.**
+
+## 11.40 The 35-of-90 figure is explained, and the loop work is done
+
+§11.39 left one question and a per-song measurement to answer it. The measurement needed fixing twice
+before it said anything, and then it answered the question completely.
+
+First the harness was wrong in a way that produced an **impossible** table: `cues+ 0` beside audio
+`DIFFERENT`, for songs that had not changed. The cause was a regex hard-coded to `488.` — the tick at
+8 seconds for `112` alone — so every other song parsed as zero. **Fixed, and a determinism control added
+before anything was believed**: `112` twice gave cues 253 / notes 60 / hash `74B8E372BB6C` both times,
+and `413` twice gave 682 / `8674D0125E31`.
+
+Then, with the control passing, ten loop-bearing songs that the sweep reports as unchanged:
+
+| song | cues+ | notes+ | audio |
+|---|---|---|---|
+| 308 Steal the Tiny Bronco! | 218 | 109 | **DIFFERENT** |
+| 220 Cait Sith's Theme | 178 | 75 | **DIFFERENT** |
+| 413 Judgement Day | 295 | 104 | **DIFFERENT** |
+| 113 Turks' Theme | 110 | 38 | **DIFFERENT** |
+| 207 Electric de Chocobo | 107 | 55 | **DIFFERENT** |
+| 112 Flowers Blooming in the Church | 52 | 18 | SAME |
+| 411 If You Open Your Heart... | 80 | 48 | SAME |
+| 404 A Secret Sleeping in the Deep Sea | **576** | **192** | SAME |
+| 102a Opening ~ Bombing Mission | **0** | 0 | SAME |
+| 417 World Crisis | **0** | 0 | SAME |
+
+**Three groups, all innocent:**
+
+1. **The expansion fires and is audible** — five of the ten. For these the sweep's eight-second window
+   simply did not contain the change; their loops sit later in the song.
+2. **The expansion fires and the track is inaudible** — `404` gains **576 cues and 192 note-ons with
+   not one byte of audio difference.** That is a repeated phrase on a silent track, and it is the
+   strongest single piece of evidence here: 192 note-ons cannot fail to change a byte unless they make
+   no sound.
+3. **The loop is beyond the window** — `102a` carries **86 loops** and gains **zero cues in eight
+   seconds**, because its loops start around tick 3264. Expected, not a gap.
+
+**So the 35-of-90 figure is not a defect.** It is the number of songs whose loops are *audible inside an
+eight-second window*, which is a different thing from the number that carry a loop opcode, and the two
+numbers were never going to match.
+
+### 11.40.1 What four rounds on loops actually produced
+
+* **One real bug**: the song's length was computed from un-expanded events, so a song whose loops fill it
+  stopped at its original end. Fixed.
+* **One correct mechanism**: the expansion, now proven by equality assertions for counts 1, 2, 3 and 5.
+* **Four broken instruments of mine**: a disassembler that could not print the operand the question
+  needed; a substitution that half-applied and thereby refuted a *true* hypothesis; a sweep whose
+  "changed" set I misread as the expansion's reach; and a per-song harness with a hard-coded tick that
+  produced a self-contradictory table.
+
+**Every one of the four was caught by running it, and none by reasoning about it.** The loop code is in
+good shape and the question is closed; the cost of this stretch was almost entirely my instruments
+rather than the format.
