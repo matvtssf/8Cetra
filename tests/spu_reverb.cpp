@@ -19,6 +19,7 @@
 
 #include "akseq/chip/spu_reverb.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -136,6 +137,100 @@ int main() {
       const bool anyCoefficient = p.vIIR != 0 || p.vCOMB1 != 0 || p.vCOMB2 != 0 || p.vCOMB3 != 0 ||
                                   p.vCOMB4 != 0 || p.vWALL != 0 || p.vAPF1 != 0 || p.vAPF2 != 0;
       check(anyCoefficient, std::string(p.name) + " is not an all-zero entry");
+    }
+  }
+
+  std::printf("[5] the network is stable, and it is NOT silent\n");
+  {
+    // The two failure modes, and both have actually happened here. An earlier attempt at this DSP
+    // produced EXACTLY ZERO for every preset, and a silent network passes every "does it blow up"
+    // check - so the non-silence check below is the one that matters. The other is a runaway: this is
+    // a recursive network and a wrong sign makes it grow instead of decay.
+    const ReverbPreset* preset = reverbPresetForType(3);
+    if (preset == nullptr) {
+      check(false, "type 3 is needed for the stability check");
+    } else {
+      SpuReverb unit;
+      check(unit.configure(preset, 44100.0), "the unit configures for Studio Large");
+      check(unit.bufferHalfwords() == 0x40000, "and allocates the whole reverb region");
+      unit.setDepth(10240);
+      unit.setEnabled(true);
+
+      constexpr std::size_t kFrames = 44100 * 3;
+      double peak = 0.0;
+      double energy = 0.0;
+      double firstHalf = 0.0;
+      bool finite = true;
+      for (std::size_t i = 0; i < kFrames; ++i) {
+        const float in = (i < 441) ? 1.0f : 0.0f;  // a tenth of a second of input, then silence
+        float l = 0.0f;
+        float r = 0.0f;
+        unit.process(in, in, &l, &r);
+        if (!std::isfinite(l) || !std::isfinite(r)) {
+          finite = false;
+          break;
+        }
+        const double m = std::abs(l) + std::abs(r);
+        peak = std::max(peak, static_cast<double>(std::abs(l)));
+        energy += m;
+        if (i < kFrames / 2) firstHalf += m;
+      }
+
+      check(finite, "every output sample is finite - the network does not run away");
+      check(peak < 8.0, "and never returns more than a few times the input");
+      std::printf("      peak %.5f, total energy %.3f (%.3f of it in the first half)\n", peak, energy,
+                  firstHalf);
+      // THE ONE THAT MATTERS. Silence is what the previous attempt produced, and silence passes every
+      // other check in this section.
+      check(energy > 0.001, "the reverb produces sound at all - it is not the silent network");
+      check(firstHalf > energy - firstHalf,
+            "most of the energy is in the first half, so the tail decays");
+    }
+  }
+
+  std::printf("[6] switched off or with no preset it contributes nothing\n");
+  {
+    SpuReverb unit;
+    check(unit.configure(reverbPresetForType(4), 44100.0), "configured for Hall");
+    unit.setEnabled(false);
+    float l = 1.0f;
+    float r = 1.0f;
+    unit.process(1.0f, 1.0f, &l, &r);
+    check(l == 0.0f && r == 0.0f, "disabled, the wet output is exactly zero");
+
+    SpuReverb none;
+    check(!none.configure(nullptr, 44100.0), "a null preset is refused");
+    check(!none.enabled(), "and leaves the unit disabled rather than holding an old room");
+    none.process(1.0f, 1.0f, &l, &r);
+    check(l == 0.0f && r == 0.0f, "so it contributes nothing");
+  }
+
+  std::printf("[7] every preset the driver carries is stable and makes sound\n");
+  {
+    for (std::size_t i = 1; i < kReverbPresetCount; ++i) {
+      SpuReverb unit;
+      unit.configure(&kReverbPresets[i], 44100.0);
+      unit.setDepth(10240);
+      unit.setEnabled(true);
+      double peak = 0.0;
+      double energy = 0.0;
+      bool finite = true;
+      for (std::size_t f = 0; f < 44100; ++f) {
+        const float in = (f < 441) ? 1.0f : 0.0f;
+        float l = 0.0f;
+        float r = 0.0f;
+        unit.process(in, in, &l, &r);
+        if (!std::isfinite(l) || !std::isfinite(r)) {
+          finite = false;
+          break;
+        }
+        peak = std::max(peak, static_cast<double>(std::abs(l)));
+        energy += std::abs(l) + std::abs(r);
+      }
+      std::printf("      %-14s peak %.5f  energy %.3f\n", kReverbPresets[i].name, peak, energy);
+      check(finite, std::string(kReverbPresets[i].name) + " stays finite");
+      check(peak < 8.0, std::string(kReverbPresets[i].name) + " does not blow up");
+      check(energy > 0.0001, std::string(kReverbPresets[i].name) + " produces sound");
     }
   }
 

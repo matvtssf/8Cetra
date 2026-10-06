@@ -146,18 +146,233 @@ inline constexpr std::size_t kReverbPresetCount = sizeof(kReverbPresets) / sizeo
   return static_cast<std::size_t>(largest) * 8u;
 }
 
-// THE DSP IS NOT HERE YET, and this is why.
+// THE DSP, PORTED FROM A KNOWN-WORKING IMPLEMENTATION RATHER THAN RECONSTRUCTED.
 //
-// A ReverbUnit was written against the published algorithm and produced EXACTLY ZERO for every preset.
-// The cause is structural, not a typo: that algorithm READS the four comb addresses (`mLCOMB1..4`) but
-// never writes them. Only the two wall reflections and the two all-pass addresses are written, so the
-// early-echo taps read a region nothing ever fills and the network is silent from the first sample.
-// The hardware must write those taps somewhere the published code does not show.
+// An earlier attempt produced exact silence for every preset and was abandoned with a note saying the
+// comb addresses were never written. **That diagnosis was wrong.** They ARE written, by the MIX_DEST
+// accumulators, and read back as the buffer address advances - which is why the wrap model is what
+// makes the network work at all. docs/08 8.12.1 has the full account of the correction.
 //
-// That is a missing reference, not something to guess at. A reverb invented to make sound would be
-// wrong in a way nobody can hear on a machine with no audio device, and the whole point of taking this
-// slowly was to avoid exactly that. So the TABLE ships - it is verified, gated, and it is the part that
-// was genuinely unknown - and the DSP waits for a source that shows where the comb taps are written.
+// This port follows Neill Corlett's PeOPS reverb, which is known to work, using the register names from
+// psx-spx. Both lists are in register order, so a ReverbPreset field maps to a register by POSITION:
+//
+//   dAPF1, dAPF2          -> FB_SRC_A, FB_SRC_B
+//   vIIR                  -> IIR_ALPHA
+//   vCOMB1..vCOMB4        -> ACC_COEF_A..D
+//   vWALL, vAPF1, vAPF2   -> IIR_COEF, FB_ALPHA, FB_X
+//   mLSAME, mRSAME        -> IIR_DEST_A0, IIR_DEST_A1
+//   mLCOMB1, mRCOMB1      -> ACC_SRC_A0, ACC_SRC_A1     (and B0/B1, C0/C1, D0/D1 for the rest)
+//   dLSAME, dRSAME        -> IIR_SRC_A0, IIR_SRC_A1
+//   mLDIFF, mRDIFF        -> IIR_DEST_B0, IIR_DEST_B1
+//   dLDIFF, dRDIFF        -> IIR_SRC_B1, IIR_SRC_B0     (B1 BEFORE B0 - not a typo in the hardware)
+//   mLAPF1/2, mRAPF1/2    -> MIX_DEST_A0, A1, B0, B1    <- the ones that get WRITTEN
+//   vLIN, vRIN            -> IN_COEF_L, IN_COEF_R
+//
+// THE BUFFER is halfwords wrapping over [base, 0x3FFFF] - psx-spx's "end address is fixed at 7FFFEh" in
+// bytes. An address field is in 8-byte units, so a field is `value * 4` halfwords. Two things about it
+// are easy to get wrong and both are load-bearing: the data is ONE mono delay line, not a stereo pair,
+// and the work address advances by two halfwords per 22050 Hz step while the output runs at twice that.
+//
+// THE DOWNSAMPLE FILTER IS A GUESS and is marked as one in docs/08: Corlett's own eight coefficients,
+// which he states are his approximation because he could not derive the SPU's bandlimiting. Everything
+// downstream of it is his algorithm, which is why this is a port and not a reconstruction.
+class SpuReverb {
+ public:
+  // `sampleRate` is the host rate; the reverb itself always runs at 22050.
+  bool configure(const ReverbPreset* preset, double sampleRate) noexcept {
+    if (preset == nullptr) {
+      enabled_ = false;
+      preset_ = nullptr;
+      return false;
+    }
+    preset_ = preset;
+    if (buffer_.size() != kBufferHalfwords) buffer_.assign(kBufferHalfwords, 0);
+    else std::fill(buffer_.begin(), buffer_.end(), 0);
+    addr_ = 0;
+    downPos_ = 0;
+    std::fill(std::begin(downL_), std::end(downL_), 0.0f);
+    std::fill(std::begin(downR_), std::end(downR_), 0.0f);
+    stepAccumulator_ = 0.0;
+    stepIncrement_ = 22050.0 / (sampleRate > 0.0 ? sampleRate : 44100.0);
+    outLeft_ = 0.0f;
+    outRight_ = 0.0f;
+    enabled_ = true;
+    return true;
+  }
+
+  void setEnabled(bool on) noexcept { enabled_ = on; }
+  [[nodiscard]] bool enabled() const noexcept { return enabled_ && preset_ != nullptr; }
+
+  // The driver's 0xEA reverb depth, observed as 10240 in the FF7 set. Used as a wet scale; docs/08
+  // 8.12.1 lists the mapping as an inference rather than a reading.
+  void setDepth(std::uint16_t depth) noexcept {
+    constexpr double kObservedFull = 10240.0;
+    wet_ = std::clamp(static_cast<double>(depth) / kObservedFull, 0.0, 1.0);
+  }
+
+  // One stereo output sample. Writes the WET reverb to be ADDED to the dry signal.
+  void process(float inLeft, float inRight, float* outLeft, float* outRight) noexcept {
+    if (!enabled()) {
+      *outLeft = 0.0f;
+      *outRight = 0.0f;
+      return;
+    }
+    downL_[downPos_] = inLeft * 32768.0f;
+    downR_[downPos_] = inRight * 32768.0f;
+    downPos_ = (downPos_ + 1) & 7;
+
+    stepAccumulator_ += stepIncrement_;
+    if (stepAccumulator_ >= 1.0) {
+      stepAccumulator_ -= 1.0;
+      step();
+    }
+    *outLeft = outLeft_ * static_cast<float>(wet_);
+    *outRight = outRight_ * static_cast<float>(wet_);
+  }
+
+  void reset() noexcept {
+    std::fill(buffer_.begin(), buffer_.end(), 0);
+    std::fill(std::begin(downL_), std::end(downL_), 0.0f);
+    std::fill(std::begin(downR_), std::end(downR_), 0.0f);
+    addr_ = 0;
+    downPos_ = 0;
+    stepAccumulator_ = 0.0;
+  }
+
+  [[nodiscard]] std::size_t bufferHalfwords() const noexcept { return buffer_.size(); }
+
+ private:
+  static constexpr std::size_t kBufferHalfwords = 0x40000;  // the whole SPU reverb region
+
+  // An address field in 8-byte units, as a halfword offset.
+  [[nodiscard]] static std::int32_t offset(std::uint16_t value) noexcept {
+    return static_cast<std::int32_t>(value) * 4;
+  }
+  // A coefficient: a signed 15-bit register value.
+  [[nodiscard]] static std::int32_t coefficient(std::uint16_t raw) noexcept {
+    return (raw & 0x8000u) ? static_cast<std::int32_t>(raw) - 0x10000 : static_cast<std::int32_t>(raw);
+  }
+  [[nodiscard]] std::int32_t get(std::int32_t fromCursor) const noexcept {
+    std::int32_t i = fromCursor + addr_;
+    while (i < 0) i += static_cast<std::int32_t>(kBufferHalfwords);
+    while (i > 0x3FFFF) i -= static_cast<std::int32_t>(kBufferHalfwords);
+    return buffer_[static_cast<std::size_t>(i)];
+  }  void set(std::int32_t fromCursor, std::int32_t value) noexcept {
+    std::int32_t i = fromCursor + addr_;
+    while (i < 0) i += static_cast<std::int32_t>(kBufferHalfwords);
+    while (i > 0x3FFFF) i -= static_cast<std::int32_t>(kBufferHalfwords);
+    buffer_[static_cast<std::size_t>(i)] = std::clamp(value, -32768, 32767);
+  }
+
+  // One reverb step, at 22050 Hz.
+  void step() noexcept {
+    const ReverbPreset& p = *preset_;
+    // Corlett's eight downsample coefficients. See the class comment: these are his approximation.
+    static constexpr std::int32_t kDown[8] = {1283, 5344, 10895, 15243, 15243, 10895, 5344, 1283};
+    std::int32_t inputL = 0;
+    std::int32_t inputR = 0;
+    for (int x = 0; x < 8; ++x) {
+      const std::size_t i = static_cast<std::size_t>((downPos_ + x) & 7);
+      inputL += (static_cast<std::int32_t>(downL_[i]) * kDown[x]) >> 8;
+      inputR += (static_cast<std::int32_t>(downR_[i]) * kDown[x]) >> 8;
+    }
+    inputL >>= 8;
+    inputR >>= 8;
+
+    const std::int32_t iirAlpha = coefficient(p.vIIR);
+    const std::int32_t iirCoef = coefficient(p.vWALL);
+    const std::int32_t fbAlpha = coefficient(p.vAPF1);
+    const std::int32_t fbX = coefficient(p.vAPF2);
+    const std::int32_t inL = coefficient(p.vLIN);
+    const std::int32_t inR = coefficient(p.vRIN);
+
+    const std::int32_t iirDestA0 = offset(p.mLSAME);
+    const std::int32_t iirDestA1 = offset(p.mRSAME);
+    const std::int32_t iirDestB0 = offset(p.mLDIFF);
+    const std::int32_t iirDestB1 = offset(p.mRDIFF);
+    const std::int32_t iirSrcA0 = offset(p.dLSAME);
+    const std::int32_t iirSrcA1 = offset(p.dRSAME);
+    const std::int32_t iirSrcB1 = offset(p.dLDIFF);  // B1 before B0: the hardware really is like this
+    const std::int32_t iirSrcB0 = offset(p.dRDIFF);
+    const std::int32_t accSrcA0 = offset(p.mLCOMB1);
+    const std::int32_t accSrcA1 = offset(p.mRCOMB1);
+    const std::int32_t accSrcB0 = offset(p.mLCOMB2);
+    const std::int32_t accSrcB1 = offset(p.mRCOMB2);
+    const std::int32_t accSrcC0 = offset(p.mLCOMB3);
+    const std::int32_t accSrcC1 = offset(p.mRCOMB3);
+    const std::int32_t accSrcD0 = offset(p.mLCOMB4);
+    const std::int32_t accSrcD1 = offset(p.mRCOMB4);
+    const std::int32_t mixDestA0 = offset(p.mLAPF1);
+    const std::int32_t mixDestA1 = offset(p.mRAPF1);
+    const std::int32_t mixDestB0 = offset(p.mLAPF2);
+    const std::int32_t mixDestB1 = offset(p.mRAPF2);
+    const std::int32_t fbSrcA = offset(p.dAPF1);
+    const std::int32_t fbSrcB = offset(p.dAPF2);
+
+    const std::int32_t coefA = coefficient(p.vCOMB1);
+    const std::int32_t coefB = coefficient(p.vCOMB2);
+    const std::int32_t coefC = coefficient(p.vCOMB3);
+    const std::int32_t coefD = coefficient(p.vCOMB4);
+
+    const std::int32_t iirInA0 = ((get(iirSrcA0) * iirCoef) >> 15) + ((inputL * inL) >> 15);
+    const std::int32_t iirInA1 = ((get(iirSrcA1) * iirCoef) >> 15) + ((inputR * inR) >> 15);
+    const std::int32_t iirInB0 = ((get(iirSrcB0) * iirCoef) >> 15) + ((inputL * inL) >> 15);
+    const std::int32_t iirInB1 = ((get(iirSrcB1) * iirCoef) >> 15) + ((inputR * inR) >> 15);
+
+    const std::int32_t iirA0 =
+        ((iirInA0 * iirAlpha) >> 15) + ((get(iirDestA0) * (32768 - iirAlpha)) >> 15);
+    const std::int32_t iirA1 =
+        ((iirInA1 * iirAlpha) >> 15) + ((get(iirDestA1) * (32768 - iirAlpha)) >> 15);
+    const std::int32_t iirB0 =
+        ((iirInB0 * iirAlpha) >> 15) + ((get(iirDestB0) * (32768 - iirAlpha)) >> 15);
+    const std::int32_t iirB1 =
+        ((iirInB1 * iirAlpha) >> 15) + ((get(iirDestB1) * (32768 - iirAlpha)) >> 15);
+
+    // The IIR destinations are deposited one sample AHEAD, which is what the hardware does.
+    set(iirDestA0 + 2, iirA0);
+    set(iirDestA1 + 2, iirA1);
+    set(iirDestB0 + 2, iirB0);
+    set(iirDestB1 + 2, iirB1);
+
+    const std::int32_t acc0 = ((get(accSrcA0) * coefA) >> 15) + ((get(accSrcB0) * coefB) >> 15) +
+                              ((get(accSrcC0) * coefC) >> 15) + ((get(accSrcD0) * coefD) >> 15);
+    const std::int32_t acc1 = ((get(accSrcA1) * coefA) >> 15) + ((get(accSrcB1) * coefB) >> 15) +
+                              ((get(accSrcC1) * coefC) >> 15) + ((get(accSrcD1) * coefD) >> 15);
+
+    const std::int32_t fbA0 = get(mixDestA0 - fbSrcA);
+    const std::int32_t fbA1 = get(mixDestA1 - fbSrcA);
+    const std::int32_t fbB0 = get(mixDestB0 - fbSrcB);
+    const std::int32_t fbB1 = get(mixDestB1 - fbSrcB);
+
+    set(mixDestA0, acc0 - ((fbA0 * fbAlpha) >> 15));
+    set(mixDestA1, acc1 - ((fbA1 * fbAlpha) >> 15));
+    // PeOPS writes `FB_ALPHA ^ 0xFFFF8000`, which flips the sign bit of the 16-bit register. That is
+    // -FB_ALPHA as a signed coefficient, written out here so the intent is visible rather than encoded
+    // in a magic constant.
+    set(mixDestB0, ((fbAlpha * acc0) >> 15) - ((fbA0 * -fbAlpha) >> 15) - ((fbB0 * fbX) >> 15));
+    set(mixDestB1, ((fbAlpha * acc1) >> 15) - ((fbA1 * -fbAlpha) >> 15) - ((fbB1 * fbX) >> 15));
+
+    const std::int32_t wetL = (get(mixDestA0) + get(mixDestB0)) / 3;
+    const std::int32_t wetR = (get(mixDestA1) + get(mixDestB1)) / 3;
+    outLeft_ = static_cast<float>(wetL) / 32768.0f;
+    outRight_ = static_cast<float>(wetR) / 32768.0f;
+
+    addr_ = (addr_ + 2) & 0x3FFFF;
+  }
+
+  const ReverbPreset* preset_ = nullptr;
+  std::vector<std::int32_t> buffer_;
+  std::int32_t addr_ = 0;
+  float downL_[8]{};
+  float downR_[8]{};
+  std::size_t downPos_ = 0;
+  double stepAccumulator_ = 0.0;
+  double stepIncrement_ = 0.5;
+  float outLeft_ = 0.0f;
+  float outRight_ = 0.0f;
+  double wet_ = 1.0;
+  bool enabled_ = false;
+};
 }  // namespace akseq::chip::spu
 
 #endif  // AKSEQ_CHIP_SPU_REVERB_H
