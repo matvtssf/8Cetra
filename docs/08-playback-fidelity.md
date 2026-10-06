@@ -511,3 +511,25 @@ algorithm. If the reverb sounds wrong, that filter is the first thing to suspect
 
 **What is still an inference**: how `0xEA`'s depth maps to wet level. The code treats the observed
 10240 as full wet. Listening is the only way to settle it.
+
+### 8.12.2 Two properties of the reverb worth knowing
+
+**It does not depend on how the caller chops the render.** The reverb carries a downsampler position
+and a fractional step accumulator across calls, so a step could land on a different sample depending on
+where the caller stopped — the same failure that made the modulated output chunk-dependent once
+already. `tests/playback_window.cpp` renders the same reverb-laden song in one call and in chunks of 1,
+7, 64, 1000 and 4096 frames, and requires the samples to be identical. They are. It also builds two
+players from the same sequence and requires them to agree, which a static or shared buffer would break.
+
+**Its AUDIO state is deliberately not rewound on a seek, but its SETTING is.** These are two different
+things and only one of them should be restored:
+
+- the **setting** — whether reverb is on, and at what depth — is replayed by `resetToFrame`, because the
+  `Reverb` cue is in the same dispatcher as the modulation cues. A seek lands with the right reverb
+  switched on.
+- the **delay line** is not rewound. A reverb tail is history: on hardware, seeking into the middle of a
+  song does not silence the room, and a loop point does not cut the tail that crosses it. Restoring the
+  buffer would be the wrong answer, and it also means the samples after a seek are **not** expected to
+  match a fresh play-through. Any future test asserting play-vs-replay equality for a song with reverb
+  is asserting something false; the modulation has that equality test and the reverb deliberately does
+  not.

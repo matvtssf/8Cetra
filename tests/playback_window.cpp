@@ -806,6 +806,75 @@ int main() {
           "a reverb type with no preset falls back to dry instead of failing");
   }
 
+  std::printf("[13] the reverb does not depend on how the caller chops the render\n");
+  {
+    // The same property that failed for the LFO, and the reverb is more exposed to it: it carries a
+    // downsampler position and a fractional step accumulator across calls, so a step can land on a
+    // different sample depending on where the caller stopped. An exported file must not depend on the
+    // buffer size the audio device happened to ask for.
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    const std::size_t total = 44100;
+
+    auto build = [&]() {
+      Sequence seq = sustainedSequence(0);
+      seq.reverbType = 3;
+      Event on;
+      on.offset = 0x20;
+      on.opcode = 0xC2;
+      on.operandBytes = 0;
+      on.category = Category::Control;
+      on.mnemonic = "ReverbOn";
+      on.tick = 0;
+      seq.tracks[0].events.insert(seq.tracks[0].events.begin(), on);
+      return seq;
+    };
+
+    std::vector<std::int16_t> whole(total * 2, 0);
+    {
+      akseq::play::Player player(build(), options);
+      player.render(whole.data(), total);
+    }
+    std::size_t differs = 0;
+    std::size_t worstChunk = 0;
+    for (std::size_t chunk : {std::size_t{1}, std::size_t{7}, std::size_t{64}, std::size_t{1000},
+                              std::size_t{4096}}) {
+      std::vector<std::int16_t> chopped(total * 2, 0);
+      akseq::play::Player player(build(), options);
+      std::size_t at = 0;
+      while (at < total) {
+        const std::size_t n = std::min(chunk, total - at);
+        player.render(chopped.data() + at * 2, n);
+        at += n;
+      }
+      std::size_t thisDiffers = 0;
+      for (std::size_t i = 0; i < whole.size(); ++i) {
+        if (whole[i] != chopped[i]) ++thisDiffers;
+      }
+      if (thisDiffers > 0) {
+        std::printf("      chunk %zu: %zu of %zu samples differ from the single-call render\n", chunk,
+                    thisDiffers, whole.size());
+      }
+      differs += thisDiffers;
+      worstChunk = chunk;
+    }
+    check(differs == 0, "rendering in chunks gives the same samples as one call (last tried chunk " +
+                            std::to_string(worstChunk) + ")");
+
+    // And the state must not leak between players: two players built from the same sequence and fed the
+    // same input must agree, which a static or shared buffer would break.
+    std::vector<std::int16_t> again(total * 2, 0);
+    {
+      akseq::play::Player player(build(), options);
+      player.render(again.data(), total);
+    }
+    std::size_t betweenPlayers = 0;
+    for (std::size_t i = 0; i < whole.size(); ++i) {
+      if (whole[i] != again[i]) ++betweenPlayers;
+    }
+    check(betweenPlayers == 0, "two players from the same sequence agree");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
