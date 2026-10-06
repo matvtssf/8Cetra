@@ -67,6 +67,19 @@ foreach ($config in 'Release', 'Debug') {
     $failures += "$config configure failed"; $step.Output | Select-Object -Last 12; continue
   }
 
+  # DELETE THE ARTEFACTS BEFORE BUILDING. A build that fails, or that ninja skips, leaves the PREVIOUS
+  # exe in place - and the next ctest run then tests the old binary and reports it as a product defect.
+  # That happened three separate times in one day, from three different people: a Release-only
+  # "playback_window failure" that printed a test NAME ABSENT FROM THE TREE, a partial --clean-first, and
+  # a Copy-Item restore that preserved an old mtime. In a shared build tree this is the single largest
+  # source of numbers that look like results and are not.
+  #
+  # Deleting first means a build that did not really happen leaves NOTHING to test, so ctest fails
+  # loudly. A missing binary is an honest failure; a stale one is a lie that looks green.
+  Get-ChildItem (Join-Path $dir 'tests') -Filter '*.exe' -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+  Remove-Item (Join-Path $dir 'app\akseq.exe') -Force -ErrorAction SilentlyContinue
+
   $step = Invoke-Step 'build' "`"$cmake`" --build `"$dir`""
   # A warning is not a failure, but it is worth seeing: /W4 is on and the project is kept clean.
   $warnings = $step.Output | Select-String -Pattern ': warning ' | Select-Object -First 5
