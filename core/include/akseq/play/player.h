@@ -398,14 +398,21 @@ class Player {
   struct Modulation {
     bool vibrato = false;
     bool tremolo = false;
-    double rateHz = 5.0;
+    // Each modulator keeps its OWN rate, shape and start. They used to share `rateHz` and
+    // `startSeconds`, and the render compounded that by choosing ONE wave for both - `isTremolo` was
+    // `tremolo && !vibrato`, so a track with both armed took the vibrato's shape, rate and phase and
+    // used them for the tremolo as well. The two were locked together, not merely sharing a number,
+    // and 1043 of the 1114 modulation spans in the FF7 set never turn off, so an overlap is not rare.
+    double vibratoRateHz = 5.0;
+    double tremoloRateHz = 5.0;
     // Separate depths, because they arrive in separate opcodes - 0xB5 for vibrato and 0xB9 for
     // tremolo - and sharing one field meant whichever came last silenced the other. Tremolo is rare
-    // in the FF7 set (9 events against 1077) but it is still wrong to let it overwrite a vibrato
+    // in the FF7 set (25 spans against 1089) but it is still wrong to let it overwrite a vibrato
     // depth, and vice versa.
     double vibratoDepth = 0.0;  // in sixteenths of a semitone
     double tremoloDepth = 0.0;  // in sixteenths of full scale
-    double startSeconds = 0.0;
+    double vibratoStartSeconds = 0.0;
+    double tremoloStartSeconds = 0.0;
     // The modulator SHAPE, as the driver's 0xB4/0xB8 third operand. Carried rather than ignored: the
     // values actually used across the FF7 set are 6 (976 of 1077 vibrato events), then 1, 5, 0 and 10,
     // and what those select is not yet known - docs/10 records that as an open question rather than

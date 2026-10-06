@@ -796,11 +796,11 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     case CueKind::Vibrato:
       // a is the rate, b is the SHAPE. The depth is deliberately NOT touched here: it belongs to the
       // separate 0xB5 cue, and setting it from this one was the bug docs/10 describes.
-      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      if (cue.a > 0) m.vibratoRateHz = static_cast<double>(cue.a);
       if (cue.b > 0) m.vibratoShape = cue.b;
       m.vibrato = true;
       // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
-      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      m.vibratoStartSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
       break;
     case CueKind::VibratoDepth:
       if (cue.a > 0) m.vibratoDepth = static_cast<double>(cue.a);
@@ -809,10 +809,10 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       m.vibrato = false;
       break;
     case CueKind::Tremolo:
-      if (cue.a > 0) m.rateHz = static_cast<double>(cue.a);
+      if (cue.a > 0) m.tremoloRateHz = static_cast<double>(cue.a);
       if (cue.b > 0) m.tremoloShape = cue.b;
       m.tremolo = true;
-      m.startSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      m.tremoloStartSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
       break;
     case CueKind::TremoloDepth:
       if (cue.a > 0) m.tremoloDepth = static_cast<double>(cue.a);
@@ -887,36 +887,44 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     const std::size_t voiceIndex = voiceOfTrack_[t];
     if (voiceIndex >= chip::spu::kVoiceCount) continue;
     auto& voice = chip_.voices[voiceIndex];
-    const double since = seconds - m.startSeconds;
-    if (since < 0.0) continue;  // still inside the delay
+    // Each modulator keeps its own rate, shape and start. They used to share ONE wave:
+    // `isTremolo` was `tremolo && !vibrato`, so a track with both armed took the vibrato's shape, rate
+    // and phase and used them for the tremolo as well - the two were locked together, not merely
+    // sharing a number. 1043 of the 1114 modulation spans in the FF7 set never turn off, so this is
+    // not a rare overlap.
+    //
+    // The delay is now per modulator too. There was one early `if (since < 0) continue`, which skipped
+    // a whole TRACK while its vibrato was still delayed - including a tremolo or pan LFO that was
+    // already running.
+    const double vibratoSince = seconds - m.vibratoStartSeconds;
+    const double tremoloSince = seconds - m.tremoloStartSeconds;
     // The waveform is the driver's OWN table, not a sine. Each form is a sequence of amplitudes with a
     // loop point, and several of them - including shape 6, which 976 of the 1077 FF7 vibrato events
     // select - are RAMPS that play once and then repeat their loudest sub-cycle. See lfo_forms.h.
     //
-    // The phase advances by `rate * loopLength` entries per second. That makes the first pass through
-    // a form take one cycle per sub-cycle: shape 6 has four sub-cycles at 1 Hz, so it ramps up over
-    // four seconds and then holds full depth. RATE IS STILL IN CYCLES PER SECOND, which is what it
-    // meant before this table arrived, so this change alters the SHAPE and not the SPEED.
-    const bool isTremolo = m.tremolo && !m.vibrato;
-    const LfoForm* form = lfoForm(isTremolo ? m.tremoloShape : m.vibratoShape);
-    double wave = 0.0;
-    if (form != nullptr && form->count > 3) {
-      const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
-      if (loopLength > 0.0) {
-        const double phase = since * m.rateHz * loopLength;
-        const double bounded = phase < 4.0e9 ? phase : 4.0e9;  // a long note must not overflow
-        wave = static_cast<double>(form->value(static_cast<std::uint32_t>(bounded))) / 32768.0;
+    // The phase advances by `rate * loopLength` entries per second. RATE IS IN CYCLES PER SECOND.
+    const auto lfoWave = [](const LfoForm* form, double rateHz, double elapsed) {
+      if (form != nullptr && form->count > 3) {
+        const double loopLength = static_cast<double>(form->count - 3 - form->loopStart);
+        if (loopLength > 0.0) {
+          const double phase = elapsed * rateHz * loopLength;
+          const double bounded = phase < 4.0e9 ? phase : 4.0e9;  // a long note must not overflow
+          return static_cast<double>(form->value(static_cast<std::uint32_t>(bounded))) / 32768.0;
+        }
       }
-    } else {
       // An index this build does not carry. A sine is a better answer than silence, and the shape
       // indices that occur in the FF7 set are all carried.
-      wave = std::sin(6.283185307179586 * m.rateHz * since);
-    }
+      return std::sin(6.283185307179586 * rateHz * elapsed);
+    };
+    const double wave =
+        vibratoSince >= 0.0 ? lfoWave(lfoForm(m.vibratoShape), m.vibratoRateHz, vibratoSince) : 0.0;
+    const double tremoloWave =
+        tremoloSince >= 0.0 ? lfoWave(lfoForm(m.tremoloShape), m.tremoloRateHz, tremoloSince) : 0.0;
     // The 0xA4 slide DISPLACES the note rather than modulating it, so it applies whether or not a
     // vibrato is armed - which is why this branch no longer tests `m.vibrato` alone. Combined into one
     // ratio so the two compose instead of one overwriting the other.
     const double slideRatio = m.pitchSlide != 0.0 ? std::pow(2.0, m.pitchSlide / 12.0) : 1.0;
-    if (voiceBasePitch_[t] > 0 && (m.vibrato || slideRatio != 1.0)) {
+    if (voiceBasePitch_[t] > 0 && ((m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0)) {
       // DEPTH, from the driver's own documentation rather than from a guess. The most significant bit
       // of the depth byte selects the RANGE and the low seven bits scale within it:
       //
@@ -928,7 +936,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       // sixteenths of a semitone, which made it 0.625 semitones - sixteen times too deep - and that is
       // the sort of thing that is audible without being obvious. Replaced with the published rule.
       double semitones = 0.0;
-      if (m.vibrato) {
+      if (m.vibrato && vibratoSince >= 0.0) {
         const double raw = m.vibratoDepth;
         const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 700.0 : 50.0;
         const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
@@ -939,15 +947,15 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
       voice.pitch = static_cast<std::uint16_t>(pitched);
     }
-    if (m.tremolo) {
+    if (m.tremolo && tremoloSince >= 0.0) {
       // Tremolo depth is a fraction of full scale, not a pitch offset, so the same byte means a
       // different thing: 0x80 clear gives a shallow dip, set gives a deep one. The observed tremolo
-      // depths are 20..120, all with bit 7 clear.
+      // depths are 20..120, all with bit 7 clear. Uses the TREMOLO's own wave, not the vibrato's.
       const double raw = m.tremoloDepth;
       const double ceiling = (static_cast<int>(raw) & 0x80) != 0 ? 1.0 : 0.5;
       const double dip =
           std::clamp((static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0) * ceiling * scale *
-                         (1.0 - wave) * 0.5,
+                         (1.0 - tremoloWave) * 0.5,
                      0.0, 1.0);
       const double keep = 1.0 - dip;
       voice.volumeLeft.level = static_cast<std::int32_t>(

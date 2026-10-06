@@ -893,6 +893,100 @@ int main() {
       check(panDiffers > 0, "a 0xBC PanLfo changes the rendered samples");
     }
 
+    // Vibrato and tremolo used to share ONE wave. The render chose `isTremolo = tremolo && !vibrato`,
+    // so a track with BOTH armed took the vibrato's shape, rate and phase and used them for the
+    // tremolo as well - the two were locked together, not merely sharing a number. 1043 of the 1114
+    // modulation spans in the FF7 set never turn off, so an overlap is not rare.
+    //
+    // The check has to measure the thing that was wrong, not merely that the audio changed. It counts
+    // the wobbles in the amplitude envelope: with the tremolo at 25 Hz and the vibrato at 1 Hz, a
+    // correct render wobbles the VOLUME about 25 times a second, and the shared-wave version about
+    // once a second. Counting peaks gives a number rather than a yes.
+    {
+      Sequence both;
+      both.ppqn = 48;
+      both.length = 4096;
+      both.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+
+      const auto control = [](std::uint32_t offset, std::uint8_t opcode, int operands, std::int32_t tick,
+                              int a, int b, int c) {
+        Event e;
+        e.offset = offset;
+        e.opcode = opcode;
+        e.operandBytes = static_cast<std::uint8_t>(operands);
+        e.category = Category::Control;
+        e.mnemonic = "Control";
+        e.tick = tick;
+        e.raw[0] = static_cast<std::uint8_t>(a);
+        e.raw[1] = static_cast<std::uint8_t>(b);
+        e.raw[2] = static_cast<std::uint8_t>(c);
+        return e;
+      };
+
+      // BOTH use shape 1, so the ONLY thing that differs between them is the RATE. An earlier version
+      // of this check gave the vibrato shape 6 and the tremolo shape 1, and the falsification refused
+      // to fail: shape 6 is a fast ramp, so the shared wave wobbled the volume about as often as the
+      // tremolo's own wave did and the count could not tell the two builds apart. A check that cannot
+      // distinguish the broken version from the fixed one is not a check.
+      track.events.push_back(control(0x21, 0xB4, 3, 0, 0, 1, 1));    // vibrato: rate 1, shape 1
+      track.events.push_back(control(0x22, 0xB5, 1, 0, 12, 0, 0));   // vibrato depth
+      track.events.push_back(control(0x23, 0xB8, 3, 0, 0, 25, 1));   // tremolo: rate 25, shape 1
+      track.events.push_back(control(0x24, 0xB9, 1, 0, 120, 0, 0));  // tremolo depth
+
+      Event note = noteEvent(0, 480, 0x25);
+      note.duration = 478;
+      note.key = 60;
+      track.events.push_back(note);
+      track.reachedEnd = true;
+      both.tracks.push_back(std::move(track));
+
+      std::vector<std::int16_t> pcm(total * 2, 0);
+      {
+        akseq::play::Player player(both, options);
+        player.render(pcm.data(), total);
+      }
+      std::vector<double> envelope;
+      for (std::size_t start = 0; start + 256 <= total; start += 256) {
+        double sum = 0.0;
+        for (std::size_t i = start; i < start + 256; ++i) {
+          const double left = pcm[i * 2];
+          const double right = pcm[i * 2 + 1];
+          sum += (left * left + right * right) * 0.5;
+        }
+        envelope.push_back(std::sqrt(sum / 256.0));
+      }
+      double mean = 0.0;
+      for (const double value : envelope) mean += value;
+      mean /= static_cast<double>(envelope.empty() ? 1 : envelope.size());
+
+      // Measure the envelope's energy at the two rates rather than counting peaks. Peak counting on a
+      // noisy envelope gave 69 in the shared build and 74 in the fixed one - that is noise, not a
+      // measurement, and it would have passed while proving nothing. Two DFT bins give one number per
+      // rate, and it is the RATIO that answers the question.
+      const double windowSeconds = 256.0 / 44100.0;
+      const auto energyAt = [&](double hz) {
+        double real = 0.0;
+        double imag = 0.0;
+        for (std::size_t i = 0; i < envelope.size(); ++i) {
+          const double angle = 6.283185307179586 * hz * static_cast<double>(i) * windowSeconds;
+          const double centred = envelope[i] - mean;
+          real += centred * std::cos(angle);
+          imag += centred * std::sin(angle);
+        }
+        return std::sqrt(real * real + imag * imag) /
+               static_cast<double>(envelope.empty() ? 1 : envelope.size());
+      };
+      const double atTremoloRate = energyAt(25.0);
+      const double atVibratoRate = energyAt(1.0);
+      const double ratio = atTremoloRate / (atVibratoRate > 1e-9 ? atVibratoRate : 1e-9);
+      std::printf("      envelope energy: 25 Hz %.4f, 1 Hz %.4f  (ratio %.1f)\n", atTremoloRate,
+                  atVibratoRate, ratio);
+      check(atTremoloRate > atVibratoRate * 2.0,
+            "the tremolo modulates the volume at ITS OWN rate, not the vibrato's");
+    }
+
     // A rewind must put the MODULATION back to the song's state as well, not just the instruments and
     // volumes. It did not: an armed vibrato survived with a start time pointing at a position the
     // song no longer occupied, so replaying a song gave different audio the second time.

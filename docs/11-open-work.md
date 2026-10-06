@@ -1533,3 +1533,58 @@ Two rounds, one download. It has:
   effect's size.
 
 Reading beat inferring on every count. The download is one command; the inferences took rounds.
+
+## 11.22 Vibrato and tremolo shared ONE wave — not just a rate
+
+§11.21 recorded that vibrato and tremolo share `rateHz` and `startSeconds`, and left it as a known
+issue. Looking at the render to fix it showed the defect was **larger than the note said**:
+
+```cpp
+const bool isTremolo = m.tremolo && !m.vibrato;   // both armed -> FALSE
+const LfoForm* form = lfoForm(isTremolo ? m.tremoloShape : m.vibratoShape);
+const double phase = since * m.rateHz * loopLength;
+const double wave = ...;                          // ONE wave, used for pitch AND volume
+```
+
+With **both** armed, `isTremolo` is false, so the tremolo took the **vibrato's shape, rate and phase**
+— and the single `wave` drove both the pitch and the volume. The two modulators were locked together,
+which is worse than sharing a number.
+
+**Not a rare overlap.** `psfinfo --modulation` measures 1114 spans across 90 songs — 1089 vibrato, 25
+tremolo — and **1043 of them never turn off**. Once a vibrato is armed it stays armed for the track, so
+any later tremolo on that track inherited it. Rates used: 1 (1071 times), then 3, 2, 20, 10 and 11, so a
+tremolo at 20 Hz drove a 1 Hz vibrato at 20 Hz.
+
+**There was a second defect in the same block**: one early `if (since < 0.0) continue` gated the whole
+TRACK on the vibrato's delay, so a tremolo or pan LFO already running was skipped while an unrelated
+vibrato was still waiting.
+
+**Fixed**: each modulator keeps its own rate, shape, start and wave, and the delay is per modulator. The
+PanLfo added in §11.21 already had its own, so the three are now consistent.
+
+### 11.22.1 Two versions of the check passed while proving nothing
+
+The first test counted peaks in the amplitude envelope: **69 wobbles in the broken build, 74 in the
+fixed one**. That is noise, and it would have passed. The falsification is the only reason this was
+noticed — a check that cannot tell the broken build from the fixed one is worse than no check, because
+it reports success.
+
+The second attempt gave the vibrato shape 6 and the tremolo shape 1, and the falsification **still**
+refused to fail: shape 6 is a fast ramp, so the shared wave wobbled the volume about as often as the
+tremolo's own wave. The test now gives **both the same shape**, so the only thing that differs is the
+rate.
+
+What replaced peak counting is two DFT bins of the envelope — one number per rate, and a ratio that
+answers the question:
+
+| build | 25 Hz | 1 Hz | ratio |
+|---|---|---|---|
+| fixed | **692.35** | 180.92 | **3.8** |
+| shared wave (the bug) | **17.50** | 658.22 | **0.03** |
+
+A forty-fold swing in the 25 Hz bin. That is a measurement.
+
+**Three times this session a test has passed while proving nothing**, and every time falsifying it is
+what caught that — the smoke test's unread listbox selection (§11.13.1), the `0xDD` check that needed
+the case absent, and now two versions of this one. The habit of disabling the thing and expecting
+failure is the single most productive thing in this document.
