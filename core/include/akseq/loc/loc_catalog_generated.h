@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 115> kCatalog = {{
+inline constexpr std::array<Entry, 117> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -19,6 +19,7 @@ inline constexpr std::array<Entry, 115> kCatalog = {{
     {"action.undo", "Undo", "元に戻す"},
     {"app.songs", "SONGS", "曲一覧"},
     {"app.tab.instruments", "INSTRUMENTS", "音色"},
+    {"app.tab.mml", "MML", "MML"},
     {"app.tab.sequencer", "SEQUENCER", "シーケンサー"},
     {"app.title", "Akao Sequencer", "Akao Sequencer"},
     {"error.load.failed", "load failed: {detail}", "読み込みに失敗しました: {detail}"},
@@ -41,6 +42,7 @@ inline constexpr std::array<Entry, 115> kCatalog = {{
     {"instrument.origin", "Origin", "由来"},
     {"instrument.sample", "Sample", "サンプル"},
     {"instrument.unnamed", "(not named yet)", "(未命名)"},
+    {"mml.placeholder", "MML export is not implemented yet - AKAO is a binary format, so MML has to be generated, and the dialect is still being decided.", "MML 出力は未実装です。AKAO はバイナリ形式のため MML は生成する必要があり、方言は検討中です。"},
     {"pane.channel", "{number}", "チャンネル{number}"},
     {"pane.measures", "MEASURES", "小節"},
     {"status.audio", "audio: {state}", "音声: {state}"},
