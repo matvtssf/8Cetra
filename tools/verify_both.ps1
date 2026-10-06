@@ -90,26 +90,37 @@ foreach ($config in 'Release', 'Debug') {
   }
 }
 
-# The GUI smoke test is NOT run here, and that is a measured decision rather than an oversight.
+# The GUI smoke test, driving the REAL application window.
 #
-# It was added to this gate, and it made the gate flaky. Three consecutive runs of the SAME build with
-# the SAME command produced three different outcomes:
+# It came OUT of this gate once, because it made the gate flaky: three runs of the same build with the
+# same command gave three different outcomes - a click that did not move the selection, exports that
+# produced no file, and a clean pass. The cause was fixed sleeps standing in for "the application has
+# handled that", which fails under load.
 #
-#   run 1: "the click did not even move the listbox selection"
-#   run 2: "the export after an edit produced no file" + "the export after undo produced no file"
-#   run 3: PASS, all 53 steps
+# Those are now polls and retries: the selection is read back and the click re-sent until it takes, and
+# the export click is retried until the file appears, because the Export control is disabled until the
+# song is dirty and a sleep cannot tell "not dirty yet" from "export failed". Six consecutive runs pass.
 #
-# Different symptoms from identical input is a timing problem: the script sleeps fixed amounts and the
-# application does work asynchronously, so a step occasionally runs before the previous one has landed.
-# That is fixable, and it is worth fixing - the smoke test is the only end-to-end cover for the song
-# list, and it caught a real bug there. But a test that fails at random is worse than no test at all,
-# because it teaches whoever runs the gate to ignore a red result.
-#
-# Run it deliberately, and read the output:
-#
-#   pwsh -File tools/smoke_app.ps1
-#
-# When its steps are made to wait on state rather than on the clock, put it back in this gate.
+# It covers the song list, which is the one thing in this project reported fixed and then found not to
+# be. If it goes flaky again, take it back out and fix the cause - a test that fails at random is worse
+# than no test, because it teaches whoever runs the gate to ignore a red result.
+Write-Host ''
+Write-Host '=== GUI smoke test (the Release binary) ===' -ForegroundColor Cyan
+Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 700
+$smoke = Join-Path $repo 'tools\smoke_app.ps1'
+if (-not (Test-Path $smoke)) {
+  $failures += 'the GUI smoke test script is missing'
+} else {
+  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" 2>&1"
+  $code = $LASTEXITCODE
+  $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' |
+    ForEach-Object { Write-Host "  $_" }
+  if ($code -ne 0) {
+    $failures += "the GUI smoke test failed (exit $code)"
+    $output | Select-String -Pattern 'FAIL' | Select-Object -First 6 | ForEach-Object { Write-Host "    $_" }
+  }
+}
 
 Write-Host ''
 if ($failures.Count -eq 0) {

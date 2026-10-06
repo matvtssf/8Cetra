@@ -313,9 +313,19 @@ $targetItem = if ($current -lt [int]($count / 2)) { $count - 1 } else { 0 }
 $targetY = [int]($itemHeight / 2)
 $startHeader = HeaderHash $h
 [Smoke]::ClickList($list, 70, $targetY)
-Start-Sleep -Seconds 2
-$headerAfter = HeaderHash $h
-$nowSelected = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)
+# POLL, do not sleep. A fixed sleep is a proxy for "the application has handled the click", and it is a
+# proxy that fails under load - which is how this script produced three different symptoms across three
+# runs of the same build. SendMessage is processed by the application, so reading the selection back is
+# a real answer rather than a guess; the click is re-sent if it has not taken.
+$nowSelected = $current
+$headerAfter = $startHeader
+for ($i = 0; $i -lt 40; $i++) {
+  Start-Sleep -Milliseconds 150
+  $nowSelected = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)
+  $headerAfter = HeaderHash $h
+  if ($nowSelected -eq $targetItem -and $headerAfter -ne $startHeader) { break }
+  if ($nowSelected -ne $targetItem -and ($i % 8) -eq 7) { [Smoke]::ClickList($list, 70, $targetY) }
+}
 Write-Output "smoke: $count songs; was showing $current, clicked item $targetItem (y=$targetY), now $nowSelected"
 Write-Output "smoke: header before $startHeader"
 Write-Output "smoke: header after  $headerAfter"
@@ -396,8 +406,11 @@ if ($songsBefore.Count -eq 0) {
   Start-Sleep -Seconds 2
   $middle = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
   [Smoke]::ClickList($list2, 70, [int]($itemH / 2))                          # back to the first
-  Start-Sleep -Seconds 2
-  $after = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
+  $after = -1
+  for ($i = 0; $i -lt 40 -and $after -ne 0; $i++) {
+    Start-Sleep -Milliseconds 150
+    $after = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
+  }
   Write-Output "smoke: song selection for the export check: $before -> $middle -> $after (want 0 -> 2 -> 0)"
   if ($middle -eq $before -or $after -ne 0) {
     Write-Output "smoke: FAIL -- the export check could not force a fresh load, so the dirty flag is not known to start false"
@@ -409,13 +422,24 @@ if ($songsBefore.Count -eq 0) {
   # Export button is disabled until there is one. A note click depends on hitting a note at the right
   # pixel and on the song that happens to be open.
   [Smoke]::Click($h2, $meterX, $ribbonY); Start-Sleep -Milliseconds 900     # meter -> an edit
-  [Smoke]::Click($h2, $exportX, $rowY); Start-Sleep -Seconds 3    # Export PSF
-  $afterEdit = if (Test-Path $editedPath) { (Get-FileHash $editedPath -Algorithm SHA256).Hash } else { $null }
+  # RETRY the export click until the file appears. The Export control is disabled until the song is
+  # dirty, so a click that arrives before the meter edit has landed does nothing at all - and a fixed
+  # sleep cannot tell "not dirty yet" from "export failed". Retrying can.
+  $afterEdit = $null
+  for ($i = 0; $i -lt 25 -and -not $afterEdit; $i++) {
+    [Smoke]::Click($h2, $exportX, $rowY)
+    Start-Sleep -Milliseconds 400
+    if (Test-Path $editedPath) { $afterEdit = (Get-FileHash $editedPath -Algorithm SHA256).Hash }
+  }
 
   [Smoke]::Click($h2, $undoX, $rowY); Start-Sleep -Milliseconds 900 # Undo
   Remove-Item $editedPath -Force -ErrorAction SilentlyContinue
-  [Smoke]::Click($h2, $exportX, $rowY); Start-Sleep -Seconds 3
-  $afterUndo = if (Test-Path $editedPath) { (Get-FileHash $editedPath -Algorithm SHA256).Hash } else { $null }
+  $afterUndo = $null
+  for ($i = 0; $i -lt 25 -and -not $afterUndo; $i++) {
+    [Smoke]::Click($h2, $exportX, $rowY)
+    Start-Sleep -Milliseconds 400
+    if (Test-Path $editedPath) { $afterUndo = (Get-FileHash $editedPath -Algorithm SHA256).Hash }
+  }
 
   Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
 

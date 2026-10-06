@@ -468,7 +468,16 @@ int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
           break;
         case akao::Category::Jump:
         case akao::Category::Loop:
-          std::printf("target +0x%X\n", e.target);
+          // `LoopUntil` (0xC9) carries a COUNT, not a jump address, and printing `target` for the whole
+          // Loop category hid it: every one of the 1225 in the FF7 set showed "+0x0" and could be read
+          // as 256 (the 0-means-256 rule) when the field being printed was never the count at all.
+          // A measurement that cannot show the number you need is not a measurement.
+          if (e.opcode == 0xC9) {
+            const unsigned count = e.operand == 0 ? 256u : static_cast<unsigned>(e.operand);
+            std::printf("count %u%s\n", count, e.operand == 0 ? " (raw 0 means 256)" : "");
+          } else {
+            std::printf("target +0x%X\n", e.target);
+          }
           break;
         default: {
           const std::string desc = describeOperands(e);

@@ -2085,3 +2085,66 @@ it as an intermittent feature.
 **The distinction that matters**: the smoke test's own bug (§11.30, a click aimed outside the list) was
 *deterministic* and is fixed. The flakiness is a separate, second defect in the same script, and it was
 only visible once the first one stopped masking it.
+
+## 11.34 Counted per-channel loops are ignored by playback — 62 of 90 songs
+
+The user reported it by ear: *"certain parts of music playing one loop and then going to the next part
+of the sequence in that channel which makes the rest of the channels desync."* That is a precise
+description of a real defect, and it is the largest one found in this project so far.
+
+### 11.34.1 What the format does
+
+AKAO has three per-track loop opcodes, and the reference implements them as a **four-deep stack**:
+
+```cpp
+case EVENT_LOOP_UNTIL: {
+  const u8 raw_count = readByte(curOffset++);
+  const u16 count = raw_count == 0 ? 256 : raw_count;
+  loop_counter[loop_layer]++;
+  if (loop_counter[loop_layer] == count) { loop_layer = (loop_layer - 1) & 3; }  // done
+  else { curOffset = loop_begin_loc[loop_layer]; }                               // REPEAT
+```
+
+A `LoopStart` … `LoopUntil(count)` pair repeats its body `count` times, per track, and loops nest.
+
+### 11.34.2 What this project does
+
+The decoder walks **each byte exactly once** — deliberately, so events are not double-counted — and
+records a single `loopPoint`/`loopEnd` per track. The Player turns that into **one song-level loop**.
+So a counted loop is walked **once**: the body plays a single time and the track moves on.
+
+**Measured across the 90 songs:**
+
+| | |
+|---|---|
+| songs using a loop opcode | **62 of 90** |
+| `LoopStart` / `LoopUntil` / `LoopAgain` | 1229 / 1225 / **0** |
+| `110 Fighting` alone | 99 loops |
+| counts used | 2 (×341), 4 (×213), 8 (×195), 3 (×143), 6 (×71), … up to 208 |
+
+So in `110 Fighting` the body at tick 0..72 has `count 3` and the track should spend **216 ticks**
+there before the next phrase at tick 240. It spends 72. Every subsequent event on that track is then
+**144 ticks early relative to the notes it must line up with** — which is the desync, and it is
+structural rather than subtle, in two thirds of the collection.
+
+### 11.34.3 The instrument was hiding the number, and I nearly reported it
+
+`psfinfo --disasm` printed `target +0x0` for every `0xC9`, because the printer handled the whole
+`Category::Loop` in one branch. **The count was never shown.** Under the 0-means-256 rule that reads as
+"every loop repeats 256 times", and I had that sentence half-written before checking how a different
+one-operand opcode prints — `B5 VibratoDepth … value 15` — and realising `0xC9` was taking a branch
+that cannot show its operand at all.
+
+Fixed: `LoopUntil` now prints `count N`. **A measurement that cannot show the number you need is not a
+measurement**, and this one would have produced a confident, wrong figure of 256 for 1225 events.
+
+### 11.34.4 The fix, not yet made
+
+The Player must **unroll** each track's counted loops when it builds its cue timeline: walk the events
+with a loop stack, and for each repeat add `(iteration × body length)` to the ticks of every event in
+the body. Bounded by the song's own length, so a `count 208` costs only what the song actually plays.
+
+The editor keeps showing each region **once**, with its repeat count — which is also what the user
+asked for on screen, as a block with the count in its corner.
+
+**Not started. This is the next round's work and it should be the only thing in it.**
