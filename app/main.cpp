@@ -167,6 +167,11 @@ struct AppState {
   // The counted loop regions, one per LoopStart..LoopUntil pair, for the blocks drawn in the
   // arrangement pane. Recomputed wherever the model is, so an edit that moves a region moves its block.
   std::vector<akseq::edit::LoopRegion> loopRegions;
+  struct RegionHit {
+    RECT rect{};
+    std::size_t index = 0;
+  };
+  std::vector<RegionHit> loopRegionHits;
   akseq::config::InstrumentNames origins;
   std::string originsPath;
   bool editingOrigin = false;
@@ -779,6 +784,7 @@ void layoutSidebar(HWND hwnd) {
   if (g_app.sidebarTab != 2) {
     // Tabs 0 and 1 own the BODY: the list takes its left half, beside the detail. The tab strip keeps
     // the left column, which is what makes the tab identifiable at a glance while its content has room.
+    ShowWindow(g_app.list, SW_SHOW);
     const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
     const int width = std::max(mid - kSidebarWidth - 20, 80);
     SetWindowPos(g_app.list, nullptr, kSidebarWidth + 12, 10, width, std::max(bottom - 16, 80),
@@ -786,12 +792,10 @@ void layoutSidebar(HWND hwnd) {
     return;
   }
 
-  // Tab 2 keeps its channel list in the column, which is where a channel list belongs - it is a
-  // vertical list of tracks beside the tracks themselves.
-  const int top = kSidebarTabTop;
-  const int height = std::max(bottom - top, 60);
-  SetWindowPos(g_app.list, nullptr, 12, top, kSidebarWidth - 24, height,
-               SWP_NOZORDER | SWP_NOACTIVATE);
+  // SEQUENCER has NO list. The arrangement pane already puts every channel on its own row with its
+  // number, name, volume and pan - so a second numbered list of the same tracks in the column was pure
+  // duplication, and the user asked for it to go. The tab strip stays, because that is how you leave.
+  ShowWindow(g_app.list, SW_HIDE);
 }
 
 void invalidatePanes(HWND hwnd) {
@@ -1214,6 +1218,12 @@ void applyModelChange(const char* label) {
   // and the duplicate is exactly the mistake this round was hunting for. See docs/11 11.13.
   rebuildFromModel();
   g_app.undo.commit(g_app.seq, label);
+}
+
+bool setLoopCountOnModel(const akseq::edit::LoopRegion& region, int count) {
+  if (!akseq::edit::setLoopCount(g_app.seq, region, count)) return false;
+  applyModelChange("loop count");
+  return true;
 }
 
 // A length-changing edit: a note inserted or removed moves every byte after it, so the shifts that
@@ -2221,6 +2231,7 @@ void drawApp(HWND hwnd, HDC target) {
     // The badges are rebuilt every paint, so a stale rectangle can never outlive the badge it belonged
     // to - which is what would happen if they were appended to a vector that was never cleared.
     g_app.modulationBadges.clear();
+    g_app.loopRegionHits.clear();
     const int rowTop = rulerBottom;
     for (const auto& row : g_app.songLayout.rows) {
       const int y = arrangementRowScreenY(row);
@@ -2280,22 +2291,36 @@ void drawApp(HWND hwnd, HDC target) {
           const int inset = 2 + region.depth * 3;
           RECT box{startX, y + inset, std::max(endX, startX + 3), y + row.height - inset};
           if (box.right < blockRect.left || box.left > blockRect.right) continue;
-          // Filled, but dim enough that the note blips stay readable through it.
-          HBRUSH fill = CreateSolidBrush(RGB(44, 60, 84));
-          FillRect(target, &box, fill);
-          DeleteObject(fill);
+          // AN OUTLINE, NOT A FILL. A solid block hides the very notes it is meant to bracket, and the
+          // point of showing a region is to see what is inside it: the frame says "these notes repeat",
+          // and the notes stay readable through it.
+          HBRUSH frameBrush = CreateSolidBrush(RGB(96, 126, 174));
+          FrameRect(target, &box, frameBrush);
+          DeleteObject(frameBrush);
           // A brighter leading edge, so where a region starts is unambiguous when blocks abut.
           RECT edge{box.left, box.top, std::min(box.left + 2, box.right), box.bottom};
-          HBRUSH eb = CreateSolidBrush(RGB(120, 152, 208));
+          HBRUSH eb = CreateSolidBrush(RGB(126, 162, 222));
           FillRect(target, &edge, eb);
           DeleteObject(eb);
-          // The repeat count, in the corner of the block.
+          // The repeat count, in a small badge in the corner. ONLY THE BADGE IS THE CONTROL: the rest of
+          // the block is the music, and clicking a note inside a region has to select that note rather
+          // than change how many times the region repeats.
           char countLabel[16];
           std::snprintf(countLabel, sizeof(countLabel), "x%d", region.count);
-          SetTextColor(target, RGB(206, 220, 244));
-          RECT countText{box.left + 4, box.top + 1, box.right - 2, box.top + 14};
-          DrawTextW(target, toWide(countLabel).c_str(), -1, &countText,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+          const int badgeW = 8 + static_cast<int>(std::strlen(countLabel)) * 7;
+          RECT badge{box.left + 2, box.top + 2, std::min(box.left + 2 + badgeW, box.right), box.top + 16};
+          if (badge.right > badge.left + 4) {
+            HBRUSH badgeBrush = CreateSolidBrush(RGB(58, 78, 110));
+            FillRect(target, &badge, badgeBrush);
+            DeleteObject(badgeBrush);
+            SetTextColor(target, RGB(214, 228, 250));
+            RECT badgeText{badge.left + 3, badge.top, badge.right - 2, badge.bottom};
+            DrawTextW(target, toWide(countLabel).c_str(), -1, &badgeText,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            const std::size_t regionIndex =
+                static_cast<std::size_t>(&region - g_app.loopRegions.data());
+            g_app.loopRegionHits.push_back(AppState::RegionHit{badge, regionIndex});
+          }
         }
       }
 
@@ -3562,6 +3587,31 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           break;
         }
         if (consumedByBadge) {
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        for (const auto& regionHit : g_app.loopRegionHits) {
+          if (x < regionHit.rect.left || x > regionHit.rect.right || y < regionHit.rect.top ||
+              y > regionHit.rect.bottom) {
+            continue;
+          }
+          if (regionHit.index >= g_app.loopRegions.size()) continue;
+          const auto& region = g_app.loopRegions[regionHit.index];
+          static const int kSteps[] = {2, 3, 4, 6, 8, 16, 32, 64, 256};
+          constexpr int kStepCount = static_cast<int>(sizeof(kSteps) / sizeof(kSteps[0]));
+          const int step = (GetKeyState(VK_SHIFT) & 0x8000) != 0 ? -1 : 1;
+          int at = 0;
+          for (int i = 0; i < kStepCount; ++i) {
+            if (kSteps[i] == region.count) { at = i; break; }
+          }
+          const int next = kSteps[(at + step + kStepCount) % kStepCount];
+          if (setLoopCountOnModel(region, next)) {
+            char buffer[192];
+            std::snprintf(buffer, sizeof(buffer), "loop track %u ticks %d..%d: repeat x%d (was x%d)",
+                          static_cast<unsigned>(region.track) + 1, region.startTick, region.endTick,
+                          next, region.count);
+            showStatus(buffer);
+          }
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }

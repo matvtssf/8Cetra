@@ -80,6 +80,7 @@ public class Smoke {
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out R r);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Rt,B; }
   public static IntPtr Main(uint want) { IntPtr f=IntPtr.Zero;
     EnumWindows((h,l)=>{ uint pid; GetWindowThreadProcessId(h,out pid);
@@ -234,9 +235,14 @@ $steps = @(
      } },
   @{ n = "tab sequencer"; f = {
        [Smoke]::Click($h, 100, 72); Start-Sleep -Milliseconds 900
+       # The SEQUENCER tab deliberately has NO list: the arrangement pane already puts every channel on
+       # its own row, so a second numbered list of the same tracks was duplication and the user asked
+       # for it to go. Hiding it also has to be checked, because a list that is merely empty but still
+       # visible would sit over the pane and swallow clicks meant for the notes.
+       $visible = [Smoke]::IsWindowVisible($list)
        $n = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)
-       Write-Output "smoke:   sequencer tab lists $n rows"
-       if ($n -lt 1) { throw "the sequencer tab listed $n rows; it should list the song's channels" }
+       Write-Output "smoke:   sequencer tab list visible=$visible rows=$n"
+       if ($visible) { throw "the sequencer tab still shows the channel list; it was removed" }
      } },
   @{ n = "tab songs again"; f = {
        [Smoke]::Click($h, 100, 20); Start-Sleep -Milliseconds 900

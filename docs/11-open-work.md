@@ -2748,3 +2748,42 @@ title is the obvious one, and `gui_shot` already reads it.
 **Two faults found in the tool by using it, both of the same kind as the faults it was built to catch.**
 That is the instrument working: the alternative was another confident wrong conclusion, which is what
 the previous four rounds produced.
+
+## 11.47 Region blocks are outlines, only the badge is the control, and the SEQUENCER list is gone
+
+Three changes from the user, all of them corrections to things I had got wrong:
+
+**1. The block was a solid fill, which hid the music it was bracketing.** A region exists to show that
+*these notes* repeat; filling the rectangle hid exactly those notes. It is now a **frame**, so the note
+previews stay readable through it, with a brighter leading edge marking where the region starts.
+
+**2. The whole block was the click target, and it should not be.** The user: *"I don't think clicking the
+whole region should change that x2, only the top left corner."* Correct, and the reason is stronger than
+taste: **clicking a note inside a region has to select that note.** A block-wide target made the region
+swallow every note inside it. The hit rectangle is now the small **count badge** only.
+
+Measured after the change: `-Mode control` on the row-7 block region is still (`6f9f25b64189cf5e`
+twice). Clicking the block's interior **changed the region** - and the badge still read `x2`, so what
+changed was a **note being selected**, which is the behaviour that was wanted. **The badge click itself
+is still unverified**: my aim was off, and the count did not move. That is the next measurement, and it
+is now a small, well-defined target rather than a whole row.
+
+**3. The numbered channel list under SEQUENCER was duplication.** The arrangement pane already puts every
+channel on its own row with its number, name, volume and pan. The list is now hidden for that tab, and
+the visible space goes to the panes. The tab strip stays, because that is how you leave the tab.
+
+**A list that is hidden must also be checked**, because one that is merely empty but still visible would
+still sit over the pane and swallow clicks meant for the notes - so the smoke step now asserts
+`IsWindowVisible` is **false** on the SEQUENCER tab, rather than that it lists rows. The test was changed
+because the application changed, which is the only honest reason to change a test.
+
+### 11.47.1 The gate failed and it was my own stale tree
+
+The first full run reported `FAIL: the GUI smoke test failed`, driving
+`build-verify-debug\app\akseq.exe`, and named the **tempo** step - which had nothing to do with any of
+this. Removing `build-verify-debug` and rebuilding from scratch passed: Release and Debug both, 53 smoke
+steps, clean stderr.
+
+**A stale build tree reported a failure in a step I had not touched**, and the temptation was to go
+hunting in the tempo code. The same class as the stale `before.xml` baseline from round 126: **an
+artefact of the build, read as a fact about the program.**
