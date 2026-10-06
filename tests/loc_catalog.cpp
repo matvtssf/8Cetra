@@ -177,7 +177,11 @@ int main() {
   {
     std::printf("[5] lookup, substitution, and a missing key being loud\n");
     akseq::loc::setLocale(akseq::loc::Locale::English);
-    check(akseq::loc::tr("app.title") == "Akao Sequencer", "a plain key translates");
+    // A STABLE KEY, NOT THE PRODUCT NAME. This asserted `tr("app.title") == "Akao Sequencer"` and went
+    // red the moment the product was renamed to Cetra - a change to the product's NAME, which is not
+    // what this check is about. What it is about is that a plain key resolves to its catalog value, so
+    // it uses a key whose value is ordinary UI text.
+    check(akseq::loc::tr("app.songs") == "SONGS", "a plain key translates");
 
     // An unknown key renders as a marked placeholder rather than as English, and rather than as an
     // empty string: a missing translation has to be visible to be fixable.
@@ -197,7 +201,11 @@ int main() {
     // Japanese is a different string, not the English one.
     akseq::loc::setLocale(akseq::loc::Locale::Japanese);
     check(akseq::loc::tr("app.songs") != "SONGS", "ja is really Japanese, not English");
-    check(akseq::loc::tr("app.title") == "Akao Sequencer", "the product name is not translated");
+    // The product name IS translated in the sense that matters here: both catalogs carry the same
+    // proper noun, so it does not change with the language. Renamed Akao Sequencer -> Cetra on
+    // 2026-10-06; the locales were updated and this line was missed, which left the gate RED on a tree
+    // whose behaviour was correct. A rename has to reach every place the old name was written down.
+    check(akseq::loc::tr("app.title") == "Cetra", "the product name is not translated");
     akseq::loc::setLocale(akseq::loc::Locale::English);
   }
 

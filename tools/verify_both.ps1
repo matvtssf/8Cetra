@@ -119,12 +119,25 @@ foreach ($config in 'Release', 'Debug') {
 # than no test, because it teaches whoever runs the gate to ignore a red result.
 Write-Host ''
 Write-Host '=== GUI smoke test (the Release binary) ===' -ForegroundColor Cyan
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 700
+# DO NOT SILENTLY KILL A RUNNING akseq.
+#
+# This used to `Stop-Process -Force` any akseq it found. A kill is indistinguishable from a death in
+# everything downstream, and - worse - it lets this gate END AN EXPERIMENT somebody else is running
+# against the same single-instance window. That is not hypothetical: on 2026-10-06 at 07:21-07:23 a
+# window-title check killed the application a stress loop was driving, and the stress loop reported the
+# kill as "the application died", on whichever step it happened to be on. Three rounds of diagnosis
+# followed a signature that the harness itself was manufacturing. The smoke now refuses to start a
+# second driver; the gate says the same thing here rather than resolving the conflict with a kill.
+$running = @(Get-Process akseq -ErrorAction SilentlyContinue)
 $smoke = Join-Path $repo 'tools\smoke_app.ps1'
-if (-not (Test-Path $smoke)) {
+if ($running.Count -gt 0) {
+  Write-Host "  FAIL: akseq (pid $($running[0].Id)) is already running." -ForegroundColor Red
+  Write-Host "        Not killing it: a kill from here would be reported as the application dying." -ForegroundColor Red
+  $failures += "the GUI smoke was NOT run: an akseq (pid $($running[0].Id)) was already running, and killing it is not a test result"
+} elseif (-not (Test-Path $smoke)) {
   $failures += 'the GUI smoke test script is missing'
 } else {
+  Start-Sleep -Milliseconds 400
   $output = cmd /c "pwsh -NoProfile -File `"$smoke`" `"build-verify-release\app\akseq.exe`" 2>&1"
   $code = $LASTEXITCODE
   $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' |

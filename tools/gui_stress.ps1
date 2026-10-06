@@ -43,7 +43,17 @@ public class Stress {
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+# REFUSE TO RUN ALONGSIDE ANOTHER INSTANCE, do not kill one. This used to `Stop-Process -Force` any
+# akseq it found, which means this script and any other driver of the same single-instance application
+# end each other's runs - and the victim reports a death it did not have, on whichever step it was on.
+# That is exactly the "the failing step moves between runs" signature this project spent three rounds
+# calling memory corruption.
+$alive = @(Get-Process akseq -ErrorAction SilentlyContinue)
+if ($alive.Count -gt 0) {
+  Write-Output "stress: FAIL - akseq is already running (pid $($alive[0].Id)); refusing to start a second"
+  Write-Output "        driver. A kill from here would be indistinguishable from the application dying."
+  exit 2
+}
 Start-Sleep -Milliseconds 400
 $errPath = Join-Path $root $ErrLog
 Remove-Item $errPath -ErrorAction SilentlyContinue
@@ -77,8 +87,15 @@ while ((Get-Date) -lt $deadline) {
     5 { [void][Stress]::Key($h, 0x2E); Note 'Delete' }
     6 { [void][Stress]::Key($h, 0x25); [void][Stress]::Key($h, 0x27); Note 'arrows' }
     7 { [void][Stress]::Drag($h, 700, [int]($hh * 0.45), 700, [int]($hh * 0.3)); Note 'divider drag' }
-    8 { [void][Stress]::Click($h, [int]($w * 0.55), $hh - 12); Note 'rack strip click' }
-    9 { [void][Stress]::Click($h, [int]($w - 120), $hh - 12); Note 'reverb badge click' }
+    # THE BOTTOM BAND, NOT THE TRANSPORT BUTTONS. These two used `$hh - 12`, which is the transport
+    # button row - and those buttons are laid out right to left from `width - 14`, so `width - 120` is
+    # **Export WAV** (its rectangle is width-204..width-112). The stress then spent its whole budget
+    # blocked in a full offline render, WER logged the process as `AppHangTransient` - a HANG, not a
+    # crash - and the empty sanitizer output was read as "AddressSanitizer found nothing" when in fact
+    # ASan had never been exercised at all. The lane/rack strip sits at
+    # `height - kTransportHeight - kScrollBarThickness - 2 - kRackStripHeight`, so `$hh - 55` is in it.
+    8 { [void][Stress]::Click($h, [int]($w * 0.55), $hh - 55); Note 'rack strip click' }
+    9 { [void][Stress]::Click($h, [int]($w - 30), $hh - 55); Note 'reverb badge click' }
     10 { [void][Stress]::Click($h, 380, $hh - 180); Note 'effect lane label click' }
     11 { [void][Stress]::Drag($h, [int]($w * 0.5), $hh - 165, [int]($w * 0.6), $hh - 120); Note 'lane handle drag' }
     12 { [void][Stress]::ShowWindow($h, 3); Start-Sleep -Milliseconds 120; [void][Stress]::ShowWindow($h, 9); Note 'maximize/restore' }
@@ -92,7 +109,26 @@ while ((Get-Date) -lt $deadline) {
 
 $proc.Refresh()
 $died = $proc.HasExited
-if (-not $died) { Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force }
+# THE EXIT CODE IS THE POINT. "died=True" is the one fact that needs no reporting: whether it was a
+# FAULT (0xC0000005, 0xC0000409, 0xC0000374, 0xC00000FD - a real bug) or a KILL (0xFFFFFFFF, which is
+# TerminateProcess(h,-1) and means somebody ran Stop-Process) decides whether there is anything to
+# investigate at all. Throwing this away is what made the first attempt at this bug stall.
+if ($died) {
+  $code = $proc.ExitCode
+  Write-Output ("stress: exit code 0x{0:X8} ({1})" -f ([uint32]$code), $code)
+  if ($code -eq -1) {
+    Write-Output "stress: -1 means the process was KILLED, not that it faulted. This run is void."
+  } else {
+    $ev = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-15)} `
+          -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'akseq' } | ForEach-Object {
+      if ($_.Message -match 'Fault offset: (\S+)') { $matches[1] }
+    } | Select-Object -Last 1
+    if ($ev) { Write-Output "stress: fault offset $ev  (resolve: pwsh -File tools\resolve_rva.ps1 -Exe build-sym\app\akseq.exe -Rva $ev)" }
+    else { Write-Output "stress: no Application-log fault entry, so it exited rather than faulted" }
+  }
+} else {
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+}
 Write-Output "stress: $ops operations, died=$died"
 Write-Output "stress: last operations: $($log -join ' | ')"
 Write-Host '--- stderr tail:'

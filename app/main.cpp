@@ -536,11 +536,26 @@ bool writeEffectPointValue(int track, akseq::edit::EffectKind kind,
 
 // Recomputes just the lanes, for a drag. `rebuildFromModel` would restart the song on every mouse move,
 // which is unusable for the one gesture where responsiveness IS the feature.
+//
+// THE ONE PLACE THAT REPLACES THE LANES, AND IT VOIDS THE HANDLE CACHE WITH THEM.
+//
+// `laneHandleRect`/`laneHandleCount` are written by the PAINT, and the press handler turns a handle
+// index into `points[best]` - so a handle left over from a lane that has since lost points is an
+// out-of-bounds read. That is not a theory. Measured: with the press handler reading `points[best]`
+// unchecked, AddressSanitizer reported a **heap-buffer-overflow READ of 4 bytes**, located 4 bytes
+// past an 80-byte `vector<akseq::edit::EffectPoint>` region, and a **heap-use-after-free** at the same
+// line whose freed block had been a `vector<EffectPoint>` and then a `vector<GridLine>`. Both stacks
+// ended at `windowProc app/main.cpp:4491`.
+//
+// The cache and the model must therefore be replaced together. Voiding the count here is what makes
+// them agree by construction; the press path ALSO bounds `best` by the live point count, because a
+// cache that is cleared in one place is not an invariant and the next edit could forget.
 void refreshEffectLanes() {
   // The velocity table is passed in, so the lane exists and a drag in it edits the extension. A front end
   // that passed null would get no velocity lane at all rather than one full of fictional 127s.
   g_app.effectLanes = akseq::edit::effectLanes(
       g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)), &g_app.velocities);
+  for (int i = 0; i < 8; ++i) g_app.laneHandleCount[i] = 0;
 }
 
 // THE RENDER SEQUENCE. Velocity is applied to PLAYBACK by rewriting the track's expression in a copy -
@@ -1353,8 +1368,10 @@ void rebuildArrangement(const std::string& title) {
   // moves its block, and neither can go stale against the other.
   g_app.loopRegions = akseq::edit::loopRegions(g_app.seq);
   g_app.slurSpans = akseq::edit::slurSpans(g_app.seq);
-  g_app.effectLanes = akseq::edit::effectLanes(g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)),
-                                               &g_app.velocities);
+  // Through the ONE function that replaces the lanes, so the handle rectangles the press path indexes
+  // are voided with the model they were drawn from. An assignment here instead of a call is exactly the
+  // second writer this project keeps finding: the two agree until somebody edits one of them.
+  refreshEffectLanes();
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -3500,7 +3517,17 @@ void drawApp(HWND hwnd, HDC target) {
     constexpr int kLaneGap = 2;
     const int available = laneBottomLimit - rollTop - 40;
     const int room = std::max(available / std::max(kLaneHeight + kLaneGap, 1), 0);
-    const int shown = std::min(static_cast<int>(g_app.effectLanes.size()), room);
+    // THE LANE SLOT COUNT IS THE BOUND OF THE LOOP, not only of the writes inside it.
+    //
+    // `effectLaneRect`, `laneHandleCount`, `laneValuePeak`, `lanePlotTop` and `lanePlotBottom` are all
+    // eight entries wide. The loop used to be bounded by `min(effectLanes.size(), room)`, and only SOME
+    // of the writes inside it carried a `laneIndex < 8` guard - so four of them (`laneHandleCount`,
+    // `laneValuePeak`, `lanePlotTop`, `lanePlotBottom`) were one extra lane, or one taller pane, away
+    // from writing past the end of a fixed array. Only six lanes exist today, which is why it had not
+    // fired yet; bounding the loop says so once instead of relying on six separate guards being right.
+    constexpr int kLaneSlots = 8;
+    const int shown =
+        std::min(static_cast<int>(g_app.effectLanes.size()), std::min(room, kLaneSlots));
     int laneCursor = laneBottomLimit;
     for (int laneIndex = 0; laneIndex < shown; ++laneIndex) {
       const auto& lane = g_app.effectLanes[static_cast<std::size_t>(laneIndex)];
@@ -4473,10 +4500,26 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
               return 0;
             }
             if (g_app.expandedLane == li && li < 8 && g_app.laneHandleCount[li] > 0) {
+              // THE HANDLES ARE FROM THE LAST PAINT; THE POINTS ARE FROM NOW.
+              //
+              // The bound of this search is the LANE'S OWN POINT COUNT, not the number of handles left
+              // over from a previous model. `laneHandleCount`/`laneHandleRect` are products of the paint,
+              // and `effectLanes` is replaced by every length-changing edit and by every lane drag - so
+              // between a rebuild and the next paint a handle can name a point that no longer exists,
+              // and `points[best]` then reads past the end of a vector that may already have been freed.
+              //
+              // Measured, not reasoned: AddressSanitizer reported a heap-buffer-overflow READ of 4 bytes
+              // at this line, located 4 bytes past an 80-byte `vector<EffectPoint>` region, and a
+              // heap-use-after-free at this same line when the lane had been rebuilt shorter. `best` is
+              // therefore bounded by the LIVE point count, and a lane with no points falls through to the
+              // toggle below rather than grabbing a point that is not there.
+              const int livePoints = static_cast<int>(
+                  g_app.effectLanes[static_cast<std::size_t>(li)].points.size());
+              const int handles = std::min(g_app.laneHandleCount[li], livePoints);
               // The nearest handle in x, which is what the user is pointing at.
-              int best = 0;
+              int best = -1;
               int bestDistance = 1 << 30;
-              for (int pi = 0; pi < g_app.laneHandleCount[li]; ++pi) {
+              for (int pi = 0; pi < handles; ++pi) {
                 const RECT& handleBox = g_app.laneHandleRect[li][pi];
                 const int centre = (handleBox.left + handleBox.right) / 2;
                 const int distance = std::abs(centre - x);
@@ -4485,14 +4528,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                   best = pi;
                 }
               }
-              g_app.laneDragLane = li;
-              g_app.laneDragPoint = best;
-              g_app.laneDragStartY = y;
-              g_app.laneDragStartValue =
-                  g_app.effectLanes[static_cast<std::size_t>(li)].points[static_cast<std::size_t>(best)]
-                      .value;
-              SetCapture(hwnd);
-              return 0;
+              if (best >= 0) {
+                g_app.laneDragLane = li;
+                g_app.laneDragPoint = best;
+                g_app.laneDragStartY = y;
+                g_app.laneDragStartValue =
+                    g_app.effectLanes[static_cast<std::size_t>(li)]
+                        .points[static_cast<std::size_t>(best)]
+                        .value;
+                SetCapture(hwnd);
+                return 0;
+              }
             }
             g_app.expandedLane = g_app.expandedLane == li ? -1 : li;
             InvalidateRect(hwnd, nullptr, FALSE);

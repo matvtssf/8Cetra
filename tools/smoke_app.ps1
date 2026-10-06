@@ -39,7 +39,23 @@ $fixtureBefore = @(Get-ChildItem $fixturePath -File | Select-Object -ExpandPrope
 # A fresh settings file, so the application starts on a known song rather than whatever the last run
 # left behind. Without this the note-click coordinates below mean different things on every run.
 Remove-Item (Join-Path $env:APPDATA "AkaoSequencer\settings.txt") -Force -ErrorAction SilentlyContinue
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+
+# REFUSE TO RUN ALONGSIDE ANOTHER INSTANCE. This used to `Stop-Process -Force` any akseq it found,
+# which makes this script and any other driver of the same single-instance application kill each
+# other. The other run then sees `HasExited` and reports a DEATH IT DID NOT HAVE, on whichever step it
+# happened to be on - which is indistinguishable from a memory bug whose victim moves between runs.
+# That is not hypothetical: it happened on 2026-10-06 at 07:21-07:23, when a window-title check was run
+# against the same exe a stress loop was driving, and it produced exactly the signature this project
+# spent three rounds calling memory corruption. So say it and stop, rather than resolving the conflict
+# with a kill.
+$existing = @(Get-Process akseq -ErrorAction SilentlyContinue)
+if ($existing.Count -gt 0) {
+  Write-Output "smoke: FAIL - akseq is already running (pid $($existing[0].Id)); refusing to start"
+  Write-Output "            a second driver of the same single-instance application. That conflict"
+  Write-Output "            would show up below as a death this script caused. Close it, or wait for"
+  Write-Output "            the other run to finish, and try again."
+  exit 2
+}
 Start-Sleep -Milliseconds 400
 
 # Run against a COPY of the fixtures, never the real ones. The application writes an exported song
@@ -77,8 +93,12 @@ Write-Output "smoke: using a copy of the fixtures at $songs"
 $errLog = Join-Path $tmp "stderr.txt"
 Remove-Item $errLog -Force -ErrorAction SilentlyContinue
 
-Start-Process -FilePath $exePath -ArgumentList "`"$songs`"" -WorkingDirectory $root `
-  -RedirectStandardOutput (Join-Path $tmp "stdout.txt") -RedirectStandardError $errLog
+# -PassThru, so liveness is tested on THE PROCESS WE STARTED. It used to be looked up by name further
+# down (`Get-Process akseq | Select -First 1`), which is the process the OS happens to answer first -
+# so a second instance, or a leftover from a previous run, could be the one whose `HasExited` this
+# script reports.
+$launched = Start-Process -FilePath $exePath -ArgumentList "`"$songs`"" -WorkingDirectory $root `
+  -RedirectStandardOutput (Join-Path $tmp "stdout.txt") -RedirectStandardError $errLog -PassThru
 Start-Sleep -Seconds 6
 
 Add-Type @"
@@ -132,7 +152,54 @@ public class Smoke {
 }
 "@
 
-$proc = Get-Process akseq -ErrorAction SilentlyContinue | Select-Object -First 1
+# WHY THE APPLICATION STOPPED, SAID OUT LOUD.
+#
+# A death used to be reported as a bare "died on '<step>'", or - worse - as
+# `New-Object System.Drawing.Bitmap ... "Parameter is not valid"` thrown by a later hash of a window
+# that no longer exists. GetWindowRect on a dead window answers zeros, the bitmap constructor refuses a
+# zero-sized image, and the real signal is buried under a symptom of reading it. Windows records the
+# exception code and the fault OFFSET inside akseq.exe in the Application log, and that offset resolves
+# to a function and a main.cpp line with tools\resolve_rva.ps1. So report that.
+#
+# The parameter is `$processId`, NOT `$pid`: $PID is a read-only automatic variable and PowerShell
+# parameter names are case-insensitive, so `[int]$pid` fails at parse time.
+function Report-AkseqDeath([int]$processId, $exitCode) {
+  $code = $exitCode
+  if ($null -eq $code) {
+    try { $code = (Get-Process -Id $processId -ErrorAction Stop).ExitCode } catch { }
+  }
+  if ($null -ne $code) {
+    Write-Output ("smoke: exit code 0x{0:X8} ({1})" -f ([uint32]$code), $code)
+    if ($code -eq -1) {
+      Write-Output "smoke:   -1 is TerminateProcess(h,-1): SOMEBODY KILLED IT (Stop-Process -Force or"
+      Write-Output "smoke:   Task Manager), which is NOT a fault in the application. This run is void."
+    }
+  }
+  $ev = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-15)} `
+        -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'akseq' } | ForEach-Object {
+    $m = $_.Message
+    $p = if ($m -match 'Faulting process id: 0x([0-9A-Fa-f]+)') { [Convert]::ToInt32($matches[1],16) } else { -1 }
+    [pscustomobject]@{
+      Pid       = $p
+      Event     = if ($m -match 'Event Name: (\S+)') { $matches[1] } else { 'APPCRASH' }
+      Exception = if ($m -match 'Exception code: (\S+)') { $matches[1] } else { '-' }
+      Offset    = if ($m -match 'Fault offset: (\S+)') { $matches[1] } else { '-' }
+    }
+  } | Where-Object { $_.Pid -eq $processId }
+  if ($ev) {
+    foreach ($e in $ev) {
+      Write-Output ("smoke: WER: {0} exception {1} fault offset {2}" -f $e.Event, $e.Exception, $e.Offset)
+      if ($e.Offset -ne '-') {
+        Write-Output ("smoke:   resolve: pwsh -File tools\resolve_rva.ps1 -Exe build-sym\app\akseq.exe -Rva {0}" -f $e.Offset)
+      }
+    }
+  } else {
+    Write-Output "smoke: no Application-log fault or hang entry for this pid, so it did NOT crash - it"
+    Write-Output "smoke:   exited. A real fault leaves an 'Application Error' event naming the offset."
+  }
+}
+
+$proc = Get-Process -Id $launched.Id -ErrorAction SilentlyContinue
 if (-not $proc) {
   Write-Output "smoke: the application did not start"
   Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -First 10
@@ -175,6 +242,30 @@ Write-Output "smoke: client $($clientRect.Rt)x$($clientRect.B) undo=$undoX redo=
 # out-of-bounds case is reached by transposing AFTER a delete, which is the whole point of that pair.
 Add-Type -AssemblyName System.Drawing
 
+# A WINDOW THAT IS GONE IS NOT A BITMAP ERROR.
+#
+# GetWindowRect on a dead - or not-yet-laid-out - window answers zeros, `New-Object
+# System.Drawing.Bitmap(0,0)` then throws "Parameter is not valid", and the real signal, which is that
+# the application is not there, is buried under a symptom of trying to read it. That is how a crash came
+# to be reported as a drawing error. Check the rectangle first and say which of the two it is.
+function Assert-WindowReadable([IntPtr]$win, [string]$what) {
+  $r = New-Object Smoke+R
+  [void][Smoke]::GetWindowRect($win, [ref]$r)
+  if ($r.Rt -le $r.L -or $r.B -le $r.T) {
+    $proc.Refresh()
+    if ($proc.HasExited) {
+      Write-Output "smoke: FAIL -- the application is GONE, so the $what cannot be read."
+      Report-AkseqDeath ([int]$proc.Id) $proc.ExitCode
+    } else {
+      Write-Output "smoke: FAIL -- the window has no rectangle yet, so the $what cannot be read. That is"
+      Write-Output "            the window not being laid out, NOT a memory error and NOT a crash."
+    }
+    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    exit 1
+  }
+  return $r
+}
+
 function TransportHash([IntPtr]$win) {
   # THE CLOCK AND THE TICK COUNTER, not the title.
   #
@@ -185,8 +276,7 @@ function TransportHash([IntPtr]$win) {
   #
   # The frame offset is DERIVED from the window and client rectangles rather than assumed, because this
   # script has the client size and the assumption has been wrong before.
-  $wr = New-Object Smoke+R
-  [void][Smoke]::GetWindowRect($win, [ref]$wr)
+  $wr = Assert-WindowReadable $win 'transport readout'
   $cr = New-Object Smoke+R
   [void][Smoke]::GetClientRect($win, [ref]$cr)
   $borderX = [int](($wr.Rt - $wr.L - $cr.Rt) / 2)
@@ -398,10 +488,13 @@ try {
 }
 
 if ($died) {
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
   Write-Output "smoke: FAIL -- the application died on '$died'"
+  # READ THE EXIT CODE AND THE EVENT LOG BEFORE KILLING ANYTHING. This block used to kill first and
+  # then say only "the application died", which is the one fact that needs no reporting.
+  Report-AkseqDeath ([int]$proc.Id) $proc.ExitCode
   Write-Output "smoke: stderr follows"
   Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -First 20
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 
@@ -416,8 +509,7 @@ if ($died) {
 # rows and require the title to differ. A no-op leaves it identical, which is exactly the failure.
 Add-Type -AssemblyName System.Drawing
 function HeaderHash([IntPtr]$win) {
-  $r = New-Object Smoke+R
-  [void][Smoke]::GetWindowRect($win, [ref]$r)
+  $r = Assert-WindowReadable $win 'header title'
   $bmp = New-Object System.Drawing.Bitmap(($r.Rt - $r.L), ($r.B - $r.T))
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $dc = $g.GetHdc()
@@ -553,8 +645,9 @@ if ($songsBefore.Count -eq 0) {
 
   # The SAME instance the steps above drove. Restarting it here was a bug in this script: the new
   # process had different state and a different song, so the script reported that the application had
-  # not exported when in fact it had never been asked to.
-  $proc = Get-Process akseq -ErrorAction SilentlyContinue | Select-Object -First 1
+  # not exported when in fact it had never been asked to. And the same instance means the PID this
+  # script STARTED, not whatever `Get-Process akseq` happens to answer first.
+  $proc = Get-Process -Id $launched.Id -ErrorAction SilentlyContinue
   if (-not $proc) {
     Write-Output "smoke: FAIL -- the application is not running for the export check"
     exit 1
@@ -571,21 +664,51 @@ if ($songsBefore.Count -eq 0) {
   # The selection is READ BACK after each click, because "the click worked" is exactly the assumption
   # that hid this: a click that misses leaves the previous song and its dirty flag in place, and the
   # export then succeeds for a reason that has nothing to do with what is being tested.
+  #
+  # THE ROWS ARE DERIVED, NOT ASSUMED. This used to click fixed y positions and require the result to
+  # be 0 -> 2 -> 0, which is two separate assumptions that both fail in a normal run:
+  #   * that the list is SCROLLED TO THE TOP, so the top visible row is item 0 - it is not, because the
+  #     steps above use LB_SETCURSEL on items 7 and 20 and the list scrolls to follow, and the song
+  #     selection check clicks item 29; measured: the export check saw 15 -> 17 -> 15;
+  #   * that the steps left item 0 SELECTED - they do not.
+  # So the top index is set explicitly, and the two rows clicked are chosen to be DIFFERENT from what is
+  # currently selected. What is asserted is the property the check actually needs - a click on a
+  # different row changes the selection, twice, and therefore forces a fresh load with dirty false -
+  # rather than a literal index that only holds when the whole run happens to end where it started.
+  # LB_SETTOPINDEX / LB_GETTOPINDEX / LB_GETCOUNT / LB_GETCURSEL.
+  [void][Smoke]::SendMessage($list2, 0x0197, [IntPtr]0, [IntPtr]0)           # scroll the list to the top
+  Start-Sleep -Milliseconds 300
   $itemH = [int][Smoke]::SendMessage($list2, 0x01A1, [IntPtr]0, [IntPtr]0)   # LB_GETITEMHEIGHT
   if ($itemH -le 0) { $itemH = 20 }
+  $songCount = [int][Smoke]::SendMessage($list2, 0x018B, [IntPtr]0, [IntPtr]0)  # LB_GETCOUNT
+  $visible = [int]([Math]::Max(1, [Math]::Floor(([int]$clientRect.B - 60) / $itemH)))
+  $rows = @()
+  foreach ($i in 0, 1, 2, 3) { if ($i -lt $songCount -and $i -lt $visible) { $rows += $i } }
+  if ($rows.Count -lt 2) {
+    Write-Output "smoke: FAIL -- the song list shows $($rows.Count) clickable row(s) of $songCount; the"
+    Write-Output "            export check needs two different songs to click."
+    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    exit 1
+  }
   $before = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)  # LB_GETCURSEL
-  [Smoke]::ClickList($list2, 70, (2 * $itemH) + [int]($itemH / 2))           # a different song
+  $rowA = ($rows | Where-Object { $_ -ne $before } | Select-Object -First 1)
+  if ($null -eq $rowA) { $rowA = $rows[0] }
+  [Smoke]::ClickList($list2, 70, ($rowA * $itemH) + [int]($itemH / 2))       # a different song
   Start-Sleep -Seconds 2
   $middle = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
-  [Smoke]::ClickList($list2, 70, [int]($itemH / 2))                          # back to the first
-  $after = -1
-  for ($i = 0; $i -lt 40 -and $after -ne 0; $i++) {
+  $rowB = ($rows | Where-Object { $_ -ne $middle } | Select-Object -First 1)
+  if ($null -eq $rowB) { $rowB = $rows[0] }
+  [Smoke]::ClickList($list2, 70, ($rowB * $itemH) + [int]($itemH / 2))       # and a different one again
+  $after = -2
+  for ($i = 0; $i -lt 40 -and $after -ne $rowB; $i++) {
     Start-Sleep -Milliseconds 150
     $after = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
   }
-  Write-Output "smoke: song selection for the export check: $before -> $middle -> $after (want 0 -> 2 -> 0)"
-  if ($middle -eq $before -or $after -ne 0) {
+  Write-Output "smoke: song selection for the export check: $before -> $middle (clicked row $rowA) -> $after (clicked row $rowB)"
+  if ($middle -eq $before -or $after -eq $middle) {
     Write-Output "smoke: FAIL -- the export check could not force a fresh load, so the dirty flag is not known to start false"
+    Write-Output "            (a click on a different row must change the selection; $before -> $middle -> $after did not)"
+    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
     exit 1
   }
 
