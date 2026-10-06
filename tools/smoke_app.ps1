@@ -354,13 +354,25 @@ if ($songsBefore.Count -eq 0) {
   # AND MOVE AWAY AND BACK FIRST. The steps above include an Insert and a Delete, which are
   # LENGTH-CHANGING edits, and those set the song's dirty flag; nothing in this script cleared it, and
   # re-clicking the song that is already open is a no-op, so loadSong never ran and dirty stayed true.
-  # That made the export check below blind to whether the METER click alone marks the song dirty -
-  # proved by disabling that assignment in applyModelChange and watching this script still pass.
-  # Clicking a different song forces a real load, so dirty genuinely starts false.
-  [Smoke]::ClickList($list2, 70, 42)
+  # That made the export check below blind to whether the METER click alone marks the song dirty.
+  #
+  # The selection is READ BACK after each click, because "the click worked" is exactly the assumption
+  # that hid this: a click that misses leaves the previous song and its dirty flag in place, and the
+  # export then succeeds for a reason that has nothing to do with what is being tested.
+  $itemH = [int][Smoke]::SendMessage($list2, 0x01A1, [IntPtr]0, [IntPtr]0)   # LB_GETITEMHEIGHT
+  if ($itemH -le 0) { $itemH = 20 }
+  $before = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)  # LB_GETCURSEL
+  [Smoke]::ClickList($list2, 70, (2 * $itemH) + [int]($itemH / 2))           # a different song
   Start-Sleep -Seconds 2
-  [Smoke]::ClickList($list2, 70, 10)
+  $middle = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
+  [Smoke]::ClickList($list2, 70, [int]($itemH / 2))                          # back to the first
   Start-Sleep -Seconds 2
+  $after = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)
+  Write-Output "smoke: song selection for the export check: $before -> $middle -> $after (want 0 -> 2 -> 0)"
+  if ($middle -eq $before -or $after -ne 0) {
+    Write-Output "smoke: FAIL -- the export check could not force a fresh load, so the dirty flag is not known to start false"
+    exit 1
+  }
 
   Remove-Item $editedPath -Force -ErrorAction SilentlyContinue
   # The METER button, not a note click: cycling the meter is an edit that needs no selection, and the

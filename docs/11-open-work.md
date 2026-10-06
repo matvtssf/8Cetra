@@ -953,11 +953,39 @@ the *other* setter.
 
 **What stands, and what does not:**
 
+### 11.13.1 Resolved: the flag was set all along, by rebuildFromModel
+
+The remaining question was which function those line numbers belonged to. They had moved - the file has
+been edited many times since round 104, and the line I had recorded as `dirty = true` was by then
+`g_app.playing = true`. Re-reading them gives the answer:
+
+```
+line  594  g_app.dirty = false;   in: loadSong            (a fresh load has no edits)
+line 1039  g_app.dirty = true;    in: rebuildFromModel    <- THE setter
+line 1050  g_app.dirty = true;    in: applyModelChange    <- added in round 104
+line 1418  g_app.dirty = false;   in: exportEdited        (after a successful write)
+```
+
+**`applyModelChange` calls `rebuildFromModel()`, and `rebuildFromModel` sets the flag.** So the
+non-length-changing path never left the song unmarked, **there was never a bug**, and the assignment
+added in round 104 was a **duplicate of one that already existed** — the same shape as the handler
+guard and the locale key that were added and reverted in round 105.
+
 | claim | status |
 |---|---|
-| `applyModelChange` should mark the song dirty | **kept.** It is correct on its own terms — a non-length-changing edit is an edit — and the code says so. |
-| it was causing a visible bug | **NOT established.** No test here distinguishes builds with and without it. |
-| the meter click proves it | **retracted.** The meter is probably a length-changing edit. |
+| `applyModelChange` should mark the song dirty | **withdrawn.** It already did, one call deeper. |
+| it was causing a visible bug | **never happened.** |
+| the meter click proves it | **retracted**, and now explained: the meter edits through `applyModelChange`, which marks the flag via `rebuildFromModel`. |
+
+**The duplicate is removed** and `applyModelChange` now says why it has no assignment. Round 105's
+revert of the handler guard and the locale key was right; this is the third piece of the same
+over-correction, found only because the falsification kept failing.
+
+**THE LESSON, WHICH IS THE POINT**: two rounds of "confirmed" fixes rested on an observation — the song
+was dirty after an edit — that was equally consistent with the flag having been set elsewhere. **A fix
+justified by an observation it does not distinguish is not a fix.** The falsification test (disable it,
+re-run, expect failure) is what settled it, and it took three attempts before the test itself was sound:
+the first two passed for reasons unrelated to the thing being tested.
 
 **The change to `tools/smoke_app.ps1` stays anyway**: forcing a real load before the export check makes
 the flag's state explicit instead of accidental, which is what let this go unnoticed. It does not,

@@ -1040,14 +1040,11 @@ void rebuildFromModel() {
 }
 
 void applyModelChange(const char* label) {
+  // `dirty` is set by rebuildFromModel, which this calls - so there is deliberately NO assignment
+  // here. One was added here once, on the belief that this path left the song unmarked; it did not,
+  // and the duplicate is exactly the mistake this round was hunting for. See docs/11 11.13.
   rebuildFromModel();
   g_app.undo.commit(g_app.seq, label);
-  // MARK THE SONG DIRTY. This is the path every NON-length-changing edit takes - a pitch drag, a
-  // volume change, a modulation setting - and it set the undo history without setting this flag. The
-  // result was visible: after dragging a note's pitch the status bar said "history 1 back" and Undo
-  // lit up, while Export PSF stayed grey because `dirty` was still false. The only assignment to
-  // `dirty = true` was on the length-changing path below, which inserts and deletes take.
-  g_app.dirty = true;
 }
 
 // A length-changing edit: a note inserted or removed moves every byte after it, so the shifts that
