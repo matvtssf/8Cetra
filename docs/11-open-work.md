@@ -3049,3 +3049,46 @@ one would be, by a click at the origin.
 
 Verified by capture: Folder above the list, list below the title and transport ribbon, capped, with the
 song detail still beside it. Gate green, zero warnings.
+
+## 11.53 Double-clicking the application opened it with no songs
+
+A subagent reported that the app showed articulations as unnamed although `names.json` holds all 93
+keys. **The report did not reproduce** - the Instruments tab lists `0 Sine Wave Mid`, `1 Bsine`,
+`2 prophet`, `3 moog`, `4 resonantnoise`, and the detail pane is not dimmed - **but its first hypothesis
+pointed at a real bug, which did.**
+
+```cpp
+g_app.folder = fs::path(L"FF7PSF");          // RELATIVE, so it resolves against the WORKING DIRECTORY
+...
+if (!fs::is_directory(g_app.folder, ec)) {
+  g_app.folder = fs::path(exePath).parent_path() / L"FF7PSF";   // <exe dir>\FF7PSF
+}
+```
+
+Started from the repository root, as this session always starts it, the relative path is correct and
+everything works. **Double-clicked, the working directory is the executable's own folder**, so `FF7PSF`
+resolves to `build\app\FF7PSF` - and **the fallback does not rescue it, because the executable lives in
+`build\app` and it points at `<exe dir>\FF7PSF`, which is the same wrong place.** The same miss happened
+twice, and the app opened with no songs, which reads as the application being broken rather than the
+path being wrong.
+
+**Fixed by walking UP from the executable** - `build\app` -> `build` -> the repository root is where
+`FF7PSF` actually is - four levels, stopping at the filesystem root.
+
+**Verified by doing what a double-click does**: launched with **no folder argument** and the working
+directory set to `build\app`. It lists `101 The Prelude`, `102a`, `102b`, `103 Mako Reactor` and so on.
+Before the fix it would have been empty.
+
+### 11.53.1 What the subagent's report is actually worth
+
+**The bug it named was not there; the bug it led to was.** Its claim - names not displaying - came with
+evidence of ruling out staleness, the parser and missing keys, and all of that was sound. What was
+missing was the step that takes one second and settles it: **look at the screen.** The tab showed the
+names the whole time.
+
+Its hypothesis about the working directory, though, was correct in a way its own evidence could not show,
+because **this session always launches with an explicit absolute folder** - so from here the bug is
+invisible by construction. That is worth recording as a limit of this session's own measuring, not just
+of the subagent's.
+
+**`names.json` is complete: 93 keys, 0 empty values.** The "36 unnamed articulations" item is closed.

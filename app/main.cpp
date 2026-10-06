@@ -4348,10 +4348,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   }
   std::error_code ec;
   if (!fs::is_directory(g_app.folder, ec)) {
-    // Fall back to a folder beside the executable, so the app is usable from any working dir.
+    // WALK UP FROM THE EXECUTABLE, rather than looking beside it.
+    //
+    // The default is the RELATIVE path "FF7PSF", so it resolves against the WORKING DIRECTORY. That is
+    // right when the app is started from the repository root and wrong when it is DOUBLE-CLICKED, where
+    // the working directory is the executable's own folder - and the old fallback did not rescue it,
+    // because it pointed at <exe dir>\FF7PSF while the executable lives in build\app. So the same miss
+    // happened twice and the app opened with no songs, which reads as the application being broken
+    // rather than the path being wrong.
+    //
+    // build\app -> build -> repository root is where FF7PSF actually is, so four levels is generous and
+    // the loop stops at the filesystem root regardless.
     wchar_t exePath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    g_app.folder = fs::path(exePath).parent_path() / L"FF7PSF";
+    fs::path dir = fs::path(exePath).parent_path();
+    for (int up = 0; up < 4; ++up) {
+      std::error_code probe;
+      const fs::path candidate = dir / L"FF7PSF";
+      if (fs::is_directory(candidate, probe)) {
+        g_app.folder = candidate;
+        break;
+      }
+      const fs::path parent = dir.parent_path();
+      if (parent.empty() || parent == dir) break;  // at the root
+      dir = parent;
+    }
   }
   scanSongs();
 
