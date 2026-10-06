@@ -303,7 +303,14 @@ $current = [int][Smoke]::SendMessage($list, 0x0188, [IntPtr]0, [IntPtr]0)    # L
 $itemHeight = [int][Smoke]::SendMessage($list, 0x01A1, [IntPtr]0, [IntPtr]0) # LB_GETITEMHEIGHT
 if ($itemHeight -le 0) { $itemHeight = 20 }
 $targetItem = if ($current -lt [int]($count / 2)) { $count - 1 } else { 0 }
-$targetY = ($targetItem * $itemHeight) + [int]($itemHeight / 2)
+# Scroll the target to the TOP of the list and click it there. Clicking at its absolute offset only
+# works while the list is short enough to show it: with 30 songs, y=590 was below the control, the
+# real listbox still moved the selection to the nearest item, but listProc's LB_ITEMFROMPOINT guard
+# sees HIWORD != 0 and correctly refuses to load - so the selection moved and the song did not, which
+# is exactly what this test reported. The application was right to ignore a click outside its list;
+# the test was wrong to make one.
+[void][Smoke]::SendMessage($list, 0x0197, [IntPtr]$targetItem, [IntPtr]0)   # LB_SETTOPINDEX
+$targetY = [int]($itemHeight / 2)
 $startHeader = HeaderHash $h
 [Smoke]::ClickList($list, 70, $targetY)
 Start-Sleep -Seconds 2
@@ -470,7 +477,7 @@ if ($diff) {
 # can be written by ANY run of the application - one launched by hand with no folder argument picks up
 # its saved setting and writes beside a real song. That is how 101 The Prelude_edited.minipsf got in
 # here at 5:31 PM and broke the golden-digest gate.
-$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' }
+$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' -and $_ -notmatch '^(names|origins)\.json$' }
 if ($unexpected) {
   Write-Output "smoke: FAIL -- the fixture directory holds files that are not songs or sample banks"
   $unexpected | ForEach-Object { Write-Output "  $_" }

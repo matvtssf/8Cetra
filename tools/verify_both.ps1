@@ -90,6 +90,35 @@ foreach ($config in 'Release', 'Debug') {
   }
 }
 
+# The GUI smoke test. It drives the REAL application window - clicks and keystrokes posted through the
+# same message paths a user produces - and covers the song list, which is the one thing in this project
+# that was reported fixed and then found not to be.
+#
+# It was a separate script until now, and it was FAILING with nobody watching: its song-list click was
+# aimed below the control, so the selection moved and the song never loaded. A test that is not in the
+# gate is a comment.
+#
+# Run ONCE, not per configuration: it exercises the shipped Release binary, and its behaviour does not
+# depend on which configuration the ctest gates were built in. Any running instance is closed first,
+# because the smoke test launches its own.
+Write-Host ''
+Write-Host '=== GUI smoke test (the Release binary) ===' -ForegroundColor Cyan
+Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 700
+$smoke = Join-Path $repo 'tools\smoke_app.ps1'
+if (-not (Test-Path $smoke)) {
+  $failures += 'the GUI smoke test script is missing'
+} else {
+  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" 2>&1"
+  $code = $LASTEXITCODE
+  $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' |
+    ForEach-Object { Write-Host "  $_" }
+  if ($code -ne 0) {
+    $failures += "the GUI smoke test failed (exit $code)"
+    $output | Select-String -Pattern 'FAIL' | Select-Object -First 6 | ForEach-Object { Write-Host "    $_" }
+  }
+}
+
 Write-Host ''
 if ($failures.Count -eq 0) {
   Write-Host 'PASS: Release and Debug both built and passed.' -ForegroundColor Green

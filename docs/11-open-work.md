@@ -1922,3 +1922,77 @@ gate is a comment.
 
 **Not fixed here.** Adding it to the gate would turn the gates red, which is honest but is a decision
 about the next round's work rather than this one's.
+
+## 11.30 The GUI smoke test is in the gate, and it was the app that was right
+
+§11.29 found the smoke test failing on "clicking a different song did not change the displayed song"
+and reported it as pre-existing and unwatched. Both true. The cause turned out to be the other way
+round from the obvious reading.
+
+**The measurement, printed by the test itself:**
+
+```
+30 songs; was showing 8, clicked item 29 (y=590), now 29
+header before 508F8CE9BA6C4AE5
+header after  508F8CE9BA6C4AE5
+```
+
+**The click worked** — the selection moved from 8 to 29. **The song did not load.** The test built its
+click at `targetItem * itemHeight`, which for item 29 of 30 is y=590 — **below the bottom of the list
+control**. The real listbox clamps the click and moves the selection anyway; `listProc` then finds
+`LB_ITEMFROMPOINT` returning `HIWORD != 0`, which means the point is outside the client area, and
+**correctly refuses to load**. The application was right to ignore a click outside its own list. The
+test was wrong to make one.
+
+The fix is `LB_SETTOPINDEX` on the target and a click at `itemHeight/2`, which is inside the control by
+construction. It cannot drift when the fixture count changes again.
+
+**A second failure surfaced behind it**, now that a song actually loads: the fixture-hygiene check
+flags anything in `FF7PSF` that is not `*.minipsf` or `*.psflib` — and it flagged **`names.json`**,
+which is the user's own transcription file and legitimately lives beside the bank. That check exists to
+catch an EXPORT written next to a fixture, which is what broke the digest gate once before. It now
+allows `names.json` and `origins.json` by name.
+
+**The smoke test is now part of `tools/verify_both.ps1`.** It runs ONCE rather than per configuration,
+because it drives the shipped Release binary and its behaviour does not depend on which configuration
+the ctest gates were built in. The whole gate is 80 seconds.
+
+```
+ctest            100% tests passed, 0 tests failed out of 24
+GUI smoke test   smoke: PASS -- survived all 53 steps with a clean stderr
+```
+
+**This closes the loop on the failure that started the session**: item (1) now has an end-to-end check
+that runs a real click on a real list, reads the selection back, and compares the drawn header before
+and after — and it is one of the gates rather than a script nobody runs.
+
+## 11.31 The soundfont scan: 18 names added, and the positional hypothesis rejected
+
+A subagent matched the user's `ff7.sf2` against the bank's audition renders. Its result, independently
+verified here:
+
+* **`FF7PSF/names.json` went from 34 to 52 keys** — the 34 hand transcriptions **byte-identical**, every
+  key in 0..92, every value non-empty. Nothing outside `FF7PSF/names.json` and `scratch/sf2/` was
+  touched.
+* **The confidence rule was calibrated on the 34 hand names**, which is what makes it worth reading:
+  tier A (all three scorers agree, margin ≥ 0.12) was **16/16 correct** on the anchors; tier B (two of
+  three, margin ≥ 0.15) was **4/5**. 41 articulations were left unnamed rather than guessed.
+* **The positional hypothesis is rejected**: over the 27 hand-named articulations it identified,
+  Spearman ρ = −0.31 between bank order and SoundFont order, with only 12 of 26 consecutive pairs
+  increasing. Every name comes from audio, none from position.
+* Its Python PSX-ADPCM decoder is bit-exact against this project's engine: 8 of 25 audition WAVs
+  correlate at |r| = 1.0000 at the 62 ms note offset.
+
+**Your newer hand names were merged in afterwards.** The subagent worked from the 34-key copy taken in
+§11.26 and could not know the namer's file had grown to 38: indices **26 `Ocym2`, 31 `oboe2` and 74
+`organ`** were missing and are now merged. **`names.json` holds 55 of 93.**
+
+**One agreement worth noting**: the subagent's rejected-guess list proposed `31 → oboe2`, which is
+exactly what the user had already named it. Where the two disagreed — index 74, which the user calls
+`organ` and the matcher guessed `oboe2` — the user is listening and the matcher is scoring.
+
+**One conflict for the user to settle**: index **67** is hand-named `Jstr`, but its audio matches the
+SoundFont's `pad` sample (2 of 3 scorers, margin 0.171), while index **62** matches the SoundFont's
+`Jstr` sample almost exactly (waveform r = 0.98). `names.json` therefore holds `Jstr` at both 62 and
+67. The subagent left 67 untouched as instructed. **One of the two is a mis-transcription and only
+listening can settle which.**
