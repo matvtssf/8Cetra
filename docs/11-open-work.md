@@ -647,10 +647,36 @@ help.mouse.3 = click the notation ruler to seek, the BPM to type a tempo, the me
 help.mouse.3 = 記譜ルーラーでシーク、BPM で数値入力、拍子で変更
 ```
 
-**Making the arrangement ruler seek too is the natural follow-up** and is deliberately NOT done here:
-the arrangement pane's x-axis is measured in **blocks**, not in the notation pane's `ticksToPixels`,
-so it needs its own inverse mapping. That is a real change rather than a wording fix, and it belongs in
-a round of its own.
+**DONE — both rulers seek.** The arrangement pane's x-axis is measured in **blocks**, not the notation
+pane's `ticksToPixels`, so it needed its own inverse:
+
+```
+tickAtArrangementX(x):
+  blockLeft = arr.left + songLayout.labelWidth + 6
+  avail     = arr.right - blockLeft - 10        (min 40)
+  scale     = avail * arrangementZoom / 100 / blockWidth
+  blockX    = (x - blockLeft + arrangementScrollX) / scale
+  tick      = blockX / blockWidth * lastTick
+```
+
+`arrX` takes a **block-space** x — the modulation badges pass `tick / lastTick * blockWidth` — so the
+inverse divides by `blockWidth` and multiplies by `lastTick`. It is derived from the same inputs the
+draw function uses, because that lambda cannot be reached from a click handler, and drawing and
+hit-testing disagreeing is this project's most reliable source of "the control is there but does
+nothing".
+
+**Verified by clicking**: the arrangement ruler at client x=900 moves the playhead to **tick 5118**,
+while the notation ruler at the same x gives **5316** — different numbers from different mappings, which
+is the point.
+
+**A bug was caught before it shipped.** `WM_MOUSEMOVE` had always mapped a playhead drag through
+`tickAtNotationX`, because there was only ever one ruler. With two, dragging along the arrangement ruler
+would have been translated by the wrong arithmetic and thrown the playhead somewhere unrelated. The
+handler now remembers which ruler the drag began on (`playheadDragIsNotation`).
+
+**And a second, found by the same edit**: `std::max(float, int)` does not compile, so the first build
+failed — while the script still printed "app relaunched", because it launched the **previous** binary
+without checking the build. The launch is now gated on the build succeeding.
 
 ### 11.10.1 Three failed attempts, all from guessing coordinates
 

@@ -166,6 +166,11 @@ struct AppState {
   bool editingTempo = false;
   std::string tempoEntry;
   bool draggingPlayhead = false;
+  // WHICH ruler the playhead drag started on. Both rulers seek now, and they map x to ticks by
+  // completely different arithmetic - blocks versus notation pixels - so the move handler has to know
+  // which one it is following. Without this, dragging along the arrangement ruler would be mapped
+  // through the notation inverse and the playhead would jump somewhere unrelated.
+  bool playheadDragIsNotation = true;
   // Pitch dragging. Vertical only, and that is not a shortcut: a note byte carries its own duration,
   // so moving a note ALONG the timeline would retime every later note in the track. Moving it in pitch
   // is a byte edit, and crossing an octave inserts and restores an octave event - which is what makes
@@ -947,6 +952,30 @@ int tickAtNotationX(int x) {
   const int tick =
       static_cast<int>((static_cast<double>(layoutX - g_app.layout.marginLeft)) / ticksToPixels);
   return std::max(tick, 0);
+}
+
+// The arrangement pane's inverse: where a client x falls in ticks.
+//
+// The forward mapping, `arrX`, lives inside the arrangement draw function as a lambda and cannot be
+// reached from a click handler, so the arithmetic is derived a second time from the same inputs -
+// labelWidth, arrangementZoom, arrangementScrollX, blockWidth. That is the same discipline the note
+// helpers use, and it exists because drawing and hit-testing disagreeing is this project's most
+// reliable source of "the control is there but does nothing".
+//
+// `arrX` takes a BLOCK-space x, which is what the modulation badges pass as `tick / lastTick *
+// blockWidth`; the inverse therefore divides by blockWidth and multiplies by lastTick.
+int tickAtArrangementX(int x) {
+  const RECT arr = g_app.arrangementPane;
+  const int blockLeft = arr.left + g_app.songLayout.labelWidth + 6;
+  const int avail = std::max(static_cast<int>(arr.right - blockLeft - 10), 40);
+  const int blockW = std::max(g_app.songLayout.blockWidth, 1);
+  const double scale = (static_cast<double>(avail) * g_app.arrangementZoom / 100.0) / blockW;
+  if (scale <= 0.0) return 0;
+  const double blockX = (static_cast<double>(x - blockLeft) + g_app.arrangementScrollX) / scale;
+  if (blockX <= 0.0) return 0;
+  const double tick =
+      blockX / blockW * std::max(static_cast<double>(g_app.layout.lastTick), 0.0);
+  return std::max(static_cast<int>(tick), 0);
 }
 
 // Rebuild everything that depends on the model. Split from the undo bookkeeping so undoing can
@@ -2789,6 +2818,24 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      // The ARRANGEMENT pane's own ruler seeks too, not just the notation pane's.
+      //
+      // Both rulers are drawn with measure numbers, both sit directly under the transport, and the
+      // help used to say only "click the ruler to seek" - so the arrangement one was the more obvious
+      // target and did nothing. This is tested AFTER the zoom buttons, which are drawn on the same
+      // strip, so a click on a button still zooms.
+      {
+        const RECT arr = g_app.arrangementPane;
+        RECT arrSeekRuler{arr.left, arr.top, arr.right, arr.top + kArrangementRulerHeight};
+        if (g_app.loaded && hit(arrSeekRuler)) {
+          g_app.draggingPlayhead = true;
+          g_app.playheadDragIsNotation = false;
+          SetCapture(hwnd);
+          seekToTick(tickAtArrangementX(x));
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       // Scrollbars sit ON TOP of their panes, so they are tested before the pane content.
       {
         const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
@@ -2871,6 +2918,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                        g_app.notationPane.right, g_app.notationPane.top + kNotationRulerHeight};
         if (g_app.loaded && hit(seekRuler)) {
           g_app.draggingPlayhead = true;
+          g_app.playheadDragIsNotation = true;
           SetCapture(hwnd);
           seekToTick(tickAtNotationX(x));
           return 0;
@@ -3065,7 +3113,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
       }
       if (g_app.draggingPlayhead) {
-        seekToTick(tickAtNotationX(static_cast<int>(static_cast<short>(LOWORD(lParam)))));
+        const int dragX = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        seekToTick(g_app.playheadDragIsNotation ? tickAtNotationX(dragX) : tickAtArrangementX(dragX));
         return 0;
       }
       return 0;
