@@ -1414,3 +1414,65 @@ VGMTrans' `AkaoSeq::LoadEventMap` settles several things this project had inferr
 - **The whole overlay family is `VERSION_1_0` only.** For `VERSION_1_1` and later those opcodes are
   `UNIMPLEMENTED`. FF7 is `VERSION_1_0`, which is why they appear here at all — and it means they
   cannot be validated against any later game.
+
+## 11.20 The reference, read properly — and the overlay family is a no-op
+
+The VGMTrans source was **downloaded and read** (`Invoke-WebRequest` into `scratch/ref/`, gitignored,
+never committed — D9). One download, and it settled in a minute what two rounds of inference had got
+wrong.
+
+### 11.20.1 `0xF8`'s operand is a RELEASE RATE — both of my guesses were wrong
+
+```cpp
+case EVENT_ALTERNATE_VOICE_ON: {
+  const u8 rr = readByte(curOffset++); // 0-127
+  auto desc = fmt::format("Release Rate: {}", rr);
+```
+
+I had measured the operands (12 and 14), noticed the values repeat across different songs, and
+concluded it must be a **program index**, not a track index. **It is neither.** It is a release rate —
+and 12 and 14 sit squarely in the FF7 ADSR release-rate range (5..18), so the data was consistent with
+the right answer while supporting the wrong one.
+
+**The lesson is not subtle**: a value pattern that is *consistent with* a hypothesis is not evidence
+for it, and where a reference implementation exists, reading it beats inferring from numbers. Two
+rounds of "impact is a measurement" produced a confident, wrong answer that one download corrected.
+
+**What `0xF8` DOES is still unknown**, because the reference does not implement it either — it logs
+"Alternate Voice On" as `Type::Misc` and stops. So implementing it would be **original work needing
+its own evidence**, not a port. A plausible reading — a second voice per track so consecutive notes do
+not cut each other off, which is precisely the user's item (2) — is recorded here **as a hypothesis**
+and nothing more. The test that would settle it: find a track in one of the 18 songs where two notes
+overlap or abut and hear whether the second currently truncates the first.
+
+### 11.20.2 The overlay family would change NOTHING, and that closes it
+
+```cpp
+case EVENT_OVERLAY_VOICE_ON: {
+  const u8 artNum  = readByte(curOffset++);  // "Program Number for Primary Voice"
+  const u8 artNum2 = readByte(curOffset++);  // "Program Number for Secondary Voice"
+  addProgramChangeNoItem(artNum, false);     // only the primary is applied
+```
+
+The reference applies a **program change to the primary** and **ignores the secondary entirely**. And
+in `104 Anxious Heart` — the only song using it — the primary is **already** what the preceding
+`ProgramChange` set, in all five events:
+
+```
++0x45  op A1  ProgramChange    value 84
++0x51  op F4  OverlayVoiceOn   primary 84  secondary 83
+```
+
+**So porting the reference faithfully would be a no-op**, and the only thing that would be heard is the
+secondary voice, which is beyond the reference. `0xF6`/`0xF7` (the balance and its fade) are the same:
+they mix primary against secondary — `primary_percent = (127 - balance) * 100 / 256` — so with no
+secondary implemented they have nothing to mix.
+
+**The overlay item is therefore CLOSED**: 118 events, one song, and every part of it is either already
+in effect or unimplemented upstream. It was carried in §11.16 and §11.18 as the largest remaining
+audible gap. It is not a gap; it is a feature whose audible half does not exist in the reference
+implementation, and whose documented half is already true here.
+
+**That is the third item this stretch to dissolve on inspection** — after noise (§11.14, used by no
+song) and `0xDD`/`0xDE` (§11.4.1, answered in another doc) — and the first where the answer came from
+the reference rather than from our own data.
