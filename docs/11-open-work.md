@@ -4898,3 +4898,59 @@ revisiting too.
 **THE GENERAL POINT, which is the reason this section exists:** 16.4 was a story that fitted all three
 symptoms neatly, and neat fits are exactly what this project has been burned by. The census is evidence;
 the explanation I hung on it is not, and the two are now recorded separately.
+
+### 16.6 THE HANDLER, READ AT LAST - 0xF8 is a RELEASE RATE, 0xF4 is the mechanism
+
+16.5 was right to qualify 16.4, and the handler settles which of the two stories is true. Read from a
+SHALLOW CLONE of the reference rather than a fetch, because the handler sits past the 50,000-character
+truncation:
+
+```cpp
+case EVENT_ALTERNATE_VOICE_ON: {          // 0xF8 - 48 events in the FF7 set
+  const u8 rr = readByte(curOffset++);    // 0-127
+  auto desc = fmt::format("Release Rate: {}", rr);
+  addGenericEvent(..., "Alternate Voice On", desc, Type::Misc);
+  break;
+}
+
+case EVENT_OVERLAY_VOICE_ON: {            // 0xF4 - 5 events
+  parentSeq->bUsesIndividualArts = true;  // <-- THE MECHANISM
+  const u8 artNum  = readByte(curOffset++);
+  const u8 artNum2 = readByte(curOffset++);
+  // "Program Number for Primary Voice: {}  Program Number for Secondary Voice: {}"
+  addBankSelectNoItem(0);
+  addProgramChangeNoItem(artNum, false);
+  break;
+}
+```
+
+**`0xF8` IS A RELEASE RATE.** `Type::Misc`, logged and nothing more. **The operands 12 and 14 ARE release
+rates at tick 0** - exactly what the operand shape suggested, and exactly why 16.4's "unified cause" was
+wrong. **16.5's qualification was correct.**
+
+**THE REAL MECHANISM IS ONE FLAG SET BY `0xF4`:**
+
+```
+parentSeq->bUsesIndividualArts = true;
+```
+
+**That is checked in `AkaoInstrSet::useColl` through `usesIndividualArts()`, and it is what makes
+articulations resolve ACROSS MULTIPLE SAMPLE COLLECTIONS.** That is how a song reaches the choir's
+collection. Not through `0xF8`.
+
+**SO THE FIX LIST CORRECTS TO:** (1) read the SECOND sample collection at 0x158000/0x196000 (art ids
+53..127); (2) map articulation IDs across BOTH collections - which is what `mapSampleCollections`'s
+`artIdToArtMap` does; (3) implement `bUsesIndividualArts` from `0xF4`, whose two operands are program
+numbers; (4) parse the instruments and their key-range regions to get `artNum` per key; (5) `0xF8` is a
+release rate and is worth implementing for completeness, not as a cause.
+
+### 16.7 THE ONE PROCESS LESSON THAT ACTUALLY PAID
+
+**FETCH THE DIRECTORY LISTING INSTEAD OF GUESSING FILENAMES.** Four rounds were lost proposing candidate
+files from memory (`AkaoSeq.cpp`, `AkaoFormat.cpp`, the middle of `AkaoInstr.cpp`) and being wrong each
+time. One `contents` API call produced the 12-file map, and three reads off it answered the choir offsets,
+the instrument-address mechanism, and - via a shallow clone when a fetch truncated - the actual handler.
+
+**AND WHEN A FETCH TRUNCATES, CLONE.** `--depth 1 --filter=blob:none --sparse` into `scratch/` took seconds
+and made the whole reference greppable. Two rounds of "the answer is past what I can retrieve" would have
+been one command.
