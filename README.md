@@ -105,6 +105,20 @@ and is probably not on your `PATH`.
 `tools/verify_both.ps1` builds and tests **both** Release and Debug into separate directories.
 Both configurations are required to pass: a check that only holds in one of them is not a check.
 
+There is also a smoke test for the application itself, because none of the gates execute it — they
+cover the core, and every bug that lives in `app/` is invisible to them:
+
+```sh
+pwsh -File tools/smoke_app.ps1
+```
+
+It drives the **Debug** build through every path a user has — editing, transposing, mute and solo,
+the mixer, both zoom controls, the language and code-page keys, song switches, scrolling — and fails
+if the application dies or reports an assertion. It uses Debug deliberately: that is the build with
+iterator checking, and a Release run of the same sequence proves nothing. It found a real
+out-of-bounds read (`events[-1]` after deleting a note and then transposing) that Release had been
+hiding.
+
 ## Using it
 
 Everything is clickable. The transport ribbon at the top of the right pane has buttons for
