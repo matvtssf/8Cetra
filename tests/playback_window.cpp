@@ -1823,50 +1823,65 @@ int main() {
     check(fadedLate < plainLate * 0.9,
           "an ExpressionFade to silence leaves the note quieter than the same note without it");
   }
-  // --- A STOP RELEASES THE NOTES, AND THE WINDOW OUTLASTS THE RELEASE ------------------------------
+  // --- A STOP STOPS THE MUSIC, and only the tail rings -------------------------------------------
   //
-  // THE USER'S DESCRIPTION, which corrected a misdiagnosis: "the notes ringing out using their release
-  // in the ADSR would work too, it's just the sound didn't act like key offs, they acted like it clicked
-  // quiet then continued playing, then abruptly stopped."
+  // THE USER, TWICE, AND THE SECOND TIME NAILED IT: "it basically played music for 3 seconds after you
+  // hit stop, and then stopped."
   //
-  // So there are TWO things to assert and the first version of this test asserted neither:
-  //
-  //   * the notes RELEASE - they do not stop dead and they are not faded artificially. A key-off leaves
-  //     the sample sounding through its own ADSR release, and that is correct;
-  //   * and the RENDER OUTLASTS THAT RELEASE. The bug was never the release; it was the application
-  //     stopping the audio device on a 1.4 second wall-clock timer, which CUT a tail that was still
-  //     sounding. "Then abruptly stopped."
+  // The previous version of this test used ONE long note and checked that it decayed - which it did, so
+  // the test passed while THE SONG KEPT PLAYING. Releasing the voices was never enough: the CUE STREAM
+  // kept running, the next note fired a moment later, and the music carried on. A test that measures a
+  // note cannot see that. This one measures the MUSIC: a dense sequence, and the count of notes
+  // TRIGGERED after the stop must not move.
   {
+    Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 4096;
+    seq.size = 4096 - 0x10;
+    Track track;
+    track.offset = 0x20;
+    // A note every 12 ticks for the whole window, so anything still advancing cues keeps triggering.
+    for (int n = 0; n < 64; ++n) {
+      Event note = noteEvent(n * 12, 12, static_cast<std::uint32_t>(0x20 + (n % 8)));
+      note.duration = 12;
+      note.key = 60 + (n % 5);
+      track.events.push_back(note);
+    }
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+
     akseq::play::PlayerOptions opts;
     opts.playbackSeconds = 0.0;
     opts.fadeSeconds = 0.0;
-    akseq::play::Player player(sustainedSequence(0), opts);
+    akseq::play::Player player(seq, opts);
     std::vector<std::int16_t> pcm(44100 * 4 * 2, 0);
-    player.render(pcm.data(), 44100);   // one second of the note sounding
+    player.render(pcm.data(), 44100);            // one second of music
+    const std::uint64_t before = player.notesTriggered();
+
+    player.releaseAllVoices(3.0);
+    std::fill(pcm.begin(), pcm.end(), 0);
+    player.render(pcm.data(), 44100 * 3);        // the whole ring-out window
+    const std::uint64_t after = player.notesTriggered();
 
     auto rms = [&](std::size_t from, std::size_t span) {
       double energy = 0.0;
-      for (std::size_t f = from; f < from + span && (f * 2 + 1) < pcm.size(); ++f) {
+      for (std::size_t f = from; f < from + span; ++f) {
         const double sample = pcm[f * 2];
         energy += sample * sample;
       }
       return std::sqrt(energy / static_cast<double>(span));
     };
-    const double sounding = rms(44100 * 3 / 4, 4410);
+    const double early = rms(2205, 2205);
+    const double late = rms(44100 * 3 - 4410, 4410);
+    std::printf("      stop: notes %llu -> %llu, RMS %.0f early -> %.0f at the window's end\n",
+                static_cast<unsigned long long>(before), static_cast<unsigned long long>(after), early,
+                late);
 
-    player.releaseAllVoices(3.0);       // the window the application now uses
-    std::fill(pcm.begin(), pcm.end(), 0);
-    player.render(pcm.data(), 44100 * 3);
-
-    const double afterRequest = rms(2205, 2205);          // ~50..100 ms after the key-off
-    const double atWindowEnd = rms(44100 * 3 - 4410, 4410);  // the last tenth of the window
-    std::printf("      stop: RMS %.0f sounding, %.0f just after the key-off, %.0f at the window's end\n",
-                sounding, afterRequest, atWindowEnd);
-    check(sounding > 100.0, "the note really was sounding before the stop");
-    check(afterRequest > sounding * 0.2,
-          "a stop RELEASES the note - it is still sounding just after, as a key-off should be");
-    check(atWindowEnd < sounding * 0.05,
-          "and the ring-out window OUTLASTS that release, so nothing is cut off mid-tail");
+    check(before > 4, "the music really was playing before the stop");
+    check(after == before,
+          "NO NEW NOTES after a stop - the cue stream has stopped, not just the sounding voices");
+    check(early > 50.0, "and what was sounding is RELEASED rather than cut dead");
+    check(late < early * 0.05, "while the window outlasts the tail, so nothing is cut off mid-release");
   }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

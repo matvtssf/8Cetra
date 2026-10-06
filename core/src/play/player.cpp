@@ -1524,6 +1524,17 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     //
     // So: release the voices here, and let the ring-out run until the RENDER says it has finished rather
     // than until a clock says so.
+    // STOP THE MUSIC, NOT JUST THE SOUNDING NOTES.
+    //
+    // Releasing the voices was not enough, and the user heard exactly why: "it basically played music for
+    // 3 seconds after you hit stop, and then stopped." The CUE STREAM kept running, so the next note
+    // fired a moment later and the song simply carried on. A ring-out that only mutes what is currently
+    // sounding is not a stop.
+    //
+    // Jumping the cue cursor past the end is what actually stops it. The voices are released below and
+    // the reverb decays into the extended frames, which is the tail that was asked for - and no new cue
+    // can arrive to interrupt it. A seek or a rewind resets the cursor, so pause-then-resume still works.
+    nextCue_ = cues_.size();
     for (auto& voice : chip_.voices) {
       voice.keyOff();
     }

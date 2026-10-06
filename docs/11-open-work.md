@@ -3700,3 +3700,61 @@ it caught my own change to the timing. The wait is now 4.2 seconds.
 suggested approach - export to `.mid` with VGMTrans and compare against this application - is the right
 one and is the next round's work. It is the same shape as every other hard thing here: a mechanism proven
 against itself, and a reference to compare it to.
+
+## 12.8 Stop, properly this time: the cue stream was still running
+
+The user, after §12.7: *"the stop is still not working, it basically played music for 3 seconds after you
+hit stop, and then stopped."*
+
+**They were right, and §12.7 was addressing the wrong half.** Releasing the voices was never enough:
+
+**THE CUE STREAM KEPT RUNNING.** Every voice was released - correctly - and then a moment later the next
+NoteOn cue arrived and played the next note. The song carried on for the whole ring-out window and stopped
+only when the device was stopped. **A ring-out that only mutes what is currently sounding is not a stop.**
+
+**Fixed by jumping the cue cursor past the end** with the release:
+
+```cpp
+nextCue_ = cues_.size();
+for (auto& voice : chip_.voices) {
+  voice.keyOff();
+}
+```
+
+The voices release, the reverb decays into the extended frames, and **no new cue can arrive to interrupt
+it**. A seek or rewind resets the cursor, so pause-then-resume still returns to where it was.
+
+### 12.8.1 The test measured a note, not the music
+
+§12.7's check used **one long note** and asserted it decayed. It did - so the test passed while the song
+kept playing. **A test that measures a note cannot see a cue stream.**
+
+It now uses a **dense** sequence - a note every 12 ticks across the whole window - so anything still
+advancing cues keeps triggering notes:
+
+| | measured |
+|---|---|
+| notes triggered before the stop | 8 |
+| **after 3 seconds of ring-out** | **8** - no new notes |
+| RMS just after the stop | 330 - the release is sounding |
+| RMS at the window's end | 0 - the tail decayed, nothing cut off |
+
+**Two rounds, two wrong checks, and the user found the bug both times.** First a check that asserted the
+right thing about the wrong signal (§12.7), then a check that measured a single note and called it the
+music. **The code was measured, and the measurement was orthogonal** - the same sentence this document has
+had to write about its own instruments five times now.
+
+### 12.8.2 The machine load, again, and the gate staying honest
+
+The gate run after this fix failed **twice on two different unrelated steps** - the export precondition,
+then the song-list click, reporting `still 13` - and **passed on the next attempt with no code change**.
+That is the load-sensitive behaviour §12.6.2 measured: this machine carries 44 CPU-hours of background
+processes, and these tests drive a real window and poll for results.
+
+**The stop fix was committed on a green run, not on the red one.** The transport check itself passed in
+every attempt, including the failures - `idle 8C39D4CF3BD86CEA  playing 34FE995A4299A81C  stopped
+8C39D4CF3BD86CEA` - so the failures were never about this change.
+
+**VGMTrans is installed** (`Downloads\VGMTrans-v1.3-windows-x64`) and it is a Qt GUI with no headless
+mode, so the `.mid` comparison the user suggested needs either driving its window or finding its
+command-line path. That is the next piece of work on the desync.
