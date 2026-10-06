@@ -3823,3 +3823,60 @@ case EVENT_LOOP_BRANCH: {
 the most `0xF0`. This project decodes the opcode (it has a mnemonic and a category) and the decoder
 appears to follow the jump - **whether it follows it the way the reference does, on the right pass, is the
 next measurement, and it is the current best explanation for "desyncing and breaking like crazy".**
+
+## 12.10 The 0xF0 census, and the bug read out of both implementations
+
+**Six of the ninety songs use `0xF0 LoopBranch`:**
+
+| count | song |
+|---|---|
+| **4** | **120 Still More Fighting** |
+| **3** | **110 Fighting** |
+| 2 | 301 Cosmo Canyon |
+| 1 | 102a Opening ~ Bombing Mission |
+| 1 | 209 Chasing the Black-Caped Man |
+| 1 | 211 Rufus' Welcoming Ceremony |
+
+**The two the user named as breaking are the two with the most `0xF0`.** That is not proof, but it is a
+much better place to look than anywhere else in the decoder.
+
+### 12.10.1 The bug, read out of the two implementations side by side
+
+Ours, in `decodeTrack`:
+
+```cpp
+case 0xEF:  // CPU-conditional: not taken on this pass; destination recorded
+case 0xF0:  // loop branch: conditional
+case 0xF1:  // loop break: conditional
+  e.target = ...;
+  break;                       // the jump is NEVER followed
+```
+
+**That is right for `0xEF` and wrong for `0xF0` and `0xF1`.** VGMTrans' `AkaoSeq.cpp`:
+
+```cpp
+case EVENT_LOOP_BRANCH: {
+  const u16 count = raw_count == 0 ? 256 : raw_count;
+  if (loop_counter[loop_layer] + 1 == count)
+    curOffset = dest;          // TAKE THE BRANCH ON THE LAST PASS
+  break;                       // otherwise FALL THROUGH
+}
+```
+
+**`0xF0` is an EARLY LOOP EXIT.** The code between the branch and its destination runs on every pass
+**but the last**, and the destination is where the song continues. Treating it as "not taken" means the
+decoder follows the **last-pass-only** path as if it always ran, and **never decodes the continuation at
+the destination at all** - which is exactly the shape of "desyncing and breaking like crazy".
+
+Both implementations agree on the operand layout - a count byte, then a signed 16-bit offset measured from
+the end of the instruction - so this is a semantic difference, not a parsing one.
+
+### 12.10.2 Why the fix is not here yet
+
+**The correct place is the unrolling in the player**, because that is the only code that knows **which
+pass it is on** and therefore whether the branch is taken - and it is also the code that already carries
+the loop counter. One-shot decoding into a linear event stream cannot express a branch that is taken on
+one pass out of `count`.
+
+The finding is **recorded at the site in `decodeTrack`** as well as here, so the next reader does not have
+to find it twice. The user has the application open to identify a song to test against.

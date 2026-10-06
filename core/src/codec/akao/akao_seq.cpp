@@ -379,7 +379,33 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
         break;
 
       case 0xEF:  // CPU-conditional: not taken on this pass; destination recorded
-      case 0xF0:  // loop branch: conditional
+        e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + e.signedOperand);
+        break;
+      // 0xF0 LoopBranch AND 0xF1 LoopBreak ARE NOT 0xEF, and grouping them here was wrong.
+      //
+      // VGMTrans' AkaoSeq.cpp - the reference this project already cites for the tempo formula - has:
+      //
+      //   case EVENT_LOOP_BRANCH: {
+      //     const u16 count = raw_count == 0 ? 256 : raw_count;
+      //     if (loop_counter[loop_layer] + 1 == count)
+      //       curOffset = dest;      // TAKE THE BRANCH ON THE LAST PASS
+      //     break;                   // otherwise FALL THROUGH
+      //   }
+      //
+      // So 0xF0 is an EARLY LOOP EXIT: the code between the branch and its destination runs on every
+      // pass BUT the last, and the destination is where the song continues. Treating it as "not taken"
+      // decodes the last-pass-only tail as if it always ran and NEVER DECODES THE CONTINUATION AT ALL.
+      //
+      // That is the current best explanation for the user's report - "there are still songs that are
+      // desyncing and breaking like crazy" - and the census points the same way: 0xF0 appears in
+      // 110 Fighting (3 times) and 120 Still More Fighting (4 times), the two songs the user named, and
+      // in 102a. Both implementations agree on the operand layout (a count byte then a signed 16-bit
+      // offset, destination measured from the end of the instruction).
+      //
+      // NOT YET FIXED. The correct place is the unrolling in the player, which is the only code that
+      // knows which PASS it is on, and therefore whether the branch is taken. Recorded here so the next
+      // reader does not have to find it twice.
+      case 0xF0:  // loop branch: taken on the LAST pass of the enclosing 0xC8 loop
       case 0xF1:  // loop break: conditional
         e.target = static_cast<std::uint32_t>(static_cast<std::int64_t>(after) + e.signedOperand);
         break;
