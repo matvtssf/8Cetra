@@ -26,6 +26,7 @@
 #include "akseq/psf/psf_file.h"
 #include "akseq/view/piano_roll.h"
 #include "akseq/play/player.h"
+#include "akseq/edit/modulation.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
@@ -201,6 +202,18 @@ struct AppState {
   // the selected region(s) in notation. Row selection is by TRACK INDEX, not by screen position, so
   // it survives scrolling and editing.
   akseq::view::SongLayout songLayout;
+  // Where vibrato and tremolo are switched on and off, one span per stretch of a track that has one.
+  // Derived from the model rather than from the player, and recomputed with the layout, so the badges
+  // and the audio cannot disagree about where modulation is.
+  std::vector<akseq::edit::ModulationSpan> modulation;
+  // One entry per badge drawn, holding the rectangle that responds to a click and which span it is.
+  // Written by the drawing code and read by the hit test, so what is on screen is what is clickable.
+  struct ModulationBadge {
+    RECT rect{};
+    std::size_t span = 0;
+    bool isEnd = false;  // true for the badge where it is switched OFF
+  };
+  std::vector<ModulationBadge> modulationBadges;
   std::vector<bool> rowSelected;      // one per track; which regions the lower pane draws
   RECT arrangementPane{};             // written by paneRects(), read by drawing AND hit-testing
   RECT notationPane{};
@@ -851,6 +864,9 @@ void rebuildArrangement(const std::string& title) {
   akseq::view::SongLayoutOptions options;
   options.blockWidth = std::max(320, 1400);
   g_app.songLayout = akseq::view::buildSongLayout(g_app.seq, options);
+  // Modulation spans come from the same model the layout did, in the same place, so an edit that moves
+  // a 0xB4 moves its badge with it rather than leaving a stale marker behind.
+  g_app.modulation = akseq::edit::modulationSpans(g_app.seq);
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -1666,6 +1682,9 @@ void drawApp(HWND hwnd, HDC target) {
     }
 
     // One row per channel: the number, then the compressed whole-track summary.
+    // The badges are rebuilt every paint, so a stale rectangle can never outlive the badge it belonged
+    // to - which is what would happen if they were appended to a vector that was never cleared.
+    g_app.modulationBadges.clear();
     const int rowTop = rulerBottom;
     for (const auto& row : g_app.songLayout.rows) {
       const int y = arrangementRowScreenY(row);
@@ -1701,6 +1720,52 @@ void drawApp(HWND hwnd, HDC target) {
         FillRect(target, &r, blipBrush);
       }
       DeleteObject(blipBrush);
+
+      // Modulation badges: one where a vibrato or tremolo is switched ON and one where it is switched
+      // OFF, placed at the tick they happen at.
+      //
+      // The row is the whole song squeezed into `blockWidth` pixels, so a tick maps to
+      // `tick / lastTick * blockWidth` and then through arrX like everything else in this row. Doing it
+      // that way rather than inventing a second axis means a badge lines up with the blips it belongs
+      // to, and moves with them when the pane is zoomed or scrolled.
+      if (g_app.songLayout.lastTick > 0) {
+        const double ticksToBlock =
+            static_cast<double>(g_app.songLayout.blockWidth) / g_app.songLayout.lastTick;
+        for (std::size_t si = 0; si < g_app.modulation.size(); ++si) {
+          const auto& span = g_app.modulation[si];
+          if (span.track != row.track) continue;
+          if (span.startTick < 0 ||
+              static_cast<std::uint32_t>(span.startTick) > g_app.songLayout.lastTick) {
+            continue;
+          }
+
+          const int onX = arrX(static_cast<float>(span.startTick * ticksToBlock));
+          const int offX = arrX(static_cast<float>(span.endTick * ticksToBlock));
+          const int top = y + 2;
+          const int bottom = y + row.height - 3;
+          // Vibrato and tremolo get different hues so a row carrying both is readable at a glance.
+          const COLORREF onColour = span.isTremolo ? RGB(226, 176, 96) : RGB(150, 226, 170);
+
+          if (onX >= blockRect.left - 2 && onX <= blockRect.right + 2) {
+            RECT r{onX - 1, top, onX + 2, bottom};
+            HBRUSH b = CreateSolidBrush(onColour);
+            FillRect(target, &r, b);
+            DeleteObject(b);
+            g_app.modulationBadges.push_back({RECT{onX - 3, top, onX + 4, bottom}, si, false});
+          }
+          if (offX >= blockRect.left - 2 && offX <= blockRect.right + 2) {
+            // The OFF marker is a notch top and bottom rather than a bar, so on and off are not
+            // confused when they land close together.
+            HBRUSH b = CreateSolidBrush(RGB(120, 128, 140));
+            RECT r{offX - 1, top, offX + 2, top + 3};
+            FillRect(target, &r, b);
+            RECT r2{offX - 1, bottom - 3, offX + 2, bottom};
+            FillRect(target, &r2, b);
+            DeleteObject(b);
+            g_app.modulationBadges.push_back({RECT{offX - 3, top, offX + 4, bottom}, si, true});
+          }
+        }
+      }
 
       // The mixer, beside the channel number: a volume bar and a pan marker. Both are drawn from the
       // same rectangles that the click handler tests, so what is on screen is what responds.
