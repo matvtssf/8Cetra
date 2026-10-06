@@ -4318,3 +4318,113 @@ extension, because the UNEXPANDED sequence is measured in the same test and must
 * **Inserting any control event anywhere.** The new primitive takes the operand count from the caller, but
   the RACK still only inserts the effects it knows: a three-operand 0xB4/0xB8 needs delay/rate/shape
   chosen, and the modulation modal is where those belong.
+
+## 13.10 The Playstation hardware features are now REACHABLE (NON, PMON, NoiseClock)
+
+The user asked for *"playstation hardware features like pitch modulation and noise support"*. The CHIP had
+both - `spu_noise.h` with a known-answer tested generator, `Pitch::modulatedStep()` - and the DECODER named
+all five opcodes, and **nothing in `play/` consumed them**. So the hardware existed and no song could reach
+it, which is the worst state for a feature: implemented, tested, and unreachable.
+
+### 13.10.1 Which of them any song actually uses, measured
+
+```
+0xC6/0xC7 PitchModOn/Off   1 + 1 events, both in 214 J-E-N-O-V-A (on at tick 2304, off at 8448)
+0xC4/0xC5 NoiseOn/Off      0 events
+0xAC NoiseClock            0 events
+```
+
+**So the pitch modulation has real music behind it and the noise path has none.** Both are wired and both
+are tested; only the pitch modulation can be A/B'd on a real song, and that is stated rather than implied.
+
+### 13.10.2 The wiring
+
+* `CueKind::NoiseOn/NoiseOff/PitchModOn/PitchModOff/NoiseClock`, appended so the enum order stays the
+  within-frame application order.
+* NON (1F801D94h/96h) and PMON (1F801D90h/92h) are per-voice REGISTER BITS and the command names a TRACK,
+  so the bit is that track's voice. The masks are kept on the `Player` and pushed through
+  `chip_.setNoiseMask` / `setPitchModulationMask`, because a rewind and a seek have to REBUILD them from
+  the cues up to the target frame - "which voices were switched on" is not recoverable from the register.
+* **`0xAC NoiseClock` is CHIP-wide**, as the audio teammate established against nocash and the AKAO table:
+  SPUCNT bits 8..13, one register, every noise voice. It goes through `chip_.setNoiseClock` and is
+  deliberately NOT reset by a rewind - the chip's own `resetState` keeps the clock ("a rewind means the
+  generator restarts, not that the driver's NoiseClock setting is lost").
+* **`0xCE`/`0xCF` and `0xD2`/`0xD3` (the OnDelay/DelayToggle pair) are deliberately NOT wired.** They carry
+  a delay operand whose toggle semantics are not established anywhere in this project, and VGMTrans reads
+  the byte and logs the event without acting on it. Zero events in the set use them, so wiring a guess
+  would put an unverified behaviour behind a name that looks authoritative.
+
+### 13.10.3 The tests, falsified
+
+`playback_window`, synthetic and fixture-free: a two-track held pair for PMON (a voice is modulated by the
+voice BELOW it, so voice 1 is the one to switch on - a 0xC6 on voice 0 is a hardware no-op and the chip
+drops bit 0 for exactly that reason), and a single held note for the noise path.
+
+```
+PitchModOn (0xC6):                    172446 of 176400 samples changed by the modulation
+NoiseOn (0xC4) + 0xAC 50:             176328 of 176400 changed; RMS 4529 -> 4020
+0xC5 NoiseOff (same tick):            0 samples differ from never having had noise
+0xAC NoiseClock (10 vs 50):           176314 of 176400 differ   <- CHIP-wide, one register
+0xC7 PitchModOff (same tick):         0 samples differ from never having modulated
+```
+
+**Falsified**: a probe that disables the five cue kinds reports `0 of 176400` changed for the modulation,
+`0 of 176400` for the noise and `0` for the clock - all three "reaches the chip" checks fail.
+
+**The OFF checks put both cues at the SAME tick, and that is deliberate.** The first version had the off
+cue 240 ticks later and demanded byte-identity; it failed even though the wiring was right, because by then
+the noise (or the modulation) had already moved the voice's phase - so every later sample differed for a
+reason that is not the register. At one tick there is nothing to move, and identity is a statement about
+the register.
+
+**AND THE NOISE CLOCK IS WHY THE NOISE TEST SETS ONE.** With the register's default (clock 0) the generator
+shifts its LFSR once every 32768 frames - 0.74 s - so for the first second it emits an almost-zero level
+and a noise voice reads as SILENT. That is the hardware: 60..63 is 44100 Hz and 0..3 is 1.35 Hz, which is
+what a driver writes 0xAC for. The check asserts sound (> 50 RMS) with a clock set, and the measurement
+that found this is the reason the test is written that way rather than asserting silence is a bug.
+
+### 13.10.4 The real-music A/B
+
+`214 J-E-N-O-V-A` is the one song that uses the feature. 60 s, only the wiring toggled:
+
+```
+PMON unwired  C3EA5DA80A8B9AB5C979044BD5B602947813E157AF026A5AFC3B229D527EEC1F   peak 15286  rms 2923.1
+PMON wired    744740A70F30C247658D273BF004F0C119AFD84C3A5C5CB0C0C6492A0EF78B08   peak 15064  rms 2896.0
+```
+
+**Different, so the feature reaches the audio of the song that asks for it.**
+
+## 13.10 What changed after §13 was written
+
+**The undo stack carries the velocity table** (`core/include/akseq/edit/undo.h`, `core/src/edit/undo.cpp`).
+It was written after §13.8 and closes a real hole: the per-note velocity is NOT in the Sequence, so the old
+snapshot stack undid a velocity drag by restoring a sequence that had never changed - the Undo button would
+have looked broken. `UndoStack` now stores a `NoteVelocities` per state (`reset`, both `commit` overloads,
+and a `velocities()` accessor); `app/main.cpp` passes `g_app.velocities` at every commit and restores it in
+`undoEdit`/`redoEdit`. The default argument is `{}` for callers that have no velocity table - a convenience
+for the simple case, and a trap for a front end that HAS one and forgets, so the header says so.
+
+**Measured, in the application:** drag a velocity handle down -> status `Velocity (Materia) = 20`,
+`history 1 back / 0 fwd`; click Undo -> status `undid the edit (0 step(s) left)`, `history 0 back / 1 fwd`,
+and the captured lane image is **byte-identical to the capture taken before the drag** (same SHA-256 of the
+crop, `225cd7cb203dac48`). That is the whole round trip: the drag is one edit and undo puts the velocity,
+not just the sequence, back.
+
+**Test counts, final:** `tests/volume_lane.cpp` is **87 checks, 0 failures** with the chip (Release and
+Debug both), **85, 0 failures** in the `AKSEQ_NO_CHIP` tree where the two audio-measurement checks are
+guarded out. The undo checks are four of them: baseline empty, a commit records the velocity subject, undo
+takes it back, redo brings it back.
+
+**The gate, run twice, last run on this tree:** Release and Debug both **build**, Debug **30/30 tests**,
+GUI smoke **PASS (45 steps, clean stderr)**. Release is **29/30**: `playback_window` fails with three
+checks - "what it produces is sound, not silence", "0xC5 NoiseOff clears the register", "0xC7 PitchModOff
+clears the register" - and the same test passes 116/116 in Debug. That is the audio workstream's new noise
+and pitch-modulation cues (`tests/playback_window.cpp +150`, `core/src/play/player.cpp +73`,
+`core/include/akseq/play/player.h +25`; none of it mine), it is deterministic across two standalone runs,
+and an earlier build of that file had failed `/we4062` with "enumerator NoiseOff / NoiseClock / PitchModOn
+/ PitchModOff in switch of enum CueKind is not handled" at `player.cpp:1614` and `:1699`. Reported to the
+lead rather than fixed here: those files are another owner's.
+
+**One warning, not from these files:** C4244 in `xutility(5604)`, a `_Ty` -> `short` conversion, in both
+configurations. `app/main.cpp`, `effect_lanes.cpp`, `song_edit.cpp`, `undo.cpp` and `volume_lane.cpp` each
+compile clean at `/W4 /permissive-`.

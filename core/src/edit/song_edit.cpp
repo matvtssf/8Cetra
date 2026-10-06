@@ -814,41 +814,70 @@ Result<NoteEdit> insertControlEvent(Sequence& seq, std::size_t track, std::size_
         NoteEdit{}, Error{Code::EventLimit, "insertControlEvent: the 16-bit size field is full"}};
   }
 
-  // Where the new byte goes: immediately before the event it precedes, or at the end of the track.
+  // 0xA5 carries ONE operand: the octave. Both parameters are still read here, so the delegation states
+  // the width explicitly rather than relying on a default that could drift from the opcode.
+  const std::uint8_t operands[2] = {operand0, operand1};
+  return insertControlEventBytes(seq, track, eventIndex, opcode,
+                                 std::span<const std::uint8_t>(operands, 1), "SetOctave", shifts);
+}
+
+Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track, std::size_t eventIndex,
+                                         std::uint8_t opcode, std::span<const std::uint8_t> operands,
+                                         const char* mnemonic, std::vector<Shift>* shifts) {
+  if (track >= seq.tracks.size()) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::TrackOutOfRange, "insertControlEventBytes: no such track"}};
+  }
+  if (operands.size() > 3) {
+    return Result<NoteEdit>{
+        NoteEdit{},
+        Error{Code::UnsupportedValue,
+              "insertControlEventBytes: an AKAO event carries at most three operand bytes"}};
+  }
+  auto& events = seq.tracks[track].events;
+  if (eventIndex > events.size()) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::UnsupportedValue, "insertControlEventBytes: index past the end"}};
+  }
+  if (static_cast<std::uint32_t>(seq.size) >= 0xFFFFu) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::EventLimit, "insertControlEventBytes: the 16-bit size field is full"}};
+  }
+
+  // Where the new bytes go: immediately before the event it precedes, or at the end of the track.
   const std::uint32_t at =
       eventIndex < events.size() ? events[eventIndex].offset
                                  : (events.empty() ? seq.tracks[track].offset : events.back().offset + 1);
 
-  // The width of what is being inserted. 0xA5 carries one operand, so it occupies TWO bytes - and
-  // shifting by one left its operand sitting on top of the event it was meant to push aside. The
-  // encoder reported that as "two events claiming one byte", which is exactly what it was.
-  constexpr std::uint32_t kSpan = 2;
+  // THE SPAN IS THE EVENT'S REAL WIDTH. A control event is opcode + its operands, and shifting by one
+  // byte less than that left the last operand sitting on top of the event it was meant to push aside.
+  // The encoder reported that as "two events claiming one byte", which is exactly what it was.
+  const std::uint32_t span = 1 + static_cast<std::uint32_t>(operands.size());
 
   Event inserted;
   inserted.opcode = opcode;
-  inserted.operandBytes = 1;
-  inserted.raw[0] = operand0;
-  inserted.raw[1] = operand1;
+  inserted.operandBytes = static_cast<std::uint8_t>(operands.size());
+  for (std::size_t i = 0; i < operands.size(); ++i) inserted.raw[i] = operands[i];
   inserted.category = Category::Control;
-  inserted.mnemonic = "SetOctave";
-  inserted.operand = operand0;
+  inserted.mnemonic = mnemonic != nullptr ? mnemonic : "Control";
+  inserted.operand = operands.empty() ? 0 : operands[0];
   // A control event carries no timing, so it takes the tick of whatever it precedes.
   inserted.tick = eventIndex < events.size() ? events[eventIndex].tick
                                              : (events.empty() ? 0 : events.back().tick);
   inserted.offset = at;
 
-  if (!shiftFrom(seq, at, static_cast<int>(kSpan))) {
-    return Result<NoteEdit>{NoteEdit{},
-                            Error{Code::CorruptHeader, "insertControlEvent: size underflow"}};
+  if (!shiftFrom(seq, at, static_cast<int>(span))) {
+    return Result<NoteEdit>{
+        NoteEdit{}, Error{Code::CorruptHeader, "insertControlEventBytes: size underflow"}};
   }
   events.insert(events.begin() + static_cast<std::ptrdiff_t>(eventIndex), inserted);
-  if (shifts != nullptr) shifts->push_back(Shift{at, static_cast<std::int32_t>(kSpan)});
+  if (shifts != nullptr) shifts->push_back(Shift{at, static_cast<std::int32_t>(span)});
 
   NoteEdit edit;
   edit.track = track;
   edit.eventIndex = eventIndex;
   edit.offset = at;
-  edit.delta = static_cast<int>(kSpan);
+  edit.delta = static_cast<int>(span);
   return Result<NoteEdit>{edit, Error{}};
 }
 

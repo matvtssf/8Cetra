@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <utility>
 
 #include "akseq/edit/volume_lane.h"
 
 namespace akseq::edit {
 
+using akseq::codec::akao::Category;
 using akseq::codec::akao::Event;
+using akseq::codec::akao::Track;
 
 namespace {
 
@@ -49,6 +52,15 @@ void addPoint(std::vector<EffectPoint>& points, const Event& e, std::int32_t tic
   points.push_back(point);
 }
 
+// The panbrello excursion around a centre: the driver's own units, both edges clamped to the format's
+// pan range. `depth` is 0 when the LFO is off, which is what collapses the band back onto the line.
+void markBand(EffectPoint& point, int depth, bool lfoInForce) {
+  const int d = lfoInForce ? std::max(depth, 0) : 0;
+  point.banded = d > 0;
+  point.bandLow = std::clamp(point.value - d, 0, 127);
+  point.bandHigh = std::clamp(point.value + d, 0, 127);
+}
+
 }  // namespace
 
 const char* effectKindName(EffectKind kind) {
@@ -63,13 +75,71 @@ const char* effectKindName(EffectKind kind) {
       return "Tremolo";
     case EffectKind::ReverbDepth:
       return "Reverb";
+    case EffectKind::PanLfo:
+      return "Pan LFO";
+    case EffectKind::Velocity:
+      // The name says what it is rather than how it sounds: there is no AKAO effect here to name.
+      return "Velocity (Materia)";
     case EffectKind::Count:
       break;
   }
   return "Effect";
 }
 
-std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track) {
+// ---------------------------------------------------------------------------
+// NoteVelocities
+// ---------------------------------------------------------------------------
+
+int NoteVelocities::get(std::uint8_t track, std::uint32_t noteOffset) const noexcept {
+  // A linear scan: the table is tens of entries, and the lane rebuild is not a hot path. Binary search
+  // would be the choice if a song ever carried thousands of velocity edits, and that is a measurement
+  // away rather than a guess.
+  for (const Entry& entry : entries_) {
+    if (entry.track == track && entry.offset == noteOffset) return entry.velocity;
+  }
+  return kDefault;
+}
+
+void NoteVelocities::set(std::uint8_t track, std::uint32_t noteOffset, int velocity) {
+  const int clamped = std::clamp(velocity, kMin, kMax);
+  const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+    return entry.track == track && entry.offset == noteOffset;
+  });
+  if (clamped == kDefault) {
+    // Back to the default is "not set", so the entry goes away. Otherwise a song the user had dragged
+    // through and then restored would claim edits it does not have.
+    if (it != entries_.end()) entries_.erase(it);
+    return;
+  }
+  if (it != entries_.end()) {
+    it->velocity = static_cast<std::uint8_t>(clamped);
+    return;
+  }
+  Entry entry;
+  entry.track = track;
+  entry.offset = noteOffset;
+  entry.velocity = static_cast<std::uint8_t>(clamped);
+  // Insert in (track, offset) order, so `hasAny` and any future iteration are deterministic.
+  const auto at = std::lower_bound(entries_.begin(), entries_.end(), entry,
+                                   [](const Entry& a, const Entry& b) {
+                                     return a.track != b.track ? a.track < b.track : a.offset < b.offset;
+                                   });
+  entries_.insert(at, entry);
+}
+
+bool NoteVelocities::hasAny(std::uint8_t track) const noexcept {
+  for (const Entry& entry : entries_) {
+    if (entry.track == track) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// The lanes
+// ---------------------------------------------------------------------------
+
+std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
+                                    const NoteVelocities* velocities) {
   std::vector<EffectLane> lanes;
   if (track >= sequence.tracks.size()) return lanes;
 
@@ -93,17 +163,42 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   int tremoloValue = 0;
   int reverbValue = 0;
 
+  // PANBRELLO. `panLfoRate`/`panLfoShape` are not drawn - the band shows the excursion, which is what
+  // the ear hears - but the RATE is part of "what the player actually does" and a lane that claimed to
+  // show the wobble without knowing whether the LFO is armed would be drawing a fiction. So the armed
+  // state and the depth are tracked, and the band is computed from them.
+  bool panLfoArmed = false;
+  int panLfoDepth = 0;
+
   for (const Event& e : sequence.tracks[track].events) {
     switch (e.opcode) {
       case 0xAA:  // Pan
         panValue = static_cast<int>(e.operand) & 0x7F;
-        addPoint(pan.points, e, e.tick, panValue, panValue);
+        {
+          addPoint(pan.points, e, e.tick, panValue, panValue);
+          markBand(pan.points.back(), panLfoDepth, panLfoArmed);
+        }
         havePan = true;
         break;
       case 0xAB:  // PanFade
         fadePoints(pan.points, e, e.tick, panValue, static_cast<int>(e.raw[1]) & 0x7F);
         panValue = static_cast<int>(e.raw[1]) & 0x7F;
+        // Both ends of the ramp carry the band: a fade and a wobble at once is a real combination, and
+        // a band that vanished for the duration of a fade would be a lie about the audio.
+        if (pan.points.size() >= 2) {
+          markBand(pan.points[pan.points.size() - 2], panLfoDepth, panLfoArmed);
+          markBand(pan.points.back(), panLfoDepth, panLfoArmed);
+        }
         havePan = true;
+        break;
+      case 0xBC:  // PanLfo: rate and shape. ARMING is 0xBC alone - the Player sets its panLfo flag
+        panLfoArmed = true;  // here and nowhere else, so a depth arriving on its own wobbles nothing.
+        break;
+      case 0xBD:  // PanLfoDepth: the width of the excursion, which only matters once 0xBC has armed it
+        panLfoDepth = static_cast<int>(e.operand) & 0x7F;
+        break;
+      case 0xBE:  // PanLfoOff
+        panLfoArmed = false;
         break;
       case 0xB5:  // VibratoDepth
         vibratoValue = static_cast<int>(e.operand) & 0x7F;
@@ -172,6 +267,24 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
     lanes.push_back(std::move(volume));
   }
 
+  // THE VELOCITY LANE. One point per NOTE, because that is the whole granularity of the extension: a
+  // note either has a velocity or it does not. Only reported when a caller supplied a table - a front end
+  // with no velocity support must not be shown a lane of fictional values.
+  if (velocities != nullptr) {
+    EffectLane velocity;
+    velocity.kind = EffectKind::Velocity;
+    for (const Event& e : sequence.tracks[track].events) {
+      if (e.category != Category::Note) continue;
+      EffectPoint point;
+      point.tick = e.tick;
+      point.value = velocities->get(track, e.offset);
+      point.rawValue = point.value;
+      point.offset = e.offset;
+      velocity.points.push_back(point);
+    }
+    if (!velocity.points.empty()) lanes.push_back(std::move(velocity));
+  }
+
   if (havePan) lanes.push_back(std::move(pan));
   if (haveVibrato) lanes.push_back(std::move(vibrato));
   if (haveTremolo) lanes.push_back(std::move(tremolo));
@@ -180,8 +293,280 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
                      [](const EffectPoint& a, const EffectPoint& b) { return a.tick < b.tick; });
+    lane.banded = std::any_of(lane.points.begin(), lane.points.end(),
+                              [](const EffectPoint& p) { return p.banded; });
   }
   return lanes;
+}
+
+// ---------------------------------------------------------------------------
+// Velocity, applied to playback
+// ---------------------------------------------------------------------------
+
+Sequence expandVelocityForPlayback(const Sequence& sequence, const NoteVelocities& velocities) {
+  if (velocities.empty()) return sequence;
+
+  Sequence expanded = sequence;
+  std::uint32_t syntheticOffset = 0x00100000u;  // past anything the sequence's own offsets can be
+  for (std::size_t t = 0; t < expanded.tracks.size(); ++t) {
+    const auto track = static_cast<std::uint8_t>(t);
+    if (!velocities.hasAny(track)) continue;
+    Track& target = expanded.tracks[t];
+    std::vector<Event> appended;
+    int songVolume = NoteVelocities::kDefault;
+    int songExpression = NoteVelocities::kDefault;
+    for (const Event& e : target.events) {
+      // The song's OWN state, tracked separately from anything appended: feeding the appended events back
+      // into this sum would compound - the second note would be scaled by the first note's velocity as
+      // well as its own, and a note left at the default would never get its level back.
+      if (e.opcode == 0xA3) {
+        songVolume = static_cast<int>(e.operand) & 0x7F;
+        continue;
+      }
+      if (e.opcode == 0xA8) {
+        songExpression = static_cast<int>(e.operand) & 0x7F;
+        continue;
+      }
+      if (e.opcode == 0xA9) {  // ExpressionFade: raw[0] is the length, raw[1] the target
+        songExpression = static_cast<int>(e.raw[1]) & 0x7F;
+        continue;
+      }
+      if (e.category != Category::Note) continue;
+
+      // TWO EVENTS PER NOTE, and the SECOND one is why.
+      //
+      // The Player's Volume cue carries the volume the WALK is in at that point, and an appended event is
+      // walked after every original one - so an appended 0xA8 alone would be multiplied by the volume in
+      // force at the END of the track, not at the note. A track that fades to silence (which is how every
+      // FF7 song ends) would then render its velocity-edited notes SILENT.
+      //
+      // So the pair restates both operands at the note's own tick, from the song's own state there:
+      //   gain = songVolume/127 x (songExpression x velocity / 127)/127
+      //        = the note's own level x velocity/127
+      // which is exactly "apply the velocity to the gain and change nothing else".
+      const int velocity = velocities.get(track, e.offset);
+      const int expression =
+          std::clamp((songExpression * velocity + 63) / 127, 0, NoteVelocities::kMax);
+
+      Event volume;
+      volume.offset = syntheticOffset++;
+      volume.opcode = 0xA3;
+      volume.operandBytes = 1;
+      volume.raw[0] = static_cast<std::uint8_t>(songVolume);
+      volume.category = Category::Control;
+      volume.mnemonic = "Volume";
+      volume.tick = e.tick;  // a control event carries no timing of its own
+      volume.operand = songVolume;
+      appended.push_back(volume);
+
+      Event expr = volume;
+      expr.offset = syntheticOffset++;
+      expr.opcode = 0xA8;
+      expr.raw[0] = static_cast<std::uint8_t>(expression);
+      expr.mnemonic = "Expression";
+      expr.operand = expression;
+      appended.push_back(expr);
+    }
+    // APPENDED, so no existing byte offset moves: loop points and branch targets are byte offsets, and
+    // the edit primitives that insert bytes do not maintain them. See the header.
+    target.events.insert(target.events.end(), appended.begin(), appended.end());
+  }
+  return expanded;
+}
+
+// ---------------------------------------------------------------------------
+// The effect rack
+// ---------------------------------------------------------------------------
+
+std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
+                                        const NoteVelocities* velocities) {
+  // One row per effect, always, so the rack can ADD one as well as switch one off. A rack that listed
+  // only what a track already used could never be the place a user reaches to add an effect.
+  const EffectKind kinds[] = {EffectKind::Volume,   EffectKind::Pan,       EffectKind::VibratoDepth,
+                              EffectKind::TremoloDepth, EffectKind::ReverbDepth, EffectKind::PanLfo,
+                              EffectKind::Velocity};
+
+  bool panSeen = false;
+  bool vibratoOn = false;
+  bool vibratoSeen = false;
+  bool tremoloOn = false;
+  bool tremoloSeen = false;
+  bool reverbOn = false;
+  bool reverbSeen = false;
+  bool panLfoOn = false;
+  bool panLfoSeen = false;
+  bool volumeUsed = false;
+  if (track < sequence.tracks.size()) {
+    for (const Event& e : sequence.tracks[track].events) {
+      switch (e.opcode) {
+        case 0xAA:
+        case 0xAB:
+          panSeen = true;
+          break;
+        case 0xB4:
+          vibratoOn = true;
+          vibratoSeen = true;
+          break;
+        case 0xB5:
+        case 0xDD:
+          vibratoSeen = true;
+          break;
+        case 0xB6:
+          vibratoOn = false;
+          vibratoSeen = true;
+          break;
+        case 0xB8:
+          tremoloOn = true;
+          tremoloSeen = true;
+          break;
+        case 0xB9:
+        case 0xDE:
+          tremoloSeen = true;
+          break;
+        case 0xBA:
+          tremoloOn = false;
+          tremoloSeen = true;
+          break;
+        case 0xC2:
+          reverbOn = true;
+          reverbSeen = true;
+          break;
+        case 0xEA:
+        case 0xEB:
+          reverbSeen = true;
+          break;
+        case 0xC3:
+          reverbOn = false;
+          reverbSeen = true;
+          break;
+        case 0xBC:
+          panLfoOn = true;
+          panLfoSeen = true;
+          break;
+        case 0xBD:
+          // Arming is 0xBC alone. A song that sets a DEPTH and never a rate/shape does not wobble in
+          // the Player, and a band here would be drawing a wobble the audio does not have.
+          panLfoSeen = true;
+          break;
+        case 0xBE:
+          panLfoOn = false;
+          panLfoSeen = true;
+          break;
+        default:
+          break;
+      }
+    }
+    // Volume only counts as in use when the track actually changes it: every song has an implicit level
+    // of 127 x 127, and a rack row claiming the track "uses volume" when it never touches it would be
+    // noise.
+    volumeUsed = volumeLane(sequence, track).size() > 1;
+  }
+
+  const bool velocityUsed = velocities != nullptr && velocities->hasAny(track);
+
+  std::vector<EffectRackEntry> rows;
+  for (const EffectKind kind : kinds) {
+    EffectRackEntry row;
+    row.kind = kind;
+    switch (kind) {
+      case EffectKind::Volume:
+        row.inUse = volumeUsed;
+        row.on = volumeUsed;
+        break;
+      case EffectKind::Pan:
+        row.inUse = panSeen;
+        row.on = panSeen;
+        break;
+      case EffectKind::VibratoDepth:
+        row.inUse = vibratoSeen;
+        row.on = vibratoOn;
+        break;
+      case EffectKind::TremoloDepth:
+        row.inUse = tremoloSeen;
+        row.on = tremoloOn;
+        break;
+      case EffectKind::ReverbDepth:
+        row.inUse = reverbSeen;
+        row.on = reverbOn;
+        break;
+      case EffectKind::PanLfo:
+        row.inUse = panLfoSeen;
+        row.on = panLfoOn;
+        break;
+      case EffectKind::Velocity:
+        row.inUse = velocityUsed;
+        row.on = velocityUsed;
+        break;
+      case EffectKind::Count:
+        break;
+    }
+    rows.push_back(row);
+  }
+  return rows;
+}
+
+std::vector<EffectEvent> effectOnEvents(EffectKind kind) {
+  std::vector<EffectEvent> events;
+  switch (kind) {
+    case EffectKind::PanLfo:
+      // 0xBC carries (rate, shape) and 0xBD the depth. The depth is the one that makes it audible, and
+      // 8 is the value the FF7 set uses where it uses one at all.
+      events.push_back(EffectEvent{0xBC, {5, 1, 0}, 2, "PanLfo"});
+      events.push_back(EffectEvent{0xBD, {8, 0, 0}, 1, "PanLfoDepth"});
+      break;
+    case EffectKind::ReverbDepth:
+      // 0xC2 switches the effect on at whatever depth is in force; 0xEA gives it one when the track has
+      // never set one. Both, in this order, so "add reverb" is audible immediately.
+      events.push_back(EffectEvent{0xC2, {0, 0, 0}, 0, "ReverbOn"});
+      events.push_back(EffectEvent{0xEA, {0x00, 0x20, 0}, 2, "ReverbDepth"});
+      break;
+    case EffectKind::Pan:
+      events.push_back(EffectEvent{0xAA, {64, 0, 0}, 1, "Pan"});
+      break;
+    case EffectKind::Volume:
+      events.push_back(EffectEvent{0xA3, {100, 0, 0}, 1, "Volume"});
+      events.push_back(EffectEvent{0xA8, {127, 0, 0}, 1, "Expression"});
+      break;
+    case EffectKind::VibratoDepth:
+    case EffectKind::TremoloDepth:
+      // 0xB4/0xB8 carry THREE operands (delay, rate, shape). Inserting a three-operand control event is
+      // supported, but the operands are a musical choice this rack has no business inventing, and the
+      // modulation modal is where those live. Empty rather than a guess.
+      break;
+    case EffectKind::Velocity:
+      // Velocity is not an event, so there is nothing to insert: its "add" is a drag in its lane.
+      break;
+    case EffectKind::Count:
+      break;
+  }
+  return events;
+}
+
+std::vector<EffectEvent> effectOffEvents(EffectKind kind) {
+  std::vector<EffectEvent> events;
+  switch (kind) {
+    case EffectKind::PanLfo:
+      events.push_back(EffectEvent{0xBE, {0, 0, 0}, 0, "PanLfoOff"});
+      break;
+    case EffectKind::ReverbDepth:
+      events.push_back(EffectEvent{0xC3, {0, 0, 0}, 0, "ReverbOff"});
+      break;
+    case EffectKind::VibratoDepth:
+      events.push_back(EffectEvent{0xB6, {0, 0, 0}, 0, "VibratoOff"});
+      break;
+    case EffectKind::TremoloDepth:
+      events.push_back(EffectEvent{0xBA, {0, 0, 0}, 0, "TremoloOff"});
+      break;
+    case EffectKind::Volume:
+    case EffectKind::Pan:
+    case EffectKind::Velocity:
+      // An absolute level has no off event; switching it off would mean deleting the automation, which is
+      // a different edit from "stop the effect here". Empty rather than pretending.
+      break;
+    case EffectKind::Count:
+      break;
+  }
+  return events;
 }
 
 }  // namespace akseq::edit

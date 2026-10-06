@@ -258,6 +258,21 @@ struct Shift {
                                                   std::uint8_t operand0, std::uint8_t operand1,
                                                   std::vector<Shift>* shifts);
 
+// The same, with an EXPLICIT operand count and mnemonic, for the opcodes whose width the caller knows
+// because it is writing them (the effect rack's own 0xC2/0xC3/0xEA/0xBC/0xBD/0xBE).
+//
+// WHY THE WIDTH IS A PARAMETER RATHER THAN LOOKED UP. `insertControlEvent` above refuses anything but
+// 0xA5 precisely so it never GUESSES an operand count - the decoder has the table and the editor does
+// not. This overload keeps that property: the caller states the count, and a caller that states it
+// wrongly produces an event that overlaps its neighbour, which the encoder reports as "two events
+// claiming one byte" rather than silently corrupting the stream. Zero operands is legal (0xC3 ReverbOff
+// is a bare byte); the span shifted is 1 + operands, which is what the byte layout actually is.
+[[nodiscard]] Result<NoteEdit> insertControlEventBytes(Sequence& seq, std::size_t track,
+                                                       std::size_t eventIndex, std::uint8_t opcode,
+                                                       std::span<const std::uint8_t> operands,
+                                                       const char* mnemonic,
+                                                       std::vector<Shift>* shifts);
+
 // ---------------------------------------------------------------------------
 // Export
 // ---------------------------------------------------------------------------

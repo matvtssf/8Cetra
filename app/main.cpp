@@ -52,6 +52,8 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <cstdint>
 #include <filesystem>
@@ -80,7 +82,17 @@ constexpr int kRibbonHeight = 34;
 constexpr int kHeaderHeight = kTitleHeight + kRibbonHeight;
 constexpr int kTransportHeight = 34;
 constexpr int kAxisWidth = 48;
-constexpr unsigned kSampleRate = 44100;  // the SPU's native rate
+// The rate the whole application runs at: the Player renders at it, the audio device is asked for it,
+// and the WAV is written at it. THEY MUST AGREE - the SPU chip clocks its ADSR envelope and its noise
+// step against the rate it is handed, so a Player rendering at one rate while the device consumes at
+// another runs every envelope segment 8.81% slow (a 1 s decay becomes 1.088 s), silently.
+//
+// 48000, not the SPU's native 44100: shared-mode WASAPI mixes at the endpoint's rate, this machine's is
+// 48000, and asking for 44100 makes the Windows engine convert - the path whose measured defect is
+// written up in app/audio/wasapi_output.cpp. Asking for the rate the endpoint already runs at takes the
+// no-conversion path, and the chip's own 48 kHz path (Gaussian interpolation, oversampling) is what the
+// audio workstream measured at 122x realtime for one voice.
+constexpr unsigned kSampleRate = 48000;
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr int kPlayTimerMs = 16;
 
@@ -210,6 +222,46 @@ struct AppState {
   double laneValuePeak[8]{};
   int lanePlotTop[8]{};
   int lanePlotBottom[8]{};
+
+  // PER-NOTE VELOCITY, a MATERIA EXTENSION and not an AKAO feature.
+  //
+  // There is no velocity byte in the format - VGMTrans hard-codes 127 - so this is a side table keyed by
+  // the note event's byte offset. It round-trips within this app's model and it is applied to playback by
+  // rewriting the track's expression in a RENDER-ONLY copy of the sequence, never in the sequence itself:
+  // the sequence is what gets exported, and an exported PSF must not gain events the format did not have.
+  // The UI says so where the user meets it (the lane's own label).
+  akseq::edit::NoteVelocities velocities;
+  // The EFFECT RACK: one row per effect, at the transport. A click adds an effect, stops one with the
+  // format's own off event, or switches it off in the VIEW where the format has no off event at all.
+  // The rectangles are the ones the paint produced, so the thing clicked is the thing drawn.
+  static constexpr int kRackRows = 8;
+  RECT rackRowRect[kRackRows]{};
+  int rackRowKind[kRackRows]{};
+  int rackRowCount = 0;
+  // View-level switches: an effect the user has switched off in the rack. Separate from the events,
+  // because "I do not want to hear this now" is not the same edit as "change the music".
+  bool rackViewOff[static_cast<int>(akseq::edit::EffectKind::Count)]{};
+  // The REVERB BADGE: 0xC2/0xC3/0xEA summarised where the transport can see it, hit-tested like the
+  // modulation badges already are.
+  RECT reverbBadgeRect{};
+  // The sidebar's CHANNEL LIST follows the patch that is sounding. The listbox's strings are baked once,
+  // so what it currently says has to be remembered to notice when a 0xA1 changes one mid-song.
+  std::vector<int> listSoundingPrograms;
+  std::vector<bool> listMuted;
+  // INSTRUMENT TAB: which ADSR field is being dragged or typed into. -1 means none, which is a real state:
+  // a field index of 0 would silently mean "attack" for every stray keystroke.
+  int adsrField = -1;
+  int adsrDragStartY = 0;
+  int adsrDragStartValue = 0;
+  // The value the drag is SHOWING. The bank and the Player are only rebuilt on release: an edit per mouse
+  // move would copy the whole sample bank and rebuild the player a hundred times a second, and the one
+  // gesture that must feel immediate is the one that would not.
+  int adsrDragValue = 0;
+  bool adsrDragging = false;
+  bool adsrTyping = false;
+  std::string adsrEntry;
+  RECT adsrFieldRect[8]{};  // the eight raw fields, of which four are drawn and editable
+  RECT adsrWaveRect{};      // the waveform, so its robustness is about a rectangle that is really there
   // Stop and pause release the voices and let the reverb ring out, then finish. Stopping the device at
   // once truncated the tail, which is what made stop sound like a switch.
   bool ringingOut = false;
@@ -409,10 +461,19 @@ void rebuildFromModel();
   return mask;
 }
 
+// Defined beside the channel list's own fill, below. Declared here because a MUTE changes what the list
+// should say, and a mute must update it at once rather than at the next playback tick - the user reaches
+// for mute while paused.
+void refreshChannelListIfStale();
+
 // Pushed to the Player rather than rebuilt. Rebuilding would restart the song, which is the one thing
 // a mute must not do - the user reaches for it while listening.
 void applyMute() {
   if (g_app.player) g_app.player->setMutedTracks(effectiveMuteMask());
+  // The list shows the mute state as an "M " prefix, so it has to be told. This deliberately calls the
+  // SAME comparison the playback tick uses rather than refilling the list: one place decides what a row
+  // says, and a refill would lose the selection.
+  refreshChannelListIfStale();
 }
 
 // WRITE A LANE POINT'S VALUE BACK TO THE OPERAND THAT PRODUCED IT.
@@ -424,8 +485,17 @@ void applyMute() {
 // A COMBINED point is a 0xA3 Volume and a 0xA8 Expression on one tick - one point on the lane, two
 // events in the sequence - and BOTH are written, because a lane that shows a number the audio does not
 // use is worse than no lane at all.
-bool writeEffectPointValue(int track, const akseq::edit::EffectPoint& point, int value) {
+bool writeEffectPointValue(int track, akseq::edit::EffectKind kind,
+                           const akseq::edit::EffectPoint& point, int value) {
   if (track < 0 || static_cast<std::size_t>(track) >= g_app.seq.tracks.size()) return false;
+  // VELOCITY IS NOT AN OPERAND. It has no byte to write, so it goes into the side table - and it is
+  // clamped to 1..127 rather than 0..65535, because 0 is not a quiet note, it is a note that never
+  // sounds, and the lane must not be able to set a value that reads as "deleted".
+  if (kind == akseq::edit::EffectKind::Velocity) {
+    if (point.offset == 0xFFFFFFFFu) return false;
+    g_app.velocities.set(static_cast<std::uint8_t>(track), point.offset, value);
+    return true;
+  }
   const int clamped = std::clamp(value, 0, 65535);
   bool wrote = false;
   auto writeOne = [&](std::uint32_t offset, int operand) {
@@ -464,8 +534,22 @@ bool writeEffectPointValue(int track, const akseq::edit::EffectPoint& point, int
 // Recomputes just the lanes, for a drag. `rebuildFromModel` would restart the song on every mouse move,
 // which is unusable for the one gesture where responsiveness IS the feature.
 void refreshEffectLanes() {
+  // The velocity table is passed in, so the lane exists and a drag in it edits the extension. A front end
+  // that passed null would get no velocity lane at all rather than one full of fictional 127s.
   g_app.effectLanes = akseq::edit::effectLanes(
-      g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)));
+      g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)), &g_app.velocities);
+}
+
+// THE RENDER SEQUENCE. Velocity is applied to PLAYBACK by rewriting the track's expression in a copy -
+// never in the model, because the model is what gets exported and a PSF must not gain events the format
+// never had. A song with no velocity edits is copied through unchanged, so this costs nothing and changes
+// nothing until the user actually drags a velocity.
+//
+// The Player's constructor copies what it needs into its cue list and holds no reference to the sequence,
+// so the temporary this returns is safe to construct a Player from.
+[[nodiscard]] Sequence playbackSequence() {
+  if (g_app.velocities.empty()) return g_app.seq;
+  return akseq::edit::expandVelocityForPlayback(g_app.seq, g_app.velocities);
 }
 
 // Pushed rather than rebuilt, for the same reason as the mute: a bypass must not restart the song.
@@ -756,13 +840,22 @@ bool startAudio() {
     return false;
   }
   akseq::audio::AudioOutputDesc desc;
+  // THE DEVICE IS ASKED FOR THE RATE THE PLAYER RENDERS AT. It used to be left at the struct's default
+  // (44100) while the Player was also built with a default (44100), so the two happened to agree; the
+  // moment either one moved, the envelopes would have run 8.81% slow with nothing to show for it. One
+  // constant, given to both, so they cannot disagree.
+  desc.sampleRate = kSampleRate;
   if (!g_app.output->start(desc, &audioRenderThunk, g_app.player.get())) {
     g_app.audioStatus = "silent: " + g_app.output->lastError();
     g_app.audioRunning = false;
     return false;
   }
   g_app.audioRunning = true;
-  g_app.audioStatus = "WASAPI 44100 Hz stereo";
+  {
+    char status[96];
+    std::snprintf(status, sizeof(status), "WASAPI %u Hz stereo", kSampleRate);
+    g_app.audioStatus = status;
+  }
   return true;
 #else
   g_app.audioStatus = "silent (no device backend)";
@@ -772,7 +865,11 @@ bool startAudio() {
 
 void stopAudio() {
 #ifdef AKSEQ_HAS_AUDIO
-  if (g_app.output != nullptr && g_app.audioRunning) g_app.output->stop();
+  // ASKED UNCONDITIONALLY. This used to be guarded on `g_app.audioRunning`, which is the app's BELIEF
+  // about the device - and the two can disagree (a failed start, a device lost mid-stream), in which case
+  // a device thread was left running with a pointer to a Player the app was about to destroy. stop() is
+  // idempotent (it returns at once when there is nothing to stop), so the belief is not worth keeping.
+  if (g_app.output != nullptr) g_app.output->stop();
 #endif
   g_app.audioRunning = false;
 }
@@ -872,7 +969,7 @@ bool loadSong(int index) {
   g_app.flattened = program.value.image;  // kept for the export's overlay
   g_app.selectedTrack = -1;
   g_app.statusMessage.clear();
-  g_app.undo.reset(g_app.seq);  // the loaded song is the furthest back undo can go
+  g_app.undo.reset(g_app.seq, g_app.velocities);  // the loaded song is the furthest back undo can go
   g_app.scrollX = 0;
   g_app.scrollY = 0;
   g_app.playTick = 0.0;
@@ -1198,6 +1295,14 @@ constexpr int kArrangementRulerHeight = 22;
 // "the indicator line should be clickable to change position" needs in order to be discoverable
 // rather than a puzzle about which pixels count.
 constexpr int kNotationRulerHeight = 16;
+// THE EFFECT RACK'S BAND, at the foot of the notation pane and above its horizontal scrollbar.
+//
+// It is declared here because TWO places have to agree about it: the rack is painted at the very end (so
+// nothing paints over it), and the effect-lane stack is painted inside the pane earlier - so unless the
+// lane stack RESERVES this band, the rack covers the bottom lane. The first build did exactly that: the
+// "Volume" lane's label was half hidden behind the strip and the scrollbar's top edge was painted over.
+constexpr int kRackStripHeight = 17;
+constexpr int kRackStripGap = 3;
 
 struct Panes {
   RECT arrangement;
@@ -1245,7 +1350,8 @@ void rebuildArrangement(const std::string& title) {
   // moves its block, and neither can go stale against the other.
   g_app.loopRegions = akseq::edit::loopRegions(g_app.seq);
   g_app.slurSpans = akseq::edit::slurSpans(g_app.seq);
-  g_app.effectLanes = akseq::edit::effectLanes(g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)));
+  g_app.effectLanes = akseq::edit::effectLanes(g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)),
+                                               &g_app.velocities);
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -1349,9 +1455,23 @@ void rebuildFromModel() {
   const bool wasRunning = g_app.audioRunning;
   const bool wasPlaying = g_app.playing;
   const double resumeTick = g_app.playTick;
+  // THE PLAYER THE DEVICE WAS POINTED AT OUTLIVES THE DEVICE POINTER.
+  //
+  // `stopAudio()` removes the render callback before it waits (see WasapiOutput::stop), so nothing can
+  // reach `retired` once it has returned. Holding it until the END of this function is the second half of
+  // that guarantee, and it is what the AddressSanitizer report proved was missing: the device thread was
+  // inside Player::render writing to a Player that the assignment below had just freed. Two mechanisms,
+  // because "the callback is cleared first" and "the object is not freed yet" are both one edit away from
+  // being wrong and neither is visible in a stack trace that has already lost the race.
+  std::unique_ptr<akseq::play::Player> retired = std::move(g_app.player);
   stopAudio();
   g_app.playing = false;
   akseq::play::PlayerOptions playOptions;
+  // THE PLAYER RENDERS AT THE RATE THE DEVICE DELIVERS. This was left at PlayerOptions' default while
+  // the device was also defaulted, so they agreed by accident; the chip clocks its envelope and noise
+  // against this number, so a mismatch is an 8.81% error in every envelope segment rather than a
+  // detune. One constant, given to both, in the two places that must agree.
+  playOptions.sampleRate = kSampleRate;
   playOptions.bank = g_app.bank;
   // The drum kits (0xEC) live in the sequence overlay, not the sample bank, so the player needs the
   // image it was decoded from as well.
@@ -1361,7 +1481,7 @@ void rebuildFromModel() {
   playOptions.fadeSeconds = g_app.fadeSeconds;
   // The user's reverb level, which is a setting because the correct absolute value is an inference.
   playOptions.reverbWetPercent = g_app.reverbWet;
-  g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
+  g_app.player = std::make_unique<akseq::play::Player>(playbackSequence(), playOptions);
   g_app.bankName = g_app.player->bankName();
   // Mute and solo are per-song state on the Player, not construction options, so they have to be
   // reapplied to a Player that was just rebuilt - otherwise editing a note would unmute everything.
@@ -1384,6 +1504,10 @@ void rebuildFromModel() {
   } else if (wasRunning) {
     startAudio();
   }
+  // The retired Player is released HERE, explicitly, after the device has been re-pointed at the new one
+  // and restarted - see the comment where it is taken. Explicit rather than "at the end of the scope" so
+  // that the point of release is a statement someone reading this function can see.
+  retired.reset();
   g_app.dirty = true;
 }
 
@@ -1392,7 +1516,7 @@ void applyModelChange(const char* label) {
   // here. One was added here once, on the belief that this path left the song unmarked; it did not,
   // and the duplicate is exactly the mistake this round was hunting for. See docs/11 11.13.
   rebuildFromModel();
-  g_app.undo.commit(g_app.seq, label);
+  g_app.undo.commit(g_app.seq, label, g_app.velocities);
 }
 
 bool setLoopCountOnModel(const akseq::edit::LoopRegion& region, int count) {
@@ -1409,7 +1533,211 @@ void applyLengthChangingEdit(const char* label, const std::vector<akseq::edit::S
   std::vector<akseq::edit::Shift> all = g_app.undo.shifts();
   all.insert(all.end(), added.begin(), added.end());
   rebuildFromModel();
-  g_app.undo.commit(g_app.seq, std::move(all), label);
+  g_app.undo.commit(g_app.seq, std::move(all), label, g_app.velocities);
+}
+
+// --- the effect rack's actions ---------------------------------------------------------------------
+//
+// The rack is the transport's list of the effects a track can have, with each row able to ADD one, STOP
+// one, or switch one off for the view. ADD and STOP are EVENT EDITS - the format's own on/off opcodes
+// written at the playhead - so they round-trip through the export and appear in the lanes; the view
+// switch is deliberately NOT an edit, because "I do not want to hear this right now" is a different
+// statement from "change the music", and conflating them would make an audition destroy a song.
+//
+// Where the format has no off event at all (a volume or a pan is an absolute level, not a switch), the
+// row says so instead of inventing one. That is the same honesty the velocity lane's label carries.
+
+// Where an event inserted "at the playhead" goes: immediately before the first event at or after the
+// playhead's tick, so it is in force from there. The end of the track when nothing follows - a control
+// event carries no timing of its own, so it takes the tick of whatever it precedes.
+[[nodiscard]] std::size_t eventIndexAtTick(std::size_t track, double tick) {
+  if (track >= g_app.seq.tracks.size()) return 0;
+  const auto& events = g_app.seq.tracks[track].events;
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    if (events[i].tick >= static_cast<std::int32_t>(tick)) return i;
+  }
+  return events.size();
+}
+
+bool rackWriteEffectEvents(akseq::edit::EffectKind kind, bool on) {
+  const int track = std::max(g_app.selectedTrack, 0);
+  if (track >= static_cast<int>(g_app.seq.tracks.size())) {
+    showStatus("select a channel first");
+    return false;
+  }
+  const std::vector<akseq::edit::EffectEvent> events =
+      on ? akseq::edit::effectOnEvents(kind) : akseq::edit::effectOffEvents(kind);
+  if (events.empty()) {
+    showStatus(on ? "this effect cannot be added here: the format has no single event that adds it"
+                  : "this effect has no off event - an absolute level is not a switch");
+    return false;
+  }
+  std::vector<akseq::edit::Shift> shifts;
+  std::size_t index = eventIndexAtTick(static_cast<std::size_t>(track), g_app.playTick);
+  for (const auto& event : events) {
+    const std::span<const std::uint8_t> operands(event.operands, event.count);
+    // Through the ONE insert primitive, so the shift bookkeeping (which the export reads to move the
+    // preserved bytes with the sequence) is done in one place.
+    auto inserted = akseq::edit::insertControlEventBytes(
+        g_app.seq, static_cast<std::size_t>(track), index, event.opcode, operands, event.mnemonic,
+        &shifts);
+    if (!inserted.ok()) {
+      showStatus(std::string("the effect was not written: ") + inserted.error.detail);
+      return false;
+    }
+    ++index;  // keep the listed order: 0xBC before 0xBD, 0xC2 before 0xEA
+  }
+  applyLengthChangingEdit(on ? "add an effect" : "stop an effect", shifts);
+  return true;
+}
+
+// The reverb's SETTINGS for a track, read from the events rather than tracked anywhere: the depth the
+// last 0xEA/0xEB left in force, and whether the last 0xC2/0xC3 left the effect on. The badge and the
+// reverb lane are then two views of one number, which is the property this project keeps having to
+// re-learn.
+[[nodiscard]] int reverbDepthOfTrack(int track) {
+  if (track < 0 || static_cast<std::size_t>(track) >= g_app.seq.tracks.size()) return 0;
+  int depth = 0;
+  for (const auto& e : g_app.seq.tracks[static_cast<std::size_t>(track)].events) {
+    if (e.opcode == 0xEA) {
+      depth = static_cast<int>(e.raw[0]) | (static_cast<int>(e.raw[1]) << 8);
+    } else if (e.opcode == 0xEB) {
+      depth = static_cast<int>(e.raw[1]) | (static_cast<int>(e.raw[2]) << 8);
+    } else if (e.opcode == 0xC3) {
+      depth = 0;
+    }
+  }
+  return depth;
+}
+
+[[nodiscard]] bool reverbOnOfTrack(int track) {
+  if (track < 0 || static_cast<std::size_t>(track) >= g_app.seq.tracks.size()) return false;
+  bool on = false;
+  for (const auto& e : g_app.seq.tracks[static_cast<std::size_t>(track)].events) {
+    if (e.opcode == 0xC2) on = true;
+    if (e.opcode == 0xC3) on = false;
+  }
+  return on;
+}
+
+// --- the instrument tab's editable ADSR fields ----------------------------------------------------
+//
+// The eight raw fields an articulation carries, and the range each one can take. The ranges are the SPU
+// register's own bit widths from akseq/chip/spu_adsr.h: attack 5-bit shift + 2-bit step packed into a
+// rate byte (0..127), decay a 4-bit shift (0..15), sustain level 4 bits (0..15), sustain shift 5 bits,
+// release 5 bits (0..31), and the three MODE bytes are the one-bit exponential/direction flags.
+//
+// These are the numbers the reference implementation composes the 32-bit register from, so editing one
+// here is editing what the envelope generator is given - not a picture of it.
+struct AdsrFieldInfo {
+  const char* label;
+  int maxValue;
+};
+constexpr AdsrFieldInfo kAdsrFields[8] = {
+    {"A", 127},  // attack rate
+    {"D", 15},   // decay rate
+    {"S", 15},   // sustain level
+    {"s", 127},  // sustain rate
+    {"R", 31},   // release rate
+    {"a", 1},    // attack mode
+    {"u", 1},    // sustain mode
+    {"r", 1},    // release mode
+};
+// The four a musician reaches for, and where they live in the array above.
+constexpr int kAdsrShown[4] = {0, 1, 2, 4};
+
+// WRITE ONE FIELD, and make it audible.
+//
+// The bank is held as `shared_ptr<const AkaoBank>` everywhere it is read - the Player included - so an
+// edit makes a NEW image rather than mutating one that is being read. The Player holds the previous
+// image, which is why rebuilding is what turns the edit into sound; `rebuildFromModel` preserves the
+// playback position across that, so auditioning a decay does not restart the song.
+//
+// `dirty` is restored, not set: an articulation's envelope is the BANK's data, not this song's, so
+// editing it must not arm the PSF export with an unedited song.
+void applyAdsrEdit(int fieldIndex, int value) {
+  if (!g_app.bank || g_app.bank->articulations.empty()) {
+    showStatus("no instrument bank is loaded");
+    return;
+  }
+  if (fieldIndex < 0 || fieldIndex >= 8) return;
+  const int selected =
+      std::clamp(g_app.instrumentSelected, 0, static_cast<int>(g_app.bank->articulationCount()) - 1);
+  const int clamped = std::clamp(value, 0, kAdsrFields[fieldIndex].maxValue);
+  auto edited = std::make_shared<akseq::play::AkaoBank>(*g_app.bank);
+  auto& art = edited->articulations[static_cast<std::size_t>(selected)];
+  if (art.adsrFields[fieldIndex] == static_cast<std::uint8_t>(clamped)) return;
+  art.adsrFields[fieldIndex] = static_cast<std::uint8_t>(clamped);
+  // The composed register is regenerated from the fields in the one place that owns that arithmetic, so
+  // the byte the editor shows and the envelope the voice gets cannot describe different envelopes.
+  art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
+  g_app.bank = edited;
+  const bool wasDirty = g_app.dirty;
+  rebuildFromModel();
+  g_app.dirty = wasDirty;
+  char buffer[192];
+  std::snprintf(buffer, sizeof(buffer), "%d: %s = %d (of %d) - the envelope is live now",
+                selected, kAdsrFields[fieldIndex].label, clamped,
+                kAdsrFields[fieldIndex].maxValue);
+  showStatus(buffer);
+}
+
+// ONE CLICK ON A ROW. Add / stop / view-off, decided by what the model says is in force - so the same
+// row cannot mean two things depending on what the user last did.
+void rackActivateRow(int row) {
+  if (row < 0 || row >= g_app.rackRowCount) return;
+  const auto kind = static_cast<akseq::edit::EffectKind>(g_app.rackRowKind[row]);
+  const int kindIndex = static_cast<int>(kind);
+  // A row that is switched off IN THE VIEW switches back on first: otherwise the next click would stop an
+  // effect that is already hidden and the row could only ever move one way.
+  if (g_app.rackViewOff[kindIndex]) {
+    g_app.rackViewOff[kindIndex] = false;
+    if (kind == akseq::edit::EffectKind::ReverbDepth) {
+      g_app.reverbBypassed = false;
+      applyReverbBypass();
+    }
+    showStatus(std::string(akseq::edit::effectKindName(kind)) + " shown again");
+    return;
+  }
+  const auto rows = akseq::edit::effectRack(
+      g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)), &g_app.velocities);
+  bool inUse = false;
+  bool on = false;
+  for (const auto& entry : rows) {
+    if (entry.kind == kind) {
+      inUse = entry.inUse;
+      on = entry.on;
+    }
+  }
+  if (kind == akseq::edit::EffectKind::Velocity) {
+    showStatus("velocity is Materia's own, not AKAO's: drag a note in the velocity lane to set one");
+    return;
+  }
+  if (!inUse || !on) {
+    if (rackWriteEffectEvents(kind, true)) {
+      showStatus(std::string("added ") + akseq::edit::effectKindName(kind) + " at the playhead");
+    }
+    return;
+  }
+  // In force. STOP it where the format has an off event; otherwise this becomes a VIEW switch, and says
+  // so rather than pretending to have edited the music.
+  if (!akseq::edit::effectOffEvents(kind).empty()) {
+    if (rackWriteEffectEvents(kind, false)) {
+      showStatus(std::string("stopped ") + akseq::edit::effectKindName(kind) + " at the playhead");
+    }
+    return;
+  }
+  bool& off = g_app.rackViewOff[kindIndex];
+  off = !off;
+  if (kind == akseq::edit::EffectKind::ReverbDepth) {
+    // Reverb has a real bypass in the Player, so the view switch is also audible - which is what makes it
+    // a control rather than a shade.
+    g_app.reverbBypassed = off;
+    applyReverbBypass();
+  }
+  showStatus(off ? std::string(akseq::edit::effectKindName(kind)) +
+                       " hidden in the view (the events are untouched)"
+                 : std::string(akseq::edit::effectKindName(kind)) + " shown again");
 }
 
 // Insert or remove a note at the selection.
@@ -1484,6 +1812,10 @@ void editNoteAtSelection(bool insert) {
 //
 // The tab NUMBER and the content are deliberately in the same function: a tab that exists in the strip
 // but has no content is invisible, and content with no tab is unreachable.
+// Declared here, defined beside the live refresh below: one statement of what a channel row says, used
+// by the initial fill AND by the per-tick refresh.
+[[nodiscard]] std::string channelListLabel(std::size_t t);
+
 void refreshSidebarList() {
   if (g_app.list == nullptr) return;
   SendMessageW(g_app.list, LB_RESETCONTENT, 0, 0);
@@ -1511,21 +1843,27 @@ void refreshSidebarList() {
     // The song's own channels: what each one is, and its mute state. The arrangement pane already shows
     // these horizontally against time; this is the same information as a plain list, which is what the
     // left column is for.
+    //
+    // The label comes from channelListLabel, which the live refresh uses too: one statement of what a row
+    // says, so a patch change cannot make the list and the arrangement disagree.
+    g_app.listSoundingPrograms.assign(g_app.seq.tracks.size(), -1);
+    g_app.listMuted.assign(g_app.seq.tracks.size(), false);
     for (std::size_t t = 0; t < g_app.seq.tracks.size(); ++t) {
-      char text[32];
-      std::snprintf(text, sizeof(text), "%2zu", t + 1);
-      std::string label = text;
-      if (g_app.player != nullptr) {
-        const std::string& named = g_app.instrumentNames.find(
-            static_cast<int>(g_app.player->soundingProgramOfTrack(t)));
-        if (!named.empty()) label += "  " + named;
-        if (g_app.player->isTrackMuted(t)) label = "M  " + label;
-      }
-      const std::wstring wide = toWide(label);
+      const std::wstring wide = toWide(channelListLabel(t));
       SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
+      if (g_app.player != nullptr) {
+        g_app.listSoundingPrograms[t] = g_app.player->soundingProgramOfTrack(t);
+        g_app.listMuted[t] = g_app.player->isTrackMuted(t);
+      }
+    }
+    if (g_app.selectedTrack >= 0 &&
+        g_app.selectedTrack < static_cast<int>(g_app.seq.tracks.size())) {
+      SendMessageW(g_app.list, LB_SETCURSEL, g_app.selectedTrack, 0);
     }
     return;
   }
+  g_app.listSoundingPrograms.clear();
+  g_app.listMuted.clear();
 
   for (const fs::path& song : g_app.songs) {
     const std::wstring name = toWide(song.filename().string());
@@ -1533,6 +1871,55 @@ void refreshSidebarList() {
   }
   if (g_app.current >= 0 && g_app.current < static_cast<int>(g_app.songs.size())) {
     SendMessageW(g_app.list, LB_SETCURSEL, g_app.current, 0);
+  }
+}
+
+// One channel row's text, in ONE place: the initial fill and the live refresh both call this, so the
+// list cannot say two different things about the same track.
+[[nodiscard]] std::string channelListLabel(std::size_t t) {
+  char text[32];
+  std::snprintf(text, sizeof(text), "%2zu", t + 1);
+  std::string label = text;
+  if (g_app.player != nullptr) {
+    const std::string& named = g_app.instrumentNames.find(
+        static_cast<int>(g_app.player->soundingProgramOfTrack(t)));
+    if (!named.empty()) label += "  " + named;
+    if (g_app.player->isTrackMuted(t)) label = "M  " + label;
+  }
+  return label;
+}
+
+// THE CHANNEL LIST FOLLOWS THE PATCH.
+//
+// `refreshSidebarList` fills the tab-3 rows once, with LB_ADDSTRING, so their strings are BAKED and a
+// track's instrument name was whatever it was when the tab was opened. 0xA1 ProgramChange fires 1635
+// times across the FF7 set, so a track changing instrument mid-song is the common case rather than the
+// odd one - and the arrangement rows already read `soundingProgramOfTrack`, which makes a stale list the
+// only place the app disagrees with itself about what a channel is playing.
+//
+// Called from the playback timer. It compares what the list is SHOWING against what the player now
+// reports and rewrites only the rows that changed, so a tick that changes nothing touches nothing. The
+// strings are rewritten in place rather than the whole list refilled: LB_RESETCONTENT every tick would
+// lose the selection and flicker.
+void refreshChannelListIfStale() {
+  if (g_app.list == nullptr || g_app.sidebarTab != 2 || g_app.player == nullptr) return;
+  const std::size_t count = g_app.seq.tracks.size();
+  // Not built for this song yet: the fill is what establishes the baseline, and guessing one here would
+  // rewrite rows against a list that does not exist.
+  if (g_app.listSoundingPrograms.size() != count || g_app.listMuted.size() != count) return;
+
+  for (std::size_t t = 0; t < count; ++t) {
+    const int program = g_app.player->soundingProgramOfTrack(t);
+    const bool muted = g_app.player->isTrackMuted(t);
+    if (g_app.listSoundingPrograms[t] == program && g_app.listMuted[t] == muted) continue;
+    g_app.listSoundingPrograms[t] = program;
+    g_app.listMuted[t] = muted;
+    // LB_SETCURSEL does not notify, so rewriting a row cannot be mistaken for the user clicking one.
+    const LRESULT selected = SendMessageW(g_app.list, LB_GETCURSEL, 0, 0);
+    if (SendMessageW(g_app.list, LB_DELETESTRING, t, 0) == LB_ERR) continue;
+    const std::wstring wide = toWide(channelListLabel(t));
+    SendMessageW(g_app.list, LB_INSERTSTRING, t, reinterpret_cast<LPARAM>(wide.c_str()));
+    if (selected != LB_ERR) SendMessageW(g_app.list, LB_SETCURSEL, selected, 0);
   }
 }
 
@@ -1587,7 +1974,11 @@ void exportWav() {
 
   // A generous ceiling, so the Player's own end decides: its declared window when the file has one,
   // and the sequence's end when it does not.
-  const std::vector<std::int16_t> pcm = akseq::play::renderPcm(g_app.seq, options, 1.0e9);
+  //
+  // THROUGH playbackSequence(), so a velocity drag is in the WAV as well as in the monitor path. An
+  // export that did not match what the user just heard would be the second, silently divergent
+  // interpretation this function's own comment warns about.
+  const std::vector<std::int16_t> pcm = akseq::play::renderPcm(playbackSequence(), options, 1.0e9);
   if (pcm.empty() || !akseq::play::writeWav(out.string(), pcm, kSampleRate)) {
     showStatus(akseq::loc::tr("status.wav.failed", {{"file", out.filename().string()}}));
     return;
@@ -1611,6 +2002,10 @@ void undoEdit() {
     return;
   }
   g_app.seq = *state;
+  // THE VELOCITY TABLE COMES BACK WITH THE SEQUENCE. It is not part of the model (AKAO has no velocity
+  // byte), so a stack that restored only the sequence would make an undo of a velocity drag change
+  // nothing at all - the button would look broken, which is a worse failure than refusing the edit.
+  g_app.velocities = g_app.undo.velocities();
   rebuildFromModel();
   char buffer[160];
   std::snprintf(buffer, sizeof(buffer), "undid %s  (%zu step(s) left)",
@@ -1627,6 +2022,7 @@ void redoEdit() {
     return;
   }
   g_app.seq = *state;
+  g_app.velocities = g_app.undo.velocities();
   rebuildFromModel();
   char buffer[160];
   std::snprintf(buffer, sizeof(buffer), "redid %s  (%zu step(s) forward)",
@@ -2208,6 +2604,77 @@ void drawApp(HWND hwnd, HDC target) {
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
       y += 18;
 
+      // --- THE ENVELOPE, EDITABLE ---------------------------------------------------------------
+      //
+      // The user asked for "editable knobs, tracks, fields". These are the four fields of the
+      // articulation's own envelope - not a copy, not a picture: the value drawn is `adsrFields[i]`, the
+      // number the SPU register is composed from, and writing it recomposes the register and rebuilds the
+      // Player (applyAdsrEdit). A field is DRAGGED with the mouse and TYPED into after a click, and every
+      // write is clamped to the field's own bit width, so there is no way to leave it out of range.
+      //
+      // The rectangle is stored as it is painted, so the thing clicked is the thing drawn - the rule this
+      // project has paid for twice.
+      {
+        // Every RECT member is a LONG, so each one is cast where it meets an int: std::max and std::clamp
+        // will not deduce a type from a LONG and an int, and the compiler says so rather than choosing.
+        const int fieldW = std::max((static_cast<int>(panel.right) - static_cast<int>(panel.left) - 20) / 4 - 4,
+                                    24);
+        const int fieldTop = y;
+        const int fieldBottom = y + 26;
+        for (int i = 0; i < 4; ++i) {
+          const int fieldIndex = kAdsrShown[i];
+          // While a drag is in flight the DRAWN value is the pending one, so the user sees the knob move
+          // before anything is written - and the model is untouched until the button comes up.
+          const bool draggingThis = g_app.adsrDragging && g_app.adsrField == fieldIndex;
+          const int value = draggingThis
+                                ? g_app.adsrDragValue
+                                : art.adsrFields[static_cast<std::size_t>(fieldIndex)];
+          const int maxValue = std::max(kAdsrFields[fieldIndex].maxValue, 1);
+          RECT box{panel.left + 8 + i * (fieldW + 4), fieldTop,
+                   panel.left + 8 + i * (fieldW + 4) + fieldW, fieldBottom};
+          g_app.adsrFieldRect[i] = box;
+          const bool active = g_app.sidebarTab == 1 && g_app.adsrField == fieldIndex;
+          HBRUSH fb = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(24, 27, 34));
+          FillRect(target, &box, fb);
+          DeleteObject(fb);
+          // A bar as well as a number: a rate is easier to compare across articulations than to read.
+          RECT bar{box.left + 2, box.bottom - 5, box.right - 2, box.bottom - 2};
+          HBRUSH track = CreateSolidBrush(RGB(34, 38, 48));
+          FillRect(target, &bar, track);
+          DeleteObject(track);
+          bar.right = bar.left + (bar.right - bar.left) * value / maxValue;
+          HBRUSH fill = CreateSolidBrush(active ? RGB(255, 226, 150) : RGB(126, 186, 255));
+          FillRect(target, &bar, fill);
+          DeleteObject(fill);
+          char text[48];
+          std::snprintf(text, sizeof(text), "%s %d",
+                        kAdsrFields[fieldIndex].label, value);
+          SetTextColor(target, active ? RGB(255, 236, 186) : RGB(196, 208, 230));
+          RECT tr = box;
+          tr.bottom = box.bottom - 5;
+          tr.left += 3;
+          DrawTextW(target, toWide(text).c_str(), -1, &tr,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+          // While it is being TYPED into, the field shows the entry instead, with a caret - otherwise the
+          // user is typing into something that looks exactly like the thing they clicked.
+          if (g_app.adsrTyping && g_app.adsrField == fieldIndex) {
+            HBRUSH eb = CreateSolidBrush(RGB(70, 84, 112));
+            FrameRect(target, &box, eb);
+            DeleteObject(eb);
+            const std::wstring entry = toWide(g_app.adsrEntry + "|");
+            RECT er = box;
+            er.left += 3;
+            DrawTextW(target, entry.c_str(), -1, &er, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+          }
+        }
+        y = fieldBottom + 4;
+        SetTextColor(target, RGB(120, 130, 150));
+        RECT hint{panel.left + 8, y, panel.right - 8, y + 14};
+        DrawTextW(target, L"drag a field to change it, or click and type a value (Enter applies)",
+                  -1, &hint, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 16;
+      }
+
       char sample[192];
       std::snprintf(sample, sizeof(sample), "%s %u..%u", akseq::loc::tr("instrument.sample").c_str(),
                     art.spuStart, art.spuLoop);
@@ -2218,21 +2685,38 @@ void drawApp(HWND hwnd, HDC target) {
 
       // The waveform. Decoded lazily on selection, then cached: the sample never changes, and decoding
       // it every frame to draw 250 columns would be absurd.
+      //
+      // ROBUST, WHICH HERE MEANS SPECIFIC THINGS. A panel smaller than the rows above it used to produce
+      // a rectangle with its bottom above its top, and every column then landed outside it; the peak used
+      // to be computed as `-value` on an int16, which is 32768 for the one input value that has no
+      // positive counterpart in the type, so a sample whose loudest point was exactly -32768 was scaled by
+      // 1 instead of 32768 and drew as a solid block. Both are fixed here, and the readout says how many
+      // samples there are so an empty or truncated decode is visible rather than merely quiet.
       if (g_app.waveFor != selected) buildWaveform();
-      RECT wave{panel.left + 8, y, panel.right - 8,
-                std::max(static_cast<int>(panel.bottom) - y - 34, y + 40)};
+      const int waveTop = y;
+      const int waveBottom = std::max(static_cast<int>(panel.bottom) - y - 34, y + 40);
+      RECT wave{panel.left + 8, waveTop, panel.right - 8, std::max(waveBottom, waveTop + 8)};
+      if (wave.right < wave.left) wave.right = wave.left;  // a collapsed panel draws nothing, not garbage
+      g_app.adsrWaveRect = wave;
       HBRUSH wb = CreateSolidBrush(RGB(16, 18, 24));
       FillRect(target, &wave, wb);
       DeleteObject(wb);
-      const int columns = wave.right - wave.left;
-      if (columns > 0 && !g_app.waveSamples.empty()) {
-        std::int16_t peak = 1;
+      const int columns = std::max(static_cast<int>(wave.right) - static_cast<int>(wave.left), 0);
+      const int rows = std::max(static_cast<int>(wave.bottom) - static_cast<int>(wave.top), 0);
+      if (columns > 0 && rows > 0 && !g_app.waveSamples.empty()) {
+        // In an int, not an int16: |(-32768)| does not fit the type it came from.
+        int peak = 1;
         for (const std::int16_t value : g_app.waveSamples) {
-          const std::int16_t magnitude = static_cast<std::int16_t>(value < 0 ? -value : value);
+          const int magnitude = value < 0 ? -static_cast<int>(value) : static_cast<int>(value);
           if (magnitude > peak) peak = magnitude;
         }
         const double centre = (wave.top + wave.bottom) * 0.5;
         const double half = (wave.bottom - wave.top) * 0.5 - 2.0;
+        // Zero and quarter lines, so the picture has a scale to be read against.
+        HBRUSH grid = CreateSolidBrush(RGB(34, 40, 52));
+        RECT zero{wave.left, static_cast<int>(centre), wave.right, static_cast<int>(centre) + 1};
+        FillRect(target, &zero, grid);
+        DeleteObject(grid);
         HBRUSH ink = CreateSolidBrush(RGB(126, 186, 255));
         for (int c = 0; c < columns; ++c) {
           const std::size_t from =
@@ -2249,10 +2733,22 @@ void drawApp(HWND hwnd, HDC target) {
           if (lo > hi) continue;
           const int y0 = static_cast<int>(centre - half * hi / peak);
           const int y1 = static_cast<int>(centre - half * lo / peak);
-          RECT column{wave.left + c, std::min(y0, y1), wave.left + c + 1, std::max(y0, y1) + 1};
+          // Clamped to the box: a rounding error at the edge must not paint over the panel border.
+          RECT column{wave.left + c,
+                      std::clamp(std::min(y0, y1), static_cast<int>(wave.top), static_cast<int>(wave.bottom)),
+                      wave.left + c + 1,
+                      std::clamp(std::max(y0, y1) + 1, static_cast<int>(wave.top), static_cast<int>(wave.bottom))};
+          if (column.bottom <= column.top) column.bottom = column.top + 1;
           FillRect(target, &column, ink);
         }
         DeleteObject(ink);
+        char readout[96];
+        std::snprintf(readout, sizeof(readout), "%zu samples  peak %d",
+                      g_app.waveSamples.size(), peak);
+        SetTextColor(target, RGB(120, 132, 156));
+        RECT ro{wave.left + 4, wave.top + 2, wave.right - 4, wave.top + 16};
+        DrawTextW(target, toWide(readout).c_str(), -1, &ro,
+                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
       } else if (g_app.waveSamples.empty()) {
         SetTextColor(target, RGB(108, 116, 134));
         DrawTextW(target, L"(no sample)", -1, &wave, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -2868,6 +3364,28 @@ void drawApp(HWND hwnd, HDC target) {
     FillRect(target, &nr, b);
     DeleteObject(b);
 
+    // A MATERIA EXTENSION MADE VISIBLE, WITHOUT A SECOND LANE TO READ.
+    //
+    // A velocity below the default draws a dark bar across the head of the note, proportional to how much
+    // of it is missing: at 127 there is no bar at all, and at 1 the note is almost fully capped. It is
+    // shading rather than a colour, so a quiet note is still the same instrument's colour, and it is a
+    // strip rather than a fill, so the note does not disappear. AKAO stores no velocity, so this can only
+    // ever come from the editor's own table - see EffectKind::Velocity.
+    if (!g_app.velocities.empty() && note.track < g_app.seq.tracks.size() &&
+        note.eventIndex < g_app.seq.tracks[note.track].events.size()) {
+      const std::uint32_t offset = g_app.seq.tracks[note.track].events[note.eventIndex].offset;
+      const int velocity =
+          g_app.velocities.get(static_cast<std::uint8_t>(note.track), offset);
+      if (velocity < akseq::edit::NoteVelocities::kDefault) {
+        const int capW = std::max(1, w * (akseq::edit::NoteVelocities::kDefault - velocity) /
+                                        akseq::edit::NoteVelocities::kDefault);
+        RECT shade{x, y, x + capW, y + std::min(h, 2)};
+        HBRUSH shadow = CreateSolidBrush(RGB(12, 14, 18));
+        FillRect(target, &shade, shadow);
+        DeleteObject(shadow);
+      }
+    }
+
     // The resize preview: the note extended or shortened to where its edge has been dragged to. The
     // dragged edge is a tick position, so the width is that many ticks through the same scale the
     // notes use.
@@ -2970,7 +3488,11 @@ void drawApp(HWND hwnd, HDC target) {
   // AND THEY ARE ONLY WORTH DRAWING BECAUSE OF §12.4: until the Volume cue updated the SOUNDING voice, a
   // fade was emitted as 64 cues and filed away, so this would have drawn a ramp the player never played.
   {
-    const int laneBottomLimit = nota.bottom - kScrollBarThickness - 4;
+    // The lane stack stops ABOVE the rack strip and the horizontal scrollbar, both of which are painted
+    // over this pane: without this the bottom lane is half covered by the rack, which is what the first
+    // build of the strip did.
+    const int laneBottomLimit =
+        nota.bottom - kScrollBarThickness - 4 - (kRackStripHeight + kRackStripGap);
     constexpr int kLaneHeight = 34;
     constexpr int kLaneGap = 2;
     const int available = laneBottomLimit - rollTop - 40;
@@ -3013,7 +3535,19 @@ void drawApp(HWND hwnd, HDC target) {
       DrawTextW(target, toWide(akseq::edit::effectKindName(lane.kind)).c_str(), -1, &laneLabel,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-      if (g_app.layout.lastTick <= 0 || lane.points.size() < 2) continue;
+      // A LANE WITH ONE POINT IS NOT AN EMPTY LANE, and a lane's last point is not where its value stops.
+      //
+      // The first version of this skipped any lane with fewer than two points and drew the line only
+      // BETWEEN breakpoints. Both were wrong in the same way: a breakpoint states the value from its tick
+      // ONWARDS, so a track whose only pan event is one 0xAA has a pan of that value for the whole song -
+      // and this drew NOTHING for it, which reads as "this track has no pan" rather than "pan never
+      // changes". Measured, not reasoned: a screenshot of the pan lane with panbrello added showed the
+      // label and no line at all, and a pixel census of the lane's rows found no pixel of the lane's own
+      // colour outside the label text.
+      //
+      // So the sweep is over KNOTS, and the last knot is the right edge of the pane carrying the last
+      // point's value: the value in force, drawn to the end of what is on screen.
+      if (g_app.layout.lastTick <= 0 || lane.points.empty()) continue;
       const double laneTtp = static_cast<double>(g_app.layout.rollWidth) /
                              static_cast<double>(g_app.layout.lastTick);
       // Pan and the depths run 0..127; reverb is 16-bit, so it is scaled by its own largest value.
@@ -3023,38 +3557,92 @@ void drawApp(HWND hwnd, HDC target) {
       }
       const int plotTop = top + 16;
       const int plotHeight = std::max(bottom - plotTop - 2, 2);
-      int lastX = 0;
-      int lastY = 0;
-      bool haveLast = false;
-      for (const auto& point : lane.points) {
-        const int x = noteScreenX(
-            g_app.layout.marginLeft + static_cast<int>(static_cast<double>(point.tick) * laneTtp));
-        const double level = std::clamp(static_cast<double>(point.value) / peak, 0.0, 1.0);
-        const int y = bottom - 2 - static_cast<int>(level * plotHeight);
-        // A column at a time, so it reads as a line at any zoom without a path API. Guarded on x != lastX:
-        // a zero-width segment would divide by zero, and a volume and an expression on the same tick
-        // legitimately produce two points at one x.
-        if (haveLast && x != lastX) {
-          const int fromX = std::min(lastX, x);
-          const int toX = std::max(lastX, x);
-          for (int cx = fromX; cx <= toX; ++cx) {
-            if (cx < left || cx >= right) continue;
-            const double along = static_cast<double>(cx - lastX) / static_cast<double>(x - lastX);
-            const int cy = lastY + static_cast<int>(static_cast<double>(y - lastY) * along);
-            RECT dot{cx, cy, cx + 1, cy + 2};
-            HBRUSH line = CreateSolidBrush(effectColour(lane.kind));
-            FillRect(target, &dot, line);
-            DeleteObject(line);
-          }
-        } else if (!haveLast && x >= left && x < right) {
-          RECT dot{x, y, x + 1, y + 2};
-          HBRUSH line = CreateSolidBrush(effectColour(lane.kind));
-          FillRect(target, &dot, line);
-          DeleteObject(line);
+      auto levelY = [&](double value) {
+        return bottom - 2 - static_cast<int>(std::clamp(value / peak, 0.0, 1.0) * plotHeight);
+      };
+      auto pointX = [&](std::int32_t tick) {
+        return noteScreenX(g_app.layout.marginLeft +
+                           static_cast<int>(static_cast<double>(tick) * laneTtp));
+      };
+
+      // THE PANBRELLO BAND, drawn BEFORE the centre line so the line stays readable on top of it: the
+      // band is the wobble, the line is the centre it wobbles around, and both have to be legible at
+      // once. Column by column, from the same knots the line uses, so the two cannot disagree about where
+      // a breakpoint is.
+      if (lane.banded) {
+        const COLORREF laneInk = effectColour(lane.kind);
+        // Named apart from the lane's own `band` and `bandBrush` above: a local that hides another local
+        // is how a fill ended up painting over the wrong rectangle in this pane once already.
+        HBRUSH lfoBandBrush = CreateSolidBrush(RGB(GetRValue(laneInk) / 3 + 8, GetGValue(laneInk) / 3 + 8,
+                                                     GetBValue(laneInk) / 3 + 12));
+        struct Knot {
+          int x;
+          int low;
+          int high;
+          bool banded;
+        };
+        std::vector<Knot> knots;
+        knots.reserve(lane.points.size() + 1);
+        for (const auto& point : lane.points) {
+          knots.push_back(Knot{pointX(point.tick), point.banded ? point.bandLow : point.value,
+                               point.banded ? point.bandHigh : point.value, point.banded});
         }
-        lastX = x;
-        lastY = y;
-        haveLast = true;
+        // The tail: the excursion holds until something changes it.
+        if (knots.back().x < right) {
+          knots.push_back(Knot{right, knots.back().low, knots.back().high, knots.back().banded});
+        }
+        for (std::size_t i = 1; i < knots.size(); ++i) {
+          const Knot& a = knots[i - 1];
+          const Knot& b = knots[i];
+          // A pair with no excursion at either end contributes nothing, which is what keeps the band from
+          // painting a hairline under a lane that is banded only somewhere else.
+          if (!a.banded && !b.banded) continue;
+          const int fromX = std::max(std::min(a.x, b.x), left);
+          const int toX = std::min(std::max(a.x, b.x), right - 1);
+          for (int cx = fromX; cx <= toX; ++cx) {
+            const double along = b.x == a.x ? 0.0
+                                            : static_cast<double>(cx - a.x) / static_cast<double>(b.x - a.x);
+            const double low = a.low + (b.low - a.low) * along;
+            const double high = a.high + (b.high - a.high) * along;
+            const int yLow = levelY(low);
+            const int yHigh = levelY(high);
+            RECT lfoBand{cx, std::min(yLow, yHigh), cx + 1, std::max(yLow, yHigh) + 1};
+            FillRect(target, &lfoBand, lfoBandBrush);
+          }
+        }
+        DeleteObject(lfoBandBrush);
+      }
+
+      // The centre line, over the band.
+      {
+        HBRUSH lineBrush = CreateSolidBrush(effectColour(lane.kind));
+        struct Knot {
+          int x;
+          int y;
+        };
+        std::vector<Knot> knots;
+        knots.reserve(lane.points.size() + 1);
+        for (const auto& point : lane.points) {
+          knots.push_back(Knot{pointX(point.tick), levelY(static_cast<double>(point.value))});
+        }
+        if (knots.back().x < right) knots.push_back(Knot{right, knots.back().y});
+        for (std::size_t i = 1; i < knots.size(); ++i) {
+          const Knot& a = knots[i - 1];
+          const Knot& b = knots[i];
+          // A column at a time, so it reads as a line at any zoom without a path API. A zero-width
+          // segment is drawn as a single column rather than divided by zero: a volume and an expression on
+          // the same tick legitimately produce two points at one x.
+          const int fromX = std::max(std::min(a.x, b.x), left);
+          const int toX = std::min(std::max(a.x, b.x), right - 1);
+          for (int cx = fromX; cx <= toX; ++cx) {
+            const double along = b.x == a.x ? 0.0
+                                            : static_cast<double>(cx - a.x) / static_cast<double>(b.x - a.x);
+            const int cy = a.y + static_cast<int>(static_cast<double>(b.y - a.y) * along);
+            RECT dot{cx, cy, cx + 1, cy + 2};
+            FillRect(target, &dot, lineBrush);
+          }
+        }
+        DeleteObject(lineBrush);
       }
 
       if (!expanded) continue;
@@ -3215,6 +3803,105 @@ void drawApp(HWND hwnd, HDC target) {
     SetTextColor(target, g_app.reverbBypassed ? RGB(255, 224, 198) : RGB(150, 158, 176));
     DrawTextW(target, toWide(akseq::loc::tr("action.reverb")).c_str(), -1, &g_app.reverbRect,
               DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  }
+
+  // --- THE EFFECT RACK, at the transport -------------------------------------
+  //
+  // ONE ROW PER EFFECT, not one per effect IN USE: a rack that only listed what the track already had
+  // could never be the place an effect is added from. Each row is one button and one rectangle - the
+  // rectangle the paint filled in is the one the click is tested against.
+  //
+  // Drawn HERE, at the end, for the same reason the reverb bypass is: everything that must always be
+  // visible is painted after the panes, or a pane that happens to paint later hides it.
+  {
+    const std::size_t track = static_cast<std::size_t>(std::max(g_app.selectedTrack, 0));
+    const std::vector<akseq::edit::EffectRackEntry> rows =
+        akseq::edit::effectRack(g_app.seq, static_cast<std::uint8_t>(track), &g_app.velocities);
+
+    constexpr int kRowHeight = kRackStripHeight;
+    constexpr int kRackGap = 3;
+    // Above the pane's horizontal scrollbar, and in the band the lane stack reserved for it.
+    const int stripBottom = height - kTransportHeight - kScrollBarThickness - 2;
+    const int stripTop = stripBottom - kRowHeight;
+    g_app.rackRowCount = 0;
+
+    HGDIOBJ rackFont = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+    int x = kSidebarWidth + 8;
+    const int limit = width - 14;
+    // The heading, so the strip says what it is without the help overlay being open.
+    {
+      SetTextColor(target, RGB(120, 130, 150));
+      RECT head{x, stripTop, x + 58, stripBottom};
+      DrawTextW(target, L"EFFECTS", -1, &head, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+      x += 62;
+    }
+    for (const auto& row : rows) {
+      const std::string name = akseq::edit::effectKindName(row.kind);
+      const bool viewOff = g_app.rackViewOff[static_cast<int>(row.kind)];
+      // What the row says it will DO, so the click is not a guess. "stop" writes the format's own off
+      // event; "hide" is the view switch for an effect that HAS no off event (a volume or a pan is an
+      // absolute level, not a switch), and saying "stop" there would promise an edit that never happens.
+      const bool hasOffEvent = !akseq::edit::effectOffEvents(row.kind).empty();
+      const char* action = !row.inUse ? "+"
+                           : viewOff  ? "show"
+                           : row.on   ? (hasOffEvent ? "stop" : "hide")
+                                      : "add";
+      const std::string label = std::string(action) + " " + name;
+      const int w = 34 + static_cast<int>(name.size()) * 7 + 18;
+      if (x + w > limit) break;  // only the rows that FIT get a rectangle, so none is clickable off-screen
+      RECT button{x, stripTop, x + w, stripBottom};
+      const COLORREF bg = !row.inUse ? RGB(30, 34, 44)
+                          : viewOff  ? RGB(46, 42, 38)
+                          : row.on   ? RGB(44, 70, 58)
+                                     : RGB(58, 50, 40);
+      HBRUSH b = CreateSolidBrush(bg);
+      FillRect(target, &button, b);
+      DeleteObject(b);
+      SetTextColor(target, !row.inUse ? RGB(126, 134, 152)
+                                      : viewOff ? RGB(176, 150, 120)
+                                                : (row.on ? RGB(196, 240, 210) : RGB(240, 214, 168)));
+      RECT text = button;
+      text.left += 6;
+      text.right -= 4;
+      DrawTextW(target, toWide(label).c_str(), -1, &text,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      g_app.rackRowRect[g_app.rackRowCount] = button;
+      g_app.rackRowKind[g_app.rackRowCount] = static_cast<int>(row.kind);
+      ++g_app.rackRowCount;
+      x = button.right + kRackGap;
+    }
+
+    // --- THE REVERB BADGE ---------------------------------------------------
+    //
+    // 0xC2 ReverbOn / 0xC3 ReverbOff / 0xEA ReverbDepth are already in the lane model; this is the
+    // SETTINGS instead of the curve - the depth in force, the song's own reverb preset, and how much of
+    // it the app is applying. Hit-tested like the modulation badges: click it and the status line says
+    // all of it, including whether the depth is currently switched off.
+    {
+      const int depth = reverbDepthOfTrack(static_cast<int>(track));
+      const bool on = reverbOnOfTrack(static_cast<int>(track));
+      char text[160];
+      std::snprintf(text, sizeof(text), "REVERB %s  depth 0x%04X  preset %u  wet %d%%%s",
+                    on ? "on" : "off", static_cast<unsigned>(depth),
+                    static_cast<unsigned>(g_app.seq.reverbType), g_app.reverbWet,
+                    g_app.reverbBypassed ? "  BYPASSED" : "");
+      const int w = 20 + static_cast<int>(std::strlen(text)) * 7;
+      const int left = std::max(x + 10, limit - w);
+      if (left > x + 4) {
+        g_app.reverbBadgeRect = RECT{left, stripTop, limit, stripBottom};
+        HBRUSH b = CreateSolidBrush(on && !g_app.reverbBypassed ? RGB(38, 56, 62) : RGB(40, 34, 34));
+        FillRect(target, &g_app.reverbBadgeRect, b);
+        DeleteObject(b);
+        SetTextColor(target, on && !g_app.reverbBypassed ? RGB(186, 226, 240) : RGB(196, 156, 156));
+        RECT textRect = g_app.reverbBadgeRect;
+        textRect.left += 6;
+        DrawTextW(target, toWide(text).c_str(), -1, &textRect,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      } else {
+        g_app.reverbBadgeRect = RECT{};  // not drawn, so it cannot be clicked
+      }
+    }
+    SelectObject(target, rackFont);
   }
 
   if (g_app.showHelp) {
@@ -3688,6 +4375,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
       }
       if (wParam == kPlayTimer && g_app.playing && g_app.player != nullptr) {
+        // THE CHANNEL LIST FOLLOWS THE PATCH. A comparison per tick, and a rewrite only where a track's
+        // sounding program (or its mute state) actually changed - so a song that changes instrument 1635
+        // times costs a handful of listbox updates and a song that changes none costs a comparison.
+        refreshChannelListIfStale();
         if (!g_app.audioRunning) {
           // No device: advance the real Player so the playhead follows the actual render instead of
           // an independent clock that would drift away from it. 16 ms of audio at 44.1 kHz.
@@ -3728,6 +4419,34 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      // THE RACK AND THE REVERB BADGE ARE TESTED FIRST. They are painted LAST, over the panes, so a click
+      // on one of them must not also fall through to the note or the lane underneath it - the rule the
+      // effect lanes themselves follow, for the same reason.
+      {
+        const auto inBox = [&](const RECT& r) {
+          return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        };
+        for (int row = 0; row < g_app.rackRowCount; ++row) {
+          if (!inBox(g_app.rackRowRect[row])) continue;
+          rackActivateRow(row);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (g_app.reverbBadgeRect.right > g_app.reverbBadgeRect.left &&
+            inBox(g_app.reverbBadgeRect)) {
+          const int track = std::max(g_app.selectedTrack, 0);
+          char buffer[256];
+          std::snprintf(buffer, sizeof(buffer),
+                        "reverb: %s  depth 0x%04X  the song's preset %u  wet %d%%  %s  (track %d)",
+                        reverbOnOfTrack(track) ? "on" : "off", static_cast<unsigned>(reverbDepthOfTrack(track)),
+                        static_cast<unsigned>(g_app.seq.reverbType), g_app.reverbWet,
+                        g_app.reverbBypassed ? "BYPASSED by the header button" : "not bypassed",
+                        track + 1);
+          showStatus(buffer);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       // EFFECT LANES: a click expands one to show and edit its values, and a click on the open one closes
       // it again. This comes BEFORE everything else that lives in the notation pane, because the lanes
       // sit at the foot of it and a click there must not also drop a note - which it did, and the status
@@ -3802,7 +4521,36 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           }
           return 0;
         }
+        if (g_app.sidebarTab == 1) {
+          // THE ENVELOPE FIELDS. Tested before the origin field, because they are drawn above it and the
+          // click must land on what it looks like it lands on.
+          for (int i = 0; i < 4; ++i) {
+            if (!inside(g_app.adsrFieldRect[i])) continue;
+            const int fieldIndex = kAdsrShown[i];
+            // Commit rather than discard: an origin note typed and then abandoned by clicking a knob must
+            // not be thrown away - the same rule the tab switch follows.
+            if (g_app.editingOrigin) commitOriginEntry();
+            g_app.adsrField = fieldIndex;
+            g_app.adsrDragStartY = y;
+            g_app.adsrDragStartValue =
+                (g_app.bank && g_app.instrumentSelected >= 0 &&
+                 g_app.instrumentSelected < static_cast<int>(g_app.bank->articulationCount()))
+                    ? g_app.bank->articulations[static_cast<std::size_t>(g_app.instrumentSelected)]
+                          .adsrFields[static_cast<std::size_t>(fieldIndex)]
+                    : 0;
+            g_app.adsrDragValue = g_app.adsrDragStartValue;
+            g_app.adsrDragging = true;
+            g_app.adsrTyping = false;
+            g_app.adsrEntry.clear();
+            SetCapture(hwnd);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
         if (g_app.sidebarTab == 1 && g_app.originRect.right > 0 && inside(g_app.originRect)) {
+          g_app.adsrField = -1;  // the origin field takes the keyboard, so the knob must let it go
+          g_app.adsrTyping = false;
+          g_app.adsrEntry.clear();
           g_app.editingOrigin = true;
           g_app.originEntry = g_app.origins.find(g_app.instrumentSelected);
           SetFocus(hwnd);
@@ -4193,8 +4941,28 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_MOUSEMOVE:
-      // A LANE VALUE BEING DRAGGED. Handled first, and while the mouse is captured, so a drag that
-      // wanders out of the band keeps editing rather than silently stopping.
+      // AN ENVELOPE FIELD BEING DRAGGED. Handled first, and while the mouse is captured, so a drag that
+      // wanders off the field keeps editing rather than silently stopping - the same discipline the
+      // effect-lane drag follows.
+      if (g_app.adsrDragging && g_app.adsrField >= 0) {
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        // Half a unit per pixel: the largest field is 127 wide and the panel is ~40 pixels tall, so a
+        // whole-pixel step would make the top of the range unreachable and the bottom unaimable.
+        const int step = (g_app.adsrDragStartY - y) / 2;
+        const int maxValue = kAdsrFields[g_app.adsrField].maxValue;
+        const int value = std::clamp(g_app.adsrDragStartValue + step, 0, maxValue);
+        if (value != g_app.adsrDragValue) {
+          g_app.adsrDragValue = value;
+          char text[96];
+          std::snprintf(text, sizeof(text), "%s = %d (of %d) - release to apply",
+                        kAdsrFields[g_app.adsrField].label, value, maxValue);
+          showStatus(text);
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      // A LANE VALUE BEING DRAGGED. Also handled while the mouse is captured, so a drag that wanders out
+      // of the band keeps editing rather than silently stopping.
       if (g_app.laneDragLane >= 0 && g_app.laneDragLane < 8) {
         const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         const int li = g_app.laneDragLane;
@@ -4210,13 +4978,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 static_cast<int>(g_app.effectLanes[static_cast<std::size_t>(li)].points.size())) {
           const auto& point = g_app.effectLanes[static_cast<std::size_t>(li)]
                                   .points[static_cast<std::size_t>(g_app.laneDragPoint)];
-          if (writeEffectPointValue(std::max(g_app.selectedTrack, 0), point, value)) {
+          // The LANE's kind goes with the point, because a velocity point writes to the extension's side
+          // table rather than to an operand - and the two must not be confused, or a drag in the velocity
+          // lane would try to write a byte that does not exist.
+          const auto laneKind = g_app.effectLanes[static_cast<std::size_t>(li)].kind;
+          if (writeEffectPointValue(std::max(g_app.selectedTrack, 0), laneKind, point, value)) {
             refreshEffectLanes();
             char text[96];
             std::snprintf(text, sizeof(text), "%s = %d",
-                          akseq::edit::effectKindName(point.combined ? akseq::edit::EffectKind::Volume
-                                                                     : g_app.effectLanes[static_cast<std::size_t>(li)].kind),
-                          value);
+                          akseq::edit::effectKindName(laneKind), value);
             showStatus(text);
           }
         }
@@ -4317,6 +5087,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 0;
 
     case WM_LBUTTONUP:
+      // AN ENVELOPE FIELD: applied on RELEASE, so a drag is one edit and one rebuild rather than one per
+      // pixel. The field stays selected afterwards, which is what lets a digit key start typing into it.
+      if (g_app.adsrDragging) {
+        const int fieldIndex = g_app.adsrField;
+        const int value = g_app.adsrDragValue;
+        g_app.adsrDragging = false;
+        ReleaseCapture();
+        if (fieldIndex >= 0) applyAdsrEdit(fieldIndex, value);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.laneDragLane >= 0) {
         const int li = g_app.laneDragLane;
         g_app.laneDragLane = -1;
@@ -4495,6 +5276,42 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // The origin field owns the keyboard the same way, and takes FREE TEXT rather than digits: it is
       // a provenance note and nothing parses it. Printable characters only, so a stray control code
       // cannot end up in a file the user has to read.
+      // AN ENVELOPE FIELD TAKES A TYPED NUMBER. Digits only, and only after a click has selected the
+      // field - otherwise every keystroke in the app would be a number for a knob nobody pointed at.
+      if (g_app.adsrField >= 0 && !g_app.editingOrigin) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        const int maxValue = kAdsrFields[g_app.adsrField].maxValue;
+        if (ch == L'\r' || ch == L'\n') {
+          if (!g_app.adsrEntry.empty()) {
+            // atoi, then the SAME clamp the drag uses: a typed 999 cannot leave the field out of range,
+            // which is the "no way to leave it in a broken state" the user asked for.
+            applyAdsrEdit(g_app.adsrField, std::clamp(std::atoi(g_app.adsrEntry.c_str()), 0, maxValue));
+          }
+          g_app.adsrTyping = false;
+          g_app.adsrEntry.clear();
+        } else if (ch == 0x1B) {  // Escape
+          g_app.adsrTyping = false;
+          g_app.adsrEntry.clear();
+          g_app.adsrField = -1;
+          showStatus("envelope edit abandoned");
+        } else if (ch == L'\b') {
+          if (!g_app.adsrTyping) {
+            g_app.adsrTyping = true;
+            g_app.adsrEntry.clear();
+          }
+          if (!g_app.adsrEntry.empty()) g_app.adsrEntry.pop_back();
+        } else if (ch >= L'0' && ch <= L'9') {
+          // The first digit REPLACES the value rather than appending to it, which is the failure the
+          // tempo field shipped with: typing 144 at 81.49 produced 81.49144.
+          if (!g_app.adsrTyping) {
+            g_app.adsrTyping = true;
+            g_app.adsrEntry.clear();
+          }
+          if (g_app.adsrEntry.size() < 4) g_app.adsrEntry.push_back(static_cast<char>(ch));
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (g_app.editingOrigin) {
         const wchar_t ch = static_cast<wchar_t>(wParam);
         if (ch == L'\r' || ch == L'\n') {
@@ -4551,6 +5368,41 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           g_app.originEntry.clear();
         } else if (wParam == VK_BACK) {
           if (!g_app.originEntry.empty()) g_app.originEntry.pop_back();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      // And an ENVELOPE FIELD, which owns the keyboard the same way: Space must not start playback while
+      // a number is being typed into a knob, and [ or ] must not transpose the song behind it.
+      if (g_app.adsrField >= 0) {
+        const int fieldIndex = g_app.adsrField;
+        const int maxValue = kAdsrFields[fieldIndex].maxValue;
+        const int current =
+            (g_app.bank && g_app.instrumentSelected >= 0 &&
+             g_app.instrumentSelected < static_cast<int>(g_app.bank->articulationCount()))
+                ? g_app.bank->articulations[static_cast<std::size_t>(g_app.instrumentSelected)]
+                      .adsrFields[static_cast<std::size_t>(fieldIndex)]
+                : 0;
+        if (wParam == VK_RETURN) {
+          if (!g_app.adsrEntry.empty()) {
+            applyAdsrEdit(fieldIndex, std::clamp(std::atoi(g_app.adsrEntry.c_str()), 0, maxValue));
+          }
+          g_app.adsrTyping = false;
+          g_app.adsrEntry.clear();
+        } else if (wParam == VK_ESCAPE) {
+          g_app.adsrTyping = false;
+          g_app.adsrEntry.clear();
+          g_app.adsrField = -1;
+          showStatus("envelope edit abandoned");
+        } else if (wParam == VK_UP || wParam == VK_DOWN) {
+          // Keyboard entry as well as dragging and typing: one unit per press, clamped, applied at once.
+          applyAdsrEdit(fieldIndex, std::clamp(current + (wParam == VK_UP ? 1 : -1), 0, maxValue));
+        } else if (wParam == VK_BACK) {
+          if (!g_app.adsrTyping) {
+            g_app.adsrTyping = true;
+            g_app.adsrEntry.clear();
+          }
+          if (!g_app.adsrEntry.empty()) g_app.adsrEntry.pop_back();
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;

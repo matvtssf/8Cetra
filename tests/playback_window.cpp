@@ -2303,6 +2303,156 @@ int main() {
     check(player.loopEndTick() > player.loopStartTick(),
           "and the loop has a positive length to wrap over");
   }
+  // --- THE PLAYSTATION HARDWARE FEATURES ARE NOW REACHABLE ---------------------------------------
+  //
+  // 0xC4/0xC5 NoiseOn/Off, 0xC6/0xC7 PitchModOn/Off and 0xAC NoiseClock were decoded, named in the
+  // opcode table and then dropped: nothing in `play/` consumed them, so the chip's noise generator and
+  // its pitch modulation were implemented, known-answer tested and UNREACHABLE from any song. That is
+  // the user's explicit request - "playstation hardware features like pitch modulation and noise
+  // support" - half finished.
+  //
+  // MEASURED over the FF7 set: 0xC6/0xC7 fire ONCE EACH, in `214 J-E-N-O-V-A` (on at tick 2304, off at
+  // 8448), and 0xC4/0xC5/0xAC fire ZERO times. So pitch modulation has real music behind it, and the
+  // noise path is proven here synthetically. Which of the two it is matters, so it is stated rather
+  // than assumed.
+  //
+  // PMON modulates a voice by the voice BELOW it, so the pair below has voice 0 sounding as the
+  // modulator and voice 1 as the modulated note - a 0xC6 on track 0 is a hardware no-op, and the chip
+  // drops bit 0 for exactly that reason.
+  {
+    auto heldPair = [](bool pitchMod) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      for (int t = 0; t < 2; ++t) {
+        Track track;
+        track.offset = static_cast<std::uint32_t>(0x20 + t * 8);
+        if (pitchMod && t == 1) {
+          Event on;
+          on.offset = track.offset;
+          on.opcode = 0xC6;
+          on.category = Category::Control;
+          on.mnemonic = "PitchModOn";
+          on.tick = 0;
+          track.events.push_back(on);
+        }
+        Event note = noteEvent(0, 480, track.offset + 1);
+        note.key = t == 0 ? 60 : 55;
+        note.duration = 478;
+        track.events.push_back(note);
+        track.reachedEnd = true;
+        seq.tracks.push_back(std::move(track));
+      }
+      return seq;
+    };
+    // One held note, with whichever hardware opcodes are asked for, each as (opcode, operand, tick).
+    auto oneNote = [](std::initializer_list<std::array<int, 3>> extras) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+      std::uint32_t offset = 0x20;
+      for (const auto& extra : extras) {
+        Event e;
+        e.offset = ++offset;
+        e.opcode = static_cast<std::uint8_t>(extra[0]);
+        e.operandBytes = 0;
+        e.category = Category::Control;
+        e.mnemonic = "Hardware";
+        e.tick = extra[2];
+        e.operand = extra[1];
+        e.raw[0] = static_cast<std::uint8_t>(extra[1]);
+        track.events.push_back(e);
+      }
+      Event note = noteEvent(0, 480, ++offset);
+      note.key = 60;
+      note.duration = 478;
+      track.events.push_back(note);
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
+      return seq;
+    };
+    auto render = [&](const Sequence& seq) {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, opts);
+      std::vector<std::int16_t> pcm(44100 * 2 * 2, 0);
+      player.render(pcm.data(), 44100 * 2);
+      return pcm;
+    };
+    auto differing = [](const std::vector<std::int16_t>& a, const std::vector<std::int16_t>& b) {
+      std::size_t n = 0;
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) ++n;
+      }
+      return n;
+    };
+
+    const auto plainPair = render(heldPair(false));
+    const auto modPair = render(heldPair(true));
+    const std::size_t pmonDiff = differing(plainPair, modPair);
+    std::printf("      PitchModOn (0xC6): %zu of %zu samples changed by the modulation\n", pmonDiff,
+                plainPair.size());
+    check(pmonDiff > plainPair.size() / 20,
+          "0xC6 PitchModOn reaches the chip: turning it on changes the rendered note");
+
+    const auto plainNote = render(oneNote({}));
+    // THE NOISE CLOCK MATTERS, and that is the hardware rather than the wiring: the generator is an LFSR
+    // that shifts `level` once every `threshold` frames, and at the register's default (clock 0) that is
+    // once every 32768 frames - 0.74 s - so for the first second it emits an almost-zero level and the
+    // voice reads as SILENT. That is what a driver sets 0xAC for (60..63 is 44100 Hz; 0..3 is 1.35 Hz),
+    // so the test sets one, exactly as a song would.
+    const auto noiseNote = render(oneNote({{0xC4, 0, 0}, {0xAC, 50, 0}}));
+    const std::size_t noiseDiff = differing(plainNote, noiseNote);
+    std::printf("      NoiseOn (0xC4) + 0xAC 50: %zu of %zu samples changed; RMS %.0f -> %.0f\n",
+                noiseDiff, plainNote.size(), rms(plainNote, 4410, 26460),
+                rms(noiseNote, 4410, 26460));
+    check(noiseDiff > plainNote.size() / 20,
+          "0xC4 NoiseOn reaches the chip: the voice is replaced by the noise generator");
+    check(rms(noiseNote, 4410, 26460) > 50.0, "and what it produces is sound, not silence");
+
+    // THE OFF COMMAND, and both cues at the SAME tick so the register's net effect is nothing. Comparing
+    // an off cue later in the note would not be exact even when the wiring is right: the noise (or the
+    // modulation) has already moved the voice's phase, so every later sample differs for a reason that
+    // is not the register. At one tick there is nothing to move.
+    const auto noiseThenOff = render(oneNote({{0xC4, 0, 0}, {0xAC, 50, 0}, {0xC5, 0, 0}}));
+    std::printf("      0xC5 NoiseOff (same tick) returns the render: %zu samples differ\n",
+                differing(plainNote, noiseThenOff));
+    check(differing(plainNote, noiseThenOff) == 0,
+          "0xC5 NoiseOff clears the register: the render is identical to never having had noise");
+
+    // 0xAC is CHIP-wide, not per-voice. Two clock values must give two different generators.
+    const auto slowClock = render(oneNote({{0xC4, 0, 0}, {0xAC, 10, 0}}));
+    const auto fastClock = render(oneNote({{0xC4, 0, 0}, {0xAC, 50, 0}}));
+    const std::size_t clockDiff = differing(slowClock, fastClock);
+    std::printf("      0xAC NoiseClock (10 vs 50): %zu of %zu samples differ\n", clockDiff,
+                slowClock.size());
+    check(clockDiff > slowClock.size() / 20,
+          "0xAC NoiseClock reaches the chip's own clock: two values give two generators");
+
+    // The OFF command for PMON, at the SAME tick as the ON for the reason above, so the register's net
+    // effect is nothing and the render must be byte-identical to never having modulated.
+    auto pairWithOff = [&] {
+      Sequence seq = heldPair(true);
+      Event off;
+      off.offset = 0x2A;
+      off.opcode = 0xC7;
+      off.category = Category::Control;
+      off.mnemonic = "PitchModOff";
+      off.tick = 0;
+      seq.tracks[1].events.insert(seq.tracks[1].events.begin() + 1, off);
+      return seq;
+    };
+    const std::size_t pmonOffDiff = differing(plainPair, render(pairWithOff()));
+    std::printf("      0xC7 PitchModOff (same tick) returns the render: %zu samples differ\n",
+                pmonOffDiff);
+    check(pmonOffDiff == 0,
+          "0xC7 PitchModOff clears the register: the render matches never having modulated");
+  }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

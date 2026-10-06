@@ -367,7 +367,22 @@ class Player {
     // 0xD8 Tuning: `a` is the offset in sixteenths of a semitone. Kept SEPARATE from PitchSlide, which
     // 0xC0 Transpose also drives: transpose and tuning are independent registers in the driver, and
     // folding them together would let a transpose reset wipe out a detune.
-    Tuning
+    Tuning,
+    // THE PLAYSTATION HARDWARE FEATURES: 0xC4/0xC5 NoiseOn/Off, 0xC6/0xC7 PitchModOn/Off, and 0xAC
+    // NoiseClock. Appended for the same reason as every other kind - the enum order is the within-frame
+    // application order.
+    //
+    // NON and PMON are per-voice REGISTER BITS (1F801D94h/96h and 1F801D90h/92h) rather than note
+    // properties, and the driver's `A`-side commands set them for the TRACK's voice. `a` carries the
+    // noise clock for NoiseClock, which is the one that is NOT per-voice: it is a chip-wide register
+    // (SPUCNT bits 8..13), so one track's 0xAC changes the generator for every noise voice.
+    //
+    // 0xCE/0xCF NoiseOnDelay/NoiseDelayToggle and 0xD2/0xD3 PitchModOnDelay/PitchModDelayToggle carry a
+    // delay operand, and their exact toggle semantics are NOT established - VGMTrans reads the byte and
+    // logs the event without acting on it. They are deliberately not wired rather than guessed at, and
+    // no song in the FF7 set uses them (0 events): a guess would put a wrong behaviour behind a name
+    // that looks authoritative.
+    NoiseOn, NoiseOff, PitchModOn, PitchModOff, NoiseClock
   };
 
   struct Cue {
@@ -520,6 +535,11 @@ class Player {
   // the preset is per-song data, so rebuilding for a song with a different type must not leave the
   // previous room in place. Off until a 0xC2 turns it on, which is what the songs do.
   chip::spu::SpuReverb reverb_;
+  // NON (1F801D94h/96h) and PMON (1F801D90h/92h) as the driver set them: one bit per voice. Kept here
+  // rather than read back off the chip because a rewind and a seek REBUILD them from the cues up to the
+  // target frame, and "which voices were switched on" is not recoverable from the register alone.
+  std::uint32_t noiseMask_ = 0;
+  std::uint32_t pitchModMask_ = 0;
   std::vector<Modulation> modulation_;
   // The unmodulated pitch and per-side volume of each track's current note, so modulation applies
   // to the note's own values instead of compounding on its own output each step.
@@ -529,8 +549,7 @@ class Player {
   // True while any track is modulating, so the render loop knows it must take small steps. The
   // modulation is applied once per step, and a step of a whole cue-length chunk would be slower than
   // the vibrato it is meant to produce.
-  std::atomic<bool> modulationArmed_{false};
-  std::atomic<int> modulationScale_{100};
+  std::atomic<bool> modulationArmed_{false};  std::atomic<int> modulationScale_{100};
   std::atomic<std::uint64_t> mutedTracks_{0};
   std::atomic<int> gainOverride_[kMixerTracks];
   std::atomic<int> panOverride_[kMixerTracks];

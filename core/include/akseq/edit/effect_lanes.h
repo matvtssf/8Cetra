@@ -12,10 +12,16 @@
 // WHAT IS NOT HERE. Whether the effect is APPLIED is not this model's business and must not be assumed -
 // the volume lane was drawn for a round before §12.4 found that a fade never reached a held note. A lane
 // is honest only when the value it draws is a value the audio uses.
+//
+// TWO THINGS IN THIS FILE ARE **NOT** AKAO, and both say so where they are defined:
+//   * per-note velocity (an AKAO note byte has no velocity field at all - VGMTrans hard-codes 127);
+//   * nothing else. Panbrello IS in the format (0xBC/0xBD/0xBE) and is modelled here as what it is: a
+//     modulator of the pan lane, not a lane of its own.
 
 #ifndef AKSEQ_EDIT_EFFECT_LANES_H
 #define AKSEQ_EDIT_EFFECT_LANES_H
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,11 +38,32 @@ enum class EffectKind : std::uint8_t {
   VibratoDepth,   // 0xB5 / 0xDD
   TremoloDepth,   // 0xB9 / 0xDE
   ReverbDepth,    // 0xEA / 0xEB, 16-bit
+  // 0xBC PanLfo / 0xBD PanLfoDepth / 0xBE PanLfoOff. NOT a lane of its own: it modulates PAN, so it is
+  // drawn as a band around the pan lane's centre line. Present in this enum because the effect RACK has
+  // to list it and the user has to be able to switch it off - see effectRack below.
+  PanLfo,
+  // A MATERIA EXTENSION, NOT AN AKAO FEATURE.
+  //
+  // There is no per-note velocity in AKAO: a note is one byte carrying a pitch class and a duration, and
+  // the reference implementation hard-codes NOTE_VELOCITY = 127. The SPU shapes level with the
+  // articulation's envelope plus the track's own volume (0xA3) and expression (0xA8). So a velocity here
+  // is something THIS EDITOR adds, and it lives in a side table (NoteVelocities) rather than in a byte,
+  // because there is no byte to put it in. It is drawn as a lane because it is per-note and over time.
+  //
+  // It does round-trip within this app's model, and it is applied to playback by rewriting the track's
+  // expression events in a RENDER-ONLY copy of the sequence (expandVelocityForPlayback). It is
+  // deliberately NOT written into the sequence, because the sequence is what gets exported to a PSF and a
+  // PSF must not gain events the format did not have.
+  Velocity,
   Count
 };
 
 // The effect's name, for a lane label. Never null.
 [[nodiscard]] const char* effectKindName(EffectKind kind);
+
+// Defined at the foot of this header, beside the "this is not AKAO" note it deserves. Declared here
+// because a lane function takes it and a caller must be able to pass null for "no velocity extension".
+class NoteVelocities;
 
 struct EffectPoint {
   std::int32_t tick = 0;
@@ -63,17 +90,145 @@ struct EffectPoint {
   // point means writing both back - otherwise the lane and the audio stop agreeing, which is the failure
   // this project keeps finding.
   std::uint32_t secondaryOffset = 0xFFFFFFFFu;
+  // PANBRELLO. When a pan LFO is in force the pan lane stops being a single line and becomes a BAND:
+  // `value` is the CENTRE the pan events set, and these two are the excursion's edges - the same 0..127
+  // units, so the width of the wobble and its centre are both visible at once.
+  //
+  // Equal to `value` when no LFO is in force, so a caller that ignores them draws exactly the line it
+  // drew before this existed. That is deliberate: the band is an ADDITION to the lane, not a replacement
+  // for it.
+  bool banded = false;
+  int bandLow = 0;
+  int bandHigh = 0;
 };
 
 struct EffectLane {
   EffectKind kind = EffectKind::Volume;
   std::vector<EffectPoint> points;
+  // True when at least one point carries an LFO excursion. A lane whose band is empty everywhere is
+  // drawn as a line, which is what "this track has no panbrello" should look like.
+  bool banded = false;
 };
 
 // One lane per effect this track touches, in a stable order. A track that never uses an effect gets NO
 // lane for it rather than an empty one - an empty lane would be drawn as a flat line and read as "this
 // effect is off", which is a different statement from "this effect never appears".
-[[nodiscard]] std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track);
+//
+// `velocities` is optional and is the ONLY source of the Velocity lane: null means "this front end has no
+// velocity extension", and then no velocity lane is reported at all rather than one at a fictional 127.
+[[nodiscard]] std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track,
+                                                  const NoteVelocities* velocities = nullptr);
+
+// ---------------------------------------------------------------------------
+// Per-note velocity - a MATERIA EXTENSION (see EffectKind::Velocity)
+// ---------------------------------------------------------------------------
+
+// The per-note velocities the user has set, for the whole song.
+//
+// KEYED BY (track, the note event's byte offset), for the same reason EffectPoint carries an offset: the
+// key has to survive an edit that moves the events around, and an INDEX into `Track::events` does not.
+//
+// 127 is the default and is NOT stored: setting a note back to 127 removes its entry, so "the user set
+// this to full" and "nobody touched this" are one state rather than two that can disagree. That matters
+// for the lane's honesty - a lane full of stored 127s would claim twenty deliberate edits where there
+// were none.
+class NoteVelocities {
+ public:
+  static constexpr int kDefault = 127;
+  static constexpr int kMin = 1;  // 0 is not "silent", it is a note that does not sound; deletion is how
+                                  // a note is removed, so 1 is the floor of a velocity that plays.
+  static constexpr int kMax = 127;
+
+  // 127 when nothing was set for this note.
+  [[nodiscard]] int get(std::uint8_t track, std::uint32_t noteOffset) const noexcept;
+  // Clamped to [kMin, kMax]. A value of kDefault REMOVES the entry.
+  void set(std::uint8_t track, std::uint32_t noteOffset, int velocity);
+  // True when this track has at least one note whose velocity is not the default.
+  [[nodiscard]] bool hasAny(std::uint8_t track) const noexcept;
+  [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+  void clear() noexcept { entries_.clear(); }
+
+ private:
+  struct Entry {
+    std::uint8_t track = 0;
+    std::uint32_t offset = 0;
+    std::uint8_t velocity = 0;
+  };
+  // Sorted by (track, offset). A vector rather than a map: the counts here are in the tens, and a sorted
+  // vector is both the cache-friendlier and the more deterministic of the two.
+  std::vector<Entry> entries_;
+};
+
+// A copy of `sequence` that the RENDERER can play with the velocities applied.
+//
+// HOW, AND WHY THIS WAY. The SPU has no per-note velocity, and the Player's only per-note hook is the
+// track's gain, which is latched when a note starts and updated by every later Volume/Expression cue. So
+// the velocity is applied by APPENDING, at every note's tick, the 0xA3 Volume and 0xA8 Expression that
+// the note's own level and the user's velocity compose to:
+//
+//     gain = songVolume/127 x (songExpression x velocity / 127)/127
+//
+// BOTH OPERANDS, not just the expression: an appended 0xA8 alone is multiplied by the volume the Player's
+// walk is in at that point, and because appended events are walked AFTER every original one, that is the
+// volume at the END of the track. A song that fades to silence - which is how all 90 FF7 tracks end -
+// would render every velocity-edited note silent.
+//
+// EVERY NOTE OF A TRACK THAT HAS ANY VELOCITY GETS THE PAIR, at velocity 127 where the user set none.
+// Emitting it only for the edited notes would leave the notes after each edit inheriting the previous
+// note's level.
+//
+// APPENDED, not inserted: an insertion moves every byte offset after it, and loop points and branch
+// targets are byte offsets that the edit primitives do not maintain (see docs/11). Appending leaves every
+// existing offset where it was. The Player sorts its cues by frame, so an appended event at an earlier
+// tick still lands in the right place in time, and within a frame NoteOn is applied before Volume - which
+// is exactly the order this needs, because the Volume cue is what updates the sounding voice.
+//
+// THE OFFSETS OF THE APPENDED EVENTS ARE SYNTHETIC (>= 0x00100000) and collide with nothing, because the
+// only offsets anything looks up are loop points and branch targets, which are inside the sequence.
+//
+// THIS SEQUENCE IS FOR PLAYBACK ONLY. It is not encodable and must never be exported: the appended events
+// are Materia's, not AKAO's. A track with no non-default velocity is copied through UNCHANGED, event for
+// event, so a song nobody has touched renders exactly as it did before.
+[[nodiscard]] Sequence expandVelocityForPlayback(const Sequence& sequence,
+                                                 const NoteVelocities& velocities);
+
+// ---------------------------------------------------------------------------
+// The effect rack
+// ---------------------------------------------------------------------------
+
+// One row of the transport's effect rack: what the effect is, whether this track touches it at all, and
+// whether it is still switched on at the END of the track.
+//
+// "on" is read from the events - 0xB4/0xB5 arm vibrato and 0xB6 switches it off, 0xC2/0xC3 do the same
+// for reverb, 0xBC/0xBD arm the pan LFO and 0xBE switches it off - so a rack row and the audio cannot
+// disagree about which effects are running.
+struct EffectRackEntry {
+  EffectKind kind = EffectKind::Volume;
+  bool inUse = false;  // the track uses this effect at all
+  bool on = false;     // and it is still in force at the end of the track
+};
+
+// The rows a rack should draw for `track`, in a fixed order. One row per EFFECT, always - a rack that
+// only listed the effects already in use could not be used to add one.
+[[nodiscard]] std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t track,
+                                                      const NoteVelocities* velocities = nullptr);
+
+// The control events that switch an effect ON or OFF, with the operands to write, so the rack does not
+// carry a second copy of the opcode table. `count` is 0 for an event with no operands (0xC3 ReverbOff).
+//
+// An effect this format cannot switch on or off with a single- or two-operand control event yields an
+// EMPTY list rather than a guess: 0xB4 Vibrato and 0xB8 Tremolo carry THREE operands (delay, rate,
+// shape), and inserting them is a different job from writing one byte.
+struct EffectEvent {
+  std::uint8_t opcode = 0;
+  std::uint8_t operands[3] = {0, 0, 0};
+  std::uint8_t count = 0;
+  const char* mnemonic = "Control";
+};
+
+[[nodiscard]] std::vector<EffectEvent> effectOnEvents(EffectKind kind);
+[[nodiscard]] std::vector<EffectEvent> effectOffEvents(EffectKind kind);
 
 }  // namespace akseq::edit
 

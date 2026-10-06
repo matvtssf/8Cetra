@@ -11,10 +11,18 @@
 //
 // The stack holds states, not deltas, so `current()` is always exactly what the app should be
 // showing; there is no replay to get out of step with.
+//
+// AND IT HOLDS THE VELOCITY TABLE, which is not part of the Sequence. A per-note velocity is a MATERIA
+// EXTENSION (AKAO has no velocity byte - see effect_lanes.h), so it lives in a side table, and a stack
+// that snapshotted only the sequence would undo a velocity drag by restoring a sequence that never
+// changed: the button would appear to do nothing, which is the "half a feature" this project keeps
+// finding. Every commit therefore carries the table as well. A caller with no velocity state passes
+// nothing and gets exactly the old behaviour.
 
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 
 #include <cstddef>
@@ -33,21 +41,30 @@ class UndoStack {
 
   // Begin a session on `baseline`: the state as loaded, which is the furthest back undo can go.
   // Clears any existing history.
-  void reset(const Sequence& baseline);
+  void reset(const Sequence& baseline, const NoteVelocities& velocities = {});
 
   // Record a new state after an edit. Anything that was ahead of the current position is discarded
   // — the standard behaviour, and the one that stops "undo, edit, redo" from resurrecting a state
   // the user abandoned.
-  void commit(const Sequence& state, std::string label);
+  //
+  // PASS THE VELOCITY TABLE. It defaults to empty for the callers that have none, but a front end that
+  // HAS one and does not pass it here will erase every velocity in that state, so the default is a
+  // convenience for simple callers and not a decision to hide.
+  void commit(const Sequence& state, std::string label, const NoteVelocities& velocities = {});
 
   // The same, for a LENGTH-CHANGING edit. A note inserted or removed moves every byte after it, so
   // the record of those moves has to travel with the state: undoing to a sequence while keeping the
   // current shifts would leave the next export reading preserved bytes from wherever the shift left
   // that address, which is a silent corruption of exactly the bytes nobody models.
-  void commit(const Sequence& state, std::vector<Shift> shifts, std::string label);
+  void commit(const Sequence& state, std::vector<Shift> shifts, std::string label,
+              const NoteVelocities& velocities = {});
 
   // The shifts belonging to the state `current()` returns, ready to hand to exportSong.
   [[nodiscard]] const std::vector<Shift>& shifts() const noexcept { return entries_[index_].shifts; }
+
+  // The velocity table belonging to the state `current()` returns, for a front end that has to restore
+  // it alongside the sequence.
+  [[nodiscard]] const NoteVelocities& velocities() const noexcept { return entries_[index_].velocities; }
 
   [[nodiscard]] bool canUndo() const noexcept { return index_ > 0; }
   [[nodiscard]] bool canRedo() const noexcept { return index_ + 1 < entries_.size(); }
@@ -75,6 +92,9 @@ class UndoStack {
  private:
   struct Entry {
     Sequence state;
+    // The Materia extension's per-note velocities, travelling with the state they belong to. Empty for a
+    // front end that has no velocity table, which is every existing caller.
+    NoteVelocities velocities;
     std::vector<Shift> shifts;
     std::string label;
   };

@@ -6,21 +6,22 @@ UndoStack::UndoStack(std::size_t capacity) : capacity_(capacity < 2 ? 2 : capaci
   entries_.reserve(capacity_);
 }
 
-void UndoStack::reset(const Sequence& baseline) {
+void UndoStack::reset(const Sequence& baseline, const NoteVelocities& velocities) {
   entries_.clear();
-  entries_.push_back(Entry{baseline, {}, std::string()});
+  entries_.push_back(Entry{baseline, velocities, {}, std::string()});
   index_ = 0;
 }
 
-void UndoStack::commit(const Sequence& state, std::string label) {
-  commit(state, {}, std::move(label));
+void UndoStack::commit(const Sequence& state, std::string label, const NoteVelocities& velocities) {
+  commit(state, {}, std::move(label), velocities);
 }
 
-void UndoStack::commit(const Sequence& state, std::vector<Shift> shifts, std::string label) {
+void UndoStack::commit(const Sequence& state, std::vector<Shift> shifts, std::string label,
+                       const NoteVelocities& velocities) {
   if (entries_.empty()) {
     // commit() before reset(): treat the incoming state as the baseline rather than inventing a
     // history with no origin.
-    entries_.push_back(Entry{state, std::move(shifts), std::move(label)});
+    entries_.push_back(Entry{state, velocities, std::move(shifts), std::move(label)});
     index_ = 0;
     return;
   }
@@ -28,7 +29,7 @@ void UndoStack::commit(const Sequence& state, std::vector<Shift> shifts, std::st
   // Anything ahead of the current position is abandoned. This is what stops "undo, edit, redo"
   // from resurrecting a state the user moved away from.
   entries_.resize(index_ + 1);
-  entries_.push_back(Entry{state, std::move(shifts), std::move(label)});
+  entries_.push_back(Entry{state, velocities, std::move(shifts), std::move(label)});
   index_ = entries_.size() - 1;
 
   // Drop the OLDEST entries when full, so recent work stays recoverable. The baseline is the first
@@ -62,6 +63,9 @@ std::size_t UndoStack::byteEstimate() const noexcept {
     }
     bytes += entry.label.size();
     bytes += entry.shifts.size() * sizeof(Shift);
+    // The velocity table is small (one entry per edited note) but it is state, so it is counted rather
+    // than pretended away.
+    bytes += entry.velocities.size() * sizeof(std::uint64_t);
   }
   return bytes;
 }

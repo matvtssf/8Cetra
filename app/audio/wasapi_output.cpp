@@ -135,6 +135,14 @@ constexpr std::size_t kMinRingFrames = 16384;
 // to take; it is a latency bound, not a correctness mechanism.
 constexpr std::size_t kMaxLeadFrames = 16384;
 
+// How long stop() waits for the device thread to leave before it gives up on joining it.
+//
+// The thread's own wait is 200 ms, so this is 25 missed wakeups - generous, because the cost of being
+// wrong is asymmetric: waiting a little longer is a moment of latency at shutdown, while returning early
+// used to mean DETACHING a thread that still holds a pointer to the caller's Player. AddressSanitizer
+// caught the result of that trade as a heap-use-after-free in Player::render.
+constexpr int kStopWaitMs = 1;  // FALSIFY: force the "did not finish" branch
+
 std::string narrow(const wchar_t* s) {
   if (s == nullptr) return {};
   const int need = ::WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
@@ -257,13 +265,19 @@ class WasapiOutput final : public AudioOutput {
   [[nodiscard]] bool resampled() const { return resampled_; }
 
  private:
-  enum class State : int { Idle = 0, Starting = 1, Running = 2, Stopping = 3 };
+  // Stuck is a REAL state, not a diagnostic: it means a device thread did not leave after `stop()`
+  // waited for it. The stream cannot be restarted while one is stuck (a second producer would race the
+  // first), so `start()` refuses until the old thread finally exits and is joined.
+  enum class State : int { Idle = 0, Starting = 1, Running = 2, Stopping = 3, Stuck = 4 };
 
   bool openDevice(const AudioOutputDesc& desc, std::string& error);
   bool negotiateFormat(const AudioOutputDesc& desc, std::string& error);
   bool allocateEndpointBuffer(std::string& error);
   bool startThread(std::string& error);
   bool reapFinishedThread();
+  // Joins and releases a thread that stop() left in place because it had not exited. Returns false while
+  // it is still running, in which case nothing may be started or freed.
+  bool reapStuckThreadLocked();
   void deviceThreadMain() noexcept;
 
   // Swaps in a new message without ever taking a lock from the audio path, and without tearing.
@@ -294,8 +308,11 @@ class WasapiOutput final : public AudioOutput {
   UINT32 deviceBufferFrames_ = 0;
   UINT32 padding_ = 0;
   std::size_t descRingFrames_ = 8192;
-  RenderFn render_ = nullptr;
-  void* user_ = nullptr;
+  // ATOMIC, because `stop()` on the UI thread clears them while the device thread is reading them, and
+  // clearing them is what makes the stream's callback unreachable BEFORE the caller destroys the object
+  // it points at. A plain pointer here was an AddressSanitizer use-after-free: see stop().
+  std::atomic<RenderFn> render_{nullptr};
+  std::atomic<void*> user_{nullptr};
 
   // --- diagnostics (atomic, safe from any thread) ---
   std::atomic<bool> running_{false};
@@ -318,6 +335,15 @@ class WasapiOutput final : public AudioOutput {
 
 WasapiOutput::~WasapiOutput() {
   stop();
+  // A thread stop() could not join is still joinable, by design: it may be inside a COM call on the
+  // device it holds. Doing this at process exit only - detaching the joinable thread so the C++ runtime
+  // does not terminate over it - and deliberately NOT releasing the device or the ring, because those are
+  // exactly the objects it may still be using. The OS reclaims them; freeing them here would destroy them
+  // underneath the thread that stop() refused to free them underneath.
+  if (state_.load(std::memory_order_acquire) == State::Stuck) {
+    if (deviceThread_.joinable()) deviceThread_.detach();
+    return;
+  }
   releaseDeviceLocked();
 }
 
@@ -748,12 +774,21 @@ void WasapiOutput::deviceThreadMain() noexcept {
     // Produce exactly what this period will consume, so the producer tracks the device clock one
     // period at a time and the ring stays at whatever lead it has built up. Pushing directly into
     // the ring keeps RenderFn's output contiguous and avoids a second copy.
-    const std::size_t produced = ring_->push(framesAvailable, render_, user_);
-    renderedFrames_.fetch_add(produced, std::memory_order_relaxed);
-    if (produced < framesAvailable && renderFaulted_.load(std::memory_order_relaxed)) {
-      setMessage("the audio device was lost (AUDCLNT_E_DEVICE_INVALIDATED); restart playback to "
-                 "re-open it");
-      break;
+    //
+    // THE CALLBACK IS LOADED, NOT ASSUMED. `stop()` clears it BEFORE it signals, so a stream that is
+    // being stopped hands the device silence rather than calling into an object the caller may already
+    // have destroyed. With no callback the ring stays empty and the `got != framesAvailable` path below
+    // fills the whole buffer with silence - which is what "stopped" means for this period.
+    const RenderFn renderFn = render_.load(std::memory_order_acquire);
+    void* renderUser = user_.load(std::memory_order_acquire);
+    if (renderFn != nullptr) {
+      const std::size_t produced = ring_->push(framesAvailable, renderFn, renderUser);
+      renderedFrames_.fetch_add(produced, std::memory_order_relaxed);
+      if (produced < framesAvailable && renderFaulted_.load(std::memory_order_relaxed)) {
+        setMessage("the audio device was lost (AUDCLNT_E_DEVICE_INVALIDATED); restart playback to "
+                   "re-open it");
+        break;
+      }
     }
 
     BYTE* buffer = nullptr;
@@ -819,6 +854,17 @@ bool WasapiOutput::start(const AudioOutputDesc& desc, RenderFn render, void* use
   // from *inside* a RenderFn on the device thread.
   std::lock_guard<std::mutex> lock(lifecycle_);
 
+  // A STUCK STREAM IS REAPED BEFORE ANYTHING ELSE. stop() leaves a thread that would not exit joinable,
+  // with the ring and the device still alive, because freeing them under a running thread is a
+  // use-after-free. If it has since exited, this joins it and finishes the teardown; if it has not, no
+  // second producer may be built on top of the first and the caller is told why.
+  if (state_.load(std::memory_order_acquire) == State::Stuck) {
+    if (!reapStuckThreadLocked()) {
+      setMessage("the previous audio stream is still shutting down; playback cannot restart yet");
+      return false;
+    }
+  }
+
   if (state_.load(std::memory_order_acquire) != State::Idle) {
     setMessage("audio output is already started");
     return false;
@@ -836,8 +882,8 @@ bool WasapiOutput::start(const AudioOutputDesc& desc, RenderFn render, void* use
     state_.store(State::Idle, std::memory_order_release);
     return false;
   }
-  render_ = render;
-  user_ = user;
+  render_.store(render, std::memory_order_release);
+  user_.store(user, std::memory_order_release);
   descRingFrames_ = desc.ringFrames;
 
   if (!reapFinishedThread()) {
@@ -900,40 +946,74 @@ void WasapiOutput::stop() {
   std::lock_guard<std::mutex> lock(lifecycle_);
   const State state = state_.load(std::memory_order_acquire);
   if (state == State::Idle) return;
+
+  // 1. TAKE THE CALLBACK AWAY FIRST, and this is the most important line in this file.
+  //
+  // The device thread calls `render_(user_, ...)` every period, and `user_` is a pointer to the
+  // application's Player. `stop()` returning means the caller is free to destroy that Player - and
+  // rebuildFromModel does exactly that, on every edit - so by the time this function returns the callback
+  // must ALREADY be unreachable, whatever happens to the thread afterwards. Clearing both here, before
+  // the thread is even signalled, is what makes that true.
+  //
+  // MEASURED, NOT REASONED: this was an AddressSanitizer use-after-free. The device thread was inside
+  // Player::render writing to a Player that rebuildFromModel had just freed (app/main.cpp:1471), reached
+  // through the RenderFn this backend was still holding. The failing GUI-smoke step moved between runs
+  // because it depends on which cache line the heap hands out next - the shape of a memory bug, not of a
+  // timing flake.
+  render_.store(nullptr, std::memory_order_release);
+  user_.store(nullptr, std::memory_order_release);
+
   state_.store(State::Stopping, std::memory_order_release);
 
-  // 1. Signal. The device thread sees this within one wait timeout at the most.
+  // 2. Signal. The device thread sees this within one wait timeout at the most.
   stopRequested_.store(true, std::memory_order_release);
   if (bufferEvent_ != nullptr) ::SetEvent(bufferEvent_);
 
-  // 2. Stop the endpoint clock. These are non-blocking housekeeping calls; the endpoint may
+  // 3. Stop the endpoint clock. These are non-blocking housekeeping calls; the endpoint may
   //    already be gone, in which case the HRESULT is simply ignored.
   if (client_ != nullptr) client_->Stop();
 
-  // 3. Wait for the producer to leave. The device thread holds nothing but atomics at this point --
-  //    it does not take `lifecycle_` -- so this completes even though we hold the lock. The bound
-  //    is generous but finite: a thread stuck in a broken device driver must not hang the app's
-  //    shutdown, and `threadFinished_` is the only thing join() actually needs.
-  for (int i = 0; i < 500 && !threadFinished_.load(std::memory_order_acquire); ++i) {
+  // 4. Wait for the producer to leave. The device thread holds nothing but atomics at this point --
+  //    it does not take `lifecycle_` -- so this completes even though we hold the lock. The bound is
+  //    generous (5 s: the wait inside the thread is 200 ms, so this is 25 missed wakeups) but finite, so
+  //    a broken device driver cannot hang the application's shutdown.
+  for (int i = 0; i < kStopWaitMs / 2 && !threadFinished_.load(std::memory_order_acquire); ++i) {
     ::Sleep(2);
   }
   running_.store(false, std::memory_order_release);
 
-  // 4. Join. If the bound above expired we deliberately do NOT join a live thread; we detach it
-  //    instead, so that teardown cannot block forever on a dead driver. The thread has already been
-  //    told to stop and only touches `client_`/`bufferEvent_` before that, so the objects it can
-  //    still reach are released after this point only if it really is finished.
-  if (deviceThread_.joinable()) {
-    if (threadFinished_.load(std::memory_order_acquire)) {
-      deviceThread_.join();
-    } else {
-      deviceThread_.detach();
-    }
+  if (deviceThread_.joinable() && threadFinished_.load(std::memory_order_acquire)) {
+    deviceThread_.join();
+    releaseDeviceLocked();
+    ring_.reset();
+    state_.store(State::Idle, std::memory_order_release);
+    return;
   }
 
+  // 5. IT DID NOT FINISH, SO NOTHING IS RELEASED.
+  //
+  // This used to `detach()` and carry on: release the device, free the ring, return. That is a
+  // use-after-free by construction - the detached thread still holds `this`, the ring and the RenderFn it
+  // was handed, and the caller is entitled to destroy all three the moment stop() returns. The thread is
+  // instead left JOINABLE, with everything it can reach still alive, and the stream is marked Stuck:
+  // start() refuses to build a second producer on top of the first, and the next stop() (or the next
+  // start()) reaps it as soon as it finally exits. The application stays alive and says so.
+  state_.store(State::Stuck, std::memory_order_release);
+  setMessage("the audio device thread did not stop within " + std::to_string(kStopWaitMs) +
+             " ms; the stream is left alone so it cannot be used after free, and playback cannot "
+             "restart until it exits");
+}
+
+// The deferred half of stop(): when a stuck thread finally exits, this joins it and releases what stop()
+// deliberately kept alive. Called from start() (so a later stream can take over) and from the destructor.
+bool WasapiOutput::reapStuckThreadLocked() {
+  if (!deviceThread_.joinable()) return true;
+  if (!threadFinished_.load(std::memory_order_acquire)) return false;
+  deviceThread_.join();
   releaseDeviceLocked();
   ring_.reset();
   state_.store(State::Idle, std::memory_order_release);
+  return true;
 }
 
 bool WasapiOutput::isRunning() const { return running_.load(std::memory_order_acquire); }

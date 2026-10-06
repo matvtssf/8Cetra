@@ -829,6 +829,30 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
                               static_cast<std::int32_t>(rounded), 0});
           break;
         }
+        // THE PLAYSTATION HARDWARE FEATURES. These were decoded and then dropped on the floor: the
+        // opcode table had names for all of them and nothing in `play/` consumed them, so the chip's
+        // noise generator and pitch modulation were implemented, known-answer tested and UNREACHABLE
+        // from any song. Measured over the FF7 set: `0xC6`/`0xC7` fire once each, in `214 J-E-N-O-V-A`,
+        // and `0xC4`/`0xC5`/`0xAC` fire zero times - so the pitch modulation has real music behind it
+        // and the noise path is proven synthetically.
+        //
+        // The masks are per-voice register bits and the cue carries the TRACK; `apply` maps it through
+        // `voiceOfTrack_`. NoiseClock is chip-wide and carries its operand.
+        case 0xC4:  // NoiseOn
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::NoiseOn, track, 0, 0});
+          break;
+        case 0xC5:  // NoiseOff
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::NoiseOff, track, 0, 0});
+          break;
+        case 0xC6:  // PitchModOn
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchModOn, track, 0, 0});
+          break;
+        case 0xC7:  // PitchModOff
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchModOff, track, 0, 0});
+          break;
+        case 0xAC:  // NoiseClock: SPUCNT bits 8..13, CHIP-wide, one operand
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::NoiseClock, track, e.operand & 0x3F, 0});
+          break;
         // 0xDD/0xDE: a DEPTH FADE - slide the vibrato or tremolo depth to a target over `length`
         // ticks, with a raw length of 0 meaning 256, exactly like the 0xA9/0xAB fades above.
         //
@@ -1104,6 +1128,15 @@ void Player::applyRewind() noexcept {
   std::fill(voiceBasePitch_.begin(), voiceBasePitch_.end(), static_cast<std::uint16_t>(0));
   std::fill(voiceBaseLeft_.begin(), voiceBaseLeft_.end(), 0);
   std::fill(voiceBaseRight_.begin(), voiceBaseRight_.end(), 0);
+  // NON and PMON are chips registers rather than per-note state, so they are part of "the song from the
+  // start" as well: a track that had 0xC6 PitchModOn and no matching 0xC7 would keep modulating for
+  // ever after a rewind. Cleared here and re-established by the state cues the rewind replays. The
+  // noise CLOCK is deliberately NOT cleared - the chip's `resetState` keeps it, because a rewind
+  // restarts the generator rather than losing the driver's setting.
+  noiseMask_ = 0;
+  pitchModMask_ = 0;
+  chip_.setNoiseMask(0);
+  chip_.setPitchModulationMask(0);
   refreshModulationArmed();
   for (auto& voice : chip_.voices) {
     voice.on = false;
@@ -1562,6 +1595,31 @@ void Player::apply(const Cue& cue) noexcept {
       break;
     case CueKind::Tempo:
       break;
+    // THE HARDWARE REGISTERS. NON and PMON are one bit per VOICE, and the driver's command names a
+    // TRACK, so the bit is the track's voice. Bit 0 of PMON is ignored on hardware - voice 0 has no
+    // predecessor to be modulated by - and the chip drops it too, so a 0xC6 on track 1 is a no-op
+    // rather than a wrong bit.
+    case CueKind::NoiseOn:
+      noiseMask_ |= 1u << voiceOfTrack_[cue.track];
+      chip_.setNoiseMask(noiseMask_);
+      break;
+    case CueKind::NoiseOff:
+      noiseMask_ &= ~(1u << voiceOfTrack_[cue.track]);
+      chip_.setNoiseMask(noiseMask_);
+      break;
+    case CueKind::PitchModOn:
+      pitchModMask_ |= 1u << voiceOfTrack_[cue.track];
+      chip_.setPitchModulationMask(pitchModMask_);
+      break;
+    case CueKind::PitchModOff:
+      pitchModMask_ &= ~(1u << voiceOfTrack_[cue.track]);
+      chip_.setPitchModulationMask(pitchModMask_);
+      break;
+    case CueKind::NoiseClock:
+      // CHIP-WIDE, not per-voice: SPUCNT bits 8..13. One track setting it changes the generator for
+      // every noise voice, which is what the register does.
+      chip_.setNoiseClock(static_cast<std::uint32_t>(cue.a));
+      break;
     case CueKind::Adsr: {
       if (!bank_ || bank_->empty()) break;
       auto& fields = adsrOfTrack_[cue.track];
@@ -1637,6 +1695,14 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
   std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
+  // The hardware register bits are per-track state too, so a seek or a wrap rebuilds them from the cues
+  // up to the target frame exactly as the program and volume are. Without this a loop back to a point
+  // before the 0xC6 would keep modulating on every repeat, and a noise mask would survive a seek into a
+  // section that never asked for it.
+  noiseMask_ = 0;
+  pitchModMask_ = 0;
+  chip_.setNoiseMask(0);
+  chip_.setPitchModulationMask(0);
   for (auto& fields : adsrOfTrack_) {
     fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
                                         : std::array<std::uint8_t, 8>{};
@@ -1653,6 +1719,13 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::Volume:
       case CueKind::Pan:
       case CueKind::Tempo:
+      // The hardware registers belong with the other replayed state, for the same reason: they are
+      // registers in force at a POSITION, so a seek has to restore the ones set before it.
+      case CueKind::NoiseOn:
+      case CueKind::NoiseOff:
+      case CueKind::PitchModOn:
+      case CueKind::PitchModOff:
+      case CueKind::NoiseClock:
         apply(cue);
         break;
       case CueKind::Vibrato:
