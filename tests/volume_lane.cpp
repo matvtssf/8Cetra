@@ -4,6 +4,7 @@
 // the AUDIO uses, because the lane is only honest if the value it draws is a value the player applies -
 // and it was not, until the Volume cue was made to update the sounding voice (docs/12 12.4).
 
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/volume_lane.h"
 
 #include <cstdio>
@@ -118,6 +119,58 @@ int main() {
     check(points.size() == 2 && points[1].volume == 64, "the top bit is masked off the volume");
   }
 
+  // --- the generalised lanes ----------------------------------------------------------------------
+  {
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xAA, 0, 0x20, 1, 100, 0));       // pan right
+    seq.tracks[0].events.push_back(control(0xAB, 48, 0x21, 2, 48, 20));      // pan fade to 20 over 48
+    seq.tracks[0].events.push_back(control(0xB5, 0, 0x22, 1, 10, 0));        // vibrato depth
+    seq.tracks[0].events.push_back(control(0xEA, 0, 0x23, 2, 0x34, 0x12));   // reverb depth 0x1234
+    const auto lanes = akseq::edit::effectLanes(seq, 0);
+    check(lanes.size() == 3, "pan, vibrato and reverb get a lane each - and NO empty volume lane");
+    bool foundPan = false;
+    bool foundVib = false;
+    bool foundRev = false;
+    for (const auto& lane : lanes) {
+      if (lane.kind == akseq::edit::EffectKind::Pan) {
+        foundPan = true;
+        // pan at 100, then the fade's two points: the level in force, then the target.
+        check(lane.points.size() == 3, "a pan and a pan fade make three points");
+        if (lane.points.size() == 3) {
+          check(lane.points[0].value == 100, "pan starts at 100");
+          check(lane.points[1].value == 100 && lane.points[2].value == 20,
+                "and the fade runs from the value in force to its target");
+          check(lane.points[2].tick == 96, "landing 48 ticks after it starts");
+        }
+      } else if (lane.kind == akseq::edit::EffectKind::VibratoDepth) {
+        foundVib = true;
+        check(lane.points.size() == 1 && lane.points[0].value == 10, "the vibrato depth is one point");
+      } else if (lane.kind == akseq::edit::EffectKind::ReverbDepth) {
+        foundRev = true;
+        // 16-BIT: two operands, little-endian. A one-byte read would give 0x34 and lose the high half.
+        check(lane.points.size() == 1 && lane.points[0].value == 0x1234,
+              "the reverb depth is read as 16 bits, not one byte");
+      }
+    }
+    check(foundPan && foundVib && foundRev, "all three kinds are reported");
+  }
+
+  {
+    // ReverbOff drops the lane to zero - an effect switched off is a lane that falls, not one that
+    // disappears, because the user needs to see where it stopped.
+    Sequence seq = emptyTrack();
+    seq.tracks[0].events.push_back(control(0xEA, 0, 0x20, 2, 0x00, 0x20));  // depth 0x2000
+    seq.tracks[0].events.push_back(control(0xC3, 48, 0x21, 0, 0, 0));       // ReverbOff
+    const auto lanes = akseq::edit::effectLanes(seq, 0);
+    check(lanes.size() == 1, "only reverb is reported");
+    if (lanes.size() == 1) {
+      check(lanes[0].points.size() == 2, "the depth and the switch-off are two points");
+      if (lanes[0].points.size() == 2) {
+        check(lanes[0].points[1].tick == 48 && lanes[0].points[1].value == 0,
+              "ReverbOff drops it to zero at its own tick");
+      }
+    }
+  }
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
