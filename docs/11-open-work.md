@@ -220,6 +220,20 @@ slice sat at tick 1152, where the disassembly shows `op 84 Tie` with `dur 190` â
 about 2.4 seconds, far too short to wrap on its own. It wrapped because ties **extend** it. The model's
 `0x86` tie byte occurs 5,128 times across the set.
 
+**AND IT IS AUDIBLE, measured rather than argued.** The same song was rendered with the counter
+temporarily narrowed back to 32 bits and with the fix, and the two files compared sample by sample:
+
+```
+frames: 882000
+samples differing: 469287 of 1764000      (27% of the file)
+first difference at 14.678 s
+worst difference at 14.805 s:  old 8174   new -1036     -> a 9210-unit jump
+```
+
+9210 units is **28% of full scale**, at **14.678 seconds** â€” the same second the timing spike named.
+Everything after that point differs too, 27% of the file, because the voice had jumped to the wrong
+place in the sample and stayed there. So the audible result is a **loud click followed by a
+wrong-sounding note**, which is what *"notes stopping / cutting off during playback"* sounds like.
 **The golden digests did not catch it** because the reference renders are shorter than the wrap point.
 A digest test only protects the audio it actually covers.
 
