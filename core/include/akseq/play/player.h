@@ -55,6 +55,10 @@ struct PlayerOptions {
   unsigned sampleRate = 44100;  // the SPU's native rate
   double defaultBpm = 120.0;    // used until (and unless) a Tempo event gives a plausible value
   double masterGain = 1.0;      // applied to the SPU main volume, for a level trim
+  // How loud the SPU reverb is, as a percentage of what the driver's own 0xEA depth asks for. 100 is
+  // the shipped behaviour. This is a user setting because the absolute level is an inference - see
+  // Settings::reverbWet and docs/08 8.12.
+  int reverbWetPercent = 100;
   // The flattened program the sequence was decoded from. Needed to resolve DrumOn (0xEC), whose
   // operand is a relative offset to a drum kit living in the same overlay as the sequence — the
   // kit is not in the sample bank, so the bank alone cannot answer it.

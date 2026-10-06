@@ -75,6 +75,9 @@ void clampSettings(Settings& settings) noexcept {
     settings.notationZoom = std::clamp(settings.notationZoom, kMinZoom, kMaxZoom);
   }
   if (settings.lastSong < -1) settings.lastSong = -1;
+  // The reverb wet level. 0 is legitimate - it silences the effect entirely, which is how someone
+  // checks that what they are hearing really is the reverb - so the low bound is 0 rather than 1.
+  settings.reverbWet = std::clamp(settings.reverbWet, 0, 400);
 }
 
 Settings parseSettings(std::string_view text) {
@@ -119,6 +122,8 @@ Settings parseSettings(std::string_view text) {
           ok = parseInt(value, settings.arrangementZoom);
         } else if (key == "loop") {
           ok = parseBool(value, settings.loop);
+        } else if (key == "reverbWet") {
+          ok = parseInt(value, settings.reverbWet);
         } else {
           // An unknown key is ignored rather than diagnosed: it is what a NEWER version's file looks
           // like to this one, and calling that an error would train the user to ignore the diagnostics.
@@ -142,6 +147,11 @@ std::string formatSettings(const Settings& settings) {
   out.reserve(512);
   out += "# Akao Sequencer settings. Written by the app; safe to read and edit by hand.\n";
   out += "# Delete this file to return to defaults.\n";
+  out += "#\n";
+  out += "# reverbWet is a PERCENTAGE of the level the driver's own 0xEA asks for. 100 is what the\n";
+  out += "# player does by default. The number it is a percentage OF is an inference rather than a\n";
+  out += "# reading - the driver sets the reverb up when a song starts, which the emulation never\n";
+  out += "# reaches - so if the reverb sounds too loud or too quiet, change this. 0 silences it.\n";
   out += "locale=";
   out += value.locale;
   out += '\n';
@@ -165,6 +175,9 @@ std::string formatSettings(const Settings& settings) {
   out += "loop=";
   out += value.loop ? "1" : "0";
   out += '\n';
+  // Written out with the comments above it in mind: it is a number the user is expected to tune by
+  // ear, not an internal detail, so it belongs in the file rather than behind a dialog.
+  appendInt(out, "reverbWet", value.reverbWet);
   return out;
 }
 

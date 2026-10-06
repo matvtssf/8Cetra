@@ -881,3 +881,44 @@ state was seen once, on a build that no longer exists.
 assume rather than test — "screenshots sometimes lag" is true of many tools. It cost one command to
 kill, and leaving it standing would have sent a future investigation down a dead end while sounding
 like an explanation.
+
+## 11.12 The reverb level is now a setting, because the right value is a guess
+
+docs/08 8.12 records that the reverb's absolute level is an **inference**: the FF7 driver configures the
+reverb when a song starts, and the emulation never reaches that code, so treating `0xEA`'s observed
+10240 as full wet is a guess. The only instrument that can settle it is a listener.
+
+Rather than pick a number and defend it, it is now editable:
+
+```
+reverbWet=100
+```
+
+A percentage of what the driver's own `0xEA` asks for. **100 is the previous behaviour**, so an existing
+file is unaffected, and the file's own header explains what it is and why it might need changing:
+
+```
+# reverbWet is a PERCENTAGE of the level the driver's own 0xEA asks for. 100 is what the
+# player does by default. The number it is a percentage OF is an inference rather than a
+# reading - the driver sets the reverb up when a song starts, which the emulation never
+# reaches - so if the reverb sounds too loud or too quiet, change this. 0 silences it.
+```
+
+**Verified three ways:**
+
+| what | result |
+|---|---|
+| the setting round-trips | written as 100; edited to 0; relaunched; still 0 |
+| the level is real | energy at 0% = **0.000**, 100% = 4148.991, 200% = **8297.982** |
+| 0 means 0 | exactly zero, not "quiet" |
+
+The 2x is exact, and the zero is exact, and both are asserted in `tests/spu_reverb.cpp` (74 checks, up
+from 71). **That zero matters**: it is how a listener confirms that what they are hearing really is the
+reverb and not something else.
+
+**Clamped 0..400** on load, so a corrupt file cannot make the effect deafening - and 0 is allowed
+rather than treated as "unset", because silencing the effect is a legitimate thing to want.
+
+**This is the answer to an open item that could not be closed by reasoning.** The level needed an ear,
+so the ear gets a control instead of an argument. Two inferences remain on the record - this one and
+the downsample filter - and both are now marked as such rather than quietly treated as fact.

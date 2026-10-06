@@ -59,6 +59,17 @@ struct Settings {
   int arrangementZoom = 100;
   bool loop = true;
 
+  // How loud the SPU reverb is, as a percentage of the level the driver's own 0xEA depth asks for.
+  //
+  // THIS EXISTS BECAUSE THE CORRECT VALUE IS AN INFERENCE, not a reading. docs/08 8.12 records that
+  // the FF7 driver never writes the reverb output volume in the window the emulation can reach - it
+  // configures the reverb when a song starts, and the driver idles before that - so the wet level is
+  // built from 0xEA's observed 10240 treated as full wet. That is a guess, and the only instrument
+  // that can settle it is a listener. Rather than pick a number and defend it, the number is editable.
+  //
+  // 100 is the current behaviour, so an existing settings file is unaffected.
+  int reverbWet = 100;
+
   // Lines that could not be understood, for a status line. Empty in the normal case.
   std::vector<std::string> diagnostics;
 };

@@ -333,6 +333,8 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   {
     const chip::spu::ReverbPreset* preset = chip::spu::reverbPresetForType(sequence.reverbType);
     reverb_.configure(preset, static_cast<double>(sampleRate_));
+    // The user's wet level, on top of whatever the sequence's own 0xEA asks for.
+    reverb_.setWetPercent(options.reverbWetPercent);
   }
   // Loop range, in ticks.
   //

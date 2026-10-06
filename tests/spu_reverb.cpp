@@ -234,6 +234,37 @@ int main() {
     }
   }
 
+  std::printf("[8] the user's wet level actually changes the output\n");
+  {
+    // reverbWet is a setting because the absolute level is an inference, so it has to be a real
+    // control rather than a number that is stored and ignored. Energy is linear in amplitude, so
+    // doubling the percentage should roughly double it.
+    const ReverbPreset* preset = reverbPresetForType(3);
+    auto wetEnergy = [&](int percent) {
+      SpuReverb unit;
+      unit.configure(preset, 44100.0);
+      unit.setEnabled(true);
+      unit.setDepth(10240);
+      unit.setWetPercent(percent);
+      double energy = 0.0;
+      for (std::size_t i = 0; i < 44100; ++i) {
+        const float in = (i < 441) ? 1.0f : 0.0f;
+        float l = 0.0f;
+        float r = 0.0f;
+        unit.process(in, in, &l, &r);
+        energy += std::abs(l) + std::abs(r);
+      }
+      return energy;
+    };
+    const double at100 = wetEnergy(100);
+    const double at0 = wetEnergy(0);
+    const double at200 = wetEnergy(200);
+    std::printf("      energy at 0%%: %.3f   100%%: %.3f   200%%: %.3f\n", at0, at100, at200);
+    check(at100 > 0.0, "the default 100% produces reverb");
+    check(at0 == 0.0, "0% silences the reverb EXACTLY, which is how a listener checks what they hear");
+    check(at200 > at100 * 1.5, "200% is roughly twice the reverb of 100%");
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -126,6 +126,9 @@ struct AppState {
   // event of the track - so the next keystroke would edit something the user never pointed at.
   int selectedEvent = -1;
   bool dirty = false;
+  // The reverb wet level, as a percentage of what the driver's 0xEA asks for. A setting because the
+  // absolute value is an inference (docs/08 8.12), so the file is where it gets corrected.
+  int reverbWet = 100;
   std::string statusMessage;
   // A notice raised BEFORE the first song loads, which `loadSong` must not wipe. The settings
   // diagnostics are the only thing here: they are known before any song is opened, and `loadSong`
@@ -731,6 +734,7 @@ akseq::config::Settings currentSettings(HWND hwnd) {
   s.notationZoom = g_app.notationZoom;
   s.arrangementZoom = g_app.arrangementZoom;
   if (g_app.player) s.loop = g_app.player->looping();
+  s.reverbWet = g_app.reverbWet;
 
   // The NORMAL placement, not the current rectangle: saving a maximized window's rect would restore
   // it maximized-sized but un-maximized, which is how a window ends up larger than the screen.
@@ -1007,6 +1011,8 @@ void rebuildFromModel() {
   // The playback window the file declares, so the song ends the way its own tags say it should.
   playOptions.playbackSeconds = g_app.playbackSeconds;
   playOptions.fadeSeconds = g_app.fadeSeconds;
+  // The user's reverb level, which is a setting because the correct absolute value is an inference.
+  playOptions.reverbWetPercent = g_app.reverbWet;
   g_app.player = std::make_unique<akseq::play::Player>(g_app.seq, playOptions);
   g_app.bankName = g_app.player->bankName();
   // Mute and solo are per-song state on the Player, not construction options, so they have to be
@@ -1169,6 +1175,7 @@ void exportWav() {
   options.image = g_app.flattened;
   options.playbackSeconds = g_app.playbackSeconds;
   options.fadeSeconds = g_app.fadeSeconds;
+  options.reverbWetPercent = g_app.reverbWet;
 
   // A generous ceiling, so the Player's own end decides: its declared window when the file has one,
   // and the sequence's end when it does not.
@@ -3584,6 +3591,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   akseq::loc::setLocale(startup.locale == "ja" ? akseq::loc::Locale::Japanese
                                                : akseq::loc::Locale::English);
   applyTagCodePageSetting(startup.tagCodePage);
+  g_app.reverbWet = startup.reverbWet;
 
   // SURFACE THE SETTINGS DIAGNOSTICS, which nothing did before.
   //

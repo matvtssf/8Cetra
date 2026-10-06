@@ -207,6 +207,17 @@ class SpuReverb {
   void setEnabled(bool on) noexcept { enabled_ = on; }
   [[nodiscard]] bool enabled() const noexcept { return enabled_ && preset_ != nullptr; }
 
+  // Scale the wet output, as a percentage of whatever the driver's own depth asks for.
+  //
+  // The absolute level is an inference (docs/08 8.12): the FF7 driver configures the reverb when a
+  // song starts and never inside the window the emulation can reach, so treating 0xEA's observed
+  // 10240 as full wet is a guess. This exists so the guess can be corrected by ear rather than
+  // defended. 0 silences the effect, which is also how a listener confirms what they are hearing
+  // really is the reverb.
+  void setWetPercent(int percent) noexcept {
+    wetPercent_ = std::clamp(percent, 0, 400) / 100.0;
+  }
+
   // The driver's 0xEA reverb depth, observed as 10240 in the FF7 set. Used as a wet scale; docs/08
   // 8.12.1 lists the mapping as an inference rather than a reading.
   void setDepth(std::uint16_t depth) noexcept {
@@ -230,8 +241,8 @@ class SpuReverb {
       stepAccumulator_ -= 1.0;
       step();
     }
-    *outLeft = outLeft_ * static_cast<float>(wet_);
-    *outRight = outRight_ * static_cast<float>(wet_);
+    *outLeft = outLeft_ * static_cast<float>(wet_ * wetPercent_);
+    *outRight = outRight_ * static_cast<float>(wet_ * wetPercent_);
   }
 
   void reset() noexcept {
@@ -375,6 +386,8 @@ class SpuReverb {
   float outLeft_ = 0.0f;
   float outRight_ = 0.0f;
   double wet_ = 1.0;
+  // The user's scale on top of `wet_`. 1.0 is the shipped behaviour; see setWetPercent.
+  double wetPercent_ = 1.0;
   bool enabled_ = false;
 };
 }  // namespace akseq::chip::spu
