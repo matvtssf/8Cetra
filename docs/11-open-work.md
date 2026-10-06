@@ -2693,3 +2693,58 @@ where the previous round spent two invalid experiments and produced nothing.
 **The cost of this stretch has been the measuring, not the music.** That is worth stating plainly
 because the code is in good shape: the loop expansion, the region model and its 24 checks, and the
 counting are all verified and committed.
+
+## 11.46 The capture tool found two more faults in itself, and refused to let me conclude anything
+
+The plan was one command: capture the status strip after the click, and read whether it named a track
+and a count. It took four, and every one of them was the tool doing its job.
+
+**1. The status strip was never in the capture.** The region `0,831,700,28` was refused -
+
+```
+gui_shot: -Region 0,831,700,28 is OUTSIDE the capture. In bitmap coordinates that is
+x=8 y=870 w=700 h=28, but the capture is only 1424x861 (client 1424x861, frame 8,39).
+```
+
+**`PrintWindow` draws the frame INSIDE the bitmap, so a bitmap sized to the CLIENT loses the bottom
+`borderY` pixels of the client** - and that is exactly where this application puts its status line. The
+tool had been capturing a window with its bottom cut off, for several rounds, and only said so when
+asked for a region down there. **Fixed: capture at WINDOW size**, which keeps the whole client, and the
+client origin is then the derived frame offset.
+
+**2. With the fix, the strip was capturable - and the click changed it.** Control still, then
+`16771f9d682fddc7 -> e28a15983139a90e`. That looked like an answer, and it was not: the window had been
+maximised to **1920x1009**, and `0,831` was a hard-coded value from an earlier 861-tall window. The
+region I measured was in the **piano roll**. The image said so immediately - it showed `C3` and note
+bars, not a status line - which is the one advantage a picture has over a hash, and I nearly accepted
+the hash.
+
+**3. Asked for the strip's real position, `-Mode info` gave `0,979,700,28`.** The tool then refused:
+
+```
+gui_shot: FAIL - the region animates (849baaa1b0e257fa -> 20261726dde0e2c0), so a before/after
+          comparison cannot attribute anything to the click. Pick a still region.
+```
+
+**The real status strip animates.** So the one observable that distinguishes "the click missed" from
+"the model refused" is not usable as an observable, and the tool says so instead of producing a number.
+
+### 11.46.1 Where that leaves the region click
+
+**Still unverified, and the wiring is reverted again.** But the position is better than at any earlier
+point in this loop:
+
+* the click **does reach the application** - a click at `900,290` visibly changed the piano roll region;
+* three candidate causes remain, and the third - `setLoopCountOnModel` refusing silently - is the one
+  the status line was meant to separate;
+* **the answer is now known to need a different observable.** A still region that the click changes is
+  what `-Mode click` requires, and the status strip is not still. The diagnostic I added writes to that
+  same strip, so it inherits the problem.
+
+**Next: make the diagnostic observable still.** Either hold the status message long enough to be
+captured, or have the app expose what the last click did somewhere that does not tick - the window
+title is the obvious one, and `gui_shot` already reads it.
+
+**Two faults found in the tool by using it, both of the same kind as the faults it was built to catch.**
+That is the instrument working: the alternative was another confident wrong conclusion, which is what
+the previous four rounds produced.

@@ -83,7 +83,11 @@ function Parse-Pair([string]$text, [string]$what) {
 }
 
 function Take-Shot {
-  $bmp = New-Object System.Drawing.Bitmap($cr.Right, $cr.Bottom)
+  # WINDOW size, not client size. PrintWindow draws the frame INSIDE the bitmap, so a client-sized
+  # bitmap loses the bottom `borderY` pixels of the client - which is where this application puts its
+  # status line. Capturing at window size keeps the whole client, and the client origin is then the
+  # derived frame offset rather than a guess.
+  $bmp = New-Object System.Drawing.Bitmap(($wr.Right - $wr.Left), ($wr.Bottom - $wr.Top))
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $dc = $g.GetHdc(); [void][GuiShot]::PrintWindow($h, $dc, 0); $g.ReleaseHdc($dc)
   $g.Dispose()
