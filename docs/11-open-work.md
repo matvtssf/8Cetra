@@ -722,3 +722,25 @@ evidence; "it looked unchanged" would not have been.
 
 That closes the ruler work: both rulers seek, each by its own mapping, the drag follows the ruler it
 started on, the zoom buttons on the same strip still zoom, and the help says "either ruler".
+
+### 11.10.3 Both drags, and why the slopes alone would not have proved it
+
+The notation ruler's drag was also changed last round - it now sets `playheadDragIsNotation = true` -
+and only the arrangement one had been run. Both are now exercised:
+
+| ruler | press | drag | slope |
+|---|---|---|---|
+| arrangement | x=500 -> 3232 | x=1200 -> **7994** | 9.59 ticks/px |
+| notation | - | x=1000 -> **6249** | 9.33 ticks/px |
+
+Both release cleanly: after `WM_LBUTTONUP`, moving the pointer elsewhere produced a **byte-identical**
+capture in each case, so no seek happened.
+
+**The slopes are nearly the same, and that is worth being careful about.** 9.59 against 9.33 looks like
+two measurements of one mapping. It is not evidence either way: both panes are about the same width and
+both map the whole song across it, so a similar slope is what you would expect **even if the two
+inverses were identical**. The slopes are a consistency check, not a distinctness check.
+
+**What actually shows the two mappings differ is the same x giving different ticks**: at client x=900
+the arrangement ruler lands on **5118** and the notation ruler on **5316**. Different arithmetic,
+different answers - which is why `playheadDragIsNotation` has to exist at all.
