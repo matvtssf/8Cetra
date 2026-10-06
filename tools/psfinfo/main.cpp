@@ -2114,7 +2114,7 @@ int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t fo
       break;
     }
     std::printf("  0x%08X  %5zu write(s)", address, values.size());
-    if (address >= 0x1F801C00u && address < 0x1F801E00u) {
+    if (address >= 0x1F801C00u && address < 0x1F801D80u) {
       const std::uint32_t offset = (address - 0x1F801C00u) % 0x10u;
       const char* what = offset == 0x0 ? "volL" : offset == 0x2 ? "volR"
                           : offset == 0x4 ? "pitch" : offset == 0x6 ? "startAddr"
@@ -2122,6 +2122,57 @@ int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t fo
                           : offset == 0xC ? "repeatAddr" : "?";
       const std::uint32_t voice = (address - 0x1F801C00u) / 0x10u;
       std::printf("  voice %2u %s", voice, what);
+    } else if (address >= 0x1F801D80u && address < 0x1F801E00u) {
+      // THE CONTROL AND REVERB BLOCK, which is NOT more voice registers.
+      //
+      // Voice registers stop at 0x1F801D7E (voice 23); voices 24-31 live at 0x1F801E00. Everything
+      // between is the SPU's control block, and naming it as voice 26 or 27 - which this did - is how
+      // 0x1F801DA2, the reverb work-area base, came out labelled "voice 26 volR".
+      switch (address) {
+        case 0x1F801D80u: std::printf("  main volume left"); break;
+        case 0x1F801D82u: std::printf("  main volume right"); break;
+        case 0x1F801D84u: std::printf("  REVERB OUTPUT VOLUME left"); break;
+        case 0x1F801D86u: std::printf("  REVERB OUTPUT VOLUME right"); break;
+        case 0x1F801D88u: std::printf("  key on, voices 0-23"); break;
+        case 0x1F801D8Cu: std::printf("  key on, voices 24-31"); break;
+        case 0x1F801D90u: std::printf("  key off, voices 0-23"); break;
+        case 0x1F801D94u: std::printf("  key off, voices 24-31"); break;
+        case 0x1F801D98u: std::printf("  pitch modulation, voices 0-23"); break;
+        case 0x1F801D9Cu: std::printf("  pitch modulation, voices 24-31"); break;
+        case 0x1F801DA0u: std::printf("  noise on"); break;
+        case 0x1F801DA2u: std::printf("  reverb work-area base"); break;
+        case 0x1F801DA4u: std::printf("  reverb work-area end"); break;
+        case 0x1F801DA6u: std::printf("  SPU transfer address"); break;
+        case 0x1F801DA8u: std::printf("  SPU transfer data"); break;
+        case 0x1F801DAAu: std::printf("  SPU control (reverb master enable, bit 7)"); break;
+        case 0x1F801DACu: std::printf("  reverb volume / delay"); break;
+        case 0x1F801DAEu: std::printf("  (0xDAE)"); break;
+        case 0x1F801DB0u: std::printf("  CD volume left"); break;
+        case 0x1F801DB2u: std::printf("  CD volume right"); break;
+        case 0x1F801DB4u: std::printf("  external volume left"); break;
+        case 0x1F801DB6u: std::printf("  external volume right"); break;
+        case 0x1F801DB8u: std::printf("  current main volume left"); break;
+        case 0x1F801DBAu: std::printf("  current main volume right"); break;
+        default:
+          if (address >= 0x1F801DC0u) {
+            std::printf("  reverb coefficient %u", (address - 0x1F801DC0u) / 2u);
+          } else {
+            std::printf("  (control block)");
+          }
+          break;
+      }
+      // The VALUES, which is the whole reason this block is interesting: the reverb output volume is
+      // the wet level, and until now only the number of writes was printed.
+      std::printf("  values:");
+      std::size_t shownValues = 0;
+      for (const auto& [value, instruction] : values) {
+        (void)instruction;
+        if (shownValues++ >= 6) {
+          std::printf(" ...");
+          break;
+        }
+        std::printf(" 0x%04X", value & 0xFFFFu);
+      }
     }
     std::printf("\n");
   }
