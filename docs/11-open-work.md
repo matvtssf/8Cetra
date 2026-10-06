@@ -3758,3 +3758,68 @@ every attempt, including the failures - `idle 8C39D4CF3BD86CEA  playing 34FE995A
 **VGMTrans is installed** (`Downloads\VGMTrans-v1.3-windows-x64`) and it is a Qt GUI with no headless
 mode, so the `.mid` comparison the user suggested needs either driving its window or finding its
 command-line path. That is the next piece of work on the desync.
+
+## 12.9 The reference, read rather than driven - and it names the songs that break
+
+**VGMTrans would not be driven.** It takes a file argument and loads it correctly (`110 Fighting.minipsf`,
+6 contained files, `Akao Seq 08` detected, with a Convert menu) - but it **ignores `PostMessage` clicks**,
+because Qt wants real input. Real input means moving the actual cursor and clicking, which is **not safe
+to do blind on a machine someone is using**, and one attempt already produced clicks at screen
+coordinates derived from a failed window lookup. That path is closed.
+
+**It is open source, so its converter was READ instead** - `AkaoSeq.cpp`, the same reference this project
+already cites for the tempo formula.
+
+### 12.9.1 It confirms our loop expansion, detail for detail
+
+```cpp
+case EVENT_LOOP_START:
+  loop_layer = (loop_layer + 1) & 3;      // four layers, exactly as we keep
+  loop_begin_loc[loop_layer] = curOffset;
+  loop_counter[loop_layer] = 0;
+
+case EVENT_LOOP_UNTIL: {
+  const u16 count = raw_count == 0 ? 256 : raw_count;   // 0 means 256, as we read it
+  loop_counter[loop_layer]++;
+  if (loop_counter[loop_layer] == count)
+    loop_layer = (loop_layer - 1) & 3;    // pop on the LAST pass
+  else
+    curOffset = loop_begin_loc[loop_layer];
+```
+
+**The counter reaches `count` after `count` passes**, so the body plays `count` times - **which is what our
+expansion does**. Also confirmed: the `max(dur - 2, 0)` shortening that applies unless slur or legato is
+set, and the tie extending the previous note's end rather than starting its own.
+
+**So the desync is not in the structure of the expansion.** That is worth having, and it took a reference
+to say so.
+
+### 12.9.2 What reading it did find: `0xF0`, in the songs that break
+
+```
+event_map[0xf0] = EVENT_LOOP_BRANCH;    // Repeat Branch - a CONDITIONAL FORWARD JUMP
+event_map[0xf1] = EVENT_LOOP_BREAK;     // Repeat Break
+```
+
+```cpp
+case EVENT_LOOP_BRANCH: {
+  const u16 count = raw_count == 0 ? 256 : raw_count;
+  if (loop_counter[loop_layer] + 1 == count)
+    curOffset = dest;      // take the branch on the last pass
+  break;                   // otherwise fall through
+}
+```
+
+**A census over the first 25 songs:**
+
+```
+0xF0 LoopBranch:  102a Opening ~ Bombing Mission : 1
+                  110 Fighting                   : 3
+                  120 Still More Fighting        : 4
+0xF1 LoopBreak:   none
+```
+
+**`110 Fighting` and `120 Still More Fighting` are the songs the user named**, and they are the two with
+the most `0xF0`. This project decodes the opcode (it has a mnemonic and a category) and the decoder
+appears to follow the jump - **whether it follows it the way the reference does, on the right pass, is the
+next measurement, and it is the current best explanation for "desyncing and breaking like crazy".**
