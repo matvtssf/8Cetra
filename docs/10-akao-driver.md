@@ -402,5 +402,21 @@ Two consequences:
 
 **A note on how to tell them apart**, because it matters for anyone reading the emulator's output: a
 self-branch with an offset of `-1` and no exit (`beq $zero,$zero,-1`) is the program parking; a
-conditional branch on a register (`bne $v0,$zero,-3`) is a wait, and something is expected to change
-that register. `psfinfo --mips` labels the first one and not the second.
+conditional branch on a register (`bne $v0,$zero,-3`) is a spin, and something is expected to change
+that register.
+
+**`psfinfo --mips` now reports both**, so the distinction is visible rather than something a reader has
+to know:
+
+```
+idle loops  : 1 self-branch+nop pattern(s)  (the pattern the PSF spec documents)
+              0x801B81C8
+short loops : 125 short backward conditional branch(es)  (ordinary loops, not the end)
+              the IDLE loop above is the only one that means the program finished
+```
+
+**The second line is deliberately NOT called "wait loops"**, which was my first wording. A short
+backward conditional branch is usually just a small loop — this driver has **125** of them — so calling
+them waits would have been a worse error than the one being fixed. What matters is the asymmetry: the
+idle loop is **one** pattern and it is the only one that means the program finished, and everything else
+in that count can exit.

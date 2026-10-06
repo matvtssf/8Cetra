@@ -241,6 +241,34 @@ std::vector<std::uint32_t> findIdleLoops(std::span<const std::uint8_t> image,
   return found;
 }
 
+std::vector<std::uint32_t> findWaitLoops(std::span<const std::uint8_t> image,
+                                         std::uint32_t baseVma) {
+  std::vector<std::uint32_t> found;
+  const std::size_t words = image.size() / 4;
+  const auto wordAt = [&image](std::size_t index) {
+    const std::uint8_t* p = image.data() + index * 4;
+    return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+  };
+
+  for (std::size_t i = 0; i < words; ++i) {
+    const std::uint32_t word = wordAt(i);
+    const std::uint32_t opcode = word >> 26;
+    // beq, bne, blez, bgtz - the four that can form a spin on a register.
+    if (opcode != 0x04u && opcode != 0x05u && opcode != 0x06u && opcode != 0x07u) continue;
+    const std::int32_t offset = static_cast<std::int16_t>(word & 0xFFFFu);
+    // Backwards and short: a spin, not a loop over data.
+    if (offset >= 0 || offset < -4) continue;
+    // `beq $zero,$zero,-1` is the idle loop, which findIdleLoops already reports. Counting it here as
+    // well would blur exactly the distinction this function exists to draw.
+    const std::uint32_t rs = (word >> 21) & 0x1Fu;
+    const std::uint32_t rt = (word >> 16) & 0x1Fu;
+    if (opcode == 0x04u && rs == 0 && rt == 0) continue;
+    found.push_back(baseVma + static_cast<std::uint32_t>(i * 4));
+  }
+  return found;
+}
+
 std::vector<BiosStub> findBiosStubs(std::span<const std::uint8_t> image, std::uint32_t baseVma) {
   std::vector<BiosStub> found;
   const std::size_t words = image.size() / 4;

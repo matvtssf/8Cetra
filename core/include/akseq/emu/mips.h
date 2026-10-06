@@ -62,6 +62,17 @@ struct Instruction {
 [[nodiscard]] std::vector<std::uint32_t> findIdleLoops(std::span<const std::uint8_t> image,
                                                        std::uint32_t baseVma);
 
+// Short BACKWARD conditional branches - a small loop, or a spin waiting for a register to change.
+//
+// The sibling of findIdleLoops, and it exists because the two are easy to confuse. `beq $zero,$zero,-1`
+// is the program PARKING and can never exit; anything this function returns can. Reading one for the
+// other kept this project believing the driver had halted when it was merely looping (docs/10 10.12).
+//
+// Most hits are ordinary loops - FF7's driver has 125 - so this is not a list of waits. Its value is
+// that the idle loop is a SINGLE, findable pattern, and everything else is not it.
+[[nodiscard]] std::vector<std::uint32_t> findWaitLoops(std::span<const std::uint8_t> image,
+                                                       std::uint32_t baseVma);
+
 // A BIOS syscall stub: the PS1 C runtime emits one small thunk per kernel function, of the shape
 //
 //     addiu $t2, $zero, 0xA0     ; the A0/B0/C0 entry vector

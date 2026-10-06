@@ -919,6 +919,17 @@ int mips(const fs::path& path, std::size_t count, std::uint32_t atAddress) {
   for (std::size_t i = 0; i < idleLoops.size() && i < 4; ++i) {
     std::printf("              0x%08X\n", idleLoops[i]);
   }
+  // Reported separately from the idle loop, because the two are easy to confuse and the idle loop is
+  // the one that carries meaning: it is the program PARKING and can never exit.
+  //
+  // This count is deliberately NOT called "wait loops". A short backward conditional branch is usually
+  // just a small loop - FF7's driver has 125 of them - so most are ordinary code. What matters is that
+  // they are distinguishable from the single idle loop, and that a reader who sees the PC stop at one
+  // of these knows to look for the register it is waiting on rather than concluding the program ended.
+  const auto backwardBranches = emu::findWaitLoops(program.value.image, program.value.loadVma);
+  std::printf("short loops : %zu short backward conditional branch(es)  (ordinary loops, not the end)\n",
+              backwardBranches.size());
+  std::printf("              the IDLE loop above is the only one that means the program finished\n");
 
   std::printf("\ndisassembly:\n");
   const auto wordAt = [&program](std::uint32_t address) -> std::uint32_t {
