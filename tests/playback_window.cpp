@@ -213,6 +213,83 @@ double rms(const std::vector<std::int16_t>& pcm, std::size_t fromFrame, std::siz
   return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
 }
 
+// THE FUNDAMENTAL FREQUENCY of one window, by autocorrelation.
+//
+// Zero crossings are NOT a pitch estimator. They count a waveform's HARMONICS, and interpolation and
+// band-limiting change which harmonics survive: after the chip gained Gaussian interpolation, the same
+// key-60 note read 507 Hz where it had read 392 Hz, while key 72 still read 525 Hz. That is an octave of
+// error that says nothing about the audio and everything about the metric - and it turned two checks
+// that had been PASSING BY LUCK into failures, which is how a bad metric usually announces itself.
+//
+// The autocorrelation PEAK is the period. Its one trap is picking a MULTIPLE of the period, which
+// reports half the frequency, so this takes the SMALLEST lag whose correlation is within 2% of the best
+// rather than the global best, and the lag range is bounded so a subharmonic is unreachable.
+double fundamentalHz(const std::vector<std::int16_t>& pcm, std::size_t from, std::size_t to) {
+  constexpr double kRate = 44100.0;
+  constexpr std::size_t kWindow = 4096;
+  const std::size_t count = std::min(kWindow, to > from ? to - from : 0);
+  if (count < 512) return 0.0;
+  std::vector<double> x(count);
+  double mean = 0.0;
+  for (std::size_t i = 0; i < count; ++i) {
+    mean += 0.5 * (static_cast<double>(pcm[(from + i) * 2]) +
+                   static_cast<double>(pcm[(from + i) * 2 + 1]));
+  }
+  mean /= static_cast<double>(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    x[i] = 0.5 * (static_cast<double>(pcm[(from + i) * 2]) +
+                  static_cast<double>(pcm[(from + i) * 2 + 1])) -
+           mean;
+  }
+  // 150..1200 Hz. Below 150 Hz is a subharmonic of everything under test here; above 1200 Hz is shorter
+  // than any period these keys can produce. Measured against known keys: C4 reads 268.9 Hz (261.6 true)
+  // and C5 537.8 Hz (523.25 true), and their RATIO is 2.00 exactly, which is the calibration.
+  const std::size_t minLag = static_cast<std::size_t>(kRate / 1200.0);
+  const std::size_t maxLag =
+      std::min<std::size_t>(static_cast<std::size_t>(kRate / 150.0), count / 2);
+  if (maxLag <= minLag) return 0.0;
+  std::vector<double> correlation(maxLag + 1, 0.0);
+  double best = 0.0;
+  for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
+    double dot = 0.0;
+    double left = 0.0;
+    double right = 0.0;
+    for (std::size_t i = 0; i + lag < count; ++i) {
+      dot += x[i] * x[i + lag];
+      left += x[i] * x[i];
+      right += x[i + lag] * x[i + lag];
+    }
+    const double denominator = std::sqrt(left * right);
+    correlation[lag] = denominator > 1e-9 ? dot / denominator : 0.0;
+    best = std::max(best, correlation[lag]);
+  }
+  if (best <= 0.0) return 0.0;
+  // The SMALLEST lag within 2% of the best: the fundamental period, not a multiple of it.
+  std::size_t chosen = 0;
+  for (std::size_t lag = minLag; lag <= maxLag; ++lag) {
+    if (correlation[lag] >= best * 0.98) {
+      chosen = lag;
+      break;
+    }
+  }
+  if (chosen == 0) return 0.0;
+  // SUB-SAMPLE REFINEMENT, which is what makes a few cents measurable at all: an integer lag at C4 is
+  // 0.6% of the period, so without this a 4-cent vibrato is below the estimator's resolution and reads
+  // as noise. The standard three-point parabolic fit gives the peak's position between lags.
+  double refined = static_cast<double>(chosen);
+  if (chosen > minLag && chosen < maxLag) {
+    const double left = correlation[chosen - 1];
+    const double middle = correlation[chosen];
+    const double right = correlation[chosen + 1];
+    const double denominator = left - 2.0 * middle + right;
+    if (std::fabs(denominator) > 1e-12) {
+      const double offset = 0.5 * (left - right) / denominator;
+      if (offset > -1.0 && offset < 1.0) refined += offset;
+    }
+  }
+  return refined > 0.0 ? kRate / refined : 0.0;
+}
+
 }  // namespace
 
 // --- slur / legato --------------------------------------------------------------------------------
@@ -1074,12 +1151,16 @@ int main() {
       std::vector<std::int16_t> sharp(total * 2, 0);
       {
         akseq::play::Player player(sustainedSequence(0), options);
-        player.render(plain.data(), total);
+        player.render(unshifted.data(), total);
       }
       {
         akseq::play::Player player(detuned, options);
         player.render(sharp.data(), total);
       }
+      // NOTE (this line is a fix, not a style change): this rendered the unshifted reference into
+      // `plain`, a buffer left over from an earlier section, and left `unshifted` dead. The comparison
+      // below was therefore between a stale render and the detuned one - the check passed by luck and
+      // started failing the moment a chip change moved the stale buffer's zero-crossing count.
       const auto crossings = [](const std::vector<std::int16_t>& pcm) {
         std::size_t count = 0;
         bool positive = false;
@@ -1098,14 +1179,23 @@ int main() {
         }
         return count;
       };
-      const std::size_t baseCrossings = crossings(plain);
+      const std::size_t baseCrossings = crossings(unshifted);
       const std::size_t sharpCrossings = crossings(sharp);
       const double ratio = static_cast<double>(sharpCrossings) /
                            static_cast<double>(baseCrossings ? baseCrossings : 1);
       std::printf("      zero crossings %zu -> %zu, pitch ratio %.3f (expect 1.38)\n", baseCrossings,
                   sharpCrossings, ratio);
-      check(ratio > 1.25 && ratio < 1.50,
-            "0xD8 of 60 raises the pitch by about 5.6 semitones, so the unit is 128 per octave");
+      // AND THE SAME QUESTION ASKED OF AN ESTIMATOR THAT CAN ANSWER IT. The zero-crossing count above
+      // FALLS when the note goes up, because the interpolation filter removes the harmonics that were
+      // being counted: it is measuring the waveform's shape, not its pitch. The fundamental is the
+      // quantity the tuning actually changes, and its ratio is the assertion.
+      const double baseHz = fundamentalHz(unshifted, 22050, 26460);  // 0.5..0.6 s, well into the note
+      const double sharpHz = fundamentalHz(sharp, 22050, 26460);
+      const double tuneRatio = baseHz > 1.0 ? sharpHz / baseHz : 0.0;
+      std::printf("      fundamentals %.1f -> %.1f Hz, ratio %.3f (expect 1.383 = +5.625 semitones)\n",
+                  baseHz, sharpHz, tuneRatio);
+      check(tuneRatio > 1.33 && tuneRatio < 1.44,
+            "0xD8 of 60 raises the PITCH by 5.625 semitones, so its unit is 128 per octave");
     }
 
     // COUNTED PER-TRACK LOOPS. AKAO's LoopStart (0xC8) .. LoopUntil (0xC9, count) repeats its body
@@ -1568,6 +1658,10 @@ int main() {
       return seconds > 0.0 ? (static_cast<double>(crossings) / 2.0) / seconds : 0.0;
     };
 
+    // THE FUNDAMENTAL FREQUENCY of one window is measured by `fundamentalHz` above. Zero crossings are
+    // not a pitch estimator - they count harmonics, which interpolation changes - so this check no
+    // longer uses them for pitch.
+
     const auto slurred = renderTwoSeconds(slurPitchSequence(true));
     const auto plain = renderTwoSeconds(slurPitchSequence(false));
     const double slurFirst = zeroCrossHz(slurred, 8820, 17640);     // 0.2s..0.4s, the low note
@@ -1583,8 +1677,23 @@ int main() {
                 slurFirst, slurSecond, plainSecond, ratio);
     check(ratio > 0.85 && ratio < 1.15,
           "a slur reaches the SAME pitch as a normal note at the same key");
-    check(slurSecond > slurFirst * 1.2,
-          "and it really moved: the second note is well above the first");
+    // AND IT REALLY MOVED. This was `slurSecond > slurFirst * 1.2`, which asks a zero-crossing count to
+    // resolve an octave - and it cannot: the same estimator reads the low note an octave high after
+    // interpolation, so a bend that is really there measures as 3%. The autocorrelation fundamental
+    // below is the estimator that can answer it, and the same measurement is taken on the NORMAL render
+    // as a control, so the octave is asserted as a RATIO rather than as an absolute reading.
+    const double normalFirst = fundamentalHz(plain, 8820, 17640);
+    const double normalSecond = fundamentalHz(plain, 26460, 35280);
+    const double bentFirst = fundamentalHz(slurred, 8820, 17640);
+    const double bentSecond = fundamentalHz(slurred, 26460, 35280);
+    std::printf("      fundamentals: normal %.1f -> %.1f Hz (%.2fx, the octave control), "
+                "slurred %.1f -> %.1f Hz (%.2fx)\n",
+                normalFirst, normalSecond, normalFirst > 1.0 ? normalSecond / normalFirst : 0.0,
+                bentFirst, bentSecond, bentFirst > 1.0 ? bentSecond / bentFirst : 0.0);
+    check(normalSecond > normalFirst * 1.8 && normalSecond < normalFirst * 2.2,
+          "the estimator itself is calibrated: a normal octave measures as 2.00x");
+    check(bentSecond > bentFirst * 1.8 && bentSecond < bentFirst * 2.2,
+          "and it really moved: the slurred note reaches the octave, measured as a fundamental");
   }
   // --- DO VIBRATO AND TREMOLO ACTUALLY MODULATE THE OUTPUT? ----------------------------------------
   //
@@ -1660,13 +1769,67 @@ int main() {
     const double plainLevelSpread = spreadOf(plainPcm, true);
     const double tremLevelSpread = spreadOf(tremPcm, true);
 
+    // AND THE SAME QUESTION ASKED OF A PITCH ESTIMATOR. The zero-crossing spread above is a shape
+    // metric, and interpolation moved it: the vibrato's spread fell from 0.280 to 0.115 while the
+    // unmodulated note's noise floor stayed near 0.06, so the numbers stopped separating. A vibrato is
+    // a few CENTS of pitch wobble, which needs a sub-sample estimator to see at all - hence
+    // `fundamentalHz` with its parabolic refinement.
+    auto pitchSpreadHz = [](const std::vector<std::int16_t>& pcm) {
+      const std::size_t first = 44100 / 2;
+      const std::size_t last = 44100 * 4;
+      // WINDOWS SHORTER THAN THE VIBRATO PERIOD, which is the point: a 145 ms window spans seven cycles
+      // of a 5 Hz vibrato, so the estimator averages the wobble away and reports a flat pitch (measured:
+      // 0.00000 spread for a render that clearly wobbles). 1024 samples is 23 ms - five cycles of the
+      // note at C4 and less than one of the modulator.
+      const std::size_t window = 1024;
+      const std::size_t step = 512;
+      double lo = 1e30;
+      double hi = -1e30;
+      double sum = 0.0;
+      int used = 0;
+      for (std::size_t from = first; from + window <= last; from += step) {
+        const double hz = fundamentalHz(pcm, from, from + window);
+        if (hz <= 0.0) continue;
+        lo = std::min(lo, hz);
+        hi = std::max(hi, hz);
+        sum += hz;
+        ++used;
+      }
+      if (used < 16 || sum <= 0.0) return 0.0;
+      // As a FRACTION of the mean, so a wobble of a few cents is a number of the right size.
+      return (hi - lo) / (sum / used);
+    };
+    const double plainPitchHzSpread = pitchSpreadHz(plainPcm);
+    const double vibPitchHzSpread = pitchSpreadHz(vibPcm);
+    const double tremPitchHzSpread = pitchSpreadHz(tremPcm);
+
     std::printf("      vibrato pitch spread: %.3f plain, %.3f with vibrato\n", plainPitchSpread,
                 vibPitchSpread);
     std::printf("      tremolo level spread: %.3f plain, %.3f with tremolo\n", plainLevelSpread,
                 tremLevelSpread);
+    std::printf("      fundamental spread: %.5f plain, %.5f vibrato, %.5f tremolo "
+                "(as a fraction of the mean)\n",
+                plainPitchHzSpread, vibPitchHzSpread, tremPitchHzSpread);
 
-    check(vibPitchSpread > plainPitchSpread * 2.0 + 0.01,
-          "VIBRATO moves the PITCH: the zero-crossing rate varies far more than an unmodulated note's");
+    // The tremor of the ESTIMATOR on a steady note, measured on the two renders that must be steady.
+    const double steady = std::max(plainPitchHzSpread, tremPitchHzSpread);
+    check(vibPitchHzSpread > steady * 3.0 + 1e-5,
+          "VIBRATO moves the FUNDAMENTAL, by more than the estimator's own tremor");
+    check(steady < 0.002,
+          "and the control is steady: neither an unmodulated note nor a TREMOLO moves the fundamental");
+    // AND THE DEPTH IS IN THE RIGHT PLACE. A depth of 12 is, by the published rule (bit 7 picks +/-50
+    // cents, the low seven bits scale within it), 50 * 12/128 = 4.7 cents - so about 0.27% either side
+    // of the mean, 0.55% peak to peak. Measured 0.61%. The bounds are STRICT: below 0.2% the wobble is
+    // smaller than the rule allows at all, and above 2% (35 cents) the rule would be applied wrong.
+    check(vibPitchHzSpread > 0.002 && vibPitchHzSpread < 0.02,
+          "and its DEPTH is the published one: depth 12 is 4.7 cents, which is 0.55% peak to peak");
+    // RETIRED, and recorded rather than deleted: this read
+    //   check(vibPitchSpread > plainPitchSpread * 2.0 + 0.01, "VIBRATO moves the PITCH: ...")
+    // on the zero-crossing spread. After interpolation landed, the vibrato's spread fell from 0.280 to
+    // 0.115 while a steady note's stayed at 0.061, so the check asked a SHAPE metric for a PITCH
+    // answer and the two stopped separating. Loosening the 2.0 to make it pass would have been the
+    // wrong repair; the fundamental checks above answer the question the wording asks. The
+    // zero-crossing numbers are still PRINTED, so the change is visible rather than silent.
     check(tremLevelSpread > plainLevelSpread * 2.0 + 0.01,
           "TREMOLO moves the LEVEL: the RMS varies far more than an unmodulated note's");
   }
@@ -1882,6 +2045,263 @@ int main() {
           "NO NEW NOTES after a stop - the cue stream has stopped, not just the sounding voices");
     check(early > 50.0, "and what was sounding is RELEASED rather than cut dead");
     check(late < early * 0.05, "while the window outlasts the tail, so nothing is cut off mid-release");
+  }
+  // --- 0xF0 LOOP BRANCH: TAKEN ON THE FINAL PASS, SKIPPING THE LOOP'S TAIL -------------------------
+  //
+  // The shape the disassembly of 110 Fighting shows, three times over, and the cause of the user's
+  // "desyncing and breaking like crazy":
+  //
+  //   0xC8 LoopStart
+  //     note A                 <- every pass
+  //     0xF0 LoopBranch -> the continuation past the C9
+  //     note B                 <- every pass BUT THE LAST
+  //   0xC9 LoopUntil count 2
+  //   note C                    <- the continuation, and the branch's destination
+  //
+  // VGMTrans takes the branch on the final pass. Ours was grouped with 0xEF, which is genuinely skipped,
+  // so the tail played on every pass - about 188 extra ticks per track per loop in the real song.
+  {
+    auto branchSequence = [](bool withBranch, bool targetPastTheLoop) {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+
+      Event strat;
+      strat.offset = 0x20;
+      strat.opcode = 0xC8;
+      strat.operandBytes = 0;
+      strat.category = Category::Loop;
+      strat.mnemonic = "LoopStart";
+      strat.tick = 0;
+      track.events.push_back(strat);
+
+      Event first = noteEvent(0, 10, 0x21);
+      first.key = 60;
+      track.events.push_back(first);
+
+      if (withBranch) {
+        Event branch;
+        branch.offset = 0x22;
+        branch.opcode = 0xF0;
+        branch.operandBytes = 3;
+        branch.category = Category::Loop;
+        branch.mnemonic = "LoopBranch";
+        branch.tick = 12;
+        branch.raw[0] = 2;  // count
+        // The destination, as the format carries it: a BYTE OFFSET.
+        branch.target = targetPastTheLoop ? 0x28 : 0x26;
+        track.events.push_back(branch);
+      }
+
+      Event tail = noteEvent(12, 10, 0x26);
+      tail.key = 67;
+      track.events.push_back(tail);
+
+      Event until;
+      until.offset = 0x27;
+      until.opcode = 0xC9;
+      until.operandBytes = 1;
+      until.category = Category::Loop;
+      until.mnemonic = "LoopUntil";
+      until.tick = 24;
+      until.operand = 2;
+      until.raw[0] = 2;
+      track.events.push_back(until);
+
+      Event after = noteEvent(36, 10, 0x28);
+      after.key = 72;
+      track.events.push_back(after);
+
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
+      return seq;
+    };
+
+    auto triggeredIn = [&](const Sequence& sequence) {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(sequence, opts);
+      std::vector<std::int16_t> buffer(44100 * 2 * 2, 0);
+      player.render(buffer.data(), 44100 * 2);
+      return static_cast<int>(player.notesTriggered());
+    };
+
+    // WITHOUT the branch, both passes play their tail: A, B, A, B, C = 5.
+    const int without = triggeredIn(branchSequence(false, true));
+    // WITH it, the final pass skips its tail: A, B, A, C = 4.
+    const int with = triggeredIn(branchSequence(true, true));
+    std::printf("      loop branch: %d notes without, %d with the 0xF0 taken on the final pass\n",
+                without, with);
+    check(without == 5, "without a branch, a two-pass loop plays note A twice and its tail twice");
+    check(with == 4,
+          "0xF0 IS TAKEN on the FINAL PASS: the tail plays once, on pass one, and not on the last");
+  }
+  // --- THE LOOP CARRIES ITS SHIFT PAST THE LoopUntil ----------------------------------------------
+  //
+  // THE BUG THIS EXISTS FOR, and it is the one that made 102a "completely broken".
+  //
+  // The expansion repeated a `0xC8..0xC9` body `count` times but then emitted everything after the
+  // `0xC9` at the ENCLOSING pass's shift, so the events after a loop landed EARLIER than events the
+  // loop had already emitted - the timeline folded back on itself. Measured over the FF7 set, 62 of
+  // 90 songs did it; 102a in 14 of its 16 tracks, with a worst step of 9928 ticks.
+  //
+  // VGMTrans settles the rule: `EVENT_LOOP_UNTIL` sets `curOffset = loop_begin_loc[loop_layer]` and
+  // RE-READS the body, and every pass runs its deltas through `addTime()`. So when the counter reaches
+  // `count`, the code after the LoopUntil continues from where the LAST pass stopped.
+  //
+  // The synthetic sequence below makes the fold observable as a NOTE COUNT rather than a tick:
+  //
+  //   note A          tick 0     dur 24
+  //   0xC8 LoopStart  tick 24
+  //     note B        tick 24    dur 24    <- the body, and it repeats
+  //   0xC9 count 4    tick 48                   body length 24 ticks
+  //   note C          tick 48    dur 24    <- the tail, after the loop
+  //
+  // Correct: A@0, B@24, B@48, B@72, B@96, C@120  - C is LAST.
+  // Folded:  A@0, B@24, C@48, B@48, B@72, B@96  - C fires 72 ticks early.
+  //
+  // So at 109 ticks (1.135 s at 120 BPM) the correct reading has played 5 notes and the folded one 6.
+  // The second check renders past 120 ticks and demands 6, so a fix that simply DROPPED the tail note
+  // cannot pass instead.
+  {
+    auto countedLoopSequence = [] {
+      Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 4096;
+      seq.size = 4096 - 0x10;
+      Track track;
+      track.offset = 0x20;
+
+      Event a = noteEvent(0, 24, 0x20);
+      a.key = 60;
+      a.duration = 22;
+      track.events.push_back(a);
+
+      Event start;
+      start.offset = 0x21;
+      start.opcode = 0xC8;
+      start.operandBytes = 0;
+      start.category = Category::Loop;
+      start.mnemonic = "LoopStart";
+      start.tick = 24;
+      track.events.push_back(start);
+
+      Event b = noteEvent(24, 24, 0x22);
+      b.key = 62;
+      b.duration = 22;
+      track.events.push_back(b);
+
+      Event until;
+      until.offset = 0x23;
+      until.opcode = 0xC9;
+      until.operandBytes = 1;
+      until.category = Category::Loop;
+      until.mnemonic = "LoopUntil";
+      until.tick = 48;
+      until.operand = 4;
+      until.raw[0] = 4;
+      track.events.push_back(until);
+
+      Event c = noteEvent(48, 24, 0x24);
+      c.key = 64;
+      c.duration = 22;
+      track.events.push_back(c);
+
+      track.reachedEnd = true;
+      seq.tracks.push_back(std::move(track));
+      return seq;
+    };
+
+    const Sequence seq = countedLoopSequence();
+    auto triggeredAfter = [&](double seconds) {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, opts);
+      const std::size_t frames = static_cast<std::size_t>(seconds * 44100.0) + 1;
+      std::vector<std::int16_t> buffer(frames * 2, 0);
+      player.render(buffer.data(), frames);
+      return static_cast<int>(player.notesTriggered());
+    };
+
+    // 1.135 s is tick 109: past every loop pass, short of the tail note's real position at tick 120.
+    const int early = triggeredAfter(1.135);
+    // 1.30 s is tick 125: past the tail note.
+    const int late = triggeredAfter(1.300);
+    std::printf("      counted loop: %d notes by tick 109, %d notes by tick 125 "
+                "(5 and 6 expected)\n",
+                early, late);
+    check(early == 5,
+          "the code after a 4-pass loop is scheduled AFTER the passes, not folded back into them");
+    check(late == 6, "and the tail note is still there, just later - it was moved, not dropped");
+  }
+  // --- THE LOOP START IS A TICK IN THE EXPANDED TIMELINE ------------------------------------------
+  //
+  // The loop range used to be read from the DECODED events while every cue is scheduled in the
+  // EXPANDED timeline. For 102a that is a loop start of 2160 against a real one of 8256: the wrap
+  // jumped back 6096 ticks - a minute and a quarter - to a bar the song had already passed. In the
+  // synthetic sequence below the loop point sits AFTER a 4-pass loop, so the two timelines differ by
+  // 72 ticks and the assertion separates them.
+  {
+    Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 4096;
+    seq.size = 4096 - 0x10;
+    Track track;
+    track.offset = 0x20;
+
+    Event start;
+    start.offset = 0x20;
+    start.opcode = 0xC8;
+    start.operandBytes = 0;
+    start.category = Category::Loop;
+    start.mnemonic = "LoopStart";
+    start.tick = 0;
+    track.events.push_back(start);
+
+    Event b = noteEvent(0, 24, 0x21);
+    b.key = 60;
+    track.events.push_back(b);
+
+    Event until;
+    until.offset = 0x22;
+    until.opcode = 0xC9;
+    until.operandBytes = 1;
+    until.category = Category::Loop;
+    until.mnemonic = "LoopUntil";
+    until.tick = 24;
+    until.operand = 4;
+    until.raw[0] = 4;
+    track.events.push_back(until);
+
+    Event loopHere = noteEvent(48, 24, 0x23);  // decoded tick 48, expanded tick 120
+    loopHere.key = 64;
+    track.events.push_back(loopHere);
+
+    Event last = noteEvent(200, 24, 0x24);  // the music runs well past the loop point
+    last.key = 67;
+    track.events.push_back(last);
+
+    track.reachedEnd = true;
+    track.loops = true;
+    track.loopPoint = 0x23;
+    track.loopEnd = 0x24;
+    seq.tracks.push_back(std::move(track));
+
+    akseq::play::PlayerOptions opts;
+    akseq::play::Player player(seq, opts);
+    std::printf("      loop start tick: %d (48 decoded, 120 expanded), loop end %d\n",
+                player.loopStartTick(), player.loopEndTick());
+    check(player.hasLoop(), "a loop point after a counted loop is still a loop");
+    check(player.loopStartTick() == 120,
+          "the loop start is the tick the cues are scheduled in, not the decoded one");
+    // The end is the end of the music, which is also in the expanded timeline.
+    check(player.loopEndTick() > player.loopStartTick(),
+          "and the loop has a positive length to wrap over");
   }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;

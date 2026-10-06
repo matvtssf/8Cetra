@@ -45,6 +45,15 @@ target_link_libraries(encoding PRIVATE akseq_core)
 add_executable(settings settings.cpp)
 target_link_libraries(settings PRIVATE akseq_core)
 
+# DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
+# constructor on one real song. It exists because the expansion is the only code that knows which
+# PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.
+if(NOT AKSEQ_NO_CHIP)
+  add_executable(diag_song diag_song.cpp)
+  target_link_libraries(diag_song PRIVATE akseq_core)
+  target_compile_definitions(diag_song PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\"")
+endif()
+
 # The PSF playback window (length and fade). Fixture-free.
 if(NOT AKSEQ_NO_CHIP)
   add_executable(playback_window playback_window.cpp)
@@ -124,3 +133,33 @@ set_tests_properties(gate_g2_akao_roundtrip PROPERTIES SKIP_RETURN_CODE 3)
 add_test(NAME gate_decoder_coverage
          COMMAND $<TARGET_FILE:psfinfo> --coverage-gate "${AKSEQ_FIXTURE_DIR}")
 set_tests_properties(gate_decoder_coverage PROPERTIES SKIP_RETURN_CODE 3)
+
+# ---------------------------------------------------------------------------
+# SPU quality and hardware features (Gaussian interpolation, 48 kHz output and oversampling, the noise
+# generator and pitch modulation). Fixture-free: synthetic ADPCM blocks and synthetic sound RAM only,
+# so they run everywhere and cannot silently skip. They link akseq_chip directly — the chip layer is a
+# standalone library with no dependency on the rest of the core — so they build even when the player
+# or the application is mid-edit.
+# ---------------------------------------------------------------------------
+if(NOT AKSEQ_NO_CHIP)
+  foreach(spu_test spu_gauss spu_rate spu_hardware)
+    add_executable(${spu_test} ${spu_test}.cpp)
+    target_link_libraries(${spu_test} PRIVATE akseq_chip)
+    # test_harness.h is the chip layer's own test harness (core/src/chip/test_harness.h). It is a
+    # PRIVATE include directory of akseq_chip, so it is added here explicitly rather than copied —
+    # there is exactly one harness for the whole chip layer, and these tests are chip-layer tests.
+    target_include_directories(${spu_test} PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+    target_compile_options(${spu_test} PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+    add_test(NAME ${spu_test} COMMAND ${spu_test})
+  endforeach()
+
+  # The end-to-end check drives the real Player, so it links akseq_core rather than the chip alone. It
+  # exists because the pitch metrics in tests/playback_window.cpp count zero crossings, which cannot
+  # distinguish "the audio is wrong" from "the metric is counting aliasing"; this one uses
+  # autocorrelation and validates the estimator on known sines first.
+  add_executable(spu_frontend spu_frontend.cpp)
+  target_link_libraries(spu_frontend PRIVATE akseq_core)
+  target_include_directories(spu_frontend PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_options(spu_frontend PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME spu_frontend COMMAND spu_frontend)
+endif()

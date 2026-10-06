@@ -13,25 +13,52 @@
 // output sample) on hardware; the extra range only matters with pitch modulation, which is out of
 // scope for M6.
 //
-// NOT IMPLEMENTED, deliberately, and recorded here rather than silently omitted:
-//   * 4-point Gaussian interpolation. The hardware reads Counter.Bit3..11 as an index into a
-//     512-entry table and mixes four samples. M6 selects the sample at Counter>>12 and discards
-//     the fractional part, so a voice playing at a non-integer rate steps in whole samples and its
-//     output differs audibly from hardware. The fixed-point accumulator below is the same one the
-//     interpolation index comes from, so adding interpolation later is additive, not a rewrite.
-//   * Pitch modulation (PMON), noise mode, FM: no M6 requirement and no test that could pin them.
+// WHAT IS HERE NOW, AND WHAT IS STILL NOT
+//   * 4-point Gaussian interpolation IS implemented — see spu_gauss.h and Voice::interpolated().
+//     The index this file produces (bits 3..11 of the counter, of which the interpolation uses
+//     bits 4..11) is the one the table needs.
+//   * Pitch modulation (PMON) IS implemented — see modulatedStep() below and Voice::advanceTick.
+//   * Noise mode IS implemented — see spu_noise.h. It does not belong in this file: the noise clock
+//     is a chip-wide SPUCNT field, not a per-voice pitch.
+//   * FM (the cross-channel amplitude modulation of the SPU's "FM" mode) is still not implemented;
+//     nothing in the AKAO format reaches it.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
+#include "akseq/chip/spu_rate.h"
+
 namespace akseq::chip::spu {
 
-// 0x1000 == 44100 Hz (one sample per output sample).
+// 0x1000 == 44100 Hz (one sample per output sample at the chip's own clock).
 inline constexpr std::uint16_t kPitchUnity = 0x1000;
 // Hardware clips the effective step to 0x4000 (176.4 kHz) when it is used for playback.
 inline constexpr std::uint16_t kPitchMax = 0x4000;
+
+// Pitch modulation (1F801D90h PMON): a voice's step is multiplied by the previous voice's
+// post-envelope amplitude, which the hardware treats as an unsigned factor with 8000h as unity.
+//
+// The published sequence (nocash, "Pitch Counter"; DuckStation SampleVoice):
+//   Factor = VxOUTX(x-1)          ; -8000h..+7FFFh, the previous voice's enveloped sample
+//   Factor = Factor + 8000h       ; 0000h..FFFFh, i.e. 0.00 .. 1.99
+//   Step   = SignExpand16to32(Step)          ; a documented glitch for VxPitch above 7FFFh
+//   Step   = (Step * Factor) SAR 15
+//   Step   = Step AND 0000FFFFh              ; the same glitch truncating the product back to 16
+//   if Step > 3FFFh then Step = 4000h
+// The two glitch steps matter only for a register above 7FFFh, which hardware does not produce, but
+// they are implemented as written rather than simplified away.
+[[nodiscard]] inline std::uint16_t modulatedStep(std::uint16_t step, std::int32_t previousVoiceValue) noexcept {
+  const std::int32_t clamped = previousVoiceValue < -0x8000 ? -0x8000
+                              : previousVoiceValue > 0x7FFF ? 0x7FFF
+                                                            : previousVoiceValue;
+  const std::uint32_t factor = static_cast<std::uint32_t>(clamped + 0x8000);
+  const std::int32_t signExpanded = static_cast<std::int16_t>(step);
+  const std::uint32_t product =
+      static_cast<std::uint32_t>((signExpanded * static_cast<std::int32_t>(factor)) >> 15) & 0xFFFFu;
+  return static_cast<std::uint16_t>(product);
+}
 
 // A 12.4 fixed-point sample position within the decoded block.
 //
@@ -51,12 +78,19 @@ struct Pitch {
   // pushed the counter past 2^32 about 15 seconds in. Every other song was fine. See docs/11 11.3.
   std::uint64_t counter = 0;
 
+  // Remainder carried by advanceTick() when the chip is oversampled. Kept in the counter rather than
+  // in the caller so that a Pitch's position is fully described by the object.
+  std::uint32_t oversamplePhase = 0;
+
   [[nodiscard]] static std::uint16_t clampStep(std::uint16_t step) noexcept {
     return step > kPitchMax ? kPitchMax : step;
   }
 
   // Reset to the start of the first block, as key on does.
-  void reset() noexcept { counter = 0; }
+  void reset() noexcept {
+    counter = 0;
+    oversamplePhase = 0;
+  }
 
   // Add one output sample's worth of pitch and return how far the voice moved in whole samples
   // (0..3 with a legal step). The fractional part stays in the counter, so repeated calls are
@@ -68,6 +102,25 @@ struct Pitch {
     return static_cast<std::uint32_t>((counter >> 12) - before);
   }
 
+  // One tick of an internal clock running `oversample` times faster than the output clock.
+  //
+  // The register is a step in source samples per OUTPUT sample (see spu_rate.h: callers normalise it
+  // to the output rate), so one internal tick moves the voice by step/oversample. That division is
+  // exact and carries a remainder, which is what makes `oversample` internal ticks land on exactly
+  // the same position as one output tick: without the remainder the voice would lose up to half a
+  // sample per output frame and the whole song would drift flat.
+  [[nodiscard]] std::uint32_t advanceTick(std::uint16_t step, unsigned oversample) noexcept {
+    if (oversample <= 1) return advance(step);
+    const std::uint32_t scaled = clampStep(step);
+    oversamplePhase += scaled;
+    const std::uint32_t whole = oversamplePhase / oversample;
+    oversamplePhase %= oversample;
+    const std::uint64_t before = counter >> 12;
+    counter += whole;
+    return static_cast<std::uint32_t>((counter >> 12) - before);
+  }
+
+
   // Whole sample positions the counter currently sits past a block boundary.
   [[nodiscard]] std::uint64_t sampleIndex() const noexcept { return counter >> 12; }
 
@@ -77,14 +130,22 @@ struct Pitch {
   // Fractional position within the current sample, 0..0xFFF in 1/4096 units. The hardware's
   // interpolation index is bits 3..11 of the counter; kept for the future interpolation work.
   [[nodiscard]] std::uint32_t fraction12() const noexcept { return counter & 0x0FFFu; }
+  // Counter.Bit4..11 — the 8-bit index into the Gaussian table (spu_gauss.h). Bit 3 is below the
+  // table's resolution and is deliberately not part of the index.
   [[nodiscard]] std::uint32_t interpolationIndex() const noexcept {
-    return (counter >> 3) & 0xFFu;
+    return (counter >> 4) & 0xFFu;
   }
 
-  // Nominal frequency the step produces, for reporting only. Integer arithmetic, so no
-  // floating-point determinism question arises (dossier §4.7).
+  // Nominal frequency the step produces AT THE CHIP'S OWN 44100 Hz CLOCK, for reporting only.
+  // Integer arithmetic, so no floating-point determinism question arises (dossier §4.7). Note this
+  // is not the frequency a caller hears: the register is a ratio and callers normalise it to the
+  // output rate (spu_rate.h explains why), so use hertzAt() when an absolute number is wanted.
   [[nodiscard]] static std::uint32_t hertz(std::uint16_t step) noexcept {
-    return (static_cast<std::uint32_t>(clampStep(step)) * 44100u) / kPitchUnity;
+    return hertzAt(step, kSpuNativeRate);
+  }
+  [[nodiscard]] static std::uint32_t hertzAt(std::uint16_t step, unsigned outputRate) noexcept {
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(clampStep(step)) * outputRate) / kPitchUnity);
   }
 };
 

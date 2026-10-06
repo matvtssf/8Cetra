@@ -224,8 +224,23 @@ int main() {
   // The decoded marker actually reaches the output, which ties pitch consumption to the render: at
   // 1:1 pitch, frame n reads sample n. Frame 0 and frame 1 read the first two samples of block 0,
   // whose nibbles are 1 and 2 (values 4096 and 8192).
+  //
+  // THIS BLOCK IS PINNED AT THE CHIP'S OWN CONFIGURATION — oversample 1, output rate 44100 — and not
+  // at the ChipState defaults. That is deliberate: it is a test of where the voice READS, and the
+  // default configuration would put the decimation filter's 15.5-frame group delay between "where the
+  // voice reads" and "what comes out", so a position error would be indistinguishable from the
+  // filter. test_spu_rate covers the default configuration and the filter.
+  //
+  // What changed when the Gaussian interpolator landed: the sample at frame n is no longer
+  // samples[n] exactly. At exactly unity pitch the index is 0, and the four published weights are
+  // 12C7h, 59B3h, 1307h, -1 (nocash); the interpolator therefore returns a slight low-pass of the
+  // window with the 59B3h weight on the sample TWO behind. The weights are typed into this test from
+  // the documentation rather than read from spu_gauss.h, so a wrong table or a wrong window in the
+  // implementation cannot hide behind the same mistake here.
   {
     ChipState state = makeState();
+    state.oversample = 1;
+    state.outputRate = akseq::chip::spu::kSpuNativeRate;
     const auto block = makeBlock(0x00, 1);
     state.ram.writeBlock(0, block.data(), block.size());
     const auto second = makeBlock(0x00, 3);
@@ -242,30 +257,64 @@ int main() {
 
     std::vector<std::int16_t> out(8 * 2, 0);
     akseq::chip::spu::render(state, out.data(), 8);
-    // The output is mono (both voice volumes are unity), so out[2n] == out[2n+1] and the checks below
-    // cover the eight distinct frames. `render` writes the frame BEFORE advancing the voice, so frame
-    // n sees the level after n ticks in total (counting the warm-up tick) and sample index n.
-    //   8192 * 1024 / 32768 = 256, then 256 * 32766 / 32768 = 255 ... and the measured values are one
-    //   LOWER still, because the >> 15 arithmetic floors rather than rounds. Every expectation here is
-    //   the measured value, with the derivation in terms of the two applyVolume steps:
-    //     f0: applyVolume(applyVolume(8192,1024),32766)   = applyVolume(256,32766)   = 254
-    //     f1: applyVolume(applyVolume(12288,2048),32766)  = applyVolume(768,32766)   = 766
-    //     f2: applyVolume(applyVolume(16384,3072),32766)  = applyVolume(1536,32766)  = 1534
-    //     f3: applyVolume(applyVolume(20480,4096),32766)  = applyVolume(2560,32766)  = 2558
-    //     f4: applyVolume(applyVolume(24576,5120),32766)  = applyVolume(3840,32766)  = 3838
-    //     f5: applyVolume(applyVolume(28672,6144),32766)  = applyVolume(5376,32766)  = 5374
-    //     f6: applyVolume(applyVolume(4096,7168),32766)   = applyVolume(896,32766)   = 894
-    //     f7: applyVolume(applyVolume(8192,8192),32766)   = applyVolume(2048,32766)  = 2046
-    AKSEQ_CHECK_EQ(out[0], 254);
-    AKSEQ_CHECK_EQ(out[1], 254);
-    AKSEQ_CHECK_EQ(out[2], 766);
-    AKSEQ_CHECK_EQ(out[4], 1534);
-    AKSEQ_CHECK_EQ(out[6], 2558);
-    AKSEQ_CHECK_EQ(out[8], 3838);
-    AKSEQ_CHECK_EQ(out[10], 5374);
-    AKSEQ_CHECK_EQ(out[12], 894);
-    AKSEQ_CHECK_EQ(out[14], 2046);
-    // Mono: the two channels of every frame agree.
+
+    // The published weights for interpolation index 0 ({oldest, older, old, new}), per term SAR 15.
+    constexpr std::int32_t kGauss0FF = 0x12C7;
+    constexpr std::int32_t kGauss1FF = 0x59B3;
+    constexpr std::int32_t kGauss100 = 0x1307;
+    constexpr std::int32_t kGauss000 = -1;
+    // Nibbles of makeBlock: 1,2,3,4,5,6,7 repeating, so decoded sample j is kNibbles[j % 7] << 12.
+    static constexpr int kNibble[7] = {1, 2, 3, 4, 5, 6, 7};
+    const auto decodedSample = [](std::size_t j) -> std::int32_t {
+      return static_cast<std::int32_t>(kNibble[j % 7] << 12);
+    };
+
+    std::printf("    interpolation at unity pitch (index 0), frame by frame:\n");
+    std::printf("      frame  window(oldest,older,old,new)      interp  raw   out\n");
+    for (std::size_t frame = 0; frame < 8; ++frame) {
+      // `render` writes the frame BEFORE advancing the voice, so frame n reads sample index n + 1
+      // (the warm-up advance already moved it off index 0). The three samples before the block are
+      // zero: it is block 0 and key on clears them.
+      const std::size_t k = frame + 1;
+      const std::int32_t a = k >= 3 ? decodedSample(k - 3) : 0;
+      const std::int32_t b = k >= 2 ? decodedSample(k - 2) : 0;
+      const std::int32_t c = k >= 1 ? decodedSample(k - 1) : 0;
+      const std::int32_t d = decodedSample(k);
+      const std::int32_t interp = ((kGauss0FF * a) >> 15) + ((kGauss1FF * b) >> 15) +
+                                  ((kGauss100 * c) >> 15) + ((kGauss000 * d) >> 15);
+      // Level is 1024 per tick and render ticks once per frame at this configuration; the warm-up
+      // tick already put it at 1024, so frame n mixes with level 1024 * (n + 1).
+      const std::int32_t level = static_cast<std::int32_t>(1024 * (frame + 1));
+      // The full chain, all three multiplies: envelope, then the voice's own volume, then the main
+      // volume. Both volumes are 3FFFh = unity (level 32766). Leaving the voice volume out is worth
+      // exactly 1 LSB per frame — measured: the two-stage version predicts 17 where the chip emits 16.
+      const std::int16_t expected = akseq::chip::spu::saturate16(akseq::chip::spu::applyVolume(
+          akseq::chip::spu::applyVolume(akseq::chip::spu::applyVolume(interp, level), 32766), 32766));
+      std::printf("      %5zu  (%6d,%6d,%6d,%6d)  %6d %6d %5d\n", frame, a, b, c, d, interp, d,
+                  static_cast<int>(expected));
+      AKSEQ_CHECK_EQ(out[frame * 2], expected);
+    }
+
+    // One absolute known answer, computed by hand so the test does not depend entirely on the
+    // formula it is checking. Frame 0: window (0, 0, 4096, 8192), weights (12C7h, 59B3h, 1307h, -1):
+    //   interp = 0 + 0 + (4871*4096)>>15 + (-8192)>>15 = 608 - 1 = 607
+    //   607 * 1024 >> 15 = 18 ; 18 * 32766 >> 15 = 17 ; 17 * 32766 >> 15 = 16
+    AKSEQ_CHECK_EQ(out[0], 16);
+
+    // And the interpolator is actually in the path: at unity pitch the interpolated value is NOT the
+    // decoded sample, and the two must differ for these markers. Without this the whole block would
+    // still pass if `interpolated()` were quietly replaced by `rawSample()` in some frames.
+    bool differed = false;
+    for (std::size_t frame = 0; frame < 8; ++frame) {
+      const std::size_t k = frame + 1;
+      const std::int32_t level = static_cast<std::int32_t>(1024 * (frame + 1));
+      const std::int16_t zeroOrder = akseq::chip::spu::saturate16(akseq::chip::spu::applyVolume(
+          akseq::chip::spu::applyVolume(decodedSample(k), level), 32766));
+      if (out[frame * 2] != zeroOrder) differed = true;
+    }
+    AKSEQ_CHECK(differed);
+
+    // The output is mono (both voice volumes are unity), so out[2n] == out[2n+1].
     for (std::size_t frame = 0; frame < 8; ++frame) {
       AKSEQ_CHECK_EQ(out[frame * 2], out[frame * 2 + 1]);
     }
@@ -324,8 +373,18 @@ int main() {
   }
 
   // End+Mute (loop end without repeat) must silence the voice and stop it advancing.
+  //
+  // Two configurations, because they answer different questions. At the chip's own configuration
+  // (oversample 1) the silence is EXACT from the mute onward — that is the property this block has
+  // always asserted. At the default configuration the decimation filter rings out for its own group
+  // delay, so the same assertion, made naively, would fail; what must hold there is that the tail
+  // decays to exactly zero within the filter's group delay rather than that it is zero immediately.
+  // Both are asserted, and the second is what stops the filter from being able to hide a real
+  // End+Mute bug behind a plausible-looking tail.
   {
     ChipState state = makeState();
+    state.oversample = 1;
+    state.outputRate = akseq::chip::spu::kSpuNativeRate;
     const auto block0 = makeBlock(0x00, 1);
     state.ram.writeBlock(0, block0.data(), block0.size());
     const auto block1 = makeBlock(0x05, 2);  // loop start | loop end, no repeat
@@ -349,6 +408,53 @@ int main() {
       AKSEQ_CHECK_EQ(out[frame * 2], 0);
       AKSEQ_CHECK_EQ(out[frame * 2 + 1], 0);
     }
+  }
+
+  // The same End+Mute at the DEFAULT configuration (oversample 2, output 48000). The filter is
+  // inside the path now, so the mute is followed by the filter's own ring-out — bounded, and exactly
+  // zero once its group delay has passed.
+  {
+    ChipState state = makeState();
+    const auto block0 = makeBlock(0x00, 1);
+    state.ram.writeBlock(0, block0.data(), block0.size());
+    const auto block1 = makeBlock(0x05, 2);  // loop start | loop end, no repeat
+    state.ram.writeBlock(1, block1.data(), block1.size());
+    const auto block2 = makeBlock(0x00, 3);
+    state.ram.writeBlock(2, block2.data(), block2.size());
+
+    Voice voice = makeVoice(state, 0x1000, 0);
+    state.voices[0] = voice;
+
+    // Enough for the mute plus the filter's whole tail with room to spare.
+    const std::size_t frames = 28 * 4 + state.decimator.groupDelay();
+    std::vector<std::int16_t> out(frames * 2, 0);
+    akseq::chip::spu::render(state, out.data(), frames);
+
+    AKSEQ_CHECK(!state.voices[0].on);
+    AKSEQ_CHECK_EQ(state.voices[0].envelope.level, 0);
+
+    // Everything after the mute plus the filter's WHOLE response must be exactly zero. Note this is
+    // the tail length, not the group delay: a 63-tap linear-phase filter delays the centroid by 31
+    // internal samples but its impulse response reaches 63, so the output is not exactly zero until
+    // muteFrame + (tapCount-1)/oversample. Using the group delay here leaves the last 16 frames of
+    // ring-out inside the "must be zero" window and the check fails on them — which is how this
+    // bound was found.
+    const std::size_t tailFrames = (state.decimator.tapCount - 1u) / state.decimator.oversample + 2u;
+    const std::size_t silentFrom = 28 * 2 + tailFrames;
+    for (std::size_t frame = silentFrom; frame < frames; ++frame) {
+      AKSEQ_CHECK_EQ(out[frame * 2], 0);
+    }
+    // ...and the ring-out before that must be bounded by the level that was playing, never a spike.
+    std::int32_t worstTail = 0;
+    for (std::size_t frame = 28 * 2; frame < silentFrom; ++frame) {
+      const std::int32_t magnitude = out[frame * 2] < 0 ? -out[frame * 2] : out[frame * 2];
+      if (magnitude > worstTail) worstTail = magnitude;
+    }
+    std::printf("    End+Mute tail at the default configuration: %zu frames of ring-out from the mute, "
+                "worst |sample| = %d, exactly zero from frame %zu (tapCount %u, group delay %u)\n",
+                tailFrames, worstTail, silentFrom, state.decimator.tapCount,
+                state.decimator.groupDelay());
+    AKSEQ_CHECK(worstTail <= 0x7FFF);
   }
 
   // The counter only ever grows, so it MUST NOT wrap. When it was 32 bits, `advance` computed

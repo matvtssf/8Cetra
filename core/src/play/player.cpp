@@ -142,6 +142,16 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   for (auto& g : gainOverride_) g.store(-1, std::memory_order_relaxed);
   for (auto& p : panOverride_) p.store(-1, std::memory_order_relaxed);
   sampleRate_ = options.sampleRate;
+  // TELL THE CHIP THE RATE THE CALLER ACTUALLY CONSUMES. The ADSR envelope and the noise frame step
+  // are hardware WALL-CLOCK quantities, so the chip clocks its native 44100 Hz against this rate rather
+  // than ticking once per output frame. Without it a 48000 Hz caller renders envelopes against a chip
+  // that believes it is being read at 44100, and every ADSR segment is out by 48000/44100 = 8.81%.
+  //
+  // It is a no-op for the 44100 callers (psfinfo, the tests, the PlayerOptions default) because
+  // `spu::kDefaultOutputRate` is already 44100 - measured, not assumed. `oversample` is deliberately
+  // NOT set here: `kDefaultOversample` is already 2, so the line would be a no-op too, and hard-coding
+  // it would remove the chip's only switch for turning oversampling off.
+  chip_.outputRate = options.sampleRate;
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
   modulation_.assign(trackCount, Modulation{});
@@ -254,13 +264,96 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   for (std::size_t t = 0; t < trackCount; ++t) {
     const auto& events = sequence.tracks[t].events;
     std::vector<Event>& out = expanded[t];
-    std::function<void(std::size_t, std::size_t, std::int32_t, std::size_t, bool)> expand =
-        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth, bool finalPass) {
+    // The LoopUntil closing the LoopStart at `i`, searching only as far as `limit`, so a nested search
+    // cannot escape the body it is looking inside.
+    const auto matchingC9 = [&](std::size_t i, std::size_t limit) -> std::size_t {
+      int nest = 0;
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        if (events[j].opcode == 0xC8) {
+          ++nest;
+        } else if (events[j].opcode == 0xC9) {
+          if (nest == 0) return j;
+          --nest;
+        }
+      }
+      return limit;
+    };
+    const auto countOf = [&](std::size_t c9) {
+      return events[c9].operand == 0 ? 256 : events[c9].operand;
+    };
+
+    // The real tick length of events[begin,end), whose decoded ends sit at `originTick` and `endTick`.
+    //
+    // Two readings were wrong before this one, and both are worth recording:
+    //   * the DECODED span alone (`endTick - originTick`) is only the first pass, so a counted loop
+    //     nested inside the body made the outer passes overlap;
+    //   * summing the events' `deltaTime` instead gave the right answer for every real sequence, but
+    //     it broke a synthetic one whose ticks and deltas disagree - and a test fixture that disagrees
+    //     with itself is not a reason to change the formula, it is a reason not to depend on the
+    //     disagreement. The decoded SPAN is what a region's length means, so it is the base here, and
+    //     each nested counted loop replaces its own first pass with its repeats.
+    std::function<std::int64_t(std::int32_t, std::int32_t, std::size_t, std::size_t, std::size_t)>
+        realSpan = [&](std::int32_t originTick, std::int32_t endTick, std::size_t begin,
+                       std::size_t end, std::size_t depth) -> std::int64_t {
+      std::int64_t total = static_cast<std::int64_t>(endTick) - originTick;
+      std::size_t k = begin;
+      while (k < end) {
+        if (events[k].opcode == 0xC8 && depth < 4) {
+          const std::size_t m = matchingC9(k, end);
+          if (m < end) {
+            const std::int64_t nestedDecoded =
+                static_cast<std::int64_t>(events[m].tick - events[k].tick);
+            total += static_cast<std::int64_t>(countOf(m)) *
+                         realSpan(events[k].tick, events[m].tick, k + 1, m, depth + 1) -
+                     nestedDecoded;
+            k = m + 1;
+            continue;
+          }
+        }
+        ++k;
+      }
+      return total;
+    };
+
+    // Where a walk stopped: the shift in force there, and - when a taken 0xF0 sent control outside the
+    // region - the event it landed on, because the caller has to resume THERE.
+    struct WalkEnd {
+      std::int32_t shift = 0;
+      std::size_t resumeAt = 0;
+      bool jumped = false;
+    };
+
+    // ---- THE SHIFT HAS TO BE CARRIED PAST THE LOOP -------------------------------------------
+    //
+    // This walk used to leave `shift` untouched where a loop ended, and that FOLDED THE TIMELINE: the
+    // events after a LoopUntil were emitted at the ENCLOSING pass's shift, i.e. earlier than events the
+    // loop had already emitted. Measured over the FF7 set, 62 of 90 songs produced a track whose events
+    // went backwards in time - 102a in 14 of its 16 tracks, with a worst step of 9928 ticks, and 414
+    // Jenova Absolute at 14640. That is what "desyncs and does not match the original" is.
+    //
+    // The reference settles what the shift must be: VGMTrans' `EVENT_LOOP_UNTIL` sets
+    // `curOffset = loop_begin_loc[loop_layer]` and RE-READS the body, and every pass runs its note and
+    // rest deltas through `addTime()`. So when the counter finally reaches `count`, the code after the
+    // LoopUntil continues from where the LAST pass stopped, not from where the enclosing pass was.
+    // Returning the shift in force at the end of a region IS that quantity, and it composes through
+    // nesting without needing a second address space.
+    //
+    // Two consequences that are part of the same rule rather than separate fixes:
+    //   * the body length used for the pass step is its length in the EXPANDED timeline (spanLength),
+    //     so a nested loop inside a body pushes the outer passes apart instead of overlapping them;
+    //   * a taken 0xF0 is a JUMP, and a jump takes no time. Its destination happens at the same instant
+    //     as the branch, so the decoded time between the branch and the destination did NOT elapse and
+    //     has to come off the shift the destination is emitted with. Without that, 102a's single 0xF0
+    //     left its track's tail 192 ticks late and its loop point 192 ticks off every other track's -
+    //     which is how the remaining error was found.
+    std::function<WalkEnd(std::size_t, std::size_t, std::int32_t, std::size_t, bool)> expand =
+        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth,
+            bool finalPass) -> WalkEnd {
           std::size_t i = begin;
           while (i < end && out.size() < kMaxUnrolledEvents) {
             const Event& e = events[i];
             // 0xF0 LoopBranch IS TAKEN ON THE FINAL PASS, and ours was grouped with 0xEF - the
-            // CPU-conditional, which really is skipped. See docs/12 12.11 and decodeTrack.
+            // CPU-conditional, which really is skipped. See decodeTrack and docs/11 12.11.
             //
             // It sits INSIDE a 0xC8..0xC9 loop and jumps PAST that loop's own 0xC9, so on every pass
             // but the last the code after it runs, and on the last pass it does not. Playing it anyway
@@ -269,42 +362,71 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             // and 120 Still More Fighting four.
             if (finalPass && e.opcode == 0xF0) {
               // The destination is a BYTE OFFSET and the events carry their own, so it needs no second
-              // address space. A destination outside this body means the body ends here and the caller
-              // carries on past the loop's own C9 - which is exactly where these branches point.
-              std::size_t destination = end;
+              // address space. `events.size()` is the "not found" sentinel, not `end`: a target with no
+              // event on it must not be indexed.
+              std::size_t destination = events.size();
               for (std::size_t k = 0; k < events.size(); ++k) {
                 if (events[k].offset == e.target) {
                   destination = k;
                   break;
                 }
               }
-              if (destination <= i || destination >= end) return;
-              i = destination;
-              continue;
+              if (destination < events.size() && destination > i) {
+                // A JUMP TAKES NO TIME. The destination happens when the branch does.
+                const std::int32_t jumpShift =
+                    shift - static_cast<std::int32_t>(events[destination].tick - e.tick);
+                if (destination < end) {
+                  shift = jumpShift;
+                  i = destination;
+                  continue;
+                }
+                // The destination is outside this body: the body ends here and the caller resumes at the
+                // destination, which is exactly where these branches point.
+                WalkEnd result;
+                result.shift = jumpShift;
+                result.resumeAt = destination;
+                result.jumped = true;
+                return result;
+              }
             }
             if (e.opcode == 0xC8 && depth < 4) {
               // The LoopUntil closing THIS LoopStart: nesting counts, so the first 0xC9 at nest depth
               // zero is the match.
-              std::size_t j = i + 1;
-              int nest = 0;
-              for (; j < end; ++j) {
-                if (events[j].opcode == 0xC8) {
-                  ++nest;
-                } else if (events[j].opcode == 0xC9) {
-                  if (nest == 0) break;
-                  --nest;
-                }
-              }
+              const std::size_t j = matchingC9(i, end);
               if (j < end) {
-                const std::int32_t bodyLength = events[j].tick - e.tick;
-                const int count = events[j].operand == 0 ? 256 : events[j].operand;
-                const std::int32_t reach = shift + static_cast<std::int32_t>(count) * bodyLength;
+                // The body's length in the EXPANDED timeline: its decoded span, with any counted loop
+                // nested inside it replaced by its own repeats.
+                const std::int64_t bodyLength =
+                    realSpan(e.tick, events[j].tick, i + 1, j, depth + 1);
+                const int count = countOf(j);
+                const std::int64_t reach =
+                    static_cast<std::int64_t>(shift) + static_cast<std::int64_t>(count) * bodyLength;
                 if (bodyLength > 0 && reach <= kMaxUnrolledTicks) {
-                  for (int k = 0; k < count; ++k) {
+                  bool jumped = false;
+                  WalkEnd last;
+                  for (int k = 0; k < count && !jumped; ++k) {
                     // Only the LAST pass is the one on which an 0xF0 inside the body is taken.
-                    expand(i + 1, j, shift + static_cast<std::int32_t>(k) * bodyLength, depth + 1,
-                           k == count - 1);
+                    last = expand(i + 1, j, shift + static_cast<std::int32_t>(k * bodyLength),
+                                  depth + 1, k == count - 1);
+                    jumped = last.jumped;
                   }
+                  if (jumped) {
+                    // A taken branch ended the loop early. The destination is where the walk resumes:
+                    // inside this region, carry on here; outside it as well, hand it further up.
+                    if (last.resumeAt < end) {
+                      shift = last.shift;
+                      i = last.resumeAt;
+                      continue;
+                    }
+                    return last;
+                  }
+                  // THE CODE AFTER THE LoopUntil CONTINUES WHERE THE LAST PASS STOPPED. This is the
+                  // line the whole fix is: without it the tail is emitted at the enclosing pass's
+                  // shift and the timeline folds. Verified the other way round: commenting it out
+                  // makes both new checks in tests/playback_window.cpp fail (6 notes by tick 109
+                  // instead of 5, and a loop start of 48 instead of 120). The A/B renders of 102a
+                  // differ, so the fix reaches the audio path.
+                  shift = last.shift;
                   i = j + 1;
                   continue;
                 }
@@ -315,6 +437,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             out.push_back(copy);
             ++i;
           }
+          WalkEnd result;
+          result.shift = shift;
+          return result;
         };
     expand(0, events.size(), 0, 0, false);
   }
@@ -432,21 +557,50 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // byte offset straight to a tick variable and then never read it, so songs played through and
   // stopped. The conversion is the whole point: find the event at each byte offset and take its
   // tick, which is what the player schedules in.
+  //
+  // THE TICK HAS TO COME FROM THE EXPANDED TIMELINE, which is the timeline the cues are scheduled in.
+  // It used to read `sequence.tracks[].events` - the DECODED ticks - and for 102a that is a loop start
+  // of 2160 while the music at that loop point actually happens at 8256: the wrap jumped back 6096
+  // ticks, a minute and a quarter, to a bar the song had already passed. The two timelines differ by
+  // exactly the repeated passes, so a loop point read from the decoded one is wrong in every song that
+  // repeats anything before its loop point.
+  //
+  // Two details that make the lookup exact:
+  //   * a track's loop point can BE a `0xC8 LoopStart`, which the expansion above consumes rather than
+  //     emits, so the probe is the FIRST event at or after it - the body that LoopStart opens;
+  //   * that probe event is then looked up by byte offset in the expanded stream, and the FIRST
+  //     occurrence is the first pass, which is the one the loop restarts at.
   {
     std::optional<std::int32_t> start;
     std::int32_t end = 0;
-    for (const auto& track : sequence.tracks) {
+    for (std::size_t t = 0; t < trackCount; ++t) {
+      const auto& track = sequence.tracks[t];
       if (!track.loops) continue;
       for (const auto& e : track.events) {
-        if (e.offset == track.loopPoint) {
-          start = start ? std::min(*start, e.tick) : e.tick;
+        if (e.offset == track.loopEnd) end = std::max(end, e.tick + std::max(e.duration, 1));
+      }
+      std::uint32_t probe = 0;
+      bool haveProbe = false;
+      for (const auto& e : track.events) {
+        if (e.offset >= track.loopPoint) {
+          probe = e.offset;
+          haveProbe = true;
+          break;
         }
-        if (e.offset == track.loopEnd) {
-          end = std::max(end, e.tick + std::max(e.duration, 1));
+      }
+      if (haveProbe) {
+        for (const auto& e : expanded[t]) {
+          if (e.offset == probe) {
+            start = start ? std::min(*start, e.tick) : e.tick;
+            break;
+          }
         }
       }
     }
-    if (start && end > *start) {
+    // The guard has to be against the EXPANDED length, for the same reason the tick itself is: a
+    // decoded loopEnd tick and an expanded loopStart tick are in different timelines, and comparing
+    // them dropped the loop entirely for a song whose repeat sits before its loop point.
+    if (start && maxTick > *start) {
       loopStartTick_ = *start;
       // THE LOOP ENDS WHERE THE MUSIC ENDS, NOT WHERE THE LoopUntil SITS.
       //
@@ -957,6 +1111,12 @@ void Player::applyRewind() noexcept {
     voice.loop = chip::spu::LoopState{};
     voice.hasSamples = false;
   }
+  // AND THE OUTPUT STAGE. It is NOT per-voice - the decimation delay line, the chip clock's carried
+  // remainder and the noise shift register still hold samples from the pass that just ended, so a
+  // replay of the same span is not identical to the first play. Measured: 58 samples differed between
+  // a play and a replay without this, 0 with it. It deliberately does not reset the voices, which made
+  // the replay worse (232 samples) rather than better.
+  chip_.resetRenderState();
 }
 
 void Player::applyModulationCue(const Cue& cue) noexcept {
@@ -1459,6 +1619,12 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
     voice.loop = chip::spu::LoopState{};
     voice.hasSamples = false;
   }
+  // AND THE OUTPUT STAGE, which is NOT per-voice: the decimation delay line, the chip clock's carried
+  // remainder and the noise shift register hold samples from the pass that just ended. Without this
+  // call a loop wrap replays about 0.33 ms of the previous pass - measured as 58 samples that differ
+  // between a first play and a replay of the same pass, and 0 with it. As in applyRewind it resets the
+  // output stage only; resetting the voices too made the replay worse, 232 samples instead of 58.
+  chip_.resetRenderState();
 
   // Restore the per-track state that was in force AT THE LOOP POINT, not the song's initial state.
   // Half the songs loop from a point that is not tick 0, so replaying the state-setting cues up to

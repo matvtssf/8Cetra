@@ -1,8 +1,9 @@
 // Akao Sequencer — SPU voice pipeline and 24-voice mixer.
 //
 // The chain of operations and its saturation points are documented in spu_voice.h. Everything here
-// is integer arithmetic: no floating point is used anywhere in the mixer, so bit-identical output
-// across runs and machines is a property of the code rather than a hope (dossier NFR-2, §4.7).
+// is integer arithmetic: no floating point is used anywhere in the mixer — including the decimation
+// filter, whose coefficients are Q20 integers — so bit-identical output across runs and machines is
+// a property of the code rather than a hope (dossier NFR-2, §4.7).
 
 #include "akseq/chip/spu_voice.h"
 
@@ -30,6 +31,44 @@ namespace {
   if (level > 0x7FFF) return 0x7FFF;
   if (level < -0x8000) return -0x8000;
   return level;
+}
+
+// Stages 5 and 6 of the documented chain: the per-voice sum saturates, then the main volume is
+// applied. Shared by mixFrame() and by render() so the two cannot drift apart, and test_spu_mixer
+// asserts that render() at oversample 1 reproduces mixFrame() exactly.
+[[nodiscard]] Frame mixChain(std::int32_t left, std::int32_t right, const ChipState& state) noexcept {
+  Frame frame;
+  frame.left = saturate16(applyVolume(saturate16(left), state.mainVolumeLeft));
+  frame.right = saturate16(applyVolume(saturate16(right), state.mainVolumeRight));
+  return frame;
+}
+
+// One internal tick of the whole voice array.
+//
+// Pitch and the envelope are clocked at DIFFERENT rates, and that is the point of spu_rate.h: the
+// pitch counter moves once per internal tick (a step of step/oversample source samples, so that
+// `oversample` internal ticks equal one output tick), while the envelope is clocked by the chip's own
+// 44100 Hz clock, which does not follow the output rate at all.
+void tickVoices(ChipState& state, unsigned oversample, unsigned internalRate) noexcept {
+  for (std::size_t index = 0; index < state.voices.size(); ++index) {
+    Voice& voice = state.voices[index];
+    if (!voice.on) continue;
+    std::uint16_t step = voice.pitch;
+    // PMON: this voice's step is scaled by the one below it, whose post-envelope value was sampled
+    // earlier in this same tick (render() samples every voice before it advances any of them), so
+    // the modulator is not one tick stale.
+    if (voice.pitchModulation && index > 0) {
+      step = modulatedStep(voice.pitch, state.voices[index - 1].lastVolume);
+    }
+    voice.advanceTick(state.ram, step, oversample);
+  }
+
+  const unsigned nativeTicks = state.nativeClock.tick(internalRate);
+  if (nativeTicks == 0) return;
+  for (Voice& voice : state.voices) {
+    if (!voice.on) continue;
+    for (unsigned t = 0; t < nativeTicks; ++t) voice.envelope.tick();
+  }
 }
 
 }  // namespace
@@ -74,12 +113,20 @@ std::uint8_t Ram::read(std::uint32_t address) const noexcept {
 }
 
 void Voice::keyOn(const Ram& ram) noexcept {
-  (void)ram;  // RAM is read lazily by advancePitch(); key on only resets state and seeks.
+  (void)ram;  // RAM is read lazily by advanceTick(); key on only resets state and seeks.
   currentBlock = startBlock;
   pitchCounter.reset();
   history = History{};
   hasSamples = false;
   sampleIndex = 0;
+  // The interpolation window's three pre-block samples are CLEARED on key on, not inherited from
+  // whatever the voice played last. DuckStation does the same and says why: leaving the previous
+  // note's samples there "fixes clicks in audio in Breath of Fire III" — i.e. not clearing them
+  // causes clicks. Only three samples are affected, but they are the first three of the note.
+  preHistory = {0, 0, 0};
+  blockTail = {0, 0, 0};
+  hasBlockTail = false;
+  lastVolume = 0;
   // key on clears ENDX and the mute latch, but NOT the repeat address.
   //
   // On hardware the repeat-address register is a plain register that persists across key-ons; the
@@ -97,27 +144,30 @@ void Voice::keyOn(const Ram& ram) noexcept {
 void Voice::nextBlock() noexcept {
   const LoopControl control = applyLoopFlags(block, currentBlock, loop);
   currentBlock = control.nextBlock;
-  if (control.muteVoice) {
+  // End+Mute is IGNORED while the voice is in noise mode: the waveform does not come from the ADPCM
+  // data, so the flags cannot end the note. The hardware still decodes, and DuckStation's
+  // SampleVoice states it as "End+Mute flags are ignored when noise is enabled".
+  if (control.muteVoice && !noise) {
     envelope.forceOff();
     on = false;
   }
   hasSamples = false;
 }
 
-// The most whole samples one output sample can move the voice: the step is clamped to 0x4000 and the
+// The most whole samples one internal tick can move the voice: the step is clamped to 0x4000 and the
 // counter's whole part is `counter >> 12`, so 0x4000 >> 12 == 4. Four block boundaries at most.
 inline constexpr std::uint32_t kMaxAdvancePerSample = 4;
 
-void Voice::advancePitch(const Ram& ram) noexcept {
+void Voice::advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample) noexcept {
   // Invariant on entry: the voice sits inside `currentBlock` with `sampleIndex` in [0, 27], or has
-  // no decoded block yet. A legal step moves the counter by at most 0x4000, i.e. four whole samples,
-  // so at most four block boundaries can be crossed in one call.
+  // no decoded block yet. A legal step moves the counter by at most 0x4000 whole samples per output
+  // tick, so at most four block boundaries can be crossed in one call.
   if (!hasSamples) {
     decodeCurrentBlock(ram);
     sampleIndex = 0;
   }
 
-  std::uint32_t moved = pitchCounter.advance(pitch);
+  std::uint32_t moved = pitchCounter.advanceTick(step, oversample);
   // DEFENSIVE, and it has earned its place. `advance` returns a delta that this loop trusts to be
   // small - the whole loop is bounded by it. It returned about 2^20 once, when the pitch counter
   // wrapped at 32 bits, and this loop then decoded a million ADPCM blocks inside a SINGLE output
@@ -146,50 +196,81 @@ void Voice::advancePitch(const Ram& ram) noexcept {
 }
 
 void Voice::decodeCurrentBlock(const Ram& ram) noexcept {
+  // The interpolator reads three samples BEHIND the block's first sample, so the tail of the block
+  // being left has to be visible. Keeping it is what stops a hard step at every block boundary: at
+  // unity pitch a 16-byte block lasts 28 output samples, so without this the leading three samples
+  // of every block would interpolate against zero — 1575 discontinuities a second.
+  preHistory = hasBlockTail ? blockTail : std::array<std::int16_t, 3>{0, 0, 0};
+
   const std::size_t base = (static_cast<std::size_t>(currentBlock) * kBlockBytes) % ram.size();
   std::array<std::uint8_t, kBlockBytes> raw{};
   for (std::size_t i = 0; i < kBlockBytes; ++i) {
     raw[i] = ram.bytes[(base + i) % ram.size()];
   }
   decodeBlock(raw.data(), block, history);
+
+  blockTail = {block.samples[kSamplesPerBlock - 3], block.samples[kSamplesPerBlock - 2],
+               block.samples[kSamplesPerBlock - 1]};
+  hasBlockTail = true;
   hasSamples = true;
 }
 
-std::int32_t mixVoiceLeft(const Voice& voice) noexcept {
+std::int32_t mixVoiceLeft(const Voice& voice, std::int32_t noiseSample) noexcept {
   if (!voice.audible()) return 0;
-  return applyVolume(voice.rendered(), voice.volumeLeft.level);
+  return applyVolume(voice.rendered(noiseSample), voice.volumeLeft.level);
 }
 
-std::int32_t mixVoiceRight(const Voice& voice) noexcept {
+std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample) noexcept {
   if (!voice.audible()) return 0;
-  return applyVolume(voice.rendered(), voice.volumeRight.level);
+  return applyVolume(voice.rendered(noiseSample), voice.volumeRight.level);
 }
 
 Frame mixFrame(const ChipState& state) noexcept {
+  const std::int32_t noiseSample = state.noise.sample();
   std::int32_t left = 0;
   std::int32_t right = 0;
   for (const Voice& voice : state.voices) {
-    left += mixVoiceLeft(voice);
-    right += mixVoiceRight(voice);
+    left += mixVoiceLeft(voice, noiseSample);
+    right += mixVoiceRight(voice, noiseSample);
   }
-  // Stage 5: the per-voice sum saturates to int16 before the main volume is applied.
-  Frame frame;
-  frame.left = saturate16(applyVolume(saturate16(left), state.mainVolumeLeft));
-  frame.right = saturate16(applyVolume(saturate16(right), state.mainVolumeRight));
-  return frame;
+  return mixChain(left, right, state);
 }
 
 void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
-  for (std::size_t frame = 0; frame < frames; ++frame) {
-    const Frame mixed = mixFrame(state);
-    out[frame * 2] = mixed.left;
-    out[frame * 2 + 1] = mixed.right;
+  const unsigned oversample = normalizeOversample(state.oversample);
+  state.decimator.ensureConfigured(oversample);
+  const unsigned outputRate = state.outputRate == 0 ? kSpuNativeRate : state.outputRate;
+  const unsigned internalRate = outputRate * oversample;
 
-    for (Voice& voice : state.voices) {
-      if (!voice.on) continue;
-      voice.advancePitch(state.ram);
-      voice.envelope.tick();
+  for (std::size_t frame = 0; frame < frames; ++frame) {
+    for (unsigned sub = 0; sub < oversample; ++sub) {
+      // 1. Sample every voice where it currently sits and mix. This is the same arithmetic as
+      //    mixFrame(), plus the `lastVolume` update that pitch modulation reads: PMON scales the
+      //    voice ABOVE by the value of the voice BELOW sampled on this same tick, so the cache has
+      //    to be refreshed here rather than one tick late.
+      const std::int32_t noiseSample = state.noise.sample();
+      std::int32_t left = 0;
+      std::int32_t right = 0;
+      for (Voice& voice : state.voices) {
+        voice.lastVolume = voice.rendered(noiseSample);
+        if (!voice.audible()) continue;
+        left += applyVolume(voice.lastVolume, voice.volumeLeft.level);
+        right += applyVolume(voice.lastVolume, voice.volumeRight.level);
+      }
+      const Frame mixed = mixChain(left, right, state);
+      // Exactly `oversample` pushes happen per output frame, so the last one always completes a
+      // frame and left()/right() are valid when the loop below reads them.
+      (void)state.decimator.push(mixed.left, mixed.right);
+
+      // 2. One internal tick of pitch and envelope.
+      tickVoices(state, oversample, internalRate);
+
+      // 3. The noise generator is a chip-wide unit and steps once per SPU output frame, after the
+      //    voices have read it — so every noise voice in one frame reads the same value.
+      state.noise.tick();
     }
+    out[frame * 2] = state.decimator.left();
+    out[frame * 2 + 1] = state.decimator.right();
   }
 }
 
@@ -200,6 +281,8 @@ Frame ChannelMixer::mix() const noexcept {
     left += applyVolume(input.left, input.volumeLeft);
     right += applyVolume(input.right, input.volumeRight);
   }
+  // Stages 5 and 6 are the same two operations mixChain() performs; this struct carries its own
+  // volume pair rather than a ChipState, so it spells them out here.
   Frame frame;
   frame.left = saturate16(applyVolume(saturate16(left), mainVolumeLeft));
   frame.right = saturate16(applyVolume(saturate16(right), mainVolumeRight));

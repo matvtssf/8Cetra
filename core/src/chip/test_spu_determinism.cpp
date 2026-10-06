@@ -119,9 +119,26 @@ int main() {
     }
 
     // The sentinel must be gone: every sample was written by the render.
+    //
+    // A bare value comparison is NOT enough, and this check caught itself being wrong: 0x1234 is a
+    // legal 16-bit audio sample, and the busy state below happens to emit exactly 4660 at one index,
+    // so the naive version reported "1 unwritten" while the render was in fact complete. A surviving
+    // sentinel is therefore re-rendered into a ZERO-filled buffer: it was not written only if the
+    // zero-filled render disagrees at that index.
+    std::vector<std::int16_t> reference(kFrames * 2, 0);
+    ChipState referenceState = makeBusyState();
+    akseq::chip::spu::render(referenceState, reference.data(), kFrames);
     int unwritten = 0;
-    for (std::int16_t value : outA) {
-      if (value == 0x1234 || value == -0x1234) ++unwritten;
+    int sentinelCoincidences = 0;
+    for (std::size_t i = 0; i < outA.size(); ++i) {
+      if (outA[i] != 0x1234 && outA[i] != -0x1234) continue;
+      ++sentinelCoincidences;
+      if (outA[i] != reference[i]) ++unwritten;
+    }
+    if (sentinelCoincidences != 0) {
+      std::printf("    %d sample(s) coincide with the sentinel; %d of those the zero-filled render "
+                  "disagrees with (i.e. genuinely unwritten)\n",
+                  sentinelCoincidences, unwritten);
     }
     AKSEQ_CHECK_EQ(unwritten, 0);
 

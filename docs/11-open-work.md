@@ -100,43 +100,58 @@ after the fix
 `tests/playback_window.cpp` now carries the invariant as a check, and `psfinfo --loops` prints the same
 number with `(must be 0)` beside it so a regression is visible rather than inferred.
 
-### What is still open here
+### CORRECTED: the `0xC9` count is NOT "always absent" — that table was measured from the wrong field
 
-**The `0xC9` count is SETTLED, and the answer is uncomfortable.** Measured across the whole set:
+The table that stood here read:
 
 ```
 0xC9 LoopUntil events: 387
   operand 0x0: 387        every single one
 ```
 
-The decoder reads `operand == 0 ? 256 : operand`, and the MML convention is that a repeat bracket with
-**no number** means "loop forever". So `0` is not a count of zero and not a count of 256: it is **no
-count given**, i.e. the body repeats indefinitely and the music after the `LoopUntil` is reached only
-after the loop is abandoned.
+**It is wrong, and it is wrong in the most expensive way: a mis-measurement that agreed with itself 387
+times.** The census printed `target`, which is always `0` for a `0xC9` — a LoopUntil carries a COUNT, not
+a jump address — and the zero was read as "no count given". It was then propagated into the expansion's
+design and into the loop model below, three rounds of reasoning standing on a column of zeros.
 
-**That means the tail is normally unreachable in the driver**, and this project's loop model is a
-deliberate divergence from it:
+MEASURED CORRECTLY (2026-10-06, `tests/diag_song.cpp`, all 90 files):
 
-| | first pass | then repeats |
+```
+0xC9 LoopUntil events: 1225
+  with a real, non-zero count: 1225      every single one
+  counts run 2 .. 208
+  102a Opening ~ Bombing Mission alone: 86 events, all 86 with a real count
+  songs with at least one counted loop: 62
+```
+
+So a `0xC9` operand is a real repeat count, `0` means 256 as the format says, and **no FF7 song carries
+"no count given"**. The MML "a bracket with no number means loop forever" reading has no evidence behind
+it in this set. `tools/psfinfo/main.cpp:471` already carried a comment admitting the field confusion;
+the numbers above are the corrected measurement.
+
+**What the wrong number cost.** The count is what tells the player how many times a body repeats, so this
+is load-bearing. See 12.12: the expansion repeated each body `count` times but never carried the shift
+past the loop, which folded the timeline in 62 of the 90 songs.
+
+### The loop model, corrected
+
+The old text here argued that the tail after a `LoopUntil` is "normally unreachable in the driver" and
+that playing the whole sequence once and then looping from the `LoopStart` was a deliberate divergence.
+With real counts that reading is gone: the driver repeats the body `count` times and **then continues at
+the code after the `LoopUntil`**, which is why that code exists at all.
+
+| | first pass | then |
 |---|---|---|
-| strict driver model | intro, body forever — the tail is never reached | body |
-| **this project** | **the whole sequence, tail included** | body, from the `LoopStart` |
+| driver (VGMTrans `EVENT_LOOP_UNTIL`) | repeats the body `count` times | continues after the `LoopUntil` |
+| **this project** | the same | the same, then loops from the song's loop point at the end |
 
-The divergence is deliberate and the reasoning is on the record: the user reported that *"some music
-doesn't play correctly because the sequence goes out of sync"*, and the original code rewound at the
-`LoopUntil` tick **on the first pass**, so everything after it was never heard at all. Playing the whole
-sequence once and then looping from the `LoopStart` skips nothing. A strict driver model would skip the
-tail by design.
+**Inline repeats ARE unrolled**, and always were — the expansion in `Player` repeats the body `count`
+times before the cues are built. What it did not do was advance the timeline past the loop, so the events
+after a `LoopUntil` were scheduled EARLIER than events the loop had already emitted. That is fixed;
+docs/11 12.12 has the measurement and the rule.
 
-**If a listener ever says a song has a section the game never plays, this is why, and this is where to
-change it.** The alternative is to rewind at the `LoopUntil` tick on every pass including the first,
-which is what the code did before round 69.
-
-**Inline repeats are still not unrolled.** If a `0xC8`/`0xC9` pair encloses a phrase that should play N
-times before the music continues, the player loops from the repeat point instead. With the count
-measured as "no count given" everywhere, no FF7 song asks for a finite N — so this is not currently a
-defect, but it would be for any game that does. **Do not build the repeat-count UI**: there is no count
-to show.
+**The repeat-count UI is therefore buildable**: there are 1225 counts to show, 2..208. The note below
+said not to build it because "there is no count to show" — that was the mis-measurement talking.
 
 ## 11.3 A song that rendered 200 times slower than the others — **FIXED**
 

@@ -290,24 +290,34 @@ correct times.
 `0xC8 LoopStart` opens a repeat, `0xC9 LoopUntil` closes it, and `0xCA LoopAgain` repeats twice. The
 decoder keeps a four-deep stack of `loopBegin`/`loopCounter` per layer, so loops nest.
 
-**The `0xC9` operand is a repeat count, and in this set it is always absent.** Measured over all 90
-songs:
+**The `0xC9` operand is a repeat count, and it is a REAL count everywhere in this set.** This section
+used to record the opposite — "always absent, 387 of 387 operand 0" — and that table was wrong:
 
 ```
-0xC9 LoopUntil events: 387
-  operand 0x0: 387
+WRONG (what this section said)         RIGHT (measured 2026-10-06, tests/diag_song.cpp)
+0xC9 LoopUntil events: 387             0xC9 LoopUntil events: 1225
+  operand 0x0: 387                        with a real non-zero count: 1225   every one
+                                          counts run 2 .. 208
+                                          102a alone: 86 events, all 86 real
 ```
 
-The decoder maps `0 -> 256`. The MML convention is that a bracket with no number means "loop forever",
-so `0` should be read as **no count given** rather than as 256 specifically: the body repeats
-indefinitely and any code after the `LoopUntil` is reached only if the loop is abandoned.
+**The old census printed `target`, which is always 0 for a `0xC9`, and read the zero as "no count".** A
+measurement that cannot show the number you need is not a measurement — and because it agreed with itself
+387 times it looked like evidence. It was then propagated into the player's loop expansion and into the
+loop model in docs/11 11.2, which is how one mis-read field became three rounds of wrong reasoning.
+`tools/psfinfo/main.cpp:471` already records the field confusion.
+
+So `0` means 256 as the format says, the MML "a bracket with no number means loop forever" reading has no
+evidence in this set, and the code after a `LoopUntil` IS reached once the body has repeated `count`
+times — which is what the player does.
 
 **The decoder deliberately does not unroll the body.** Re-emitting its events would give them the same
 byte offsets, and gate G2 requires a track's event offsets to strictly increase — the gate caught
 exactly that when it was tried. An editor also needs each byte to appear once. So the repeat is treated
 as a **playback** fact and recorded on the track: `Track::loops`, `Track::loopPoint` (the byte offset of
-the `0xC8`) and `Track::loopEnd` (the byte offset of the `0xC9`). The player maps both through the event
-list to ticks.
+the `0xC8`) and `Track::loopEnd` (the byte offset of the `0xC9`). The player unrolls it before building
+cues, and carries the accumulated shift past the `LoopUntil` — without that the timeline folds, which was
+the "completely broken" 102a report. See docs/11 12.12 and `tests/playback_window.cpp`.
 
 `tests/playback_window.cpp` asserts this, and `docs/11` §11.2 records where the project's loop model
 deliberately diverges from a strict driver reading, and why.

@@ -1,13 +1,14 @@
 // Akao Sequencer — PlayStation SPU voice and 24-voice mixer.
 //
 // A Voice is the whole per-voice pipeline in the hardware's order: fetch a 16-byte block from sound
-// RAM, decode it with the previous two samples as filter history, read the current decoded sample,
-// multiply by the envelope, multiply by the per-voice left/right volume, and move the pitch
-// counter. The Spu owns 24 voices, a main volume pair, and the mixdown.
+// RAM, decode it with the previous two samples as filter history, read the current decoded sample
+// through the 4-point Gaussian interpolator, multiply by the envelope, multiply by the per-voice
+// left/right volume, and move the pitch counter. The Spu owns 24 voices, a main volume pair, and the
+// mixdown.
 //
 // Order of operations (established — it is what makes saturation behaviour testable):
 //   1. level  = envelope level (0..7FFFh)
-//   2. sample = decoded sample <<12 >>shift ... (int16)
+//   2. sample = gauss-interpolated decoded sample (or the chip's noise generator, when NON is set)
 //   3. voice  = applyVolume(sample, level)                  -> clamped to int16
 //   4. left   = applyVolume(voice, voiceVolumeLeft)         -> clamped to int16
 //   5. sum    = sum of left/right over the 24 voices        -> clamped to int16
@@ -25,6 +26,17 @@
 //   * The interpretation used here (sign-extend the 15 bits, keep the full int16 magnitude in the
 //     internal level) is the one hardware-tested emulators agree on, and it makes +3FFFh unity
 //     gain, but it is *our* reading of a self-inconsistent source.
+//
+// HARDWARE FEATURES IMPLEMENTED HERE, AND WHERE THEY LIVE
+//   * Gaussian interpolation — spu_gauss.h, consumed by Voice::interpolated().
+//   * Noise (NON) — spu_noise.h. The generator is chip-wide (it is SPUCNT's noise clock, not a
+//     per-voice one); a voice opts in with `noise`.
+//   * Pitch modulation (PMON) — Pitch::modulatedStep() in spu_pitch.h; a voice opts in with
+//     `pitchModulation` and is modulated by the voice below it.
+//   * Output rate and oversampling — spu_rate.h / spu_decimate.h, driven by ChipState::outputRate
+//     and ChipState::oversample.
+//   * Volume sweep mode, and the SPU's FM mode, are still not implemented and are documented as
+//     such where the registers are decoded.
 
 #pragma once
 
@@ -36,7 +48,11 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_adsr.h"
+#include "akseq/chip/spu_decimate.h"
+#include "akseq/chip/spu_gauss.h"
+#include "akseq/chip/spu_noise.h"
 #include "akseq/chip/spu_pitch.h"
+#include "akseq/chip/spu_rate.h"
 
 namespace akseq::chip::spu {
 
@@ -80,6 +96,11 @@ struct Voice {
   EnvelopeRegister adsrRegister{};           // 1F801C08h/0Ah
   VoiceVolume volumeLeft{};
   VoiceVolume volumeRight{};
+  // NON, 1F801D94h/96h: replace this voice's waveform with the chip's noise generator.
+  bool noise = false;
+  // PMON, 1F801D90h/92h: modulate this voice's step by the voice below it. Bit 0 is unused on
+  // hardware (voice 0 has no predecessor) and is ignored by ChipState::setPitchModulationMask.
+  bool pitchModulation = false;
 
   // --- running state ---
   Envelope envelope{};
@@ -91,6 +112,19 @@ struct Voice {
   std::size_t sampleIndex = 0;     // 0..27 within `block`
   bool hasSamples = false;         // `block` holds decoded data for currentBlock
   bool on = false;                 // keyed on and not yet off
+
+  // The three decoded samples that PRECEDE `block`, for the interpolation's leading taps. The
+  // hardware keeps a 31-sample window (3 history + 28 block) and the interpolator reads four
+  // consecutive entries of it; without these three the first three samples of every block would
+  // interpolate against a hard zero and click at every block boundary — 1563 times a second.
+  std::array<std::int16_t, 3> preHistory{};
+  std::array<std::int16_t, 3> blockTail{};  // last 3 decoded samples, becomes preHistory next block
+  bool hasBlockTail = false;
+
+  // The voice's post-envelope value at the most recent rendered tick. This is what PMON feeds to the
+  // voice above: the hardware's VxOUTX, amplitude rather than a filtered sample. render() maintains
+  // it; mixFrame() is a const snapshot and deliberately leaves it alone.
+  std::int32_t lastVolume = 0;
 
   void configure(const EnvelopeRegister& reg_) noexcept { adsrRegister = reg_; envelope.configure(reg_); }
   void setVolume(std::uint16_t left, std::uint16_t right) noexcept {
@@ -109,20 +143,41 @@ struct Voice {
   // Decode the block at currentBlock into `block`, advancing the filter history.
   void decodeCurrentBlock(const Ram& ram) noexcept;
 
-  // Current decoded sample, int16. Interpolation is deliberately absent (see spu_pitch.h).
-  [[nodiscard]] std::int32_t sample() const noexcept {
+  // The decoded sample at the current position, int16, with NO interpolation — what M6 played. Kept
+  // because tests and diagnostics want the raw decoded stream; the audio path uses interpolated().
+  [[nodiscard]] std::int32_t rawSample() const noexcept {
     return static_cast<std::int32_t>(block.samples[sampleIndex]);
+  }
+
+  // The hardware's 4-point Gaussian interpolation of the four most recent decoded samples. This is
+  // what makes a note that is not at an integer pitch ratio sound like hardware instead of like a
+  // stream of hard steps.
+  [[nodiscard]] std::int32_t interpolated() const noexcept {
+    const std::size_t k = sampleIndex;
+    const std::int32_t a = k >= 3 ? static_cast<std::int32_t>(block.samples[k - 3])
+                                 : static_cast<std::int32_t>(preHistory[k]);
+    const std::int32_t b = k >= 2 ? static_cast<std::int32_t>(block.samples[k - 2])
+                                 : static_cast<std::int32_t>(preHistory[k + 1]);
+    const std::int32_t c = k >= 1 ? static_cast<std::int32_t>(block.samples[k - 1])
+                                 : static_cast<std::int32_t>(preHistory[2]);
+    const std::int32_t d = static_cast<std::int32_t>(block.samples[k]);
+    return gaussInterpolate(a, b, c, d, pitchCounter.interpolationIndex());
   }
 
   // Advance the pitch counter by one output sample, decoding further blocks as it crosses them.
   // Leaves the voice positioned on the sample that the *next* output sample will read.
-  void advancePitch(const Ram& ram) noexcept;
+  void advancePitch(const Ram& ram) noexcept { advanceTick(ram, pitch, 1); }
 
-  // Envelope * decoded sample, clamped to int16. Returns 0 when the voice is off or the envelope
-  // level is 0, matching the hardware's "no contribution" case exactly.
-  [[nodiscard]] std::int32_t rendered() const noexcept {
+  // One tick of an internal clock `oversample` times faster than the output clock, stepping by
+  // `step` (the register, or the register after pitch modulation).
+  void advanceTick(const Ram& ram, std::uint16_t step, unsigned oversample) noexcept;
+
+  // Envelope * source sample, clamped to int16. Returns 0 when the voice is off or the envelope
+  // level is 0, matching the hardware's "no contribution" case exactly. `noiseSample` is the chip's
+  // noise generator output (spu_noise.h), used instead of the ADPCM sample when `noise` is set.
+  [[nodiscard]] std::int32_t rendered(std::int32_t noiseSample) const noexcept {
     if (!on || envelope.level == 0) return 0;
-    return applyVolume(sample(), envelope.level);
+    return applyVolume(noise ? noiseSample : interpolated(), envelope.level);
   }
 
   // A voice contributes nothing unless it is on and its envelope is non-zero — the mixer's silent
@@ -142,21 +197,87 @@ struct ChipState {
   std::int32_t mainVolumeLeft = 0;
   std::int32_t mainVolumeRight = 0;
 
+  // --- output configuration (spu_rate.h explains why the chip has a clock of its own) ---
+  unsigned outputRate = kDefaultOutputRate;
+  unsigned oversample = kDefaultOversample;
+
+  // --- chip-wide units the voices share ---
+  NoiseGenerator noise{};
+  std::uint32_t noiseMask = 0;      // NON: one bit per voice, 1F801D94h/96h
+  std::uint32_t pitchModMask = 0;   // PMON: one bit per voice, 1F801D90h/92h
+  NativeClock nativeClock{};
+  Decimator decimator{};
+
   void setMainVolume(std::uint16_t left, std::uint16_t right) noexcept {
     mainVolumeLeft = VoiceVolume::fromRegister(left).level;
     mainVolumeRight = VoiceVolume::fromRegister(right).level;
   }
+
+  // NON: which voices take the noise generator instead of their sample. Bit 0 exists on hardware.
+  void setNoiseMask(std::uint32_t mask) noexcept {
+    noiseMask = mask;
+    for (std::size_t i = 0; i < voices.size(); ++i) voices[i].noise = ((mask >> i) & 1u) != 0;
+  }
+  // PMON: which voices are modulated by the one below. Bit 0 does nothing — voice 0 has no
+  // predecessor — which the hardware expresses by masking bit 0 off the register.
+  void setPitchModulationMask(std::uint32_t mask) noexcept {
+    const std::uint32_t effective = mask & ~1u;
+    pitchModMask = effective;
+    for (std::size_t i = 0; i < voices.size(); ++i)
+      voices[i].pitchModulation = ((effective >> i) & 1u) != 0;
+  }
+  // SPUCNT bits 8..13 (1F801DAAh). Chip-wide, and shared by every noise voice.
+  void setNoiseClock(std::uint32_t value) noexcept { noise.setClock(value); }
+  // One step of the noise generator, exposed for callers that drive the chip a frame at a time.
+  void tickNoise() noexcept { noise.tick(); }
+
+  // Reset the OUTPUT STAGE: the decimation filter's delay line, the chip clock's carried remainder,
+  // and the noise generator's shift register. Nothing else — see below.
+  //
+  // WHY THIS HAS TO EXIST. Before oversampling, the only cross-frame state in the chip was the voices,
+  // so a caller could rewind by resetting the 24 voices and nothing else — and Player::resetToFrame
+  // does exactly that. The decimation filter broke that: it holds tapCount internal samples, so a
+  // rewind that does not come through here replays the previous pass's last 0.33 ms on top of the new
+  // one. Measured: 58 output samples of the first pass survive into a replay in
+  // tests/playback_window.cpp ("rewinding restores the modulation, so a replay is identical"), and
+  // test_spu_rate reproduces the same 58 without needing the player at all.
+  //
+  // WHY THE VOICES ARE NOT TOUCHED, which is not obvious and was learnt by measuring. An earlier
+  // version cleared each voice's interpolation window (preHistory/blockTail/hasBlockTail) and its
+  // pitch-modulation cache here, on the theory that they were "render state" too. That made a replay
+  // WORSE, not better: 232 samples differed instead of 58. Those three fields are derived from the
+  // voice's own decode position, so a caller that restores its voices has them consistent already, and
+  // `Voice::keyOn` clears them for a voice that is re-keyed. Clearing them behind the caller's back
+  // throws away the three samples in front of a block that is already decoded.
+  //
+  // The caller is still responsible for the voices' own state (on, envelope, pitchCounter, history,
+  // loop, hasSamples). Nothing here touches a register: the noise clock, the NON/PMON masks and the
+  // output configuration all persist.
+  void resetRenderState() noexcept {
+    nativeClock.reset();
+    decimator.configure(oversample);
+    noise.resetState();
+  }
 };
 
 // The hardware-clamped chain described at the top of this file.
-[[nodiscard]] std::int32_t mixVoiceLeft(const Voice& voice) noexcept;
-[[nodiscard]] std::int32_t mixVoiceRight(const Voice& voice) noexcept;
+[[nodiscard]] std::int32_t mixVoiceLeft(const Voice& voice, std::int32_t noiseSample = 0) noexcept;
+[[nodiscard]] std::int32_t mixVoiceRight(const Voice& voice, std::int32_t noiseSample = 0) noexcept;
 
-// Mix all 24 voices into one stereo frame with the documented saturating chain.
+// Mix all 24 voices into one stereo frame with the documented saturating chain. A snapshot: it reads
+// where the voices are and does not move them, so it does not update `lastVolume` and therefore does
+// not advance pitch modulation. render() does.
 [[nodiscard]] Frame mixFrame(const ChipState& state) noexcept;
 
-// Render silence-free stereo frames: each output sample ticks every voice's envelope and pitch
-// counter once, then mixes. `out` holds `frames` interleaved L/R int16 pairs.
+// Render `frames` output frames at `state.outputRate`, oversampled by `state.oversample` and
+// decimated with the filter in spu_decimate.h.
+//
+// Each output frame is `oversample` internal ticks. On every internal tick the voices are sampled
+// and mixed, then each voice steps its pitch counter by step/oversample (exactly, with a carried
+// remainder), then the envelope is ticked on the chip's own 44100 Hz clock. The final internal tick
+// of the frame completes one decimated output sample.
+//
+// `out` holds `frames` interleaved L/R int16 pairs.
 void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept;
 
 // Pure-DSP channel mixer: sum already-rendered voice samples with per-voice and main volume, with
@@ -185,3 +306,4 @@ struct ChannelMixer {
 }
 
 }  // namespace akseq::chip::spu
+

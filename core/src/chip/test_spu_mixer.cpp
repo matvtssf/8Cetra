@@ -42,15 +42,30 @@ constexpr std::int32_t kUnityVolumeLevel = 0x7FFE;
 constexpr std::int32_t kTestSample = 28672;
 // applyVolume(kTestSample, unity) = (28672 * 32766) >> 15 = 28670: one applyVolume step, no envelope.
 constexpr std::int32_t kTestSampleAtUnity = 28670;
+
+// The sample the voice hands to the mixer is now the GAUSSIAN-INTERPOLATED one, not the decoded one,
+// so the fixture has to control the interpolation window or these numbers measure the wrong thing.
+// `makeFullScaleVoice` therefore sets the three pre-block samples to the same value as the block, so
+// the window is (v, v, v, v) and the interpolator's contribution is a pure gain. At index 0 the four
+// published weights are 12C7h, 59B3h, 1307h, -1 and they sum to 7F80h, not 8000h — so the gain is
+// 0.998, applied per term with a truncating shift:
+//   (4807*28672)>>15 = 4206, (22963*28672)>>15 = 20092, (4871*28672)>>15 = 4262, (-1*28672)>>15 = -1
+//   interp = 4206 + 20092 + 4262 - 1 = 28559
+// The pre-interpolation fixture value would have been 28672; this is 113 lower, and it is the first
+// number in the chain below. Leaving the pre-block samples ZERO instead (the honest state at the very
+// start of a note) drops the value to about 4261 — a sixth of full scale — and the saturation checks
+// below would then pass without ever reaching the ceiling. That is how this fixture was found wrong.
+constexpr std::int32_t kInterpolatedFullScale = 28559;
 // The same voice carried through the whole documented chain, with the envelope pinned at the ceiling
 // and both the voice and main volumes at the unity level 0x7FFE (32766):
-//   applyVolume(28672, 0x7FFF) = 28671   (envelope)
-//   applyVolume(28671, 0x7FFE) = 28669   (voice volume)  -> contribution to the per-voice sum
-//   applyVolume(28669, 0x7FFE) = 28667   (main volume)   -> the frame, for a single voice
+//   applyVolume(28559, 0x7FFF) = 28558   (envelope)
+//   applyVolume(28558, 0x7FFE) = 28556   (voice volume)  -> contribution to the per-voice sum
+//   applyVolume(28556, 0x7FFE) = 28554   (main volume)   -> the frame, for a single voice
 // The last line is why one full-scale voice comes out 2 LSB below its contribution: the main volume
-// stage multiplies it down again. Mixes of several voices are asserted at the ceiling instead.
-constexpr std::int32_t kTestVoiceContribution = 28669;
-constexpr std::int32_t kTestSingleVoiceFrame = 28667;
+// stage multiplies it down again. Mixes of several voices are asserted at the ceiling instead:
+// 2 * 28556 = 57112, which is past int16 and must clamp rather than wrap.
+constexpr std::int32_t kTestVoiceContribution = 28556;
+constexpr std::int32_t kTestSingleVoiceFrame = 28554;
 constexpr std::int32_t kTestFrameOut = 32765;
 // ChannelMixer applies its per-input volume and then the main volume around a clamped sum, so its
 // ceiling differs by 3 LSB from the Voice path: applyVolume(32767, 0x7FFE) = 32765, then
@@ -86,6 +101,11 @@ Voice makeFullScaleVoice(ChipState& state, std::int32_t sampleValue, bool pinEnv
   voice.setVolume(kUnityVolumeRegister, kUnityVolumeRegister);
   voice.keyOn(state.ram);
   voice.advancePitch(state.ram);  // decode the block so `rendered()` has a sample
+  // Uniform interpolation window: the three samples before this block are the same value as the
+  // block itself (see the kInterpolatedFullScale note above), so the interpolator is a fixed gain and
+  // these checks stay checks of the volume chain.
+  voice.preHistory = {static_cast<std::int16_t>(sampleValue), static_cast<std::int16_t>(sampleValue),
+                      static_cast<std::int16_t>(sampleValue)};
   // Pin the envelope at the ceiling instead of ticking it there.
   //
   // The ticks are deliberately NOT run: the fastest attack needs 4096 ticks to reach 0x7FFF, and the
