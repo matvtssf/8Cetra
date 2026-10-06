@@ -1291,3 +1291,60 @@ modulation cues reach it — so it keeps its `default:` and is deliberately excl
 default as well produced a wall of errors about `Program`, `Adsr`, `Drum` and the notes, which is the
 compiler being right about the wrong switch. The two switches that must be exhaustive are `apply()` and
 `resetToFrame()`, and those are the two the flag now guards.
+
+## 11.18 The gap list ranked by IMPACT, which is not the same as by count
+
+§11.16 ranked the unhandled opcodes by **how many events they carry**. That is a proxy, and this round
+measured what the events actually do — operands, and which songs they occur in. Two entries move a lot.
+
+### 11.18.1 The entire overlay-voice feature is ONE song
+
+| opcode | meaning | events | songs |
+|---|---|---|---|
+| `0xF4` / `0xF5` | OverlayVoiceOn / Off | 5 / 5 | **one** |
+| `0xF6` / `0xF7` | OverlayVolumeBalance / …Fade | 23 / 85 | **one** |
+
+**All 118 events are in `104 Anxious Heart`.** Nothing else in the collection uses the feature at all.
+The opcode is `OverlayVoiceOn primary 84 secondary 83` — a second articulation layered onto the same
+channel — so what that one song is missing is a **whole additional voice**, which is the largest
+remaining audible difference in the set. It is also a much smaller job than "support overlay voices"
+sounds, because there is exactly one song, five on-events, and the balance fades are the same
+run-of-instant-values shape as every other fade here.
+
+### 11.18.2 PanLfo is four songs, not everywhere
+
+| opcode | meaning | events | songs |
+|---|---|---|---|
+| `0xBC` / `0xBD` | PanLfo / PanLfoDepth | 20 / 15 | **4** |
+
+`104`, `209`, `316`, `322` — with `rate 12, type 1` and `value 5`. A panning LFO, and `0xBC`'s shape
+carries a rate and a type, so this is the modulation machinery again rather than a new mechanism.
+
+### 11.18.3 Tuning is 59 events that probably do nothing audible
+
+| opcode | meaning | events | songs |
+|---|---|---|---|
+| `0xD8` | Tuning | 59 | 19 |
+
+The operands are **255, 254, 253, 252, 251** and **1, 0**, with outliers 60 and 196 — i.e. a **signed
+fine detune** clustering at ±1. The unit is not established, but the magnitude bounds the effect
+whatever it is: even the largest value, 60, is 60 parts in 65536 if it is a fraction of the SPU's 16.16
+pitch register — **0.09 cents.** The whole opcode is a sub-cent detune.
+
+**So the honest ranking is not the count ranking.** By count, `Tuning` (59) outranks `PanLfo` (35) and
+the overlay voice looks like four separate items. By what a listener would hear:
+
+| remaining gap | events | songs | likely audible |
+|---|---|---|---|
+| **overlay voice** (`0xF4`–`0xF7`) | 118 | **1** | **a missing layer — the biggest** |
+| **PanLfo** (`0xBC`/`0xBD`) | 35 | 4 | auto-panning |
+| PitchMod (`0xC6`/`0xC7`) | 2 | 1 | real, one event |
+| Tuning (`0xD8`) | 59 | 19 | **sub-cent — effectively none** |
+
+**Every number here reconciles with `psfinfo --histogram`** (F4 5, F5 5, F6 23, F7 85, BC 20, BD 15),
+which is the check that the per-song scan is not inventing or losing events — the mistake §11.14 made.
+
+**This is §11.14's lesson applied one level deeper.** There, an unmeasured limitation looked like a
+defect. Here, a *measured* one is ranked by event count when the question a listener asks is "how much
+of the music would change". Those are different numbers, and only the second one decides what to do
+next.
