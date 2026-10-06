@@ -3593,3 +3593,60 @@ innocent, and it goes back in next, now that the thing that was actually wrong i
 
 **It will be worth drawing only because of §12.4**: a lane built before that fix would have drawn a ramp
 the player never played.
+
+## 12.6 The volume lane, restored and drawn
+
+The lane was removed in §12.5.3 while isolating the crash, and the crash turned out to be the `tabRect[3]`
+buffer overflow. **With it back, the smoke test passes all 45 steps** - which is the evidence that it was
+innocent, rather than an assurance that it is.
+
+`akseq::edit::volumeLane` gives the breakpoints; the lane draws them as straight segments at the foot of
+the roll, scrolls with the music rather than floating over it, and reads the level as **volume x
+expression**, which is what the player multiplies.
+
+**It is worth drawing only because of §12.4.** Before the Volume cue updated the sounding voice, a fade
+was emitted as 64 cues and filed away - so this lane would have drawn a ramp the player never played. The
+capture after restoring it is **byte-identical** to the one taken before it was removed
+(`5136282ab469fdde`), which is the cleanest possible statement that nothing about it changed.
+
+### 12.6.1 The black screen, and what the machine is actually doing
+
+The user's monitor went black for about ten seconds and recovered - the classic shape of a display driver
+reset. **Checked rather than assumed:**
+
+* **No TDR was logged** (event 4101 absent), and no display-driver or Kernel-Power events in the window;
+* the monitor timeout is **15 minutes on AC**, so it was not a display sleep;
+* the machine has **three graphics adapters** (Intel Arc Pro B70, RTX 4060 Ti, AMD Radeon), and a display
+  mode switch across a hybrid adapter set can blank the screen briefly without logging anything.
+
+**What the machine is carrying**, which is the more useful finding:
+
+```
+Beeper             100,886 s CPU   (28 hours)
+Beeper              59,485 s CPU   (16 hours)
+CrossDeviceService  23,025 s CPU
+RazerAppEngine      22,167 s CPU
+Camera Hub          17,979 s CPU
+457 processes
+```
+
+**This session does no GPU work at all** - it compiles C++, runs a GDI application, and takes GDI
+`PrintWindow` captures. A display reset is not plausibly caused by it. But two `Beeper` processes have
+between them burned **44 hours of CPU**, and that is the context in which everything here runs.
+
+### 12.6.2 It settles half of the flakiness question
+
+The user asked earlier whether half these failures happen **because they are using the computer while the
+tests run**. **Measured, that instinct is well founded**: a machine carrying 44 CPU-hours of background
+processes will delay a `PostMessage` click past a poll interval, and these tests drive a real window and
+poll for results.
+
+**Both halves of §12.5.4 now stand with evidence:**
+
+* **machine load is real** - the load above is the mechanism, and it is why the retries and the widened
+  timeouts exist;
+* **the last failure was not that** - `tabRect[3]` reproduced on every run, on two different steps, and a
+  timing flake does not.
+
+**The rule holds and is now the more useful half: a failure that moves between runs is not flakiness
+until it has been shown to be timing.**

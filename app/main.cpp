@@ -2812,7 +2812,84 @@ void drawApp(HWND hwnd, HDC target) {
   // notation is zoomed wider than the pane.
   {
     const int zoom = g_app.notationZoom > 0 ? g_app.notationZoom : 100;
-    RECT vtrack{nota.right - kScrollBarThickness, rollTop, nota.right, nota.bottom - kScrollBarThickness};
+    // ---- THE EFFECT LANE ---------------------------------------------------------------------------
+  //
+  // Volume and expression over time for the selected track, drawn as a band at the foot of the roll.
+  // This is the first effect lane.
+  //
+  // IT IS ONLY WORTH DRAWING BECAUSE OF §12.4. Until the Volume cue was made to update the SOUNDING
+  // voice, a fade was emitted as 64 cues and filed away - so a lane drawn from these breakpoints would
+  // have shown a ramp the player never played. A lane is honest only when the value it draws is a value
+  // the audio uses.
+  //
+  // Drawn above the scrollbars and inside the pane clip, so it scrolls with the music rather than
+  // floating over it - a lane pinned to the window would lie about where a fade happens.
+  {
+    const int laneBottom = nota.bottom - kScrollBarThickness - 4;
+    const int laneTop = laneBottom - 44;
+    if (laneBottom > rollTop + 60) {
+      const int laneLeft = originX + axisW;
+      const int laneRight = nota.right - kScrollBarThickness;
+      RECT band{laneLeft, laneTop, laneRight, laneBottom};
+      HBRUSH bandBrush = CreateSolidBrush(RGB(16, 19, 25));
+      FillRect(target, &band, bandBrush);
+      DeleteObject(bandBrush);
+      HBRUSH edgeBrush = CreateSolidBrush(RGB(46, 54, 70));
+      RECT topEdge{laneLeft, laneTop, laneRight, laneTop + 1};
+      FillRect(target, &topEdge, edgeBrush);
+      DeleteObject(edgeBrush);
+
+      SetTextColor(target, RGB(132, 142, 162));
+      RECT laneLabel{laneLeft + 6, laneTop + 2, laneLeft + 120, laneTop + 16};
+      DrawTextW(target, toWide("Volume").c_str(), -1, &laneLabel,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+      if (g_app.layout.lastTick > 0 && !g_app.volumePoints.empty()) {
+        const double laneTtp = static_cast<double>(g_app.layout.rollWidth) /
+                               static_cast<double>(g_app.layout.lastTick);
+        // Level = volume x expression, which is what the player multiplies. 0..127 in, 0..1 out.
+        const auto levelAt = [](const akseq::edit::VolumePoint& point) {
+          return (static_cast<double>(point.volume) / 127.0) *
+                 (static_cast<double>(point.expression) / 127.0);
+        };
+        const int laneHeight = laneBottom - laneTop - 18;
+        int lastX = 0;
+        int lastY = 0;
+        bool haveLast = false;
+        for (const auto& point : g_app.volumePoints) {
+          const int x = noteScreenX(
+              g_app.layout.marginLeft + static_cast<int>(static_cast<double>(point.tick) * laneTtp));
+          const int y = laneBottom - 2 - static_cast<int>(levelAt(point) * laneHeight);
+          // The segment is filled a column at a time, so it reads as a line at any zoom without a path
+          // API. Guarded on x != lastX: a zero-width segment would divide by zero, and a volume and an
+          // expression arriving on the same tick legitimately produce two points at one x.
+          if (haveLast && x != lastX) {
+            const int fromX = std::min(lastX, x);
+            const int toX = std::max(lastX, x);
+            for (int cx = fromX; cx <= toX; ++cx) {
+              const double along =
+                  static_cast<double>(cx - lastX) / static_cast<double>(x - lastX);
+              const int cy = lastY + static_cast<int>(static_cast<double>(y - lastY) * along);
+              if (cx < laneLeft || cx >= laneRight) continue;
+              RECT dot{cx, cy, cx + 1, cy + 2};
+              HBRUSH line = CreateSolidBrush(RGB(150, 200, 255));
+              FillRect(target, &dot, line);
+              DeleteObject(line);
+            }
+          } else if (!haveLast && x >= laneLeft && x < laneRight) {
+            RECT dot{x, y, x + 1, y + 2};
+            HBRUSH line = CreateSolidBrush(RGB(150, 200, 255));
+            FillRect(target, &dot, line);
+            DeleteObject(line);
+          }
+          lastX = x;
+          lastY = y;
+          haveLast = true;
+        }
+      }
+    }
+  }
+  RECT vtrack{nota.right - kScrollBarThickness, rollTop, nota.right, nota.bottom - kScrollBarThickness};
     const int vcontent = std::max(g_app.layout.rollHeight, 1);
     g_app.notationScrollBar = vtrack;
     (void)drawScrollBar(target, vtrack, std::max(rollViewH, 1), vcontent, g_app.scrollY, false);
