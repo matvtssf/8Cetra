@@ -1216,6 +1216,7 @@ void usage() {
       "                                   set the tempo\n"
       "  psfinfo --edit-note <in> <track> <event> add <key> <out>\n"
       "  psfinfo --edit-note <in> <track> <event> del <out>\n"
+      "  psfinfo --edit-note <in> <track> <event> key <newKey> <out>\n"
       "                                   insert or delete a note\n"
       "\n"
       "DRIVER GROUNDWORK (M3)\n"
