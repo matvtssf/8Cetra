@@ -1586,6 +1586,90 @@ int main() {
     check(slurSecond > slurFirst * 1.2,
           "and it really moved: the second note is well above the first");
   }
+  // --- DO VIBRATO AND TREMOLO ACTUALLY MODULATE THE OUTPUT? ----------------------------------------
+  //
+  // THE QUESTION THE SLUR FAILED. Several checks established that the 0xB4/0xB5 and 0xB8/0xB9 mapping
+  // produces the right spans and the right settings - and NOT ONE OF THEM ASKED WHETHER THE OUTPUT
+  // MOVES. A modulator that is parsed, stored, reported in the UI and never applied would pass every
+  // one of them, which is exactly what the slur did for three rounds.
+  //
+  // Both are measurable from the rendered PCM with no reference to the implementation:
+  //
+  //   vibrato is a PITCH wobble  -> the zero-crossing rate varies between short windows
+  //   tremolo is a LEVEL wobble  -> the RMS varies between short windows
+  //
+  // and each must be essentially STEADY without its modulator, which is the control that makes the
+  // numbers mean anything.
+  {
+    auto renderSustained = [&](int opcode) {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(sustainedSequence(opcode), opts);
+      std::vector<std::int16_t> pcm(44100 * 6 * 2, 0);  // six seconds
+      player.render(pcm.data(), 44100 * 6);
+      return pcm;
+    };
+
+    // Spread of a per-window measure across the steady part of the note, as a fraction of its mean.
+    auto spreadOf = [](const std::vector<std::int16_t>& pcm, bool wantRms) {
+      const std::size_t first = 44100 / 2;  // skip the attack and any modulator delay
+      const std::size_t last = 44100 * 4;
+      const std::size_t windows = 24;
+      const std::size_t step = (last - first) / windows;
+      double lo = 1e30;
+      double hi = -1e30;
+      double sum = 0.0;
+      int used = 0;
+      for (std::size_t w = 0; w < windows; ++w) {
+        const std::size_t from = first + w * step;
+        const std::size_t to = from + step;
+        double value = 0.0;
+        if (wantRms) {
+          double energy = 0.0;
+          for (std::size_t f = from; f < to; ++f) {
+            const double sample = pcm[f * 2];
+            energy += sample * sample;
+          }
+          value = std::sqrt(energy / static_cast<double>(to - from));
+        } else {
+          int crossings = 0;
+          for (std::size_t f = from + 1; f < to; ++f) {
+            const int a = pcm[f * 2];
+            const int b = pcm[(f - 1) * 2];
+            if ((a < 0 && b >= 0) || (a >= 0 && b < 0)) ++crossings;
+          }
+          value = static_cast<double>(crossings);
+        }
+        if (value <= 0.0) continue;
+        lo = std::min(lo, value);
+        hi = std::max(hi, value);
+        sum += value;
+        ++used;
+      }
+      if (used < 4 || sum <= 0.0) return 0.0;
+      return (hi - lo) / (sum / used);
+    };
+
+    const auto plainPcm = renderSustained(0);
+    const auto vibPcm = renderSustained(0xB4);
+    const auto tremPcm = renderSustained(0xB8);
+
+    const double plainPitchSpread = spreadOf(plainPcm, false);
+    const double vibPitchSpread = spreadOf(vibPcm, false);
+    const double plainLevelSpread = spreadOf(plainPcm, true);
+    const double tremLevelSpread = spreadOf(tremPcm, true);
+
+    std::printf("      vibrato pitch spread: %.3f plain, %.3f with vibrato\n", plainPitchSpread,
+                vibPitchSpread);
+    std::printf("      tremolo level spread: %.3f plain, %.3f with tremolo\n", plainLevelSpread,
+                tremLevelSpread);
+
+    check(vibPitchSpread > plainPitchSpread * 2.0 + 0.01,
+          "VIBRATO moves the PITCH: the zero-crossing rate varies far more than an unmodulated note's");
+    check(tremLevelSpread > plainLevelSpread * 2.0 + 0.01,
+          "TREMOLO moves the LEVEL: the RMS varies far more than an unmodulated note's");
+  }
 std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

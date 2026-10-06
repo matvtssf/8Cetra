@@ -3166,3 +3166,43 @@ built rather than the behaviour that was asked for. The user's ear found in one 
 checks could not, and the fix was then a single measurement away.
 
 **When a feature is about a perceptual property, at least one check has to measure that property.**
+
+## 11.55 Vibrato and tremolo DO modulate - measured, because the slur taught me not to assume
+
+§11.54 ended with a rule: **when a feature is about a perceptual property, at least one check has to
+measure that property.** The slur had four green checks and had never worked. Vibrato and tremolo - the
+rest of the same user request - were in exactly the same position: several checks established that the
+`0xB4`/`0xB5` and `0xB8`/`0xB9` mapping produces the right spans and the right settings, and **not one
+asked whether the output moves.**
+
+**A modulator that is parsed, stored, shown in the UI and never applied would pass every one of them.**
+
+Both are measurable from the rendered PCM with no reference to the implementation:
+
+* **vibrato is a pitch wobble** -> the zero-crossing rate varies between short windows;
+* **tremolo is a level wobble** -> the RMS varies between short windows.
+
+Each is compared against the **same note with no modulator**, which is the control that makes the numbers
+mean anything:
+
+| | unmodulated | modulated |
+|---|---|---|
+| vibrato, pitch spread | 0.078 | **0.280** |
+| tremolo, level spread | 0.003 | **0.019** |
+
+**Both move, clearly and by a wide margin, and the control is steady.** `playback_window` is now
+**95 checks**, and two of them are the first that test what vibrato and tremolo *are*.
+
+### 11.55.1 Two honest caveats in those numbers
+
+* **The unmodulated pitch spread is 0.078, not zero.** The zero-crossing estimate is noisy on a real
+  sample - it counts harmonics and noise as well as the fundamental - so the assertion is a *comparison
+  against the control*, not an absolute. That is the same choice §11.54.4 made and for the same reason.
+* **A 0.280 spread is a large pitch movement** for a vibrato that is supposed to be tens of cents. The
+  estimate is crude enough that this may be the estimator rather than the modulator, but **it is worth a
+  look**: the reference rule is that the depth's bit 7 selects +/-50 cents or +/-700 cents, and a
+  +/-700 cent vibrato is a fifth. If the songs are asking for the small depth and getting the large one,
+  that is audible and nobody has checked.
+
+**So three of the four claims in "implement vibrato, tremolo and legato" now have direct evidence, and
+one of them - legato - was fixed this round because the evidence had been missing all along.**
