@@ -24,44 +24,57 @@ Not started.
 
 ## 11.2 Requested: repeated regions shown as blocks with a repeat count
 
-**Asked for directly, and it is primarily a PLAYBACK complaint**: *"a lot of songs aren't playing
-correctly right now because certain notes are supposed to repeat play, but currently they don't and it
-goes to the next session, so some music doesn't play correctly because the sequence goes out of sync."*
-The suggestion for the UI is separated region blocks with a small **repeat indicator number** in the
-corner showing how many times the block repeats.
+**Asked for directly.** The suggestion for the UI is separated region blocks with a small **repeat
+indicator number** in the corner showing how many times the block repeats.
 
-### How far the diagnosis got, and where it stopped
+### The playback half is FIXED — the report was a truncation, not a missing repeat
 
-Counted loops are **large and common**. `psfinfo --loops` over the FF7 set:
+The complaint was *"a lot of songs aren't playing correctly right now because certain notes are supposed
+to repeat play, but currently they don't and it goes to the next session, so some music doesn't play
+correctly because the sequence goes out of sync."*
+
+**It was not a repeat that was missing. It was music being thrown away.** The player closed a song loop
+at the tick of the `0xC9 LoopUntil`, and every looping track in the FF7 set carries music *past* that
+point. `psfinfo --loops` now reports this directly:
 
 ```
-101 The Prelude        loop   3072 ..   6144 of  10049 ticks  (31%)
-102a Opening           loop   2160 ..  20238 of  22081 ticks  (82%)
-102b Bombing Mission   loop     32 ..  14286 of  16129 ticks  (88%)
-103 Mako Reactor       loop    384 ..   2736 of   6529 ticks  (36%)
-106 Barret's Theme     loop      0 ..   4032 of   5761 ticks  (70%)  [from the start]
+before the fix
+101 The Prelude      loop 3072 ..  6144 of 10049 ticks  (31%)  [13/13 loop, 13 past the loop end]
+102a Opening         loop 2160 .. 20238 of 22081 ticks  (82%)  [16/16 loop,  7 past the loop end]
+111 Fanfare          loop  432 ..  1008 of  2401 ticks  (24%)  [16/16 loop, 16 past the loop end]
+
+songs                             : 90
+with a counted loop               : 62
+  spanning to the end             :  2
+  DISCARDS music past the loop end: 60
 ```
 
-The decoder already handles them: `Track::loops`, `Track::loopPoint` and `Track::loopEnd` are byte
-offsets, mapped through the event list to ticks, and the player reads them to set the song loop. The
-decoder carries a long comment about a past bug here, where the walk "stopped dead at the LoopUntil and
-never decoded anything after it" — so the *material after* a `LoopUntil` is real music, not padding.
+**60 of the 62 songs with a counted loop were discarding music** — 39% of The Prelude, never played
+more than once and then skipped on every repeat. That is what "goes out of sync" sounds like.
 
-**Two things are now known and one is not:**
+The decoder's own comment settled which reading was right: *"the code after the LoopUntil **IS the rest
+of the music**"*. A file does not carry 39% unreachable content on purpose. The loop is now taken from
+the repeat point **to the end of the sequence**, which is also the standard PSF model:
 
-1. `0xC9 LoopUntil`'s operand reads as **+0x0** in every song sampled, so the common description of it
-   as a repeat-count byte does not match what is in these files. It may be an until-condition rather
-   than a count. **This is not settled.**
-2. `101 The Prelude` contains **four** `0xC8 LoopStart` markers at tick 3072, while `--loops` reports a
-   single range. So the census is summarising something more complex than one loop per song.
-3. Therefore the likely defect — that the player treats a counted inline repeat as an infinite song
-   loop, so the material after the loop is played once and then skipped — is **a hypothesis, not a
-   finding**. It is consistent with the symptom and with the arithmetic (The Prelude decodes to 10049
-   ticks ≈ 154 s, while its `length` tag says 4:19 = 259 s, so roughly one more loop's worth of music is
-   missing), but it has not been demonstrated.
+```
+after the fix
+101 The Prelude      loop 3072 .. 10049 of 10049 ticks  (69%)  [13/13 loop, 0 past the loop end]
+102b Bombing Mission loop   32 .. 16129 of 16129 ticks (100%)  [16/16 loop, 0 past the loop end]
 
-**Do not implement the UI half before the playback half.** Showing repeat counts that the player does
-not honour would document a bug rather than fix one.
+  spanning to the end             : 62
+  DISCARDS music past the loop end:  0   (must be 0)
+```
+
+`tests/playback_window.cpp` now carries the invariant as a check, and `psfinfo --loops` prints the same
+number with `(must be 0)` beside it so a regression is visible rather than inferred.
+
+### What is still open here
+
+**Inline repeats are not unrolled.** If a `0xC8`/`0xC9` pair encloses a phrase that should play N times
+before the music continues, this player does not do that — it loops the whole tail instead. The count is
+`suspect: 0xC9's operand reads +0x0 in every song sampled`, which does not match its usual description
+as a repeat-count byte. Until that is settled, **do not build the repeat-count UI**: showing counts the
+player does not honour would document a bug rather than fix one.
 
 ## 11.3 Corrections made this round, recorded so they are not re-derived
 

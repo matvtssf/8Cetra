@@ -340,18 +340,20 @@ int main() {
     // position inside the loop instead. The fade used that, and a 268-second export of a real song
     // came out ending at full volume with the fade somewhere in the middle. A window longer than the
     // sequence is exactly the case that wraps.
-    Sequence seq = busySequence(200, 24);
-    // A counted loop over the first two seconds: the Player reads these fields rather than the events.
+    // SIX notes at 24 ticks is 144 ticks, well under the four-second window, so the window outlasts
+    // the song and wraps - which is the point of the check. It was 200 notes
+    // (4800 ticks, ~25 s), which only wrapped because the loop used to close two seconds in; now
+    // that the loop reaches the end of the music, the SONG has to be short for a window to outlast it.
+    Sequence seq = busySequence(6, 24);
+    // A counted loop over the WHOLE song. The Player now extends the loop's end to where the music
+    // stops, because every looping track in the FF7 set carries music past its LoopUntil and closing
+    // the loop there discarded it. This test used to put loopEnd two seconds in and expect a wrap; that
+    // is now precisely the case the player refuses to honour, so the synthetic song loops all of itself
+    // and the point of the check - a window longer than the song wraps - is unchanged.
     Track& track = seq.tracks[0];
     track.loops = true;
     track.loopPoint = track.events.front().offset;
-    for (const auto& e : track.events) {
-      if (e.tick >= 96) {
-        track.loopEnd = e.offset;
-        break;
-      }
-    }
-    if (track.loopEnd == 0) track.loopEnd = track.events.back().offset;
+    track.loopEnd = track.events.back().offset;
 
     akseq::play::PlayerOptions options;
     options.sampleRate = 44100;
@@ -368,6 +370,33 @@ int main() {
 
     const std::size_t loopWraps = player.loopCount();
     check(loopWraps > 0, "the song really did wrap during the render");
+
+    // THE GUARD for the truncation fix. A loopEnd that sits EARLY - which is where every FF7 LoopUntil
+    // sits relative to its music - must not shorten the loop. Before the fix this produced a loop that
+    // discarded everything after the LoopUntil: 39% of The Prelude, and 60 of the 62 songs with a
+    // counted loop. The invariant is that the loop reaches the end of the music.
+    {
+      Sequence early = busySequence(6, 24);
+      Track& t = early.tracks[0];
+      t.loops = true;
+      t.loopPoint = t.events.front().offset;
+      for (const auto& e : t.events) {
+        if (e.tick >= 2) {  // far earlier than the music ends
+          t.loopEnd = e.offset;
+          break;
+        }
+      }
+      if (t.loopEnd == 0) t.loopEnd = t.events.front().offset;
+      akseq::play::Player guarded(early, options);
+      check(guarded.hasLoop(), "a loop with an early LoopUntil is still a loop");
+      std::int32_t musicEnd = 0;
+      for (const auto& e : t.events) {
+        musicEnd = std::max(musicEnd, e.tick + std::max(e.duration, 1));
+      }
+      std::printf("      loop end %d against a music end of %d\n", guarded.loopEndTick(), musicEnd);
+      check(guarded.loopEndTick() >= musicEnd,
+            "an early LoopUntil does not shorten the loop past the end of the music");
+    }
 
     const double beforeFade = rms(pcm, rate * 2, rate * 3);
     const double midFade = rms(pcm, rate * 4 + rate / 4, rate * 4 + rate / 2);

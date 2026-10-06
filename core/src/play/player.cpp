@@ -348,7 +348,24 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
     }
     if (start && end > *start) {
       loopStartTick_ = *start;
-      loopEndTick_ = end;
+      // THE LOOP ENDS WHERE THE MUSIC ENDS, NOT WHERE THE LoopUntil SITS.
+      //
+      // This was `loopEndTick_ = end`, the tick of the 0xC9 that closes the repeat. `psfinfo --loops`
+      // now reports how many looping tracks carry music PAST that tick, and across the whole FF7 set
+      // the answer is all of them:
+      //
+      //   101 The Prelude    loop 3072..6144 of 10049 ticks  [13/13 tracks loop, 13 play past]
+      //   111 Fanfare        loop  432..1008 of  2401 ticks  [16/16 tracks loop, 16 play past]
+      //
+      // So a song loop closing at the LoopUntil discarded everything after it - 39% of The Prelude,
+      // never played more than once and then skipped on every repeat. That is the "songs go out of
+      // sync" report, and it is a truncation rather than a repeat problem.
+      //
+      // The decoder's own comment settles which reading is right: "the code after the LoopUntil IS the
+      // rest of the music". A file does not carry 39% unreachable content on purpose. The loop is
+      // therefore taken from the repeat point to the END of the sequence, which is also the standard
+      // PSF model.
+      loopEndTick_ = std::max(end, maxTick);
     }
     loopEnabled_ = options.loop && loopEndTick_ > loopStartTick_;
     loopStartFrame_ = frameAtTick(loopStartTick_);

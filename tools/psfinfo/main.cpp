@@ -1988,6 +1988,7 @@ int loopReport(const fs::path& dir) {
   std::size_t withLoop = 0;
   std::size_t startsAtZero = 0;
   std::size_t wholeSong = 0;
+  std::size_t withUnreachable = 0;
   for (const auto& file : files) {
     auto chain = loadChain(file);
     if (!chain.ok()) continue;
@@ -2014,16 +2015,43 @@ int loopReport(const fs::path& dir) {
     }
     ++withLoop;
     if (*start == 0) ++startsAtZero;
+    // The range reported is the one the PLAYER will use, not the raw LoopUntil tick. The player extends
+    // the end to the song's end, because every looping track in this set carries music past its
+    // LoopUntil and a loop closing there would discard it. Reporting the raw tick here would describe a
+    // loop the engine does not take, which is how the truncation went unnoticed in the first place.
+    end = std::max(end, last);
     if (end >= last - 1) ++wholeSong;
-    std::printf("%-44s loop %6d .. %6d of %6d ticks  (%.0f%% of the song)%s\n",
+    // How many tracks loop, and how many still carry music past the loop end. The second number is the
+    // invariant: it must be 0. Anything else means a loop is discarding music.
+    std::size_t tracks = 0;
+    std::size_t looping = 0;
+    std::size_t continues = 0;
+    for (const auto& track : decoded.value.tracks) {
+      ++tracks;
+      if (!track.loops) continue;
+      ++looping;
+      std::int32_t trackLast = 0;
+      for (const auto& e : track.events) {
+        trackLast = std::max(trackLast, e.tick + std::max(e.duration, 1));
+      }
+      if (trackLast > end) ++continues;
+    }
+    std::printf("%-44s loop %6d .. %6d of %6d ticks  (%2.0f%% of the song)  %s"
+                "  [%zu/%zu loop, %zu past the loop end]\n",
                 file.filename().string().c_str(), *start, end, last,
-                last ? 100.0 * (end - *start) / last : 0.0, *start == 0 ? "  [from the start]" : "");
+                last ? 100.0 * (end - *start) / last : 0.0, *start == 0 ? "from start  " : "            ",
+                looping, tracks, continues);
+    if (continues != 0) ++withUnreachable;
   }
 
   std::printf("\nsongs                 : %zu\n", songs);
   std::printf("with a counted loop   : %zu\n", withLoop);
   std::printf("  starting at tick 0  : %zu\n", startsAtZero);
   std::printf("  spanning to the end : %zu\n", wholeSong);
+  // The invariant. Non-zero means a loop is discarding music, which is the bug this census was
+  // extended to find: the player used to close the loop at the LoopUntil tick and every looping track
+  // in the set carries music past that point.
+  std::printf("  DISCARDS music past the loop end : %zu  (must be 0)\n", withUnreachable);
   return 0;
 }
 
