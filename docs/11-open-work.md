@@ -4812,3 +4812,49 @@ loads (the choir).
 /`0xFE` sub-opcode dispatch exists only from VERSION_1_2. In FF7 `0xFD` is TimeSignature and `0xFE` is
 Measure directly. Our decoder already treats them that way, so the event map above is a cross-check rather
 than a correction.
+
+### 16.4 THE UNIFIED CAUSE - `0xF8` IS DECODED AND DROPPED
+
+A census of the whole FF7 collection, and a grep of the player:
+
+```
+0xF8  AlternateVoiceOn   48 events across the set
+0xF4  OverlayVoiceOn      5
+0xF5  OverlayVoiceOff     5
+0xF9  AlternateVoiceOff   1
+0xF3  (absent entirely - the FF7-specific one, unused)
+
+AND: "AlternateVoice" / "OverlayVoice" ARE NOT REFERENCED ANYWHERE IN player.cpp.
+THE OPCODES ARE DECODED, NAMED, AND THEN DROPPED.
+```
+
+**WHICH SONGS USE `0xF8`:**
+
+```
+ 3  101 The Prelude
+ 1  102a Opening ~ Bombing Mission      <-- THE SONG THIS INVESTIGATION STARTED FROM
+ 2  105 Tifa's Theme
+ 8  112 Flowers Blooming in the Church
+ 5  302 Life Stream
+ ... and 48 events across the collection
+```
+
+**THIS IS THE UNIFIED CAUSE, AND IT EXPLAINS ALL THREE REPORTS AT ONCE:**
+
+1. **"the choir samples are not playing"** - One-Winged Angel reaches the choir through an alternate
+   instrument set, and the event that selects it is dropped.
+2. **"offsetted samples with envelopes set ... playing full strings"** - with the alternate set never
+   selected, a note plays an articulation from the WRONG set, which is the wrong sample.
+3. **"102a Opening ~ Bombing Mission is completely broken"** - **the song uses `0xF8` itself.** The
+   original report was never explained by the `0xF0` branch, and this is why: it is the same missing layer.
+
+**AND IT IS WIDESPREAD**: 48 events across at least a dozen songs, not one edge case. Whatever else is
+true, an alternate-voice event that is decoded and discarded cannot be right.
+
+**THE FIX, IN ORDER:** (1) parse the instrument set - the addresses come from the sequence via
+`custom_instrument_addresses`, built by `AkaoSeq::createInstrSet`; (2) select the region by key and use its
+`artNum`; (3) implement `0xF4`/`0xF8` so an alternate instrument set is actually selected; (4) parse the
+SECOND articulation collection at 0x158000/0x196000 for art ids 53..127; (5) and only then the region ADSR
+override, which carries the reference's own "TODO ... simply a guess".
+
+Steps 1-4 need no guesswork.
