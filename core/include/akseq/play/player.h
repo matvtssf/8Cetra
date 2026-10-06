@@ -269,6 +269,19 @@ class Player {
   // it selects the articulation, and its ADSR fields and sample are applied to the voice at note-on -
   // so filling it in for display would change what you hear before the song's own first 0xA1.
   // A track list wants to know what a track IS; the render wants to know what is SOUNDING.
+  // WHAT THE TRACK IS CURRENTLY PLAYING, which is not what it declared.
+  //
+  // `declaredProgramOfTrack` above answers "what instrument IS this track", from its first program
+  // change, and is deliberately stable. The user asked for the other question: "make the instrument
+  // names in the track list dynamically change when the patch changes" - and 0xA1 fires 1635 times
+  // across the FF7 set, so a track that changes instrument is the common case, not the odd one.
+  //
+  // This returns the program in force at the CURRENT playback position. Before the song starts it is
+  // 0, because nothing has loaded yet; that is honest rather than a guess.
+  [[nodiscard]] std::uint8_t soundingProgramOfTrack(std::size_t track) const noexcept {
+    return track < programOfTrack_.size() ? programOfTrack_[track] : 0;
+  }
+
   [[nodiscard]] std::uint8_t declaredProgramOfTrack(std::size_t track) const noexcept {
     return track < declaredProgram_.size() ? declaredProgram_[track] : 0;
   }

@@ -1,4 +1,7 @@
-// Akao Sequencer — Win32 shell.
+// Materia - Win32 shell.
+//
+// Named for the FF7 material you slot into weapons and armour, which is also what this application does
+// with effects: the format is AKAO, after Minoru Akao, who wrote the driver this reads.
 //
 // A thin native window over `akseq_core`: pick a song on the left, see its piano roll on the
 // right, and watch a playhead move over it. All the geometry comes from
@@ -1514,7 +1517,7 @@ void refreshSidebarList() {
       std::string label = text;
       if (g_app.player != nullptr) {
         const std::string& named = g_app.instrumentNames.find(
-            static_cast<int>(g_app.player->declaredProgramOfTrack(t)));
+            static_cast<int>(g_app.player->soundingProgramOfTrack(t)));
         if (!named.empty()) label += "  " + named;
         if (g_app.player->isTrackMuted(t)) label = "M  " + label;
       }
@@ -1861,7 +1864,7 @@ void drawApp(HWND hwnd, HDC target) {
           ? (!g_app.songTitle.empty()
                  ? g_app.songTitle
                  : g_app.songs[static_cast<std::size_t>(g_app.current)].filename().string())
-          : std::string("Akao Sequencer");
+          : std::string("Materia");
   const std::wstring wideTitle = toWide(title);
   RECT titleRect{kSidebarWidth + 14, 3, width - 12, kTitleHeight};
   DrawTextW(target, wideTitle.c_str(), -1, &titleRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -2047,7 +2050,7 @@ void drawApp(HWND hwnd, HDC target) {
     // yet" visible without a second label.
     if (g_app.selectedTrack >= 0 && g_app.player != nullptr) {
       const int articulation = static_cast<int>(
-          g_app.player->declaredProgramOfTrack(static_cast<std::size_t>(g_app.selectedTrack)));
+          g_app.player->soundingProgramOfTrack(static_cast<std::size_t>(g_app.selectedTrack)));
       const std::string& named = g_app.instrumentNames.find(articulation);
       const std::string shown =
           named.empty() ? std::to_string(articulation)
@@ -2679,7 +2682,7 @@ void drawApp(HWND hwnd, HDC target) {
       // rather than gaining a second number.
       if (g_app.player != nullptr && row.track < 64) {
         const std::string& named = g_app.instrumentNames.find(
-            static_cast<int>(g_app.player->declaredProgramOfTrack(row.track)));
+            static_cast<int>(g_app.player->soundingProgramOfTrack(row.track)));
         if (!named.empty()) label += "  " + named;
       }
       const std::wstring label2 = toWide(label);
