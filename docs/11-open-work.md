@@ -2472,3 +2472,47 @@ numbers were never going to match.
 **Every one of the four was caught by running it, and none by reasoning about it.** The loop code is in
 good shape and the question is closed; the cost of this stretch was almost entirely my instruments
 rather than the format.
+
+## 11.41 Loop regions on screen: one block per region, with its repeat count
+
+The playback side of counted loops is done (§11.40). This is the editor side, which is what the user
+asked for on screen: *"sequence blocks / region blocks with a number in their corner showing how many
+times that region repeats."*
+
+**`akseq::edit::loopRegions`** walks each track with the same four-deep stack the reference uses and
+returns **one region per `LoopStart`..`LoopUntil` pair** — track, start tick, end tick, repeat count and
+nesting depth. **The Player unrolls; the editor must not.** Showing a phrase 256 times is showing the
+expansion rather than the music, so the two walks are deliberately separate implementations: the Player
+has to produce events and this has to produce ranges, and one carrying both concerns would serve
+neither.
+
+The **0-means-256 rule is applied here too**, so the number in the corner is the number of times the
+phrase will actually play rather than the raw byte.
+
+**Drawn in the arrangement pane**, one filled block per region inset by its nesting depth so an inner
+region stays visible inside its parent, a brighter leading edge so a region's start is unambiguous when
+blocks abut, and the count in the top-left corner. Verified on `101 The Prelude`: rows 7 and 8 show
+`x2` blocks, and the channel list beside them shows the instrument names.
+
+### 11.41.1 `tests/loop_regions.cpp` — 12 checks, and it cost one build
+
+The model is what puts a number on screen for the user to trust, so it is tested before it is drawn:
+
+* a pair yields exactly one region, spanning start to end, with the operand as the count;
+* **a raw count of 0 reads as 256** — drawn as 0 the block would claim the phrase does not repeat;
+* a nested pair yields **two** regions at depth 0 and 1, each with its own count;
+* a `LoopStart` with no `LoopUntil`, and a `LoopUntil` with no `LoopStart`, both yield **nothing** — a
+  block with an invented end would put a wrong range on screen, which is worse than no block.
+
+Gate is now **25 tests**, and the build is back to zero warnings.
+
+### 11.41.2 Two of my own slips on the way
+
+A PowerShell replacement used single quotes where I needed double, so a literal `` `n `` was written
+into the C++ source and the build failed with `character 'U+60' is not permitted here`. And the header
+needed `Event` fully qualified into `akseq::codec::akao` — the sibling `modulation.h` had been getting
+away with it because its public type does not name an event.
+
+**Both were immediate build failures rather than silent ones**, which is the difference between this
+round and the three broken instruments in §11.40. A compiler that refuses is a better colleague than a
+measurement that agrees.

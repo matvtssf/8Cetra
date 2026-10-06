@@ -74,6 +74,10 @@ add_test(NAME modulation COMMAND modulation)
 # The articulation-name file. Fixture-free: text in, names out. Mostly about the ways USER-AUTHORED
 # data goes wrong - a stray comma, a truncated entry, a key that is not a number - because none of
 # those may throw or discard the entries that were fine.
+add_executable(loop_regions loop_regions.cpp)
+target_link_libraries(loop_regions PRIVATE akseq_core)
+target_compile_options(loop_regions PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME loop_regions COMMAND loop_regions)
 add_executable(instrument_names instrument_names.cpp)
 target_link_libraries(instrument_names PRIVATE akseq_core)
 target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)

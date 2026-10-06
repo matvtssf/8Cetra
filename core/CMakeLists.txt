@@ -18,6 +18,7 @@ set(AKSEQ_CORE_SOURCES
   src/view/song_layout.cpp
   src/edit/song_edit.cpp
   src/edit/undo.cpp
+  src/edit/loop_regions.cpp
   src/loc/loc.cpp
   src/text/encoding.cpp
   src/config/settings.cpp

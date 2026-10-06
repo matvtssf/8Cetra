@@ -27,6 +27,7 @@
 #include "akseq/view/piano_roll.h"
 #include "akseq/play/player.h"
 #include "akseq/edit/modulation.h"
+#include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"
@@ -163,6 +164,9 @@ struct AppState {
   // origin is stored in a format that already exists and is already tested, rather than in a richer one
   // this project would have to get right.
   int instrumentSelected = 0;
+  // The counted loop regions, one per LoopStart..LoopUntil pair, for the blocks drawn in the
+  // arrangement pane. Recomputed wherever the model is, so an edit that moves a region moves its block.
+  std::vector<akseq::edit::LoopRegion> loopRegions;
   akseq::config::InstrumentNames origins;
   std::string originsPath;
   bool editingOrigin = false;
@@ -1060,6 +1064,9 @@ void rebuildArrangement(const std::string& title) {
   // Modulation spans come from the same model the layout did, in the same place, so an edit that moves
   // a 0xB4 moves its badge with it rather than leaving a stale marker behind.
   g_app.modulation = akseq::edit::modulationSpans(g_app.seq);
+  // The counted loop regions, from the same model and in the same place: an edit that moves a 0xC8
+  // moves its block, and neither can go stale against the other.
+  g_app.loopRegions = akseq::edit::loopRegions(g_app.seq);
   if (g_app.rowSelected.size() != g_app.seq.tracks.size()) {
     g_app.rowSelected.assign(g_app.seq.tracks.size(), false);
     // Open on the first track that actually has notes: opening on an empty channel would make the
@@ -2255,6 +2262,43 @@ void drawApp(HWND hwnd, HDC target) {
       //
       // The row is the whole song squeezed into `blockWidth` pixels, so a tick maps to
       // `tick / lastTick * blockWidth` and then through arrX like everything else in this row. Doing it
+      // Counted loop regions. ONE BLOCK PER PAIR, drawn with its repeat count in the corner rather than
+      // unrolled: the expansion is the Player's job, and an editor showing a phrase 256 times would be
+      // showing the expansion instead of the music. This is the region block the user asked for.
+      if (g_app.songLayout.lastTick > 0) {
+        const double regionTicks =
+            static_cast<double>(g_app.songLayout.blockWidth) / g_app.songLayout.lastTick;
+        for (const auto& region : g_app.loopRegions) {
+          if (region.track != row.track) continue;
+          if (region.startTick < 0 ||
+              static_cast<std::uint32_t>(region.startTick) > g_app.songLayout.lastTick) {
+            continue;
+          }
+          const int startX = arrX(static_cast<float>(region.startTick * regionTicks));
+          const int endX = arrX(static_cast<float>(region.endTick * regionTicks));
+          // Inset by depth, so a nested region stays visible inside its parent rather than covering it.
+          const int inset = 2 + region.depth * 3;
+          RECT box{startX, y + inset, std::max(endX, startX + 3), y + row.height - inset};
+          if (box.right < blockRect.left || box.left > blockRect.right) continue;
+          // Filled, but dim enough that the note blips stay readable through it.
+          HBRUSH fill = CreateSolidBrush(RGB(44, 60, 84));
+          FillRect(target, &box, fill);
+          DeleteObject(fill);
+          // A brighter leading edge, so where a region starts is unambiguous when blocks abut.
+          RECT edge{box.left, box.top, std::min(box.left + 2, box.right), box.bottom};
+          HBRUSH eb = CreateSolidBrush(RGB(120, 152, 208));
+          FillRect(target, &edge, eb);
+          DeleteObject(eb);
+          // The repeat count, in the corner of the block.
+          char countLabel[16];
+          std::snprintf(countLabel, sizeof(countLabel), "x%d", region.count);
+          SetTextColor(target, RGB(206, 220, 244));
+          RECT countText{box.left + 4, box.top + 1, box.right - 2, box.top + 14};
+          DrawTextW(target, toWide(countLabel).c_str(), -1, &countText,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+      }
+
       // that way rather than inventing a second axis means a badge lines up with the blips it belongs
       // to, and moves with them when the pane is zoomed or scrolled.
       if (g_app.songLayout.lastTick > 0) {
