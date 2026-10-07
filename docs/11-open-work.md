@@ -5092,3 +5092,44 @@ the attack is being played and should not be.
 **WHAT TO ASK THE USER NEXT, and it is one observation:** play `322 Reunion` or `318 You Can Hear the Cry
 of the Planet` (both select articulation 44 directly) and say whether the choir sings. That single answer
 separates "the routing works and only OWA is odd" from "no program reaches the choir at all".
+
+### 16.12 THE STRINGS' LOOP POINT IS CORRECT - my "offsetted samples" theory is refuted
+
+16.11 hypothesised that the strings should start AT the loop point. **Decoding the sample's two halves
+refutes it.** ADPCM-decoded per-block RMS:
+
+```
+program 42 "strings": start 0x025A90, loop 0x027100, bound 11472
+    attack/sustain split at 5744 bytes; loop body 5728 bytes
+
+BEFORE the loop point (359 blocks):  peak  7688   mean 2710
+    first 8:  1379 1674 1741 864 1039 976 749 917
+    last  8:  4833 4961 5053 4967 5440 5525 5192 5869
+
+the loop body (358 blocks):          peak 14248   mean 7358
+    first 8:  4862 5991 4840 6095 5119 6431 4968 6782
+
+whole sample, 24 blocks across it:
+    1379 959 638 412 75 888 2751 2718 3924 4457 4702 3429 4914 8451 13672 ...
+```
+
+**THE SAMPLE STARTS AT NEAR-SILENCE (amplitude 75) AND SWELLS OVER ~0.23 SECONDS; the loop body is a
+LOUDER, steady section. THE LOOP JOINS SMOOTHLY - its first block (4862) sits right next to the pre-loop's
+last (5869).** So this is a normal swell-then-sustain strings sample and the loop point is correct.
+**STARTING AT THE LOOP POINT WOULD BE WRONG** - it would discard the attack and begin mid-phrase.
+
+**FOUR HYPOTHESES OF MINE ARE NOW REFUTED BY MEASUREMENT ON THIS BUG:** the loop latcher (reverted with
+evidence), "0xF8 is the unified cause" (it is a release rate), "the choir is a second collection" (that
+region is all zeros), and now "the strings should start at the loop point" (the loop point is correct and
+the attack is real).
+
+**WHAT IS STILL TRUE AND STILL UNEXPLAINED:**
+
+* the strings' envelope fields are `ar=0 dr=15 sl=15 sr=127 rr=5` - a slowest-possible attack, hold at
+  full, on top of a sample that already swells. **A double swell is plausible shaping, not obviously a bug.**
+* OWA selects program 42 ("strings") **seven times** across its tracks.
+* the "full strings" report is the user's EAR, and nothing I have measured reproduces it.
+
+**THE HONEST POSITION: I cannot reproduce this symptom from the data, and four attempts to explain it by
+reading have failed.** The next step is not another hypothesis - it is to render the strings track ALONE
+and listen to it, or to ask the user to compare our render of a single chord against a reference player.
