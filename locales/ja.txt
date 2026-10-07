@@ -168,3 +168,28 @@ instrument.observed.none = この楽器をキットとして使う曲はあり�
 instrument.disagree = (ユーザーの指定が優先されます - 証拠は表示のみ)
 instrument.samples = 割り当てられたサンプル
 instrument.noassign = (この楽器に割り当てられたサンプルはありません)
+
+# --- サンプル / 波形ビュー (docs/11 14.4) ---------------------------------------------------------
+instrument.start = 開始
+instrument.loop = ループ
+instrument.loop.none = ループなし
+instrument.loop.endless = 無限ループ (フラグ 0x03)
+instrument.loop.oneshot = ワンショット (フラグ 0x01)
+instrument.samples.count = サンプル
+instrument.samples.of = / 全
+instrument.nosample = (このアドレスにサンプルデータがありません)
+instrument.marker.start = 開始
+instrument.marker.loopstart = ループ
+instrument.marker.loopend = ループ終端
+instrument.view = 表示
+instrument.zoom = ズーム
+instrument.zoom.in = +
+instrument.zoom.out = -
+instrument.zoom.fit = 全体
+instrument.zoom.fitted = サンプル全体を表示しています
+instrument.env.caption = エンベロープ (SPU エンジンによる)
+instrument.env.none = (エンベロープなし)
+
+instrument.source = 出典
+#. 自由記述: この楽器の出典。
+instrument.gmpatch = GM

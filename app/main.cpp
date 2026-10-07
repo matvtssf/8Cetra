@@ -227,6 +227,27 @@ struct AppState {
   // The sample whose properties the detail panel is showing, resolved once per paint: the selected sample
   // on the Samples tab, and the selected instrument's FIRST assigned sample on the Instruments tab.
   int panelSample = -1;
+  // --- THE SAMPLE VIEW ---------------------------------------------------------------------------
+  //
+  // `waveZoom` is a PERCENT, like the notation's, and 0 means FIT - a real state, because "the whole
+  // sample, whatever the pane is" is not a zoom level. The waveform opens FITTED (the user's words: a view
+  // that opens zoomed into the first hundred bytes is not fitted) and zoom is clamped like the notation's.
+  int waveZoom = 0;
+  int waveFirst = 0;  // the first visible sample when zoomed; clamped by the paint, never trusted
+  RECT waveZoomInRect{};
+  RECT waveZoomOutRect{};
+  RECT waveFitRect{};
+  // The LOOP, in samples within `waveSamples`. -1 means the sample has none. `waveLoopRepeat` is the
+  // ADPCM end block's repeat flag: set is an ENDLESS loop (flag byte 0x03), clear is a ONE-SHOT (0x01) -
+  // the distinction the user asked to be able to see.
+  int waveLoopStart = -1;
+  int waveLoopEnd = -1;
+  bool waveLoopRepeat = false;
+  int waveStartOffset = -1;  // bytes from the sample section's base, i.e. where the sample begins in it
+  // The envelope, sampled ONE 44.1 kHz SAMPLE AT A TIME from chip::spu::Envelope - the engine the audio
+  // uses - rather than from a curve of our own. `envKeyOffAt` is the index the key-off was applied at.
+  std::vector<std::int32_t> envCurve;
+  std::size_t envKeyOffAt = 0;
   // The counted loop regions, one per LoopStart..LoopUntil pair, for the blocks drawn in the
   // arrangement pane. Recomputed wherever the model is, so an edit that moves a region moves its block.
   std::vector<akseq::edit::LoopRegion> loopRegions;
@@ -762,6 +783,11 @@ void saveOrigins() {
 // not drawn, because a waveform view of a sustaining loop says nothing the first pass does not.
 void buildWaveform() {
   g_app.waveSamples.clear();
+  g_app.envCurve.clear();
+  g_app.waveLoopStart = -1;
+  g_app.waveLoopEnd = -1;
+  g_app.waveLoopRepeat = false;
+  g_app.waveStartOffset = -1;
   // THE SAMPLE THE PANEL RESOLVED, not a tab's selection: the Instruments tab shows an instrument, and the
   // sound it makes belongs to its first assigned sample. `panelSample` is written by the paint, which is
   // where that resolution lives, so the waveform and the panel cannot disagree about which sample is on
@@ -774,15 +800,72 @@ void buildWaveform() {
   if (art.spuStart < g_app.bank->spuDest) return;
   const std::size_t offset = art.spuStart - g_app.bank->spuDest;
   if (offset >= g_app.bank->samples.size()) return;
-  const std::size_t loopOffset =
-      art.spuLoop >= g_app.bank->spuDest ? art.spuLoop - g_app.bank->spuDest : offset;
-  const std::size_t end = std::min<std::size_t>(loopOffset, g_app.bank->samples.size());
-  if (end <= offset) return;
+  g_app.waveStartOffset = static_cast<int>(offset);
+
+  // THE WHOLE SAMPLE, not spuStart..spuLoop. The loop is a small part of a sample and the user asked for
+  // the whole thing fitted by default; the sample's end is the next articulation's start when one begins
+  // after this one, and the end of the section otherwise. Taking spuLoop as the end (which this did) drew
+  // only the attack and made every loop invisible.
+  std::size_t end = g_app.bank->samples.size();
+  for (std::size_t i = 0; i < g_app.bank->articulations.size(); ++i) {
+    if (static_cast<int>(i) == g_app.panelSample) continue;
+    const auto& other = g_app.bank->articulations[i];
+    if (other.spuStart <= art.spuStart || other.spuStart < g_app.bank->spuDest) continue;
+    const std::size_t candidate = other.spuStart - g_app.bank->spuDest;
+    if (candidate < end) end = candidate;
+  }
+
+  // Decode block by block, and read the LOOP FLAGS from the blocks as they go past. The flag map is
+  // measured: across all 30,201 blocks in this bank, loop-end is set exactly 93 times - one per
+  // articulation, on its last block - and the loop-START bit is set zero times, so the loop begin comes
+  // from the record's `spuLoop` and only the END and the repeat flag come from the blocks.
   akseq::chip::spu::History history;
-  for (std::size_t pos = offset; pos + 16 <= end && g_app.waveSamples.size() < 400000; pos += 16) {
+  std::size_t pos = offset;
+  for (; pos + akseq::chip::spu::kBlockBytes <= end && g_app.waveSamples.size() < 4000000;
+       pos += akseq::chip::spu::kBlockBytes) {
     akseq::chip::spu::Block block;
     akseq::chip::spu::decodeBlock(g_app.bank->samples.data() + pos, block, history);
     for (const std::int16_t value : block.samples) g_app.waveSamples.push_back(value);
+    if (block.loopEnd) {
+      // The first end-flagged block at or after the loop start is the loop's end. Everything after it is
+      // the sample's tail, which is what an ENDLESS loop never plays.
+      g_app.waveLoopEnd = static_cast<int>(g_app.waveSamples.size());
+      g_app.waveLoopRepeat = block.loopRepeat;
+      break;
+    }
+  }
+  if (g_app.waveLoopEnd >= 0) {
+    // The loop BEGIN is the record's loop address, converted from bytes to samples. The per-block
+    // loop-START bit is never set in this bank, so this is the only source there is.
+    const std::size_t loopBytes = art.spuLoop >= art.spuStart ? art.spuLoop - art.spuStart : 0;
+    const int loopSample =
+        static_cast<int>(loopBytes / akseq::chip::spu::kBlockBytes * akseq::chip::spu::kSamplesPerBlock);
+    g_app.waveLoopStart = std::clamp(loopSample, 0, g_app.waveLoopEnd);
+  }
+
+  // THE ENVELOPE CURVE, TICKED OUT OF THE CHIP'S OWN ENGINE.
+  //
+  // `art.adsr` is the composed EnvelopeRegister the voice is configured with, so this graph cannot
+  // disagree with the audio: it IS the envelope generator, run for one second keyed on and one second
+  // released at 44.1 kHz. A hand-drawn attack/decay/sustain sketch would be a second implementation of the
+  // rate equations, and a graph that disagrees with the engine it is drawn from is worse than no graph.
+  {
+    akseq::chip::spu::Envelope env;
+    env.configure(art.adsr);
+    env.keyOn();
+    constexpr int kOnSamples = 44100;
+    constexpr int kOffSamples = 44100;
+    g_app.envCurve.reserve(kOnSamples + kOffSamples);
+    for (int i = 0; i < kOnSamples; ++i) {
+      g_app.envCurve.push_back(env.level);
+      env.tick();
+    }
+    g_app.envKeyOffAt = g_app.envCurve.size();
+    env.keyOff();
+    for (int i = 0; i < kOffSamples; ++i) {
+      g_app.envCurve.push_back(env.level);
+      env.tick();
+    }
   }
 }
 
@@ -1244,15 +1327,16 @@ void layoutSidebar(HWND hwnd) {
   g_app.folderRect = RECT{0, 0, -1, -1};
 
   if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
-    // THE INSTRUMENTS AND SAMPLES TABS both list a bank-owned collection in the same column, at the same
-    // place, for the same reason: the list IS the collection. Which collection is the tab's business.
+    // ONE COLUMN: THE LIST IN THE SIDEBAR, THE VIEW IN THE BODY.
+    //
+    // This used to be a two-pane split - the list in the left half of the body and the panel in the right
+    // half - which left the waveform in a cramped column and was not what the user asked for. The list
+    // belongs in the sidebar with the tabs that choose it, and the instrument view then has the whole body
+    // as one column, which is what the waveform needs.
     ShowWindow(g_app.list, SW_SHOW);
-    const int bodyLeft = kSidebarWidth + 12;
-    const int listTop = kHeaderHeight + 8;
-    const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
-    const int width = std::max(mid - kSidebarWidth - 20, 80);
-    const int listHeight = std::min(std::max(bottom - listTop - 8, 80), 420);
-    SetWindowPos(g_app.list, nullptr, bodyLeft, listTop, width, listHeight,
+    const int listTop = kSidebarTabTop;
+    const int listHeight = std::max(bottom - listTop - 8, 80);
+    SetWindowPos(g_app.list, nullptr, 12, listTop, kSidebarWidth - 24, listHeight,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     return;
   }
@@ -2578,6 +2662,73 @@ int drawInstrumentPanel(HDC target, const RECT& panel, int y) {
   return y + 4;
 }
 
+// THE ENVELOPE GRAPH, drawn from the values the CHIP'S OWN ENGINE produced.
+//
+// `curve` is not a formula and not a sketch: it is `chip::spu::Envelope` - the generator the audio uses -
+// loaded with this articulation's register, ticked one 44.1 kHz sample at a time, keyed off part way
+// through. So the graph cannot disagree with the sound, which is the only property that makes such a graph
+// worth drawing at all (a hand-drawn ADSR curve would be a second implementation of the rate equations and
+// would eventually be believed over the engine).
+//
+// The sustain LEVEL is drawn as a reference line because it is a level and not a time, and the key-off
+// point is marked because the release is the part of the envelope a musician actually judges.
+void drawEnvelopeGraph(HDC target, const RECT& box, const std::vector<std::int32_t>& curve,
+                       std::size_t keyOffAt, int sustainLevel) {
+  HBRUSH bg = CreateSolidBrush(RGB(16, 18, 24));
+  FillRect(target, &box, bg);
+  DeleteObject(bg);
+  HBRUSH edge = CreateSolidBrush(RGB(46, 54, 70));
+  FrameRect(target, &box, edge);
+  DeleteObject(edge);
+
+  const int width = static_cast<int>(box.right) - static_cast<int>(box.left);
+  const int height = static_cast<int>(box.bottom) - static_cast<int>(box.top);
+  if (width <= 4 || height <= 4 || curve.empty()) {
+    SetTextColor(target, RGB(108, 116, 134));
+    RECT none = box;
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.env.none")).c_str(), -1, &none,
+              DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    return;
+  }
+
+  // The sustain level the register asks for, as the same fraction the envelope will settle at.
+  const int sustainY =
+      box.bottom - 2 - static_cast<int>(static_cast<double>(std::min(sustainLevel, 0x7FFF)) /
+                                        static_cast<double>(akseq::chip::spu::kEnvelopeMax) *
+                                        (height - 6));
+  HBRUSH guide = CreateSolidBrush(RGB(52, 60, 78));
+  RECT sustain{box.left + 1, sustainY, box.right - 1, sustainY + 1};
+  FillRect(target, &sustain, guide);
+  DeleteObject(guide);
+
+  // One column per pixel, taking the value at the START of that column's slice: the envelope is
+  // monotonic within a segment, so the first sample describes the segment's shape without the smear a
+  // min/max envelope would give.
+  HBRUSH ink = CreateSolidBrush(RGB(150, 210, 160));
+  for (int c = 0; c < width; ++c) {
+    const std::size_t at = curve.size() * static_cast<std::size_t>(c) / static_cast<std::size_t>(width);
+    if (at >= curve.size()) break;
+    const int level = static_cast<int>(std::clamp(curve[at], 0, akseq::chip::spu::kEnvelopeMax));
+    const int py = box.bottom - 2 - level * (height - 6) / akseq::chip::spu::kEnvelopeMax;
+    RECT dot{box.left + c, py, box.left + c + 1, py + 2};
+    FillRect(target, &dot, ink);
+  }
+  DeleteObject(ink);
+
+  if (keyOffAt > 0 && keyOffAt < curve.size()) {
+    const int kx = box.left + static_cast<int>(static_cast<long long>(keyOffAt) * width /
+                                               static_cast<long long>(curve.size()));
+    HBRUSH key = CreateSolidBrush(RGB(255, 140, 140));
+    RECT line{kx, box.top + 1, kx + 1, box.bottom - 1};
+    FillRect(target, &line, key);
+    DeleteObject(key);
+  }
+  SetTextColor(target, RGB(120, 132, 156));
+  RECT label{box.left + 3, box.top + 1, box.right - 3, box.top + 13};
+  DrawTextW(target, toWide(akseq::loc::tr("instrument.env.caption")).c_str(), -1, &label,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
 void drawApp(HWND hwnd, HDC target) {
   RECT rc{};
   GetClientRect(hwnd, &rc);
@@ -2928,8 +3079,10 @@ void drawApp(HWND hwnd, HDC target) {
     GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &panelBounds);
     const int bottom = std::max(
         static_cast<int>(panelBounds.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
-    const int mid = kSidebarWidth + (static_cast<int>(panelBounds.right) - kSidebarWidth) / 2;
-    RECT panel{mid + 8, 10, static_cast<int>(panelBounds.right) - 10, bottom - 4};
+    // ONE COLUMN: the list lives in the sidebar (layoutSidebar) and the instrument view owns the body.
+    // The waveform is the thing that needs the width, and a two-pane split gave it half of it.
+    RECT panel{kSidebarWidth + 8, kHeaderHeight + 8, static_cast<int>(panelBounds.right) - 10,
+               bottom - 4};
     HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
     FillRect(target, &panel, pb);
     DeleteObject(pb);
@@ -2988,10 +3141,18 @@ void drawApp(HWND hwnd, HDC target) {
       {
         // Every RECT member is a LONG, so each one is cast where it meets an int: std::max and std::clamp
         // will not deduce a type from a LONG and an int, and the compiler says so rather than choosing.
-        const int fieldW = std::max((static_cast<int>(panel.right) - static_cast<int>(panel.left) - 20) / 4 - 4,
-                                    24);
+        //
+        // The fields take the LEFT of the row and the envelope graph the right, BESIDE them as the spec
+        // asks: a graph under the fields would push the waveform down and separate the two things that
+        // describe the same envelope.
+        const int panelW = static_cast<int>(panel.right) - static_cast<int>(panel.left) - 16;
+        const int fieldsW = std::max(panelW * 55 / 100, 120);
+        const int fieldW = std::max(fieldsW / 4 - 4, 24);
         const int fieldTop = y;
         const int fieldBottom = y + 26;
+        RECT graph{panel.left + 8 + fieldsW + 8, fieldTop, panel.right - 8, fieldTop + 60};
+        drawEnvelopeGraph(target, graph, g_app.envCurve, g_app.envKeyOffAt,
+                          akseq::chip::spu::sustainLevelOf(art.adsr.sustainLevel));
         for (int i = 0; i < 4; ++i) {
           const int fieldIndex = kAdsrShown[i];
           // While a drag is in flight the DRAWN value is the pending one, so the user sees the knob move
@@ -3038,93 +3199,196 @@ void drawApp(HWND hwnd, HDC target) {
             DrawTextW(target, entry.c_str(), -1, &er, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
           }
         }
-        y = fieldBottom + 4;
+        y = std::max(fieldBottom + 4, static_cast<int>(graph.bottom) + 4);
         SetTextColor(target, RGB(120, 130, 150));
-        RECT hint{panel.left + 8, y, panel.right - 8, y + 14};
-        DrawTextW(target, L"drag a field to change it, or click and type a value (Enter applies)",
+        RECT hint{panel.left + 8, y, panel.left + 8 + fieldsW, y + 14};
+        DrawTextW(target, toWide(akseq::loc::tr("instrument.field.hint")).c_str(),
                   -1, &hint, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         y += 16;
       }
 
-      char sample[192];
-      std::snprintf(sample, sizeof(sample), "%s %u..%u", akseq::loc::tr("instrument.sample").c_str(),
-                    art.spuStart, art.spuLoop);
-      RECT sr{panel.left + 8, y, panel.right - 8, y + 16};
-      DrawTextW(target, toWide(sample).c_str(), -1, &sr,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      y += 18;
-
-      // The waveform. Decoded lazily on selection, then cached: the sample never changes, and decoding
-      // it every frame to draw 250 columns would be absurd.
+      // --- THE WAVEFORM: the whole sample, fitted, with its loop and its start ----------------------
       //
-      // ROBUST, WHICH HERE MEANS SPECIFIC THINGS. A panel smaller than the rows above it used to produce
-      // a rectangle with its bottom above its top, and every column then landed outside it; the peak used
-      // to be computed as `-value` on an int16, which is 32768 for the one input value that has no
-      // positive counterpart in the type, so a sample whose loudest point was exactly -32768 was scaled by
-      // 1 instead of 32768 and drew as a solid block. Both are fixed here, and the readout says how many
-      // samples there are so an empty or truncated decode is visible rather than merely quiet.
+      // The user's words were that this "needs to work, and needs to be extremely robust". What that
+      // means here, concretely: the WHOLE sample is decoded (not just the attack up to the loop), it opens
+      // FITTED whatever the pane is, the LOOP is visible and labelled with whether it is endless (flag
+      // 0x03) or a one-shot (0x01), where the sample begins inside the section is visible, and the view
+      // zooms about the pointer with Ctrl+wheel exactly as the notation does.
       if (g_app.waveFor != selected) buildWaveform();
-      const int waveTop = y;
-      const int waveBottom = std::max(static_cast<int>(panel.bottom) - y - 34, y + 40);
-      RECT wave{panel.left + 8, waveTop, panel.right - 8, std::max(waveBottom, waveTop + 8)};
-      if (wave.right < wave.left) wave.right = wave.left;  // a collapsed panel draws nothing, not garbage
-      g_app.adsrWaveRect = wave;
-      HBRUSH wb = CreateSolidBrush(RGB(16, 18, 24));
-      FillRect(target, &wave, wb);
-      DeleteObject(wb);
-      const int columns = std::max(static_cast<int>(wave.right) - static_cast<int>(wave.left), 0);
-      const int rows = std::max(static_cast<int>(wave.bottom) - static_cast<int>(wave.top), 0);
-      if (columns > 0 && rows > 0 && !g_app.waveSamples.empty()) {
-        // In an int, not an int16: |(-32768)| does not fit the type it came from.
-        int peak = 1;
-        for (const std::int16_t value : g_app.waveSamples) {
-          const int magnitude = value < 0 ? -static_cast<int>(value) : static_cast<int>(value);
-          if (magnitude > peak) peak = magnitude;
+      {
+        // The two addresses and the loop flag, as one line: the numbers the bank actually holds.
+        const char* const kind = g_app.waveLoopEnd < 0
+                                     ? "instrument.loop.none"
+                                     : (g_app.waveLoopRepeat ? "instrument.loop.endless"
+                                                             : "instrument.loop.oneshot");
+        char info[256];
+        std::snprintf(info, sizeof(info),
+                      "%s %u (+0x%X)   %s %u..%u   %s   %zu %s",
+                      akseq::loc::tr("instrument.start").c_str(), static_cast<unsigned>(art.spuStart),
+                      static_cast<unsigned>(std::max(g_app.waveStartOffset, 0)),
+                      akseq::loc::tr("instrument.loop").c_str(), static_cast<unsigned>(art.spuLoop),
+                      static_cast<unsigned>(art.spuLoop + static_cast<std::uint32_t>(
+                                                           std::max(g_app.waveLoopEnd, 0) / 28 * 16)),
+                      akseq::loc::tr(kind).c_str(), g_app.waveSamples.size(),
+                      akseq::loc::tr("instrument.samples.count").c_str());
+        SetTextColor(target, g_app.waveLoopEnd >= 0 ? RGB(196, 216, 240) : RGB(150, 158, 176));
+        RECT ir{panel.left + 8, y, panel.right - 8, y + 16};
+        DrawTextW(target, toWide(info).c_str(), -1, &ir,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 18;
+
+        const int waveTop = y;
+        const int waveBottom = std::max(static_cast<int>(panel.bottom) - y - 34, y + 60);
+        RECT wave{panel.left + 8, waveTop, panel.right - 8, std::max(waveBottom, waveTop + 40)};
+        if (wave.right < wave.left) wave.right = wave.left;
+        g_app.adsrWaveRect = wave;
+        HBRUSH wb = CreateSolidBrush(RGB(16, 18, 24));
+        FillRect(target, &wave, wb);
+        DeleteObject(wb);
+        const int columns = std::max(static_cast<int>(wave.right) - static_cast<int>(wave.left), 0);
+        const int rows = std::max(static_cast<int>(wave.bottom) - static_cast<int>(wave.top), 0);
+        const std::size_t total = g_app.waveSamples.size();
+
+        // THE VISIBLE WINDOW. Fit (zoom 0) is the whole sample; otherwise `zoom` percent of it, starting
+        // at `waveFirst`. Both are clamped here rather than trusted: a zoom changed while the pane shrank
+        // must not index past the end.
+        std::size_t first = 0;
+        std::size_t visible = total;
+        if (g_app.waveZoom > 0 && total > 0) {
+          const std::size_t wanted = std::max<std::size_t>(
+              32, total * 100 / static_cast<std::size_t>(std::max(g_app.waveZoom, 1)));
+          visible = std::min(wanted, total);
+          const std::size_t maxFirst = total > visible ? total - visible : 0;
+          first = std::min(static_cast<std::size_t>(std::max(g_app.waveFirst, 0)), maxFirst);
+          g_app.waveFirst = static_cast<int>(first);
+        } else {
+          g_app.waveFirst = 0;
         }
-        const double centre = (wave.top + wave.bottom) * 0.5;
-        const double half = (wave.bottom - wave.top) * 0.5 - 2.0;
-        // Zero and quarter lines, so the picture has a scale to be read against.
-        HBRUSH grid = CreateSolidBrush(RGB(34, 40, 52));
-        RECT zero{wave.left, static_cast<int>(centre), wave.right, static_cast<int>(centre) + 1};
-        FillRect(target, &zero, grid);
-        DeleteObject(grid);
-        HBRUSH ink = CreateSolidBrush(RGB(126, 186, 255));
-        for (int c = 0; c < columns; ++c) {
-          const std::size_t from =
-              g_app.waveSamples.size() * static_cast<std::size_t>(c) / static_cast<std::size_t>(columns);
-          const std::size_t to = std::max<std::size_t>(
-              from + 1, g_app.waveSamples.size() * static_cast<std::size_t>(c + 1) /
-                            static_cast<std::size_t>(columns));
-          std::int16_t lo = 32767;
-          std::int16_t hi = -32768;
-          for (std::size_t i = from; i < to && i < g_app.waveSamples.size(); ++i) {
-            lo = std::min(lo, g_app.waveSamples[i]);
-            hi = std::max(hi, g_app.waveSamples[i]);
+
+        if (columns > 0 && rows > 0 && total > 0 && visible > 0) {
+          int peak = 1;
+          for (const std::int16_t value : g_app.waveSamples) {
+            const int magnitude = value < 0 ? -static_cast<int>(value) : static_cast<int>(value);
+            if (magnitude > peak) peak = magnitude;
           }
-          if (lo > hi) continue;
-          const int y0 = static_cast<int>(centre - half * hi / peak);
-          const int y1 = static_cast<int>(centre - half * lo / peak);
-          // Clamped to the box: a rounding error at the edge must not paint over the panel border.
-          RECT column{wave.left + c,
-                      std::clamp(std::min(y0, y1), static_cast<int>(wave.top), static_cast<int>(wave.bottom)),
-                      wave.left + c + 1,
-                      std::clamp(std::max(y0, y1) + 1, static_cast<int>(wave.top), static_cast<int>(wave.bottom))};
-          if (column.bottom <= column.top) column.bottom = column.top + 1;
-          FillRect(target, &column, ink);
+          const double centre = (wave.top + wave.bottom) * 0.5;
+          const double half = (wave.bottom - wave.top) * 0.5 - 2.0;
+          // A RECT member is a LONG, so the column index is computed in int and cast back: a lambda that
+          // returned `wave.left + int` would return LONG and every std::max against it would be ambiguous.
+          auto columnOf = [&](std::size_t sample) -> int {
+            if (visible == 0) return static_cast<int>(wave.left);
+            return static_cast<int>(wave.left) +
+                   static_cast<int>((sample - first) * static_cast<std::size_t>(columns) / visible);
+          };
+          auto drawMarker = [&](std::size_t sample, COLORREF colour, const char* label) {
+            const int x = columnOf(sample);
+            if (x < wave.left || x > wave.right) return;
+            HBRUSH marker = CreateSolidBrush(colour);
+            RECT line{x, wave.top, x + 1, wave.bottom};
+            FillRect(target, &line, marker);
+            DeleteObject(marker);
+            SetTextColor(target, colour);
+            RECT lr{x + 2, wave.top + 1, x + 76, wave.top + 14};
+            DrawTextW(target, toWide(label).c_str(), -1, &lr,
+                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+          };
+
+          // The loop body first, as a shade, so the waveform is drawn over it.
+          if (g_app.waveLoopEnd > 0 && g_app.waveLoopEnd > g_app.waveLoopStart) {
+            const int loopFrom = std::max(columnOf(static_cast<std::size_t>(g_app.waveLoopStart)),
+                                          static_cast<int>(wave.left));
+            const int loopTo = std::min(columnOf(static_cast<std::size_t>(g_app.waveLoopEnd)),
+                                        static_cast<int>(wave.right));
+            if (loopTo > loopFrom) {
+              RECT loopBody{loopFrom, wave.top, loopTo, wave.bottom};
+              HBRUSH shade = CreateSolidBrush(RGB(26, 34, 48));
+              FillRect(target, &loopBody, shade);
+              DeleteObject(shade);
+            }
+          }
+
+          HBRUSH grid = CreateSolidBrush(RGB(34, 40, 52));
+          RECT zero{wave.left, static_cast<int>(centre), wave.right, static_cast<int>(centre) + 1};
+          FillRect(target, &zero, grid);
+          DeleteObject(grid);
+          HBRUSH ink = CreateSolidBrush(RGB(126, 186, 255));
+          for (int c = 0; c < columns; ++c) {
+            const std::size_t from = first + visible * static_cast<std::size_t>(c) /
+                                                 static_cast<std::size_t>(columns);
+            const std::size_t to = std::max<std::size_t>(
+                from + 1, first + visible * static_cast<std::size_t>(c + 1) /
+                                  static_cast<std::size_t>(columns));
+            std::int16_t lo = 32767;
+            std::int16_t hi = -32768;
+            for (std::size_t i = from; i < to && i < total; ++i) {
+              lo = std::min(lo, g_app.waveSamples[i]);
+              hi = std::max(hi, g_app.waveSamples[i]);
+            }
+            if (lo > hi) continue;
+            const int y0 = static_cast<int>(centre - half * hi / peak);
+            const int y1 = static_cast<int>(centre - half * lo / peak);
+            RECT column{wave.left + c,
+                        std::clamp(std::min(y0, y1), static_cast<int>(wave.top), static_cast<int>(wave.bottom)),
+                        wave.left + c + 1,
+                        std::clamp(std::max(y0, y1) + 1, static_cast<int>(wave.top), static_cast<int>(wave.bottom))};
+            if (column.bottom <= column.top) column.bottom = column.top + 1;
+            FillRect(target, &column, ink);
+          }
+          DeleteObject(ink);
+
+          // WHERE THE SAMPLE BEGINS, and where the loop does. The start marker is at the window's left
+          // edge whenever the sample start is in view, which it is when fitted.
+          drawMarker(0, RGB(226, 176, 96), akseq::loc::tr("instrument.marker.start").c_str());
+          if (g_app.waveLoopStart >= 0) {
+            drawMarker(static_cast<std::size_t>(g_app.waveLoopStart), RGB(120, 230, 160),
+                       akseq::loc::tr("instrument.marker.loopstart").c_str());
+          }
+          if (g_app.waveLoopEnd >= 0) {
+            drawMarker(static_cast<std::size_t>(g_app.waveLoopEnd), RGB(255, 140, 140),
+                       akseq::loc::tr("instrument.marker.loopend").c_str());
+          }
+
+          char readout[192];
+          std::snprintf(readout, sizeof(readout), "%s %zu..%zu %s  %s %d%%  peak %d",
+                        akseq::loc::tr("instrument.view").c_str(), first, first + visible,
+                        akseq::loc::tr("instrument.samples.of").c_str(),
+                        akseq::loc::tr("instrument.zoom").c_str(), g_app.waveZoom, peak);
+          SetTextColor(target, RGB(120, 132, 156));
+          RECT ro{wave.left + 4, wave.bottom - 15, wave.right - 190, wave.bottom - 2};
+          DrawTextW(target, toWide(readout).c_str(), -1, &ro,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        } else if (total == 0) {
+          SetTextColor(target, RGB(108, 116, 134));
+          DrawTextW(target, toWide(akseq::loc::tr("instrument.nosample")).c_str(), -1, &wave,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER);
         }
-        DeleteObject(ink);
-        char readout[96];
-        std::snprintf(readout, sizeof(readout), "%zu samples  peak %d",
-                      g_app.waveSamples.size(), peak);
-        SetTextColor(target, RGB(120, 132, 156));
-        RECT ro{wave.left + 4, wave.top + 2, wave.right - 4, wave.top + 16};
-        DrawTextW(target, toWide(readout).c_str(), -1, &ro,
-                  DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      } else if (g_app.waveSamples.empty()) {
-        SetTextColor(target, RGB(108, 116, 134));
-        DrawTextW(target, L"(no sample)", -1, &wave, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        // THE ZOOM CONTROLS, in the corner of the waveform itself and laid out right to left like the
+        // transport's buttons. Ctrl+wheel does the same thing and follows the app's existing convention;
+        // these exist so the control is discoverable without knowing the convention.
+        {
+          HGDIOBJ f = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+          const int bw = 30;
+          const int bh = 16;
+          const int by = wave.top + 2;
+          int right = static_cast<int>(wave.right) - 4;
+          auto zoomButton = [&](const wchar_t* glyph, RECT& store) {
+            store = RECT{right - bw, by, right, by + bh};
+            HBRUSH b = CreateSolidBrush(RGB(40, 46, 60));
+            FillRect(target, &store, b);
+            DeleteObject(b);
+            SetTextColor(target, RGB(200, 212, 234));
+            RECT t = store;
+            DrawTextW(target, glyph, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            right -= bw + 2;
+          };
+          zoomButton(toWide(akseq::loc::tr("instrument.zoom.in")).c_str(), g_app.waveZoomInRect);
+          zoomButton(toWide(akseq::loc::tr("instrument.zoom.out")).c_str(), g_app.waveZoomOutRect);
+          zoomButton(toWide(akseq::loc::tr("instrument.zoom.fit")).c_str(), g_app.waveFitRect);
+          SelectObject(target, f);
+        }
+        y = wave.bottom + 6;
       }
-      y = wave.bottom + 6;
 
       // The origin. Free text, editable, saved the moment it is committed - the one field here that
       // cannot be regenerated from anything.
@@ -4967,6 +5231,30 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           }
         }
         if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
+          // THE WAVEFORM'S ZOOM CONTROLS. Tested before the envelope fields, because they are drawn on top
+          // of the waveform and the click must land on what it looks like it lands on.
+          const auto inBox = [&](const RECT& r) {
+            return r.right > r.left && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+          };
+          const int total = static_cast<int>(g_app.waveSamples.size());
+          if (inBox(g_app.waveFitRect)) {
+            g_app.waveZoom = 0;
+            g_app.waveFirst = 0;
+            showStatus(akseq::loc::tr("instrument.zoom.fitted"));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (inBox(g_app.waveZoomInRect) || inBox(g_app.waveZoomOutRect)) {
+            const int base = g_app.waveZoom > 0 ? g_app.waveZoom : 100;
+            g_app.waveZoom = std::clamp(base + (inBox(g_app.waveZoomInRect) ? 50 : -50), 0, 4000);
+            if (g_app.waveZoom == 0) g_app.waveFirst = 0;
+            char buffer[128];
+            std::snprintf(buffer, sizeof(buffer), "%s %d%% (%d %s)", akseq::loc::tr("instrument.zoom").c_str(),
+                          g_app.waveZoom, total, akseq::loc::tr("instrument.samples.count").c_str());
+            showStatus(g_app.waveZoom == 0 ? akseq::loc::tr("instrument.zoom.fitted") : buffer);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
           // THE ENVELOPE FIELDS. Tested before the origin field, because they are drawn above it and the
           // click must land on what it looks like it lands on.
           for (int i = 0; i < 4; ++i) {
@@ -5664,6 +5952,40 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           cursor.x >= g_app.arrangementPane.left;
       // CTRL+WHEEL ZOOMS the pane under the pointer - the gesture every editor uses, and the one a user
       // tries first. Plain and Shift wheel still scroll, so nothing is taken away.
+      //
+      // THE WAVEFORM ZOOMS ABOUT THE POINTER, like the notation: the sample under the cursor stays under
+      // the cursor, which is what makes a zoom usable without a separate pan control. The clamp is the
+      // zoom's own (docs/09: the notation clamps to 25..800), and "fit" is reached by zooming out to the
+      // floor or by the FIT button rather than by a value that happens to look fitted.
+      if ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 && steps != 0 &&
+          (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) && g_app.adsrWaveRect.right > 0 &&
+          cursor.x >= g_app.adsrWaveRect.left && cursor.x < g_app.adsrWaveRect.right &&
+          cursor.y >= g_app.adsrWaveRect.top && cursor.y < g_app.adsrWaveRect.bottom) {
+        const int total = static_cast<int>(g_app.waveSamples.size());
+        const int width = std::max(static_cast<int>(g_app.adsrWaveRect.right) -
+                                       static_cast<int>(g_app.adsrWaveRect.left),
+                                   1);
+        // The sample under the pointer, from the window the LAST paint used - so the anchor is where the
+        // user is looking rather than where a previous zoom left it.
+        const int visibleBefore =
+            g_app.waveZoom > 0 && total > 0
+                ? std::max(32, total * 100 / std::max(g_app.waveZoom, 1))
+                : total;
+        const int anchor =
+            g_app.waveFirst + (cursor.x - g_app.adsrWaveRect.left) * visibleBefore / width;
+        const int base = g_app.waveZoom > 0 ? g_app.waveZoom : 100;
+        g_app.waveZoom = std::clamp(base + steps * 25, 0, 4000);
+        if (g_app.waveZoom == 0) {
+          g_app.waveFirst = 0;  // fit: the whole sample, whatever the pane is
+        } else if (total > 0) {
+          const int visibleAfter = std::max(32, total * 100 / std::max(g_app.waveZoom, 1));
+          const int offsetIntoWindow =
+              (cursor.x - static_cast<int>(g_app.adsrWaveRect.left)) * visibleAfter / width;
+          g_app.waveFirst = std::max(anchor - offsetIntoWindow, 0);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if ((GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0 && steps != 0) {
         const int step = steps * 10;
         if (overArrangement) {

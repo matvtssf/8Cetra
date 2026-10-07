@@ -207,3 +207,28 @@ instrument.observed.none = no song uses this as a kit
 instrument.disagree = (your label wins - the evidence is shown, not applied)
 instrument.samples = ASSIGNED SAMPLES
 instrument.noassign = (no sample assigned to this instrument)
+
+# --- the sample / waveform view (docs/11 14.4) -------------------------------------------------
+instrument.start = start
+instrument.loop = loop
+instrument.loop.none = NO LOOP
+instrument.loop.endless = ENDLESS (flag 0x03)
+instrument.loop.oneshot = ONE-SHOT (flag 0x01)
+instrument.samples.count = samples
+instrument.samples.of = of
+instrument.nosample = (no sample data at this address)
+instrument.marker.start = START
+instrument.marker.loopstart = LOOP
+instrument.marker.loopend = LOOP END
+instrument.view = showing
+instrument.zoom = zoom
+instrument.zoom.in = +
+instrument.zoom.out = -
+instrument.zoom.fit = FIT
+instrument.zoom.fitted = the whole sample is fitted to the view
+instrument.env.caption = envelope, from the SPU engine
+instrument.env.none = (no envelope)
+
+instrument.source = Source
+#. Free text: where this instrument was transcribed from.
+instrument.gmpatch = GM
