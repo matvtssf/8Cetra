@@ -43,12 +43,14 @@ int main() {
   // against a measured 160 ms, a 5.6% difference, where the old behaviour was 567% out.
   AKSEQ_CHECK(std::fabs(periodMs1 - 160.0) < 15.0);
 
-  // Code 0 does not occur (the census records rate 1 in all 1077 events); it is treated as the slowest
-  // setting rather than as "no vibrato", because a zero rate must not silence the modulator.
+  // Code 0 does not occur (the census found rates 1, 2 and 3 only: 1074, 2 and 1 events in 1077); it is
+  // treated as the slowest setting rather than as "no vibrato", because a zero rate must not silence
+  // the modulator.
   AKSEQ_CHECK(std::fabs(vibratoRateHzForCode(0) - kAkaoVibratoRate1Hz) < 1e-12);
 
-  // Codes 2..10 are NOT derived from anything - they appear only on 0xB8 tremolo, which this fix
-  // deliberately does not touch - so they keep the previous reading. Pinned as a record of that fact,
+  // Codes 2..10 are NOT derived from anything. On 0xB4 they are 3 events out of 1077; on 0xB8 they are
+  // 9 events in 8 songs (rates 1 x6, 2, 3, 10). Neither is touched by this fix, so both keep the
+  // previous reading. Pinned as a record of that fact,
   // not as an endorsement: if the driver's rate table is ever read out of the MIPS image, this is the
   // loop to replace.
   for (int code = 2; code <= 10; ++code) {

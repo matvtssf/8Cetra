@@ -191,3 +191,19 @@ mml.placeholder = MML export is not implemented yet - AKAO is a binary format, s
 action.reverb = Reverb off
 status.reverb.off = reverb bypassed - the song's own reverb events are ignored
 status.reverb.on = reverb on - the song's reverb events apply again
+
+# --- the instrument / sample model (docs/12) ---------------------------------------------------
+app.tab.samples = SAMPLES
+#. The bank's articulations, which is where the names from names.json live.
+instrument.program = Instrument
+instrument.nomodel = (no bank loaded yet)
+instrument.field.hint = type a value, Enter applies it and writes the manifest, Escape abandons it
+instrument.kind.melodic = MELODIC
+instrument.kind.drum = DRUM
+instrument.kind.set.melodic = this instrument is labelled melodic (your label, not the sequence's)
+instrument.kind.set.drum = this instrument is labelled a drum kit (your label, not the sequence's)
+instrument.observed.drum = the loaded songs switch a track to a kit here
+instrument.observed.none = no song uses this as a kit
+instrument.disagree = (your label wins - the evidence is shown, not applied)
+instrument.samples = ASSIGNED SAMPLES
+instrument.noassign = (no sample assigned to this instrument)

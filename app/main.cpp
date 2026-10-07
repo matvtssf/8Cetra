@@ -41,6 +41,7 @@
 #include "akseq/loc/loc.h"
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_names.h"
+#include "akseq/config/instrument_model.h"
 #include "akseq/text/encoding.h"
 #include "akseq/view/song_layout.h"
 
@@ -75,8 +76,12 @@ constexpr int kSidebarWidth = 268;
 // Each vertical tab is a full-width row. Tall enough to click, short enough that three of them cost
 // less than the horizontal strip did in truncation alone.
 constexpr int kSidebarTabHeight = 26;
-// Where the list starts: below the three stacked tabs.
-constexpr int kSidebarTabTop = 8 + 3 * kSidebarTabHeight + 4;
+// FIVE, and the count is a constant because `tabRect` is a fixed-size array indexed by a loop: the
+// last tab used to write `tabRect[3]` past the end of a 4-element array, which corrupted the stack and
+// looked like flakiness for a whole round. One number, used by the array, the strip and the layout.
+constexpr int kSidebarTabCount = 5;
+// Where the list starts: below the stacked tabs.
+constexpr int kSidebarTabTop = 8 + kSidebarTabCount * kSidebarTabHeight + 4;
 // The strip at the bottom of the sidebar holding the folder button.
 constexpr int kFolderBarHeight = 34;
 constexpr int kTitleHeight = 26;
@@ -179,18 +184,49 @@ struct AppState {
   // The sidebar is TABBED. `sidebarTab` is the single source of truth for which one is showing, so the
   // drawing and the click handling cannot disagree about where a click lands - the same discipline the
   // note helpers follow, for the same reason.
-  int sidebarTab = 0;  // 0 songs, 1 instruments, 2 sequencer
+  int sidebarTab = 0;  // 0 songs, 1 instruments, 2 sequencer, 3 MML, 4 samples
   // FOUR, not three. The MML tab made this a four-tab strip and the array was left at three, so the paint
   // wrote `tabRect[3]` PAST THE END of it - sixteen bytes of stack corruption, which is why the smoke test
   // began dying on a DIFFERENT STEP each run: 'transpose [ no note', then 'mute M', and it would have been
   // something else next. A fixed-size array indexed by a loop is not checked by the compiler, and a
   // corrupt stack does not fail where it is written.
-  RECT tabRect[4]{};
+  //
+  // FIVE now that the Samples tab exists, and the loop is bounded by kSidebarTabCount rather than by a
+  // literal, so the next tab cannot repeat the mistake.
+  RECT tabRect[kSidebarTabCount]{};
   // Tab 2: which articulation is being inspected. The origin notes are a SECOND flat string map beside
   // names.json - the same shape, one string per articulation, read by the same tolerant reader - so an
   // origin is stored in a format that already exists and is already tested, rather than in a richer one
   // this project would have to get right.
   int instrumentSelected = 0;
+  // --- THE INSTRUMENT / SAMPLE MODEL (docs/12-instrument-sample-model.md) -------------------------
+  //
+  // The application used to have ONE list of names, keyed by articulation index, and it showed them in
+  // the track list and called them instruments. The model splits the two things apart:
+  //
+  //   Sample     - the bank's articulation PLUS the documentation the user asked for (source, GM patch)
+  //   Instrument - the thing a ProgramChange selects, with its OWN name, source and GM patch, and a LIST
+  //                of assigned sample ids (a list because FF8/FF9 need many-to-one)
+  //
+  // `names.json` still loads exactly as it did and each name is attached to the SAMPLE at that index, so
+  // the migration loses nothing; each instrument then defaults to its single assigned sample's name, so
+  // the track list keeps working before anyone edits anything.
+  akseq::config::InstrumentModel instruments;
+  std::string instrumentsPath;
+  // The Samples tab's selection: a SAMPLE id. The Instruments tab's: a PROGRAM number. They are different
+  // numbers about different things, which is the whole point of the split, so they are different fields.
+  int sampleSelected = 0;
+  int instrumentProgram = 0;
+  // Which instrument field is being typed into: -1 none, 0 name, 1 source, 2 GM patch. The kind flag is a
+  // click rather than a text field.
+  int instrumentField = -1;
+  std::string instrumentEntry;
+  RECT instrumentFieldRect[3]{};
+  RECT instrumentKindRect{};
+  RECT instrumentSamplesRect{};  // the assigned-samples list, so a click can jump to a sample
+  // The sample whose properties the detail panel is showing, resolved once per paint: the selected sample
+  // on the Samples tab, and the selected instrument's FIRST assigned sample on the Instruments tab.
+  int panelSample = -1;
   // The counted loop regions, one per LoopStart..LoopUntil pair, for the blocks drawn in the
   // arrangement pane. Recomputed wherever the model is, so an edit that moves a region moves its block.
   std::vector<akseq::edit::LoopRegion> loopRegions;
@@ -726,11 +762,15 @@ void saveOrigins() {
 // not drawn, because a waveform view of a sustaining loop says nothing the first pass does not.
 void buildWaveform() {
   g_app.waveSamples.clear();
-  g_app.waveFor = g_app.instrumentSelected;
+  // THE SAMPLE THE PANEL RESOLVED, not a tab's selection: the Instruments tab shows an instrument, and the
+  // sound it makes belongs to its first assigned sample. `panelSample` is written by the paint, which is
+  // where that resolution lives, so the waveform and the panel cannot disagree about which sample is on
+  // screen.
+  g_app.waveFor = g_app.panelSample;
   if (!g_app.bank || g_app.bank->empty()) return;
   const int count = static_cast<int>(g_app.bank->articulationCount());
-  if (g_app.instrumentSelected < 0 || g_app.instrumentSelected >= count) return;
-  const auto& art = g_app.bank->articulations[static_cast<std::size_t>(g_app.instrumentSelected)];
+  if (g_app.panelSample < 0 || g_app.panelSample >= count) return;
+  const auto& art = g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)];
   if (art.spuStart < g_app.bank->spuDest) return;
   const std::size_t offset = art.spuStart - g_app.bank->spuDest;
   if (offset >= g_app.bank->samples.size()) return;
@@ -753,9 +793,135 @@ void buildWaveform() {
 // by hand. This is the one thing in the app that cannot be regenerated from anything.
 void commitOriginEntry() {
   g_app.editingOrigin = false;
-  g_app.origins.set(g_app.instrumentSelected, g_app.originEntry);
+  g_app.origins.set(g_app.panelSample, g_app.originEntry);
   g_app.originEntry.clear();
   saveOrigins();
+}
+
+// The instrument's own fields are committed here, but the manifest writer, the status line and the list
+// refresh are all defined further down (model block, transport, sidebar). Declared rather than reordered,
+// because moving the manifest writer up would put the bank/model block above the bank it describes.
+bool saveInstrumentModel();
+void showStatus(std::string text);
+void refreshSidebarList();
+
+// Commit one of the INSTRUMENT's own fields and write the manifest straight away.
+//
+// The GM patch is clamped to the General MIDI range, and EMPTY means -1 - "not assigned" - rather than 0,
+// because 0 is a real patch (Acoustic Grand Piano). That is the model's own reason for a -1 default and it
+// is why this cannot just be `atoi` into an int.
+void commitInstrumentField() {
+  const int field = g_app.instrumentField;
+  g_app.instrumentField = -1;
+  if (field < 0 || g_app.instrumentProgram < 0 ||
+      g_app.instrumentProgram >= static_cast<int>(g_app.instruments.instruments.size())) {
+    g_app.instrumentEntry.clear();
+    return;
+  }
+  auto& instrument = g_app.instruments.instruments[static_cast<std::size_t>(g_app.instrumentProgram)];
+  switch (field) {
+    case 0: instrument.name = g_app.instrumentEntry; break;
+    case 1: instrument.source = g_app.instrumentEntry; break;
+    case 2:
+      instrument.generalMidiPatch = g_app.instrumentEntry.empty()
+                                        ? -1
+                                        : std::clamp(std::atoi(g_app.instrumentEntry.c_str()), 0, 127);
+      break;
+    default: break;
+  }
+  g_app.instrumentEntry.clear();
+  showStatus(saveInstrumentModel() ? ("manifest written to " + g_app.instrumentsPath)
+                                   : std::string("the instrument manifest could not be written"));
+  // The list shows the instrument's name, so a committed name has to reach it.
+  refreshSidebarList();
+}
+
+void cancelInstrumentField() {
+  g_app.instrumentField = -1;
+  g_app.instrumentEntry.clear();
+  showStatus("instrument field abandoned");
+}
+
+// --- the instrument / sample model, and its sidecar -----------------------------------------------
+//
+// The model itself lives in core (instrument_model.h) and is gated by tests/instrument_model.cpp; what
+// belongs to the APP is when it is built from the bank and where the user's edits are kept.
+//
+// PERSISTENCE IS CORE'S `writeManifest`/`parseManifest` (instrument_model.h), which the model's own test
+// gates: `key=value` lines, versioned, tolerant of unknown sections, and writing only the fields that
+// differ from their defaults. The app's job is just the FILE - beside `names.json`, because the sample
+// data belongs to the bank rather than to one song.
+
+// Defined near the transport, below; declared here because building the model reports what it read.
+void showStatus(std::string text);
+
+// Where the manifest lives: beside the bank, the same rule names.json follows.
+[[nodiscard]] std::string instrumentModelPathFor(const std::string& bankDir) {
+  const std::string names = akseq::config::InstrumentNames::defaultPathFor(bankDir);
+  const std::size_t slash = names.find_last_of("\\/");
+  if (slash == std::string::npos) return "instruments.txt";
+  return names.substr(0, slash + 1) + "instruments.txt";
+}
+
+// The user's edits, written when they are committed rather than at exit: this is hand-authored data and a
+// crash must not discard it (the same rule the origin field follows).
+bool saveInstrumentModel() {
+  if (g_app.instrumentsPath.empty() || g_app.instruments.empty()) return false;
+  std::ofstream out(g_app.instrumentsPath, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out << akseq::config::writeManifest(g_app.instruments);
+  return out.good();
+}
+
+// BUILD THE MODEL: migrate names.json onto the samples, then OVERLAY the user's manifest on top. The order
+// matters and is the model's own contract: parseManifest leaves fields it does not mention untouched, so
+// an old manifest keeps the names.json names for everything it never spoke about.
+void buildInstrumentModel() {
+  const std::size_t count = g_app.bank ? g_app.bank->articulationCount() : 0;
+  g_app.instruments = akseq::config::modelFromBank(count, g_app.instrumentNames);
+  // The bank's own numbers are REPORTED in the sample record, so a view can show them without the bank.
+  if (g_app.bank) {
+    for (std::size_t i = 0; i < g_app.instruments.samples.size() && i < count; ++i) {
+      const auto& art = g_app.bank->articulations[i];
+      auto& sample = g_app.instruments.samples[i];
+      sample.spuStart = art.spuStart;
+      sample.spuLoop = art.spuLoop;
+      sample.unityKey = art.unityKey;
+      sample.fineTuneCents = art.fineTuneCents;
+    }
+  }
+  g_app.instrumentsPath = instrumentModelPathFor(g_app.folder.string());
+  std::ifstream in(g_app.instrumentsPath, std::ios::binary);
+  if (in) {
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string error;
+    if (!akseq::config::parseManifest(text, g_app.instruments, &error)) {
+      // A manifest this build cannot read is REPORTED and otherwise ignored: the app opens the song with
+      // the names.json migration rather than refusing to start over documentation.
+      showStatus("instrument manifest ignored: " + error);
+    } else if (!text.empty()) {
+      showStatus("instrument manifest read from " + g_app.instrumentsPath);
+    }
+  }
+}
+
+// The sample the Instruments tab is showing: the selected instrument's FIRST assigned sample. -1 when it
+// has none, which is a real state (a program may select an instrument nothing is assigned to) and must not
+// silently become sample 0.
+[[nodiscard]] int firstSampleOfProgram(int program) {
+  const akseq::config::Instrument* instrument = g_app.instruments.instrumentForProgram(program);
+  if (instrument == nullptr || instrument->samples.empty()) return -1;
+  return instrument->samples.front();
+}
+
+// The name to show for a program in the track list: the INSTRUMENT's own name, never a sample's.
+[[nodiscard]] std::string instrumentLabelForProgram(int program) {
+  if (g_app.instruments.empty()) {
+    // Before a bank has been parsed there is no model; the old flat map is the honest fallback rather
+    // than an empty list, and it is what the app showed before this existed.
+    return g_app.instrumentNames.find(program);
+  }
+  return g_app.instruments.labelForProgram(program);
 }
 
 void scanSongs() {
@@ -820,11 +986,22 @@ LRESULT CALLBACK listProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
     const int item = static_cast<int>(LOWORD(hit));
     if (HIWORD(hit) == 0 && item >= 0) {
       if (g_app.sidebarTab == 1) {
-        // Tab 2: picking an articulation, which decodes its sample for the waveform view.
-        const int count = g_app.bank ? static_cast<int>(g_app.bank->articulationCount()) : 0;
-        if (item < count) {
+        // The INSTRUMENTS tab: the selection is a PROGRAM, and the panel resolves it to that instrument's
+        // first assigned sample for the waveform. A program with no sample assigned is a real state, so the
+        // panel simply says so rather than showing sample 0.
+        if (item < static_cast<int>(g_app.instruments.instruments.size())) {
           SendMessageW(hwnd, LB_SETCURSEL, item, 0);
-          g_app.instrumentSelected = item;
+          g_app.instrumentProgram = item;
+          g_app.panelSample = firstSampleOfProgram(item);
+          buildWaveform();
+          if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
+        }
+      } else if (g_app.sidebarTab == 4) {
+        // The SAMPLES tab: the selection is a SAMPLE id, which is what the panel and the waveform describe.
+        if (item < static_cast<int>(g_app.instruments.samples.size())) {
+          SendMessageW(hwnd, LB_SETCURSEL, item, 0);
+          g_app.sampleSelected = item;
+          g_app.panelSample = item;
           buildWaveform();
           if (g_app.window != nullptr) InvalidateRect(g_app.window, nullptr, FALSE);
         }
@@ -971,6 +1148,10 @@ bool loadSong(int index) {
       g_app.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
     }
   }
+  // THE MODEL IS BUILT WHEN THE BANK IS, and only then: `names.json` is loaded by scanSongs and the bank
+  // by the line above, so this is the first moment both exist. Rebuilding it anywhere else would throw
+  // away every source/GM/kind the user had typed.
+  buildInstrumentModel();
 
   g_app.current = index;
   g_app.sourcePath = file;
@@ -1062,13 +1243,9 @@ void layoutSidebar(HWND hwnd) {
   // {0,0,0,0} one would be, by a click at the origin.
   g_app.folderRect = RECT{0, 0, -1, -1};
 
-  if (g_app.sidebarTab == 1) {
-    // THE INSTRUMENTS TAB: below the header, like the songs.
-    //
-    // It used to start at y=10, which is INSIDE the header - so the list was drawn UNDER the transport
-    // bar and its first rows were hidden behind it. That is what "the instruments are still not showing"
-    // was: they were there, behind the transport. The SONGS tab was fixed in 11.52 and this one was left
-    // with the old position, which is the same fault in the same place one tab over.
+  if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
+    // THE INSTRUMENTS AND SAMPLES TABS both list a bank-owned collection in the same column, at the same
+    // place, for the same reason: the list IS the collection. Which collection is the tab's business.
     ShowWindow(g_app.list, SW_SHOW);
     const int bodyLeft = kSidebarWidth + 12;
     const int listTop = kHeaderHeight + 8;
@@ -1693,8 +1870,11 @@ void applyAdsrEdit(int fieldIndex, int value) {
     return;
   }
   if (fieldIndex < 0 || fieldIndex >= 8) return;
-  const int selected =
-      std::clamp(g_app.instrumentSelected, 0, static_cast<int>(g_app.bank->articulationCount()) - 1);
+  // The ADSR belongs to the SAMPLE the panel resolved, so an edit on the Instruments tab changes the
+  // envelope of that instrument's first assigned sample rather than of whatever index happened to be
+  // selected in another tab - which is a number about a different thing.
+  const int selected = std::clamp(g_app.panelSample, 0,
+                                  static_cast<int>(g_app.bank->articulationCount()) - 1);
   const int clamped = std::clamp(value, 0, kAdsrFields[fieldIndex].maxValue);
   auto edited = std::make_shared<akseq::play::AkaoBank>(*g_app.bank);
   auto& art = edited->articulations[static_cast<std::size_t>(selected)];
@@ -1853,21 +2033,44 @@ void refreshSidebarList() {
   SendMessageW(g_app.list, LB_RESETCONTENT, 0, 0);
 
   if (g_app.sidebarTab == 1) {
-    // The instrument bank. Every articulation the bank carries, named where the user has named it and
-    // numbered where they have not, so the list doubles as the list of work remaining.
-    const int count = g_app.bank ? static_cast<int>(g_app.bank->articulationCount()) : 0;
-    for (int i = 0; i < count; ++i) {
-      const std::string& named = g_app.instrumentNames.find(i);
-      char text[160];
-      std::snprintf(text, sizeof(text), "%3d  %s", i,
-                    named.empty() ? akseq::loc::tr("instrument.unnamed").c_str() : named.c_str());
+    // THE INSTRUMENTS. Every PROGRAM the AKAO format can select, under the INSTRUMENT's own name - which
+    // is the change docs/12 exists for: this list used to be the bank's articulations with the SAMPLE
+    // names on them, and the thing a ProgramChange selects had no name anywhere.
+    //
+    // All 128, not just the bank's 93: a sequence may select any program, and the model's own comment says
+    // why an absent record is indistinguishable from a silent one.
+    for (std::size_t i = 0; i < g_app.instruments.instruments.size(); ++i) {
+      const auto& instrument = g_app.instruments.instruments[i];
+      const std::string name = instrument.name.empty()
+                                   ? g_app.instruments.labelForProgram(instrument.program)
+                                   : instrument.name;
+      char text[192];
+      std::snprintf(text, sizeof(text), "%3d  %s%s", instrument.program, name.c_str(),
+                    instrument.kind == akseq::config::InstrumentKind::Drum ? "  [drum]" : "");
       const std::wstring wide = toWide(text);
       SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
     }
-    if (count > 0) {
-      g_app.instrumentSelected = std::clamp(g_app.instrumentSelected, 0, count - 1);
-      SendMessageW(g_app.list, LB_SETCURSEL, g_app.instrumentSelected, 0);
+    g_app.instrumentProgram =
+        std::clamp(g_app.instrumentProgram, 0, std::max(static_cast<int>(g_app.instruments.instruments.size()) - 1, 0));
+    SendMessageW(g_app.list, LB_SETCURSEL, g_app.instrumentProgram, 0);
+    return;
+  }
+
+  if (g_app.sidebarTab == 4) {
+    // THE SAMPLES: the bank's articulations, which is where the names from names.json now live - "all the
+    // instrument names we're using will need to be moved to the samples tab".
+    for (std::size_t i = 0; i < g_app.instruments.samples.size(); ++i) {
+      const auto& sample = g_app.instruments.samples[i];
+      char text[192];
+      std::snprintf(text, sizeof(text), "%3d  %s  %u..%u", sample.id,
+                    g_app.instruments.labelForSample(sample.id).c_str(),
+                    static_cast<unsigned>(sample.spuStart), static_cast<unsigned>(sample.spuLoop));
+      const std::wstring wide = toWide(text);
+      SendMessageW(g_app.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
     }
+    g_app.sampleSelected = std::clamp(
+        g_app.sampleSelected, 0, std::max(static_cast<int>(g_app.instruments.samples.size()) - 1, 0));
+    SendMessageW(g_app.list, LB_SETCURSEL, g_app.sampleSelected, 0);
     return;
   }
 
@@ -1913,8 +2116,10 @@ void refreshSidebarList() {
   std::snprintf(text, sizeof(text), "%2zu", t + 1);
   std::string label = text;
   if (g_app.player != nullptr) {
-    const std::string& named = g_app.instrumentNames.find(
-        static_cast<int>(g_app.player->soundingProgramOfTrack(t)));
+    // THE INSTRUMENT'S NAME, not the sample's. The program a track is SOUNDING selects an instrument, and
+    // the model owns that name; showing the sample name here was the conflation docs/12 exists to undo.
+    const std::string named =
+        instrumentLabelForProgram(static_cast<int>(g_app.player->soundingProgramOfTrack(t)));
     if (!named.empty()) label += "  " + named;
     if (g_app.player->isTrackMuted(t)) label = "M  " + label;
   }
@@ -2254,6 +2459,125 @@ void exportEdited() {
   g_app.dirty = false;
 }
 
+// --- the instrument detail panel (the Instruments tab) --------------------------------------------
+//
+// WHAT AN INSTRUMENT HAS THAT A SAMPLE DOES NOT: its own NAME (the user's word for the thing a
+// ProgramChange selects), the SOURCE it was transcribed from, the GENERAL MIDI patch it corresponds to,
+// its melodic/drum KIND, and the SAMPLES assigned to it. That is exactly what the user asked for, and it
+// is drawn from the model rather than from names.json, which only ever described samples.
+//
+// THE KIND FLAG IS THREE FACTS, NOT ONE (docs/12 7.2): `kind` here is the user's editable label,
+// `observedDrumUse` is evidence derived from the loaded songs, and a track's 0xEC/0xED is runtime state
+// that is never overridden by either. Where the label and the evidence disagree the label WINS and the
+// disagreement is SHOWN - the app must not silently relabel an instrument the user classified.
+int drawInstrumentPanel(HDC target, const RECT& panel, int y) {
+  const akseq::config::Instrument* instrument =
+      g_app.instruments.instrumentForProgram(g_app.instrumentProgram);
+  if (instrument == nullptr) {
+    SetTextColor(target, RGB(140, 148, 166));
+    RECT none{panel.left + 8, y, panel.right - 8, y + 18};
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.nomodel")).c_str(), -1, &none,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    return y + 20;
+  }
+
+  char head[192];
+  std::snprintf(head, sizeof(head), "%s %d", akseq::loc::tr("instrument.program").c_str(),
+                instrument->program);
+  SetTextColor(target, RGB(232, 214, 168));
+  RECT hr{panel.left + 8, y, panel.right - 8, y + 18};
+  DrawTextW(target, toWide(head).c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+  y += 20;
+
+  // THREE EDITABLE FIELDS, one row each: name, source, GM patch. A click starts typing; Enter commits and
+  // writes the manifest, Escape abandons. The rectangles are the ones painted, so what is clicked is what
+  // is drawn.
+  const char* const labels[3] = {"instrument.name", "instrument.source", "instrument.gmpatch"};
+  const std::string values[3] = {
+      instrument->name,
+      instrument->source,
+      instrument->generalMidiPatch >= 0 ? std::to_string(instrument->generalMidiPatch) : std::string(),
+  };
+  for (int i = 0; i < 3; ++i) {
+    const int columnW = (static_cast<int>(panel.right) - static_cast<int>(panel.left) - 16) / 3;
+    const int left = static_cast<int>(panel.left) + 8 + i * columnW;
+    g_app.instrumentFieldRect[i] = RECT{left, y, left + columnW - 4, y + 18};
+    const bool active = g_app.instrumentField == i;
+    HBRUSH field = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(24, 27, 34));
+    FillRect(target, &g_app.instrumentFieldRect[i], field);
+    DeleteObject(field);
+    std::string shown = std::string(akseq::loc::tr(labels[i])) + " " +
+                        ((active && !g_app.instrumentEntry.empty()) ? g_app.instrumentEntry
+                         : values[i].empty()              ? std::string("-")
+                                                          : values[i]);
+    if (active) shown += "|";
+    SetTextColor(target, active ? RGB(255, 226, 150) : RGB(196, 206, 224));
+    RECT fr = g_app.instrumentFieldRect[i];
+    fr.left += 4;
+    DrawTextW(target, toWide(shown).c_str(), -1, &fr,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  }
+  y += 22;
+
+  // THE KIND FLAG, editable, with the DERIVED evidence beside it. One boolean here would be wrong in both
+  // directions (docs/12 7.2), so the label and the evidence are drawn as two statements.
+  {
+    const bool drum = instrument->kind == akseq::config::InstrumentKind::Drum;
+    const int w = 132;
+    g_app.instrumentKindRect = RECT{panel.left + 8, y, panel.left + 8 + w, y + 18};
+    HBRUSH kb = CreateSolidBrush(drum ? RGB(150, 86, 56) : RGB(44, 70, 58));
+    FillRect(target, &g_app.instrumentKindRect, kb);
+    DeleteObject(kb);
+    SetTextColor(target, RGB(240, 240, 240));
+    RECT kt = g_app.instrumentKindRect;
+    DrawTextW(target,
+              toWide(akseq::loc::tr(drum ? "instrument.kind.drum" : "instrument.kind.melodic")).c_str(),
+              -1, &kt, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    std::string evidence = instrument->observedDrumUse ? akseq::loc::tr("instrument.observed.drum")
+                                                       : akseq::loc::tr("instrument.observed.none");
+    if (instrument->observedDrumUse && !drum) evidence += "  " + akseq::loc::tr("instrument.disagree");
+    SetTextColor(target, instrument->observedDrumUse ? RGB(226, 176, 96) : RGB(120, 130, 150));
+    RECT er{g_app.instrumentKindRect.right + 8, y, panel.right - 8, y + 18};
+    DrawTextW(target, toWide(evidence).c_str(), -1, &er,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  }
+  y += 22;
+
+  // THE ASSIGNED SAMPLES. A LIST because FF8/FF9 need many-to-one; for FF4-7 it is one entry, which is the
+  // user's own stated assumption.
+  SetTextColor(target, RGB(150, 158, 176));
+  RECT sl{panel.left + 8, y, panel.right - 8, y + 16};
+  DrawTextW(target, toWide(akseq::loc::tr("instrument.samples")).c_str(), -1, &sl,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+  y += 18;
+  g_app.instrumentSamplesRect = RECT{panel.left + 8, y, panel.right - 8, y};
+  if (instrument->samples.empty()) {
+    SetTextColor(target, RGB(120, 128, 145));
+    RECT none{panel.left + 16, y, panel.right - 8, y + 16};
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.noassign")).c_str(), -1, &none,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    y += 18;
+  } else {
+    for (const int id : instrument->samples) {
+      const akseq::config::Sample* sample = g_app.instruments.sampleById(id);
+      const std::string sampleName =
+          sample != nullptr ? g_app.instruments.labelForSample(id) : std::string("?");
+      const std::string address =
+          sample != nullptr ? std::to_string(sample->spuStart) + ".." + std::to_string(sample->spuLoop)
+                            : std::string("?");
+      char text[192];
+      std::snprintf(text, sizeof(text), "%d  %s  (%s)", id, sampleName.c_str(), address.c_str());
+      SetTextColor(target, RGB(126, 186, 255));
+      RECT row{panel.left + 16, y, panel.right - 8, y + 16};
+      DrawTextW(target, toWide(text).c_str(), -1, &row,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      g_app.instrumentSamplesRect.bottom = y + 16;
+      y += 17;
+    }
+  }
+  return y + 4;
+}
+
 void drawApp(HWND hwnd, HDC target) {
   RECT rc{};
   GetClientRect(hwnd, &rc);
@@ -2591,11 +2915,12 @@ void drawApp(HWND hwnd, HDC target) {
     }
   }
 
-  // --- instrument detail (tab 2) --------------------------------------------
+  // --- instrument / sample detail (the Instruments and Samples tabs) ---------
   //
-  // Everything the bank knows about one articulation, in the room below the list. The waveform is the
-  // decoded sample rather than a drawing of an idea, so a wrong spuStart would be visible here.
-  if (g_app.sidebarTab == 1) {
+  // Everything the bank knows about one SAMPLE, in the room below the list, plus - on the Instruments tab
+  // - the instrument's own name, source, GM patch, kind and assigned samples. The waveform is the decoded
+  // sample rather than a drawing of an idea, so a wrong spuStart would be visible here.
+  if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
     // `panelBounds`, not `rc`: the compiler flagged a second `rc` here as hiding the one above, and the
     // sibling of that warning - a `body` hiding another `body` - turned out to be a fill painting over
     // this panel. A warning that names something you just added is a bug report, not housekeeping.
@@ -2610,17 +2935,31 @@ void drawApp(HWND hwnd, HDC target) {
     DeleteObject(pb);
 
     const int count = g_app.bank ? static_cast<int>(g_app.bank->articulationCount()) : 0;
-    const int selected = std::clamp(g_app.instrumentSelected, 0, std::max(count - 1, 0));
+    // WHAT THE PANEL IS SHOWING. Samples tab: the selected SAMPLE. Instruments tab: the selected
+    // instrument's FIRST assigned sample, because the sound belongs to a sample and an instrument selects
+    // one (docs/12). -1 means "no sample assigned", which is a real state for a program whose instrument
+    // has none - and it must not silently become sample 0.
+    g_app.panelSample =
+        g_app.sidebarTab == 4
+            ? (g_app.sampleSelected >= 0 && g_app.sampleSelected < count ? g_app.sampleSelected : -1)
+            : firstSampleOfProgram(g_app.instrumentProgram);
+    const int selected = g_app.panelSample;
     int y = panel.top + 6;
+    if (g_app.sidebarTab == 1) y += 0, y = drawInstrumentPanel(target, panel, y);
 
-    if (count > 0) {
+    // The sample section below is the SAME code for both tabs: the sample's own name, envelope, addresses,
+    // waveform and provenance. Only which sample it describes changes.
+    if (count > 0 && selected >= 0) {
       const auto& art = g_app.bank->articulations[static_cast<std::size_t>(selected)];
-      const std::string& named = g_app.instrumentNames.find(selected);
+      const std::string sampleLabel = g_app.instruments.empty()
+                                          ? g_app.instrumentNames.find(selected)
+                                          : g_app.instruments.labelForSample(selected);
 
       char head[192];
-      std::snprintf(head, sizeof(head), "%d  %s", selected,
-                    named.empty() ? akseq::loc::tr("instrument.unnamed").c_str() : named.c_str());
-      SetTextColor(target, named.empty() ? RGB(140, 148, 166) : RGB(232, 214, 168));
+      std::snprintf(head, sizeof(head), "%s %d  %s", akseq::loc::tr("instrument.sample").c_str(), selected,
+                    sampleLabel.empty() ? akseq::loc::tr("instrument.unnamed").c_str()
+                                        : sampleLabel.c_str());
+      SetTextColor(target, sampleLabel.empty() ? RGB(140, 148, 166) : RGB(232, 214, 168));
       RECT hr{panel.left + 8, y, panel.right - 8, y + 18};
       DrawTextW(target, toWide(head).c_str(), -1, &hr,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -2817,9 +3156,9 @@ void drawApp(HWND hwnd, HDC target) {
   // column; stacked, every label has the full width. The strip IS the heading - a separate title above
   // it would take a row to say what the selected tab already says.
   {
-    static const char* const kTabKeys[4] = {"app.songs", "app.tab.instruments", "app.tab.sequencer",
-                                          "app.tab.mml"};
-    for (int i = 0; i < 4; ++i) {
+    static const char* const kTabKeys[kSidebarTabCount] = {
+        "app.songs", "app.tab.instruments", "app.tab.sequencer", "app.tab.mml", "app.tab.samples"};
+    for (int i = 0; i < kSidebarTabCount; ++i) {
       RECT r{6, 8 + i * kSidebarTabHeight, kSidebarWidth - 6,
              8 + i * kSidebarTabHeight + kSidebarTabHeight - 2};
       g_app.tabRect[i] = r;
@@ -3205,12 +3544,11 @@ void drawApp(HWND hwnd, HDC target) {
         DrawTextW(target, L"S", -1, &sr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
       }
       std::string label = row.label;
-      // Then the instrument, by the name the user transcribed where one exists. `row.label` is already
-      // the channel number, so an unnamed articulation reads exactly as it did before names existed
-      // rather than gaining a second number.
+      // Then the INSTRUMENT's name - the thing the program selects - where one exists. `row.label` is
+      // already the channel number, so an unnamed one still reads as it did before names existed.
       if (g_app.player != nullptr && row.track < 64) {
-        const std::string& named = g_app.instrumentNames.find(
-            static_cast<int>(g_app.player->soundingProgramOfTrack(row.track)));
+        const std::string named =
+            instrumentLabelForProgram(static_cast<int>(g_app.player->soundingProgramOfTrack(row.track)));
         if (!named.empty()) label += "  " + named;
       }
       const std::wstring label2 = toWide(label);
@@ -4565,17 +4903,22 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const auto inside = [&](const RECT& r) {
           return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
         };
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kSidebarTabCount; ++i) {
           if (!inside(g_app.tabRect[i])) continue;
           if (g_app.sidebarTab != i) {
             // Commit rather than discard: switching tabs with text in the origin field must not throw
             // it away, and it is written to disk as it is committed.
             if (g_app.editingOrigin) commitOriginEntry();
+            if (g_app.instrumentField >= 0) commitInstrumentField();
             g_app.sidebarTab = i;
             g_app.editingOrigin = false;
-            if (g_app.sidebarTab == 1 && g_app.waveFor != g_app.instrumentSelected) {
-              buildWaveform();
-            }
+            // A different tab shows a different collection, so the model has to resolve the panel's sample
+            // again before the waveform is decoded - otherwise the Instruments tab shows the sample the
+            // Samples tab was on, which is a number about the other list.
+            g_app.panelSample = (i == 4)
+                                    ? g_app.sampleSelected
+                                    : (i == 1 ? firstSampleOfProgram(g_app.instrumentProgram) : -1);
+            if ((i == 1 || i == 4) && g_app.waveFor != g_app.panelSample) buildWaveform();
             refreshSidebarList();
             layoutSidebar(hwnd);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -4583,6 +4926,47 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           return 0;
         }
         if (g_app.sidebarTab == 1) {
+          // THE INSTRUMENT'S OWN FIELDS: name, source, GM patch, and the kind flag. Tested before the
+          // sample fields below, because they are drawn above them.
+          for (int i = 0; i < 3; ++i) {
+            if (!inside(g_app.instrumentFieldRect[i])) continue;
+            const akseq::config::Instrument* instrument =
+                g_app.instruments.instrumentForProgram(g_app.instrumentProgram);
+            if (instrument == nullptr) return 0;
+            g_app.instrumentField = i;
+            g_app.instrumentEntry = i == 0   ? instrument->name
+                                    : i == 1 ? instrument->source
+                                             : (instrument->generalMidiPatch >= 0
+                                                    ? std::to_string(instrument->generalMidiPatch)
+                                                    : std::string());
+            SetFocus(hwnd);
+            showStatus(akseq::loc::tr("instrument.field.hint"));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          if (g_app.instrumentKindRect.right > g_app.instrumentKindRect.left &&
+              inside(g_app.instrumentKindRect)) {
+            // THE USER'S LABEL, and only the user's label. The derived evidence is not consulted and the
+            // sequence's runtime 0xEC state is not touched: docs/12 7.2 - where the label and the evidence
+            // disagree the LABEL WINS, and the disagreement is shown rather than resolved.
+            if (g_app.instrumentProgram >= 0 &&
+                g_app.instrumentProgram < static_cast<int>(g_app.instruments.instruments.size())) {
+              auto& instrument =
+                  g_app.instruments.instruments[static_cast<std::size_t>(g_app.instrumentProgram)];
+              instrument.kind = instrument.kind == akseq::config::InstrumentKind::Drum
+                                    ? akseq::config::InstrumentKind::Melodic
+                                    : akseq::config::InstrumentKind::Drum;
+              saveInstrumentModel();
+              showStatus(akseq::loc::tr(instrument.kind == akseq::config::InstrumentKind::Drum
+                                            ? "instrument.kind.set.drum"
+                                            : "instrument.kind.set.melodic"));
+              refreshSidebarList();
+              InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+          }
+        }
+        if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
           // THE ENVELOPE FIELDS. Tested before the origin field, because they are drawn above it and the
           // click must land on what it looks like it lands on.
           for (int i = 0; i < 4; ++i) {
@@ -4591,12 +4975,13 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             // Commit rather than discard: an origin note typed and then abandoned by clicking a knob must
             // not be thrown away - the same rule the tab switch follows.
             if (g_app.editingOrigin) commitOriginEntry();
+            if (g_app.instrumentField >= 0) commitInstrumentField();
             g_app.adsrField = fieldIndex;
             g_app.adsrDragStartY = y;
             g_app.adsrDragStartValue =
-                (g_app.bank && g_app.instrumentSelected >= 0 &&
-                 g_app.instrumentSelected < static_cast<int>(g_app.bank->articulationCount()))
-                    ? g_app.bank->articulations[static_cast<std::size_t>(g_app.instrumentSelected)]
+                (g_app.bank && g_app.panelSample >= 0 &&
+                 g_app.panelSample < static_cast<int>(g_app.bank->articulationCount()))
+                    ? g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)]
                           .adsrFields[static_cast<std::size_t>(fieldIndex)]
                     : 0;
             g_app.adsrDragValue = g_app.adsrDragStartValue;
@@ -4608,12 +4993,13 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
           }
         }
-        if (g_app.sidebarTab == 1 && g_app.originRect.right > 0 && inside(g_app.originRect)) {
+        if ((g_app.sidebarTab == 1 || g_app.sidebarTab == 4) && g_app.originRect.right > 0 &&
+            inside(g_app.originRect)) {
           g_app.adsrField = -1;  // the origin field takes the keyboard, so the knob must let it go
           g_app.adsrTyping = false;
           g_app.adsrEntry.clear();
           g_app.editingOrigin = true;
-          g_app.originEntry = g_app.origins.find(g_app.instrumentSelected);
+          g_app.originEntry = g_app.origins.find(g_app.panelSample);
           SetFocus(hwnd);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
@@ -5337,6 +5723,26 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // The origin field owns the keyboard the same way, and takes FREE TEXT rather than digits: it is
       // a provenance note and nothing parses it. Printable characters only, so a stray control code
       // cannot end up in a file the user has to read.
+      // AN INSTRUMENT FIELD TAKES TYPED TEXT - free text for the name and the source, digits for the GM
+      // patch. Printable characters only, so a stray control code cannot reach the manifest, and the
+      // number field refuses anything that is not a digit rather than parsing garbage.
+      if (g_app.instrumentField >= 0 && !g_app.editingOrigin) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        const bool numeric = g_app.instrumentField == 2;
+        if (ch == L'\r' || ch == L'\n') {
+          commitInstrumentField();
+        } else if (ch == 0x1B) {  // Escape
+          cancelInstrumentField();
+        } else if (ch == L'\b') {
+          if (!g_app.instrumentEntry.empty()) g_app.instrumentEntry.pop_back();
+        } else if (numeric ? (ch >= L'0' && ch <= L'9') : (ch >= 0x20 && ch < 0x7F)) {
+          if (g_app.instrumentEntry.size() < (numeric ? 3u : 96u)) {
+            g_app.instrumentEntry.push_back(static_cast<char>(ch));
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       // AN ENVELOPE FIELD TAKES A TYPED NUMBER. Digits only, and only after a click has selected the
       // field - otherwise every keystroke in the app would be a number for a knob nobody pointed at.
       if (g_app.adsrField >= 0 && !g_app.editingOrigin) {
@@ -5433,15 +5839,28 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      // And an INSTRUMENT field, which owns the keyboard while it is being typed into: Space must not
+      // start playback in the middle of a source note, and [ or ] must not transpose the song behind it.
+      if (g_app.instrumentField >= 0) {
+        if (wParam == VK_RETURN) {
+          commitInstrumentField();
+        } else if (wParam == VK_ESCAPE) {
+          cancelInstrumentField();
+        } else if (wParam == VK_BACK) {
+          if (!g_app.instrumentEntry.empty()) g_app.instrumentEntry.pop_back();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       // And an ENVELOPE FIELD, which owns the keyboard the same way: Space must not start playback while
       // a number is being typed into a knob, and [ or ] must not transpose the song behind it.
       if (g_app.adsrField >= 0) {
         const int fieldIndex = g_app.adsrField;
         const int maxValue = kAdsrFields[fieldIndex].maxValue;
         const int current =
-            (g_app.bank && g_app.instrumentSelected >= 0 &&
-             g_app.instrumentSelected < static_cast<int>(g_app.bank->articulationCount()))
-                ? g_app.bank->articulations[static_cast<std::size_t>(g_app.instrumentSelected)]
+            (g_app.bank && g_app.panelSample >= 0 &&
+             g_app.panelSample < static_cast<int>(g_app.bank->articulationCount()))
+                ? g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)]
                       .adsrFields[static_cast<std::size_t>(fieldIndex)]
                 : 0;
         if (wParam == VK_RETURN) {

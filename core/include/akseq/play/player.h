@@ -119,12 +119,13 @@ void uploadPreviewBank(chip::spu::Ram& ram) noexcept;
 // measure 144-160 ms per cycle, i.e. 6.25-6.94 Hz.
 //
 // WHAT IS ANCHORED AND WHAT IS NOT. Only code 1 is anchored, because only code 1 has an independent
-// measurement (it is also the only rate 0xB4 ever sends: docs/10's census records rate 1 in all 1077
-// events). Codes 2..10 appear only on 0xB8 tremolo and are NOT derived from anything; they keep the
-// operand-as-Hz reading they had before, which is wrong but unobserved, and changing it would be a
-// guess. The driver's own rate table could not be located (see the report): the opcode dispatch table
-// found at VMA 0x80049548 does not agree with the opcode order, and the music does not execute in the
-// emulator, so no handler could be traced or read with confidence.
+// measurement. It is also very nearly the only rate 0xB4 sends - a full census of the 90-song set gives
+// 1074 events at rate 1, two at rate 2 (102a Opening ~ Bombing Mission) and one at rate 3 (408 Hurry,
+// Faster!) - so codes 2..10 are 3 events out of 1077 and NOT derived from anything; they keep the
+// operand-as-Hz reading they had before, which is wrong but essentially unobserved, and changing it
+// would be a guess. The driver's own rate table could not be located (see the report): the opcode
+// dispatch table found at VMA 0x80049548 does not agree with the opcode order, and the music does not
+// execute in the emulator, so no handler could be traced or read with confidence.
 inline constexpr double kAkaoVibratoRate1Hz = 6.6;  // 1/6.6 s = 151.5 ms, against the measured 160 ms
 
 [[nodiscard]] constexpr double vibratoRateHzForCode(int code) noexcept {

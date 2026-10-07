@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 120> kCatalog = {{
+inline constexpr std::array<Entry, 133> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
     {"action.folder", "Folder...", "フォルダ..."},
@@ -21,6 +21,7 @@ inline constexpr std::array<Entry, 120> kCatalog = {{
     {"app.songs", "SONGS", "曲一覧"},
     {"app.tab.instruments", "INSTRUMENTS", "音色"},
     {"app.tab.mml", "MML", "MML"},
+    {"app.tab.samples", "SAMPLES", "サンプル"},
     {"app.tab.sequencer", "SEQUENCER", "シーケンサー"},
     {"app.title", "Cetra", "Cetra"},
     {"error.load.failed", "load failed: {detail}", "読み込みに失敗しました: {detail}"},
@@ -38,10 +39,22 @@ inline constexpr std::array<Entry, 120> kCatalog = {{
     {"help.mouse.4", "click a track to select it", "トラックをクリックすると選択します"},
     {"help.title", "Akao Sequencer - controls", "Akao Sequencer - 操作一覧"},
     {"instrument.adsr", "ADSR", "ADSR"},
+    {"instrument.disagree", "(your label wins - the evidence is shown, not applied)", "(ユーザーの指定が優先されます - 証拠は表示のみ)"},
+    {"instrument.field.hint", "type a value, Enter applies it and writes the manifest, Escape abandons it", "値を入力し Enter で確定してマニフェストに書き出します。Escape で破棄します"},
     {"instrument.hint", "click a name to type it, an origin to describe where the sample came from", "名前をクリックすると入力、由来をクリックすると出典を記入できます"},
+    {"instrument.kind.drum", "DRUM", "ドラム"},
+    {"instrument.kind.melodic", "MELODIC", "旋律"},
+    {"instrument.kind.set.drum", "this instrument is labelled a drum kit (your label, not the sequence's)", "この楽器はドラムキットとして分類されました (曲ではなくユーザーの指定)"},
+    {"instrument.kind.set.melodic", "this instrument is labelled melodic (your label, not the sequence's)", "この楽器は旋律として分類されました (曲ではなくユーザーの指定)"},
     {"instrument.name", "Name", "名前"},
+    {"instrument.noassign", "(no sample assigned to this instrument)", "(この楽器に割り当てられたサンプルはありません)"},
+    {"instrument.nomodel", "(no bank loaded yet)", "(バンクがまだ読み込まれていません)"},
+    {"instrument.observed.drum", "the loaded songs switch a track to a kit here", "読み込んだ曲がこの位置のキットにトラックを切り替えます"},
+    {"instrument.observed.none", "no song uses this as a kit", "この楽器をキットとして使う曲はありません"},
     {"instrument.origin", "Origin", "由来"},
+    {"instrument.program", "Instrument", "楽器"},
     {"instrument.sample", "Sample", "サンプル"},
+    {"instrument.samples", "ASSIGNED SAMPLES", "割り当てられたサンプル"},
     {"instrument.unnamed", "(not named yet)", "(未命名)"},
     {"mml.placeholder", "MML export is not implemented yet - AKAO is a binary format, so MML has to be generated, and the dialect is still being decided.", "MML 出力は未実装です。AKAO はバイナリ形式のため MML は生成する必要があり、方言は検討中です。"},
     {"pane.channel", "{number}", "チャンネル{number}"},

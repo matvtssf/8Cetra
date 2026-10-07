@@ -152,3 +152,19 @@ mml.placeholder = MML 出力は未実装です。AKAO はバイナリ形式の�
 action.reverb = リバーブ OFF
 status.reverb.off = リバーブをバイパスしました
 status.reverb.on = リバーブを有効にしました
+
+# --- 楽器 / サンプルモデル (docs/12) ------------------------------------------------------------
+app.tab.samples = サンプル
+#. バンクのアーティキュレーション。names.json の名前はここに移ります。
+instrument.program = 楽器
+instrument.nomodel = (バンクがまだ読み込まれていません)
+instrument.field.hint = 値を入力し Enter で確定してマニフェストに書き出します。Escape で破棄します
+instrument.kind.melodic = 旋律
+instrument.kind.drum = ドラム
+instrument.kind.set.melodic = この楽器は旋律として分類されました (曲ではなくユーザーの指定)
+instrument.kind.set.drum = この楽器はドラムキットとして分類されました (曲ではなくユーザーの指定)
+instrument.observed.drum = 読み込んだ曲がこの位置のキットにトラックを切り替えます
+instrument.observed.none = この楽器をキットとして使う曲はありません
+instrument.disagree = (ユーザーの指定が優先されます - 証拠は表示のみ)
+instrument.samples = 割り当てられたサンプル
+instrument.noassign = (この楽器に割り当てられたサンプルはありません)

@@ -141,7 +141,7 @@ constexpr std::size_t kMaxLeadFrames = 16384;
 // wrong is asymmetric: waiting a little longer is a moment of latency at shutdown, while returning early
 // used to mean DETACHING a thread that still holds a pointer to the caller's Player. AddressSanitizer
 // caught the result of that trade as a heap-use-after-free in Player::render.
-constexpr int kStopWaitMs = 1;  // FALSIFY: force the "did not finish" branch
+constexpr int kStopWaitMs = 5000;
 
 std::string narrow(const wchar_t* s) {
   if (s == nullptr) return {};
