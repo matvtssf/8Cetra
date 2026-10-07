@@ -366,3 +366,50 @@ to.
 (`docs/11` §16.11); the four `0xEC` scans found no kit; and nine hypotheses were refuted. The answer was
 in the BANK LAYOUT, not the sequence: **this psflib is a choir-only bank, and the song selects its slices
 through instruments the sequence names rather than through a choir program.**
+
+### 11.4 THE SLICE → RECORDING ASSIGNMENT IS NOT DERIVABLE FROM SIZES - and that is now known
+
+Two attempts, both recorded because the FAILURE is the useful part:
+
+**Attempt 1, by cumulative PADDED span:**
+
+```
+bchoir  19 slices (9.2% of SF2 content)     echoir  16 (23.4%)
+dchoir  24 (23.6%)                          achoir  20 (23.3%)
+c2choir  6 (9.7%)   <-- inconsistent        c1choir  8 (10.8%)   <-- inconsistent
+```
+
+`c2choir` at 9.7% got 6 slices while `bchoir` at 9.2% got 19. **Those must be similar, so the assumption
+was wrong.** The ratio between the psflib's span and the SF2's content was **1.139** - and
+`483,216 - 424,264 = 58,952`, which is **93 x 634**. **EVERY ARTICULATION CARRIES ~634 BYTES OF PADDING**,
+which attempt 1 was counting as audio. (That padding figure is a real discovery and is worth keeping: it is
+what makes the section's size disagree with its content.)
+
+**Attempt 2, by cumulative CONTENT with the padding subtracted:**
+
+```
+bchoir  9.2%  -> 25 slices     dchoir 23.6% -> 18     c2choir  9.7% -> 6
+c1choir 10.8% ->  9            echoir 23.4% -> 15     achoir  23.3% -> 20
+```
+
+**STILL NOT PROPORTIONAL.** `bchoir` at 9.2% gets 25 while `c2choir` at 9.7% gets 6.
+
+**CONCLUSION: the psflib does NOT store the six recordings in soundfont order or in proportion, so the
+slice-to-recording assignment CANNOT be derived from sizes.** A wrong manifest with 93 invented names would
+be worse than no manifest, so none has been written.
+
+**WHAT WOULD ACTUALLY SETTLE IT - the next task, and it is bounded:**
+
+1. **Decode each articulation's audio** (the ADPCM decoder is in `scratch/strings_halves.py` and
+   `scratch/choirmatch.py`, and `spu_adpcm` has the production one).
+2. **Decode each of the six recordings from `lb2.sf2`** - they are 16-bit PCM at 22050 Hz and the `shdr`
+   records carry their LOOP POINTS, which attempt 1 and 2 never read.
+3. **Match by CROSS-CORRELATION of the decoded signal, not by envelope shape.** An envelope comparison was
+   tried and is NOT discriminating: it mapped two different choirs onto the same articulation, with
+   distances of 0.008-0.072, because most sustained samples share a similar swell.
+4. **Use the loop points as anchors.** A recording's loop point, scaled into the section, should land on or
+   near an articulation boundary - that is a much sharper constraint than a size.
+
+**THE SIX NAMES ARE KNOWN AND CORRECT:** `achoir, bchoir, c1choir, c2choir, dchoir, echoir`, from
+`lb2.sf2`'s `shdr`, with PCM lengths 98936, 38911, 45811, 41123, 100187, 99296 at 22050 Hz.
+**What is missing is only the mapping from those six to the 93 slices.**
