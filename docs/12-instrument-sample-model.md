@@ -190,3 +190,53 @@ absent. **`psfinfo --bank` should print the kits and their twelve records.**
 
 **THE PATTERN, SEVENTH TIME:** a tool that does not show something is not evidence that the thing is
 missing. `--bank` showed no kits; the kits are there.
+
+## 9. THE DIAGNOSTIC GAP, WITH THE EXACT PATCH
+
+`psfinfo --bank` prints articulations and nothing about drum kits. **Everything needed is already present:**
+
+* `tools/psfinfo/main.cpp:378` already disassembles `0xEC` as `"relative 0x%X"` via `e.signedOperand`.
+* `tools/psfinfo/main.cpp:1338` already states: *"Needed for the drum kits (0xEC), which live in the
+  sequence overlay rather than the bank."*
+* `int bankReport(const fs::path& path)` loads the `_lib` chain and flattens to a program image, so it has
+  `program.value.image` and `program.value.loadVma` - exactly the two arguments `akao::decode` takes.
+
+**THE PATCH:** at the end of `bankReport`, decode the sequence and mirror the kit scan from
+`player.cpp:179-214`:
+
+```cpp
+auto decoded = akao::decode(program.value.image, program.value.loadVma);
+if (decoded.ok()) {
+  const akao::Sequence& seq = decoded.value;
+  std::vector<std::int64_t> seen;
+  for (const auto& track : seq.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode != 0xEC) continue;
+      const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+      const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+      if (target < 0) continue;
+      if (std::find(seen.begin(), seen.end(), target) != seen.end()) continue;
+      seen.push_back(target);
+      const std::int64_t at = static_cast<std::int64_t>(seq.offset) + target;
+      std::printf("\ndrum kit at +0x%llX (target 0x%llX) - 12 records of 5 bytes\n",
+                  (unsigned long long)at, (unsigned long long)target);
+      if (at < 0 || at + 60 > (std::int64_t)program.value.image.size()) {
+        std::printf("  OUT OF RANGE\n");
+        continue;
+      }
+      for (int k = 0; k < 12; ++k) {
+        const std::size_t o = (std::size_t)at + (std::size_t)k * 5;
+        const unsigned char* r = program.value.image.data() + o;
+        const bool used = r[0] || r[1] || r[2] || r[3] || r[4];
+        std::printf("  slot %2d  art %3u  relKey %3u  atten %5u  pan %3u%s\n",
+                    k, r[0], r[1], (unsigned)(r[2] | (r[3] << 8)), (unsigned)(r[4] & 0x7F),
+                    used ? "" : "   (unused)");
+      }
+    }
+  }
+}
+```
+
+**WHY IT MATTERS MORE THAN IT LOOKS:** a diagnostic that stays silent about a whole class of object is how
+a correct implementation gets suspected of being absent. **That happened: I concluded drums might never
+resolve, and the parsing was complete and correct all along.**
