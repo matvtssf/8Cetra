@@ -38,6 +38,12 @@ $fixtureBefore = @(Get-ChildItem $fixturePath -File | Select-Object -ExpandPrope
 
 # A fresh settings file, so the application starts on a known song rather than whatever the last run
 # left behind. Without this the note-click coordinates below mean different things on every run.
+# BOTH settings paths are cleared. The app moved from %APPDATA%\AkaoSequencer to %APPDATA%\Cetra, and
+# this line was left pointing at the old one - so after that move the smoke stopped clearing the
+# application's settings and no longer started from a known state. The app falls back to the legacy path
+# when the new one is absent, so leaving either behind can carry window geometry, zoom and the divider
+# into a run that expects defaults.
+Remove-Item (Join-Path $env:APPDATA "Cetra\settings.txt") -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $env:APPDATA "AkaoSequencer\settings.txt") -Force -ErrorAction SilentlyContinue
 
 # REFUSE TO RUN ALONGSIDE ANOTHER INSTANCE. This used to `Stop-Process -Force` any akseq it found,
