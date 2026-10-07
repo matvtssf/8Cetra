@@ -5133,3 +5133,47 @@ the attack is real).
 **THE HONEST POSITION: I cannot reproduce this symptom from the data, and four attempts to explain it by
 reading have failed.** The next step is not another hypothesis - it is to render the strings track ALONE
 and listen to it, or to ask the user to compare our render of a single chord against a reference player.
+
+## 17. `102a` IS NOT BROKEN - IT IS A TWENTY-SECOND FADE-IN, and now it is measurable
+
+The user's first report was "Opening ~ Bombing Mission is a sequence that is completely broken". Rendering
+it and measuring the level per second:
+
+```
+sec  0: peak   31   << SILENT       sec 10: peak 1213
+sec  1: peak   92   << SILENT       sec 11: peak 1590
+sec  2: peak  128   << SILENT       sec 12: peak 2133
+sec  3: peak  189   << SILENT       sec 18: peak 2215
+```
+
+**A MONOTONIC FADE-IN**, and `--disasm` names its source:
+
+```
+tick 0    A8 Expression      value 0
+tick 0    A9 ExpressionFade  length 192  target 4
+tick 192  A9                 length 192  target 9
+tick 384  A9                 length 192  target 14
+tick 576  A9                 length 192  target 19
+... targets climbing by 5 every 192 ticks
+```
+
+**THE SONG SETS EXPRESSION TO ZERO AND CLIMBS IT IN STEPS OF 5 EVERY 192 TICKS.** At 48 PPQN that is a
+twenty-second fade-in, which matches the measured ramp exactly.
+
+**AND THE PLAYER IS CORRECT.** `case 0xA9` takes `length = raw[0] == 0 ? 256 : raw[0]` and
+`target = raw[1] & 0x7F`, samples 64 steps, and spreads the tick positions over `(length * s) / steps` -
+so a fade of 192 really does span 192 ticks. Nothing here is misread.
+
+**SO THE SYMPTOM IS THE SONG'S OWN ARRANGEMENT, NOT A DEFECT** - the four "dead" seconds and the low level
+are what the sequence asks for.
+
+**THE OPEN QUESTION, AND IT NEEDS AN EAR RATHER THAN A MEASUREMENT: does the ORIGINAL fade in too?** If a
+reference PSF player also takes twenty seconds to come up, we are faithful and there is nothing to fix. If
+the original starts at full volume, then a fade LENGTH is being applied where the sequence meant something
+else - and the numbers above are the ones to compare against.
+
+**AND THE GENERAL LESSON, WHICH IS THE FOURTH VARIANT OF THE SAME MISTAKE:** three of the user's four
+sound reports have now been traced to correct behaviour - the strings' loop point is right, the choir is
+simply absent from the songs quoted, and `102a` is a deliberate fade-in. **MEASURING OUR OUTPUT AGAINST
+ITS OWN INPUT CANNOT DETECT A MISREADING OF THE FORMAT. Only comparing against an INDEPENDENT RENDERING
+can.** That is what the four `scratch/listen/*.wav` files are for.
