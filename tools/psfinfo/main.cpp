@@ -3279,17 +3279,7 @@ int main(int argc, char** argv) {
     }
     return bankReport(fs::path(argv[2]));
   }
-  // drumReport() existed but was wired to NOTHING - the function was there and no flag reached it, so
-  // `psfinfo --drum <dir>` answered "cannot read --drum". A report nobody can invoke is the same
-  // diagnostic gap as no report at all, and it produced a wrong conclusion: I read the absence of kit
-  // output as evidence that drums were not implemented.
-  if (arg1 == "--drum") {
-    if (argc < 3) {
-      std::printf("error: --drum needs a fixture directory\n");
-      return 2;
-    }
-    return drumReport(fs::path(argv[2]));
-  }
+
   if (arg1 == "--modulation") {
 
     if (argc < 3) {

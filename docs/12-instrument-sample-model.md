@@ -272,3 +272,32 @@ artifact of the search, and it would have been reported as a bug if it had not b
 meaning (duration, key, loop resolution), play for anything that changes state over time. **A search
 confined to one of them produces false absences**, and false absences have now caused two of the wrong
 conclusions in this document (this one, and the drum kits that `--drum` could not reach).
+
+### 10.1 CORRECTION TO SECTION 9 AND TO COMMIT 9cf70c0 - `--drums` WAS ALREADY WIRED
+
+**Section 9 and commit `9cf70c0` both claim `drumReport()` "was wired to NOTHING". THAT IS FALSE.**
+
+```
+main.cpp:1225  "psfinfo --drums <dir>            drum-kit census (0xEC)"    <- IN THE USAGE TEXT
+main.cpp:3201  if (arg1 == "--drums") { return drumReport(fs::path(argv[2])); }   <- WIRED
+main.cpp:3286  if (arg1 == "--drum")  { ... }    <- MY DUPLICATE, now removed
+```
+
+**THE FLAG IS `--drums`, PLURAL.** I typed `--drum`, got `cannot read --drum`, and concluded the report
+was unreachable. **It never was.** The error message was accurate and I read it as evidence about the
+program rather than about my command line.
+
+**REVERTED IN FULL:** the duplicate `--drum` flag and the comment asserting the function was unreachable
+are both removed. `--drums` works and was never broken.
+
+**WHAT SURVIVES FROM SECTION 9:** the report's output and its validation of the layout (23 songs, 50 kits,
+290 non-empty records, every articulation id and pan in range) - which is real and was worth printing.
+**WHAT DOES NOT:** the diagnosis of why it appeared missing.
+
+**THE TENTH WRONG CONCLUSION OF THIS SESSION, AND THE SECOND IN A ROW CAUSED BY MY OWN SEARCH.** The first
+was a `case 0xNN` grep that missed handling split across two passes; this one was a mistyped flag. **Both
+were ABSENCES I CREATED, and both would have been reported to the user as defects in the product.**
+
+**THE RULE THIS ADDS:** when a command reports an error, the FIRST hypothesis is that the command was
+wrong - not that the feature is missing. **Read the tool's own usage text before concluding anything is
+unreachable.** It was on line 1225, three lines from where I had been looking.
