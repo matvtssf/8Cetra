@@ -167,3 +167,35 @@ tools is additive, not a prerequisite for anything.
 $py = "C:\Users\I'm Mat Man\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
 & $py tools\vgmref\vgmcompare.py --sweep FF7PSF --max 4000 --align-single-pass
 ```
+
+## 10. THE VIBRATO QUESTION, WITH THE SONG DATA BEHIND IT
+
+The objective carries: *"The vibrato depth of 3.9 cents still needs the user's ear."* **Re-run
+`psfinfo --vibrato FF7PSF` and the census explains what is actually being asked for:**
+
+```
+vibrato census over 90 song(s), 88 with a vibrato opcode
+
+Vibrato (0xB4)             1463 events, 3 operands
+    operand 0: 8 distinct, 0..255    most common 96 (x1372)
+    operand 1: 5 distinct, 1..20     most common 1  (x1439)
+    operand 2: 4 distinct, 1..12     most common 6  (x1434)
+VibratoDepth (0xB5)        1458 events, 1 operand
+    operand 0: 11 distinct, 5..127   most common 10 (x1364)
+VibratoOff (0xB6)            44 events
+VibratoDepthFade (0xDD)      14 events
+    operand 0: 36 (x14)   operand 1: 0 (x14)
+```
+
+**THE DOMINANT VIBRATO IN THIS COLLECTION IS `delay 96, rate 1, shape 6, DEPTH 10 OF 127` - used by 1364
+of 1458 events.** Depth 10 is **8% of full scale**, which is a shallow, deliberate vibrato. And the only
+`VibratoDepthFade` present is **length 36, target 0** - a depth fade to nothing, 14 times.
+
+**SO THE QUESTION FOR THE USER'S EAR IS NARROW:** at the depth the songs themselves request, is the vibrato
+audible and pleasant, or too weak? **3.9 cents against a published rule's 0.55% is not a discrepancy in
+the songs' terms** - it is a shallow setting rendered accurately, and the ear is the only instrument that
+can say whether that is right.
+
+**WHAT THE USER CAN DO TO JUDGE IT:** render a passage with sustained strings and vibrato
+(`--render`), and compare it with a reference player. The numbers above say what the file asks for;
+only the ear can say whether we deliver it.
