@@ -305,3 +305,47 @@ conclusions; the fix is one solo'd export away.
 **ON THE DEPTH, WHICH IS A SEPARATE QUESTION:** the reference shows **9.34 cents peak-to-peak** inside one
 note, and `psfinfo --vibrato` measures our implementation at **0.61%** of level, i.e. about **10.5 cents**.
 **Those agree**, so the depth looks right while the rate is still unverified.
+
+## 14. THE VIBRATO TEST MATERIAL - and why strings were the wrong choice
+
+**User, verbatim:** *"strings are not a good tester for vibrato. Yes Akao/Uematsu used vibrato on his
+strings, they usually were lighter depth, but the string samples are too complex to accurately measure
+vibrato. Are there any other square wave, flute, oboe, trombone, horn sampled instruments we can choose?
+those samples are short period loops so they're essentially tones and should be able to gauge the vibrato
+better."*
+
+**THIS IS CORRECT AND IT EXPLAINS THE MEASUREMENT HISTORY.** A short loop is nearly a pure tone, so an
+autocorrelation pitch estimate is clean; a string sample's dense spectrum is not. **And it explains why the
+user's Tifa's Theme recording worked when the strings attempts did not: THE MELODY OF TIFA'S THEME IS
+FLUTE, PROGRAM 46.**
+
+### 14.1 THE TONE INSTRUMENTS, AND WHO USES THEM WITH VIBRATO
+
+```
+index  34 = horn     index  46 = flute     index  49 = trumpet     index  50 = Tbell
+index  17 = Mdaiko   index  26 = Ocym2     index  35 = tuba
+```
+
+**65 of 90 songs select one of those AND arm vibrato.** The best test material, by number of vibrato
+events:
+
+| song | instrument | vibrato events |
+|---|---|---|
+| **116 Honeybee Manor** | **flute** | **24** |
+| 107 Hurry! | Mdaiko | 20 |
+| 106 Barret's Theme | trumpet | 18 |
+| 102a Opening ~ Bombing Mission | trumpet | 17 |
+| 105 Tifa's Theme | flute | 13 |
+
+**SO THE IDEAL REFERENCE RECORDING IS `116 Honeybee Manor`, SOLO'D TO THE FLUTE, EFFECTS OFF.** Failing
+that, `105 Tifa's Theme` (flute) is already half-recorded - the user's `tifavibrato.wav` is that song's
+melody.
+
+### 14.2 A FALSE ALARM, RECORDED SO IT IS NOT REPEATED
+
+Reading `names.json` I printed `$_.Name` in PowerShell, which is the JSON **KEY** - the index - not the
+value. The output looked like the file had been overwritten with placeholder numbers (`0 -> "0"`,
+`1 -> "1"`), and I nearly reported that a name manifest had been destroyed. **It had not: the names are the
+VALUES and the file is intact at 1655 bytes, unmodified since the day before.** The lesson is small but
+real: **a diagnostic that prints the wrong field is indistinguishable from a broken file.** The same class
+of error as the `--drum` flag and the `case 0xNN` grep, and the third this session.
