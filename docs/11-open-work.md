@@ -5205,3 +5205,49 @@ It is not evidence that anything selects it.
 **A NOTE ON THE DELIVERABLES:** the four WAVs live in `scratch/listen/` and the user could not find them;
 the path is `C:\AI_Work\Akao_Sequencer\scratch\listen\`. **Files handed over should have their absolute
 path stated in the message, not implied by a relative one.**
+
+## 18. THE NAMES MAY BE MISALIGNED - the most promising lead so far
+
+One-Winged Angel is the ONLY song that uses the choir (user, verbatim), and the choir starts at **1 minute
+10 seconds** (user, verbatim). Checking OWA's own events around that point:
+
+```
+program changes after tick 5000 (1:10 is near tick 6700 at 48 ppqn and the song's tempo):
+  tick 6392  program 49      tick 6648  program 34      tick 6984  program 33
+  tick 8184  program 34      tick 9960  program 33      tick 12792 program 34
+```
+
+**OWA NEVER SELECTS PROGRAM 44.** Every program it uses is between 17 and 58, and 44 is not among them - yet
+a choir is audible at 1:10.
+
+**AND THE REFERENCE NAMES THE MECHANISM I HAD SKIPPED:** `AkaoMatcher.cpp`, verbatim - *"the sequence still
+references the sample collection via **"Key-split" program changes where an articulation is specified
+rather than an instrument**"*. So a program change CAN name an articulation directly.
+
+**THE HYPOTHESIS: `names.json` DOES NOT LINE UP WITH THE BANK'S ARTICULATION ORDER.** Those 93 names come
+from the Eidos PC port's SOUNDFONT, not from the psflib - and the user reports the port has the choir as
+FIVE samples named `achoir` to `echoir`, where `names.json` has ONE entry, `"choir"`, at index 44. **If the
+port's list and the psflib's articulations are not in the same order, then the choir sits behind one of the
+programs OWA plays constantly - 33, 34, 40, 49 or 50 - and every label in the app is off by some amount.**
+
+**THAT WOULD EXPLAIN THE "FULL STRINGS" REPORT TOO.** If the names are shifted, then what we label
+`"strings"` at index 42 may not be the strings, and the instrument actually playing that part could be
+something else entirely. **The names are what every diagnosis in this document has been reasoned from.**
+
+### 18.1 WHAT WOULD SETTLE IT
+
+1. **Read the SF2's preset list and compare it, in order, with `names.json`.** The file is
+   `I:\Music Work\Sample Banks\ff7samples\lb2.sf2`, 1,528,890 bytes, `RIFF....sfbk`. A quick parser did
+   not find `pdta` directly under the top level, so it needs a proper SF2 reader or a chunk walk that
+   handles `LIST` - **this is the one task that has not been done.**
+2. **Compare by SAMPLE LENGTH rather than by name.** The psflib's articulation records give a `bound` per
+   articulation; a correct alignment should match the soundfont's sample lengths in the same order even
+   when the names differ.
+3. **A cheaper test that needs no soundfont:** the choir is a long, slowly-attacking sample. Articulation
+   44 has `ar=0` (slowest attack) and a 13 KB span - **check whether any of the 33/34/40/49/50
+   articulations has a similar slow-attack, long-sustain profile.** If the real choir sits behind one of
+   those, the profile will show it.
+
+**PRIORITY NOTE:** this supersedes the instrument-indirection work in section 15 for explaining the SOUND
+reports. The indirection is real and worth implementing, but **if the names are misaligned then every
+per-instrument conclusion in this document is suspect, including the ones that looked confirmed.**
