@@ -805,3 +805,79 @@ blocks = 0.455 s". Every duration derived from the 22,050 figure is 2x too long.
 * **§17.3 is not corrected in substance: it was right and the contrary census was wrong.** What §17.3 did
   not say, and now does, is *why* the record's `spuLoop` is the authority: bit 2 is set in **0 of 30,201**
   blocks, so no block can ever overwrite it.
+## 21. THE SECOND SAMPLE COLLECTION - THE CHOIR, AND THE MECHANISM (VERIFIED IN VGMTRANS' SOURCE)
+
+**Status: the mechanism is established from the reference implementation. Cetra does not implement it
+yet; the change is assigned.**
+
+### 21.1 WHAT VGMTRANS HARD-CODES (scratch/vgmtrans/src/main/formats/Akao/AkaoScanner.cpp:65-66)
+```cpp
+const AkaoInstrDatLocation instrLocation (0xe0000, 0x156000,  0, 128);
+const AkaoInstrDatLocation instr2Location(0x158000, 0x196000, 53,  75); // One-Winged Angel
+
+// Add choir samples for One-Winged Angel.
+// It is unlikely that any other song will load this sample collection in actual gameplay.
+// if (file->readWord(instr2Location.instrAllOffset) == 0x38560 &&
+//     file->readWord(instr2Location.instrDatOffset) == 0x38560)
+//   instrLocations.push_back(instr2Location);
+```
+`AkaoInstrDatLocation(instrAllOffset, instrDatOffset, startingArticulationId, numArticulations)`.
+
+**The second collection's SAMPLES are at image 0x158000, its ARTICULATION TABLE at 0x196000, and its
+articulations are numbered FROM 53.** The author's own comment says "Add choir samples for One-Winged
+Angel", and **the load is COMMENTED OUT** because "it is unlikely that any other song will load this
+sample collection in actual gameplay". That is the user's overlay hypothesis, stated in the reference:
+**the choir bank is not resident for every song - it is loaded when a song needs it.**
+
+**We measured that 0x38560 sits at BOTH 0x158000 and 0x196000**, exactly what the commented guard tests,
+so the guard would pass if the line were live.
+
+### 21.2 THE CROSS-COLLECTION RULE (AkaoFormat.cpp, AkaoColl::mapSampleCollections)
+```cpp
+std::sort(orderedSampColls /* by starting_art_id ascending */);
+int cumulativeSamples = 0;
+for (auto *sampcoll : orderedSampColls) {
+  for (u32 i = 0; i < sampcoll->nNumArts; ++i) {
+    const u32 artId = sampcoll->starting_art_id + i;
+    artIdToArtMap[artId]       = &sampcoll->akArts[i];
+    artIdToSampleNumMap[artId] = sampcoll->akArts[i].sample_num + cumulativeSamples;
+    artIdToSampCollMap[artId]  = sampcoll;
+  }
+  cumulativeSamples += static_cast<int>(sampcoll->sampleCount());
+}
+```
+**Three rules Cetra is missing:**
+1. Collections are ordered by `starting_art_id` - C1 (0) then C2 (53).
+2. An articulation id is `starting_art_id + i`, so **C2 supplies arts 53..127 and OVERRIDES C1's 53..127**.
+   `AkaoInstr::useColl` builds one instrument per art with `sampcoll->starting_art_id + i`.
+3. `sample_num` is **offset by `cumulativeSamples`** - C2's sample indices shift by C1's sample count.
+
+### 21.3 THE x8 ADDRESS CONVERSION, CONFIRMED AGAINST REAL SPU RAM
+`spuAddr = registerValue << 3`. Reading `scratch/brr890-mcp/out/owa_focus/spu_ram.bin` **directly** at the
+user's PSF SPU Player scan values gives `BADFILTER`/28-sample garbage; reading at **address x8** gives:
+```
+ram[0x38560] (0x070AC x8)  84,000 samples   art 53 region
+ram[0x3F880] (0x07F10 x8)  47,852 samples
+ram[0x46350] (0x08C6A x8)  40,992 samples   collection-2 record
+ram[0x4BED0] (0x097DA x8)  49,252 samples   collection-2 record
+```
+**40,992 and 49,252 match the collection-2 span census EXACTLY** and resemble `lb2.sf2`'s choir lengths.
+**The user's scan reports register units; x8 gives the SPU RAM address.** My earlier "x8 reads zeros" was
+correct about `ram[A*8]` and wrong about what it meant - the conversion is required, in the other direction.
+
+### 21.4 THE "ONLY 28 KiB CHANGES" MEASUREMENT, RECONCILED
+A teammate diffed whole SPU RAM at 40 s / 75 s / 200 s and found **every** differing byte in
+`0x79000-0x7FFFF`, with the other ~484 KiB byte-identical. **That is not a contradiction with the choir
+being present - it is evidence of how the bank is loaded:**
+* The sample bank (483,216 bytes) is uploaded **ONCE** at start-up to SPU destination `0x1010` and never
+  changes. **The C2 choir is inside it** - `ram[0x46350]` and `ram[0x4BED0]` decode to full-length chains
+  in the captured RAM, so **the collection IS resident by the time 40 s is reached**.
+* The changing region is **the SPU's reverb work area** (base in the `0x7C000` class, ~28 KB), which is
+  rewritten every frame by design.
+* **So "the samples do not change" and "the choir is in RAM" are both true** - the samples were loaded
+  before the earliest snapshot, and what moves afterwards is reverb scratch.
+
+**Method note:** the first attempt to test the overlay compared four key-on captures and found ~5.43% of
+RAM differing in ~450-1050 byte runs, all above `0x79000`. That was read as possible overlay evidence and
+reported as inconclusive. **It was the reverb buffer**, and the correct test was a dated diff across
+cutoffs, which is what settled it.
