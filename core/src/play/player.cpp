@@ -673,6 +673,26 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         case 0xF2:  // ProgramChangeNoAttack
           cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.operand, 0});
           break;
+        // Overlay Voice On (With Program Change). VGMTrans `AkaoTrack::readEvent`,
+        // `case EVENT_OVERLAY_VOICE_ON`: it takes TWO program numbers - "Program Number for Primary Voice"
+        // and "Program Number for Secondary Voice" - sets `parentSeq->bUsesIndividualArts = true`, and
+        // issues a program change for the PRIMARY number. That flag is what `AkaoInstrSet::useColl` gates
+        // on, and under it EVERY articulation in the collection becomes its own instrument numbered
+        // `starting_art_id + i` - so a program number IS an articulation index, which is the mapping this
+        // player already uses.
+        //
+        // WHY IT MATTERS: this event is how a song reaches an articulation it never names with `0xA1`.
+        // One-Winged Angel issues NO `ProgramChange` to 44 - "choir", and articulation 44 of the 93 we
+        // load - while eleven other songs do. It reaches the choir through this opcode instead, and the
+        // event was previously decoded, named, and dropped, so the track kept whatever program it had.
+        //
+        // Only the primary program is applied: the secondary voice is a second concurrent voice, which
+        // this player does not model (see the note on voice allocation in the header). Applying the
+        // primary is strictly closer than applying nothing, and it is the one VGMTrans acts on.
+        case 0xF4: {  // OverlayVoiceOn: primary program, secondary program
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.raw[0], 0});
+          break;
+        }
         case 0xEC: {  // DrumOn: switch this track onto a drum kit
           const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
           const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
