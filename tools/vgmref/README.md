@@ -198,3 +198,28 @@ broken": the decoder's event stream is faithful to VGMTrans; the playback
 timeline built from it is not.
 
 
+
+
+## MCP surface (`mcp_server.py`)
+
+The converter cannot be DRIVEN - VGMTrans' Qt GUI ignores synthetic clicks and must
+not be steered by moving the real cursor - so the objective's third option is used:
+the harness is extended with MCP. Stdlib only, newline-delimited JSON-RPC on
+stdin/stdout, and a WRAPPER: every tool calls the same function its CLI calls and
+returns that CLI's stdout verbatim beside structured fields.
+
+    python tools/vgmref/mcp_server.py          # speak MCP on stdin/stdout
+
+Tools: `akao_reference_events`, `akao_compare`, `akao_sweep`, `akao_expand_check`.
+Paths are relative to the repository root; `AKSEQ_PSFINFO` overrides our decoder
+(default `build/tools/psfinfo.exe`).
+
+`mcp_check.py` is the guard, because a wrapper that silently changes the answer is
+worse than no wrapper - it drives the server over stdio and compares each tool
+against the CLI it wraps (12 checks, both comparison modes):
+
+    python tools/vgmref/mcp_check.py
+    # ... MCP path says: sweep result: 0 of 90 file(s) with a parse-level divergence
+
+One call, as an agent makes it: send `initialize`, then `notifications/initialized`,
+then `tools/call` with `{"name": "akao_sweep", "arguments": {"dir": "FF7PSF"}}`.

@@ -160,12 +160,104 @@ void testDrumFlagIsSeparateFromObservedUse() {
 
 }  // namespace
 
+// --- persistence, which is where a fields feature is actually lost or kept --------------------------
+
+namespace {
+
+using akseq::config::Instrument;
+using akseq::config::InstrumentKind;
+using akseq::config::InstrumentModel;
+using akseq::config::InstrumentNames;
+using akseq::config::modelFromBank;
+using akseq::config::parseManifest;
+using akseq::config::Sample;
+using akseq::config::writeManifest;
+
+void testManifestRoundTripsEveryUserField() {
+  InstrumentNames names;
+  names.set(44, "choir");
+  InstrumentModel model = modelFromBank(93, names);
+
+  Sample* sample = model.sampleById(44);
+  Instrument* instrument = const_cast<Instrument*>(model.instrumentForProgram(42));
+  if (sample == nullptr || instrument == nullptr) {
+    CHECK(false, "model built", "nullptr", "sample 44 and program 42");
+    return;
+  }
+  sample->source = "Eidos PC port lb2.sf2";
+  sample->generalMidiPatch = 52;                       // a REAL patch, not the -1 default
+  instrument->name = "String Ensemble";
+  instrument->source = "SF2 preset 49";
+  instrument->generalMidiPatch = 48;
+  instrument->kind = InstrumentKind::Drum;             // the user's label, the one that must survive
+  instrument->observedDrumUse = false;                 // deliberately DISAGREEING evidence
+  instrument->samples = {42, 43};                      // more than one, which FF8/9 need
+
+  const std::string text = writeManifest(model);
+
+  // ROUND TRIP onto a FRESH model built the same way, which is what a restart actually does.
+  InstrumentModel restored = modelFromBank(93, names);
+  std::string errors;
+  const bool ok = parseManifest(text, restored, &errors);
+
+  CHECK(ok, "manifest parses", ok ? "true" : "false", "true");
+  CHECK(errors.empty(), "no malformed lines", errors, "");
+
+  const Sample* rs = restored.sampleById(44);
+  const Instrument* ri = restored.instrumentForProgram(42);
+  CHECK(rs != nullptr && rs->name == "choir", "sample name survived the round trip",
+        rs ? rs->name : "nullptr", "choir");
+  CHECK(rs != nullptr && rs->source == "Eidos PC port lb2.sf2", "sample source survived",
+        rs ? rs->source : "nullptr", "Eidos PC port lb2.sf2");
+  CHECK(rs != nullptr && rs->generalMidiPatch == 52, "sample gm survived",
+        rs ? std::to_string(rs->generalMidiPatch) : "nullptr", "52");
+  CHECK(ri != nullptr && ri->name == "String Ensemble", "instrument name survived",
+        ri ? ri->name : "nullptr", "String Ensemble");
+  CHECK(ri != nullptr && ri->generalMidiPatch == 48, "instrument gm survived",
+        ri ? std::to_string(ri->generalMidiPatch) : "nullptr", "48");
+  CHECK(ri != nullptr && ri->kind == InstrumentKind::Drum, "the USER'S drum label survived",
+        ri ? std::to_string(static_cast<int>(ri->kind)) : "nullptr", "1");
+  // THE EVIDENCE MUST NOT OVERWRITE THE LABEL. This is the failure docs/12 7.2 exists to prevent, and a
+  // serialiser is exactly where it could creep back in.
+  CHECK(ri != nullptr && !ri->observedDrumUse, "evidence left the label alone",
+        ri ? std::to_string(ri->observedDrumUse) : "nullptr", "0");
+  CHECK(ri != nullptr && ri->samples.size() == 2 && ri->samples[0] == 42 && ri->samples[1] == 43,
+        "the multi-sample assignment survived",
+        ri ? std::to_string(ri->samples.size()) : "nullptr", "2");
+}
+
+void testManifestIgnoresWhatItDoesNotKnow() {
+  // A manifest from a LATER build must not stop an earlier one from opening the bank, and a bad line must
+  // be REPORTED rather than silently applied.
+  InstrumentNames names;
+  InstrumentModel model = modelFromBank(20, names);
+  std::string errors;
+  const std::string text =
+      "version=1\n"
+      "instrument.5.name=kept\n"
+      "future.thing.mode=whatever\n"      // unknown section
+      "instrument.5.gm=notanumber\n"      // strict parse must reject this, not read 0
+      "instrument.5.mystery=1\n"          // unknown field
+      "garbage line with no equals\n";
+  CHECK(parseManifest(text, model, &errors), "a partly-bad file still parses", "true", "true");
+  const Instrument* i = model.instrumentForProgram(5);
+  CHECK(i != nullptr && i->name == "kept", "the good line applied", i ? i->name : "nullptr", "kept");
+  CHECK(i != nullptr && i->generalMidiPatch == -1, "a bad number did NOT become 0",
+        i ? std::to_string(i->generalMidiPatch) : "nullptr", "-1");
+  CHECK(!errors.empty(), "the bad lines were reported", errors.empty() ? "none" : "reported",
+        "reported");
+}
+
+}  // namespace
+
 int main() {
   testNamesMigrateToSamplesWithoutLoss();
   testInstrumentsAreSeparateObjectsFromSamples();
   testUserFieldsExistAndDefaultToUnset();
   testSampleAssignmentIsAList();
   testDrumFlagIsSeparateFromObservedUse();
+  testManifestRoundTripsEveryUserField();
+  testManifestIgnoresWhatItDoesNotKnow();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

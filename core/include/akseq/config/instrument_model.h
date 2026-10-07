@@ -84,6 +84,26 @@ struct InstrumentModel {
   [[nodiscard]] std::string labelForSample(int id) const;
 };
 
+// PERSISTENCE. The user's fields - a source note, a GM patch number, an instrument's own name, the
+// melodic/drum flag and the assigned-sample list - have nowhere to live in `names.json`, which is a
+// flat `{index: name}` map keyed to an articulation position and nothing more. So they go in a SECOND
+// file beside the bank, and `names.json` keeps working exactly as it does today.
+//
+// ONE FILE, TWO WRITERS, NO COUPLING: this is a separate manifest, not a replacement. An existing
+// `names.json` loads first (establishing sample names), then this manifest overlays whatever the user
+// has edited. That is why the format carries a version and why an unknown key is IGNORED rather than
+// fatal - a manifest written by a later build must not stop an earlier one from opening the bank.
+//
+// `key=value` lines, one per setting, following the same tolerant shape as `akseq::config::Settings`:
+// integers are parsed strictly so a typo cannot become a silent value, and every malformed line is
+// reported rather than dropped. There is no JSON dependency here on purpose.
+[[nodiscard]] std::string writeManifest(const InstrumentModel& model);
+
+// Parse into `model`, leaving fields the file does not mention untouched - so this can be applied over a
+// model already built from `names.json`. Returns false only when nothing could be read at all; a file
+// with a few bad lines still returns true and reports them through `error`.
+bool parseManifest(const std::string& text, InstrumentModel& model, std::string* error = nullptr);
+
 // Build the model from a bank's articulation count plus whatever names were loaded.
 //
 // LOSSLESS MIGRATION: every name in `names` lands on the SAMPLE with that index, so the Samples list

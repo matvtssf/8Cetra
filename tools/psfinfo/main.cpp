@@ -1236,7 +1236,7 @@ void usage() {
       "  psfinfo --coverage-gate <dir>    decode coverage against the floor\n"
       "\n"
       "AUDIO\n"
-      "  psfinfo --render <file> [out.wav] [maxSeconds] [noloop] [rateHz]\n"
+      "  psfinfo --render <file> [out.wav] [maxSeconds] [noloop] [rateHz] [muteMaskHex]\n"
 "  psfinfo --audition <file> <outdir> [secondsPerNote]\n"
 "                                   render every bank articulation to its own WAV + manifest.tsv\n"
       "                                   render to WAV, honouring the file's length and fade\n"
@@ -1317,7 +1317,7 @@ int pianoRoll(const fs::path& path, const fs::path& outPath) {
 // correct here and 147 cents sharp in the application, and no test or tool could see it. Rendering the
 // same song at both rates and measuring the fundamental of the same passage is the check.
 int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds, bool loop = true,
-               unsigned rate = 44100) {
+               unsigned rate = 44100, std::uint64_t mutedTracks = 0) {
   auto chain = loadChain(path);
   if (!chain.ok()) {
     std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
@@ -1369,6 +1369,15 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
                 options.fadeSeconds, options.playbackSeconds + options.fadeSeconds);
   }
   akseq::play::Player player(decoded.value, options);
+  // SOLO, so a measurement can be made against a single-instrument reference recording. The full mix
+  // and a soloed track are different signals, and comparing them measures the mixer rather than the
+  // instrument - which is exactly how a vibrato comparison ended up with a 440 Hz note against a
+  // 233 Hz one. Muting every track but one is what the app's Solo button does.
+  if (mutedTracks != 0) {
+    player.setMutedTracks(mutedTracks);
+    std::printf("solo        : track mask 0x%016llX muted (all other tracks audible)\n",
+                static_cast<unsigned long long>(mutedTracks));
+  }
   std::printf("loop        : %s", player.hasLoop() ? "yes" : "no counted loop");
   if (player.hasLoop()) {
     std::printf("  ticks %d..%d  (%s)", player.loopStartTick(), player.loopEndTick(),
@@ -3329,15 +3338,27 @@ int main(int argc, char** argv) {
         return 2;
       }
     }
+    // The 7th argument is a MUTE MASK in hex: bit N set silences track N, so a single-track reference
+    // recording can be compared against the same instrument in our render rather than against the mix.
+    std::uint64_t mutedTracks = 0;
+    if (argc > 7) {
+      mutedTracks = static_cast<std::uint64_t>(std::strtoull(argv[7], nullptr, 16));
+      if (mutedTracks == 0) {
+        std::printf("error: mute mask %s is zero or not hex (e.g. FFFFFFFE talks about track 0)\n",
+                    argv[7]);
+        return 2;
+      }
+    }
 #ifdef AKSEQ_NO_CHIP
     (void)out;
     (void)seconds;
     (void)loop;
+    (void)mutedTracks;
     std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so the player was not "
                 "compiled in and there is nothing to render with\n");
     return 2;
 #else
-    return renderSong(fs::path(argv[2]), out, seconds, loop, rate);
+    return renderSong(fs::path(argv[2]), out, seconds, loop, rate, mutedTracks);
 #endif
   }
   if (arg1 == "--audition") {
