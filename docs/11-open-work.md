@@ -5251,3 +5251,54 @@ something else entirely. **The names are what every diagnosis in this document h
 **PRIORITY NOTE:** this supersedes the instrument-indirection work in section 15 for explaining the SOUND
 reports. The indirection is real and worth implementing, but **if the names are misaligned then every
 per-instrument conclusion in this document is suspect, including the ones that looked confirmed.**
+
+### 18.2 THE SF2 IS NOT THE SOURCE OF THE NAMES - section 18 is refuted, and 18.1 is answered
+
+The soundfont the user supplied, `I:\Music Work\Sample Banks\ff7samples\lb2.sf2` (1,528,890 bytes), parsed
+by walking its RIFF chunks - **`pdta` is nested inside a `LIST`, which is why the first two attempts failed:**
+
+```
+LIST/INFO   LIST/sdta (smpl 1525626)   LIST/pdta (phdr 570, pbag, pmod, pgen, inst, ibag, imod, igen, shdr 1104)
+
+14 PRESETS, all General MIDI names:
+   0 Acoustic Grand Piano    1 Bright Acoustic Piano   14 Tubular Bell
+  47 Timpani   48 String Ensemble 1   49 String Ensemble 2   56 Trumpet
+  57 Trombone   58 Tuba   60 French Horn   73 Flute   115 Woodblock
+ 116 Taiko     (bank 128) Percussion
+```
+
+**FOURTEEN PRESETS AND 24 SAMPLES (`shdr` 1104 / 46). `names.json` has 93 NAMES AND THE PSFLIB HAS 93
+ARTICULATIONS.** A fourteen-preset soundfont cannot be the source of those 93 names, and it contains **no
+choir and nothing called `achoir`**. **SECTION 18 IS REFUTED** - the names-misalignment hypothesis was
+built on a premise the data does not support, and that is the SIXTH conclusion of mine overturned.
+
+**OUR NAMES ARE MOST LIKELY CORRECT**, since 93 names matching 93 articulations is the alignment that fits.
+
+### 18.3 OWA'S COMPLETE OPCODE SET - nothing in it can select articulation 44
+
+Every instruction One-Winged Angel contains, counted:
+
+```
+A8 Expression x518      A9 ExpressionFade x115   AA Pan x82
+AD AdsrAttackRate x22   B1 AdsrSustainRate x4     B4/B5 Vibrato x73
+C2/C3 ReverbOn/Off x98/32   C8/C9 Loop x91        CC/CD Slur x157
+D0/D1 Legato x36        D8 Tuning x15            E8 Tempo x1
+EA ReverbDepth x1       EE Jump x16              F2 ProgramChangeNoAttack x22
+```
+
+**NO `F4`, NO `F8`, NO `F3`** - OWA does not use the overlay or alternate voice opcodes at all, which is
+why implementing `0xF4` left its render byte-identical. **THE ONLY INSTRUMENT-SELECTING INSTRUCTION IT HAS
+IS `A1`/`F2 ProgramChange`, AND ITS 22 PROGRAM CHANGES ARE ALL BETWEEN 17 AND 58 WITH 44 ABSENT.**
+
+**THEREFORE: NOTHING IN ONE-WINGED ANGEL CAN SELECT ARTICULATION 44.** The choir the user hears at 1:10 is
+one of the instruments the song DOES play - 33, 34, 40, 49 or 50 - and the label "choir" on index 44 is
+attached to a sample this song never asks for.
+
+### 18.4 THE ONLY REMAINING STEP, AND IT NEEDS THE USER
+
+**The app already has per-track Mute and Solo.** So: load OWA in Cetra, jump to 1:10, and mute tracks one at
+a time until the choir disappears. **The track whose mute removes the choir is the answer** - and its
+instrument number is shown in the track list.
+
+**That single observation would end this.** Everything measurable now agrees that the answer is one of five
+instruments, and the ear is the only instrument that can say which.
