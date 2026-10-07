@@ -150,3 +150,43 @@ Track.drumState            runtime             the sequence's own 0xEC/0xED, per
 imposed on data that is dynamic. The flag is the user's classification; `observedDrumUse` is evidence;
 `Track.drumState` is behaviour. **Three different things, and collapsing them into one boolean is what
 would make it wrong.**
+
+## 8. DRUMS ARE IMPLEMENTED - measured, after I suspected they were not
+
+I suspected `0xEC` resolved to nothing, because `--bank` reports no drum kit at all. **That was wrong, and
+the error was in my tool rather than the engine.**
+
+`player.cpp:179-214` builds `drumKits_` from the `0xEC` events themselves:
+
+```cpp
+const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+const std::int64_t at = static_cast<std::int64_t>(sequence.offset) + target;
+for (int k = 0; k < 12; ++k) {                 // TWELVE records, 5 bytes each
+  record.articulation = image[o + 0];
+  record.relUnityKey  = image[o + 1];
+  record.attenuation  = image[o + 2] | (image[o + 3] << 8);
+  record.pan          = image[o + 4] & 0x7F;
+  record.used = ...any byte non-zero...;
+}
+```
+
+**AND THE MECHANISM IS CONSISTENT IN THE DATA.** `113 Turks' Theme` has four `0xEC` events at four
+different offsets, and all four resolve to the SAME kit:
+
+```
++0x2B2 rel 0x210  ->  0x2B2 + 3 + 0x210 = 0x4C5
++0x38D rel 0x135  ->  0x38D + 3 + 0x135 = 0x4C5
++0x3CB rel 0xF7   ->  0x3CB + 3 + 0xF7  = 0x4C5
++0x409 rel 0xB9   ->  0x409 + 3 + 0xB9  = 0x4C5
+```
+
+**SO DRUMS WORK, AND THE EARLIER DRUM-KEY- RULE BUG WAS THE REAL DEFECT** - the one that put 23 of 90
+songs' drum notes an octave or two out, now 0 of 90.
+
+**AND THE ACTION ITEM IS MINE, NOT THE ENGINE'S:** `--bank` does not report drum kits, and a diagnostic
+that stays silent about a whole class of object is how a correct implementation gets suspected of being
+absent. **`psfinfo --bank` should print the kits and their twelve records.**
+
+**THE PATTERN, SEVENTH TIME:** a tool that does not show something is not evidence that the thing is
+missing. `--bank` showed no kits; the kits are there.
