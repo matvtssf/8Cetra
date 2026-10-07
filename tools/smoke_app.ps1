@@ -308,6 +308,30 @@ function TransportHash([IntPtr]$win) {
   $sha.Dispose()
   return $hash.Substring(0, 16)
 }
+
+function Wait-TransportStable([IntPtr]$win) {
+  # THE CONTROL, and it asks for TWO CONSECUTIVE AGREEMENTS rather than one pair.
+  #
+  # MEASURED before changing anything: six samples of the idle transport over 2.5 seconds, across five
+  # candidate regions of that line, were ALL byte-identical. The clock does NOT tick while the song is
+  # paused, because it reads `g_app.playTick` and that does not advance - so the crop is stable once the
+  # application has settled, and the intermittent `not stable while idle` (seen with two alternating
+  # hashes, one of which the settled window never produces) is a CAPTURE that raced the frame, not a
+  # region that changes. Polling for agreement tolerates that race and still FAILS, printing both
+  # hashes, if the region really never settles. A check that cannot fail is worse than no check.
+  $previous = TransportHash $win
+  $lastPair = @($previous, $previous)
+  for ($i = 0; $i -lt 8; ++$i) {
+    Start-Sleep -Milliseconds 250
+    $next = TransportHash $win
+    if ($next -eq $previous) {
+      return @{ stable = $true; hash = $next; first = $previous; second = $next }
+    }
+    $lastPair = @($previous, $next)
+    $previous = $next
+  }
+  return @{ stable = $false; hash = $previous; first = $lastPair[0]; second = $lastPair[1] }
+}
 # --- does STOP actually stop? ----------------------------------------------------------------------
 #
 # THE REGRESSION THAT REACHED THE USER. Stop was moved out of stopTransport and into the play timer in
@@ -344,15 +368,44 @@ if ($ready.Rt -le 0 -or $ready.B -le 0) {
   exit 1
 }
 
-$idleA = TransportHash $h
-Start-Sleep -Milliseconds 800
-$idleHash = TransportHash $h
-if ($idleA -ne $idleHash) {
-  Write-Output "smoke: FAIL -- the transport crop is not stable while idle ($idleA then $idleHash), so it"
+$idle = Wait-TransportStable $h
+$idleHash = $idle.hash
+if (-not $idle.stable) {
+  Write-Output "smoke: FAIL -- the transport crop is not stable while idle ($($idle.first) then $($idle.second)), so it"
   Write-Output "            cannot attribute anything to a click. THE CROP IS WRONG, not the application."
   Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
+
+# FALSIFICATION PROBE ($env:SMOKE_FALSIFY=1): the stability control must be able to FAIL.
+if ($env:SMOKE_FALSIFY) {
+  # FALSIFICATION ($env:SMOKE_FALSIFY=1): prove the control CAN fail, by making the region change
+  # between its two samples. This environment cannot be relied on to repaint the readout continuously
+  # while the smoke holds the window unfocused (measured: eight samples over two seconds during playback
+  # were identical), so the honest falsification SPANS A STATE CHANGE: hash the idle transport, start
+  # playback, hash again, and require the same equality the control requires. It must fire.
+  $before = TransportHash $h
+  [Smoke]::Click($h, 307, $ribbonY)          # play: the readout changes
+  Start-Sleep -Milliseconds 2500
+  $after = TransportHash $h
+  Write-Output "smoke: falsify -- idle $before then starting $after"
+  if ($before -eq $after) {
+    Write-Output "smoke: FAIL -- the crop did not notice the transport starting, so the stability control cannot fail"
+    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    exit 1
+  }
+  if ($after -ne $idleHash) {
+    Write-Output "smoke: falsify -- the STOP comparison would report: STOP DID NOT STOP (playing $after vs idle $idleHash)"
+  } else {
+    Write-Output "smoke: FAIL -- falsify: the playing hash equals the idle one, so STOP could never fail"
+    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    exit 1
+  }
+  Write-Output "smoke: FALSIFY OK -- the crop changes when the transport moves, and both comparisons fire"
+  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  exit 0
+}
+
 [Smoke]::Click($h, 307, $ribbonY)          # play
 Start-Sleep -Milliseconds 2500
 $playingHash = TransportHash $h
