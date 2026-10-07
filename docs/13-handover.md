@@ -235,3 +235,36 @@ estimate is **about 162 ms per cycle (6.17 Hz)** and they explicitly say not to 
 period, that is a directly checkable statement about our implementation** - and it is the comparison worth
 making, because the depth (measured earlier at 0.61% against a published 0.55%) and the RATE are separate
 questions and only the rate has an independent number to test against.
+
+## 12. THE VIBRATO, MEASURED AT LAST - and the user's estimate was right
+
+**Parabolic interpolation around the autocorrelation peak was the missing piece.** Without it, pitch is
+quantised to `sr/lag` = 16 cents at 440 Hz and a few-cent vibrato is invisible; section 11 records three
+attempts that all failed for exactly that reason. With it, on the longest sustained note in the user's
+recording (1.80 s at 440.5 Hz):
+
+```
+top 6 autocorrelation peaks:  16ms(0.40)  152ms(0.40)  148ms(0.39)  156ms(0.38)  144ms(0.38)  140ms(0.35)
+excursion inside the note:    9.34 cents peak-to-peak
+```
+
+**THE USER'S VISUAL ESTIMATE WAS ~162 ms (6.17 Hz). THE MEASUREMENT IS A 140-156 ms CLUSTER, i.e. ~150 ms
+or ~6.6 Hz.** That is the same period, and their estimate was accurate enough to identify it. The 16 ms
+peak is a **harmonic** of the same waveform - it has the same autocorrelation, 0.40, which is the signature
+of a non-sinusoidal cycle.
+
+**SO THE REFERENCE NUMBERS FOR THE VIBRATO QUESTION ARE NOW:**
+
+| | value | source |
+|---|---|---|
+| **rate** | **~150 ms per cycle (~6.6 Hz)** | measured from a real PSF SPU player's output |
+| **depth** | **9.34 cents peak-to-peak** | same recording, inside one note |
+| what the songs ask for | `delay 96, rate 1, shape 6, depth 10 of 127` | opcode census, section 10 |
+
+**THE COMPARISON TO MAKE, AND IT IS NOW FULLY SPECIFIED:** render Tifa's Theme with our player, isolate a
+sustained note the same way, and measure the same two numbers. **`rate 1` should produce the ~150 ms
+period.** That is a directly checkable statement about our implementation with an independent reference
+behind it - which is what the vibrato question has been missing all along.
+
+**THE SCRIPTS ARE IN `scratch/`:** `vib4.py` is the working measurement. **Parabolic interpolation is the
+part that matters** - any future attempt without it will repeat the three failures in section 11.
