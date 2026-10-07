@@ -218,8 +218,50 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
 
     // --- notes, ties and rests: bytes 0x00..0x99 ----------------------------
     if (op <= 0x99) {
+      // THE TIE BOUNDARY, AND WHY IT IS 0x84 AND NOT VGMTrans' 0x83.
+      //
+      // The range is 0x00..0x99 = 154 bytes and the encoding is `pitchClass * 11 + lengthIndex`, so
+      // fourteen classes of eleven lengths divide it exactly with nothing left over: classes 0..11
+      // are the twelve notes (their last byte is 11*11+10 = 0x83), 12 is the tie (0x84..0x8E) and 13
+      // is the rest (0x8F..0x99). `op >= 0x83` therefore takes the last byte of pitch class 11 away
+      // from `b` and gives the tie twelve lengths instead of eleven.
+      //
+      // VGMTrans `AkaoTrack::readEvent` says `op_tie = note_byte >= 0x83`, and this was a faithful
+      // port of it. Three independent things say that threshold is one byte loose:
+      //
+      //   1. THE ARITHMETIC. `note_byte / 11` is only ever computed for a note, so VGMTrans never
+      //      contradicts itself in code — but 0x83 = 11*11+10 is pitch class 11 by construction.
+      //   2. THE CENSUS over the 90 FF7 songs, all 245,107 note-range events (scratch/note_bytes.txt
+      //      and scratch/note_bytes_full.txt, from `psfinfo --disasm <file> 1000000`). Index 10 (the
+      //      4-tick length) occurs for EVERY pitch class 0..11 — counts 429 114 17 15 6 15 5 21 3 22
+      //      42 19 — so VGMTrans' reading makes pitch class 11 the only one of the twelve with no
+      //      index-10 event at all, while 0x83's own count of 19 sits between its neighbours' 22
+      //      and 42. The tie's index 10 (0x8E) is 7 and the rest's (0x99) is 82.
+      //
+      //      THAT NUMBER WAS 3 IN THE FIRST MEASUREMENT, and the difference is worth recording:
+      //      `psfinfo --disasm <file>` with no count argument stops after about 1150 events, so the
+      //      first census silently missed 94% of 417 World Crisis — which is exactly how it came to
+      //      report that only two songs contained a 0x83. Handover method rule 1, earned again: a
+      //      tool that does not show something is not evidence that the thing is missing. The digest
+      //      tool did not have the cap, which is how the third song was found.
+      //   3. THE MUSIC, which is the deciding one. Where 0x83 appears in the visible detail it is a
+      //      step of a chromatic scale, and the tie reading deletes that step:
+      //        115  +0x72 key 61   +0x73 key 60   +0x74 OctaveDown   +0x75 op 83   +0x77 key 58
+      //             i.e. C#5 C5 [octave down] B4 A#4 — the B4 is 0x83
+      //        402  0x78 key 70 (A#5)   op 83   OctaveUp   key 72 (C6)   key 73 (C#6)
+      //             i.e. A#5 B5 C6 C#6 — the B5 is 0x83
+      //      As a tie, 0x83 would instead extend the PREVIOUS note and delete that chromatic step.
+      //
+      // The byte stream is unchanged either way — one byte is consumed in both readings — so this is
+      // a classification fix, not a walk change, and `tools/vgmref/vgmcompare.py` is unaffected by
+      // construction: its comparison keys on the opcode BYTE, the tick, and note dur/delta (see
+      // `note_value_mismatch`), all of which are identical for a tie and a note of the same length.
+      // The observable effects are the piano roll's tie drawing, `edit::slur_spans`, the Player's
+      // Tie note-off branch, and the decode digest for the three songs that contain a 0x83
+      // (tests/decode-digest.txt, regenerated: 115 Oppressed People, 402 Weapon Raid and
+      // 417 World Crisis).
       const bool isRest = op >= 0x8F;
-      const bool isTie = !isRest && op >= 0x83;
+      const bool isTie = !isRest && op >= 0x84;
       const std::uint16_t deltaFromOp = kDeltaTimeTable[op % 11];
 
       std::uint8_t delta = 0;

@@ -893,7 +893,17 @@ if ($diff) {
 # can be written by ANY run of the application - one launched by hand with no folder argument picks up
 # its saved setting and writes beside a real song. That is how 101 The Prelude_edited.minipsf got in
 # here at 5:31 PM and broke the golden-digest gate.
-$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' -and $_ -notmatch '^(names|origins)\.json$' }
+#
+# `instruments.txt` IS PART OF THE BANK, not a stray export, and it has to be named here.
+#
+# It is the instrument/sample model's manifest (docs/12), written by `saveInstrumentModel` DELIBERATELY
+# beside `names.json` - `instrumentModelPathFor` says why: "the sample data belongs to the bank rather
+# than to one song". So it is the same class of file as `names.json` and `origins.json`, which this
+# allow-list already names, and a run that commits an instrument edit leaves it here exactly as those
+# two are left here. It first appeared in the fixture folder on 2026-10-06 21:21, from a hand-run of the
+# application, and made this gate report a defect that did not exist - the false failure this project
+# keeps paying for. The guard itself is still worth having: it is what catches a real stray export.
+$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' -and $_ -notmatch '^(names|origins)\.json$' -and $_ -ne 'instruments.txt' }
 if ($unexpected) {
   Write-Output "smoke: FAIL -- the fixture directory holds files that are not songs or sample banks"
   $unexpected | ForEach-Object { Write-Output "  $_" }

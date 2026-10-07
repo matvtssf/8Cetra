@@ -148,7 +148,7 @@ instrument.hint = 名前をクリックすると入力、由来をクリック�
 status.clean = 変更なし
 status.nothing.loaded = 曲が読み込まれていません
 app.tab.mml = MML
-mml.placeholder = MML 出力は未実装です。AKAO はバイナリ形式のため MML は生成する必要があり、方言は検討中です。
+mml.nosong = MML を表示するには曲を開いてください。AKAO はバイナリ形式で MML テキストを含まないため、この表示は読み込んだシーケンスから生成されます。
 action.reverb = リバーブ OFF
 status.reverb.off = リバーブをバイパスしました
 status.reverb.on = リバーブを有効にしました
@@ -193,3 +193,30 @@ instrument.env.none = (エンベロープなし)
 instrument.source = 出典
 #. 自由記述: この楽器の出典。
 instrument.gmpatch = GM
+
+#. ペイン見出し。楽器タブとサンプルタブは「読む順番」であり、数値の羅列ではありません。
+pane.instrument = 楽器
+pane.sample = サンプル表示
+pane.envelope = エンベロープ (ADSR)
+pane.keyboard = キーボード
+pane.details = サンプルの詳細
+
+instrument.kind = 種別
+instrument.samplename = サンプル名
+instrument.gm.unset = (未設定 - 0 は実際の音色: アコースティックグランドピアノ)
+instrument.addresses = 開始..ループ
+instrument.unity = 基準鍵
+instrument.finetune = 微調整
+instrument.adsrraw = ADSR 生値
+instrument.knob.hint = ノブをドラッグ、またはクリックして数値を入力 - 回すとグラフが動きます
+instrument.samplefield.hint = 値を入力し、Enter で適用してマニフェストに保存、Escape で破棄します
+
+keyboard.nobank = サンプルバンクが読み込まれていないため、再生できません
+keyboard.nosample = この楽器にはサンプルが割り当てられていないため、この鍵は鳴りません
+keyboard.unnamed = 鍵 {key} -> サンプル {sample} (未命名)
+keyboard.nofile = 試聴用の音を {file} に書き出せませんでした: {why}
+keyboard.play = 鍵 {key} -> サンプル {sample}
+keyboard.play.unnamed = 鍵 {key} -> サンプル {sample} (未命名)
+keyboard.noassign = この楽器にはサンプルが割り当てられていないため、どの鍵も鳴りません
+keyboard.drum = ドラムキットです: シーケンスがトラックごとに 0xEC で選択します。サンプル {count} 個。
+keyboard.hint = 鍵をクリックすると鳴ります。サンプル {count} 個が割り当てられ、それぞれ基準鍵に印があります。

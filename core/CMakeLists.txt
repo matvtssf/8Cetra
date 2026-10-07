@@ -22,6 +22,7 @@ set(AKSEQ_CORE_SOURCES
   src/edit/slur_spans.cpp
   src/edit/volume_lane.cpp
   src/edit/effect_lanes.cpp
+  src/mml/mml.cpp
   src/loc/loc.cpp
   src/text/encoding.cpp
   src/config/settings.cpp

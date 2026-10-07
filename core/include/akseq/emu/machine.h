@@ -140,6 +140,17 @@ class Machine {
   [[nodiscard]] std::uint32_t read32(std::uint32_t address);
   [[nodiscard]] std::string readCString(std::uint32_t address, std::size_t maxLength = 256);
 
+  // A GUEST-MEMORY WRITE, for a harness that has to stand in for a mechanism this machine does not
+  // model. The reads above exist so a caller can see what the guest did; this exists because
+  // `psfinfo --probe` substitutes hardware INTERRUPT DELIVERY, which this machine cannot do - it HLEs
+  // the kernel with no callback path into guest code - by clearing the halfword the driver parks on
+  // (see the "VBLANK SUBSTITUTION" note in tools/psfinfo/main.cpp). The guest never clears that
+  // halfword itself, so without this the driver spins for ever and the trace shows nothing.
+  //
+  // Deliberately only the 32-bit form: the three widths are one family, and exposing the single one a
+  // caller needs keeps the surface a caller can misuse as small as the one it needs.
+  void write32(std::uint32_t address, std::uint32_t value);
+
  private:
   // --- memory ------------------------------------------------------------
   [[nodiscard]] static std::uint32_t physical(std::uint32_t address) noexcept {
@@ -148,7 +159,6 @@ class Machine {
   [[nodiscard]] std::uint16_t read16(std::uint32_t address);
   void write8(std::uint32_t address, std::uint8_t value);
   void write16(std::uint32_t address, std::uint16_t value);
-  void write32(std::uint32_t address, std::uint32_t value);
   [[nodiscard]] std::uint32_t readIo(std::uint32_t address);
   void writeIo(std::uint32_t address, std::uint32_t value, unsigned width);
   [[nodiscard]] bool isSpuAddress(std::uint32_t address) const noexcept {

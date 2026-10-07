@@ -187,7 +187,7 @@ status.clean = clean
 status.nothing.loaded = no song loaded
 #. The Songs tab's detail panel when nothing is open.
 app.tab.mml = MML
-mml.placeholder = MML export is not implemented yet - AKAO is a binary format, so MML has to be generated, and the dialect is still being decided.
+mml.nosong = Open a song to see its MML. AKAO is a binary format with no MML text in the file, so this view is generated from the loaded sequence.
 action.reverb = Reverb off
 status.reverb.off = reverb bypassed - the song's own reverb events are ignored
 status.reverb.on = reverb on - the song's reverb events apply again
@@ -232,3 +232,31 @@ instrument.env.none = (no envelope)
 instrument.source = Source
 #. Free text: where this instrument was transcribed from.
 instrument.gmpatch = GM
+
+#. THE PANE HEADINGS. The Instruments and Samples tabs are a reading order now, not a column of readouts,
+#. so each group of controls says what it is. (The user's words: "make the interface a bit more coherent".)
+pane.instrument = INSTRUMENT
+pane.sample = SAMPLE VIEW
+pane.envelope = ENVELOPE (ADSR)
+pane.keyboard = KEYBOARD
+pane.details = SAMPLE DETAILS
+
+instrument.kind = KIND
+instrument.samplename = SAMPLE NAME
+instrument.gm.unset = (not assigned - 0 is a real patch: Acoustic Grand Piano)
+instrument.addresses = start..loop
+instrument.unity = unity key
+instrument.finetune = fine tune
+instrument.adsrraw = raw ADSR
+instrument.knob.hint = drag a knob, or click it and type a number - the graph moves as you turn it
+instrument.samplefield.hint = type a value, Enter applies it and writes the manifest, Escape abandons it
+
+keyboard.nobank = no sample bank is loaded, so there is nothing to play
+keyboard.nosample = this instrument has no sample assigned, so this key has nothing to play
+keyboard.unnamed = key {key} -> sample {sample} (not named yet)
+keyboard.nofile = the audition could not be written to {file}: {why}
+keyboard.play = key {key} -> sample {sample}
+keyboard.play.unnamed = key {key} -> sample {sample} (not named yet)
+keyboard.noassign = no sample is assigned to this instrument, so no key has anything to play
+keyboard.drum = this is a drum kit: the sequence selects it per track with 0xEC. {count} sample(s) assigned.
+keyboard.hint = click a key to hear it. {count} sample(s) assigned, each marked at its own unity key.

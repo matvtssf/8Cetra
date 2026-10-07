@@ -117,7 +117,7 @@ LoopControl applyLoopFlags(const Block& block, std::uint32_t currentBlock, LoopS
   LoopControl control;
   control.nextBlock = currentBlock;
 
-  // THE REPEAT ADDRESS IS NOT LATCHED FROM THE BLOCK FLAGS, AND THIS IS NOW MEASURED RATHER THAN ARGUED.
+  // THE REPEAT ADDRESS IS NOT LATCHED FROM THE END FLAG, AND THE WHOLE FF7 SECTION SAYS SO - MEASURED.
   //
   // A change here briefly latched it from the first block carrying the END flag, on the theory that the
   // first END block is where the looped body begins. THE FLAG MAP SAYS OTHERWISE. For articulation 9
@@ -129,14 +129,24 @@ LoopControl applyLoopFlags(const Block& block, std::uint32_t currentBlock, LoopS
   //
   // So `bit0` marks where a segment ENDS, not where a loop BEGINS, and the record's `spuLoop` sits
   // BETWEEN two of them. Latching to the first one sent art 9's loop back to 560 instead of 2016, and
-  // left art 0 with no latch at all. This matches what player.cpp:1502-1511 recorded from reading the
-  // bank directly: the block at the loop point carries "repeat" and the blocks at segment ends carry
-  // "loop end | repeat", and NO block carries the loop-start flag that would set the address.
+  // left art 0 with no latch at all.
+  //
+  // THE LATCH FROM `bit2` IS KEPT because it is the hardware's rule: [S1] "1F801C0Eh" - "If the hardware
+  // finds an ADPCM header with Loop-Start-Bit, then it copies the current address to the repeat address
+  // register." But it is worth knowing that THIS BANK NEVER USES IT, because that is what makes the
+  // record's `spuLoop` the authority here rather than a fallback. Counted over the bank's own 30,201
+  // blocks (tests/spu_loop_flags.cpp asserts every figure):
+  //
+  //     bit2 (loop start) set in 0 blocks - so `repeatAddress` is never overwritten from the data;
+  //     bit0 (loop end) set exactly 93 times, once per articulation, ALWAYS its record's last block;
+  //     bit0 without bit1 ("End+Mute") 29 times - the one-shot terminator - never anywhere but a
+  //       record's final block, and never once on articulation 42, the six-voice swell at 1:10.
   //
   // The record's `spuLoop`, seeded by the Player, is therefore the authority. The flags still drive the
   // END behaviour below, which is what they are for.
   if (block.loopStart) {
     state.repeatAddress = currentBlock;
+    state.repeatLatched = true;
   }
   if (block.loopEnd) {
     control.endxSet = true;

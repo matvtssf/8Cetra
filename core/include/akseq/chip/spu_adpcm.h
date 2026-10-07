@@ -99,9 +99,10 @@ struct LoopState {
   std::uint32_t repeatAddress = 0;  // in 16-byte block units
   bool endx = false;                // "reached a loop end" flag, sticky per [S1]
   bool muted = false;               // set by End+Mute; the voice stays silent until re-keyed
-  // True once the repeat address has been taken from the BLOCK FLAGS. The caller seeds `repeatAddress`
-  // from the instrument record; the flag-derived value must win, and must not be re-latched by every
-  // later end block.
+  // True once a Loop-Start block has copied its own address into `repeatAddress`. The hardware does
+  // this on EVERY start-flagged block, so a later start block overrides an earlier one; the caller's
+  // record-derived seed is what stands when the data carries no start flag at all, which is the case
+  // for all 30,201 blocks of the FF7 bank (measured; tests/spu_loop_flags.cpp asserts it).
   bool repeatLatched = false;
 };
 

@@ -347,5 +347,71 @@ int main() {
     AKSEQ_CHECK(!control.muteVoice);
   }
 
+  // THE RECORD-SEEDED REPEAT ADDRESS, which is the ONLY path the FF7 bank uses. Every one of the
+  // bank's 30,201 blocks has bit 2 clear, so `applyLoopFlags` can never latch an address there; the
+  // Player seeds `LoopState::repeatAddress` from the articulation record's `spuLoop` and the flags
+  // only decide whether that address is jumped to silently (bit 1 clear) or audibly (bit 1 set).
+  //
+  // This is the case that decides whether an END block can silence a sustained sample, so it is
+  // pinned rather than left to the latch test above: revert the End+Mute handling and the second
+  // half of this block fails.
+  {
+    Block endRepeat;
+    endRepeat.loopEnd = true;
+    endRepeat.loopRepeat = true;
+    Block endMute;
+    endMute.loopEnd = true;
+
+    akseq::chip::spu::LoopState state;
+    state.repeatAddress = 359;  // as the Player sets it from the record's spuLoop
+    auto control = akseq::chip::spu::applyLoopFlags(endRepeat, 400, state);
+    AKSEQ_CHECK_EQ(control.nextBlock, 359u);
+    AKSEQ_CHECK(control.endxSet);
+    AKSEQ_CHECK(!control.muteVoice);
+    AKSEQ_CHECK(!state.muted);
+    AKSEQ_CHECK_EQ(state.repeatAddress, 359u);  // no start flag: the record's address survives
+
+    control = akseq::chip::spu::applyLoopFlags(endMute, 400, state);
+    AKSEQ_CHECK_EQ(control.nextBlock, 359u);
+    AKSEQ_CHECK(control.endxSet);
+    AKSEQ_CHECK(control.muteVoice);
+    AKSEQ_CHECK(state.muted);
+  }
+
+  // THE DOCUMENTED "DUMMY BLOCK": bit 0 and bit 2 both set (flag 0x05). psx-spx describes this exact
+  // pattern as the terminator a one-shot must be followed by - "with Loop Start/End flags both set,
+  // and all data nibbles set to zero; so that the block gets endless repeated, but doesn't produce
+  // any sound". The copy of the current address happens FIRST, so the End+Mute jump lands back on the
+  // block itself: nextBlock == currentBlock, and the envelope is forced to zero.
+  //
+  // This case was quoted as evidence that articulation 42 is muted at block 0. It is not: 42's start
+  // block carries flag 0x00 in the real section and its only END block is 0x03. The pattern is still
+  // worth pinning, because it is the one flag combination a reader is most likely to misread.
+  {
+    Block dummy;
+    dummy.loopEnd = true;
+    dummy.loopStart = true;
+    akseq::chip::spu::LoopState state;
+    state.repeatAddress = 100;  // must be overwritten by the start flag before the end flag is applied
+    const auto control = akseq::chip::spu::applyLoopFlags(dummy, 7, state);
+    AKSEQ_CHECK_EQ(state.repeatAddress, 7u);
+    AKSEQ_CHECK_EQ(control.nextBlock, 7u);
+    AKSEQ_CHECK(control.endxSet);
+    AKSEQ_CHECK(control.muteVoice);
+  }
+
+  // Bit 1 is ignored unless bit 0 is set ("only if Bit0=1"), so a block that carries ONLY the repeat
+  // flag is a normal block: it neither jumps nor mutes.
+  {
+    Block repeatOnly;
+    repeatOnly.loopRepeat = true;
+    akseq::chip::spu::LoopState state;
+    state.repeatAddress = 12;
+    const auto control = akseq::chip::spu::applyLoopFlags(repeatOnly, 3, state);
+    AKSEQ_CHECK_EQ(control.nextBlock, 4u);
+    AKSEQ_CHECK(!control.endxSet);
+    AKSEQ_CHECK(!control.muteVoice);
+  }
+
   return akseq::chip::test::finish("test_spu_adpcm");
 }

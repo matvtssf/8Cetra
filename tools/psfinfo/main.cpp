@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -1222,6 +1223,12 @@ void usage() {
       "  psfinfo --vibrato <dir>          vibrato operand census (0xB4, 0xB5, 0xB6, 0xDD)\n"
       "  psfinfo --modulation <dir>       modulation spans: where vibrato/tremolo is on\n"
       "  psfinfo --bank <file>            every articulation: start, loop, size, key, ADSR\n"
+      "  psfinfo --voice-trace <file> <fromSec> <toSec> [maxRows]\n"
+      "                                   every note the PLAYER keys on in the window: track, tick,\n"
+      "                                   seconds, frame, program, the articulation index it selects,\n"
+      "                                   that articulation's spuStart/spuLoop, key and hold. This does\n"
+      "                                   not identify anything by name - it reports what the player\n"
+      "                                   plays, which is the question a name cannot answer.\n"
       "  psfinfo --drums <dir>            drum-kit census (0xEC)\n"
       "  psfinfo --loops <dir>            counted-loop census (0xC9)\n"
       "  psfinfo --spu <file>             sample-bank and SPU state summary\n"
@@ -1730,6 +1737,380 @@ int auditionRaw(const fs::path& path, const fs::path& outDir) {
   if (silent != 0) std::printf("WARNING     : %zu articulation(s) rendered silent\n", silent);
   if (noEnd != 0) {
     std::printf("WARNING     : %zu articulation(s) had no end flag; capped at the sample RAM size\n", noEnd);
+  }
+  return 0;
+}
+// ---------------------------------------------------------------------------------------------
+// --voice-trace: WHICH ARTICULATION THE PLAYER ACTUALLY PLAYS, IN A TIME WINDOW.
+//
+// WHY THIS EXISTS, and it is the whole point. Nine attempts to find the One-Winged Angel choir all
+// began by deciding WHICH ARTICULATION THE CHOIR IS - by size, by envelope shape, by
+// cross-correlation against the lb2.sf2 recordings, by the names.json label at index 44. Every one
+// of them was refuted, and the refutations are recorded in docs/12 section 11 and 16-19.
+//
+// This mode asks the other question, the one none of them asked: WHICH ARTICULATIONS DOES THE SONG
+// PLAY AT 1:10, AND WHAT DO THEY SOUND LIKE? It reports, for every note keyed on in the window:
+//
+//   track, tick, seconds, program, the articulation index the player selects, that articulation's
+//   spuStart and spuLoop, the key, the hold, and whether the note came through a drum kit.
+//
+// THE RESOLUTION IS THE PLAYER'S OWN, in priority order:
+//   1. bank present  -> articulation = program % bank->articulationCount()
+//                       (plays through the REAL sample bank)
+//   2. no bank       -> articulation = program % 6   (the synthetic preview bank)
+//   3. a drum kit in force and the key's record used -> that record's articulation
+//
+// WHAT THIS MODE DELIBERATELY DOES NOT DO: it does not identify anything by name. names.json is
+// known to be wrong for this bank (docs/12 section 19), so a name here would be a label on top of a
+// measurement rather than part of it.
+//
+// AND IT STATES THE LIMIT OF WHAT IT READS. The expansion below is this tool's own copy of the
+// player's counted-loop walk (0xC8/0xC9/0xF0, four levels deep), because the walk lives in a private
+// helper inside player.cpp and this tool must not modify the engine. The tempo map is NOT copied:
+// it is read back from a real Player through frameAtTick/secondsAtTick/effectiveBpm, so the times
+// printed are the times the player would use. If the expansion and the player's ever disagree, the
+// TICKS are still the player's own cue ticks for everything outside a counted loop, and the tool
+// says so here rather than implying a stronger guarantee than it has.
+//
+// NOTE ON THE GUARD: this function sits INSIDE the #ifndef AKSEQ_NO_CHIP region that opens above
+// renderSong and closes after auditionRaw, because the Player and the tempo map are what it needs.
+int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::size_t maxRows) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 1;
+  }
+  const akao::Sequence& seq = decoded.value;
+
+  akseq::play::PlayerOptions options;
+  options.image = program.value.image;
+  auto located = akseq::play::AkaoBank::find(program.value.image);
+  if (located) {
+    options.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*located));
+  }
+  const akseq::play::Player player(seq, options);
+
+  const std::size_t articulationCount =
+      options.bank ? options.bank->articulationCount() : 6u;
+  const double ppqn = seq.ppqn > 0 ? static_cast<double>(seq.ppqn) : 48.0;
+  const double spt = player.effectiveBpm() > 0.0 ? 60.0 / (player.effectiveBpm() * ppqn) : 0.0;
+
+  std::printf("voice trace : %s\n", path.filename().string().c_str());
+  std::printf("bank        : %s  %zu articulation(s)\n",
+              options.bank ? "FF7 sample bank" : "preview (no bank located)", articulationCount);
+  std::printf("channel     : %s\n",
+              options.bank ? "articulation = program % articulationCount()  (real bank)"
+                           : "articulation = program % 6  (preview bank)");
+  std::printf("tempo       : %.3f BPM, %.4f ms/tick (ppqn %.0f)\n", player.effectiveBpm(), spt * 1000.0,
+              ppqn);
+  std::printf("window      : %.3f s .. %.3f s\n", fromSeconds, toSeconds);
+
+  // The window in ticks, from the player's own tempo map, so the boundary is the player's too.
+  const auto tickAtSeconds = [&](double seconds) -> std::int32_t {
+    std::int32_t low = 0;
+    std::int32_t high = 1 << 22;
+    while (low < high) {
+      const std::int32_t mid = low + (high - low + 1) / 2;
+      if (player.secondsAtTick(mid) <= seconds) {
+        low = mid;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return low;
+  };
+  const std::int32_t fromTick = tickAtSeconds(fromSeconds);
+  const std::int32_t toTick = tickAtSeconds(toSeconds);
+  std::printf("ticks       : %d .. %d\n", fromTick, toTick);
+
+  // ---- the player's counted-loop walk, mirrored (see the note above) ----
+  constexpr std::size_t kMaxUnrolledEvents = 400000;
+  constexpr std::int32_t kMaxUnrolledTicks = 1000000;
+  std::vector<std::vector<akao::Event>> expanded(seq.tracks.size());
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    const auto& events = seq.tracks[t].events;
+    std::vector<akao::Event>& out = expanded[t];
+    const auto matchingC9 = [&](std::size_t i, std::size_t limit) -> std::size_t {
+      int nest = 0;
+      for (std::size_t j = i + 1; j < limit; ++j) {
+        if (events[j].opcode == 0xC8) {
+          ++nest;
+        } else if (events[j].opcode == 0xC9) {
+          if (nest == 0) return j;
+          --nest;
+        }
+      }
+      return limit;
+    };
+    const auto countOf = [&](std::size_t c9) {
+      return events[c9].operand == 0 ? 256 : events[c9].operand;
+    };
+    std::function<std::int64_t(std::int32_t, std::int32_t, std::size_t, std::size_t, std::size_t)>
+        realSpan = [&](std::int32_t originTick, std::int32_t endTick, std::size_t begin,
+                       std::size_t end, std::size_t depth) -> std::int64_t {
+      std::int64_t total = static_cast<std::int64_t>(endTick) - originTick;
+      std::size_t k = begin;
+      while (k < end) {
+        if (events[k].opcode == 0xC8 && depth < 4) {
+          const std::size_t m = matchingC9(k, end);
+          if (m < end) {
+            const std::int64_t nestedDecoded =
+                static_cast<std::int64_t>(events[m].tick - events[k].tick);
+            total += static_cast<std::int64_t>(countOf(m)) *
+                         realSpan(events[k].tick, events[m].tick, k + 1, m, depth + 1) -
+                     nestedDecoded;
+            k = m + 1;
+            continue;
+          }
+        }
+        ++k;
+      }
+      return total;
+    };
+    struct WalkEnd {
+      std::int32_t shift = 0;
+      std::size_t resumeAt = 0;
+      bool jumped = false;
+    };
+    std::function<WalkEnd(std::size_t, std::size_t, std::int32_t, std::size_t, bool)> expand =
+        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth,
+            bool finalPass) -> WalkEnd {
+      std::size_t i = begin;
+      while (i < end && out.size() < kMaxUnrolledEvents) {
+        const akao::Event& e = events[i];
+        if (finalPass && e.opcode == 0xF0) {
+          std::size_t destination = events.size();
+          for (std::size_t k = 0; k < events.size(); ++k) {
+            if (events[k].offset == e.target) {
+              destination = k;
+              break;
+            }
+          }
+          if (destination < events.size() && destination > i) {
+            const std::int32_t jumpShift =
+                shift - static_cast<std::int32_t>(events[destination].tick - e.tick);
+            if (destination < end) {
+              shift = jumpShift;
+              i = destination;
+              continue;
+            }
+            WalkEnd result;
+            result.shift = jumpShift;
+            result.resumeAt = destination;
+            result.jumped = true;
+            return result;
+          }
+        }
+        if (e.opcode == 0xC8 && depth < 4) {
+          const std::size_t j = matchingC9(i, end);
+          if (j < end) {
+            const std::int64_t bodyLength = realSpan(e.tick, events[j].tick, i + 1, j, depth + 1);
+            const int count = countOf(j);
+            const std::int64_t reach =
+                static_cast<std::int64_t>(shift) + static_cast<std::int64_t>(count) * bodyLength;
+            if (bodyLength > 0 && reach <= kMaxUnrolledTicks) {
+              bool jumped = false;
+              WalkEnd last;
+              for (int k = 0; k < count && !jumped; ++k) {
+                last = expand(i + 1, j, shift + static_cast<std::int32_t>(k * bodyLength), depth + 1,
+                              k == count - 1);
+                jumped = last.jumped;
+              }
+              if (jumped) {
+                if (last.resumeAt < end) {
+                  shift = last.shift;
+                  i = last.resumeAt;
+                  continue;
+                }
+                return last;
+              }
+              shift = last.shift;
+              i = j + 1;
+              continue;
+            }
+          }
+        }
+        akao::Event copy = e;
+        copy.tick = e.tick + shift;
+        out.push_back(copy);
+        ++i;
+      }
+      WalkEnd result;
+      result.shift = shift;
+      return result;
+    };
+    expand(0, events.size(), 0, 0, false);
+  }
+
+  // ---- the drum kits, exactly as the player builds them (docs/12 section 8) ----
+  struct DrumRec {
+    std::uint8_t articulation = 0;
+    bool used = false;
+  };
+  struct DrumKit {
+    std::uint32_t target = 0;
+    std::array<DrumRec, 12> records{};
+  };
+  std::vector<DrumKit> kits;
+  for (const auto& track : seq.tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode != 0xEC) continue;
+      const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+      const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+      if (target < 0) continue;
+      bool known = false;
+      for (const auto& kit : kits) {
+        if (kit.target == static_cast<std::uint32_t>(target)) known = true;
+      }
+      if (known) continue;
+      const std::int64_t at = static_cast<std::int64_t>(seq.offset) + target;
+      if (at < 0 || at + 60 > static_cast<std::int64_t>(program.value.image.size())) continue;
+      DrumKit kit;
+      kit.target = static_cast<std::uint32_t>(target);
+      for (int k = 0; k < 12; ++k) {
+        const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * 5;
+        kit.records[static_cast<std::size_t>(k)].articulation = program.value.image[o + 0];
+        kit.records[static_cast<std::size_t>(k)].used =
+            !(program.value.image[o + 0] == 0 && program.value.image[o + 1] == 0 &&
+              program.value.image[o + 2] == 0 && program.value.image[o + 3] == 0 &&
+              program.value.image[o + 4] == 0);
+      }
+      kits.push_back(kit);
+    }
+  }
+
+  // ---- replay the tracks in the order they play, and report the note-ons in the window ----
+  struct Row {
+    std::size_t track = 0;
+    std::int32_t tick = 0;
+    std::int32_t program = -1;
+    std::size_t articulation = 0;
+    std::int32_t key = 0;
+    std::int32_t hold = 0;
+    bool drum = false;
+    bool slur = false;
+  };
+  std::vector<Row> rows;
+  std::vector<int> programOfTrack(seq.tracks.size(), 0);
+  std::vector<int> drumOfTrack(seq.tracks.size(), -1);
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    std::int32_t prevNoteEnd = -1;
+    bool inSlur = false;
+    for (const auto& e : expanded[t]) {
+      // Slur is a per-track sticky bit in the player's build (see the note in player.cpp).
+      if (e.opcode == 0xCC) { inSlur = true; continue; }
+      if (e.opcode == 0xCD) { inSlur = false; continue; }
+      switch (e.opcode) {
+        case 0xA1:
+        case 0xF2:
+          programOfTrack[t] = static_cast<int>(static_cast<std::size_t>(e.operand) % articulationCount);
+          continue;
+        case 0xF4:  // OverlayVoiceOn: the primary program number is applied
+          programOfTrack[t] =
+              static_cast<int>(static_cast<std::size_t>(e.raw[0]) % articulationCount);
+          continue;
+        case 0xEC: {
+          const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
+          const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
+          int kitIndex = -1;
+          for (std::size_t k = 0; k < kits.size(); ++k) {
+            if (target >= 0 && kits[k].target == static_cast<std::uint32_t>(target)) kitIndex = static_cast<int>(k);
+          }
+          drumOfTrack[t] = kitIndex;
+          continue;
+        }
+        case 0xED:
+          drumOfTrack[t] = -1;
+          continue;
+        default:
+          break;
+      }
+      const bool isNote = e.category == akao::Category::Note && e.key >= 0;
+      if (!isNote) {
+        if (e.category == akao::Category::Tie) {
+          prevNoteEnd = e.tick + std::max(e.deltaTime, 0);
+        }
+        continue;
+      }
+      const std::int32_t hold = std::max(e.duration, 1);
+      const bool slurred = inSlur && prevNoteEnd >= e.tick;
+      prevNoteEnd = e.tick + hold;
+      if (e.tick < fromTick || e.tick > toTick) continue;
+      if (maxRows != 0 && rows.size() >= maxRows) continue;
+      Row row;
+      row.track = t;
+      row.tick = e.tick;
+      row.program = programOfTrack[t];
+      row.articulation = static_cast<std::size_t>(programOfTrack[t]);
+      row.key = e.key;
+      row.hold = hold;
+      row.slur = slurred;
+      const int kitIndex = drumOfTrack[t];
+      if (kitIndex >= 0 && static_cast<std::size_t>(kitIndex) < kits.size()) {
+        const int drumKey = ((e.key % 12) + 12) % 12;
+        const DrumRec& rec = kits[static_cast<std::size_t>(kitIndex)].records[static_cast<std::size_t>(drumKey)];
+        row.drum = true;
+        if (rec.used) row.articulation = rec.articulation;
+      }
+      rows.push_back(row);
+    }
+  }
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    if (a.tick != b.tick) return a.tick < b.tick;
+    return a.track < b.track;
+  });
+
+  std::printf("\n  trk  tick    sec   frame  program  art  spuStart  spuLoop   key  hold  note\n");
+  for (const Row& r : rows) {
+    const double seconds = player.secondsAtTick(r.tick);
+    const std::uint64_t frame = player.frameAtTick(r.tick);
+    std::uint32_t start = 0;
+    std::uint32_t loop = 0;
+    if (options.bank && r.articulation < options.bank->articulationCount()) {
+      start = options.bank->articulations[r.articulation].spuStart;
+      loop = options.bank->articulations[r.articulation].spuLoop;
+    }
+    std::printf("  %3zu %6d %7.3f %7llu %7d %4zu   0x%05X   0x%05X %5d %5d  %s%s\n", r.track + 1,
+                r.tick, seconds, static_cast<unsigned long long>(frame), r.program, r.articulation,
+                start, loop, r.key, r.hold, r.drum ? "DRUM" : "melodic",
+                r.slur ? "  (slur: retunes the sounding voice)" : "");
+  }
+
+  // ---- per-articulation totals in the window: what is actually SOUNDING ----
+  std::map<std::size_t, std::pair<std::size_t, std::int64_t>> perArt;
+  for (const Row& r : rows) {
+    auto& entry = perArt[r.articulation];
+    ++entry.first;
+    entry.second += r.hold;
+  }
+  std::printf("\n=== articulation activity in the window (%zu note-on(s)) ===\n", rows.size());
+  std::printf("  art  note-ons  held ticks  held seconds  spuStart  spuLoop  tracks\n");
+  for (const auto& [art, counts] : perArt) {
+    std::string tracks;
+    for (const Row& r : rows) {
+      if (r.articulation != art) continue;
+      const std::string t = std::to_string(r.track + 1);
+      if (tracks.find(t) == std::string::npos) tracks += (tracks.empty() ? "" : ",") + t;
+    }
+    std::uint32_t start = 0;
+    std::uint32_t loop = 0;
+    if (options.bank && art < options.bank->articulationCount()) {
+      start = options.bank->articulations[art].spuStart;
+      loop = options.bank->articulations[art].spuLoop;
+    }
+    std::printf("  %3zu %9zu %11lld %13.3f   0x%05X  0x%05X  %s\n", art, counts.first,
+                static_cast<long long>(counts.second),
+                static_cast<double>(counts.second) * spt, start, loop, tracks.c_str());
   }
   return 0;
 }
@@ -2542,6 +2923,211 @@ int spuTrace(const fs::path& path, std::size_t maxInstructions, std::uint32_t fo
   return 0;
 }
 
+// ---------------------------------------------------------------------------
+// --probe: run the driver and watch it DRIVE, not just boot
+// ---------------------------------------------------------------------------
+//
+// `--spu` reports the shape of the driver's set-up (which registers it touches, once each).
+// It cannot report the MUSIC, because it collapses every register to a count. The question
+// "which sample does the driver actually play?" is a question about a SEQUENCE of writes over
+// time, so this mode prints a timestamped transaction log plus a ring of recent PCs.
+//
+// The ring is the part that answers "why is it not playing": when the machine stops producing
+// SPU traffic, the last few thousand PCs say exactly which poll it is sitting in, and
+// together with the I_STAT/I_MASK values printed beside each entry that is enough to name
+// the thing it is waiting for without guessing.
+
+namespace {
+
+const char* dataRegisterName(std::uint32_t address) {
+  if (address >= 0x1F801C00u && address < 0x1F801D80u) {
+    const std::uint32_t offset = (address - 0x1F801C00u) % 0x10u;
+    const std::uint32_t voice = (address - 0x1F801C00u) / 0x10u;
+    static thread_local char buffer[32];
+    const char* what = offset == 0x0 ? "volL" : offset == 0x2 ? "volR"
+                        : offset == 0x4 ? "pitch" : offset == 0x6 ? "startAddr"
+                        : offset == 0x8 ? "adsr1" : offset == 0xA ? "adsr2"
+                        : offset == 0xC ? "adsrCurVol" : offset == 0xE ? "repeatAddr" : "?";
+    std::snprintf(buffer, sizeof(buffer), "voice %2u %s", voice, what);
+    return buffer;
+  }
+  switch (address) {
+    case 0x1F801D80u: return "main volL";
+    case 0x1F801D82u: return "main volR";
+    case 0x1F801D84u: return "reverb out L";
+    case 0x1F801D86u: return "reverb out R";
+    case 0x1F801D88u: return "key on 0-23";
+    case 0x1F801D8Cu: return "key on 24-31";
+    case 0x1F801D90u: return "key off 0-23";
+    case 0x1F801D94u: return "key off 24-31";
+    case 0x1F801D98u: return "pitch mod 0-23";
+    case 0x1F801D9Cu: return "pitch mod 24-31";
+    case 0x1F801DA0u: return "noise on";
+    case 0x1F801DA2u: return "reverb base";
+    case 0x1F801DA4u: return "reverb end";
+    case 0x1F801DA6u: return "transfer addr";
+    case 0x1F801DA8u: return "transfer data";
+    case 0x1F801DAAu: return "SPUCNT";
+    case 0x1F801DACu: return "transfer ctrl";
+    case 0x1F801DAEu: return "SPUSTAT";
+    case 0x1F801DB0u: return "CD volL";
+    case 0x1F801DB2u: return "CD volR";
+    default: return "(control)";
+  }
+}
+
+int probe(const fs::path& path, std::size_t maxInstructions, std::size_t tailEntries,
+          std::size_t spuLimit, std::size_t stride, std::uint32_t kickFlag) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto driver = parseExe(chain.value.front().exe);
+  if (!driver.ok()) {
+    std::printf("error: driver EXE: %s\n", driver.error.detail.c_str());
+    return 1;
+  }
+
+  emu::Machine machine;
+  machine.loadImage(program.value.image, program.value.loadVma);
+  machine.setEntry(driver.value.initialPc, driver.value.initialSp);
+
+  // --- the transaction log -------------------------------------------------
+  struct Event {
+    std::size_t instruction;
+    std::uint32_t pc;
+    std::uint32_t address;
+    std::uint32_t value;
+    unsigned width;
+    const char* kind;   // "spu", "spuRead", "io", "ioRead"
+  };
+  std::vector<Event> events;
+
+  // --- the PC ring ---------------------------------------------------------
+  // One sample every `stride` instructions. A stride of 64 keeps the cost negligible and still
+  // resolves a long tail; a stride of 1 turns the ring into a genuine instruction trace, which is
+  // what is needed to see a jump the driver took 200 instructions before it parked.
+  // Heap, not stack: a stride-1 ring is deliberately large, and a 1 MB local array overflows the
+  // default 1 MB thread stack (it took the probe process down with 0xC00000FD before this moved).
+  const std::size_t kRing = 1u << 18;   // 262,144 entries at stride 1
+  const std::size_t kSample = stride != 0 ? stride : 64;
+  std::vector<std::uint32_t> ring(kRing, 0);
+  std::size_t ringAt = 0;
+  std::size_t ringFilled = 0;
+
+  std::size_t spuSeen = 0;
+  std::size_t ioSeen = 0;
+  std::uint32_t lastIStat = 1u;
+  std::uint32_t lastIMask = 0u;
+  std::size_t kicks = 0;
+  std::uint32_t lastVblank = 0;
+
+  std::size_t executed = 0;
+  for (; executed < maxInstructions; ++executed) {
+    if ((executed % kSample) == 0) {
+      ring[ringAt] = machine.pc();
+      ringAt = (ringAt + 1) % kRing;
+      if (ringFilled < kRing) ++ringFilled;
+    }
+
+    const std::uint32_t pcBefore = machine.pc();
+    machine.run(1);
+
+    // THE VBLANK SUBSTITUTION.
+    //
+    // The driver parks at 0x800294A4, which spins while the halfword at $gp+0xC4 is non-zero. It
+    // set that halfword itself one instruction earlier and calls a library routine that expects a
+    // HARDWARE interrupt to clear it: 0x800293F4 sets the flag, 0x8002940C calls the library,
+    // 0x800294AC waits. Nothing in the guest clears it, and the driver never installs the
+    // exception vector at 0x80000080 - the real PS1 kernel owns that address and calls the
+    // registered handler, and this machine HLEs the kernel without a callback path into guest
+    // code.
+    //
+    // So on every VBlank the hardware raises, clear the flag once. This stands in for exactly one
+    // missing mechanism - interrupt delivery into the guest - and changes nothing else. The kick
+    // count is printed, so a trace that used it can never be mistaken for an unassisted run.
+    const std::uint32_t vblanksNow = static_cast<std::uint32_t>(machine.vblanks());
+    if (kickFlag != 0 && vblanksNow != lastVblank) {
+      lastVblank = vblanksNow;
+      machine.write32(kickFlag, 0);
+      ++kicks;
+    }
+
+    const auto& spu = machine.spuAccesses();
+    for (; spuSeen < spu.size(); ++spuSeen) {
+      const auto& a = spu[spuSeen];
+      if (events.size() < spuLimit) {
+        events.push_back(Event{executed, pcBefore, a.address, a.value, 2,
+                               a.isWrite ? "spu" : "spuRead"});
+      }
+    }
+    const auto& io = machine.ioAccesses();
+    for (; ioSeen < io.size(); ++ioSeen) {
+      const auto& a = io[ioSeen];
+      if (events.size() < spuLimit + 200) {
+        events.push_back(Event{executed, pcBefore, a.address, a.value, 4,
+                               a.isWrite ? "io" : "ioRead"});
+      }
+    }
+
+    // Interrupt-controller state, reported only when it CHANGES: the acknowledgement from the
+    // guest is the thing that proves an interrupt was actually serviced.
+    const std::uint32_t iStat = machine.read32(0x1F801070u);
+    const std::uint32_t iMask = machine.read32(0x1F801074u);
+    if (iStat != lastIStat || iMask != lastIMask) {
+      lastIStat = iStat;
+      lastIMask = iMask;
+      if (events.size() < spuLimit + 200) {
+        events.push_back(Event{executed, pcBefore, 0x1F801070u, iStat, 0, "irq"});
+      }
+    }
+  }
+
+  std::printf("probe       : %s\n", path.filename().string().c_str());
+  std::printf("executed    : %zu instructions, %zu VBlank(s)\n", executed, machine.vblanks());
+  std::printf("final PC    : 0x%08X\n", machine.pc());
+  std::printf("SPU writes  : %zu   SPU accesses: %zu\n",
+              std::count_if(machine.spuAccesses().begin(), machine.spuAccesses().end(),
+                            [](const emu::RegisterAccess& a) { return a.isWrite; }),
+              machine.spuAccesses().size());
+  std::printf("I_STAT      : 0x%08X   I_MASK: 0x%08X\n", machine.read32(0x1F801070u),
+              machine.read32(0x1F801074u));
+  std::printf("interrupts  : %zu delivered, %zu callback delivery(s) skipped\n",
+              machine.interruptDeliveries(), machine.callbackDeliveriesSkipped());
+  std::printf("DMA ch4     : %zu transfer(s), %zu halfword(s)\n", machine.dmaTransfers(),
+              machine.dmaWords());
+
+  std::printf("\ntransaction log (%zu event(s)):\n", events.size());
+  std::size_t shown = 0;
+  for (const auto& e : events) {
+    if (shown++ >= spuLimit + 200) {
+      std::printf("  ... %zu more\n", events.size() - (spuLimit + 200));
+      break;
+    }
+    std::printf("  i=%-12zu pc=0x%08X  %-22s 0x%08X = 0x%04X\n", e.instruction, e.pc,
+                e.kind, e.address, e.value & 0xFFFFu);
+  }
+
+  std::printf("\nlast %zu PC sample(s) (one every %zu instructions; oldest first):\n", tailEntries,
+              kSample);
+  const std::size_t available = std::min(tailEntries, ringFilled);
+  for (std::size_t i = 0; i < available; ++i) {
+    const std::size_t index = (ringAt + kRing - available + i) % kRing;
+    const std::size_t sampleIndex = (executed / kSample) - (available - i);
+    std::printf("  i=%-9zu 0x%08X\n", sampleIndex * kSample,
+                static_cast<unsigned>(ring[index]));
+  }
+  return 0;
+}
+
+}  // namespace
+
 // Change a song's time signature and write it out, then PROVE the edit is surgical.
 //
 // A meter change is two operand bytes inside one 0xFD event, so the strongest available check is the
@@ -3334,6 +3920,27 @@ int main(int argc, char** argv) {
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
   }
+  if (arg1 == "--probe") {
+    if (argc < 3) {
+      std::printf(
+          "error: --probe needs a .minipsf file [instructions] [tailPcs] [eventLimit] [stride] "
+          "[kickAddress]\n");
+      return 2;
+    }
+    const std::size_t count = argc > 3 ? std::strtoull(argv[3], nullptr, 0) : 60000000;
+    const std::size_t tail = argc > 4 ? std::strtoull(argv[4], nullptr, 0) : 64;
+    const std::size_t limit = argc > 5 ? std::strtoull(argv[5], nullptr, 0) : 200;
+    const std::size_t stride = argc > 6 ? std::strtoull(argv[6], nullptr, 0) : 64;
+    // THE VBLANK SUBSTITUTION'S ADDRESS, and 0 means "do not substitute".
+    //
+    // It is the guest address of the halfword the driver parks on ($gp+0xC4). Passing nothing keeps the
+    // run unassisted, which is the honest default: the substitution stands in for interrupt delivery,
+    // so a trace that used it is not the same trace as one that did not, and the kick count is printed
+    // either way so the two can never be confused.
+    const std::uint32_t kick =
+        argc > 7 ? static_cast<std::uint32_t>(std::strtoul(argv[7], nullptr, 0)) : 0;
+    return probe(fs::path(argv[2]), count, tail, limit, stride, kick);
+  }
   if (arg1 == "--spu") {
     if (argc < 3) {
       std::printf("error: --spu needs a .minipsf file [instructions] [focusAddress] [show]\n");
@@ -3432,6 +4039,26 @@ int main(int argc, char** argv) {
       return 2;
     }
     return bankReport(fs::path(argv[2]));
+  }
+  if (arg1 == "--voice-trace") {
+    if (argc < 5) {
+      std::printf("error: --voice-trace needs <file.minipsf> <fromSeconds> <toSeconds> [maxRows]\n");
+      return 2;
+    }
+    const double from = std::strtod(argv[3], nullptr);
+    const double to = std::strtod(argv[4], nullptr);
+    const std::size_t maxRows =
+        argc > 5 ? static_cast<std::size_t>(std::strtoull(argv[5], nullptr, 10)) : 0;
+#ifdef AKSEQ_NO_CHIP
+    (void)from;
+    (void)to;
+    (void)maxRows;
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so the player and its\n"
+                "tempo map were not compiled in and there is no voice to trace\n");
+    return 2;
+#else
+    return voiceTrace(fs::path(argv[2]), from, to, maxRows);
+#endif
   }
 
   if (arg1 == "--modulation") {

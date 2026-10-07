@@ -38,6 +38,7 @@
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/edit/undo.h"
+#include "akseq/mml/mml.h"
 #include "akseq/loc/loc.h"
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_names.h"
@@ -54,8 +55,20 @@
 
 #include <windows.h>
 #include <shobjidl.h>
+// DEAD INCLUDE, LEFT IN PLACE. The keyboard's audition USED to write the note to a temporary WAV and
+// play it with `PlaySound`; the comment at `auditionPianoKey` records why that was abandoned (it
+// depended on `%TEMP%`, which came back "Permission denied", and played through a different mixer than
+// the song). The audition now uses its own WASAPI output fed from a preallocated slot buffer, so
+// nothing references winmm any more. It is kept rather than deleted because the `#pragma comment` was
+// put here precisely to keep the audio workstream's `app/CMakeLists.txt` untouched, and removing a
+// stray include is not worth reopening that file.
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -103,6 +116,12 @@ constexpr int kAxisWidth = 48;
 constexpr unsigned kSampleRate = 48000;
 constexpr UINT_PTR kPlayTimer = 1;
 constexpr int kPlayTimerMs = 16;
+// The keyboard audition's own timer, and a SEPARATE ID from the play timer on purpose: the play timer
+// is the song's clock and is killed on stop, and the audition has to be able to end on its own without
+// touching it. 100 ms is 10 polls over a one-second note - enough to stop the device promptly without
+// being a busy loop.
+constexpr UINT_PTR kAuditionTimer = 2;
+constexpr int kAuditionTimerMs = 100;
 
 // Snapping for the playhead, at file scope so every seek can name it. The point of one enum and one
 // seek function is that a new call site cannot forget to snap.
@@ -224,6 +243,47 @@ struct AppState {
   RECT instrumentFieldRect[3]{};
   RECT instrumentKindRect{};
   RECT instrumentSamplesRect{};  // the assigned-samples list, so a click can jump to a sample
+  // WHICH FIELD OF THE SELECTED SAMPLE IS BEING TYPED INTO: -1 none, 0 its own NAME, 1 its SOURCE, 2 its
+  // GM patch. Separate from `instrumentField` on purpose: an instrument's name and a sample's name are
+  // different pieces of data about different objects, and one editor for both is the conflation
+  // docs/12 exists to undo. Editing one must never move the other.
+  int sampleField = -1;
+  std::string sampleEntry;
+  RECT sampleFieldRect[3]{};
+  // --- THE KEYBOARD (the user asked for a piano that shows the assignment and sounds when clicked) ---
+  // One rectangle per drawn key, stored as painted so the click lands on the key that is drawn, plus the
+  // count so a rectangle left over from a different tab is never hit.
+  static constexpr int kPianoKeysDrawn = 88;
+  RECT pianoKeyRect[kPianoKeysDrawn]{};
+  int pianoKeyCount = 0;
+  // --- THE KEYBOARD'S AUDITION VOICE ---------------------------------------------------------------
+  //
+  // The rects, the pressed key, and the SLOT-BASED buffer the audition is played from. The buffer is
+  // allocated ONCE (in `wWinMain`) and never resized, because the device thread reads it: nothing in a
+  // render callback may allocate, and storage the callback can see must outlive every callback.
+  int pianoPressedKey = -1;  // the key whose audition is the last one played, drawn as pressed
+  static constexpr int kAuditionSlots = 4;               // slots in rotation
+  // ONE SECOND PER SLOT, which IS the note: `auditionPianoKey` renders 96 ticks of a one-note Sequence
+  // that carries no Tempo event, so the Player's default tempo applies and 96 ticks at 48 ppqn is two
+  // beats - one second at 48 kHz. Sizing it here rather than at the call site keeps the buffer, the
+  // writer's slot arithmetic and the device thread's cursor all derived from one number.
+  static constexpr int kAuditionSlotFrames = static_cast<int>(kSampleRate);
+  std::vector<std::int16_t> auditionPcm;                 // kAuditionSlots * kAuditionSlotFrames * 2
+  std::vector<std::int16_t> auditionScratch;             // UI thread only: one rendered note
+  std::atomic<int> auditionSlot{0};                      // which slot the device thread should play
+  std::atomic<int> auditionReaderSlot{0};                // which slot the device thread is on
+  std::atomic<std::size_t> auditionFrames{0};            // stereo pairs in the active slot
+  std::atomic<bool> auditionDone{true};                  // the active note has been consumed
+  std::size_t auditionReadSlot = 0;                      // device thread only: its own cursor
+  std::size_t auditionReadPos = 0;                       // device thread only
+  std::atomic<bool> auditionAudioFailed{false};
+  // The UI-side deadline for ending the audition, beside the `auditionDone` flag the device thread
+  // sets. Belt as well as braces: a machine with no device never renders, so `auditionDone` is never
+  // set and the timer would otherwise poll for ever.
+  unsigned long long auditionStopAt = 0;
+#ifdef AKSEQ_HAS_AUDIO
+  std::unique_ptr<akseq::audio::AudioOutput> auditionOutput;
+#endif
   // The sample whose properties the detail panel is showing, resolved once per paint: the selected sample
   // on the Samples tab, and the selected instrument's FIRST assigned sample on the Instruments tab.
   int panelSample = -1;
@@ -269,6 +329,15 @@ struct AppState {
   // the values, because a lane you cannot edit is a picture of a feature rather than the feature.
   int expandedLane = -1;
   RECT effectLaneRect[8]{};
+  // HOW MANY LANES THE LAST PAINT ACTUALLY DREW.
+  //
+  // This is the ONE bound the paint and the press path both use, and it exists because they used to
+  // disagree: the paint clamped to `min(lanes, min(room, 8))` while the press path used `min(lanes, 8)`,
+  // and no unpainted rectangle was ever cleared. So after the notation pane shrank - or after a switch to
+  // a tab where the lanes are not drawn at all - a lane that was not on screen could still be clicked at
+  // its old position, and the click did something the user could not see. Zeroed at the top of every
+  // paint, so a tab that does not show lanes cannot answer a lane click.
+  int effectLanePainted = 0;
   // The point being dragged, if any: which lane, which breakpoint, and where it started.
   int laneDragLane = -1;
   int laneDragPoint = -1;
@@ -612,8 +681,7 @@ void refreshEffectLanes() {
   // that passed null would get no velocity lane at all rather than one full of fictional 127s.
   g_app.effectLanes = akseq::edit::effectLanes(
       g_app.seq, static_cast<std::uint8_t>(std::max(g_app.selectedTrack, 0)), &g_app.velocities);
-  for (int i = 0; i < 8; ++i) g_app.laneHandleCount[i] = 0;
-}
+  for (int i = 0; i < 8; ++i) g_app.laneHandleCount[i] = 0;}
 
 // THE RENDER SEQUENCE. Velocity is applied to PLAYBACK by rewriting the track's expression in a copy -
 // never in the model, because the model is what gets exported and a PSF must not gain events the format
@@ -781,6 +849,11 @@ void saveOrigins() {
 // re-render and not an approximation, so what is drawn is what the hardware would fetch. The sample
 // runs from spuStart to spuLoop, which is its attack and body; the loop that follows is deliberately
 // not drawn, because a waveform view of a sustaining loop says nothing the first pass does not.
+// Declared before its use inside `buildWaveform`: the curve is rebuilt on its own whenever an ADSR field
+// is edited, but a sample change has to rebuild it too.
+void buildEnvelopeCurve();
+void buildEnvelopeCurveFor(const std::array<std::uint8_t, 8>& fields);
+
 void buildWaveform() {
   g_app.waveSamples.clear();
   g_app.envCurve.clear();
@@ -844,28 +917,56 @@ void buildWaveform() {
   }
 
   // THE ENVELOPE CURVE, TICKED OUT OF THE CHIP'S OWN ENGINE.
-  //
-  // `art.adsr` is the composed EnvelopeRegister the voice is configured with, so this graph cannot
-  // disagree with the audio: it IS the envelope generator, run for one second keyed on and one second
-  // released at 44.1 kHz. A hand-drawn attack/decay/sustain sketch would be a second implementation of the
-  // rate equations, and a graph that disagrees with the engine it is drawn from is worse than no graph.
-  {
-    akseq::chip::spu::Envelope env;
-    env.configure(art.adsr);
-    env.keyOn();
-    constexpr int kOnSamples = 44100;
-    constexpr int kOffSamples = 44100;
-    g_app.envCurve.reserve(kOnSamples + kOffSamples);
-    for (int i = 0; i < kOnSamples; ++i) {
-      g_app.envCurve.push_back(env.level);
-      env.tick();
-    }
-    g_app.envKeyOffAt = g_app.envCurve.size();
-    env.keyOff();
-    for (int i = 0; i < kOffSamples; ++i) {
-      g_app.envCurve.push_back(env.level);
-      env.tick();
-    }
+  buildEnvelopeCurve();
+}
+
+// THE ENVELOPE GRAPH'S CURVE, AND WHY IT IS ITS OWN FUNCTION.
+//
+// `art.adsr` is the composed EnvelopeRegister the voice is configured with, so this graph cannot disagree
+// with the audio: it IS the envelope generator, run for one second keyed on and one second released at
+// 44.1 kHz. A hand-drawn attack/decay/sustain sketch would be a second implementation of the rate
+// equations, and a graph that disagrees with the engine it is drawn from is worse than no graph.
+//
+// IT USED TO LIVE INSIDE `buildWaveform`, AND THAT WAS THE BUG. `buildWaveform` is called when the
+// SELECTED SAMPLE changes (`waveFor != panelSample`), and an ADSR edit changes neither: it rewrites the
+// articulation's fields, recomposes the register and rebuilds the Player. So the graph kept drawing the
+// curve of the envelope as it was when the sample was first shown, and turning Attack from 4 to 60 moved
+// the number, changed the sound, and left the picture identical - the user's exact words were "The
+// Envelope does not update when ADSR is played with". A control whose only visible effect is a digit is
+// the failure this project keeps meeting, so the curve now has its own entry point and every writer of
+// `art.adsr` calls it.
+void buildEnvelopeCurve() {
+  g_app.envCurve.clear();
+  g_app.envKeyOffAt = 0;
+  if (!g_app.bank || g_app.bank->articulations.empty()) return;
+  const int count = static_cast<int>(g_app.bank->articulationCount());
+  if (g_app.panelSample < 0 || g_app.panelSample >= count) return;
+  const auto& art = g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)];
+  buildEnvelopeCurveFor(art.adsrFields);
+}
+
+// The same curve for a register built from `fields` - which is what lets the graph follow a knob WHILE it
+// is being dragged. The drag deliberately does not write to the bank until the button comes up (one copy
+// of the bank and one Player rebuild per gesture, not one per pixel), so without this the picture would
+// lag the number by the whole gesture.
+void buildEnvelopeCurveFor(const std::array<std::uint8_t, 8>& fields) {
+  g_app.envCurve.clear();
+  g_app.envKeyOffAt = 0;
+  akseq::chip::spu::Envelope env;
+  env.configure(akseq::play::adsrFromFields(fields.data()));
+  env.keyOn();
+  constexpr int kOnSamples = 44100;
+  constexpr int kOffSamples = 44100;
+  g_app.envCurve.reserve(kOnSamples + kOffSamples);
+  for (int i = 0; i < kOnSamples; ++i) {
+    g_app.envCurve.push_back(env.level);
+    env.tick();
+  }
+  g_app.envKeyOffAt = g_app.envCurve.size();
+  env.keyOff();
+  for (int i = 0; i < kOffSamples; ++i) {
+    g_app.envCurve.push_back(env.level);
+    env.tick();
   }
 }
 
@@ -923,6 +1024,51 @@ void cancelInstrumentField() {
   g_app.instrumentField = -1;
   g_app.instrumentEntry.clear();
   showStatus("instrument field abandoned");
+}
+
+// COMMIT ONE OF THE SAMPLE'S OWN FIELDS - its name, its source, or its GM patch.
+//
+// This exists as its own function, next to the instrument's, because they write DIFFERENT OBJECTS. The
+// user's request was explicit: "I'd like to be able to update the instrument names (and have the
+// instrument names be independent of what the sample names are)". Two editors, two objects, two
+// manifest sections - and neither can move the other.
+//
+// The GM patch follows the same rule as the instrument's: EMPTY MEANS -1, "not assigned", because 0 is a
+// real patch (Acoustic Grand Piano) and defaulting to it would claim every undocumented sample is a piano.
+void commitSampleField() {
+  const int field = g_app.sampleField;
+  g_app.sampleField = -1;
+  const int id = g_app.panelSample;
+  if (field < 0 || id < 0 || g_app.instruments.empty()) {
+    g_app.sampleEntry.clear();
+    return;
+  }
+  akseq::config::Sample* sample = g_app.instruments.sampleById(id);
+  if (sample == nullptr) {
+    g_app.sampleEntry.clear();
+    return;
+  }
+  switch (field) {
+    case 0: sample->name = g_app.sampleEntry; break;
+    case 1: sample->source = g_app.sampleEntry; break;
+    case 2:
+      sample->generalMidiPatch = g_app.sampleEntry.empty()
+                                     ? -1
+                                     : std::clamp(std::atoi(g_app.sampleEntry.c_str()), 0, 127);
+      break;
+    default: break;
+  }
+  g_app.sampleEntry.clear();
+  showStatus(saveInstrumentModel() ? ("manifest written to " + g_app.instrumentsPath)
+                                   : std::string("the instrument manifest could not be written"));
+  // The Samples list shows this name, so a committed name has to reach it at once.
+  refreshSidebarList();
+}
+
+void cancelSampleField() {
+  g_app.sampleField = -1;
+  g_app.sampleEntry.clear();
+  showStatus("sample field abandoned");
 }
 
 // --- the instrument / sample model, and its sidecar -----------------------------------------------
@@ -1036,6 +1182,51 @@ void scanSongs() {
 void audioRenderThunk(void* user, std::int16_t* out, std::size_t frames) {
   auto* player = static_cast<akseq::play::Player*>(user);
   if (player != nullptr) player->render(out, frames);
+}
+
+// The KEYBOARD AUDITION's callback, on the same rules as `audioRenderThunk` above: no allocation, no
+// locking, and exactly `frames * 2` samples written every time (a short write is a dropout, because the
+// device has already been told how much it is getting).
+//
+// It serves from the preallocated slot buffer using the protocol documented at `auditionPianoKey`: the
+// writer publishes a slot number and a frame count and never picks a slot the reader has reported being
+// on, so this side only has to notice that the published slot changed, move its cursor, and copy. It
+// never looks at anything the writer is touching.
+//
+// `AppState` is reached through `user` rather than the global so this reads like the song's thunk does.
+void auditionRenderThunk(void* user, std::int16_t* out, std::size_t frames) {
+  auto* app = static_cast<AppState*>(user);
+  if (app == nullptr || out == nullptr) return;
+
+  const int target = app->auditionSlot.load(std::memory_order_acquire);
+  if (target != static_cast<int>(app->auditionReadSlot)) {
+    app->auditionReadSlot = static_cast<std::size_t>(target);
+    app->auditionReadPos = 0;
+    // Report the slot only AFTER the cursor has moved: the writer treats this as "do not write here",
+    // and reporting it first would leave a window in which it could pick the slot this callback is
+    // about to read.
+    app->auditionReaderSlot.store(target, std::memory_order_release);
+  }
+
+  // `auditionPcm` is allocated once in `wWinMain` and never resized, which is what makes reading
+  // `data()` from this thread legal — the same argument the song's `scratch` buffer rests on.
+  const std::size_t pairs = app->auditionFrames.load(std::memory_order_acquire);
+  const std::size_t left = pairs > app->auditionReadPos ? pairs - app->auditionReadPos : 0;
+  const std::size_t give = left < frames ? left : frames;
+
+  std::int16_t* destination = out;
+  if (give > 0) {
+    const std::int16_t* source =
+        app->auditionPcm.data() +
+        app->auditionReadSlot * static_cast<std::size_t>(AppState::kAuditionSlotFrames) * 2 +
+        app->auditionReadPos * 2;
+    destination = std::copy(source, source + give * 2, out);
+  }
+  if (give < frames) std::fill(destination, out + frames * 2, static_cast<std::int16_t>(0));
+  app->auditionReadPos += give;
+  // The note is spent. The UI's timer sees this and stops the device; the flag is set here rather than
+  // there because only the reader knows the slot has actually been played out.
+  if (app->auditionReadPos >= pairs) app->auditionDone.store(true, std::memory_order_release);
 }
 #endif
 
@@ -1968,6 +2159,11 @@ void applyAdsrEdit(int fieldIndex, int value) {
   // the byte the editor shows and the envelope the voice gets cannot describe different envelopes.
   art.adsr = akseq::play::adsrFromFields(art.adsrFields.data());
   g_app.bank = edited;
+  // THE GRAPH MOVES WITH THE KNOB. This is the whole point of drawing the chip's own arithmetic: an
+  // envelope picture that only changes when the SELECTED SAMPLE changes is a picture of the wrong thing,
+  // and the user reported exactly that. Rebuilt here, after the bank is replaced, from the same
+  // `adsrFromFields` the voice is given.
+  buildEnvelopeCurve();
   const bool wasDirty = g_app.dirty;
   rebuildFromModel();
   g_app.dirty = wasDirty;
@@ -2269,6 +2465,37 @@ void chooseFolder(HWND hwnd) {
   InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// THE SAME RENDER THE MONITOR PATH MAKES, INCLUDING MUTE AND SOLO.
+//
+// `akseq::play::renderPcm` builds a fresh Player and hands it no mask, so the WAV was ALWAYS the full mix:
+// soloing a track and exporting gave every track back, and muting one and exporting gave it back too. The
+// handover's own instructions tell the user to "solo the melody track in Cetra, export or record it and
+// measure that", and this is why that would have failed - the app's export was a second, silently
+// divergent interpretation of the very thing the user was listening to, which is exactly what this
+// function's comment below warns about.
+//
+// So the export constructs the Player the same way `rebuildFromModel` does and pushes the same live state
+// the monitor path pushes: the mute/solo mask, the mixer, the modulation scale and the reverb bypass.
+// Nothing about the render itself is copied - it is the same `Player::render`.
+[[nodiscard]] std::vector<std::int16_t> renderForExport(const akseq::play::PlayerOptions& options) {
+  akseq::play::Player player(playbackSequence(), options);
+  player.setMutedTracks(effectiveMuteMask());
+  for (int t = 0; t < 64; ++t) {
+    player.setTrackGain(t, g_app.trackGain[t]);
+    player.setTrackPan(t, g_app.trackPan[t]);
+  }
+  player.setModulationScale(g_app.modulationScale);
+  player.setReverbBypassed(g_app.reverbBypassed);
+  // The frame count `renderPcm` uses, kept identical on purpose: the export must end where the song says
+  // it ends, with the same short tail for the release.
+  const double seconds = std::max(0.0, player.totalSeconds());
+  const std::size_t frames = static_cast<std::size_t>(seconds * options.sampleRate) +
+                             static_cast<std::size_t>(options.sampleRate) / 10;
+  std::vector<std::int16_t> pcm(frames * 2, 0);
+  if (frames > 0) player.render(pcm.data(), frames);
+  return pcm;
+}
+
 // Render the song to a WAV beside its source.
 //
 // The core already does this — `psfinfo --render` uses the same two functions — and a four-minute song
@@ -2299,7 +2526,7 @@ void exportWav() {
   // THROUGH playbackSequence(), so a velocity drag is in the WAV as well as in the monitor path. An
   // export that did not match what the user just heard would be the second, silently divergent
   // interpretation this function's own comment warns about.
-  const std::vector<std::int16_t> pcm = akseq::play::renderPcm(playbackSequence(), options, 1.0e9);
+  const std::vector<std::int16_t> pcm = renderForExport(options);
   if (pcm.empty() || !akseq::play::writeWav(out.string(), pcm, kSampleRate)) {
     showStatus(akseq::loc::tr("status.wav.failed", {{"file", out.filename().string()}}));
     return;
@@ -2554,112 +2781,500 @@ void exportEdited() {
 // `observedDrumUse` is evidence derived from the loaded songs, and a track's 0xEC/0xED is runtime state
 // that is never overridden by either. Where the label and the evidence disagree the label WINS and the
 // disagreement is SHOWN - the app must not silently relabel an instrument the user classified.
-int drawInstrumentPanel(HDC target, const RECT& panel, int y) {
-  const akseq::config::Instrument* instrument =
-      g_app.instruments.instrumentForProgram(g_app.instrumentProgram);
-  if (instrument == nullptr) {
-    SetTextColor(target, RGB(140, 148, 166));
-    RECT none{panel.left + 8, y, panel.right - 8, y + 18};
-    DrawTextW(target, toWide(akseq::loc::tr("instrument.nomodel")).c_str(), -1, &none,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    return y + 20;
+// =================================================================================================
+// THE INSTRUMENT AND SAMPLE TABS - the user's redesign, in one place.
+//
+// Their words, and what each one turned into here:
+//
+//   "I'm seeing a ton of stuff on screen and none of it is making sense... make the interface a bit
+//    more coherent"                     -> titled PANES with a reading order, not a list of readouts.
+//   "the sample view is nice but it should be the very top and meta data below"
+//                                       -> the waveform pane comes FIRST, its numbers BELOW it.
+//   "ADSR should not be lines, they should be knobs"
+//                                       -> four round KNOBS, dragged or typed into.
+//   "we should have a piano here that can show the samples assigned (and play when someone clicks them)"
+//                                       -> the KEYBOARD pane: a real 88-key piano, each key labelled with
+//                                          the assigned sample that serves it, and audible when clicked.
+//   "I'd like to be able to update the instrument names (and have the instrument names be independent of
+//    what the sample names are)"        -> TWO separately labelled name fields, one per tab, each writing
+//                                          its own object; neither touches the other.
+//
+// The model underneath is unchanged: `Sample` and `Instrument` are different objects, and the UI now
+// reads that way too (docs/12).
+// =================================================================================================
+
+// --- titled panes ---------------------------------------------------------------------------------
+//
+// ONE rule for every block on these tabs, so the eye can find the start of each group: a bordered panel
+// with its own heading strip. Before this the tab was a single column of readouts drawn straight onto the
+// background, which is what "a ton of stuff and none of it makes sense" describes.
+constexpr int kPaneHeadingHeight = 17;
+
+[[nodiscard]] int drawPane(HDC target, const RECT& pane, const char* headingKey, COLORREF accent) {
+  HBRUSH body = CreateSolidBrush(RGB(24, 27, 34));
+  FillRect(target, &pane, body);
+  DeleteObject(body);
+  HBRUSH rim = CreateSolidBrush(RGB(46, 54, 70));
+  FrameRect(target, &pane, rim);
+  DeleteObject(rim);
+  RECT strip{pane.left + 1, pane.top + 1, pane.right - 1, pane.top + kPaneHeadingHeight};
+  HBRUSH stripBrush = CreateSolidBrush(RGB(33, 38, 50));
+  FillRect(target, &strip, stripBrush);
+  DeleteObject(stripBrush);
+  HFONT font = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                           uiFace());
+  HGDIOBJ old = SelectObject(target, font);
+  SetTextColor(target, accent);
+  RECT title{strip.left + 7, strip.top, strip.right - 7, strip.bottom};
+  DrawTextW(target, toWide(akseq::loc::tr(headingKey)).c_str(), -1, &title,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  SelectObject(target, old);
+  DeleteObject(font);
+  return static_cast<int>(pane.top) + kPaneHeadingHeight + 6;
+}
+
+// A section label INSIDE a pane - one step quieter than the pane heading, so the two levels read apart.
+void drawSubHeading(HDC target, int x, int y, int right, const char* text) {
+  SetTextColor(target, RGB(122, 134, 158));
+  RECT r{x, y, right, y + 14};
+  DrawTextW(target, toWide(text).c_str(), -1, &r, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+}
+
+// --- General MIDI patch names ---------------------------------------------------------------------
+//
+// These are the names of a FIXED published standard (General MIDI Level 1), like the opcode mnemonics
+// already in this codebase, so they are not translated: a Japanese user looking for patch 73 is looking
+// for "Flute". They exist because the user's mandate is to "link these instruments to general midi patch
+// numbers", and a bare number does not tell anyone whether it is right.
+const char* const kGmPatchNames[128] = {
+    "Acoustic Grand Piano", "Bright Acoustic Piano", "Electric Grand Piano", "Honky-tonk Piano",
+    "Electric Piano 1", "Electric Piano 2", "Harpsichord", "Clavinet", "Celesta", "Glockenspiel",
+    "Music Box", "Vibraphone", "Marimba", "Xylophone", "Tubular Bells", "Dulcimer", "Drawbar Organ",
+    "Percussive Organ", "Rock Organ", "Church Organ", "Reed Organ", "Accordion", "Harmonica",
+    "Tango Accordion", "Acoustic Guitar (nylon)", "Acoustic Guitar (steel)", "Electric Guitar (jazz)",
+    "Electric Guitar (clean)", "Electric Guitar (muted)", "Overdriven Guitar", "Distortion Guitar",
+    "Guitar Harmonics", "Acoustic Bass", "Electric Bass (finger)", "Electric Bass (pick)",
+    "Fretless Bass", "Slap Bass 1", "Slap Bass 2", "Synth Bass 1", "Synth Bass 2", "Violin", "Viola",
+    "Cello", "Contrabass", "Tremolo Strings", "Pizzicato Strings", "Orchestral Harp", "Timpani",
+    "String Ensemble 1", "String Ensemble 2", "SynthStrings 1", "SynthStrings 2", "Choir Aahs",
+    "Voice Oohs", "Synth Voice", "Orchestra Hit", "Trumpet", "Trombone", "Tuba", "Muted Trumpet",
+    "French Horn", "Brass Section", "SynthBrass 1", "SynthBrass 2", "Soprano Sax", "Alto Sax",
+    "Tenor Sax", "Baritone Sax", "Oboe", "English Horn", "Bassoon", "Clarinet", "Piccolo", "Flute",
+    "Recorder", "Pan Flute", "Blown Bottle", "Shakuhachi", "Whistle", "Ocarina", "Lead 1 (square)",
+    "Lead 2 (sawtooth)", "Lead 3 (calliope)", "Lead 4 (chiff)", "Lead 5 (charang)", "Lead 6 (voice)",
+    "Lead 7 (fifths)", "Lead 8 (bass + lead)", "Pad 1 (new age)", "Pad 2 (warm)", "Pad 3 (polysynth)",
+    "Pad 4 (choir)", "Pad 5 (bowed)", "Pad 6 (metallic)", "Pad 7 (halo)", "Pad 8 (sweep)",
+    "FX 1 (rain)", "FX 2 (soundtrack)", "FX 3 (crystal)", "FX 4 (atmosphere)", "FX 5 (brightness)",
+    "FX 6 (goblins)", "FX 7 (echoes)", "FX 8 (sci-fi)", "Sitar", "Banjo", "Shamisen", "Koto",
+    "Kalimba", "Bagpipe", "Fiddle", "Shanai", "Tinkle Bell", "Agogo", "Steel Drums", "Woodblock",
+    "Taiko Drum", "Melodic Tom", "Synth Drum", "Reverse Cymbal", "Guitar Fret Noise", "Breath Noise",
+    "Seashore", "Bird Tweet", "Telephone Ring", "Helicopter", "Applause", "Gunshot"};
+
+// A GM PATCH IS SHOWN WITH ITS NAME, AND -1 IS SHOWN AS NOTHING AT ALL.
+//
+// The model defaults `generalMidiPatch` to -1 for "not assigned", and 0 is a REAL patch (Acoustic Grand
+// Piano). Rendering -1 as 0 would silently claim every undocumented instrument is a piano; rendering an
+// unset field as "0" is exactly the confusion the user asked us to remove.
+[[nodiscard]] std::string gmPatchText(int patch, bool includeName) {
+  if (patch < 0) return {};
+  if (patch > 127) return std::to_string(patch);
+  if (!includeName) return std::to_string(patch);
+  return std::to_string(patch) + "  " + kGmPatchNames[patch];
+}
+
+// --- knobs ----------------------------------------------------------------------------------------
+//
+// A KNOB, NOT A LINE. The previous control was a filled rectangle with a bar along the bottom, which the
+// user read - correctly - as a slider, and said so: "ADSR should not be lines, they should be knobs."
+//
+// The gesture is unchanged (vertical drag, half a unit per pixel, plus typing a number and the up/down
+// keys), because that part worked and a knob is a knob: what the value IS has not changed, only how it is
+// shown and grabbed.
+void drawKnob(HDC target, const RECT& box, const char* label, int value, int maxValue, bool active,
+              bool typing, const std::string& entry) {
+  // The knob fills its box: a circle small enough to look like a bullet is not a control anyone aims at.
+  // The knob's own box is 62 wide, so the radius takes almost all of the width minus the value/label rows.
+  const int cx = (box.left + box.right) / 2;
+  const int cy = box.top + 21;
+  const int radius = std::max(std::min((static_cast<int>(box.right) - static_cast<int>(box.left)) / 2 - 4,
+                                       21),
+                              8);
+  // THE VALUE ARC FIRST, as a ring of ticks: it is what makes the position readable at a glance, and it is
+  // drawn under the face so the needle sweeps over it.
+  const int ticks = 11;
+  for (int i = 0; i < ticks; ++i) {
+    const double fraction = static_cast<double>(i) / static_cast<double>(ticks - 1);
+    const double a = (135.0 + 270.0 * fraction) * 3.14159265358979323846 / 180.0;
+    const int x0 = cx + static_cast<int>(std::lround(std::cos(a) * (radius + 3)));
+    const int y0 = cy + static_cast<int>(std::lround(std::sin(a) * (radius + 3)));
+    const int x1 = cx + static_cast<int>(std::lround(std::cos(a) * (radius + 6)));
+    const int y1 = cy + static_cast<int>(std::lround(std::sin(a) * (radius + 6)));
+    // The lit ticks are the ones the knob has passed, so the setting is legible from the ring alone.
+    const bool lit = fraction <= static_cast<double>(value) /
+                                     static_cast<double>(maxValue > 0 ? maxValue : 1);
+    HPEN tick = CreatePen(PS_SOLID, 2,
+                          lit ? (active ? RGB(255, 226, 150) : RGB(126, 186, 255)) : RGB(58, 66, 84));
+    HGDIOBJ old = SelectObject(target, tick);
+    MoveToEx(target, x0, y0, nullptr);
+    LineTo(target, x1, y1);
+    SelectObject(target, old);
+    DeleteObject(tick);
   }
 
-  char head[192];
-  std::snprintf(head, sizeof(head), "%s %d", akseq::loc::tr("instrument.program").c_str(),
-                instrument->program);
-  SetTextColor(target, RGB(232, 214, 168));
-  RECT hr{panel.left + 8, y, panel.right - 8, y + 18};
-  DrawTextW(target, toWide(head).c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-  y += 20;
+  HBRUSH face = CreateSolidBrush(active ? RGB(72, 88, 120) : RGB(44, 50, 66));
+  HGDIOBJ oldBrush = SelectObject(target, face);
+  HGDIOBJ oldPen = SelectObject(target, GetStockObject(NULL_PEN));
+  Ellipse(target, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+  SelectObject(target, oldBrush);
+  SelectObject(target, oldPen);
+  DeleteObject(face);
+  HBRUSH ring = CreateSolidBrush(active ? RGB(196, 212, 244) : RGB(104, 116, 140));
+  RECT rim{cx - radius, cy - radius, cx + radius + 1, cy + radius + 1};
+  FrameRect(target, &rim, ring);
+  DeleteObject(ring);
 
-  // THREE EDITABLE FIELDS, one row each: name, source, GM patch. A click starts typing; Enter commits and
-  // writes the manifest, Escape abandons. The rectangles are the ones painted, so what is clicked is what
-  // is drawn.
-  const char* const labels[3] = {"instrument.name", "instrument.source", "instrument.gmpatch"};
-  const std::string values[3] = {
-      instrument->name,
-      instrument->source,
-      instrument->generalMidiPatch >= 0 ? std::to_string(instrument->generalMidiPatch) : std::string(),
-  };
-  for (int i = 0; i < 3; ++i) {
-    const int columnW = (static_cast<int>(panel.right) - static_cast<int>(panel.left) - 16) / 3;
-    const int left = static_cast<int>(panel.left) + 8 + i * columnW;
-    g_app.instrumentFieldRect[i] = RECT{left, y, left + columnW - 4, y + 18};
-    const bool active = g_app.instrumentField == i;
-    HBRUSH field = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(24, 27, 34));
-    FillRect(target, &g_app.instrumentFieldRect[i], field);
-    DeleteObject(field);
-    std::string shown = std::string(akseq::loc::tr(labels[i])) + " " +
-                        ((active && !g_app.instrumentEntry.empty()) ? g_app.instrumentEntry
-                         : values[i].empty()              ? std::string("-")
-                                                          : values[i]);
-    if (active) shown += "|";
-    SetTextColor(target, active ? RGB(255, 226, 150) : RGB(196, 206, 224));
-    RECT fr = g_app.instrumentFieldRect[i];
-    fr.left += 4;
-    DrawTextW(target, toWide(shown).c_str(), -1, &fr,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-  y += 22;
+  // The indicator sweeps 270 degrees, from 7:30 round to 4:30, which is the convention every hardware
+  // knob follows and the reason a knob reads faster than a bar.
+  const double span = static_cast<double>(maxValue > 0 ? value : 0) /
+                      static_cast<double>(maxValue > 0 ? maxValue : 1);
+  const double angle = (135.0 + 270.0 * std::clamp(span, 0.0, 1.0)) * 3.14159265358979323846 / 180.0;
+  const int tipX = cx + static_cast<int>(std::lround(std::cos(angle) * (radius - 3)));
+  const int tipY = cy + static_cast<int>(std::lround(std::sin(angle) * (radius - 3)));
+  HPEN needle = CreatePen(PS_SOLID, 3, active ? RGB(255, 236, 170) : RGB(190, 220, 255));
+  HGDIOBJ oldNeedle = SelectObject(target, needle);
+  MoveToEx(target, cx, cy, nullptr);
+  LineTo(target, tipX, tipY);
+  SelectObject(target, oldNeedle);
+  DeleteObject(needle);
+  // The spindle, so the needle reads as a pointer on a dial rather than a scratch across the face.
+  HBRUSH hub = CreateSolidBrush(active ? RGB(255, 236, 170) : RGB(190, 220, 255));
+  RECT hubRect{cx - 2, cy - 2, cx + 3, cy + 3};
+  FillRect(target, &hubRect, hub);
+  DeleteObject(hub);
 
-  // THE KIND FLAG, editable, with the DERIVED evidence beside it. One boolean here would be wrong in both
-  // directions (docs/12 7.2), so the label and the evidence are drawn as two statements.
-  {
-    const bool drum = instrument->kind == akseq::config::InstrumentKind::Drum;
-    const int w = 132;
-    g_app.instrumentKindRect = RECT{panel.left + 8, y, panel.left + 8 + w, y + 18};
-    HBRUSH kb = CreateSolidBrush(drum ? RGB(150, 86, 56) : RGB(44, 70, 58));
-    FillRect(target, &g_app.instrumentKindRect, kb);
-    DeleteObject(kb);
-    SetTextColor(target, RGB(240, 240, 240));
-    RECT kt = g_app.instrumentKindRect;
-    DrawTextW(target,
-              toWide(akseq::loc::tr(drum ? "instrument.kind.drum" : "instrument.kind.melodic")).c_str(),
-              -1, &kt, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-    std::string evidence = instrument->observedDrumUse ? akseq::loc::tr("instrument.observed.drum")
-                                                       : akseq::loc::tr("instrument.observed.none");
-    if (instrument->observedDrumUse && !drum) evidence += "  " + akseq::loc::tr("instrument.disagree");
-    SetTextColor(target, instrument->observedDrumUse ? RGB(226, 176, 96) : RGB(120, 130, 150));
-    RECT er{g_app.instrumentKindRect.right + 8, y, panel.right - 8, y + 18};
-    DrawTextW(target, toWide(evidence).c_str(), -1, &er,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-  y += 22;
-
-  // THE ASSIGNED SAMPLES. A LIST because FF8/FF9 need many-to-one; for FF4-7 it is one entry, which is the
-  // user's own stated assumption.
-  SetTextColor(target, RGB(150, 158, 176));
-  RECT sl{panel.left + 8, y, panel.right - 8, y + 16};
-  DrawTextW(target, toWide(akseq::loc::tr("instrument.samples")).c_str(), -1, &sl,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-  y += 18;
-  g_app.instrumentSamplesRect = RECT{panel.left + 8, y, panel.right - 8, y};
-  if (instrument->samples.empty()) {
-    SetTextColor(target, RGB(120, 128, 145));
-    RECT none{panel.left + 16, y, panel.right - 8, y + 16};
-    DrawTextW(target, toWide(akseq::loc::tr("instrument.noassign")).c_str(), -1, &none,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    y += 18;
+  char text[48];
+  if (typing) {
+    std::snprintf(text, sizeof(text), "%s", entry.c_str());
   } else {
-    for (const int id : instrument->samples) {
-      const akseq::config::Sample* sample = g_app.instruments.sampleById(id);
-      const std::string sampleName =
-          sample != nullptr ? g_app.instruments.labelForSample(id) : std::string("?");
-      const std::string address =
-          sample != nullptr ? std::to_string(sample->spuStart) + ".." + std::to_string(sample->spuLoop)
-                            : std::string("?");
-      char text[192];
-      std::snprintf(text, sizeof(text), "%d  %s  (%s)", id, sampleName.c_str(), address.c_str());
-      SetTextColor(target, RGB(126, 186, 255));
-      RECT row{panel.left + 16, y, panel.right - 8, y + 16};
-      DrawTextW(target, toWide(text).c_str(), -1, &row,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      g_app.instrumentSamplesRect.bottom = y + 16;
-      y += 17;
+    std::snprintf(text, sizeof(text), "%d", value);
+  }
+  SetTextColor(target, active ? RGB(255, 236, 186) : RGB(198, 210, 232));
+  RECT valueRect{box.left, cy + radius + 1, box.right, cy + radius + 15};
+  DrawTextW(target, toWide(text).c_str(), -1, &valueRect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+  SetTextColor(target, active ? RGB(214, 226, 250) : RGB(126, 138, 162));
+  RECT labelRect{box.left, box.bottom - 14, box.right, box.bottom};
+  DrawTextW(target, toWide(label).c_str(), -1, &labelRect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+}
+
+// --- the keyboard ---------------------------------------------------------------------------------
+//
+// "we should have a piano here that can show the samples assigned (and play when someone clicks them)"
+//
+// 88 keys, A0..C8 (MIDI 21..108): a real piano's range, and the range this collection's music lives in.
+// EVERY KEY IS ANSWERED FOR: the key is tinted by the sample that serves it, and the serving sample's own
+// key is marked and labelled. A key that serves nothing is left plain and says so when clicked, which is
+// the honest answer for an instrument with no sample assigned.
+constexpr int kPianoFirstKey = 21;
+// A real piano's range, and the width of the rectangle array the paint fills. One number for both, so the
+// loop that draws the keys and the array that stores them cannot disagree.
+constexpr int kPianoKeyCount = 88;
+// The array that stores the drawn keys lives on AppState, which is declared above this constant and so
+// cannot name it. The two numbers are tied here rather than trusted to stay equal.
+static_assert(AppState::kPianoKeysDrawn == kPianoKeyCount,
+              "the stored-key array and the keyboard layout must be the same size");
+
+[[nodiscard]] bool isBlackKey(int key) noexcept {
+  switch (key % 12) {
+    case 1: case 3: case 6: case 8: case 10: return true;
+    default: return false;
+  }
+}
+
+// "C4", "F#3": the note-name shorthand of a fixed musical system, so - like the GM patch names - it is
+// not translated. Middle C is C4 (MIDI 60), which is what every DAW shows.
+[[nodiscard]] std::string pianoNoteName(int key) {
+  static const char* const names[12] = {"C",  "C#", "D",  "D#", "E",  "F",
+                                        "F#", "G",  "G#", "A",  "A#", "B"};
+  const int octave = key / 12 - 1;
+  return std::string(names[((key % 12) + 12) % 12]) + std::to_string(octave);
+}
+
+// WHICH SAMPLE A KEY PLAYS. For FF4-7 an instrument assigns ONE sample and every key transposes it, so
+// this is that sample. Where several are assigned (FF8/FF9) the nearest sample by its own unity key
+// serves the key - the rule a multisample has always used, and the reason the model carries `unityKey`.
+[[nodiscard]] int sampleForPianoKey(int program, int key) {
+  if (g_app.instruments.empty()) {
+    return firstSampleOfProgram(program) >= 0 ? 1 : -1;  // the pre-model fallback: any sample will do
+  }
+  const akseq::config::Instrument* instrument = g_app.instruments.instrumentForProgram(program);
+  if (instrument == nullptr || instrument->samples.empty()) return -1;
+  int best = -1;
+  int bestDistance = 1 << 30;
+  for (const int id : instrument->samples) {
+    const akseq::config::Sample* sample = g_app.instruments.sampleById(id);
+    const int unity = sample != nullptr ? sample->unityKey : 72;
+    const int distance = std::abs(unity - key);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = id;
     }
   }
-  return y + 4;
+  return best;
+}
+
+// PLAY ONE KEY, THROUGH THE SAME ENGINE THAT PLAYS THE SONG.
+//
+// The note is not synthesised here: a one-note sequence is built and handed to a real `Player` with the
+// real bank, so what the keyboard sounds is the sample, pitch and envelope the song would use - including
+// the ADSR the knobs just changed.
+//
+// THE RENDER PLAYS THROUGH THE APPLICATION'S OWN AUDIO DEVICE, on a second output of its own. The first
+// version wrote the note to a temporary WAV and played it with `PlaySound`, and that was wrong twice:
+//   * it depended on the filesystem. Measured here: `%TEMP%` came back "Permission denied", so every key
+//     click reported "the audition could not be written" and NOTHING PLAYED. A control that says nothing
+//     when clicked is the exact failure the user is reporting - and a locked-down machine (a work
+//     profile, an AppContainer) would fail the same way for a real user.
+//   * it played through a different mixer than the song, so the keyboard could not be trusted to sound
+//     like the thing it is auditioning.
+//
+// WHY A SECOND OUTPUT RATHER THAN THE SONG'S: the song's stream holds a pointer to the song's Player (see
+// `audioRenderThunk`), and repointing it - or rebuilding that Player to hold a second sequence - is the
+// class of change that cost this project a use-after-free. A separate output, fed from a PREALLOCATED
+// buffer that is never resized and never freed, cannot touch the song at all.
+//
+// THE HANDOFF IS SLOT-BASED, and every rule here exists so that no thread reads a slot while it is being
+// written:
+//   * the buffer is allocated ONCE and divided into `kAuditionSlots` fixed slots;
+//   * the device thread reads only the slot the atomic `auditionSlot` names, and keeps its own cursor;
+//   * the writer picks a slot that is neither the active one nor the one the device thread last reported,
+//     so it can never write what is being read.
+void auditionPianoKey(int program, int key) {
+  if (!g_app.bank || g_app.bank->empty()) {
+    showStatus(akseq::loc::tr("keyboard.nobank"));
+    return;
+  }
+  const int sample = sampleForPianoKey(program, key);
+  if (sample < 0) {
+    showStatus(akseq::loc::tr("keyboard.nosample"));
+    return;
+  }
+  const std::string noteName = pianoNoteName(key);
+  const std::string sampleName = g_app.instruments.empty()
+                                     ? g_app.instrumentNames.find(sample)
+                                     : g_app.instruments.labelForSample(sample);
+
+  // A ONE-NOTE SEQUENCE: select the sample, then play the key. `0xA1` is the ProgramChange the cue builder
+  // turns into CueKind::Program, and its operand IS the articulation index - so asking for the sample by
+  // number is asking for exactly that sample.
+  Sequence one;
+  one.ppqn = akseq::codec::akao::kPpqn;
+  akseq::codec::akao::Track track;
+  track.offset = 0;
+  akseq::codec::akao::Event programEvent;
+  programEvent.offset = 0;
+  programEvent.opcode = 0xA1;
+  programEvent.operandBytes = 1;
+  programEvent.raw[0] = static_cast<std::uint8_t>(sample & 0x7F);
+  programEvent.category = akseq::codec::akao::Category::Control;
+  programEvent.mnemonic = "ProgramChange";
+  programEvent.tick = 0;
+  programEvent.operand = sample;
+  track.events.push_back(programEvent);
+
+  akseq::codec::akao::Event note;
+  note.offset = 1;
+  note.opcode = 0x80;  // a Note event; the player reads the CATEGORY, key and duration, not the opcode
+  note.category = akseq::codec::akao::Category::Note;
+  note.mnemonic = "Note";
+  note.tick = 0;
+  note.key = key;
+  note.duration = 96;  // 48 ppqn: two beats, so a slow attack is audible
+  track.events.push_back(note);
+  akseq::codec::akao::Event end;
+  end.offset = 2;
+  end.opcode = 0xFF;
+  end.category = akseq::codec::akao::Category::End;
+  end.mnemonic = "End";
+  end.tick = 96;
+  track.events.push_back(end);
+  track.endTick = 96;
+  track.reachedEnd = true;
+  one.tracks.push_back(std::move(track));
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kSampleRate;
+  options.bank = g_app.bank;
+  options.image = g_app.flattened;
+  options.loop = false;
+  akseq::play::Player player(one, options);
+  const std::size_t rendered = AppState::kAuditionSlotFrames;
+  g_app.auditionScratch.assign(rendered * 2, 0);
+  player.render(g_app.auditionScratch.data(), rendered);
+
+  g_app.pianoPressedKey = key;
+  showStatus(sampleName.empty()
+                 ? akseq::loc::tr("keyboard.play.unnamed",
+                                  {{"key", noteName}, {"sample", std::to_string(sample)}})
+                 : akseq::loc::tr("keyboard.play",
+                                  {{"key", noteName}, {"sample", sampleName}}));
+
+#ifdef AKSEQ_HAS_AUDIO
+  if (g_app.auditionPcm.size() < static_cast<std::size_t>(AppState::kAuditionSlots) * AppState::kAuditionSlotFrames * 2) {
+    showStatus(akseq::loc::tr("keyboard.nodevice", {{"why", "no audition buffer"}}));
+    return;
+  }
+  // A SLOT THE READER CANNOT BE IN: neither the published one nor the one the device thread last reported.
+  const int active = g_app.auditionSlot.load(std::memory_order_acquire);
+  const int readerSlot = g_app.auditionReaderSlot.load(std::memory_order_acquire);
+  int slot = -1;
+  for (int step = 1; step <= AppState::kAuditionSlots; ++step) {
+    const int candidate = (active + step) % AppState::kAuditionSlots;
+    if (candidate != readerSlot) {
+      slot = candidate;
+      break;
+    }
+  }
+  if (slot < 0) return;
+  std::int16_t* destination =
+      g_app.auditionPcm.data() + static_cast<std::size_t>(slot) * AppState::kAuditionSlotFrames * 2;
+  std::copy(g_app.auditionScratch.begin(),
+            g_app.auditionScratch.begin() + static_cast<std::ptrdiff_t>(rendered * 2), destination);
+  g_app.auditionFrames.store(rendered, std::memory_order_release);
+  // Cleared and dated BEFORE the slot is published, so a timer that fires between these lines cannot
+  // stop a note that has not started: the reader only sets the flag once it has played the slot out.
+  g_app.auditionDone.store(false, std::memory_order_release);
+  g_app.auditionStopAt = GetTickCount64() + 2000;
+  g_app.auditionSlot.store(slot, std::memory_order_release);
+  if (g_app.auditionOutput == nullptr) {
+    g_app.auditionOutput = akseq::audio::createAudioOutput();
+  }
+  if (g_app.auditionOutput != nullptr && !g_app.auditionOutput->isRunning()) {
+    akseq::audio::AudioOutputDesc desc;
+    desc.sampleRate = kSampleRate;
+    desc.channels = 2;
+    if (!g_app.auditionOutput->start(desc, &auditionRenderThunk, &g_app)) {
+      showStatus(akseq::loc::tr("keyboard.nodevice", {{"why", g_app.auditionOutput->lastError()}}));
+    }
+  }
+  // Stop the stream once the note has been consumed, so the device is not held open silently.
+  if (g_app.window != nullptr) SetTimer(g_app.window, kAuditionTimer, 200, nullptr);
+#else
+  showStatus(akseq::loc::tr("keyboard.nodevice", {{"why", "built without an audio backend"}}));
+#endif
+}
+
+// THE KEYBOARD PANE. Drawn, hit-tested and played from one description of the keyboard, so the key a
+// click lands on is the key that is drawn.
+int drawKeyboardPane(HDC target, const RECT& pane, int program) {
+  int y = drawPane(target, pane, "pane.keyboard", RGB(226, 214, 170));
+  const int left = pane.left + 10;
+  const int right = pane.right - 10;
+  const akseq::config::Instrument* instrument = g_app.instruments.instrumentForProgram(program);
+  const bool drum = instrument != nullptr && instrument->kind == akseq::config::InstrumentKind::Drum;
+  const bool hasSamples = instrument != nullptr && !instrument->samples.empty();
+
+  // The note names are the piano's own shorthand and are not translated, for the reason the GM names are
+  // not: they are labels of a fixed musical system.
+  const int keyTop = y + 14;
+  const int keyHeight = 46;
+  const int width = std::max(right - left, 1);
+  for (int i = 0; i < kPianoKeyCount; ++i) {
+    const int key = kPianoFirstKey + i;
+    const int x0 = left + width * i / kPianoKeyCount;
+    const int x1 = std::max(left + width * (i + 1) / kPianoKeyCount, x0 + 1);
+    const bool black = isBlackKey(key);
+    const int top = black ? keyTop + 26 : keyTop;
+    const int height = black ? keyHeight - 26 : keyHeight;
+    RECT box{x0, top, x1, top + height};
+    g_app.pianoKeyRect[i] = box;
+    // IT HAS TO READ AS A PIANO FIRST, AND AS AN ASSIGNMENT SECOND. The white keys are near-white and the
+    // black keys near-black whatever is assigned - tinting the whole key by sample turned the keyboard
+    // into a bar chart. The ASSIGNMENT is the band across the head of each key instead, and the band's
+    // colour is the sample that serves the key, so a multisample instrument shows its zones along the
+    // strip while the keyboard still reads as a keyboard.
+    const int serving = hasSamples ? sampleForPianoKey(program, key) : -1;
+    const COLORREF white = RGB(226, 230, 238);
+    const COLORREF blackFace = RGB(26, 28, 34);
+    COLORREF face = black ? blackFace : white;
+    if (key == g_app.pianoPressedKey) face = RGB(255, 214, 120);
+    HBRUSH brush = CreateSolidBrush(face);
+    FillRect(target, &box, brush);
+    DeleteObject(brush);
+    if (serving >= 0) {
+      // Three hues, cycled by sample id, so a zone boundary is visible without a legend.
+      const COLORREF band = (serving % 3 == 0)   ? RGB(126, 186, 255)
+                            : (serving % 3 == 1) ? RGB(138, 216, 170)
+                                                 : RGB(240, 168, 130);
+      RECT strip{box.left + 1, box.top + 1, box.right - 1, box.top + (black ? 5 : 7)};
+      if (strip.bottom > strip.top && strip.right > strip.left) {
+        HBRUSH bandBrush = CreateSolidBrush(band);
+        FillRect(target, &strip, bandBrush);
+        DeleteObject(bandBrush);
+      }
+    }
+    HBRUSH edge = CreateSolidBrush(black ? RGB(12, 14, 18) : RGB(96, 102, 116));
+    FrameRect(target, &box, edge);
+    DeleteObject(edge);
+    // C is labelled in every octave, so the user can find a register without counting keys.
+    if (key % 12 == 0) {
+      SetTextColor(target, black ? RGB(200, 206, 220) : RGB(40, 44, 54));
+      RECT label{box.left, box.bottom - 13, box.right, box.bottom - 1};
+      char text[8];
+      std::snprintf(text, sizeof(text), "C%d", key / 12 - 1);
+      DrawTextW(target, toWide(text).c_str(), -1, &label, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+  }
+  g_app.pianoKeyCount = kPianoKeyCount;
+
+  // The serving sample's own key is marked and NAMED: that is where the sample sounds at the pitch it was
+  // recorded at, and it is the one key on the strip that means something by itself.
+  if (hasSamples) {
+    for (const int id : instrument->samples) {
+      const akseq::config::Sample* sample = g_app.instruments.sampleById(id);
+      const int unity = sample != nullptr ? sample->unityKey : 72;
+      if (unity < kPianoFirstKey || unity >= kPianoFirstKey + kPianoKeyCount) continue;
+      const int i = unity - kPianoFirstKey;
+      const RECT& box = g_app.pianoKeyRect[i];
+      HPEN marker = CreatePen(PS_SOLID, 2, RGB(255, 236, 150));
+      HGDIOBJ old = SelectObject(target, marker);
+      MoveToEx(target, box.left + 1, keyTop + keyHeight - 1, nullptr);
+      LineTo(target, box.right - 1, keyTop + keyHeight - 1);
+      SelectObject(target, old);
+      DeleteObject(marker);
+      const std::string name =
+          g_app.instruments.empty() ? g_app.instrumentNames.find(id)
+                                    : g_app.instruments.labelForSample(id);
+      char label[96];
+      std::snprintf(label, sizeof(label), "%s  u%d", name.empty() ? "?" : name.c_str(), unity);
+      SetTextColor(target, RGB(255, 236, 150));
+      RECT text{box.left - 60, keyTop + keyHeight + 1, box.left + 60, keyTop + keyHeight + 15};
+      DrawTextW(target, toWide(label).c_str(), -1, &text,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+  }
+
+  // THE READOUT, one line, so the strip is never a puzzle: what is selected, and what a click will do.
+  y = keyTop + keyHeight + 17;
+  std::string line;
+  if (instrument == nullptr) {
+    line = akseq::loc::tr("instrument.nomodel");
+  } else if (!hasSamples) {
+    line = akseq::loc::tr("keyboard.noassign");
+  } else if (drum) {
+    // FF7 reaches a kit through the sequence's 0xEC, not through the bank, so the honest statement is
+    // where the kit lives rather than an invented key map.
+    line = akseq::loc::tr("keyboard.drum", {{"count", std::to_string(instrument->samples.size())}});
+  } else {
+    line = akseq::loc::tr("keyboard.hint",
+                          {{"count", std::to_string(instrument->samples.size())}});
+  }
+  SetTextColor(target, RGB(150, 162, 186));
+  RECT readout{pane.left + 10, y, pane.right - 10, y + 15};
+  DrawTextW(target, toWide(line).c_str(), -1, &readout,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  return y + 17;
 }
 
 // THE ENVELOPE GRAPH, drawn from the values the CHIP'S OWN ENGINE produced.
@@ -2729,11 +3344,489 @@ void drawEnvelopeGraph(HDC target, const RECT& box, const std::vector<std::int32
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
+// =================================================================================================
+// THE PANES OF THE INSTRUMENT AND SAMPLE TABS
+//
+// Reading order, top to bottom, and the same order on both tabs so the eye learns it once:
+//
+//   Instruments tab only:  INSTRUMENT   - which instrument, its own name, source, GM patch, kind, samples
+//   SAMPLE VIEW            - the waveform FIRST (the user likes it), its addresses and loop BELOW it
+//   ENVELOPE               - four knobs, and the graph of what those knobs are doing
+//   KEYBOARD               - the samples assigned to keys, and a click that plays them
+//   SAMPLE DETAILS         - the sample's own name, source, GM patch, pitch and length, as text fields
+// =================================================================================================
+
+// --- the sample view ------------------------------------------------------------------------------
+//
+// "the sample view is nice but it should be the very top and meta data below". The picture comes first
+// inside this pane and every number it has sits underneath it, in the order a person reads them.
+int drawSampleViewPane(HDC target, const RECT& pane, int selected,
+                                     const akseq::play::AkaoArticulation& art) {
+  int y = drawPane(target, pane, "pane.sample", RGB(150, 210, 240));
+  const int left = pane.left + 10;
+  const int right = pane.right - 10;
+
+  // The headings ABOVE the waveform are one line: which sample, and what it is called. Everything else
+  // - addresses, loop, length - goes below the picture, where it does not push the picture down.
+  const std::string sampleLabel = g_app.instruments.empty()
+                                      ? g_app.instrumentNames.find(selected)
+                                      : g_app.instruments.labelForSample(selected);
+  char head[192];
+  std::snprintf(head, sizeof(head), "%s %d  %s", akseq::loc::tr("instrument.sample").c_str(), selected,
+                sampleLabel.empty() ? akseq::loc::tr("instrument.unnamed").c_str()
+                                    : sampleLabel.c_str());
+  SetTextColor(target, sampleLabel.empty() ? RGB(148, 156, 174) : RGB(232, 214, 168));
+  RECT hr{left, y, right, y + 16};
+  DrawTextW(target, toWide(head).c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  y += 18;
+
+  // THE TWO LINES BELOW THE WAVEFORM RESERVE THEIR SPACE FIRST, so the waveform is sized by what is left
+  // rather than the lines being pushed off the bottom of the pane by a tall sample.
+  const int readoutHeight = 17 * 2;
+  RECT wave{left, y, right, std::max(static_cast<int>(pane.bottom) - 8 - readoutHeight, y + 50)};
+  if (wave.right < wave.left) wave.right = wave.left;
+  g_app.adsrWaveRect = wave;
+  HBRUSH wb = CreateSolidBrush(RGB(14, 16, 21));
+  FillRect(target, &wave, wb);
+  DeleteObject(wb);
+  const int columns = std::max(static_cast<int>(wave.right) - static_cast<int>(wave.left), 0);
+  const int rows = std::max(static_cast<int>(wave.bottom) - static_cast<int>(wave.top), 0);
+  const std::size_t total = g_app.waveSamples.size();
+
+  std::size_t first = 0;
+  std::size_t visible = total;
+  if (g_app.waveZoom > 0 && total > 0) {
+    const std::size_t wanted = std::max<std::size_t>(
+        32, total * 100 / static_cast<std::size_t>(std::max(g_app.waveZoom, 1)));
+    visible = std::min(wanted, total);
+    const std::size_t maxFirst = total > visible ? total - visible : 0;
+    first = std::min(static_cast<std::size_t>(std::max(g_app.waveFirst, 0)), maxFirst);
+    g_app.waveFirst = static_cast<int>(first);
+  } else {
+    g_app.waveFirst = 0;
+  }
+
+  if (columns > 0 && rows > 0 && total > 0 && visible > 0) {
+    int peak = 1;
+    for (const std::int16_t value : g_app.waveSamples) {
+      const int magnitude = value < 0 ? -static_cast<int>(value) : static_cast<int>(value);
+      if (magnitude > peak) peak = magnitude;
+    }
+    const double centre = (wave.top + wave.bottom) * 0.5;
+    const double half = (wave.bottom - wave.top) * 0.5 - 2.0;
+    auto columnOf = [&](std::size_t sample) -> int {
+      if (visible == 0) return static_cast<int>(wave.left);
+      return static_cast<int>(wave.left) +
+             static_cast<int>((sample - first) * static_cast<std::size_t>(columns) / visible);
+    };
+    auto drawMarker = [&](std::size_t sample, COLORREF colour, const char* label) {
+      const int x = columnOf(sample);
+      if (x < wave.left || x > wave.right) return;
+      HBRUSH marker = CreateSolidBrush(colour);
+      RECT line{x, wave.top, x + 1, wave.bottom};
+      FillRect(target, &line, marker);
+      DeleteObject(marker);
+      SetTextColor(target, colour);
+      RECT lr{x + 2, wave.top + 1, x + 76, wave.top + 14};
+      DrawTextW(target, toWide(label).c_str(), -1, &lr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    };
+
+    // The loop body first, as a shade, so the waveform is drawn over it.
+    if (g_app.waveLoopEnd > 0 && g_app.waveLoopEnd > g_app.waveLoopStart) {
+      const int loopFrom =
+          std::max(columnOf(static_cast<std::size_t>(g_app.waveLoopStart)), static_cast<int>(wave.left));
+      const int loopTo =
+          std::min(columnOf(static_cast<std::size_t>(g_app.waveLoopEnd)), static_cast<int>(wave.right));
+      if (loopTo > loopFrom) {
+        RECT loopBody{loopFrom, wave.top, loopTo, wave.bottom};
+        HBRUSH shade = CreateSolidBrush(RGB(26, 34, 48));
+        FillRect(target, &loopBody, shade);
+        DeleteObject(shade);
+      }
+    }
+
+    HBRUSH grid = CreateSolidBrush(RGB(34, 40, 52));
+    RECT zero{wave.left, static_cast<int>(centre), wave.right, static_cast<int>(centre) + 1};
+    FillRect(target, &zero, grid);
+    DeleteObject(grid);
+    HBRUSH ink = CreateSolidBrush(RGB(126, 186, 255));
+    for (int c = 0; c < columns; ++c) {
+      const std::size_t from =
+          first + visible * static_cast<std::size_t>(c) / static_cast<std::size_t>(columns);
+      const std::size_t to = std::max<std::size_t>(
+          from + 1,
+          first + visible * static_cast<std::size_t>(c + 1) / static_cast<std::size_t>(columns));
+      std::int16_t lo = 32767;
+      std::int16_t hi = -32768;
+      for (std::size_t i = from; i < to && i < total; ++i) {
+        lo = std::min(lo, g_app.waveSamples[i]);
+        hi = std::max(hi, g_app.waveSamples[i]);
+      }
+      if (lo > hi) continue;
+      const int y0 = static_cast<int>(centre - half * hi / peak);
+      const int y1 = static_cast<int>(centre - half * lo / peak);
+      RECT column{wave.left + c,
+                  std::clamp(std::min(y0, y1), static_cast<int>(wave.top), static_cast<int>(wave.bottom)),
+                  wave.left + c + 1,
+                  std::clamp(std::max(y0, y1) + 1, static_cast<int>(wave.top),
+                             static_cast<int>(wave.bottom))};
+      if (column.bottom <= column.top) column.bottom = column.top + 1;
+      FillRect(target, &column, ink);
+    }
+    DeleteObject(ink);
+
+    drawMarker(0, RGB(226, 176, 96), akseq::loc::tr("instrument.marker.start").c_str());
+    if (g_app.waveLoopStart >= 0) {
+      drawMarker(static_cast<std::size_t>(g_app.waveLoopStart), RGB(120, 230, 160),
+                 akseq::loc::tr("instrument.marker.loopstart").c_str());
+    }
+    if (g_app.waveLoopEnd >= 0) {
+      drawMarker(static_cast<std::size_t>(g_app.waveLoopEnd), RGB(255, 140, 140),
+                 akseq::loc::tr("instrument.marker.loopend").c_str());
+    }
+
+    char readout[192];
+    std::snprintf(readout, sizeof(readout), "%s %zu..%zu %s  %s %d%%  peak %d",
+                  akseq::loc::tr("instrument.view").c_str(), first, first + visible,
+                  akseq::loc::tr("instrument.samples.of").c_str(),
+                  akseq::loc::tr("instrument.zoom").c_str(), g_app.waveZoom, peak);
+    SetTextColor(target, RGB(120, 132, 156));
+    RECT ro{wave.left + 4, wave.bottom - 15, wave.right - 190, wave.bottom - 2};
+    DrawTextW(target, toWide(readout).c_str(), -1, &ro,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  } else if (total == 0) {
+    SetTextColor(target, RGB(108, 116, 134));
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.nosample")).c_str(), -1, &wave,
+              DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  }
+
+  // THE ZOOM CONTROLS, in the corner of the waveform itself and laid out right to left like the
+  // transport's buttons. Ctrl+wheel does the same thing and follows the app's existing convention;
+  // these exist so the control is discoverable without knowing the convention.
+  {
+    HGDIOBJ f = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+    const int bw = 30;
+    const int bh = 16;
+    const int by = wave.top + 2;
+    int zright = static_cast<int>(wave.right) - 4;
+    auto zoomButton = [&](const wchar_t* glyph, RECT& store) {
+      store = RECT{zright - bw, by, zright, by + bh};
+      HBRUSH b = CreateSolidBrush(RGB(40, 46, 60));
+      FillRect(target, &store, b);
+      DeleteObject(b);
+      SetTextColor(target, RGB(200, 212, 234));
+      RECT t = store;
+      DrawTextW(target, glyph, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      zright -= bw + 2;
+    };
+    zoomButton(toWide(akseq::loc::tr("instrument.zoom.in")).c_str(), g_app.waveZoomInRect);
+    zoomButton(toWide(akseq::loc::tr("instrument.zoom.out")).c_str(), g_app.waveZoomOutRect);
+    zoomButton(toWide(akseq::loc::tr("instrument.zoom.fit")).c_str(), g_app.waveFitRect);
+    SelectObject(target, f);
+  }
+
+  // --- AND NOW THE METADATA, BELOW THE PICTURE ----------------------------------------------------
+  y = wave.bottom + 4;
+  const char* const kind = g_app.waveLoopEnd < 0
+                               ? "instrument.loop.none"
+                               : (g_app.waveLoopRepeat ? "instrument.loop.endless"
+                                                       : "instrument.loop.oneshot");
+  char info[256];
+  std::snprintf(info, sizeof(info), "%s %u (+0x%X)   %s %u..%u   %s   %zu %s",
+                akseq::loc::tr("instrument.start").c_str(), static_cast<unsigned>(art.spuStart),
+                static_cast<unsigned>(std::max(g_app.waveStartOffset, 0)),
+                akseq::loc::tr("instrument.loop").c_str(), static_cast<unsigned>(art.spuLoop),
+                static_cast<unsigned>(art.spuLoop + static_cast<std::uint32_t>(
+                                                         std::max(g_app.waveLoopEnd, 0) / 28 * 16)),
+                akseq::loc::tr(kind).c_str(), g_app.waveSamples.size(),
+                akseq::loc::tr("instrument.samples.count").c_str());
+  SetTextColor(target, g_app.waveLoopEnd >= 0 ? RGB(196, 216, 240) : RGB(150, 158, 176));
+  RECT ir{left, y, right, y + 16};
+  DrawTextW(target, toWide(info).c_str(), -1, &ir, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  y += 17;
+
+  char pitch[192];
+  std::snprintf(pitch, sizeof(pitch), "%s %d    %s %+d ct    %s A%d D%d S%d s%d R%d",
+                akseq::loc::tr("instrument.unity").c_str(), art.unityKey,
+                akseq::loc::tr("instrument.finetune").c_str(), art.fineTuneCents,
+                akseq::loc::tr("instrument.adsrraw").c_str(), art.adsrFields[0], art.adsrFields[1],
+                art.adsrFields[2], art.adsrFields[3], art.adsrFields[4]);
+  SetTextColor(target, RGB(150, 158, 176));
+  RECT pr{left, y, right, y + 16};
+  DrawTextW(target, toWide(pitch).c_str(), -1, &pr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  return y + 17;
+}
+
+// --- the envelope ---------------------------------------------------------------------------------
+//
+// FOUR KNOBS AND THE GRAPH OF WHAT THEY DO. The graph is the chip's own envelope generator run for this
+// register (see `buildEnvelopeCurve`), so the picture cannot disagree with the sound - and it is rebuilt
+// on every knob move, including mid-drag, which is the defect the user reported: "The Envelope does not
+// update when ADSR is played with".
+int drawEnvelopePane(HDC target, const RECT& pane, const akseq::play::AkaoArticulation& art) {
+  int y = drawPane(target, pane, "pane.envelope", RGB(180, 226, 186));
+  const int left = pane.left + 10;
+  const int right = pane.right - 10;
+  const int knobW = 62;
+  const int knobH = 60;
+  const int knobTop = y;
+  for (int i = 0; i < 4; ++i) {
+    const int fieldIndex = kAdsrShown[i];
+    const bool draggingThis = g_app.adsrDragging && g_app.adsrField == fieldIndex;
+    const int value = draggingThis ? g_app.adsrDragValue
+                                   : art.adsrFields[static_cast<std::size_t>(fieldIndex)];
+    const int maxValue = std::max(kAdsrFields[fieldIndex].maxValue, 1);
+    RECT box{left + i * (knobW + 6), knobTop, left + i * (knobW + 6) + knobW, knobTop + knobH};
+    g_app.adsrFieldRect[i] = box;
+    const bool active = g_app.adsrField == fieldIndex;
+    const bool typing = g_app.adsrTyping && g_app.adsrField == fieldIndex;
+    drawKnob(target, box, kAdsrFields[fieldIndex].label, value, maxValue, active, typing,
+             g_app.adsrEntry);
+  }
+
+  // The graph takes everything to the right of the knobs, and the hint sits under the knobs.
+  const int graphLeft = left + 4 * (knobW + 6) + 6;
+  if (right - graphLeft > 80) {
+    RECT graph{graphLeft, knobTop, right, knobTop + knobH};
+    drawEnvelopeGraph(target, graph, g_app.envCurve, g_app.envKeyOffAt,
+                      akseq::chip::spu::sustainLevelOf(art.adsr.sustainLevel));
+  }
+  SetTextColor(target, RGB(122, 134, 158));
+  RECT hint{left, knobTop + knobH + 1, right, knobTop + knobH + 15};
+  DrawTextW(target, toWide(akseq::loc::tr("instrument.knob.hint")).c_str(), -1, &hint,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  return y;
+}
+
+// --- the sample's own details ---------------------------------------------------------------------
+//
+// THE SAMPLE'S FIELDS, AND NOT THE INSTRUMENT'S. Two tabs, two objects, two name fields - which is the
+// user's own requirement, and the reason `Sample.name` and `Instrument.name` both exist.
+int drawSampleDetailsPane(HDC target, const RECT& pane, int selected,
+                                        const akseq::play::AkaoArticulation& art) {
+  int y = drawPane(target, pane, "pane.details", RGB(198, 202, 220));
+  const int left = pane.left + 10;
+  const int right = pane.right - 10;
+  const int width = right - left;
+
+  const akseq::config::Sample* sample =
+      g_app.instruments.empty() ? nullptr : g_app.instruments.sampleById(selected);
+  const char* const labels[3] = {"instrument.samplename", "instrument.source", "instrument.gmpatch"};
+  const std::string values[3] = {
+      sample != nullptr ? sample->name : std::string(),
+      sample != nullptr ? sample->source : std::string(),
+      sample != nullptr ? gmPatchText(sample->generalMidiPatch, false) : std::string(),
+  };
+
+  // Row 1: the sample's NAME, wide, and its GM patch, narrow and named.
+  const int gmW = std::min(std::max(width / 4, 150), 240);
+  const int nameW = std::max(width - gmW - 10, 120);
+  auto drawField = [&](int field, const RECT& box, const std::string& value) {
+    drawSubHeading(target, box.left, box.top - 14, box.right, akseq::loc::tr(labels[field]).c_str());
+    // STORED AS PAINTED, indexed by FIELD (0 name, 1 source, 2 GM), so the press path uses the rectangle
+    // the user can see - the rule this project has paid for twice.
+    g_app.sampleFieldRect[field] = box;
+    const bool active = g_app.sampleField == field;
+    HBRUSH bg = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(20, 23, 30));
+    FillRect(target, &box, bg);
+    DeleteObject(bg);
+    HBRUSH rim = CreateSolidBrush(active ? RGB(120, 210, 160) : RGB(48, 56, 72));
+    FrameRect(target, &box, rim);
+    DeleteObject(rim);
+    std::string shown =
+        (active && !g_app.sampleEntry.empty()) ? g_app.sampleEntry
+        : value.empty()                        ? std::string("-")
+                                               : value;
+    if (active) shown += "|";
+    SetTextColor(target, active ? RGB(255, 226, 150) : RGB(198, 208, 226));
+    RECT fr = box;
+    fr.left += 5;
+    DrawTextW(target, toWide(shown).c_str(), -1, &fr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  };
+
+  const int rowH = 22;
+  RECT nameBox{left, y + 14, left + nameW, y + 14 + rowH};
+  RECT gmBox{left + nameW + 10, y + 14, right, y + 14 + rowH};
+  drawField(0, nameBox, values[0]);
+  drawField(2, gmBox, values[2]);
+  // The GM NAME, right after the number: a bare number does not tell anyone whether it is right.
+  if (sample != nullptr && sample->generalMidiPatch >= 0) {
+    SetTextColor(target, RGB(198, 208, 226));
+    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
+    DrawTextW(target, toWide(gmPatchText(sample->generalMidiPatch, true)).c_str(), -1, &gmName,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  } else if (sample != nullptr) {
+    SetTextColor(target, RGB(128, 138, 158));
+    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.gm.unset")).c_str(), -1, &gmName,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  }
+  y += 14 + rowH + 16;
+
+  // Row 2: the sample's SOURCE, full width - "document instrument sources" is the original mandate.
+  RECT sourceBox{left, y + 14, right, y + 14 + rowH};
+  drawField(1, sourceBox, values[1]);
+  y += 14 + rowH + 6;
+
+  // Row 3: what the BANK says, read-only, so the numbers the fields describe are all on one line.
+  char facts[256];
+  std::snprintf(facts, sizeof(facts), "%s %u..%u   %s %d   %s %+d ct   %s %zu",
+                akseq::loc::tr("instrument.addresses").c_str(), static_cast<unsigned>(art.spuStart),
+                static_cast<unsigned>(art.spuLoop), akseq::loc::tr("instrument.unity").c_str(),
+                art.unityKey, akseq::loc::tr("instrument.finetune").c_str(), art.fineTuneCents,
+                akseq::loc::tr("instrument.samples.count").c_str(), g_app.waveSamples.size());
+  SetTextColor(target, RGB(150, 158, 176));
+  RECT factsRect{left, y, right, y + 15};
+  DrawTextW(target, toWide(facts).c_str(), -1, &factsRect,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  // The origin field is RETIRED from the interface: the model's `Sample.source` above is the one place a
+  // source note lives now. The rectangle is explicitly emptied so a stale one cannot be clicked, and the
+  // legacy origins file is still read (it seeds the source field when the manifest has none).
+  g_app.originRect = RECT{0, 0, -1, -1};
+  return y + 17;
+}
+
+// --- the instrument itself -------------------------------------------------------------------------
+//
+// "You have the name of the instrument, you have the source and the gm # but the text boxes and the
+// layout is so badly laid out that I don't know where anything is or how anything works." Every box on
+// this pane now has a LABEL ABOVE IT and a row to itself, and the assigned samples are named and listed
+// rather than implied.
+int drawInstrumentPane(HDC target, const RECT& pane) {
+  int y = drawPane(target, pane, "pane.instrument", RGB(232, 214, 168));
+  const akseq::config::Instrument* instrument =
+      g_app.instruments.instrumentForProgram(g_app.instrumentProgram);
+  const int left = pane.left + 10;
+  const int right = pane.right - 10;
+  const int width = right - left;
+  char head[192];
+  std::snprintf(head, sizeof(head), "%s %d   %s", akseq::loc::tr("instrument.program").c_str(),
+                g_app.instrumentProgram, akseq::loc::tr("instrument.hint").c_str());
+  SetTextColor(target, RGB(150, 162, 186));
+  RECT hr{left, y - 2, right, y + 12};
+  DrawTextW(target, toWide(head).c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  y += 12;
+  if (instrument == nullptr) {
+    SetTextColor(target, RGB(140, 148, 166));
+    RECT none{left, y, right, y + 18};
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.nomodel")).c_str(), -1, &none,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    return y + 18;
+  }
+
+  const char* const labels[3] = {"instrument.name", "instrument.source", "instrument.gmpatch"};
+  const std::string values[3] = {
+      instrument->name,
+      instrument->source,
+      instrument->generalMidiPatch >= 0 ? std::to_string(instrument->generalMidiPatch) : std::string(),
+  };
+  const int rowH = 22;
+  const int gmW = std::min(std::max(width / 4, 150), 240);
+  const int nameW = std::max(width - gmW - 10, 120);
+  auto drawField = [&](int field, const RECT& box, const std::string& value) {
+    drawSubHeading(target, box.left, box.top - 14, box.right, akseq::loc::tr(labels[field]).c_str());
+    g_app.instrumentFieldRect[field] = box;  // stored as painted, as above
+    const bool active = g_app.instrumentField == field;
+    HBRUSH bg = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(20, 23, 30));
+    FillRect(target, &box, bg);
+    DeleteObject(bg);
+    HBRUSH rim = CreateSolidBrush(active ? RGB(255, 214, 120) : RGB(48, 56, 72));
+    FrameRect(target, &box, rim);
+    DeleteObject(rim);
+    std::string shown =
+        (active && !g_app.instrumentEntry.empty()) ? g_app.instrumentEntry
+        : value.empty()                            ? std::string("-")
+                                                   : value;
+    if (active) shown += "|";
+    SetTextColor(target, active ? RGB(255, 226, 150) : RGB(198, 208, 226));
+    RECT fr = box;
+    fr.left += 5;
+    DrawTextW(target, toWide(shown).c_str(), -1, &fr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  };
+
+  RECT nameBox{left, y + 14, left + nameW, y + 14 + rowH};
+  RECT gmBox{left + nameW + 10, y + 14, right, y + 14 + rowH};
+  drawField(0, nameBox, values[0]);
+  drawField(2, gmBox, values[2]);
+  if (instrument->generalMidiPatch >= 0) {
+    SetTextColor(target, RGB(198, 208, 226));
+    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
+    DrawTextW(target, toWide(gmPatchText(instrument->generalMidiPatch, true)).c_str(), -1, &gmName,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  } else {
+    SetTextColor(target, RGB(128, 138, 158));
+    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
+    DrawTextW(target, toWide(akseq::loc::tr("instrument.gm.unset")).c_str(), -1, &gmName,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  }
+  y += 14 + rowH + 8;
+
+  RECT sourceBox{left, y + 14, right, y + 14 + rowH};
+  drawField(1, sourceBox, values[1]);
+  y += 14 + rowH + 6;
+
+  // THE KIND FLAG, editable, with the DERIVED evidence beside it. One boolean here would be wrong in both
+  // directions (docs/12 7.2), so the label and the evidence are drawn as two statements.
+  {
+    const bool drum = instrument->kind == akseq::config::InstrumentKind::Drum;
+    drawSubHeading(target, left, y, left + 80, akseq::loc::tr("instrument.kind").c_str());
+    const int w = 118;
+    g_app.instrumentKindRect = RECT{left, y + 14, left + w, y + 14 + rowH};
+    HBRUSH kb = CreateSolidBrush(drum ? RGB(150, 86, 56) : RGB(44, 70, 58));
+    FillRect(target, &g_app.instrumentKindRect, kb);
+    DeleteObject(kb);
+    SetTextColor(target, RGB(240, 240, 240));
+    RECT kt = g_app.instrumentKindRect;
+    DrawTextW(target,
+              toWide(akseq::loc::tr(drum ? "instrument.kind.drum" : "instrument.kind.melodic")).c_str(),
+              -1, &kt, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    std::string evidence = instrument->observedDrumUse ? akseq::loc::tr("instrument.observed.drum")
+                                                       : akseq::loc::tr("instrument.observed.none");
+    if (instrument->observedDrumUse && !drum) evidence += "  " + akseq::loc::tr("instrument.disagree");
+    SetTextColor(target, instrument->observedDrumUse ? RGB(226, 176, 96) : RGB(120, 130, 150));
+    RECT er{left + w + 10, y + 14, right, y + 14 + rowH};
+    DrawTextW(target, toWide(evidence).c_str(), -1, &er,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 14 + rowH + 6;
+  }
+
+  // THE ASSIGNED SAMPLES, named and listed on one line. The click target is the line, so the list is not
+  // just a picture of the assignment.
+  {
+    drawSubHeading(target, left, y, left + 180, akseq::loc::tr("instrument.samples").c_str());
+    g_app.instrumentSamplesRect = RECT{left, y + 14, right, y + 14 + 18};
+    std::string list;
+    for (const int id : instrument->samples) {
+      const std::string name = g_app.instruments.empty() ? g_app.instrumentNames.find(id)
+                                                         : g_app.instruments.labelForSample(id);
+      if (!list.empty()) list += "   ";
+      list += std::to_string(id) + " " + (name.empty() ? akseq::loc::tr("instrument.unnamed") : name);
+    }
+    if (list.empty()) list = akseq::loc::tr("instrument.noassign");
+    SetTextColor(target, list.empty() ? RGB(120, 128, 145) : RGB(126, 186, 255));
+    RECT slr = g_app.instrumentSamplesRect;
+    DrawTextW(target, toWide(list).c_str(), -1, &slr,
+              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 14 + 18;
+  }
+  return y;
+}
+
 void drawApp(HWND hwnd, HDC target) {
   RECT rc{};
   GetClientRect(hwnd, &rc);
   const int width = rc.right;
   const int height = rc.bottom;
+
+  // Nothing has been painted yet, INCLUDING the effect lanes - which are only drawn on the Sequencer tab.
+  // A lane rectangle left over from a previous paint is a click target for something that is not there, so
+  // the count starts at zero and the lane loop raises it when it really draws them.
+  g_app.effectLanePainted = 0;
+  // The same rule for the keyboard: it is only drawn on the Instruments and Samples tabs, so its key count
+  // is zeroed here and raised by `drawKeyboardPane`. Without this a click where a key used to be - on a
+  // tab that does not draw a keyboard at all - would play a note out of empty space.
+  g_app.pianoKeyCount = 0;
 
   // --- sidebar ---------------------------------------------------------------
   RECT sidebar{0, 0, kSidebarWidth, height};
@@ -3097,319 +4190,59 @@ void drawApp(HWND hwnd, HDC target) {
             ? (g_app.sampleSelected >= 0 && g_app.sampleSelected < count ? g_app.sampleSelected : -1)
             : firstSampleOfProgram(g_app.instrumentProgram);
     const int selected = g_app.panelSample;
-    int y = panel.top + 6;
-    if (g_app.sidebarTab == 1) y += 0, y = drawInstrumentPanel(target, panel, y);
+    // --- THE PANES: ALLOCATED FROM THE BOTTOM, DRAWN FROM THE TOP ---------------------------------
+    //
+    // A reading order rather than a column of readouts. The SAMPLE VIEW takes whatever height is left
+    // after the four fixed panes, and it is measured FIRST so a tall sample can never push the metadata
+    // off the bottom of the tab.
+    const int kPaneGap = 6;
+    // THE HEIGHTS ARE MEASURED FROM THE CONTENT, not guessed. Each pane lays out a fixed number of
+    // labelled rows, and a pane shorter than its own content spills into the one below - which is what the
+    // first build did: the KIND row collided with the SAMPLE VIEW heading underneath it.
+    const int instrumentHeight = g_app.sidebarTab == 1 ? 200 : 0;
+    const int envelopeHeight = 106;
+    const int keyboardHeight = 122;
+    const int detailsHeight = 140;
+    const int fixed = instrumentHeight + envelopeHeight + keyboardHeight + detailsHeight +
+                      kPaneGap * (g_app.sidebarTab == 1 ? 4 : 3);
+    const int available = static_cast<int>(panel.bottom) - static_cast<int>(panel.top);
+    const int viewHeight = std::clamp(available - fixed, 132, std::max(available, 132));
 
-    // The sample section below is the SAME code for both tabs: the sample's own name, envelope, addresses,
-    // waveform and provenance. Only which sample it describes changes.
+    int y = panel.top;
+    if (g_app.sidebarTab == 1) {
+      const RECT pane{panel.left, y, panel.right, y + instrumentHeight};
+      drawInstrumentPane(target, pane);
+      y = static_cast<int>(pane.bottom) + kPaneGap;
+    }
+
+    // The sample section is the SAME code for both tabs: the sample's own envelope, waveform, addresses
+    // and provenance. Only which sample it describes changes.
     if (count > 0 && selected >= 0) {
       const auto& art = g_app.bank->articulations[static_cast<std::size_t>(selected)];
-      const std::string sampleLabel = g_app.instruments.empty()
-                                          ? g_app.instrumentNames.find(selected)
-                                          : g_app.instruments.labelForSample(selected);
-
-      char head[192];
-      std::snprintf(head, sizeof(head), "%s %d  %s", akseq::loc::tr("instrument.sample").c_str(), selected,
-                    sampleLabel.empty() ? akseq::loc::tr("instrument.unnamed").c_str()
-                                        : sampleLabel.c_str());
-      SetTextColor(target, sampleLabel.empty() ? RGB(140, 148, 166) : RGB(232, 214, 168));
-      RECT hr{panel.left + 8, y, panel.right - 8, y + 18};
-      DrawTextW(target, toWide(head).c_str(), -1, &hr,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      y += 20;
-
-      char adsr[192];
-      std::snprintf(adsr, sizeof(adsr), "%s A%d D%d S%d R%d  u%d %+dct",
-                    akseq::loc::tr("instrument.adsr").c_str(), art.adsrFields[0], art.adsrFields[1],
-                    art.adsrFields[2], art.adsrFields[4], art.unityKey, art.fineTuneCents);
-      SetTextColor(target, RGB(150, 158, 176));
-      RECT ar{panel.left + 8, y, panel.right - 8, y + 16};
-      DrawTextW(target, toWide(adsr).c_str(), -1, &ar,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      y += 18;
-
-      // --- THE ENVELOPE, EDITABLE ---------------------------------------------------------------
-      //
-      // The user asked for "editable knobs, tracks, fields". These are the four fields of the
-      // articulation's own envelope - not a copy, not a picture: the value drawn is `adsrFields[i]`, the
-      // number the SPU register is composed from, and writing it recomposes the register and rebuilds the
-      // Player (applyAdsrEdit). A field is DRAGGED with the mouse and TYPED into after a click, and every
-      // write is clamped to the field's own bit width, so there is no way to leave it out of range.
-      //
-      // The rectangle is stored as it is painted, so the thing clicked is the thing drawn - the rule this
-      // project has paid for twice.
-      {
-        // Every RECT member is a LONG, so each one is cast where it meets an int: std::max and std::clamp
-        // will not deduce a type from a LONG and an int, and the compiler says so rather than choosing.
-        //
-        // The fields take the LEFT of the row and the envelope graph the right, BESIDE them as the spec
-        // asks: a graph under the fields would push the waveform down and separate the two things that
-        // describe the same envelope.
-        const int panelW = static_cast<int>(panel.right) - static_cast<int>(panel.left) - 16;
-        const int fieldsW = std::max(panelW * 55 / 100, 120);
-        const int fieldW = std::max(fieldsW / 4 - 4, 24);
-        const int fieldTop = y;
-        const int fieldBottom = y + 26;
-        RECT graph{panel.left + 8 + fieldsW + 8, fieldTop, panel.right - 8, fieldTop + 60};
-        drawEnvelopeGraph(target, graph, g_app.envCurve, g_app.envKeyOffAt,
-                          akseq::chip::spu::sustainLevelOf(art.adsr.sustainLevel));
-        for (int i = 0; i < 4; ++i) {
-          const int fieldIndex = kAdsrShown[i];
-          // While a drag is in flight the DRAWN value is the pending one, so the user sees the knob move
-          // before anything is written - and the model is untouched until the button comes up.
-          const bool draggingThis = g_app.adsrDragging && g_app.adsrField == fieldIndex;
-          const int value = draggingThis
-                                ? g_app.adsrDragValue
-                                : art.adsrFields[static_cast<std::size_t>(fieldIndex)];
-          const int maxValue = std::max(kAdsrFields[fieldIndex].maxValue, 1);
-          RECT box{panel.left + 8 + i * (fieldW + 4), fieldTop,
-                   panel.left + 8 + i * (fieldW + 4) + fieldW, fieldBottom};
-          g_app.adsrFieldRect[i] = box;
-          const bool active = g_app.sidebarTab == 1 && g_app.adsrField == fieldIndex;
-          HBRUSH fb = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(24, 27, 34));
-          FillRect(target, &box, fb);
-          DeleteObject(fb);
-          // A bar as well as a number: a rate is easier to compare across articulations than to read.
-          RECT bar{box.left + 2, box.bottom - 5, box.right - 2, box.bottom - 2};
-          HBRUSH track = CreateSolidBrush(RGB(34, 38, 48));
-          FillRect(target, &bar, track);
-          DeleteObject(track);
-          bar.right = bar.left + (bar.right - bar.left) * value / maxValue;
-          HBRUSH fill = CreateSolidBrush(active ? RGB(255, 226, 150) : RGB(126, 186, 255));
-          FillRect(target, &bar, fill);
-          DeleteObject(fill);
-          char text[48];
-          std::snprintf(text, sizeof(text), "%s %d",
-                        kAdsrFields[fieldIndex].label, value);
-          SetTextColor(target, active ? RGB(255, 236, 186) : RGB(196, 208, 230));
-          RECT tr = box;
-          tr.bottom = box.bottom - 5;
-          tr.left += 3;
-          DrawTextW(target, toWide(text).c_str(), -1, &tr,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-          // While it is being TYPED into, the field shows the entry instead, with a caret - otherwise the
-          // user is typing into something that looks exactly like the thing they clicked.
-          if (g_app.adsrTyping && g_app.adsrField == fieldIndex) {
-            HBRUSH eb = CreateSolidBrush(RGB(70, 84, 112));
-            FrameRect(target, &box, eb);
-            DeleteObject(eb);
-            const std::wstring entry = toWide(g_app.adsrEntry + "|");
-            RECT er = box;
-            er.left += 3;
-            DrawTextW(target, entry.c_str(), -1, &er, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-          }
-        }
-        y = std::max(fieldBottom + 4, static_cast<int>(graph.bottom) + 4);
-        SetTextColor(target, RGB(120, 130, 150));
-        RECT hint{panel.left + 8, y, panel.left + 8 + fieldsW, y + 14};
-        DrawTextW(target, toWide(akseq::loc::tr("instrument.field.hint")).c_str(),
-                  -1, &hint, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        y += 16;
-      }
-
-      // --- THE WAVEFORM: the whole sample, fitted, with its loop and its start ----------------------
-      //
-      // The user's words were that this "needs to work, and needs to be extremely robust". What that
-      // means here, concretely: the WHOLE sample is decoded (not just the attack up to the loop), it opens
-      // FITTED whatever the pane is, the LOOP is visible and labelled with whether it is endless (flag
-      // 0x03) or a one-shot (0x01), where the sample begins inside the section is visible, and the view
-      // zooms about the pointer with Ctrl+wheel exactly as the notation does.
+      // The waveform is decoded for the sample the panel resolved, BEFORE the pane that draws it.
       if (g_app.waveFor != selected) buildWaveform();
+
       {
-        // The two addresses and the loop flag, as one line: the numbers the bank actually holds.
-        const char* const kind = g_app.waveLoopEnd < 0
-                                     ? "instrument.loop.none"
-                                     : (g_app.waveLoopRepeat ? "instrument.loop.endless"
-                                                             : "instrument.loop.oneshot");
-        char info[256];
-        std::snprintf(info, sizeof(info),
-                      "%s %u (+0x%X)   %s %u..%u   %s   %zu %s",
-                      akseq::loc::tr("instrument.start").c_str(), static_cast<unsigned>(art.spuStart),
-                      static_cast<unsigned>(std::max(g_app.waveStartOffset, 0)),
-                      akseq::loc::tr("instrument.loop").c_str(), static_cast<unsigned>(art.spuLoop),
-                      static_cast<unsigned>(art.spuLoop + static_cast<std::uint32_t>(
-                                                           std::max(g_app.waveLoopEnd, 0) / 28 * 16)),
-                      akseq::loc::tr(kind).c_str(), g_app.waveSamples.size(),
-                      akseq::loc::tr("instrument.samples.count").c_str());
-        SetTextColor(target, g_app.waveLoopEnd >= 0 ? RGB(196, 216, 240) : RGB(150, 158, 176));
-        RECT ir{panel.left + 8, y, panel.right - 8, y + 16};
-        DrawTextW(target, toWide(info).c_str(), -1, &ir,
-                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        y += 18;
-
-        const int waveTop = y;
-        const int waveBottom = std::max(static_cast<int>(panel.bottom) - y - 34, y + 60);
-        RECT wave{panel.left + 8, waveTop, panel.right - 8, std::max(waveBottom, waveTop + 40)};
-        if (wave.right < wave.left) wave.right = wave.left;
-        g_app.adsrWaveRect = wave;
-        HBRUSH wb = CreateSolidBrush(RGB(16, 18, 24));
-        FillRect(target, &wave, wb);
-        DeleteObject(wb);
-        const int columns = std::max(static_cast<int>(wave.right) - static_cast<int>(wave.left), 0);
-        const int rows = std::max(static_cast<int>(wave.bottom) - static_cast<int>(wave.top), 0);
-        const std::size_t total = g_app.waveSamples.size();
-
-        // THE VISIBLE WINDOW. Fit (zoom 0) is the whole sample; otherwise `zoom` percent of it, starting
-        // at `waveFirst`. Both are clamped here rather than trusted: a zoom changed while the pane shrank
-        // must not index past the end.
-        std::size_t first = 0;
-        std::size_t visible = total;
-        if (g_app.waveZoom > 0 && total > 0) {
-          const std::size_t wanted = std::max<std::size_t>(
-              32, total * 100 / static_cast<std::size_t>(std::max(g_app.waveZoom, 1)));
-          visible = std::min(wanted, total);
-          const std::size_t maxFirst = total > visible ? total - visible : 0;
-          first = std::min(static_cast<std::size_t>(std::max(g_app.waveFirst, 0)), maxFirst);
-          g_app.waveFirst = static_cast<int>(first);
-        } else {
-          g_app.waveFirst = 0;
-        }
-
-        if (columns > 0 && rows > 0 && total > 0 && visible > 0) {
-          int peak = 1;
-          for (const std::int16_t value : g_app.waveSamples) {
-            const int magnitude = value < 0 ? -static_cast<int>(value) : static_cast<int>(value);
-            if (magnitude > peak) peak = magnitude;
-          }
-          const double centre = (wave.top + wave.bottom) * 0.5;
-          const double half = (wave.bottom - wave.top) * 0.5 - 2.0;
-          // A RECT member is a LONG, so the column index is computed in int and cast back: a lambda that
-          // returned `wave.left + int` would return LONG and every std::max against it would be ambiguous.
-          auto columnOf = [&](std::size_t sample) -> int {
-            if (visible == 0) return static_cast<int>(wave.left);
-            return static_cast<int>(wave.left) +
-                   static_cast<int>((sample - first) * static_cast<std::size_t>(columns) / visible);
-          };
-          auto drawMarker = [&](std::size_t sample, COLORREF colour, const char* label) {
-            const int x = columnOf(sample);
-            if (x < wave.left || x > wave.right) return;
-            HBRUSH marker = CreateSolidBrush(colour);
-            RECT line{x, wave.top, x + 1, wave.bottom};
-            FillRect(target, &line, marker);
-            DeleteObject(marker);
-            SetTextColor(target, colour);
-            RECT lr{x + 2, wave.top + 1, x + 76, wave.top + 14};
-            DrawTextW(target, toWide(label).c_str(), -1, &lr,
-                      DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-          };
-
-          // The loop body first, as a shade, so the waveform is drawn over it.
-          if (g_app.waveLoopEnd > 0 && g_app.waveLoopEnd > g_app.waveLoopStart) {
-            const int loopFrom = std::max(columnOf(static_cast<std::size_t>(g_app.waveLoopStart)),
-                                          static_cast<int>(wave.left));
-            const int loopTo = std::min(columnOf(static_cast<std::size_t>(g_app.waveLoopEnd)),
-                                        static_cast<int>(wave.right));
-            if (loopTo > loopFrom) {
-              RECT loopBody{loopFrom, wave.top, loopTo, wave.bottom};
-              HBRUSH shade = CreateSolidBrush(RGB(26, 34, 48));
-              FillRect(target, &loopBody, shade);
-              DeleteObject(shade);
-            }
-          }
-
-          HBRUSH grid = CreateSolidBrush(RGB(34, 40, 52));
-          RECT zero{wave.left, static_cast<int>(centre), wave.right, static_cast<int>(centre) + 1};
-          FillRect(target, &zero, grid);
-          DeleteObject(grid);
-          HBRUSH ink = CreateSolidBrush(RGB(126, 186, 255));
-          for (int c = 0; c < columns; ++c) {
-            const std::size_t from = first + visible * static_cast<std::size_t>(c) /
-                                                 static_cast<std::size_t>(columns);
-            const std::size_t to = std::max<std::size_t>(
-                from + 1, first + visible * static_cast<std::size_t>(c + 1) /
-                                  static_cast<std::size_t>(columns));
-            std::int16_t lo = 32767;
-            std::int16_t hi = -32768;
-            for (std::size_t i = from; i < to && i < total; ++i) {
-              lo = std::min(lo, g_app.waveSamples[i]);
-              hi = std::max(hi, g_app.waveSamples[i]);
-            }
-            if (lo > hi) continue;
-            const int y0 = static_cast<int>(centre - half * hi / peak);
-            const int y1 = static_cast<int>(centre - half * lo / peak);
-            RECT column{wave.left + c,
-                        std::clamp(std::min(y0, y1), static_cast<int>(wave.top), static_cast<int>(wave.bottom)),
-                        wave.left + c + 1,
-                        std::clamp(std::max(y0, y1) + 1, static_cast<int>(wave.top), static_cast<int>(wave.bottom))};
-            if (column.bottom <= column.top) column.bottom = column.top + 1;
-            FillRect(target, &column, ink);
-          }
-          DeleteObject(ink);
-
-          // WHERE THE SAMPLE BEGINS, and where the loop does. The start marker is at the window's left
-          // edge whenever the sample start is in view, which it is when fitted.
-          drawMarker(0, RGB(226, 176, 96), akseq::loc::tr("instrument.marker.start").c_str());
-          if (g_app.waveLoopStart >= 0) {
-            drawMarker(static_cast<std::size_t>(g_app.waveLoopStart), RGB(120, 230, 160),
-                       akseq::loc::tr("instrument.marker.loopstart").c_str());
-          }
-          if (g_app.waveLoopEnd >= 0) {
-            drawMarker(static_cast<std::size_t>(g_app.waveLoopEnd), RGB(255, 140, 140),
-                       akseq::loc::tr("instrument.marker.loopend").c_str());
-          }
-
-          char readout[192];
-          std::snprintf(readout, sizeof(readout), "%s %zu..%zu %s  %s %d%%  peak %d",
-                        akseq::loc::tr("instrument.view").c_str(), first, first + visible,
-                        akseq::loc::tr("instrument.samples.of").c_str(),
-                        akseq::loc::tr("instrument.zoom").c_str(), g_app.waveZoom, peak);
-          SetTextColor(target, RGB(120, 132, 156));
-          RECT ro{wave.left + 4, wave.bottom - 15, wave.right - 190, wave.bottom - 2};
-          DrawTextW(target, toWide(readout).c_str(), -1, &ro,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        } else if (total == 0) {
-          SetTextColor(target, RGB(108, 116, 134));
-          DrawTextW(target, toWide(akseq::loc::tr("instrument.nosample")).c_str(), -1, &wave,
-                    DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        }
-
-        // THE ZOOM CONTROLS, in the corner of the waveform itself and laid out right to left like the
-        // transport's buttons. Ctrl+wheel does the same thing and follows the app's existing convention;
-        // these exist so the control is discoverable without knowing the convention.
-        {
-          HGDIOBJ f = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
-          const int bw = 30;
-          const int bh = 16;
-          const int by = wave.top + 2;
-          int right = static_cast<int>(wave.right) - 4;
-          auto zoomButton = [&](const wchar_t* glyph, RECT& store) {
-            store = RECT{right - bw, by, right, by + bh};
-            HBRUSH b = CreateSolidBrush(RGB(40, 46, 60));
-            FillRect(target, &store, b);
-            DeleteObject(b);
-            SetTextColor(target, RGB(200, 212, 234));
-            RECT t = store;
-            DrawTextW(target, glyph, -1, &t, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            right -= bw + 2;
-          };
-          zoomButton(toWide(akseq::loc::tr("instrument.zoom.in")).c_str(), g_app.waveZoomInRect);
-          zoomButton(toWide(akseq::loc::tr("instrument.zoom.out")).c_str(), g_app.waveZoomOutRect);
-          zoomButton(toWide(akseq::loc::tr("instrument.zoom.fit")).c_str(), g_app.waveFitRect);
-          SelectObject(target, f);
-        }
-        y = wave.bottom + 6;
+        const RECT pane{panel.left, y, panel.right, y + viewHeight};
+        drawSampleViewPane(target, pane, selected, art);
+        y = static_cast<int>(pane.bottom) + kPaneGap;
       }
-
-      // The origin. Free text, editable, saved the moment it is committed - the one field here that
-      // cannot be regenerated from anything.
-      const std::string& origin = g_app.origins.find(selected);
-      const std::string shown =
-          g_app.editingOrigin
-              ? (g_app.originEntry + "_")
-              : (origin.empty() ? akseq::loc::tr("instrument.origin") + ": -"
-                                : akseq::loc::tr("instrument.origin") + ": " + origin);
-      g_app.originRect = RECT{panel.left + 8, y, panel.right - 8, y + 18};
-      if (g_app.editingOrigin) {
-        HBRUSH eb = CreateSolidBrush(RGB(52, 62, 84));
-        FillRect(target, &g_app.originRect, eb);
-        DeleteObject(eb);
+      {
+        const RECT pane{panel.left, y, panel.right, y + envelopeHeight};
+        drawEnvelopePane(target, pane, art);
+        y = static_cast<int>(pane.bottom) + kPaneGap;
       }
-      SetTextColor(target, g_app.editingOrigin ? RGB(255, 226, 150)
-                                               : (origin.empty() ? RGB(120, 128, 145)
-                                                                 : RGB(196, 206, 224)));
-      RECT orr = g_app.originRect;
-      DrawTextW(target, toWide(shown).c_str(), -1, &orr,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      {
+        const RECT pane{panel.left, y, panel.right, y + keyboardHeight};
+        drawKeyboardPane(target, pane, g_app.instrumentProgram);
+        y = static_cast<int>(pane.bottom) + kPaneGap;
+      }
+      {
+        const RECT pane{panel.left, y, panel.right, y + detailsHeight};
+        drawSampleDetailsPane(target, pane, selected, art);
+        y = static_cast<int>(pane.bottom);
+      }
+      (void)y;
     }
   }
 
@@ -3481,17 +4314,49 @@ void drawApp(HWND hwnd, HDC target) {
 
   // --- two-pane arrangement view (docs/09) ----------------------------------
   if (g_app.sidebarTab == 3) {
-    // THE MML TAB, DELIBERATELY EMPTY.
+    // THE MML TAB. A VIEW OF THE LOADED SEQUENCE, generated from the model on every paint.
     //
-    // AKAO VERSION_1_0 is a BINARY format and contains no MML text, so this cannot be a view of stored
-    // MML - it would mean GENERATING it from the model. The dialect is still an open question, so the
-    // tab exists and says where it is going rather than looking broken.
-    RECT mmlBounds{};
-    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &mmlBounds);
-    RECT msg{kSidebarWidth + 24, kHeaderHeight + 24, mmlBounds.right - 24, kHeaderHeight + 54};
-    SetTextColor(target, RGB(150, 158, 176));
-    DrawTextW(target, toWide(akseq::loc::tr("mml.placeholder")).c_str(), -1, &msg,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    // It is generated and never stored because AKAO VERSION_1_0 contains no MML text at all - the
+    // format is binary, 0x00-0x99 note bytes and 0xA0-0xFF opcodes (docs/13 16.1, docs/14). So there
+    // is nothing to load from a file and nothing to keep in step: `toMml` reads the same `Sequence`
+    // the piano roll and the effect lanes read, which is what makes the text a view rather than a
+    // second copy of the song.
+    //
+    // READ-ONLY THIS ROUND. Editing means `mml::fromMml`, which exists and round-trips (90 of 90
+    // songs, tests/mml_roundtrip.cpp) but refuses a WIDTH-changing edit - inserting, deleting or
+    // re-timing - because that moves every byte after it and the format addresses its loops and jumps
+    // with relative offsets. Wiring an editor onto a surface that must reject some keystrokes is a UI
+    // decision nobody has made yet, so this shows the text and says so.
+    RECT pane{};
+    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &pane);
+    // `mmlBody`, NOT `body`: this function already has a `body` (the panel background) and the note at
+    // line 4169 records that a `body` hiding another `body` has cost this project a fill painting over
+    // the wrong rectangle before.
+    RECT mmlBody{kSidebarWidth + 24, kHeaderHeight + 24, pane.right - 24, pane.bottom - 24};
+    const std::string mmlText = akseq::mml::toMml(g_app.seq);
+    if (mmlBody.right > mmlBody.left && mmlBody.bottom > mmlBody.top) {
+      HBRUSH mmlBg = CreateSolidBrush(RGB(21, 24, 31));
+      FillRect(target, &mmlBody, mmlBg);
+      DeleteObject(mmlBg);
+      SetBkMode(target, TRANSPARENT);
+      if (mmlText.empty()) {
+        SetTextColor(target, RGB(150, 158, 176));
+        DrawTextW(target, toWide(akseq::loc::tr("mml.nosong")).c_str(), -1, &mmlBody,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      } else {
+        // The document is column-aligned by design (96-column wrapping in `mml.cpp`), so it is drawn in
+        // a fixed-pitch face - in a proportional one the wrapped control lines stop lining up.
+        HFONT mmlFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                    FIXED_PITCH, L"Consolas");
+        HGDIOBJ previousFont = SelectObject(target, mmlFont);
+        SetTextColor(target, RGB(198, 206, 222));
+        DrawTextW(target, toWide(mmlText).c_str(), -1, &mmlBody,
+                  DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK);
+        SelectObject(target, previousFont);
+        DeleteObject(mmlFont);
+      }
+    }
   }
 
   if (g_app.sidebarTab == 2) {
@@ -4142,6 +5007,8 @@ void drawApp(HWND hwnd, HDC target) {
     constexpr int kLaneSlots = 8;
     const int shown =
         std::min(static_cast<int>(g_app.effectLanes.size()), std::min(room, kLaneSlots));
+    // THE BOUND THE PRESS PATH USES IS THIS ONE. See `effectLanePainted`.
+    g_app.effectLanePainted = shown;
     int laneCursor = laneBottomLimit;
     for (int laneIndex = 0; laneIndex < shown; ++laneIndex) {
       const auto& lane = g_app.effectLanes[static_cast<std::size_t>(laneIndex)];
@@ -4999,6 +5866,21 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     case WM_TIMER: {
+#ifdef AKSEQ_HAS_AUDIO
+      // THE KEYBOARD AUDITION ENDS HERE. The note has been played out (the device thread sets
+      // `auditionDone` when it drains the slot) or the deadline the writer set has passed - the
+      // deadline is the belt for the braces above, because a machine with no audio device never
+      // renders, so the flag would never be set and this timer would poll for ever. `stop()` is
+      // idempotent, like the song's, so it is asked unconditionally.
+      if (wParam == kAuditionTimer) {
+        if (g_app.auditionDone.load(std::memory_order_acquire) ||
+            GetTickCount64() >= g_app.auditionStopAt) {
+          if (g_app.auditionOutput != nullptr) g_app.auditionOutput->stop();
+          KillTimer(hwnd, kAuditionTimer);
+        }
+        return 0;
+      }
+#endif
       // The ring-out finishes here, and only here: this is where the device is stopped and stop become
       // "rewound and silent". The timer is deliberately NOT killed when stop is pressed, because it is
       // what keeps the audio callback fed while the tail decays.
@@ -5063,6 +5945,25 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_LBUTTONDOWN: {
       const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
       const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      // ANY CLICK ENDS A FIELD'S CLAIM ON THE KEYBOARD.
+      //
+      // A text field owns the keyboard while it is open - that is what stops `[` transposing the song
+      // behind a source note - but it used to own it until Enter or Escape arrived, and NOTHING ELSE
+      // closed it. So after clicking into the instrument Name field and then clicking a track row, the
+      // field stayed open and every later keystroke was swallowed by it: `S` (solo), `M` (mute) and
+      // Space (play) did nothing at all, silently, with no status line. That is the "the control is
+      // there but does nothing" failure this project keeps meeting, and it reads to a user exactly as
+      // "solo does not work". Committing on any press is the same rule the tab strip already follows.
+      if (g_app.editingOrigin) commitOriginEntry();
+      if (g_app.instrumentField >= 0) commitInstrumentField();
+      // The knob's field is dropped rather than committed: the drag already applied its value on
+      // release, and leaving it selected across an unrelated click is what kept `S` dead. A press that
+      // really is on a knob re-selects it a few lines below.
+      if (g_app.adsrField >= 0 && !g_app.adsrDragging) {
+        g_app.adsrField = -1;
+        g_app.adsrTyping = false;
+        g_app.adsrEntry.clear();
+      }
       // THE RACK AND THE REVERB BADGE ARE TESTED FIRST. They are painted LAST, over the panes, so a click
       // on one of them must not also fall through to the note or the lane underneath it - the rule the
       // effect lanes themselves follow, for the same reason.
@@ -5096,8 +5997,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       // sit at the foot of it and a click there must not also drop a note - which it did, and the status
       // bar said "no note nearby" while the lane the user aimed at did nothing at all.
       if (!g_app.modModal.open) {
+        // THE PRESS PATH USES THE BOUND THE PAINT USED - `effectLanePainted` - and not its own idea of how
+        // many lanes there are. The two disagreed once and a lane that was NOT DRAWN could still be
+        // clicked at the position it had before the pane shrank, or from another tab entirely.
         const int laneCount =
-            std::min(static_cast<int>(g_app.effectLanes.size()), static_cast<int>(8));
+            std::min(g_app.effectLanePainted, static_cast<int>(g_app.effectLanes.size()));
         for (int li = 0; li < laneCount; ++li) {
           const RECT& laneBox = g_app.effectLaneRect[li];
           if (laneBox.right <= laneBox.left) continue;
@@ -5291,6 +6195,47 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           SetFocus(hwnd);
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
+        }
+        // THE SAMPLE'S OWN FIELDS - its name, its source and its GM patch. Separate rectangles and a
+        // separate editing state from the instrument's, because they write different objects; the user's
+        // requirement is that the two names are independent, and one editor for both would be exactly the
+        // conflation docs/12 exists to undo.
+        if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
+          for (int i = 0; i < 3; ++i) {
+            if (g_app.instruments.empty()) break;
+            if (!inside(g_app.sampleFieldRect[i])) continue;
+            const int id = g_app.panelSample;
+            const akseq::config::Sample* sample = g_app.instruments.sampleById(id);
+            if (sample == nullptr) return 0;
+            if (g_app.adsrField >= 0) {  // the knob gives the keyboard up, as it does for the origin field
+              g_app.adsrField = -1;
+              g_app.adsrTyping = false;
+              g_app.adsrEntry.clear();
+            }
+            g_app.sampleField = i;
+            g_app.sampleEntry = i == 0   ? sample->name
+                                : i == 1 ? sample->source
+                                         : (sample->generalMidiPatch >= 0
+                                                ? std::to_string(sample->generalMidiPatch)
+                                                : std::string());
+            SetFocus(hwnd);
+            showStatus(akseq::loc::tr("instrument.samplefield.hint"));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
+        // THE KEYBOARD: a click on a key PLAYS it - "we should have a piano here that can show the samples
+        // assigned (and play when someone clicks them)". The key is found from the rectangle the paint
+        // stored, so the key that sounds is the key under the pointer.
+        if ((g_app.sidebarTab == 1 || g_app.sidebarTab == 4) && g_app.pianoKeyCount > 0) {
+          for (int i = 0; i < g_app.pianoKeyCount; ++i) {
+            const RECT& box = g_app.pianoKeyRect[i];
+            if (box.right <= box.left) continue;
+            if (x < box.left || x > box.right || y < box.top || y > box.bottom) continue;
+            auditionPianoKey(g_app.instrumentProgram, kPianoFirstKey + i);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
         }
       }
       // THE MODAL OWNS THE MOUSE WHILE IT IS OPEN. That is what makes it modal: without consuming
@@ -5688,6 +6633,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         const int value = std::clamp(g_app.adsrDragStartValue + step, 0, maxValue);
         if (value != g_app.adsrDragValue) {
           g_app.adsrDragValue = value;
+          // THE GRAPH FOLLOWS THE KNOB, not just the committed value: the drag shows the envelope the
+          // field WOULD produce, so the picture and the number move together. Nothing is written to the
+          // bank here - that still happens once, on release.
+          if (g_app.bank && g_app.panelSample >= 0 &&
+              g_app.panelSample < static_cast<int>(g_app.bank->articulationCount())) {
+            const auto& art =
+                g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)];
+            std::array<std::uint8_t, 8> draft = art.adsrFields;
+            draft[static_cast<std::size_t>(g_app.adsrField)] = static_cast<std::uint8_t>(value);
+            buildEnvelopeCurveFor(draft);
+          }
           char text[96];
           std::snprintf(text, sizeof(text), "%s = %d (of %d) - release to apply",
                         kAdsrFields[g_app.adsrField].label, value, maxValue);
@@ -6065,6 +7021,25 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      // AND THE SAMPLE'S OWN FIELDS TAKE TYPED TEXT THE SAME WAY - its own name, its own source, its own
+      // GM patch. Same rules, different object: typing here can never change the instrument's name.
+      if (g_app.sampleField >= 0 && !g_app.editingOrigin) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        const bool numeric = g_app.sampleField == 2;
+        if (ch == L'\r' || ch == L'\n') {
+          commitSampleField();
+        } else if (ch == 0x1B) {  // Escape
+          cancelSampleField();
+        } else if (ch == L'\b') {
+          if (!g_app.sampleEntry.empty()) g_app.sampleEntry.pop_back();
+        } else if (numeric ? (ch >= L'0' && ch <= L'9') : (ch >= 0x20 && ch < 0x7F)) {
+          if (g_app.sampleEntry.size() < (numeric ? 3u : 96u)) {
+            g_app.sampleEntry.push_back(static_cast<char>(ch));
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       // AN ENVELOPE FIELD TAKES A TYPED NUMBER. Digits only, and only after a click has selected the
       // field - otherwise every keystroke in the app would be a number for a knob nobody pointed at.
       if (g_app.adsrField >= 0 && !g_app.editingOrigin) {
@@ -6174,8 +7149,26 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      // And a SAMPLE field, which owns the keyboard for the same reason the instrument's does.
+      if (g_app.sampleField >= 0) {
+        if (wParam == VK_RETURN) {
+          commitSampleField();
+        } else if (wParam == VK_ESCAPE) {
+          cancelSampleField();
+        } else if (wParam == VK_BACK) {
+          if (!g_app.sampleEntry.empty()) g_app.sampleEntry.pop_back();
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       // And an ENVELOPE FIELD, which owns the keyboard the same way: Space must not start playback while
       // a number is being typed into a knob, and [ or ] must not transpose the song behind it.
+      //
+      // BUT IT ONLY OWNS WHAT IT USES. The first version returned 0 for EVERY key, so this block was a
+      // one-way door: after a single click on a knob, `S`, `M` and Space were dead until Escape was
+      // pressed, and the app said nothing about why. Digits are the keys that feed WM_CHAR into the field
+      // (the characters arrive in a separate message), so they are still consumed here; anything else
+      // means the user has moved on, so the field lets go and the key is handled normally below.
       if (g_app.adsrField >= 0) {
         const int fieldIndex = g_app.adsrField;
         const int maxValue = kAdsrFields[fieldIndex].maxValue;
@@ -6185,7 +7178,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 ? g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)]
                       .adsrFields[static_cast<std::size_t>(fieldIndex)]
                 : 0;
-        if (wParam == VK_RETURN) {
+        const bool digit = wParam >= '0' && wParam <= '9';
+        const bool owned = digit || wParam == VK_RETURN || wParam == VK_ESCAPE ||
+                           wParam == VK_UP || wParam == VK_DOWN || wParam == VK_BACK;
+        if (!owned) {
+          g_app.adsrField = -1;
+          g_app.adsrTyping = false;
+          g_app.adsrEntry.clear();
+        } else if (wParam == VK_RETURN) {
           if (!g_app.adsrEntry.empty()) {
             applyAdsrEdit(fieldIndex, std::clamp(std::atoi(g_app.adsrEntry.c_str()), 0, maxValue));
           }
@@ -6206,8 +7206,11 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           }
           if (!g_app.adsrEntry.empty()) g_app.adsrEntry.pop_back();
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
+        if (owned) {
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        // Not the field's key: fall through to the command switch with the field now closed.
       }
       switch (wParam) {
         case VK_INSERT:  // insert a note before the selection, taking its time from the note before
@@ -6560,6 +7563,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
     }
   }
   scanSongs();
+
+  // THE KEYBOARD AUDITION'S BUFFER, ALLOCATED ONCE AND NEVER RESIZED OR FREED.
+  //
+  // The audition's device thread reads it (see `auditionRenderThunk`), and storage a render callback can
+  // see has to outlive every callback and must never move - so it is allocated here, before the window
+  // exists, rather than at the first key press. This is the allocation the member's own comment
+  // promises, and without it every audition would take the "no audition buffer" path and be silent.
+#ifdef AKSEQ_HAS_AUDIO
+  g_app.auditionPcm.assign(static_cast<std::size_t>(AppState::kAuditionSlots) *
+                               static_cast<std::size_t>(AppState::kAuditionSlotFrames) * 2,
+                           static_cast<std::int16_t>(0));
+#endif
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);

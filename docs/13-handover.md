@@ -399,13 +399,50 @@ model, not to read MML in - and the model already exists (`Sequence`/`Event`, `d
 **AKAO VERSION_1_0 has no MML in the file at all** - the format is binary, `0x00-0x99` note bytes and
 `0xA0-0xFF` opcodes - so MML is an OUTPUT format for interoperability and editing, not a source.
 
+**THE SOURCE ARRIVED AND IS DONE — SEE `docs/14-mml-view.md`.** It is integrated as a **bidirectional
+view** of the one model (`core/include/akseq/mml/`, `core/src/mml/mml.cpp`, `tests/mml_roundtrip.cpp`):
+90 of 90 songs round-trip sequence -> MML -> sequence exactly, event by event AND byte by byte, and the
+same test pins all 84 opcodes the decoder can produce. It is a view, not an importer, and a
+**width-changing** edit (inserting, deleting, re-timing) is still refused because it needs the
+relative-address relocation BRR890 does in `_patch_address_commands`. Two findings from that work are
+worth carrying forward: BRR890's
+handover disagrees with our decoder's operand widths in four places (all recorded in `docs/14` §4), and
+**our tie/rest boundary was one byte wrong** — `0x83` is the last `b`, not the first tie (`docs/14` §5).
+
 ### 16.2 SNES SPC REGISTER DECODING - Mesen 2 MCP
 The user: *"we can use the instructions in `c:\bps_engine` for an SPC player called Mesen 2 MCP that can
 help us decode SNES registers for when we start importing and exporting SNES SPCs."*
 
 **This is for FUTURE SPC import/export, not the current phase.** `docs/11` §19 records that FF8/FF9 are
-next and SPC is further out. **The instructions live at `c:\bps_engine`.** The same principle as §16.3
-below applies: an external emulator is a **source of truth for decoding**, not something we ship.
+next and SPC is further out. The same principle as §16.3 below applies: an external emulator is a
+**source of truth for decoding**, not something we ship.
+
+**WHAT MESEN 2 MCP IS.** Mesen 2 is a multi-system emulator (NES/SNES/GB/GBA) that ships a **built-in MCP
+server**, so a script can query a *running* emulator's CPU/SPC700/DSP state over the network instead of us
+inferring hardware behaviour from our own code. That is the same role BRR890's player plays for PSF in
+§16.3 - a measurement instrument, queried, never shipped. For SNES it is the route to reading the SPC700
+driver's RAM and the DSP voice registers (`VOL`, `ENVX`, pitch, `SRCN`) live while a track plays, which is
+exactly the "ask the hardware what it did" capability we lacked for PSF.
+
+**WHERE THE INSTRUCTIONS ARE** (all read 2026-10-06; recorded so this is not lost):
+
+| What | Path |
+|---|---|
+| Overview / native MCP note | `C:\BPS_Engine\docs\archive\HANDOFF_MESEN_MCP.md` |
+| **Primary technique doc** - connecting and reading SPC700 RAM + DSP regs live | `C:\BPS_Engine\SNES_Engine\mcp_live_logging.md` |
+| Ready-made Python MCP client (native endpoint) | `C:\BPS_Engine\harness\mesen_mcp.py` |
+| Launcher | `C:\BPS_Engine\launch_mesen.bat` |
+| ROM/build used by the harness | `C:\BPS_Engine\bps_snes_test.sfc`, `SNES_Engine\tools\build_clean2.py` |
+
+Endpoints seen in that material: native Mesen 2 MCP at `http://127.0.0.1:22384` (per
+`harness\mesen_mcp.py` and `HANDOFF_MESEN_MCP.md`), and an older Lua-bridge TCP variant on
+`127.0.0.1:12345` (newline-delimited JSON-RPC) in `mcp_live_logging.md`. **The two differ - confirm which
+Mesen build is in use before writing a client.** `C:\BPS_Engine\.vscode\mcp.json` registers yet another
+bridge (`C:\InfinityTester\mesen-lua-bridge-mcp`).
+
+**DO NOT START SPC WORK NOW.** This entry exists only so the route is not lost. When SPC import/export
+starts: read `mcp_live_logging.md` first, prefer the native endpoint, and use it read-only
+(`get_state` / `read_memory`) exactly as §16.3 requires for the PSF side.
 
 ### 16.3 THE PRINCIPLE, STATED BY THE USER
 *"We need it to expose the registers, render audio. **WE ARE NOT BUILDING A PLAYSTATION AUDIO EMULATOR.**

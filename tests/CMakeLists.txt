@@ -99,6 +99,19 @@ add_executable(loop_regions loop_regions.cpp)
 target_link_libraries(loop_regions PRIVATE akseq_core)
 target_compile_options(loop_regions PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME loop_regions COMMAND loop_regions)
+
+# The MML view of the sequence model (docs/14). Fixture-FREE for everything except the last
+# section: the whole opcode table is round-tripped synthetically, which is stronger than sweeping
+# the songs because the songs do not contain every opcode (the census over 90 files never meets
+# 0xEF, 0xF0/0xF1, 0xDC, 0xDA/0xDB, 0xEA/0xEB or 0xEC). The final section then does sweep the
+# songs, model AND bytes, and exits 3 when FF7PSF is absent so CTest reports SKIP.
+add_executable(mml_roundtrip mml_roundtrip.cpp)
+target_link_libraries(mml_roundtrip PRIVATE akseq_core)
+target_include_directories(mml_roundtrip PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_compile_definitions(mml_roundtrip PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\"")
+target_compile_options(mml_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME mml_roundtrip COMMAND mml_roundtrip)
+set_tests_properties(mml_roundtrip PROPERTIES SKIP_RETURN_CODE 3)
 add_executable(instrument_names instrument_names.cpp)
 target_link_libraries(instrument_names PRIVATE akseq_core)
 target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
@@ -213,4 +226,18 @@ if(NOT AKSEQ_NO_CHIP)
   target_include_directories(mute_solo PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
   target_compile_options(mute_solo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME mute_solo COMMAND mute_solo)
+
+  # WHAT END-WITHOUT-REPEAT DOES TO A VOICE, on the real One-Winged Angel bank: the flag census over the
+  # bytes the Player uploads, and the same articulation driven through the production voice pipeline so
+  # the looped swell (art 42, END flag 0x03) is still sounding after its loop has wrapped while the
+  # one-shot (art 53, END flag 0x01) is muted. It exists because a census taken 0xDF000 bytes early
+  # (image +0x1010 is the SPU destination, not the section) reported END 3351 / START 3020 / "art 42
+  # muted at block 0". Needs the fixtures, so it exits 3 and CTest reports SKIP when they are absent.
+  add_executable(spu_loop_flags spu_loop_flags.cpp)
+  target_link_libraries(spu_loop_flags PRIVATE akseq_core)
+  target_include_directories(spu_loop_flags PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_definitions(spu_loop_flags PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FIXTURE_DIR}\"")
+  target_compile_options(spu_loop_flags PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME spu_loop_flags COMMAND spu_loop_flags)
+  set_tests_properties(spu_loop_flags PROPERTIES SKIP_RETURN_CODE 3)
 endif()

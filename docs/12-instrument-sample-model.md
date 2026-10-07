@@ -585,6 +585,14 @@ blocks**, flag **bit 2 (loop start) is set 0 times**, and **bit 0 (loop end) EXA
 articulation, ALWAYS on the last block.** The split is 64 endless loops (`0x03`) against 29 one-shots
 (`0x01`); OWA's 21 are 14/7. **So `applyLoopFlags` plus the record's `spuLoop` is STRUCTURALLY CORRECT.**
 
+**VERIFIED INDEPENDENTLY THIS ROUND, AND IT STANDS** (`loop-flag-fix`, §20): re-counted over the bytes
+`AkaoBank::samples` holds - what the Player actually uploads - every figure above reproduces exactly
+(`0x00` 11605, `0x01` 29, `0x02` 18503, `0x03` 64; END 93, all on a record's last block; END-without-REPEAT
+29; START 0), and `tests/spu_loop_flags.cpp` now asserts all of it plus the audible outcome. **A contrary
+census published this round - END 3351 / REPEAT 3029 / START 3020 / END-without-REPEAT 1342, with
+"articulation 42 is muted at block 0 by flag `0x05`" - is WRONG: it read the section at image `+0x1010`,
+the SPU RAM destination, instead of image `+0xE0010`, 0xDF000 bytes early.** See §20.
+
 **SO WHY DOES THE USER HEAR A CHOIR?** Three checks say it is not reachable from this data. Either it comes
 from a **different bank or the game's own audio path**, or **the sound being heard as a "choir" IS
 articulation 42 - a bright harmonic tone at 754/1505/2258/3004 Hz**, which is exactly the kind of spectrum a
@@ -687,3 +695,113 @@ COMPARISON HAS EXPOSED A DEFECT NOBODY WAS LOOKING FOR:**
 **AND THE TWO FINDINGS DO NOT CONFLICT:** the reference's byte offsets were **correct**, while the 93 names
 are **not derivable from the audio**. A tool can be right about where the data is and still have produced
 labels that do not describe it.
+
+## 20. END-WITHOUT-REPEAT DOES MUTE - AND THE CENSUS THAT SAID OTHERWISE WAS READ 0xDF000 BYTES EARLY
+
+`loop-flag-fix`. **The question: should an ADPCM block with END set and REPEAT clear silence the voice?**
+The strongest lead of the round said yes, and that it was the bug: a scratch analysis
+(`scratch/owa_mute_check.py`, `scratch/flagcheck.py`) reported that **articulation 42 - the six-voice swell
+the player keys at 1:10 - has END-without-REPEAT AT BLOCK 0 (flag `0x05`, END+START)**, so "the swell is
+muted at its first block", with a section census of **END 3351 / REPEAT 3029 / START 3020 /
+END-without-REPEAT 1342** that contradicted §17.3. **The mute semantics are correct; the census was read at
+the wrong address; and silencing the mute does not produce the swell.**
+
+### 20.1 THE ERROR IS AN OFFSET - `0x1010` IS THE SPU DESTINATION, NOT THE SECTION
+
+`psfinfo --bank` reports the section **at image +0xE0010**, 483,216 bytes, uploaded to **SPU address
+0x1010**. Both scratch scripts read the section at **image +0x1010** - an address that is the *destination*
+in SPU RAM and means nothing in the image frame - so they counted flags over exe/sequence bytes
+**0xDF000 bytes early**. Three independent checks say which frame is the data:
+
+* **All 30,201 blocks at +0xE0010 have a flag byte in `0x00..0x07`**, which is VGMTrans'
+  `isValidFlagByte` (`(b & 0xF8) == 0`). The early bytes carry `0x5D`, `0xE1`, `0xAD`, `0x65`-class values -
+  bytes a decoder rejects outright.
+* The section's first block is 16 zero bytes and **exactly 93** blocks are 16 zero bytes, which is the 93
+  articulation starts (§17.4's marker). The early read finds **9,686** such blocks.
+* The production path already reads +0xE0010: `AkaoBank::find` locates the section there, and
+  `--audition-raw` gives art 42 **20,076 samples = 717 blocks**, exactly the bound the record implies.
+
+### 20.2 THE FLAGS, MEASURED AT THE RIGHT OFFSET (twice, independently)
+
+```
+blocks 30201   0x00 11605   0x01 29   0x02 18503   0x03 64   0x04..0x07 0
+END (bit 0) 93          END-without-REPEAT 29          START (bit 2) 0
+```
+
+**Every one of the 93 END blocks is its record's LAST block**, and **bit 2 is set in zero blocks anywhere**,
+so the record's `spuLoop` is the only repeat address this bank ever uses. The 29 `0x01` blocks are the
+one-shot terminators. **Articulation 42's only END block is block 716 of 717, and its flag is `0x03`
+(End+Repeat): it contains no End+Mute block at all, so the mute path cannot touch it.**
+
+### 20.3 WHAT THE HARDWARE SAYS (quoted, not paraphrased)
+
+nocash, "PSXSPX - SPU ADPCM Samples" (`psxspx-spu-adpcm-samples.htm`):
+
+```
+0 Loop End    (0=No change, 1=Set ENDX flag and Jump to [1F801C0Eh+N*10h])
+1 Loop Repeat (0=Force Release and set ADSR Level to Zero; only if Bit0=1)
+2 Loop Start  (0=No change, 1=Copy current address to [1F801C0Eh+N*10h])
+Code 1 = End+Mute   (jump to Loop-address, set ENDX flag, Release, Env=0000h)
+Code 3 = End+Repeat (jump to Loop-address, set ENDX flag)
+```
+
+and on the very `0x05` combination that started this: *"a one-shot sample must be followed by dummy block
+(with Loop Start/End flags both set, and all data nibbles set to zero; so that the block gets endless
+repeated, but doesn't produce any sound)"* - the copy of the current address happens **before** the End+Mute
+jump, so the block repeats itself silently. **So END-without-REPEAT does mute, and the existing
+`applyLoopFlags` + `Voice::nextBlock` implement exactly that.** The reference's own reader agrees bit for bit
+(`formats/common/PSXSPU.cpp`: `flag.end = b & 1`, `flag.looping = b & 2`, `flag.loop = b & 4`, with the
+comment *"this can be the loop point, but in wd, this info is stored in the instrset"* - the record's loop
+point is the authority, which is why `Player.cpp` seeds `repeatAddress` from `spuLoop`).
+
+### 20.4 THE FALSIFICATION EXPERIMENT - SUPPRESSING THE MUTE DOES NOT PRODUCE THE SWELL
+
+The mute was suppressed behind a temporary environment switch (inert unless set; removed from the final
+diff) and OWA rendered 0-80 s at 48 kHz, `noloop`:
+
+```
+sec          64    65    66    67    68    69    70    71    72    73
+mute ON    3451  1864  3269  2085  3656  1854  1418  1555  1645  1434
+mute OFF   3570  2042  3421  2253  3663  2035  1891  1863  1935  1761
+```
+
+**The level rises EVERYWHERE (overall RMS 1863 -> 2046), not at 1:10, and second 70 reaches 1891 - not
+"toward the 3656 of second 68", and not a swell.** The rise is the 29 one-shot records being turned into
+endless loops, which is the opposite of what the hardware does. Suppressing the bit-2 latch instead is
+**bit-identical** to the baseline - the audio proof of "bit 2 is set 0 times". **FALSIFIED: the mute is not
+the cause of a thin 1:10, and neither is the flag decode.**
+
+### 20.5 WHAT DOES SOUND AT 1:10, THROUGH THE PLAYER
+
+`psfinfo --audition`, 20 ms RMS envelope of each articulation as a percentage of its own peak:
+
+```
+art 42   peak at 0.24 s, then 30-100% for the whole 1.6 s    <- the swell: LOOPING and sustained
+art 53   peak at 0.06 s, exactly 0 from 0.62 s on            <- one-shot, ends in silence
+art 36   peak at 0.08 s, 0 by 0.30 s   (art 17, 26, 30 likewise)
+```
+
+The new fixture test drives art 42 and art 53 through the production pipeline at the natural rate for 1.5 s
+and 1.2 s: **art 42 crossed its END block (`endx` set) and is still `on`, energy 85.3M / 94.1M / 93.2M
+(early/middle/late) - flat; art 53 crossed its END block, is `on == 0`, and its late energy is exactly 0.**
+The same code path, one articulation each way: **END-without-REPEAT mutes a one-shot and END+REPEAT does not
+touch the swell.**
+
+**A DURATION ERROR IN THE SAME SCRATCH ANALYSIS, RECORDED BECAUSE NUMBERS TRAVEL:** it converted blocks to
+seconds at **22,050 Hz**, giving art 42 "0.91 s" and art 53 "1.14 s". The SPU's clock is **44,100 Hz** (as
+`--audition-raw` itself prints), so those samples are **0.455 s** and **0.568 s** - matching §17.1's "717
+blocks = 0.455 s". Every duration derived from the 22,050 figure is 2x too long.
+
+### 20.6 WHAT CHANGED
+
+* **`core/src/chip/spu_adpcm.cpp`, `spu_adpcm.h`: NO behaviour change.** The End+Mute rule and the bit-2
+  latch were already the hardware's rule; the comments now carry the whole-section census and the psx-spx
+  rule, and `LoopState::repeatLatched` - documented but never written - is now set when the latch happens.
+* **`tests/spu_loop_flags.cpp` (new; fixture-dependent, exits 3 when the fixtures are absent)** asserts the
+  census, the all-valid-flag-bytes property that catches the offset error, "every END is its record's last
+  block", and the art 42 / art 53 outcome above. **`core/src/chip/test_spu_adpcm.cpp`** gains the
+  record-seeded repeat address (the only path this bank uses), the `0x05` dummy block, and "bit 1 is ignored
+  unless bit 0 is set".
+* **§17.3 is not corrected in substance: it was right and the contrary census was wrong.** What §17.3 did
+  not say, and now does, is *why* the record's `spuLoop` is the authority: bit 2 is set in **0 of 30,201**
+  blocks, so no block can ever overwrite it.
