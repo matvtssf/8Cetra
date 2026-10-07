@@ -128,6 +128,15 @@ target_link_libraries(akao_bank_collections PRIVATE akseq_core)
 target_include_directories(akao_bank_collections PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
 target_compile_options(akao_bank_collections PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME akao_bank_collections COMMAND akao_bank_collections)
+
+# How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
+# is the measurement the choir's octave question needs and that audio cannot give: a chain of known
+# length ending in END+Mute, and the frame count until the voice stops. Fixture-free.
+add_executable(spu_pitch_rate spu_pitch_rate.cpp)
+target_link_libraries(spu_pitch_rate PRIVATE akseq_core)
+target_include_directories(spu_pitch_rate PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_compile_options(spu_pitch_rate PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME spu_pitch_rate COMMAND spu_pitch_rate)
 add_executable(instrument_names instrument_names.cpp)
 target_link_libraries(instrument_names PRIVATE akseq_core)
 target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
