@@ -622,3 +622,68 @@ structural approach, made by accident.
 **ONE CHECK THE AUTHOR COULD NOT RUN:** whether VGMTrans's own `PSFFile` keeps the 0x800 EXE header - its
 `PSFFile.cpp` is not in the scratch clone. **That is the one fact that decides whether its hard-coded
 `0x156000` was ever right**, and it is a single file fetch.
+
+## 18. §16.10 WAS WRONG TWICE OVER - VGMTrans WAS RIGHT, AND THE FRAME ERROR WAS OURS
+
+`spu-dev` fetched the missing file and settled it. **The reference indexes a PSF body in the
+HEADER-EXCLUDED frame and its constants were always correct.**
+
+* **`PSFFile` keeps the whole decompressed body** (`m_exe_data = zdecompress(...)`, and it reads the PS-X
+  EXE `t_addr` at exe offset `0x18`).
+* **BUT `PSFLoader::load_with_libs` overlays `psf.exe().data() + dataOffsetForVersion(version)`, and
+  `PSF1_DATA_OFFSET = 0x800` (`PSFFile.h:33`)** - so **the Image it scans starts 0x800 in, THE SAME FRAME AS
+  `psfinfo`.**
+* **IN THAT FRAME EVERY CONSTANT CHECKS OUT:** `0xE0000` gives words `0x00001010 / 0x00075F90` (dest 0x1010,
+  size 483216); `0x156000` gives `0x00001010 / 0x00001030` (articulation 0's start and loop); and the
+  commented-out guard's magic `0x38560` appears at **BOTH** `0x158000` and `0x196000` exactly as its `if`
+  tests.
+* **In the raw-body frame all four are zeros or noise.**
+
+**AND THE "GARBAGE" §16.10 PRINTED - `0x012E0046` - IS PRECISELY THE RAW-BODY WORD AT `0x156000`.** That
+number was the frame error, not a property of the reference. **§17.4's correction was right; §16.10 was
+wrong, twice: wrong about the frame AND therefore wrong to call the reference's constant meaningless. THE
+MIX-UP WAS OURS, NOT VGMTRANS'S.**
+
+**This is the thirteenth conclusion of mine overturned in this document, and the second caused by the same
+0x800 frame error** - §16.12 was the first. Two sections, one mistake, both from hand-computing an offset
+into a body whose header I had forgotten about.
+
+## 19. THE 93 NAMES ARE NOT DERIVABLE FROM THE AUDIO - confirmed on the faithful render
+
+**`spu-dev` re-ran the comparison using `--audition-raw` (the faithful render `audio-quality` just added)
+rather than their own decoder:**
+
+```
+RAW renders vs the named SF2 samples:   max |r| = 0.3345 (art 17 Mdaiko), median 0.0928
+                                        0 of 13 above 0.5
+full cross-matrix, 93 articulations x 13 named samples x 2 rate hypotheses:
+                                        max 0.7389, p95 0.4496, 3 above 0.5, 0 above 0.9
+controls:                               1.0000 positive, 0.2162 (SF2 sample vs SF2 sample)
+```
+
+**AND THE COUNT IS 13 EXACT NORMALISED NAME MATCHES, NOT 14** - art 44 `choir` matches `achoir..echoir`
+only as a **substring**, and `strings` likewise matches `stringsf_5C`. **That is worth recording because
+`docs/12` §11 leaned on `names.json[44] == "choir"` as a fact, and a substring match is not one.**
+
+**SO THE NAMES ARE SIMPLY WRONG FOR THIS BANK, ESTABLISHED TWICE BY TWO INDEPENDENT PIPELINES** - once with
+`vgm-harness`'s decoder (§16.3) and once with the production tool's faithful render. **`names.json` was NOT
+modified: nothing established justifies rewriting 93 names.**
+
+### 19.1 AND THE FAITHFUL RENDER IMMEDIATELY CAUGHT A DECODER BUG - IN THE ANALYSIS CODE, NOT PRODUCTION
+
+Comparing `--audition-raw`'s WAVs against a Python decode gave **93/93 identical sample counts but only
+26/93 byte-identical** (r = 0.999995, max|diff| 88). Isolating the predictor form showed **the tool uses the
+SPLIT products while the scratch decoder still had the COMBINED ROUNDED DIVISION THE AUTHOR HAD HIMSELF
+REFUTED during the M6 work.** After fixing: **93/93 byte-identical at r = 1.000000** - **production and the
+tool agree exactly, and the earlier OWA conclusions move by less than 0.0001.**
+
+**THAT IS THE FOURTH TIME THIS SESSION THAT ADDING A REFERENCE RENDER, A SECOND DECODER, OR A FAITHFUL
+COMPARISON HAS EXPOSED A DEFECT NOBODY WAS LOOKING FOR:**
+1. the mute-mask render, which made the vibrato comparison possible and found the rate bug;
+2. the two-decoder correlation, which found the `--audition` transposition;
+3. the faithful `--audition-raw`, which found this decoder bug;
+4. the smoke's forced-failure hooks, which found the lingering-process bug.
+
+**AND THE TWO FINDINGS DO NOT CONFLICT:** the reference's byte offsets were **correct**, while the 93 names
+are **not derivable from the audio**. A tool can be right about where the data is and still have produced
+labels that do not describe it.
