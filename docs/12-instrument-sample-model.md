@@ -413,3 +413,43 @@ be worse than no manifest, so none has been written.
 **THE SIX NAMES ARE KNOWN AND CORRECT:** `achoir, bchoir, c1choir, c2choir, dchoir, echoir`, from
 `lb2.sf2`'s `shdr`, with PCM lengths 98936, 38911, 45811, 41123, 100187, 99296 at 22050 Hz.
 **What is missing is only the mapping from those six to the 93 slices.**
+
+### 11.5 THE LOOP POINTS REFUTE 11.2 - the size agreement was a coincidence
+
+§11.2 concluded "the psflib's sample section IS the choir" from a 0.3% size agreement. **The loop points,
+which neither size attempt used, say otherwise.**
+
+```
+=== lb2.sf2's six choirs (shdr) ===
+name      len     loopstart-start   end-loopend
+bchoir    38911          8              8
+dchoir   100187          8              8
+c2choir   41123          8              8
+c1choir   45811          8              8
+echoir    99296          8              8
+achoir    98936          8              8
+
+=== the psflib's articulations ===
+art  9  bound 2720   loop-in 2016  fraction 0.74
+art 16  bound 5744   loop-in   16  fraction 0.00
+art 17  bound 14304  loop-in   16  fraction 0.00
+art 18  bound 9936   loop-in 5088  fraction 0.51
+```
+
+**EVERY SF2 CHOIR LOOPS ITS ENTIRE SAMPLE.** The psflib's articulations **loop 16-32 bytes in**, i.e. they
+are SHORT LOOPED FRAGMENTS, not whole recordings. **The behaviours are not the same thing, so the size
+agreement was a COINCIDENCE.**
+
+**THIS IS THE ELEVENTH WRONG CONCLUSION OF THE SESSION, AND IT WAS CAUGHT BY THE MEASUREMENT I PROPOSED IN
+THE ROUND BEFORE** - which is the only reason a manifest of 93 fictional names was not written on top of
+it. The pattern is consistent: a striking numerical agreement is not a mechanism.
+
+**WHAT SURVIVES FROM §11:** the six names and lengths from `shdr` (certain - they are read, not inferred),
+and the fact that `names.json` derives from this soundfont's vocabulary. **WHAT DOES NOT:** that the psflib
+stores those recordings whole, or that the section's size identifies them.
+
+**THE REAL QUESTION, NOW SHARPER:** the user can hear the choir in this psflib, so the audio IS there. The
+articulations are short looped fragments, so **the choir must be reached by CHAINING articulations** - an
+instrument whose regions pick different articulations per key, which is exactly the key-range mechanism in
+`docs/11` §15.8 that this project has never implemented. **The choir and the instrument indirection may be
+the same missing feature seen twice.**
