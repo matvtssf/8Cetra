@@ -1119,7 +1119,19 @@ fs::path preferredSettingsPath() {
   wchar_t appData[MAX_PATH] = {};
   const DWORD length = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
   if (length > 0 && length < MAX_PATH) {
-    return fs::path(appData) / "AkaoSequencer" / "settings.txt";
+    const fs::path current = fs::path(appData) / "Cetra" / "settings.txt";
+    // THE APP WAS CALLED "Akao Sequencer" WHEN THIS PATH WAS CHOSEN, and settings files already exist
+    // under that directory. Moving to the new name must not silently discard them: on a machine where
+    // the new path does not exist yet and the old one does, the OLD file is the user's settings and is
+    // returned so it keeps being read AND written. A fresh install has neither, gets the new path, and
+    // never sees the old name. Checked with `exists` on a directory the process owns, so an error here
+    // degrades to the new path rather than throwing.
+    std::error_code ec;
+    if (!fs::exists(current, ec)) {
+      const fs::path legacy = fs::path(appData) / "AkaoSequencer" / "settings.txt";
+      if (fs::exists(legacy, ec)) return legacy;
+    }
+    return current;
   }
   return executableDirectory() / "akseq-settings.txt";
 }
