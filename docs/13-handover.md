@@ -1,0 +1,138 @@
+# Handover — start here
+
+**Read this page first. It is the only document you need to begin.** Everything else is detail, and
+`docs/11-open-work.md` is 299 KB of it.
+
+**State at handover: 273 commits, tree clean, Release 30/30, Debug 30/30, GUI smoke 45/45.**
+
+## 1. What the product is
+
+**Cetra** — a C++/Win32 application that reads, edits, plays back and exports Final Fantasy VII's PSF/AKAO
+music. It reuses the user's own FF7 `.psflib`. **FF8/FF9, SPC import and custom banks are out of scope for
+now, but the instrument model is being built to accept them.**
+
+## 2. The user's current mandate, in their words
+
+1. **Instrument documentation.** "I want to be able to document instrument sources as well as tie these
+   instruments in and link them to general midi patch numbers (so if possible you will need to add a text
+   field and a number field to put those informations in)."
+2. **Multiple samples per instrument.** "if we're eventually going to start supporting Final Fantasy 8 and
+   9 we are going to need to start supporting multiple samples per instrument, so the instrument tab
+   should have a section with assigned samples."
+3. **A Samples tab.** "We will need to add a Samples tab to the left, all the instrument names we are
+   using will need to be moved to the samples tab, and then the instruments will have their own names."
+4. **Drum kits** for FF8/FF9.
+5. **A melodic/drum flag** in the instrument tab.
+6. **Scope assumption:** "For FF4, 5, 6 and 7 my assumption will be that one sample will be assigned to one
+   instrument."
+
+**DO THEM IN THIS ORDER: model (item 3's underlying change) -> Samples tab -> instrument fields ->
+multiple samples -> drum kits.** Building the fields first means building them against a model that is
+about to change. **`docs/12-instrument-sample-model.md` is the design** — read §1-7 before writing code.
+
+## 3. What is done and verified
+
+| | evidence |
+|---|---|
+| Tuning | was **+147 cents** sharp; now **-0.09**. The bank's pitch register ignored the output rate |
+| A crash that killed the app | unbounded index in a lane handler; found with ASan, **falsified by revert** (2/2 deaths -> 2/2 clean) |
+| Desync across songs | loop expansion folded the timeline: **62 of 90 -> 0 of 90**; decoder now **0 of 90** divergences vs VGMTrans |
+| Stop/pause kept playing | the cue stream kept running; now `notes 8 -> 8` after a stop |
+| Fades did nothing | the volume/expression cue now updates the **sounding** voice |
+| PlayStation hardware | noise (NON) and pitch modulation (PMON), known-answer tested |
+| Output quality | 48 kHz, SPU Gaussian interpolation (-14.34 dB of 15-22 kHz), 2x oversampling |
+| UI | effect lanes with click-to-expand and editing, velocity lane, panbrello band, effect rack, mute/solo, reverb bypass, Ctrl+wheel zoom, live patch names |
+| Settings | persisted with strict parsing and clamping; **the path now says `Cetra`, and still reads the legacy `AkaoSequencer` file** |
+| The gate itself | a stale-binary hazard that manufactured three false failures in one day |
+
+## 4. What is known and un-fixed
+
+**Three of the user's four sound reports turned out to be correct behaviour**, which is worth knowing
+before chasing them:
+
+* **"the strings are playing full strings"** — the strings' loop point is **correct** and the attack is a
+  real swell in the sample. Not reproduced.
+* **"Opening ~ Bombing Mission is completely broken"** — it is a **twenty-second fade-in** that the song's
+  own data asks for. Measured: peak 31, 92, 128, 189 (silent), then ramping to 2215 by second 18.
+* **"why aren't the choir samples playing?"** — **One-Winged Angel never selects the choir.** Its 21
+  programs are all between 17 and 58 and none is 44. The choir starts at **1:10** in that song (user), and
+  the user says the choir is **unique to OWA** and is a **melodic sample with no lyrics**.
+* **"it's playing a bit sharp"** — genuinely real, and fixed.
+
+**THE UNRESOLVED QUESTION: what plays the choir at 1:10 in One-Winged Angel?** Its complete opcode set is
+known (`docs/12` §18.3 in `docs/11`) and **nothing in it can select articulation 44**. The app has per-track
+Mute and Solo, so **the user can answer this in a minute**: load OWA, go to 1:10, mute tracks until the
+choir disappears, and report that instrument's number.
+
+**Also open:** the four UI items in `docs/11` §14.4 (playhead centring, remembering mute/solo and the
+sidebar tab, the instrument view restructure, effect-lane tabs), MML generation (deferred pending the
+user's contact with BRR890), and **the vibrato needs the user's ear** — measured at 0.61% against the
+published rule's 0.55%, with tremolo at 0.00000 as the control.
+
+## 5. METHOD RULES — read these before investigating anything
+
+**Every one of these was learned by getting it wrong in this codebase, and they have cost more time than
+any bug.**
+
+1. **A tool that does not show something is not evidence that the thing is missing.** Two of the wrong
+   conclusions in `docs/12` §10 were *absences I created myself*: a `case 0xNN` grep that missed handling
+   split across the decoder and the player, and a **mistyped flag** (`--drum` instead of `--drums`) that
+   made a working report look unreachable. **Read the usage text first; when a command errors, suspect the
+   command.**
+2. **Measuring our output against its own input cannot detect a misreading of the format.** Only an
+   independent rendering can. Compare against VGMTrans or a real player.
+3. **Handling is split across two passes.** Decode handles anything that changes an event's meaning
+   (duration, key, loop resolution); play handles state over time. A search in one pass yields false
+   absences.
+4. **Fetch the directory listing instead of guessing filenames.** Four rounds were lost proposing candidate
+   files from memory. One `contents` API call gave the 12-file map.
+5. **When a fetch truncates, clone.** A sparse shallow clone of the reference is in `scratch/vgmtrans`.
+6. **A filter that plausible bytes satisfy is not a filter.** A probe matched ordinary ASCII and returned
+   26 candidates, all of them one string.
+7. **When every candidate comes back clean, question the LEVEL you are searching at, not the next
+   candidate.** `docs/11` §15.7.
+8. **Falsify your own fix.** Revert it and confirm the symptom returns; then restore it.
+9. **Record corrections next to the findings.** `docs/12` §10.1 and `docs/11` §16.5, §16.10, §16.12 and
+   §18.2 exist for exactly this. A finding that survives being doubted is worth more than one that fits.
+10. **Files handed to the user need their ABSOLUTE path in the message.** They could not find
+    `scratch/listen/` when it was given relatively.
+
+## 6. Where the detail lives
+
+| document | what it holds |
+|---|---|
+| **`docs/12-instrument-sample-model.md`** | **THE DESIGN FOR THE CURRENT MANDATE.** §1-6 the instrument/sample split and a lossless migration; §7 the melodic/drum flag and why one boolean is wrong; §8 drums, measured; §10 method rules |
+| `docs/11-open-work.md` | **299 KB.** §14 the AKAO sample layout measured from the emulated driver; §15 the instrument indirection; §16 the choir; §17 `102a`; §18 the names; §19 the current mandate |
+| `docs/02-formats-psf-akao.md` | the PSF and AKAO formats |
+| `docs/08-playback-fidelity.md` | the SPU, envelopes, reverb |
+| `docs/10-akao-driver.md` | the driver |
+| `scratch/vgmtrans/` | a sparse shallow clone of VGMTrans — **the reference, greppable locally** |
+
+## 7. The tools
+
+**`build/tools/psfinfo.exe` — run it with no arguments for the full usage.** The ones that matter most:
+
+* `--bank <file>` every articulation: start, loop, size, key, ADSR fields
+* `--disasm <file> [n]` the decoded event stream
+* `--drums <dir>` the drum-kit census (**note the plural**)
+* `--render <file> <out.wav> <sec>` render to WAV
+* `--histogram <dir>` opcode census across a fixture set
+* `--audition <dir> <out>` every articulation to its own WAV plus a manifest
+
+**`tools/verify_both.ps1` is the gate.** It builds Release and Debug, runs ctest, and runs the GUI smoke. It
+**deletes stale artifacts first and refuses to run if `akseq` is already up** — both of those exist because
+each caused a false failure.
+
+**`tools/smoke_app.ps1` drives the real GUI 45 steps.** It clears **both** settings paths; that line was
+wrong once and the isolation break took two rounds to surface.
+
+## 8. Working agreements with this user
+
+* **They hear things I cannot.** When a sound question is open, render a WAV, give the absolute path, and
+  ask. Do not theorise for rounds.
+* **Do not leave the app running unless asked.** Do not drive the VGMTrans Qt GUI with real cursor input.
+* **Do not delete or destroy anything.** Stray files were moved into `scratch/`, not removed.
+* **Be token-efficient.** One agent was stopped this session for spending too much.
+* **State plainly when you are wrong.** Ten wrong conclusions are recorded in these documents, each caught
+  by measurement. That is the process working, not a failure — but only because they were checked before
+  being reported.
