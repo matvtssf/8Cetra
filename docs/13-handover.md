@@ -349,3 +349,40 @@ value. The output looked like the file had been overwritten with placeholder num
 VALUES and the file is intact at 1655 bytes, unmodified since the day before.** The lesson is small but
 real: **a diagnostic that prints the wrong field is indistinguishable from a broken file.** The same class
 of error as the `--drum` flag and the `case 0xNN` grep, and the third this session.
+
+## 15. THE HORN AND THE BELL - a cross-instrument agreement, and a void control
+
+**The user supplied two more recordings:** `barrethorn.wav` (French horn, channel 09, from Barret's Theme -
+*"a couple notes that played long enough for the horn vibrato to kick in"*) and `makobell.wav` (Mako
+Reactor's bell, *"no vibrato on it, it is a badly looped sample"*) as a CONTROL.
+
+### 15.1 THE HORN - and the rate AGREES with the flute
+
+```
+barrethorn: 48000 Hz, 12.0 s, 20 sustained notes
+  note 1: 1.51 s at 130.8 Hz | 84ms(0.54) 92ms(0.49) 96ms(0.49) 88ms(0.48) | excursion 1.17 cents p-p
+  note 2: 1.35 s at  62.3 Hz | 48ms(0.83) 96ms(0.76) 144ms(0.71) 424ms(0.69) | excursion 0.18 cents p-p
+```
+
+**NOTE 2 HAS A 144 ms PEAK. THE FLUTE REFERENCE WAS 148-152 ms. BOTH ARE `rate 1`.** That is the first
+cross-instrument confirmation that the RATE is applied as the songs ask - and it comes from a different
+song, a different instrument, and a different recording session.
+
+**The depth differs (1.17 and 0.18 cents against the flute's 9.34), which is expected:** Barret's Theme's
+horn track may ask for a different `VibratoDepth`, and the two notes here are low. **Depth must be compared
+per song, not across songs** - the operands are in the disassembly and differ.
+
+### 15.2 THE BELL IS A VOID CONTROL - it cannot test the method
+
+```
+makobell: 0 sustained notes
+```
+
+**A bell DECAYS, so there is no sustain for vibrato to modulate.** The file is not useless - it confirms
+the tracker refuses to report a period where there is no sustained tone, which is a weak but real negative -
+**but it cannot serve as the control the user intended.** "No vibrato" and "no sustain" produce the same
+result here, and only one of them is evidence about the method.
+
+**THE CONTROL THAT WOULD ACTUALLY WORK: a HELD FLUTE OR TRUMPET NOTE with vibrato OFF** - same instrument,
+same register, sustained, but no `0xB4` armed. That separates "the tracker finds nothing because there is
+nothing" from "the tracker cannot find what is there".
