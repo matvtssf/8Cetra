@@ -36,6 +36,9 @@ action.redo = やり直す
 action.export = PSF書き出し
 action.folder = フォルダ...
 action.exportWav = WAV書き出し
+action.newSong = 新規楽曲...
+action.exportMidSf2 = MID/SF2書き出し
+action.importMid = MID読み込み
 
 # --- status messages ----------------------------------------------------------------------
 status.stopped = 停止しました
@@ -149,6 +152,11 @@ status.clean = 変更なし
 status.nothing.loaded = 曲が読み込まれていません
 app.tab.mml = MML
 mml.nosong = MML を表示するには曲を開いてください。AKAO はバイナリ形式で MML テキストを含まないため、この表示は読み込んだシーケンスから生成されます。
+#. MML ペインの編集トグルと、編集を確定／破棄する 2 つのボタン。AKAO はループとジャンプを
+#. 相対アドレスで持つため、バイト位置を動かす変更は「適用」で拒否されます。
+mml.edit = 編集
+mml.apply = 適用
+mml.cancel = 取消
 action.reverb = リバーブ OFF
 status.reverb.off = リバーブをバイパスしました
 status.reverb.on = リバーブを有効にしました

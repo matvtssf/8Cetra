@@ -57,6 +57,9 @@ action.folder = Folder...
 #. Opens a folder chooser for the song collection. Keep it short - it sits in the sidebar.
 action.exportWav = Export WAV
 #. Renders the song to a .wav file beside it, through the same path playback uses.
+action.newSong = New Song...
+action.exportMidSf2 = Export MID/SF2
+action.importMid = Import MID
 
 # --- status messages ----------------------------------------------------------------------
 status.stopped = stopped
@@ -188,6 +191,11 @@ status.nothing.loaded = no song loaded
 #. The Songs tab's detail panel when nothing is open.
 app.tab.mml = MML
 mml.nosong = Open a song to see its MML. AKAO is a binary format with no MML text in the file, so this view is generated from the loaded sequence.
+#. The MML pane's Edit toggle, and the two buttons that commit or discard an edit. Apply is refused
+#. for any change that would move a byte, because AKAO addresses its loops and jumps relatively.
+mml.edit = Edit
+mml.apply = Apply
+mml.cancel = Cancel
 action.reverb = Reverb off
 status.reverb.off = reverb bypassed - the song's own reverb events are ignored
 status.reverb.on = reverb on - the song's reverb events apply again

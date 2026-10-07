@@ -381,13 +381,16 @@ bool attachable(std::string_view token) noexcept {
          (c >= 'a' && c <= 'g');
 }
 
-std::string joinTokens(const std::vector<std::string>& tokens) {
+std::string joinTokens(const std::vector<std::string>& tokens,
+                       std::vector<std::pair<std::size_t, std::size_t>>* extentOut) {
   constexpr std::size_t kLineWidth = 96;
   std::string out;
   std::string line;
+  if (extentOut != nullptr) extentOut->assign(tokens.size(), {0, 0});
   bool havePrev = false;
   bool prevAttachable = false;
-  for (const std::string& token : tokens) {
+  for (std::size_t index = 0; index < tokens.size(); ++index) {
+    const std::string& token = tokens[index];
     const bool cur = attachable(token);
     const bool tight = havePrev && prevAttachable && cur;
     if (!line.empty() &&
@@ -398,6 +401,12 @@ std::string joinTokens(const std::vector<std::string>& tokens) {
       havePrev = false;
     }
     if (havePrev && !tight) line += ' ';
+    // WHERE THIS TOKEN LANDED. `out` holds only COMPLETE lines, so the token's offset is the
+    // document so far plus its place in the line being built.
+    if (extentOut != nullptr) {
+      const std::size_t begin = out.size() + line.size();
+      (*extentOut)[index] = {begin, begin + token.size()};
+    }
     line += token;
     havePrev = true;
     prevAttachable = cur;
@@ -408,6 +417,15 @@ std::string joinTokens(const std::vector<std::string>& tokens) {
   }
   return out;
 }
+
+// One track's tokens, each with the tick of the event it starts at, so the text and the timeline come
+// out of one walk. `extentOut` receives each token's byte range inside the returned text.
+//
+// FORWARD DECLARED because it belongs beside its callers below, while `mergedPartner` and
+// `mergedForFirst` are defined with the merged-pair table just above them.
+std::string trackTokens(const Sequence& seq, std::size_t track,
+                        std::vector<std::pair<std::size_t, std::size_t>>* extentOut,
+                        std::vector<std::int32_t>* tickOut);
 
 std::string headerComment(const Sequence& seq) {
   char buf[224];
@@ -424,6 +442,35 @@ std::string headerComment(const Sequence& seq) {
 std::uint8_t mergedPartner(std::uint8_t first) noexcept {
   const Merged* m = mergedForFirst(first);
   return m == nullptr ? 0 : m->second;
+}
+
+// One track's tokens, each with the tick of the event it starts at, so the text and the timeline come
+// out of one walk. `extentOut` receives each token's byte range inside the returned text. Defined here
+// rather than beside the other emitters because it needs `mergedPartner` above it.
+std::string trackTokens(const Sequence& seq, std::size_t track,
+                        std::vector<std::pair<std::size_t, std::size_t>>* extentOut,
+                        std::vector<std::int32_t>* tickOut) {
+  const auto& events = seq.tracks[track].events;
+  std::vector<std::string> tokens;
+  std::vector<std::int32_t> ticks;
+  tokens.reserve(events.size());
+  ticks.reserve(events.size());
+  for (std::size_t i = 0; i < events.size();) {
+    const std::size_t firstEvent = i;
+    const std::uint8_t partner = mergedPartner(events[i].opcode);
+    if (partner != 0 && i + 1 < events.size() && events[i + 1].opcode == partner) {
+      tokens.push_back(eventToken(events[i], &events[i + 1], mergedForFirst(events[i].opcode)));
+      i += 2;
+    } else {
+      tokens.push_back(eventToken(events[i], nullptr, nullptr));
+      ++i;
+    }
+    // THE FIRST EVENT THE TOKEN COVERS, not the token's own index: a merged pair is one token over
+    // two events, so indexing `events` by the token number would drift by one for every pair.
+    ticks.push_back(events[firstEvent].tick);
+  }
+  if (tickOut != nullptr) *tickOut = std::move(ticks);
+  return joinTokens(tokens, extentOut);
 }
 
 }  // namespace
@@ -449,23 +496,10 @@ std::string eventToMml(const Sequence& seq, std::size_t track, std::size_t event
 
 std::string trackToMml(const Sequence& seq, std::size_t track) {
   if (track >= seq.tracks.size()) return {};
-  const auto& events = seq.tracks[track].events;
-  std::vector<std::string> tokens;
-  tokens.reserve(events.size());
-  for (std::size_t i = 0; i < events.size();) {
-    const std::uint8_t partner = mergedPartner(events[i].opcode);
-    if (partner != 0 && i + 1 < events.size() && events[i + 1].opcode == partner) {
-      tokens.push_back(eventToken(events[i], &events[i + 1], mergedForFirst(events[i].opcode)));
-      i += 2;
-      continue;
-    }
-    tokens.push_back(eventToken(events[i], nullptr, nullptr));
-    ++i;
-  }
-  return joinTokens(tokens);
+  return trackTokens(seq, track, nullptr, nullptr);
 }
 
-std::string toMml(const Sequence& seq) {
+std::string toMml(const Sequence& seq, std::vector<MmlTokenSpan>* spans) {
   std::string out;
   out += kDialectTag;
   out += '\n';
@@ -474,12 +508,42 @@ std::string toMml(const Sequence& seq) {
   out += "#reverb ";
   out += std::to_string(static_cast<unsigned>(seq.reverbType));
   out += '\n';
+  if (spans != nullptr) spans->clear();
   for (std::size_t i = 0; i < seq.tracks.size(); ++i) {
     out += "#track ";
     out += std::to_string(i + 1);
     out += '\n';
-    out += trackToMml(seq, i);
+    const std::size_t base = out.size();
+    std::vector<std::pair<std::size_t, std::size_t>> extent;
+    std::vector<std::int32_t> ticks;
+    out += trackTokens(seq, i, spans != nullptr ? &extent : nullptr,
+                       spans != nullptr ? &ticks : nullptr);
     out += '\n';
+    if (spans == nullptr) continue;
+    // A TOKEN IS CURRENT UNTIL THE TICK MOVES ON - not until the next token, because SEVERAL TOKENS
+    // CAN SHARE A TICK. A track opens with `o4` and its first note both at tick 0, and a `%x` or a
+    // `p` usually sits at the same tick as the note it colours; ending a range at "the next token"
+    // would make the first of such a group zero-length and light nothing for it. So the range runs to
+    // the next token whose tick is STRICTLY LATER, and every token of a simultaneous group is lit
+    // together - which is also what "the MML that is playing" means at that instant.
+    const std::int32_t trackEnd = seq.tracks[i].endTick;
+    for (std::size_t t = 0; t < extent.size(); ++t) {
+      MmlTokenSpan span;
+      span.track = static_cast<int>(i);
+      span.startTick = ticks[t];
+      std::int32_t boundary = trackEnd;
+      for (std::size_t u = t + 1; u < ticks.size(); ++u) {
+        if (ticks[u] > ticks[t]) {
+          boundary = ticks[u];
+          break;
+        }
+      }
+      span.endTick = boundary;
+      if (span.endTick <= span.startTick) span.endTick = span.startTick + 1;
+      span.begin = base + extent[t].first;
+      span.end = base + extent[t].second;
+      spans->push_back(span);
+    }
   }
   return out;
 }

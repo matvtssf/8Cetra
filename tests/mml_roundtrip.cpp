@@ -504,7 +504,129 @@ void testSpellings() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Every opcode the decoder can produce, round-tripped.
+// 2. The token spans, which are what the MML tab highlights.
+//
+// The span list is produced by the same pass as the text, and the property that makes a highlight
+// honest is that a span's byte range really is one token in the text it came with. This checks that
+// against the text rather than against the emitter's own arithmetic - so a wrap change that moved the
+// characters without moving the offsets would fail here.
+// ---------------------------------------------------------------------------
+
+void testTokenSpans() {
+  std::printf("\ntoken spans: the highlight's byte ranges must be the tokens they name\n");
+
+  // A three-track sequence with a merged pair, a loop and a jump, so the map is exercised on the
+  // tokens that are not one event apiece.
+  const std::vector<std::uint8_t> t1{0xA5, 0x04, 0x02, 0x13, 0xB4, 0x30, 0x01, 0x06, 0xB5, 0x0A, 0xA0};
+  const std::vector<std::uint8_t> t2{0xC8, 0x02, 0x02, 0xC9, 0x03, 0xA0};
+  const std::vector<std::uint8_t> t3{0xA5, 0x05, 0x1C, 0xA6, 0x1C, 0xA0};
+  const std::vector<std::uint8_t> image = buildSequence(1, 2, {TrackBytes{t1}, TrackBytes{t2}, TrackBytes{t3}});
+  auto decoded = akao::decode(image, 0x800);
+  if (!decoded.ok()) {
+    fail(std::string("span probe decode: ") + decoded.error.detail);
+    return;
+  }
+  std::vector<mml::MmlTokenSpan> spans;
+  const std::string text = mml::toMml(decoded.value, &spans);
+
+  // The plain call must produce the same text, or the spans came from a different pass.
+  if (text != mml::toMml(decoded.value)) {
+    fail("toMml with spans returned different text from toMml without them");
+    return;
+  }
+  if (spans.empty()) {
+    fail("no token spans were produced for a 3-track sequence");
+    return;
+  }
+
+  std::size_t tokensInTracks = 0;
+  for (const auto& track : decoded.value.tracks) {
+    for (std::size_t i = 0; i < track.events.size();) {
+      const std::uint8_t op = track.events[i].opcode;
+      const bool merged = (op == 0xB4 && i + 1 < track.events.size() &&
+                           track.events[i + 1].opcode == 0xB5) ||
+                          (op == 0xB8 && i + 1 < track.events.size() &&
+                           track.events[i + 1].opcode == 0xB9) ||
+                          (op == 0xBC && i + 1 < track.events.size() &&
+                           track.events[i + 1].opcode == 0xBD) ||
+                          (op == 0xC4 && i + 1 < track.events.size() &&
+                           track.events[i + 1].opcode == 0xAC) ||
+                          ((op == 0xA1 || op == 0xF2) && i + 1 < track.events.size() &&
+                           track.events[i + 1].opcode == 0xF8);
+      i += merged ? 2 : 1;
+      ++tokensInTracks;
+    }
+  }
+  AKSEQ_CHECK_EQ(spans.size(), tokensInTracks);
+
+  bool ordered = true;
+  bool oneTokenEach = true;
+  std::size_t emptyRanges = 0;
+  for (std::size_t i = 0; i < spans.size(); ++i) {
+    if (spans[i].end <= spans[i].begin || spans[i].end > text.size()) ++emptyRanges;
+    if (i > 0 && spans[i].begin < spans[i - 1].end) ordered = false;
+    // A SPAN MUST NOT CONTAIN WHITESPACE OR A NEWLINE: it names one token, and the emitter only ever
+    // wraps BETWEEN tokens, so a range that straddles a break is a range that has drifted.
+    const std::string_view piece(text.data() + spans[i].begin, spans[i].end - spans[i].begin);
+    if (piece.empty()) continue;
+    for (char c : piece) {
+      if (c == '\n' || c == ' ' || c == '\t') oneTokenEach = false;
+    }
+  }
+  AKSEQ_CHECK_EQ(emptyRanges, 0u);
+  AKSEQ_CHECK(ordered);
+  AKSEQ_CHECK(oneTokenEach);
+
+  // THE RANGES COVER A TRACK'S TIMELINE WITHOUT A HOLE. They do not abut one-for-one, and that is
+  // deliberate: several tokens can share a tick (a track opens with `o4` and its first note both at
+  // tick 0), so a group of them has the SAME range and the highlight lights the whole group. What
+  // must hold is that every tick from the first token to the track's end is inside some token's range,
+  // so the highlight never goes blank while the music is still playing.
+  bool covers = true;
+  for (std::size_t i = 0; i < spans.size();) {
+    const int track = spans[i].track;
+    std::int32_t covered = spans[i].startTick;
+    std::size_t j = i;
+    while (j < spans.size() && spans[j].track == track) {
+      if (spans[j].startTick > covered) covers = false;      // a gap in the coverage
+      if (spans[j].endTick > covered) covered = spans[j].endTick;
+      ++j;
+    }
+    const std::int32_t trackEnd = decoded.value.tracks[static_cast<std::size_t>(track)].endTick;
+    if (covered < trackEnd) covers = false;                  // the tail is not covered
+    i = j;
+  }
+  AKSEQ_CHECK(covers);
+  bool nonEmpty = true;
+  for (const auto& span : spans) {
+    if (span.endTick <= span.startTick) nonEmpty = false;
+  }
+  AKSEQ_CHECK(nonEmpty);
+
+  // AND A SIMULTANEOUS GROUP IS LIT TOGETHER, which is the property the first version of this rule
+  // got wrong: track 1 opens with `o4` and `c4` at the same tick, and both must be current there.
+  std::size_t litAtZero = 0;
+  for (const auto& span : spans) {
+    if (span.track == 0 && span.startTick == 0 && span.endTick > 0) ++litAtZero;
+  }
+  AKSEQ_CHECK(litAtZero >= 2);
+
+  // EVERY TRACK THAT HAS TOKENS IS REPRESENTED, so a track cannot silently produce no spans.
+  std::vector<int> tracksSeen;
+  for (const auto& span : spans) {
+    if (tracksSeen.empty() || tracksSeen.back() != span.track) tracksSeen.push_back(span.track);
+  }
+  AKSEQ_CHECK_EQ(tracksSeen.size(), decoded.value.tracks.size());
+
+  if (spans.size() >= 4) {
+    const auto& s = spans[3];
+    std::printf("        span 3: ticks %d..%d  bytes [%zu,%zu) = \"%s\"\n", s.startTick, s.endTick,
+                s.begin, s.end, std::string(text.substr(s.begin, s.end - s.begin)).c_str());
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Every opcode the decoder can produce, round-tripped.
 //
 // The layout is chosen so the walk always terminates and every event lands inside the track:
 //
@@ -937,6 +1059,7 @@ int main() {
   std::printf("test_mml_roundtrip: MML is a view of the sequence model, both ways\n");
 
   testSpellings();
+  testTokenSpans();
   testEveryOpcode();
   testMultiTrackAndJump();
   testCommentsAndHeader();

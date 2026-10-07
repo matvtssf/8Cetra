@@ -43,6 +43,8 @@
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/midi/midi_io.h"
+#include "akseq/sf2/sf2_export.h"
 #include "akseq/text/encoding.h"
 #include "akseq/view/song_layout.h"
 
@@ -191,6 +193,8 @@ struct AppState {
   // clears `statusMessage` at startup, so putting them there meant they were never seen on screen.
   std::string startupNotice;
   RECT exportRect{};  // where the transport's Export button was drawn, so the click matches it
+  RECT exportMidSf2Rect{};
+  RECT importMidRect{};
   RECT undoRect{};
   RECT redoRect{};
   RECT playRect{};    // transport ribbon buttons
@@ -200,6 +204,7 @@ struct AppState {
   bool reverbBypassed = false;
   RECT bpmRect{};     // clickable: the sequence's tempo
   RECT folderRect{};  // clickable: choose the song folder
+  RECT newSongRect{}; // clickable: create a new song
   // The sidebar is TABBED. `sidebarTab` is the single source of truth for which one is showing, so the
   // drawing and the click handling cannot disagree about where a click lands - the same discipline the
   // note helpers follow, for the same reason.
@@ -533,6 +538,20 @@ struct AppState {
   double playTick = 0.0;
 
   HWND list = nullptr;
+
+  // --- the MML tab (docs/14) ---------------------------------------------------------------------
+  // The document and its token spans live in `g_mmlView`, next to the cache that owns them; these are
+  // the parts of its PRESENTATION that are state rather than derivation.
+  int mmlScrollLine = 0;      // first visible text line; the scrollbar and the wheel both move it
+  int mmlScrollMax = 0;       // written on every paint, so the scrollbar cannot promise more rows
+  int mmlVisibleRows = 0;
+  bool mmlEditing = false;    // the Edit toggle: the pane shows the native editor instead of the view
+  std::string mmlEditError;   // the last `fromMml` refusal, shown in the pane rather than swallowed
+  HWND mmlEdit = nullptr;     // the multiline editor, created with the window and hidden until asked
+  HWND mmlScroll = nullptr;   // the vertical scrollbar, same
+  RECT mmlEditButton{};       // the Edit toggle, top right of the pane
+  RECT mmlApplyButton{};      // Apply / Cancel while editing
+  RECT mmlCancelButton{};
 };
 
 AppState g_app;
@@ -1092,14 +1111,27 @@ void showStatus(std::string text);
   return names.substr(0, slash + 1) + "instruments.txt";
 }
 
+[[nodiscard]] std::string instrumentJsonPathFor(const std::string& bankDir) {
+  const std::string names = akseq::config::InstrumentNames::defaultPathFor(bankDir);
+  const std::size_t slash = names.find_last_of("\\/");
+  if (slash == std::string::npos) return "instruments.json";
+  return names.substr(0, slash + 1) + "instruments.json";
+}
+
 // The user's edits, written when they are committed rather than at exit: this is hand-authored data and a
 // crash must not discard it (the same rule the origin field follows).
 bool saveInstrumentModel() {
   if (g_app.instrumentsPath.empty() || g_app.instruments.empty()) return false;
   std::ofstream out(g_app.instrumentsPath, std::ios::binary | std::ios::trunc);
-  if (!out) return false;
-  out << akseq::config::writeManifest(g_app.instruments);
-  return out.good();
+  if (out) {
+    out << akseq::config::writeManifest(g_app.instruments);
+  }
+  const std::string jsonPath = instrumentJsonPathFor(g_app.folder.string());
+  std::ofstream outJson(jsonPath, std::ios::binary | std::ios::trunc);
+  if (outJson) {
+    outJson << akseq::config::writeInstrumentJson(g_app.instruments);
+  }
+  return (out && out.good()) || (outJson && outJson.good());
 }
 
 // BUILD THE MODEL: migrate names.json onto the samples, then OVERLAY the user's manifest on top. The order
@@ -1119,6 +1151,16 @@ void buildInstrumentModel() {
       sample.fineTuneCents = art.fineTuneCents;
     }
   }
+
+  // Load instruments.json if present
+  const std::string jsonPath = instrumentJsonPathFor(g_app.folder.string());
+  std::ifstream inJson(jsonPath, std::ios::binary);
+  if (inJson) {
+    std::string text((std::istreambuf_iterator<char>(inJson)), std::istreambuf_iterator<char>());
+    std::string error;
+    akseq::config::loadInstrumentJson(text, g_app.instruments, &error);
+  }
+
   g_app.instrumentsPath = instrumentModelPathFor(g_app.folder.string());
   std::ifstream in(g_app.instrumentsPath, std::ios::binary);
   if (in) {
@@ -1250,6 +1292,113 @@ void auditionRenderThunk(void* user, std::int16_t* out, std::size_t frames) {
 // Declared here because the subclass loads a song directly, and loadSong is defined later.
 bool loadSong(int index);
 
+// --- the MML view: the document, its token spans, and its line starts, CACHED ------------------
+//
+// WHY A CACHE AND NOT A CALL PER PAINT. `mml::toMml` builds a few hundred kilobytes for a full song
+// (101 The Prelude is ~250 KB), and this tab repaints on the play timer while a song plays - so
+// regenerating it every frame would stall the UI to draw text that has not changed. Only the
+// HIGHLIGHT depends on the playhead, and that is a scan over the spans.
+//
+// THE CACHE IS INVALIDATED EXPLICITLY, wherever the model changes, rather than keyed on a cheap
+// signature: a same-length edit - a pitch, a volume, a pan - changes the text without changing any
+// count, so a signature of sizes would serve stale text after exactly the edits this tab exists for.
+// `mml::toMml` fills the spans from the same pass that writes the text, which is what keeps the
+// highlight from being a second opinion about where a token is.
+struct MmlView {
+  std::string text;
+  std::vector<akseq::mml::MmlTokenSpan> spans;
+  std::vector<std::size_t> lineStarts;  // byte offset of each line, ascending
+};
+
+MmlView g_mmlView;
+
+void invalidateMmlView() {
+  g_mmlView.text.clear();
+  g_mmlView.spans.clear();
+  g_mmlView.lineStarts.clear();
+}
+
+const MmlView& mmlView() {
+  if (!g_mmlView.text.empty() || g_app.seq.tracks.empty()) return g_mmlView;
+  g_mmlView.text = akseq::mml::toMml(g_app.seq, &g_mmlView.spans);
+  g_mmlView.lineStarts.push_back(0);
+  for (std::size_t i = 0; i < g_mmlView.text.size(); ++i) {
+    if (g_mmlView.text[i] == '\n') g_mmlView.lineStarts.push_back(i + 1);
+  }
+  return g_mmlView;
+}
+
+// The line index a byte offset falls on, or -1 when the offset is past the end.
+int lineOfOffset(const MmlView& view, std::size_t offset) {
+  if (view.lineStarts.empty() || offset >= view.text.size()) return -1;
+  const auto it = std::upper_bound(view.lineStarts.begin(), view.lineStarts.end(), offset);
+  return static_cast<int>(it - view.lineStarts.begin()) - 1;
+}
+
+// The editor's own text, as UTF-8.
+std::string mmlEditorText() {
+  if (g_app.mmlEdit == nullptr) return {};
+  const int count = GetWindowTextLengthW(g_app.mmlEdit);
+  if (count <= 0) return {};
+  std::wstring wide(static_cast<std::size_t>(count) + 1, L'\0');
+  const int got = GetWindowTextW(g_app.mmlEdit, wide.data(), count + 1);
+  wide.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                        nullptr, 0, nullptr, nullptr);
+  if (bytes <= 0) return {};
+  std::string out(static_cast<std::size_t>(bytes), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), bytes,
+                      nullptr, nullptr);
+  return out;
+}
+
+void leaveMmlEdit(bool apply);
+
+// Turn the pane into the editor, seeded with exactly the text the view is showing - the same string
+// whose token spans the highlight uses, so a composer is editing the thing they were looking at.
+void enterMmlEdit() {
+  if (g_app.mmlEdit == nullptr || g_app.seq.tracks.empty()) return;
+  const MmlView& view = mmlView();
+  if (view.text.empty()) return;
+  SetWindowTextW(g_app.mmlEdit, toWide(view.text).c_str());
+  g_app.mmlEditing = true;
+  g_app.mmlEditError.clear();
+  ShowWindow(g_app.mmlEdit, SW_SHOW);
+  SetFocus(g_app.mmlEdit);
+  InvalidateRect(g_app.window, nullptr, FALSE);
+}
+
+// Apply parses the text back over the CURRENT sequence and its image. It is not a text save: the MML
+// is a view, so accepting the text means adopting the model it describes. `fromMml` refuses anything
+// that would move a byte - an inserted note, a deleted rest, a re-timed duration - because AKAO's
+// loops and jumps are relative offsets and a width change silently invalidates every one after it, so
+// a refusal is shown to the user here rather than swallowed.
+void leaveMmlEdit(bool apply) {
+  if (!apply) {
+    g_app.mmlEditing = false;
+    g_app.mmlEditError.clear();
+    if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
+    InvalidateRect(g_app.window, nullptr, FALSE);
+    return;
+  }
+  const std::string text = mmlEditorText();
+  auto parsed = akseq::mml::fromMml(text, g_app.seq, g_app.flattened);
+  if (!parsed.ok()) {
+    g_app.mmlEditError = std::string(akseq::base::codeName(parsed.error.code)) + ": " +
+                         parsed.error.detail;
+    InvalidateRect(g_app.window, nullptr, FALSE);
+    return;
+  }
+  g_app.undo.commit(g_app.seq, "mml edit", g_app.velocities);
+  g_app.seq = std::move(parsed.value);
+  g_app.mmlEditing = false;
+  g_app.mmlEditError.clear();
+  if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
+  invalidateMmlView();
+  rebuildFromModel();
+  InvalidateRect(g_app.window, nullptr, FALSE);
+}
+
 WNDPROC g_listOldProc = nullptr;
 
 LRESULT CALLBACK listProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1373,7 +1522,8 @@ bool loadSong(int index) {
   }
 
   g_app.seq = std::move(decoded.value);
-
+  // The MML document is derived from THIS sequence, so it is stale the moment the song changes.
+  invalidateMmlView();
   // The song's own title, if it declares one. Tag TEXT is not UTF-8 by default: the PSF spec says the
   // system code page unless the file carries `utf8=1`, and historical files are Shift-JIS. Reading
   // those bytes as UTF-8 is what produced mojibake, so the decision goes through akseq::text.
@@ -1504,6 +1654,7 @@ void layoutSidebar(HWND hwnd) {
     const int bodyLeft = kSidebarWidth + 12;
     const int buttonTop = kHeaderHeight + 8;
     g_app.folderRect = RECT{bodyLeft, buttonTop, bodyLeft + 190, buttonTop + 28};
+    g_app.newSongRect = RECT{bodyLeft + 190 + 8, buttonTop, bodyLeft + 190 + 8 + 120, buttonTop + 28};
     const int listTop = buttonTop + 28 + 10;
     const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
     const int width = std::max(mid - kSidebarWidth - 20, 80);
@@ -1516,6 +1667,7 @@ void layoutSidebar(HWND hwnd) {
   // Any other tab: the button is not ours to draw, and an EMPTY-INVERTED rectangle cannot be hit. A
   // {0,0,0,0} one would be, by a click at the origin.
   g_app.folderRect = RECT{0, 0, -1, -1};
+  g_app.newSongRect = RECT{0, 0, -1, -1};
 
   if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
     // ONE COLUMN: THE LIST IN THE SIDEBAR, THE VIEW IN THE BODY.
@@ -1923,6 +2075,10 @@ int tickAtArrangementX(int x) {
 // Rebuild everything that depends on the model. Split from the undo bookkeeping so undoing can
 // reuse it without recording a new history entry (which would make undo itself undoable, forever).
 void rebuildFromModel() {
+  // THE MML VIEW IS DERIVED FROM THE MODEL, so it dies with the model. Invalidated here rather than
+  // from a size signature on the sequence: a same-length edit - a pitch, a volume - changes the text
+  // without changing a single count.
+  invalidateMmlView();
   // Keep the audio device alive across a rebuild.
   //
   // Replacing the Player means stopping the device first, because its render callback holds a pointer
@@ -2540,6 +2696,346 @@ void exportWav() {
                 seconds - 60.0 * (static_cast<int>(seconds) / 60));
   showStatus(akseq::loc::tr("status.wav.wrote",
                             {{"file", out.filename().string()}, {"size", size}, {"length", length}}));
+}
+
+std::optional<fs::path> pickOpenMidi(HWND owner) {
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dialog)))) {
+    return std::nullopt;
+  }
+  std::optional<fs::path> chosen;
+  COMDLG_FILTERSPEC filter[] = {
+      {L"MIDI files (*.mid;*.midi)", L"*.mid;*.midi"},
+      {L"All files (*.*)", L"*.*"}};
+  dialog->SetFileTypes(2, filter);
+  dialog->SetDefaultExtension(L"mid");
+  if (SUCCEEDED(dialog->Show(owner))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        chosen = fs::path(path);
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  return chosen;
+}
+
+std::optional<fs::path> pickSaveMidi(HWND owner, const wchar_t* defaultName) {
+  IFileSaveDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dialog)))) {
+    return std::nullopt;
+  }
+  std::optional<fs::path> chosen;
+  COMDLG_FILTERSPEC filter[] = {
+      {L"MIDI files (*.mid)", L"*.mid"},
+      {L"All files (*.*)", L"*.*"}};
+  dialog->SetFileTypes(2, filter);
+  dialog->SetDefaultExtension(L"mid");
+  if (defaultName != nullptr && *defaultName != L'\0') {
+    dialog->SetFileName(defaultName);
+  }
+  if (SUCCEEDED(dialog->Show(owner))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dialog->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        chosen = fs::path(path);
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
+  }
+  dialog->Release();
+  return chosen;
+}
+
+void exportMidSf2(HWND owner) {
+  if (!g_app.loaded) {
+    showStatus("Nothing to export: load or create a song first");
+    return;
+  }
+  const std::wstring defaultName =
+      toWide((g_app.sourcePath.empty() ? "song" : g_app.sourcePath.stem().string()) + ".mid");
+  auto chosen = pickSaveMidi(owner, defaultName.c_str());
+  if (!chosen) {
+    showStatus("Export cancelled");
+    return;
+  }
+  fs::path midPath = *chosen;
+  if (midPath.extension().empty()) midPath.replace_extension(".mid");
+  fs::path sf2Path = midPath;
+  sf2Path.replace_extension(".sf2");
+
+  std::string err;
+  if (!akseq::midi::exportMidi(midPath.string(), g_app.seq, g_app.instruments, &g_app.velocities, &err)) {
+    showStatus("Export MID failed: " + err);
+    return;
+  }
+  if (g_app.bank) {
+    if (!akseq::sf2::exportSf2(sf2Path.string(), *g_app.bank, g_app.instruments, &err)) {
+      showStatus("Exported MID, but SF2 failed: " + err);
+      return;
+    }
+    showStatus("Exported " + midPath.filename().string() + " and " + sf2Path.filename().string());
+  } else {
+    showStatus("Exported " + midPath.filename().string() + " (no bank loaded for SF2)");
+  }
+}
+
+void importMidi(HWND owner) {
+  auto chosen = pickOpenMidi(owner);
+  if (!chosen) {
+    showStatus("Import cancelled");
+    return;
+  }
+
+  if (!g_app.bank) {
+    for (const auto& songPath : g_app.songs) {
+      if (auto chain = akseq::psf::loadChain(songPath); chain.ok()) {
+        if (auto prog = akseq::psf::flatten(chain.value); prog.ok()) {
+          if (auto found = akseq::play::AkaoBank::find(prog.value.image)) {
+            g_app.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+            break;
+          }
+        }
+      }
+    }
+  }
+  buildInstrumentModel();
+
+  std::string err;
+  akseq::codec::akao::Sequence importedSeq;
+  if (!akseq::midi::importMidi(chosen->string(), importedSeq, g_app.instruments, &err)) {
+    showStatus("MIDI import failed: " + err);
+    return;
+  }
+
+  g_app.seq = std::move(importedSeq);
+  g_app.songTitle = chosen->stem().string();
+  g_app.songTitleRaw = chosen->stem().string();
+  g_app.sourcePath = *chosen;
+  g_app.current = -1;
+  g_app.loaded = true;
+  g_app.dirty = true;
+  g_app.playbackSeconds = 0.0;
+  g_app.fadeSeconds = 0.0;
+  for (int t = 0; t < 64; ++t) {
+    g_app.trackGain[t] = -1;
+    g_app.trackPan[t] = -1;
+  }
+  g_app.mutedMask = 0;
+  g_app.soloTrack = -1;
+  g_app.selectedTrack = 0;
+  g_app.scrollX = 0;
+  g_app.scrollY = 0;
+  g_app.playTick = 0.0;
+
+  PianoRollOptions options;
+  options.title = g_app.songTitle;
+  g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
+  rebuildArrangement(g_app.songTitle);
+  rebuildFromModel();
+  g_app.undo.reset(g_app.seq, g_app.velocities);
+  showStatus("Imported MIDI: " + chosen->filename().string() + " (" +
+             std::to_string(g_app.seq.noteCount) + " notes)");
+}
+
+struct NewSongDialogState {
+  HWND combo = nullptr;
+  bool selected = false;
+};
+
+static LRESULT CALLBACK NewSongDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  NewSongDialogState* state =
+      reinterpret_cast<NewSongDialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_CREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+      state = reinterpret_cast<NewSongDialogState*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
+
+      HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+      HWND lbl = CreateWindowExW(0, L"STATIC", L"Select output music system driver:",
+                                 WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 16, 360, 20,
+                                 hwnd, nullptr, cs->hInstance, nullptr);
+      SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+      HWND combo = CreateWindowExW(
+          0, L"COMBOBOX", L"",
+          WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST, 20, 44, 345, 200,
+          hwnd, reinterpret_cast<HMENU>(101), cs->hInstance, nullptr);
+      SendMessageW(combo, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+      state->combo = combo;
+
+      const wchar_t* drivers[] = {
+          L"Final Fantasy IV (Future Date)",
+          L"Final Fantasy V (Future Date)",
+          L"Final Fantasy VI (Future Date)",
+          L"Chrono Trigger (Future Date)",
+          L"Final Fantasy VII",
+          L"Final Fantasy VIII (Future Date)"
+      };
+
+      for (int i = 0; i < 6; ++i) {
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(drivers[i]));
+      }
+      // Final Fantasy VII is index 4
+      SendMessageW(combo, CB_SETCURSEL, 4, 0);
+
+      HWND btnOk = CreateWindowExW(
+          0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+          180, 88, 85, 26, hwnd, reinterpret_cast<HMENU>(IDOK), cs->hInstance, nullptr);
+      SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+      HWND btnCancel = CreateWindowExW(
+          0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+          280, 88, 85, 26, hwnd, reinterpret_cast<HMENU>(IDCANCEL), cs->hInstance, nullptr);
+      SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+      return 0;
+    }
+    case WM_COMMAND: {
+      int id = LOWORD(wParam);
+      if (id == IDOK) {
+        int sel = static_cast<int>(SendMessageW(state->combo, CB_GETCURSEL, 0, 0));
+        if (sel == 4) {  // Final Fantasy VII
+          state->selected = true;
+          DestroyWindow(hwnd);
+        } else {
+          MessageBoxW(hwnd,
+                      L"This music system driver is planned for a future date.\nOnly Final Fantasy VII is currently available.",
+                      L"Music System Driver", MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+      } else if (id == IDCANCEL) {
+        DestroyWindow(hwnd);
+        return 0;
+      }
+      break;
+    }
+    case WM_CLOSE:
+      DestroyWindow(hwnd);
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void createNewSong() {
+  g_app.seq = akseq::codec::akao::Sequence{};
+  g_app.seq.ppqn = akseq::codec::akao::kPpqn;
+  g_app.seq.tracks.resize(16);
+
+  // Initialize track 0 with default tempo (120 BPM)
+  akseq::codec::akao::Event tempo;
+  tempo.tick = 0;
+  tempo.opcode = 0xE8;
+  tempo.category = akseq::codec::akao::Category::Tempo;
+  tempo.mnemonic = "Tempo";
+  std::uint16_t period = 25800;  // 120 bpm
+  tempo.raw = {static_cast<std::uint8_t>(period & 0xFF),
+               static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
+  g_app.seq.tracks[0].events.push_back(tempo);
+
+  // Ensure bank is loaded if not already
+  if (!g_app.bank) {
+    for (const auto& songPath : g_app.songs) {
+      if (auto chain = akseq::psf::loadChain(songPath); chain.ok()) {
+        if (auto prog = akseq::psf::flatten(chain.value); prog.ok()) {
+          if (auto found = akseq::play::AkaoBank::find(prog.value.image)) {
+            g_app.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  buildInstrumentModel();
+
+  g_app.songTitle = "New Song";
+  g_app.songTitleRaw = "New Song";
+  g_app.playbackSeconds = 180.0;
+  g_app.fadeSeconds = 10.0;
+  g_app.current = -1;
+  g_app.sourcePath = g_app.folder / "New Song.minipsf";
+
+  for (int t = 0; t < 64; ++t) {
+    g_app.trackGain[t] = -1;
+    g_app.trackPan[t] = -1;
+  }
+  g_app.mutedMask = 0;
+  g_app.soloTrack = -1;
+  g_app.selectedTrack = 0;
+  g_app.loaded = true;
+  g_app.dirty = false;
+  g_app.scrollX = 0;
+  g_app.scrollY = 0;
+  g_app.playTick = 0.0;
+
+  PianoRollOptions options;
+  options.title = "New Song";
+  g_app.layout = akseq::view::buildPianoRollLayout(g_app.seq, options);
+  rebuildArrangement("New Song");
+  rebuildFromModel();
+  g_app.undo.reset(g_app.seq, g_app.velocities);
+  showStatus("Created new song (Final Fantasy VII driver)");
+  InvalidateRect(g_app.window, nullptr, FALSE);
+}
+
+void onNewSong(HWND owner) {
+  static bool registered = false;
+  static const wchar_t* kClassName = L"AkaoNewSongDlg";
+  HINSTANCE hInst = GetModuleHandleW(nullptr);
+  if (!registered) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = NewSongDlgProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = kClassName;
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassExW(&wc);
+    registered = true;
+  }
+
+  RECT rcOwner{};
+  GetWindowRect(owner, &rcOwner);
+  const int w = 400;
+  const int h = 160;
+  const int x = rcOwner.left + (rcOwner.right - rcOwner.left - w) / 2;
+  const int y = rcOwner.top + (rcOwner.bottom - rcOwner.top - h) / 2;
+
+  NewSongDialogState state;
+  HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, kClassName, L"New Song - Music System Driver",
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+                             x, y, w, h, owner, nullptr, hInst, &state);
+  if (!dlg) return;
+
+  EnableWindow(owner, FALSE);
+  SetWindowPos(dlg, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+
+  MSG msg;
+  while (IsWindow(dlg) && GetMessageW(&msg, nullptr, 0, 0)) {
+    if (IsDialogMessageW(dlg, &msg)) continue;
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+
+  EnableWindow(owner, TRUE);
+  SetActiveWindow(owner);
+  SetFocus(owner);
+
+  if (state.selected) {
+    createNewSong();
+  }
 }
 
 void undoEdit() {
@@ -4083,6 +4579,16 @@ void drawApp(HWND hwnd, HDC target) {
       DrawTextW(target, toWide(akseq::loc::tr("action.folder")).c_str(), -1, &lr,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
+    {
+      HBRUSH nb = CreateSolidBrush(RGB(44, 62, 84));
+      FillRect(target, &g_app.newSongRect, nb);
+      DeleteObject(nb);
+      SetTextColor(target, RGB(206, 224, 250));
+      RECT lr{g_app.newSongRect.left + 8, g_app.newSongRect.top, g_app.newSongRect.right - 8,
+              g_app.newSongRect.bottom};
+      DrawTextW(target, toWide(akseq::loc::tr("action.newSong")).c_str(), -1, &lr,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
     RECT bounds{};
     GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &bounds);
     const int bottom = std::max(
@@ -4314,7 +4820,7 @@ void drawApp(HWND hwnd, HDC target) {
 
   // --- two-pane arrangement view (docs/09) ----------------------------------
   if (g_app.sidebarTab == 3) {
-    // THE MML TAB. A VIEW OF THE LOADED SEQUENCE, generated from the model on every paint.
+    // THE MML TAB: a view of the loaded sequence, and the token under the playhead highlighted.
     //
     // It is generated and never stored because AKAO VERSION_1_0 contains no MML text at all - the
     // format is binary, 0x00-0x99 note bytes and 0xA0-0xFF opcodes (docs/13 16.1, docs/14). So there
@@ -4322,37 +4828,170 @@ void drawApp(HWND hwnd, HDC target) {
     // the piano roll and the effect lanes read, which is what makes the text a view rather than a
     // second copy of the song.
     //
-    // READ-ONLY THIS ROUND. Editing means `mml::fromMml`, which exists and round-trips (90 of 90
-    // songs, tests/mml_roundtrip.cpp) but refuses a WIDTH-changing edit - inserting, deleting or
-    // re-timing - because that moves every byte after it and the format addresses its loops and jumps
-    // with relative offsets. Wiring an editor onto a surface that must reject some keystrokes is a UI
-    // decision nobody has made yet, so this shows the text and says so.
+    // THE HIGHLIGHT IS NOT A SECOND OPINION ABOUT WHERE A TOKEN IS. `toMml` fills the token spans
+    // from the same pass that writes the characters, so the byte range and the text cannot disagree;
+    // this function only turns a byte range into a rectangle. The row highlighting rule is the
+    // engine's too: a token is current from its own first event's tick to the NEXT token's, so the
+    // spans tile each track and exactly one is lit per track at any playhead tick - which is what
+    // "the MML that is playing" means when several tracks sound at once.
+    //
+    // READ-ONLY. Editing means `mml::fromMml`, which exists and round-trips (90 of 90 songs,
+    // tests/mml_roundtrip.cpp) but refuses a WIDTH-changing edit - inserting, deleting or re-timing -
+    // because that moves every byte after it and the format addresses its loops and jumps with
+    // relative offsets. An editor that must reject some keystrokes, on a surface with a moving
+    // highlight, is a UI decision nobody has made yet.
     RECT pane{};
     GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &pane);
-    // `mmlBody`, NOT `body`: this function already has a `body` (the panel background) and the note at
-    // line 4169 records that a `body` hiding another `body` has cost this project a fill painting over
-    // the wrong rectangle before.
+    // `mmlBody`, NOT `body`: this function already has a `body` (the panel background) and the note
+    // elsewhere in it records that a `body` hiding another `body` has cost this project a fill
+    // painting over the wrong rectangle before.
     RECT mmlBody{kSidebarWidth + 24, kHeaderHeight + 24, pane.right - 24, pane.bottom - 24};
-    const std::string mmlText = akseq::mml::toMml(g_app.seq);
     if (mmlBody.right > mmlBody.left && mmlBody.bottom > mmlBody.top) {
       HBRUSH mmlBg = CreateSolidBrush(RGB(21, 24, 31));
       FillRect(target, &mmlBody, mmlBg);
       DeleteObject(mmlBg);
       SetBkMode(target, TRANSPARENT);
-      if (mmlText.empty()) {
-        SetTextColor(target, RGB(150, 158, 176));
-        DrawTextW(target, toWide(akseq::loc::tr("mml.nosong")).c_str(), -1, &mmlBody,
-                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+      // A BUTTON ROW AT THE TOP OF THE PANE. `Edit` turns the pane into the editor; while editing,
+      // `Apply` parses the text back into the sequence and `Cancel` throws the text away. Laid out and
+      // hit-tested from the same rectangles, so a click cannot land somewhere the paint did not draw.
+      const int kMmlButtonH = 24;
+      const int kMmlButtonW = 78;
+      const auto button = [&](RECT& out, int rightEdge, const char* key, bool emphasised) {
+        out = RECT{rightEdge - kMmlButtonW, mmlBody.top, rightEdge, mmlBody.top + kMmlButtonH - 4};
+        HBRUSH fill = CreateSolidBrush(emphasised ? RGB(58, 74, 104) : RGB(38, 43, 55));
+        FillRect(target, &out, fill);
+        DeleteObject(fill);
+        SetTextColor(target, emphasised ? RGB(226, 232, 242) : RGB(176, 186, 204));
+        RECT label = out;
+        DrawTextW(target, toWide(akseq::loc::tr(key)).c_str(), -1, &label,
+                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        return out.left - 8;
+      };
+      if (g_app.mmlEditing) {
+        int edge = mmlBody.right;
+        edge = button(g_app.mmlCancelButton, edge, "mml.cancel", false);
+        edge = button(g_app.mmlApplyButton, edge, "mml.apply", true);
+        g_app.mmlEditButton = RECT{0, 0, 0, 0};
       } else {
-        // The document is column-aligned by design (96-column wrapping in `mml.cpp`), so it is drawn in
-        // a fixed-pitch face - in a proportional one the wrapped control lines stop lining up.
+        g_app.mmlEditButton = RECT{mmlBody.right - kMmlButtonW, mmlBody.top, mmlBody.right,
+                                   mmlBody.top + kMmlButtonH - 4};
+        RECT discard{};
+        button(discard, mmlBody.right, "mml.edit", false);
+        g_app.mmlEditButton = discard;
+        g_app.mmlApplyButton = RECT{0, 0, 0, 0};
+        g_app.mmlCancelButton = RECT{0, 0, 0, 0};
+      }
+
+      const MmlView& view = mmlView();
+      if (view.text.empty()) {
+        if (g_app.mmlScroll != nullptr) ShowWindow(g_app.mmlScroll, SW_HIDE);
+        if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
+        SetTextColor(target, RGB(150, 158, 176));
+        RECT empty{mmlBody.left, mmlBody.top + kMmlButtonH, mmlBody.right, mmlBody.bottom};
+        DrawTextW(target, toWide(akseq::loc::tr("mml.nosong")).c_str(), -1, &empty,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      } else if (g_app.mmlEditing) {
+        // THE EDITOR IS A REAL EDIT CONTROL, placed over the text area rather than drawn into it: a
+        // caret, a selection, the usual keys and the wheel all come from the platform, and none of
+        // them can disagree with what the model would be given on Apply.
+        if (g_app.mmlScroll != nullptr) ShowWindow(g_app.mmlScroll, SW_HIDE);
+        if (g_app.mmlEdit != nullptr) {
+          const int top = mmlBody.top + kMmlButtonH + 4;
+          SetWindowPos(g_app.mmlEdit, HWND_TOP, mmlBody.left, top, mmlBody.right - mmlBody.left,
+                       mmlBody.bottom - top, SWP_SHOWWINDOW);
+        }
+        if (!g_app.mmlEditError.empty()) {
+          SetTextColor(target, RGB(255, 150, 150));
+          RECT err{mmlBody.left, mmlBody.bottom - 18, mmlBody.right, mmlBody.bottom};
+          DrawTextW(target, toWide(g_app.mmlEditError).c_str(), -1, &err,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        }
+      } else {
+        if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
         HFONT mmlFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                     FIXED_PITCH, L"Consolas");
         HGDIOBJ previousFont = SelectObject(target, mmlFont);
-        SetTextColor(target, RGB(198, 206, 222));
-        DrawTextW(target, toWide(mmlText).c_str(), -1, &mmlBody,
-                  DT_LEFT | DT_TOP | DT_NOPREFIX | DT_WORDBREAK);
+        TEXTMETRICW metrics{};
+        GetTextMetricsW(target, &metrics);
+        const int cellW = metrics.tmAveCharWidth > 0 ? metrics.tmAveCharWidth : 7;
+        const int lineH = metrics.tmHeight + 1;
+
+        const int textTop = mmlBody.top + kMmlButtonH + 4;
+        const std::size_t totalLines = view.lineStarts.size() > 0 ? view.lineStarts.size() - 1 : 0;
+        const int visible = static_cast<int>((mmlBody.bottom - textTop) / lineH);
+        g_app.mmlVisibleRows = visible;
+        g_app.mmlScrollMax =
+            totalLines > static_cast<std::size_t>(visible) ? static_cast<int>(totalLines) - visible : 0;
+        if (g_app.mmlScrollLine > g_app.mmlScrollMax) g_app.mmlScrollLine = g_app.mmlScrollMax;
+        if (g_app.mmlScrollLine < 0) g_app.mmlScrollLine = 0;
+
+        // THE SCROLLBAR, a real control beside the text. Its page is the visible rows and its range is
+        // every row, so dragging it and the wheel move the same number.
+        if (g_app.mmlScroll != nullptr) {
+          SCROLLINFO si{};
+          si.cbSize = sizeof(si);
+          si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+          si.nMin = 0;
+          si.nMax = totalLines > 0 ? static_cast<int>(totalLines) - 1 : 0;
+          si.nPage = static_cast<UINT>(visible > 0 ? visible : 1);
+          si.nPos = g_app.mmlScrollLine;
+          SetScrollInfo(g_app.mmlScroll, SB_CTL, &si, TRUE);
+          if (g_app.mmlScrollMax > 0) {
+            SetWindowPos(g_app.mmlScroll, HWND_TOP, mmlBody.right - 14, textTop, 14,
+                         mmlBody.bottom - textTop, SWP_SHOWWINDOW);
+          } else {
+            ShowWindow(g_app.mmlScroll, SW_HIDE);
+          }
+        }
+        const int textRight = mmlBody.right - (g_app.mmlScrollMax > 0 ? 18 : 0);
+
+        // WHICH TOKENS ARE CURRENT. `playTick` is the app's own playhead, the same number the
+        // transport readout and the piano roll use - so the highlight stops moving when playback does.
+        const std::int32_t tick = static_cast<std::int32_t>(g_app.playTick);
+        const auto rowOf = [&](std::size_t begin) {
+          const int line = lineOfOffset(view, begin);
+          return line < 0 ? -1 : line - g_app.mmlScrollLine;
+        };
+        for (const akseq::mml::MmlTokenSpan& span : view.spans) {
+          if (tick < span.startTick || tick >= span.endTick) continue;
+          const int row = rowOf(span.begin);
+          if (row < 0 || row >= visible) continue;
+          const std::size_t lineIndex = static_cast<std::size_t>(row + g_app.mmlScrollLine);
+          // A token never spans two lines: the emitter wraps BETWEEN tokens, never inside one. The
+          // clamp is belt to that brace, so a future wrap change cannot paint a rectangle off the pane.
+          const std::size_t lineEnd = view.lineStarts[lineIndex + 1];
+          const std::size_t stop =
+              span.end < lineEnd ? span.end : (lineEnd > span.begin ? lineEnd - 1 : span.begin);
+          if (stop <= span.begin) continue;
+          const std::size_t col = span.begin - view.lineStarts[lineIndex];
+          // Bright enough to be seen at a glance against the pane (21,24,31) WITHOUT becoming a second
+          // colour scheme: the token's own text is drawn on top in the same light grey, so the bar
+          // reads as "this is where the playhead is" rather than as a different kind of token.
+          RECT bar{mmlBody.left + static_cast<int>(col) * cellW, textTop + row * lineH,
+                   mmlBody.left + static_cast<int>(col + (stop - span.begin)) * cellW,
+                   textTop + (row + 1) * lineH};
+          HBRUSH lit = CreateSolidBrush(RGB(64, 92, 138));
+          FillRect(target, &bar, lit);
+          DeleteObject(lit);
+        }
+        // THE TEXT AFTER THE BARS, so a highlight never covers the token it is highlighting. Only the
+        // visible rows are touched: a full song is a few thousand lines and drawing them all to clip
+        // them away is what the scrollbar exists to avoid.
+        for (int row = 0; row < visible; ++row) {
+          const std::size_t line = static_cast<std::size_t>(row + g_app.mmlScrollLine);
+          if (line + 1 >= view.lineStarts.size()) break;
+          const std::size_t begin = view.lineStarts[line];
+          std::size_t end = view.lineStarts[line + 1];
+          if (end > begin && view.text[end - 1] == '\n') --end;
+          const int y = textTop + row * lineH;
+          RECT clip{mmlBody.left, y, textRight, y + lineH};
+          SetTextColor(target, RGB(198, 206, 222));
+          const std::wstring wide = toWide(view.text.substr(begin, end - begin));
+          ExtTextOutW(target, mmlBody.left, y, ETO_CLIPPED, &clip, wide.c_str(),
+                      static_cast<UINT>(wide.size()), nullptr);
+        }
         SelectObject(target, previousFont);
         DeleteObject(mmlFont);
       }
@@ -5279,6 +5918,12 @@ void drawApp(HWND hwnd, HDC target) {
   g_app.wavRect = drawButton(buttonRight, 92, toWide(akseq::loc::tr("action.exportWav")).c_str(),
                              g_app.loaded, RGB(44, 62, 84), RGB(206, 224, 250));
   buttonRight = g_app.wavRect.left - buttonGap;
+  g_app.exportMidSf2Rect = drawButton(buttonRight, 116, toWide(akseq::loc::tr("action.exportMidSf2")).c_str(),
+                                      g_app.loaded, RGB(44, 62, 84), RGB(206, 224, 250));
+  buttonRight = g_app.exportMidSf2Rect.left - buttonGap;
+  g_app.importMidRect = drawButton(buttonRight, 92, toWide(akseq::loc::tr("action.importMid")).c_str(),
+                                   true, RGB(44, 62, 84), RGB(206, 224, 250));
+  buttonRight = g_app.importMidRect.left - buttonGap;
   g_app.redoRect = drawButton(buttonRight, 62, toWide(akseq::loc::tr("action.redo")).c_str(), g_app.undo.canRedo(), RGB(44, 48, 62),
                               RGB(205, 214, 232));
   buttonRight = g_app.redoRect.left - buttonGap;
@@ -5823,6 +6468,32 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                                    DEFAULT_PITCH, uiFace());
       SendMessageW(g_app.list, WM_SETFONT, reinterpret_cast<WPARAM>(listFont), TRUE);
 
+      // THE MML PANE'S OWN CONTROLS, created once and hidden until the tab needs them.
+      //
+      // A REAL SCROLLBAR RATHER THAN A DRAWN ONE. The pane can hold a few hundred lines for a full
+      // song, so it needs a scrollbar a user can drag, page and click - and the native control gives
+      // all three, plus the wheel contract, without a hit-test of my own that would drift from the
+      // drawing. The EDIT control is the same bargain for editing: a composer gets a caret, selection
+      // and the usual keys for free, and this app keeps its custom renderer for the READ view, where
+      // the playhead highlight lives.
+      g_app.mmlScroll = CreateWindowExW(
+          0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT | WS_CLIPSIBLINGS, 0, 0, 16, 100, hwnd,
+          reinterpret_cast<HMENU>(3), nullptr, nullptr);
+      g_app.mmlEdit = CreateWindowExW(
+          WS_EX_CLIENTEDGE, L"EDIT", L"",
+          WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
+              ES_WANTRETURN | ES_NOHIDESEL | WS_CLIPSIBLINGS,
+          0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(4), nullptr, nullptr);
+      HFONT mmlMonoFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                      FIXED_PITCH, L"Consolas");
+      if (g_app.mmlEdit != nullptr) {
+        SendMessageW(g_app.mmlEdit, WM_SETFONT, reinterpret_cast<WPARAM>(mmlMonoFont), TRUE);
+        // The editor takes the tab key, so a `#track` line cannot be indented by accident and focus
+        // cannot escape the control by keyboard while a composer is typing.
+        SendMessageW(g_app.mmlEdit, EM_SETLIMITTEXT, 0, 0);
+      }
+
       // One filler for all three tabs. This used to fill the list directly, which is how a tab switch
       // could leave the previous tab's rows on screen: two places writing one control.
       if (!g_app.songs.empty()) {
@@ -5963,6 +6634,34 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         g_app.adsrField = -1;
         g_app.adsrTyping = false;
         g_app.adsrEntry.clear();
+      }
+      // THE MML PANE'S OWN BUTTONS. Tested before the panes for the same reason the effect rack is:
+      // they are painted over the pane, so a click on one must not also fall through to whatever the
+      // pane would have done with it. `Edit` opens the editor, `Apply` adopts the text and `Cancel`
+      // throws it away; the rectangles come from the paint, so a click cannot land on a button that
+      // was not drawn.
+      if (g_app.sidebarTab == 3) {
+        const auto hits = [&](const RECT& r) {
+          return r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        };
+        if (hits(g_app.mmlEditButton)) {
+          enterMmlEdit();
+          return 0;
+        }
+        if (hits(g_app.mmlApplyButton)) {
+          leaveMmlEdit(true);
+          return 0;
+        }
+        if (hits(g_app.mmlCancelButton)) {
+          leaveMmlEdit(false);
+          return 0;
+        }
+        // THE PANE SWALLOWS EVERY OTHER PRESS. It covers the client area on this tab, so nothing behind
+        // it is visible, and a press that fell through to the arrangement or the roll would edit a song
+        // the user cannot see - the same rule the effect rack and the reverb badge follow for being
+        // painted over the panes. While the editor is open its own control takes the clicks, so this
+        // only ever sees presses on the read view.
+        return 0;
       }
       // THE RACK AND THE REVERB BADGE ARE TESTED FIRST. They are painted LAST, over the panes, so a click
       // on one of them must not also fall through to the note or the lane underneath it - the rule the
@@ -6304,6 +7003,16 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      if (hit(g_app.exportMidSf2Rect)) {
+        exportMidSf2(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      if (hit(g_app.importMidRect)) {
+        importMidi(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
       if (hit(g_app.exportRect)) {
         // No guard here on purpose: exportEdited() already refuses when the song is unedited and says
         // so with status.export.nothing. Adding a second copy of that condition in the handler would
@@ -6417,6 +7126,10 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       }
       if (hit(g_app.folderRect)) {
         chooseFolder(hwnd);
+        return 0;
+      }
+      if (hit(g_app.newSongRect)) {
+        onNewSong(hwnd);
         return 0;
       }
       if (hit(g_app.bpmRect)) {
@@ -6895,6 +7608,36 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       }
       return 0;
 
+    // THE MML PANE'S SCROLLBAR. It is a real child control, so the parent receives its notifications
+    // here with the control's own HWND in `lParam` - which is how a scrollbar in any of the other panes
+    // (the listbox, for one) would arrive. Matching on the HWND keeps the two apart.
+    case WM_VSCROLL: {
+      if (g_app.mmlScroll != nullptr && reinterpret_cast<HWND>(lParam) == g_app.mmlScroll) {
+        SCROLLINFO si{};
+        si.cbSize = sizeof(si);
+        si.fMask = SIF_TRACKPOS;
+        GetScrollInfo(g_app.mmlScroll, SB_CTL, &si);
+        int line = g_app.mmlScrollLine;
+        switch (LOWORD(wParam)) {
+          case SB_LINEUP: line -= 1; break;
+          case SB_LINEDOWN: line += 1; break;
+          case SB_PAGEUP: line -= g_app.mmlVisibleRows > 1 ? g_app.mmlVisibleRows - 1 : 1; break;
+          case SB_PAGEDOWN: line += g_app.mmlVisibleRows > 1 ? g_app.mmlVisibleRows - 1 : 1; break;
+          case SB_THUMBTRACK:
+          case SB_THUMBPOSITION: line = si.nTrackPos; break;
+          default: return 0;
+        }
+        if (line < 0) line = 0;
+        if (line > g_app.mmlScrollMax) line = g_app.mmlScrollMax;
+        if (line != g_app.mmlScrollLine) {
+          g_app.mmlScrollLine = line;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
+      break;
+    }
+
     case WM_MOUSEWHEEL: {
       const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
       const int steps = delta / WHEEL_DELTA;
@@ -6903,6 +7646,22 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       POINT cursor{static_cast<LONG>(static_cast<short>(LOWORD(lParam))),
                    static_cast<LONG>(static_cast<short>(HIWORD(lParam)))};
       ScreenToClient(hwnd, &cursor);
+      // THE MML PANE SCROLLS ITS OWN TEXT, and it is checked first because on its tab it covers the
+      // client area: a wheel over it must not move the arrangement behind it. The panes are never both
+      // visible, so the pointer is the only thing that says which one the user means.
+      if (g_app.sidebarTab == 3 && !g_app.mmlEditing) {
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const int textTop = kHeaderHeight + 24 + 28;
+        if (cursor.x >= kSidebarWidth + 24 && cursor.x < client.right - 24 && cursor.y >= textTop &&
+            cursor.y < client.bottom - 24) {
+          g_app.mmlScrollLine -= steps * 3;
+          if (g_app.mmlScrollLine < 0) g_app.mmlScrollLine = 0;
+          if (g_app.mmlScrollLine > g_app.mmlScrollMax) g_app.mmlScrollLine = g_app.mmlScrollMax;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       const bool overArrangement =
           cursor.y >= g_app.arrangementPane.top && cursor.y < g_app.arrangementPane.bottom &&
           cursor.x >= g_app.arrangementPane.left;
@@ -7119,6 +7878,27 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           if (!g_app.tempoEntry.empty()) g_app.tempoEntry.pop_back();
         }
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      // THE MML PANE PAGES WITH THE KEYBOARD, not only with the scrollbar and the wheel. A few hundred
+      // lines is a document, and Page/Home/End are what a user tries on a document; the scrollbar
+      // alone would leave the pane the one surface in the app that only answers the mouse.
+      if (g_app.sidebarTab == 3 && !g_app.mmlEditing &&
+          (wParam == VK_NEXT || wParam == VK_PRIOR || wParam == VK_HOME || wParam == VK_END)) {
+        const int page = g_app.mmlVisibleRows > 1 ? g_app.mmlVisibleRows - 1 : 1;
+        int line = g_app.mmlScrollLine;
+        switch (wParam) {
+          case VK_NEXT: line += page; break;
+          case VK_PRIOR: line -= page; break;
+          case VK_HOME: line = 0; break;
+          default: line = g_app.mmlScrollMax; break;
+        }
+        if (line < 0) line = 0;
+        if (line > g_app.mmlScrollMax) line = g_app.mmlScrollMax;
+        if (line != g_app.mmlScrollLine) {
+          g_app.mmlScrollLine = line;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
       }
       // And the origin field, which otherwise swallows every keystroke: the click that opened it

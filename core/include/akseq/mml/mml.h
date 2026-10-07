@@ -211,9 +211,29 @@ using codec::akao::Sequence;
 // old text is rejected instead of silently misread.
 inline constexpr std::string_view kDialectTag = "#MML 1";
 
+// Where one printed token sits in the document `toMml` returned, and the tick range it covers.
+//
+// The range is `[startTick, endTick)`: it runs from the token's first event to the next token's first
+// event, so the tokens tile the timeline and a view can highlight exactly one per track at any
+// playhead tick. It is produced by the SAME pass that builds the text - `toMml` writes both - so
+// there is no second source of truth for where a token is, and a change to the wrapping or to a
+// spelling cannot move the text without moving the span with it.
+struct MmlTokenSpan {
+  int track = 0;             // 0-based, so a caller can tell a track boundary from a tick break
+  std::int32_t startTick = 0;
+  std::int32_t endTick = 0;  // exclusive
+  std::size_t begin = 0;     // byte offset of the token's first character in the document
+  std::size_t end = 0;       // one past its last character
+};
+
 // Render the whole sequence: the tag, a content-free brace comment describing the header, `#reverb`
 // when the sequence has one, and one `#track N` block per track.
-[[nodiscard]] std::string toMml(const Sequence& seq);
+//
+// When `spans` is non-null it receives one `MmlTokenSpan` per printed token, in document order, with
+// offsets into the returned string - which is what lets a view highlight the token under the
+// playhead without parsing the text again or keeping its own copy of the layout. Passages with no
+// tokens (the tag, the brace comment, the `#reverb` and `#track` lines) produce no spans.
+[[nodiscard]] std::string toMml(const Sequence& seq, std::vector<MmlTokenSpan>* spans = nullptr);
 
 // Render one track's token stream, without the `#track` line. Exposed so a test can diff a single
 // track and so a future UI can show a track in isolation.
