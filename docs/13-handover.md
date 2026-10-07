@@ -268,3 +268,40 @@ behind it - which is what the vibrato question has been missing all along.
 
 **THE SCRIPTS ARE IN `scratch/`:** `vib4.py` is the working measurement. **Parabolic interpolation is the
 part that matters** - any future attempt without it will repeat the three failures in section 11.
+
+## 13. OUR VIBRATO AGAINST THE REFERENCE - suggestive, NOT proven
+
+**The comparison is now possible because the user's recording exists.** Tifa's Theme asks for
+`delay 96, rate 1, type 6, depth 10` - exactly the dominant census values - so the same song rendered by
+this project should show the same ~150 ms period.
+
+**MEASURED, melody register only (180-900 Hz), first 12 seconds of each:**
+
+```
+reference (user's PSF SPU player)   longest melody note 1.98 s at 440.4 Hz
+    top 5: 16ms(0.44) 20ms(0.29) 148ms(0.17) 152ms(0.16) 144ms(0.16)
+
+ours (Cetra)                        longest melody note 1.52 s at 261.6 Hz
+    top 5: 20ms(0.25) 287ms(0.09) 403ms(0.09) 343ms(0.09) 299ms(0.08)
+```
+
+**THE REFERENCE HAS THE 148-152 ms PEAK. OURS HAS NOTHING NEAR IT** - our strongest periods are
+287-403 ms at autocorrelation **0.09**, which is essentially noise.
+
+**BUT THIS IS NOT CONCLUSIVE, AND HERE IS WHY:** the two files are **not measuring the same note**
+(440.4 Hz against 261.6 Hz), because **our render is the FULL MIX** and the tracker picks whichever note
+sustains longest. A melody note and a bass note do not have the same vibrato, and a full mix is not a solo.
+
+**THE CLEAN TEST, AND IT NEEDS ONE ACTION FROM THE USER:** the app has per-track **Solo**. **Solo the
+melody track in Cetra, export or record it, and measure that** - the same treatment the user gave the
+reference. Then the two are the same note and the comparison is decisive:
+
+* **a ~150 ms peak** -> rate 1 is correct and the vibrato is fine;
+* **no peak** -> we are not applying the rate at all, and that is a real bug worth fixing.
+
+**DO NOT ACT ON THIS YET.** An unconvincing comparison was the source of most of this session's wrong
+conclusions; the fix is one solo'd export away.
+
+**ON THE DEPTH, WHICH IS A SEPARATE QUESTION:** the reference shows **9.34 cents peak-to-peak** inside one
+note, and `psfinfo --vibrato` measures our implementation at **0.61%** of level, i.e. about **10.5 cents**.
+**Those agree**, so the depth looks right while the rate is still unverified.
