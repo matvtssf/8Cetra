@@ -5302,3 +5302,45 @@ instrument number is shown in the track list.
 
 **That single observation would end this.** Everything measurable now agrees that the answer is one of five
 instruments, and the ear is the only instrument that can say which.
+
+## 19. NEW MANDATE - instruments, samples and drum kits (user, this round)
+
+User, verbatim, in four parts:
+
+1. **Instrument documentation and GM links.** "I want to be able to document instrument sources as well as
+   tie these instruments in and link them to general midi patch numbers (so if possible you will need to
+   add a text field and a number field to put those informations in)."
+   -> **ADD a free-text SOURCE field and a numeric GM PATCH field to the instrument view, both persisted.**
+2. **Multiple samples per instrument.** "if we're eventually going to start supporting Final Fantasy 8 and
+   9 we are going to need to start supporting multiple samples per instrument, so the instrument tab should
+   have a section with assigned samples."
+   -> **THE INSTRUMENT TAB GAINS AN "ASSIGNED SAMPLES" SECTION.** Currently one instrument maps to exactly
+   one articulation.
+3. **A separate Samples tab.** "We will need to add a Samples tab to the left, all the instrument names we
+   are using will need to be moved to the samples tab, and then the instruments will have their own names."
+   -> **THE NAMES CURRENTLY SHOWN AS INSTRUMENTS BECOME SAMPLE NAMES ON A NEW SAMPLES TAB; INSTRUMENTS GET
+   THEIR OWN NAMES.** This is the model change the rest depends on.
+4. **Drum kits.** "Eventually we'll need to support drum kits too from FF8 and FF9 (I do not know if FF7
+   handles drums like melodic instruments or drum instruments, you'll have to let me know based on the
+   sequence data)."
+   -> **ANSWERED BELOW.**
+
+**USER'S WORKING ASSUMPTION, recorded because it sets the scope:** "For FF4, 5, 6 and 7 my assumption will
+be that one sample will be assigned to one instrument."
+
+### 19.1 THE USER'S QUESTION ANSWERED: FF7 USES DRUM INSTRUMENTS, PER TRACK
+
+**FF7 handles drums as DRUM INSTRUMENTS, not melodic ones, and switches between them PER TRACK.** The
+evidence is in the sequence data and in this decoder:
+
+* **`0xEC` DrumOn / `0xED` DrumOff are sticky per-track registers** (`akao_seq.cpp`, and `akao_bank` parses
+  a drum-kit table). A track is melodic until `0xEC` says otherwise.
+* **A drum track's note byte does NOT select a pitch by octave.** It maps to a key as **`24 + note/11`**
+  with a fixed `drum_octave = 2`, matching VGMTrans `AkaoTrack::readEvent`:
+  `key = drum ? 24 + rel : octave*12 + rel` for version <= 2.
+* **THIS WAS A REAL BUG THIS SESSION:** the rule was applied unconditionally as `octave*12 + note/11`,
+  which put every drum note one or two octaves out. **23 of the 90 FF7 songs diverged from VGMTrans and
+  every divergence was a drum note.** Fixed, and the sweep is now 0 of 90 divergences.
+
+**SO THE MODEL NEEDS:** melodic instruments AND drum kits as distinct kinds, with the kind selectable per
+track from the sequence, and a drum note resolving through the drum kit rather than the melodic key map.
