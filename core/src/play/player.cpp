@@ -29,6 +29,12 @@ constexpr std::uint8_t kLoopStartFlag = 0x04;             // flags bit 2
 constexpr std::uint8_t kLoopEndRepeatFlags = 0x03;        // flags bits 0 and 1
 constexpr std::int32_t kVolumeUnity = 0x3FFF;             // per spu_voice.h
 
+// A modulation start time, in seconds, for an LFO that has been ARMED BUT HAS NOT PLAYED A NOTE YET.
+// The start is `noteOn + delay`, and there is no note-on to count from, so no delay has begun: an
+// armed-and-unplayed vibrato must modulate nothing. Large enough that every `seconds - start` the
+// render ever computes is negative, and finite so no arithmetic here sees an infinity.
+constexpr double kModulationNeverStarted = 1.0e18;
+
 // A waveform as a fraction in [-1, 1]. Six shapes so different programs are audibly different.
 double shape(int which, double x) {
   switch (which % 6) {
@@ -784,16 +790,23 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           break;
         // --- modulation ---------------------------------------------------------------------
         //
-        // The delay is folded into the cue's FRAME rather than carried as an operand: the cue is
-        // simply placed later. That keeps the payload to rate and depth, which is all the two `a`
-        // and `b` fields hold, and it means the delay is converted to frames through the tempo map
-        // like every other tick-to-frame conversion in this file.
+        // THE CUE FIRES AT THE OPCODE AND CARRIES THE DELAY. It used to be placed `delay` ticks
+        // later, which made the delay a one-off at the opcode: the LFO started `delay` after the
+        // 0xB4 and then free-ran across every later note. The delay is a per-NOTE delay (measured;
+        // see Modulation in player.h), so the arm event has to fire where it is written and the
+        // delay has to survive as a number. It is converted to frames through the tempo map - by
+        // taking the frame the old placement would have used and subtracting - so it stays exactly
+        // as tempo-aware as every other tick-to-frame conversion in this file.
         // 0xB4 Vibrato: delay, rate, SHAPE. Not depth - the depth arrives in 0xB5, and reading the
         // shape as a depth both lost the shape and overwrote the real depth. docs/10 has the census.
-        case 0xB4:
-          cues_.push_back(Cue{frameOf(e.tick + std::max<int>(e.raw[0], 0)), CueKind::Vibrato, track,
-                              e.raw[1], e.raw[2]});
+        case 0xB4: {
+          const std::uint64_t at = frameOf(e.tick);
+          const std::uint64_t expires = frameOf(e.tick + std::max<int>(e.raw[0], 0));
+          Cue cue{at, CueKind::Vibrato, track, e.raw[1], e.raw[2]};
+          cue.c = static_cast<std::int32_t>(expires - at);
+          cues_.push_back(cue);
           break;
+        }
         case 0xB5:  // Vibrato depth, on its own
           vibratoDepthOfTrack[t] = e.raw[0];
           cues_.push_back(Cue{frameOf(e.tick), CueKind::VibratoDepth, track, e.raw[0], 0});
@@ -802,11 +815,17 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
           cues_.push_back(Cue{frameOf(e.tick), CueKind::VibratoOff, track, 0, 0});
           break;
         // 0xB8 Tremolo: delay, rate, SHAPE - the same three operands as vibrato, and the same
-        // correction applies: the depth is 0xB9's, not this one's.
-        case 0xB8:
-          cues_.push_back(Cue{frameOf(e.tick + std::max<int>(e.raw[0], 0)), CueKind::Tremolo, track,
-                              e.raw[1], e.raw[2]});
+        // correction applies: the depth is 0xB9's, not this one's. The per-note delay is applied to
+        // it too, on the strength of that identical operand structure and the shared render path -
+        // NO SEPARATE RECORDING MEASURES THE TREMOLO, and tests/vibrato_note_delay.cpp says so.
+        case 0xB8: {
+          const std::uint64_t at = frameOf(e.tick);
+          const std::uint64_t expires = frameOf(e.tick + std::max<int>(e.raw[0], 0));
+          Cue cue{at, CueKind::Tremolo, track, e.raw[1], e.raw[2]};
+          cue.c = static_cast<std::int32_t>(expires - at);
+          cues_.push_back(cue);
           break;
+        }
         case 0xB9:  // Tremolo depth, on its own
           tremoloDepthOfTrack[t] = e.raw[0];
           cues_.push_back(Cue{frameOf(e.tick), CueKind::TremoloDepth, track, e.raw[0], 0});
@@ -1191,8 +1210,15 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       if (cue.a > 0) m.vibratoRateHz = vibratoRateHzForCode(cue.a);
       if (cue.b > 0) m.vibratoShape = cue.b;
       m.vibrato = true;
-      // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
-      m.vibratoStartSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      // The delay is carried in frames and counted from the LAST KEY-ON, not from this cue. See
+      // Modulation in player.h for the measurement: the user's recording of a real SPU player shows
+      // the delay restarting at every note (Tifa's Theme, delay 96 = 1.47 s, dead flat from each
+      // onset). A 0xB4 that arrives strictly INSIDE a sounding note re-times that note's LFO from the
+      // note's own onset with the new delay - and the FF7 set cannot contradict that choice, because
+      // it contains no such event: of 1086 0xB4/0xB8 arm events over the 90 songs, 795 land before the
+      // track's first note, 268 at a note's onset and 23 in a gap, and ZERO strictly inside a sounding
+      // note (scratch/vib_census.py).
+      m.vibratoDelaySeconds = static_cast<double>(cue.c) / static_cast<double>(sampleRate_);
       break;
     case CueKind::VibratoDepth:
       if (cue.a > 0) m.vibratoDepth = static_cast<double>(cue.a);
@@ -1204,7 +1230,9 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
       if (cue.a > 0) m.tremoloRateHz = static_cast<double>(cue.a);
       if (cue.b > 0) m.tremoloShape = cue.b;
       m.tremolo = true;
-      m.tremoloStartSeconds = static_cast<double>(cue.frame) / static_cast<double>(sampleRate_);
+      // Per-note delay, exactly as the vibrato above, and inferred from the identical 0xB8 operand
+      // layout rather than from a measurement of its own.
+      m.tremoloDelaySeconds = static_cast<double>(cue.c) / static_cast<double>(sampleRate_);
       break;
     case CueKind::TremoloDepth:
       if (cue.a > 0) m.tremoloDepth = static_cast<double>(cue.a);
@@ -1293,8 +1321,19 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     // The delay is now per modulator too. There was one early `if (since < 0) continue`, which skipped
     // a whole TRACK while its vibrato was still delayed - including a tremolo or pan LFO that was
     // already running.
-    const double vibratoSince = seconds - m.vibratoStartSeconds;
-    const double tremoloSince = seconds - m.tremoloStartSeconds;
+    //
+    // AND THE DELAY IS COUNTED FROM THE TRACK'S LAST KEY-ON, not from the 0xB4's own frame. That is
+    // the fix this round: the LFO's phase zero is `noteOn + delay`, so every new note restarts both
+    // the delay and the waveform (which is what the user's reference recording shows - see Modulation
+    // in player.h). While the track has not played a note since it was armed, `noteOnSeconds` is -1
+    // and the start is pushed out of reach, so an armed-but-unplayed vibrato modulates NOTHING rather
+    // than starting at time zero. A tie or a slur never reaches the key-on path, so it carries on.
+    const double vibratoStart =
+        m.noteOnSeconds < 0.0 ? kModulationNeverStarted : m.noteOnSeconds + m.vibratoDelaySeconds;
+    const double tremoloStart =
+        m.noteOnSeconds < 0.0 ? kModulationNeverStarted : m.noteOnSeconds + m.tremoloDelaySeconds;
+    const double vibratoSince = seconds - vibratoStart;
+    const double tremoloSince = seconds - tremoloStart;
     // The waveform is the driver's OWN table, not a sine. Each form is a sequence of amplitudes with a
     // loop point, and several of them - including shape 6, which 976 of the 1077 FF7 vibrato events
     // select - are RAMPS that play once and then repeat their loudest sub-cycle. See lfo_forms.h.
@@ -1556,6 +1595,15 @@ void Player::apply(const Cue& cue) noexcept {
       voiceBasePitch_[cue.track] = voice.pitch;
       voiceBaseLeft_[cue.track] = voice.volumeLeft.level;
       voiceBaseRight_[cue.track] = voice.volumeRight.level;
+      // AND THE KEY-ON TIME, which is where a modulation delay is counted from. Set for every real
+      // key-on whether or not a modulator is armed, because the 0xB4 may arrive later in the frame
+      // (or later in the song) and still has to know when this note began. Reached by the drum path
+      // too - a drum note is still a key-on - but NOT by the slur above, which is the same voice
+      // continuing and must therefore leave the LFO alone.
+      if (cue.track < modulation_.size()) {
+        modulation_[cue.track].noteOnSeconds = static_cast<double>(cue.frame) /
+                                               static_cast<double>(sampleRate_);
+      }
       ++notesTriggered_;
       break;
     }
@@ -1737,6 +1785,17 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
     fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
                                         : std::array<std::uint8_t, 8>{};
   }
+  // AND THE MODULATION, which this function used to leave alone while clearing everything else - the
+  // same omission applyRewind had already been fixed for ("Modulation is part of 'the song from the
+  // start' too"). WHICH FIELDS THAT MATTERS FOR IS NOT UNIFORM, and it was measured rather than
+  // assumed: a stale vibrato/tremolo START is `noteOn + delay`, and after a seek or a wrap BACK that
+  // start lies in the future, so the LFO stays silent anyway (the seek test in
+  // tests/vibrato_note_delay.cpp reads the same either way). A stale `tuning` or `pitchSlide` has no
+  // start at all and applies the moment it is set, which is the audible half: section [4] measures a
+  // +5.625-semitone 0xD8 still bending the note after a seek back past it (1.386x), and 1.000x with
+  // this line. Clearing first makes the replay below the ONLY thing that decides the modulation state,
+  // and it drops `noteOnSeconds` with it: a note-on from the previous pass is not this pass's.
+  for (Modulation& m : modulation_) m = Modulation{};
   std::size_t index = 0;
   while (index < cues_.size() && cues_[index].frame < frame) {
     const Cue& cue = cues_[index];

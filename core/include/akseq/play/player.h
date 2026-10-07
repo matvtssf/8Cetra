@@ -419,6 +419,11 @@ class Player {
     // time rather than tracked during the render because the state belongs to the event stream, and a
     // seek replays cues rather than events.
     bool slur = false;
+    // The 0xB4/0xB8 DELAY in frames, carried rather than folded into `frame`. The delay is now counted
+    // from each key-on (see Modulation), so the cue has to fire AT THE OPCODE and still know how long
+    // the delay is. `c` is also 0xB4's own "unused" field elsewhere, so it is documented here rather
+    // than left for a reader to guess.
+    std::int32_t c = 0;
   };
 
   void apply(const Cue& cue) noexcept;
@@ -521,8 +526,29 @@ class Player {
     // depth, and vice versa.
     double vibratoDepth = 0.0;  // in sixteenths of a semitone
     double tremoloDepth = 0.0;  // in sixteenths of full scale
-    double vibratoStartSeconds = 0.0;
-    double tremoloStartSeconds = 0.0;
+    // THE LFO'S PHASE ZERO IS (THE LAST KEY-ON) + (THE DELAY), NOT THE 0xB4's OWN FRAME.
+    //
+    // The delay used to be folded into the 0xB4 cue's frame, so the LFO started once, `delay` after
+    // the OPCODE, and then free-ran across every note on the track - every note after it had vibrato
+    // from its own onset, and a note shorter than the delay had vibrato it should not have had.
+    //
+    // MEASURED, on the user's own recording of a real PSF SPU player playing Tifa's Theme's melody
+    // (tifavibrato.wav, scratch/vib_align.py): the delay restarts at EVERY note. Note 1 (tick 0) is
+    // dead flat to +-0.01 cents for 1.44 s and then the vibrato ramps in; note 2 (tick 192) is flat
+    // again for its own first 1.47 s; the 46-tick note at tick 336 gets NO vibrato at all, because
+    // 0.71 s is shorter than the delay. The 0xB4 is at tick 0 in that song, so a free-running LFO -
+    // which is what this player did - is already oscillating at every one of those onsets.
+    //
+    // THE OTHER HALF OF THE USER'S DESCRIPTION ("some notes turn the vibrato on and keep it
+    // playing") is the note that is NOT a new note: a tie (0x86/0x87/0x88) only moves a note-off and
+    // a slur (0xCC/0xCD) retunes the sounding voice, so neither reaches the key-on path below and
+    // the LFO carries on, which is what the reference shows for the 94-tick note tied to 46 more.
+    double vibratoDelaySeconds = 0.0;
+    double tremoloDelaySeconds = 0.0;
+    // The onset of this track's most recent key-on, or -1 while it has not played one. Shared by both
+    // modulators because it is a fact about the track, not about either LFO, and reset with the rest
+    // of the per-track state so a seek cannot inherit a position from before it.
+    double noteOnSeconds = -1.0;
     // The modulator SHAPE, as the driver's 0xB4/0xB8 third operand. Carried rather than ignored: the
     // values actually used across the FF7 set are 6 (976 of 1077 vibrato events), then 1, 5, 0 and 10,
     // and what those select is not yet known - docs/10 records that as an open question rather than

@@ -179,4 +179,13 @@ if(NOT AKSEQ_NO_CHIP)
   target_include_directories(vibrato_rate PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
   target_compile_options(vibrato_rate PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME vibrato_rate COMMAND vibrato_rate)
+
+  # The vibrato DELAY is counted from each note's key-on, not from the 0xB4's own frame, and a slur
+  # keeps the LFO running. Measured against the user's recording of a real PSF SPU player; the header
+  # of the file carries the table and says what it does NOT catch.
+  add_executable(vibrato_note_delay vibrato_note_delay.cpp)
+  target_link_libraries(vibrato_note_delay PRIVATE akseq_core)
+  target_include_directories(vibrato_note_delay PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_options(vibrato_note_delay PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME vibrato_note_delay COMMAND vibrato_note_delay)
 endif()
