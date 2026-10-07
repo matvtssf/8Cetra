@@ -1243,6 +1243,12 @@ void usage() {
   "                                   track 0. Used to compare one instrument against a single-track\n"
   "                                   reference recording instead of against the full mix.\n"
 "  psfinfo --audition <file> <outdir> [secondsPerNote]\n"
+"  psfinfo --audition-raw <file> <outdir>\n"
+"                                   the same articulations as SAMPLES: each decoded ONE PASS and\n"
+"                                   stopped at its end flag - no loop, no ADSR, no transposition, no\n"
+"                                   rate conversion, 44100 Hz, first stored sample first. This is the\n"
+"                                   one to compare an independent decoder against; manifest.tsv\n"
+"                                   gains a sampleCount column.\n"
 "                                   render every bank articulation to its own WAV + manifest.tsv\n"
       "                                   render to WAV, honouring the file's length and fade\n"
       "\n"
@@ -1590,6 +1596,140 @@ int audition(const fs::path& path, const fs::path& outDir, double secondsPerNote
   std::printf("\nmanifest    : %s\n", manifestPath.string().c_str());
   if (silent != 0) {
     std::printf("WARNING     : %zu articulation(s) rendered silent\n", silent);
+  }
+  return 0;
+}
+// --audition-raw: each articulation's SAMPLE, one pass, exactly as stored.
+//
+// WHY THIS MODE EXISTS. --audition renders through the whole Player, which is right for hearing an
+// instrument and wrong for comparing a decoder against the format. The Player applies the record's
+// ADSR, plays the note at the articulation's unityKey WITH its fineTuneCents correction, and honours
+// the ADPCM loop flags. Measured on Tifa's Theme with a decoder written independently of this one:
+//   * articulation 91 comes out at +41.0 cents - a rate of 1.0239x its stored samples, against
+//     1.0240x = 2^(41/1200) predicted from its fineTuneCents, a ratio of 1.0000;
+//   * articulation 17's render opens with 63.5 ms of digital silence (RMS -250 dB) before any audio,
+//     which is the ADSR attack, and decays ~12 dB across the first 300 ms - the stored sample has no
+//     such envelope;
+//   * articulations 0 and 91 (loop-start flag 0x02, end flag 0x03) repeat their loop region for the
+//     whole window, and 17 and 30 (end flag 0x01, End+Mute) play once and then go exactly silent.
+// So a comparison against --audition measures the envelope, the tuning and the loop as much as the
+// decode, which is why an independent ADPCM decoder could not get past a median correlation of 0.15.
+//
+// This mode decodes the blocks in address order and STOPS at the block whose end flag is set: no
+// envelope, no pitch register, no loop, no rate conversion. What it writes is the sample.
+int auditionRaw(const fs::path& path, const fs::path& outDir) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 1;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 1;
+  }
+  auto located = akseq::play::AkaoBank::find(program.value.image);
+  if (!located) {
+    std::printf("error: no AKAO sample bank in %s\n", path.string().c_str());
+    return 1;
+  }
+  auto bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*located));
+
+  std::error_code ec;
+  fs::create_directories(outDir, ec);
+  if (ec) {
+    std::printf("error: cannot create %s: %s\n", outDir.string().c_str(), ec.message().c_str());
+    return 1;
+  }
+
+  // The bank uploads its sample section at spuDest, and AkaoBank::upload writes block spuDest/16, so an
+  // SPU byte address is the RAM offset of the same number. Reading through the RAM the bank fills keeps
+  // this honest: whatever the bank loads and the voice would read is what gets decoded.
+  akseq::chip::spu::Ram ram;
+  bank->upload(ram);
+
+  const std::size_t count = bank->articulationCount();
+  std::printf("bank        : %zu articulation(s)\n", count);
+  std::printf("out         : %s\n", outDir.string().c_str());
+  std::printf("mode        : SAMPLE - one pass, no loop, no ADSR, no transposition, 44100 Hz\n\n");
+  std::printf("  idx   samples   peak  unity  fine  file\n");
+
+  std::string manifest = "index\twav\tunityKey\tfineCents\tspuStart\tspuLoop\tadsr\tsampleCount\n";
+  std::size_t silent = 0;
+  std::size_t noEnd = 0;
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const akseq::play::AkaoArticulation& art = bank->articulations[i];
+
+    std::vector<std::int16_t> mono;
+    akseq::chip::spu::History history{};
+    akseq::chip::spu::Block block{};
+    std::array<std::uint8_t, akseq::chip::spu::kBlockBytes> raw{};
+    // One pass: stop AT the block that carries the end flag, and never honour the repeat flag. The cap
+    // is the sample RAM size, so a bank whose last block is unreachable cannot spin here.
+    const std::size_t maxBlocks = ram.size() / akseq::chip::spu::kBlockBytes;
+    bool sawEnd = false;
+    for (std::size_t b = 0; b < maxBlocks; ++b) {
+      const std::size_t base =
+          (static_cast<std::size_t>(art.spuStart) + b * akseq::chip::spu::kBlockBytes) % ram.size();
+      for (std::size_t k = 0; k < akseq::chip::spu::kBlockBytes; ++k) {
+        raw[k] = ram.bytes[(base + k) % ram.size()];
+      }
+      akseq::chip::spu::decodeBlock(raw.data(), block, history);
+      for (const std::int16_t sample : block.samples) mono.push_back(sample);
+      if (block.loopEnd) {
+        sawEnd = true;
+        break;
+      }
+    }
+    if (!sawEnd) ++noEnd;
+
+    long long peak = 0;
+    for (const std::int16_t sample : mono) {
+      const long long magnitude = sample < 0 ? -static_cast<long long>(sample) : sample;
+      if (magnitude > peak) peak = magnitude;
+    }
+    if (peak == 0 || mono.empty()) ++silent;
+
+    // Stereo, like --audition, so the same readers work; the two channels are identical because a
+    // sample is mono.
+    std::vector<std::int16_t> pcm(mono.size() * 2, 0);
+    for (std::size_t f = 0; f < mono.size(); ++f) {
+      pcm[f * 2] = mono[f];
+      pcm[f * 2 + 1] = mono[f];
+    }
+
+    char name[32];
+    std::snprintf(name, sizeof(name), "%03zu.wav", i);
+    if (!akseq::play::writeWav((outDir / name).string(), pcm, 44100)) {
+      std::printf("error: cannot write %s\n", (outDir / name).string().c_str());
+      return 1;
+    }
+
+    char row[360];
+    std::snprintf(row, sizeof(row), "%zu\t%s\t%d\t%d\t0x%05X\t0x%05X\t%u %u %u %u %u %u %u %u\t%zu\n", i,
+                  name, art.unityKey, art.fineTuneCents, art.spuStart, art.spuLoop,
+                  art.adsrFields[0], art.adsrFields[1], art.adsrFields[2], art.adsrFields[3],
+                  art.adsrFields[4], art.adsrFields[5], art.adsrFields[6], art.adsrFields[7],
+                  mono.size());
+    manifest += row;
+
+    std::printf("  %3zu  %8zu  %5lld  %5d  %+4d  %s%s\n", i, mono.size(), peak, art.unityKey,
+                art.fineTuneCents, name, peak == 0 ? "   *** SILENT ***" : "");
+  }
+
+  const fs::path manifestPath = outDir / "manifest.tsv";
+  std::ofstream out(manifestPath);
+  if (!out) {
+    std::printf("error: cannot write %s\n", manifestPath.string().c_str());
+    return 1;
+  }
+  out << manifest;
+  out.close();
+  std::printf("\nmanifest    : %s\n", manifestPath.string().c_str());
+  if (silent != 0) std::printf("WARNING     : %zu articulation(s) rendered silent\n", silent);
+  if (noEnd != 0) {
+    std::printf("WARNING     : %zu articulation(s) had no end flag; capped at the sample RAM size\n", noEnd);
   }
   return 0;
 }
@@ -3381,6 +3521,21 @@ int main(int argc, char** argv) {
     return 2;
 #else
     return audition(fs::path(argv[2]), outDir, seconds);
+#endif
+  }
+  if (arg1 == "--audition-raw") {
+    if (argc < 4) {
+      std::printf("error: --audition-raw needs <file.minipsf> <outdir>\n");
+      return 2;
+    }
+    const fs::path outDir(argv[3]);
+#ifdef AKSEQ_NO_CHIP
+    (void)outDir;
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so there is nothing to "
+                "decode the articulations with\n");
+    return 2;
+#else
+    return auditionRaw(fs::path(argv[2]), outDir);
 #endif
   }
   if (arg1 == "--pianoroll") {
