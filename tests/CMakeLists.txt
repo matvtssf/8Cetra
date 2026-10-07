@@ -188,4 +188,12 @@ if(NOT AKSEQ_NO_CHIP)
   target_include_directories(vibrato_note_delay PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
   target_compile_options(vibrato_note_delay PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME vibrato_note_delay COMMAND vibrato_note_delay)
+
+  # Pause and resume: the app rings out for 3 s (which ADVANCES the render) and then seeks back to the
+  # pause tick. This drives that exact sequence on the real Player and pins the position and the rate.
+  add_executable(pause_resume pause_resume.cpp)
+  target_link_libraries(pause_resume PRIVATE akseq_core)
+  target_include_directories(pause_resume PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_options(pause_resume PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME pause_resume COMMAND pause_resume)
 endif()
