@@ -53,6 +53,12 @@ target_link_libraries(instrument_model PRIVATE akseq_core)
 target_compile_options(instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_model COMMAND instrument_model)
 
+# MIDI import/export and SF2 export.
+add_executable(test_midi_sf2 test_midi_sf2.cpp)
+target_link_libraries(test_midi_sf2 PRIVATE akseq_core)
+target_compile_options(test_midi_sf2 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME test_midi_sf2 COMMAND test_midi_sf2)
+
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which
 # PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.
@@ -112,6 +118,16 @@ target_compile_definitions(mml_roundtrip PRIVATE "AKSEQ_FIXTURE_DIR=\"${AKSEQ_FI
 target_compile_options(mml_roundtrip PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME mml_roundtrip COMMAND mml_roundtrip)
 set_tests_properties(mml_roundtrip PROPERTIES SKIP_RETURN_CODE 3)
+
+# The second sample collection: found by shape, identified by overlap, merged, and uploaded over the
+# first (core/src/play/akao_bank.cpp). Fixture-FREE - the two-section image is built inside the test,
+# so it runs everywhere - and it is what LOCKS the merge rule rather than describing it. The real
+# image's offsets are verified separately, against captured SPU RAM.
+add_executable(akao_bank_collections akao_bank_collections.cpp)
+target_link_libraries(akao_bank_collections PRIVATE akseq_core)
+target_include_directories(akao_bank_collections PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_compile_options(akao_bank_collections PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME akao_bank_collections COMMAND akao_bank_collections)
 add_executable(instrument_names instrument_names.cpp)
 target_link_libraries(instrument_names PRIVATE akseq_core)
 target_compile_options(instrument_names PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
