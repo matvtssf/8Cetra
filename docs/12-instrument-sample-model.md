@@ -453,3 +453,88 @@ articulations are short looped fragments, so **the choir must be reached by CHAI
 instrument whose regions pick different articulations per key, which is exactly the key-range mechanism in
 `docs/11` §15.8 that this project has never implemented. **The choir and the instrument indirection may be
 the same missing feature seen twice.**
+
+## 16. THE PSFLIB IS NOT `lb2.sf2` - established by correlation, and it changes the choir question
+
+**`vgm-harness` ran a properly validated correlation search and CANNOT map the 93 articulations to the six
+choir recordings. NOTHING was written to `names.json`.** Their evidence lives in `scratch/choir_findings.md`
+and `scratch/choir_*.py` - **`scratch/` is gitignored, so this section is the durable record.**
+
+### 16.1 THE METHOD IS VALIDATED ON THIS EXACT DATA, WHICH IS WHY THE NEGATIVE MEANS SOMETHING
+
+* a **planted true slice of `achoir`**, ADPCM-encoded and decoded through the same code, scores **|r| = 1.000**
+  (0.999 stored 1:1 at 22050);
+* a **pitch-shifted slice is recovered at 0.987/0.991** when the rate grid contains the factor;
+* **unrelated recordings score <= 0.083**;
+* **decode sanity is confirmed INDEPENDENTLY**: lag-1 autocorrelation sorts the 93 articulations **exactly by
+  the types already in `names.json`** - lowest `Ohh` (-0.44), `cnoise`, `Chh`, `gun1`, `Ocym2`, `ride`,
+  `machinegun`, `crash`; highest `Ebass`, `organ`, `Abass`, `grunt`, `drum1` (~1.00).
+
+**A method that recovers a planted slice at 1.000 and rejects noise at 0.083 is a measurement.** Against
+that standard the mapping is simply not present.
+
+### 16.2 THE MAPPING IS NOT THERE
+
+```
+all 93 x 23 fixed-rate pairs:  peak |r| = 0.663 (art 80 vs achoir), median 0.070
+                               only 5 of 1462 above 0.5
+rate sweep:                    0.708 over 13 factors; 0.842 with 1% steps over 0.55-1.09
+```
+
+**AND A WHOLE-SECTION PRESENCE SEARCH FAILS RECIPROCITY** - decoded section as one stream, 24 rates, 6
+windows, all 23 SF2 samples - **three NON-choirs outrank the best choir**:
+
+```
+Tbell 0.930   hstr_5C 0.927   c2choir 0.918   stringsf_5C 0.915
+   all four hit the SAME section region (samples 410,319 / 442,288 / 410,556 / 410,361)
+second cluster: per1 0.885, timpani 0.855, tuba 0.854, bchoir 0.851 - all at ~674,6xx-674,9xx
+```
+
+**Four different recordings cannot all be the same region, and the best `c2choir` region tested against
+`c2choir` at rate 1.0 gives |r| = 0.090.** The search finds plausible-looking peaks that do not survive
+being checked the other way round.
+
+### 16.3 THE FINDING THAT MATTERS MOST: `names.json` DOES NOT DESCRIBE THIS BANK
+
+**The same machinery was run on 14 pairs where the `names.json` name is LITERALLY an `lb2.sf2` `shdr`
+name** - `horn`/`horn`, `timpani`/`timpani`, `tuba`, `strings`, `piano`, `trumpet`, `flute`/`flute2`:
+
+```
+|r| <= 0.085 at rate 1.0;  max 0.534 after a sweep;  0 of 14 above 0.9
+only 11 of 78 articulation joins look like a continuous waveform
+   (median join ratio 0.617 against 0.274 for a genuine cut inside a recording)
+```
+
+**SO THE PSFLIB'S 93 ARTICULATIONS ARE NOT `lb2.sf2`'s SAMPLES - EVEN WHERE THE NAMES MATCH.** The 93 are
+**not** consecutive slices of six long recordings either.
+
+**`names.json` IS A NAME LIST TAKEN FROM THE SOUNDFONT AND APPLIED TO A DIFFERENT BANK.** Which means:
+
+* **`names.json[44] == "choir"` IS NOT EVIDENCE that articulation 44 is a choir.** The name may be
+  attached to the wrong sample entirely. (The autocorrelation sort in 16.1 says the names are at least
+  *plausibly classified* - `Ohh`, `cnoise`, `crash` low, `Ebass`, `organ`, `drum1` high - so the list is not
+  random; but a plausible category is not the right sample.)
+* **Every per-instrument conclusion in this document that rested on a NAME is now suspect**, including
+  several that looked confirmed.
+* **The user's `lb2.sf2` may not be the source bank for this psflib at all.**
+
+### 16.4 TWO CORRECTIONS TO MY OWN EARLIER SECTIONS
+
+1. **THE 0.34% SIZE AGREEMENT WAS NOT A COINCIDENCE - IT IS AN ARITHMETIC IDENTITY.** Six recordings at
+   44.1 kHz in 4-bit ADPCM must be `424,264 x 2 x 16/28 = 484,873` bytes against a 483,216-byte section.
+   It is the same duration at double the rate, and **it is not evidence about content.** Section 11.2 drew
+   a conclusion from a number that could not have come out any other way.
+2. **THE "58,952 = 93 x 634 BYTES OF PADDING" FIGURE MIXES UNITS** - SF2 *sample counts* minus an ADPCM
+   *byte* count. Decoded, the section holds only **672 bytes** of trailing silence across all 93
+   articulations. Section 11.4's "real discovery" was a unit error.
+
+### 16.5 AND A CAVEAT ABOUT OUR OWN TOOL, STATED BY THE AUTHOR RATHER THAN HIDDEN
+
+**The decoder could NOT be validated sample-for-sample against `psfinfo --audition` renders** (best 0.72
+sliding over lag and rate, median 0.15) **because the audition render LOOPS AT THE LOOP POINT, APPLIES ADSR
+AND APPEARS TO TRANSPOSE.** The decoder therefore rests on the planted-slice controls, on real SF2 samples
+reaching 0.93 against the decoded section, and on the autocorrelation-vs-`names.json` check.
+
+**THAT IS ALSO A FINDING ABOUT `--audition`: it is not a faithful reference render for sample comparison,
+and anyone using it that way will measure the loop, the envelope and the transposition rather than the
+sample.**
