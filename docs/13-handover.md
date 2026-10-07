@@ -136,3 +136,34 @@ wrong once and the isolation break took two rounds to surface.
 * **State plainly when you are wrong.** Ten wrong conclusions are recorded in these documents, each caught
   by measurement. That is the process working, not a failure — but only because they were checked before
   being reported.
+
+## 9. THE VGMTRANS HARNESS — item (9) is substantially DONE, and here is the proof
+
+**"Compile a custom harness doing what its UI does" is finished.** `tools/vgmref/` is 74 KB of Python,
+transcribed from VGMTrans' own source rather than from `core/`, and it is a complete independent reference:
+
+| file | what it is |
+|---|---|
+| `vgmref_akao.py` (42 KB) | a port of `AkaoTrack::readEvent`, `AkaoSeq::LoadEventMap`, `parseHeader`, `parseTrackPointers`, `getTempoInBPM` and the `loadTrackMainLoop` stop rules |
+| `psf.py` (6.5 KB) | MiniPSF1 reader + `_lib` chain flattener |
+| `vgmcompare.py` (18.7 KB) | runs `psfinfo --disasm` and the reference and DIFFS them; `--summary`, `--flow`, `--sweep`, `--align-single-pass` |
+| `expand_check.py` (6.2 KB) | applies the player's counted-loop expansion and diffs the result against the reference |
+
+**AND IT IS THE PROJECT'S STRONGEST EVIDENCE. Run it and it prints:**
+
+```
+sweep of 90 file(s) under FF7PSF [single-pass alignment mode]
+sweep result: 0 of 90 file(s) with a parse-level divergence
+```
+
+**Zero divergences across all ninety songs, against an implementation that shares no code with ours.**
+This is the answer to "how do you know the decoder is right" — and it is a check anyone can re-run.
+
+**WHAT REMAINS OF ITEM (9) IS ONLY THE MCP EXTENSION.** The harness is a working CLI; exposing it as MCP
+tools is additive, not a prerequisite for anything.
+
+**THE COMMAND:**
+```powershell
+$py = "C:\Users\I'm Mat Man\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
+& $py tools\vgmref\vgmcompare.py --sweep FF7PSF --max 4000 --align-single-pass
+```
