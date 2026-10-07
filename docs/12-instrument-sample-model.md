@@ -97,3 +97,56 @@ key rather than by pitch.**
 **Item order matters: the model first, then the Samples tab, then the instrument fields, then multiple
 samples, then drum kits.** Building the fields first would mean building them against a model that is
 about to change.
+
+## 7. THE MELODIC / DRUM FLAG (user, this round)
+
+User, verbatim: **"OK then we're going to have to have a drum and a melodic flag in the instrument tab"**.
+
+**AGREED - AND IT NEEDS ONE DISTINCTION, BECAUSE THERE ARE TWO SOURCES OF TRUTH.**
+
+### 7.1 What the sequence data shows
+
+`0xEC` DrumOn / `0xED` DrumOff are **per-track runtime state**, and `0xEC` is used widely:
+
+```
+107 Hurry! x3        108 Lurking in the Darkness x1   111 Fanfare x1
+113 Turks' Theme x4  114 Underneath the Rotting Pizza x2   116 Honeybee Manor x1
+119 Infiltrating Shinra Tower x3    120 Still More Fighting x3
+122 Crazy Motorcycle Chase x1       207 Electric de Chocobo x4
+208 Cinco de Chocobo x1             212 It's Difficult to Stand on Both Feet x2
+```
+
+**AND `0xEC` NAMES ITS KIT BY A RELATIVE OFFSET FROM THE EVENT ITSELF.** The player already resolves it
+that way (`e.offset + 3 + rel` -> a kit target), so **a drum kit is located in the sequence, not
+enumerated in the bank.**
+
+### 7.2 The consequence for the flag
+
+**FOR FF7, "DRUM" IS NOT A STATIC PROPERTY OF AN INSTRUMENT.** It is what a TRACK DOES. So a single
+boolean on the instrument would be wrong in both directions:
+
+* an instrument that some track plays as a drum kit and another plays melodically has no correct static
+  value;
+* and for FF4-7, where one sample maps to one instrument, there is often no bank-side declaration at all -
+  the ONLY evidence of drum-ness is that a track switched to it.
+
+**THEREFORE THE FLAG HAS THREE JOBS, AND THE MODEL SHOULD CARRY BOTH FACTS:**
+
+```
+Instrument.kind            melodic | drum        the USER'S label - editable, persisted, authoritative
+Instrument.observedDrumUse bool                 DERIVED: did any track in the loaded songs use 0xEC
+                                                to select a kit that resolves to this instrument?
+Track.drumState            runtime             the sequence's own 0xEC/0xED, per track per tick
+```
+
+* **The instrument tab shows the flag, EDITABLE**, defaulting from `observedDrumUse` so a fresh bank is
+  labelled correctly without the user doing anything.
+* **Where the two disagree, the user's value wins** - the app must not silently relabel an instrument the
+  user has classified. A disagreement is worth SHOWING, not resolving.
+* **The track's runtime state is never overridden by the flag**: `0xEC` changes what a track plays, and a
+  sequence that switches a "melodic" instrument to a drum kit is doing something real.
+
+**THIS IS EXACTLY THE KIND OF PLACE THE PROJECT HAS BEEN BURNED BEFORE** - a plausible static model
+imposed on data that is dynamic. The flag is the user's classification; `observedDrumUse` is evidence;
+`Track.drumState` is behaviour. **Three different things, and collapsing them into one boolean is what
+would make it wrong.**
