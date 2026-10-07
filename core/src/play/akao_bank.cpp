@@ -1,3 +1,7 @@
+// Akao Sequencer — the real FF7 sample bank. See `akseq/play/akao_bank.h` for the two-collection
+// design and why the second one is the difference between a silent passage and One-Winged Angel's
+// choir.
+
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
@@ -5,17 +9,6 @@
 #include <cstring>
 
 namespace akseq::play {
-namespace {
-
-constexpr std::size_t kArtSize = 0x40;
-constexpr std::size_t kHeaderOffsetToSamples = 0x10;
-
-std::uint32_t readLe32(const std::uint8_t* p) noexcept {
-  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
-         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
-}
-
-}  // namespace
 
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, exactly as VGMTrans
 // does. The bit positions are the documented ones (see chip/spu_adsr.h): attack is shift 14-10 and
@@ -45,6 +38,60 @@ chip::spu::EnvelopeRegister adsrFromFields(const std::uint8_t* b) noexcept {
 
 namespace {
 
+constexpr std::size_t kArtSize = 0x40;
+constexpr std::size_t kHeaderOffsetToSamples = 0x10;
+constexpr std::uint32_t kSpuRamSize = 0x80000;
+// A ceiling on how many sections one image may contribute. Two is what FF7 has; the cap only stops a
+// pathological image from making this quadratic.
+constexpr std::size_t kMaxSections = 4;
+// The reference's own size window for a sample section, kept: collection 1 is 0x75F90 and collection
+// 2 is 0x3D4E0, both comfortably inside it.
+constexpr std::uint32_t kMinSectionSize = 0x10000u;
+constexpr std::uint32_t kMaxSectionSize = 0x80000u;
+
+std::uint32_t readLe32(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+bool headerAt(const std::uint8_t* data, std::size_t size, std::size_t o, std::uint32_t* destOut,
+              std::uint32_t* sizeOut, std::size_t* samplesAtOut) noexcept {
+  const std::uint32_t dest = readLe32(data + o);
+  const std::uint32_t sampleSize = readLe32(data + o + 4);
+  // A SPU destination is 8-byte aligned, because a voice's start address is, and the sample section
+  // is copied there as whole BRR blocks. Requiring alignment costs nothing and prunes seven eighths
+  // of the offsets before the expensive part.
+  if (dest < 0x1000u || (dest & 7u) != 0) return false;
+  if (sampleSize < kMinSectionSize || sampleSize > kMaxSectionSize) return false;
+  const std::size_t samplesAt = o + kHeaderOffsetToSamples;
+  if (samplesAt + sampleSize > size) return false;
+  // VGMTrans documents that a sample section begins with sixteen zero bytes, and articulation 0
+  // starts exactly at the destination address. Both must hold.
+  for (int i = 0; i < 16; ++i) {
+    if (data[samplesAt + static_cast<std::size_t>(i)] != 0) return false;
+  }
+  *destOut = dest;
+  *sizeOut = sampleSize;
+  *samplesAtOut = samplesAt;
+  return true;
+}
+
+AkaoArticulation readArticulation(const std::uint8_t* p) noexcept {
+  AkaoArticulation art;
+  art.spuStart = readLe32(p);
+  art.spuLoop = readLe32(p + 4);
+  art.adsr = adsrFromFields(p + 8);
+  std::memcpy(art.adsrFields.data(), p + 8, art.adsrFields.size());
+  // Base pitch for C: the sample's natural playback rate as a 12.4-ish fixed point, where 4096 means
+  // "plays at its own rate". Mirrors VGMTrans's unity-key derivation.
+  const std::uint32_t basePitch = readLe32(p + 0x10);
+  const double multiplier = static_cast<double>(basePitch) / 4096.0;
+  const double cents = std::log2(multiplier > 0.0 ? multiplier : 1.0) * 1200.0;
+  art.unityKey = 72 - static_cast<int>(cents / 100.0);
+  art.fineTuneCents = static_cast<int>(cents) % 100;
+  return art;
+}
+
 // A record is plausible when its addresses land inside the sample section, the sustain level field
 // is clean, and enough of its twelve base pitches look like fixed-point rates rather than noise.
 bool looksLikeArticulation(const std::uint8_t* p, std::uint32_t dest, std::uint32_t end) noexcept {
@@ -71,6 +118,26 @@ std::size_t runLength(const std::uint8_t* base, std::size_t available, std::uint
   return n;
 }
 
+// The table offset of the best record run in the padding window that follows a sample section, with
+// the run length written to `runOut`. Shared by both passes so the two cannot drift apart.
+std::size_t bestTableAfter(const std::uint8_t* data, std::size_t size, std::size_t afterSamples,
+                           std::uint32_t dest, std::uint32_t end, std::size_t* runOut) noexcept {
+  std::size_t bestRun = 0;
+  std::size_t bestAt = 0;
+  const std::size_t window = std::min<std::size_t>(size - afterSamples, 0x1000);
+  for (std::size_t pad = 0; pad + kArtSize <= window; pad += 4) {
+    const std::size_t n =
+        runLength(data + afterSamples + pad, size - afterSamples - pad, dest, end, 400);
+    if (n > bestRun) {
+      bestRun = n;
+      bestAt = afterSamples + pad;
+    }
+    if (bestRun >= 32) break;
+  }
+  *runOut = bestRun;
+  return bestAt;
+}
+
 }  // namespace
 
 std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
@@ -80,20 +147,18 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
 
   AkaoBank best;
   std::size_t bestRun = 0;
+  std::size_t bestTableAt = 0;
 
-  // Walk every 4-byte aligned candidate for the destination/size header.
+  // ---------------------------------------------------------------------------------------------
+  // PASS 1 - the PRIMARY collection. Deliberately the same search, and the same scoring, as before
+  // collection 2 existed: 89 of the 90 songs have exactly one section and their bank must not move.
+  // ---------------------------------------------------------------------------------------------
   for (std::size_t o = 0; o + kHeaderOffsetToSamples + 16 <= size; o += 4) {
-    const std::uint32_t dest = readLe32(data + o);
-    const std::uint32_t sampleSize = readLe32(data + o + 4);
-    if (dest < 0x1000u || dest > 0x8000u) continue;
-    if (sampleSize < 0x10000u || sampleSize > 0x80000u) continue;
-    const std::size_t samplesAt = o + kHeaderOffsetToSamples;
-    if (samplesAt + sampleSize > size) continue;
-    // VGMTrans documents that a sample section begins with sixteen zero bytes, and articulation 0
-    // starts exactly at the destination address. Both must hold.
-    bool zeros = true;
-    for (int i = 0; i < 16 && zeros; ++i) zeros = data[samplesAt + static_cast<std::size_t>(i)] == 0;
-    if (!zeros) continue;
+    std::uint32_t dest = 0;
+    std::uint32_t sampleSize = 0;
+    std::size_t samplesAt = 0;
+    if (!headerAt(data, size, o, &dest, &sampleSize, &samplesAt)) continue;
+    if (dest > 0x8000u) continue;  // the primary's own historical window, unchanged
 
     const std::uint32_t end = dest + sampleSize;
     const std::size_t afterSamples = samplesAt + sampleSize;
@@ -101,56 +166,148 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
 
     // The table follows the samples, possibly after a little padding, so allow a small window.
     std::size_t bestHere = 0;
-    std::size_t bestAt = 0;
-    const std::size_t window = std::min<std::size_t>(size - afterSamples, 0x1000);
-    for (std::size_t pad = 0; pad + kArtSize <= window; pad += 4) {
-      const std::size_t n = runLength(data + afterSamples + pad, size - afterSamples - pad, dest,
-                                      end, 400);
-      if (n > bestHere) {
-        bestHere = n;
-        bestAt = afterSamples + pad;
-      }
-      if (bestHere >= 32) break;
-    }
+    const std::size_t bestAt = bestTableAfter(data, size, afterSamples, dest, end, &bestHere);
     if (bestHere > bestRun) {
       bestRun = bestHere;
+      bestTableAt = bestAt;
       best.spuDest = dest;
       best.sampleOffsetInImage = static_cast<std::uint32_t>(samplesAt);
       best.sampleSize = sampleSize;
       best.samples.assign(data + samplesAt, data + samplesAt + sampleSize);
       best.articulations.clear();
       for (std::size_t i = 0; i < bestHere; ++i) {
-        const std::uint8_t* p = data + bestAt + i * kArtSize;
-        AkaoArticulation art;
-        art.spuStart = readLe32(p);
-        art.spuLoop = readLe32(p + 4);
-        art.adsr = adsrFromFields(p + 8);
-        std::memcpy(art.adsrFields.data(), p + 8, art.adsrFields.size());
-
-        // Base pitch for C: the sample's natural playback rate as a 12.4-ish fixed point, where
-        // 4096 means "plays at its own rate". Mirrors VGMTrans's unity-key derivation.
-        const std::uint32_t basePitch = readLe32(p + 0x10);
-        const double multiplier = static_cast<double>(basePitch) / 4096.0;
-        const double cents = std::log2(multiplier > 0.0 ? multiplier : 1.0) * 1200.0;
-        const auto coarse = static_cast<int>(cents / 100.0);
-        art.unityKey = 72 - coarse;
-        art.fineTuneCents = static_cast<int>(cents) % 100;
-        best.articulations.push_back(art);
+        best.articulations.push_back(readArticulation(data + bestAt + i * kArtSize));
       }
     }
   }
 
   if (bestRun < 8 || best.articulations.empty()) return std::nullopt;
+
+  AkaoSampleCollection primary;
+  primary.spuDest = best.spuDest;
+  primary.sampleOffsetInImage = best.sampleOffsetInImage;
+  primary.sampleSize = best.sampleSize;
+  primary.samples = best.samples;
+  primary.startingArtId = 0;
+  primary.articulations = best.articulations;
+  best.collections.push_back(std::move(primary));
+
+  // ---------------------------------------------------------------------------------------------
+  // PASS 2 - FURTHER collections, found by SHAPE and identified by OVERLAP. This is what reads
+  // One-Winged Angel's choir.
+  //
+  // WHY STRUCTURAL AND NOT THE REFERENCE'S OFFSETS. For a whole round this project's measurement of
+  // the second collection's offsets and VGMTrans' hard-coded ones disagreed by exactly 0x800 - the
+  // PSF frame offset - and both sides had byte evidence. A reader that finds the section by its OWN
+  // shape (`dest`, `size`, the sixteen zero bytes, the record run that follows) and then derives the
+  // id from the records themselves cannot be wrong about a frame, and it is the principle this file
+  // already stated: found structurally rather than by hard-coded offsets.
+  //
+  // HOW THE ID IS DERIVED. The reference hard-codes `starting_art_id = 53` for this collection; that
+  // 53 is not a guess, it is the index of the primary record this collection's FIRST record
+  // duplicates. Measured on the real image: the whole 64-byte record at collection 2's table equals
+  // collection 1's record 53, and 53 is the ONLY index that matches. So the constant is derived, and
+  // a test asserts the derivation yields 53.
+  // ---------------------------------------------------------------------------------------------
+  for (std::size_t o = 0; o + kHeaderOffsetToSamples + 16 <= size; o += 4) {
+    if (best.collections.size() >= kMaxSections) break;
+    std::uint32_t dest = 0;
+    std::uint32_t sampleSize = 0;
+    std::size_t samplesAt = 0;
+    if (!headerAt(data, size, o, &dest, &sampleSize, &samplesAt)) continue;
+    if (dest >= kSpuRamSize) continue;
+    if (samplesAt == best.sampleOffsetInImage) continue;
+    if (dest == best.spuDest) continue;  // the primary seen again through a different header
+
+    const std::uint32_t end = dest + sampleSize;
+    const std::size_t afterSamples = samplesAt + sampleSize;
+    if (afterSamples + kArtSize > size) continue;
+
+    std::size_t run = 0;
+    const std::size_t tableAt = bestTableAfter(data, size, afterSamples, dest, end, &run);
+    if (run == 0 || tableAt == bestTableAt) continue;
+
+    // THE IDENTIFICATION, and the only thing that admits a second section: its first record must be
+    // a record the primary already has, and exactly one of them. Value equality over the whole 64
+    // bytes is specific enough that a coincidence is not a live risk, which is why no offset and no
+    // count is hard-coded here.
+    const std::uint8_t* firstRecord = data + tableAt;
+    std::size_t id = best.articulations.size();
+    std::size_t matches = 0;
+    for (std::size_t i = 0; i < best.articulations.size(); ++i) {
+      const std::uint8_t* primaryRecord = data + bestTableAt + i * kArtSize;
+      if (std::memcmp(primaryRecord, firstRecord, kArtSize) != 0) continue;
+      ++matches;
+      id = i;
+      if (matches > 1) break;
+    }
+    if (matches != 1) continue;
+
+    AkaoSampleCollection extra;
+    extra.spuDest = dest;
+    extra.sampleOffsetInImage = static_cast<std::uint32_t>(samplesAt);
+    extra.sampleSize = sampleSize;
+    extra.samples.assign(data + samplesAt, data + samplesAt + sampleSize);
+    extra.startingArtId = static_cast<std::uint32_t>(id);
+    for (std::size_t i = 0; i < run; ++i) {
+      extra.articulations.push_back(readArticulation(data + tableAt + i * kArtSize));
+    }
+    best.collections.push_back(std::move(extra));
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // THE MERGE - a later collection WINS for the ids it defines, which is `mapSampleCollections`
+  // with the collections ordered by `starting_art_id`.
+  //
+  // IT OVERRIDES AND DOES NOT GROW, and that is a deliberate departure from a literal reading of the
+  // reference. Collection 2's table declares 75 records but only its first SIX are real; records
+  // 6..74 are all zero (measured on the real image: 6 of 75 have a non-zero start word). A literal
+  // override would therefore replace arts 59..92 - collection 1's real ones - with records whose
+  // `spuStart` is 0, pointing every one of those voices at SPU address 0 and silencing 34 working
+  // instruments to fix six. Growing past the primary's end has the same problem. So an id is only
+  // taken when the collection defines it AND the id already exists; nothing reachable is lost,
+  // because every ProgramChange in the FF7 set is 0..92 and the primary has 93 records.
+  // ---------------------------------------------------------------------------------------------
+  for (std::size_t ci = 1; ci < best.collections.size(); ++ci) {
+    const AkaoSampleCollection& extra = best.collections[ci];
+    for (std::size_t i = 0; i < extra.articulations.size(); ++i) {
+      const std::size_t id = extra.startingArtId + i;
+      if (id >= best.articulations.size()) break;
+      best.articulations[id] = extra.articulations[i];
+    }
+  }
+
   return best;
 }
 
-void AkaoBank::upload(chip::spu::Ram& ram) const noexcept {
+namespace {
+
+// Copy one section into sound RAM at its own destination, whole 16-byte BRR blocks at a time.
+void uploadSection(chip::spu::Ram& ram, std::uint32_t dest,
+                   const std::vector<std::uint8_t>& samples) noexcept {
   if (samples.empty()) return;
-  const std::uint32_t firstBlock = spuDest / 16u;
+  const std::uint32_t firstBlock = dest / 16u;
   const std::size_t blocks = samples.size() / 16u;
   for (std::size_t i = 0; i < blocks; ++i) {
     ram.writeFileBlock(firstBlock + static_cast<std::uint32_t>(i), samples.data() + i * 16u);
   }
+}
+
+}  // namespace
+
+void AkaoBank::upload(chip::spu::Ram& ram) const noexcept {
+  // EVERY SECTION, IN ORDER. The order is the mechanism, not a detail: collection 1 and collection 2
+  // overlap in RAM (0x1010..0x76FA0 against 0x38560..0x75A40), so whichever is written last owns the
+  // bytes at the addresses both of them name. Measured on a captured real SPU RAM: the bytes at
+  // 0x38560 are collection 2's, not collection 1's - so the hardware wrote collection 2 last, and so
+  // does this.
+  if (!collections.empty()) {
+    for (const AkaoSampleCollection& c : collections) uploadSection(ram, c.spuDest, c.samples);
+    return;
+  }
+  // A bank built by hand rather than found - the app's ADSR editor copies one and changes fields -
+  // has no `collections`, so the primary fields are the whole story.
+  uploadSection(ram, spuDest, samples);
 }
 
 std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate) const noexcept {

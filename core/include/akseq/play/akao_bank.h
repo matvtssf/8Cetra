@@ -61,23 +61,89 @@ struct AkaoArticulation {
 // changed one field.
 [[nodiscard]] chip::spu::EnvelopeRegister adsrFromFields(const std::uint8_t* fields) noexcept;
 
+// =============================================================================
+// ONE SAMPLE SECTION, AND WHY THERE IS MORE THAN ONE
+// =============================================================================
+//
+// The FF7 image holds two of these, and until now we read only the first. The reference says so
+// outright - `AkaoScanner.cpp`, the hard-coded FF7 loader:
+//
+//   const AkaoInstrDatLocation instrLocation (0xe0000, 0x156000,  0, 128);
+//   const AkaoInstrDatLocation instr2Location(0x158000, 0x196000, 53,  75); // One-Winged Angel
+//   // Add choir samples for One-Winged Angel.
+//
+// (the field order is `(instrAllOffset, instrDatOffset, startingArticulationId, numArticulations)`),
+// and `AkaoColl::mapSampleCollections` states how two collections combine:
+//
+//   * order them by `starting_art_id`, ascending;
+//   * an articulation's id is `sampcoll->starting_art_id + i`;
+//   * `artIdToSampleNumMap[artId] = akArts[i].sample_num + cumulativeSamples`.
+//
+// ITS SECOND LINE IS COMMENTED OUT IN THE REFERENCE, and its guard tests an address that does not
+// hold that value - so the reference never loads collection 2 either, and one song in this whole
+// collection is short of its choir because of it. That song is One-Winged Angel, and the choir is
+// what the user asked for.
+//
+// WHY IT MATTERS SO MUCH MORE THAN IT LOOKS. Both collections upload into SPU RAM, and they
+// OVERLAP: collection 1 occupies 0x1010..0x76FA0 and collection 2 occupies 0x38560..0x75A40. So the
+// SAME articulation address (art 53's `spuStart`, 0x38560) means DIFFERENT SAMPLE BYTES depending on
+// which collection was uploaded last. Uploading collection 2 second - which is the reference's
+// order, and which a captured real SPU RAM confirms byte for byte - is therefore the whole
+// mechanism. Measured on a real capture: reading its RAM at 0x38560 gives collection 2's bytes, not
+// collection 1's.
+//
+// AND THAT IS WHY ARTS 53..58 HAD TO BE OVERRIDDEN. Collection 1's art 54 names 0x3BD40 and its art
+// 55 names 0x3DF40; collection 2's name 0x46350 and 0x4BED0. Reading `program % 93` from collection 1
+// alone cannot reach the choir, because the samples the choir lives in are the ones collection 2
+// brings with it.
+//
+// ONLY COLLECTION 1'S FIELDS ARE MIRRORED IN `AkaoBank` ITSELF, so every existing consumer - the
+// player's upload, the app's sample panel, `psfinfo --bank` - keeps working unchanged; the second
+// collection lives in `collections`.
+struct AkaoSampleCollection {
+  std::uint32_t spuDest = 0;             // where this section belongs in SPU RAM
+  std::uint32_t sampleOffsetInImage = 0; // the section's first byte in the flattened image
+  std::uint32_t sampleSize = 0;
+  std::vector<std::uint8_t> samples;
+  // The id of this collection's FIRST record. 0 for the primary; the reference hard-codes 53 for the
+  // One-Winged Angel collection, and `find` DERIVES it instead - see `startingArtId` below.
+  std::uint32_t startingArtId = 0;
+  std::vector<AkaoArticulation> articulations;  // index 0 is art `startingArtId`
+
+  [[nodiscard]] std::size_t articulationCount() const noexcept { return articulations.size(); }
+};
+
 struct AkaoBank {
+  // ---- collection 1, the primary: unchanged fields, so nothing else had to change ----
   std::uint32_t spuDest = 0;             // where the sample section belongs in SPU RAM
   std::uint32_t sampleOffsetInImage = 0; // why the image offset is kept: for reporting
   std::uint32_t sampleSize = 0;
   std::vector<std::uint8_t> samples;     // the sample section, copied
+
+  // EVERY collection, primary first. Its `articulations` are this collection's own; `AkaoBank::
+  // articulations` below is the MERGED view the player reads.
+  std::vector<AkaoSampleCollection> collections;
+
+  // THE MERGED ARTICULATION LIST, indexed by absolute articulation id - so `articulations[53]` is the
+  // one the sequence reaches with a `ProgramChange 53`, whatever collection it came from. A later
+  // collection overrides an earlier one for the ids it actually defines.
   std::vector<AkaoArticulation> articulations;
 
   [[nodiscard]] std::size_t articulationCount() const noexcept { return articulations.size(); }
   [[nodiscard]] bool empty() const noexcept { return articulations.empty() || samples.empty(); }
 
-  // Locate the bank in a flattened PSF image. Structural, not offset-based: it looks for the
-  // destination/size header whose sample section starts with the documented 16 zero bytes, then for
-  // the run of articulation records that follows the samples. Returns nullopt when there is none,
-  // so a caller can fall back rather than fail.
+  // Locate the bank in a flattened PSF image. STRUCTURAL, NOT OFFSET-BASED, and that is now load
+  // bearing rather than a preference: the reference's offsets and this project's own measurement of
+  // them disagreed by exactly 0x800 for a whole round (the PSF frame offset), and a reader that finds
+  // its sections by shape is immune to that. It looks for the destination/size header whose sample
+  // section starts with the documented 16 zero bytes, then for the run of articulation records that
+  // follows the samples; then, for each further section, for the earlier record its own first record
+  // duplicates - which is how `startingArtId` is obtained without hard-coding 53.
   [[nodiscard]] static std::optional<AkaoBank> find(std::span<const std::uint8_t> image);
 
-  // Copy the sample section into sound RAM at `spuDest`.
+  // Copy EVERY collection's sample section into sound RAM at its own destination, in order. The
+  // order matters: a later section overwrites an earlier one where they overlap, which is exactly
+  // how the choir reaches art 53's address.
   void upload(chip::spu::Ram& ram) const noexcept;
 
   // The SPU pitch register for `key` on an articulation, relative to its own natural rate.
