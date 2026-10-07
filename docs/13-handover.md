@@ -386,3 +386,37 @@ result here, and only one of them is evidence about the method.
 **THE CONTROL THAT WOULD ACTUALLY WORK: a HELD FLUTE OR TRUMPET NOTE with vibrato OFF** - same instrument,
 same register, sustained, but no `0xB4` armed. That separates "the tracker finds nothing because there is
 nothing" from "the tracker cannot find what is there".
+## 16. PENDING EXTERNAL INPUT - record it here so it is not lost
+
+**The user is obtaining two things from BRR890. Neither has arrived yet; do not start work on either without the source.**
+
+### 16.1 PSF AND SPC **MML** SOURCE (user, verbatim)
+*"BRR890 might also give us his source for building PSF and SPC MML. standby for that."*
+
+**THIS IS OBJECTIVE ITEM (7), "MML generation", which has been deferred pending BRR890 since the phase
+began.** When it arrives: it is a **generator**, so the work is to write MML out of our decoded sequence
+model, not to read MML in - and the model already exists (`Sequence`/`Event`, `docs/02`). Note also that
+**AKAO VERSION_1_0 has no MML in the file at all** - the format is binary, `0x00-0x99` note bytes and
+`0xA0-0xFF` opcodes - so MML is an OUTPUT format for interoperability and editing, not a source.
+
+### 16.2 SNES SPC REGISTER DECODING - Mesen 2 MCP
+The user: *"we can use the instructions in `c:\bps_engine` for an SPC player called Mesen 2 MCP that can
+help us decode SNES registers for when we start importing and exporting SNES SPCs."*
+
+**This is for FUTURE SPC import/export, not the current phase.** `docs/11` §19 records that FF8/FF9 are
+next and SPC is further out. **The instructions live at `c:\bps_engine`.** The same principle as §16.3
+below applies: an external emulator is a **source of truth for decoding**, not something we ship.
+
+### 16.3 THE PRINCIPLE, STATED BY THE USER
+*"We need it to expose the registers, render audio. **WE ARE NOT BUILDING A PLAYSTATION AUDIO EMULATOR.**
+Our playback will work fine, but **we need to use the emulated playback as a source of truth to help us
+decode and build this Akao sequencer.**"*
+
+**THIS IS THE RIGHT FRAME AND IT SHOULD GOVERN BOTH ITEMS ABOVE.** Cetra already plays; what it lacks is a
+way to ask what the hardware actually did. An external player that we *query* is a measurement
+instrument. **Ten rounds of this session were lost to inferring hardware behaviour from our own code and
+then measuring our own output to confirm it** - thirteen wrong conclusions, every one corrected by
+something measured rather than reasoned.
+
+**BRR890's player source is already cloned at `scratch/psf-spu-player/`** and `brr890-mcp` is building an
+MCP server on it exposing registers, audio rendering and sample reporting.
