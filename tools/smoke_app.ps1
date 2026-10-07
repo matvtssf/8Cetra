@@ -30,6 +30,33 @@ $root = Split-Path -Parent $PSScriptRoot
 $exePath = Join-Path $root $Exe
 $fixturePath = Join-Path $root $Fixtures
 
+# CLEAN UP THE PROCESS THIS RUN STARTED, ON EVERY FAILURE PATH.
+#
+# A failure that leaves akseq alive MANUFACTURES A SECOND FAILURE: the next run - and verify_both, whose
+# guard refuses rather than killing - reports "akseq is already running". One real fault then reads as
+# two, and that misreading cost rounds twice in this session ("I thought a teammate was testing").
+#
+# It is by PID, so it can only ever stop the process THIS run launched, and it is only ever called after
+# a failure has been recorded. The start guard is deliberately NOT covered: it exists because killing an
+# instance this script did not start was reported as the application dying, which produced three false
+# bug reports earlier in the project.
+function Stop-SmokeApp {
+  if (-not $script:launched) { return }
+  $process = Get-Process -Id $script:launched.Id -ErrorAction SilentlyContinue
+  if ($process) {
+    $process | Stop-Process -Force
+    Write-Output "smoke: application closed"
+  }
+}
+
+# And the same for an UNCAUGHT failure anywhere in the main body: the assertions throw rather than exit
+# so their message survives, and without this the process they leave behind is what the next run sees.
+trap {
+  Write-Output "smoke: FAIL -- $($_.Exception.Message)"
+  Stop-SmokeApp
+  exit 1
+}
+
 if (-not (Test-Path $exePath)) { Write-Output "smoke: no such executable: $exePath"; exit 1 }
 if (-not (Test-Path $fixturePath)) { Write-Output "smoke: no fixtures at $fixturePath"; exit 1 }
 
@@ -209,6 +236,9 @@ $proc = Get-Process -Id $launched.Id -ErrorAction SilentlyContinue
 if (-not $proc) {
   Write-Output "smoke: the application did not start"
   Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -First 10
+  # IT MAY STILL BE STARTING. Giving up on it and leaving it to come up later is exactly how a stray
+  # akseq outlived a failed run and made the next one refuse to start.
+  Stop-SmokeApp
   exit 1
 }
 $h = [Smoke]::Main([uint32]$proc.Id)
@@ -427,6 +457,9 @@ if ($stoppedHash -ne $idleHash) {
   exit 1
 }
 Write-Output "smoke: play advances the transport, and STOP RETURNS IT - the ring-out finishes"
+# PROOF HOOK ($env:SMOKE_FORCE_MAIN_THROW=1): an UNCAUGHT failure in the main body must still clean up
+# its own process. Verified: exit 1, "application closed", no akseq left, and the next run starts.
+if ($env:SMOKE_FORCE_MAIN_THROW) { throw "FORCED MAIN-BODY FAILURE (proof probe)" }
 $steps = @(
   @{ n = "click a note";         f = { [Smoke]::Click($h, 874, 717) } },
   @{ n = "Insert";               f = { [Smoke]::Key($h, 0x2D) } },
@@ -492,6 +525,9 @@ $steps = @(
        [Smoke]::Click($h, 100, 46); Start-Sleep -Milliseconds 900
        $n = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)
        Write-Output "smoke:   instruments tab lists $n rows"
+       # PROOF HOOK ($env:SMOKE_FORCE_STEP_FAIL=1): a failing STEP must clean up too. Verified: exit 1,
+       # "application closed", no akseq left, and the next run starts instead of refusing.
+       if ($env:SMOKE_FORCE_STEP_FAIL) { throw "FORCED STEP FAILURE (proof probe)" }
        if ($n -lt 2) { throw "the instruments tab listed $n rows; it should list the bank's articulations" }
      } },
   @{ n = "tab sequencer"; f = {
@@ -832,6 +868,7 @@ $noise = Get-Content $errLog -ErrorAction SilentlyContinue |
 if ($noise) {
   Write-Output "smoke: FAIL -- the application survived but reported a fault"
   $noise | Select-Object -First 20
+  Stop-SmokeApp
   exit 1
 }
 
@@ -847,6 +884,7 @@ $diff = Compare-Object $fixtureBefore $after
 if ($diff) {
   Write-Output "smoke: FAIL -- the run changed the REAL fixtures, which it must never do"
   $diff | ForEach-Object { Write-Output ("  {0} {1}" -f $_.SideIndicator, $_.InputObject) }
+  Stop-SmokeApp
   exit 1
 }
 
@@ -861,6 +899,7 @@ if ($unexpected) {
   $unexpected | ForEach-Object { Write-Output "  $_" }
   Write-Output "smoke: (an export written beside a real song lands here; launch the application with an"
   Write-Output "smoke:  explicit folder so it cannot pick up a saved one pointing at these fixtures)"
+  Stop-SmokeApp
   exit 1
 }
 Write-Output "smoke: the real fixtures are unchanged and hold only songs and sample banks ($($after.Count) files)"
