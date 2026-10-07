@@ -29,6 +29,11 @@ FF7PSF/
 *.flac
 *.ogg
 *.spc
+# PSF player project files. The user's player writes a .pkf beside every .wav it records, so these appear
+# whenever reference material is added. .wav is already ignored above; .pkf was not, and three of them
+# made the tree look dirty after the user supplied vibrato recordings. NOT deleted - the user's tool may
+# need them - and the one that had been moved to scratch/strays is restored beside its wav.
+*.pkf
 
 # Scratch / reconnaissance
 /scratch/
