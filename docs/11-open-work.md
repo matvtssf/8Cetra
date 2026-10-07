@@ -5056,3 +5056,39 @@ the right call and should stay.
 operand values. 16.8/16.9 replaced it with another neat story - "a collection we do not read" - refuted by
 a probe of that collection. BOTH were built from the reference's constants rather than from the fixture's
 bytes. **READ THE DATA BEFORE BELIEVING THE STRUCTURE.**
+
+### 16.11 WHAT ONE-WINGED ANGEL ACTUALLY PLAYS - and it is NOT the choir
+
+Every program OWA selects, read from its own disassembly, with the fixture's names:
+
+```
+17 Mdaiko   26 Ocym2    29 per1     30 per2     33 trombone  34 horn    35 tuba
+36 Rsnare   40 lpiano   42 STRINGS  45 timpani  46 flute     49 trumpet 50 Tbell
+52 piano    53 tom      54 drumroll 55 Kbass    56 Abass     57 banjo   58 fiddle
+```
+
+**NO VOICE, NO CHOIR. OWA NEVER SELECTS ARTICULATION 44.** The choir report must be about OTHER songs -
+the eleven that issue an ordinary `ProgramChange 44` - and several rounds were spent on a route OWA does
+not take. `names.json` index 44 is "choir" and the sample loads correctly (spuStart 0x02B660, a real 13 KB
+sample), so the choir is reachable; OWA simply has no choir part.
+
+**AND THE "FULL STRINGS" REPORT HAS AN ADDRESS:**
+
+```
+program 42 = "strings"   spuStart 0x025A90   spuLoop 0x027100   bound 11472
+                         ar=0   dr=15   sl=15   sr=127   rr=5
+```
+
+**THE LOOP BEGINS 5744 BYTES INTO A 11472-BYTE SAMPLE - EXACTLY HALFWAY.** With `sl=15` (hold at full) and
+`ar=0` (slowest attack), the instrument plays the whole first half at full level and then loops the second
+half. **That is a good description of "playing full strings".**
+
+**THE HYPOTHESIS, UNVERIFIED:** the strings should START AT THE LOOP POINT rather than at the sample start,
+making it a sustained loop instead of an attack followed by a swell. The user's own phrase - "offsetted
+samples" - is exactly this. **NOT CLAIMED AS A FIX.** The measurement that would settle it: render a single
+note on program 42 and look at the level over time - if it steps UP at the loop point instead of holding,
+the attack is being played and should not be.
+
+**WHAT TO ASK THE USER NEXT, and it is one observation:** play `322 Reunion` or `318 You Can Hear the Cry
+of the Planet` (both select articulation 44 directly) and say whether the choir sings. That single answer
+separates "the routing works and only OWA is odd" from "no program reaches the choir at all".
