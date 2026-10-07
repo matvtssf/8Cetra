@@ -240,3 +240,35 @@ if (decoded.ok()) {
 **WHY IT MATTERS MORE THAN IT LOOKS:** a diagnostic that stays silent about a whole class of object is how
 a correct implementation gets suspected of being absent. **That happened: I concluded drums might never
 resolve, and the parsing was complete and correct all along.**
+
+## 10. A GREP FOR `case 0xNN` IS NOT A TEST FOR "IS THIS HANDLED"
+
+**A method note, recorded because it nearly produced a ninth wrong conclusion.**
+
+Grepping `player.cpp` for `case 0xC8`, `case 0xCC`, `case 0xD0`, `case 0xEE` reports them as UNHANDLED.
+**They are all handled. The handling is split between the DECODER and the PLAYER:**
+
+```
+akao_seq.cpp:234   if (!slur && !legato) duration = std::max<int>(duration - 2, 0);
+akao_seq.cpp:341   case 0xC8:   // LoopStart, resolved in the expansion
+akao_seq.cpp:347   case 0xC9:   // LoopUntil
+akao_seq.cpp:388   case 0xCC: slur = true; break;
+akao_seq.cpp:390   case 0xD0: legato = true; break;
+akao_seq.cpp:122   /* 0xEE */ {"Jump", ...}   // resolved in the expansion
+player.cpp:660     std::vector<bool> slurOfTrack(...);
+player.cpp:952     // Slur is a STATE, not an event: 0xCC turns it on and 0xCD off...
+```
+
+* **Slur and legato suppress the 2-tick note gap** - a slurred OR legato note keeps its full length, every
+  other note is shortened by 2. That is in the DECODER, because it changes the note's own duration.
+* **Slur additionally bends the sounding note into the next key**, which is in the PLAYER.
+* **Loop and jump are resolved in the timeline EXPANSION**, not as cues at all.
+* **Tuning (`0xD8`) is handled in the player** and was already verified this session.
+
+**SO EVERY OPCODE ONE-WINGED ANGEL USES IS HANDLED.** The list of four "NOT HANDLED" entries was an
+artifact of the search, and it would have been reported as a bug if it had not been checked.
+
+**THE RULE:** handling is split across two passes - decode for anything that changes an event's own
+meaning (duration, key, loop resolution), play for anything that changes state over time. **A search
+confined to one of them produces false absences**, and false absences have now caused two of the wrong
+conclusions in this document (this one, and the drum kits that `--drum` could not reach).
