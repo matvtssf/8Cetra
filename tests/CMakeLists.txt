@@ -170,4 +170,13 @@ if(NOT AKSEQ_NO_CHIP)
   target_include_directories(spu_frontend PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
   target_compile_options(spu_frontend PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME spu_frontend COMMAND spu_frontend)
+
+  # The AKAO vibrato rate OPERAND is a code, not a frequency. Only code 1 is anchored — on the user's
+  # two reference recordings of a real PSF SPU player — and codes 2..10 are not derived, so the test
+  # records that too, including the non-monotonic seam the fallback creates.
+  add_executable(vibrato_rate vibrato_rate.cpp)
+  target_link_libraries(vibrato_rate PRIVATE akseq_core)
+  target_include_directories(vibrato_rate PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_options(vibrato_rate PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME vibrato_rate COMMAND vibrato_rate)
 endif()

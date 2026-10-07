@@ -1181,9 +1181,14 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
   Modulation& m = modulation_[cue.track];
   switch (cue.kind) {
     case CueKind::Vibrato:
-      // a is the rate, b is the SHAPE. The depth is deliberately NOT touched here: it belongs to the
-      // separate 0xB5 cue, and setting it from this one was the bug docs/10 describes.
-      if (cue.a > 0) m.vibratoRateHz = static_cast<double>(cue.a);
+      // a is the rate CODE, b is the SHAPE. The depth is deliberately NOT touched here: it belongs to
+      // the separate 0xB5 cue, and setting it from this one was the bug docs/10 describes.
+      //
+      // The rate used to be taken as a literal frequency, so `rate 1` produced a 1 Hz LFO. Measured
+      // against the user's recording of a real SPU player, our solo flute note came out with a 1051 ms
+      // period where the reference is 160 ms. vibratoRateHzForCode (player.h) holds the conversion and
+      // records which part of it is anchored on that measurement and which part is not derived.
+      if (cue.a > 0) m.vibratoRateHz = vibratoRateHzForCode(cue.a);
       if (cue.b > 0) m.vibratoShape = cue.b;
       m.vibrato = true;
       // The delay was folded into the cue's frame, so the LFO starts when the cue fires.
