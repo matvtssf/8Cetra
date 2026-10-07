@@ -45,6 +45,14 @@ target_link_libraries(encoding PRIVATE akseq_core)
 add_executable(settings settings.cpp)
 target_link_libraries(settings PRIVATE akseq_core)
 
+# The instrument / sample model (docs/12). Fixture-free: it is pure bookkeeping over an articulation
+# count and a name table, so it runs on any machine. It tests the MIGRATION hardest, because losing a
+# name the user already had is the one failure this change must not introduce.
+add_executable(instrument_model instrument_model.cpp)
+target_link_libraries(instrument_model PRIVATE akseq_core)
+target_compile_options(instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME instrument_model COMMAND instrument_model)
+
 # DIAGNOSTIC ONLY, not registered with CTest: instruments the counted-loop expansion in the Player
 # constructor on one real song. It exists because the expansion is the only code that knows which
 # PASS of a 0xC8..0xC9 loop it is on, and a folded timeline there is invisible in the audio.
