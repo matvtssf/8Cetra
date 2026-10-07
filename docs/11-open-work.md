@@ -5177,3 +5177,31 @@ sound reports have now been traced to correct behaviour - the strings' loop poin
 simply absent from the songs quoted, and `102a` is a deliberate fade-in. **MEASURING OUR OUTPUT AGAINST
 ITS OWN INPUT CANNOT DETECT A MISREADING OF THE FORMAT. Only comparing against an INDEPENDENT RENDERING
 can.** That is what the four `scratch/listen/*.wav` files are for.
+
+### 17.1 THE USER CORRECTS ME AGAIN: THE CHOIR IS UNIQUE TO ONE-WINGED ANGEL
+
+The user, verbatim: **"reunion and cry of the planet don't use the choir samples, those choir samples are
+unique to one winged angel."**
+
+**THIS INVALIDATES THE `scratch/listen/03` AND `04` RENDERS.** They were built on this inference: eleven
+songs issue `ProgramChange 44`, `names.json[44]` is `"choir"`, therefore they use the choir. **The first
+half is a measurement; the second half was an assumption, and it is wrong.** Those two files should not be
+used as a choir test.
+
+**AND IT SHARPENS THE PROBLEM INSTEAD OF CLOSING IT:** One-Winged Angel is the ONLY song that uses the
+choir, and OWA's 21 program changes contain NO 44. So the choir is reached by some route that is not an
+ordinary program change - and that route is what has to be found.
+
+**THE USER'S OTHER DETAIL IS THE BEST LEAD SO FAR:** the PC soundfont has the choir as FIVE samples named
+`achoir` to `echoir`, while this project's `names.json` has ONE entry, `"choir"`, at index 44. Either the
+psflib packs the five differently or the articulation called "choir" is one of the five. **The way to
+settle it is not to match names but to look at what OWA's tracks actually point at.**
+
+**AND THE PATTERN CONTINUES, WHICH IS NOW THE MOST IMPORTANT THING IN THIS DOCUMENT:** this is the FIFTH
+time a conclusion of mine has been overturned, and the third where the fault was inferring a mechanism
+from a plausible-looking identifier rather than reading the data. `names.json[44] == "choir"` is a NAME.
+It is not evidence that anything selects it.
+
+**A NOTE ON THE DELIVERABLES:** the four WAVs live in `scratch/listen/` and the user could not find them;
+the path is `C:\AI_Work\Akao_Sequencer\scratch\listen\`. **Files handed over should have their absolute
+path stated in the message, not implied by a relative one.**
