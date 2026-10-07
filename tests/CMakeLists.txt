@@ -196,4 +196,21 @@ if(NOT AKSEQ_NO_CHIP)
   target_include_directories(pause_resume PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
   target_compile_options(pause_resume PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME pause_resume COMMAND pause_resume)
+
+  # The reverb bypass used to be read once per render() call, so a song's own 0xC2 inside the call
+  # re-enabled the reverb and the bypass did nothing. Rendered BOTH ways - one call and 512-frame
+  # chunks - because the audit's first probe used a single call and drew the wrong conclusion from it.
+  add_executable(reverb_bypass reverb_bypass.cpp)
+  target_link_libraries(reverb_bypass PRIVATE akseq_core)
+  target_include_directories(reverb_bypass PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_options(reverb_bypass PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME reverb_bypass COMMAND reverb_bypass)
+
+  # Mute/solo: what a mask does to a note that is ALREADY sounding. The app's mask and hit-test are
+  # verified elsewhere; this measures the player half, where the mask is consulted per NoteOn cue.
+  add_executable(mute_solo mute_solo.cpp)
+  target_link_libraries(mute_solo PRIVATE akseq_core)
+  target_include_directories(mute_solo PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+  target_compile_options(mute_solo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME mute_solo COMMAND mute_solo)
 endif()

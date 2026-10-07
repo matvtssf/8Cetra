@@ -628,6 +628,10 @@ class Player {
   std::atomic<double> ringOutSeconds_{0.0};
   std::atomic<bool> seekRequested_{false};
   std::atomic<std::int32_t> seekRequestTick_{0};
+  // The mute mask the render thread has already ACTED ON. Kept so a mask that arrives during a held
+  // note can key off the voices that just became muted - see the block at the top of render(). Only the
+  // audio thread touches this one, so it is a plain member rather than an atomic.
+  std::uint64_t muteMaskApplied_ = 0;
 };
 
 // Render the whole song (or `maxSeconds`, whichever is shorter) to interleaved stereo PCM. For

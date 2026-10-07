@@ -1850,17 +1850,41 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     applyRewind();
   }
 
+  // A MUTE MUST SILENCE WHAT IS ALREADY SOUNDING, NOT ONLY THE NEXT NOTE.
+  //
+  // `isTrackMuted` is consulted when a NoteOn cue is applied, so a mask that arrives during a HELD note
+  // left that note at full level until its own note-off. MEASURED (tests/mute_solo.cpp): soloing a track
+  // while another track held its note left the muted track contributing +41.5% over the soloed track's
+  // own RMS in 12 of 12 quarter-seconds of the window, i.e. for the whole note - which is exactly what
+  // "solo doesn't work" sounds like on any pad or string line. The app's mask and hit-test were checked
+  // and are correct; this was the place the mask was lost.
+  //
+  // A KEY-OFF, not a zeroed level: the voice's own ADSR release does the fading, so the mute is
+  // click-free by construction rather than by a fade written for this one case. It is applied when the
+  // MASK CHANGES rather than every call, and only to the tracks that just became muted, so unmuting
+  // costs nothing and a track muted before the note is still handled by the NoteOn check.
+  {
+    const std::uint64_t mask = mutedTracks();
+    if (mask != muteMaskApplied_) {
+      const std::uint64_t newlyMuted = mask & ~muteMaskApplied_;
+      for (std::size_t t = 0; t < voiceOfTrack_.size() && t < 64; ++t) {
+        if ((newlyMuted & (std::uint64_t{1} << t)) == 0) continue;
+        const std::size_t voiceIndex = voiceOfTrack_[t];
+        if (voiceIndex < chip::spu::kVoiceCount) chip_.voices[voiceIndex].keyOff();
+      }
+      muteMaskApplied_ = mask;
+    }
+  }
+
   // A ring-out request, applied BEFORE the end check so the extra frames exist for it. The voices are
   // released and the render's end is pushed out: their ADSR releases run and the reverb decays into the
   // tail instead of the device being stopped under a sound that is still going.
   //
   // It EXTENDS totalFrames_ rather than special-casing the render, which leaves the end-of-song
   // behaviour above untouched - a song that simply finishes still ends in silence, as it must.
-  // The bypass wins over the music's own reverb cues, checked every chunk rather than at cue time so a
-  // press takes effect at once instead of at the next 0xC2.
-  if (reverbBypassed_.load(std::memory_order_relaxed)) {
-    reverb_.setEnabled(false);
-  }
+  //
+  // (The reverb BYPASS used to be applied here, once per call. It is applied per chunk instead, just
+  // before the reverb is processed - see the block in the render loop for why.)
 
   if (ringOutRequested_.exchange(false, std::memory_order_relaxed)) {
     // THE DRY SIGNAL STOPS NOW; ONLY THE REVERB TAILS.
@@ -1976,6 +2000,22 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       chunk = std::min<std::size_t>(chunk, std::max<std::size_t>(remaining, 1));
     }
     chip::spu::render(chip_, interleaved + done * 2, chunk);
+    // THE BYPASS IS RE-ASSERTED EVERY CHUNK, NOT READ ONCE PER render() CALL.
+    //
+    // It used to be checked once, at the top of this function, which made it a no-op for any 0xC2 the
+    // music itself applies inside the same call: the cue turned the reverb back on and nothing turned
+    // it off again. MEASURED by the audit, on the same sequence: with the device's own 512-frame
+    // chunking, wet vs dry differs in 174142 of 176400 samples and wet+bypassed vs dry differs in 0 -
+    // correct; with a SINGLE render() call, wet vs bypassed differs in 0 samples, i.e. the bypass did
+    // nothing at all. The old comment claimed a press "takes effect at once instead of at the next
+    // 0xC2" - true only when the caller happened to render in chunks.
+    //
+    // Checked HERE, after this chunk's cues have been applied and immediately before the reverb is
+    // processed, the flag wins within a call as well, and it is still a live read of the atomic so a
+    // press from the UI thread lands on the next chunk rather than the next render call.
+    if (reverbBypassed_.load(std::memory_order_relaxed)) {
+      reverb_.setEnabled(false);
+    }
     // The reverb runs over the SUMMED voices, which is what the hardware does - it is a global effect
     // on the SPU's output, not a per-voice one. Added to the dry signal and clamped, because the wet
     // can push a loud passage past full scale and wrapping there would be audible as a click rather

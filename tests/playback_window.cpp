@@ -2130,6 +2130,49 @@ int main() {
       return static_cast<int>(player.notesTriggered());
     };
 
+    // --- THE BRANCH CONSUMES NO TIME, which counting notes cannot see ---------------------------
+    //
+    // The check above was the whole coverage of this branch, and it does not guard this half:
+    // REVERTING `jumpShift` to `shift` in the walk still passes it 116/0. The property that matters is
+    // WHEN the destination's note happens - a jump takes no time, so note C is at tick 36 (the
+    // branch's own tick, which the probe measured at frame 16560) and NOT at tick 60, where a jump
+    // that consumed the two passes' 24 ticks would land it (frame 27600). Both figures are the audit's
+    // (scratch/audit/out_audit_branch_onset.txt), and this is the assertion that was missing.
+    //
+    // Measured through the public API: render one frame at a time and watch notesTriggered(). A
+    // frame-at-a-time render is the only way to see the onset frame itself rather than the chunk
+    // boundary it happened to land in - the probe's 16560 is a multiple of its 48-frame block.
+    {
+      akseq::play::PlayerOptions opts;
+      opts.playbackSeconds = 0.0;
+      opts.fadeSeconds = 0.0;
+      akseq::play::Player player(branchSequence(true, true), opts);
+      const std::uint64_t tick36 = player.frameAtTick(36);
+      const std::uint64_t tick60 = player.frameAtTick(60);
+      std::vector<std::uint64_t> onsets;
+      std::uint64_t seen = 0;
+      std::int16_t one[2] = {0, 0};
+      for (std::uint64_t f = 0; f < 44100 * 2 && onsets.size() < 4; ++f) {
+        player.render(one, 1);
+        if (player.notesTriggered() > seen) {
+          seen = player.notesTriggered();
+          onsets.push_back(player.positionFrames());
+        }
+      }
+      std::printf("      onsets by frame: ");
+      for (const std::uint64_t at : onsets) std::printf("%llu ", static_cast<unsigned long long>(at));
+      std::printf("(tick 36 = %llu, tick 60 = %llu)\n", static_cast<unsigned long long>(tick36),
+                  static_cast<unsigned long long>(tick60));
+      check(onsets.size() == 4, "the branch's destination still plays, so there are four onsets");
+      if (onsets.size() == 4) {
+        const std::uint64_t after = onsets[3];
+        check(after + 200 >= tick36 && after <= tick36 + 200,
+              "THE JUMP CONSUMES NO TIME: the note after the 0xF0 onsets at tick 36, not later");
+        check(after + 5000 < tick60,
+              "and it is nowhere near tick 60, where a jump that consumed its passes would land it");
+      }
+    }
+
     // WITHOUT the branch, both passes play their tail: A, B, A, B, C = 5.
     const int without = triggeredIn(branchSequence(false, true));
     // WITH it, the final pass skips its tail: A, B, A, C = 4.
