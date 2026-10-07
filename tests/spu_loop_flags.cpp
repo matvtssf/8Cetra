@@ -134,8 +134,23 @@ Pass runArticulation(const akseq::play::AkaoBank& bank, std::size_t index, doubl
   return pass;
 }
 
-// The number of blocks an articulation's record spans, using the next DISTINCT start (the same bound
-// `psfinfo --bank` reports), and the flag byte of each block in that span.
+// The flag map over THE RAM THE VOICES ACTUALLY READ, FOLLOWING THE CHAIN.
+//
+// IT USED TO READ `bank.samples` AND BOUND EACH RECORD BY "THE NEXT DISTINCT ARTICULATION START", and
+// both halves of that stopped being true when the second sample collection arrived:
+//
+//   * `bank.samples` is collection 1 only, and the two collections OVERLAP in RAM, so after `upload`
+//     the bytes at an articulation's address are the LATER collection's. A map built from the image
+//     describes bytes no voice plays - it reported collection 1's stub at 0x38560 while the voice
+//     reads collection 2's 99,428-sample choir there.
+//   * THE SPU DOES NOT KNOW ABOUT ARTICULATIONS. A voice starts at a block and follows the chain until
+//     a block sets the END bit; where the next articulation begins is not part of the walk. That bound
+//     was harmless while every record was self-contained, and became wrong the moment collection 2's
+//     choir was longer than the distance to the next start inside its span.
+//
+// So this walks exactly what the hardware walks: from the start block, one block at a time, until a
+// flag byte with bit 0 set. `endWithoutRepeat` is the END+Mute that stops a voice for good; the
+// `kChainCap` is a guard against a chain that never ends, not an expected size.
 struct RecordSpan {
   std::size_t blocks = 0;
   std::size_t endBlocks = 0;
@@ -144,24 +159,24 @@ struct RecordSpan {
   std::uint8_t lastFlag = 0;
 };
 
-RecordSpan spanOf(const akseq::play::AkaoBank& bank, std::size_t index) {
-  const std::uint32_t sectionEnd = bank.spuDest + bank.sampleSize;
+constexpr std::size_t kChainCap = 200000;
+
+RecordSpan spanOf(const akseq::chip::spu::Ram& ram, const akseq::play::AkaoBank& bank,
+                  std::size_t index) {
   const std::uint32_t start = bank.articulations[index].spuStart;
-  std::uint32_t next = sectionEnd;
-  for (const akseq::play::AkaoArticulation& other : bank.articulations) {
-    if (other.spuStart > start && other.spuStart < next) next = other.spuStart;
-  }
+  const std::size_t firstBlock = start / kBlockBytes;
+  const std::size_t ramBlocks = ram.size() / kBlockBytes;
 
   RecordSpan span;
-  const std::size_t base = start - bank.spuDest;  // block 0 of the record inside bank.samples
-  span.blocks = (next - start) / kBlockBytes;
-  for (std::size_t b = 0; b < span.blocks; ++b) {
-    const std::uint8_t flag = bank.samples[base + b * kBlockBytes + 1];
+  for (std::size_t b = firstBlock; b < ramBlocks && span.blocks < kChainCap; ++b) {
+    const std::uint8_t flag = ram.read(static_cast<std::uint32_t>(b * kBlockBytes) + 1);
+    ++span.blocks;
+    span.lastBlock = span.blocks - 1;
+    span.lastFlag = flag;
     if ((flag & 1u) != 0) {
       ++span.endBlocks;
-      span.lastBlock = b;
-      span.lastFlag = flag;
       if ((flag & 2u) == 0) ++span.endWithoutRepeat;
+      break;
     }
   }
   return span;
@@ -193,6 +208,12 @@ int main() {
     return 1;
   }
   const akseq::play::AkaoBank& bank = *found;
+
+  // THE RAM THE VOICES READ. `upload` writes every collection in order, so the later one owns the
+  // addresses the two share - and every flag-map claim below is made against this rather than against
+  // an image section, because this is what a voice is actually pointed at.
+  akseq::chip::spu::Ram ram;
+  bank.upload(ram);
 
   std::printf("spu-loop-flags: %s\n", file.filename().string().c_str());
   std::printf("  bank: %zu articulation(s), section %u bytes at SPU 0x%05X (image +0x%X)\n",
@@ -240,11 +261,48 @@ int main() {
   check(zeroBlocks == bank.articulationCount(),
         "the 93 articulation starts are the only 16-zero-byte blocks in the section");
 
+  // --- 1b. The same census over the RAM the voices read, which is not collection 1's bytes ---------
+  // The overlap is the reason: collection 2 lands on top of collection 1 between 0x38560 and 0x75A40,
+  // so an articulation whose sample lives there reads collection 2's data. This counts what a voice
+  // would meet if it were pointed at every start in the merged bank - and unlike the image census,
+  // EVERY one of the 93 reaches an END, because a chain walk does not stop at the next articulation.
+  {
+    std::size_t cleanEnd = 0;
+    std::size_t noEnd = 0;
+    std::size_t muted = 0;
+    std::size_t looping = 0;
+    for (std::size_t i = 0; i < bank.articulationCount(); ++i) {
+      const RecordSpan s = spanOf(ram, bank, i);
+      if (s.endBlocks == 1 && s.lastBlock == s.blocks - 1) ++cleanEnd;
+      if (s.endBlocks == 0) ++noEnd;
+      if (s.endWithoutRepeat != 0) ++muted;
+      if (s.endBlocks == 1 && s.endWithoutRepeat == 0) ++looping;
+    }
+    std::printf("  RAM chain map: %zu clean END, %zu no END, %zu END+Mute (one-shot), %zu END+REPEAT (loop)\n",
+                cleanEnd, noEnd, muted, looping);
+    check(cleanEnd == bank.articulationCount(),
+          "every articulation's chain in RAM reaches its END on its own last block");
+    check(noEnd == 0, "no articulation's chain runs off the end of RAM");
+    // THE CHOIRS ARE ONE-SHOTS, and their length is the measured one: 3551 blocks x 28 samples is
+    // 99,428 samples = 2.255 s at 44.1 kHz, which is the figure the captured real SPU RAM gives for
+    // collection 2's first sample. Two independent routes to the same number.
+    const RecordSpan choirOne = spanOf(ram, bank, 53);
+    std::printf("  art 53 (the first choir): %zu blocks = %zu samples, flag 0x%02X\n", choirOne.blocks,
+                choirOne.blocks * 28, choirOne.lastFlag);
+    check(choirOne.blocks == 3551, "art 53's chain is 3551 blocks");
+    check(choirOne.lastFlag == 0x01, "art 53's END is END+Mute (0x01), so the voice stops for good");
+    bool allChoirsMute = true;
+    for (std::size_t i = 53; i <= 58; ++i) {
+      if (spanOf(ram, bank, i).endWithoutRepeat == 0) allChoirsMute = false;
+    }
+    check(allChoirsMute, "all six choir articulations (53..58) end with END+Mute");
+  }
+
   // --- 2. Every record's END flag is its LAST block, and nothing in a record mutes early --------
   std::size_t endsAtLastBlock = 0;
   std::size_t recordsWithEarlyMute = 0;
   for (std::size_t i = 0; i < bank.articulationCount(); ++i) {
-    const RecordSpan span = spanOf(bank, i);
+    const RecordSpan span = spanOf(ram, bank, i);
     if (span.endBlocks == 1 && span.lastBlock == span.blocks - 1) ++endsAtLastBlock;
     if (span.blocks > 0 && span.endWithoutRepeat != 0 && span.lastBlock != span.blocks - 1) {
       ++recordsWithEarlyMute;
@@ -256,7 +314,7 @@ int main() {
         "no articulation is muted anywhere but its final block (the 'muted at block 0' claim)");
 
   // --- 3. Articulation 42, the six-voice swell at 1:10, is an ENDLESS LOOP -----------------------
-  const RecordSpan choir = spanOf(bank, 42);
+  const RecordSpan choir = spanOf(ram, bank, 42);
   std::printf("  art 42: %zu blocks, END at block %zu with flag 0x%02X, END-without-REPEAT %zu\n",
               choir.blocks, choir.lastBlock, choir.lastFlag, choir.endWithoutRepeat);
   check(choir.blocks == 717, "articulation 42 spans 717 blocks");
@@ -267,9 +325,17 @@ int main() {
 
   // --- 4. The same thing through the production voice pipeline ----------------------------------
   // 1.5 s at the natural rate covers art 42's 0.455 s of source three times over, so its loop has
-  // wrapped; 53 is the 0.568 s one-shot whose END+Mute is its final block.
+  // wrapped.
+  //
+  // ART 53 IS RENDERED FOR LONG ENOUGH TO REACH ITS END *AND* TO GET PAST IT WHOLLY. It used to be
+  // 1.2 s, which was right while art 53 read collection 1's stub; with collection 2 uploaded, art 53
+  // is the 3551-block choir (99,428 samples = 2.255 s), so 1.2 s stops halfway and the voice never
+  // meets its END+Mute at all - `endx` false, `on` true. A render that is too short does not fail to
+  // show the mute; it fails to reach the block that would. And 3.0 s is still too short to check that
+  // the silence is EXACT: `late` is the last quarter, which would begin at 2.25 s, five milliseconds
+  // BEFORE the mute, so the strict check below needs a window whose last quarter starts after it.
   const Pass swell = runArticulation(bank, 42, 1.5);
-  const Pass oneShot = runArticulation(bank, 53, 1.2);
+  const Pass oneShot = runArticulation(bank, 53, 4.0);
   std::printf("  art 42 render: energy early/middle/late %.0Lf / %.0Lf / %.0Lf, on=%d endx=%d\n",
               swell.early, swell.middle, swell.late, swell.on ? 1 : 0, swell.endx ? 1 : 0);
   std::printf("  art 53 render: energy early/middle/late %.0Lf / %.0Lf / %.0Lf, on=%d endx=%d\n",
@@ -281,9 +347,10 @@ int main() {
   check(swell.late * 4 > swell.middle,
         "art 42's late output is within 6 dB of its middle output (a sustained pad, not a one-shot)");
 
-  check(oneShot.endx, "art 53 crossed its END block");
+  check(oneShot.endx, "art 53 crossed its END block (needs a render longer than its 2.255 s)");
   check(!oneShot.on, "art 53's END-without-REPEAT muted the voice");
   check(oneShot.late == 0, "art 53 is EXACTLY silent after the mute");
+  check(oneShot.early > 0, "art 53 produced sound before the mute, so the silence above is the mute");
 
   std::printf("  %d check(s), %d failure(s)\n", g_checks, g_failures);
   if (g_failures != 0) return 1;
