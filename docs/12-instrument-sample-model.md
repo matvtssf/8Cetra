@@ -538,3 +538,87 @@ reaching 0.93 against the decoded section, and on the autocorrelation-vs-`names.
 **THAT IS ALSO A FINDING ABOUT `--audition`: it is not a faithful reference render for sample comparison,
 and anyone using it that way will measure the loop, the envelope and the transposition rather than the
 sample.**
+
+## 17. OWA AT 1:10, THE MAPPING, AND A 0x800 COORDINATE ERROR THAT INVALIDATES TWO OF MY OWN SECTIONS
+
+`spu-dev` ran three independent checks on OWA. **The answers, and two corrections to this project's own
+records, which matter more than the answers.**
+
+### 17.1 WHAT ACTUALLY SOUNDS AT 1:10
+
+Tick **6730** (E8 period 25842 -> **120.20 BPM**, 10.3996 ms/tick). **FOUR notes sound**:
+`trk7/42/key77`, `trk13/45/key26`, `trk15/53/key60`, `trk16/53/key60`.
+
+**AND THE ARRANGEMENT BOUNDARY IS TICK 6744 = 70.1 s**, where tracks 4,5,6,7,8,9,10,12,13 all enter. **The
+user's "1:10" is exactly a section change**, which is why it is a meaningful landmark and not an arbitrary
+timestamp.
+
+* **Articulation 42 is the ONLY sustained sound at 1:10**: 717 blocks = 0.455 s, loop at byte 5744/11472 =
+  50.1%, last block `0x03` (endless loop), harmonics **754/1505/2258/3004 Hz**, periodicity 0.98 - a steady,
+  strongly harmonic looped tone.
+* **Arts 45 and 53 are ONE-SHOTS** (last block `0x01` = End+Mute), decaying 11167 -> 217 and 4705 -> 69.
+
+### 17.2 THE PROGRAM -> ARTICULATION MAPPING IS NOT THE BUG - refuted by the reference's own source
+
+**VGMTrans sets `bUsesIndividualArts = true` INSIDE `EVENT_PROGCHANGE` (`0xA1`, `AkaoSeq.cpp:660`) and
+`EVENT_PROGCHANGE_NO_ATTACK` (`0xF2`, `:1354`) THEMSELVES.** So **program == articulation number**, and
+`program % 93` is the identity for all 21 of OWA's programs (17..58).
+
+**`docs/11` §15.8's key-range-region hypothesis IS REFUTED for OWA by the reference's own source.** The
+region/`artNum` indirection may exist for other games, but it is not what OWA does and it is not why
+anything is silent.
+
+### 17.3 THE CHOIR IS NOT IN THIS PSFLIB - three independent checks
+
+```
+positive control (art 42 window vs its own audio)   r = 1.0000
+null (choir vs choir)                               max 0.109
+best OWA articulation vs a choir                    0.518
++-1-octave sweep: art 45 reaches 0.813, BUT the SAME sweep against NON-choir SF2
+                  samples reaches 0.717-0.860 - so choirs do NOT stand out
+```
+
+**NO ARTICULATION IS A COPY OF `achoir`..`echoir`.**
+
+**AND THE FLAG MAP IS CLEAN**, contrary to a mid-investigation worry of the author's own: across all **30,201
+blocks**, flag **bit 2 (loop start) is set 0 times**, and **bit 0 (loop end) EXACTLY 93 times - one per
+articulation, ALWAYS on the last block.** The split is 64 endless loops (`0x03`) against 29 one-shots
+(`0x01`); OWA's 21 are 14/7. **So `applyLoopFlags` plus the record's `spuLoop` is STRUCTURALLY CORRECT.**
+
+**SO WHY DOES THE USER HEAR A CHOIR?** Three checks say it is not reachable from this data. Either it comes
+from a **different bank or the game's own audio path**, or **the sound being heard as a "choir" IS
+articulation 42 - a bright harmonic tone at 754/1505/2258/3004 Hz**, which is exactly the kind of spectrum a
+listener could describe that way. **A reference render diff would settle it. Listening cannot be falsified
+by correlation, and it should not be.**
+
+### 17.4 A 0x800 COORDINATE-FRAME ERROR - and it invalidates §16.10 and §16.12
+
+**TWO FRAMES DIFFER BY 0x800 AND THIS PROJECT HAS MIXED THEM.**
+
+* **`psfinfo` and VGMTrans index from the PS-X EXE TEXT, excluding its 0x800-byte header**, and report the
+  samples at **`+0xE0010`** and the sequence at **`+0x1C0000`**.
+* **The RAW ZLIB BODY INCLUDES that header**, so the same bytes sit at **`0xE0810`** and **`0x1C0800`**.
+
+**THE RAW-BODY FRAME IS DECIDED BY THE REFERENCE'S OWN DELIMITER RULE:** at `0xE0810` **all 93 of 93**
+articulations begin with the documented 16 zero bytes, with exactly 93 zero-runs in the section; at
+`0xE0010` only **5 of 93** do. **And art 42 decoded from the two offsets correlates at only `r = 0.163`.**
+
+**CONSEQUENCES FOR THIS DOCUMENT:**
+
+* **§16.12's strings envelope was measured 2048 bytes EARLY.** `scratch/strings_halves.py` read raw
+  `0xE0010`. **On the correct bytes, art 42's RMS before vs after the loop point is 6695 vs 6982 - 1.09x -
+  i.e. NO "swell then settle" at all.** The conclusion that the strings sample is "a normal swell-then-
+  sustain" was drawn from the wrong bytes.
+* **§16.10's "the reference's 0x156000 lands on noise" IS THE SAME MIX-UP.** In the psfinfo frame
+  `0x156000` **IS** the articulation table (raw-body `0x156800`), so the reference's constant was never
+  wrong in the way I claimed.
+
+**AND THE PRODUCTION LOADER IS NOT AFFECTED, which is the reassuring part:** `akao_bank.cpp` requires a
+valid articulation run after the sample section, and replicating its algorithm yields **exactly one
+candidate - header `0xE0800` -> samples at `0xE0810`, table `0x156800`, run 93**. **A structural loader was
+immune to a frame error that a hand-computed offset walked straight into.** That is the argument for the
+structural approach, made by accident.
+
+**ONE CHECK THE AUTHOR COULD NOT RUN:** whether VGMTrans's own `PSFFile` keeps the 0x800 EXE header - its
+`PSFFile.cpp` is not in the scratch clone. **That is the one fact that decides whether its hard-coded
+`0x156000` was ever right**, and it is a single file fetch.
