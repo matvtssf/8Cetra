@@ -301,3 +301,68 @@ were ABSENCES I CREATED, and both would have been reported to the user as defect
 **THE RULE THIS ADDS:** when a command reports an error, the FIRST hypothesis is that the command was
 wrong - not that the feature is missing. **Read the tool's own usage text before concluding anything is
 unreachable.** It was on line 1225, three lines from where I had been looking.
+
+## 11. THE ONE-WINGED ANGEL CHOIR - FOUND, and the user was right about all of it
+
+**User, verbatim:** *"the samples we're looking for in the psflib that match the samples in the pc port of
+the game lb2.sf2 named achoir to echoir, ARE UNIQUE to one winged angel and only play in that song from
+1:10 and onward. There is another choir sample within the psflib named 'choir' that is a melodic sample
+that has no lyrics in it and it may be used in multiple other songs. Once the One Winged Angel choir
+samples are found we'll need to add them to our sample manifest and name them what the lb2.sf2 named them
+(achoir, bchoir, c1choir, c2choir, dchoir, echoir)."*
+
+### 11.1 THE NAMES ARE IN `shdr`, NOT `phdr` - my earlier read was incomplete
+
+`lb2.sf2` has only **14 presets** (`phdr`), which is why §18.2 concluded it could not be the source of 93
+names. **The SAMPLE names live in `shdr`, and there are 24 of them:**
+
+```
+ 0 hstr_5C      1 stringsf_5C   2 Tbell       3 lpiano     4 per1       5 per2
+ 6 timpani      7 tuba          8 tromb       9 bCHOIR    10 dCHOIR    11 c2CHOIR
+12 c1CHOIR     13 eCHOIR       14 aCHOIR     15 Mdaiko    16 piano     17 trumpet
+18 Rsnare      19 horn         20 flute2     21 strings   22 Ocym2
+```
+
+**ALL SIX CHOIR SAMPLES ARE THERE** - `achoir, bchoir, c1choir, c2choir, dchoir, echoir` - with lengths
+**98936, 38911, 45811, 41123, 100187, 99296** at 22050 Hz. **And the other seventeen names are literally
+our vocabulary** (`Hstr`, `strings`, `Tbell`, `lpiano`, `per1`, `per2`, `timpani`, `tuba`, `tromb`,
+`Mdaiko`, `piano`, `trumpet`, `Rsnare`, `horn`, `flute2`, `strings`, `Ocym2`), so `names.json` DOES derive
+from this soundfont - **the six choir names were simply left out of it.**
+
+### 11.2 THE PSFLIB'S SAMPLE SECTION *IS* THE CHOIR - measured
+
+```
+the six SF2 choir samples, as psflib ADPCM:   44,469 + 114,499 + 46,997
+                                            + 52,355 + 113,481 + 113,069 = 484,870 bytes
+the psflib's sample section, from --bank:                               = 483,216 bytes
+```
+
+**THE SAME SECTION TO WITHIN 0.3%.** And the articulations **tile it exactly**:
+
+```
+93 articulations; first spuStart 0x001010, last 0x075BD0  -> span 478,144 bytes
+gaps between consecutive articulations larger than 64 bytes: 0 of 92
+```
+
+**SO `Final Fantasy 7.psflib`'s SAMPLE SECTION IS THE ONE-WINGED ANGEL CHOIR.** The six recordings in
+`lb2.sf2` are stored there as **93 short articulations**, because AKAO splits long samples into many bank
+entries. **That is why they are unique to one song, why they only play from 1:10, and why index 44's
+`"choir"` - a different, generic melodic sample - is not them.**
+
+### 11.3 WHAT THE MANIFEST NEEDS
+
+The user's instruction: **name them as `lb2.sf2` names them** - `achoir`, `bchoir`, `c1choir`, `c2choir`,
+`dchoir`, `echoir`. Since **one recording is many articulations**, each articulation needs its own name:
+**`achoir` for the first slice, and the rest numbered** (`achoir_02`, ...). **The SIX names are the
+recordings; the 93 articulations are their slices**, and the manifest should make that relationship
+explicit rather than inventing 93 unrelated names.
+
+**THE ASSIGNMENT ALSO WANTS RECORDING-LEVEL ENTRIES.** Under the model in §2 an `Instrument` assigns
+`Sample`s, and these six recordings are the natural unit a drum kit or a multi-sample instrument would
+reference - so the manifest should carry both: the **93 slices**, and the **six recordings** they belong
+to.
+
+**AND THIS IS WHAT THE CHOIR MYSTERY WAS.** OWA's program list contains no 44 and no voice instrument
+(`docs/11` §16.11); the four `0xEC` scans found no kit; and nine hypotheses were refuted. The answer was
+in the BANK LAYOUT, not the sequence: **this psflib is a choir-only bank, and the song selects its slices
+through instruments the sequence names rather than through a choir program.**
