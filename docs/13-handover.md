@@ -199,3 +199,39 @@ can say whether that is right.
 **WHAT THE USER CAN DO TO JUDGE IT:** render a passage with sustained strings and vibrato
 (`--render`), and compare it with a reference player. The numbers above say what the file asks for;
 only the ear can say whether we deliver it.
+
+## 11. THE USER'S VIBRATO RECORDING - what it is, and how far the measurement got
+
+**The user recorded `tifavibrato.wav` in the workspace root**: 48000 Hz mono **24-bit**, 23.36 s. It is
+**a melody playing roughly eight bars of Tifa's Theme, soloed in a PSF SPU player**. Their own visual
+estimate is **about 162 ms per cycle (6.17 Hz)** and they explicitly say not to treat it as definitive.
+
+**THREE MEASUREMENT ATTEMPTS, AND WHY EACH FAILED:**
+
+1. **Zero-crossing pitch.** Period 100 ms / 10.00 Hz at an autocorrelation of **0.019** - i.e. no
+   periodicity found - with an impossible 800-8100 Hz range. **A zero-crossing rate is not a pitch
+   estimator on harmonic material.**
+2. **Integer-lag autocorrelation pitch over the whole file.** Period 75 ms / 13.33 Hz at autocorrelation
+   **0.713**, which looks convincing and is wrong: **a melody's note-to-note movement dominates**, and the
+   detected period is the NOTE RATE, not vibrato. (75 ms is also suspiciously close to half the user's
+   162 ms, which is what a subharmonic would look like.)
+3. **Longest sustained single note (1.80 s at 440 Hz), detrended against a moving average.** Result
+   **0.0 cents peak-to-peak and autocorrelation 0.000** - but this is a LIMIT OF THE METHOD, not a fact
+   about the music: **integer-lag autocorrelation quantises pitch to `sr/lag`**, and at 440 Hz one lag step
+   is `1200*log2(109/108)` = **16 cents**. A vibrato of a few cents is invisible to it, and every frame
+   returns the same lag.
+
+**WHAT WOULD ACTUALLY MEASURE IT - the next step, and it is small:**
+
+* **PARABOLIC INTERPOLATION around the autocorrelation peak**, which gives sub-lag resolution and is the
+  standard fix for exactly this. Without it no few-cent vibrato is measurable.
+* Then **autocorrelate the interpolated pitch track inside one sustained note**, which attempt 3 already
+  isolates successfully (449 frames, 1.80 s).
+* **THE TARGET IS THE USER'S 162 ms / 6.17 Hz.** A method that cannot reproduce a known 162 ms period on a
+  recording where it is plainly visible is not yet a measurement.
+
+**AND THE CONNECTION TO OUR CODE:** the census says the dominant vibrato in the collection is
+`delay 96, rate 1, shape 6, depth 10 of 127` (`docs/13` section 10). **If `rate 1` should produce a 162 ms
+period, that is a directly checkable statement about our implementation** - and it is the comparison worth
+making, because the depth (measured earlier at 0.61% against a published 0.55%) and the RATE are separate
+questions and only the rate has an independent number to test against.
