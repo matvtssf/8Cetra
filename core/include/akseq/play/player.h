@@ -266,10 +266,19 @@ class Player {
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
   // HOW MANY TRACKS CURRENTLY SOUND ON TWO VOICES. "Twice the channels" as a number, and what the
   // overlay tests assert on rather than re-deriving the allocation for themselves.
+  //
+  // IT COUNTS LAYERS THAT ARE OPEN, NOT VOICES THAT ARE RESERVED, and the first version got that wrong.
+  // It tested `overlayVoiceOfTrack_` alone, so a layer released by 0xF5 still counted - and the test's
+  // section [5] reported "0xF5 released the layer: FAIL" for what turned out to be a fault in this
+  // accessor rather than in the release. The two states are genuinely different, and the difference is
+  // deliberate: the VOICE stays allocated across an 0xF5/0xF4 pair so that a re-arm lands on the SAME
+  // channel instead of hopping, while the LAYER only sounds while 0xF4 is in force. This accessor
+  // answers the audible question - how many are sounding - and `overlayVoiceOfTrack_` answers the
+  // allocation question for anyone who needs that one instead.
   [[nodiscard]] std::size_t overlayLayersOpen() const noexcept {
     std::size_t n = 0;
-    for (const std::uint8_t v : overlayVoiceOfTrack_) {
-      if (v != kNoOverlayVoice) ++n;
+    for (std::size_t i = 0; i < overlayVoiceOfTrack_.size() && i < overlayOnOfTrack_.size(); ++i) {
+      if (overlayOnOfTrack_[i] && overlayVoiceOfTrack_[i] != kNoOverlayVoice) ++n;
     }
     return n;
   }

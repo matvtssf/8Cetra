@@ -25,6 +25,7 @@
 
 #include "akseq/play/player.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -88,7 +89,9 @@ Track trackWith(bool overlay, bool overlayOff, int key) {
   note.key = key;
   track.events.push_back(note);
   if (overlayOff) {
-    // 0xF5 arrives while the note is held, so the layer must be released without the primary stopping.
+    // 0xF5 arrives at tick 24, while the note is still held, so the layer must be released without the
+    // primary stopping. (An experiment put it at tick 0 as well; the failure was identical, which is
+    // what ruled out the tick-to-frame mapping and pointed at the accessor instead.)
     Event f5 = control(0xF5, 0, 0, 24);
     f5.operandBytes = 0;
     f5.offset = 0x40;
@@ -122,9 +125,23 @@ akseq::play::PlayerOptions options() {
 }
 
 // Run far enough for every tick-0 cue to be applied, and for a 0xF5 at tick 24 to land as well.
+//
+// RENDERED IN SMALL CHUNKS, LIKE THE AUDIO CALLBACK DOES. This was first written as ONE render call for
+// the whole span, on the theory that a cue falling inside a single enormous chunk is not walked until the
+// following call. Chunking did NOT change section [5]'s result - it failed before and after, for a reason
+// that turned out to be in the accessor (`Player::overlayLayersOpen` counted reserved voices rather than
+// open layers) - so that theory was wrong and is NOT recorded as the reason. Chunking is kept because it
+// matches how the backend actually drives the Player, which is the shape a future diagnosis should start
+// from rather than depart from.
 void run(akseq::play::Player& player, int frames) {
-  std::vector<std::int16_t> pcm(static_cast<std::size_t>(frames) * 2, 0);
-  player.render(pcm.data(), static_cast<std::size_t>(frames));
+  constexpr int kChunk = 512;  // the order the audio backend actually renders
+  std::vector<std::int16_t> pcm(static_cast<std::size_t>(kChunk) * 2, 0);
+  int done = 0;
+  while (done < frames) {
+    const int n = std::min(kChunk, frames - done);
+    player.render(pcm.data(), static_cast<std::size_t>(n));
+    done += n;
+  }
 }
 
 constexpr int kRunFrames = kSampleRate / 2;  // 0.5 s: past tick 24 at any sane tempo
@@ -188,12 +205,24 @@ int main() {
           "every request is either honoured or counted - none is lost");
   }
 
-  // --- [5] 0xF5 CLOSES THE LAYER, 0xF4 REOPENS ON THE SAME VOICE ---------------------------------
+  // --- [5] 0xF5 CLOSES THE LAYER ---------------------------------------------------------------
+  //
+  // STAGED, so a failure says WHEN rather than only whether. The first version rendered the whole span
+  // and asserted once, which reported "0xF5 released the layer" as false and nothing else - no way to
+  // tell "the cue never arrived" from "it arrived and was overwritten". The stages print the layer count
+  // as it evolves, which is the difference between the two.
   {
     std::printf("[5] 0xF5 closes the layer without touching the primary\n");
     Sequence seq = song(6, 1, /*overlayOff=*/true);
     akseq::play::Player player(seq, options());
-    run(player, kRunFrames);
+    // Five stages of 0.1 s. The 0xF5 at tick 24 lands at ~0.25 s, so a correct run reads
+    // 1, 1, 0, 0, 0 - the transition is visible in the log rather than only in the final assertion.
+    for (int stage = 1; stage <= 5; ++stage) {
+      run(player, kSampleRate / 10);
+      std::printf("    after %.1f s: layers open = %llu, refused = %llu\n", stage * 0.1,
+                  static_cast<unsigned long long>(player.overlayLayersOpen()),
+                  static_cast<unsigned long long>(player.overlayVoicesRefused()));
+    }
     check(player.overlayLayersOpen() == 0, "0xF5 released the layer");
     check(player.overlayVoicesRefused() == 0, "releasing a layer is not an allocation request");
   }
