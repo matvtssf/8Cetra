@@ -67,6 +67,13 @@ Leave the tree in this state before reporting done:
 Screenshots: `--screenshot <path>` with `--exit-after <ms>`. Note that `--report` and `--rail` **hang without
 `--exit-after`**, so always pass it.
 
+**Never launch anything through a `.cmd` file — use PowerShell or Python.** The user's words: *"do not use CMD
+files to open things because I won't be here to click Run every time. Use python scripts or powershell please."*
+A `.cmd` launcher needs a human to double-click it, so an agent that shells out to one stalls or falls back to
+something improvised. `run-cetra.cmd` exists in the tree; do **not** invoke it, and do not add new `.cmd`
+launchers — drive `akseq-qt.exe` directly from PowerShell (`Start-Process` / `&` with `--screenshot` and
+`--exit-after`), or wrap the sequence in a `.ps1` under `tools/` when it needs to be repeatable.
+
 ## 6. Product conventions that are not negotiable
 
 - **No emoji anywhere in the product.**
