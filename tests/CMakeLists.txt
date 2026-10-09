@@ -261,6 +261,16 @@ if(NOT AKSEQ_NO_CHIP)
   target_compile_options(mute_solo PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME mute_solo COMMAND mute_solo)
 
+  # The 0xF4 overlay voice: a track that sounds on TWO chip voices. 104 Anxious Heart is the only song in
+  # the FF7 set that uses the opcode, on five string tracks (docs/21, docs/22 item 2.1). This covers the
+  # allocation policy and the 24-voice budget; it does NOT cover the second voice SOUNDING, which needs a
+  # bank carrying two articulations with real sample data - see the file's own header before reading a
+  # green run as proof that the strip lights up.
+  add_executable(overlay_voice overlay_voice.cpp)
+  target_link_libraries(overlay_voice PRIVATE akseq_core)
+  target_compile_options(overlay_voice PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME overlay_voice COMMAND overlay_voice)
+
   # WHAT END-WITHOUT-REPEAT DOES TO A VOICE, on the real One-Winged Angel bank: the flag census over the
   # bytes the Player uploads, and the same articulation driven through the production voice pipeline so
   # the looped swell (art 42, END flag 0x03) is still sounding after its loop has wrapped while the
