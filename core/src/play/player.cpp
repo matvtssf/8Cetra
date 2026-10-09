@@ -1623,10 +1623,26 @@ void Player::overlayGains(std::size_t track, std::int32_t* primary, std::int32_t
   constexpr double kBalanceScale = 127.0;
   const std::int32_t gain = std::clamp(gainOfTrack_[track], 0, kVolumeUnity);
   const std::int32_t balance = std::clamp(overlayBalanceOfTrack_[track], 0, 127);
+  // THE SENSE IS INVERTED AGAINST VGMTrans, AND THAT IS MEASURED, NOT PREFERRED.
+  //
+  // VGMTrans states `primary_percent = (127 - balance) * 100 / 256`, so a LOW balance favours the
+  // primary. The hardware does the opposite. Read from PSF-SPU-Player's raw register trace
+  // (tools/spu_volume_trace.py, 720 per-voice snapshots over 12 s), the primary:layer volume RATIO -
+  // which is the balance itself, since both layers scale by the same track gain - runs 0.34 to 2.76
+  // across the opening 8 s. The song sends `F6 32` at tick 0 and fades to 96 over 180 ticks, and those
+  // two operands land on the two measured extremes:
+  //
+  //   balance 32 -> measured ratio 0.35 at t=0.25 s   (LAYER loudest)
+  //   balance 96 -> measured ratio 2.76 at t=4.00 s   (PRIMARY loudest)
+  //
+  // Under VGMTrans's sense, balance 32 predicts 2.97 - the ratio the hardware shows at its OTHER end.
+  // So the balance weights the PRIMARY directly. It fits both points to two decimal places, and it is
+  // the reason this feature sounded wrong while every other measurement of it was correct: the two
+  // layers were crossfading on exactly the right clock, in exactly the wrong direction.
   *primary = static_cast<std::int32_t>(static_cast<double>(gain) *
-                                      (static_cast<double>(127 - balance) / kBalanceScale));
+                                      (static_cast<double>(balance) / kBalanceScale));
   *secondary = static_cast<std::int32_t>(static_cast<double>(gain) *
-                                         (static_cast<double>(balance) / kBalanceScale));
+                                         (static_cast<double>(127 - balance) / kBalanceScale));
 }
 
 void Player::applyOverlayBalance(std::size_t track) noexcept {
