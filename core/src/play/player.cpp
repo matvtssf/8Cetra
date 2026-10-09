@@ -185,6 +185,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   overlayProgramOfTrack_.assign(trackCount, 0);
   overlayOnOfTrack_.assign(trackCount, false);
   overlayBalanceOfTrack_.assign(trackCount, 64);
+  // Nothing is claimed and no note is waiting. See the header for why a primary is only claimed when its
+  // track's first note keys.
+  primaryAssigned_.assign(trackCount, false);
+  pendingLayerKey_.assign(trackCount, -1);
+  pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
 
   drumKitOfTrack_.assign(trackCount, -1);
   // Drum kits (0xEC). The operand is a relative offset, computed from the byte AFTER its two
@@ -1588,8 +1593,10 @@ std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
 // ---- THE OVERLAY LAYER (0xF4): allocation, and the balance gain --------------------------------------
 
 bool Player::voiceIsFree(std::size_t voice) const noexcept {
-  for (const std::uint8_t v : voiceOfTrack_) {
-    if (static_cast<std::size_t>(v) == voice) return false;
+  // A PRIMARY ONLY OCCUPIES ITS VOICE ONCE IT HAS BEEN CLAIMED - see the header. Counting every track's
+  // static index here is what put the layers at 15..19 instead of the measured 5..9.
+  for (std::size_t i = 0; i < voiceOfTrack_.size() && i < primaryAssigned_.size(); ++i) {
+    if (primaryAssigned_[i] && static_cast<std::size_t>(voiceOfTrack_[i]) == voice) return false;
   }
   for (const std::uint8_t v : overlayVoiceOfTrack_) {
     if (v != kNoOverlayVoice && static_cast<std::size_t>(v) == voice) return false;
@@ -1650,6 +1657,28 @@ void Player::applyOverlayBalance(std::size_t track) noexcept {
 
 void Player::apply(const Cue& cue) noexcept {
   if (cue.track >= tracks_) return;
+  // CLAIM THE PRIMARY BEFORE THE REFERENCE BELOW IS TAKEN. Doing it here rather than inside the NoteOn
+  // case is what keeps this change small: `voice` is a reference and cannot be re-seated, so a claim
+  // made after the binding would leave every write in the note-on path aimed at the previous voice. The
+  // kind is already known, so the claim happens exactly when a note needs it and never earlier - which
+  // is the whole point, because a Program cue must NOT claim: all fifteen tracks carry a tick-0 program,
+  // so claiming there would reserve 0..14 and reproduce the very arrangement that was measured wrong.
+  if (cue.kind == CueKind::NoteOn && !primaryAssigned_[cue.track]) {
+    for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
+      if (voiceIsFree(v)) {
+        voiceOfTrack_[cue.track] = static_cast<std::uint8_t>(v);
+        break;
+      }
+    }
+    primaryAssigned_[cue.track] = true;
+  }
+  // A NOTE ON A TRACK WITH THE OVERLAY ARMED REMEMBERS ITS KEY, and the layer is keyed at the end of the
+  // frame - see `flushPendingLayers` and the header. The layer voice is deliberately NOT allocated yet:
+  // doing it here, inside the note-on, interleaves notes and layers per track and yields primaries
+  // 0,2,4,6,8 with layers 1,3,5,7,9. The hardware keys the primaries first and the layers second.
+  if (cue.kind == CueKind::NoteOn && overlayOnOfTrack_[cue.track]) {
+    pendingLayerKey_[cue.track] = cue.a;
+  }
   const std::size_t voiceIndex = voiceOfTrack_[cue.track];
   if (voiceIndex >= chip::spu::kVoiceCount) return;
   auto& voice = chip_.voices[voiceIndex];
@@ -1683,7 +1712,11 @@ void Player::apply(const Cue& cue) noexcept {
     case CueKind::OverlayOn: {
       overlayProgramOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(cue.a));
       overlayOnOfTrack_[cue.track] = true;
-      if (overlayVoiceOfTrack_[cue.track] == kNoOverlayVoice) {
+      // ONLY IF THE TRACK'S PRIMARY IS ALREADY CLAIMED. At tick 0 the overlay cue runs BEFORE its own
+      // note, so nothing is claimed yet and allocating here would hand the layer voice 0 - the measured
+      // arrangement demands the layers come after all five primaries. For a later 0xF4 re-arm the primary
+      // is claimed already, so this allocates immediately and the pair stays put.
+      if (primaryAssigned_[cue.track] && overlayVoiceOfTrack_[cue.track] == kNoOverlayVoice) {
         // THE LOWEST FREE VOICE, where "free" is tested against BOTH maps: a voice already carrying some
         // other track's note is not available however tidy its number looks.
         //
@@ -2354,6 +2387,66 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       apply(cues_[nextCue_]);
       ++nextCue_;
       ++cuesApplied_;
+    }
+    // ---- THE LAYER PASS, AFTER THE FRAME'S CUES ---------------------------------------------------
+    //
+    // WHY IT IS HERE RATHER THAN INSIDE THE NOTE-ON. The cue sort is track-major, so a layer keyed
+    // inline interleaves with the other tracks' notes and produces primaries 0,2,4,6,8 with layers
+    // 1,3,5,7,9. MEASURED against PSF-SPU-Player's MCP, Anxious Heart's opening chord is primaries 0-4
+    // and layers 5-9 - all five primaries taken BEFORE any layer - and this pass is what produces that:
+    // by the time it runs every note-on of the frame has claimed its primary, so the layers take the
+    // next five free voices, and tracks 6-15 pick up 10-19 when they eventually sound.
+    for (std::size_t t = 0; t < pendingLayerKey_.size(); ++t) {
+      const std::int32_t layerKey = pendingLayerKey_[t];
+      if (layerKey < 0) continue;
+      pendingLayerKey_[t] = -1;
+      if (!overlayOnOfTrack_[t]) continue;
+      std::size_t layer = overlayVoiceOfTrack_[t];
+      if (layer == kNoOverlayVoice || layer >= chip::spu::kVoiceCount) {
+        layer = chip::spu::kVoiceCount;
+        for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
+          if (voiceIsFree(v)) {
+            layer = v;
+            break;
+          }
+        }
+        if (layer >= chip::spu::kVoiceCount) {
+          // NO FREE VOICE: counted, not silent, exactly as the overlay cue path counts it.
+          ++overlayVoicesRefused_;
+          continue;
+        }
+        overlayVoiceOfTrack_[t] = static_cast<std::uint8_t>(layer);
+      }
+      std::int32_t primaryGain = 0;
+      std::int32_t secondaryGain = 0;
+      overlayGains(t, &primaryGain, &secondaryGain);
+      const std::int32_t pan = panOfTrack_[t];
+      const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+      const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+      auto& layerVoice = chip_.voices[layer];
+      if (bank_ && !bank_->empty()) {
+        const std::size_t art = overlayProgramOfTrack_[t];
+        if (art >= bank_->articulationCount()) continue;
+        const AkaoArticulation& a = bank_->articulations[art];
+        const std::uint32_t startAddr =
+            (noAttackOfTrack_[t] && a.spuLoop >= a.spuStart) ? a.spuLoop : a.spuStart;
+        layerVoice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
+        layerVoice.configure(a.adsr);
+        layerVoice.pitch = bank_->pitchFor(layerKey, art, sampleRate_);
+        layerVoice.loop.repeatAddress = a.spuLoop / 16u;
+      } else {
+        const PreviewInstrument& inst =
+            previewInstruments()[static_cast<std::size_t>(overlayProgramOfTrack_[t])];
+        layerVoice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+        layerVoice.configure(inst.adsr);
+        layerVoice.pitch = pitchFor(layerKey, inst, sampleRate_);
+      }
+      layerVoice.pitchCounter = chip::spu::Pitch{};
+      layerVoice.volumeLeft.level = std::clamp(
+          static_cast<std::int32_t>(static_cast<double>(secondaryGain) * leftGain), 0, kVolumeUnity);
+      layerVoice.volumeRight.level = std::clamp(
+          static_cast<std::int32_t>(static_cast<double>(secondaryGain) * rightGain), 0, kVolumeUnity);
+      layerVoice.keyOn(chip_.ram);
     }
     std::size_t chunk = frames - done;
     if (nextCue_ < cues_.size()) {

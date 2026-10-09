@@ -584,6 +584,35 @@ class Player {
   // arithmetic and are applied in `apply()`, where the reasoning for the /256 is written down.
   std::vector<std::int32_t> overlayBalanceOfTrack_;
   std::uint64_t overlayVoicesRefused_ = 0;
+  // ---- ON-DEMAND PRIMARY VOICES, AND WHY THE MEASUREMENT FORCED IT -------------------------------
+  //
+  // MEASURED, not inferred, from PSF-SPU-Player's MCP (`tools/psf_mcp_client.py`), Anxious Heart's
+  // opening chord: the five string tracks sound on voices 0,1,2,3,4 and their five overlay layers on
+  // voices 5,6,7,8,9 - each layer sharing its primary's pitch (0/5 both 3305, 1/6 both 1965, 2/7 both
+  // 1472, 3/8 both 982, 4/9 both 413), all ten first active at the same 0.2095 s.
+  //
+  // `voiceOfTrack_[i] = i` CANNOT produce that. It reserves 0..14 for all fifteen tracks up front, so
+  // the first free voice is 15 and the layers land at 15..19 - the right count on the wrong channels.
+  // The hardware reserves nothing: only the five string tracks are keying at tick 0, so their primaries
+  // take 0..4, their layers take the next five free voices, and tracks 6-15 pick up 10..19 when they
+  // eventually sound.
+  //
+  // `primaryAssigned_` marks a primary as genuinely TAKEN, which happens when the track's first note
+  // keys - not when the track exists, and not at its Program cue (all fifteen tracks carry a tick-0
+  // program, so allocating there reproduces 0..14 exactly). Until then `voiceOfTrack_` keeps its static
+  // value purely so the reference at the top of `apply()` stays valid; the writes a Program cue makes to
+  // that not-yet-claimed voice are harmless, because the note-on rebuilds the start block, envelope,
+  // pitch and loop from the track's own state.
+  std::vector<bool> primaryAssigned_;
+  // A NOTE THAT NEEDS A LAYER REMEMBERS ITS KEY HERE. The layer cannot be keyed at the note-on itself,
+  // because the cue sort is track-major - `(frame, track, kind)` - so track 0's Program, OverlayOn and
+  // NoteOn all run before track 1's. Keying the layer inline would interleave with the notes and give
+  // primaries 0,2,4,6,8 with layers 1,3,5,7,9, which is NOT what the hardware does and NOT what was
+  // measured. Deferring the layer to a pass after the frame's cues keys all five primaries first, then
+  // all five layers - the measured arrangement. -1 means "no note waiting".
+  std::vector<std::int32_t> pendingLayerKey_;
+  // The voice a pending layer took, so the flush does not have to search twice.
+  std::vector<std::uint8_t> pendingLayerVoice_;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
   double bpm_ = 120.0;
