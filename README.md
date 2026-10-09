@@ -1,3 +1,5 @@
+**English** | [日本語](README.ja.md)
+
 # Akao Sequencer
 
 A music editor for Final Fantasy VII's original PlayStation soundtrack.
