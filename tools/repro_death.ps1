@@ -13,9 +13,14 @@
 #            their start. A -1 is NOT evidence of a bug in the application; it means the run was
 #            stepped on and must be repeated.
 #
-#   pwsh -File tools/repro_death.ps1 -Exe build\app\akseq.exe -Runs 3 -Seconds 60
+#   pwsh -File tools/repro_death.ps1 -Exe build-ui\ui\akseq-qt.exe -Runs 3 -Seconds 60
+#
+# NOTE: this reproducer was written for the retired Win32 shell's crash signatures (drawApp/loadSong
+# offsets, WndProc user-callback exceptions). The crash CLASSIFICATION below is generic and still useful
+# for any Windows GUI binary; the RVA hints and the resolve_rva example are Win32-shell-era and no longer
+# name live code. See docs/17-qt-migration-plan.md phase Q7.
 param(
-  [string]$Exe = 'build\app\akseq.exe',
+  [string]$Exe = 'build-ui\ui\akseq-qt.exe',
   [int]$Runs = 3,
   [int]$Seconds = 60,
   [int]$Seed = 12345,
@@ -80,7 +85,7 @@ function Get-NewestAkseqEvent([int]$pidWanted, [datetime]$since) {
 
 $deaths = @(); $hangs = @(); $kills = @(); $survived = 0
 for ($run = 1; $run -le $Runs; ++$run) {
-  if (-not $Quiet) { Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force }
+  if (-not $Quiet) { Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force }
   Start-Sleep -Milliseconds 500
   $outPath = Join-Path $root 'scratch\repro.out'
   $errPath = Join-Path $root 'scratch\repro.err'
@@ -170,6 +175,6 @@ for ($run = 1; $run -le $Runs; ++$run) {
     Get-Process -Id $procId -ErrorAction SilentlyContinue | Stop-Process -Force
   }
 }
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Output ("repro: SUMMARY crashed={0} hung={1} killed={2} survived={3}" -f $deaths.Count, $hangs.Count, $kills.Count, $survived)
 if ($deaths.Count -gt 0) { exit 1 } elseif ($hangs.Count -gt 0) { exit 3 } elseif ($kills.Count -gt 0) { exit 4 } else { exit 0 }

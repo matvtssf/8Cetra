@@ -1,0 +1,213 @@
+// Playback — the transport, ported from the Win32 shell's player management.
+//
+// This is what Q3 replaces the temporary tick counter with. The playhead reads the Player's own frame
+// cursor (`tickAtFrame(positionFrames())`), so what is on screen is what is being rendered rather than
+// a parallel clock that drifts away from the audio. That property is the whole point of
+// docs/08-playback-fidelity.md, and a UI that counts its own ticks loses it silently.
+//
+// The audio device is the project's own WASAPI backend (app/audio), not a Qt audio class: docs/03
+// §3.8 is explicit that the toolkit does not own the audio thread.
+//
+// Lifecycle rules carried over from the Win32 shell, both of which were bugs there first:
+//   * The Player is NOT rebuilt to change mute, solo, mixer, reverb bypass or loop. Rebuilding
+//     restarts the song underneath the user's cursor.
+//   * When a rebuild IS needed, the device is stopped and the old Player is kept alive until the end
+//     of the operation. `stopAudio()` clears the render callback and waits, and holding `retired`
+//     until scope exit is the second half of that guarantee — the AddressSanitizer report in the
+//     Win32 shell proved the device thread could otherwise be inside Player::render on freed memory.
+
+#pragma once
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <atomic>
+#include <cstddef>
+#include <vector>
+
+namespace akseq::audio {
+class AudioOutput;
+}
+
+namespace akseq::ui {
+
+class Playback {
+ public:
+  Playback();
+  ~Playback();
+
+  Playback(const Playback&) = delete;
+  Playback& operator=(const Playback&) = delete;
+
+  // Build a Player for this song and point the device at it. Returns false with `error` set when the
+  // bank or the device is unavailable; `playing` stays false in that case and the UI still works,
+  // because a machine with no audio device should degrade rather than fail.
+  bool load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
+            double playbackSeconds, double fadeSeconds, std::string* error);
+
+  void play();
+  void pause();
+  void stop();                       // returns to the start, like the Win32 shell's stop
+  // STOP AND HOLD A POSITION. `stop()` above always lands at zero, which is right for a fresh load and wrong
+  // for the transport's Stop — that one returns to where playback last started. This is the same stop with
+  // the landing position named, and it exists as its own method because the ORDER matters: `stop()` clears
+  // `heldTick_` and rings out, so the target has to be passed in rather than seeked to afterwards.
+  void stopAt(std::int32_t tick);
+  void seekToTick(std::int32_t tick);
+
+  // The atomic, not a copy. The device thread reads this every callback, so the UI's view of "are we
+  // playing" has to be the same value the render path acts on — otherwise the button and the audio can
+  // disagree, which is what "pause doesn't work" looked like from the outside.
+  [[nodiscard]] bool isPlaying() const { return playing_.load(std::memory_order_relaxed); }
+  [[nodiscard]] bool hasPlayer() const { return player_ != nullptr; }
+  // The position, from the Player's own cursor. 0 when there is no Player.
+  [[nodiscard]] std::int32_t currentTick() const;
+  // The tick the PLAYHEAD should show. Same as `currentTick()` except during a ring-out, when the render
+  // path is advancing the Player's frame cursor to decay the reverb but the music has stopped — a cursor
+  // that kept moving while nothing was playing would be a lie about what is happening.
+  [[nodiscard]] std::int32_t displayTick() const;
+  // WHERE A STOP LANDED. `displayTick` returns 0 whenever `stopped_`, because that is where a stop normally
+  // lands — but `stopAt` lands elsewhere, so the transport needs a way to ask. Returned without the stopped
+  // short-circuit and otherwise identical, so a caller cannot get a different answer than the playhead shows.
+  [[nodiscard]] std::int32_t stoppedTick() const;
+  // MOVE THE CURSOR TO A TICK WHILE STOPPED, and have the playhead report it.
+  //
+  // `seekToTick` alone is not enough, and that is the whole reason this exists: a seek is a REQUEST the render
+  // thread applies, so with nothing rendering — a stopped transport, or a headless run with no device stream —
+  // the cursor never moves and `displayTick` keeps answering 0. Clicking the progress bar therefore did nothing
+  // visible even though the seek logic was correct. The user reported it twice, and the self-test reproduced it
+  // exactly: `transport seek quarter: expected~2512 landed=0`.
+  void holdAtTick(std::int32_t tick);
+  // WHICH OF THE 24 HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice. Forwarded from the Player, which
+  // publishes it atomically from the render thread — see Player::soundingVoices(). The transport's channel
+  // visualizer is the only consumer, and it wants the VOICES rather than the tracks: a released note still
+  // lights its channel while the envelope decays.
+  [[nodiscard]] std::uint32_t soundingVoices() const;
+  // A hardware voice's envelope level, 0..32767. Forwarded from the Player like the mask.
+  [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const;
+  // THE ELAPSED TIME THE PLAYHEAD IS SHOWING — the seconds counterpart of `displayTick`.
+  //
+  // `currentSeconds()` below reads the player's raw frame cursor, which KEEPS ADVANCING through the ring-out
+  // after a pause or a stop so the reverb can decay. The tick readout already held its position, so the two
+  // disagreed and the progress bar carried on animating after a stop — the user's report, "the song progress
+  // bar keeps animating after a song has stopped or paused". One of the two had to move, and it is the one
+  // measuring the wrong thing.
+  [[nodiscard]] double displaySeconds() const;
+  // SECONDS AT AN ARBITRARY TICK, through the player's tempo map. Exposed because the transport has to place
+  // its readout at a tick it chose (a stop's landing position) and scaling by `tick / lastTick` is a linear
+  // approximation that is wrong the moment a song changes tempo.
+  [[nodiscard]] double secondsAt(std::int32_t tick) const;
+  [[nodiscard]] double currentSeconds() const;
+  [[nodiscard]] double totalSeconds() const;
+  [[nodiscard]] double bpmAtPlayhead() const;
+  [[nodiscard]] bool finished() const;
+
+  void setLooping(bool on);
+  [[nodiscard]] bool hasLoop() const;
+  [[nodiscard]] bool looping() const;
+  // THE LOOP BOUNDS, cached at load for the same reason `bankName_` is: the transport wants to draw the loop
+  // region, and reaching through for it once per frame would read the Player's fields from the UI thread
+  // while the render thread uses them. These are set in `load` and never change until the next load.
+  [[nodiscard]] std::int32_t loopStartTick() const { return loopStartTick_; }
+  [[nodiscard]] std::int32_t loopEndTick() const { return loopEndTick_; }
+
+  void setMutedMask(std::uint64_t mask);
+  void setTrackGain(int track, int gain);
+  void setTrackPan(int track, int pan);
+  void setReverbBypassed(bool bypassed);
+  void setReverbWet(int percent);
+
+  [[nodiscard]] const std::string& status() const { return status_; }
+  [[nodiscard]] const std::string& bankName() const { return bankName_; }
+  // The parsed sample bank, so the instrument/sample panes can describe it. Null when no song has been
+  // loaded or its image carried no bank. Exposed rather than copied because the bank is large and the
+  // model is derived from it, not from a duplicate.
+  [[nodiscard]] const akseq::play::AkaoBank* bank() const { return bank_.get(); }
+  // The shared owner, for callers that hand the bank to something outliving the call — `io_dialogs`'s
+  // WAV export takes a `shared_ptr` because it builds its own Player for the render, and that Player must
+  // not be left holding a pointer into a bank this object could release. Exposing the owner rather than
+  // only the raw pointer is what makes that safe rather than lucky.
+  [[nodiscard]] const std::shared_ptr<const akseq::play::AkaoBank>& sharedBank() const {
+    return bank_;
+  }
+
+  // PUBLIC because the device callback is a free function and has to name the type. It is not part of the
+  // intended API, which is what this comment is for.
+  //
+  // The callback target holds the Playback for the paused flag AND the Player to render, which is why it
+  // is a POD rather than the bare `Player*` the first version passed: given only a Player there was
+  // nothing to ask whether we were paused, so `playing_` was written in four places and read in NONE —
+  // pause stopped nothing, kept the audio playing, and let the cursor run on behind it.
+  struct RenderTarget {
+    Playback* self = nullptr;
+    akseq::play::Player* player = nullptr;
+  };
+  // Called by the device callback.
+  void renderForDevice(std::int16_t* interleaved, std::size_t frames);
+  // True while a pause or stop is ringing out. The UI uses it so the playhead does not advance during the
+  // tail — the music has stopped even though the reverb has not.
+  [[nodiscard]] bool tailRinging() const { return tailActive_.load(std::memory_order_relaxed); }
+
+ private:
+  void startAudio();
+  void stopAudio();
+  // Start the ring-out: key everything off and let the voices and the reverb decay INTO THE OUTPUT for
+  // `kTailSeconds`. The tail is heard, not computed and discarded — the first version made that mistake
+  // and it was audibly identical to a hard cut.
+  void beginTail();
+  // The tail is a musical window, chosen rather than inherited from the SPU's registers: this is a
+  // sequencer that sounds like the real thing, not an emulator bound by its limits.
+  static constexpr double kTailSeconds = 1.2;
+
+  // Guards the transport state across threads: the UI writes it, the device thread reads it every callback.
+  std::atomic<bool> playing_{false};
+  // Ring-out state. `tailFramesLeft_` is decremented by the device thread; when it reaches zero the
+  // callback restores the song's own mute mask and goes quiet.
+  std::atomic<bool> tailActive_{false};
+  std::atomic<std::int64_t> tailFramesLeft_{0};
+  std::atomic<bool> pendingRewind_{false};
+  std::uint64_t savedMuteMask_ = 0;
+  // Where the user paused. The tail advances the Player's own frame cursor while it rings, so resume has to
+  // seek back here or a pause at 1.3s would come back at 2.5s.
+  std::int32_t heldTick_ = 0;
+  // WHERE THE LAST STOP LANDED. stop() sets it to 0, stopAt() to the tick it was given, and
+  // stoppedTick() reports it — because the Player's own frame cursor is not advanced until a render
+  // applies the seek, and a headless run has none.
+  std::int32_t landedTick_ = 0;
+  // What the PLAYHEAD shows while a ring-out runs. Separate from `heldTick_` because they answer different
+  // questions: `heldTick_` is where playback must resume from, `tailHeldTick_` is what the cursor must show
+  // — and a STOP ring-out shows 0 while resuming must start from 0 too, whereas a PAUSE ring-out shows the
+  // pause point and resumes there. Captured when the tail begins, because `stop()` clears `heldTick_`.
+  std::int32_t tailHeldTick_ = 0;
+  // TRUE FROM A STOP UNTIL THE NEXT PLAY, and it is what the reported position is measured against.
+  //
+  // A stopped transport is at zero by definition — that is what stop means — so the readout says so rather
+  // than reporting the Player's internal cursor. That cursor is not zero during a ring-out (the tail has to
+  // advance it to decay the reverb) and was not zero after one either, because the rewind is a request the
+  // render thread applies and its timing relative to the last tail frame turned out to be fragile: four
+  // separate attempts to have the request land left the transport reporting the tail's end. Making the
+  // transport's own state authoritative removes the dependency instead of tuning it.
+  bool stopped_ = true;
+  RenderTarget renderTarget_;
+
+  std::unique_ptr<akseq::audio::AudioOutput> output_;
+  std::shared_ptr<const akseq::play::AkaoBank> bank_;
+  std::unique_ptr<akseq::play::Player> player_;
+  std::vector<std::uint8_t> image_;
+  bool reverbBypassed_ = false;
+  int reverbWet_ = 100;
+  std::uint64_t mutedMask_ = 0;
+  std::string status_ = "audio not started";
+  std::string bankName_ = "preview";
+  // The loop bounds as the Player has them, copied at load. Zero/zero means "no loop", which is what
+  // `hasLoop()` reports too.
+  std::int32_t loopStartTick_ = 0;
+  std::int32_t loopEndTick_ = 0;
+};
+
+}  // namespace akseq::ui

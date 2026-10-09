@@ -9,7 +9,7 @@ param(
   [Parameter(Mandatory = $true)][string]$From,
   [Parameter(Mandatory = $true)][string]$To,
   [int]$Steps = 6,
-  [string]$ProcessName = 'akseq'
+  [string]$ProcessName = 'akseq-qt'
 )
 $ErrorActionPreference = 'Stop'
 Add-Type @"

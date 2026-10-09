@@ -1,0 +1,180 @@
+#include "new_song_dialog.h"
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/config/driver.h"
+#include "akseq/loc/loc.h"  // akseq::loc::tr — the driver names and statuses in the list are KEYS
+
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLabel>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace akseq::ui {
+
+namespace {
+
+// A 120 bpm period, in the units the format stores. The Win32 shell's own value, kept so a new song
+// sounds the same from either shell.
+constexpr std::uint16_t kDefaultPeriod = 25800;
+constexpr int kDefaultTracks = 24;  // the FF7 driver's own channel count, as a starting point
+
+}  // namespace
+
+akseq::codec::akao::Sequence buildNewSong(int trackCount, int defaultProgram) {
+  using akseq::codec::akao::Category;
+  using akseq::codec::akao::Event;
+
+  akseq::codec::akao::Sequence seq;
+  seq.ppqn = akseq::codec::akao::kPpqn;
+  seq.reverbType = 1;  // Studio Small, the standard FF7 preset
+  // Clamped rather than trusted: a dialog is not the only thing that can call this, and a zero-track song
+  // is not a thing the rest of the app can render.
+  seq.tracks.resize(static_cast<std::size_t>(std::clamp(trackCount, 1, 64)));
+
+  auto& track0 = seq.tracks[0].events;
+
+  Event tempo;
+  tempo.tick = 0;
+  tempo.opcode = 0xE8;
+  tempo.category = Category::Tempo;
+  tempo.mnemonic = "Tempo";
+  tempo.raw = {static_cast<std::uint8_t>(kDefaultPeriod & 0xFF),
+               static_cast<std::uint8_t>((kDefaultPeriod >> 8) & 0xFF), 0};
+  tempo.operand = kDefaultPeriod;
+  track0.push_back(tempo);
+
+  Event reverbOn;
+  reverbOn.tick = 0;
+  reverbOn.opcode = 0xC2;
+  reverbOn.category = Category::Control;
+  reverbOn.mnemonic = "ReverbOn";
+  track0.push_back(reverbOn);
+
+  Event reverbDepth;
+  reverbDepth.tick = 0;
+  reverbDepth.opcode = 0xEA;
+  reverbDepth.category = Category::Control;
+  reverbDepth.mnemonic = "ReverbDepth";
+  reverbDepth.operand = 10240;
+  reverbDepth.raw = {0x00, 0x28, 0};
+  track0.push_back(reverbDepth);
+
+  Event program;
+  program.tick = 0;
+  program.opcode = 0xA1;
+  program.category = Category::Control;
+  program.mnemonic = "ProgramChange";
+  program.operand = std::clamp(defaultProgram, 0, 127);
+  program.raw[0] = static_cast<std::uint8_t>(program.operand & 0xFF);
+  track0.push_back(program);
+
+  return seq;
+}
+
+NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(parent) {
+  theme_ = theme;
+  // The Win32 dialog's own caption was hardcoded and unlocalized ("New Song - Music System Driver",
+  // app/main.cpp:3528), so there is no existing key for it. `song.new.name` is NOT reused here: that key is
+  // the default TITLE OF THE SONG this dialog creates, and a dialog that renamed itself if the default
+  // song name ever changed would be the wrong kind of coupling.
+  setWindowTitle(QString::fromStdString(akseq::loc::tr("newsong.title")));
+  setMinimumWidth(360);
+
+  auto* column = new QVBoxLayout(this);
+  auto* form = new QFormLayout();
+  form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+  // EVERY DRIVER, FROM THE REGISTRY. Not a hardcoded pair: the registry is where "all drivers listed will
+  // be 'future' except for FF7" lives, and a dialog with its own list would drift from it.
+  driver_ = new QComboBox(this);
+  int currentIndex = 0;
+  int index = 0;
+  for (const auto& d : akseq::config::drivers()) {
+    // `title` is a CATALOGUE KEY, not the display name — the registry is deliberately toolkit- and
+    // language-neutral, so the key is what travels and the catalog resolves it. It is resolved HERE now:
+    // the label used to strip the "driver.title." prefix and show the key, and the status was a hardcoded
+    // English suffix ("— current"/"— future"). Both are the catalog's own words this time, exactly as the
+    // Win32 shell composed them (`tr(title) + "   " + tr(status)`, app/main.cpp:3304-3306).
+    const QString label = QString::fromStdString(akseq::loc::tr(d.title));
+    const QString status =
+        QString::fromStdString(akseq::loc::tr(akseq::config::driverStatusKey(d.status)));
+    // The status is part of the label, so an unplayable driver cannot be selected by accident — a driver
+    // that is a roadmap entry must not look like a working choice.
+    driver_->addItem(QStringLiteral("%1   %2").arg(label, status));
+    driver_->setItemData(index, QString::fromLatin1(d.id.data(), static_cast<int>(d.id.size())),
+                         Qt::UserRole);
+    if (d.id == akseq::config::defaultDriver().id) currentIndex = index;
+    ++index;
+  }
+  driver_->setCurrentIndex(currentIndex);
+  // The Win32 label was its own hardcoded literal too ("Output music system driver:", :3288).
+  form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), driver_);
+
+  tracks_ = new QSpinBox(this);
+  tracks_->setRange(1, 64);
+  tracks_->setValue(kDefaultTracks);
+  form->addRow(QString::fromStdString(akseq::loc::tr("newsong.tracks")), tracks_);
+  column->addLayout(form);
+
+  driverNote_ = new QLabel(this);
+  driverNote_->setWordWrap(true);
+  column->addWidget(driverNote_);
+
+  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  column->addWidget(buttons);
+
+  // The note follows the selection, so "future" explains itself rather than needing the documentation.
+  connect(driver_, &QComboBox::currentIndexChanged, this, [this]() {
+    const int i = driver_->currentIndex();
+    const auto& all = akseq::config::drivers();
+    if (i < 0 || i >= static_cast<int>(all.size())) {
+      driverNote_->setText(QString());
+      return;
+    }
+    const auto& d = all[static_cast<std::size_t>(i)];
+    const int channels = d.budget.channels;
+    // Both notes come from the catalog. These are this dialog's own English — the Win32 dialog had
+    // neither, it carried a hardcoded note about track counts instead — so they were keys no earlier
+    // shell needed. `driver.alloc.*` does not fit: it names the allocation RULE, which this note says is
+    // not implemented, and reusing it would claim the opposite of what the sentence says.
+    const std::string version(akseq::config::akaoVersionName(d.akaoVersion));
+    driverNote_->setText(
+        d.status == akseq::config::DriverStatus::Current
+            ? QString::fromStdString(akseq::loc::tr(
+                  "newsong.driver.playable",
+                  {{"channels", std::to_string(channels)}, {"version", version}}))
+            : QString::fromStdString(akseq::loc::tr(
+                  "newsong.driver.roadmap", {{"channels", std::to_string(channels)}})));
+  });
+  // Trigger the initial note.
+  emit driver_->currentIndexChanged(driver_->currentIndex());
+
+  setStyleSheet(QStringLiteral("QDialog, QLabel { background: %1; color: %2; }"
+                               "QComboBox, QSpinBox { background: %3; color: %2;"
+                               " border: 1px solid %4; border-radius: %5px; padding: 1px 4px; }")
+                    .arg(theme_.panelBg.name(), theme_.textPrimary.name(), theme_.paneBg.name(),
+                         theme_.border.name())
+                    .arg(metrics::kRadiusSmall));
+}
+
+std::string NewSongDialog::driverId() const {
+  // Not `data`: QObject has a `data()` member, so a local of that name hides it (C4458) and reads to the
+  // next person as if the widget's own function were being called.
+  const QVariant current = driver_->currentData(Qt::UserRole);
+  return current.toString().toStdString();
+}
+
+int NewSongDialog::trackCount() const { return tracks_->value(); }
+
+QString NewSongDialog::summary() const {
+  return QStringLiteral("driver=%1 tracks=%2").arg(QString::fromStdString(driverId())).arg(trackCount());
+}
+
+}  // namespace akseq::ui

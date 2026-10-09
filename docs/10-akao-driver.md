@@ -138,12 +138,28 @@ opcodes.
 `0xB4`'s delay is in **ticks** and is folded into the cue's frame, so the LFO starts that many ticks
 after the event. It is not an immediate state change.
 
-### The shapes are still unknown
+### The shapes are RESOLVED — this section used to say they were unknown
 
-Shapes 0, 1, 5, 6 and 10 are used, shape 6 dominating. **What each selects is not known.** Every shape
-currently renders as a sine wave, and the `Modulation` struct carries the shape index so that the
-information is not lost while the mapping is missing. The driver image may hold shape tables in the
-same way it holds the reverb presets (§10.6) — that search has not been done.
+> **Corrected.** This section previously read *"Shapes 0, 1, 5, 6 and 10 are used… What each selects is
+> not known. Every shape currently renders as a sine wave."* **That is no longer true and had been stale
+> for some time**, which cost a round of research: a reader (the Lead, in the `0xF4` round) took it at
+> face value and reported the shapes as an open problem after they had already been implemented.
+>
+> **What is actually true now.** All sixteen form indices are implemented as the driver's own amplitude
+> tables in `core/include/akseq/play/lfo_forms.h`, generated from the driver's published `LFO_FORMS[]`
+> (source and URL are cited in that header; the project did not derive the table and does not claim to).
+> `LfoForm::value()` returns the raw amplitudes, so what the modulation modal plots is what will be
+> played. The named forms include **FORM_01 square, FORM_00 staircase, FORM_09 triangle, FORM_08
+> triangle-ramp, FORM_06 sine-ramp**, and index `0x0C` is the 256-entry pseudo-random form — carried, and
+> reported as absent rather than approximated when unused.
+>
+> The full census, beyond the five shapes named above: `psfinfo --modulation` over all 90 songs gives
+> shapes `0×1, 1×13, 3×14, 5×14, 6×1065, 10×2, 12×5`, rates `1×1071, 2×8, 3×28, 10×1, 11×2, 20×4`, and
+> depths dominated by 10 (×1003). `[V]` Note that **shapes 3 and 12 are real and in use** (19 spans) and
+> were not in the old list.
+>
+> **What remains genuinely open** is narrower and is listed in §10.9: whether the driver *normalises* the
+> table's own scale, and the exact unit of the depth operand. The waveform question is closed.
 
 ## 10.5 Legato and slur
 

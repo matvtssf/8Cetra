@@ -1,0 +1,157 @@
+// The Qt theme: ONE place where colour and metric tokens live.
+//
+// WHY THIS FILE EXISTS. The Win32 shell this replaces accumulated 190 distinct `RGB(...)` literals
+// across 324 call sites, with no name for any of them. That is what "messy" meant, and no toolkit
+// fixes it — only a palette does. Porting rule (docs/16 §16.6): a paint routine may not contain a
+// colour literal. Everything it draws comes from here.
+
+#pragma once
+
+#include <QColor>
+#include <QFont>
+#include <QString>
+
+namespace akseq::ui {
+
+// A metric scale, so spacing is a decision rather than an accident. Values are device-independent
+// pixels: Qt applies the display scale factor, which is something GDI could not do at all.
+namespace metrics {
+constexpr int kRowHeight = 22;
+constexpr int kRowHeightCompact = 18;
+constexpr int kToolbarHeight = 40;
+// The ribbon's height. It was 34, sized when the transport was a row of icon buttons and a few short labels.
+// The transport data pane is now a bordered panel holding four lines plus two editable fields, and it needs
+// 78px — so in a 60px ribbon its bottom edge was cut off, which is what the user saw: "the bottom of the
+// position data pane is getting clipped."
+//
+// MEASURED, NOT DERIVED. The pane GROWS to fill the space it is offered, so raising the ribbon raises the pane
+// and the clip persists — a feedback loop, and trying to compute the right number from `kTitleHeight` walked
+// straight into it (52 gave a 104px pane in a 104px ribbon; the pane always takes everything, and the overflow
+// is what is left over after the row's other needs). What is known and stable is the pane's CONTENT height:
+// 78px, from `--report`. 44 makes the header 26 + 44 = 70 and leaves the row ~78px after its margins, which is
+// clearance, plus 4px so the bottom rim is not touching the boundary.
+constexpr int kRibbonHeight = 48;
+constexpr int kTitleHeight = 26;
+constexpr int kHeaderHeight = kTitleHeight + kRibbonHeight;
+// The frameless window's top strip: the menu bar plus the drag area beside it. This REPLACES the OS caption,
+// so it is the only thing that carries "move the window" — see `DragBar` in shell.cpp.
+constexpr int kMenuBarHeight = 24;
+constexpr int kStatusHeight = 24;
+// The sidebar is the icon rail plus its content column, and the transport ribbon reserves this so
+// the ribbon lines up with the body. Win32's 268 was a single flat tab strip; the rail costs 46px on
+// top of it. 210 rather than 268 because at 200% display scaling the whole window is only ~875
+// logical pixels wide — the fixture names still fit, and the extra 58px is worth more to the panes.
+constexpr int kRailWidth = 46;
+constexpr int kSidebarWidth = kRailWidth + 210;
+constexpr int kAxisWidth = 56;
+constexpr int kArrangementRulerHeight = 22;
+constexpr int kNotationRulerHeight = 16;
+constexpr int kScrollBarThickness = 11;
+constexpr int kDividerThickness = 6;
+constexpr int kPad = 8;
+constexpr int kPadSmall = 4;
+constexpr int kRadius = 4;
+constexpr int kRadiusSmall = 2;
+constexpr int kMinPaneHeight = 90;
+}  // namespace metrics
+
+// The palette. A DAW reads as "professional" mostly because its darks are few, consistent, and
+// ordered — not because it has more colours. Depth comes from a small number of surface levels,
+// each one step lighter than the one behind it.
+struct Theme {
+  // surfaces, darkest first
+  QColor windowBg;      // the outermost shell
+  QColor paneBg;        // an arrangement or notation body
+  QColor panelBg;       // a raised panel
+  QColor panelAltBg;    // a panel on a panel, or a row stripe
+  QColor headerBg;      // title strip and transport ribbon
+  QColor sidebarBg;
+  QColor gridLine;      // faint bar lines
+  QColor gridLineStrong;
+  QColor rowLine;       // octave / beat rows
+
+  // edges
+  QColor border;        // the standard 1px separator
+  QColor borderStrong;  // a focused or raised edge
+
+  // text
+  QColor textPrimary;
+  QColor textDim;
+  QColor textFaint;
+
+  // interaction
+  QColor accent;        // selection, the active tab, the playhead when idle
+  QColor accentHover;
+  QColor playhead;      // deliberately hotter than accent: it must win against notes and grid
+  QColor selection;
+  QColor warning;
+  QColor muted;         // a muted track
+  QColor soloed;        // a soloed track
+
+  // controls
+  QColor controlBg;
+  QColor controlBgHover;
+  QColor controlBgPressed;
+  QColor scrollTrack;
+  QColor scrollThumb;
+
+  // -------------------------------------------------------------------------------------------
+  // The effect lanes' per-kind colours, and the two modulation curve colours.
+  //
+  // THESE WERE THE LAST RGB LITERALS OUTSIDE THIS FILE, and they are here now because "one Theme, no
+  // colour literals in paint code" is the design rule this shell exists to establish — a rule with
+  // nineteen documented exceptions is not a rule. They are byte-identical to the Win32 values they
+  // replaced, so moving them changes nothing on screen; what changes is that there is now one place to
+  // change a colour.
+  //
+  // They are DERIVED, not invented: `effectKindColour` maps the core's `EffectKind` onto these, so a new
+  // effect kind added to the core is a compile-time gap here rather than a silent fallback.
+  QColor effectVolume;
+  QColor effectPan;
+  QColor effectVibrato;
+  QColor effectTremolo;
+  QColor effectReverb;
+  QColor effectSampleOffset;
+  QColor effectVelocity;
+  // The pan LFO shares the pan colour: they are the same parameter, driven by a table instead of a line.
+  QColor effectPanLfo;
+  QColor effectUnknown;  // the fallback for a kind this build does not know
+
+  // The keyboard's three surfaces. A piano key is not a control and does not follow controlBg: white keys
+  // are near-white in every DAW, and the shadowed edge is what makes a black key read as raised.
+  QColor keyWhite;
+  QColor keyWhiteShadow;
+  QColor keyWhiteAccent;
+  QColor keyBlack;
+  QColor keyBlackEdge;
+  QColor keyBlackAccent;
+
+  // The colour a track's notes are drawn in, indexed by track. Derived from the core's own
+  // trackColour() hex strings so the Qt shell and the SVG renderer cannot disagree, but brightened
+  // and unified in saturation here — the core's values were chosen for an SVG on white paper.
+  QColor trackColour(int track) const;
+
+  QFont uiFont(int pointSizeDelta = 0, bool bold = false) const;
+  QString uiFontFamily;
+
+  // THE SHARED STYLESHEET FOR A MODAL DIALOG.
+  //
+  // Dialogs were the last unstyled surface: each one either set no stylesheet at all (so it came out in
+  // Qt's defaults, light and inconsistent with the shell) or carried its own colour literals - the Open
+  // modal used `#888` for its description text, which is a colour literal outside this file and the exact
+  // thing the one-Theme rule forbids.
+  //
+  // Two defects this exists to prevent, both seen in a screenshot:
+  //   * a BARE `QLabel` RULE WITH A BACKGROUND makes every label draw its own filled, bordered box, so a
+  //     card's title and description each rendered as a separate framed element. Labels must be
+  //     transparent; only the card carries a background.
+  //   * a bare `QPushButton` rule styling child labels leaks borders into card buttons, so a card's inner
+  //     labels came out with a 1px frame each. That is why the nested rules below are explicit.
+  [[nodiscard]] QString dialogStyleSheet() const;
+
+  // The one dark theme, built once. A light theme is a second factory, not a set of conditions
+  // scattered through the paint code.
+  static Theme dark();
+};
+
+}  // namespace akseq::ui

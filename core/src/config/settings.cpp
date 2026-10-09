@@ -124,6 +124,13 @@ Settings parseSettings(std::string_view text) {
           ok = parseBool(value, settings.loop);
         } else if (key == "reverbWet") {
           ok = parseInt(value, settings.reverbWet);
+        } else if (key == "driver") {
+          // THE MUSIC SYSTEM DRIVER, by its STABLE ID ("ff7", "ff8"), never by its display name: the
+          // name is a translation and a settings file must not break when the language changes. The id
+          // is validated by the caller against the registry rather than here, because core's settings
+          // module must not depend on the registry - a file naming a driver this build does not have is
+          // a real state, and the app decides what to do about it.
+          settings.driver = value;
         } else {
           // An unknown key is ignored rather than diagnosed: it is what a NEWER version's file looks
           // like to this one, and calling that an error would train the user to ignore the diagnostics.
@@ -178,6 +185,11 @@ std::string formatSettings(const Settings& settings) {
   // Written out with the comments above it in mind: it is a number the user is expected to tune by
   // ear, not an internal detail, so it belongs in the file rather than behind a dialog.
   appendInt(out, "reverbWet", value.reverbWet);
+  // THE DRIVER, as a stable id. Written out so the Song tab's choice survives a restart, which is what
+  // makes it a MODE rather than a label - and written as an id so a Japanese build reads the same file.
+  out += "driver=";
+  out += value.driver;
+  out += '\n';
   return out;
 }
 

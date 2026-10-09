@@ -1,0 +1,176 @@
+{
+  "1": {
+    "gm_bank": 0,
+    "gm_patch": 48,
+    "is_drum": false,
+    "name": "strings"
+  },
+  "10": {
+    "gm_bank": 0,
+    "gm_patch": 47,
+    "is_drum": false,
+    "name": "timpani"
+  },
+  "100": {
+    "gm_bank": 0,
+    "gm_patch": 80,
+    "is_drum": false,
+    "name": "sfx0"
+  },
+  "101": {
+    "gm_bank": 0,
+    "gm_patch": 81,
+    "is_drum": false,
+    "name": "sfx1"
+  },
+  "102": {
+    "gm_bank": 0,
+    "gm_patch": 82,
+    "is_drum": false,
+    "name": "sfx2"
+  },
+  "103": {
+    "gm_bank": 0,
+    "gm_patch": 83,
+    "is_drum": false,
+    "name": "sfx3"
+  },
+  "104": {
+    "gm_bank": 0,
+    "gm_patch": 84,
+    "is_drum": false,
+    "name": "sfx4"
+  },
+  "105": {
+    "gm_bank": 0,
+    "gm_patch": 85,
+    "is_drum": false,
+    "name": "sfx5"
+  },
+  "106": {
+    "gm_bank": 0,
+    "gm_patch": 86,
+    "is_drum": false,
+    "name": "sfx6"
+  },
+  "11": {
+    "gm_bank": 0,
+    "gm_patch": 1,
+    "is_drum": false,
+    "name": "bpianostr"
+  },
+  "12": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "rsnare"
+  },
+  "13": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "kick"
+  },
+  "14": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "hsnare"
+  },
+  "15": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "hkick"
+  },
+  "16": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "crash"
+  },
+  "17": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "phh"
+  },
+  "18": {
+    "gm_bank": 0,
+    "gm_patch": 113,
+    "is_drum": true,
+    "name": "agogo"
+  },
+  "19": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "maracas"
+  },
+  "2": {
+    "gm_bank": 0,
+    "gm_patch": 24,
+    "is_drum": false,
+    "name": "guit"
+  },
+  "20": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "cuica"
+  },
+  "21": {
+    "gm_bank": 0,
+    "gm_patch": 128,
+    "is_drum": true,
+    "name": "timbale"
+  },
+  "22": {
+    "gm_bank": 0,
+    "gm_patch": 78,
+    "is_drum": false,
+    "name": "whistle"
+  },
+  "3": {
+    "gm_bank": 0,
+    "gm_patch": 0,
+    "is_drum": false,
+    "name": "piano"
+  },
+  "4": {
+    "gm_bank": 0,
+    "gm_patch": 46,
+    "is_drum": false,
+    "name": "harp"
+  },
+  "5": {
+    "gm_bank": 0,
+    "gm_patch": 19,
+    "is_drum": false,
+    "name": "organ"
+  },
+  "6": {
+    "gm_bank": 0,
+    "gm_patch": 56,
+    "is_drum": false,
+    "name": "trumpet"
+  },
+  "7": {
+    "gm_bank": 0,
+    "gm_patch": 73,
+    "is_drum": false,
+    "name": "flute"
+  },
+  "8": {
+    "gm_bank": 0,
+    "gm_patch": 12,
+    "is_drum": false,
+    "name": "marimba"
+  },
+  "9": {
+    "gm_bank": 0,
+    "gm_patch": 33,
+    "is_drum": false,
+    "name": "dbass"
+  }
+}

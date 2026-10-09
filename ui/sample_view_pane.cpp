@@ -1,0 +1,562 @@
+#include "sample_view_pane.h"
+
+#include "akseq/chip/spu_adpcm.h"
+#include "akseq/loc/loc.h"  // akseq::loc::tr — the pane's title, list heading and empty state
+
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QListWidget>
+#include <QListWidgetItem>
+#include <QPainter>
+#include <QPainterPath>
+#include <QVBoxLayout>
+
+#include <algorithm>
+
+namespace akseq::ui {
+
+namespace {
+// THE SHAPE, and it is the user's own list: "put the sample view section at the top, the sample list should
+// be on the right, the waveform view should be ... maximized to its column. The waveform view should be
+// showing any sample loop start values. Please also put the sample meta data under it."
+//
+// So: the waveform is the pane's MAIN column and grows with it (it is no longer a fixed 320x96 thumbnail —
+// "maximized to its column"), the sample list is the narrow RIGHT-hand column, and the metadata sits UNDER
+// the waveform where the numbers belong to the picture above them.
+constexpr int kWaveMinWidth = 320;
+constexpr int kWaveMinHeight = 132;
+// The waveform's own ceiling. It is the pane's main column, so it takes the WIDTH it is given; its height is
+// capped because the envelope and the keyboard share the same window, and a pane that grows without limit is a
+// pane that hides the two below it.
+constexpr int kWaveMaxHeight = 200;
+constexpr int kListWidth = 210;
+constexpr int kListMinHeight = 120;
+}  // namespace
+
+// The waveform, as its own widget so the LAYOUT places it. See the `wave_` member's comment for why it is
+// not painted by the pane itself. It reaches the pane's data through `setData` rather than by being a
+// friend: the pane owns the decoded samples and pushes them, so the picture cannot outlive its source.
+class SampleWave : public QWidget {
+ public:
+  SampleWave(const Theme& theme, QWidget* parent) : QWidget(parent), theme_(theme) {
+    // EXPANDS to the width it is given — "maximized to its column" means the pane's width is the waveform's
+    // width — and STOPS at a height that leaves the other two panes in the stack on screen. The whole stack
+    // (sample view, envelope, keyboard) has to fit one window; a waveform that ate every spare pixel would push
+    // the keyboard below the fold, which is the same defect as a pane nobody can see.
+    setMinimumSize(kWaveMinWidth, kWaveMinHeight);
+    setMaximumHeight(kWaveMaxHeight);
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    update();
+  }
+
+  void setData(const std::vector<std::int16_t>* samples, int loopStart, int loopEnd,
+               std::uint32_t startAddress, std::uint32_t loopStartAddress,
+               std::uint32_t loopEndAddress) {
+    samples_ = samples;
+    loopStart_ = loopStart;
+    loopEnd_ = loopEnd;
+    startAddress_ = startAddress;
+    loopStartAddress_ = loopStartAddress;
+    loopEndAddress_ = loopEndAddress;
+    update();
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* event) override;
+
+ private:
+  Theme theme_;
+  const std::vector<std::int16_t>* samples_ = nullptr;
+  int loopStart_ = -1;
+  int loopEnd_ = -1;
+  std::uint32_t startAddress_ = 0;
+  std::uint32_t loopStartAddress_ = 0;
+  std::uint32_t loopEndAddress_ = 0;
+};
+
+SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(parent) {
+  theme_ = theme;
+
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(0, 0, 0, 0);
+  column->setSpacing(0);
+
+  heading_ = new QLabel(this);
+  heading_->setContentsMargins(metrics::kPad, metrics::kPadSmall, metrics::kPad, metrics::kPadSmall);
+  // The pane's own title, from the catalog (`pane.sample` = "SAMPLE VIEW"). It used to be the word for one
+  // sample, which the info line below now says with the id in it.
+  heading_->setText(QStringLiteral("  %1").arg(QString::fromStdString(akseq::loc::tr("pane.sample"))));
+  column->addWidget(heading_);
+
+  // THE TWO COLUMNS. The waveform takes the width it is given (left), the list is the narrow right-hand
+  // column, and the metadata sits under the waveform.
+  auto* row = new QHBoxLayout();
+  row->setContentsMargins(metrics::kPad, 0, metrics::kPad, 0);
+  row->setSpacing(metrics::kPad);
+
+  auto* waveColumn = new QVBoxLayout();
+  waveColumn->setContentsMargins(0, 0, 0, 0);
+  waveColumn->setSpacing(2);
+  auto* wave = new SampleWave(theme_, this);
+  wave_ = wave;
+  waveColumn->addWidget(wave_, 1);
+  // The line that names what is on screen, then the hardware numbers — both UNDER the waveform, where the
+  // user asked for the metadata.
+  title_ = new QLabel(this);
+  title_->setWordWrap(true);
+  title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
+  waveColumn->addWidget(title_);
+  metadata_ = new QLabel(this);
+  metadata_->setWordWrap(true);
+  metadata_->setFont(theme_.uiFont(-1));
+  waveColumn->addWidget(metadata_);
+  row->addLayout(waveColumn, 1);
+
+  auto* listColumn = new QVBoxLayout();
+  listColumn->setContentsMargins(0, 0, 0, 0);
+  listColumn->setSpacing(2);
+  listHeading_ = new QLabel(this);
+  listHeading_->setText(QString::fromStdString(akseq::loc::tr("pane.samples")));
+  listHeading_->setFont(theme_.uiFont(-1));
+  listColumn->addWidget(listHeading_);
+
+  list_ = new QListWidget(this);
+  list_->setUniformItemSizes(true);
+  list_->setFrameShape(QFrame::NoFrame);
+  list_->setFixedWidth(kListWidth);
+  list_->setMinimumHeight(kListMinHeight);
+  // The catalog's own sentence for this list is its tooltip rather than a second heading: it explains the
+  // relationship between the list and the keys, which is exactly what a reader needs once and a heading
+  // cannot hold ("click a sample to show it; the keys above show the sample number that serves them").
+  list_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.list.hint")));
+  listColumn->addWidget(list_, 1);
+  row->addLayout(listColumn);
+
+  // NO STRETCH AFTER THE COLUMNS: the waveform's own column is the stretch (it was given stretch 1 above), so
+  // "maximized to its column" is the layout's rule rather than the waveform's own fixed size. Anything left
+  // over would have been a third column of nothing.
+  column->addLayout(row, 1);
+  column->addStretch(0);
+
+  // The left column's own selection IS the selection: clicking a row shows that sample and tells the caller,
+  // which is what puts the sample's number on the keyboard.
+  connect(list_, &QListWidget::currentRowChanged, this, [this](int rowIndex) {
+    if (loading_ || rowIndex < 0) return;
+    QListWidgetItem* item = list_->item(rowIndex);
+    if (item == nullptr) return;
+    const int id = item->data(Qt::UserRole).toInt();
+    if (id == articulationId_) return;
+    setArticulation(id);
+    emit sampleSelected(id);
+  });
+
+  setMinimumHeight(kWaveMinHeight + 76);
+
+  // Styled here as well as in `setTheme`, for the reason InstrumentPanel's constructor records: the shell
+  // never calls `setTheme` on the instrument pane, so a rule that lives only in that method never runs — and
+  // this one is what makes the sample list look like part of the pane rather than like a default widget.
+  setTheme(theme);
+}
+
+void SampleViewPane::retranslate() {
+  heading_->setText(QStringLiteral("  %1").arg(QString::fromStdString(akseq::loc::tr("pane.sample"))));
+  if (listHeading_ != nullptr) {
+    listHeading_->setText(QString::fromStdString(akseq::loc::tr("pane.samples")));
+  }
+  // The info line and the metadata carry NUMBERS the catalog composes sentences around, so they are rebuilt
+  // rather than re-worded: `rebuild` re-resolves every key and re-derives the numbers from the same bank.
+  if (articulationId_ >= 0) {
+    rebuild();
+    pushWave();
+  } else {
+    title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
+    metadataHardware_.clear();
+    updateMetadata();
+  }
+  update();
+}
+
+void SampleViewPane::setMetadataExtra(const QString& text) {
+  metadataExtra_ = text;
+  updateMetadata();
+}
+
+void SampleViewPane::updateMetadata() {
+  if (metadata_ == nullptr) return;
+  metadata_->setText(metadataExtra_.isEmpty() ? metadataHardware_
+                                              : metadataHardware_ + QStringLiteral("\n") + metadataExtra_);
+}
+
+void SampleViewPane::setSampleList(const std::vector<Entry>& entries) {
+  // Guarded, because clearing and refilling the list moves the current row and the selection signal is what
+  // drives the rest of the pane: an unguarded rebuild would report a selection the user never made.
+  loading_ = true;
+  list_->clear();
+  for (const Entry& entry : entries) {
+    auto* item = new QListWidgetItem(entry.label, list_);
+    item->setData(Qt::UserRole, entry.id);
+    if (!entry.tip.isEmpty()) item->setToolTip(entry.tip);
+  }
+  loading_ = false;
+  selectRowSilently(articulationId_);
+}
+
+void SampleViewPane::selectRowSilently(int id) {
+  if (list_ == nullptr) return;
+  loading_ = true;
+  int rowIndex = -1;
+  for (int i = 0; i < list_->count(); ++i) {
+    if (list_->item(i)->data(Qt::UserRole).toInt() == id) {
+      rowIndex = i;
+      break;
+    }
+  }
+  if (rowIndex >= 0) {
+    list_->setCurrentRow(rowIndex);
+    list_->scrollToItem(list_->item(rowIndex));
+  } else {
+    list_->setCurrentRow(-1);
+  }
+  loading_ = false;
+}
+
+void SampleViewPane::setSelectedSample(int id) { selectRowSilently(id); }
+
+int SampleViewPane::selectedSample() const {
+  if (list_ == nullptr || list_->currentRow() < 0) return articulationId_;
+  QListWidgetItem* item = list_->item(list_->currentRow());
+  return item == nullptr ? articulationId_ : item->data(Qt::UserRole).toInt();
+}
+
+int SampleViewPane::listCount() const { return list_ == nullptr ? 0 : list_->count(); }
+
+void SampleViewPane::setTheme(const Theme& theme) {
+  theme_ = theme;
+  // The list is a control now, so it needs the panel's own treatment rather than the palette's defaults: a
+  // list with a bright selection bar in a dark pane reads as a different application.
+  setStyleSheet(QStringLiteral("QLabel { color: %1; }"
+                               "QListWidget { background: %2; color: %1; border: none; }"
+                               "QListWidget::item { padding: 1px 6px; }"
+                               "QListWidget::item:selected { background: %3; color: %1; }")
+                    .arg(theme_.textDim.name(), theme_.sidebarBg.name(), theme_.accent.name()));
+  if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1));
+  if (auto* wave = static_cast<SampleWave*>(wave_)) wave->setTheme(theme);
+  update();
+}
+
+int SampleViewPane::listWidth() const { return list_ == nullptr ? 0 : list_->width(); }
+
+int SampleViewPane::listHeight() const { return list_ == nullptr ? 0 : list_->height(); }
+
+int SampleViewPane::waveWidth() const { return wave_ == nullptr ? 0 : wave_->width(); }
+
+int SampleViewPane::waveHeight() const { return wave_ == nullptr ? 0 : wave_->height(); }
+
+void SampleViewPane::setBank(const akseq::play::AkaoBank* bank) {
+  bank_ = bank;
+  clear();
+}
+
+void SampleViewPane::clear() {
+  samples_.clear();
+  loopStart_ = loopEnd_ = -1;
+  loopRepeats_ = false;
+  loopAddress_ = 0;
+  articulationId_ = -1;
+  title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
+  metadataHardware_.clear();
+  updateMetadata();
+  pushWave();
+  update();
+}
+
+void SampleViewPane::pushWave() {
+  if (auto* wave = static_cast<SampleWave*>(wave_)) {
+    wave->setData(&samples_, loopStart_, loopEnd_, addressOfIndex(0), addressOfIndex(loopStart_),
+                  addressOfIndex(loopEnd_));
+  }
+}
+
+std::uint32_t SampleViewPane::addressOfIndex(int sampleIndex) const {
+  // 28 decoded samples per 16-byte block, so an index maps to an address through the block it lands in. Clamped
+  // at zero: a negative index would otherwise wrap into a huge unsigned offset and print an address from
+  // nowhere.
+  return sampleStartAddr_ + static_cast<std::uint32_t>(std::max(0, sampleIndex) /
+                                                       akseq::chip::spu::kSamplesPerBlock) *
+                              akseq::chip::spu::kBlockBytes;
+}
+
+void SampleViewPane::setArticulation(int id) {
+  if (id < 0) {
+    clear();
+    return;
+  }
+  articulationId_ = id;
+  rebuild();
+  // The waveform follows the articulation this pane just resolved, and the LIST highlights it — the
+  // highlighted sample is the one the instrument uses (docs/19 item 4), and a pane showing sample 5 while
+  // row 0 stayed highlighted would be saying two different things.
+  pushWave();
+  selectRowSilently(id);
+  update();
+}
+
+void SampleViewPane::rebuild() {
+  samples_.clear();
+  loopStart_ = loopEnd_ = -1;
+  loopRepeats_ = false;
+  sampleStartAddr_ = sampleEndAddr_ = 0;
+  emptyReason_.clear();
+
+  if (bank_ == nullptr || bank_->empty()) {
+    emptyReason_ = QStringLiteral("no bank parsed");
+    title_->setText(QStringLiteral("  %1").arg(
+        QString::fromStdString(akseq::loc::tr("sample.title.nobank"))));
+    return;
+  }
+  const int count = static_cast<int>(bank_->articulationCount());
+  if (articulationId_ < 0 || articulationId_ >= count) {
+    emptyReason_ = QStringLiteral("art %1 out of range (0..%2)")
+                       .arg(articulationId_)
+                       .arg(count - 1);
+    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(akseq::loc::tr("instrument.sample"))));
+    return;
+  }
+
+  // The COLLECTION this articulation belongs to, not the merged list: both collections upload into SPU
+  // RAM and they OVERLAP, so the same address means different bytes depending on which collection is
+  // meant. Asking the bank which collection owns this articulation is the only correct way to read its
+  // sample data.
+  const auto& art = bank_->articulations[static_cast<std::size_t>(articulationId_)];
+  const auto* coll = bank_->collectionForArticulation(static_cast<std::size_t>(articulationId_));
+  // Not `data`: QObject has a `data()` member, so a local of that name hides it (C4458). The bytes this
+  // names are the section's raw SPU samples, so the name says that.
+  const std::uint8_t* sampleBytes = coll ? coll->samples.data() : bank_->samples.data();
+  const std::size_t size = coll ? coll->samples.size() : bank_->samples.size();
+  const std::uint32_t spuDest = coll ? coll->spuDest : bank_->spuDest;
+
+  if (sampleBytes == nullptr || size == 0) {
+    emptyReason_ = QStringLiteral("the %1 section has no sample bytes")
+                       .arg(coll ? QStringLiteral("collection") : QStringLiteral("primary"));
+    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(
+        akseq::loc::tr("sample.title.nodata", {{"id", std::to_string(articulationId_)}}))));
+    return;
+  }
+  if (art.spuStart < spuDest) {
+    emptyReason_ = QStringLiteral("spuStart 0x%1 is below the section base 0x%2")
+                       .arg(art.spuStart, 0, 16)
+                       .arg(spuDest, 0, 16);
+    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(
+        akseq::loc::tr("sample.title.nodata", {{"id", std::to_string(articulationId_)}}))));
+    return;
+  }
+  const std::size_t offset = art.spuStart - spuDest;
+  if (offset >= size) {
+    emptyReason_ = QStringLiteral("spuStart offset 0x%1 is past the section size 0x%2")
+                       .arg(offset, 0, 16)
+                       .arg(size, 0, 16);
+    title_->setText(QStringLiteral("  %1").arg(QString::fromStdString(
+        akseq::loc::tr("sample.title.outside", {{"id", std::to_string(articulationId_)}}))));
+    return;
+  }
+
+  // THE END IS THE NEXT ARTICULATION THAT STARTS AFTER THIS ONE, else the end of the section. The loop is
+  // a region inside the sample, never its end — taking it as the end is what drew only the attack.
+  std::size_t endOffset = size;
+  for (int i = 0; i < count; ++i) {
+    if (i == articulationId_) continue;
+    const auto& other = bank_->articulations[static_cast<std::size_t>(i)];
+    if (other.spuStart <= art.spuStart || other.spuStart < spuDest) continue;
+    const std::size_t otherOffset = other.spuStart - spuDest;
+    if (otherOffset < endOffset) endOffset = otherOffset;
+  }
+  if (endOffset <= offset) endOffset = std::min(size, offset + akseq::chip::spu::kBlockBytes);
+
+  sampleStartAddr_ = art.spuStart;
+  sampleEndAddr_ = spuDest + static_cast<std::uint32_t>(endOffset);
+
+  // Decode block by block, carrying the history. A partial trailing block is decoded as far as it goes
+  // rather than dropped, because a sample that ends mid-block is a real thing in this format.
+  akseq::chip::spu::History history{};
+  std::size_t at = offset;
+  const std::size_t blocks = (endOffset - offset) / akseq::chip::spu::kBlockBytes;
+  if (blocks == 0) {
+    emptyReason_ = QStringLiteral("0 blocks: start 0x%1 end 0x%2 (%3 bytes)")
+                       .arg(sampleStartAddr_, 0, 16)
+                       .arg(sampleEndAddr_, 0, 16)
+                       .arg(endOffset - offset);
+  }
+  samples_.reserve(blocks * akseq::chip::spu::kSamplesPerBlock);
+
+  for (std::size_t b = 0; b < blocks; ++b) {
+    akseq::chip::spu::Block block{};
+    akseq::chip::spu::decodeBlock(sampleBytes + at, block, history);
+    at += akseq::chip::spu::kBlockBytes;
+
+    // The loop start is the FIRST block carrying the start flag; the repeat flag is read from the blocks
+    // because that is where the hardware keeps it — the articulation record's `spuLoop` is an address
+    // the blocks must agree with, not the authority on whether looping happens.
+    if (block.loopStart && loopStart_ < 0) {
+      loopStart_ = static_cast<int>(samples_.size());
+    }
+    if (block.loopEnd && block.loopRepeat) loopRepeats_ = true;
+
+    for (std::int16_t sample : block.samples) samples_.push_back(sample);
+  }
+
+  // The recorded loop address, as a sample index, so the pane can show where the RECORD says the loop is
+  // even when the blocks disagree — a disagreement is worth seeing rather than hiding.
+  loopAddress_ = art.spuLoop;
+  if (art.spuLoop >= art.spuStart && art.spuLoop < sampleEndAddr_) {
+    const std::uint32_t byteOffset = art.spuLoop - art.spuStart;
+    loopEnd_ = static_cast<int>(byteOffset / akseq::chip::spu::kBlockBytes) *
+               static_cast<int>(akseq::chip::spu::kSamplesPerBlock);
+  }
+  if (loopStart_ < 0 && loopEnd_ >= 0) loopStart_ = 0;
+
+  // ONE sentence with its numbers as placeholders, not a composed line. The loop range and the sample
+  // count belong to the same statement, so a translator has to be able to reorder them as a unit
+  // (docs/07 §7.3) — which assembling it from `%1..%4` fragments would prevent.
+  //
+  // The repeat suffix is the `repeat` key wrapped in its own punctuation, so the WORD is translatable
+  // while the fact that it is parenthesised stays a layout decision rather than a translation one.
+  const std::string repeatSuffix =
+      loopRepeats_ ? QStringLiteral(" (%1)")
+                         .arg(QString::fromStdString(akseq::loc::tr("sample.repeat")))
+                         .toStdString()
+                   : std::string();
+  title_->setText(QString::fromStdString(akseq::loc::tr(
+      "sample.title.info",
+      {{"id", std::to_string(articulationId_)},
+       {"count", std::to_string(samples_.size())},
+       {"start", std::to_string(loopStart_)},
+       {"end", std::to_string(loopEnd_)},
+       {"repeat", repeatSuffix}})));
+
+  // THE METADATA, UNDER THE WAVEFORM (the user's own request: "Please also put the sample meta data under
+  // it"). It used to be a "Sample Details" block in the INSTRUMENT pane, which docs/19 item 5 removed for
+  // duplicating this tab — this IS the tab it duplicated, so this is where it belongs: the numbers sit
+  // directly under the picture they describe.
+  //
+  // The three MARKER keys (`instrument.marker.start` / `.loopstart` / `.loopend`) label the three vertical
+  // markers the waveform draws, so the legend under the picture and the lines on it are the same three words.
+  // Every address comes from `addressOfIndex`, the same derivation the markers use, so the line under the
+  // picture and the label on it cannot point at two different bytes.
+  metadataHardware_ =
+      QStringLiteral("%1 0x%2   %3 0x%4   %5 0x%6\n%7 %8   %9 %10 cents")
+          .arg(QString::fromStdString(akseq::loc::tr("instrument.marker.start")))
+          .arg(addressOfIndex(0), 0, 16)
+          .arg(QString::fromStdString(akseq::loc::tr("instrument.marker.loopstart")))
+          .arg(addressOfIndex(loopStart_), 0, 16)
+          .arg(QString::fromStdString(akseq::loc::tr("instrument.marker.loopend")))
+          .arg(addressOfIndex(loopEnd_), 0, 16)
+          .arg(QString::fromStdString(akseq::loc::tr("instrument.unity")))
+          .arg(art.unityKey)
+          .arg(QString::fromStdString(akseq::loc::tr("instrument.finetune")))
+          .arg(art.fineTuneCents);
+  updateMetadata();
+}
+
+void SampleWave::paintEvent(QPaintEvent* event) {
+  Q_UNUSED(event);
+  // The plot is the WIDGET'S OWN rect. No arithmetic about where the title or the list ended: the layout
+  // already decided that, which is why this is a child widget rather than a region of the pane's paint.
+  const QRect plot = rect().adjusted(2, 2, -2, -2);
+  if (plot.height() < 20 || plot.width() < 20) return;
+
+  QPainter p(this);
+  p.fillRect(rect(), theme_.windowBg);
+
+  const std::vector<std::int16_t>* samples = samples_;
+  if (samples == nullptr || samples->empty()) {
+    // The catalog's own sentence for the empty waveform well (`instrument.nosample`), which is exactly
+    // where the Win32 shell drew it (app/main.cpp:4706). The reason there is nothing to draw is carried by
+    // the pane's `emptyReason`, not repeated here.
+    p.setPen(theme_.textFaint);
+    p.drawText(plot, Qt::AlignCenter,
+               QString::fromStdString(akseq::loc::tr("instrument.nosample")));
+    p.setPen(theme_.border);
+    p.drawRect(plot.adjusted(0, 0, -1, -1));
+    return;
+  }
+
+  // The loop region first, so the waveform draws over it. A loop that cannot be seen is a loop nobody can
+  // reason about.
+  const int n = static_cast<int>(samples->size());
+  if (loopStart_ >= 0 && loopEnd_ > loopStart_ && n > 0) {
+    const int x0 = plot.left() + loopStart_ * plot.width() / n;
+    const int x1 = plot.left() + loopEnd_ * plot.width() / n;
+    QColor loopFill = theme_.accent;
+    loopFill.setAlpha(38);
+    p.fillRect(QRect(x0, plot.top(), std::max(1, x1 - x0), plot.height()), loopFill);
+    p.setPen(QPen(theme_.accent, 1, Qt::DashLine));
+    p.drawLine(x0, plot.top(), x0, plot.bottom());
+    p.drawLine(x1, plot.top(), x1, plot.bottom());
+  }
+
+  // One vertical min/max span per output column, which is the honest way to draw a waveform: it shows the
+  // envelope of what is there rather than a single sample per pixel picked by whichever decimation the
+  // drawing code happened to use.
+  const int mid = plot.center().y();
+  const double half = std::max(1.0, (plot.height() - 8) / 2.0);
+  const std::size_t count = samples->size();
+  const int columns = plot.width();
+
+  p.setPen(theme_.accentHover);
+  for (int x = 0; x < columns; ++x) {
+    const std::size_t from = static_cast<std::size_t>(x) * count / static_cast<std::size_t>(columns);
+    std::size_t to = static_cast<std::size_t>(x + 1) * count / static_cast<std::size_t>(columns);
+    if (to <= from) to = from + 1;
+    if (to > count) to = count;
+
+    std::int16_t lo = 0;
+    std::int16_t hi = 0;
+    for (std::size_t i = from; i < to; ++i) {
+      lo = std::min(lo, (*samples)[i]);
+      hi = std::max(hi, (*samples)[i]);
+    }
+    const int y0 = mid - static_cast<int>(lo / 32768.0 * half);
+    const int y1 = mid - static_cast<int>(hi / 32768.0 * half);
+    p.drawLine(plot.left() + x, y0, plot.left() + x, y1);
+  }
+
+  p.setPen(theme_.rowLine);
+  p.drawLine(plot.left(), mid, plot.right(), mid);
+
+  // THE LOOP START VALUES, ON THE PICTURE (the user: "The waveform view should be showing any sample loop
+  // start values"). Three labels in the catalog's own marker words, each at the line it names, each with the
+  // ADDRESS and the sample index — an address is what the file holds and an index is what the picture shows, so
+  // both are printed rather than making the reader convert between them.
+  //
+  // ⚠ THE ADDRESS IS THE ONE THE PANE COMPUTED FOR THAT INDEX (`addressOfIndex`), not a neighbouring field: the
+  // first version paired the decoded loop START index with the record's loop ADDRESS, so the marker read
+  // "0x1030 #0" — an address 0x20 bytes past the point it was labelling. A marker's two numbers must describe
+  // the same place.
+  const auto marker = [&](const char* key, int sampleIndex, std::uint32_t address, const QColor& ink) {
+    if (sampleIndex < 0 || n <= 0) return;
+    const int x = plot.left() + sampleIndex * plot.width() / n;
+    p.setPen(ink);
+    p.drawLine(x, plot.top(), x, plot.bottom());
+    const QString text = QStringLiteral("%1 0x%2  #%3")
+                             .arg(QString::fromStdString(akseq::loc::tr(key)))
+                             .arg(address, 0, 16)
+                             .arg(sampleIndex);
+    const QRect box(x + 3, plot.top() + 2, 150, 11);
+    const QRect clamped = box.right() <= plot.right() ? box : QRect(x - 153, plot.top() + 2, 150, 11);
+    p.drawText(clamped, Qt::AlignLeft | Qt::AlignVCenter, text);
+  };
+  marker("instrument.marker.start", 0, startAddress_, theme_.textFaint);
+  marker("instrument.marker.loopstart", loopStart_, loopStartAddress_, theme_.accentHover);
+  if (loopEnd_ > loopStart_) {
+    marker("instrument.marker.loopend", loopEnd_, loopEndAddress_, theme_.textFaint);
+  }
+
+  p.setPen(theme_.border);
+  p.drawRect(plot.adjusted(0, 0, -1, -1));
+}
+
+}  // namespace akseq::ui

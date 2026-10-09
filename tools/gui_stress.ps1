@@ -5,9 +5,13 @@
 # Run it against the AddressSanitizer build and read the ASan report from stderr: the first invalid
 # write aborts the process and names its own file and line.
 #
-#   pwsh tools/gui_stress.ps1 -Exe build-asan\app\akseq.exe -Minutes 4
+#   pwsh tools/gui_stress.ps1 -Exe build-ui\ui\akseq-qt.exe -Minutes 4
+#
+# FOR THE ADDRESS-SANITIZER USE THIS WAS WRITTEN FOR, point -Exe at an ASan build of the Qt shell. The old
+# default here was build-asan\app\akseq.exe — the retired Win32 shell, which is no longer built by default
+# (docs/17-qt-migration-plan.md phase Q7), so that path no longer resolves to anything.
 param(
-  [string]$Exe = 'build-asan\app\akseq.exe',
+  [string]$Exe = 'build-ui\ui\akseq-qt.exe',
   [int]$Minutes = 4,
   [int]$Seed = 12345,
   [string]$ErrLog = 'scratch\stress.err'
@@ -48,7 +52,7 @@ Set-Location $root
 # end each other's runs - and the victim reports a death it did not have, on whichever step it was on.
 # That is exactly the "the failing step moves between runs" signature this project spent three rounds
 # calling memory corruption.
-$alive = @(Get-Process akseq -ErrorAction SilentlyContinue)
+$alive = @(Get-Process akseq-qt -ErrorAction SilentlyContinue)
 if ($alive.Count -gt 0) {
   Write-Output "stress: FAIL - akseq is already running (pid $($alive[0].Id)); refusing to start a second"
   Write-Output "        driver. A kill from here would be indistinguishable from the application dying."
@@ -123,11 +127,11 @@ if ($died) {
           -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'akseq' } | ForEach-Object {
       if ($_.Message -match 'Fault offset: (\S+)') { $matches[1] }
     } | Select-Object -Last 1
-    if ($ev) { Write-Output "stress: fault offset $ev  (resolve: pwsh -File tools\resolve_rva.ps1 -Exe build-sym\app\akseq.exe -Rva $ev)" }
+    if ($ev) { Write-Output "stress: fault offset $ev  (resolve: pwsh -File tools\resolve_rva.ps1 -Exe $Exe -Rva $ev)" }
     else { Write-Output "stress: no Application-log fault entry, so it exited rather than faulted" }
   }
 } else {
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 Write-Output "stress: $ops operations, died=$died"
 Write-Output "stress: last operations: $($log -join ' | ')"

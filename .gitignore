@@ -47,6 +47,13 @@ tests/goldens/
 # Research artifacts: third-party source (PEOPS/audacious, GPL) and images from social media. Downloaded
 # for reading, never redistributed. D9 forbids committing content this project does not own.
 .research/
+# An unidentified local artifact, found while taking a checkpoint commit of the tree.
+# `test/test.cwz` is a 10.7 MiB ZIP (PK magic) and NOTHING in the tree reads it - no source, test, tool
+# or CMake reference names `cwz` at all. It is therefore not committed: a 10 MiB binary is permanent in
+# history, and D9 says not to commit content this project does not own. The file is LEFT ON DISK -
+# only this rule is added, so it stops reappearing as untracked dirt. If it turns out to be a real
+# fixture, delete this rule and record what consumes it.
+*.cwz
 # Python build artifacts. tools/sample_namer.py is a helper, not part of the build, but importing it
 # writes a .pyc beside it - and one reached a commit because the D9 guard only REPORTS, it does not
 # block. The guard is right to complain; this rule is what makes it stop.

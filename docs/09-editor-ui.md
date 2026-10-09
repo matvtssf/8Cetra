@@ -164,7 +164,8 @@ The existing layering holds and should not be bent:
 * **`core/view/`** keeps the geometry — layout, zoom, scroll, hit-testing — as **portable, testable
   code with no window handle**. `buildPianoRollLayout()` already works this way and is what makes a
   layout assertion possible at all.
-* **`app/`** keeps the Win32 shell, drawing and input.
+* **`ui/`** holds the Qt 6 shell — widgets, drawing and input. The Win32 shell in `app/` is retired
+  as of Q7 (docs/17) and is opt-in only, kept so the port stays auditable.
 * Two layout functions replace one: a **song layout** (tracks × ticks, for the upper pane and the
   measure ruler) and a **notation layout** (one or more regions, for the lower pane). Both live in
   core, both return plain rectangles, and both are assertable without a screen.

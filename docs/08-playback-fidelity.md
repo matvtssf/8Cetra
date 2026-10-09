@@ -19,7 +19,7 @@ SPU engine: ADPCM decode, ADSR, pitch counter, mixing              ← re-implem
 PCM → WASAPI
 ```
 
-The PSF's MIPS code is **never executed during playback**. `app/main.cpp` does not construct an
+The PSF's MIPS code is **never executed during playback**. The Qt shell (`ui/`) does not construct an
 `emu::Machine`; the Player drives `chip::spu::render()` directly.
 
 Why: a running MIPS program is opaque, and everything this application is *for* — the piano roll,

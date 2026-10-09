@@ -8,13 +8,23 @@
 # main.cpp:LINE - a call stack substitute on a machine with no cdb/windbg.
 #
 # It needs a binary whose .text is byte-identical to the one that crashed, or the RVAs mean nothing.
-# That is what build-sym is for: the real Release flags plus /Zi, with /OPT:REF /OPT:ICF restated
+# That is what a symbol build is for: the real Release flags plus /Zi, with /OPT:REF /OPT:ICF restated
 # because /DEBUG silently flips the linker's /OPT default to NOREF and doubles .text.
+#
+# WHICH BINARY. This was written against the Win32 shell (app/akseq.exe). That shell is retired as of
+# docs/17-qt-migration-plan.md phase Q7, so point -Exe at the Qt shell. Nothing here is Win32-specific: it
+# resolves an RVA from a PE image and its PDB, which the Qt shell has too.
+#
+# ⚠ THE PDB IS THE POINT, AND `build-ui` HAS NONE. The migration's single-binary rule now leaves exactly one
+# build tree — `build-ui\ui\akseq-qt.exe` — which is a Release build, so it ships no symbols and this tool
+# will report the RVA with no function name. Resolving a crash offset needs a tree configured WITH symbols
+# (e.g. `-DCMAKE_BUILD_TYPE=RelWithDebInfo` into a separate directory); this used to name `build-sym`, which
+# has been deleted. Name whatever binary and PDB the crash report actually points at.
 #
 # DbgHelp is stateful and a fresh SYMBOL_INFO size is easy to get wrong, so everything happens in ONE
 # session and the line lookup is reported even when the name lookup fails.
 #
-#   pwsh -File tools/resolve_rva.ps1 -Exe build-sym\app\akseq.exe -Rva 0x1c6d9,0x1c0d9,0x12060,0x1e2f0
+#   pwsh -File tools/resolve_rva.ps1 -Exe <build>\ui\akseq-qt.exe -Rva 0x1c6d9,0x1c0d9,0x12060,0x1e2f0
 param(
   [Parameter(Mandatory=$true)][string]$Exe,
   [Parameter(Mandatory=$true)][string[]]$Rva

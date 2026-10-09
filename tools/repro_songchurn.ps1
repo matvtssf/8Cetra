@@ -15,9 +15,13 @@
 # It also AVOIDS the transport buttons: a click at (width-120, height-12) lands on Export WAV and
 # blocks for the length of a full render, which reads exactly like a hang and is not one.
 #
-#   pwsh -File tools/repro_songchurn.ps1 -Exe build-sym\app\akseq.exe -Runs 10 -Seconds 45
+#   pwsh -File tools/repro_songchurn.ps1 -Exe build-ui\ui\akseq-qt.exe -Runs 10 -Seconds 45
+#
+# NOTE: the three fault addresses quoted below are from the RETIRED Win32 shell's binary (drawApp,
+# loadSong, loadOrigins) and no longer name live code. The churn METHOD — walk the song list repeatedly
+# with fresh loads — is still the right reproducer for a per-song state bug, whichever shell runs it.
 param(
-  [string]$Exe = 'build-sym\app\akseq.exe',
+  [string]$Exe = 'build-ui\ui\akseq-qt.exe',
   [int]$Runs = 10,
   [int]$Seconds = 45,
   [int]$Seed = 4242
@@ -69,7 +73,7 @@ Write-Output ("churn: {0}   (built {1:yyyy-MM-dd HH:mm:ss})" -f $Exe, (Get-Item 
 
 $crashes = @(); $hangRuns = 0; $killed = 0; $survived = 0
 for ($run = 1; $run -le $Runs; ++$run) {
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Milliseconds 400
   $outPath = Join-Path $root 'scratch\churn.out'; $errPath = Join-Path $root 'scratch\churn.err'
   Remove-Item $outPath, $errPath -ErrorAction SilentlyContinue
@@ -154,7 +158,7 @@ for ($run = 1; $run -le $Runs; ++$run) {
     Get-Process -Id $procId -ErrorAction SilentlyContinue | Stop-Process -Force
   }
 }
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Output ("churn: SUMMARY crashed={0} killed={1} survived={2}" -f $crashes.Count, $killed, $survived)
 $crashes | ForEach-Object { Write-Output "  $_" }
 if ($crashes.Count -gt 0) { exit 1 } else { exit 0 }

@@ -78,7 +78,9 @@ foreach ($config in 'Release', 'Debug') {
   # loudly. A missing binary is an honest failure; a stale one is a lie that looks green.
   Get-ChildItem (Join-Path $dir 'tests') -Filter '*.exe' -ErrorAction SilentlyContinue |
     Remove-Item -Force -ErrorAction SilentlyContinue
-  Remove-Item (Join-Path $dir 'app\akseq.exe') -Force -ErrorAction SilentlyContinue
+  # Force the APPLICATION to relink, so the smoke runs a binary built from the current sources rather than
+  # a stale one. The target is the Qt shell now; the old Win32 app/akseq.exe is no longer built by default.
+  Remove-Item (Join-Path $dir 'ui\akseq-qt.exe') -Force -ErrorAction SilentlyContinue
 
   $step = Invoke-Step 'build' "`"$cmake`" --build `"$dir`""
   # A warning is not a failure, but it is worth seeing: /W4 is on and the project is kept clean.
@@ -119,7 +121,7 @@ foreach ($config in 'Release', 'Debug') {
 # than no test, because it teaches whoever runs the gate to ignore a red result.
 Write-Host ''
 Write-Host '=== GUI smoke test (the Release binary) ===' -ForegroundColor Cyan
-# DO NOT SILENTLY KILL A RUNNING akseq.
+# DO NOT SILENTLY KILL A RUNNING akseq-qt.
 #
 # This used to `Stop-Process -Force` any akseq it found. A kill is indistinguishable from a death in
 # everything downstream, and - worse - it lets this gate END AN EXPERIMENT somebody else is running
@@ -128,17 +130,25 @@ Write-Host '=== GUI smoke test (the Release binary) ===' -ForegroundColor Cyan
 # kill as "the application died", on whichever step it happened to be on. Three rounds of diagnosis
 # followed a signature that the harness itself was manufacturing. The smoke now refuses to start a
 # second driver; the gate says the same thing here rather than resolving the conflict with a kill.
-$running = @(Get-Process akseq -ErrorAction SilentlyContinue)
+$running = @(Get-Process akseq-qt -ErrorAction SilentlyContinue)
 $smoke = Join-Path $repo 'tools\smoke_app.ps1'
 if ($running.Count -gt 0) {
-  Write-Host "  FAIL: akseq (pid $($running[0].Id)) is already running." -ForegroundColor Red
+  Write-Host "  FAIL: akseq-qt (pid $($running[0].Id)) is already running." -ForegroundColor Red
   Write-Host "        Not killing it: a kill from here would be reported as the application dying." -ForegroundColor Red
-  $failures += "the GUI smoke was NOT run: an akseq (pid $($running[0].Id)) was already running, and killing it is not a test result"
+  $failures += "the GUI smoke was NOT run: an akseq-qt (pid $($running[0].Id)) was already running, and killing it is not a test result"
 } elseif (-not (Test-Path $smoke)) {
   $failures += 'the GUI smoke test script is missing'
 } else {
   Start-Sleep -Milliseconds 400
-  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" `"build-verify-release\app\akseq.exe`" 2>&1"
+  # THE CANONICAL BUILD IS `build-ui`, AND IT IS NOW THE ONLY ONE. This passed
+  # `build-verify-release\ui\akseq-qt.exe`, a tree that has been deleted — so the smoke step would have
+  # failed with "no such executable" and reported it as a failed test rather than as a stale path. The
+  # migration's single-binary rule means there is exactly one path to name here.
+  $smokeExe = Join-Path $repo 'build-ui\ui\akseq-qt.exe'
+  if (-not (Test-Path $smokeExe)) {
+    $failures += "the GUI smoke was NOT run: no akseq-qt.exe at $smokeExe (build it with run-cetra.cmd)"
+  } else {
+  $output = cmd /c "pwsh -NoProfile -File `"$smoke`" `"$smokeExe`" 2>&1"
   $code = $LASTEXITCODE
   $output | Select-String -Pattern 'smoke: PASS|smoke: FAIL|survived all' |
     ForEach-Object { Write-Host "  $_" }
@@ -151,6 +161,7 @@ if ($running.Count -gt 0) {
     $tail = @($output) | Where-Object { "$_".Trim().Length -gt 0 } | Select-Object -Last 10
     if ($tail.Count -eq 0) { Write-Host "    (the smoke script produced no output at all)" }
     $tail | ForEach-Object { Write-Host "    $_" }
+  }
   }
 }
 

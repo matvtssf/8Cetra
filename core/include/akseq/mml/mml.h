@@ -14,9 +14,10 @@
 //
 // MML IS AN OUTPUT FORMAT HERE, NOT A CONTAINER. `docs/13` §16.1 records that AKAO VERSION_1_0 has no
 // MML in the file at all — the format is binary, 0x00-0x99 note bytes and 0xA0-0xFF opcodes — so a
-// song can never be *read* as MML. The dialect below is BRR890's (`helper_sources/
-// AKAO_MML_Compiler_Source_v1.05/`, the author's own handover document), because that is the MML
-// the user already works in and the text this project should be able to hand back to him.
+// song can never be *read* as MML. The dialect below is BRR890's (his compiler source lives outside this
+// checkout at `C:\AI_Work\helper_sources\AKAO_MML_Compiler_Source_v1.05\`, with his own handover document —
+// see docs/20 §20.4), because that is the MML the user already works in and the text this project should be
+// able to hand back to him.
 //
 // =============================================================================
 // Provenance
@@ -213,11 +214,21 @@ inline constexpr std::string_view kDialectTag = "#MML 1";
 
 // Where one printed token sits in the document `toMml` returned, and the tick range it covers.
 //
-// The range is `[startTick, endTick)`: it runs from the token's first event to the next token's first
-// event, so the tokens tile the timeline and a view can highlight exactly one per track at any
-// playhead tick. It is produced by the SAME pass that builds the text - `toMml` writes both - so
-// there is no second source of truth for where a token is, and a change to the wrapping or to a
-// spelling cannot move the text without moving the span with it.
+// The range is `[startTick, endTick)`, and it is NOT a strict tiling between consecutive tokens: a
+// token's range runs to the next token whose tick is STRICTLY LATER, so several tokens that share a
+// tick have the SAME range and deliberately overlap. A track opens with `o4` and its first note both
+// at tick 0, and a `%x` or a `p` usually sits at the same tick as the note it colours; ending a range
+// at "the next token" would make the first of such a group zero-length and light nothing for it.
+//
+// The consequence a caller must expect: **more than one token per track can contain a given tick**,
+// and a view that highlights "the token under the playhead" should highlight the whole simultaneous
+// group. Measured on the FF7 set, that is 1,143 such overlaps in *101 The Prelude* and 3,486 in
+// *417 World Crisis* — so it is the normal case, not an edge case. Every track's LAST token runs to
+// `Track::endTick`, so the union of a track's ranges covers the whole song.
+//
+// It is produced by the SAME pass that builds the text - `toMml` writes both - so there is no second
+// source of truth for where a token is, and a change to the wrapping or to a spelling cannot move the
+// text without moving the span with it.
 struct MmlTokenSpan {
   int track = 0;             // 0-based, so a caller can tell a track boundary from a tick break
   std::int32_t startTick = 0;

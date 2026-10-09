@@ -7,7 +7,7 @@
 # Placeholders are named and must match en.txt; a translator may reorder them freely.
 
 # --- application chrome -------------------------------------------------------------------
-app.title = Cetra
+app.title = 8Cetra
 #. Product name. Do not translate.
 app.songs = 曲一覧
 
@@ -34,6 +34,7 @@ pane.measures = 小節
 action.undo = 元に戻す
 action.redo = やり直す
 action.export = PSF書き出し
+action.open = 開く...
 action.folder = フォルダ...
 action.exportWav = WAV書き出し
 action.newSong = 新規楽曲...
@@ -209,7 +210,7 @@ pane.envelope = エンベロープ (ADSR)
 pane.keyboard = キーボード
 pane.details = サンプルの詳細
 
-instrument.kind = 種別
+instrument.kind = タイプ
 instrument.samplename = サンプル名
 instrument.gm.unset = (未設定 - 0 は実際の音色: アコースティックグランドピアノ)
 instrument.addresses = 開始..ループ
@@ -228,3 +229,352 @@ keyboard.play.unnamed = 鍵 {key} -> サンプル {sample} (未命名)
 keyboard.noassign = この楽器にはサンプルが割り当てられていないため、どの鍵も鳴りません
 keyboard.drum = ドラムキットです: シーケンスがトラックごとに 0xEC で選択します。サンプル {count} 個。
 keyboard.hint = 鍵をクリックすると鳴ります。サンプル {count} 個が割り当てられ、それぞれ基準鍵に印があります。
+keyboard.velocity = 鍵の上の方をクリックすると弱く、下の方をクリックすると強く鳴ります (ベロシティ {velocity} / 127)
+keyboard.one.to.one = このドライバーでは、各トラックがそれぞれのチャンネルで鳴ります
+
+# --- サンプル表示内のサンプル一覧 ---------------------------------------------------------------
+pane.samples = サンプル一覧
+sample.list.hint = サンプルをクリックすると表示します。上の鍵には、その鍵を担当するサンプル番号が出ます
+sample.list.more = さらに {hidden} 件
+sample.number = #{id}
+
+# --- MML ペインの編集モード -------------------------------------------------------------------
+mml.editing = 編集中 - 枠は赤です。すべてのバイト位置が変わらない変更だけを受け付けます
+mml.edit.hint = トークンをクリックするとカーソルが入ります。挿入・削除・長さ変更は拒否されます: AKAO はループとジャンプを相対アドレスで指すためです。
+mml.invalid = MML が不正です
+mml.valid = MML は正しい
+mml.track.muted = トラック {track} をミュートしました
+mml.track.unmuted = トラック {track} のミュートを解除しました
+mml.track.solo = トラック {track} をソロにしました
+mml.track.unmute.all = すべてのトラックのミュートを解除しました
+mml.seek = ティック {tick} に移動しました
+mml.noseek = その位置に移動できるトークンがありません
+
+# --- ドライバーモード (音楽システム) -------------------------------------------------------------
+driver.label = ドライバーモード
+driver.unknown = (不明なドライバー)
+driver.change = 変更
+driver.change.hint = ドライバーの移行は未実装です: 変更ボタンは現時点ではプレースホルダーです
+driver.status.current = 現行
+driver.status.future = 将来対応
+driver.status.todo = 未着手
+driver.title.ff1 = ファイナルファンタジー I
+driver.title.ff2 = ファイナルファンタジー II
+driver.title.ff3 = ファイナルファンタジー III
+driver.title.ff4 = ファイナルファンタジー IV
+driver.title.ff5 = ファイナルファンタジー V
+driver.title.ff6 = ファイナルファンタジー VI
+driver.title.ff7 = ファイナルファンタジー VII
+driver.title.ff8 = ファイナルファンタジー VIII
+driver.title.ff9 = ファイナルファンタジー IX
+driver.alloc = チャンネル割り当て
+driver.alloc.onetoone = トラックとチャンネルは 1 対 1 で対応します
+driver.alloc.alterning = トラックとチャンネルは 1 対 1 ですが、ADSR リリースが鳴っている間は別のチャンネルを使うことがあります
+driver.alloc.lowest = 対応付けなし: 空きチャンネルのうち最も優先度の低いものを、トラックに関係なく使います
+driver.version = AKAO {version}
+driver.score.channels = ハードウェアチャンネル
+driver.score.tracks = トラック
+driver.score.aram = ARAM
+driver.score.memory = メモリ
+driver.limit.channels = PSF の出力は 24 チャンネルまで、SPC 書き出しは 8 チャンネルまでになります
+driver.limit.aram = SPU のサンプル RAM は 512 KiB です。不足しても音が欠けることはありません
+driver.priority.todo = 未実装 - リリースを響かせるためにチャンネルを切り替えるエフェクトが必要です
+driver.migrate.todo = ドライバーの移行は未着手です: {from} -> {to} はまだ実装されていません
+driver.migrate.same = この曲はすでに {name} です
+driver.dialog.title = 音楽システムドライバーの変更
+driver.dialog.note = 移行は曲を別のドライバー向けに書き換えます。まだ実装されていないため、これはプレースホルダーです。
+driver.dialog.close = 閉じる
+
+# --- 曲タブ: 曲の情報とハードウェアの上限 ---------------------------------------------------------
+song.section.identity = 曲
+song.section.driver = ドライバー
+song.section.memory = メモリ
+song.title = タイトル
+song.filename = ファイル名
+song.tracks = トラック
+song.channels.used = 使用チャンネル
+song.channels.of = / {count}
+song.trackcount.hint = 曲のトラック数は新規作成時に決まります。ドライバーによる上限はありません
+song.aram.used = 使用
+song.aram.free = 空き
+song.aram.total = 合計
+song.aram.fit = バンクはハードウェアのサンプルメモリに収まっています
+song.aram.over = ハードウェアのサンプルメモリを {over} 超えています - 再生には影響しません (ハードウェアの上限)
+song.bank = サンプルバンク
+song.opcodes = イベント
+song.nothing = 曲が読み込まれていません
+song.new.name = 新規楽曲
+
+# --- MML ペインのトラック状態表示 -----------------------------------------------------------------
+mml.state.muted = M
+mml.state.solo = S
+mml.state.both = MS
+mml.state.active = -
+mml.state.legend = M ミュート   S ソロ   - 有効
+
+# --- Qt shell: menus, transport hints, and status lines (docs/17 Q6) -------------------------
+menu.file = ファイル
+menu.file.new = 新規楽曲...
+menu.edit = 編集
+menu.edit.undo = 元に戻す
+menu.edit.redo = やり直す
+menu.edit.insert = ノートを挿入
+menu.edit.delete = ノートを削除
+menu.edit.up = 半音上げる
+menu.edit.down = 半音下げる
+menu.edit.up.octave = 1オクターブ上げる
+menu.edit.down.octave = 1オクターブ下げる
+menu.edit.modulation = モジュレーション...
+menu.edit.export.manifest = 音源マニフェストを書き出す...
+
+transport.playPause.hint = 再生 / 一時停止 (Space)
+transport.stop.hint = 停止して先頭へ
+transport.reverb.hint = SPUリバーブをバイパス
+transport.tempo.hint = テンポ (BPM) - 入力してEnter
+transport.reverb = リバーブ
+
+status.export.complete = {what} 完了
+status.export.cancelled = {what} 中止
+status.export.error = {what} 失敗: {detail}
+status.sf2.nobank = SF2書き出しを省略: サンプルバンクが未読み込みです (先に楽曲を開いてください)
+status.psf.nosource = PSF書き出しには元ファイルが必要です: 先に保存してください
+status.modulation.select = モジュレーション: 先にアレンジ画面でトラックを選んでください
+status.modulation.nospans = トラック {track} に編集できるモジュレーション区間がありません
+status.modulation.refused = モジュレーションを拒否: イベントがその値を持てません
+status.modulation.applied = モジュレーション: トラック {track} {kind} ディレイ {delay} レート {rate} 波形 {shape} 深さ {depth}
+status.delete.nonote = 削除: ノートが選ばれていません
+status.delete.done = トラック {track} のノート {note} を削除 ({shifts} シフト)
+status.insert.selectfirst = 挿入: 先に分割するノートを選んでください
+status.insert.notanote = 挿入: 選択されたイベントはノートではありません
+status.insert.done = キー {key} を {ticks} ティックに分割して挿入
+status.transpose.notrack = 移調: トラックが選ばれていません
+status.transpose.done = トラック {track} の {count} ノートを {semitones} 移調
+status.transpose.done.all = {count} ノートを {semitones} 移調 ({skipped} はオクターブのため除外)
+status.drag.refused = ドラッグを拒否: {detail}
+status.resize.done = トラック {track} の長さを {ticks} ティックに (要求 {asked})
+status.tempo.notanumber = テンポ: "{text}" は正の数ではありません
+status.tempo.done = テンポ {before} -> {after} bpm (要求 {asked})
+status.noundo = 元に戻す操作はありません
+status.noredo = やり直す操作はありません
+status.undone = 元に戻しました
+status.redone = やり直しました
+status.nosong = 楽曲が指定されていません。.minipsf のパスを渡してください。
+status.songlist = {folder} に {count} 曲
+status.newSong.done = 新規楽曲: {tracks} トラック、ドライバ {driver}
+status.keyboard.key = キー {key} (ベロシティ {velocity})
+status.track.soloed = トラック {track} ソロ ({count} ソロ中)
+status.track.unsoloed = トラック {track} ソロ解除 ({count} ソロ中)
+
+io.midi.import = MIDI読み込み
+io.midi.export = MIDI書き出し
+io.sf2.export = SF2書き出し
+io.wav.export = WAV書き出し
+io.psf.export = PSF書き出し
+io.manifest.export = マニフェスト書き出し
+
+# --- arrangement / lanes hints (Q6) ----------------------------------------------------------
+arrangement.level.hint = トラック {track}  レベル {value}
+arrangement.pan.hint = トラック {track}  パン {value}
+arrangement.pan.centre = 中央
+lanes.none = トラック {track} はエフェクトを使っていません
+lanes.points.one = {count} 点
+lanes.points = {count} 点
+
+# --- Qt shell: panes and dialogs (Q6b) --------------------------------------------------------
+keyboard.pressed = キー {key} (ベロシティ {velocity})
+instrument.tip.samples = {count} サンプル: {ids}
+instrument.sample.missing = {id} (バンクにありません)
+instrument.gmbank = GMバンク
+instrument.status.changed = 音源モデルが変更されました (未保存)
+envelope.field.attackrate = アタックレート
+envelope.field.decayrate = ディケイレート
+envelope.field.sustainlevel = サステインレベル
+envelope.field.sustainrate = サステインレート
+envelope.field.releaserate = リリースレート
+envelope.field.attackmode = アタックモード
+envelope.field.sustainmode = サステインモード
+envelope.field.releasemode = リリースモード
+envelope.title.art = エンベロープ - アート {id}
+envelope.graph.sustain = サステイン {level}
+sample.title.nobank = サンプル — バンクなし
+sample.title.nodata = サンプル {id} — データなし
+sample.title.outside = サンプル {id} — セクション外
+sample.title.info = サンプル {id} — {count} サンプル、ループ {start}..{end}
+sample.repeat = リピート
+newsong.title = 新規楽曲
+newsong.driver = 音楽システムドライバ
+newsong.tracks = トラック数
+newsong.driver.playable = 再生可能。ハードウェアチャンネル {channels}、AKAO {version}。
+newsong.driver.roadmap = ロードマップ: このドライバはまだ再生できません。チャンネル割り当て規則 ({channels} チャンネル) は記録されていますが未実装です。
+open.title = 開く
+open.prompt = 開く対象を選択してください:
+open.folder = フォルダ (PSF / FF7)
+open.folder.desc = PlayStationの.minipsf楽曲フォルダを開きます
+open.rom = ROM (SMC/SFC / FF2us, FF4j)
+open.rom.desc = スーパーファミコンのROMファイル（.sfc / .smc）を開きます
+map.title = 楽器マッピング
+map.prompt = 入力楽器を出力ドライバの楽器に対応付けます:
+map.replaceSoundbank = サウンドバンクを差し替え
+map.replaceSoundbank.desc = 元のサンプルを変換しFF7ドライバで使用します
+map.apply = マッピングを適用
+map.cancel = キャンセル
+modulation.title = {kind} - トラック {track} - ティック {tick}
+modulation.kind.vibrato = ビブラート
+modulation.kind.tremolo = トレモロ
+modulation.setting.delay = ディレイ
+modulation.setting.rate = レート
+modulation.setting.shape = 波形
+modulation.setting.depth = 深さ
+modulation.value.hint = 数値を入力するか、- と + ボタンを使ってください。
+modulation.tooltip.decrease = {setting} を下げる
+modulation.tooltip.increase = {setting} を上げる
+modulation.hint = Escape で閉じます。変更はすぐに適用されます。
+modulation.shape.unsupported = このビルドでは対応していない波形
+
+help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
+
+
+app.tab.songs.hint = 曲一覧 - フォルダ内の .minipsf
+app.tab.instruments.hint = 音色 - バンクのプログラム
+app.tab.sequencer.hint = シーケンサー - トラックとノート
+app.tab.mml.hint = MML - テキスト形式のシーケンス
+app.tab.samples.hint = サンプル - バンクのアーティキュレーション
+
+
+song.aram.unit = KiB
+
+
+menu.file.importMidi = MIDIを読み込む...
+menu.file.exportMidiSf2 = MIDI / SF2を書き出す...
+menu.file.exportWav = WAVを書き出す...
+menu.file.exportPsf = PSFを書き出す...
+menu.file.exportManifest = 音源マニフェストを書き出す...
+menu.file.quit = 終了
+
+
+menu.view = 表示
+menu.view.rail = ナビゲーションレール
+menu.view.transport = トランスポートバー
+menu.view.status = ステータスバー
+menu.view.lanes = エフェクトレーン
+menu.view.language = 言語
+menu.view.language.hint = このシェルが表示に使う言語
+menu.view.language.en = English
+menu.view.language.ja = 日本語
+menu.view.language.next = 次の言語 (F2)
+status.language.changed = 言語を変更しました。自前で文字を描くパネルは次回起動時に反映されます
+status.settings.unwritable = 設定ファイルを書き込めなかったため、この選択は記憶されません
+
+status.playback.unavailable = 再生できません: {detail}
+
+
+transport.play.hint = 再生 (Space)
+transport.pause.hint = 一時停止 (Shift+Space)
+transport.rewind.hint = 曲の先頭へ戻る (W)
+transport.loop.hint = 曲のループ区間を繰り返す (L)
+transport.snap.hint = 編集をグリッドにスナップ (N)
+transport.bars.hint = 小節.拍（曲の拍子による）
+transport.progress.hint = 曲中の位置。網掛けはループ区間
+transport.stop.marker.hint = 停止して、最後に再生を開始した位置へ戻る
+
+transport.meter.hint = 拍子（例: 4/4）。この曲の拍子をその場で変更します
+
+menu.insert = 挿入
+menu.insert.tempo = テンポ変更を挿入...
+menu.insert.meter = 拍子変更を挿入...
+insert.tempo.title = テンポ変更の挿入
+insert.meter.title = 拍子変更の挿入
+insert.measure = 小節
+insert.beat = 拍
+insert.tick = ティック（拍内）
+insert.tempo.bpm = 1分あたりの拍数
+insert.tempo.constant = 新しいテンポは次のテンポ変更まで続きます。テンポを徐々に変化させる機能は未対応です。
+insert.meter.beats = 小節の拍数
+insert.meter.unit = 拍の音符値
+insert.meter.note = 音符の長さは曲のティック分解能を割り切れる必要があります（1・2・4・8・16・32・64 は可、5 や 7 は不可）。
+dialog.ok = OK
+dialog.cancel = キャンセル
+status.insert.tempo = ティック {tick}（トラック {track}）に {bpm} bpm を挿入しました
+status.insert.meter = ティック {tick}（トラック {track}）に拍子 {meter} を挿入しました
+status.insert.cancelled = 挿入をキャンセルしました
+transport.channels.hint = SPU の24ボイス。点灯はそのボイスが発音中であることを示します。これはハードウェアの状態であり、トラックの状態ではありません（リリース後もエンベロープが減衰する間は点灯したままです）。
+
+insert.position = 位置（小節:拍:ティック）
+insert.position.hint = 挿入位置を「小節:拍:ティック」で指定します。例: 3:2:048 は3小節目・2拍目・ティック48。
+insert.measure.hint = 変更が有効になる小節。拍子は常に小節の先頭で変わります。
+pane.file = ファイル
+pane.file.new = 新規
+pane.file.open = 開く
+pane.file.save = 保存
+pane.file.export = 書き出し
+pane.file.hint = この曲のファイル操作
+menu.file.export = 書き出し...
+export.title = 曲の書き出し
+export.tab.psf = PSF
+export.tab.mid = MID / SF2
+export.tab.wav = WAV
+export.note = PSF は編集した曲を元のコンテナに書き戻します（元ファイルが必要です）。MID / SF2 はノートと、別途サンプルバンクを書き出します。WAV は音声をレンダリングするため、下の長さとフェードアウトを使うのは WAV だけです。
+export.meta.title = タイトル
+export.meta.artist = アーティスト
+export.meta.artistPlaceholder = 任意
+export.meta.comment = コメント
+export.meta.system = 音楽システム
+export.length = 曲の長さ
+export.fadeout = フェードアウト
+export.secondsSuffix = 秒
+export.includeSf2 = SF2 サンプルバンクも書き出す
+export.length.hint = レンダリングする長さ。曲の長さから自動入力されます。
+export.fadeout.hint = 終端のフェード時間。曲の長さから自動入力されます。音声をレンダリングする WAV のみで使われます。
+export.nothing = 書き出せません: 先に曲を読み込んでください
+status.save.placeholder = 保存は未実装です。曲を書き出すには「書き出し」を使ってください
+status.open.list = 曲を開くには、レールの「曲」タブを使うか、コマンドラインでファイルを渡してください
+
+# --- ロケール監査 (docs/21)。以下のキーは、ui/ 内の英語リテラルのみとして存在していた文字列、
+# --- または QObject::tr() によってキー文字列がそのまま表示されていた箇所のために追加した。
+
+# ARAM ペイン (ui/aram_pane.cpp)。ARAM はハードウェア自身の名称。
+aram.breakdown = サンプル {samples}   オペコード {opcodes}   エコー {echo}
+aram.title = ARAM  {driver}
+
+# 枠なしウィンドウボタン (ui/shell.cpp, WindowButtons)。
+window.close = 閉じる
+window.maximize = 最大化
+window.minimize = 最小化
+window.restore = 元のサイズに戻す
+
+# ファイルダイアログ (ui/io_dialogs.cpp)。ネイティブダイアログが表示するタイトルとフィルタ。
+io.filter.allFiles = すべてのファイル (*.*)
+io.filter.manifest = 楽器マニフェスト
+io.filter.midi = MIDI ファイル
+io.filter.psf = MiniPSF ファイル
+io.filter.sf2 = SoundFont 2 バンク
+io.filter.snesRom = SNES ROM ファイル (*.sfc *.smc)
+io.filter.wav = WAVE 音声
+io.title.exportManifest = 楽器マニフェストの書き出し
+io.title.exportMidi = MIDI の書き出し
+io.title.exportPsf = PSF の書き出し
+io.title.exportSf2 = SoundFont 2 の書き出し
+io.title.exportWav = WAV の書き出し
+io.title.importMidi = MIDI の読み込み
+map.program = プログラム {number}
+map.unnamedInstrument = 楽器 {id}
+
+# SNES ROM 経路のステータス表示。
+status.rom.loaded = {file} から {title} を読み込みました（{songs} 曲）
+status.rom.offset.hint = ROM オフセット 0x{offset}、長さ {length} バイト
+status.rom.unreadable = ROM を読み込めません: {file}
+status.rom.unsupported = 未対応の ROM、または FF4 / FF2 ではありません: {file}
+
+# 読み込み完了時に出す曲の概要行。
+status.summary = {song}  |  {tracks} トラック  |  {notes} ノート  |  {path}
+status.summary.nosong = 曲なし
+
+# 元に戻す/やり直すのラベル。status.undid / status.redid に埋め込まれるため、ここが英語だと
+# 日本語モードで文が半分英語になる。
+undo.label.key = キー {before} -> {after}（トラック {track}、{shifts} シフト）
+undo.label.mml = MML 編集
+undo.label.selected = 音符を選択: トラック {track} イベント {event}
+
+# モジュレーション区間の終端。status.modulation.applied の後ろに付く。
+modulation.state.closed = 対応するオフイベントで終了
+modulation.state.stillOn = トラック終端でも継続

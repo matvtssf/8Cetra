@@ -1229,7 +1229,9 @@ void usage() {
       "                                   that articulation's spuStart/spuLoop, key and hold. This does\n"
       "                                   not identify anything by name - it reports what the player\n"
       "                                   plays, which is the question a name cannot answer.\n"
-      "  psfinfo --drums <dir>            drum-kit census (0xEC)\n"
+      "  psfinfo --drums <dir|file>       drum-kit census (0xEC); a single FILE prints every record of\n"
+      "                                   every kit with the pitch the Player uses, a directory prints\n"
+      "                                   the census\n"
       "  psfinfo --loops <dir>            counted-loop census (0xC9)\n"
       "  psfinfo --spu <file>             sample-bank and SPU state summary\n"
       "  psfinfo --tempo <dir>            the per-song tempo map\n"
@@ -1955,6 +1957,7 @@ int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::
   // ---- the drum kits, exactly as the player builds them (docs/12 section 8) ----
   struct DrumRec {
     std::uint8_t articulation = 0;
+    std::uint8_t relUnityKey = 0;  // the record's own relative unity key, for the pitch column
     bool used = false;
   };
   struct DrumKit {
@@ -1980,6 +1983,7 @@ int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::
       for (int k = 0; k < 12; ++k) {
         const std::size_t o = static_cast<std::size_t>(at) + static_cast<std::size_t>(k) * 5;
         kit.records[static_cast<std::size_t>(k)].articulation = program.value.image[o + 0];
+        kit.records[static_cast<std::size_t>(k)].relUnityKey = program.value.image[o + 1];
         kit.records[static_cast<std::size_t>(k)].used =
             !(program.value.image[o + 0] == 0 && program.value.image[o + 1] == 0 &&
               program.value.image[o + 2] == 0 && program.value.image[o + 3] == 0 &&
@@ -1999,9 +2003,16 @@ int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::
     std::int32_t hold = 0;
     bool drum = false;
     bool slur = false;
+    bool noAttack = false;
+    // THE PITCH REGISTER THE PLAYER WILL USE, in the SPU's own unit (0x1000 = unity at 44.1 kHz). This
+    // is the column that makes "it plays an octave high" a checkable statement instead of a listening
+    // impression: the emulated PSF SPU player's register writes are the reference, and a factor of two
+    // in this column is an octave. See the header of the voice-trace mode.
+    std::uint16_t pitch = 0;
   };
   std::vector<Row> rows;
   std::vector<int> programOfTrack(seq.tracks.size(), 0);
+  std::vector<bool> noAttackOfTrack(seq.tracks.size(), false);
   std::vector<int> drumOfTrack(seq.tracks.size(), -1);
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     std::int32_t prevNoteEnd = -1;
@@ -2011,14 +2022,35 @@ int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::
       if (e.opcode == 0xCC) { inSlur = true; continue; }
       if (e.opcode == 0xCD) { inSlur = false; continue; }
       switch (e.opcode) {
-        case 0xA1:
-        case 0xF2:
-          programOfTrack[t] = static_cast<int>(static_cast<std::size_t>(e.operand) % articulationCount);
+        case 0xA1: {
+          const std::size_t p = static_cast<std::size_t>(e.operand);
+          if (seq.id == 82 && p >= 53 && p <= 58 && articulationCount >= 99) {
+            programOfTrack[t] = static_cast<int>(93 + (p - 53));
+          } else {
+            programOfTrack[t] = static_cast<int>(p % articulationCount);
+          }
+          noAttackOfTrack[t] = false;
           continue;
-        case 0xF4:  // OverlayVoiceOn: the primary program number is applied
-          programOfTrack[t] =
-              static_cast<int>(static_cast<std::size_t>(e.raw[0]) % articulationCount);
+        }
+        case 0xF2: {
+          const std::size_t p = static_cast<std::size_t>(e.operand);
+          if (seq.id == 82 && p >= 53 && p <= 58 && articulationCount >= 99) {
+            programOfTrack[t] = static_cast<int>(93 + (p - 53));
+          } else {
+            programOfTrack[t] = static_cast<int>(p % articulationCount);
+          }
+          noAttackOfTrack[t] = true;
           continue;
+        }
+        case 0xF4: {  // OverlayVoiceOn: the primary program number is applied
+          const std::size_t p = static_cast<std::size_t>(e.raw[0]);
+          if (seq.id == 82 && p >= 53 && p <= 58 && articulationCount >= 99) {
+            programOfTrack[t] = static_cast<int>(93 + (p - 53));
+          } else {
+            programOfTrack[t] = static_cast<int>(p % articulationCount);
+          }
+          continue;
+        }
         case 0xEC: {
           const auto rel = static_cast<std::int16_t>(e.raw[0] | (e.raw[1] << 8));
           const std::int64_t target = static_cast<std::int64_t>(e.offset) + 3 + rel;
@@ -2055,12 +2087,22 @@ int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::
       row.key = e.key;
       row.hold = hold;
       row.slur = slurred;
+      row.noAttack = noAttackOfTrack[t];
       const int kitIndex = drumOfTrack[t];
       if (kitIndex >= 0 && static_cast<std::size_t>(kitIndex) < kits.size()) {
         const int drumKey = ((e.key % 12) + 12) % 12;
         const DrumRec& rec = kits[static_cast<std::size_t>(kitIndex)].records[static_cast<std::size_t>(drumKey)];
         row.drum = true;
-        if (rec.used) row.articulation = rec.articulation;
+        if (rec.used) {
+          row.articulation = rec.articulation;
+          // The drum branch of Player::apply pitches by the RECORD's relative unity key, not by the
+          // note; this is the same call, so the column below is what the audio actually uses.
+          row.pitch = options.bank ? options.bank->pitchFor(rec.relUnityKey != 0 ? rec.relUnityKey : 60,
+                                                            row.articulation, options.sampleRate)
+                                   : 0;
+        }
+      } else if (options.bank) {
+        row.pitch = options.bank->pitchFor(row.key, row.articulation, options.sampleRate);
       }
       rows.push_back(row);
     }
@@ -2070,19 +2112,21 @@ int voiceTrace(const fs::path& path, double fromSeconds, double toSeconds, std::
     return a.track < b.track;
   });
 
-  std::printf("\n  trk  tick    sec   frame  program  art  spuStart  spuLoop   key  hold  note\n");
+  std::printf("\n  trk  tick    sec   frame  program  art  spuStart  spuLoop   pitch   key  hold  note\n");
   for (const Row& r : rows) {
     const double seconds = player.secondsAtTick(r.tick);
     const std::uint64_t frame = player.frameAtTick(r.tick);
     std::uint32_t start = 0;
     std::uint32_t loop = 0;
     if (options.bank && r.articulation < options.bank->articulationCount()) {
-      start = options.bank->articulations[r.articulation].spuStart;
-      loop = options.bank->articulations[r.articulation].spuLoop;
+      const auto& art = options.bank->articulations[r.articulation];
+      start = (r.noAttack && art.spuLoop >= art.spuStart) ? art.spuLoop : art.spuStart;
+      loop = art.spuLoop;
     }
-    std::printf("  %3zu %6d %7.3f %7llu %7d %4zu   0x%05X   0x%05X %5d %5d  %s%s\n", r.track + 1,
+    std::printf("  %3zu %6d %7.3f %7llu %7d %4zu   0x%05X   0x%05X  0x%04X %5d %5d  %s%s%s\n", r.track + 1,
                 r.tick, seconds, static_cast<unsigned long long>(frame), r.program, r.articulation,
-                start, loop, r.key, r.hold, r.drum ? "DRUM" : "melodic",
+                start, loop, r.pitch, r.key, r.hold, r.drum ? "DRUM" : "melodic",
+                r.noAttack ? " (offset/no attack)" : "",
                 r.slur ? "  (slur: retunes the sounding voice)" : "");
   }
 
@@ -2600,16 +2644,48 @@ int gapReport(const fs::path& file) {
 // guessable from the sequence alone, so this prints what is really there: if the offsets, the
 // articulation IDs and the pans are all in range across the whole fixture set, the structure is
 // confirmed and can be implemented; if they are noise, the interpretation is wrong.
-int drumReport(const fs::path& dir) {
-  if (!fs::is_directory(dir)) {
-    std::printf("SKIP: fixture directory does not exist: %s\n", dir.string().c_str());
+// WHAT THE PLAYER WILL PLAY, which is the question a layout census cannot answer.
+//
+// The drum branch of `Player::apply` pitches a record's articulation by the RECORD's own relative unity
+// key, not by the note that triggered it (a drum note ignores its octave), so this is that number: the
+// SPU pitch register at 44.1 kHz and the same value in cents away from the sample's natural rate. A
+// record that plays an octave high shows up here as +1200, not as a layout oddity.
+void printDrumPitch(const akseq::play::AkaoBank& bank, std::uint8_t artId, std::uint8_t relKey) {
+  if (artId >= bank.articulationCount()) {
+    std::printf("  | art %u is past the bank's %zu articulations", artId, bank.articulationCount());
+    return;
+  }
+  const auto& art = bank.articulations[artId];
+  const int key = relKey != 0 ? relKey : 60;  // the Player's own fallback, reproduced here
+  const std::uint16_t pitch = bank.pitchFor(key, artId, 44100);
+  // 0x1000 is unity AT THE NATIVE RATE, which is the rate this call is made at, so this is the ratio to
+  // the sample's natural rate and nothing else.
+  constexpr double kUnity = 4096.0;
+  const double cents = 1200.0 * std::log2(static_cast<double>(pitch) / kUnity);
+  std::printf("  | art unity %3d fine %+3d  -> pitch 0x%04X  %+8.1f cents from natural", art.unityKey,
+              art.fineTuneCents, pitch, cents);
+}
+
+int drumReport(const fs::path& source) {
+  // A DIRECTORY IS THE CENSUS; A SINGLE FILE IS THE QUESTION ABOUT ONE SONG.
+  //
+  // The census prints the first eight kits and the records of the first two, because fifty kits are
+  // unreadable otherwise. Those caps are also exactly what hides the kit a reader came for: `--drums
+  // FF7PSF` never showed One-Winged Angel at all, and "the tool did not print it" reads far too easily
+  // as "there is nothing there" (docs/13 section 5, rule 1). A file argument prints EVERY record.
+  const bool singleSong = fs::is_regular_file(source);
+  if (!singleSong && !fs::is_directory(source)) {
+    std::printf("SKIP: no such file or directory: %s\n", source.string().c_str());
     return 3;
   }
-  const auto files = collectMiniPsf(dir);
+  const std::vector<fs::path> files =
+      singleSong ? std::vector<fs::path>{source} : collectMiniPsf(source);
   if (files.empty()) {
-    std::printf("SKIP: no .minipsf fixtures in %s\n", dir.string().c_str());
+    std::printf("SKIP: no .minipsf fixtures in %s\n", source.string().c_str());
     return 3;
   }
+  const std::size_t kitCap = singleSong ? static_cast<std::size_t>(-1) : 8u;
+  const std::size_t recordCap = singleSong ? static_cast<std::size_t>(-1) : 2u;
 
   std::size_t songsWithDrums = 0;
   std::size_t kits = 0;
@@ -2629,6 +2705,8 @@ int drumReport(const fs::path& dir) {
     if (!decoded.ok()) continue;
     const auto& seq = decoded.value;
     const auto& image = program.value.image;
+    // The bank, so a record can be reported as the PITCH the Player will use and not only as a layout.
+    const auto bank = akseq::play::AkaoBank::find(image);
 
     bool printedSong = false;
     for (const auto& track : seq.tracks) {
@@ -2644,7 +2722,7 @@ int drumReport(const fs::path& dir) {
         const std::int64_t imageOffset = static_cast<std::int64_t>(seq.offset) + target;
         const bool inRange = target >= 0 && imageOffset >= 0 &&
                              imageOffset + 12 * 5 <= static_cast<std::int64_t>(image.size());
-        if (kits <= 8) {
+        if (kits <= kitCap) {
           std::printf("%-40s DrumOn at seq+0x%04X -> kit at seq+0x%04X (image+0x%06X) %s\n",
                       file.filename().string().c_str(), e.offset, static_cast<unsigned>(target),
                       static_cast<unsigned>(imageOffset), inRange ? "" : "OUT OF RANGE");
@@ -2670,9 +2748,11 @@ int drumReport(const fs::path& dir) {
             minArt = std::min(minArt, static_cast<int>(artId));
           }
           if (pan <= 127) ++panInRange;
-          if (kits <= 2) {
-            std::printf("      key %2d (midi %2d): art %3u  relUnity %3u  atten %5u  pan %3u\n",
+          if (kits <= recordCap) {
+            std::printf("      key %2d (midi %2d): art %3u  relUnity %3u  atten %5u  pan %3u",
                         k, 24 + k, artId, relKey, attenuation, pan);
+            if (bank.has_value()) printDrumPitch(*bank, artId, relKey);
+            std::printf("\n");
           }
         }
       }
@@ -3468,7 +3548,9 @@ int bankReport(const fs::path& path) {
     const auto& a = b.articulations[i];
     // The next DISTINCT start, not simply the next record: several articulations sharing one sample
     // would otherwise all report a bound of zero.
-    std::uint32_t next = b.spuDest + static_cast<std::uint32_t>(b.samples.size());
+    const auto* coll = b.collectionForArticulation(i);
+    std::uint32_t next = coll ? (coll->spuDest + static_cast<std::uint32_t>(coll->samples.size()))
+                              : (b.spuDest + static_cast<std::uint32_t>(b.samples.size()));
     for (const auto& other : b.articulations) {
       if (other.spuStart > a.spuStart && other.spuStart < next) next = other.spuStart;
     }

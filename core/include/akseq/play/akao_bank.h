@@ -137,13 +137,16 @@ struct AkaoBank {
   // them disagreed by exactly 0x800 for a whole round (the PSF frame offset), and a reader that finds
   // its sections by shape is immune to that. It looks for the destination/size header whose sample
   // section starts with the documented 16 zero bytes, then for the run of articulation records that
-  // follows the samples; then, for each further section, for the earlier record its own first record
-  // duplicates - which is how `startingArtId` is obtained without hard-coding 53.
+  // follows the samples; then, for each further section, identifies it by anchor record matching.
+  // Primary articulations (0..92) are preserved without being overwritten; additional collections (such
+  // as the 6 choir articulations) are assigned their own sample numbers (93..98) and mapped to
+  // non-overlapping SPU RAM.
   [[nodiscard]] static std::optional<AkaoBank> find(std::span<const std::uint8_t> image);
 
-  // Copy EVERY collection's sample section into sound RAM at its own destination, in order. The
-  // order matters: a later section overwrites an earlier one where they overlap, which is exactly
-  // how the choir reaches art 53's address.
+  // Return the collection that owns the given articulation index.
+  [[nodiscard]] const AkaoSampleCollection* collectionForArticulation(std::size_t index) const noexcept;
+
+  // Copy EVERY collection's sample section into sound RAM at its own destination.
   void upload(chip::spu::Ram& ram) const noexcept;
 
   // The SPU pitch register for `key` on an articulation, relative to its own natural rate.

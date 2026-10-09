@@ -44,6 +44,7 @@ struct Sample {
   std::string name;            // editable; migrated from names.json
   std::string source;          // editable free text: where this sample came from
   int generalMidiPatch = -1;   // editable; -1 means "not assigned"
+  int generalMidiBank = 0;     // editable: MIDI bank number (0..127)
   // Address and pitch are REPORTED here for the UI, and are the bank's values, not the user's. They are
   // copies rather than references so a view can be handed a Sample without also holding the bank.
   std::uint32_t spuStart = 0;
@@ -58,6 +59,7 @@ struct Instrument {
   std::string name;                    // EDITABLE AND INDEPENDENT of any sample name
   std::string source;                  // editable free text
   int generalMidiPatch = -1;           // editable; -1 means "not assigned"
+  int generalMidiBank = 0;             // editable: MIDI bank number (0..127)
   InstrumentKind kind = InstrumentKind::Melodic;
   std::vector<int> samples;            // SAMPLE IDS assigned to this instrument, in order
   // DERIVED, NOT AUTHORITATIVE: whether any sequence event selects this instrument as a drum kit.
@@ -75,6 +77,10 @@ struct InstrumentModel {
   [[nodiscard]] const Instrument* instrumentForProgram(int program) const noexcept;
   [[nodiscard]] const Sample* sampleById(int id) const noexcept;
   [[nodiscard]] Sample* sampleById(int id) noexcept;
+
+  // Look up instrument / sample by GM bank and patch number
+  [[nodiscard]] const Instrument* instrumentForGm(int bank, int patch) const noexcept;
+  [[nodiscard]] const Sample* sampleForGm(int bank, int patch) const noexcept;
 
   // The name to show for a program: the instrument's own name, or a stable fallback built from the
   // program number. NEVER a sample name - that was the conflation this file exists to undo.
@@ -103,6 +109,13 @@ struct InstrumentModel {
 // model already built from `names.json`. Returns false only when nothing could be read at all; a file
 // with a few bad lines still returns true and reports them through `error`.
 bool parseManifest(const std::string& text, InstrumentModel& model, std::string* error = nullptr);
+
+// Parse instrument JSON (such as instruments.json with GM patch and bank mappings).
+// Tolerant parser: supports both { "id": "name" } and { "id": { "name": ..., "gm_patch": ..., "gm_bank": ..., "is_drum": ... } }
+bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std::string* error = nullptr);
+
+// Write instrument JSON representing the model's samples/instruments with GM patches and bank numbers.
+[[nodiscard]] std::string writeInstrumentJson(const InstrumentModel& model);
 
 // Build the model from a bank's articulation count plus whatever names were loaded.
 //

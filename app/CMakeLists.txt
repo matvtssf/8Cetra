@@ -3,16 +3,17 @@
 # This is the only platform-specific directory in the tree. Everything it draws comes from
 # akseq_core, which stays portable, so replacing this shell later is a contained job.
 
-# The audio backend lives in app/audio/, owned by a separate workstream. Add it only once its
-# CMakeLists exists, so this directory and the whole app build before then — and pick it up
-# automatically when it lands, with no edit needed here.
+# THE AUDIO BACKEND IS ADDED BY THE TOP-LEVEL CMakeLists, NOT HERE.
 #
-# AKSEQ_NO_AUDIO is the escape hatch, mirroring AKSEQ_NO_CHIP: without it, a half-finished backend
-# blocks the app build entirely, which is exactly how gate runs were lost earlier in this project.
-option(AKSEQ_NO_AUDIO "Build the app without the audio backend" OFF)
-if(NOT AKSEQ_NO_AUDIO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/audio/CMakeLists.txt")
-  add_subdirectory(audio)
-endif()
+# It used to be `add_subdirectory(audio)` on this line, and that created a real bug the moment the Win32
+# shell was retired (docs/17 phase Q7): `akseq_audio` would vanish with `app/`, and `ui/CMakeLists.txt`
+# links it only `if(TARGET akseq_audio)` — so the Qt shell linked cleanly, reported a clean build, and
+# played NOTHING. A silent fallback is the worst failure shape: every check passed.
+#
+# So ownership moved up: the backend belongs to the project's audio, not to one shell. See the top-level
+# file for the guard (`AKSEQ_NO_AUDIO`) that used to live here.
+#
+# WHAT THIS FILE IS NOW: the retired Win32/GDI shell, built only under -DAKSEQ_BUILD_WIN32_SHELL=ON.
 
 add_executable(akseq WIN32 main.cpp)
 

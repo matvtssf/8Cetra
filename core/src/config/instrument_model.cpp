@@ -31,6 +31,76 @@ Sample* InstrumentModel::sampleById(int id) noexcept {
   return nullptr;
 }
 
+const Instrument* InstrumentModel::instrumentForGm(int bank, int patch) const noexcept {
+  // 1. Check instruments first: exact match
+  for (const Instrument& inst : instruments) {
+    if (inst.generalMidiPatch == patch && inst.generalMidiBank == bank) {
+      return &inst;
+    }
+  }
+  // 2. If looking for bank != 0, check instruments with bank 0
+  if (bank != 0) {
+    for (const Instrument& inst : instruments) {
+      if (inst.generalMidiPatch == patch && inst.generalMidiBank == 0) {
+        return &inst;
+      }
+    }
+  }
+  // 3. Check instruments matching patch regardless of bank
+  for (const Instrument& inst : instruments) {
+    if (inst.generalMidiPatch == patch) {
+      return &inst;
+    }
+  }
+
+  // 4. Fall back to samples only if no instrument matched
+  for (const Sample& s : samples) {
+    if (s.generalMidiPatch == patch && s.generalMidiBank == bank) {
+      if (const Instrument* inst = instrumentForProgram(s.id); inst != nullptr) {
+        return inst;
+      }
+    }
+  }
+  if (bank != 0) {
+    for (const Sample& s : samples) {
+      if (s.generalMidiPatch == patch && s.generalMidiBank == 0) {
+        if (const Instrument* inst = instrumentForProgram(s.id); inst != nullptr) {
+          return inst;
+        }
+      }
+    }
+  }
+  for (const Sample& s : samples) {
+    if (s.generalMidiPatch == patch) {
+      if (const Instrument* inst = instrumentForProgram(s.id); inst != nullptr) {
+        return inst;
+      }
+    }
+  }
+  return nullptr;
+}
+
+const Sample* InstrumentModel::sampleForGm(int bank, int patch) const noexcept {
+  for (const Sample& s : samples) {
+    if (s.generalMidiPatch == patch && s.generalMidiBank == bank) {
+      return &s;
+    }
+  }
+  if (bank != 0) {
+    for (const Sample& s : samples) {
+      if (s.generalMidiPatch == patch && s.generalMidiBank == 0) {
+        return &s;
+      }
+    }
+  }
+  for (const Sample& s : samples) {
+    if (s.generalMidiPatch == patch) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
 std::string InstrumentModel::labelForProgram(int program) const {
   if (const Instrument* instrument = instrumentForProgram(program); instrument != nullptr) {
     if (!instrument->name.empty()) return instrument->name;
@@ -146,6 +216,9 @@ std::string writeManifest(const InstrumentModel& model) {
     if (sample.generalMidiPatch >= 0) {
       appendField(out, "sample", sample.id, "gm", std::to_string(sample.generalMidiPatch));
     }
+    if (sample.generalMidiBank > 0) {
+      appendField(out, "sample", sample.id, "bank", std::to_string(sample.generalMidiBank));
+    }
   }
 
   for (const Instrument& instrument : model.instruments) {
@@ -154,6 +227,10 @@ std::string writeManifest(const InstrumentModel& model) {
     if (instrument.generalMidiPatch >= 0) {
       appendField(out, "instrument", instrument.program, "gm",
                   std::to_string(instrument.generalMidiPatch));
+    }
+    if (instrument.generalMidiBank > 0) {
+      appendField(out, "instrument", instrument.program, "bank",
+                  std::to_string(instrument.generalMidiBank));
     }
     if (instrument.kind == InstrumentKind::Drum) {
       appendField(out, "instrument", instrument.program, "kind", "drum");
@@ -227,6 +304,9 @@ bool parseManifest(const std::string& text, InstrumentModel& model, std::string*
       } else if (field == "gm") {
         int v = 0;
         if (parseInt(value, v)) sample->generalMidiPatch = v;
+      } else if (field == "bank") {
+        int v = 0;
+        if (parseInt(value, v)) sample->generalMidiBank = v;
       } else if (error != nullptr) {
         *error += std::string(key) + ": unknown sample field\n";
       }
@@ -248,6 +328,9 @@ bool parseManifest(const std::string& text, InstrumentModel& model, std::string*
       } else if (field == "gm") {
         int v = 0;
         if (parseInt(value, v)) instrument->generalMidiPatch = v;
+      } else if (field == "bank") {
+        int v = 0;
+        if (parseInt(value, v)) instrument->generalMidiBank = v;
       } else if (field == "samples") {
         std::vector<int> ids;
         std::size_t p = 0;
@@ -273,6 +356,268 @@ bool parseManifest(const std::string& text, InstrumentModel& model, std::string*
   }
 
   return sawAnything;
+}
+
+namespace {
+
+void skipJsonSpace(std::string_view text, std::size_t& i) {
+  while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) {
+    ++i;
+  }
+}
+
+bool parseJsonStr(std::string_view text, std::size_t& i, std::string& out) {
+  skipJsonSpace(text, i);
+  if (i >= text.size() || text[i] != '"') return false;
+  ++i;
+  out.clear();
+  while (i < text.size()) {
+    char c = text[i++];
+    if (c == '"') return true;
+    if (c == '\\') {
+      if (i >= text.size()) return false;
+      char esc = text[i++];
+      switch (esc) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        default: out.push_back(esc); break;
+      }
+    } else {
+      out.push_back(c);
+    }
+  }
+  return false;
+}
+
+bool parseJsonNum(std::string_view text, std::size_t& i, int& out) {
+  skipJsonSpace(text, i);
+  if (i >= text.size()) return false;
+  std::size_t start = i;
+  if (text[i] == '-') ++i;
+  while (i < text.size() && text[i] >= '0' && text[i] <= '9') ++i;
+  if (i == start || (i == start + 1 && text[start] == '-')) return false;
+  return parseInt(text.substr(start, i - start), out);
+}
+
+bool parseJsonBoolVal(std::string_view text, std::size_t& i, bool& out) {
+  skipJsonSpace(text, i);
+  if (text.substr(i, 4) == "true") {
+    out = true;
+    i += 4;
+    return true;
+  }
+  if (text.substr(i, 5) == "false") {
+    out = false;
+    i += 5;
+    return true;
+  }
+  return false;
+}
+
+void skipJsonVal(std::string_view text, std::size_t& i) {
+  skipJsonSpace(text, i);
+  if (i >= text.size()) return;
+  if (text[i] == '"') {
+    std::string s;
+    parseJsonStr(text, i, s);
+    return;
+  }
+  if (text[i] == '{') {
+    int depth = 0;
+    while (i < text.size()) {
+      if (text[i] == '"') {
+        std::string s;
+        parseJsonStr(text, i, s);
+        continue;
+      }
+      if (text[i] == '{') ++depth;
+      else if (text[i] == '}') {
+        --depth;
+        if (depth == 0) { ++i; break; }
+      }
+      ++i;
+    }
+    return;
+  }
+  if (text[i] == '[') {
+    int depth = 0;
+    while (i < text.size()) {
+      if (text[i] == '"') {
+        std::string s;
+        parseJsonStr(text, i, s);
+        continue;
+      }
+      if (text[i] == '[') ++depth;
+      else if (text[i] == ']') {
+        --depth;
+        if (depth == 0) { ++i; break; }
+      }
+      ++i;
+    }
+    return;
+  }
+  while (i < text.size() && text[i] != ',' && text[i] != '}' && text[i] != ']' &&
+         text[i] != ' ' && text[i] != '\t' && text[i] != '\n' && text[i] != '\r') {
+    ++i;
+  }
+}
+
+}  // namespace
+
+bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std::string* /*error*/) {
+  std::string_view text(jsonText);
+  std::size_t i = 0;
+  skipJsonSpace(text, i);
+  if (i >= text.size() || text[i] != '{') return false;
+  ++i;
+
+  while (i < text.size()) {
+    skipJsonSpace(text, i);
+    if (i >= text.size() || text[i] == '}') break;
+    if (text[i] == ',') {
+      ++i;
+      continue;
+    }
+    std::string key;
+    if (!parseJsonStr(text, i, key)) break;
+    skipJsonSpace(text, i);
+    if (i >= text.size() || text[i] != ':') break;
+    ++i;
+    skipJsonSpace(text, i);
+    if (i >= text.size()) break;
+
+    int index = -1;
+    parseInt(key, index);
+
+    if (text[i] == '"') {
+      std::string name;
+      parseJsonStr(text, i, name);
+      if (index >= 0) {
+        if (Sample* s = model.sampleById(index)) {
+          s->name = name;
+        }
+        if (Instrument* inst = const_cast<Instrument*>(model.instrumentForProgram(index))) {
+          if (inst->name.empty()) inst->name = name;
+        }
+      }
+    } else if (text[i] == '{') {
+      ++i;
+      std::string instName;
+      std::string instSource;
+      int gmPatch = -1;
+      int gmBank = 0;
+      bool isDrum = false;
+
+      while (i < text.size()) {
+        skipJsonSpace(text, i);
+        if (i >= text.size() || text[i] == '}') {
+          if (i < text.size()) ++i;
+          break;
+        }
+        if (text[i] == ',') {
+          ++i;
+          continue;
+        }
+        std::string propKey;
+        if (!parseJsonStr(text, i, propKey)) break;
+        skipJsonSpace(text, i);
+        if (i >= text.size() || text[i] != ':') break;
+        ++i;
+        skipJsonSpace(text, i);
+
+        if (propKey == "name") {
+          parseJsonStr(text, i, instName);
+        } else if (propKey == "source") {
+          parseJsonStr(text, i, instSource);
+        } else if (propKey == "gm_patch" || propKey == "gm") {
+          parseJsonNum(text, i, gmPatch);
+        } else if (propKey == "gm_bank" || propKey == "bank") {
+          parseJsonNum(text, i, gmBank);
+        } else if (propKey == "is_drum") {
+          parseJsonBoolVal(text, i, isDrum);
+        } else if (propKey == "kind") {
+          std::string kindStr;
+          parseJsonStr(text, i, kindStr);
+          if (kindStr == "drum") isDrum = true;
+        } else {
+          skipJsonVal(text, i);
+        }
+      }
+
+      if (index >= 0) {
+        // ⚠ NO SAMPLE IS CREATED FOR AN INDEX THE BANK DOES NOT HAVE. It used to be: reading a 128-entry
+        // `instruments.json` against a 99-articulation FF7 bank GREW `model.samples` to 128, and that breaks the
+        // invariant this whole model rests on — `samples` IS the bank's articulation count, which is what lets
+        // a view notice a bank whose count changed, and what makes "sample 105" a real sound rather than a row
+        // a documentation file invented. A sample the bank does not have is REPORTED, never created.
+        //
+        // The INSTRUMENT is still created when it is missing, because instruments are 128 by construction (a
+        // sequence may select any program, and an absent record is indistinguishable from a silent one) — so an
+        // `instruments.json` still lands its `gm_patch`, `gm_bank`, `is_drum` and name on every PROGRAM, which
+        // is what the file is for.
+        Sample* s = model.sampleById(index);
+        if (s != nullptr) {
+          if (!instName.empty()) s->name = instName;
+          if (!instSource.empty()) s->source = instSource;
+          if (gmPatch >= 0) s->generalMidiPatch = gmPatch;
+          s->generalMidiBank = gmBank;
+        }
+
+        Instrument* inst = const_cast<Instrument*>(model.instrumentForProgram(index));
+        if (inst == nullptr && index >= static_cast<int>(model.instruments.size())) {
+          Instrument newInst;
+          newInst.program = index;
+          model.instruments.push_back(std::move(newInst));
+          inst = &model.instruments.back();
+        }
+        if (inst != nullptr) {
+          if (!instName.empty()) inst->name = instName;
+          if (!instSource.empty()) inst->source = instSource;
+          if (gmPatch >= 0) inst->generalMidiPatch = gmPatch;
+          inst->generalMidiBank = gmBank;
+          if (isDrum) inst->kind = InstrumentKind::Drum;
+        }
+      }
+    } else {
+      skipJsonVal(text, i);
+    }
+  }
+  return true;
+}
+
+std::string writeInstrumentJson(const InstrumentModel& model) {
+  std::string out = "{\n";
+  const std::size_t maxCount = std::max(model.instruments.size(), model.samples.size());
+  bool first = true;
+  for (std::size_t i = 0; i < maxCount; ++i) {
+    const int id = static_cast<int>(i);
+    const Instrument* inst = model.instrumentForProgram(id);
+    const Sample* s = model.sampleById(id);
+    if (!inst && !s) continue;
+
+    if (!first) out += ",\n";
+    first = false;
+
+    std::string name = inst && !inst->name.empty() ? inst->name : (s ? s->name : "");
+    int patch = inst && inst->generalMidiPatch >= 0 ? inst->generalMidiPatch : (s ? s->generalMidiPatch : -1);
+    int bank = inst ? inst->generalMidiBank : (s ? s->generalMidiBank : 0);
+    bool isDrum = inst ? (inst->kind == InstrumentKind::Drum) : false;
+
+    out += "  \"" + std::to_string(id) + "\": {\n";
+    out += "    \"name\": \"" + name + "\",\n";
+    out += "    \"gm_patch\": " + std::to_string(patch) + ",\n";
+    out += "    \"gm_bank\": " + std::to_string(bank) + ",\n";
+    out += "    \"is_drum\": " + std::string(isDrum ? "true" : "false") + "\n";
+    out += "  }";
+  }
+  out += "\n}\n";
+  return out;
 }
 
 }  // namespace akseq::config

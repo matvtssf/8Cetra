@@ -212,12 +212,12 @@ Writing is safe *by construction*: `psf::Psf::tagSection` holds the tag section 
 stronger than a correct round-trip, and the edit tools now assert it rather than leaving it as an
 argument (`verifyTagSection` in `psfinfo --set-meter` and `--set-tempo`).
 
-Reading is where the work was. `app/main.cpp` converted every tag with `CP_UTF8`, so any tag not in
-UTF-8 became mojibake. `akseq::text` now decides *which* encoding applies — the spec's rule, `utf8=1`
-means UTF-8 and anything else means the system code page — validates UTF-8 strictly, and converts
-through a host-supplied seam, because core must stay portable. `tests/encoding.cpp` asserts 41 things
-about that, most of them rejections: overlong forms, CESU-8 surrogates, truncated sequences, code points
-past U+10FFFF.
+Reading is where the work was. The Win32 shell's `app/main.cpp` converted every tag with `CP_UTF8`,
+so any tag not in UTF-8 became mojibake. `akseq::text` now decides *which* encoding applies — the
+spec's rule, `utf8=1` means UTF-8 and anything else means the system code page — validates UTF-8
+strictly, and converts through a host-supplied seam, because core must stay portable.
+`tests/encoding.cpp` asserts 41 things about that, most of them rejections: overlong forms, CESU-8
+surrogates, truncated sequences, code points past U+10FFFF.
 
 **Measured first, and it changed the framing: all 90 files in the FF7 fixture set have ZERO bytes
 >= 0x80 in their tags.** So this was not a fix for the user's current data. It is insurance for files

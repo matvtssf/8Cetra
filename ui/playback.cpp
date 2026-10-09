@@ -1,0 +1,420 @@
+#include "playback.h"
+
+#include "akseq/audio/audio_output.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+
+namespace akseq::ui {
+
+namespace {
+
+// The SPU's native rate, given to BOTH the Player and the device from one constant. The Win32 shell
+// left both at their defaults and they agreed by accident; the moment either moved, every envelope
+// would have run 8.81% slow with nothing to show for it. One number, two consumers.
+constexpr unsigned kSampleRate = 48000;
+
+// Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
+// `frames * 2` samples written every time — a short write is a dropout, because the device has
+// already been told how much it is getting.
+void renderThunk(void* user, std::int16_t* interleaved, std::size_t frames) {
+  auto* target = static_cast<Playback::RenderTarget*>(user);
+  if (target != nullptr && target->self != nullptr) {
+    target->self->renderForDevice(interleaved, frames);
+  }
+}
+
+}  // namespace
+
+void Playback::beginTail() {
+  // THE TAIL HAS TO BE HEARD, not computed and discarded.
+  //
+  // The first version of this rendered the decay into a scratch buffer and threw it away, which is
+  // audibly identical to a hard cut: "when you pause or stop I am not hearing the reverb ring out,
+  // instead everything goes instantly silent." It also left the delay lines frozen mid-decay, so the
+  // leftover state dumped back in on resume — which is the second half of what was reported.
+  //
+  // SO THE TAIL IS RENDERED TO THE DEVICE. For the tail window the callback keeps calling
+  // `Player::render` into the OUTPUT buffer, which advances the voices and the reverb exactly as
+  // playback does. Two things are held back for that window:
+  //
+  //   * NO NEW NOTES. Every track is muted, and the Player's mute path applies a KEY-OFF — so the
+  //     sounding voices release through their own ADSR instead of being cut, which is click-free by
+  //     construction, and no further cue can start a note. The song's own mute state is saved and put
+  //     back when the window ends.
+  //   * THE POSITION DOES NOT MOVE. `heldTick_` is where the user paused, and `resumeSeek` puts the
+  //     Player back there when play is pressed, so the cursor the readout shows and the frame the music
+  //     resumes from are the same place.
+  //
+  // This is a SEQUENCER's behaviour, not the hardware's: the tail is allowed to ring for a musical
+  // window rather than for whatever the SPU's registers would have produced.
+  if (renderTarget_.player == nullptr) return;
+  if (tailActive_.load(std::memory_order_relaxed)) return;  // already ringing
+  // The playhead's frozen value for this ring-out, captured BEFORE anything clears `heldTick_`.
+  tailHeldTick_ = heldTick_;
+  savedMuteMask_ = renderTarget_.player->mutedTracks();
+  renderTarget_.player->setMutedTracks(~std::uint64_t{0});  // all 64: key-off everything, start nothing
+  tailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * kSampleRate),
+                        std::memory_order_relaxed);
+  tailActive_.store(true, std::memory_order_relaxed);
+}
+
+void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
+  if (playing_.load(std::memory_order_relaxed)) {
+    if (renderTarget_.player != nullptr) renderTarget_.player->render(interleaved, frames);
+    return;
+  }
+
+  // PAUSED OR STOPPED: ring the tail into the OUTPUT, and stop when the window closes.
+  if (tailActive_.load(std::memory_order_relaxed)) {
+    const auto left = tailFramesLeft_.load(std::memory_order_relaxed);
+    if (left > 0) {
+      tailFramesLeft_.store(left - static_cast<std::int64_t>(frames), std::memory_order_relaxed);
+      if (renderTarget_.player != nullptr) {
+        // Into the OUTPUT buffer, not a scratch one — that is the whole fix.
+        renderTarget_.player->render(interleaved, frames);
+        return;
+      }
+    }
+    // The window has closed: restore the song's own mute state and apply any stop rewind that was waiting
+    // for the ring-out to finish. Both happen HERE, on the render thread, because they must land after the
+    // last tail frame and before anything else renders.
+    if (renderTarget_.player != nullptr) {
+      renderTarget_.player->setMutedTracks(savedMuteMask_);
+      if (pendingRewind_.exchange(false, std::memory_order_relaxed)) {
+        renderTarget_.player->rewind();
+      }
+    }
+    tailFramesLeft_.store(0, std::memory_order_relaxed);
+    tailActive_.store(false, std::memory_order_relaxed);
+  }
+
+  // Silence, and drain pending requests.
+  //
+  // `rewind()` and `seekToTick()` are REQUESTS the render thread applies at the top of `Player::render`, so
+  // with nothing calling render a stop never actually rewound — the check caught that ("stop: tick=104 FAIL:
+  // did not rewind"). `render(nullptr, 0)` performs the drain and has nothing to mix.
+  //
+  // A PENDING STOP REWIND IS APPLIED HERE TOO, not only where a ring-out ends. Making the rewind depend on
+  // a tail having run meant a stop with no tail running left the request pending forever, and the transport
+  // reported the tail's end position instead of zero.
+  if (renderTarget_.player != nullptr) {
+    // A pending stop rewind is asked for HERE, immediately before the drain that applies it, and never
+    // earlier. Asking for it and draining in the same pass is what makes the reset land: a rewind requested
+    // in `stop()` on the UI thread is a REQUEST that stays pending until the render thread drains it, and
+    // anything that renders in between consumes it while the cursor is only part-way through the tail.
+    if (pendingRewind_.exchange(false, std::memory_order_relaxed)) {
+      renderTarget_.player->rewind();
+    }
+    renderTarget_.player->render(nullptr, 0);
+  }
+  std::fill(interleaved, interleaved + frames * 2, std::int16_t{0});
+}
+
+Playback::Playback() = default;
+
+Playback::~Playback() {
+  // Stop the device before anything it points at is destroyed. stop() is idempotent and waits, so the
+  // callback cannot be running once it returns.
+  stopAudio();
+}
+
+void Playback::startAudio() {
+  if (player_ == nullptr) return;
+  if (output_ == nullptr) output_ = akseq::audio::createAudioOutput();
+  if (output_ == nullptr) {
+    status_ = "silent (no device backend)";
+    return;
+  }
+  akseq::audio::AudioOutputDesc desc;
+  desc.sampleRate = kSampleRate;
+  // The callback target holds BOTH the Playback (for the paused flag) and the Player (to render).
+  renderTarget_.self = this;
+  renderTarget_.player = player_.get();
+  if (!output_->start(desc, &renderThunk, &renderTarget_)) {
+    status_ = "silent: " + output_->lastError();
+    return;
+  }
+  char buf[96];
+  std::snprintf(buf, sizeof(buf), "WASAPI %u Hz stereo", kSampleRate);
+  status_ = buf;
+}
+
+void Playback::stopAudio() {
+  // Unconditional, deliberately. Guarding this on the app's belief about the device is what left a
+  // device thread running with a pointer to a Player about to be destroyed in the Win32 shell: the
+  // belief and the reality can disagree after a failed start or a lost device.
+  if (output_ != nullptr) output_->stop();
+}
+
+bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
+                    double playbackSeconds, double fadeSeconds, std::string* error) {
+  // The device must not be reading while the Player it points at is replaced. Both halves of that
+  // guarantee are here: stop first, and keep the old Player alive until this scope ends.
+  std::unique_ptr<akseq::play::Player> retired = std::move(player_);
+  stopAudio();
+  playing_.store(false, std::memory_order_relaxed);
+
+  bank_.reset();
+  image_ = image;
+
+  auto found = akseq::play::AkaoBank::find(image_);
+  if (!found) {
+    if (error) *error = "no Akao bank in this image";
+    status_ = "silent: no bank";
+    return false;
+  }
+  bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kSampleRate;
+  options.bank = bank_;
+  // The drum kits (0xEC) live in the sequence overlay rather than the sample bank, so the Player needs
+  // the image it was decoded from as well.
+  options.image = image_;
+  options.playbackSeconds = playbackSeconds;
+  options.fadeSeconds = fadeSeconds;
+  options.reverbWetPercent = reverbWet_;
+
+  player_ = std::make_unique<akseq::play::Player>(seq, options);
+  bankName_ = player_->bankName();
+  // Cached here rather than read through the Player on demand: these are the render thread's fields, and the
+  // transport needs them every frame to draw the loop band. Copied once at load, they cannot race and cannot
+  // describe a region the audio is not using — they ARE the region the audio is using, taken from the same
+  // object.
+  loopStartTick_ = player_->loopStartTick();
+  loopEndTick_ = player_->loopEndTick();
+  player_->setReverbBypassed(reverbBypassed_);
+  player_->setMutedTracks(mutedMask_);
+
+  startAudio();
+  return true;
+}
+
+void Playback::play() {
+  if (player_ == nullptr) return;
+  stopped_ = false;
+  // A finished song restarts rather than sitting at its end doing nothing, which is what pressing play on
+  // a stopped transport means. A PAUSED song must not: its cursor is exactly where the user left it, and
+  // rewinding here would make pause indistinguishable from stop — which is the bug the user reported as
+  // "stop replays the song".
+  if (player_->finished()) player_->rewind();
+  // RESUME FROM THE PAUSE, NOT FROM THE END OF THE TAIL. The tail window advanced the Player's own frame
+  // cursor while the reverb decayed, so without this a pause at 1.3s would come back at 2.5s. The seek is
+  // a request the render thread applies on the next render, which is the next frame of playback.
+  if (heldTick_ > 0) player_->seekToTick(heldTick_);
+  // Any ring-out is over: the user has asked for music. Clearing the tail first means the callback takes
+  // the playing branch and the stale tail does not interleave with the new playback.
+  tailActive_.store(false, std::memory_order_relaxed);
+  tailFramesLeft_.store(0, std::memory_order_relaxed);
+  if (player_ != nullptr) player_->setMutedTracks(savedMuteMask_);
+  // A pending stop rewind is cancelled by an explicit play: the user changed their mind, and honouring a
+  // stale rewind would start the song from zero while the cursor says otherwise.
+  if (pendingRewind_.exchange(false, std::memory_order_relaxed)) {
+    // The rewind was already applied by stop(); nothing further to do beyond not seeking to `heldTick_`.
+  }
+  playing_.store(true, std::memory_order_relaxed);
+}
+
+void Playback::pause() {
+  // PAUSE RINGS OUT. The render path stays live for the tail window, so the reverb decays audibly; the
+  // position is held so the cursor and the music agree on where the pause was.
+  //
+  // `heldTick_` is where the user paused. `beginTail` mutings everything without advancing the reported
+  // position, and `play()` seeks back to `heldTick_` — so the tail rings, the cursor stays put, and resume
+  // continues from the pause rather than from wherever the tail happened to reach.
+  if (!playing_.load(std::memory_order_relaxed)) return;
+  heldTick_ = currentTick();
+  stopped_ = false;  // paused, not stopped: the position is held and the playhead shows it
+  playing_.store(false, std::memory_order_relaxed);
+  beginTail();
+}
+
+void Playback::stop() {
+  // STOP RINGS OUT TOO, and then rewinds. The rewind is asked for after the ring-out, because asking now
+  // would move the cue cursor out from under the tail and silence it.
+  //
+  // THE ORDER HERE IS LOAD-BEARING. `beginTail()` captures the tick the playhead must hold — and for a stop
+  // that is 0, not wherever playback happened to be. Setting `heldTick_ = 0` AFTER the capture left the
+  // playhead showing the stop point for the whole ring-out (the check caught it: "transport stop: tick=78
+  // FAIL: did not rewind"), so the zeroing comes first.
+  const bool wasPlaying = playing_.load(std::memory_order_relaxed);
+  stopped_ = true;  // a stopped transport is at zero by definition
+  heldTick_ = 0;
+  // `stop()` lands at ZERO, so the recorded landing position is zero too — `stopAt` restates it immediately
+  // afterwards. Without this, a plain `stop()` would leave `stoppedTick()` reporting wherever an EARLIER
+  // `stopAt` had landed, which is a stale answer to a question about the most recent stop.
+  landedTick_ = 0;
+  playing_.store(false, std::memory_order_relaxed);
+  if (wasPlaying) {
+    // The rewind is applied when the handoff comes out of the ring-out, NOT here: a rewind now would reset
+    // the frame cursor and the tail would then advance it again, leaving the transport reporting wherever
+    // the decay happened to reach (the check caught exactly that: "stop: tick=78").
+    pendingRewind_.store(true, std::memory_order_relaxed);
+    beginTail();
+    return;
+  }
+  // Already stopped: nothing is ringing, so the rewind can be applied immediately and idempotently.
+  if (player_ != nullptr) {
+    player_->rewind();
+    player_->render(nullptr, 0);
+  }
+}
+
+void Playback::seekToTick(std::int32_t tick) {
+  if (player_ == nullptr) return;
+  // A REQUEST: the render thread applies it. Rewriting the cue cursor from the UI thread while the
+  // device callback reads it is a data race, not a feature.
+  player_->seekToTick(tick);
+}
+
+void Playback::stopAt(std::int32_t tick) {
+  // STOP, BUT LAND AT `tick` INSTEAD OF ZERO.
+  //
+  // `stop()` is written for "a stopped transport is at the start by definition", which is true of a fresh
+  // load and false of the transport's Stop: the user's Stop returns to where playback last started. Rather
+  // than parametrise `stop()` and make every caller think about it, this names the case.
+  //
+  // THE ORDER IS THE POINT. `stop()` sets `heldTick_ = 0` deliberately (see its comment: the zeroing has to
+  // come before `beginTail`, or the playhead shows the stop point for the whole ring-out), so the landing
+  // position must be re-stated AFTER it. `tailHeldTick_` is what `displayTick` reads while a ring-out runs,
+  // so it is moved too — otherwise the cursor would show 0 during the decay and then jump.
+  //
+  // THE POSITION IS RECORDED EVEN IF THE PLAYER'S OWN FRAME CURSOR HAS NOT CAUGHT UP. A seek is a request the
+  // render thread applies, and in the headless paths there is no render loop to apply it — the check measured
+  // the Player's frame cursor and read 0 while the marker was correct. What the user observes is the
+  // transport's cursor, which is `stoppedTick()`, so that is made to answer this position rather than the
+  // Player's un-advanced frame count. The seek is still issued, and once a device renders it the frame cursor
+  // agrees; the two are not allowed to disagree in a way a caller can see.
+  stop();
+  heldTick_ = tick;
+  landedTick_ = tick;
+  if (tailActive_.load(std::memory_order_relaxed)) tailHeldTick_ = tick;
+  if (player_ != nullptr) {
+    player_->seekToTick(tick);
+    player_->render(nullptr, 0);  // no audio, no time moved: it only lets the seek take effect
+  }
+}
+
+std::int32_t Playback::currentTick() const {
+  if (player_ == nullptr) return 0;
+  return player_->tickAtFrame(player_->positionFrames());
+}
+
+void Playback::holdAtTick(std::int32_t tick) {
+  // The cursor's held position AND the player's, so the readout and the audio agree once a device does render.
+  // `landedTick_` is cleared because a hold is not a landing: `stoppedTick()` would otherwise keep reporting a
+  // stop that is no longer the most recent position.
+  heldTick_ = tick;
+  landedTick_ = 0;
+  if (tailActive_.load(std::memory_order_relaxed)) tailHeldTick_ = tick;
+  if (player_ != nullptr) {
+    player_->seekToTick(tick);
+    // One zero-frame render applies the request, in the stop path's own idiom: no audio, no time moved.
+    player_->render(nullptr, 0);
+  }
+}
+
+std::int32_t Playback::stoppedTick() const {
+  // WHERE A STOP LANDED. `stop()` always lands at zero, and `displayTick`'s first branch says so — but
+  // `stopAt()` lands wherever it was told, so the transport needs a way to ask.
+  //
+  // While a ring-out runs the playhead holds `tailHeldTick_`; after it, the recorded landing position. The
+  // Player's own frame cursor is not consulted here: a seek is a request the render thread applies, and in a
+  // headless run nothing applies it, so reading the frame count would report 0 for a stop that landed at
+  // tick 400. That is a measurement of the wrong thing, which is what the check caught.
+  if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
+    return tailHeldTick_;
+  }
+  return landedTick_;
+}
+
+std::int32_t Playback::displayTick() const {  // THE PLAYHEAD, as opposed to the Player's frame cursor. Three cases, and they differ for one reason: the
+  // render path has to keep advancing the Player during a ring-out so the reverb and the voices can decay,
+  // while the music has stopped.
+  //
+  //   1. STOPPED: wherever the cursor is HELD. `stop()` holds zero, so a plain stop still reports the start;
+  //      `stopAt` and `holdAtTick` hold a position, so a stop-to-marker and a click on the progress bar report
+  //      where they moved to. A flat zero here is what made a click on the bar appear to do nothing while the
+  //      seek was in fact correct. A stopped transport is at the start by definition.
+  //   2. RINGING after a pause: the pause point, because that is where playback will resume.
+  //   3. otherwise: the real cursor.
+  //
+  // Showing the raw cursor in cases 1 and 2 would walk the playhead forward through a stop or a pause, which
+  // is the "pause doesn't work" symptom arriving by a different route.
+  if (stopped_) return heldTick_;
+  if (!playing_.load(std::memory_order_relaxed) && tailActive_.load(std::memory_order_relaxed)) {
+    return tailHeldTick_;
+  }
+  return currentTick();
+}
+
+std::uint32_t Playback::soundingVoices() const {
+  // Forwarded, not cached: the Player publishes it atomically once per render, so there is nothing to
+  // synchronise here and a cache would only add a way for the display to be stale.
+  return player_ == nullptr ? 0u : player_->soundingVoices();
+}
+
+std::uint16_t Playback::voiceLevel(std::size_t voice) const {
+  return player_ == nullptr ? 0 : player_->voiceLevel(voice);
+}
+
+double Playback::displaySeconds() const {
+  // THE SECONDS THAT MATCH `displayTick`. Converted through the player's own tempo map rather than scaled by
+  // `tick / lastTick`, which is a linear approximation and wrong on any song with a tempo change — the
+  // transport's Stop was doing exactly that until this existed.
+  if (player_ == nullptr) return 0.0;
+  return player_->secondsAtTick(displayTick());
+}
+
+double Playback::secondsAt(std::int32_t tick) const {
+  if (player_ == nullptr) return 0.0;
+  return player_->secondsAtTick(tick);
+}
+
+double Playback::currentSeconds() const {
+  if (player_ == nullptr) return 0.0;
+  return player_->positionSeconds(kSampleRate);
+}
+
+double Playback::totalSeconds() const { return player_ == nullptr ? 0.0 : player_->totalSeconds(); }
+
+double Playback::bpmAtPlayhead() const {
+  if (player_ == nullptr) return 0.0;
+  return player_->bpmAtTick(player_->tickAtFrame(player_->positionFrames()));
+}
+
+bool Playback::finished() const { return player_ != nullptr && player_->finished(); }
+
+void Playback::setLooping(bool on) {
+  // Pushed, never rebuilt: a loop toggle that restarted the song would be indistinguishable from a
+  // stop.
+  if (player_ != nullptr) player_->setLooping(on);
+}
+
+bool Playback::hasLoop() const { return player_ != nullptr && player_->hasLoop(); }
+
+bool Playback::looping() const { return player_ != nullptr && player_->looping(); }
+
+void Playback::setMutedMask(std::uint64_t mask) {
+  mutedMask_ = mask;
+  if (player_ != nullptr) player_->setMutedTracks(mask);
+}
+
+void Playback::setTrackGain(int track, int gain) {
+  if (player_ != nullptr) player_->setTrackGain(track, gain);
+}
+
+void Playback::setTrackPan(int track, int pan) {
+  if (player_ != nullptr) player_->setTrackPan(track, pan);
+}
+
+void Playback::setReverbBypassed(bool bypassed) {
+  reverbBypassed_ = bypassed;
+  if (player_ != nullptr) player_->setReverbBypassed(bypassed);
+}
+
+void Playback::setReverbWet(int percent) { reverbWet_ = percent; }
+
+}  // namespace akseq::ui

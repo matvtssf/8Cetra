@@ -3,7 +3,7 @@
 # WHY THIS EXISTS
 #
 # The twenty gates cover the core. None of them executes the APPLICATION, so every bug that lives in
-# app/main.cpp -- wrong per-song state, an out-of-bounds index, a control wired to the wrong thing --
+# the shell -- wrong per-song state, an out-of-bounds index, a control wired to the wrong thing --
 # is invisible to them. Two examples, both found by hand:
 #
 #   * mute and solo leaked onto the next song, so a channel was silently missing from every song
@@ -11,17 +11,34 @@
 #   * transpose after a delete read events[-1]. Release read garbage and carried on; a DEBUG build
 #     asserted and died. That is what this script would have caught.
 #
+# ⚠ RETARGETED AT THE QT SHELL, NOT YET RE-VALIDATED — READ BEFORE TRUSTING A PASS.
+#
+# This script was written against the Win32 shell and drives the window with raw Win32 messages
+# (PostMessage WM_LBUTTONDOWN/WM_KEYDOWN). The Qt shell is a widget tree with DIFFERENT geometry, so the
+# hardcoded click coordinates below were tuned for the old layout and now land on different controls —
+# possibly on nothing.
+#
+# The failure mode that matters: a click on empty space still returns successfully, so this script can
+# report "survived every step" while having exercised nothing. That is the exact shape of false pass the
+# script's own WHY section was written to prevent.
+#
+# What IS still trustworthy here: launch, liveness, exit-code classification, and the WER/Application-log
+# fault check — none of those depend on coordinates. The STEP COORDINATES need re-deriving against the Qt
+# layout, or the interaction steps replacing with Qt-level driving (the shell's own --selftest-edit and
+# --selftest-ui cover much of what the clicks were for, and do it without depending on pixel positions).
+#
 # So it runs the DEBUG build, because that is the one with iterator checking, and reports the step it
 # died on. A Release run of the same sequence proves nothing.
 #
 # USAGE
-#   pwsh -File tools/smoke_app.ps1 [path\to\akseq.exe]
+#   pwsh -File tools/smoke_app.ps1 [path\to\akseq-qt.exe]
 #
-# Default exe is build-verify-debug/app/akseq.exe. Exits 0 if the application survived every step,
-# 1 otherwise, and prints the stderr so an assertion is visible rather than merely fatal.
+# Default exe is build-ui/ui/akseq-qt.exe — THE QT SHELL, which replaced the Win32 app/akseq.exe at
+# docs/17-qt-migration-plan.md phase Q7. Exits 0 if the application survived every step, 1 otherwise, and
+# prints the stderr so an assertion is visible rather than merely fatal.
 
 param(
-  [string]$Exe = "build-verify-debug\app\akseq.exe",
+  [string]$Exe = "build-ui\ui\akseq-qt.exe",
   [string]$Fixtures = "FF7PSF"
 )
 
@@ -60,6 +77,19 @@ trap {
 if (-not (Test-Path $exePath)) { Write-Output "smoke: no such executable: $exePath"; exit 1 }
 if (-not (Test-Path $fixturePath)) { Write-Output "smoke: no fixtures at $fixturePath"; exit 1 }
 
+# THE CAVEAT GOES IN THE OUTPUT, NOT ONLY IN THE HEADER COMMENT.
+#
+# The header has said "retargeted, not yet re-validated" since the Qt migration, and it is accurate. But a
+# comment cannot travel with a result: a log line reading "survived every step", quoted into a report or a
+# CI summary, loses the warning that was 30 lines up the file. This banner is printed BEFORE the run, so any
+# captured output carries it, and it names the specific failure shape — a click on empty space returns
+# successfully, so a pass can mean the steps exercised nothing at all.
+Write-Output "smoke: NOTE -- the interaction steps still use Win32 click coordinates tuned for the RETIRED Win32"
+Write-Output "smoke:         shell. A PASS here proves launch/liveness/exit/WER behaviour, which does not depend"
+Write-Output "smoke:         on coordinates. It does NOT prove the clicks hit their intended controls."
+Write-Output "smoke:         The Qt shell's own --selftest-edit / --selftest-ui / --selftest-transport cover the"
+Write-Output "smoke:         interaction intent without depending on pixel positions; trust those instead."
+
 # Recorded before anything runs, and compared at the end. See the note there.
 $fixtureBefore = @(Get-ChildItem $fixturePath -File | Select-Object -ExpandProperty Name | Sort-Object)
 
@@ -81,9 +111,9 @@ Remove-Item (Join-Path $env:APPDATA "AkaoSequencer\settings.txt") -Force -ErrorA
 # against the same exe a stress loop was driving, and it produced exactly the signature this project
 # spent three rounds calling memory corruption. So say it and stop, rather than resolving the conflict
 # with a kill.
-$existing = @(Get-Process akseq -ErrorAction SilentlyContinue)
+$existing = @(Get-Process akseq-qt -ErrorAction SilentlyContinue)
 if ($existing.Count -gt 0) {
-  Write-Output "smoke: FAIL - akseq is already running (pid $($existing[0].Id)); refusing to start"
+  Write-Output "smoke: FAIL - akseq-qt is already running (pid $($existing[0].Id)); refusing to start"
   Write-Output "            a second driver of the same single-instance application. That conflict"
   Write-Output "            would show up below as a death this script caused. Close it, or wait for"
   Write-Output "            the other run to finish, and try again."
@@ -116,7 +146,7 @@ Get-ChildItem $fixturePath -Filter "*.minipsf" | Select-Object -First 30 | ForEa
 # run pointed at this copy, which did not. The report was right three times and the measuring was
 # orthogonal three times - the same lesson as 11.46 and 11.50.2, this time about test CONDITIONS rather
 # than test assertions.
-foreach ($extra in @('names.json', 'origins.json')) {
+foreach ($extra in @('names.json', 'origins.json', 'instruments.json', 'instruments.txt')) {
   $from = Join-Path $fixturePath $extra
   if (Test-Path $from) { Copy-Item $from $songs -Force }
 }
@@ -127,7 +157,7 @@ $errLog = Join-Path $tmp "stderr.txt"
 Remove-Item $errLog -Force -ErrorAction SilentlyContinue
 
 # -PassThru, so liveness is tested on THE PROCESS WE STARTED. It used to be looked up by name further
-# down (`Get-Process akseq | Select -First 1`), which is the process the OS happens to answer first -
+# down (`Get-Process akseq-qt | Select -First 1`), which is the process the OS happens to answer first -
 # so a second instance, or a leftover from a previous run, could be the one whose `HasExited` this
 # script reports.
 $launched = Start-Process -FilePath $exePath -ArgumentList "`"$songs`"" -WorkingDirectory $root `
@@ -223,7 +253,9 @@ function Report-AkseqDeath([int]$processId, $exitCode) {
     foreach ($e in $ev) {
       Write-Output ("smoke: WER: {0} exception {1} fault offset {2}" -f $e.Event, $e.Exception, $e.Offset)
       if ($e.Offset -ne '-') {
-        Write-Output ("smoke:   resolve: pwsh -File tools\resolve_rva.ps1 -Exe build-sym\app\akseq.exe -Rva {0}" -f $e.Offset)
+        # Point the resolver at the SAME binary the smoke ran, so the RVA means something. It used to name
+        # build-sym\app\akseq.exe, the retired Win32 shell.
+        Write-Output ("smoke:   resolve: pwsh -File tools\resolve_rva.ps1 -Exe {0} -Rva {1}" -f $Exe, $e.Offset)
       }
     }
   } else {
@@ -258,7 +290,9 @@ $clientRect = New-Object Smoke+R
 $rowY = [int]($clientRect.B - 17)
 $exportRight = [int]$clientRect.Rt - 14
 $wavRight = $exportRight - 92 - 6
-$redoRight = $wavRight - 92 - 6
+$exportMidSf2Right = $wavRight - 116 - 6
+$importMidRight = $exportMidSf2Right - 92 - 6
+$redoRight = $importMidRight - 62 - 6
 $undoRight = $redoRight - 62 - 6
 $undoX = $undoRight - 31
 $redoX = $redoRight - 31
@@ -296,7 +330,7 @@ function Assert-WindowReadable([IntPtr]$win, [string]$what) {
       Write-Output "smoke: FAIL -- the window has no rectangle yet, so the $what cannot be read. That is"
       Write-Output "            the window not being laid out, NOT a memory error and NOT a crash."
     }
-    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
     exit 1
   }
   return $r
@@ -394,7 +428,7 @@ $ready = New-Object Smoke+R
 [void][Smoke]::GetClientRect($h, [ref]$ready)
 if ($ready.Rt -le 0 -or $ready.B -le 0) {
   Write-Output "smoke: FAIL -- the window never laid out, so its transport cannot be read"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 
@@ -403,7 +437,7 @@ $idleHash = $idle.hash
 if (-not $idle.stable) {
   Write-Output "smoke: FAIL -- the transport crop is not stable while idle ($($idle.first) then $($idle.second)), so it"
   Write-Output "            cannot attribute anything to a click. THE CROP IS WRONG, not the application."
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 
@@ -421,18 +455,18 @@ if ($env:SMOKE_FALSIFY) {
   Write-Output "smoke: falsify -- idle $before then starting $after"
   if ($before -eq $after) {
     Write-Output "smoke: FAIL -- the crop did not notice the transport starting, so the stability control cannot fail"
-    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
     exit 1
   }
   if ($after -ne $idleHash) {
     Write-Output "smoke: falsify -- the STOP comparison would report: STOP DID NOT STOP (playing $after vs idle $idleHash)"
   } else {
     Write-Output "smoke: FAIL -- falsify: the playing hash equals the idle one, so STOP could never fail"
-    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
     exit 1
   }
   Write-Output "smoke: FALSIFY OK -- the crop changes when the transport moves, and both comparisons fire"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 0
 }
 
@@ -448,12 +482,12 @@ $stoppedHash = TransportHash $h
 Write-Output "smoke: transport idle $idleHash  playing $playingHash  stopped $stoppedHash"
 if ($playingHash -eq $idleHash) {
   Write-Output "smoke: FAIL -- the transport never advanced, so the play click did nothing"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 if ($stoppedHash -ne $idleHash) {
   Write-Output "smoke: FAIL -- STOP DID NOT STOP: the transport did not return to where it started"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 Write-Output "smoke: play advances the transport, and STOP RETURNS IT - the ring-out finishes"
@@ -576,7 +610,7 @@ try {
     if ($proc.HasExited) { $died = $step.n; break }
   }
 } catch {
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   Write-Output "smoke: FAIL -- $($_.Exception.Message)"
   Write-Output "smoke: application closed"
   exit 1
@@ -589,7 +623,7 @@ if ($died) {
   Report-AkseqDeath ([int]$proc.Id) $proc.ExitCode
   Write-Output "smoke: stderr follows"
   Get-Content $errLog -ErrorAction SilentlyContinue | Select-Object -First 20
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 
@@ -637,7 +671,7 @@ for ($i = 0; $i -lt 20 -and -not [Smoke]::IsWindowVisible($list); $i++) {
 }
 if (-not [Smoke]::IsWindowVisible($list)) {
   Write-Output "smoke: FAIL -- the song list is not visible, so nothing can be clicked in it"
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 $count = [int][Smoke]::SendMessage($list, 0x018B, [IntPtr]0, [IntPtr]0)      # LB_GETCOUNT
@@ -700,7 +734,7 @@ if ($headerClickOk) { Write-Output "smoke: clicking the song list changes the so
 # here made that check report "the application is not running" - a fault of this script's ordering, not
 # of the application.
 if (-not $headerClickOk) {
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
   exit 1
 }
 
@@ -727,7 +761,7 @@ if ($songsBefore.Count -eq 0) {
   # The reference: the same song, exported through the same core function, with nothing changed.
   # A meter change to the meter it already has is a no-op.
   $tool = Join-Path $root "build\tools\psfinfo.exe"
-  if (-not (Test-Path $tool)) { $tool = Join-Path $root "build-verify-release\tools\psfinfo.exe" }
+  if (-not (Test-Path $tool)) { $tool = Join-Path $root "build-ui\tools\psfinfo.exe" }
   $referenceHash = $null
   if (Test-Path $tool) {
     & $tool --set-meter $source 4 4 $referencePath 2>&1 | Out-Null
@@ -741,7 +775,7 @@ if ($songsBefore.Count -eq 0) {
   # The SAME instance the steps above drove. Restarting it here was a bug in this script: the new
   # process had different state and a different song, so the script reported that the application had
   # not exported when in fact it had never been asked to. And the same instance means the PID this
-  # script STARTED, not whatever `Get-Process akseq` happens to answer first.
+  # script STARTED, not whatever `Get-Process akseq-qt` happens to answer first.
   $proc = Get-Process -Id $launched.Id -ErrorAction SilentlyContinue
   if (-not $proc) {
     Write-Output "smoke: FAIL -- the application is not running for the export check"
@@ -782,7 +816,7 @@ if ($songsBefore.Count -eq 0) {
   if ($rows.Count -lt 2) {
     Write-Output "smoke: FAIL -- the song list shows $($rows.Count) clickable row(s) of $songCount; the"
     Write-Output "            export check needs two different songs to click."
-    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
     exit 1
   }
   $before = [int][Smoke]::SendMessage($list2, 0x0188, [IntPtr]0, [IntPtr]0)  # LB_GETCURSEL
@@ -803,7 +837,7 @@ if ($songsBefore.Count -eq 0) {
   if ($middle -eq $before -or $after -eq $middle) {
     Write-Output "smoke: FAIL -- the export check could not force a fresh load, so the dirty flag is not known to start false"
     Write-Output "            (a click on a different row must change the selection; $before -> $middle -> $after did not)"
-    Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
     exit 1
   }
 
@@ -831,7 +865,7 @@ if ($songsBefore.Count -eq 0) {
     if (Test-Path $editedPath) { $afterUndo = (Get-FileHash $editedPath -Algorithm SHA256).Hash }
   }
 
-  Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 
   Write-Output ("smoke: export after edit  {0}" -f $(if ($afterEdit) { "written" } else { "NOT WRITTEN" }))
   Write-Output ("smoke: export after undo  {0}" -f $(if ($afterUndo) { "written" } else { "NOT WRITTEN" }))
@@ -903,7 +937,7 @@ if ($diff) {
 # two are left here. It first appeared in the fixture folder on 2026-10-06 21:21, from a hand-run of the
 # application, and made this gate report a defect that did not exist - the false failure this project
 # keeps paying for. The guard itself is still worth having: it is what catches a real stray export.
-$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' -and $_ -notmatch '^(names|origins)\.json$' -and $_ -ne 'instruments.txt' }
+$unexpected = $after | Where-Object { $_ -notmatch '\.(minipsf|psflib)$' -and $_ -notmatch '^(names|origins|instruments)\.json$' -and $_ -ne 'instruments.txt' }
 if ($unexpected) {
   Write-Output "smoke: FAIL -- the fixture directory holds files that are not songs or sample banks"
   $unexpected | ForEach-Object { Write-Output "  $_" }
@@ -914,7 +948,7 @@ if ($unexpected) {
 }
 Write-Output "smoke: the real fixtures are unchanged and hold only songs and sample banks ($($after.Count) files)"
 
-Get-Process akseq -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process akseq-qt -ErrorAction SilentlyContinue | Stop-Process -Force
 Write-Output "smoke: application closed"
 Write-Output "smoke: PASS -- survived all $($steps.Count) steps with a clean stderr"
 exit 0

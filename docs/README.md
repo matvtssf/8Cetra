@@ -76,6 +76,24 @@ later.
 | [07-localization.md](07-localization.md) | The English/Japanese plan: catalogs, fonts, layout, IME, and the PSF tag code-page bridge |
 | [08-playback-fidelity.md](08-playback-fidelity.md) | What playback simulates and what it does not: a measured census of every control event, what "complete" means, and why the emulator oracle cannot answer yet |
 | [09-editor-ui.md](09-editor-ui.md) | The editing interface: two panes, region blocks, transport ribbon, meter and tempo, zoom and scroll, and the milestones that build it |
+| [10-akao-driver.md](10-akao-driver.md) | The FF7 AKAO driver: everything established so far |
+| [11-open-work.md](11-open-work.md) | Open work — requested, in progress, and known incomplete. The largest file here; the running record |
+| [12-instrument-sample-model.md](12-instrument-sample-model.md) | The instrument / sample model |
+| [13-handover.md](13-handover.md) | Handover — start here |
+| [14-mml-view.md](14-mml-view.md) | The MML view of the sequence model, and where BRR890's compiler disagreed with our decoder |
+| [15-qt-port-inventory.md](15-qt-port-inventory.md) | Every visual function in the retired `app/main.cpp`, as the port's control |
+| [16-handover.md](16-handover.md) | Handover: choir sample numbers and sample offsetting (opcode 0xF2) |
+| [17-qt-migration-plan.md](17-qt-migration-plan.md) | The Qt migration plan and the running log of what each round found |
+| [18-qt-defect-ledger.md](18-qt-defect-ledger.md) | The 21 inventory defects: what the port did with each |
+| [19-ui-spec.md](19-ui-spec.md) | The UI spec, in the user's own words. Authoritative over any pane that disagrees |
+| [20-diagnostic-tools.md](20-diagnostic-tools.md) | The oracles that live OUTSIDE this checkout (`C:\AI_Tools\` for the PSF SPU Player, `C:\AI_Work\helper_sources\` for BRR890's MML compiler), how to use them, and what they cannot prove |
+| [21-akao-overlay-voice-research.md](21-akao-overlay-voice-research.md) | **Research only, no code changed.** Why `104 Anxious Heart` sounds twice as many voices as any ripper shows: the `0xF4` overlay-voice opcode, the two string articulations it layers, and the measurements |
+| [22-playback-correction-checklist.md](22-playback-correction-checklist.md) | **The working list for what still plays wrong.** Derived from the code, not from the older gap tables — each item marked BLOCKED / READY / VERIFY, with a suggested order |
+| [23-snes-akao-v1-reverse-engineering.md](23-snes-akao-v1-reverse-engineering.md) | **SNES AKAO V1 (FF4 / FF2us) reverse engineering and roadmap.** ROM layout, complete 22-instrument sample bank, table offsets, Mesen 2 MCP integration, and multi-phase conversion checklist |
+
+> **The index used to stop at 09.** Documents 10–19 were written and never added, so the one place a reader
+> looks for "what is in here" was nine files out of date. If a document is added or renamed, it goes in this
+> table in the same change — an index that lags is worse than no index, because it is trusted.
 
 ## Verification legend
 

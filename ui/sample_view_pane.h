@@ -1,0 +1,147 @@
+// SampleViewPane — THE SAMPLE LIST and the selected sample's waveform (docs/17 Q5; docs/19 item 4).
+//
+// THE SHAPE IS THE SPEC. docs/19 item 4: "the sample list moves out of the left column and into the Sample
+// View pane ... left column = the sample list ... right column = a much smaller waveform view than today".
+// So the list is not a separate control above this pane any more, it is this pane's left column, and the
+// waveform is a SMALL fixed view beside it rather than a graph that grew to fill whatever was left.
+//
+// THE DECODE IS THE HARDWARE'S. The bytes are ADPCM blocks and are decoded with
+// `chip::spu::decodeBlock` — the same function the voice uses — carrying the two-sample history across
+// block boundaries, which is what the filter prediction needs. A waveform drawn from any other
+// interpretation of those bytes would be a picture of a different sound.
+//
+// THE WHOLE SAMPLE IS DRAWN, not `spuStart..spuLoop`. The loop is a small part of a sample; taking
+// `spuLoop` as the end (which the Win32 shell did at first) drew only the attack and made every loop
+// invisible. The end is the next articulation's start when one begins after this one, and the end of the
+// sample section otherwise — and the loop is drawn as a REGION inside it.
+//
+// AND WHETHER THE HARDWARE LOOPS IS CARRIED BY THE BLOCKS: the loop points come from the
+// ADSR-independent loop record, but the repeat flag is read from the ADPCM blocks' own flags, which is why
+// it is reported rather than assumed.
+
+#pragma once
+
+#include "theme.h"
+
+#include "akseq/play/akao_bank.h"
+
+#include <QWidget>
+
+#include <cstdint>
+#include <vector>
+
+class QLabel;
+class QListWidget;
+
+namespace akseq::ui {
+
+class SampleViewPane : public QWidget {
+  Q_OBJECT
+
+ public:
+  explicit SampleViewPane(const Theme& theme, QWidget* parent = nullptr);
+
+  void setTheme(const Theme& theme);
+  // Re-read every word from the catalog in the current language (see EnvelopePane::retranslate for why a pane
+  // may not keep the strings it was built with).
+  void retranslate();
+  void setBank(const akseq::play::AkaoBank* bank);
+
+  // One row of the left column: the sample id and the text to show for it. The TEXT comes from the caller
+  // because the names are the MODEL's documentation, not the bank's hardware — this pane holds the bank,
+  // and a pane that went looking for a name would have to hold the model as well.
+  struct Entry {
+    int id = -1;
+    QString label;
+    // Reference data for the row — the SPU address, the loop, unity key and fine tune. It is a TOOLTIP
+    // because docs/19 item 5 removed the block in the instrument pane that used to spell these out, and a
+    // row cannot hold them: the facts are still worth having on hover, and a row carrying SPU addresses
+    // would be unreadable.
+    QString tip;
+  };
+  void setSampleList(const std::vector<Entry>& entries);
+  // Select a sample without emitting `sampleSelected`: the caller is usually the one TELLING this pane what
+  // is selected (an instrument's own sample), and a signal back would make that a loop.
+  void setSelectedSample(int id);
+  [[nodiscard]] int selectedSample() const;
+  [[nodiscard]] int listCount() const;
+
+  // THE METADATA UNDER THE WAVEFORM (the user: "The waveform view should be showing any sample loop start
+  // values. Please also put the sample meta data under it"). The pane composes the HARDWARE lines itself —
+  // the three addresses, the unity key and the fine tune are all the BANK's — and the caller adds the MODEL's
+  // line (the GM patch and bank, which are documentation rather than hardware) through this call. Two
+  // writers, one label, and the pane never has to hold the model to print a number the model owns.
+  void setMetadataExtra(const QString& text);
+  // The address a decoded sample INDEX sits at. One derivation, used by the metadata line under the waveform
+  // and by the markers drawn on it, so a marker's address and its index cannot describe two different points.
+  [[nodiscard]] std::uint32_t addressOfIndex(int sampleIndex) const;
+
+  // Decode and show one articulation. -1 clears the pane rather than showing a stale waveform.
+  void setArticulation(int id);
+  void clear();
+
+  [[nodiscard]] int sampleCount() const { return static_cast<int>(samples_.size()); }
+  [[nodiscard]] bool hasWaveform() const { return !samples_.empty(); }
+  [[nodiscard]] int loopStart() const { return loopStart_; }
+  [[nodiscard]] int loopEnd() const { return loopEnd_; }
+  [[nodiscard]] bool loopRepeats() const { return loopRepeats_; }
+  [[nodiscard]] int articulationId() const { return articulationId_; }
+  // Why there is no waveform, when there is none. "Empty graph" and "the decode refused" look identical,
+  // and the guards here are the kind that are wrong silently — so the reason is carried, not inferred.
+  [[nodiscard]] const QString& emptyReason() const { return emptyReason_; }
+  // The addresses the decode worked with, for a check that can tell a wrong address from a wrong decode.
+  [[nodiscard]] std::uint32_t sampleStartAddr() const { return sampleStartAddr_; }
+  [[nodiscard]] std::uint32_t sampleEndAddr() const { return sampleEndAddr_; }
+  // THE SHAPE, measured: the two columns the spec asks for, and the waveform's own reduced size. "Much
+  // smaller" is otherwise an adjective — the previous version's waveform was the full pane width.
+  [[nodiscard]] int listWidth() const;
+  [[nodiscard]] int listHeight() const;
+  [[nodiscard]] int waveWidth() const;
+  [[nodiscard]] int waveHeight() const;
+
+ signals:
+  // The user clicked a sample in the left column. The keyboard then shows that sample's NUMBER on the keys
+  // it serves (docs/19 item 4), which is the caller's job: this pane does not know about the keyboard.
+  void sampleSelected(int id);
+
+ private:
+  void rebuild();
+  // Hand the decoded samples to the waveform widget. Pushed rather than pulled so this pane stays the single
+  // owner of the data and the widget cannot read a half-rebuilt vector.
+  void pushWave();
+  // Re-compose the label under the waveform from the two writers' fields.
+  void updateMetadata();
+  // Mark the row for `id` without emitting, for the reason `setSelectedSample` records.
+  void selectRowSilently(int id);
+
+  Theme theme_ = Theme::dark();
+  const akseq::play::AkaoBank* bank_ = nullptr;
+  int articulationId_ = -1;
+
+  std::vector<std::int16_t> samples_;
+  int loopStart_ = -1;
+  int loopEnd_ = -1;
+  bool loopRepeats_ = false;
+  std::uint32_t sampleStartAddr_ = 0;
+  std::uint32_t sampleEndAddr_ = 0;
+  // The record's own loop address, kept beside the decoded loop-START address so the waveform can mark both
+  // and the metadata can name both: a disagreement between them is a fact about the file, not a bug to hide.
+  std::uint32_t loopAddress_ = 0;
+  QString emptyReason_;
+  QString metadataHardware_;
+  QString metadataExtra_;
+  QLabel* heading_ = nullptr;
+  QLabel* title_ = nullptr;
+  QLabel* metadata_ = nullptr;
+  // The RIGHT-hand column, as of the user's request: "the sample list should be on the right". Its rows are
+  // the samples the caller handed over, and the highlighted one is the sample the instrument uses.
+  QListWidget* list_ = nullptr;
+  QLabel* listHeading_ = nullptr;
+  // The waveform is a CHILD WIDGET, not a region of this widget's paint, for the reason the envelope pane
+  // records: painting a sub-region by arithmetic is wrong the moment a font or a margin changes, and its
+  // failure mode is drawing over a control. The layout cannot do that.
+  QWidget* wave_ = nullptr;
+  bool loading_ = false;
+};
+
+}  // namespace akseq::ui

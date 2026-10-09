@@ -1,0 +1,385 @@
+// The Qt 6 desktop shell — thin entry point (docs/17-qt-migration-plan.md).
+//
+// This file is deliberately small. Everything it used to do — opening the window, laying out the
+// regions, loading a song — now belongs to MainWindow in shell.cpp, which is the point of the
+// migration: the Win32 version had all of this in a 9,883-line main.cpp.
+
+#include "shell.h"
+#include "akseq/config/settings.h"
+#include "akseq/loc/loc.h"
+#include "theme.h"
+
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QStatusBar>
+#include <QTimer>
+
+#include <cstdio>
+#include <filesystem>
+#include <string>
+
+int main(int argc, char** argv) {
+  QApplication app(argc, argv);
+  // THE APPLICATION IS 8CETRA. "We called this Cetra, why is it called Akao sequencer?" — AKAO is the FORMAT the
+  // songs are in; the program is 8Cetra. The window title in `ui/shell.cpp` says the same name, which is why
+  // both carry this comment: two strings, one product name.
+  //
+  // THE 8 IS AN OCTAVE MARK, not a version number or a count — hence `8Cetra` and not `Cetra 8`. It is a
+  // musical pun and the user's own choice of spelling, so it is written exactly as they gave it.
+  QApplication::setApplicationName(QStringLiteral("8Cetra"));
+  QApplication::setOrganizationName(QStringLiteral("8Cetra"));
+
+  QCommandLineParser parser;
+  parser.setApplicationDescription(QStringLiteral("8Cetra — Akao Sequencer"));
+  parser.addHelpOption();
+  QCommandLineOption folderOption(QStringLiteral("folder"),
+                                  QStringLiteral("Folder of .minipsf songs to list."),
+                                  QStringLiteral("path"));
+  parser.addOption(folderOption);
+  QCommandLineOption playOption(QStringLiteral("play"),
+                                QStringLiteral("Start playback immediately (for a headless check)."));
+  parser.addOption(playOption);
+  QCommandLineOption reportOption(QStringLiteral("report"),
+                                  QStringLiteral("Print frame time and transport state every 2 s."));
+  parser.addOption(reportOption);
+  QCommandLineOption editTestOption(QStringLiteral("selftest-edit"),
+                                    QStringLiteral("Exercise delete/undo/redo/transpose, then exit."));
+  parser.addOption(editTestOption);
+  QCommandLineOption uiTestOption(
+      QStringLiteral("selftest-ui"),
+      QStringLiteral("Check what stays visible across rail tabs, then exit."));
+  parser.addOption(uiTestOption);
+  // The UI language. L-2 requires the locale to be selectable and persistent; this is the selectable
+  // half, and without it a Japanese build cannot be exercised at all.
+  QCommandLineOption localeOption(QStringLiteral("locale"),
+                                  QStringLiteral("UI language: en or ja."),
+                                  QStringLiteral("code"));
+  parser.addOption(localeOption);
+  // Print the text of the fixed UI strings. THE POINT IS THE ABSENCE OF RAW KEYS: a call that resolves
+  // through the wrong function (or a missing catalog entry) shows the key itself, so this report is how
+  // "the UI is localized" becomes checkable rather than assumed.
+  QCommandLineOption stringsOption(QStringLiteral("ui-strings"),
+                                   QStringLiteral("Print resolved UI strings, then exit."));
+  parser.addOption(stringsOption);
+  // Drives the transport and asserts each action. Added because the transport was reported broken — "stop
+  // replays the song, pause doesn't work" — and both were true while every existing check passed.
+  QCommandLineOption transportOption(
+      QStringLiteral("selftest-transport"),
+      QStringLiteral("Drive play/pause/stop and assert what each must do, then exit."));
+  parser.addOption(transportOption);
+  QCommandLineOption mmlClickOption(
+      QStringLiteral("mml-click"),
+      QStringLiteral("Check the MML pane's click-to-tick mapping, then exit."));
+  parser.addOption(mmlClickOption);
+  QCommandLineOption spanOption(
+      QStringLiteral("mml-spans"),
+      QStringLiteral("Print the MML span histogram, then exit."));
+  parser.addOption(spanOption);
+  // The app screenshots ITSELF and exits.
+  //
+  // WHY IN-APP RATHER THAN A SCRIPT. Every earlier attempt to capture the window used a helper: spawn the
+  // GUI, enumerate windows, PrintWindow, kill. That needs an external script file — which on this machine
+  // trips the PowerShell execution-policy prompt — and it can leave the GUI running if anything throws.
+  // Here `QWidget::grab()` renders the widget tree directly, so there is no window enumeration, no P/Invoke,
+  // no helper file, and the process is guaranteed to exit because it is the same timer that saves.
+  QCommandLineOption shotOption(QStringLiteral("screenshot"),
+                                QStringLiteral("Save a PNG of the window, then exit."),
+                                QStringLiteral("path"));
+  parser.addOption(shotOption);
+  QCommandLineOption shotDelayOption(
+      QStringLiteral("shot-delay"),
+      QStringLiteral("Milliseconds to wait before the screenshot (default 1500)."),
+      QStringLiteral("ms"));
+  parser.addOption(shotDelayOption);
+  // Photograph a DIALOG. The modal dialogs are only reachable through menus, so before this the Open,
+  // Tempo and Meter modals could not be looked at at all - and "verify visual work by looking at it" is a
+  // project rule (AGENTS.md 4). Names the dialog, saves `<dir>\<name>.png`, then exits.
+  QCommandLineOption shotDialogOption(QStringLiteral("shot-dialog"),
+                                      QStringLiteral("Show the named dialog, save its PNG, then exit.")
+                                          + QStringLiteral(" One of: open, tempo, meter."),
+                                      QStringLiteral("name"));
+  parser.addOption(shotDialogOption);
+  parser.addOption(QCommandLineOption(
+      QStringLiteral("shot-dialog-dir"), QStringLiteral("Directory for --shot-dialog."),
+      QStringLiteral("dir")));
+  // The window size, for checks that depend on available room — see the comment at the `resize` below.
+  parser.addOption(QCommandLineOption(QStringLiteral("width"),
+                                      QStringLiteral("Resize the window to this width before measuring."),
+                                      QStringLiteral("px")));
+  parser.addOption(QCommandLineOption(QStringLiteral("height"),
+                                      QStringLiteral("Resize the window to this height before measuring."),
+                                      QStringLiteral("px")));
+  QCommandLineOption trackOption(QStringLiteral("track"),
+                                 QStringLiteral("Select a 1-based track, for a headless check."),
+                                 QStringLiteral("n"));
+  parser.addOption(trackOption);
+  QCommandLineOption railOption(QStringLiteral("rail"),
+                                QStringLiteral("Select a 1-based rail tab (1 Songs, 2 Instruments, "
+                                               "3 Sequencer, 4 MML, 5 Samples)."),
+                                QStringLiteral("n"));
+  parser.addOption(railOption);
+  QCommandLineOption newSongOption(
+      QStringLiteral("new-song"),
+      QStringLiteral("Create a new song: <driver>:<tracks>, e.g. ff7:16. For a headless check."),
+      QStringLiteral("spec"));
+  parser.addOption(newSongOption);
+  // Exit by itself after N milliseconds.
+  //
+  // THIS EXISTS BECAUSE ITS ABSENCE MADE EVERY SMOKE TEST HANG. `--rail`, `--track` and `--report` only
+  // configure a GUI; the app then runs until someone closes the window, so any command that launched it
+  // could never return and looked like a stuck background job. A check that needs the app to run must be
+  // able to say when it is done.
+  QCommandLineOption exitAfterOption(
+      QStringLiteral("exit-after"),
+      QStringLiteral("Quit after this many milliseconds (for a smoke test)."),
+      QStringLiteral("ms"));
+  parser.addOption(exitAfterOption);
+  parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
+  parser.process(app);
+
+  // ⚠ THE LOCALE IS SET BEFORE THE WINDOW IS CONSTRUCTED — which is what the comment below always CLAIMED and
+  // what the code did not do: `MainWindow window;` came first, so every label had already been resolved in the
+  // default language by the time `--locale` was read. That is why `--locale ja --report` printed English field
+  // labels, and it is the same ordering mistake a persisted language setting would have hidden: the flag looked
+  // like it worked while the window ignored it.
+  if (parser.isSet(localeOption)) {
+    const QString code = parser.value(localeOption).trimmed().toLower();
+    akseq::loc::setLocale(code.startsWith(QStringLiteral("ja")) ? akseq::loc::Locale::Japanese
+                                                               : akseq::loc::Locale::English);
+  }
+
+  akseq::ui::MainWindow window;
+
+  // A persisted choice is honoured when no flag overrides it. It is read AFTER the flag and BEFORE the window
+  // for the same ordering reason; without a settings file this is a no-op, which is the normal first run.
+  if (!parser.isSet(localeOption)) {
+    for (const std::filesystem::path& candidate : akseq::ui::settingsCandidatesForStartup()) {
+      std::error_code ec;
+      if (!std::filesystem::exists(candidate, ec)) continue;
+      auto loaded = akseq::config::loadSettings(candidate);
+      if (!loaded.ok()) continue;
+      if (loaded.value.locale == "ja") akseq::loc::setLocale(akseq::loc::Locale::Japanese);
+      break;
+    }
+  }
+
+  if (parser.isSet(folderOption)) {
+    window.setSongFolder(parser.value(folderOption).toStdString());
+  }
+
+  const QStringList args = parser.positionalArguments();
+  if (!args.isEmpty()) {
+    QString error;
+    if (!window.openSong(args.first(), &error)) {
+      // THE CATALOG'S OWN SENTENCES, not literals beside them. `status.load.failed` and `status.nosong` both
+      // already existed and were reached by nothing on this path — the shell wrote the same two sentences as
+      // English literals here (docs/21). The locale is already resolved by this point (see `--locale` above),
+      // which is what makes these two readable in Japanese.
+      window.statusBar()->showMessage(QString::fromStdString(
+          akseq::loc::tr("status.load.failed", {{"detail", error.toStdString()}})));
+    }
+  } else {
+    window.statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("status.nosong")));
+  }
+
+  // AN EXPLICIT WINDOW WIDTH, for checks that depend on how much room there is.
+  //
+  // The meter pane chooses one row of 24 or two rows of 12 from the width available — the user asked for
+  // exactly that ("smaller windows can have the 12x2, longer widths can have 24x1"). A headless check that can
+  // only ever run at the default size cannot test the wide case at all, which is how a layout that never
+  // produced a single row went unnoticed. This makes the width a parameter.
+  //
+  // BEFORE `show()`, deliberately: `show()` on a window whose geometry has not been placed yet re-applies the
+  // size hint, so a resize that happens after it is silently undone and every width measures identically.
+  if (parser.isSet(QStringLiteral("width")) || parser.isSet(QStringLiteral("height"))) {
+    const int w = parser.value(QStringLiteral("width")).toInt();
+    const int h = parser.value(QStringLiteral("height")).toInt();
+    window.resize(w > 0 ? w : window.width(), h > 0 ? h : window.height());
+  }
+
+  window.show();
+
+  // A smoke test that launches the GUI must be able to end it. Without this the app runs until the window
+  // is closed, which is correct for a user and fatal for a script.
+  if (parser.isSet(exitAfterOption)) {
+    bool ok = false;
+    const int ms = parser.value(exitAfterOption).toInt(&ok);
+    QTimer::singleShot(ok && ms > 0 ? ms : 2500, &app, [&app]() { app.quit(); });
+  }
+
+  // One-shot geometry report. Layout bugs in a widget tree are hard to read off a screenshot, and a
+  // number is faster and more honest than an eyeball — the same reason docs/04 prefers assertions.
+  QTimer::singleShot(1200, [&window]() {
+    std::printf("devicePixelRatio %.2f\n", window.devicePixelRatioF());
+    // Hold each line in a named variable: passing line.c_str() of a temporary to printf leaves a
+    // dangling pointer, which printed garbage the first time this ran.
+    for (const std::string& line : window.geometryReport()) {
+      std::printf("  %s\n", line.c_str());
+    }
+    std::fflush(stdout);
+  });
+
+  // Frame-time reporting: the number in docs/17 §17.5 comes from the running application rather
+  // than from a claim. The cache flag matters as much as the time — a fast number with the cache
+  // off would mean the work simply moved, not that it was avoided.
+  QTimer report;
+  QObject::connect(&report, &QTimer::timeout, [&window]() {
+    if (!window.hasSong()) return;
+    std::printf("paint %6.2f ms  cache=%s  notes=%d\n", window.lastPaintMs(),
+                window.cacheWasReused() ? "reused" : "REBUILT", window.lastNotesPainted());
+    for (const std::string& line : window.transportReport()) std::printf("  %s\n", line.c_str());
+    std::fflush(stdout);
+  });
+  report.start(2000);
+
+  // --play makes the transport start itself, so "does it actually play, and does the playhead follow
+  // the Player rather than a clock of its own" is answered by numbers in a log. A playhead cannot be
+  // verified by looking at a screenshot, and an audio device cannot be verified at all that way.
+  if (parser.isSet(playOption)) {
+    QTimer::singleShot(800, [&window]() { window.startPlaybackForCheck(); });
+  }
+  if (parser.isSet(trackOption)) {
+    bool ok = false;
+    const int n = parser.value(trackOption).toInt(&ok);
+    if (ok) QTimer::singleShot(700, [&window, n]() { window.selectTrackForCheck(n - 1); });
+  }
+  if (parser.isSet(railOption)) {
+    bool ok = false;
+    const int n = parser.value(railOption).toInt(&ok);
+    if (ok) QTimer::singleShot(600, [&window, n]() { window.selectRailForCheck(n - 1); });
+  }
+  if (parser.isSet(newSongOption)) {
+    const QString spec = parser.value(newSongOption);
+    const int colon = spec.indexOf(QLatin1Char(':'));
+    const QString driver = colon > 0 ? spec.left(colon) : QStringLiteral("ff7");
+    const int tracks = colon > 0 ? spec.mid(colon + 1).toInt() : 16;
+    QTimer::singleShot(700, [&window, driver, tracks]() { window.newSong(driver, tracks); });
+  }
+
+  if (parser.isSet(spanOption)) {
+    QTimer::singleShot(900, [&window, &app]() {
+      for (const std::string& line : window.mmlSpanReport()) std::printf("%s\n", line.c_str());
+      std::fflush(stdout);
+      app.exit(0);
+    });
+  }
+
+  if (parser.isSet(mmlClickOption)) {
+    QTimer::singleShot(900, [&window, &app]() {
+      bool ok = true;
+      for (const std::string& line : window.mmlClickReport()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      app.exit(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(transportOption)) {
+    QTimer::singleShot(700, [&window, &app]() {
+      bool ok = true;
+      for (const std::string& line : window.transportSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      app.exit(ok ? 0 : 1);
+    });
+  }
+
+  if (parser.isSet(stringsOption)) {
+    QTimer::singleShot(800, [&window, &app]() {
+      bool ok = true;
+      for (const std::string& line : window.uiStringsReport()) {
+        if (line.find("UNRESOLVED") != std::string::npos || line.find("FAIL") != std::string::npos) {
+          ok = false;
+        }
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      app.exit(ok ? 0 : 1);
+    });
+  }
+
+  // The self-screenshot. Long enough after show() that the first paint, the bank parse and the layout have
+  // all settled — a capture at 200 ms shows a half-built window and a review would report that as a defect.
+  if (parser.isSet(shotOption)) {
+    const QString path = parser.value(shotOption);
+    bool ok = false;
+    const int delayMs = parser.value(shotDelayOption).toInt(&ok);
+    QTimer::singleShot(ok && delayMs > 0 ? delayMs : 1500, &window, [&window, &app, path]() {
+      const QPixmap shot = window.grab();
+      const bool saved = !shot.isNull() && shot.save(path, "PNG");
+      std::printf("screenshot %s: %s (%dx%d)\n", saved ? "saved" : "FAILED", path.toUtf8().constData(),
+                  shot.width(), shot.height());
+      std::fflush(stdout);
+      app.exit(saved ? 0 : 1);
+    });
+  }
+
+  // The dialog screenshot. `grab()` on the window includes its child windows, so a dialog shown as a
+  // child of the shell is captured with it - which is why this shows rather than exec()s. Two timers: one
+  // to show the dialog once the shell has painted, one to capture and exit.
+  if (parser.isSet(shotDialogOption)) {
+    const QString which = parser.value(shotDialogOption);
+    const QString dir = parser.value(QStringLiteral("shot-dialog-dir"));
+    const QString path = dir.isEmpty() ? which + QStringLiteral(".png")
+                                       : dir + QLatin1Char('/') + which + QStringLiteral(".png");
+    // The dialog is kept alive here because the capture timer below needs it: a stack local in the show
+    // lambda is gone by then, and grabbing the PARENT window does not include a child top-level dialog
+    // (all three shots came back byte-identical until this grabbed the dialog itself).
+    static QWidget* dialogHolder = nullptr;
+    QTimer::singleShot(900, &window, [&window, which]() {
+      if (QWidget* dlg = window.dialogForCheck(which)) {
+        dialogHolder = dlg;
+        dlg->show();
+        // CENTRE IT OVER THE SHELL, which is where a real modal appears. Shown without this it lands at
+        // the window manager's default offset and is clipped by the grab, which made the first review
+        // read padding off a screenshot that did not match what the user sees.
+        dlg->move(window.geometry().center() - dlg->rect().center());
+        dlg->raise();
+      } else {
+        std::printf("dialog %s: UNKNOWN NAME\n", which.toUtf8().constData());
+        std::fflush(stdout);
+      }
+    });
+    QTimer::singleShot(1800, &window, [&app, path]() {
+      const QPixmap shot = dialogHolder != nullptr ? dialogHolder->grab() : QPixmap();
+      const bool saved = !shot.isNull() && shot.save(path, "PNG");
+      std::printf("dialog shot %s: %s (%dx%d)\n", saved ? "saved" : "FAILED",
+                  path.toUtf8().constData(), shot.width(), shot.height());
+      std::fflush(stdout);
+      app.exit(saved ? 0 : 1);
+    });
+  }
+
+  // The UI self-test walks the rail and exits with a status a script can read. It needs a laid-out window
+  // to be meaningful, so it waits for the first show before walking.
+  if (parser.isSet(uiTestOption)) {
+    QTimer::singleShot(900, [&window, &app]() {
+      bool ok = true;
+      for (const std::string& line : window.uiSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("ui self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      app.exit(ok ? 0 : 1);
+    });
+  }
+  if (parser.isSet(editTestOption)) {
+    QTimer::singleShot(900, [&window, &app]() {
+      bool ok = true;
+      for (const std::string& line : window.editSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("edit self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      app.exit(ok ? 0 : 1);
+    });
+  }
+
+  return app.exec();
+}

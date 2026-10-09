@@ -19,6 +19,7 @@ using akseq::chip::spu::Frame;
 using akseq::chip::spu::kBlockBytes;
 using akseq::chip::spu::kSamplesPerBlock;
 using akseq::chip::spu::mixFrame;
+using akseq::chip::spu::NoiseGenerator;
 using akseq::chip::spu::saturate16;
 using akseq::chip::spu::Voice;
 using akseq::chip::spu::VoiceVolume;
@@ -364,6 +365,94 @@ int main() {
     AKSEQ_CHECK_EQ(frame.left, kTestFrameOut);  // 24 voices of 28669 sum far past int16 and clamp
     AKSEQ_CHECK_EQ(frame.right, kTestFrameOut);
     AKSEQ_CHECK(frame.left > 0);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // The noise generator. Added in the playback-correction round because NO test drove it, and no
+  // FF7 song uses it either (docs/11 11.14) - so the path was wired and unverified, which
+  // docs/22 4.1 listed as exactly the kind of gap that hides a real defect.
+  //
+  // Noise is a CHIP behaviour with no musical intent behind it, so unlike the rest of the player
+  // the hardware is the specification: the generator is a free-running LFSR, one step per SPU
+  // output frame, and a voice with NON set reads it INSTEAD of its decoded sample.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("test_spu_mixer: noise generator\n");
+
+  // 1. The generator must actually advance. If tick() did nothing, every noise voice would hold one
+  //    constant value forever - which is silence with extra steps, and would satisfy any check that
+  //    merely asked "is the output non-zero".
+  //
+  //    THE CLOCK MATTERS, and getting this wrong is how the first version of this test failed. The
+  //    step rate is `(44100 << (clock >> 2)) >> 15`, so clock 0 gives ONE step per second: 4096 ticks
+  //    is 93 ms and cannot produce a single transition. That is correct hardware behaviour, not a
+  //    defect. The test therefore uses clocks that actually step within its budget, and asserts the
+  //    RATE relationship rather than an absolute count.
+  {
+    NoiseGenerator gen;
+    gen.setClock(0x3Fu);  // (clock >> 2) == 15, the fastest shift: one step per output frame
+    const std::uint32_t first = gen.rawLevel();
+    std::uint32_t changes = 0;
+    std::uint32_t previous = first;
+    for (int i = 0; i < 4096; ++i) {
+      gen.tick();
+      if (gen.rawLevel() != previous) ++changes;
+      previous = gen.rawLevel();
+    }
+    AKSEQ_CHECK(changes > 0);
+    AKSEQ_CHECK(gen.rawLevel() != first);
+
+    // ...and the rate must be a function of the clock, monotone in it.
+    NoiseGenerator slow;
+    NoiseGenerator mid;
+    NoiseGenerator fast;
+    slow.setClock(0x04u);
+    mid.setClock(0x10u);
+    fast.setClock(0x3Fu);
+    AKSEQ_CHECK(fast.stepRateHz() > mid.stepRateHz());
+    AKSEQ_CHECK(mid.stepRateHz() > slow.stepRateHz());
+  }
+
+  // 2. A voice with NON set must take the noise sample rather than its ADPCM data. Two voices are
+  //    given identical ADPCM but only one is a noise voice, and the noise clock is left at rest so
+  //    the generator holds still - that isolates "which source did the voice read" from "did the
+  //    generator move".
+  {
+    ChipState state;
+    state.voices[0] = makeFullScaleVoice(state, kTestSample);
+    state.voices[1] = makeFullScaleVoice(state, kTestSample);
+    state.setMainVolume(kUnityVolumeRegister, kUnityVolumeRegister);
+
+    const std::uint32_t sampleOnly = static_cast<std::uint32_t>(mixFrame(state).left);
+
+    state.setNoiseMask(0x2u);  // voice 1 takes the generator
+    const std::uint32_t withNoise = static_cast<std::uint32_t>(mixFrame(state).left);
+
+    AKSEQ_CHECK_EQ(state.voices[1].noise, true);
+    AKSEQ_CHECK_EQ(state.voices[0].noise, false);
+    AKSEQ_CHECK(withNoise != sampleOnly);  // the source changed
+  }
+
+  // 3. The clock register must change the generator's rate. SPUCNT bits 8..13: a higher clock shifts
+  //    faster, so the same number of ticks must produce MORE transitions.
+  {
+    NoiseGenerator slow;
+    NoiseGenerator fast;
+    slow.setClock(0x10u);  // (clock >> 2) == 4
+    fast.setClock(0x3Fu);  // (clock >> 2) == 15, one step per frame
+    auto transitions = [](NoiseGenerator& g) {
+      std::uint32_t changes = 0;
+      std::uint32_t previous = g.rawLevel();
+      for (int i = 0; i < 8192; ++i) {
+        g.tick();
+        if (g.rawLevel() != previous) ++changes;
+        previous = g.rawLevel();
+      }
+      return changes;
+    };
+    const std::uint32_t slowChanges = transitions(slow);
+    const std::uint32_t fastChanges = transitions(fast);
+    AKSEQ_CHECK(fastChanges > slowChanges);
+    AKSEQ_CHECK(fast.stepRateHz() > slow.stepRateHz());
   }
 
   return akseq::chip::test::finish("test_spu_mixer");

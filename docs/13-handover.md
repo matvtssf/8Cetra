@@ -455,5 +455,19 @@ instrument. **Ten rounds of this session were lost to inferring hardware behavio
 then measuring our own output to confirm it** - thirteen wrong conclusions, every one corrected by
 something measured rather than reasoned.
 
-**BRR890's player source is already cloned at `scratch/psf-spu-player/`** and `brr890-mcp` is building an
-MCP server on it exposing registers, audio rendering and sample reporting.
+**BRR890's player source is at `C:\AI_Tools\PSF-SPU-Player-v1.62-win32\`** — moved out of this
+checkout (this file cited it as `scratch/psf-spu-player/`, a scratch tree that no longer exists), and
+then moved again from `C:\AI_Work\helper_sources\` to `C:\AI_Tools\` at the user's request. It ships a
+working player binary, its full C/C++ source with a `build.ps1`, and its own readme.
+
+**It is the playback ORACLE, and docs/20 §20.1 is how to use it.** The essentials: open the same fixture in
+both players and reach the same moment; **shift-click a `Vo` number to solo that voice**, which is the only
+way to hear one envelope or one pitch inside a dense mix; **`M` and `R` toggle main and reverb output**, which
+isolates a reverb question without touching anything else; `+`/`-` slow a passage to 10% so an envelope's
+shape is audible. Its own README is explicit that sample scan and keyboard preview are approximate, so it is
+an oracle for **structure and state**, not for output samples.
+
+**The MCP server on top of it does not exist.** The sentence that used to be here described `brr890-mcp` as
+"building" one; a search of this checkout and of `C:\AI_Work` finds no such directory, and `tools\vgmref\`
+`mcp_server.py` is this project's own VGMTrans reference tool, not that one. Nothing was moved from scratch,
+because there was nothing left there to move.

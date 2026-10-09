@@ -186,9 +186,11 @@ void testManifestRoundTripsEveryUserField() {
   }
   sample->source = "Eidos PC port lb2.sf2";
   sample->generalMidiPatch = 52;                       // a REAL patch, not the -1 default
+  sample->generalMidiBank = 2;                         // a bank variation
   instrument->name = "String Ensemble";
   instrument->source = "SF2 preset 49";
   instrument->generalMidiPatch = 48;
+  instrument->generalMidiBank = 1;
   instrument->kind = InstrumentKind::Drum;             // the user's label, the one that must survive
   instrument->observedDrumUse = false;                 // deliberately DISAGREEING evidence
   instrument->samples = {42, 43};                      // more than one, which FF8/9 need
@@ -211,10 +213,14 @@ void testManifestRoundTripsEveryUserField() {
         rs ? rs->source : "nullptr", "Eidos PC port lb2.sf2");
   CHECK(rs != nullptr && rs->generalMidiPatch == 52, "sample gm survived",
         rs ? std::to_string(rs->generalMidiPatch) : "nullptr", "52");
+  CHECK(rs != nullptr && rs->generalMidiBank == 2, "sample bank survived",
+        rs ? std::to_string(rs->generalMidiBank) : "nullptr", "2");
   CHECK(ri != nullptr && ri->name == "String Ensemble", "instrument name survived",
         ri ? ri->name : "nullptr", "String Ensemble");
   CHECK(ri != nullptr && ri->generalMidiPatch == 48, "instrument gm survived",
         ri ? std::to_string(ri->generalMidiPatch) : "nullptr", "48");
+  CHECK(ri != nullptr && ri->generalMidiBank == 1, "instrument bank survived",
+        ri ? std::to_string(ri->generalMidiBank) : "nullptr", "1");
   CHECK(ri != nullptr && ri->kind == InstrumentKind::Drum, "the USER'S drum label survived",
         ri ? std::to_string(static_cast<int>(ri->kind)) : "nullptr", "1");
   // THE EVIDENCE MUST NOT OVERWRITE THE LABEL. This is the failure docs/12 7.2 exists to prevent, and a
@@ -248,6 +254,58 @@ void testManifestIgnoresWhatItDoesNotKnow() {
         "reported");
 }
 
+void testInstrumentJsonRoundTrips() {
+  using akseq::config::loadInstrumentJson;
+  using akseq::config::writeInstrumentJson;
+
+  InstrumentNames names;
+  InstrumentModel model = modelFromBank(10, names);
+
+  const std::string jsonText =
+      "{\n"
+      "  \"0\": { \"name\": \"Sine Wave Mid\", \"gm_patch\": 80, \"gm_bank\": 0, \"is_drum\": false },\n"
+      "  \"2\": { \"name\": \"prophet\", \"gm_patch\": 90, \"gm_bank\": 0, \"is_drum\": false },\n"
+      "  \"11\": { \"name\": \"prophet v2\", \"gm_patch\": 90, \"gm_bank\": 1, \"is_drum\": false },\n"
+      "  \"6\": { \"name\": \"cnoise\", \"gm_patch\": 118, \"gm_bank\": 0, \"is_drum\": true },\n"
+      "  \"5\": \"pinknoise\"\n"
+      "}";
+
+  CHECK(loadInstrumentJson(jsonText, model), "JSON loads successfully", "true", "true");
+
+  const Instrument* i0 = model.instrumentForProgram(0);
+  CHECK(i0 != nullptr && i0->name == "Sine Wave Mid", "inst 0 name from json", i0 ? i0->name : "", "Sine Wave Mid");
+  CHECK(i0 != nullptr && i0->generalMidiPatch == 80, "inst 0 gm patch", i0 ? std::to_string(i0->generalMidiPatch) : "", "80");
+  CHECK(i0 != nullptr && i0->generalMidiBank == 0, "inst 0 gm bank", i0 ? std::to_string(i0->generalMidiBank) : "", "0");
+
+  const Instrument* i2 = model.instrumentForProgram(2);
+  const Instrument* i11 = model.instrumentForProgram(11);
+  CHECK(i2 != nullptr && i2->generalMidiBank == 0, "inst 2 bank 0", i2 ? std::to_string(i2->generalMidiBank) : "", "0");
+  CHECK(i11 != nullptr && i11->generalMidiBank == 1, "inst 11 bank 1", i11 ? std::to_string(i11->generalMidiBank) : "", "1");
+
+  // Lookup by GM bank + patch
+  const Instrument* found0 = model.instrumentForGm(0, 90);
+  CHECK(found0 == i2, "lookup bank 0 patch 90", found0 ? std::to_string(found0->program) : "", "2");
+  const Instrument* found1 = model.instrumentForGm(1, 90);
+  CHECK(found1 == i11, "lookup bank 1 patch 90", found1 ? std::to_string(found1->program) : "", "11");
+
+  // Simple string format check for index 5
+  const Sample* s5 = model.sampleById(5);
+  CHECK(s5 != nullptr && s5->name == "pinknoise", "simple string entry parsed", s5 ? s5->name : "", "pinknoise");
+
+  // Drum kind check
+  const Instrument* i6 = model.instrumentForProgram(6);
+  CHECK(i6 != nullptr && i6->kind == InstrumentKind::Drum, "drum kind from is_drum",
+        i6 ? std::to_string(static_cast<int>(i6->kind)) : "", "1");
+
+  // Roundtrip write
+  std::string written = writeInstrumentJson(model);
+  InstrumentModel model2 = modelFromBank(10, names);
+  CHECK(loadInstrumentJson(written, model2), "written JSON reloads", "true", "true");
+  const Instrument* reloaded11 = model2.instrumentForProgram(11);
+  CHECK(reloaded11 != nullptr && reloaded11->generalMidiBank == 1, "reloaded bank 1",
+        reloaded11 ? std::to_string(reloaded11->generalMidiBank) : "", "1");
+}
+
 }  // namespace
 
 int main() {
@@ -258,6 +316,7 @@ int main() {
   testDrumFlagIsSeparateFromObservedUse();
   testManifestRoundTripsEveryUserField();
   testManifestIgnoresWhatItDoesNotKnow();
+  testInstrumentJsonRoundTrips();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

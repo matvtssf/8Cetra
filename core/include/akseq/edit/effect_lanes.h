@@ -55,6 +55,8 @@ enum class EffectKind : std::uint8_t {
   // deliberately NOT written into the sequence, because the sequence is what gets exported to a PSF and a
   // PSF must not gain events the format did not have.
   Velocity,
+  // 0xF2 ProgramChangeNoAttack / sample offset: start sample from loop point instead of attack.
+  SampleOffset,
   Count
 };
 
@@ -227,8 +229,23 @@ struct EffectEvent {
   const char* mnemonic = "Control";
 };
 
-[[nodiscard]] std::vector<EffectEvent> effectOnEvents(EffectKind kind);
-[[nodiscard]] std::vector<EffectEvent> effectOffEvents(EffectKind kind);
+// The articulation a track has in force at `tick`: the operand of the LAST 0xA1/0xF2 at or before it
+// (0xF4 OverlayVoiceOn's primary program counts too), or 0 when nothing precedes it - which is the
+// program the Player itself starts a track on.
+//
+// THIS EXISTS BECAUSE ONE "EFFECT" IS EXPRESSED AS A PROGRAM CHANGE. 0xF2 ProgramChangeNoAttack takes
+// the articulation as its operand, so a rack that inserted it with a literal 0 would not be "start at
+// the loop point": it would be "switch this track to articulation 0", a different edit with an audible
+// result. Whatever writes 0xF2 has to say WHICH program it is re-asserting, and this is that answer.
+[[nodiscard]] std::uint8_t programInForce(const Sequence& sequence, std::uint8_t track, std::int32_t tick);
+
+// `program` is read ONLY by EffectKind::SampleOffset, whose on/off events (0xF2 / 0xA1) carry the
+// articulation; every other effect's operands are fixed values. It is an `int` with a NEGATIVE default
+// so that "the caller did not say" is a different state from "the caller said articulation 0": a caller
+// that has not looked up the program in force gets an EMPTY list rather than a 0xF2 that would silently
+// switch the track to articulation 0. Pass `programInForce` above.
+[[nodiscard]] std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program = -1);
+[[nodiscard]] std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program = -1);
 
 }  // namespace akseq::edit
 

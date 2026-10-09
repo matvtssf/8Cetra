@@ -16,7 +16,7 @@
 #     translation.
 
 # --- application chrome -------------------------------------------------------------------
-app.title = Cetra
+app.title = 8Cetra
 #. Window title bar. Product name — do not translate.
 app.songs = SONGS
 #. Sidebar heading above the list of songs.
@@ -53,6 +53,8 @@ action.undo = Undo
 action.redo = Redo
 action.export = Export PSF
 #. Writes the edited song out as a PSF file.
+action.open = Open...
+#. Opens the file or folder chooser modal.
 action.folder = Folder...
 #. Opens a folder chooser for the song collection. Keep it short - it sits in the sidebar.
 action.exportWav = Export WAV
@@ -138,13 +140,10 @@ status.hints = [ ] note   shift+[ ] song
 status.wav.nothing = nothing to render: no song is loaded
 status.wav.failed = could not write {file}
 status.wav.wrote = wrote {file} ({size} MB, {length})
-status.load.failed = load failed: {detail}
 #. Shown in the pane area when a file will not load. It must be impossible to mistake for the app
 #. simply doing nothing, which is what a blank window looks like.
 status.empty = {count} song(s) in {folder} - open one from the list
 status.track.none = select a track first: click a row in the arrangement pane
-status.track.muted = track {track} muted
-status.track.unmuted = track {track} unmuted
 status.track.solo = soloing track {track}
 status.track.solo.off = solo off
 status.mix.gain = channel {track} volume {value} of 127
@@ -249,7 +248,8 @@ pane.envelope = ENVELOPE (ADSR)
 pane.keyboard = KEYBOARD
 pane.details = SAMPLE DETAILS
 
-instrument.kind = KIND
+instrument.kind = TYPE
+#. Was KIND. The user: "change the label from 'Kind' to 'Type' (type makes more sense)".
 instrument.samplename = SAMPLE NAME
 instrument.gm.unset = (not assigned - 0 is a real patch: Acoustic Grand Piano)
 instrument.addresses = start..loop
@@ -268,3 +268,435 @@ keyboard.play.unnamed = key {key} -> sample {sample} (not named yet)
 keyboard.noassign = no sample is assigned to this instrument, so no key has anything to play
 keyboard.drum = this is a drum kit: the sequence selects it per track with 0xEC. {count} sample(s) assigned.
 keyboard.hint = click a key to hear it. {count} sample(s) assigned, each marked at its own unity key.
+#. "velocity can be triggered depending on height of key pressed (higher = lighter velocity)" (user).
+keyboard.velocity = click higher on a key for a lighter velocity, lower for a heavier one ({velocity} of 127)
+#. This names the FF7 driver's own channel rule, which is the one this build implements.
+keyboard.one.to.one = in this driver each track sounds on its own channel
+
+# --- the sample list inside the sample view --------------------------------------------------------
+pane.samples = SAMPLES
+#. The heading over the sample list, which now lives in the left column of the SAMPLE VIEW pane.
+sample.list.hint = click a sample to show it; the keys above show the sample number that serves them
+sample.list.more = {hidden} more below
+#. Shown when the pane cannot hold every sample the bank has.
+sample.number = #{id}
+
+# --- the MML pane, edit mode (the user's requests) ------------------------------------------------
+#. The Edit toggle keeps the SAME layout and puts a red outline around the pane. The user: "it's really
+#. not great when someone clicks Edit and the entire layout changes to a text file. If possible, it
+#. would be best to keep the view exactly the same, and maybe put a red outline around the whole pane,
+#. to signify that you can edit things."
+mml.editing = EDITING - the outline is red, and only a change that keeps every byte's position is accepted
+mml.edit.hint = click a token to place the caret. A width-changing edit - inserting, deleting or re-timing - is refused: AKAO addresses its loops and jumps with relative offsets.
+#. A parse failure: the outline flashes and this is the status line. The user's words: "maybe make the
+#. outline of the pane flash and a status message at the bottom state 'invalid MML'".
+mml.invalid = invalid MML
+mml.valid = MML is valid
+#. The seek gesture and the three channel gestures on a `#track` header. The user: "a user should be
+#. able to click on any part of the MML, and the music should be able to jump to that point in the
+#. song. The #track headers can be treated like channels, if a user left clicks it, it can mute and
+#. unmute it. If they middle-click it, it solo's that track. If they right-click it, all tracks
+#. default back to unmuted."
+mml.track.muted = track {track} muted
+mml.track.unmuted = track {track} unmuted
+mml.track.solo = soloing track {track}
+mml.track.unmute.all = all tracks unmuted
+mml.seek = jumped to tick {tick}
+mml.noseek = there is no token at that point to seek to
+
+# --- the driver mode (the music system) ----------------------------------------------------------
+#. A "driver" is the music system the song is written for: Final Fantasy VII's AKAO driver, or a
+#. future one. Only the driver marked `driver.status.current` is playable in this build.
+driver.label = DRIVER MODE
+driver.unknown = (unknown driver)
+driver.change = Change
+driver.change.hint = driver migration is not implemented yet: the Change button is a placeholder
+driver.status.current = CURRENT
+#. Shown beside the driver that this build plays.
+driver.status.future = FUTURE
+#. A music system this project intends to support.
+driver.status.todo = TO-DO
+#. Named by the user as a target, with no design work started. Keep it short - it sits in a value.
+driver.title.ff1 = FINAL FANTASY I
+driver.title.ff2 = FINAL FANTASY II
+driver.title.ff3 = FINAL FANTASY III
+#. THE SUPER FAMICOM TRILOGY, which the list skipped entirely: it jumped from the NES line (FF1-3) to the
+#. PlayStation one (FF7-9). The user asked for them by name - "Where's FF4 5 and 6's listings?" - and they sit
+#. between the two lines because that is where their Sound System sits: the direct ancestor of the AKAO engine
+#. FF7's driver grew out of.
+driver.title.ff4 = FINAL FANTASY IV
+driver.title.ff5 = FINAL FANTASY V
+driver.title.ff6 = FINAL FANTASY VI
+driver.title.ff7 = FINAL FANTASY VII
+driver.title.ff8 = FINAL FANTASY VIII
+driver.title.ff9 = FINAL FANTASY IX
+driver.alloc = CHANNEL MAPPING
+#. How the driver decides which hardware voice a track sounds on.
+driver.alloc.onetoone = tracks map to channels one to one
+driver.alloc.alterning = tracks map one to one; a ringing ADSR release may take another channel
+#. The user's description of this driver: "channels are typically mapped 1 to 1 in this driver ...
+#. there is some driver features which can technically start using channel priority (Tifa's Theme for
+#. example has a setting that can make a channel alternate so that a ADSR release setting can ring out)".
+#. Note the `note` and the channel count: this is about the driver's own allocation rule, which is not
+#. wired into playback yet.
+driver.alloc.lowest = no mapping: the lowest-priority free channel is used, whichever track it is
+#. The user, of Final Fantasy 8 and 9: "they use channel priority systems where it doesn't map, it
+#. just finds the lowest channel priority and utilizes that, it doesn't matter what channel it is."
+driver.version = AKAO {version}
+driver.score.channels = HARDWARE CHANNELS
+driver.score.tracks = TRACKS
+driver.score.aram = ARAM
+driver.score.memory = MEMORY
+driver.limit.channels = PSF output is limited to 24 channels; SPC export will be limited to 8
+#. The two export ceilings the user named. Kept as one sentence so a translator keeps the contrast.
+driver.limit.aram = the SPU has 512 KiB of sample RAM; running out does not drop notes
+driver.priority.todo = NOT IMPLEMENTED YET - needs the effect that alternates a channel so a release rings
+#. The channel-priority effect the user asked for: "This needs implementation as well. It needs to be
+#. added as an effect." It is listed here so the interface says what is missing rather than implying
+#. the driver already does it.
+driver.migrate.todo = driver migration is a to-do: {from} -> {to} is not implemented yet
+driver.migrate.same = this song is already on {name}
+driver.dialog.title = Change the music system driver
+driver.dialog.note = Migration rewrites the song for another driver. It is not implemented yet, so this is a placeholder.
+driver.dialog.close = Close
+
+# --- the Song tab: the song's own identity and its hardware budget --------------------------------
+song.section.identity = SONG
+song.section.driver = DRIVER
+song.section.memory = MEMORY
+song.title = TITLE
+#. The song's name, seeded from the file's own title tag and editable. The label stays short - it sits
+#. above a text field.
+song.filename = FILE NAME
+#. The name an export will write. Editable for exactly that reason.
+song.tracks = tracks
+song.channels.used = channels used
+#. How many of the driver's channels this song actually needs. Never a hard limit: a song with more
+#. tracks than channels still plays, because the driver allocates.
+song.channels.of = of {count}
+song.trackcount.hint = the song's own track count is chosen when a song is created; it is not limited by the driver
+#. Two different numbers, deliberately on screen at once.
+song.aram.used = used
+song.aram.free = free
+song.aram.total = total
+song.aram.fit = the bank fits the hardware's sample memory
+song.aram.over = {over} over the hardware's sample memory - playback is unaffected, this is a hardware limit
+#. "We should not have limits (everything should always play back), but we should show hardware limits
+#. at the very least." (user). So this is a WARNING, never a refusal.
+song.bank = sample bank
+song.opcodes = events
+song.nothing = no song is loaded
+song.new.name = New Song
+#. The default title of a song created with New Song, and the stem of its default export file name.
+#. Translated, because it is the name the user will see on the Song tab until they change it.
+
+# --- the MML pane's track state gutter --------------------------------------------------------------
+#. The letters beside each `#track` line in the MML tab. One per state, so the gutter is translatable
+#. rather than four hard-coded glyphs: `M` muted, `S` soloed, `MS` both, `-` active (audible).
+mml.state.muted = M
+mml.state.solo = S
+mml.state.both = MS
+mml.state.active = -
+#. The legend for those letters. Short: it shares the pane's foot with the edit state.
+mml.state.legend = M muted   S solo   - active
+
+# --- Qt shell: menus, transport hints, and status lines (docs/17 Q6) -------------------------
+#. File menu.
+menu.file = File
+#. Creates an empty song.
+menu.file.new = New Song...
+#. Edit menu.
+menu.edit = Edit
+menu.edit.undo = Undo
+menu.edit.redo = Redo
+#. Splits the selected note in two.
+menu.edit.insert = Insert Note
+menu.edit.delete = Delete Note
+#. Semitone steps.
+menu.edit.up = Transpose Up a Semitone
+menu.edit.down = Transpose Down a Semitone
+menu.edit.up.octave = Transpose Up an Octave
+menu.edit.down.octave = Transpose Down an Octave
+#. Opens the vibrato/tremolo editor.
+menu.edit.modulation = Modulation...
+menu.edit.export.manifest = Export Instrument Manifest...
+
+#. Tooltips on the transport buttons.
+transport.playPause.hint = Play / pause (Space)
+transport.stop.hint = Stop and rewind
+transport.reverb.hint = Bypass the SPU reverb
+transport.tempo.hint = Tempo in BPM - edit and press Enter
+transport.reverb = Reverb
+
+#. Status lines.
+status.export.complete = {what} complete
+status.export.cancelled = {what} cancelled
+status.export.error = {what} failed: {detail}
+status.sf2.nobank = SF2 export skipped: no sample bank is loaded (open a song with one first)
+status.psf.nosource = PSF export needs a source file: save the song once first
+status.modulation.select = Modulation: select a track in the arrangement first
+status.modulation.nospans = track {track} has no modulation spans to edit
+status.modulation.refused = modulation refused: the events cannot carry those values
+status.modulation.applied = modulation: track {track} {kind} delay {delay} rate {rate} shape {shape} depth {depth}
+status.delete.nonote = Delete: no note selected
+status.insert.selectfirst = Insert: select the note to split first
+status.insert.notanote = Insert: the selected event is not a note
+status.transpose.notrack = Transpose: no track selected
+status.transpose.done.all = transposed {count} notes by {semitones} ({skipped} skipped: octave)
+status.drag.refused = Drag refused: {detail}
+status.tempo.notanumber = Tempo: "{text}" is not a positive number
+status.noundo = Nothing to undo
+status.noredo = Nothing to redo
+status.undone = undo
+status.redone = redo
+status.nosong = No song argument. Pass a .minipsf path.
+status.newSong.done = new song: {tracks} tracks, driver {driver}
+status.keyboard.key = key {key} (velocity {velocity})
+status.track.unsoloed = track {track} un-soloed ({count} soloed)
+#. Qt shell status lines (restored: the append pass dropped these from en.txt).
+status.load.failed = Load failed: {detail}
+status.track.muted = track {track} muted
+status.track.unmuted = track {track} unmuted
+status.delete.done = deleted note {note} on track {track} ({shifts} shifts)
+status.insert.done = inserted key {key} at a {ticks}-tick split
+status.transpose.done = transposed {count} notes on track {track} by {semitones}
+status.resize.done = length {ticks} ticks (asked {asked}) on track {track}
+status.tempo.done = tempo {before} -> {after} bpm (asked {asked})
+status.songlist = {count} songs in {folder}
+status.track.soloed = track {track} soloed ({count} soloed)
+
+
+#. Operation names shown in status lines: "{what} complete" / "{what} failed".
+io.midi.import = MIDI import
+io.midi.export = MIDI export
+io.sf2.export = SF2 export
+io.wav.export = WAV export
+io.psf.export = PSF export
+io.manifest.export = Manifest export
+
+# --- arrangement / lanes hints (Q6) ----------------------------------------------------------
+arrangement.level.hint = track {track}  level {value}
+arrangement.pan.hint = track {track}  pan {value}
+#. Pan's zero: neither left nor right.
+arrangement.pan.centre = centre
+#. A track that touches no effect gets NO lane rather than an empty one, so this says so.
+lanes.none = track {track} uses no effects
+#. Breakpoint count. One and many are separate sentences because Japanese does not pluralise.
+lanes.points.one = {count} pt
+lanes.points = {count} pts
+
+# --- Qt shell: panes and dialogs (Q6b) --------------------------------------------------------
+keyboard.pressed = key {key} (velocity {velocity})
+instrument.tip.samples = {count} sample(s): {ids}
+instrument.sample.missing = {id} (not in bank)
+instrument.gmbank = GM bank
+instrument.status.changed = instrument model changed (unsaved)
+envelope.field.attackrate = attack rate
+envelope.field.decayrate = decay rate
+envelope.field.sustainlevel = sustain level
+envelope.field.sustainrate = sustain rate
+envelope.field.releaserate = release rate
+envelope.field.attackmode = attack mode
+envelope.field.sustainmode = sustain mode
+envelope.field.releasemode = release mode
+envelope.title.art = Envelope - art {id}
+envelope.graph.sustain = sustain {level}
+sample.title.nobank = Sample — no bank
+sample.title.nodata = Sample {id} — no data
+sample.title.outside = Sample {id} — outside the section
+sample.title.info = Sample {id} — {count} samples, loop {start}..{end}
+sample.repeat = repeat
+newsong.title = New Song
+newsong.driver = Music system driver
+newsong.tracks = Track count
+newsong.driver.playable = Playable. {channels} hardware channels; AKAO {version}.
+newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel allocation rule ({channels} channels) is documented but not implemented.
+open.title = Open
+open.prompt = What would you like to open?
+open.folder = Folder (PSF / FF7)
+open.folder.desc = Open a folder containing PlayStation .minipsf songs
+open.rom = ROM (SMC/SFC / FF2us, FF4j)
+open.rom.desc = Open a Super Famicom / SNES ROM file (.sfc, .smc)
+map.title = Instrument Mapping
+map.prompt = Map input instruments to output driver instruments:
+map.replaceSoundbank = Replace Soundbank
+map.replaceSoundbank.desc = Transcode and use native input samples on FF7 driver
+map.apply = Apply Mapping
+map.cancel = Cancel
+modulation.title = {kind} - track {track} - tick {tick}
+modulation.kind.vibrato = Vibrato
+modulation.kind.tremolo = Tremolo
+modulation.setting.delay = delay
+modulation.setting.rate = rate
+modulation.setting.shape = shape
+modulation.setting.depth = depth
+modulation.value.hint = Type a value, or use the - and + buttons.
+modulation.tooltip.decrease = Decrease {setting}
+modulation.tooltip.increase = Increase {setting}
+modulation.hint = Escape closes.  Changes apply immediately.
+modulation.shape.unsupported = shape not carried by this build
+
+#. The F1 help overlay's contents. The Win32 shell painted a full-screen GDI panel; this says the same
+#. thing in the status line, because the bindings are what the user needs and the panel was just how GDI
+#. had to deliver them.
+help.bindings = Space play/pause   Esc stop   N snap   M mute   S solo   L loop   F2 language   F4 modulation   Ins/Del note   Ctrl+Z/Y undo/redo   +/- transpose   Home/End start/end   arrows scroll
+
+
+#. Rail tooltips. The label is the tab's name; the hint says what the tab is for.
+app.tab.songs.hint = Songs - the folder's .minipsf files
+app.tab.instruments.hint = Instruments - the bank's programs
+app.tab.sequencer.hint = Sequencer - tracks and notes
+app.tab.mml.hint = MML - the sequence as text
+app.tab.samples.hint = Samples - the bank's articulations
+
+
+#. The ARAM/memory size unit. The Win32 shell hardcoded the English "KiB" (inventory F4); the panel needs
+#. it as a catalog word so the figures are not unitless in a locale that spells it differently.
+song.aram.unit = KiB
+
+
+#. File menu: import and export. Moved here from the status-bar buttons, where a file operation did not
+#. belong. The operation NAMES reuse the io.* keys the status lines already use.
+menu.file.importMidi = Import MIDI...
+menu.file.exportMidiSf2 = Export MIDI / SF2...
+menu.file.exportWav = Export WAV...
+menu.file.exportPsf = Export PSF...
+menu.file.exportManifest = Export Instrument Manifest...
+menu.file.quit = Exit
+
+
+#. The View menu: what can be hidden. The user asked for this menu by name.
+menu.view = View
+menu.view.rail = Navigation rail
+menu.view.transport = Transport bar
+menu.view.status = Status bar
+menu.view.lanes = Effect lanes
+#. THE LANGUAGE MENU. The user: "The shortcuts are all gone, F2 doesn't change language. Why isn't Language
+#. listed under the view menu?" The language names are NOT translated - a reader who cannot read the current
+#. language has to be able to find their own, and autonyms ("English", "日本語") are how every application
+#. that gets this right does it.
+menu.view.language = Language
+menu.view.language.hint = the language this shell writes its own words in
+menu.view.language.en = English
+menu.view.language.ja = 日本語
+menu.view.language.next = Next language (F2)
+status.language.changed = language changed; the panes that draw their own text follow after a restart
+status.settings.unwritable = the settings file could not be written, so this choice will not be remembered
+
+status.playback.unavailable = playback unavailable: {detail}
+
+
+transport.play.hint = Play (Space)
+transport.pause.hint = Pause (shift+Space)
+transport.rewind.hint = Rewind to the start of the song (W)
+transport.loop.hint = Loop the song's loop region (L)
+transport.snap.hint = Snap edits to the grid (N)
+transport.bars.hint = bar.beat, from the song's own time signature
+transport.progress.hint = position in the song; the shaded band is the loop region
+transport.stop.marker.hint = Stop and return to where playback last started
+
+transport.meter.hint = time signature, e.g. 4/4 - edits this song's signature in place
+
+menu.insert = Insert
+menu.insert.tempo = Insert Tempo Change...
+menu.insert.meter = Insert Time Signature Change...
+insert.tempo.title = Insert a Tempo Change
+insert.meter.title = Insert a Time Signature Change
+insert.measure = Measure
+insert.beat = Beat
+insert.tick = Tick (within the beat)
+insert.tempo.bpm = Beats per minute
+insert.tempo.constant = The new tempo holds until the next tempo change. Tempo that slides from one value to another is not supported yet.
+insert.meter.beats = Measure Beats
+insert.meter.unit = Beat Value
+insert.meter.note = The note value must divide evenly into the song's tick resolution, so 1, 2, 4, 8, 16, 32 and 64 work and 5 or 7 do not.
+dialog.ok = OK
+dialog.cancel = Cancel
+status.insert.tempo = inserted {bpm} bpm at tick {tick} on track {track}
+status.insert.meter = inserted time signature {meter} at tick {tick} on track {track}
+status.insert.cancelled = insert cancelled
+transport.channels.hint = the 24 SPU voices: lit means the voice is sounding. This is the hardware's own state, not the tracks': a released note stays lit while its envelope decays.
+
+insert.position = Position (measure:beat:tick)
+insert.position.hint = Where to insert, as measure:beat:tick. Example: 3:2:048 is bar 3, beat 2, tick 48.
+insert.measure.hint = The measure the change takes effect from. A time signature always changes at the start of a measure.
+pane.file = File
+pane.file.new = New
+pane.file.open = Open
+pane.file.save = Save
+pane.file.export = Export
+pane.file.hint = File operations for this song
+menu.file.export = Export...
+export.title = Export Song
+export.tab.psf = PSF
+export.tab.mid = MID / SF2
+export.tab.wav = WAV
+export.note = PSF patches the edited song back into its original container and needs a source file. MID / SF2 writes the notes and, separately, the sample bank. WAV renders the audio, and is the only one that uses the length and fadeout below.
+export.meta.title = Title
+export.meta.artist = Artist
+export.meta.artistPlaceholder = optional
+export.meta.comment = Comment
+export.meta.system = Music system
+export.length = Song length
+export.fadeout = Fadeout
+export.secondsSuffix = s
+export.includeSf2 = Also write the SF2 sample bank
+export.length.hint = How much of the song to render. Prefilled from the song's own length.
+export.fadeout.hint = How long to fade the end. Prefilled from the song's length; only WAV renders audio, so only WAV uses it.
+export.nothing = nothing to export: load a song first
+status.save.placeholder = Save is not implemented yet; use Export to write the song out
+status.open.list = To open a song, use the Songs tab on the rail, or pass a file on the command line
+
+# --- locale audit round (docs/21). Every key below was added because the string existed ONLY as an
+# --- English literal in ui/, or behind a QObject::tr() call that showed the raw key instead.
+
+# The ARAM pane (ui/aram_pane.cpp). ARAM is the hardware's own name for the sound RAM.
+aram.breakdown = samples {samples}   opcodes {opcodes}   echo {echo}
+#. The three-part budget line under the ARAM meter. Values are sizes such as 471K.
+aram.title = ARAM  {driver}
+#. Pane title; {driver} is the driver name (ff7, ff4). ARAM is hardware, not a translatable word.
+
+# The borderless window buttons (ui/shell.cpp, WindowButtons).
+window.close = Close
+window.maximize = Maximize
+window.minimize = Minimize
+window.restore = Restore
+
+# File dialogs (ui/io_dialogs.cpp): titles and filters handed to the native dialog.
+io.filter.allFiles = All files (*.*)
+io.filter.manifest = Instrument manifests
+io.filter.midi = MIDI files
+io.filter.psf = MiniPSF files
+io.filter.sf2 = SoundFont 2 banks
+io.filter.snesRom = SNES ROM files (*.sfc *.smc)
+io.filter.wav = WAVE audio
+io.title.exportManifest = Export instrument manifest
+io.title.exportMidi = Export MIDI
+io.title.exportPsf = Export PSF
+io.title.exportSf2 = Export SoundFont 2
+io.title.exportWav = Export WAV
+io.title.importMidi = Import MIDI
+map.program = Program {number}
+#. Numbering fallback in the instrument mapping dialog, when the driver carries no program names.
+map.unnamedInstrument = Instrument {id}
+#. Fallback label for a SNES program the ROM does not name.
+
+# The SNES ROM path, reported in the shell's status bar and song list.
+status.rom.loaded = Loaded {title} ({songs} songs) from {file}
+status.rom.offset.hint = ROM offset 0x{offset}, length {length} bytes
+status.rom.unreadable = Could not read ROM: {file}
+status.rom.unsupported = Unsupported ROM, or not FF4 / FF2: {file}
+
+# The loaded-song summary line written at the end of every load.
+status.summary = {song}  |  {tracks} tracks  |  {notes} notes  |  {path}
+status.summary.nosong = no song
+
+# Undo/redo labels. These are substituted INTO `status.undid` / `status.redid`, so an English literal
+# here renders as a half-English sentence in Japanese mode.
+undo.label.key = key {before} -> {after} on track {track} ({shifts} shifts)
+undo.label.mml = MML edit
+undo.label.selected = note selected: track {track} event {event}
+
+# The two ends of a modulation span, appended to status.modulation.applied.
+modulation.state.closed = closed by a matching off event
+modulation.state.stillOn = still on at the track's end

@@ -201,11 +201,15 @@ int main() {
     // Japanese is a different string, not the English one.
     akseq::loc::setLocale(akseq::loc::Locale::Japanese);
     check(akseq::loc::tr("app.songs") != "SONGS", "ja is really Japanese, not English");
-    // The product name IS translated in the sense that matters here: both catalogs carry the same
-    // proper noun, so it does not change with the language. Renamed Akao Sequencer -> Cetra on
-    // 2026-10-06; the locales were updated and this line was missed, which left the gate RED on a tree
-    // whose behaviour was correct. A rename has to reach every place the old name was written down.
-    check(akseq::loc::tr("app.title") == "Cetra", "the product name is not translated");
+    // The product name IS translated in the sense that matters here: both catalogs carry the same proper noun,
+    // so it does not change with the language.
+    //
+    // THIS LINE HAS NOW BEEN MISSED TWICE, and the comment is the record of it. It went red when the product was
+    // renamed Akao Sequencer -> Cetra (2026-10-06), and again on Cetra -> 8Cetra, both times because the catalogs
+    // were updated and this assertion was not. A rename has to reach every place the old name was written down,
+    // and this is the one place that FAILS LOUDLY when it does not — which is the whole reason to keep asserting
+    // the literal here rather than comparing the two catalogs to each other.
+    check(akseq::loc::tr("app.title") == "8Cetra", "the product name is not translated");
     akseq::loc::setLocale(akseq::loc::Locale::English);
   }
 

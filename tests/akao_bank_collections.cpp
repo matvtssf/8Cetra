@@ -168,66 +168,63 @@ int main() {
   }
   const AkaoBank& bank = *found;
   AKSEQ_CHECK_EQ(bank.collections.size(), 2u);
-  AKSEQ_CHECK_EQ(bank.articulations.size(), kPrimaryRecords);
+  AKSEQ_CHECK_EQ(bank.articulations.size(), kPrimaryRecords + kExtraRealRecords);
 
+  const std::uint32_t expectedExtraSpuDest = 0x80000u;
   if (bank.collections.size() == 2) {
     const auto& primary = bank.collections[0];
     const auto& extra = bank.collections[1];
     AKSEQ_CHECK_EQ(primary.spuDest, kPrimaryDest);
     AKSEQ_CHECK_EQ(primary.sampleOffsetInImage, static_cast<std::uint32_t>(kPrimaryHeaderAt + 0x10));
     AKSEQ_CHECK_EQ(primary.articulationCount(), kPrimaryRecords);
-    AKSEQ_CHECK_EQ(extra.spuDest, kSecondaryDest);
+    AKSEQ_CHECK_EQ(extra.spuDest, expectedExtraSpuDest);
     AKSEQ_CHECK_EQ(extra.sampleOffsetInImage, static_cast<std::uint32_t>(kSecondaryHeaderAt + 0x10));
     AKSEQ_CHECK_EQ(extra.sampleSize, kSectionSize);
-    // THE DERIVATION. The reference hard-codes 53 for the real image; here the anchor is index 10, and
-    // 10 is what the reader must work out from the record equality alone.
-    AKSEQ_CHECK_EQ(extra.startingArtId, static_cast<std::uint32_t>(kAnchorIndex));
-    // THE RUN STOPS AT THE FIRST ZERO RECORD - the "six of seventy-five are real" rule. Without it the
-    // merge below would take 75 records and overwrite real instruments with `spuStart` 0.
+    // The startingArtId for the extra collection is the primary count, giving extra records their own IDs.
+    AKSEQ_CHECK_EQ(extra.startingArtId, static_cast<std::uint32_t>(kPrimaryRecords));
+    // THE RUN STOPS AT THE FIRST ZERO RECORD - the "four of seventy-five are real" rule.
     AKSEQ_CHECK_EQ(extra.articulationCount(), kExtraRealRecords);
     if (extra.articulationCount() == kExtraRealRecords) {
       AKSEQ_CHECK_EQ(extra.articulations[0].spuStart,
-                     kPrimaryStart + kAnchorIndex * kPrimaryStep);
-      AKSEQ_CHECK_EQ(extra.articulations[1].spuStart, kExtraSecondStart);
+                     expectedExtraSpuDest + (kPrimaryStart + kAnchorIndex * kPrimaryStep - kSecondaryDest));
+      AKSEQ_CHECK_EQ(extra.articulations[1].spuStart,
+                     expectedExtraSpuDest + (kExtraSecondStart - kSecondaryDest));
     }
   }
 
   // ---------------------------------------------------------------------------------------------
-  // 2. The merge: the later collection WINS for the ids it defines, the earlier is kept elsewhere,
-  //    and NOTHING IS GROWN past the primary's end.
+  // 2. The merge: primary collection records are PRESERVED (never overwritten), and extra records
+  //    are assigned their OWN sample numbers / articulation indices.
   // ---------------------------------------------------------------------------------------------
-  if (bank.articulations.size() == kPrimaryRecords) {
+  if (bank.articulations.size() == kPrimaryRecords + kExtraRealRecords) {
     AKSEQ_CHECK_EQ(bank.articulations[0].spuStart, kPrimaryStart);
     AKSEQ_CHECK_EQ(bank.articulations[kAnchorIndex].spuStart,
                    kPrimaryStart + kAnchorIndex * kPrimaryStep);
-    // Index 11 comes from the EXTRA collection's second record, which names a different address.
-    // Without the merge this would still be the primary's 0x8160.
-    AKSEQ_CHECK_EQ(bank.articulations[11].spuStart, kExtraSecondStart);
-    // The extra collection has four records but only two of them land inside the primary's 12 ids
-    // (10 and 11). Ids 12 and 13 must be DROPPED, not appended: a bank that grew would change
-    // `program % articulationCount()` for every song, and the appended records name valid but
-    // unrelated samples.
-    AKSEQ_CHECK_EQ(bank.articulations.size(), kPrimaryRecords);
+    // Index 11 remains the primary's record and is NOT overwritten by the extra collection.
+    AKSEQ_CHECK_EQ(bank.articulations[11].spuStart, kPrimaryStart + 11 * kPrimaryStep);
+    // Extra records receive their own indices (12, 13, 14, 15).
+    AKSEQ_CHECK_EQ(bank.articulations[12].spuStart,
+                   expectedExtraSpuDest + (kPrimaryStart + kAnchorIndex * kPrimaryStep - kSecondaryDest));
+    AKSEQ_CHECK_EQ(bank.articulations[13].spuStart,
+                   expectedExtraSpuDest + (kExtraSecondStart - kSecondaryDest));
   }
 
   // ---------------------------------------------------------------------------------------------
-  // 3. Upload order - the mechanism itself. The two sections overlap in RAM, so the later one owns
-  //    the bytes at the addresses both of them name.
+  // 3. Upload: both sections are placed in RAM at non-overlapping destinations so neither corrupts
+  //    the other.
   // ---------------------------------------------------------------------------------------------
   Ram ram;
   ram.fill0(0x5A);  // a value neither section uses, so an address never written is obvious
   bank.upload(ram);
-  // A primary-only address: 0x2000 is inside section 1 (0x1000..0x11000) and below section 2
-  // (0x8000..0x18000), so nothing later can have touched it.
+  // A primary address: 0x2000 is inside section 1 (0x1000..0x11000).
   AKSEQ_CHECK_EQ(ram.read(kPrimaryDest + 0x1000), kPrimaryFill);
-  // THE OVERLAP, and this is the mechanism: 0x9000 is inside BOTH sections (0x1000..0x11000 and
-  // 0x8000..0x18000), so it must hold the LATER section's byte. If `upload` wrote the primary last,
-  // or wrote only one section, this is what fails.
-  AKSEQ_CHECK_EQ(ram.read(0x9000), kSecondaryFill);
-  AKSEQ_CHECK_EQ(ram.read(kSecondaryDest + 0x10), kSecondaryFill);
-  AKSEQ_CHECK_EQ(ram.read(kSecondaryDest + kSectionSize - 1), kSecondaryFill);
-  // Past the later section, and past the earlier one too, so untouched.
-  AKSEQ_CHECK_EQ(ram.read(kSecondaryDest + kSectionSize + 0x100), 0x5Au);
+  // 0x9000 is inside section 1 and is NOT overwritten because section 2 was relocated to 0x80000.
+  AKSEQ_CHECK_EQ(ram.read(0x9000), kPrimaryFill);
+  // Secondary section resides at expectedExtraSpuDest (0x80000).
+  AKSEQ_CHECK_EQ(ram.read(expectedExtraSpuDest + 0x10), kSecondaryFill);
+  AKSEQ_CHECK_EQ(ram.read(expectedExtraSpuDest + kSectionSize - 1), kSecondaryFill);
+  // Past the secondary section, untouched.
+  AKSEQ_CHECK_EQ(ram.read(expectedExtraSpuDest + kSectionSize + 0x100), 0x5Au);
 
   // ---------------------------------------------------------------------------------------------
   // 4. NEGATIVE CONTROLS. Each one removes a rule and must change the answer, or the rule is not

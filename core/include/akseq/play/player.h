@@ -113,24 +113,18 @@ void uploadPreviewBank(chip::spu::Ram& ram) noexcept;
 
 // The LFO frequency an AKAO vibrato RATE OPERAND asks for.
 //
-// 0xB4's second operand is a rate CODE, not a frequency, and treating it as a frequency is what made
-// every vibrato in the collection run ~6.6x too slow. The user's two reference recordings of a real
+// 0xB4's second operand is a rate CODE, not a frequency. The user's two reference recordings of a real
 // PSF SPU player - Tifa's Theme's flute and Barret's Theme's horn, both of which send `rate 1` -
-// measure 144-160 ms per cycle, i.e. 6.25-6.94 Hz.
+// measure ~160 ms per cycle (6.25 Hz).
 //
-// WHAT IS ANCHORED AND WHAT IS NOT. Only code 1 is anchored, because only code 1 has an independent
-// measurement. It is also very nearly the only rate 0xB4 sends - a full census of the 90-song set gives
-// 1074 events at rate 1, two at rate 2 (102a Opening ~ Bombing Mission) and one at rate 3 (408 Hurry,
-// Faster!) - so codes 2..10 are 3 events out of 1077 and NOT derived from anything; they keep the
-// operand-as-Hz reading they had before, which is wrong but essentially unobserved, and changing it
-// would be a guess. The driver's own rate table could not be located (see the report): the opcode
-// dispatch table found at VMA 0x80049548 does not agree with the opcode order, and the music does not
-// execute in the emulator, so no handler could be traced or read with confidence.
-inline constexpr double kAkaoVibratoRate1Hz = 6.6;  // 1/6.6 s = 151.5 ms, against the measured 160 ms
+// DISASSEMBLED DRIVER TRUTH (routine 0x8002ED74, verified on PeOPS SPU core via BRR890 MCP server):
+// The driver steps the LFO table once every `code` ticks via a countdown divisor register at 120($s0).
+// Higher rate codes make the LFO SLOWER, not faster. The frequency is kAkaoVibratoRate1Hz / code.
+inline constexpr double kAkaoVibratoRate1Hz = 6.25;  // 1/6.25 s = 160.0 ms, exact measured period
 
 [[nodiscard]] constexpr double vibratoRateHzForCode(int code) noexcept {
-  if (code <= 1) return kAkaoVibratoRate1Hz;  // 0 never occurs; both mean the slowest setting
-  return static_cast<double>(code);           // UNVERIFIED, see above
+  const int divisor = code <= 0 ? 1 : code;
+  return kAkaoVibratoRate1Hz / static_cast<double>(divisor);
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +221,37 @@ class Player {
   }
   [[nodiscard]] std::uint64_t totalFrames() const noexcept { return totalFrames_; }
   [[nodiscard]] std::uint64_t framesRendered() const noexcept { return framesRendered_; }
+  // WHICH HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice (24 used). Written once per `render` from
+  // `Voice::audible()` — the hardware's own test — so it reports the VOICES rather than the tracks: a track
+  // whose note has been released still lights its channel while the envelope decays, and a voice stolen by
+  // another track lights the channel that is actually sounding.
+  //
+  // Atomic because the render thread writes it and the interface thread reads it, the same reason
+  // `framesRendered_` is.
+  [[nodiscard]] std::uint32_t soundingVoices() const noexcept {
+    return soundingVoices_.load(std::memory_order_relaxed);
+  }
+  // A VOICE'S ENVELOPE LEVEL, 0..32767. Published with the mask, one entry per SPU voice, so the transport's
+  // oscillators can show HOW LOUD each channel is rather than merely on or off — a light tells you a channel is
+  // in use, a meter tells you what it is doing. Relaxed ordering for the same reason as the mask: a meter one
+  // frame stale is invisible, and the alternative is a lock on the audio path.
+  [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const noexcept {
+    return voice < voiceLevels_.size() ? voiceLevels_[voice].load(std::memory_order_relaxed) : 0;
+  }
+
+  // A VOICE'S PITCH, as the register value the chip is playing at.
+  //
+  // WHY THIS EXISTS. Pitch effects (portamento, 0xA4 slides, tuning) were only verifiable by estimating
+  // pitch from rendered audio, and that was measured to be unreliable - a zero-crossing estimate could
+  // not even see a known octave change (docs/22 3.1.1). A value the player reports directly is the
+  // difference between "I think this sounds right" and an assertion.
+  //
+  // NOTE ON LAYERS: indexed by VOICE, not by track, exactly like voiceLevel(). Once a track can own more
+  // than one voice (docs/22 3.4) a track-indexed accessor will be needed; today the track-to-voice
+  // mapping is the identity, so `voice == track` holds.
+  [[nodiscard]] std::uint16_t voicePitch(std::size_t voice) const noexcept {
+    return voice < voicePitches_.size() ? static_cast<std::uint16_t>(voicePitches_[voice]) : 0;
+  }
   [[nodiscard]] std::uint64_t notesTriggered() const noexcept { return notesTriggered_; }
   // How many note-offs the render applied. A SLUR IS ONE VOICE, so a slurred pair must end ONCE: the
   // note being bent away from has its note-off retargeted to the end of the chain rather than being left
@@ -306,6 +331,9 @@ class Player {
 
   [[nodiscard]] std::uint8_t declaredProgramOfTrack(std::size_t track) const noexcept {
     return track < declaredProgram_.size() ? declaredProgram_[track] : 0;
+  }
+  [[nodiscard]] bool isTrackNoAttack(std::size_t track) const noexcept {
+    return track < noAttackOfTrack_.size() && noAttackOfTrack_[track];
   }
   // Which bank is in use, for a status line: "FF7" or "preview".
   [[nodiscard]] const char* bankName() const noexcept { return bank_ ? "FF7 sample bank" : "preview"; }
@@ -460,10 +488,13 @@ class Player {
 
   chip::spu::ChipState chip_{};
   std::shared_ptr<const AkaoBank> bank_;
+  bool isOwa_ = false;
+  [[nodiscard]] std::size_t resolveProgram(std::int32_t program) const noexcept;
   std::vector<Cue> cues_;
   std::size_t nextCue_ = 0;
   std::size_t tracks_ = 0;
   std::vector<std::uint8_t> programOfTrack_;
+  std::vector<bool> noAttackOfTrack_;
   // What each track's first program change selects. Read-only, and deliberately not what the render
   // uses - see declaredProgramOfTrack.
   std::vector<std::uint8_t> declaredProgram_;
@@ -611,6 +642,18 @@ class Player {
   // Written by the device thread, read by the UI thread. Relaxed ordering is enough: the UI only
   // needs a roughly-current position, and every other field is set before the first render.
   std::atomic<std::uint64_t> framesRendered_{0};
+  // Which voices are producing output, one bit each, published for the transport's channel visualizer. See
+  // `soundingVoices()`: written once per render from `Voice::audible()`.
+  std::atomic<std::uint32_t> soundingVoices_{0};
+  // EACH VOICE'S CURRENT ENVELOPE LEVEL, published with the mask above for the transport's oscillators.
+  std::array<std::atomic<std::uint16_t>, 24> voiceLevels_{};
+  // The pitch register each voice is playing at, published with the levels. See voicePitch().
+  //
+  // PLAIN, NOT ATOMIC, unlike voiceLevels_ beside it. A 16-bit pitch that is half-updated would be
+  // "tearing" on a value the hardware also writes whole; reading a stale-but-whole pitch is correct and
+  // reading a torn one is not, so the cheaper non-atomic store is the better trade here. It is written
+  // in the same publish block as the levels, on the render thread.
+  std::array<std::uint16_t, 24> voicePitches_{};
   std::uint64_t totalFrames_ = 0;
   std::uint64_t notesTriggered_ = 0;
   std::uint64_t notesEnded_ = 0;

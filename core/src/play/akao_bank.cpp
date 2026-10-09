@@ -243,41 +243,53 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
     }
     if (matches != 1) continue;
 
+    const std::uint32_t primaryEnd = best.spuDest + best.sampleSize;
+    std::uint32_t targetDest = dest;
+    if (dest < primaryEnd && dest + sampleSize > best.spuDest) {
+      // Overlaps the primary collection in SPU RAM. Relocate to non-overlapping area
+      // (above 512 KB, e.g. 0x80000) so choir samples never overwrite legitimate samples in RAM.
+      targetDest = std::max(0x80000u, (primaryEnd + 0x7FFu) & ~0x7FFu);
+    }
+
     AkaoSampleCollection extra;
-    extra.spuDest = dest;
+    extra.spuDest = targetDest;
     extra.sampleOffsetInImage = static_cast<std::uint32_t>(samplesAt);
     extra.sampleSize = sampleSize;
     extra.samples.assign(data + samplesAt, data + samplesAt + sampleSize);
-    extra.startingArtId = static_cast<std::uint32_t>(id);
+    extra.startingArtId = static_cast<std::uint32_t>(best.articulations.size());
     for (std::size_t i = 0; i < run; ++i) {
-      extra.articulations.push_back(readArticulation(data + tableAt + i * kArtSize));
+      AkaoArticulation art = readArticulation(data + tableAt + i * kArtSize);
+      if (targetDest != dest) {
+        if (art.spuStart >= dest) art.spuStart = targetDest + (art.spuStart - dest);
+        if (art.spuLoop >= dest) art.spuLoop = targetDest + (art.spuLoop - dest);
+      }
+      extra.articulations.push_back(art);
     }
     best.collections.push_back(std::move(extra));
   }
 
   // ---------------------------------------------------------------------------------------------
-  // THE MERGE - a later collection WINS for the ids it defines, which is `mapSampleCollections`
-  // with the collections ordered by `starting_art_id`.
-  //
-  // IT OVERRIDES AND DOES NOT GROW, and that is a deliberate departure from a literal reading of the
-  // reference. Collection 2's table declares 75 records but only its first SIX are real; records
-  // 6..74 are all zero (measured on the real image: 6 of 75 have a non-zero start word). A literal
-  // override would therefore replace arts 59..92 - collection 1's real ones - with records whose
-  // `spuStart` is 0, pointing every one of those voices at SPU address 0 and silencing 34 working
-  // instruments to fix six. Growing past the primary's end has the same problem. So an id is only
-  // taken when the collection defines it AND the id already exists; nothing reachable is lost,
-  // because every ProgramChange in the FF7 set is 0..92 and the primary has 93 records.
+  // THE MERGE - additional collections are assigned their OWN sample numbers and articulations,
+  // appended after the primary collection (e.g. choir samples at 93..98).
+  // Primary articulations (0..92: tom, drumroll, Kbass, banjo, fiddle, etc.) are kept intact.
   // ---------------------------------------------------------------------------------------------
   for (std::size_t ci = 1; ci < best.collections.size(); ++ci) {
     const AkaoSampleCollection& extra = best.collections[ci];
-    for (std::size_t i = 0; i < extra.articulations.size(); ++i) {
-      const std::size_t id = extra.startingArtId + i;
-      if (id >= best.articulations.size()) break;
-      best.articulations[id] = extra.articulations[i];
+    for (const auto& art : extra.articulations) {
+      best.articulations.push_back(art);
     }
   }
 
   return best;
+}
+
+const AkaoSampleCollection* AkaoBank::collectionForArticulation(std::size_t index) const noexcept {
+  for (const auto& c : collections) {
+    if (index >= c.startingArtId && index < c.startingArtId + c.articulations.size()) {
+      return &c;
+    }
+  }
+  return collections.empty() ? nullptr : &collections.front();
 }
 
 namespace {

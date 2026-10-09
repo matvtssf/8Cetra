@@ -70,6 +70,15 @@ struct Settings {
   // 100 is the current behaviour, so an existing settings file is unaffected.
   int reverbWet = 100;
 
+  // THE MUSIC SYSTEM DRIVER, by its STABLE ID from `akseq::config::drivers()` - "ff7" for the driver
+  // this build implements, and the ids of the ones that are on the roadmap.
+  //
+  // STORED AS AN ID AND NOT A NAME, because the name is a translated string: a settings file that held
+  // "FINAL FANTASY VII" would stop matching the moment the interface switched to Japanese. The default
+  // is the id of the current driver, and a file naming an driver this build does not have is left as it
+  // is for the caller to resolve - core deliberately does not know the registry.
+  std::string driver = "ff7";
+
   // Lines that could not be understood, for a status line. Empty in the normal case.
   std::vector<std::string> diagnostics;
 };

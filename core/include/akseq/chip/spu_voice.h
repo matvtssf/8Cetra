@@ -57,7 +57,7 @@
 namespace akseq::chip::spu {
 
 inline constexpr std::size_t kVoiceCount = 24;
-inline constexpr std::size_t kRamBytes = 512u * 1024u;
+inline constexpr std::size_t kRamBytes = 1024u * 1024u;
 
 // SPU RAM is not on the CPU bus; a caller loads sample data through this interface. The default
 // implementation is a plain vector, which keeps every test fixture-free and deterministic.

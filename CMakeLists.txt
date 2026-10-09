@@ -45,18 +45,46 @@ add_subdirectory(core)
 add_subdirectory(tools)
 add_subdirectory(tests)
 
-# The desktop application. Guarded so a headless or non-Windows build of the core and the gates
-# does not need a GUI toolchain: `cmake -DAKSEQ_NO_APP=ON`.
+# THE WINDOWS SHELL IS RETIRED (docs/17-qt-migration-plan.md phase Q7).
 #
-# Also excluded under AKSEQ_NO_CHIP: the app IS a player, so without the player there is nothing for
-# it to drive. Skipping the target says that plainly, where building it and failing to link would
-# have blamed the linker for a configuration choice.
-option(AKSEQ_NO_APP "Build without the desktop application" OFF)
-if(AKSEQ_NO_CHIP AND NOT AKSEQ_NO_APP)
-  message(STATUS "akseq: app skipped - it needs the player, which AKSEQ_NO_CHIP removes")
-endif()
-if(NOT AKSEQ_NO_APP AND WIN32 AND NOT AKSEQ_NO_CHIP)
+# `app/` is the raw Win32/GDI shell this migration replaces. It is NO LONGER BUILT BY DEFAULT: the Qt 6
+# shell below is the application now. The source is kept so the port stays auditable and so a specific
+# phase can be compared against what it replaced, but it is opt-in:
+#
+#     cmake -DAKSEQ_BUILD_WIN32_SHELL=ON
+#
+# Why opt-in rather than deleted: `app/main.cpp` is the reference for every behaviour ported in Q1-Q6, and
+# deleting it would remove the only way to answer "did the port change what this did?". It is also
+# ~10,000 lines that nothing in the objective asks to be destroyed.
+option(AKSEQ_BUILD_WIN32_SHELL "Also build the retired Win32/GDI shell in app/" OFF)
+if(AKSEQ_BUILD_WIN32_SHELL AND WIN32 AND NOT AKSEQ_NO_CHIP)
+  message(STATUS "akseq: building the RETIRED Win32 shell as well (AKSEQ_BUILD_WIN32_SHELL=ON)")
   add_subdirectory(app)
+endif()
+
+# THE AUDIO BACKEND, owned by the project rather than by a shell.
+#
+# It lives in app/audio/ but is added HERE, and that placement is load-bearing. While it was added from
+# app/CMakeLists.txt, retiring the Win32 shell removed `akseq_audio` with it, and ui/CMakeLists.txt links
+# it only `if(TARGET akseq_audio)` — so the Qt shell would have built clean and played nothing, with every
+# check passing. Both shells now depend on it; neither owns it.
+#
+# `AKSEQ_NO_AUDIO` is the escape hatch (mirroring AKSEQ_NO_CHIP): without it a half-finished backend blocks
+# the whole build, which is how gate runs were lost earlier in this project.
+option(AKSEQ_NO_AUDIO "Build without the audio backend" OFF)
+if(NOT AKSEQ_NO_AUDIO AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app/audio/CMakeLists.txt")
+  add_subdirectory(app/audio)
+else()
+  message(STATUS "akseq: no audio backend - the shell will run silent")
+endif()
+
+# The Qt 6 shell — THE APPLICATION. This is the target the project ships and run-cetra.cmd launches.
+#
+# ui/CMakeLists.txt skips itself when Qt6 is absent rather than failing, so a machine without a Qt kit
+# still builds the core and the gates. That is a deliberate difference from a hard `find_package(... REQUIRED)`:
+# the gates must stay runnable on a box that only wants to verify the core, which is what they are for.
+if(WIN32 AND NOT AKSEQ_NO_CHIP)
+  add_subdirectory(ui)
 endif()
 
 # ---------------------------------------------------------------------------

@@ -253,12 +253,14 @@ int main() {
   check(counts[1] == 29, "0x01 (End+Mute) blocks: 29, one per one-shot articulation");
   check(counts[2] == 18503, "0x02 (repeat only, ignored by the hardware) blocks: 18503");
   check(counts[3] == 64, "0x03 (End+Repeat) blocks: 64, one per endless-loop articulation");
-  check(counts[1] + counts[3] == bank.articulationCount(),
+  const std::size_t primaryArtCount = bank.collections.empty() ? bank.articulationCount()
+                                                              : bank.collections[0].articulationCount();
+  check(counts[1] + counts[3] == primaryArtCount,
         "END blocks = one per articulation (93)");
   check(counts[4] + counts[5] + counts[6] + counts[7] == 0,
         "the loop-start bit (bit 2) is set in ZERO blocks, so the record's spuLoop is the only "
         "repeat address this bank ever uses");
-  check(zeroBlocks == bank.articulationCount(),
+  check(zeroBlocks == primaryArtCount,
         "the 93 articulation starts are the only 16-zero-byte blocks in the section");
 
   // --- 1b. The same census over the RAM the voices read, which is not collection 1's bytes ---------
@@ -286,16 +288,17 @@ int main() {
     // THE CHOIRS ARE ONE-SHOTS, and their length is the measured one: 3551 blocks x 28 samples is
     // 99,428 samples = 2.255 s at 44.1 kHz, which is the figure the captured real SPU RAM gives for
     // collection 2's first sample. Two independent routes to the same number.
-    const RecordSpan choirOne = spanOf(ram, bank, 53);
-    std::printf("  art 53 (the first choir): %zu blocks = %zu samples, flag 0x%02X\n", choirOne.blocks,
+    // Now assigned their own sample numbers 93..98 so they never overwrite legitimate samples (53..58).
+    const RecordSpan choirOne = spanOf(ram, bank, 93);
+    std::printf("  art 93 (the first choir): %zu blocks = %zu samples, flag 0x%02X\n", choirOne.blocks,
                 choirOne.blocks * 28, choirOne.lastFlag);
-    check(choirOne.blocks == 3551, "art 53's chain is 3551 blocks");
-    check(choirOne.lastFlag == 0x01, "art 53's END is END+Mute (0x01), so the voice stops for good");
+    check(choirOne.blocks == 3551, "art 93's chain is 3551 blocks");
+    check(choirOne.lastFlag == 0x01, "art 93's END is END+Mute (0x01), so the voice stops for good");
     bool allChoirsMute = true;
-    for (std::size_t i = 53; i <= 58; ++i) {
+    for (std::size_t i = 93; i <= 98; ++i) {
       if (spanOf(ram, bank, i).endWithoutRepeat == 0) allChoirsMute = false;
     }
-    check(allChoirsMute, "all six choir articulations (53..58) end with END+Mute");
+    check(allChoirsMute, "all six choir articulations (93..98) end with END+Mute");
   }
 
   // --- 2. Every record's END flag is its LAST block, and nothing in a record mutes early --------
@@ -327,18 +330,16 @@ int main() {
   // 1.5 s at the natural rate covers art 42's 0.455 s of source three times over, so its loop has
   // wrapped.
   //
-  // ART 53 IS RENDERED FOR LONG ENOUGH TO REACH ITS END *AND* TO GET PAST IT WHOLLY. It used to be
-  // 1.2 s, which was right while art 53 read collection 1's stub; with collection 2 uploaded, art 53
-  // is the 3551-block choir (99,428 samples = 2.255 s), so 1.2 s stops halfway and the voice never
-  // meets its END+Mute at all - `endx` false, `on` true. A render that is too short does not fail to
-  // show the mute; it fails to reach the block that would. And 3.0 s is still too short to check that
-  // the silence is EXACT: `late` is the last quarter, which would begin at 2.25 s, five milliseconds
+  // ART 93 IS RENDERED FOR LONG ENOUGH TO REACH ITS END *AND* TO GET PAST IT WHOLLY.
+  // Art 93 is the 3551-block choir (99,428 samples = 2.255 s), so 1.2 s stops halfway and the voice
+  // never meets its END+Mute at all - `endx` false, `on` true. And 3.0 s is still too short to check
+  // that the silence is EXACT: `late` is the last quarter, which would begin at 2.25 s, five ms
   // BEFORE the mute, so the strict check below needs a window whose last quarter starts after it.
   const Pass swell = runArticulation(bank, 42, 1.5);
-  const Pass oneShot = runArticulation(bank, 53, 4.0);
+  const Pass oneShot = runArticulation(bank, 93, 4.0);
   std::printf("  art 42 render: energy early/middle/late %.0Lf / %.0Lf / %.0Lf, on=%d endx=%d\n",
               swell.early, swell.middle, swell.late, swell.on ? 1 : 0, swell.endx ? 1 : 0);
-  std::printf("  art 53 render: energy early/middle/late %.0Lf / %.0Lf / %.0Lf, on=%d endx=%d\n",
+  std::printf("  art 93 render: energy early/middle/late %.0Lf / %.0Lf / %.0Lf, on=%d endx=%d\n",
               oneShot.early, oneShot.middle, oneShot.late, oneShot.on ? 1 : 0, oneShot.endx ? 1 : 0);
 
   check(swell.endx, "art 42 really crossed an END block in the render");
@@ -347,10 +348,10 @@ int main() {
   check(swell.late * 4 > swell.middle,
         "art 42's late output is within 6 dB of its middle output (a sustained pad, not a one-shot)");
 
-  check(oneShot.endx, "art 53 crossed its END block (needs a render longer than its 2.255 s)");
-  check(!oneShot.on, "art 53's END-without-REPEAT muted the voice");
-  check(oneShot.late == 0, "art 53 is EXACTLY silent after the mute");
-  check(oneShot.early > 0, "art 53 produced sound before the mute, so the silence above is the mute");
+  check(oneShot.endx, "art 93 crossed its END block (needs a render longer than its 2.255 s)");
+  check(!oneShot.on, "art 93's END-without-REPEAT muted the voice");
+  check(oneShot.late == 0, "art 93 is EXACTLY silent after the mute");
+  check(oneShot.early > 0, "art 93 produced sound before the mute, so the silence above is the mute");
 
   std::printf("  %d check(s), %d failure(s)\n", g_checks, g_failures);
   if (g_failures != 0) return 1;

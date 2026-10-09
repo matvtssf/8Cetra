@@ -3,6 +3,11 @@
 Nothing here is a claim that something works. This file exists so that a request made in conversation
 cannot be lost between rounds, and so that a half-finished diagnosis is written down as half-finished.
 
+**The `app/main.cpp` and `build\app` references below are historical.** They record rounds worked in
+the Win32 shell, which Q7 retired (docs/17-qt-migration-plan.md); the application is now the Qt shell
+(`ui/`, `build-ui/ui/akseq-qt.exe`). Leaving them as written is deliberate — they are the evidence for
+what was tried and what it cost.
+
 ---
 
 ## 11.1 Requested: modulation indicators on the track list, with a modal

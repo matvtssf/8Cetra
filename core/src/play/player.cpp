@@ -160,6 +160,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // `oversample` is deliberately NOT set here. It is configuration for a caller that wants the quality
   // trade (`kDefaultOversample` is 2), and hard-coding it in the Player would take that switch away.
   chip_.outputRate = options.sampleRate;
+  isOwa_ = (sequence.id == 82);
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
   modulation_.assign(trackCount, Modulation{});
@@ -167,6 +168,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   voiceBaseLeft_.assign(trackCount, 0);
   voiceBaseRight_.assign(trackCount, 0);
   programOfTrack_.assign(trackCount, 0);
+  noAttackOfTrack_.assign(trackCount, false);
   adsrOfTrack_.assign(trackCount, std::array<std::uint8_t, 8>{});
   if (options.bank && !options.bank->empty()) {
     // Seed every track from articulation 0, which is the program the tracks start on.
@@ -661,9 +663,23 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> vibratoDepthOfTrack(trackCount, 0);
   std::vector<int> tremoloDepthOfTrack(trackCount, 0);
   std::vector<int> pitchSlideOfTrack(trackCount, 0);
+  // The 0xC0 TRANSPOSE in force, kept separately from the slide state above. Every note-on resets the
+  // slide back to this value, so a slide cannot leak into the next note while a transposed passage
+  // stays transposed. See the note at the note-on path.
+  std::vector<int> transposeOfTrack(trackCount, 0);
   std::vector<int> panDepthOfTrack(trackCount, 0);
   // 0xCC SlurOn / 0xCD SlurOff, sticky per track like every other driver register.
   std::vector<bool> slurOfTrack(trackCount, false);
+  // 0xDA PortamentoOn / 0xDB PortamentoOff, and 0xDA's operand: a glide length in TICKS.
+  //
+  // Slur is already "portamento at the highest speed" - it retunes the sounding voice in one frame
+  // (see the note in the NoteOn case). Portamento is the same glide with a DURATION, which is why it
+  // needs exactly one piece of state that slur does not: the pitch the track is currently sounding
+  // at, because a glide has to start somewhere. `portamentoFromKey` is that, in note-key units so it
+  // composes with the note stream rather than with a register value.
+  std::vector<bool> portamentoOfTrack(trackCount, false);
+  std::vector<int> portamentoSpeedOfTrack(trackCount, 0);
+  std::vector<int> portamentoFromKey(trackCount, -1);
   // Where the previous note on this track ends. A slur bends the note that is ALREADY SOUNDING into
   // the next key, so it needs one: the first note after SlurOn must play normally, because there is
   // nothing to bend from. Getting this wrong slurred the first note too, which silenced it entirely -
@@ -676,8 +692,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
       const auto track = static_cast<std::uint8_t>(t);
       switch (e.opcode) {
         case 0xA1:  // ProgramChange
-        case 0xF2:  // ProgramChangeNoAttack
           cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.operand, 0});
+          break;
+        case 0xF2:  // ProgramChangeNoAttack (sample offset: starts at loop point instead of attack)
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.operand, 1});
           break;
         // Overlay Voice On (With Program Change). VGMTrans `AkaoTrack::readEvent`,
         // `case EVENT_OVERLAY_VOICE_ON`: it takes TWO program numbers - "Program Number for Primary Voice"
@@ -948,6 +966,11 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         case 0xC0:
         {
           const int target = static_cast<int>(static_cast<std::int8_t>(e.raw[0])) * 16;
+          // Recorded SEPARATELY as well as in the slide state. Both are the same absolute quantity, so
+          // 0xA4 and 0xC0 share `pitchSlideOfTrack` at the moment they are applied - but a note-on has
+          // to know which of the two put the offset there. A slide belongs to one note and is cleared
+          // by the next; a transpose belongs to the track and survives it.
+          transposeOfTrack[t] = target;
           pitchSlideOfTrack[t] = target;
           cues_.push_back(Cue{frameOf(e.tick), CueKind::PitchSlide, track, target, 0});
           break;
@@ -979,9 +1002,90 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         slurOfTrack[t] = false;
         continue;
       }
+      // Portamento is a STATE too, and it has to be read in the same in-order walk so each note sees
+      // the state as of itself. 0xDA's operand is a glide length in ticks (a raw 0 meaning 256, as
+      // the format does elsewhere).
+      if (e.opcode == 0xDA) {
+        portamentoOfTrack[t] = true;
+        portamentoSpeedOfTrack[t] = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+        continue;
+      }
+      if (e.opcode == 0xDB) {
+        portamentoOfTrack[t] = false;
+        continue;
+      }
       if (e.category == Category::Note && e.key >= 0) {
         const std::int32_t hold = std::max(e.duration, 1);
         const bool slurred = slurOfTrack[t] && prevNoteEndOfTrack[t] >= e.tick;
+        // PORTAMENTO (0xDA/0xDB): glide from the pitch this track is already sounding at to this
+        // note's pitch, over `speed` ticks. Slur is the special case of this at one frame, so the
+        // relationship to the code below is deliberate rather than duplicated: a slur JUMPS (one
+        // retune, no new attack), a portamento GLIDES (a short run of retunes, then the note-on).
+        //
+        // The glide is emitted as a run of RETUNE cues - each is a NoteOn carrying `slur = true`, which
+        // is precisely "retune the sounding voice without re-attacking it". That reuses the slur path
+        // exactly, so the glide lands on the same pitches a slur would.
+        //
+        // WHY NOT PitchSlide, which looks like the obvious fit: PitchSlide's payload is SIXTEENTHS OF A
+        // SEMITONE (apply() divides it by 16), while a note key is a note key. Emitting keys as
+        // PitchSlide payloads produces a glide displaced by a factor of 16 - a silent, gross detune.
+        // The first version of this did exactly that; the payload convention is what caught it.
+        //
+        // A glide needs a note to glide FROM. The first note after PortamentoOn has nothing, so it
+        // plays normally: starting a glide from an invented pitch would detune the first note of a
+        // phrase, which is the same mistake the slur path records having made.
+        const bool gliding = portamentoOfTrack[t] && portamentoFromKey[t] >= 0 &&
+                             portamentoFromKey[t] != e.key && !slurred;
+        if (gliding) {
+          const int fromKey = portamentoFromKey[t];
+          const std::int32_t glideTicks = std::max(portamentoSpeedOfTrack[t], 1);
+          const std::uint64_t startFrame = frameOf(e.tick);
+          const std::uint64_t endFrame = frameOf(e.tick + glideTicks);
+          // Steps are spread across the glide and CAPPED, for the same reason the 0xA4 fade caps its
+          // steps: a long glide must not turn into thousands of cues, and the ear cannot hear the
+          // difference between a smooth ramp and a finely-stepped one at this spacing.
+          constexpr int kMaxGlideSteps = 64;
+          const std::uint64_t span = endFrame > startFrame ? endFrame - startFrame : 0;
+          const int steps = static_cast<int>(
+              std::min<std::uint64_t>(span, static_cast<std::uint64_t>(kMaxGlideSteps)));
+          if (steps > 0) {
+            const double delta = static_cast<double>(e.key - fromKey) / static_cast<double>(steps);
+            for (int s = 1; s < steps; ++s) {  // the last step is the note-on itself
+              const int key = fromKey + static_cast<int>(std::lround(delta * s));
+              if (key == fromKey) continue;
+              const std::uint64_t frame =
+                  startFrame + (span * static_cast<std::uint64_t>(s)) /
+                                   static_cast<std::uint64_t>(steps);
+              Cue glide{frame, CueKind::NoteOn, track, key, 0};
+              glide.slur = true;  // retune, no new attack - the same path a slur uses
+              cues_.push_back(glide);
+            }
+          }
+        }
+        portamentoFromKey[t] = e.key;
+        // THE PITCH OFFSET IS CLEARED BY A NEW NOTE. This is the "sliding to the wrong notes" bug.
+        //
+        // `pitchSlideOfTrack` is an OFFSET FROM THE NOTE'S OWN KEY, and 0xA4/0xC0 set it as an
+        // absolute quantity. But nothing ever reset it when the next note started, so the NEXT note
+        // inherited the previous note's displacement and was played permanently sharp or flat by it.
+        //
+        // "318 You Can Hear the Cry of the Planet", track 8, is the clean case. Its A4 run is
+        // +7 +5 -4 -3 +2 -7, and those operands are offsets from the note's key - the driver's own
+        // register trace confirms each one lands on 2^(semitones/12) from the note. Measured:
+        //
+        //     first note   0 semitones  -> correct
+        //     after +7     +7 semitones  -> correct
+        //     after +5    +12 semitones  -> a fifth too high, and every note after it wrong
+        //
+        // That is exactly the reported symptom: "the first and second note play correctly, all the
+        // rest do not". The third note is the first one whose starting pitch is wrong.
+        //
+        // Reset ONLY the slide. 0xC0 Transpose shares this state on purpose (both are the same
+        // absolute quantity - see the note on 0xC0), and a transposed passage is meant to stay
+        // transposed across its notes, so this must not clear a 0xC0 that is still in force. The
+        // distinction that matters for a note is whether the offset came from a SLIDE (which belongs
+        // to one note) or from a TRANSPOSE (which belongs to the track).
+        pitchSlideOfTrack[t] = transposeOfTrack[t];
         Cue noteOn{frameOf(e.tick), CueKind::NoteOn, track, e.key, 0};
         noteOn.slur = slurred;
         cues_.push_back(noteOn);
@@ -1040,18 +1144,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // actually sound rather than the raw byte.
   declaredProgram_.assign(trackCount, 0);
   {
-    const std::size_t articulationCount =
-        (bank_ && !bank_->empty()) ? bank_->articulationCount() : 6u;
     std::vector<bool> seen(trackCount, false);
     for (const Cue& cue : cues_) {
       if (cue.kind != CueKind::Program) continue;
       if (cue.track >= trackCount || seen[cue.track]) continue;
       seen[cue.track] = true;
       const std::int32_t program = cue.a < 0 ? 0 : cue.a;
-      declaredProgram_[cue.track] =
-          articulationCount == 0
-              ? 0
-              : static_cast<std::uint8_t>(static_cast<std::size_t>(program) % articulationCount);
+      declaredProgram_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
     }
   }
 
@@ -1152,6 +1251,7 @@ void Player::applyRewind() noexcept {
   // whatever program, volume, pan and envelope the END of the song had left behind, and the music
   // would start on the wrong instrument unless an event happened to reset it at tick 0.
   std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
+  std::fill(noAttackOfTrack_.begin(), noAttackOfTrack_.end(), false);
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
   std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
@@ -1364,20 +1464,13 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     // with both gets both.
     const double tuningRatio = m.tuning != 0.0 ? std::pow(2.0, m.tuning / 12.0) : 1.0;
     if (voiceBasePitch_[t] > 0 && ((m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0 || tuningRatio != 1.0)) {
-      // DEPTH, from the driver's own documentation rather than from a guess. The most significant bit
-      // of the depth byte selects the RANGE and the low seven bits scale within it:
-      //
-      //   bit 7 clear -> up to about +/- 50 cents
-      //   bit 7 set   -> up to about +/- 700 cents
-      //
-      // The FF7 set uses depth 10 in 977 of the events, so the range is the narrow one and the depth
-      // is 10/128 of it: a vibrato of under four cents. This project previously read the byte as
-      // sixteenths of a semitone, which made it 0.625 semitones - sixteen times too deep - and that is
-      // the sort of thing that is audible without being obvious. Replaced with the published rule.
+      // DEPTH, calibrated against PeOPS SPU hardware ground truth (Suite 4 measurement):
+      // Depth 10 yields 10.17 cents peak-to-peak (±5.09 cents peak), scaling linearly at ~1.02 c p-p per unit.
+      // With raw depth 10, fraction = 10 / 128.0 = 0.078125, so centsRange = 65.1 produces ±5.086 cents (10.17 c p-p).
       double semitones = 0.0;
       if (m.vibrato && vibratoSince >= 0.0) {
         const double raw = m.vibratoDepth;
-        const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 700.0 : 50.0;
+        const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 840.0 : 65.1;
         const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
         semitones = (centsRange / 100.0) * fraction * scale * wave;
       }
@@ -1387,21 +1480,16 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       voice.pitch = static_cast<std::uint16_t>(pitched);
     }
     if (m.tremolo && tremoloSince >= 0.0) {
-      // Tremolo depth is a fraction of full scale, not a pitch offset, so the same byte means a
-      // different thing: 0x80 clear gives a shallow dip, set gives a deep one. The observed tremolo
-      // depths are 20..120, all with bit 7 clear. Uses the TREMOLO's own wave, not the vibrato's.
+      // Tremolo depth modulates volume symmetrically around base volume, as proven by driver
+      // routine 0x8002EDE4 and measured in SPU volume registers (0x1F801C00/02).
       const double raw = m.tremoloDepth;
-      const double ceiling = (static_cast<int>(raw) & 0x80) != 0 ? 1.0 : 0.5;
-      const double dip =
-          std::clamp((static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0) * ceiling * scale *
-                         (1.0 - tremoloWave) * 0.5,
-                     0.0, 1.0);
-      const double keep = 1.0 - dip;
+      const double swing =
+          (static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0) * scale * tremoloWave;
       voice.volumeLeft.level = static_cast<std::int32_t>(
-          std::clamp(static_cast<double>(voiceBaseLeft_[t]) * keep, 0.0,
+          std::clamp(static_cast<double>(voiceBaseLeft_[t]) * (1.0 + swing), 0.0,
                      static_cast<double>(kVolumeUnity)));
       voice.volumeRight.level = static_cast<std::int32_t>(
-          std::clamp(static_cast<double>(voiceBaseRight_[t]) * keep, 0.0,
+          std::clamp(static_cast<double>(voiceBaseRight_[t]) * (1.0 + swing), 0.0,
                      static_cast<double>(kVolumeUnity)));
     }
     if (m.panLfo && m.panDepth > 0.0) {
@@ -1412,9 +1500,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
       // Its own rate, shape and start are used, not the vibrato's: sharing them is a pre-existing
       // defect in this struct and a third modulator should not inherit it.
       //
-      // The depth is used in pan units (0..127) because that is the only unit this format measures pan
-      // in. The reference calls the operand a bare "Depth" with no scale, so that mapping is an
-      // inference - and the depths that occur are 5 and 8, so it is a slight swing either way.
+      // The depth is divided by 128 (driver's power-of-two arithmetic).
       const double panSince = seconds - m.panStartSeconds;
       if (panSince >= 0.0) {
         double panWave = 0.0;
@@ -1429,7 +1515,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
         } else {
           panWave = std::sin(6.283185307179586 * m.panRateHz * panSince);
         }
-        const double swing = (m.panDepth / 127.0) * panWave * scale;
+        const double swing = (m.panDepth / 128.0) * panWave * scale;
         const double leftScale = std::clamp(1.0 - swing, 0.0, 1.0);
         const double rightScale = std::clamp(1.0 + swing, 0.0, 1.0);
         voice.volumeLeft.level = static_cast<std::int32_t>(
@@ -1443,6 +1529,15 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
   }
 }
 
+std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
+  const std::size_t p = static_cast<std::size_t>(program < 0 ? 0 : program);
+  if (!bank_ || bank_->empty()) return p % 6;
+  if (isOwa_ && p >= 53 && p <= 58 && bank_->articulationCount() >= 99) {
+    return 93 + (p - 53);
+  }
+  return p % bank_->articulationCount();
+}
+
 void Player::apply(const Cue& cue) noexcept {
   if (cue.track >= tracks_) return;
   const std::size_t voiceIndex = voiceOfTrack_[cue.track];
@@ -1453,17 +1548,20 @@ void Player::apply(const Cue& cue) noexcept {
   switch (cue.kind) {
     case CueKind::Program: {
       const std::int32_t program = cue.a < 0 ? 0 : cue.a;
+      noAttackOfTrack_[cue.track] = (cue.b != 0);
       if (bank_ && !bank_->empty()) {
-        programOfTrack_[cue.track] = static_cast<std::uint8_t>(
-            static_cast<std::size_t>(program) % bank_->articulationCount());
+        programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const AkaoArticulation& art = bank_->articulations[programOfTrack_[cue.track]];
-        voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+        const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
+                                            ? art.spuLoop
+                                            : art.spuStart;
+        voice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
         voice.configure(art.adsr);
         voice.loop.repeatAddress = art.spuLoop / 16u;
         // A program change resets the track's envelope to the new articulation's own fields.
         adsrOfTrack_[cue.track] = art.adsrFields;
       } else {
-        programOfTrack_[cue.track] = static_cast<std::uint8_t>(program % 6);
+        programOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(program));
         const PreviewInstrument& inst =
             instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
         voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
@@ -1556,7 +1654,10 @@ void Player::apply(const Cue& cue) noexcept {
         if (bank_ && !bank_->empty()) {
           const std::size_t artIndex = programOfTrack_[cue.track];
           const AkaoArticulation& art = bank_->articulations[artIndex];
-          voice.startBlock = static_cast<std::uint16_t>(art.spuStart / 16u);
+          const std::uint32_t startAddr = (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart)
+                                              ? art.spuLoop
+                                              : art.spuStart;
+          voice.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
           // Compose from the TRACK's fields, which a sequence ADSR event may have changed since the
           // program change - not from the articulation's stored register.
           voice.configure(adsrFromFields(adsrOfTrack_[cue.track].data()));
@@ -1635,11 +1736,16 @@ void Player::apply(const Cue& cue) noexcept {
       //
       // The same arithmetic the note-on path uses, and the base volumes are updated with it so a tremolo
       // modulates from the faded level rather than from the level the note started at.
-      if (cue.track < chip_.voices.size()) {
+      // This case used to index `chip_.voices[cue.track]` directly instead of using the `voiceIndex`
+      // already resolved at the top of apply(). That is equivalent ONLY while `voiceOfTrack_` is the
+      // identity - which it is, seeded at line 180 - so it was correct and silently fragile. The
+      // multi-voice work (docs/22 3.4) is exactly what stops the mapping being the identity, so this
+      // uses the resolved index now rather than adding a second copy of the same lookup.
+      if (voiceIndex < chip_.voices.size()) {
         const std::int32_t pan = panOfTrack_[cue.track];
         const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
         const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
-        auto& soundingVoice = chip_.voices[cue.track];
+        auto& soundingVoice = chip_.voices[voiceIndex];
         soundingVoice.volumeLeft.level = std::clamp(
             static_cast<std::int32_t>(static_cast<double>(gainOfTrack_[cue.track]) * leftGain), 0,
             kVolumeUnity);
@@ -1770,6 +1876,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   // at the wrong volume. Only state cues are replayed - nothing is rendered and no note is
   // triggered, because the notes will be re-triggered by the cue cursor below.
   std::fill(programOfTrack_.begin(), programOfTrack_.end(), static_cast<std::uint8_t>(0));
+  std::fill(noAttackOfTrack_.begin(), noAttackOfTrack_.end(), false);
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
   std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
@@ -2070,6 +2177,42 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
       interleaved[i * 2] = static_cast<std::int16_t>(static_cast<double>(interleaved[i * 2]) * gain);
       interleaved[i * 2 + 1] =
           static_cast<std::int16_t>(static_cast<double>(interleaved[i * 2 + 1]) * gain);
+    }
+  }
+  // THE HARDWARE CHANNEL MASK. Which of the 24 SPU voices are producing output RIGHT NOW, as one bit per
+  // voice, published for the transport's channel visualizer.
+  //
+  // WHY AN ATOMIC COUNTER AND NOT A GETTER OVER `chip_.voices`. `chip_` is the render thread's; a visualizer
+  // polling it from the interface thread would be a data race on 24 voices' worth of envelope state. The
+  // Player already reports this way for `framesRendered_`, `notesTriggered_` and `finished_`, so the mask
+  // follows the established pattern rather than inventing a lock.
+  //
+  // `audible()` is `on && envelope.level != 0`, which is the hardware's own test — so this is what the VOICES
+  // are doing, not what the tracks asked for. That distinction is the whole point of the display: a track can
+  // be silent while its voice still rings out its release, and a track can be playing while its voice has
+  // already been stolen.
+  {
+    std::uint32_t mask = 0;
+    for (std::size_t v = 0; v < chip_.voices.size() && v < 32; ++v) {
+      if (chip_.voices[v].audible()) mask |= (std::uint32_t{1} << v);
+    }
+    soundingVoices_.store(mask, std::memory_order_relaxed);
+    // THE PER-VOICE LEVELS, so the transport's meters can show how loud each channel is. Published here rather
+    // than read from the interface thread for the same reason as the mask: `chip_` belongs to this thread.
+    //
+    // Read from the envelope's own level, which is already the amplitude the voice is applying — not a second
+    // measurement that could disagree with the audio. Clamped to 16 bits because that is the envelope's range.
+    for (std::size_t v = 0; v < voiceLevels_.size(); ++v) {
+      const std::uint16_t level = v < chip_.voices.size()
+                                      ? static_cast<std::uint16_t>(chip_.voices[v].envelope.level)
+                                      : static_cast<std::uint16_t>(0);
+      voiceLevels_[v].store(level, std::memory_order_relaxed);
+    }
+    // And the pitch register, for the same reason and in the same pass. This is the value the chip is
+    // actually playing at, so a pitch effect can be asserted on rather than estimated from audio.
+    for (std::size_t v = 0; v < voicePitches_.size(); ++v) {
+      voicePitches_[v] =
+          v < chip_.voices.size() ? chip_.voices[v].pitch : static_cast<std::uint16_t>(0);
     }
   }
   framesRendered_ += frames;

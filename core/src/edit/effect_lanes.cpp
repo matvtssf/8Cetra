@@ -80,6 +80,8 @@ const char* effectKindName(EffectKind kind) {
     case EffectKind::Velocity:
       // The name says what it is rather than how it sounds: there is no AKAO effect here to name.
       return "Velocity (Materia)";
+    case EffectKind::SampleOffset:
+      return "Sample Offset";
     case EffectKind::Count:
       break;
   }
@@ -151,11 +153,14 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   tremolo.kind = EffectKind::TremoloDepth;
   EffectLane reverb;
   reverb.kind = EffectKind::ReverbDepth;
+  EffectLane sampleOffset;
+  sampleOffset.kind = EffectKind::SampleOffset;
 
   bool havePan = false;
   bool haveVibrato = false;
   bool haveTremolo = false;
   bool haveReverb = false;
+  bool haveSampleOffset = false;
 
   // The values in force, so a fade knows where it starts.
   int panValue = 64;        // centred, the driver's own default
@@ -239,6 +244,15 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
         haveReverb = true;
         break;
       }
+      case 0xF2:  // ProgramChangeNoAttack (sample offset)
+        addPoint(sampleOffset.points, e, e.tick, 1, 1);
+        haveSampleOffset = true;
+        break;
+      case 0xA1:  // ProgramChange (normal attack)
+        if (haveSampleOffset) {
+          addPoint(sampleOffset.points, e, e.tick, 0, 0);
+        }
+        break;
       default:
         break;
     }
@@ -289,6 +303,7 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
   if (haveVibrato) lanes.push_back(std::move(vibrato));
   if (haveTremolo) lanes.push_back(std::move(tremolo));
   if (haveReverb) lanes.push_back(std::move(reverb));
+  if (haveSampleOffset) lanes.push_back(std::move(sampleOffset));
 
   for (auto& lane : lanes) {
     std::stable_sort(lane.points.begin(), lane.points.end(),
@@ -382,9 +397,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
                                         const NoteVelocities* velocities) {
   // One row per effect, always, so the rack can ADD one as well as switch one off. A rack that listed
   // only what a track already used could never be the place a user reaches to add an effect.
-  const EffectKind kinds[] = {EffectKind::Volume,   EffectKind::Pan,       EffectKind::VibratoDepth,
-                              EffectKind::TremoloDepth, EffectKind::ReverbDepth, EffectKind::PanLfo,
-                              EffectKind::Velocity};
+  const EffectKind kinds[] = {EffectKind::Volume,       EffectKind::Pan,
+                              EffectKind::VibratoDepth, EffectKind::TremoloDepth,
+                              EffectKind::ReverbDepth,  EffectKind::PanLfo,
+                              EffectKind::Velocity,     EffectKind::SampleOffset};
 
   bool panSeen = false;
   bool vibratoOn = false;
@@ -396,6 +412,8 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   bool panLfoOn = false;
   bool panLfoSeen = false;
   bool volumeUsed = false;
+  bool sampleOffsetSeen = false;
+  bool sampleOffsetOn = false;
   if (track < sequence.tracks.size()) {
     for (const Event& e : sequence.tracks[track].events) {
       switch (e.opcode) {
@@ -452,6 +470,13 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
           panLfoOn = false;
           panLfoSeen = true;
           break;
+        case 0xF2:
+          sampleOffsetSeen = true;
+          sampleOffsetOn = true;
+          break;
+        case 0xA1:
+          sampleOffsetOn = false;
+          break;
         default:
           break;
       }
@@ -497,6 +522,10 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
         row.inUse = velocityUsed;
         row.on = velocityUsed;
         break;
+      case EffectKind::SampleOffset:
+        row.inUse = sampleOffsetSeen;
+        row.on = sampleOffsetOn;
+        break;
       case EffectKind::Count:
         break;
     }
@@ -505,7 +534,26 @@ std::vector<EffectRackEntry> effectRack(const Sequence& sequence, std::uint8_t t
   return rows;
 }
 
-std::vector<EffectEvent> effectOnEvents(EffectKind kind) {
+std::uint8_t programInForce(const Sequence& sequence, std::uint8_t track, std::int32_t tick) {
+  std::uint8_t program = 0;
+  if (track >= sequence.tracks.size()) return program;
+  // The events are walked WHOLE rather than stopped at the first one past `tick`: a control event
+  // inserted later by an edit is appended and carries a tick that may not be in file order, and this
+  // answers a question about the model rather than about the byte layout.
+  for (const Event& e : sequence.tracks[track].events) {
+    if (e.tick > tick) continue;
+    if (e.opcode == 0xA1 || e.opcode == 0xF2) {
+      // One operand, and a byte by the format: `operand` is the sign-extended copy of it.
+      program = static_cast<std::uint8_t>(e.operand);
+    } else if (e.opcode == 0xF4) {
+      // OverlayVoiceOn: the PRIMARY voice's program is the one the track then plays with.
+      program = e.raw[0];
+    }
+  }
+  return program;
+}
+
+std::vector<EffectEvent> effectOnEvents(EffectKind kind, int program) {
   std::vector<EffectEvent> events;
   switch (kind) {
     case EffectKind::PanLfo:
@@ -536,13 +584,27 @@ std::vector<EffectEvent> effectOnEvents(EffectKind kind) {
     case EffectKind::Velocity:
       // Velocity is not an event, so there is nothing to insert: its "add" is a drag in its lane.
       break;
+    case EffectKind::SampleOffset:
+      // 0xF2 IS a program change, so its single operand names the articulation. `program` is what the
+      // track already has in force, and re-asserting THAT is the whole point: with a literal 0 this
+      // insert would switch the track to articulation 0 and read as "the instrument changed" rather
+      // than "the same instrument, without its attack".
+      //
+      // A caller that did not look the program up gets NOTHING. Emitting 0xF2 0 instead would be a
+      // different edit than the one requested, and it is audibly different - which is the same reason
+      // VibratoDepth below yields no events rather than invented operands.
+      if (program >= 0) {
+        events.push_back(
+            EffectEvent{0xF2, {static_cast<std::uint8_t>(program), 0, 0}, 1, "ProgramChangeNoAttack"});
+      }
+      break;
     case EffectKind::Count:
       break;
   }
   return events;
 }
 
-std::vector<EffectEvent> effectOffEvents(EffectKind kind) {
+std::vector<EffectEvent> effectOffEvents(EffectKind kind, int program) {
   std::vector<EffectEvent> events;
   switch (kind) {
     case EffectKind::PanLfo:
@@ -556,6 +618,13 @@ std::vector<EffectEvent> effectOffEvents(EffectKind kind) {
       break;
     case EffectKind::TremoloDepth:
       events.push_back(EffectEvent{0xBA, {0, 0, 0}, 0, "TremoloOff"});
+      break;
+    case EffectKind::SampleOffset:
+      // The way back: the same articulation, WITH its attack. Same operand rule, and the same refusal
+      // when the caller did not say which articulation the track is on.
+      if (program >= 0) {
+        events.push_back(EffectEvent{0xA1, {static_cast<std::uint8_t>(program), 0, 0}, 1, "ProgramChange"});
+      }
       break;
     case EffectKind::Volume:
     case EffectKind::Pan:

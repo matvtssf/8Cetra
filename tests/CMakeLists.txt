@@ -53,6 +53,15 @@ target_link_libraries(instrument_model PRIVATE akseq_core)
 target_compile_options(instrument_model PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME instrument_model COMMAND instrument_model)
 
+# The music system driver registry. Fixture-free: it is a table of budgets, channel rules and
+# catalogue keys, and the Song tab prints all of them together. It exists because the user's point was
+# that the SONG's track count and the DRIVER's channel count are DIFFERENT numbers, and one careless edit
+# could quietly collapse them into one.
+add_executable(driver_registry driver_registry.cpp)
+target_link_libraries(driver_registry PRIVATE akseq_core)
+target_compile_options(driver_registry PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME driver_registry COMMAND driver_registry)
+
 # MIDI import/export and SF2 export.
 add_executable(test_midi_sf2 test_midi_sf2.cpp)
 target_link_libraries(test_midi_sf2 PRIVATE akseq_core)
@@ -266,3 +275,8 @@ if(NOT AKSEQ_NO_CHIP)
   add_test(NAME spu_loop_flags COMMAND spu_loop_flags)
   set_tests_properties(spu_loop_flags PROPERTIES SKIP_RETURN_CODE 3)
 endif()
+
+add_executable(test_akao_snes test_akao_snes.cpp)
+target_link_libraries(test_akao_snes PRIVATE akseq_core)
+target_compile_options(test_akao_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME test_akao_snes COMMAND test_akao_snes)

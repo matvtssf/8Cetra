@@ -43,6 +43,7 @@
 #include "akseq/config/settings.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/config/driver.h"
 #include "akseq/midi/midi_io.h"
 #include "akseq/sf2/sf2_export.h"
 #include "akseq/text/encoding.h"
@@ -56,6 +57,11 @@
 #endif
 
 #include <windows.h>
+// THE COMMON CONTROLS, for the New Song dialog's UPDOWN spinner - the platform's own typable value with
+// up/down arrows, which is exactly the control the user described. The library is linked from here the
+// same way winmm is, so the audio workstream's `app/CMakeLists.txt` stays untouched.
+#include <commctrl.h>
+#pragma comment(lib, "comctl32.lib")
 #include <shobjidl.h>
 // DEAD INCLUDE, LEFT IN PLACE. The keyboard's audition USED to write the note to a temporary WAV and
 // play it with `PlaySound`; the comment at `auditionPianoKey` records why that was abandoned (it
@@ -177,8 +183,14 @@ struct AppState {
   std::string namesPath;
   // Mute and solo. Solo is expressed to the Player as "mute everything else" rather than as a second
   // mode, so the Player needs to know one thing and the two controls cannot disagree.
+  //
+  // SOLO IS A SET, NOT ONE TRACK. It was a single `int` until the user asked for "multiple tracks to be
+  // solo'd on both the MML tab and the sequencer tab", and the shape of the field is the whole
+  // difference: with one, every solo control had to CLEAR the previous one, so a second solo silently
+  // un-soloed the first - which is not a limitation anyone chose, it was the data model showing through.
+  // A mask makes "these tracks, and nothing else" representable, which is what a mixer means by solo.
   std::uint64_t mutedMask = 0;
-  int soloTrack = -1;
+  std::uint64_t soloMask = 0;
   // -1 means "no note selected", which is a real state and has to be representable: deleting a note
   // leaves nothing selected, and an unsigned sentinel would silently read as event 0 - the first
   // event of the track - so the next keystroke would edit something the user never pointed at.
@@ -267,6 +279,14 @@ struct AppState {
   // allocated ONCE (in `wWinMain`) and never resized, because the device thread reads it: nothing in a
   // render callback may allocate, and storage the callback can see must outlive every callback.
   int pianoPressedKey = -1;  // the key whose audition is the last one played, drawn as pressed
+  // THE VELOCITY OF A CLICKED KEY, from WHERE on the key it was clicked: "velocity can be triggered
+  // depending on height of key pressed (higher = lighter velocity)" (user). `pianoLastVelocity` is what
+  // the pane reports so the gesture is learnable; `pianoVelocityTop`/`pianoVelocitySpan` are the key
+  // row the paint recorded, so turning a y into a velocity is the same arithmetic the drawing used
+  // rather than a second guess at it.
+  int pianoLastVelocity = 127;
+  int pianoVelocityTop = 0;
+  int pianoVelocitySpan = 1;
   static constexpr int kAuditionSlots = 4;               // slots in rotation
   // ONE SECOND PER SLOT, which IS the note: `auditionPianoKey` renders 96 ticks of a one-note Sequence
   // that carries no Tempo event, so the Player's default tempo applies and 96 ticks at 48 ppqn is two
@@ -309,6 +329,13 @@ struct AppState {
   int waveLoopEnd = -1;
   bool waveLoopRepeat = false;
   int waveStartOffset = -1;  // bytes from the sample section's base, i.e. where the sample begins in it
+  // THE SAMPLE LIST INSIDE THE SAMPLE VIEW, as the paint laid it out. A click is turned into an id from
+  // THESE rectangles, so the sample clicked is the sample drawn - and `sampleListFirst` is what makes a
+  // list scrolled to follow its own selection hit-test correctly.
+  RECT sampleListRect{};
+  int sampleListFirst = 0;
+  int sampleListRows = 0;
+  int sampleListRowHeight = 16;
   // The envelope, sampled ONE 44.1 kHz SAMPLE AT A TIME from chip::spu::Envelope - the engine the audio
   // uses - rather than from a curve of our own. `envKeyOffAt` is the index the key-off was applied at.
   std::vector<std::int32_t> envCurve;
@@ -547,11 +574,80 @@ struct AppState {
   int mmlVisibleRows = 0;
   bool mmlEditing = false;    // the Edit toggle: the pane shows the native editor instead of the view
   std::string mmlEditError;   // the last `fromMml` refusal, shown in the pane rather than swallowed
-  HWND mmlEdit = nullptr;     // the multiline editor, created with the window and hidden until asked
-  HWND mmlScroll = nullptr;   // the vertical scrollbar, same
+  // THE PANE STAYS THE SAME SHAPE WHILE YOU EDIT IT. The user: "it's really not great when someone
+  // clicks Edit and the entire layout changes to a text file. If possible, it would be best to keep the
+  // view exactly the same, and maybe put a red outline around the whole pane." So the EDIT CONTROL IS
+  // GONE from this pane: the view keeps drawing its own characters, the outline turns red, and a caret
+  // is drawn at `mmlCaret`. The one control that stays is the scrollbar, which is also part of the
+  // view's own shape.
+  HWND mmlScroll = nullptr;   // the vertical scrollbar, created with the window
   RECT mmlEditButton{};       // the Edit toggle, top right of the pane
-  RECT mmlApplyButton{};      // Apply / Cancel while editing
+  RECT mmlApplyButton{};      // Apply while editing
   RECT mmlCancelButton{};
+  // THE CARET, as a byte offset into `MmlView::text`. -1 means "not placed", which is a real state:
+  // a caret at 0 would put every keystroke at the start of the document.
+  int mmlCaret = -1;
+  // WHEN A PARSE FAILED, AND WHEN TO STOP FLASHING. The user asked for the outline to FLASH on a
+  // refusal and for the bottom line to say "invalid MML", so the flash needs a clock rather than a
+  // boolean: `mmlInvalidAt` is the tick the refusal happened at and the outline alternates until it
+  // ages out. A boolean would either flash once or flash for ever.
+  unsigned long long mmlInvalidAt = 0;
+  bool mmlFlashOn = false;
+  // The row rectangle of every `#track N` line the last paint drew, so a click on a header can be
+  // turned into a track number. Written by the paint, read by the press - the rule the whole app uses.
+  struct MmlTrackHeader {
+    RECT rect{};
+    int track = -1;  // 0-based, matching the model
+  };
+  std::vector<MmlTrackHeader> mmlTrackHeaders;
+  // THE PLAYHEAD HIGHLIGHT IS THE ONLY ANIMATED THING ON THIS TAB, so the damage it needs is small.
+  // `mmlHighlightRect` is the union of what the last paint highlighted, and the timer invalidates that
+  // instead of the whole pane - see the note at that call site, which is the fix for the reported freeze.
+  RECT mmlHighlightRect{};
+  // WHERE THE CHARACTER GRID IS, as the paint laid it out. The press path turns a click into a line and
+  // a column through THESE, never through its own copy of the geometry: this project has drawn one
+  // rectangle and hit-tested another more than once, and a character cell is exactly the kind of small
+  // offset that is invisible until a user clicks the wrong token.
+  RECT mmlTextRect{};
+  int mmlCellWidth = 7;
+  int mmlLineHeight = 15;
+
+  // --- the Song tab: the song's own identity, its driver and its hardware budget -----------------
+  //
+  // The user asked for both numbers on screen at once, because they are different numbers: "we need to
+  // keep track of both the Track count, and the hardware channel count". `tracks` comes from the
+  // sequence; the channel count and the memory budget come from the DRIVER (`config/driver.h`).
+  std::string driverId = std::string(akseq::config::kDefaultDriverId);
+  // WHAT THE DRIVER DROPDOWN IS SHOWING, or -1 for closed. The list is drawn in the parking area below
+  // the panes, in the client area, so opening it never moves anything that is already on screen.
+  int driverMenuOpen = -1;  // -1 closed, otherwise the index of the item under the pointer
+  bool driverMenuShown = false;
+  RECT driverDownRect{};   // the value button that opens the list
+  RECT driverChangeRect{};
+  RECT driverItemRect[8]{};
+  int driverItemCount = 0;
+  // The two editable fields on the right of the Song tab. Seeded from the tag and the file name, and
+  // kept apart from them: the tag is the file's own word for the song and the field is the user's.
+  std::string songTitleEdit;
+  std::string songFileEdit;
+  int songField = -1;  // -1 none, 0 title, 1 file name
+  std::string songEntry;
+  RECT songFieldRect[2]{};
+  // AN ARAM METER IS A MEASUREMENT, NOT A PROMISE. The bank's sections are counted exactly, and the
+  // sequence's own bytes are added, so the bar cannot claim a number nothing computed. A song over the
+  // hardware's memory is REPORTED and never refused - the user's words: "We should not have limits
+  // (everything should always play back), but we should show hardware limits at the very least."
+  struct AramReading {
+    std::uint64_t samples = 0;   // every collection's sample section
+    std::uint64_t sequence = 0;  // the song's own decoded bytes
+    std::uint64_t driver = 4096; // the driver's own resident code and tables: an ESTIMATE, marked as one
+    std::uint64_t total = 0;
+  };
+  AramReading aram;
+  // The paint's own timing, so a repaint storm is visible as a number rather than felt as a freeze.
+  // Written by the paint; the Song tab shows it only when the debug badge is asked for.
+  unsigned long long paintCount = 0;
+  double lastPaintMs = 0.0;
 };
 
 AppState g_app;
@@ -599,14 +695,31 @@ const char* tagCodePageName() {
 // added to one path only, and the app honoured the `length` tag after an edit and ignored it on load.
 void rebuildFromModel();
 
-// The mask the Player should use: the tracks the user muted, plus - while something is soloed -
-// every other track.
+// The mask the Player should use: the tracks the user muted, plus - while anything is soloed - every
+// track that is NOT soloed.
+//
+// `soloMask == 0` is "nothing is soloed", which is the state the mask says for itself: there is no
+// separate flag to keep in step, and therefore no way for a stale one to leave a song silent.
 [[nodiscard]] std::uint64_t effectiveMuteMask() {
   std::uint64_t mask = g_app.mutedMask;
-  if (g_app.soloTrack >= 0 && g_app.soloTrack < 64) {
-    mask |= ~(std::uint64_t{1} << g_app.soloTrack);
-  }
+  if (g_app.soloMask != 0) mask |= ~g_app.soloMask;
   return mask;
+}
+
+// One track's solo bit, for the three places that ask about it (the arrangement rows, the MML gutter and
+// the keyboard shortcut) so none of them can spell the shift differently.
+[[nodiscard]] bool isTrackSoloed(int track) {
+  return track >= 0 && track < 64 && (g_app.soloMask & (std::uint64_t{1} << track)) != 0;
+}
+
+// Drop solo bits for tracks the song no longer has. A mask can hold a bit for any of 64 tracks while the
+// song has fourteen, and a stale bit is not harmless: it mutes every track that IS in the song, so the
+// song goes silent with no control on screen looking pressed.
+void pruneSoloMask() {
+  const std::size_t tracks = g_app.seq.tracks.size();
+  for (int t = static_cast<int>(tracks); t < 64; ++t) {
+    g_app.soloMask &= ~(std::uint64_t{1} << t);
+  }
 }
 
 // Defined beside the channel list's own fill, below. Declared here because a MUTE changes what the list
@@ -617,6 +730,10 @@ void refreshChannelListIfStale();
 // Pushed to the Player rather than rebuilt. Rebuilding would restart the song, which is the one thing
 // a mute must not do - the user reaches for it while listening.
 void applyMute() {
+  // PRUNED HERE, at the one place every mute and solo control funnels through. A solo bit for a track
+  // the song does not have is not harmless: the mask mutes every track it DOES have, so the song goes
+  // silent while no visible control looks pressed.
+  pruneSoloMask();
   if (g_app.player) g_app.player->setMutedTracks(effectiveMuteMask());
   // The list shows the mute state as an "M " prefix, so it has to be told. This deliberately calls the
   // SAME comparison the playback tick uses rather than refilling the list: one place decides what a row
@@ -795,6 +912,8 @@ COLORREF effectColour(akseq::edit::EffectKind kind) {
       return RGB(226, 176, 96);
     case akseq::edit::EffectKind::ReverbDepth:
       return RGB(120, 200, 232);
+    case akseq::edit::EffectKind::SampleOffset:
+      return RGB(230, 160, 200);
     case akseq::edit::EffectKind::Count:
       break;
   }
@@ -889,34 +1008,45 @@ void buildWaveform() {
   const int count = static_cast<int>(g_app.bank->articulationCount());
   if (g_app.panelSample < 0 || g_app.panelSample >= count) return;
   const auto& art = g_app.bank->articulations[static_cast<std::size_t>(g_app.panelSample)];
-  if (art.spuStart < g_app.bank->spuDest) return;
-  const std::size_t offset = art.spuStart - g_app.bank->spuDest;
-  if (offset >= g_app.bank->samples.size()) return;
+  const auto* coll = g_app.bank->collectionForArticulation(static_cast<std::size_t>(g_app.panelSample));
+  const std::uint8_t* sampleData = coll ? coll->samples.data() : g_app.bank->samples.data();
+  const std::size_t sampleSize = coll ? coll->samples.size() : g_app.bank->samples.size();
+  const std::uint32_t spuDest = coll ? coll->spuDest : g_app.bank->spuDest;
+
+  if (sampleData == nullptr || sampleSize == 0 || art.spuStart < spuDest) return;
+  const std::size_t offset = art.spuStart - spuDest;
+  if (offset >= sampleSize) return;
   g_app.waveStartOffset = static_cast<int>(offset);
 
   // THE WHOLE SAMPLE, not spuStart..spuLoop. The loop is a small part of a sample and the user asked for
   // the whole thing fitted by default; the sample's end is the next articulation's start when one begins
   // after this one, and the end of the section otherwise. Taking spuLoop as the end (which this did) drew
   // only the attack and made every loop invisible.
-  std::size_t end = g_app.bank->samples.size();
-  for (std::size_t i = 0; i < g_app.bank->articulations.size(); ++i) {
-    if (static_cast<int>(i) == g_app.panelSample) continue;
-    const auto& other = g_app.bank->articulations[i];
-    if (other.spuStart <= art.spuStart || other.spuStart < g_app.bank->spuDest) continue;
-    const std::size_t candidate = other.spuStart - g_app.bank->spuDest;
-    if (candidate < end) end = candidate;
+  std::size_t end = sampleSize;
+  if (coll != nullptr) {
+    for (std::size_t i = 0; i < coll->articulations.size(); ++i) {
+      const auto& other = coll->articulations[i];
+      if (other.spuStart <= art.spuStart || other.spuStart < coll->spuDest) continue;
+      const std::size_t candidate = other.spuStart - coll->spuDest;
+      if (candidate < end) end = candidate;
+    }
+  } else {
+    for (std::size_t i = 0; i < g_app.bank->articulations.size(); ++i) {
+      if (static_cast<int>(i) == g_app.panelSample) continue;
+      const auto& other = g_app.bank->articulations[i];
+      if (other.spuStart <= art.spuStart || other.spuStart < g_app.bank->spuDest) continue;
+      const std::size_t candidate = other.spuStart - g_app.bank->spuDest;
+      if (candidate < end) end = candidate;
+    }
   }
 
-  // Decode block by block, and read the LOOP FLAGS from the blocks as they go past. The flag map is
-  // measured: across all 30,201 blocks in this bank, loop-end is set exactly 93 times - one per
-  // articulation, on its last block - and the loop-START bit is set zero times, so the loop begin comes
-  // from the record's `spuLoop` and only the END and the repeat flag come from the blocks.
+  // Decode block by block, and read the LOOP FLAGS from the blocks as they go past.
   akseq::chip::spu::History history;
   std::size_t pos = offset;
   for (; pos + akseq::chip::spu::kBlockBytes <= end && g_app.waveSamples.size() < 4000000;
        pos += akseq::chip::spu::kBlockBytes) {
     akseq::chip::spu::Block block;
-    akseq::chip::spu::decodeBlock(g_app.bank->samples.data() + pos, block, history);
+    akseq::chip::spu::decodeBlock(sampleData + pos, block, history);
     for (const std::int16_t value : block.samples) g_app.waveSamples.push_back(value);
     if (block.loopEnd) {
       // The first end-flagged block at or after the loop start is the loop's end. Everything after it is
@@ -1007,6 +1137,12 @@ void commitOriginEntry() {
 bool saveInstrumentModel();
 void showStatus(std::string text);
 void refreshSidebarList();
+// The Song tab's two fields, defined with the other field committers below `cancelSampleField`.
+void commitSongField();
+void cancelSongField();
+// The ARAM reading, defined beside the MML pane helpers. Declared because the Song tab's paint reads it
+// and the measurement belongs with the model rather than with the drawing.
+[[nodiscard]] AppState::AramReading readAram();
 
 // Commit one of the INSTRUMENT's own fields and write the manifest straight away.
 //
@@ -1088,6 +1224,47 @@ void cancelSampleField() {
   g_app.sampleField = -1;
   g_app.sampleEntry.clear();
   showStatus("sample field abandoned");
+}
+
+// --- the Song tab's own two fields -----------------------------------------------------------------
+//
+// THE TITLE AND THE FILE NAME. The title is the user's word for the song and the file name is what an
+// export will write - which is why the user asked for the second one at all: "This field needs to be
+// editable as in the future when we export, the filename...".
+//
+// NEITHER IS A PSF TAG YET. The tag in the loaded file is the file's own title and is left alone; these
+// two are the document's name inside this application, which is what makes editing the file name a
+// meaningful thing to do before an export exists to use it. Written down plainly here because the
+// alternative - silently rewriting a loaded file's tag - would be an edit to someone else's file.
+//
+// A FILE NAME CANNOT BE EMPTY after a commit: an empty name would make the export write to the folder
+// itself. An empty entry is refused and the previous name stays.
+void commitSongField() {
+  const int field = g_app.songField;
+  g_app.songField = -1;
+  const std::string entry = g_app.songEntry;
+  g_app.songEntry.clear();
+  if (field < 0) return;
+  if (entry.empty()) {
+    showStatus("the name cannot be empty, so it is unchanged");
+    InvalidateRect(g_app.window, nullptr, FALSE);
+    return;
+  }
+  if (field == 0) {
+    g_app.songTitleEdit = entry;
+    showStatus("song title: " + entry);
+  } else {
+    g_app.songFileEdit = entry;
+    showStatus("export file name: " + entry);
+  }
+  InvalidateRect(g_app.window, nullptr, FALSE);
+}
+
+void cancelSongField() {
+  g_app.songField = -1;
+  g_app.songEntry.clear();
+  showStatus("song field abandoned");
+  InvalidateRect(g_app.window, nullptr, FALSE);
 }
 
 // --- the instrument / sample model, and its sidecar -----------------------------------------------
@@ -1335,69 +1512,286 @@ int lineOfOffset(const MmlView& view, std::size_t offset) {
   return static_cast<int>(it - view.lineStarts.begin()) - 1;
 }
 
-// The editor's own text, as UTF-8.
-std::string mmlEditorText() {
-  if (g_app.mmlEdit == nullptr) return {};
-  const int count = GetWindowTextLengthW(g_app.mmlEdit);
-  if (count <= 0) return {};
-  std::wstring wide(static_cast<std::size_t>(count) + 1, L'\0');
-  const int got = GetWindowTextW(g_app.mmlEdit, wide.data(), count + 1);
-  wide.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
-  const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                                        nullptr, 0, nullptr, nullptr);
-  if (bytes <= 0) return {};
-  std::string out(static_cast<std::size_t>(bytes), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), bytes,
-                      nullptr, nullptr);
-  return out;
+// =================================================================================================
+// THE MML PANE'S EDITOR IS THE VIEW ITSELF.
+//
+// The user: "it's really not great when someone clicks Edit and the entire layout changes to a text
+// file. If possible, it would be best to keep the view exactly the same, and maybe put a red outline
+// around the whole pane, to signify that you can edit things. If someone is editing something and it
+// doesn't parse correctly, maybe make the outline of the pane flash and a status message at the bottom
+// state 'invalid MML'."
+//
+// So there is no EDIT control any more. The pane draws the same characters in the same font at the same
+// positions whether it is editing or not, and editing changes exactly three things: the outline turns
+// red, a caret is drawn, and keystrokes are accepted. That is a smaller surface than the old design and
+// it is the one the user asked for.
+//
+// WHY IT ALSO FIXES HALF OF THE FREEZE. The old editor was a real multiline EDIT control sized over the
+// pane; on the tab's own repaint the parent redrew its own text UNDER a child window that had to
+// repaint itself, and the text was handed to the control as a fresh string every time it was opened.
+// Measured (`scratch/bin/diag_mml_edit_cost.exe`): SetWindowTextW on such a control costs 40 ms at
+// 65 KB and 155 ms at 262 KB - a stall on a pane whose document is generated, not loaded.
+// =================================================================================================
+
+// WHERE A CHARACTER OF THE VIEW SITS, in text-row terms: a line index and a column, both from the
+// document's own line table. The caret, a click and the highlight all go through this pair, so the
+// three cannot disagree about where a character is.
+struct MmlCell {
+  int line = -1;
+  int column = -1;
+};
+
+[[nodiscard]] MmlCell mmlCellOfOffset(const MmlView& view, std::size_t offset) {
+  MmlCell cell;
+  if (view.lineStarts.empty()) return cell;
+  cell.line = lineOfOffset(view, offset);
+  if (cell.line < 0) return cell;
+  cell.column = static_cast<int>(offset - view.lineStarts[static_cast<std::size_t>(cell.line)]);
+  return cell;
 }
 
-void leaveMmlEdit(bool apply);
+// THE `#track N` HEADERS, as track numbers, straight from the document. The header lines are the only
+// lines the token emitter writes that begin with `#track`, and the number after it is the track the
+// block belongs to - so the pane can turn a click on a header into a channel gesture without a second
+// model of where the tracks are (the user's request: "The #track headers can be treated like channels").
+[[nodiscard]] int mmlTrackOfLine(const MmlView& view, int line) {
+  if (line < 0 || static_cast<std::size_t>(line + 1) >= view.lineStarts.size()) return -1;
+  const std::size_t begin = view.lineStarts[static_cast<std::size_t>(line)];
+  const std::size_t end = view.lineStarts[static_cast<std::size_t>(line) + 1];
+  if (end <= begin) return -1;
+  const std::string lineText = view.text.substr(begin, end - begin);
+  if (lineText.compare(0, 6, "#track") != 0) return -1;
+  const std::size_t firstDigit = lineText.find_first_of("0123456789");
+  if (firstDigit == std::string::npos) return -1;
+  const long number = std::strtol(lineText.c_str() + firstDigit, nullptr, 10);
+  const int track = static_cast<int>(number) - 1;  // the document is 1-based, the model is not
+  if (track < 0 || track >= static_cast<int>(g_app.seq.tracks.size())) return -1;
+  return track;
+}
 
-// Turn the pane into the editor, seeded with exactly the text the view is showing - the same string
-// whose token spans the highlight uses, so a composer is editing the thing they were looking at.
-void enterMmlEdit() {
-  if (g_app.mmlEdit == nullptr || g_app.seq.tracks.empty()) return;
+// THE TICK A DOCUMENT POSITION SEEKS TO, or -1 when no token covers it.
+//
+// A token is the thing that HAS a tick, and the spans tile each track from its first event to the next
+// token's first event - so the last token of a track has an end but the next token never comes. A click
+// past the final token therefore has no tick to seek to, and says so rather than guessing.
+[[nodiscard]] std::int32_t mmlTickAtOffset(const MmlView& view, std::size_t offset) {
+  std::int32_t best = -1;
+  for (const akseq::mml::MmlTokenSpan& span : view.spans) {
+    if (offset >= span.begin && offset <= span.end) return span.startTick;
+    if (offset < span.begin) break;  // spans are in document order
+    best = span.endTick;
+  }
+  return best >= 0 ? best : -1;
+}
+
+// Validate the document AS IT IS NOW and adopt it only when it is exactly the model.
+//
+// `fromMml` refuses anything that moves a byte, so "valid" here means "this text still describes this
+// song" - which is what makes live validation honest rather than decorative. Returns the model on
+// success and leaves `g_app.mmlEditError` set on refusal.
+void mmlValidateInPlace() {
   const MmlView& view = mmlView();
   if (view.text.empty()) return;
-  SetWindowTextW(g_app.mmlEdit, toWide(view.text).c_str());
-  g_app.mmlEditing = true;
-  g_app.mmlEditError.clear();
-  ShowWindow(g_app.mmlEdit, SW_SHOW);
-  SetFocus(g_app.mmlEdit);
-  InvalidateRect(g_app.window, nullptr, FALSE);
-}
-
-// Apply parses the text back over the CURRENT sequence and its image. It is not a text save: the MML
-// is a view, so accepting the text means adopting the model it describes. `fromMml` refuses anything
-// that would move a byte - an inserted note, a deleted rest, a re-timed duration - because AKAO's
-// loops and jumps are relative offsets and a width change silently invalidates every one after it, so
-// a refusal is shown to the user here rather than swallowed.
-void leaveMmlEdit(bool apply) {
-  if (!apply) {
-    g_app.mmlEditing = false;
-    g_app.mmlEditError.clear();
-    if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
-    InvalidateRect(g_app.window, nullptr, FALSE);
-    return;
-  }
-  const std::string text = mmlEditorText();
-  auto parsed = akseq::mml::fromMml(text, g_app.seq, g_app.flattened);
+  auto parsed = akseq::mml::fromMml(view.text, g_app.seq, g_app.flattened);
   if (!parsed.ok()) {
     g_app.mmlEditError = std::string(akseq::base::codeName(parsed.error.code)) + ": " +
                          parsed.error.detail;
+    // THE FLASH IS DATED, NOT TOGGLED. The paint alternates the outline from this tick, so a refusal
+    // that is still on screen keeps saying so without a second timer.
+    g_app.mmlInvalidAt = GetTickCount64();
+    g_app.mmlFlashOn = true;
+    showStatus(akseq::loc::tr("mml.invalid"));
     InvalidateRect(g_app.window, nullptr, FALSE);
     return;
   }
+  g_app.mmlEditError.clear();
+  g_app.mmlInvalidAt = 0;
   g_app.undo.commit(g_app.seq, "mml edit", g_app.velocities);
   g_app.seq = std::move(parsed.value);
-  g_app.mmlEditing = false;
-  g_app.mmlEditError.clear();
-  if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
   invalidateMmlView();
   rebuildFromModel();
   InvalidateRect(g_app.window, nullptr, FALSE);
 }
+
+// Turn the pane into the editor. NOTHING MOVES: the same document, the same scroll position, the same
+// font, the same rectangles. The caret is placed at the start of the first token so a keystroke has
+// somewhere to go, and the outline is what says the pane is live.
+void enterMmlEdit() {
+  if (g_app.seq.tracks.empty()) return;
+  const MmlView& view = mmlView();
+  if (view.text.empty()) return;
+  g_app.mmlEditing = true;
+  g_app.mmlEditError.clear();
+  g_app.mmlInvalidAt = 0;
+  if (g_app.mmlCaret < 0 || static_cast<std::size_t>(g_app.mmlCaret) > view.text.size()) {
+    g_app.mmlCaret = view.spans.empty() ? 0 : static_cast<int>(view.spans.front().begin);
+  }
+  showStatus(akseq::loc::tr("mml.editing"));
+  InvalidateRect(g_app.window, nullptr, FALSE);
+}
+
+void leaveMmlEdit() {
+  g_app.mmlEditing = false;
+  g_app.mmlEditError.clear();
+  g_app.mmlInvalidAt = 0;
+  // The caret is DROPPED rather than kept: a caret nothing draws is a keystroke that goes somewhere
+  // invisible the next time the pane is opened.
+  g_app.mmlCaret = -1;
+  InvalidateRect(g_app.window, nullptr, FALSE);
+}
+
+// THE DOCUMENT IS THE MODEL'S VIEW, SO EDITING IT MEANS PATCHING THE TEXT *AND* ITS TOKEN SPANS.
+//
+// `toMml` produces the text and the spans in ONE pass, which is what keeps the highlight from being a
+// second opinion about where a token is. A keystroke changes the text without changing the model, so
+// the spans have to be shifted by the same delta - and the tick each span carries has to stay with it,
+// because the tick is a fact about the MUSIC and the offsets are facts about the TEXT.
+//
+// The two things are recovered separately, both from the text itself:
+//   * the SPANS, by re-walking the document the way `toMml` walks it - for each `#track N` line, the
+//     non-blank characters of that track's block are exactly the token printed at the matching index,
+//     because the text between two tokens is always whitespace the emitter wrote;
+//   * the TICKS, by taking the one thing the ORIGINAL document still owns: the order of its ticks. A
+//     change can move characters, but not the sequence of tick values a track's tokens carry, so the
+//     original run is re-paired with the new extents in order.
+//
+// A structural edit is refused by `fromMml` before this every time - inserting a token moves a byte and
+// that is what the width rule forbids - so this only ever shifts positions. The fallback when the two
+// disagree is to drop the highlight rather than draw a wrong one.
+bool mmlPatchText(int caret, char insert, bool isInsert) {
+  MmlView& view = g_mmlView;
+  if (view.text.empty()) return false;
+  if (caret < 0 || static_cast<std::size_t>(caret) > view.text.size()) return false;
+
+  // The original ticks per track, in document order.
+  std::vector<std::vector<std::int32_t>> ticksPerTrack(g_app.seq.tracks.size());
+  for (const akseq::mml::MmlTokenSpan& span : view.spans) {
+    if (span.track < 0 || span.track >= static_cast<int>(ticksPerTrack.size())) continue;
+    ticksPerTrack[static_cast<std::size_t>(span.track)].push_back(span.startTick);
+  }
+
+  if (isInsert) {
+    view.text.insert(view.text.begin() + caret, insert);
+  } else {
+    view.text.erase(view.text.begin() + caret);
+  }
+  view.lineStarts.clear();
+  view.lineStarts.push_back(0);
+  for (std::size_t i = 0; i < view.text.size(); ++i) {
+    if (view.text[i] == '\n') view.lineStarts.push_back(i + 1);
+  }
+
+  std::vector<akseq::mml::MmlTokenSpan> spans;
+  std::vector<std::size_t> tokensSeen(g_app.seq.tracks.size(), 0);
+  int track = -1;
+  std::size_t lineBegin = 0;
+  while (lineBegin < view.text.size()) {
+    std::size_t lineEnd = view.text.find('\n', lineBegin);
+    if (lineEnd == std::string::npos) lineEnd = view.text.size();
+    const std::string_view line(view.text.data() + lineBegin, lineEnd - lineBegin);
+    if (line.size() >= 6 && line.compare(0, 6, "#track") == 0) {
+      const std::size_t digit = line.find_first_of("0123456789");
+      track = digit == std::string_view::npos
+                  ? -1
+                  : static_cast<int>(std::strtol(line.data() + digit, nullptr, 10)) - 1;
+      if (track >= 0 && track < static_cast<int>(tokensSeen.size())) {
+        tokensSeen[static_cast<std::size_t>(track)] = 0;
+      }
+      lineBegin = lineEnd + 1;
+      // The block runs until the next `#track` line.
+      while (lineBegin < view.text.size()) {
+        std::size_t blockEnd = view.text.find('\n', lineBegin);
+        if (blockEnd == std::string::npos) blockEnd = view.text.size();
+        const std::string_view candidate(view.text.data() + lineBegin, blockEnd - lineBegin);
+        if (candidate.size() >= 6 && candidate.compare(0, 6, "#track") == 0) break;
+        std::size_t at = 0;
+        while (at < candidate.size()) {
+          if (candidate[at] == ' ' || candidate[at] == '\t') {
+            ++at;
+            continue;
+          }
+          std::size_t stop = at;
+          while (stop < candidate.size() && candidate[stop] != ' ' && candidate[stop] != '\t') ++stop;
+          if (track >= 0 && track < static_cast<int>(ticksPerTrack.size())) {
+            const auto& ticks = ticksPerTrack[static_cast<std::size_t>(track)];
+            std::size_t& index = tokensSeen[static_cast<std::size_t>(track)];
+            // The tick this token carries comes from the track's own run, in order. Once the run is
+            // exhausted the token has no tick, and it is dropped rather than given a made-up one.
+            if (index < ticks.size()) {
+              akseq::mml::MmlTokenSpan span;
+              span.track = track;
+              span.startTick = ticks[index];
+              span.endTick = span.startTick + 1;
+              span.begin = lineBegin + at;
+              span.end = lineBegin + stop;
+              spans.push_back(span);
+            }
+            ++index;
+          }
+          at = stop;
+        }
+        lineBegin = blockEnd + 1;
+      }
+      continue;
+    }
+    lineBegin = lineEnd + 1;
+  }
+
+  // The end tick rule `toMml` uses: a token is current until a LATER tick appears in its own track.
+  for (std::size_t i = 0; i < spans.size(); ++i) {
+    std::int32_t boundary = g_app.seq.tracks[static_cast<std::size_t>(spans[i].track)].endTick;
+    for (std::size_t j = i + 1; j < spans.size(); ++j) {
+      if (spans[j].track != spans[i].track) continue;
+      if (spans[j].startTick > spans[i].startTick) {
+        boundary = spans[j].startTick;
+        break;
+      }
+    }
+    spans[i].endTick = boundary > spans[i].startTick ? boundary : spans[i].startTick + 1;
+  }
+  view.spans = std::move(spans);
+  g_app.mmlCaret = isInsert ? caret + 1 : caret;
+  return true;
+}
+
+// --- the ARAM reading ------------------------------------------------------------------------------
+//
+// "We need to have an ARAM meter that shows track memory usage. Very important for song playback. We
+// should not have limits (everything should always play back), but we should show hardware limits at
+// the very least." (user)
+//
+// WHAT IS MEASURED AND WHAT IS ESTIMATED, because a meter that mixes the two silently is a meter that
+// lies:
+//   * the SAMPLE figure is exact - it is the sum of every collection's own section, the bytes that are
+//     copied into sound RAM (`AkaoSampleCollection::sampleSize`), and it is what actually occupies ARAM;
+//   * the SEQUENCE figure is exact too - the decoded event bytes the song carries;
+//   * the DRIVER figure is an ESTIMATE and is labelled as one on screen. The FF7 driver's own resident
+//     code and tables are not in the PSF body this application reads (they live in the game's EXE), so
+//     inventing a precise number would be worse than saying "estimate". 4 KiB is one page, which is the
+//     granularity a real driver's scratch and voice tables occupy.
+[[nodiscard]] AppState::AramReading readAram() {
+  AppState::AramReading reading;
+  if (g_app.bank) {
+    for (const auto& collection : g_app.bank->collections) {
+      reading.samples += collection.sampleSize;
+    }
+    // A bank with no collections vector (an older path, or a hand-built bank) still has its primary
+    // section, and reporting zero for it would claim the samples are free.
+    if (reading.samples == 0) reading.samples = g_app.bank->sampleSize;
+  }
+  // The song's own bytes: every operand and opcode of every event the decoder produced. This is the
+  // part of the sequence that has to be resident, and it is the number that grows with a longer song.
+  std::uint64_t events = 0;
+  for (const auto& track : g_app.seq.tracks) {
+    for (const auto& event : track.events) {
+      events += 1 + event.operandBytes;
+    }
+  }
+  reading.sequence = events;
+  reading.total = reading.samples + reading.sequence + reading.driver;
+  return reading;
+}
+
 
 WNDPROC g_listOldProc = nullptr;
 
@@ -1588,7 +1982,7 @@ bool loadSong(int index) {
     g_app.trackPan[t] = -1;
   }
   g_app.mutedMask = 0;
-  g_app.soloTrack = -1;
+  g_app.soloMask = 0;
   g_app.flattened = program.value.image;  // kept for the export's overlay
   g_app.selectedTrack = -1;
   g_app.statusMessage.clear();
@@ -1605,6 +1999,17 @@ bool loadSong(int index) {
   // tag after any edit and ignored it on load. A duplicated initialiser does not stay equal to its
   // original, and the symptom was a transport reading 02:34 for a song that declares 4:19.
   rebuildFromModel();
+  // THE SONG TAB'S TWO FIELDS ARE SEEDED FROM THE FILE: the title from the tag (the file's own word for
+  // the song) and the file name from the file's name, without its extension - that is the name an export
+  // would write, so it starts as the name it was read from.
+  g_app.songTitleEdit = g_app.songTitle.empty() ? file.filename().string() : g_app.songTitle;
+  g_app.songFileEdit = file.stem().string() + ".minipsf";
+  g_app.songField = -1;
+  g_app.songEntry.clear();
+  g_app.driverMenuOpen = -1;
+  // The ARAM meter is measured, not guessed, and it is measured HERE because this is the one place the
+  // bank and the sequence are both final.
+  g_app.aram = readAram();
   g_app.dirty = false;  // a freshly loaded song has no edits to export
   return true;
 }
@@ -1642,24 +2047,19 @@ void layoutSidebar(HWND hwnd) {
       std::max(static_cast<int>(rc.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
 
   if (g_app.sidebarTab == 0) {
-    // THE SONGS TAB: the FOLDER BUTTON and the file list, both BELOW the header that names the song, and
-    // the list deliberately SHORT rather than filling the column.
+    // THE SONGS TAB: the FOLDER BUTTON, NEW SONG and the file list, all in the SIDEBAR COLUMN - and the
+    // song's own detail pane then has the whole body.
     //
-    // Both used to be wrong. The list started at y=10, which is inside the header, so it sat under the
-    // pane that names the song; and the folder control was a bar pinned to the bottom of the sidebar, as
-    // far from the songs it chooses as the column allows. The rectangles are set HERE, in layout, rather
-    // than while painting - this project has paid more than once for drawing one rectangle and
-    // hit-testing another.
+    // The list and the buttons used to share the body with the detail pane, which left the detail pane
+    // half a window wide and the two buttons floating above it. The list belongs in the column with the
+    // tabs that choose it; the detail pane is a form, and a form wants sheetWidth.
     ShowWindow(g_app.list, SW_SHOW);
-    const int bodyLeft = kSidebarWidth + 12;
     const int buttonTop = kHeaderHeight + 8;
-    g_app.folderRect = RECT{bodyLeft, buttonTop, bodyLeft + 190, buttonTop + 28};
-    g_app.newSongRect = RECT{bodyLeft + 190 + 8, buttonTop, bodyLeft + 190 + 8 + 120, buttonTop + 28};
+    g_app.folderRect = RECT{12, buttonTop, 12 + 150, buttonTop + 28};
+    g_app.newSongRect = RECT{12 + 156, buttonTop, kSidebarWidth - 12, buttonTop + 28};
     const int listTop = buttonTop + 28 + 10;
-    const int mid = kSidebarWidth + (static_cast<int>(rc.right) - kSidebarWidth) / 2;
-    const int width = std::max(mid - kSidebarWidth - 20, 80);
     const int listHeight = std::min(std::max(bottom - listTop, 60), 300);
-    SetWindowPos(g_app.list, nullptr, bodyLeft, listTop, width, listHeight,
+    SetWindowPos(g_app.list, nullptr, 12, listTop, kSidebarWidth - 24, listHeight,
                  SWP_NOZORDER | SWP_NOACTIVATE);
     return;
   }
@@ -1805,6 +2205,7 @@ akseq::config::Settings currentSettings(HWND hwnd) {
   s.arrangementZoom = g_app.arrangementZoom;
   if (g_app.player) s.loop = g_app.player->looping();
   s.reverbWet = g_app.reverbWet;
+  s.driver = g_app.driverId;
 
   // The NORMAL placement, not the current rectangle: saving a maximized window's rect would restore
   // it maximized-sized but un-maximized, which is how a window ends up larger than the screen.
@@ -2205,8 +2606,13 @@ bool rackWriteEffectEvents(akseq::edit::EffectKind kind, bool on) {
     showStatus("select a channel first");
     return false;
   }
+  // SampleOffset is 0xF2, and 0xF2 IS a program change: its operand is the articulation. The rack has
+  // to name the program the track is already on, or "start at the loop point" silently becomes "switch
+  // this track to articulation 0" - which is what it wrote while the operand was a literal zero.
+  const int program = akseq::edit::programInForce(
+      g_app.seq, static_cast<std::uint8_t>(track), static_cast<std::int32_t>(g_app.playTick));
   const std::vector<akseq::edit::EffectEvent> events =
-      on ? akseq::edit::effectOnEvents(kind) : akseq::edit::effectOffEvents(kind);
+      on ? akseq::edit::effectOnEvents(kind, program) : akseq::edit::effectOffEvents(kind, program);
   if (events.empty()) {
     showStatus(on ? "this effect cannot be added here: the format has no single event that adds it"
                   : "this effect has no off event - an absolute level is not a switch");
@@ -2830,7 +3236,7 @@ void importMidi(HWND owner) {
     g_app.trackPan[t] = -1;
   }
   g_app.mutedMask = 0;
-  g_app.soloTrack = -1;
+  g_app.soloMask = 0;
   g_app.selectedTrack = 0;
   g_app.scrollX = 0;
   g_app.scrollY = 0;
@@ -2846,8 +3252,25 @@ void importMidi(HWND owner) {
              std::to_string(g_app.seq.noteCount) + " notes)");
 }
 
+// THE NEW SONG DIALOG.
+//
+// The user asked for two things here: the driver list (already present) and a CHANNEL COUNT the user can
+// type with up/down arrows - "when someone clicks 'New Song', they can choose a channel count with a
+// typable value and up/down arrow".
+//
+// THE COUNT IS TRACKS, NOT CHANNELS, and the label says so. A song with more tracks than the driver has
+// voices still plays, because the driver allocates; the two numbers are different things and the Song
+// tab shows both.
+//
+// The list is DRIVEN BY THE REGISTRY (`akseq::config::drivers()`), not by a literal array in this
+// dialog: the dialog used to carry its own copy of the driver names, which is how a list of "available
+// drivers" drifts from the list the rest of the application believes in. The registry's first entry is
+// the one this build implements, and every other entry says what it is.
 struct NewSongDialogState {
   HWND combo = nullptr;
+  HWND tracks = nullptr;   // the typable count: an EDIT with an UPDOWN spinner beside it
+  HWND spin = nullptr;
+  int selectedTracks = 16;
   bool selected = false;
 };
 
@@ -2862,58 +3285,101 @@ static LRESULT CALLBACK NewSongDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
       HFONT font = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
 
-      HWND lbl = CreateWindowExW(0, L"STATIC", L"Select output music system driver:",
-                                 WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 16, 360, 20,
+      HWND lbl = CreateWindowExW(0, L"STATIC", L"Output music system driver:",
+                                 WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 14, 360, 20,
                                  hwnd, nullptr, cs->hInstance, nullptr);
       SendMessageW(lbl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
       HWND combo = CreateWindowExW(
           0, L"COMBOBOX", L"",
-          WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST, 20, 44, 345, 200,
+          WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST, 20, 36, 380, 220,
           hwnd, reinterpret_cast<HMENU>(101), cs->hInstance, nullptr);
       SendMessageW(combo, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
       state->combo = combo;
-
-      const wchar_t* drivers[] = {
-          L"Final Fantasy IV (Future Date)",
-          L"Final Fantasy V (Future Date)",
-          L"Final Fantasy VI (Future Date)",
-          L"Chrono Trigger (Future Date)",
-          L"Final Fantasy VII",
-          L"Final Fantasy VIII (Future Date)"
-      };
-
-      for (int i = 0; i < 6; ++i) {
-        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(drivers[i]));
+      // EVERY DRIVER IN THE REGISTRY, with its status beside it, and the CURRENT one preselected. The
+      // dialog does not decide what is playable: it shows what the registry says and refuses the rest.
+      int currentIndex = 0;
+      const auto all = akseq::config::drivers();
+      for (std::size_t i = 0; i < all.size(); ++i) {
+        std::wstring text = toWide(std::string(akseq::loc::tr(all[i].title)));
+        text += L"   ";
+        text += toWide(std::string(akseq::loc::tr(akseq::config::driverStatusKey(all[i].status))));
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
+        if (all[i].status == akseq::config::DriverStatus::Current) currentIndex = static_cast<int>(i);
       }
-      // Final Fantasy VII is index 4
-      SendMessageW(combo, CB_SETCURSEL, 4, 0);
+      SendMessageW(combo, CB_SETCURSEL, currentIndex, 0);
+
+      HWND countLabel = CreateWindowExW(0, L"STATIC", L"Track count:", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                        20, 74, 120, 20, hwnd, nullptr, cs->hInstance, nullptr);
+      SendMessageW(countLabel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+
+      HWND tracks = CreateWindowExW(
+          WS_EX_CLIENTEDGE, L"EDIT", L"16",
+          WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_LEFT | ES_AUTOHSCROLL, 142, 72, 70, 24,
+          hwnd, reinterpret_cast<HMENU>(102), cs->hInstance, nullptr);
+      SendMessageW(tracks, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+      state->tracks = tracks;
+
+      // THE UP/DOWN ARROWS. The user asked for "a typable value and up/down arrow", and this is the
+      // platform's own spinner: the edit stays typeable and the arrows step it, so neither gesture is
+      // taken away by the other. The range is the format's own - a track count is bounded by the AKAO
+      // track-allocation mask, and 64 is a generous ceiling that no real song approaches.
+      HWND spin = CreateWindowExW(0, UPDOWN_CLASSW, L"",
+                                  WS_CHILD | WS_VISIBLE | UDS_ALIGNRIGHT | UDS_ARROWKEYS |
+                                      UDS_SETBUDDYINT | UDS_NOTHOUSANDS,
+                                  0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(103), cs->hInstance,
+                                  nullptr);
+      SendMessageW(spin, UDM_SETBUDDY, reinterpret_cast<WPARAM>(tracks), 0);
+      SendMessageW(spin, UDM_SETRANGE32, 1, 64);
+      SendMessageW(spin, UDM_SETPOS32, 0, 16);
+      state->spin = spin;
+
+      HWND note = CreateWindowExW(
+          0, L"STATIC",
+          L"Tracks are the song's own parts. The driver's voice count is a hardware limit and is shown "
+          L"on the Song tab.",
+          WS_CHILD | WS_VISIBLE | SS_LEFT, 20, 100, 380, 34, hwnd, nullptr, cs->hInstance, nullptr);
+      SendMessageW(note, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
       HWND btnOk = CreateWindowExW(
           0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-          180, 88, 85, 26, hwnd, reinterpret_cast<HMENU>(IDOK), cs->hInstance, nullptr);
+          215, 140, 85, 26, hwnd, reinterpret_cast<HMENU>(IDOK), cs->hInstance, nullptr);
       SendMessageW(btnOk, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
 
       HWND btnCancel = CreateWindowExW(
           0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-          280, 88, 85, 26, hwnd, reinterpret_cast<HMENU>(IDCANCEL), cs->hInstance, nullptr);
+          315, 140, 85, 26, hwnd, reinterpret_cast<HMENU>(IDCANCEL), cs->hInstance, nullptr);
       SendMessageW(btnCancel, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+      SetFocus(tracks);
       return 0;
     }
     case WM_COMMAND: {
       int id = LOWORD(wParam);
       if (id == IDOK) {
-        int sel = static_cast<int>(SendMessageW(state->combo, CB_GETCURSEL, 0, 0));
-        if (sel == 4) {  // Final Fantasy VII
-          state->selected = true;
-          DestroyWindow(hwnd);
-        } else {
-          MessageBoxW(hwnd,
-                      L"This music system driver is planned for a future date.\nOnly Final Fantasy VII is currently available.",
-                      L"Music System Driver", MB_OK | MB_ICONINFORMATION);
+        const int sel = static_cast<int>(SendMessageW(state->combo, CB_GETCURSEL, 0, 0));
+        const auto all = akseq::config::drivers();
+        if (sel < 0 || sel >= static_cast<int>(all.size())) return 0;
+        if (all[static_cast<std::size_t>(sel)].status != akseq::config::DriverStatus::Current) {
+          // A DRIVER THAT IS NOT IMPLEMENTED IS REFUSED WITH A REASON, from the registry's own status -
+          // never silently accepted as if it worked.
+          const std::string message =
+              std::string(akseq::loc::tr(all[static_cast<std::size_t>(sel)].title)) + " is " +
+              std::string(akseq::loc::tr(
+                  akseq::config::driverStatusKey(all[static_cast<std::size_t>(sel)].status))) +
+              ".\nOnly " + std::string(akseq::loc::tr(akseq::config::defaultDriver().title)) +
+              " is currently available.";
+          MessageBoxW(hwnd, toWide(message).c_str(), L"Music System Driver",
+                      MB_OK | MB_ICONINFORMATION);
+          return 0;
         }
+        BOOL translated = FALSE;
+        const UINT value = GetDlgItemInt(hwnd, 102, &translated, FALSE);
+        state->selectedTracks = translated ? std::clamp(static_cast<int>(value), 1, 64) : 16;
+        state->selected = true;
+        DestroyWindow(hwnd);
         return 0;
-      } else if (id == IDCANCEL) {
+      }
+      if (id == IDCANCEL) {
         DestroyWindow(hwnd);
         return 0;
       }
@@ -2927,11 +3393,14 @@ static LRESULT CALLBACK NewSongDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
   }
   return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
-
-void createNewSong() {
+void createNewSong(int trackCount) {
   g_app.seq = akseq::codec::akao::Sequence{};
   g_app.seq.ppqn = akseq::codec::akao::kPpqn;
-  g_app.seq.tracks.resize(16);
+  g_app.seq.reverbType = 1;  // Studio Small (standard FF7 reverb preset)
+  // THE COUNT COMES FROM THE DIALOG, and it is the SONG's part count rather than the driver's voice
+  // count - the two are different numbers and the Song tab shows both. Clamped rather than
+  // trusted: a dialog is not the only thing that can call this.
+  g_app.seq.tracks.resize(static_cast<std::size_t>(std::clamp(trackCount, 1, 64)));
 
   // Initialize track 0 with default tempo (120 BPM)
   akseq::codec::akao::Event tempo;
@@ -2943,6 +3412,37 @@ void createNewSong() {
   tempo.raw = {static_cast<std::uint8_t>(period & 0xFF),
                static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
   g_app.seq.tracks[0].events.push_back(tempo);
+
+  // Enable reverb on track 0 (0xC2 ReverbOn + 0xEA ReverbDepth 10240)
+  akseq::codec::akao::Event revOn;
+  revOn.tick = 0;
+  revOn.opcode = 0xC2;
+  revOn.category = akseq::codec::akao::Category::Control;
+  revOn.mnemonic = "ReverbOn";
+  g_app.seq.tracks[0].events.push_back(revOn);
+
+  akseq::codec::akao::Event revDepth;
+  revDepth.tick = 0;
+  revDepth.opcode = 0xEA;
+  revDepth.category = akseq::codec::akao::Category::Control;
+  revDepth.mnemonic = "ReverbDepth";
+  revDepth.operand = 10240;
+  revDepth.raw = {0x00, 0x28, 0};
+  g_app.seq.tracks[0].events.push_back(revDepth);
+
+  // Initialize track 0 with default piano program (regular piano #52)
+  akseq::codec::akao::Event pc;
+  pc.tick = 0;
+  pc.opcode = 0xA1;
+  pc.category = akseq::codec::akao::Category::Control;
+  pc.mnemonic = "ProgramChange";
+  int defaultPiano = 52;
+  if (const auto* inst = g_app.instruments.instrumentForGm(0, 0)) {
+    defaultPiano = inst->program;
+  }
+  pc.operand = defaultPiano;
+  pc.raw[0] = static_cast<std::uint8_t>(defaultPiano & 0xFF);
+  g_app.seq.tracks[0].events.push_back(pc);
 
   // Ensure bank is loaded if not already
   if (!g_app.bank) {
@@ -2960,19 +3460,28 @@ void createNewSong() {
 
   buildInstrumentModel();
 
-  g_app.songTitle = "New Song";
-  g_app.songTitleRaw = "New Song";
+  // A NEW SONG'S NAME IS TRANSLATED, and the two fields are seeded from it - the title the user sees and
+  // the file name an export would write, which start as the same word with the extension the format
+  // uses. The tag and the file name stay SEPARATE fields because they are separate facts.
+  const std::string newName = akseq::loc::tr("song.new.name");
+  g_app.songTitle = newName;
+  g_app.songTitleRaw = newName;
+  g_app.songTitleEdit = newName;
+  g_app.songFileEdit = newName + ".minipsf";
+  g_app.songField = -1;
+  g_app.songEntry.clear();
+  g_app.driverMenuOpen = -1;
   g_app.playbackSeconds = 180.0;
   g_app.fadeSeconds = 10.0;
   g_app.current = -1;
-  g_app.sourcePath = g_app.folder / "New Song.minipsf";
+  g_app.sourcePath = g_app.folder / toWide(g_app.songFileEdit);
 
   for (int t = 0; t < 64; ++t) {
     g_app.trackGain[t] = -1;
     g_app.trackPan[t] = -1;
   }
   g_app.mutedMask = 0;
-  g_app.soloTrack = -1;
+  g_app.soloMask = 0;
   g_app.selectedTrack = 0;
   g_app.loaded = true;
   g_app.dirty = false;
@@ -3008,8 +3517,10 @@ void onNewSong(HWND owner) {
 
   RECT rcOwner{};
   GetWindowRect(owner, &rcOwner);
-  const int w = 400;
-  const int h = 160;
+  const int w = 440;
+  // TALL ENOUGH FOR ITS OWN CONTENT. The dialog gained a track-count row and a note about what a track
+  // is; a dialog sized for the controls it used to have is how a control ends up half off the bottom.
+  const int h = 220;
   const int x = rcOwner.left + (rcOwner.right - rcOwner.left - w) / 2;
   const int y = rcOwner.top + (rcOwner.bottom - rcOwner.top - h) / 2;
 
@@ -3034,7 +3545,7 @@ void onNewSong(HWND owner) {
   SetFocus(owner);
 
   if (state.selected) {
-    createNewSong();
+    createNewSong(state.selectedTracks);
   }
 }
 
@@ -3387,17 +3898,20 @@ const char* const kGmPatchNames[128] = {
 // The gesture is unchanged (vertical drag, half a unit per pixel, plus typing a number and the up/down
 // keys), because that part worked and a knob is a knob: what the value IS has not changed, only how it is
 // shown and grabbed.
-void drawKnob(HDC target, const RECT& box, const char* label, int value, int maxValue, bool active,
-              bool typing, const std::string& entry) {
-  // The knob fills its box: a circle small enough to look like a bullet is not a control anyone aims at.
-  // The knob's own box is 62 wide, so the radius takes almost all of the width minus the value/label rows.
+//
+// NO LABEL AND NO FRAME. The label is drawn by the CALLER in the row above - the user asked for the ADSR
+// letters above the knobs - and the squares that used to sit around every knob are gone: "There are
+// squares around the knobs, let's lose those." What remains is the dial, its ring of ticks, its needle,
+// its hub and its value, all inside the box the caller gives, so the box IS the clickable rectangle.
+void drawKnob(HDC target, const RECT& box, int value, int maxValue, bool active, bool typing,
+              const std::string& entry) {
   const int cx = (box.left + box.right) / 2;
-  const int cy = box.top + 21;
-  const int radius = std::max(std::min((static_cast<int>(box.right) - static_cast<int>(box.left)) / 2 - 4,
-                                       21),
+  const int radius = std::max(std::min((static_cast<int>(box.right) - static_cast<int>(box.left)) / 2 - 2,
+                                       22),
                               8);
-  // THE VALUE ARC FIRST, as a ring of ticks: it is what makes the position readable at a glance, and it is
-  // drawn under the face so the needle sweeps over it.
+  // The dial sits at the top of the box and the value fills the row beneath it, so the caller's rectangle
+  // is exactly what the press path tests and the knob is exactly what is drawn in it.
+  const int cy = box.top + radius + 3;
   const int ticks = 11;
   for (int i = 0; i < ticks; ++i) {
     const double fraction = static_cast<double>(i) / static_cast<double>(ticks - 1);
@@ -3406,7 +3920,6 @@ void drawKnob(HDC target, const RECT& box, const char* label, int value, int max
     const int y0 = cy + static_cast<int>(std::lround(std::sin(a) * (radius + 3)));
     const int x1 = cx + static_cast<int>(std::lround(std::cos(a) * (radius + 6)));
     const int y1 = cy + static_cast<int>(std::lround(std::sin(a) * (radius + 6)));
-    // The lit ticks are the ones the knob has passed, so the setting is legible from the ring alone.
     const bool lit = fraction <= static_cast<double>(value) /
                                      static_cast<double>(maxValue > 0 ? maxValue : 1);
     HPEN tick = CreatePen(PS_SOLID, 2,
@@ -3430,8 +3943,6 @@ void drawKnob(HDC target, const RECT& box, const char* label, int value, int max
   FrameRect(target, &rim, ring);
   DeleteObject(ring);
 
-  // The indicator sweeps 270 degrees, from 7:30 round to 4:30, which is the convention every hardware
-  // knob follows and the reason a knob reads faster than a bar.
   const double span = static_cast<double>(maxValue > 0 ? value : 0) /
                       static_cast<double>(maxValue > 0 ? maxValue : 1);
   const double angle = (135.0 + 270.0 * std::clamp(span, 0.0, 1.0)) * 3.14159265358979323846 / 180.0;
@@ -3443,7 +3954,6 @@ void drawKnob(HDC target, const RECT& box, const char* label, int value, int max
   LineTo(target, tipX, tipY);
   SelectObject(target, oldNeedle);
   DeleteObject(needle);
-  // The spindle, so the needle reads as a pointer on a dial rather than a scratch across the face.
   HBRUSH hub = CreateSolidBrush(active ? RGB(255, 236, 170) : RGB(190, 220, 255));
   RECT hubRect{cx - 2, cy - 2, cx + 3, cy + 3};
   FillRect(target, &hubRect, hub);
@@ -3456,12 +3966,8 @@ void drawKnob(HDC target, const RECT& box, const char* label, int value, int max
     std::snprintf(text, sizeof(text), "%d", value);
   }
   SetTextColor(target, active ? RGB(255, 236, 186) : RGB(198, 210, 232));
-  RECT valueRect{box.left, cy + radius + 1, box.right, cy + radius + 15};
-  DrawTextW(target, toWide(text).c_str(), -1, &valueRect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-
-  SetTextColor(target, active ? RGB(214, 226, 250) : RGB(126, 138, 162));
-  RECT labelRect{box.left, box.bottom - 14, box.right, box.bottom};
-  DrawTextW(target, toWide(label).c_str(), -1, &labelRect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  RECT valueRect{box.left, cy + radius + 3, box.right, box.bottom};
+  DrawTextW(target, toWide(text).c_str(), -1, &valueRect, DT_CENTER | DT_SINGLELINE | DT_TOP);
 }
 
 // --- the keyboard ---------------------------------------------------------------------------------
@@ -3473,7 +3979,7 @@ void drawKnob(HDC target, const RECT& box, const char* label, int value, int max
 // key is marked and labelled. A key that serves nothing is left plain and says so when clicked, which is
 // the honest answer for an instrument with no sample assigned.
 constexpr int kPianoFirstKey = 21;
-// A real piano's range, and the width of the rectangle array the paint fills. One number for both, so the
+// A real piano's range, and the sheetWidth of the rectangle array the paint fills. One number for both, so the
 // loop that draws the keys and the array that stores them cannot disagree.
 constexpr int kPianoKeyCount = 88;
 // The array that stores the drawn keys lives on AppState, which is declared above this constant and so
@@ -3546,7 +4052,7 @@ static_assert(AppState::kPianoKeysDrawn == kPianoKeyCount,
 //   * the device thread reads only the slot the atomic `auditionSlot` names, and keeps its own cursor;
 //   * the writer picks a slot that is neither the active one nor the one the device thread last reported,
 //     so it can never write what is being read.
-void auditionPianoKey(int program, int key) {
+void auditionPianoKey(int program, int key, int velocity) {
   if (!g_app.bank || g_app.bank->empty()) {
     showStatus(akseq::loc::tr("keyboard.nobank"));
     return;
@@ -3560,6 +4066,11 @@ void auditionPianoKey(int program, int key) {
   const std::string sampleName = g_app.instruments.empty()
                                      ? g_app.instrumentNames.find(sample)
                                      : g_app.instruments.labelForSample(sample);
+  // THE VELOCITY THE CLICK ASKED FOR, clamped to what a note can be. 0 is not a quiet note in this
+  // model, it is a note that does not sound, so the floor is 1 - the same rule the velocity lane uses.
+  velocity = std::clamp(velocity, akseq::edit::NoteVelocities::kMin,
+                        akseq::edit::NoteVelocities::kMax);
+  g_app.pianoLastVelocity = velocity;
 
   // A ONE-NOTE SEQUENCE: select the sample, then play the key. `0xA1` is the ProgramChange the cue builder
   // turns into CueKind::Program, and its operand IS the articulation index - so asking for the sample by
@@ -3599,12 +4110,23 @@ void auditionPianoKey(int program, int key) {
   track.reachedEnd = true;
   one.tracks.push_back(std::move(track));
 
+  // THE VELOCITY IS APPLIED THE SAME WAY THE SEQUENCER'S VELOCITY LANE APPLIES IT, through the one
+  // function that owns that arithmetic - so a key clicked quietly here sounds the same as a note dragged
+  // quiet in the lane. The sequence handed to the Player is the RENDER-ONLY expansion; `one` itself is
+  // never touched, and nothing here is ever exported.
+  akseq::edit::NoteVelocities auditionVelocity;
+  Sequence toPlay = one;
+  if (velocity != akseq::edit::NoteVelocities::kDefault) {
+    auditionVelocity.set(0, 1, velocity);  // note event offset 1: see `note.offset` above
+    toPlay = akseq::edit::expandVelocityForPlayback(one, auditionVelocity);
+  }
+
   akseq::play::PlayerOptions options;
   options.sampleRate = kSampleRate;
   options.bank = g_app.bank;
   options.image = g_app.flattened;
   options.loop = false;
-  akseq::play::Player player(one, options);
+  akseq::play::Player player(toPlay, options);
   const std::size_t rendered = AppState::kAuditionSlotFrames;
   g_app.auditionScratch.assign(rendered * 2, 0);
   player.render(g_app.auditionScratch.data(), rendered);
@@ -3663,6 +4185,28 @@ void auditionPianoKey(int program, int key) {
 
 // THE KEYBOARD PANE. Drawn, hit-tested and played from one description of the keyboard, so the key a
 // click lands on is the key that is drawn.
+//
+// THE USER'S THREE COMPLAINTS ABOUT IT, and what each became:
+//
+//   "Fix the keyboard (it's broken it doesn't look like a keyboard. The black keys are extending to the
+//    bottom..."  -> every key now ends at the SAME baseline, which is what makes a keyboard a keyboard.
+//    The white keys are one long row and the black keys are SHORTER, drawn over the top of it.
+//
+//   "...and I'm not sure what the green lines are."  -> they were gone before this round; nothing here
+//    draws a line on a key. What is left on a key is its sample NUMBER.
+//
+//   "If they're velocity, then velocity can be triggered depending on height of key pressed (higher =
+//    lighter velocity)."  -> the click's HEIGHT is the velocity, and the readout says the number. See
+//    `velocityAtKeyY`.
+//
+// AND THE ASSIGNMENT IS A NUMBER. For FF7 one sample serves the whole keyboard, so a coloured band per
+// key was a legend for a fact that never varied; the user asked for the number instead: "The sample list
+// will show the number of the highlighted sample, the keys on the keyboard will show that number for
+// which keys the sample is assigned to."
+//
+// WHICH SAMPLE A KEY PLAYS IS THE MODEL'S ANSWER, not this function's: `sampleForPianoKey` resolves the
+// instrument's assigned samples and picks the nearest by its own unity key, which is the rule a
+// multisample has always used. FF4-7's one-to-one assignment makes that the single sample for every key.
 int drawKeyboardPane(HDC target, const RECT& pane, int program) {
   int y = drawPane(target, pane, "pane.keyboard", RGB(226, 214, 170));
   const int left = pane.left + 10;
@@ -3671,88 +4215,107 @@ int drawKeyboardPane(HDC target, const RECT& pane, int program) {
   const bool drum = instrument != nullptr && instrument->kind == akseq::config::InstrumentKind::Drum;
   const bool hasSamples = instrument != nullptr && !instrument->samples.empty();
 
-  // The note names are the piano's own shorthand and are not translated, for the reason the GM names are
-  // not: they are labels of a fixed musical system.
-  const int keyTop = y + 14;
-  const int keyHeight = 46;
-  const int width = std::max(right - left, 1);
+  // THE KEYS, ALL ENDING ON ONE BASELINE.
+  const int keyTop = y + 2;
+  const int keyHeight = 86;                     // the white keys: the full depth of the keyboard
+  const int blackHeight = keyHeight * 62 / 100;  // the black keys: SHORTER, sitting on the white keys
+  const int baseline = keyTop + keyHeight;
+  const int gridTop = keyTop + keyHeight + 6;   // the assignment row, below the keys
+  const int gridHeight = 18;
+  const int sheetWidth = std::max(right - left, 1);
+  // The key row, recorded for the click-to-velocity mapping: a y inside it becomes a velocity in the
+  // press path, from the SAME geometry the keys are drawn with.
+  g_app.pianoVelocityTop = keyTop;
+  g_app.pianoVelocitySpan = keyHeight;
+
+  // The white keys first, edge to edge, so there is never a gap between two of them.
+  g_app.pianoKeyCount = 0;
   for (int i = 0; i < kPianoKeyCount; ++i) {
     const int key = kPianoFirstKey + i;
-    const int x0 = left + width * i / kPianoKeyCount;
-    const int x1 = std::max(left + width * (i + 1) / kPianoKeyCount, x0 + 1);
-    const bool black = isBlackKey(key);
-    const int top = black ? keyTop + 26 : keyTop;
-    const int height = black ? keyHeight - 26 : keyHeight;
-    RECT box{x0, top, x1, top + height};
+    if (isBlackKey(key)) continue;
+    const int x0 = left + sheetWidth * i / kPianoKeyCount;
+    const int x1 = std::max(left + sheetWidth * (i + 1) / kPianoKeyCount, x0 + 1);
+    RECT box{x0, keyTop, x1, baseline};
     g_app.pianoKeyRect[i] = box;
-    // IT HAS TO READ AS A PIANO FIRST, AND AS AN ASSIGNMENT SECOND. The white keys are near-white and the
-    // black keys near-black whatever is assigned - tinting the whole key by sample turned the keyboard
-    // into a bar chart. The ASSIGNMENT is the band across the head of each key instead, and the band's
-    // colour is the sample that serves the key, so a multisample instrument shows its zones along the
-    // strip while the keyboard still reads as a keyboard.
-    const int serving = hasSamples ? sampleForPianoKey(program, key) : -1;
-    const COLORREF white = RGB(226, 230, 238);
-    const COLORREF blackFace = RGB(26, 28, 34);
-    COLORREF face = black ? blackFace : white;
-    if (key == g_app.pianoPressedKey) face = RGB(255, 214, 120);
+    COLORREF face = key == g_app.pianoPressedKey ? RGB(255, 224, 150) : RGB(226, 230, 238);
     HBRUSH brush = CreateSolidBrush(face);
     FillRect(target, &box, brush);
     DeleteObject(brush);
-    if (serving >= 0) {
-      // Three hues, cycled by sample id, so a zone boundary is visible without a legend.
-      const COLORREF band = (serving % 3 == 0)   ? RGB(126, 186, 255)
-                            : (serving % 3 == 1) ? RGB(138, 216, 170)
-                                                 : RGB(240, 168, 130);
-      RECT strip{box.left + 1, box.top + 1, box.right - 1, box.top + (black ? 5 : 7)};
-      if (strip.bottom > strip.top && strip.right > strip.left) {
-        HBRUSH bandBrush = CreateSolidBrush(band);
-        FillRect(target, &strip, bandBrush);
-        DeleteObject(bandBrush);
-      }
-    }
-    HBRUSH edge = CreateSolidBrush(black ? RGB(12, 14, 18) : RGB(96, 102, 116));
+    HBRUSH edge = CreateSolidBrush(RGB(96, 102, 116));
     FrameRect(target, &box, edge);
     DeleteObject(edge);
-    // C is labelled in every octave, so the user can find a register without counting keys.
-    if (key % 12 == 0) {
-      SetTextColor(target, black ? RGB(200, 206, 220) : RGB(40, 44, 54));
-      RECT label{box.left, box.bottom - 13, box.right, box.bottom - 1};
-      char text[8];
-      std::snprintf(text, sizeof(text), "C%d", key / 12 - 1);
-      DrawTextW(target, toWide(text).c_str(), -1, &label, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-    }
+  }
+  // Then the black keys OVER them, which is the order a real keyboard is stacked in - and the reason a
+  // click on a black key must be tested before the white key underneath it.
+  for (int i = 0; i < kPianoKeyCount; ++i) {
+    const int key = kPianoFirstKey + i;
+    if (!isBlackKey(key)) continue;
+    const int x0 = left + sheetWidth * i / kPianoKeyCount;
+    const int x1 = std::max(left + sheetWidth * (i + 1) / kPianoKeyCount, x0 + 1);
+    RECT box{x0, keyTop, x1, keyTop + blackHeight};
+    g_app.pianoKeyRect[i] = box;
+    COLORREF face = key == g_app.pianoPressedKey ? RGB(180, 140, 60) : RGB(24, 26, 32);
+    HBRUSH brush = CreateSolidBrush(face);
+    FillRect(target, &box, brush);
+    DeleteObject(brush);
+    HBRUSH edge = CreateSolidBrush(RGB(10, 12, 16));
+    FrameRect(target, &box, edge);
+    DeleteObject(edge);
   }
   g_app.pianoKeyCount = kPianoKeyCount;
 
-  // The serving sample's own key is marked and NAMED: that is where the sample sounds at the pitch it was
-  // recorded at, and it is the one key on the strip that means something by itself.
-  if (hasSamples) {
-    for (const int id : instrument->samples) {
-      const akseq::config::Sample* sample = g_app.instruments.sampleById(id);
-      const int unity = sample != nullptr ? sample->unityKey : 72;
-      if (unity < kPianoFirstKey || unity >= kPianoFirstKey + kPianoKeyCount) continue;
-      const int i = unity - kPianoFirstKey;
-      const RECT& box = g_app.pianoKeyRect[i];
-      HPEN marker = CreatePen(PS_SOLID, 2, RGB(255, 236, 150));
-      HGDIOBJ old = SelectObject(target, marker);
-      MoveToEx(target, box.left + 1, keyTop + keyHeight - 1, nullptr);
-      LineTo(target, box.right - 1, keyTop + keyHeight - 1);
-      SelectObject(target, old);
-      DeleteObject(marker);
-      const std::string name =
-          g_app.instruments.empty() ? g_app.instrumentNames.find(id)
-                                    : g_app.instruments.labelForSample(id);
-      char label[96];
-      std::snprintf(label, sizeof(label), "%s  u%d", name.empty() ? "?" : name.c_str(), unity);
-      SetTextColor(target, RGB(255, 236, 150));
-      RECT text{box.left - 60, keyTop + keyHeight + 1, box.left + 60, keyTop + keyHeight + 15};
-      DrawTextW(target, toWide(label).c_str(), -1, &text,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  // C is labelled in every octave, so the user can find a register without counting keys.
+  for (int i = 0; i < kPianoKeyCount; ++i) {
+    const int key = kPianoFirstKey + i;
+    if (key % 12 != 0 || isBlackKey(key)) continue;
+    const RECT& box = g_app.pianoKeyRect[i];
+    SetTextColor(target, RGB(60, 66, 80));
+    RECT label{box.left, baseline - 16, box.right, baseline - 2};
+    char text[8];
+    std::snprintf(text, sizeof(text), "C%d", key / 12 - 1);
+    DrawTextW(target, toWide(text).c_str(), -1, &label, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  }
+
+  // THE ASSIGNMENT ROW: the sample NUMBER under each key it serves, which is exactly what the user asked
+  // for. A number rather than a colour, because the number is the thing the sample list shows too.
+  {
+    RECT strip{left, gridTop, right, gridTop + gridHeight};
+    HBRUSH sb = CreateSolidBrush(RGB(18, 21, 28));
+    FillRect(target, &strip, sb);
+    DeleteObject(sb);
+    HBRUSH sr = CreateSolidBrush(RGB(40, 47, 61));
+    FrameRect(target, &strip, sr);
+    DeleteObject(sr);
+    if (hasSamples) {
+      for (int i = 0; i < kPianoKeyCount; ++i) {
+        const int key = kPianoFirstKey + i;
+        // A BLACK KEY HAS NO CELL OF ITS OWN: its sample is the one its white neighbours take, and
+        // drawing the same number three times inside one octave is noise rather than information.
+        if (isBlackKey(key)) continue;
+        const int serving = sampleForPianoKey(program, key);
+        const int x0 = left + sheetWidth * i / kPianoKeyCount;
+        const int x1 = std::max(left + sheetWidth * (i + 1) / kPianoKeyCount, x0 + 1);
+        if (serving < 0) continue;
+        char text[12];
+        std::snprintf(text, sizeof(text), "%d", serving);
+        // The sample the panel is showing is emphasised, so the list and the keyboard agree about which
+        // one is being read.
+        SetTextColor(target, serving == g_app.panelSample ? RGB(255, 226, 150) : RGB(150, 190, 240));
+        RECT cell{x0, gridTop, x1, gridTop + gridHeight};
+        DrawTextW(target, toWide(text).c_str(), -1, &cell,
+                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        // And the numbers are separated, so a five-digit run of adjacent samples is still readable.
+        RECT sep{x1 - 1, gridTop + 3, x1, gridTop + gridHeight - 3};
+        HBRUSH sb2 = CreateSolidBrush(RGB(40, 47, 61));
+        FillRect(target, &sep, sb2);
+        DeleteObject(sb2);
+      }
     }
   }
 
-  // THE READOUT, one line, so the strip is never a puzzle: what is selected, and what a click will do.
-  y = keyTop + keyHeight + 17;
+  // THE READOUT: what the keyboard is showing, and what a click will do - including the velocity, which
+  // is why the line exists: a control whose gesture is invisible is a control nobody uses.
+  y = gridTop + gridHeight + 4;
   std::string line;
   if (instrument == nullptr) {
     line = akseq::loc::tr("instrument.nomodel");
@@ -3763,12 +4326,30 @@ int drawKeyboardPane(HDC target, const RECT& pane, int program) {
     // where the kit lives rather than an invented key map.
     line = akseq::loc::tr("keyboard.drum", {{"count", std::to_string(instrument->samples.size())}});
   } else {
-    line = akseq::loc::tr("keyboard.hint",
-                          {{"count", std::to_string(instrument->samples.size())}});
+    line = akseq::loc::tr("keyboard.hint", {{"count", std::to_string(instrument->samples.size())}});
   }
   SetTextColor(target, RGB(150, 162, 186));
-  RECT readout{pane.left + 10, y, pane.right - 10, y + 15};
+  RECT readout{left, y, right, y + 15};
   DrawTextW(target, toWide(line).c_str(), -1, &readout,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+  y += 16;
+
+  // THE VELOCITY LINE, and it reports the value a click at the LAST pressed height would give - so the
+  // gesture can be learned by doing rather than by being told. "higher = lighter velocity" (user).
+  if (hasSamples) {
+    SetTextColor(target, RGB(126, 138, 162));
+    RECT v{left, y, right, y + 15};
+    DrawTextW(target,
+              toWide(akseq::loc::tr("keyboard.velocity",
+                                    {{"velocity", std::to_string(g_app.pianoLastVelocity)}})).c_str(),
+              -1, &v, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    y += 16;
+  }
+  // The driver's own channel rule, stated where the samples are: "in this driver each track sounds on
+  // its own channel" is the explanation the user asked for beside the assignment.
+  SetTextColor(target, RGB(122, 134, 158));
+  RECT rule{left, y, right, y + 15};
+  DrawTextW(target, toWide(akseq::loc::tr("keyboard.one.to.one")).c_str(), -1, &rule,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
   return y + 17;
 }
@@ -3792,9 +4373,9 @@ void drawEnvelopeGraph(HDC target, const RECT& box, const std::vector<std::int32
   FrameRect(target, &box, edge);
   DeleteObject(edge);
 
-  const int width = static_cast<int>(box.right) - static_cast<int>(box.left);
+  const int sheetWidth = static_cast<int>(box.right) - static_cast<int>(box.left);
   const int height = static_cast<int>(box.bottom) - static_cast<int>(box.top);
-  if (width <= 4 || height <= 4 || curve.empty()) {
+  if (sheetWidth <= 4 || height <= 4 || curve.empty()) {
     SetTextColor(target, RGB(108, 116, 134));
     RECT none = box;
     DrawTextW(target, toWide(akseq::loc::tr("instrument.env.none")).c_str(), -1, &none,
@@ -3816,8 +4397,8 @@ void drawEnvelopeGraph(HDC target, const RECT& box, const std::vector<std::int32
   // monotonic within a segment, so the first sample describes the segment's shape without the smear a
   // min/max envelope would give.
   HBRUSH ink = CreateSolidBrush(RGB(150, 210, 160));
-  for (int c = 0; c < width; ++c) {
-    const std::size_t at = curve.size() * static_cast<std::size_t>(c) / static_cast<std::size_t>(width);
+  for (int c = 0; c < sheetWidth; ++c) {
+    const std::size_t at = curve.size() * static_cast<std::size_t>(c) / static_cast<std::size_t>(sheetWidth);
     if (at >= curve.size()) break;
     const int level = static_cast<int>(std::clamp(curve[at], 0, akseq::chip::spu::kEnvelopeMax));
     const int py = box.bottom - 2 - level * (height - 6) / akseq::chip::spu::kEnvelopeMax;
@@ -3827,7 +4408,7 @@ void drawEnvelopeGraph(HDC target, const RECT& box, const std::vector<std::int32
   DeleteObject(ink);
 
   if (keyOffAt > 0 && keyOffAt < curve.size()) {
-    const int kx = box.left + static_cast<int>(static_cast<long long>(keyOffAt) * width /
+    const int kx = box.left + static_cast<int>(static_cast<long long>(keyOffAt) * sheetWidth /
                                                static_cast<long long>(curve.size()));
     HBRUSH key = CreateSolidBrush(RGB(255, 140, 140));
     RECT line{kx, box.top + 1, kx + 1, box.bottom - 1};
@@ -3854,16 +4435,36 @@ void drawEnvelopeGraph(HDC target, const RECT& box, const std::vector<std::int32
 
 // --- the sample view ------------------------------------------------------------------------------
 //
-// "the sample view is nice but it should be the very top and meta data below". The picture comes first
-// inside this pane and every number it has sits underneath it, in the order a person reads them.
+// THE USER'S RESTRUCTURE, in their words:
+//
+//   "There's a sample list on the left column, I'm wondering if it's better to put it in the Sample View.
+//    Reduce the Sample View to be a much smaller waveform view to the right column of that pane, then the
+//    left column can be the samples listed, highlighted samples can be the sample used in the instrument."
+//
+//   "The sample list will show the number of the highlighted sample, the keys on the keyboard will show
+//    that number for which keys the sample is assigned to."
+//
+//   "Sample Details needs to go. It's basically just a repeat of what's in the Samples tab."
+//
+// So the pane is TWO COLUMNS:
+//
+//   LEFT   the bank's samples, listed in full, with the number the keyboard shows; a click selects one.
+//          Below the list, the selected sample's own NAME / SOURCE / GM fields - which is what the
+//          removed SAMPLE DETAILS pane used to hold, kept because they are the user's documentation and
+//          they belong beside the list they describe.
+//   RIGHT  a smaller waveform, with its loop markers and zoom controls, and the addresses under it.
+//
+// WHICH IS SELECTED IS THE MODEL'S ANSWER, not a second selection: `g_app.sampleSelected` is what the
+// sidebar's list and this pane's list both set, so the keyboard's emphasised number, the waveform and
+// the fields can never describe three different samples.
 int drawSampleViewPane(HDC target, const RECT& pane, int selected,
-                                     const akseq::play::AkaoArticulation& art) {
+                       const akseq::play::AkaoArticulation& art) {
   int y = drawPane(target, pane, "pane.sample", RGB(150, 210, 240));
   const int left = pane.left + 10;
   const int right = pane.right - 10;
+  const int bottom = pane.bottom - 8;
 
-  // The headings ABOVE the waveform are one line: which sample, and what it is called. Everything else
-  // - addresses, loop, length - goes below the picture, where it does not push the picture down.
+  // THE HEADINGS ABOVE BOTH COLUMNS: which sample is being shown, and what it is called.
   const std::string sampleLabel = g_app.instruments.empty()
                                       ? g_app.instrumentNames.find(selected)
                                       : g_app.instruments.labelForSample(selected);
@@ -3876,11 +4477,120 @@ int drawSampleViewPane(HDC target, const RECT& pane, int selected,
   DrawTextW(target, toWide(head).c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
   y += 18;
 
-  // THE TWO LINES BELOW THE WAVEFORM RESERVE THEIR SPACE FIRST, so the waveform is sized by what is left
-  // rather than the lines being pushed off the bottom of the pane by a tall sample.
+  // --- the two columns -------------------------------------------------------------------------
+  const int gap = 10;
+  const int totalWidth = std::max(right - left, 120);
+  const int listW = std::clamp(totalWidth * 42 / 100, 200, totalWidth - 220);
+  const int waveLeft = left + listW + gap;
+
+  // ================= LEFT COLUMN: THE SAMPLES, THEN THE SELECTED ONE'S FIELDS =================
+  const int fieldsH = 3 * (14 + 22) + 6;  // name, source and GM patch, each with its own label row
+  RECT list{pane.left + 4, y, left + listW, bottom - fieldsH - 8};
+  if (list.bottom > list.top) {
+    HBRUSH lb = CreateSolidBrush(RGB(17, 20, 26));
+    FillRect(target, &list, lb);
+    DeleteObject(lb);
+    HBRUSH lr = CreateSolidBrush(RGB(46, 54, 70));
+    FrameRect(target, &list, lr);
+    DeleteObject(lr);
+
+    drawSubHeading(target, list.left + 6, list.top + 2, list.right - 6,
+                   akseq::loc::tr("pane.samples").c_str());
+    const int rowTop = list.top + 18;
+    const int rowH = 16;
+    const int rows = std::max((static_cast<int>(list.bottom) - rowTop - 2) / rowH, 1);
+    const int count = g_app.instruments.empty()
+                          ? static_cast<int>(g_app.bank ? g_app.bank->articulationCount() : 0)
+                          : static_cast<int>(g_app.instruments.samples.size());
+    // THE LIST SCROLLS WITH THE SELECTION, so a sample reached from the sidebar's own list is VISIBLE
+    // here too - a list that does not follow its own selection is a list nobody trusts.
+    int first = 0;
+    if (selected >= 0 && selected >= rows) first = selected - rows + 1;
+    g_app.sampleListFirst = first;
+    g_app.sampleListRows = rows;
+    g_app.sampleListRect = RECT{list.left + 1, rowTop, list.right - 1, list.bottom - 1};
+    g_app.sampleListRowHeight = rowH;
+    for (int row = 0; row < rows; ++row) {
+      const int id = first + row;
+      if (id >= count) break;
+      const std::string name = g_app.bank && id < static_cast<int>(g_app.bank->articulationCount())
+                                   ? g_app.instruments.labelForSample(id)
+                                   : std::string();
+      RECT item{list.left + 1, rowTop + row * rowH, list.right - 1, rowTop + (row + 1) * rowH};
+      if (id == selected) {
+        HBRUSH sel = CreateSolidBrush(RGB(44, 58, 82));
+        FillRect(target, &item, sel);
+        DeleteObject(sel);
+      }
+      // THE NUMBER FIRST, because it is the number the keyboard shows.
+      char text[192];
+      std::snprintf(text, sizeof(text), "%3d  %s", id, name.c_str());
+      SetTextColor(target, id == selected ? RGB(255, 226, 150) : RGB(190, 200, 218));
+      RECT cell = item;
+      cell.left += 6;
+      DrawTextW(target, toWide(text).c_str(), -1, &cell,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    if (first + rows < count) {
+      char more[96];
+      std::snprintf(more, sizeof(more), "%s",
+                    akseq::loc::tr("sample.list.more",
+                                   {{"hidden", std::to_string(count - first - rows)}}).c_str());
+      SetTextColor(target, RGB(120, 132, 156));
+      RECT r{list.left + 6, list.bottom - 15, list.right - 6, list.bottom - 1};
+      DrawTextW(target, toWide(more).c_str(), -1, &r,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+  }
+
+  // --- the selected sample's own fields, which the removed SAMPLE DETAILS pane used to hold -------
+  {
+    const int fieldLeft = left;
+    const int fieldW = std::max(listW - 4, 140);
+    const char* const labels[3] = {"instrument.samplename", "instrument.source", "instrument.gmpatch"};
+    const akseq::config::Sample* sample =
+        g_app.instruments.empty() ? nullptr : g_app.instruments.sampleById(selected);
+    const std::string values[3] = {
+        sample != nullptr ? sample->name : std::string(),
+        sample != nullptr ? sample->source : std::string(),
+        sample != nullptr ? gmPatchText(sample->generalMidiPatch, false) : std::string(),
+    };
+    int fy = bottom - fieldsH - 2;
+    for (int field = 0; field < 3; ++field) {
+      RECT label{fieldLeft, fy, fieldLeft + fieldW, fy + 14};
+      SetTextColor(target, RGB(122, 134, 158));
+      DrawTextW(target, toWide(akseq::loc::tr(labels[field])).c_str(), -1, &label,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      RECT box{fieldLeft, fy + 14, fieldLeft + fieldW, fy + 14 + 22};
+      g_app.sampleFieldRect[field] = box;
+      const bool active = g_app.sampleField == field;
+      HBRUSH bg = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(20, 23, 30));
+      FillRect(target, &box, bg);
+      DeleteObject(bg);
+      HBRUSH rim = CreateSolidBrush(active ? RGB(120, 210, 160) : RGB(48, 56, 72));
+      FrameRect(target, &box, rim);
+      DeleteObject(rim);
+      std::string shown =
+          (active && !g_app.sampleEntry.empty()) ? g_app.sampleEntry
+          : values[field].empty()                ? std::string("-")
+                                                 : values[field];
+      if (active) shown += "|";
+      SetTextColor(target, active ? RGB(255, 226, 150) : RGB(198, 208, 226));
+      RECT fr = box;
+      fr.left += 5;
+      DrawTextW(target, toWide(shown).c_str(), -1, &fr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      fy += 14 + 22 + 2;
+    }
+  }
+
+  // ================= RIGHT COLUMN: THE SMALLER WAVEFORM =================
+  const int waveRight = right;
+  // The two readout lines reserve their space first, so the waveform is sized by what is left.
   const int readoutHeight = 17 * 2;
-  RECT wave{left, y, right, std::max(static_cast<int>(pane.bottom) - 8 - readoutHeight, y + 50)};
+  RECT wave{waveLeft, y, waveRight, std::max(static_cast<int>(pane.bottom) - 8 - readoutHeight, y + 40)};
   if (wave.right < wave.left) wave.right = wave.left;
+  if (wave.bottom < wave.top) wave.bottom = wave.top;
   g_app.adsrWaveRect = wave;
   HBRUSH wb = CreateSolidBrush(RGB(14, 16, 21));
   FillRect(target, &wave, wb);
@@ -4038,55 +4748,108 @@ int drawSampleViewPane(HDC target, const RECT& pane, int selected,
                 akseq::loc::tr(kind).c_str(), g_app.waveSamples.size(),
                 akseq::loc::tr("instrument.samples.count").c_str());
   SetTextColor(target, g_app.waveLoopEnd >= 0 ? RGB(196, 216, 240) : RGB(150, 158, 176));
-  RECT ir{left, y, right, y + 16};
+  RECT ir{waveLeft, y, waveRight, y + 16};
   DrawTextW(target, toWide(info).c_str(), -1, &ir, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
   y += 17;
 
   char pitch[192];
-  std::snprintf(pitch, sizeof(pitch), "%s %d    %s %+d ct    %s A%d D%d S%d s%d R%d",
+  std::snprintf(pitch, sizeof(pitch), "%s %d    %s %+d ct",
                 akseq::loc::tr("instrument.unity").c_str(), art.unityKey,
-                akseq::loc::tr("instrument.finetune").c_str(), art.fineTuneCents,
-                akseq::loc::tr("instrument.adsrraw").c_str(), art.adsrFields[0], art.adsrFields[1],
-                art.adsrFields[2], art.adsrFields[3], art.adsrFields[4]);
+                akseq::loc::tr("instrument.finetune").c_str(), art.fineTuneCents);
   SetTextColor(target, RGB(150, 158, 176));
-  RECT pr{left, y, right, y + 16};
+  RECT pr{waveLeft, y, waveRight, y + 16};
   DrawTextW(target, toWide(pitch).c_str(), -1, &pr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
   return y + 17;
 }
-
 // --- the envelope ---------------------------------------------------------------------------------
 //
 // FOUR KNOBS AND THE GRAPH OF WHAT THEY DO. The graph is the chip's own envelope generator run for this
 // register (see `buildEnvelopeCurve`), so the picture cannot disagree with the sound - and it is rebuilt
 // on every knob move, including mid-drag, which is the defect the user reported: "The Envelope does not
 // update when ADSR is played with".
+//
+// THE USER'S THREE CHANGES, all of them about the arrangement rather than the values:
+//   * "You do have an ADSR label under the value. How about we put the ADSR labels above the knobs?"
+//     -> the letter is drawn in its own row ABOVE each knob, and the knob draws only its value.
+//   * "There are squares around the knobs, let's lose those." -> the frame is gone; the knob's own ring
+//     of ticks is what shows its range.
+//   * "Reduce the ADSR envelope view on the right and let's keep some open space for other options we
+//     need to put here." -> the graph takes a bounded share of the sheetWidth and the room to its right is
+//     given to the sample's own raw fields, which had no home after SAMPLE DETAILS was removed.
 int drawEnvelopePane(HDC target, const RECT& pane, const akseq::play::AkaoArticulation& art) {
   int y = drawPane(target, pane, "pane.envelope", RGB(180, 226, 186));
   const int left = pane.left + 10;
   const int right = pane.right - 10;
-  const int knobW = 62;
-  const int knobH = 60;
-  const int knobTop = y;
+  const int labelH = 14;
+  const int knobW = 58;
+  const int knobH = 72;
+  const int knobTop = y + labelH;  // the LABEL ROW is above the dial, not below the value
+
   for (int i = 0; i < 4; ++i) {
     const int fieldIndex = kAdsrShown[i];
     const bool draggingThis = g_app.adsrDragging && g_app.adsrField == fieldIndex;
     const int value = draggingThis ? g_app.adsrDragValue
                                    : art.adsrFields[static_cast<std::size_t>(fieldIndex)];
     const int maxValue = std::max(kAdsrFields[fieldIndex].maxValue, 1);
-    RECT box{left + i * (knobW + 6), knobTop, left + i * (knobW + 6) + knobW, knobTop + knobH};
+    const int x = left + i * (knobW + 6);
+    // THE LABEL, above its knob. The four letters are the fixed musical shorthand of the envelope
+    // stages, so - like GM patch names and note names - they are not translated.
+    SetTextColor(target, g_app.adsrField == fieldIndex ? RGB(226, 240, 210) : RGB(126, 160, 136));
+    RECT label{x, y, x + knobW, y + labelH};
+    DrawTextW(target, toWide(kAdsrFields[fieldIndex].label).c_str(), -1, &label,
+              DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    RECT box{x, knobTop, x + knobW, knobTop + knobH};
     g_app.adsrFieldRect[i] = box;
     const bool active = g_app.adsrField == fieldIndex;
     const bool typing = g_app.adsrTyping && g_app.adsrField == fieldIndex;
-    drawKnob(target, box, kAdsrFields[fieldIndex].label, value, maxValue, active, typing,
-             g_app.adsrEntry);
+    drawKnob(target, box, value, maxValue, active, typing, g_app.adsrEntry);
   }
 
-  // The graph takes everything to the right of the knobs, and the hint sits under the knobs.
-  const int graphLeft = left + 4 * (knobW + 6) + 6;
-  if (right - graphLeft > 80) {
-    RECT graph{graphLeft, knobTop, right, knobTop + knobH};
+  // THE GRAPH, REDUCED: a bounded share of the sheetWidth rather than everything right of the knobs. The
+  // envelope's shape reads perfectly well at 320 pixels, and the user asked for room for other options.
+  const int knobsRight = left + 4 * (knobW + 6);
+  const int graphLeft = knobsRight + 10;
+  const int graphW = std::min(320, std::max(right - graphLeft - 220, 0));
+  if (graphW > 80) {
+    RECT graph{graphLeft, y + labelH, graphLeft + graphW, y + labelH + knobH};
     drawEnvelopeGraph(target, graph, g_app.envCurve, g_app.envKeyOffAt,
                       akseq::chip::spu::sustainLevelOf(art.adsr.sustainLevel));
+  }
+  // AND THE OPEN SPACE THE USER ASKED TO KEEP, used for the raw fields the graph is composed from. They
+  // are the numbers a musician checks when the shape looks wrong, and after SAMPLE DETAILS was removed
+  // there was nowhere left that said them.
+  {
+    const int infoLeft = graphLeft + graphW + 12;
+    if (right - infoLeft > 120) {
+      int infoY = y + labelH + 2;
+      const auto infoLine = [&](const std::string& text, COLORREF colour) {
+        SetTextColor(target, colour);
+        RECT r{infoLeft, infoY, right, infoY + 15};
+        DrawTextW(target, toWide(text).c_str(), -1, &r,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        infoY += 16;
+      };
+      char raw[160];
+      std::snprintf(raw, sizeof(raw), "%s %d %d %d %d %d",
+                    akseq::loc::tr("instrument.adsrraw").c_str(), art.adsrFields[0],
+                    art.adsrFields[1], art.adsrFields[2], art.adsrFields[3], art.adsrFields[4]);
+      infoLine(raw, RGB(150, 168, 190));
+      char pitch[160];
+      std::snprintf(pitch, sizeof(pitch), "%s %d   %s %+d ct",
+                    akseq::loc::tr("instrument.unity").c_str(), art.unityKey,
+                    akseq::loc::tr("instrument.finetune").c_str(), art.fineTuneCents);
+      infoLine(pitch, RGB(150, 168, 190));
+      // The driver's own channel rule, which is the explanation the user asked for and which belongs
+      // beside the ADSR: the priority effect exists precisely so a RELEASE can ring out.
+      const akseq::config::MusicSystemDriver* driver =
+          akseq::config::driverById(g_app.driverId);
+      if (driver != nullptr && right - infoLeft > 200) {
+        SetTextColor(target, RGB(126, 138, 162));
+        RECT r{infoLeft, infoY, right, infoY + 15};
+        DrawTextW(target, toWide(akseq::loc::tr("keyboard.one.to.one")).c_str(), -1, &r,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      }
+    }
   }
   SetTextColor(target, RGB(122, 134, 158));
   RECT hint{left, knobTop + knobH + 1, right, knobTop + knobH + 15};
@@ -4095,114 +4858,49 @@ int drawEnvelopePane(HDC target, const RECT& pane, const akseq::play::AkaoArticu
   return y;
 }
 
-// --- the sample's own details ---------------------------------------------------------------------
+// --- the sample's own details: REMOVED -------------------------------------------------------------
 //
-// THE SAMPLE'S FIELDS, AND NOT THE INSTRUMENT'S. Two tabs, two objects, two name fields - which is the
-// user's own requirement, and the reason `Sample.name` and `Instrument.name` both exist.
-int drawSampleDetailsPane(HDC target, const RECT& pane, int selected,
-                                        const akseq::play::AkaoArticulation& art) {
-  int y = drawPane(target, pane, "pane.details", RGB(198, 202, 220));
-  const int left = pane.left + 10;
-  const int right = pane.right - 10;
-  const int width = right - left;
-
-  const akseq::config::Sample* sample =
-      g_app.instruments.empty() ? nullptr : g_app.instruments.sampleById(selected);
-  const char* const labels[3] = {"instrument.samplename", "instrument.source", "instrument.gmpatch"};
-  const std::string values[3] = {
-      sample != nullptr ? sample->name : std::string(),
-      sample != nullptr ? sample->source : std::string(),
-      sample != nullptr ? gmPatchText(sample->generalMidiPatch, false) : std::string(),
-  };
-
-  // Row 1: the sample's NAME, wide, and its GM patch, narrow and named.
-  const int gmW = std::min(std::max(width / 4, 150), 240);
-  const int nameW = std::max(width - gmW - 10, 120);
-  auto drawField = [&](int field, const RECT& box, const std::string& value) {
-    drawSubHeading(target, box.left, box.top - 14, box.right, akseq::loc::tr(labels[field]).c_str());
-    // STORED AS PAINTED, indexed by FIELD (0 name, 1 source, 2 GM), so the press path uses the rectangle
-    // the user can see - the rule this project has paid for twice.
-    g_app.sampleFieldRect[field] = box;
-    const bool active = g_app.sampleField == field;
-    HBRUSH bg = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(20, 23, 30));
-    FillRect(target, &box, bg);
-    DeleteObject(bg);
-    HBRUSH rim = CreateSolidBrush(active ? RGB(120, 210, 160) : RGB(48, 56, 72));
-    FrameRect(target, &box, rim);
-    DeleteObject(rim);
-    std::string shown =
-        (active && !g_app.sampleEntry.empty()) ? g_app.sampleEntry
-        : value.empty()                        ? std::string("-")
-                                               : value;
-    if (active) shown += "|";
-    SetTextColor(target, active ? RGB(255, 226, 150) : RGB(198, 208, 226));
-    RECT fr = box;
-    fr.left += 5;
-    DrawTextW(target, toWide(shown).c_str(), -1, &fr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  };
-
-  const int rowH = 22;
-  RECT nameBox{left, y + 14, left + nameW, y + 14 + rowH};
-  RECT gmBox{left + nameW + 10, y + 14, right, y + 14 + rowH};
-  drawField(0, nameBox, values[0]);
-  drawField(2, gmBox, values[2]);
-  // The GM NAME, right after the number: a bare number does not tell anyone whether it is right.
-  if (sample != nullptr && sample->generalMidiPatch >= 0) {
-    SetTextColor(target, RGB(198, 208, 226));
-    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
-    DrawTextW(target, toWide(gmPatchText(sample->generalMidiPatch, true)).c_str(), -1, &gmName,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  } else if (sample != nullptr) {
-    SetTextColor(target, RGB(128, 138, 158));
-    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
-    DrawTextW(target, toWide(akseq::loc::tr("instrument.gm.unset")).c_str(), -1, &gmName,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-  y += 14 + rowH + 16;
-
-  // Row 2: the sample's SOURCE, full width - "document instrument sources" is the original mandate.
-  RECT sourceBox{left, y + 14, right, y + 14 + rowH};
-  drawField(1, sourceBox, values[1]);
-  y += 14 + rowH + 6;
-
-  // Row 3: what the BANK says, read-only, so the numbers the fields describe are all on one line.
-  char facts[256];
-  std::snprintf(facts, sizeof(facts), "%s %u..%u   %s %d   %s %+d ct   %s %zu",
-                akseq::loc::tr("instrument.addresses").c_str(), static_cast<unsigned>(art.spuStart),
-                static_cast<unsigned>(art.spuLoop), akseq::loc::tr("instrument.unity").c_str(),
-                art.unityKey, akseq::loc::tr("instrument.finetune").c_str(), art.fineTuneCents,
-                akseq::loc::tr("instrument.samples.count").c_str(), g_app.waveSamples.size());
-  SetTextColor(target, RGB(150, 158, 176));
-  RECT factsRect{left, y, right, y + 15};
-  DrawTextW(target, toWide(facts).c_str(), -1, &factsRect,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  // The origin field is RETIRED from the interface: the model's `Sample.source` above is the one place a
-  // source note lives now. The rectangle is explicitly emptied so a stale one cannot be clicked, and the
-  // legacy origins file is still read (it seeds the source field when the manifest has none).
-  g_app.originRect = RECT{0, 0, -1, -1};
-  return y + 17;
-}
-
+// "Sample Details needs to go. It's basically just a repeat of what's in the Samples tab." (user)
+//
+// The pane is gone in full, and every field it carried survived elsewhere: the NAME, SOURCE and GM patch
+// are the three fields beside the sample list in the SAMPLE VIEW - they are documentation about a sample,
+// so they belong with the list of samples - and the addresses, unity key and length are the readouts
+// under the waveform. The one thing that followed them nowhere, the retired `origins.json` note, was
+// already retired by the model, which puts a source on the SAMPLE itself.
+//
+// `pane.details` is left in the catalogue rather than deleted: a key removed from en.txt and ja.txt
+// together is a translation nobody can reuse if the pane ever returns, and the coverage test only
+// requires the two files to agree with each other.
 // --- the instrument itself -------------------------------------------------------------------------
 //
-// "You have the name of the instrument, you have the source and the gm # but the text boxes and the
-// layout is so badly laid out that I don't know where anything is or how anything works." Every box on
-// this pane now has a LABEL ABOVE IT and a row to itself, and the assigned samples are named and listed
-// rather than implied.
+// THE USER'S LAYOUT, and it is a two-column form rather than three rows:
+//
+//   "Instrument name / source / GM patch should be on the left side of the pane, on the right side, put
+//    the 'Kind' and its switch there. change the label from 'Kind' to 'Type' (type makes more sense).
+//    Remove the 'Assigned Samples' section from here because we're going to put it in the keyboard /
+//    sample details section."
+//
+// So: NAME, SOURCE and GM patch down the left; TYPE and what the loaded songs observed about it on the
+// right. The assigned-samples list is GONE from this pane - the samples are named in the SAMPLES list
+// beside the waveform in the pane below, and the keyboard shows which number serves which key, which is
+// where an assignment is actually read.
+//
+// The Type switch is still the user's LABEL and not the sequence's runtime state: `observedDrumUse` is
+// evidence and is shown beside it, and where the two disagree the label wins (docs/12 7.2).
 int drawInstrumentPane(HDC target, const RECT& pane) {
   int y = drawPane(target, pane, "pane.instrument", RGB(232, 214, 168));
   const akseq::config::Instrument* instrument =
       g_app.instruments.instrumentForProgram(g_app.instrumentProgram);
   const int left = pane.left + 10;
   const int right = pane.right - 10;
-  const int width = right - left;
+  const int totalWidth = right - left;
   char head[192];
   std::snprintf(head, sizeof(head), "%s %d   %s", akseq::loc::tr("instrument.program").c_str(),
                 g_app.instrumentProgram, akseq::loc::tr("instrument.hint").c_str());
   SetTextColor(target, RGB(150, 162, 186));
   RECT hr{left, y - 2, right, y + 12};
   DrawTextW(target, toWide(head).c_str(), -1, &hr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  y += 12;
+  y += 14;
   if (instrument == nullptr) {
     SetTextColor(target, RGB(140, 148, 166));
     RECT none{left, y, right, y + 18};
@@ -4211,18 +4909,24 @@ int drawInstrumentPane(HDC target, const RECT& pane) {
     return y + 18;
   }
 
+  const int rowH = 22;
+  // THE RIGHT COLUMN IS A FIXED WIDTH so the left column's fields have a predictable share - a form
+  // whose fields jump about when a translation changes length is the "I don't know where anything is"
+  // the user complained about the first time these fields were laid out.
+  const int rightW = std::min(std::max(totalWidth / 3, 240), 360);
+  const int colGap = 14;
+  const int leftW = std::max(totalWidth - rightW - colGap, 140);
+  const int rightX = left + leftW + colGap;
+
   const char* const labels[3] = {"instrument.name", "instrument.source", "instrument.gmpatch"};
   const std::string values[3] = {
       instrument->name,
       instrument->source,
       instrument->generalMidiPatch >= 0 ? std::to_string(instrument->generalMidiPatch) : std::string(),
   };
-  const int rowH = 22;
-  const int gmW = std::min(std::max(width / 4, 150), 240);
-  const int nameW = std::max(width - gmW - 10, 120);
-  auto drawField = [&](int field, const RECT& box, const std::string& value) {
+  const auto drawField = [&](int field, const RECT& box, const std::string& value) {
     drawSubHeading(target, box.left, box.top - 14, box.right, akseq::loc::tr(labels[field]).c_str());
-    g_app.instrumentFieldRect[field] = box;  // stored as painted, as above
+    g_app.instrumentFieldRect[field] = box;  // stored as painted, so the click uses what was drawn
     const bool active = g_app.instrumentField == field;
     HBRUSH bg = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(20, 23, 30));
     FillRect(target, &box, bg);
@@ -4241,37 +4945,33 @@ int drawInstrumentPane(HDC target, const RECT& pane) {
     DrawTextW(target, toWide(shown).c_str(), -1, &fr, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
   };
 
-  RECT nameBox{left, y + 14, left + nameW, y + 14 + rowH};
-  RECT gmBox{left + nameW + 10, y + 14, right, y + 14 + rowH};
-  drawField(0, nameBox, values[0]);
-  drawField(2, gmBox, values[2]);
-  if (instrument->generalMidiPatch >= 0) {
-    SetTextColor(target, RGB(198, 208, 226));
-    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
-    DrawTextW(target, toWide(gmPatchText(instrument->generalMidiPatch, true)).c_str(), -1, &gmName,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  } else {
-    SetTextColor(target, RGB(128, 138, 158));
-    RECT gmName{gmBox.left + 62, gmBox.top, gmBox.right, gmBox.bottom};
-    DrawTextW(target, toWide(akseq::loc::tr("instrument.gm.unset")).c_str(), -1, &gmName,
-              DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-  }
-  y += 14 + rowH + 8;
-
-  RECT sourceBox{left, y + 14, right, y + 14 + rowH};
-  drawField(1, sourceBox, values[1]);
-  y += 14 + rowH + 6;
-
-  // THE KIND FLAG, editable, with the DERIVED evidence beside it. One boolean here would be wrong in both
-  // directions (docs/12 7.2), so the label and the evidence are drawn as two statements.
+  // THE LEFT COLUMN: name, GM patch on the first row, then the source across the column.
+  int fieldY = y;
   {
+    const int gmW = std::min(std::max(leftW / 3, 90), 150);
+    const int nameW = std::max(leftW - gmW - 8, 80);
+    drawField(0, RECT{left, fieldY + 14, left + nameW, fieldY + 14 + rowH}, values[0]);
+    drawField(2, RECT{left + nameW + 8, fieldY + 14, left + leftW, fieldY + 14 + rowH}, values[2]);
+  }
+  fieldY += 14 + rowH + 22;
+  drawField(1, RECT{left, fieldY + 14, left + leftW, fieldY + 14 + rowH}, values[1]);
+
+  // THE RIGHT COLUMN: the TYPE switch, the evidence beside it, and the GM patch's own name - which is
+  // what turns "58" into something a musician can check.
+  {
+    int typeY = y;
     const bool drum = instrument->kind == akseq::config::InstrumentKind::Drum;
-    drawSubHeading(target, left, y, left + 80, akseq::loc::tr("instrument.kind").c_str());
-    const int w = 118;
-    g_app.instrumentKindRect = RECT{left, y + 14, left + w, y + 14 + rowH};
+    // "change the label from 'Kind' to 'Type'" - the catalogue key is unchanged and only its text moved,
+    // so a translation cannot be orphaned by the rename.
+    drawSubHeading(target, rightX, typeY, rightX + rightW, akseq::loc::tr("instrument.kind").c_str());
+    const int w = std::min(std::max(rightW / 2, 110), 150);
+    g_app.instrumentKindRect = RECT{rightX, typeY + 14, rightX + w, typeY + 14 + rowH};
     HBRUSH kb = CreateSolidBrush(drum ? RGB(150, 86, 56) : RGB(44, 70, 58));
     FillRect(target, &g_app.instrumentKindRect, kb);
     DeleteObject(kb);
+    HBRUSH kr = CreateSolidBrush(RGB(96, 108, 132));
+    FrameRect(target, &g_app.instrumentKindRect, kr);
+    DeleteObject(kr);
     SetTextColor(target, RGB(240, 240, 240));
     RECT kt = g_app.instrumentKindRect;
     DrawTextW(target,
@@ -4281,32 +4981,33 @@ int drawInstrumentPane(HDC target, const RECT& pane) {
                                                        : akseq::loc::tr("instrument.observed.none");
     if (instrument->observedDrumUse && !drum) evidence += "  " + akseq::loc::tr("instrument.disagree");
     SetTextColor(target, instrument->observedDrumUse ? RGB(226, 176, 96) : RGB(120, 130, 150));
-    RECT er{left + w + 10, y + 14, right, y + 14 + rowH};
+    RECT er{rightX + w + 8, typeY + 14, rightX + rightW, typeY + 14 + rowH};
     DrawTextW(target, toWide(evidence).c_str(), -1, &er,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    y += 14 + rowH + 6;
-  }
+    typeY += 14 + rowH + 10;
 
-  // THE ASSIGNED SAMPLES, named and listed on one line. The click target is the line, so the list is not
-  // just a picture of the assignment.
-  {
-    drawSubHeading(target, left, y, left + 180, akseq::loc::tr("instrument.samples").c_str());
-    g_app.instrumentSamplesRect = RECT{left, y + 14, right, y + 14 + 18};
-    std::string list;
-    for (const int id : instrument->samples) {
-      const std::string name = g_app.instruments.empty() ? g_app.instrumentNames.find(id)
-                                                         : g_app.instruments.labelForSample(id);
-      if (!list.empty()) list += "   ";
-      list += std::to_string(id) + " " + (name.empty() ? akseq::loc::tr("instrument.unnamed") : name);
-    }
-    if (list.empty()) list = akseq::loc::tr("instrument.noassign");
-    SetTextColor(target, list.empty() ? RGB(120, 128, 145) : RGB(126, 186, 255));
-    RECT slr = g_app.instrumentSamplesRect;
-    DrawTextW(target, toWide(list).c_str(), -1, &slr,
+    // The GM patch's NAME, and an honest statement when it is unset. A bare number does not tell anyone
+    // whether it is right, which is why this line exists at all.
+    SetTextColor(target, instrument->generalMidiPatch >= 0 ? RGB(198, 208, 226) : RGB(128, 138, 158));
+    RECT gm{rightX, typeY, rightX + rightW, typeY + 16};
+    DrawTextW(target,
+              toWide(instrument->generalMidiPatch >= 0
+                         ? gmPatchText(instrument->generalMidiPatch, true)
+                         : akseq::loc::tr("instrument.gm.unset")).c_str(),
+              -1, &gm, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    typeY += 18;
+
+    // AND WHERE THE SAMPLES WENT, said rather than left as an absence: the user asked for the section to
+    // be removed from here, and a pointer is kinder than a hole.
+    SetTextColor(target, RGB(122, 134, 158));
+    RECT moved{rightX, typeY, rightX + rightW, typeY + 16};
+    DrawTextW(target, toWide(akseq::loc::tr("sample.list.hint")).c_str(), -1, &moved,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-    y += 14 + 18;
   }
-  return y;
+  // The assigned-samples rectangle is explicitly emptied: the section is gone, and a stale rectangle
+  // would be a click target for something that is not drawn.
+  g_app.instrumentSamplesRect = RECT{0, 0, -1, -1};
+  return std::max(fieldY + 14 + rowH + 6, y + 90);
 }
 
 void drawApp(HWND hwnd, HDC target) {
@@ -4561,14 +5262,36 @@ void drawApp(HWND hwnd, HDC target) {
   // blank application with no explanation of why, which reads as the app being broken rather than the
   // file. Drawing last is the whole fix.
 
-  // --- song detail (tab 1) --------------------------------------------------
+  // --- the Song tab ----------------------------------------------------------------------
   //
-  // The Songs tab owned the whole right pane and showed only a list in its left half. Everything here
-  // is data the app already holds - the decoded tag, the tempo map, the loop, the bank - and none of
-  // it had anywhere to be read.
+  // A GRID, NOT A COLUMN OF READOUTS. The user: "The song tab needs to be formatted better, most values
+  // need their own designated spaces." So every value here is drawn in a rectangle the layout owns, with
+  // its own label above it, and the fields that can be typed into are drawn from the SAME rectangles the
+  // press path tests.
+  //
+  // THE RIGHT PANE IS THE WHOLE BODY. Before this it started at the horizontal midpoint, because a list
+  // and a panel were sharing the body; the list belongs to the sidebar, so half the window was being
+  // reserved for nothing and the song's own fields were squeezed into the other half.
+  //
+  // AND THE THREE NUMBERS THE USER ASKED TO SEE TOGETHER, because they are three different numbers:
+  //   TRACKS         - the song's own part count, chosen when a song is created, unbounded by hardware;
+  //   CHANNELS       - how many the DRIVER can sound at once (24 for PSF, 8 for the SPC export to come);
+  //   ARAM           - the sample memory the bank occupies, against the hardware's own budget.
   if (g_app.sidebarTab == 0) {
-    // The Folder button, on the tab whose songs it chooses. Drawn from g_app.folderRect, which
-    // layoutSidebar sets, so this and the hit-test cannot drift apart.
+    RECT sheet{};
+    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &sheet);
+    const int left = kSidebarWidth + 14;
+    const int right = static_cast<int>(sheet.right) - 14;
+    const int top = kHeaderHeight + 10;
+    const int bottom = static_cast<int>(sheet.bottom) - kTransportHeight - 12;
+    // `sheetWidth`, not `width`: this function already has a `width` (the client width) and a second
+    // one here is the shadowing /W4 reports - and the class of warning that has caught two real bugs in
+    // this file already.
+    const int sheetWidth = std::max(right - left, 120);
+
+    // --- the left column: the folder and the songs it chooses --------------------------------
+    // The listbox is a real child control whose rectangle `layoutSidebar` sets; the two buttons beside
+    // it are drawn from rectangles set THERE too, so this cannot drift from where a click lands.
     {
       HBRUSH fb = CreateSolidBrush(RGB(44, 48, 62));
       FillRect(target, &g_app.folderRect, fb);
@@ -4584,92 +5307,364 @@ void drawApp(HWND hwnd, HDC target) {
       FillRect(target, &g_app.newSongRect, nb);
       DeleteObject(nb);
       SetTextColor(target, RGB(206, 224, 250));
-      RECT lr{g_app.newSongRect.left + 8, g_app.newSongRect.top, g_app.newSongRect.right - 8,
+      RECT lr{g_app.newSongRect.left + 4, g_app.newSongRect.top, g_app.newSongRect.right - 4,
               g_app.newSongRect.bottom};
       DrawTextW(target, toWide(akseq::loc::tr("action.newSong")).c_str(), -1, &lr,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
-    RECT bounds{};
-    GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &bounds);
-    const int bottom = std::max(
-        static_cast<int>(bounds.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
-    const int mid = kSidebarWidth + (static_cast<int>(bounds.right) - kSidebarWidth) / 2;
-    RECT panel{mid + 8, 10, static_cast<int>(bounds.right) - 10, bottom - 4};
+
+    // --- the right pane: the song's identity, its driver and its hardware budget --------------
+    RECT panel{left, top, right, bottom};
     HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
     FillRect(target, &panel, pb);
     DeleteObject(pb);
+    HBRUSH rim = CreateSolidBrush(RGB(46, 54, 70));
+    FrameRect(target, &panel, rim);
+    DeleteObject(rim);
 
-    int y = panel.top + 8;
-    const auto line = [&](const std::string& text, COLORREF colour) {
-      if (y + 16 > panel.bottom) return;
-      SetTextColor(target, colour);
-      RECT r{panel.left + 10, y, panel.right - 10, y + 16};
-      DrawTextW(target, toWide(text).c_str(), -1, &r,
+    const int pad = 12;
+    int y = panel.top + 10;
+    // A SECTION HEADING, one rule for the whole pane so the eye learns it once.
+    const auto section = [&](const char* key) {
+      SetTextColor(target, RGB(122, 138, 170));
+      RECT r{panel.left + pad, y, panel.right - pad, y + 14};
+      DrawTextW(target, toWide(akseq::loc::tr(key)).c_str(), -1, &r,
                 DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      y += 18;
+      y += 16;
+      RECT rule{panel.left + pad, y, panel.right - pad, y + 1};
+      HBRUSH rb = CreateSolidBrush(RGB(40, 47, 61));
+      FillRect(target, &rule, rb);
+      DeleteObject(rb);
+      y += 8;
+    };
+    // A LABELLED FIELD, drawn from the rectangle the press path will use.
+    const auto field = [&](RECT& store, int fieldX, int fieldW, const char* labelKey,
+                           const std::string& value, bool active) {
+      RECT label{fieldX, y, fieldX + fieldW, y + 14};
+      SetTextColor(target, RGB(126, 138, 162));
+      DrawTextW(target, toWide(akseq::loc::tr(labelKey)).c_str(), -1, &label,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      store = RECT{fieldX, y + 15, fieldX + fieldW, y + 15 + 22};
+      HBRUSH bg = CreateSolidBrush(active ? RGB(52, 62, 84) : RGB(20, 23, 30));
+      FillRect(target, &store, bg);
+      DeleteObject(bg);
+      HBRUSH box = CreateSolidBrush(active ? RGB(255, 214, 120) : RGB(48, 56, 72));
+      FrameRect(target, &store, box);
+      DeleteObject(box);
+      std::string shown = value.empty() ? std::string("-") : value;
+      if (active) shown += "|";
+      SetTextColor(target, active ? RGB(255, 226, 150) : RGB(198, 208, 226));
+      RECT fr = store;
+      fr.left += 5;
+      DrawTextW(target, toWide(shown).c_str(), -1, &fr,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    };
+    // A READ-ONLY VALUE with its own label, which is what "each value needs its own space" means.
+    const auto readout = [&](int x, int w, const char* labelKey, const std::string& value,
+                             COLORREF colour) {
+      RECT label{x, y, x + w, y + 14};
+      SetTextColor(target, RGB(126, 138, 162));
+      DrawTextW(target, toWide(akseq::loc::tr(labelKey)).c_str(), -1, &label,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+      SetTextColor(target, colour);
+      RECT valueRect{x, y + 15, x + w, y + 15 + 20};
+      DrawTextW(target, toWide(value).c_str(), -1, &valueRect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     };
 
     if (!g_app.loaded) {
-      line(akseq::loc::tr("status.empty.none"), RGB(120, 128, 145));
+      SetTextColor(target, RGB(120, 128, 145));
+      RECT none{panel.left + pad, y + 6, panel.right - pad, y + 26};
+      DrawTextW(target, toWide(akseq::loc::tr("song.nothing")).c_str(), -1, &none,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     } else {
-      line(g_app.sourcePath.filename().string(), RGB(150, 158, 176));
-      y += 4;
-      line(g_app.songTitle.empty() ? g_app.sourcePath.filename().string() : g_app.songTitle,
-           RGB(232, 214, 168));
-      y += 6;
+      const akseq::config::MusicSystemDriver* driver =
+          akseq::config::driverById(g_app.driverId);
+      // AN UNKNOWN DRIVER IS A REAL STATE and is said so rather than silently becoming FF7: a settings
+      // file written by a later build can name a driver this one does not have.
+      const akseq::config::MusicSystemDriver fallback = akseq::config::defaultDriver();
+      const akseq::config::MusicSystemDriver& shown = driver != nullptr ? *driver : fallback;
 
+      // ---- SONG: the title and the file name an export will write ----
+      section("song.section.identity");
+      {
+        const int w = std::max((sheetWidth - pad * 2 - 12) / 2, 120);
+        field(g_app.songFieldRect[0], panel.left + pad, w, "song.title", g_app.songTitleEdit,
+              g_app.songField == 0);
+        field(g_app.songFieldRect[1], panel.left + pad + w + 12, w, "song.filename",
+              g_app.songFileEdit, g_app.songField == 1);
+        y += 15 + 22 + 12;
+      }
+      // The file the song came from, so the two names can never be confused for one another.
+      readout(panel.left + pad, sheetWidth - pad * 2, "song.bank",
+              g_app.sourcePath.filename().string() + "   (" + g_app.bankName + ")", RGB(150, 158, 176));
+      y += 15 + 20 + 12;
+
+      // ---- DRIVER: the label and the value, the drop-down list and the Change button ----
+      section("song.section.driver");
+      {
+        const int labelW = 96;
+        RECT labelRect{panel.left + pad, y, panel.left + pad + labelW, y + 22};
+        SetTextColor(target, RGB(126, 138, 162));
+        DrawTextW(target, toWide(akseq::loc::tr("driver.label")).c_str(), -1, &labelRect,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        const int valueX = panel.left + pad + labelW + 8;
+        const int valueW = std::min(std::max(sheetWidth / 3, 200), 340);
+        g_app.driverDownRect = RECT{valueX, y, valueX + valueW, y + 22};
+        HBRUSH vb = CreateSolidBrush(RGB(24, 32, 46));
+        FillRect(target, &g_app.driverDownRect, vb);
+        DeleteObject(vb);
+        HBRUSH vr = CreateSolidBrush(RGB(58, 72, 96));
+        FrameRect(target, &g_app.driverDownRect, vr);
+        DeleteObject(vr);
+        // The driver's name, its status and its AKAO version - a value, not just a name, because
+        // "FINAL FANTASY VII" alone would not say whether it is playable.
+        const std::string value = std::string(akseq::loc::tr(shown.title)) + "   [" +
+                                  akseq::loc::tr(akseq::config::driverStatusKey(shown.status)) + "]";
+        SetTextColor(target, shown.status == akseq::config::DriverStatus::Current ? RGB(180, 226, 186)
+                                                                                 : RGB(226, 176, 96));
+        RECT valueText = g_app.driverDownRect;
+        valueText.left += 6;
+        valueText.right -= 20;
+        DrawTextW(target, toWide(value).c_str(), -1, &valueText,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        // The chevron, so the value reads as a control rather than a readout.
+        SetTextColor(target, RGB(150, 162, 186));
+        RECT chevron{g_app.driverDownRect.right - 18, g_app.driverDownRect.top,
+                     g_app.driverDownRect.right - 2, g_app.driverDownRect.bottom};
+        DrawTextW(target, L"\x25BC", -1, &chevron, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+        // THE CHANGE BUTTON, beside the drop-down, as the user asked. A PLACEHOLDER: it says what
+        // migration would be rather than pretending to do it, because a migration rewrites a song for
+        // another driver's opcode set and no such rewrite exists yet.
+        g_app.driverChangeRect =
+            RECT{g_app.driverDownRect.right + 8, y, g_app.driverDownRect.right + 8 + 92, y + 22};
+        HBRUSH cb = CreateSolidBrush(RGB(44, 48, 62));
+        FillRect(target, &g_app.driverChangeRect, cb);
+        DeleteObject(cb);
+        SetTextColor(target, RGB(196, 206, 224));
+        RECT ct = g_app.driverChangeRect;
+        DrawTextW(target, toWide(akseq::loc::tr("driver.change")).c_str(), -1, &ct,
+                  DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+        // The AKAO version and the channel-allocation rule, on the row below the control: this is the
+        // explanation the user asked for - "we need to explain that channels are typically mapped 1 to
+        // 1 in this driver" - and the FF8/FF9 rule is stated for the drivers that use it.
+        y += 26;
+        const std::string version =
+            std::string(akseq::loc::tr("driver.version",
+                                       {{"version", std::string(akseq::config::akaoVersionName(
+                                                        shown.akaoVersion))}}));
+        SetTextColor(target, RGB(150, 162, 186));
+        RECT vr2{panel.left + pad, y, panel.left + pad + 190, y + 16};
+        DrawTextW(target, toWide(version).c_str(), -1, &vr2,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        SetTextColor(target, RGB(196, 216, 240));
+        RECT ar{panel.left + pad + 196, y, panel.right - pad, y + 16};
+        DrawTextW(target, toWide(akseq::loc::tr(
+                                akseq::config::channelAllocationKey(shown.allocation))).c_str(),
+                  -1, &ar, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 18;
+
+        // AND THE CHANNEL-PRIORITY EFFECT, stated as missing rather than implied to work. The user:
+        // "This needs implementation as well. It needs to be added as an effect."
+        if (shown.channelPriorityEffect) {
+          SetTextColor(target, RGB(255, 200, 120));
+          RECT todo{panel.left + pad, y, panel.right - pad, y + 16};
+          DrawTextW(target, toWide(akseq::loc::tr("driver.priority.todo")).c_str(), -1, &todo,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+          y += 18;
+        }
+        y += 8;
+      }
+
+      // ---- MEMORY: the three counts and the ARAM meter ----
+      section("song.section.memory");
+      {
+        const int colW = std::max((sheetWidth - pad * 2 - 24) / 3, 110);
+        const int usedChannels = static_cast<int>(g_app.seq.tracks.size());
+        readout(panel.left + pad, colW, "driver.score.tracks",
+                std::to_string(usedChannels), RGB(198, 208, 226));
+        readout(panel.left + pad + colW + 12, colW, "driver.score.channels",
+                std::to_string(shown.budget.channels) +
+                    (shown.budget.channels > 0 && usedChannels > shown.budget.channels
+                         ? std::string("   (") +
+                               akseq::loc::tr("song.channels.of",
+                                              {{"count", std::to_string(shown.budget.channels)}}) +
+                               ")"
+                         : std::string()),
+                usedChannels > shown.budget.channels ? RGB(255, 200, 120) : RGB(168, 210, 176));
+        readout(panel.left + pad + 2 * (colW + 12), colW, "driver.score.aram",
+                std::to_string(g_app.aram.total / 1024) + " KiB",
+                RGB(198, 208, 226));
+        y += 15 + 20 + 10;
+
+        // THE ARAM METER ITSELF. A bar rather than a number alone, because the question a musician asks
+        // is "how full is it", and a bar answers that before the digits are read.
+        const int meterTop = y;
+        RECT meter{panel.left + pad, meterTop, panel.right - pad, meterTop + 18};
+        HBRUSH mb = CreateSolidBrush(RGB(16, 19, 25));
+        FillRect(target, &meter, mb);
+        DeleteObject(mb);
+        const std::uint64_t capacity = std::max<std::uint64_t>(shown.budget.aramBytes, 1);
+        const double fraction = std::min(1.0, static_cast<double>(g_app.aram.total) /
+                                                  static_cast<double>(capacity));
+        if (fraction > 0.0) {
+          RECT filled = meter;
+          filled.right = filled.left +
+                         static_cast<LONG>(fraction * static_cast<double>(meter.right - meter.left));
+          const bool over = g_app.aram.total > shown.budget.aramBytes;
+          HBRUSH fb = CreateSolidBrush(over ? RGB(198, 96, 72) : RGB(64, 138, 104));
+          FillRect(target, &filled, fb);
+          DeleteObject(fb);
+        }
+        HBRUSH mr = CreateSolidBrush(RGB(52, 62, 80));
+        FrameRect(target, &meter, mr);
+        DeleteObject(mr);
+        SetTextColor(target, RGB(226, 232, 242));
+        RECT mt = meter;
+        mt.left += 6;
+        char reading[128];
+        std::snprintf(reading, sizeof(reading), "%s %llu KiB  /  %s %llu KiB",
+                      akseq::loc::tr("song.aram.used").c_str(),
+                      static_cast<unsigned long long>(g_app.aram.total / 1024),
+                      akseq::loc::tr("song.aram.total").c_str(),
+                      static_cast<unsigned long long>(shown.budget.aramBytes / 1024));
+        DrawTextW(target, toWide(reading).c_str(), -1, &mt,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 22;
+
+        // WHAT THE NUMBER IS MADE OF, and the honest note that the sample figure is the bank's own
+        // sections while the driver figure is an estimate.
+        char breakdown[192];
+        std::snprintf(breakdown, sizeof(breakdown),
+                      "%s %llu KiB    %s %llu KiB (est.)    %s %llu KiB",
+                      akseq::loc::tr("song.bank").c_str(),
+                      static_cast<unsigned long long>(g_app.aram.samples / 1024),
+                      akseq::loc::tr("driver.label").c_str(),
+                      static_cast<unsigned long long>(g_app.aram.driver / 1024),
+                      akseq::loc::tr("song.opcodes").c_str(),
+                      static_cast<unsigned long long>(g_app.aram.sequence / 1024));
+        SetTextColor(target, RGB(140, 150, 170));
+        RECT br{panel.left + pad, y, panel.right - pad, y + 16};
+        DrawTextW(target, toWide(breakdown).c_str(), -1, &br,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 18;
+
+        // NO LIMITS, ONLY LIMITS SHOWN. The user: "We should not have limits (everything should always
+        // play back), but we should show hardware limits at the very least."
+        const bool overMemory = g_app.aram.total > shown.budget.aramBytes;
+        SetTextColor(target, overMemory ? RGB(255, 200, 120) : RGB(150, 168, 190));
+        const std::string note =
+            overMemory ? akseq::loc::tr("song.aram.over",
+                                        {{"over", std::to_string((g_app.aram.total -
+                                                                  shown.budget.aramBytes) / 1024) +
+                                                      " KiB"}})
+                       : akseq::loc::tr("song.aram.fit");
+        RECT nr{panel.left + pad, y, panel.right - pad, y + 16};
+        DrawTextW(target, toWide(note).c_str(), -1, &nr,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 18;
+        // The two export ceilings the user named, as their own line.
+        SetTextColor(target, RGB(126, 138, 162));
+        RECT lr2{panel.left + pad, y, panel.right - pad, y + 16};
+        DrawTextW(target, toWide(akseq::loc::tr("driver.limit.channels")).c_str(), -1, &lr2,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 18;
+        RECT lr3{panel.left + pad, y, panel.right - pad, y + 16};
+        DrawTextW(target, toWide(akseq::loc::tr("driver.limit.aram")).c_str(), -1, &lr3,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        y += 22;
+      }
+
+      // ---- the song's own derived facts, each in its own space ----
       if (g_app.player != nullptr) {
-        const double seconds = g_app.player->totalSeconds();
-        char buffer[192];
-        std::snprintf(buffer, sizeof(buffer), "%.2f s   %.2f bpm   ppqn %d", seconds,
-                      g_app.player->bpmAtTick(0), g_app.seq.ppqn);
-        line(buffer, RGB(196, 206, 224));
-
-        if (g_app.songLayout.firstTicksPerBeat > 0) {
-          const int denom = (g_app.seq.ppqn * 4) / g_app.songLayout.firstTicksPerBeat;
-          std::snprintf(buffer, sizeof(buffer), "%d/%d   last tick %llu",
-                        g_app.songLayout.firstBeatsPerMeasure, denom,
-                        static_cast<unsigned long long>(g_app.songLayout.lastTick));
-        } else {
-          std::snprintf(buffer, sizeof(buffer), "meter unknown   last tick %llu",
-                        static_cast<unsigned long long>(g_app.songLayout.lastTick));
-        }
-        line(buffer, RGB(196, 206, 224));
-
+        const int colW = std::max((sheetWidth - pad * 2 - 24) / 3, 110);
+        char lengthText[64];
+        std::snprintf(lengthText, sizeof(lengthText), "%.2f s", g_app.player->totalSeconds());
+        readout(panel.left + pad, colW, "transport.position", lengthText, RGB(196, 206, 224));
+        char bpmText[32];
+        std::snprintf(bpmText, sizeof(bpmText), "%.2f", g_app.player->bpmAtTick(0));
+        readout(panel.left + pad + colW + 12, colW, "transport.bpm", bpmText, RGB(196, 206, 224));
+        // The loop, or an honest statement that there is none.
+        std::string loopText;
         if (g_app.player->hasLoop()) {
-          std::snprintf(buffer, sizeof(buffer), "loop %d..%d ticks  (%llu wrap%s)",
-                        g_app.player->loopStartTick(), g_app.player->loopEndTick(),
-                        static_cast<unsigned long long>(g_app.player->loopCount()),
-                        g_app.player->loopCount() == 1 ? "" : "s");
+          char buffer[96];
+          std::snprintf(buffer, sizeof(buffer), "%d..%d (%llu)", g_app.player->loopStartTick(),
+                        g_app.player->loopEndTick(),
+                        static_cast<unsigned long long>(g_app.player->loopCount()));
+          loopText = buffer;
         } else {
-          std::snprintf(buffer, sizeof(buffer), "no counted loop");
+          loopText = akseq::loc::tr("transport.loop.none");
         }
-        line(buffer, RGB(226, 196, 140));
+        readout(panel.left + pad + 2 * (colW + 12), colW, "instrument.loop", loopText,
+                RGB(226, 196, 140));
+        y += 15 + 20 + 8;
       }
+      SetTextColor(target, RGB(126, 134, 152));
+      RECT state{panel.left + pad, y, panel.right - pad, y + 16};
+      DrawTextW(target,
+                toWide(akseq::loc::tr(g_app.dirty ? "status.edited" : "status.clean")).c_str(), -1,
+                &state, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
 
-      char buffer[192];
-      std::snprintf(buffer, sizeof(buffer), "%zu track(s) shown, %zu listed   bank %s",
-                    g_app.songLayout.rows.size(), g_app.seq.tracks.size(), g_app.bankName.c_str());
-      line(buffer, RGB(168, 210, 176));
-
-      if (!g_app.instrumentNames.empty()) {
-        std::snprintf(buffer, sizeof(buffer), "%zu of 93 articulation(s) named",
-                      g_app.instrumentNames.size());
-        line(buffer, RGB(150, 158, 176));
-      }
-      if (!g_app.dirty) {
-        line(akseq::loc::tr("status.clean"), RGB(126, 134, 152));
-      } else {
-        line(akseq::loc::tr("status.edited"), RGB(255, 214, 140));
+    // ---- THE DRIVER DROP-DOWN, drawn LAST and over everything ----
+    //
+    // The list opens where the pane has room rather than moving anything: the user asked for a
+    // drop-down, and a drop-down that reflows the pane it belongs to is not one. Each item is a
+    // rectangle the press path tests, so the driver clicked is the driver drawn.
+    g_app.driverItemCount = 0;
+    if (g_app.driverMenuOpen >= 0) {
+      const auto all = akseq::config::drivers();
+      const int itemH = 22;
+      const int menuW = std::min(std::max(sheetWidth / 2, 260), 420);
+      const int menuX = panel.left + pad;
+      const int menuTop = g_app.driverDownRect.bottom + 2;
+      const int menuH = static_cast<int>(all.size()) * itemH + 4;
+      RECT menu{menuX, menuTop, menuX + menuW, menuTop + menuH};
+      if (menu.bottom > panel.bottom) menu.bottom = panel.bottom;
+      HBRUSH mbg = CreateSolidBrush(RGB(30, 34, 44));
+      FillRect(target, &menu, mbg);
+      DeleteObject(mbg);
+      HBRUSH mr2 = CreateSolidBrush(RGB(96, 116, 156));
+      FrameRect(target, &menu, mr2);
+      DeleteObject(mr2);
+      for (std::size_t i = 0; i < all.size(); ++i) {
+        RECT item{menu.left + 2, menu.top + 2 + static_cast<int>(i) * itemH, menu.right - 2,
+                  menu.top + 2 + static_cast<int>(i + 1) * itemH};
+        if (item.bottom > menu.bottom) break;
+        g_app.driverItemRect[i] = item;
+        ++g_app.driverItemCount;
+        const bool current = all[i].id == g_app.driverId;
+        if (current) {
+          HBRUSH sel = CreateSolidBrush(RGB(44, 58, 82));
+          FillRect(target, &item, sel);
+          DeleteObject(sel);
+        }
+        SetTextColor(target, all[i].status == akseq::config::DriverStatus::Current ? RGB(180, 226, 186)
+                                                                                  : RGB(206, 214, 230));
+        RECT label = item;
+        label.left += 8;
+        std::string text = std::string(akseq::loc::tr(all[i].title)) + "   " +
+                           std::string(akseq::loc::tr(akseq::config::driverStatusKey(all[i].status)));
+        RECT valueText = label;
+        DrawTextW(target, toWide(text).c_str(), -1, &valueText,
+                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
       }
     }
   }
-
   // --- instrument / sample detail (the Instruments and Samples tabs) ---------
   //
-  // Everything the bank knows about one SAMPLE, in the room below the list, plus - on the Instruments tab
-  // - the instrument's own name, source, GM patch, kind and assigned samples. The waveform is the decoded
-  // sample rather than a drawing of an idea, so a wrong spuStart would be visible here.
+  // THE USER'S READING ORDER, which is not the order this pane had:
+  //
+  //   "Move Envelope pane to the top."                     -> ENVELOPE is FIRST on both tabs.
+  //   "keyboard pane up before sample view."               -> KEYBOARD, then SAMPLE VIEW.
+  //   "Sample Details needs to go. It's basically just a
+  //    repeat of what's in the Samples tab."               -> the SAMPLE DETAILS pane is REMOVED.
+  //
+  // So the order is ENVELOPE, [INSTRUMENT], KEYBOARD, SAMPLE VIEW, and the two things the removed pane
+  // carried - the sample's own NAME/SOURCE/GM fields - are what the SAMPLE VIEW's left column now holds
+  // beside the list they belong to.
   if (g_app.sidebarTab == 1 || g_app.sidebarTab == 4) {
     // `panelBounds`, not `rc`: the compiler flagged a second `rc` here as hiding the one above, and the
     // sibling of that warning - a `body` hiding another `body` - turned out to be a fill painting over
@@ -4679,7 +5674,6 @@ void drawApp(HWND hwnd, HDC target) {
     const int bottom = std::max(
         static_cast<int>(panelBounds.bottom) - kTransportHeight - 8 - kFolderBarHeight, 60);
     // ONE COLUMN: the list lives in the sidebar (layoutSidebar) and the instrument view owns the body.
-    // The waveform is the thing that needs the width, and a two-pane split gave it half of it.
     RECT panel{kSidebarWidth + 8, kHeaderHeight + 8, static_cast<int>(panelBounds.right) - 10,
                bottom - 4};
     HBRUSH pb = CreateSolidBrush(RGB(26, 29, 37));
@@ -4698,44 +5692,35 @@ void drawApp(HWND hwnd, HDC target) {
     const int selected = g_app.panelSample;
     // --- THE PANES: ALLOCATED FROM THE BOTTOM, DRAWN FROM THE TOP ---------------------------------
     //
-    // A reading order rather than a column of readouts. The SAMPLE VIEW takes whatever height is left
-    // after the four fixed panes, and it is measured FIRST so a tall sample can never push the metadata
-    // off the bottom of the tab.
+    // The SAMPLE VIEW takes whatever height is left, and it is measured FIRST so a tall sample list can
+    // never push the metadata off the bottom of the tab.
     const int kPaneGap = 6;
-    // THE HEIGHTS ARE MEASURED FROM THE CONTENT, not guessed. Each pane lays out a fixed number of
-    // labelled rows, and a pane shorter than its own content spills into the one below - which is what the
-    // first build did: the KIND row collided with the SAMPLE VIEW heading underneath it.
-    const int instrumentHeight = g_app.sidebarTab == 1 ? 200 : 0;
-    const int envelopeHeight = 106;
-    const int keyboardHeight = 122;
-    const int detailsHeight = 140;
-    const int fixed = instrumentHeight + envelopeHeight + keyboardHeight + detailsHeight +
-                      kPaneGap * (g_app.sidebarTab == 1 ? 4 : 3);
+    // THE HEIGHTS ARE MEASURED FROM THE CONTENT, not guessed. The envelope pane is taller because its
+    // labels moved ABOVE the knobs (the user asked for both), and the instrument pane is taller because
+    // its fields are stacked in a column rather than crowded three to a row.
+    const int instrumentHeight = g_app.sidebarTab == 1 ? 190 : 0;
+    const int envelopeHeight = 132;
+    const int keyboardHeight = 172;
+    const int fixed = instrumentHeight + envelopeHeight + keyboardHeight +
+                      kPaneGap * (g_app.sidebarTab == 1 ? 3 : 2);
     const int available = static_cast<int>(panel.bottom) - static_cast<int>(panel.top);
-    const int viewHeight = std::clamp(available - fixed, 132, std::max(available, 132));
+    const int viewHeight = std::clamp(available - fixed, 150, std::max(available, 150));
 
     int y = panel.top;
-    if (g_app.sidebarTab == 1) {
-      const RECT pane{panel.left, y, panel.right, y + instrumentHeight};
-      drawInstrumentPane(target, pane);
-      y = static_cast<int>(pane.bottom) + kPaneGap;
-    }
-
-    // The sample section is the SAME code for both tabs: the sample's own envelope, waveform, addresses
-    // and provenance. Only which sample it describes changes.
+    // ENVELOPE FIRST, on both tabs: "Move Envelope pane to the top."
     if (count > 0 && selected >= 0) {
       const auto& art = g_app.bank->articulations[static_cast<std::size_t>(selected)];
-      // The waveform is decoded for the sample the panel resolved, BEFORE the pane that draws it.
+      // The waveform is decoded for the sample the panel resolved, BEFORE any pane draws it.
       if (g_app.waveFor != selected) buildWaveform();
 
       {
-        const RECT pane{panel.left, y, panel.right, y + viewHeight};
-        drawSampleViewPane(target, pane, selected, art);
-        y = static_cast<int>(pane.bottom) + kPaneGap;
-      }
-      {
         const RECT pane{panel.left, y, panel.right, y + envelopeHeight};
         drawEnvelopePane(target, pane, art);
+        y = static_cast<int>(pane.bottom) + kPaneGap;
+      }
+      if (g_app.sidebarTab == 1) {
+        const RECT pane{panel.left, y, panel.right, y + instrumentHeight};
+        drawInstrumentPane(target, pane);
         y = static_cast<int>(pane.bottom) + kPaneGap;
       }
       {
@@ -4744,8 +5729,8 @@ void drawApp(HWND hwnd, HDC target) {
         y = static_cast<int>(pane.bottom) + kPaneGap;
       }
       {
-        const RECT pane{panel.left, y, panel.right, y + detailsHeight};
-        drawSampleDetailsPane(target, pane, selected, art);
+        const RECT pane{panel.left, y, panel.right, y + viewHeight};
+        drawSampleViewPane(target, pane, selected, art);
         y = static_cast<int>(pane.bottom);
       }
       (void)y;
@@ -4818,47 +5803,66 @@ void drawApp(HWND hwnd, HDC target) {
     return;
   }
 
-  // --- two-pane arrangement view (docs/09) ----------------------------------
+  // --- the MML tab (docs/14) -------------------------------------------------------------------
+  //
+  // THE SAME VIEW, EDITING OR NOT. The user: "it would be best to keep the view exactly the same, and
+  // maybe put a red outline around the whole pane, to signify that you can edit things." So the pane
+  // has ONE drawing path: the same characters, the same font, the same scroll position, the same
+  // token highlight. `g_app.mmlEditing` changes the outline's colour, draws a caret, and routes
+  // keystrokes into the document - nothing else.
+  //
+  // AND THREE GESTURES THE USER ASKED FOR:
+  //   * a click in the document seeks playback to that token's tick;
+  //   * a click on a `#track N` header mutes or unmutes that track;
+  //   * a middle click on it SOLOS it, and a right click unmutes everything.
+  // All four are drawn from rectangles the paint produced, so what responds to a click is what is on
+  // screen - the rule the rest of this application already follows.
   if (g_app.sidebarTab == 3) {
-    // THE MML TAB: a view of the loaded sequence, and the token under the playhead highlighted.
-    //
-    // It is generated and never stored because AKAO VERSION_1_0 contains no MML text at all - the
-    // format is binary, 0x00-0x99 note bytes and 0xA0-0xFF opcodes (docs/13 16.1, docs/14). So there
-    // is nothing to load from a file and nothing to keep in step: `toMml` reads the same `Sequence`
-    // the piano roll and the effect lanes read, which is what makes the text a view rather than a
-    // second copy of the song.
-    //
-    // THE HIGHLIGHT IS NOT A SECOND OPINION ABOUT WHERE A TOKEN IS. `toMml` fills the token spans
-    // from the same pass that writes the characters, so the byte range and the text cannot disagree;
-    // this function only turns a byte range into a rectangle. The row highlighting rule is the
-    // engine's too: a token is current from its own first event's tick to the NEXT token's, so the
-    // spans tile each track and exactly one is lit per track at any playhead tick - which is what
-    // "the MML that is playing" means when several tracks sound at once.
-    //
-    // READ-ONLY. Editing means `mml::fromMml`, which exists and round-trips (90 of 90 songs,
-    // tests/mml_roundtrip.cpp) but refuses a WIDTH-changing edit - inserting, deleting or re-timing -
-    // because that moves every byte after it and the format addresses its loops and jumps with
-    // relative offsets. An editor that must reject some keystrokes, on a surface with a moving
-    // highlight, is a UI decision nobody has made yet.
     RECT pane{};
     GetClientRect(g_app.window != nullptr ? g_app.window : hwnd, &pane);
     // `mmlBody`, NOT `body`: this function already has a `body` (the panel background) and the note
     // elsewhere in it records that a `body` hiding another `body` has cost this project a fill
     // painting over the wrong rectangle before.
     RECT mmlBody{kSidebarWidth + 24, kHeaderHeight + 24, pane.right - 24, pane.bottom - 24};
+    // A STATE LINE AT THE FOOT, which is where a refusal is stated. It is outside the body so the
+    // outline can flash around a pane whose geometry never changes.
+    const int kMmlStatusHeight = 20;
+    RECT mmlStatus{mmlBody.left, mmlBody.bottom, mmlBody.right, mmlBody.bottom + kMmlStatusHeight};
+    mmlBody.bottom -= kMmlStatusHeight;
     if (mmlBody.right > mmlBody.left && mmlBody.bottom > mmlBody.top) {
+      const MmlView& view = mmlView();
+
+      // THE OUTLINE. Red while editing, and it ALTERNATES once a parse has been refused - the flash
+      // the user asked for. `mmlFlashOn` is derived from the clock rather than stored, so a refusal
+      // that is still on screen keeps flashing without a second timer and cannot get stuck on.
+      const bool invalid = !g_app.mmlEditError.empty();
+      if (invalid) g_app.mmlFlashOn = ((GetTickCount64() - g_app.mmlInvalidAt) / 250) % 2 == 0;
+      const COLORREF outline = g_app.mmlEditing ? (invalid && !g_app.mmlFlashOn ? RGB(120, 30, 30)
+                                                                            : RGB(226, 72, 72))
+                                                : RGB(46, 54, 70);
       HBRUSH mmlBg = CreateSolidBrush(RGB(21, 24, 31));
       FillRect(target, &mmlBody, mmlBg);
       DeleteObject(mmlBg);
       SetBkMode(target, TRANSPARENT);
+      {
+        HBRUSH rim = CreateSolidBrush(outline);
+        FrameRect(target, &mmlBody, rim);
+        if (g_app.mmlEditing) {
+          // TWO PIXELS WHILE EDITING. A one-pixel frame in a dark pane is a shade, and the whole point
+          // of the outline is that it is unmistakable.
+          RECT inner{mmlBody.left + 1, mmlBody.top + 1, mmlBody.right - 1, mmlBody.bottom - 1};
+          FrameRect(target, &inner, rim);
+        }
+        DeleteObject(rim);
+      }
 
-      // A BUTTON ROW AT THE TOP OF THE PANE. `Edit` turns the pane into the editor; while editing,
-      // `Apply` parses the text back into the sequence and `Cancel` throws the text away. Laid out and
-      // hit-tested from the same rectangles, so a click cannot land somewhere the paint did not draw.
+      // A BUTTON ROW AT THE TOP OF THE PANE, the only thing above the text. `Edit` turns the pane into
+      // the editor; while editing, `Apply` commits and `Cancel` abandons. Laid out and hit-tested from
+      // the same rectangles, so a click cannot land somewhere the paint did not draw.
       const int kMmlButtonH = 24;
       const int kMmlButtonW = 78;
       const auto button = [&](RECT& out, int rightEdge, const char* key, bool emphasised) {
-        out = RECT{rightEdge - kMmlButtonW, mmlBody.top, rightEdge, mmlBody.top + kMmlButtonH - 4};
+        out = RECT{rightEdge - kMmlButtonW, mmlBody.top + 2, rightEdge, mmlBody.top + kMmlButtonH - 2};
         HBRUSH fill = CreateSolidBrush(emphasised ? RGB(58, 74, 104) : RGB(38, 43, 55));
         FillRect(target, &out, fill);
         DeleteObject(fill);
@@ -4869,46 +5873,60 @@ void drawApp(HWND hwnd, HDC target) {
         return out.left - 8;
       };
       if (g_app.mmlEditing) {
-        int edge = mmlBody.right;
+        int edge = mmlBody.right - 4;
         edge = button(g_app.mmlCancelButton, edge, "mml.cancel", false);
         edge = button(g_app.mmlApplyButton, edge, "mml.apply", true);
         g_app.mmlEditButton = RECT{0, 0, 0, 0};
       } else {
-        g_app.mmlEditButton = RECT{mmlBody.right - kMmlButtonW, mmlBody.top, mmlBody.right,
-                                   mmlBody.top + kMmlButtonH - 4};
         RECT discard{};
-        button(discard, mmlBody.right, "mml.edit", false);
+        g_app.mmlEditButton = RECT{0, 0, 0, 0};
+        button(discard, mmlBody.right - 4, "mml.edit", false);
         g_app.mmlEditButton = discard;
         g_app.mmlApplyButton = RECT{0, 0, 0, 0};
         g_app.mmlCancelButton = RECT{0, 0, 0, 0};
       }
 
-      const MmlView& view = mmlView();
-      if (view.text.empty()) {
-        if (g_app.mmlScroll != nullptr) ShowWindow(g_app.mmlScroll, SW_HIDE);
-        if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
-        SetTextColor(target, RGB(150, 158, 176));
-        RECT empty{mmlBody.left, mmlBody.top + kMmlButtonH, mmlBody.right, mmlBody.bottom};
-        DrawTextW(target, toWide(akseq::loc::tr("mml.nosong")).c_str(), -1, &empty,
-                  DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-      } else if (g_app.mmlEditing) {
-        // THE EDITOR IS A REAL EDIT CONTROL, placed over the text area rather than drawn into it: a
-        // caret, a selection, the usual keys and the wheel all come from the platform, and none of
-        // them can disagree with what the model would be given on Apply.
-        if (g_app.mmlScroll != nullptr) ShowWindow(g_app.mmlScroll, SW_HIDE);
-        if (g_app.mmlEdit != nullptr) {
-          const int top = mmlBody.top + kMmlButtonH + 4;
-          SetWindowPos(g_app.mmlEdit, HWND_TOP, mmlBody.left, top, mmlBody.right - mmlBody.left,
-                       mmlBody.bottom - top, SWP_SHOWWINDOW);
+      // The state line. It says what the pane is doing, and on a refusal it says so in the user's
+      // language - "invalid MML" is the user's own wording, and the core's own detail follows it
+      // because "invalid" alone does not say which token.
+      {
+        HBRUSH bar = CreateSolidBrush(RGB(26, 29, 37));
+        FillRect(target, &mmlStatus, bar);
+        DeleteObject(bar);
+        std::string message;
+        COLORREF colour = RGB(122, 134, 158);
+        if (g_app.mmlEditing && !g_app.mmlEditError.empty()) {
+          message = akseq::loc::tr("mml.invalid");
+          if (!g_app.mmlEditError.empty()) message += "  -  " + g_app.mmlEditError;
+          colour = RGB(255, 150, 150);
+        } else if (g_app.mmlEditing) {
+          message = akseq::loc::tr("mml.editing");
+          colour = RGB(255, 190, 150);
+        } else if (!view.text.empty()) {
+          // THE GUTTER'S LEGEND, followed by the hint. The letters beside each `#track` line are a
+          // control's state, and a control whose notation is not written down anywhere is a puzzle -
+          // the same reason the transport's readouts are labelled rather than coloured.
+          message = akseq::loc::tr("mml.state.legend") + "      " +
+                    akseq::loc::tr("mml.edit.hint");
         }
-        if (!g_app.mmlEditError.empty()) {
-          SetTextColor(target, RGB(255, 150, 150));
-          RECT err{mmlBody.left, mmlBody.bottom - 18, mmlBody.right, mmlBody.bottom};
-          DrawTextW(target, toWide(g_app.mmlEditError).c_str(), -1, &err,
+        if (!message.empty()) {
+          SetTextColor(target, colour);
+          RECT lineRect{mmlStatus.left + 2, mmlStatus.top, mmlStatus.right - 2, mmlStatus.bottom};
+          DrawTextW(target, toWide(message).c_str(), -1, &lineRect,
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
+      }
+
+      g_app.mmlTrackHeaders.clear();
+      g_app.mmlHighlightRect = RECT{0, 0, 0, 0};
+      if (view.text.empty()) {
+        if (g_app.mmlScroll != nullptr) ShowWindow(g_app.mmlScroll, SW_HIDE);
+        SetTextColor(target, RGB(150, 158, 176));
+        RECT emptyRect{mmlBody.left + 8, mmlBody.top + kMmlButtonH + 6, mmlBody.right,
+                       mmlBody.bottom};
+        DrawTextW(target, toWide(akseq::loc::tr("mml.nosong")).c_str(), -1, &emptyRect,
+                  DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
       } else {
-        if (g_app.mmlEdit != nullptr) ShowWindow(g_app.mmlEdit, SW_HIDE);
         HFONT mmlFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                     FIXED_PITCH, L"Consolas");
@@ -4928,7 +5946,8 @@ void drawApp(HWND hwnd, HDC target) {
         if (g_app.mmlScrollLine < 0) g_app.mmlScrollLine = 0;
 
         // THE SCROLLBAR, a real control beside the text. Its page is the visible rows and its range is
-        // every row, so dragging it and the wheel move the same number.
+        // every row, so dragging it and the wheel move the same number. It stays while EDITING: it is
+        // part of the view's shape, and taking it away is the layout change the user objected to.
         if (g_app.mmlScroll != nullptr) {
           SCROLLINFO si{};
           si.cbSize = sizeof(si);
@@ -4939,21 +5958,38 @@ void drawApp(HWND hwnd, HDC target) {
           si.nPos = g_app.mmlScrollLine;
           SetScrollInfo(g_app.mmlScroll, SB_CTL, &si, TRUE);
           if (g_app.mmlScrollMax > 0) {
-            SetWindowPos(g_app.mmlScroll, HWND_TOP, mmlBody.right - 14, textTop, 14,
-                         mmlBody.bottom - textTop, SWP_SHOWWINDOW);
+            SetWindowPos(g_app.mmlScroll, HWND_TOP, mmlBody.right - 18, textTop, 14,
+                         mmlBody.bottom - textTop - 2, SWP_SHOWWINDOW | SWP_NOACTIVATE);
           } else {
             ShowWindow(g_app.mmlScroll, SW_HIDE);
           }
         }
-        const int textRight = mmlBody.right - (g_app.mmlScrollMax > 0 ? 18 : 0);
+        const int textRight = mmlBody.right - (g_app.mmlScrollMax > 0 ? 22 : 8);
+        // THE STATE GUTTER IS PART OF THE LAYOUT, NOT AN OVERLAY. The document's first character is
+        // drawn at `mmlTextLeft`, and every column calculation - the highlight bars, the caret and the
+        // click-to-seek hit test - comes from that one number, so a click lands on the character it is
+        // over.
+        //
+        // THE WIDTH DOES NOT DEPEND ON EDITING, deliberately. The arrows in the gutter are hidden while
+        // editing (see the drawing block), but the COLUMN stays: the user's complaint about this pane
+        // was that pressing Edit changed the layout, and a text column that jumps 23 pixels sideways is
+        // exactly that complaint, made again by a different control.
+        constexpr int kMmlGutterWidth = 23;
+        const int mmlTextLeft = mmlBody.left + 4 + kMmlGutterWidth;
+        const int mmlVisibleLeft = mmlBody.left + 3;
+        // The character grid, RECORDED WHERE IT IS LAID OUT so the press path cannot disagree with it.
+        g_app.mmlTextRect = RECT{mmlTextLeft, textTop, textRight, mmlBody.bottom};
+        g_app.mmlCellWidth = cellW;
+        g_app.mmlLineHeight = lineH;
 
-        // WHICH TOKENS ARE CURRENT. `playTick` is the app's own playhead, the same number the
-        // transport readout and the piano roll use - so the highlight stops moving when playback does.
+        // WHICH TOKENS ARE CURRENT. `playTick` is the app's own playhead, the same number the transport
+        // readout and the piano roll use - so the highlight stops moving when playback does.
         const std::int32_t tick = static_cast<std::int32_t>(g_app.playTick);
         const auto rowOf = [&](std::size_t begin) {
           const int line = lineOfOffset(view, begin);
           return line < 0 ? -1 : line - g_app.mmlScrollLine;
         };
+        bool haveHighlight = false;
         for (const akseq::mml::MmlTokenSpan& span : view.spans) {
           if (tick < span.startTick || tick >= span.endTick) continue;
           const int row = rowOf(span.begin);
@@ -4969,13 +6005,23 @@ void drawApp(HWND hwnd, HDC target) {
           // Bright enough to be seen at a glance against the pane (21,24,31) WITHOUT becoming a second
           // colour scheme: the token's own text is drawn on top in the same light grey, so the bar
           // reads as "this is where the playhead is" rather than as a different kind of token.
-          RECT bar{mmlBody.left + static_cast<int>(col) * cellW, textTop + row * lineH,
-                   mmlBody.left + static_cast<int>(col + (stop - span.begin)) * cellW,
+          RECT bar{mmlTextLeft + static_cast<int>(col) * cellW, textTop + row * lineH,
+                   mmlTextLeft + static_cast<int>(col + (stop - span.begin)) * cellW,
                    textTop + (row + 1) * lineH};
           HBRUSH lit = CreateSolidBrush(RGB(64, 92, 138));
           FillRect(target, &bar, lit);
           DeleteObject(lit);
+          if (!haveHighlight) {
+            g_app.mmlHighlightRect = bar;
+            haveHighlight = true;
+          } else {
+            g_app.mmlHighlightRect.left = std::min<LONG>(g_app.mmlHighlightRect.left, bar.left);
+            g_app.mmlHighlightRect.top = std::min<LONG>(g_app.mmlHighlightRect.top, bar.top);
+            g_app.mmlHighlightRect.right = std::max<LONG>(g_app.mmlHighlightRect.right, bar.right);
+            g_app.mmlHighlightRect.bottom = std::max<LONG>(g_app.mmlHighlightRect.bottom, bar.bottom);
+          }
         }
+
         // THE TEXT AFTER THE BARS, so a highlight never covers the token it is highlighting. Only the
         // visible rows are touched: a full song is a few thousand lines and drawing them all to clip
         // them away is what the scrollbar exists to avoid.
@@ -4986,12 +6032,145 @@ void drawApp(HWND hwnd, HDC target) {
           std::size_t end = view.lineStarts[line + 1];
           if (end > begin && view.text[end - 1] == '\n') --end;
           const int y = textTop + row * lineH;
-          RECT clip{mmlBody.left, y, textRight, y + lineH};
-          SetTextColor(target, RGB(198, 206, 222));
+
+          // A `#track N` HEADER IS A CHANNEL CONTROL. Its row is recorded with the track it names, so
+          // the press path turns a click into a mute or a solo - and the row is drawn a shade brighter,
+          // which is what tells the user it is a control rather than text.
+          //
+          // THE RECTANGLE SPANS THE WHOLE ROW, gutter to text edge. A rectangle covering only the text
+          // leaves a strip that looks like part of the control and is not, so a press aimed at the row's
+          // leading edge did nothing at all - the "control that is there but does nothing" failure this
+          // project keeps meeting.
+          const int headerTrack = mmlTrackOfLine(view, static_cast<int>(line));
+          if (headerTrack >= 0) {
+            RECT headRect{mmlVisibleLeft, y, textRight, y + lineH};
+            HBRUSH headBrush = CreateSolidBrush(RGB(30, 36, 48));
+            FillRect(target, &headRect, headBrush);
+            DeleteObject(headBrush);
+            AppState::MmlTrackHeader entry;
+            entry.rect = headRect;
+            entry.track = headerTrack;
+            g_app.mmlTrackHeaders.push_back(entry);
+          }
+
+          RECT clip{mmlBody.left + 4, y, textRight, y + lineH};
+          SetTextColor(target, headerTrack >= 0 ? RGB(150, 200, 255) : RGB(198, 206, 222));
           const std::wstring wide = toWide(view.text.substr(begin, end - begin));
-          ExtTextOutW(target, mmlBody.left, y, ETO_CLIPPED, &clip, wide.c_str(),
+          ExtTextOutW(target, mmlTextLeft, y, ETO_CLIPPED, &clip, wide.c_str(),
                       static_cast<UINT>(wide.size()), nullptr);
         }
+
+        // ==========================================================================================
+        // THE STATE GUTTER, drawn AFTER the text so it sits over the row rather than under it.
+        //
+        // WHY A COLUMN AND NOT A PREFIX ON THE `#track` LINE. The document is generated and parsed by
+        // `akseq::mml`, and a marker written INTO it would be text the parser has to accept - so every
+        // keystroke in the editor would fail validation against text that had never been touched. The
+        // gutter is presentation: the document says `#track 3`, and the pane says what track 3 is doing.
+        //
+        // THIS IS THE USER'S REQUEST: "update the track lines to indicate which tracks are solo'd and
+        // which ones are muted and active". So each track's header carries two letters when both are
+        // true, one when one is, and NOTHING when the track is simply playing:
+        //
+        //     M   the user muted it
+        //     S   it is in the solo set
+        //     MS  both (muted wins for the audio, and both are still worth seeing)
+        //     -   active: neither muted nor soloed, so it is playing
+        //
+        // THE `-` IS DELIBERATE AND IS NOT DECORATION. An empty cell and a cell that says "active" look
+        // the same in a screenshot, and the user asked for ACTIVE to be indicated - so it is written.
+        // A track silenced because ANOTHER track is soloed is drawn dimmed but with no letter, because
+        // its own state is not muted: what muted it is elsewhere on screen.
+        // ==========================================================================================
+        if (g_app.mmlEditing) {
+          // No gutter while editing: the caret and the columns have to agree with the text, and the
+          // edit surface is about the document rather than about the mix.
+        } else {
+          RECT gutter{mmlVisibleLeft, textTop, mmlVisibleLeft + kMmlGutterWidth,
+                      textTop + visible * lineH};
+          if (gutter.bottom > mmlBody.bottom - 2) gutter.bottom = mmlBody.bottom - 2;
+          HBRUSH gb = CreateSolidBrush(RGB(17, 20, 27));
+          FillRect(target, &gutter, gb);
+          DeleteObject(gb);
+          for (int row = 0; row < visible; ++row) {
+            const std::size_t line = static_cast<std::size_t>(row + g_app.mmlScrollLine);
+            if (line + 1 >= view.lineStarts.size()) break;
+            const int track = mmlTrackOfLine(view, static_cast<int>(line));
+            if (track < 0) continue;
+            const bool muted = (g_app.mutedMask & (std::uint64_t{1} << static_cast<unsigned>(track))) != 0;
+            const bool soloed = isTrackSoloed(track);
+            const int y = textTop + row * lineH;
+            RECT cell{mmlVisibleLeft, y, mmlVisibleLeft + kMmlGutterWidth, y + lineH};
+            // THE THREE STATES THE USER NAMED, and a fourth that is implied by the first.
+            //
+            //   M   muted - either by the user, or because ANOTHER track is soloed. Both are "not
+            //       audible", and a mixer shows a silenced channel as silenced whoever silenced it.
+            //       The distinction is still visible: the M button on that track's arrangement row is
+            //       only lit when the USER muted it.
+            //   S   in the solo set
+            //   MS  both
+            //   -   active: audible, neither muted nor soloed
+            const bool audible = !muted && (g_app.soloMask == 0 || soloed);
+            std::string marker;
+            COLORREF colour = RGB(96, 106, 128);
+            if (muted && soloed) {
+              marker = "MS";
+              colour = RGB(226, 140, 120);
+            } else if (muted) {
+              marker = "M";
+              colour = RGB(214, 96, 96);
+            } else if (soloed) {
+              marker = "S";
+              colour = RGB(255, 214, 140);
+            } else {
+              marker = "-";
+              colour = audible ? RGB(96, 150, 110) : RGB(90, 98, 116);
+            }
+            // A coloured bar down the leading edge, so the state is visible at a glance and not only by
+            // reading two letters - the same reason the tab strip marks its selection with a bar.
+            if (muted || soloed) {
+              RECT edge{cell.left, cell.top + 2, cell.left + 2, cell.bottom - 2};
+              HBRUSH eb = CreateSolidBrush(colour);
+              FillRect(target, &edge, eb);
+              DeleteObject(eb);
+            }
+            SetTextColor(target, colour);
+            RECT text{cell.left + 3, cell.top, cell.right, cell.bottom};
+            DrawTextW(target, toWide(marker).c_str(), -1, &text,
+                      DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            // A silenced track's own line is dimmed too, so the state is legible from the text row and
+            // not only from the margin: a mixer shows a muted channel as muted, everywhere.
+            if (!audible) {
+              const std::size_t textBegin = view.lineStarts[line];
+              std::size_t textEnd = view.lineStarts[line + 1];
+              if (textEnd > textBegin && view.text[textEnd - 1] == '\n') --textEnd;
+              RECT dim{mmlTextLeft, y, textRight, y + lineH};
+              HBRUSH dimBrush = CreateSolidBrush(RGB(21, 24, 31));
+              FillRect(target, &dim, dimBrush);
+              DeleteObject(dimBrush);
+              SetTextColor(target, RGB(104, 112, 130));
+              const std::wstring wide = toWide(view.text.substr(textBegin, textEnd - textBegin));
+              ExtTextOutW(target, mmlTextLeft, y, ETO_CLIPPED, &dim, wide.c_str(),
+                          static_cast<UINT>(wide.size()), nullptr);
+            }
+          }
+        }
+
+        // THE CARET, drawn on top of the text it sits in. A one-character bar rather than a blinking
+        // one: the pane already has a flash for refusals, and a second moving thing would compete
+        // with it. Its position comes from the same line/column arithmetic the click uses.
+        if (g_app.mmlEditing && g_app.mmlCaret >= 0) {
+          const MmlCell cell = mmlCellOfOffset(view, static_cast<std::size_t>(g_app.mmlCaret));
+          const int row = cell.line - g_app.mmlScrollLine;
+          if (row >= 0 && row < visible && cell.column >= 0) {
+            const int x = mmlTextLeft + cell.column * cellW;
+            RECT caret{x, textTop + row * lineH, x + 2, textTop + (row + 1) * lineH};
+            HBRUSH ink = CreateSolidBrush(RGB(255, 226, 150));
+            FillRect(target, &caret, ink);
+            DeleteObject(ink);
+          }
+        }
+
         SelectObject(target, previousFont);
         DeleteObject(mmlFont);
       }
@@ -5280,11 +6459,16 @@ void drawApp(HWND hwnd, HDC target) {
         DeleteObject(dotBrush);
       }
 
-      SetTextColor(target, g_app.player && g_app.player->isTrackMuted(row.track)
-                               ? RGB(104, 110, 126)
-                               : (g_app.soloTrack == row.track
-                                      ? RGB(255, 214, 140)
-                                      : (selected ? RGB(240, 244, 250) : RGB(150, 158, 176))));
+      // THE ROW'S STATE, resolved once, so the label's colour, the two buttons and the text all agree.
+      //
+      // `mutedRow` is the SECONDARY state as well as the user's own: a track silenced because something
+      // else is soloed reads as muted, which is what it sounds like. `soloed` is the user's bit in the
+      // solo SET - "these tracks are soloed" is now a set, which is what the user asked for.
+      const bool mutedRow = g_app.player != nullptr && g_app.player->isTrackMuted(row.track);
+      const bool soloed = isTrackSoloed(static_cast<int>(row.track));
+      SetTextColor(target, mutedRow ? RGB(104, 110, 126)
+                                   : (soloed ? RGB(255, 214, 140)
+                                             : (selected ? RGB(240, 244, 250) : RGB(150, 158, 176))));
       // The marker is a PREFIX on the row label rather than a colour alone: the state has to be
       // visible without knowing which shade means what, and it is the only place mute and solo show.
       // TWO BUTTONS, at the head of the row. Drawn before the label and stored, so the click uses the
@@ -5294,15 +6478,13 @@ void drawApp(HWND hwnd, HDC target) {
         const int boxTop = y + (row.height - 15) / 2;
         g_app.trackMuteRect[row.track] = RECT{arr.left + 6, boxTop, arr.left + 21, boxTop + 15};
         g_app.trackSoloRect[row.track] = RECT{arr.left + 24, boxTop, arr.left + 39, boxTop + 15};
-        const bool muted = g_app.player != nullptr && g_app.player->isTrackMuted(row.track);
-        const bool soloed = g_app.soloTrack == row.track;
-        HBRUSH mBrush = CreateSolidBrush(muted ? RGB(214, 96, 96) : RGB(38, 42, 54));
+        HBRUSH mBrush = CreateSolidBrush(mutedRow ? RGB(214, 96, 96) : RGB(38, 42, 54));
         FillRect(target, &g_app.trackMuteRect[row.track], mBrush);
         DeleteObject(mBrush);
         HBRUSH sBrush = CreateSolidBrush(soloed ? RGB(226, 176, 96) : RGB(38, 42, 54));
         FillRect(target, &g_app.trackSoloRect[row.track], sBrush);
         DeleteObject(sBrush);
-        SetTextColor(target, muted ? RGB(255, 236, 236) : RGB(150, 158, 176));
+        SetTextColor(target, mutedRow ? RGB(255, 236, 236) : RGB(150, 158, 176));
         RECT mr{g_app.trackMuteRect[row.track].left, g_app.trackMuteRect[row.track].top,
                 g_app.trackMuteRect[row.track].right, g_app.trackMuteRect[row.track].bottom};
         DrawTextW(target, L"M", -1, &mr, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -6175,8 +7357,7 @@ void drawModulationModal(HDC dc) {
   RECT head{left + 14, top + 10, left + w - 14, top + 32};
   DrawTextW(dc, heading, -1, &head, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-  // The waveform. Two cycles of the form, which for the ramping shapes shows the ramp on the first
-  // pass and the sustain after it - the behaviour these tables exist to capture.
+  // The waveform: exactly one cycle of the modulation form.
   m.shapeArea = RECT{left + 14, top + 40, left + w - 14, top + 40 + 110};
   HBRUSH back = CreateSolidBrush(RGB(14, 16, 22));
   FillRect(dc, &m.shapeArea, back);
@@ -6191,19 +7372,16 @@ void drawModulationModal(HDC dc) {
   const akseq::play::LfoForm* form = akseq::edit::spanShape(span);
   if (form != nullptr && form->count > 3) {
     const std::size_t loopLength = form->count - 3 - form->loopStart;
-    const std::size_t samples = loopLength > 0 ? std::min<std::size_t>(loopLength * 2, 512) : 0;
-    // The first pass plays the whole form, including any ramp; after that it loops. Sampling the form
-    // rather than the loop is what makes the ramp visible.
-    const std::size_t span_ = form->count - 3;
+    const std::size_t samples = loopLength;
     const int width = m.shapeArea.right - m.shapeArea.left - 1;
     const int half = (m.shapeArea.bottom - m.shapeArea.top) / 2 - 4;
     HPEN curve = CreatePen(PS_SOLID, 1, modulationColour(span.isTremolo));
     SelectObject(dc, curve);
     bool started = false;
     for (std::size_t i = 0; i < samples; ++i) {
-      const std::size_t step = i < span_ ? i : form->loopStart + ((i - span_) % std::max<std::size_t>(loopLength, 1));
+      const std::size_t step = form->loopStart + i;
       const int v = form->values[step < form->count ? step : form->count - 1];
-      const int x = m.shapeArea.left + static_cast<int>(static_cast<double>(i) / samples * width);
+      const int x = m.shapeArea.left + static_cast<int>(static_cast<double>(i) / (samples > 1 ? samples - 1 : 1) * width);
       const int y = midY - static_cast<int>(static_cast<double>(v) / 32768.0 * half);
       if (!started) {
         MoveToEx(dc, x, y, nullptr);
@@ -6470,29 +7648,19 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
       // THE MML PANE'S OWN CONTROLS, created once and hidden until the tab needs them.
       //
-      // A REAL SCROLLBAR RATHER THAN A DRAWN ONE. The pane can hold a few hundred lines for a full
+      // A REAL SCROLLBAR RATHER THAN A DRAWN ONE. The pane can hold a few thousand lines for a full
       // song, so it needs a scrollbar a user can drag, page and click - and the native control gives
       // all three, plus the wheel contract, without a hit-test of my own that would drift from the
-      // drawing. The EDIT control is the same bargain for editing: a composer gets a caret, selection
-      // and the usual keys for free, and this app keeps its custom renderer for the READ view, where
-      // the playhead highlight lives.
+      // drawing.
+      //
+      // THERE IS NO EDIT CONTROL ANY MORE. The pane's editor is the pane: the same font, the same
+      // characters, the same rectangles, with a red outline and a caret (see the note above
+      // `mmlCellOfOffset`). A real EDIT control would change the layout the moment Edit was pressed,
+      // which is exactly what the user objected to - and it measured at 40 ms per open at 65 KB, which
+      // is a stall on a document this app generates rather than loads.
       g_app.mmlScroll = CreateWindowExW(
           0, L"SCROLLBAR", L"", WS_CHILD | SBS_VERT | WS_CLIPSIBLINGS, 0, 0, 16, 100, hwnd,
           reinterpret_cast<HMENU>(3), nullptr, nullptr);
-      g_app.mmlEdit = CreateWindowExW(
-          WS_EX_CLIENTEDGE, L"EDIT", L"",
-          WS_CHILD | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL |
-              ES_WANTRETURN | ES_NOHIDESEL | WS_CLIPSIBLINGS,
-          0, 0, 100, 100, hwnd, reinterpret_cast<HMENU>(4), nullptr, nullptr);
-      HFONT mmlMonoFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                                      FIXED_PITCH, L"Consolas");
-      if (g_app.mmlEdit != nullptr) {
-        SendMessageW(g_app.mmlEdit, WM_SETFONT, reinterpret_cast<WPARAM>(mmlMonoFont), TRUE);
-        // The editor takes the tab key, so a `#track` line cannot be indented by accident and focus
-        // cannot escape the control by keyboard while a composer is typing.
-        SendMessageW(g_app.mmlEdit, EM_SETLIMITTEXT, 0, 0);
-      }
 
       // One filler for all three tabs. This used to fill the list directly, which is how a tab switch
       // could leave the previous tab's rows on screen: two places writing one control.
@@ -6608,7 +7776,23 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             clampScroll(hwnd);
           }
         }
-        invalidatePanes(hwnd);
+        // THE MML PANE'S SCROLLBAR IS THE ONLY THING THAT CHANGES ON A PLAYBACK TICK, and the whole
+        // pane used to be invalidated for it. `invalidatePanes` covers the client right of the sidebar,
+        // which on this tab is the entire document; the playhead highlight is a token, so that is what
+        // is invalidated.
+        //
+        // THIS IS THE FIX FOR THE REPORTED FREEZE: the timer fires every 16 ms, so a full-pane
+        // invalidation repainted a 1424x861 double-buffered bitmap sixty times a second - the tab strip,
+        // the header, the transport and every visible row of text - which starves the UI thread while the
+        // audio device thread keeps playing. That is exactly "everything freezes and nothing responds to
+        // a mouse except in the header. Music still plays."
+        if (g_app.sidebarTab == 3 && g_app.mmlHighlightRect.right > g_app.mmlHighlightRect.left) {
+          RECT damage = g_app.mmlHighlightRect;
+          InflateRect(&damage, 2, 2);
+          InvalidateRect(hwnd, &damage, FALSE);
+        } else {
+          invalidatePanes(hwnd);
+        }
       }
       return 0;
     }
@@ -6635,11 +7819,74 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         g_app.adsrTyping = false;
         g_app.adsrEntry.clear();
       }
+      // THE SONG TAB'S OWN CONTROLS: the two editable fields, the driver drop-down and its Change
+      // button. Tested before everything else on this tab because they are drawn over the pane, and -
+      // like every other control in this app - from the rectangles the paint produced.
+      if (g_app.sidebarTab == 0) {
+        const auto inBox = [&](const RECT& r) {
+          return r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        };
+        // A CLICK ANYWHERE ELSE CLOSES AN OPEN DROP-DOWN. A list that stayed open would swallow the
+        // next click, which is the "control that does nothing" failure in a different costume.
+        const bool wasOpen = g_app.driverMenuOpen >= 0;
+        g_app.driverMenuOpen = -1;
+        if (wasOpen) {
+          for (int i = 0; i < g_app.driverItemCount; ++i) {
+            if (!inBox(g_app.driverItemRect[i])) continue;
+            const auto all = akseq::config::drivers();
+            if (i >= static_cast<int>(all.size())) break;
+            g_app.driverId = std::string(all[static_cast<std::size_t>(i)].id);
+            showStatus(std::string(akseq::loc::tr("driver.label")) + ": " +
+                       std::string(akseq::loc::tr(all[static_cast<std::size_t>(i)].title)));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (inBox(g_app.driverDownRect)) {
+          g_app.driverMenuOpen = 0;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        if (g_app.driverChangeRect.right > g_app.driverChangeRect.left &&
+            inBox(g_app.driverChangeRect)) {
+          // THE CHANGE BUTTON IS A PLACEHOLDER, and it says so. The user: "There will be a change
+          // button which can attempt to migrate the current driver to another one. Put the change
+          // button beside the drop down, however leave it as a place holder for now." A migration
+          // rewrites a song for another driver's opcode set and no such rewrite exists, so the honest
+          // answer is the sentence rather than a silent no-op.
+          showStatus(akseq::loc::tr("driver.change.hint"));
+          MessageBoxW(hwnd, toWide(akseq::loc::tr("driver.dialog.note")).c_str(),
+                      toWide(akseq::loc::tr("driver.dialog.title")).c_str(),
+                      MB_OK | MB_ICONINFORMATION);
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        for (int i = 0; i < 2; ++i) {
+          if (!inBox(g_app.songFieldRect[i])) continue;
+          g_app.songField = i;
+          g_app.songEntry = i == 0 ? g_app.songTitleEdit : g_app.songFileEdit;
+          SetFocus(hwnd);
+          showStatus("type a value, Enter applies it, Escape abandons it");
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+      }
       // THE MML PANE'S OWN BUTTONS. Tested before the panes for the same reason the effect rack is:
       // they are painted over the pane, so a click on one must not also fall through to whatever the
-      // pane would have done with it. `Edit` opens the editor, `Apply` adopts the text and `Cancel`
-      // throws it away; the rectangles come from the paint, so a click cannot land on a button that
+      // pane would have done with it. `Edit` turns the pane into the editor, `Apply` commits and
+      // `Cancel` abandons; the rectangles come from the paint, so a click cannot land on a button that
       // was not drawn.
+      //
+      // AND IT CONSUMES ONLY WHAT IT IS SHOWING. This block used to end in an unconditional `return 0`,
+      // which swallowed EVERY press on this tab - including a press on the transport ribbon, which sits
+      // in the same client area above the pane. Measured against the geometry: the pane's top is
+      // `kHeaderHeight + 24` = 94 while the ribbon occupies y 26..60 and its buttons start at
+      // x = kSidebarWidth + 12, well inside the pane's x range - so Play, Stop, Undo, Redo and Export
+      // did nothing at all while the MML tab was open, and neither did anything else in the header.
+      // That is the reported symptom exactly: "the tabs and transport pane at the top and the export
+      // buttons at the bottom stop responding".
       if (g_app.sidebarTab == 3) {
         const auto hits = [&](const RECT& r) {
           return r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
@@ -6649,19 +7896,108 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
           return 0;
         }
         if (hits(g_app.mmlApplyButton)) {
-          leaveMmlEdit(true);
+          // APPLY IS THE SAME VALIDATION THE EDITOR HAS BEEN RUNNING ALL ALONG. By the time this is
+          // pressed the document either already describes the song or has been flagged invalid, so
+          // this adopts what the user typed and closes the editor - and a document that is still
+          // invalid refuses here, flashing the outline, rather than closing over a broken song.
+          if (g_app.mmlEditError.empty()) {
+            leaveMmlEdit();
+          } else {
+            mmlValidateInPlace();
+          }
           return 0;
         }
         if (hits(g_app.mmlCancelButton)) {
-          leaveMmlEdit(false);
+          // CANCEL THROWS THE TEXT AWAY AND REBUILDS THE VIEW FROM THE MODEL. The document is a VIEW,
+          // so "discard" means regenerating it - there is no second copy of the song to restore.
+          g_app.mmlCaret = -1;
+          g_app.mmlEditing = false;
+          g_app.mmlEditError.clear();
+          g_app.mmlInvalidAt = 0;
+          invalidateMmlView();
+          InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
-        // THE PANE SWALLOWS EVERY OTHER PRESS. It covers the client area on this tab, so nothing behind
-        // it is visible, and a press that fell through to the arrangement or the roll would edit a song
-        // the user cannot see - the same rule the effect rack and the reverb badge follow for being
-        // painted over the panes. While the editor is open its own control takes the clicks, so this
-        // only ever sees presses on the read view.
-        return 0;
+
+        // THE `#track N` HEADERS ARE CHANNEL CONTROLS. The user: "The #track headers can be treated
+        // like channels, if a user left clicks it, it can mute and unmute it. If they middle-click it,
+        // it solo's that track. If they right-click it, all tracks default back to unmuted." So the
+        // header row is tested BEFORE the document behind it, which is the rule this app follows
+        // everywhere a control is drawn over content.
+        //
+        // THE PRESS RECTANGLE IS THE WHOLE ROW. The paint records it from `mmlVisibleLeft` to `textRight`
+        // - the gutter, the text and the blank space after it - so there is no column of the header that
+        // looks like a control and is not one. A gap between the drawn row and the tested row is how a
+        // press becomes a no-op, which is what the earlier rectangle produced.
+        for (const auto& header : g_app.mmlTrackHeaders) {
+          if (!hits(header.rect) || header.track < 0) continue;
+          const auto bit = std::uint64_t{1} << static_cast<unsigned>(header.track);
+          const bool muted = (g_app.mutedMask & bit) != 0;
+          g_app.mutedMask = muted ? (g_app.mutedMask & ~bit) : (g_app.mutedMask | bit);
+          // A MUTE IS A PLAYER SETTING, NOT AN EDIT. applyMute pushes it into the running Player so
+          // the change is audible at once and the song is not restarted - the same rule the M/S keys
+          // and the mixer buttons follow.
+          applyMute();
+          showStatus(akseq::loc::tr(muted ? "mml.track.unmuted" : "mml.track.muted",
+                                    {{"track", std::to_string(header.track + 1)}}));
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        // A CLICK IN THE DOCUMENT SEEKS, but only when the pane is NOT being edited: while editing the
+        // same gesture places the caret, which is what a click in a text view has to mean. It is
+        // confined to the text grid the paint recorded, so a press in the pane's margins - or on the
+        // status line, or on the outline - is not a seek either.
+        //
+        // The line and column come from the grid the PAINT recorded (`mmlTextRect`, `mmlCellWidth`,
+        // `mmlLineHeight`), never from a second copy of the geometry here: this project has drawn one
+        // rectangle and hit-tested another more than once, and a character cell is exactly the kind of
+        // small offset that is invisible until a click lands on the wrong token.
+        const bool inTextGrid =
+            x >= g_app.mmlTextRect.left - 23 && x < g_app.mmlTextRect.right &&
+            y >= g_app.mmlTextRect.top && y < g_app.mmlTextRect.bottom;
+        const int column = g_app.mmlCellWidth > 0
+                               ? (x - static_cast<int>(g_app.mmlTextRect.left)) / g_app.mmlCellWidth
+                               : -1;
+        const int row = g_app.mmlLineHeight > 0
+                            ? (y - static_cast<int>(g_app.mmlTextRect.top)) / g_app.mmlLineHeight
+                            : -1;
+        const MmlView& mmlClicked = mmlView();
+        if (inTextGrid && column >= 0 && row >= 0 && row < g_app.mmlVisibleRows) {
+          const std::size_t line = static_cast<std::size_t>(row + g_app.mmlScrollLine);
+          if (line < mmlClicked.lineStarts.size()) {
+            const std::size_t begin = mmlClicked.lineStarts[line];
+            const std::size_t end = line + 1 < mmlClicked.lineStarts.size()
+                                        ? mmlClicked.lineStarts[line + 1]
+                                        : mmlClicked.text.size();
+            std::size_t offset = begin + static_cast<std::size_t>(column);
+            if (offset >= end) offset = end > begin ? end - 1 : begin;
+            if (g_app.mmlEditing) {
+              g_app.mmlCaret = static_cast<int>(offset);
+            } else {
+              const std::int32_t tick = mmlTickAtOffset(mmlClicked, offset);
+              if (tick >= 0) {
+                seekToTick(tick);
+                showStatus(akseq::loc::tr("mml.seek", {{"tick", std::to_string(tick)}}));
+              } else {
+                showStatus(akseq::loc::tr("mml.noseek"));
+              }
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+        }
+        // EVERYTHING ELSE FALLS THROUGH. The pane covers the client area on this tab, so a press that
+        // fell through to the arrangement or the roll would act on a song the user cannot see - the same
+        // rule the effect rack and the reverb badge follow for being painted over the panes. But
+        // falling through to the TAB STRIP and the TRANSPORT RIBBON is exactly right: they are drawn
+        // above and below this pane, they are visible, and they are the controls the user was pressing.
+        //
+        // The one thing that must not fall through to the panes behind is a press inside the pane's own
+        // rectangle, so that is what is consumed here and nothing more.
+        RECT paneRect{};
+        GetClientRect(hwnd, &paneRect);
+        if (x >= kSidebarWidth && y >= kHeaderHeight && y < paneRect.bottom - kTransportHeight) {
+          return 0;
+        }
       }
       // THE RACK AND THE REVERB BADGE ARE TESTED FIRST. They are painted LAST, over the panes, so a click
       // on one of them must not also fall through to the note or the lane underneath it - the rule the
@@ -6923,15 +8259,50 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
           }
         }
+        // THE SAMPLE LIST INSIDE THE SAMPLE VIEW. It sets the SAME selection the sidebar's list does,
+        // because there is one selected sample in this application and two lists that show it - a second
+        // selection would let the waveform, the fields and the keyboard describe three different samples.
+        if ((g_app.sidebarTab == 1 || g_app.sidebarTab == 4) && g_app.sampleListRows > 0 &&
+            g_app.sampleListRowHeight > 0 &&
+            x >= g_app.sampleListRect.left && x < g_app.sampleListRect.right &&
+            y >= g_app.sampleListRect.top && y < g_app.sampleListRect.bottom) {
+          const int row = (y - static_cast<int>(g_app.sampleListRect.top)) / g_app.sampleListRowHeight;
+          const int id = g_app.sampleListFirst + row;
+          const int total = g_app.instruments.empty()
+                                ? static_cast<int>(g_app.bank ? g_app.bank->articulationCount() : 0)
+                                : static_cast<int>(g_app.instruments.samples.size());
+          if (id >= 0 && id < total) {
+            g_app.sampleSelected = id;
+            g_app.panelSample = id;
+            buildWaveform();
+            // The sidebar's list follows, so the two lists cannot show different selections.
+            if (g_app.list != nullptr && g_app.sidebarTab == 4) {
+              SendMessageW(g_app.list, LB_SETCURSEL, id, 0);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+          }
+        }
         // THE KEYBOARD: a click on a key PLAYS it - "we should have a piano here that can show the samples
         // assigned (and play when someone clicks them)". The key is found from the rectangle the paint
-        // stored, so the key that sounds is the key under the pointer.
+        //
+        // THE HEIGHT OF THE CLICK IS THE VELOCITY: "velocity can be triggered depending on height of key
+        // pressed (higher = lighter velocity)" (user). The mapping is the key row's own geometry, which
+        // the paint recorded in `pianoVelocityTop`/`pianoVelocitySpan`, so it cannot disagree with where
+        // the keys are drawn.
         if ((g_app.sidebarTab == 1 || g_app.sidebarTab == 4) && g_app.pianoKeyCount > 0) {
           for (int i = 0; i < g_app.pianoKeyCount; ++i) {
             const RECT& box = g_app.pianoKeyRect[i];
             if (box.right <= box.left) continue;
             if (x < box.left || x > box.right || y < box.top || y > box.bottom) continue;
-            auditionPianoKey(g_app.instrumentProgram, kPianoFirstKey + i);
+            const int span = std::max(g_app.pianoVelocitySpan, 1);
+            const double where = std::clamp(
+                static_cast<double>(y - g_app.pianoVelocityTop) / static_cast<double>(span), 0.0, 1.0);
+            // 127 at the very top, 1 at the bottom, and never 0 - a velocity of 0 is not a quiet note in
+            // this model, it is a note that does not sound.
+            const int velocity =
+                static_cast<int>(std::lround(127.0 - where * 126.0));
+            auditionPianoKey(g_app.instrumentProgram, kPianoFirstKey + i, velocity);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
           }
@@ -7283,24 +8654,21 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (inBox(g_app.trackMuteRect[trackIndex])) {
               g_app.mutedMask ^= (std::uint64_t{1} << trackIndex);
               applyMute();
-              char muteText[128];
-              std::snprintf(muteText, sizeof(muteText), "track %d %s", trackIndex + 1,
-                            (g_app.mutedMask & (std::uint64_t{1} << trackIndex)) != 0 ? "muted"
-                                                                                       : "unmuted");
-              showStatus(muteText);
+              const bool nowMuted = (g_app.mutedMask & (std::uint64_t{1} << trackIndex)) != 0;
+              showStatus(akseq::loc::tr(nowMuted ? "status.track.muted" : "status.track.unmuted",
+                                        {{"track", std::to_string(trackIndex + 1)}}));
               InvalidateRect(hwnd, nullptr, FALSE);
               return 0;
             }
             if (inBox(g_app.trackSoloRect[trackIndex])) {
-              g_app.soloTrack = g_app.soloTrack == trackIndex ? -1 : trackIndex;
+              // A TOGGLE IN A SET, not a radio button. The user: "please also allow multiple tracks to
+              // be solo'd on both the MML tab and the sequencer tab" - so this ADDS or REMOVES one track
+              // and leaves the others alone, where the old single-field version had to clear them.
+              g_app.soloMask ^= (std::uint64_t{1} << trackIndex);
               applyMute();
-              char soloText[128];
-              if (g_app.soloTrack < 0) {
-                std::snprintf(soloText, sizeof(soloText), "solo off");
-              } else {
-                std::snprintf(soloText, sizeof(soloText), "solo: track %d", g_app.soloTrack + 1);
-              }
-              showStatus(soloText);
+              const bool nowSoloed = isTrackSoloed(trackIndex);
+              showStatus(akseq::loc::tr(nowSoloed ? "status.track.solo" : "status.track.solo.off",
+                                        {{"track", std::to_string(trackIndex + 1)}}));
               InvalidateRect(hwnd, nullptr, FALSE);
               return 0;
             }
@@ -7489,6 +8857,46 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
       }
       return 0;
+
+    // THE MML PANE'S OTHER TWO CHANNEL GESTURES. The user: "If they middle-click it, it solo's that
+    // track. If they right-click it, all tracks default back to unmuted."
+    //
+    // They are separate messages rather than one handler with a button test, because Windows does not
+    // send WM_LBUTTONDOWN for them - and the header rectangles are the PAINT's, so a middle click lands
+    // on the same row a left click would.
+    case WM_MBUTTONDOWN:
+    case WM_RBUTTONDOWN: {
+      if (g_app.sidebarTab != 3) break;
+      const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+      const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+      const auto hits = [&](const RECT& r) {
+        return r.right > r.left && x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+      };
+      for (const auto& header : g_app.mmlTrackHeaders) {
+        if (!hits(header.rect) || header.track < 0) continue;
+        if (message == WM_MBUTTONDOWN) {
+          // SOLO IS A TOGGLE IN A SET. The user asked for multiple solos "on both the MML tab and the
+          // sequencer tab", so a middle click ADDS this track to the soloed set or removes it, and the
+          // others are left exactly as they were. The same mask the arrangement's S button and the `S`
+          // key write, so the three controls cannot disagree about who is soloed.
+          g_app.soloMask ^= (std::uint64_t{1} << static_cast<unsigned>(header.track));
+          applyMute();
+          showStatus(akseq::loc::tr(isTrackSoloed(header.track) ? "mml.track.solo"
+                                                                : "mml.track.solo.off",
+                                    {{"track", std::to_string(header.track + 1)}}));
+        } else {
+          // RIGHT CLICK CLEARS EVERYTHING: mute and solo both, because "all tracks default back to
+          // unmuted" is not satisfied by clearing one of the two.
+          g_app.mutedMask = 0;
+          g_app.soloMask = 0;
+          applyMute();
+          showStatus(akseq::loc::tr("mml.track.unmute.all"));
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      return 0;
+    }
 
     case WM_LBUTTONUP:
       // AN ENVELOPE FIELD: applied on RELEASE, so a drag is one edit and one rebuild rather than one per
@@ -7739,6 +9147,69 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       if (g_app.modModal.open && wParam == VK_ESCAPE) {
         g_app.modModal.open = false;
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      // THE SONG TAB'S OWN TWO FIELDS: the title and the file name an export will write. Free text, so
+      // the FIELD IS THE ONLY THING THAT DECIDES what accepting means - the title is the user's word for
+      // the song and the file name is what the disk will be asked to hold.
+      if (g_app.songField >= 0) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch == L'\r' || ch == L'\n') {
+          commitSongField();
+        } else if (ch == 0x1B) {  // Escape
+          cancelSongField();
+        } else if (ch == L'\b') {
+          if (!g_app.songEntry.empty()) g_app.songEntry.pop_back();
+        } else if (ch >= 0x20 && ch < 0x7F) {
+          // A FILE NAME CANNOT HOLD A PATH SEPARATOR. Accepting one would let the export write outside
+          // the song's own folder, which is not an edit anyone made on purpose.
+          const bool separator = g_app.songField == 1 &&
+                                 (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+                                  ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|');
+          if (!separator && g_app.songEntry.size() < 96) {
+            g_app.songEntry.push_back(static_cast<char>(ch));
+          }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      // THE MML PANE'S EDITOR, which is the pane itself: printable characters are INSERTED at the
+      // caret, Backspace deletes before it, Enter is refused (a line break is a width-changing edit),
+      // and every change is validated at once through `mmlValidateInPlace`. A refusal keeps the text
+      // on screen, flashes the outline and says "invalid MML" - the user's own request.
+      if (g_app.sidebarTab == 3 && g_app.mmlEditing) {
+        const wchar_t ch = static_cast<wchar_t>(wParam);
+        if (ch == 0x1B) {  // Escape leaves the editor without touching the document
+          leaveMmlEdit();
+          return 0;
+        }
+        if (ch == L'\r' || ch == L'\n') {
+          // A NEWLINE WOULD MOVE EVERY BYTE AFTER IT, and AKAO addresses its loops and jumps with
+          // 16-bit relative offsets. Refused with a reason rather than silently swallowed.
+          g_app.mmlEditError = "a line break would move every byte after it";
+          g_app.mmlInvalidAt = GetTickCount64();
+          showStatus(akseq::loc::tr("mml.invalid"));
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
+        {
+          if (mmlView().text.empty()) return 0;
+          if (g_app.mmlCaret < 0 || static_cast<std::size_t>(g_app.mmlCaret) > mmlView().text.size()) {
+            g_app.mmlCaret = 0;
+          }
+          bool changed = false;
+          if (ch == L'\b') {
+            if (g_app.mmlCaret > 0) changed = mmlPatchText(g_app.mmlCaret - 1, '\0', false);
+          } else if (ch >= 0x20 && ch < 0x7F) {
+            changed = mmlPatchText(g_app.mmlCaret, static_cast<char>(ch), true);
+          } else {
+            return 0;
+          }
+          // VALIDATED AT ONCE, and the document is only ADOPTED when it still describes the song. A
+          // refusal keeps the text on screen so the user can see what they typed, flashes the outline
+          // and says "invalid MML" - which is the user's own request, verbatim.
+          if (changed) mmlValidateInPlace();
+        }
         return 0;
       }
       if (g_app.editingTempo) {
@@ -8164,12 +9635,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             if (track < 0 || track >= 64) {
               showStatus(akseq::loc::tr("status.track.none"));
             } else {
-              g_app.soloTrack = g_app.soloTrack == track ? -1 : track;
+              // THE `S` KEY TOGGLES ITS OWN BIT and leaves the others alone, which is what makes several
+              // tracks soloable one keystroke at a time - the user's request, and the reason solo is a
+              // mask rather than an index.
+              g_app.soloMask ^= (std::uint64_t{1} << track);
               applyMute();
-              showStatus(g_app.soloTrack < 0
-                             ? akseq::loc::tr("status.track.solo.off")
-                             : akseq::loc::tr("status.track.solo",
-                                              {{"track", std::to_string(g_app.soloTrack)}}));
+              showStatus(akseq::loc::tr(isTrackSoloed(track) ? "status.track.solo"
+                                                             : "status.track.solo.off",
+                                        {{"track", std::to_string(track + 1)}}));
             }
           }
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -8266,6 +9739,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   // COM, for the folder picker. Apartment-threaded because the dialog is a UI object.
   const HRESULT comInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   (void)comInit;
+  // THE COMMON CONTROLS, before any window is created. The New Song dialog's UPDOWN spinner and its
+  // arrow keys come from comctl32, and a control class that was never registered fails to create with
+  // no error visible anywhere - a spinner that silently does not exist reads as "the arrows do nothing".
+  {
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES;
+    InitCommonControlsEx(&icc);
+  }
   // Install the system-code-page decoder before anything reads a tag. Core cannot have one - it must
   // stay portable - and it deliberately has no default, because silently assuming UTF-8 is the bug
   // this seam exists to prevent.
@@ -8274,11 +9756,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR commandLine, int) {
   // Settings first, so the locale and the tag code page are in force before anything is drawn or
   // decoded. A command-line folder still wins over the saved one: an explicit argument is an
   // instruction for this run, and silently ignoring it would make the app unusable for testing.
-  const akseq::config::Settings startup = readStartupSettings(nullptr, g_app.settingsPath);
+  akseq::config::Settings startup = readStartupSettings(nullptr, g_app.settingsPath);
   akseq::loc::setLocale(startup.locale == "ja" ? akseq::loc::Locale::Japanese
                                                : akseq::loc::Locale::English);
   applyTagCodePageSetting(startup.tagCodePage);
   g_app.reverbWet = startup.reverbWet;
+  // THE DRIVER IS RESOLVED AGAINST THE REGISTRY BEFORE ANYTHING IS DRAWN. A settings file naming a
+  // driver this build does not have is a real state - a file written by a later build, or hand-edited -
+  // and the honest answer is the default with a notice, not a blank Driver Mode line.
+  if (akseq::config::driverById(startup.driver) != nullptr) {
+    g_app.driverId = startup.driver;
+  } else if (!startup.driver.empty()) {
+    g_app.driverId = std::string(akseq::config::kDefaultDriverId);
+    if (!startup.diagnostics.empty()) startup.diagnostics.push_back("unknown driver: " + startup.driver);
+  }
 
   // SURFACE THE SETTINGS DIAGNOSTICS, which nothing did before.
   //

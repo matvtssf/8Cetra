@@ -68,17 +68,30 @@ reported as a pass.
 Requires a C++20 compiler and CMake 3.20+. zlib is used from the system if present; otherwise a
 pinned zlib is fetched at configure time.
 
+The desktop application is the **Qt 6 shell** in `ui/`. It needs a Qt 6 kit; point CMake at it:
+
 ```sh
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_PREFIX_PATH=/path/to/Qt/6.9.3/gcc_64
 cmake --build build
 ```
 
-The application is `build/app/akseq.exe` (Windows). Start it with no arguments — it opens the
-folder you last used, or `FF7PSF/` the first time — or pass a folder:
+`ui/CMakeLists.txt` skips itself when no Qt 6 kit is found rather than failing the configure, so a
+machine that only wants to build the core and run the gates still can. The audio backend in
+`app/audio/` is separate from both and is built whenever it is present.
+
+The application is `build/ui/akseq-qt.exe` on Windows and `build/ui/akseq-qt` elsewhere. Start it with
+no arguments — it opens the folder you last used, or `FF7PSF/` the first time — or pass a song file, or
+a folder with `--folder`:
 
 ```sh
-build/app/akseq.exe "D:/games/ff7-psf"
+build/ui/akseq-qt.exe "D:/games/ff7-psf/101 The Prelude.minipsf"
+build/ui/akseq-qt.exe --folder "D:/games/ff7-psf"
 ```
+
+On Windows, `run-cetra.cmd` does the configure, the incremental build and the launch in one step, and
+refuses to launch anything if the build fails. Prefer it to invoking a `build*/` binary by hand: this
+workspace has accumulated several build directories, and a stale executable has already been mistaken
+for a broken fix once.
 
 On Windows, configure from a Visual Studio developer shell so `cl.exe` is on `PATH`. If CMake is
 not on your `PATH` either, it ships with Visual Studio — under
@@ -87,8 +100,18 @@ without a developer shell:
 
 ```bat
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S . -B build
+cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.9.3/msvc2022_64
 cmake --build build
+```
+
+### The retired Win32 shell
+
+`app/` holds the original raw Win32/GDI shell — a single ~10,000-line `app/main.cpp`. **It is no longer
+built by default**; the Qt shell replaced it. It is kept so the port stays auditable, and it can still
+be built on request:
+
+```sh
+cmake -S . -B build -DAKSEQ_BUILD_WIN32_SHELL=ON
 ```
 
 ### Running the tests

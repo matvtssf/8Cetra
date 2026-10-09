@@ -2,7 +2,9 @@
 
 **`core/include/akseq/mml/mml.h`, `core/src/mml/mml.cpp`, `tests/mml_roundtrip.cpp`.**
 
-BRR890's donated compiler (`helper_sources/AKAO_MML_Compiler_Source_v1.05/`) is integrated as a
+BRR890's donated compiler lives OUTSIDE this checkout, at
+`C:\AI_Work\helper_sources\AKAO_MML_Compiler_Source_v1.05\` (docs/20 §20.4 — it moved out of the repository
+so a build can never depend on it, and so a scratch or build cleanup cannot delete it). It is integrated as a
 **bidirectional view** of the one model Cetra already has, `codec::akao::Sequence`. The user's framing
 is the specification, verbatim:
 
@@ -188,8 +190,10 @@ measuring something else.
 
 ## 9. The tab — wired, read-only
 
-**DONE.** `app/main.cpp` now includes `akseq/mml/mml.h` and the `sidebarTab == 3` block renders
-`akseq::mml::toMml(g_app.seq)` in a fixed-pitch face, over a dark pane, wrapped to the pane. There is
+**DONE — in the Win32 shell, since retired by Q7** (the Qt shell's equivalent is `MmlView` in
+`ui/mml_view.cpp`, docs/17 §17.9.6). `app/main.cpp` now includes `akseq/mml/mml.h` and the
+`sidebarTab == 3` block renders `akseq::mml::toMml(g_app.seq)` in a fixed-pitch face, over a dark
+pane, wrapped to the pane. There is
 no placeholder string any more: `mml.placeholder` ("MML export is not implemented yet…") was both
 untrue and unused, so it was replaced in `locales/en.txt` **and** `locales/ja.txt` by `mml.nosong`, the
 message for the one case that is still empty — no song open. `locgen` refuses to emit when the two

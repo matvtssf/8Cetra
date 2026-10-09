@@ -39,7 +39,9 @@ param(
   # x,y in CLIENT coordinates, for -Mode click.
   [string]$Click = '',
   [string]$Out = '',
-  [string]$ProcessName = 'akseq',
+  # The Qt shell's process name. It was 'akseq' for the retired Win32 shell; a stale default would have
+  # captured nothing and reported a missing process rather than a wrong target.
+  [string]$ProcessName = 'akseq-qt',
   [int]$SettleMs = 900
 )
 

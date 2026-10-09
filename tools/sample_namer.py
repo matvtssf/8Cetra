@@ -66,6 +66,226 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_NAMES = os.path.join(REPO_ROOT, "FF7PSF", "names.json")
 DEFAULT_CANDIDATES = os.path.join(REPO_ROOT, "scratch", "sf2", "candidates.json")
 
+BANK_PRESETS = {
+    "ff7": {
+        "folder": os.path.join(REPO_ROOT, "scratch", "audition"),
+        "names": os.path.join(REPO_ROOT, "FF7PSF", "names.json"),
+        "instruments": os.path.join(REPO_ROOT, "FF7PSF", "instruments.json"),
+        "candidates": os.path.join(REPO_ROOT, "scratch", "sf2", "candidates.json"),
+    },
+    "ff4": {
+        "folder": os.path.join(REPO_ROOT, "FF4SNES", "audition"),
+        "names": os.path.join(REPO_ROOT, "FF4SNES", "names.json"),
+        "instruments": os.path.join(REPO_ROOT, "FF4SNES", "instruments.json"),
+        "candidates": os.path.join(REPO_ROOT, "FF4SNES", "audition", "candidates.json"),
+    },
+    "ff5": {
+        "folder": os.path.join(REPO_ROOT, "FF5SNES", "audition"),
+        "names": os.path.join(REPO_ROOT, "FF5SNES", "names.json"),
+        "instruments": os.path.join(REPO_ROOT, "FF5SNES", "instruments.json"),
+        "candidates": os.path.join(REPO_ROOT, "FF5SNES", "audition", "candidates.json"),
+    },
+    "ff6": {
+        "folder": os.path.join(REPO_ROOT, "FF6SNES", "audition"),
+        "names": os.path.join(REPO_ROOT, "FF6SNES", "names.json"),
+        "instruments": os.path.join(REPO_ROOT, "FF6SNES", "instruments.json"),
+        "candidates": os.path.join(REPO_ROOT, "FF6SNES", "audition", "candidates.json"),
+    },
+}
+
+GM_INSTRUMENTS: list[tuple[int, str]] = [
+    (-1, "-1: (None / Unassigned)"),
+    (0, "0: Acoustic Grand Piano"),
+    (1, "1: Bright Acoustic Piano"),
+    (2, "2: Electric Grand Piano"),
+    (3, "3: Honky-tonk Piano"),
+    (4, "4: Electric Piano 1 (Rhodes)"),
+    (5, "5: Electric Piano 2 (Chorused)"),
+    (6, "6: Harpsichord"),
+    (7, "7: Clavinet"),
+    (8, "8: Celesta"),
+    (9, "9: Glockenspiel"),
+    (10, "10: Music Box"),
+    (11, "11: Vibraphone"),
+    (12, "12: Marimba"),
+    (13, "13: Xylophone"),
+    (14, "14: Tubular Bells"),
+    (15, "15: Dulcimer"),
+    (16, "16: Drawbar Organ"),
+    (17, "17: Percussive Organ"),
+    (18, "18: Rock Organ"),
+    (19, "19: Church Organ"),
+    (20, "20: Reed Organ"),
+    (21, "21: Accordion"),
+    (22, "22: Harmonica"),
+    (23, "23: Tango Accordion"),
+    (24, "24: Acoustic Guitar (nylon)"),
+    (25, "25: Acoustic Guitar (steel)"),
+    (26, "26: Electric Guitar (jazz)"),
+    (27, "27: Electric Guitar (clean)"),
+    (28, "28: Electric Guitar (muted)"),
+    (29, "29: Overdriven Guitar"),
+    (30, "30: Distortion Guitar"),
+    (31, "31: Guitar Harmonics"),
+    (32, "32: Acoustic Bass"),
+    (33, "33: Electric Bass (finger)"),
+    (34, "34: Electric Bass (pick)"),
+    (35, "35: Fretless Bass"),
+    (36, "36: Slap Bass 1"),
+    (37, "37: Slap Bass 2"),
+    (38, "38: Synth Bass 1"),
+    (39, "39: Synth Bass 2"),
+    (40, "40: Violin"),
+    (41, "41: Viola"),
+    (42, "42: Cello"),
+    (43, "43: Contrabass"),
+    (44, "44: Tremolo Strings"),
+    (45, "45: Pizzicato Strings"),
+    (46, "46: Orchestral Harp"),
+    (47, "47: Timpani"),
+    (48, "48: String Ensemble 1"),
+    (49, "49: String Ensemble 2"),
+    (50, "50: Synth Strings 1"),
+    (51, "51: Synth Strings 2"),
+    (52, "52: Choir Aahs"),
+    (53, "53: Voice Oohs"),
+    (54, "54: Synth Voice"),
+    (55, "55: Orchestra Hit"),
+    (56, "56: Trumpet"),
+    (57, "57: Trombone"),
+    (58, "58: Tuba"),
+    (59, "59: Muted Trumpet"),
+    (60, "60: French Horn"),
+    (61, "61: Brass Section"),
+    (62, "62: Synth Brass 1"),
+    (63, "63: Synth Brass 2"),
+    (64, "64: Soprano Sax"),
+    (65, "65: Alto Sax"),
+    (66, "66: Tenor Sax"),
+    (67, "67: Baritone Sax"),
+    (68, "68: Oboe"),
+    (69, "69: English Horn"),
+    (70, "70: Bassoon"),
+    (71, "71: Clarinet"),
+    (72, "72: Piccolo"),
+    (73, "73: Flute"),
+    (74, "74: Recorder"),
+    (75, "75: Pan Flute"),
+    (76, "76: Blown Bottle"),
+    (77, "77: Shakuhachi"),
+    (78, "78: Whistle"),
+    (79, "79: Ocarina"),
+    (80, "80: Lead 1 (square)"),
+    (81, "81: Lead 2 (sawtooth)"),
+    (82, "82: Lead 3 (calliope)"),
+    (83, "83: Lead 4 (chiff)"),
+    (84, "84: Lead 5 (charang)"),
+    (85, "85: Lead 6 (voice)"),
+    (86, "86: Lead 7 (fifths)"),
+    (87, "87: Lead 8 (bass + lead)"),
+    (88, "88: Pad 1 (new age)"),
+    (89, "89: Pad 2 (warm)"),
+    (90, "90: Pad 3 (polysynth)"),
+    (91, "91: Pad 4 (choir)"),
+    (92, "92: Pad 5 (bowed)"),
+    (93, "93: Pad 6 (metallic)"),
+    (94, "94: Pad 7 (halo)"),
+    (95, "95: Pad 8 (sweep)"),
+    (96, "96: FX 1 (rain)"),
+    (97, "97: FX 2 (soundtrack)"),
+    (98, "98: FX 3 (crystal)"),
+    (99, "99: FX 4 (atmosphere)"),
+    (100, "100: FX 5 (brightness)"),
+    (101, "101: FX 6 (goblins)"),
+    (102, "102: FX 7 (echoes)"),
+    (103, "103: FX 8 (sci-fi)"),
+    (104, "104: Sitar"),
+    (105, "105: Banjo"),
+    (106, "106: Shamisen"),
+    (107, "107: Koto"),
+    (108, "108: Kalimba"),
+    (109, "109: Bagpipe"),
+    (110, "110: Fiddle"),
+    (111, "111: Shanai"),
+    (112, "112: Tinkle Bell"),
+    (113, "113: Agogo"),
+    (114, "114: Steel Drums"),
+    (115, "115: Woodblock"),
+    (116, "116: Taiko Drum"),
+    (117, "117: Melodic Tom"),
+    (118, "118: Synth Drum"),
+    (119, "119: Reverse Cymbal"),
+    (120, "120: Guitar Fret Noise"),
+    (121, "121: Breath Noise"),
+    (122, "122: Seashore"),
+    (123, "123: Bird Tweet"),
+    (124, "124: Telephone Ring"),
+    (125, "125: Helicopter"),
+    (126, "126: Applause"),
+    (127, "127: Gunshot"),
+    (128, "128: Standard Drum Kit / Percussion"),
+]
+
+GM_NAME_BY_PATCH: dict[int, str] = {num: label for num, label in GM_INSTRUMENTS}
+GM_PATCH_VALUES: list[str] = [label for _num, label in GM_INSTRUMENTS]
+
+# Keyword guesses for GM patch from instrument name
+GM_KEYWORD_MAP: list[tuple[list[str], int, bool]] = [
+    (["piano", "grand"], 0, False),
+    (["epiano", "rhodes"], 4, False),
+    (["harpsichord"], 6, False),
+    (["celesta"], 8, False),
+    (["glockenspiel"], 9, False),
+    (["musicbox"], 10, False),
+    (["vibraphone"], 11, False),
+    (["marimba"], 12, False),
+    (["xylophone"], 13, False),
+    (["tbell", "tubular"], 14, False),
+    (["organ"], 19, False),
+    (["accordion"], 21, False),
+    (["harmonica"], 22, False),
+    (["guit", "guitar", "nylon"], 24, False),
+    (["clean", "steel"], 25, False),
+    (["dbass", "abass", "acoustic bass"], 32, False),
+    (["bass", "ebass"], 33, False),
+    (["slap"], 36, False),
+    (["sbass", "synth bass"], 38, False),
+    (["violin", "fiddle"], 40, False),
+    (["cello"], 42, False),
+    (["contrabass"], 43, False),
+    (["pizz"], 45, False),
+    (["harp"], 46, False),
+    (["timpani"], 47, False),
+    (["string", "ensemble"], 48, False),
+    (["choir", "voice", "aah", "ooh"], 52, False),
+    (["orchhit"], 55, False),
+    (["trumpet"], 56, False),
+    (["trombone"], 57, False),
+    (["tuba"], 58, False),
+    (["horn", "french horn"], 60, False),
+    (["brass"], 61, False),
+    (["sax"], 65, False),
+    (["oboe"], 68, False),
+    (["bassoon"], 70, False),
+    (["clarinet"], 71, False),
+    (["piccolo"], 72, False),
+    (["flute"], 73, False),
+    (["whistle"], 78, False),
+    (["square"], 80, False),
+    (["saw"], 81, False),
+    (["banjo"], 105, False),
+    (["shamisen"], 106, False),
+    (["koto"], 107, False),
+    (["kalimba"], 108, False),
+    (["agogo"], 113, True),
+    (["steel drums"], 114, True),
+    (["woodblock"], 115, True),
+    (["taiko"], 116, True),
+    (["tom"], 117, True),
+    (["kick", "snare", "crash", "cym", "hat", "phh", "chh", "ohh", "tamb",
+      "maracas", "cuica", "timbale", "castanet", "sfx"], 128, True),
+]
+
 
 def _option(argv: list[str], name: str):
     """--name VALUE or --name=VALUE, or None."""
@@ -88,13 +308,19 @@ class Sampler:
     """
 
     def __init__(self, folder: str, names_path: str | None = None,
-                 candidates_path: str | None = None) -> None:
+                 candidates_path: str | None = None,
+                 instruments_path: str | None = None) -> None:
         self.folder = folder
         self.names_path = names_path or os.path.join(folder, "names.json")
+        self.instruments_path = instruments_path or os.path.join(
+            os.path.dirname(os.path.abspath(self.names_path)), "instruments.json"
+        )
         self.candidates_path = candidates_path
         self.wavs: list[str] = []
         self.rows: dict[int, dict[str, str]] = {}
         self.names: dict[str, str] = {}
+        self.gm_patches: dict[str, int] = {}
+        self.is_drums: dict[str, bool] = {}
         # index -> list of {"name", "score", "path", ...}, best first.
         self.candidates: dict[int, list[dict]] = {}
         self.inherited = 0
@@ -123,6 +349,8 @@ class Sampler:
                         "adsr": parts[6].strip(),
                     }
         self.names = {}
+        self.gm_patches = {}
+        self.is_drums = {}
         self.inherited = 0
         # The folder's own names.json is an older working copy of the same list; it is read FIRST so
         # that the authoritative file can overwrite it, and any name that exists only there survives.
@@ -131,7 +359,39 @@ class Sampler:
             self.names.update(self._read_names(local))
         if os.path.exists(self.names_path):
             self.names.update(self._read_names(self.names_path))
+
+        # Load instruments.json if present for GM patch and drum flags
+        if os.path.exists(self.instruments_path):
+            try:
+                with open(self.instruments_path, "r", encoding="utf-8") as handle:
+                    idata = json.load(handle)
+                if isinstance(idata, dict):
+                    for k, val in idata.items():
+                        if isinstance(val, dict):
+                            self.gm_patches[str(k)] = int(val.get("gm_patch", -1))
+                            self.is_drums[str(k)] = bool(val.get("is_drum", False))
+            except Exception:
+                pass
+
+        # Populate unassigned GM patches with intelligent keyword guesses
+        for key, name in self.names.items():
+            if name.strip() and key not in self.gm_patches:
+                gm_val, is_drum_val = self.guess_gm(name)
+                self.gm_patches[key] = gm_val
+                if is_drum_val:
+                    self.is_drums[key] = True
+
         self.load_candidates()
+
+    @staticmethod
+    def guess_gm(name: str) -> tuple[int, bool]:
+        """Guess General MIDI patch number and drum status from instrument name."""
+        nl = name.lower()
+        for keywords, gm_val, is_drum in GM_KEYWORD_MAP:
+            for kw in keywords:
+                if kw in nl:
+                    return gm_val, is_drum
+        return -1, False
 
     @staticmethod
     def _read_names(path: str) -> dict[str, str]:
@@ -212,13 +472,31 @@ class Sampler:
         wav = self.wavs[position]
         index = self.index_of_wav(wav)
         name = self.names.get(str(index), "").strip()
-        return f"{index:>3}  {name if name else '—'}"
+        gm = self.gm_patches.get(str(index), -1)
+        is_drum = self.is_drums.get(str(index), False)
+        gm_tag = "Drum" if is_drum else (f"GM {gm}" if gm >= 0 else "")
+        tag_str = f" [{gm_tag}]" if gm_tag else ""
+        return f"{index:>3}  {name if name else '—'}{tag_str}"
 
     def name_of(self, position: int) -> str:
         return self.names.get(str(self.index_of_wav(self.wavs[position])), "")
 
+    def gm_of(self, position: int) -> int:
+        return self.gm_patches.get(str(self.index_of_wav(self.wavs[position])), -1)
+
+    def is_drum_of(self, position: int) -> bool:
+        return self.is_drums.get(str(self.index_of_wav(self.wavs[position])), False)
+
     def set_name(self, position: int, name: str) -> None:
-        self.names[str(self.index_of_wav(self.wavs[position]))] = name.strip()
+        idx_str = str(self.index_of_wav(self.wavs[position]))
+        self.names[idx_str] = name.strip()
+        self.save()
+
+    def set_entry(self, position: int, name: str, gm_patch: int = -1, is_drum: bool = False) -> None:
+        idx_str = str(self.index_of_wav(self.wavs[position]))
+        self.names[idx_str] = name.strip()
+        self.gm_patches[idx_str] = gm_patch
+        self.is_drums[idx_str] = is_drum
         self.save()
 
     def save(self) -> None:
@@ -228,6 +506,32 @@ class Sampler:
             os.makedirs(folder, exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(self.names, handle, indent=1, sort_keys=True, ensure_ascii=False)
+
+        # Write instruments.json with rich metadata
+        inst_dict: dict[str, dict] = {}
+        if os.path.exists(self.instruments_path):
+            try:
+                with open(self.instruments_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        inst_dict = loaded
+            except Exception:
+                pass
+
+        for key, name in self.names.items():
+            if not name.strip():
+                continue
+            gm = self.gm_patches.get(key, -1)
+            is_drum = self.is_drums.get(key, False)
+            entry = inst_dict.get(key, {}) if isinstance(inst_dict.get(key), dict) else {}
+            entry["name"] = name.strip()
+            entry["gm_patch"] = gm
+            entry["gm_bank"] = entry.get("gm_bank", 0)
+            entry["is_drum"] = is_drum
+            inst_dict[key] = entry
+
+        with open(self.instruments_path, "w", encoding="utf-8") as handle:
+            json.dump(inst_dict, handle, indent=2, sort_keys=True, ensure_ascii=False)
 
     def candidates_of(self, index: int) -> list[dict]:
         return self.candidates.get(index, [])
@@ -264,7 +568,12 @@ class App:
         # One cycle by default. A sustained articulation renders as its attack plus the SAME loop body
         # repeated until the window ends, so drawing the whole 1.6 s shows one shape eleven times over
         # and says nothing about the instrument.
-        self.one_cycle_mode = tk.BooleanVar(value=True)
+        self.one_cycle_mode = tk.BooleanVar(value=False)
+        self.wave_filled = tk.BooleanVar(value=False)
+        self.zoom_level = 1.0
+        self.pan_center = 0.5
+        self.drag_start_x = None
+        self.drag_start_center = 0.5
         self.samples_key = None
         self.samples_cache = None
 
@@ -312,10 +621,29 @@ class App:
         self.loop_button.pack(side="left", padx=6)
         ttk.Button(buttons, text="Stop  (Esc)", command=self.stop).pack(side="left")
 
-        ttk.Label(right, text="Name", font=("Segoe UI", 10)).pack(anchor="w", pady=(18, 2))
-        self.entry = ttk.Entry(right, width=34, font=("Segoe UI", 12))
-        self.entry.pack(anchor="w")
+        meta_row = ttk.Frame(right)
+        meta_row.pack(anchor="w", fill="x", pady=(14, 2))
+
+        col_name = ttk.Frame(meta_row)
+        col_name.pack(side="left", anchor="n")
+        ttk.Label(col_name, text="Name", font=("Segoe UI", 10)).pack(anchor="w")
+        self.entry = ttk.Entry(col_name, width=22, font=("Segoe UI", 12))
+        self.entry.pack(anchor="w", pady=(2, 0))
         self.entry.bind("<Return>", self._commit_and_next)
+
+        col_gm = ttk.Frame(meta_row)
+        col_gm.pack(side="left", padx=(10, 0), anchor="n")
+        ttk.Label(col_gm, text="General MIDI Patch", font=("Segoe UI", 10)).pack(anchor="w")
+        self.gm_combo = ttk.Combobox(col_gm, width=32, values=GM_PATCH_VALUES, font=("Segoe UI", 10))
+        self.gm_combo.pack(anchor="w", pady=(2, 0))
+        self.gm_combo.bind("<<ComboboxSelected>>", self._on_gm_selected)
+        self.gm_combo.bind("<Return>", self._commit_and_next)
+
+        opt_row = ttk.Frame(right)
+        opt_row.pack(anchor="w", pady=(4, 0))
+        self.is_drum_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt_row, text="Is Drum / Percussion Hit", variable=self.is_drum_var,
+                        command=self._on_drum_toggle).pack(side="left")
 
         actions = ttk.Frame(right)
         actions.pack(anchor="w", pady=10)
@@ -374,10 +702,31 @@ class App:
 
         wave_frame = ttk.Frame(self.root, padding=(10, 0, 10, 4))
         wave_frame.pack(fill="x", side="bottom")
-        self.wave = tk.Canvas(wave_frame, height=132, background="#16181c",
+
+        # Waveform toolbar with zoom & view options
+        wave_toolbar = ttk.Frame(wave_frame)
+        wave_toolbar.pack(fill="x", pady=(0, 2))
+        ttk.Label(wave_toolbar, text="Zoom:", font=("Consolas", 8)).pack(side="left")
+        ttk.Button(wave_toolbar, text="-", width=3, command=self.zoom_out).pack(side="left", padx=2)
+        ttk.Button(wave_toolbar, text="+", width=3, command=self.zoom_in).pack(side="left", padx=2)
+        ttk.Button(wave_toolbar, text="1x (Fit)", width=8, command=self.zoom_fit).pack(side="left", padx=2)
+        self.zoom_label = ttk.Label(wave_toolbar, text="1.0x (whole file)", font=("Consolas", 8), foreground="#555")
+        self.zoom_label.pack(side="left", padx=6)
+        ttk.Checkbutton(wave_toolbar, text="Fill waveform", variable=self.wave_filled,
+                        command=self.draw_waveform).pack(side="left", padx=8)
+        ttk.Label(wave_toolbar, text="Wheel: Zoom | Drag: Pan | Right-Click: Fit",
+                  font=("Consolas", 8), foreground="#888").pack(side="right")
+
+        self.wave = tk.Canvas(wave_frame, height=140, background="#121418",
                               highlightthickness=0)
         self.wave.pack(fill="x")
         self.wave.bind("<Configure>", self._on_wave_resize)
+        self.wave.bind("<MouseWheel>", self._on_wave_wheel)
+        self.wave.bind("<ButtonPress-1>", self._on_wave_drag_start)
+        self.wave.bind("<B1-Motion>", self._on_wave_drag)
+        self.wave.bind("<ButtonPress-3>", lambda _e: self.zoom_fit())
+        self.wave.bind("<Double-Button-1>", lambda _e: self.zoom_fit())
+
         self.wave_data = None
         self.wave_key = None
         self.resize_job = None
@@ -428,10 +777,25 @@ class App:
             self.info.config(text="Run:  psfinfo --audition <song.minipsf> <folder>")
             return
         self.position = position
+        self.zoom_level = 1.0
+        self.pan_center = 0.5
         index = self.sampler.index_of_wav(self.sampler.wavs[position])
         self.title.config(text=f"#{index:03d}")
+        name = self.sampler.name_of(position)
         self.entry.delete(0, tk.END)
-        self.entry.insert(0, self.sampler.name_of(position))
+        self.entry.insert(0, name)
+
+        gm = self.sampler.gm_of(position)
+        is_drum = self.sampler.is_drum_of(position)
+        if gm == -1 and name:
+            gm, is_drum_guess = self.sampler.guess_gm(name)
+            if is_drum_guess:
+                is_drum = True
+
+        self.is_drum_var.set(is_drum)
+        gm_label = GM_NAME_BY_PATCH.get(gm, GM_NAME_BY_PATCH[-1])
+        self.gm_combo.set(gm_label)
+
         row = self.sampler.rows.get(index)
         if row:
             self.info.config(
@@ -446,6 +810,30 @@ class App:
         self.listbox.see(position)
         self.refresh_candidates()
         self.draw_waveform()
+
+    def _selected_gm(self) -> int:
+        val = self.gm_combo.get().strip()
+        if not val or val.startswith("-1"):
+            return -1
+        colon = val.find(":")
+        if colon != -1:
+            try:
+                return int(val[:colon].strip())
+            except ValueError:
+                pass
+        try:
+            return int(val)
+        except ValueError:
+            return -1
+
+    def _on_gm_selected(self, _event=None) -> None:
+        gm = self._selected_gm()
+        if gm == 128:
+            self.is_drum_var.set(True)
+
+    def _on_drum_toggle(self) -> None:
+        if self.is_drum_var.get():
+            self.gm_combo.set(GM_NAME_BY_PATCH[128])
 
     def _on_select(self, _event: object) -> None:
         selection = self.listbox.curselection()
@@ -754,6 +1142,72 @@ class App:
             out.append((low / scale, high / scale, (total_sq / count) ** 0.5 / scale))
         return out
 
+    # -- waveform zoom & navigation ----------------------------------------
+    def zoom_in(self) -> None:
+        self.zoom_level = min(self.zoom_level * 1.5, 512.0)
+        self._clamp_pan()
+        self.draw_waveform()
+
+    def zoom_out(self) -> None:
+        self.zoom_level = max(self.zoom_level / 1.5, 1.0)
+        if self.zoom_level <= 1.0:
+            self.pan_center = 0.5
+        else:
+            self._clamp_pan()
+        self.draw_waveform()
+
+    def zoom_fit(self) -> None:
+        self.zoom_level = 1.0
+        self.pan_center = 0.5
+        self.draw_waveform()
+
+    def _clamp_pan(self) -> None:
+        if self.zoom_level <= 1.0:
+            self.pan_center = 0.5
+            return
+        view_span = 1.0 / self.zoom_level
+        half = view_span / 2.0
+        self.pan_center = max(half, min(1.0 - half, self.pan_center))
+
+    def _on_wave_wheel(self, event) -> None:
+        canvas_width = max(self.wave.winfo_width(), 1)
+        mouse_frac = max(0.0, min(1.0, event.x / canvas_width))
+
+        view_span = 1.0 / self.zoom_level
+        view_start = self.pan_center - view_span / 2.0
+        mouse_sample_frac = view_start + mouse_frac * view_span
+
+        if event.delta > 0:
+            new_zoom = min(self.zoom_level * 1.5, 512.0)
+        else:
+            new_zoom = max(self.zoom_level / 1.5, 1.0)
+
+        new_span = 1.0 / new_zoom
+        new_center = mouse_sample_frac + (0.5 - mouse_frac) * new_span
+        self.zoom_level = new_zoom
+        if new_zoom > 1.0:
+            half = new_span / 2.0
+            self.pan_center = max(half, min(1.0 - half, new_center))
+        else:
+            self.pan_center = 0.5
+        self.draw_waveform()
+
+    def _on_wave_drag_start(self, event) -> None:
+        self.drag_start_x = event.x
+        self.drag_start_center = self.pan_center
+
+    def _on_wave_drag(self, event) -> None:
+        if self.drag_start_x is None or self.zoom_level <= 1.0:
+            return
+        canvas_width = max(self.wave.winfo_width(), 1)
+        dx = event.x - self.drag_start_x
+        view_span = 1.0 / self.zoom_level
+        shift = (dx / canvas_width) * view_span
+        new_center = self.drag_start_center - shift
+        half = view_span / 2.0
+        self.pan_center = max(half, min(1.0 - half, new_center))
+        self.draw_waveform()
+
     def draw_waveform(self) -> None:
         self.resize_job = None
         canvas = self.wave
@@ -761,7 +1215,13 @@ class App:
         width = max(canvas.winfo_width(), 8)
         height = max(canvas.winfo_height(), 20)
         mid = height / 2.0
+
+        # Background guides
         canvas.create_line(0, mid, width, mid, fill="#2c3038")
+        quarter = height * 0.23
+        canvas.create_line(0, mid - quarter, width, mid - quarter, fill="#1a1d24", dash=(2, 4))
+        canvas.create_line(0, mid + quarter, width, mid + quarter, fill="#1a1d24", dash=(2, 4))
+
         if not self.sampler.wavs:
             return
 
@@ -771,19 +1231,17 @@ class App:
             canvas.create_text(width / 2, mid, text="cannot read this WAV", fill="#c05050")
             return
         samples, full_scale = loaded
+        total_samples = len(samples)
 
         start = 0
-        end = len(samples)
-        caption = f"whole file  {len(samples)} samples"
+        end = total_samples
+        caption = f"whole file  {total_samples} samples"
         if self.one_cycle_mode.get():
             cycle = self.one_cycle(samples, self.rate)
             if cycle is None:
-                caption = f"sample  {len(samples)} samples  (no loop)"
+                caption = f"sample  {total_samples} samples  (no loop)"
             else:
                 loop_start, period = cycle
-                # From the note's ONSET, not from sample zero: the note starts at tick 6, so the first
-                # ~62 ms of every audition is silence, and cropping from zero drew a flat line. The
-                # cycle detector works on the tail and knows nothing about where the sound begins.
                 onset = 0
                 loudest = max((abs(v) for v in samples), default=0)
                 if loudest > 0:
@@ -793,13 +1251,26 @@ class App:
                             onset = index
                             break
                 first = onset
-                last = min(loop_start + period, len(samples))
+                last = min(loop_start + period, total_samples)
                 if last > first:
                     start, end = first, last
                     caption = (f"sample  {1000.0 * (end - start) / self.rate:.1f} ms "
                                f"(attack + one {1000.0 * period / self.rate:.1f} ms loop)")
                 else:
-                    caption = f"whole file  {len(samples)} samples"
+                    caption = f"whole file  {total_samples} samples"
+        elif self.zoom_level > 1.0:
+            span_samples = max(int(total_samples / self.zoom_level), 4)
+            center_sample = int(self.pan_center * total_samples)
+            start = max(0, center_sample - span_samples // 2)
+            end = min(total_samples, start + span_samples)
+            start = max(0, end - span_samples)
+            caption = f"zoom {self.zoom_level:.1f}x  [{start}..{end}] ({end - start} samples)"
+
+        if hasattr(self, "zoom_label") and self.zoom_label:
+            if self.zoom_level > 1.0:
+                self.zoom_label.config(text=f"{self.zoom_level:.1f}x  [{start}..{end}] ({end - start} samples)")
+            else:
+                self.zoom_label.config(text=f"1.0x (whole file, {total_samples} samples)")
 
         columns = max(width - 2, 1)
         key = (path, columns, start, end)
@@ -816,24 +1287,76 @@ class App:
             return
 
         scale = (height * 0.46) / peak
-        # The peak envelope as one polygon: maxima left to right, then minima back again.
-        points: list[float] = []
-        for column, (_low, high, _rms) in enumerate(data):
-            points.extend((1 + column, mid - high * scale))
-        for column in range(len(data) - 1, -1, -1):
-            points.extend((1 + column, mid - data[column][0] * scale))
-        canvas.create_polygon(points, fill="#3f6ea8", outline="")
 
-        # RMS inside it, lighter. The gap between the two is how percussive the sample is, which is
-        # usually exactly the distinction a name has to record.
-        rms_points: list[float] = []
-        for column, (_low, _high, rms) in enumerate(data):
-            rms_points.extend((1 + column, mid - rms * scale))
-        for column in range(len(data) - 1, -1, -1):
-            rms_points.extend((1 + column, mid + data[column][2] * scale))
-        canvas.create_polygon(rms_points, fill="#7fb0e0", outline="")
+        visible_span = max(end - start, 1)
 
-        canvas.create_text(6, 10, anchor="w", fill="#8a94a6", font=("Consolas", 8),
+        # UNFILLED WAVEFORM (or filled if toggle is active)
+        if not self.wave_filled.get():
+            # If zoomed in so visible samples are close to pixel width, draw point-to-point lines
+            if visible_span <= columns * 2:
+                line_points: list[float] = []
+                for s_idx in range(start, end):
+                    px = 1 + (s_idx - start) * (width - 2) / max(visible_span - 1, 1)
+                    py = mid - (samples[s_idx] / full_scale) * scale
+                    line_points.extend((px, py))
+                if len(line_points) >= 4:
+                    canvas.create_line(line_points, fill="#38bdf8", width=1.5)
+
+                # Draw individual sample dots if sufficiently spread out
+                if visible_span < (width / 4):
+                    for i in range(0, len(line_points), 2):
+                        dot_x, dot_y = line_points[i], line_points[i + 1]
+                        canvas.create_oval(dot_x - 2, dot_y - 2, dot_x + 2, dot_y + 2,
+                                           fill="#7dd3fc", outline="#0284c7")
+            else:
+                # Column stroke envelope lines
+                top_line: list[float] = []
+                bot_line: list[float] = []
+                for col_idx, (low, high, _rms) in enumerate(data):
+                    cx = 1 + col_idx
+                    cy_top = mid - high * scale
+                    cy_bot = mid - low * scale
+                    canvas.create_line(cx, cy_top, cx, cy_bot, fill="#0369a1", width=1)
+                    top_line.extend((cx, cy_top))
+                    bot_line.extend((cx, cy_bot))
+                if len(top_line) >= 4:
+                    canvas.create_line(top_line, fill="#38bdf8", width=1.2)
+                if len(bot_line) >= 4:
+                    canvas.create_line(bot_line, fill="#38bdf8", width=1.2)
+        else:
+            # Filled polygon mode
+            points: list[float] = []
+            for column, (_low, high, _rms) in enumerate(data):
+                points.extend((1 + column, mid - high * scale))
+            for column in range(len(data) - 1, -1, -1):
+                points.extend((1 + column, mid - data[column][0] * scale))
+            canvas.create_polygon(points, fill="#3f6ea8", outline="")
+
+            rms_points: list[float] = []
+            for column, (_low, _high, rms) in enumerate(data):
+                rms_points.extend((1 + column, mid - rms * scale))
+            for column in range(len(data) - 1, -1, -1):
+                rms_points.extend((1 + column, mid + data[column][2] * scale))
+            canvas.create_polygon(rms_points, fill="#7fb0e0", outline="")
+
+        # Draw loop point marker if within view
+        index = self.sampler.index_of_wav(self.sampler.wavs[self.position])
+        row = self.sampler.rows.get(index)
+        if row and row.get("spuLoop"):
+            try:
+                loop_val = int(row["spuLoop"], 0)
+                if loop_val > 0:
+                    # In SNES BRR, loop_val is in bytes; each 9-byte block is 16 samples
+                    loop_sample = (loop_val // 9) * 16 if loop_val % 9 == 0 else loop_val
+                    if start <= loop_sample <= end:
+                        lx = 1 + (loop_sample - start) * (width - 2) / max(visible_span - 1, 1)
+                        canvas.create_line(lx, 0, lx, height, fill="#22c55e", dash=(3, 3), width=1.5)
+                        canvas.create_text(lx + 4, height - 12, text=f"LOOP {loop_sample}",
+                                           anchor="w", fill="#22c55e", font=("Consolas", 8))
+            except Exception:
+                pass
+
+        canvas.create_text(6, 12, anchor="w", fill="#94a3b8", font=("Consolas", 8),
                            text=f"{caption}   peak {peak:.3f}   {self.sampler.wavs[self.position]}")
 
 
@@ -841,7 +1364,10 @@ class App:
     def _commit_and_next(self, _event: object = None) -> str:
         if not self.sampler.wavs:
             return "break"
-        self.sampler.set_name(self.position, self.entry.get())
+        name = self.entry.get().strip()
+        gm = self._selected_gm()
+        is_drum = self.is_drum_var.get()
+        self.sampler.set_entry(self.position, name, gm_patch=gm, is_drum=is_drum)
         self._refresh_list()
         self._show(self.sampler.next_unnamed(self.position))
         self._refresh_header()
@@ -931,8 +1457,12 @@ class App:
         row = self._selected_candidate()
         if row is None:
             return
+        c_name = row["name"]
         self.entry.delete(0, tk.END)
-        self.entry.insert(0, row["name"])
+        self.entry.insert(0, c_name)
+        gm, is_drum = self.sampler.guess_gm(c_name)
+        self.is_drum_var.set(is_drum)
+        self.gm_combo.set(GM_NAME_BY_PATCH.get(gm, GM_NAME_BY_PATCH[-1]))
         self._commit_and_next()
 
     def open_folder(self) -> None:
@@ -940,7 +1470,25 @@ class App:
         if not folder:
             return
         self.stop()
-        self.sampler = Sampler(folder, self.sampler.names_path, self.sampler.candidates_path)
+        # Auto-detect names and candidates for opened directory
+        names_path = self.sampler.names_path
+        candidates_path = self.sampler.candidates_path
+
+        local_names = os.path.join(folder, "names.json")
+        parent_names = os.path.join(os.path.dirname(os.path.abspath(folder)), "names.json")
+        if os.path.exists(parent_names):
+            names_path = parent_names
+        elif os.path.exists(local_names):
+            names_path = local_names
+
+        local_cand = os.path.join(folder, "candidates.json")
+        parent_cand = os.path.join(os.path.dirname(os.path.abspath(folder)), "candidates.json")
+        if os.path.exists(local_cand):
+            candidates_path = local_cand
+        elif os.path.exists(parent_cand):
+            candidates_path = parent_cand
+
+        self.sampler = Sampler(folder, names_path, candidates_path)
         self.position = 0
         self.root.title(f"Sample namer — {os.path.abspath(folder)}")
         self._refresh_list()
@@ -949,29 +1497,68 @@ class App:
         else:
             messagebox.showinfo("No WAVs",
                                 "That folder has no .wav files.\n\n"
-                                "Render them with:\n"
-                                "  psfinfo --audition <song.minipsf> <folder>")
+                                "Extract them with:\n"
+                                "  python tools/snes_sample_extract.py <rom_path> --out <folder>")
 
 
 def main(argv: list[str]) -> int:
+    bank_flag = _option(argv, "--bank") or _option(argv, "-b")
     names_path = _option(argv, "--names")
     candidates_path = _option(argv, "--candidates")
     consumed = set()
-    for flag in ("--names", "--candidates"):
+    for flag in ("--bank", "-b", "--names", "--candidates"):
         if flag in argv and argv.index(flag) + 1 < len(argv):
             consumed.add(argv[argv.index(flag) + 1])
     positional = [a for a in argv[1:] if not a.startswith("--") and a not in consumed]
-    folder = positional[0] if positional else DEFAULT_FOLDER
+
+    preset = BANK_PRESETS.get((bank_flag or "").lower())
+    if positional:
+        folder = positional[0]
+        # Infer preset from folder if not explicit
+        if not preset:
+            folder_upper = folder.upper()
+            if "FF4" in folder_upper:
+                preset = BANK_PRESETS["ff4"]
+            elif "FF5" in folder_upper:
+                preset = BANK_PRESETS["ff5"]
+            elif "FF6" in folder_upper:
+                preset = BANK_PRESETS["ff6"]
+            elif "FF7" in folder_upper:
+                preset = BANK_PRESETS["ff7"]
+    elif preset:
+        folder = preset["folder"]
+    else:
+        # Check if FF4SNES audition exists or fallback to DEFAULT_FOLDER
+        if os.path.isdir(BANK_PRESETS["ff4"]["folder"]) and not os.path.isdir(DEFAULT_FOLDER):
+            preset = BANK_PRESETS["ff4"]
+            folder = preset["folder"]
+        else:
+            folder = DEFAULT_FOLDER
+
     if not os.path.isdir(folder):
         print(f"error: no such folder: {folder}", file=sys.stderr)
-        print("Render some first:  psfinfo --audition <song.minipsf> <folder>", file=sys.stderr)
+        print("Extract or render samples first:\n"
+              "  python tools/snes_sample_extract.py <rom_path> --out <folder>\n"
+              "  psfinfo --audition <song.minipsf> <folder>", file=sys.stderr)
         return 1
-    # The application reads the names from the bank's own directory, so that is the default here
-    # too; the folder's own names.json is still read and folded in, so nothing is lost.
-    if names_path is None and os.path.exists(DEFAULT_NAMES):
-        names_path = DEFAULT_NAMES
-    if candidates_path is None and os.path.exists(DEFAULT_CANDIDATES):
-        candidates_path = DEFAULT_CANDIDATES
+
+    if names_path is None:
+        if preset and os.path.exists(preset["names"]):
+            names_path = preset["names"]
+        elif os.path.exists(DEFAULT_NAMES):
+            names_path = DEFAULT_NAMES
+        elif os.path.exists(os.path.join(folder, "names.json")):
+            names_path = os.path.join(folder, "names.json")
+
+    if candidates_path is None:
+        local_cand = os.path.join(folder, "candidates.json")
+        if os.path.exists(local_cand):
+            candidates_path = local_cand
+        elif preset and os.path.exists(preset["candidates"]):
+            candidates_path = preset["candidates"]
+        elif os.path.exists(DEFAULT_CANDIDATES):
+            candidates_path = DEFAULT_CANDIDATES
+
     root = tk.Tk()
     app = App(root, folder, names_path, candidates_path)
     if "--selftest" in argv:

@@ -43,32 +43,24 @@ int main() {
   // against a measured 160 ms, a 5.6% difference, where the old behaviour was 567% out.
   AKSEQ_CHECK(std::fabs(periodMs1 - 160.0) < 15.0);
 
-  // Code 0 does not occur (the census found rates 1, 2 and 3 only: 1074, 2 and 1 events in 1077); it is
-  // treated as the slowest setting rather than as "no vibrato", because a zero rate must not silence
-  // the modulator.
+  // Code 0 does not occur; it is treated as the slowest setting (code 1) rather than silencing.
   AKSEQ_CHECK(std::fabs(vibratoRateHzForCode(0) - kAkaoVibratoRate1Hz) < 1e-12);
 
-  // Codes 2..10 are NOT derived from anything. On 0xB4 they are 3 events out of 1077; on 0xB8 they are
-  // 9 events in 8 songs (rates 1 x6, 2, 3, 10). Neither is touched by this fix, so both keep the
-  // previous reading. Pinned as a record of that fact,
-  // not as an endorsement: if the driver's rate table is ever read out of the MIPS image, this is the
-  // loop to replace.
+  // Driver routine 0x8002ED74 uses the rate operand as a tick countdown divisor at 120($s0).
+  // Each step takes `code` driver ticks, so frequency is kAkaoVibratoRate1Hz / code.
+  // Higher rate operands make vibrato SLOWER monotonically.
   for (int code = 2; code <= 10; ++code) {
-    AKSEQ_CHECK(std::fabs(vibratoRateHzForCode(code) - static_cast<double>(code)) < 1e-12);
+    AKSEQ_CHECK(std::fabs(vibratoRateHzForCode(code) - (kAkaoVibratoRate1Hz / static_cast<double>(code))) < 1e-12);
   }
-  std::printf("    codes 2..10 keep the operand-as-Hz reading (unverified; tremolo only)\n");
 
   std::printf("    code -> Hz:");
-  for (int code = 0; code <= 10; ++code) std::printf(" %d:%.1f", code, vibratoRateHzForCode(code));
+  for (int code = 0; code <= 10; ++code) std::printf(" %d:%.2f", code, vibratoRateHzForCode(code));
   std::printf("\n");
 
-  // THE DISCONTINUITY THE FALLBACK CREATES, recorded rather than hidden. Anchoring code 1 at 6.6 Hz
-  // while codes 2..10 keep the operand-as-Hz reading makes the mapping NON-MONOTONIC: code 2 comes out
-  // SLOWER than code 1, which no rate table would ever do. This is the measured cost of fixing the one
-  // code that occurs and refusing to invent the rest. If the driver's table is ever read out of the
-  // MIPS image, this assertion is the one that must be replaced by a monotonic table.
-  AKSEQ_CHECK(vibratoRateHzForCode(2) < vibratoRateHzForCode(1));
-  AKSEQ_CHECK(vibratoRateHzForCode(3) > vibratoRateHzForCode(2));  // above the seam it does rise
+  // Strictly monotonic decreasing: code 2 is half speed of code 1, code 3 is 1/3 speed, etc.
+  for (int code = 1; code < 10; ++code) {
+    AKSEQ_CHECK(vibratoRateHzForCode(code + 1) < vibratoRateHzForCode(code));
+  }
 
   return akseq::chip::test::finish("test_vibrato_rate");
 }

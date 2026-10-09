@@ -28,6 +28,9 @@ set(AKSEQ_CORE_SOURCES
   src/config/settings.cpp
   src/config/instrument_names.cpp
   src/config/instrument_model.cpp
+  src/midi/midi_io.cpp
+  src/sf2/sf2_export.cpp
+  src/codec/snes/akao_snes_v1.cpp
 )
 
 if(NOT AKSEQ_NO_CHIP)
