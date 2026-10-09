@@ -787,6 +787,11 @@ int main(int argc, char** argv) {
   {
     akseq::play::Player probe(seq, options);
     std::printf("\n== overlay crossfade (probe player, track 1) ==\n");
+    // WHICH ARTICULATION EACH LAYER PLAYS, READ AFTER THE CUES HAVE RUN. The first version of this print
+    // sat BEFORE the render loop and reported art 0 for every track, which looked like the secondary
+    // operand never being read - a fault that was not there. `overlayProgramOfTrack_` is set BY THE CUE,
+    // so any read of it before playback returns the constructor's 0. Measuring state at the wrong time is
+    // indistinguishable from measuring it wrong, and it cost a full round's conclusion here.
     std::printf("     t    layers  primary  layer   favours\n");
     const std::size_t step = 22050;  // 0.5 s
     for (int i = 0; i < 26; ++i) {
@@ -797,6 +802,12 @@ int main(int argc, char** argv) {
       const int lv = layer < 24 ? probe.voiceVolume(layer) : 0;
       std::printf("  %5.1fs      %zu   %6d  %5d   %s\n", (i + 1) * 0.5, probe.overlayLayersOpen(), pv,
                   lv, pv > 0 ? (lv > pv ? "layer" : "primary") : "silent");
+    }
+    // NOW, after the cues have run. 83 is the song's secondary operand (`F4 84 83`); 84 would mean the
+    // secondary operand was never read and the layer is doubling the primary's own sample.
+    for (std::size_t t = 0; t < 5; ++t) {
+      std::printf("  track %zu: layer art %u (expect 83)\n", t + 1,
+                  static_cast<unsigned>(probe.overlayArticulationOf(t)));
     }
   }
 

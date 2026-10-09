@@ -273,6 +273,14 @@ class Player {
   [[nodiscard]] std::uint8_t overlayVoiceOf(std::size_t track) const noexcept {
     return track < overlayVoiceOfTrack_.size() ? overlayVoiceOfTrack_[track] : kNoOverlayVoice;
   }
+  // WHICH ARTICULATION THE LAYER PLAYS, resolved against the bank. This is the one thing the isolation
+  // test could NOT check: it fed both layers the SAME synthetic articulation, so it would have passed even
+  // if the layer were reading the wrong operand entirely and playing art 84 twice. If it does, the
+  // crossfade becomes a volume wobble between two identical samples instead of the timbre movement docs/21
+  // describes - which would sound exactly like "the crossfade isn't playing".
+  [[nodiscard]] std::uint8_t overlayArticulationOf(std::size_t track) const noexcept {
+    return track < overlayProgramOfTrack_.size() ? overlayProgramOfTrack_[track] : 0;
+  }
 
   // A VOICE'S PITCH, as the register value the chip is playing at.
   //
