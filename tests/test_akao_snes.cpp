@@ -745,7 +745,17 @@ int main() {
 
     for (const Expectation& row : expectations()) {
       if (row.song != 21 && row.song != 1 && row.song != 7 && row.song != 39) continue;
-      const auto romSeq = akseq::codec::snes::decodeSnesSongToFf7(romBytes, row.song, options);
+      // THE ECHO POLICY IS HELD CONSTANT ACROSS THE TWO PATHS, deliberately. An .spc carries the DSP
+      // registers and a ROM does not, so `decodeSpcToFf7` can take the song's own echo delay from EDL
+      // ($7D) while the ROM path has only the default - and that delay selects the REVERB PRESET, which
+      // is written into the sequence HEADER (`seq.reverbType`, bytes 0x08-0x09) and so IS part of the
+      // bytes compared below. With the policy on, an .spc whose EDL differed from the default would
+      // carry a different header type than the ROM path for a reason that is not a defect. The 0xEA
+      // reverb DEPTH is not affected either way: it is `round(volume * 10240 / 127)`, a function of the
+      // FF4 echo volume alone.
+      SnesConvertOptions crossPath{};
+      crossPath.deriveReverbFromEcho = false;
+      const auto romSeq = akseq::codec::snes::decodeSnesSongToFf7(romBytes, row.song, crossPath);
       if (!romSeq.ok()) {
         check(false, std::string("ROM song ") + std::to_string(row.song) +
                          ": conversion failed: " + romSeq.error.detail);
@@ -756,7 +766,7 @@ int main() {
       // The snapshot does not carry the per-song sample manifest (docs/24 section 4), so the SPC
       // path only produces the same instrument programs as the ROM path when the caller supplies
       // it. A caller that does not gets the raw FF4 operand and a diagnostic saying so.
-      SnesConvertOptions spcOptions{};
+      SnesConvertOptions spcOptions = crossPath;
       spcOptions.songId = static_cast<std::uint16_t>(row.song);  // the ROM path writes the index
       for (const auto& entry : songs) {
         if (entry.index == row.song) spcOptions.songSampleIds = entry.sampleIds;

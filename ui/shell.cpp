@@ -5148,10 +5148,25 @@ void MainWindow::populateRomSongList() {  if (songPanel_ == nullptr || songPanel
   }
 }
 
-bool MainWindow::openSnesSong(int songIndex, QString* error) {
+bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankForThisImport) {
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
   activeSnesSongIndex_ = songIndex;
   const auto& snesEntry = snesSongs_[songIndex];
+
+  // ---- THE BANK CHOICE IS PER IMPORT, AND DEFAULTS TO THE FF7 BANK --------------------------------
+  //
+  // `replaceSnesBank_` is a MEMBER, and it was never reset. So pressing "Replace Soundbank" once left it
+  // true for every song afterwards - and because `rememberedSnesMapping_` then suppresses the modal, the
+  // user had no way to choose again or to turn it off. The user's report: "when an FF4 song is imported
+  // and instruments are mapped, the samples should stay with FF7's samplebank and NOT be replaced with
+  // FF4's. Currently when I use the mapped feature it does not keep the FF7 samples, it uses the FF4
+  // samples." That was this: one press of the button turned every later import into a bank replacement.
+  //
+  // The rule is now the one the user stated: the FF4 bank is used ONLY when the button was pressed for
+  // THIS import. Choosing the mapping leaves the FF7 samples alone, which is the whole point of mapping -
+  // the dropdown picks FF7 samples by name, and it cannot do that against a bank that has been wiped.
+  replaceSnesBank_ = replaceBankForThisImport;
+  snesBankDetail_.clear();
 
   // Make sure we have the FF7 SPU bank in flattened_ for playback
   if (flattened_.empty()) {
@@ -5393,10 +5408,9 @@ bool MainWindow::openSnesSongForCheck(int songIndex, bool autoMap, QString* erro
   // A fresh decision each time: otherwise the second song in a batch would silently inherit the first
   // one's mapping, and a batch check would prove nothing about the scorer.
   rememberedSnesMapping_.clear();
-  replaceSnesBank_ = replaceBank;
   snesBankDetail_.clear();
   snesAutoMap_ = autoMap;
-  const bool ok = openSnesSong(songIndex, error);
+  const bool ok = openSnesSong(songIndex, error, replaceBank);
   snesAutoMap_ = false;
   return ok;
 }
@@ -5451,6 +5465,17 @@ std::vector<std::string> MainWindow::snesImportReport() const {
 
   std::snprintf(buf, sizeof(buf), "snes import: soundbank %s",
                 replaceSnesBank_ ? "REPLACED with the FF4 bank" : "left as the FF7 bank");
+  out.push_back(buf);
+  // WHAT IS ACTUALLY LOADED, not what was asked for. The user reported that the MAPPED path was
+  // playing FF4 samples, so the flag alone is not evidence - this reads the bank the Player really
+  // holds. "5: sampled" would be the tell: the FF7 fixtures carry 93/99 articulations, the FF4 bank
+  // carries 22 (or 4 when restricted to one snapshot).
+  if (const auto bank = playback_.bank()) {
+    std::snprintf(buf, sizeof(buf), "snes import: bank in use: %s, %zu articulation(s)",
+                  playback_.bankName().c_str(), bank->articulationCount());
+  } else {
+    std::snprintf(buf, sizeof(buf), "snes import: bank in use: NONE - playback has no bank");
+  }
   out.push_back(buf);
   return out;
 }

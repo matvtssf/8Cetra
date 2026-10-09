@@ -550,7 +550,8 @@ class MainWindow : public QMainWindow {
 
   void openRom(const std::filesystem::path& romPath);
   void populateRomSongList();
-  bool openSnesSong(int songIndex, QString* error = nullptr);
+  bool openSnesSong(int songIndex, QString* error = nullptr, bool replaceBankForThisImport = false);
 };
 
 }  // namespace akseq::ui
+

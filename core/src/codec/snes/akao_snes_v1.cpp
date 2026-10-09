@@ -708,19 +708,25 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // treats 10240 as full wet (`spu_reverb.h` setDepth, the value every FF7 song writes), so a raw
       // 0..127 asked for at most 1.2% wet: the echo was converted into nothing audible. The scale here is
       // EVOL's own full scale onto that one, and the mapped value is reported so it can be checked.
-      const Ff4EchoMapping echo = ff4EchoToPsx(args[0], options_.echoDelayMs);
+      //
+      // THE DELAY IS NOT CONSULTED HERE, and that is deliberate. This case sets the WET LEVEL, which is a
+      // function of the FF4 volume and nothing else; the PRESET is a property of the sequence header, is
+      // chosen in `decodeAram` from the delay, and is reported there beside the header it is written into.
+      // An earlier version passed the delay in here too and named the preset in this line - which, with
+      // `deriveReverbFromEcho` off, described a preset the header was not carrying. `ff4EchoToPsx` still
+      // returns both because the reporting mode prints them as one table; the converter uses only what
+      // each site owns.
+      const Ff4EchoMapping echo = ff4EchoToPsx(args[0], 0.0);
       const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(echo.depth & 0xFFu),
                                             static_cast<std::uint8_t>(echo.depth >> 8)};
       pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
-      char line[288];
+      char line[256];
       std::snprintf(line, sizeof(line),
-                    "echo: FF4 D4 volume %u of 127 -> 0xEA depth %u of %u (full scale onto full scale; "
-                    "the raw byte would be %.1f%% wet); reverb type %u '%s' at %.1f ms against the FF4 "
-                    "delay of %.1f ms",
+                    "echo depth: FF4 D4 volume %u of 127 -> 0xEA depth %u of %u (EVOL's full scale onto "
+                    "the player's full wet; the raw byte would have been %.1f%% wet)",
                     static_cast<unsigned>(args[0]), static_cast<unsigned>(echo.depth),
                     static_cast<unsigned>(kFf7ReverbDepthFullWet),
-                    100.0 * static_cast<double>(args[0]) / static_cast<double>(kFf7ReverbDepthFullWet),
-                    echo.reverbType, echo.presetName, echo.presetLongestPathMs, options_.echoDelayMs);
+                    100.0 * static_cast<double>(args[0]) / static_cast<double>(kFf7ReverbDepthFullWet));
       if (diagnostics_ != nullptr && !echoReported_) {
         echoReported_ = true;
         diagnostics_->push_back(line);

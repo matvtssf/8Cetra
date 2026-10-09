@@ -348,6 +348,11 @@ struct SnesConvertOptions {
   // because FF4 has echo enabled in 66 of 67 snapshots while the previous default (7) names NO preset at
   // all - `reverbPresetForType` returns null for 0 and for anything >= the table size - so an imported
   // FF4 song played with the echo switched off entirely.
+  //
+  // WHAT IT GATES, EXACTLY, because the name is narrower than the behaviour: this flag controls the
+  // PRESET - `reverbType` in the header - and, with it, whether `decodeSpcToFf7` replaces `echoDelayMs`
+  // with the snapshot's own EDL register. The 0xEA DEPTH is NOT affected: it is a function of FF4's echo
+  // volume alone, so a caller who turns this off keeps the FF4 volume mapping and only pins the preset.
   bool deriveReverbFromEcho = true;
   // THE FF4 ECHO DELAY, in milliseconds. This is the S-DSP's EDL register, which the sequence does NOT
   // command: the driver sets it, so it comes from the snapshot - `decodeSpcToFf7` reads register $7D and
