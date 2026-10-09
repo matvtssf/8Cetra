@@ -760,6 +760,35 @@ int main(int argc, char** argv) {
   std::printf("bpm         : %.3f   sequence %.3f s   window %.3f s\n", player.effectiveBpm(),
               player.secondsAtTick(report.maxTick), player.totalSeconds());
 
+  // ---- THE 0xF6/0xF7 CROSSFADE, MEASURED ON THE REAL SONG -----------------------------------------
+  //
+  // WHY THIS IS HERE. The crossfade is a VOLUME effect: it rides the two layers' volume registers
+  // against each other while both envelopes carry on untouched. So `voiceLevel` cannot see it, and
+  // neither can the reference - PSF-SPU-Player's MCP exposes open_song, list_voices, top_sliding_voice
+  // and pitch_trajectory and NO volume trajectory, despite its own census showing VOLL/VOLR written
+  // 6272 times in 12 seconds. `voiceVolume` is the only read of those registers that exists, so the
+  // measurement has to be taken here, on the real song with the real bank.
+  //
+  // It uses its OWN Player so the render below is untouched, and it prints a trajectory rather than a
+  // verdict: the SHAPE is the evidence. Track 1's balance starts at 32 and fades to 96 over 180 ticks
+  // (about 3.2 s at 71.3 BPM), so the primary should start well above the layer and the layer should
+  // overtake it. A flat pair means the automation is not reaching the registers at all.
+  {
+    akseq::play::Player probe(seq, options);
+    std::printf("\n== overlay crossfade (probe player, track 1) ==\n");
+    std::printf("     t    layers  primary  layer   favours\n");
+    const std::size_t step = 22050;  // 0.5 s
+    for (int i = 0; i < 26; ++i) {
+      std::vector<std::int16_t> buf(step * 2, 0);
+      probe.render(buf.data(), step);
+      const std::uint8_t layer = probe.overlayVoiceOf(0);
+      const int pv = probe.voiceVolume(0);
+      const int lv = layer < 24 ? probe.voiceVolume(layer) : 0;
+      std::printf("  %5.1fs      %zu   %6d  %5d   %s\n", (i + 1) * 0.5, probe.overlayLayersOpen(), pv,
+                  lv, pv > 0 ? (lv > pv ? "layer" : "primary") : "silent");
+    }
+  }
+
   const std::size_t total = static_cast<std::size_t>(player.totalSeconds() * 44100.0);
   std::vector<std::int16_t> pcm(total * 2, 0);
   const std::size_t chunk = 44100;
