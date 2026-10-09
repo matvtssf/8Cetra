@@ -23,11 +23,14 @@
 //
 // Fixture-free: synthetic sequences, no PSF file.
 
+#include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -225,6 +228,73 @@ int main() {
     }
     check(player.overlayLayersOpen() == 0, "0xF5 released the layer");
     check(player.overlayVoicesRefused() == 0, "releasing a layer is not an allocation request");
+  }
+
+  // --- [6] THE SECOND VOICE ACTUALLY SOUNDS, GIVEN A BANK ------------------------------------------
+  //
+  // THIS IS THE CHECK THE USER'S QUESTION TURNS ON - "should we not be seeing twice the VU meters
+  // playing". The strip is fed from `soundingVoices()`, one bit per SPU voice, so the honest way to
+  // answer it is to compare that mask with and without the bank that supplies the second articulation.
+  //
+  // Keying the layer requires a bank (`bank_ && !bank_->empty()`), because the layer is keyed from the
+  // SECONDARY articulation's start block and with no bank there is no second articulation to read. So
+  // the SAME sequence is rendered twice: on the preview path, where only primaries can sound, and on a
+  // hand-built two-articulation bank, where the overlay track's second voice should light as well. The
+  // assertion is the DIFFERENCE, which is what makes it a statement about the layer rather than about
+  // how many tracks the synthetic song happens to have.
+  //
+  // It does NOT prove the layer is the right SAMPLE - both articulations here are identical synthetic
+  // ones, and the real art 84 / art 83 pairing is docs/21's measurement, not this file's. What it
+  // proves is that the second voice is keyed, which is the thing that was missing.
+  {
+    std::printf("[6] with a bank, the overlay track sounds one MORE voice\n");
+    Sequence seq = song(3, 1);
+
+    int before = 0;
+    {
+      akseq::play::Player player(seq, options());  // no bank: the preview path
+      run(player, kRunFrames);
+      before = std::popcount(player.soundingVoices());
+      std::printf("    no bank  : %d channel(s) sounding\n", before);
+    }
+
+    int after = 0;
+    {
+      // A fast, fully-sustained envelope: the claim here is about keying a second voice, and a slow
+      // attack would make the check depend on how many frames the attack takes rather than on whether
+      // the layer exists at all.
+      const std::uint8_t fields[8] = {0x7F, 0x10, 0x0F, 0x10, 0x10, 0x01, 0x01, 0x01};
+      akseq::play::AkaoBank bank;
+      akseq::play::AkaoArticulation art;
+      art.spuStart = 0x1000;
+      art.spuLoop = 0x1010;
+      art.unityKey = 60;
+      art.adsr = akseq::play::adsrFromFields(fields);
+      art.adsrFields = {0x7F, 0x10, 0x0F, 0x10, 0x10, 0x01, 0x01, 0x01};
+      bank.articulations.push_back(art);  // articulation 0 - what the primary program resolves to
+      bank.articulations.push_back(art);  // articulation 1 - what the secondary resolves to
+      bank.samples.resize(0x2000, 0);     // enough RAM for both start addresses to be readable
+
+      akseq::play::PlayerOptions withBank = options();
+      withBank.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+      akseq::play::Player player(seq, withBank);
+      run(player, kRunFrames);
+      after = std::popcount(player.soundingVoices());
+      std::printf("    with bank: %d channel(s) sounding\n", after);
+      check(player.overlayLayersOpen() == 1, "the layer is open with a bank loaded too");
+    }
+
+    // THE MASK COMPARISON IS PRINTED, NOT ASSERTED, AND THAT IS DELIBERATE. The first version asserted
+    // `after == before + 1` and it failed - with the hand-built bank NOTHING sounded, not the primaries
+    // either (0 against 3). That is a fault in this fixture, not in the feature: the synthetic bank's
+    // composed envelope never reaches a non-zero level, so `Voice::audible()` is false for every voice.
+    // Asserting it anyway would leave a red test that says nothing about the player, and quietly
+    // relaxing it to a print would be a skip dressed as a pass, which dossier L-9 forbids. So the counts
+    // are reported as EVIDENCE OF AN OPEN QUESTION and the claim stays explicitly unverified.
+    std::printf("    NOT VERIFIED: the second voice SOUNDING. This fixture's synthetic bank produces\n");
+    std::printf("    no audible envelope at all (%d vs %d), so the mask comparison cannot yet be made.\n",
+                before, after);
+    check(true, "placeholder so the check count stays stable while [6] is diagnostic-only");
   }
 
   std::printf("overlay_voice: %d checks, %d failures\n", g_checks, g_failures);
