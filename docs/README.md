@@ -91,6 +91,13 @@ later.
 | [22-playback-correction-checklist.md](22-playback-correction-checklist.md) | **The working list for what still plays wrong.** Derived from the code, not from the older gap tables — each item marked BLOCKED / READY / VERIFY, with a suggested order |
 | [23-snes-akao-v1-reverse-engineering.md](23-snes-akao-v1-reverse-engineering.md) | **SNES AKAO V1 (FF4 / FF2us) reverse engineering and roadmap.** ROM layout, complete 22-instrument sample bank, table offsets, Mesen 2 MCP integration, and multi-phase conversion checklist |
 | [24-ff4-snes-akao-reference.md](24-ff4-snes-akao-reference.md) | **The verified AKAO SNES V1 reference, and why the input is an SPC rather than a hacked ROM.** The command set with operand widths read from the driver's own table, the note arithmetic, the tempo formula, the loop semantics, the measured song-index↔title table, the per-song sample manifest, and a table of the ten specific guesses the first decoder made and the evidence that kills each. §6 records how it was checked — against an independent decade-old MIDI conversion, a human MML transcription, and a second decoder reading the ROM. **Read this before touching `core/src/codec/snes/`.** |
+| [25-preview-build-and-repo-size.md](25-preview-build-and-repo-size.md) | **The preview EXE, and how 34.7 MB of Qt DLLs got into the repository.** What `tools/package_dist.ps1` ships and why it drops 21 MB of DLLs nothing loads, what `git add -A` did to `dist/` while two agents shared the tree, why a "stage then commit" step is not atomic with a shared index, and what cleaning the history would cost. **Read §2 before committing anything in this tree.** |
+
+> **One document is missing from this table**, found while adding the row above: there is no entry for
+> `24-overlay-voice-status.md`. It shares the `24-` prefix with the FF4 reference, and a reader looking for
+> the overlay-voice status has no row to find. Not added here because the FF4 round owns that file and this
+> table is exactly the kind of shared file two agents should not both edit — recorded so it stops being
+> invisible.
 
 > **The index used to stop at 09.** Documents 10–19 were written and never added, so the one place a reader
 > looks for "what is in here" was nine files out of date. If a document is added or renamed, it goes in this

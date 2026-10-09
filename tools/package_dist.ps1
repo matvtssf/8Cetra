@@ -46,12 +46,36 @@ $pkg      = Join-Path $repo (Join-Path $DistDir '8Cetra')
 function Step([string]$m) { Write-Host "`n=== $m" -ForegroundColor Cyan }
 function Fail([string]$m) { Write-Host "package_dist: $m" -ForegroundColor Red; exit 1 }
 
+# A build is only meaningful if the sources did not move while it ran. On this tree more than one agent
+# edits at once, so a package can otherwise capture a half-finished edit and hand the user an exe that
+# matches no coherent state. This hashes every source file that goes into the binary; the same walk runs
+# again after the build and the script refuses to ship if the two differ.
+function Get-SourceFingerprint {
+    $roots = @('core', 'ui', 'tests', 'app', 'locales', 'tools')
+    $files = foreach ($r in $roots) {
+        $p = Join-Path $repo $r
+        if (Test-Path -LiteralPath $p) {
+            Get-ChildItem -LiteralPath $p -Recurse -File -Include *.cpp, *.h, *.hpp, *.c, *.txt, *.ps1 -ErrorAction SilentlyContinue
+        }
+    }
+    $lines = foreach ($f in ($files | Sort-Object FullName)) {
+        "{0} {1}" -f (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash, $f.FullName.Substring($repo.Length)
+    }
+    # Hash the LIST, so a file appearing or disappearing counts as a change too.
+    $joined = $lines -join "`n"
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($joined)
+    return @{ Hash = ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').Substring(0, 16); Count = $lines.Count }
+}
+
 # --- 1. toolchain + rebuild ---------------------------------------------------------------------
 # The package must be built from the sources as they are NOW. Packaging a stale exe from a build tree
 # is exactly the failure run-cetra.ps1 was written for (a day-old binary reported as "the fix is not
 # in"). So this rebuilds unless explicitly told not to.
 if (-not $NoBuild) {
     Step "Building $BuildDir from the current sources"
+    $before = Get-SourceFingerprint
+    Write-Host "  sources before: $($before.Hash) over $($before.Count) files"
     . (Join-Path $repo 'tools\devshell.ps1') | Out-Null
     foreach ($tool in 'cl.exe', 'cmake.exe', 'ninja.exe') {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
@@ -88,6 +112,17 @@ if (-not $NoBuild) {
         Fail 'warnings in ui/ - the bar is zero-warning there (AGENTS.md 5)'
     }
     Write-Host 'package_dist: build clean, zero warnings in ui/'
+
+    # The tree must not have moved under the build. If it did, the binary is a mixture of two states and
+    # nothing about it can be trusted - so say so and stop rather than shipping it and calling it a commit.
+    $after = Get-SourceFingerprint
+    Write-Host "  sources after:  $($after.Hash) over $($after.Count) files"
+    if ($after.Hash -ne $before.Hash) {
+        Fail ("the sources CHANGED DURING THE BUILD ($($before.Hash) -> $($after.Hash)). Another agent is " +
+              'editing this tree. The exe in ' + "$BuildDir is a mixture of two source states and was NOT packaged. " +
+              'Re-run when the tree is quiet, or package a fixed commit.')
+    }
+    Write-Host 'package_dist: sources stable across the build'
 } else {
     Step "Skipping the rebuild (-NoBuild); using the exe already in $BuildDir"
 }
@@ -125,28 +160,57 @@ if ($LASTEXITCODE -ne 0) { Fail 'windeployqt failed' }
 # come from locales/*.txt compiled into the binary by tools/locgen. Shipping Qt's catalogues would be
 # 5.7 MB of files nothing loads.
 
+# dxcompiler.dll + dxil.dll are copied by windeployqt even with --no-system-d3d-compiler, because
+# they ship in the Qt kit's bin. They are the D3D12 shader compiler, and they are 15.8 MB - a third
+# of the package. MEASURED, not assumed: `dumpbin /DEPENDENTS` over every shipped Qt DLL and the
+# platform plugin reports NO import of either, and Qt Widgets paints through the raster engine on
+# Windows (QSvgGenerator, QImage and QPainter all raster here), so the D3D12 RHI backend is never
+# initialised. Removed rather than shipped blind; section 8 re-runs the application after removal and
+# fails if it stops painting, which is the check that keeps this from being an assumption.
+foreach ($dead in 'dxcompiler.dll', 'dxil.dll') {
+    $p = Join-Path $pkg $dead
+    if (Test-Path -LiteralPath $p) {
+        Remove-Item -LiteralPath $p -Force
+        Write-Host "  removed $dead (D3D12 shader compiler: not imported by anything shipped)"
+    }
+}
+
 # --- 5. MSVC runtime -----------------------------------------------------------------------------
-# The exe imports MSVCP140.dll, VCRUNTIME140.dll and VCRUNTIME140_1.dll. A tester without the
-# VC++ 2015-2022 redistributable gets "VCRUNTIME140.dll was not found" before a window ever appears,
-# so the three files go app-local. Taken from the VC redist folder, NOT from System32: System32 may
-# carry a *newer* runtime than this toolset wants, and copying it would also be copying an OS file.
+# The exe imports MSVCP140.dll, VCRUNTIME140.dll and VCRUNTIME140_1.dll - but the MSVC runtime this
+# app needs is NOT only the exe's own imports. Qt's DLLs import MSVCP140_1.dll and MSVCP140_2.dll as
+# well (Qt6Gui imports _2; Qt6Core, Qt6Gui, Qt6Widgets and Qt6Network all import _1). Measured:
+#
+#     Qt6Core.dll     MSVCP140.dll, MSVCP140_1.dll, VCRUNTIME140.dll, VCRUNTIME140_1.dll
+#     Qt6Gui.dll      MSVCP140.dll, MSVCP140_1.dll, MSVCP140_2.dll, VCRUNTIME140.dll, VCRUNTIME140_1.dll
+#
+# Shipping only the exe's imports produced a package that STARTED on this machine and would have failed
+# on a clean one: _1 and _2 were being loaded from C:\WINDOWS\SYSTEM32 (this box has the VC++ 2015-2022
+# redistributable installed), and the isolation test could not see the problem because stripping PATH
+# never removes System32 from the DLL search order. It was found by reading the import tables of the
+# SHIPPED DLLS, not by running the app. So the list below is derived from those imports, and step 8
+# re-derives it and fails if anything imported is absent.
+#
+# Taken from the VC redist folder, NOT from System32: System32 may carry a different runtime version than
+# this toolset built against, and copying it would also be copying an OS file.
 Step 'Copying the MSVC runtime app-local'
 $crtDir = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC' -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '^\d+\.' } | Sort-Object Name -Descending | Select-Object -First 1
 if (-not $crtDir) { Fail 'no VC redist folder found; cannot ship the MSVC runtime' }
 $crtSrc = Join-Path $crtDir.FullName 'x64\Microsoft.VC145.CRT'
 if (-not (Test-Path -LiteralPath $crtSrc)) { Fail "no x64 CRT folder at $crtSrc" }
-foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+foreach ($dll in 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
     $from = Join-Path $crtSrc $dll
     if (-not (Test-Path -LiteralPath $from)) { Fail "$dll is missing from $crtSrc" }
     Copy-Item -LiteralPath $from -Destination (Join-Path $pkg $dll)
     Write-Host ("  {0}  ({1:N0} bytes)" -f $dll, (Get-Item -LiteralPath $from).Length)
 }
+$crtVersion = (Get-Item -LiteralPath (Join-Path $crtSrc 'msvcp140.dll')).VersionInfo.FileVersion
 
 # --- 6. README -----------------------------------------------------------------------------------
 Step 'Writing README-FIRST.txt'
 $builtLocal = (Get-Date).ToString('yyyy-MM-dd HH:mm')
 $dirtyNote = if ($gitDirty) { " (plus uncommitted changes in the working tree)" } else { '' }
+$srcNote = if ($before) { "$($before.Hash) over $($before.Count) source files" } else { '(not rebuilt)' }
 $readme = @"
 8Cetra - test build
 ===================
@@ -167,9 +231,13 @@ WHAT THIS BUILD IS
   Commit  $gitShort$dirtyNote
   Commit date  $gitDate
   Tree    $gitSha
+  Sources $srcNote
 
-  This is a DEVELOPMENT / TEST build for trying the application, not a public release. The project
-  licence is still open (docs/06, OQ-3), which is one reason nothing here is labelled as a release.
+  THIS IS A PREVIEW, NOT A RELEASE. The application is under active development and parts of it are
+  known to be broken; docs/ lists what is and is not expected to work. The source tree may also hold
+  uncommitted work from whoever built this, which is why the source fingerprint above is recorded: if
+  the tree moved, that line is the only reliable way to tell what went into the binary. The build
+  refuses to package at all when the sources change mid-build.
 
 WHAT IT READS
   8Cetra opens PSF / miniPSF song sets and AKAO banks. It ships with NO songs: the FF7 fixture set is
@@ -179,13 +247,40 @@ WHAT IT READS
       $ExeName --folder "D:\path\to\your\psf-set"
 
   In the source tree the app falls back to a sibling FF7PSF\ folder when no folder was ever chosen;
-  there is none here, so the sidebar starts empty and the first thing to do is open a folder.
+  there is none here, so open the folder yourself on first launch. Once you do, the app remembers it
+  and the song list is populated on every later launch.
+
+FINDING YOUR WAY AROUND
+  The icon rail down the left edge is the main navigation. With a song loaded all five tabs appear:
+
+      1  SONGS        the song list, and the song's driver / track / ARAM summary
+      2  INSTRUMENTS  the 128-instrument bank: names, sample waveform, envelope, GM mapping
+      3  SEQUENCER    the two-pane arrangement and piano roll - the editor
+      4  MML          the score as text, with Apply / Cancel
+      5  SAMPLES      the bank's articulations
+
+  The SONGS tab is what you see first. The SEQUENCER tab is where the notes are: the piano roll shows
+  ticks 1..N of the selected track, so click a row there to pick a track.
+
+  Above them: New / Open / Save / Export, then the transport (loop, play, stop, count-in, metronome)
+  with the position readout and tempo field, then the ARAM meter.
+
+      F2       switch language (English / Japanese), or View > Language
+      Space    play / stop          Shift+Space  play / pause      Esc  stop
+      N snap   M mute   S solo   L loop   F4 modulation   Ctrl+Z / Ctrl+Y undo / redo
+      Ins / Del insert / delete a note      +/- transpose      Home / End start / end
+
+  Your window size, language and last folder persist to %APPDATA%\8Cetra\settings.txt.
+  To start over from defaults, close the app and delete that file.
 
 WHAT IS IN THE BOX
   $ExeName        the application
   Qt6*.dll            the Qt 6.9.3 runtime it links against
-  msvcp140.dll        the MSVC C++ runtime, shipped app-local so no Visual C++ install is needed
-  vcruntime140*.dll
+  msvcp140.dll        the MSVC C++ runtime, shipped app-local so the package does not need a
+  msvcp140_1.dll      system-wide Visual C++ redistributable install. FIVE files, not three: Qt's
+  msvcp140_2.dll      own DLLs import msvcp140_1 and msvcp140_2 even though $ExeName does not.
+  vcruntime140.dll
+  vcruntime140_1.dll
   platforms\          qwindows.dll - the Windows platform plugin; without it the app cannot start
   styles\  imageformats\  iconengines\  generic\  tls\
                       Qt plugins (window style, PNG/JPEG/SVG images, SVG icons)
@@ -196,6 +291,10 @@ TROUBLESHOOTING
       A file is missing from this folder. Re-extract the whole archive; do not copy the exe alone.
   "VCRUNTIME140.dll was not found"
       Same cause - vcruntime140.dll should be sitting next to $ExeName.
+  "MSVCP140_1.dll was not found" or "MSVCP140_2.dll was not found"
+      Same cause again, and this is the one that hides: msvcp140_1.dll and msvcp140_2.dll are imported
+      by Qt's DLLs, not by $ExeName, so a machine with the Visual C++ redistributable will never show
+      the problem. Both belong in this folder.
   Nothing plays
       This build uses WASAPI. If no audio device is present, the editor still works and stays silent.
   Reporting a bug
@@ -204,63 +303,204 @@ TROUBLESHOOTING
 Set-Content -LiteralPath (Join-Path $pkg 'README-FIRST.txt') -Value $readme -Encoding UTF8
 
 # --- 7. third-party notices ----------------------------------------------------------------------
-Step 'Copying third-party notices'
+# Qt IS LGPL-3.0-only here, and the obligation travels with the deployed DLLs. What the obligation
+# actually requires is the licence IDENTIFIER and the licence TEXT.
+#
+# The first attempt got this wrong: it copied a `LICENSES` folder that does not exist in this Qt
+# installation (`C:\Qt\6.9.3\msvc2022_64\LICENSES` is absent) and wrote a NOTICE.txt telling the reader
+# that the texts were "in Qt-LICENSES\" - a folder it had not copied, so the notice pointed at nothing.
+# A `Copy-Item` inside an `if (Test-Path ...)` guard cannot fail; it just silently ships a broken claim.
+#
+# What this kit DOES ship is SPDX metadata under sbom\. The identifiers below are read from it rather
+# than assumed - `grep PackageLicenseDeclared sbom/qtbase-6.9.3.spdx` reports
+# "LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only", and qtsvg matches.
+# The canonical licence TEXTS are not bundled in a Qt installation, so the notice names them and links
+# them rather than promising files that are not here. Shipping the SBOM files themselves would be
+# 10-40 MB for this preview; the identifiers and links are what the notice needs.
+Step 'Writing third-party notices'
 $tpDir = Join-Path $pkg 'third-party'
 New-Item -ItemType Directory -Path $tpDir -Force | Out-Null
-# Qt's licence text is REQUIRED to travel with a deployed Qt (LGPLv3). windeployqt does not copy it.
-foreach ($candidate in 'C:\Qt\6.9.3\msvc2022_64\LICENSES') {
-    if (Test-Path -LiteralPath $candidate) {
-        Copy-Item -LiteralPath $candidate -Destination (Join-Path $tpDir 'Qt-LICENSES') -Recurse
-        break
-    }
+
+# If a Qt installation ever does ship the texts, copy them; otherwise record that they are linked, not
+# bundled. Either way the NOTICE below tells the truth about which of the two happened.
+$qtLicDir = Join-Path 'C:\Qt\6.9.3\msvc2022_64' 'LICENSES'
+$haveQtTexts = Test-Path -LiteralPath $qtLicDir
+if ($haveQtTexts) {
+    Copy-Item -LiteralPath $qtLicDir -Destination (Join-Path $tpDir 'Qt-LICENSES') -Recurse
+    Write-Host '  copied the Qt licence texts'
+} else {
+    Write-Host '  Qt ships no licence texts in this installation; the notice names and links them instead'
 }
 if (Test-Path -LiteralPath (Join-Path $repo 'LICENSE')) {
     Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination (Join-Path $tpDir '8Cetra-LICENSE')
 }
+$qtTextLine = if ($haveQtTexts) { 'The full texts are in Qt-LICENSES\.' }
+              else { "The full texts are NOT bundled (this Qt installation does not ship them); read them at`n  https://www.gnu.org/licenses/lgpl-3.0.txt and https://www.gnu.org/licenses/gpl-3.0.txt" }
 $notice = @"
 Third-party components in this folder
 =====================================
-Qt 6.9.3 (Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6Network.dll, Qt6Svg.dll and the plugin
-folders platforms\, styles\, imageformats\, iconengines\, generic\, tls\) - The Qt Company,
-LGPLv3. Licence texts are in Qt-LICENSES\. Qt is used as an unmodified dynamically linked library,
-which is what the LGPL permits; the DLLs above can be replaced with a compatible build of Qt.
-Microsoft Visual C++ runtime (msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll) - Microsoft,
-distributable under the Visual Studio licence terms.
+Qt 6.9.3 - The Qt Company. The files shipped here are:
+
+  Qt6Core.dll  Qt6Gui.dll  Qt6Widgets.dll  Qt6Network.dll
+      qtbase, licensed  LGPL-3.0-only  (or GPL-2.0-only / GPL-3.0-only, or a Qt commercial licence)
+  Qt6Svg.dll
+      qtsvg, licensed  LGPL-3.0-only  (or GPL-2.0-only / GPL-3.0-only, or a Qt commercial licence)
+  platforms\qwindows.dll, styles\, imageformats\, iconengines\, generic\, networkinformation\, tls\
+      Qt plugins, same licensing as the module they belong to (qtbase / qtsvg)
+
+  This package relies on the LGPL-3.0-only option. SPDX identifiers as reported by the Qt
+  installation's own metadata (sbom\qtbase-6.9.3.spdx, PackageLicenseDeclared).
+
+  $qtTextLine
+
+  LGPL compliance rests on Qt being used here as an UNMODIFIED, DYNAMICALLY LINKED library: every Qt
+  DLL above is a verbatim copy from the Qt installation, and because they are separate DLLs they can be
+  replaced with a compatible build of Qt without rebuilding 8Cetra.exe. Qt's source is available from
+  https://download.qt.io/ - see https://www.qt.io/licensing/open-source-lgpl-obligations
+
+Microsoft Visual C++ runtime - Microsoft, redistributable under the Visual Studio licence terms:
+  msvcp140.dll  msvcp140_1.dll  msvcp140_2.dll  vcruntime140.dll  vcruntime140_1.dll
+  Versions: $crtVersion
+
 zlib - linked statically into $ExeName (Jean-loup Gailly and Mark Adler, zlib licence).
 "@
 Set-Content -LiteralPath (Join-Path $tpDir 'NOTICE.txt') -Value $notice -Encoding UTF8
 
 # --- 8. verify the staged folder RUNS BEFORE IT IS ZIPPED ----------------------------------------
-# A package is not "done" because the files are there. This launches the staged exe from a copy in a
-# temporary directory with a PATH that does NOT contain Qt and with no build tree nearby, takes a
-# screenshot, and requires the process to exit 0 - i.e. it proves the folder is self-contained.
+# A package is not "done" because the files are there. Everything below runs the STAGED COPY from a
+# temporary directory outside the repository, with a PATH stripped of Qt and Visual Studio, so a DLL
+# picked up from the build environment cannot make a broken package look healthy. Five checks:
+#   1 a screenshot - it starts AND paints
+#   2 core decoding - it loads a real PSF and walks the editor (--selftest-edit)
+#   3 the UI self-test - no song needed
+#   4 every string key resolves in both locales
+#   5 the exit code of each is checked, not just the output
+# plus the completeness audit below, which is the ONLY check here that can see a missing DLL.
+#
+# WHY A RUNNING APP IS NOT PROOF OF COMPLETENESS. Stripping PATH does not remove C:\WINDOWS\SYSTEM32
+# from the DLL search order, so a package missing msvcp140_1.dll and msvcp140_2.dll started happily on
+# this machine - which HAS the VC++ redistributable - while being broken on one that does not. That
+# went unnoticed until an independent verifier read the import tables. The audit below does the same
+# thing automatically: every non-system DLL imported by anything shipped must exist in the package.
 Step 'Verifying the package in isolation (clean PATH, no Qt, outside the repo)'
-$verify = Join-Path $env:TEMP ("8cetra-verify-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
-New-Item -ItemType Directory -Path $verify -Force | Out-Null
-Copy-Item -LiteralPath $pkg -Destination (Join-Path $verify '8Cetra') -Recurse
-$verifyExe = Join-Path $verify '8Cetra' $ExeName
-$shot      = Join-Path $verify 'shot.png'
 
-# Start from a PATH stripped of every Qt and Visual Studio entry, so a DLL picked up from the build
-# environment cannot make a broken package look healthy.
+# --- Check 0: nothing shipped is missing an import -----------------------------------------------
+$dumpbin = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe' -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty FullName
+if ($dumpbin) {
+    # Windows ships these itself, so they are expected to be absent from the package. Everything else
+    # that is imported must be present BESIDE THE EXE (or in a plugin folder, but plugins import only
+    # what the top level already has).
+    $systemDll = '^(kernel32|user32|ole32|oleaut32|shell32|advapi32|gdi32|gdiplus|winmm|avrt|comdlg32|comctl32' +
+                 '|ws2_32|bcrypt|ncrypt|dwmapi|uxtheme|version|winspool|netapi32|userenv|dnsapi|iphlpapi' +
+                 '|secur32|crypt32|wtsapi32|shlwapi|msimg32|opengl32|imm32|rpcrt4|mpr|authz|setupapi' +
+                 '|d3d9|d3d11|d3d12|dxgi|dwrite|uiautomationcore|winhttp|api-ms-win-)'
+    $missing = [System.Collections.Generic.SortedSet[string]]::new()
+    foreach ($f in (Get-ChildItem -LiteralPath $pkg -Recurse -Include *.exe, *.dll)) {
+        $deps = & $dumpbin /DEPENDENTS $f.FullName 2>$null |
+            Select-String -Pattern '^\s+\S+\.dll' | ForEach-Object { $_.Line.Trim() }
+        foreach ($d in $deps) {
+            if ($d -match $systemDll) { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $pkg $d))) { $missing.Add($d) | Out-Null }
+        }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host '  MISSING IMPORTS:'
+        $missing | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+        Fail 'the package imports DLLs it does not contain - it would fail on a machine that lacks them'
+    }
+    Write-Host '  [0] import audit: every non-system DLL imported by anything shipped is present'
+} else {
+    Write-Host '  [0] import audit SKIPPED - dumpbin not found' -ForegroundColor Yellow
+}
+
+$staging = Join-Path $env:TEMP ("8cetra-verify-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$root     = Join-Path $staging '8Cetra'
+New-Item -ItemType Directory -Path $staging -Force | Out-Null
+Copy-Item -LiteralPath $pkg -Destination $root -Recurse
+$verifyExe = Join-Path $root $ExeName
+$shot      = Join-Path $staging 'shot.png'
+
 $cleanPath = ($env:PATH -split ';' | Where-Object {
-    $_ -and $_ -notmatch '\\Qt\\' -and $_ -notmatch 'Visual Studio' -and $_ -notmatch '\\\\CMake\\\\'
+    $_ -and $_ -notmatch '\\Qt\\' -and $_ -notmatch 'Visual Studio' -and $_ -notmatch '\\CMake\\'
 }) -join ';'
+Write-Host "  PATH entries left after stripping Qt/VS/CMake: $(($cleanPath -split ';').Count) of $(($env:PATH -split ';').Count)"
 
-$psi = [System.Diagnostics.ProcessStartInfo]::new()
-$psi.FileName        = $verifyExe
-$psi.Arguments       = "--screenshot `"$shot`" --exit-after 3000"
-$psi.WorkingDirectory = (Join-Path $verify '8Cetra')
-$psi.UseShellExecute = $false
-$psi.EnvironmentVariables['PATH'] = $cleanPath
-$proc = [System.Diagnostics.Process]::Start($psi)
-if (-not $proc.WaitForExit(90000)) { $proc.Kill(); Fail 'the packaged application did not exit within 90s' }
-Write-Host "  exit code: $($proc.ExitCode)"
-if ($proc.ExitCode -ne 0) { Fail "the packaged application exited $($proc.ExitCode) - the folder is not self-contained" }
+# One runner for every check, so all of them get the same clean environment and the same exit-code
+# handling. Returns the exit code and the captured stdout.
+function Invoke-Packaged([string]$arguments, [int]$timeoutMs) {
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName                = $verifyExe
+    $psi.Arguments               = $arguments
+    $psi.WorkingDirectory        = $root
+    $psi.UseShellExecute         = $false
+    $psi.RedirectStandardOutput  = $true
+    $psi.RedirectStandardError   = $true
+    $psi.EnvironmentVariables['PATH'] = $cleanPath
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($timeoutMs)) {
+        try { $p.Kill() } catch {}
+        return @{ Exit = -1; Out = "TIMEOUT after ${timeoutMs}ms"; Err = '' }
+    }
+    # WaitForExit(ms) returns before the async readers drain; join them so the last line is not lost.
+    $out = $outTask.GetAwaiter().GetResult()
+    $err = $errTask.GetAwaiter().GetResult()
+    return @{ Exit = $p.ExitCode; Out = $out; Err = $err }
+}
+
+function Verdict([string]$text, [string]$pattern) {
+    $m = ($text -split "`r?`n" | Select-String -Pattern $pattern | Select-Object -Last 1)
+    if ($m) { return ($m.Line -replace '^\s+', '') } else { return '(no verdict line)' }
+}
+
+# --- Check 1: it starts and it paints -----------------------------------------------------------
+$r = Invoke-Packaged "--screenshot `"$shot`" --exit-after 3000" 90000
+Write-Host "  [1] launch + screenshot: exit $($r.Exit)"
+if ($r.Exit -ne 0) {
+    Write-Host $r.Out; Write-Host $r.Err
+    Fail "the packaged application exited $($r.Exit) - the folder is not self-contained"
+}
 if (-not (Test-Path -LiteralPath $shot)) { Fail 'the packaged application produced no screenshot - it started but never painted' }
 $shotInfo = Get-Item -LiteralPath $shot
-Write-Host ("  screenshot: {0:N0} bytes" -f $shotInfo.Length)
+Write-Host ("      screenshot {0:N0} bytes (a blank window is far smaller)" -f $shotInfo.Length)
 if ($shotInfo.Length -lt 20000) { Fail "the screenshot is only $($shotInfo.Length) bytes - the window is probably blank" }
+
+# --- Check 2: the core decodes a real song -------------------------------------------------------
+# THE FIXTURE IS NOT SHIPPED. FF7PSF/ is third-party copyrighted content (D9), so it is read from the
+# repository and never copied into the package; a package that carried it would be redistributing it.
+# The app reading a song from OUTSIDE its own folder is what a tester does anyway, so this exercises
+# the real path: PSF decode, bank build, note list, and the whole editor walk.
+$fixtureDir = Join-Path $repo 'FF7PSF'
+$minipsf = Get-ChildItem -LiteralPath $fixtureDir -Filter '*.minipsf' -ErrorAction SilentlyContinue |
+    Sort-Object Length | Select-Object -First 1
+if ($minipsf) {
+    $r = Invoke-Packaged "--selftest-edit `"$($minipsf.FullName)`"" 120000
+    Write-Host "  [2] --selftest-edit on $($minipsf.Name): exit $($r.Exit)"
+    Write-Host "      $(Verdict $r.Out 'edit self-test')"
+    if ($r.Exit -ne 0 -or $r.Out -match 'self-test: FAIL') {
+        Write-Host $r.Out
+        Fail 'the packaged build failed its own edit self-test on a real song'
+    }
+} else {
+    Write-Host '  [2] SKIPPED - no FF7PSF fixtures on this machine, so the song-loading path'
+    Write-Host '      could not be exercised from the package'
+}
+
+# --- Check 3: the packaged binary's own UI self-test --------------------------------------------
+$r = Invoke-Packaged '--selftest-ui' 90000
+Write-Host "  [3] --selftest-ui: exit $($r.Exit)"
+Write-Host "      $(Verdict $r.Out 'ui self-test')"
+if ($r.Exit -ne 0 -or $r.Out -match 'self-test: FAIL') { Write-Host $r.Out; Fail '--selftest-ui failed inside the package' }
+
+# --- Check 4: every string key resolves, in both locales ----------------------------------------
+foreach ($loc in 'en', 'ja') {
+    $r = Invoke-Packaged "--locale $loc --ui-strings" 60000
+    Write-Host "  [4] --locale $loc --ui-strings: exit $($r.Exit)"
+    Write-Host "      $(Verdict $r.Out 'ui strings:')"
+    if ($r.Exit -ne 0 -or $r.Out -match ' ui strings: .*FAIL') { Write-Host $r.Out; Fail "--ui-strings failed in locale $loc inside the package" }
+}
 
 # --- 9. summary + zip ----------------------------------------------------------------------------
 Step 'Package summary'
@@ -288,5 +528,5 @@ if (-not $NoZip) {
     Write-Host '  -NoZip: folder only.'
 }
 
-Remove-Item -LiteralPath $verify -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "`npackage_dist: OK - $pkg" -ForegroundColor Green
