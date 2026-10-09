@@ -190,6 +190,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   primaryAssigned_.assign(trackCount, false);
   pendingLayerKey_.assign(trackCount, -1);
   pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
+  overlayDisabled_ = options.disableOverlay;
 
   drumKitOfTrack_.assign(trackCount, -1);
   // Drum kits (0xEC). The operand is a relative offset, computed from the byte AFTER its two
@@ -1710,6 +1711,11 @@ void Player::apply(const Cue& cue) noexcept {
     }
     // ---- THE OVERLAY LAYER (0xF4/0xF5/0xF6/0xF7) ---------------------------------------------------
     case CueKind::OverlayOn: {
+      // A differential render turns the layer off entirely here, so the primary keeps the track's full
+      // gain - which is exactly the pre-feature behaviour, not an approximation of it. See
+      // PlayerOptions::disableOverlay for why that subtraction is the only measure that isolates the
+      // crossfade: brightness over time is dominated by the arrangement, and the control proved it.
+      if (overlayDisabled_) break;
       overlayProgramOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(cue.a));
       overlayOnOfTrack_[cue.track] = true;
       // ONLY IF THE TRACK'S PRIMARY IS ALREADY CLAIMED. At tick 0 the overlay cue runs BEFORE its own

@@ -752,6 +752,17 @@ int main(int argc, char** argv) {
   if (auto tag = chain.value.back().tags.find("fade"); tag) {
     if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) options.fadeSeconds = *parsed;
   }
+  // A DIFFERENTIAL RENDER, driven by the environment so the argument list stays as it was.
+  // AKSEQ_NO_OVERLAY=1 renders with the 0xF4 layer suppressed. That render differs from a normal one ONLY
+  // in the overlay, so the two files subtract to leave the crossfade's own contribution - which is the
+  // one measure that isolates it, because brightness over time is dominated by the arrangement (the
+  // control showed a song with no 0xF4 at all swinging 10x where the overlay song swings 2.3x).
+  if (const char* noOverlay = std::getenv("AKSEQ_NO_OVERLAY");
+      noOverlay != nullptr && *noOverlay != '0') {
+    options.disableOverlay = true;
+    std::printf("overlay     : SUPPRESSED (AKSEQ_NO_OVERLAY)\n");
+  }
+
   akseq::play::Player player(seq, options);
   std::printf("\n== player ==\n");
   std::printf("loop        : %s  ticks %d..%d  (%s)\n",

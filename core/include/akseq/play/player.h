@@ -89,6 +89,23 @@ struct PlayerOptions {
   // plays the synthetic preview bank instead, which is the honest fallback rather than a failure:
   // the timing is identical either way and the difference is purely which samples are heard.
   std::shared_ptr<const AkaoBank> bank;
+
+  // SUPPRESS THE 0xF4 OVERLAY LAYER, for measurement only. Off in every real path.
+  //
+  // WHY IT EXISTS. The crossfade rides two layers of DIFFERENT TIMBRE against each other, so its effect
+  // cannot be isolated from one render: brightness over time is dominated by the arrangement, and that
+  // was measured rather than assumed - 101 The Prelude, which has no 0xF4 anywhere, swings its
+  // high-frequency content 10x where Anxious Heart swings 2.3x. A single-song spectral measure therefore
+  // attributes nothing.
+  //
+  // With this switch the same song renders twice, differing ONLY in the overlay, and the two files
+  // subtract to leave the overlay's contribution alone - the arrangement cancels exactly. The difference
+  // signal's envelope either carries the song's 384-tick breathing cycle or it does not, and no control
+  // song is needed to interpret it.
+  //
+  // It suppresses the layer at the CUE, so the primary keeps the track's full gain exactly as it did
+  // before the feature existed. That is the correct "before" state, not an approximation of it.
+  bool disableOverlay = false;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -602,6 +619,9 @@ class Player {
   // arithmetic and are applied in `apply()`, where the reasoning for the /256 is written down.
   std::vector<std::int32_t> overlayBalanceOfTrack_;
   std::uint64_t overlayVoicesRefused_ = 0;
+  // Set from PlayerOptions::disableOverlay. Suppresses the layer at the CUE so a differential render can
+  // subtract it away; see the option's own comment for why that is the only measure that isolates it.
+  bool overlayDisabled_ = false;
   // ---- ON-DEMAND PRIMARY VOICES, AND WHY THE MEASUREMENT FORCED IT -------------------------------
   //
   // MEASURED, not inferred, from PSF-SPU-Player's MCP (`tools/psf_mcp_client.py`), Anxious Heart's
