@@ -74,6 +74,22 @@ something improvised. `run-cetra.cmd` exists in the tree; do **not** invoke it, 
 launchers — drive `akseq-qt.exe` directly from PowerShell (`Start-Process` / `&` with `--screenshot` and
 `--exit-after`), or wrap the sequence in a `.ps1` under `tools/` when it needs to be repeatable.
 
+**NEVER launch a binary that will raise a SmartScreen / "Mark of the Web" prompt.** The user: *"I can't stress
+this enough. Please. Stop. Opening Up. Mesen. With. Mark of the Web. I may not be here to click Run every
+time."* A MOTW prompt needs a human to click **Run**, so any agent that launches such a binary stalls, and the
+user comes back to a modal they did not ask for. Concretely, for the SNES work:
+
+- **Mesen must not be launched windowed, and must not be launched from a downloaded/copied path that carries a
+  Zone.Identifier stream.** `tools/mesen_run.ps1` and `tools/mesen_launch.ps1` are the launchers the FF4 round
+  added; every invocation is a window the user may have to click through.
+- If an emulator is genuinely needed for verification, it must run **headless** (the `mesen-mcp` fork's native
+  MCP endpoint, no window), from a path already trusted on this machine, and never as a fresh download.
+- **Check before launching**, every time: `Get-Item <exe> -Stream Zone.Identifier` — if that stream exists, the
+  file came from the internet and Windows will prompt. Do not launch it; report it instead.
+- Killing a Mesen that another round started is **not** the fix and is forbidden for the same reason
+  `tools/verify_both.ps1` forbids killing a running `akseq-qt`: a kill from a second process is
+  indistinguishable from a crash and manufactures false results.
+
 ## 6. Product conventions that are not negotiable
 
 - **No emoji anywhere in the product.**
