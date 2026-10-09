@@ -238,6 +238,24 @@ class Player {
   [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const noexcept {
     return voice < voiceLevels_.size() ? voiceLevels_[voice].load(std::memory_order_relaxed) : 0;
   }
+  // A VOICE'S CURRENT PER-SIDE VOLUME as written into its volume registers, 0..kVolumeUnity.
+  //
+  // WHY THIS EXISTS. The 0xF6/0xF7 overlay balance is a VOLUME effect, not an envelope one: it rides the
+  // two layers' volume registers against each other while both envelopes carry on unchanged. So
+  // `voiceLevel` above cannot see it at all - it reports the ENVELOPE, which the crossfade never touches
+  // - and without a read of the registers there was no way to tell "the crossfade is not running" from
+  // "the crossfade is running and simply inaudible". The MCP server offers no volume trajectory either
+  // (its tools are open_song, list_voices, top_sliding_voice and pitch_trajectory), so the measurement
+  // had to come from this side. Added to measure the fault rather than argue about it.
+  [[nodiscard]] std::uint16_t voiceVolume(std::size_t voice) const noexcept {
+    if (voice >= chip_.voices.size()) return 0;
+    return static_cast<std::uint16_t>(chip_.voices[voice].volumeLeft.level);
+  }
+  // WHICH CHIP VOICE A TRACK'S OVERLAY LAYER TOOK, or kNoOverlayVoice when it has none. The index is
+  // allocated at runtime, so a caller - a test, or a future indicator - cannot know it in advance.
+  [[nodiscard]] std::uint8_t overlayVoiceOf(std::size_t track) const noexcept {
+    return track < overlayVoiceOfTrack_.size() ? overlayVoiceOfTrack_[track] : kNoOverlayVoice;
+  }
 
   // A VOICE'S PITCH, as the register value the chip is playing at.
   //

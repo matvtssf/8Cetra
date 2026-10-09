@@ -67,6 +67,10 @@ Event control(int opcode, int a, int b, std::int32_t tick) {
   e.deltaTime = 0;
   e.raw[0] = static_cast<std::uint8_t>(a & 0xFF);
   e.raw[1] = static_cast<std::uint8_t>(b & 0xFF);
+  // AND THE SINGLE-OPERAND FIELD. The cue builder reads `e.operand` for one-operand opcodes (0xF6's
+  // balance among them) and `e.raw[]` for two-operand ones (0xF4's program pair). Setting both means one
+  // helper covers either shape and a test cannot silently feed a value the player never reads.
+  e.operand = static_cast<std::uint8_t>(a & 0x7F);
   return e;
 }
 
@@ -295,6 +299,70 @@ int main() {
     // fixture cannot support.
     std::printf("    NOT VERIFIED: the BANK path's sound. This fixture's synthetic bank produces no\n");
     std::printf("    audible envelope at all (%d), so only the preview path is asserted here.\n", after);
+  }
+
+  // --- [7] THE CROSSFADE: do the two layers' VOLUMES actually move? --------------------------------
+  //
+  // THE MEASUREMENT, NOT A GUESS. The MCP server exposes no volume trajectory - its tools are
+  // open_song, list_voices, top_sliding_voice and pitch_trajectory - so the crossfade cannot be read off
+  // the reference. It CAN be read off our player, through `voiceVolume`, and that answers the first
+  // question that matters: is the automation reaching the volume registers at all? 0xF6/0xF7 is a
+  // VOLUME effect, so an envelope reading (`voiceLevel`) is blind to it - which is why this fault could
+  // sit behind ten lit channels without anyone being able to say whether it was there.
+  //
+  // The inputs are the song's own opening, from docs/21 section 3: `F4 84 83`, then `F6 32`, then
+  // `F7 length 180 target 96` - the first quarter of the measured 384-tick breathing cycle.
+  {
+    std::printf("[7] the 0xF6/0xF7 crossfade moves the two layers' volumes\n");
+    Sequence seq;
+    seq.ppqn = 48;
+    seq.length = 8192;
+    seq.size = 8192 - 0x10;
+    Track track;
+    track.offset = 0x20;
+    Event f4 = control(0xF4, 84, 83, 0);
+    f4.offset = 0x20;
+    track.events.push_back(f4);
+    Event f6 = control(0xF6, 32, 0, 0);
+    f6.operandBytes = 1;  // 0xF6 takes one operand; the balance is read from `e.operand`
+    f6.offset = 0x28;
+    track.events.push_back(f6);
+    Event f7 = control(0xF7, 180, 96, 0);
+    f7.offset = 0x30;
+    track.events.push_back(f7);
+    Event note;
+    note.offset = 0x40;
+    note.opcode = 0x0B;
+    note.operandBytes = 0;
+    note.category = Category::Note;
+    note.mnemonic = "Note";
+    note.tick = 0;
+    note.duration = 48 * 40;  // long enough to outlast the sampling
+    note.deltaTime = 48 * 40;
+    note.key = 60;
+    track.events.push_back(note);
+    track.reachedEnd = true;
+    seq.tracks.push_back(std::move(track));
+
+    akseq::play::Player player(seq, options());
+    run(player, kSampleRate / 4);  // let the note key and the layer pass run
+    const std::uint8_t layer = player.overlayVoiceOf(0);
+    std::printf("    layer voice = %u\n", static_cast<unsigned>(layer));
+    check(layer < 24, "the overlay track got a layer voice");
+    if (layer < 24) {
+      const int primaryStart = player.voiceVolume(0);
+      const int layerStart = player.voiceVolume(layer);
+      std::printf("    at 0.25 s (balance 32, fading):  primary=%d  layer=%d\n", primaryStart, layerStart);
+      check(layerStart > 0, "the layer has a non-zero volume at all");
+      check(primaryStart > layerStart, "balance 32 favours the PRIMARY, as VGMTrans's arithmetic says");
+      // Default tempo is 120 BPM at 48 ppqn, so a tick is 10.4 ms and the 180-tick fade to 96 lands at
+      // about 1.88 s. Sample past it: the layer must have overtaken the primary, or nothing moved.
+      run(player, static_cast<int>(kSampleRate * 1.75));
+      const int primaryEnd = player.voiceVolume(0);
+      const int layerEnd = player.voiceVolume(layer);
+      std::printf("    at 2.00 s (balance 96 reached):  primary=%d  layer=%d\n", primaryEnd, layerEnd);
+      check(layerEnd > primaryEnd, "balance 96 favours the LAYER - so the crossfade moved");
+    }
   }
 
   std::printf("overlay_voice: %d checks, %d failures\n", g_checks, g_failures);
