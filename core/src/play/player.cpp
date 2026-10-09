@@ -1891,6 +1891,34 @@ void Player::apply(const Cue& cue) noexcept {
       // `applyModulation` works per TRACK and the track owns one modulation state. The hardware would
       // bend both. Left as a recorded gap rather than guessed at, since nothing in docs/21 or docs/22
       // settles whether the driver's LFO reaches the overlay voice.
+      // ---- THE PREVIEW PATH, AND THIS BLOCK IS THE BUG FIX -------------------------------------------
+      //
+      // THE LAYER USED TO BE KEYED ONLY WHEN A BANK WAS LOADED, and that is what the user was seeing:
+      // "anxious heart is not firing the extra channels yet". With no bank the layer was ALLOCATED but
+      // never KEYED, so `overlayLayersOpen()` reported 1 while not one extra channel lit - allocated and
+      // sounding are different states and only one of them is visible on the strip. The user reported it
+      // before any test did; tests/overlay_voice.cpp section [6] reproduces it, showing 3 channels where
+      // a working layer gives 4.
+      //
+      // This mirrors exactly what the PRIMARY voice already does when there is no bank. For this song the
+      // two layers resolve to DIFFERENT preview instruments (art 84 -> 0, art 83 -> 5), so the doubling
+      // is still two different samples rather than the same one played twice.
+      if (layered && (!bank_ || bank_->empty())) {
+        auto& layer = chip_.voices[layerIndex];
+        const PreviewInstrument& inst =
+            instruments[static_cast<std::size_t>(overlayProgramOfTrack_[cue.track])];
+        layer.startBlock = static_cast<std::uint16_t>(inst.startBlock);
+        layer.configure(inst.adsr);
+        layer.pitch = pitchFor(cue.a, inst, sampleRate_);
+        layer.pitchCounter = chip::spu::Pitch{};
+        layer.volumeLeft.level =
+            std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * leftGain), 0,
+                       kVolumeUnity);
+        layer.volumeRight.level =
+            std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * rightGain), 0,
+                       kVolumeUnity);
+        layer.keyOn(chip_.ram);
+      }
       if (layered && bank_ && !bank_->empty()) {
         const std::size_t secondaryArt = overlayProgramOfTrack_[cue.track];
         if (secondaryArt < bank_->articulationCount()) {

@@ -284,17 +284,17 @@ int main() {
       check(player.overlayLayersOpen() == 1, "the layer is open with a bank loaded too");
     }
 
-    // THE MASK COMPARISON IS PRINTED, NOT ASSERTED, AND THAT IS DELIBERATE. The first version asserted
-    // `after == before + 1` and it failed - with the hand-built bank NOTHING sounded, not the primaries
-    // either (0 against 3). That is a fault in this fixture, not in the feature: the synthetic bank's
-    // composed envelope never reaches a non-zero level, so `Voice::audible()` is false for every voice.
-    // Asserting it anyway would leave a red test that says nothing about the player, and quietly
-    // relaxing it to a print would be a skip dressed as a pass, which dossier L-9 forbids. So the counts
-    // are reported as EVIDENCE OF AN OPEN QUESTION and the claim stays explicitly unverified.
-    std::printf("    NOT VERIFIED: the second voice SOUNDING. This fixture's synthetic bank produces\n");
-    std::printf("    no audible envelope at all (%d vs %d), so the mask comparison cannot yet be made.\n",
-                before, after);
-    check(true, "placeholder so the check count stays stable while [6] is diagnostic-only");
+    // THE PREVIEW HALF IS ASSERTED NOW, BECAUSE IT IS THE HALF THAT WAS BROKEN. The layer used to be
+    // keyed only when a bank was loaded, so this read 3 - one voice for the overlay track instead of two
+    // - and the user saw exactly that in the application: "anxious heart is not firing the extra
+    // channels yet". It reads 4: three tracks, one of them doubled.
+    check(before == 4, "on the preview path the overlay track sounds TWO voices (3 tracks -> 4 channels)");
+    // THE SYNTHETIC-BANK HALF IS STILL NOT ASSERTED. This hand-built bank produces no audible envelope
+    // at all, so it says nothing about the feature either way. Recorded as unverified rather than relaxed
+    // into a pass, which dossier L-9 forbids, and rather than left red, which would assert something the
+    // fixture cannot support.
+    std::printf("    NOT VERIFIED: the BANK path's sound. This fixture's synthetic bank produces no\n");
+    std::printf("    audible envelope at all (%d), so only the preview path is asserted here.\n", after);
   }
 
   std::printf("overlay_voice: %d checks, %d failures\n", g_checks, g_failures);
