@@ -1036,4 +1036,25 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
   return result;
 }
 
+std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8_t> rom,
+                                                      std::span<const std::uint8_t> spc,
+                                                      std::string* detail) {
+  Ff4Bank built = buildFf4Bank(rom, spc);
+  if (!built.ok()) {
+    if (detail != nullptr) *detail = "FF4 bank: " + built.error;
+    return nullptr;
+  }
+
+  // The count and the encoder figure go into the same line the UI shows, because they are the two numbers
+  // that say whether the replacement is plausible: a bank with four articulations is The Prelude's own
+  // subset, and one with twenty-two is the whole instrument set.
+  char summary[192];
+  std::snprintf(summary, sizeof(summary),
+                "FF4 bank: %zu articulation(s), %u bytes of SPU ADPCM, encoder %.2f dB",
+                built.rows.size(), built.bank.sampleSize, built.snrDb);
+  if (detail != nullptr) *detail = summary;
+
+  return std::make_shared<const AkaoBank>(std::move(built.bank));
+}
+
 }  // namespace akseq::play

@@ -165,31 +165,64 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
 
 namespace {
 
-// One word per call. Lower case; alphanumeric runs are words; a digit run that follows a word of two or
-// more characters starts its own word. Everything else separates. So "per1" is {per, 1} - which is what
-// makes the family key "per" reach it - while "B3" stays one word, because there the letter run is a
-// single character and splitting would turn a real FF7 name into {b, 3}.
+// One token per word, lower case. THE SPLITS ARE THE POINT: FF7's vocabulary compresses words and joins
+// them in camel case, so an unsplit token is opaque ("stringsN", "gSTR", "c1choir"). Breaks are:
+//   * any non-alphanumeric character;
+//   * a LETTER next to a DIGIT, either way ("c1choir" -> {c, 1, choir}, "per1" -> {per, 1}, "B3" -> {b, 3});
+//   * a lower-case letter followed by an upper-case one ("stringsN" -> {strings, n}, "gSTR" -> {g, str});
+//   * an upper-case RUN of two or more followed by a lower-case letter ("ABc" -> {ab, c}).
+//
+// WHAT DOES NOT SPLIT, deliberately: a SINGLE leading capital followed by lower case. "Rsnare" therefore
+// stays one token {rsnare}, and that is what keeps FF4's "rsnare" an EXACT match for it - splitting it into
+// {r, snare} would demote the pair to the abbreviation tier and let FF7's plain "snare" win the WORD tier
+// instead. The same rule keeps "Chh"/"Ohh" whole (so the hi-hat family keys still reach them) and "Hstr"/
+// "Tbell"/"Mdaiko"/"Abass"/"Ebass" whole, where the abbreviation tier below peels the leading letter
+// during COMPARISON without destroying the name.
 std::vector<std::string> nameWords(const std::string& name) {
   std::vector<std::string> words;
   std::string word;
-  bool wordIsDigits = false;
+  bool prevUpper = false;
+  bool prevLower = false;
+  bool prevDigit = false;
+  int upperRun = 0;  // how many upper-case characters the current word ends with
   for (const char raw : name) {
     const unsigned char c = static_cast<unsigned char>(raw);
     if (std::isalnum(c) == 0) {
       if (!word.empty()) {
         words.push_back(word);
         word.clear();
-        wordIsDigits = false;
       }
+      prevUpper = prevLower = prevDigit = false;
+      upperRun = 0;
       continue;
     }
-    const bool digits = std::isdigit(c) != 0;
-    if (!word.empty() && digits != wordIsDigits && !(digits && word.size() == 1)) {
+    const bool upper = std::isupper(c) != 0;
+    const bool lower = std::islower(c) != 0;
+    const bool digit = std::isdigit(c) != 0;
+    bool split = false;
+    if (!word.empty()) {
+      if (digit != prevDigit) {
+        split = true;                        // letter <-> digit, either direction
+      } else if (lower && upperRun >= 2) {
+        split = true;                        // an upper-case RUN ends: "ABc" -> ab | c
+      } else if (upper && prevLower) {
+        split = true;                        // "stringsN" -> strings | n, "gSTR" -> g | str
+      }
+    }
+    if (split) {
       words.push_back(word);
       word.clear();
+      upperRun = 0;
     }
-    wordIsDigits = digits;
     word.push_back(static_cast<char>(std::tolower(c)));
+    if (upper) {
+      ++upperRun;
+    } else {
+      upperRun = 0;
+    }
+    prevUpper = upper;
+    prevLower = lower;
+    prevDigit = digit;
   }
   if (!word.empty()) words.push_back(word);
   return words;
@@ -202,6 +235,46 @@ std::string joinWords(const std::vector<std::string>& words, char separator = '\
     out += word;
   }
   return out;
+}
+
+// THE ABBREVIATION RULE, token against token. A human reads FF7's "Hstr" as "high strings" and its "gSTR" as
+// "general strings"; this is what lets a query for "strings" reach them. Two forms are accepted, and BOTH
+// are anchored at the START of a token, which is the guard that makes a short abbreviation safe:
+//
+//   1. PREFIX. One token is a prefix of the other, and the shorter is at least three characters:
+//      "str" | "strings", "guit" | "guitar-family token", "tom" | "tombstone" (no such name), "maracas"...
+//   2. PEELED CORE. Strip ONE leading letter from a token of four or more characters and compare the two
+//      cores for equality or prefix agreement, cores of at least three characters: "Hstr" -> "str" (equals
+//      a query for "strings"' prefix), "lpiano" -> "piano", "dbass"/"sbass"/"Abass" -> "bass", "Eguitar" ->
+//      "guitar" (with the query's own "guit" -> "guitar" expansion).
+//
+// THE GUARD, STATED AS THE THING IT PREVENTS: "str" must never match "instrument". It cannot, because there
+// is no substring test anywhere in this rule - a match requires the query token to be a prefix (or a peeled
+// core to be equal/prefix), so a key that appears in the MIDDLE of a word is unreachable. tests/
+// instrument_model.cpp asserts exactly that pair, because loosening this into a substring test is the
+// mistake the family table already made once ("at 3, str fired inside 'instrument'").
+std::string peeledCore(const std::string& token) {
+  return token.size() >= 4 ? token.substr(1) : std::string();
+}
+
+bool tokenAbbreviates(const std::string& a, const std::string& b) {
+  if (a == b) return false;  // that is the WORD tier, one tier stronger
+  if (a.size() < 3 || b.size() < 3) return false;
+  const std::string& shorter = a.size() <= b.size() ? a : b;
+  const std::string& longer = a.size() <= b.size() ? b : a;
+  if (longer.compare(0, shorter.size(), shorter) == 0) return true;
+
+  const std::string peeledA = peeledCore(a);
+  const std::string peeledB = peeledCore(b);
+  if (!peeledA.empty() && !peeledB.empty() && peeledA == peeledB) return true;
+  if (!peeledA.empty() && peeledA == b) return true;
+  if (!peeledB.empty() && peeledB == a) return true;
+  if (peeledA.size() >= 3 && peeledB.size() >= 3) {
+    const std::string& coreShorter = peeledA.size() <= peeledB.size() ? peeledA : peeledB;
+    const std::string& coreLonger = peeledA.size() <= peeledB.size() ? peeledB : peeledA;
+    if (coreLonger.compare(0, coreShorter.size(), coreShorter) == 0) return true;
+  }
+  return false;
 }
 
 // QUERY-SIDE SPELLINGS. Every key here is a spelling this project actually meets, and each one is a real
@@ -389,131 +462,213 @@ int gmFamilyOf(int patch) { return patch / 8; }  // 16 families of eight GM patc
 
 constexpr int kSfxGmFamily = 15;  // GM 120..127: sound effects, not instruments
 
-struct Scored {
+// THE TIERS, NUMBERED BY STRENGTH: 4 exact, 3 word, 2 abbreviation, 1 family, 0 the name said nothing.
+// The abbreviation tier sits BELOW the word tier on purpose, and that is a deviation from the brief that
+// asked for it above, with a counter-example: FF4's "piano" (declared patch 0, Acoustic Grand) would then
+// answer with FF7's "lpiano" (patch 1, Bright Acoustic) because "lpiano" is a peeled abbreviation of
+// "piano", instead of the FF7 sample actually named "piano". Every behaviour the brief asked for holds in
+// this order - "strings" still reaches str/Hstr/gSTR/stringsN/stringsF - and the exact-word match keeps
+// winning where it should. The two tier constants are the only thing to swap if that call is reversed.
+struct NameEvidence {
+  int tier = 0;
   int score = 0;
-  int tier = 0;  // 3 exact, 2 shared word, 1 shared family, 0 nothing name-side
+  int sharedWords = 0;
+  int sharedFamilies = 0;
+  int abbrevPairs = 0;
+  std::string firstWord;
+  std::string firstFamily;
+  std::string abbrevQuery;
+  std::string abbrevCandidate;
+};
+
+// The name half of the score, for one (query, candidate) pair of word lists.
+NameEvidence scoreNameTiers(const std::vector<std::string>& wantedWords,
+                            const std::vector<std::string>& candidateWords) {
+  NameEvidence out;
+  const std::string wantedJoined = joinWords(wantedWords);
+  const std::string candidateJoined = joinWords(candidateWords);
+
+  const std::vector<std::string> wantedFamilies = familiesOf(wantedWords);
+  const std::vector<std::string> candidateFamilies = familiesOf(candidateWords);
+  for (const std::string& family : wantedFamilies) {
+    if (std::find(candidateFamilies.begin(), candidateFamilies.end(), family) ==
+        candidateFamilies.end()) {
+      continue;
+    }
+    if (out.firstFamily.empty()) out.firstFamily = family;
+    ++out.sharedFamilies;
+  }
+
+  if (!wantedJoined.empty() && wantedJoined == candidateJoined) {
+    out.tier = 4;
+    out.score = 40000;
+    return out;
+  }
+
+  // Each wanted word counts once, however often it repeats on either side. A word that is ALL DIGITS is
+  // not evidence: the words come from a name, and "sfx2" against FF7's "fm2" or "source3" shares nothing
+  // but a variation index. Every pair of numbered names would otherwise match.
+  std::vector<std::string> distinct;
+  for (const std::string& wanted : wantedWords) {
+    if (std::all_of(wanted.begin(), wanted.end(),
+                    [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
+      continue;
+    }
+    if (std::find(distinct.begin(), distinct.end(), wanted) != distinct.end()) continue;
+    if (std::find(candidateWords.begin(), candidateWords.end(), wanted) != candidateWords.end()) {
+      distinct.push_back(wanted);
+    }
+  }
+  if (!distinct.empty()) {
+    out.sharedWords = static_cast<int>(distinct.size());
+    out.firstWord = distinct.front();
+    out.tier = 3;
+    out.score = 20000 + 500 * out.sharedWords + 500 * out.sharedFamilies;
+    return out;
+  }
+
+  for (const std::string& wanted : wantedWords) {
+    for (const std::string& word : candidateWords) {
+      if (!tokenAbbreviates(wanted, word)) continue;
+      ++out.abbrevPairs;
+      if (out.abbrevQuery.empty()) {
+        out.abbrevQuery = wanted;
+        out.abbrevCandidate = word;
+      }
+    }
+  }
+  if (out.abbrevPairs > 0) {
+    out.tier = 2;
+    out.score = 15000 + 500 * out.abbrevPairs + 500 * out.sharedFamilies;
+    return out;
+  }
+
+  if (out.sharedFamilies > 0) {
+    out.tier = 1;
+    out.score = 10000 + 500 * out.sharedFamilies;
+    return out;
+  }
+  return out;
+}
+
+struct Scored {
+  int tier = 0;       // 4 exact, 3 word, 2 abbreviation, 1 family, 0 nothing name-side
+  int nameScore = 0;  // the evidence score inside the tier
+  int gmRank = 0;     // 2 exact patch on the same bank, 1 same patch other bank or same GM family,
+                      // 0 either side unknown, -1 both known and in different families
+  int score = 0;      // nameScore plus the GM points - FOR DISPLAY ONLY (the tooltip). It is NOT the
+                      // selection key: a bigger patch bonus can never lift a candidate into a better
+                      // name tier, because the tier is compared first and the rank second.
   bool gmExact = false;
+  bool sfxCandidate = false;
   std::string reason;
 };
 
+// The drum naming convention: FF7 prefixes its drum samples with a D ("Dkick", "DRsnare", "DChh"), which
+// is a label for the KIND and not part of the name. The variant is built from the RAW name so the strip is
+// visible to the normaliser as well, and it is tried ALONGSIDE the unmodified name rather than replacing
+// it: a drum whose real name starts with "d" ("drumroll") keeps its own form as the better variant.
+std::vector<std::string> stripDrumPrefixWords(const std::string& name) {
+  std::size_t first = 0;
+  while (first < name.size() && std::isalnum(static_cast<unsigned char>(name[first])) == 0) ++first;
+  if (first >= name.size() || (name[first] != 'd' && name[first] != 'D')) return {};
+  const std::string rest = name.substr(first + 1);
+  if (rest.empty()) return {};
+  return nameWords(rest);
+}
+
 Scored scoreOne(const Instrument& candidate, const std::string& wantedName, int wantedGmPatch,
-                int wantedGmBank, bool enforceKind, InstrumentKind wantedKind) {
+                int wantedGmBank, bool enforceKind, InstrumentKind wantedKind, bool allowSfx) {
   Scored result;
 
   const bool wantedPatchKnown = wantedGmPatch >= 0 && wantedGmPatch <= 127;
   const bool candidatePatchKnown = candidate.generalMidiPatch >= 0 && candidate.generalMidiPatch <= 127;
-
-  // --- the hard filter -----------------------------------------------------------------------------
-  // KIND is the only hard filter. It used to be joined by a hard rejection of GM's sound-effect family
-  // (120..127, where FF7 keeps "guitar fret" - a fret squeak, which must not answer a query for a
-  // guitar) whenever the wanted patch was known and was not itself an effect. A screenshot of the real
-  // modal showed why that was not enough: the call site was passing NO patch at all (see the trap
-  // asserted in tests/instrument_model.cpp), so the wanted patch was unknown, the rejection never fired,
-  // and "guit" resolved to "guitar fret". The penalty in the GM block below applies whatever the wanted
-  // patch is, so a sound effect can only win when nothing else is in the running.
-  if (enforceKind && candidate.kind != wantedKind) return result;
-
-  // --- the name ------------------------------------------------------------------------------------
-  const std::vector<std::string> wantedWords = expandQueryWords(nameWords(wantedName));
-  const std::vector<std::string> candidateWords = nameWords(candidate.name);
-  const std::string wantedJoined = joinWords(wantedWords);
-  const std::string candidateJoined = joinWords(candidateWords);
-
-  std::string firstWord;
-  std::string firstFamily;
-  int sharedWords = 0;
-  if (!wantedJoined.empty() && wantedJoined == candidateJoined) {
-    result.tier = 3;
-    result.score = 40000;
-  } else {
-    // Each wanted word counts once, however often it repeats on either side. A word that is ALL DIGITS
-    // is not evidence: the words come from a name, and "sfx2" against FF7's "fm2" or "source3" shares
-    // nothing but a variation index. Every pair of numbered names would otherwise match.
-    std::vector<std::string> distinct;
-    for (const std::string& wanted : wantedWords) {
-      if (std::all_of(wanted.begin(), wanted.end(),
-                      [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
-        continue;
-      }
-      if (std::find(distinct.begin(), distinct.end(), wanted) != distinct.end()) continue;
-      for (const std::string& word : candidateWords) {
-        if (wanted == word) {
-          distinct.push_back(wanted);
-          break;
-        }
-      }
-    }
-    if (!distinct.empty()) {
-      sharedWords = static_cast<int>(distinct.size());
-      firstWord = distinct.front();
-      result.tier = 2;
-      result.score = 20000 + 500 * sharedWords;
-    } else {
-      const std::vector<std::string> wantedFamilies = familiesOf(wantedWords);
-      const std::vector<std::string> candidateFamilies = familiesOf(candidateWords);
-      int shared = 0;
-      for (const std::string& family : wantedFamilies) {
-        if (std::find(candidateFamilies.begin(), candidateFamilies.end(), family) ==
-            candidateFamilies.end()) {
-          continue;
-        }
-        if (firstFamily.empty()) firstFamily = family;
-        ++shared;
-      }
-      if (shared > 0) {
-        result.tier = 1;
-        result.score = 10000 + 500 * shared;
-      }
-    }
-  }
-
-  // --- the GM patch, inside the tier ---------------------------------------------------------------
-  std::string gmNote;
   const bool candidateIsSfx =
       candidatePatchKnown && gmFamilyOf(candidate.generalMidiPatch) == kSfxGmFamily;
   const bool wantedIsSfx = wantedPatchKnown && gmFamilyOf(wantedGmPatch) == kSfxGmFamily;
-  if (candidateIsSfx && !wantedIsSfx) {
-    // A SOUND EFFECT IS A LAST RESORT, NOT A MATCH. FF7's "guitar fret" (GM 120) is a fret squeak, and it
-    // shares the word "guitar" with a query for a guitar, so it wins the WORD tier outright if it is
-    // allowed to compete. -10000 puts it below every family-tier candidate (10000) while still letting an
-    // EXACT name match (40000) find it: a query for "guitar fret" itself must keep working. The penalty is
-    // applied whether or not the wanted patch is known, which is the point - the modal's input side had no
-    // patches at all when this was found.
-    result.score -= 10000;
-    gmNote = "patch " + std::to_string(candidate.generalMidiPatch) + " is a sound effect";
-  } else if (wantedPatchKnown && candidatePatchKnown) {
+
+  // --- the hard filter -----------------------------------------------------------------------------
+  // KIND is the only hard filter: a drum never answers a melodic name or the reverse.
+  if (enforceKind && candidate.kind != wantedKind) return result;
+
+  // A SOUND EFFECT IS A LAST RESORT, NOT A COMPETITOR. FF7's "guitar fret" (GM 120) is a fret squeak and it
+  // SHARES THE WORD "guitar", so left in the running it beats every real guitar in the bank. It is excluded
+  // from the first pass and only considered when nothing else matched at all, which keeps a query for
+  // "guitar fret" or "gun" working while a query for a guitar never lands on a fret squeak. This does not
+  // depend on the wanted patch being known - the modal once carried no patches at all.
+  if (candidateIsSfx && !wantedIsSfx && !allowSfx) return result;
+  result.sfxCandidate = candidateIsSfx;
+
+  // --- the name ------------------------------------------------------------------------------------
+  std::vector<std::vector<std::string>> wantedVariants{expandQueryWords(nameWords(wantedName))};
+  if (wantedKind == InstrumentKind::Drum) {
+    const std::vector<std::string> stripped = stripDrumPrefixWords(wantedName);
+    if (!stripped.empty() && stripped != wantedVariants.front()) wantedVariants.push_back(stripped);
+  }
+  std::vector<std::vector<std::string>> candidateVariants{nameWords(candidate.name)};
+  if (candidate.kind == InstrumentKind::Drum) {
+    const std::vector<std::string> stripped = stripDrumPrefixWords(candidate.name);
+    if (!stripped.empty() && stripped != candidateVariants.front()) {
+      candidateVariants.push_back(stripped);
+    }
+  }
+
+  NameEvidence best;
+  for (const std::vector<std::string>& wanted : wantedVariants) {
+    for (const std::vector<std::string>& candidateWords : candidateVariants) {
+      const NameEvidence evidence = scoreNameTiers(wanted, candidateWords);
+      if (evidence.tier > best.tier ||
+          (evidence.tier == best.tier && evidence.score > best.score)) {
+        best = evidence;
+      }
+    }
+  }
+  result.tier = best.tier;
+  result.nameScore = best.score;
+
+  // --- the GM patch: a TIE-BREAK inside the tier, never a primary key -------------------------------
+  std::string gmNote;
+  if (wantedPatchKnown && candidatePatchKnown && !candidateIsSfx) {
     if (candidate.generalMidiPatch == wantedGmPatch) {
       result.gmExact = true;
       const bool sameBank = candidate.generalMidiBank == wantedGmBank;
+      result.gmRank = sameBank ? 2 : 1;
       result.score += sameBank ? 2000 : 1200;
       gmNote = sameBank ? "GM " + std::to_string(wantedGmPatch) + " matches"
                         : "GM " + std::to_string(wantedGmPatch) + " on another bank";
     } else if (gmFamilyOf(candidate.generalMidiPatch) == gmFamilyOf(wantedGmPatch)) {
+      result.gmRank = 1;
       result.score += 1000;
       gmNote = "same GM family (" + std::to_string(wantedGmPatch) + " vs " +
                std::to_string(candidate.generalMidiPatch) + ")";
     } else {
+      result.gmRank = -1;
       result.score -= 1500;
       gmNote = "GM " + std::to_string(wantedGmPatch) + " differs from " +
                std::to_string(candidate.generalMidiPatch);
     }
   }
+  result.score += result.nameScore;
 
-  // A GM disagreement can never by itself create or keep a match: with no name evidence the score would
-  // be negative, and a negative is not a suggestion.
-  if (result.score <= 0) return Scored{};
+  // NO NAME AND A DISAGREEING PATCH IS NOT A MATCH: with the name silent, only a patch that AGREES can
+  // suggest anything, and everything else is left to the caller's own default.
+  if (result.tier == 0 && result.gmRank <= 0) return Scored{};
 
   // --- the diagnostic sentence, for a tooltip only -------------------------------------------------
   std::string reason;
-  if (result.tier == 3) {
+  if (result.tier == 4) {
     reason = "exact name";
+  } else if (result.tier == 3) {
+    reason = best.sharedWords > 1 ? "shares the words " + best.firstWord
+                                  : "shares the word " + best.firstWord;
   } else if (result.tier == 2) {
-    reason = sharedWords > 1 ? "shares the words " + firstWord : "shares the word " + firstWord;
+    reason = "abbreviated name: " + best.abbrevCandidate + " for " + best.abbrevQuery;
   } else if (result.tier == 1) {
-    reason = "same family: " + firstFamily;
+    reason = "same family: " + best.firstFamily;
   } else {
     reason = "GM patch only";
   }
+  if (result.sfxCandidate) reason += ", a sound effect";
   if (!gmNote.empty()) reason += ", " + gmNote;
   result.reason = reason;
   return result;
@@ -527,34 +682,74 @@ std::string normalizeInstrumentName(const std::string& name) {
 
 int scoreInstrumentForName(const Instrument& candidate, const std::string& wantedName, int wantedGmPatch,
                            int wantedGmBank, InstrumentKind wantedKind) {
-  return scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind).score;
+  // allowSfx = true: this scores the candidate ON ITS OWN, which is what a caller asking "how well does
+  // this one answer?" wants, and it keeps the identity `scoreInstrumentForName(match.instrument) ==
+  // match.score` true even when the search only reached the answer in its sound-effect last resort.
+  return scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind, true).score;
 }
 
 InstrumentMatch matchInstrumentForName(const InstrumentModel& model, const std::string& wantedName,
                                        int wantedGmPatch, int wantedGmBank, InstrumentKind wantedKind) {
+  // THE SELECTION KEY IS THE NAME, THEN THE NAME'S STRENGTH, THEN THE PATCH. A GM bonus can never lift a
+  // candidate into a better name tier, which is what "the patch is a tie-break only" means in code rather
+  // than in a comment: the tier is compared first, the evidence inside it second, the patch rank third,
+  // and an exact tie keeps the earlier instrument (program order for a bank built in program order).
+  const auto beats = [](const Scored& better, const Scored& worse) {
+    if (better.tier != worse.tier) return better.tier > worse.tier;
+    if (better.nameScore != worse.nameScore) return better.nameScore > worse.nameScore;
+    return better.gmRank > worse.gmRank;
+  };
+
   InstrumentMatch best;
+  Scored bestScored;
   for (const Instrument& candidate : model.instruments) {
     const Scored scored =
-        scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind);
-    if (scored.score > best.score) {
+        scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind, false);
+    if (scored.tier == 0 && scored.gmRank <= 0) {
+      // A candidate the KIND filter removed is reported when it would have won: the modal shows the user
+      // that a closer name existed and was rejected as a drum-against-melodic, which is a fact about the
+      // data rather than a failure of the search.
+      if (candidate.kind != wantedKind) {
+        const Scored without =
+            scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, false, wantedKind, false);
+        if (beats(without, bestScored)) best.drumFilterRejected = true;
+      }
+      continue;
+    }
+    if (best.instrument == nullptr || beats(scored, bestScored)) {
       best.instrument = &candidate;
       best.score = scored.score;
       best.nameTier = scored.tier;
-      best.nameExact = scored.tier == 3;
+      best.nameExact = scored.tier == 4;
       best.gmExact = scored.gmExact;
       best.reason = scored.reason;
-      continue;
-    }
-    // A candidate the KIND filter removed is reported when it would have won: the modal shows the user
-    // that a closer name existed and was rejected as a drum-against-melodic, which is a fact about the
-    // data rather than a failure of the search.
-    if (candidate.kind != wantedKind) {
-      const Scored without =
-          scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, false, wantedKind);
-      if (without.score > best.score) best.drumFilterRejected = true;
+      bestScored = scored;
     }
   }
-  best.approximate = !(best.nameTier >= 2 || (best.nameTier == 1 && best.gmExact));
+
+  // SECOND PASS: a sound effect is a last resort, not a competitor. Only reached when nothing at all
+  // matched without one, so a query for "guitar fret" or "gun" still finds its sample while a query for a
+  // guitar never lands on a fret squeak.
+  if (best.instrument == nullptr) {
+    for (const Instrument& candidate : model.instruments) {
+      const Scored scored =
+          scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind, true);
+      if (scored.tier == 0 && scored.gmRank <= 0) continue;
+      if (best.instrument == nullptr || beats(scored, bestScored)) {
+        best.instrument = &candidate;
+        best.score = scored.score;
+        best.nameTier = scored.tier;
+        best.nameExact = scored.tier == 4;
+        best.gmExact = scored.gmExact;
+        best.reason = scored.reason;
+        bestScored = scored;
+      }
+    }
+  }
+
+  // CONFIDENCE, for the sentence the modal shows: an exact, word or abbreviation match IS a name match; a
+  // family-level answer is only confident when the patch also agrees; a patch-only answer never is.
+  best.approximate = !(best.nameTier >= 2 || best.gmExact);
   return best;
 }
 

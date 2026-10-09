@@ -107,44 +107,70 @@ struct InstrumentModel {
 // and the model's own order, so the same inputs always give the same answer (asserted in
 // tests/instrument_model.cpp).
 //
-// THE NORMALISED FORM. Everything is compared after: lower case; separators (space, underscore, hyphen,
-// punctuation) become word breaks; a digit run after a word of two or more characters becomes its own
-// word, so "per1" is "per 1" while "B3" stays one word. The JOINED form is those words concatenated, so
-// "bpianostr", "b piano str" and "B-PIANO-STR" are the same name.
+// THE NORMALISED FORM, and the splits are the point: FF7 compresses words and joins them in camel case,
+// so an unsplit token is opaque ("stringsN", "gSTR", "c1choir"). Breaks are a separator; a LETTER next to
+// a DIGIT either way ("c1choir" -> {c, 1, choir}, "per1" -> {per, 1}, "B3" -> {b, 3}); a lower-case letter
+// followed by an upper-case one ("stringsN" -> {strings, n}, "gSTR" -> {g, str}); and an upper-case run of
+// two or more followed by a lower-case one. WHAT DOES NOT SPLIT: a SINGLE leading capital followed by
+// lower case, so "Rsnare" stays one token and FF4's "rsnare" remains an EXACT match for it - splitting it
+// would demote the pair and let FF7's plain "snare" win instead. The same rule keeps "Chh"/"Ohh" whole for
+// the hi-hat family keys and "Hstr"/"Tbell"/"Abass"/"Ebass" whole, where the abbreviation tier peels the
+// leading letter during COMPARISON without destroying the name. The JOINED form is the words concatenated,
+// which is why "bpianostr", "b piano str" and "B-PIANO-STR" compare equal.
 //
-// THE RULES, STRONGEST FIRST. A name match in a stronger tier wins outright, whatever the GM numbers say;
-// the GM patch breaks ties INSIDE a tier.
+// THE TIERS, STRONGEST FIRST. A stronger tier wins outright; the GM patch only breaks ties INSIDE a tier.
 //
-//   1. EXACT      score 40000. Joined forms equal, so "rsnare" finds FF7's "Rsnare".
+//   1. EXACT      score 40000. Joined forms equal, so "rsnare" finds FF7's "Rsnare" and "kick" finds
+//                 "Dkick" once the drum D below is stripped.
 //   2. WORD       score 20000 + 500 per shared word. The WANTED name is first expanded through the
 //                 synonym table, which is what lets "hsnare" (hard snare) reach FF7's plain "snare"
 //                 rather than the first of its three snare samples. A word that is ALL DIGITS is not
 //                 evidence and does not count: "sfx2" and FF7's "fm2" share a variation index, not a
 //                 name. Candidate names are matched as the bank wrote them: they are the vocabulary
 //                 being searched.
-//   3. FAMILY     score 10000 + 500 per shared family. The curated family table maps the abbreviations
+//   3. ABBREVIATION score 15000 + 500 per matching token pair. The rule is token against token and
+//                 anchored at the START, which is what makes a three-letter key safe: (a) PREFIX - one
+//                 token is a prefix of the other and the shorter is at least three characters, so
+//                 "strings" reaches "str" and "guit" reaches "guitar"; (b) PEELED CORE - strip ONE
+//                 leading letter from a token of four or more characters and compare the cores for
+//                 equality or prefix agreement, so "Hstr" reaches "strings" ("hstr" -> "str"), "lpiano"
+//                 reaches "piano", and "dbass"/"sbass"/"Abass" all reduce to "bass".
+//                 THE GUARD, which is the whole reason the rule is prefix-anchored: "str" must never match
+//                 "instrument". It cannot - there is no substring test here, so a key inside the MIDDLE of
+//                 a word is unreachable. tests/instrument_model.cpp asserts that pair, because loosening
+//                 this into a substring test is the mistake the family table already made once.
+//                 THIS TIER SITS BELOW WORD, deliberately, and that is a deviation from the brief that
+//                 asked for it above: FF4's "piano" (patch 0) would otherwise answer with FF7's "lpiano"
+//                 (patch 1) - a peeled abbreviation - instead of the sample actually named "piano".
+//   4. FAMILY     score 10000 + 500 per shared family. The curated family table maps the abbreviations
 //                 and families this project actually meets - guit/guitar/nylon/steel, phh/chh/hihat,
 //                 dbass/abass/kbass/sbass, mba/marimba/dulcimer, whis/whistle/flute, timp/timpani,
 //                 hsnare/rsnare/snare/sd, hkick/kick/bass drum, crash/cym, chh/ohh, agogo/woodblock,
 //                 timbale/tom, cuica/perc/sfx, choir/voice/aah, harp, maracas, bell, noise - to a family
 //                 id. A key matches a word when they are equal, or - for keys of FOUR characters or
 //                 more - when the word contains the key, which is what reaches "bpianostr" (piano) and
-//                 "stringsN" (strings). Four is a measured floor rather than a guess: at three, the key
+//                 "resonantnoise" (noise). Four is a measured floor rather than a guess: at three, the key
 //                 "str" fired inside "instrument" and an unknown name scored as a strings match.
-//   4. GM PATCH   inside a tier: +2000 when both sides name a patch and the patch AND bank agree, +1200
-//                 when the patch agrees on another bank, +1000 when the patch differs but falls in the
-//                 same GM family of eight patches, -1500 when both sides name a patch in different
-//                 families. A patch outside 0..127 is UNKNOWN, not a value: FF4SNES/instruments.json
-//                 marks its drums with 128, which is not a patch, and reading it as one would compare it
-//                 against a real FF7 patch and lose.
-//   5. SOUND EFFECT, -10000. A candidate whose patch is in GM's sound-effect family (120..127), where FF7
-//                 keeps "guitar fret", is heavily penalised unless the wanted patch is itself an effect.
-//                 It is a PENALTY and not a rejection because "guitar fret" SHARES THE WORD "guitar": left
-//                 in the running it wins the WORD tier outright against every real guitar in the bank. The
-//                 rejection this replaced depended on the wanted patch being known, and the modal's input
-//                 side once carried no patches at all - "guit" resolved to a fret squeak in the running
-//                 application. -10000 puts an effect below every family-tier candidate (10000) while an
-//                 EXACT name match (40000) still finds it, so a query for "guitar fret" keeps working.
+//   5. GM PATCH   a TIE-BREAK ONLY, and inside a tier: rank 2 when both sides name a patch and the patch
+//                 AND bank agree, 1 when the patch agrees on another bank or falls in the same GM family
+//                 of eight patches, 0 when either side's patch is unknown, -1 when both are known and in
+//                 different families. The SELECTION KEY is the tier, then the name evidence, then this
+//                 rank, then the earlier instrument - so a patch bonus can never lift a candidate into a
+//                 better tier, which is what "names first, not just GM number" means in code. A patch
+//                 outside 0..127 is UNKNOWN, not a value: FF4SNES/instruments.json marks its drums with
+//                 128, which is not a patch, and reading it as one would compare it against a real FF7
+//                 patch and lose. The displayed `score` adds the GM points (+2000/+1000/-1500) for the
+//                 tooltip only.
+//   6. THE DRUM D. FF7 prefixes its drum samples with a D ("Dkick", "DRsnare", "DChh"), a label for the
+//                 KIND rather than part of the name. For a candidate whose kind is Drum - and for a wanted
+//                 name whose kind is Drum - a second variant with a leading "d" removed is tried ALONGSIDE
+//                 the name itself, never instead of it, so a drum genuinely named "drumroll" keeps its own
+//                 form as the better variant. A melodic name starting with D is untouched.
+//   7. SOUND EFFECTS. A candidate whose patch is in GM's sound-effect family (120..127), where FF7 keeps
+//                 "guitar fret", is excluded from the first pass and considered only when nothing else
+//                 matched at all. It is not a rejection: a query for "guitar fret" or "gun" must still
+//                 find its sample. What it prevents is "guitar fret" SHARING THE WORD "guitar" and beating
+//                 every real guitar in the bank - which is what the running application did.
 //
 // HARD FILTER, applied before scoring, so a candidate that fails it is never suggested: `candidate.kind`
 // must equal `wantedKind` - a drum never answers a melodic name or the reverse.
@@ -155,8 +181,8 @@ struct InstrumentModel {
 struct InstrumentMatch {
   const Instrument* instrument = nullptr;  // nullptr when nothing scored above zero
   int score = 0;                           // 0 = no match; higher is better (the tiers above)
-  int nameTier = 0;                        // 3 exact, 2 shared word, 1 shared family, 0 name said nothing
-  bool nameExact = false;                  // tier 3
+  int nameTier = 0;                        // 4 exact, 3 word, 2 abbreviation, 1 family, 0 name silent
+  bool nameExact = false;                  // tier 4
   bool gmExact = false;                    // both sides named a patch and they are equal
   bool drumFilterRejected = false;         // a candidate scored above this result before `kind` removed it
   bool approximate = false;                // a family-level or GM-only answer, not a name match

@@ -585,7 +585,7 @@ void MainWindow::onRailChanged(int index) {
   if (songPanel_ != nullptr && songPanel_->songList() != nullptr) {
     QListWidget* list = songPanel_->songList();
     if (list->count() == 0 || !songsTab) list->clearSelection();
-    if (songsTab || list->count() == 0) populateSongList();
+    if (songsTab || list->count() == 0) refreshSongList();
   }
 
   // Page 0 is always the editor, so the tabs that own no pane of their own (Sequencer) show it rather
@@ -608,7 +608,7 @@ void MainWindow::onRailChanged(int index) {
     }
   }
 
-  if (songsTab) populateSongList();
+  if (songsTab) refreshSongList();
 }
 
 namespace {
@@ -5030,7 +5030,19 @@ std::vector<std::string> MainWindow::editSelfTest() {
 
 void MainWindow::setSongFolder(const std::filesystem::path& folder) {
   songFolder_ = folder;
-  if (railIndex_ == 0) populateSongList();
+  if (railIndex_ == 0) refreshSongList();
+}
+
+void MainWindow::refreshSongList() {
+  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
+  // A ROM being open IS the condition: `openRom` fills `snesSongs_` and `romBytes_` together, and both
+  // are cleared the moment a folder is chosen instead. So this cannot show a stale ROM list beside a
+  // folder's songs.
+  if (!snesSongs_.empty() && !romBytes_.empty()) {
+    populateRomSongList();
+  } else {
+    populateSongList();
+  }
 }
 
 void MainWindow::populateSongList() {
@@ -5117,8 +5129,7 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
                            6000);
 }
 
-void MainWindow::populateRomSongList() {
-  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
+void MainWindow::populateRomSongList() {  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
   QListWidget* list = songPanel_->songList();
   list->clear();
   for (const auto& song : snesSongs_) {
@@ -5154,6 +5165,47 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
         auto prog = akseq::psf::flatten(chain.value);
         if (prog.ok()) flattened_ = prog.value.image;
       }
+    }
+  }
+
+  // ---- THE FF7 MODEL MUST EXIST BEFORE THE MAPPING STEP, NOT AFTER IT ------------------------------
+  //
+  // `instrumentModel_` is built in `refreshFromModel()`, which this function calls at its very END. So on
+  // a ROM import the mapping step ran against an EMPTY model and every row came back "no suggestion",
+  // and the converter fell back to the raw operand - FF4 program 0x40+k emitted as FF7 program k. For
+  // The Prelude that is programs 4, 1 and 7, which in the FF7 bank are `resonantnoise`, `Bsine` and
+  // `gun1`: the user's "the samples don't map well" was this, exactly, and it was not a scoring problem
+  // at all. Found by driving the import headlessly and reading the report, which the modal had hidden.
+  //
+  // Built here from the SAME two sources `refreshFromModel` uses, so the mapping cannot be decided
+  // against a different model than the one the rest of the application then shows.
+  if (instrumentModel_.empty() && !flattened_.empty()) {
+    // Prefer the bank the Player already parsed; otherwise read it out of the flattened image. Either
+    // way the model is built from the FF7 bank the application will actually play through.
+    std::size_t articulationCount = 0;
+    if (playback_.bank() != nullptr) {
+      articulationCount = playback_.bank()->articulationCount();
+    } else if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
+      articulationCount = found->articulationCount();
+    }
+    instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
+    // WHERE THE FF7 NAMES COME FROM, and why there is a fallback here. `instrumentManifestPath()`
+    // answers "instruments.json beside the SONG", and on a ROM import `songPath_` is not assigned until
+    // after the decode - so it returned empty, the names never loaded, and every FF7 instrument reached
+    // the scorer unnamed. The scorer then had nothing to match "harp", "strings" or "flute" against,
+    // which is why all three came back "no suggestion" even though each is an EXACT name match. A bank
+    // with no names is a bank the name-first mapping cannot use at all.
+    QString jsonPath = instrumentManifestPath();
+    if (jsonPath.isEmpty()) {
+      const QString beside = QString::fromStdString((songFolder_ / "instruments.json").string());
+      jsonPath = QFile::exists(beside) ? beside : QStringLiteral("FF7PSF/instruments.json");
+    }
+    QFile jsonFile(jsonPath);
+    if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      const std::string jsonText = jsonFile.readAll().toStdString();
+      jsonFile.close();
+      std::string jsonError;
+      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
     }
   }
 
@@ -5213,11 +5265,41 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
 
   // If mapping not established yet for this session, prompt modal
   if (rememberedSnesMapping_.empty() && !snesEntry.sampleIds.empty()) {
-    InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_, this,
-                                   snesKinds);
-    if (mapDlg.exec() == QDialog::Accepted) {
-      auto res = mapDlg.result();
-      rememberedSnesMapping_ = res.mapping;
+    if (snesAutoMap_) {
+      // ---- THE SCORER'S OWN ANSWER, WITHOUT A MODAL -------------------------------------------------
+      // This is what a click on "Apply Mapping" produces when the user accepts every suggestion, and it
+      // is the only way a script can drive the import at all. It uses the SAME `matchInstrumentForName`
+      // the dialog uses, with the same inputs, so the two cannot disagree - which is the failure mode
+      // that was invisible until the modal was photographed.
+      for (const int sampleId : snesEntry.sampleIds) {
+        // The four lookups the dialog performs, in the same order and from the same maps.
+        std::string wanted = akseq::codec::snes::ff4SampleName(sampleId);
+        const auto itName = snesNames.find(sampleId);
+        if (itName != snesNames.end() && !itName->second.empty()) wanted = itName->second;
+
+        int patch = -1;
+        const auto itGm = snesGm.find(sampleId);
+        if (itGm != snesGm.end()) patch = itGm->second;
+
+        akseq::config::InstrumentKind kind = akseq::config::InstrumentKind::Melodic;
+        const auto itKind = snesKinds.find(sampleId);
+        if (itKind != snesKinds.end()) kind = itKind->second;
+
+        const auto match = akseq::config::matchInstrumentForName(instrumentModel_, wanted, patch, 0, kind);
+        if (match.instrument != nullptr) {
+          rememberedSnesMapping_[sampleId] = match.instrument->program;
+        }
+        // No suggestion means NO ENTRY, not program 0: the converter's own default applies. Writing 0
+        // here would be the "everything lands on the first instrument" defect wearing a new hat.
+      }
+    } else {
+      InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_, this,
+                                     snesKinds);
+      if (mapDlg.exec() == QDialog::Accepted) {
+        auto res = mapDlg.result();
+        rememberedSnesMapping_ = res.mapping;
+        replaceSnesBank_ = res.replaceSoundbank;
+      }
     }
   }
 
@@ -5238,7 +5320,24 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
                   .arg(QString::fromStdString(snesEntry.title));
 
   std::string playError;
-  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError)) {
+  // ---- "REPLACE SOUNDBANK" NOW DOES WHAT IT SAYS --------------------------------------------------
+  //
+  // The modal's Replace Soundbank button set `result_.replaceSoundbank`, and this function read the
+  // result and then threw the flag away - so the button behaved identically to "Apply Mapping" and the
+  // bank builder had no caller at all. Now the flag decides which bank the import PLAYS THROUGH: the FF4
+  // samples transcoded to PSX ADPCM, with the FF7 section never uploaded, rather than the FF7 bank with
+  // an FF4 program map. Those are the two different things the user asked to have tested, and until now
+  // only the second one existed.
+  //
+  // The snapshot is empty here because this path decoded from a ROM, and an empty snapshot means "the
+  // whole ROM set" - `buildFf4BankForImport`'s documented behaviour.
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+  if (replaceSnesBank_) {
+    std::string detail;
+    bankOverride = akseq::play::buildFf4BankForImport(romBytes_, {}, &detail);
+    if (!detail.empty()) snesBankDetail_ = detail;
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
 
@@ -5249,6 +5348,111 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
 
   refreshFromModel();
   return true;
+}
+
+// ---- THE FF4 IMPORT, DRIVABLE WITHOUT A MOUSE ----------------------------------------------------
+//
+// The SNES import is reachable only through two file dialogs and a modal that exec()s, which is why the
+// application path was covered by nothing while the core behind it reached 190,402 checks. Both of the
+// previous round's real defects lived in exactly that untested seam. These two entry points close it:
+// they call the SAME openRom and openSnesSong a user's clicks call, so anything they exercise is what a
+// user gets.
+
+bool MainWindow::openSnesRomForCheck(const std::filesystem::path& romPath, QString* error) {
+  if (!std::filesystem::exists(romPath)) {
+    if (error) *error = QStringLiteral("ROM not found: %1").arg(QString::fromStdString(romPath.string()));
+    return false;
+  }
+  const std::size_t before = snesSongs_.size();
+  openRom(romPath);
+  // `openRom` reports through the status bar and clears its own state on a bad image, so the only
+  // reliable signal is whether the song list actually grew.
+  if (snesSongs_.empty() || (snesSongs_.size() == before && before != 0)) {
+    if (error) {
+      *error = QStringLiteral("not a recognised FF4/FF2 image: %1")
+                   .arg(QString::fromStdString(romPath.string()));
+    }
+    return false;
+  }
+  return true;
+}
+
+bool MainWindow::openSnesSongForCheck(int songIndex, bool autoMap, QString* error, bool replaceBank) {
+  if (snesSongs_.empty()) {
+    if (error) *error = QStringLiteral("no ROM is open; call openSnesRomForCheck first");
+    return false;
+  }
+  if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) {
+    if (error) {
+      *error = QStringLiteral("song index %1 is outside 0..%2")
+                   .arg(songIndex)
+                   .arg(snesSongs_.size() - 1);
+    }
+    return false;
+  }
+  // A fresh decision each time: otherwise the second song in a batch would silently inherit the first
+  // one's mapping, and a batch check would prove nothing about the scorer.
+  rememberedSnesMapping_.clear();
+  replaceSnesBank_ = replaceBank;
+  snesBankDetail_.clear();
+  snesAutoMap_ = autoMap;
+  const bool ok = openSnesSong(songIndex, error);
+  snesAutoMap_ = false;
+  return ok;
+}
+
+std::vector<std::string> MainWindow::snesImportReport() const {
+  std::vector<std::string> out;
+  char buf[512];
+
+  if (activeSnesSongIndex_ < 0 || activeSnesSongIndex_ >= static_cast<int>(snesSongs_.size())) {
+    out.push_back("snes import: no song has been imported");
+    return out;
+  }
+  const auto& entry = snesSongs_[static_cast<std::size_t>(activeSnesSongIndex_)];
+
+  std::size_t notes = 0;
+  for (const auto& t : seq_.tracks) {
+    for (const auto& e : t.events) {
+      if (e.category == akseq::codec::akao::Category::Note) ++notes;
+    }
+  }
+
+  std::snprintf(buf, sizeof(buf), "snes import: rom song %d '%s' -> %zu track(s), %zu note(s), ppqn %d",
+                entry.index, entry.title.c_str(), seq_.tracks.size(), notes, seq_.ppqn);
+  out.push_back(buf);
+
+  if (entry.sampleIds.empty()) {
+    out.push_back("snes import: the ROM carries no sample manifest for this song, so the converter used "
+                  "the raw 0x40+n operand (recorded in the sequence diagnostics)");
+  } else {
+    std::snprintf(buf, sizeof(buf), "snes import: %zu manifest sample(s); the program 0x40+k selects the "
+                                    "k-th of them:",
+                  entry.sampleIds.size());
+    out.push_back(buf);
+    for (std::size_t k = 0; k < entry.sampleIds.size(); ++k) {
+      const int id = entry.sampleIds[k];
+      const std::string name = akseq::codec::snes::ff4SampleName(id);
+      const auto itMap = rememberedSnesMapping_.find(id);
+      if (itMap != rememberedSnesMapping_.end()) {
+        const auto* inst = instrumentModel_.instrumentForProgram(itMap->second);
+        std::snprintf(buf, sizeof(buf), "   0x%02X  sample %2d %-12s -> program %3d %s",
+                      static_cast<unsigned>(0x40 + k), id,
+                      name.empty() ? "(unnamed)" : name.c_str(), itMap->second,
+                      inst != nullptr ? inst->name.c_str() : "(not in the bank)");
+      } else {
+        std::snprintf(buf, sizeof(buf), "   0x%02X  sample %2d %-12s -> no suggestion, converter default",
+                      static_cast<unsigned>(0x40 + k), id,
+                      name.empty() ? "(unnamed)" : name.c_str());
+      }
+      out.push_back(buf);
+    }
+  }
+
+  std::snprintf(buf, sizeof(buf), "snes import: soundbank %s",
+                replaceSnesBank_ ? "REPLACED with the FF4 bank" : "left as the FF7 bank");
+  out.push_back(buf);
+  return out;
 }
 
 void MainWindow::updateInstrumentReadout() {

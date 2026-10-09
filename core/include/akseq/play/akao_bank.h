@@ -37,6 +37,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -299,5 +300,38 @@ struct Ff4Bank {
 
 // Read a whole file into memory. False when the file cannot be read.
 [[nodiscard]] bool readFileBytes(const std::string& path, std::vector<std::uint8_t>& out);
+
+// =============================================================================
+// THE BANK AN FF4 IMPORT PLAYS THROUGH
+// =============================================================================
+//
+// This is the one call the import path needs, and it exists so the user's "Replace Soundbank" button is
+// one line rather than a paragraph:
+//
+//     if (replaceBank) bank = akseq::play::buildFf4BankForImport(romBytes, spcBytes);
+//     playback.load(seq, image, 0.0, 0.0, &error, bank);
+//
+// WHAT REPLACING MEANS, AND WHAT IT DOES NOT. The FF7 bank is not "merged with" the FF4 one: the caller
+// stops asking for the FF7 bank at all (`Playback::load` skips `AkaoBank::find` when an override is
+// supplied), so nothing from the FF7 image is ever uploaded and every voice's address resolves inside the
+// FF4 section. `AkaoBank::upload` copies whole sections into SPU RAM, so if a caller DID upload both, the
+// later one would own the bytes they share - which is why the replacement is done by omission at the call
+// site rather than by hoping two destinations do not collide.
+//
+// THE HONEST LIMIT, said here because someone will try it: `Player::resolveProgram` is
+// `program % articulationCount()`. For an FF4 import that is CORRECT, because an FF4 sequence selects
+// programs 0x40+n and those are exactly the FF4 instrument slots in order. For any OTHER song it is a
+// modulo fold of its whole program range onto 22 (or 4) articulations, which is not a curated instrument
+// set and is not claimed to be one.
+//
+// `spc` is the song's own snapshot when the caller has one: the bank is then restricted to the samples
+// that snapshot had loaded, which is the exact per-song subset (see `buildFf4Bank`). Empty means the
+// whole ROM set.
+//
+// `detail`, when given, receives one printable line: the articulation count and the measured encoder SNR
+// on success, or the reason on failure. A null return always means failure and always sets it.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildFf4BankForImport(
+    std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
+    std::string* detail = nullptr);
 
 }  // namespace akseq::play

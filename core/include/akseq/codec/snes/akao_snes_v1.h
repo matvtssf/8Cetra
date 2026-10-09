@@ -51,20 +51,39 @@
 // exactly one event. `akao_encode.cpp` reads exactly those fields (see scratch/arch-recon/REPORT.md
 // section A "What the ENCODER actually consumes").
 //
-// NOTE LENGTHS - 15 IN, 11 OUT, A RUNNING REMAINDER. FF4's driver table has fifteen lengths
-// {192,144,96,72,64,48,36,32,24,16,12,8,6,4,3}; FF7 packs the length into the note opcode as
-// `class * 11 + lengthIndex` over eleven values (docs/24 section 7, guess #7). The two sets are not
-// nested, so a naive `min(durIndex, 10)` clamp silently rewrites the timing of the 11th-15th lengths
-// and the timeline drifts. This converter instead keeps the error in a running remainder:
+// NOTE LENGTHS - 15 IN, 11 OUT, EXACTLY, BY SPLITTING FOUR OF THEM. FF4's driver table has fifteen
+// lengths {192,144,96,72,64,48,36,32,24,16,12,8,6,4,3}; FF7 packs the length into the note opcode as
+// `class * 11 + lengthIndex` over eleven values (docs/24 section 7, guess #7). FF7 lacks exactly four
+// of the fifteen - 144, 72, 64 and 36 - and a naive `min(durIndex, 10)` clamp silently rewrites their
+// timing (the old bug). The FIRST rewrite of this file replaced the clamp with a running remainder:
+// pick the nearest FF7 length, carry the difference into the next note. That is still wrong, and a
+// VGMTrans cross-check found it in the music (Prelude track 5, ARAM $22AC):
 //
-//     exact   = ff4Length + carry
-//     chosen  = the FF7 length nearest `exact` (ties take the LONGER value)
-//     carry   = exact - chosen            // carried into the next note of the same track
+//     $22AC  A6   durIndex 1 -> FF4 length 144
+//            exact = 144, nearest is 96 or 192 - a tie - and the tie was broken to 192
+//            carry = -48
+//     $22AE  05   durIndex 5 -> FF4 length 48
+//            exact = 48 - 48 = 0, so the nearest FF7 length is THREE
+//            -> a 48-tick note written as a 3-tick note, duration 1, and every later onset 3 ticks late
 //
-// so the accumulated error never exceeds half the gap between two FF7 lengths (~2 ticks) and the
-// onsets stay aligned for the whole song. The remainder is per track and resets with it. The chosen
-// index is written into the opcode and the FF7 clock advances by the chosen length, so the model,
-// the encoder and the player all agree on the timeline.
+// The remainder does not merely bend the timeline, it mangles the following note, and its error never
+// returns to zero. The fix is not a better rounding rule: THE FOUR LENGTHS FF7 LACKS ARE EACH THE SUM
+// OF TWO FF7 LENGTHS, SO EVERY FF4 LENGTH IS EXACTLY REPRESENTABLE. A 144-tick note becomes a
+// 96-tick note followed by a 48-tick TIE, which is precisely what FF7 uses ties for (0x84-0x8E), and
+// the player extends the note by the tie's own delta (player.cpp, the Category::Tie branch). A rest
+// splits into two rests, which need no tie semantics at all. The decomposition, greedy on the largest
+// FF7 length that fits, is:
+//
+//     192 = 192        144 = 96 + 48      96 = 96          72 = 48 + 24     64 = 48 + 16
+//      48 = 48          36 = 32 + 4       32 = 32          24 = 24          16 = 16
+//      12 = 12           8 = 8             6 = 6            4 = 4            3 = 3
+//
+// so the FF7 clock advances by the FF4 length EXACTLY, the timeline drift is zero rather than
+// bounded, no note is ever written with a duration it does not have, and the running remainder
+// disappears. It survives only as a safety net for a driver table containing a length that is not
+// representable (none in the documented table), and the test asserts that it never moves.
+//
+// The onsets are what a listener hears, and they now match the FF4 source tick for tick.
 //
 // TEMPO (docs/24 section 5). FF4: `bpm = 60000000 / (48 * 125 * 0x24) * tempo / 256`, i.e.
 // `277.7778 * tempo / 256`. FF7 stores a 16-bit PERIOD and the player converts it with
@@ -87,8 +106,12 @@
 //   D2 TempoFade len==0        0xE8 Tempo (2)                        period from section 5
 //   D2 TempoFade len!=0        0xE9 TempoFade (3)                    length clamped to 255
 //   D3 NOP1                    dropped                               three operand bytes, consumed
-//   D4 EchoVolume              0xEA ReverbDepth (2)                  depth = the byte
-//   D5 EchoFeedbackFIR         0xEA ReverbDepth (2)                  FIR index dropped
+//   D4 EchoVolume              0xEA ReverbDepth (2)                  EVOL 0..127 scaled onto 0..10240,
+//                                                                     the depth the player calls full wet
+//   D5 EchoFeedbackFIR         dropped                               BOTH operands: EFB has no PSX
+//                                                                     register (the preset fixes the
+//                                                                     decay) and the PSX reverb has no
+//                                                                     user FIR. See ff4EchoToPsx.
 //   D6 PitchSlideOn            0xA4 PitchSlide (2)                   delay dropped
 //   D7 TremoloOn               0xB8 Tremolo (3) + 0xB9 depth (1)     depth goes to 0xB9, not 0xB8
 //   D8 VibratoOn               0xB4 Vibrato (3) + 0xB5 depth (1)     same reason
@@ -201,9 +224,25 @@ inline constexpr double kBpmPerPeriod = 60.0 * 4233600.0 / (48.0 * 65536.0 * 173
 [[nodiscard]] double ff7BpmForPeriod(std::uint16_t period) noexcept;
 
 // The FF7 note-length set, in `opcode % 11` order, is `akao::deltaTimeTable()`; this is the index of
-// the value nearest `exactTicks`, resolving a tie to the LONGER length. Public because the header
-// documents the mapping and a test should be able to check it without a private copy.
+// the value nearest `exactTicks`, resolving a tie to the LONGER length. It is the fallback for a
+// length that cannot be decomposed - with the documented FF4 table it is never reached.
 [[nodiscard]] int ff7LengthIndexNearest(double exactTicks) noexcept;
+
+// One FF4 note length written as FF7 note lengths: one part when FF7 has the length, two when it
+// does not (the note takes the first and a tie - or, for a rest, a second rest - takes the second).
+// `index` indexes akako::deltaTimeTable(), so the caller can build the opcode from it.
+struct Ff7LengthSplit {
+  int parts = 1;
+  int ticks[2] = {0, 0};
+  int index[2] = {0, 0};
+
+  [[nodiscard]] int totalTicks() const noexcept { return ticks[0] + ticks[1]; }
+};
+
+// Split one FF4 note length (a value from the driver's 15-entry table) into FF7 lengths. Every value
+// in the documented table splits EXACTLY, which is what makes the converted timeline drift-free; the
+// test asserts it for all fifteen.
+[[nodiscard]] Ff7LengthSplit splitFf4NoteLength(int length) noexcept;
 
 // --- .spc input -------------------------------------------------------------
 struct SpcFile {
@@ -296,11 +335,85 @@ struct SnesConvertOptions {
 
   // Convert FF4 volume fades to 0xA9 ExpressionFade. When false they are dropped and counted.
   bool convertSwellsToExpressionFade = true;
-  // PSX SPU reverb preset written into the sequence header.
+  // PSX SPU reverb preset written into the sequence header when `deriveReverbFromEcho` is false.
   int reverbType = 7;
+  // THE USER'S "REPLACE SOUNDBANK" BUTTON, carried here so the intent survives the conversion rather
+  // than being a flag the shell reads and drops. It does NOT change the conversion: the bank is chosen
+  // at PLAYBACK time (`play::buildFf4BankForImport` + `Playback::load`), because a bank is a sample set
+  // and the sequence does not contain one. What it does here is state the intent in the diagnostics, and
+  // it is the flag the shell consults to decide which bank to hand the Player.
+  bool replaceSoundbank = false;
+  // DERIVE THE REVERB PRESET FROM THE SONG'S OWN ECHO. When true (the default) `reverbType` is chosen by
+  // `ff4EchoToPsx` from `echoDelayMs`; when false, `reverbType` above is used as given. True by default
+  // because FF4 has echo enabled in 66 of 67 snapshots while the previous default (7) names NO preset at
+  // all - `reverbPresetForType` returns null for 0 and for anything >= the table size - so an imported
+  // FF4 song played with the echo switched off entirely.
+  bool deriveReverbFromEcho = true;
+  // THE FF4 ECHO DELAY, in milliseconds. This is the S-DSP's EDL register, which the sequence does NOT
+  // command: the driver sets it, so it comes from the snapshot - `decodeSpcToFf7` reads register $7D and
+  // overrides this value with it.
+  //
+  // DEFAULT 80 ms, MEASURED: EDL is 5 - 5 * 16 ms - in ALL 67 FF4 snapshots on this machine, and the
+  // user's recollection of "usually 80ms" was right. An earlier measurement here said "modal 240 ms
+  // (EDL=15)"; that came from reading DSP register $4D, which is EON, the per-voice echo ENABLE mask,
+  // whose low nibble is 15 in 37 of the 67. `scratch/verify/ff4_echo.py` still has the $4D line.
+  double echoDelayMs = 80.0;
   // Value written into the header's `id` field for the SPC path (the ROM path writes the song index).
   std::uint16_t songId = 0;
 };
+
+// --- FF4 echo -> PSX reverb (the approximation, and its numbers) ---------------------------------
+//
+// THESE TWO DEVICES ARE NOT THE SAME SHAPE, and no formula can make them so:
+//
+//   * the S-DSP echo is ONE delay line with a programmable delay (EDL), a feedback (EFB) and an 8-tap
+//     FIR filter on the feedback path, summed back in at a wet volume (EVOL);
+//   * the PSX reverb is a network of IIR/comb/all-pass sections whose delays, coefficients and feedback
+//     are FIXED BY THE PRESET - `reverbType` in the sequence header selects one of six reachable presets,
+//     and the only continuous control AKAO offers is `0xEA`'s wet depth.
+//
+// So the mapping is: delay -> nearest preset, wet volume -> depth, feedback -> NOT CONVERTIBLE, FIR ->
+// NOT CONVERTIBLE. The two drops are properties of the topology rather than of this implementation:
+// there is no register on the PSX side to put them in.
+//
+// WHAT "NEAREST PRESET" MEANS, exactly: by the preset's own delay EXTENT - the longest delay path its
+// buffer covers, computed from the preset table's address fields (8-byte units, 4 sixteen-bit samples per
+// unit at the reverb's 22050 Hz). It is a nearest neighbour on ONE number, and `delayErrorMs` reports how
+// far the chosen preset is from the FF4 delay, so the approximation cannot be mistaken for a conversion.
+struct PsxReverbInfo {
+  unsigned type = 0;  // the `reverbType` value
+  const char* name = "";
+  double shortestPathMs = 0.0;
+  double longestPathMs = 0.0;  // the extent: the number the selection is made on
+};
+
+// The reachable presets, types 1..6. Type 0 is Room and `reverbPresetForType(0)` returns nullptr, so Room
+// is NOT reachable in this project and is deliberately not a candidate.
+[[nodiscard]] std::span<const PsxReverbInfo> psxReverbInfo() noexcept;
+
+// One FF4 echo setting as far as the PSX side can express it. `feedbackConverted` and `firConverted` are
+// constants - false - and are fields rather than comments so a caller cannot forget them.
+struct Ff4EchoMapping {
+  unsigned reverbType = 1;
+  const char* presetName = "Studio Small";
+  double presetLongestPathMs = 0.0;
+  double delayErrorMs = 0.0;  // presetLongestPathMs - echoDelayMs; negative means the tail is shorter
+  std::uint16_t depth = 0;    // 0xEA depth, 0..10240, where 10240 is the observed full-wet value
+  bool feedbackConverted = false;
+  bool firConverted = false;
+};
+
+// The 0xEA depth the player treats as full wet (`spu_reverb.h` setDepth), exposed so a test and the
+// reporting mode do not have to re-type it.
+inline constexpr std::uint16_t kFf7ReverbDepthFullWet = 10240;
+
+// Map an FF4 echo volume (EVOL, 0..127) and echo delay (EDL, ms) onto what the PSX reverb can express.
+// Pure: no state and no side effects, so the table psfinfo prints is the table the converter uses.
+[[nodiscard]] Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept;
+
+// Just the preset choice, for the sequence header, which needs the type and not the depth. Same
+// nearest-extent rule as `ff4EchoToPsx`.
+[[nodiscard]] unsigned ff4ReverbTypeForDelay(double echoDelayMs) noexcept;
 
 // Decode the `.spc` snapshot's song and convert it to an FF7 AKAO Sequence the encoder can write.
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeSpcToFf7(

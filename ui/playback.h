@@ -47,8 +47,19 @@ class Playback {
   // Build a Player for this song and point the device at it. Returns false with `error` set when the
   // bank or the device is unavailable; `playing` stays false in that case and the UI still works,
   // because a machine with no audio device should degrade rather than fail.
+  //
+  // `bankOverride` IS THE USER'S "Replace Soundbank" BUTTON. Non-null means REPLACE, and replace is done by
+  // OMISSION rather than by precedence: `AkaoBank::find` is not called at all, so nothing from the FF7
+  // image is ever uploaded and every voice resolves inside the supplied bank's section. That matters
+  // because `AkaoBank::upload` copies sections into SPU RAM and two sections that overlap are decided by
+  // upload order - a merge would be a race between two address ranges, which is exactly what the user did
+  // not ask for. The FF7 image is still kept in `image_`, because the drum kits (0xEC) live in the
+  // sequence overlay rather than in the bank and the Player needs it for those.
+  //
+  // Null (the default) is the FF7 path: find the bank in `image`.
   bool load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
-            double playbackSeconds, double fadeSeconds, std::string* error);
+            double playbackSeconds, double fadeSeconds, std::string* error,
+            std::shared_ptr<const akseq::play::AkaoBank> bankOverride = nullptr);
 
   void play();
   void pause();

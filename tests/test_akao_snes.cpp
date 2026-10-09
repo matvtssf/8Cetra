@@ -66,10 +66,79 @@ void check(bool condition, const std::string& message) {
   }
 }
 
-// FF4's fifteen lengths and FF7's eleven cannot be matched exactly, so a note's onset may sit up to
-// half the largest gap between two adjacent FF7 lengths away from the FF4 onset. The largest gap is
-// 192-96 = 96, so the bound is 48 ticks - one quarter note at PPQN 48.
-constexpr int kMaxTimelineDrift = 48;
+// FF4's fifteen lengths are each expressed EXACTLY as one or two FF7 lengths, so the converted
+// timeline is not merely bounded - it is identical to the FF4 source's, tick for tick. This bound is
+// therefore zero: anything above it is a defect, not a tolerance. It was 48 when the converter used
+// nearest-with-a-running-remainder, which is the scheme the VGMTrans cross-check refuted (Prelude
+// track 5: an FF4 144 became a 192, the -48 remainder turned the next 48-tick note into a 3-tick
+// note with duration 1, and every later onset sat three ticks late).
+constexpr int kMaxTimelineDrift = 0;
+
+// The VGMTrans export of Prelude track 5 (scratch/vgmtrans-recon/out/The Prelude.notes.csv), which
+// is the independent implementation this defect was found with. Columns: start tick, key, duration.
+// VGMTrans MERGES a tie into the note before it, so its duration is the span - our note's own
+// duration plus the deltas of the ties that follow it - and the comparison below uses that same
+// quantity on both sides.
+struct VgmTransNote {
+  std::int32_t tick;
+  std::int32_t key;
+  std::int32_t span;
+};
+
+const std::vector<VgmTransNote>& vgmTransPreludeTrack5() {
+  static const std::vector<VgmTransNote> kRows = {
+      {3072, 72, 190}, {3264, 71, 94},  {3360, 74, 94},  {3456, 72, 382}, {3840, 72, 190},
+      {4032, 71, 94},  {4128, 74, 94},  {4224, 72, 190}, {4416, 76, 46},  {4464, 74, 46},
+      {4512, 72, 46},  {4560, 71, 46},  {4608, 69, 190}, {4800, 67, 94},  {4896, 69, 94},
+      {4992, 71, 142}, {5136, 72, 46},  {5184, 74, 94},  {5280, 71, 94},  {5376, 72, 190},
+      {5568, 75, 46},  {5616, 74, 46},  {5664, 72, 46},  {5712, 75, 46},  {5760, 74, 142},
+      {5904, 75, 46},  {5952, 77, 94},  {6048, 74, 94},
+  };
+  return kRows;
+}
+
+// The stream a listener hears: one entry per note onset, with the span being the note's duration
+// plus every tie that follows it (VGMTrans' convention - a tie holds the previous note), and a count
+// of the ties merged in, so the span can be checked against the FF4 note EXACTLY rather than within a
+// tolerance: the FF4 reference adds `length - 2` per tie while a tie's FF7 delta is the full `length`,
+// so each merged tie accounts for exactly two ticks of difference and nothing else may.
+struct NoteSpan {
+  std::int32_t tick;
+  std::int32_t key;
+  std::int32_t span;
+  int ties;
+};
+
+std::vector<NoteSpan> noteSpans(const akseq::codec::akao::Track& track) {
+  std::vector<NoteSpan> out;
+  for (const Event& event : track.events) {
+    if (event.category == Category::Note) {
+      out.push_back(NoteSpan{event.tick, event.key, event.duration, 0});
+    } else if (event.category == Category::Tie && !out.empty()) {
+      out.back().span += event.deltaTime;
+      ++out.back().ties;
+    }
+  }
+  return out;
+}
+
+// How many FF4 TIE events each FF4 note is extended by, in stream order, taken from the FF4 event
+// list rather than from the converted one: the converted stream also contains the ties that SPLIT an
+// FF4 length FF7 does not have (144 = 96 + 48), and those are part of the note's own length, not an
+// extension of it. Only the FF4 ties account for the two-tick difference the identity checks.
+std::vector<int> ff4TiesPerNote(const Ff4Track& track) {
+  std::vector<int> ties;
+  for (const auto& event : track.events) {
+    if (event.opcode > 0xD1) continue;  // a command, not a note / rest / tie
+    const int noteIndex = event.opcode / 15;
+    if (noteIndex < 12) {
+      ties.push_back(0);
+    } else if (noteIndex == 13 && !ties.empty()) {
+      ++ties.back();
+    }
+  }
+  return ties;
+}
 constexpr std::int32_t kWindowTicks = 20000;
 
 std::vector<std::uint8_t> loadFile(const std::filesystem::path& path) {
@@ -267,28 +336,26 @@ void checkConversion(const std::string& label, const Ff4Song& song, const Sequen
     }
   }
 
-  // The timeline: onset for onset, same key in the same order, within the documented drift.
+  // The timeline: onset for onset, same key in the same order, and now EXACTLY the same tick.
   check(seq.tracks.size() == song.tracks.size(), label + ": track count differs from the FF4 side");
   for (std::size_t t = 0; t < seq.tracks.size() && t < song.tracks.size(); ++t) {
-    std::vector<const Event*> onsets;
-    for (const Event& event : seq.tracks[t].events) {
-      if (event.category == Category::Note) onsets.push_back(&event);
-    }
+    const std::vector<NoteSpan> spans = noteSpans(seq.tracks[t]);
+    const std::vector<int> ff4Ties = ff4TiesPerNote(song.tracks[t]);
     const auto& ff4Notes = song.tracks[t].notes;
-    if (onsets.size() != ff4Notes.size()) {
+    if (spans.size() != ff4Notes.size()) {
       check(false, label + ": track " + std::to_string(t + 1) + ": " +
                        std::to_string(ff4Notes.size()) + " FF4 note(s) but " +
-                       std::to_string(onsets.size()) + " FF7 note event(s)");
+                       std::to_string(spans.size()) + " FF7 note event(s)");
       continue;
     }
-    for (std::size_t k = 0; k < onsets.size(); ++k) {
-      if (onsets[k]->key != ff4Notes[k].key) {
+    for (std::size_t k = 0; k < spans.size(); ++k) {
+      if (spans[k].key != ff4Notes[k].key) {
         check(false, label + ": track " + std::to_string(t + 1) + ": note " + std::to_string(k) +
-                         " key " + std::to_string(onsets[k]->key) + " != FF4 key " +
+                         " key " + std::to_string(spans[k].key) + " != FF4 key " +
                          std::to_string(ff4Notes[k].key));
         break;
       }
-      const int drift = static_cast<int>(onsets[k]->tick) - ff4Notes[k].tick;
+      const int drift = spans[k].tick - ff4Notes[k].tick;
       const int magnitude = drift < 0 ? -drift : drift;
       if (magnitude > g_maxTimelineDrift) g_maxTimelineDrift = magnitude;
       if (magnitude > kMaxTimelineDrift) {
@@ -296,13 +363,19 @@ void checkConversion(const std::string& label, const Ff4Song& song, const Sequen
                          " onset differs by " + std::to_string(magnitude) + " tick(s)");
         break;
       }
+      // The span is the note's duration plus its ties, and it must equal the FF4 note's duration plus
+      // exactly two ticks per FF4 tie that extended it. That identity holds because every FF7 length
+      // split is exact; a wrong split shifts the span by tens of ticks and is caught here.
+      const int expectedSpan =
+          ff4Notes[k].duration + 2 * (k < ff4Ties.size() ? ff4Ties[k] : 0);
+      if (spans[k].span != expectedSpan) {
+        check(false, label + ": track " + std::to_string(t + 1) + ": note " + std::to_string(k) +
+                         " spans " + std::to_string(spans[k].span) + " tick(s) over " +
+                         std::to_string(k < ff4Ties.size() ? ff4Ties[k] : 0) +
+                         " FF4 tie(s), but the FF4 note implies " + std::to_string(expectedSpan));
+        break;
+      }
     }
-    // The windowed count the report quotes: onsets inside the first 20,000 ticks.
-    std::size_t window = 0;
-    for (const auto& note : ff4Notes) {
-      if (note.tick < kWindowTicks) ++window;
-    }
-    (void)window;
   }
 
   // A note may never precede the octave that gives it its pitch class.
@@ -380,25 +453,32 @@ int main() {
           "120 BPM must encode as period 25800, not 10416");
   }
 
-  // --- 3. The length mapping is nearest-with-remainder, never a clamp -----------------------------
+  // --- 3. Every FF4 length is expressed EXACTLY by one or two FF7 lengths -------------------------
   {
     const auto table = akseq::codec::akao::deltaTimeTable();
-    double carry = 0.0;
-    double worst = 0.0;
-    for (int length : {192, 144, 96, 72, 64, 48, 36, 32, 24, 16, 12, 8, 6, 4, 3}) {
-      const double exact = static_cast<double>(length) + carry;
-      const int index = akseq::codec::snes::ff7LengthIndexNearest(exact);
-      check(index >= 0 && index < static_cast<int>(table.size()), "length index out of range");
-      const double chosen = static_cast<double>(table[static_cast<std::size_t>(index)]);
-      carry = exact - chosen;
-      worst = std::max(worst, std::fabs(carry));
-      // The 11th..15th FF4 lengths must NOT collapse onto index 10 (the old clamp).
-      if (length == 144 || length == 72 || length == 36) {
-        check(chosen != 3.0 && chosen != 4.0,
-              "FF4 length " + std::to_string(length) + " collapsed onto a 3/4-tick FF7 length");
+    const int documented[] = {192, 144, 96, 72, 64, 48, 36, 32, 24, 16, 12, 8, 6, 4, 3};
+    int twoPart = 0;
+    for (int length : documented) {
+      const auto split = akseq::codec::snes::splitFf4NoteLength(length);
+      check(split.parts >= 1 && split.parts <= 2,
+            "FF4 length " + std::to_string(length) + " split into " + std::to_string(split.parts) +
+                " part(s)");
+      check(split.totalTicks() == length,
+            "FF4 length " + std::to_string(length) + " split into " +
+                std::to_string(split.totalTicks()) + " ticks, which is not exact");
+      for (int part = 0; part < split.parts; ++part) {
+        bool member = false;
+        for (std::uint16_t value : table) {
+          if (value == split.ticks[part]) member = true;
+        }
+        check(member, "FF4 length " + std::to_string(length) + " part " +
+                          std::to_string(split.ticks[part]) + " is not an FF7 length");
       }
+      if (split.parts == 2) ++twoPart;
     }
-    check(worst <= 48.0, "the running remainder left the timeline more than 48 ticks out");
+    // Exactly the four lengths FF7 lacks need two parts: 144, 72, 64 and 36.
+    check(twoPart == 4, "expected exactly four FF4 lengths to need two FF7 parts, got " +
+                            std::to_string(twoPart));
   }
 
   // --- 4. Name-based instrument matching ----------------------------------------------------------
@@ -435,6 +515,11 @@ int main() {
       check(!akseq::codec::snes::defaultTitleForFf4Song(index).empty(),
             "song " + std::to_string(index) + " has no title");
     }
+    // Index 0 is the catalog's empty entry: its script is 16 zero bytes and every track pointer is
+    // 0x0000, so it must be labelled as empty AND refused by the converter rather than turned into a
+    // sequence with no tracks.
+    check(akseq::codec::snes::defaultTitleForFf4Song(0) == "Empty / Unused",
+          "song 0 is the catalog's empty entry and must say so");
   }
 
   // --- 6. The SPC snapshots: notes, conversion, round trip ----------------------------------------
@@ -556,6 +641,32 @@ int main() {
       check(!tr7.empty() && tr7[0].tick == 16, "Prelude track 8 starts 16 ticks in");
       check(!tr6.empty() && tr6[0].key == 36, "Prelude track 7 starts on the same C");
       check(!tr7.empty() && tr7[0].key == 36, "Prelude track 8 starts on the same C");
+
+      // TRACK 5 (our index 5, ARAM $227C), pinned note for note against VGMTrans. This is the track
+      // the task-7 defect was found on: the FF4 stream contains two 144-tick notes ($22AC and $22B8,
+      // durIndex 1) which FF7 cannot express as one length, and the old nearest-with-a-remainder
+      // mapping turned the 48-tick note after the first of them into a three-tick note and left every
+      // later onset three ticks late. Every row below is (onset, key, span) with the span including
+      // the ties that hold the note, which is VGMTrans' own convention.
+      const auto preludeSeq = akseq::codec::snes::decodeSpcToFf7(preludeSpc, options);
+      if (preludeSeq.ok() && preludeSeq.value.tracks.size() == 8) {
+        const std::vector<NoteSpan> ours = noteSpans(preludeSeq.value.tracks[5]);
+        const auto& theirs = vgmTransPreludeTrack5();
+        check(ours.size() == theirs.size(),
+              "Prelude track 6: " + std::to_string(ours.size()) + " note(s), VGMTrans has " +
+                  std::to_string(theirs.size()));
+        for (std::size_t k = 0; k < ours.size() && k < theirs.size(); ++k) {
+          check(ours[k].tick == theirs[k].tick && ours[k].key == theirs[k].key &&
+                    ours[k].span == theirs[k].span,
+                "Prelude track 6 note " + std::to_string(k) + ": ours (tick " +
+                    std::to_string(ours[k].tick) + ", key " + std::to_string(ours[k].key) +
+                    ", span " + std::to_string(ours[k].span) + "), VGMTrans (tick " +
+                    std::to_string(theirs[k].tick) + ", key " + std::to_string(theirs[k].key) +
+                    ", span " + std::to_string(theirs[k].span) + ")");
+        }
+      } else {
+        check(false, "the Prelude did not convert to eight tracks for the track-6 pin");
+      }
       // The tempo: FF4 D2 00 00 5A = 90 -> 97.66 BPM -> period 20996 under the player's own formula.
       const double bpm = akseq::codec::snes::ff4TempoToBpm(90);
       const std::uint16_t period = akseq::codec::snes::ff7PeriodForBpm(bpm);
@@ -567,31 +678,69 @@ int main() {
   }
 
   // --- 8. The ROM path: the same notes, and the same bytes, as the SPC path ------------------------
+  //
+  // EVERY candidate ROM present is probed, not just the first. The one-ROM version of this test is
+  // exactly why `probeSnesRom` could reject the FF2 USA image ("FINAL FANTASY II", Roman numerals)
+  // while the suite stayed green: it only ever loaded the Japan ROM. The USA ROM is the one this
+  // machine's snapshot set was decoded from, so a rejection there breaks the whole import path.
   std::vector<std::uint8_t> romBytes;
   std::filesystem::path romPath;
+  int romsSeen = 0;
   for (const auto& candidate : romCandidates) {
-    if (std::filesystem::exists(candidate)) {
-      romBytes = loadFile(candidate);
-      if (!romBytes.empty()) {
-        romPath = candidate;
-        break;
-      }
+    if (!std::filesystem::exists(candidate)) continue;
+    const std::vector<std::uint8_t> bytes = loadFile(candidate);
+    if (bytes.empty()) continue;
+    ++romsSeen;
+    const auto info = akseq::codec::snes::probeSnesRom(bytes);
+    const std::string label = candidate.filename().string();
+    std::printf("  ROM: %-34s title '%s' crc %08X -> %s\n", label.c_str(), info.title.c_str(),
+                info.crc32, info.valid ? "accepted" : "REJECTED");
+    check(info.valid, label + " is identified as FF4/FF2 (title '" + info.title + "')");
+    check(info.title.size() == 21, label + ": the title is the 21 raw bytes at 0x7FC0");
+    check(info.songCount == 70, label + ": the song catalog measures 70 usable songs");
+    check(info.sampleCount == 22, label + ": the BRR pointer table enumerates 22 instruments");
+    const auto songs = akseq::codec::snes::listSnesSongs(bytes);
+    check(songs.size() == 70, label + ": listSnesSongs returns 70 entries");
+    for (const auto& song : songs) {
+      check(song.length > 0, label + ": song " + std::to_string(song.index) + " has no length");
+      check(!song.title.empty(),
+            label + ": song " + std::to_string(song.index) + " has no title");
     }
+    // The Roman-numeral title specifically: this is the case that regressed.
+    if (info.title.find("FANTASY II") != std::string::npos) {
+      check(info.valid, label + ": the Roman-numeral title 'FINAL FANTASY II' must be accepted");
+      check(info.crc32 == 0x65D0A825, label + ": measured CRC-32 for this image");
+    }
+    if (info.title.find("FANTASY 4") != std::string::npos) {
+      check(info.crc32 == 0x21027C5D, label + ": measured CRC-32 for this image");
+    }
+    if (romBytes.empty()) {
+      romBytes = bytes;
+      romPath = candidate;
+    }
+  }
+  check(romsSeen > 0 || romCandidates[0].empty(), "at least one ROM candidate was probed");
+  if (romsSeen < 2) {
+    std::printf("  NOTE: only %d ROM image(s) present; the both-ROM regression check needs two.\n",
+                romsSeen);
   }
 
   if (romBytes.empty()) {
     std::printf("  *** ROM CHECKS SKIPPED: no FF4 ROM found ***\n");
   } else {
-    std::printf("  ROM: %s (%zu bytes)\n", romPath.string().c_str(), romBytes.size());
-    const auto info = akseq::codec::snes::probeSnesRom(romBytes);
-    check(info.valid, "the ROM is identified as FF4/FF2");
-    check(info.songCount == 70, "the song catalog measures 70 usable songs");
-    check(info.sampleCount == 22, "the BRR pointer table enumerates 22 instruments");
     const auto songs = akseq::codec::snes::listSnesSongs(romBytes);
-    check(songs.size() == 70, "listSnesSongs returns 70 entries");
-    for (const auto& song : songs) {
-      check(song.length > 0, "song " + std::to_string(song.index) + " has no script length");
-      check(!song.title.empty(), "song " + std::to_string(song.index) + " has no title");
+
+    // Song 0 is the empty catalog entry: 16 zero bytes, all eight track pointers 0x0000. It must be
+    // REFUSED rather than converted into a sequence with no tracks - an empty sequence would fail
+    // encode() later, and a caller cannot tell the two apart from a note count alone.
+    {
+      const auto empty = akseq::codec::snes::decodeSnesSongToFf7(romBytes, 0, options);
+      check(!empty.ok(), "the empty catalog entry (song 0) must not convert");
+      if (!empty.ok()) {
+        check(empty.error.code == akseq::base::Code::NoSequence,
+              "the empty catalog entry fails with NoSequence, not " +
+                  std::string(akseq::base::codeName(empty.error.code)));
+      }
     }
 
     for (const Expectation& row : expectations()) {
@@ -632,6 +781,122 @@ int main() {
               std::string("ROM song ") + std::to_string(row.song) +
                   ": the ROM and SPC paths encode to different bytes");
       }
+    }
+  }
+
+  // --- 9. The VGMTrans cross-check ---------------------------------------------------------------
+  //
+  // The defect this task exists for was found by comparing against VGMTrans' own per-track note
+  // export, so the comparison is part of the suite now. The CSVs are produced by
+  //     scratch\vgmtrans-recon\build-cli\src\ui\cli\Release\vgmtrans-cli.exe -o <outdir> "<song>.spc"
+  // and are read from scratch/ when present; the Prelude's track 5 is pinned by constants above so
+  // the regression is caught even without them.
+  //
+  // COMPARISON RULE. Our stream must be a PREFIX of VGMTrans' for every track: same onset tick, same
+  // key, same span (our note duration plus the deltas of the ties that follow it, which is VGMTrans'
+  // own merge convention). VGMTrans unrolls an infinite loop one extra iteration in the arpeggio
+  // tracks (512 notes where we emit 256 plus FF7 0xC8/0xC9 with 256 passes), so its stream can be
+  // LONGER; it must never differ, and ours must never be the longer one.
+  {
+    std::printf("  \n");
+    const std::filesystem::path csvDirs[] = {"scratch/vgmtrans-recon/out",
+                                             "../scratch/vgmtrans-recon/out"};
+    const char* const kSongs[] = {"The Prelude", "Red Wings", "Fight 1"};
+    int songsCompared = 0;
+    for (const char* songName : kSongs) {
+      std::filesystem::path csvPath;
+      for (const auto& dir : csvDirs) {
+        const std::filesystem::path candidate = dir / (std::string(songName) + ".notes.csv");
+        if (std::filesystem::exists(candidate)) {
+          csvPath = candidate;
+          break;
+        }
+      }
+      if (csvPath.empty()) continue;
+
+      std::filesystem::path spcPath;
+      std::error_code ec;
+      for (const auto& entry : std::filesystem::directory_iterator(spcDir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.find(songName) != std::string::npos && name.size() > 4 &&
+            name.compare(name.size() - 4, 4, ".spc") == 0) {
+          spcPath = entry.path();
+          break;
+        }
+      }
+      if (spcPath.empty()) continue;
+
+      std::map<int, std::vector<VgmTransNote>> byTrack;
+      {
+        std::ifstream in(csvPath);
+        std::string line;
+        std::getline(in, line);  // header: track,index,start_tick,end_tick,duration_ticks,...
+        while (std::getline(in, line)) {
+          std::vector<std::string> fields;
+          std::string field;
+          for (char c : line) {
+            if (c == ',') {
+              fields.push_back(field);
+              field.clear();
+            } else {
+              field.push_back(c);
+            }
+          }
+          fields.push_back(field);
+          if (fields.size() < 7) continue;
+          byTrack[std::stoi(fields[0])].push_back(VgmTransNote{
+              std::stoi(fields[2]), std::stoi(fields[6]), std::stoi(fields[4])});
+        }
+      }
+      if (byTrack.empty()) continue;
+
+      const std::vector<std::uint8_t> bytes = loadFile(spcPath);
+      const auto song = akseq::codec::snes::decodeSpcSong(bytes);
+      const auto seq = akseq::codec::snes::decodeSpcToFf7(bytes, options);
+      if (!song.ok() || !seq.ok()) {
+        check(false, std::string(songName) + ": decode failed for the VGMTrans comparison");
+        continue;
+      }
+      ++songsCompared;
+      std::printf("  VGMTrans %s (%s)\n", songName, spcPath.filename().string().c_str());
+      for (std::size_t t = 0; t < seq.value.tracks.size() && t < song.value.tracks.size(); ++t) {
+        const int ff4Index = song.value.tracks[t].index;
+        const auto found = byTrack.find(ff4Index);
+        if (found == byTrack.end()) {
+          check(false, std::string(songName) + " track " + std::to_string(ff4Index) +
+                           ": VGMTrans exported no notes for it");
+          continue;
+        }
+        const auto& theirs = found->second;
+        const std::vector<NoteSpan> ours = noteSpans(seq.value.tracks[t]);
+        check(ours.size() <= theirs.size(),
+              std::string(songName) + " track " + std::to_string(ff4Index) + ": we emit " +
+                  std::to_string(ours.size()) + " note(s) where VGMTrans has " +
+                  std::to_string(theirs.size()));
+        std::printf("    track %d: ours %zu, vgmtrans %zu%s\n", ff4Index, ours.size(), theirs.size(),
+                    theirs.size() > ours.size() ? " (VGMTrans unrolls one extra loop iteration)" : "");
+        const std::size_t common = std::min(ours.size(), theirs.size());
+        for (std::size_t k = 0; k < common; ++k) {
+          if (ours[k].tick != theirs[k].tick || ours[k].key != theirs[k].key ||
+              ours[k].span != theirs[k].span) {
+            check(false, std::string(songName) + " track " + std::to_string(ff4Index) + ": note " +
+                             std::to_string(k) + " is (tick " + std::to_string(ours[k].tick) +
+                             ", key " + std::to_string(ours[k].key) + ", span " +
+                             std::to_string(ours[k].span) + ") and VGMTrans has (tick " +
+                             std::to_string(theirs[k].tick) + ", key " +
+                             std::to_string(theirs[k].key) + ", span " +
+                             std::to_string(theirs[k].span) + ")");
+            break;
+          }
+        }
+      }
+    }
+    if (songsCompared == 0) {
+      std::printf("  *** VGMTrans CSV CHECKS SKIPPED: no export found under "
+                  "scratch/vgmtrans-recon/out ***\n");
+      std::printf("  *** The Prelude track 5 pin still ran; the other songs did not. ***\n");
+    } else {
+      std::printf("  VGMTrans songs compared note for note: %d\n", songsCompared);
     }
   }
 

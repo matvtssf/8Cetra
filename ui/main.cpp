@@ -36,6 +36,24 @@ int main(int argc, char** argv) {
                                   QStringLiteral("Folder of .minipsf songs to list."),
                                   QStringLiteral("path"));
   parser.addOption(folderOption);
+  // THE FF4 SIDE, on the command line. Without these the SNES import could only be reached by two file
+  // dialogs and a modal that exec()s, so no script could exercise the application path at all - and the
+  // two real defects of the previous round lived in exactly that unexercised seam. `--snes-song` implies
+  // accepting the scorer's suggestions rather than opening the modal, because a script cannot click one.
+  QCommandLineOption romOption(QStringLiteral("rom"),
+                               QStringLiteral("Open a Final Fantasy IV / FF2us ROM and list its songs."),
+                               QStringLiteral("path"));
+  parser.addOption(romOption);
+  QCommandLineOption snesSongOption(QStringLiteral("snes-song"),
+                                    QStringLiteral("Import ROM song N (0-based), auto-mapping the "
+                                                   "instruments with the name scorer."),
+                                    QStringLiteral("N"));
+  parser.addOption(snesSongOption);
+  QCommandLineOption replaceBankOption(
+      QStringLiteral("replace-bank"),
+      QStringLiteral("With --snes-song, import through the FF4 sample bank instead of the FF7 one "
+                     "(the modal's Replace Soundbank button)."));
+  parser.addOption(replaceBankOption);
   QCommandLineOption playOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));
   parser.addOption(playOption);
@@ -165,6 +183,29 @@ int main(int argc, char** argv) {
 
   if (parser.isSet(folderOption)) {
     window.setSongFolder(parser.value(folderOption).toStdString());
+  }
+
+  if (parser.isSet(romOption)) {
+    QString romError;
+    if (!window.openSnesRomForCheck(parser.value(romOption).toStdString(), &romError)) {
+      std::fprintf(stderr, "--rom: %s\n", romError.toUtf8().constData());
+      return 1;
+    }
+    std::printf("rom: %s (%zu song(s))\n", parser.value(romOption).toUtf8().constData(),
+                window.snesSongCount());
+    if (parser.isSet(snesSongOption)) {
+      const int index = parser.value(snesSongOption).toInt();
+      QString songError;
+      if (!window.openSnesSongForCheck(index, /*autoMap=*/true, &songError,
+                                       parser.isSet(replaceBankOption))) {
+        std::fprintf(stderr, "--snes-song %d: %s\n", index, songError.toUtf8().constData());
+        return 1;
+      }
+      std::printf("snes-song: %d imported\n", index);
+      // Printed so a script can read the mapping the scorer chose rather than infer it from an image.
+      for (const std::string& line : window.snesImportReport()) std::printf("%s\n", line.c_str());
+      std::fflush(stdout);
+    }
   }
 
   const QStringList args = parser.positionalArguments();

@@ -249,6 +249,27 @@ class MainWindow : public QMainWindow {
   // Select a rail tab as if its icon had been clicked, for a headless check.
   void selectRailForCheck(int index);
 
+  // ---- THE FF4 IMPORT, DRIVABLE WITHOUT A MOUSE ------------------------------------------------
+  //
+  // WHY THIS EXISTS. The SNES import is reachable only through two file dialogs and a mapping modal
+  // that exec()s, so no script could ever exercise it: the core reached 190,402 checks while the
+  // application path that calls it was tested by nothing. That gap is exactly where the two real
+  // defects of the previous round lived - the patch map arriving empty, and the Replace Soundbank flag
+  // being read and discarded. A path that cannot be driven cannot be verified, so it is now drivable.
+  //
+  // Open a ROM and populate the song list, as choosing "ROM" in the Open dialog does.
+  bool openSnesRomForCheck(const std::filesystem::path& romPath, QString* error);
+  // Decode and load one song from the open ROM. With `autoMap` true the mapping modal is SKIPPED and the
+  // scorer's own suggestions are used instead - which is both what a script needs and a useful
+  // behaviour in its own right ("stop asking, use your best guess"). With it false this behaves exactly
+  // as a click on the song row does, modal and all.
+  bool openSnesSongForCheck(int songIndex, bool autoMap, QString* error, bool replaceBank = false);
+  // How many songs the open ROM offers, and a printable account of the last import: the song, its shape,
+  // and the instrument mapping the scorer chose with the name and reason behind each row. Printed rather
+  // than inferred from an image, because "which sample did it pick, and why" is the whole question the
+  // mapping feature exists to answer.
+  [[nodiscard]] std::size_t snesSongCount() const { return snesSongs_.size(); }
+  [[nodiscard]] std::vector<std::string> snesImportReport() const;
   // SHOW A DIALOG SO IT CAN BE PHOTOGRAPHED, and return it. A modal reachable only through a menu cannot
   // be inspected, and "verify visual work by looking at it" is a project rule (AGENTS.md 4) - a rule that
   // cannot be followed for dialogs is not a rule. The caller show()s this rather than exec()s it so the
@@ -396,6 +417,11 @@ class MainWindow : public QMainWindow {
   void applyTheme();
   void refreshFromModel();
   void populateSongList();
+  // THE SONG LIST HAS TWO SOURCES. `populateSongList` lists the FOLDER of PlayStation songs;
+  // `populateRomSongList` lists the songs inside an open FF4 ROM. Whichever is open is what the tab must
+  // show, and the tab is repopulated on every rail change — so calling the folder one unconditionally
+  // meant the FF4 songs vanished the moment the user looked at another tab and came back. This picks.
+  void refreshSongList();
   void onSongActivated(int row);
   void onRailChanged(int index);
   // Shows only the Songs tab while no sequence is loaded, and tells the panes that own an empty state. One
@@ -513,6 +539,14 @@ class MainWindow : public QMainWindow {
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
   std::map<int, int> rememberedSnesMapping_;
+  // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
+  // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
+  bool snesAutoMap_ = false;
+  // THE MODAL'S "Replace Soundbank" CHOICE. It used to be set by the dialog and then thrown away, so the
+  // button did nothing an "Apply Mapping" did not. It now selects the bank the import plays through.
+  bool replaceSnesBank_ = false;
+  // One printable line about the bank that was built, for `snesImportReport`.
+  std::string snesBankDetail_;
 
   void openRom(const std::filesystem::path& romPath);
   void populateRomSongList();

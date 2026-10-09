@@ -52,13 +52,16 @@
 #include <vector>
 
 #include "akseq/chip/spu_voice.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
 #include "test_harness.h"
 
 namespace {
 
 using akseq::chip::spu::Ram;
 using akseq::play::AkaoBank;
+namespace akao = akseq::codec::akao;
 
 // The synthetic layout. Both destinations are 8-byte aligned, both sections are 0x10000 bytes (inside
 // the reader's [0x10000, 0x80000] window), and the address ranges OVERLAP - which they must, or a
@@ -877,5 +880,268 @@ int main() {
     }
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // 11. REPLACE SOUNDBANK. The user's words are the acceptance criterion: "when you click 'Replace
+  //     bank' what it actually should do is wipe the FF7 sample bank and replace it with FF4's sample
+  //     bank". Three separate claims are checked here, because "the call returned true" proves none:
+  //
+  //       (a) the SPU RAM the bank was uploaded to holds the FF4 bytes, byte for byte;
+  //       (b) the bank that was there before is GONE from that range, not merged with;
+  //       (c) a Player rendering through the FF4 bank sounds the FF4 SAMPLE - which is the only claim
+  //           the user can actually hear.
+  //
+  //     (a) and (b) mirror the Player's own two upload calls (`uploadPreviewBank` then `bank->upload`,
+  //     player.cpp:236-239) onto a local `Ram`, because the Player's RAM is private and this is the same
+  //     function it calls, in the same order. (c) goes through the real Player, so the bank path is
+  //     exercised end to end rather than only at the RAM.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[11] Replace Soundbank: the FF4 bank replaces the image's bank\n");
+  {
+    const RomChoice replaceRom = findFf4Rom();
+    if (!replaceRom.found) {
+      std::printf("  *** SKIP: NO FF4 ROM FOUND - the replacement checks DID NOT RUN ***\n");
+    } else {
+      const std::vector<std::uint8_t> romBytes = readAllBytes(replaceRom.path);
+      const akseq::play::Ff4Bank built = akseq::play::buildFf4Bank(romBytes, {});
+      AKSEQ_CHECK(built.ok());
+      if (built.ok()) {
+        // The stand-in for "the bank already in SPU RAM": the synthetic image's own bank, found the way
+        // the FF7 bank is found, with its own destination and its own bytes. Using the real FF7 psflib
+        // would add a fixture requirement without adding a claim - what is proven is that the second
+        // upload owns the bytes, and that is true of whatever bank came first.
+        const std::vector<std::uint8_t> previousImage = buildImage({.includeSecondary = false});
+        const std::optional<AkaoBank> previous = AkaoBank::find(previousImage);
+        AKSEQ_CHECK(previous.has_value());
+        if (previous.has_value()) {
+          Ram replaceRam;
+          akseq::play::uploadPreviewBank(replaceRam);
+          previous->upload(replaceRam);
+
+          // The two banks really do overlap, which is what makes this a replacement rather than two
+          // banks side by side. Checked rather than assumed: if they did not overlap, everything below
+          // would pass while proving nothing.
+          const std::uint32_t overlapStart = std::max(previous->spuDest, built.bank.spuDest);
+          const std::uint32_t overlapEnd = std::min(previous->spuDest + previous->sampleSize,
+                                                    built.bank.spuDest + built.bank.sampleSize);
+          std::printf("  overlap      : 0x%05X..0x%05X (%u bytes shared with the bank it replaces)\n",
+                      overlapStart, overlapEnd, overlapEnd - overlapStart);
+          AKSEQ_CHECK(overlapEnd > overlapStart);
+
+          // (a) + (b). Every byte of the FF4 section came from the FF4 bank, and the previous bank's
+          // fill is gone wherever the two disagree. Sampled 0x2000 into the overlap rather than at its
+          // first byte: a section's FIRST SIXTEEN BYTES ARE ZERO by the format's own rule, so the first
+          // byte reads 0 for a reason that has nothing to do with which bank is loaded - which is
+          // exactly what this check said on its first run.
+          AKSEQ_CHECK_EQ(replaceRam.read(overlapStart + 0x2000), kPrimaryFill);
+
+          built.bank.upload(replaceRam);
+          std::size_t wrong = 0;
+          std::size_t survivor = 0;
+          for (std::size_t i = 0; i < built.bank.samples.size(); ++i) {
+            const std::uint8_t got = replaceRam.read(static_cast<std::uint32_t>(built.bank.spuDest + i));
+            if (got != built.bank.samples[i]) ++wrong;
+            if (got == kPrimaryFill && built.bank.samples[i] != kPrimaryFill) ++survivor;
+          }
+          std::printf("  after upload : %zu/%zu bytes differ from the FF4 bank, %zu survived from the "
+                      "bank it replaced\n", wrong, built.bank.samples.size(), survivor);
+          AKSEQ_CHECK_EQ(wrong, 0u);
+          AKSEQ_CHECK_EQ(survivor, 0u);
+
+          // The bytes the voices will actually read decode back to the FF4 samples, read out of RAM
+          // rather than out of the bank, so the upload itself is what is being checked.
+          std::size_t articulationsChecked = 0;
+          for (std::size_t i = 0; i < built.bank.articulations.size(); ++i) {
+            const akseq::play::Ff4BankRow& row = built.rows[i];
+            const std::size_t offset = row.spuStart - built.bank.spuDest;
+            const std::size_t bytes = row.spuSamples / 28u * 16u;
+            std::vector<std::uint8_t> fromRam(bytes, 0);
+            for (std::size_t b = 0; b < bytes; ++b) {
+              fromRam[b] = replaceRam.read(static_cast<std::uint32_t>(built.bank.spuDest + offset + b));
+            }
+            const std::vector<std::int16_t> decoded = akseq::play::decodeSpuAdpcm(fromRam);
+            const std::vector<std::int16_t> expected = akseq::play::resamplePcm(
+                row.brrPcm, 32000.0, 44100.0,
+                row.looped ? static_cast<std::int64_t>(row.sourceLoopSample) : -1, row.looped);
+            double worst = 0.0;
+            const double snr = snrOf(expected, decoded, &worst);
+            if (snr > 18.0) ++articulationsChecked;
+          }
+          std::printf("  from RAM     : %zu/%zu articulation(s) decode back above 18 dB\n",
+                      articulationsChecked, built.bank.articulations.size());
+          AKSEQ_CHECK_EQ(articulationsChecked, built.bank.articulations.size());
+
+          // (c) THE AUDIBLE CLAIM. A one-note sequence at the articulation's own unity key, rendered
+          // through this bank: the output must track the FF4 SAMPLE, and must not track a different
+          // instrument from the same bank. Correlation is scale-free, so the mixer's gains do not
+          // matter, and at the unity key the pitch register is exactly 0x1000 - one source sample per
+          // output sample - so the render is compared at the same indices rather than resampled.
+          std::size_t oboeIndex = built.rows.size();
+          for (std::size_t i = 0; i < built.rows.size(); ++i) {
+            if (built.rows[i].sampleId == 13) oboeIndex = i;  // Oboe: pitched, and a one-shot
+          }
+          AKSEQ_CHECK(oboeIndex < built.rows.size());
+          if (oboeIndex < built.rows.size()) {
+            const akseq::play::Ff4BankRow& oboe = built.rows[oboeIndex];
+            AKSEQ_CHECK(!oboe.looped);
+
+            akao::Sequence seq;
+            seq.ppqn = 48;
+            seq.length = 4096;
+            seq.size = static_cast<std::uint16_t>(4096 - 0x10);
+            akao::Track track;
+            track.offset = 0x20;
+            akao::Event change;
+            change.offset = 0x21;
+            change.opcode = 0xA1;  // ProgramChange
+            change.operandBytes = 1;
+            change.category = akao::Category::Control;
+            change.mnemonic = "ProgramChange";
+            change.tick = 0;
+            change.operand = static_cast<std::int32_t>(oboeIndex);
+            track.events.push_back(change);
+            akao::Event note;
+            note.offset = 0x22;
+            note.opcode = 0x0B;  // a note byte
+            note.operandBytes = 0;
+            note.category = akao::Category::Note;
+            note.mnemonic = "Note";
+            note.tick = 6;
+            note.duration = 4000;
+            note.deltaTime = 4000;
+            note.key = oboe.unityKey;
+            track.events.push_back(note);
+            track.reachedEnd = true;
+            seq.tracks.push_back(std::move(track));
+
+            akseq::play::PlayerOptions options;
+            options.bank = std::make_shared<const AkaoBank>(built.bank);
+            options.loop = false;
+            options.playbackSeconds = 0.4;
+            akseq::play::Player player(seq, options);
+            const std::size_t frames = 17640;  // 0.4 s at 44100
+            std::vector<std::int16_t> pcm(frames * 2, 0);
+            player.render(pcm.data(), frames);
+
+            const std::vector<std::int16_t> expected = akseq::play::resamplePcm(
+                oboe.brrPcm, 32000.0, 44100.0,
+                oboe.looped ? static_cast<std::int64_t>(oboe.sourceLoopSample) : -1, oboe.looped);
+            // A DIFFERENT instrument from the same bank, as the control: if the render correlated just
+            // as well with that one, the measurement would be saying nothing about which sample played.
+            const akseq::play::Ff4BankRow& other = built.rows[oboeIndex == 0 ? 1 : 0];
+            const std::vector<std::int16_t> otherPcm = akseq::play::resamplePcm(
+                other.brrPcm, 32000.0, 44100.0,
+                other.looped ? static_cast<std::int64_t>(other.sourceLoopSample) : -1, other.looped);
+
+            const auto correlation = [](const std::vector<std::int16_t>& a, std::size_t aOffset,
+                                        const std::vector<std::int16_t>& b, std::size_t count) {
+              double sa = 0.0;
+              double sb = 0.0;
+              double sab = 0.0;
+              const std::size_t n = std::min(count, std::min(a.size() - aOffset, b.size()));
+              for (std::size_t i = 0; i < n; ++i) {
+                const double x = static_cast<double>(a[aOffset + i]);
+                const double y = static_cast<double>(b[i]);
+                sa += x * x;
+                sb += y * y;
+                sab += x * y;
+              }
+              return (sa > 0.0 && sb > 0.0) ? sab / std::sqrt(sa * sb) : 0.0;
+            };
+            // A LAG SEARCH, because "the note starts at frameAtTick(6)" is where the tick map says the
+            // cue belongs, not necessarily where the render put the first sample: cues are applied per
+            // render frame. Comparing at a fixed offset measured +0.355 against a control of +0.003 -
+            // the right sample, badly aligned - so the alignment is searched for and reported rather
+            // than guessed at.
+            const std::size_t noteFrame = static_cast<std::size_t>(player.frameAtTick(6));
+            constexpr std::size_t kFrom = 128;
+            constexpr int kMaxLag = 256;
+            std::vector<std::int16_t> left;
+            left.reserve(frames);
+            for (std::size_t f = 0; f < frames; ++f) left.push_back(pcm[f * 2]);
+
+            double bestMatched = -2.0;
+            double bestControl = -2.0;
+            int bestLag = 0;
+            for (int lag = -kMaxLag; lag <= kMaxLag; ++lag) {
+              const long long base = static_cast<long long>(noteFrame) + kFrom + lag;
+              if (base < 0 || static_cast<std::size_t>(base) >= left.size()) continue;
+              const std::size_t start = static_cast<std::size_t>(base);
+              const std::size_t count = std::min({static_cast<std::size_t>(6000),
+                                                  expected.size() - kFrom, left.size() - start});
+              if (count < 1000u) continue;
+              const double m = correlation(left, start, expected, count);
+              if (m > bestMatched) {
+                bestMatched = m;
+                bestLag = lag;
+                bestControl = correlation(left, start, otherPcm, count);
+              }
+            }
+            std::printf("  render vs FF4: note at frame %zu, best lag %+d; correlation with the FF4 Oboe "
+                        "sample %+.3f, with a different instrument from the same bank %+.3f\n",
+                        noteFrame, bestLag, bestMatched, bestControl);
+            AKSEQ_CHECK(bestMatched > 0.90);
+            AKSEQ_CHECK(bestMatched > bestControl + 0.3);
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 12. FF4 ECHO -> PSX REVERB. It lives in this file because the alternative was a new translation
+  //     unit, and because it is the same conversion the rest of this file is about: FF4's hardware on
+  //     the PlayStation side. What is pinned is the MAPPING, not the audio: the numbers here are the
+  //     ones `psfinfo --ff4-echo` prints, so a change to either without the other fails.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[12] FF4 echo -> PSX reverb\n");
+  {
+    const std::span<const akseq::codec::snes::PsxReverbInfo> presets =
+        akseq::codec::snes::psxReverbInfo();
+    AKSEQ_CHECK_EQ(presets.size(), 6u);
+    // Type 0 is Room and `reverbPresetForType(0)` is null, so the candidate list must start at 1 and
+    // must not contain Room: offering an unreachable preset would be offering silence.
+    for (std::size_t i = 0; i < presets.size(); ++i) {
+      AKSEQ_CHECK_EQ(presets[i].type, static_cast<unsigned>(i + 1));
+      AKSEQ_CHECK(presets[i].longestPathMs > presets[i].shortestPathMs);
+      AKSEQ_CHECK(std::string(presets[i].name) != "Room");
+    }
+
+    // THE WET VOLUME, full scale onto full scale. 127 -> 10240 exactly, 0 -> 0, and the raw byte
+    // 70 -> 5644 rather than 70: passing the byte through was the old behaviour and asks for 0.7% wet.
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4EchoToPsx(127, 80.0).depth,
+                   akseq::codec::snes::kFf7ReverbDepthFullWet);
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4EchoToPsx(0, 80.0).depth, 0);
+    const akseq::codec::snes::Ff4EchoMapping prelude = akseq::codec::snes::ff4EchoToPsx(70, 80.0);
+    std::printf("  volume 70/127 -> depth %u of %u; delay 80 ms -> type %u '%s' (longest %.1f ms, "
+                "%+.1f ms)\n", static_cast<unsigned>(prelude.depth),
+                static_cast<unsigned>(akseq::codec::snes::kFf7ReverbDepthFullWet), prelude.reverbType,
+                prelude.presetName, prelude.presetLongestPathMs, prelude.delayErrorMs);
+    AKSEQ_CHECK_EQ(prelude.depth, 5644u);
+    AKSEQ_CHECK_EQ(prelude.reverbType, 6u);
+    AKSEQ_CHECK(std::string(prelude.presetName) == "Half Echo");
+    AKSEQ_CHECK(prelude.delayErrorMs > 0.0);  // the preset's extent is LONGER than the FF4 tap
+
+    // The delay is what picks the preset, and it is monotonic in it: a longer FF4 delay must never
+    // choose a shorter preset.
+    double previousLongest = 0.0;
+    for (const double delay : {3.0, 20.0, 80.0, 200.0, 500.0, 900.0, 1400.0}) {
+      const akseq::codec::snes::Ff4EchoMapping mapped = akseq::codec::snes::ff4EchoToPsx(64, delay);
+      AKSEQ_CHECK(mapped.presetLongestPathMs >= previousLongest);
+      previousLongest = mapped.presetLongestPathMs;
+      AKSEQ_CHECK_EQ(mapped.reverbType, akseq::codec::snes::ff4ReverbTypeForDelay(delay));
+    }
+    // 240 ms - the figure an earlier measurement reported, from reading EON instead of EDL - lands on
+    // Studio Small, and 80 ms - the value EDL actually holds in all 67 snapshots - lands on Half Echo.
+    // Both are asserted so the correction cannot silently revert.
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(240.0), 1u);
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(80.0), 6u);
+
+    // THE TWO DROPS ARE FIELDS, not omissions: a caller reading the struct cannot mistake them for
+    // converted values.
+    AKSEQ_CHECK(!prelude.feedbackConverted);
+    AKSEQ_CHECK(!prelude.firConverted);
+  }
+
   return akseq::chip::test::finish("test_akao_bank_collections");
 }
+

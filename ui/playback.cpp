@@ -149,7 +149,8 @@ void Playback::stopAudio() {
 }
 
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
-                    double playbackSeconds, double fadeSeconds, std::string* error) {
+                    double playbackSeconds, double fadeSeconds, std::string* error,
+                    std::shared_ptr<const akseq::play::AkaoBank> bankOverride) {
   // The device must not be reading while the Player it points at is replaced. Both halves of that
   // guarantee are here: stop first, and keep the old Player alive until this scope ends.
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
@@ -159,13 +160,21 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   bank_.reset();
   image_ = image;
 
-  auto found = akseq::play::AkaoBank::find(image_);
-  if (!found) {
-    if (error) *error = "no Akao bank in this image";
-    status_ = "silent: no bank";
-    return false;
+  // WHICH BANK. An override is a REPLACEMENT: `AkaoBank::find` is skipped entirely, so the FF7 section is
+  // never copied into SPU RAM and there is nothing for the FF4 bank to be overwritten by. Doing this by
+  // omission rather than by comparing destinations is the point - see the header.
+  const bool replaced = bankOverride != nullptr && !bankOverride->empty();
+  if (replaced) {
+    bank_ = std::move(bankOverride);
+  } else {
+    auto found = akseq::play::AkaoBank::find(image_);
+    if (!found) {
+      if (error) *error = "no Akao bank in this image";
+      status_ = "silent: no bank";
+      return false;
+    }
+    bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
   }
-  bank_ = std::make_shared<const akseq::play::AkaoBank>(std::move(*found));
 
   akseq::play::PlayerOptions options;
   options.sampleRate = kSampleRate;
@@ -178,7 +187,17 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.reverbWetPercent = reverbWet_;
 
   player_ = std::make_unique<akseq::play::Player>(seq, options);
-  bankName_ = player_->bankName();
+  // NAMED FOR WHAT IS ACTUALLY PLAYING. `Player::bankName()` answers "FF7 sample bank" whenever it holds
+  // any bank, and it cannot know about an override, so the replacement names itself here instead of
+  // letting the transport claim the FF7 bank is playing when it is not.
+  if (replaced) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "FF4 sample bank (%zu articulation%s)",
+                  bank_->articulationCount(), bank_->articulationCount() == 1 ? "" : "s");
+    bankName_ = name;
+  } else {
+    bankName_ = player_->bankName();
+  }
   // Cached here rather than read through the Player on demand: these are the render thread's fields, and the
   // transport needs them every frame to draw the loop band. Copied once at load, they cannot race and cannot
   // describe a region the audio is not using — they ARE the region the audio is using, taken from the same

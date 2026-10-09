@@ -15,6 +15,7 @@
 #include "akseq/base/sha256.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/akao/akao_encode.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
 // Outside the AKSEQ_NO_CHIP guard: this tool builds without the chip, and the modulation-span analysis
 // has no chip dependency.
 #include "akseq/edit/modulation.h"
@@ -1283,6 +1284,19 @@ void usage() {
       "                                   WAV. ProgramChange N selects articulation N %% count, which is\n"
       "                                   the driver's own rule; it is printed rather than hidden.\n"
       "\n"
+      "FF4 ECHO -> PSX REVERB\n"
+      "  psfinfo --ff4-echo <song.spc> [delayMs]\n"
+      "                                   read one FF4 song's echo TWO ways - the DSP registers the\n"
+      "                                   snapshot carries and the D4/D5 commands in its sequence - and\n"
+      "                                   print what reaches the PlayStation side as a two-column\n"
+      "                                   table: volume -> 0xEA depth, delay -> nearest reverb preset,\n"
+      "                                   feedback and the FIR set -> NOT CONVERTED, with the reason and\n"
+      "                                   the millisecond error. The preset table it chooses from is\n"
+      "                                   printed under it, so the choice can be checked rather than\n"
+      "                                   trusted. The S-DSP echo is one FIR-filtered delay line; the PSX\n"
+      "                                   reverb is a comb/all-pass network, so this is an approximation\n"
+      "                                   and the table says which way it errs.\n"
+      "\n"
       "EDIT (writes to <out>; put it beside the source, because a MiniPSF's `_lib` must sit next to\n"
       "      it and a file that cannot find its library does not load)\n"
       "  psfinfo --transpose <in> <semitones> <out>\n"
@@ -1495,6 +1509,167 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     return 1;
   }
   std::printf("PASS: audio produced\n");
+  return 0;
+}
+
+// =============================================================================
+// FF4 ECHO -> PSX REVERB
+// =============================================================================
+//
+// The user asked for the SNES echo to be converted "to the playstation equivalent ... if possible", and
+// said plainly that he did not know how that would map. This mode is the answer as numbers rather than
+// prose: it reads the echo out of a real FF4 snapshot TWO ways - the DSP registers the driver left behind
+// and the D4/D5 commands in the song's own sequence - and prints, side by side, what reaches the PSX side
+// and what cannot.
+//
+// It is a REPORT, not a converter: `codec::snes::ff4EchoToPsx` is the one function that maps, and this
+// calls it rather than restating its arithmetic, so a reader can check the table against the code.
+//
+// The snapshot is the authority for the registers (a .spc stores the 128 DSP registers at file offset
+// 0x10100); the sequence commands are the authority for the per-song volume, which overrides whatever the
+// driver left in EVOL. Both are printed, because they can disagree and the disagreement is information.
+int ff4EchoReport(const fs::path& path, double delayOverrideMs) {
+  std::vector<std::uint8_t> bytes;
+  if (!readAll(path, bytes)) {
+    std::printf("error: cannot read %s\n", path.string().c_str());
+    return 2;
+  }
+  auto spc = akseq::codec::snes::loadSpc(bytes);
+  if (!spc.ok()) {
+    std::printf("error: %s is not a usable .spc: %s\n", path.string().c_str(),
+                spc.error.detail.c_str());
+    return 2;
+  }
+  const auto& dsp = spc.value.dsp;
+
+  // The S-DSP's register map, as the driver's own writes leave it, and EVERY OFFSET HERE IS THE ONE THE
+  // HARDWARE USES rather than the one that looked plausible:
+  //
+  //   $0D EFB   echo feedback, 7-bit
+  //   $2C EVOL  echo volume, left (signed 8-bit)   $3C right
+  //   $6C FLG   bit 5 set means echo WRITE DISABLED, so echo is ON when the bit is CLEAR
+  //   $6D ESA   echo buffer start page (208 = 0xD000 here)
+  //   $7D EDL   echo delay, LOW NIBBLE ONLY, in 16 ms units
+  //   $0F,$1F,...,$7F  the eight FIR coefficients
+  //
+  // $4D IS EON - the per-voice echo enable mask - and its low nibble is 15 in 37 of the 67 FF4
+  // snapshots, which is very easy to mistake for "EDL 15 = 240 ms". It is not the delay, and reading it
+  // as one is how a measurement said 240 ms when the answer is 80 ms in 67 of 67.
+  const std::uint8_t flg = dsp[0x6C];
+  const std::uint8_t edl = static_cast<std::uint8_t>(dsp[0x7D] & 0x0Fu);
+  const std::uint8_t efb = static_cast<std::uint8_t>(dsp[0x0D] & 0x7Fu);
+  const std::uint8_t evolL = dsp[0x2C];
+  const std::uint8_t evolR = dsp[0x3C];
+  const std::uint8_t esa = dsp[0x6D];
+  const bool echoEnabled = (flg & 0x20u) == 0;  // bit 5 SET disables echo write
+  const double delayMs = edl * 16.0;
+  const double delay = delayOverrideMs > 0.0 ? delayOverrideMs : delayMs;
+
+  std::printf("ff4 echo    : %s\n", path.filename().string().c_str());
+  std::printf("  snapshot  : FLG 0x%02X echo %s, EDL %u = %.1f ms, EFB %u of 127 (%.1f%%), EVOL %u/%u, "
+              "ESA %u, FIR", flg, echoEnabled ? "ENABLED" : "disabled", edl, delayMs, efb,
+              100.0 * static_cast<double>(efb) / 127.0, evolL, evolR, esa);
+  for (int i = 0; i < 8; ++i) std::printf(" %d", static_cast<int>(dsp[0x0F + i * 0x10]));
+  std::printf("\n");
+
+  // The per-song commands. D4 is the echo volume and D5 is (feedback, FIR coefficient-set index); the
+  // same pair the comparison below is made from.
+  auto song = akseq::codec::snes::decodeSpcSong(bytes);
+  if (!song.ok()) {
+    std::printf("error: cannot decode the song in %s: %s\n", path.string().c_str(),
+                song.error.detail.c_str());
+    return 2;
+  }
+  int lastVolume = -1;
+  int lastFeedback = -1;
+  int lastFir = -1;
+  std::size_t d4Count = 0;
+  std::size_t d5Count = 0;
+  std::size_t echoOn = 0;
+  std::size_t echoOff = 0;
+  for (const auto& track : song.value.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode == 0xD4) {
+        ++d4Count;
+        lastVolume = event.raw[0];
+      } else if (event.opcode == 0xD5) {
+        ++d5Count;
+        lastFeedback = event.raw[0];
+        lastFir = event.raw[1];
+      } else if (event.opcode == 0xEA) {
+        ++echoOn;
+      } else if (event.opcode == 0xEB) {
+        ++echoOff;
+      }
+    }
+  }
+  std::printf("  sequence  : D4 x%zu, D5 x%zu, EA (echo on) x%zu, EB (echo off) x%zu\n", d4Count,
+              d5Count, echoOn, echoOff);
+  if (d4Count == 0 && d5Count == 0) {
+    std::printf("              no D4/D5 in this song: the snapshot's registers are the whole story, so "
+                "%.1f ms and EFB %u are what it plays with\n", delay, static_cast<unsigned>(efb));
+  } else {
+    std::printf("              last D4 volume %d, last D5 feedback %d, FIR set %d\n", lastVolume,
+                lastFeedback, lastFir);
+  }
+
+  // THE TWO COLUMNS. Left is FF4, right is what the PSX side can hold. `ff4EchoToPsx` is the function the
+  // converter calls, so this table cannot drift from the conversion.
+  const int volume = lastVolume >= 0 ? lastVolume : static_cast<int>(evolL);
+  const akseq::codec::snes::Ff4EchoMapping mapping =
+      akseq::codec::snes::ff4EchoToPsx(volume, delay);
+  std::printf("\n  %-34s | %s\n", "FF4 (S-DSP echo)", "PSX (8Cetra reverb)");
+  std::printf("  %-34s-+-%s\n", "----------------------------------",
+              "---------------------------------------------------------------");
+  std::printf("  %-34s | 0xEA ReverbDepth %u of %u (%.1f%% wet)\n",
+              ("echo volume " + std::to_string(volume) + "/127 (EVOL)").c_str(),
+              static_cast<unsigned>(mapping.depth),
+              static_cast<unsigned>(akseq::codec::snes::kFf7ReverbDepthFullWet),
+              100.0 * static_cast<double>(mapping.depth) /
+                  static_cast<double>(akseq::codec::snes::kFf7ReverbDepthFullWet));
+  std::printf("  %-34s | NOT CONVERTED - the PSX reverb has no feedback register; the\n",
+              ("echo feedback " + std::to_string(lastFeedback >= 0 ? lastFeedback : efb) +
+               "/127 (EFB)")
+                  .c_str());
+  std::printf("  %-34s |   chosen preset's own comb coefficients fix the decay instead\n", "");
+  if (lastFir >= 0) {
+    // THE FIR IS DROPPED BY TOPOLOGY, BUT HOW MUCH THAT COSTS DEPENDS ON THE SET, and the difference is
+    // large enough to be worth printing rather than glossing. Measured over the 67 FF4 snapshots on this
+    // machine: 65 of them leave [127,0,0,0,0,0,0,0] in the FIR registers, which is not a filter at all -
+    // it is a 127/128 gain on the feedback tap - so for those songs dropping the FIR loses NOTHING. The
+    // other 2 carry a real 8-tap set, and for those the loss is audible.
+    const bool identityFir = dsp[0x0F] != 0 && dsp[0x1F] == 0 && dsp[0x2F] == 0 && dsp[0x3F] == 0 &&
+                             dsp[0x4F] == 0 && dsp[0x5F] == 0 && dsp[0x6F] == 0 && dsp[0x7F] == 0;
+    std::printf("  %-34s | NOT CONVERTED - the PSX reverb has no user filter at all\n",
+                ("FIR set " + std::to_string(lastFir) + " (8 taps)").c_str());
+    std::printf("  %-34s |   %s\n", "",
+                identityFir
+                    ? "this song's set is [N,0,0,0,0,0,0,0]: a gain, not a filter, so nothing is lost"
+                    : "this song's set is a REAL 8-tap filter, so this loss is audible");
+  }
+  std::printf("  %-34s | reverbType %u '%s', longest path %.1f ms (%.1f ms %s)\n",
+              ("echo delay " + std::to_string(static_cast<int>(delay + 0.5)) + " ms (EDL " +
+               std::to_string(edl) + ")")
+                  .c_str(),
+              mapping.reverbType, mapping.presetName, mapping.presetLongestPathMs,
+              std::fabs(mapping.delayErrorMs),
+              mapping.delayErrorMs < 0.0 ? "short of the FF4 delay" : "past the FF4 delay");
+  std::printf("  %-34s |   the mapping is nearest-extent, not equal: one FIR-filtered tap\n", "");
+  std::printf("  %-34s |   against a comb/all-pass network, so the converted echo is %s\n", "",
+              mapping.delayErrorMs < 0.0 ? "TIGHTER than the original" : "LONGER than the original");
+  std::printf("  %-34s | %s\n", "echo enable (FLG bit 5 / EA, EB)",
+              echoEnabled ? "0xC2 ReverbOn (the snapshot has it on)" : "0xC3 ReverbOff");
+
+  // The table the choice is made from, so a reader can see why the nearest preset is the nearest.
+  std::printf("\n  the reachable PSX presets, by their own delay fields\n");
+  std::printf("  %-4s %-14s %10s %10s %12s\n", "type", "name", "shortest", "longest", "vs FF4");
+  for (const auto& preset : akseq::codec::snes::psxReverbInfo()) {
+    std::printf("  %-4u %-14s %8.1f ms %8.1f ms %+10.1f ms%s\n", preset.type, preset.name,
+                preset.shortestPathMs, preset.longestPathMs, preset.longestPathMs - delay,
+                preset.type == mapping.reverbType ? "  <- chosen" : "");
+  }
+  std::printf("\n  Type 0 (Room) is absent because reverbPresetForType(0) returns null: it is not\n"
+              "  reachable in this project, so it is not a candidate.\n");
   return 0;
 }
 
@@ -4587,6 +4762,14 @@ int main(int argc, char** argv) {
       return 2;
     }
     return pianoRoll(fs::path(argv[2]), argc > 3 ? fs::path(argv[3]) : fs::path());
+  }
+  if (arg1 == "--ff4-echo") {
+    if (argc < 3) {
+      std::printf("error: --ff4-echo needs a .spc snapshot [delayMilliseconds]\n");
+      return 2;
+    }
+    const double delayOverride = argc > 3 ? std::strtod(argv[3], nullptr) : 0.0;
+    return ff4EchoReport(fs::path(argv[2]), delayOverride);
   }
   if (arg1 == "--ff4-dump") {
     if (argc < 3) {

@@ -441,7 +441,7 @@ struct CuratedPair {
 
 const CuratedPair kPairs[] = {
     {1, "strings", 48, 42, "strings", false},
-    {2, "guit", 24, 68, "nylon2", false},
+    {2, "guit", 24, 73, "Eguitar", false},
     {3, "piano", 0, 52, "piano", false},
     {4, "harp", 46, 47, "harp", false},
     {5, "organ", 19, 74, "organ", false},
@@ -515,8 +515,25 @@ void testTheSameNameWrittenDifferentlyMatchesTheSame() {
         "an exact name is case-insensitive", normalizeInstrumentName("Rsnare"), "rsnare");
   CHECK(normalizeInstrumentName("per1") == "per 1", "a digit run after a word is its own word",
         normalizeInstrumentName("per1"), "per 1");
-  CHECK(normalizeInstrumentName("B3") == "b3", "but a one-letter word keeps its digit",
-        normalizeInstrumentName("B3"), "b3");
+  // LETTER AND DIGIT ALWAYS SPLIT (task-5). This used to keep "B3" whole so that the organ family key
+  // "b3" still reached it; the family key is gone and the split is the rule, so "b 3" is the answer.
+  CHECK(normalizeInstrumentName("B3") == "b 3", "a letter and a digit are separate words",
+        normalizeInstrumentName("B3"), "b 3");
+  CHECK(normalizeInstrumentName("stringsN") == "strings n", "camel case splits after a lower-case run",
+        normalizeInstrumentName("stringsN"), "strings n");
+  CHECK(normalizeInstrumentName("gSTR") == "g str", "and a lower-to-upper transition splits too",
+        normalizeInstrumentName("gSTR"), "g str");
+  CHECK(normalizeInstrumentName("c1choir") == "c 1 choir", "letter, digit, letter",
+        normalizeInstrumentName("c1choir"), "c 1 choir");
+  // A SINGLE LEADING CAPITAL IS NOT A SPLIT POINT, and that is what keeps "rsnare" an EXACT match for
+  // FF7's "Rsnare": splitting it into {r, snare} would demote the pair to a weaker tier and let FF7's
+  // plain "snare" win instead. The abbreviation tier peels the leading letter during comparison.
+  CHECK(normalizeInstrumentName("Rsnare") == "rsnare", "a leading single capital does not split",
+        normalizeInstrumentName("Rsnare"), "rsnare");
+  CHECK(normalizeInstrumentName("Hstr") == "hstr", "nor does it in an abbreviation",
+        normalizeInstrumentName("Hstr"), "hstr");
+  CHECK(normalizeInstrumentName("Dkick") == "dkick", "the drum D is not stripped by normalisation alone",
+        normalizeInstrumentName("Dkick"), "dkick");
 
   const InstrumentMatch spaced =
       matchInstrumentForName(model, "b piano str", 1, 0, InstrumentKind::Melodic);
@@ -616,11 +633,13 @@ void testGmStillLinksWhenTheNameSaysNothing() {
         kick != nullptr ? std::to_string(kick->program) : "nullptr", "64 kick");
 
   // GM 120..127 IS SOUND EFFECTS, NOT AN INSTRUMENT: FF7's "guitar fret" (patch 120) is a fret squeak
-  // and must not answer a query for a guitar, however well its name matches.
+  // and must not answer a query for a guitar, however well its name matches. Since task-5 the NAME decides
+  // first, so the guitar that answers is the one whose name contains "guitar" (Eguitar, GM 27) rather than
+  // the one whose PATCH matches (nylon2, GM 24) - see the note on the curated table.
   const Instrument* guit = bestInstrumentForName(model, "guit", 24, 0, InstrumentKind::Melodic);
-  CHECK(guit != nullptr && guit->program == 68,
-        "a guitar is found by the guitar family AND the patch, not by the fret-noise patch",
-        guit != nullptr ? std::to_string(guit->program) : "nullptr", "68 nylon2");
+  CHECK(guit != nullptr && guit->program == 73,
+        "a guitar is found by its NAME, not by the fret-noise patch and not by the patch alone",
+        guit != nullptr ? std::to_string(guit->program) : "nullptr", "73 Eguitar");
 }
 
 void testKindInferenceFromANameAndAPatch() {
@@ -655,13 +674,18 @@ void testGuitarIsNotAnsweredByFretNoise() {
   CHECK(withoutPatch != nullptr && withoutPatch->program != 71,
         "a fret squeak does not answer a guitar even with no patch to check it against",
         withoutPatch != nullptr ? std::to_string(withoutPatch->program) : "nullptr", "not 71");
-  CHECK(withoutPatch != nullptr && withoutPatch->program == 27,
-        "with no patch, the guitar family's first member is the answer (steel guitar)",
-        withoutPatch != nullptr ? std::to_string(withoutPatch->program) : "nullptr", "27 steel2");
-  // The penalty is a weight, not a blacklist: a query for the effect itself must still find it.
+  CHECK(withoutPatch != nullptr && withoutPatch->program == 73,
+        "with no patch, the name still decides (Eguitar contains the word guitar)",
+        withoutPatch != nullptr ? std::to_string(withoutPatch->program) : "nullptr", "73 Eguitar");
+  // The exclusion is a last resort, not a blacklist: a query for the effect itself must still find it.
   const Instrument* fret = bestInstrumentForName(model, "guitar fret", 120, 0, InstrumentKind::Melodic);
   CHECK(fret != nullptr && fret->program == 71, "a query for the fret noise itself still finds it",
         fret != nullptr ? std::to_string(fret->program) : "nullptr", "71 guitar fret");
+  // AND SO MUST A QUERY THAT ONLY AN EFFECT CAN ANSWER: "gun" reaches "gun1" (patch 127), which the first
+  // pass excludes and the second pass is allowed to return.
+  const Instrument* gun = bestInstrumentForName(model, "gun", -1, 0, InstrumentKind::Melodic);
+  CHECK(gun != nullptr && gun->program == 7, "a sound effect is still usable as the last resort",
+        gun != nullptr ? std::to_string(gun->program) : "nullptr", "7 gun1");
 }
 
 void testInstrumentJsonIntoAnEmptyModelLeavesNoSamples() {
@@ -692,13 +716,19 @@ void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
   // THE INPUT SIDE, measured on the repository's own file rather than on the table above: one name and one
   // patch per id, read from the INSTRUMENTS, plus a drum flag that agrees with what the name implies. That
   // is the shape the dialog needs, and it is the shape the call site was not producing.
-  const char* path = "FF4SNES/instruments.json";
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    std::printf("instrument_model: SKIP the FF4 input contract: %s is not readable from here\n", path);
+  const char* paths[] = {"FF4SNES/instruments.json", "../FF4SNES/instruments.json",
+                         "../../FF4SNES/instruments.json"};
+  std::string text;
+  for (const char* path : paths) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) continue;
+    text = std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!text.empty()) break;
+  }
+  if (text.empty()) {
+    std::printf("instrument_model: SKIP the FF4 input contract: FF4SNES/instruments.json is not readable\n");
     return;
   }
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   InstrumentModel ff4;
   CHECK(akseq::config::loadInstrumentJson(text, ff4), "FF4SNES/instruments.json loads", "true", "true");
 
@@ -717,6 +747,144 @@ void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
             implied == InstrumentKind::Drum ? "drum" : "melodic");
     }
   }
+}
+
+void testTheRealFf7VocabularyIsReachedByName() {
+  // THE PINS FROM task-5, against the REAL FF7PSF/instruments.json - not a mock. Each row is the FF4 name,
+  // the kind the FF4 data implies, and the FF7 instrument the name must reach.
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+  std::printf("instrument_model: abbreviation pins against %s\n", source.c_str());
+
+  struct Pin {
+    const char* name;
+    int gm;
+    InstrumentKind kind;
+    int minTier;          // 2 = the NAME matched (exact/word/abbreviation); 1 = the family did
+    const int programs[5];  // accepted answers: a family pin names every member the brief listed
+    const char* what;
+  };
+  const Pin pins[] = {
+      // "strings" must reach the string family. Which member is right depends on the rest of the bank; the
+      // point is that an abbreviation ("str", "gSTR", "Hstr") is REACHED by the full word, not skipped.
+      {"strings", 48, InstrumentKind::Melodic, 2, {42, 43, 60, 83, 84}, "the string family"},
+      {"rsnare", 128, InstrumentKind::Drum, 2, {36, -1, -1, -1, -1}, "FF7's drum snare"},
+      {"kick", 128, InstrumentKind::Drum, 2, {64, -1, -1, -1, -1}, "the kick"},
+      {"snare", 128, InstrumentKind::Drum, 2, {66, -1, -1, -1, -1}, "the plain snare"},
+      {"crash", 128, InstrumentKind::Drum, 2, {65, -1, -1, -1, -1}, "the crash"},
+      {"maracas", 128, InstrumentKind::Drum, 2, {82, -1, -1, -1, -1}, "the maracas"},
+      // THESE TWO ARE FAMILY PINS, and saying so is the honest form: FF4's "timbale" is not a spelling of
+      // FF7's "tom", and "phh" is not a spelling of "Chh" - the curated family table is what connects them,
+      // so a family-tier match is the correct and expected answer.
+      {"timbale", 128, InstrumentKind::Drum, 1, {53, -1, -1, -1, -1}, "the tom family's drum"},
+      {"phh", 128, InstrumentKind::Drum, 1, {37, -1, -1, -1, -1}, "the closed hi-hat"},
+  };
+  for (const Pin& pin : pins) {
+    const InstrumentMatch match = matchInstrumentForName(model, pin.name, pin.gm, 0, pin.kind);
+    const int program = match.instrument != nullptr ? match.instrument->program : -1;
+    bool accepted = false;
+    for (const int candidate : pin.programs) {
+      if (candidate >= 0 && candidate == program) accepted = true;
+    }
+    CHECK(accepted, (std::string(pin.name) + " reaches " + pin.what).c_str(), std::to_string(program),
+          std::to_string(pin.programs[0]));
+    CHECK(match.nameTier >= pin.minTier,
+          (std::string(pin.name) + " matched at the expected strength").c_str(),
+          std::to_string(match.nameTier), std::to_string(pin.minTier) + " or better");
+  }
+}
+
+void testTheDrumDPrefixIsHandledAndOnlyForDrums() {
+  // FF7's drum samples carry a D ("Dkick", "DRsnare", "DChh") as a KIND label, not as part of the name.
+  // The repository's fixture carries them without it today, so this test BUILDS the D-prefixed vocabulary
+  // from the REAL data rather than trusting one of the two forms: the same FF4 rows must reach the same
+  // programs either way, and the drum rows must reach the EXACT tier, which is only possible if the strip
+  // happened (without it "kick" against "Dkick" is at best an abbreviation).
+  std::string source;
+  const InstrumentModel plain = ff7Model(&source);
+  InstrumentModel prefixed = plain;
+  for (Instrument& inst : prefixed.instruments) {
+    if (inst.kind != InstrumentKind::Drum || inst.name.empty()) continue;
+    if (inst.name[0] == 'D') continue;  // already named that way
+    inst.name = "D" + inst.name;
+  }
+
+  struct DrumPin {
+    const char* name;
+    int program;
+  };
+  const DrumPin drumPins[] = {
+      {"rsnare", 36}, {"kick", 64}, {"snare", 66}, {"crash", 65}, {"maracas", 82},
+  };
+  for (const DrumPin& pin : drumPins) {
+    const InstrumentMatch withD = matchInstrumentForName(prefixed, pin.name, 128, 0, InstrumentKind::Drum);
+    const int program = withD.instrument != nullptr ? withD.instrument->program : -1;
+    CHECK(program == pin.program,
+          (std::string("with the D prefix, ") + pin.name + " still reaches its drum").c_str(),
+          std::to_string(program), std::to_string(pin.program));
+    CHECK(withD.nameExact, (std::string(pin.name) + " reaches it EXACTLY once the D is stripped").c_str(),
+          withD.nameExact ? "exact" : "weaker", "exact");
+  }
+  // "Dtom"/"DChh"/"Dblock" are reached through the family, since FF4's names for them are different words.
+  const InstrumentMatch tom = matchInstrumentForName(prefixed, "timbale", 128, 0, InstrumentKind::Drum);
+  CHECK(tom.instrument != nullptr && tom.instrument->program == 53,
+        "a drum reached by family still works with the D prefix",
+        tom.instrument != nullptr ? std::to_string(tom.instrument->program) : "nullptr", "53");
+
+  // AND THE STRIP IS FOR DRUMS ONLY. A melodic instrument whose real name starts with D keeps it: the
+  // query "kick" must NOT be an exact match for a melodic "Dkick", while the same name as a DRUM is.
+  InstrumentModel melodicOnly;
+  Instrument melodicD;
+  melodicD.program = 0;
+  melodicD.name = "Dkick";
+  melodicD.kind = InstrumentKind::Melodic;
+  melodicOnly.instruments.push_back(melodicD);
+  const InstrumentMatch melodicMatch =
+      matchInstrumentForName(melodicOnly, "kick", -1, 0, InstrumentKind::Melodic);
+  CHECK(melodicMatch.instrument != nullptr && !melodicMatch.nameExact,
+        "a melodic name starting with D is not stripped", melodicMatch.nameExact ? "exact" : "weaker",
+        "weaker");
+
+  InstrumentModel drumOnly;
+  Instrument drumD;
+  drumD.program = 0;
+  drumD.name = "Dkick";
+  drumD.kind = InstrumentKind::Drum;
+  drumOnly.instruments.push_back(drumD);
+  const InstrumentMatch drumMatch = matchInstrumentForName(drumOnly, "kick", -1, 0, InstrumentKind::Drum);
+  CHECK(drumMatch.instrument != nullptr && drumMatch.nameExact,
+        "the same name as a DRUM is stripped and matches exactly",
+        drumMatch.nameExact ? "exact" : "weaker", "exact");
+}
+
+void testShortAbbreviationsDoNotFireInsideWords() {
+  // THE GUARD THE BRIEF ASKED FOR BY NAME, written as the pair it prevents: "str" must never match
+  // "instrument". The abbreviation rule is anchored at the START of a token (a prefix, or a peeled core
+  // compared for equality or prefix), so a key that appears in the MIDDLE of a word is unreachable - and
+  // this test is what stops a future edit from loosening it into a substring test.
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+  const Instrument* strings = model.instrumentForProgram(42);
+  CHECK(strings != nullptr, "FF7's strings exists", strings != nullptr ? "yes" : "no", "yes");
+  if (strings != nullptr) {
+    CHECK(scoreInstrumentForName(*strings, "instrument", -1, 0, InstrumentKind::Melodic) == 0,
+          "a three-letter abbreviation does not fire inside 'instrument'",
+          std::to_string(scoreInstrumentForName(*strings, "instrument", -1, 0, InstrumentKind::Melodic)),
+          "0");
+    CHECK(scoreInstrumentForName(*strings, "the instrument", -1, 0, InstrumentKind::Melodic) == 0,
+          "nor as a whole word inside a longer name",
+          std::to_string(
+              scoreInstrumentForName(*strings, "the instrument", -1, 0, InstrumentKind::Melodic)),
+          "0");
+    // AND THE POSITIVE HALF, so the guard cannot be satisfied by breaking the feature: "str" DOES reach
+    // the strings family, and it does so by name.
+    CHECK(scoreInstrumentForName(*strings, "str", -1, 0, InstrumentKind::Melodic) > 0,
+          "'str' still reaches strings", "> 0", "> 0");
+  }
+  const Instrument* none =
+      bestInstrumentForName(model, "zzz not an instrument", -1, 0, InstrumentKind::Melodic);
+  CHECK(none == nullptr, "and a whole nonsense name still resolves to nothing",
+        none != nullptr ? std::to_string(none->program) : "nullptr", "nullptr");
 }
 
 }  // namespace
@@ -739,6 +907,9 @@ int main() {
   testGuitarIsNotAnsweredByFretNoise();
   testInstrumentJsonIntoAnEmptyModelLeavesNoSamples();
   testTheFf4DataSatisfiesTheContractTheModalNeeds();
+  testTheRealFf7VocabularyIsReachedByName();
+  testTheDrumDPrefixIsHandledAndOnlyForDrums();
+  testShortAbbreviationsDoNotFireInsideWords();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

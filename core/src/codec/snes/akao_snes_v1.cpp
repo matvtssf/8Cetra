@@ -19,6 +19,8 @@
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 
+#include "akseq/chip/spu_reverb.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -549,6 +551,9 @@ class SongDecoder {
   std::vector<std::string>* diagnostics_;
   std::map<int, std::size_t>* commandCounts_;
   bool convert_ = false;
+  // The echo mapping is one decision for the whole song, so its diagnostic is printed once rather than
+  // once per D4 event - a song may set the volume repeatedly inside a fade.
+  bool echoReported_ = false;
 
   std::vector<std::uint8_t> executed_;
   std::vector<std::int32_t> executedTick4_;
@@ -589,54 +594,70 @@ void SongDecoder::pushFf7(TrackWalk& walk, std::uint8_t opcode, Category categor
 }
 
 std::int32_t SongDecoder::emitNote(TrackWalk& walk, int key, int length, Category category) {
-  // The 15 -> 11 length mapping, with the residual carried into the next note so the timeline does
-  // not drift (see the header). One index per event: it decides the opcode AND the delta.
-  const double exact = static_cast<double>(length) + walk.carry;
-  const int index = ff7LengthIndexNearest(exact);
-  walk.carry = exact - static_cast<double>(deltaTimeTable()[static_cast<std::size_t>(index)]);
-  const std::int32_t delta =
-      static_cast<std::int32_t>(deltaTimeTable()[static_cast<std::size_t>(index)]);
-  const std::int32_t tick = static_cast<std::int32_t>(walk.tick7);
+  // FF7 lacks four of FF4's fifteen lengths, and each of the four is the SUM of two FF7 lengths, so
+  // the note is written as a note plus a tie (a rest as two rests) and the clock advances by the FF4
+  // length EXACTLY. See the header: the previous nearest-with-a-remainder scheme is what made a
+  // 48-tick note come out as 3 ticks and left every later onset three ticks late.
+  //
+  // The remainder is applied only when the split cannot be exact, which with the documented driver
+  // table never happens; it is kept so a future table cannot make the timeline drift without bound.
+  const int wanted = std::max(1, length + static_cast<int>(std::lround(walk.carry)));
+  const Ff7LengthSplit split = splitFf4NoteLength(wanted);
 
-  if (category != Category::Note) {
-    const bool isTie = category == Category::Tie;
-    Event note;
-    note.opcode = static_cast<std::uint8_t>((isTie ? 12 : 13) * 11 + index);
-    note.category = category;
-    note.mnemonic = isTie ? "Tie" : "Rest";
-    note.tick = tick;
-    note.deltaTime = delta;
-    if (isTie) note.duration = std::max<std::int32_t>(delta - 2, 0);
-    walk.ff7->events.push_back(note);
-    return delta;
+  std::int32_t tick = static_cast<std::int32_t>(walk.tick7);
+  std::int32_t emitted = 0;
+  for (int part = 0; part < split.parts; ++part) {
+    const std::size_t index = static_cast<std::size_t>(split.index[part]);
+    const std::int32_t delta = static_cast<std::int32_t>(deltaTimeTable()[index]);
+    // Only the first part carries the event's own kind. The rest are what the format uses to hold a
+    // note longer than one length: a TIE, which the player extends the note by. A rest has no note to
+    // extend, so its second part is a second rest.
+    const Category partCategory =
+        (part == 0) ? category : (category == Category::Rest ? Category::Rest : Category::Tie);
+
+    if (partCategory == Category::Note) {
+      // An absolute key is reproduced exactly: the class is `key % 12` and the octave register is set
+      // to `key / 12`, which is what the FF7 decoder computes as `octave * 12 + op / 11`.
+      const int clampedKey = std::clamp(key, 0, 191);
+      const int octave = clampedKey / 12;
+      // The octave register is written out before the FIRST note of every track, even when it is 0.
+      // Relying on the decoder's implicit initial octave 0 is legal but leaves the stream ambiguous
+      // to every reader that asks "was this note emitted before its octave was known?" - psfinfo
+      // says exactly that ("note(s) decoded before any Octave event"). Three bytes per track buys a
+      // stream whose octave is stated rather than assumed.
+      if (!walk.ff7->sawOctaveEvent || walk.ff7->octave != octave) {
+        const std::array<std::uint8_t, 1> raw{static_cast<std::uint8_t>(octave)};
+        pushFf7(walk, 0xA5, Category::Control, "Octave", tick, raw);
+        walk.ff7->octave = octave;
+        walk.ff7->sawOctaveEvent = true;
+      }
+      Event note;
+      note.opcode = static_cast<std::uint8_t>((clampedKey % 12) * 11 + split.index[part]);
+      note.category = Category::Note;
+      note.mnemonic = "Note";
+      note.tick = tick;
+      note.deltaTime = delta;
+      note.duration = std::max<std::int32_t>(delta - 2, 0);
+      note.key = clampedKey;
+      if (!walk.ff7->sawOctaveEvent) ++walk.ff7->notesBeforeOctave;
+      walk.ff7->events.push_back(note);
+    } else {
+      const bool isTie = partCategory == Category::Tie;
+      Event note;
+      note.opcode = static_cast<std::uint8_t>((isTie ? 12 : 13) * 11 + split.index[part]);
+      note.category = partCategory;
+      note.mnemonic = isTie ? "Tie" : "Rest";
+      note.tick = tick;
+      note.deltaTime = delta;
+      if (isTie) note.duration = std::max<std::int32_t>(delta - 2, 0);
+      walk.ff7->events.push_back(note);
+    }
+    tick += delta;
+    emitted += delta;
   }
 
-  // An absolute key is reproduced exactly: the class is `key % 12` and the octave register is set
-  // to `key / 12`, which is what the FF7 decoder computes as `octave * 12 + op / 11`.
-  const int clampedKey = std::clamp(key, 0, 191);
-  const int octave = clampedKey / 12;
-  // The octave register is written out before the FIRST note of every track, even when it is 0.
-  // Relying on the decoder's implicit initial octave 0 is legal but leaves the stream ambiguous to
-  // every reader that asks "was this note emitted before its octave was known?" - psfinfo says
-  // exactly that ("note(s) decoded before any Octave event"). Three bytes per track buys a stream
-  // whose octave is stated rather than assumed.
-  if (!walk.ff7->sawOctaveEvent || walk.ff7->octave != octave) {
-    const std::array<std::uint8_t, 1> raw{static_cast<std::uint8_t>(octave)};
-    pushFf7(walk, 0xA5, Category::Control, "Octave", tick, raw);
-    walk.ff7->octave = octave;
-    walk.ff7->sawOctaveEvent = true;
-  }
-  Event note;
-  note.opcode = static_cast<std::uint8_t>((clampedKey % 12) * 11 + index);
-  note.category = Category::Note;
-  note.mnemonic = "Note";
-  note.tick = tick;
-  note.deltaTime = delta;
-  note.duration = std::max<std::int32_t>(delta - 2, 0);
-  note.key = clampedKey;
-  if (!walk.ff7->sawOctaveEvent) ++walk.ff7->notesBeforeOctave;
-  walk.ff7->events.push_back(note);
-  return delta;
+  walk.carry = static_cast<double>(wanted - emitted);
+  return emitted;
 }
 
 void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
@@ -676,18 +697,51 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       break;
     }
     case 0xD4: {
-      // 0xEA ReverbDepth is a 16-BIT depth in two operands (player.cpp:986-989), so the FF4 echo
-      // volume becomes the low byte. Emitting it with one operand is a genuine desync: the encoder
-      // lays the next event at opcode+2 while the decoder reads opcode+3, and every later event
-      // shifts by one byte. The round-trip test is what caught that.
-      const std::array<std::uint8_t, 2> raw{args[0], 0};
+      // FF4's ECHO VOLUME (EVOL, 0..127) becomes the PSX reverb depth, FULL SCALE ONTO FULL SCALE.
+      //
+      // 0xEA ReverbDepth is a 16-BIT depth in two operands (player.cpp:1038-1042), so it has to be
+      // written as a pair - emitting it with one operand is a genuine desync, because the encoder lays
+      // the next event at opcode+2 while the decoder reads opcode+3. The round-trip test is what caught
+      // that, and the pair form is kept.
+      //
+      // WHAT CHANGED AND WHY IT MATTERS. The depth used to be the raw byte, `{args[0], 0}`. The player
+      // treats 10240 as full wet (`spu_reverb.h` setDepth, the value every FF7 song writes), so a raw
+      // 0..127 asked for at most 1.2% wet: the echo was converted into nothing audible. The scale here is
+      // EVOL's own full scale onto that one, and the mapped value is reported so it can be checked.
+      const Ff4EchoMapping echo = ff4EchoToPsx(args[0], options_.echoDelayMs);
+      const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(echo.depth & 0xFFu),
+                                            static_cast<std::uint8_t>(echo.depth >> 8)};
       pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
+      char line[288];
+      std::snprintf(line, sizeof(line),
+                    "echo: FF4 D4 volume %u of 127 -> 0xEA depth %u of %u (full scale onto full scale; "
+                    "the raw byte would be %.1f%% wet); reverb type %u '%s' at %.1f ms against the FF4 "
+                    "delay of %.1f ms",
+                    static_cast<unsigned>(args[0]), static_cast<unsigned>(echo.depth),
+                    static_cast<unsigned>(kFf7ReverbDepthFullWet),
+                    100.0 * static_cast<double>(args[0]) / static_cast<double>(kFf7ReverbDepthFullWet),
+                    echo.reverbType, echo.presetName, echo.presetLongestPathMs, options_.echoDelayMs);
+      if (diagnostics_ != nullptr && !echoReported_) {
+        echoReported_ = true;
+        diagnostics_->push_back(line);
+      }
       break;
     }
     case 0xD5: {
-      const std::array<std::uint8_t, 2> raw{args[0], 0};
-      pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
-      tally(operandDropped_, 0xD5, "the echo FIR filter index has no FF7 equivalent");
+      // NEITHER OPERAND IS CONVERTIBLE, and saying so is the whole of this case.
+      //
+      //   * operand 1 is the echo FEEDBACK (EFB). The PSX reverb has no feedback register: the comb and
+      //     wall coefficients inside the chosen preset fix the decay, so there is nowhere to put it.
+      //     The old code wrote it into 0xEA as the reverb DEPTH, which is a different quantity - the wet
+      //     volume - so a feedback of 85 was asking for a wet level of 0.8%, and the FF7 side both lost
+      //     the feedback and mis-set the volume.
+      //   * operand 2 is the FIR coefficient SET index. The S-DSP filters its feedback path through an
+      //     8-tap FIR; the PSX reverb has no user filter at all, so this is dropped by topology rather
+      //     than by choice.
+      tally(operandDropped_, 0xD5,
+            "the echo feedback (EFB) and the FIR coefficient set have no PSX counterpart: the preset's "
+            "own comb coefficients fix the decay and the PSX reverb has no user filter. Only the echo "
+            "volume (D4) reaches the PSX side, as reverb depth");
       break;
     }
     case 0xD6: {
@@ -1202,7 +1256,25 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
   Sequence seq;
   seq.ppqn = kPpqn;
   seq.id = sequenceId;
-  seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  // WHICH PRESET. `options.reverbType` used to be written straight through, and the shell passed 7 -
+  // which `reverbPresetForType` rejects (it returns null for 0 and for anything past the table), so an
+  // imported FF4 song played with NO reverb while FF4 itself has echo on in 66 of 67 snapshots. When
+  // `deriveReverbFromEcho` is set, the preset is chosen from the song's own echo delay instead.
+  if (options.deriveReverbFromEcho) {
+    const Ff4EchoMapping echo = ff4EchoToPsx(0, options.echoDelayMs);
+    seq.reverbType = static_cast<std::uint16_t>(echo.reverbType);
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "reverb header: type %u '%s' chosen from the FF4 echo delay of %.1f ms; the preset's "
+                  "longest path is %.1f ms, %.1f ms %s than the FF4 delay (the PSX reverb is a network, "
+                  "not one tap)",
+                  seq.reverbType, echo.presetName, options.echoDelayMs, echo.presetLongestPathMs,
+                  std::fabs(echo.delayErrorMs),
+                  echo.delayErrorMs < 0.0 ? "shorter" : "longer");
+    song.diagnostics.push_back(line);
+  } else {
+    seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  }
   // A converted sequence does not live inside an image: it is written to a file of its own, so the
   // two "where did this come from" fields are 0 rather than stale.
   seq.offset = 0;
@@ -1367,6 +1439,84 @@ double ff4TempoToBpm(int tempoByte) noexcept {
          (static_cast<double>(tempoByte) / 256.0);
 }
 
+// ---------------------------------------------------------------------------
+// FF4 echo -> PSX reverb
+// ---------------------------------------------------------------------------
+//
+// The two devices are different topologies (see the header), so this is a nearest-neighbour mapping with
+// the error reported, not a conversion. Everything below is derived from the PSX preset table rather than
+// typed in, so it cannot drift away from the presets the player actually runs.
+//
+// UNITS. `spu_reverb.h`'s `offset()` is `value * 4` halfwords, i.e. the address/delay fields are in 8-byte
+// units and one unit is four 16-bit samples. The reverb runs at 22050 Hz in hardware (one step per stereo
+// frame at 44100), so a field of `n` units is `n * 4 / 22050` seconds.
+std::span<const PsxReverbInfo> psxReverbInfo() noexcept {
+  static const std::array<PsxReverbInfo, 6> table = [] {
+    std::array<PsxReverbInfo, 6> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+      // Types 1..6: 0 is Room and is not reachable through reverbPresetForType.
+      const chip::spu::ReverbPreset& preset = chip::spu::kReverbPresets[i + 1];
+      const std::array<std::uint16_t, 16> fields = {
+          preset.mLSAME,  preset.mRSAME,  preset.mLCOMB1, preset.mRCOMB1, preset.mLCOMB2,
+          preset.mRCOMB2, preset.mLDIFF,  preset.mRDIFF,  preset.mLCOMB3, preset.mRCOMB3,
+          preset.mLCOMB4, preset.mRCOMB4, preset.mLAPF1,  preset.mRAPF1,  preset.mLAPF2,
+          preset.mRAPF2};
+      std::uint32_t shortest = 0xFFFFu;
+      std::uint32_t longest = 0;
+      for (const std::uint16_t field : fields) {
+        if (field == 0) continue;  // a zero address is a disabled section, not a zero-length delay
+        shortest = std::min<std::uint32_t>(shortest, field);
+        longest = std::max<std::uint32_t>(longest, field);
+      }
+      const double msPerUnit = 4.0 / 22050.0 * 1000.0;
+      out[i].type = static_cast<unsigned>(i + 1);
+      out[i].name = preset.name;
+      out[i].shortestPathMs = static_cast<double>(shortest) * msPerUnit;
+      out[i].longestPathMs = static_cast<double>(longest) * msPerUnit;
+    }
+    return out;
+  }();
+  return table;
+}
+
+Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept {
+  Ff4EchoMapping mapping;
+
+  // THE WET VOLUME, full scale onto full scale. FF4's EVOL is a 7-bit echo return level and the FF7
+  // depth is compared against 10240 as full wet (`spu_reverb.h` setDepth), so the honest mapping is
+  // 0..127 -> 0..10240. Passing the raw byte through - which is what this converter used to do - asks for
+  // 127/10240 = 1.2% wet, i.e. no audible echo at all.
+  const int volume = std::clamp(echoVolume, 0, 127);
+  const double scaled =
+      static_cast<double>(volume) * static_cast<double>(kFf7ReverbDepthFullWet) / 127.0;
+  mapping.depth = static_cast<std::uint16_t>(std::lround(scaled));
+
+  // THE NEAREST PRESET BY DELAY EXTENT. The FF4 delay is a single tap at `echoDelayMs`; a PSX preset is a
+  // spread of taps whose longest path is its extent. Matching extent to tap is the closest one number can
+  // come to the two topologies, and the residual is reported rather than rounded away.
+  const std::span<const PsxReverbInfo> presets = psxReverbInfo();
+  double bestError = 1.0e18;
+  for (const PsxReverbInfo& preset : presets) {
+    const double error = std::fabs(preset.longestPathMs - echoDelayMs);
+    if (error < bestError) {
+      bestError = error;
+      mapping.reverbType = preset.type;
+      mapping.presetName = preset.name;
+      mapping.presetLongestPathMs = preset.longestPathMs;
+    }
+  }
+  mapping.delayErrorMs = mapping.presetLongestPathMs - echoDelayMs;
+
+  // NOT CONVERTED, and false by construction rather than by omission.
+  mapping.feedbackConverted = false;
+  mapping.firConverted = false;
+  return mapping;
+}
+
+unsigned ff4ReverbTypeForDelay(double echoDelayMs) noexcept {
+  return ff4EchoToPsx(0, echoDelayMs).reverbType;
+}
+
 double ff7BpmForPeriod(std::uint16_t period) noexcept {
   return static_cast<double>(period) * kBpmPerPeriod;
 }
@@ -1395,6 +1545,53 @@ int ff7LengthIndexNearest(double exactTicks) noexcept {
     }
   }
   return best;
+}
+
+Ff7LengthSplit splitFf4NoteLength(int length) noexcept {
+  const auto table = deltaTimeTable();
+  Ff7LengthSplit split;
+  if (length <= 0 || table.empty()) return split;
+
+  // The largest FF7 length that fits, then the remainder as a second part when FF7 has it. Greedy is
+  // exact for every length in the documented FF4 table (144 = 96+48, 72 = 48+24, 64 = 48+16,
+  // 36 = 32+4, everything else is a single part), and the test asserts that for all fifteen.
+  int largest = -1;
+  int smallest = 0;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    if (largest < 0 || table[i] > table[static_cast<std::size_t>(largest)]) largest = static_cast<int>(i);
+    if (table[i] < table[static_cast<std::size_t>(smallest)]) smallest = static_cast<int>(i);
+  }
+  int first = -1;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    if (table[i] <= length && (first < 0 || table[i] > table[static_cast<std::size_t>(first)])) {
+      first = static_cast<int>(i);
+    }
+  }
+  if (first < 0) {
+    // Shorter than every FF7 length: nothing to split, and the caller's remainder absorbs it.
+    split.parts = 1;
+    split.ticks[0] = table[static_cast<std::size_t>(smallest)];
+    split.index[0] = smallest;
+    return split;
+  }
+
+  split.parts = 1;
+  split.ticks[0] = table[static_cast<std::size_t>(first)];
+  split.index[0] = first;
+  const int remainder = length - split.ticks[0];
+  if (remainder == 0) return split;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    if (table[i] == remainder) {
+      split.parts = 2;
+      split.ticks[1] = remainder;
+      split.index[1] = static_cast<int>(i);
+      return split;
+    }
+  }
+  // Not expressible exactly. Unreachable with the FF4 table of docs/24 section 1.2; the caller keeps
+  // the difference in its running remainder and the test asserts the remainder never moves.
+  (void)largest;
+  return split;
 }
 
 // ---------------------------------------------------------------------------
@@ -1494,11 +1691,33 @@ Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
   const Result<SpcFile> spc = loadSpc(spcBytes);
   if (!spc.ok()) return fail<Sequence>(spc.error.code, spc.error.detail, spc.error.offset);
 
+  // THE SNAPSHOT'S OWN ECHO DELAY WINS OVER THE DEFAULT, and it is read from the register the hardware
+  // actually uses.
+  //
+  // EDL is DSP register $7D, low nibble, in 16 ms units. $4D is EON - the per-voice echo ENABLE mask -
+  // and its low nibble is 15 whenever voices 0..3 have echo on, which is 37 of the 67 FF4 snapshots on
+  // this machine. Reading $4D as the delay is therefore a register mix-up that produces a confident
+  // "240 ms" out of an enable mask, and it is recorded here because it was made: measured on all 67
+  // snapshots, EDL is 5 in 67 of 67 - 80 ms - which is also what the user said FF4's echo usually is.
+  SnesConvertOptions effective = options;
+  const std::uint8_t edl = static_cast<std::uint8_t>(spc.value.dsp[0x7D] & 0x0Fu);
+  const double snapshotDelayMs = static_cast<double>(edl) * 16.0;
+  const bool delayFromSnapshot = options.deriveReverbFromEcho && snapshotDelayMs > 0.0;
+  if (delayFromSnapshot) effective.echoDelayMs = snapshotDelayMs;
+
   Sequence seq;
-  Result<Ff4Song> song = decodeAram(spc.value.aram, options, options.songSampleIds,
+  Result<Ff4Song> song = decodeAram(spc.value.aram, effective, options.songSampleIds,
                                     options.songId, &seq);
   if (!song.ok()) return fail<Sequence>(song.error.code, song.error.detail, song.error.offset);
   seq.diagnostics.push_back("SPC title: '" + spc.value.title + "' (the title field at 0x2E)");
+  if (delayFromSnapshot && snapshotDelayMs != options.echoDelayMs) {
+    char line[192];
+    std::snprintf(line, sizeof(line),
+                  "echo delay: %.1f ms from the snapshot's own EDL register ($7D = %u, 16 ms units), "
+                  "not the caller's %.1f ms",
+                  snapshotDelayMs, static_cast<unsigned>(edl), options.echoDelayMs);
+    seq.diagnostics.push_back(line);
+  }
   return ok(std::move(seq));
 }
 
@@ -1512,6 +1731,12 @@ std::string defaultTitleForFf4Song(int songIndex) {
   // docs/24 section 4.1 agree with every one of them. Indices 56-62, 64-66 and 68-70 have no
   // snapshot on this machine, so they keep a neutral name rather than an invented one.
   static const std::map<int, const char*> kTitles = {
+      // Index 0 is the catalog's empty entry, and that is a measurement rather than a convention:
+      // its script pointer resolves to ROM 0x0372EF with a length of 16, those 16 bytes are ALL
+      // ZERO, and all eight track pointers read 0x0000 - there is no music to play and
+      // decodeSnesSongToFf7 refuses it ("no track pointers at ARAM $2000"). It is listed because the
+      // catalog has 70 slots and the UI shows them all, so it needs a label that says what it is.
+      {0, "Empty / Unused"},
       {1, "Prologue"},
       {2, "Long Way to Go"},
       {3, "The Porno Magazine!"},
@@ -1587,10 +1812,25 @@ SnesRomInfo probeSnesRom(std::span<const std::uint8_t> romBytes) {
     info.title.assign(reinterpret_cast<const char*>(clean.data() + 0x7FC0), 21);
   }
 
-  if (info.title.find("FINAL FANTASY 4") == std::string::npos &&
-      info.title.find("FINAL FANTASY 2") == std::string::npos) {
-    return info;
-  }
+  // TWO INDEPENDENT ACCEPTANCE PATHS, DELIBERATELY, because either one alone has a hole.
+  //
+  // The TITLE is what the cartridge says, and both spellings occur in this set: FF4 Japan writes
+  // "FINAL FANTASY 4" and FF2 USA writes "FINAL FANTASY II" - Roman numerals. Accepting only the
+  // Arabic forms rejected the very ROM that the FF4 snapshot set corresponds to (67 of the 70 songs
+  // were decoded from it), a failure a single-ROM test suite cannot see.
+  //
+  // The CRC LIST is the second path and is not redundant: it accepts an image whose title bytes are
+  // damaged or customised by a hack, which no title test can do. Restored after the rewrite had
+  // replaced it with the title test alone.
+  const bool titleMatches =
+      info.title.find("FINAL FANTASY 4") != std::string::npos ||
+      info.title.find("FINAL FANTASY IV") != std::string::npos ||
+      info.title.find("FINAL FANTASY 2") != std::string::npos ||
+      info.title.find("FINAL FANTASY II") != std::string::npos;
+  const bool crcMatches = info.crc32 == 0x21027C5D ||  // Final Fantasy IV  (Japan)
+                          info.crc32 == 0x65D0A825 ||  // Final Fantasy II  (USA)
+                          info.crc32 == 0xCAA15E97 || info.crc32 == 0x23084FCD;
+  if (!titleMatches && !crcMatches) return info;
   info.valid = true;
 
   // MEASURED, not asserted: walk the catalog and count the entries that resolve to a non-empty
