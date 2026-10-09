@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace akseq::play {
@@ -163,5 +164,140 @@ struct AkaoBank {
   [[nodiscard]] std::uint16_t pitchFor(int key, std::size_t articulation,
                                        unsigned outputRate = chip::spu::kSpuNativeRate) const noexcept;
 };
+
+// =============================================================================
+// THE SAMPLE BANK REPLACE METHOD: SNES BRR -> PSX SPU ADPCM -> AkaoBank
+// =============================================================================
+//
+// The question this answers is the user's: "an FF4 song playing back with FF4 instruments on the FF7
+// driver". The FF7 driver's bank is a byte range of SPU RAM plus 0x40-byte articulation records, so
+// replacing the bank means producing those two things from a different console's samples. Nothing else
+// in the player changes: `PlayerOptions::bank` is the whole interface.
+//
+// Three pieces did not exist in this tree and live here because `core/src/chip` owns the DECODER and
+// its header is not this task's to extend:
+//
+//   1. `decodeBrr`  - the SNES S-DSP's 9-byte BRR blocks to 16-bit PCM. A faithful port of
+//      tools/snes_sample_extract.py::decode_brr_stream, filter for filter and shift for shift,
+//      because a port that is merely "close" drifts over a 16,000-sample instrument. The port was
+//      checked against the Python sample for sample on all 22 FF4 instruments and the 7 resident
+//      boot samples (tests/akao_bank_collections.cpp carries the digests).
+//   2. `encodeSpuAdpcm` - the INVERSE of chip/spu_adpcm.h, which only decodes. Per block it searches
+//      all five filters against all thirteen usable shifts and keeps the pair with the lowest
+//      squared error, measured through the decoder's own arithmetic (split-product predictor,
+//      clamped history), so the number it minimizes is the error the hardware will actually have.
+//   3. `resamplePcm` - 32000 Hz (S-DSP) to 44100 Hz (SPU). Blackman-windowed sinc, 16 taps, unity DC
+//      gain, loop-aware reads, and the loop point snapped to a 28-sample block boundary because the
+//      SPU's repeat address is a block address in this project's model. The pitch consequence of
+//      that snap is reported per sample (`loopLengthErrorCents`) rather than hidden.
+//
+// WHAT IS MEASURED, NOT ASSERTED: every encoded sample carries its signal-to-noise ratio in dB,
+// computed by decoding the produced blocks back with chip::spu::decodeBlock and comparing against the
+// PCM that went in. `Ff4BankRow::snrDb` is that number and the test fails below a floor that the
+// measured figures justify.
+
+// One decoded BRR stream. `pcm` stops at the block carrying the end flag, exactly as the hardware
+// does; a stream with no end block decodes to the end of the input.
+struct BrrStream {
+  std::vector<std::int16_t> pcm;
+  std::size_t blocks = 0;   // blocks decoded, including the end-flagged one
+  bool ended = false;       // an end-flagged block was reached
+  // THE LOOP IS THE END BLOCK'S BIT 1, NOT "ANY BLOCK'S BIT 1". Measured on FF4's own data: ten of
+  // the twenty-two instruments carry bit 1 on EVERY block and the other twelve on none, so a decoder
+  // that latched the first loop flag would report a loop for every sample and be unable to tell the
+  // one-shots apart. The hardware reads bit 1 in the end block only, and so does this.
+  bool looped = false;
+};
+
+// Decode BRR blocks (9 bytes each, 16 samples each). Shifts above 12 behave as the S-DSP's documented
+// substitution: `(nibble >> 1) << 12`.
+[[nodiscard]] BrrStream decodeBrr(std::span<const std::uint8_t> brr) noexcept;
+
+// The result of encoding one PCM buffer, with the per-block decisions kept so a caller can report
+// which filters the search chose instead of guessing.
+struct AdpcmBlockInfo {
+  std::uint8_t shift = 0;
+  std::uint8_t filter = 0;
+  double squaredError = 0.0;  // sum over the block's 28 samples, measured through the decoder
+};
+
+struct AdpcmStream {
+  std::vector<std::uint8_t> blocks;  // 16 bytes each
+  std::vector<AdpcmBlockInfo> info;
+  std::size_t sourceSamples = 0;   // samples handed in
+  std::size_t codedSamples = 0;    // info.size() * 28
+  std::size_t loopBlock = 0;       // block carrying the Loop-Start flag
+  bool looped = false;             // the final block carries End|Repeat
+};
+
+// Encode PCM to SPU ADPCM. `pcm` is zero-padded up to a whole 28-sample block. `loopStartSample` is
+// the loop point in source samples, or -1 for a one-shot; it is rounded DOWN to a block boundary and
+// the block carrying it is flagged Loop-Start, while the final block is flagged End|Repeat for a
+// looped stream and End|Mute for a one-shot.
+[[nodiscard]] AdpcmStream encodeSpuAdpcm(std::span<const std::int16_t> pcm,
+                                         std::int64_t loopStartSample = -1);
+
+// Decode a whole encoded stream with the real decoder, ignoring loop flags: the round-trip half of the
+// measurement above. Returns `blocks.size() / 16 * 28` samples.
+[[nodiscard]] std::vector<std::int16_t> decodeSpuAdpcm(std::span<const std::uint8_t> blocks);
+
+// Resample PCM. `loopStart`/`looped` make the reads wrap inside the loop so the seam is continuous; a
+// one-shot clamps at both edges. The output is padded to a whole 28-sample block, and for a looped
+// sample the padding is the loop's own continuation rather than silence.
+[[nodiscard]] std::vector<std::int16_t> resamplePcm(std::span<const std::int16_t> pcm, double fromRate,
+                                                    double toRate, std::int64_t loopStart = -1,
+                                                    bool looped = false);
+
+// One instrument of an FF4-derived bank, with the figures the build actually measured.
+struct Ff4BankRow {
+  int sampleId = 0;    // the ROM's 1-based instrument id
+  std::string name;    // suggested name, from tools/snes_sample_extract.py's table
+  std::size_t brrBytes = 0;
+  std::size_t sourceSamples = 0;  // decoded at 32000 Hz
+  std::size_t sourceLoopSample = 0;  // loop point in 32000 Hz samples; == sourceSamples if one-shot
+  std::size_t spuSamples = 0;     // 28 * blocks at 44100 Hz
+  std::uint32_t spuStart = 0;     // absolute SPU byte address
+  std::uint32_t spuLoop = 0;      // absolute SPU byte address
+  bool looped = false;
+  double snrDb = 0.0;             // encoder round trip, measured through the decoder
+  double worstError = 0.0;        // max |decoded - source| over that round trip, in LSB
+  double loopLengthErrorCents = 0.0;  // the block snap's pitch consequence; 0 for a one-shot
+  int unityKey = 69;
+  int fineTuneCents = 0;
+  // THE BRR DECODE ITSELF, kept rather than discarded because it is the only way to check this
+  // decoder against an independent one sample for sample (tools/snes_sample_extract.py). It is 32 kHz
+  // PCM and nothing in the render path reads it.
+  std::vector<std::int16_t> brrPcm;
+};
+
+// The FF4 bank, the rows that describe it, and why it failed if it did. `error` empty means ok().
+struct Ff4Bank {
+  AkaoBank bank;
+  std::vector<Ff4BankRow> rows;
+  std::string error;
+  // Aggregate over every row, weighted by coded samples: the one number to quote for the encoder.
+  double snrDb = 0.0;
+  [[nodiscard]] bool ok() const noexcept { return error.empty() && !bank.articulations.empty(); }
+};
+
+// Build a bank from an FF4 ROM's instrument sample table. `spc`, when non-empty, must be a 66,152-byte
+// SPC snapshot: the bank is then restricted to the samples that snapshot actually had loaded (found by
+// searching ARAM for each instrument's bytes), which is the exact per-song subset docs/24 section 1.3
+// describes. An empty `spc` builds the full 22-instrument bank.
+[[nodiscard]] Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom,
+                                   std::span<const std::uint8_t> spc);
+
+// The FF4 envelope's release, measured rather than described: key a voice on with the FF4 ADSR fields
+// and return the milliseconds until the level falls below -60 dB (0.1% of full scale). `fields` is the
+// eight-byte form; the returned figure is what the SPU model in chip/spu_adsr.h actually does with
+// them, which is the only claim worth making about a release rate.
+[[nodiscard]] double ff4ReleaseToSilenceMs(unsigned sampleRate = chip::spu::kSpuNativeRate) noexcept;
+
+// The eight ADSR fields an FF4 instrument maps to. Exposed so the test can assert the mapping instead
+// of trusting the builder that writes it.
+[[nodiscard]] std::array<std::uint8_t, 8> ff4AdsrFields() noexcept;
+
+// Read a whole file into memory. False when the file cannot be read.
+[[nodiscard]] bool readFileBytes(const std::string& path, std::vector<std::uint8_t>& out);
 
 }  // namespace akseq::play

@@ -424,7 +424,16 @@ class Player {
     // `OverlayOn` carries the SECONDARY articulation in `a`. The primary is not repeated here: it goes
     // out in the Program cue the same 0xF4 already emits, so this cue only ever opens the second voice.
     // `OverlayBalance` carries the balance, 0..127.
-    OverlayOn, OverlayOff, OverlayBalance,
+    //
+    // Off BEFORE On, and this is the whole reason the feature was still silent in the application after
+    // everything else about it verified. Anxious Heart sends `F5` then `F4 84 83` ON THE SAME TICK - the
+    // off is emitted first, immediately followed by the on - and both land on frame 0. With On ordered
+    // first, the two applied in that order and the layer was armed and then INSTANTLY DISARMED, so the
+    // song sounded five voices while `overlayLayersOpen()` still said 1 and every synthetic test passed.
+    // It is the identical trap documented above for NoteOff/NoteOn: where the pair coincides, the "off"
+    // must be applied first or the "on" is undone in the same frame. The synthetic tests missed it
+    // because they put the F5 at tick 24, which is a case the song never exercises.
+    OverlayOff, OverlayOn, OverlayBalance,
     NoteOff, NoteOn, Volume, Pan, Tempo,
     // Modulation. Appended rather than inserted: the enum order IS the within-frame application
     // order, and the note ordering above it is deliberate and load-bearing.

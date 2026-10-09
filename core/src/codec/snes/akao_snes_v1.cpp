@@ -1,15 +1,47 @@
-// Akao Sequencer — SNES AKAO Version 1 (Final Fantasy IV / FF2us) decoder and converter.
+// Akao Sequencer — SNES AKAO Version 1 (Final Fantasy IV / FF2us) decoder and FF4 -> FF7 converter.
+//
+// The design, the evidence for every constant and every mapping are documented in the header
+// (akseq/codec/snes/akao_snes_v1.h); this file cites docs/24-ff4-snes-akao-reference.md by section.
+//
+// ONE DELIBERATE DEVIATION FROM scratch/rom-probe/ff4spc.py, and it is a bug fix rather than a
+// choice. That reference's `loop_end` handler assigns `cur = tr.lstart[prev]` on the COUNTED path
+// and then falls through to `cur = next_cur` at the bottom of its loop, which overwrites the jump -
+// there is no `continue` there, while its `forever` branch has one. A counted FF4 loop therefore
+// never repeats in that file, and every track containing one takes a different path. Measured on
+// `44 Epilogue (part 1)` (ROM index 53), track 0:
+//
+//     ff4spc.py (dead store)      48 notes,  162 events
+//     ff4ref.py (jumps back)    1786 notes, 3758 events
+//
+// and this implementation produces exactly the 1786/3758 of the independent ROM-side reference
+// scratch/rom-probe/ff4ref.py, which carries a `branched` flag for the same reason. The driver
+// repeats a counted loop while its counter remains, so this file jumps. See the loop_end site.
 
 #include "akseq/codec/snes/akao_snes_v1.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace akseq::codec::snes {
 namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::deltaTimeTable;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::kMaxEventsPerTrack;
+using akseq::codec::akao::kMaxTracks;
+using akseq::codec::akao::kPpqn;
+using akseq::codec::akao::kTrackPointerSize;
+using akseq::codec::akao::kTrackPointerTable;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
 
 using base::Code;
 using base::Error;
@@ -29,47 +61,122 @@ Result<T> ok(T value) {
   return r;
 }
 
-constexpr std::uint32_t kSoundDataBase = 0x024000;
+std::string hex(std::uint32_t value, int width) {
+  static constexpr char kDigits[] = "0123456789ABCDEF";
+  std::string out(static_cast<std::size_t>(width), '0');
+  for (int i = width - 1; i >= 0; --i) {
+    out[static_cast<std::size_t>(i)] = kDigits[value & 0xF];
+    value >>= 4;
+  }
+  return out;
+}
 
-// Standard SNES duration table (at 48 PPQN)
-constexpr std::array<std::uint16_t, 15> kDurationTable = {
+std::string aramText(std::uint32_t address) { return "$" + hex(address, 4); }
+
+// --- documented tables (docs/24 sections 1.2 and 2) -------------------------
+constexpr std::array<std::uint16_t, 15> kNoteLengthsDocumented{
     192, 144, 96, 72, 64, 48, 36, 32, 24, 16, 12, 8, 6, 4, 3};
 
-// Compute CRC32
+// 46 meaningful entries, indexed by `cmd - 0xD2`; the listing in docs/24 section 1.2 ends at
+// command 0xFF (index 45). The driver's own table is read as 48 bytes, exactly as the Python
+// reference reads it, but only the first 46 can be reached by a command byte.
+constexpr std::array<std::uint8_t, 46> kCommandLengthsDocumented{{
+    3, 3, 1, 2, 3, 3, 3, 3,                             // D2..D9
+    1, 1, 1, 1, 1, 1, 1,                                // DA..E0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  // E1..F1
+    3, 3, 2, 3,                                         // F2..F5
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,                       // F6..FF
+}};
+
+constexpr std::array<const char*, 46> kCommandNames{{
+    "TempoFade", "NOP1", "EchoVolume", "EchoFeedbackFIR", "PitchSlideOn", "TremoloOn", "VibratoOn",
+    "PanLfoOnWithDelay", "Octave", "ProgramChange", "VolumeEnvelope", "GainRelease", "DurationRate",
+    "NoiseFreq", "LoopStart", "OctaveUp", "OctaveDown", "NOP", "NOP", "NOP", "PitchSlideOff",
+    "TremoloOff", "VibratoOff", "PanLfoOff", "EchoOn", "EchoOff", "NoiseOn", "NoiseOff",
+    "PitchModOn", "PitchModOff", "LoopEnd", "End", "VolumeFade", "PanFade", "Goto", "LoopBreak",
+    "Unknown0", "End", "End", "End", "End", "End", "End", "End", "End", "End",
+}};
+
+// --- driver-table location patterns (docs/24 section 1.2) -------------------
+// FF4 VCmdExec lives at ARAM $0C71; that address is what lets the ROM path place the driver in the
+// address space it will be read from.
+constexpr std::array<std::uint8_t, 20> kDriverPattern{0xA8, 0xD2, 0x1C, 0xFD, 0xF6, 0xEE, 0x17,
+                                                      0x2D, 0xF6, 0xED, 0x17, 0x2D, 0xDD, 0x5C,
+                                                      0xFD, 0xF6, 0x49, 0x18, 0xF0, 0x0A};
+constexpr std::uint16_t kDriverPatternAram = 0x0C71;
+constexpr std::uint16_t kDriverWindowBegin = 0x0800;  // docs/23:71 - the driver loads here
+constexpr std::uint16_t kDriverWindowEnd = 0x2000;
+// note length: `mov x,#$0f ; mov y,#$00 ; div ya,x ; mov x,$27 ; mov a,$18b1+y`
+constexpr std::array<std::uint8_t, 10> kNoteLengthPattern{0xCD, 0x0F, 0x8D, 0x00, 0x9E,
+                                                          0xF8, 0x27, 0xF6, 0xB1, 0x18};
+// instrument load: `mov $02c1+x,a ; mov y,a ; mov a,$ff00+y ; mov $0300+x,a ; ret`
+constexpr std::array<std::uint8_t, 11> kTuningPattern{0xD5, 0xC1, 0x02, 0xFD, 0xF6, 0x00,
+                                                      0xFF, 0xD5, 0x00, 0x03, 0x6F};
+
+// --- ROM catalog constants (kept from the previous implementation; verified against the ROMs) ---
+constexpr std::uint32_t kSoundDataBase = 0x024000;
+constexpr std::uint32_t kSongCatalogPointer = kSoundDataBase;          // +0x00
+constexpr std::uint32_t kBrrPointerTablePointer = kSoundDataBase + 3;  // +0x03
+constexpr std::uint32_t kSampleManifestPointer = kSoundDataBase + 6;   // +0x06
+constexpr int kRomSongCount = 70;
+constexpr std::size_t kManifestEntries = 16;
+constexpr std::size_t kManifestStride = 32;
+// tools/snes_sample_extract.py enumerates exactly this many BRR instruments (indices 1..22).
+constexpr std::size_t kRomSampleCount = 22;
+
+constexpr int kMaxWalkSteps = 4000000;
+constexpr double kFf4Timer0Freq = 36.0;  // 0x24
+constexpr int kAramSize = 0x10000;
+// The default tempo when a song never sets one. FF4's driver default is not established anywhere
+// on this machine, so this is 120 BPM (period 25800 under the player's own formula) and the choice
+// is recorded in diagnostics rather than hidden.
+constexpr std::uint16_t kDefaultTempoPeriod = 25800;
+
+// --- byte helpers -----------------------------------------------------------
+std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  if (at + 2 > bytes.size()) return 0;
+  return static_cast<std::uint16_t>(bytes[at] | (bytes[at + 1] << 8));
+}
+
+std::uint32_t read24(std::span<const std::uint8_t> bytes, std::size_t at) {
+  if (at + 3 > bytes.size()) return 0;
+  return static_cast<std::uint32_t>(bytes[at]) |
+         (static_cast<std::uint32_t>(bytes[at + 1]) << 8) |
+         (static_cast<std::uint32_t>(bytes[at + 2]) << 16);
+}
+
+bool findPattern(std::span<const std::uint8_t> bytes, std::span<const std::uint8_t> pattern,
+                 std::size_t* at) {
+  if (pattern.empty() || bytes.size() < pattern.size()) return false;
+  const auto found = std::search(bytes.begin(), bytes.end(), pattern.begin(), pattern.end());
+  if (found == bytes.end()) return false;
+  *at = static_cast<std::size_t>(found - bytes.begin());
+  return true;
+}
+
 std::uint32_t calcCrc32(std::span<const std::uint8_t> data) noexcept {
   std::uint32_t crc = 0xFFFFFFFFu;
   for (std::uint8_t b : data) {
     crc ^= b;
     for (int k = 0; k < 8; ++k) {
-      crc = (crc >> 1) ^ (0xEDB88320u & static_cast<std::uint32_t>(-(static_cast<std::int32_t>(crc & 1))));
+      crc = (crc >> 1) ^
+            (0xEDB88320u & static_cast<std::uint32_t>(-(static_cast<std::int32_t>(crc & 1))));
     }
   }
   return ~crc;
 }
 
-std::span<const std::uint8_t> cleanRom(std::span<const std::uint8_t> raw, bool* wasHeadered = nullptr) noexcept {
+std::span<const std::uint8_t> cleanRom(std::span<const std::uint8_t> raw,
+                                       bool* wasHeadered = nullptr) noexcept {
   if (raw.size() % 1024 == 512) {
-    if (wasHeadered) *wasHeadered = true;
+    if (wasHeadered != nullptr) *wasHeadered = true;
     return raw.subspan(512);
   }
-  if (wasHeadered) *wasHeadered = false;
+  if (wasHeadered != nullptr) *wasHeadered = false;
   return raw;
 }
 
-std::uint32_t read24(std::span<const std::uint8_t> rom, std::size_t offset) noexcept {
-  if (offset + 3 > rom.size()) return 0;
-  return static_cast<std::uint32_t>(rom[offset]) |
-         (static_cast<std::uint32_t>(rom[offset + 1]) << 8) |
-         (static_cast<std::uint32_t>(rom[offset + 2]) << 16);
-}
-
-std::uint16_t read16(std::span<const std::uint8_t> rom, std::size_t offset) noexcept {
-  if (offset + 2 > rom.size()) return 0;
-  return static_cast<std::uint16_t>(rom[offset]) |
-         (static_cast<std::uint16_t>(rom[offset + 1]) << 8);
-}
-
-// Convert FF4 SNES 24-bit pointer via Bank $04 mapper function
+// Convert a 24-bit SNES pointer through the bank-$04 mapper the FF4 catalog uses.
 std::uint32_t addPtrOffset(std::uint32_t val) noexcept {
   const std::uint32_t low = val & 0xFF;
   const std::uint32_t midHigh = (val >> 8) & 0xFFFF;
@@ -93,85 +200,1378 @@ std::uint32_t addPtrOffset(std::uint32_t val) noexcept {
   return (bank * 0x8000) + (addr - 0x8000);
 }
 
-}  // namespace
+// --- name matching for the instrument fallback ------------------------------
+std::string normalizedName(const std::string& text) {
+  std::string out;
+  out.reserve(text.size());
+  for (char c : text) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u >= 'A' && u <= 'Z') {
+      out.push_back(static_cast<char>(u - 'A' + 'a'));
+    } else if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9')) {
+      out.push_back(static_cast<char>(u));
+    }
+  }
+  return out;
+}
 
-std::string defaultTitleForFf4Song(int songIndex) {
-  static const char* const kTitles[70] = {
-      "Empty / Unused",                       // 00
-      "The Red Wings",                        // 01
-      "Kingdom Baron",                        // 02
-      "Theme of Love",                        // 03
-      "Prologue",                             // 04
-      "Welcome to Our Town!",                 // 05
-      "Main Theme of Final Fantasy IV",       // 06
-      "Fight 1 (Battle)",                     // 07
-      "Fanfare",                              // 08
-      "Hello! Big Chocobo!",                  // 09
-      "Chocobo-Chocobo",                      // 10
-      "Into the Darkness",                    // 11
-      "Battle 2 (Boss Battle)",               // 12
-      "Bomb Ring",                            // 13
-      "Rydia",                                // 14
-      "Damcyan Castle",                       // 15
-      "Sorrow",                               // 16
-      "Golbez, Clad in Darkness",             // 17
-      "Fabul",                                // 18
-      "Canon",                                // 19
-      "Samba de Chocobo",                     // 20
-      "The Prelude",                          // 21
-      "Troian Beauty",                        // 22
-      "Mount Ordeals",                        // 23
-      "Fabula Nova / Suspicion",              // 24
-      "Airship",                              // 25
-      "Toroia Castle",                        // 26
-      "Tower of Bab-il",                      // 27
-      "Somewhere in the World",               // 28
-      "Land of Dwarves",                      // 29
-      "King Giott's Castle",                  // 30
-      "Dancing Calbrena",                     // 31
-      "Tower of Zot",                         // 32
-      "The Airship Enter / Red Wings Reprise",// 33
-      "Melody of Lute",                       // 34
-      "Surprise!",                            // 35
-      "Lunar Whale",                          // 36
-      "The Lunar Path",                       // 37
-      "Giant's Dungeon",                      // 38
-      "Within the Giant",                     // 39
-      "The Decisive Battle",                  // 40
-      "Final Battle",                         // 41
-      "Epilogue I",                           // 42
-      "Epilogue II",                          // 43
-      "Ending Theme",                         // 44
-      "Palom & Porom",                        // 45
-      "Battle with the Four Fiends",          // 46
-      "Chocobo Forest",                       // 47
-      "The Origin",                           // 48
-      "Baron Assault",                        // 49
-      "Mystic Quest / Ambient 1",             // 50
-      "Ambient 2",                            // 51
-      "Ambient 3",                            // 52
-      "Ending Suite Part 1",                  // 53
-      "Ending Suite Part 2",                  // 54
-      "Ending Suite Part 3",                  // 55
-      "Inn Fanfare",                          // 56
-      "Victory Fanfare",                      // 57
-      "Item Acquired",                        // 58
-      "Short Jingle 1",                       // 59
-      "Short Jingle 2",                       // 60
-      "Short Jingle 3",                       // 61
-      "Fanfare 4",                            // 62
-      "Fanfare 5",                            // 63
-      "Fanfare 6",                            // 64
-      "Sound Cue 1",                          // 65
-      "Sound Cue 2",                          // 66
-      "Sound Cue 3",                          // 67
-      "Sound Cue 4",                          // 68
-      "Sound Cue 5",                          // 69
+std::size_t longestCommonSubstring(const std::string& a, const std::string& b) {
+  std::vector<std::size_t> previous(b.size() + 1, 0);
+  std::vector<std::size_t> current(b.size() + 1, 0);
+  std::size_t best = 0;
+  for (std::size_t i = 1; i <= a.size(); ++i) {
+    for (std::size_t j = 1; j <= b.size(); ++j) {
+      current[j] = (a[i - 1] == b[j - 1]) ? previous[j - 1] + 1 : 0;
+      best = std::max(best, current[j]);
+    }
+    previous.swap(current);
+    std::fill(current.begin(), current.end(), 0);
+  }
+  return best;
+}
+
+std::size_t commonPrefix(const std::string& a, const std::string& b) {
+  const std::size_t limit = std::min(a.size(), b.size());
+  std::size_t n = 0;
+  while (n < limit && a[n] == b[n]) ++n;
+  return n;
+}
+
+// The score floor: below it no candidate is close enough and -1 is returned rather than an
+// arbitrary instrument. Containment is worth 400 and every shared character 20, so "dbass" reaches
+// "Kbass" (a four-character "bass", 80) while "timbale" does not reach "timpani" (a three-character
+// "tim", 60).
+constexpr int kNameScoreFloor = 70;
+
+int scoreNameCandidate(const std::string& wanted, const std::string& candidate) {
+  if (wanted.empty() || candidate.empty()) return 0;
+  if (wanted == candidate) return 1000;
+  int score = 0;
+  if (candidate.find(wanted) != std::string::npos || wanted.find(candidate) != std::string::npos) {
+    const std::size_t shorter = std::min(wanted.size(), candidate.size());
+    const std::size_t longer = std::max(wanted.size(), candidate.size());
+    score += 400 - static_cast<int>(std::min<std::size_t>(longer - shorter, 100));
+  }
+  score +=
+      static_cast<int>(std::min<std::size_t>(longestCommonSubstring(wanted, candidate), 8)) * 20;
+  score += static_cast<int>(std::min<std::size_t>(commonPrefix(wanted, candidate), 8)) * 5;
+  return score;
+}
+
+// --- the FF4 driver's tables, read from the snapshot ------------------------
+struct LocatedTables {
+  Ff4Tables tables;
+  std::vector<std::string> notes;
+};
+
+LocatedTables locateDriverTables(std::span<const std::uint8_t> aram) {
+  LocatedTables out;
+  out.tables.noteLengths.assign(kNoteLengthsDocumented.begin(), kNoteLengthsDocumented.end());
+  out.tables.commandLengths.assign(kCommandLengthsDocumented.begin(),
+                                   kCommandLengthsDocumented.end());
+
+  std::size_t at = 0;
+  if (findPattern(aram, kNoteLengthPattern, &at) && at + 10 <= aram.size()) {
+    const std::uint16_t address = readU16(aram, at + 8);
+    if (static_cast<std::size_t>(address) + static_cast<std::size_t>(kFf4NoteLengthCount) <=
+        aram.size()) {
+      std::vector<std::uint16_t> candidate;
+      candidate.reserve(static_cast<std::size_t>(kFf4NoteLengthCount));
+      for (int i = 0; i < kFf4NoteLengthCount; ++i) {
+        candidate.push_back(aram[address + static_cast<std::size_t>(i)]);
+      }
+      // A false positive would be a plausible-looking run of bytes, so require the shape the
+      // driver's own table has (non-zero, non-increasing) before trusting it over the document.
+      const bool plausible =
+          std::all_of(candidate.begin(), candidate.end(),
+                      [](std::uint16_t v) { return v > 0 && v <= 0xFF; }) &&
+          std::is_sorted(candidate.begin(), candidate.end(),
+                         [](std::uint16_t a, std::uint16_t b) { return a >= b; }) &&
+          candidate.front() >= 32;
+      if (plausible) {
+        out.tables.noteLengthAddress = address;
+        out.tables.noteLengths = std::move(candidate);
+        out.tables.noteLengthFromDriver = true;
+        out.notes.push_back("FF4 note-length table read from the driver at ARAM " + aramText(address) +
+                            " (15 entries)");
+      } else {
+        out.notes.push_back("FF4 note-length pattern found at ARAM " + aramText(address) +
+                            " but the bytes there are not a note-length table; the documented "
+                            "table of docs/24 section 1.2 is used");
+      }
+    }
+  } else {
+    out.notes.push_back("FF4 note-length pattern absent from the snapshot; the documented table of "
+                        "docs/24 section 1.2 is used");
+  }
+
+  at = 0;
+  if (findPattern(aram, kDriverPattern, &at) && at + 20 <= aram.size()) {
+    const std::uint16_t address = readU16(aram, at + 16);
+    if (static_cast<std::size_t>(address) + kFf4CommandLengthCount <= aram.size()) {
+      std::vector<std::uint8_t> candidate;
+      candidate.reserve(kFf4CommandLengthCount);
+      for (int i = 0; i < kFf4CommandLengthCount; ++i) {
+        candidate.push_back(aram[address + static_cast<std::size_t>(i)]);
+      }
+      const bool plausible =
+          std::all_of(candidate.begin(),
+                      candidate.begin() + static_cast<std::ptrdiff_t>(kCommandLengthsDocumented.size()),
+                      [](std::uint8_t v) { return v <= 3; }) &&
+          candidate[0] == 3;  // 0xD2 TempoFade takes three operand bytes
+      if (plausible) {
+        out.tables.commandLengthAddress = address;
+        out.tables.commandLengths.assign(
+            candidate.begin(),
+            candidate.begin() + static_cast<std::ptrdiff_t>(kCommandLengthsDocumented.size()));
+        out.tables.commandLengthFromDriver = true;
+        out.notes.push_back("FF4 VCmd operand-length table read from the driver at ARAM " +
+                            aramText(address) + " (48 bytes, 46 indexed by cmd - 0xD2)");
+      } else {
+        out.notes.push_back("FF4 VCmd pattern found but the operand-length table at ARAM " +
+                            aramText(address) +
+                            " is implausible; the documented table of docs/24 section 1.2 is used");
+      }
+    }
+  } else {
+    out.notes.push_back("FF4 VCmd pattern absent from the snapshot; the documented operand-length "
+                        "table of docs/24 section 1.2 is used");
+  }
+
+  at = 0;
+  if (findPattern(aram, kTuningPattern, &at) && at + 11 <= aram.size()) {
+    out.tables.tuningAddress = readU16(aram, at + 5);
+    out.tables.tuningFromDriver = true;
+    out.notes.push_back("FF4 tuning/sample-number table operand found: ARAM " +
+                        aramText(out.tables.tuningAddress) +
+                        ". Its values are deliberately NOT interpreted: they read as one repeated "
+                        "value in every snapshot here, which is stale state rather than the song's "
+                        "per-sample tuning, and FF4 V1 has no tuning command to map onto 0xD8");
+  } else {
+    out.notes.push_back("FF4 tuning table pattern absent from the snapshot; no tuning address");
+  }
+  return out;
+}
+
+std::uint8_t commandOperandBytes(const Ff4Tables& tables, std::uint8_t opcode) {
+  if (opcode < kFf4FirstCommand) return 0;
+  const std::size_t index = static_cast<std::size_t>(opcode - kFf4FirstCommand);
+  if (index < tables.commandLengths.size()) return tables.commandLengths[index];
+  return 0;
+}
+
+const char* commandName(std::uint8_t opcode) {
+  if (opcode < kFf4FirstCommand) {
+    const int noteIndex = opcode / kFf4NoteIndexCount;
+    if (noteIndex == kFf4TieIndex) return "Tie";
+    if (noteIndex == kFf4RestIndex) return "Rest";
+    return "Note";
+  }
+  const std::size_t index = static_cast<std::size_t>(opcode - kFf4FirstCommand);
+  if (index < kCommandNames.size()) return kCommandNames[index];
+  return "End";
+}
+
+// Resolve the instrument a 0xDB operand selects. There is no hand-written switch of program
+// numbers: the user's mapping is authoritative and, in its absence, the FF7 program whose NAME is
+// closest to the FF4 sample's name is chosen.
+class InstrumentMapper {
+ public:
+  InstrumentMapper(const SnesConvertOptions& options, std::span<const int> manifest,
+                   std::vector<std::string>* diagnostics)
+      : options_(options), diagnostics_(diagnostics), manifest_(manifest.begin(), manifest.end()) {}
+
+  [[nodiscard]] int programFor(std::uint8_t operand) {
+    int sampleId = -1;
+    if (operand >= 0x40) {
+      const std::size_t slot = static_cast<std::size_t>(operand - 0x40);
+      if (slot < manifest_.size() && manifest_[slot] > 0) {
+        sampleId = manifest_[slot];
+      } else {
+        reportOnce("no-manifest:" + std::to_string(slot),
+                   "FF4 0xDB operand " + hex(operand, 2) + " selects instrument slot " +
+                       std::to_string(slot) +
+                       ", which the song's sample manifest does not cover; the raw operand is used "
+                       "as the FF7 program");
+      }
+    } else {
+      sampleId = operand;
+      reportOnce("operand-low",
+                 "FF4 0xDB operands below 0x40 (seen: " + hex(operand, 2) +
+                     ") are treated as sample ids directly; docs/24 section 4 documents only 0x40+n");
+    }
+    if (sampleId < 0) return static_cast<int>(operand);
+
+    const auto mapped = options_.instrumentMapping.find(sampleId);
+    if (mapped != options_.instrumentMapping.end()) {
+      return std::clamp(mapped->second, 0, 127);
+    }
+
+    std::string name;
+    const auto named = options_.ff4SampleNames.find(sampleId);
+    name = (named != options_.ff4SampleNames.end()) ? named->second : ff4SampleName(sampleId);
+    if (!name.empty() && !options_.ff7ProgramNames.empty()) {
+      const int program = closestFf7ProgramForName(options_.ff7ProgramNames, name);
+      if (program >= 0) {
+        reportOnce("name:" + std::to_string(sampleId),
+                   "sample " + std::to_string(sampleId) + " ('" + name +
+                       "') has no explicit mapping; the closest FF7 program by name is " +
+                       std::to_string(program) + " ('" + options_.ff7ProgramNames.at(program) +
+                       "')");
+        return program;
+      }
+      reportOnce("name-miss:" + std::to_string(sampleId),
+                 "sample " + std::to_string(sampleId) + " ('" + name +
+                     "') matches no FF7 program name closely enough; the sample id is used as the "
+                     "program");
+    } else if (options_.ff7ProgramNames.empty()) {
+      reportOnce("no-names",
+                 "no FF7 program names were supplied to the converter, so an unmapped sample id "
+                 "cannot be resolved by name; the sample id is used as the program");
+    }
+    if (sampleId > 127) {
+      reportOnce("identity-range:" + std::to_string(sampleId),
+                 "sample id " + std::to_string(sampleId) +
+                     " is outside 0..127 and cannot be an FF7 program; program 0 is used");
+      return 0;
+    }
+    return sampleId;
+  }
+
+ private:
+  void reportOnce(const std::string& key, const std::string& line) {
+    if (diagnostics_ == nullptr) return;
+    if (!reported_.insert(key).second) return;
+    diagnostics_->push_back(line);
+  }
+
+  const SnesConvertOptions& options_;
+  std::vector<std::string>* diagnostics_;
+  std::vector<int> manifest_;
+  std::set<std::string> reported_;
+};
+
+// --- the FF7 side of one track under construction ---------------------------
+struct Ff7TrackBuild {
+  std::vector<Event> events;
+  int octave = 0;  // the FF7 decoder's octave register starts at 0
+  bool sawOctaveEvent = false;
+  bool emittedTempo = false;
+  bool loopForever = false;
+  std::size_t loopInsertIndex = 0;
+  std::int32_t loopTick = 0;
+  std::int32_t loopEndTick = 0;
+  std::int32_t endTick = 0;
+  std::size_t notesBeforeOctave = 0;
+};
+
+// Everything about one walk that changes as it goes, in one struct, so no state can leak from one
+// track into the next.
+struct TrackWalk {
+  Ff4Track* track = nullptr;
+  Ff7TrackBuild* ff7 = nullptr;  // null when decoding without converting
+  std::int64_t tick4 = 0;
+  std::int64_t tick7 = 0;
+  int octave = kFf4OctaveStart;
+  int transpose = 0;
+  double carry = 0.0;
+  int level = 0;
+  std::array<std::uint16_t, kFf4LoopLevelMax> loopStart{};
+  std::array<std::uint8_t, kFf4LoopLevelMax> loopIncrement{};
+  std::array<std::uint16_t, kFf4LoopLevelMax> loopRemaining{};
+
+  [[nodiscard]] int previousLoopLevel() const {
+    return (level != 0 ? level : kFf4LoopLevelMax) - 1;
+  }
+};
+
+struct DropTally {
+  std::size_t count = 0;
+  std::string reason;
+};
+
+constexpr int kAramAddressLimit = 0x10000;
+
+// The decoder/converter for one ARAM image.
+class SongDecoder {
+ public:
+  SongDecoder(const std::uint8_t* aram, const Ff4Tables& tables, const SnesConvertOptions& options,
+              InstrumentMapper& mapper, std::vector<std::string>* diagnostics,
+              std::map<int, std::size_t>* commandCounts, bool convert)
+      : aram_(aram),
+        tables_(tables),
+        options_(options),
+        mapper_(mapper),
+        diagnostics_(diagnostics),
+        commandCounts_(commandCounts),
+        convert_(convert) {
+    executed_.assign(kAramAddressLimit, 0);
+    executedTick4_.assign(kAramAddressLimit, 0);
+    executedTick7_.assign(kAramAddressLimit, 0);
+    executedIndex_.assign(kAramAddressLimit, 0);
+  }
+
+  void walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track, Ff7TrackBuild* build);
+
+  void reportTallies() {
+    if (diagnostics_ == nullptr) return;
+    auto report = [&](const std::map<int, DropTally>& tallies, const char* verb) {
+      for (const auto& entry : tallies) {
+        diagnostics_->push_back("FF4 " + hex(static_cast<std::uint32_t>(entry.first), 2) + " " +
+                                commandName(static_cast<std::uint8_t>(entry.first)) + " " + verb +
+                                " " + std::to_string(entry.second.count) + " time(s): " +
+                                entry.second.reason);
+      }
+    };
+    report(dropped_, "dropped");
+    report(folded_, "folded");
+    report(operandDropped_, "lost an operand");
+    report(clamped_, "clamped");
+    report(undetermined_, "undetermined");
+  }
+
+ private:
+  void tally(std::map<int, DropTally>& into, int opcode, const std::string& reason) {
+    ++into[opcode].count;
+    into[opcode].reason = reason;
+  }
+
+  std::int32_t emitNote(TrackWalk& walk, int key, int length, Category category);
+  void convertCommand(TrackWalk& walk, std::uint8_t opcode,
+                      const std::array<std::uint8_t, 3>& args);
+  void pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category, const char* mnemonic,
+               std::int64_t tick, std::span<const std::uint8_t> raw);
+
+  const std::uint8_t* aram_;
+  const Ff4Tables& tables_;
+  const SnesConvertOptions& options_;
+  InstrumentMapper& mapper_;
+  std::vector<std::string>* diagnostics_;
+  std::map<int, std::size_t>* commandCounts_;
+  bool convert_ = false;
+
+  std::vector<std::uint8_t> executed_;
+  std::vector<std::int32_t> executedTick4_;
+  std::vector<std::int32_t> executedTick7_;
+  std::vector<std::int32_t> executedIndex_;
+
+  std::map<int, DropTally> dropped_;
+  std::map<int, DropTally> folded_;
+  std::map<int, DropTally> operandDropped_;
+  std::map<int, DropTally> clamped_;
+  std::map<int, DropTally> undetermined_;
+};
+
+void SongDecoder::pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category,
+                          const char* mnemonic, std::int64_t tick,
+                          std::span<const std::uint8_t> raw) {
+  Event e;
+  e.opcode = opcode;
+  e.category = category;
+  e.mnemonic = mnemonic;
+  e.tick = static_cast<std::int32_t>(tick);
+  e.operandBytes = static_cast<std::uint8_t>(raw.size());
+  for (std::size_t i = 0; i < raw.size() && i < e.raw.size(); ++i) e.raw[i] = raw[i];
+  // The same convenience fields the FF7 decoder fills, so a re-decode of the encoded bytes and the
+  // model agree about `operand` / `signedOperand` as well as about the bytes.
+  if (raw.size() == 1) {
+    e.operand = raw[0];
+    e.signedOperand = static_cast<std::int8_t>(raw[0]);
+  } else if (raw.size() == 2) {
+    const std::uint16_t v = static_cast<std::uint16_t>(raw[0] | (raw[1] << 8));
+    e.operand = v;
+    e.signedOperand = static_cast<std::int16_t>(v);
+  } else if (raw.size() == 3) {
+    e.operand = raw[0];
+    e.signedOperand = static_cast<std::int16_t>(raw[1] | (raw[2] << 8));
+  }
+  walk.ff7->events.push_back(e);
+}
+
+std::int32_t SongDecoder::emitNote(TrackWalk& walk, int key, int length, Category category) {
+  // The 15 -> 11 length mapping, with the residual carried into the next note so the timeline does
+  // not drift (see the header). One index per event: it decides the opcode AND the delta.
+  const double exact = static_cast<double>(length) + walk.carry;
+  const int index = ff7LengthIndexNearest(exact);
+  walk.carry = exact - static_cast<double>(deltaTimeTable()[static_cast<std::size_t>(index)]);
+  const std::int32_t delta =
+      static_cast<std::int32_t>(deltaTimeTable()[static_cast<std::size_t>(index)]);
+  const std::int32_t tick = static_cast<std::int32_t>(walk.tick7);
+
+  if (category != Category::Note) {
+    const bool isTie = category == Category::Tie;
+    Event note;
+    note.opcode = static_cast<std::uint8_t>((isTie ? 12 : 13) * 11 + index);
+    note.category = category;
+    note.mnemonic = isTie ? "Tie" : "Rest";
+    note.tick = tick;
+    note.deltaTime = delta;
+    if (isTie) note.duration = std::max<std::int32_t>(delta - 2, 0);
+    walk.ff7->events.push_back(note);
+    return delta;
+  }
+
+  // An absolute key is reproduced exactly: the class is `key % 12` and the octave register is set
+  // to `key / 12`, which is what the FF7 decoder computes as `octave * 12 + op / 11`.
+  const int clampedKey = std::clamp(key, 0, 191);
+  const int octave = clampedKey / 12;
+  // The octave register is written out before the FIRST note of every track, even when it is 0.
+  // Relying on the decoder's implicit initial octave 0 is legal but leaves the stream ambiguous to
+  // every reader that asks "was this note emitted before its octave was known?" - psfinfo says
+  // exactly that ("note(s) decoded before any Octave event"). Three bytes per track buys a stream
+  // whose octave is stated rather than assumed.
+  if (!walk.ff7->sawOctaveEvent || walk.ff7->octave != octave) {
+    const std::array<std::uint8_t, 1> raw{static_cast<std::uint8_t>(octave)};
+    pushFf7(walk, 0xA5, Category::Control, "Octave", tick, raw);
+    walk.ff7->octave = octave;
+    walk.ff7->sawOctaveEvent = true;
+  }
+  Event note;
+  note.opcode = static_cast<std::uint8_t>((clampedKey % 12) * 11 + index);
+  note.category = Category::Note;
+  note.mnemonic = "Note";
+  note.tick = tick;
+  note.deltaTime = delta;
+  note.duration = std::max<std::int32_t>(delta - 2, 0);
+  note.key = clampedKey;
+  if (!walk.ff7->sawOctaveEvent) ++walk.ff7->notesBeforeOctave;
+  walk.ff7->events.push_back(note);
+  return delta;
+}
+
+void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
+                                 const std::array<std::uint8_t, 3>& args) {
+  const std::int64_t tick = walk.tick7;
+  auto push0 = [&](std::uint8_t code, Category category, const char* name) {
+    pushFf7(walk, code, category, name, tick, std::span<const std::uint8_t>{});
+  };
+  auto push1 = [&](std::uint8_t code, Category category, const char* name, std::uint8_t a) {
+    const std::array<std::uint8_t, 1> raw{a};
+    pushFf7(walk, code, category, name, tick, raw);
   };
 
-  if (songIndex >= 0 && songIndex < 70) {
-    return kTitles[songIndex];
+  switch (opcode) {
+    case 0xD2: {
+      const int fade = args[0] | (args[1] << 8);
+      const std::uint16_t period = ff7PeriodForBpm(ff4TempoToBpm(args[2]));
+      if (fade == 0) {
+        const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(period & 0xFF),
+                                             static_cast<std::uint8_t>((period >> 8) & 0xFF)};
+        pushFf7(walk, 0xE8, Category::Tempo, "Tempo", tick, raw);
+        walk.ff7->emittedTempo = true;
+      } else {
+        const int limit = std::clamp(fade, 1, 255);
+        if (limit != fade) {
+          tally(clamped_, 0xD2,
+                "the FF4 fade length is 16-bit and 0xE9's length operand is one byte");
+        }
+        const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(limit),
+                                             static_cast<std::uint8_t>(period & 0xFF),
+                                             static_cast<std::uint8_t>((period >> 8) & 0xFF)};
+        pushFf7(walk, 0xE9, Category::Tempo, "TempoFade", tick, raw);
+        tally(folded_, 0xD2,
+              "a tempo fade is 0xE9 (length, period). The FF7 PLAYER applies only 0xE8, so the "
+              "fade's target tempo is not auditioned; it is in the model and the encoder");
+      }
+      break;
+    }
+    case 0xD4: {
+      // 0xEA ReverbDepth is a 16-BIT depth in two operands (player.cpp:986-989), so the FF4 echo
+      // volume becomes the low byte. Emitting it with one operand is a genuine desync: the encoder
+      // lays the next event at opcode+2 while the decoder reads opcode+3, and every later event
+      // shifts by one byte. The round-trip test is what caught that.
+      const std::array<std::uint8_t, 2> raw{args[0], 0};
+      pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
+      break;
+    }
+    case 0xD5: {
+      const std::array<std::uint8_t, 2> raw{args[0], 0};
+      pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
+      tally(operandDropped_, 0xD5, "the echo FIR filter index has no FF7 equivalent");
+      break;
+    }
+    case 0xD6: {
+      const int limit = std::clamp<int>(args[1], 0, 255);
+      if (limit != static_cast<int>(args[1])) {
+        tally(clamped_, 0xD6, "the FF4 pitch-slide length is clamped to 0..255");
+      }
+      const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(limit), args[2]};
+      pushFf7(walk, 0xA4, Category::Control, "PitchSlide", tick, raw);
+      tally(operandDropped_, 0xD6, "the pitch-slide delay has no FF7 equivalent");
+      break;
+    }
+    case 0xD7: {
+      const std::array<std::uint8_t, 3> raw{args[0], args[1], 0};
+      pushFf7(walk, 0xB8, Category::Control, "Tremolo", tick, raw);
+      // 0xB8's third operand is the SHAPE, not the depth (player.cpp:839-846); FF4's third is the
+      // depth, so the depth goes to 0xB9 where the player reads it.
+      push1(0xB9, Category::Control, "TremoloDepth", args[2]);
+      break;
+    }
+    case 0xD8: {
+      const std::array<std::uint8_t, 3> raw{args[0], args[1], 0};
+      pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
+      push1(0xB5, Category::Control, "VibratoDepth", args[2]);
+      break;
+    }
+    case 0xD9: {
+      const std::array<std::uint8_t, 2> raw{args[1], 0};
+      pushFf7(walk, 0xBC, Category::Control, "PanLfo", tick, raw);
+      push1(0xBD, Category::Control, "PanLfoDepth", args[2]);
+      tally(operandDropped_, 0xD9, "the pan-LFO delay has no FF7 equivalent");
+      break;
+    }
+    case 0xDB:
+      push1(0xA1, Category::Control, "ProgramChange",
+            static_cast<std::uint8_t>(mapper_.programFor(args[0])));
+      break;
+    case 0xD3:
+      // NOP1: three operand bytes and no effect. Reported rather than ignored, so the census in
+      // diagnostics accounts for every byte the driver consumed.
+      tally(dropped_, 0xD3, "NOP1 has no FF7 equivalent; its three operand bytes are consumed");
+      break;
+    case 0xDC:
+      tally(dropped_, 0xDC,
+            "VolumeEnvelope selects one of FF4's envelope presets, and that preset table is not "
+            "established anywhere here, so the index cannot be mapped onto FF7's ADSR fields");
+      break;
+    case 0xDE:
+      tally(dropped_, 0xDE,
+            "DurationRate scales the note length by a percentage, which FF7's note encoding has no "
+            "way to express");
+      break;
+    case 0xE3:
+    case 0xE4:
+    case 0xE5:
+      tally(dropped_, opcode, "a no-op with no FF7 equivalent");
+      break;
+    case 0xE6:
+      tally(dropped_, 0xE6, "FF7's 0xA4 PitchSlide is one-shot and has no matching off");
+      break;
+    case 0xDD:
+      push1(0xB2, Category::Control, "AdsrReleaseRate",
+            static_cast<std::uint8_t>(args[0] & 0x7F));
+      break;
+    case 0xDF:
+      push1(0xAC, Category::Control, "NoiseClock", static_cast<std::uint8_t>(args[0] & 0x3F));
+      break;
+    case 0xE7:
+      push0(0xBA, Category::Control, "TremoloOff");
+      break;
+    case 0xE8:
+      push0(0xB6, Category::Control, "VibratoOff");
+      break;
+    case 0xE9:
+      push0(0xBE, Category::Control, "PanLfoOff");
+      break;
+    case 0xEA:
+      push0(0xC2, Category::Control, "ReverbOn");
+      break;
+    case 0xEB:
+      push0(0xC3, Category::Control, "ReverbOff");
+      break;
+    case 0xEC:
+      push0(0xC4, Category::Control, "NoiseOn");
+      break;
+    case 0xED:
+      push0(0xC5, Category::Control, "NoiseOff");
+      break;
+    case 0xEE:
+      push0(0xC6, Category::Control, "PitchModOn");
+      break;
+    case 0xEF:
+      push0(0xC7, Category::Control, "PitchModOff");
+      break;
+    case 0xF2: {
+      const int fade = args[0] | (args[1] << 8);
+      const int volume = (args[2] >> 1) & 0x7F;  // the reference decoder's own conversion
+      if (fade == 0) {
+        push1(0xA3, Category::Control, "Volume", static_cast<std::uint8_t>(volume));
+      } else if (options_.convertSwellsToExpressionFade) {
+        const int limit = std::clamp(fade, 1, 255);
+        if (limit != fade) {
+          tally(clamped_, 0xF2, "the FF4 fade length is 16-bit and 0xA9's length is one byte");
+        }
+        const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(limit),
+                                             static_cast<std::uint8_t>(volume)};
+        pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", tick, raw);
+      } else {
+        tally(dropped_, 0xF2,
+              "a volume fade was dropped because convertSwellsToExpressionFade is off");
+      }
+      break;
+    }
+    case 0xF3: {
+      const int fade = args[0] | (args[1] << 8);
+      // FF4's pan byte spans 0..255 with 128 centred, scaled onto FF7's 0..127.
+      const int pan = (static_cast<int>(args[2]) * 127 + 127) / 255;
+      if (fade == 0) {
+        push1(0xAA, Category::Control, "Pan", static_cast<std::uint8_t>(pan));
+      } else {
+        const int limit = std::clamp(fade, 1, 255);
+        if (limit != fade) {
+          tally(clamped_, 0xF3, "the FF4 fade length is 16-bit and 0xAB's length is one byte");
+        }
+        const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(limit),
+                                             static_cast<std::uint8_t>(pan)};
+        pushFf7(walk, 0xAB, Category::Control, "PanFade", tick, raw);
+      }
+      break;
+    }
+    default:
+      break;
   }
+}
+
+void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track,
+                            Ff7TrackBuild* build) {
+  TrackWalk walk;
+  walk.track = &track;
+  walk.ff7 = build;
+  if (build != nullptr) {
+    build->events.clear();
+    build->octave = 0;
+    build->sawOctaveEvent = false;
+    build->emittedTempo = false;
+    build->loopForever = false;
+    build->loopInsertIndex = 0;
+    build->loopTick = 0;
+    build->loopEndTick = 0;
+    build->endTick = 0;
+    build->notesBeforeOctave = 0;
+  }
+
+  std::fill(executed_.begin(), executed_.end(), static_cast<std::uint8_t>(0));
+  std::fill(executedTick4_.begin(), executedTick4_.end(), 0);
+  std::fill(executedTick7_.begin(), executedTick7_.end(), 0);
+  std::fill(executedIndex_.begin(), executedIndex_.end(), 0);
+
+  std::uint16_t cur = start;
+  for (int step = 0; step < kMaxWalkSteps; ++step) {
+    if (track.events.size() >= kMaxEventsPerTrack) {
+      track.budgetExhausted = true;
+      if (diagnostics_ != nullptr) {
+        diagnostics_->push_back("FF4 track " + std::to_string(trackIndex + 1) + ": stopped after " +
+                                std::to_string(kMaxEventsPerTrack) +
+                                " events without terminating; the rest of the track is not decoded "
+                                "and the conversion is truncated there");
+      }
+      break;
+    }
+
+    const std::uint16_t address = cur;
+    if (!executed_[address]) {
+      executed_[address] = 1;
+      executedTick4_[address] = static_cast<std::int32_t>(walk.tick4);
+      executedTick7_[address] = static_cast<std::int32_t>(walk.tick7);
+      executedIndex_[address] =
+          build == nullptr ? 0 : static_cast<std::int32_t>(build->events.size());
+    }
+
+    const std::uint8_t opcode = aram_[address];
+    cur = static_cast<std::uint16_t>((address + 1) & 0xFFFF);
+    if (commandCounts_ != nullptr) ++(*commandCounts_)[static_cast<int>(opcode)];
+
+    Ff4Event event;
+    event.address = address;
+    event.tick = static_cast<std::int32_t>(walk.tick4);
+    event.opcode = opcode;
+    event.mnemonic = commandName(opcode);
+    bool stop = false;
+
+    if (opcode <= kFf4NoteMaxOpcode) {
+      // docs/24 section 3: noteIndex = opcode / 15, durIndex = opcode % 15.
+      const int durationIndex = opcode % kFf4NoteIndexCount;
+      const int noteIndex = opcode / kFf4NoteIndexCount;
+      const int length =
+          static_cast<int>(tables_.noteLengths[static_cast<std::size_t>(durationIndex)]);
+      // V1 has no slur or legato command, so the reference's slur branch is unreachable and the
+      // sounding length is `length - 2` with a floor of 1.
+      const int sounding = length > 2 ? length - 2 : 1;
+      event.operandBytes = 0;
+      if (noteIndex < 12) {
+        const int key = walk.octave * 12 + noteIndex + walk.transpose;
+        track.notes.push_back(Ff4Note{static_cast<std::int32_t>(walk.tick4), key, sounding});
+        if (build != nullptr) {
+          walk.tick7 += emitNote(walk, key, length, Category::Note);
+        }
+      } else if (noteIndex == kFf4TieIndex) {
+        if (!track.notes.empty()) track.notes.back().duration += sounding;
+        if (build != nullptr) {
+          walk.tick7 += emitNote(walk, -1, length, Category::Tie);
+        }
+      } else {
+        if (build != nullptr) {
+          walk.tick7 += emitNote(walk, -1, length, Category::Rest);
+        }
+      }
+      track.events.push_back(event);
+      walk.tick4 += length;
+      track.endTick = static_cast<std::int32_t>(walk.tick4);
+      continue;
+    }
+
+    const std::uint8_t operands = commandOperandBytes(tables_, opcode);
+    event.operandBytes = operands;
+    std::array<std::uint8_t, 3> args{};
+    for (std::uint8_t i = 0; i < operands; ++i) {
+      args[i] = aram_[static_cast<std::uint16_t>((address + 1u + i) & 0xFFFF)];
+      event.raw[i] = args[i];
+    }
+    const std::uint16_t next = static_cast<std::uint16_t>((address + 1u + operands) & 0xFFFF);
+
+    switch (opcode) {
+      case 0xDA:
+        walk.octave = args[0];
+        tally(folded_, 0xDA,
+              "the octave register is folded into each note's class and Octave event, so the FF7 "
+              "key is the FF4 key exactly rather than approximately");
+        break;
+      case 0xE1:
+        ++walk.octave;
+        tally(folded_, 0xE1, "folded into each note's class and Octave event");
+        break;
+      case 0xE2:
+        --walk.octave;
+        tally(folded_, 0xE2, "folded into each note's class and Octave event");
+        break;
+      case 0xE0: {
+        // E0 count: the driver stores count + 1 when non-zero, so 0 stays 0 (docs/24 section 2.1).
+        std::uint16_t count = args[0];
+        if (count != 0) ++count;
+        walk.loopStart[static_cast<std::size_t>(walk.level)] = next;
+        walk.loopIncrement[static_cast<std::size_t>(walk.level)] = 0;
+        walk.loopRemaining[static_cast<std::size_t>(walk.level)] = count;
+        walk.level = (walk.level + 1) % kFf4LoopLevelMax;
+        tally(folded_, 0xE0,
+              "the loop body is unrolled by the walk and the counted loop is therefore inline in "
+              "the FF7 stream rather than expressed as 0xC8/0xC9");
+        break;
+      }
+      case 0xF0: {
+        const int prev = walk.previousLoopLevel();
+        const std::uint16_t remaining = walk.loopRemaining[static_cast<std::size_t>(prev)];
+        if (remaining == 0) {
+          // Infinite: the driver jumps back forever, so stop here and record the loop point
+          // instead of spinning (docs/24 section 2.1). `stop` ends the WALK - a `break` here would
+          // only leave the switch, and the walk would continue past the jump into whatever follows
+          // the track, which is how an earlier revision produced 471,796-byte conversions.
+          if (build != nullptr) {
+            build->loopForever = true;
+            build->loopInsertIndex = static_cast<std::size_t>(
+                executedIndex_[walk.loopStart[static_cast<std::size_t>(prev)]]);
+            build->loopTick = executedTick7_[walk.loopStart[static_cast<std::size_t>(prev)]];
+            build->loopEndTick = static_cast<std::int32_t>(walk.tick7);
+          }
+          track.loopsForever = true;
+          track.loopAddress = walk.loopStart[static_cast<std::size_t>(prev)];
+          track.loopTick = executedTick4_[track.loopAddress];
+          tally(folded_, 0xF0, "an infinite loop becomes FF7 0xC8 LoopStart / 0xC9 LoopUntil");
+          stop = true;
+          break;
+        }
+        if (remaining - 1 == 0) {
+          walk.level = prev;
+        } else {
+          // DEVIATION, and the reason the walk is right where ff4spc.py is wrong: the driver
+          // jumps back while the counter remains, so this loop repeats (see the file header).
+          walk.loopRemaining[static_cast<std::size_t>(prev)] =
+              static_cast<std::uint16_t>(remaining - 1);
+          cur = walk.loopStart[static_cast<std::size_t>(prev)];
+          track.events.push_back(event);
+          tally(folded_, 0xF0, "a counted loop is unrolled by the walk");
+          continue;
+        }
+        tally(folded_, 0xF0, "a counted loop is unrolled by the walk");
+        break;
+      }
+      case 0xF5: {
+        const int prev = walk.previousLoopLevel();
+        ++walk.loopIncrement[static_cast<std::size_t>(prev)];
+        if (args[0] == walk.loopIncrement[static_cast<std::size_t>(prev)]) {
+          if (walk.loopRemaining[static_cast<std::size_t>(prev)] != 0) {
+            --walk.loopRemaining[static_cast<std::size_t>(prev)];
+            if (walk.loopRemaining[static_cast<std::size_t>(prev)] == 0) walk.level = prev;
+          }
+          const std::uint16_t destination = static_cast<std::uint16_t>(args[1] | (args[2] << 8));
+          if (executed_[destination]) {
+            if (build != nullptr) {
+              build->loopForever = true;
+              build->loopInsertIndex = static_cast<std::size_t>(executedIndex_[destination]);
+              build->loopTick = executedTick7_[destination];
+              build->loopEndTick = static_cast<std::int32_t>(walk.tick7);
+            }
+            track.loopsForever = true;
+            track.loopAddress = destination;
+            track.loopTick = executedTick4_[destination];
+            tally(folded_, 0xF5, "the loop break closes the track's infinite loop");
+            stop = true;
+            break;
+          }
+          cur = destination;
+          track.events.push_back(event);
+          tally(folded_, 0xF5, "the branch destination is followed; no FF7 event is emitted");
+          continue;
+        }
+        tally(folded_, 0xF5, "the branch is not taken on this pass; no FF7 event is emitted");
+        break;
+      }
+      case 0xF4: {
+        const std::uint16_t destination = static_cast<std::uint16_t>(args[0] | (args[1] << 8));
+        if (executed_[destination]) {
+          if (build != nullptr) {
+            build->loopForever = true;
+            build->loopInsertIndex = static_cast<std::size_t>(executedIndex_[destination]);
+            build->loopTick = executedTick7_[destination];
+            build->loopEndTick = static_cast<std::int32_t>(walk.tick7);
+          }
+          track.loopsForever = true;
+          track.loopAddress = destination;
+          track.loopTick = executedTick4_[destination];
+          tally(folded_, 0xF4, "the jump closes the track's infinite loop");
+          stop = true;
+          break;
+        }
+        cur = destination;
+        track.events.push_back(event);
+        tally(folded_, 0xF4, "the destination is followed; no FF7 event is emitted");
+        continue;
+      }
+      case 0xF1:
+      case 0xF7:
+      case 0xF8:
+      case 0xF9:
+      case 0xFA:
+      case 0xFB:
+      case 0xFC:
+      case 0xFD:
+      case 0xFE:
+      case 0xFF:
+        track.reachedEnd = true;
+        stop = true;
+        break;
+      case 0xF6:
+        tally(undetermined_, 0xF6,
+              "a CPU-controlled jump: the reference falls through and so does this walk, which is "
+              "recorded as undetermined rather than left silent");
+        break;
+      default:
+        if (build != nullptr) convertCommand(walk, opcode, args);
+        break;
+    }
+
+    track.events.push_back(event);
+    if (stop) break;
+    cur = next;
+  }
+
+  track.endTick = static_cast<std::int32_t>(walk.tick4);
+  track.octaveAtEnd = walk.octave;
+  track.transpose = walk.transpose;
+
+  if (build == nullptr) return;
+
+  if (build->loopForever) {
+    Event loopStart;
+    loopStart.opcode = 0xC8;
+    loopStart.category = Category::Loop;
+    loopStart.mnemonic = "LoopStart";
+    loopStart.tick = build->loopTick;
+    const std::size_t at = std::min(build->loopInsertIndex, build->events.size());
+    build->events.insert(build->events.begin() + static_cast<std::ptrdiff_t>(at), loopStart);
+
+    Event loopUntil;
+    loopUntil.opcode = 0xC9;
+    loopUntil.operandBytes = 1;
+    loopUntil.raw[0] = 0;  // FF7 reads 0 as 256 passes; the format has no infinite count
+    loopUntil.operand = 0;
+    loopUntil.category = Category::Loop;
+    loopUntil.mnemonic = "LoopUntil";
+    loopUntil.tick = build->loopEndTick;
+    build->events.push_back(loopUntil);
+
+    if (diagnostics_ != nullptr) {
+      diagnostics_->push_back(
+          "FF4 track " + std::to_string(trackIndex + 1) + ": loops forever from ARAM " +
+          aramText(track.loopAddress) + " at FF4 tick " + std::to_string(track.loopTick) +
+          "; converted to FF7 0xC8/0xC9 with 256 passes, because 0xC9's operand 0 means 256 and "
+          "not forever");
+    }
+  }
+
+  Event end;
+  end.opcode = 0xA0;
+  end.category = Category::End;
+  end.mnemonic = "End";
+  end.tick = static_cast<std::int32_t>(walk.tick7);
+  build->events.push_back(end);
+  build->endTick = static_cast<std::int32_t>(walk.tick7);
+}
+
+// Lay the converted tracks out so that every byte of the event region is claimed by exactly one
+// event and `akao::encode()` can reproduce the sequence from the model alone.
+Result<bool> layOutSequence(Sequence& seq) {
+  const std::size_t trackCount = seq.tracks.size();
+  if (trackCount == 0 || trackCount > static_cast<std::size_t>(kMaxTracks)) {
+    return fail<bool>(Code::CorruptHeader, "the converted song has " + std::to_string(trackCount) +
+                                               " track(s), which the FF7 model cannot hold");
+  }
+  std::uint32_t cursor =
+      kTrackPointerTable + static_cast<std::uint32_t>(trackCount) * kTrackPointerSize;
+  for (Track& track : seq.tracks) {
+    track.offset = cursor;
+    for (Event& event : track.events) {
+      event.offset = cursor;
+      cursor += 1u + event.operandBytes;
+    }
+  }
+  if (cursor > 0xFFFFu) {
+    return fail<bool>(Code::EventLimit,
+                      "the converted sequence needs " + std::to_string(cursor) +
+                          " bytes, and the FF7 header's 16-bit size field cannot express more "
+                          "than 65535");
+  }
+  seq.length = cursor;
+  seq.size = static_cast<std::uint16_t>(cursor - 0x10u);
+
+  // Loop points are BYTE offsets within the sequence, so they can only be filled once the layout
+  // above has assigned the offsets.
+  for (Track& track : seq.tracks) {
+    track.reachedEnd = true;
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xC8) {
+        track.loops = true;
+        track.loopPoint = event.offset;
+      } else if (event.opcode == 0xC9) {
+        track.loops = true;
+        track.loopEnd = event.offset;
+      }
+    }
+  }
+  return ok(true);
+}
+
+// Decode one ARAM image. `sequenceOut` non-null asks for the FF7 conversion as well.
+Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvertOptions& options,
+                           std::span<const int> manifest, std::uint16_t sequenceId,
+                           Sequence* sequenceOut) {
+  if (aram.size() != static_cast<std::size_t>(kAramSize)) {
+    return fail<Ff4Song>(Code::TooSmall,
+                         "the decoder needs a full 64 KiB ARAM image, not " +
+                             std::to_string(aram.size()) + " bytes");
+  }
+  const LocatedTables located = locateDriverTables(aram);
+  Ff4Song song;
+  song.tables = located.tables;
+  song.diagnostics = located.notes;
+
+  song.trackPointers.assign(kFf4TrackCount, 0);
+  std::size_t active = 0;
+  for (std::size_t i = 0; i < kFf4TrackCount; ++i) {
+    song.trackPointers[i] = readU16(
+        aram, static_cast<std::size_t>(kFf4SongHeaderAddress) + i * sizeof(std::uint16_t));
+    if (song.trackPointers[i] != 0) ++active;
+  }
+  if (active == 0) {
+    return fail<Ff4Song>(Code::NoSequence,
+                         "no track pointers at ARAM " + aramText(kFf4SongHeaderAddress) +
+                             ": this is not an FF4 song header (docs/24 section 1.1)");
+  }
+
+  InstrumentMapper mapper(options, manifest, &song.diagnostics);
+  SongDecoder decoder(aram.data(), song.tables, options, mapper, &song.diagnostics,
+                      &song.commandCounts, sequenceOut != nullptr);
+  std::array<Ff7TrackBuild, kFf4TrackCount> builds{};
+  std::vector<int> order;
+
+  for (int i = 0; i < static_cast<int>(kFf4TrackCount); ++i) {
+    const std::uint16_t start = song.trackPointers[static_cast<std::size_t>(i)];
+    if (start == 0) continue;
+    Ff4Track track;
+    track.index = i;
+    track.startAddress = start;
+    Ff7TrackBuild* build = sequenceOut != nullptr ? &builds[static_cast<std::size_t>(i)] : nullptr;
+    decoder.walkTrack(i, start, track, build);
+    song.noteCount += track.notes.size();
+    song.tracks.push_back(std::move(track));
+    if (sequenceOut != nullptr) order.push_back(i);
+  }
+  decoder.reportTallies();
+  if (sequenceOut == nullptr) return ok(std::move(song));
+
+  Sequence seq;
+  seq.ppqn = kPpqn;
+  seq.id = sequenceId;
+  seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  // A converted sequence does not live inside an image: it is written to a file of its own, so the
+  // two "where did this come from" fields are 0 rather than stale.
+  seq.offset = 0;
+  seq.vma = 0;
+  if (order.size() >= 32) {
+    return fail<Ff4Song>(Code::CorruptHeader, "too many tracks to encode in trackBits");
+  }
+  seq.trackBits = (1u << order.size()) - 1u;
+
+  bool anyTempo = false;
+  for (int i : order) {
+    Track track;
+    const Ff7TrackBuild& build = builds[static_cast<std::size_t>(i)];
+    track.events = build.events;
+    track.endTick = build.endTick;
+    track.notesBeforeOctave = build.notesBeforeOctave;
+    anyTempo = anyTempo || build.emittedTempo;
+    seq.tracks.push_back(std::move(track));
+  }
+  if (!anyTempo) {
+    Event tempo;
+    tempo.opcode = 0xE8;
+    tempo.operandBytes = 2;
+    tempo.raw[0] = static_cast<std::uint8_t>(kDefaultTempoPeriod & 0xFF);
+    tempo.raw[1] = static_cast<std::uint8_t>((kDefaultTempoPeriod >> 8) & 0xFF);
+    tempo.operand = kDefaultTempoPeriod;
+    tempo.category = Category::Tempo;
+    tempo.mnemonic = "Tempo";
+    tempo.tick = 0;
+    seq.tracks.front().events.insert(seq.tracks.front().events.begin(), tempo);
+    song.diagnostics.push_back(
+        "the song never sets a tempo; 120 BPM (period " + std::to_string(kDefaultTempoPeriod) +
+        ") is used at tick 0 and is a documented default, not a value read from the driver");
+  }
+
+  // THE METER. FF4 V1 has no time-signature command: its songs are 4/4 and the driver never says
+  // so. FF7 encodes the meter as 0xFD TimeSignature (ticksPerBeat, beatsPerMeasure) plus a 0xFE
+  // Measure marker, and tools that identify a sequence as AKAO look for exactly that pair near the
+  // tempo - without it a converted file renders but is not recognised as an AKAO driver. The value
+  // pair (48, 4) and the measure 1 are what the FF7 Prelude itself carries.
+  {
+    bool alreadyHasMeter = false;
+    for (const Track& track : seq.tracks) {
+      for (const Event& event : track.events) {
+        if (event.opcode == 0xFD) alreadyHasMeter = true;
+      }
+    }
+    if (!alreadyHasMeter && !seq.tracks.empty()) {
+      Track& first = seq.tracks.front();
+      std::size_t insertAt = 0;
+      std::int32_t meterTick = 0;
+      for (std::size_t i = 0; i < first.events.size(); ++i) {
+        if (first.events[i].opcode == 0xE8) {
+          insertAt = i + 1;
+          meterTick = first.events[i].tick;
+          break;
+        }
+      }
+      Event signature;
+      signature.opcode = 0xFD;
+      signature.operandBytes = 2;
+      signature.raw[0] = static_cast<std::uint8_t>(kPpqn);
+      signature.raw[1] = 4;
+      signature.operand = kPpqn | (4 << 8);
+      signature.category = Category::Meter;
+      signature.mnemonic = "TimeSignature";
+      signature.tick = meterTick;
+
+      Event measure;
+      measure.opcode = 0xFE;
+      measure.operandBytes = 2;
+      measure.raw[0] = 1;
+      measure.raw[1] = 0;
+      measure.operand = 1;
+      measure.category = Category::Meter;
+      measure.mnemonic = "Measure";
+      measure.tick = meterTick;
+
+      const std::array<Event, 2> meter{signature, measure};
+      first.events.insert(first.events.begin() + static_cast<std::ptrdiff_t>(insertAt),
+                          meter.begin(), meter.end());
+      song.diagnostics.push_back(
+          "FF7 meter: 0xFD TimeSignature (48 ticks per beat, 4 beats per measure) and 0xFE Measure 1 "
+          "at tick " + std::to_string(meterTick) +
+          "; FF4 V1 has no time-signature command, its songs are 4/4, and without this pair a tool "
+          "cannot recognise the sequence as an AKAO driver");
+    }
+  }
+
+  const Result<bool> laid = layOutSequence(seq);
+  if (!laid.ok()) {
+    return fail<Ff4Song>(laid.error.code, laid.error.detail, laid.error.offset);
+  }
+  seq.diagnostics = song.diagnostics;
+  seq.noteCount = song.noteCount;
+  *sequenceOut = std::move(seq);
+  return ok(std::move(song));
+}
+
+// Read the per-song sample manifest from a ROM: 16 little-endian u16, 32 bytes per song.
+std::vector<int> readRomManifest(std::span<const std::uint8_t> rom, int songIndex) {
+  std::vector<int> ids(kManifestEntries, 0);
+  const std::uint32_t base = addPtrOffset(read24(rom, kSampleManifestPointer));
+  if (base == 0) return ids;
+  const std::size_t at = static_cast<std::size_t>(base) + static_cast<std::size_t>(songIndex) *
+                                                             kManifestStride;
+  for (std::size_t i = 0; i < kManifestEntries; ++i) {
+    ids[i] = readU16(rom, at + i * sizeof(std::uint16_t));
+  }
+  return ids;
+}
+
+// Build the ARAM image a ROM song would have had in the SPC700's memory: the sequence window at
+// $2000 and the driver at $0800, so both input paths run through exactly the same decoder.
+Result<bool> buildAramImageFromRom(std::span<const std::uint8_t> rom, const SnesSongEntry& entry,
+                                   std::array<std::uint8_t, kAramSize>& image,
+                                   std::vector<std::string>& diagnostics) {
+  const std::size_t limit = static_cast<std::size_t>(kAramSize - kFf4SongHeaderAddress);
+  const std::size_t length = std::min(entry.length, limit);
+  if (entry.romOffset + length > rom.size()) {
+    return fail<bool>(Code::CorruptHeader,
+                      "song " + std::to_string(entry.index) + " runs past the end of the ROM");
+  }
+  std::memcpy(image.data() + kFf4SongHeaderAddress, rom.data() + entry.romOffset, length);
+
+  std::size_t at = 0;
+  if (findPattern(rom, kDriverPattern, &at)) {
+    const std::int64_t delta = static_cast<std::int64_t>(at) - kDriverPatternAram;
+    for (std::uint32_t address = kDriverWindowBegin; address < kDriverWindowEnd; ++address) {
+      const std::int64_t source = delta + address;
+      if (source >= 0 && source < static_cast<std::int64_t>(rom.size())) {
+        image[address] = rom[static_cast<std::size_t>(source)];
+      }
+    }
+    diagnostics.push_back("FF4 driver code found in the ROM at 0x" + hex(static_cast<std::uint32_t>(at), 6) +
+                          "; its ARAM window " + aramText(kDriverWindowBegin) + ".." +
+                          aramText(kDriverWindowEnd - 1) + " is supplied from there by the ARAM "
+                          "address of the VCmd fingerprint (ARAM " + aramText(kDriverPatternAram) +
+                          ")");
+  } else {
+    diagnostics.push_back("FF4 driver code not found in the ROM; the driver's own tables cannot be "
+                          "read and the documented tables of docs/24 section 1.2 are used");
+  }
+  return ok(true);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public: documented tables and tempo helpers
+// ---------------------------------------------------------------------------
+std::span<const std::uint16_t> ff4DocumentedNoteLengths() noexcept { return kNoteLengthsDocumented; }
+
+std::span<const std::uint8_t> ff4DocumentedCommandLengths() noexcept {
+  return kCommandLengthsDocumented;
+}
+
+double ff4TempoToBpm(int tempoByte) noexcept {
+  // docs/24 section 5: bpm = 60000000 / (48 * 125 * 0x24) * tempo / 256.
+  if (tempoByte <= 0) return 0.0;
+  return 60000000.0 / (static_cast<double>(kPpqn) * (125.0 * kFf4Timer0Freq)) *
+         (static_cast<double>(tempoByte) / 256.0);
+}
+
+double ff7BpmForPeriod(std::uint16_t period) noexcept {
+  return static_cast<double>(period) * kBpmPerPeriod;
+}
+
+std::uint16_t ff7PeriodForBpm(double bpm) noexcept {
+  if (!(bpm > 0.0)) return 0;
+  const double period = std::round(bpm / kBpmPerPeriod);
+  if (period < 1.0) return 1;
+  if (period > 65535.0) return 65535;
+  return static_cast<std::uint16_t>(period);
+}
+
+int ff7LengthIndexNearest(double exactTicks) noexcept {
+  const auto table = deltaTimeTable();
+  int best = 0;
+  double bestError = -1.0;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    const double error = std::fabs(exactTicks - static_cast<double>(table[i]));
+    // A tie takes the LONGER length. `deltaTimeTable()` is not sorted, so the tie is resolved by
+    // comparing values rather than table positions, which is what makes the rule readable.
+    if (bestError < 0.0 || error < bestError - 1e-9 ||
+        (std::fabs(error - bestError) <= 1e-9 &&
+         table[i] > table[static_cast<std::size_t>(best)])) {
+      best = static_cast<int>(i);
+      bestError = error;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// Public: .spc loading
+// ---------------------------------------------------------------------------
+Result<SpcFile> loadSpc(std::span<const std::uint8_t> spcBytes) {
+  if (spcBytes.size() < kSpcMinSize) {
+    return fail<SpcFile>(Code::TooSmall,
+                         "a .spc needs at least " + std::to_string(kSpcMinSize) +
+                             " bytes (64 KiB ARAM plus 128 DSP registers); this file has " +
+                             std::to_string(spcBytes.size()));
+  }
+  static constexpr char kSignature[] = "SNES-SPC700 Sound File Data";
+  if (std::memcmp(spcBytes.data(), kSignature, sizeof(kSignature) - 1) != 0) {
+    return fail<SpcFile>(Code::BadSignature, "not an SPC snapshot: the signature is missing");
+  }
+
+  SpcFile spc;
+  spc.valid = true;
+  std::memcpy(spc.aram.data(), spcBytes.data() + kSpcAramOffset, kSpcAramSize);
+  std::memcpy(spc.dsp.data(), spcBytes.data() + kSpcDspOffset, kSpcDspSize);
+  spc.pc = readU16(spcBytes, 0x25);
+  const char* title = reinterpret_cast<const char*>(spcBytes.data() + kSpcTitleOffset);
+  std::size_t titleLength = 0;
+  while (titleLength < kSpcTitleSize && title[titleLength] != '\0') ++titleLength;
+  spc.title.assign(title, titleLength);
+  return ok(std::move(spc));
+}
+
+// ---------------------------------------------------------------------------
+// Public: FF4 sample names and the name-based program fallback
+// ---------------------------------------------------------------------------
+std::string ff4SampleName(int sampleId) {
+  // A mirror of FF4SNES/names.json at the time of writing; SnesConvertOptions::ff4SampleNames
+  // overrides it, so that file stays the source of truth for callers that load it.
+  switch (sampleId) {
+    case 1: return "strings";
+    case 2: return "guit";
+    case 3: return "piano";
+    case 4: return "harp";
+    case 5: return "organ";
+    case 6: return "trumpet";
+    case 7: return "flute";
+    case 8: return "marimba";
+    case 9: return "dbass";
+    case 10: return "timpani";
+    case 11: return "bpianostr";
+    case 12: return "rsnare";
+    case 13: return "kick";
+    case 14: return "hsnare";
+    case 15: return "hkick";
+    case 16: return "crash";
+    case 17: return "phh";
+    case 18: return "agogo";
+    case 19: return "maracas";
+    case 20: return "cuica";
+    case 21: return "timbale";
+    case 22: return "whistle";
+    case 100: return "sfx0";
+    case 101: return "sfx1";
+    case 102: return "sfx2";
+    case 103: return "sfx3";
+    case 104: return "sfx4";
+    case 105: return "sfx5";
+    case 106: return "sfx6";
+    default: return {};
+  }
+}
+
+int closestFf7ProgramForName(const std::map<int, std::string>& programs,
+                             const std::string& wantedName) {
+  const std::string wanted = normalizedName(wantedName);
+  if (wanted.empty()) return -1;
+  int best = -1;
+  int bestScore = kNameScoreFloor;
+  for (const auto& entry : programs) {
+    const int score = scoreNameCandidate(wanted, normalizedName(entry.second));
+    if (score > bestScore) {
+      best = entry.first;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------------------
+// Public: the SPC entry points
+// ---------------------------------------------------------------------------
+Result<Ff4Song> decodeSpcSong(std::span<const std::uint8_t> spcBytes) {
+  const Result<SpcFile> spc = loadSpc(spcBytes);
+  if (!spc.ok()) return fail<Ff4Song>(spc.error.code, spc.error.detail, spc.error.offset);
+  return decodeAram(spc.value.aram, SnesConvertOptions{}, std::span<const int>{}, 0, nullptr);
+}
+
+Result<Sequence> decodeSpcToFf7(std::span<const std::uint8_t> spcBytes,
+                                const SnesConvertOptions& options) {
+  const Result<SpcFile> spc = loadSpc(spcBytes);
+  if (!spc.ok()) return fail<Sequence>(spc.error.code, spc.error.detail, spc.error.offset);
+
+  Sequence seq;
+  Result<Ff4Song> song = decodeAram(spc.value.aram, options, options.songSampleIds,
+                                    options.songId, &seq);
+  if (!song.ok()) return fail<Sequence>(song.error.code, song.error.detail, song.error.offset);
+  seq.diagnostics.push_back("SPC title: '" + spc.value.title + "' (the title field at 0x2E)");
+  return ok(std::move(seq));
+}
+
+// ---------------------------------------------------------------------------
+// Public: the ROM catalog and the ROM entry point
+// ---------------------------------------------------------------------------
+std::string defaultTitleForFf4Song(int songIndex) {
+  // docs/24 section 4.1: the ROM song index is NOT the soundtrack number. These titles were read
+  // from each .spc's own title field (offset 0x2E) for the snapshot whose ARAM header matches that
+  // ROM index byte-for-byte (scratch/rom-probe/spc_to_song.json), and the twelve rows listed in
+  // docs/24 section 4.1 agree with every one of them. Indices 56-62, 64-66 and 68-70 have no
+  // snapshot on this machine, so they keep a neutral name rather than an invented one.
+  static const std::map<int, const char*> kTitles = {
+      {1, "Prologue"},
+      {2, "Long Way to Go"},
+      {3, "The Porno Magazine!"},
+      {4, "Chocobo ~ Chocobo"},
+      {5, "Samba de Chocobo!"},
+      {6, "Land of Dwarves"},
+      {7, "The Final Battle"},
+      {8, "Fanfare"},
+      {9, "Welcome to Our Town!"},
+      {10, "Rydia"},
+      {11, "The Dreadful Fight"},
+      {12, "Mt. Ordeals"},
+      {13, "Main Theme"},
+      {14, "The Big Whale"},
+      {15, "Cry in Sorrow (part 2)"},
+      {16, "Good Night"},
+      {17, "Golbez, Clad in Dark"},
+      {18, "Melody of Lute"},
+      {19, "Theme of Love"},
+      {20, "Kingdom Baron"},
+      {21, "The Prelude"},
+      {22, "Somewhere in the World"},
+      {23, "The Tower of Babel"},
+      {24, "The Airship"},
+      {25, "Tower of Zot"},
+      {26, "Fight 2"},
+      {27, "Within the Giant"},
+      {28, "Illusionary World"},
+      {29, "Ring of Bomb"},
+      {30, "The Lunarians"},
+      {31, "Surprise"},
+      {32, "Giott, the Great King"},
+      {33, "Palom and Porom"},
+      {34, "Dancing Calcobrina"},
+      {35, "Run!!!"},
+      {36, "Hey, Cid!"},
+      {37, "Into the Darkness"},
+      {38, "Dancing Girls"},
+      {39, "Fight 1"},
+      {40, "Castle Damcyan"},
+      {41, "Join the Party!"},
+      {42, "Cry in Sorrow (part 1)"},
+      {43, "Chocobo Forest"},
+      {44, "Red Wings"},
+      {45, "Suspicion"},
+      {46, "Fabul"},
+      {47, "The Paladin"},
+      {48, "Hello! Big Chocobo!"},
+      {49, "Another Moon"},
+      {50, "Toroian Beauty"},
+      {51, "Mystic Mysidia"},
+      {52, "Lunar Subterrane"},
+      {53, "Epilogue (part 1)"},
+      {54, "Epilogue (part 2)"},
+      {55, "Epilogue (part 3)"},
+      {63, "Ship Ahoy"},
+      {67, "Down the Well"},
+  };
+  const auto found = kTitles.find(songIndex);
+  if (found != kTitles.end()) return found->second;
   return "FF4 Song " + std::to_string(songIndex);
 }
 
@@ -184,20 +1584,36 @@ SnesRomInfo probeSnesRom(std::span<const std::uint8_t> romBytes) {
 
   info.crc32 = calcCrc32(clean);
   if (clean.size() >= 0x7FC0 + 21) {
-    const std::string rawTitle(reinterpret_cast<const char*>(clean.data() + 0x7FC0), 21);
-    info.title = rawTitle;
+    info.title.assign(reinterpret_cast<const char*>(clean.data() + 0x7FC0), 21);
   }
 
-  // Detect FF4 J / FF2 U
-  if (info.crc32 == 0x21027C5D || info.crc32 == 0xCAA15E97 ||
-      info.crc32 == 0x65D0A825 || info.crc32 == 0x23084FCD ||
-      info.title.find("FINAL FANTASY 4") != std::string::npos ||
-      info.title.find("FINAL FANTASY 2") != std::string::npos) {
-    info.valid = true;
-    info.songCount = 70;
-    info.sampleCount = 22;
+  if (info.title.find("FINAL FANTASY 4") == std::string::npos &&
+      info.title.find("FINAL FANTASY 2") == std::string::npos) {
+    return info;
   }
+  info.valid = true;
 
+  // MEASURED, not asserted: walk the catalog and count the entries that resolve to a non-empty
+  // script. The previous version of this function set 70 unconditionally, which made the test's
+  // assertion on it a tautology.
+  const std::uint32_t catalog = addPtrOffset(read24(clean, kSongCatalogPointer));
+  std::size_t songs = 0;
+  if (catalog != 0) {
+    for (int i = 0; i < kRomSongCount; ++i) {
+      const std::uint32_t script =
+          addPtrOffset(read24(clean, static_cast<std::size_t>(catalog) +
+                                         static_cast<std::size_t>(i) * 3));
+      if (script == 0) continue;
+      if (static_cast<std::size_t>(script) + 2 > clean.size()) continue;
+      if (readU16(clean, script) == 0) continue;
+      ++songs;
+    }
+  }
+  info.songCount = songs;
+  // The documented instrument count: tools/snes_sample_extract.py enumerates indices 1..22 of the
+  // BRR pointer table at 0x024003. The table itself has no length field, so this is the extractor's
+  // established enumeration rather than a measurement.
+  info.sampleCount = kRomSampleCount;
   return info;
 }
 
@@ -206,441 +1622,66 @@ std::vector<SnesSongEntry> listSnesSongs(std::span<const std::uint8_t> romBytes)
   const auto rom = cleanRom(romBytes);
   if (rom.size() < kSoundDataBase + 0x20) return out;
 
-  const std::uint32_t songScriptPtrsRaw = read24(rom, kSoundDataBase);
-  const std::uint32_t songSamplesRaw = read24(rom, kSoundDataBase + 6);
-  if (songScriptPtrsRaw == 0) return out;
+  const std::uint32_t catalog = addPtrOffset(read24(rom, kSongCatalogPointer));
+  if (catalog == 0) return out;
 
-  const std::uint32_t songScriptPtrsRom = addPtrOffset(songScriptPtrsRaw);
-  const std::uint32_t songSamplesRom = addPtrOffset(songSamplesRaw);
+  for (int i = 0; i < kRomSongCount; ++i) {
+    const std::size_t pointerAt = static_cast<std::size_t>(catalog) +
+                                  static_cast<std::size_t>(i) * 3;
+    const std::uint32_t script = addPtrOffset(read24(rom, pointerAt));
+    if (script == 0) continue;
+    if (static_cast<std::size_t>(script) + 2 > rom.size()) continue;
 
-  for (int i = 0; i < 70; ++i) {
-    const std::uint32_t ptrOff = songScriptPtrsRom + i * 3;
-    if (ptrOff + 3 > rom.size()) break;
-    const std::uint32_t rawPtr = read24(rom, ptrOff);
-    if (rawPtr == 0) continue;
-    const std::uint32_t scriptRom = addPtrOffset(rawPtr);
-    if (scriptRom + 2 > rom.size()) continue;
-
-    const std::uint16_t scriptLen = read16(rom, scriptRom);
-    if (scriptLen == 0) continue;
+    // The ROM copy of a song carries a leading u16 length that the SPC copy does not (docs/24
+    // section 1.1), and the track pointers follow it.
+    const std::uint16_t scriptLength = readU16(rom, script);
+    if (scriptLength == 0) continue;
 
     SnesSongEntry entry;
     entry.index = i;
     entry.title = defaultTitleForFf4Song(i);
-    entry.romOffset = scriptRom + 2;
-    entry.length = scriptLen;
-
-    // Read sample list for this song
-    const std::uint32_t sampChunkOff = songSamplesRom + i * 32;
-    if (sampChunkOff + 32 <= rom.size()) {
-      for (int s = 0; s < 16; ++s) {
-        const std::uint16_t sid = read16(rom, sampChunkOff + s * 2);
-        if (sid != 0) entry.sampleIds.push_back(sid);
-      }
+    entry.romOffset = script + 2;
+    entry.length = scriptLength;
+    const std::vector<int> manifest = readRomManifest(rom, i);
+    for (int id : manifest) {
+      if (id != 0) entry.sampleIds.push_back(id);
     }
-
     out.push_back(std::move(entry));
   }
-
   return out;
 }
 
 base::Result<akseq::codec::akao::Sequence> decodeSnesSongToFf7(
-    std::span<const std::uint8_t> romBytes,
-    int songIndex,
-    const SnesConvertOptions& options) {
-  using namespace akseq::codec::akao;
-
+    std::span<const std::uint8_t> romBytes, int songIndex, const SnesConvertOptions& options) {
   const auto rom = cleanRom(romBytes);
-  const auto songs = listSnesSongs(rom);
+  const std::vector<SnesSongEntry> songs = listSnesSongs(rom);
   const SnesSongEntry* entry = nullptr;
-  for (const auto& s : songs) {
-    if (s.index == songIndex) {
-      entry = &s;
+  for (const SnesSongEntry& candidate : songs) {
+    if (candidate.index == songIndex) {
+      entry = &candidate;
       break;
     }
   }
-  if (!entry) {
-    return fail<Sequence>(Code::CorruptHeader, "FF4 song index not found in ROM: " + std::to_string(songIndex));
+  if (entry == nullptr) {
+    return fail<Sequence>(Code::NoSequence, "FF4 song index " + std::to_string(songIndex) +
+                                                " is not in the ROM's song catalog");
   }
 
-  if (entry->romOffset + entry->length > rom.size() || entry->length < 16) {
-    return fail<Sequence>(Code::CorruptHeader, "Invalid song script data length in ROM");
-  }
+  std::array<std::uint8_t, kAramSize> image{};
+  std::vector<std::string> diagnostics;
+  const Result<bool> built = buildAramImageFromRom(rom, *entry, image, diagnostics);
+  if (!built.ok()) return fail<Sequence>(built.error.code, built.error.detail, built.error.offset);
 
-  const std::span<const std::uint8_t> script(rom.data() + entry->romOffset, entry->length);
-
-  // Read 8 track pointers (ARAM addresses)
-  std::array<std::uint16_t, 8> trackPointers{};
-  for (int i = 0; i < 8; ++i) {
-    trackPointers[i] = read16(script, i * 2);
-  }
-
+  const std::vector<int> manifest = readRomManifest(rom, songIndex);
   Sequence seq;
-  seq.ppqn = kPpqn;  // 48 PPQN
-  seq.reverbType = static_cast<std::uint8_t>(options.reverbType);
-  seq.tracks.resize(8);
-
-  // Set default initial tempo and reverb
-  auto& track0 = seq.tracks[0].events;
-  Event initTempo;
-  initTempo.tick = 0;
-  initTempo.opcode = 0xE8;
-  initTempo.category = Category::Tempo;
-  initTempo.mnemonic = "Tempo";
-  initTempo.operand = 25800;  // 120 bpm default
-  initTempo.raw = {static_cast<std::uint8_t>(initTempo.operand & 0xFF),
-                   static_cast<std::uint8_t>((initTempo.operand >> 8) & 0xFF), 0};
-  track0.push_back(initTempo);
-
-  Event initReverb;
-  initReverb.tick = 0;
-  initReverb.opcode = 0xC2;
-  initReverb.category = Category::Control;
-  initReverb.mnemonic = "ReverbOn";
-  track0.push_back(initReverb);
-
-  // Decode each active track
-  for (int trackIdx = 0; trackIdx < 8; ++trackIdx) {
-    const std::uint16_t aramAddr = trackPointers[trackIdx];
-    if (aramAddr < 0x2010 || aramAddr >= 0x2000 + script.size()) {
-      continue;
-    }
-
-    auto& outTrack = seq.tracks[trackIdx];
-    std::size_t cur = aramAddr - 0x2000;
-    std::int32_t tick = 0;
-    int currentOctave = 4;
-    int currentProgram = -1;
-    int currentVolume = 100;
-
-    while (cur < script.size()) {
-      const std::uint8_t op = script[cur++];
-
-      // 1. Notes & Rests / Ties: 0x00 .. 0xD1
-      if (op < 0xD2) {
-        const int durIdx = op / 14;
-        const int noteIdx = op % 14;
-        const std::uint16_t delta = kDurationTable[durIdx];
-        const std::uint16_t duration = static_cast<std::uint16_t>(std::max<int>(delta - 2, 1));
-
-        Event e;
-        e.offset = static_cast<std::uint32_t>(cur - 1);
-        e.tick = tick;
-        e.deltaTime = delta;
-
-        if (noteIdx == 12) {
-          // Rest
-          e.category = Category::Rest;
-          e.opcode = 0x8F;
-          e.mnemonic = "Rest";
-        } else if (noteIdx == 13) {
-          // Tie
-          e.category = Category::Tie;
-          e.opcode = 0x84;
-          e.mnemonic = "Tie";
-          e.duration = duration;
-        } else {
-          // Musical Note
-          e.category = Category::Note;
-          e.opcode = static_cast<std::uint8_t>(noteIdx * 11 + std::min(durIdx, 10));
-          e.mnemonic = "Note";
-          e.duration = duration;
-          e.key = std::clamp((currentOctave + 1) * 12 + noteIdx, 0, 127);
-        }
-
-        outTrack.events.push_back(e);
-        tick += delta;
-        continue;
-      }
-
-      // 2. Control Opcodes
-      switch (op) {
-        case 0xD2: {
-          // Tempo fade / set: 3 operand bytes
-          if (cur + 3 <= script.size()) {
-            cur += 2;
-            const std::uint8_t tempoVal = script[cur++];
-            const double bpm = std::clamp(static_cast<double>(tempoVal) * 1.5 + 40.0, 30.0, 280.0);
-            const auto period = static_cast<std::uint16_t>(std::clamp(60000000.0 / (bpm * 48.0), 1000.0, 65535.0));
-
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 4);
-            e.tick = tick;
-            e.opcode = 0xE8;
-            e.category = Category::Tempo;
-            e.mnemonic = "Tempo";
-            e.operand = period;
-            e.raw = {static_cast<std::uint8_t>(period & 0xFF), static_cast<std::uint8_t>((period >> 8) & 0xFF), 0};
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xD4: {
-          // Channel volume: 1 byte
-          if (cur < script.size()) {
-            currentVolume = std::clamp(static_cast<int>(script[cur++]) * 127 / 100, 0, 127);
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 2);
-            e.tick = tick;
-            e.opcode = 0xAA;
-            e.category = Category::Control;
-            e.mnemonic = "Volume";
-            e.operand = currentVolume;
-            e.raw = {static_cast<std::uint8_t>(currentVolume), 0, 0};
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xD5: {
-          // Pan: 2 bytes
-          if (cur + 2 <= script.size()) {
-            const int p0 = script[cur++];
-            const int p1 = script[cur++];
-            int pan = 64;
-            if (p0 + p1 > 0) {
-              pan = std::clamp(p0 * 127 / (p0 + p1), 0, 127);
-            }
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 3);
-            e.tick = tick;
-            e.opcode = 0xA4;
-            e.category = Category::Control;
-            e.mnemonic = "Pan";
-            e.operand = pan;
-            e.raw = {static_cast<std::uint8_t>(pan), 0, 0};
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xD7: {
-          // Tremolo LFO: 3 bytes
-          if (cur + 3 <= script.size()) {
-            cur += 3;
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 4);
-            e.tick = tick;
-            e.opcode = 0xB8;
-            e.category = Category::Control;
-            e.mnemonic = "TremoloOn";
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xD8: {
-          // Vibrato LFO: 3 bytes
-          if (cur + 3 <= script.size()) {
-            cur += 3;
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 4);
-            e.tick = tick;
-            e.opcode = 0xB0;
-            e.category = Category::Control;
-            e.mnemonic = "VibratoOn";
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xDA: {
-          // Set Octave: 1 byte
-          if (cur < script.size()) {
-            currentOctave = std::clamp(static_cast<int>(script[cur++]), 0, 8);
-          }
-          break;
-        }
-        case 0xDB: {
-          // Program Change: 1 byte
-          if (cur < script.size()) {
-            const std::uint8_t rawProg = script[cur++];
-            const int snesInstId = (rawProg >= 0x40) ? (rawProg - 0x40 + 1) : (rawProg + 1);
-
-            int ff7Program = snesInstId;
-            const auto it = options.instrumentMapping.find(snesInstId);
-            if (it != options.instrumentMapping.end()) {
-              ff7Program = it->second;
-            } else {
-              // Default mapping fallback for key FF4 instruments
-              switch (snesInstId) {
-                case 1:  ff7Program = 42; break; // strings
-                case 2:  ff7Program = 18; break; // guit
-                case 3:  ff7Program = 52; break; // piano
-                case 4:  ff7Program = 47; break; // harp
-                case 5:  ff7Program = 29; break; // organ
-                case 6:  ff7Program = 49; break; // trumpet
-                case 7:  ff7Program = 46; break; // flute
-                case 8:  ff7Program = 12; break; // marimba
-                case 9:  ff7Program = 56; break; // dbass
-                case 10: ff7Program = 45; break; // timpani
-                case 11: ff7Program = 51; break; // bpianostr
-                default:
-                  if (snesInstId >= 12 && snesInstId <= 22) {
-                    ff7Program = 0; // drum kit
-                  } else {
-                    ff7Program = snesInstId;
-                  }
-                  break;
-              }
-            }
-
-            currentProgram = ff7Program;
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 2);
-            e.tick = tick;
-            e.opcode = 0xA1;
-            e.category = Category::Control;
-            e.mnemonic = "ProgramChange";
-            e.operand = currentProgram;
-            e.raw = {static_cast<std::uint8_t>(currentProgram), 0, 0};
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xDC: {
-          // Volume envelope mode: 1 byte
-          if (cur < script.size()) {
-            const std::uint8_t envMode = script[cur++];
-            if (options.convertSwellsToExpressionFade && envMode > 0) {
-              // Emit dynamic expression fade-in
-              Event e;
-              e.offset = static_cast<std::uint32_t>(cur - 2);
-              e.tick = tick;
-              e.opcode = 0xA9;
-              e.category = Category::Control;
-              e.mnemonic = "ExpressionFade";
-              e.raw = {24, 127, 0}; // 24 ticks ramp up to 127
-              outTrack.events.push_back(e);
-            }
-          }
-          break;
-        }
-        case 0xDD: {
-          // GAIN Release rate: 1 byte
-          if (cur < script.size()) {
-            ++cur;
-          }
-          break;
-        }
-        case 0xDE: {
-          // Duration rate: 1 byte
-          if (cur < script.size()) {
-            ++cur;
-          }
-          break;
-        }
-        case 0xDF: {
-          // Fine tuning / noise: 1 byte
-          if (cur < script.size()) {
-            ++cur;
-          }
-          break;
-        }
-        case 0xE0: {
-          // Counted loop start: 1 byte
-          if (cur < script.size()) {
-            const int count = script[cur++];
-            Event e;
-            e.offset = static_cast<std::uint32_t>(cur - 2);
-            e.tick = tick;
-            e.opcode = 0xC8;
-            e.category = Category::Control;
-            e.mnemonic = "Loop";
-            e.operand = count;
-            e.raw = {static_cast<std::uint8_t>(count), 0, 0};
-            outTrack.events.push_back(e);
-          }
-          break;
-        }
-        case 0xE1: {
-          // Octave up
-          ++currentOctave;
-          break;
-        }
-        case 0xE2: {
-          // Octave down
-          --currentOctave;
-          break;
-        }
-        case 0xEA: {
-          // Echo On -> ReverbOn
-          Event e;
-          e.offset = static_cast<std::uint32_t>(cur - 1);
-          e.tick = tick;
-          e.opcode = 0xC2;
-          e.category = Category::Control;
-          e.mnemonic = "ReverbOn";
-          outTrack.events.push_back(e);
-          break;
-        }
-        case 0xEB: {
-          // Echo Off -> ReverbOff
-          Event e;
-          e.offset = static_cast<std::uint32_t>(cur - 1);
-          e.tick = tick;
-          e.opcode = 0xC3;
-          e.category = Category::Control;
-          e.mnemonic = "ReverbOff";
-          outTrack.events.push_back(e);
-          break;
-        }
-        case 0xF0: {
-          // Counted loop end
-          Event e;
-          e.offset = static_cast<std::uint32_t>(cur - 1);
-          e.tick = tick;
-          e.opcode = 0xC9;
-          e.category = Category::Control;
-          e.mnemonic = "LoopEnd";
-          outTrack.events.push_back(e);
-          break;
-        }
-        case 0xF2: {
-          // Volume fade: 3 bytes (length_ticks, target_vol)
-          if (cur + 3 <= script.size()) {
-            const int lenTicks = read16(script, cur);
-            cur += 2;
-            const int targetVol = std::clamp(static_cast<int>(script[cur++]) * 127 / 100, 0, 127);
-            if (options.convertSwellsToExpressionFade) {
-              Event e;
-              e.offset = static_cast<std::uint32_t>(cur - 4);
-              e.tick = tick;
-              e.opcode = 0xA9;
-              e.category = Category::Control;
-              e.mnemonic = "ExpressionFade";
-              e.raw = {static_cast<std::uint8_t>(std::clamp(lenTicks, 1, 255)),
-                       static_cast<std::uint8_t>(targetVol), 0};
-              outTrack.events.push_back(e);
-            }
-          }
-          break;
-        }
-        case 0xF3: {
-          // Pan fade: 3 bytes
-          if (cur + 3 <= script.size()) {
-            cur += 3;
-          }
-          break;
-        }
-        case 0xF1:
-        case 0xF7:
-        case 0xF8:
-        case 0xF9:
-        case 0xFA:
-        case 0xFB:
-        case 0xFC:
-        case 0xFD:
-        case 0xFE:
-        case 0xFF: {
-          // End of track
-          cur = script.size();
-          break;
-        }
-        default:
-          // Skip unsupported opcodes
-          break;
-      }
-    }
-  }
-
+  Result<Ff4Song> song = decodeAram(image, options, manifest,
+                                    static_cast<std::uint16_t>(songIndex), &seq);
+  if (!song.ok()) return fail<Sequence>(song.error.code, song.error.detail, song.error.offset);
+  seq.diagnostics.insert(seq.diagnostics.begin(), diagnostics.begin(), diagnostics.end());
+  seq.diagnostics.push_back("song title: '" + entry->title + "' (" +
+                            std::to_string(entry->sampleIds.size()) +
+                            " manifest entries; the ROM copy of a song carries the u16 length the "
+                            "SPC copy does not)");
   return ok(std::move(seq));
 }
 

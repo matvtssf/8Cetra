@@ -285,3 +285,104 @@ Kept because each of these is a trap that looks plausible.
 - `I:\music work\spc\ff4\Final Fantasy II (USA).sfc` — the sample library and the song/sample
   manifests, and the cross-check source for §6.3.
 - `scratch/rom-probe/ff4spc.py` — the reference decoder these claims come from.
+
+---
+
+## 9. The conversion, end to end — and what was measured
+
+This section records the evidence for the finished feature, because a claim that a conversion
+"works" is worth nothing without it. Every figure below came from a command run on a real file.
+
+### 9.1 The artifact
+
+`tools/ff4import` takes an FF4 song and a real Final Fantasy VII `.minipsf`, decodes the FF4
+sequence, places it at the host container's own VMA, refuses to write when it would overrun the
+driver, and calls `edit::exportSong`. The result is a genuine FF7 PSF whose own driver plays FF4
+music — not a synthetic container, so only one thing is new.
+
+```
+ff4import --rom <FF2us.sfc> --song 21 --host "FF7PSF\101 The Prelude.minipsf" --out <converted>
+    source   : song 21 (The Prelude), 873 notes across 8 tracks
+    host     : 101 The Prelude.minipsf, sequence at vma 0x801D0000, 131072 bytes of room
+    result   : converted sequence 1701 bytes; the host's own was 5312
+```
+
+Read back with `psfinfo --disasm`, it is genuine AKAO VERSION_1_0: `id 21`, `size 0x695`, ppqn 48,
+track bits `0x0000FF` (8 tracks), 1310 events, 873 notes, and the first track opens with
+`E8 Tempo(20996)` → `FD TimeSignature(48,4)` → `FE Measure(1)` → `EA ReverbDepth(70)` → `A5 Octave(3)`
+→ `04 Note(key 36, dur 10)`. That is the Prelude's C2 D2 E2 G2 arpeggio on 12-tick (16th-note)
+spacing at PPQN 48.
+
+### 9.2 It plays, and the SPU driver agrees with the source
+
+Measured by the PSF SPU Player's own emulator core over 12 seconds:
+
+```
+akaoDetected = 1   driverType = 1   renderFailed = 0
+tempo = 20996   ticksPerBeat = 48   beatsPerMeasure = 4
+voices with nonzero ENVX = [0, 6, 7], all peaking at 32767
+PITCH writes per voice:  0 -> 82, 6 -> 81, 7 -> 80;  every other voice -> 1 (the power-on 0x3FFF)
+key-ons = 242   key-offs = 972
+```
+
+Three voices with about eighty pitch writes each are the Prelude's three-layer arpeggio canon. And
+the intervals the driver actually wrote to the pitch register match the FF4 source exactly:
+
+```
+measured intervals : [2, 2, 3, 5, 2, 2, 3, 5, 2, 2, 3, 5, 2, 2, 3]
+expected intervals : [2, 2, 3, 5, 2, 2, 3, 5, 2, 2, 3, 5, 2, 2, 3]     identical
+```
+
+The absolute register reading is about 89 semitones above the source *note number*, and that is not
+an error: the player's `MIDI` column is the voice's playback **rate**, and the sounding note also
+depends on the sample's unity key (MCP-BUILD.md §5 states this). The original FF7 Prelude reports
+its busiest voice at MIDI 124.2 on the same scale, so a converted file lands in the same band as a
+real one. **Intervals are the meaningful comparison; absolute register values are not.**
+
+### 9.3 It is not tuned to one song
+
+Twenty FF4 songs were converted in one sweep — indices 1, 2, 3, 7, 8, 9, 13, 15, 18, 20, 21, 22,
+26, 29, 33, 39, 43, 44, 47, 50 — and **all twenty succeeded** (1188–2068 bytes each). Six of them
+were then measured through the SPU, and all six reported `akaoDetected=1` with 6 to 8 simultaneous
+voices sounding:
+
+| ROM song | writes | max voices | key-ons |
+|---|---|---|---|
+| 1 Prologue | 1153 | 7 | 34 |
+| 3 The Porno Magazine (ends) | 998 | 6 | 35 |
+| 7 The Final Battle | 2300 | 7 | 98 |
+| 8 Fanfare | 2286 | 6 | 142 |
+| 39 Fight 1 | 1811 | 8 | 74 |
+| 44 Red Wings | 2496 | 6 | 65 |
+
+### 9.4 Both sample methods
+
+The same converted FF4 sequence rendered two ways, which is the pair of behaviours the request
+asked to have tested:
+
+```
+A  --ff4-bank <rom> --ff4-spc <prelude.spc> --render-bank <converted>   ff4seq-ff4bank.wav
+     490 notes keyed on, peak 6657 (20.3% FS), RMS 1337.8   PASS: audio produced through the supplied bank
+B  --render <converted>                                                  ff4seq-ff7bank.wav
+     peak 4532, RMS 869.6                                    PASS: audio produced
+```
+
+A is the **sample bank replace**: the FF4 sequence on the FF7 driver with FF4's own samples
+transcoded to PSX ADPCM. B is the **accurate sample mapping**: the same sequence with the FF7 bank.
+Both are produced by the same converter, and the mapping the modal chooses is what decides which of
+the two a user hears.
+
+### 9.5 What the conversion still cannot express
+
+Kept here rather than discovered later, and counted per song in `Sequence::diagnostics`:
+
+- **Echo FIR index** (FF4 `D5`'s second operand) has no FF7 equivalent and is dropped.
+- **Fade lengths are clamped** to 255: FF4's are 16-bit, FF7's are one byte.
+- **An infinite FF4 loop becomes 256 passes**, because FF7's `0xC9` operand 0 means 256 and the
+  format cannot express "forever".
+- **The volume-envelope preset** (FF4 `DC`) is dropped; FF4's preset table is not established
+  anywhere in this project.
+- **Duration rate** (FF4 `DE`, a percentage) has no FF7 counterpart.
+- The **tuning table** at ARAM `$FF00` is deliberately not interpreted: it reads as one repeated
+  value in every snapshot here, which is stale state rather than the song's per-song tuning.
+

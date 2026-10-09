@@ -55,6 +55,12 @@ namespace {
 int g_pass = 0;
 int g_fail = 0;
 
+// The two bank options, lifted out of argv before any mode sees it (see the pre-pass in main). They are
+// properties of the BANK a mode renders through, not positional arguments of the mode, so `--render-bank`
+// and `--ff4-dump` both read them and neither has to repeat them.
+fs::path g_ff4RomPath;
+fs::path g_ff4SpcPath;
+
 void pass(const std::string& what) {
   ++g_pass;
   std::printf("  [ ok ] %s\n", what.c_str());
@@ -1261,6 +1267,22 @@ void usage() {
 "                                   render every bank articulation to its own WAV + manifest.tsv\n"
       "                                   render to WAV, honouring the file's length and fade\n"
       "\n"
+      "SAMPLE BANK REPLACE (SNES BRR -> PlayStation SPU ADPCM)\n"
+      "  --ff4-bank <ff4-rom.sfc>         build the bank the modes below render through, from an FF4\n"
+      "                                   ROM's instrument samples, and print every articulation with\n"
+      "                                   its measured round-trip SNR in dB\n"
+      "  --ff4-spc <song.spc>             restrict that bank to the samples the given SPC snapshot had\n"
+      "                                   actually loaded (an SPC holds only what its song uploaded)\n"
+      "  psfinfo --ff4-dump <outdir>      the bank itself: every instrument as _brr.wav (the SNES decode,\n"
+      "                                   32000 Hz), _44k.wav (resampled), _spu.wav (the bank's own ADPCM\n"
+      "                                   decoded back, 44100 Hz), and manifest.tsv with per-instrument\n"
+      "                                   SNR, worst sample error and loop figures\n"
+      "  psfinfo --render-bank <song.minipsf> [out.wav] [seconds] [rateHz]\n"
+      "                                   render an FF7 song THROUGH that bank, so an FF7 sequence is\n"
+      "                                   heard with FF4 samples. Reports peak/RMS/notes and writes the\n"
+      "                                   WAV. ProgramChange N selects articulation N %% count, which is\n"
+      "                                   the driver's own rule; it is printed rather than hidden.\n"
+      "\n"
       "EDIT (writes to <out>; put it beside the source, because a MiniPSF's `_lib` must sit next to\n"
       "      it and a file that cannot find its library does not load)\n"
       "  psfinfo --transpose <in> <semitones> <out>\n"
@@ -1473,6 +1495,294 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
     return 1;
   }
   std::printf("PASS: audio produced\n");
+  return 0;
+}
+
+// =============================================================================
+// THE FF4 SAMPLE BANK REPLACE PATH
+// =============================================================================
+//
+// The user's question was whether an FF7 song can be heard through a different game's samples: "the
+// sample bank replace method". The driver makes that a small job - a bank is a byte range of SPU RAM
+// plus 0x40-byte articulation records, and `PlayerOptions::bank` is the only interface - and the work is
+// producing those bytes from SNES BRR. `akseq::play::buildFf4Bank` does that; these are the two ways to
+// see it from a shell:
+//
+//   --ff4-dump <outdir>       the bank itself: every instrument as WAV at all three stages (the BRR
+//                             decode, the 44.1 kHz resample, and the bank's own ADPCM decoded back)
+//                             plus a manifest carrying the measured SNR of each.
+//   --render-bank <song> <out.wav> <seconds>
+//                             the whole song through that bank - which is the thing that was asked for.
+//
+// Both take the ROM and the optional SPC from `--ff4-bank` / `--ff4-spc`. The SPC is worth passing when
+// the song it came from is known: a snapshot holds only the samples that song's driver uploaded, so it
+// narrows 22 instruments down to the handful the song actually used (docs/24 section 1.3).
+
+// One row per instrument, with every figure the build measured. The columns are the ones a person
+// checking the transcode needs: how many samples went in, how many came out, where the loop is, and how
+// much the 4-bit encoder lost on the way.
+void printFf4BankTable(const akseq::play::Ff4Bank& built) {
+  const akseq::play::AkaoArticulation& first = built.bank.articulations.front();
+  std::printf("ff4 bank    : %zu articulation(s), %u bytes of SPU ADPCM at SPU 0x%05X\n",
+              built.rows.size(), built.bank.sampleSize, built.bank.spuDest);
+  std::printf("ff4 adsr    : %02X %02X %02X %02X %02X %02X %02X %02X  -> release to -60 dB %.1f ms\n",
+              first.adsrFields[0], first.adsrFields[1], first.adsrFields[2], first.adsrFields[3],
+              first.adsrFields[4], first.adsrFields[5], first.adsrFields[6], first.adsrFields[7],
+              akseq::play::ff4ReleaseToSilenceMs());
+  std::printf("ff4 encoder : overall round-trip SNR %.2f dB over %zu coded samples\n", built.snrDb,
+              built.bank.samples.size() / 16 * 28);
+  std::printf("\n  id  name                    brrB  srcSmp  spuSmp   start     loop  loop  un  fine"
+              "   snrDb  worst\n");
+  for (const akseq::play::Ff4BankRow& row : built.rows) {
+    std::printf("  %2d  %-22s %5zu %7zu %7zu  0x%05X 0x%05X  %3s %4d %+5d %7.2f %6.0f\n", row.sampleId,
+                row.name.c_str(), row.brrBytes, row.sourceSamples, row.spuSamples, row.spuStart,
+                row.spuLoop, row.looped ? "yes" : "no", row.unityKey, row.fineTuneCents, row.snrDb,
+                row.worstError);
+  }
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+// Build the bank the options asked for, or say why not. Null means the caller must stop.
+std::shared_ptr<const akseq::play::AkaoBank> loadFf4BankFromOptions() {
+  if (g_ff4RomPath.empty()) {
+    std::printf("error: no sample bank supplied; add --ff4-bank <ff4-rom.sfc>"
+                " (optionally with --ff4-spc <song.spc>)\n");
+    return nullptr;
+  }
+  std::vector<std::uint8_t> rom;
+  if (!akseq::play::readFileBytes(g_ff4RomPath.string(), rom)) {
+    std::printf("error: cannot read %s\n", g_ff4RomPath.string().c_str());
+    return nullptr;
+  }
+  std::vector<std::uint8_t> spc;
+  if (!g_ff4SpcPath.empty() && !akseq::play::readFileBytes(g_ff4SpcPath.string(), spc)) {
+    std::printf("error: cannot read %s\n", g_ff4SpcPath.string().c_str());
+    return nullptr;
+  }
+  akseq::play::Ff4Bank built = akseq::play::buildFf4Bank(rom, spc);
+  if (!built.ok()) {
+    std::printf("error: %s\n", built.error.c_str());
+    return nullptr;
+  }
+  std::printf("ff4 source  : %s%s\n", g_ff4RomPath.string().c_str(),
+              g_ff4SpcPath.empty() ? "" : " (restricted to the SPC's loaded samples)");
+  printFf4BankTable(built);
+  return std::make_shared<const akseq::play::AkaoBank>(std::move(built.bank));
+}
+
+// A mono 16-bit WAV. `play::writeWav` writes interleaved STEREO, which is right for a song and wrong for
+// one sample: a mono file is what a comparison against another decoder wants.
+bool writeMonoWav(const fs::path& path, const std::span<const std::int16_t> pcm, unsigned rate) {
+  std::ofstream out(path, std::ios::binary);
+  if (!out) return false;
+  const std::uint32_t dataBytes = static_cast<std::uint32_t>(pcm.size() * sizeof(std::int16_t));
+  const auto write32 = [&](std::uint32_t v) {
+    const std::uint8_t b[4] = {static_cast<std::uint8_t>(v & 0xFF),
+                               static_cast<std::uint8_t>((v >> 8) & 0xFF),
+                               static_cast<std::uint8_t>((v >> 16) & 0xFF),
+                               static_cast<std::uint8_t>((v >> 24) & 0xFF)};
+    out.write(reinterpret_cast<const char*>(b), 4);
+  };
+  const auto write16 = [&](std::uint16_t v) {
+    const std::uint8_t b[2] = {static_cast<std::uint8_t>(v & 0xFF),
+                               static_cast<std::uint8_t>((v >> 8) & 0xFF)};
+    out.write(reinterpret_cast<const char*>(b), 2);
+  };
+  out.write("RIFF", 4);
+  write32(36u + dataBytes);
+  out.write("WAVE", 4);
+  out.write("fmt ", 4);
+  write32(16);
+  write16(1);  // PCM
+  write16(1);  // mono, unlike play::writeWav
+  write32(rate);
+  write32(rate * 2u);
+  write16(2);
+  write16(16);
+  out.write("data", 4);
+  write32(dataBytes);
+  out.write(reinterpret_cast<const char*>(pcm.data()),
+            static_cast<std::streamsize>(pcm.size() * sizeof(std::int16_t)));
+  return static_cast<bool>(out);
+}
+
+// `--ff4-dump <outdir>`: the bank's every instrument at all three stages, so the transcode can be heard
+// and checked from the shell rather than trusted.
+int ff4Dump(const fs::path& outDir) {
+  if (g_ff4RomPath.empty()) {
+    std::printf("error: --ff4-dump needs --ff4-bank <ff4-rom.sfc> [--ff4-spc <song.spc>]\n");
+    return 2;
+  }
+  std::vector<std::uint8_t> rom;
+  std::vector<std::uint8_t> spc;
+  if (!akseq::play::readFileBytes(g_ff4RomPath.string(), rom)) {
+    std::printf("error: cannot read %s\n", g_ff4RomPath.string().c_str());
+    return 2;
+  }
+  if (!g_ff4SpcPath.empty() && !akseq::play::readFileBytes(g_ff4SpcPath.string(), spc)) {
+    std::printf("error: cannot read %s\n", g_ff4SpcPath.string().c_str());
+    return 2;
+  }
+  const akseq::play::Ff4Bank built = akseq::play::buildFf4Bank(rom, spc);
+  if (!built.ok()) {
+    // Exit 2, the tool's "bad input" code, not 1: the ROM or the SPC is not what this mode needs, which
+    // is a usage problem rather than a gate failure.
+    std::printf("error: %s\n", built.error.c_str());
+    return 2;
+  }
+  printFf4BankTable(built);
+
+  std::error_code ec;
+  fs::create_directories(outDir, ec);
+  if (ec) {
+    std::printf("error: cannot create %s: %s\n", outDir.string().c_str(), ec.message().c_str());
+    return 2;
+  }
+
+  std::string manifest =
+      "id\tname\tbrrBytes\tsourceSamples\tspuSamples\tspuStart\tspuLoop\tlooped\tunityKey\t"
+      "fineCents\tsnrDb\tworstError\tloopLengthErrorCents\n";
+
+  for (const akseq::play::Ff4BankRow& row : built.rows) {
+    char stem[48];
+    std::snprintf(stem, sizeof(stem), "%02d_%s", row.sampleId, row.name.c_str());
+    for (char* p = stem; *p != '\0'; ++p) {
+      if (*p == ' ' || *p == '/') *p = '_';
+    }
+    // 1. what the BRR decoder produced, at the SFC's own 32000 Hz.
+    if (!writeMonoWav(outDir / (std::string(stem) + "_brr.wav"), row.brrPcm, 32000)) {
+      std::printf("error: cannot write %s\n", (outDir / stem).string().c_str());
+      return 2;
+    }
+    // 2. the 44100 Hz buffer that was handed to the encoder. Re-derived rather than stored: the build
+    //    is deterministic, so this is the same buffer, and a difference here would be a bug.
+    const std::vector<std::int16_t> resampled = akseq::play::resamplePcm(
+        row.brrPcm, 32000.0, 44100.0,
+        row.looped ? static_cast<std::int64_t>(row.sourceLoopSample) : -1, row.looped);
+    if (!writeMonoWav(outDir / (std::string(stem) + "_44k.wav"), resampled, 44100)) return 2;
+
+    // 3. the bank's OWN bytes, decoded back through the real SPU decoder: this is what the voice reads.
+    const std::size_t offset = row.spuStart - built.bank.spuDest;
+    const std::size_t bytes = row.spuSamples / 28u * 16u;
+    if (offset + bytes > built.bank.samples.size()) {
+      std::printf("error: articulation %d runs past the sample section\n", row.sampleId);
+      return 1;
+    }
+    const std::vector<std::int16_t> decoded = akseq::play::decodeSpuAdpcm(
+        std::span<const std::uint8_t>(built.bank.samples.data() + offset, bytes));
+    if (!writeMonoWav(outDir / (std::string(stem) + "_spu.wav"), decoded, 44100)) return 2;
+
+    char rowText[400];
+    std::snprintf(rowText, sizeof(rowText),
+                  "%d\t%s\t%zu\t%zu\t%zu\t0x%05X\t0x%05X\t%s\t%d\t%+d\t%.2f\t%.0f\t%.1f\n",
+                  row.sampleId, row.name.c_str(), row.brrBytes, row.sourceSamples, row.spuSamples,
+                  row.spuStart, row.spuLoop, row.looped ? "yes" : "no", row.unityKey,
+                  row.fineTuneCents, row.snrDb, row.worstError,
+                  row.looped ? row.loopLengthErrorCents : 0.0);
+    manifest += rowText;
+  }
+
+  const fs::path manifestPath = outDir / "manifest.tsv";
+  std::ofstream out(manifestPath);
+  if (!out) {
+    std::printf("error: cannot write %s\n", manifestPath.string().c_str());
+    return 2;
+  }
+  out << manifest;
+  out.close();
+
+  std::printf("wrote       : %zu instrument(s) as _brr.wav (32000 Hz), _44k.wav and _spu.wav "
+              "(44100 Hz)\n", built.rows.size());
+  std::printf("manifest    : %s\n", manifestPath.string().c_str());
+  return 0;
+}
+
+// `--render-bank <song.minipsf> <out.wav> <seconds>`: the whole song, through the FF4 bank.
+//
+// THE ONE THING TO KNOW BEFORE LISTENING. `Player::resolveProgram` is `program % articulationCount`, so
+// an FF7 song's 93 programs all fold onto the 22 FF4 instruments (or fewer, if an SPC narrowed the
+// bank). This is the driver's own rule, not a choice made here, and it is printed rather than left to be
+// discovered: the point of this mode is to hear FF4's samples under FF7's driver, not to claim a curated
+// instrument map. A curated map would be a change to the player, not to the bank.
+//
+// The sequence's own ADSR events still win: `PlayerOptions::honourSequenceAdsr` is on by default and this
+// leaves it alone, so where a song writes sustain levels the FF4 envelope is overridden exactly as it
+// would be for an FF7 instrument - which is what the driver does.
+int renderBank(const fs::path& path, const fs::path& outPath, double maxSeconds, unsigned rate) {
+  auto chain = loadChain(path);
+  if (!chain.ok()) {
+    std::printf("error: %s: %s\n", codeName(chain.error.code), chain.error.detail.c_str());
+    return 2;
+  }
+  auto program = flatten(chain.value);
+  if (!program.ok()) {
+    std::printf("error: flatten: %s\n", program.error.detail.c_str());
+    return 2;
+  }
+  auto decoded = akao::decode(program.value.image, program.value.loadVma);
+  if (!decoded.ok()) {
+    std::printf("error: %s: %s\n", codeName(decoded.error.code), decoded.error.detail.c_str());
+    return 2;
+  }
+  std::shared_ptr<const akseq::play::AkaoBank> bank = loadFf4BankFromOptions();
+  if (!bank) return 2;
+
+  akseq::play::PlayerOptions options;
+  options.image = program.value.image;
+  options.bank = std::move(bank);
+  options.sampleRate = rate;
+  if (auto tag = chain.value.back().tags.find("length"); tag) {
+    if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) options.playbackSeconds = *parsed;
+  }
+  if (auto tag = chain.value.back().tags.find("fade"); tag) {
+    if (const auto parsed = akseq::psf::parseTagSeconds(*tag)) options.fadeSeconds = *parsed;
+  }
+
+  std::printf("song        : %s\n", path.filename().string().c_str());
+  std::printf("program map : ProgramChange N -> articulation N %% %zu\n",
+              options.bank->articulationCount());
+  akseq::play::Player player(decoded.value, options);
+  const double seconds = std::max(0.0, std::min(player.totalSeconds(), maxSeconds));
+  const std::size_t frames =
+      static_cast<std::size_t>(seconds * static_cast<double>(rate)) +
+      static_cast<std::size_t>(rate) / 10;  // the same tail renderPcm adds
+  std::vector<std::int16_t> pcm(frames * 2, 0);
+  if (frames > 0) player.render(pcm.data(), frames);
+
+  long long peak = 0;
+  long long nonzero = 0;
+  double sumSquares = 0.0;
+  for (const std::int16_t sample : pcm) {
+    const long long magnitude = sample < 0 ? -static_cast<long long>(sample) : sample;
+    if (magnitude > peak) peak = magnitude;
+    if (sample != 0) ++nonzero;
+    sumSquares += static_cast<double>(sample) * static_cast<double>(sample);
+  }
+  const double rms = pcm.empty() ? 0.0 : std::sqrt(sumSquares / static_cast<double>(pcm.size()));
+  std::printf("rendered    : %.2f s at %u Hz, %zu frame(s)\n", seconds, rate, frames);
+  std::printf("notes       : %llu keyed on, %llu ended, %llu drum hit(s)\n",
+              static_cast<unsigned long long>(player.notesTriggered()),
+              static_cast<unsigned long long>(player.notesEnded()),
+              static_cast<unsigned long long>(player.drumNotesTriggered()));
+  std::printf("audio       : peak %lld (%.1f%% FS), RMS %.1f, non-zero %.1f%%\n", peak,
+              100.0 * static_cast<double>(peak) / 32768.0, rms,
+              pcm.empty() ? 0.0
+                          : 100.0 * static_cast<double>(nonzero) / static_cast<double>(pcm.size()));
+
+  if (!outPath.empty()) {
+    if (!akseq::play::writeWav(outPath.string(), pcm, rate)) {
+      std::printf("error: cannot write %s\n", outPath.string().c_str());
+      return 2;
+    }
+    std::printf("wrote       : %s\n", outPath.string().c_str());
+  }
+
+  if (pcm.empty() || peak == 0) {
+    std::printf("FAIL: rendered audio is silent\n");
+    return 1;
+  }
+  std::printf("PASS: audio produced through the supplied bank\n");
   return 0;
 }
 
@@ -3981,6 +4291,30 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  // THE BANK OPTIONS ARE LIFTED OUT FIRST. `--ff4-bank` and `--ff4-spc` describe the BANK a mode renders
+  // through, and every mode below is dispatched on `argv[1]` with fixed positional arguments after it -
+  // so an option that could appear anywhere has to be removed before that dispatch rather than catered
+  // for in each of the twenty modes. Removing the pair shifts the array left in place, which keeps every
+  // positional argument where the mode expects it.
+  for (int i = 1; i < argc;) {
+    const std::string option = argv[i];
+    if (option == "--ff4-bank" || option == "--ff4-spc") {
+      if (i + 1 >= argc) {
+        std::printf("error: %s needs a file\n", option.c_str());
+        return 2;
+      }
+      (option == "--ff4-bank" ? g_ff4RomPath : g_ff4SpcPath) = fs::path(argv[i + 1]);
+      for (int j = i; j + 2 <= argc; ++j) argv[j] = argv[j + 2];
+      argc -= 2;
+      continue;
+    }
+    ++i;
+  }
+  if (argc < 2) {
+    std::printf("error: --ff4-bank/--ff4-spc need a mode to act on\n");
+    return 2;
+  }
+
   const std::string arg1 = argv[1];
   if (arg1 == "--help" || arg1 == "-h") {
     usage();
@@ -4253,6 +4587,48 @@ int main(int argc, char** argv) {
       return 2;
     }
     return pianoRoll(fs::path(argv[2]), argc > 3 ? fs::path(argv[3]) : fs::path());
+  }
+  if (arg1 == "--ff4-dump") {
+    if (argc < 3) {
+      std::printf("error: --ff4-dump needs <outdir> and a bank from --ff4-bank <rom.sfc>\n");
+      return 2;
+    }
+#ifdef AKSEQ_NO_CHIP
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so the sample bank layer\n"
+                "and its transcoder were not compiled in\n");
+    return 2;
+#else
+    return ff4Dump(fs::path(argv[2]));
+#endif
+  }
+  if (arg1 == "--render-bank") {
+    if (argc < 3) {
+      std::printf("error: --render-bank needs <song.minipsf> [out.wav] [seconds], plus a bank from\n"
+                  "         --ff4-bank <ff4-rom.sfc> [--ff4-spc <song.spc>]\n");
+      return 2;
+    }
+    const fs::path out = argc > 3 ? fs::path(argv[3]) : fs::path();
+    const double seconds = argc > 4 ? std::strtod(argv[4], nullptr) : 1.0e9;
+    unsigned rate = 44100;
+    if (argc > 5) {
+      const long parsed = std::strtol(argv[5], nullptr, 10);
+      if (parsed >= 8000 && parsed <= 192000) {
+        rate = static_cast<unsigned>(parsed);
+      } else {
+        std::printf("error: rate %s is out of range (8000..192000)\n", argv[5]);
+        return 2;
+      }
+    }
+#ifdef AKSEQ_NO_CHIP
+    (void)out;
+    (void)seconds;
+    (void)rate;
+    std::printf("unavailable: this build was configured with AKSEQ_NO_CHIP, so there is no player to\n"
+                "render the song with\n");
+    return 2;
+#else
+    return renderBank(fs::path(argv[2]), out, seconds, rate);
+#endif
   }
   if (arg1 == "--coverage" || arg1 == "--coverage-gate") {
     if (argc < 3) {

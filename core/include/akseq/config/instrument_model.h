@@ -90,6 +90,114 @@ struct InstrumentModel {
   [[nodiscard]] std::string labelForSample(int id) const;
 };
 
+// ---------------------------------------------------------------------------
+// FINDING "THE SAME" INSTRUMENT IN ANOTHER BANK, BY NAME
+// ---------------------------------------------------------------------------
+//
+// WHY THIS EXISTS. The mapping modal shows one game's instruments beside FF7's, and it has to say which
+// FF7 instrument answers to, for example, FF4's `rsnare`. It used to guess with `instrumentForGm(0, gm)`
+// and then, when that found nothing, with a SUBSTRING test that only fires when the wanted name happens
+// to be contained in the candidate's - so everything else silently landed on the FIRST instrument in the
+// list, which looks deliberate and is not. The user: "GM # linking is good but we need to link more to
+// the names of the samples ... the dropdown in the modal should find the closest FF7 sample and utilize
+// it."
+//
+// WHAT IT IS. An integer score for one candidate against a wanted name, plus a best-match search over a
+// model. NO floating point, NO locale-sensitive comparison, and no dependence on anything but the inputs
+// and the model's own order, so the same inputs always give the same answer (asserted in
+// tests/instrument_model.cpp).
+//
+// THE NORMALISED FORM. Everything is compared after: lower case; separators (space, underscore, hyphen,
+// punctuation) become word breaks; a digit run after a word of two or more characters becomes its own
+// word, so "per1" is "per 1" while "B3" stays one word. The JOINED form is those words concatenated, so
+// "bpianostr", "b piano str" and "B-PIANO-STR" are the same name.
+//
+// THE RULES, STRONGEST FIRST. A name match in a stronger tier wins outright, whatever the GM numbers say;
+// the GM patch breaks ties INSIDE a tier.
+//
+//   1. EXACT      score 40000. Joined forms equal, so "rsnare" finds FF7's "Rsnare".
+//   2. WORD       score 20000 + 500 per shared word. The WANTED name is first expanded through the
+//                 synonym table, which is what lets "hsnare" (hard snare) reach FF7's plain "snare"
+//                 rather than the first of its three snare samples. A word that is ALL DIGITS is not
+//                 evidence and does not count: "sfx2" and FF7's "fm2" share a variation index, not a
+//                 name. Candidate names are matched as the bank wrote them: they are the vocabulary
+//                 being searched.
+//   3. FAMILY     score 10000 + 500 per shared family. The curated family table maps the abbreviations
+//                 and families this project actually meets - guit/guitar/nylon/steel, phh/chh/hihat,
+//                 dbass/abass/kbass/sbass, mba/marimba/dulcimer, whis/whistle/flute, timp/timpani,
+//                 hsnare/rsnare/snare/sd, hkick/kick/bass drum, crash/cym, chh/ohh, agogo/woodblock,
+//                 timbale/tom, cuica/perc/sfx, choir/voice/aah, harp, maracas, bell, noise - to a family
+//                 id. A key matches a word when they are equal, or - for keys of FOUR characters or
+//                 more - when the word contains the key, which is what reaches "bpianostr" (piano) and
+//                 "stringsN" (strings). Four is a measured floor rather than a guess: at three, the key
+//                 "str" fired inside "instrument" and an unknown name scored as a strings match.
+//   4. GM PATCH   inside a tier: +2000 when both sides name a patch and the patch AND bank agree, +1200
+//                 when the patch agrees on another bank, +1000 when the patch differs but falls in the
+//                 same GM family of eight patches, -1500 when both sides name a patch in different
+//                 families. A patch outside 0..127 is UNKNOWN, not a value: FF4SNES/instruments.json
+//                 marks its drums with 128, which is not a patch, and reading it as one would compare it
+//                 against a real FF7 patch and lose.
+//   5. SOUND EFFECT, -10000. A candidate whose patch is in GM's sound-effect family (120..127), where FF7
+//                 keeps "guitar fret", is heavily penalised unless the wanted patch is itself an effect.
+//                 It is a PENALTY and not a rejection because "guitar fret" SHARES THE WORD "guitar": left
+//                 in the running it wins the WORD tier outright against every real guitar in the bank. The
+//                 rejection this replaced depended on the wanted patch being known, and the modal's input
+//                 side once carried no patches at all - "guit" resolved to a fret squeak in the running
+//                 application. -10000 puts an effect below every family-tier candidate (10000) while an
+//                 EXACT name match (40000) still finds it, so a query for "guitar fret" keeps working.
+//
+// HARD FILTER, applied before scoring, so a candidate that fails it is never suggested: `candidate.kind`
+// must equal `wantedKind` - a drum never answers a melodic name or the reverse.
+//
+// ZERO MEANS "NO MATCH" - for an empty model, for a name and patch that agree with nothing, and when
+// every candidate of the matching family is removed by `kind`. Callers MUST treat it as "no suggestion"
+// rather than falling back to the first entry of a list; that fallback is the defect this replaces.
+struct InstrumentMatch {
+  const Instrument* instrument = nullptr;  // nullptr when nothing scored above zero
+  int score = 0;                           // 0 = no match; higher is better (the tiers above)
+  int nameTier = 0;                        // 3 exact, 2 shared word, 1 shared family, 0 name said nothing
+  bool nameExact = false;                  // tier 3
+  bool gmExact = false;                    // both sides named a patch and they are equal
+  bool drumFilterRejected = false;         // a candidate scored above this result before `kind` removed it
+  bool approximate = false;                // a family-level or GM-only answer, not a name match
+  // SHORT DIAGNOSTIC ENGLISH, for a tooltip only. This is NOT user-facing copy: a sentence the user
+  // reads comes from `locales/en.txt` and `locales/ja.txt` through `akseq::loc::tr`.
+  std::string reason;
+};
+
+// The normalised word list of a name, joined by single spaces (documented above; exported because the
+// tests and the tools both need to state what "the same name" means without duplicating the rule).
+[[nodiscard]] std::string normalizeInstrumentName(const std::string& name);
+
+// One candidate against one wanted name. 0 means "this candidate is not a match".
+[[nodiscard]] int scoreInstrumentForName(const Instrument& candidate, const std::string& wantedName,
+                                         int wantedGmPatch, int wantedGmBank, InstrumentKind wantedKind);
+
+// The best candidate in the model, with the reason and the tier flags the UI needs to explain the pick.
+[[nodiscard]] InstrumentMatch matchInstrumentForName(const InstrumentModel& model,
+                                                     const std::string& wantedName, int wantedGmPatch,
+                                                     int wantedGmBank, InstrumentKind wantedKind);
+
+// The same, returning only the instrument. `scoreOut` receives the winning score (0 with a nullptr
+// result). A tie keeps the EARLIER instrument, which for a model built in program order is the lower
+// program number - deterministic, and the reason this can be tested.
+[[nodiscard]] const Instrument* bestInstrumentForName(const InstrumentModel& model,
+                                                      const std::string& wantedName, int wantedGmPatch,
+                                                      int wantedGmBank, InstrumentKind wantedKind,
+                                                      int* scoreOut = nullptr);
+
+// The kind to use for a caller that has only a NAME and a GM patch - which is exactly what the mapping
+// modal has, since its input side is a flat `names.json` plus an `instruments.json` that marks drums
+// with patch 128. Rules, in order:
+//   * patch 128 or more (the FF4 file's drum marker) -> Drum;
+//   * patch 112..119 (GM's percussive programs) -> Drum;
+//   * the name belongs to a percussion family and to no melodic one -> Drum;
+//   * otherwise Melodic.
+// `fallback` is returned when the name and the patch say nothing at all, so a caller holding real
+// evidence (an `is_drum` flag) is never overruled by this guess.
+[[nodiscard]] InstrumentKind inferInstrumentKindFromName(const std::string& name, int gmPatch,
+                                                         InstrumentKind fallback = InstrumentKind::Melodic);
+
 // PERSISTENCE. The user's fields - a source note, a GM patch number, an instrument's own name, the
 // melodic/drum flag and the assigned-sample list - have nowhere to live in `names.json`, which is a
 // flat `{index: name}` map keyed to an articulation position and nothing more. So they go in a SECOND

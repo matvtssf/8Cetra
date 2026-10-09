@@ -6,6 +6,8 @@
 // is the part tested hardest.
 
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 
 #include "akseq/config/instrument_model.h"
@@ -308,6 +310,417 @@ void testInstrumentJsonRoundTrips() {
 
 }  // namespace
 
+// --- finding an FF4 instrument in the FF7 bank, BY NAME ---------------------------------------------
+//
+// THE USER'S ACCEPTANCE CRITERION: "GM # linking is good but we need to link more to the names of the
+// samples, that would be better. The dropdown in the modal should find the closest FF7 sample and
+// utilize it."
+//
+// WHAT IS ASSERTED HERE. The 22 FF4 AKAO samples, each with the FF7 instrument a musician would pick for
+// it, listed explicitly. The FF4 names and patches are FF4SNES/names.json and FF4SNES/instruments.json as
+// they stand (names reconciled against the extracted audio in this round; see the source fields there).
+//
+// THE FF7 SIDE, TWICE OVER. The table below is a MIRROR of FF7PSF/instruments.json - every named program,
+// its patch, its bank and its drum flag - so this test runs on a machine without the repository's data.
+// Where the real file can be found from the working directory it is used INSTEAD, so the pairs are
+// asserted against the very bank the application loads, and the mirror cannot drift unnoticed.
+
+namespace {
+
+using akseq::config::bestInstrumentForName;
+using akseq::config::inferInstrumentKindFromName;
+using akseq::config::Instrument;
+using akseq::config::InstrumentKind;
+using akseq::config::InstrumentMatch;
+using akseq::config::InstrumentModel;
+using akseq::config::InstrumentNames;
+using akseq::config::matchInstrumentForName;
+using akseq::config::modelFromBank;
+using akseq::config::normalizeInstrumentName;
+using akseq::config::scoreInstrumentForName;
+
+struct Ff7Entry {
+  int program;
+  const char* name;
+  int gm;
+  int bank;
+  bool drum;
+};
+
+const Ff7Entry kFf7[] = {
+    {0, "Sine Wave Mid", 80, 0, false},   {1, "Bsine", 38, 0, false},
+    {2, "prophet", 90, 0, false},         {3, "moog", 39, 0, false},
+    {4, "resonantnoise", 103, 0, false},  {5, "pinknoise", 122, 0, false},
+    {6, "cnoise", 118, 0, true},          {7, "gun1", 127, 0, false},
+    {8, "restone", 98, 0, false},         {9, "source3", 99, 0, false},
+    {10, "machinegun", 127, 1, false},    {11, "prophet", 90, 1, false},
+    {12, "fm", 81, 0, false},             {13, "fm2", 81, 1, false},
+    {14, "moveDuty10", 80, 1, false},     {15, "moveTri", 82, 0, false},
+    {16, "tamb", 118, 1, true},           {17, "Mdaiko", 116, 0, true},
+    {18, "epiano", 4, 0, false},          {19, "square", 80, 2, false},
+    {20, "saw", 81, 2, false},            {21, "triS", 82, 1, false},
+    {22, "sine2", 80, 3, false},          {23, "moveDuty10 check", 80, 4, false},
+    {24, "moveTri", 82, 2, false},        {25, "pulse_arp", 84, 0, false},
+    {26, "Ocym2", 119, 0, true},          {27, "steel2", 25, 0, false},
+    {28, "sbass", 36, 0, false},          {29, "per1", 116, 1, true},
+    {30, "per2", 118, 2, true},           {31, "oboe2", 68, 0, false},
+    {32, "bassoon", 70, 0, false},        {33, "trombone", 57, 0, false},
+    {34, "horn", 60, 0, false},           {35, "tuba", 58, 0, false},
+    {36, "Rsnare", 118, 3, true},         {37, "Chh", 118, 4, true},
+    {38, "Ohh", 119, 1, true},            {39, "orchhit", 55, 0, false},
+    {40, "lpiano", 1, 0, false},          {41, "per3", 115, 0, true},
+    {42, "strings", 48, 0, false},        {43, "Hstr", 49, 0, false},
+    {44, "choir", 52, 0, false},          {45, "timpani", 47, 0, false},
+    {46, "flute", 73, 0, false},          {47, "harp", 46, 0, false},
+    {48, "clarinet", 71, 0, false},       {49, "trumpet", 56, 0, false},
+    {50, "Tbell", 14, 0, false},          {51, "pizz", 45, 0, false},
+    {52, "piano", 0, 0, false},           {53, "tom", 117, 0, true},
+    {54, "drumroll", 118, 5, true},       {55, "Kbass", 43, 0, false},
+    {56, "Abass", 32, 0, false},          {57, "banjo", 105, 0, false},
+    {58, "fiddle", 110, 0, false},        {59, "mandolin", 25, 1, false},
+    {60, "gSTR", 48, 1, false},           {61, "Mistpad", 88, 0, false},
+    {62, "Jstr", 48, 2, false},           {63, "laments", 92, 0, false},
+    {64, "kick", 116, 2, true},           {65, "crash", 119, 2, true},
+    {66, "snare", 118, 6, true},          {67, "Jstr", 48, 3, false},
+    {68, "nylon2", 24, 0, false},         {69, "drum1", 116, 3, true},
+    {70, "drum2", 117, 1, true},          {71, "guitar fret", 120, 0, false},
+    {72, "ride", 119, 3, true},           {73, "Eguitar", 27, 0, false},
+    {74, "organ", 16, 0, false},          {75, "Vsnare", 118, 7, true},
+    {76, "cutting", 28, 0, false},        {77, "ventur", 29, 0, false},
+    {78, "Ebass", 33, 0, false},          {79, "rim", 115, 1, true},
+    {80, "congaL", 116, 4, true},         {81, "congaH", 117, 2, true},
+    {82, "maracas", 118, 8, true},        {83, "stringsN", 48, 4, false},
+    {84, "stringsF", 48, 5, false},       {85, "yapoo", 54, 0, false},
+    {86, "Dguitar", 30, 0, false},        {87, "B3", 18, 0, false},
+    {88, "snap", 115, 2, true},           {89, "pop", 115, 3, true},
+    {90, "block", 115, 4, true},          {91, "dulcimer", 15, 0, false},
+    {92, "grunt", 54, 1, false},          {93, "achoir", 52, 1, false},
+    {94, "bchoir", 52, 2, false},         {95, "c1choir", 52, 3, false},
+    {96, "c2choir", 52, 4, false},        {97, "dchoir", 52, 5, false},
+    {98, "echoir", 52, 6, false},
+};
+
+InstrumentModel ff7Model(std::string* source) {
+  InstrumentNames none;
+  InstrumentModel model = modelFromBank(0, none, 128);
+  const char* paths[] = {"FF7PSF/instruments.json", "../FF7PSF/instruments.json",
+                         "../../FF7PSF/instruments.json"};
+  for (const char* path : paths) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) continue;
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string error;
+    if (!text.empty() && akseq::config::loadInstrumentJson(text, model, &error)) {
+      *source = path;
+      return model;
+    }
+  }
+  *source = "the embedded mirror of FF7PSF/instruments.json";
+  for (const Ff7Entry& entry : kFf7) {
+    Instrument* instrument = const_cast<Instrument*>(model.instrumentForProgram(entry.program));
+    if (instrument == nullptr) continue;
+    instrument->name = entry.name;
+    instrument->generalMidiPatch = entry.gm;
+    instrument->generalMidiBank = entry.bank;
+    instrument->kind = entry.drum ? InstrumentKind::Drum : InstrumentKind::Melodic;
+  }
+  return model;
+}
+
+// THE CURATION. One row per FF4 sample id. `approximate` is true where FF7 has no instrument of that kind
+// at all and the answer is the nearest member of the family - which the modal is expected to show as a
+// family-level suggestion rather than as a match.
+struct CuratedPair {
+  int id;
+  const char* ff4;      // FF4SNES/names.json
+  int gm;               // FF4SNES/instruments.json (128 = the drum marker, not a patch)
+  int program;          // the FF7 program a musician would pick
+  const char* ff7;      // its name in FF7PSF/instruments.json
+  bool approximate;
+};
+
+const CuratedPair kPairs[] = {
+    {1, "strings", 48, 42, "strings", false},
+    {2, "guit", 24, 68, "nylon2", false},
+    {3, "piano", 0, 52, "piano", false},
+    {4, "harp", 46, 47, "harp", false},
+    {5, "organ", 19, 74, "organ", false},
+    {6, "trumpet", 56, 49, "trumpet", false},
+    {7, "flute", 73, 46, "flute", false},
+    {8, "marimba", 12, 91, "dulcimer", true},
+    {9, "dbass", 33, 78, "Ebass", false},
+    {10, "timpani", 47, 45, "timpani", false},
+    {11, "bpianostr", 1, 52, "piano", false},
+    {12, "rsnare", 128, 36, "Rsnare", false},
+    {13, "kick", 128, 64, "kick", false},
+    {14, "hsnare", 128, 66, "snare", false},
+    {15, "hkick", 128, 64, "kick", false},
+    {16, "crash", 128, 65, "crash", false},
+    {17, "phh", 128, 37, "Chh", true},
+    {18, "agogo", 113, 90, "block", true},
+    {19, "maracas", 128, 82, "maracas", false},
+    {20, "cuica", 128, 29, "per1", true},
+    {21, "timbale", 128, 53, "tom", true},
+    {22, "whistle", 78, 46, "flute", true},
+};
+
+std::string rowLabel(const CuratedPair& pair, const char* what) {
+  return std::string("#") + std::to_string(pair.id) + " " + pair.ff4 + " " + what;
+}
+
+void testEveryFf4SampleFindsItsFf7Instrument() {
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+  CHECK(model.instruments.size() == 128, "the FF7 model has 128 programs",
+        std::to_string(model.instruments.size()), "128");
+
+  for (const CuratedPair& pair : kPairs) {
+    // THE KIND the modal has to infer, since its input side is a flat names.json plus a patch column.
+    const InstrumentKind kind = inferInstrumentKindFromName(pair.ff4, pair.gm);
+    const InstrumentMatch match = matchInstrumentForName(model, pair.ff4, pair.gm, 0, kind);
+    const int program = match.instrument != nullptr ? match.instrument->program : -1;
+    const std::string want = std::to_string(pair.program) + " (" + pair.ff7 + ")";
+
+    CHECK(program == pair.program, rowLabel(pair, "resolves to").c_str(), std::to_string(program),
+          want);
+    CHECK(match.score > 0, rowLabel(pair, "scored above zero").c_str(), std::to_string(match.score),
+          "> 0");
+    CHECK(match.approximate == pair.approximate, rowLabel(pair, "confidence").c_str(),
+          match.approximate ? "approximate" : "confident", pair.approximate ? "approximate" : "confident");
+    CHECK(!match.reason.empty(), rowLabel(pair, "explains itself").c_str(), match.reason, "a reason");
+
+    // DETERMINISM: the same question twice, and the per-candidate scorer agreeing with the search.
+    const InstrumentMatch again = matchInstrumentForName(model, pair.ff4, pair.gm, 0, kind);
+    CHECK(again.instrument == match.instrument && again.score == match.score,
+          rowLabel(pair, "is deterministic").c_str(),
+          again.instrument != nullptr ? std::to_string(again.instrument->program) : "nullptr",
+          match.instrument != nullptr ? std::to_string(match.instrument->program) : "nullptr");
+    if (match.instrument != nullptr) {
+      const int one = scoreInstrumentForName(*match.instrument, pair.ff4, pair.gm, 0, kind);
+      CHECK(one == match.score, rowLabel(pair, "scorer agrees with the search").c_str(),
+            std::to_string(one), std::to_string(match.score));
+    }
+  }
+  std::printf("instrument_model: FF7 model from %s\n", source.c_str());
+}
+
+void testTheSameNameWrittenDifferentlyMatchesTheSame() {
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+
+  CHECK(normalizeInstrumentName("B-PIANO-STR") == normalizeInstrumentName("b piano str"),
+        "separators and case do not matter", normalizeInstrumentName("B-PIANO-STR"),
+        normalizeInstrumentName("b piano str"));
+  CHECK(normalizeInstrumentName("Rsnare") == normalizeInstrumentName("rsnare"),
+        "an exact name is case-insensitive", normalizeInstrumentName("Rsnare"), "rsnare");
+  CHECK(normalizeInstrumentName("per1") == "per 1", "a digit run after a word is its own word",
+        normalizeInstrumentName("per1"), "per 1");
+  CHECK(normalizeInstrumentName("B3") == "b3", "but a one-letter word keeps its digit",
+        normalizeInstrumentName("B3"), "b3");
+
+  const InstrumentMatch spaced =
+      matchInstrumentForName(model, "b piano str", 1, 0, InstrumentKind::Melodic);
+  const InstrumentMatch glued =
+      matchInstrumentForName(model, "bpianostr", 1, 0, InstrumentKind::Melodic);
+  CHECK(spaced.instrument == glued.instrument && spaced.instrument != nullptr,
+        "the same FF4 name written either way finds one instrument",
+        spaced.instrument != nullptr ? std::to_string(spaced.instrument->program) : "nullptr",
+        glued.instrument != nullptr ? std::to_string(glued.instrument->program) : "nullptr");
+  CHECK(spaced.score == glued.score, "and scores the same", std::to_string(spaced.score),
+        std::to_string(glued.score));
+}
+
+void testKindIsAHardFilter() {
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+
+  // A DRUM DOES NOT ANSWER A MELODIC NAME, whatever it is called.
+  const InstrumentMatch melodic = matchInstrumentForName(model, "kick", 128, 0, InstrumentKind::Melodic);
+  CHECK(melodic.instrument == nullptr, "a drum name asked as melodic resolves to nothing",
+        melodic.instrument != nullptr ? std::to_string(melodic.instrument->program) : "nullptr",
+        "nullptr");
+  CHECK(melodic.drumFilterRejected, "and the rejection is reported rather than hidden",
+        melodic.drumFilterRejected ? "reported" : "hidden", "reported");
+
+  // AND THE REVERSE.
+  const InstrumentMatch drum = matchInstrumentForName(model, "strings", 48, 0, InstrumentKind::Drum);
+  CHECK(drum.instrument == nullptr, "a melodic name asked as a drum resolves to nothing",
+        drum.instrument != nullptr ? std::to_string(drum.instrument->program) : "nullptr", "nullptr");
+
+  // Every answer really is of the kind that was asked for, including the family-level ones.
+  for (const CuratedPair& pair : kPairs) {
+    const InstrumentKind kind = inferInstrumentKindFromName(pair.ff4, pair.gm);
+    const InstrumentMatch match = matchInstrumentForName(model, pair.ff4, pair.gm, 0, kind);
+    if (match.instrument == nullptr) continue;
+    CHECK(match.instrument->kind == kind, rowLabel(pair, "kept the kind").c_str(),
+          match.instrument->kind == InstrumentKind::Drum ? "drum" : "melodic",
+          kind == InstrumentKind::Drum ? "drum" : "melodic");
+  }
+}
+
+void testNothingMatchingIsNotIndexZero() {
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+
+  int score = -1;
+  const Instrument* none =
+      bestInstrumentForName(model, "zzz not an instrument", -1, 0, InstrumentKind::Melodic, &score);
+  CHECK(none == nullptr, "an unknown name and no patch resolve to NOTHING",
+        none != nullptr ? std::to_string(none->program) : "nullptr", "nullptr");
+  CHECK(score == 0, "and the score is zero", std::to_string(score), "0");
+  // THE DEFECT THIS REPLACES: the modal used to leave every unmatched row on the FIRST instrument, which
+  // looks like a deliberate choice. Program 0 exists and must not be what comes back.
+  CHECK(model.instrumentForProgram(0) != nullptr, "program 0 exists (so nullptr is a real answer)",
+        model.instrumentForProgram(0) != nullptr ? "yes" : "no", "yes");
+
+  InstrumentModel empty;
+  CHECK(bestInstrumentForName(empty, "kick", 128, 0, InstrumentKind::Drum) == nullptr,
+        "an empty model resolves to nothing", "nullptr", "nullptr");
+
+  // THE BOOT SFX. FF4SNES/instruments.json leaves their patch UNASSIGNED now: it used to claim GM Lead
+  // 1..7 (80..86), which nothing supports - the samples are 1-2 ms clicks, not synth leads - and with
+  // those in place the modal confidently linked a menu blip to FF7's "Sine Wave Mid". A name and a patch
+  // that say nothing therefore suggest nothing, which is the honest answer; read as the percussion
+  // one-shots they audibly are, they find FF7's generic percussion, weakly and marked as such.
+  for (int id = 100; id <= 106; ++id) {
+    const std::string name = "sfx" + std::to_string(id - 100);
+    const InstrumentMatch asMelodic =
+        matchInstrumentForName(model, name, -1, 0, InstrumentKind::Melodic);
+    CHECK(asMelodic.instrument == nullptr, "a boot SFX suggests nothing when it is not a drum",
+          asMelodic.instrument != nullptr ? std::to_string(asMelodic.instrument->program) : "nullptr",
+          "nullptr");
+    const InstrumentMatch asDrum = matchInstrumentForName(model, name, -1, 0, InstrumentKind::Drum);
+    CHECK(asDrum.instrument != nullptr && asDrum.instrument->program == 29,
+          "read as a percussion one-shot it finds FF7's generic percussion",
+          asDrum.instrument != nullptr ? std::to_string(asDrum.instrument->program) : "nullptr", "29");
+    CHECK(asDrum.approximate, "and it says so", asDrum.approximate ? "approximate" : "confident",
+          "approximate");
+  }
+}
+
+void testGmStillLinksWhenTheNameSaysNothing() {
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+
+  // THE USER'S OWN WORDS: "GM # linking is good". A name nothing recognises must still reach the patch.
+  const Instrument* byGm =
+      bestInstrumentForName(model, "an unrecognised sample", 52, 0, InstrumentKind::Melodic);
+  CHECK(byGm != nullptr && byGm->program == 44, "a known patch still finds its instrument",
+        byGm != nullptr ? std::to_string(byGm->program) : "nullptr", "44 choir");
+
+  // A DRUM MARKER IS NOT A PATCH. 128 is what the FF4 file writes for a drum kit, and reading it as a
+  // patch would compare it against real FF7 patches and lose every time - which is exactly why the
+  // percussion rows used to land on the first instrument.
+  const Instrument* kick = bestInstrumentForName(model, "kick", 128, 0, InstrumentKind::Drum);
+  CHECK(kick != nullptr && kick->program == 64, "the 128 drum marker does not stop a name match",
+        kick != nullptr ? std::to_string(kick->program) : "nullptr", "64 kick");
+
+  // GM 120..127 IS SOUND EFFECTS, NOT AN INSTRUMENT: FF7's "guitar fret" (patch 120) is a fret squeak
+  // and must not answer a query for a guitar, however well its name matches.
+  const Instrument* guit = bestInstrumentForName(model, "guit", 24, 0, InstrumentKind::Melodic);
+  CHECK(guit != nullptr && guit->program == 68,
+        "a guitar is found by the guitar family AND the patch, not by the fret-noise patch",
+        guit != nullptr ? std::to_string(guit->program) : "nullptr", "68 nylon2");
+}
+
+void testKindInferenceFromANameAndAPatch() {
+  // The modal's input side has no kind column it can trust, so this is what it uses. Asserted because a
+  // wrong kind silently empties the search: the hard filter would remove every candidate.
+  CHECK(inferInstrumentKindFromName("kick", 128) == InstrumentKind::Drum,
+        "the 128 drum marker is a drum", "drum", "drum");
+  CHECK(inferInstrumentKindFromName("agogo", 113) == InstrumentKind::Drum,
+        "GM's percussive programs are drums", "drum", "drum");
+  CHECK(inferInstrumentKindFromName("rsnare", -1) == InstrumentKind::Drum,
+        "a percussion family with no patch is a drum", "drum", "drum");
+  CHECK(inferInstrumentKindFromName("cuica", -1) == InstrumentKind::Drum, "and so is a cuica", "drum",
+        "drum");
+  CHECK(inferInstrumentKindFromName("timpani", 47) == InstrumentKind::Melodic,
+        "a timpani is the MELODIC GM patch 47, and FF7 agrees", "melodic", "melodic");
+  CHECK(inferInstrumentKindFromName("strings", 48) == InstrumentKind::Melodic, "strings are melodic",
+        "melodic", "melodic");
+  CHECK(inferInstrumentKindFromName("whistle", 78) == InstrumentKind::Melodic,
+        "a whistle is a melodic pipe, not a drum", "melodic", "melodic");
+  CHECK(inferInstrumentKindFromName("zzz", -1, InstrumentKind::Drum) == InstrumentKind::Drum,
+        "a name and a patch that say nothing keep the caller's own evidence", "drum", "drum");
+}
+
+void testGuitarIsNotAnsweredByFretNoise() {
+  // A DEFECT FOUND IN THE RUNNING MODAL, kept as a test. The dialog was being fed NO patch for any row
+  // (see the trap asserted in testInstrumentJsonIntoAnEmptyModelLeavesNoSamples), so this is the exact
+  // query the application made, and FF7's "guitar fret" - which SHARES THE WORD "guitar" - won outright.
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+
+  const Instrument* withoutPatch = bestInstrumentForName(model, "guit", -1, 0, InstrumentKind::Melodic);
+  CHECK(withoutPatch != nullptr && withoutPatch->program != 71,
+        "a fret squeak does not answer a guitar even with no patch to check it against",
+        withoutPatch != nullptr ? std::to_string(withoutPatch->program) : "nullptr", "not 71");
+  CHECK(withoutPatch != nullptr && withoutPatch->program == 27,
+        "with no patch, the guitar family's first member is the answer (steel guitar)",
+        withoutPatch != nullptr ? std::to_string(withoutPatch->program) : "nullptr", "27 steel2");
+  // The penalty is a weight, not a blacklist: a query for the effect itself must still find it.
+  const Instrument* fret = bestInstrumentForName(model, "guitar fret", 120, 0, InstrumentKind::Melodic);
+  CHECK(fret != nullptr && fret->program == 71, "a query for the fret noise itself still finds it",
+        fret != nullptr ? std::to_string(fret->program) : "nullptr", "71 guitar fret");
+}
+
+void testInstrumentJsonIntoAnEmptyModelLeavesNoSamples() {
+  // THE TRAP THAT CAUSED TWO DEFECTS IN THE RUNNING MODAL. ui/shell.cpp's FF4 metadata block loads
+  // FF4SNES/instruments.json into a DEFAULT-CONSTRUCTED model and then reads `model.samples` for the
+  // patches. loadInstrumentJson NEVER CREATES A SAMPLE - "a sample the bank does not have is REPORTED,
+  // never created" - so `samples` stays empty, every patch is dropped, and the dialog receives no GM
+  // evidence for any row. The patches ARE there, on the instruments. Both halves are asserted here so
+  // that the next caller cannot repeat it in silence.
+  InstrumentModel model;  // empty, exactly as that call site builds it
+  const std::string json =
+      "{ \"2\": { \"name\": \"guit\", \"gm_patch\": 24, \"gm_bank\": 0, \"is_drum\": false },"
+      "  \"13\": { \"name\": \"kick\", \"gm_patch\": 128, \"gm_bank\": 0, \"is_drum\": true } }";
+  CHECK(akseq::config::loadInstrumentJson(json, model), "the patch file loads", "true", "true");
+  CHECK(model.samples.empty(), "an empty model gets NO samples from a patch file",
+        std::to_string(model.samples.size()), "0");
+
+  const Instrument* guitar = model.instrumentForProgram(2);
+  CHECK(guitar != nullptr && guitar->generalMidiPatch == 24,
+        "the patch is on the INSTRUMENT, which is where a caller must read it",
+        guitar != nullptr ? std::to_string(guitar->generalMidiPatch) : "nullptr", "24");
+  const Instrument* kick = model.instrumentForProgram(13);
+  CHECK(kick != nullptr && kick->kind == InstrumentKind::Drum, "and so is the drum flag",
+        kick != nullptr ? std::to_string(static_cast<int>(kick->kind)) : "nullptr", "1");
+}
+
+void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
+  // THE INPUT SIDE, measured on the repository's own file rather than on the table above: one name and one
+  // patch per id, read from the INSTRUMENTS, plus a drum flag that agrees with what the name implies. That
+  // is the shape the dialog needs, and it is the shape the call site was not producing.
+  const char* path = "FF4SNES/instruments.json";
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    std::printf("instrument_model: SKIP the FF4 input contract: %s is not readable from here\n", path);
+    return;
+  }
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  InstrumentModel ff4;
+  CHECK(akseq::config::loadInstrumentJson(text, ff4), "FF4SNES/instruments.json loads", "true", "true");
+
+  for (const CuratedPair& pair : kPairs) {
+    const Instrument* inst = ff4.instrumentForProgram(pair.id);
+    const std::string got =
+        inst == nullptr ? "nullptr"
+                        : inst->name + " patch " + std::to_string(inst->generalMidiPatch) +
+                              (inst->kind == InstrumentKind::Drum ? " drum" : " melodic");
+    const std::string want = std::string(pair.ff4) + " patch " + std::to_string(pair.gm);
+    CHECK(inst != nullptr && inst->name == pair.ff4 && inst->generalMidiPatch == pair.gm,
+          "the FF4 input carries the curated name and patch for this id", got, want);
+    if (inst != nullptr) {
+      const InstrumentKind implied = inferInstrumentKindFromName(pair.ff4, pair.gm);
+      CHECK(inst->kind == implied, "and its drum flag agrees with the kind the name implies", got,
+            implied == InstrumentKind::Drum ? "drum" : "melodic");
+    }
+  }
+}
+
+}  // namespace
+
 int main() {
   testNamesMigrateToSamplesWithoutLoss();
   testInstrumentsAreSeparateObjectsFromSamples();
@@ -317,6 +730,15 @@ int main() {
   testManifestRoundTripsEveryUserField();
   testManifestIgnoresWhatItDoesNotKnow();
   testInstrumentJsonRoundTrips();
+  testEveryFf4SampleFindsItsFf7Instrument();
+  testTheSameNameWrittenDifferentlyMatchesTheSame();
+  testKindIsAHardFilter();
+  testNothingMatchingIsNotIndexZero();
+  testGmStillLinksWhenTheNameSaysNothing();
+  testKindInferenceFromANameAndAPatch();
+  testGuitarIsNotAnsweredByFretNoise();
+  testInstrumentJsonIntoAnEmptyModelLeavesNoSamples();
+  testTheFf4DataSatisfiesTheContractTheModalNeeds();
 
   std::printf("instrument_model: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;

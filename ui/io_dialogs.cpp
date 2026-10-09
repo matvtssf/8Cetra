@@ -492,7 +492,8 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::map<int, std::string>& snesNames,
     const std::map<int, int>& snesGmPatches,
     const akseq::config::InstrumentModel& ff7Model,
-    QWidget* parent)
+    QWidget* parent,
+    const std::map<int, akseq::config::InstrumentKind>& snesKinds)
     : QDialog(parent) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   setMinimumWidth(540);
@@ -514,9 +515,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   auto* form = new QFormLayout(scrollWidget);
   form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
-  // Collect all FF7 instruments for dropdown
+  // Collect all FF7 instruments for dropdown. ROW 0 IS NOT AN INSTRUMENT: it is the "no suggestion"
+  // placeholder, and its program value is -1. The modal used to leave every row it could not match on
+  // the FIRST instrument in this list, which reads as a deliberate choice and is not: with the
+  // placeholder, "nothing matched" is a state the user can see and can leave alone.
   QStringList ff7Options;
   std::vector<int> ff7ProgValues;
+  ff7Options.push_back(QString::fromStdString(akseq::loc::tr("map.noSuggestion")));
+  ff7ProgValues.push_back(-1);
   for (const auto& inst : ff7Model.instruments) {
     QString label = QStringLiteral("%1: %2").arg(inst.program).arg(QString::fromStdString(inst.name));
     if (inst.generalMidiPatch >= 0) {
@@ -525,7 +531,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     ff7Options.push_back(label);
     ff7ProgValues.push_back(inst.program);
   }
-  if (ff7Options.isEmpty()) {
+  if (ff7ProgValues.size() == 1) {
     for (int p = 0; p < 128; ++p) {
       ff7Options.push_back(QString::fromStdString(
           akseq::loc::tr("map.program", {{"number", std::to_string(p)}})));
@@ -545,33 +551,61 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     auto itG = snesGmPatches.find(snesId);
     if (itG != snesGmPatches.end()) gm = itG->second;
 
+    // THE KIND, which is a HARD FILTER in the search: a drum never answers a melodic name or the reverse.
+    // A caller that knows the flag passes it; otherwise it is inferred from the name and the patch, and
+    // FF4SNES/instruments.json marks its drums with patch 128, which is what makes that work.
+    akseq::config::InstrumentKind kind = akseq::config::inferInstrumentKindFromName(sName, gm);
+    const auto itK = snesKinds.find(snesId);
+    if (itK != snesKinds.end()) kind = itK->second;
+
     QString label = QStringLiteral("#%1 %2").arg(snesId).arg(QString::fromStdString(sName));
     if (gm >= 0) label += QStringLiteral(" [GM %1]").arg(gm);
 
     auto* combo = new QComboBox(scrollWidget);
     combo->addItems(ff7Options);
 
-    // Auto-select best match by GM patch or matching name
+    // THE CLOSEST FF7 SAMPLE, BY NAME. This replaced `instrumentForGm(0, gm)` followed by a substring
+    // test: the GM lookup only searched bank 0 and the substring test only fired when the SNES name
+    // happened to be contained in the FF7 name, so everything else landed on row 0.
     int bestIdx = 0;
-    if (gm >= 0) {
-      const auto* matchInst = ff7Model.instrumentForGm(0, gm);
-      if (matchInst != nullptr) {
-        for (std::size_t i = 0; i < ff7ProgValues.size(); ++i) {
-          if (ff7ProgValues[i] == matchInst->program) {
-            bestIdx = static_cast<int>(i);
-            break;
-          }
-        }
-      }
-    }
-    if (bestIdx == 0 && !sName.empty()) {
-      QString lower = QString::fromStdString(sName).toLower();
-      for (int i = 0; i < ff7Options.size(); ++i) {
-        if (ff7Options[i].toLower().contains(lower)) {
-          bestIdx = i;
+    const akseq::config::InstrumentMatch match =
+        akseq::config::matchInstrumentForName(ff7Model, sName, gm, 0, kind);
+    if (match.instrument != nullptr) {
+      for (std::size_t i = 0; i < ff7ProgValues.size(); ++i) {
+        if (ff7ProgValues[i] == match.instrument->program) {
+          bestIdx = static_cast<int>(i);
           break;
         }
       }
+    }
+    // `bestIdx == 0` after the search means the winning program is not in the list at all, which a model
+    // built from the same instruments cannot produce; it is treated as "no suggestion" rather than as a
+    // match, so a marking can never land on the placeholder row.
+    if (match.instrument != nullptr && bestIdx > 0) {
+      // MARKED, not just selected: the entry itself carries a suffix from the catalog, so a row that was
+      // matched looks different from a row that was left alone. The score and the diagnostic reason go in
+      // the tooltip - the sentence the user reads comes from `locales/*.txt`, the reason does not.
+      const QString suffix = QString::fromStdString(
+          akseq::loc::tr(match.approximate ? "map.matchApprox" : "map.matchBest"));
+      QString marked = ff7Options[bestIdx];
+      marked += QStringLiteral(" - ") + suffix;
+      combo->setItemText(bestIdx, marked);
+      // A MATCH WITH NO NAME EVIDENCE IS NOT "chosen by name": the tier says the name contributed
+      // nothing and the GM patch alone decided, and the sentence the user reads has to say so or it is a
+      // claim the search cannot support.
+      QString tip = QString::fromStdString(akseq::loc::tr(
+          match.nameTier > 0 ? "map.matchTooltip" : "map.matchGmTooltip",
+          {{"score", std::to_string(match.score)}}));
+      if (!match.reason.empty()) {
+        tip += QStringLiteral("\n") + QString::fromStdString(match.reason);
+      }
+      if (match.drumFilterRejected) {
+        tip += QStringLiteral("\n") + QString::fromStdString(akseq::loc::tr("map.matchKindRejected"));
+      }
+      combo->setItemData(bestIdx, tip, Qt::ToolTipRole);
+      combo->setToolTip(tip);
+    } else {
+      combo->setToolTip(QString::fromStdString(akseq::loc::tr("map.noSuggestion.desc")));
     }
     combo->setCurrentIndex(bestIdx);
     combos_[snesId] = combo;
@@ -582,6 +616,23 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   scroll->setWidget(scrollWidget);
   col->addWidget(scroll, 1);
 
+  // ONE place that reads the rows into the result, so the two accept buttons cannot drift apart. A row
+  // left on the "no suggestion" placeholder is OMITTED from the mapping rather than stored as a guess:
+  // the converter then applies its own default for that program, which is the behaviour the mapping had
+  // before for an unknown id, but here it is a state the user chose on purpose and can see.
+  const auto collect = [this, ff7ProgValues]() {
+    result_.mapping.clear();
+    for (auto& [snesId, combo] : combos_) {
+      const int idx = combo->currentIndex();
+      if (idx < 0 || idx >= static_cast<int>(ff7ProgValues.size())) {
+        result_.mapping[snesId] = snesId;
+        continue;
+      }
+      if (ff7ProgValues[idx] < 0) continue;  // the placeholder: no suggestion
+      result_.mapping[snesId] = ff7ProgValues[idx];
+    }
+  };
+
   // Bottom action bar
   auto* btnRow = new QHBoxLayout();
 
@@ -589,15 +640,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   replaceBtn->setToolTip(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank.desc")));
   replaceBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
   replaceBtn->setDefault(true);
-  connect(replaceBtn, &QPushButton::clicked, this, [this, ff7ProgValues]() {
+  connect(replaceBtn, &QPushButton::clicked, this, [this, collect]() {
     result_.accepted = true;
     result_.replaceSoundbank = true;
-    for (auto& [snesId, combo] : combos_) {
-      int idx = combo->currentIndex();
-      result_.mapping[snesId] = (idx >= 0 && idx < static_cast<int>(ff7ProgValues.size()))
-                                    ? ff7ProgValues[idx]
-                                    : snesId;
-    }
+    collect();
     accept();
   });
   btnRow->addWidget(replaceBtn);
@@ -610,20 +656,21 @@ InstrumentMappingDialog::InstrumentMappingDialog(
 
   auto* applyBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.apply")), this);
   applyBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
-  connect(applyBtn, &QPushButton::clicked, this, [this, ff7ProgValues]() {
+  connect(applyBtn, &QPushButton::clicked, this, [this, collect]() {
     result_.accepted = true;
     result_.replaceSoundbank = false;
-    for (auto& [snesId, combo] : combos_) {
-      int idx = combo->currentIndex();
-      result_.mapping[snesId] = (idx >= 0 && idx < static_cast<int>(ff7ProgValues.size()))
-                                    ? ff7ProgValues[idx]
-                                    : snesId;
-    }
+    collect();
     accept();
   });
   btnRow->addWidget(applyBtn);
 
   col->addLayout(btnRow);
+}
+
+QString InstrumentMappingDialog::tooltipFor(int snesId) const {
+  const auto it = combos_.find(snesId);
+  if (it == combos_.end() || it->second == nullptr) return QString();
+  return it->second->toolTip();
 }
 
 }  // namespace akseq::ui

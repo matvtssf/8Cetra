@@ -41,9 +41,14 @@
 //   6. IT DOES NOT TEST MORE THAN TWO SECTIONS. The cap is four; a three-section image constructs
 //      fine but its merge order has no measured case behind it, so it is not asserted.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "akseq/chip/spu_voice.h"
@@ -94,6 +99,186 @@ void putRecord(std::vector<std::uint8_t>& image, std::size_t off, std::uint32_t 
   const std::uint8_t adsr[8] = {0x00, 0x0F, 0x0F, 0x7F, 0x05, 0x01, 0x03, 0x03};
   for (std::size_t i = 0; i < 8; ++i) image[off + 0x08 + i] = adsr[i];
   for (std::size_t i = 0; i < 12; ++i) putLe32(image, off + 0x10 + 4 * i, 0x1000);
+}
+
+// =============================================================================
+// THE TRANSCODE'S OWN TEST MATERIAL
+// =============================================================================
+//
+// WHY EVERY CONSTANT BELOW COMES FROM PYTHON. The BRR decoder in core/src/play/akao_bank.cpp is a port
+// of tools/snes_sample_extract.py::decode_brr_stream, and a port checked against itself proves nothing.
+// The vector, the PCM it decodes to and the digests were all produced by the PYTHON decoder
+// (scratch/bank-transcode/gen_constants.py) and are embedded here so the C++ has to agree with a
+// separate implementation on every sample, not on a summary statistic.
+//
+// The vector is synthetic and needs no fixture at all. The digests need an FF4 ROM, so that section
+// reports itself as NOT RUN rather than passing quietly when the ROM is absent - see the FF4 section in
+// main() for why it does not exit 3 (this test has no SKIP_RETURN_CODE, so exit 3 would be a FAILURE).
+
+// ---- synthetic BRR known-answer vector (from tools/snes_sample_extract.py) ----
+const std::uint8_t kBrrVector[45] = {
+    0x20, 0x71, 0x47, 0x1D, 0x94, 0xEC, 0x89, 0x93, 0xC7, 0x54, 0x44, 0xBC,
+    0xD8, 0xCF, 0xCB, 0x3C, 0xC5, 0xA6, 0x88, 0x68, 0x19, 0xA8, 0xE6, 0xCA,
+    0xA4, 0xE2, 0x3B, 0x0C, 0x69, 0xBD, 0x41, 0x89, 0x41, 0xDA, 0x1E, 0xDC,
+    0xD7, 0x4E, 0xD8, 0x36, 0x13, 0xC6, 0x82, 0x49, 0x4C,
+};
+// 80 samples, all four filters, shift 13 (invalid -> 9), loop and end flags on the last block.
+const std::int16_t kBrrVectorPcm[80] = {
+    28,   4,    16,   28,   4,     -12,   -28,   16,    -8,    -16,   -32,   -28,   -28,   12,
+    -16,  28,   154,  272,  95,    -39,   -133,  -381,  -486,  -488,  -586,  -710,  -570,  -663,
+    -750, -544, -702, -467, 1303,  872,   696,   -1284, -4637, -9685, -14628, -17270, -20232,
+    -23914, -28156, -30230, -31742, -31657, -29821, -28449, -26440, -23990, -21256, -18375,
+    -15457, -12603, -9900, -7403, -5140, -3141, -1422, 13,    1179,  2087,  2756,  3209,
+    11200, 6404, -2189, -18437, -13189, -77,   -73,   4027,  -4417, 8147,  -8747, -4105,
+    4343,  -12313, -3352, -11335,
+};
+
+// ---- FNV-1a 64 over the decoded int16 stream, little-endian, from the Python reference ----
+struct Digest {
+  int id;
+  std::size_t samples;
+  std::uint64_t digest;
+};
+
+const Digest kFf4Digests[22] = {
+    {1, 10752u, 0xFC356E426AFDDA3Dull},  {2, 480u, 0x612063B2293DECA6ull},
+    {3, 1376u, 0xE5DA976A8F775A1Dull},   {4, 16016u, 0xD85B8EDEF8536D2Bull},
+    {5, 5120u, 0x047B468B54C8496Bull},   {6, 768u, 0xE0C7ACA60DACD03Dull},
+    {7, 688u, 0xFB7B9CC8CDBACFC4ull},    {8, 14016u, 0x4778BEDF5F995E5Dull},
+    {9, 2688u, 0x5ADF31EDFDA721E4ull},   {10, 16016u, 0xA564C84DA3881F26ull},
+    {11, 9536u, 0xE27439BFBD29609Dull},  {12, 7008u, 0x916F490173B33304ull},
+    {13, 2416u, 0x65AD40DB3FBC3702ull},  {14, 8512u, 0xD1627F14AC482DBDull},
+    {15, 8512u, 0xB645AEE27F6B0E9Cull},  {16, 8656u, 0x07FCB13014AF0CA4ull},
+    {17, 3504u, 0x693C0B3674BD8969ull},  {18, 4016u, 0xF07FB347943DB167ull},
+    {19, 2016u, 0x39D57E3CE791EA07ull},  {20, 3312u, 0x8BBD0DB871CA50ADull},
+    {21, 7008u, 0xF418F67BB4A0B8CAull},  {22, 2480u, 0x474E8E1B79FEC7B7ull},
+};
+
+// The seven resident boot samples, ROM 0x021878 with ARAM base 0xCA70.
+const Digest kResidentDigests[7] = {
+    {100, 64u, 0x8868433CFA2FEDFAull}, {101, 64u, 0xC5363D11B62EBDCFull},
+    {102, 16u, 0xCC3173F70F0FC08Full}, {103, 48u, 0x4C07489793E4C23Eull},
+    {104, 48u, 0x1B1071876BCB86C9ull}, {105, 16u, 0xD4488584BA61EB82ull},
+    {106, 64u, 0xDFF235A2B53A9D2Eull},
+};
+
+std::uint64_t fnv1a(const std::vector<std::int16_t>& pcm) {
+  std::uint64_t hash = 1469598103934665603ull;
+  for (const std::int16_t sample : pcm) {
+    const std::uint16_t bits = static_cast<std::uint16_t>(sample);
+    for (const std::uint8_t byte :
+         {static_cast<std::uint8_t>(bits & 0xFF), static_cast<std::uint8_t>(bits >> 8)}) {
+      hash ^= byte;
+      hash *= 1099511628211ull;
+    }
+  }
+  return hash;
+}
+
+// Signal-to-noise ratio of a round trip, over the shorter of the two buffers. Measured, never asserted:
+// every floor in this file is quoted next to the figure that justified it.
+double snrOf(const std::vector<std::int16_t>& reference, const std::vector<std::int16_t>& measured,
+             double* worstOut) {
+  double signal = 0.0;
+  double noise = 0.0;
+  double worst = 0.0;
+  const std::size_t count = std::min(reference.size(), measured.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    const double x = static_cast<double>(reference[i]);
+    const double error = static_cast<double>(measured[i]) - x;
+    signal += x * x;
+    noise += error * error;
+    worst = std::max(worst, std::fabs(error));
+  }
+  if (worstOut != nullptr) *worstOut = worst;
+  return noise > 0.0 ? 10.0 * std::log10(signal / noise) : 100.0;
+}
+
+// A sine at `rate`, so the same helper can make a 44100 Hz signal for the encoder and a 32000 Hz one
+// for the resampler. Getting that argument wrong is not a subtle failure: the resampler test measures
+// the output against the analytic 44.1 kHz signal, so a 32 kHz input that was generated as if it were
+// 44.1 kHz comes out a fifth sharp and the SNR goes negative. It did, on the first run.
+std::vector<std::int16_t> tone(double frequency, std::size_t samples, double amplitude,
+                               double rate = 44100.0) {
+  std::vector<std::int16_t> out(samples);
+  for (std::size_t i = 0; i < samples; ++i) {
+    out[i] = static_cast<std::int16_t>(std::lround(
+        amplitude * std::sin(2.0 * 3.14159265358979323846 * frequency * static_cast<double>(i) /
+                             rate)));
+  }
+  return out;
+}
+
+// The FF4 ROM to test against, if this machine has one. An environment variable wins so a different
+// copy can be pointed at without a rebuild; the two paths below are where the ROMs on this machine are.
+// `digestRom` says whether this is the exact ROM the embedded digests were produced from - a different
+// FF4 release has different sample bytes, and comparing against the wrong digests would be a false
+// failure rather than a finding.
+struct RomChoice {
+  std::string path;
+  bool digestRom = false;
+  bool found = false;
+};
+
+// An environment variable, or empty. `_dupenv_s` on MSVC because plain `getenv` is a deprecation
+// warning there (/W4 is the bar in this repository, and `getenv` alone does not meet it).
+std::string envValue(const char* name) {
+#ifdef _MSC_VER
+  char* buffer = nullptr;
+  std::size_t size = 0;
+  if (_dupenv_s(&buffer, &size, name) != 0 || buffer == nullptr) return {};
+  std::string value(buffer);
+  std::free(buffer);
+  return value;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
+#endif
+}
+
+bool fileExists(const std::string& path) {
+  std::ifstream probe(path, std::ios::binary);
+  return static_cast<bool>(probe);
+}
+
+RomChoice findFf4Rom() {
+  RomChoice choice;
+  const std::string fromEnv = envValue("AKSEQ_FF4_ROM");
+  if (!fromEnv.empty()) {
+    if (fileExists(fromEnv)) {
+      choice.path = fromEnv;
+      choice.found = true;
+      // The digest constants came from the USA release; a different FF4 has different sample bytes, so a
+      // digest comparison against the wrong ROM would be a false failure rather than a finding.
+      choice.digestRom = fromEnv.find("Final Fantasy II (USA)") != std::string::npos;
+      return choice;
+    }
+    std::printf("  FF4 ROM      : AKSEQ_FF4_ROM=%s cannot be opened\n", fromEnv.c_str());
+    return choice;
+  }
+  const char* candidates[2] = {"I:/music work/spc/ff4/Final Fantasy II (USA).sfc",
+                               "I:/Emulators/SNES/ROMs/Final Fantasy IV (Japan).sfc"};
+  for (const char* candidate : candidates) {
+    if (!fileExists(candidate)) continue;
+    choice.path = candidate;
+    choice.found = true;
+    choice.digestRom = std::string(candidate).find("Final Fantasy II (USA)") != std::string::npos;
+    return choice;
+  }
+  return choice;
+}
+
+std::string findFf4Spc() {
+  const std::string fromEnv = envValue("AKSEQ_FF4_SPC");
+  if (!fromEnv.empty() && fileExists(fromEnv)) return fromEnv;
+  const char* candidate = "I:/music work/spc/ff4/01 The Prelude.spc";
+  return fileExists(candidate) ? std::string(candidate) : std::string();
+}
+
+std::vector<std::uint8_t> readAllBytes(const std::string& path) {
+  std::vector<std::uint8_t> data;
+  if (!akseq::play::readFileBytes(path, data)) data.clear();
+  return data;
 }
 
 struct Options {
@@ -258,6 +443,438 @@ int main() {
   {
     const std::vector<std::uint8_t> empty;
     AKSEQ_CHECK(!AkaoBank::find(empty).has_value());
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 5. THE BRR DECODER, against the Python reference's own numbers.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[5] BRR decoder vs the Python reference (known-answer vector)\n");
+  {
+    const akseq::play::BrrStream decoded =
+        akseq::play::decodeBrr(std::span<const std::uint8_t>(kBrrVector, sizeof(kBrrVector)));
+    AKSEQ_CHECK_EQ(decoded.blocks, 5u);
+    AKSEQ_CHECK(decoded.ended);
+    AKSEQ_CHECK(decoded.looped);  // the end block carries bit 1
+    AKSEQ_CHECK_EQ(decoded.pcm.size(), 80u);
+    std::size_t firstDiff = decoded.pcm.size();
+    for (std::size_t i = 0; i < decoded.pcm.size() && i < 80u; ++i) {
+      if (decoded.pcm[i] != kBrrVectorPcm[i]) {
+        firstDiff = i;
+        break;
+      }
+    }
+    if (firstDiff != decoded.pcm.size()) {
+      std::printf("  first difference at sample %zu: cpp=%d python=%d\n", firstDiff,
+                  static_cast<int>(decoded.pcm[firstDiff]),
+                  static_cast<int>(kBrrVectorPcm[firstDiff]));
+    }
+    AKSEQ_CHECK(firstDiff == decoded.pcm.size());
+    // The vector's second block is shift 5 / filter 1 and its fifth is shift 13, which the hardware
+    // substitutes with 9. Both are inside the 80 samples compared above; this pins the substitution
+    // separately so a decoder that ignored it could not pass by accident.
+    const int shift13Sample = decoded.pcm[64];
+    AKSEQ_CHECK(shift13Sample == kBrrVectorPcm[64]);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 6. THE LOOP RULE, which FF4's own data forced: the loop is the END block's bit 1. Ten of the
+  //    twenty-two instruments carry bit 1 on every block and twelve on none, so a decoder that
+  //    latched the first loop flag would call every instrument looped.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[6] the loop flag is the end block's bit 1, not any block's\n");
+  {
+    // Two blocks, loop bit on the FIRST, end bit only on the second: NOT looped.
+    const std::uint8_t notLooped[18] = {0x02, 0, 0, 0, 0, 0, 0, 0, 0,   // loop flag, no end
+                                        0x01, 0, 0, 0, 0, 0, 0, 0, 0};  // end, no loop
+    const akseq::play::BrrStream a =
+        akseq::play::decodeBrr(std::span<const std::uint8_t>(notLooped, sizeof(notLooped)));
+    AKSEQ_CHECK_EQ(a.blocks, 2u);
+    AKSEQ_CHECK(a.ended);
+    AKSEQ_CHECK(!a.looped);
+
+    // The same stream with the loop bit on the END block instead: looped.
+    const std::uint8_t looped[18] = {0x00, 0, 0, 0, 0, 0, 0, 0, 0,   // neither flag
+                                     0x03, 0, 0, 0, 0, 0, 0, 0, 0};  // end | loop
+    const akseq::play::BrrStream b =
+        akseq::play::decodeBrr(std::span<const std::uint8_t>(looped, sizeof(looped)));
+    AKSEQ_CHECK_EQ(b.blocks, 2u);
+    AKSEQ_CHECK(b.looped);
+
+    // A stream with no end block decodes to the end of the input rather than stopping early.
+    std::vector<std::uint8_t> endless(27, 0);
+    const akseq::play::BrrStream c = akseq::play::decodeBrr(endless);
+    AKSEQ_CHECK_EQ(c.blocks, 3u);
+    AKSEQ_CHECK(!c.ended);
+    AKSEQ_CHECK_EQ(c.pcm.size(), 48u);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 7. THE PSX ADPCM ENCODER, with the floor justified by the measured figures printed beside it.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[7] SPU ADPCM encoder round trip\n");
+  {
+    // A 440 Hz tone: the easy case, where the predictor has real work to do. 44100 samples is exactly
+    // 1575 blocks of 28, so nothing is padded and the block count is the arithmetic, not a guess.
+    const std::vector<std::int16_t> sine = tone(440.0, 44100, 28000.0);
+    const akseq::play::AdpcmStream sineStream = akseq::play::encodeSpuAdpcm(sine);
+    AKSEQ_CHECK_EQ(sineStream.blocks.size(), 1575u * 16u);
+    AKSEQ_CHECK_EQ(sineStream.info.size(), 1575u);
+    double sineWorst = 0.0;
+    const double sineSnr = snrOf(sine, akseq::play::decodeSpuAdpcm(sineStream.blocks), &sineWorst);
+    std::printf("  440 Hz sine      measured SNR %6.2f dB, worst %6.0f LSB  (floor 50 dB)\n", sineSnr,
+                sineWorst);
+    AKSEQ_CHECK(sineSnr >= 50.0);
+
+    // A square wave with a step every 50 samples: no filter predicts a step, so the shift has to carry
+    // it and the error is concentrated at the edges.
+    std::vector<std::int16_t> square(44100);
+    for (std::size_t i = 0; i < square.size(); ++i) square[i] = (i / 50) % 2 == 0 ? 30000 : -30000;
+    double squareWorst = 0.0;
+    const double squareSnr =
+        snrOf(square,
+              akseq::play::decodeSpuAdpcm(akseq::play::encodeSpuAdpcm(square).blocks), &squareWorst);
+    std::printf("  50-sample square measured SNR %6.2f dB, worst %6.0f LSB  (floor 24 dB)\n", squareSnr,
+                squareWorst);
+    AKSEQ_CHECK(squareSnr >= 24.0);
+
+    // White noise: the worst case for a 4-bit predictive codec, and the floor is the lowest of the
+    // three because of it.
+    std::vector<std::int16_t> noise(44100);
+    std::uint32_t state = 22222u;
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+      state = state * 1664525u + 1013904223u;
+      noise[i] = static_cast<std::int16_t>((state >> 8) - 32768);
+    }
+    double noiseWorst = 0.0;
+    const double noiseSnr =
+        snrOf(noise, akseq::play::decodeSpuAdpcm(akseq::play::encodeSpuAdpcm(noise).blocks),
+              &noiseWorst);
+    std::printf("  white noise      measured SNR %6.2f dB, worst %6.0f LSB  (floor 18 dB)\n", noiseSnr,
+                noiseWorst);
+    AKSEQ_CHECK(noiseSnr >= 18.0);
+
+    // THE SEARCH IS DOING SOMETHING. If it silently fell back to filter 0 and one shift, the tone's SNR
+    // would collapse; the histogram is checked so a regression that "simplifies" it is caught.
+    std::size_t filters[5] = {0, 0, 0, 0, 0};
+    for (const akseq::play::AdpcmBlockInfo& info : sineStream.info) ++filters[info.filter];
+    std::printf("  tone filters     %zu/%zu/%zu/%zu/%zu blocks chose filter 0..4\n", filters[0],
+                filters[1], filters[2], filters[3], filters[4]);
+    AKSEQ_CHECK(filters[2] + filters[3] + filters[4] > sineStream.info.size() / 2);
+
+    // The flags. A one-shot ends with End+Mute (0x01) and a looped stream marks the loop-start block and
+    // ends with End+Repeat (0x03); the decoder and the player both act on exactly these bits.
+    const akseq::play::AdpcmStream oneShot = akseq::play::encodeSpuAdpcm(sine);
+    AKSEQ_CHECK(!oneShot.looped);
+    AKSEQ_CHECK_EQ(oneShot.blocks[oneShot.blocks.size() - 16 + 1], 0x01u);
+    const akseq::play::AdpcmStream looped = akseq::play::encodeSpuAdpcm(sine, 28 * 5);
+    AKSEQ_CHECK(looped.looped);
+    AKSEQ_CHECK_EQ(looped.loopBlock, 5u);
+    AKSEQ_CHECK_EQ(looped.blocks[5 * 16 + 1], 0x04u);  // Loop-Start
+    AKSEQ_CHECK_EQ(looped.blocks[looped.blocks.size() - 16 + 1], 0x03u);  // End + Repeat
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 8. A BANK BUILT BY HAND, whose samples go in through upload() and come back out of SPU RAM. This is
+  //    the path --render-bank takes: nothing here is found in a PSF image, so it is the only test that
+  //    covers the hand-built bank + upload + decode chain that the whole method rests on.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[8] hand-built bank: encode -> upload to SPU RAM -> read back -> decode\n");
+  {
+    const std::vector<std::int16_t> source = tone(330.0, 28 * 64, 24000.0);
+    const akseq::play::AdpcmStream stream = akseq::play::encodeSpuAdpcm(source);
+
+    AkaoBank synth;
+    synth.spuDest = 0x2000;
+    synth.samples = stream.blocks;
+    synth.sampleSize = static_cast<std::uint32_t>(stream.blocks.size());
+    const std::array<std::uint8_t, 8> fields = akseq::play::ff4AdsrFields();
+    akseq::play::AkaoArticulation art;
+    art.spuStart = 0x2000;
+    art.spuLoop = 0x2000;
+    art.adsrFields = fields;
+    art.adsr = akseq::play::adsrFromFields(fields.data());
+    art.unityKey = 69;
+    art.fineTuneCents = 0;
+    synth.articulations.push_back(art);
+    AKSEQ_CHECK(!synth.empty());
+
+    Ram synthRam;
+    synth.upload(synthRam);
+    std::vector<std::uint8_t> readBack(stream.blocks.size(), 0);
+    for (std::size_t i = 0; i < readBack.size(); ++i) {
+      readBack[i] = synthRam.read(static_cast<std::uint32_t>(0x2000 + i));
+    }
+    AKSEQ_CHECK(readBack == stream.blocks);
+
+    double worst = 0.0;
+    const double snr = snrOf(source, akseq::play::decodeSpuAdpcm(readBack), &worst);
+    std::printf("  330 Hz tone      measured SNR %6.2f dB through RAM, worst %6.0f LSB  (floor 50 dB)\n",
+                snr, worst);
+    AKSEQ_CHECK(snr >= 50.0);
+
+    // The FF4 envelope is what the transcoded articulations carry, and its release is measured rather
+    // than described: docs/23 section 2.5 says FF4 uses a GAIN exponential decay, the PSX has no GAIN,
+    // so the field that replaced it is reported with the time it actually takes.
+    const double releaseMs = akseq::play::ff4ReleaseToSilenceMs();
+    std::printf("  FF4 envelope     fields %02X %02X %02X %02X %02X %02X %02X %02X, release to -60 dB "
+                "%.1f ms\n", fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
+                fields[6], fields[7], releaseMs);
+    AKSEQ_CHECK(releaseMs > 10.0 && releaseMs < 300.0);
+    // Instant attack and infinite sustain are the two claims docs/23 makes about FF4's note-on; both
+    // are the composed register's fields, so they are checked there rather than trusted.
+    const akseq::chip::spu::EnvelopeRegister reg = akseq::play::adsrFromFields(fields.data());
+    AKSEQ_CHECK_EQ(reg.sustainLevel, 15u);
+    AKSEQ_CHECK_EQ(reg.attackShift, 0u);
+    AKSEQ_CHECK(reg.releaseExponential);
+    AKSEQ_CHECK(!reg.sustainDecreasing);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 9. THE RESAMPLER. 32000 Hz in, 44100 Hz out, and the error measured against the analytic signal
+  //    rather than against another resampler.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[9] resampler 32000 -> 44100\n");
+  {
+    const std::vector<std::int16_t> input = tone(1000.0, 32000, 20000.0, 32000.0);
+    const std::vector<std::int16_t> output =
+        akseq::play::resamplePcm(input, 32000.0, 44100.0, -1, false);
+    // 32000 * 441/320 = 44100 exactly, and 44100 is 1575 whole 28-sample blocks, so no padding is
+    // needed - the length check is here to catch a ratio error, which is what it did.
+    AKSEQ_CHECK_EQ(output.size(), 44100u);
+    AKSEQ_CHECK(output.size() % 28u == 0u);
+
+    // The interior only: the first and last few output samples read clamped source samples, which is
+    // the edge of a finite buffer rather than an interpolation error, and mixing the two would let one
+    // hide the other.
+    constexpr std::size_t kMargin = 64;
+    double signal = 0.0;
+    double noise = 0.0;
+    double worst = 0.0;
+    for (std::size_t j = kMargin; j + kMargin < output.size(); ++j) {
+      const double ideal = std::lround(20000.0 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 *
+                                                           static_cast<double>(j) / 44100.0));
+      const double error = static_cast<double>(output[j]) - ideal;
+      signal += ideal * ideal;
+      noise += error * error;
+      worst = std::max(worst, std::fabs(error));
+    }
+    const double snr = noise > 0.0 ? 10.0 * std::log10(signal / noise) : 100.0;
+    std::printf("  1 kHz tone       measured SNR %6.2f dB, worst %6.2f LSB  (floor 70 dB)\n", snr, worst);
+    AKSEQ_CHECK(snr >= 70.0);
+    // A rate error cannot hide from this check: the reference is evaluated at 44.1 kHz, so a resampler
+    // that used the wrong ratio would drift out of phase within a few hundred samples and the SNR would
+    // collapse. Measured, not argued - the wrong-ratio figure is what the floor is placed against.
+
+    // DC gain: the kernel is normalized per output sample, and a normalization mistake is invisible
+    // everywhere except here.
+    const std::vector<std::int16_t> dc(128, 12345);
+    const std::vector<std::int16_t> dcOut = akseq::play::resamplePcm(dc, 32000.0, 44100.0, -1, false);
+    int dcWorst = 0;
+    for (std::size_t j = 0; j < 120 && j < dcOut.size(); ++j) {
+      dcWorst = std::max(dcWorst, std::abs(static_cast<int>(dcOut[j]) - 12345));
+    }
+    std::printf("  DC 12345         worst deviation %d LSB\n", dcWorst);
+    AKSEQ_CHECK_EQ(dcWorst, 0);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 10. THE FF4 BANK ITSELF. This needs a ROM, and when there is none the section says so LOUDLY and
+  //     does not run - it does not exit 3, because this test is registered without SKIP_RETURN_CODE and
+  //     exit 3 would be reported as a failure. Nothing above this point needs a fixture.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[10] FF4 bank from the ROM\n");
+  const RomChoice rom = findFf4Rom();
+  if (!rom.found) {
+    std::printf("  *** SKIP: NO FF4 ROM FOUND - the FF4 bank checks DID NOT RUN ***\n");
+    std::printf("  looked at $AKSEQ_FF4_ROM, I:/music work/spc/ff4/Final Fantasy II (USA).sfc and\n");
+    std::printf("  I:/Emulators/SNES/ROMs/Final Fantasy IV (Japan).sfc\n");
+  } else {
+    const std::vector<std::uint8_t> romBytes = readAllBytes(rom.path);
+    AKSEQ_CHECK(!romBytes.empty());
+    if (!romBytes.empty()) {
+      const akseq::play::Ff4Bank built = akseq::play::buildFf4Bank(romBytes, {});
+      AKSEQ_CHECK(built.ok());
+      if (built.ok()) {
+        std::printf("  22-instrument bank: %zu articulation(s), %u bytes at SPU 0x%05X, overall SNR "
+                    "%.2f dB\n", built.rows.size(), built.bank.sampleSize, built.bank.spuDest,
+                    built.snrDb);
+        AKSEQ_CHECK_EQ(built.rows.size(), 22u);
+        AKSEQ_CHECK_EQ(built.bank.articulations.size(), built.rows.size());
+        AKSEQ_CHECK(built.bank.collections.empty());  // hand-built: upload() falls back to spuDest
+        AKSEQ_CHECK(built.bank.samples.size() % 16u == 0u);
+        AKSEQ_CHECK(built.snrDb >= 28.0);  // measured 31.65 dB; the floor is the worst case with margin
+
+        double worstRow = 1000.0;
+        int worstRowId = 0;
+        for (std::size_t i = 0; i < built.rows.size(); ++i) {
+          const akseq::play::Ff4BankRow& row = built.rows[i];
+          const akseq::play::AkaoArticulation& art = built.bank.articulations[i];
+          if (row.snrDb < worstRow) {
+            worstRow = row.snrDb;
+            worstRowId = row.sampleId;
+          }
+          // Every address inside the section and block-aligned, or a voice would read another sample.
+          AKSEQ_CHECK(row.spuStart >= built.bank.spuDest);
+          AKSEQ_CHECK(row.spuStart + row.spuSamples / 28u * 16u <=
+                      built.bank.spuDest + built.bank.samples.size());
+          AKSEQ_CHECK(row.spuStart % 16u == 0u);
+          AKSEQ_CHECK(row.spuLoop >= row.spuStart);
+          AKSEQ_CHECK(row.spuLoop <= row.spuStart + row.spuSamples / 28u * 16u);
+          AKSEQ_CHECK_EQ(art.spuStart, row.spuStart);
+          AKSEQ_CHECK_EQ(art.spuLoop, row.spuLoop);
+          // The envelope is FF4's, not a default: same eight fields on every articulation.
+          AKSEQ_CHECK(art.adsrFields == akseq::play::ff4AdsrFields());
+          AKSEQ_CHECK_EQ(art.adsr.sustainLevel, 15u);
+          // Tuning sanity. FF4's tuning bytes give a narrow window around A4 (69); a derivation that
+          // lost its sign or its scale would land nowhere near it.
+          AKSEQ_CHECK(row.unityKey >= 60 && row.unityKey <= 78);
+          AKSEQ_CHECK(row.fineTuneCents >= -50 && row.fineTuneCents <= 50);
+          // The loop snap's pitch consequence, which is reported rather than hidden. Measured worst
+          // case over the ten looped instruments is -27.3 cents on the 480-sample snare loop.
+          AKSEQ_CHECK(!row.looped || std::fabs(row.loopLengthErrorCents) < 50.0);
+          AKSEQ_CHECK(row.sourceSamples >= 32u);
+        }
+        std::printf("  per-instrument SNR: worst %.2f dB on instrument %d, floor 18 dB\n", worstRow,
+                    worstRowId);
+        AKSEQ_CHECK(worstRow >= 18.0);
+
+        // THE TUNING DERIVATION, against the four tuning bytes a human can check by hand. VGMTrans'
+        // rule is pitch_scale = 1 + t/256 for t <= 0x7F and t/256 above it, unityKey = 69 - round(12 *
+        // log2(scale)) and the remainder in cents. The values below were produced by
+        // tools/snes_sample_extract.py::calc_tuning and are the FF4 instruments' own bytes:
+        //   sample 1  t=0x00 -> scale 1.0    -> unity 69, fine  +0
+        //   sample 2  t=0x01 -> scale 1.0039 -> unity 69, fine  +7
+        //   sample 3  t=0xE3 -> scale 0.8867 -> unity 71, fine  -8
+        //   sample 10 t=0xFF -> scale 0.9961 -> unity 69, fine  -7
+        for (const akseq::play::Ff4BankRow& row : built.rows) {
+          switch (row.sampleId) {
+            case 1:
+              AKSEQ_CHECK_EQ(row.unityKey, 69);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, 0);
+              break;
+            case 2:
+              AKSEQ_CHECK_EQ(row.unityKey, 69);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, 7);
+              break;
+            case 3:
+              AKSEQ_CHECK_EQ(row.unityKey, 71);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, -8);
+              break;
+            case 10:
+              AKSEQ_CHECK_EQ(row.unityKey, 69);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, -7);
+              break;
+            default:
+              break;
+          }
+        }
+        // AND THE PITCH IT PRODUCES. With no residual tuning, the key the bank calls unity must give
+        // exactly 0x1000 at 44100 Hz - the register that means "the sample plays at its own rate". A
+        // derivation that lost its sign, or a pitchFor that forgot the output rate, would not.
+        for (std::size_t i = 0; i < built.rows.size(); ++i) {
+          const akseq::play::Ff4BankRow& row = built.rows[i];
+          if (row.fineTuneCents != 0) continue;
+          AKSEQ_CHECK_EQ(built.bank.pitchFor(row.unityKey, i), 4096);
+        }
+
+        // THE DECODER AGAINST PYTHON, sample for sample, through the bank the render path uses.
+        if (rom.digestRom) {
+          std::size_t compared = 0;
+          std::size_t mismatched = 0;
+          for (const Digest& expected : kFf4Digests) {
+            const auto row = std::find_if(
+                built.rows.begin(), built.rows.end(),
+                [&](const akseq::play::Ff4BankRow& candidate) {
+                  return candidate.sampleId == expected.id;
+                });
+            if (row == built.rows.end()) continue;
+            ++compared;
+            if (row->brrPcm.size() != expected.samples || fnv1a(row->brrPcm) != expected.digest) {
+              ++mismatched;
+              std::printf("  DIGEST MISMATCH instrument %d: cpp %zu samples 0x%016llX, python %zu "
+                          "samples 0x%016llX\n", expected.id, row->brrPcm.size(),
+                          static_cast<unsigned long long>(fnv1a(row->brrPcm)), expected.samples,
+                          static_cast<unsigned long long>(expected.digest));
+            }
+          }
+          std::printf("  BRR vs Python   : %zu instrument(s) compared sample for sample, %zu "
+                      "different\n", compared, mismatched);
+          AKSEQ_CHECK_EQ(compared, 22u);
+          AKSEQ_CHECK_EQ(mismatched, 0u);
+
+          // The seven resident boot samples are not in the bank, so they are decoded straight from the
+          // boot stream - more BRR, and BRR this decoder has never been pointed at through the table.
+          std::size_t residentCompared = 0;
+          std::size_t residentMismatched = 0;
+          const std::uint32_t dirAt = 0x021854;
+          if (romBytes.size() > dirAt + 40) {
+            const std::size_t bootSize =
+                romBytes[dirAt] | (static_cast<std::size_t>(romBytes[dirAt + 1]) << 8);
+            for (std::size_t i = 0; i < bootSize / 4; ++i) {
+              const std::uint32_t sa = romBytes[dirAt + 4 + i * 4] |
+                                       (static_cast<std::uint32_t>(romBytes[dirAt + 5 + i * 4]) << 8);
+              if (sa < 0xCA70u || sa >= 0xCA70u + 0x590u) continue;
+              const std::uint32_t offset = sa - 0xCA70u;
+              const akseq::play::BrrStream resident = akseq::play::decodeBrr(
+                  std::span<const std::uint8_t>(romBytes.data() + 0x021878u + offset, 0x590u - offset));
+              const Digest* expected = nullptr;
+              for (const Digest& digest : kResidentDigests) {
+                if (digest.id == 100 + static_cast<int>(i)) expected = &digest;
+              }
+              if (expected == nullptr || resident.pcm.empty()) continue;
+              ++residentCompared;
+              if (resident.pcm.size() != expected->samples || fnv1a(resident.pcm) != expected->digest) {
+                ++residentMismatched;
+                std::printf("  DIGEST MISMATCH resident %d: cpp %zu samples, python %zu samples\n",
+                            expected->id, resident.pcm.size(), expected->samples);
+              }
+            }
+          }
+          std::printf("  BRR vs Python   : %zu resident sample(s) compared, %zu different\n",
+                      residentCompared, residentMismatched);
+          AKSEQ_CHECK_EQ(residentCompared, 7u);
+          AKSEQ_CHECK_EQ(residentMismatched, 0u);
+        } else {
+          std::printf("  note: %s is not the ROM the embedded digests came from, so the sample-for-\n"
+                      "        sample comparison against the Python decoder was NOT RUN\n", rom.path.c_str());
+        }
+      }
+    }
+
+    // THE PER-SONG SUBSET, when a snapshot is available: docs/24 section 1.3 measured that The Prelude
+    // loaded only four instruments, and that is what the bank must contain.
+    const std::string spcPath = findFf4Spc();
+    if (spcPath.empty()) {
+      std::printf("  *** SKIP: NO FF4 SPC FOUND - the per-song subset check DID NOT RUN ***\n");
+    } else if (!romBytes.empty()) {
+      const std::vector<std::uint8_t> spcBytes = readAllBytes(spcPath);
+      AKSEQ_CHECK(!spcBytes.empty());
+      if (!spcBytes.empty()) {
+        const akseq::play::Ff4Bank subset = akseq::play::buildFf4Bank(romBytes, spcBytes);
+        AKSEQ_CHECK(subset.ok());
+        if (subset.ok()) {
+          std::printf("  %s -> %zu articulation(s):", spcPath.c_str(), subset.rows.size());
+          for (const akseq::play::Ff4BankRow& row : subset.rows) {
+            std::printf(" %d", row.sampleId);
+          }
+          std::printf(" (ARAM upload order), overall SNR %.2f dB\n", subset.snrDb);
+          // Measured: samples 4, 1, 7 and 10 in the order the driver uploaded them.
+          AKSEQ_CHECK_EQ(subset.rows.size(), 4u);
+          if (subset.rows.size() == 4u) {
+            AKSEQ_CHECK_EQ(subset.rows[0].sampleId, 4);
+            AKSEQ_CHECK_EQ(subset.rows[1].sampleId, 1);
+            AKSEQ_CHECK_EQ(subset.rows[2].sampleId, 7);
+            AKSEQ_CHECK_EQ(subset.rows[3].sampleId, 10);
+          }
+          // A subset that is not a subset - addresses must still be inside the smaller section.
+          for (const akseq::play::Ff4BankRow& row : subset.rows) {
+            AKSEQ_CHECK(row.spuStart >= subset.bank.spuDest);
+            AKSEQ_CHECK(row.spuStart + row.spuSamples / 28u * 16u <=
+                        subset.bank.spuDest + subset.bank.samples.size());
+          }
+        }
+      }
+    }
   }
 
   return akseq::chip::test::finish("test_akao_bank_collections");

@@ -1,5 +1,8 @@
 #include "akseq/config/instrument_model.h"
 
+#include <algorithm>
+#include <cctype>
+
 namespace akseq::config {
 namespace {
 
@@ -152,6 +155,442 @@ InstrumentModel modelFromBank(std::size_t articulationCount, const InstrumentNam
   }
 
   return model;
+}
+
+// --- matching a name from another bank --------------------------------------------------------------
+//
+// See the block comment in instrument_model.h for the rules and the scores. This section is the whole
+// implementation: no floating point, no locale, no allocation-heavy machinery, and a deterministic
+// tie-break (an equal score keeps the earlier instrument).
+
+namespace {
+
+// One word per call. Lower case; alphanumeric runs are words; a digit run that follows a word of two or
+// more characters starts its own word. Everything else separates. So "per1" is {per, 1} - which is what
+// makes the family key "per" reach it - while "B3" stays one word, because there the letter run is a
+// single character and splitting would turn a real FF7 name into {b, 3}.
+std::vector<std::string> nameWords(const std::string& name) {
+  std::vector<std::string> words;
+  std::string word;
+  bool wordIsDigits = false;
+  for (const char raw : name) {
+    const unsigned char c = static_cast<unsigned char>(raw);
+    if (std::isalnum(c) == 0) {
+      if (!word.empty()) {
+        words.push_back(word);
+        word.clear();
+        wordIsDigits = false;
+      }
+      continue;
+    }
+    const bool digits = std::isdigit(c) != 0;
+    if (!word.empty() && digits != wordIsDigits && !(digits && word.size() == 1)) {
+      words.push_back(word);
+      word.clear();
+    }
+    wordIsDigits = digits;
+    word.push_back(static_cast<char>(std::tolower(c)));
+  }
+  if (!word.empty()) words.push_back(word);
+  return words;
+}
+
+std::string joinWords(const std::vector<std::string>& words, char separator = '\0') {
+  std::string out;
+  for (const std::string& word : words) {
+    if (separator != '\0' && !out.empty()) out.push_back(separator);
+    out += word;
+  }
+  return out;
+}
+
+// QUERY-SIDE SPELLINGS. Every key here is a spelling this project actually meets, and each one is a real
+// abbreviation of the expansion rather than a guess at meaning: "hsnare"/"hkick" are FF4's short names for
+// the qualified members of the snare and kick families, "flt"/"tpt"/"mba"/"timp" are the FF7-style
+// abbreviations, and the multi-word keys let a descriptive name ("Snare Drum", "Electric Piano") reach
+// the same family as the short one. Candidate names are NEVER expanded: they are the vocabulary being
+// searched, and expanding them would make FF7's "Rsnare" compete with its own "snare" for the query
+// "rsnare" and lose on program order.
+//
+// A key exists only where the family alone does NOT already answer. "hsnare" is here, because the family
+// would leave the choice to program order among FF7's three snares and the qualifier is the only thing
+// that can break that tie. "bpianostr" is here only to SPLIT the compound into the words the other FF4
+// name file writes separately ("b piano str"), so that the same instrument written either way is matched
+// the same way - it asserts nothing about what the "b" means.
+//
+// THE QUALIFIER'S MEANING IS A READING, NOT A MEASUREMENT: h = hard, r = roll. Where the reading is wrong
+// the family tier still finds a snare or a kick, so a bad reading costs a preference and never a match.
+struct NameSynonym {
+  const char* key;  // lower case; a single word, or words separated by one space
+  const char* expansion;
+};
+
+constexpr NameSynonym kSynonyms[] = {
+    // The FF4 AKAO names whose qualifier chooses between members of one family.
+    {"hsnare", "hard snare"},
+    {"hkick", "hard kick"},
+    {"bpianostr", "b piano str"},
+    // Descriptive spellings from the other FF4 name file, so both vocabularies reach the same family.
+    {"bass drum", "kick"},
+    {"snare drum", "snare"},
+    {"hi hat", "hihat closed"},
+    {"closed hat", "hihat closed"},
+    {"open hat", "hihat open"},
+    {"crash cymbal", "crash"},
+    {"electric piano", "piano"},
+    {"double bass", "bass"},
+    // Abbreviations.
+    {"guit", "guitar"},
+    {"tpt", "trumpet"},
+    {"flt", "flute"},
+    {"mba", "marimba"},
+    {"timp", "timpani"},
+    {"pf", "piano"},
+    {"sd", "snare"},
+    {"bd", "kick"},
+    {"kd", "kick"},
+    {"hh", "hihat closed"},
+    {"oh", "hihat open"},
+    {"cym", "crash cymbal"},
+    {"whis", "whistle"},
+    {"org", "organ"},
+    {"vox", "choir voices"},
+    {"aah", "choir voices"},
+};
+
+// The families this project actually meets, on BOTH sides of the match. A key matches a word when they
+// are equal, or - for keys of three characters or more - when the word CONTAINS the key, which is what
+// reaches "bpianostr" (piano), "stringsN" (strings) and "resonantnoise" (noise). A word that matches
+// several keys takes the LONGEST one, so "bassdrum" is a kick and not a bass.
+struct FamilyKey {
+  const char* key;
+  const char* family;
+};
+
+constexpr FamilyKey kFamilyKeys[] = {
+    // Melodic families.
+    {"harp", "harp"},
+    {"strings", "strings"},   {"str", "strings"},       {"ensemble", "strings"},
+    {"hstr", "strings"},      {"gstr", "strings"},      {"jstr", "strings"},
+    {"guitar", "guitar"},     {"guit", "guitar"},       {"nylon", "guitar"},      {"steel", "guitar"},
+    {"piano", "piano"},       {"pf", "piano"},
+    {"organ", "organ"},       {"org", "organ"},         {"b3", "organ"},
+    {"trumpet", "trumpet"},   {"tpt", "trumpet"},
+    {"flute", "pipe"},        {"flt", "pipe"},          {"piccolo", "pipe"},
+    {"whistle", "pipe"},      {"whis", "pipe"},
+    {"marimba", "mallet"},    {"mba", "mallet"},        {"xylophone", "mallet"},  {"xyl", "mallet"},
+    {"glockenspiel", "mallet"}, {"dulcimer", "mallet"}, {"celesta", "mallet"},
+    {"timpani", "timpani"},   {"timp", "timpani"},
+    {"bass", "bass"},         {"dbass", "bass"},        {"contrabass", "bass"},   {"sbass", "bass"},
+    {"abass", "bass"},        {"ebass", "bass"},        {"kbass", "bass"},
+    {"choir", "voice"},       {"voice", "voice"},       {"aah", "voice"},         {"vox", "voice"},
+    {"bell", "bell"},         {"tbell", "bell"},        {"chime", "bell"},
+    {"noise", "noise"},
+    // Percussion families.
+    {"snare", "snare"},       {"sd", "snare"},
+    {"kick", "kick"},         {"bd", "kick"},           {"kd", "kick"},           {"bassdrum", "kick"},
+    {"crash", "cymbal"},      {"cym", "cymbal"},        {"cymbal", "cymbal"},
+    {"ride", "ride"},
+    {"chh", "hihat_closed"},  {"phh", "hihat_closed"},  {"hh", "hihat_closed"},
+    {"hihat", "hihat_closed"}, {"closedhat", "hihat_closed"},
+    {"ohh", "hihat_open"},    {"oh", "hihat_open"},     {"openhat", "hihat_open"},
+    {"agogo", "woodblock"},   {"woodblock", "woodblock"}, {"block", "woodblock"}, {"wood", "woodblock"},
+    {"cowbell", "woodblock"}, {"claves", "woodblock"},
+    {"timbale", "tom"},       {"tom", "tom"},
+    {"cuica", "perc"},        {"perc", "perc"},         {"per", "perc"},          {"shot", "perc"},
+    {"sfx", "perc"},          {"snap", "perc"},         {"pop", "perc"},          {"clap", "perc"},
+    {"maracas", "maracas"},
+};
+
+constexpr const char* kPercussiveFamilies[] = {
+    "snare", "kick", "cymbal", "ride", "hihat_closed", "hihat_open",
+    "woodblock", "tom", "perc", "maracas",
+};
+
+bool keyMatchesWord(const char* key, const std::string& word) {
+  const std::string k(key);
+  if (word == k) return true;
+  // FOUR characters is the floor for a substring match, and the floor was MEASURED rather than guessed:
+  // at three, the key "str" fired inside "instrument", so the query "zzz not an instrument" scored as a
+  // strings match and suggested FF7's strings - a false positive of exactly the kind this feature exists
+  // to remove. The keys below three characters are all real abbreviations that appear whole ("sd", "bd",
+  // "hh", "oh", "pf", "b3", "tom", "per", "sfx", "cym"), and their candidates are reached through the
+  // candidate's own longer key, so nothing is lost: "Hstr", "gSTR" and "Jstr" carry explicit keys.
+  return k.size() >= 4 && word.size() > k.size() && word.find(k) != std::string::npos;
+}
+
+// The family of one word, or an empty string. The LONGEST matching key wins, so a compound word is not
+// captured by one of its parts ("bassdrum" is a kick, not a bass).
+std::string familyOfWord(const std::string& word) {
+  std::size_t bestLength = 0;
+  std::string family;
+  for (const FamilyKey& entry : kFamilyKeys) {
+    if (!keyMatchesWord(entry.key, word)) continue;
+    const std::size_t length = std::char_traits<char>::length(entry.key);
+    if (length > bestLength) {
+      bestLength = length;
+      family = entry.family;
+    }
+  }
+  return family;
+}
+
+bool isPercussiveFamily(const std::string& family) {
+  for (const char* name : kPercussiveFamilies) {
+    if (family == name) return true;
+  }
+  return false;
+}
+
+// The query's words after the synonym table has been applied. The table runs against the words joined by
+// spaces, so a key matches WHOLE words only - "guit" expands, "guitar" is left alone - and the keys are
+// tried longest first so a short one cannot shadow a longer phrase and so an expansion is not itself
+// re-expanded by a key that contains it.
+std::vector<std::string> expandQueryWords(const std::vector<std::string>& words) {
+  std::string plain = joinWords(words, ' ');
+  std::vector<const NameSynonym*> ordered;
+  ordered.reserve(sizeof(kSynonyms) / sizeof(kSynonyms[0]));
+  for (const NameSynonym& entry : kSynonyms) ordered.push_back(&entry);
+  std::sort(ordered.begin(), ordered.end(), [](const NameSynonym* a, const NameSynonym* b) {
+    return std::char_traits<char>::length(a->key) > std::char_traits<char>::length(b->key);
+  });
+
+  for (const NameSynonym* entry : ordered) {
+    const std::string key(entry->key);
+    std::size_t at = plain.find(key);
+    while (at != std::string::npos) {
+      const bool leftOk = at == 0 || plain[at - 1] == ' ';
+      const std::size_t end = at + key.size();
+      const bool rightOk = end >= plain.size() || plain[end] == ' ';
+      if (leftOk && rightOk) {
+        plain = plain.substr(0, at) + entry->expansion + plain.substr(end);
+        at = plain.find(key, at + std::char_traits<char>::length(entry->expansion));
+      } else {
+        at = plain.find(key, at + 1);
+      }
+    }
+  }
+  return nameWords(plain);
+}
+
+std::vector<std::string> familiesOf(const std::vector<std::string>& words) {
+  std::vector<std::string> families;
+  for (const std::string& word : words) {
+    const std::string family = familyOfWord(word);
+    if (family.empty()) continue;
+    if (std::find(families.begin(), families.end(), family) == families.end()) {
+      families.push_back(family);
+    }
+  }
+  return families;
+}
+
+int gmFamilyOf(int patch) { return patch / 8; }  // 16 families of eight GM patches
+
+constexpr int kSfxGmFamily = 15;  // GM 120..127: sound effects, not instruments
+
+struct Scored {
+  int score = 0;
+  int tier = 0;  // 3 exact, 2 shared word, 1 shared family, 0 nothing name-side
+  bool gmExact = false;
+  std::string reason;
+};
+
+Scored scoreOne(const Instrument& candidate, const std::string& wantedName, int wantedGmPatch,
+                int wantedGmBank, bool enforceKind, InstrumentKind wantedKind) {
+  Scored result;
+
+  const bool wantedPatchKnown = wantedGmPatch >= 0 && wantedGmPatch <= 127;
+  const bool candidatePatchKnown = candidate.generalMidiPatch >= 0 && candidate.generalMidiPatch <= 127;
+
+  // --- the hard filter -----------------------------------------------------------------------------
+  // KIND is the only hard filter. It used to be joined by a hard rejection of GM's sound-effect family
+  // (120..127, where FF7 keeps "guitar fret" - a fret squeak, which must not answer a query for a
+  // guitar) whenever the wanted patch was known and was not itself an effect. A screenshot of the real
+  // modal showed why that was not enough: the call site was passing NO patch at all (see the trap
+  // asserted in tests/instrument_model.cpp), so the wanted patch was unknown, the rejection never fired,
+  // and "guit" resolved to "guitar fret". The penalty in the GM block below applies whatever the wanted
+  // patch is, so a sound effect can only win when nothing else is in the running.
+  if (enforceKind && candidate.kind != wantedKind) return result;
+
+  // --- the name ------------------------------------------------------------------------------------
+  const std::vector<std::string> wantedWords = expandQueryWords(nameWords(wantedName));
+  const std::vector<std::string> candidateWords = nameWords(candidate.name);
+  const std::string wantedJoined = joinWords(wantedWords);
+  const std::string candidateJoined = joinWords(candidateWords);
+
+  std::string firstWord;
+  std::string firstFamily;
+  int sharedWords = 0;
+  if (!wantedJoined.empty() && wantedJoined == candidateJoined) {
+    result.tier = 3;
+    result.score = 40000;
+  } else {
+    // Each wanted word counts once, however often it repeats on either side. A word that is ALL DIGITS
+    // is not evidence: the words come from a name, and "sfx2" against FF7's "fm2" or "source3" shares
+    // nothing but a variation index. Every pair of numbered names would otherwise match.
+    std::vector<std::string> distinct;
+    for (const std::string& wanted : wantedWords) {
+      if (std::all_of(wanted.begin(), wanted.end(),
+                      [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
+        continue;
+      }
+      if (std::find(distinct.begin(), distinct.end(), wanted) != distinct.end()) continue;
+      for (const std::string& word : candidateWords) {
+        if (wanted == word) {
+          distinct.push_back(wanted);
+          break;
+        }
+      }
+    }
+    if (!distinct.empty()) {
+      sharedWords = static_cast<int>(distinct.size());
+      firstWord = distinct.front();
+      result.tier = 2;
+      result.score = 20000 + 500 * sharedWords;
+    } else {
+      const std::vector<std::string> wantedFamilies = familiesOf(wantedWords);
+      const std::vector<std::string> candidateFamilies = familiesOf(candidateWords);
+      int shared = 0;
+      for (const std::string& family : wantedFamilies) {
+        if (std::find(candidateFamilies.begin(), candidateFamilies.end(), family) ==
+            candidateFamilies.end()) {
+          continue;
+        }
+        if (firstFamily.empty()) firstFamily = family;
+        ++shared;
+      }
+      if (shared > 0) {
+        result.tier = 1;
+        result.score = 10000 + 500 * shared;
+      }
+    }
+  }
+
+  // --- the GM patch, inside the tier ---------------------------------------------------------------
+  std::string gmNote;
+  const bool candidateIsSfx =
+      candidatePatchKnown && gmFamilyOf(candidate.generalMidiPatch) == kSfxGmFamily;
+  const bool wantedIsSfx = wantedPatchKnown && gmFamilyOf(wantedGmPatch) == kSfxGmFamily;
+  if (candidateIsSfx && !wantedIsSfx) {
+    // A SOUND EFFECT IS A LAST RESORT, NOT A MATCH. FF7's "guitar fret" (GM 120) is a fret squeak, and it
+    // shares the word "guitar" with a query for a guitar, so it wins the WORD tier outright if it is
+    // allowed to compete. -10000 puts it below every family-tier candidate (10000) while still letting an
+    // EXACT name match (40000) find it: a query for "guitar fret" itself must keep working. The penalty is
+    // applied whether or not the wanted patch is known, which is the point - the modal's input side had no
+    // patches at all when this was found.
+    result.score -= 10000;
+    gmNote = "patch " + std::to_string(candidate.generalMidiPatch) + " is a sound effect";
+  } else if (wantedPatchKnown && candidatePatchKnown) {
+    if (candidate.generalMidiPatch == wantedGmPatch) {
+      result.gmExact = true;
+      const bool sameBank = candidate.generalMidiBank == wantedGmBank;
+      result.score += sameBank ? 2000 : 1200;
+      gmNote = sameBank ? "GM " + std::to_string(wantedGmPatch) + " matches"
+                        : "GM " + std::to_string(wantedGmPatch) + " on another bank";
+    } else if (gmFamilyOf(candidate.generalMidiPatch) == gmFamilyOf(wantedGmPatch)) {
+      result.score += 1000;
+      gmNote = "same GM family (" + std::to_string(wantedGmPatch) + " vs " +
+               std::to_string(candidate.generalMidiPatch) + ")";
+    } else {
+      result.score -= 1500;
+      gmNote = "GM " + std::to_string(wantedGmPatch) + " differs from " +
+               std::to_string(candidate.generalMidiPatch);
+    }
+  }
+
+  // A GM disagreement can never by itself create or keep a match: with no name evidence the score would
+  // be negative, and a negative is not a suggestion.
+  if (result.score <= 0) return Scored{};
+
+  // --- the diagnostic sentence, for a tooltip only -------------------------------------------------
+  std::string reason;
+  if (result.tier == 3) {
+    reason = "exact name";
+  } else if (result.tier == 2) {
+    reason = sharedWords > 1 ? "shares the words " + firstWord : "shares the word " + firstWord;
+  } else if (result.tier == 1) {
+    reason = "same family: " + firstFamily;
+  } else {
+    reason = "GM patch only";
+  }
+  if (!gmNote.empty()) reason += ", " + gmNote;
+  result.reason = reason;
+  return result;
+}
+
+}  // namespace
+
+std::string normalizeInstrumentName(const std::string& name) {
+  return joinWords(nameWords(name), ' ');
+}
+
+int scoreInstrumentForName(const Instrument& candidate, const std::string& wantedName, int wantedGmPatch,
+                           int wantedGmBank, InstrumentKind wantedKind) {
+  return scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind).score;
+}
+
+InstrumentMatch matchInstrumentForName(const InstrumentModel& model, const std::string& wantedName,
+                                       int wantedGmPatch, int wantedGmBank, InstrumentKind wantedKind) {
+  InstrumentMatch best;
+  for (const Instrument& candidate : model.instruments) {
+    const Scored scored =
+        scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, true, wantedKind);
+    if (scored.score > best.score) {
+      best.instrument = &candidate;
+      best.score = scored.score;
+      best.nameTier = scored.tier;
+      best.nameExact = scored.tier == 3;
+      best.gmExact = scored.gmExact;
+      best.reason = scored.reason;
+      continue;
+    }
+    // A candidate the KIND filter removed is reported when it would have won: the modal shows the user
+    // that a closer name existed and was rejected as a drum-against-melodic, which is a fact about the
+    // data rather than a failure of the search.
+    if (candidate.kind != wantedKind) {
+      const Scored without =
+          scoreOne(candidate, wantedName, wantedGmPatch, wantedGmBank, false, wantedKind);
+      if (without.score > best.score) best.drumFilterRejected = true;
+    }
+  }
+  best.approximate = !(best.nameTier >= 2 || (best.nameTier == 1 && best.gmExact));
+  return best;
+}
+
+const Instrument* bestInstrumentForName(const InstrumentModel& model, const std::string& wantedName,
+                                        int wantedGmPatch, int wantedGmBank, InstrumentKind wantedKind,
+                                        int* scoreOut) {
+  const InstrumentMatch match =
+      matchInstrumentForName(model, wantedName, wantedGmPatch, wantedGmBank, wantedKind);
+  if (scoreOut != nullptr) *scoreOut = match.score;
+  return match.instrument;
+}
+
+InstrumentKind inferInstrumentKindFromName(const std::string& name, int gmPatch,
+                                           InstrumentKind fallback) {
+  // The drum-kit marker the input file uses, and GM's own percussive programs, are the strongest
+  // signals: they are what a caller who knows nothing else about the sound can still assert.
+  if (gmPatch >= 128) return InstrumentKind::Drum;
+  if (gmPatch >= 112 && gmPatch <= 119) return InstrumentKind::Drum;
+  if (name.empty() && gmPatch < 0) return fallback;
+
+  const std::vector<std::string> families = familiesOf(expandQueryWords(nameWords(name)));
+  bool percussive = false;
+  bool melodic = false;
+  for (const std::string& family : families) {
+    if (isPercussiveFamily(family)) {
+      percussive = true;
+    } else {
+      melodic = true;
+    }
+  }
+  // THE NAME WINS over a patch that is not a drum marker, because the names are what this feature is
+  // about and the input file's patch column is a guess: FF4SNES/instruments.json gives its boot SFX the
+  // Lead 1..7 patches, which no measurement supports.
+  if (percussive && !melodic) return InstrumentKind::Drum;
+  if (melodic) return InstrumentKind::Melodic;
+  return fallback;
 }
 
 // --- persistence ------------------------------------------------------------------------------------
@@ -560,7 +999,8 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
         // The INSTRUMENT is still created when it is missing, because instruments are 128 by construction (a
         // sequence may select any program, and an absent record is indistinguishable from a silent one) — so an
         // `instruments.json` still lands its `gm_patch`, `gm_bank`, `is_drum` and name on every PROGRAM, which
-        // is what the file is for.
+        // is what the file is for. That promise was NOT being kept for a file whose keys are out of order; the
+        // created-when-missing test below is what keeps it, and tests/instrument_model.cpp asserts it.
         Sample* s = model.sampleById(index);
         if (s != nullptr) {
           if (!instName.empty()) s->name = instName;
@@ -570,11 +1010,20 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
         }
 
         Instrument* inst = const_cast<Instrument*>(model.instrumentForProgram(index));
-        if (inst == nullptr && index >= static_cast<int>(model.instruments.size())) {
+        // CREATED WHEN MISSING, WHATEVER ORDER THE FILE IS IN. This used to be `index >= model.instruments.size()`,
+        // which is only true while the KEYS ARRIVE IN ASCENDING ORDER: with an empty model, FF4SNES/instruments.json
+        // (whose keys are sorted as STRINGS, so it starts 1, 10, 100..106, 11, 12, ... 22, 3, 4, ...) had already
+        // created 21 instruments by the time it reached id 3, so ids 2, 3, 4, 5, 6, 7, 8 and 9 were SILENTLY
+        // DROPPED - exactly the eight patches the mapping modal needed, and a caller reading this file reported
+        // "no patch" for them. The insertion keeps `instruments` ordered by program, which is what the scorer's
+        // "an equal score keeps the earlier instrument" tie-break assumes.
+        if (inst == nullptr) {
           Instrument newInst;
           newInst.program = index;
-          model.instruments.push_back(std::move(newInst));
-          inst = &model.instruments.back();
+          const auto at = std::lower_bound(
+              model.instruments.begin(), model.instruments.end(), index,
+              [](const Instrument& existing, int program) { return existing.program < program; });
+          inst = &*model.instruments.insert(at, std::move(newInst));
         }
         if (inst != nullptr) {
           if (!instName.empty()) inst->name = instName;

@@ -258,9 +258,19 @@ int main(int argc, char** argv) {
 
   if (parser.isSet(spanOption)) {
     QTimer::singleShot(900, [&window, &app]() {
-      for (const std::string& line : window.mmlSpanReport()) std::printf("%s\n", line.c_str());
+      // THE EXIT CODE USED TO BE A HARD 0, and that turned this flag into a liar: on 101 The Prelude the
+      // report ends "FAIL: spans overlap within a track" and the process still exited 0, so no script could
+      // see it. The defect it hid is real - 1143 mutually overlapping spans in one track - and it went
+      // unnoticed for exactly as long as the exit code was unconditional. The three sibling flags below
+      // (`--mml-click`, `--selftest-transport`, `--ui-strings`) already scan their own lines for FAIL; this
+      // one now does the same thing, so the flag means what it appears to mean.
+      bool ok = true;
+      for (const std::string& line : window.mmlSpanReport()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
       std::fflush(stdout);
-      app.exit(0);
+      app.exit(ok ? 0 : 1);
     });
   }
 

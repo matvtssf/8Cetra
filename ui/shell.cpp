@@ -1193,7 +1193,10 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
     big.setPixelSize(17);
     big.setWeight(QFont::DemiBold);
     bars_->setFont(big);
-    bars_->setFixedWidth(QFontMetrics(big).horizontalAdvance(QStringLiteral("888:888:888")));
+    // The sample text is the PADDED FORMAT the label actually writes — 3 digits, 2, 3 — so the reserved width
+    // tracks the format. A uniform "888:888:888" here was left over from padding all three fields, and would
+    // have reserved a column the readout no longer uses.
+    bars_->setFixedWidth(QFontMetrics(big).horizontalAdvance(QStringLiteral("888:88:888")));
   }
   position_ = new QLabel(dataPane);
   position_->setObjectName(QStringLiteral("transportPosition"));
@@ -1520,6 +1523,18 @@ void TransportBar::setPosition(double seconds, double totalSeconds, long long ti
   // Computed from the sequence's own metre rather than 4/4: `ticksPerBeat_` is 0 until the shell has told us the
   // metre, and a readout that guessed 4/4 would be confidently wrong on any 3/4 song — so until then it shows
   // nothing rather than a plausible lie.
+  //
+  // EACH FIELD IS PADDED TO ITS OWN REAL WIDTH, NOT UNIFORMLY. The first version padded all three to three
+  // digits, and the user asked the obvious question: "Why do you have 3 digits for beats? is someone going to put
+  // more than 1 digits (MAYBE 2) for their beat count in a measure?" No — and the app's own Insert dialog caps
+  // beats at 32, so TWO is the honest width:
+  //
+  //   measure  3 digits — a long song genuinely passes 99 bars
+  //   beat     2 digits — capped at 32 by the metre editor; 99 is already impossible
+  //   tick     3 digits — up to 255 ticks per beat, so three is required
+  //
+  // The padding still does its job (the character count is constant for every value the field can hold), but the
+  // readout no longer wastes a column on a digit that cannot occur.
   if (ticksPerBeat_ > 0) {
     const long long perBar = static_cast<long long>(ticksPerBeat_) * std::max(1, numerator_);
     const long long bar = perBar > 0 ? (tick / perBar) + 1 : 1;
@@ -1527,7 +1542,7 @@ void TransportBar::setPosition(double seconds, double totalSeconds, long long ti
     const long long within = ticksPerBeat_ > 0 ? (tick % ticksPerBeat_) : 0;
     bars_->setText(QStringLiteral("%1:%2:%3")
                        .arg(bar, 3, 10, QLatin1Char('0'))
-                       .arg(beat, 3, 10, QLatin1Char('0'))
+                       .arg(beat, 2, 10, QLatin1Char('0'))
                        .arg(within, 3, 10, QLatin1Char('0')));
   }
 
@@ -4248,6 +4263,12 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       "status.rom.unreadable", "status.rom.loaded", "status.summary",     "status.songlist",
       "status.drag.refused", "status.resize.done", "status.modulation.nospans",
       "status.delete.refused", "status.insert.refused", "undo.label.key",  "undo.label.selected",
+      // THE FF4 INSTRUMENT-MAPPING MODAL. Six keys added with the name-based sample matching. They are
+      // listed here because loc_catalog's key-by-key comparison proves the CATALOG agrees with itself,
+      // while this flag proves a call site actually REACHES it - and the modal's own labels are exactly
+      // the kind that get written as English literals and stay that way in one locale only.
+      "map.noSuggestion",    "map.noSuggestion.desc", "map.matchBest",      "map.matchApprox",
+      "map.matchTooltip",    "map.matchGmTooltip",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -4633,6 +4654,87 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     int den = 4;
     (void)akseq::edit::findTimeSignature(seq_, &tpb, &num, &den);
     return new InsertMeterDialog(theme_, tpb, num, num, den, InsertPosition{}, this);
+  }
+  // THE FF4 INSTRUMENT-MAPPING MODAL, for the same reason the three above exist: the preset the scorer
+  // chooses is invisible to every test in the suite. `sample-link`'s 250 checks prove the SCORER ranks
+  // correctly; only a look proves the dialog PRESENTS that ranking - which entry is selected, whether the
+  // marker reaches the screen, and whether a tooltip carries the reason. Those are the things this project
+  // has repeatedly found broken while everything was green.
+  //
+  // The data is the real thing, not a mock: the 22 FF4 sample ids with the names and GM patches from
+  // FF4SNES/instruments.json, matched against `instrumentModel_`, which is the live FF7 bank. If that file
+  // is missing the dialog still builds; it just has nothing to name the rows with, which is itself worth
+  // seeing.
+  if (which == QLatin1String("map")) {
+    std::vector<int> ids;
+    std::map<int, std::string> names;
+    std::map<int, int> gm;
+    std::map<int, akseq::config::InstrumentKind> kinds;
+
+    // THE SAME TWO SOURCES THE REAL CALL SITE USES, in the same order, so the photograph is of the
+    // dialog a user actually gets rather than of a differently-populated one. `openSnesSong` reads the
+    // short names from FF4SNES/names.json and the patch and drum flag from FF4SNES/instruments.json;
+    // an earlier version of this branch read the names from instruments.json instead and photographed
+    // twenty-two rows labelled "Instrument N" with nothing matched, which looked like a scoring failure
+    // and was really a harness reading the wrong file.
+    const std::filesystem::path namesPath = "FF4SNES/names.json";
+    if (std::filesystem::exists(namesPath)) {
+      std::ifstream nf(namesPath);
+      std::string line;
+      while (nf && std::getline(nf, line)) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const auto q1 = line.find('"');
+        const auto q2 = line.find('"', q1 + 1);
+        const auto q3 = line.find('"', colon + 1);
+        const auto q4 = line.find('"', q3 + 1);
+        if (q1 == std::string::npos || q2 == std::string::npos || q3 == std::string::npos ||
+            q4 == std::string::npos) {
+          continue;
+        }
+        try {
+          const int id = std::stoi(line.substr(q1 + 1, q2 - q1 - 1));
+          if (id >= 1 && id <= 22) names[id] = line.substr(q3 + 1, q4 - q3 - 1);
+        } catch (...) {
+        }
+      }
+    }
+
+    const std::filesystem::path instPath = "FF4SNES/instruments.json";
+    if (std::filesystem::exists(instPath)) {
+      QFile f(QString::fromStdString(instPath.string()));
+      if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        akseq::config::InstrumentModel ff4;
+        std::string err;
+        if (akseq::config::loadInstrumentJson(f.readAll().toStdString(), ff4, &err)) {
+          // OFF THE INSTRUMENTS, not the samples - see the note on the real call site in openSnesSong.
+          for (const auto& inst : ff4.instruments) {
+            if (inst.program < 1 || inst.program > 22) continue;
+            ids.push_back(inst.program);
+            gm[inst.program] = inst.generalMidiPatch;
+            kinds[inst.program] = inst.kind;
+          }
+        }
+      }
+    }
+
+    if (ids.empty()) {
+      for (int id = 1; id <= 22; ++id) ids.push_back(id);
+    } else {
+      std::sort(ids.begin(), ids.end());
+    }
+    InstrumentMappingDialog* mapDlg =
+        new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds);
+    // THE TOOLTIP, PRINTED. A `grab()` cannot show a hover, so the one claim a screenshot cannot reach
+    // is what the row would say on hover. `tooltipFor` returns exactly that string, so a terminal run
+    // proves it without a mouse - and it is the difference between "the tooltip exists" and "the
+    // tooltip carries the sentence and the score".
+    for (const int id : {1, 2, 9, 13, 14, 18, 21}) {
+      const QString tip = mapDlg->tooltipFor(id);
+      std::printf("row %2d tooltip: %s\n", id, tip.isEmpty() ? "(empty)" : tip.toUtf8().constData());
+    }
+    std::fflush(stdout);
+    return mapDlg;
   }
   return nullptr;
 }
@@ -5083,6 +5185,16 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
   }
 
   const std::filesystem::path ff4InstPath = "FF4SNES/instruments.json";
+  // THE PATCH AND THE DRUM FLAG COME OFF THE INSTRUMENTS, NOT OFF THE SAMPLES. This block used to read
+  // `tempModel.samples`, and that list is ALWAYS EMPTY here: `loadInstrumentJson` reports a patch for an
+  // instrument the bank already has and explicitly does not create samples ("a sample the bank does not
+  // have is REPORTED, never created" — instrument_model.h). So every row reached the modal with no patch
+  // at all, and the two symptoms were exactly the two the scorer cannot fix without one: a name-only
+  // search let FF7's "guitar fret" win the word tier for FF4's "guit", and with no GM tie-break inside
+  // the bass family the tie fell to program order and picked "sbass" over "Ebass". Found by photographing
+  // the modal and comparing it against the unit-tested answer — the tests passed the patch themselves, so
+  // only the real call site could show it.
+  std::map<int, akseq::config::InstrumentKind> snesKinds;
   if (std::filesystem::exists(ff4InstPath)) {
     QFile inf(QString::fromStdString(ff4InstPath.string()));
     if (inf.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -5090,8 +5202,10 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
       akseq::config::InstrumentModel tempModel;
       std::string tempErr;
       if (akseq::config::loadInstrumentJson(text, tempModel, &tempErr)) {
-        for (const auto& s : tempModel.samples) {
-          if (s.generalMidiPatch >= 0) snesGm[s.id] = s.generalMidiPatch;
+        for (const auto& inst : tempModel.instruments) {
+          if (inst.program < 1 || inst.program > 22) continue;
+          snesGm[inst.program] = inst.generalMidiPatch;   // -1 stays "unknown", which is not patch 0
+          snesKinds[inst.program] = inst.kind;            // the file's own is_drum
         }
       }
     }
@@ -5099,7 +5213,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error) {
 
   // If mapping not established yet for this session, prompt modal
   if (rememberedSnesMapping_.empty() && !snesEntry.sampleIds.empty()) {
-    InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_, this);
+    InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_, this,
+                                   snesKinds);
     if (mapDlg.exec() == QDialog::Accepted) {
       auto res = mapDlg.result();
       rememberedSnesMapping_ = res.mapping;

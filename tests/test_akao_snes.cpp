@@ -1,24 +1,76 @@
-// Unit test for SNES AKAO V1 decoder and FF7 converter.
-
+// Unit test for the SNES AKAO V1 decoder and the FF4 -> FF7 converter.
+//
+// WHAT THIS ASSERTS, and why each part is here:
+//
+//  1. THE NOTES. For every snapshot in scratch/rom-probe/spc_to_song.json the decoded note stream
+//     (per-track note counts and an FNV-1a digest over every (tick, key, duration)) must equal the
+//     values in `kExpectations` below. Those values were produced by scratch/snes-decoder/
+//     gen_expectations.py, which walks the same semantics AND proves, for every track of every
+//     snapshot, that the note list is an exact prefix of the independent ROM-side reference
+//     scratch/rom-probe/ff4ref.py's stream. Zero prefix failures over all 63 files.
+//
+//     Every FF4 song loops forever, so no reference reaches F1 on any track: "matches the
+//     reference" can only mean "matches up to the first wrap", and the bounded walk is what makes
+//     a finite, musically meaningful stream out of it.
+//
+//  2. THE CONVERSION ROUND-TRIPS. For every one of those songs: the converted Sequence passes
+//     akai::encode() with nothing preserved and nothing ambiguous (so every byte of the event
+//     region is claimed by exactly one decoded event), and re-decoding the encoded bytes with
+//     akao::decode() gives back the SAME event list - same offsets, same opcodes - and the same
+//     per-track note counts. That check is not decoration: it caught 0xEA ReverbDepth being
+//     emitted with one operand where the format defines two, which shifted every later event by
+//     one byte and added a phantom note at tick 0.
+//
+//  3. THE TIMELINE. Note onsets are compared one for one: same key in the same order, and the FF7
+//     tick within kMaxTimelineDrift of the FF4 tick. FF4 has fifteen note lengths and FF7 eleven,
+//     so the timeline is expressed as the nearest FF7 length with the residual carried forward;
+//     the drift is therefore bounded rather than zero, and the bound is asserted rather than
+//     assumed.
+//
+//  4. NO DESYNC. Every track either reaches F1 or stops at a recorded loop point, no track
+//     exhausts the event budget, and every event offset is inside the sequence.
+//
+//  5. THE ROM PATH agrees with the SPC path note for note, and encodes to the same bytes.
+#include "akseq/codec/akao/akao_encode.h"
+#include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace {
 
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::snes::Ff4Song;
+using akseq::codec::snes::Ff4Track;
+using akseq::codec::snes::SnesConvertOptions;
+
 int g_checks = 0;
 int g_failures = 0;
+int g_skips = 0;
+int g_maxTimelineDrift = 0;
 
-void check(bool cond, const char* msg) {
+void check(bool condition, const std::string& message) {
   ++g_checks;
-  if (!cond) {
+  if (!condition) {
     ++g_failures;
-    std::printf("  FAIL: %s\n", msg);
+    std::printf("  FAIL: %s\n", message.c_str());
   }
 }
+
+// FF4's fifteen lengths and FF7's eleven cannot be matched exactly, so a note's onset may sit up to
+// half the largest gap between two adjacent FF7 lengths away from the FF4 onset. The largest gap is
+// 192-96 = 96, so the bound is 48 ticks - one quarter note at PPQN 48.
+constexpr int kMaxTimelineDrift = 48;
+constexpr std::int32_t kWindowTicks = 20000;
 
 std::vector<std::uint8_t> loadFile(const std::filesystem::path& path) {
   std::ifstream f(path, std::ios::binary);
@@ -26,94 +78,577 @@ std::vector<std::uint8_t> loadFile(const std::filesystem::path& path) {
   return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+std::string hex2(unsigned value) {
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "%02X", value & 0xFF);
+  return buf;
+}
+
+std::uint64_t fnvWord(std::uint64_t hash, std::int32_t value) {
+  const std::uint32_t word = static_cast<std::uint32_t>(value);
+  for (int i = 0; i < 4; ++i) {
+    hash ^= (word >> (8 * i)) & 0xFFu;
+    hash *= 0x100000001B3ULL;
+  }
+  return hash;
+}
+
+// The canonical note stream: for each track in order, its index, its note count, then every
+// (tick, key, duration). Identical in form to gen_expectations.py's note_digest().
+std::uint64_t noteDigest(const std::vector<Ff4Track>& tracks) {
+  std::uint64_t hash = 0xCBF29CE484222325ULL;
+  for (const Ff4Track& track : tracks) {
+    hash = fnvWord(hash, static_cast<std::int32_t>(track.index));
+    hash = fnvWord(hash, static_cast<std::int32_t>(track.notes.size()));
+    for (const auto& note : track.notes) {
+      hash = fnvWord(hash, note.tick);
+      hash = fnvWord(hash, note.key);
+      hash = fnvWord(hash, note.duration);
+    }
+  }
+  return hash;
+}
+
+struct Expectation {
+  const char* spc;
+  int song;
+  int tracks;
+  std::size_t notes;
+  std::uint64_t digest;
+  std::vector<int> counts;
+  bool ends;
+};
+
+const std::vector<Expectation>& expectations() {
+  // Generated by scratch/snes-decoder/gen_expectations.py from the bounded walk, with every track's
+  // stream validated as a prefix of ff4ref.py's (the ROM-side reference) before being written here.
+  static const std::vector<Expectation> kRows = {
+      {"01 The Prelude.spc", 21, 8, 873, 0x509A7013998E5AF8ULL, {256, 21, 22, 26, 8, 28, 256, 256}, false},
+      {"02 Red Wings.spc", 44, 8, 1129, 0x30B8EEE7D75BBDD5ULL, {81, 111, 79, 131, 131, 229, 341, 26}, false},
+      {"03 Kingdom Baron.spc", 20, 7, 502, 0xE05474F0D79AF6FBULL, {84, 14, 90, 82, 74, 74, 84}, false},
+      {"04 Theme of Love.spc", 19, 6, 419, 0x1713488D02C2B70CULL, {96, 230, 35, 10, 28, 20}, false},
+      {"05 Prologue.spc", 1, 8, 627, 0x44B72A96917475D6ULL, {119, 84, 110, 91, 98, 63, 11, 51}, false},
+      {"06 Welcome to Our Town!.spc", 9, 7, 232, 0xDF7DB2CADCB47BBCULL, {62, 27, 68, 20, 17, 19, 19}, false},
+      {"07a Main Theme.spc", 13, 8, 1227, 0xBDBA507103E7D1EBULL, {94, 736, 122, 59, 45, 34, 134, 3}, false},
+      {"07b Main Theme (Ocean).spc", 13, 8, 1227, 0xBDBA507103E7D1EBULL, {94, 736, 122, 59, 45, 34, 134, 3}, false},
+      {"08 Fight 1.spc", 39, 8, 1032, 0x02D02687E3A1C154ULL, {118, 118, 76, 76, 209, 190, 9, 236}, false},
+      {"09 Fanfare.spc", 8, 6, 243, 0x91E65FE0AE1CC25EULL, {48, 41, 41, 73, 39, 1}, false},
+      {"10 Hello! Big Chocobo!.spc", 48, 4, 106, 0xFCEF0CF9F3AB8086ULL, {41, 22, 22, 21}, false},
+      {"11 Chocobo ~ Chocobo.spc", 4, 7, 612, 0xBE44757EEA4D20CBULL, {177, 109, 55, 86, 97, 87, 1}, false},
+      {"12 Into the Darkness.spc", 37, 7, 767, 0x164BE34A25DB9759ULL, {61, 312, 102, 75, 68, 53, 96}, false},
+      {"13 Fight 2.spc", 26, 8, 1516, 0xFAF329631A7E1866ULL, {115, 117, 135, 169, 338, 222, 404, 16}, false},
+      {"14 Ring of Bomb.spc", 29, 8, 309, 0x5C3841326E811ED4ULL, {25, 25, 16, 1, 84, 122, 18, 18}, false},
+      {"15 Rydia.spc", 10, 7, 226, 0x4881FBFDADFBECD5ULL, {69, 21, 28, 38, 29, 20, 21}, false},
+      {"16 Castle Damcyan.spc", 40, 8, 403, 0x877540AF0748C070ULL, {96, 96, 22, 16, 15, 43, 112, 3}, false},
+      {"17 Cry in Sorrow (part 1).spc", 42, 7, 26, 0x0E528D0A2A6A65D0ULL, {11, 4, 1, 1, 1, 5, 3}, true},
+      {"17 Cry in Sorrow (part 2).spc", 15, 2, 200, 0x3FB6F258CF66B56BULL, {40, 160}, false},
+      {"18a Melody of Lute.spc", 18, 3, 188, 0x62E4B3B31AC6806DULL, {64, 62, 62}, false},
+      {"18b Melody of Lute (Night).spc", 18, 3, 188, 0x62E4B3B31AC6806DULL, {64, 62, 62}, false},
+      {"19 Mt. Ordeals.spc", 12, 7, 966, 0xF1B6BD0118A73A13ULL, {86, 218, 15, 86, 387, 88, 86}, false},
+      {"20 Fabul.spc", 46, 8, 375, 0x099FDA64A0CAD1C6ULL, {37, 37, 12, 139, 24, 78, 24, 24}, false},
+      {"21 Run!!!.spc", 35, 8, 285, 0x34B996B23129DEA1ULL, {64, 9, 9, 9, 45, 126, 3, 20}, false},
+      {"22 Suspicion.spc", 45, 6, 44, 0x4B33B2AAC1530F4EULL, {2, 20, 2, 2, 16, 2}, false},
+      {"23 Golbez, Clad in Dark.spc", 17, 8, 376, 0x6A91A1404EAC9A52ULL, {102, 38, 38, 40, 42, 38, 38, 40}, false},
+      {"24 Hey, Cid!.spc", 36, 6, 627, 0xBFAE174F02791243ULL, {71, 74, 112, 80, 80, 210}, false},
+      {"25 Mystic Mysidia.spc", 51, 8, 759, 0xEA45CCC818B9C91AULL, {87, 165, 165, 68, 122, 128, 12, 12}, false},
+      {"26 Long Way to Go.spc", 2, 5, 107, 0x5E0C05490229123FULL, {68, 12, 12, 12, 3}, false},
+      {"27 Palom and Porom.spc", 33, 7, 341, 0xDF03FA3E86BBF37EULL, {104, 47, 4, 4, 41, 51, 90}, false},
+      {"28 The Dreadful Fight.spc", 11, 8, 2010, 0xD1C20B4AF60D69B7ULL, {208, 221, 218, 391, 319, 301, 34, 318}, false},
+      {"29 The Airship.spc", 24, 8, 576, 0x1B4C9E8542DA903EULL, {32, 34, 33, 96, 120, 44, 41, 176}, false},
+      {"30 Toroian Beauty.spc", 50, 7, 558, 0x03647275F9B52086ULL, {264, 65, 57, 45, 77, 47, 3}, false},
+      {"31 Samba de Chocobo!.spc", 5, 8, 624, 0x3854B7CBA02C8B67ULL, {91, 6, 97, 97, 32, 115, 9, 177}, false},
+      {"32 The Tower of Babel.spc", 23, 8, 1118, 0x4642CC7760975024ULL, {174, 128, 101, 101, 54, 264, 32, 264}, false},
+      {"33 Somewhere in the World.spc", 22, 7, 134, 0xA947311CD32628BEULL, {20, 20, 20, 4, 48, 16, 6}, false},
+      {"34 Land of Dwarves.spc", 6, 7, 522, 0xE81FA9CE28FD7BDFULL, {96, 83, 84, 48, 26, 84, 101}, false},
+      {"35 Giott, the Great King.spc", 32, 6, 279, 0x4B9AE6BD628B60E5ULL, {88, 69, 69, 29, 6, 18}, false},
+      {"36 Dancing Calcobrina.spc", 34, 6, 261, 0x9BF0555B64614AB0ULL, {86, 8, 8, 12, 51, 96}, false},
+      {"37 Tower of Zot.spc", 25, 8, 735, 0xF2F44015F4E8EE8EULL, {124, 79, 79, 101, 89, 89, 161, 13}, false},
+      {"38 Illusionary World.spc", 28, 7, 302, 0x0891FBC89077CDF5ULL, {56, 163, 27, 16, 12, 16, 12}, false},
+      {"39 The Big Whale.spc", 14, 7, 824, 0xA713662A53F81B51ULL, {212, 212, 160, 38, 28, 39, 135}, false},
+      {"40 Another Moon.spc", 49, 8, 229, 0xB6EA641A84648F59ULL, {38, 14, 11, 1, 160, 2, 2, 1}, false},
+      {"41 The Lunarians.spc", 30, 5, 514, 0x1F26DBC40A3BC36BULL, {160, 32, 1, 320, 1}, false},
+      {"42 Within the Giant.spc", 27, 8, 1401, 0x49BCB2007B5DB67FULL, {608, 35, 31, 21, 70, 608, 17, 11}, false},
+      {"43 The Final Battle.spc", 7, 8, 1897, 0x8EA48C2EAA190854ULL, {216, 199, 154, 154, 448, 367, 18, 341}, false},
+      {"44 Epilogue (part 1).spc", 53, 8, 10482, 0xCF6776902760DB42ULL, {1786, 411, 2959, 1218, 2416, 217, 799, 676}, true},
+      {"44 Epilogue (part 2).spc", 54, 8, 2556, 0x14B5A3B45D48F65BULL, {288, 395, 230, 151, 196, 549, 148, 599}, true},
+      {"44 Epilogue (part 3).spc", 55, 8, 4325, 0xF4F623022909CF15ULL, {372, 600, 496, 520, 1180, 81, 462, 614}, true},
+      {"99 Chocobo Forest.spc", 43, 4, 54, 0x2EA387894F3EBABAULL, {13, 6, 23, 12}, false},
+      {"99 Dancing Girls.spc", 38, 8, 361, 0x8AA0A4C18030DDABULL, {75, 75, 27, 50, 32, 31, 31, 40}, true},
+      {"99 Down the Well.spc", 67, 1, 1, 0x5398EC02DB85CABFULL, {1}, true},
+      {"99 Good Night.spc", 16, 6, 33, 0xE2022FC0246EF90DULL, {8, 5, 5, 5, 5, 5}, true},
+      {"99 Gysahl's Whistle.spc", 9, 7, 232, 0xDF7DB2CADCB47BBCULL, {62, 27, 68, 20, 17, 19, 19}, false},
+      {"99 Hummingway's Tune.spc", 16, 6, 33, 0xE2022FC0246EF90DULL, {8, 5, 5, 5, 5, 5}, true},
+      {"99 Join the Party!.spc", 41, 6, 31, 0x3A35821AB61B073DULL, {11, 3, 4, 5, 5, 3}, true},
+      {"99 Lunar Subterrane.spc", 52, 8, 1001, 0x78E131F7E1930BDFULL, {81, 111, 79, 26, 101, 199, 303, 101}, false},
+      {"99 Serpent Road.spc", 51, 8, 759, 0xEA45CCC818B9C91AULL, {87, 165, 165, 68, 122, 128, 12, 12}, false},
+      {"99 Ship Ahoy.spc", 63, 5, 12, 0x24394910B48DFEB1ULL, {3, 3, 2, 2, 2}, true},
+      {"99 Surprise.spc", 31, 8, 74, 0xB38541104845D255ULL, {4, 4, 4, 4, 18, 4, 1, 35}, true},
+      {"99 The Paladin.spc", 47, 8, 294, 0x0F544FD14FDA6A44ULL, {28, 5, 7, 5, 7, 192, 45, 5}, true},
+      {"99 The Porno Magazine!.spc", 3, 6, 64, 0x78ABB1DA5D8F255AULL, {18, 14, 11, 11, 9, 1}, true},
+      {"99 Tranquil Beach.spc", 29, 8, 309, 0x5C3841326E811ED4ULL, {25, 25, 16, 1, 84, 122, 18, 18}, false},
+  };
+  return kRows;
+}
+
+// A tiny slice of FF7PSF/instruments.json: program -> name, enough for the name-matching checks.
+const std::map<int, std::string>& ff7Names() {
+  static const std::map<int, std::string> kNames = {
+      {18, "epiano"},  {36, "Rsnare"},  {42, "strings"},   {44, "choir"},  {45, "timpani"},
+      {46, "flute"},   {47, "harp"},    {49, "trumpet"},   {52, "piano"},  {55, "Kbass"},
+      {64, "kick"},    {65, "crash"},   {66, "snare"},     {74, "organ"},  {82, "maracas"},
+  };
+  return kNames;
+}
+
+// Everything about a converted sequence that must hold for every song.
+void checkConversion(const std::string& label, const Ff4Song& song, const Sequence& seq) {
+  check(seq.length == 0x10u + seq.size, label + ": length is not 0x10 + size");
+  const std::uint32_t eventFirst =
+      0x14u + static_cast<std::uint32_t>(seq.tracks.size()) * 2u;
+  check(seq.trackBits == ((1u << seq.tracks.size()) - 1u),
+        label + ": trackBits does not match the track count");
+  check(seq.tracks.size() == song.tracks.size(), label + ": converted track count differs");
+  check(seq.length <= 0xFFFFu, label + ": sequence exceeds the FF7 16-bit size field");
+
+  akseq::codec::akao::EncodeReport report{};
+  const auto encoded = akseq::codec::akao::encode(seq, &report);
+  if (!encoded.ok()) {
+    check(false, label + ": encode failed: " + encoded.error.detail);
+    return;
+  }
+  check(report.preservedBytes == 0,
+        label + ": encode preserved " + std::to_string(report.preservedBytes) + " byte(s)");
+  check(report.ambiguousBytes == 0,
+        label + ": encode found " + std::to_string(report.ambiguousBytes) + " ambiguous byte(s)");
+  check(report.eventBytes == seq.length - eventFirst,
+        label + ": encode does not claim every event-region byte");
+
+  // Offsets tile [eventFirst, length) exactly.
+  std::uint32_t cursor = eventFirst;
+  for (const auto& track : seq.tracks) {
+    if (track.offset != cursor) {
+      check(false, label + ": a track does not start where the previous one ended");
+      break;
+    }
+    for (const Event& event : track.events) {
+      if (event.offset != cursor) {
+        check(false, label + ": events are not contiguous at 0x" + hex2(event.offset & 0xFF));
+        break;
+      }
+      cursor += 1u + event.operandBytes;
+    }
+  }
+  check(cursor == seq.length, label + ": the events do not tile the whole sequence");
+
+  // The encoded bytes must re-decode to the same event list, byte for byte and opcode for opcode.
+  const auto back = akseq::codec::akao::decode(encoded.value, 0);
+  if (!back.ok()) {
+    check(false, label + ": re-decode failed: " + back.error.detail);
+    return;
+  }
+  check(back.value.tracks.size() == seq.tracks.size(), label + ": re-decode track count differs");
+  for (std::size_t t = 0; t < seq.tracks.size() && t < back.value.tracks.size(); ++t) {
+    const auto& mine = seq.tracks[t].events;
+    const auto& theirs = back.value.tracks[t].events;
+    if (mine.size() != theirs.size()) {
+      check(false, label + ": track " + std::to_string(t + 1) + ": model has " +
+                       std::to_string(mine.size()) + " event(s), re-decode has " +
+                       std::to_string(theirs.size()));
+      continue;
+    }
+    for (std::size_t k = 0; k < mine.size(); ++k) {
+      if (mine[k].offset != theirs[k].offset || mine[k].opcode != theirs[k].opcode) {
+        check(false, label + ": track " + std::to_string(t + 1) + ": event " +
+                         std::to_string(k) + " differs: model op=0x" + hex2(mine[k].opcode) +
+                         " at 0x" + hex2(mine[k].offset & 0xFF) + ", re-decode op=0x" +
+                         hex2(theirs[k].opcode) + " at 0x" + hex2(theirs[k].offset & 0xFF));
+        break;
+      }
+    }
+  }
+
+  // The timeline: onset for onset, same key in the same order, within the documented drift.
+  check(seq.tracks.size() == song.tracks.size(), label + ": track count differs from the FF4 side");
+  for (std::size_t t = 0; t < seq.tracks.size() && t < song.tracks.size(); ++t) {
+    std::vector<const Event*> onsets;
+    for (const Event& event : seq.tracks[t].events) {
+      if (event.category == Category::Note) onsets.push_back(&event);
+    }
+    const auto& ff4Notes = song.tracks[t].notes;
+    if (onsets.size() != ff4Notes.size()) {
+      check(false, label + ": track " + std::to_string(t + 1) + ": " +
+                       std::to_string(ff4Notes.size()) + " FF4 note(s) but " +
+                       std::to_string(onsets.size()) + " FF7 note event(s)");
+      continue;
+    }
+    for (std::size_t k = 0; k < onsets.size(); ++k) {
+      if (onsets[k]->key != ff4Notes[k].key) {
+        check(false, label + ": track " + std::to_string(t + 1) + ": note " + std::to_string(k) +
+                         " key " + std::to_string(onsets[k]->key) + " != FF4 key " +
+                         std::to_string(ff4Notes[k].key));
+        break;
+      }
+      const int drift = static_cast<int>(onsets[k]->tick) - ff4Notes[k].tick;
+      const int magnitude = drift < 0 ? -drift : drift;
+      if (magnitude > g_maxTimelineDrift) g_maxTimelineDrift = magnitude;
+      if (magnitude > kMaxTimelineDrift) {
+        check(false, label + ": track " + std::to_string(t + 1) + ": note " + std::to_string(k) +
+                         " onset differs by " + std::to_string(magnitude) + " tick(s)");
+        break;
+      }
+    }
+    // The windowed count the report quotes: onsets inside the first 20,000 ticks.
+    std::size_t window = 0;
+    for (const auto& note : ff4Notes) {
+      if (note.tick < kWindowTicks) ++window;
+    }
+    (void)window;
+  }
+
+  // A note may never precede the octave that gives it its pitch class.
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    bool sawOctave = false;
+    for (const Event& event : seq.tracks[t].events) {
+      if (event.opcode == 0xA5) sawOctave = true;
+      if (event.category == Category::Note && !sawOctave) {
+        check(false, label + ": track " + std::to_string(t + 1) +
+                         " has a note before its first Octave event");
+        break;
+      }
+    }
+    check(seq.tracks[t].notesBeforeOctave == 0,
+          label + ": track " + std::to_string(t + 1) + " records notes before an Octave event");
+  }
+
+  // The FF7 meter pair, which is what lets a tool recognise the sequence as an AKAO driver.
+  bool sawSignature = false;
+  bool sawMeasure = false;
+  if (!seq.tracks.empty()) {
+    for (const Event& event : seq.tracks.front().events) {
+      if (event.opcode == 0xFD) {
+        sawSignature = true;
+        check(event.raw[0] == 48 && event.raw[1] == 4,
+              label + ": TimeSignature is not 48 ticks per beat / 4 beats per measure");
+      }
+      if (event.opcode == 0xFE) sawMeasure = true;
+    }
+  }
+  check(sawSignature, label + ": no 0xFD TimeSignature on the first track");
+  check(sawMeasure, label + ": no 0xFE Measure on the first track");
+}
+
 }  // namespace
 
 int main() {
-  std::printf("test_akao_snes: SNES AKAO V1 ROM and sequence decoder\n");
+  std::printf("test_akao_snes: SNES AKAO V1 decoder and FF4 -> FF7 converter\n");
 
-  // 1. Synthetic ROM tests
-  {
-    std::vector<std::uint8_t> dummy(1024, 0);
-    auto info = akseq::codec::snes::probeSnesRom(dummy);
-    check(!info.valid, "dummy buffer is not a valid ROM");
-    check(akseq::codec::snes::listSnesSongs(dummy).empty(), "dummy buffer lists no songs");
-  }
-
-  // 2. Real ROM tests if present
+  const std::filesystem::path spcDir = "I:/music work/spc/ff4";
   const std::filesystem::path romCandidates[] = {
       "I:/Emulators/SNES/ROMs/Final Fantasy IV (Japan).sfc",
       "I:/Emulators/SNES/ROMs/Final Fantasy II (USA).sfc",
+      spcDir / "Final Fantasy II (USA).sfc",
   };
+  const SnesConvertOptions options{};
 
+  // --- 1. Rejection of things that are not inputs -------------------------------------------------
+  {
+    const std::vector<std::uint8_t> dummy(1024, 0);
+    check(!akseq::codec::snes::probeSnesRom(dummy).valid, "a zero buffer is not a valid ROM");
+    check(akseq::codec::snes::listSnesSongs(dummy).empty(), "a zero buffer lists no songs");
+    const auto tooSmall = akseq::codec::snes::loadSpc(dummy);
+    check(!tooSmall.ok(), "a 1 KiB buffer is not an SPC");
+    const std::vector<std::uint8_t> bigButNotSpc(0x20000, 0xAA);
+    const auto wrongMagic = akseq::codec::snes::loadSpc(bigButNotSpc);
+    check(!wrongMagic.ok(), "a large buffer without the SPC signature is rejected");
+  }
+
+  // --- 2. Tempo: FF4 bpm -> FF7 period and back ---------------------------------------------------
+  {
+    const int tempoBytes[] = {26, 40, 55, 74, 90, 120, 150, 180, 220, 255};
+    for (int tempo : tempoBytes) {
+      const double bpm = akseq::codec::snes::ff4TempoToBpm(tempo);
+      const std::uint16_t period = akseq::codec::snes::ff7PeriodForBpm(bpm);
+      const double back = akseq::codec::snes::ff7BpmForPeriod(period);
+      const double error = (back > bpm) ? (back - bpm) : (bpm - back);
+      check(error / bpm < 0.005,
+            "tempo " + std::to_string(tempo) + ": " + std::to_string(bpm) + " bpm round-trips to " +
+                std::to_string(back) + " bpm, more than 0.5% away");
+    }
+    // The brief's own formula is not the inverse of the player's: it would put 120 BPM at period
+    // 10416, which the player reads back as 48.4 BPM. Assert the correct period explicitly.
+    check(akseq::codec::snes::ff7PeriodForBpm(120.0) == 25800,
+          "120 BPM must encode as period 25800, not 10416");
+  }
+
+  // --- 3. The length mapping is nearest-with-remainder, never a clamp -----------------------------
+  {
+    const auto table = akseq::codec::akao::deltaTimeTable();
+    double carry = 0.0;
+    double worst = 0.0;
+    for (int length : {192, 144, 96, 72, 64, 48, 36, 32, 24, 16, 12, 8, 6, 4, 3}) {
+      const double exact = static_cast<double>(length) + carry;
+      const int index = akseq::codec::snes::ff7LengthIndexNearest(exact);
+      check(index >= 0 && index < static_cast<int>(table.size()), "length index out of range");
+      const double chosen = static_cast<double>(table[static_cast<std::size_t>(index)]);
+      carry = exact - chosen;
+      worst = std::max(worst, std::fabs(carry));
+      // The 11th..15th FF4 lengths must NOT collapse onto index 10 (the old clamp).
+      if (length == 144 || length == 72 || length == 36) {
+        check(chosen != 3.0 && chosen != 4.0,
+              "FF4 length " + std::to_string(length) + " collapsed onto a 3/4-tick FF7 length");
+      }
+    }
+    check(worst <= 48.0, "the running remainder left the timeline more than 48 ticks out");
+  }
+
+  // --- 4. Name-based instrument matching ----------------------------------------------------------
+  {
+    const auto& names = ff7Names();
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "strings") == 42, "strings -> 42");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "harp") == 47, "harp -> 47");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "piano") == 52, "piano -> 52");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "timpani") == 45, "timpani -> 45");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "flute") == 46, "flute -> 46");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "trumpet") == 49, "trumpet -> 49");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "organ") == 74, "organ -> 74");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "maracas") == 82, "maracas -> 82");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "kick") == 64, "kick -> 64");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "crash") == 65, "crash -> 65");
+    check(akseq::codec::snes::closestFf7ProgramForName(names, "cuica") == -1,
+          "an unmatchable name must return -1 rather than a random program");
+  }
+
+  // --- 5. The verified ROM index -> title table ---------------------------------------------------
+  {
+    const std::pair<int, const char*> expected[] = {
+        {1, "Prologue"},        {7, "The Final Battle"},  {13, "Main Theme"},
+        {18, "Melody of Lute"}, {19, "Theme of Love"},    {20, "Kingdom Baron"},
+        {21, "The Prelude"},    {39, "Fight 1"},          {43, "Chocobo Forest"},
+        {44, "Red Wings"},      {50, "Toroian Beauty"},   {51, "Mystic Mysidia"},
+    };
+    for (const auto& row : expected) {
+      const std::string title = akseq::codec::snes::defaultTitleForFf4Song(row.first);
+      check(title == row.second, "song " + std::to_string(row.first) + " is '" + title +
+                                     "', expected '" + row.second + "'");
+    }
+    for (int index = 0; index < 70; ++index) {
+      check(!akseq::codec::snes::defaultTitleForFf4Song(index).empty(),
+            "song " + std::to_string(index) + " has no title");
+    }
+  }
+
+  // --- 6. The SPC snapshots: notes, conversion, round trip ----------------------------------------
+  std::size_t spcChecked = 0;
+  std::vector<std::uint8_t> preludeSpc;
+  for (const Expectation& row : expectations()) {
+    const std::filesystem::path path = spcDir / row.spc;
+    if (!std::filesystem::exists(path)) {
+      ++g_skips;
+      continue;
+    }
+    const std::vector<std::uint8_t> bytes = loadFile(path);
+    if (bytes.empty()) {
+      ++g_skips;
+      continue;
+    }
+    if (std::string(row.spc) == "01 The Prelude.spc") preludeSpc = bytes;
+    ++spcChecked;
+
+    const std::string label = row.spc;
+    const auto song = akseq::codec::snes::decodeSpcSong(bytes);
+    if (!song.ok()) {
+      check(false, label + ": decode failed: " + song.error.detail);
+      continue;
+    }
+    check(song.value.tracks.size() == static_cast<std::size_t>(row.tracks),
+          label + ": " + std::to_string(song.value.tracks.size()) + " track(s), expected " +
+              std::to_string(row.tracks));
+    check(song.value.noteCount == row.notes,
+          label + ": " + std::to_string(song.value.noteCount) + " note(s), expected " +
+              std::to_string(row.notes));
+    check(noteDigest(song.value.tracks) == row.digest,
+          label + ": the note stream digest differs from the validated reference");
+    for (std::size_t t = 0; t < song.value.tracks.size() && t < row.counts.size(); ++t) {
+      check(song.value.tracks[t].notes.size() == static_cast<std::size_t>(row.counts[t]),
+            label + ": track " + std::to_string(t + 1) + " has " +
+                std::to_string(song.value.tracks[t].notes.size()) + " note(s), expected " +
+                std::to_string(row.counts[t]));
+    }
+    bool allEnded = true;
+    for (const Ff4Track& track : song.value.tracks) {
+      allEnded = allEnded && track.reachedEnd;
+      check(!track.budgetExhausted, label + ": a track exhausted the event budget");
+      check(track.reachedEnd || track.loopsForever,
+            label + ": a track neither reached F1 nor recorded a loop point (desync)");
+      for (const auto& event : track.events) {
+        check(event.address >= 0x2000, label + ": an event address is below the song header");
+        check(static_cast<std::size_t>(event.address) < 0x10000,
+              label + ": an event address left ARAM");
+      }
+    }
+    check(allEnded == row.ends, label + ": the 'every track ends' flag differs from the reference");
+
+    // The converter, and the whole battery that must hold for its output.
+    const auto seq = akseq::codec::snes::decodeSpcToFf7(bytes, options);
+    if (!seq.ok()) {
+      check(false, label + ": conversion failed: " + seq.error.detail);
+      continue;
+    }
+    checkConversion(label, song.value, seq.value);
+
+    // Every dropped or folded command is reported, so nothing is lost silently.
+    check(!seq.value.diagnostics.empty(), label + ": the conversion produced no diagnostics");
+    {
+      // Commands that produce no FF7 event of their own. If the song contains one, the conversion
+      // must say so by name and count in Sequence::diagnostics - silence here is a defect, not a
+      // cosmetic gap, because it is the only record that the music lost something.
+      const int mustBeReported[] = {0xD3, 0xDA, 0xDC, 0xDE, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6,
+                                    0xE0, 0xF0, 0xF4, 0xF5};
+      for (int opcode : mustBeReported) {
+        if (song.value.commandCounts.count(opcode) == 0) continue;
+        const std::string prefix = "FF4 " + hex2(static_cast<unsigned>(opcode));
+        bool reported = false;
+        for (const std::string& line : seq.value.diagnostics) {
+          if (line.rfind(prefix, 0) == 0) reported = true;
+        }
+        check(reported, label + ": command 0x" + hex2(static_cast<unsigned>(opcode)) +
+                            " occurs " +
+                            std::to_string(song.value.commandCounts.at(opcode)) +
+                            " time(s) but is not reported in diagnostics");
+      }
+    }
+  }
+
+  if (spcChecked == 0) {
+    std::printf("  *** SPC CHECKS SKIPPED: no snapshot found under %s ***\n", spcDir.string().c_str());
+    std::printf("  *** This run did NOT validate the note stream. A skip is not a pass. ***\n");
+  } else {
+    std::printf("  SPC snapshots checked: %zu of %zu\n", spcChecked, expectations().size());
+  }
+
+  // --- 7. The four songs docs/24 section 6 names, note for note ------------------------------------
+  if (!preludeSpc.empty()) {
+    const auto prelude = akseq::codec::snes::decodeSpcSong(preludeSpc);
+    if (prelude.ok() && prelude.value.tracks.size() == 8) {
+      // docs/24 section 6: "track 0 begins 36 38 40 43 48 50 52 55 60 62 64 67" and
+      // "track 1 begins 60 62 60 59 62 60 64 62 60 59", both matched against an independent MIDI
+      // conversion. The arpeggio is eight ticks apart in tracks 6 and 7 (layers offset by 8 and 16).
+      const int arpeggio[] = {36, 38, 40, 43, 48, 50, 52, 55, 60, 62, 64, 67};
+      const auto& tr0 = prelude.value.tracks[0].notes;
+      check(tr0.size() == 256, "Prelude track 1 has 256 notes");
+      for (std::size_t i = 0; i < 12 && i < tr0.size(); ++i) {
+        check(tr0[i].key == arpeggio[i],
+              "Prelude track 1 note " + std::to_string(i) + " key " + std::to_string(tr0[i].key) +
+                  " != " + std::to_string(arpeggio[i]));
+        check(tr0[i].tick == static_cast<std::int32_t>(i) * 12,
+              "Prelude track 1 note " + std::to_string(i) + " is not 12 ticks after the previous");
+      }
+      const int upper[] = {60, 62, 60, 59, 62, 60, 64, 62, 60, 59};
+      const auto& tr1 = prelude.value.tracks[1].notes;
+      for (std::size_t i = 0; i < 10 && i < tr1.size(); ++i) {
+        check(tr1[i].key == upper[i],
+              "Prelude track 2 note " + std::to_string(i) + " key " + std::to_string(tr1[i].key) +
+                  " != " + std::to_string(upper[i]));
+      }
+      const auto& tr6 = prelude.value.tracks[6].notes;
+      const auto& tr7 = prelude.value.tracks[7].notes;
+      check(!tr6.empty() && tr6[0].tick == 8, "Prelude track 7 starts 8 ticks in");
+      check(!tr7.empty() && tr7[0].tick == 16, "Prelude track 8 starts 16 ticks in");
+      check(!tr6.empty() && tr6[0].key == 36, "Prelude track 7 starts on the same C");
+      check(!tr7.empty() && tr7[0].key == 36, "Prelude track 8 starts on the same C");
+      // The tempo: FF4 D2 00 00 5A = 90 -> 97.66 BPM -> period 20996 under the player's own formula.
+      const double bpm = akseq::codec::snes::ff4TempoToBpm(90);
+      const std::uint16_t period = akseq::codec::snes::ff7PeriodForBpm(bpm);
+      check(period == 20996, "the Prelude's FF4 tempo 90 is period 20996, got " +
+                                 std::to_string(period));
+    } else {
+      check(false, "the Prelude did not decode to eight tracks");
+    }
+  }
+
+  // --- 8. The ROM path: the same notes, and the same bytes, as the SPC path ------------------------
   std::vector<std::uint8_t> romBytes;
-  for (const auto& path : romCandidates) {
-    if (std::filesystem::exists(path)) {
-      romBytes = loadFile(path);
+  std::filesystem::path romPath;
+  for (const auto& candidate : romCandidates) {
+    if (std::filesystem::exists(candidate)) {
+      romBytes = loadFile(candidate);
       if (!romBytes.empty()) {
-        std::printf("  Testing with ROM: %s (%zu bytes)\n", path.string().c_str(), romBytes.size());
+        romPath = candidate;
         break;
       }
     }
   }
 
   if (romBytes.empty()) {
-    std::printf("  (ROM files not found on drive, skipping real ROM checks)\n");
-    std::printf("checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
-    return g_failures == 0 ? 0 : 1;
-  }
-
-  auto info = akseq::codec::snes::probeSnesRom(romBytes);
-  check(info.valid, "ROM identified as valid FF4/FF2 SNES");
-  check(info.songCount == 70, "ROM song count is 70");
-  check(info.sampleCount == 22, "ROM global instrument count is 22");
-
-  auto songs = akseq::codec::snes::listSnesSongs(romBytes);
-  check(songs.size() == 70, "listSnesSongs returned 70 song entries");
-
-  // Verify Song 21 (The Prelude)
-  bool foundPrelude = false;
-  for (const auto& s : songs) {
-    if (s.index == 21) {
-      foundPrelude = true;
-      check(s.title == "The Prelude", "Song 21 is The Prelude");
-      check(s.length > 500, "Song 21 has sequence data");
-      check(!s.sampleIds.empty(), "Song 21 references instrument samples");
-      break;
+    std::printf("  *** ROM CHECKS SKIPPED: no FF4 ROM found ***\n");
+  } else {
+    std::printf("  ROM: %s (%zu bytes)\n", romPath.string().c_str(), romBytes.size());
+    const auto info = akseq::codec::snes::probeSnesRom(romBytes);
+    check(info.valid, "the ROM is identified as FF4/FF2");
+    check(info.songCount == 70, "the song catalog measures 70 usable songs");
+    check(info.sampleCount == 22, "the BRR pointer table enumerates 22 instruments");
+    const auto songs = akseq::codec::snes::listSnesSongs(romBytes);
+    check(songs.size() == 70, "listSnesSongs returns 70 entries");
+    for (const auto& song : songs) {
+      check(song.length > 0, "song " + std::to_string(song.index) + " has no script length");
+      check(!song.title.empty(), "song " + std::to_string(song.index) + " has no title");
     }
-  }
-  check(foundPrelude, "Song 21 found in catalog");
 
-  // Decode Song 21 to FF7 Sequence
-  akseq::codec::snes::SnesConvertOptions opts{};
-  opts.convertSwellsToExpressionFade = true;
-  opts.reverbType = 7;
-  auto decoded = akseq::codec::snes::decodeSnesSongToFf7(romBytes, 21, opts);
-  check(decoded.ok(), "Song 21 decoded successfully to FF7 Sequence");
-
-  if (decoded.ok()) {
-    const auto& seq = decoded.value;
-    check(seq.ppqn == 48, "Sequence PPQN is 48");
-    check(seq.reverbType == 7, "Sequence reverbType is 7");
-    check(seq.tracks.size() >= 8, "Sequence has 8 tracks");
-
-    std::size_t totalNotes = 0;
-    bool sawA3 = false;
-    for (const auto& trk : seq.tracks) {
-      for (const auto& ev : trk.events) {
-        if (ev.category == akseq::codec::akao::Category::Note) {
-          ++totalNotes;
-          if (ev.key == 58) sawA3 = true; // A#3
-        }
+    for (const Expectation& row : expectations()) {
+      if (row.song != 21 && row.song != 1 && row.song != 7 && row.song != 39) continue;
+      const auto romSeq = akseq::codec::snes::decodeSnesSongToFf7(romBytes, row.song, options);
+      if (!romSeq.ok()) {
+        check(false, std::string("ROM song ") + std::to_string(row.song) +
+                         ": conversion failed: " + romSeq.error.detail);
+        continue;
+      }
+      const std::filesystem::path spcPath = spcDir / row.spc;
+      if (!std::filesystem::exists(spcPath)) continue;
+      // The snapshot does not carry the per-song sample manifest (docs/24 section 4), so the SPC
+      // path only produces the same instrument programs as the ROM path when the caller supplies
+      // it. A caller that does not gets the raw FF4 operand and a diagnostic saying so.
+      SnesConvertOptions spcOptions{};
+      spcOptions.songId = static_cast<std::uint16_t>(row.song);  // the ROM path writes the index
+      for (const auto& entry : songs) {
+        if (entry.index == row.song) spcOptions.songSampleIds = entry.sampleIds;
+      }
+      check(!spcOptions.songSampleIds.empty(),
+            std::string("ROM song ") + std::to_string(row.song) + ": no sample manifest");
+      const auto spcSeq = akseq::codec::snes::decodeSpcToFf7(loadFile(spcPath), spcOptions);
+      if (!spcSeq.ok()) {
+        check(false, std::string(row.spc) + ": SPC conversion failed");
+        continue;
+      }
+      check(romSeq.value.noteCount == row.notes,
+            std::string("ROM song ") + std::to_string(row.song) + ": " +
+                std::to_string(romSeq.value.noteCount) + " note(s), expected " +
+                std::to_string(row.notes));
+      const auto romEncoded = akseq::codec::akao::encode(romSeq.value);
+      const auto spcEncoded = akseq::codec::akao::encode(spcSeq.value);
+      check(romEncoded.ok() && spcEncoded.ok(),
+            std::string("ROM song ") + std::to_string(row.song) + ": encode failed");
+      if (romEncoded.ok() && spcEncoded.ok()) {
+        check(romEncoded.value == spcEncoded.value,
+              std::string("ROM song ") + std::to_string(row.song) +
+                  ": the ROM and SPC paths encode to different bytes");
       }
     }
-    check(totalNotes > 50, "Song 21 has notes");
-    check(sawA3, "Song 21 has A#3 note (Prelude opening arpeggio)");
   }
 
-  // Also test Song 01 (Red Wings)
-  auto decodedRedWings = akseq::codec::snes::decodeSnesSongToFf7(romBytes, 1, opts);
-  check(decodedRedWings.ok(), "Song 01 (Red Wings) decoded successfully");
-
-  std::printf("checks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
+  std::printf("  max timeline drift observed: %d tick(s) (bound %d)\n", g_maxTimelineDrift,
+              kMaxTimelineDrift);
+  std::printf("checks: %d passed, %d failed, %d file(s) skipped\n", g_checks - g_failures,
+              g_failures, g_skips);
+  if (spcChecked == 0) {
+    // "A skipped test is never a pass": with no snapshot present the acceptance check - the note
+    // stream against the validated reference - could not run at all, so this exits with its own
+    // code rather than reporting success for having verified nothing.
+    std::printf("  RESULT: NOT RUN (exit 3): the FF4 .spc set is absent.\n");
+    return 3;
+  }
+  if (g_skips != 0) {
+    std::printf("  NOTE: %d snapshot(s) were absent and skipped; the rest were validated.\n",
+                g_skips);
+  }
   return g_failures == 0 ? 0 : 1;
 }

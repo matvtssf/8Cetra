@@ -217,9 +217,20 @@ class InstrumentMappingDialog : public QDialog {
       const std::map<int, std::string>& snesNames,
       const std::map<int, int>& snesGmPatches,
       const akseq::config::InstrumentModel& ff7Model,
-      QWidget* parent = nullptr);
+      QWidget* parent = nullptr,
+      // THE KIND OF EACH INPUT PROGRAM, when the caller knows it. It is LAST, after `parent`, so that the
+      // existing call site - which passes `this` as the sixth argument - keeps compiling and can adopt it
+      // one line at a time. Without it the dialog infers the kind from the name and the patch through
+      // `config::inferInstrumentKindFromName`, which is right for FF4's names but is still a guess: a
+      // caller holding an `is_drum` flag should pass it.
+      const std::map<int, akseq::config::InstrumentKind>& snesKinds = {});
 
   [[nodiscard]] InstrumentMappingResult result() const noexcept { return result_; }
+
+  // THE TOOLTIP A ROW WOULD SHOW ON HOVER, for a diagnostic build to print. A screenshot cannot capture a
+  // hover, and the tooltip carries the two things a screenshot cannot prove: the catalog sentence with the
+  // score, and the one-line diagnostic reason underneath it. Empty when the row does not exist.
+  [[nodiscard]] QString tooltipFor(int snesId) const;
 
  private:
   InstrumentMappingResult result_{};

@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 481> kCatalog = {{
+inline constexpr std::array<Entry, 488> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -216,6 +216,13 @@ inline constexpr std::array<Entry, 481> kCatalog = {{
     {"lanes.points.one", "{count} pt", "{count} 点"},
     {"map.apply", "Apply Mapping", "マッピングを適用"},
     {"map.cancel", "Cancel", "キャンセル"},
+    {"map.matchApprox", "approximate match", "おおよその候補"},
+    {"map.matchBest", "closest match", "最も近い候補"},
+    {"map.matchGmTooltip", "Chosen for this sample by its General MIDI number, not by its name (score {score}).", "名前ではなくGeneral MIDI番号からこのサンプルに選ばれました（スコア {score}）。"},
+    {"map.matchKindRejected", "A closer name was found and skipped: it is a drum and this instrument is melodic, or the reverse.", "より近い名前がありましたが除外しました: 打楽器と旋律楽器が一致しないためです。"},
+    {"map.matchTooltip", "Chosen for this sample by name (score {score}).", "名前からこのサンプルに選ばれました（スコア {score}）。"},
+    {"map.noSuggestion", "no suggestion (leave unchanged)", "候補なし（変更しません）"},
+    {"map.noSuggestion.desc", "No FF7 instrument answers to this name, so the converter's own default is kept. Pick one yourself if you know which sample belongs here.", "この名前に対応するFF7楽器がないため、変換側の既定値をそのまま使います。該当するサンプルが分かる場合は手動で選択してください。"},
     {"map.program", "Program {number}", "プログラム {number}"},
     {"map.prompt", "Map input instruments to output driver instruments:", "入力楽器を出力ドライバの楽器に対応付けます:"},
     {"map.replaceSoundbank", "Replace Soundbank", "サウンドバンクを差し替え"},
