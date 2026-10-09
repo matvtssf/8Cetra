@@ -57,8 +57,15 @@
 // WHAT IS NOT CLAIMED. The channel-priority mechanism itself — the alternation that lets an ADSR
 // release ring out, and FF8/FF9's lowest-priority allocation — is recorded here as a CAPABILITY of
 // each driver and as a TODO, NOT as implemented behaviour. Nothing in `core/` allocates voices by
-// priority yet; the player maps one track to one voice. Naming the flag is what stops the UI from
-// implying otherwise.
+// priority yet. Naming the flag is what stops the UI from implying otherwise.
+//
+// THIS PARAGRAPH USED TO SAY "the player maps one track to one voice", AND THAT IS NO LONGER TRUE OF
+// THE WHOLE TRACK. FF7's own `0xF4 OverlayVoiceOn` makes a track sound on TWO voices at once — its own
+// plus a second holding a different articulation — and that is implemented now (docs/21, docs/22 item
+// 2.1 and section 3.4). What remains unimplemented is PRIORITY: the second voice is allocated once, to
+// the lowest free voice, when the overlay is armed, rather than being re-chosen per note by an ADSR or
+// a priority rule. So `OneToOne` below still describes how a track's PRIMARY voice is chosen, and the
+// second voice is an addition to it rather than a replacement for it.
 
 #pragma once
 

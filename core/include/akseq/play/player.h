@@ -264,6 +264,18 @@ class Player {
   [[nodiscard]] std::uint64_t drumNotesTriggered() const noexcept { return drumNotes_; }
   [[nodiscard]] std::size_t drumKitsFound() const noexcept { return drumKits_.size(); }
   [[nodiscard]] std::uint64_t cuesApplied() const noexcept { return cuesApplied_; }
+  // HOW MANY TRACKS CURRENTLY SOUND ON TWO VOICES. "Twice the channels" as a number, and what the
+  // overlay tests assert on rather than re-deriving the allocation for themselves.
+  [[nodiscard]] std::size_t overlayLayersOpen() const noexcept {
+    std::size_t n = 0;
+    for (const std::uint8_t v : overlayVoiceOfTrack_) {
+      if (v != kNoOverlayVoice) ++n;
+    }
+    return n;
+  }
+  // 0xF4 events that found no free voice. Non-zero means the song asked for more layers than the SPU's
+  // 24 voices allow, which is a genuine hardware limit rather than a fault - but it has to be visible.
+  [[nodiscard]] std::uint64_t overlayVoicesRefused() const noexcept { return overlayVoicesRefused_; }
   [[nodiscard]] double effectiveBpm() const noexcept { return bpm_; }
 
   // ---------------------------------------------------------------------------
@@ -390,7 +402,21 @@ class Player {
   // silent from that point on. Found by a synthetic sequence that did exactly that - the level was
   // fine for the first three tenths of a second and then zero.
   enum class CueKind : std::uint8_t {
-    Program, Adsr, Drum, NoteOff, NoteOn, Volume, Pan, Tempo,
+    Program, Adsr, Drum,
+    // 0xF4 OverlayVoiceOn, 0xF5 OverlayVoiceOff and 0xF6/0xF7 OverlayVolumeBalance(+Fade).
+    //
+    // INSERTED HERE RATHER THAN APPENDED, and that is the one place in this enum where the rule below
+    // is deliberately broken. The reason is in the song: Anxious Heart sends `F4 84 83` at tick 0, on
+    // the SAME tick as its first chord. Appended at the end, the enum's own within-frame order would key
+    // the note on BEFORE arming the overlay - and the opening chord is the effect's whole point, so the
+    // first thing anyone would hear is the one note that came out with a single layer. Sitting between
+    // the other control cues (Program/Adsr/Drum) and the notes is where it has to be.
+    //
+    // `OverlayOn` carries the SECONDARY articulation in `a`. The primary is not repeated here: it goes
+    // out in the Program cue the same 0xF4 already emits, so this cue only ever opens the second voice.
+    // `OverlayBalance` carries the balance, 0..127.
+    OverlayOn, OverlayOff, OverlayBalance,
+    NoteOff, NoteOn, Volume, Pan, Tempo,
     // Modulation. Appended rather than inserted: the enum order IS the within-frame application
     // order, and the note ordering above it is deliberate and load-bearing.
     //
@@ -490,6 +516,15 @@ class Player {
   std::shared_ptr<const AkaoBank> bank_;
   bool isOwa_ = false;
   [[nodiscard]] std::size_t resolveProgram(std::int32_t program) const noexcept;
+  // True when no track uses `voice` as its own and no track uses it as an overlay layer.
+  [[nodiscard]] bool voiceIsFree(std::size_t voice) const noexcept;
+  // THE TWO LAYERS' GAINS, from the track's own volume and the 0xF6 balance. One implementation, called
+  // by both the note-on path and the balance path - the Volume cue's comment records what happened the
+  // last time this arithmetic existed in two places.
+  void overlayGains(std::size_t track, std::int32_t* primary, std::int32_t* secondary) const noexcept;
+  // Write the current balance into the voices that are ALREADY sounding, so an 0xF7 fade is audible on a
+  // held note rather than only from the next note-on.
+  void applyOverlayBalance(std::size_t track) noexcept;
   std::vector<Cue> cues_;
   std::size_t nextCue_ = 0;
   std::size_t tracks_ = 0;
@@ -505,6 +540,32 @@ class Player {
   std::vector<DrumKit> drumKits_;
   std::vector<int> drumKitOfTrack_;  // -1 when the track is not on a drum kit
   std::vector<std::uint8_t> voiceOfTrack_;
+  // ---- THE OVERLAY LAYER (0xF4) ------------------------------------------------------------------
+  //
+  // A track with 0xF4 in force sounds on TWO chip voices: its own, from `voiceOfTrack_`, and a second
+  // one carrying the secondary articulation. `overlayVoiceOfTrack_` is that second voice, or
+  // kNoOverlayVoice when the track has none open.
+  //
+  // THE SECOND VOICE IS ALLOCATED, NOT COMPUTED, and it has to be: the SPU has 24 voices and spending
+  // more of them is the entire feature. `voiceOfTrack_[i] == i`, so Anxious Heart's 15 tracks occupy
+  // 0..14 and its five overlay voices come from 15..23 - which they fit in, and that is the check
+  // docs/21 section 7.1 recorded as "safe under every model". A track that cannot get a free voice
+  // simply does not open the layer rather than stealing someone else's, and `overlayVoicesRefused_`
+  // counts that so it is a number rather than a silence.
+  //
+  // "PERMANENT PER TRACK WHILE 0xF4 IS IN FORCE" is the reading taken here, of the two docs/22 O-4 left
+  // open (permanent per track, or allocated per note). It is the one the event stream supports: Anxious
+  // Heart sends 0xF5 then 0xF4 ONCE, at tick 0, and never revisits it. A per-note policy would sound
+  // identical for the only song that uses the feature, while putting an allocation decision in front of
+  // every note-on in the collection.
+  static constexpr std::uint8_t kNoOverlayVoice = 0xFF;
+  std::vector<std::uint8_t> overlayVoiceOfTrack_;
+  std::vector<std::uint8_t> overlayProgramOfTrack_;  // the secondary articulation, resolved
+  std::vector<bool> overlayOnOfTrack_;
+  // The 0xF6/0xF7 balance, 0..127. 64 is the neutral point; the gains it produces are VGMTrans's own
+  // arithmetic and are applied in `apply()`, where the reasoning for the /256 is written down.
+  std::vector<std::int32_t> overlayBalanceOfTrack_;
+  std::uint64_t overlayVoicesRefused_ = 0;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
   double bpm_ = 120.0;

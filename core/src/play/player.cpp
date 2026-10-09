@@ -178,6 +178,13 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   gainOfTrack_.assign(trackCount, kVolumeUnity);
   panOfTrack_.assign(trackCount, 64);
   for (std::size_t i = 0; i < trackCount; ++i) voiceOfTrack_[i] = static_cast<std::uint8_t>(i);
+  // THE OVERLAY LAYER STARTS CLOSED ON EVERY TRACK. 0xF4 is the only thing that opens one, so a song
+  // without it - which is every song in the collection except 104 Anxious Heart - takes exactly the code
+  // path it took before this feature existed.
+  overlayVoiceOfTrack_.assign(trackCount, kNoOverlayVoice);
+  overlayProgramOfTrack_.assign(trackCount, 0);
+  overlayOnOfTrack_.assign(trackCount, false);
+  overlayBalanceOfTrack_.assign(trackCount, 64);
 
   drumKitOfTrack_.assign(trackCount, -1);
   // Drum kits (0xEC). The operand is a relative offset, computed from the byte AFTER its two
@@ -655,6 +662,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   std::vector<int> volumeOfTrack(trackCount, 127);
   std::vector<int> expressionOfTrack(trackCount, 127);
   std::vector<int> panStateOfTrack(trackCount, 64);
+  // The 0xF6 overlay balance, tracked at BUILD time. The render keeps its own copy; this one exists only
+  // because an 0xF7 fade is emitted as a run of ABSOLUTE values, and the first of them has to be the
+  // balance actually in force - the same reason `expressionOfTrack` and `panStateOfTrack` are here.
+  std::vector<int> overlayBalanceOfTrack(trackCount, 64);
   // The vibrato and tremolo DEPTHS, tracked per track for the same reason: 0xDD/0xDE are fades that
   // slide the depth to a target, and a slide needs to know where it starts. Every fade in the
   // collection is preceded by a 0xB5/0xB9 that sets the depth explicitly, so the initial value here is
@@ -710,11 +721,47 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         // load - while eleven other songs do. It reaches the choir through this opcode instead, and the
         // event was previously decoded, named, and dropped, so the track kept whatever program it had.
         //
-        // Only the primary program is applied: the secondary voice is a second concurrent voice, which
-        // this player does not model (see the note on voice allocation in the header). Applying the
-        // primary is strictly closer than applying nothing, and it is the one VGMTrans acts on.
+        // THE SECONDARY VOICE IS NOW MODELLED, and this comment used to say the opposite: *"Only the
+        // primary program is applied: the secondary voice is a second concurrent voice, which this
+        // player does not model."* That was true, and it was the largest single audible gap in the
+        // collection - docs/21, docs/22 item 2.1. Both operands are read now: the primary still rides
+        // in the Program cue below (unchanged, so the path that selects it keeps its existing tests),
+        // and the secondary goes out as an OverlayOn cue that opens a SECOND chip voice for the track.
+        //
+        // The primary cue is deliberately left in place rather than folded into OverlayOn. For this
+        // song it changes nothing - the primary is already in force, which is why docs/11 section
+        // 11.20.2 could call the old handler a no-op - and leaving it untouched means the overlay work
+        // cannot regress the program path that every other song in the collection depends on.
         case 0xF4: {  // OverlayVoiceOn: primary program, secondary program
           cues_.push_back(Cue{frameOf(e.tick), CueKind::Program, track, e.raw[0], 0});
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::OverlayOn, track, e.raw[1], 0});
+          break;
+        }
+        case 0xF5: {  // OverlayVoiceOff: close the second voice, keep the primary sounding
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::OverlayOff, track, 0, 0});
+          break;
+        }
+        case 0xF6: {  // OverlayVolumeBalance: one operand, the balance between the two layers
+          overlayBalanceOfTrack[t] = e.operand & 0x7F;
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::OverlayBalance, track,
+                              overlayBalanceOfTrack[t], 0});
+          break;
+        }
+        // 0xF7 is the same fade shape as 0xA9/0xAB, and it is emitted the same way: a run of absolute
+        // values rather than a ramp the render has to interpolate. Anxious Heart repeats it 85 times to
+        // make the pad breathe (docs/21 section 3), so the ramp has to land on real intermediate values
+        // or the "breathing" is a staircase.
+        case 0xF7: {  // OverlayVolumeBalanceFade: length in ticks, then the target balance
+          const int length = e.raw[0] == 0 ? 256 : static_cast<int>(e.raw[0]);
+          const int target = static_cast<int>(e.raw[1] & 0x7F);
+          const int start = overlayBalanceOfTrack[t];
+          const int steps = std::clamp(length, 1, 64);
+          for (int s = 1; s <= steps; ++s) {
+            const int value = start + (target - start) * s / steps;
+            const std::int32_t tick = e.tick + (length * s) / steps;
+            cues_.push_back(Cue{frameOf(tick), CueKind::OverlayBalance, track, value, 0});
+          }
+          overlayBalanceOfTrack[t] = target;
           break;
         }
         case 0xEC: {  // DrumOn: switch this track onto a drum kit
@@ -1538,6 +1585,69 @@ std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
   return p % bank_->articulationCount();
 }
 
+// ---- THE OVERLAY LAYER (0xF4): allocation, and the balance gain --------------------------------------
+
+bool Player::voiceIsFree(std::size_t voice) const noexcept {
+  for (const std::uint8_t v : voiceOfTrack_) {
+    if (static_cast<std::size_t>(v) == voice) return false;
+  }
+  for (const std::uint8_t v : overlayVoiceOfTrack_) {
+    if (v != kNoOverlayVoice && static_cast<std::size_t>(v) == voice) return false;
+  }
+  return true;
+}
+
+void Player::overlayGains(std::size_t track, std::int32_t* primary, std::int32_t* secondary) const noexcept {
+  // THE DIVISOR IS 127, NOT 256, AND IT IS THE ONE JUDGEMENT CALL IN THIS FEATURE.
+  //
+  // VGMTrans states the arithmetic as `primary_percent = (127 - balance) * 100 / 256` and
+  // `secondary_percent = balance * 100 / 256` (docs/21 section 3). Its RATIO is used here; its DIVISOR is
+  // not. `127 - balance` and `balance` already sum to 127, so dividing the pair by 127 makes the two
+  // layers sum to the track's own gain - while dividing by 256 makes them sum to 49.6% of it.
+  //
+  // The 256 is a percentage conversion inside a MIDI exporter (a byte-scale constant there, not a
+  // statement about an SPU voice's volume register). Taken literally it would HALVE Anxious Heart's string
+  // section the moment this feature turned on - an audible regression on the one song it applies to. A
+  // balance trades one layer against the other; it should not change the part's loudness.
+  //
+  // Recorded rather than buried because it is the only inferred quantity in the feature, and it is one
+  // constant to change if the literal VGMTrans reading sounds right by ear.
+  constexpr double kBalanceScale = 127.0;
+  const std::int32_t gain = std::clamp(gainOfTrack_[track], 0, kVolumeUnity);
+  const std::int32_t balance = std::clamp(overlayBalanceOfTrack_[track], 0, 127);
+  *primary = static_cast<std::int32_t>(static_cast<double>(gain) *
+                                      (static_cast<double>(127 - balance) / kBalanceScale));
+  *secondary = static_cast<std::int32_t>(static_cast<double>(gain) *
+                                         (static_cast<double>(balance) / kBalanceScale));
+}
+
+void Player::applyOverlayBalance(std::size_t track) noexcept {
+  const std::uint8_t layer = overlayVoiceOfTrack_[track];
+  if (layer == kNoOverlayVoice || layer >= chip::spu::kVoiceCount) return;
+  std::int32_t primaryGain = 0;
+  std::int32_t secondaryGain = 0;
+  overlayGains(track, &primaryGain, &secondaryGain);
+  const std::int32_t pan = panOfTrack_[track];
+  const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
+  const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+  const auto side = [&](std::int32_t g, double s) {
+    return std::clamp(static_cast<std::int32_t>(static_cast<double>(g) * s), 0, kVolumeUnity);
+  };
+  const std::size_t primaryIndex = voiceOfTrack_[track];
+  if (primaryIndex < chip::spu::kVoiceCount) {
+    auto& sounding = chip_.voices[primaryIndex];
+    sounding.volumeLeft.level = side(primaryGain, leftGain);
+    sounding.volumeRight.level = side(primaryGain, rightGain);
+    // The modulation base follows the SOUNDING voice, exactly as the Volume cue does, or a tremolo would
+    // modulate from the level the note started at instead of the faded one.
+    voiceBaseLeft_[track] = sounding.volumeLeft.level;
+    voiceBaseRight_[track] = sounding.volumeRight.level;
+  }
+  auto& layerVoice = chip_.voices[layer];
+  layerVoice.volumeLeft.level = side(secondaryGain, leftGain);
+  layerVoice.volumeRight.level = side(secondaryGain, rightGain);
+}
+
 void Player::apply(const Cue& cue) noexcept {
   if (cue.track >= tracks_) return;
   const std::size_t voiceIndex = voiceOfTrack_[cue.track];
@@ -1567,6 +1677,68 @@ void Player::apply(const Cue& cue) noexcept {
         voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
         voice.configure(inst.adsr);
       }
+      break;
+    }
+    // ---- THE OVERLAY LAYER (0xF4/0xF5/0xF6/0xF7) ---------------------------------------------------
+    case CueKind::OverlayOn: {
+      overlayProgramOfTrack_[cue.track] = static_cast<std::uint8_t>(resolveProgram(cue.a));
+      overlayOnOfTrack_[cue.track] = true;
+      if (overlayVoiceOfTrack_[cue.track] == kNoOverlayVoice) {
+        // THE LOWEST FREE VOICE, where "free" is tested against BOTH maps: a voice already carrying some
+        // other track's note is not available however tidy its number looks.
+        //
+        // `voiceOfTrack_[track] + 1` is tried first so the pair is CONSECUTIVE when it can be - the shape
+        // docs/22 3.4.2 asks for, because the SPU pairs voice N with N+1 for PMON and a group that starts
+        // adjacent never has to be rearranged later. For Anxious Heart it cannot be: voices 1..14 are
+        // every one of them already a primary, so its five layers take 15..19. That is what the strip
+        // shows, and it is the correct hardware answer rather than a fallback.
+        const std::size_t preferred = static_cast<std::size_t>(voiceOfTrack_[cue.track]) + 1;
+        int chosen = -1;
+        if (preferred < chip::spu::kVoiceCount && voiceIsFree(preferred)) {
+          chosen = static_cast<int>(preferred);
+        } else {
+          for (std::size_t v = 0; v < chip::spu::kVoiceCount; ++v) {
+            if (voiceIsFree(v)) {
+              chosen = static_cast<int>(v);
+              break;
+            }
+          }
+        }
+        if (chosen < 0) {
+          // NO FREE VOICE. The layer does not open - the honest outcome when the 25th voice is asked for
+          // - and it is COUNTED, so a song wanting more layers than exist reads as a number rather than
+          // as unexplained silence.
+          ++overlayVoicesRefused_;
+          overlayOnOfTrack_[cue.track] = false;
+          break;
+        }
+        overlayVoiceOfTrack_[cue.track] = static_cast<std::uint8_t>(chosen);
+      }
+      break;
+    }
+    case CueKind::OverlayOff: {
+      // ONE LAYER OFF, THE OTHER STILL SOUNDING. docs/22 3.4.2 lists this among the hard parts: the two
+      // voices carry the same note, so the release must reach only the second one while the primary keeps
+      // running its own envelope.
+      //
+      // The voice is RELEASED BUT NOT RETURNED to the pool. A 0xF5/0xF4 pair can repeat, and handing it
+      // back on every off would let a later track take it - so a re-arm would land somewhere else and the
+      // layer would change channel mid-song, which the 24-cell strip would show as a channel hopping for
+      // no musical reason.
+      const std::uint8_t layer = overlayVoiceOfTrack_[cue.track];
+      if (layer != kNoOverlayVoice && layer < chip::spu::kVoiceCount) {
+        chip_.voices[layer].keyOff();
+      }
+      overlayOnOfTrack_[cue.track] = false;
+      break;
+    }
+    case CueKind::OverlayBalance: {
+      overlayBalanceOfTrack_[cue.track] = std::clamp(cue.a, 0, 127);
+      // AND THE VOICES ALREADY SOUNDING, for the reason the Volume case below spells out at length: a
+      // voice's level is latched when the note starts, so setting the balance alone would take effect
+      // only on the NEXT note-on. All 85 of Anxious Heart's 0xF7 fades would then be inaudible on the
+      // sustained pad they exist to shape - exactly the fault 0xA9 ExpressionFade had.
+      if (overlayOnOfTrack_[cue.track]) applyOverlayBalance(cue.track);
       break;
     }
     case CueKind::NoteOn: {
@@ -1686,11 +1858,60 @@ void Player::apply(const Cue& cue) noexcept {
       // Per-voice volumes from the current gain and pan.
       const double leftGain = pan <= 64 ? 1.0 : static_cast<double>(127 - pan) / 63.0;
       const double rightGain = pan >= 64 ? 1.0 : static_cast<double>(pan) / 64.0;
+      // WHERE THE OVERLAY IS IN FORCE THE PRIMARY IS NO LONGER AT FULL GAIN: the 0xF6 balance splits the
+      // track's own gain between the two layers, so `gain` becomes the pair's total and each side takes
+      // its share. With no layer open the two assignments below are character-for-character what they
+      // were before this feature existed, which is what keeps the other 89 songs bit-identical.
+      //
+      // A DRUM NOTE NEVER LAYERS. `0xEC` selects a kit and the note plays a drum RECORD rather than the
+      // track's articulation, so there is no second articulated layer for it to double - keying the
+      // secondary articulation over a kick would put a string sample on a drum part.
+      const std::uint8_t layerIndex = overlayVoiceOfTrack_[cue.track];
+      const bool layered = !drumHandled && overlayOnOfTrack_[cue.track] &&
+                           layerIndex != kNoOverlayVoice && layerIndex < chip::spu::kVoiceCount;
+      std::int32_t primaryGain = gain;
+      std::int32_t secondaryGain = 0;
+      if (layered) overlayGains(cue.track, &primaryGain, &secondaryGain);
       voice.volumeLeft.level =
-          std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * leftGain), 0, kVolumeUnity);
+          std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * leftGain), 0,
+                     kVolumeUnity);
       voice.volumeRight.level =
-          std::clamp(static_cast<std::int32_t>(static_cast<double>(gain) * rightGain), 0, kVolumeUnity);
+          std::clamp(static_cast<std::int32_t>(static_cast<double>(primaryGain) * rightGain), 0,
+                     kVolumeUnity);
       voice.keyOn(chip_.ram);
+      // ---- THE SECOND LAYER: its own chip voice, its own articulation -----------------------------
+      //
+      // THE SAME NOTE, THE SAME PITCH, A DIFFERENT ARTICULATION. docs/21 measured the pair as the same
+      // sample at the same base pitch (0x1702), differing only in TIMBRE - art 84 is a low-passed copy of
+      // art 83, correlation +0.936 - so this is not a detune and must not be given one. Everything that
+      // makes this note what it is (start block, loop address, envelope, pitch) comes from the SECONDARY
+      // articulation exactly as the primary's comes from the primary's.
+      //
+      // NOT MODULATED YET: vibrato and tremolo still drive the primary voice only, because
+      // `applyModulation` works per TRACK and the track owns one modulation state. The hardware would
+      // bend both. Left as a recorded gap rather than guessed at, since nothing in docs/21 or docs/22
+      // settles whether the driver's LFO reaches the overlay voice.
+      if (layered && bank_ && !bank_->empty()) {
+        const std::size_t secondaryArt = overlayProgramOfTrack_[cue.track];
+        if (secondaryArt < bank_->articulationCount()) {
+          const AkaoArticulation& art = bank_->articulations[secondaryArt];
+          auto& layer = chip_.voices[layerIndex];
+          const std::uint32_t startAddr =
+              (noAttackOfTrack_[cue.track] && art.spuLoop >= art.spuStart) ? art.spuLoop : art.spuStart;
+          layer.startBlock = static_cast<std::uint16_t>(startAddr / 16u);
+          layer.configure(art.adsr);
+          layer.pitch = bank_->pitchFor(cue.a, secondaryArt, sampleRate_);
+          layer.loop.repeatAddress = art.spuLoop / 16u;
+          layer.pitchCounter = chip::spu::Pitch{};
+          layer.volumeLeft.level =
+              std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * leftGain), 0,
+                         kVolumeUnity);
+          layer.volumeRight.level =
+              std::clamp(static_cast<std::int32_t>(static_cast<double>(secondaryGain) * rightGain), 0,
+                         kVolumeUnity);
+          layer.keyOn(chip_.ram);
+        }
+      }
       // Remember the note's own pitch and per-side volumes, so modulation has a base to move from
       // rather than compounding on its own last output.
       voiceBasePitch_[cue.track] = voice.pitch;
@@ -1710,6 +1931,19 @@ void Player::apply(const Cue& cue) noexcept {
     }
     case CueKind::NoteOff:
       voice.keyOff();
+      // THE SECOND LAYER RELEASES WITH THE FIRST. docs/22 3.4.2 lists this among the hard parts: the two
+      // voices carry the same note, so its off has to stop both. Releasing only the primary would leave
+      // the bright layer ringing on past the note - on a string pad, a tail that never ends.
+      //
+      // NOT GATED ON `overlayOnOfTrack_`. If an 0xF5 arrived while this note was held, the layer was
+      // already released by that cue; a second release on an already-released voice is harmless, whereas
+      // testing the flag here would leave a layer sounding if the flag were ever cleared by anything else.
+      {
+        const std::uint8_t layer = overlayVoiceOfTrack_[cue.track];
+        if (layer != kNoOverlayVoice && layer < chip::spu::kVoiceCount) {
+          chip_.voices[layer].keyOff();
+        }
+      }
       ++notesEnded_;
       break;
     case CueKind::Volume: {
@@ -1755,6 +1989,11 @@ void Player::apply(const Cue& cue) noexcept {
         voiceBaseLeft_[cue.track] = soundingVoice.volumeLeft.level;
         voiceBaseRight_[cue.track] = soundingVoice.volumeRight.level;
       }
+      // AND THE SECOND LAYER. `applyOverlayBalance` recomputes BOTH voices from the track's gain and the
+      // 0xF6 balance, so with a layer open this one call is the whole of what the split needs - and it is
+      // CALLED rather than the arithmetic repeated here, because this file has already been bitten once by
+      // the same gain working existing in two places (see the long comment above).
+      if (overlayOnOfTrack_[cue.track]) applyOverlayBalance(cue.track);
       break;
     }
     case CueKind::Pan:
@@ -1908,6 +2147,15 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
     const Cue& cue = cues_[index];
     switch (cue.kind) {
       case CueKind::Program:
+      // THE OVERLAY LAYER IS POSITIONAL STATE TOO. Leaving it out here would repeat the fault this
+      // function has already been fixed for twice - see the two comments above about Modulation and the
+      // hardware registers. Without these three cases, a seek INTO Anxious Heart past its tick-0 `0xF4`
+      // would leave the string tracks single-layered and sitting on the wrong balance, because the layer
+      // only comes into existence when the cue is replayed and a seek starts from the sequence's state
+      // rather than from the cues that already went past.
+      case CueKind::OverlayOn:
+      case CueKind::OverlayOff:
+      case CueKind::OverlayBalance:
         apply(cue);
         break;
       case CueKind::Adsr:
