@@ -1,10 +1,21 @@
 # 24 — The `0xF4` overlay voice: what is done, what is verified, and what is still broken
 
-**Status: IMPLEMENTED, AND NOT WORKING IN THE APPLICATION.** Anxious Heart still sounds five voices
-where the driver sounds ten. This file exists so the next round does not re-derive it.
+**Status: THE LAYERS FIRE, AND THEY FIRE ON THE WRONG CHANNELS.**
 
-Written 2026-10-09 at the end of the round that built it. Read `docs/21` for the reverse engineering
-and `docs/22` item 2.1 / section 3.4 for where this sits in the checklist.
+Anxious Heart now sounds ten voices, and the strip lights all ten - `--selftest-transport` reports
+`spuChannels lit=10/24 mask=0x0F801F`, which is voices 0-4 (the five string primaries) plus 15-19 (the
+five layers). Verified in the application.
+
+**But 15-19 is the wrong place.** The user, who has the emulator: *"the channels that should be firing
+are directly after the first 5 channels"* - i.e. **5-9**. The count is right and the positions are wrong,
+and that is a structural fault, not a constant to tune. See section 3.
+
+> Superseded text, kept because it was the state for several rounds: this file opened with "IMPLEMENTED,
+> AND NOT WORKING IN THE APPLICATION", which was true until the cue-ordering bug in section 3.1 was
+> found and fixed.
+
+Written 2026-10-09. Read `docs/21` for the reverse engineering and `docs/22` item 2.1 / section 3.4 for
+where this sits in the checklist.
 
 ---
 
@@ -62,7 +73,49 @@ that anxious heart is not firing the extra channels yet"*.
 
 ---
 
-## 3. THE OPEN BUG: the bank path does not key the layer
+## 3. THE OPEN FAULT: the layers fire on the WRONG CHANNELS
+
+### 3.1 THE FAULT - 15-19 where 5-9 is correct
+
+The user has the emulator and says the five overlay voices belong **directly after the first five
+channels** - voices **5-9** - not 15-19. The mask proves the count; the emulator proves the placement.
+
+**This is structural, not a constant.** `voiceOfTrack_[i] = i` is the STATIC identity mapping the player
+has always used, and this work kept it and only added a pool for the layers. So at construction all
+fifteen tracks reserve voices 0-14 in advance and the first free voice is 15.
+
+The hardware reserves nothing in advance. At tick 0 only the five string tracks are keying, so their
+primaries take 0-4 and their five overlay voices take the NEXT free voices - 5-9 - with tracks 6-15
+picking up 10-19 when they eventually sound. **On-demand allocation is the only thing that produces the
+right numbers**, which is what `docs/22` section 3.4.2 meant by "the genuinely invasive part".
+
+**Why it matters beyond cosmetics:** the SPU pairs voice N with N+1 for PMON. An allocator that scatters
+layers to the end of the voice space breaks PitchMod later even while the meter looks right.
+
+**What it takes.** A voice must be taken when a NOTE first keys, not when a track is constructed - and
+allocating at the Program cue is NOT equivalent, because all fifteen tracks carry a tick-0 program, so
+that would reserve 0-14 exactly as the static table does. It follows that `Program`, `Volume` and `Pan`
+cues must stop requiring a bound voice and become pure per-track state, with only `NoteOn` allocating.
+`apply()` currently binds `voice` at the top and writes through it for those cues, so this is a real
+restructure of the cue path - which is why it was NOT attempted in the round that ran out of context.
+
+### 3.2 RESOLVED - the cue-ordering bug that stopped the layers firing at all
+
+`OverlayOn` was ordered BEFORE `OverlayOff` in `CueKind`. Anxious Heart sends `F5` then `F4 84 83` **on
+the same tick**, both landing on frame 0, and the cue sort is by `(frame, track, kind)` using enum
+order - so the layer was armed and instantly disarmed, five voices sounded, and `overlayLayersOpen()`
+still said 1.
+
+It is the identical trap the enum already documents for notes: `NoteOff` sits before `NoteOn` so a
+coincident pair does not start and immediately stop a note. The synthetic tests missed it because they
+put the off at tick 24, which the song never does. `docs/21` had the event stream all along.
+
+### 3.3 Superseded: the bank-path note, kept because it was believed for several rounds
+
+The section below argued the fault was in the bank path and that the layer was never keyed. Both were
+wrong once the ordering bug was fixed. It is kept only so the reasoning is not re-walked.
+
+## 3b. THE (SUPERSEDED) BANK-PATH ARGUMENT
 
 ### The evidence, from the application itself
 
