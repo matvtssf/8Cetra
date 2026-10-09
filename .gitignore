@@ -3,6 +3,12 @@
 /build-*/
 /out/
 
+# The packaged portable folder and its zip (tools/package_dist.ps1). This is 31 MB of Qt DLLs and a
+# 14 MB zip - build output, not source, and never something to commit. dist/ was briefly TRACKED, so
+# commit f8a3d0a swept 34.7 MB of Qt binaries into the repository; `git rm -r --cached dist` untracked
+# them again. The rule is below so it cannot recur. The blobs are still in history - see docs/25.
+/dist/
+
 # Local scratch space (per-workstream scratch dirs included)
 /scratch/
 /scratch-*/
