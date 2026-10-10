@@ -10,14 +10,11 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QListWidget>
-#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QScreen>
 #include <QSizePolicy>
-#include <QStringList>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -474,74 +471,20 @@ void SongPanel::build() {
   column->setContentsMargins(metrics::kPad, metrics::kPad, metrics::kPad, metrics::kPad);
   column->setSpacing(metrics::kPadSmall);
 
-  // ---- elements 1 and 2: the two buttons ------------------------------------------------
-  //
-  // These sat in the Win32 shell's sidebar column, beside the song list, so the whole tab was one screen:
-  // choose a folder, make a new song, read what is loaded. In the Qt shell the buttons and the LIST are
-  // both here now, because the shell's fixed left column is gone — "I don't want the file list as a left
-  // column thing, I want it as a list in the Song tab". Reassembling the Win32 arrangement is the point:
-  // the sidebar was that arrangement split across two columns by the toolkit, not by the design.
-  auto* actions = new QHBoxLayout();
-  actions->setSpacing(metrics::kPadSmall);
-
-  folder_ = new QPushButton(QString::fromStdString(akseq::loc::tr("action.open")), this);
-  folder_->setObjectName(QStringLiteral("songOpen"));
-  folder_->setMinimumWidth(120);
-  connect(folder_, &QPushButton::clicked, this, &SongPanel::folderRequested);
-  actions->addWidget(folder_);
-
-  newSong_ = new QPushButton(QString::fromStdString(akseq::loc::tr("action.newSong")), this);
-  newSong_->setObjectName(QStringLiteral("songAction"));
-  newSong_->setMinimumWidth(140);
-  connect(newSong_, &QPushButton::clicked, this, &SongPanel::newSongRequested);
-  actions->addWidget(newSong_);
-  actions->addStretch(1);
-  column->addLayout(actions);
-
-  // ---- the song list, to the LEFT of the details, in this tab ---------------------------
-  //
-  // A ROW OF TWO COLUMNS, not a column of two rows: the list is a navigator and the details are what it
-  // navigates, so side by side is how they read. The list takes the narrower share and does not stretch,
-  // because a file name is a bounded thing and the facts beside it are not.
-  auto* listAndDetail = new QHBoxLayout();
-  listAndDetail->setSpacing(metrics::kPad);
-
-  songList_ = new QListWidget(this);
-  songList_->setObjectName(QStringLiteral("songList"));
-  songList_->setUniformItemSizes(true);
-  songList_->setFrameShape(QFrame::NoFrame);
-  // 220 is the width the old left column gave the list (kSidebarWidth minus the rail), so moving it does
-  // not change how much of a file name is readable.
-  songList_->setFixedWidth(220);
-  listAndDetail->addWidget(songList_);
-
-  // ---- element 3: the detail panel, its background and its rim --------------------------
+  // THE WHOLE TAB IS ONE READER PANE. Three things the old build carried are gone, each moved to the
+  // place that actually owns it: the Open/New buttons (the ribbon owns them — the Songs tab had drawn
+  // the Win32 sidebar's own copies beside them), the file list (the SongListDialog modal owns it; it
+  // opens when a song source is loaded), and the paragraphs of explanation the detail panel carried
+  // (the channel-limit and SPU sentences, the fit/over prose — the tab is a readout, not a manual).
+  // What is left is four short sections, and because the tab is HIDDEN when no song is loaded, there
+  // is no empty state here either: the shell's own empty-state page says that.
   detail_ = new QFrame(this);
   detail_->setObjectName(QStringLiteral("songDetail"));
   detail_->setFrameShape(QFrame::NoFrame);
   auto* detailColumn = new QVBoxLayout(detail_);
   detailColumn->setContentsMargins(12, 10, 12, 10);
   detailColumn->setSpacing(metrics::kPadSmall);
-  // The details go into the two-column row beside the list, not straight into the pane column.
-  listAndDetail->addWidget(detail_, 1);
-  column->addLayout(listAndDetail, 1);
-
-  // ---- element 7: the line that says there is nothing to describe ------------------------
-  //
-  // The Win32 shell drew ONLY this when no song was loaded, and the Qt panel keeps that shape: the whole
-  // body is hidden rather than shown full of zeroes. Six empty fields would look like a song with no
-  // title, no bank and a zero-length arrangement — a lie about a song that does not exist.
-  nothing_ = new QLabel(QString::fromStdString(akseq::loc::tr("song.nothing")), detail_);
-  markLabel(nothing_, "song.nothing");
-  nothing_->setObjectName(QStringLiteral("songFaint"));
-  // CENTRED, VERTICALLY AND HORIZONTALLY. The user's report: "In the Song tab, the 'no song is loaded' is not
-  // centered." It was a plain widget in a top-aligned column, so it sat in the top-left corner of a large
-  // empty panel — which reads as a caption for content that failed to appear rather than as the state of the
-  // tab. The two stretches are what centre it: with the body hidden they take all the height between them,
-  // and the body takes it back the moment a song is loaded.
-  detailColumn->addStretch(1);
-  detailColumn->addWidget(nothing_, 0, Qt::AlignHCenter);
-  detailColumn->addStretch(1);
+  column->addWidget(detail_);
 
   body_ = new QWidget(detail_);
   auto* bodyColumn = new QVBoxLayout(body_);
@@ -549,105 +492,46 @@ void SongPanel::build() {
   bodyColumn->setSpacing(metrics::kPadSmall);
   detailColumn->addWidget(body_, 1);
 
-  // ---- elements 4, 5, 6, 8, 9: the SONG section -----------------------------------------
+  // ---- SONG: what the song is called and where it came from -----------------------------
+
+  // ---- elements 4, 5, 6, 8: the SONG section --------------------------------------------
   addSection(bodyColumn, "song.section.identity");
   {
-    // Element 8: the two fields share the width, so a long title cannot squeeze the file name to
-    // nothing. `title` is what the user calls the song; `filename` is what an export will write, which
-    // is why both are on screen — the Win32 note said the same thing.
+    // The two fields share the width, so a long title cannot squeeze the file name to nothing.
+    // `title` is what the user calls the song; `filename` is what an export will write, which is why
+    // both are on screen. The bank's own name and provenance moved out: the ribbon's ARAM readout
+    // already reports the bank's size, and the file name above says where everything came from.
     auto* fields = new QHBoxLayout();
     fields->setSpacing(12);
     title_ = addField(fields, "song.title");
     fileName_ = addField(fields, "song.filename");
     bodyColumn->addLayout(fields);
   }
-  // Element 9: the file the song came from, its bank, and where the bank came from. The Win32 wrote
-  // "file   (bank)" with hardcoded brackets; the punctuation here is a middle dot, which is layout
-  // rather than a translated bracket style, and `bankSource` is a fact the inventory has room for.
-  //
-  // In its own row rather than straight into the column: a readout cell is laid out to TAKE the width it
-  // is given, so a cell added to a vertical column would also swallow the column's spare height and push
-  // the DRIVER section down the pane.
-  {
-    auto* row = new QHBoxLayout();
-    bank_ = addReadout(row, "song.bank", ReadoutRole::Dim);
-    bodyColumn->addLayout(row);
-  }
 
-  // ---- elements 10-17: the DRIVER section ------------------------------------------------
+  // ---- the DRIVER section ---------------------------------------------------------------
   addSection(bodyColumn, "song.section.driver");
   {
+    // Elements 11-13 in one painted control, because the value inside it is coloured by a fact — and
+    // the AKAO version beside it, dim, because it belongs to the driver and reads as one line with it.
+    // The Change button is gone: it was a placeholder whose only action was a dialog saying so, and the
+    // drop-down's own menu already reaches `driverChangeRequested` for every driver in the registry.
     auto* row = new QHBoxLayout();
     row->setSpacing(metrics::kPadSmall);
-
-    // Element 10: the label keeps its own column so the drop-down starts at the same x on every row
-    // below it, the way the Win32's 96px label box did.
-    auto* driverLabel = new QLabel(QString::fromStdString(akseq::loc::tr("driver.label")), body_);
-    markLabel(driverLabel, "driver.label");
-    driverLabel->setObjectName(QStringLiteral("songCaption"));
-    driverLabel->setFixedWidth(96);
-    row->addWidget(driverLabel);
-
-    // Elements 11-13 in one painted control, because the value inside it is coloured by a fact.
     driverDown_ = new DriverDropDown(theme_, body_);
     driverDown_->onOpen = [this]() { openDriverMenu(); };
-    row->addWidget(driverDown_, 1);
-
-    // Element 14: the Change button. A PLACEHOLDER and it says so — migration rewrites a song for
-    // another driver's opcode set and no such rewrite exists yet. The Win32 shell showed a modal box
-    // with the catalog's own explanation; the same two sentences are used here, so the button is
-    // honest rather than silent.
-    change_ = new QPushButton(QString::fromStdString(akseq::loc::tr("driver.change")), body_);
-    change_->setObjectName(QStringLiteral("songChange"));
-    change_->setToolTip(QString::fromStdString(akseq::loc::tr("driver.change.hint")));
-    connect(change_, &QPushButton::clicked, this, [this]() {
-      QMessageBox::information(this,
-                               QString::fromStdString(akseq::loc::tr("driver.dialog.title")),
-                               QString::fromStdString(akseq::loc::tr("driver.dialog.note")));
-    });
-    row->addWidget(change_);
-    bodyColumn->addLayout(row);
-  }
-  {
-    // Elements 15 and 16: the AKAO version the song is encoded in, and the driver's channel-allocation
-    // rule — the explanation the user asked for by name ("we need to explain that channels are
-    // typically mapped 1 to 1 in this driver").
-    auto* row = new QHBoxLayout();
-    row->setSpacing(metrics::kPadSmall);
+    row->addWidget(driverDown_, 3);
     version_ = new QLabel(body_);
     version_->setObjectName(QStringLiteral("songDim"));
     row->addWidget(version_, 1);
-    alloc_ = new QLabel(body_);
-    alloc_->setObjectName(QStringLiteral("songValue"));
-    row->addWidget(alloc_, 2);
     bodyColumn->addLayout(row);
   }
-  // Element 17: the channel-priority effect, stated as MISSING only where it really is.
-  //
-  // THIS LINE USED TO BE A LIE ABOUT THIS BUILD. It is gated on `channelPriorityEffect`, which is true for FF7 as
-  // well — so the pane told the user "NOT IMPLEMENTED YET - needs the effect that alternates a channel so a
-  // release rings" while the line directly ABOVE it said the same release "may take another channel", and the
-  // player has in fact implemented exactly that since `0xF8 AlternateVoiceOn`: alternate voices are allocated,
-  // notes alternate between primary and alternate, and the release rate is applied (`Player`, and
-  // tests/alternate_voice.cpp on Tifa's Theme, 18 songs use it). A pane that denies a working feature is worse
-  // than one that omits it, and the two adjacent sentences contradicted each other on screen.
-  //
-  // What is NOT implemented is the OTHER rule: `ChannelAllocation::LowestPriority` — FF8's and FF9's "take the
-  // lowest-priority free voice, whatever the track" — which exists only as a registry value and is implemented
-  // nowhere in `core/`. That is what this note now says, and what it is gated on.
-  priority_ = new QLabel(QString::fromStdString(akseq::loc::tr("driver.priority.todo")), body_);
-  markLabel(priority_, "driver.priority.todo");
-  priority_->setObjectName(QStringLiteral("songWarn"));
-  priority_->setWordWrap(true);
-  bodyColumn->addWidget(priority_);
-
-  // ---- elements 18-23: the MEMORY section ------------------------------------------------
-  addSection(bodyColumn, "song.section.memory");
+  // ---- the HARDWARE section: the numbers the song must live inside ----------------------
+  addSection(bodyColumn, "song.section.hardware");
   {
-    // Element 18: THE THREE NUMBERS THE USER ASKED TO SEE TOGETHER, and they are three different
-    // numbers: TRACKS is the song's own part count (bounded only by the driver's track mask),
-    // HARDWARE CHANNELS is what the driver can sound against what the song needs, and ARAM is sample
-    // memory. Collapsing them is the mistake `core/include/akseq/config/driver.h` exists to prevent.
+    // THE THREE NUMBERS THE USER ASKED TO SEE TOGETHER, and they are three different numbers: TRACKS
+    // is the song's own part count (bounded only by the driver's track mask), HARDWARE CHANNELS is
+    // what the driver can sound against what the song needs, and ARAM is sample memory. Collapsing
+    // them is the mistake `core/include/akseq/config/driver.h` exists to prevent.
     auto* row = new QHBoxLayout();
     row->setSpacing(12);
     tracks_ = addReadout(row, "driver.score.tracks", ReadoutRole::Dynamic);
@@ -655,27 +539,16 @@ void SongPanel::build() {
     aram_ = addReadout(row, "driver.score.aram", ReadoutRole::Value);
     bodyColumn->addLayout(row);
   }
-  // Elements 19 and 20: the bar and the reading inside it.
+  // The bar, with the reading inside it. The prose around it is gone — the breakdown, the fit/over
+  // sentence and the two export ceilings: the ribbon's own ARAM readout already carries the same
+  // budget, and a sentence that is always true ("the bank fits") is a line the tab does not need.
+  // The over-budget state is still VISIBLE — it is the meter's own fill turning red.
   meter_ = new AramMeter(theme_, body_);
   bodyColumn->addWidget(meter_);
 
-  // Element 21: what the number is made of. The driver figure is an ESTIMATE and is marked with a
-  // locale-neutral tilde rather than the Win32's hardcoded English "(est.)".
-  breakdown_ = new QLabel(body_);
-  breakdown_->setObjectName(QStringLiteral("songDim"));
-  breakdown_->setWordWrap(true);
-  bodyColumn->addWidget(breakdown_);
-
-  // Element 22: over budget, or fits. The user: "We should not have limits (everything should always
-  // play back), but we should show hardware limits at the very least." So this is a WARNING and never a
-  // refusal. Its colour depends on the answer, so it is one of the four facts-coloured labels.
-  note_ = new QLabel(body_);
-  note_->setWordWrap(true);
-  bodyColumn->addWidget(note_);
-
   // ---- THE REVERB PRESET --------------------------------------------------------------------------------
   //
-  // IN THE MEMORY SECTION, because it is the one figure here that is a SETTING: the "echo" share of the ARAM
+  // IN THE HARDWARE SECTION, because it is the one figure here that is a SETTING: the "echo" share of the ARAM
   // budget is the chosen preset's delay line, so this row is what the budget responds to. A READOUT plus a
   // button rather than a drop-down, so the numbers live in the dialog where they can be compared side by side;
   // a combo box would show six names and none of the reasons to prefer one.
@@ -695,28 +568,14 @@ void SongPanel::build() {
     bodyColumn->addLayout(row);
   }
 
-  // Element 23: the two export ceilings the user named, as their own lines.
-  limitChannels_ = new QLabel(QString::fromStdString(akseq::loc::tr("driver.limit.channels")), body_);
-  markLabel(limitChannels_, "driver.limit.channels");
-  limitChannels_->setObjectName(QStringLiteral("songDim"));
-  limitChannels_->setWordWrap(true);
-  bodyColumn->addWidget(limitChannels_);
-
-  limitAram_ = new QLabel(QString::fromStdString(akseq::loc::tr("driver.limit.aram")), body_);
-  markLabel(limitAram_, "driver.limit.aram");
-  limitAram_->setObjectName(QStringLiteral("songDim"));
-  limitAram_->setWordWrap(true);
-  bodyColumn->addWidget(limitAram_);
-
-  // ---- element 24: the song's own derived facts ------------------------------------------
+  // ---- the TIMING section: how long the song is -----------------------------------------
+  addSection(bodyColumn, "song.section.timing");
   //
-  // THREE SELF-CONTAINED PHRASES RATHER THAN LABEL + VALUE, and that is the one structural change from
-  // the inventory. Two of the three Win32 "labels" here were not labels: `transport.bpm` is the
-  // sentence "{value} bpm" and `transport.position` is "{elapsed} / {total}". Drawn as a label they
-  // printed their own placeholders, because `loc::tr` leaves an unresolved placeholder visible
-  // (`core/src/loc/loc.cpp:39`) — a visible defect the inventory's own §F #4 class records. Qt fills
-  // them, so each cell reads as the sentence it is. The LENGTH is the total half of the position
-  // sentence; the shell's own ribbon shows the same pair ("0:00 / 1:23") while stopped.
+  // THREE SELF-CONTAINED PHRASES RATHER THAN LABEL + VALUE, as the inventory drew them. Two of the three
+  // Win32 "labels" here were not labels: `transport.bpm` is the sentence "{value} bpm" and
+  // `transport.position` is "{elapsed} / {total}". Qt fills them, so each cell reads as the sentence it
+  // is. The state line ("clean") is gone: the window title and the ribbon carry that, and a word that
+  // is almost always "clean" is not information.
   {
     auto* row = new QHBoxLayout();
     row->setSpacing(12);
@@ -735,33 +594,22 @@ void SongPanel::build() {
     bodyColumn->addLayout(row);
   }
 
-  // Element 25: edited or clean. The panel cannot know when an edit reached disk, so it reports the
-  // fact it was given — a marker that never clears is worse than none.
-  state_ = new QLabel(body_);
-  state_->setObjectName(QStringLiteral("songDim"));
-  bodyColumn->addWidget(state_);
-
   // The content ends at the top of the pane, so a tall window does not stretch the gaps between the
-  // three sections into three separate places.
+  // sections into three separate places.
   bodyColumn->addStretch(1);
 }
 
 void SongPanel::applyStyle() {
-  // THE PANE-WIDE STYLESHEET holds the frame's surface and rim, the three buttons, the two fields, and
-  // the colours of every label whose colour is fixed. The four labels whose colour IS a fact are set in
+  // THE PANE-WIDE STYLESHEET holds the frame's surface and rim, the reverb button, the two fields, and
+  // the colours of every label whose colour is fixed. The labels whose colour IS a fact are set in
   // `refresh()`. Colours are `.name()` of a Theme token (docs/16 §16.6), never a literal.
   const QString frame = QStringLiteral(
                             "QFrame#songDetail { background: %1; border: 1px solid %2;"
                             " border-radius: %3px; }"
-                            "QPushButton { border-radius: %3px; padding: 3px 10px; }"
-                            "QPushButton#songOpen, QPushButton#songFolder { background: %4; color: %5;"
-                            " border: 1px solid %2; }"
-                            "QPushButton#songOpen:hover, QPushButton#songFolder:hover { background: %6; }"
-                            "QPushButton#songOpen:pressed, QPushButton#songFolder:pressed { background: %7; }"
-                            "QPushButton#songChange { background: %4; color: %5;"
-                            " border: 1px solid %2; }"
-                            "QPushButton#songChange:hover { background: %6; }"
-                            "QPushButton#songChange:pressed { background: %7; }")
+                            "QPushButton { background: %4; color: %5; border: 1px solid %2;"
+                            " border-radius: %3px; padding: 3px 10px; }"
+                            "QPushButton:hover { background: %6; }"
+                            "QPushButton:pressed { background: %7; }")
                             .arg(theme_.panelBg.name())
                             .arg(theme_.border.name())
                             .arg(metrics::kRadius)
@@ -769,19 +617,6 @@ void SongPanel::applyStyle() {
                             .arg(theme_.textPrimary.name())
                             .arg(theme_.controlBgHover.name())
                             .arg(theme_.controlBgPressed.name());
-
-  // The New Song button is the pane's PRIMARY action and the palette has no primary-button surface: it
-  // is marked by its bright `accentHover` label over the same control surface, with the raised border.
-  const QString action = QStringLiteral(
-                             "QPushButton#songAction { background: %1; color: %2;"
-                             " border: 1px solid %3; }"
-                             "QPushButton#songAction:hover { background: %4; }"
-                             "QPushButton#songAction:pressed { background: %5; }")
-                             .arg(theme_.controlBg.name())
-                             .arg(theme_.accentHover.name())
-                             .arg(theme_.borderStrong.name())
-                             .arg(theme_.controlBgHover.name())
-                             .arg(theme_.controlBgPressed.name());
 
   // A read-only field is still a field: idle it is the recessed `paneBg` with the standard rim, and on
   // focus it takes the Win32 "active field" pair — the raised control surface with the amber rim.
@@ -815,7 +650,7 @@ void SongPanel::applyStyle() {
                              .arg(caution(theme_).name())
                              .arg(theme_.gridLine.name());
 
-  setStyleSheet(frame + action + fields + labels);
+  setStyleSheet(frame + fields + labels);
 }
 
 void SongPanel::setFacts(const SongFacts& facts) {
@@ -824,15 +659,14 @@ void SongPanel::setFacts(const SongFacts& facts) {
 }
 
 void SongPanel::refresh() {
-  const bool loaded = facts_.loaded;
-  nothing_->setVisible(!loaded);
-  body_->setVisible(loaded);
+  // The tab is HIDDEN when no song is loaded (the shell's empty-state page says that instead), so there
+  // is no in-pane empty state any more: with `loaded` false the fields are simply cleared, which is what
+  // a hidden pane's stale text would otherwise be.
 
-  // The registry is the single source of a driver's NAME, STATUS, version, allocation rule and its
-  // channel-priority declaration; the numbers (channels, ARAM, track limit) arrive in the facts,
-  // because the shell has already resolved them against the loaded song. An id this build does not have
-  // is a REAL state — a settings file written by a later build — so it is said, not silently shown as
-  // FF7 (which is what the Win32 readouts did).
+  // The registry is the single source of a driver's NAME, STATUS and version; the numbers (channels,
+  // ARAM, track limit) arrive in the facts, because the shell has already resolved them against the
+  // loaded song. An id this build does not have is a REAL state — a settings file written by a later
+  // build — so it is said, not silently shown as FF7 (which is what the Win32 readouts did).
   const std::string driverId = facts_.driverId.toStdString();
   const akseq::config::MusicSystemDriver* driver = akseq::config::driverById(driverId);
   const bool knownDriver = driver != nullptr;
@@ -840,11 +674,6 @@ void SongPanel::refresh() {
   // ---- SONG ------------------------------------------------------------------------------
   title_->setText(facts_.title);
   fileName_->setText(facts_.fileName);
-  QStringList provenance;
-  if (!facts_.fileName.isEmpty()) provenance += facts_.fileName;
-  if (!facts_.bankName.isEmpty()) provenance += facts_.bankName;
-  if (!facts_.bankSource.isEmpty()) provenance += facts_.bankSource;
-  bank_->setText(provenance.join(QStringLiteral("   ·   ")));
 
   // ---- DRIVER ----------------------------------------------------------------------------
   driverDown_->setValue(
@@ -856,21 +685,18 @@ void SongPanel::refresh() {
           : QString::fromStdString(akseq::loc::tr("driver.unknown")),
       knownDriver && driver->status == akseq::config::DriverStatus::Current);
 
+  // THE VERSION LINE IS THE REGISTRY'S PS1 VERSION ENUM, and that is all it is: a driver whose entry
+  // records AkaoVersion::Unknown (the SNES ff4 path, whose variant predates that table) shows NO version
+  // rather than the word "unknown" over an import this build demonstrably decodes. The SongListDialog
+  // names that variant "SNES AKAO V1" in the ROM picker, where the format's own designation belongs.
   version_->setText(
-      knownDriver
+      knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown
           ? QString::fromStdString(akseq::loc::tr(
                 "driver.version",
                 {{"version", std::string(akseq::config::akaoVersionName(driver->akaoVersion))}}))
           : QString());
-  alloc_->setText(
-      knownDriver
-          ? QString::fromStdString(
-                akseq::loc::tr(akseq::config::channelAllocationKey(driver->allocation)))
-          : QString());
-  priority_->setVisible(knownDriver &&
-                        driver->allocation == akseq::config::ChannelAllocation::LowestPriority);
 
-  // ---- MEMORY ----------------------------------------------------------------------------
+  // ---- HARDWARE --------------------------------------------------------------------------
   //
   // TRACKS and the driver's own track limit. `maxTracks` 0 means "no architectural limit" (driver.h),
   // and then there is no second number to show rather than a misleading "/ 0".
@@ -902,30 +728,6 @@ void SongPanel::refresh() {
                          .arg(QString::fromStdString(akseq::loc::tr("song.aram.total")))
                          .arg(kib(facts_.aramTotalBytes)),
                      facts_.aramUsedBytes, facts_.aramTotalBytes);
-
-  // TWO PARTS, NOT THREE. The middle one printed the driver's estimated resident share as
-  // `DRIVER MODE ~0` — a caption meant to name the driver, used as a size label, over a number that is always
-  // zero because the estimate it came from was removed from the budget. A row whose value never changes and
-  // whose label belongs to something else is furniture, not information.
-  breakdown_->setText(QStringLiteral("%1 %2    %3 %4")
-                          .arg(QString::fromStdString(akseq::loc::tr("song.bank")))
-                          .arg(kib(facts_.aramBankBytes))
-                          .arg(QString::fromStdString(akseq::loc::tr("song.opcodes")))
-                          .arg(kib(facts_.aramOpcodesBytes)));
-
-  // A total of zero is "no budget established", not "everything overflows" — the same guard the meter
-  // makes, for the same reason (the NES registry entries record no sample memory).
-  const bool overMemory =
-      facts_.aramTotalBytes > 0 && facts_.aramUsedBytes > facts_.aramTotalBytes;
-  if (overMemory) {
-    note_->setText(QString::fromStdString(akseq::loc::tr(
-        "song.aram.over",
-        {{"over", kib(facts_.aramUsedBytes - facts_.aramTotalBytes).toStdString()}})));
-    setTextColour(note_, caution(theme_));
-  } else {
-    note_->setText(QString::fromStdString(akseq::loc::tr("song.aram.fit")));
-    setTextColour(note_, theme_.textDim);
-  }
 
   // ---- THE REVERB PRESET: the one row in this section made of a SETTING ----------------------------------
   //
@@ -969,9 +771,6 @@ void SongPanel::refresh() {
                            .arg(facts_.loopEnd)
                      : QString::fromStdString(akseq::loc::tr("transport.loop.none")));
   setTextColour(loop_, facts_.hasLoop ? caution(theme_) : theme_.textDim);
-
-  state_->setText(
-      QString::fromStdString(akseq::loc::tr(facts_.dirty ? "status.edited" : "status.clean")));
 }
 
 // RE-WORD THE PANE (docs/21).
@@ -983,19 +782,13 @@ void SongPanel::refresh() {
 // TWO HALVES, because the pane has two kinds of word. The captions and headings are static catalog text, and
 // each remembers its key as a `locKey` property (set where it is created), so the walk below re-resolves them
 // all without a second table of keys. The rest are SENTENCES ABOUT THE SONG — the driver title, the ARAM
-// breakdown, the length row — and those re-resolve inside `refresh()`, which is why it is called last rather
+// reading, the length row — and those re-resolve inside `refresh()`, which is why it is called last rather
 // than the wording being repeated here.
 void SongPanel::retranslate() {
   for (QLabel* label : findChildren<QLabel*>()) {
     const QVariant key = label->property("locKey");
     if (!key.isValid()) continue;
     label->setText(QString::fromStdString(akseq::loc::tr(key.toString().toStdString())));
-  }
-  if (folder_ != nullptr) folder_->setText(QString::fromStdString(akseq::loc::tr("action.open")));
-  if (newSong_ != nullptr) newSong_->setText(QString::fromStdString(akseq::loc::tr("action.newSong")));
-  if (change_ != nullptr) {
-    change_->setText(QString::fromStdString(akseq::loc::tr("driver.change")));
-    change_->setToolTip(QString::fromStdString(akseq::loc::tr("driver.change.hint")));
   }
   // The "..." button is punctuation and needs no re-wording, but its TOOLTIP is a sentence and would otherwise
   // stay in the language the pane was built in (docs/21).

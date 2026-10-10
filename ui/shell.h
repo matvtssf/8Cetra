@@ -16,6 +16,7 @@
 #include "instrument_panel.h"
 #include "insert_dialogs.h"  // `InsertPosition`, shared by the Insert handlers and the dialogs
 #include "mml_view.h"
+#include "song_list_dialog.h"  // SongListDialog::Mode — the modal the song list became
 #include "song_panel.h"
 #include "piano_roll_view.h"
 #include "timeline_scale.h"
@@ -245,6 +246,16 @@ class MainWindow : public QMainWindow {
 
   // Opens a .minipsf through the same three core calls the Win32 shell uses.
   bool openSong(const QString& path, QString* error);
+
+  // THE SONG LIST IS A MODAL. Opened after a song source is loaded — a folder chosen in the Open flow,
+  // a ROM read, or a .minipsf passed on the command line — it lists what can be opened beside what the
+  // selection IS, and performs the load the user accepts. Public because main() opens it after a
+  // command-line load, once the window is on screen.
+  bool showSongListDialog(SongListDialog::Mode mode);
+  // THE MODAL THAT MUST NOT OPEN MID-CHECK. Every selftest, screenshot and report run loads songs through
+  // the same paths a user does; a modal would block the timer that runs the check. Set once from main()
+  // when any check flag is present.
+  void setSuppressModals(bool suppress) { suppressModals_ = suppress; }
 
   [[nodiscard]] bool hasSong() const { return !seq_.tracks.empty(); }
   // THE TRANSPORT'S FOUR VERBS, each defined once. The buttons and the keys both call these, which is the
@@ -590,17 +601,13 @@ class MainWindow : public QMainWindow {
   void buildUi();
   void applyTheme();
   void refreshFromModel();
-  void populateSongList();
-  // THE SONG LIST HAS TWO SOURCES. `populateSongList` lists the FOLDER of PlayStation songs;
-  // `populateRomSongList` lists the songs inside an open FF4 ROM. Whichever is open is what the tab must
-  // show, and the tab is repopulated on every rail change — so calling the folder one unconditionally
-  // meant the FF4 songs vanished the moment the user looked at another tab and came back. This picks.
-  void refreshSongList();
-  void onSongActivated(int row);
+  // The folder's .psf/.minipsf files, in the sorted order the modal lists them. One helper for both the
+  // dialog and the check that photographs it, so the two cannot disagree about what a row is.
+  [[nodiscard]] std::vector<std::filesystem::path> folderSongPaths() const;
   void onRailChanged(int index);
-  // Shows only the Songs tab while no sequence is loaded, and tells the panes that own an empty state. One
-  // function so the rail, the pane visibility and the selected tab cannot disagree about whether a song is
-  // loaded — they are three views of one fact.
+  // NO SONG, NO TABS. Every tab describes a sequence, so with nothing loaded all five rail buttons hide
+  // and the stack shows the empty-state page — the rail itself stays visible, which is the one piece of
+  // this the shell's older rule kept and this rule keeps too.
   void updateLoadedState();
   void onTrackSelected(int track);
   void updateInstrumentReadout();
@@ -626,8 +633,8 @@ class MainWindow : public QMainWindow {
 
   TransportBar* transport_ = nullptr;
   QWidget* rail_ = nullptr;
-  // The song list lives in the Songs tab (`SongPanel::songList()`), which the shell fills and connects. It
-  // used to be a member here, in a fixed left column visible on every tab; that column is gone.
+  // The song list was a member here once, then a pane of the Songs tab; it is the SongListDialog modal
+  // now (see `showSongListDialog`).
   QSplitter* bodySplit_ = nullptr;
   QSplitter* verticalSplit_ = nullptr;
   // The main body: page 0 the editor, then one page per tab that needs width. A tab swaps the body
@@ -675,6 +682,11 @@ class MainWindow : public QMainWindow {
   SongPanel* songPanel_ = nullptr;
   // Fills `songPanel_` from the current song, bank and layout. Called wherever the model changes.
   void refreshSongPanel();
+  // THE EMPTY-STATE PAGE. With no song loaded every tab hides, so the body would be a bare stack widget
+  // otherwise; this page says what is missing and where the way in is. It is the stack's page 4.
+  QWidget* emptyPage_ = nullptr;
+  QLabel* emptyLabel_ = nullptr;
+  QLabel* emptyHint_ = nullptr;
   // The New Song dialog, shared by the File menu and the Song panel's button so they cannot diverge.
   void openNewSongDialog();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
@@ -745,6 +757,9 @@ class MainWindow : public QMainWindow {
   // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
   // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
   bool snesAutoMap_ = false;
+  // Set once from main() when any check flag is present: the song-list modal must not block a
+  // headless run (see `setSuppressModals`).
+  bool suppressModals_ = false;
   // THE MODAL'S "Replace Soundbank" CHOICE. It used to be set by the dialog and then thrown away, so the
   // button did nothing an "Apply Mapping" did not. It now selects the bank the import plays through.
   bool replaceSnesBank_ = false;
@@ -752,7 +767,9 @@ class MainWindow : public QMainWindow {
   std::string snesBankDetail_;
 
   void openRom(const std::filesystem::path& romPath);
-  void populateRomSongList();
+  // The probe's own facts for the open ROM — the game title the dialog's info column leads with. Set
+  // with `snesSongs_` by `openRom`, cleared with it when a folder takes over.
+  akseq::codec::snes::SnesRomInfo romInfo_{};
   bool openSnesSong(int songIndex, QString* error = nullptr, bool replaceBankForThisImport = false);
 
   // ---- the one timeline axis, and the slot that keeps the panes on it -----------------------------

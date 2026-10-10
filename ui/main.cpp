@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
   // project rule (AGENTS.md 4). Names the dialog, saves `<dir>\<name>.png`, then exits.
   QCommandLineOption shotDialogOption(QStringLiteral("shot-dialog"),
                                       QStringLiteral("Show the named dialog, save its PNG, then exit.")
-                                          + QStringLiteral(" One of: open, tempo, meter, reverb, map."),
+                                          + QStringLiteral(" One of: open, songlist, tempo, meter, reverb, map."),
                                       QStringLiteral("name"));
   parser.addOption(shotDialogOption);
   parser.addOption(QCommandLineOption(
@@ -198,6 +198,24 @@ int main(int argc, char** argv) {
     window.setSongFolder(parser.value(folderOption).toStdString());
   }
 
+  // THE SONG-LIST MODAL IS SUPPRESSED FOR EVERY CHECK RUN — and the decision is made BEFORE any load,
+  // not after: `--rom` opens a ROM (and would open the picker over it) further down, so the flag has to
+  // already be set there or a headless run blocks on a modal no one will ever click. Any of the
+  // exit-driven flags is a run some script or verification is waiting on. An interactive launch — the
+  // user typing the exe or a song path — gets the modal, which is the point of the change: a loaded
+  // minipsf opens the picker, with the loaded song already the selected row.
+  const bool checkRun = parser.isSet(QStringLiteral("exit-after")) ||
+                        parser.isSet(QStringLiteral("screenshot")) ||
+                        parser.isSet(QStringLiteral("shot-dialog")) ||
+                        parser.isSet(QStringLiteral("report")) ||
+                        parser.isSet(QStringLiteral("selftest-ui")) ||
+                        parser.isSet(QStringLiteral("selftest-transport")) ||
+                        parser.isSet(QStringLiteral("selftest-edit")) ||
+                        parser.isSet(QStringLiteral("mml-click")) ||
+                        parser.isSet(QStringLiteral("mml-spans")) ||
+                        parser.isSet(QStringLiteral("ui-strings"));
+  window.setSuppressModals(checkRun);
+
   if (parser.isSet(romOption)) {
     QString romError;
     if (!window.openSnesRomForCheck(parser.value(romOption).toStdString(), &romError)) {
@@ -234,6 +252,13 @@ int main(int argc, char** argv) {
     }
   } else {
     window.statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("status.nosong")));
+  }
+
+  // A command-line song load opens the picker once the window has painted — deferred so the dialog shows
+  // OVER the shell rather than before it exists, and skipped for the check runs above.
+  if (!args.isEmpty() && !checkRun) {
+    QTimer::singleShot(200, &window,
+                       [&window]() { window.showSongListDialog(akseq::ui::SongListDialog::Mode::Folder); });
   }
 
   // AN EXPLICIT WINDOW WIDTH, for checks that depend on how much room there is.

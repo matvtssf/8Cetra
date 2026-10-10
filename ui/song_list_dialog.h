@@ -1,0 +1,92 @@
+// SongListDialog — the modal song picker, with the file's own facts beside the list.
+//
+// WHY THIS EXISTS. The Songs tab used to carry the file list itself, beside Open/New buttons and a detail
+// panel — the Win32 shell's one-screen arrangement, ported whole. The ribbon already owns Open/New, and the
+// tab's job is to describe the loaded song, not to be a browser. So the list moved HERE, and it opens when a
+// song source is loaded: a folder of MiniPSF songs chosen in the Open flow, or a ROM whose songs were just
+// read. The list on the left is what to open; the column on the right is what that selection IS — title,
+// driver, AKAO version, track count, the PSF tags' own length — so the choice can be made without loading
+// each file first.
+//
+// THE DIALOG IS BUILT FRESH FOR EVERY OPENING, and says so where it matters: no `retranslate()` and no
+// theme-change path, because a modal that outlives the menu that opened it does not exist in this shell.
+// Every other modal here made the same choice (NewSongDialog, ReverbDialog).
+//
+// THE FOLDER MODE PARSES LAZILY. Selecting a row decodes that file's sequence — the same three core calls
+// `openSong` makes, minus the audio — but debounced 250 ms behind the selection, because arrowing down a
+// hundred-row folder must not read a multi-megabyte `_lib` chain per row. A parse failure is a state, not a
+// dialog: the column shows what the path alone can answer, and the shell reports the error when the user
+// actually opens the file.
+
+#pragma once
+
+#include "theme.h"
+
+#include "akseq/codec/snes/akao_snes_v1.h"  // SnesSongEntry / SnesRomInfo: the ROM mode's data, by value
+
+#include <QDialog>
+
+#include <array>
+#include <filesystem>
+#include <vector>
+
+class QLabel;
+class QListWidget;
+class QTimer;
+class QVBoxLayout;
+
+namespace akseq::ui {
+
+class SongListDialog : public QDialog {
+  Q_OBJECT
+
+ public:
+  // WHERE THE LIST COMES FROM. `Folder` is the song folder's .psf/.minipsf files; `Rom` is the songs
+  // `listSnesSongs` read out of the open ROM. The mode decides what a row IS — a file path or an offset
+  // inside the ROM — and therefore what the info column can say about it.
+  enum class Mode { Folder, Rom };
+
+  SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
+
+  // FOLDER MODE. `currentRow` selects the row matching the loaded song (-1 for none).
+  void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow);
+  // ROM MODE. The probe's own facts (game title) head the info column.
+  void setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
+                   const akseq::codec::snes::SnesRomInfo& rom, int currentRow);
+
+  // The row the user accepted, or -1. The shell owns the load itself: the dialog never touches the
+  // filesystem beyond the read-only parse a selection performs.
+  [[nodiscard]] int selectedRow() const;
+
+ private:
+  // THE INFO COLUMN AS A FIXED SET OF ROWS, addressed by field. A row is a caption above its value;
+  // each mode hides the rows its source has no answer for (a ROM song has no folder, a folder file has
+  // no ROM offset), which is why the rows are table entries rather than twelve loose members.
+  enum class Field { Title, File, Folder, Game, Driver, Akao, Tracks, Channels, Length, Tempo, Offset, Bytes, Count };
+  struct InfoRow {
+    QLabel* caption = nullptr;
+    QLabel* value = nullptr;
+  };
+
+  void buildInfoColumn(QVBoxLayout* column);
+  [[nodiscard]] InfoRow& infoRow(Field field) { return rows_[static_cast<std::size_t>(field)]; }
+  void setRowVisible(Field field, bool visible);
+  void onRowChanged(int row);
+  void parseSelectedFile();
+  void clearInfo();
+
+  Theme theme_ = Theme::dark();
+  Mode mode_ = Mode::Folder;
+
+  QListWidget* list_ = nullptr;
+  QLabel* hint_ = nullptr;
+  std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
+
+  std::vector<std::filesystem::path> folderPaths_;
+  std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
+  akseq::codec::snes::SnesRomInfo rom_{};
+  QTimer* parseTimer_ = nullptr;
+  int lastParsedRow_ = -1;
+};
+
+}  // namespace akseq::ui

@@ -636,3 +636,20 @@ reverb.unit.ms = ms
 reverb.current = (現在)
 reverb.hint = 楽曲のリバーブ プリセットを選択
 status.reverb.done = リバーブ プリセット {preset} (タイプ {type})
+
+# ---- The Song tab's compact sections and the empty state (the Song Info overhaul) ----
+song.section.hardware = ハードウェア
+song.section.timing = 時間
+#. The no-song body's way in. The Open it names is the ribbon's.
+song.nothing.hint = リボンの「開く」から曲を読み込んでください
+
+# ---- The SongListDialog modal: the picker the Songs tab's file list became ----
+songlist.title = 曲一覧
+songlist.hint = 曲を選ぶと詳細が表示されます
+songlist.folder = フォルダー
+songlist.game = ゲーム
+songlist.akao = AKAO バージョン
+songlist.length = 長さ
+songlist.tempo = テンポ
+songlist.offset = ROM オフセット
+songlist.bytes = バイト数

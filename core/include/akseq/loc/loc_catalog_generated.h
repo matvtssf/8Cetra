@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 532> kCatalog = {{
+inline constexpr std::array<Entry, 544> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -359,14 +359,26 @@ inline constexpr std::array<Entry, 532> kCatalog = {{
     {"song.filename", "FILE NAME", "ファイル名"},
     {"song.new.name", "New Song", "新規楽曲"},
     {"song.nothing", "no song is loaded", "曲が読み込まれていません"},
+    {"song.nothing.hint", "Use Open on the ribbon to load a song.", "リボンの「開く」から曲を読み込んでください"},
     {"song.opcodes", "opcodes", "オペコード"},
     {"song.reverb", "Reverb", "リバーブ"},
     {"song.section.driver", "DRIVER", "ドライバー"},
+    {"song.section.hardware", "HARDWARE", "ハードウェア"},
     {"song.section.identity", "SONG", "曲"},
     {"song.section.memory", "MEMORY", "メモリ"},
+    {"song.section.timing", "TIMING", "時間"},
     {"song.title", "TITLE", "タイトル"},
     {"song.trackcount.hint", "the song's own track count is chosen when a song is created; it is not limited by the driver", "曲のトラック数は新規作成時に決まります。ドライバーによる上限はありません"},
     {"song.tracks", "tracks", "トラック"},
+    {"songlist.akao", "AKAO VERSION", "AKAO バージョン"},
+    {"songlist.bytes", "BYTES", "バイト数"},
+    {"songlist.folder", "FOLDER", "フォルダー"},
+    {"songlist.game", "GAME", "ゲーム"},
+    {"songlist.hint", "Select a song to see its details.", "曲を選ぶと詳細が表示されます"},
+    {"songlist.length", "LENGTH", "長さ"},
+    {"songlist.offset", "ROM OFFSET", "ROM オフセット"},
+    {"songlist.tempo", "TEMPO", "テンポ"},
+    {"songlist.title", "Song List", "曲一覧"},
     {"status.audio", "audio: {state}", "音声: {state}"},
     {"status.bank", "bank: {name}", "音源: {name}"},
     {"status.channel.selected", "channel {channel} selected - {count} channels shown", "チャンネル {channel} を選択 - {count} チャンネル表示"},

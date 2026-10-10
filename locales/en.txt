@@ -796,3 +796,20 @@ reverb.current = (current)
 reverb.hint = Choose the song's reverb preset
 #. Undo label and status line after a preset change. {preset} is the driver's own preset name.
 status.reverb.done = reverb preset {preset} (type {type})
+
+# ---- The Song tab's compact sections and the empty state (the Song Info overhaul) ----
+song.section.hardware = HARDWARE
+song.section.timing = TIMING
+#. The no-song body's way in. The Open it names is the ribbon's.
+song.nothing.hint = Use Open on the ribbon to load a song.
+
+# ---- The SongListDialog modal: the picker the Songs tab's file list became ----
+songlist.title = Song List
+songlist.hint = Select a song to see its details.
+songlist.folder = FOLDER
+songlist.game = GAME
+songlist.akao = AKAO VERSION
+songlist.length = LENGTH
+songlist.tempo = TEMPO
+songlist.offset = ROM OFFSET
+songlist.bytes = BYTES

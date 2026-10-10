@@ -50,6 +50,8 @@ add_executable(akseq-qt WIN32
   sample_view_pane.cpp
   song_panel.h
   song_panel.cpp
+  song_list_dialog.h
+  song_list_dialog.cpp
   new_song_dialog.h
   new_song_dialog.cpp
   insert_dialogs.h

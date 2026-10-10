@@ -6,6 +6,7 @@
 #include "insert_dialogs.h"
 #include "new_song_dialog.h"
 #include "reverb_dialog.h"
+#include "song_list_dialog.h"
 #include "akseq/edit/modulation.h"
 #include "modulation_dialog.h"
 #include "io_dialogs.h"
@@ -527,39 +528,40 @@ void MainWindow::applyRailIcons() {
 }
 
 void MainWindow::updateLoadedState() {
-  // ONLY THE SONG TAB EXISTS WITHOUT A SONG, and this is the one place that decides it.
+  // NO SONG, NO TABS — and the rail itself never hides.
   //
-  // The user's framing: "all tabs except the song tab should be hidden if no sequence is loaded." Every other
-  // pane describes a sequence — the instrument and sample views read its bank, the MML view prints its tracks,
-  // the arrangement draws its rows — so with nothing loaded they are either blank or, as the MML tab proved,
-  // a crash. Hiding them states the situation instead of offering four ways to look at nothing.
+  // The user's framing, in two rounds. First: "all tabs except the song tab should be hidden if no sequence
+  // is loaded" — every pane describes a sequence, so with nothing loaded they are blank or, as the MML tab
+  // proved, a crash. The Song tab was the exception then because it was where a song was CHOSEN. The
+  // overhaul moved that job into the SongListDialog modal, so the exception lost its reason: the Song tab
+  // now describes the loaded song, and with no song there is nothing to describe. The tab hides with the
+  // rest, and the body shows the empty-state page, which names the one way in (the ribbon's Open).
   //
-  // The Songs tab stays, because it is where a song is chosen: a rail with no tabs at all would leave the
-  // user with no way in. And the rail itself stays visible, so this ADDS to the earlier rule rather than
-  // reversing it — the user asked for the rail never to disappear, and hiding five buttons is not hiding the
-  // rail.
+  // The rail itself stays visible — the user asked for the rail never to disappear, and hiding five buttons
+  // is not hiding the rail.
   const bool loaded = hasSong();
   rail_->setVisible(true);  // never hidden, whatever the load state
   for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
     const int i = b->property("railIndex").toInt();
     if (i < 0 || i >= kRailCount) continue;
-    b->setVisible(loaded || i == 0);
+    b->setVisible(loaded);
+    if (!loaded) b->setChecked(false);  // no tab exists to be selected
   }
 
   // The panes that own an empty state get told, so "no song loaded" is said in the pane rather than only by
-  // an absent tab. The Song panel already renders one; the instrument panel now does too.
+  // an absent tab. The instrument panel is one; the Song tab is not any more — it is hidden.
   if (instruments_ != nullptr) instruments_->setLoadedState(loaded);
-  if (songPanel_ != nullptr) songPanel_->setVisible(loaded || railIndex_ == 0);
 
-  // A tab that has just gone away must not stay selected. Falling back to Songs is the only choice that
-  // leaves the user somewhere that still exists.
-  if (!loaded && railIndex_ != 0) {
-    onRailChanged(0);
-    if (rail_ != nullptr) {
-      for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
-        if (b->property("railIndex").toInt() == 0) b->setChecked(true);
-      }
-    }
+  // A tab that has just gone away must not stay selected. With no song NO tab exists, so the body falls
+  // back to the empty-state page; with a song, whichever tab is current still exists.
+  if (!loaded) {
+    if (mainStack_ != nullptr) mainStack_->setCurrentWidget(emptyPage_);
+  } else if (mainStack_ != nullptr && mainStack_->currentWidget() == emptyPage_) {
+    // THE PAGE CHOSEN BEFORE THE LOAD MUST NOT SURVIVE IT. The startup order builds the window (no song:
+    // the body lands on the empty state) and THEN the song arrives — through the command line, the modal,
+    // the ribbon. `refreshFromModel` calls this function at the end of every load path, so re-selecting
+    // the current tab here is the one place that turns "no song" into the pane the tab owns.
+    onRailChanged(railIndex_);
   }
 }
 
@@ -568,39 +570,27 @@ void MainWindow::onRailChanged(int index) {
   railIndex_ = index;
 
   // Checkable buttons in a plain QVBoxLayout are not a group, so the previous selection is cleared
-  // here. Only the rail's own buttons are touched; the sidebar list is not a rail control.
+  // here. Only the rail's own buttons are touched.
   for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
     b->setChecked(b->property("railIndex").toInt() == index);
   }
   applyRailIcons();
 
-  // The RAIL is always visible — it is the navigation — and so is the song list beside it. Hiding the
-  // sidebar column on other tabs, which is what this did first, removed the only way to switch songs
-  // without first switching back to Songs: the sidebar IS the always-available context, and collapsing it
-  // is the opposite of what a DAW does with its track/file column.
-  //
-  // The SELECTION is what changes: a song list highlighted while you are looking at the MML pane for a
-  // DIFFERENT song would be a lie about what is loaded.
+  const bool loaded = hasSong();
   const bool songsTab = (index == 0);
   const bool mmlTab = (index == mmlTabIndex_);
   const bool instrumentsTab = (index == 1);
   const bool samplesTab = (index == 4);
 
-  // THE SONG LIST IS THE SONGS TAB'S OWN. It used to be a fixed left column shown on every tab, so this
-  // block kept it visible and cleared its selection when the tab changed. Now the pane that holds it is only
-  // on screen when its tab is, so there is nothing to hide — but the SELECTION still has to be cleared when
-  // looking at another tab, or a song stays highlighted while a different one is loaded, which is the same
-  // lie it was before.
-  if (songPanel_ != nullptr && songPanel_->songList() != nullptr) {
-    QListWidget* list = songPanel_->songList();
-    if (list->count() == 0 || !songsTab) list->clearSelection();
-    if (songsTab || list->count() == 0) refreshSongList();
-  }
-
   // Page 0 is always the editor, so the tabs that own no pane of their own (Sequencer) show it rather
   // than a blank region — a blank body would read as "this tab is broken".
   if (mainStack_ != nullptr) {
-    if (instrumentsTab || samplesTab) {
+    if (!loaded) {
+      // No song: no tab exists, and the body is the empty state whatever index was asked for. The
+      // rail buttons were unchecked by `updateLoadedState`; the pane selection stays honest here so
+      // a direct call cannot show an editor with nothing in it.
+      mainStack_->setCurrentWidget(emptyPage_);
+    } else if (instrumentsTab || samplesTab) {
       mainStack_->setCurrentIndex(1);
       // 0 = by program, 1 = by articulation id. The two tabs are the same model read two ways.
       instruments_->setTab(instrumentsTab ? 0 : 1);
@@ -616,8 +606,6 @@ void MainWindow::onRailChanged(int index) {
       mainStack_->setCurrentIndex(0);
     }
   }
-
-  if (songsTab) refreshSongList();
 }
 
 namespace {
@@ -2037,12 +2025,11 @@ void MainWindow::buildUi() {
   rail_ = buildRail();
   bodyLayout->addWidget(rail_);
 
-  // THE FIXED LEFT COLUMN IS GONE. It held the song list on every tab — 210px of body width spent on
-  // something only the Songs tab uses, on a window that has to stay portable to small displays. The list
-  // lives in the Songs tab now (`SongPanel::songList()`), which is where the user asked for it: "I don't
-  // want the file list as a left column thing, I want it as a list in the Song tab".
+  // THE FIXED LEFT COLUMN IS GONE, AND SO IS THE LIST. It held the song list on every tab — 210px of body
+  // width — then the list moved into the Songs tab, and the overhaul moved it out again: the tab describes
+  // the loaded song, and the list is the SongListDialog modal, which opens when a song source is loaded.
   //
-  // Nothing is lost by removing the column: navigating to a song was always a Songs-tab action, and the
+  // Nothing is lost by removing the column: navigating to a song was always an Open action, and the
   // rail is what switches tabs.
 
   // The work area. Page 0 is the editor; the other pages are the panes that need body width.
@@ -2440,15 +2427,11 @@ void MainWindow::buildUi() {
   // shell is that the Songs tab OWNED this panel and the Sequencer tab owned the editor; the port had
   // collapsed both onto the editor.
   songPanel_ = new SongPanel(theme_, mainStack_);
-  // THE SELECTION IS THE CONNECTION. Removing the old left column removed the only
-  // `currentRowChanged` -> `onSongActivated` connect along with it, which would have left a list that
-  // highlights a row and does nothing — worse than no list, because it looks like it worked.
-  if (songPanel_->songList() != nullptr) {
-    connect(songPanel_->songList(), &QListWidget::currentRowChanged, this,
-            &MainWindow::onSongActivated);
-  }
-  // THE SONG'S REVERB ROW. The panel raises the request and the shell owns the write — the same split every
-  // other edit here uses — so the preset cannot be changed by the panel behind the undo stack's back.
+  // THE TWO EDITS THIS PANE CAN ASK FOR. The panel raises the request and the shell owns the write — the
+  // same split every other edit here uses — so the preset cannot be changed by the panel behind the undo
+  // stack's back, and the driver cannot be switched behind the session's. The Open/New connects are gone
+  // with the panel's buttons: the ribbon owns those actions now.
+  // THE SONG'S REVERB ROW.
   connect(songPanel_, &SongPanel::reverbRequested, this, &MainWindow::onReverbPresetChange);
   // THE PIANO KEY'S CLICK IS THE AUDITION. `PianoRollView` emits which key was clicked; the instrument to
   // play is the one IN FORCE AT THE PLAYHEAD, not the track's declared program, because a track changes
@@ -2463,33 +2446,6 @@ void MainWindow::buildUi() {
                                                           {"program", std::to_string(program)}}),
                              3000);
   });
-  connect(songPanel_, &SongPanel::folderRequested, this, [this]() {
-    OpenChoiceDialog choiceDlg(theme_, this);
-    if (choiceDlg.exec() != QDialog::Accepted) return;
-
-    if (choiceDlg.choice() == OpenChoice::Folder) {
-      const QString start = songFolder_.empty() ? QString() : QString::fromStdString(songFolder_.string());
-      const QString chosen = QFileDialog::getExistingDirectory(this, uiText("open.folder"), start);
-      if (chosen.isEmpty()) return;
-      romPath_.clear();
-      romBytes_.clear();
-      snesSongs_.clear();
-      setSongFolder(std::filesystem::path(chosen.toStdString()));
-      refreshSongPanel();
-    } else if (choiceDlg.choice() == OpenChoice::Rom) {
-      const QString start = romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
-      // BOTH HALVES FROM THE CATALOG. This was one English literal, so the SNES ROM picker stayed English in
-      // Japanese mode while the dialog title above it — `open.rom` — was translated (docs/21). The `;;`
-      // separator and the parenthesised wildcards are the native dialog's own format, not words, so they stay
-      // code; only the two descriptions move with the language.
-      const QString filter =
-          QStringLiteral("%1;;%2").arg(uiText("io.filter.snesRom"), uiText("io.filter.allFiles"));
-      const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.rom"), start, filter);
-      if (chosen.isEmpty()) return;
-      openRom(std::filesystem::path(chosen.toStdString()));
-    }
-  });
-  connect(songPanel_, &SongPanel::newSongRequested, this, &MainWindow::openNewSongDialog);
   connect(songPanel_, &SongPanel::driverChangeRequested, this, [this](const QString& id) {
     // The driver is a property of the SESSION, not of the sequence (shell.h says so where driverId_ is
     // declared), so changing it re-seeds nothing — it says which driver this song is being edited under,
@@ -2499,6 +2455,36 @@ void MainWindow::buildUi() {
     refreshSongPanel();
   });
   mainStack_->addWidget(songPanel_);  // index 3
+
+  // ---- the empty-state page: what the body shows when every tab is hidden ----------------
+  //
+  // The old rule kept the Songs tab alive without a song because it was where a song was chosen. The
+  // modal owns that now, so NO tab exists without a song — and a bare stack would be a blank body,
+  // which reads as "this tab is broken". The page says what is missing and names the way in. Both
+  // lines remember their catalog key for the runtime language switch, the same `locKey` walk the Song
+  // panel's labels use.
+  {
+    emptyPage_ = new QWidget(mainStack_);
+    auto* emptyColumn = new QVBoxLayout(emptyPage_);
+    emptyColumn->setContentsMargins(0, 0, 0, 0);
+    emptyColumn->setSpacing(metrics::kPadSmall);
+    // The stretches are what centre the text vertically: the page's one job is to be a readable
+    // placeholder in a body that has nothing else to show.
+    emptyColumn->addStretch(1);
+    emptyLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("song.nothing")), emptyPage_);
+    emptyLabel_->setObjectName(QStringLiteral("emptyStateLabel"));
+    emptyLabel_->setProperty("locKey", QStringLiteral("song.nothing"));
+    emptyLabel_->setAlignment(Qt::AlignHCenter);
+    emptyColumn->addWidget(emptyLabel_);
+    emptyHint_ = new QLabel(QString::fromStdString(akseq::loc::tr("song.nothing.hint")), emptyPage_);
+    emptyHint_->setObjectName(QStringLiteral("emptyStateHint"));
+    emptyHint_->setProperty("locKey", QStringLiteral("song.nothing.hint"));
+    emptyHint_->setAlignment(Qt::AlignHCenter);
+    emptyHint_->setWordWrap(true);
+    emptyColumn->addWidget(emptyHint_);
+    emptyColumn->addStretch(1);
+    mainStack_->addWidget(emptyPage_);  // index 4
+  }
 
   column->addWidget(bodyRow, 1);
   setCentralWidget(central);
@@ -2858,6 +2844,12 @@ void MainWindow::retranslateUi() {
   // everything above already re-worded, this tab still showed "Open…", "New Song…" and "no song is loaded"
   // beside an otherwise Japanese window (docs/21).
   if (songPanel_ != nullptr) songPanel_->retranslate();
+  // THE EMPTY-STATE PAGE. The two labels remember their catalog keys (set where they are built), so the
+  // no-song body follows the language switch like everything else.
+  if (emptyLabel_ != nullptr && emptyHint_ != nullptr) {
+    emptyLabel_->setText(uiText("song.nothing"));
+    emptyHint_->setText(uiText("song.nothing.hint"));
+  }
   // The title-bar controls live in the DragBar, which is defined in this file's anonymous namespace, so the
   // shell reaches it through the same one-callable interface `dragBarSetTitle_` uses.
   if (dragBarRetranslate_) dragBarRetranslate_();
@@ -2878,6 +2870,9 @@ void MainWindow::applyTheme() {
   QString sheet = QStringLiteral(R"(
     QMainWindow, QWidget { background: @window; color: @text; }
     QLabel { color: @dim; }
+    /* THE EMPTY-STATE PAGE, shown when every tab is hidden. The label is the statement, the hint the way in. */
+    #emptyStateLabel { color: @dim; }
+    #emptyStateHint { color: @faint; }
     #iconRail { background: @sidebar; border-right: 1px solid @border; }
     #iconRail QToolButton {
       background: transparent; border: none; border-left: 2px solid transparent;
@@ -3142,7 +3137,7 @@ std::vector<std::string> MainWindow::geometryReport() const {
   }
   // The song list is a child of the Songs panel now, so its geometry is reported relative to that pane
   // rather than to the body — the column it used to sit in no longer exists.
-  add("songList", songPanel_ == nullptr ? nullptr : static_cast<QWidget*>(songPanel_->songList()));
+  add("songPanel", songPanel_);
   add("bodySplit", bodySplit_);
   add("verticalSplit", verticalSplit_);
   add("arrangement", arrangement_);
@@ -3778,7 +3773,6 @@ void MainWindow::onExportWav(double lengthSeconds, double fadeSeconds) {
 }
 
 void MainWindow::onFileOpenRequested() {
-  onRailChanged(0);
   OpenChoiceDialog choiceDlg(theme_, this);
   if (choiceDlg.exec() != QDialog::Accepted) return;
 
@@ -3789,8 +3783,13 @@ void MainWindow::onFileOpenRequested() {
     romPath_.clear();
     romBytes_.clear();
     snesSongs_.clear();
+    romInfo_ = {};
     setSongFolder(std::filesystem::path(chosen.toStdString()));
     refreshSongPanel();
+    // THE LIST IS THE MODAL. Choosing a folder is choosing where the songs are; the picker that used to
+    // sit in the Songs tab opens over it, and the load happens when the user accepts a row there. The
+    // tab itself no longer has a list to fall back to.
+    showSongListDialog(SongListDialog::Mode::Folder);
   } else if (choiceDlg.choice() == OpenChoice::Rom) {
     const QString start = romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
     // The same two catalog halves as the other ROM picker (docs/21).
@@ -4523,31 +4522,24 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     out.push_back(buf);
   };
 
-  // THE INVARIANT CHANGED, and the check changes with it. It used to assert that the rail AND the song list
-  // stayed visible on every tab, because the list lived in a fixed left column. That column is gone — the
-  // list is part of the Songs pane now, so it is visible exactly when the Songs tab is, and asserting the old
-  // rule would demand the very thing the user asked to remove ("I don't want the file list as a left column
-  // thing, I want it as a list in the Song tab").
+  // THE INVARIANT CHANGED AGAIN, and the check changes with it. It used to assert that the rail AND the song
+  // list stayed visible on every tab (the list lived in a fixed left column); then that the list lived on its
+  // own tab. The overhaul moved the list into the SongListDialog modal and hid the Songs tab with the rest,
+  // so what must hold now is: the RAIL is visible whatever the load state, and with no song NO tab exists
+  // while the empty-state page takes the body.
   //
-  // What must NOT regress is the reason the old check existed: a tab change must never leave the user with no
-  // navigation at all. The RAIL is that navigation and it is visible on every tab. The list is therefore
-  // checked for being on the RIGHT tab rather than for being always-present, and reported either way.
-  // ---- THE NO-SONG RULE: only the Songs tab exists, and the rail itself never does. ----
-  //
-  // The user's report was the MML tab crashing with no song loaded, and the fix is that the tabs describing a
-  // sequence are not offered without one. This asserts both halves, because the second is the half that a
-  // careless implementation loses: hiding the tabs must not hide the NAVIGATION. The rail is checked
-  // separately from its buttons for exactly that reason.
+  // What must NOT regress is the reason the old checks existed: a tab change must never leave the user with
+  // no navigation at all, and the no-song body must say so rather than show a blank or an editor with nothing
+  // in it.
+  // ---- THE NO-SONG RULE: no tab exists, the rail does, and the body is the empty state. ----
   {
     updateLoadedState();
     int visibleTabs = 0;
-    int songsVisible = 0;
     if (rail_ != nullptr) {
       for (QToolButton* b : rail_->findChildren<QToolButton*>()) {
         const int i = b->property("railIndex").toInt();
         if (i < 0 || i >= kRailCount) continue;
         if (b->isVisible()) ++visibleTabs;
-        if (i == 0 && b->isVisible()) ++songsVisible;
       }
     }
     const bool railVisible = rail_ != nullptr && rail_->isVisible();
@@ -4556,9 +4548,11 @@ std::vector<std::string> MainWindow::uiSelfTest() {
           railVisible && visibleTabs == kRailCount ? "PASS: a song is loaded, every tab is offered"
                                                    : "FAIL: a tab is missing while a song is loaded");
     } else {
-      say("no song: rail=%d tabs=%d songs=%d %s", railVisible ? 1 : 0, visibleTabs, songsVisible,
-          railVisible && visibleTabs == 1 && songsVisible == 1
-              ? "PASS: only the Songs tab, and the rail is still there"
+      const bool emptyShown = mainStack_ != nullptr && mainStack_->currentWidget() == emptyPage_;
+      say("no song: rail=%d tabs=%d emptyPage=%d %s", railVisible ? 1 : 0, visibleTabs,
+          emptyShown ? 1 : 0,
+          railVisible && visibleTabs == 0 && emptyShown
+              ? "PASS: no tab is offered, the rail is still there, the body says why"
               : "FAIL: the no-song tab policy is wrong");
     }
     // The Instrument pane says so too, rather than showing four empty columns.
@@ -4579,22 +4573,28 @@ std::vector<std::string> MainWindow::uiSelfTest() {
     }
   }
 
+  // The tab loop: the rail must survive every tab change, and each tab must own the page it claims.
+  // With no song, every tab answers the empty-state page instead — that is the policy, not a defect.
   for (int tab = 0; tab < 5; ++tab) {
     onRailChanged(tab);
     const bool railVisible = rail_ != nullptr && rail_->isVisible();
-    const bool listVisible = songPanel_ != nullptr && songPanel_->songList() != nullptr &&
-                             songPanel_->songList()->isVisible();
-    const bool isSongsTab = (tab == 0);
-    const bool listCorrect = (listVisible == isSongsTab);
-    say("tab %d: rail=%d songList=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0,
-        listVisible ? 1 : 0, mainStack_ == nullptr ? -1 : mainStack_->currentIndex(),
-        (railVisible && listCorrect) ? "PASS: navigation reachable, list on its own tab"
-                                     : "FAIL: a tab change lost the navigation");
+    const int page = mainStack_ == nullptr ? -1 : mainStack_->currentIndex();
+    const int expectedPage = hasSong() ? (tab == 1 || tab == 4 ? 1 : tab == mmlTabIndex_ ? 2 : tab == 0 ? 3 : 0)
+                                       : 4;
+    const bool pageCorrect = (page == expectedPage);
+    say("tab %d: rail=%d bodyPage=%d %s", tab + 1, railVisible ? 1 : 0, page,
+        (railVisible && pageCorrect) ? "PASS: navigation reachable, the tab owns its page"
+                                     : "FAIL: a tab change lost the navigation or its page");
   }
 
   // The panes must be at BODY width, not the navigation column. The keyboard is the sharpest instrument
   // for this: at 210px it was 4.0 px per white key, which is a texture rather than a keyboard.
-  if (instruments_ != nullptr) {
+  //
+  // ONLY WITH A SONG. The tabs are hidden without one now — every tab, not just four — so a pane cannot be
+  // made visible to measure it, and measuring a hidden pane reads its 100x30 default. The layout claim this
+  // check makes is about the pane's own layout, which does not change with the load state; the load-state
+  // claim is asserted by the no-song block above.
+  if (instruments_ != nullptr && hasSong()) {
     for (int tab : {1, 4}) {
       onRailChanged(tab);
       const bool visible = instruments_->isVisible();
@@ -4618,16 +4618,19 @@ std::vector<std::string> MainWindow::uiSelfTest() {
   }
 
   // THE SONGS TAB OWNS ITS OWN PANEL. It used to show page 0 — the editor, which is the Sequencer's pane —
-  // so the tab named Songs showed no song information at all. This asserts the page actually swapped AND
-  // that the panel has facts to show, because "the page changed" and "the pane says something" are
-  // different claims and only the second is what the user asked for.
+  // so the tab named Songs showed no song information at all. With a song loaded this asserts the page is
+  // the Song panel AND that the panel has facts to show; with no song the tab does not exist, and the same
+  // navigation lands on the empty state instead — which is the claim, not a failure.
   if (songPanel_ != nullptr) {
     onRailChanged(0);
-    const bool songsPage = mainStack_ != nullptr && mainStack_->currentWidget() == songPanel_;
-    say("songs tab: showsSongPanel=%d %s", songsPage ? 1 : 0,
-        songsPage ? "PASS: the Songs tab is its own pane, not the editor"
-                  : "FAIL: the Songs tab is still showing another tab's pane");
-    say("songs tab content: %s", songPanel_->summary().toStdString().c_str());
+    const QWidget* expected = hasSong() ? static_cast<QWidget*>(songPanel_) : emptyPage_;
+    const bool rightPage = mainStack_ != nullptr && mainStack_->currentWidget() == expected;
+    say("songs tab: shows%s=%d %s", hasSong() ? "SongPanel" : "EmptyState", rightPage ? 1 : 0,
+        rightPage ? "PASS: the navigation lands on the pane the load state names"
+                  : "FAIL: the Songs navigation shows neither the panel nor the empty state");
+    if (hasSong()) {
+      say("songs tab content: %s", songPanel_->summary().toStdString().c_str());
+    }
   }
 
   // THE STATUS BAR CARRIES NO CONTROLS. This block used to find the bottom-right Undo/Redo buttons and
@@ -5115,6 +5118,25 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   if (which == QLatin1String("open")) {
     return new OpenChoiceDialog(theme_, this);
   }
+  if (which == QLatin1String("songlist")) {
+    // THE SONG-LIST MODAL, fed from the session's own source: the ROM's songs when one is open, the
+    // folder's files otherwise. The loaded song is the selected row when there is one, so the shot shows
+    // the state a user returning to the picker would see.
+    const bool romOpen = !snesSongs_.empty() && !romBytes_.empty();
+    auto* dialog = new SongListDialog(
+        theme_, romOpen ? SongListDialog::Mode::Rom : SongListDialog::Mode::Folder, this);
+    if (romOpen) {
+      dialog->setRomSongs(snesSongs_, romInfo_, activeSnesSongIndex_);
+    } else {
+      const std::vector<std::filesystem::path> paths = folderSongPaths();
+      int current = -1;
+      for (std::size_t i = 0; i < paths.size(); ++i) {
+        if (QString::fromStdString(paths[i].string()) == songPath_) current = static_cast<int>(i);
+      }
+      dialog->setFolderSongs(paths, current);
+    }
+    return dialog;
+  }
   if (which == QLatin1String("tempo")) {
     int tpb = std::max(1, seq_.ppqn);
     int num = 4;
@@ -5503,73 +5525,9 @@ std::vector<std::string> MainWindow::editSelfTest() {
 }
 
 void MainWindow::setSongFolder(const std::filesystem::path& folder) {
+  // The folder alone no longer feeds anything visible: the Songs tab has no list to repopulate, and the
+  // modal collects the folder's own files at the moment it opens. So this is a pure setter now.
   songFolder_ = folder;
-  if (railIndex_ == 0) refreshSongList();
-}
-
-void MainWindow::refreshSongList() {
-  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
-  // A ROM being open IS the condition: `openRom` fills `snesSongs_` and `romBytes_` together, and both
-  // are cleared the moment a folder is chosen instead. So this cannot show a stale ROM list beside a
-  // folder's songs.
-  if (!snesSongs_.empty() && !romBytes_.empty()) {
-    populateRomSongList();
-  } else {
-    populateSongList();
-  }
-}
-
-void MainWindow::populateSongList() {
-  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
-  QListWidget* list = songPanel_->songList();
-  list->clear();
-  if (songFolder_.empty()) return;
-
-  std::error_code ec;
-  std::vector<std::filesystem::path> found;
-  for (const auto& entry : std::filesystem::directory_iterator(songFolder_, ec)) {
-    if (!entry.is_regular_file(ec)) continue;
-    // The fixture set is .minipsf; a bare .psf is the same container, so both are listed. The
-    // sidebar shows one entry per song, in the order the filesystem gives, as the Win32 list did.
-    const auto ext = entry.path().extension().string();
-    if (ext == ".minipsf" || ext == ".psf") found.push_back(entry.path());
-  }
-  std::sort(found.begin(), found.end());
-
-  for (const auto& p : found) {
-    auto* item = new QListWidgetItem(QString::fromStdString(p.stem().string()), list);
-    item->setToolTip(QString::fromStdString(p.filename().string()));
-    item->setData(Qt::UserRole, QString::fromStdString(p.string()));
-  }
-  // `status.songlist` — the existing key for this sentence, reached by nothing while this literal stood here
-  // (docs/21).
-  statusBar()->showMessage(uiText("status.songlist", {{"count", std::to_string(found.size())},
-                                                      {"folder", songFolder_.string()}}));
-}
-
-void MainWindow::onSongActivated(int row) {
-  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
-  QListWidget* list = songPanel_->songList();
-  if (row < 0 || row >= list->count()) return;
-
-  if (!snesSongs_.empty() && !romBytes_.empty()) {
-    QString error;
-    if (!openSnesSong(row, &error)) {
-      statusBar()->showMessage(uiText("status.load.failed",
-                                      {{"detail", error.toStdString()}}));
-    }
-    return;
-  }
-
-  const QString path = list->item(row)->data(Qt::UserRole).toString();
-  QString error;
-  if (!openSong(path, &error)) {
-    // The path is a SUBSTITUTION in the catalog sentence, and the em-dash join is the catalog's business
-    // rather than this call site's: `status.load.failed` is one sentence with one hole, so the punctuation
-    // moves with the translation instead of being hardcoded on both sides of a `%1 — %2`.
-    statusBar()->showMessage(uiText("status.load.failed",
-                                    {{"detail", QStringLiteral("%1 — %2").arg(path, error).toStdString()}}));
-  }
 }
 
 void MainWindow::openRom(const std::filesystem::path& romPath) {
@@ -5591,35 +5549,83 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         uiText("status.rom.unsupported", {{"file", romPath.string()}}));
     romBytes_.clear();
     romPath_.clear();
+    romInfo_ = {};
     return;
   }
 
   snesSongs_ = akseq::codec::snes::listSnesSongs(romBytes_);
+  romInfo_ = info;
   driverId_ = "ff4";
-  populateRomSongList();
   statusBar()->showMessage(uiText("status.rom.loaded", {{"title", info.title},
                                                         {"songs", std::to_string(snesSongs_.size())},
                                                         {"file", romPath.filename().string()}}),
                            6000);
+  // THE LIST IS THE MODAL. The songs a ROM holds were poured into the Songs tab's list; they now open
+  // the picker directly, so choosing a song and learning what it is happen in the same place. The
+  // headless check runs suppress this (see `setSuppressModals`) and pick through `openSnesSongForCheck`.
+  if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
 }
 
-void MainWindow::populateRomSongList() {  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return;
-  QListWidget* list = songPanel_->songList();
-  list->clear();
-  for (const auto& song : snesSongs_) {
-    QString label = QStringLiteral("%1: %2")
-                        .arg(song.index, 2, 10, QChar('0'))
-                        .arg(QString::fromStdString(song.title));
-    auto* item = new QListWidgetItem(label, list);
-    // The offset and length are numbers; the WORDS "ROM offset", "length" and "bytes" are not, so the sentence
-    // comes from the catalog with both numbers as substitutions (docs/21). The hex formatting is code and
-    // stays here, because a catalog value is one line and this one carries two formatted numbers.
-    const QString offsetHex = QStringLiteral("%1").arg(song.romOffset, 0, 16);
-    item->setToolTip(uiText("status.rom.offset.hint",
-                            {{"offset", offsetHex.toStdString()},
-                             {"length", std::to_string(song.length)}}));
-    item->setData(Qt::UserRole, song.index);
+std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {
+  std::vector<std::filesystem::path> found;
+  if (songFolder_.empty()) return found;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(songFolder_, ec)) {
+    if (!entry.is_regular_file(ec)) continue;
+    // The fixture set is .minipsf; a bare .psf is the same container, so both are listed — the same rule
+    // the Songs tab's list used.
+    const auto ext = entry.path().extension().string();
+    if (ext == ".minipsf" || ext == ".psf") found.push_back(entry.path());
   }
+  std::sort(found.begin(), found.end());
+  return found;
+}
+
+bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
+  SongListDialog dialog(theme_, mode, this);
+  std::vector<std::filesystem::path> folderPaths;
+  if (mode == SongListDialog::Mode::Folder) {
+    folderPaths = folderSongPaths();
+    // THE LOADED SONG IS THE SELECTED ROW, so a dialog opened over an existing session starts where the
+    // session is rather than pretending nothing was loaded.
+    int current = -1;
+    for (std::size_t i = 0; i < folderPaths.size(); ++i) {
+      if (QString::fromStdString(folderPaths[i].string()) == songPath_) current = static_cast<int>(i);
+    }
+    dialog.setFolderSongs(folderPaths, current);
+  } else {
+    dialog.setRomSongs(snesSongs_, romInfo_, activeSnesSongIndex_);
+  }
+
+  if (dialog.exec() != QDialog::Accepted) return false;
+  const int row = dialog.selectedRow();
+  if (row < 0) return false;
+
+  if (mode == SongListDialog::Mode::Rom) {
+    QString error;
+    if (!openSnesSong(row, &error)) {
+      statusBar()->showMessage(
+          uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      return false;
+    }
+    return true;
+  }
+  if (row >= static_cast<int>(folderPaths.size())) return false;
+  QString error;
+  if (!openSong(QString::fromStdString(folderPaths[static_cast<std::size_t>(row)].string()), &error)) {
+    // The path is a SUBSTITUTION in the catalog sentence, and the em-dash join is the catalog's business
+    // rather than this call site's: `status.load.failed` is one sentence with one hole, so the punctuation
+    // moves with the translation instead of being hardcoded on both sides of a `%1 — %2`.
+    statusBar()->showMessage(
+        uiText("status.load.failed",
+               {{"detail",
+                 QStringLiteral("%1 — %2")
+                     .arg(QString::fromStdString(folderPaths[static_cast<std::size_t>(row)].string()),
+                          error)
+                     .toStdString()}}));
+    return false;
+  }
+  return true;
 }
 
 bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankForThisImport) {
@@ -6481,15 +6487,15 @@ bool MainWindow::storedViewIsFit() { return storedFit_; }
 
 double MainWindow::storedViewPixelsPerTick() { return storedPixelsPerTick_; }
 
-// A SONG CHANGE, for the check that a zoom survives it. `currentRowChanged` is what the user's click
-// reaches, so driving the row drives the same handler — the point of the check is the shipping path, not a
-// private shortcut beside it.
+// A SONG CHANGE, for the check that a zoom survives it. The song folder's files, in the same sorted order
+// the modal lists them, with the Nth loaded through `openSong` — the same path a user's acceptance drives —
+// because the point of the check is the shipping path, not a private shortcut beside it.
 bool MainWindow::openSongByIndexForCheck(int index) {
-  if (songPanel_ == nullptr || songPanel_->songList() == nullptr) return false;
-  QListWidget* list = songPanel_->songList();
-  if (index < 0 || index >= list->count()) return false;
-  list->setCurrentRow(index);
-  return true;
+  if (index < 0) return false;
+  const std::vector<std::filesystem::path> found = folderSongPaths();
+  if (index >= static_cast<int>(found.size())) return false;
+  QString error;
+  return openSong(QString::fromStdString(found[static_cast<std::size_t>(index)].string()), &error);
 }
 
 // ---------------------------------------------------------------------------------------------
