@@ -38,6 +38,7 @@
 #include "akseq/chip/spu_voice.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/play/akao_bank.h"
+#include "akseq/play/timeline_expand.h"
 
 #include <array>
 #include <atomic>
@@ -255,6 +256,12 @@ class Player {
   [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const noexcept {
     return voice < voiceLevels_.size() ? voiceLevels_[voice].load(std::memory_order_relaxed) : 0;
   }
+  [[nodiscard]] std::uint16_t voiceVolLevel(std::size_t voice) const noexcept {
+    return voice < voiceVolLevels_.size() ? voiceVolLevels_[voice].load(std::memory_order_relaxed) : 0;
+  }
+  [[nodiscard]] std::uint16_t voiceFullLevel(std::size_t voice) const noexcept {
+    return voice < voiceFullLevels_.size() ? voiceFullLevels_[voice].load(std::memory_order_relaxed) : 0;
+  }
   // A VOICE'S CURRENT PER-SIDE VOLUME as written into its volume registers, 0..kVolumeUnity.
   //
   // WHY THIS EXISTS. The 0xF6/0xF7 overlay balance is a VOLUME effect, not an envelope one: it rides the
@@ -280,6 +287,18 @@ class Player {
   // describes - which would sound exactly like "the crossfade isn't playing".
   [[nodiscard]] std::uint8_t overlayArticulationOf(std::size_t track) const noexcept {
     return track < overlayProgramOfTrack_.size() ? overlayProgramOfTrack_[track] : 0;
+  }
+
+  // WHICH CHIP VOICE A TRACK'S ALTERNATE VOICE TOOK (0xF8), or kNoAlternateVoice when none.
+  static constexpr std::uint8_t kNoAlternateVoice = 0xFF;
+  [[nodiscard]] std::uint8_t alternateVoiceOf(std::size_t track) const noexcept {
+    return track < alternateVoiceOfTrack_.size() ? alternateVoiceOfTrack_[track] : kNoAlternateVoice;
+  }
+  [[nodiscard]] bool isAlternateOn(std::size_t track) const noexcept {
+    return track < alternateOnOfTrack_.size() ? alternateOnOfTrack_[track] : false;
+  }
+  [[nodiscard]] std::uint8_t primaryVoiceOf(std::size_t track) const noexcept {
+    return track < voiceOfTrack_.size() ? voiceOfTrack_[track] : 0xFF;
   }
 
   // A VOICE'S PITCH, as the register value the chip is playing at.
@@ -351,6 +370,13 @@ class Player {
   };
 
   [[nodiscard]] const std::vector<TempoPoint>& tempoMap() const noexcept { return tempoMap_; }
+  // THE EXPANDED TIMELINE: the song as this player actually renders it, with every counted
+  // `0xC8`..`0xC9` loop unrolled. Published because the EDITOR has to draw the same axis the audio
+  // plays on — the transport, `secondsAtTick` and every cue position are in this time, so a view that
+  // drew `Track::events` directly put its playhead where the notes were not as soon as the song passed
+  // its first repeat. It is the walk's own output rather than a recomputation, so the picture cannot
+  // disagree with the sound about how many times a phrase plays.
+  [[nodiscard]] const ExpandedTimeline& timeline() const noexcept { return timeline_; }
   [[nodiscard]] std::uint64_t frameAtTick(std::int32_t tick) const noexcept;
   [[nodiscard]] std::int32_t tickAtFrame(std::uint64_t frame) const noexcept;
   [[nodiscard]] double secondsAtTick(std::int32_t tick) const noexcept;
@@ -420,6 +446,12 @@ class Player {
   [[nodiscard]] bool reverbBypassed() const noexcept {
     return reverbBypassed_.load(std::memory_order_relaxed);
   }
+  void setReverbSoloed(bool soloed) noexcept {
+    reverbSoloed_.store(soloed, std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool reverbSoloed() const noexcept {
+    return reverbSoloed_.load(std::memory_order_relaxed);
+  }
 
   void releaseAllVoices(double seconds) noexcept {
     ringOutSeconds_.store(seconds, std::memory_order_relaxed);
@@ -477,6 +509,7 @@ class Player {
     // must be applied first or the "on" is undone in the same frame. The synthetic tests missed it
     // because they put the F5 at tick 24, which is a case the song never exercises.
     OverlayOff, OverlayOn, OverlayBalance,
+    AlternateVoiceOff, AlternateVoiceOn,
     NoteOff, NoteOn, Volume, Pan, Tempo,
     // Modulation. Appended rather than inserted: the enum order IS the within-frame application
     // order, and the note ordering above it is deliberate and load-bearing.
@@ -659,6 +692,16 @@ class Player {
   std::vector<std::int32_t> pendingLayerKey_;
   // The voice a pending layer took, so the flush does not have to search twice.
   std::vector<std::uint8_t> pendingLayerVoice_;
+  // ---- THE ALTERNATE VOICE (0xF8 / 0xF9) ---------------------------------------------------------
+  //
+  // A track with 0xF8 in force designates an alternate voice to alternate successive notes so that
+  // the previous note's release tail (specified by the 0xF8 operand) can ring out without being
+  // cut off by the next note. In Tifa's Theme, Track 0 (flute) alternates between Voice 13 and Voice 0.
+  std::vector<std::uint8_t> alternateVoiceOfTrack_;
+  std::vector<bool> alternateOnOfTrack_;
+  std::vector<bool> nextNoteUseAlternateOfTrack_;
+  std::vector<std::uint8_t> alternateReleaseOfTrack_;
+  std::vector<std::uint8_t> lastNoteVoiceOfTrack_;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
   double bpm_ = 120.0;
@@ -779,6 +822,14 @@ class Player {
   std::vector<std::uint16_t> voiceBasePitch_;
   std::vector<std::int32_t> voiceBaseLeft_;
   std::vector<std::int32_t> voiceBaseRight_;
+  // AND THE SAME THREE FOR THE 0xF8 ALTERNATE VOICE. A track with the alternate armed sounds TWO
+  // voices carrying DIFFERENT notes in alternation, so each voice bends from the note IT keyed on:
+  // the Prelude's harp arpeggio (tracks 11-13) collapsed into "every pitch twice" when one shared
+  // base served both. A base pitch of 0 means "this voice has not keyed yet" - the same sentinel
+  // the primary's bases use.
+  std::vector<std::uint16_t> altVoiceBasePitch_;
+  std::vector<std::int32_t> altVoiceBaseLeft_;
+  std::vector<std::int32_t> altVoiceBaseRight_;
   // True while any track is modulating, so the render loop knows it must take small steps. The
   // modulation is applied once per step, and a step of a whole cue-length chunk would be slower than
   // the vibrato it is meant to produce.
@@ -789,6 +840,10 @@ class Player {
   // The song's loop range in ticks, when the sequence has a counted loop. 0/0 means "no loop".
   std::int32_t loopStartTick_ = 0;
   std::int32_t loopEndTick_ = 0;
+  // The unrolled music, built once in `load` and then read-only. Kept because the editor draws this
+  // axis and because the loop-point lookup below resolves byte offsets through it - see the comment
+  // there for the 102a defect that a decoded-tick loop point caused.
+  ExpandedTimeline timeline_;
   std::uint64_t loopStartFrame_ = 0;
   std::uint64_t loopEndFrame_ = 0;
   bool loopEnabled_ = true;
@@ -801,6 +856,8 @@ class Player {
   std::atomic<std::uint32_t> soundingVoices_{0};
   // EACH VOICE'S CURRENT ENVELOPE LEVEL, published with the mask above for the transport's oscillators.
   std::array<std::atomic<std::uint16_t>, 24> voiceLevels_{};
+  std::array<std::atomic<std::uint16_t>, 24> voiceVolLevels_{};
+  std::array<std::atomic<std::uint16_t>, 24> voiceFullLevels_{};
   // The pitch register each voice is playing at, published with the levels. See voicePitch().
   //
   // PLAIN, NOT ATOMIC, unlike voiceLevels_ beside it. A 16-bit pitch that is half-updated would be
@@ -819,6 +876,8 @@ class Player {
   // are the music's instructions and the user's switch has to override them, so the render clears the
   // effect on every chunk while this is set rather than trying to out-order the cue stream.
   std::atomic<bool> reverbBypassed_{false};
+  std::atomic<bool> reverbSoloed_{false};
+  bool songReverbEnabled_ = false;
   // The ring-out, written by the UI thread and applied by the device thread.
   std::atomic<bool> ringOutRequested_{false};
   std::atomic<bool> ringOutActive_{false};

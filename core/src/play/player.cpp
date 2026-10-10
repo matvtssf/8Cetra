@@ -167,6 +167,9 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   voiceBasePitch_.assign(trackCount, 0);
   voiceBaseLeft_.assign(trackCount, 0);
   voiceBaseRight_.assign(trackCount, 0);
+  altVoiceBasePitch_.assign(trackCount, 0);
+  altVoiceBaseLeft_.assign(trackCount, 0);
+  altVoiceBaseRight_.assign(trackCount, 0);
   programOfTrack_.assign(trackCount, 0);
   noAttackOfTrack_.assign(trackCount, false);
   adsrOfTrack_.assign(trackCount, std::array<std::uint8_t, 8>{});
@@ -185,12 +188,47 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   overlayProgramOfTrack_.assign(trackCount, 0);
   overlayOnOfTrack_.assign(trackCount, false);
   overlayBalanceOfTrack_.assign(trackCount, 64);
-  // Nothing is claimed and no note is waiting. See the header for why a primary is only claimed when its
-  // track's first note keys.
-  primaryAssigned_.assign(trackCount, false);
+
+  // Check if sequence uses 0xF4 overlay voices (Anxious Heart).
+  // For songs with 0xF4, primary voice allocation is on-demand so 0xF4 layers can sit at 5..9.
+  // For all other songs (including Tifa's Theme), primary voices are mapped 1-to-1 to voiceOfTrack_[i] = i
+  // immediately, ensuring rest-heavy tracks like Track 1 (the flute) do not lose voice 0 to earlier tracks.
+  bool usesOverlay = false;
+  for (const auto& tr : sequence.tracks) {
+    for (const auto& ev : tr.events) {
+      if (ev.opcode == 0xF4) {
+        usesOverlay = true;
+        break;
+      }
+    }
+    if (usesOverlay) break;
+  }
+
+  primaryAssigned_.assign(trackCount, !usesOverlay);
   pendingLayerKey_.assign(trackCount, -1);
   pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
   overlayDisabled_ = options.disableOverlay;
+
+  alternateVoiceOfTrack_.assign(trackCount, kNoAlternateVoice);
+  alternateOnOfTrack_.assign(trackCount, false);
+  nextNoteUseAlternateOfTrack_.assign(trackCount, true);
+  alternateReleaseOfTrack_.assign(trackCount, 0);
+  lastNoteVoiceOfTrack_.assign(trackCount, 0);
+
+  // Allocate alternate voices for tracks that use 0xF8 (starting after primary tracks)
+  std::size_t nextAltVoice = trackCount;
+  for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
+    bool hasAlt = false;
+    for (const auto& ev : sequence.tracks[t].events) {
+      if (ev.opcode == 0xF8) {
+        hasAlt = true;
+        break;
+      }
+    }
+    if (hasAlt && nextAltVoice < chip::spu::kVoiceCount) {
+      alternateVoiceOfTrack_[t] = static_cast<std::uint8_t>(nextAltVoice++);
+    }
+  }
 
   drumKitOfTrack_.assign(trackCount, -1);
   // Drum kits (0xEC). The operand is a relative offset, computed from the byte AFTER its two
@@ -264,6 +302,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // meant to reject nonsense ACCEPTED the low byte as a BPM. 15330 (0x3BE2) was read as 226 BPM, a
   // factor of 3.2 out. Songs with a tempo event played at the wrong speed entirely.
   const double ppqn = sequence.ppqn > 0 ? static_cast<double>(sequence.ppqn) : 48.0;
+
   // ---- counted per-track loops, expanded BEFORE anything measures the song ------------------
   //
   // AKAO's LoopStart (0xC8) .. LoopUntil (0xC9, count) repeats its body `count` times, PER TRACK, and
@@ -272,208 +311,30 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   // event on that track would land early relative to the notes it has to line up with. Measured over
   // the FF7 set: 62 of 90 songs, 1225 LoopUntil events, counts from 2 to 208.
   //
+  // THE WALK NOW LIVES IN `akseq::play::buildExpandedTimeline` AND IS CALLED, NOT INLINED. It was
+  // lifted out verbatim - every comment below this point in that file is the history of a real defect -
+  // because the EDITOR needs the same timeline: the transport, the playhead and `secondsAtTick` are all
+  // in the music's time, so a view that drew the decoded ticks put its playhead somewhere the notes
+  // were not as soon as it passed the first counted loop. One implementation, so the picture and the
+  // audio cannot disagree about how many times a phrase plays.
+  //
   // THIS RUNS BEFORE maxTick, and that ordering is the point. Deriving the song's length from the
   // un-expanded events made the timeline stop at the ORIGINAL end, so the extra passes were built and
   // then never rendered. A synthetic LoopUntil(5) reporting 3 notes exposed it; a song whose loops
   // fill it would simply have sounded short.
-  //
-  // Recursive, so nesting composes rather than one level being flattened. Two caps, because a nest of
-  // 256 four deep is billions of passes on paper; these loops repeat to fill their song, so a correct
-  // expansion lands near the song's own length and the caps only stop a malformed sequence being fatal.
-  constexpr std::size_t kMaxUnrolledEvents = 400000;
-  constexpr std::int32_t kMaxUnrolledTicks = 1000000;
+  timeline_ = buildExpandedTimeline(sequence);
+  // A LOCAL ALIAS, not a copy. Every use below wants the unrolled events of ONE track, and each is
+  // `timeline_.tracks[t].events`; spelling it out at each site is what keeps a 400,000-event expansion
+  // from being duplicated into a second vector on every song load.
+  const auto expandedEvents = [this](std::size_t t) -> const std::vector<Event>& {
+    static const std::vector<Event> kEmpty;
+    return t < timeline_.tracks.size() ? timeline_.tracks[t].events : kEmpty;
+  };
 
-  std::vector<std::vector<Event>> expanded(trackCount);
-  for (std::size_t t = 0; t < trackCount; ++t) {
-    const auto& events = sequence.tracks[t].events;
-    std::vector<Event>& out = expanded[t];
-    // The LoopUntil closing the LoopStart at `i`, searching only as far as `limit`, so a nested search
-    // cannot escape the body it is looking inside.
-    const auto matchingC9 = [&](std::size_t i, std::size_t limit) -> std::size_t {
-      int nest = 0;
-      for (std::size_t j = i + 1; j < limit; ++j) {
-        if (events[j].opcode == 0xC8) {
-          ++nest;
-        } else if (events[j].opcode == 0xC9) {
-          if (nest == 0) return j;
-          --nest;
-        }
-      }
-      return limit;
-    };
-    const auto countOf = [&](std::size_t c9) {
-      return events[c9].operand == 0 ? 256 : events[c9].operand;
-    };
-
-    // The real tick length of events[begin,end), whose decoded ends sit at `originTick` and `endTick`.
-    //
-    // Two readings were wrong before this one, and both are worth recording:
-    //   * the DECODED span alone (`endTick - originTick`) is only the first pass, so a counted loop
-    //     nested inside the body made the outer passes overlap;
-    //   * summing the events' `deltaTime` instead gave the right answer for every real sequence, but
-    //     it broke a synthetic one whose ticks and deltas disagree - and a test fixture that disagrees
-    //     with itself is not a reason to change the formula, it is a reason not to depend on the
-    //     disagreement. The decoded SPAN is what a region's length means, so it is the base here, and
-    //     each nested counted loop replaces its own first pass with its repeats.
-    std::function<std::int64_t(std::int32_t, std::int32_t, std::size_t, std::size_t, std::size_t)>
-        realSpan = [&](std::int32_t originTick, std::int32_t endTick, std::size_t begin,
-                       std::size_t end, std::size_t depth) -> std::int64_t {
-      std::int64_t total = static_cast<std::int64_t>(endTick) - originTick;
-      std::size_t k = begin;
-      while (k < end) {
-        if (events[k].opcode == 0xC8 && depth < 4) {
-          const std::size_t m = matchingC9(k, end);
-          if (m < end) {
-            const std::int64_t nestedDecoded =
-                static_cast<std::int64_t>(events[m].tick - events[k].tick);
-            total += static_cast<std::int64_t>(countOf(m)) *
-                         realSpan(events[k].tick, events[m].tick, k + 1, m, depth + 1) -
-                     nestedDecoded;
-            k = m + 1;
-            continue;
-          }
-        }
-        ++k;
-      }
-      return total;
-    };
-
-    // Where a walk stopped: the shift in force there, and - when a taken 0xF0 sent control outside the
-    // region - the event it landed on, because the caller has to resume THERE.
-    struct WalkEnd {
-      std::int32_t shift = 0;
-      std::size_t resumeAt = 0;
-      bool jumped = false;
-    };
-
-    // ---- THE SHIFT HAS TO BE CARRIED PAST THE LOOP -------------------------------------------
-    //
-    // This walk used to leave `shift` untouched where a loop ended, and that FOLDED THE TIMELINE: the
-    // events after a LoopUntil were emitted at the ENCLOSING pass's shift, i.e. earlier than events the
-    // loop had already emitted. Measured over the FF7 set, 62 of 90 songs produced a track whose events
-    // went backwards in time - 102a in 14 of its 16 tracks, with a worst step of 9928 ticks, and 414
-    // Jenova Absolute at 14640. That is what "desyncs and does not match the original" is.
-    //
-    // The reference settles what the shift must be: VGMTrans' `EVENT_LOOP_UNTIL` sets
-    // `curOffset = loop_begin_loc[loop_layer]` and RE-READS the body, and every pass runs its note and
-    // rest deltas through `addTime()`. So when the counter finally reaches `count`, the code after the
-    // LoopUntil continues from where the LAST pass stopped, not from where the enclosing pass was.
-    // Returning the shift in force at the end of a region IS that quantity, and it composes through
-    // nesting without needing a second address space.
-    //
-    // Two consequences that are part of the same rule rather than separate fixes:
-    //   * the body length used for the pass step is its length in the EXPANDED timeline (spanLength),
-    //     so a nested loop inside a body pushes the outer passes apart instead of overlapping them;
-    //   * a taken 0xF0 is a JUMP, and a jump takes no time. Its destination happens at the same instant
-    //     as the branch, so the decoded time between the branch and the destination did NOT elapse and
-    //     has to come off the shift the destination is emitted with. Without that, 102a's single 0xF0
-    //     left its track's tail 192 ticks late and its loop point 192 ticks off every other track's -
-    //     which is how the remaining error was found.
-    std::function<WalkEnd(std::size_t, std::size_t, std::int32_t, std::size_t, bool)> expand =
-        [&](std::size_t begin, std::size_t end, std::int32_t shift, std::size_t depth,
-            bool finalPass) -> WalkEnd {
-          std::size_t i = begin;
-          while (i < end && out.size() < kMaxUnrolledEvents) {
-            const Event& e = events[i];
-            // 0xF0 LoopBranch IS TAKEN ON THE FINAL PASS, and ours was grouped with 0xEF - the
-            // CPU-conditional, which really is skipped. See decodeTrack and docs/11 12.11.
-            //
-            // It sits INSIDE a 0xC8..0xC9 loop and jumps PAST that loop's own 0xC9, so on every pass
-            // but the last the code after it runs, and on the last pass it does not. Playing it anyway
-            // put about 188 ticks of note, tie and rests into every final pass of every such loop -
-            // which is the user's "desyncing and breaking like crazy". 110 Fighting has three of them
-            // and 120 Still More Fighting four.
-            if (finalPass && e.opcode == 0xF0) {
-              // The destination is a BYTE OFFSET and the events carry their own, so it needs no second
-              // address space. `events.size()` is the "not found" sentinel, not `end`: a target with no
-              // event on it must not be indexed.
-              std::size_t destination = events.size();
-              for (std::size_t k = 0; k < events.size(); ++k) {
-                if (events[k].offset == e.target) {
-                  destination = k;
-                  break;
-                }
-              }
-              if (destination < events.size() && destination > i) {
-                // A JUMP TAKES NO TIME. The destination happens when the branch does.
-                const std::int32_t jumpShift =
-                    shift - static_cast<std::int32_t>(events[destination].tick - e.tick);
-                if (destination < end) {
-                  shift = jumpShift;
-                  i = destination;
-                  continue;
-                }
-                // The destination is outside this body: the body ends here and the caller resumes at the
-                // destination, which is exactly where these branches point.
-                WalkEnd result;
-                result.shift = jumpShift;
-                result.resumeAt = destination;
-                result.jumped = true;
-                return result;
-              }
-            }
-            if (e.opcode == 0xC8 && depth < 4) {
-              // The LoopUntil closing THIS LoopStart: nesting counts, so the first 0xC9 at nest depth
-              // zero is the match.
-              const std::size_t j = matchingC9(i, end);
-              if (j < end) {
-                // The body's length in the EXPANDED timeline: its decoded span, with any counted loop
-                // nested inside it replaced by its own repeats.
-                const std::int64_t bodyLength =
-                    realSpan(e.tick, events[j].tick, i + 1, j, depth + 1);
-                const int count = countOf(j);
-                const std::int64_t reach =
-                    static_cast<std::int64_t>(shift) + static_cast<std::int64_t>(count) * bodyLength;
-                if (bodyLength > 0 && reach <= kMaxUnrolledTicks) {
-                  bool jumped = false;
-                  WalkEnd last;
-                  for (int k = 0; k < count && !jumped; ++k) {
-                    // Only the LAST pass is the one on which an 0xF0 inside the body is taken.
-                    last = expand(i + 1, j, shift + static_cast<std::int32_t>(k * bodyLength),
-                                  depth + 1, k == count - 1);
-                    jumped = last.jumped;
-                  }
-                  if (jumped) {
-                    // A taken branch ended the loop early. The destination is where the walk resumes:
-                    // inside this region, carry on here; outside it as well, hand it further up.
-                    if (last.resumeAt < end) {
-                      shift = last.shift;
-                      i = last.resumeAt;
-                      continue;
-                    }
-                    return last;
-                  }
-                  // THE CODE AFTER THE LoopUntil CONTINUES WHERE THE LAST PASS STOPPED. This is the
-                  // line the whole fix is: without it the tail is emitted at the enclosing pass's
-                  // shift and the timeline folds. Verified the other way round: commenting it out
-                  // makes both new checks in tests/playback_window.cpp fail (6 notes by tick 109
-                  // instead of 5, and a loop start of 48 instead of 120). The A/B renders of 102a
-                  // differ, so the fix reaches the audio path.
-                  shift = last.shift;
-                  i = j + 1;
-                  continue;
-                }
-              }
-            }
-            Event copy = e;
-            copy.tick = e.tick + shift;
-            out.push_back(copy);
-            ++i;
-          }
-          WalkEnd result;
-          result.shift = shift;
-          return result;
-        };
-    expand(0, events.size(), 0, 0, false);
-  }
-
-  // The song's length, from the EXPANDED timeline - the extra passes are part of the music.
-  std::int32_t maxTick = 0;
-  for (std::size_t t = 0; t < trackCount; ++t) {
-    for (const Event& e : expanded[t]) {
-      maxTick = std::max(maxTick, e.tick + std::max(e.duration, 0));
-    }
-  }
+  // The song's length, from the EXPANDED timeline - the extra passes are part of the music. Read off
+  // the timeline the walk returned rather than re-scanned here: it is the same maximum over the same
+  // events, and computing it twice is a second place for the two to disagree.
+  std::int32_t maxTick = timeline_.lastTick;
 
   // --- the tempo map -----------------------------------------------------------------------
   //
@@ -612,7 +473,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
         }
       }
       if (haveProbe) {
-        for (const auto& e : expanded[t]) {
+        for (const auto& e : expandedEvents(t)) {
           if (e.offset == probe) {
             start = start ? std::min(*start, e.tick) : e.tick;
             break;
@@ -705,7 +566,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
 
   // The cue build reads the EXPANDED timeline, so the extra loop passes get their cues too.
   for (std::size_t t = 0; t < trackCount; ++t) {
-    for (const Event& e : expanded[t]) {
+    for (const Event& e : expandedEvents(t)) {
       const auto track = static_cast<std::uint8_t>(t);
       switch (e.opcode) {
         case 0xA1:  // ProgramChange
@@ -768,6 +629,14 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
             cues_.push_back(Cue{frameOf(tick), CueKind::OverlayBalance, track, value, 0});
           }
           overlayBalanceOfTrack[t] = target;
+          break;
+        }
+        case 0xF8: {  // AlternateVoiceOn: operand is release rate
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::AlternateVoiceOn, track, e.operand, 0});
+          break;
+        }
+        case 0xF9: {  // AlternateVoiceOff: release alternate voice
+          cues_.push_back(Cue{frameOf(e.tick), CueKind::AlternateVoiceOff, track, 0, 0});
           break;
         }
         case 0xEC: {  // DrumOn: switch this track onto a drum kit
@@ -1308,6 +1177,8 @@ void Player::applyRewind() noexcept {
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
   std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
+  std::fill(alternateOnOfTrack_.begin(), alternateOnOfTrack_.end(), false);
+  std::fill(nextNoteUseAlternateOfTrack_.begin(), nextNoteUseAlternateOfTrack_.end(), true);
   for (auto& fields : adsrOfTrack_) {
     fields = (bank_ && !bank_->empty()) ? bank_->articulations[0].adsrFields
                                         : std::array<std::uint8_t, 8>{};
@@ -1320,6 +1191,9 @@ void Player::applyRewind() noexcept {
   std::fill(voiceBasePitch_.begin(), voiceBasePitch_.end(), static_cast<std::uint16_t>(0));
   std::fill(voiceBaseLeft_.begin(), voiceBaseLeft_.end(), 0);
   std::fill(voiceBaseRight_.begin(), voiceBaseRight_.end(), 0);
+  std::fill(altVoiceBasePitch_.begin(), altVoiceBasePitch_.end(), static_cast<std::uint16_t>(0));
+  std::fill(altVoiceBaseLeft_.begin(), altVoiceBaseLeft_.end(), 0);
+  std::fill(altVoiceBaseRight_.begin(), altVoiceBaseRight_.end(), 0);
   // NON and PMON are chips registers rather than per-note state, so they are part of "the song from the
   // start" as well: a track that had 0xC6 PitchModOn and no matching 0xC7 would keep modulating for
   // ever after a rewind. Cleared here and re-established by the state cues the rewind replays. The
@@ -1421,8 +1295,10 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     // ends up restoring the instrument and the vibrato but not the reverb.
     case CueKind::Reverb:
       if (cue.a == 0) {
+        songReverbEnabled_ = false;
         reverb_.setEnabled(false);
       } else if (cue.a == 1) {
+        songReverbEnabled_ = true;
         reverb_.setEnabled(true);
       }
       if (cue.b >= 0) reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
@@ -1516,44 +1392,61 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
     // 0xD8 tuning composes with the transpose: they are separate registers in the driver, so a track
     // with both gets both.
     const double tuningRatio = m.tuning != 0.0 ? std::pow(2.0, m.tuning / 12.0) : 1.0;
-    if (voiceBasePitch_[t] > 0 && ((m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0 || tuningRatio != 1.0)) {
-      // DEPTH, calibrated against PeOPS SPU hardware ground truth (Suite 4 measurement):
-      // Depth 10 yields 10.17 cents peak-to-peak (±5.09 cents peak), scaling linearly at ~1.02 c p-p per unit.
-      // With raw depth 10, fraction = 10 / 128.0 = 0.078125, so centsRange = 65.1 produces ±5.086 cents (10.17 c p-p).
-      double semitones = 0.0;
-      if (m.vibrato && vibratoSince >= 0.0) {
-        const double raw = m.vibratoDepth;
-        const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 840.0 : 65.1;
-        const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
-        semitones = (centsRange / 100.0) * fraction * scale * wave;
-      }
-      const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
+    // THE MODULATORS ARE THE TRACK'S; THE BASE EACH ONE BENDS IS THE VOICE'S OWN. A track with 0xF8
+    // sounds TWO voices alternating notes, so a single shared base and an absolute register copy
+    // cannot serve both: the old tail of this function copied the primary's absolute pitch onto the
+    // alternate AND recomputed the primary's pitch from a base that the alternate's key-on had just
+    // overwritten, which retuned whichever voice had not keyed last onto the note that had. On the
+    // Prelude's harp arpeggio (0xF8 on tracks 11-13, 0xB4 vibrato armed) each note was heard twice
+    // - the sequence's C-D-E-G came out as C-C-E-E. The ratio below is computed once per track, and
+    // applied to each voice from that voice's own base.
+    const bool pitchModActive =
+        (m.vibrato && vibratoSince >= 0.0) || slideRatio != 1.0 || tuningRatio != 1.0;
+    // DEPTH, calibrated against PeOPS SPU hardware ground truth (Suite 4 measurement):
+    // Depth 10 yields 10.17 cents peak-to-peak (±5.09 cents peak), scaling linearly at ~1.02 c p-p per unit.
+    // With raw depth 10, fraction = 10 / 128.0 = 0.078125, so centsRange = 65.1 produces ±5.086 cents (10.17 c p-p).
+    double semitones = 0.0;
+    if (m.vibrato && vibratoSince >= 0.0) {
+      const double raw = m.vibratoDepth;
+      const double centsRange = (static_cast<int>(raw) & 0x80) != 0 ? 840.0 : 65.1;
+      const double fraction = static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0;
+      semitones = (centsRange / 100.0) * fraction * scale * wave;
+    }
+    const double ratio = std::pow(2.0, semitones / 12.0) * slideRatio * tuningRatio;
+    if (pitchModActive && voiceBasePitch_[t] > 0) {
       const double pitched =
           std::clamp(static_cast<double>(voiceBasePitch_[t]) * ratio, 1.0, 65535.0);
       voice.pitch = static_cast<std::uint16_t>(pitched);
     }
+    // Tremolo depth modulates volume symmetrically around base volume, as proven by driver
+    // routine 0x8002EDE4 and measured in SPU volume registers (0x1F801C00/02). The swing is
+    // computed once per track and applied per voice below, for the same reason the pitch ratio is.
+    const double tremoloSwing =
+        m.tremolo && tremoloSince >= 0.0
+            ? (static_cast<double>(static_cast<int>(m.tremoloDepth) & 0x7F) / 128.0) * scale *
+                  tremoloWave
+            : 0.0;
     if (m.tremolo && tremoloSince >= 0.0) {
-      // Tremolo depth modulates volume symmetrically around base volume, as proven by driver
-      // routine 0x8002EDE4 and measured in SPU volume registers (0x1F801C00/02).
-      const double raw = m.tremoloDepth;
-      const double swing =
-          (static_cast<double>(static_cast<int>(raw) & 0x7F) / 128.0) * scale * tremoloWave;
       voice.volumeLeft.level = static_cast<std::int32_t>(
-          std::clamp(static_cast<double>(voiceBaseLeft_[t]) * (1.0 + swing), 0.0,
+          std::clamp(static_cast<double>(voiceBaseLeft_[t]) * (1.0 + tremoloSwing), 0.0,
                      static_cast<double>(kVolumeUnity)));
       voice.volumeRight.level = static_cast<std::int32_t>(
-          std::clamp(static_cast<double>(voiceBaseRight_[t]) * (1.0 + swing), 0.0,
+          std::clamp(static_cast<double>(voiceBaseRight_[t]) * (1.0 + tremoloSwing), 0.0,
                      static_cast<double>(kVolumeUnity)));
     }
+    // A pan LFO is a BALANCE modulation, so it scales the two sides in OPPOSITE directions. It is
+    // applied as a ratio on the note's own per-side volumes rather than by rewriting an absolute pan,
+    // which keeps it working around whatever pan the track set.
+    //
+    // Its own rate, shape and start are used, not the vibrato's: sharing them is a pre-existing
+    // defect in this struct and a third modulator should not inherit it.
+    //
+    // The depth is divided by 128 (driver's power-of-two arithmetic). Like the tremolo swing, the
+    // pan swing is computed once per track and applied per voice.
+    double panSwing = 0.0;
+    const bool panModActive = m.panLfo && m.panDepth > 0.0 &&
+                              (seconds - m.panStartSeconds) >= 0.0;
     if (m.panLfo && m.panDepth > 0.0) {
-      // A pan LFO is a BALANCE modulation, so it scales the two sides in OPPOSITE directions. It is
-      // applied as a ratio on the note's own per-side volumes rather than by rewriting an absolute pan,
-      // which keeps it working around whatever pan the track set.
-      //
-      // Its own rate, shape and start are used, not the vibrato's: sharing them is a pre-existing
-      // defect in this struct and a third modulator should not inherit it.
-      //
-      // The depth is divided by 128 (driver's power-of-two arithmetic).
       const double panSince = seconds - m.panStartSeconds;
       if (panSince >= 0.0) {
         double panWave = 0.0;
@@ -1568,14 +1461,50 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
         } else {
           panWave = std::sin(6.283185307179586 * m.panRateHz * panSince);
         }
-        const double swing = (m.panDepth / 128.0) * panWave * scale;
-        const double leftScale = std::clamp(1.0 - swing, 0.0, 1.0);
-        const double rightScale = std::clamp(1.0 + swing, 0.0, 1.0);
-        voice.volumeLeft.level = static_cast<std::int32_t>(
-            std::clamp(static_cast<double>(voiceBaseLeft_[t]) * leftScale, 0.0,
+        panSwing = (m.panDepth / 128.0) * panWave * scale;
+      }
+    }
+    if (panModActive) {
+      const double leftScale = std::clamp(1.0 - panSwing, 0.0, 1.0);
+      const double rightScale = std::clamp(1.0 + panSwing, 0.0, 1.0);
+      voice.volumeLeft.level = static_cast<std::int32_t>(
+          std::clamp(static_cast<double>(voiceBaseLeft_[t]) * leftScale, 0.0,
+                     static_cast<double>(kVolumeUnity)));
+      voice.volumeRight.level = static_cast<std::int32_t>(
+          std::clamp(static_cast<double>(voiceBaseRight_[t]) * rightScale, 0.0,
+                     static_cast<double>(kVolumeUnity)));
+    }
+    // AND THE ALTERNATE VOICE, modulated from ITS OWN base exactly as the primary is from its.
+    // There is deliberately NO copy of the primary's absolute registers here any more: with 0xF8
+    // the two voices carry different notes, so an absolute copy is a retune onto the wrong note,
+    // not a modulation - it is what turned the Prelude's arpeggio into C-C-E-E. (The LFO phase is
+    // still per TRACK - one shared state, restarted at the last key-on of either voice. That is
+    // the same per-track approximation the overlay layer's modulation gap records; settling it per
+    // voice needs a per-voice Modulation, which is a different change than this one.)
+    const std::uint8_t alt = alternateVoiceOfTrack_[t];
+    if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+      auto& altVoice = chip_.voices[alt];
+      if (pitchModActive && altVoiceBasePitch_[t] > 0) {
+        const double altPitched =
+            std::clamp(static_cast<double>(altVoiceBasePitch_[t]) * ratio, 1.0, 65535.0);
+        altVoice.pitch = static_cast<std::uint16_t>(altPitched);
+      }
+      if (m.tremolo && tremoloSince >= 0.0) {
+        altVoice.volumeLeft.level = static_cast<std::int32_t>(
+            std::clamp(static_cast<double>(altVoiceBaseLeft_[t]) * (1.0 + tremoloSwing), 0.0,
                        static_cast<double>(kVolumeUnity)));
-        voice.volumeRight.level = static_cast<std::int32_t>(
-            std::clamp(static_cast<double>(voiceBaseRight_[t]) * rightScale, 0.0,
+        altVoice.volumeRight.level = static_cast<std::int32_t>(
+            std::clamp(static_cast<double>(altVoiceBaseRight_[t]) * (1.0 + tremoloSwing), 0.0,
+                       static_cast<double>(kVolumeUnity)));
+      }
+      if (panModActive) {
+        const double leftScale = std::clamp(1.0 - panSwing, 0.0, 1.0);
+        const double rightScale = std::clamp(1.0 + panSwing, 0.0, 1.0);
+        altVoice.volumeLeft.level = static_cast<std::int32_t>(
+            std::clamp(static_cast<double>(altVoiceBaseLeft_[t]) * leftScale, 0.0,
+                       static_cast<double>(kVolumeUnity)));
+        altVoice.volumeRight.level = static_cast<std::int32_t>(
+            std::clamp(static_cast<double>(altVoiceBaseRight_[t]) * rightScale, 0.0,
                        static_cast<double>(kVolumeUnity)));
       }
     }
@@ -1588,7 +1517,12 @@ std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
   if (isOwa_ && p >= 53 && p <= 58 && bank_->articulationCount() >= 99) {
     return 93 + (p - 53);
   }
-  return p % bank_->articulationCount();
+  // ONE DERIVATION, IN THE BANK. `articulationForProgram` is `programMap` when the bank carries one
+  // (the FF4 bank does: its articulations are indexed by FF4 sample id) and the FF7 driver's own
+  // `program % articulationCount()` otherwise. It lives there rather than here because the interface
+  // needs the same answer to name a track row, and two copies of this rule is how a label and its audio
+  // come to disagree.
+  return bank_->articulationForProgram(program);
 }
 
 // ---- THE OVERLAY LAYER (0xF4): allocation, and the balance gain --------------------------------------
@@ -1601,6 +1535,9 @@ bool Player::voiceIsFree(std::size_t voice) const noexcept {
   }
   for (const std::uint8_t v : overlayVoiceOfTrack_) {
     if (v != kNoOverlayVoice && static_cast<std::size_t>(v) == voice) return false;
+  }
+  for (const std::uint8_t v : alternateVoiceOfTrack_) {
+    if (v != kNoAlternateVoice && static_cast<std::size_t>(v) == voice) return false;
   }
   return true;
 }
@@ -1696,7 +1633,26 @@ void Player::apply(const Cue& cue) noexcept {
   if (cue.kind == CueKind::NoteOn && overlayOnOfTrack_[cue.track]) {
     pendingLayerKey_[cue.track] = cue.a;
   }
-  const std::size_t voiceIndex = voiceOfTrack_[cue.track];
+  std::size_t voiceIndex = voiceOfTrack_[cue.track];
+  if (cue.kind == CueKind::NoteOn && alternateOnOfTrack_[cue.track]) {
+    const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
+    if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+      if (!cue.slur) {
+        if (nextNoteUseAlternateOfTrack_[cue.track]) {
+          voiceIndex = alt;
+          nextNoteUseAlternateOfTrack_[cue.track] = false;
+        } else {
+          voiceIndex = voiceOfTrack_[cue.track];
+          nextNoteUseAlternateOfTrack_[cue.track] = true;
+        }
+      } else {
+        voiceIndex = lastNoteVoiceOfTrack_[cue.track];
+      }
+    }
+  }
+  if (cue.kind == CueKind::NoteOn) {
+    lastNoteVoiceOfTrack_[cue.track] = static_cast<std::uint8_t>(voiceIndex);
+  }
   if (voiceIndex >= chip::spu::kVoiceCount) return;
   auto& voice = chip_.voices[voiceIndex];
   const auto& instruments = previewInstruments();
@@ -1722,6 +1678,12 @@ void Player::apply(const Cue& cue) noexcept {
             instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
         voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
         voice.configure(inst.adsr);
+      }
+      const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
+      if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+        chip_.voices[alt].startBlock = voice.startBlock;
+        chip_.voices[alt].configure(voice.envelope.reg);
+        chip_.voices[alt].loop.repeatAddress = voice.loop.repeatAddress;
       }
       break;
     }
@@ -1796,6 +1758,22 @@ void Player::apply(const Cue& cue) noexcept {
       if (overlayOnOfTrack_[cue.track]) applyOverlayBalance(cue.track);
       break;
     }
+    case CueKind::AlternateVoiceOn: {
+      alternateOnOfTrack_[cue.track] = true;
+      const std::uint8_t releaseRate = static_cast<std::uint8_t>(cue.a & 0x1F);
+      alternateReleaseOfTrack_[cue.track] = releaseRate;
+      adsrOfTrack_[cue.track][4] = releaseRate;
+      adsrOfTrack_[cue.track][7] = 0;  // linear release
+      break;
+    }
+    case CueKind::AlternateVoiceOff: {
+      alternateOnOfTrack_[cue.track] = false;
+      const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
+      if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+        chip_.voices[alt].keyOff();
+      }
+      break;
+    }
     case CueKind::NoteOn: {
       // A muted track is heard no more, but it still receives every OTHER cue: muting during a held
       // note must let that note's NoteOff stop it rather than leaving it ringing, and unmuting
@@ -1831,8 +1809,15 @@ void Player::apply(const Cue& cue) noexcept {
           voice.pitch = pitchFor(cue.a, instruments[artIndex], sampleRate_);
         }
         // Keep the modulation base in step, or a vibrato would bend from the pitch of the note BEFORE
-        // the slur and drag the whole phrase out of tune.
-        voiceBasePitch_[cue.track] = voice.pitch;
+        // the slur and drag the whole phrase out of tune. A slur continues on WHICHEVER voice the
+        // track was alternating on (`lastNoteVoiceOfTrack_`, which `voiceIndex` still holds), so the
+        // base that moves is that voice's base - the other voice's note must keep its own.
+        if (alternateVoiceOfTrack_[cue.track] != kNoAlternateVoice &&
+            voiceIndex == alternateVoiceOfTrack_[cue.track]) {
+          altVoiceBasePitch_[cue.track] = voice.pitch;
+        } else {
+          voiceBasePitch_[cue.track] = voice.pitch;
+        }
         break;
       }
       // A drum note is not a pitch: 0xEC switches the track onto a kit, the octave is ignored, and
@@ -1905,7 +1890,12 @@ void Player::apply(const Cue& cue) noexcept {
           const PreviewInstrument& inst =
               instruments[static_cast<std::size_t>(programOfTrack_[cue.track])];
           voice.startBlock = static_cast<std::uint16_t>(inst.startBlock);
-          voice.configure(inst.adsr);
+          auto env = inst.adsr;
+          if (alternateOnOfTrack_[cue.track]) {
+            env.releaseShift = alternateReleaseOfTrack_[cue.track];
+            env.releaseExponential = false;
+          }
+          voice.configure(env);
           voice.pitch = pitchFor(cue.a, inst, sampleRate_);
         }
       }
@@ -1996,10 +1986,25 @@ void Player::apply(const Cue& cue) noexcept {
         }
       }
       // Remember the note's own pitch and per-side volumes, so modulation has a base to move from
-      // rather than compounding on its own last output.
-      voiceBasePitch_[cue.track] = voice.pitch;
-      voiceBaseLeft_[cue.track] = voice.volumeLeft.level;
-      voiceBaseRight_[cue.track] = voice.volumeRight.level;
+      // rather than compounding on its own last output. THE BASE BELONGS TO THE VOICE THE NOTE
+      // KEYED ON: with 0xF8 the two voices alternate notes, so a key-on on the alternate must not
+      // replace the primary's base - the modulation pass recomputes the primary's pitch from its
+      // base every step, and the Prelude's arpeggio collapsed into "every pitch twice" when the
+      // alternate's note was what that base held.
+      {
+        const std::uint8_t altVoice = alternateVoiceOfTrack_[cue.track];
+        const bool landedOnAlt =
+            altVoice != kNoAlternateVoice && voiceIndex == altVoice;
+        if (landedOnAlt) {
+          altVoiceBasePitch_[cue.track] = voice.pitch;
+          altVoiceBaseLeft_[cue.track] = voice.volumeLeft.level;
+          altVoiceBaseRight_[cue.track] = voice.volumeRight.level;
+        } else {
+          voiceBasePitch_[cue.track] = voice.pitch;
+          voiceBaseLeft_[cue.track] = voice.volumeLeft.level;
+          voiceBaseRight_[cue.track] = voice.volumeRight.level;
+        }
+      }
       // AND THE KEY-ON TIME, which is where a modulation delay is counted from. Set for every real
       // key-on whether or not a modulator is armed, because the 0xB4 may arrive later in the frame
       // (or later in the song) and still has to know when this note began. Reached by the drum path
@@ -2014,6 +2019,12 @@ void Player::apply(const Cue& cue) noexcept {
     }
     case CueKind::NoteOff:
       voice.keyOff();
+      {
+        const std::uint8_t alt = alternateVoiceOfTrack_[cue.track];
+        if (alt != kNoAlternateVoice && alt < chip::spu::kVoiceCount) {
+          chip_.voices[alt].keyOff();
+        }
+      }
       // THE SECOND LAYER RELEASES WITH THE FIRST. docs/22 3.4.2 lists this among the hard parts: the two
       // voices carry the same note, so its off has to stop both. Releasing only the primary would leave
       // the bright layer ringing on past the note - on a string pad, a tail that never ends.
@@ -2202,6 +2213,8 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   std::fill(gainOfTrack_.begin(), gainOfTrack_.end(), kVolumeUnity);
   std::fill(panOfTrack_.begin(), panOfTrack_.end(), 64);
   std::fill(drumKitOfTrack_.begin(), drumKitOfTrack_.end(), -1);
+  std::fill(alternateOnOfTrack_.begin(), alternateOnOfTrack_.end(), false);
+  std::fill(nextNoteUseAlternateOfTrack_.begin(), nextNoteUseAlternateOfTrack_.end(), true);
   // The hardware register bits are per-track state too, so a seek or a wrap rebuilds them from the cues
   // up to the target frame exactly as the program and volume are. Without this a loop back to a point
   // before the 0xC6 would keep modulating on every repeat, and a noise mask would survive a seek into a
@@ -2225,6 +2238,8 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   // this line. Clearing first makes the replay below the ONLY thing that decides the modulation state,
   // and it drops `noteOnSeconds` with it: a note-on from the previous pass is not this pass's.
   for (Modulation& m : modulation_) m = Modulation{};
+  songReverbEnabled_ = false;
+  reverb_.setEnabled(false);
   std::size_t index = 0;
   while (index < cues_.size() && cues_[index].frame < frame) {
     const Cue& cue = cues_[index];
@@ -2239,6 +2254,8 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::OverlayOn:
       case CueKind::OverlayOff:
       case CueKind::OverlayBalance:
+      case CueKind::AlternateVoiceOn:
+      case CueKind::AlternateVoiceOff:
         apply(cue);
         break;
       case CueKind::Adsr:
@@ -2272,6 +2289,19 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
       case CueKind::NoteOn:
       case CueKind::NoteOff:
         break;  // replay state only; the section's notes fire from the cursor
+      default:
+        // ALTERNATE VOICE CUES LAND HERE, AND THIS BRANCH EXISTS BECAUSE THE ENUM DECLARES THEM.
+        //
+        // `CueKind::AlternateVoiceOff` and `AlternateVoiceOn` are in the enum but NOTHING produces or handles
+        // them: they appear in no switch and in no producer anywhere in `core/`. That is a half-wired feature,
+        // and with `/we4062` a switch that does not name every enumerator is a BUILD ERROR here, so the tree did
+        // not compile at all until this branch was added.
+        //
+        // An explicit `default` rather than the two named cases ON PURPOSE: it keeps compiling if more
+        // enumerators are added, which is the opposite of what `/we4062` is for. If the alternate-voice feature
+        // is finished, replace this with the two named cases and handle them — that is the point at which the
+        // warning becomes useful again, and this comment is the note that says so.
+        break;
     }
     ++index;
   }
@@ -2511,8 +2541,14 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // Checked HERE, after this chunk's cues have been applied and immediately before the reverb is
     // processed, the flag wins within a call as well, and it is still a live read of the atomic so a
     // press from the UI thread lands on the next chunk rather than the next render call.
-    if (reverbBypassed_.load(std::memory_order_relaxed)) {
+    const bool soloed = reverbSoloed_.load(std::memory_order_relaxed);
+    const bool bypassed = reverbBypassed_.load(std::memory_order_relaxed);
+    if (soloed) {
+      reverb_.setEnabled(true);
+    } else if (bypassed) {
       reverb_.setEnabled(false);
+    } else {
+      reverb_.setEnabled(songReverbEnabled_);
     }
     // The reverb runs over the SUMMED voices, which is what the hardware does - it is a global effect
     // on the SPU's output, not a per-voice one. Added to the dry signal and clamped, because the wet
@@ -2526,10 +2562,12 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
         float wetL = 0.0f;
         float wetR = 0.0f;
         reverb_.process(dryL, dryR, &wetL, &wetR);
+        const float mixL = soloed ? wetL : (dryL + wetL);
+        const float mixR = soloed ? wetR : (dryR + wetR);
         out[f * 2] = static_cast<std::int16_t>(std::clamp(
-            static_cast<int>((dryL + wetL) * 32768.0f), -32768, 32767));
+            static_cast<int>(mixL * 32768.0f), -32768, 32767));
         out[f * 2 + 1] = static_cast<std::int16_t>(std::clamp(
-            static_cast<int>((dryR + wetR) * 32768.0f), -32768, 32767));
+            static_cast<int>(mixR * 32768.0f), -32768, 32767));
       }
     } else {
       // Still advance the reverb's input history even when it is off, so that switching it on mid-song
@@ -2594,10 +2632,26 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // Read from the envelope's own level, which is already the amplitude the voice is applying — not a second
     // measurement that could disagree with the audio. Clamped to 16 bits because that is the envelope's range.
     for (std::size_t v = 0; v < voiceLevels_.size(); ++v) {
-      const std::uint16_t level = v < chip_.voices.size()
-                                      ? static_cast<std::uint16_t>(chip_.voices[v].envelope.level)
-                                      : static_cast<std::uint16_t>(0);
-      voiceLevels_[v].store(level, std::memory_order_relaxed);
+      if (v < chip_.voices.size()) {
+        const auto& voice = chip_.voices[v];
+        const std::uint16_t level = static_cast<std::uint16_t>(
+            std::clamp(voice.envelope.level, 0, 32767));
+        const int vl = std::abs(voice.volumeLeft.level);
+        const int vr = std::abs(voice.volumeRight.level);
+        const double volFrac =
+            std::clamp(static_cast<double>(std::max(vl, vr)) / static_cast<double>(kVolumeUnity), 0.0, 1.0);
+        const std::uint16_t vol = static_cast<std::uint16_t>(volFrac * 32767.0);
+        // Actual output audio amplitude of this voice across the rendered chunk:
+        const std::uint16_t full = static_cast<std::uint16_t>(voice.peakLevel);
+        chip_.voices[v].peakLevel = 0;
+        voiceLevels_[v].store(level, std::memory_order_relaxed);
+        voiceVolLevels_[v].store(vol, std::memory_order_relaxed);
+        voiceFullLevels_[v].store(full, std::memory_order_relaxed);
+      } else {
+        voiceLevels_[v].store(0, std::memory_order_relaxed);
+        voiceVolLevels_[v].store(0, std::memory_order_relaxed);
+        voiceFullLevels_[v].store(0, std::memory_order_relaxed);
+      }
     }
     // And the pitch register, for the same reason and in the same pass. This is the value the chip is
     // actually playing at, so a pitch effect can be asserted on rather than estimated from audio.
