@@ -408,15 +408,39 @@ void SampleViewPane::rebuild() {
     for (std::int16_t sample : block.samples) samples_.push_back(sample);
   }
 
-  // The recorded loop address, as a sample index, so the pane can show where the RECORD says the loop is
-  // even when the blocks disagree — a disagreement is worth seeing rather than hiding.
+  // WHERE THE LOOP IS, FROM THE TWO PLACES THAT KNOW IT - AND THEY ARE NOT THE SAME FIELD.
+  //
+  //   * the BLOCKS carry the Loop-Start flag (PSX ADPCM bit 2), and the hardware latches its repeat
+  //     address from that block. Read above, into `loopStart_`, as the loop's START.
+  //   * the ARTICULATION RECORD carries the loop address. It is the authority for the FF7 bank, whose
+  //     blocks set no start flag at all (measured: 0 of its 30,201 blocks), and it is also the START.
+  //
+  // Neither of them is the loop's END. The repeat returns FROM the block carrying END|REPEAT, which is
+  // the sample's LAST block - so the loop ends where the sample ends, and that is what `loopEnd_` holds.
+  //
+  // THIS USED TO BE INVERTED: the record's loop START was stored in `loopEnd_`, and the range was then
+  // printed as `loopStart..loopEnd` - the loop's start, then the loop's start again. For any sample whose
+  // loop begins at its first block the pane therefore read "0..0", which looks like a sample that does
+  // not loop at all. That is what the user saw on an FF4 bank ("they technically do [loop], but they
+  // don't follow their proper sample looping positions"): FF4's strings loop from block 0, and its flute
+  // from block 41, and both were displayed as if the loop had no length.
   loopAddress_ = art.spuLoop;
-  if (art.spuLoop >= art.spuStart && art.spuLoop < sampleEndAddr_) {
-    const std::uint32_t byteOffset = art.spuLoop - art.spuStart;
-    loopEnd_ = static_cast<int>(byteOffset / akseq::chip::spu::kBlockBytes) *
-               static_cast<int>(akseq::chip::spu::kSamplesPerBlock);
+  // A LOOP EXISTS ONLY IF THE DATA REPEATS. The END|REPEAT flag on the last block is what the hardware
+  // obeys, and a one-shot's record still carries a loop address (FF4's build sets it equal to the
+  // start), so taking the record alone as proof of a loop is how a sample that simply ends got a range.
+  if (loopRepeats_ && !samples_.empty()) {
+    if (loopStart_ < 0 && art.spuLoop >= art.spuStart && art.spuLoop < sampleEndAddr_) {
+      // The record's address, as a sample index - used only when the blocks did not already say where
+      // the loop starts, which is the FF7 bank's case (0 of its 30,201 blocks carries the start flag).
+      const std::uint32_t byteOffset = art.spuLoop - art.spuStart;
+      loopStart_ = static_cast<int>(byteOffset / akseq::chip::spu::kBlockBytes) *
+                   static_cast<int>(akseq::chip::spu::kSamplesPerBlock);
+    }
+    if (loopStart_ < 0) loopStart_ = 0;  // it repeats, but nothing says from where: the whole sample
+    // AND WHERE IT ENDS: at the end of the sample. This used to hold the record's loop START, so the
+    // range printed as `start..start` - "0..0" for anything looping from its first block.
+    loopEnd_ = static_cast<int>(samples_.size());
   }
-  if (loopStart_ < 0 && loopEnd_ >= 0) loopStart_ = 0;
 
   // ONE sentence with its numbers as placeholders, not a composed line. The loop range and the sample
   // count belong to the same statement, so a translator has to be able to reorder them as a unit

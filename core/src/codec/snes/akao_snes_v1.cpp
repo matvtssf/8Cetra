@@ -404,6 +404,41 @@ class InstrumentMapper {
     }
     if (sampleId < 0) return static_cast<int>(operand);
 
+    // ---- REPLACE SOUNDBANK: THE PROGRAM IS THE FF4 SAMPLE ID, NOT AN FF7 PROGRAM -------------------
+    //
+    // The user's report: "FF4 samples imported are... not mapping correctly (wrong samples play)"
+    // when the FF4 bank replaces the FF7 one. The cause is that this function returned an FF7 program
+    // in BOTH modes, and the two banks index their articulations by different numbers:
+    //
+    //   * the FF7 bank is addressed by FF7 program (`program % articulationCount()`, 99 of them);
+    //   * the FF4 bank is addressed by FF4 SAMPLE ID - `play::buildFf4Bank` builds one articulation
+    //     per ROM instrument, and `AkaoBank::programMap` is what turns a sample id into that row.
+    //
+    // So an FF7 program played against the FF4 bank lands on `program % 22`, which is a different
+    // instrument. Measured on The Prelude (manifest samples 4, 1, 7): the strings part was mapped to
+    // FF7 program 42, 42 % 22 = 20, and row 20 is sample 21 - a one-shot timbale standing in for a
+    // LOOPED string ensemble. That is also why the same report said the samples "are not looping
+    // correctly": the articulations that should sustain were the ones being replaced.
+    //
+    // The mapping the modal collects is deliberately not consulted here. It maps FF4 samples onto
+    // FF7 programs, which is the other mode's job; against the FF4 bank there is nothing to map -
+    // the bank already holds the sample the FF4 driver selected.
+    if (options_.replaceSoundbank) {
+      if (sampleId > 127) {
+        reportOnce("replace-range:" + std::to_string(sampleId),
+                   "sample id " + std::to_string(sampleId) +
+                       " is outside 0..127 and cannot be an FF7 ProgramChange operand; program 0 is "
+                       "used and the bank's own program map cannot select it");
+        return 0;
+      }
+      reportOnce("replace-bank",
+                 "the FF7 bank is REPLACED, so every instrument is selected by its FF4 sample id "
+                 "and the FF7 instrument mapping is not applied: the FF4 bank indexes its "
+                 "articulations by sample id, and an FF7 program number would select a different "
+                 "sample");
+      return sampleId;
+    }
+
     const auto mapped = options_.instrumentMapping.find(sampleId);
     if (mapped != options_.instrumentMapping.end()) {
       return std::clamp(mapped->second, 0, 127);
@@ -495,12 +530,21 @@ struct DropTally {
 constexpr int kAramAddressLimit = 0x10000;
 
 // The decoder/converter for one ARAM image.
+// Defined below, beside the tables they read ("FF4's 0xDC VOLUME-ENVELOPE PROGRAMS", docs/27). Declared
+// here because the decoder's 0xDC case uses them and it is defined above that block.
+std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> rom,
+                                                 std::span<const std::uint8_t> aram, std::uint8_t operand);
+std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept;
+std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept;
+
 class SongDecoder {
  public:
-  SongDecoder(const std::uint8_t* aram, const Ff4Tables& tables, const SnesConvertOptions& options,
-              InstrumentMapper& mapper, std::vector<std::string>* diagnostics,
-              std::map<int, std::size_t>* commandCounts, bool convert)
+  SongDecoder(const std::uint8_t* aram, std::span<const std::uint8_t> rom, const Ff4Tables& tables,
+              const SnesConvertOptions& options, InstrumentMapper& mapper,
+              std::vector<std::string>* diagnostics, std::map<int, std::size_t>* commandCounts,
+              bool convert)
       : aram_(aram),
+        rom_(rom),
         tables_(tables),
         options_(options),
         mapper_(mapper),
@@ -545,6 +589,10 @@ class SongDecoder {
                std::int64_t tick, std::span<const std::uint8_t> raw);
 
   const std::uint8_t* aram_;
+  // THE ROM, for the data only the ROM carries (docs/27): the 0xDC envelope programs are copied into ARAM
+  // by the driver's boot code, so a ROM-built ARAM image has none of them. Empty on the SPC path, which
+  // needs no fallback because a real snapshot has the driver's own copy.
+  std::span<const std::uint8_t> rom_;
   const Ff4Tables& tables_;
   const SnesConvertOptions& options_;
   InstrumentMapper& mapper_;
@@ -790,11 +838,66 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // diagnostics accounts for every byte the driver consumed.
       tally(dropped_, 0xD3, "NOP1 has no FF7 equivalent; its three operand bytes are consumed");
       break;
-    case 0xDC:
-      tally(dropped_, 0xDC,
-            "VolumeEnvelope selects one of FF4's envelope presets, and that preset table is not "
-            "established anywhere here, so the index cannot be mapped onto FF7's ADSR fields");
+    case 0xDC: {
+      // THE PROGRAM IS A SEQUENCE OF VOLUME LEVELS, SO IT BECOMES A CHAIN OF EXPRESSION FADES.
+      //
+      // One 0xA9 per monotonic run: FF7's ExpressionFade ramps a track's expression from where it is to a
+      // target over a length in ticks, and that is what each run of the program does. A program's step is
+      // one driver tick (docs/27 section 3), which is the unit the note lengths are already in, so a run's
+      // step count is its fade length directly. The levels are FF4's 0..255 volume scale; 0xF2's handler
+      // already converts that with `>> 1`, and this uses the same scale so the two agree.
+      const std::span<const std::uint8_t> program =
+          ff4EnvelopeProgram(rom_, std::span<const std::uint8_t>(aram_, kAramSize), args[0]);
+      if (program.empty()) {
+        tally(dropped_, 0xDC,
+              "VolumeEnvelope names a level program that neither the SPC snapshot nor the ROM copy "
+              "carries at the documented addresses (docs/27 section 3); operand " +
+                  std::to_string(static_cast<int>(args[0])));
+        break;
+      }
+      const auto levelToExpression = [](std::uint8_t level) {
+        return static_cast<std::uint8_t>((level >> 1) & 0x7F);
+      };
+      // The program's FIRST byte is where the volume jumps to, so it is an instant set rather than a fade
+      // from wherever the previous note left the track.
+      push1(0xA3, Category::Control, "Volume", levelToExpression(program.front()));
+      tally(folded_, 0xDC,
+            "the first level of the envelope program is written as an instant Volume, and the rest as "
+            "ExpressionFades (the program itself is not a PSX envelope register)");
+      std::size_t at = 1;
+      while (at < program.size()) {
+        // The run's direction: a descending run is a fade-out, an ascending one a fade-in. A flat run is
+        // skipped entirely - asking for the level the track is already at is a no-op the driver performs
+        // and FF7 does not need.
+        const bool rising = program[at] > program[at - 1];
+        const bool falling = program[at] < program[at - 1];
+        std::size_t end = at;
+        while (end < program.size() &&
+               ((rising && program[end] >= program[end - 1]) ||
+                (falling && program[end] <= program[end - 1]) ||
+                (!rising && !falling && program[end] == program[end - 1]))) {
+          ++end;
+        }
+        const std::size_t steps = end - at + (rising || falling ? 1u : 0u);
+        if (rising || falling) {
+          const std::size_t length = std::min<std::size_t>(steps, 255u);
+          if (steps != length) {
+            tally(clamped_, 0xDC, "an envelope program's run is longer than 0xA9's one-byte length");
+          }
+          const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(length),
+                                                levelToExpression(program[end - 1])};
+          pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", walk.tick7, raw);
+        }
+        at = end;
+      }
+      // NO FADE TO SILENCE AT THE END, AND THAT IS DELIBERATE. On the hardware the program's terminating
+      // 0x00 clears ADSR1, which switches THAT VOICE into GAIN mode and decays it to silence - a per-voice
+      // end of note. FF7 has no per-voice volume automation: an ExpressionFade to 0 sets the TRACK's
+      // expression and it STAYS there. A first cut emitted that tail and muted whole tracks - 62 of the 70
+      // songs carry 0xDC, so the first program on a track silenced everything after it. The note's own end
+      // (its release) is what ends the sound here.
       break;
+    }
     case 0xDE:
       tally(dropped_, 0xDE,
             "DurationRate scales the note length by a percentage, which FF7's note encoding has no "
@@ -808,10 +911,30 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
     case 0xE6:
       tally(dropped_, 0xE6, "FF7's 0xA4 PitchSlide is one-shot and has no matching off");
       break;
-    case 0xDD:
-      push1(0xB2, Category::Control, "AdsrReleaseRate",
-            static_cast<std::uint8_t>(args[0] & 0x7F));
+    case 0xDD: {
+      // GAIN RELEASE IS NOT ONLY A RELEASE - IT IS THE INSTRUMENT'S DECAY, AND THAT IS THE CORRECTION
+      // THIS ROUND MAKES. FF4 programs a voice with ADSR1 = $FF / ADSR2 = $E0 (instant attack, 100 %
+      // sustain) and the audible envelope is the GAIN byte, which `0xDD` sets to 0xA0 + rate. Reading the
+      // ADSR registers as the instrument's envelope - which is what the articulation's fields did - makes
+      // every note hold at full level and fade only after key-off, and the user's counter-example is
+      // exact: "you do have decay on a crash cymbal but it plays sustained until it released, then it
+      // releases slowly, it does not decay during its sustain like it is supposed to".
+      //
+      // So the GAIN rate becomes BOTH halves of the PSX envelope, per note:
+      //   * the DECAY, with sustain level 0 - the GAIN decrease runs to silence during the note, which is
+      //     what a crash cymbal's decay and a string's slow diminish are;
+      //   * the RELEASE, for what happens after key-off.
+      // FF7 programs these with 0xB0 (decay rate in the low nibble, sustain level in the high nibble) and
+      // 0xB2, and the player applies both to the sounding track (player.cpp, `case 0xB0` / `case 0xB2`).
+      const std::uint8_t decay = psxDecayRateForGainRate(args[0]);
+      const std::array<std::uint8_t, 2> envelope{static_cast<std::uint8_t>(decay & 0x0Fu), 0u};
+      pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
+      push1(0xB2, Category::Control, "AdsrReleaseRate", psxReleaseRateForGainRate(args[0]));
+      tally(folded_, 0xDD,
+            "the GAIN rate becomes the note's decay (sustain level 0) and its release: FF4's audible "
+            "envelope is GAIN, its ADSR registers are only the note-on hold");
       break;
+    }
     case 0xDF:
       push1(0xAC, Category::Control, "NoiseClock", static_cast<std::uint8_t>(args[0] & 0x3F));
       break;
@@ -1143,8 +1266,16 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
     Event loopUntil;
     loopUntil.opcode = 0xC9;
     loopUntil.operandBytes = 1;
-    loopUntil.raw[0] = 0;  // FF7 reads 0 as 256 passes; the format has no infinite count
-    loopUntil.operand = 0;
+    // ONE PASS, NOT 256. FF7's 0xC9 operand is the TOTAL number of times the body plays, and its
+    // operand 0 means 256 - so the old value of 0 turned one pass of an FF4 song into 256 of them.
+    // Measured on The Prelude: the expanded timeline came to 789,504 ticks and the transport read
+    // 3h15m, so the sequencer drew the song a few hundred times over and playback would not end. FF4
+    // loops by jumping back for ever (docs/24 section 2.1), which the FF7 byte cannot express; what
+    // it CAN express is the loop POINT, which is the 0xC8 above, plus a single pass through the body.
+    // One pass is the song as written; repeating it is the sequencer's job, driven by its Loop
+    // toggle (`Player::hasLoop`/`loopStartTick`, which this 0xC8/0xC9 pair is what supplies).
+    loopUntil.raw[0] = 1;
+    loopUntil.operand = 1;
     loopUntil.category = Category::Loop;
     loopUntil.mnemonic = "LoopUntil";
     loopUntil.tick = build->loopEndTick;
@@ -1154,8 +1285,9 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
       diagnostics_->push_back(
           "FF4 track " + std::to_string(trackIndex + 1) + ": loops forever from ARAM " +
           aramText(track.loopAddress) + " at FF4 tick " + std::to_string(track.loopTick) +
-          "; converted to FF7 0xC8/0xC9 with 256 passes, because 0xC9's operand 0 means 256 and "
-          "not forever");
+          "; converted to FF7 0xC8/0xC9 with ONE pass and the loop point recorded, because 0xC9's "
+          "operand is a pass COUNT (0 means 256, not forever) and the sequencer's Loop toggle is "
+          "what repeats it");
     }
   }
 
@@ -1196,12 +1328,24 @@ Result<bool> layOutSequence(Sequence& seq) {
 
   // Loop points are BYTE offsets within the sequence, so they can only be filled once the layout
   // above has assigned the offsets.
+  //
+  // `loopPoint` IS THE BODY'S FIRST EVENT, NOT THE 0xC8 ITSELF, and every other reader in the tree
+  // already says so: `akao::decodeTrack` stores `loopBegin[loopLayer] = cur` AFTER `cur` has been
+  // advanced past the opcode (akao_seq.cpp), and the Player, the arrangement view and `diag_song`
+  // all resolve it with `offset >= track.loopPoint` (player.cpp, arrangement_view.cpp). Pointing at
+  // the 0xC8 instead is not a small difference: the Player's probe picks the 0xC8, looks that byte
+  // offset up in the EXPANDED timeline, and a LoopStart is consumed by the expansion rather than
+  // emitted into it - so the lookup fails, `hasLoop()` is false, and the transport shows a disabled
+  // "no loop". That was measured on The Prelude before this fix.
   for (Track& track : seq.tracks) {
     track.reachedEnd = true;
-    for (const Event& event : track.events) {
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& event = track.events[i];
       if (event.opcode == 0xC8) {
         track.loops = true;
-        track.loopPoint = event.offset;
+        // The event after the LoopStart opens the body. A LoopStart with nothing after it cannot be
+        // a loop at all, so it keeps its own offset and the empty body resolves to no loop.
+        track.loopPoint = i + 1 < track.events.size() ? track.events[i + 1].offset : event.offset;
       } else if (event.opcode == 0xC9) {
         track.loops = true;
         track.loopEnd = event.offset;
@@ -1211,10 +1355,121 @@ Result<bool> layOutSequence(Sequence& seq) {
   return ok(true);
 }
 
-// Decode one ARAM image. `sequenceOut` non-null asks for the FF7 conversion as well.
+// =============================================================================
+// FF4's 0xDC VOLUME-ENVELOPE PROGRAMS (docs/27)
+// =============================================================================
+//
+// 0xDC <n> does not select an ADSR: it points the voice at a PROGRAM of volume LEVELS, which the driver's
+// stepper walks one byte per tick and multiplies into the voice's volume (docs/27 sections 1-3, read out of
+// the driver). Its ARAM home is the pointer table at $1D00 and the programs at $F900+, both put there by the
+// driver's boot code - so a real SPC snapshot has them, and a ROM-built ARAM image does not.
+//
+// BOTH SOURCES ARE SUPPORTED, SNAPSHOT FIRST: an SPC is the running driver's own data, and the ROM copy is
+// the fallback the ROM-only import path needs. The ROM blobs were located by matching the driver's own
+// bytes, and cross-checked on four programs:
+//
+//   * pointer table  ROM 0x022214  (starts $F900 $F91B $F98C $F9B0 ...)
+//   * programs       ROM = pointer + 0x12510
+//                    ($F91B -> 0x021E2B, $FAF9 -> 0x022009, $FB24 -> 0x022034, $FB83 -> 0x022093)
+//
+// The offset is not a flat ARAM-to-ROM delta but the LoROM bank mapping, which is why it is +0x12510 and
+// not -0xDAF0: the latter is 0x20000 short and lands inside the driver's CODE, where there are plenty of
+// non-zero bytes to be mistaken for a program. Corroboration that the mapping is right: $F900 + 0x12510 is
+// 0x021E10 and $FBFF + 0x12510 is 0x02210F, so the program blob ends 0x105 bytes below the pointer table
+// at 0x022214 - the two blobs are adjacent, as the driver's own layout has them.
+constexpr std::uint32_t kFf4EnvelopeTableRom = 0x022214u;
+constexpr std::uint32_t kFf4EnvelopeProgramRomBase = 0x12510u;
+constexpr std::uint16_t kFf4EnvelopeTableAram = 0x1D00u;
+constexpr std::uint16_t kFf4EnvelopeProgramAramLow = 0xF900u;
+constexpr std::uint16_t kFf4EnvelopeProgramAramHigh = 0xFC00u;  // one past the last pointer seen ($FBC2)
+constexpr std::size_t kFf4EnvelopeMaxSteps = 96;                // the longest program is 45 bytes
+
+// THE OPERAND IS A PRESET INDEX, NOT A BYTE OFFSET. The handler opens with `ASL A` (ARAM $0F1E: 1C)
+// before `MOV Y,A` and the table read, so index N names the pointer at $1D00 + N*2. Songs use odd and even
+// indices alike; reading the table at the index itself picks up a misaligned pointer and lands in the
+// middle of some program, which is how a first cut of this produced fade targets the ROM does not contain.
+constexpr std::uint16_t ff4EnvelopeTableOffset(std::uint8_t preset) noexcept {
+  return static_cast<std::uint16_t>(static_cast<std::uint16_t>(preset) * 2u);
+}
+
+// The level program 0xDC selects, or an empty span when neither image carries it. `rom` may be empty (the
+// SPC path has no ROM) and `aram` is always a full image.
+std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> rom,
+                                                 std::span<const std::uint8_t> aram, std::uint8_t preset) {
+  const auto validPointer = [](std::uint16_t pointer) {
+    return pointer >= kFf4EnvelopeProgramAramLow && pointer < kFf4EnvelopeProgramAramHigh;
+  };
+  const auto programAt = [](std::span<const std::uint8_t> image, std::size_t at) {
+    std::size_t end = at;
+    while (end < image.size() && end - at < kFf4EnvelopeMaxSteps && image[end] != 0x00) ++end;
+    if (end >= image.size() || end == at) return std::span<const std::uint8_t>{};
+    return image.subspan(at, end - at);
+  };
+
+  // 1. THE ROM FIRST: it is the static truth, and it is the only source that exists for a ROM-only import.
+  //    A snapshot is the fallback, because its copy of this area is RAM - put there by the driver's boot
+  //    code, and writable by the driver afterwards - so a snapshot can hold a partial or altered program.
+  const std::size_t tableAt =
+      static_cast<std::size_t>(kFf4EnvelopeTableRom) + ff4EnvelopeTableOffset(preset);
+  if (tableAt + 1u < rom.size()) {
+    const std::uint16_t pointer = readU16(rom, tableAt);
+    if (validPointer(pointer)) {
+      const std::size_t at = static_cast<std::size_t>(pointer) + kFf4EnvelopeProgramRomBase;
+      if (at < rom.size()) {
+        const std::span<const std::uint8_t> program = programAt(rom, at);
+        if (!program.empty()) return program;
+      }
+    }
+  }
+  // 2. THE SNAPSHOT, for the SPC path (which has no ROM) and for an operand the ROM's copy lacks. The
+  //    table's own first two entries are its identity - they are the two programs docs/27 quotes - so an
+  //    image whose boot copy never ran is detected rather than read as a program.
+  const bool aramHasTable = aram.size() > kFf4EnvelopeTableAram + 3u &&
+                            readU16(aram, kFf4EnvelopeTableAram) == kFf4EnvelopeProgramAramLow &&
+                            readU16(aram, kFf4EnvelopeTableAram + 2u) == 0xF91Bu;
+  if (aramHasTable) {
+    const std::uint16_t pointer =
+        readU16(aram, static_cast<std::size_t>(kFf4EnvelopeTableAram) + ff4EnvelopeTableOffset(preset));
+    if (validPointer(pointer) && pointer < aram.size()) return programAt(aram, pointer);
+  }
+  return {};
+}
+
+// The PSX release rate for an FF4 GAIN exponential-decrease rate (`0xDD`'s operand, 0..23).
+//
+// THE TWO SCALES RUN IN OPPOSITE DIRECTIONS, so this cannot be the identity - which is what it was, and
+// which sent GAIN rate 17 (a 3.6 ms decrease) to PSX rate 17 (a release that never reaches -60 dB inside
+// ten seconds). Measured on this project's own SPU model (tests/akao_bank_collections.cpp prints the whole
+// sweep): PSX rate 0 = instant, 4 = 4.7 ms, 8 = 54 ms, 12 = 503 ms, 16 = 8 s, 20 and up = no tail inside
+// ten seconds. The S-DSP side is a logarithmic decrement of (rate + 1) per sample over an 11-bit counter,
+// i.e. 63.97 / (rate + 1) ms. Anchoring the two ends of the usable range gives one PSX step per four GAIN
+// steps: GAIN 0 -> PSX 8 (54 ms against the model's 64 ms), GAIN 17 -> PSX 4 (4.7 ms against 3.6 ms),
+// GAIN 23 -> PSX 3. The mapping is monotone DECREASING and is the one place this fit lives.
+std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept {
+  const int step = static_cast<int>(gainRate) / 4;
+  return static_cast<std::uint8_t>(std::clamp(8 - step, 2, 8));
+}
+
+// The PSX DECAY rate (0..15, the field 0xB0's low nibble carries) for the same GAIN rate.
+//
+// The decay is what the user hears as the note's shape, and it has to be SLOW for the slow GAIN rates:
+// FF4's strings (rate 3) "slowly diminish" while its crash cymbal (rate 19) decays quickly. The S-DSP
+// model (a logarithmic decrement of rate + 1 per sample over an 11-bit counter) puts rate 3 at 16 ms,
+// which cannot be the audible "slow diminish" - that model's absolute scale is the item docs/27 section
+// 5.1 leaves open, and this mapping is calibrated on the listening evidence instead of on it: rate 23 is
+// taken as an ~60 ms decay (a crash) and rate 0 as ~4 s (a pad), which is the model's shape stretched by
+// about 60x. THE ONE KNOB IS THE SPAN BELOW; a later emulator trace replaces it with measured numbers.
+std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept {
+  // Longer decay = a LOWER PSX decay rate (the same inversion as the release: higher is slower), so the
+  // mapping walks down as the GAIN rate walks up. 15 steps across the 24 GAIN rates.
+  const int step = static_cast<int>(gainRate) * 15 / 23;
+  return static_cast<std::uint8_t>(std::clamp(15 - step, 0, 15));
+}
+
+
 Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvertOptions& options,
                            std::span<const int> manifest, std::uint16_t sequenceId,
-                           Sequence* sequenceOut) {
+                           Sequence* sequenceOut, std::span<const std::uint8_t> rom = {}) {
   if (aram.size() != static_cast<std::size_t>(kAramSize)) {
     return fail<Ff4Song>(Code::TooSmall,
                          "the decoder needs a full 64 KiB ARAM image, not " +
@@ -1239,7 +1494,7 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
   }
 
   InstrumentMapper mapper(options, manifest, &song.diagnostics);
-  SongDecoder decoder(aram.data(), song.tables, options, mapper, &song.diagnostics,
+  SongDecoder decoder(aram.data(), rom, song.tables, options, mapper, &song.diagnostics,
                       &song.commandCounts, sequenceOut != nullptr);
   std::array<Ff7TrackBuild, kFf4TrackCount> builds{};
   std::vector<int> order;
@@ -1455,7 +1710,7 @@ double ff4TempoToBpm(int tempoByte) noexcept {
 //
 // UNITS. `spu_reverb.h`'s `offset()` is `value * 4` halfwords, i.e. the address/delay fields are in 8-byte
 // units and one unit is four 16-bit samples. The reverb runs at 22050 Hz in hardware (one step per stereo
-// frame at 44100), so a field of `n` units is `n * 4 / 22050` seconds.
+// frame at 44100). See the corrected unit note below the call.
 std::span<const PsxReverbInfo> psxReverbInfo() noexcept {
   static const std::array<PsxReverbInfo, 6> table = [] {
     std::array<PsxReverbInfo, 6> out{};
@@ -1474,7 +1729,15 @@ std::span<const PsxReverbInfo> psxReverbInfo() noexcept {
         shortest = std::min<std::uint32_t>(shortest, field);
         longest = std::max<std::uint32_t>(longest, field);
       }
-      const double msPerUnit = 4.0 / 22050.0 * 1000.0;
+      // CORRECTED: IT USED TO READ `n * 4 / 22050` - twice as long - because it counted one 8-byte unit as four
+// reverb STEPS rather than as four halfwords. `SpuReverb::step()` advances the work address by two halfwords
+// per 22050 Hz step (one L and one R sample), so a unit is TWO steps. Every extent this table reports was
+// therefore double its real length, and the FF4 preset choice is made on those extents: 240 ms used to land on
+// Studio Small (90 ms) when it belongs to Studio Medium (209 ms), and the distance reported for the 80 ms
+// delay FF4 actually uses was +79.8 ms when it is +0.1 ms. The factor is corrected here rather than in the
+// renderer because `addr_ += 2` is the ported PeOPS behaviour and matches the hardware; this arithmetic was
+// the guess.
+const double msPerUnit = 2.0 / 22050.0 * 1000.0;
       out[i].type = static_cast<unsigned>(i + 1);
       out[i].name = preset.name;
       out[i].shortestPathMs = static_cast<double>(shortest) * msPerUnit;
@@ -1921,7 +2184,7 @@ base::Result<akseq::codec::akao::Sequence> decodeSnesSongToFf7(
   const std::vector<int> manifest = readRomManifest(rom, songIndex);
   Sequence seq;
   Result<Ff4Song> song = decodeAram(image, options, manifest,
-                                    static_cast<std::uint16_t>(songIndex), &seq);
+                                    static_cast<std::uint16_t>(songIndex), &seq, rom);
   if (!song.ok()) return fail<Sequence>(song.error.code, song.error.detail, song.error.offset);
   seq.diagnostics.insert(seq.diagnostics.begin(), diagnostics.begin(), diagnostics.end());
   seq.diagnostics.push_back("song title: '" + entry->title + "' (" +

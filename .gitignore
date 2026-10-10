@@ -45,6 +45,19 @@ FF7PSF/
 /scratch/
 psf-robustness-scratch/
 
+# The application's own settings file. `settingsCandidates()` lists the user's profile directory first and the
+# WORKING DIRECTORY last, so on a machine whose profile directory cannot be written — a locked-down box, or a
+# portable install run from a stick — the app writes `akseq-settings.txt` beside wherever it was launched,
+# which during development is the repository root. Machine-local state, not source: it holds window geometry,
+# the last song and the user's zoom.
+/akseq-settings.txt
+akseq-settings.txt
+
+# Playback trace dumps: the jsonl event streams a debugging round writes at the repository root
+# (tifa.jsonl, flowers.jsonl, ...). Reproducible from the songs themselves, and tens of megabytes
+# each - machine-local debug output, not source.
+/*.jsonl
+
 # Decoded event-stream goldens: these transcribe the music, so they are generated locally and
 # never committed (dossier D9). Only tests/decode-digest.txt - hashes and names - is committed.
 tests/goldens/

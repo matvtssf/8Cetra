@@ -125,6 +125,8 @@ struct Voice {
   // voice above: the hardware's VxOUTX, amplitude rather than a filtered sample. render() maintains
   // it; mixFrame() is a const snapshot and deliberately leaves it alone.
   std::int32_t lastVolume = 0;
+  // Peak output audio amplitude across the most recent render chunk, 0..32767.
+  std::int16_t peakLevel = 0;
 
   void configure(const EnvelopeRegister& reg_) noexcept { adsrRegister = reg_; envelope.configure(reg_); }
   void setVolume(std::uint16_t left, std::uint16_t right) noexcept {

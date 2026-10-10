@@ -13,6 +13,7 @@
 
 #include "akseq/config/settings.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -20,6 +21,15 @@ namespace {
 
 int g_checks = 0;
 int g_failures = 0;
+
+// How many lines a formatted settings file has. Used to prove a value did not INJECT one.
+int lineCount(const std::string& text) {
+  int n = 1;
+  for (const char c : text) {
+    if (c == '\n') ++n;
+  }
+  return n;
+}
 
 void check(bool condition, const std::string& what) {
   ++g_checks;
@@ -196,6 +206,182 @@ int main() {
           "the temporary file is gone after the rename");
 
     std::filesystem::remove_all(path, ec);
+  }
+
+  // ---- STRING VALUES THAT USED TO BE LOST -------------------------------------------------------
+  //
+  // The writer put `songFolder` into the file RAW. The reader splits on newlines, treats a leading `#` as a
+  // comment, and trims. So these three cases silently changed or destroyed the user's own data:
+  //
+  //   * a folder called `#albums` was read as a comment, and the app forgot where the music was;
+  //   * a folder ending in a space came back without it, which on Windows can be a DIFFERENT directory;
+  //   * a folder containing a newline injected an arbitrary settings line.
+  //
+  // Each is a round trip through the real formatter and parser, so the check cannot pass while the file on disk
+  // would lose the value.
+  {
+    const std::string awkward[] = {
+        "#albums",                    // a leading '#' is a comment to the reader
+        "C:\\Music\\Albums ",           // a trailing space: a different path on Windows
+        "line1\nline2",                // a newline: used to inject settings lines
+        "quote\"inside",              // the quoting character itself
+        "back\\slash",                // the escape character itself
+        "  both ends  ",              // leading and trailing
+        "tab\there",                   // a tab
+        "plain",                      // the common case, which must stay unquoted
+        "",                           // empty is a real value: "no folder remembered"
+    };
+    for (const std::string& raw : awkward) {
+      Settings a;
+      a.songFolder = raw;
+      const std::string text = formatSettings(a);
+      const Settings b = parseSettings(text);
+      check(b.songFolder == raw, "songFolder round-trips: '" + raw + "'");
+
+      // AND THE FILE MUST NOT HAVE GAINED A LINE BEYOND THE VALUE'S OWN. Measured against an empty folder, plus
+      // one physical line per newline INSIDE the value — because a quoted value spans lines rather than escaping
+      // them, so its own newlines legitimately add lines and anything more would be an injected key.
+      //
+      // Two earlier versions of this check were wrong: the first compared with a hard-coded 14 (the line count
+      // of a DEFAULT object, so every case "failed"), and the second demanded no added lines at all, which a
+      // multi-line value cannot satisfy and still round-trip.
+      Settings empty;
+      empty.songFolder.clear();
+      const int baseLines = lineCount(formatSettings(empty));
+      int ownNewlines = 0;
+      for (const char c : raw) {
+        if (c == '\n') ++ownNewlines;
+      }
+      check(lineCount(text) == baseLines + ownNewlines, "no injected lines for: '" + raw + "'");
+    }
+
+    // A PLAIN VALUE STAYS UNQUOTED, so the file remains as readable and hand-editable as its header promises.
+    Settings plain;
+    plain.songFolder = "C:\\Music";
+    check(formatSettings(plain).find("songFolder=C:\\Music\n") != std::string::npos,
+          "an ordinary path is written unquoted");
+  }
+
+  // A HAND-EDITED value with an escape the writer never emits keeps its backslash rather than eating it:
+  // `C:\new` typed by hand must not become a newline.
+  {
+    const Settings s = parseSettings("songFolder=\"C:\\new\"\n");
+    check(s.songFolder == "C:\\new", "an unknown escape keeps the backslash");
+  }
+
+  // ---- THE VIEW IS REMEMBERED ---------------------------------------------------------------------
+  //
+  // These keys existed in the parser and the writer with NOTHING reading or setting them. A round trip is what
+  // says they now carry the view, including the three per-pane vertical zooms.
+  {
+    Settings a;
+    a.timelinePixelsPerTick = 0.2;
+    a.zoomArrangementV = 1.5;
+    a.zoomPianoRollV = 1.75;
+    a.zoomEffectRackV = 1.25;
+    const Settings b = parseSettings(formatSettings(a));
+    check(std::abs(b.timelinePixelsPerTick - 0.2) < 1e-6, "the horizontal scale round-trips");
+    check(std::abs(b.zoomArrangementV - 1.5) < 1e-6, "the arrangement's vertical zoom round-trips");
+    check(std::abs(b.zoomPianoRollV - 1.75) < 1e-6, "the notation's vertical zoom round-trips");
+    check(std::abs(b.zoomEffectRackV - 1.25) < 1e-6, "the rack's vertical zoom round-trips");
+
+    // 0 means "fit", and a file written before these keys existed holds nothing — so the default must be 0 and
+    // must not become a scale nobody chose.
+    const Settings fresh = parseSettings("locale=en\n");
+    check(fresh.timelinePixelsPerTick == 0.0, "an older settings file means fit, not a scale");
+    check(fresh.zoomArrangementV == 1.0, "and the vertical zooms default to 1.0");
+  }
+
+  // ---- WINDOW POSITIONING, AND ITS FAIL-SAFES -----------------------------------------------------
+  //
+  // The user asked for the geometry to be remembered, "with fail-safes in case it can't be done..like if someone
+  // tries to open the app on a monitor that no longer exists. Or, if someone opens the app and the resolution
+  // is too low for how big the app opens up at." These are those fail-safes, checked as geometry rather than by
+  // moving a real window onto a monitor that would have to be unplugged to test.
+  {
+    using akseq::config::WindowRect;
+    using akseq::config::windowRectIsReachable;
+    // One 1920x1080 screen with a 40px taskbar at the bottom.
+    const std::vector<WindowRect> one{{0, 0, 1920, 1040}};
+
+    check(windowRectIsReachable(100, 100, 1280, 800, one),
+          "a window fully on the only screen is reachable");
+    check(windowRectIsReachable(0, 0, 1920, 1040, one), "a window filling the screen is reachable");
+
+    // THE MONITOR THAT NO LONGER EXISTS: a position on a second screen that has been unplugged.
+    check(!windowRectIsReachable(2400, 200, 1280, 800, one),
+          "a position on a screen that is gone is NOT reachable");
+    check(!windowRectIsReachable(-2000, 0, 1280, 800, one),
+          "a position left of every screen is NOT reachable");
+
+    // PARTLY ON IS STILL REACHABLE, which is the point of not demanding the whole rectangle: a window
+    // deliberately hung off an edge is normal and must keep its position.
+    check(windowRectIsReachable(-1000, 100, 1280, 800, one),
+          "a window hanging off the left edge is still reachable");
+    check(windowRectIsReachable(1700, 100, 1280, 800, one),
+          "a window hanging off the right edge is still reachable");
+
+    // BUT NOT WHEN ONLY A SLIVER IS: four pixels of a window is not something a user can aim at.
+    check(!windowRectIsReachable(1916, 100, 1280, 800, one),
+          "4px onto the screen is NOT reachable - too little to grab");
+    check(!windowRectIsReachable(100, 1036, 1280, 800, one),
+          "4px of title strip above the taskbar is NOT reachable");
+    // A window entirely BELOW the screen is the classic "lost window".
+    check(!windowRectIsReachable(100, 1200, 1280, 800, one), "a window below the screen is NOT reachable");
+
+    // NO SCREENS IS "UNKNOWN", NOT "UNREACHABLE": a headless run must not throw away a good saved position.
+    check(windowRectIsReachable(100, 100, 1280, 800, {}), "no screens reported means reachable, not lost");
+
+    // TWO SCREENS, and a window on the second one is fine.
+    const std::vector<WindowRect> two{{0, 0, 1920, 1040}, {1920, 0, 1920, 1040}};
+    check(windowRectIsReachable(2400, 200, 1280, 800, two), "a window on the second screen is reachable");
+    check(!windowRectIsReachable(4000, 200, 1280, 800, two), "and one beyond both is not");
+  }
+
+  // THE FLOOR, and the low-resolution case: a saved size larger than the screen is clamped, never below 640x480.
+  {
+    Settings s;
+    s.windowW = 4000;
+    s.windowH = 3000;
+    akseq::config::clampSettings(s);
+    check(s.windowW == 4000, "an oversized window is not clamped by the reader - the screen decides that");
+
+    Settings tiny;
+    tiny.windowW = 10;
+    tiny.windowH = 10;
+    akseq::config::clampSettings(tiny);
+    check(tiny.windowW == akseq::config::kMinWindowWidth, "a too-narrow saved width is raised to the floor");
+    check(tiny.windowH == akseq::config::kMinWindowHeight, "a too-short saved height is raised to the floor");
+    check(akseq::config::kMinWindowWidth == 640 && akseq::config::kMinWindowHeight == 480,
+          "the floor is the agreed 640x480");
+
+    // MINUS ONE MEANS "NONE REMEMBERED" and must survive the clamp: turning it into 0 would put the window in
+    // the top-left corner on a first run instead of letting the window manager choose.
+    Settings fresh;
+    fresh.windowX = -1;
+    fresh.windowY = -1;
+    akseq::config::clampSettings(fresh);
+    check(fresh.windowX == -1 && fresh.windowY == -1, "-1 survives the clamp as 'no position remembered'");
+
+    Settings nonsense;
+    nonsense.windowX = -500;
+    nonsense.windowY = -900;
+    akseq::config::clampSettings(nonsense);
+    check(nonsense.windowX == -1 && nonsense.windowY == -1, "any other negative becomes -1, not a real place");
+  }
+
+  // AND THE GEOMETRY ROUND-TRIPS THROUGH THE FILE, which is what "remember my position" needs.
+  {
+    Settings a;
+    a.windowX = 120;
+    a.windowY = 64;
+    a.windowW = 1100;
+    a.windowH = 720;
+    a.windowMaximized = true;
+    const Settings b = parseSettings(formatSettings(a));
+    check(b.windowX == 120 && b.windowY == 64, "the position round-trips");
+    check(b.windowW == 1100 && b.windowH == 720, "the size round-trips");
+    check(b.windowMaximized, "and so does the maximised flag");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

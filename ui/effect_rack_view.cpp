@@ -1,0 +1,609 @@
+#include "effect_rack_view.h"
+
+#include "akseq/edit/modulation.h"
+#include "akseq/loc/loc.h"
+
+#include <QElapsedTimer>
+#include <QFontMetrics>
+#include <QPaintEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QStringList>
+#include <QStyleOptionTab>
+#include <QHBoxLayout>
+#include <QPushButton>
+#include <QStackedWidget>
+#include <QTabBar>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <cmath>
+
+namespace akseq::ui {
+
+using akseq::edit::EffectKind;
+using akseq::edit::EffectLane;
+using akseq::edit::EffectPoint;
+using akseq::edit::EffectRackEntry;
+
+namespace {
+
+// One lane's height on the Main page, and the gap between lanes. The Win32 shell used the same shape and
+// its comment records why the gap matters: lanes are not a fixed grid, and a lane drawn over the one above
+// it hides an effect entirely.
+constexpr int kLaneHeight = 46;
+constexpr int kLaneGap = 6;
+// The per-effect page's band: one effect with a whole page to itself, so it can afford to be readable.
+constexpr int kBigLaneHeight = 120;
+// The value strip above a per-effect band.
+constexpr int kHeaderHeight = 34;
+// The values are 0..127 for the AKAO effects; the velocity extension is 1..127 and the reverb is 16-bit.
+// A single scale keeps lanes comparable, and where a lane exceeds it the plot is clamped rather than
+// rescaled per lane — a lane that quietly changes scale is a lane that lies.
+constexpr double kValueMax = 127.0;
+constexpr int kPlotPad = 6;
+
+}  // namespace
+
+// -------------------------------------------------------------------------------------------------
+// LaneCanvas — one page's painting surface.
+//
+// It draws either every lane the track touches (Main) or one effect on a taller band (a per-effect tab),
+// and both go through `paintLane`, so the two pages cannot draw the same curve differently. That is the
+// whole reason there is one class rather than two: ui/effect_lanes_view.cpp draws the same curve again in
+// the pane below, and three implementations of one line would be three opinions about it.
+// -------------------------------------------------------------------------------------------------
+class LaneCanvas : public QWidget {
+ public:
+  LaneCanvas(int page, QWidget* parent) : QWidget(parent), page_(page) {}
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    update();
+  }
+  void setModel(const akseq::codec::akao::Sequence* seq, int track) {
+    seq_ = seq;
+    track_ = track;
+    rebuild();
+  }
+  // The one effect this page shows. Ignored on the Main page.
+  void setKind(EffectKind kind) {
+    kind_ = kind;
+    rebuild();
+  }
+  void setVerticalZoom(double factor) {
+    verticalZoom_ = factor;
+    update();
+  }
+  void setTimeline(int originX, double pixelsPerTick, int scrollX) {
+    originX_ = originX;
+    pixelsPerTick_ = pixelsPerTick;
+    scrollX_ = scrollX;
+    update();
+  }
+
+  [[nodiscard]] int laneCount() const { return static_cast<int>(lanes_.size()); }
+  [[nodiscard]] QString pageValues() const {
+    if (lanes_.empty()) return QString();
+    return valuesText(lanes_.front());
+  }
+  [[nodiscard]] double lastPaintMs() const { return lastPaintMs_; }
+  [[nodiscard]] bool isEmptyPage() const { return lanes_.empty(); }
+
+ protected:
+  void paintEvent(QPaintEvent* event) override;
+
+ private:
+  void rebuild();
+  [[nodiscard]] QColor laneColour(EffectKind kind) const;
+  [[nodiscard]] int xForTick(std::int32_t tick) const;
+  [[nodiscard]] QString valuesText(const EffectLane& lane) const;
+  void paintLane(QPainter& p, const EffectLane& lane, const QRect& band);
+
+  int page_ = 0;
+  const akseq::codec::akao::Sequence* seq_ = nullptr;
+  int track_ = -1;
+  EffectKind kind_ = EffectKind::Volume;
+  std::vector<EffectLane> lanes_;
+  Theme theme_ = Theme::dark();
+  int originX_ = 0;
+  double pixelsPerTick_ = 1.0;
+  int scrollX_ = 0;
+  double lastPaintMs_ = 0.0;
+  double verticalZoom_ = 1.0;
+};
+
+QColor LaneCanvas::laneColour(EffectKind kind) const {
+  // From the THEME, not literals — the same rule and the same switch the lanes pane below uses. A colour a
+  // painter names itself is a colour the theme cannot change.
+  switch (kind) {
+    case EffectKind::Volume:       return theme_.effectVolume;
+    case EffectKind::Pan:          return theme_.effectPan;
+    case EffectKind::VibratoDepth: return theme_.effectVibrato;
+    case EffectKind::TremoloDepth: return theme_.effectTremolo;
+    case EffectKind::ReverbDepth:  return theme_.effectReverb;
+    case EffectKind::SampleOffset: return theme_.effectSampleOffset;
+    case EffectKind::Velocity:     return theme_.effectVelocity;
+    case EffectKind::PanLfo:       return theme_.effectPanLfo;
+    default:                       return theme_.effectUnknown;
+  }
+}
+
+int LaneCanvas::xForTick(std::int32_t tick) const {
+  return originX_ + static_cast<int>(std::lround(static_cast<double>(tick) * pixelsPerTick_)) -
+         scrollX_;
+}
+
+void LaneCanvas::rebuild() {
+  lanes_.clear();
+  if (seq_ == nullptr || track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
+
+  const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
+  if (page_ == 0) {
+    // MAIN: every lane the track touches, in the model's own stable order.
+    lanes_ = all;
+    return;
+  }
+  // A per-effect page. THE LANE IS LOOKED UP RATHER THAN ASSUMED: an effect the rack says is inserted may
+  // have no breakpoints at all (0xB4 arms vibrato and no 0xB5 depth ever follows), and inventing a flat
+  // lane for it would be the dishonesty the model's header warns about. So the page is empty and says so.
+  for (const auto& lane : all) {
+    if (lane.kind == kind_) {
+      lanes_.push_back(lane);
+      break;
+    }
+  }
+}
+
+QString LaneCanvas::valuesText(const EffectLane& lane) const {
+  // THE EFFECT'S VALUES, which is half of what the user asked a per-effect tab to show: "when the user goes
+  // into that tab, they will see the tab values as well as the lane envelope".
+  //
+  // The values are the lane's own BREAKPOINTS, printed as `tick:value` in the model's units, plus the
+  // count. For a modulator the numbers that matter are not per-breakpoint at all but the ones that
+  // describe the wobble — delay, rate, shape, depth — so those are read from `modulationSpans` and printed
+  // instead. Which of the two a page shows is decided by the KIND rather than by whether a span happens to
+  // be present, so the layout of a page does not change under the user as a song plays.
+  if (lane.kind == EffectKind::VibratoDepth || lane.kind == EffectKind::TremoloDepth) {
+    const bool wantTremolo = lane.kind == EffectKind::TremoloDepth;
+    for (const auto& span : akseq::edit::modulationSpans(*seq_)) {
+      if (span.track != static_cast<std::uint8_t>(track_)) continue;
+      if (span.isTremolo != wantTremolo) continue;
+      return QStringLiteral("delay %1   rate %2   shape %3   depth %4")
+          .arg(span.delay)
+          .arg(span.rate)
+          .arg(span.shape)
+          .arg(span.depth);
+    }
+    return QStringLiteral("no %1 span on this track")
+        .arg(QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+  }
+
+  QStringList parts;
+  for (const auto& pt : lane.points) {
+    parts << QStringLiteral("%1:%2").arg(pt.tick).arg(pt.value);
+    if (parts.size() >= 12) {
+      parts << QStringLiteral("...");
+      break;
+    }
+  }
+  if (parts.isEmpty()) return QStringLiteral("no values");
+  return parts.join(QStringLiteral("   "));
+}
+
+void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& band) {
+  const QColor ink = laneColour(lane.kind);
+
+  // The band's surface and its top edge. The edge is what separates one lane from the next when a lane is
+  // scrolled half out of view.
+  p.fillRect(band, theme_.windowBg);
+  p.setPen(theme_.border);
+  p.drawLine(band.left(), band.top(), band.right(), band.top());
+
+  if (page_ == 0) {
+    // The lane's label, in the left column, so it is never drawn over the data. The name comes from the
+    // core's `effectKindName` (a name for an AKAO effect, the same class of term as an opcode or a
+    // register name), so it is NOT translated here: L-10 keeps those identifiers as they are.
+    p.setPen(ink);
+    p.drawText(QRect(metrics::kPad, band.top(), originX_ - metrics::kPad * 2, band.height()),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+    p.setPen(theme_.textFaint);
+    const auto pointCount = lane.points.size();
+    const QString pointCountLabel = QString::fromStdString(
+        akseq::loc::trPlural("lanes.points", static_cast<long long>(pointCount),
+                             {{"count", std::to_string(pointCount)}}));
+    p.drawText(QRect(metrics::kPad, band.top(), originX_ - metrics::kPad * 2, band.height()),
+               Qt::AlignLeft | Qt::AlignBottom, pointCountLabel);
+  }
+
+  const int plotTop = band.top() + kPlotPad + (page_ == 0 ? 0 : kHeaderHeight);
+  const int plotBottom = band.bottom() - kPlotPad;
+  const int plotH = std::max(1, plotBottom - plotTop);
+  const auto yForValue = [&](int value) {
+    const double f = std::clamp(static_cast<double>(value) / kValueMax, 0.0, 1.0);
+    return plotBottom - static_cast<int>(std::lround(f * plotH));
+  };
+
+  p.save();
+  p.setClipRect(band.adjusted(1, 1, -1, -1));
+
+  // A centre guide, so a pan lane's zero and a level lane's midpoint are readable without a grid.
+  p.setPen(theme_.rowLine);
+  const int midY = (plotTop + plotBottom) / 2;
+  p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
+
+  // The panbrello band first, so the centre line is drawn on top of it. `banded` means at least one point
+  // carries an LFO excursion; where it does not, low == high and the band is a zero-height line.
+  if (lane.banded) {
+    QPainterPath upper;
+    QPainterPath lower;
+    bool started = false;
+    for (const auto& pt : lane.points) {
+      const int x = xForTick(pt.tick);
+      if (x < 0) continue;
+      if (!started) {
+        upper.moveTo(x, yForValue(pt.bandHigh));
+        lower.moveTo(x, yForValue(pt.bandLow));
+        started = true;
+      } else {
+        upper.lineTo(x, yForValue(pt.bandHigh));
+        lower.lineTo(x, yForValue(pt.bandLow));
+      }
+    }
+    if (started) {
+      QPainterPath closed = upper;
+      for (auto it = lane.points.rbegin(); it != lane.points.rend(); ++it) {
+        const int x = xForTick(it->tick);
+        if (x >= 0) closed.lineTo(x, yForValue(it->bandLow));
+      }
+      p.setPen(Qt::NoPen);
+      QColor fill = ink;
+      fill.setAlpha(46);
+      p.setBrush(fill);
+      p.drawPath(closed);
+    }
+  }
+
+  // The lane's own curve: straight segments between breakpoints, because that is what the value actually
+  // does. The model states the curve once rather than re-deriving the player's per-frame emission.
+  p.setPen(QPen(ink, 1.6));
+  p.setBrush(Qt::NoBrush);
+  QPainterPath curve;
+  bool haveCurve = false;
+  for (const auto& pt : lane.points) {
+    const int x = xForTick(pt.tick);
+    if (x < 0) continue;
+    const int py = yForValue(pt.value);
+    if (!haveCurve) {
+      curve.moveTo(x, py);
+      haveCurve = true;
+    } else {
+      curve.lineTo(x, py);
+    }
+  }
+  if (haveCurve) p.drawPath(curve);
+
+  // Breakpoint dots, so a lane with a single point is still visibly a value rather than an empty band.
+  p.setPen(Qt::NoPen);
+  p.setBrush(ink);
+  for (const auto& pt : lane.points) {
+    const int x = xForTick(pt.tick);
+    if (x < 0) continue;
+    if (lane.points.size() <= 64) p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.0, 2.0);
+  }
+
+  p.restore();
+}
+
+void LaneCanvas::paintEvent(QPaintEvent* event) {
+  QElapsedTimer timer;
+  timer.start();
+
+  QPainter p(this);
+  p.fillRect(event->rect(), theme_.paneBg);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  p.setRenderHint(QPainter::TextAntialiasing, true);
+  p.setFont(theme_.uiFont(-1));
+
+  // The "nothing here" states are distinguished, because they mean different things: no track chosen is a
+  // UI state, and a track that uses no effects is a fact about the song.
+  if (seq_ == nullptr) {
+    p.setPen(theme_.textFaint);
+    p.drawText(rect(), Qt::AlignCenter,
+               QString::fromStdString(akseq::loc::tr("status.nothing.loaded")));
+    lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+    return;
+  }
+  if (track_ < 0) {
+    p.setPen(theme_.textFaint);
+    p.drawText(rect(), Qt::AlignCenter,
+               QString::fromStdString(akseq::loc::tr("status.track.none")));
+    lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+    return;
+  }
+  if (lanes_.empty()) {
+    p.setPen(theme_.textFaint);
+    // Two different statements, and they must not be collapsed into one blank band: a track that touches no
+    // effects at all, versus an effect that is inserted but has written no breakpoints yet.
+    const QString none =
+        page_ == 0
+            ? QString::fromStdString(
+                  akseq::loc::tr("lanes.none", {{"track", std::to_string(track_ + 1)}}))
+            : QString::fromStdString(akseq::loc::tr("rack.no.values",
+                                                    {{"effect", akseq::edit::effectKindName(kind_)}}));
+    p.drawText(rect(), Qt::AlignCenter, none);
+    lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+    return;
+  }
+
+  const int viewW = width();
+  int y = 0;
+  for (const auto& lane : lanes_) {
+    // THE USER'S VERTICAL ZOOM scales the band. Clamped so a lane cannot be zoomed below the height at which
+    // its breakpoint dots and its value strip stop being readable — the same reason the other two panes clamp.
+    const int baseH = page_ == 0 ? kLaneHeight : kBigLaneHeight;
+    const int bandH = page_ == 0
+                          ? std::clamp(static_cast<int>(std::lround(baseH * verticalZoom_)), 18, 220)
+                          : std::min(static_cast<int>(std::lround(baseH * verticalZoom_)),
+                                     std::max(40, height() - kPlotPad * 2));
+    const int bandW = std::max(1, viewW - originX_);
+    const QRect band(originX_, y, bandW, bandH);
+    if (band.top() > height()) break;
+
+    // The per-effect page's value strip, above its band. Drawn before the band so the band's own edge sits
+    // on top of the seam.
+    if (page_ != 0) {
+      p.setPen(theme_.textDim);
+      p.drawText(QRect(metrics::kPad, y, std::max(40, originX_ - metrics::kPad * 2), kHeaderHeight),
+                 Qt::AlignLeft | Qt::AlignVCenter,
+                 QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
+      p.setPen(theme_.textPrimary);
+      p.drawText(QRect(originX_, y, bandW - metrics::kPad, kHeaderHeight),
+                 Qt::AlignLeft | Qt::AlignVCenter, valuesText(lane));
+    }
+    paintLane(p, lane, band);
+    y += bandH + kLaneGap;
+  }
+
+  // The label column's right edge, drawn last so no lane paints over it.
+  p.setPen(theme_.border);
+  p.drawLine(originX_ - 1, 0, originX_ - 1, height());
+
+  lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+}
+
+// -------------------------------------------------------------------------------------------------
+// EffectRackView
+// -------------------------------------------------------------------------------------------------
+
+EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
+  // CONTENT ABOVE, TAB BAR LAST — so "tabs at the bottom" is a LAYOUT fact rather than a paint offset that
+  // can drift away from the bottom.
+  auto* layout = new QVBoxLayout(this);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(0);
+
+  stack_ = new QStackedWidget(this);
+  layout->addWidget(stack_, 1);
+
+  tabs_ = new QTabBar(this);
+  tabs_->setExpanding(false);
+  tabs_->setDrawBase(false);
+  tabs_->setUsesScrollButtons(true);
+
+  // Bottom row contains the tab strip and the vertical zoom buttons, removing any top header bar.
+  auto* bottomRow = new QWidget(this);
+  auto* bottomLayout = new QHBoxLayout(bottomRow);
+  bottomLayout->setContentsMargins(4, 1, 4, 1);
+  bottomLayout->setSpacing(2);
+  bottomLayout->addWidget(tabs_, 1);
+
+  auto* out = new QPushButton(QStringLiteral("v-"), bottomRow);
+  auto* in = new QPushButton(QStringLiteral("v+"), bottomRow);
+  for (QPushButton* b : {out, in}) {
+    b->setFixedWidth(26);
+    b->setFocusPolicy(Qt::NoFocus);
+    bottomLayout->addWidget(b);
+  }
+  connect(out, &QPushButton::clicked, this, [this]() { setVerticalZoom(verticalZoom_ / 1.25); });
+  connect(in, &QPushButton::clicked, this, [this]() { setVerticalZoom(verticalZoom_ * 1.25); });
+  vZoomOut_ = out;
+  vZoomIn_ = in;
+
+  layout->addWidget(bottomRow, 0);
+
+  connect(tabs_, &QTabBar::currentChanged, this, [this](int index) {
+    if (stack_ != nullptr) stack_->setCurrentIndex(index);
+    emit tabChanged(index);
+  });
+
+  rebuildTabs();
+}
+
+void EffectRackView::setTheme(const Theme& theme) {
+  theme_ = theme;
+  if (tabs_ != nullptr) {
+    // The tab strip is a Qt widget, so its colours come from a stylesheet — one string, built from the
+    // theme, so the strip cannot hold a colour the theme does not know about.
+    tabs_->setStyleSheet(
+        QStringLiteral("QTabBar::tab { background: %1; color: %2; border: 1px solid %3; "
+                       "padding: 4px 10px; margin-right: 1px; }"
+                       "QTabBar::tab:selected { background: %4; color: %5; border-bottom-color: %4; }")
+            .arg(theme_.panelBg.name(), theme_.textDim.name(), theme_.border.name(),
+                 theme_.headerBg.name(), theme_.textPrimary.name()));
+  }
+  applyTheme();
+}
+
+void EffectRackView::applyTheme() {
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setTheme(theme_);
+  }
+}
+
+void EffectRackView::setSequence(const akseq::codec::akao::Sequence* seq) {
+  seq_ = seq;
+  applySequence();
+}
+
+void EffectRackView::applySequence() {
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setModel(seq_, track_);
+  }
+  update();
+}
+
+void EffectRackView::setTrack(int track) {
+  if (track_ == track) return;
+  track_ = track;
+  // THE TABS FOLLOW THE TRACK. Which effects are inserted is a fact about the selected channel, so a tab
+  // list that did not follow the selection would offer a tab for an effect this track does not use.
+  rebuildTabs();
+}
+
+void EffectRackView::applyTrack() {
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setModel(seq_, track_);
+  }
+}
+
+void EffectRackView::setVerticalZoom(double factor) {
+  const double clamped = std::clamp(factor, 0.4, 4.0);
+  if (clamped == verticalZoom_) return;
+  verticalZoom_ = clamped;
+  // EVERY page, including ones created later: `rebuildTabs` reads `verticalZoom_`, so a tab added after a
+  // zoom opens at the zoom rather than at the default.
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setVerticalZoom(verticalZoom_);
+  }
+  update();
+}
+
+void EffectRackView::setTimeline(int originX, double pixelsPerTick, int scrollX) {
+  originX_ = originX;
+  pixelsPerTick_ = pixelsPerTick;
+  scrollX_ = scrollX;
+  applyTimeline();
+}
+
+void EffectRackView::applyTimeline() {
+  for (LaneCanvas* page : pages_) {
+    if (page != nullptr) page->setTimeline(originX_, pixelsPerTick_, scrollX_);
+  }
+}
+
+void EffectRackView::setTabs(const std::vector<EffectKind>& kinds) {
+  kinds_ = kinds;
+  rebuildTabs();
+}
+
+void EffectRackView::rebuildTabs() {
+  const int keep = currentTab();
+
+  // Tear the pages and the tabs down together, so the two lists cannot disagree about which effect a page
+  // belongs to even for one frame.
+  const QSignalBlocker block(tabs_);
+  while (tabs_->count() > 0) tabs_->removeTab(0);
+  for (LaneCanvas* page : pages_) {
+    stack_->removeWidget(page);
+    page->deleteLater();
+  }
+  pages_.clear();
+
+  // PAGE 0 IS "Main": every effect the selected track touches, each on its own lane.
+  tabs_->addTab(QString::fromStdString(akseq::loc::tr("fx.tab.main")));
+  auto* main = new LaneCanvas(0, stack_);
+  main->setTheme(theme_);
+  main->setModel(seq_, track_);
+  main->setVerticalZoom(verticalZoom_);
+  main->setTimeline(originX_, pixelsPerTick_, scrollX_);
+  stack_->addWidget(main);
+  pages_.push_back(main);
+
+  // AND ONE TAB PER INSERTED EFFECT, beside Main, in the order the shell gave. The list comes from
+  // `effectRack().inUse` on the shell's side, so this view never guesses which effects are inserted.
+  for (const EffectKind kind : kinds_) {
+    tabs_->addTab(QString::fromLatin1(akseq::edit::effectKindName(kind)));
+    auto* page = new LaneCanvas(1, stack_);
+    page->setTheme(theme_);
+    page->setKind(kind);
+    page->setModel(seq_, track_);
+    page->setVerticalZoom(verticalZoom_);
+    page->setTimeline(originX_, pixelsPerTick_, scrollX_);
+    stack_->addWidget(page);
+    pages_.push_back(page);
+  }
+
+  const int index = std::clamp(keep, 0, std::max(0, tabs_->count() - 1));
+  tabs_->setCurrentIndex(index);
+  stack_->setCurrentIndex(index);
+  lastPaintMs_ = 0.0;
+}
+
+bool EffectRackView::verticalButtonsReady() const {
+  // A real button has a parent and a non-zero size once the layout has run. `isVisible()` is NOT checked: a
+  // pane that has not been shown yet is legitimately not visible, and asserting on it here would make the
+  // check fail for a reason that has nothing to do with the buttons.
+  if (vZoomIn_ == nullptr || vZoomOut_ == nullptr) return false;
+  if (!vZoomIn_->isEnabled() || !vZoomOut_->isEnabled()) return false;
+  if (vZoomIn_->width() <= 0 || vZoomOut_->width() <= 0) return false;
+  // AND NOT INSIDE A TAB. A `QTabBar::setTabButton` would make the parent a tab, so this is the assertion
+  // that keeps a pane-wide control from silently becoming a per-tab one.
+  return vZoomIn_->parentWidget() != nullptr && vZoomIn_->parentWidget() != tabs_;
+}
+
+double EffectRackView::verticalZoomRoundTrip() {
+  if (vZoomIn_ == nullptr || vZoomOut_ == nullptr) return -1.0;
+  const double before = verticalZoom_;
+  // REAL clicks, through Qt's own signal, so this exercises the connection rather than the setter.
+  vZoomIn_->click();
+  const double zoomedIn = verticalZoom_;
+  vZoomOut_->click();
+  const double back = verticalZoom_;
+  // One more press of each, to prove the buttons keep working rather than firing once.
+  vZoomIn_->click();
+  vZoomOut_->click();
+  // `back` after one in-and-out must equal the start; a min or max clamp would legitimately stop the pair
+  // from cancelling, so the caller is told the numbers rather than only a verdict.
+  (void)zoomedIn;
+  return back == before ? before : -back;
+}
+
+int EffectRackView::tabCount() const { return tabs_ == nullptr ? 0 : tabs_->count(); }
+
+int EffectRackView::currentTab() const { return tabs_ == nullptr ? 0 : tabs_->currentIndex(); }
+
+QString EffectRackView::tabText(int index) const {
+  if (tabs_ == nullptr || index < 0 || index >= tabs_->count()) return QString();
+  return tabs_->tabText(index);
+}
+
+int EffectRackView::laneCount() const {
+  return pages_.empty() ? 0 : pages_.front()->laneCount();
+}
+
+QString EffectRackView::pageValues(int index) const {
+  if (index < 0 || index >= static_cast<int>(pages_.size())) return QString();
+  return pages_[static_cast<std::size_t>(index)]->pageValues();
+}
+
+int EffectRackView::pageLaneCount(int index) const {
+  if (index < 0 || index >= static_cast<std::size_t>(pages_.size())) return 0;
+  return pages_[static_cast<std::size_t>(index)]->laneCount();
+}
+
+void EffectRackView::selectTab(int index) {
+  if (tabs_ == nullptr || index < 0 || index >= tabs_->count()) return;
+  tabs_->setCurrentIndex(index);
+}
+
+double EffectRackView::lastPaintMs() const {
+  double worst = 0.0;
+  for (const LaneCanvas* page : pages_) {
+    if (page != nullptr) worst = std::max(worst, page->lastPaintMs());
+  }
+  return worst;
+}
+
+}  // namespace akseq::ui

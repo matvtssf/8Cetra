@@ -59,6 +59,22 @@ void EffectLanesView::setSharedScale(double pixelsPerTick, int scrollX) {
   viewport()->update();
 }
 
+void EffectLanesView::setScale(const TimelineScale* scale) {
+  scale_ = scale;
+  applyScale();
+}
+
+void EffectLanesView::applyScale() {
+  viewport()->update();
+}
+
+void EffectLanesView::setPlayheadTick(std::int32_t tick) {
+  if (playheadTick_ == tick) return;
+  playheadTick_ = tick;
+  // One line over a cached lane body, so this is a repaint rather than a rebuild.
+  viewport()->update();
+}
+
 void EffectLanesView::rebuildLanes() {
   lanes_.clear();
   hasLanes_ = true;
@@ -102,9 +118,17 @@ QColor EffectLanesView::laneColour(akseq::edit::EffectKind kind) const {
 }
 
 int EffectLanesView::xForTick(std::int32_t tick) const {
+  if (scale_ != nullptr) return scale_->xForTick(tick);
   if (sharedPpt_ <= 0.0) return -1;
-  return kLabelWidth + static_cast<int>(std::lround(static_cast<double>(tick) * sharedPpt_)) -
+  return originX() + static_cast<int>(std::lround(static_cast<double>(tick) * sharedPpt_)) -
          sharedScrollX_;
+}
+
+int EffectLanesView::originX() const {
+  // The shared left gutter, so a lane's tick 0 is at the same x as the notation's and the arrangement's.
+  // "This view will also match the zoom of the current views" is only half of it: it has to match the
+  // ORIGIN too, or the same tick is at two different x's and the playhead lands in two places.
+  return scale_ != nullptr ? scale_->originX() : kLabelWidth;
 }
 
 void EffectLanesView::paintEvent(QPaintEvent* event) {
@@ -157,7 +181,8 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
 
   int y = kRulerHeight - scrollY;
   for (const auto& lane : lanes_) {
-    const QRect band(kLabelWidth, y, std::max(1, viewW - kLabelWidth), kLaneHeight);
+    const int origin = originX();
+    const QRect band(origin, y, std::max(1, viewW - origin), kLaneHeight);
     if (band.bottom() < kRulerHeight || band.top() > viewport()->height()) {
       y += kLaneHeight + kLaneGap;
       continue;
@@ -175,7 +200,7 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     // the core's `effectKindName` (a name for an AKAO effect, the same class of term as an opcode or
     // a register name), so it is NOT translated here: L-10 keeps those identifiers as they are.
     p.setPen(ink);
-    p.drawText(QRect(metrics::kPad, y, kLabelWidth - metrics::kPad * 2, kLaneHeight),
+    p.drawText(QRect(metrics::kPad, y, origin - metrics::kPad * 2, kLaneHeight),
                Qt::AlignLeft | Qt::AlignVCenter,
                QString::fromLatin1(akseq::edit::effectKindName(lane.kind)));
     p.setPen(theme_.textFaint);
@@ -185,7 +210,7 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     const QString pointCountLabel = QString::fromStdString(
         akseq::loc::trPlural("lanes.points", static_cast<long long>(pointCount),
                              {{"count", std::to_string(pointCount)}}));
-    p.drawText(QRect(metrics::kPad, y, kLabelWidth - metrics::kPad * 2, kLaneHeight),
+    p.drawText(QRect(metrics::kPad, y, origin - metrics::kPad * 2, kLaneHeight),
                Qt::AlignLeft | Qt::AlignBottom, pointCountLabel);
 
     // Values are 0..127 for the AKAO effects; the velocity extension is 1..127 and the reverb is
@@ -278,7 +303,24 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
 
   // The label column's right edge, drawn last so no lane paints over it.
   p.setPen(theme_.border);
-  p.drawLine(kLabelWidth - 1, 0, kLabelWidth - 1, viewport()->height());
+  p.drawLine(originX() - 1, 0, originX() - 1, viewport()->height());
+
+  // ---- the playhead, at the same tick and on the same axis as the two panes above ------------------
+  //
+  // The user asked for "a working indicator bar that spans the top and bottom pane". This view is the
+  // bottom of the bottom pane, and the tick it uses is the tick the shell pushes to all three, so the bar
+  // is one line down the whole editor rather than three lines that happen to agree.
+  {
+    const std::int32_t tick = playheadTick_;
+    const int phx = xForTick(tick);
+    if (phx >= originX() - 1 && phx <= viewport()->width()) {
+      p.setPen(QPen(QColor(theme_.playhead.red(), theme_.playhead.green(), theme_.playhead.blue(), 70),
+                    5));
+      p.drawLine(phx, 0, phx, viewport()->height());
+      p.setPen(QPen(theme_.playhead, 1.5));
+      p.drawLine(phx, 0, phx, viewport()->height());
+    }
+  }
 
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
 }

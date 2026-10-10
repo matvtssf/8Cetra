@@ -1,10 +1,12 @@
 #include "playback.h"
 
 #include "akseq/audio/audio_output.h"
+#include "akseq/edit/effect_lanes.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 
 namespace akseq::ui {
 
@@ -14,6 +16,11 @@ namespace {
 // left both at their defaults and they agreed by accident; the moment either moved, every envelope
 // would have run 8.81% slow with nothing to show for it. One number, two consumers.
 constexpr unsigned kSampleRate = 48000;
+
+// THE AUDITION SLOT IS ONE SECOND, which is the note's own length: 96 ticks at the format's 48 ppqn is two
+// beats, and at the default 120 BPM that is exactly a second. The Win32 shell's `kAuditionSlotFrames` was
+// one second for the same reason, and a slot shorter than the note would clip a slow attack.
+constexpr std::size_t kAuditionFrames = kSampleRate;
 
 // Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
 // `frames * 2` samples written every time — a short write is a dropout, because the device has
@@ -63,6 +70,9 @@ void Playback::beginTail() {
 void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
   if (playing_.load(std::memory_order_relaxed)) {
     if (renderTarget_.player != nullptr) renderTarget_.player->render(interleaved, frames);
+    // A CLICK IS AUDIBLE OVER THE SONG, which is what auditioning a key while a track plays means. Mixed
+    // after the song's own render so the audition is added to it rather than replacing it.
+    mixAudition(interleaved, frames);
     return;
   }
 
@@ -74,6 +84,7 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
       if (renderTarget_.player != nullptr) {
         // Into the OUTPUT buffer, not a scratch one — that is the whole fix.
         renderTarget_.player->render(interleaved, frames);
+        mixAudition(interleaved, frames);
         return;
       }
     }
@@ -110,6 +121,141 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
     renderTarget_.player->render(nullptr, 0);
   }
   std::fill(interleaved, interleaved + frames * 2, std::int16_t{0});
+  // A STOPPED TRANSPORT STILL AUDITIONS. A key click with the transport stopped is the common case — that
+  // is what "audition the instrument" means before you play — and the silence written just above is what
+  // the audition is mixed into.
+  mixAudition(interleaved, frames);
+}
+
+// ---------------------------------------------------------------------------
+// Note auditioning
+// ---------------------------------------------------------------------------
+
+void Playback::playAudition(int program, int key, int velocity) {
+  // NO SONG, NO INSTRUMENT. The bank and the image are what make a key click sound like the track rather
+  // than like a tone, and without them there is nothing honest to render — silence is better than a beep
+  // that pretends to be the instrument.
+  if (player_ == nullptr || bank_ == nullptr) return;
+  if (key < 0 || key > 127) return;
+  velocity = std::clamp(velocity, akseq::edit::NoteVelocities::kMin, akseq::edit::NoteVelocities::kMax);
+
+  // A ONE-NOTE SEQUENCE: select the program, then play the key. `0xA1` ProgramChange is the event the
+  // Player's cue builder turns into CueKind::Program, and its operand IS the articulation index — so
+  // asking for the program by number is asking for exactly the instrument the track is playing.
+  akseq::codec::akao::Sequence one;
+  one.ppqn = akseq::codec::akao::kPpqn;
+  akseq::codec::akao::Track track;
+  track.offset = 0;
+
+  akseq::codec::akao::Event programEvent;
+  programEvent.offset = 0;
+  programEvent.opcode = 0xA1;
+  programEvent.operandBytes = 1;
+  programEvent.raw[0] = static_cast<std::uint8_t>(program & 0x7F);
+  programEvent.category = akseq::codec::akao::Category::Control;
+  programEvent.mnemonic = "ProgramChange";
+  programEvent.tick = 0;
+  programEvent.operand = program & 0x7F;
+  track.events.push_back(programEvent);
+
+  akseq::codec::akao::Event note;
+  note.offset = 1;
+  // The Player reads the CATEGORY, the key and the duration, not the opcode byte — a note's pitch and its
+  // length are packed into one opcode in the real stream, and this event is built rather than decoded.
+  note.opcode = 0x80;
+  note.category = akseq::codec::akao::Category::Note;
+  note.mnemonic = "Note";
+  note.tick = 0;
+  note.key = key;
+  note.duration = 96;  // 48 ppqn: two beats, so a slow attack is audible
+  track.events.push_back(note);
+
+  akseq::codec::akao::Event end;
+  end.offset = 2;
+  end.opcode = 0xFF;
+  end.category = akseq::codec::akao::Category::End;
+  end.mnemonic = "End";
+  end.tick = 96;
+  track.events.push_back(end);
+  track.endTick = 96;
+  track.reachedEnd = true;
+  one.tracks.push_back(std::move(track));
+
+  // THE VELOCITY IS APPLIED THE WAY THE VELOCITY LANE APPLIES IT, through the one function that owns that
+  // arithmetic, so a key clicked quietly sounds the same as a note dragged quiet in the lane. The sequence
+  // handed to the auditioner is the RENDER-ONLY expansion; `one` itself is never touched, and nothing here
+  // is ever exported.
+  akseq::codec::akao::Sequence toPlay = one;
+  if (velocity != akseq::edit::NoteVelocities::kDefault) {
+    akseq::edit::NoteVelocities auditionVelocity;
+    auditionVelocity.set(0, 1, velocity);  // note event offset 1: see `note.offset` above
+    toPlay = akseq::edit::expandVelocityForPlayback(one, auditionVelocity);
+  }
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kSampleRate;
+  options.bank = bank_;
+  // The drum kits (0xEC) live in the sequence overlay rather than in the sample bank, so the auditioner
+  // gets the same image the song's own Player did.
+  options.image = image_;
+  options.loop = false;
+
+  akseq::play::Player auditioner(toPlay, options);
+  std::vector<std::int16_t> pcm(kAuditionFrames * 2, 0);
+  auditioner.render(pcm.data(), kAuditionFrames);
+
+  // THE PEAK, taken here because this is the only moment the whole slot is known and this thread owns it.
+  // A peak of 0 means the note resolved to nothing — the bank has no sample for this key and program, or the
+  // envelope closed before a single frame — and a silent key click is a defect the user cannot distinguish
+  // from "the click did nothing".
+  int peak = 0;
+  for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+
+  // PUBLISH THE WHOLE NOTE AND THEN ITS CURSOR, both inside the lock, so the device thread can never read
+  // a half-written slot: it sees either the previous note or this one complete.
+  {
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    auditionPcm_ = std::move(pcm);
+    auditionPos_ = 0;
+    ++auditionCount_;
+    lastAuditionProgram_ = program & 0x7F;
+    lastAuditionKey_ = key;
+    auditionPeak_ = peak;
+    auditionActive_.store(true, std::memory_order_relaxed);
+  }
+
+  // AND THE DEVICE HAS TO BE RUNNING, or the buffer is never mixed and the click is silent. Starting it
+  // here rather than requiring the user to press play is the whole point of an audition; a machine with no
+  // device degrades to silence, which is what `startAudio` already reports in `status_`.
+  if (output_ == nullptr || !output_->isRunning()) startAudio();
+}
+
+void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
+  if (!auditionActive_.load(std::memory_order_relaxed)) return;
+  // TRY-LOCK, NOT LOCK: this is the device thread (see `audio_output.h`). Losing the race to the UI thread
+  // costs one buffer of attack, which is inaudible, and blocking here would be a priority inversion on the
+  // audio path.
+  std::unique_lock<std::mutex> lock(auditionMutex_, std::try_to_lock);
+  if (!lock.owns_lock()) return;
+
+  const std::size_t available = auditionPcm_.size() / 2;
+  const std::size_t pos = auditionPos_;
+  if (pos >= available) {
+    auditionActive_.store(false, std::memory_order_relaxed);
+    return;
+  }
+  const std::size_t n = std::min(frames, available - pos);
+  for (std::size_t i = 0; i < n; ++i) {
+    // SATURATED, not wrapped. The audition and the song can both be at full scale, and a wrapped sum is a
+    // loud crack rather than a loud chord.
+    const int left = static_cast<int>(interleaved[i * 2]) + static_cast<int>(auditionPcm_[(pos + i) * 2]);
+    const int right =
+        static_cast<int>(interleaved[i * 2 + 1]) + static_cast<int>(auditionPcm_[(pos + i) * 2 + 1]);
+    interleaved[i * 2] = static_cast<std::int16_t>(std::clamp(left, -32768, 32767));
+    interleaved[i * 2 + 1] = static_cast<std::int16_t>(std::clamp(right, -32768, 32767));
+  }
+  auditionPos_ += n;
+  if (auditionPos_ >= available) auditionActive_.store(false, std::memory_order_relaxed);
 }
 
 Playback::Playback() = default;
@@ -164,6 +310,7 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // never copied into SPU RAM and there is nothing for the FF4 bank to be overwritten by. Doing this by
   // omission rather than by comparing destinations is the point - see the header.
   const bool replaced = bankOverride != nullptr && !bankOverride->empty();
+  bankOverridden_ = replaced;  // reported by `bankWasOverridden()`, which a re-load needs to keep the bank
   if (replaced) {
     bank_ = std::move(bankOverride);
   } else {
@@ -204,7 +351,17 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // object.
   loopStartTick_ = player_->loopStartTick();
   loopEndTick_ = player_->loopEndTick();
-  player_->setReverbBypassed(reverbBypassed_);
+  // THE MUSIC TIMELINE, copied at the same moment and for the same reason: it is the Player's own
+  // unrolled events, it never changes until the next load, and the views need it on every paint. Taking
+  // it here rather than reaching through the Player per frame keeps the UI thread off an object the
+  // render thread is walking, and it is a MOVE rather than a copy of the whole expansion.
+  musicTimeline_ = player_->timeline();
+  hasTimeline_ = true;
+  // Reverb bypass / solo does not persist across loads or sessions.
+  reverbBypassed_ = false;
+  reverbSoloed_ = false;
+  player_->setReverbBypassed(false);
+  player_->setReverbSoloed(false);
   player_->setMutedTracks(mutedMask_);
 
   startAudio();
@@ -379,6 +536,14 @@ std::uint16_t Playback::voiceLevel(std::size_t voice) const {
   return player_ == nullptr ? 0 : player_->voiceLevel(voice);
 }
 
+std::uint16_t Playback::voiceVolLevel(std::size_t voice) const {
+  return player_ == nullptr ? 0 : player_->voiceVolLevel(voice);
+}
+
+std::uint16_t Playback::voiceFullLevel(std::size_t voice) const {
+  return player_ == nullptr ? 0 : player_->voiceFullLevel(voice);
+}
+
 double Playback::displaySeconds() const {
   // THE SECONDS THAT MATCH `displayTick`. Converted through the player's own tempo map rather than scaled by
   // `tick / lastTick`, which is a linear approximation and wrong on any song with a tempo change — the
@@ -432,6 +597,11 @@ void Playback::setTrackPan(int track, int pan) {
 void Playback::setReverbBypassed(bool bypassed) {
   reverbBypassed_ = bypassed;
   if (player_ != nullptr) player_->setReverbBypassed(bypassed);
+}
+
+void Playback::setReverbSoloed(bool soloed) {
+  reverbSoloed_ = soloed;
+  if (player_ != nullptr) player_->setReverbSoloed(soloed);
 }
 
 void Playback::setReverbWet(int percent) { reverbWet_ = percent; }

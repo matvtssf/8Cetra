@@ -73,6 +73,13 @@ struct Event {
   std::uint32_t target = 0;        // destination index for branches
 };
 
+// How deep counted `0xC8`..`0xC9` loops nest. The reference implementation keeps a fixed four-layer
+// stack, and the player's unroller honours the same limit, so a fifth nested LoopStart is read as a
+// plain event rather than opening a loop the hardware's own driver could not have represented. Named
+// here because three separate walks depend on it: the player's unroller, `edit::loopRegions`, and the
+// SVG/notation views. It was a bare `4` in each of them.
+inline constexpr int kLoopStackDepth = 4;
+
 struct Track {
   std::uint32_t offset = 0;        // index within the sequence
   std::vector<Event> events;
@@ -130,6 +137,31 @@ struct Sequence {
 // these rather than invent values the format cannot express. Exposed so there is one copy of the
 // table (dossier 2.16, VGMTrans DELTA_TIME_TABLE) instead of a second one drifting alongside it.
 [[nodiscard]] std::span<const std::uint16_t> deltaTimeTable() noexcept;
+
+// THE SPAN THE FILE ENCODES, in ticks, with the ties that follow it included.
+//
+// `Event::duration` has the DRIVER's two-tick note-off cut already applied (`delta - 2`, unless 0xCC Slur or
+// 0xD0 Legato was in force), while `Event::deltaTime` is the span as written: the note reaches exactly to the
+// next note's tick. docs/10 §10.5 puts the split in one sentence — "the duration encodes the full span, and
+// the two-tick cut is the driver's, not the file's" — and it is the FILE a notation view is a picture of. A
+// view that drew the cut instead put a notch between every pair of notes, which the user reported as "notes
+// stopping short before the next note starts".
+[[nodiscard]] std::int32_t writtenTicksOfNote(std::span<const Event> events, std::size_t noteEventIndex) noexcept;
+[[nodiscard]] std::int32_t writtenTicksOfNote(const Track& track, std::size_t noteEventIndex) noexcept;
+
+// HOW LONG A NOTE ACTUALLY SOUNDS, in ticks, INCLUDING THE TIES THAT FOLLOW IT.
+//
+// A note event's `duration` is its own delta minus the driver's two-tick gap, and the sound would end there —
+// except that a Tie has no sound of its own and extends the note before it. That is not a nicety: 0x86 (Tie)
+// alone occurs 5,128 times across the FF7 set, and every held string and brass line is built from it. The
+// Player has always honoured it (`Player`'s cue builder retargets the pending note-off on a Tie); the two
+// VIEWS read `Event::duration` and therefore drew every tied note short, which is the user's report: "note
+// lengths don't seem to match what note length is actually playing".
+//
+// The walk mirrors the player's rule — each following Tie extends the end — so the picture and the audio
+// cannot disagree. Returns at least 1 tick, so a zero-duration note is still one.
+[[nodiscard]] std::int32_t audibleTicksOfNote(std::span<const Event> events, std::size_t noteEventIndex) noexcept;
+[[nodiscard]] std::int32_t audibleTicksOfNote(const Track& track, std::size_t noteEventIndex) noexcept;
 
 // --- byte coverage ---------------------------------------------------------
 //

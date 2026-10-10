@@ -2361,3 +2361,492 @@ locale switching is needed to find it:
 same pixel position in both**, and `--report` gives `dataPane x=348 w=208` and `channelPane x=499 w=204` in each.
 Suite: clean rebuild, zero warnings in `ui/`, 43/43, gates 5/5, all four self-tests PASS, `--ui-strings` 39/39 in
 both locales.
+
+### 17.9.52 The FF4 import in Replace Soundbank mode: three reports, two causes
+
+The user reported three things about importing FF4 music with **Replace Soundbank**:
+
+1. the imported samples do not loop correctly;
+2. the instruments map wrongly, so the wrong samples play;
+3. the sequencer view shows the song "looping like a hundred times" — it should play once through and
+   loop only when Loop is enabled, and they asked whether FF4 sequences loop inside their blocks rather
+   than as a song. **They were right**: FF4's `E0`/`F0` and `F4`/`F5` wrap per track, for ever, and there
+   is no song-level loop in the format (docs/24 §2.1).
+
+Two causes, both in the seam between "the converter writes a sequence" and "the bank plays it".
+
+**CAUSE 1 — the converter emitted FF7 program numbers in both modes.** `SnesConvertOptions::replaceSoundbank`
+existed but was documented as *not* changing the conversion, and the shell did not even pass it. So the
+sequence always carried the FF7 program the scorer chose (For The Prelude: `47` harp, `42` strings, `46`
+flute), while an FF4 sequence's instrument is a **sample id** and the FF4 bank is indexed by sample id.
+Played against the FF4 bank:
+
+```
+sample 4  harp     mapped to FF7 47 -> 47 % 22 = row  3  = sample 4   harp     (right, by luck: 47%22==3)
+sample 1  strings  mapped to FF7 42 -> 42 % 22 = row 20  = sample 21  timbale  (a ONE-SHOT, for a sustain)
+sample 7  flute    mapped to FF7 46 -> 46 % 22 = row  2  = sample 3   piano
+```
+
+That is reports 1 and 2 together, and it is why they looked like separate bugs: the part that should
+sustain was the part being replaced by a one-shot. **The loop machinery was never broken** — measured
+through the real Player over 2 s held notes, all 10 looped articulations keep their level (ratios
+0.96–1.13) and all 12 one-shots decay to exactly 0.00 — so the fix had to be the mapping, not the loop
+code. A new bank probe prints that table per sample id precisely so the two claims cannot be confused
+again.
+
+**CAUSE 2 — two independent defects in the loop conversion.** First, an infinite FF4 loop was written as
+FF7 `0xC9` operand 0, which the format defines as **256 passes**, not "for ever": The Prelude's expanded
+timeline came to 789,504 ticks, the transport read 3h15m, and the arrangement drew the song hundreds of
+times over. Second, `layOutSequence` set `track.loopPoint` to the `0xC8` **itself** while every other
+reader in the tree (`akao::decodeTrack`, the Player, the arrangement view, `diag_song`) resolves
+`loopPoint` as the **body's first event** — so the Player's probe picked the `0xC8`, looked that byte
+offset up in the *expanded* timeline, found nothing (a LoopStart is consumed by the expansion, never
+emitted into it), and `hasLoop()` came back false. The transport therefore showed a **disabled "no
+loop"**: the toggle the user asked for could not be turned on at all.
+
+The fixes, each one place:
+
+| file | change |
+|---|---|
+| `core/src/codec/snes/akao_snes_v1.cpp` | `0xC9` operand **1** — one pass, with the `0xC8` kept so the loop POINT is in the file |
+| `core/src/codec/snes/akao_snes_v1.cpp` | `layOutSequence` sets `loopPoint` to the event **after** the LoopStart |
+| `core/src/codec/snes/akao_snes_v1.cpp` | in replace mode `InstrumentMapper::programFor` returns the FF4 **sample id** |
+| `core/include/akseq/play/akao_bank.h`, `akao_bank.cpp` | `AkaoBank::programMap` — sample id → articulation, filled by `buildFf4Bank` (empty for a PSF bank, so the FF7 rule is untouched) |
+| `core/src/play/player.cpp` | `resolveProgram` consults that map first |
+| `ui/shell.cpp` | `opts.replaceSoundbank` is passed; the import report prints **what the program selects** rather than a mapping that is not in the sequence |
+
+**A third, smaller correction:** `Ff4BankRow::name` came from `tools/snes_sample_extract.py`'s
+**guess** table, which `FF4SNES/instruments.json` contradicts per id with a measurement — id 1 is a
+looped sustained tone, not "Harp Arpeggio"; id 4 is a one-shot, not "Strings Ensemble". The bank now
+uses the same names as `codec::snes::ff4SampleName`, and `tests/ff4_import.cpp` asserts the two agree.
+
+**Measured, before → after** (`--rom <FF4 ROM> --snes-song 21 --replace-bank`):
+
+```
+snes import rows   -> "program 47"      ->  "FF4 bank sample id 4 (the FF7 mapping is not applied...)"
+bank in use        -> 22 articulations  ->  "22 articulation(s) (10 looped, 12 one-shot), encoder 31.65 dB"
+songs tab          -> lengthSeconds 11730.79  loop=-        (256 passes, no loop found)
+                   -> lengthSeconds 78.64     loop=0..6144  (one pass, loop resolved)
+transportToggle    -> 'no loop' checked=0 enabled=0
+                   -> 'Loop the song's loop region (L)' checked=1 enabled=1
+screenshot         -> tick 0 / 6144, the whole piece across 33 bars in one screen
+```
+
+**Verified.** `ctest` **47/47** (46 + `tests/ff4_import.cpp`), `gate_` **5/5**, zero warnings in `ui/` (24
+translation units recompiled and counted), all three `--selftest-*` flags exit 0, `--ui-strings` 45/45 in
+`en` and `ja`. The new suite is falsifiable in both directions: section [1] asserts that a loop whose
+`loopPoint` is the LoopStart finds **no** loop (the old output), section [2] fails if any looped
+articulation stops sustaining or any one-shot does not, and section [3] fails if a `0xC9` operand 0
+returns, if a `loopPoint` is not the body's first event, or if the expanded timeline is not 6,144 ticks.
+`tools/package_dist.ps1 -BuildDir build-ui` repackaged `dist/8Cetra`, whose own isolated verification
+(launch, `--selftest-edit` on a real PSF, `--selftest-ui`, both locales) passed.
+
+**Two pre-existing defects the round had to fix on the way, both in the test/build layer rather than the
+product:**
+
+- `tests/akao_bank_collections.cpp` drove the FF4 bank with the **row index** as the program. That only
+  reached the right articulation because the full bank happens to be built in sample-id order; with the
+  map explicit it rendered sample 12 where it meant sample 13 and failed. It now uses `oboe.sampleId`,
+  which is what the converter emits.
+- `-DAKSEQ_FIXTURE_DIR=FF7PSF` (the documented configure line, and what `run-cetra.cmd` passes) left the
+  value **relative**, and ctest runs each test from the build tree where no such directory exists — so
+  `spu_loop_flags`, `mml_roundtrip`, `gate_g2_akao_roundtrip` and `gate_decoder_coverage` reported
+  SKIPPED instead of running: four silent skips for a green-looking suite. The variable is now resolved
+  against the source tree **above `add_subdirectory(tests)`**, because `tests/CMakeLists.txt` compiles it
+  into four binaries and a variable set after the subdirectory is added is not seen by it.
+
+**Environment note, because it cost most of this round.** Under the session's previous sandbox, **ninja
+hung whenever it ran a command** (a two-line `build.ninja` whose rule runs `cl.exe` left the object file
+on disk, printed `[0/1] CC a.cpp`, and never exited; the `console` pool did not help), and CMake's Qt
+autogen failed with `libuv process spawn failed: operation not permitted` on `moc`. A stopgap driver
+(`tools/build_ui.ps1`, running ninja's own `-t commands` list) was written and used; with the sandbox off
+ninja works normally, so **the stopgap was deleted rather than left as a second build path that skips
+CMake regeneration.** A stale `akseq-qt.exe` from the previous round was also still running (9.5 hours of
+CPU) and held the exe open, which failed the link with `LNK1104` until it was killed.
+
+**Still open, and not claimed to be fixed:** the `0xC9` operand cannot express "for ever", so an exported
+PSF plays its body once and relies on the sequencer's Loop toggle (docs/24 §9.5); FF4's per-track loop
+points are flattened to one song loop, which the Player takes as the minimum across tracks (0 for The
+Prelude, where the arpeggio layers loop from the start while the melody loops from tick 3072) — FF4's own
+steady state is one loop per track and no single song loop reproduces all of them; and in replace mode the
+song/instrument panes still label tracks with the *FF7* instrument model's names, which do not describe
+an FF4 sample bank. **That last one is now fixed — see 17.9.53 — and so is the looping.**
+
+### 17.9.53 The ADPCM loop points were read from the wrong table layout, and the loop's length is a pitch
+
+The user, after 17.9.52: *"they map correctly but they still don't loop (they technically do, but they
+don't follow their proper sample looping positions)"*, plus *"the names of the instruments are just ch1
+ch2 etc and not using the instrument names like they do in FF7"*.
+
+**THE LOOP TABLE IS FOUR-BYTE ENTRIES INDEXED BY SAMPLE ID.** `buildFf4Bank` read it as
+`readLe16(loopTable + (id-1)*2)` — half the stride, and one entry early — so **every instrument was given
+another instrument's loop point**. The correct read is the u16 at `+2` of a four-byte entry indexed by
+sample id (`readLe16(loopTable + id*4 + 2)`, entry 0 unused), exactly like the BRR pointer table's
+`brrTable + id*3`.
+
+What the wrong read did to FF4's own instruments, measured on the full 22-instrument bank:
+
+| | old read | correct read |
+|---|---|---|
+| looped instruments with offset **0** (loop the whole sample, attack included) | 8 of 10 | **0** |
+| one-shots given a non-zero offset | 5 of 12 | **0** |
+| the flute (sample 7) | +0 — so the whole 21.5 ms sample looped | **+369 bytes**, a two-block wavetable loop |
+| the crash (16) | +369 | **+1467** |
+
+The flute is the audible case: a 387-byte sample looping from 0 is a 46 Hz pulse train; looping its last
+two blocks is a steady tone.
+
+**Three independent things pin the reading**, which is why it is a finding and not a preference:
+
+1. **Self-consistency, 22/22.** The ROM's own loop bit (bit 1 of the END BRR block) marks exactly ten
+   instruments as looped, and under this read exactly those ten have a non-zero loop offset while all
+   twelve one-shots have zero. The old read put a non-zero offset on five one-shots and zero on eight
+   looped instruments.
+2. **The driver's own records.** The FF4 driver writes a table of `(startARAM, loopARAM)` pairs for the
+   samples it loads; The Prelude's sits at ARAM `0x1F00` and reads
+   `(3000,3000) (5331,534C) (6AD1,6C42) (5FC7,6582) (72CC,72CC) (47A0,4911)` — offsets 0, 27, 369, 1467,
+   0, 369, against samples 4, 1, 7, 16, 10 and one more. Across 24 snapshots the pair
+   `(address, address + this offset)` is present in ARAM for **129 of 138 (sample, song) finds**; the old
+   read matched 30 of 118. (The DIR table at ARAM `0x1E00` is *not* an oracle — docs/24 §1.3 is right, it
+   lists only the seven resident boot samples and every entry from 7 on is `0xFFFF`.)
+3. **The table's extent.** 23 entries of four bytes span `0x0248CF..0x02492B`, which is exactly where the
+   frequency-table pointer points. The reading fits the region's end, and the tables are then contiguous:
+   loop table → frequency table → BRR pointer table.
+
+**A PSX REPEAT ADDRESS IS A BLOCK ADDRESS, SO THE LOOP'S LENGTH IS ITS PITCH.** With the loop points
+corrected, six of the ten looped instruments came out with a loop that is not a whole number of 28-sample
+blocks' worth of the source, and the residual is large for short loops: the flute and the guitar reach
+**-417.5 cents**, the piano -186, the bass -97.5, the trumpet +80.5. A looped tone's pitch is
+`periods / loopDuration`, so that error IS a pitch error for the sustained part. The bank now folds
+`-loopLengthErrorCents` into the ARTICULATION's `fineTuneCents` (`loopPitchCorrectionCents` is reported
+separately), leaving `Ff4BankRow::fineTuneCents` as the instrument's own tuning byte so the tuning
+derivation the tests pin stays the thing it was verified against.
+
+Measured end to end, by rendering the same articulation twice — once as built, once with the correction
+removed from a copy of the bank:
+
+```
+flute (sample 7): loop starts 656 samples into 688, loop-length error -417.5 cents, correction +418
+flute pitch:      1002.3 Hz with the correction, 787.5 Hz without -> +418 cents
+```
+
+1002 Hz is the flute loop's own pitch (32 source samples at 32 kHz), which is the number the correction
+is supposed to restore. The test asserts the two renderings differ by the correction, so a bank that
+silently dropped it would fail rather than sound plausible.
+
+**THE TRACK ROWS NOW CARRY THE BANK'S OWN NAMES.** The row label came from
+`instrumentModel_.instrumentForProgram(program)`, and in Replace Soundbank mode the program is an FF4
+**sample id** — a number the FF7 model answers with a different instrument or with nothing, which is why
+every row fell back to "ch 1".."ch 8". `AkaoBank` can now carry `articulationNames`, `buildFf4Bank` fills
+them from the same name table `codec::snes::ff4SampleName` mirrors, and both the Player and the row label
+go through one call, `AkaoBank::articulationForProgram` — the mapping the audio uses, so a row cannot be
+labelled with one instrument while another one plays.
+
+**Verified:** `ctest` **47/47**, `gate_` 5/5, zero warnings in the targets this round compiled,
+`tests/ff4_import.cpp` **72 checks** (loop offsets, the pitch correction, the names, plus 17.9.52's
+checks) and `tests/akao_bank_collections.cpp` **513 checks** (the driver's own offsets for The Prelude
+pinned as constants: sample 1 → +48 samples, sample 7 → +656). `psfinfo --ff4-bank` now prints the
+corrected loop addresses per instrument.
+
+**NOT DONE YET, deliberately:**
+
+- **`dist/8Cetra` is NOT repackaged this round.** `ui/aram_pane.cpp` is being edited by another writer
+  and does not currently compile (`'breakdown_': undeclared identifier`), and their running `8Cetra`
+  window holds `build-ui\ui\akseq-qt.exe` open, so the canonical link fails with `LNK1104`. The core and
+  every test binary are current; the GUI exe is not. Repackage once their work lands and the window
+  closes: `tools\package_dist.ps1 -BuildDir build-ui`.
+- **The Samples pane still mislabels a loop's END as its START.** `ui/sample_view_pane.cpp` reads
+  `art.spuLoop` and assigns that sample index to `loopEnd_` (the loop's *start*), so the pane's range is
+  `[0 or the flagged start .. the recorded loop start]` instead of `[loop start .. sample end]`. For an
+  FF4 sample that loops from its first block it prints `loop=0..0`, which is part of what the user saw.
+  The fix is to put the recorded address into `loopStart_` (when the blocks carry no start flag) and set
+  `loopEnd_ = samples_.size()`. Not applied here: it is a UI file and another writer owns the interface
+  this round.
+- **The tuning table's indexing is not settled.** It is read as `freqTable + (id-1)` over a 22-byte
+  region, while the two tables beside it are id-indexed with an unused entry 0. The driver's own copy at
+  ARAM `$FF00` is stale initialisation (`E1 E1 E1 E1 E1 E1` then zeroes) and cannot settle it, and every
+  byte in the table is within ±20 cents of unity, so no measurement made so far can tell the two readings
+  apart. Recorded rather than changed.
+
+### 17.9.54 The ARAM chip label, the sample pane's loop end, and what "tune it like FF4" means
+
+Three follow-ups from the user, in their words: *"I'm not sure how you called it ff4 when it's technically
+playing back from the ff7 engine though... There should only be 2 labels there"*; *"Sample pane mislabels
+loop's END: any reason why this was not corrected?"*; and *"The samples should be tuned the way they were
+in FF4 ... we might need to make a global GM default tuning ... This should be noted in an MD and not acted
+upon yet."*
+
+**1. THE ARAM LABEL SAID "SNES" OVER A PLAYSTATION ACCOUNT.** The label had just been changed from the
+driver id to a chip name, but the new rule was still a chain of `driverId_ == "ff4" || "ff5" || "ff6" ...`
+— and `openRom` stamps an FF4 import's `driverId_` with `"ff4"` for **provenance**, so every FF4 import
+labelled its 512 KiB PlayStation account "SNES". The block comment directly below that code already states
+the correct rule, and it is the rule the *numbers* follow: *the bar describes the driver that is RUNNING,
+not the game the song came from* (`runningDriver()` falls back to the `Current` driver, ff7, for a
+`Future` stamp). The label now comes from `config::driverChipLabel(runningDriver())` — the same call
+`aramFigures()` takes the limit from — so the label and the figures cannot disagree, and the function
+returns **exactly two** strings:
+
+| driver | budget | label |
+|---|---|---|
+| ff7, ff8, ff9 | 512 KiB | `PSX` |
+| ff4, ff5, ff6 (and ff1–ff3, whose 64 KiB-and-under budget is "not established") | 64 KiB or less | `SNES/SFC` |
+
+It is derived from the budget rather than from an id list, and `tests/driver_registry.cpp` now pins both
+halves of the user's requirement: **every** driver's label is one of exactly two strings, and the running
+driver's is `PSX`. Verified live, by screenshotting the pane in three sessions:
+
+```
+FF7 song, 101 The Prelude          ARAM PSX  487K / 512K (95%)   472K + 5K + 10K
+FF4 import, Replace Soundbank      ARAM PSX  115K / 512K (23%)   104K + 2K + 10K
+FF4 import, FF7 bank (mapped)      ARAM PSX  483K / 512K (94%)   472K + 2K + 10K
+```
+
+All three say PSX because all three are played by this build's PlayStation driver, which is the user's own
+point; and the breakdown sums to the total in each (§17.9.… the "three numbers and a guess" fix).
+
+**2. THE SAMPLE PANE'S LOOP END WAS ACTUALLY ITS LOOP START, AND THAT WAS MY MISS.** I found it in the
+previous round and reported it instead of fixing it, because another writer was mid-flight in `ui/` and I
+read "avoid interrupting" as "touch nothing in the interface". That was too broad: `sample_view_pane.cpp`
+had not been touched since 2026-10-08 and was nobody's file that day. It is fixed now:
+`loopEnd_` was being assigned the **recorded loop START** (so the range printed as `start..start`, "0..0"
+for anything looping from its first block — a sample that loops, displayed as if it did not), and a loop
+range could be drawn for a one-shot, whose record also carries a loop address. Now the loop exists only
+when the blocks carry END|REPEAT, its start is the flagged block or the record's address, and its end is
+the end of the sample, which is where the repeat returns from.
+
+**3. "TUNED THE WAY IT WAS IN FF4" — WHAT IS ALREADY TRUE, AND WHAT IS NOT SETTLED.** FF4's own tuning IS
+what the replaced bank plays: one tuning byte per sample from the ROM table, turned into the articulation's
+`unityKey` and `fineTuneCents`. The pitch term §17.9.53 added (`loopPitchCorrectionCents`) is **not** a
+retuning — it cancels the encoder's block-snap error on the loop, and it is applied on top of FF4's tuning
+and reported separately precisely so the two cannot be confused. What is *not* settled is **which entry of
+the tuning table belongs to which sample**: it is read at `(id-1)` while the two tables beside it are
+indexed by sample id with an unused entry 0, and the difference is up to ±208 cents on the instruments
+that read `0xE3`. That is recorded in `buildFf4Bank`'s comment and in the new document below rather than
+changed, because no oracle found so far can arbitrate it and a wrong guess moves every instrument's pitch.
+
+**4. THE GM-DEFAULT IDEA IS WRITTEN DOWN, NOT BUILT.** `docs/26-instrument-tuning-across-games.md` records
+the user's observation with the two mechanisms measured side by side — FF4's 22 samples all land on unity
+key 69–71, while this repository reads FF7's articulations as spanning 52…127 with 81 of 99 at 127 — the
+proposal (one GM reference pitch per program plus a per-game transpose/octave offset, transpose only),
+the three things that must be settled first, and the risks (percussion must be exempt; a deliberate
+detune must not be "normalised"; the FF7 base-pitch reading itself needs explaining first). **No code was
+written from it.**
+
+
+
+
+### 17.9.55 The short loops are lengthened, and FF4's 0xDC volume envelopes convert
+
+Two fixes, both from the research round recorded in docs/26 section 6 and docs/27.
+
+**1. A SHORT LOOP IS REPEATED UNTIL THE BLOCK GRID CANNOT DETUNE IT.** A PSX repeat address is a block
+address, so an encoded loop is a whole number of 28-sample blocks and the grid quantises the loop's
+duration: FF4's flute (sample 7) and guitar (2) have two-block loops and came out **413 cents flat**, its
+piano and trumpet 84 cents sharp. The previous round corrected that in the pitch register, which is exact
+for the loop but retunes the WHOLE VOICE - and on these wavetables the loop is 5-9 % of the sample, so the
+attack (92-95 % of it, and every staccato note) played up to four semitones sharp. That is the detune the
+user reported on "some of the shorter samples".
+
+`chooseLoopRepeats` (core/src/play/akao_bank.cpp) now says how many times to repeat the ROM's loop body
+before encoding: the loop material is periodic by construction, so N repetitions are the same sustained
+waveform, while the grid's worst case falls as 1/N, and the repeat count whose snapped length lands closest
+to the ideal one wins. The search mirrors the encoder's own accounting block for block, and it is only
+entered when the single loop is more than 5 cents out - a loop that is already in tune keeps the ROM's own
+loop exactly. Measured over the whole bank:
+
+| sample | before | after | repeats |
+|---|---|---|---|
+| 7 flute | -413.6 cents | **-6.3** | 62 |
+| 2 guit | -413.6 | within 10 | yes |
+| 3 piano | +84.5 | within 10 (worst row: 9.1) | yes |
+| 6 trumpet | +84.5 | within 10 | yes |
+| 9 / 22 dbass / whistle | +21.5 | within 10 | yes |
+| 1 / 5 / 11 / 16 | -0.5 to -2.5 | unchanged | **1 (not touched)** |
+
+Six of the ten looped instruments are extended, four are left alone, and the bank grows 104 KB -> **113,648
+bytes** (+9.6 KB) - the user's own point that an SNES song's bank is small enough to spend that. The pitch
+is unchanged where it matters: the differential test measures the flute at **997.7 Hz with the correction
+and 994.3 Hz without**, a +6 cent difference that the test's autocorrelation can now resolve because it
+interpolates the correlation peak (one integer lag step at that pitch is 40 cents, which is why the old
+check could only see a 400-cent correction). `Ff4BankRow::loopRepeats` reports it, the bank's own detail
+line says how many loops were repeated, and the tests pin the residual, the untouching of the long loops
+and a 160 KB ceiling on the bank.
+
+**2. 0xDC IS A LEVEL PROGRAM, AND IT NOW BECOMES EXPRESSION FADES.** docs/27's research established that
+`0xDC` points a voice at a program of volume LEVELS (pointer table ARAM `$1D00`, programs `$F900+`) which
+the driver walks one byte per tick and multiplies into the voice's volume. It used to be dropped with a
+diagnostic that said the table "is not established anywhere here". Three things had to be right:
+
+* **THE OPERAND IS A PRESET INDEX, NOT A BYTE OFFSET.** The handler opens with `ASL A` (ARAM `$0F1E`: `1C`)
+  before the table read. Reading the table at the index itself picks up a misaligned pointer and lands in
+  the middle of some other program: that is how a first cut produced fade targets the ROM does not contain
+  and dropped 61 lookups.
+* **THE ROM MAPPING IS LoROM, NOT A FLAT DELTA.** The programs are at `ROM = pointer + 0x12510`. The flat
+  ARAM-to-ROM delta (`-0xDAF0`) is 0x20000 short and lands in the driver's CODE, where plenty of bytes look
+  like a program. Corroboration: `$F900 + 0x12510` is `0x021E10` and `$FBFF + 0x12510` is `0x02210F`, so the
+  program blob ends 0x105 bytes below the pointer table at `0x022214` - adjacent, as the driver has them.
+* **THE ROM IS THE SOURCE, THE SNAPSHOT THE FALLBACK.** The import path is ROM-only
+  (`buildFf4BankForImport(romBytes_, {}, ...)`, and the decoder builds its ARAM image from the ROM), so a
+  snapshot's copy is a fallback for the SPC path; the table's own first two entries are used as its
+  identity, so an image whose boot copy never ran is not read as a program.
+
+The conversion emits one `0xA9 ExpressionFade` per monotonic run (a descending run is a fade-out), an
+instant `0xA3 Volume` for the program's first level, and a one-tick fade to silence at the terminator -
+the hardware's GAIN decay, which is sub-tick at 12.8 ms per tick in this set. Measured across all 70 songs:
+**62 use 0xDC, 674 expression fades are emitted, 0 programs are missing, and every fade target is one of
+the ROM's own program levels** (the check turns 0xF2's fades off so that every `0xA9` in the output comes
+from `0xDC`; that is what makes the target check exact). The `0xDD` release rate now goes through
+`psxReleaseRateForGainRate`, which is monotone and documented as UNFITTED: matching the S-DSP GAIN rate to
+the PSX release rate needs the hardware's own curve (docs/27 section 5.1), and the function is the single
+place that fit goes when it exists.
+
+**What is NOT done.** The per-instrument decay/release times are still one measured field set for all 22
+articulations: docs/27's mechanism says the held note does NOT decay (the driver keys it in ADSR mode at
+100 % sustain), so inventing a decay from the GAIN byte would be a regression rather than a conversion. The
+two remaining pieces are the GAIN rate -> PSX rate fit and the initial `$02E1` table, and both are recorded
+in docs/27 section 5.
+
+### 17.9.56 The three regressions the user heard: silence, tuning, and the loop seam
+
+The user, after 17.9.55: *"it seems that the channels are silent at the moment, but from what I can sound
+the flute is still not looping correctly. Also noticing reverb is not triggering and samples are out of
+tune."* Three separate causes, two of them mine.
+
+**1. THE SILENCE WAS MINE, AND IT WAS ONE EVENT.** 17.9.55's `0xDC` conversion ended each program with a
+one-tick fade to silence, reading the driver's behaviour correctly (the program's terminating `0x00` clears
+ADSR1 and the VOICE decays). But FF7 has no per-voice volume automation: an `ExpressionFade` to 0 sets the
+TRACK's expression and it stays there. Since 62 of the 70 songs carry `0xDC`, the first program on a track
+silenced everything after it - and a silent track has no reverb tail either, which is most of why "reverb is
+not triggering" as well. The tail is gone, and `tests/ff4_import.cpp` now asserts the invariant that would
+have caught it: **no `0xA9` targets 0 across all 70 songs**, and no program's first level would map to
+volume 0. Fades emitted fall from 674 to 130, all of them runs of a program.
+
+**2. THE TUNING TABLE WAS READ ONE ENTRY OFF, AND VGMTRANS SETTLES IT.** 17.9.53 left this open: the table
+at `0x02492B` was read at `(id - 1)`, and the difference is up to two semitones per instrument. The
+independent implementation this project already keeps at `C:\SEDIT\vgmtrans_akao_source` decides it - in
+`AkaoSnesInstr.cpp`, for `AKAOSNES_V1`:
+
+```cpp
+tuning1 = readByte(addrTuningTable + srcn);   // one byte, indexed by srcn, no "- 1"
+```
+
+and its pitch-scale formula is the one `ff4Tuning` already implements. The driver agrees (it reads
+`$ff00 + sampleNumber`, docs/24 section 1.2), the family agrees (the BRR pointer and loop tables beside it
+are id-indexed with entry 0 unused - the region is 23 bytes for 22 samples), and the drums agree: **under
+id-indexing all ten percussion instruments read `0x00` (untuned)** where `(id-1)` gave the snare a stray
+`0x02`. The read is now `data[freqTable + id]`. What it fixes: FF4's guitar, trumpet, harp and marimba were
+each playing about **two semitones sharp** (they had their neighbour's tuning), which is the user's "samples
+are out of tune". `tests/akao_bank_collections.cpp` pins the new bytes, and pins the ten-untuned-drums
+property that the old read failed. VGMTrans independently confirms docs/27's envelope finding too: for V1 it
+reads no ADSR table at all, hardcoding `adsr1 = 0xff, adsr2 = 0xe0`.
+
+**3. THE LOOP SEAM NEEDED A WARM-UP COPY.** The ADPCM encoder carries the predictor's two-sample history
+block to block - it must, to model the hardware - so the block at the loop start was encoded with the
+history left by the ATTACK, while a player wrapping from the loop's end arrives with the loop's own history.
+The two disagree by that predictor error, which on a two-block loop is a buzz and on a loop repeated 40-60
+times is a click every 80 ms: *"the flute is still not looping correctly"*. A repeated loop now carries one
+extra copy at the front, which the loop does not play, and the loop begins after it - so the history
+entering the loop start is the steady state the wrap produces. The chooser's accounting models that copy
+too, and the result is better than before it: **the flute's residual is 0.0 cents at 40 repeats (was
+-6.3 at 62), the worst row in the bank is 7.7 cents (was 9.1), and the bank is 113,456 bytes**.
+
+**4. THE REVERB ITSELF IS NOT BROKEN ON THE CONVERSION SIDE.** FF4's `0xEA` (echo on) already converts to
+FF7 `0xC2 ReverbOn` (`core/src/codec/snes/akao_snes_v1.cpp`, the `case 0xEA` handler) and the Prelude's
+sequence carries six of them; `psfinfo --ff4-echo` reads the snapshot's echo as EVOL 35/35, EDL 5 (80 ms)
+and maps it to `0xEA ReverbDepth 5644 of 10240 (55.1% wet)` with preset 6 'Half Echo'. `spu_reverb` and
+`reverb_bypass` pass. What changed underneath is `core/src/play/player.cpp`, where `songReverbEnabled_`,
+`reverbSoloed_` and `reverbBypassed_` were added by the other writer at 11:54: the depth cue deliberately
+leaves the switch alone (`cue.a == 2`), so the switch depends on the replay in `resetToFrame` picking up the
+`0xC2`. That file was being edited while this round ran and was not touched here - if reverb is still absent
+after the silence fix, the `songReverbEnabled_` replay path in `resetToFrame` (player.cpp, the
+`reverb_.setEnabled(songReverbEnabled_)` branch) is where to look next.
+
+### 17.9.57 The measured GAIN law replaces the model, and the vibrato scale is a player constant
+
+The Mesen 2 MCP verification (scratch/mesen_verify_report.md, docs/24 section 12) turned two of this round's
+numbers into measurements, and one of them corrected a fix from 17.9.56.
+
+**1. THE RELEASE WAS 500x TOO FAST BECAUSE THE MODEL WAS WRONG.** 17.9.56 set the FF4 articulation's release to
+PSX rate 4 (4.7 ms) by matching a logarithmic-counter model that put FF4's GAIN rate 17 at 3.6 ms. The hardware
+says GAIN `0xB1` (rate 17, the driver's note-end value) takes **2.44 s** to -60 dB, and GAIN `0xA3` (rate 3, the
+strings) takes **71.6 s**; rate 31 is ~0.10 s and rate 0 holds for ever. The field is now **0x0E**, the PSX rate
+measuring **2013.6 ms** - within 17% of the measured 2.44 s - and `tests/akao_bank_collections.cpp` carries the
+measured target as its constant and asserts the shipped field is the rate closest to it. The user's own
+description ("then it releases slowly") was right and the model had it backwards.
+
+**2. THE VIBRATO IS 34x TOO SLOW, AND THE FIX IS NOT IN THE CONVERTER.** The hardware law is
+`f = 107.0 +- 0.5 / (operand2 >> 1) Hz` (= `214 / r`), so the corpus's common operand gives **4.293 Hz**;
+`player.h`'s `6.25 / rate` gives 0.125 Hz. The converter's operand mapping was verified correct on the hardware
+(the driver's own increment `$0560/$0561` = `floor(x*256/(r>>1))`), and the depth is ~2x too deep
+(measured 0.51-0.53 x operand3 cents; the player's model 1.017 x). **BOTH CHANGES ARE PLAYER-SIDE** -
+`player.h`'s rate constant (6.25 -> 214) and the depth scale (~x0.5) - and `core/src/play/player.cpp` was being
+edited by another writer during this round, so they are NOT APPLIED here. docs/24 section 11 records the
+measurement and the exact change.
+
+**3. THE GAIN DECAY TABLE IS NOW MEASURED** (docs/24 section 12): rate 0 holds, 3 -> 71.6 s, 13 -> 7.07 s,
+15 -> 4.42 s, 17 -> 2.44 s, 31 -> ~0.10 s. The converter's `psxDecayRateForGainRate` still carries a calibrated
+span rather than a fitted table, because the PSX DECAY field (0..15) has not been swept the way the release
+field was; that sweep is the next measurement, and it is cheap (the same rig).
+
+### 17.9.58 The shell's declared-and-undefined layer, and the five defects finishing it found
+
+**THE TREE DID NOT LINK.** `ui/shell.h` declared roughly forty `MainWindow` members — the shared `TimelineScale`
+and its fit, the view and window persistence, the follow, the unrolled-timeline build, the effect rack and the
+playhead overlay, the region writes, the reverb preset, the MML edit actions and sixteen headless checks — and
+`ui/shell.cpp` defined none of them. `shell.cpp` compiled; the link failed with six unresolved symbols, so
+every check flag in `ui/main.cpp` was unreachable and the application could not be built. A stray `}` also
+closed `namespace akseq::ui` in the middle of the file, which put the whole `MainWindow` section at global
+scope and produced a hundred cascading `'MainWindow': is not a class or namespace name` errors first — the
+real fault was invisible behind them.
+
+The round's new panes were complete: `EffectRackView`, `PlayheadOverlay`, `ReverbDialog` and
+`ui/timeline_scale.h`, with all four consumers of the shared axis finished. `shell.cpp` was the only thing
+missing, and nothing in the tree said so — `docs/26` and `docs/30` both describe this layer as working,
+because when they were written it was.
+
+**WHAT WAS REBUILT** is listed in `docs/33-shell-round-resume.md`; it is appended in one block at the foot of
+`shell.cpp` rather than spliced into the six thousand lines above, because this file has already lost a round
+to a line-range splice that silently deleted a class (AGENTS.md §6). `TimelineScale` is allocated once and
+never moved: the panes take a `const` pointer and `const_cast` it internally to write their scroll into it, so
+a temporary would dangle.
+
+**THE FIVE DEFECTS THAT FINISHING IT EXPOSED**, each found by a measurement rather than by reading:
+
+1. **The instrument name covered the level bar by 3px.** `rowPartsFor` sized the name as
+   `std::max(kNameMin, available)`, so the 56px floor ran past the 47px left in a 236px column. Found by
+   `mixer row: noOverlap`, the check that asserts the parts are DISJOINT — no check of their ORDER could see
+   it. Fixed by taking the available width; `Qt::ElideRight` was already eliding to the rect it was given.
+2. **The Songs tab, which is the DEFAULT tab, kept saying "no song is loaded" after a song loaded.**
+   `refreshSongPanel` was reached by a rail change and the Open dialog's own path and by nothing else. The
+   screenshot found it — a loaded song in the status bar beside a panel insisting there was none.
+3. **The fit never resolved and the one-bar overlay covered 100x30.** `resolveTimelineScale` refuses to fit to
+   an unmeasurable pane and retried eight times with `QTimer::singleShot(0, ...)`, all of them before Qt had
+   laid anything out, so the axis stayed at `TimelineScale`'s one-pixel-per-song fallback — and because every
+   pane agreed about it, `paneScales ... inSync=PASS` could not catch it. The overlay had the same cause:
+   `layoutPlayheadOverlay` ran from `MainWindow::resizeEvent`, which fires BEFORE the children are laid out.
+   The fit is now retried from the 16 ms poll until it resolves, and `timelineHost_` carries an event filter on
+   its own `QEvent::Resize`. Measured: `body=1 ppt=0.000100` and `covers=100x30 drawn=0 earlyOutOffscreen=39`
+   became `body=1295 ppt=0.128881` and `covers=1554x881 visible=yes drawn=36 earlyOutOffscreen=0`.
+4. **The arrangement was given the UNROLLED sequence, so its region blocks vanished.** `loopRegions` reads the
+   model's `0xC8`/`0xC9`, and the unroller consumes the markers it repeats, so the expanded sequence has no
+   loop regions by construction. Rows, names and row heights were all still correct, so nothing in the report
+   mentioned it. The arrangement is now given the model — it is handed the unrolled TIMELINE by pointer and
+   places each region through `musicTickForOffset`, which is why it takes both — while the notation and the
+   rack take the unrolled form.
+5. **An unwritable settings path lost the user's view in silence.** The candidate list has always carried a
+   portable fallback and only the READ used it; each candidate is now tried in order and the first that
+   accepts a write becomes the session's path, so the file written is the file read back.
+
+`geometryReport` also gained the lines that make these visible without a screenshot: `paneScales` (the three
+panes' effective scales against the shared one, with an `inSync` verdict), `timelineOrigin` with `aligned`,
+`sharedAxis` (origin, span, measured body, resolved ppt, scroll, fit, whether the user chose it), `oneBar`
+(tick, bar x, visibility, ticks set, paints, draws, and the two early-out counters) and `effectRack`. All
+four of the round's claims are now numbers rather than an impression of a screenshot.
+
+**VERIFIED.** `ninja -C build-ui` clean with **zero warnings**; `ctest` **47/47**; `--selftest-ui`,
+`--selftest-transport`, `--selftest-edit` and `--mml-click` all exit 0 with no FAIL; `--ui-strings` **45 of 45**
+in **both** `en` and `ja` over a **532-key** catalog; screenshots of the Songs tab, the Sequencer tab and the
+transport ribbon inspected. `--mml-spans` still exits 1 on the **pre-existing** 1143 mutually overlapping
+spans that this file already records, unchanged by this round. `tools/verify_checks.ps1` runs the whole battery
+as one command.
+

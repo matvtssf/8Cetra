@@ -62,6 +62,16 @@ struct SongFacts {
   // delay raises this. Zero today because reverb is not implemented — and reported as zero rather than
   // omitted, because a budget line that silently disappears reads as "this costs nothing".
   long long aramEchoBytes = 0;
+  // THE SONG'S REVERB PRESET — one field in the sequence HEADER (`Sequence::reverbType`), not a track property,
+  // and the only ARAM line that is a SETTING rather than a measurement: the preset's delay line is what the
+  // "echo" share of the budget is made of, so changing it moves the budget. `reverbType` is the header's value
+  // (1..6 select a preset; 0 and anything past the table mean no reverb). `reverbDerived` is true for an FF4
+  // import, where the converter chose the preset from the S-DSP echo delay rather than the song carrying one,
+  // and `reverbDerivedDelayMs` is the delay it chose from — shown in the dialog so a derived value is not
+  // presented as an authored one.
+  int reverbType = 0;
+  bool reverbDerived = false;
+  double reverbDerivedDelayMs = 80.0;
   int maxTracks = 0;               // the driver's limit
   double lengthSeconds = 0.0;
   double bpm = 0.0;
@@ -102,6 +112,10 @@ class SongPanel : public QWidget {
   // same one again, in which case the shell is free to say "already on this driver" rather than the
   // panel silently swallowing the choice.
   void driverChangeRequested(const QString& driverId);
+  // THE REVERB PRESET. A signal rather than a dialog here, for the same reason `folderRequested` is: the panel
+  // holds facts and cannot reach the song, so the shell owns the edit. The preset is song-wide (a header field),
+  // which is why this button lives in this pane rather than on a track's effect lane.
+  void reverbRequested();
 
  private:
   // THE THREE PAINTED CONTROLS THIS PANE NEEDS AND QT DOES NOT PROVIDE. Each carries a colour pair the
@@ -154,6 +168,10 @@ class SongPanel : public QWidget {
   AramMeter* meter_ = nullptr;
   QLabel* breakdown_ = nullptr;
   QLabel* note_ = nullptr;
+  // The song's reverb preset and the button that changes it. The value label is a readout like the others;
+  // the button is the one control in the memory section, because this is the one figure made of a SETTING.
+  QLabel* reverb_ = nullptr;
+  QPushButton* reverbButton_ = nullptr;
   QLabel* limitChannels_ = nullptr;
   QLabel* limitAram_ = nullptr;
 

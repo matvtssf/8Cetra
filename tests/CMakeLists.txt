@@ -115,6 +115,16 @@ target_link_libraries(loop_regions PRIVATE akseq_core)
 target_compile_options(loop_regions PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME loop_regions COMMAND loop_regions)
 
+# The EXPANDED timeline, and moving a note in time. Fixture-free. These two are the pair the sequencer
+# tab rests on: the editor draws `buildExpandedTimeline`'s axis (so a counted loop occupies the time it
+# actually plays and the playhead agrees with the audio), and a note drag commits through
+# `moveNoteStart` (which must leave every OTHER event's tick untouched, because the format encodes time
+# as a sum of deltas and a careless move silently retimes the rest of the track).
+add_executable(timeline_expand timeline_expand.cpp)
+target_link_libraries(timeline_expand PRIVATE akseq_core)
+target_compile_options(timeline_expand PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME timeline_expand COMMAND timeline_expand)
+
 # The MML view of the sequence model (docs/14). Fixture-FREE for everything except the last
 # section: the whole opcode table is round-tripped synthetically, which is stronger than sweeping
 # the songs because the songs do not contain every opcode (the census over 90 files never meets
@@ -137,6 +147,17 @@ target_link_libraries(akao_bank_collections PRIVATE akseq_core)
 target_include_directories(akao_bank_collections PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
 target_compile_options(akao_bank_collections PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME akao_bank_collections COMMAND akao_bank_collections)
+
+# THE FF4 IMPORT IN REPLACE-SOUNDBANK MODE: the three defects the user reported against it. Section [1]
+# is fixture-free (the Player's loop-point contract, with the old broken convention as a falsifier);
+# sections [2] and [3] need an FF4 ROM and exit 3 without one, because a skipped test is not a passing
+# test (docs/04 4.5) and every claim in them is about real sample and sequence bytes.
+add_executable(ff4_import ff4_import.cpp)
+target_link_libraries(ff4_import PRIVATE akseq_core)
+target_include_directories(ff4_import PRIVATE ${CMAKE_SOURCE_DIR}/core/src/chip)
+target_compile_options(ff4_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME ff4_import COMMAND ff4_import)
+set_tests_properties(ff4_import PROPERTIES SKIP_RETURN_CODE 3)
 
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known
@@ -270,6 +291,13 @@ if(NOT AKSEQ_NO_CHIP)
   target_link_libraries(overlay_voice PRIVATE akseq_core)
   target_compile_options(overlay_voice PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
   add_test(NAME overlay_voice COMMAND overlay_voice)
+
+  # THE 0xF8 ALTERNATE VOICE: alternating successive notes between primary and alternate voices
+  # so release tails can ring out without note-stealing cuts. Tifa's Theme Track 0 (flute).
+  add_executable(alternate_voice alternate_voice.cpp)
+  target_link_libraries(alternate_voice PRIVATE akseq_core)
+  target_compile_options(alternate_voice PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+  add_test(NAME alternate_voice COMMAND alternate_voice)
 
   # WHAT END-WITHOUT-REPEAT DOES TO A VOICE, on the real One-Winged Angel bank: the flag census over the
   # bytes the Player uploads, and the same articulation driven through the production voice pipeline so

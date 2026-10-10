@@ -77,8 +77,21 @@ class EnvelopePane : public QWidget {
   [[nodiscard]] int knobCornersEmpty() const;
 
  signals:
-  // The fields changed. The pane does not write to the bank: the shell owns that, because a bank write
-  // costs a Player rebuild and one rebuild per pixel of a drag is not a gesture anyone wants.
+  // THE FIELDS CHANGED — DECLARED, AND DELIBERATELY NOT CONNECTED.
+  //
+  // This said "the shell owns that", and the shell never owned it: the pane is built by `InstrumentPanel`,
+  // which holds the bank as `const AkaoBank*` — there is nothing to write to. So the signal fired and nothing
+  // listened, which made eight knobs with drag gestures and a "drag me" cursor into controls that changed a
+  // picture and nothing else.
+  //
+  // THE PANE IS A VIEW, AND NOW SAYS SO. Its own header calls it a faithful render of the level generator
+  // (`chip::spu::Envelope::configure(adsrFromFields(fields))`, the same code the audio steps), and that is what
+  // it is good at. Making the knobs editable means deciding where a bank edit lives and paying a Player
+  // rebuild per coalesced write — a design task, not a wire.
+  //
+  // The knobs are therefore DISABLED (`setEnabled(false)` on the container), so the affordance matches the
+  // behaviour. The signal is kept rather than deleted: whoever builds editing needs it, and an explained
+  // signal is a better hint than a missing one.
   void fieldsChanged(const std::array<std::uint8_t, 8>& fields);
 
  protected:

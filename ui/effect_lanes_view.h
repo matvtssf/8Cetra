@@ -18,6 +18,8 @@
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/edit/effect_lanes.h"
 
+#include "timeline_scale.h"
+
 #include <QAbstractScrollArea>
 #include <QPixmap>
 
@@ -35,9 +37,18 @@ class EffectLanesView : public QAbstractScrollArea {
   void setTheme(const Theme& theme);
   // The lanes belong to the SELECTED track: a lane is per-track by construction.
   void setTrack(int track);
+  // THE ONE SHARED AXIS, the same object the arrangement and the notation read. This view used to be
+  // handed a COPY of the notation's scale once per poll (`setSharedScale`), which is a second opinion
+  // about where a tick is the moment the two are updated a frame apart. It now reads the axis itself.
+  void setScale(const TimelineScale* scale);
+  void applyScale();
   // The notation's tick scale, shared so the lanes line up with the notes above them. A lane drawn at
-  // its own scale would be a second opinion about where a tick is.
+  // its own scale would be a second opinion about where a tick is. Kept for the case where no shared
+  // scale has been handed over yet.
   void setSharedScale(double pixelsPerTick, int scrollX);
+  // The playhead, at the same tick and on the same axis as the two panes above, so the indicator bar
+  // spans all three.
+  void setPlayheadTick(std::int32_t tick);
 
   [[nodiscard]] int laneCount() const { return static_cast<int>(lanes_.size()); }
   [[nodiscard]] int track() const { return track_; }
@@ -51,13 +62,18 @@ class EffectLanesView : public QAbstractScrollArea {
   void rebuildLanes();
   [[nodiscard]] QColor laneColour(akseq::edit::EffectKind kind) const;
   [[nodiscard]] int xForTick(std::int32_t tick) const;  // -1 when there is no shared scale
+  // The shared left gutter: the scale origin when there is one, this view's own label column otherwise.
+  [[nodiscard]] int originX() const;
 
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   std::vector<akseq::edit::EffectLane> lanes_;
   Theme theme_ = Theme::dark();
   int track_ = -1;
+  // The shared axis, when the shell has handed one over. Null means "use `sharedPpt_`".
+  const TimelineScale* scale_ = nullptr;
   double sharedPpt_ = 0.0;
   int sharedScrollX_ = 0;
+  std::int32_t playheadTick_ = 0;
   bool hasLanes_ = false;
   double lastPaintMs_ = 0.0;
 };

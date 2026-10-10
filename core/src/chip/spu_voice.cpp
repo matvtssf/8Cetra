@@ -254,8 +254,14 @@ void render(ChipState& state, std::int16_t* out, std::size_t frames) noexcept {
       for (Voice& voice : state.voices) {
         voice.lastVolume = voice.rendered(noiseSample);
         if (!voice.audible()) continue;
-        left += applyVolume(voice.lastVolume, voice.volumeLeft.level);
-        right += applyVolume(voice.lastVolume, voice.volumeRight.level);
+        const std::int32_t vl = applyVolume(voice.lastVolume, voice.volumeLeft.level);
+        const std::int32_t vr = applyVolume(voice.lastVolume, voice.volumeRight.level);
+        left += vl;
+        right += vr;
+        const std::int32_t amp = std::max(std::abs(vl), std::abs(vr));
+        if (amp > voice.peakLevel) {
+          voice.peakLevel = static_cast<std::int16_t>(std::min(amp, 32767));
+        }
       }
       const Frame mixed = mixChain(left, right, state);
       // Exactly `oversample` pushes happen per output frame, so the last one always completes a

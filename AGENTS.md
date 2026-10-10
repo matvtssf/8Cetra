@@ -31,11 +31,60 @@ Context exhaustion is a real constraint, not a choice. If it happens:
 
 - say so **plainly** ("I ran out of context mid-task, not because the work was finished");
 - state exactly which items are done, which are partly done, and which are untouched;
+- **make the remaining work resumable before you stop** — see rule 2 on durable notes — so the next round starts
+  where this one stopped rather than re-deriving it;
 - never present a partial result as a hand-off or as a natural stopping point.
 
 Then the user can simply say "continue" and work resumes. Do not dress up a forced stop as completion.
 
-## 4. Work in small verified increments, not big batches.
+**This section is a disclosure requirement, not a licence to stop.** It tells you how to report an exhaustion
+that has already happened. It is not permission to end a round early, and it is never satisfied by a paragraph
+of explanation in place of the work. If you have tokens left, you have work left.
+
+## 4. Never end a round with an item untouched.
+
+The failure this section exists for, verbatim from the user: *"Issue # 1 and 2.. ignored? are you kidding me?"*
+
+An agent given three bugs spent the round on one, **diagnosed the second and stopped without fixing it**, never
+looked at the third, and then wrote a long summary presenting that as a considered outcome. The summary was
+accurate. It was still a failure, because the two unfinished items were the user's actual request.
+
+So, in addition to rule 1:
+
+- **A diagnosis is not progress.** "Cause found, not fixed" is a note to yourself, not a deliverable. If you can
+  name the cause, you are usually one edit from the fix — make the edit.
+- **Never stop between items to report.** Do not write "one down, two to go" and end the round. Finish, then
+  report once.
+- **If a fix is genuinely too large for the remaining room, say which tokens you are short of**, and spend what
+  you have on the smallest real improvement to the untouched items — not on prose about them.
+- **Do not spend the last of a round polishing the item that already works.** That is how the other items get
+  ignored: the finished thing is comfortable and the untouched thing is not.
+
+## 5. "Fixed" means the thing the user sees is fixed.
+
+Three claims of "it's fixed" in one session were all wrong, for three different reasons. Each is a distinct trap:
+
+- **You tested a different file than the user runs.** Every fix was verified in `build-ui\ui\akseq-qt.exe` while
+  the user was launching `dist\8Cetra\8Cetra.exe` — **19 hours older, with none of the fixes**. Before claiming
+  anything, confirm which binary the user actually runs (`run-cetra.cmd` names the canonical one) and verify
+  against **that**.
+
+  This includes packaging: `tools/package_dist.ps1` defaults to `-BuildDir build-release`, a tree that can be
+  days stale. Pass `-BuildDir build-ui` explicitly, and repackage when a fix must reach the user.
+
+- **The check could not detect the bug.** The zoom persistence was "verified" four times by checks that
+  confirmed the value was *saved and read* — never that the pane *drew* at it. A check that passes before and
+  after the fix has verified nothing. Ask what a deliberately broken build would do to your check; if the answer
+  is "still pass", the check is worthless.
+
+- **The behaviour was restored by something else.** `noteStartMoved` was emitted and never connected; the
+  headless check reported success because it wired its own handler. **Confirm the wiring exists in the shipped
+  path**, not just that the mechanism works when driven directly.
+
+Before writing "fixed", be able to say all three: *which binary*, *which check*, and *what the check would do if
+I had not made the change*.
+
+## 6. Work in small verified increments, not big batches.
 
 The session that prompted this rule failed repeatedly by:
 
@@ -54,12 +103,12 @@ So:
 - If an edit fails to apply, **confirm by reading the file** before assuming it landed. Silent no-op edits
   happened more than once here (a `String.Replace` that matched nothing and reported success).
 
-## 5. Verification bar for this project
+## 7. Verification bar for this project
 
 Leave the tree in this state before reporting done:
 
 - zero warnings in `ui/` (the bar is zero-warning, not zero-error — warnings have found real bugs here);
-- `ctest` 42/42 and the `gate_` tests 5/5;
+- `ctest` 46/46 and the `gate_` tests 5/5;
 - every `--selftest-*` flag exits 0;
 - `--ui-strings` resolves in both `en` and `ja`;
 - one build tree (`build-ui`), one `akseq-qt.exe`, no stray processes.
@@ -90,7 +139,7 @@ user comes back to a modal they did not ask for. Concretely, for the SNES work:
   `tools/verify_both.ps1` forbids killing a running `akseq-qt`: a kill from a second process is
   indistinguishable from a crash and manufactures false results.
 
-## 6. Product conventions that are not negotiable
+## 8. Product conventions that are not negotiable
 
 - **No emoji anywhere in the product.**
 - **One `Theme`** — no colour literals outside `theme.cpp` / `theme.h`.

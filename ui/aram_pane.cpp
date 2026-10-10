@@ -1,7 +1,9 @@
 #include "aram_pane.h"
+#include "icons.h"
 
 #include "akseq/loc/loc.h"
 
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
@@ -24,9 +26,15 @@ QString text(const char* key, std::initializer_list<akseq::loc::Substitution> va
 
 // "512K" / "64K". KiB, because that is what the hardware figures mean — the user said "64K" and "512K" and both
 // are 1024-based. A value under a kilobyte shows in bytes so a tiny song does not read as "0K".
+//
+// ROUNDED TO NEAREST so the breakdown adds up to the readout above it. Flooring each part independently made the
+// three printed parts sum to less than their own total (471 + 5 + 9 = 485 under a readout of 486), because each
+// floor threw away its own fraction. `song_panel.cpp`'s `kib` is rounded the same way, so the ribbon and the
+// Songs tab cannot print the same quantity two different ways.
 QString asK(long long bytes) {
+  if (bytes < 0) bytes = 0;
   if (bytes < 1024) return QStringLiteral("%1 B").arg(bytes);
-  return QStringLiteral("%1K").arg(bytes / 1024);
+  return QStringLiteral("%1K").arg((bytes + 512) / 1024);
 }
 
 }  // namespace
@@ -61,53 +69,93 @@ AramPane::AramPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
 
   auto* head = new QHBoxLayout();
   head->setContentsMargins(0, 0, 0, 0);
-  head->setSpacing(8);
+  head->setSpacing(4);
   title_ = new QLabel(this);
   title_->setObjectName(QStringLiteral("aramTitle"));
   head->addWidget(title_);
+  head->addStretch(1);
   readout_ = new QLabel(this);
   readout_->setObjectName(QStringLiteral("aramReadout"));
+  readout_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   head->addWidget(readout_);
-  head->addStretch(1);
   column->addLayout(head);
 
   meter_ = new AramMeter(theme_, this);
   column->addWidget(meter_);
 
-  // THE BREAKDOWN GETS ITS OWN LINE. In the header row it was truncated mid-word — the capture showed
-  // "samples 471K" and nothing after it, because the pane is 230px and the full readout needs more. A second
-  // line costs 12px of height the pane already has, and shows the whole budget rather than part of it.
-  breakdown_ = new QLabel(this);
-  breakdown_->setObjectName(QStringLiteral("aramBreakdown"));
-  column->addWidget(breakdown_);
+  // Condensed row with designated shared icons for samples, opcodes, and echo/reverb
+  auto* botRow = new QHBoxLayout();
+  botRow->setContentsMargins(0, 0, 0, 0);
+  botRow->setSpacing(8);
+
+  auto makeGroup = [this, botRow](const QIcon& icon, QLabel** valOut) {
+    auto* cell = new QWidget(this);
+    auto* row = new QHBoxLayout(cell);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(2);
+
+    auto* ic = new QLabel(cell);
+    ic->setFixedSize(12, 12);
+    ic->setPixmap(icon.pixmap(12, 12));
+    row->addWidget(ic, 0, Qt::AlignVCenter);
+
+    auto* val = new QLabel(cell);
+    val->setObjectName(QStringLiteral("aramValue"));
+    QFont f = val->font();
+    f.setPixelSize(9);
+    val->setFont(f);
+    val->setStyleSheet(QStringLiteral("color: %1;").arg(theme_.textDim.name()));
+    row->addWidget(val, 0, Qt::AlignVCenter);
+
+    botRow->addWidget(cell);
+    *valOut = val;
+    return cell;
+  };
+
+  samplesCol_ = makeGroup(sidebarIcon(SidebarIcon::Samples, theme_.accent, 12), &samplesVal_);
+  opcodesCol_ = makeGroup(chipIcon(theme_.accentHover, 12), &opcodesVal_);
+  echoCol_ = makeGroup(transportIcon(TransportIcon::Reverb, theme_.soloed, 12), &echoVal_);
+  botRow->addStretch(1);
+  column->addLayout(botRow);
 }
 
 void AramPane::setUsage(long long usedBytes, long long limitBytes, long long bankBytes, long long opcodeBytes,
                         long long echoBytes) {
-  if (meter_ != nullptr) meter_->setUsage(usedBytes, limitBytes, bankBytes, opcodeBytes, echoBytes);
-  if (readout_ != nullptr) {
-    // Line one: used against the limit — the two numbers the bar is a picture of. Digits and the slash are
-    // the same in every language, so this line is code rather than a catalog sentence.
-    readout_->setText(QStringLiteral("%1 / %2")
-                          .arg(asK(std::max<long long>(0, usedBytes)))
-                          .arg(asK(std::max<long long>(0, limitBytes))));
-  }
-  // Remembered, then applied, so `retranslate` can rebuild this exact sentence after a language change.
+  usedBytes_ = std::max<long long>(0, usedBytes);
+  limitBytes_ = std::max<long long>(0, limitBytes);
   bankBytes_ = std::max<long long>(0, bankBytes);
   opcodeBytes_ = std::max<long long>(0, opcodeBytes);
   echoBytes_ = std::max<long long>(0, echoBytes);
+
+  if (meter_ != nullptr) meter_->setUsage(usedBytes, limitBytes, bankBytes, opcodeBytes, echoBytes);
+  if (readout_ != nullptr) {
+    const int pct = limitBytes_ > 0
+                        ? static_cast<int>(std::clamp(std::round(100.0 * usedBytes_ / limitBytes_), 0.0, 999.0))
+                        : 0;
+    readout_->setText(QStringLiteral("%1 / %2 (%3%)")
+                          .arg(asK(usedBytes_))
+                          .arg(asK(limitBytes_))
+                          .arg(pct));
+  }
   applyBreakdown();
 }
 
-// Line two: the parts. "Samples" is called out first because it is the quantity the format actually carries,
-// whereas the driver and echo shares are this session's accounting. THE WORDS COME FROM THE CATALOG — this
-// sentence was the proof case for docs/21: it rendered as `samples 471K   opcodes 5K   echo 9K` inside an
-// otherwise fully Japanese ribbon, because it was a QStringLiteral nothing could re-resolve.
 void AramPane::applyBreakdown() {
-  if (breakdown_ == nullptr) return;
-  breakdown_->setText(text("aram.breakdown", {{"samples", asK(bankBytes_).toStdString()},
-                                             {"opcodes", asK(opcodeBytes_).toStdString()},
-                                             {"echo", asK(echoBytes_).toStdString()}}));
+  if (samplesVal_ != nullptr) samplesVal_->setText(asK(bankBytes_));
+  if (opcodesVal_ != nullptr) opcodesVal_->setText(asK(opcodeBytes_));
+  if (echoVal_ != nullptr) echoVal_->setText(asK(echoBytes_));
+
+  if (samplesCol_ != nullptr) {
+    samplesCol_->setToolTip(text("aram.samples.hint", {{"samples", asK(bankBytes_).toStdString()}}));
+  }
+  if (opcodesCol_ != nullptr) {
+    opcodesCol_->setToolTip(text("aram.opcodes.hint", {{"opcodes", asK(opcodeBytes_).toStdString()}}));
+  }
+  if (echoCol_ != nullptr) {
+    const bool isPsx = driverName_ == QLatin1String("PSX");
+    echoCol_->setToolTip(text(isPsx ? "aram.reverb.hint" : "aram.echo.hint",
+                              {{isPsx ? "reverb" : "echo", asK(echoBytes_).toStdString()}}));
+  }
 }
 
 // A LANGUAGE CHANGE reaches the pane through here. Neither `setUsage` nor `setDriverLabel` is called again by

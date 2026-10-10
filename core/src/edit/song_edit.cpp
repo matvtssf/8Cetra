@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <fstream>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 namespace akseq::edit {
@@ -168,6 +169,336 @@ Result<NoteChange> setNoteDuration(Sequence& seq, std::size_t track, std::size_t
   change.keyBefore = e.key;
   change.keyAfter = e.key;
   return Result<NoteChange>{change, Error{}};
+}
+
+namespace {
+
+// Does this event ADVANCE THE CLOCK? Only note, tie and rest bytes carry a delta; every control event
+// is instantaneous and rides along on whatever tick the walk is at. The distinction is load-bearing in
+// both directions here: the predecessor a move takes time from must be one of these, and the events
+// that travel WITH a note must not be.
+bool advancesTime(const Event& e) {
+  return e.category == Category::Note || e.category == Category::Tie || e.category == Category::Rest;
+}
+
+// Can this track be REORDERED at all? A 0xF0 LoopBranch, an 0xEF conditional and a 0xC8/0xC9 loop pair
+// all address the stream by BYTE OFFSET, and the events carry those offsets. Moving one event past
+// another reorders the byte stream underneath them, so an edit like that would leave a branch pointing
+// at whatever slid into its old place. The refusal is reported rather than worked around: silently
+// breaking a loop bound is worse than not moving the note.
+bool reorderable(const Track& track) {
+  for (const Event& e : track.events) {
+    if (e.opcode == 0xF0 || e.opcode == 0xEF || e.opcode == 0xC8 || e.opcode == 0xC9) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track, std::size_t eventIndex,
+                               std::int32_t newTick) {
+  const auto fail = [](Code code, std::string detail) {
+    return Result<NoteMove>{NoteMove{}, Error{code, std::move(detail)}};
+  };
+
+  if (track >= seq.tracks.size()) {
+    return fail(Code::TrackOutOfRange,
+                "moveNoteStart: track " + std::to_string(track) + " does not exist");
+  }
+  auto& events = seq.tracks[track].events;
+  if (eventIndex >= events.size()) {
+    return fail(Code::TrackOutOfRange,
+                "moveNoteStart: event " + std::to_string(eventIndex) + " does not exist");
+  }
+  if (events[eventIndex].category != Category::Note || events[eventIndex].key < 0) {
+    return fail(Code::UnknownOpcode,
+                "moveNoteStart: event " + std::to_string(eventIndex) + " is a " +
+                    categoryName(events[eventIndex].category) + ", not a note");
+  }
+  if (!reorderable(seq.tracks[track])) {
+    return fail(Code::UnsupportedValue,
+                "moveNoteStart: track " + std::to_string(track + 1) +
+                    " carries a branch or a counted loop, which addresses the stream by byte offset; "
+                    "moving a note would reorder the bytes those offsets point at");
+  }
+
+  // The predecessor that advances time. Only that kind has a delta to give.
+  std::size_t pred = eventIndex;
+  while (pred > 0) {
+    --pred;
+    if (advancesTime(events[pred])) break;
+  }
+  if (pred == eventIndex || !advancesTime(events[pred])) {
+    return fail(Code::UnsupportedValue,
+                "moveNoteStart: note " + std::to_string(eventIndex) +
+                    " has no preceding timed event, so there is no earlier time for it to take");
+  }
+
+  const std::int32_t tickBefore = events[eventIndex].tick;
+  const std::int32_t predTick = events[pred].tick;
+  // The note cannot start before its predecessor does, so the whole move is bounded by that gap.
+  const std::int32_t reach = tickBefore - predTick;
+  if (reach <= 0) {
+    return fail(Code::UnsupportedValue,
+                "moveNoteStart: note " + std::to_string(eventIndex) +
+                    " shares its predecessor's tick, so it has no room to move earlier");
+  }
+
+  // The requested distance, clamped to what the predecessor's own span allows. The EXACT distance is not
+  // decided here: only a value the delta table can express can be written, so the selection below picks
+  // one and reports what it achieved.
+  const std::int32_t want = std::clamp(newTick - tickBefore, -reach + 1, reach);
+
+  // The events that travel with the note: everything after it that shares its tick and does not advance
+  // time. A volume or pan cue on the note's own tick is part of its attack.
+  std::size_t groupEnd = eventIndex + 1;
+  while (groupEnd < events.size() && !advancesTime(events[groupEnd]) &&
+         events[groupEnd].tick == tickBefore) {
+    ++groupEnd;
+  }
+
+  // Snap the distance to one THE TWO DELTAS CAN BOTH EXPRESS.
+  //
+  // WHY SNAPPING THEM SEPARATELY IS WRONG, because that was the first version of this and it moved notes
+  // the WRONG WAY. The pair (predecessor delta, note delta) has a FIXED SUM: a note's start tick is the
+  // running sum of every delta before it, so the only way to move a note is to hand time between it and
+  // the event in front of it. Taking `x` off the predecessor puts exactly `x` onto the note. Snapping
+  // each delta to its own nearest table value breaks that sum - the note then lands at
+  // `predNewDelta + everything before`, which is not `tickBefore + applied`, and a drag of 48 ticks
+  // earlier came out 96 ticks later. So the candidate is a single `applied`, and BOTH resulting deltas
+  // are tested as table values together; the first candidate in the table's order that satisfies both
+  // wins, which makes "nearest expressible distance" fall out of the iteration rather than being a
+  // separate rounding step that can disagree with it.
+  //
+  // The direction of the hand-off is the opposite of what it looks like: moving a note EARLIER means the
+  // note's own delta GROWS (it spans the extra time) while the predecessor's SHRINKS.
+  const int predDelta = events[pred].deltaTime;
+  const int noteDelta = events[eventIndex].deltaTime;
+
+  const auto isTableValue = [](int delta) {
+    const auto table = deltaTimeTable();
+    for (const std::uint16_t value : table) {
+      if (static_cast<int>(value) == delta) return true;
+    }
+    return false;
+  };
+  // The delta index that best expresses a delta, for the note-byte legality test below.
+  const auto indexForDelta = [](int delta) {
+    const auto table = deltaTimeTable();
+    int best = 0;
+    int bestError = 1 << 30;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      const int error = std::abs(static_cast<int>(table[i]) - delta);
+      if (error < bestError) {
+        bestError = error;
+        best = static_cast<int>(i);
+      }
+    }
+    return best;
+  };
+  // A note byte must stay a note: it is `pitchClass * 11 + deltaIndex`, and the largest legal byte is
+  // 0x82, so a note in a high pitch class cannot take the longest delta index. Checked as a byte rather
+  // than as a table value, because that is the constraint the format actually has.
+  const int pitchClass = events[eventIndex].opcode / 11;
+
+  // SWEEP THE PREDECESSOR'S POSSIBLE NEW DELTA, NOT THE DISTANCE.
+  //
+  // This is the loop shape that finally matches the format, and the three versions before it did not.
+  // Write `p` for the delta the predecessor will carry. Then the distance the note travels is
+  // `x = p - predDelta` (it starts where its predecessor now ends), and the note's own new delta is
+  // forced to `noteDelta + predDelta - p` by the conserved sum. Both must be table values. The legal
+  // range of `p` is 1..predDelta-1 — strictly below predDelta, because the predecessor cannot have more
+  // time than it started with.
+  //
+  // The earlier versions swept `x` over the table's values with bounds on `x`, which is a different set:
+  // for a predecessor of 3 ticks the legal distances are exactly -1 and -2, and a bound expressed as
+  // `|x| < predDelta` accepts 0 — a "move" that moves nothing — while one expressed on `p` cannot.
+
+  if (predDelta <= 1) {
+    return fail(Code::UnsupportedValue,
+                "moveNoteStart: the preceding event is a single tick long, so there is no time to "
+                "hand over in either direction");
+  }
+
+  // The score of a candidate, on ONE ordered key: the direction the user pushed first, then the distance
+  // from the request, then the smaller move. An explicit sort key rather than a chain of "is this
+  // better" tests — the chain is where this went wrong twice, each fix moving the decision into another
+  // branch, and the outcome was a drag that moved a note the OPPOSITE way.
+  //
+  // The direction rule is not cosmetic: a 48-tick drag back from a 96-tick predecessor can be honoured
+  // as -48 or +48, and without it the loop took whichever it met first, so dragging a note LEFT moved it
+  // RIGHT.
+  const std::int32_t direction = want < 0 ? -1 : (want > 0 ? 1 : 0);
+  const auto score = [&](std::int32_t candidate) {
+    const std::int32_t candidateSign = candidate < 0 ? -1 : (candidate > 0 ? 1 : 0);
+    const int directionMatch = (direction == 0 || candidateSign == direction) ? 0 : 1;
+    const int error = std::abs(static_cast<int>(candidate) - static_cast<int>(want));
+    const int distance = static_cast<int>(std::abs(candidate));
+    return std::tuple<int, int, int>{directionMatch, error, distance};
+  };
+
+  // PREVIOUS `p` AND NOTE DELTA MUST BOTH BE TABLE VALUES — the rule the 367-check sweep asserts.
+  //
+  // A relaxation was tried and REVERTED: letting the note's new delta be a non-table value within a
+  // one-tick tolerance made `moveNoteStart` accept notes it used to refuse, and 95 of the 367 checks
+  // failed because `tickAfter` no longer agreed with the pair's conserved sum. The looser rule is a
+  // different contract, not a bug fix, and changing a tested contract to make a UI check go green is the
+  // wrong trade. The cost of keeping it is real and is recorded in docs/26: a note whose decoded delta is
+  // not in the table (about half of them) cannot be moved in time at all.
+  std::int32_t applied = 0;
+  std::int32_t chosenPredDelta = 0;
+  std::int32_t chosenNoteDelta = 0;
+  bool chosen = false;
+  std::tuple<int, int, int> bestScore{1 << 30, 1 << 30, 1 << 30};
+  for (std::int32_t p = 1; p < predDelta; ++p) {
+    if (!isTableValue(static_cast<int>(p))) continue;
+    const std::int32_t noteNew = noteDelta + predDelta - p;
+    if (noteNew < 1 || !isTableValue(static_cast<int>(noteNew))) continue;
+    if (pitchClass * 11 + indexForDelta(static_cast<int>(noteNew)) > 0x82) continue;
+    const std::int32_t candidate = p - predDelta;
+    const auto candidateScore = score(candidate);
+    if (!chosen || candidateScore < bestScore) {
+      bestScore = candidateScore;
+      applied = candidate;
+      chosenPredDelta = p;
+      chosenNoteDelta = noteNew;
+      chosen = true;
+    }
+  }
+  if (!chosen) {
+    return fail(Code::UnsupportedValue,
+                "moveNoteStart: this note has no other position the delta table can express");
+  }
+
+  // WRITE THE TWO DELTAS THAT WERE CHOSEN. Neither is re-snapped, and that is load-bearing.
+  //
+  // `p` and the note's new delta were both verified to BE table values by the loop above, so there is
+  // nothing left to round - and rounding anyway is exactly what broke this: a `reindex` helper that
+  // snapped the requested delta to the nearest table value turned the predecessor's 48 back into 192 on
+  // a (192, 48) pair, because the note's own delta adjustment made the comparison disagree. The pair's
+  // sum then stopped being conserved, the note's own delta was clobbered to 3 ticks, and the note landed
+  // at a tick that neither the request nor the report described. A conserved sum is the whole invariant
+  // this edit rests on, so the two numbers are written as chosen.
+  //
+  // The DELTA INDEX is what the byte carries: `opcode = pitchClass * 11 + deltaIndex`. Each event keeps
+  // its own pitch class and takes the index of its new delta. The note's duration adjustment - the
+  // decoder's slur/legato correction, measured from the note as decoded - is preserved, so a move cannot
+  // re-articulate it.
+  const auto setDelta = [](Event& e, int newDelta) -> bool {
+    const auto table = deltaTimeTable();
+    const int currentIndex = e.opcode % 11;
+    const int adjustment =
+        e.duration - static_cast<int>(table[static_cast<std::size_t>(currentIndex)]);
+    int index = -1;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      if (static_cast<int>(table[i]) == newDelta) {
+        index = static_cast<int>(i);
+        break;
+      }
+    }
+    if (index < 0) return false;  // the caller proved this cannot happen; refusing beats guessing
+    const std::uint8_t pitch = static_cast<std::uint8_t>(e.opcode / 11);
+    const std::uint8_t after = static_cast<std::uint8_t>(pitch * 11 + index);
+    if (after > 0x82) return false;
+    e.opcode = after;
+    e.deltaTime = newDelta;
+    e.duration = e.deltaTime + adjustment;
+    return true;
+  };
+
+  if (applied != 0) {
+    Event note = events[eventIndex];
+    Event predEvent = events[pred];
+    const std::int32_t tickAfter = tickBefore + applied;
+    const int predTarget = static_cast<int>(chosenPredDelta);
+    if (predTarget < 1) {
+      return fail(Code::UnsupportedValue,
+                  "moveNoteStart: the preceding event has only " + std::to_string(predDelta) +
+                      " ticks to give, so the note cannot move " +
+                      std::to_string(std::abs(static_cast<int>(applied))));
+    }
+    if (!setDelta(predEvent, predTarget)) {
+      return fail(Code::UnsupportedValue,
+                  "moveNoteStart: the preceding event's new length is not expressible in the "
+                  "delta-time table");
+    }
+    if (!setDelta(note, static_cast<int>(chosenNoteDelta))) {
+      return fail(Code::UnsupportedValue,
+                  "moveNoteStart: the note's new length is not expressible in the delta-time table");
+    }
+    if (predEvent.duration <= 0 || note.duration <= 0) {
+      return fail(Code::UnsupportedValue,
+                  "moveNoteStart: the move would give an event a non-positive duration");
+    }
+
+    // Reassemble the track in the same ORDER, swapping in the two re-timed events.
+    //
+    // THE ORDER DOES NOT CHANGE, AND THAT IS THE POINT. What moves a note in time is the delta its
+    // predecessor hands over, not its slot in the stream: the events strictly between the predecessor
+    // and the note shift the other way by the same amount, which is why the total - and therefore every
+    // later tick - is untouched.
+    std::vector<Event> rebuilt;
+    rebuilt.reserve(events.size());
+    // Where the note's own control events end, so their ticks can be stamped from the note.
+    std::size_t carriedEnd = 0;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      if (i == pred) {
+        rebuilt.push_back(predEvent);
+        continue;
+      }
+      if (i == eventIndex) {
+        rebuilt.push_back(note);
+        for (std::size_t g = eventIndex + 1; g < groupEnd; ++g) rebuilt.push_back(events[g]);
+        carriedEnd = rebuilt.size();
+        continue;
+      }
+      if (i > eventIndex && i < groupEnd) continue;  // already emitted with the note
+      rebuilt.push_back(events[i]);
+    }
+
+    // THE TICKS ARE WALKED FORWARD FROM THE TRACK'S OWN START, and the note's is set EXPLICITLY rather
+    // than left to the running sum.
+    //
+    // That is not belt-and-braces: the running sum alone is WRONG here, and it produced a move in the
+    // opposite direction from the one asked for. The sum re-derives the note's tick from the
+    // PREDECESSOR's new delta, and the entry it lands on is `predNoLongerEndsHere` only if the events
+    // before the note are untouched - but the note's own new delta is what the user's drag is expressed
+    // in, so the two must be stated together. `tickAfter` is the one number the edit is ABOUT, so it is
+    // assigned, and everything else is derived from the ordered deltas as the format defines them.
+    //
+    // A CONTROL EVENT DOES NOT ADVANCE THE SUM but still sits at a tick, so it is carried explicitly from
+    // the note it belongs to, keeping its offset - which preserves a cue written on the beat and one
+    // written a tick late alike.
+    std::int32_t running = 0;
+    bool reachedNote = false;
+    for (std::size_t i = 0; i < rebuilt.size(); ++i) {
+      Event& e = rebuilt[i];
+      if (i == eventIndex) {
+        e.tick = tickAfter;
+        reachedNote = true;
+      } else if (reachedNote && i < carriedEnd) {
+        e.tick = tickAfter + (e.tick - tickBefore);  // its original offset from the note
+      } else {
+        e.tick = running;
+      }
+      if (advancesTime(e)) running = e.tick + e.deltaTime;
+    }
+    events = std::move(rebuilt);
+  }
+
+  // The note keeps its INDEX: the rebuild walks the original order and substitutes in place, so the
+  // moved position in the byte stream is expressed by the deltas of its neighbours, not by its slot in
+  // the vector. Reporting `eventIndex` unchanged is therefore true rather than convenient.
+  NoteMove result;
+  result.track = track;
+  result.wasEventIndex = eventIndex;
+  result.eventIndex = eventIndex;
+  result.tickBefore = tickBefore;
+  result.tickAfter = events[eventIndex].tick;
+  result.requestedTick = newTick;
+  result.movedTicks = result.tickAfter - tickBefore;
+  result.carriedEvents = groupEnd - eventIndex - 1;
+  return Result<NoteMove>{result, Error{}};
 }
 
 std::size_t transposeTrack(Sequence& seq, std::size_t track, int semitones) {

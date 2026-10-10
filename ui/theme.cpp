@@ -91,6 +91,16 @@ Theme Theme::dark() {
   t.scrollTrack = QColor(22, 26, 34);
   t.scrollThumb = QColor(62, 72, 92);
 
+  t.transportPlay = QColor(46, 184, 92);
+  t.transportPlayHover = QColor(60, 204, 108);
+  t.transportStop = QColor(88, 148, 232);
+  t.transportStopHover = QColor(116, 174, 250);
+  t.transportLoop = QColor(46, 184, 92);
+  t.transportLoopHover = QColor(60, 204, 108);
+  t.transportReverb = QColor(230, 138, 46);
+  t.transportReverbHover = QColor(250, 158, 66);
+  t.transportReverbSolo = QColor(176, 88, 20);
+
   // The effect lanes. Byte-identical to the values they were lifted from — these are NOT new colours,
   // they are the same colours with a name. Kept together and in the effect-list order the core uses.
   t.effectVolume = QColor(150, 200, 255);

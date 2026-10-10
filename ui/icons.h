@@ -50,6 +50,7 @@ enum class TransportIcon {
   Stop,           // a rounded square
   Loop,           // a closed arrow circuit
   Snap,           // a ruler tick with a magnet bar
+  Reverb,         // reflection / echo waves
 };
 
 // `on` lets a stateful glyph (Loop, Snap) read as engaged without a second icon; it is ignored by the
@@ -76,5 +77,8 @@ enum class FileIcon {
 };
 
 [[nodiscard]] QIcon fileIcon(FileIcon which, const QColor& colour, int size = 16);
+
+// Opcodes / chip icon: a square IC package with pin lines extending from all four edges.
+[[nodiscard]] QIcon chipIcon(const QColor& colour, int size = 12);
 
 }  // namespace akseq::ui

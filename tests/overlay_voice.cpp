@@ -354,14 +354,14 @@ int main() {
       const int layerStart = player.voiceVolume(layer);
       std::printf("    at 0.25 s (balance 32, fading):  primary=%d  layer=%d\n", primaryStart, layerStart);
       check(layerStart > 0, "the layer has a non-zero volume at all");
-      check(primaryStart > layerStart, "balance 32 favours the PRIMARY, as VGMTrans's arithmetic says");
+      check(layerStart > primaryStart, "balance 32 favours the LAYER, as measured on hardware");
       // Default tempo is 120 BPM at 48 ppqn, so a tick is 10.4 ms and the 180-tick fade to 96 lands at
-      // about 1.88 s. Sample past it: the layer must have overtaken the primary, or nothing moved.
+      // about 1.88 s. Sample past it: the primary must have overtaken the layer, or nothing moved.
       run(player, static_cast<int>(kSampleRate * 1.75));
       const int primaryEnd = player.voiceVolume(0);
       const int layerEnd = player.voiceVolume(layer);
       std::printf("    at 2.00 s (balance 96 reached):  primary=%d  layer=%d\n", primaryEnd, layerEnd);
-      check(layerEnd > primaryEnd, "balance 96 favours the LAYER - so the crossfade moved");
+      check(primaryEnd > layerEnd, "balance 96 favours the PRIMARY - so the crossfade moved");
     }
   }
 

@@ -82,4 +82,147 @@ bool setLoopCount(Sequence& sequence, const LoopRegion& region, int count) {
   return false;
 }
 
+namespace {
+
+// Does this event carry its own advance? Only Note, Tie and Rest do; every control event is instantaneous
+// and rides along on the current tick. Same definition as `song_edit`'s, restated rather than shared because
+// the two modules must agree about the FORMAT and a helper whose meaning drifted would make them agree about
+// the wrong thing.
+[[nodiscard]] bool advancesTime(const Event& e) {
+  return e.category == codec::akao::Category::Note || e.category == codec::akao::Category::Tie ||
+         e.category == codec::akao::Category::Rest;
+}
+
+// NOTE: there is deliberately no `reorderable` guard here, unlike `moveNoteStart`.
+//
+// THAT GUARD EXISTS BECAUSE MOVING A NOTE REORDERS THE BYTE STREAM. This operation does not reorder
+// anything: it changes the VALUE of one delta byte, and the delta table encodes every value in one byte, so
+// the stream's length and every later offset are unchanged. The events keep their order and their byte
+// positions; only the tick the walk reaches at each one changes, which is the point of the edit.
+//
+// A copy of the guard was written here first and then removed, because an unused check that reads like a
+// safety property is worse than no check: it tells the next reader that a looped track cannot be moved,
+// which would be false.
+
+[[nodiscard]] bool isTableValue(std::int32_t delta) {
+  for (const std::uint16_t v : codec::akao::deltaTimeTable()) {
+    if (static_cast<std::int32_t>(v) == delta) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+Result<LoopMove> moveLoopRegion(Sequence& sequence, const LoopRegion& region,
+                                std::int32_t deltaTicks) {
+  const auto fail = [](Code code, std::string detail) {
+    return Result<LoopMove>{LoopMove{}, Error{code, std::move(detail)}};
+  };
+
+  if (region.track >= sequence.tracks.size()) {
+    return fail(Code::TrackOutOfRange, "moveLoopRegion: track does not exist");
+  }
+  if (deltaTicks == 0) {
+    // A move of zero is not a failure of the model, but it is not a move either, and reporting it as one
+    // would put "moved 0 ticks" in front of a user who just dragged something.
+    return fail(Code::UnsupportedValue, "moveLoopRegion: a move of zero ticks is not a move");
+  }
+  auto& events = sequence.tracks[region.track].events;
+
+  // Find the pair exactly as the reader and `setLoopCount` do, matching the region's own ticks so a stale
+  // region cannot rewrite whichever pair now sits where it used to.
+  std::size_t startIndex = events.size();
+  std::vector<std::size_t> open;
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    if (events[i].opcode == 0xC8) {
+      if (open.size() < 4) open.push_back(i);
+      continue;
+    }
+    if (events[i].opcode != 0xC9) continue;
+    if (open.empty()) continue;
+    const std::size_t candidate = open.back();
+    open.pop_back();
+    if (events[candidate].tick != region.startTick || events[i].tick != region.endTick) continue;
+    startIndex = candidate;
+    break;
+  }
+  if (startIndex == events.size()) {
+    return fail(Code::UnsupportedValue,
+                "moveLoopRegion: the region no longer matches the model, so it is not moved");
+  }
+
+  // The timed event before the LoopStart. Its advance is the ONLY thing that can place the region: the
+  // region's start is the running sum up to this point.
+  std::size_t pred = startIndex;
+  while (pred > 0) {
+    --pred;
+    if (advancesTime(events[pred])) break;
+  }
+  if (pred == startIndex || !advancesTime(events[pred])) {
+    return fail(Code::UnsupportedValue,
+                "moveLoopRegion: the region starts at the track's first timed event, so there is no "
+                "earlier advance to change");
+  }
+
+  const std::int32_t predDelta = events[pred].deltaTime;
+  const std::int32_t predNewWanted = predDelta + deltaTicks;
+  // The advance must remain a positive table value: at least the smallest the table holds, and at most the
+  // largest.
+  if (predNewWanted < 1) {
+    return fail(Code::UnsupportedValue,
+                "moveLoopRegion: the region would start before its predecessor does");
+  }
+
+  // CHOOSE THE REACHABLE VALUE NEAREST THE REQUEST — and if the request is already expressible, it is used
+  // exactly, which is the common case and matters because a drag that snapped a reachable distance would
+  // feel broken.
+  std::int32_t predNew = 0;
+  if (isTableValue(predNewWanted)) {
+    predNew = predNewWanted;
+  } else {
+    std::int32_t bestDistance = 0;
+    for (const std::uint16_t v : codec::akao::deltaTimeTable()) {
+      const std::int32_t candidate = static_cast<std::int32_t>(v);
+      const std::int32_t distance =
+          candidate > predNewWanted ? candidate - predNewWanted : predNewWanted - candidate;
+      if (predNew == 0 || distance < bestDistance) {
+        predNew = candidate;
+        bestDistance = distance;
+      }
+    }
+  }
+  if (predNew == predDelta) {
+    return fail(Code::UnsupportedValue,
+                "moveLoopRegion: no reachable distance exists for this region's predecessor");
+  }
+
+  // Write the advance DIRECTLY. The table value IS the encoding, so re-snapping afterwards would destroy
+  // the conserved sum — the bug the note move hit and had to be rewritten for.
+  events[pred].deltaTime = predNew;
+  events[pred].duration = predNew;
+  const auto table = codec::akao::deltaTimeTable();
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    if (static_cast<std::int32_t>(table[i]) == predNew) {
+      if (!events[pred].raw.empty()) events[pred].raw[0] = static_cast<std::uint8_t>(i);
+      break;
+    }
+  }
+
+  // Rebuild every tick from the running sum. This is what makes the operation coherent: an event's tick IS
+  // the sum of the advances before it, so changing one advance moves that event and all after it, and
+  // leaving the stored ticks alone would put the model out of step with its own encoding.
+  std::int32_t tick = 0;
+  for (auto& e : events) {
+    tick += e.deltaTime;
+    e.tick = tick;
+  }
+
+  LoopMove move;
+  move.requestedTicks = deltaTicks;
+  move.movedTicks = predNew - predDelta;
+  move.tickBefore = region.startTick;
+  move.tickAfter = region.startTick + move.movedTicks;
+  return Result<LoopMove>{move, {}};
+}
+
 }  // namespace akseq::edit

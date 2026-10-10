@@ -60,6 +60,39 @@ int main() {
   Check(defaultDriver().status == DriverStatus::Current, "the default driver is the Current one");
   Check(defaultDriver().id == kDefaultDriverId, "defaultDriver() resolves kDefaultDriverId");
 
+  // ---- THE ARAM PANE'S CHIP LABEL: EXACTLY TWO, AND THE RUNNING ONE WINS ---------------------------
+  //
+  // The user, after seeing an FF4 import label its memory "ff4" and then "SNES": "I'm not sure how you
+  // called it ff4 when it's technically playing back from the ff7 engine though, that's what concerns
+  // me. There should only be 2 labels there." The pane is a budget, so its label names the hardware
+  // whose budget is being drawn - and that is the RUNNING driver, not the console the song came from.
+  {
+    std::string psx = std::string(driverChipLabel(*driverById("ff7")));
+    std::string snes = std::string(driverChipLabel(*driverById("ff4")));
+    Check(psx == "PSX", "the PlayStation driver's label is PSX");
+    Check(snes == "SNES/SFC", "the SNES trilogy's label is SNES/SFC");
+    Check(psx != snes, "the two labels are distinct");
+    int labelCount = 0;
+    bool onlyTheTwo = true;
+    for (const MusicSystemDriver& driver : drivers()) {
+      const std::string label(driverChipLabel(driver));
+      if (label != psx && label != snes) onlyTheTwo = false;
+      if (label == psx) ++labelCount;
+    }
+    // TEN DRIVERS, TWO LABELS: ff7/ff8/ff9 share the PlayStation account, ff4/ff5/ff6 the SNES one, and
+    // ff1/ff2/ff3 (whose 64 KiB-and-less budget is "not established") fall on the SNES side rather than
+    // inventing a third word.
+    Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
+    Check(labelCount == 3, "the three PlayStation drivers take the PSX label");
+    // AND WHAT A SESSION ACTUALLY SHOWS. Every driver this build plays is `Current`, and only ff7 is:
+    // so an FF4 import - whose `driverId_` is stamped "ff4" for provenance - still draws PlayStation
+    // numbers and must therefore say PSX.
+    Check(driverById("ff4")->status == DriverStatus::Future,
+          "the SNES drivers are Future, so the running driver is ff7");
+    Check(std::string(driverChipLabel(defaultDriver())) == "PSX",
+          "the running driver's label is PSX, whatever game the song came from");
+  }
+
   // ONE STATE FOR "NOT YET", NOT TWO. These assertions used to require `Todo` for FF1/FF2/FF3, on the
   // reading that "To-Do" was the user's own word and distinct from "future". The user then collapsed the
   // two: "Under New Song, why use future and todo? use Future for everything." Two words for one state made

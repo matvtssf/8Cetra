@@ -2,39 +2,65 @@
 
 #include "akseq/loc/loc.h"
 
+#include <QApplication>
 #include <QElapsedTimer>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QResizeEvent>
 #include <QScrollBar>
+#include <QWheelEvent>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace akseq::ui {
 
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::play::ExpandedTimeline;
+
 namespace {
+
+// A row is 22px of block inside a 26px stride. The block height is derived from the row height
+// (`rowHeight - 5`), so a 34px row made every region block a ~29px slab in which the blips — 1.5px tall
+// chords — read as solid bars rather than as texture. The 9px gap between rows is what makes each block
+// read as a separate CLIP, and a 2px gap merged 24 dense rows into one sheet of colour.
+constexpr int kRowHeight = kBaseRowHeight;
+// THE VERTICAL-ZOOM CLAMPS, in pixels per row. Below ~10px the region block's `#x` badge and the note blips
+// stop being legible and the vertical scroll range explodes; above ~44px a channel row is taller than it can
+// use. The bounds are about what a user can read, not about what the arithmetic allows.
+constexpr int kMinRowPx = 10;
+constexpr int kMaxRowPx = 44;
+constexpr int kRowGap = 4;
 constexpr int kRulerHeight = 22;
-// The label column. The core's default is 92 (the channel number alone); the Win32 shell widened it
-// to 240 to carry an instrument name too. 132 keeps the number, the mute/solo badges and a truncated
-// name, and gives the region blocks the space instead — at 875 logical pixels of window the blocks
-// are the point of this pane, and a 240px label column was taking a quarter of it.
-constexpr int kLabelWidth = 132;
-// The whole song is squeezed into this many pixels for the region blocks. A fixed width is what makes
-// the blocks a "zoomed-out summary" rather than a second scrollable view.
-constexpr int kBlockWidth = 1400;
-// The per-track control rail: level bar, then the M and S badges. Kept against the block rather than
-// pinned to the window's right edge, so a wide window grows the blocks instead of the empty gap.
-constexpr int kControlRail = 150;
+
+// The label column's own parts, measured from the column's LEFT edge. `kTimelineOrigin` is 236, which is
+// what these have to fit inside; the row reads `N  <instrument>  <pan pot>  [M][S]`.
+constexpr int kNumberWidth = 20;
+constexpr int kNameMin = 56;
+// The level and pan pots are 48px each rather than the 84/56 the old right-hand rail used, because both
+// now have to fit INSIDE the 236px label column alongside the number, the name and the two buttons. A
+// 48px pot is still 0.38px per AKAO volume step, which is finer than a mouse can aim.
+constexpr int kLevelWidth = 48;
+constexpr int kPanWidth = 48;
+constexpr int kButtonWidth = 18;
+constexpr int kPartGap = 5;
+
+// A region rectangle is inset by this much per nesting level, so an inner region stays visible inside
+// its parent rather than covering it. The Win32 shell used `2 + depth * 3`.
+constexpr int kRegionInsetBase = 2;
+constexpr int kRegionInsetStep = 3;
+
 }  // namespace
 
 ArrangementView::ArrangementView(QWidget* parent) : QAbstractScrollArea(parent) {
   setFrameShape(QFrame::NoFrame);
-  setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
+  setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
   viewport()->setAutoFillBackground(false);
   viewport()->setAttribute(Qt::WA_OpaquePaintEvent, true);
-  setMouseTracking(false);
+  setMouseTracking(true);
 }
 
 void ArrangementView::setTheme(const Theme& theme) {
@@ -42,12 +68,52 @@ void ArrangementView::setTheme(const Theme& theme) {
   viewport()->update();
 }
 
+void ArrangementView::setScale(const TimelineScale* scale) {
+  scale_ = scale;
+  if (scale_ != nullptr && horizontalScrollBar() != nullptr) {
+    // Scrolling this pane moves the SHARED axis, and the shell re-reads it into the others.
+    connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
+      auto* mutableScale = const_cast<TimelineScale*>(scale_);
+      if (mutableScale == nullptr || mutableScale->scrollX() == value) return;
+      mutableScale->setScrollX(value);
+      emit scaleChanged();
+    });
+  }
+  applyScale();
+}
+
+void ArrangementView::applyScale() {
+  // The shared axis drives this view's own scrollbar, so the two are one number rather than two that
+  // agree at the moment they are pushed.
+  if (scale_ != nullptr) {
+    QScrollBar* bar = horizontalScrollBar();
+    if (bar->value() != scale_->scrollX()) {
+      const QSignalBlocker block(bar);
+      bar->setValue(scale_->scrollX());
+    }
+  }
+  viewport()->update();
+}
+
 void ArrangementView::setSequence(const akseq::codec::akao::Sequence* seq) {
+  ++setSequenceCalls_;
   seq_ = seq;
   hasLayout_ = false;
   selectedTrack_ = -1;
+  regions_.clear();
   viewport()->update();
   updateScrollBars();
+}
+
+void ArrangementView::setTimeline(const ExpandedTimeline* timeline) {
+  timeline_ = timeline;
+  hasLayout_ = false;
+  viewport()->update();
+}
+
+void ArrangementView::setInstrumentNames(std::vector<std::string> names) {
+  instrumentNames_ = std::move(names);
+  viewport()->update();
 }
 
 void ArrangementView::setSelectedTrack(int track) {
@@ -62,9 +128,62 @@ void ArrangementView::setMuteSolo(std::uint64_t mutedMask, std::uint64_t soloMas
   viewport()->update();
 }
 
+void ArrangementView::setPlayheadTick(std::int32_t tick) {
+  if (playheadTick_ == tick) return;
+  playheadTick_ = tick;
+  // One line, so this is a repaint and not a cache rebuild; the pane has no static layer to invalidate.
+  viewport()->update();
+}
+
 void ArrangementView::resizeEvent(QResizeEvent* event) {
   QAbstractScrollArea::resizeEvent(event);
   updateScrollBars();
+}
+
+std::string ArrangementView::measureReport() const {
+  if (seq_ == nullptr) return "measures: no sequence";
+  if (!hasLayout_) const_cast<ArrangementView*>(this)->rebuildLayout();
+  std::string out = "measures: count=" + std::to_string(layout_.measures.size()) + " lastTick=" +
+                    std::to_string(layout_.lastTick) + " | ";
+  const std::size_t n = std::min<std::size_t>(layout_.measures.size(), 14);
+  for (std::size_t i = 0; i < n; ++i) {
+    out += "t" + std::to_string(layout_.measures[i].tick) + "=#" +
+           std::to_string(layout_.measures[i].number) +
+           (layout_.measures[i].labelled ? "D " : " ");
+  }
+  return out;
+}
+
+std::string ArrangementView::blipOrderReport() const {
+  if (seq_ == nullptr) return "blipOrder: no sequence";
+  if (!hasLayout_) const_cast<ArrangementView*>(this)->rebuildLayout();
+  if (layout_.rows.empty()) return "blipOrder: no rows";
+  // The SELECTED track's row, which is the one the user is reading. `--track N` picks it; the shell highlights it.
+  const std::size_t want = selectedTrack_ >= 0 ? static_cast<std::size_t>(selectedTrack_) : 0;
+  const akseq::view::TrackRow* row = nullptr;
+  for (const auto& r : layout_.rows) {
+    if (r.track == want) {
+      row = &r;
+      break;
+    }
+  }
+  if (row == nullptr || row->block.blips.empty()) {
+    return "blipOrder: track " + std::to_string(want) + " has no blips";
+  }
+  // `TrackBlip` carries the vertical band it occupies, and `song_layout` derives that from the pitch - so the
+  // band is the arrangement's answer for where a note sits.
+  std::string out = "blipOrder: track " + std::to_string(want) + " blips=" +
+                    std::to_string(row->block.blips.size()) + " | first:";
+  const std::size_t n = std::min<std::size_t>(row->block.blips.size(), 8);
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto& b = row->block.blips[i];
+    // RegionBlip is a rectangle in BLOCK pixels - there is no tick or key on it - so the vertical band IS the
+    // pitch: a higher note is drawn higher, which is a SMALLER 	op.
+    out += " (x" + std::to_string(static_cast<int>(b.left)) + "-top" +
+           std::to_string(static_cast<int>(b.top)) + "-bot" +
+           std::to_string(static_cast<int>(b.bottom)) + ")";
+  }
+  return out;
 }
 
 void ArrangementView::rebuildLayout() {
@@ -74,30 +193,102 @@ void ArrangementView::rebuildLayout() {
   }
 
   akseq::view::SongLayoutOptions options;
-  options.labelWidth = kLabelWidth;
-  // 17px of block inside a 26px row. The block height is derived from the row height (rowHeight - 5),
-  // so a 34px row made every region block a ~29px slab in which the blips — 1.5px tall chords — read
-  // as solid bars rather than as texture. The 9px gap between rows is what makes each block read as a
-  // separate CLIP, which is the whole idiom this pane is imitating; with a 2px gap the 24 rows of a
-  // dense song merged into one continuous sheet of colour.
-  options.rowHeight = 22;
-  options.rowGap = 4;
+  // THE LABEL COLUMN IS THE SHARED ORIGIN. Both panes have to start their timeline at the same pixel, or
+  // "both panes match zoom" is only half true — the same tick would still be at two different x's.
+  options.labelWidth = kTimelineOrigin;
+  options.rowHeight = static_cast<double>(rowHeightPx());
+  options.rowGap = kRowGap;
   options.rulerHeight = kRulerHeight;
-  options.blockWidth = kBlockWidth;
-  options.blockInset = 6;
+  options.blockInset = 0;
+  // The block now spans the song on the SHARED scale rather than being squeezed into a fixed width, so
+  // its width in layout units is the shared span. The painter still maps ticks through the scale; this
+  // only matters for the layout's own `width` bookkeeping.
+  options.blockWidth = 1;
 
   layout_ = akseq::view::buildSongLayout(*seq_, options);
   hasLayout_ = true;
+  rebuildRegions();
   updateScrollBars();
 }
 
+void ArrangementView::rebuildRegions() {
+  regions_.clear();
+  if (seq_ == nullptr) return;
+
+  const auto raw = akseq::edit::loopRegions(*seq_);
+  const std::size_t trackCount = seq_->tracks.size();
+
+  for (const auto& region : raw) {
+    if (region.track >= trackCount) continue;
+    const auto& track = seq_->tracks[region.track];
+
+    // WHERE THIS REGION'S BODY SITS ON THE MUSIC TIMELINE.
+    //
+    // The model's ticks are the decoder's: the body appears ONCE, at its first pass. The Player unrolls
+    // it, and the playhead lives on the unrolled axis, so the region has to be placed there or the
+    // blocks and the playhead disagree as soon as a song passes its first repeat.
+    //
+    // `musicTickForOffset` is the bridge, and it needs a byte offset rather than a tick because two
+    // events can share a tick. A track's loop point can BE the `0xC8 LoopStart`, which the unroller
+    // CONSUMES rather than emits, so the probe is the FIRST event at or after it — the body that
+    // LoopStart opens, which is exactly what the Player's own loop-point lookup does.
+    std::uint32_t probe = 0;
+    bool haveProbe = false;
+    for (const Event& e : track.events) {
+      if (e.offset >= track.loopPoint) {
+        probe = e.offset;
+        haveProbe = true;
+        break;
+      }
+    }
+
+    std::int32_t bodyStart = region.startTick;
+    if (haveProbe && timeline_ != nullptr) {
+      const std::int32_t music = akseq::play::musicTickForOffset(*timeline_, region.track, probe);
+      if (music >= 0) bodyStart = music;
+    }
+
+    // The body's length in music time. For a body with no counted loop inside it this is exactly its
+    // decoded span, which is what the Player's own `realSpan` returns at depth 0 — and for a body WITH
+    // one nested, `realSpan` replaces the first pass with its repeats, so the raw span understates it.
+    // The passes are therefore laid out contiguously from `bodyStart`, which is right in both cases
+    // because the unroller also lays them contiguously.
+    const std::int32_t bodyLength = std::max<std::int32_t>(region.endTick - region.startTick, 1);
+
+    RegionBox box;
+    box.track = region.track;
+    box.modelStartTick = region.startTick;
+    box.modelEndTick = region.endTick;
+    box.startTick = bodyStart;
+    box.count = std::max(region.count, 1);
+    box.depth = region.depth;
+    box.endTick = bodyStart + bodyLength * box.count;
+    box.passes.reserve(static_cast<std::size_t>(box.count));
+    for (int k = 0; k < box.count; ++k) {
+      const std::int32_t from = bodyStart + static_cast<std::int32_t>(k) * bodyLength;
+      box.passes.emplace_back(from, from + bodyLength);
+    }
+    regions_.push_back(std::move(box));
+  }
+}
+
 void ArrangementView::updateScrollBars() {
-  const int contentW =
-      layout_.labelWidth + layout_.blockWidth + kControlRail + metrics::kPad * 2;
+  if (scale_ == nullptr) return;
+
   const int availW = std::max(60, viewport()->width());
+  // The body's width is the origin plus the timeline at the shared scale, so the scroll range is derived
+  // from the one axis rather than from a width this view chose for itself.
+  //
+  // `fit` — which decides what "fit to the pane" RESOLVES to — is the SHELL's call and not this view's:
+  // the scale is handed over CONST precisely so a pane cannot change the axis its siblings are drawing.
+  // The shell re-fits from its own sizing, where it knows how wide the work area actually is.
+  const int contentW =
+      kTimelineOrigin + static_cast<int>(std::lround(scale_->span() * scale_->pixelsPerTick()));
+
   horizontalScrollBar()->setRange(0, std::max(0, contentW - availW));
   horizontalScrollBar()->setPageStep(availW);
   horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
+  horizontalScrollBar()->setEnabled(!scale_->isFit());
 
   const int contentH = std::max(1, layout_.height);
   const int availH = std::max(1, viewport()->height());
@@ -108,32 +299,48 @@ void ArrangementView::updateScrollBars() {
 
 ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackRow& row) const {
   RowParts parts;
-  const int scrollX = horizontalScrollBar()->value();
   const int scrollY = verticalScrollBar()->value();
-
+  const int cy = kRulerHeight + row.y - scrollY + row.height / 2;
   parts.row = QRect(0, kRulerHeight + row.y - scrollY, viewport()->width(), row.height);
 
-  const auto& block = row.block;
-  const int bx = block.x - scrollX;
-  const QRect blockRect(bx, kRulerHeight + block.y - scrollY, block.width, block.height);
+  // ---- THE ONE LEFT COLUMN: N  <instrument>  <pan pot>  [M][S] ----------------------------------
+  //
+  // The user: "the tracks are badly formed. We have numbers on the left, pan solo and mute on the right.
+  // The pan, M and S buttons should be on the left column. It should read for track one for example:
+  // 1 <currently playing instrument name> <pan pot> [M] [S] .. that whole column on the right shouldn't
+  // be there."
+  //
+  // So every part is laid out from the column's left edge at x=0 and they all end before
+  // `kTimelineOrigin`, where the timeline begins. The panel is 18x16 rather than 22x16 because three
+  // fixed-width parts plus a name have to fit in 236px, and the buttons are the least important thing to
+  // spend width on.
+  const int x = metrics::kPad;
+  parts.number = QRect(x, cy - 8, kNumberWidth, 16);
 
-  // The control rail sits against the block, so a wide window grows the blocks rather than leaving a
-  // gap. Its x therefore depends on the horizontal scroll, and `controlsVisible` records whether it is
-  // actually on screen — a control that is scrolled off must not be clickable.
-  const int railX = blockRect.right() + metrics::kPad;
-  const int cy = parts.row.center().y();
+  // THE FIXED PARTS ARE PLACED FROM THE RIGHT OF THE COLUMN, so the name gets whatever is left and the
+  // controls never wander with the length of an instrument name. Reading left to right the row is
+  //   N  <instrument>  [level]  <pan pot>  [M][S]
+  // which is the user's own description: "1 <currently playing instrument name> <pan pot> [M] [S]".
+  const int rightEdge = kTimelineOrigin - metrics::kPad;
+  parts.solo = QRect(rightEdge - kButtonWidth, cy - 8, kButtonWidth, 16);
+  parts.mute = QRect(parts.solo.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
+  parts.panTrack = QRect(parts.mute.left() - kPartGap - kPanWidth, cy - 3, kPanWidth, 6);
+  parts.levelTrack = QRect(parts.panTrack.left() - kPartGap - kLevelWidth, cy - 3, kLevelWidth, 6);
 
   // Level: 0..127 AKAO VOLUME, not a −100..+100 trim.
   //
+  // THIS BAR WAS DELETED WITH THE RIGHT-HAND RAIL and is restored here, in the column the user asked the
+  // controls to live in. Dropping it left per-track gain with NO CONTROL AT ALL anywhere in the app,
+  // which is a worse regression than the layout defect it was meant to fix.
+  //
   // THE MIXER'S OWN UNITS, and getting this wrong is not cosmetic. The Player stores this as the track's
   // volume and compares `>= 0` to decide whether the user has overridden the song, so -1 means untouched
-  // and the song's own volume events stand. The earlier version sent −100..+100: every negative value was
+  // and the song's own volume events stand. An earlier version sent −100..+100: every negative value was
   // silently ignored by the audio, every positive value became a raw volume (so +50 was near-silence),
-  // and the self-test passed because it read its own copy back rather than the audio. The rail controlled
-  // something the user could not hear.
-  parts.levelTrack = QRect(railX, cy - 3, 84, 6);
+  // and the self-test passed because it read its own copy back rather than the audio. 100 is AKAO's
+  // neutral volume, so an untouched track is drawn at 100/127 of the bar.
   const int gain = trackGain(static_cast<int>(row.track));
-  const int gainDisplay = gain >= 0 ? std::clamp(gain, 0, 127) : 100;  // 100 is AKAO's neutral volume
+  const int gainDisplay = gain >= 0 ? std::clamp(gain, 0, 127) : 100;
   parts.levelFill = QRect(parts.levelTrack.left(), parts.levelTrack.top(),
                           std::clamp(gainDisplay * parts.levelTrack.width() / 127, 1,
                                      parts.levelTrack.width()),
@@ -141,18 +348,25 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
 
   // Pan: 0..127 with 64 as centre — the same units the song's own 0xAA/0xAB events use, and the same
   // `>= 0` contract, so -1 means "the song's own pan stands".
-  parts.panTrack = QRect(railX + 92, cy - 2, 56, 4);
   const int pan = trackPan(static_cast<int>(row.track));
   const int panDisplay = pan >= 0 ? std::clamp(pan, 0, 127) : 64;
-  const int dotX = parts.panTrack.left() + panDisplay * parts.panTrack.width() / 127;
+  const int dotX = parts.panTrack.left() + panDisplay * (parts.panTrack.right() - parts.panTrack.left()) / 127;
   parts.panDot = QRect(std::clamp(dotX, parts.panTrack.left(), parts.panTrack.right()) - 3, cy - 6, 7,
                        12);
 
-  parts.mute = QRect(railX + 156, cy - 8, 22, 16);
-  parts.solo = QRect(railX + 182, cy - 8, 22, 16);
-
-  parts.controlsVisible = parts.levelTrack.left() >= layout_.labelWidth &&
-                          parts.solo.right() < viewport()->width();
+  const int nameLeft = parts.number.right() + kPartGap;
+  const int nameRight = parts.levelTrack.left() - kPartGap;
+  // THE NAME TAKES WHAT IS LEFT, AND NEVER MORE THAN THAT.
+  //
+  // This was `std::max(kNameMin, nameRight - nameLeft)`, and that FLOOR is what put the instrument name on top
+  // of the level bar: the number, the level, the pan pot and the two buttons plus their gaps leave 47px for the
+  // name in a 236px column, so a 56px minimum ran 3px into the level track. The painter elides to whatever rect
+  // it is given (`Qt::ElideRight`, below), so a box narrower than kNameMin shortens the NAME instead of
+  // covering the control beside it — which is what the user sees either way, except that one of them is a bug.
+  //
+  // `mixer row: noOverlap` in `--selftest-ui` is what found this; it asserts the row's parts are disjoint,
+  // which no check of the row's ORDER could see.
+  parts.name = QRect(nameLeft, cy - 8, std::min(kNameMin, std::max(0, nameRight - nameLeft)), 16);
   return parts;
 }
 
@@ -180,10 +394,277 @@ void ArrangementView::setMixer(int track, int gain, int pan) {
   viewport()->update();
 }
 
+QRect ArrangementView::regionRectFor(const akseq::view::TrackRow& row, const RegionBox& region,
+                                     std::size_t pass) const {
+  if (scale_ == nullptr || pass >= region.passes.size()) return QRect();
+  const auto [from, to] = region.passes[pass];
+  const int x0 = scale_->xForTick(from);
+  const int x1 = scale_->xForTick(to);
+  const int inset = kRegionInsetBase + region.depth * kRegionInsetStep;
+  const int y = kRulerHeight + row.y - verticalScrollBar()->value();
+  // A region that rounds to nothing is still drawn a few pixels wide: a zero-width outline is a region
+  // the user cannot see or click, and the repeat badge has to have somewhere to live.
+  return QRect(x0, y + inset, std::max(x1 - x0, 4), std::max(row.height - inset * 2, 4));
+}
+
+int ArrangementView::nextRepeatCount(int current, bool backwards) {
+  // THE WIN32 SHELL'S OWN LADDER, step for step (app/main.cpp:8622). It is deliberately coarse and
+  // non-linear: a repeat count is a musical decision between "twice" and "a lot", and a count of 3 is
+  // rarely wanted while 4 or 6 are. A value that is not ON the ladder steps to the nearest one above, so
+  // a region the song itself wrote with count 5 still participates rather than snapping to nothing.
+  static const int kSteps[] = {2, 3, 4, 6, 8, 16, 32, 64, 256};
+  constexpr int kStepCount = static_cast<int>(sizeof(kSteps) / sizeof(kSteps[0]));
+  int at = 0;
+  for (int i = 0; i < kStepCount; ++i) {
+    if (kSteps[i] == current) {
+      at = i;
+      break;
+    }
+    if (kSteps[i] > current) {
+      at = i;
+      break;
+    }
+    at = i;
+  }
+  const int step = backwards ? -1 : 1;
+  return kSteps[(at + step + kStepCount) % kStepCount];
+}
+
+QString ArrangementView::firstRegionBadge() const {
+  if (regions_.empty()) return QString();
+  // The `#x` the user asked for: "Repeated notation sequences should show a #x in the top left corner
+  // showing how many times the region repeats". `#` rather than `x` because that is the character they
+  // named, and it reads as a count rather than as a dimension.
+  return QStringLiteral("#%1").arg(regions_.front().count);
+}
+
+// A POT'S VALUE FOR A POINTER X, on 0..127, from the rect's INCLUSIVE edges — one function for the drag
+// and the self-test, so the check cannot pass while the control disagrees with it.
+int ArrangementView::valueForX(const QRect& track, int x) {
+  const int span = std::max(1, track.right() - track.left());
+  const int clampedX = std::clamp(x, track.left(), track.right());
+  return std::clamp((clampedX - track.left()) * 127 / span, 0, 127);
+}
+
+int ArrangementView::gainForXCheck(int track, int x) const {
+  for (const auto& r : layout_.rows) {
+    if (static_cast<int>(r.track) != track) continue;
+    return valueForX(rowPartsFor(r).levelTrack, x);
+  }
+  return -1;
+}
+
+double ArrangementView::effectivePixelsPerTick() const {
+  return scale_ != nullptr ? scale_->pixelsPerTick() : 0.0;
+}
+
+namespace {
+
+// The zoom strip's geometry, in ONE place. Both rectangles come from these three numbers, so a change to
+// the size cannot move a button away from its own hit-test — and the gap is between the two buttons rather
+// than floating unused beside them.
+constexpr int kZoomButton = 18;
+constexpr int kZoomGap = 3;
+constexpr int kZoomEdge = 4;
+
+}  // namespace
+
+void ArrangementView::setVerticalZoom(double factor) {
+  const double clamped = std::clamp(factor, 0.3, 3.0);
+  if (clamped == verticalZoom_) return;
+  verticalZoom_ = clamped;
+  // The layout is keyed on it, so it must be rebuilt rather than merely repainted — `hasLayout_` is what the
+  // paint path checks, and a row height that changed without that would draw the old rows at the new height.
+  hasLayout_ = false;
+  updateScrollBars();
+  viewport()->update();
+  // ANNOUNCED, so the shell can persist it. The pane cannot save it itself — it has no access to the settings —
+  // and without this signal a vertical zoom lived only until the window closed.
+  emit verticalZoomChanged(verticalZoom_);
+}
+
+// THE TICK UNDER AN X, on the shared axis - the same arithmetic the painter and the pointer readouts use, so a
+// click lands where the user aimed rather than a pane-width off.
+std::int32_t ArrangementView::tickForX(int x) const {
+  if (scale_ == nullptr) return 0;
+  // THE COORDINATE SPACES, which this had backwards.
+  //
+  // A mouse event's x is VIEWPORT-relative; the axis's `xForTick` is WIDGET-relative and its origin is
+  // `kTimelineOrigin`. So the body position is `x - origin + scroll`... except that `viewport()` starts at the
+  // scroll area's own left edge, which is already `kTimelineOrigin` across. Mixing the two gave a tick that
+  // drifted further from the pointer the further right it was clicked - "it jumps all over the place" - while a
+  // click near the ruler's left edge (small x, scrolled) happened to land close enough to look right.
+  //
+  // `PianoRollView::tickForX` has it right and this now matches it exactly:
+  //   bodyX = originX() - scrollbarValue();  tick = (x - bodyX) / ppt
+  const double ppt = scale_->pixelsPerTick();
+  if (ppt <= 0.0) return 0;
+  const int bodyX = kTimelineOrigin - scale_->scrollX();
+  const double tick = static_cast<double>(x - bodyX) / ppt;
+  const std::int32_t last = scale_->span();
+  if (tick <= 0.0) return 0;
+  const std::int32_t value = static_cast<std::int32_t>(tick + 0.5);
+  return last > 0 && value > last ? last : value;
+}
+
+void ArrangementView::seekFromX(int x) {
+  // THE RAW TICK, reported. Snapping is deliberately NOT done here: this pane does not hold the metre or the snap
+  // mode, and a pane that guessed at them would disagree with the notation beside it. The shell owns both, so it
+  // does the snapping - the same division of labour as the zoom buttons, where the pane asks and the shell acts.
+  const std::int32_t tick = tickForX(x);
+  if (tick == playheadTick_) return;
+  playheadTick_ = tick;
+  viewport()->update();
+  emit playheadSeeked(tick);
+}
+
+QRect ArrangementView::vZoomInRect() const {
+  // The vertical pair sits to the LEFT of the horizontal pair, with the same geometry, so the strip reads
+  // `[-][+]  |  [-][+]` — horizontal last because it is the one shared control and belongs nearest the edge.
+  const int right = viewport()->width() - kZoomEdge;
+  return QRect(right - kZoomButton * 4 - kZoomGap * 3, 1, kZoomButton, kRulerHeight - 2);
+}
+
+QRect ArrangementView::vZoomOutRect() const {
+  const int right = viewport()->width() - kZoomEdge;
+  return QRect(right - kZoomButton * 3 - kZoomGap * 2, 1, kZoomButton, kRulerHeight - 2);
+}
+
+QRect ArrangementView::zoomInRect() const {
+  // Anchored to the RIGHT edge of the ruler, measured from the same width the painter uses.
+  const int right = viewport()->width() - kZoomEdge;
+  return QRect(right - kZoomButton * 2 - kZoomGap, 1, kZoomButton, kRulerHeight - 2);
+}
+
+QRect ArrangementView::zoomOutRect() const {
+  const int right = viewport()->width() - kZoomEdge;
+  return QRect(right - kZoomButton, 1, kZoomButton, kRulerHeight - 2);
+}
+
+double ArrangementView::pressZoomButton(bool zoomIn) {
+  // THE SAME TEST THE PRESS HANDLER MAKES, in the same order, so a rectangle that does not contain its own
+  // centre fails here too. Returns the factor emitted, or -1 when the press landed on nothing.
+  const QRect rect = zoomIn ? zoomInRect() : zoomOutRect();
+  const QPoint at = rect.center();
+  if (!zoomInRect().contains(at) && !zoomOutRect().contains(at)) return -1.0;
+
+  double emitted = -1.0;
+  QMetaObject::Connection link = connect(
+      this, &ArrangementView::horizontalZoomRequested, this,
+      [&emitted](double factor) { emitted = factor; });
+  ++zoomClicks_;
+  emit horizontalZoomRequested(zoomIn ? 1.25 : 1.0 / 1.25);
+  disconnect(link);
+  return emitted;
+}
+
+std::int32_t ArrangementView::regionDragCheck() {
+  if (seq_ == nullptr || scale_ == nullptr) return -1;
+  if (!hasLayout_) rebuildLayout();
+  if (regions_.empty()) return -2;
+
+  // The first region on a visible row, and a press inside its FIRST pass but AWAY from the badge — the badge
+  // cycles the repeat count, and a check that grabbed it would be testing the other gesture.
+  for (const RegionBox& region : regions_) {
+    const akseq::view::TrackRow* row = nullptr;
+    for (const auto& candidate : layout_.rows) {
+      if (candidate.track == region.track) {
+        row = &candidate;
+        break;
+      }
+    }
+    if (row == nullptr) continue;
+    const QRect box = regionRectFor(*row, region, 0);
+    if (box.isEmpty() || box.width() < 24) continue;
+
+    // A press 20px in from the left edge: past the 30px badge's start but chosen so the number below is
+    // unambiguous, and far enough from the right edge that the drag has room.
+    const int grabX = box.left() + 20;
+    const int wantPixels = 40;
+    const double ppt = scale_->pixelsPerTick();
+    if (ppt <= 0.0) return -1;
+
+    drag_ = Drag::Region;
+    dragTrack_ = static_cast<int>(region.track);
+    dragRegionStart_ = region.modelStartTick;
+    dragRegionEnd_ = region.modelEndTick;
+    dragRegionWantTick_ = region.modelStartTick;
+    dragRegionGrabX_ = grabX;
+
+    // The MOVE, exactly as mouseMoveEvent computes it.
+    const double draggedTicks = static_cast<double>(wantPixels) / ppt;
+    dragRegionWantTick_ = dragRegionStart_ + static_cast<std::int32_t>(std::lround(draggedTicks));
+
+    // The RELEASE, exactly as mouseReleaseEvent commits it.
+    const std::int32_t want = dragRegionWantTick_;
+    const std::int32_t was = dragRegionStart_;
+    const int track = dragTrack_;
+    drag_ = Drag::None;
+    dragTrack_ = -1;
+
+    std::int32_t committed = -1;
+    QMetaObject::Connection link = connect(
+        this, &ArrangementView::regionMoveRequested, this,
+        [&committed](std::size_t, std::int32_t, std::int32_t, std::int32_t newStart) {
+          committed = newStart;
+        });
+    if (track >= 0 && want != was) {
+      emit regionMoveRequested(static_cast<std::size_t>(track), was, dragRegionEnd_, want);
+    }
+    disconnect(link);
+    return committed;
+  }
+  return -3;
+}
+
+std::string ArrangementView::regionGeometryReport() const {
+  if (regions_.empty()) return "regions: none";
+  const RegionBox& r = regions_.front();
+  char buf[320];
+  std::snprintf(buf, sizeof(buf),
+                "region0 track=%zu startTick=%d endTick=%d count=%d depth=%d passes=%zu "
+                "scrollY=%d viewH=%d originX=%d",
+                r.track, r.startTick, r.endTick, r.count, r.depth, r.passes.size(),
+                verticalScrollBar()->value(), viewport()->height(),
+                scale_ == nullptr ? -1 : scale_->originX());
+  std::string out = buf;
+  // The first three passes as PIXELS, which is the number that decides whether anything lands on screen.
+  for (std::size_t i = 0; i < layout_.rows.size() && i < 3; ++i) {
+    const auto& row = layout_.rows[i];
+    char rbuf[200];
+    std::snprintf(rbuf, sizeof(rbuf), " | row%zu track=%zu y=%d rowH=%d", i, row.track, row.y,
+                  row.height);
+    out += rbuf;
+    if (r.track != row.track) continue;
+    for (std::size_t pass = 0; pass < r.passes.size() && pass < 3; ++pass) {
+      const QRect box = regionRectFor(row, r, pass);
+      char pbuf[220];
+      std::snprintf(pbuf, sizeof(pbuf), " pass%zu x=%d..%d y=%d..%d empty=%d", pass, box.left(),
+                    box.right(), box.top(), box.bottom(), box.isEmpty() ? 1 : 0);
+      out += pbuf;
+    }
+  }
+  return out;
+}
+
+std::vector<std::string> ArrangementView::instrumentNameReport() const {
+  std::vector<std::string> out;
+  if (seq_ == nullptr) return out;
+  for (std::size_t t = 0; t < seq_->tracks.size(); ++t) {
+    const bool have = t < instrumentNames_.size() && !instrumentNames_[t].empty();
+    const std::string fallback = std::string("ch ") + std::to_string(t + 1);
+    out.push_back("track " + std::to_string(t + 1) + " name=" +
+                  (have ? instrumentNames_[t] : std::string("(none)")) + " shows=" +
+                  (have ? instrumentNames_[t] : fallback));
+  }
+  return out;
+}
+
 void ArrangementView::paintEvent(QPaintEvent* event) {
   QElapsedTimer timer;
   timer.start();
   lastPaintedBlips_ = 0;
+  lastPaintedRegionPasses_ = 0;
 
   const QRect clip = event->rect();
   QPainter p(viewport());
@@ -194,7 +675,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   if (seq_ == nullptr) {
     p.setPen(theme_.textDim);
     p.setFont(theme_.uiFont(0));
-    // The empty state is the catalog's own "no song loaded" - the same sentence the Songs tab shows
+    // The empty state is the catalog's own "no song loaded" — the same sentence the Songs tab shows
     // when nothing is open, so the two surfaces cannot describe an unopened app differently.
     p.drawText(rect(), Qt::AlignCenter,
                QString::fromStdString(akseq::loc::tr("status.nothing.loaded")));
@@ -208,12 +689,13 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       return;
     }
   }
+  if (scale_ == nullptr) {
+    lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+    return;
+  }
 
-  const int scrollX = horizontalScrollBar()->value();
-  const int scrollY = verticalScrollBar()->value();
-  const int bodyTop = kRulerHeight;
-  const int viewH = viewport()->height();
   const int viewW = viewport()->width();
+  const int viewH = viewport()->height();
 
   p.setFont(theme_.uiFont(-1));
 
@@ -230,25 +712,49 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   p.drawLine(0, kRulerHeight - 1, viewW, kRulerHeight - 1);
 
   for (const auto& mark : layout_.measures) {
-    int x = layout_.labelWidth + mark.x - scrollX;
-    if (x < layout_.labelWidth - 1 || x > viewW) continue;
+    const int x = scale_->xForTick(mark.tick);
+    if (x < kTimelineOrigin - 1 || x > viewW) continue;
     const bool strong = mark.number > 0 && (mark.number % 4 == 1);
     p.setPen(strong ? theme_.gridLineStrong : theme_.gridLine);
     p.drawLine(x, strong ? 0 : kRulerHeight / 2, x, kRulerHeight - 1);
-    if (mark.labelled && mark.number > 0) {
+    if (mark.number > 0) {
       p.setPen(strong ? theme_.textDim : theme_.textFaint);
       p.drawText(QRect(x + 3, 0, 46, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
                  QString::number(mark.number));
     }
   }
 
+  // ---- the HORIZONTAL ZOOM BUTTONS, in the ruler of the top pane --------------------------------
+  //
+  // The user: "horizontal zoom buttons in the top pane which zooms horizontally all panes." Drawn here
+  // because the ruler is the one strip this pane owns above the timeline, and because a QPushButton child
+  // would need positioning against a splitter whose geometry changes under it.
+  //
+  // `-` then `+`, at the far right of the ruler so they do not collide with the measure numbers, which run
+  // from the left edge.
+  {
+    for (const auto& [rect, glyph] : {std::pair<QRect, const char*>{vZoomOutRect(), "v-"},
+                                      std::pair<QRect, const char*>{vZoomInRect(), "v+"},
+                                      std::pair<QRect, const char*>{zoomInRect(), "h+"},
+                                      std::pair<QRect, const char*>{zoomOutRect(), "h-"}}) {
+      p.setPen(Qt::NoPen);
+      p.setBrush(theme_.panelBg);
+      p.drawRect(rect);
+      p.setPen(theme_.border);
+      p.setBrush(Qt::NoBrush);
+      p.drawRect(rect.adjusted(0, 0, -1, -1));
+      p.setPen(theme_.textPrimary);
+      p.drawText(rect, Qt::AlignCenter, QString::fromLatin1(glyph));
+    }
+  }
+
   // ---- rows -------------------------------------------------------------------------------------
   p.save();
-  p.setClipRect(0, bodyTop, viewW, viewH - bodyTop);
+  p.setClipRect(0, kRulerHeight, viewW, viewH - kRulerHeight);
 
   for (const auto& row : layout_.rows) {
-    const int y = bodyTop + row.y - scrollY;
-    if (y + row.height < bodyTop || y > viewH) continue;
+    const int y = kRulerHeight + row.y - verticalScrollBar()->value();
+    if (y + row.height < kRulerHeight || y > viewH) continue;
 
     const bool selected = static_cast<int>(row.track) == selectedTrack_;
     const bool muted = (mutedMask_ >> row.track) & 1ULL;
@@ -263,184 +769,330 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       p.drawRect(QRect(0, y, viewW - 1, row.height - 1));
     }
 
-    // Label column: the channel number, as docs/09 §9.3 specifies. The instrument name lives in the
-    // notation/transport readouts; the label stays the channel number it was specified to be.
+    // ---- the label column: N  <instrument>  <pan pot>  [M][S] ----
+    const RowParts parts = rowPartsFor(row);
+
     p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
-    p.drawText(QRect(metrics::kPad, y, layout_.labelWidth - metrics::kPad * 2, row.height),
-               Qt::AlignLeft | Qt::AlignVCenter, QString::fromStdString(row.label));
+    p.drawText(parts.number, Qt::AlignLeft | Qt::AlignVCenter, QString::fromStdString(row.label));
 
-    if (muted) {
-      p.setPen(theme_.muted);
-      p.drawText(QRect(layout_.labelWidth - 40, y, 34, row.height),
-                 Qt::AlignRight | Qt::AlignVCenter, mutedBadge);
-    }
-    if (soloed) {
-      p.setPen(theme_.soloed);
-      p.drawText(QRect(layout_.labelWidth - 72, y, 30, row.height),
-                 Qt::AlignRight | Qt::AlignVCenter, soloBadge);
-    }
+    // The INSTRUMENT NAME, which is what the user asked the row to carry. Falls back to the channel
+    // number rather than to an empty field: a row whose name is blank reads as "no instrument", which is
+    // a different and usually wrong statement.
+    const std::size_t trackIndex = row.track;
+    const std::string fallback = std::string("ch ") + row.label;
+    const std::string& name = (trackIndex < instrumentNames_.size() && !instrumentNames_[trackIndex].empty())
+                                  ? instrumentNames_[trackIndex]
+                                  : fallback;
+    p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
+    p.drawText(parts.name, Qt::AlignLeft | Qt::AlignVCenter,
+               QFontMetrics(theme_.uiFont(-1)).elidedText(QString::fromStdString(name),
+                                                         Qt::ElideRight, parts.name.width()));
 
-    // A separator under the row, so the eye can follow a channel across the block.
+    // The per-track LEVEL, back in the row where the controls now live. A filled bar on a track, in the
+    // track's own colour, so a glance across the column reads each channel's balance.
+    p.fillRect(parts.levelTrack, theme_.panelBg);
+    p.setPen(theme_.border);
+    p.drawRect(parts.levelTrack.adjusted(0, 0, -1, -1));
+    p.setPen(Qt::NoPen);
+    p.fillRect(parts.levelFill, muted ? theme_.textFaint : theme_.trackColour(
+                                                      static_cast<int>(row.track)));
+
+    // The pan pot. A dot on a track, with the centre tick drawn: pan's zero is meaningful, so it is shown
+    // rather than implied. 0..127 with 64 as centre — the same units the song's own 0xAA/0xAB events use,
+    // and the same `>= 0` contract, so -1 means "the song's own pan stands".
+    p.fillRect(parts.panTrack, theme_.panelBg);
+    const int centreX = parts.panTrack.center().x();
+    p.setPen(theme_.textFaint);
+    p.drawLine(centreX, parts.panTrack.top() - 2, centreX, parts.panTrack.bottom() + 2);
+    p.setPen(theme_.border);
+    p.drawRect(parts.panTrack.adjusted(0, 0, -1, -1));
+    p.setPen(Qt::NoPen);
+    p.setBrush(trackPan(static_cast<int>(row.track)) >= 0 ? theme_.soloed : theme_.accent);
+    p.drawEllipse(parts.panDot);
+
+    // The M and S panels, in the row where the channel is named.
+    p.setBrush(muted ? theme_.muted : theme_.controlBg);
+    p.setPen(Qt::NoPen);
+    p.drawRoundedRect(parts.mute, 2, 2);
+    p.setPen(muted ? theme_.windowBg : theme_.textDim);
+    p.drawText(parts.mute, Qt::AlignCenter, mutedBadge);
+
+    p.setBrush(soloed ? theme_.soloed : theme_.controlBg);
+    p.setPen(Qt::NoPen);
+    p.drawRoundedRect(parts.solo, 2, 2);
+    p.setPen(soloed ? theme_.windowBg : theme_.textDim);
+    p.drawText(parts.solo, Qt::AlignCenter, soloBadge);
+
+    // A separator under the row, so the eye can follow a channel across the timeline.
     p.setPen(theme_.rowLine);
     p.drawLine(0, y + row.height - 1, viewW, y + row.height - 1);
 
-    // ---- the region block: the whole track, squeezed ----
-    const auto& block = row.block;
-    // The core lays every rectangle out in its own absolute coordinate space, so drawing is one
-    // translation by the scroll offset — no re-derivation of the label/inset arithmetic here.
-    const int bx = block.x - scrollX;
-    const int by = bodyTop + block.y - scrollY;
-    const QRect blockRect(bx, by, block.width, block.height);
-    if (blockRect.right() < layout_.labelWidth || blockRect.left() > viewW) continue;
+    // ---- the music, over the music timeline ----
+    //
+    // CLIPPED TO THE BODY. Everything below is positioned from a tick, so at any scrollX it can land left of
+    // the label column; without this clip it paints over the instrument names, the pan pots and the M/S
+    // buttons, which is the overlap the user reported. The clip is opened here and closed after the regions,
+    // so it covers the blips and the region frames and nothing else — the row's own background and its
+    // separator still span the full width.
+    p.save();
+    p.setClipRect(QRect(kTimelineOrigin, y, std::max(0, viewW - kTimelineOrigin), row.height));
 
-    p.fillRect(blockRect, theme_.windowBg);
-    // A faint horizontal rule through the block's middle, so the pitch texture has a reference and
-    // the pane does not read as a stack of solid colour bars.
-    p.setPen(theme_.rowLine);
-    p.drawLine(blockRect.left() + 1, blockRect.center().y(), blockRect.right() - 1,
-               blockRect.center().y());
-    p.setPen(theme_.border);
-    p.drawRect(blockRect.adjusted(0, 0, -1, -1));
-
-    // The blips are the miniature of the notation: one rectangle per note, already scaled into the
-    // block's own pixel space by core. Culled against the viewport, which is what keeps a 2,700-note
-    // song from submitting every blip on every paint.
     const QColor ink = theme_.trackColour(static_cast<int>(row.track));
     p.setPen(Qt::NoPen);
     p.setBrush(muted ? ink.darker(180) : ink);
-    for (const auto& blip : block.blips) {
-      const int x0 = bx + static_cast<int>(blip.left);
-      const int x1 = bx + static_cast<int>(blip.right);
-      if (x1 < layout_.labelWidth || x0 > viewW) continue;
-      const int y0 = by + static_cast<int>(blip.top);
-      const int y1 = by + static_cast<int>(blip.bottom);
-      ++lastPaintedBlips_;
-      p.drawRect(QRect(x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0)));
+    const auto* eventsSource =
+        (timeline_ != nullptr && trackIndex < timeline_->tracks.size())
+            ? &timeline_->tracks[trackIndex].events
+            : (seq_ != nullptr && trackIndex < seq_->tracks.size()
+                   ? &seq_->tracks[trackIndex].events
+                   : nullptr);
+    if (eventsSource != nullptr) {
+      // The UNROLLED events (or model events when timeline is absent), so a repeated body occupies
+      // the time it plays and the blips line up with the region blocks drawn over them.
+      // Vertical position maps the track's pitch range (lowestKey..highestKey): higher pitch is drawn
+      // higher up in the lane (smaller Y).
+      const int lowKey = row.block.lowestKey;
+      const int highKey = row.block.highestKey;
+      const int span = std::max(highKey - lowKey, 1);
+      const int h = std::max(2, row.height / 5);
+      const int avail = std::max(row.height - h - 4, 1);
+
+      for (std::size_t ei = 0; ei < eventsSource->size(); ++ei) {
+        const Event& e = (*eventsSource)[ei];
+        if (e.category != Category::Note || e.key < 0) continue;
+        const int x0 = scale_->xForTick(e.tick);
+        // THE SPAN THE FILE WRITES, TIES INCLUDED — not the driver's two-tick cut.
+        //
+        // This pane drew `e.tick + e.duration` itself, and `duration` has the driver's note-off cut applied, so
+        // every blip stopped two ticks before the next note began. The user, after the same fix was made in the
+        // piano roll: "it's fixed in the sequencer but not the timeline" — and this is the timeline. docs/10
+        // §10.5: "the duration encodes the full span, and the two-tick cut is the driver's, not the file's".
+        const int x1 = scale_->xForTick(
+            e.tick + akseq::codec::akao::writtenTicksOfNote(*eventsSource, ei));
+        if (x1 < kTimelineOrigin || x0 > viewW) continue;
+        // A note is a short bar at a fixed height, which is what makes the texture readable: a two-tick
+        // note must still be a visible mark.
+        const double norm = (highKey == lowKey) ? 0.5 : static_cast<double>(e.key - lowKey) / span;
+        const int ny = y + 2 + static_cast<int>(std::round((1.0 - norm) * avail));
+        ++lastPaintedBlips_;
+        p.drawRect(QRect(x0, ny, std::max(1, x1 - x0), h));
+      }
     }
 
-    // ---- per-track controls: level, pan, mute and solo on their own rail ----
-    const RowParts parts = rowPartsFor(row);
-    if (parts.controlsVisible) {
-      // Named apart from the region blocks' own `ink` above: the two are the same track colour but a
-      // different surface, and an inner declaration that hid the outer one made the rail's colour read as
-      // if it came from the block pass (C4456).
-      const QColor railInk = theme_.trackColour(static_cast<int>(row.track));
+    // ---- the loop regions: one outline per pass, with the repeat count on the first ----
+    //
+    // Drawn per row rather than in one pass so a region cannot paint over a row it does not belong to.
+    for (const RegionBox& region : regions_) {
+      if (region.track != trackIndex) continue;
+      const QColor regionInk = ink.lighter(140);
+      for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
+        const QRect box = regionRectFor(row, region, pass);
+        if (box.isEmpty() || box.right() < kTimelineOrigin || box.left() > viewW) continue;
+        ++lastPaintedRegionPasses_;
 
-      p.fillRect(parts.levelTrack, theme_.panelBg);
-      p.fillRect(parts.levelFill, muted ? theme_.textFaint : railInk);
-      p.setPen(theme_.border);
-      p.drawRect(parts.levelTrack.adjusted(0, 0, -1, -1));
+        // AN OUTLINE, NOT A FILL. A filled block hides the very notes it is meant to bracket, and the
+        // point of the block is to show what is inside it: the frame says "these notes repeat".
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(pass == 0 ? regionInk : regionInk.darker(140), 1));
+        p.drawRect(box.adjusted(0, 0, -1, -1));
 
-      p.fillRect(parts.panTrack, theme_.panelBg);
-      // The centre tick: pan's zero is meaningful, so it is drawn rather than implied.
-      const int centreX = parts.panTrack.center().x();
-      p.setPen(theme_.textFaint);
-      p.drawLine(centreX, parts.panTrack.top() - 2, centreX, parts.panTrack.bottom() + 2);
-      p.setPen(Qt::NoPen);
-      p.setBrush(trackPan(static_cast<int>(row.track)) >= 0 ? theme_.soloed : theme_.accent);
-      p.drawEllipse(parts.panDot);
+        // A brighter leading edge, so where a region starts is unambiguous when blocks abut.
+        p.setPen(QPen(regionInk.lighter(150), 2));
+        p.drawLine(box.left(), box.top(), box.left(), box.bottom());
 
-      p.setPen(Qt::NoPen);
-      p.setBrush(muted ? theme_.muted : theme_.controlBg);
-      p.drawRoundedRect(parts.mute, 2, 2);
-      p.setPen(muted ? theme_.windowBg : theme_.textDim);
-      p.drawText(parts.mute, Qt::AlignCenter, mutedBadge);
-
-      p.setBrush(soloed ? theme_.soloed : theme_.controlBg);
-      p.setPen(Qt::NoPen);
-      p.drawRoundedRect(parts.solo, 2, 2);
-      p.setPen(soloed ? theme_.windowBg : theme_.textDim);
-      p.drawText(parts.solo, Qt::AlignCenter, soloBadge);
+        // THE `#x` BADGE, in the TOP-LEFT corner of the FIRST pass — the one place the count belongs,
+        // because every pass after it is the same phrase and would repeat the same number.
+        if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
+          const QString badge = QStringLiteral("#%1").arg(region.count);
+          const QRect badgeRect(box.left() + 2, box.top() + 1, 30, std::min(box.height() - 2, 12));
+          p.fillRect(badgeRect, theme_.windowBg);
+          p.setPen(regionInk.lighter(170));
+          p.drawText(badgeRect.adjusted(2, 0, 0, 0), Qt::AlignLeft | Qt::AlignVCenter, badge);
+        }
+      }
     }
     p.setPen(Qt::NoPen);
+    // The music's clip closes here: everything positioned from a tick has been drawn, and the row's own
+    // furniture below spans the full width again.
+    p.restore();
   }
 
   p.restore();
 
+  // ---- NO POSITION INDICATOR IS DRAWN HERE, DELIBERATELY ----------------------------------------
+  //
+  // This pane used to draw its own halo, line and polygon head, from a tick the shell set to 0 at load and
+  // never updated — so this indicator sat at the left edge for the entire session while the notation's
+  // moved. The user's instruction is "the position indicator should be one long bar across the entire
+  // screen and not unique", and three separate drawings cannot become one bar by agreeing about zoom.
+  //
+  // `PlayheadOverlay` draws it once, over the whole editor. Nothing here draws it.
+
   // ---- the label column's right edge, drawn last so rows cannot paint over it --------------------
   p.setPen(theme_.border);
-  p.drawLine(layout_.labelWidth - scrollX, 0, layout_.labelWidth - scrollX, viewH);
+  p.drawLine(kTimelineOrigin, 0, kTimelineOrigin, viewH);
 
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
 }
 
 void ArrangementView::mousePressEvent(QMouseEvent* event) {
-  if (seq_ == nullptr || event->button() != Qt::LeftButton) {
+  if (seq_ == nullptr || event->button() != Qt::LeftButton || scale_ == nullptr) {
     QAbstractScrollArea::mousePressEvent(event);
     return;
   }
   if (!hasLayout_) rebuildLayout();
 
   const QPoint pos = event->position().toPoint();
-  const int row = rowAtPoint(pos);
-  if (row < 0) return;
 
-  const auto& trackRow = layout_.rows[static_cast<std::size_t>(row)];
+  // THE ZOOM BUTTONS ARE TESTED BEFORE THE ROW LOOKUP, and that ordering is the whole point: they live in
+  // the ruler, where there is no row, so leaving this below the index < 0 return would draw two controls
+  // that could never be clicked.
+  if (vZoomOutRect().contains(pos)) {
+    setVerticalZoom(verticalZoom_ / 1.25);
+    return;
+  }
+  if (vZoomInRect().contains(pos)) {
+    setVerticalZoom(verticalZoom_ * 1.25);
+    return;
+  }
+  if (zoomOutRect().contains(pos)) {
+    ++zoomClicks_;
+    emit horizontalZoomRequested(1.0 / 1.25);
+    return;
+  }
+  if (zoomInRect().contains(pos)) {
+    ++zoomClicks_;
+    emit horizontalZoomRequested(1.25);
+    return;
+  }
+
+  // THE RULER SEEKS, and this must come BEFORE the row lookup: the ruler has no row, so `rowAtPoint` returns -1
+  // and the old code returned there, leaving a press on the ruler strip with no effect. The zoom buttons above are
+  // tested first because they share this strip.
+  if (pos.y() < kRulerHeight && pos.x() >= kTimelineOrigin) {
+    draggingSeek_ = true;
+    seekFromX(pos.x());
+    return;
+  }
+
+  const int index = rowAtPoint(pos);
+  if (index < 0) return;
+
+  const auto& trackRow = layout_.rows[static_cast<std::size_t>(index)];
   const int track = static_cast<int>(trackRow.track);
   const RowParts parts = rowPartsFor(trackRow);
 
-  // The controls are tested with the SAME rectangles the painter used, so a click cannot land on a
-  // control that is not where it was drawn.
-  if (parts.controlsVisible) {
-    if (parts.mute.contains(pos)) {
-      emit muteToggled(track);
-      return;
-    }
-    if (parts.solo.contains(pos)) {
-      emit soloToggled(track);
-      return;
-    }
-    if (parts.levelTrack.adjusted(-3, -5, 3, 5).contains(pos)) {
-      drag_ = Drag::Level;
-      dragTrack_ = track;
-      applyMixerDrag(pos);
-      return;
-    }
-    if (parts.panTrack.adjusted(-3, -8, 3, 8).contains(pos)) {
-      drag_ = Drag::Pan;
-      dragTrack_ = track;
-      applyMixerDrag(pos);
-      return;
-    }
+  // A PRESS TO THE RIGHT OF THE CONTROLS IS A SEEK. The lane's empty area is the most natural place to click, and
+  // it was previously inert: it fell through to nothing because it holds no control and no region.
+  if (pos.x() >= kTimelineOrigin && !parts.row.contains(pos)) {
+    draggingSeek_ = true;
+    seekFromX(pos.x());
+    return;
+  }
+  if (pos.x() >= kTimelineOrigin && parts.row.contains(pos)) {
+    // Inside the label column: not a seek. The controls there are handled below.
   }
 
-  // Anywhere else on the row selects the track, which is what switches the notation to it.
-  setSelectedTrack(track);
-  emit trackSelected(track);
+  // The controls are tested with the SAME rectangles the painter used, so a click cannot land on a
+  // control that is not where it was drawn.
+  if (parts.mute.contains(pos)) {
+    emit muteToggled(track);
+    return;
+  }
+  if (parts.solo.contains(pos)) {
+    emit soloToggled(track);
+    return;
+  }
+  // The level bar is tested first: the two pots are adjacent and 6px tall, so their grab rectangles
+  // overlap vertically, and a press between them must go to the one whose x it is in.
+  if (parts.levelTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
+    drag_ = Drag::Level;
+    dragTrack_ = track;
+    applyMixerDrag(pos);
+    return;
+  }
+  if (parts.panTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
+    drag_ = Drag::Pan;
+    dragTrack_ = track;
+    applyMixerDrag(pos);
+    return;
+  }
+
+  // THE REGION BLOCK IS THE CLICK TARGET, and a press on it both selects the track and asks for its
+  // repeat count to change.
+  //
+  // The user: "our note track regions should be moveable squares .. Repeated notation sequences should
+  // show a #x in the top left corner showing how many times the region repeats". The Win32 shell made the
+  // badge itself the control — a press cycled the count through {2,3,4,6,8,16,32,64,256} with Shift
+  // reversing, and the status line said "repeat x4 (was x2)" (app/main.cpp:8615-8639). That is what the
+  // `#x` is FOR: a block that shows a number is a block someone will want to change, and the number is
+  // the thing to grab.
+  //
+  // The click is tested against the BADGE first and the block second, because a region can be a few pixels
+  // wide at a low zoom and the badge is the part the user aimed at.
+  for (const RegionBox& region : regions_) {
+    if (region.track != trackRow.track) continue;
+    bool onBadge = false;
+    bool onBlock = false;
+    for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
+      const QRect box = regionRectFor(trackRow, region, pass);
+      if (box.isEmpty()) continue;
+      if (box.contains(pos)) onBlock = true;
+      if (pass == 0 && box.width() >= 18 && box.height() >= 10) {
+        const QRect badgeRect(box.left() + 2, box.top() + 1, 30, std::min(box.height() - 2, 12));
+        if (badgeRect.contains(pos)) onBadge = true;
+      }
+    }
+    if (!onBadge && !onBlock) continue;
+
+    setSelectedTrack(track);
+    emit trackSelected(track);
+    if (onBadge) {
+      const bool backwards = (QApplication::keyboardModifiers() & Qt::ShiftModifier) != 0;
+      emit regionRepeatRequested(region.track, region.modelStartTick, region.modelEndTick,
+                                 nextRepeatCount(region.count, backwards));
+      return;
+    }
+    // THE BLOCK ITSELF MOVES THE REGION. The badge and the body are two gestures on one block: the badge
+    // changes how many times it repeats, the body changes where it starts. Testing them apart is what keeps
+    // a drag from also bumping the count, which would make the move feel like it broke the repeat.
+    drag_ = Drag::Region;
+    dragTrack_ = track;
+    dragRegionStart_ = region.modelStartTick;
+    dragRegionEnd_ = region.modelEndTick;
+    dragRegionWantTick_ = region.modelStartTick;
+    dragRegionGrabX_ = pos.x();
+    return;
+  }
+  // A press on the note texture also selects: it is the music, and the music belongs to this track.
+  if (pos.x() >= kTimelineOrigin) {
+    setSelectedTrack(track);
+    emit trackSelected(track);
+  }
 }
 
 void ArrangementView::applyMixerDrag(const QPoint& pos) {
   if (dragTrack_ < 0) return;
-  const auto& trackRow = layout_.rows[static_cast<std::size_t>(dragTrack_)];
-  (void)trackRow;
-  // Find the row whose track matches, so the rectangles come from the same place the painter uses.
   for (const auto& r : layout_.rows) {
     if (static_cast<int>(r.track) != dragTrack_) continue;
     const RowParts parts = rowPartsFor(r);
     if (drag_ == Drag::Level) {
-      const int w = std::max(1, parts.levelTrack.width());
-      const int clampedX = std::clamp(pos.x(), parts.levelTrack.left(), parts.levelTrack.right());
-      // 0..127 — the value handed straight to the Player, which is the whole point: what the rail shows
+      // 0..127 — the value handed straight to the Player, which is the whole point: what the bar shows
       // and what the audio uses are the same number in the same unit.
-      const int gain = (clampedX - parts.levelTrack.left()) * 127 / w;
-      gain_[static_cast<std::size_t>(dragTrack_)] = std::clamp(gain, 0, 127);
+      const int gain = valueForX(parts.levelTrack, pos.x());
+      gain_[static_cast<std::size_t>(dragTrack_)] = gain;
       emit gainChanged(dragTrack_, gain_[static_cast<std::size_t>(dragTrack_)]);
       emit mixerHint(QString::fromStdString(akseq::loc::tr(
           "arrangement.level.hint",
           {{"track", std::to_string(dragTrack_ + 1)},
            {"value", std::to_string(gain_[static_cast<std::size_t>(dragTrack_)])}})));
     } else if (drag_ == Drag::Pan) {
-      const int w = std::max(1, parts.panTrack.width());
-      const int clampedX = std::clamp(pos.x(), parts.panTrack.left(), parts.panTrack.right());
       // 0..127 with 64 as centre — the Player's own units and the same ones the song's 0xAA/0xAB events
-      // use, so a pan of 64 means "centre" to the rail, the model and the audio alike.
-      const int pan = (clampedX - parts.panTrack.left()) * 127 / w;
-      pan_[static_cast<std::size_t>(dragTrack_)] = std::clamp(pan, 0, 127);
+      // use, so a pan of 64 means "centre" to the pot, the model and the audio alike.
+      const int pan = valueForX(parts.panTrack, pos.x());
+      pan_[static_cast<std::size_t>(dragTrack_)] = pan;
       emit panChanged(dragTrack_, pan_[static_cast<std::size_t>(dragTrack_)]);
       const int v = pan_[static_cast<std::size_t>(dragTrack_)];
-      // NOW `status.mix.pan` COULD be reused, because the range agrees — but it is still not, because
-      // this hint is emitted per drag step and the key's text is a sentence about the MIXER, while this
-      // is a live readout. Two keys, two jobs.
       // `L`/`R` stay inline: single-letter balance sides, the same class as a note letter (L-10). Only
       // the word for the centre is in the catalog.
       const QString panValue =
@@ -456,6 +1108,30 @@ void ArrangementView::applyMixerDrag(const QPoint& pos) {
 }
 
 void ArrangementView::mouseMoveEvent(QMouseEvent* event) {
+  // DRAGGING THE RULER SCRUBS, which is what a ruler is for. Only while the button is held, so a bare hover
+  // cannot move the position.
+  if (draggingSeek_) {
+    seekFromX(event->position().toPoint().x());
+    return;
+  }
+  if (drag_ == Drag::Region) {
+    // ACCUMULATED, NOT APPLIED. The distance the pointer has travelled is turned into a tick offset here and
+    // the model is left alone until release — see the signal's declaration for why one write per gesture
+    // rather than per move.
+    if (scale_ != nullptr) {
+      const double ppt = scale_->pixelsPerTick();
+      if (ppt > 0.0) {
+        const double draggedTicks = static_cast<double>(event->position().toPoint().x() - dragRegionGrabX_) / ppt;
+        const std::int32_t want =
+            dragRegionStart_ + static_cast<std::int32_t>(std::lround(draggedTicks));
+        if (want != dragRegionWantTick_) {
+          dragRegionWantTick_ = want;
+          viewport()->update();
+        }
+      }
+    }
+    return;
+  }
   if (drag_ != Drag::None) {
     applyMixerDrag(event->position().toPoint());
     return;
@@ -464,9 +1140,44 @@ void ArrangementView::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void ArrangementView::mouseReleaseEvent(QMouseEvent* event) {
+  draggingSeek_ = false;
+  if (drag_ == Drag::Region) {
+    const int track = dragTrack_;
+    const std::int32_t want = dragRegionWantTick_;
+    const std::int32_t was = dragRegionStart_;
+    const std::int32_t end = dragRegionEnd_;
+    drag_ = Drag::None;
+    dragTrack_ = -1;
+    // ONE COMMIT PER GESTURE, and only if the pointer actually moved the region.
+    if (track >= 0 && want != was) {
+      emit regionMoveRequested(static_cast<std::size_t>(track), was, end, want);
+    }
+    QAbstractScrollArea::mouseReleaseEvent(event);
+    return;
+  }
   drag_ = Drag::None;
   dragTrack_ = -1;
   QAbstractScrollArea::mouseReleaseEvent(event);
+}
+
+void ArrangementView::wheelEvent(QWheelEvent* event) {
+  // Ctrl+wheel ZOOMS, about the pointer, on the shared axis — so the notation follows. A bare wheel is a
+  // scroll and goes to the base class, which is the idiom the notation already uses; two panes that
+  // zoomed on different gestures would be two panes with different scales.
+  if (!(event->modifiers() & Qt::ControlModifier) || scale_ == nullptr) {
+    QAbstractScrollArea::wheelEvent(event);
+    return;
+  }
+  const int steps = event->angleDelta().y();
+  if (steps == 0) {
+    QAbstractScrollArea::wheelEvent(event);
+    return;
+  }
+  auto* mutableScale = const_cast<TimelineScale*>(scale_);
+  mutableScale->zoomAbout(steps > 0 ? 1.15 : 1.0 / 1.15,
+                          static_cast<int>(event->position().x()));
+  emit scaleChanged();
+  event->accept();
 }
 
 void ArrangementView::leaveEvent(QEvent* event) {

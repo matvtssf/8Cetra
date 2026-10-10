@@ -89,11 +89,17 @@ class AramPane : public QFrame {
   Theme theme_;
   QLabel* title_ = nullptr;
   QLabel* readout_ = nullptr;
-  // The parts, on their own line: the header row is too narrow for them and truncated them mid-word.
-  QLabel* breakdown_ = nullptr;
   AramMeter* meter_ = nullptr;
-  // REMEMBERED VALUES, so a language change can re-word the pane without a fresh load. The parts are the
-  // quantities the sentence interpolates; the driver name is the title's substitution.
+  // 3-column table for samples, opcodes, and echo
+  QLabel* samplesVal_ = nullptr;
+  QLabel* opcodesVal_ = nullptr;
+  QLabel* echoVal_ = nullptr;
+  QWidget* samplesCol_ = nullptr;
+  QWidget* opcodesCol_ = nullptr;
+  QWidget* echoCol_ = nullptr;
+  // REMEMBERED VALUES, so a language change can re-word the pane without a fresh load.
+  long long usedBytes_ = 0;
+  long long limitBytes_ = 0;
   long long bankBytes_ = 0;
   long long opcodeBytes_ = 0;
   long long echoBytes_ = 0;

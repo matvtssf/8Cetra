@@ -11,11 +11,14 @@
 
 #include "arrangement_view.h"
 #include "effect_lanes_view.h"
+#include "effect_rack_view.h"
+#include "playhead_overlay.h"
 #include "instrument_panel.h"
 #include "insert_dialogs.h"  // `InsertPosition`, shared by the Insert handlers and the dialogs
 #include "mml_view.h"
 #include "song_panel.h"
 #include "piano_roll_view.h"
+#include "timeline_scale.h"
 #include "playback.h"
 #include "theme.h"
 
@@ -23,8 +26,11 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/config/instrument_names.h"
+#include "akseq/config/driver.h"  // `MusicSystemDriver`: `runningDriver()` returns one by reference
+#include "akseq/config/settings.h"
 #include "akseq/edit/undo.h"
 #include "akseq/loc/loc.h"  // akseq::loc::Locale — the run-time language switch's parameter type
+#include "akseq/play/timeline_expand.h"  // the unrolled music timeline the timed panes draw
 
 #include <QMainWindow>
 
@@ -66,6 +72,13 @@ class TransportBar : public QWidget {
   explicit TransportBar(const Theme& theme, QWidget* parent = nullptr);
 
   void setPlaying(bool playing);
+  void setPlayState(bool playing, bool paused);
+  void setReverbState(bool bypassed, bool soloed);
+  // Whether the progress bar's scrub handler is installed, and a way to drive the same entry point a click uses.
+  // Exposed because its ABSENCE was invisible: every other part of the scrub path was present and correct, so
+  // "not wired" and "wired" looked identical from outside.
+  [[nodiscard]] bool progressSeekHandlerInstalled() const;
+  void progressSeekForCheck(double fraction);
   void setLoaded(bool loaded);
   void setTitle(const QString& title);
   void setPosition(double seconds, double totalSeconds, long long tick, long long lastTick);
@@ -81,6 +94,9 @@ class TransportBar : public QWidget {
   // visualizer; the mask comes from the Player's render, so it reports the VOICES rather than the tracks.
   void setSoundingVoices(std::uint32_t mask);
   // The same, with each voice's envelope level, so the meters show loudness rather than only on/off.
+  void setSoundingLevels(std::uint32_t mask, const std::uint16_t* adsrLevels,
+                         const std::uint16_t* volLevels, const std::uint16_t* fullLevels,
+                         int count);
   void setSoundingLevels(std::uint32_t mask, const std::uint16_t* levels, int count);
   // How many meters show a non-zero level. soundingChannelCount counts LIT channels; the two disagreeing is
   // exactly how a stale feed looks, so both are reported.
@@ -130,6 +146,7 @@ class TransportBar : public QWidget {
   // than the transport reaching into playback or the notation itself.
   void loopRequested();
   void reverbToggled();
+  void reverbSoloToggled();
   void snapRequested();
   void tempoCommitted(const QString& text);
   // A click or drag on the progress bar, as a fraction of the whole song. The widget knows pixels and not
@@ -147,15 +164,21 @@ class TransportBar : public QWidget {
   // The snap readout is a control, not a label: the Win32 ribbon cycled it on `N`, and a readout
   // that reports a mode the user cannot change from where it is shown is a half-built control.
   void mousePressEvent(QMouseEvent* event) override;
+  bool eventFilter(QObject* watched, QEvent* event) override;
 
  private:
+  void updatePlayStyle();
+  void updateStopStyle();
+  void updateLoopStyle();
+  void updateReverbStyle();
+
   Theme theme_;
   QLabel* title_ = nullptr;
-  QToolButton* play_ = nullptr;
-  QToolButton* stop_ = nullptr;
+  class TransportButton* play_ = nullptr;
+  class TransportButton* stop_ = nullptr;
   // Rewind to the START of the song. A transport without it makes the user drag the playhead back by hand,
   // and Stop (which returns to where playback began) is deliberately not the same control.
-  QToolButton* rewind_ = nullptr;
+  class TransportButton* rewind_ = nullptr;
   // Where playback last STARTED. Stop returns here rather than to zero, so a stop after working on bar 40
   // does not throw the user back to the top — the shell sets it and the transport only reports whether a
   // marker is set, so the transport never has to know what a tick is.
@@ -165,26 +188,27 @@ class TransportBar : public QWidget {
   QLabel* tick_ = nullptr;
   // THE BIG READOUT: "{bar}.{beat}" largest, with the elapsed time under it. Bars are computed from the
   // sequence's own meter, set through the same `SongFacts` the Song panel shows rather than recomputed.
-  QLabel* bars_ = nullptr;
+  class BarBeatTickWidget* bars_ = nullptr;
   // Loop and Snap are CHECKABLE ICON BUTTONS, not labels: both are modes the user changes, and the Win32
   // ribbon let them be changed from where they were shown.
-  QToolButton* loopButton_ = nullptr;
-  QToolButton* snapButton_ = nullptr;
+  class TransportButton* loopButton_ = nullptr;
+  class TransportButton* snapButton_ = nullptr;
+  class TransportButton* reverbButton_ = nullptr;
   // The progress bar. Painted, because it also shows the loop region and a QProgressBar cannot carry a Theme
   // colour without a stylesheet full of literals.
   class TransportProgress* progress_ = nullptr;
   // THE CHANNEL VISUALIZER, to the right of the transport. 24 indicators, lit from the Player's VOICE mask —
   // see `setSoundingVoices`. A class defined in shell.cpp, hence the pointer.
   class SpuChannelStrip* channels_ = nullptr;
+  QPushButton* vuAdsrBtn_ = nullptr;
+  QPushButton* vuVolBtn_ = nullptr;
+  QPushButton* vuFullBtn_ = nullptr;
   // THE AUDIO RAM PANE, across the top of the ribbon. A class defined in its own header.
   class AramPane* aramPane_ = nullptr;
   // THE FILE PANE, leftmost in the banner. A class defined in shell.cpp, hence the pointer.
   class FilePane* filePane_ = nullptr;
   QLineEdit* tempo_ = nullptr;
-  // THE METRE FIELD IS EDITABLE. It was a QLabel whose click cycled the metre, which is not an edit — the user
-  // asked for a field that shows the signature at this point in the song and can be changed. It edits the
-  // sequence's existing signature IN PLACE; inserting a change mid-song is the Insert menu's job.
-  QLineEdit* meter_ = nullptr;
+  QLabel* meter_ = nullptr;
   QLabel* instrument_ = nullptr;
   QPushButton* reverb_ = nullptr;
   // Bars/beats per measure, from the sequence's meter, so the bar readout needs no core call per frame.
@@ -201,6 +225,9 @@ class TransportBar : public QWidget {
   // same numbers through the same sentence to change the word (docs/21). `playing_` decides which of the two
   // play/pause tooltips applies, which is otherwise only knowable from the button's icon.
   bool playing_ = false;
+  bool paused_ = false;
+  bool reverbBypassed_ = false;
+  bool reverbSoloed_ = false;
   double lastSeconds_ = 0.0;
   double lastTotalSeconds_ = 0.0;
   long long lastTickValue_ = 0;
@@ -243,6 +270,119 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] std::vector<std::string> transportReport() const;
   // Starts playback as if the play button had been pressed, for a headless check.
   void startPlaybackForCheck();
+  // Scroll the shared axis, then push it into every pane the way `scaleChanged` does. Used by a headless
+  // check because a painting defect that only appears while scrolled cannot be seen without scrolling.
+  void hScrollForCheck(int x);
+  // Zoom the shared axis the way the `h+` button does, then report what each pane resolved.
+  void hZoomForCheck(double factor);
+  // KEEP THE POSITION INDICATOR ON SCREEN. Called from the transport poll with the current tick; scrolls the
+  // shared axis only when the bar would otherwise leave the visible body, so a playing song follows itself
+  // instead of running off the right edge.
+  //
+  // Returns whether it scrolled, so a headless check can assert the follow happened rather than inferring it
+  // from a screenshot.
+  bool followPlayhead(std::int32_t tick);
+  // THE VIEW, REMEMBERED. `true` applies the stored scale and vertical zooms; `false` writes the current ones
+  // back. Called after the axis is built and whenever the user changes a zoom.
+  //
+  // The settings file already had `notationZoom` and `arrangementZoom` parsed and written and NOTHING read or
+  // set them, so the app was storing two zoom fields it never filled in and restoring two values it never
+  // applied. This is what makes them mean something.
+  void applyStoredViewSettings();
+  // The horizontal scale the settings file holds, or 0 for "fit". Read ONCE and kept, because the fit pass runs
+  // many times and re-reading the file on each would be a disk hit per resize — and because the value must
+  // survive the constructor, which cannot apply it before the panes exist.
+  double storedPixelsPerTick_ = -1.0;   // -1 means "not read yet"
+  // THE MODE, SEPARATE FROM THE NUMBER. `true` means "fit the whole song", which is what a first run wants and
+  // what a NEW SONG should get; `false` means the user chose an absolute scale and every song opens at it.
+  //
+  // Storing only the number conflated the two, and that is the defect this pair fixes: a remembered scale was
+  // re-applied to every song loaded after the first, so switching songs kept the old song's scale.
+  bool storedFit_ = true;
+  // WHETHER THE STORED SCALE HAS ALREADY BEEN PUSHED INTO THE AXIS. A restore happens once, at startup; without
+  // this flag the fit pass would re-apply the remembered number on every resize and the view could never be
+  // fitted again — and worse, `saveViewSettings` would keep writing a scale the user never chose. That second
+  // half is the defect docs/30 records: a scale that came from the FILE was recorded as this session's choice.
+  bool storedScaleApplied_ = false;
+  [[nodiscard]] bool storedViewIsFit();
+  [[nodiscard]] double storedViewPixelsPerTick();
+  // THE ONE SETTINGS FILE THIS SESSION READS, resolved once: the session's own written path if there is one,
+  // otherwise the first candidate that EXISTS. Every reader goes through it, because two readers that each
+  // resolve their own path can disagree — which is exactly how the restore came to do nothing.
+  [[nodiscard]] std::filesystem::path readableSettingsPath();
+  void saveViewSettings();
+  // THE WINDOW'S PLACE AND SIZE, REMEMBERED. `true` restores from the settings file with the fail-safes below;
+  // `false` writes the current geometry. Separate from the view settings because the window's rectangle is
+  // meaningless before the window exists, and the view's scale is meaningless before the panes do.
+  void restoreWindowGeometry();
+  // Open the Nth song in the current folder, as if the user had clicked it. Returns false when there is no such
+  // row. For the headless check that a zoom survives a song CHANGE.
+  bool openSongByIndexForCheck(int index);
+  // The axis's resolved scale and mode, for the same check: "did the new song fit, or keep the old scale?"
+  [[nodiscard]] double scaleForCheck() const;
+  [[nodiscard]] bool scaleIsFitForCheck() const;
+  void saveWindowGeometry(akseq::config::Settings& settings) const;
+  // The screens' usable rectangles, converted from Qt so `config::windowRectIsReachable` can judge them without
+  // knowing about Qt.
+  [[nodiscard]] std::vector<akseq::config::WindowRect> screenRects() const;
+  // A summary of what the restore decided, for the headless report: "no geometry saved", "restored at
+  // x,y wxh", or "the remembered position was off-screen, so it opened centred".
+  std::string windowGeometryReport_;
+  // Which branch the scale resolution took, and the numbers it decided on.
+  std::string zoomFitReport_;
+  // How many times a scale resolution asked for another pass because the pane could not be measured yet.
+  // Bounded by `resolveTimelineScale`, because "ask again" with no bound is a spin.
+  int scaleRetries_ = 0;
+  // WHETHER THE USER HAS TOUCHED THE HORIZONTAL ZOOM THIS SESSION. Once they have, `resolveTimelineScale` must
+  // never re-fit: it re-runs on every resize and on every pass, so without this a zoom was undone immediately
+  // and the controls read as dead. This is the flag that makes "the zoom must persist" true DURING a session, not
+  // only across one.
+  bool userChoseScale_ = false;
+  // Whether a FIT was genuinely measured this session. `TimelineScale::pixelsPerTick()` cannot answer this: it
+  // returns an internal fallback from `span` when no scale was chosen, so `!isFit()` is true for a fit that was
+  // never resolved. Tracked explicitly because the difference decides whether a scale is written to the file.
+  bool scaleFitResolved_ = false;
+  // The notation's REAL body width, as reported by the pane itself. The shell cannot measure it: `viewport()` read
+  // from outside reads the widget's unlaid-out 100x30 default, and a fit computed from that is many times too
+  // small. -1 means the pane has not reported yet.
+  int reportedBodyW_ = -1;
+  // What the last settings save decided about the axis mode.
+  std::string saveModeReport_;
+  // The tick range the song's notes actually occupy: the first note's start to the last note's end. Fitting to
+  // this - rather than to the whole timeline including silence and trailing loop passes - is the user's
+  // definition: "first note left side, last note right side".
+  [[nodiscard]] std::pair<std::int32_t, std::int32_t> contentNoteRange() const;
+  // The pane's own geometry at the moment the scale was resolved, for diagnosing an unmeasurable viewport.
+  std::string chainReport_;
+  // Write the current view, change it, read it back, and restore. Returns a printable verdict: this is the
+  // only way to know the settings file actually carries the view, because a screenshot cannot see tomorrow's
+  // launch and `--exit-after` used not to reach `closeEvent` at all.
+  [[nodiscard]] std::string viewPersistenceSelfTest();
+  // The same verdict as LINES, because the report is a vector of lines and this check produces a paragraph.
+  [[nodiscard]] std::vector<std::string> viewPersistenceSelfTestLines();
+  // Where the settings file is, and what the last write said. Reported because "the view did not survive" has
+  // two very different causes — the file was never written, or it was written and not read back — and a
+  // round-trip check cannot tell them apart on its own.
+  [[nodiscard]] std::string settingsPathReport() const;
+  // What the STORED VIEW was, as this session read it at startup. Reported so "the zoom came back wrong" can be
+  // attributed to the read, the apply, or the fit pass rather than guessed at.
+  std::string storedViewReport_;
+  // What the fit pass in `refreshTimelineScale` saw and did. Separate from the read above, because "the zoom
+  // came back wrong" has two halves and only one of them can be at fault.
+  std::string lastSettingsError_;
+  // THE FILE THIS SESSION ACTUALLY USES. Empty until the first successful write, at which point it becomes the
+  // one path both the write and the read name — so the app cannot end up writing one settings file and reading
+  // another, which is what a fallback write plus a first-existing read would otherwise do.
+  std::filesystem::path settingsPath_;
+  // Resolve it once: the remembered path if there is one, else the first candidate.
+  [[nodiscard]] std::filesystem::path activeSettingsPath();
+  // Drive the follow across its three cases — well inside the body, past the right margin, and back before the
+  // left one — and report what each did. Returns a printable summary.
+  [[nodiscard]] std::string followSelfTest();
+  // How many times the follow has scrolled, and how many times it deliberately did not. Counted because
+  // "the view follows" and "the view is stuck" look the same in a single still image.
+  [[nodiscard]] int followScrollCount() const { return followScrolls_; }
+  [[nodiscard]] int followHeldCount() const { return followHolds_; }
   // Select a track as if its arrangement row had been clicked, for a headless check. Goes through the
   // same signal path the click does, so it cannot leave the panes in a state a click could not.
   void selectTrackForCheck(int track);
@@ -359,6 +499,10 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] InsertPosition currentPosition() const;
   void onInsertTempoChange();
   void onInsertMeterChange();
+  // THE REVERB PRESET, from the Songs tab's Reverb row. Song-wide, because `Sequence::reverbType` is one
+  // halfword in the sequence header — the change is applied through the same model-change path tempo and metre
+  // use, so it is undoable and reaches both the Player and the export.
+  void onReverbPresetChange();
   // THE FILE PANE'S HANDLERS. `onExportDialog` is the one export entry point — the File menu and the Export
   // button both land on it, which is what "consolidate the Export entries to just Export" means in code.
   void onFileOpenRequested();
@@ -369,6 +513,9 @@ class MainWindow : public QMainWindow {
   // What the last insert dialog said it would do, for `--report` and the headless check — the dialog's own
   // summary, so a check reads the values the user would have confirmed rather than a re-derivation.
   QString lastInsertSummary_;
+  // What the reverb dialog said it would set, for `--report` and the headless check — the dialog's own summary,
+  // so a check reads the value the user would have confirmed rather than a re-derivation.
+  QString lastReverbSummary_;
   // Whether the click-to-seek probes passed, folded into the transport self-test's verdict.
   bool seekSelfTestOk_ = true;
   // Meter and tempo are editable because both are a length-preserving two-operand change inside an
@@ -380,6 +527,32 @@ class MainWindow : public QMainWindow {
   void refreshMeterField();
   // The audio RAM budget, from the sequence's own size and the parsed bank.
   void refreshAramPane();
+  void resetReverbPlaybackState();
+  // ONE SET OF ARAM FIGURES, COMPUTED ONCE. Both the transport's pane and the Songs tab's `SongFacts` used to
+  // derive these independently — the pane added an estimated driver share that the panel never set, so the same
+  // song read "116K" in one place and "113K" in the other while the code claimed they could not disagree.
+  //
+  // THE LIMIT IS THE RUNNING DRIVER'S, NOT THE SONG'S ORIGIN'S. A ROM import stamps `driverId_` with "ff4" for
+  // provenance, but ff4/ff5/ff6 are `Future` in the driver registry: this build plays everything through the
+  // PlayStation SPU model, so the running budget is ff7's 512 KiB. The user's own rule: "because the driver is
+  // in FF7 mode, shouldn't the total ARAM be 512 and not 64? 64 should be the limit only when the driver is in
+  // FF4 5 and 6 mode right? (which we haven't actually set up yet)". See `aramFigures` in shell.cpp for the
+  // full account, including why `used` is exactly the sum of the parts the pane prints.
+  struct AramFigures {
+    long long used = 0;
+    long long limit = 0;
+    long long bank = 0;
+    long long opcodes = 0;
+    long long echo = 0;
+  };
+  [[nodiscard]] AramFigures aramFigures() const;
+  // THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with. Only a `DriverStatus::Current`
+  // driver is implemented and playing (see `config/driver.h`); a `Future` row — a ROM import's "ff4", or an id
+  // from an old settings file — describes hardware this build does not run, so every BUDGET the panes show comes
+  // from here instead. It exists as one function because reading the budgets off `driverId_` in one place and off
+  // the running driver in another is exactly how an FF4 import came to show a SNES voice count beside a
+  // PlayStation ARAM total.
+  [[nodiscard]] const akseq::config::MusicSystemDriver& runningDriver() const;
   // Why the metre field reads what it does, for the report: blank has two causes and they need different fixes.
   QString meterFieldDebug_;
   // The mixer's mute/solo semantics. Solo is expressed to the Player as "mute everything else" rather
@@ -411,6 +584,7 @@ class MainWindow : public QMainWindow {
   // settled at 12x2 on an 800px window and a 2000px window alike. The window's width is the independent
   // variable — "smaller windows can have the 12x2, longer widths can have 24x1" — so the window decides.
   void resizeEvent(QResizeEvent* event) override;
+  void closeEvent(QCloseEvent* event) override;
 
  private:
   void buildUi();
@@ -433,7 +607,9 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] int selectedTrack() const;
 
   // The icon rail is built here so the icons can be regenerated when the theme changes.
-  QWidget* buildSidebar();
+  // (`buildSidebar` used to be declared here as well. It was never defined and never called: `buildUi` builds
+  // the body and `buildRail` builds the rail, and a third name for the same construction is a name a later
+  // reader would follow into nothing.)
   QWidget* buildRail();
   void applyRailIcons();
 
@@ -460,12 +636,37 @@ class MainWindow : public QMainWindow {
   ArrangementView* arrangement_ = nullptr;
   PianoRollView* roll_ = nullptr;
   EffectLanesView* lanes_ = nullptr;
+  // The effect rack: the lanes with a tab strip along the bottom, one tab per effect the selected track
+  // has inserted. The user's item 7.
+  EffectRackView* rack_ = nullptr;
+  // THE ONE POSITION INDICATOR, drawn over every pane at once. See the header: three panes each drawing
+  // their own bar cannot become one bar by agreeing about zoom, and two of the three were wrong anyway.
+  PlayheadOverlay* playhead_ = nullptr;
+  // The overlay's host: a plain container holding the splitter and the overlay, so the overlay can span
+  // every pane at once. A splitter child clips to its own rectangle and could never draw a bar across the
+  // seams between panes.
+  QWidget* timelineHost_ = nullptr;
+  // The envelope pane emits on every field change; the bank write it asks for costs a Player rebuild, so it
+  // is COALESCED behind this timer. One write when the user stops turning, not one per pixel.
+  class QTimer* envelopeWriteTimer_ = nullptr;
+  std::array<std::uint8_t, 8> pendingEnvelopeFields_{};
+  bool hasPendingEnvelope_ = false;
+  // The last rectangle `layoutPlayheadOverlay` asked for, reported so a geometry that never reaches the
+  // overlay can be told from one that reaches it and is then ignored.
+  QRect overlayGeomCalls_;
+  int followScrolls_ = 0;
+  int followHolds_ = 0;
   MmlView* mml_ = nullptr;
+  QWidget* mmlPage_ = nullptr;
   // The MML pane's Edit/Apply/Cancel, which the Win32 pane had and the port dropped. The shell owns the
   // actions and the sequence write; the view owns the text.
   QPushButton* mmlEditButton_ = nullptr;
   QPushButton* mmlApplyButton_ = nullptr;
   QPushButton* mmlCancelButton_ = nullptr;
+  void setMmlRim(const QColor& colour, int widthPx);
+  void enterMmlEditMode();
+  void leaveMmlEditMode();
+  void applyMmlEdit();
   InstrumentPanel* instruments_ = nullptr;
   // The Songs tab's own body — inventory §1.12.4, the 27-element detail panel. It is a page of its own
   // because the tab named Songs was showing the EDITOR, which is the Sequencer's pane: the report was
@@ -496,6 +697,7 @@ class MainWindow : public QMainWindow {
   std::array<int, 64> gain_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
   std::array<int, 64> pan_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
   bool reverbBypassed_ = false;
+  bool reverbSoloed_ = false;
   // The undo history. It carries the whole sequence AND the flattened image, because a length-changing
   // edit moves the bytes an export preserves — undoing only the sequence would leave the image
   // describing the edited song. Memory is the price and it is small next to being wrong.
@@ -508,6 +710,7 @@ class MainWindow : public QMainWindow {
   // The undo/redo actions, so their enabled state can follow the stack rather than being asserted.
   QAction* undoAction_ = nullptr;
   QAction* redoAction_ = nullptr;
+  QAction* reverbAction_ = nullptr;
   // The File menu's import/export items, held so `refreshEditActions` can re-evaluate them whenever the
   // song changes — an item that is enabled when it cannot work is worse than one that is disabled. QActions
   // rather than buttons because they live in a menu.
@@ -551,7 +754,88 @@ class MainWindow : public QMainWindow {
   void openRom(const std::filesystem::path& romPath);
   void populateRomSongList();
   bool openSnesSong(int songIndex, QString* error = nullptr, bool replaceBankForThisImport = false);
+
+  // ---- the one timeline axis, and the slot that keeps the panes on it -----------------------------
+  //
+  // Opaque here and defined in the .cpp's includes of `timeline_scale.h`: the shell owns exactly one,
+  // hands it to every timed pane, and re-reads it whenever a pane moves it. Declared as a pointer so a
+  // pane can take it before the window is shown.
+  TimelineScale* timeline_ = nullptr;
+  // Push the shared axis into every pane that draws it. Called when any of them zooms or scrolls, which
+  // is why it is a slot and not three copies of the same four lines.
+  void refreshTimelineScale();
+  // Resolve the horizontal scale: the user's, or the fitted one. Requires a measurable pane.
+  void resolveTimelineScale();
+  // Drive the progress bar's OWN seek handler - not the signal behind it - and report where the playhead landed.
+  // The distinction is the whole point: the existing test emits the signal directly and stayed green while a real
+  // click did nothing, because the handler that a click reaches was never installed.
+  [[nodiscard]] std::string seekWiringSelfTest();
+  // Drive the arrangement's click-to-seek entry point and report where the position indicator ended up. The pane
+  // had NO seek path before this, so the check is what distinguishes "wired" from "present but inert".
+  [[nodiscard]] std::string timelineSeekSelfTest();
+  // Click at SEVERAL x positions and check each lands where aimed. The old check clicked once, near the
+  // origin, where a coordinate-space error is smallest - so it passed while a click further right drifted by
+  // the width of the gutter. This sweeps the pane instead.
+  [[nodiscard]] std::string seekAccuracySelfTest();
+  // Seek, then read the position the way the 16ms poll reads it. A plain `seekToTick` passes an immediate check and
+  // fails this one, because the render thread has not applied the request yet and `displayTick()` still reports the
+  // old position - which is the "jumps to the new area but jumps back" report.
+  [[nodiscard]] std::string seekHoldSelfTest();
+  // Push each track's instrument name into the arrangement's rows, for the `N <instrument> <pan> [M][S]`
+  // column the user asked for. Called wherever the model changes, from the same place the readouts are.
+  void pushTrackInstrumentNames();
+  // The mixer row's controls, checked as geometry AND as values. Exists because the per-track level bar
+  // was deleted with the right-hand rail and no existing check could see that a control had vanished.
+  [[nodiscard]] std::vector<std::string> mixerRowSelfTest();
+  // The effect rack's tabs: that Main is first and carries lanes, that every inserted effect got a tab
+  // beside it, and that each of those tabs opens onto CONTENT rather than a blank page.
+  [[nodiscard]] std::vector<std::string> effectRackSelfTest();
+  // One complete note TIME drag, driven through the notation's own pick-and-commit path. Exists because
+  // `moveNoteStart` was tested with ZERO callers: the primitive was proven and the gesture was not.
+  [[nodiscard]] std::vector<std::string> noteDragSelfTest();
+  // THE PIANO-KEY AUDITION: that the key click is CONNECTED in this window, and that a click actually starts
+  // a note through the Playback. The user's item 3, and the kind of claim that passes every other check while
+  // the feature does nothing — so it is driven through the pane's own click entry point and read back from
+  // the Playback's audition count rather than asserted from the mechanism.
+  [[nodiscard]] std::vector<std::string> auditionSelfTest();
+  // THE PROGRAM IN FORCE AT THE PLAYHEAD on a track: the last `0xA1` ProgramChange at or before
+  // `playheadTick_`, falling back to the Player's own live program when the scan finds none. A track changes
+  // instrument mid-song (0xA1 fires 1635 times across the FF7 set), so what a key click must sound like is
+  // the instrument AT THE PLAYHEAD, not the track's declared one.
+  [[nodiscard]] int programAtPlayhead(std::size_t track) const;
+  // Apply a region's new repeat count to the model, through the undo stack. The view asks; the shell
+  // writes, which is the same split every other edit in this window uses.
+  void onRegionRepeatRequested(std::size_t track, std::int32_t modelStartTick,
+                               std::int32_t modelEndTick, int nextCount);
+  // A region dragged to a new start. The write goes through `edit::moveLoopRegion`, which reports the
+  // distance it could actually make — the format can only express table deltas, so "requested" and
+  // "achieved" are different numbers and the status line says both rather than implying the pointer won.
+  void onRegionMoveRequested(std::size_t track, std::int32_t modelStartTick,
+                             std::int32_t modelEndTick, std::int32_t newStartTick);
+  // Which effects the selected track has INSERTED, from `effectRack().inUse`, pushed into the rack as tabs.
+  // The rack never guesses: `on` (still in force at the end of the track) is a different question from
+  // `inUse` (the track touches it at all), and only the second one creates a tab.
+  void refreshEffectRack();
+  // Keep the overlay exactly covering the splitter, and keep it above its children. Called whenever the
+  // splitter is resized, because an overlay that lags the widget under it stops being one bar.
+  void layoutPlayheadOverlay();
+  // How many times the model has been pushed into the views. Reported so "the view never got the
+  // sequence" can be told apart from "the refresh never ran" without a print that buffering can hide.
+  int refreshFromModelCalls_ = 0;
+  // The unrolled music timeline, owned by the Player and copied out on load so the views can draw the
+  // axis the audio plays on. Empty while no song is open.
+  akseq::play::ExpandedTimeline musicTimeline_;
+  // THE SONG AS PLAYED, as a `Sequence`, for the panes that draw notes.
+  //
+  // The notation drew the model, where a counted loop appears once, against an axis whose length counts every
+  // pass - so past the first repeat the notes and the bar lines disagreed. This holds the unrolled form in the
+  // shape the layout code already takes, so the picture and the audio come from one walk.
+  //
+  // Built in `refreshExpandedForViews` and owned here because the panes hold a POINTER to a sequence.
+  akseq::codec::akao::Sequence expandedSeq_;
+  bool hasExpandedSeq_ = false;
+  void refreshExpandedForViews();
+  bool hasMusicTimeline_ = false;
 };
 
 }  // namespace akseq::ui
-

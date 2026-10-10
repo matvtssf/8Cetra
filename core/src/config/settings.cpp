@@ -47,6 +47,116 @@ bool parseBool(std::string_view text, bool& out) {
   return false;
 }
 
+bool parseDouble(std::string_view text, double& out) {
+  const std::string value = trim(text);
+  if (value.empty()) return false;
+  std::size_t consumed = 0;
+  double parsed = 0.0;
+  try {
+    parsed = std::stod(value, &consumed);
+  } catch (...) {
+    return false;
+  }
+  if (consumed != value.size()) return false;
+  if (!(parsed == parsed)) return false;   // NaN, written as `parsed != parsed` so no <cmath> is needed
+  out = parsed;
+  return true;
+}
+
+// Fixed precision, so a round trip cannot drift by a rounding step and slowly zoom the app in over many
+// launches. Six places is finer than any scale the UI can produce and short enough to read in the file.
+// A STRING VALUE, quoted and escaped when it needs to be. Unquoted when it does not, so the common case stays
+// as readable as it was before this existed.
+//
+// `needsQuoting` is deliberately conservative: a value is quoted if it is empty, has leading or trailing space,
+// begins with `#` (which the reader treats as a comment) or `[` (which a section header would), or contains a
+// character that has to be escaped. Quoting more often than strictly necessary costs nothing but a pair of
+// quotes; quoting too rarely loses data.
+bool needsQuoting(const std::string& value) {
+  if (value.empty()) return true;
+  // LEADING OR TRAILING WHITESPACE needs quotes because the reader trims an unquoted value.
+  if (value.front() == ' ' || value.back() == ' ' || value.front() == '\t' || value.back() == '\t') {
+    return true;
+  }
+  // A leading `#` is a comment and a leading `[` looks like a section header, to a reader that has not seen a
+  // quote yet.
+  if (value.front() == '#' || value.front() == '[') return true;
+  // AND A NEWLINE HAS TO BE QUOTED, because an unquoted value ends at one. A backslash does NOT, and that is
+  // deliberate: quoting every Windows path would put every folder name in the file inside quotes for no reason,
+  // and the format's own header promises the file is readable.
+  for (const char c : value) {
+    if (c == '"' || c == '\n' || c == '\r') return true;
+  }
+  return false;
+}
+
+// TWO ESCAPES, AND ONLY TWO. Every escape added to this set makes a literal backslash in a Windows path more
+// ambiguous, and `\n` was exactly that mistake: it turned `C:\new` into a newline. A newline needs no escape
+// because it is unambiguous inside quotes; it is written literally and the reader spans lines for it.
+std::string escapeValue(const std::string& value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  for (const char c : value) {
+    switch (c) {
+      case '\\': out += "\\\\"; break;
+      case '"': out += "\\\""; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
+std::string unescapeValue(const std::string& value) {
+  std::string out;
+  out.reserve(value.size());
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != '\\' || i + 1 >= value.size()) {
+      out += value[i];
+      continue;
+    }
+    // AN UNKNOWN ESCAPE KEEPS BOTH CHARACTERS. `\n` is not an escape here, so a hand-written `C:\new` stays a
+    // Windows path rather than becoming a newline — the bug this whole change exists to fix.
+    switch (value[i + 1]) {
+      case '\\': out += '\\'; ++i; break;
+      case '"': out += '"'; ++i; break;
+      default: out += '\\'; break;
+    }
+  }
+  return out;
+}
+
+// A string value: quoted and escaped, or bare when it is already safe.
+void appendStr(std::string& out, const char* key, const std::string& value) {
+  out += key;
+  out += '=';
+  if (needsQuoting(value)) {
+    out += '"';
+    out += escapeValue(value);
+    out += '"';
+  } else {
+    out += value;
+  }
+  out += '\n';
+}
+
+void appendBool(std::string& out, const char* key, bool value) {
+  // Written directly rather than through ppendInt, which is declared BELOW this point: the file groups the
+  // typed helpers together and a forward declaration for one line would be noise.
+  out += key;
+  out += '=';
+  out += value ? '1' : '0';
+  out += '\n';
+}
+
+void appendDouble(std::string& out, const char* key, double value) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.6f", value);
+  out += key;
+  out += '=';
+  out += buf;
+  out += '\n';
+}
+
 void appendInt(std::string& out, const char* key, int value) {
   out += key;
   out += '=';
@@ -56,16 +166,64 @@ void appendInt(std::string& out, const char* key, int value) {
 
 }  // namespace
 
+namespace {
+
+// The bounds a HAND-EDITED settings file is held to. The panes clamp their own controls; these are the
+// backstop for a value that never went through a control at all.
+constexpr double kMaxTimelinePixelsPerTick = 8.0;   // one tick per eighth of a pixel is already absurd
+constexpr double kMinVerticalZoom = 0.2;
+constexpr double kMaxVerticalZoom = 8.0;
+
+}  // namespace
+
+namespace {
+
+// How much of the window must overlap a screen to count as reachable: a strip of title bar wide enough to aim
+// at and tall enough to hit.
+constexpr int kReachableW = 160;
+constexpr int kReachableH = 24;
+
+[[nodiscard]] bool rectsOverlap(int ax, int ay, int aw, int ah, const WindowRect& b) noexcept {
+  const int ix = std::max(0, std::min(ax + aw, b.x + b.width) - std::max(ax, b.x));
+  const int iy = std::max(0, std::min(ay + ah, b.y + b.height) - std::max(ay, b.y));
+  return ix >= kReachableW && iy >= kReachableH;
+}
+
+}  // namespace
+
+bool windowRectIsReachable(int x, int y, int w, int h,
+                           const std::vector<WindowRect>& screens) noexcept {
+  // NO SCREENS AT ALL is not "unreachable", it is "the caller could not tell us" - a headless run, or a
+  // platform-plugin failure. Returning false there would throw away a perfectly good saved position, so the
+  // geometry is accepted and the window manager does what it can.
+  if (screens.empty()) return true;
+  // A window with no usable title strip cannot be grabbed. Checked on the WINDOW's own size, not on the
+  // overlap, so a saved 0x0 does not pass by vacuous arithmetic.
+  if (w <= 0 || h <= 0) return false;
+  const int titleH = std::min(h, kReachableH);
+  for (const WindowRect& screen : screens) {
+    if (screen.width <= 0 || screen.height <= 0) continue;
+    if (rectsOverlap(x, y, w, titleH, screen)) return true;
+  }
+  return false;
+}
+
 void clampSettings(Settings& settings) noexcept {
   if (settings.locale != "en" && settings.locale != "ja") settings.locale = "en";
   if (settings.tagCodePage != "system" && settings.tagCodePage != "shift-jis" &&
       settings.tagCodePage != "utf-8") {
     settings.tagCodePage = "system";
   }
+  // A WIDTH AND A HEIGHT RULE, not one number for both. A single `kMinWindowSize` let a 480-wide window pass
+  // whenever its height happened to be 480, and the layout cannot survive 480 wide.
   if (settings.windowW < 0) settings.windowW = 1440;
   if (settings.windowH < 0) settings.windowH = 900;
-  settings.windowW = std::clamp(settings.windowW, kMinWindowSize, kMaxWindowSize);
-  settings.windowH = std::clamp(settings.windowH, kMinWindowSize, kMaxWindowSize);
+  settings.windowW = std::clamp(settings.windowW, kMinWindowWidth, kMaxWindowSize);
+  settings.windowH = std::clamp(settings.windowH, kMinWindowHeight, kMaxWindowSize);
+  // -1 MEANS "NONE REMEMBERED" and must survive the clamp: clamping it to 0 would turn "let the window manager
+  // choose" into "open at the top-left corner", which the field's own comment warns about.
+  if (settings.windowX < -1) settings.windowX = -1;
+  if (settings.windowY < -1) settings.windowY = -1;
   settings.dividerPercent =
       std::clamp(settings.dividerPercent, kMinDividerPercent, kMaxDividerPercent);
   settings.arrangementZoom = std::clamp(settings.arrangementZoom, kMinZoom, kMaxZoom);
@@ -74,19 +232,67 @@ void clampSettings(Settings& settings) noexcept {
   if (settings.notationZoom != 0) {
     settings.notationZoom = std::clamp(settings.notationZoom, kMinZoom, kMaxZoom);
   }
+  // THE TIMELINE VIEW. 0 means "fit", which is also what a settings file written before these keys existed
+  // contains — so an existing install keeps the behaviour it had rather than jumping to a scale nobody chose.
+  // A NON-ZERO SCALE MEANS THE USER CHOSE ONE. Before `timelineFit` existed a file held only a scale, so the
+  // mode is inferred in `parseSettings`, which is the only place that knows whether the key was present.
+  if (settings.timelinePixelsPerTick < 0.0) settings.timelinePixelsPerTick = 0.0;
+  if (settings.timelinePixelsPerTick > kMaxTimelinePixelsPerTick) {
+    settings.timelinePixelsPerTick = kMaxTimelinePixelsPerTick;
+  }
+  // The three vertical zooms, each clamped to the range its pane's own buttons can reach.
+  settings.zoomArrangementV = std::clamp(settings.zoomArrangementV, kMinVerticalZoom, kMaxVerticalZoom);
+  settings.zoomPianoRollV = std::clamp(settings.zoomPianoRollV, kMinVerticalZoom, kMaxVerticalZoom);
+  settings.zoomEffectRackV = std::clamp(settings.zoomEffectRackV, kMinVerticalZoom, kMaxVerticalZoom);
+
   if (settings.lastSong < -1) settings.lastSong = -1;
   // The reverb wet level. 0 is legitimate - it silences the effect entirely, which is how someone
   // checks that what they are hearing really is the reverb - so the low bound is 0 rather than 1.
   settings.reverbWet = std::clamp(settings.reverbWet, 0, 400);
 }
 
+// Is a `key=value` line's value an UNTERMINATED quoted string? If so the value continues on the next line, and
+// the caller must join them — which is what makes a literal newline inside a value possible without an escape
+// for it. Only two characters are escaped (backslash and quote), so `\n` in a value is a Windows path and NOT
+// a newline; the price of that is this scan.
+bool valueIsUnterminatedQuote(std::string_view line) {
+  const std::size_t equals = line.find('=');
+  if (equals == std::string_view::npos) return false;
+  std::string_view rest = line.substr(equals + 1);
+  // Leading blanks before the quote do not change what it is.
+  std::size_t i = 0;
+  while (i < rest.size() && (rest[i] == ' ' || rest[i] == '\t')) ++i;
+  if (i >= rest.size() || rest[i] != '"') return false;
+  for (++i; i < rest.size(); ++i) {
+    if (rest[i] == '\\') {
+      ++i;  // the escaped character is part of the value
+      continue;
+    }
+    if (rest[i] == '"') return false;  // closed on this line
+  }
+  return true;  // opened and never closed: it continues below
+}
+
 Settings parseSettings(std::string_view text) {
   Settings settings;
+  // WAS THE MODE KEY ACTUALLY IN THE FILE? A default cannot answer that, and the answer decides whether a
+  // remembered scale belongs to a user who chose it or is a leftover from before the mode existed.
+  const bool hasModeKey = text.find("timelineFit=") != std::string_view::npos;
   std::size_t start = 0;
   while (start <= text.size()) {
-    const std::size_t end = text.find('\n', start);
-    const std::string_view line =
-        (end == std::string_view::npos) ? text.substr(start) : text.substr(start, end - start);
+    std::size_t end = text.find('\n', start);
+    if (end == std::string_view::npos) end = text.size();
+    // JOIN CONTINUATION LINES for an unterminated quoted value. A newline inside a value is written literally
+    // rather than escaped, so this is where it is put back together.
+    while (end < text.size() && valueIsUnterminatedQuote(text.substr(start, end - start))) {
+      const std::size_t next = text.find('\n', end + 1);
+      if (next == std::string_view::npos) {
+        end = text.size();
+        break;
+      }
+      end = next;
+    }
+    const std::string_view line = text.substr(start, end - start);
     const std::string trimmed = trim(line);
     if (!trimmed.empty() && trimmed[0] != '#') {
       const std::size_t equals = trimmed.find('=');
@@ -94,7 +300,30 @@ Settings parseSettings(std::string_view text) {
         settings.diagnostics.push_back("no '=' in: " + trimmed);
       } else {
         const std::string key = trim(trimmed.substr(0, equals));
-        const std::string value = trim(trimmed.substr(equals + 1));
+        // UNQUOTE FIRST, and only trim when the value was NOT quoted: trimming a quoted value would throw away
+        // the very spaces the quotes exist to preserve.
+        const std::string raw = trimmed.substr(equals + 1);
+        std::string value;
+        if (!raw.empty() && raw.front() == '"') {
+          // SCAN TO THE CLOSING QUOTE, SKIPPING ESCAPED ONES. A plain `find('"', 1)` stops at the quote inside
+          // `\"`, so a value containing a quote character was truncated at exactly the character the escaping
+          // exists to protect — and the test for it failed until this loop replaced the search.
+          std::size_t close = std::string::npos;
+          for (std::size_t i = 1; i < raw.size(); ++i) {
+            if (raw[i] == '\\') {
+              ++i;  // the escaped character is part of the value, whatever it is
+              continue;
+            }
+            if (raw[i] == '"') {
+              close = i;
+              break;
+            }
+          }
+          value = close == std::string::npos ? unescapeValue(raw.substr(1))
+                                             : unescapeValue(raw.substr(1, close - 1));
+        } else {
+          value = trim(raw);
+        }
         bool ok = true;
         if (key == "locale") {
           settings.locale = value;
@@ -118,7 +347,17 @@ Settings parseSettings(std::string_view text) {
           ok = parseInt(value, settings.dividerPercent);
         } else if (key == "notationZoom") {
           ok = parseInt(value, settings.notationZoom);
-        } else if (key == "arrangementZoom") {
+        } else if (key == "timelineFit") {
+      ok = parseBool(value, settings.timelineFit);
+    } else if (key == "timelinePixelsPerTick") {
+      ok = parseDouble(value, settings.timelinePixelsPerTick);
+    } else if (key == "zoomArrangementV") {
+      ok = parseDouble(value, settings.zoomArrangementV);
+    } else if (key == "zoomPianoRollV") {
+      ok = parseDouble(value, settings.zoomPianoRollV);
+    } else if (key == "zoomEffectRackV") {
+      ok = parseDouble(value, settings.zoomEffectRackV);
+    } else if (key == "arrangementZoom") {
           ok = parseInt(value, settings.arrangementZoom);
         } else if (key == "loop") {
           ok = parseBool(value, settings.loop);
@@ -142,6 +381,8 @@ Settings parseSettings(std::string_view text) {
     if (end == std::string_view::npos) break;
     start = end + 1;
   }
+  // THE INFERENCE, where both facts are known: the key was absent, and a scale was recorded.
+  if (!hasModeKey && settings.timelinePixelsPerTick > 0.0) settings.timelineFit = false;
   clampSettings(settings);
   return settings;
 }
@@ -159,37 +400,32 @@ std::string formatSettings(const Settings& settings) {
   out += "# player does by default. The number it is a percentage OF is an inference rather than a\n";
   out += "# reading - the driver sets the reverb up when a song starts, which the emulation never\n";
   out += "# reaches - so if the reverb sounds too loud or too quiet, change this. 0 silences it.\n";
-  out += "locale=";
-  out += value.locale;
-  out += '\n';
-  out += "tagCodePage=";
-  out += value.tagCodePage;
-  out += '\n';
-  out += "songFolder=";
-  out += value.songFolder;
-  out += '\n';
+  appendStr(out, "locale", value.locale);
+  appendStr(out, "tagCodePage", value.tagCodePage);
+  // THE LINE THAT USED TO LOSE DATA. A folder called `#songs`, one with a trailing space, or one containing a
+  // newline all round-trip now.
+  appendStr(out, "songFolder", value.songFolder);
   appendInt(out, "lastSong", value.lastSong);
   appendInt(out, "windowX", value.windowX);
   appendInt(out, "windowY", value.windowY);
   appendInt(out, "windowW", value.windowW);
   appendInt(out, "windowH", value.windowH);
-  out += "windowMaximized=";
-  out += value.windowMaximized ? "1" : "0";
-  out += '\n';
+  appendBool(out, "windowMaximized", value.windowMaximized);
   appendInt(out, "dividerPercent", value.dividerPercent);
   appendInt(out, "notationZoom", value.notationZoom);
   appendInt(out, "arrangementZoom", value.arrangementZoom);
-  out += "loop=";
-  out += value.loop ? "1" : "0";
-  out += '\n';
+  appendBool(out, "timelineFit", value.timelineFit);
+  appendDouble(out, "timelinePixelsPerTick", value.timelinePixelsPerTick);
+  appendDouble(out, "zoomArrangementV", value.zoomArrangementV);
+  appendDouble(out, "zoomPianoRollV", value.zoomPianoRollV);
+  appendDouble(out, "zoomEffectRackV", value.zoomEffectRackV);
+  appendBool(out, "loop", value.loop);
   // Written out with the comments above it in mind: it is a number the user is expected to tune by
   // ear, not an internal detail, so it belongs in the file rather than behind a dialog.
   appendInt(out, "reverbWet", value.reverbWet);
   // THE DRIVER, as a stable id. Written out so the Song tab's choice survives a restart, which is what
   // makes it a MODE rather than a label - and written as an id so a Japanese build reads the same file.
-  out += "driver=";
-  out += value.driver;
-  out += '\n';
+  appendStr(out, "driver", value.driver);
   return out;
 }
 

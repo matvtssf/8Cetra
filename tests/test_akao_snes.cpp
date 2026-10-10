@@ -805,8 +805,13 @@ int main() {
   // COMPARISON RULE. Our stream must be a PREFIX of VGMTrans' for every track: same onset tick, same
   // key, same span (our note duration plus the deltas of the ties that follow it, which is VGMTrans'
   // own merge convention). VGMTrans unrolls an infinite loop one extra iteration in the arpeggio
-  // tracks (512 notes where we emit 256 plus FF7 0xC8/0xC9 with 256 passes), so its stream can be
-  // LONGER; it must never differ, and ours must never be the longer one.
+  // tracks (512 notes where we emit 256), so its stream can be LONGER; it must never differ, and ours
+  // must never be the longer one.
+  //
+  // That "one extra iteration" is VGMTrans' own loop expansion, NOT the converter's: the converted
+  // FF7 stream now closes the track's infinite FF4 loop with `0xC9` operand 1 - ONE pass, the song as
+  // written - because operand 0 means 256 passes there and made a 2-minute Prelude 3h15m long (see
+  // tests/ff4_import.cpp section [3]). The FF4 side of this file is unaffected: it never expands.
   {
     std::printf("  \n");
     const std::filesystem::path csvDirs[] = {"scratch/vgmtrans-recon/out",

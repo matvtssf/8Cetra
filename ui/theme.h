@@ -95,6 +95,17 @@ struct Theme {
   QColor scrollTrack;
   QColor scrollThumb;
 
+  // transport buttons
+  QColor transportPlay;
+  QColor transportPlayHover;
+  QColor transportStop;
+  QColor transportStopHover;
+  QColor transportLoop;
+  QColor transportLoopHover;
+  QColor transportReverb;
+  QColor transportReverbHover;
+  QColor transportReverbSolo;
+
   // -------------------------------------------------------------------------------------------
   // The effect lanes' per-kind colours, and the two modulation curve colours.
   //

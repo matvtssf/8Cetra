@@ -72,8 +72,13 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
     for (std::size_t i = 0; i < events.size(); ++i) {
       const Event& e = events[i];
       if (e.category != Category::Note || e.key < 0) continue;
+      // THE SPAN THE FILE WRITES, not the driver's cut. `Event::duration` has the driver's two-tick note-off
+      // cut already applied, so drawing it put a notch between every pair of notes — the user's "notes stopping
+      // short before the next note starts", and 889 of Barret's Theme's 1193 notes were affected. docs/10 §10.5:
+      // "the duration encodes the full span, and the two-tick cut is the driver's, not the file's". Ties are
+      // included, so a tied note is drawn through its whole written span.
       raw.push_back(Raw{static_cast<std::uint32_t>(std::max(e.tick, 0)),
-                        static_cast<std::uint32_t>(std::max(e.duration, 0)), e.key, t, i});
+                        static_cast<std::uint32_t>(writtenTicksOfNote(seq.tracks[t], i)), e.key, t, i});
     }
   }
 
@@ -82,19 +87,40 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
   int keyHigh = 0;
   for (const Raw& n : raw) {
     lastTick = std::max(lastTick, n.tick + n.duration);
+    // THE RANGE COMES FROM THE TRACKS THAT WILL BE DRAWN. `options.track` is -1 for "all of them", which is what
+    // the SVG export uses; a pane passes the track the user selected. Without this the rows were sized for every
+    // track at once and the selected one was drawn at a fraction of its proper height.
+    if (options.track >= 0 && static_cast<int>(n.track) != options.track) continue;
     keyLow = std::min(keyLow, n.key);
     keyHigh = std::max(keyHigh, n.key);
+  }
+  // A TRACK WITH NO NOTES MUST NOT LEAVE THE RANGE INVERTED, which would make the row count negative.
+  if (keyLow > keyHigh) {
+    keyLow = 60;
+    keyHigh = 72;
   }
   if (raw.empty()) {
     keyLow = 48;
     keyHigh = 72;
   }
-  keyLow = clampInt(keyLow - 1, 0, 127);
-  keyHigh = clampInt(keyHigh + 1, 0, 127);
+  if (options.keyLowOverride >= 0 && options.keyHighOverride > options.keyLowOverride) {
+    // A STATED RANGE IS USED EXACTLY, with no margin: a caller asking for a piano's A0..C8 means those 88
+    // keys, and padding them by a semitone at each end would put the outermost keys half a row out of place.
+    keyLow = clampInt(options.keyLowOverride, 0, 127);
+    keyHigh = clampInt(options.keyHighOverride, 0, 127);
+  } else {
+    // A semitone of air at each end, so the extremes of the music are not drawn flush against the edge.
+    keyLow = clampInt(keyLow - 1, 0, 127);
+    keyHigh = clampInt(keyHigh + 1, 0, 127);
+  }
   const int keySpan = keyHigh - keyLow + 1;
 
-  const double rollWidth = std::max(options.targetWidth, 200.0);
   const double tickSpan = std::max<double>(lastTick, 1.0);
+  // AN EXPLICIT SCALE WINS. A caller that owns a shared timeline states its zoom and gets it exactly;
+  // otherwise the roll fits itself to `targetWidth`, which is what a standalone render wants.
+  const double rollWidth = options.pixelsPerTick > 0.0
+                               ? std::max(options.pixelsPerTick * tickSpan, 200.0)
+                               : std::max(options.targetWidth, 200.0);
   const double ticksToPixels = rollWidth / tickSpan;
 
   layout.keyLow = keyLow;
@@ -134,7 +160,17 @@ PianoRollLayout buildPianoRollLayout(const Sequence& seq, const PianoRollOptions
   for (const Raw& n : raw) {
     int w = static_cast<int>(n.duration * ticksToPixels);
     if (w < 2) w = 2;  // a zero-duration note is shown, not dropped
-    layout.notes.push_back(NoteRect{xForTick(n.tick), yForKey(n.key) - layout.rowHeight + 1, w,
+    // A NOTE IS DRAWN IN THE ROW OF THE KEY IT PLAYS, which is the row `yForKey` puts that key's band at.
+    //
+    // This was `yForKey(n.key) - layout.rowHeight + 1`, which places the note one ROW HIGH: the rows are
+    // bands `[row.y, row.y + rowHeight)`, so a note whose top is one row-height above its own band sits in
+    // its neighbour's — every note came out a semitone above the key it names, in the SVG renderer and in
+    // every front end that consumes this layout. The offset was invisible to the order check (a sequence of
+    // notes a semitone high is still correctly SORTED) and was measured only when the notation began
+    // comparing each note against the row the keyboard draws: `rows: 0/68 notes inside their row`.
+    //
+    // The height is deliberately `rowHeight - 1`, so the note fills its row without touching the seam.
+    layout.notes.push_back(NoteRect{xForTick(n.tick), yForKey(n.key), w,
                                     std::max(layout.rowHeight - 1, 1), n.key, n.tick, n.track,
                                     n.eventIndex});
   }

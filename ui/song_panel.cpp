@@ -1,6 +1,7 @@
 #include "song_panel.h"
 
 #include "akseq/config/driver.h"
+#include "akseq/codec/snes/akao_snes_v1.h"  // psxReverbInfo(): the preset names and delays the dialog shows
 #include "akseq/loc/loc.h"  // every user-visible word in this pane comes from the catalog
 
 #include <QFontMetrics>
@@ -102,7 +103,16 @@ QString formatTime(double seconds) {
 }
 
 // A byte count as whole KiB — the number only; the unit is the catalog's business (see gap 6 above).
-QString kib(long long bytes) { return QString::number(bytes / 1024); }
+//
+// ROUNDED TO NEAREST, and that is deliberate rather than tidier-looking. The ARAM readout is a total over the
+// same bytes these parts are printed from, and truncating each part independently made the parts sum to less
+// than the total they are under — the Prelude's bank 483,216 B + sequence + a 9,904 B echo line printed as
+// "471 / 5 / 9 = 485" beneath a readout of 486. Rounding each to nearest makes the printed parts add up to the
+// printed total, which is the only way a breakdown can be read as one.
+QString kib(long long bytes) {
+  if (bytes < 0) bytes = 0;
+  return QString::number((bytes + 512) / 1024);
+}
 
 // A SECTION HEADING and its 1px rule (element 4). One helper, so the eye learns the section rhythm
 // once and no heading can be drawn at a different weight or rule colour than the others. Both take
@@ -612,9 +622,19 @@ void SongPanel::build() {
     row->addWidget(alloc_, 2);
     bodyColumn->addLayout(row);
   }
-  // Element 17: the channel-priority effect, stated as MISSING rather than implied to work. Shown only
-  // for the drivers whose registry entry declares it (`channelPriorityEffect`), so the FF7 line appears
-  // and the NES entries do not claim it.
+  // Element 17: the channel-priority effect, stated as MISSING only where it really is.
+  //
+  // THIS LINE USED TO BE A LIE ABOUT THIS BUILD. It is gated on `channelPriorityEffect`, which is true for FF7 as
+  // well — so the pane told the user "NOT IMPLEMENTED YET - needs the effect that alternates a channel so a
+  // release rings" while the line directly ABOVE it said the same release "may take another channel", and the
+  // player has in fact implemented exactly that since `0xF8 AlternateVoiceOn`: alternate voices are allocated,
+  // notes alternate between primary and alternate, and the release rate is applied (`Player`, and
+  // tests/alternate_voice.cpp on Tifa's Theme, 18 songs use it). A pane that denies a working feature is worse
+  // than one that omits it, and the two adjacent sentences contradicted each other on screen.
+  //
+  // What is NOT implemented is the OTHER rule: `ChannelAllocation::LowestPriority` — FF8's and FF9's "take the
+  // lowest-priority free voice, whatever the track" — which exists only as a registry value and is implemented
+  // nowhere in `core/`. That is what this note now says, and what it is gated on.
   priority_ = new QLabel(QString::fromStdString(akseq::loc::tr("driver.priority.todo")), body_);
   markLabel(priority_, "driver.priority.todo");
   priority_->setObjectName(QStringLiteral("songWarn"));
@@ -652,6 +672,28 @@ void SongPanel::build() {
   note_ = new QLabel(body_);
   note_->setWordWrap(true);
   bodyColumn->addWidget(note_);
+
+  // ---- THE REVERB PRESET --------------------------------------------------------------------------------
+  //
+  // IN THE MEMORY SECTION, because it is the one figure here that is a SETTING: the "echo" share of the ARAM
+  // budget is the chosen preset's delay line, so this row is what the budget responds to. A READOUT plus a
+  // button rather than a drop-down, so the numbers live in the dialog where they can be compared side by side;
+  // a combo box would show six names and none of the reasons to prefer one.
+  //
+  // IT IS SONG-WIDE. `Sequence::reverbType` is one halfword in the sequence header, so this belongs in the pane
+  // that describes the SONG — not on a track's effect lane, which is a time series for one track.
+  {
+    auto* row = new QHBoxLayout();
+    row->setSpacing(metrics::kPadSmall);
+    reverb_ = addReadout(row, "song.reverb", ReadoutRole::Value);
+    reverbButton_ = new QPushButton(QStringLiteral("..."), body_);
+    reverbButton_->setObjectName(QStringLiteral("songReverbButton"));
+    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("reverb.hint")));
+    reverbButton_->setFixedWidth(28);
+    connect(reverbButton_, &QPushButton::clicked, this, &SongPanel::reverbRequested);
+    row->addWidget(reverbButton_, 0, Qt::AlignBottom);
+    bodyColumn->addLayout(row);
+  }
 
   // Element 23: the two export ceilings the user named, as their own lines.
   limitChannels_ = new QLabel(QString::fromStdString(akseq::loc::tr("driver.limit.channels")), body_);
@@ -825,7 +867,8 @@ void SongPanel::refresh() {
           ? QString::fromStdString(
                 akseq::loc::tr(akseq::config::channelAllocationKey(driver->allocation)))
           : QString());
-  priority_->setVisible(knownDriver && driver->channelPriorityEffect);
+  priority_->setVisible(knownDriver &&
+                        driver->allocation == akseq::config::ChannelAllocation::LowestPriority);
 
   // ---- MEMORY ----------------------------------------------------------------------------
   //
@@ -860,11 +903,13 @@ void SongPanel::refresh() {
                          .arg(kib(facts_.aramTotalBytes)),
                      facts_.aramUsedBytes, facts_.aramTotalBytes);
 
-  breakdown_->setText(QStringLiteral("%1 %2    %3 ~%4    %5 %6")
+  // TWO PARTS, NOT THREE. The middle one printed the driver's estimated resident share as
+  // `DRIVER MODE ~0` — a caption meant to name the driver, used as a size label, over a number that is always
+  // zero because the estimate it came from was removed from the budget. A row whose value never changes and
+  // whose label belongs to something else is furniture, not information.
+  breakdown_->setText(QStringLiteral("%1 %2    %3 %4")
                           .arg(QString::fromStdString(akseq::loc::tr("song.bank")))
                           .arg(kib(facts_.aramBankBytes))
-                          .arg(QString::fromStdString(akseq::loc::tr("driver.label")))
-                          .arg(kib(facts_.aramDriverBytes))
                           .arg(QString::fromStdString(akseq::loc::tr("song.opcodes")))
                           .arg(kib(facts_.aramOpcodesBytes)));
 
@@ -880,6 +925,34 @@ void SongPanel::refresh() {
   } else {
     note_->setText(QString::fromStdString(akseq::loc::tr("song.aram.fit")));
     setTextColour(note_, theme_.textDim);
+  }
+
+  // ---- THE REVERB PRESET: the one row in this section made of a SETTING ----------------------------------
+  //
+  // The preset's own extent is shown beside its name because that is the number a user is choosing between: the
+  // seven presets are fixed characters with different tails, and "Half Echo" alone says nothing about how long
+  // it is. The name itself is NOT translated — it is the hardware's own name for the register set, the same
+  // choice `akaoVersionName` and the instrument names make.
+  if (reverb_ != nullptr) {
+    const char* presetName = nullptr;
+    double extentMs = 0.0;
+    for (const akseq::codec::snes::PsxReverbInfo& preset : akseq::codec::snes::psxReverbInfo()) {
+      if (static_cast<int>(preset.type) == facts_.reverbType) {
+        presetName = preset.name;
+        extentMs = preset.longestPathMs;
+      }
+    }
+    if (presetName != nullptr) {
+      reverb_->setText(QStringLiteral("%1  %2 %3")
+                           .arg(QString::fromUtf8(presetName))
+                           .arg(QString::number(extentMs, 'f', 1))
+                           .arg(QString::fromStdString(akseq::loc::tr("reverb.unit.ms"))));
+    } else {
+      // Type 0, or a type past the table, means NO reverb — a state rather than a missing value. A dash says so
+      // without inventing a preset name for it.
+      reverb_->setText(QStringLiteral("-"));
+    }
+    if (reverbButton_ != nullptr) reverbButton_->setEnabled(facts_.loaded);
   }
 
   // ---- the derived facts ------------------------------------------------------------------
@@ -923,6 +996,11 @@ void SongPanel::retranslate() {
   if (change_ != nullptr) {
     change_->setText(QString::fromStdString(akseq::loc::tr("driver.change")));
     change_->setToolTip(QString::fromStdString(akseq::loc::tr("driver.change.hint")));
+  }
+  // The "..." button is punctuation and needs no re-wording, but its TOOLTIP is a sentence and would otherwise
+  // stay in the language the pane was built in (docs/21).
+  if (reverbButton_ != nullptr) {
+    reverbButton_->setToolTip(QString::fromStdString(akseq::loc::tr("reverb.hint")));
   }
   refresh();
 }
@@ -985,12 +1063,19 @@ QString SongPanel::summary() const {
                              .arg(facts_.noteCount)
                              .arg(facts_.channelsUsed)
                              .arg(facts_.channelsBudget);
+  // THE SAME FORMATTER THE PANE AND THE VISIBLE ROWS USE, not a second `/ 1024`. This line is the headless
+  // evidence for what the ARAM pane says, so a diagnostic that rounds differently from the thing it is evidence
+  // FOR is worse than no diagnostic: it read "bankKiB=471" under a pane printing "samples 472K", and every
+  // number quoted from a report would have been a kilobyte off the number on screen.
   const QString memory = QStringLiteral(" aramKiB=%1/%2 bankKiB=%3 driverKiB=%4 opcodesKiB=%5")
-                             .arg(facts_.aramUsedBytes / 1024)
-                             .arg(facts_.aramTotalBytes / 1024)
-                             .arg(facts_.aramBankBytes / 1024)
-                             .arg(facts_.aramDriverBytes / 1024)
-                             .arg(facts_.aramOpcodesBytes / 1024);
+                             .arg(kib(facts_.aramUsedBytes))
+                             .arg(kib(facts_.aramTotalBytes))
+                             .arg(kib(facts_.aramBankBytes))
+                             .arg(kib(facts_.aramDriverBytes))
+                             .arg(kib(facts_.aramOpcodesBytes));
+  // The reverb preset's TYPE, not its name: a diagnostic line, and the type is the value the header holds and
+  // the edit writes — the name is for the screen.
+  const QString reverb = QStringLiteral(" reverbType=%1").arg(facts_.reverbType);
   const QString derived =
       QStringLiteral(" lengthSeconds=%1 bpm=%2 loop=%3 dirty=%4 title=\"%5\"")
           .arg(QString::number(facts_.lengthSeconds, 'f', 2))
@@ -999,7 +1084,7 @@ QString SongPanel::summary() const {
                               : QStringLiteral("-"))
           .arg(facts_.dirty ? 1 : 0)
           .arg(facts_.title);
-  return counts + memory + derived;
+  return counts + memory + reverb + derived;
 }
 
 }  // namespace akseq::ui

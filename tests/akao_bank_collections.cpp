@@ -622,7 +622,43 @@ int main() {
     std::printf("  FF4 envelope     fields %02X %02X %02X %02X %02X %02X %02X %02X, release to -60 dB "
                 "%.1f ms\n", fields[0], fields[1], fields[2], fields[3], fields[4], fields[5],
                 fields[6], fields[7], releaseMs);
-    AKSEQ_CHECK(releaseMs > 10.0 && releaseMs < 300.0);
+    // ---- THE RELEASE RATE IS CHOSEN BY MEASUREMENT, AND THE TWO CHIPS RUN IN OPPOSITE DIRECTIONS -----
+    //
+    // FF4's release is a GAIN exponential decrease at the driver's default rate 17 ($B1). THE TARGET TIME
+    // IS MEASURED ON THE HARDWARE, NOT MODELLED: a Mesen 2 MCP session wrote the register to a sounding
+    // voice and watched ENVX fall (scratch/mesen_verify_report.md section 3a) - GAIN 0xB1 (rate 17) takes
+    // **2.44 s** to -60 dB, GAIN 0xA3 (rate 3, what the strings use) takes **71.6 s**, GAIN 0xBF (rate 31)
+    // about 0.10 s, and rate 0 holds. The logarithmic-counter model this file used first ("63.97/(rate+1)
+    // ms", i.e. 3.6 ms at rate 17) was wrong by three orders of magnitude; the hardware is the authority.
+    // On the PSX a HIGHER rate is SLOWER (measured below), so the GAIN rate cannot be carried across as a
+    // number - the mapping inverts. What is asserted here is the whole table, so a future edit that moves
+    // either scale fails loudly instead of quietly retuning every note.
+    const double kFf4GainRate17Ms = 2440.0;  // MEASURED: GAIN 0xB1, -60 dB, Mesen 2 MCP
+    unsigned bestRate = 0;
+    double bestMs = 0.0;
+    double bestError = 1e9;
+    std::printf("  release rate sweep (target %.1f ms from FF4's GAIN rate 17):", kFf4GainRate17Ms);
+    for (unsigned rate = 0; rate <= 31; ++rate) {
+      const double ms = akseq::play::ff4ReleaseToSilenceMs(akseq::chip::spu::kSpuNativeRate, rate);
+      if (rate % 4 == 0 || rate == 31) std::printf(" %u=%.0f", rate, ms);
+      const double error = std::fabs(ms - kFf4GainRate17Ms);
+      if (error < bestError) {
+        bestError = error;
+        bestRate = rate;
+        bestMs = ms;
+      }
+    }
+    std::printf("\n  closest to the FF4 target: rate %u at %.1f ms\n", bestRate, bestMs);
+    AKSEQ_CHECK_EQ(static_cast<unsigned>(fields[4]), bestRate);
+    // The bar follows the MEASURED target, not the old model: the shipped release must land within a
+    // factor of two of the hardware's 2.44 s, which the 4.7 ms value this file used to accept cannot.
+    AKSEQ_CHECK(releaseMs > 1000.0 && releaseMs < 5000.0);
+    // The sweep must also show the inversion, which is the fact the mapping depends on.
+    const double slow = akseq::play::ff4ReleaseToSilenceMs(akseq::chip::spu::kSpuNativeRate, 31);
+    const double fast = akseq::play::ff4ReleaseToSilenceMs(akseq::chip::spu::kSpuNativeRate, bestRate);
+    std::printf("  PSX direction: rate 31 -> %.0f ms, rate %u -> %.0f ms (higher is slower)\n", slow,
+                bestRate, fast);
+    AKSEQ_CHECK(slow > fast);
     // Instant attack and infinite sustain are the two claims docs/23 makes about FF4's note-on; both
     // are the composed register's fields, so they are checked there rather than trusted.
     const akseq::chip::spu::EnvelopeRegister reg = akseq::play::adsrFromFields(fields.data());
@@ -732,53 +768,111 @@ int main() {
           // lost its sign or its scale would land nowhere near it.
           AKSEQ_CHECK(row.unityKey >= 60 && row.unityKey <= 78);
           AKSEQ_CHECK(row.fineTuneCents >= -50 && row.fineTuneCents <= 50);
-          // The loop snap's pitch consequence, which is reported rather than hidden. Measured worst
-          // case over the ten looped instruments is -27.3 cents on the 480-sample snare loop.
-          AKSEQ_CHECK(!row.looped || std::fabs(row.loopLengthErrorCents) < 50.0);
+          // THE LOOP SNAP'S PITCH CONSEQUENCE, and what is done about it. A PSX repeat address is a
+          // block address, so an encoded loop is a whole number of 28-sample blocks and the residual
+          // length error is up to half a block - which for a short wavetable loop is a large pitch
+          // error (measured: FF4's flute and guitar come out 417.5 cents long). The correction is the
+          // negative of the measured error, so what must hold is that the two cancel, not that the
+          // error itself is small. The old assertion here was `|loopLengthErrorCents| < 50`, which was
+          // true only because the loop points were being read from the wrong table.
+          AKSEQ_CHECK(!row.looped || std::fabs(row.loopLengthErrorCents) < 1000.0);
+          AKSEQ_CHECK(std::fabs(row.loopLengthErrorCents + row.loopPitchCorrectionCents) <= 1.0);
+          AKSEQ_CHECK_EQ(art.fineTuneCents, row.fineTuneCents + row.loopPitchCorrectionCents);
           AKSEQ_CHECK(row.sourceSamples >= 32u);
         }
         std::printf("  per-instrument SNR: worst %.2f dB on instrument %d, floor 18 dB\n", worstRow,
                     worstRowId);
         AKSEQ_CHECK(worstRow >= 18.0);
 
-        // THE TUNING DERIVATION, against the four tuning bytes a human can check by hand. VGMTrans'
+        // THE TUNING DERIVATION, against the five tuning bytes a human can check by hand. VGMTrans'
         // rule is pitch_scale = 1 + t/256 for t <= 0x7F and t/256 above it, unityKey = 69 - round(12 *
-        // log2(scale)) and the remainder in cents. The values below were produced by
-        // tools/snes_sample_extract.py::calc_tuning and are the FF4 instruments' own bytes:
-        //   sample 1  t=0x00 -> scale 1.0    -> unity 69, fine  +0
-        //   sample 2  t=0x01 -> scale 1.0039 -> unity 69, fine  +7
+        // log2(scale)) and the remainder in cents. THE TABLE IS INDEXED BY SAMPLE ID, which VGMTrans
+        // settles for this format - `AkaoSnesInstr.cpp` reads `readByte(addrTuningTable + srcn)`, one byte,
+        // no `- 1` (C:\SEDIT\vgmtrans_akao_source, docs/17 section 17.9.56) - so these are the bytes at
+        // 0x02492B + id, and the four instruments the old `(id-1)` read got wrong are ids 2, 3, 6 and 7:
+        //   sample 1  t=0x01 -> scale 1.0039 -> unity 69, fine  +7
+        //   sample 2  t=0xE3 -> scale 0.8867 -> unity 71, fine  -8   (was +7: the guitar played sharp)
         //   sample 3  t=0xE3 -> scale 0.8867 -> unity 71, fine  -8
-        //   sample 10 t=0xFF -> scale 0.9961 -> unity 69, fine  -7
+        //   sample 6  t=0xE3 -> scale 0.8867 -> unity 71, fine  -8   (was +7: the trumpet played sharp)
+        //   sample 10 t=0x01 -> scale 1.0039 -> unity 69, fine  +7
         for (const akseq::play::Ff4BankRow& row : built.rows) {
           switch (row.sampleId) {
             case 1:
               AKSEQ_CHECK_EQ(row.unityKey, 69);
-              AKSEQ_CHECK_EQ(row.fineTuneCents, 0);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, 7);
               break;
             case 2:
-              AKSEQ_CHECK_EQ(row.unityKey, 69);
-              AKSEQ_CHECK_EQ(row.fineTuneCents, 7);
+              AKSEQ_CHECK_EQ(row.unityKey, 71);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, -8);
               break;
             case 3:
               AKSEQ_CHECK_EQ(row.unityKey, 71);
               AKSEQ_CHECK_EQ(row.fineTuneCents, -8);
               break;
+            case 6:
+              AKSEQ_CHECK_EQ(row.unityKey, 71);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, -8);
+              break;
             case 10:
               AKSEQ_CHECK_EQ(row.unityKey, 69);
-              AKSEQ_CHECK_EQ(row.fineTuneCents, -7);
+              AKSEQ_CHECK_EQ(row.fineTuneCents, 7);
               break;
             default:
               break;
           }
         }
-        // AND THE PITCH IT PRODUCES. With no residual tuning, the key the bank calls unity must give
-        // exactly 0x1000 at 44100 Hz - the register that means "the sample plays at its own rate". A
-        // derivation that lost its sign, or a pitchFor that forgot the output rate, would not.
+        // AND THE STRUCTURAL CHECK THAT MOTIVATED THE FIX: under id-indexing every percussion instrument
+        // reads 0x00 - untuned, which is what an unpitched drum sample is - and under (id-1) the snare got
+        // a stray 0x02. The drum ids are the bank's one-shots 12, 13, 14, 15, 17, 18, 19, 20, 21 and 22;
+        // 4, 8 and 10 are the melodic one-shots (harp, marimba, timpani).
+        std::size_t drumsUntuned = 0;
+        std::size_t drumsSeen = 0;
+        for (const akseq::play::Ff4BankRow& row : built.rows) {
+          const bool drum = row.sampleId >= 12 && row.sampleId != 16 && row.sampleId != 10;
+          if (!drum) continue;
+          ++drumsSeen;
+          if (row.unityKey == 69 && row.fineTuneCents == 0) ++drumsUntuned;
+        }
+        std::printf("   percussion rows untuned: %zu of %zu\n", drumsUntuned, drumsSeen);
+        AKSEQ_CHECK_EQ(drumsSeen, 10u);
+        AKSEQ_CHECK_EQ(drumsUntuned, 10u);
+        // AND THE PITCH IT PRODUCES. With no residual tuning AND no loop correction, the key the bank
+        // calls unity must give exactly 0x1000 at 44100 Hz - the register that means "the sample plays
+        // at its own rate". A derivation that lost its sign, or a pitchFor that forgot the output rate,
+        // would not. Rows carrying a loop correction are excluded here and checked separately below,
+        // because for them 0x1000 is deliberately NOT the answer: the register must carry the
+        // correction, or a wavetable loop plays at the wrong pitch.
         for (std::size_t i = 0; i < built.rows.size(); ++i) {
           const akseq::play::Ff4BankRow& row = built.rows[i];
-          if (row.fineTuneCents != 0) continue;
+          if (row.fineTuneCents != 0 || row.loopPitchCorrectionCents != 0) continue;
           AKSEQ_CHECK_EQ(built.bank.pitchFor(row.unityKey, i), 4096);
         }
+        // THE CORRECTION REACHES THE REGISTER. `pitchFor` is semitones = key - unityKey + cents/100, so
+        // the register must be 0x1000 * 2^((tuning + correction)/1200) - the instrument's own tuning AND
+        // the loop correction, which is what the articulation carries.
+        std::size_t correctedRows = 0;
+        double worstCorrectionCents = 0.0;
+        for (std::size_t i = 0; i < built.rows.size(); ++i) {
+          const akseq::play::Ff4BankRow& row = built.rows[i];
+          if (row.loopPitchCorrectionCents == 0) continue;
+          ++correctedRows;
+          if (std::fabs(static_cast<double>(row.loopPitchCorrectionCents)) > worstCorrectionCents) {
+            worstCorrectionCents = std::fabs(static_cast<double>(row.loopPitchCorrectionCents));
+          }
+          const double cents =
+              static_cast<double>(row.fineTuneCents + row.loopPitchCorrectionCents);
+          const double expected = 4096.0 * std::pow(2.0, cents / 1200.0);
+          const double got = static_cast<double>(built.bank.pitchFor(row.unityKey, i));
+          if (std::fabs(got - expected) > 1.0) {
+            std::printf("  pitch register for sample %d: got %.0f, expected %.0f (tuning %d + loop "
+                        "%d cents)\n", row.sampleId, got, expected, row.fineTuneCents,
+                        row.loopPitchCorrectionCents);
+          }
+          AKSEQ_CHECK(std::fabs(got - expected) <= 1.0);
+        }
+        std::printf("  loop pitch correction: %zu row(s) carry it, worst %.0f cents\n",
+                    correctedRows, worstCorrectionCents);
+        AKSEQ_CHECK(correctedRows >= 5);  // measured 6 of the 10 looped instruments past 50 cents
 
         // THE DECODER AGAINST PYTHON, sample for sample, through the bank the render path uses.
         if (rom.digestRom) {
@@ -869,6 +963,32 @@ int main() {
             AKSEQ_CHECK_EQ(subset.rows[2].sampleId, 7);
             AKSEQ_CHECK_EQ(subset.rows[3].sampleId, 10);
           }
+          // ---- THE LOOP POINTS THE DRIVER ITSELF USED, FOR THIS SONG ----
+          //
+          // The driver writes a table of (start, loop) pairs into ARAM for the samples it loads (The
+          // Prelude's is at ARAM 0x1F00), and those pairs are what the hardware actually programmed:
+          //
+          //     sample 4  start 0x3000 loop 0x3000  -> offset   0   (a one-shot: no end-of-sample loop)
+          //     sample 1  start 0x5331 loop 0x534C  -> offset  27   -> 3 blocks  -> 48 32 kHz samples
+          //     sample 7  start 0x6AD1 loop 0x6C42  -> offset 369   -> 41 blocks -> 656 samples
+          //     sample 10 start 0x72CC loop 0x72CC  -> offset   0   (a one-shot)
+          //
+          // This is the check the previous round could not have written, because the loop table was
+          // being read at the wrong stride: it gave sample 7 an offset of 0, so the whole 21 ms flute
+          // sample looped - attack included - instead of its two-block wavetable loop. Pinning the
+          // driver's own numbers is what makes a future stride or base change fail loudly.
+          for (const akseq::play::Ff4BankRow& row : subset.rows) {
+            if (row.sampleId == 1) {
+              AKSEQ_CHECK(row.looped);
+              AKSEQ_CHECK_EQ(row.sourceLoopSample, 48u);   // 27 bytes = 3 BRR blocks = 48 samples
+            } else if (row.sampleId == 7) {
+              AKSEQ_CHECK(row.looped);
+              AKSEQ_CHECK_EQ(row.sourceLoopSample, 656u);  // 369 bytes = 41 blocks
+            } else {
+              AKSEQ_CHECK(!row.looped);                    // 4 and 10 are one-shots
+            }
+          }
+          std::printf("  driver's own loop offsets honoured: sample 1 +48, sample 7 +656 samples\n");
           // A subset that is not a subset - addresses must still be inside the smaller section.
           for (const akseq::play::Ff4BankRow& row : subset.rows) {
             AKSEQ_CHECK(row.spuStart >= subset.bank.spuDest);
@@ -997,7 +1117,14 @@ int main() {
             change.category = akao::Category::Control;
             change.mnemonic = "ProgramChange";
             change.tick = 0;
-            change.operand = static_cast<std::int32_t>(oboeIndex);
+            // THE FF4 SAMPLE ID, NOT THE ROW INDEX. An FF4 sequence selects its instrument by sample
+            // id (docs/24 section 4: `0xDB 0x40+k` names the k-th entry of the song's sample manifest,
+            // and a manifest entry IS a sample id), and `AkaoBank::programMap` - which `buildFf4Bank`
+            // fills - is what turns that id into a row. This used the row index, which only reached
+            // the right articulation because the full bank happens to be built in id order; the
+            // moment the map became explicit, the two stopped agreeing (sample 13 lives at row 12,
+            // and `programMap[12]` is sample 12). Using the id is what the converter emits.
+            change.operand = static_cast<std::int32_t>(oboe.sampleId);
             track.events.push_back(change);
             akao::Event note;
             note.offset = 0x22;
@@ -1119,7 +1246,13 @@ int main() {
     AKSEQ_CHECK_EQ(prelude.depth, 5644u);
     AKSEQ_CHECK_EQ(prelude.reverbType, 6u);
     AKSEQ_CHECK(std::string(prelude.presetName) == "Half Echo");
-    AKSEQ_CHECK(prelude.delayErrorMs > 0.0);  // the preset's extent is LONGER than the FF4 tap
+    // THE MAPPING IS CLOSE, NOT MERELY SIGNED. This used to assert `delayErrorMs > 0.0` on the reasoning that a
+    // comb/all-pass network's extent must be longer than the single FF4 tap. That was true only because the
+    // ms-per-unit factor was twice its real value: with the corrected factor, Half Echo's extent is 79.9 ms
+    // against the FF4 delay of 80 ms, i.e. 0.1 ms SHORT. The invariant worth asserting is the one that catches a
+    // scale error in either direction - the chosen preset must be within a few ms of the delay it was chosen for.
+    // A doubled or halved factor puts this at ~80 ms and trips it immediately.
+    AKSEQ_CHECK(prelude.delayErrorMs > -5.0 && prelude.delayErrorMs < 5.0);
 
     // The delay is what picks the preset, and it is monotonic in it: a longer FF4 delay must never
     // choose a shorter preset.
@@ -1131,9 +1264,15 @@ int main() {
       AKSEQ_CHECK_EQ(mapped.reverbType, akseq::codec::snes::ff4ReverbTypeForDelay(delay));
     }
     // 240 ms - the figure an earlier measurement reported, from reading EON instead of EDL - lands on
-    // Studio Small, and 80 ms - the value EDL actually holds in all 67 snapshots - lands on Half Echo.
+    // Studio Medium, and 80 ms - the value EDL actually holds in all 67 snapshots - lands on Half Echo.
     // Both are asserted so the correction cannot silently revert.
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(240.0), 1u);
+    //
+    // THE 240 ms ANSWER CHANGED when the ms-per-unit factor was corrected from 4 to 2 halfwords per reverb
+    // step: the preset extents halved, and 240 ms is 30 ms from Studio Medium (209 ms) but 150 ms from
+    // Studio Small (90 ms). The 80 ms answer did NOT change - Half Echo's extent is 79.9 ms, so it was
+    // already the right pick for the right reason, and the mapping's own reported error was the thing
+    // that was wrong (it claimed +79.8 ms; it is +0.1 ms).
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(240.0), 2u);
     AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(80.0), 6u);
 
     // THE TWO DROPS ARE FIELDS, not omissions: a caller reading the struct cannot mistake them for

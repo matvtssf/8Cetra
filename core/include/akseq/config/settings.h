@@ -35,6 +35,17 @@ using Result = base::Result<T>;
 using base::Code;
 using base::Error;
 
+// ...and the floor has to be a WIDTH AND A HEIGHT rule, not one number for both. The old single constant meant
+// a 480-wide window was allowed if the saved height happened to be 480, which the layout cannot survive.
+// A screen's usable rectangle, in the same coordinate space as the window's own geometry. A plain struct
+// rather than a Qt type because this file must not know about Qt — the UI converts on the way in.
+struct WindowRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+};
+
 struct Settings {
   // "en" or "ja". Empty means the host default.
   std::string locale = "en";
@@ -53,10 +64,39 @@ struct Settings {
   int windowH = 900;
   bool windowMaximized = false;
 
+  // IS A REMEMBERED RECTANGLE STILL REACHABLE? Pure geometry, so it is testable without a window — and it is
+  // the fail-safe the user asked for: "if someone tries to open the app on a monitor that no longer exists",
+  // the window must not open off-screen where it cannot be grabbed back.
+  //
+  // The caller supplies the screens' `availableGeometry` rectangles, because only the UI layer knows them;
+  // this decides whether enough of the rectangle is inside one of them to be grabbable.
+  // (declared outside this struct, below, because it needs no instance)
+
   // The pane divider, as a percentage of the pane area so it survives a different window size.
   int dividerPercent = 42;
   int notationZoom = 0;  // 0 means "fit the pane"
   int arrangementZoom = 100;
+
+  // THE TIMELINE VIEW, REMEMBERED ACROSS LAUNCHES.
+  //
+  // THE MODE AND THE NUMBER ARE TWO DIFFERENT THINGS, and conflating them caused a real defect. Storing only
+  // "pixels per tick, 0 means fit" cannot express the difference between:
+  //
+  //   * the user has not chosen a zoom — a new song should FIT, whatever its length, and
+  //   * the user chose 0.137 px/tick — a new song should OPEN AT THAT SCALE.
+  //
+  // With one number, the "remembered scale" was re-applied to every song loaded after the first, so switching
+  // songs kept the previous song's scale instead of fitting the new one. The mode is what the user actually
+  // chose; the number is only meaningful when the mode is Absolute.
+  //
+  // Horizontal is ONE mode and one number because there is one shared axis; the three verticals are three
+  // multipliers, because the panes' vertical axes are channels, semitones and effect lanes and no single number
+  // describes all three.
+  bool timelineFit = true;
+  double timelinePixelsPerTick = 0.0;
+  double zoomArrangementV = 1.0;
+  double zoomPianoRollV = 1.0;
+  double zoomEffectRackV = 1.0;
   bool loop = true;
 
   // How loud the SPU reverb is, as a percentage of the level the driver's own 0xEA depth asks for.
@@ -109,7 +149,18 @@ inline constexpr int kMinZoom = 5;
 inline constexpr int kMaxZoom = 800;
 inline constexpr int kMinDividerPercent = 5;
 inline constexpr int kMaxDividerPercent = 95;
-inline constexpr int kMinWindowSize = 480;
+
+// IS A REMEMBERED RECTANGLE STILL REACHABLE? A FREE FUNCTION, because it reads nothing from a `Settings` and
+// a caller restoring geometry has no instance to call it on. Pure geometry, so it is testable without a window
+// — and it is the fail-safe for "someone tries to open the app on a monitor that no longer exists".
+//
+// The caller supplies the screens' usable rectangles, because only the UI layer knows them; this decides
+// whether enough of the rectangle is inside one of them to be grabbable.
+[[nodiscard]] bool windowRectIsReachable(int x, int y, int w, int h,
+                                         const std::vector<WindowRect>& screens) noexcept;
+
+inline constexpr int kMinWindowWidth = 640;
+inline constexpr int kMinWindowHeight = 480;
 inline constexpr int kMaxWindowSize = 32768;
 
 }  // namespace akseq::config

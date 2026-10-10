@@ -131,7 +131,38 @@ struct AkaoBank {
   // collection overrides an earlier one for the ids it actually defines.
   std::vector<AkaoArticulation> articulations;
 
+  // WHICH ARTICULATION A `ProgramChange` SELECTS, when the FF7 rule (`program % articulationCount()`)
+  // is not the right one. Empty for every bank read out of a PSF image: the FF7 driver's own table IS
+  // the modulo, so `Player::resolveProgram` keeps that rule untouched.
+  //
+  // It exists for the FF4 bank, and it is not a nicety. `buildFf4Bank` builds one articulation per FF4
+  // ROM instrument, in sample-id order, and an FF4 sequence selects instruments by SAMPLE ID - but
+  // sample ids are 1-based and the list is 0-based, so the modulo is off by one, and a bank restricted
+  // to one snapshot's samples (`buildFf4Bank(rom, spc)`) is ordered by the driver's ARAM upload
+  // address instead, where the modulo is off by whatever that order happens to be. Measured on The
+  // Prelude: the looped string ensemble (sample 1) sits at index 0, and `1 % 22 = 1` is sample 2.
+  // Keyed by PROGRAM, valued by articulation index; -1 (or an index past the end) means "no entry,
+  // fall back to the FF7 modulo rule".
+  std::vector<std::int32_t> programMap;
+
+  // NAMES FOR THE ARTICULATIONS, when the bank was not read out of a PSF image. Empty for a PSF bank:
+  // the FF7 bank's names live in the user's `instruments.json`, keyed by PROGRAM, and wiring them here
+  // would put a second copy of that catalog in the wrong layer. The FF4 bank is built from a ROM plus a
+  // name table, so it can carry them - and then a track row can say "flute" instead of "ch 7", which is
+  // the user's report: "the names of the instruments are just ch1 ch2 etc and not using the instrument
+  // names like they do in FF7". Parallel to `articulations`; a name may be empty.
+  std::vector<std::string> articulationNames;
+
   [[nodiscard]] std::size_t articulationCount() const noexcept { return articulations.size(); }
+
+  // WHICH ARTICULATION A `ProgramChange` SELECTS. One derivation, used by the Player to sound a note and
+  // by the interface to name the row that sounds it, so a label cannot disagree with the audio:
+  // `programMap` when it has an entry, otherwise the FF7 driver's own `program % articulationCount()`.
+  // (The One-Winged Angel choir override is the Player's, because it needs the song, not the bank.)
+  [[nodiscard]] std::size_t articulationForProgram(std::int32_t program) const noexcept;
+
+  // The name for an articulation index, or an empty string when this bank does not carry one.
+  [[nodiscard]] std::string nameForArticulation(std::size_t articulation) const;
   [[nodiscard]] bool empty() const noexcept { return articulations.empty() || samples.empty(); }
 
   // Locate the bank in a flattened PSF image. STRUCTURAL, NOT OFFSET-BASED, and that is now load
@@ -256,6 +287,11 @@ struct Ff4BankRow {
   std::size_t brrBytes = 0;
   std::size_t sourceSamples = 0;  // decoded at 32000 Hz
   std::size_t sourceLoopSample = 0;  // loop point in 32000 Hz samples; == sourceSamples if one-shot
+  // HOW MANY TIMES THE ROM'S LOOP BODY WAS REPEATED IN THE ENCODED SAMPLE, for a loop short enough that
+  // the PSX block grid would otherwise quantise its duration audibly. 1 = the ROM's own loop, unchanged.
+  // The loop's START is untouched; the repeat only lengthens the loop's body, which is the same periodic
+  // material, so the sustained waveform and its pitch are unchanged while the grid error falls as 1/N.
+  std::size_t loopRepeats = 1;
   std::size_t spuSamples = 0;     // 28 * blocks at 44100 Hz
   std::uint32_t spuStart = 0;     // absolute SPU byte address
   std::uint32_t spuLoop = 0;      // absolute SPU byte address
@@ -263,6 +299,16 @@ struct Ff4BankRow {
   double snrDb = 0.0;             // encoder round trip, measured through the decoder
   double worstError = 0.0;        // max |decoded - source| over that round trip, in LSB
   double loopLengthErrorCents = 0.0;  // the block snap's pitch consequence; 0 for a one-shot
+  // THE PITCH REGISTER'S CORRECTION FOR THAT, in cents, applied to the ARTICULATION's `fineTuneCents`
+  // (and deliberately NOT to `fineTuneCents` above, which stays the instrument's own tuning byte).
+  // A PSX repeat address is a block address, so an encoded loop is a whole number of 28-sample blocks;
+  // a looped tone's pitch is `periods / loopDuration`, so the residual length error IS a pitch error.
+  // This field is `-round(loopLengthErrorCents)`.
+  //
+  // IT IS NOW A FEW CENTS RATHER THAN A FEW SEMITONES, because `loopRepeats` above lengthens short loops
+  // first (see `chooseLoopRepeats` in the .cpp for why the register alone was not enough: it retunes the
+  // attack too, and on FF4's short wavetables the attack is 90 % of the sample).
+  int loopPitchCorrectionCents = 0;
   int unityKey = 69;
   int fineTuneCents = 0;
   // THE BRR DECODE ITSELF, kept rather than discarded because it is the only way to check this
@@ -294,6 +340,12 @@ struct Ff4Bank {
 // them, which is the only claim worth making about a release rate.
 [[nodiscard]] double ff4ReleaseToSilenceMs(unsigned sampleRate = chip::spu::kSpuNativeRate) noexcept;
 
+// THE SAME MEASUREMENT FOR A GIVEN RELEASE RATE, so the rate can be CHOSEN by measurement rather than
+// assumed. The two chips' scales run in OPPOSITE directions - a higher S-DSP GAIN rate is a faster
+// decrease, a higher PSX release rate is a slower one - which `psxReleaseRateForGainRate` must account
+// for; see the definition for the numbers this returns.
+[[nodiscard]] double ff4ReleaseToSilenceMs(unsigned sampleRate, unsigned releaseRate) noexcept;
+
 // The eight ADSR fields an FF4 instrument maps to. Exposed so the test can assert the mapping instead
 // of trusting the builder that writes it.
 [[nodiscard]] std::array<std::uint8_t, 8> ff4AdsrFields() noexcept;
@@ -319,10 +371,15 @@ struct Ff4Bank {
 // site rather than by hoping two destinations do not collide.
 //
 // THE HONEST LIMIT, said here because someone will try it: `Player::resolveProgram` is
-// `program % articulationCount()`. For an FF4 import that is CORRECT, because an FF4 sequence selects
-// programs 0x40+n and those are exactly the FF4 instrument slots in order. For any OTHER song it is a
-// modulo fold of its whole program range onto 22 (or 4) articulations, which is not a curated instrument
-// set and is not claimed to be one.
+// `program % articulationCount()` for a bank with no program map. That rule is the FF7 driver's and is
+// right for the FF7 bank. It is WRONG for an FF4 bank, and this comment used to claim the opposite -
+// "an FF4 sequence selects programs 0x40+n and those are exactly the FF4 instrument slots in order" -
+// which was never true of the path that actually ran: the converter emitted an FF7 program, not 0x40+n,
+// and even the sample id it should have emitted is 1-based against a 0-based list. `buildFf4Bank` now
+// fills `AkaoBank::programMap` (FF4 sample id -> articulation index) so the FF4 bank selects the sample
+// the FF4 driver selected, whatever order the list is in. Any OTHER song playing through this bank is
+// still a modulo fold of its whole program range onto 22 (or 4) articulations, which is not a curated
+// instrument set and is not claimed to be one.
 //
 // `spc` is the song's own snapshot when the caller has one: the bank is then restricted to the samples
 // that snapshot had loaded, which is the exact per-song subset (see `buildFf4Bank`). Empty means the

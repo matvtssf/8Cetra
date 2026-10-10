@@ -16,10 +16,14 @@
 #include <cstdint>
 #include <vector>
 
+#include "akseq/base/error.h"
 #include "akseq/codec/akao/akao_seq.h"
 
 namespace akseq::edit {
 
+using akseq::base::Code;
+using akseq::base::Error;
+using akseq::base::Result;
 using akseq::codec::akao::Sequence;
 
 struct LoopRegion {
@@ -50,6 +54,33 @@ struct LoopRegion {
 // Returns false and changes nothing when the region cannot be found, or when the count is outside
 // 1..256 - a count of 0 would mean "do not play this at all", which is not what a loop count says.
 [[nodiscard]] bool setLoopCount(Sequence& sequence, const LoopRegion& region, int count);
+
+// What a region move achieved. `requestedTicks` and `movedTicks` differ because only a delta-table value can
+// be written, so a caller is told both rather than left to assume the pointer's distance was achieved.
+struct LoopMove {
+  std::int32_t requestedTicks = 0;
+  std::int32_t movedTicks = 0;
+  std::int32_t tickBefore = 0;
+  std::int32_t tickAfter = 0;
+};
+
+// Move a region's start (and with it its end) by `deltaTicks`.
+//
+// THE MECHANISM, because it is not obvious and getting it wrong re-times a track. AKAO is delta-encoded:
+// every timed event carries its own advance and the decoder runs a sum, so an event's tick IS the sum of the
+// advances before it. The region's start tick is therefore the sum up to the timed event BEFORE its
+// LoopStart. Re-writing THAT event's advance moves the region's start by the difference, and everything
+// after it moves by the same amount — which is exactly what "move this loop" means, and it also means the
+// region keeps its length for free: its end is further down the same sum.
+//
+// THE LIMIT IS THE FORMAT'S, not a choice: the new advance must be a value the delta table can express, so a
+// region can only be placed at ticks its predecessor can reach. `movedTicks` reports what was achieved.
+//
+// The track must be reorderable. A delta is one byte in the table's encoding, so the byte LENGTH does not
+// change and the offsets of later events do not move; the guard here is kept because the encoder re-emits the
+// stream, and a refusal that is reported is better than an assumption that is wrong.
+[[nodiscard]] Result<LoopMove> moveLoopRegion(Sequence& sequence, const LoopRegion& region,
+                                              std::int32_t deltaTicks);
 
 }  // namespace akseq::edit
 

@@ -235,6 +235,67 @@ struct Shift {
 [[nodiscard]] Result<NoteEdit> deleteNote(Sequence& seq, std::size_t track, std::size_t eventIndex,
                                           std::vector<Shift>* shifts);
 
+// ---------------------------------------------------------------------------
+// Moving a note IN TIME - what the sequencer tab's note drag needs
+// ---------------------------------------------------------------------------
+
+/// What a time move did, in the numbers the user can check: where the note was, where it landed, and
+/// how far it actually travelled. `movedTicks` differing from the request is the normal case, not an
+/// error - see the contract below.
+struct NoteMove {
+  std::size_t track = 0;
+  std::size_t eventIndex = 0;   // the note's index AFTER the move, which can differ from before
+  std::size_t wasEventIndex = 0;
+  std::int32_t tickBefore = 0;
+  std::int32_t tickAfter = 0;
+  std::int32_t requestedTick = 0;
+  // The signed distance actually achieved. Zero means the note could not move at all: the nearest
+  // expressible position was the one it was already at.
+  std::int32_t movedTicks = 0;
+  // The events that had to move with the note (the control events that shared its tick), and how many.
+  std::size_t carriedEvents = 0;
+};
+
+/// Move a note's START to `newTick`, keeping the rest of the track's timeline exactly where it was.
+///
+/// WHY THIS IS A DELTA REDISTRIBUTION AND NOT A TICK ASSIGNMENT.
+///
+/// In AKAO VERSION_1_0 a note byte IS its duration: the byte is `pitchClass * 11 + deltaIndex`, and the
+/// delta comes from a fixed ELEVEN-entry table (192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4). Every event's
+/// tick is the running sum of those deltas. So a note cannot simply be given a new tick; its time has to
+/// come from somewhere and go somewhere. This moves the note's start by taking time from the event
+/// BEFORE it and giving that exact amount to the note, which leaves the total - and therefore every
+/// later event's tick - unchanged. That is the same invariant `insertNote` and `deleteNote` hold, and
+/// for the same reason: an edit that retimes the rest of the track is not a move, it is a rewrite.
+///
+/// WHAT THAT COSTS, STATED PLAINLY. Only the eleven table values are expressible, so an arbitrary drag
+/// distance cannot always be honoured. This SNAPS to the nearest expressible distance and reports the
+/// result in `movedTicks` and `tickAfter` rather than refusing or rounding silently - a caller that
+/// wants to know whether the pointer landed where the user aimed reads those two fields and compares.
+/// A move whose nearest expressible distance is ZERO changes nothing and is still reported as OK, with
+/// `movedTicks == 0`: the note stays where it is, which is the truth.
+///
+/// THE NOTE'S SOUNDING LENGTH IS PRESERVED. The delta index changes (that is the movement) but the
+/// duration adjustment the decoder applied - slur, legato, or a FixedDuration overwrite - is measured
+/// from the note as decoded and re-applied, exactly as `setNoteDuration` does, so a move cannot
+/// silently re-articulate a note.
+///
+/// THE NOTE'S OWN CONTROL EVENTS TRAVEL WITH IT. A volume, pan or envelope cue written on the same tick
+/// as the note is part of that note's attack; leaving it behind would move a note out from under its own
+/// expression. Every event that shares the note's tick and does not itself advance time is carried along
+/// and reported in `carriedEvents`.
+///
+/// REFUSALS, each for a reason rather than for safety in general:
+///   * the event is not a note - `Code::UnknownOpcode`;
+///   * there is no preceding event that advances time, so the note is already at tick 0 and there is
+///     nowhere for the time to come from - `Code::UnsupportedValue`;
+///   * the track carries a taken branch or a counted loop, because those address the stream by BYTE
+///     OFFSET and this edit reorders bytes - `Code::UnsupportedValue`. That is a real limitation and it
+///     is reported rather than worked around: moving a note inside a loop body would silently break the
+///     loop's own bound.
+[[nodiscard]] Result<NoteMove> moveNoteStart(Sequence& seq, std::size_t track,
+                                             std::size_t eventIndex, std::int32_t newTick);
+
 // Move a note to ANY key, crossing octaves when it has to.
 //
 // `setNoteKey` is limited to the note's current octave because a note byte stores only a pitch class

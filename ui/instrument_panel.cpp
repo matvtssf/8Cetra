@@ -372,15 +372,39 @@ void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
   updateSummary();
 }
 
+namespace {
+
+// THE NAME TO SHOW FOR A BANK ARTICULATION: the BANK's own when it carries one, otherwise the model's.
+//
+// The model's sample names come from the FF7 name catalog looked up BY INDEX, so a bank whose articulations
+// are not FF7 programs gets FF7's names for them - with Replace Soundbank, FF4's strings (articulation 0)
+// was shown as "Sine Wave Mid", FF7 program 0's name. `AkaoBank::nameForArticulation` returns empty for a
+// bank that carries no names, so this falls back rather than replacing one wrong name with another.
+//
+// ONE FUNCTION, because the sample list and the Name field describe the same sample and must not disagree.
+// They did for exactly one build - the list fixed, the field not - which is how this was caught.
+std::string displayedSampleName(const akseq::play::AkaoBank* bank, std::size_t index,
+                                const std::string& modelName) {
+  if (bank != nullptr) {
+    const std::string bankName = bank->nameForArticulation(index);
+    if (!bankName.empty()) return bankName;
+  }
+  return modelName;
+}
+
+}  // namespace
+
 void InstrumentPanel::pushSampleList() {
   if (sampleView_ == nullptr) return;
   std::vector<SampleViewPane::Entry> entries;
   entries.reserve(model_.samples.size());
-  for (const auto& sample : model_.samples) {
+  for (std::size_t i = 0; i < model_.samples.size(); ++i) {
+    const auto& sample = model_.samples[i];
+    const std::string name = displayedSampleName(bank_, i, sample.name);
     // The same row format the panel's own instrument list uses (a zero-padded id, then the name), so the
     // two lists read as one vocabulary rather than two.
     QString label = QStringLiteral("%1").arg(sample.id, 3, 10, QLatin1Char('0'));
-    if (!sample.name.empty()) label += QStringLiteral("  %1").arg(QString::fromStdString(sample.name));
+    if (!name.empty()) label += QStringLiteral("  %1").arg(QString::fromStdString(name));
     // The hardware numbers travel as the row's TOOLTIP. They used to be a "Sample Details" block in this
     // pane (docs/19 item 5 removes it: "it's basically just a repeat of what's in the Samples tab"), but the
     // numbers themselves are read from the bank rather than inferred, so they stay reachable on hover.
@@ -586,7 +610,8 @@ void InstrumentPanel::showSample(int id) {
   currentSampleId_ = id;
 
   loading_ = true;
-  name_->setText(QString::fromStdString(sample->name));
+  name_->setText(QString::fromStdString(displayedSampleName(
+      bank_, static_cast<std::size_t>(sample->id < 0 ? 0 : sample->id), sample->name)));
   source_->setText(QString::fromStdString(sample->source));
   gmPatch_->setValue(sample->generalMidiPatch);
   loading_ = false;

@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
   // project rule (AGENTS.md 4). Names the dialog, saves `<dir>\<name>.png`, then exits.
   QCommandLineOption shotDialogOption(QStringLiteral("shot-dialog"),
                                       QStringLiteral("Show the named dialog, save its PNG, then exit.")
-                                          + QStringLiteral(" One of: open, tempo, meter."),
+                                          + QStringLiteral(" One of: open, tempo, meter, reverb, map."),
                                       QStringLiteral("name"));
   parser.addOption(shotDialogOption);
   parser.addOption(QCommandLineOption(
@@ -136,6 +136,14 @@ int main(int argc, char** argv) {
                                                "3 Sequencer, 4 MML, 5 Samples)."),
                                 QStringLiteral("n"));
   parser.addOption(railOption);
+  QCommandLineOption zoomOption(QStringLiteral("zoom"),
+                                QStringLiteral("Zoom the shared axis by this factor, for a headless check."),
+                                QStringLiteral("factor"));
+  parser.addOption(zoomOption);
+  QCommandLineOption scrollOption(QStringLiteral("scroll"),
+                                  QStringLiteral("Scroll the timeline to this x, for a headless check."),
+                                  QStringLiteral("x"));
+  parser.addOption(scrollOption);
   QCommandLineOption newSongOption(
       QStringLiteral("new-song"),
       QStringLiteral("Create a new song: <driver>:<tracks>, e.g. ff7:16. For a headless check."),
@@ -152,6 +160,11 @@ int main(int argc, char** argv) {
       QStringLiteral("Quit after this many milliseconds (for a smoke test)."),
       QStringLiteral("ms"));
   parser.addOption(exitAfterOption);
+  // Open the Nth song in the folder partway through the run, as if it had been clicked in the sidebar.
+  QCommandLineOption songSwitchOption(QStringLiteral("song"),
+                                      QStringLiteral("Open the Nth song in the folder at 900ms (for checks)."),
+                                      QStringLiteral("n"));
+  parser.addOption(songSwitchOption);
   parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
   parser.process(app);
 
@@ -240,12 +253,48 @@ int main(int argc, char** argv) {
 
   window.show();
 
+  if (parser.isSet(QStringLiteral("width")) || parser.isSet(QStringLiteral("height"))) {
+    const int w = parser.value(QStringLiteral("width")).toInt();
+    const int h = parser.value(QStringLiteral("height")).toInt();
+    window.resize(w > 0 ? w : window.width(), h > 0 ? h : window.height());
+  }
+
   // A smoke test that launches the GUI must be able to end it. Without this the app runs until the window
   // is closed, which is correct for a user and fatal for a script.
+  // WHERE EVERY EXIT LANDS. `app.exit()` never runs `closeEvent`, so a run using any of the check flags quit
+  // straight past the settings write — which is how a `--screenshot` run came to leave no settings file while an
+  // identical run without it did. `--exit-after` was fixed for this once and the other seven call sites were
+  // missed.
+  //
+  // Declared BEFORE the timers that use it: an inner lambda cannot see a local declared after it.
+  //
+  // `close()` runs the normal teardown; `exit()` after it is the backstop for an event loop still spinning.
+  auto quitCleanly = [&app, &window](int code) {
+    window.close();
+    app.exit(code);
+  };
+
+  // A SONG CHANGE, mid-session: what the user means by "persisting between different song loads". Loaded 900ms
+  // in, after the first song has settled, so the scale handling sees a real session rather than a cold start.
+  if (const int songIndex = parser.value(QStringLiteral("song")).toInt(); parser.isSet(QStringLiteral("song"))) {
+    QTimer::singleShot(900, &window, [&window, &app, songIndex, &quitCleanly]() {
+      const bool ok = window.openSongByIndexForCheck(songIndex);
+      std::printf("songSwitch %d: %s | scale=%.6f fit=%d\n", songIndex, ok ? "opened" : "FAILED to open",
+                  window.scaleForCheck(), window.scaleIsFitForCheck() ? 1 : 0);
+      std::fflush(stdout);
+      if (!ok) quitCleanly(1);
+    });
+  }
+
   if (parser.isSet(exitAfterOption)) {
     bool ok = false;
     const int ms = parser.value(exitAfterOption).toInt(&ok);
-    QTimer::singleShot(ok && ms > 0 ? ms : 2500, &app, [&app]() { app.quit(); });
+    QTimer::singleShot(ok && ms > 0 ? ms : 2500, &app, [&app, &window, &quitCleanly]() {
+      // CLOSE THE WINDOW FIRST, then quit. `app.quit()` alone skips `closeEvent`, so anything a widget does
+      // on the way out — the view settings, now — was skipped by the very flag meant to exercise teardown.
+      // `close()` runs the normal path; the `quit()` after it is a backstop in case a handler refuses.
+      quitCleanly(0);
+    });
   }
 
   // One-shot geometry report. Layout bugs in a widget tree are hard to read off a screenshot, and a
@@ -279,6 +328,18 @@ int main(int argc, char** argv) {
   if (parser.isSet(playOption)) {
     QTimer::singleShot(800, [&window]() { window.startPlaybackForCheck(); });
   }
+  if (parser.isSet(zoomOption)) {
+    bool ok = false;
+    const double factor = parser.value(zoomOption).toDouble(&ok);
+    if (ok && factor > 0.0) {
+      QTimer::singleShot(900, [&window, factor]() { window.hZoomForCheck(factor); });
+    }
+  }
+  if (parser.isSet(scrollOption)) {
+    bool ok = false;
+    const int x = parser.value(scrollOption).toInt(&ok);
+    if (ok) QTimer::singleShot(900, [&window, x]() { window.hScrollForCheck(x); });
+  }
   if (parser.isSet(trackOption)) {
     bool ok = false;
     const int n = parser.value(trackOption).toInt(&ok);
@@ -298,7 +359,7 @@ int main(int argc, char** argv) {
   }
 
   if (parser.isSet(spanOption)) {
-    QTimer::singleShot(900, [&window, &app]() {
+    QTimer::singleShot(900, [&window, &app, &quitCleanly]() {
       // THE EXIT CODE USED TO BE A HARD 0, and that turned this flag into a liar: on 101 The Prelude the
       // report ends "FAIL: spans overlap within a track" and the process still exited 0, so no script could
       // see it. The defect it hid is real - 1143 mutually overlapping spans in one track - and it went
@@ -311,36 +372,36 @@ int main(int argc, char** argv) {
         std::printf("%s\n", line.c_str());
       }
       std::fflush(stdout);
-      app.exit(ok ? 0 : 1);
+      quitCleanly(ok ? 0 : 1);
     });
   }
 
   if (parser.isSet(mmlClickOption)) {
-    QTimer::singleShot(900, [&window, &app]() {
+    QTimer::singleShot(900, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.mmlClickReport()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("%s\n", line.c_str());
       }
       std::fflush(stdout);
-      app.exit(ok ? 0 : 1);
+      quitCleanly(ok ? 0 : 1);
     });
   }
 
   if (parser.isSet(transportOption)) {
-    QTimer::singleShot(700, [&window, &app]() {
+    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.transportSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("%s\n", line.c_str());
       }
       std::fflush(stdout);
-      app.exit(ok ? 0 : 1);
+      quitCleanly(ok ? 0 : 1);
     });
   }
 
   if (parser.isSet(stringsOption)) {
-    QTimer::singleShot(800, [&window, &app]() {
+    QTimer::singleShot(800, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.uiStringsReport()) {
         if (line.find("UNRESOLVED") != std::string::npos || line.find("FAIL") != std::string::npos) {
@@ -349,7 +410,7 @@ int main(int argc, char** argv) {
         std::printf("%s\n", line.c_str());
       }
       std::fflush(stdout);
-      app.exit(ok ? 0 : 1);
+      quitCleanly(ok ? 0 : 1);
     });
   }
 
@@ -359,13 +420,13 @@ int main(int argc, char** argv) {
     const QString path = parser.value(shotOption);
     bool ok = false;
     const int delayMs = parser.value(shotDelayOption).toInt(&ok);
-    QTimer::singleShot(ok && delayMs > 0 ? delayMs : 1500, &window, [&window, &app, path]() {
+    QTimer::singleShot(ok && delayMs > 0 ? delayMs : 1500, &window, [&window, &app, path, &quitCleanly]() {
       const QPixmap shot = window.grab();
       const bool saved = !shot.isNull() && shot.save(path, "PNG");
       std::printf("screenshot %s: %s (%dx%d)\n", saved ? "saved" : "FAILED", path.toUtf8().constData(),
                   shot.width(), shot.height());
       std::fflush(stdout);
-      app.exit(saved ? 0 : 1);
+      quitCleanly(saved ? 0 : 1);
     });
   }
 
@@ -395,20 +456,20 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
       }
     });
-    QTimer::singleShot(1800, &window, [&app, path]() {
+    QTimer::singleShot(1800, &window, [&app, path, &quitCleanly]() {
       const QPixmap shot = dialogHolder != nullptr ? dialogHolder->grab() : QPixmap();
       const bool saved = !shot.isNull() && shot.save(path, "PNG");
       std::printf("dialog shot %s: %s (%dx%d)\n", saved ? "saved" : "FAILED",
                   path.toUtf8().constData(), shot.width(), shot.height());
       std::fflush(stdout);
-      app.exit(saved ? 0 : 1);
+      quitCleanly(saved ? 0 : 1);
     });
   }
 
   // The UI self-test walks the rail and exits with a status a script can read. It needs a laid-out window
   // to be meaningful, so it waits for the first show before walking.
   if (parser.isSet(uiTestOption)) {
-    QTimer::singleShot(900, [&window, &app]() {
+    QTimer::singleShot(900, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.uiSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
@@ -416,11 +477,11 @@ int main(int argc, char** argv) {
       }
       std::printf("ui self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
-      app.exit(ok ? 0 : 1);
+      quitCleanly(ok ? 0 : 1);
     });
   }
   if (parser.isSet(editTestOption)) {
-    QTimer::singleShot(900, [&window, &app]() {
+    QTimer::singleShot(900, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.editSelfTest()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
@@ -428,7 +489,7 @@ int main(int argc, char** argv) {
       }
       std::printf("edit self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
-      app.exit(ok ? 0 : 1);
+      quitCleanly(ok ? 0 : 1);
     });
   }
 

@@ -337,11 +337,18 @@ struct SnesConvertOptions {
   bool convertSwellsToExpressionFade = true;
   // PSX SPU reverb preset written into the sequence header when `deriveReverbFromEcho` is false.
   int reverbType = 7;
-  // THE USER'S "REPLACE SOUNDBANK" BUTTON, carried here so the intent survives the conversion rather
-  // than being a flag the shell reads and drops. It does NOT change the conversion: the bank is chosen
-  // at PLAYBACK time (`play::buildFf4BankForImport` + `Playback::load`), because a bank is a sample set
-  // and the sequence does not contain one. What it does here is state the intent in the diagnostics, and
-  // it is the flag the shell consults to decide which bank to hand the Player.
+  // THE USER'S "REPLACE SOUNDBANK" BUTTON, carried here because it CHANGES THE CONVERSION and not only
+  // the playback. The bank itself is still chosen at playback time (`play::buildFf4BankForImport` +
+  // `Playback::load`), because a bank is a sample set and the sequence does not contain one - but which
+  // bank plays decides what a `ProgramChange` SELECTS, so the converter has to write the right numbers:
+  //
+  //   false (the mapped mode) - the FF7 program the mapping chose, resolved against the FF7 bank;
+  //   true  (Replace Soundbank) - the FF4 SAMPLE ID, resolved against the FF4 bank's own program map.
+  //
+  // This field used to be diagnostic-only, and the sentence here used to read "It does NOT change the
+  // conversion". That was the defect behind the user's "wrong samples play": the FF4 bank indexes its
+  // articulations by sample id, so an FF7 program number selected a different instrument entirely
+  // (measured: FF7 program 42 -> `42 % 22` -> a one-shot timbale in place of the looped strings).
   bool replaceSoundbank = false;
   // DERIVE THE REVERB PRESET FROM THE SONG'S OWN ECHO. When true (the default) `reverbType` is chosen by
   // `ff4EchoToPsx` from `echoDelayMs`; when false, `reverbType` above is used as given. True by default

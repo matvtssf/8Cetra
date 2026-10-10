@@ -65,6 +65,8 @@ struct SongLayoutOptions {
   int rulerHeight = 22;
   int blockWidth = 1180;  // the whole song, squeezed into this many pixels
   int blockInset = 6;     // padding between the label column and the block
+  // Diagnostic: how the ruler was built, for the geometry report.
+  std::string rulerNote;
 };
 
 struct SongLayout {

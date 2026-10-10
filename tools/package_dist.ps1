@@ -31,7 +31,11 @@ param(
     # Skip zipping; leave the verified folder only.
     [switch]$NoZip,
     # Skip the rebuild; package whatever exe is already in the build tree.
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    # With -NoBuild, the source fingerprint the EXISTING exe was built from. Required to keep the
+    # artifact's provenance honest: repackaging a binary without rebuilding must not claim the current
+    # sources, because the current sources may not even compile (they did not, on 2026-10-09).
+    [string]$SourceFingerprint
 )
 
 $ErrorActionPreference = 'Stop'
@@ -123,8 +127,38 @@ if (-not $NoBuild) {
               'Re-run when the tree is quiet, or package a fixed commit.')
     }
     Write-Host 'package_dist: sources stable across the build'
+
+    # Record what produced this binary IN THE BUILD TREE, beside the exe. Without this, repackaging an
+    # existing exe (-NoBuild) has to guess its provenance from the CURRENT commit and clock, which is how
+    # a repackage came to describe a 01:07 binary as built at 08:25 from a commit that landed afterwards.
+    # The sidecar is the only durable record of which source state a binary came from.
+    $provPath = Join-Path $build 'akseq-build-provenance.json'
+    $prov = [ordered]@{
+        builtAtLocal  = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+        builtAtUtc    = (Get-Date).ToUniversalTime().ToString('o')
+        commit        = $gitSha
+        commitShort   = $gitShort
+        commitDate    = $gitDate
+        workingTreeDirty = $gitDirty
+        sourceHash    = $before.Hash
+        sourceCount   = $before.Count
+    }
+    $prov | ConvertTo-Json | Set-Content -LiteralPath $provPath -Encoding UTF8
+    Write-Host "  provenance recorded: $provPath"
 } else {
     Step "Skipping the rebuild (-NoBuild); using the exe already in $BuildDir"
+    # Prefer the sidecar written at build time: it, not the current checkout, says what this exe IS.
+    $provPath = Join-Path $build 'akseq-build-provenance.json'
+    if (Test-Path -LiteralPath $provPath) {
+        $prov = Get-Content -LiteralPath $provPath -Raw | ConvertFrom-Json
+        Write-Host "  using build provenance recorded $($prov.builtAtLocal)"
+    } elseif ($SourceFingerprint) {
+        Fail ('-NoBuild found no akseq-build-provenance.json beside the exe. Pass -SourceFingerprint ' +
+              'AND expect the commit/time lines to describe the current checkout, not the binary. ' +
+              'Better: rebuild.')
+    } else {
+        Fail ('-NoBuild needs ' + $provPath + ' (written by the last build), or -SourceFingerprint.')
+    }
 }
 
 if (-not (Test-Path -LiteralPath $srcExe)) { Fail "no executable at $srcExe" }
@@ -133,10 +167,25 @@ if (-not (Test-Path -LiteralPath $srcExe)) { Fail "no executable at $srcExe" }
 # Recorded in the README rather than in PE version resources: the app has no version-resource step at
 # all today, and inventing one here would put build metadata in a place nothing else maintains. The
 # commit is what a bug report needs, and it is written where a tester will find it.
-$gitSha   = (git -C $repo rev-parse HEAD 2>$null)
-$gitShort = (git -C $repo rev-parse --short HEAD 2>$null)
-$gitDirty = [bool](git -C $repo status --porcelain 2>$null)
-$gitDate  = (git -C $repo log -1 --format=%cI 2>$null)
+#
+# When a build just ran, $prov describes it. On -NoBuild, $prov came from the sidecar and describes the
+# BINARY, which is the whole point: the README must say where this exe came from, not where the checkout
+# happens to be now.
+if ($prov) {
+    $gitSha   = $prov.commit
+    $gitShort = $prov.commitShort
+    $gitDirty = [bool]$prov.workingTreeDirty
+    $gitDate  = $prov.commitDate
+    $builtLocal = $prov.builtAtLocal
+    $srcNote  = "$($prov.sourceHash) over $($prov.sourceCount) source files"
+} else {
+    $gitSha   = (git -C $repo rev-parse HEAD 2>$null)
+    $gitShort = (git -C $repo rev-parse --short HEAD 2>$null)
+    $gitDirty = [bool](git -C $repo status --porcelain 2>$null)
+    $gitDate  = (git -C $repo log -1 --format=%cI 2>$null)
+    $builtLocal = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+    $srcNote  = '(not rebuilt)'
+}
 if (-not $gitSha) { $gitShort = 'unknown'; $gitDirty = $false }
 
 # --- 3. stage the package ------------------------------------------------------------------------
@@ -207,10 +256,11 @@ foreach ($dll in 'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll', 'vcruntime1
 $crtVersion = (Get-Item -LiteralPath (Join-Path $crtSrc 'msvcp140.dll')).VersionInfo.FileVersion
 
 # --- 6. README -----------------------------------------------------------------------------------
+# Built time, commit and source fingerprint were all decided in step 2 - from the provenance sidecar
+# when repackaging, from the live build otherwise. They are NOT re-derived here: doing that is what let
+# a repackage restamp a 01:07 binary with the current clock and a later commit.
 Step 'Writing README-FIRST.txt'
-$builtLocal = (Get-Date).ToString('yyyy-MM-dd HH:mm')
 $dirtyNote = if ($gitDirty) { " (plus uncommitted changes in the working tree)" } else { '' }
-$srcNote = if ($before) { "$($before.Hash) over $($before.Count) source files" } else { '(not rebuilt)' }
 $readme = @"
 8Cetra - test build
 ===================
@@ -230,7 +280,7 @@ WHAT THIS BUILD IS
   Built   $builtLocal
   Commit  $gitShort$dirtyNote
   Commit date  $gitDate
-  Tree    $gitSha
+  Commit id    $gitSha
   Sources $srcNote
 
   THIS IS A PREVIEW, NOT A RELEASE. The application is under active development and parts of it are
@@ -270,8 +320,11 @@ FINDING YOUR WAY AROUND
       N snap   M mute   S solo   L loop   F4 modulation   Ctrl+Z / Ctrl+Y undo / redo
       Ins / Del insert / delete a note      +/- transpose      Home / End start / end
 
-  Your window size, language and last folder persist to %APPDATA%\8Cetra\settings.txt.
-  To start over from defaults, close the app and delete that file.
+  Your language and last-used folder persist to %APPDATA%\8Cetra\settings.txt; delete that file to
+  start over from defaults. Window size is NOT persisted yet - the app has no geometry restore, so it
+  opens at its default size every launch. (An earlier version of this file claimed window size was
+  saved. It never was; a verifier checked the settings writer and found one caller, the language
+  switch, and no saveGeometry/restoreGeometry anywhere.)
 
 WHAT IS IN THE BOX
   $ExeName        the application
@@ -282,9 +335,10 @@ WHAT IS IN THE BOX
   vcruntime140.dll
   vcruntime140_1.dll
   platforms\          qwindows.dll - the Windows platform plugin; without it the app cannot start
-  styles\  imageformats\  iconengines\  generic\  tls\
-                      Qt plugins (window style, PNG/JPEG/SVG images, SVG icons)
-  third-party\        Qt 6.9.3 and Qt Creator notices
+  styles\  imageformats\  iconengines\  generic\  tls\  networkinformation\
+                      Qt plugins (window style, PNG/JPEG/SVG images, SVG icons, touch input, TLS,
+                      and the network-list interface qnetworklistmanager.dll)
+  third-party\        Qt 6.9.3 licensing notice (SPDX identifiers and links)
 
 TROUBLESHOOTING
   "Qt platform plugin could not be initialized"

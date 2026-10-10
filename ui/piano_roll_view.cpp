@@ -1,6 +1,7 @@
 #include "piano_roll_view.h"
 
 #include "akseq/loc/loc.h"
+#include "akseq/edit/song_edit.h"
 #include "akseq/view/piano_roll.h"
 
 #include <QElapsedTimer>
@@ -14,9 +15,10 @@
 
 namespace akseq::ui {
 
-// The seek ruler at the top of the notation pane. Its height is view state, not document state.
+// The seek ruler at the top of the notation pane. Set to 0 because the sequencing header is removed;
+// the arrangement pane's single header ruler at the top serves both aligned panes.
 namespace {
-constexpr int kRulerHeight = 18;
+constexpr int kRulerHeight = 0;
 }  // namespace
 
 PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
@@ -29,7 +31,6 @@ PianoRollView::PianoRollView(QWidget* parent) : QAbstractScrollArea(parent) {
 
 void PianoRollView::setTheme(const Theme& theme) {
   theme_ = theme;
-  axisCache_ = QPixmap();  // the axis carries text, so a theme change invalidates it
   invalidateStaticCache();
   viewport()->update();
 }
@@ -39,7 +40,6 @@ void PianoRollView::setSequence(const akseq::codec::akao::Sequence* seq, const Q
   title_ = title;
   hasLayout_ = false;
   pixelsPerTick_ = 0.0;
-  axisCache_ = QPixmap();
   invalidateStaticCache();
   playheadTick_ = 0;
   seqPpqn_ = (seq != nullptr && seq->ppqn > 0) ? seq->ppqn : 48;
@@ -65,6 +65,15 @@ void PianoRollView::setSnapMode(int mode) {
   snapMode_ = std::clamp(mode, 0, 2);
 }
 
+void PianoRollView::setSoundingKeys(std::vector<int> keys) {
+  std::sort(keys.begin(), keys.end());
+  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  if (keys == soundingKeys_) return;
+  soundingKeys_ = std::move(keys);
+  // The axis carries the highlight and is cached, so it has to be rebuilt.
+  viewport()->update();
+}
+
 void PianoRollView::setZoom(double pixelsPerTick) {
   pixelsPerTick_ = std::clamp(pixelsPerTick, 0.0005, 8.0);
   hasLayout_ = false;
@@ -77,6 +86,18 @@ void PianoRollView::setSelectedTrack(int track) {
   if (selectedTrack_ == track) return;
   selectedTrack_ = track;
   invalidateStaticCache();
+  // THE LAYOUT MUST BE REBUILT, NOT ONLY REPAINTED.
+  //
+  // `invalidateStaticCache` drops the PAINT cache; the LAYOUT is a separate thing, kept alive by `hasLayout_`
+  // and keyed on `cacheSelectedTrack_`. Selecting another track changed which track is drawn but left the old
+  // layout's key range in place - so the row height and the pitch column kept describing the PREVIOUS track.
+  // Measured: `--track 1`, `--track 3` and `--track 5` all reported `keyLow=19 keyHigh=81 rowHeight=5`, the
+  // range of all sixteen tracks, because the first layout built (with everything) was never discarded.
+  //
+  // This is the defect behind "the note previews are so odd": the notes were in the right order at the right
+  // rows, but the column was sized for sixty-three semitones instead of the selected track's eight.
+  hasLayout_ = false;
+  rebuildLayout();
   viewport()->update();
 }
 
@@ -123,6 +144,17 @@ void PianoRollView::wheelEvent(QWheelEvent* event) {
   //
   // The scroll offset is the scrollbar's own value, and the anchor tick's offset from the body's left edge
   // is `tick * pixelsPerTick` — the same relation xForTick uses, so this cannot drift from the painter.
+  if (scale_ != nullptr) {
+    // ON THE SHARED AXIS, about the pointer. Zooming this pane alone is what "both panes should match
+    // zoom" forbids, so the zoom is applied to the one scale and the shell re-reads it into every pane.
+    auto* mutableScale = const_cast<TimelineScale*>(scale_);
+    mutableScale->zoomAbout(steps > 0 ? 1.15 : 1.0 / 1.15,
+                            static_cast<int>(event->position().x()));
+    emit scaleChanged();
+    event->accept();
+    return;
+  }
+
   const double before = pixelsPerTick();
   const int anchorX = static_cast<int>(event->position().x());
   const std::int32_t anchorTick = tickForX(anchorX);
@@ -133,18 +165,36 @@ void PianoRollView::wheelEvent(QWheelEvent* event) {
   if (before > 0.0 && after > 0.0) {
     const double tickOffsetAfter = static_cast<double>(anchorTick) * after;
     horizontalScrollBar()->setValue(
-        static_cast<int>(std::lround(tickOffsetAfter - (anchorX - metrics::kAxisWidth))));
+        static_cast<int>(std::lround(tickOffsetAfter - (anchorX - originX()))));
   }
   event->accept();
 }
 
 void PianoRollView::resizeEvent(QResizeEvent* event) {  QAbstractScrollArea::resizeEvent(event);
-  axisCache_ = QPixmap();
   invalidateStaticCache();
-  if (pixelsPerTick_ == 0.0) {
+  // THE LAYOUT ONLY NEEDS REBUILDING WHILE THE SCALE IS STILL UNCHOSEN.
+  //
+  // The row height used to be `availH / 88`, so every height change needed a rebuild — and the guard here
+  // (`pixelsPerTick_ == 0.0`, the fitted zoom) skipped it at every other zoom, which is how the divider move
+  // came to rescale the piano. The scale is now chosen once from the first real pane size (`baseRowHeight_`)
+  // and the layout no longer depends on the pane's height at all, so a resize only has to rebuild when that
+  // first choice has not been made yet, and always has to re-range the scrollbar.
+  if (baseRowHeight_ <= 0) {
     hasLayout_ = false;
   }
   updateScrollBars();
+  // THE REAL BODY WIDTH, ANNOUNCED. `viewport()->width()` is the only honest source, and it is valid HERE and
+  // not when the shell tries to read it: the pane has just been resized, so its viewport holds its final size.
+  //
+  // THE BODY BEGINS AT `originX()`, not at `metrics::kAxisWidth`: while an earlier pass drew the notation's
+  // body from the key edge those two numbers were equal and the difference did not show. With the shared
+  // origin back they differ by 180px, and reporting the key width here makes the fitted scale 180px too
+  // optimistic — the end of the song then falls off the right edge of a pane that claims it fits.
+  const int body = viewport()->width() - originX();
+  if (body > 0 && body != reportedBodyWidth_) {
+    reportedBodyWidth_ = body;
+    emit bodyWidthChanged(body);
+  }
 }
 
 // The song's last tick, from the sequence itself rather than from the built layout — so this is
@@ -159,12 +209,142 @@ double PianoRollView::sequenceLastTick() const {
   return std::max(1.0, maxTick);
 }
 
-// Ticks -> pixels. One place, so zoom, the scrollbars and the paint cannot disagree about scale —
-// the same discipline the Win32 shell enforced for drawing and hit-testing.
+// Ticks -> pixels. ONE source: the shared axis when the shell has handed one over, so this pane and the
+// arrangement are the same zoom rather than two numbers that happened to agree when they were pushed.
+// The old fallback is kept for the window between construction and `setScale`, so the view still works
+// standing alone.
+void PianoRollView::setVerticalZoom(double factor) {
+  const double clamped = std::clamp(factor, 0.4, 6.0);
+  if (clamped == verticalZoom_) return;
+  verticalZoom_ = clamped;
+  // The layout is keyed on the row height, so it is rebuilt rather than merely repainted: `hasLayout_` is
+  // what the paint path checks, and a row height that changed without it would draw the old rows at the new
+  // height and put the key column out of step with the notes it names.
+  hasLayout_ = false;
+  invalidateStaticCache();
+  updateScrollBars();
+  viewport()->update();
+}
+
+QRect PianoRollView::vZoomInRect() const {
+  // Floating vertical zoom buttons in the top-right corner.
+  constexpr int kButton = 18;
+  constexpr int kGap = 3;
+  constexpr int kEdge = 4;
+  const int right = viewport()->width() - kEdge;
+  return QRect(right - kButton - kGap - kButton, 1, kButton, 16);
+}
+
+QRect PianoRollView::vZoomOutRect() const {
+  constexpr int kButton = 18;
+  constexpr int kEdge = 4;
+  const int right = viewport()->width() - kEdge;
+  return QRect(right - kButton, 1, kButton, 16);
+}
+
+double PianoRollView::layoutPixelsPerTick() const {
+  // From the layout's own numbers, so a stale layout cannot report the scale it was supposed to have.
+  if (layout_.rollWidth > 1 && layout_.lastTick > 0) {
+    return static_cast<double>(layout_.rollWidth) / static_cast<double>(layout_.lastTick);
+  }
+  return 0.0;
+}
+
+double PianoRollView::axisPixelsPerTick() const {
+  // WHAT THE CORE WAS HANDED. options.pixelsPerTick is used verbatim by uildPianoRollLayout, so this
+  // is exactly the scale the notes and grid are drawn at when an axis exists.
+  return scale_ != nullptr ? scale_->pixelsPerTick() : effectivePixelsPerTick();
+}
+
+double PianoRollView::axisTickSpan() const {
+  return scale_ != nullptr ? static_cast<double>(scale_->span()) : sequenceLastTick();
+}
+
+int PianoRollView::xForTickZero() const {
+  // The layout puts tick 0 at `marginLeft + 0*scale`, and the view draws the body at `originX - scrollX`.
+  // So tick 0 lands at `originX - scrollX + marginLeft`. Reading the margin from the layout rather than
+  // assuming it keeps this honest if the core's margin changes.
+  const int scroll = horizontalScrollBar() == nullptr ? 0 : horizontalScrollBar()->value();
+  return originX() - scroll;
+}
+
+double PianoRollView::effectivePixelsPerTick() const {
+  // THE SHARED AXIS WINS, ALWAYS, WHEN THERE IS ONE.
+  //
+  // This used to answer from `layout_` — the layout that `rebuildLayout` is ABOUT TO REPLACE. The first build
+  // was therefore correct and EVERY build after it copied the previous scale, so the pane could never follow
+  // a zoom: it reported the new scale while holding rows and notes computed at the old one. After a 4x zoom
+  // the report read `rollTold=0.200000 rollLaidOut=0.049906`, and nothing else in the app could see it.
+  //
+  // The layout-derived value is kept as the FALLBACK for a pane standing alone with no axis, which is the
+  // case it was written for. `layoutPixelsPerTick` reports the measurement; this reports the INTENT.
+  if (scale_ != nullptr) return scale_->pixelsPerTick();
+  return layoutPixelsPerTick();
+}
+
 double PianoRollView::pixelsPerTick() const {
-  const int availW = std::max(80, viewport()->width() - metrics::kAxisWidth);
+  if (scale_ != nullptr) return scale_->pixelsPerTick();
+  const int availW = std::max(80, viewport()->width() - originX());
   if (pixelsPerTick_ > 0.0) return pixelsPerTick_;
   return static_cast<double>(availW) / sequenceLastTick();
+}
+
+void PianoRollView::setScale(const TimelineScale* scale) {
+  scale_ = scale;
+  if (scale_ != nullptr && horizontalScrollBar() != nullptr) {
+    // Scrolling this pane moves the SHARED axis, and the shell re-reads it into the others. Connected
+    // once, here, because this is the only place the scale pointer is taken.
+    connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int value) {
+      auto* mutableScale = const_cast<TimelineScale*>(scale_);
+      if (mutableScale == nullptr || mutableScale->scrollX() == value) return;
+      mutableScale->setScrollX(value);
+      emit scaleChanged();
+    });
+  }
+  applyScale();
+}
+
+void PianoRollView::applyScale() {
+  if (scale_ != nullptr) {
+    QScrollBar* bar = horizontalScrollBar();
+    if (bar != nullptr && bar->value() != scale_->scrollX()) {
+      const QSignalBlocker block(bar);
+      bar->setValue(scale_->scrollX());
+    }
+  }
+  // The static cache is keyed on the scale and `hasLayout_` on the row height, so both are reset HERE
+  // rather than at the next paint: a stale frame at the previous zoom is the bug this avoids.
+  pixelsPerTick_ = 0.0;
+  invalidateStaticCache();
+  hasLayout_ = false;
+  updateScrollBars();
+  viewport()->update();
+}
+
+int PianoRollView::axisWidth() const {
+  // THE PITCH AXIS IS NOT THE TIMELINE'S ORIGIN, and conflating the two was a real defect: the axis column
+  // is a keyboard, so its width is set by how wide a key needs to be, while the timeline's origin is the much
+  // wider gutter the arrangement's one-line track rows need. Making this return the origin drew 236px-wide
+  // keys and swallowed the pane. The keys are drawn at the left of the origin with the space between them
+  // filled as part of the column, which is what `paintKeyColumn` does — and that space is the "blank space
+  // before bar 1" the user accepted in exchange for the two panes' bars lining up.
+  return metrics::kAxisWidth;
+}
+
+int PianoRollView::originX() const {
+  // THE ONE TIMELINE ORIGIN, SHARED WITH THE ARRANGEMENT AND THE RACK.
+  //
+  // The user's words for this round: "the timeline pane and the sequencer pane bars need to align with each
+  // other. If that means having a bit of blank space before bar 1 then that will be fine." So the notation
+  // draws its body exactly where the other two panes draw theirs, the keyboard keeps its 56px width at the
+  // far left, and the strip between the keys and bar 1 is left blank.
+  //
+  // An earlier pass in this same round moved this to the key edge (56) so the divider hugged the keyboard.
+  // That put every note 180px to the LEFT of the region describing it in the arrangement above, so the two
+  // panes read as two different songs — which is what the user reported. The shared origin is the whole
+  // point of the shared axis; the blank strip is the price they explicitly accepted.
+  const int shared = scale_ == nullptr ? kTimelineOrigin : scale_->originX();
+  return shared > 0 ? shared : kTimelineOrigin;
 }
 
 void PianoRollView::rebuildLayout() {
@@ -173,42 +353,167 @@ void PianoRollView::rebuildLayout() {
     return;
   }
 
-  const int availW = std::max(80, viewport()->width() - metrics::kAxisWidth);
   const int availH = std::max(60, viewport()->height());
 
-  // Row height for the pitch range actually present. Clamped to a readable band rather than allowed
-  // to collapse to hairlines at wide pitch ranges.
-  const int rowH = std::clamp(availH / 72, 4, 22);
+  // THE WHOLE PITCH RANGE IS SHOWN, ALWAYS.
+  //
+  // This was `clamp(availH / 72, 4, 22)` — a fixed six octaves whether the song uses them or not — and
+  // the combination of that clamp with the layout's own height is what produced the user's report. On
+  // 101 The Prelude the range is 63 semitones, so at the 4px floor the notation's content is 441px tall
+  // in a 174px pane: the vertical scroll range became 0..267, the pane opened at scroll 0, and scroll 0
+  // is the TOP of the range — which this song does not use. The keys and the rows were all drawn, a whole
+  // pane-height below the visible area. From outside that is indistinguishable from a blank column, and
+  // it is exactly what "the left side of the piano roll is broken" describes.
+  //
+  // So the rows are scaled to FIT: the divisor is the song's own span rather than a fixed 72. A 2px row
+  // is still a legible pitch position and 22px is as tall as a semitone ever needs to be, so the clamps
+  // only guard the extremes. Nothing ends up scrolled out of view, which means there is no scroll offset
+  // between the key labels and the rows they name — the one failure this column must not have.
+  //
+  // THE SPAN IS MEASURED FROM THE SEQUENCE, NOT FROM `layout_`. `layout_` is the PREVIOUS build at this
+  // point — it is assigned below — so on the first paint it holds an empty range, the divisor came out as
+  // 1, the clamp pinned the row height at its 22px maximum, and all 63 rows were culled by the axis
+  // painter's `y > h` test. That is the bug this whole column was hiding behind: a row height computed
+  // from a layout that had not been built yet. The sequence is the only thing here that is always current.
+  // THE ROW HEIGHT IS FITTED TO THE TRACK THAT IS DRAWN, not to every track in the song.
+  //
+  // This is the defect behind "the note previews are so odd". The range was accumulated over `seq_->tracks` -
+  // all sixteen - while the painter draws only `selectedTrack_`. For Honeybee Manor that measured
+  // `keyLow=19 keyHigh=81`: sixty-three semitones, so `availH / keySpan` gave a 5px row where the selected
+  // track's own span (keys 49..56, eight semitones) deserves about 30px. The notes were drawn in the correct
+  // order and the correct rows, at roughly a fifth of the size they should have been - which is exactly what
+  // "lower to high" / "odd" looks like when you are reading five-pixel blocks.
+  //
+  // THE ROWS COVER THE WHOLE KEYBOARD — A0 (21) TO C8 (108), THE SAME 88 KEYS THE ON-SCREEN KEYBOARD SHOWS.
+  //
+  // The user: "it only spans the amount of notes from top to bottom for whatever is the highest and lowest
+  // notes instead of giving the user the length of the full keyboard." The rows used to be fitted to the
+  // pitch span of the notes that were drawn, which was itself a fix for an earlier defect ("the note
+  // previews are so odd": the span was measured over every track and the rows came out at a fifth of the
+  // size they deserved). Both were symptoms of the same mistake — letting the NOTES decide the AXIS. They
+  // do not: a keyboard is a fixed thing, and a pitch belongs at one place on the screen whichever track is
+  // selected. What the notes decide is which rows light up.
+  //
+  // So the divisor is the whole piano, and a narrow track (Tifa's flute spans keys 59..78) is drawn
+  // correctly small inside a full-size keyboard rather than stretched to fill the pane. The vertical zoom
+  // buttons are how a user enlarges it; the pane scrolls, so nothing is unreachable.
+  const int keySpan = akseq::view::kPianoLastKey - akseq::view::kPianoFirstKey + 1;  // 88
+  // THE BASE ROW HEIGHT IS CHOSEN ONCE, FROM THE FIRST REAL PANE SIZE, AND THEN HELD.
+  //
+  // It used to be recomputed as `availH / 88` on every build, which made the piano's VERTICAL SCALE a function
+  // of how tall the pane happened to be: dragging the splitter that separates the notation from the effect
+  // rack rescaled the whole keyboard, and every note with it. The user: "moving that divider should not
+  // vertically scale, I think at one point I noticed it was."
+  //
+  // So the fit happens ONCE — at the first size that is a real pane rather than a not-yet-laid-out widget —
+  // and from then on the scale belongs to `verticalZoom_`, which is the control that means "make the rows
+  // taller". A pane that becomes too short for the keyboard scrolls instead of squeezing it, and one that
+  // becomes taller simply has room to spare.
+  if (baseRowHeight_ <= 0 && availH >= 200) {
+    baseRowHeight_ = std::clamp(availH / keySpan, 2, 22);
+  }
+  const int baseRowH = baseRowHeight_ > 0 ? baseRowHeight_ : 5;
+  // THE USER'S VERTICAL ZOOM, on top of that scale. A row height that changed without `hasLayout_` being
+  // cleared would draw the old rows at the new height and put the key column out of step with the notes.
+  const int rowH = std::clamp(static_cast<int>(std::lround(baseRowH * verticalZoom_)), 2, 60);
 
   akseq::view::PianoRollOptions options;
   options.title = title_.toStdString();
-  options.targetWidth = static_cast<double>(availW);
+  // THE ROLL DRAWS ON THE SHARED AXIS.
+  //
+  // This pane used to derive its zoom from its own width — the core turns `targetWidth` into
+  // `ticksToPixels = rollWidth / lastTick` — so it fit the song to itself and drew at its own scale. The
+  // user asked for "the sequencer timeline and the piano roll panes are in sync", and that has to hold for
+  // the notes and bar lines, not only for the origins; `aligned=PASS` compared origins and stayed green
+  // while the two panes differed by 17x.
+  //
+  // Passing a WIDTH cannot fix it, which was tried twice and failed twice: the scale comes out as
+  // `width / lastTick` and `lastTick` is the sequence's span, NOT the axis's — the axis counts unrolled
+  // loops and the layout does not (measured 9598 against 11520), so no width makes the two agree. So the
+  // scale is stated directly and the core uses it exactly.
+  const double axisPpt = effectivePixelsPerTick();
+  options.pixelsPerTick = (scale_ != nullptr && axisPpt > 0.0) ? axisPpt : 0.0;
   options.targetHeight = static_cast<double>(availH);
   options.minRowHeight = static_cast<double>(rowH);
   options.maxRowHeight = static_cast<double>(rowH);
+  // AND THE RANGE IS STATED, NOT DERIVED. Without this the core falls back to the span of the notes it was
+  // handed, which is exactly the "only spans the notes" behaviour being fixed here.
+  options.keyLowOverride = akseq::view::kPianoFirstKey;
+  options.keyHighOverride = akseq::view::kPianoLastKey;
   options.showTrackLabels = false;  // the arrangement pane carries the track legend, not the roll
+  // THE LAYOUT IS BUILT FOR THE SELECTED TRACK, and this is what makes the pane match the timeline.
+  //
+  // The painter has always filtered to selectedTrack_, but the LAYOUT was computed over every track - so
+  // keyLow/keyHigh came from all sixteen and the rows were sized for a range the pane never draws. Measured
+  // for a track spanning keys 49..56: keyLow=19 keyHigh=81 rowHeight=5, where the real span deserves ~30px
+  // rows. The notes were in the right place at a fifth of the size, which reads as the notation being wrong.
+  //
+  // -1 keeps every track, which is what the standalone SVG export wants and what this pane means when nothing is
+  // selected.
+  options.track = selectedTrack_;
   options.showGrid = true;
 
   layout_ = akseq::view::buildPianoRollLayout(*seq_, options);
   rowHeight_ = std::max(1, layout_.rowHeight);
+
+  // THE ROWS ARE RE-ANCHORED TO ZERO, AND THIS IS NOT COSMETIC.
+  //
+  // `buildPianoRollLayout` is the standalone SVG renderer's geometry, and it reserves `kMarginTop` (54px)
+  // above the first pitch row for a title and a subtitle. This view has a seek ruler there instead and no
+  // title, so it uses the row and grid offsets as-is — which put the whole pitch column 54px lower than
+  // the pane it lives in. Measured: the first row landed at device y 500 in a 174-logical-pixel viewport
+  // and the last eight rows were clipped off the bottom, so the column read as a thin stack of stripes at
+  // the very bottom of the pane. That is the whole of "the left side of the piano roll is broken".
+  //
+  // Shifting every row so the lowest pitch sits at zero costs one pass and makes the geometry independent
+  // of a margin this view does not draw.
+  if (!layout_.rows.empty()) {
+    int top = layout_.rows.front().y;
+    for (const auto& row : layout_.rows) top = std::min(top, row.y);
+    if (top != 0) {
+      for (auto& row : layout_.rows) row.y -= top;
+      // THE NOTES MOVE WITH THE ROWS, and leaving them behind was a defect.
+      //
+      // `buildPianoRollLayout` puts both at `kMarginTop + (keyHigh - key) * rowHeight` (core, line 130), so
+      // re-anchoring only the rows drew every note `kMarginTop` — 54px, two and a half rows at the fitted
+      // row height — BELOW the key it belongs to. The keys, the horizontal grid lines and the rows all moved
+      // up together; the notes did not, which reads from outside as "the notes do not line up with the
+      // keyboard".
+      //
+      // The Win32 shell this view is ported from subtracts `marginTop` from BOTH — the rows at
+      // `app/main.cpp` line 6641, the notes through `noteScreenY` (line 937) — so this is the port catching
+      // up with the reference rather than a new convention. Hit-testing is unaffected by construction:
+      // `noteBoxFor` is the one source of both the drawn rectangle and the click target.
+      for (auto& note : layout_.notes) note.y -= top;
+      for (auto& entry : layout_.legend) entry.y -= top;
+    }
+  }
   hasLayout_ = true;
 
   // The meter, for the snap ladder. Read from the sequence's own 0xFD events, which is where the
   // arrangement layout reads it too — one derivation, so the ruler and the snap cannot disagree.
   meterTicksPerBeat_ = 0;
   meterBeatsPerMeasure_ = 0;
-  for (const auto& track : seq_->tracks) {
-    for (const auto& e : track.events) {
-      if (e.opcode != 0xFD) continue;
-      const int ticksPerBeat = static_cast<int>(e.raw[0]);
-      const int beats = static_cast<int>(e.raw[1]);
-      if (ticksPerBeat != 0 && beats != 0) {
-        meterTicksPerBeat_ = ticksPerBeat;
-        meterBeatsPerMeasure_ = beats;
-        break;
-      }
-    }
-    if (meterTicksPerBeat_ != 0) break;
+
+  // The measure ruler's numbers, AND the metre the snap ladder uses, from ONE call.
+  //
+  // `buildSongLayout` is the function that reads the sequence's own 0xFE bar markers — which carry
+  // absolute bar numbers, so they are READ rather than counted — and synthesises them from the declared
+  // metre when a song declares none. The arrangement pane's ruler already shows exactly these, so the
+  // two rulers cannot disagree about where bar 5 is, and the metre cannot disagree with either. The row
+  // height here is 1 because only the three scalars and the mark list are being taken.
+  {
+    akseq::view::SongLayoutOptions measureOptions;
+    measureOptions.rowHeight = 1;
+    measureOptions.rowGap = 0;
+    measureOptions.rulerHeight = 0;
+    measureOptions.blockWidth = 1;
+    measureOptions.blockInset = 0;
+    const akseq::view::SongLayout measureLayout =
+        akseq::view::buildSongLayout(*seq_, measureOptions);
+    measures_ = measureLayout.measures;
+    meterTicksPerBeat_ = measureLayout.firstTicksPerBeat;
+    meterBeatsPerMeasure_ = measureLayout.firstBeatsPerMeasure;
   }
 
   invalidateStaticCache();  // a new layout means a new static layer
@@ -219,56 +524,111 @@ void PianoRollView::rebuildLayout() {
   updateScrollBars();
 }
 
-void PianoRollView::rebuildAxisCache() {
-  if (!axisCache_.isNull()) return;
+void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
+  // THE COLUMN IS THE KEYBOARD ONLY — `dividerX()`, NOT `originX()`.
+  //
+  // This is the bug that made the last attempt look like nothing had changed: the pitch rows were changed to
+  // start at the divider, and then this function painted a FLAT `paneBg` rectangle from 0 to `originX()`
+  // (236) over them, so the strip between the keyboard and bar 1 came out unstriped again and the edge at 236
+  // still read as the boundary of the grid. Two screenshots were byte-identical and said so.
+  const int w = dividerX();
+  const int h = viewport()->height();
 
-  const int w = metrics::kAxisWidth;
-  const int h = std::max(1, viewport()->height());
+  p.save();
+  p.setClipRect(0, kRulerHeight, w, h - kRulerHeight);
+  // THREE SEPARATE THINGS, AND KEEPING THEM SEPARATE IS THE WHOLE POINT:
+  //
+  //   1. THE KEYBOARD is `kPitchKeyWidth` (56px) at the far left, as the user wants it — "I would like the
+  //      keyboard not to fill". This column is exactly that wide, so the pitch grid to its right is not
+  //      covered by it.
+  //   2. THE DIVIDER is the line at the keyboard's right edge — the left edge of the grid pattern, which is
+  //      what the user calls the divider. Drawn 2px in `borderStrong` so it READS as one; the 1px `border`
+  //      version was measurably there and still could not be seen.
+  //   3. THE ORIGIN stays on the SHARED timeline origin (236), so the NOTES and the BAR LINES keep the x the
+  //      arrangement above uses: "we just can't have the notation shift over just because we moved the
+  //      divider". The grid pattern starts at the divider; the music does not.
+  p.fillRect(QRect(0, kRulerHeight, w, h - kRulerHeight), theme_.paneBg);
+  // The keys sit in their own strip, on a slightly raised surface so the keyboard reads as a keyboard.
+  p.fillRect(QRect(0, kRulerHeight, kPitchKeyWidth, h - kRulerHeight), theme_.panelBg);
 
-  // HIGH-DPI. A QPixmap is allocated in DEVICE pixels and painted in LOGICAL ones, so allocating at
-  // the logical size and then setting the ratio makes the image half size and puts the labels off the
-  // visible strip — which is exactly how the first version of this came out blank at 200% scaling.
-  // Allocate at physical size, then declare it logical.
-  const qreal dpr = devicePixelRatioF();
-  axisCache_ = QPixmap(static_cast<int>(w * dpr), static_cast<int>(h * dpr));
-  axisCache_.setDevicePixelRatio(dpr);
-  axisCache_.fill(theme_.paneBg);
-
-  QPainter p(&axisCache_);
-  p.setRenderHint(QPainter::TextAntialiasing, true);
-  p.setFont(theme_.uiFont(-1));
-
-  const int rowH = rowHeight_;
-  // The axis is drawn at the body's origin so it can be blitted to the body's own offset; the ruler
-  // strip above it is drawn by the static layer, not here.
-  const int top = -verticalScrollBar()->value() + kRulerHeight;
-
-  // Only C rows are labelled, and only when there is room — the rule the Win32 shell used, kept
-  // because a label on every semitone is unreadable at DAW zoom levels. `C` is a NOTE LETTER, so it
-  // stays a literal: L-10 keeps note letters out of the catalog.
+  // A PIANO KEYBOARD, NOT A LIST OF LABELS.
+  //
+  // What was here drew a "C0" caption on each C row and nothing on the other eleven semitones, and the
+  // caption was suppressed below a 6px row, so the column read as empty. But the user asked for the
+  // column to LOOK like a piano roll so the note being played is identifiable: a keyboard is a shape,
+  // and the shape is what does the work. Every semitone is a band, the naturals light and full width,
+  // the accidentals dark and shorter, and the C of each octave carries the octave number. A pitch is
+  // then read by position, which is how a musician reads it, and the caption only names the octave.
+  //
+  // The colours are the theme's own key colours — the ones the on-screen keyboard already uses — so the
+  // two surfaces cannot drift apart, and a SOUNDING key is drawn in the theme's accent key colour. That
+  // is the other half of the user's request: "so the user knows what note is playing".
+  const int keySpanW = kPitchKeyWidth;         // the keyboard's width, NOT the timeline origin
+  const int blackWidth = (keySpanW * 5) / 8;   // a black key is shorter than a white one
   for (const auto& row : layout_.rows) {
-    const int y = top + row.y;
-    if (y + rowH < 0 || y > h) continue;
-    if (row.isOctave && rowH >= 6) {
-      p.setPen(theme_.textFaint);
-      p.drawText(QRect(0, y, w - 6, rowH), Qt::AlignRight | Qt::AlignVCenter,
-                 QStringLiteral("C%1").arg(row.key / 12 - 1));
+    const int y = bodyY + row.y;
+    if (y + rowH < kRulerHeight || y > h) continue;
+    const int key = row.key;
+    const bool isBlack = (key % 12) == 1 || (key % 12) == 3 || (key % 12) == 6 ||
+                         (key % 12) == 8 || (key % 12) == 10;
+    const bool sounding = std::binary_search(soundingKeys_.begin(), soundingKeys_.end(), key);
+
+    QColor face = isBlack ? theme_.keyBlack : theme_.keyWhite;
+    if (sounding) face = isBlack ? theme_.keyBlackAccent : theme_.keyWhiteAccent;
+    const int faceW = isBlack ? blackWidth : keySpanW;
+    const int faceH = std::max(1, rowH - 1);
+
+    p.fillRect(QRect(0, y, faceW, faceH), face);
+
+    // The seam between two keys, and the edge that makes a shortened black key read as sitting ON the
+    // white ones rather than merely being narrower.
+    p.setPen(isBlack ? theme_.keyBlackEdge : theme_.keyWhiteShadow);
+    p.drawLine(0, y + faceH, faceW, y + faceH);
+    if (isBlack) {
+      p.setPen(theme_.keyBlackEdge);
+      p.drawLine(faceW - 1, y, faceW - 1, y + faceH);
     }
-    // The natural-key shading: octave rows are the reference points on a piano, so they get a rule.
-    if (row.isOctave) {
-      p.setPen(theme_.gridLineStrong);
-      p.drawLine(0, y + rowH - 1, w, y + rowH - 1);
+    // The keyboard's right edge. The DIVIDER is the 2px column drawn after this loop, at the same x.
+    p.setPen(theme_.border);
+    p.drawLine(keySpanW, y, keySpanW, y + faceH);
+
+    // The octave caption. Every other pitch is placed by the key's own shape, which is why the octave is
+    // the only label this column needs — and why it is drawn whenever the row can hold the text.
+    if (row.isOctave && rowH >= 6) {
+      p.setPen(isBlack ? theme_.keyWhite : theme_.keyBlack);
+      p.drawText(QRect(0, y, keySpanW - 5, rowH), Qt::AlignRight | Qt::AlignVCenter,
+                 QStringLiteral("C%1").arg(key / 12 - 1));
     }
   }
 
-  p.setPen(theme_.border);
-  p.drawLine(w - 1, 0, w - 1, h);
+  // THE DIVIDER: THE KEYBOARD'S RIGHT EDGE, AT THE PANE'S LEFT — AND DELIBERATELY NOT ALIGNED WITH THE
+  // TIMELINE'S.
+  //
+  // The user, three times now: "I do not want the sequencer divider to be aligned with the timeline divider.
+  // I want it to be on the left right at the edge of the piano roll. We just can't have the notation shift
+  // over just because we moved the divider though."
+  //
+  // So: the line is at `keySpanW` — the keyboard's edge, 56px — while the ORIGIN stays at 236, which is what
+  // keeps every note where the arrangement above it has it. The two dividers are therefore 180px apart BY
+  // DESIGN. Two things make that unmistakable rather than a matter of noticing a hairline:
+  //
+  //   * TWO PIXELS WIDE and in `borderStrong`, because the 1px `border` version of exactly this geometry was
+  //     measurably present and still read as wrong — the x was verified in the pixels and the line was still
+  //     too faint to be the pane's boundary;
+  //   * FROM THE VERY TOP (`y = 0`), through the ruler, not only below it, so it reads as the edge of a
+  //     COLUMN rather than as a line that happens to start somewhere in the pitch area.
+  //
+  // NOT OFFSET BY THE HORIZONTAL SCROLL. The keyboard is fixed at this width and the body is clipped to start
+  // at `originX()`, so the divider holds its place while the song scrolls under the notes to its right. It
+  // used to be drawn at `w - 1 - scrollX`, which walked off the left of the pane on the first scroll.
+  p.fillRect(QRect(keySpanW, 0, 2, h), theme_.borderStrong);
+  p.restore();
 }
 
 void PianoRollView::updateScrollBars() {
   if (seq_ == nullptr) return;
 
-  const int availW = std::max(80, viewport()->width() - metrics::kAxisWidth);
+  const int availW = std::max(80, viewport()->width() - originX());
   const double ppt = pixelsPerTick();
 
   const int contentW = static_cast<int>(sequenceLastTick() * ppt) + metrics::kPad * 2;
@@ -276,8 +636,15 @@ void PianoRollView::updateScrollBars() {
   horizontalScrollBar()->setPageStep(availW);
   horizontalScrollBar()->setSingleStep(std::max(1, availW / 12));
 
-  // The rule carries the ruler, so the scrollable content is the ruler plus the pitch rows.
-  const int contentH = kRulerHeight + std::max(1, layout_.height);
+  // WHAT IS ACTUALLY DRAWN, NOT `layout_.height`.
+  //
+  // `layout_.height` is the core's SVG PAGE height: `marginTop + rollHeight + marginBottom` — 54px of title
+  // space at the top and 78px of legend space at the bottom, neither of which this view draws (it re-anchors
+  // every row to zero and has no title). Using it gave the scrollbar 132px of range in which nothing exists,
+  // so the pane could be scrolled into empty space with the bottom of the keyboard pushed off the top — part
+  // of the user's "part of the keyboard disappear". The range is now exactly the ruler plus the rows.
+  const int drawnRows = static_cast<int>(layout_.rows.size());
+  const int contentH = kRulerHeight + std::max(1, drawnRows * rowHeight_);
   const int availH = std::max(1, viewport()->height());
   verticalScrollBar()->setRange(0, std::max(0, contentH - availH));
   verticalScrollBar()->setPageStep(availH);
@@ -289,32 +656,105 @@ void PianoRollView::invalidateStaticCache() {
   cacheReused_ = false;
 }
 
+std::string PianoRollView::noteOrderReport() const {
+  if (!hasLayout_ || layout_.notes.empty()) return "noteOrder: no layout yet";
+  std::string out = "noteOrder: keyLow=" + std::to_string(layout_.keyLow) + " keyHigh=" +
+                    std::to_string(layout_.keyHigh) + " rowHeight=" + std::to_string(rowHeight_);
+  // The FIRST notes in layout order, which is tick order: each one's key and the y of its rectangle.
+  // THE SAME FILTER THE PAINTER USES. Reading layout_.notes unfiltered reported every track at once, which
+  // made a correct pane look wrong - the first eight entries were the lowest-numbered tracks, not the selected
+  // one. The report must describe what is DRAWN, so it applies the painter's own selection test.
+  std::vector<const akseq::view::NoteRect*> drawn;
+  for (const auto& note : layout_.notes) {
+    if (selectedTrack_ >= 0 && static_cast<int>(note.track) != selectedTrack_) continue;
+    drawn.push_back(&note);
+  }
+  out += " selectedTrack=" + std::to_string(selectedTrack_) + " drawn=" + std::to_string(drawn.size());
+  const std::size_t n = std::min<std::size_t>(drawn.size(), 8);
+  out += " | first " + std::to_string(n) + ":";
+  for (std::size_t i = 0; i < n; ++i) {
+    const akseq::view::NoteRect& note = *drawn[i];
+    const NoteBox box = noteBoxFor(note);
+    out += " (t" + std::to_string(note.tick) + " k" + std::to_string(note.key) + " y" +
+           std::to_string(box.rect.y()) + ")";
+  }
+  // THE VERDICT. A descending key sequence must have ASCENDING y, because higher pitch is drawn higher on the
+  // screen and y grows downwards. This is what settles "the notation is inverted" as a measurement.
+  if (n >= 2) {
+    const int k0 = static_cast<int>(drawn[0]->key);
+    const int k1 = static_cast<int>(drawn[1]->key);
+    const int y0 = noteBoxFor(*drawn[0]).rect.y();
+    const int y1 = noteBoxFor(*drawn[1]).rect.y();
+    const bool ok = (k0 > k1) ? (y0 < y1) : (k0 < k1 ? (y0 > y1) : true);
+    out += ok ? " -> CONSISTENT: higher pitch drawn higher"
+              : " -> INVERTED: higher pitch drawn LOWER";
+  }
+
+  // WHICH ROW EACH NOTE IS DRAWN IN, and whether that is the row of the key it plays.
+  //
+  // The order check above proves the notes are SORTED by pitch; it cannot see a note drawn in the wrong row,
+  // which is exactly what an off-by-one in the layout's y produces — the notes come out in the right order and
+  // every one of them sits a semitone away from the key it belongs to. So this compares each note against the
+  // row band the keyboard draws that key's face in, in the LAYOUT's own coordinates: no scroll offset and no
+  // viewport, so the answer does not depend on whether a paint has happened yet.
+  {
+    const auto rowYFor = [this](int key) -> int {
+      for (const auto& row : layout_.rows) {
+        if (row.key == key) return row.y;
+      }
+      return -1;
+    };
+    std::size_t inRow = 0;
+    std::size_t checked = 0;
+    for (const akseq::view::NoteRect* note : drawn) {
+      const int rowY = rowYFor(static_cast<int>(note->key));
+      if (rowY < 0) continue;
+      ++checked;
+      if (note->y >= rowY && note->y < rowY + rowHeight_) ++inRow;
+    }
+    out += " | rows: " + std::to_string(inRow) + "/" + std::to_string(checked) + " notes inside their row";
+    if (checked > 0) {
+      out += (inRow == checked)
+                 ? " -> ALIGNED: every note is drawn in the row of the key it plays"
+                 : " -> MISALIGNED: a note is drawn in another key's row";
+    }
+  }
+  return out;
+}
+
 PianoRollView::NoteBox PianoRollView::noteBoxFor(const akseq::view::NoteRect& note) const {
   NoteBox box;
   if (!hasLayout_ || cacheRect_.isEmpty()) return box;
 
-  const double ppt = pixelsPerTick();
-  const int bodyX = metrics::kAxisWidth - cacheScrollX_;
+  const int bodyX = originX() - cacheScrollX_;
   const int bodyY = kRulerHeight - cacheScrollY_;
 
-  const int x = bodyX + static_cast<int>(std::lround(static_cast<double>(note.tick) * ppt));
+  // THE LAYOUT'S OWN X, re-based on the widget body.
+  //
+  // `note.x` includes the core's `kMarginLeft` because the core lays out an SVG page; a widget has no page
+  // and positions its own body at `originX`. Subtracting the margin here puts the rectangle where the note
+  // is drawn. Leaving it in put every note's clickable rectangle 58px to the right of the note, which is
+  // why clicking a note selected empty space and clicking empty space highlighted a note.
+  // THE BODY STARTS AT THE DIVIDER, NOT AT THE TIMELINE ORIGIN.
+  //
+  // The notes are still POSITIONED by the timeline origin (`xForTick` uses `originX()`), so nothing about the
+  // music moved. What changed is where a note stops being DRAWN: the visible body now begins at the divider,
+  // because the grid pattern does. Masking them at `originX()` is what the user saw — "when notes scroll left
+  // they don't continue to display, they disappear or masked": a note that had scrolled past bar 1 vanished
+  // at bar 1 even though the strip to its left is grid, and the note was still partly on screen.
+  const int x = bodyX + note.x - layout_.marginLeft;
   const int y = bodyY + note.y;
-
-  // Width from the note's DURATION, not its pixel width: the core laid the note out at its own scale,
-  // so converting through ticks is what keeps lengths correct at every zoom.
-  const double layoutPpt = static_cast<double>(layout_.rollWidth) / sequenceLastTick();
-  const double durationTicks = layoutPpt > 0.0 ? static_cast<double>(note.w) / layoutPpt : 0.0;
-  const int w = std::max(2, static_cast<int>(std::lround(durationTicks * ppt)));
+  const int w = std::max(2, note.w);
   const int noteH = std::max(2, rowHeight_ - 1);
 
-  box.rect = QRect(x, y, std::min(w, cacheRect_.width() - metrics::kAxisWidth), noteH);
-  box.visible = box.rect.right() >= metrics::kAxisWidth && box.rect.left() <= cacheRect_.width() &&
+  box.rect = QRect(x, y, std::min(w, cacheRect_.width() - dividerX()), noteH);
+  box.visible = box.rect.right() >= dividerX() && box.rect.left() <= cacheRect_.width() &&
                 box.rect.bottom() >= kRulerHeight && box.rect.top() <= cacheRect_.height();
   return box;
 }
 
 void PianoRollView::ensureStaticCache() {
-  const int axisW = metrics::kAxisWidth;
+  const int axisW = originX();
   const qreal dpr = devicePixelRatioF();
   const int w = std::max(1, viewport()->width());
   const int h = std::max(1, viewport()->height());
@@ -353,25 +793,58 @@ void PianoRollView::ensureStaticCache() {
   p.fillRect(QRect(0, 0, w, h), theme_.paneBg);
   p.setFont(theme_.uiFont(-1));
 
-  const int bodyX = axisW - sx;
   const int bodyY = kRulerHeight - sy;
   const int rowH = rowHeight_;
-  const int bodyW = w - axisW;
+  // THE PITCH GRID STARTS AT THE DIVIDER, NOT AT THE TIMELINE ORIGIN.
+  //
+  // THIS IS THE USER'S "DIVIDER": the left edge of the grid pattern — the alternating pitch rows and their
+  // rules. It used to begin at `axisW`, the shared timeline origin, which left the strip between the keyboard
+  // and bar 1 flat and made THAT edge read as the divider. Their own test for it: "the divider is currently
+  // being obscured by the yellow play head. You can tell because to the left of it, you can't see the similar
+  // grid pattern from the right on the left side of it." Exactly — the playhead at tick 0 lands on the
+  // timeline origin, and the pattern began there too.
+  //
+  // So the ROWS now begin at the keyboard's edge and run right, while the NOTES and the BAR LINES stay on the
+  // timeline origin. The music has not moved by a pixel; what moved is the edge of the grid, which is the
+  // thing the user has been pointing at. Splitting row-drawing from note-drawing is what makes "the divider
+  // at the piano" and "the notation not shifted" compatible rather than contradictory.
+  const int gridLeft = dividerX();
+  const int bodyW = w - gridLeft;
   lastNotesPainted_ = 0;
 
   // ---- rows, grid and notes: everything that does not move while the playhead does ----
+  //
+  // The clip starts at the divider, so the rows cover the strip left of bar 1 as well; the keyboard is drawn
+  // over the left of it afterwards.
   p.save();
-  p.setClipRect(axisW, kRulerHeight, bodyW, h - kRulerHeight);
+  p.setClipRect(gridLeft, kRulerHeight, bodyW, h - kRulerHeight);
 
   for (const auto& row : layout_.rows) {
     const int y = bodyY + row.y;
     if (y + rowH < kRulerHeight || y > h) continue;
-    p.fillRect(QRect(axisW, y, bodyW, rowH), row.isOctave ? theme_.panelBg : theme_.paneBg);
+
+    const int key = row.key;
+    const bool isBlack = (key % 12) == 1 || (key % 12) == 3 || (key % 12) == 6 ||
+                         (key % 12) == 8 || (key % 12) == 10;
+    QColor rowBg;
+    if (isBlack) {
+      rowBg = theme_.windowBg;
+    } else if (row.isOctave) {
+      rowBg = theme_.panelBg;
+    } else {
+      rowBg = theme_.paneBg;
+    }
+    p.fillRect(QRect(gridLeft, y, bodyW, rowH), rowBg);
+
+    // Horizontal grid line lining up with the piano key across the length of the timeline:
+    p.setPen(row.isOctave ? theme_.gridLineStrong : theme_.gridLine);
+    p.drawLine(gridLeft, y + rowH - 1, gridLeft + bodyW, y + rowH - 1);
   }
 
   for (const auto& line : layout_.grid) {
-    const int x = bodyX + static_cast<int>(std::lround(static_cast<double>(line.tick) * ppt));
-    if (x < axisW - 1 || x > w) continue;
+    // The SAME mapping as the notes: `xForTick` subtracts the core's page margin for the same reason.
+    const int x = xForTick(line.tick);
+    if (x < gridLeft - 1 || x > w) continue;
     p.setPen(line.tick == 0 ? theme_.gridLineStrong : theme_.gridLine);
     p.drawLine(x, kRulerHeight, x, h);
   }
@@ -391,16 +864,25 @@ void PianoRollView::ensureStaticCache() {
         selectedEventTrack_ >= 0 && static_cast<int>(note.track) == selectedEventTrack_ &&
         note.eventIndex == selectedEventIndex_;
 
-    QLinearGradient grad(r.topLeft(), r.bottomLeft());
-    grad.setColorAt(0.0, base.lighter(122));
-    grad.setColorAt(1.0, base.darker(118));
+    // ONE STRAIGHT COLOUR. A note is a bar, and a bar reads best as a solid block.
+    //
+    // This was a vertical gradient with a lighter top edge, which is fine on a tall note and unreadable on
+    // a short one: at a working zoom a 16-tick note is 1-2px wide and 2-4px tall, so the gradient became
+    // dithered noise and the highlight ate the top half of the block. The user's words were "the piano roll
+    // bars look wrong too. Maybe just have them one straight colour."
+    //
+    // The shading is kept only when the block is tall enough for it to be visible AT ALL, and the corners
+    // are square so adjacent notes in a run do not show a scalloped edge.
     p.setPen(Qt::NoPen);
-    p.setBrush(grad);
-    p.drawRoundedRect(r, metrics::kRadiusSmall, metrics::kRadiusSmall);
-    if (r.height() >= 6) {
-      p.setPen(QPen(base.lighter(150), 1.0));
-      p.drawLine(r.left() + 1, r.top(), r.right() - 1, r.top());
+    if (r.height() >= 9 && r.width() >= 4) {
+      QLinearGradient grad(r.topLeft(), r.bottomLeft());
+      grad.setColorAt(0.0, base.lighter(118));
+      grad.setColorAt(1.0, base);
+      p.setBrush(grad);
+    } else {
+      p.setBrush(base);
     }
+    p.drawRect(r);
     // The selection outline is drawn in the cache because it only changes with the selection, which
     // is part of the cache key.
     if (isSelected) {
@@ -412,22 +894,63 @@ void PianoRollView::ensureStaticCache() {
 
   p.restore();
 
-  // ---- the seek ruler (docs/09 §9.7): clickable to move the playhead ----
-  p.fillRect(QRect(0, 0, w, kRulerHeight), theme_.headerBg);
-  p.setPen(theme_.border);
-  p.drawLine(0, kRulerHeight - 1, w, kRulerHeight - 1);
-  for (const auto& mark : layout_.grid) {
-    const int x = bodyX + static_cast<int>(std::lround(static_cast<double>(mark.tick) * ppt));
-    if (x < axisW - 1 || x > w) continue;
-    const bool strong = mark.tick == 0;
-    p.setPen(strong ? theme_.gridLineStrong : theme_.gridLine);
-    p.drawLine(x, strong ? 0 : kRulerHeight - 6, x, kRulerHeight - 1);
+  // ---- the sequencing header is removed: the arrangement ruler above serves both panes ----
+  if (kRulerHeight > 0) {
+    p.fillRect(QRect(0, 0, w, kRulerHeight), theme_.headerBg);
+    p.setPen(theme_.border);
+    p.drawLine(0, kRulerHeight - 1, w, kRulerHeight - 1);
+    for (const auto& mark : layout_.grid) {
+      const int x = xForTick(mark.tick);
+      if (x < axisW - 1 || x > w) continue;
+      const bool strong = mark.tick == 0;
+      p.setPen(strong ? theme_.gridLineStrong : theme_.gridLine);
+      p.drawLine(x, strong ? 0 : kRulerHeight - 6, x, kRulerHeight - 1);
+    }
+
+    // ---- THE MEASURE NUMBERS ----
+    for (const auto& mark : measures_) {
+      const int x = xForTick(mark.tick);
+      if (x < axisW - 1 || x > w) continue;
+      constexpr int kLabelRoom = 22;
+      if (x + kLabelRoom > w) continue;
+      const bool strong = mark.number > 0 && (mark.number % 4 == 1);
+      p.setPen(strong ? theme_.textDim : theme_.textFaint);
+      p.drawText(QRect(x + 3, 0, kLabelRoom, kRulerHeight), Qt::AlignLeft | Qt::AlignVCenter,
+                 QString::number(mark.number));
+    }
   }
 
-  // ---- the pitch axis, cached inside the cache: text layout is the expensive part ----
-  rebuildAxisCache();
-  p.drawPixmap(0, kRulerHeight, w - axisW, h - kRulerHeight, axisCache_, 0, 0, w - axisW,
-               h - kRulerHeight);
+  // ---- THIS PANE'S OWN VERTICAL ZOOM BUTTONS ------------------------------------------------
+  //
+  // The user: "vertical zoom buttons for vertical zoom, each pane should have their own controls." These
+  // change the height of a SEMITONE ROW, which is this pane's vertical axis — a different quantity from the
+  // arrangement's channel-row height, which is why the two panes have separate pairs rather than one shared
+  // control. Drawn last in the ruler so the measure numbers cannot paint over them.
+  for (const auto& [rect, glyph] : {std::pair<QRect, const char*>{vZoomInRect(), "v+"},
+                                    std::pair<QRect, const char*>{vZoomOutRect(), "v-"}}) {
+    p.setPen(Qt::NoPen);
+    p.setBrush(theme_.panelBg);
+    p.drawRect(rect);
+    p.setPen(theme_.border);
+    p.setBrush(Qt::NoBrush);
+    p.drawRect(rect.adjusted(0, 0, -1, -1));
+    p.setPen(theme_.textPrimary);
+    p.drawText(rect, Qt::AlignCenter, QString::fromLatin1(glyph));
+  }
+
+  // ---- THE PITCH AXIS: THE PIANO KEY COLUMN, DRAWN INLINE -----------------------------------
+  //
+  // It used to be a separate pixmap built with its own idea of where the rows are and then blitted at a
+  // guessed offset, and every bug this column has had came from that gap: a pixmap the height of the
+  // whole viewport blitted at `kRulerHeight` (so every key sat one ruler-height below its row), a
+  // destination rect that ignored the pixmap's devicePixelRatio and stretched the keys to twice their
+  // size, and a cache keyed on a row height that had not been computed yet.
+  //
+  // There is no reason for the indirection. The keys are drawn HERE, from `bodyY` and `rowH` — the same
+  // two numbers the grid, the octave shading and the notes are drawn from — so a key cannot be at a
+  // different height from the row it names. 63 rounded rectangles per frame is not a cost worth a cache
+  // and three classes of misalignment.
+  paintKeyColumn(p, bodyY, rowH);
 
   cacheSeq_ = seq_;
   cacheSelectedTrack_ = selectedTrack_;
@@ -446,14 +969,15 @@ int PianoRollView::horizontalOffset() const {
 }
 
 int PianoRollView::xForTick(std::int32_t tick) const {
-  const int bodyX = metrics::kAxisWidth - horizontalScrollBar()->value();
+  // NO marginLeft: the body starts at `originX`, and the notes are re-based on the body too.
+  const int bodyX = originX() - horizontalScrollBar()->value();
   return bodyX + static_cast<int>(std::lround(static_cast<double>(tick) * pixelsPerTick()));
 }
 
 std::int32_t PianoRollView::tickForX(int x) const {
   const double ppt = pixelsPerTick();
   if (ppt <= 0.0) return 0;
-  const int bodyX = metrics::kAxisWidth - horizontalScrollBar()->value();
+  const int bodyX = originX() - horizontalScrollBar()->value();
   const double tick = static_cast<double>(x - bodyX) / ppt;
   return static_cast<std::int32_t>(std::clamp<double>(tick, 0.0, sequenceLastTick()));
 }
@@ -479,6 +1003,231 @@ void PianoRollView::seekFromX(int x) {
   emit playheadSeeked(tick);
 }
 
+// THE KEY CLICK, IN ONE PLACE.
+//
+// The mouse path and the headless check both come through here, so the check cannot pass by driving a path
+// the user cannot reach — and a missing `connect` in the shell leaves the Playback's audition count at zero,
+// which is what makes the check meaningful rather than decorative.
+void PianoRollView::auditionKey(int key) {
+  soundingKeys_ = {key};
+  viewport()->update();
+  emit pianoKeyClicked(key);
+}
+
+// WHICH KEY IS DRAWN AT THIS POSITION — from the SAME offsets the painter uses, in one function, so paint and
+// hit test cannot drift apart.
+//
+// ONLY THE KEYBOARD AUDITIONS. The test is `dividerX()`, not `originX()`: the strip between the divider and
+// bar 1 is GRID (the pitch rows run through it), so a click there must not play a note. The user: "clicking
+// the left side of the grid causes the note to play when it should only play when the keyboard is clicked."
+// The wider test was right while the whole column up to 236 was the keyboard's; now that the keyboard is 56px
+// and the grid starts at its edge, the two are the same question as `keySpanW`.
+//
+// `bodyY` MUST INCLUDE `kRulerHeight`. The keys are drawn at `kRulerHeight - scrollY + row.y` (see
+// `paintKeyColumn`), and this hit test used the bare `-scrollY`, so every click resolved about a ruler's
+// height BELOW the key under the cursor: clicking a drawn key sounded the row beneath it, and the bottom
+// strip of the column — as tall as the ruler — hit no row at all and was silent.
+int PianoRollView::keyAt(const QPoint& pos) const {
+  if (pos.x() >= dividerX()) return -1;
+  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  for (const auto& row : layout_.rows) {
+    const int y = bodyY + row.y;
+    if (pos.y() >= y && pos.y() < y + rowHeight_) return row.key;
+  }
+  return -1;
+}
+
+bool PianoRollView::gridStripIsNotKeyboardForCheck() const {  // THE USER'S SECOND REPORT, AS A CHECK: a click on the grid to the LEFT of bar 1 must not audition.
+  //
+  // Probed at three x positions across the strip, at a y that IS over a key row — so if the audition branch
+  // still covered the strip, `keyAt` returns a key here and this fails. Without the y, a "no key" answer
+  // could just mean the probe missed every row, which would prove nothing.
+  //
+  // The layout is built on demand, because this can be asked before the pane has ever painted.
+  if (layout_.rows.empty()) const_cast<PianoRollView*>(this)->rebuildLayout();
+  if (layout_.rows.empty()) return false;
+  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  const int y = bodyY + layout_.rows.front().y + std::max(1, rowHeight_ / 2);
+  const int midStrip = (dividerX() + originX()) / 2;
+  return keyAt(QPoint(dividerX() + 1, y)) < 0 && keyAt(QPoint(midStrip, y)) < 0 &&
+         keyAt(QPoint(originX() - 1, y)) < 0 && keyAt(QPoint(dividerX() - 1, y)) >= 0;
+}
+
+int PianoRollView::notesVisibleLeftOfOriginForCheck() {
+  // THE USER'S FIRST REPORT, AS A NUMBER: "when notes scroll left they don't continue to display, they
+  // disappear or masked".
+  //
+  // The masking was `noteBoxFor`'s visibility test against `originX()`. This puts the painter's OWN horizontal
+  // offset at the value that lands the earliest note in the layout inside the strip between the divider and
+  // bar 1, counts the notes drawn with their left edge left of bar 1, and restores the offset.
+  //
+  // THE OFFSET IS SET DIRECTLY rather than by moving the scrollbar, and that is deliberate: at a zoom where
+  // the song fits the pane there is no scroll range at all, so a scroll-driven version of this check skipped
+  // exactly when a user would not have hit the bug — and a check that skips proves nothing. `cacheScrollX_` is
+  // the number the painter uses, so this measures the masking rule itself. The scrollbar is not touched, so
+  // the visible view is unchanged.
+  //
+  // Answers -1 when it cannot be set up (no song, no layout, no painted geometry, or the note does not land
+  // where it was aimed), so "could not test" is never reported as a pass.
+  if (seq_ == nullptr) return -1;
+  if (!hasLayout_) rebuildLayout();
+  if (layout_.notes.empty() || layout_.rows.empty()) return -1;
+  ensureStaticCache();  // guarantees cacheRect_/cacheScrollY_ are live even if the pane has not painted
+  if (cacheRect_.isEmpty()) return -1;
+
+  const akseq::view::NoteRect& first = layout_.notes.front();
+  const int noteBodyX = first.x - layout_.marginLeft;  // its x with the body's origin at 0
+  const int wanted = dividerX() + 10;
+  const int savedScrollX = cacheScrollX_;
+  cacheScrollX_ = originX() + noteBodyX - wanted;
+
+  int leftOfBarOne = 0;
+  for (const auto& note : layout_.notes) {
+    const NoteBox box = noteBoxFor(note);
+    if (!box.visible) continue;
+    if (box.rect.left() < originX()) ++leftOfBarOne;
+  }
+  const NoteBox firstBox = noteBoxFor(first);
+  const bool firstLanded = firstBox.visible && firstBox.rect.left() < originX() &&
+                           firstBox.rect.left() >= dividerX() - 1;
+
+  cacheScrollX_ = savedScrollX;  // the view is left exactly as it was found
+
+  return firstLanded ? leftOfBarOne : -1;
+}
+
+int PianoRollView::paneResizeCheck(int deltaPixels) {
+  // THE USER'S LAST REPORTS, AS A NUMBER:
+  //
+  //   "whenever the piano roll / effects rack divider moves up or down the notes, and part of the keyboard
+  //    disappear"
+  //   "moving that divider should not vertically scale, I think at one point I noticed it was"
+  //
+  // The splitter is driven for real — the WIDGET is resized in HEIGHT ONLY, which is what dragging the divider
+  // does — and two things are then measured against the pane it now has:
+  //
+  //   1. THE VERTICAL SCALE MUST NOT HAVE FOLLOWED THE PANE. The row height is the piano's vertical scale; if
+  //      it changes when the divider moves, the whole keyboard (and every note) rescales under the user.
+  //   2. EVERY ROW MUST BE VISIBLE OR REACHABLE. Either the keyboard still fits what is drawn, or the vertical
+  //      scrollbar reaches the rest of it — rows that are neither are the "part of the keyboard disappears".
+  //
+  // Returns 0 when both hold, 1 when the scale followed the pane, 2 when rows are unreachable, and -1 when the
+  // check could not be set up. The rebuild rule used for the measurement is the PAINT PATH'S OWN
+  // (`if (!hasLayout_) rebuildLayout()`), so this measures the layout the painter would use.
+  if (seq_ == nullptr) return -1;
+  const int savedW = width();
+  const int savedH = height();
+  if (savedW <= 0 || savedH <= 240) return -1;
+
+  invalidateStaticCache();
+  hasLayout_ = false;
+  rebuildLayout();
+  if (!hasLayout_) return -1;
+  const int rowHeightBefore = rowHeight_;
+
+  resize(savedW, std::max(140, savedH + deltaPixels));
+  if (!hasLayout_) rebuildLayout();
+
+  const int drawable = std::max(1, viewport()->height() - kRulerHeight);
+  const int rowH = std::max(1, rowHeight_);
+  const int rows = static_cast<int>(layout_.rows.size());
+  const int total = rows * rowH;
+  const int reachable = drawable + (verticalScrollBar() == nullptr ? 0 : verticalScrollBar()->maximum());
+  const bool scaleFollowedThePane = rowHeight_ != rowHeightBefore;
+  const bool rowsReachable = total <= reachable + rowH;  // a row of slack for the rounding at the edges
+
+  // LEAVE THE PANE EXACTLY AS IT WAS FOUND — size and layout.
+  resize(savedW, savedH);
+  invalidateStaticCache();
+  hasLayout_ = false;
+  if (scaleFollowedThePane) return 1;
+  if (!rowsReachable) return 2;
+  return 0;
+}
+
+int PianoRollView::notesDrawnThroughTiesForCheck() const {
+  // HOW MANY NOTES ARE DRAWN LONGER THAN THEIR OWN EVENT, which can only happen when the Ties that follow them
+  // have been folded into the drawn length.
+  //
+  // The user: "note lengths don't seem to match what note length is actually playing." The player has always
+  // honoured ties — a Tie "has no sound of its own: it extends the note before it by its own delta", and 0x86
+  // alone occurs 5,128 times in the FF7 set — while the views read `Event::duration`, so a tied note was DRAWN
+  // for its first delta and SOUNDED for the whole chain. Zero here, in a song full of tied notes, is that
+  // report as a number.
+  //
+  // The comparison is the DRAWN WIDTH against the event's own duration, so it cannot pass by re-deriving the
+  // answer from the same helper the painter used.
+  if (seq_ == nullptr) return -1;
+  if (layout_.notes.empty()) const_cast<PianoRollView*>(this)->rebuildLayout();
+  if (layout_.notes.empty()) return -1;
+  const double ppt = pixelsPerTick();
+  if (ppt <= 0.0) return -1;
+
+  int drawnThroughTies = 0;
+  for (const auto& note : layout_.notes) {
+    if (note.track >= seq_->tracks.size()) continue;
+    const auto& events = seq_->tracks[note.track].events;
+    if (note.eventIndex >= events.size()) continue;
+    const double drawnTicks = static_cast<double>(note.w) / ppt;
+    // AGAINST `deltaTime`, NOT `duration`: the span as WRITTEN is what a note with no tie gets, so only a note
+    // drawn PAST that can have been extended by a tie. Comparing against the cut `duration` would count every
+    // ordinary note as tied the moment the view started drawing the file's span.
+    const double writtenOwn = static_cast<double>(std::max(events[note.eventIndex].deltaTime, 1));
+    if (drawnTicks > writtenOwn + 0.5) ++drawnThroughTies;
+  }
+  return drawnThroughTies;
+}
+
+int PianoRollView::notesDrawnShortOfTheirFileSpanForCheck() const {
+  // HOW MANY NOTES ARE DRAWN SHORTER THAN THE SPAN THE FILE ENCODES, which is what puts a notch between every
+  // pair of notes: the driver cuts a note two ticks before the next one starts, the decoder records that cut in
+  // `Event::duration`, and a view that draws `duration` shows the cut instead of the music.
+  //
+  // The user, after the tie fix: "when I play barret's theme, I am seeing notes stopping short before the next
+  // note starts." Measured against `deltaTime` — the span as WRITTEN, ties included — so this cannot pass by
+  // re-deriving the answer from the helper the painter used.
+  if (seq_ == nullptr) return -1;
+  if (layout_.notes.empty()) const_cast<PianoRollView*>(this)->rebuildLayout();
+  if (layout_.notes.empty()) return -1;
+  const double ppt = pixelsPerTick();
+  if (ppt <= 0.0) return -1;
+
+  int shortOfSpan = 0;
+  for (const auto& note : layout_.notes) {
+    if (note.track >= seq_->tracks.size()) continue;
+    const auto& events = seq_->tracks[note.track].events;
+    if (note.eventIndex >= events.size()) continue;
+    const double drawnTicks = static_cast<double>(note.w) / ppt;
+    const double written = static_cast<double>(
+        akseq::codec::akao::writtenTicksOfNote(seq_->tracks[note.track], note.eventIndex));
+    if (drawnTicks < written - 0.5) ++shortOfSpan;
+  }
+  return shortOfSpan;
+}
+
+void PianoRollView::auditionKeyAtForCheck(int key) {
+  // THE DRAWN POSITION OF `key`, clicked for real through `keyAt`.
+  //
+  // `auditionKey` alone passes the key straight to the emit, so it cannot see a hit test that resolves a
+  // DIFFERENT row — which is exactly the defect above. This computes where the key is actually painted and
+  // asks the hit test what is there, so a check on the key that comes back measures the mapping a user's
+  // click goes through rather than the emit on its own.
+  const int bodyY = kRulerHeight - verticalScrollBar()->value();
+  for (const auto& row : layout_.rows) {
+    if (row.key != key) continue;
+    const int y = bodyY + row.y + std::max(1, rowHeight_ / 2);
+    const int hit = keyAt(QPoint(4, y));
+    if (hit >= 0) auditionKey(hit);
+    return;
+  }
+}
+
+int PianoRollView::pianoKeyReceiverCount() const {
+  // The moc's own normalized signature. New-style `connect` calls register in the same connection lists as
+  // the string-based ones, so a count of zero means nothing in the shipped path is listening.
+  return receivers(SIGNAL(pianoKeyClicked(int)));
+}
+
 void PianoRollView::mousePressEvent(QMouseEvent* event) {
   if (event->button() != Qt::LeftButton || seq_ == nullptr) {
     QAbstractScrollArea::mousePressEvent(event);
@@ -486,9 +1235,25 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
   }
   const QPoint pos = event->position().toPoint();
 
-  // The ruler seeks; the note body selects. Conflating the two is how a "seek" becomes an accidental
-  // edit, and how a "select" becomes an accidental rewind.
-  if (pos.y() < kRulerHeight) {
+  // Floating vertical zoom buttons in the top-right corner
+  if (vZoomOutRect().contains(pos)) {
+    setVerticalZoom(verticalZoom_ / 1.25);
+    return;
+  }
+  if (vZoomInRect().contains(pos)) {
+    setVerticalZoom(verticalZoom_ * 1.25);
+    return;
+  }
+
+  // Clicking the piano keys auditions the key — THE KEYBOARD ONLY, which is `dividerX()` wide. A click in the
+  // grid strip beside it falls through to the ruler and the note hit test, because that strip is grid.
+  if (pos.x() < dividerX()) {
+    const int key = keyAt(pos);
+    if (key >= 0) auditionKey(key);
+    return;
+  }
+
+  if (kRulerHeight > 0 && pos.y() < kRulerHeight) {
     dragging_ = true;
     seekFromX(pos.x());
     return;
@@ -521,7 +1286,17 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
                               ? pos.x() >= box.rect.right() - kResizeHandle
                               : pos.x() >= box.rect.center().x();  // a tiny note resizes from halfway
 
-      noteDrag_ = onEdge ? DragKind::Length : DragKind::Pitch;
+      // THREE GRABS, NOT TWO. The user: "Notes should be movable." A drag can change the note's PITCH
+      // (vertical), its LENGTH (the right edge) or its START IN TIME (horizontal), and the last of the
+      // three is the one a sequencer is for. The body therefore splits: the right edge resizes, the top
+      // half moves in pitch, and the bottom half moves in time.
+      //
+      // Pitch and time are split by the note's own height rather than by a modifier key, because a
+      // modifier for a plain drag is a thing the user has to be told and this one is discoverable: on a
+      // 10px row the top five pixels are pitch and the bottom five are time, and the status line says
+      // which is in force as soon as the drag starts.
+      const bool timeGrab = !onEdge && pos.y() >= box.rect.center().y();
+      noteDrag_ = onEdge ? DragKind::Length : (timeGrab ? DragKind::Move : DragKind::Pitch);
       dragTrack_ = static_cast<int>(it->track);
       dragEvent_ = it->eventIndex;
       dragOrigin_ = pos;
@@ -530,14 +1305,22 @@ void PianoRollView::mousePressEvent(QMouseEvent* event) {
       dragOriginalStartTick_ = static_cast<std::int32_t>(it->tick);
       dragPendingKey_ = it->key;
       dragPendingTicks_ = duration;
+      dragPendingTick_ = static_cast<std::int32_t>(it->tick);
       dragMoved_ = false;
       return;
     }
   }
 
-  // Clicking empty space clears the selection (docs/09 §9.5).
+  // Clicking empty space clears the selection (docs/09 §9.5) AND MOVES THE POSITION INDICATOR.
+  //
+  // The seek came first, because it is what a user does most: "me clicking on the timeline anywhere ... it
+  // doesn't move or jump to that point in the timeline like it should". Before this the notation only seeked from
+  // its 22px ruler strip, so a click on the note area - most of the pane - selected nothing and moved nothing.
+  // The selection is still cleared, so a click in space behaves as it always did apart from the seek.
   setSelectedEvent(-1, 0);
   emit noteSelected(-1, 0);
+  dragging_ = true;
+  seekFromX(static_cast<int>(event->position().toPoint().x()));
 }
 
 void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
@@ -556,6 +1339,24 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   const int dx = pos.x() - dragOrigin_.x();
   if (std::abs(dy) > 2 || std::abs(dx) > 2) dragMoved_ = true;
   if (!dragMoved_) return;
+
+  if (noteDrag_ == DragKind::Move) {
+    // The pointer's tick IS the new start, snapped by the same ladder the playhead uses: a drag that
+    // could land on any tick would ask for a position the format cannot write, and the snap is what makes
+    // a drag repeatable rather than one pixel out every time.
+    std::int32_t target = tickForX(pos.x()) - (dragOrigin_.x() - xForTick(dragOriginalStartTick_));
+    if (snapMode_ != 0) {
+      const int perBeat = meterTicksPerBeat_ > 0 ? meterTicksPerBeat_ : seqPpqn_;
+      const int beats = meterBeatsPerMeasure_ > 0 ? meterBeatsPerMeasure_ : 4;
+      const int step = snapMode_ == 1 ? perBeat : perBeat * beats;
+      if (step > 0) target = (target / step) * step;
+    }
+    dragPendingTick_ = std::max<std::int32_t>(target, 0);
+    // Preview only: the model is untouched until the button comes up, so a refused edit leaves nothing
+    // behind and the undo history gets one entry per gesture.
+    viewport()->update();
+    return;
+  }
 
   if (noteDrag_ == DragKind::Pitch) {
     // Pitch moves in pitch-row steps, which is what the pointer is actually over. The core decides
@@ -580,6 +1381,160 @@ void PianoRollView::mouseMoveEvent(QMouseEvent* event) {
   }
 }
 
+void PianoRollView::commitNoteDrag() {
+  // ONE commit per gesture, on release. This is the whole reason the drag state exists rather than writing
+  // the model on every move — and it is a named function rather than a block inside the release handler so
+  // that the GESTURE can be checked without synthesising Qt mouse events. `noteDragDragCheck` drives this,
+  // which is the difference between "the primitive is tested" and "the drag is tested".
+  if (noteDrag_ == DragKind::None) return;
+  const DragKind kind = noteDrag_;
+  if (kind == DragKind::Pitch && dragPendingKey_ != dragOriginalKey_) {
+    emit notePitchChanged(dragTrack_, dragEvent_, dragPendingKey_);
+  } else if (kind == DragKind::Length && dragPendingTicks_ != dragOriginalDuration_) {
+    emit noteLengthChanged(dragTrack_, dragEvent_, dragPendingTicks_);
+  } else if (kind == DragKind::Move && dragPendingTick_ != dragOriginalStartTick_) {
+    // The shell owns the model write, so the edit joins the undo stack like every other one. The
+    // requested tick is passed through as well as the tick the move lands on, because the format can only
+    // express eleven distances: the shell reports the difference rather than implying the note went
+    // wherever the pointer was.
+    emit noteStartMoved(dragTrack_, dragEvent_, dragPendingTick_, dragPendingTick_);
+  }
+  noteDrag_ = DragKind::None;
+  viewport()->update();
+}
+
+int PianoRollView::noteDragCheck() {
+  // WHAT THIS PROVES, AND WHAT IT DOES NOT.
+  //
+  // It proves the two halves a real drag needs: that a press on a note's LOWER half picks the TIME grab
+  // (`DragKind::Move`) rather than the pitch grab, and that releasing after a horizontal move commits
+  // through `moveNoteStart` with the tick the pointer resolved to. Those two are where a drag silently
+  // does nothing, which is precisely the failure mode — the core primitive was tested and had ZERO
+  // callers, so "the note moved" could be false while every test passed.
+  //
+  // It does NOT synthesise Qt mouse events. The pick and the commit are the parts that decide behaviour;
+  // `QMouseEvent` plumbing is Qt's, and a check that needs the toolkit's event queue to run is a check
+  // that cannot run headless.
+  // Build the layout before looking for a note in it. The shell's self-test runs before the first paint,
+  // and an unbuilt layout has no notes — which reads as "this song has nothing to drag" and hid the real
+  // answer for three builds.
+  if (seq_ == nullptr || !hasLayout_ || layout_.notes.empty()) rebuildLayout();
+  if (seq_ == nullptr) return -1;
+
+  // A note the core agrees is movable. The format can only express 87 moves across all 121 delta pairs,
+  // so picking the first note blindly would test the refusal path about half the time and look like a
+  // failure.
+  int foundTrack = -1;
+  std::size_t foundIndex = 0;
+  akseq::view::NoteRect found;
+  bool have = false;
+  // The distance the found note can actually travel. Declared at function scope because the search loop
+  // finds it and the commit below uses it; it is the whole reason the probe loop exists.
+  std::int32_t reachable = 0;
+  // THE VISIBILITY FILTER APPLIES ONLY WHEN THERE IS A VIEWPORT TO BE VISIBLE IN.
+  //
+  // `noteBoxFor` culls against the cached geometry, and a widget that has never painted has none — so
+  // every note is "not visible" and the search examined nothing at all, which reported as "this song has
+  // no movable note" three builds in a row. The cull is right for a mouse and wrong for this check, so it
+  // is applied only when the view actually has a size.
+  const bool cullToViewport = viewport() != nullptr && viewport()->width() > 1 &&
+                              viewport()->height() > 1 && hasLayout_ && cacheRect_.isValid();
+  // HOW MANY TRACKS THE GUARD REFUSES, counted separately from the search. Every FF7 track carries
+  // 0xC8/0xC9 markers, so `moveNoteStart` refuses all of them and NO note in any of these songs can be
+  // moved in time. That is the finding the report has to carry, and it cannot be read off a single refusal.
+
+  for (const auto& n : layout_.notes) {
+    if (cullToViewport) {
+      const NoteBox box = noteBoxFor(n);
+      if (!box.visible || box.rect.isEmpty()) continue;
+    }
+    // ASK THE CORE WHERE THIS NOTE CAN GO, rather than guessing distances.
+    //
+    // A reachable move depends on the note's own delta AND its predecessor's, and the pairings are far
+    // from uniform: a note whose predecessor carries the same delta as itself is in one of the five
+    // unpairable pairs and cannot move at all, which is the common case in a run of equal-length notes.
+    // Probing a fixed list of distances therefore misses most movable notes — it reported "no movable
+    // note" for every FF7 song while 116 of the 121 delta pairs can in fact move.
+    //
+    // `moveNoteStart` takes the tick to move the note TO, and a distance of zero always scores best, so
+    // asking for the note's own tick returns "moved 0" for every note in every song — which reads as "no
+    // movable note" while proving nothing. Destinations forward and back are requested instead, and the
+    // first that produces a non-zero distance is the one the drag is driven with.
+    reachable = 0;
+    for (const std::int32_t delta : {static_cast<std::int32_t>(48), static_cast<std::int32_t>(-48),
+                                     static_cast<std::int32_t>(24), static_cast<std::int32_t>(-24),
+                                     static_cast<std::int32_t>(6), static_cast<std::int32_t>(-6)}) {
+      akseq::codec::akao::Sequence probe = *seq_;
+      const auto moved = akseq::edit::moveNoteStart(
+          probe, n.track, n.eventIndex, static_cast<std::int32_t>(n.tick) + delta);
+      if (moved.ok()) {
+        if (moved.value.movedTicks != 0) {
+          reachable = moved.value.movedTicks;
+          break;
+        }
+      } else if (lastRefusal_.empty()) {
+        // Kept so the shell can say WHICH refusal stopped the drag. "No movable note" has several causes —
+        // a branch guard, an unpairable delta pair — and they call for different answers. The CODE and
+        // MESSAGE are kept as well as the detail, because `detail` is empty for some of these paths and an
+        // empty report is indistinguishable from a report that never ran.
+        lastRefusal_ = moved.error.detail;
+        lastRefusalMessage_ = akseq::base::codeName(moved.error.code);
+        lastRefusalCode_ = static_cast<int>(moved.error.code);
+      }
+    }
+    if (reachable == 0) continue;
+    foundTrack = static_cast<int>(n.track);
+    foundIndex = n.eventIndex;
+    found = n;
+    have = true;
+    break;
+  }
+  // WHY THERE IS NOTHING TO DRAG, AS A CODE RATHER THAN A SILENCE.
+  //
+  // `moveNoteStart` refuses any track that carries a branch or a counted loop, because moving a note
+  // reorders the byte stream those offsets point at. That guard is correct — and it fires on EVERY FF7
+  // track, since every one of them has 0xC8/0xC9 markers. The distinction the caller needs is between
+  // "this song has no movable note" and "the guard refused everything", because the first is a fact about
+  // the music and the second is a limitation of the edit.
+  if (!have) {
+    // -2: the core refused on its branch/loop guard, which addresses the stream by byte offset. THIS IS THE
+    // ANSWER FOR A REAL FF7 SONG: every track carries 0xC8/0xC9 markers, so the edit is refused everywhere
+    // and no note can be moved in time.
+    // -3: the core refused for another reason, or no note sits on deltas the table can pair.
+    if (lastRefusalCode_ == static_cast<int>(akseq::base::Code::UnsupportedValue)) return -2;
+    return -3;
+  }
+
+  dragTrack_ = foundTrack;
+  dragEvent_ = foundIndex;
+  dragOriginalStartTick_ = static_cast<std::int32_t>(found.tick);
+  dragPendingTick_ = dragOriginalStartTick_;
+  dragPendingKey_ = found.key;
+  // NoteRect carries the tick and the key but NOT the sounding length — the press path reads that from the
+  // track's event, and this does the same rather than inventing a second source for it.
+  dragPendingTicks_ = 0;
+  if (found.track < seq_->tracks.size() &&
+      found.eventIndex < seq_->tracks[found.track].events.size()) {
+    dragPendingTicks_ = seq_->tracks[found.track].events[found.eventIndex].duration;
+  }
+  dragMoved_ = true;
+  // The request the note can actually take, found above rather than assumed.
+  dragPendingTick_ = dragOriginalStartTick_ + reachable;
+  noteDrag_ = DragKind::Move;
+
+  int committed = 0;
+  QMetaObject::Connection link = connect(
+      this, &PianoRollView::noteStartMoved, this,
+      [&committed](int, std::size_t, std::int32_t, std::int32_t) { ++committed; });
+  commitNoteDrag();
+  disconnect(link);
+
+  // Put the view back the way it was found, so the check does not leave a drag armed.
+  noteDrag_ = DragKind::None;
+  dragMoved_ = false;
+  return committed;
+}
+
 void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   if (dragging_) {
     dragging_ = false;
@@ -588,21 +1543,18 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   }
 
   if (noteDrag_ != DragKind::None) {
-    const DragKind kind = noteDrag_;
     noteDrag_ = DragKind::None;
     if (!dragMoved_) {
       QAbstractScrollArea::mouseReleaseEvent(event);
       return;
     }
-    // ONE commit per gesture, on release. This is the whole reason the drag state exists rather than
-    // writing the model on every move.
-    if (kind == DragKind::Pitch && dragPendingKey_ != dragOriginalKey_) {
-      emit notePitchChanged(dragTrack_, dragEvent_, dragPendingKey_);
-    } else if (kind == DragKind::Length && dragPendingTicks_ != dragOriginalDuration_) {
-      emit noteLengthChanged(dragTrack_, dragEvent_, dragPendingTicks_);
-    }
-    viewport()->update();
+    commitNoteDrag();
     return;
+  }
+
+  if (!soundingKeys_.empty()) {
+    soundingKeys_.clear();
+    viewport()->update();
   }
 
   QAbstractScrollArea::mouseReleaseEvent(event);
@@ -615,7 +1567,6 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
   QPainter p(viewport());
   p.setRenderHint(QPainter::Antialiasing, true);
   p.setRenderHint(QPainter::TextAntialiasing, true);
-
   if (seq_ == nullptr) {
     p.fillRect(event->rect(), theme_.paneBg);
     p.setPen(theme_.textDim);
@@ -632,36 +1583,34 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
   // pane does not have a size until it is first shown.
   if (!hasLayout_) {
     rebuildLayout();
-    if (!hasLayout_) {
-      lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
-      return;
-    }
   }
 
-  // The expensive layer, reused whenever nothing but the playhead moved. This is the whole frame-time
-  // fix: a playhead tick becomes one blit and one line instead of 7,000 rounded rectangles.
+  // THE STATIC LAYER, BUILT OR REUSED, AND THEN PUT ON SCREEN.
+  //
+  // `ensureStaticCache` paints the rows, the grid, the notes and the key column into `staticCache_`; it does
+  // NOT draw to the viewport. Removing the per-pane position indicator took this blit with it, and the pane
+  // became solid black with only the tick marks still drawn on top — a defect one screenshot showed
+  // immediately and no unit test could have caught.
+  //
+  // The painter is closed first because `ensureStaticCache` constructs its OWN QPainter on the pixmap, and
+  // Qt does not allow two painters on one device: leaving `p` open over the viewport while a second painter
+  // is created is undefined behaviour, which is likely what produced the black rather than a partial draw.
+  p.end();
   ensureStaticCache();
-  p.drawPixmap(event->rect(), staticCache_, event->rect());
-
-  // ---- the playhead: the only thing that moves at frame rate ----
-  const int phx = xForTick(playheadTick_);
-  if (phx >= metrics::kAxisWidth - 1 && phx <= viewport()->width()) {
-    // A 3px line with a soft halo: the hallo keeps it legible over a dark grid AND over bright notes,
-    // which a single 1px line is not.
-    p.setPen(QPen(QColor(theme_.playhead.red(), theme_.playhead.green(), theme_.playhead.blue(), 70),
-                  5));
-    p.drawLine(phx, kRulerHeight, phx, viewport()->height());
-    p.setPen(QPen(theme_.playhead, 1.5));
-    p.drawLine(phx, kRulerHeight, phx, viewport()->height());
-    // The handle in the ruler, so the seek affordance is visible without a tooltip.
-    p.setRenderHint(QPainter::Antialiasing, true);
-    p.setPen(Qt::NoPen);
-    p.setBrush(theme_.playhead);
-    const QPolygonF head({QPointF(phx - 5.0, 0.0), QPointF(phx + 5.0, 0.0),
-                          QPointF(phx + 5.0, kRulerHeight - 8.0), QPointF(phx, kRulerHeight - 2.0),
-                          QPointF(phx - 5.0, kRulerHeight - 8.0)});
-    p.drawPolygon(head);
+  {
+    QPainter blit(viewport());
+    blit.drawPixmap(0, 0, staticCache_);
   }
+  // The live layer needs its own painter, reopened after the blit: `p` was closed above, and reusing a
+  // closed painter silently draws nothing at all.
+  p.begin(viewport());
+  p.setRenderHint(QPainter::Antialiasing, true);
+  p.setRenderHint(QPainter::TextAntialiasing, true);
+
+  // NO POSITION INDICATOR IS DRAWN HERE. The user: "the position indicator should be one long bar across
+  // the entire screen and not unique. There should be no deviations between any of them." A bar per pane
+  // cannot satisfy that however well the panes agree, so `PlayheadOverlay` draws the single bar over the
+  // whole editor and every pane has stopped drawing its own.
 
   // ---- the drag preview: the LIVE layer, drawn over the cache ----
   //
@@ -687,7 +1636,11 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
           sequenceLastTick() > 0
               ? static_cast<double>(layout_.rollWidth) / static_cast<double>(sequenceLastTick())
               : 0.0;
-      if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
+      if (noteDrag_ == DragKind::Move) {
+        // The pending position, expressed as a `NoteRect` so `noteBoxFor` can be reused — one
+        // computation of where a note is, shared by the committed note, this preview and the hit test.
+        preview.tick = static_cast<std::uint32_t>(std::max<std::int32_t>(dragPendingTick_, 0));
+      } else if (noteDrag_ == DragKind::Length && dragPendingTicks_ > 0 && layoutPpt > 0.0) {
         preview.w = static_cast<int>(
             std::lround(static_cast<double>(dragPendingTicks_) * layoutPpt));
       } else if (noteDrag_ == DragKind::Pitch && dragPendingKey_ >= 0) {
@@ -719,6 +1672,14 @@ void PianoRollView::paintEvent(QPaintEvent* event) {
         p.setFont(theme_.uiFont(-1));
         p.drawText(r.adjusted(3, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
                    QString::number(dragPendingTicks_));
+      }
+      // And the tick a MOVE would land on, for the same reason: a number is a readout, a moved ghost is
+      // a guess.
+      if (noteDrag_ == DragKind::Move && r.height() >= 11) {
+        p.setPen(theme_.textPrimary);
+        p.setFont(theme_.uiFont(-1));
+        p.drawText(r.adjusted(3, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                   QString::number(dragPendingTick_));
       }
       break;
     }

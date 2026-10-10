@@ -1,0 +1,822 @@
+// Akao Sequencer — the FF4 import, in Replace Soundbank mode. Three defects the user reported, each
+// pinned by a check that FAILS against the code as it was:
+//
+//   1. "FF4 samples imported are not looping correctly."
+//      Measured cause: in Replace mode the converter still emitted FF7 program numbers, and the FF4
+//      bank indexes its articulations by FF4 SAMPLE ID, so `program % 22` selected a different
+//      instrument. For The Prelude that meant FF7 program 42 (a sustaining string ensemble, sample 1)
+//      resolving to row 20 - sample 21, a ONE-SHOT timbale. The loop machinery itself was fine, and
+//      section [2] measures that separately so the two claims cannot be confused: every looped
+//      articulation in the bank keeps sounding for two seconds, every one-shot decays to zero.
+//
+//   2. "They're not mapping correctly (wrong samples play)."
+//      `AkaoBank::programMap`, filled by `buildFf4Bank`, is now the authority for an FF4 bank, and
+//      `SnesConvertOptions::replaceSoundbank` makes the converter emit the sample id. Section [2]
+//      checks the map is exact for all 22 ids - including id 22, where the old modulo gave ROW 0.
+//
+//   3. "It is showing the song looping like a hundred times... it should only play once through and
+//      then loop when loop is enabled."
+//      Two causes, both pinned in [3]: the infinite FF4 loop was written as FF7 `0xC9` operand 0,
+//      which the format defines as 256 PASSES (measured: 789,504 expanded ticks for The Prelude, read
+//      by the transport as 3h15m), and `layOutSequence` pointed `track.loopPoint` at the `0xC8` itself
+//      rather than at the body's first event, which made the Player's loop lookup fail - so the
+//      transport showed a DISABLED "no loop" and the toggle the user asked for could not be turned on.
+//
+// =============================================================================
+// WHAT THIS TEST DOES NOT CATCH
+// =============================================================================
+//
+//   1. IT DOES NOT IDENTIFY A SAMPLE BY EAR. The mapping is pinned structurally (programMap) and by
+//      behaviour (a looped row sustains, a one-shot does not), but "sample 4 is really a harp" rests
+//      on FF4SNES/instruments.json's own measurements, not on this file.
+//   2. IT DOES NOT TEST THE FF7 BANK. The program map is empty for a bank read out of a PSF and every
+//      FF7 path depends on that; `akao_bank_collections` and the gate suites cover those.
+//   3. IT DOES NOT TEST AN SPC-RESTRICTED BANK. `buildFf4Bank(rom, spc)` orders rows by ARAM upload
+//      address; the map is what makes that safe, and this file only builds the full 22-row bank.
+//   4. IT DOES NOT PROVE THE EXPORTED PSF LOOPS. FF7's `0xC9` operand cannot express "for ever", so a
+//      single pass is written and the loop POINT is in the file for the sequencer to use. What a real
+//      FF7 driver does with a one-pass loop file is not measured here.
+//   5. IT DOES NOT TOUCH THE MODAL OR THE SHELL. `--snes-song` in the application path is the wiring
+//      this file cannot see (AGENTS.md rule 5: confirm the wiring, not only the mechanism).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/play/akao_bank.h"
+#include "akseq/play/player.h"
+#include "akseq/play/timeline_expand.h"
+#include "test_harness.h"
+
+namespace {
+// One PSX ADPCM block: 16 bytes carrying 28 samples. Named here because this test measures the bank in
+// bytes and the loops in blocks, and neither should be a bare 28.
+constexpr std::size_t kSpuBlockSamples = 28u;
+
+namespace akao = akseq::codec::akao;
+namespace snes = akseq::codec::snes;
+
+std::string envValue(const char* name) {
+#ifdef _MSC_VER
+  char* buffer = nullptr;
+  std::size_t size = 0;
+  if (_dupenv_s(&buffer, &size, name) != 0 || buffer == nullptr) return {};
+  std::string value(buffer);
+  std::free(buffer);
+  return value;
+#else
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string() : std::string(value);
+#endif
+}
+
+bool fileExists(const std::string& path) {
+  std::ifstream probe(path, std::ios::binary);
+  return static_cast<bool>(probe);
+}
+
+std::string findFf4Rom() {
+  const std::string fromEnv = envValue("AKSEQ_FF4_ROM");
+  if (!fromEnv.empty()) return fileExists(fromEnv) ? fromEnv : std::string();
+  const char* candidates[2] = {"I:/music work/spc/ff4/Final Fantasy II (USA).sfc",
+                               "I:/Emulators/SNES/ROMs/Final Fantasy IV (Japan).sfc"};
+  for (const char* candidate : candidates) {
+    if (fileExists(candidate)) return candidate;
+  }
+  return {};
+}
+
+std::vector<std::uint8_t> readAll(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  return std::vector<std::uint8_t>(std::istreambuf_iterator<char>(in),
+                                   std::istreambuf_iterator<char>());
+}
+
+double rms(const std::vector<std::int16_t>& pcm, std::size_t from, std::size_t count) {
+  double sum = 0.0;
+  std::size_t n = 0;
+  for (std::size_t i = from; i < from + count && i < pcm.size(); ++i) {
+    const double v = static_cast<double>(pcm[i]);
+    sum += v * v;
+    ++n;
+  }
+  return n == 0 ? 0.0 : std::sqrt(sum / static_cast<double>(n));
+}
+
+// THE FUNDAMENTAL OF A PERIODIC STRETCH, by normalised autocorrelation. The SMALLEST lag within 2% of
+// the best correlation wins, because a lag of two periods correlates almost as well as one and picking
+// the strongest would report half the pitch. Returns 0 when nothing periodic is found.
+//
+// `lagLimit` MATTERS NOW THAT LOOPS ARE LENGTHENED. A repeated loop body is periodic at the REPEAT length
+// as well as at the waveform's period, and the repeat is the longer and stronger of the two: searching
+// lags up to count/2 found the repeat (a 16 Hz "fundamental" for a 1 kHz flute) instead of the waveform.
+// The caller passes a limit comfortably below the shortest repeat so the estimate is the pitch, not the
+// loop's own repetition rate.
+double estimateF0(const std::vector<std::int16_t>& pcm, std::size_t from, std::size_t count,
+                  double rate, std::size_t lagLimit = 3000) {
+  if (from >= pcm.size()) return 0.0;
+  count = std::min(count, pcm.size() - from);
+  if (count < 1024) return 0.0;
+  double mean = 0.0;
+  for (std::size_t i = 0; i < count; ++i) mean += pcm[from + i];
+  mean /= static_cast<double>(count);
+
+  const std::size_t maxLag = std::min<std::size_t>(count / 2, lagLimit);
+  std::vector<double> score(maxLag + 1, 0.0);
+  double best = 0.0;
+  for (std::size_t lag = 4; lag <= maxLag; ++lag) {
+    double sab = 0.0;
+    double sa = 0.0;
+    double sb = 0.0;
+    for (std::size_t i = 0; i + lag < count; ++i) {
+      const double x = static_cast<double>(pcm[from + i]) - mean;
+      const double y = static_cast<double>(pcm[from + i + lag]) - mean;
+      sab += x * y;
+      sa += x * x;
+      sb += y * y;
+    }
+    score[lag] = (sa > 0.0 && sb > 0.0) ? sab / std::sqrt(sa * sb) : 0.0;
+    if (score[lag] > best) best = score[lag];
+  }
+  if (best < 0.5) return 0.0;
+  std::size_t bestLag = 0;
+  for (std::size_t lag = 4; lag <= maxLag; ++lag) {
+    if (score[lag] >= best * 0.98) {
+      bestLag = lag;
+      break;
+    }
+  }
+  if (bestLag == 0) return 0.0;
+  // SUB-SAMPLE RESOLUTION, which the integer lag alone does not have: one lag step at the flute's pitch
+  // is 44 -> 43 samples, i.e. 40 cents, so a 6-cent correction is invisible to it. A parabola through the
+  // correlation peak recovers the fractional lag (to well under a cent here).
+  double refined = static_cast<double>(bestLag);
+  if (bestLag > 4 && bestLag < maxLag) {
+    const double a = score[bestLag - 1];
+    const double b = score[bestLag];
+    const double c = score[bestLag + 1];
+    const double denom = a - 2.0 * b + c;
+    if (std::fabs(denom) > 1e-12) {
+      const double delta = 0.5 * (a - c) / denom;
+      if (std::fabs(delta) < 1.0) refined = static_cast<double>(bestLag) + delta;
+    }
+  }
+  return rate / refined;
+}
+
+akao::Event makeEvent(std::uint32_t offset, std::uint8_t opcode, std::uint8_t operands,
+                      std::int32_t tick, akao::Category category, const char* name) {
+  akao::Event e;
+  e.offset = offset;
+  e.opcode = opcode;
+  e.operandBytes = operands;
+  e.tick = tick;
+  e.category = category;
+  e.mnemonic = name;
+  return e;
+}
+
+akao::Event noteEvent(std::uint32_t offset, std::int32_t tick, std::int32_t duration) {
+  akao::Event e = makeEvent(offset, 0x0B, 0, tick, akao::Category::Note, "Note");
+  e.duration = duration;
+  e.deltaTime = duration;
+  e.key = 60;
+  return e;
+}
+
+// One held note through the given bank, for `seconds`, left channel only.
+std::vector<std::int16_t> renderNote(const akseq::play::AkaoBank& bank, int program, int key,
+                                     double seconds) {
+  akao::Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  seq.size = static_cast<std::uint16_t>(4096 - 0x10);
+  akao::Track track;
+  track.offset = 0x20;
+  akao::Event change = makeEvent(0x21, 0xA1, 1, 0, akao::Category::Control, "ProgramChange");
+  change.operand = program;
+  track.events.push_back(change);
+  akao::Event note = noteEvent(0x22, 6, 400000);
+  // THE ARTICULATION'S OWN UNITY KEY, not the fixture's default 60: at 0x1000 the voice consumes one
+  // source sample per output sample, so the render is the sample. A key that is not unity resamples it
+  // and the loop-level comparison would be measuring the resampler's envelope instead.
+  note.key = key;
+  track.events.push_back(note);
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+
+  akseq::play::PlayerOptions options;
+  options.bank = std::make_shared<const akseq::play::AkaoBank>(bank);
+  options.loop = false;
+  options.playbackSeconds = seconds;
+  akseq::play::Player player(seq, options);
+  const std::size_t frames = static_cast<std::size_t>(seconds * 44100.0);
+  std::vector<std::int16_t> stereo(frames * 2, 0);
+  player.render(stereo.data(), frames);
+  std::vector<std::int16_t> left(frames, 0);
+  for (std::size_t f = 0; f < frames; ++f) left[f] = stereo[f * 2];
+  return left;
+}
+
+// A one-track sequence with a counted loop over its opening body, laid out the way the FF7 DECODER
+// lays one out (body first, then the LoopUntil, then the rest of the music).
+//
+// `loopPointAtC8` selects the WRONG convention on purpose - `loopPoint` = the LoopStart's own byte -
+// so section [1] can prove the check sees the difference rather than passing either way.
+akao::Sequence loopedSequence(bool loopPointAtC8) {
+  akao::Sequence seq;
+  seq.ppqn = 48;
+  seq.reverbType = 1;
+  akao::Track track;
+  track.offset = 0x14;
+  track.events.push_back(makeEvent(0x20, 0xC8, 0, 0, akao::Category::Loop, "LoopStart"));
+  track.events.push_back(noteEvent(0x21, 0, 48));   // the loop body's first event
+  track.events.push_back(noteEvent(0x22, 48, 48));
+  akao::Event until = makeEvent(0x30, 0xC9, 1, 96, akao::Category::Loop, "LoopUntil");
+  until.raw[0] = 2;
+  until.operand = 2;
+  track.events.push_back(until);
+  track.events.push_back(noteEvent(0x31, 144, 48));  // music after the loop
+  track.events.push_back(makeEvent(0x32, 0xA0, 0, 192, akao::Category::End, "End"));
+  track.reachedEnd = true;
+  track.loops = true;
+  track.loopEnd = 0x30;
+  track.loopPoint = loopPointAtC8 ? 0x20u : 0x21u;
+  seq.tracks.push_back(std::move(track));
+  seq.length = 0x33;
+  seq.size = static_cast<std::uint16_t>(0x33 - 0x10);
+  return seq;
+}
+
+}  // namespace
+
+int main() {
+  using akseq::chip::test::finish;
+
+  // =============================================================================================
+  // [1] THE LOOP CONTRACT, fixture-free: the Player finds a loop whose `loopPoint` is the BODY'S
+  //     FIRST EVENT, and does NOT find one whose `loopPoint` is the LoopStart itself. The second half
+  //     is the falsifier - it is the exact state the SNES converter used to emit.
+  // =============================================================================================
+  std::printf("[1] the Player's loop lookup: body-first vs LoopStart-first\n");
+  {
+    akao::Sequence seq = loopedSequence(/*loopPointAtC8=*/false);
+    akseq::play::PlayerOptions options;
+    options.loop = true;
+    options.playbackSeconds = 1.0;
+    akseq::play::Player player(seq, options);
+    std::printf("  body-first loopPoint 0x21: hasLoop=%d loopStart=%d loopEnd=%d looping=%d\n",
+                player.hasLoop() ? 1 : 0, player.loopStartTick(), player.loopEndTick(),
+                player.looping() ? 1 : 0);
+    AKSEQ_CHECK(player.hasLoop());
+    AKSEQ_CHECK_EQ(player.loopStartTick(), 0);
+    AKSEQ_CHECK(player.loopEndTick() > player.loopStartTick());
+    AKSEQ_CHECK(player.looping());
+
+    akao::Sequence old = loopedSequence(/*loopPointAtC8=*/true);
+    akseq::play::Player oldPlayer(old, options);
+    std::printf("  LoopStart-first loopPoint 0x20 (the old output): hasLoop=%d (must be 0)\n",
+                oldPlayer.hasLoop() ? 1 : 0);
+    AKSEQ_CHECK(!oldPlayer.hasLoop());
+  }
+
+  // =============================================================================================
+  // [2] THE FF4 BANK: what loops, what it encodes, what a program selects, and what sounds.
+  // =============================================================================================
+  const std::string romPath = findFf4Rom();
+  if (romPath.empty()) {
+    std::printf("\n*** SKIPPED: NO FF4 ROM FOUND - sections [2] and [3] DID NOT RUN ***\n");
+    std::printf("*** looked at $AKSEQ_FF4_ROM and I:/music work/spc/ff4/Final Fantasy II (USA).sfc\n");
+    std::printf("*** A skip is not a pass.\n");
+    return 3;  // CTest maps 3 to SKIPPED via SKIP_RETURN_CODE
+  }
+  const std::vector<std::uint8_t> rom = readAll(romPath);
+  AKSEQ_CHECK(!rom.empty());
+
+  const akseq::play::Ff4Bank built = akseq::play::buildFf4Bank(rom, {});
+  AKSEQ_CHECK(built.ok());
+  if (!built.ok()) {
+    std::printf("  FF4 bank build failed: %s\n", built.error.c_str());
+    return finish("ff4_import");
+  }
+
+  std::printf("\n[2] the FF4 bank: %zu row(s), %u bytes of SPU ADPCM\n", built.rows.size(),
+              built.bank.sampleSize);
+  {
+    // The looped set is the audio-verified one from FF4SNES/instruments.json, whose 'source' field
+    // records a measurement per id (looped/one-shot, duration, sustain). Pinned as a SET because the
+    // split decides whether a sustained part can sustain at all.
+    const std::set<int> kLoopedIds = {1, 2, 3, 5, 6, 7, 9, 11, 16, 22};
+    std::set<int> looped;
+    for (const auto& row : built.rows) {
+      if (row.looped) looped.insert(row.sampleId);
+    }
+    std::printf("  looped ids:");
+    for (const int id : looped) std::printf(" %d", id);
+    std::printf("  (%zu looped, %zu one-shot)\n", looped.size(), built.rows.size() - looped.size());
+    AKSEQ_CHECK(looped == kLoopedIds);
+
+    // The ENCODED data has to carry the flags the Player acts on: one Loop-Start block AT the loop
+    // point (which is also what latches the repeat address from the data) and End|Repeat on the last
+    // block; a one-shot must carry neither and must end with End+Mute.
+    std::size_t flagErrors = 0;
+    for (std::size_t i = 0; i < built.rows.size(); ++i) {
+      const akseq::play::Ff4BankRow& row = built.rows[i];
+      const std::size_t first = row.spuStart - built.bank.spuDest;
+      const std::size_t blocks = row.spuSamples / 28u * 16u / 16u;
+      int startBlocks = 0;
+      std::size_t startAt = 0;
+      for (std::size_t b = 0; b < blocks; ++b) {
+        if ((built.bank.samples[first + b * 16u + 1u] & 0x04u) != 0) {
+          ++startBlocks;
+          startAt = b;
+        }
+      }
+      const std::uint8_t lastFlags = built.bank.samples[first + (blocks - 1) * 16u + 1u];
+      if (row.looped) {
+        const bool ok = startBlocks == 1 && startAt == (row.spuLoop - row.spuStart) / 16u &&
+                        (lastFlags & 0x03u) == 0x03u;
+        if (!ok) {
+          ++flagErrors;
+          std::printf("  row %zu (sample %d): LOOPED but the flags are wrong: %d start block(s) at "
+                      "%zu, last flags 0x%02X\n", i, row.sampleId, startBlocks, startAt, lastFlags);
+        }
+      } else if (startBlocks != 0 || (lastFlags & 0x03u) != 0x01u) {
+        ++flagErrors;
+        std::printf("  row %zu (sample %d): ONE-SHOT but the flags are wrong: %d start block(s), "
+                    "last flags 0x%02X\n", i, row.sampleId, startBlocks, lastFlags);
+      }
+    }
+    AKSEQ_CHECK_EQ(flagErrors, 0u);
+
+    // THE PROGRAM MAP. Sample ids are 1-based and the articulation list is 0-based, so this is the
+    // one place the mapping can be wrong - and it was: the old rule gave `22 % 22 = 0`.
+    std::size_t mapErrors = 0;
+    for (std::size_t i = 0; i < built.rows.size(); ++i) {
+      const int id = built.rows[i].sampleId;
+      if (static_cast<std::size_t>(id) >= built.bank.programMap.size() ||
+          built.bank.programMap[static_cast<std::size_t>(id)] != static_cast<std::int32_t>(i)) {
+        ++mapErrors;
+      }
+    }
+    AKSEQ_CHECK_EQ(mapErrors, 0u);
+    AKSEQ_CHECK_EQ(built.bank.programMap[22], 21);  // the row the old modulo sent to 0
+    AKSEQ_CHECK_EQ(built.bank.programMap[1], 0);    // and the one it sent to row 1
+    std::printf("  program map: %zu entries, sample 22 -> row %d, sample 1 -> row %d\n",
+                built.bank.programMap.size(), built.bank.programMap[22], built.bank.programMap[1]);
+
+    // ---- THE BANK NAMES ITS OWN ARTICULATIONS, THROUGH THE SAME CALL THE PLAYER MAKES -------------
+    //
+    // The user's second report: "the names of the instruments are just ch1 ch2 etc and not using the
+    // instrument names like they do in FF7". The track row asks for the name of the articulation a
+    // program selects, so the name has to come from the BANK - whose articulations, in Replace Soundbank
+    // mode, are FF4 samples addressed by FF4 sample id, not FF7 programs. `articulationForProgram` is
+    // the Player's own mapping, so the row cannot be labelled with one instrument while another plays.
+    std::size_t nameErrors = 0;
+    for (int sampleId = 1; sampleId <= 22; ++sampleId) {
+      const std::size_t articulation = built.bank.articulationForProgram(sampleId);
+      if (built.bank.nameForArticulation(articulation) != snes::ff4SampleName(sampleId)) {
+        ++nameErrors;
+      }
+    }
+    AKSEQ_CHECK_EQ(nameErrors, 0u);
+    // And the resolution is the map's own answer, not a second derivation that could drift from it.
+    for (int sampleId = 1; sampleId <= 22; ++sampleId) {
+      AKSEQ_CHECK_EQ(built.bank.articulationForProgram(sampleId),
+                     static_cast<std::size_t>(built.bank.programMap[sampleId]));
+    }
+    std::printf("  articulation names: sample 1 -> '%s', sample 7 -> '%s' (22/22 resolve by sample "
+                "id)\n", built.bank.nameForArticulation(built.bank.articulationForProgram(1)).c_str(),
+                built.bank.nameForArticulation(built.bank.articulationForProgram(7)).c_str());
+
+    // THE TWO NAME TABLES MUST AGREE. The bank labels its rows from `kFf4InstrumentNames` and the
+    // mapping modal reads `codec::snes::ff4SampleName`; until this round they held DIFFERENT
+    // vocabularies - the bank printed the descriptive guesses that FF4SNES/instruments.json
+    // contradicts per id - so the same sample had two names and no way to tell which was measured.
+    std::size_t nameMismatches = 0;
+    for (const auto& row : built.rows) {
+      if (row.name != snes::ff4SampleName(row.sampleId)) ++nameMismatches;
+    }
+    AKSEQ_CHECK_EQ(nameMismatches, 0u);
+
+    // WHAT SOUNDS. Two seconds of a held note per sample id, through the bank, comparing the opening
+    // 100 ms with the last 100 ms. A looped articulation keeps its level (measured 0.96..1.13 over the
+    // 10); a one-shot decays to silence (measured exactly 0.0 over the 12). The thresholds are far
+    // apart on purpose: this is a falsifier for "the samples do not loop", not a fidelity metric.
+    std::size_t loopedSustained = 0;
+    std::size_t oneShotDecayed = 0;
+    double worstLoopedRatio = 100.0;
+    double worstOneShotRatio = 0.0;
+    for (int sampleId = 1; sampleId <= 22; ++sampleId) {
+      const std::int32_t art = built.bank.programMap[static_cast<std::size_t>(sampleId)];
+      if (art < 0) continue;
+      const akseq::play::Ff4BankRow& row = built.rows[static_cast<std::size_t>(art)];
+      const std::vector<std::int16_t> left = renderNote(built.bank, sampleId, row.unityKey, 2.0);
+      const double head = rms(left, 2205, 4410);
+      const double tail = rms(left, left.size() - 4410, 4410);
+      const double ratio = head > 0.0 ? tail / head : 0.0;
+      if (row.looped) {
+        worstLoopedRatio = std::min(worstLoopedRatio, ratio);
+        if (ratio > 0.5) ++loopedSustained;
+      } else {
+        worstOneShotRatio = std::max(worstOneShotRatio, ratio);
+        if (ratio < 0.05) ++oneShotDecayed;
+      }
+    }
+    std::printf("  2 s held note per sample id: %zu/10 looped keep >50%% of their level (worst %.2f); "
+                "%zu/12 one-shots decay below 5%% (worst %.2f)\n",
+                loopedSustained, worstLoopedRatio, oneShotDecayed, worstOneShotRatio);
+    AKSEQ_CHECK_EQ(loopedSustained, 10u);
+    AKSEQ_CHECK_EQ(oneShotDecayed, 12u);
+
+    // ---- THE LOOP POINTS COME FROM THE LOOP TABLE'S OWN LAYOUT --------------------------------
+    //
+    // The ROM loop table is 4-byte entries indexed by SAMPLE ID, the offset being the u16 at +2 of the
+    // entry. Two falsifiers for that reading, both of which the previous 2-byte `(id-1)` read failed:
+    //
+    //   * every LOOPED sample must have a non-zero offset inside itself. The old read gave eight of the
+    //     ten looped samples an offset of ZERO, which is why FF4's flute looped its whole 21 ms sample -
+    //     attack, silence and all - instead of its two-block wavetable loop;
+    //   * every ONE-SHOT must have offset zero. The old read gave five one-shots a non-zero offset,
+    //     which is meaningless for them but is exactly the kind of wrongness the check exists to catch.
+    std::size_t loopedWithZero = 0;
+    std::size_t oneShotWithLoopRegion = 0;
+    std::size_t loopOutOfRange = 0;
+    for (const auto& row : built.rows) {
+      if (row.looped) {
+        if (row.sourceLoopSample == 0) ++loopedWithZero;
+        if (row.sourceLoopSample >= row.sourceSamples) ++loopOutOfRange;
+      } else if (row.sourceLoopSample != row.sourceSamples) {
+        // A one-shot carries no loop region at all: `sourceLoopSample == sourceSamples` is how the
+        // build spells "nothing loops here" (see the field's comment in akako_bank.h).
+        ++oneShotWithLoopRegion;
+      }
+    }
+    std::printf("  loop offsets: %zu looped rows with offset 0, %zu one-shots claiming a loop region, "
+                "%zu offsets outside the sample\n", loopedWithZero, oneShotWithLoopRegion,
+                loopOutOfRange);
+    AKSEQ_CHECK_EQ(loopedWithZero, 0u);
+    AKSEQ_CHECK_EQ(oneShotWithLoopRegion, 0u);
+    AKSEQ_CHECK_EQ(loopOutOfRange, 0u);
+
+    // AND THE PITCH THE LOOP ENDS UP PLAYING AT. A PSX repeat address is a block address, so the encoded
+    // loop is a whole number of 28-sample blocks and any residual length error is a pitch error. FF4's
+    // flute is the case that matters - its ROM loop is TWO blocks, so the grid could be 386 cents out -
+    // and the fix is not the pitch register but the loop's LENGTH: the build repeats a short loop body
+    // until the snapped length is close to the ideal one. Measured directly: render the same articulation
+    // twice, once as built and once with the residual correction removed from a copy of the bank, and the
+    // ratio of the two fundamentals must be that correction in cents.
+    {
+      const std::int32_t fluteArt = built.bank.programMap[7];
+      AKSEQ_CHECK(fluteArt >= 0);
+      const akseq::play::Ff4BankRow& flute = built.rows[static_cast<std::size_t>(fluteArt)];
+      AKSEQ_CHECK(flute.looped);
+      std::printf("  flute (sample 7): loop starts %zu sample(s) in of %zu, repeated %zux, error "
+                  "%.1f cents, correction %d cents\n",
+                  flute.sourceLoopSample, flute.sourceSamples, flute.loopRepeats,
+                  flute.loopLengthErrorCents, flute.loopPitchCorrectionCents);
+      // THE EXTENSION IS WHAT MAKES THIS SMALL. A two-block loop at this ratio cannot land on the grid
+      // within 100 cents; a repeated one can land within ten, and the pitch register only has to make up
+      // the difference - which is the point, because that register retunes the ATTACK as well, and the
+      // attack is 95 % of this sample.
+      AKSEQ_CHECK(flute.loopRepeats > 1);
+      AKSEQ_CHECK(std::fabs(flute.loopLengthErrorCents) <= 10.0);
+      AKSEQ_CHECK(std::fabs(static_cast<double>(flute.loopPitchCorrectionCents)) <= 10.0);
+      AKSEQ_CHECK_EQ(flute.loopPitchCorrectionCents,
+                     -static_cast<int>(std::llround(flute.loopLengthErrorCents)));
+
+      akseq::play::AkaoBank uncorrected = built.bank;
+      uncorrected.articulations[static_cast<std::size_t>(fluteArt)].fineTuneCents =
+          flute.fineTuneCents;  // the loop correction removed, the instrument's tuning kept
+
+      const std::vector<std::int16_t> withCorrection =
+          renderNote(built.bank, 7, flute.unityKey, 2.0);
+      const std::vector<std::int16_t> without =
+          renderNote(uncorrected, 7, flute.unityKey, 2.0);
+      // The lag limit keeps the estimate on the WAVEFORM's period rather than the repeat's: the flute's
+      // pitch is about 1 kHz (a 44-sample lag) and its loop is thousands of samples long.
+      const double f0With = estimateF0(withCorrection, 44100u * 3 / 2, 8192, 44100.0, 256);
+      const double f0Without = estimateF0(without, 44100u * 3 / 2, 8192, 44100.0, 256);
+      const double measuredCents =
+          (f0Without > 0.0 && f0With > 0.0) ? 1200.0 * std::log2(f0With / f0Without) : 0.0;
+      std::printf("  flute pitch: %.1f Hz with the correction, %.1f Hz without -> %+.0f cents "
+                  "(the correction is %+d)\n",
+                  f0With, f0Without, measuredCents, flute.loopPitchCorrectionCents);
+      AKSEQ_CHECK(f0With > 0.0 && f0Without > 0.0);
+      AKSEQ_CHECK(std::fabs(measuredCents - flute.loopPitchCorrectionCents) < 25.0);
+      // AND IT IS THE WAVETABLE LOOP, NOT THE WHOLE SAMPLE: pitching the entire 21 ms sample up to the
+      // note would give about 787 Hz, which is what the wrong loop table did before this round's fix.
+      AKSEQ_CHECK(f0With > 900.0 && f0With < 1100.0);
+    }
+
+    // EVERY LOOPED INSTRUMENT, not just the flute: the residual the grid leaves after the build has
+    // repeated the loop as far as it usefully can. 128 blocks is the build's own ceiling (81 ms), whose
+    // grid floor is 7 cents, so ten is the bar with a little room for a loop that lands badly.
+    std::size_t loopedRows = 0;
+    double worstResidual = 0.0;
+    int worstId = 0;
+    for (const auto& row : built.rows) {
+      if (!row.looped) continue;
+      ++loopedRows;
+      if (std::fabs(row.loopLengthErrorCents) > worstResidual) {
+        worstResidual = std::fabs(row.loopLengthErrorCents);
+        worstId = row.sampleId;
+      }
+      AKSEQ_CHECK(std::fabs(row.loopLengthErrorCents) <= 10.0);
+      AKSEQ_CHECK_EQ(row.loopPitchCorrectionCents,
+                     -static_cast<int>(std::llround(row.loopLengthErrorCents)));
+    }
+    std::printf("  every looped row: %zu checked, worst residual %.1f cents (sample %d)\n", loopedRows,
+                worstResidual, worstId);
+    AKSEQ_CHECK_EQ(loopedRows, 10u);
+    AKSEQ_CHECK(worstResidual <= 10.0);
+    // NOTHING THAT WAS ALREADY IN TUNE WAS TOUCHED, and the repeat budget is real: FF4's strings (id 1)
+    // and organ (id 5) carry 672- and 320-block loops that were already within 2.5 cents, so repeating
+    // them would have cost MEGABYTES for nothing. This is the check that would catch a chooser that
+    // lengthened every loop it saw.
+    for (int longLoopId : {1, 5, 11, 16}) {
+      const std::int32_t art = built.bank.programMap[longLoopId];
+      if (art < 0) continue;
+      AKSEQ_CHECK_EQ(built.rows[static_cast<std::size_t>(art)].loopRepeats, 1u);
+    }
+    // AND THE WHOLE EXTENSION COSTS A FEW KILOBYTES. The bank was 104 KB before the loops were repeated;
+    // 160 KB is a generous ceiling that still fails loudly if a long loop ever gets repeated.
+    std::size_t bankBytes = 0;
+    for (const auto& row : built.rows) bankBytes += row.spuSamples / kSpuBlockSamples * 16u;
+    std::printf("  bank after loop extension: %zu bytes of SPU ADPCM\n", bankBytes);
+    AKSEQ_CHECK(bankBytes < 160u * 1024u);
+  }
+
+  // =============================================================================================
+  // [3] THE CONVERTED SONG: one pass, a loop point the Player can find, and the loop switch.
+  // =============================================================================================
+  std::printf("\n[3] the converted Prelude: one pass, and a loop the toggle can use\n");
+  {
+    int preludeIndex = -1;
+    for (const auto& song : snes::listSnesSongs(rom)) {
+      if (song.title == "The Prelude") preludeIndex = song.index;
+    }
+    AKSEQ_CHECK(preludeIndex >= 0);
+    if (preludeIndex < 0) return finish("ff4_import");
+
+    // ---- REPLACE MODE: the program is the FF4 SAMPLE ID ----
+    snes::SnesConvertOptions replaceOpts{};
+    replaceOpts.replaceSoundbank = true;
+    const auto replaced = snes::decodeSnesSongToFf7(rom, preludeIndex, replaceOpts);
+    AKSEQ_CHECK(replaced.ok());
+    if (!replaced.ok()) {
+      std::printf("  conversion failed: %s\n", replaced.error.detail.c_str());
+      return finish("ff4_import");
+    }
+    const akao::Sequence& seq = replaced.value;
+
+    std::set<int> emitted;
+    for (const auto& track : seq.tracks) {
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xA1) emitted.insert(e.raw[0]);
+      }
+    }
+    std::printf("  programs emitted in REPLACE mode:");
+    for (const int p : emitted) std::printf(" %d", p);
+    std::printf("  (the FF4 sample ids)\n");
+    AKSEQ_CHECK(emitted == std::set<int>({4, 1, 7}));
+
+    // ---- MAPPED MODE: the same song, the FF7 programs the mapping chose ----
+    snes::SnesConvertOptions mappedOpts{};
+    mappedOpts.instrumentMapping = {{4, 47}, {1, 42}, {7, 46}};
+    const auto mapped = snes::decodeSnesSongToFf7(rom, preludeIndex, mappedOpts);
+    AKSEQ_CHECK(mapped.ok());
+    if (mapped.ok()) {
+      std::set<int> mappedPrograms;
+      for (const auto& track : mapped.value.tracks) {
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xA1) mappedPrograms.insert(e.raw[0]);
+        }
+      }
+      std::printf("  programs emitted in MAPPED mode:");
+      for (const int p : mappedPrograms) std::printf(" %d", p);
+      std::printf("  (the FF7 programs)\n");
+      AKSEQ_CHECK(mappedPrograms == std::set<int>({47, 42, 46}));
+    }
+
+    // ---- ONE PASS, AND A LOOP POINT THE PLAYER CAN RESOLVE ----
+    std::size_t tracksWith256 = 0;
+    std::size_t tracksWithWrongLoopPoint = 0;
+    std::size_t loopingTracks = 0;
+    for (const auto& track : seq.tracks) {
+      std::size_t c8 = 0;
+      std::size_t c9 = 0;
+      for (std::size_t i = 0; i < track.events.size(); ++i) {
+        const akao::Event& e = track.events[i];
+        if (e.opcode == 0xC8) {
+          ++c8;
+          const std::uint32_t want =
+              i + 1 < track.events.size() ? track.events[i + 1].offset : e.offset;
+          if (track.loopPoint != want) ++tracksWithWrongLoopPoint;
+        } else if (e.opcode == 0xC9) {
+          ++c9;
+          if (e.raw[0] == 0) ++tracksWith256;
+        }
+      }
+      if (track.loops) ++loopingTracks;
+      AKSEQ_CHECK(c8 == 1 && c9 == 1);
+    }
+    std::printf("  %zu of %zu track(s) loop; %zu still carry 0xC9 operand 0 (256 passes); %zu have a "
+                "loopPoint that is not the body's first event\n",
+                loopingTracks, seq.tracks.size(), tracksWith256, tracksWithWrongLoopPoint);
+    AKSEQ_CHECK_EQ(tracksWith256, 0u);
+    AKSEQ_CHECK_EQ(tracksWithWrongLoopPoint, 0u);
+
+    const auto timeline = akseq::play::buildExpandedTimeline(seq);
+    std::printf("  expanded timeline: %d tick(s) - one pass (256 passes measured 789504)\n",
+                timeline.lastTick);
+    AKSEQ_CHECK_EQ(timeline.lastTick, 6144);
+    AKSEQ_CHECK(timeline.lastTick < 20000);  // a factor of ~128 below the 256-pass figure
+
+    // ---- THE LOOP THE TOGGLE USES ----
+    {
+      akseq::play::PlayerOptions options;
+      options.bank = akseq::play::buildFf4BankForImport(rom, {});
+      AKSEQ_CHECK(options.bank != nullptr);
+      options.loop = true;
+      options.playbackSeconds = 0.0;
+      akseq::play::Player player(seq, options);
+      std::printf("  Player: hasLoop=%d loopStart=%d loopEnd=%d total=%.1f s\n",
+                  player.hasLoop() ? 1 : 0, player.loopStartTick(), player.loopEndTick(),
+                  player.totalSeconds());
+      AKSEQ_CHECK(player.hasLoop());
+      // THE SONG'S LOOP STARTS WHERE THE EARLIEST TRACK'S DOES, because that is the rule the Player
+      // already applies to every FF7 song (it takes the minimum across looping tracks). For The
+      // Prelude the three arpeggio layers open their loop at tick 0 - their whole part is the loop
+      // body - while the five melody tracks loop from 3072. Before the fix this was not 0 or 3072 but
+      // NO LOOP AT ALL, which is the defect this line exists for.
+      AKSEQ_CHECK_EQ(player.loopStartTick(), 0);
+      AKSEQ_CHECK(player.loopEndTick() > player.loopStartTick());
+      AKSEQ_CHECK(player.totalSeconds() > 60.0 && player.totalSeconds() < 300.0);  // one pass
+    }
+    {
+      akseq::play::PlayerOptions options;
+      options.bank = akseq::play::buildFf4BankForImport(rom, {});
+      options.loop = false;
+      options.playbackSeconds = 0.0;
+      akseq::play::Player player(seq, options);
+      std::printf("  Player with loop OFF: hasLoop=%d looping=%d\n", player.hasLoop() ? 1 : 0,
+                  player.looping() ? 1 : 0);
+      AKSEQ_CHECK(player.hasLoop());
+      AKSEQ_CHECK(!player.looping());  // "play once through, and loop only when loop is enabled"
+    }
+
+    // ---- THE DIAGNOSTICS SAY SO, so the report a user reads is a checked artifact ----
+    bool explains = false;
+    for (const std::string& line : seq.diagnostics) {
+      if (line.find("ONE pass") != std::string::npos) explains = true;
+    }
+    AKSEQ_CHECK(explains);
+  }
+
+  // =============================================================================================
+  // [4] THE 0xDC VOLUME ENVELOPES: level programs become expression fades.
+  // =============================================================================================
+  //
+  // FF4's 0xDC does not select an ADSR: it points the voice at a program of volume LEVELS that the driver
+  // walks one byte per tick (docs/27). The converter used to drop it; it now emits one 0xA9 ExpressionFade
+  // per monotonic run, with the program's first level as an instant Volume and a one-tick fade to silence
+  // at the end (which is what the hardware's GAIN decay does when the program terminates).
+  //
+  // THIS TEST READS THE PROGRAMS FROM THE ROM ITSELF, at the addresses docs/27 records, and checks that
+  // every target the conversion emits is one of their levels. That is the property that matters: a fade
+  // target the ROM does not contain would mean the converter invented a volume.
+  std::printf("\n[4] the 0xDC volume envelopes: level programs become expression fades\n");
+  {
+    constexpr std::uint32_t kTableRom = 0x022214u;
+    // The LoROM mapping, NOT a flat ARAM-to-ROM delta: see the constant's comment in the converter. A flat
+    // delta is 0x20000 short and reads the driver's code, where plenty of bytes look like a program.
+    constexpr std::uint32_t kProgramRomBase = 0x12510u;
+    const auto romProgram = [&](std::uint8_t preset) {
+      std::vector<std::uint8_t> levels;
+      // THE POINTER TABLE IS INDEXED BY PRESET, doubled: the handler opens with `ASL A` (ARAM $0F1E).
+      const std::size_t at = kTableRom + static_cast<std::size_t>(preset) * 2u;
+      if (at + 1 >= rom.size()) return levels;
+      const std::uint16_t pointer =
+          static_cast<std::uint16_t>(rom[at] | (static_cast<std::uint16_t>(rom[at + 1]) << 8));
+      if (pointer < 0xF900u || pointer >= 0xFC00u) return levels;
+      std::size_t p = static_cast<std::size_t>(pointer) + kProgramRomBase;
+      while (p < rom.size() && levels.size() < 96 && rom[p] != 0x00) levels.push_back(rom[p++]);
+      return levels;
+    };
+
+    // The programs themselves, as a check on the addresses: preset 1 is the ascending ramp at ARAM $F91B,
+    // and its first bytes were read out of a snapshot in docs/27.
+    const std::vector<std::uint8_t> ramp = romProgram(1);
+    std::printf("  ROM program for preset 1: %zu levels, first four:", ramp.size());
+    for (std::size_t i = 0; i < std::min<std::size_t>(4, ramp.size()); ++i) {
+      std::printf(" %02X", ramp[i]);
+    }
+    std::printf("\n");
+    AKSEQ_CHECK(ramp.size() >= 8);
+    AKSEQ_CHECK(!ramp.empty() && ramp.front() == 0x26);
+
+    // EVERY LEVEL ANY PROGRAM HOLDS, as the legal set of targets.
+    std::set<int> legalTargets{0};  // 0 is the terminator's fade to silence
+    std::size_t programsSeen = 0;
+    for (int preset = 0; preset < 20; ++preset) {
+      const std::vector<std::uint8_t> levels = romProgram(static_cast<std::uint8_t>(preset));
+      if (levels.empty()) continue;
+      ++programsSeen;
+      for (const std::uint8_t level : levels) legalTargets.insert((level >> 1) & 0x7F);
+    }
+    std::printf("  %zu programs read from the ROM, %zu distinct legal fade targets\n", programsSeen,
+                legalTargets.size());
+    AKSEQ_CHECK(programsSeen >= 10);
+
+    // NOW THE CONVERSION, over every FF4 song: how many use 0xDC, and are their targets legal?
+    std::size_t songsWithEnvelope = 0;
+    std::size_t fadesEmitted = 0;
+    std::size_t illegalTargets = 0;
+    std::size_t droppedEnvelope = 0;
+    std::vector<std::string> dropLines;
+    std::vector<int> illegalSamples;
+    // 0xF2 VOLUME FADES ARE ALSO 0xA9, and their targets are the song's own volumes rather than an
+    // envelope program's levels. Turning that conversion off leaves every 0xA9 in the output coming from
+    // 0xDC, which is what makes the target check exact instead of nearly-exact.
+    snes::SnesConvertOptions opts{};
+    opts.replaceSoundbank = true;
+    opts.convertSwellsToExpressionFade = false;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      const auto converted = snes::decodeSnesSongToFf7(rom, entry.index, opts);
+      if (!converted.ok()) continue;
+      bool usesEnvelope = false;
+      for (const std::string& note : converted.value.diagnostics) {
+        if (note.find("ExpressionFades") != std::string::npos) usesEnvelope = true;
+        if (note.find("neither the SPC snapshot nor the ROM copy carries") != std::string::npos) {
+          ++droppedEnvelope;
+          if (dropLines.size() < 4) dropLines.push_back(note);
+        }
+      }
+      if (usesEnvelope) ++songsWithEnvelope;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode != 0xA9) continue;
+          ++fadesEmitted;
+          if (legalTargets.count(event.raw[1]) == 0) {
+            ++illegalTargets;
+            if (illegalSamples.size() < 8) illegalSamples.push_back(event.raw[1]);
+          }
+        }
+      }
+    }
+    std::printf("  songs using 0xDC: %zu; expression fades emitted: %zu; targets outside the ROM's "
+                "levels: %zu; envelope programs not found: %zu\n",
+                songsWithEnvelope, fadesEmitted, illegalTargets, droppedEnvelope);
+    std::printf("  illegal targets seen:");
+    for (const int t : illegalSamples) std::printf(" %d", t);
+    std::printf("\n");
+    for (const std::string& line : dropLines) std::printf("  drop: %s\n", line.c_str());
+    AKSEQ_CHECK(songsWithEnvelope > 0);
+    AKSEQ_CHECK(fadesEmitted > 0);
+    AKSEQ_CHECK(illegalTargets == 0);
+    // A ROM-path lookup that failed would say so, and every failure means a dropped envelope.
+    AKSEQ_CHECK(droppedEnvelope == 0);
+
+    // NO BODY IS LEFT SILENT. FF7 has no per-voice volume automation, so an ExpressionFade to 0 sets the
+    // TRACK's expression and the track stays there - which is how a first cut of this muted whole channels
+    // (the user: "it seems that the channels are silent at the moment"). The hardware's program terminator
+    // decays one VOICE, and that is the note's release here, not a track-wide zero.
+    std::size_t fadesToSilence = 0;
+    std::size_t zeroVolumes = 0;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      const auto converted = snes::decodeSnesSongToFf7(rom, entry.index, opts);
+      if (!converted.ok()) continue;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xA9 && event.raw[1] == 0) ++fadesToSilence;
+          if (event.opcode == 0xA3 && event.raw[0] == 0) ++zeroVolumes;
+        }
+      }
+    }
+    std::printf("  fades to silence: %zu; volume events set to zero: %zu\n", fadesToSilence, zeroVolumes);
+    AKSEQ_CHECK(fadesToSilence == 0);
+    // A ZERO VOLUME IN THE EVENTS IS NOT THIS CONVERSION'S DOING unless it is a program's first level, and
+    // no program starts that low: the check below is on the ROM's own data. (FF4 songs do set volume 0
+    // themselves through 0xF2, which is the song's instruction and is left alone.)
+    std::size_t silentProgramStarts = 0;
+    for (int preset = 0; preset < 20; ++preset) {
+      const std::vector<std::uint8_t> levels = romProgram(static_cast<std::uint8_t>(preset));
+      if (levels.empty()) continue;
+      if (((levels.front() >> 1) & 0x7F) == 0) ++silentProgramStarts;
+    }
+    std::printf("  envelope programs whose first level would map to volume 0: %zu\n", silentProgramStarts);
+    AKSEQ_CHECK(silentProgramStarts == 0);
+  }
+
+  return finish("ff4_import");
+}

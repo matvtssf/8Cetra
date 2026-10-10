@@ -178,6 +178,26 @@ void drawSnap(QPainter& p, qreal s, const QColor& c, bool on) {
   }
 }
 
+void drawReverb(QPainter& p, qreal s, const QColor& c, bool on) {
+  Q_UNUSED(on);
+  // Reverb / reflection waves: sound source dot at bottom-left and 3 expanding reflection arcs
+  p.setPen(Qt::NoPen);
+  p.setBrush(c);
+  const qreal cx = s * 0.28;
+  const qreal cy = s * 0.72;
+  p.drawEllipse(QPointF(cx, cy), s * 0.09, s * 0.09);
+
+  for (int i = 1; i <= 3; ++i) {
+    const qreal r = s * (0.16 + 0.16 * i);
+    QPen pen(c, std::max(1.2, s * (0.11 - 0.015 * i)));
+    pen.setCapStyle(Qt::RoundCap);
+    p.setPen(pen);
+    p.setBrush(Qt::NoBrush);
+    const QRectF arcRect(cx - r, cy - r, r * 2.0, r * 2.0);
+    p.drawArc(arcRect, 10 * 16, 70 * 16);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The File pane's glyphs
 // ---------------------------------------------------------------------------------------------
@@ -302,10 +322,40 @@ QIcon transportIcon(TransportIcon which, const QColor& colour, int size, bool on
     case TransportIcon::Stop:          drawStop(p, s, colour); break;
     case TransportIcon::Loop:          drawLoop(p, s, colour, on); break;
     case TransportIcon::Snap:          drawSnap(p, s, colour, on); break;
+    case TransportIcon::Reverb:        drawReverb(p, s, colour, on); break;
   }
   p.end();
 
   return QIcon(pm);
+}
+
+void drawChip(QPainter& p, qreal s, const QColor& c) {
+  // A square chip package with pin lines extending from each edge.
+  const qreal pad = s * 0.22;
+  const QRectF body(pad, pad, s - pad * 2.0, s - pad * 2.0);
+  p.setPen(Qt::NoPen);
+  p.setBrush(c);
+  p.drawRoundedRect(body, 1.0, 1.0);
+
+  p.setPen(QPen(c, std::max<qreal>(1.0, s * 0.09), Qt::SolidLine, Qt::FlatCap));
+  const qreal p1 = s * 0.36;
+  const qreal p2 = s * 0.64;
+
+  // Top pins
+  p.drawLine(QPointF(p1, 0.0), QPointF(p1, pad));
+  p.drawLine(QPointF(p2, 0.0), QPointF(p2, pad));
+
+  // Bottom pins
+  p.drawLine(QPointF(p1, s - pad), QPointF(p1, s));
+  p.drawLine(QPointF(p2, s - pad), QPointF(p2, s));
+
+  // Left pins
+  p.drawLine(QPointF(0.0, p1), QPointF(pad, p1));
+  p.drawLine(QPointF(0.0, p2), QPointF(pad, p2));
+
+  // Right pins
+  p.drawLine(QPointF(s - pad, p1), QPointF(s, p1));
+  p.drawLine(QPointF(s - pad, p2), QPointF(s, p2));
 }
 
 QIcon fileIcon(FileIcon which, const QColor& colour, int size) {
@@ -317,6 +367,16 @@ QIcon fileIcon(FileIcon which, const QColor& colour, int size) {
   QPainter p(&pm);
   p.setRenderHint(QPainter::Antialiasing, true);
   drawFileIcon(p, size, colour, which);
+  p.end();
+  return QIcon(pm);
+}
+
+QIcon chipIcon(const QColor& colour, int size) {
+  QPixmap pm(size, size);
+  pm.fill(Qt::transparent);
+  QPainter p(&pm);
+  p.setRenderHint(QPainter::Antialiasing, true);
+  drawChip(p, size, colour);
   p.end();
   return QIcon(pm);
 }

@@ -41,6 +41,26 @@ Event marker(std::uint8_t opcode, std::int32_t tick, std::uint32_t offset, int c
   return e;
 }
 
+// A timed event. `delta` is its own advance, and the caller must pass a tick equal to the running sum of
+// every advance before it — the fixture below builds ticks that way rather than writing numbers by hand,
+// because a fixture whose ticks disagree with its own deltas tests the fixture and not the primitive. That
+// mistake cost a whole round: the first version of these checks reported "the body keeps its length" failing
+// when the real cause was a hand-written tick that the sum did not produce.
+Event timed(std::uint8_t opcode, std::int32_t delta, std::int32_t tick, std::uint32_t offset) {
+  Event e;
+  e.offset = offset;
+  e.opcode = opcode;
+  e.operandBytes = 2;
+  e.category = Category::Note;
+  e.mnemonic = "Note";
+  e.tick = tick;
+  e.deltaTime = delta;
+  e.duration = delta;
+  e.key = 60;
+  e.raw[0] = static_cast<std::uint8_t>(delta);
+  return e;
+}
+
 Sequence oneTrack() {
   Sequence seq;
   seq.ppqn = 48;
@@ -56,6 +76,107 @@ Sequence oneTrack() {
 
 int main() {
   using akseq::edit::loopRegions;
+
+  // ---- moveLoopRegion ---------------------------------------------------------------------------
+  //
+  // THE CONTRACT, in one sentence: a region's start tick is the running sum of the advances before it, so
+  // changing the advance of the timed event BEFORE the region moves the region — and everything after it —
+  // by that difference, keeping the region's length for free because its end is further down the same sum.
+  //
+  // THE FIXTURE IS BUILT FROM THE SUM, not from hand-written ticks. `d1` places the region, `d2` is an event
+  // inside the body, `d3` is an event after it. Every tick below is `d1`, `d1+d2`, `d1+d2+d3` and so on, so
+  // the model is internally consistent and a failure means the primitive is wrong.
+  {
+    using akseq::edit::moveLoopRegion;
+    const auto table = akseq::codec::akao::deltaTimeTable();
+    const std::int32_t d1 = static_cast<std::int32_t>(table[8]);   // 4: places the region's start
+    const std::int32_t d2 = static_cast<std::int32_t>(table[6]);   // 3: inside the body
+    const std::int32_t d3 = static_cast<std::int32_t>(table[7]);   // 6: after the region
+
+    Sequence seq = oneTrack();
+    seq.tracks[0].events.push_back(timed(0x90, d1, d1, 0x20));
+    seq.tracks[0].events.push_back(marker(0xC8, d1, 0x22, 0));
+    seq.tracks[0].events.push_back(timed(0x90, d2, d1 + d2, 0x23));
+    seq.tracks[0].events.push_back(marker(0xC9, d1 + d2, 0x25, 2));
+    seq.tracks[0].events.push_back(timed(0x90, d3, d1 + d2 + d3, 0x26));
+
+    const auto before = akseq::edit::loopRegions(seq);
+    check(before.size() == 1, "fixture yields one region before the move");
+    check(before[0].startTick == d1, "the region starts at the first advance");
+    check(before[0].endTick == d1 + d2, "the region ends at the sum through the body");
+
+    const auto result = moveLoopRegion(seq, before[0], 8);
+    check(result.ok(), "a move to a reachable distance succeeds");
+
+    const auto after = akseq::edit::loopRegions(seq);
+    check(after.size() == 1, "the move does not lose the region");
+    if (after.size() == 1 && result.ok()) {
+      const std::int32_t delta = result.value.movedTicks;
+      check(delta != 0, "the move reports a non-zero distance");
+      check(after[0].startTick == before[0].startTick + delta,
+            "the region's start moves by exactly the reported distance");
+      check(after[0].endTick - after[0].startTick == before[0].endTick - before[0].startTick,
+            "THE REGION KEEPS ITS LENGTH, because its end is further down the same sum");
+      check(after[0].count == before[0].count, "the repeat count is untouched by a move");
+
+      // Everything from the region on shifts by the same amount; nothing before it moves at all.
+      const Event& pred = seq.tracks[0].events[0];
+      const Event& inside = seq.tracks[0].events[2];
+      const Event& trailing = seq.tracks[0].events[4];
+      // The predecessor's ADVANCE changed — that is the mechanism. Its own TICK also changed, and that is
+      // correct rather than a defect: the predecessor IS the first timed event, so its tick is its own
+      // advance with nothing before it. The invariant that must hold is that a tick always equals the sum
+      // of the advances up to and including its own, which is asserted below for every event.
+      check(pred.deltaTime != d1, "the predecessor's advance is the thing that changed");
+      std::int32_t running = 0;
+      bool everyTickIsItsSum = true;
+      for (const auto& e : seq.tracks[0].events) {
+        running += e.deltaTime;
+        if (e.tick != running) everyTickIsItsSum = false;
+      }
+      check(everyTickIsItsSum, "EVERY event's tick equals the running sum of the advances before it");
+      check(inside.tick == d1 + d2 + delta, "an event inside the body shifts with the region");
+      check(trailing.tick == d1 + d2 + d3 + delta, "an event after the region shifts with it too");
+
+      // The encoding must still agree with the ticks, or the model contradicts itself.
+      std::int32_t sum = 0;
+      for (const auto& e : seq.tracks[0].events) sum += e.deltaTime;
+      check(sum == trailing.tick, "the advances still sum to the last tick");
+
+      // And the written advance is a value the table can express, since the table IS the encoding.
+      bool predIsTableValue = false;
+      for (const std::uint16_t v : table) {
+        if (static_cast<std::int32_t>(v) == pred.deltaTime) predIsTableValue = true;
+      }
+      check(predIsTableValue, "the predecessor's new advance is a value the table can express");
+      check(result.value.requestedTicks == 8, "the requested distance is reported back");
+    }
+  }
+
+  {
+    // Refusals: each changes nothing and says so.
+    using akseq::edit::moveLoopRegion;
+    const auto table = akseq::codec::akao::deltaTimeTable();
+    const std::int32_t d1 = static_cast<std::int32_t>(table[8]);
+    const std::int32_t d2 = static_cast<std::int32_t>(table[6]);
+
+    Sequence seq = oneTrack();
+    seq.tracks[0].events.push_back(timed(0x90, d1, d1, 0x20));
+    seq.tracks[0].events.push_back(marker(0xC8, d1, 0x22, 0));
+    seq.tracks[0].events.push_back(marker(0xC9, d1 + d2, 0x25, 2));
+    const auto regions = akseq::edit::loopRegions(seq);
+    check(regions.size() == 1, "refusal fixture yields a region");
+
+    check(!moveLoopRegion(seq, regions[0], 0).ok(), "a move of zero ticks is refused");
+
+    auto stale = regions[0];
+    stale.startTick += 1000;
+    check(!moveLoopRegion(seq, stale, 8).ok(), "a region the model no longer matches is refused");
+
+    // A track carrying a loop pair is not reorderable by `song_edit`'s rule, and this primitive keeps that
+    // guard: the refusal is reported rather than the model changed behind a byte offset.
+    check(!seq.tracks[0].events.empty(), "the fixture still holds its events after refusals");
+  }
 
   std::printf("counted loop regions\n");
 

@@ -198,6 +198,8 @@ mml.cancel = Cancel
 action.reverb = Reverb off
 status.reverb.off = reverb bypassed - the song's own reverb events are ignored
 status.reverb.on = reverb on - the song's reverb events apply again
+status.reverb.solo = reverb solo - dryness shut off (wet only)
+status.reverb.unsolo = reverb unsolo - normal playback restored
 
 # --- the instrument / sample model (docs/12) ---------------------------------------------------
 app.tab.samples = SAMPLES
@@ -257,6 +259,10 @@ instrument.unity = unity key
 instrument.finetune = fine tune
 instrument.adsrraw = raw ADSR
 instrument.knob.hint = drag a knob, or click it and type a number - the graph moves as you turn it
+#. Shown on the envelope pane's knobs, which are DISABLED because bank editing is not implemented:
+#. the pane renders the envelope the audio uses, and a knob that changed only the picture would be
+#. a control that lies. Says so rather than leaving the user to wonder if they are dragging wrongly.
+instrument.knob.readonly = shown as played; editing the envelope is not implemented yet
 instrument.samplefield.hint = type a value, Enter applies it and writes the manifest, Escape abandons it
 
 keyboard.nobank = no sample bank is loaded, so there is nothing to play
@@ -350,7 +356,7 @@ driver.score.memory = MEMORY
 driver.limit.channels = PSF output is limited to 24 channels; SPC export will be limited to 8
 #. The two export ceilings the user named. Kept as one sentence so a translator keeps the contrast.
 driver.limit.aram = the SPU has 512 KiB of sample RAM; running out does not drop notes
-driver.priority.todo = NOT IMPLEMENTED YET - needs the effect that alternates a channel so a release rings
+driver.priority.todo = NOT IMPLEMENTED YET - this driver's lowest-priority channel allocation is not implemented
 #. The channel-priority effect the user asked for: "This needs implementation as well. It needs to be
 #. added as an effect." It is listed here so the interface says what is missing rather than implying
 #. the driver already does it.
@@ -384,7 +390,10 @@ song.aram.over = {over} over the hardware's sample memory - playback is unaffect
 #. "We should not have limits (everything should always play back), but we should show hardware limits
 #. at the very least." (user). So this is a WARNING, never a refusal.
 song.bank = sample bank
-song.opcodes = events
+#. The sequence's own byte count in the ARAM breakdown. It is BYTES, which is why this says "opcodes" and
+#. not "events": the line above it in this pane says "a ringing ADSR release may take another channel", and a
+#. byte count under the word "events" reads as a count of something the sentence just mentioned.
+song.opcodes = opcodes
 song.nothing = no song is loaded
 song.new.name = New Song
 #. The default title of a song created with New Song, and the stem of its default export file name.
@@ -422,9 +431,10 @@ menu.edit.modulation = Modulation...
 menu.edit.export.manifest = Export Instrument Manifest...
 
 #. Tooltips on the transport buttons.
-transport.playPause.hint = Play / pause (Space)
-transport.stop.hint = Stop and rewind
-transport.reverb.hint = Bypass the SPU reverb
+transport.playPause.hint = Play / pause (Space, shift+Space)
+transport.stop.hint = Stop (Esc)
+transport.reverb.hint = Effects bypass (R) - Left click: Bypass, Right click: Solo
+transport.reverb.bypassed.hint = Effects bypassed (R) - Left click: Re-engage, Right click: Solo
 transport.tempo.hint = Tempo in BPM - edit and press Enter
 transport.reverb = Reverb
 
@@ -479,6 +489,31 @@ arrangement.level.hint = track {track}  level {value}
 arrangement.pan.hint = track {track}  pan {value}
 #. Pan's zero: neither left nor right.
 arrangement.pan.centre = centre
+#. The effect rack's first tab: every effect the selected track touches, each on its own lane.
+fx.tab.main = Main
+#. A per-effect tab whose effect is inserted but has written no breakpoints yet. Distinct from
+#. `lanes.none`, which says the TRACK uses no effects at all.
+rack.no.values = no {effect} values on this track
+#. A region's repeat count, changed by clicking its `#x` badge. The sentence names the track and both
+#. numbers, because "was x2" is what tells the user the click landed where they aimed.
+status.loopcount = track {track}  repeat x{after} (was x{before})
+#. The refusal when a click asked to change a region that is no longer there — a loop region is matched on
+#. (track, start, end) rather than by index, so a stale handle lands here rather than rewriting a different loop.
+status.loopcount.noregion = no loop region at that position
+#. A region dragged to a new position. BOTH numbers are named: only a delta-table value can be
+#. written, so the distance the pointer asked for and the one the format could express differ.
+status.loopmove = track {track}  moved {achieved} ticks (asked {requested})
+#. A note time drag that the model accepted. Both numbers, because only a delta-table value can be
+#. written, so the distance asked for and the one applied differ.
+status.move.done = track {track}  note moved {achieved} ticks (asked {requested})
+#. A note drag refused because the TRACK addresses the stream by byte offset (0xC8/0xC9 loops,
+#. 0xF0 branches). This is a property of the song, not of the note, and it affects every track here.
+status.move.looped = track {track}: this track uses counted loops or branches, so a note cannot be moved in time
+#. The nearest reachable distance is zero, so the note is already where a drag would put it.
+status.move.nowhere = track {track}: this note has no room to move
+undo.label.notemove = note move on track {track}: {before} -> {after}
+#. The undo label for a region move; substituted into `status.undid` / `status.redid`.
+undo.label.loopmove = region move on track {track}: {before} -> {after}
 #. A track that touches no effect gets NO lane rather than an empty one, so this says so.
 lanes.none = track {track} uses no effects
 #. Breakpoint count. One and many are separate sentences because Japanese does not pluralise.
@@ -487,6 +522,8 @@ lanes.points = {count} pts
 
 # --- Qt shell: panes and dialogs (Q6b) --------------------------------------------------------
 keyboard.pressed = key {key} (velocity {velocity})
+#. A piano key's click, which auditions the instrument in force at the playhead on the selected track.
+keyboard.audition = key {key}  program {program}
 instrument.tip.samples = {count} sample(s): {ids}
 instrument.sample.missing = {id} (not in bank)
 instrument.gmbank = GM bank
@@ -546,7 +583,7 @@ modulation.shape.unsupported = shape not carried by this build
 #. The F1 help overlay's contents. The Win32 shell painted a full-screen GDI panel; this says the same
 #. thing in the status line, because the bindings are what the user needs and the panel was just how GDI
 #. had to deliver them.
-help.bindings = Space play/pause   Esc stop   N snap   M mute   S solo   L loop   F2 language   F4 modulation   Ins/Del note   Ctrl+Z/Y undo/redo   +/- transpose   Home/End start/end   arrows scroll
+help.bindings = Space play/pause   Esc stop   N snap   M mute   S solo   L loop   R reverb   F2 language   F4 modulation   Ins/Del note   Ctrl+Z/Y undo/redo   +/- transpose   Home/End start/end   arrows scroll
 
 
 #. Rail tooltips. The label is the tab's name; the hint says what the tab is for.
@@ -578,6 +615,9 @@ menu.view.rail = Navigation rail
 menu.view.transport = Transport bar
 menu.view.status = Status bar
 menu.view.lanes = Effect lanes
+#. The View toggle that shows the effect RACK: the lanes with a tab strip along the bottom. Distinct
+#. from `menu.view.lanes` because the rack replaced the bare lanes pane as the visible surface.
+menu.view.rack = Effect rack
 #. THE LANGUAGE MENU. The user: "The shortcuts are all gone, F2 doesn't change language. Why isn't Language
 #. listed under the view menu?" The language names are NOT translated - a reader who cannot read the current
 #. language has to be able to find their own, and autonyms ("English", "日本語") are how every application
@@ -596,11 +636,18 @@ status.playback.unavailable = playback unavailable: {detail}
 transport.play.hint = Play (Space)
 transport.pause.hint = Pause (shift+Space)
 transport.rewind.hint = Rewind to the start of the song (W)
-transport.loop.hint = Loop the song's loop region (L)
+transport.loop.hint = Loop (L)
 transport.snap.hint = Snap edits to the grid (N)
 transport.bars.hint = bar.beat, from the song's own time signature
 transport.progress.hint = position in the song; the shaded band is the loop region
-transport.stop.marker.hint = Stop and return to where playback last started
+transport.stop.marker.hint = Stop (Esc)
+transport.effects.solo.hint = Reverb Solo (R) - Right click: Normal playback
+transport.vu.adsr = ADSR
+transport.vu.adsr.hint = ADSR envelope level
+transport.vu.vol = VOL
+transport.vu.vol.hint = Channel volume value
+transport.vu.full = FULL
+transport.vu.full.hint = Full volume VU (actual channel audio amplitude)
 
 transport.meter.hint = time signature, e.g. 4/4 - edits this song's signature in place
 
@@ -623,6 +670,9 @@ status.insert.tempo = inserted {bpm} bpm at tick {tick} on track {track}
 status.insert.meter = inserted time signature {meter} at tick {tick} on track {track}
 status.insert.cancelled = insert cancelled
 transport.channels.hint = the 24 SPU voices: lit means the voice is sounding. This is the hardware's own state, not the tracks': a released note stays lit while its envelope decays.
+transport.channels.adsr.hint = 24 hardware channel meters: ADSR envelope level
+transport.channels.vol.hint = 24 hardware channel meters: channel volume value
+transport.channels.full.hint = 24 hardware channel meters: actual output audio amplitude
 
 insert.position = Position (measure:beat:tick)
 insert.position.hint = Where to insert, as measure:beat:tick. Example: 3:2:048 is bar 3, beat 2, tick 48.
@@ -662,6 +712,10 @@ aram.breakdown = samples {samples}   opcodes {opcodes}   echo {echo}
 #. The three-part budget line under the ARAM meter. Values are sizes such as 471K.
 aram.title = ARAM  {driver}
 #. Pane title; {driver} is the driver name (ff7, ff4). ARAM is hardware, not a translatable word.
+aram.samples.hint = Samples: {samples}
+aram.opcodes.hint = Opcodes: {opcodes}
+aram.echo.hint = Echo: {echo}
+aram.reverb.hint = Reverb: {reverb}
 
 # The borderless window buttons (ui/shell.cpp, WindowButtons).
 window.close = Close
@@ -702,8 +756,43 @@ status.summary.nosong = no song
 # here renders as a half-English sentence in Japanese mode.
 undo.label.key = key {before} -> {after} on track {track} ({shifts} shifts)
 undo.label.mml = MML edit
+#. The undo label for a region's repeat count. A catalog sentence because it is substituted into
+#. `status.undid` / `status.redid`; an English literal here reads as half-English in Japanese (docs/21).
+undo.label.loopcount = repeat count on track {track}: x{before} -> x{after}
+#. The song's reverb preset, changed from the Songs tab. `Sequence::reverbType` is one halfword in the header,
+#. so the undo entry names the type number before and after.
+undo.label.reverb = reverb preset {before} -> {after}
 undo.label.selected = note selected: track {track} event {event}
 
 # The two ends of a modulation span, appended to status.modulation.applied.
 modulation.state.closed = closed by a matching off event
 modulation.state.stillOn = still on at the track's end
+
+# --- the reverb preset (ui/reverb_dialog.cpp, reached from the Songs tab's Reverb row) ---
+#
+# The preset is ONE field in the sequence HEADER (`Sequence::reverbType`), so it applies to the whole song and
+# not to a track. The seven PSX presets are register sets the FF7 driver carries; the six reachable ones are
+# listed by the converter's own table, so the numbers here and the numbers it matches on cannot drift.
+#. The Songs-tab row caption, beside Tracks / Hardware channels / ARAM.
+song.reverb = Reverb
+#. Dialog title.
+reverb.title = Reverb preset
+#. Said in the dialog because it is reached from the Songs tab, which is where song-wide facts live.
+reverb.note.song = The preset is one halfword in the song's own header, so it applies to the whole song rather than to one track.
+#. Provenance for an FF4 import, where the preset is DERIVED from the S-DSP echo delay rather than authored.
+#. {delay} is the echo delay in milliseconds.
+reverb.note.derived = Chosen from the FF4 echo delay of {delay} ms. FF4's echo feedback and its 8-tap FIR have no PlayStation equivalent: the preset's own comb coefficients fix the decay, and the SPU has no user filter.
+reverb.col.preset = Preset
+#. The shortest delay path in the preset: what the ear hears as the effect's onset.
+reverb.col.tap = First tap
+#. The longest delay path: the tail, and the number the FF4 converter matches a single echo tap against.
+reverb.col.extent = Extent
+#. The SPU RAM the preset's delay line occupies - the part of the ARAM budget this choice moves.
+reverb.col.aram = Buffer
+reverb.unit.ms = ms
+#. Marks the row that is the song's current preset.
+reverb.current = (current)
+#. Tooltip on the "..." button beside the Songs tab's Reverb row.
+reverb.hint = Choose the song's reverb preset
+#. Undo label and status line after a preset change. {preset} is the driver's own preset name.
+status.reverb.done = reverb preset {preset} (type {type})

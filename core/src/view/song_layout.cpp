@@ -1,4 +1,5 @@
 #include "akseq/view/song_layout.h"
+#include "akseq/play/timeline_expand.h"
 
 #include <algorithm>
 #include <cmath>
@@ -86,9 +87,15 @@ SongLayout buildSongLayout(const Sequence& seq, const SongLayoutOptions& options
   // --- the song's tick span, for scaling every block -----------------------------------
   std::uint32_t lastTick = 0;
   for (const auto& track : seq.tracks) {
-    for (const Event& e : track.events) {
-      lastTick = std::max<std::uint32_t>(
-          lastTick, static_cast<std::uint32_t>(std::max(e.tick, 0) + std::max(e.duration, 1)));
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& e = track.events[i];
+      // A NOTE'S END INCLUDES ITS TIES. A tie extends the note before it, so the song is as long as the last
+      // tie, not as long as the last note event — the same rule the player applies (see audibleTicksOfNote).
+      const std::uint32_t noteEnd =
+          e.category == Category::Note && e.key >= 0
+              ? static_cast<std::uint32_t>(std::max(e.tick, 0) + writtenTicksOfNote(track, i))
+              : static_cast<std::uint32_t>(std::max(e.tick, 0) + std::max(e.deltaTime, 1));
+      lastTick = std::max(lastTick, noteEnd);
     }
   }
   if (lastTick == 0) lastTick = 1;
@@ -102,10 +109,14 @@ SongLayout buildSongLayout(const Sequence& seq, const SongLayoutOptions& options
     const auto& track = seq.tracks[row.track];
     const int span = std::max(row.block.highestKey - row.block.lowestKey, 1);
     const float blockH = static_cast<float>(row.block.height);
-    for (const Event& e : track.events) {
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& e = track.events[i];
       if (e.category != Category::Note || e.key < 0) continue;
       const double left = static_cast<double>(std::max(e.tick, 0)) * xPerTick;
-      double right = static_cast<double>(std::max(e.tick, 0) + std::max(e.duration, 1)) * xPerTick;
+      // THE BLIP IS AS LONG AS THE NOTE IS WRITTEN. Drawing the driver's two-tick cut instead left a notch
+      // between every pair of notes — the user: "notes stopping short before the next note starts" — and the
+      // span as written is what docs/10 §10.5 says the file encodes; the cut is the driver's.
+      double right = static_cast<double>(std::max(e.tick, 0) + writtenTicksOfNote(track, i)) * xPerTick;
       // A one-tick note must still be visible: a summary that rounds notes away is a summary that
       // lies about which parts of the song are dense.
       if (right - left < 1.0) right = left + 1.0;
@@ -128,8 +139,11 @@ SongLayout buildSongLayout(const Sequence& seq, const SongLayoutOptions& options
   // From the sequence's own 0xFE Measure markers, which carry absolute bar numbers: the data
   // declares its bar numbers, so the ruler should read them rather than count bars and hope. When a
   // song has none, synthesise marks from the declared meter so the pane is never ruler-less.
+  // Gathers declared markers from the unrolled timeline so counted loops place them at their actual
+  // music ticks rather than model byte ticks.
+  const akseq::play::ExpandedTimeline timeline = akseq::play::buildExpandedTimeline(seq);
   bool anyDeclared = false;
-  for (const auto& track : seq.tracks) {
+  for (const auto& track : timeline.tracks) {
     for (const Event& e : track.events) {
       if (e.opcode != 0xFE) continue;
       MeasureMark mark;
@@ -152,6 +166,54 @@ SongLayout buildSongLayout(const Sequence& seq, const SongLayoutOptions& options
       unique.push_back(mark);
     }
     layout.measures = std::move(unique);
+  }
+
+  // AND THE RULER IS REBUILT TO THE TIMELINE IT IS DRAWN ON.
+  //
+  // The declared markers carry MODEL ticks, because a 0xFE Measure is a byte in the sequence. The panes draw the
+  // MUSIC timeline, where a counted loop occupies every pass it plays - so the markers were placed at model
+  // positions and the labels landed early by exactly the music the loops added. Measured on `109 Shinra
+  // Corporation`: the file declares bar 1 at tick 0 and bar 9 at tick 192, while the music's own bar 9 begins at
+  // tick 1536. The header therefore read "1 ... 9" with the music of bar 9 still eight bars away, which is the
+  // user's report: "it goes from Bar 1 and jumps to bar 9 instead of going to bar 2".
+  //
+  // Bars are now counted from the meter at the bar length the music actually uses, and a DECLARED number is
+  // honoured only where a declared bar begins on a counted bar line. That keeps a song which renumbers itself
+  // (a pickup, a second movement) reading correctly while a sparse declaration cannot mislabel the ruler.
+  {
+    const Meter meter = firstMeter(seq);
+    const int perBeat = meter.ticksPerBeat != 0 ? meter.ticksPerBeat : static_cast<int>(seq.ppqn);
+    const int perBar = perBeat * (meter.beatsPerMeasure != 0 ? meter.beatsPerMeasure : 4);
+    const std::int32_t rulerLastTick = std::max<std::int32_t>(
+        static_cast<std::int32_t>(layout.lastTick), timeline.lastTick);
+    if (perBar > 0 && rulerLastTick > 0) {
+      // Declared numbers, keyed by tick, so a counted bar can adopt one when they coincide.
+      std::vector<std::pair<std::int32_t, int>> declared;
+      for (const MeasureMark& mark : layout.measures) declared.emplace_back(mark.tick, mark.number);
+
+      std::vector<MeasureMark> counted;
+      int number = 1;
+      for (std::int32_t tick = 0; tick <= rulerLastTick && counted.size() < 8192; tick += perBar) {
+        MeasureMark mark;
+        mark.tick = tick;
+        mark.x = static_cast<int>(static_cast<double>(tick) * xPerTick);
+        mark.number = number;
+        // A COUNTED BAR IS NOT A DECLARED ONE. labelled means "the file said this number", and claiming it for
+        // a bar this code counted is what the song_layout test catches - "synthesised marks are marked as not
+        // declared". A bar adopts a declared number AND the declared flag only where the file really places one.
+        mark.labelled = false;
+        for (const auto& [mtick, mnumber] : declared) {
+          if (mtick == tick) {
+            mark.number = mnumber;
+            mark.labelled = true;
+            break;
+          }
+        }
+        counted.push_back(mark);
+        ++number;
+      }
+      if (!counted.empty()) layout.measures = std::move(counted);
+    }
   }
 
   const Meter meter = firstMeter(seq);

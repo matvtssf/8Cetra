@@ -2022,7 +2022,7 @@ int main() {
     const std::uint64_t before = player.notesTriggered();
 
     player.releaseAllVoices(3.0);
-    std::fill(pcm.begin(), pcm.end(), 0);
+    std::fill(pcm.begin(), pcm.end(), std::int16_t{0});
     player.render(pcm.data(), 44100 * 3);        // the whole ring-out window
     const std::uint64_t after = player.notesTriggered();
 

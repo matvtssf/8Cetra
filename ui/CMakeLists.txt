@@ -29,6 +29,11 @@ add_executable(akseq-qt WIN32
   arrangement_view.cpp
   effect_lanes_view.h
   effect_lanes_view.cpp
+  effect_rack_view.h
+  effect_rack_view.cpp
+  playhead_overlay.h
+  playhead_overlay.cpp
+  timeline_scale.h
   envelope_pane.h
   envelope_pane.cpp
   instrument_panel.h
@@ -49,6 +54,8 @@ add_executable(akseq-qt WIN32
   new_song_dialog.cpp
   insert_dialogs.h
   insert_dialogs.cpp
+  reverb_dialog.h
+  reverb_dialog.cpp
   aram_pane.h
   aram_pane.cpp
   export_dialog.h

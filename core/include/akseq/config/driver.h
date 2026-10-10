@@ -201,6 +201,33 @@ inline constexpr MusicSystemDriver kDrivers[] = {
 // dialog, the Song tab and a settings file that names a driver that no longer exists.
 inline constexpr std::string_view kDefaultDriverId = "ff7";
 
+// =============================================================================
+// WHICH CHIP THE ARAM PANE IS TALKING ABOUT
+// =============================================================================
+//
+// The pane's label answers one question: whose memory are these numbers? It must therefore come from the
+// same driver the NUMBERS come from, and there are exactly two answers, because there are exactly two
+// memory models in this registry that a session can be showing:
+//
+//   * the PlayStation SPU - 512 KiB - which is what this build actually plays. EVERY session shows its
+//     numbers, including an FF4/FF5/FF6 import: their sequences and (with Replace Soundbank) their
+//     samples are played by the PSX driver, so their byte counts are PlayStation byte counts.
+//   * the Super Famicom's SPC700 - 64 KiB - which becomes the answer when a SNES driver is `Current`
+//     and its own account is what the bar is drawing.
+//
+// IT IS DERIVED FROM THE BUDGET, NOT FROM AN ID LIST. The label used to be a chain of `id == "ff4" ||
+// id == "ff5" ...` in the shell, which keyed it off THE GAME THE SONG CAME FROM - the very mistake the
+// code below `runningDriver()` documents at length. `openRom` stamps a ROM import's id with "ff4", so
+// every FF4 import showed a SNES label over PlayStation numbers. Taking the budget that is already being
+// printed makes the label and the figures structurally incapable of disagreeing.
+//
+// The NES drivers carry `aramBytes == 0` ("not yet established") and are all `Future`, so they never
+// reach this function through `runningDriver()`; when an NES engine is implemented it will need its own
+// account and its own label, in the same change as its `Current` status.
+[[nodiscard]] constexpr std::string_view driverChipLabel(const MusicSystemDriver& driver) noexcept {
+  return driver.budget.aramBytes >= 512u * 1024u ? "PSX" : "SNES/SFC";
+}
+
 [[nodiscard]] constexpr std::span<const MusicSystemDriver> drivers() noexcept {
   return {kDrivers, sizeof(kDrivers) / sizeof(kDrivers[0])};
 }

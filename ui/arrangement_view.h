@@ -1,31 +1,56 @@
 // ArrangementView — the upper pane of the two-pane editor (docs/09 §9.3, docs/17 Q2).
 //
-// Ported from the Win32 shell's arrangement drawing inside drawApp: one row per channel, each with a
-// label and a zoomed-out "region block" summarising that whole track, over a measure ruler.
+// WHAT CHANGED, AND WHY. This pane used to squeeze the whole song into a fixed 1400px "region block"
+// with a control rail pinned beside it, and it drew NOTHING of what a sequencer track actually is: no
+// loop regions, no playhead, and a row that put the level bar, pan rail and M/S badges on the right,
+// 150px away from the channel number they belong to. The user's list:
 //
-// THE GEOMETRY IS NOT REIMPLEMENTED HERE. Every row rectangle, block rectangle, note blip and measure
-// mark comes from akseq::view::buildSongLayout() and trackRowAt() — the same portable functions the
-// Win32 shell called and the same ones that make a hit-test assertion possible without a window. This
-// view only maps them to QPainter calls and to the theme's colours.
+//   * "our note track regions should be moveable squares. They're not. Repeated notation sequences
+//     should show a #x in the top left corner showing how many times the region repeats, and should
+//     repeat that many times in the timeline";
+//   * "the tracks are badly formed. We have numbers on the left, pan solo and mute on the right. The
+//     pan, M and S buttons should be on the left column. It should read for track one for example:
+//     1 <currently playing instrument name> <pan pot> [M] [S] .. that whole column on the right
+//     shouldn't be there."
 //
-// What this replaces: the Win32 version wrote each control's rectangle into an AppState field so a
-// later WM_LBUTTONDOWN could hit-test it, which is why the arrangement's own scroll had no upper
-// bound and why a lane rectangle could outlive the lane it pointed at. Here the widget owns its
-// scroll state and hit-testing goes through trackRowAt(), so neither failure is expressible.
+// So this view now has: ONE left column per row carrying `N <instrument> <pan pot> [M] [S]`, region
+// blocks as their own outlined rectangles with an `#x` badge, those regions drawn once per repeat, and
+// a playhead. The coloured level bar and pan dot that lived on the right are gone — the pan pot IS the
+// pan control now, in the row where the track is named.
+//
+// THE TIMELINE IS THE MUSIC'S, NOT THE MODEL'S. AKAO's counted loops repeat a body `count` times, and
+// `Player` unrolls them before it schedules anything: the transport, the playhead and `secondsAtTick`
+// all live on that unrolled axis. This view therefore draws `Player::timeline()` — the unrolled events —
+// so a repeat occupies the time it actually plays and the playhead cannot fall out of line with the
+// notes under it. `buildExpandedTimeline` is the Player's own walk, called from both sides rather than
+// reimplemented, so the picture and the audio cannot disagree.
+//
+// THE GEOMETRY IS SHARED, NOT REIMPLEMENTED. Every x comes from the shell's one `TimelineScale`, so the
+// arrangement, the notation and the effect rack are the same zoom and the same scroll by construction —
+// the property the user asked for as "both top and bottom panes should match zoom".
 
 #pragma once
 
 #include "theme.h"
+#include "timeline_scale.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/edit/loop_regions.h"
+#include "akseq/play/timeline_expand.h"
 #include "akseq/view/song_layout.h"
 
 #include <QAbstractScrollArea>
-#include <QPixmap>
 
 #include <array>
+#include <string>
+#include <vector>
 
 namespace akseq::ui {
+
+// The row height at vertical zoom 1.0, and the unit the zoom multiplies. In the header because the inline
+// accessor below needs it; the CLAMPS live in the .cpp beside the code that applies them, so the two halves
+// of one rule are not in the same place without reason — the bounds are policy, the unit is geometry.
+constexpr int kBaseRowHeight = 22;
 
 class ArrangementView : public QAbstractScrollArea {
   Q_OBJECT
@@ -35,21 +60,134 @@ class ArrangementView : public QAbstractScrollArea {
 
   void setSequence(const akseq::codec::akao::Sequence* seq);
   void setTheme(const Theme& theme);
+  // The unrolled timeline the audio plays on. Taken by pointer because the Player owns it and outlives
+  // every frame this view draws; null while no song is open.
+  void setTimeline(const akseq::play::ExpandedTimeline* timeline);
+  // The one shared axis. Not owned. `applyScale()` re-reads it after anything else changes it.
+  void setScale(const TimelineScale* scale);
+  void applyScale();
+
   void setSelectedTrack(int track);
   void setMuteSolo(std::uint64_t mutedMask, std::uint64_t soloMask);
+  // The playhead, at the same tick and the same scale the notation uses, so the two panes draw ONE line
+  // across the splitter. `setPlayheadTick` is what the shell's 16ms poll pushes.
+  void setPlayheadTick(std::int32_t tick);
+  [[nodiscard]] std::int32_t playheadTick() const { return playheadTick_; }
   // The mixer. These live on the Player, not in the sequence: gain, pan, mute and solo are playback
   // state, not something a PSF can carry, so they are pushed and never rebuilt.
   void setMixer(int track, int gain, int pan);
   [[nodiscard]] int trackGain(int track) const;
   [[nodiscard]] int trackPan(int track) const;
+  // The instrument names, one per track, from the shell's instrument model. Empty entries fall back to
+  // the channel number so a row is never blank.
+  void setInstrumentNames(std::vector<std::string> names);
+
+  // ONE computation of where a row's parts are, used by the painter AND the hit test. The Win32 shell
+  // recomputed these in the paint and again in WM_LBUTTONDOWN, which is why a click could land
+  // somewhere the control was not — the failure docs/09 §9.14 calls the classic one for this pane.
+  //
+  // EVERY part is now inside the LABEL column, which is the user's item 4: the channel number, the
+  // instrument name, the pan pot and the two buttons, in that order, reading left to right.
+  struct RowParts {
+    QRect row;
+    QRect number;    // the channel number
+    QRect name;      // the instrument name
+    QRect levelTrack;  // the per-track level, 0..127
+    QRect levelFill;
+    QRect panTrack;  // the pan pot
+    QRect panDot;
+    QRect mute;
+    QRect solo;
+  };
 
   [[nodiscard]] int selectedTrack() const { return selectedTrack_; }
+  // Drives one complete region drag and returns the tick it asked for, or -1 when there is no region to drag
+  // or the drag produced no commit. The gesture's ARITHMETIC is what this exists to check: the core write is
+  // covered by the loop_regions test, but a sign error or a wrong scale in the pixel-to-tick step would make
+  // the whole feature silently do nothing.
+  //
+  // DECLARED HERE, NOT BELOW `signals:` — anything after that label is a signal to moc, which then emits a
+  // body for it and the link fails with a duplicate symbol in a file the source does not mention.
+  [[nodiscard]] std::int32_t regionDragCheck();
+  // The two zoom controls in the ruler, so the hit-test and the painter use ONE rectangle each. Exposed for
+  // the headless check: a button whose rect is computed twice is a button that can be drawn where it cannot
+  // be clicked.
+  [[nodiscard]] QRect zoomInRect() const;
+  [[nodiscard]] QRect zoomOutRect() const;
+  [[nodiscard]] int zoomButtonClicks() const { return zoomClicks_; }
+  // Press the in or out button the way the mouse handler does, and report the factor it emitted (-1 if the
+  // press landed nowhere). A hand-drawn control has no `click()` to call, so the branch is driven directly.
+  [[nodiscard]] double pressZoomButton(bool zoomIn);
+  // VERTICAL zoom for THIS pane. Not shared and not shareable: the arrangement's rows are channels, the
+  // notation's are semitones and the rack's are effect lanes, so one number cannot describe all three.
+  void setVerticalZoom(double factor);
+  [[nodiscard]] double verticalZoom() const { return verticalZoom_; }
+  [[nodiscard]] int rowHeightPx() const { return static_cast<int>(std::lround(kBaseRowHeight * verticalZoom_)); }
+  // The vertical buttons, beside the horizontal ones in the same strip.
+  // The tick under an x on the shared axis, and the seek a click on the ruler asks for.
+  // True while the ruler or a lane is being dragged to scrub the position.
+  bool draggingSeek_ = false;
+  [[nodiscard]] std::int32_t tickForX(int x) const;
+  void seekFromX(int x);
+  [[nodiscard]] QRect vZoomInRect() const;
+  [[nodiscard]] QRect vZoomOutRect() const;
+  // The row's control rectangles, and the value a press at `x` would set. Exposed so the shell's
+  // self-test can assert the row's LAYOUT and the bar's RANGE from the same numbers the painter uses,
+  // rather than from a second copy of the arithmetic that could agree while the pane was wrong.
+  [[nodiscard]] RowParts rowPartsForCheck(const akseq::view::TrackRow& row) const {
+    return rowPartsFor(row);
+  }
+  [[nodiscard]] int gainForXCheck(int track, int x) const;
+  // 0..127 from a pointer x, on a pot's own track rectangle. Static and shared, so the drag, the drawn
+  // dot and the self-test are one arithmetic rather than three that agree by luck.
+  [[nodiscard]] static int valueForX(const QRect& track, int x);
   [[nodiscard]] double lastPaintMs() const { return lastPaintMs_; }
   [[nodiscard]] int lastPaintedBlips() const { return lastPaintedBlips_; }
+  [[nodiscard]] int regionCount() const { return static_cast<int>(regions_.size()); }
+  // How many region rectangles were actually painted, counting each REPEAT separately. The user asked
+  // for a repeated region to "repeat that many times in the timeline", so the count of drawn passes is
+  // the number that proves it, not the count of regions.
+  [[nodiscard]] int lastPaintedRegionPasses() const { return lastPaintedRegionPasses_; }
+  // The text of the first region's repeat badge — `#4` — for the headless self-test.
+  [[nodiscard]] QString firstRegionBadge() const;
+  // The next repeat count in the cycle the Win32 shell used, so the pane and the model agree about what a
+  // click means. Exposed so the shell can apply it without carrying a second copy of the ladder.
+  [[nodiscard]] static int nextRepeatCount(int current, bool backwards);
+  // The instrument name each row is currently showing, one line per track, for the headless check. The
+  // user's report was that the track column is "missing the names of the instruments currently playing",
+  // and a blank cell and a failed lookup are the same picture — so the names are reported as data.
+  [[nodiscard]] std::vector<std::string> instrumentNameReport() const;
+  // The first region's ticks AND its first passes in pixels, for the headless check. "The regions are not
+  // drawn" has several causes — no regions, a region off the scroll, a zero-width rectangle — and a count
+  // of painted passes cannot tell them apart.
+  [[nodiscard]] std::string regionGeometryReport() const;
+  // How many times the shell has pushed a sequence into this view, and how many times the region list has
+  // been rebuilt. Counted rather than printed because these are read from the headless report, where the
+  // answer is unambiguous — a print can be buffered away and look like "never called".
+  [[nodiscard]] int setSequenceCalls() const { return setSequenceCalls_; }
+  // The first notes this pane draws, in tick order, as (tick, key). The arrangement's own answer to "which way do
+  // the notes go", so it can be compared with the notation's instead of inferred from pixels.
+  [[nodiscard]] std::string blipOrderReport() const;
+  // The measure marks this pane actually draws: tick and number, in order. The ruler is the thing the user reads
+  // to know where they are, so it has to be reported rather than inferred.
+  [[nodiscard]] std::string measureReport() const;
+  // The x where the timeline body starts in this pane. Reported so the shell can assert that the
+  // arrangement and the notation put tick 0 at the SAME pixel, which is what "in sync" means.
+  [[nodiscard]] int timelineOriginX() const { return kTimelineOrigin; }
+  // The pixels-per-tick this pane actually draws with, so "the panes are in sync" can be checked as a
+  // number instead of as an eyesight test. Comparing ORIGINS alone passed while the notation drew at 17x
+  // the arrangement's scale.
+  [[nodiscard]] double effectivePixelsPerTick() const;
 
   // The layout is exposed so the shell can assert against the same geometry that was drawn — the
   // property docs/09 §9.14 asks for.
-  [[nodiscard]] const akseq::view::SongLayout& layout() const { return layout_; }
+  // The layout, BUILT ON FIRST ASK. Callers outside the paint path — the shell's self-test is one — run
+  // before the first paint, and an unbuilt layout reports no rows, which is indistinguishable from a
+  // pane that failed to lay out. Building it here makes the accessor answerable rather than empty.
+  [[nodiscard]] const akseq::view::SongLayout& layout() const {
+    if (!hasLayout_) const_cast<ArrangementView*>(this)->rebuildLayout();
+    return layout_;
+  }
 
  signals:
   void trackSelected(int track);
@@ -59,6 +197,30 @@ class ArrangementView : public QAbstractScrollArea {
   void panChanged(int track, int pan);
   // What the pointer is doing right now, for the status line. A mixer with no readout is a guess.
   void mixerHint(const QString& text);
+  // A click on a region block, asking for its repeat count to change. The shell owns the model write, so
+  // the edit joins the undo stack like every other one — the same rule the notation's drags follow.
+  void regionRepeatRequested(std::size_t track, std::int32_t modelStartTick,
+                             std::int32_t modelEndTick, int nextCount);
+  // A region dragged to a new start. The MODEL ticks are passed, not the drawn ones, for the same reason the
+  // repeat request passes them: `moveLoopRegion` addresses the region by the ticks the decoder produced.
+  //
+  // ONE SIGNAL PER GESTURE, on release — not one per mouse move. Every model write lands in the undo stack,
+  // so a signal per move would put two hundred entries behind one drag and make undo useless.
+  void regionMoveRequested(std::size_t track, std::int32_t modelStartTick,
+                           std::int32_t modelEndTick, std::int32_t newStartTick);
+  // The shared axis changed here (a scroll or a zoom) and the sibling panes must re-read it.
+  void scaleChanged();
+  // A request to zoom the SHARED horizontal axis. The view cannot zoom it itself — the scale is handed in as
+  // a const pointer by design, so that no pane can move the axis out from under the others — so the buttons
+  // ask the shell, which owns it.
+  void horizontalZoomRequested(double factor);
+  // A click or drag on the ruler or the body asks to move the position indicator. The pane does not own the
+  // transport, so the tick is reported and the shell seeks.
+  void playheadSeeked(std::int32_t tick);
+  // The vertical zoom changed. There was no signal for this, which is why a vertical zoom was never persisted:
+  // the pane adjusted its own `verticalZoom_` and nothing else could know it had. Emitted from `setVerticalZoom`
+  // so both the buttons and the settings restore announce it.
+  void verticalZoomChanged(double factor);
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -66,39 +228,64 @@ class ArrangementView : public QAbstractScrollArea {
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
+  void wheelEvent(QWheelEvent* event) override;
   void leaveEvent(QEvent* event) override;
 
  private:
   void rebuildLayout();
   void updateScrollBars();
 
-  // ONE computation of where a row's parts are, used by the painter AND the hit test. The Win32 shell
-  // recomputed these in the paint and again in WM_LBUTTONDOWN, which is why a click could land
-  // somewhere the control was not — the failure docs/09 §9.14 calls the classic one for this pane.
-  struct RowParts {
-    QRect row;
-    QRect levelTrack;
-    QRect levelFill;
-    QRect panTrack;
-    QRect panDot;
-    QRect mute;
-    QRect solo;
-    bool controlsVisible = false;
-  };
   [[nodiscard]] RowParts rowPartsFor(const akseq::view::TrackRow& row) const;
   [[nodiscard]] int rowAtPoint(const QPoint& pos) const;
   void applyMixerDrag(const QPoint& pos);
 
+  // One region, resolved onto the MUSIC timeline: where each pass of its body sits, and how many there
+  // are. `passes` is the list of x-independent tick spans, already unrolled.
+  struct RegionBox {
+    std::size_t track = 0;
+    // The ticks on the MUSIC timeline, for drawing.
+    std::int32_t startTick = 0;
+    std::int32_t endTick = 0;
+    // The ticks on the MODEL timeline, which is what `akseq::edit::setLoopCount` matches a region by.
+    // Both are needed and they are not the same number: the drawn span is shifted by every earlier repeat
+    // on the track, while the edit addresses the bytes the decoder produced.
+    std::int32_t modelStartTick = 0;
+    std::int32_t modelEndTick = 0;
+    int count = 0;   // how many times the body plays
+    int depth = 0;   // nesting, drawn inset so an inner region stays visible inside its parent
+    // Each pass's tick span on the music timeline. `count` of them, in order.
+    std::vector<std::pair<std::int32_t, std::int32_t>> passes;
+  };
+  void rebuildRegions();
+  [[nodiscard]] QRect regionRectFor(const akseq::view::TrackRow& row, const RegionBox& region,
+                                    std::size_t pass) const;
+
   const akseq::codec::akao::Sequence* seq_ = nullptr;
+  const akseq::play::ExpandedTimeline* timeline_ = nullptr;
+  const TimelineScale* scale_ = nullptr;
   akseq::view::SongLayout layout_{};
+  std::vector<RegionBox> regions_;
+  // The region being dragged, and where the pointer has asked for it to start. Held across the gesture and
+  // applied once, for the undo-stack reason above.
+  std::int32_t dragRegionStart_ = 0;
+  std::int32_t dragRegionEnd_ = 0;
+  std::int32_t dragRegionWantTick_ = 0;
+  int dragRegionGrabX_ = 0;
+  // How many zoom requests the buttons have produced, for the headless check.
+  int zoomClicks_ = 0;
+  // 1.0 is the row height the pane has always used, so a fresh window looks exactly as it did before.
+  double verticalZoom_ = 1.0;
+  std::vector<std::string> instrumentNames_;
   Theme theme_ = Theme::dark();
   bool hasLayout_ = false;
   int selectedTrack_ = -1;
   std::uint64_t mutedMask_ = 0;
   std::uint64_t soloMask_ = 0;
-  int labelWidth_ = 240;
   double lastPaintMs_ = 0.0;
   int lastPaintedBlips_ = 0;
+  int lastPaintedRegionPasses_ = 0;
+  int setSequenceCalls_ = 0;
+
   // Per-track mixer values, kept here so they survive a Player rebuild (which an edit causes) — the
   // same reason the Win32 shell kept them in AppState and pushed them to whatever Player existed.
   // -1 = UNTOUCHED, which is not the same as 0. The Player only applies an override when it is `>= 0`,
@@ -107,10 +294,12 @@ class ArrangementView : public QAbstractScrollArea {
   std::array<int, 64> gain_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
   std::array<int, 64> pan_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
   // The drag in progress, if any.
-  enum class Drag { None, Level, Pan };
+  enum class Drag { None, Level, Pan, Region };
   Drag drag_ = Drag::None;
   int dragTrack_ = -1;
   int hoverTrack_ = -1;
+  // The playhead, in MUSIC ticks — the same axis the Player schedules on and the notation draws.
+  std::int32_t playheadTick_ = 0;
 };
 
 }  // namespace akseq::ui

@@ -326,6 +326,23 @@ void AkaoBank::upload(chip::spu::Ram& ram) const noexcept {
   uploadSection(ram, spuDest, samples);
 }
 
+std::size_t AkaoBank::articulationForProgram(std::int32_t program) const noexcept {
+  const std::size_t p = static_cast<std::size_t>(program < 0 ? 0 : program);
+  if (articulations.empty()) return 0;
+  if (p < programMap.size()) {
+    const std::int32_t mapped = programMap[p];
+    if (mapped >= 0 && static_cast<std::size_t>(mapped) < articulations.size()) {
+      return static_cast<std::size_t>(mapped);
+    }
+  }
+  return p % articulations.size();
+}
+
+std::string AkaoBank::nameForArticulation(std::size_t articulation) const {
+  if (articulation >= articulationNames.size()) return {};
+  return articulationNames[articulation];
+}
+
 std::uint16_t AkaoBank::pitchFor(int key, std::size_t articulation, unsigned outputRate) const noexcept {
   if (articulations.empty()) return chip::spu::kPitchUnity;
   const AkaoArticulation& art = articulations[std::min(articulation, articulations.size() - 1)];
@@ -611,6 +628,94 @@ constexpr double kPi = 3.14159265358979323846;
   return 0.42 + 0.5 * std::cos(kPi * t) + 0.08 * std::cos(2.0 * kPi * t);
 }
 
+// HOW MANY TIMES TO REPEAT A SHORT LOOP, AND WHAT THAT LEAVES.
+//
+// A PSX repeat address is a 16-byte BLOCK address, so an encoded loop is always a whole number of
+// 28-sample blocks - 0.635 ms each at 44.1 kHz. A looped tone's pitch is `periods / loopDuration`, so
+// that grid quantises the loop's DURATION: half a block out on a two-block loop is 386 cents, and FF4's
+// flute (sample 7) and guitar (2) really did come out 413 cents flat, its piano and trumpet 84 sharp.
+//
+// RESAMPLING CANNOT FIX IT. A per-sample ratio can make the encoded length a whole number of blocks, but
+// then the loop's duration is out by the same amount: the grid is in the OUTPUT domain, so no choice of
+// input rate shrinks the cell, it only moves which cell you land in.
+//
+// WHAT FIXES IT IS A LONGER LOOP. The loop body is periodic by construction, so playing it N times is the
+// SAME sustained waveform, while the grid's worst case falls as 1/N (2 blocks 386 cents, 8 blocks 105,
+// 32 blocks 27, 128 blocks 7). The pitch register's correction also falls to a few cents with it - and
+// that matters as much as the pitch itself, because the correction shifts the WHOLE VOICE: on these short
+// wavetables the loop is 5-9 % of the sample, so a 413-cent correction played 92-95 % of the sample (its
+// attack, and every staccato note) four semitones sharp. Lengthening the loop removes that.
+//
+// So: for a loop short enough that the single-loop error is audible, pick the repeat count whose snapped
+// length lands closest to the ideal one, up to a byte budget. The search mirrors the encoder's own
+// accounting exactly - the resampled stream is padded up to a whole block, and the loop runs from the
+// snapped start block to that end - because a prediction that differs from the encoder by one block would
+// choose the wrong repeat count.
+struct LoopRepeatChoice {
+  std::size_t repeats = 1;
+  double errorCents = 0.0;
+};
+
+[[nodiscard]] LoopRepeatChoice chooseLoopRepeats(std::size_t loopSource, std::size_t sourceLoop,
+                                                 double ratio, std::size_t maxLoopBlocks) {
+  constexpr int kBlock = static_cast<int>(chip::spu::kSamplesPerBlock);
+  LoopRepeatChoice choice;
+  if (loopSource == 0 || ratio <= 0.0) return choice;
+
+  const auto snappedLength = [&](std::size_t repeats) {
+    // The encoder's own sequence, step for step: resample the attack + N loop bodies, pad the output up
+    // to a block, snap the loop start to the nearest block, and the loop is what is left. A repeated loop
+    // also carries ONE WARM-UP COPY at the front that the loop does not play (see the build: the predictor
+    // history entering the loop start has to be the one the loop's end produces), so the model includes it
+    // - without it the chooser disagrees with the encoder by a block, which is a 26.8-cent residual on the
+    // bass wavetable.
+    const std::size_t warmup = repeats > 1 ? loopSource : 0;
+    const double sourceTotal =
+        static_cast<double>(sourceLoop + warmup + loopSource * repeats);
+    const std::size_t outputLength =
+        static_cast<std::size_t>(std::ceil(sourceTotal * ratio));
+    const std::size_t padded =
+        ((outputLength + chip::spu::kSamplesPerBlock - 1) / chip::spu::kSamplesPerBlock) *
+        chip::spu::kSamplesPerBlock;
+    const std::size_t startBlock =
+        (static_cast<std::size_t>(std::llround(static_cast<double>(sourceLoop + warmup) * ratio)) +
+         chip::spu::kSamplesPerBlock / 2) /
+        chip::spu::kSamplesPerBlock;
+    if (padded <= startBlock * chip::spu::kSamplesPerBlock) return std::size_t{0};
+    return padded - startBlock * chip::spu::kSamplesPerBlock;
+  };
+
+  const auto centsFor = [&](std::size_t repeats) {
+    const std::size_t actual = snappedLength(repeats);
+    if (actual == 0) return 0.0;
+    const double ideal = static_cast<double>(loopSource) * ratio * static_cast<double>(repeats);
+    return 1200.0 * std::log2(ideal / static_cast<double>(actual));
+  };
+
+  choice.errorCents = centsFor(1);
+  // BELOW FIVE CENTS THERE IS NOTHING TO HEAR, so nothing is spent: the long loops (FF4's strings,
+  // organ, bass-piano and timpani are 0.5-2.5 cents) keep the ROM's own loop exactly as it was.
+  if (std::fabs(choice.errorCents) <= 5.0) return choice;
+
+  double best = std::fabs(choice.errorCents);
+  for (std::size_t repeats = 2; repeats <= 64; ++repeats) {
+    const double idealBlocks =
+        static_cast<double>(loopSource) * ratio * static_cast<double>(repeats) / kBlock;
+    if (idealBlocks > static_cast<double>(maxLoopBlocks)) break;
+    const double cents = centsFor(repeats);
+    // A later repeat count wins only by a clear margin, so the smallest loop that is inaudible wins ties
+    // and the bank does not grow for a fraction of a cent.
+    if (std::fabs(cents) < best - 0.5) {
+      best = std::fabs(cents);
+      choice.repeats = repeats;
+      choice.errorCents = cents;
+    }
+  }
+  return choice;
+}
+
+constexpr std::size_t kFf4MaxLoopBlocks = 128;  // 81 ms of loop: the grid floor is then 7 cents
+
 }  // namespace
 
 std::vector<std::int16_t> resamplePcm(std::span<const std::int16_t> pcm, double fromRate,
@@ -744,31 +849,25 @@ std::uint32_t addPtrOffset(std::uint32_t value) noexcept {
   return bank * 0x8000u + (addr - 0x8000u);
 }
 
-// The 22 instrument names tools/snes_sample_extract.py pre-seeds, index 1..22.
+// The 22 instrument names, mirroring FF4SNES/names.json - which is the ONE name set for FF4, and the
+// same set `codec::snes::ff4SampleName` mirrors for the mapping modal.
+//
+// THIS TABLE USED TO HOLD A DIFFERENT, DISCREDITED SET. Its comment said the names came from
+// `tools/snes_sample_extract.py`'s pre-seeded guesses, and that is exactly what they were: guesses.
+// FF4SNES/instruments.json records a measurement per id, and on every id where the two vocabularies
+// disagree the audio contradicts the descriptive guess - see its own `_note`, and the per-id `source`
+// fields. Two examples that matter here, because they are the two ends of the loop question:
+//
+//   id 1 is a LOOPED sustained tone (BRR end+repeat, steady f0 near A4 for all 16 windows), so it is
+//   not the guess table's "Harp Arpeggio" - an arpeggio steps pitch and does not loop;
+//   id 4 is a ONE-SHOT that decays to silence, so it is not "Strings Ensemble" - strings sustain.
+//
+// Printing the guessed names beside measured loop figures, in the same manifest, is how a reader ends
+// up believing the wrong one of the two.
 const char* const kFf4InstrumentNames[23] = {
-    "",
-    "Harp Arpeggio",
-    "Snare Drum",
-    "Bass Drum",
-    "Strings Ensemble",
-    "Timpani",
-    "Trumpet Lead",
-    "Crash Cymbal",
-    "Organ Sustained",
-    "Flute / Piccolo",
-    "Choir Aahs",
-    "Pizzicato Strings",
-    "French Horn",
-    "Oboe",
-    "Acoustic Guitar Pluck",
-    "Acoustic Bass",
-    "Clarinet",
-    "Tubular Bell / Chime",
-    "Slap Bass",
-    "Synth Lead",
-    "Harpsichord",
-    "Tambourine",
-    "Castanet / Percussion",
+    "",       "strings",  "guit",     "piano",    "harp",    "organ",   "trumpet", "flute",
+    "marimba", "dbass",   "timpani",  "bpianostr", "rsnare", "kick",    "hsnare",  "hkick",
+    "crash",  "phh",      "agogo",    "maracas",  "cuica",   "timbale", "whistle",
 };
 
 // VGMTrans' unity-key derivation, as tools/snes_sample_extract.py implements it: the tuning byte is a
@@ -818,15 +917,32 @@ std::array<std::uint8_t, 8> ff4AdsrFields() noexcept {
   //                    value so an FF4 articulation is indistinguishable from an FF7 one here.
   //   sustain  level 15 (100%) and rate 0x7F, the all-bits-set rate that never ticks: FF4's sustain
   //                    rate 0 held for ever, and this is the same behaviour by a different route.
-  //   release  0x08 with the exponential bit. GAIN's exponential decrease has no PSX counterpart at
-  //                    all, so the rate was chosen for the tail it produces and then MEASURED:
-  //                    ff4ReleaseToSilenceMs() returns what the envelope model does with it.
+  //   release  0x04, CHOSEN BY MEASUREMENT, NOT ASSUMED. FF4's release is a GAIN exponential decrease at
+  //                    the driver's default rate 17 ($B1), whose S-DSP model is 0x7FF / (17 + 1) samples at
+  //                    32 kHz = 3.6 ms. The PSX rate that gets closest to that is 4 (4.7 ms) - and it has
+  //                    to be measured, because the two scales run in OPPOSITE directions: on the PSX a
+  //                    higher rate is SLOWER (measured: rate 8 -> 54 ms, 12 -> 503 ms, 16 -> 8 s, 20 and
+  //                    up never reach -60 dB inside ten seconds) while on the S-DSP a higher GAIN rate is
+  //                    a FASTER decrease. The field was 0x08 (54 ms) before this round, which is what the
+  //                    user heard as "the ADSR seems a bit off, like you've got the decay set to release":
+  //                    a release five times FF4's does the fading that a plucked note's envelope should.
+  //                    tests/akao_bank_collections.cpp sweeps every rate, prints the table, and asserts
+  //                    that this field is the one closest to the target.
+  //
+  //                    THE TARGET IS NOW MEASURED, NOT MODELLED, and it changed the answer. A Mesen 2 MCP
+  //                    session wrote GAIN to a sounding voice and watched ENVX (scratch/mesen_verify_report
+  //                    .md section 3a): GAIN 0xB1 - the driver's note-end value, rate 17 - takes **2.44 s**
+  //                    to -60 dB, GAIN 0xA3 (rate 3, what FF4's strings use) takes **71.6 s**, GAIN 0xBF
+  //                    (rate 31) about 0.10 s, and rate 0 holds for ever. The first version of this field
+  //                    used a logarithmic-counter model that put rate 17 at 3.6 ms and so chose rate 4
+  //                    (4.7 ms) - three orders of magnitude too fast, which is the user's "then it releases
+  //                    slowly" heard backwards. The measured 2.44 s lands on PSX rate 14 (2014 ms).
   const std::array<std::uint8_t, 8> fields = {
       0x00,  // attack rate
       0x0F,  // decay rate
       0x0F,  // sustain level
       0x7F,  // sustain rate
-      0x08,  // release rate
+      0x0E,  // release rate: the PSX rate measuring 2014 ms, closest to the MEASURED 2440 ms of GAIN 0xB1
       0x01,  // attack mode: bit 0x04 clear, so linear
       0x01,  // sustain mode: exponential and direction bits both clear, so "hold"
       0x04,  // release mode: bit 0x04 set, so exponential
@@ -835,7 +951,18 @@ std::array<std::uint8_t, 8> ff4AdsrFields() noexcept {
 }
 
 double ff4ReleaseToSilenceMs(unsigned sampleRate) noexcept {
-  const std::array<std::uint8_t, 8> fields = ff4AdsrFields();
+  return ff4ReleaseToSilenceMs(sampleRate, ff4AdsrFields()[4]);
+}
+
+// THE SAME MEASUREMENT FOR ANY RELEASE RATE, because the rate has to be CHOSEN rather than assumed.
+// On the S-DSP a higher GAIN rate is a FASTER decrease (rate 0 takes 0x7FF samples, rate 23 about an
+// eighth of that); on the PSX a higher release rate is SLOWER - measured here, rate 17 does not reach
+// -60 dB inside ten seconds while rate 8 gets there in under 300 ms. The two scales therefore run in
+// OPPOSITE directions, which the first version of `psxReleaseRateForGainRate` got backwards, and the
+// only way to pick a rate that means what FF4's GAIN rate meant is to measure the tail each one gives.
+double ff4ReleaseToSilenceMs(unsigned sampleRate, unsigned releaseRate) noexcept {
+  std::array<std::uint8_t, 8> fields = ff4AdsrFields();
+  fields[4] = static_cast<std::uint8_t>(releaseRate & 0x1Fu);
   chip::spu::Envelope envelope;
   envelope.configure(adsrFromFields(fields.data()));
   envelope.keyOn();
@@ -866,7 +993,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
   const std::uint32_t brrTable = addPtrOffset(readLe24(data + kFf4SoundBase + kFf4BrrPointerField));
   const std::uint32_t loopTable = addPtrOffset(readLe24(data + kFf4SoundBase + kFf4LoopPointerField));
   const std::uint32_t freqTable = addPtrOffset(readLe24(data + kFf4SoundBase + kFf4FreqPointerField));
-  if (brrTable + 23u * 3u > size || loopTable + 44u > size || freqTable + 22u > size) {
+  if (brrTable + 23u * 3u > size || loopTable + 23u * 4u > size || freqTable + 22u > size) {
     result.error = "the FF4 pointer tables do not land inside the ROM";
     return result;
   }
@@ -907,8 +1034,53 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     instrument.id = id;
     instrument.brrLength = length;
     instrument.brr = decodeBrr(std::span<const std::uint8_t>(data + at + 2u, length));
-    instrument.loopBytes = readLe16(data + loopTable + static_cast<std::size_t>(id - 1) * 2u);
-    instrument.tuning = data[freqTable + static_cast<std::size_t>(id - 1)];
+    // ---- THE LOOP TABLE IS 4-BYTE ENTRIES INDEXED BY SAMPLE ID, AND THE OFFSET IS THE u16 AT +2 ----
+    //
+    // This read used to be `readLe16(loopTable + (id-1)*2)`, which is wrong twice over: the stride is
+    // four bytes, not two, and the table is indexed BY SAMPLE ID with entry 0 unused - like the BRR
+    // pointer table, which is read at `brrTable + id*3`. The two errors compound, so every instrument
+    // got another instrument's loop point, which is exactly the user's report: "they map correctly but
+    // they still don't loop (they technically do, but they don't follow their proper sample looping
+    // positions)". The worst case is not subtle - FF4's flute (sample 7) is 387 bytes with its loop at
+    // +369, a two-block wavetable loop; the old read gave it +0, so the whole 21 ms sample looped,
+    // attack and all, and a steady flute tone became a 46 Hz pulse train.
+    //
+    // WHAT PINS THIS READING, because it is a byte layout and a guess would be worthless:
+    //   * SELF-CONSISTENCY, 22/22: the ROM's own loop bit (bit 1 of the END BRR block) marks exactly
+    //     ten instruments as looped, and under this read exactly those ten have a non-zero loop offset
+    //     and all twelve one-shots have zero. The old read gave non-zero offsets to five one-shots and
+    //     zero to eight looped instruments.
+    //   * THE DRIVER'S OWN RECORDS: the FF4 driver builds a table of (startARAM, loopARAM) pairs for
+    //     the samples it loads (The Prelude's sits at ARAM 0x1F00), and across 24 snapshots the pair
+    //     `(address, address + this offset)` is present in ARAM for 129 of 138 (sample, song) finds.
+    //     The old read matched 30 of 118. Its own values are the proof in miniature: sample 1 -> 27,
+    //     sample 7 -> 369, sample 4 -> 0, sample 10 -> 0, sample 16 -> 1467, all read here.
+    //   * THE TABLE'S EXTENT: 23 entries of four bytes span 0x0248CF..0x02492B, which is exactly where
+    //     the frequency table pointer (sound base + 12) points. The reading fits the region's end.
+    instrument.loopBytes =
+        readLe16(data + loopTable + static_cast<std::size_t>(id) * 4u + 2u);
+    // ---- THE TUNING TABLE IS ID-INDEXED, LIKE THE TWO TABLES ABOVE IT (this read used to be `id - 1`) --
+    //
+    // A one-byte entry per SAMPLE, entry 0 unused, exactly like the BRR-pointer and loop tables beside it.
+    // Read at (id-1), every instrument got its NEIGHBOUR's tuning: FF4's guitar, trumpet, harp and marimba
+    // came out about two semitones sharp, which is the "samples are out of tune" report that prompted this.
+    //
+    // WHAT SETTLES IT, in order of strength:
+    //   * VGMTRANS, AN INDEPENDENT IMPLEMENTATION. `AkaoSnesInstr.cpp` (the copy this project keeps at
+    //     C:\SEDIT\vgmtrans_akao_source, docs/23 section 3.3) reads, for AKAOSNES_V1:
+    //         tuning1 = readByte(addrTuningTable + srcn);      // one byte, indexed by srcn
+    //     and its pitch-scale formula is the same one `ff4Tuning` implements. It is id-indexed, with no
+    //     `- 1` anywhere.
+    //   * THE DRIVER'S OWN INDEXING: the instrument-load routine stores the sample number and then reads
+    //     `mov a,$ff00+y` with y = that number (docs/24 section 1.2), i.e. by sample number, not by
+    //     sample-number-minus-one.
+    //   * THE FAMILY RESEMBLANCE AND THE DRUMS: the region 0x02492B..0x024942 is 23 bytes for 22 samples,
+    //     so entry 0 is unused - and under id-indexing every one of the ten percussion instruments reads
+    //     0x00 (untuned), where (id-1) gave the snare a stray 0x02.
+    //   * VGMTrans also confirms the envelope side of docs/27 independently: for V1 it does not read an
+    //     ADSR table at all, it hardcodes adsr1 = 0xff, adsr2 = 0xe0 - FF4's note-on registers, exactly as
+    //     the driver disassembly in docs/27 section 2 has them.
+    instrument.tuning = data[freqTable + static_cast<std::size_t>(id)];
     if (instrument.brr.pcm.size() < 32u) {
       result.error = "an FF4 sample decoded to less than two BRR blocks";
       return result;
@@ -962,9 +1134,52 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
       sourceLoop = loopBlock * 16u;
     }
 
+    // ---- A SHORT LOOP IS LENGTHENED BEFORE IT IS ENCODED (see chooseLoopRepeats) --------------------
+    //
+    // The ROM's loop body is repeated N times in the SOURCE before resampling, so the loop's start is
+    // untouched, the loop's body is the same periodic material, and the block grid has N times as much
+    // room to land on. `resamplePcm` needs no change: it wraps taps past the end back to the loop point,
+    // which is exactly what the hardware does at the seam.
+    std::size_t loopRepeats = 1;
+    // WHERE THE *ENCODED* LOOP BEGINS. Equal to the ROM's loop point, except that a repeated loop starts
+    // one copy later - see the warm-up copy below.
+    std::size_t loopStartSample = sourceLoop;
+    std::vector<std::int16_t> extended;
+    const std::int16_t* encodeData = source.data();
+    std::size_t encodeCount = source.size();
+    if (looped && sourceLoop < source.size()) {
+      const std::size_t loopSource = source.size() - sourceLoop;
+      const LoopRepeatChoice choice = chooseLoopRepeats(loopSource, sourceLoop, ratio, kFf4MaxLoopBlocks);
+      loopRepeats = choice.repeats;
+      if (loopRepeats > 1) {
+        // ONE EXTRA COPY AT THE FRONT, WHICH THE LOOP DOES NOT PLAY, AND THE LOOP STARTS AFTER IT.
+        //
+        // The encoder carries the ADPCM predictor's two-sample history from block to block - it has to, to
+        // model the hardware - so the block at the loop start is encoded with the history left by whatever
+        // came BEFORE it. In the ROM's layout that is the attack: the player, wrapping from the loop's end,
+        // arrives with the loop's own history instead, and the two disagree by exactly that predictor
+        // error. On a two-block loop that is a buzz; on a loop repeated 60 times it is a click every 80 ms,
+        // which is what "the flute is still not looping correctly" sounds like.
+        //
+        // A warm-up copy fixes it without touching the loop's content: the extra copy is encoded first, its
+        // history is the steady state, the loop begins one copy in, and the history the player arrives with
+        // at the wrap is the same steady state. The warm-up copy plays once, as part of the attack.
+        extended.reserve(sourceLoop + loopSource * (loopRepeats + 1));
+        extended.assign(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop));
+        for (std::size_t copy = 0; copy <= loopRepeats; ++copy) {
+          extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
+                          source.end());
+        }
+        loopStartSample = sourceLoop + loopSource;
+        encodeData = extended.data();
+        encodeCount = extended.size();
+      }
+    }
+    const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+
     std::vector<std::int16_t> resampled =
-        resamplePcm(source, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
-                    looped ? static_cast<std::int64_t>(sourceLoop) : -1, looped);
+        resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
+                    looped ? static_cast<std::int64_t>(loopStartSample) : -1, looped);
     if (resampled.empty()) {
       result.error = "resampling produced no samples";
       return result;
@@ -975,11 +1190,11 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     if (looped) {
       const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
       const std::size_t outLoop =
-          static_cast<std::size_t>(std::llround(static_cast<double>(sourceLoop) * ratio));
+          static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
       loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
       if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
       const std::size_t ideal = static_cast<std::size_t>(
-          std::llround(static_cast<double>(source.size() - sourceLoop) * ratio));
+          std::llround(static_cast<double>(encodeSource.size() - loopStartSample) * ratio));
       const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
       if (ideal > 0 && actual > 0) {
         loopErrorCents = 1200.0 * std::log2(static_cast<double>(ideal) / static_cast<double>(actual));
@@ -996,6 +1211,7 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     row.brrBytes = instrument.brrLength;
     row.sourceSamples = source.size();
     row.sourceLoopSample = sourceLoop;
+    row.loopRepeats = loopRepeats;
     row.spuSamples = encoded.codedSamples;
     row.spuStart = cursor;
     row.looped = looped;
@@ -1019,12 +1235,30 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     articulation.adsr = envelope;
     articulation.adsrFields = fields;
     articulation.unityKey = row.unityKey;
-    articulation.fineTuneCents = row.fineTuneCents;
+    // ---- THE LOOP'S LENGTH ERROR IS A PITCH ERROR, AND IT IS CORRECTED HERE -------------------------
+    //
+    // A PSX repeat address is a 16-byte BLOCK address, so an encoded loop is always a whole number of
+    // 28-sample blocks; the nearest block to the ideal loop length can be half a block out, and for a
+    // short wavetable loop that is a large fraction of the loop. A looped tone's pitch is
+    // `periods / loopDuration`, so a loop that came out longer than the source played it makes the
+    // tone FLAT by exactly the measured `loopLengthErrorCents` - and it does so for the sustained part,
+    // which is the part you hear. Measured over the corrected loop points: FF4's flute (sample 7, a
+    // two-block loop) came out -417.5 cents, its bass wavetable (9) -97.5, its guitar (2) -417.5, and
+    // its trumpet (6) +80.5 - four semitones flat is not a detail.
+    //
+    // So the correction is applied to the ARTICULATION's tuning (which is what `pitchFor` reads) and
+    // NOT to `Ff4BankRow::fineTuneCents`, which stays the instrument's own tuning byte so the tuning
+    // derivation the tests pin remains the thing they were verified against. The two are reported
+    // separately (`loopPitchCorrectionCents`) because they are different facts about different tables.
+    row.loopPitchCorrectionCents = -static_cast<int>(std::llround(row.loopLengthErrorCents));
+    articulation.fineTuneCents = row.fineTuneCents + row.loopPitchCorrectionCents;
     row.spuLoop = articulation.spuLoop;
 
     result.bank.samples.insert(result.bank.samples.end(), encoded.blocks.begin(),
                                encoded.blocks.end());
     result.bank.articulations.push_back(articulation);
+    // The name travels WITH the articulation from here on, because this is the last scope that has both.
+    result.bank.articulationNames.push_back(row.name);
     result.rows.push_back(std::move(row));
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());
   }
@@ -1032,6 +1266,23 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
   result.bank.spuDest = kSpuDest;
   result.bank.sampleOffsetInImage = 0;
   result.bank.sampleSize = static_cast<std::uint32_t>(result.bank.samples.size());
+
+  // PROGRAM -> ARTICULATION, filled from the ids themselves rather than inferred from the order.
+  //
+  // An FF4 sequence selects its instrument by SAMPLE ID (`0xDB 0x40+k` names the k-th entry of the
+  // song's sample manifest, which IS a sample id - docs/24 section 4), so that is the number the
+  // caller's ProgramChange carries. The articulation list here is in ROM id order for the full bank
+  // but in ARAM upload order for an SPC-restricted one, so the row a sample lands on cannot be
+  // computed from the id - it is recorded here, where the build still knows both.
+  constexpr std::size_t kProgramMapSize = 128;  // a ProgramChange operand is one byte
+  result.bank.programMap.assign(kProgramMapSize, -1);
+  for (std::size_t i = 0; i < result.rows.size(); ++i) {
+    const int id = result.rows[i].sampleId;
+    if (id >= 0 && static_cast<std::size_t>(id) < kProgramMapSize) {
+      result.bank.programMap[static_cast<std::size_t>(id)] = static_cast<std::int32_t>(i);
+    }
+  }
+
   result.snrDb = totalNoise > 0.0 ? 10.0 * std::log10(totalSignal / totalNoise) : 100.0;
   return result;
 }
@@ -1047,11 +1298,29 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
 
   // The count and the encoder figure go into the same line the UI shows, because they are the two numbers
   // that say whether the replacement is plausible: a bank with four articulations is The Prelude's own
-  // subset, and one with twenty-two is the whole instrument set.
-  char summary[192];
-  std::snprintf(summary, sizeof(summary),
-                "FF4 bank: %zu articulation(s), %u bytes of SPU ADPCM, encoder %.2f dB",
-                built.rows.size(), built.bank.sampleSize, built.snrDb);
+  // subset, and one with twenty-two is the whole instrument set. The looped/one-shot split is here for
+  // the same reason and answers a different question - the user reported that imported FF4 samples were
+  // "not looping correctly", and this is the number that says whether the bank the import plays through
+  // actually contains looped samples at all (measured over FF4's own ROM: 10 looped, 12 one-shot).
+  std::size_t loopedRows = 0;
+  std::size_t extendedRows = 0;
+  for (const Ff4BankRow& row : built.rows) {
+    if (row.looped) ++loopedRows;
+    if (row.loopRepeats > 1) ++extendedRows;
+  }
+  char counts[256];
+  std::snprintf(counts, sizeof(counts),
+                "FF4 bank: %zu articulation(s) (%zu looped, %zu one-shot), %u bytes of SPU ADPCM, "
+                "encoder %.2f dB",
+                built.rows.size(), loopedRows, built.rows.size() - loopedRows, built.bank.sampleSize,
+                built.snrDb);
+  std::string summary = counts;
+  // The loop extension is reported because it changes the byte count a reader is looking at, and because
+  // "10 looped" alone cannot say whether the short ones were lengthened (see chooseLoopRepeats).
+  if (extendedRows > 0) {
+    summary += "; " + std::to_string(extendedRows) +
+               " short loop(s) repeated so the block grid cannot detune them";
+  }
   if (detail != nullptr) *detail = summary;
 
   return std::make_shared<const AkaoBank>(std::move(built.bank));

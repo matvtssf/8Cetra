@@ -41,6 +41,25 @@ endif()
 
 enable_testing()
 
+# ---------------------------------------------------------------------------
+# THE FIXTURE DIRECTORY, RESOLVED BEFORE ANY SUBDIRECTORY IS ADDED.
+#
+# It has to be defined HERE, above `add_subdirectory(tests)`, because `tests/CMakeLists.txt` COMPILES
+# the value into four test binaries as `AKSEQ_FIXTURE_DIR`, and a variable set after the subdirectory
+# is added is simply not seen by it. It has to be ABSOLUTE for the same class of reason: the
+# documented configure line below passes `-DAKSEQ_FIXTURE_DIR=FF7PSF`, and ctest runs each test with
+# its WORKING DIRECTORY inside the build tree, where "FF7PSF" does not exist. Measured with the value
+# left relative: `spu_loop_flags`, `mml_roundtrip`, `gate_g2_akao_roundtrip` and
+# `gate_decoder_coverage` all reported SKIPPED instead of running, and a skip is not a pass
+# (docs/04 4.5). One resolved value serves the compile-time definitions and the gate commands that
+# take it as an argument, so neither depends on a working directory.
+# ---------------------------------------------------------------------------
+set(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/testdata"
+    CACHE PATH "Directory holding the user-supplied PSF fixtures")
+if(NOT IS_ABSOLUTE "${AKSEQ_FIXTURE_DIR}")
+  get_filename_component(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/${AKSEQ_FIXTURE_DIR}" ABSOLUTE)
+endif()
+
 add_subdirectory(core)
 add_subdirectory(tools)
 add_subdirectory(tests)
@@ -90,15 +109,11 @@ endif()
 # ---------------------------------------------------------------------------
 # Acceptance gates (docs/04-verification-and-testing.md).
 #
-# Fixtures are user-supplied and never committed (dossier D9), so this gate
-# needs a path to them:
-#     cmake -S . -B build -DAKSEQ_FIXTURE_DIR=FF7PSF
-# When the fixtures are absent psfinfo exits 3, which CTest reports as SKIPPED.
-# A skipped gate is never a passing gate.
+# Fixtures are user-supplied and never committed (dossier D9). The directory they live in is set near
+# the top of this file, above `add_subdirectory(tests)`, because `tests/CMakeLists.txt` compiles it
+# into four test binaries; see the comment there for why it is made absolute. When the fixtures are
+# absent psfinfo exits 3, which CTest reports as SKIPPED. A skipped gate is never a passing gate.
 # ---------------------------------------------------------------------------
-set(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/testdata"
-    CACHE PATH "Directory holding the user-supplied PSF fixtures")
-
 add_test(NAME gate_g1_psf_container
          COMMAND psfinfo --verify "${AKSEQ_FIXTURE_DIR}")
 set_tests_properties(gate_g1_psf_container PROPERTIES SKIP_RETURN_CODE 3)

@@ -336,9 +336,20 @@ EnvelopePane::EnvelopePane(const Theme& theme, QWidget* parent) : QWidget(parent
     // The catalog's own sentence for driving one (`instrument.knob.hint`) — which was written for these knobs
     // and had no control to describe until now — prefixed by the field's own name, so a tooltip read away
     // from its label still says which value it turns.
+    // THE KNOBS ARE DISABLED, AND THIS IS THE POINT OF THE PANE BEING HONEST.
+    //
+    // They have working drag gestures and a `Qt::SizeVerCursor` that says "drag me", and the `fieldsChanged`
+    // they emit is connected to nothing — the bank is held as `const AkaoBank*`, so there is nothing to write
+    // to. An enabled knob that changes only a picture is a control that lies about what the app can do.
+    //
+    // The tooltip says WHY, in the catalog's own words, so a user is told rather than left guessing whether
+    // they are dragging it wrongly. `instrument.knob.readonly` is a new key for that sentence; the existing
+    // hint stays in use for the day editing exists.
+    knob->setEnabled(false);
+    knob->setCursor(Qt::ArrowCursor);  // the drag cursor was the loudest part of the false affordance
     knob->setToolTip(QStringLiteral("%1 — %2").arg(
         QString::fromStdString(akseq::loc::tr(kFieldKeys[i])),
-        QString::fromStdString(akseq::loc::tr("instrument.knob.hint"))));
+        QString::fromStdString(akseq::loc::tr("instrument.knob.readonly"))));
     knobs_[static_cast<std::size_t>(i)] = knob;
 
     // Four fields per band, and the label goes in the row ABOVE its knob: row 0 = labels, row 1 = knobs,

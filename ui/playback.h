@@ -28,6 +28,7 @@
 #include <string>
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <vector>
 
 namespace akseq::audio {
@@ -75,7 +76,14 @@ class Playback {
   // playing" has to be the same value the render path acts on — otherwise the button and the audio can
   // disagree, which is what "pause doesn't work" looked like from the outside.
   [[nodiscard]] bool isPlaying() const { return playing_.load(std::memory_order_relaxed); }
+  [[nodiscard]] bool isPaused() const { return !stopped_ && !playing_.load(std::memory_order_relaxed); }
+  [[nodiscard]] bool isStopped() const { return stopped_; }
   [[nodiscard]] bool hasPlayer() const { return player_ != nullptr; }
+  // THE PLAYER ITSELF, read-only, for the one question this class does not forward: the shell resolves the
+  // program in force at the playhead from the sequence and falls back to the Player's own live program,
+  // because a track that has not played its first 0xA1 yet knows nothing from the event scan alone. Null
+  // when no song is loaded; the pointer is invalidated by the next `load`.
+  [[nodiscard]] const akseq::play::Player* player() const { return player_.get(); }
   // The position, from the Player's own cursor. 0 when there is no Player.
   [[nodiscard]] std::int32_t currentTick() const;
   // The tick the PLAYHEAD should show. Same as `currentTick()` except during a ring-out, when the render
@@ -101,6 +109,8 @@ class Playback {
   [[nodiscard]] std::uint32_t soundingVoices() const;
   // A hardware voice's envelope level, 0..32767. Forwarded from the Player like the mask.
   [[nodiscard]] std::uint16_t voiceLevel(std::size_t voice) const;
+  [[nodiscard]] std::uint16_t voiceVolLevel(std::size_t voice) const;
+  [[nodiscard]] std::uint16_t voiceFullLevel(std::size_t voice) const;
   // THE ELAPSED TIME THE PLAYHEAD IS SHOWING — the seconds counterpart of `displayTick`.
   //
   // `currentSeconds()` below reads the player's raw frame cursor, which KEEPS ADVANCING through the ring-out
@@ -120,6 +130,16 @@ class Playback {
 
   void setLooping(bool on);
   [[nodiscard]] bool hasLoop() const;
+  // THE UNROLLED MUSIC TIMELINE the Player actually schedules on: every counted 0xC8..0xC9 loop expanded
+  // into the passes that play. Copied out of the Player at load, because the transport, the playhead and
+  // `secondsAtTick` all live on THIS axis while the decoded sequence's ticks are a different, shorter one
+  // — measured on 101 The Prelude, `tick 0 / 10048` beside `02:34.13`. A view that draws a timeline needs
+  // this or its playhead falls out of line with the notes under it as soon as a song passes a repeat.
+  [[nodiscard]] const akseq::play::ExpandedTimeline& musicTimeline() const { return musicTimeline_; }
+  [[nodiscard]] bool hasMusicTimeline() const { return hasTimeline_; }
+  [[nodiscard]] std::int32_t musicLastTick() const {
+    return hasTimeline_ ? musicTimeline_.lastTick : 0;
+  }
   [[nodiscard]] bool looping() const;
   // THE LOOP BOUNDS, cached at load for the same reason `bankName_` is: the transport wants to draw the loop
   // region, and reaching through for it once per frame would read the Player's fields from the UI thread
@@ -131,6 +151,8 @@ class Playback {
   void setTrackGain(int track, int gain);
   void setTrackPan(int track, int pan);
   void setReverbBypassed(bool bypassed);
+  void setReverbSoloed(bool soloed);
+  [[nodiscard]] bool reverbSoloed() const { return reverbSoloed_; }
   void setReverbWet(int percent);
 
   [[nodiscard]] const std::string& status() const { return status_; }
@@ -146,6 +168,52 @@ class Playback {
   [[nodiscard]] const std::shared_ptr<const akseq::play::AkaoBank>& sharedBank() const {
     return bank_;
   }
+  // WHETHER `sharedBank()` CAME FROM AN OVERRIDE OR WAS FOUND IN THE IMAGE. A caller that re-loads the same
+  // song (an edit rebuilds the Player) must hand the override back or `AkaoBank::find` takes over and the
+  // imported bank is lost — but handing back a bank that was FOUND would take the override path and misname it
+  // "FF4 sample bank". The distinction only exists inside `load`, so it is reported from there rather than
+  // guessed by a caller that cannot see which branch ran.
+  [[nodiscard]] bool bankWasOverridden() const { return bankOverridden_; }
+
+  // ---------------------------------------------------------------------------
+  // NOTE AUDITIONING (a piano-key click)
+  // ---------------------------------------------------------------------------
+  //
+  // A KEY CLICK MUST SOUND, and it must sound like the instrument the selected track is playing at the
+  // playhead: that program's own sample, pitch and envelope, not a beep. So nothing is synthesised here
+  // either. A one-note `Sequence` is built, a real `Player` is constructed over it with THIS object's
+  // loaded `bank_` and `image_`, and one second of PCM is rendered into a slot the device callback mixes.
+  //
+  // WHY A SLOT RATHER THAN A SECOND OUTPUT, which is what the Win32 shell did (`app/main.cpp`'s
+  // `auditionPianoKey`): the device callback here is one function over one `RenderTarget`, and repointing
+  // it at an auditioner — or rebuilding the song's Player to hold a second sequence — is exactly the class
+  // of change that produced a use-after-free in the Win32 shell. Mixing preallocated PCM into the buffer
+  // the callback already owns touches the song's Player not at all, so a click cannot disturb playback,
+  // and the note still leaves through the same device, so the keyboard cannot lie about how the song
+  // sounds.
+  //
+  // THE MUTEX IS TRY-LOCKED ON THE DEVICE THREAD, deliberately. A render callback must not block
+  // (`audio_output.h`'s threading rules), so if the UI thread happens to be publishing a new note at that
+  // instant the callback skips the audition for one buffer and starts it at the beginning of the next.
+  // The cost is a click landing up to one buffer late; the alternative is a priority inversion on the
+  // audio path.
+  //
+  // `program` is an articulation index, the operand of the sequence's own `0xA1` ProgramChange.
+  void playAudition(int program, int key, int velocity = 100);
+  // WHETHER AN AUDITION IS STILL SOUNDING, AND HOW MANY HAVE BEEN STARTED. The count exists so a headless
+  // check can prove the WIRING — that a click reaches this call in the shipped path — rather than only the
+  // mechanism, which is the distinction AGENTS.md §5 records being got wrong here before.
+  [[nodiscard]] bool auditionActive() const { return auditionActive_.load(std::memory_order_relaxed); }
+  [[nodiscard]] int auditionCount() const { return auditionCount_; }
+  [[nodiscard]] int lastAuditionProgram() const { return lastAuditionProgram_; }
+  [[nodiscard]] int lastAuditionKey() const { return lastAuditionKey_; }
+  // THE PEAK SAMPLE OF THE LAST AUDITION SLOT, 0..32767.
+  //
+  // The count above proves a click REACHED this call; this proves the call produced AUDIO. A note rendered
+  // through a bank that resolves to nothing — the failure the Win32 shell's "no sample" path exists for —
+  // would leave every other check green and the key silent, which is the exact shape of defect the user
+  // reported about the piano roll. The peak is taken while the slot is built, on the UI thread.
+  [[nodiscard]] int auditionPeak() const { return auditionPeak_; }
 
   // PUBLIC because the device callback is a free function and has to name the type. It is not part of the
   // intended API, which is what this comment is for.
@@ -167,6 +235,10 @@ class Playback {
  private:
   void startAudio();
   void stopAudio();
+  // Mix the audition slot into an already-rendered buffer. Called on the device thread from EVERY branch of
+  // `renderForDevice`, so a click is heard whether the transport is playing, ringing out after a pause, or
+  // stopped. Non-blocking: see the try-lock note on `playAudition`.
+  void mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept;
   // Start the ring-out: key everything off and let the voices and the reverb decay INTO THE OUTPUT for
   // `kTailSeconds`. The tail is heard, not computed and discarded — the first version made that mistake
   // and it was audibly identical to a hard cut.
@@ -208,9 +280,27 @@ class Playback {
 
   std::unique_ptr<akseq::audio::AudioOutput> output_;
   std::shared_ptr<const akseq::play::AkaoBank> bank_;
+  // Set by `load`: true when the bank was handed in rather than found, so `bankWasOverridden()` can answer
+  // without a caller having to remember which call site it used.
+  bool bankOverridden_ = false;
   std::unique_ptr<akseq::play::Player> player_;
   std::vector<std::uint8_t> image_;
+  // ---- the audition slot -------------------------------------------------------------------------
+  //
+  // ONE BUFFER, NOT A RING. A click replaces whatever was sounding: the user is asking to hear THIS key,
+  // and a queue would play the previous note first. The UI thread publishes the whole buffer under
+  // `auditionMutex_` and then points the cursor at its start, so the device thread can never see a
+  // half-written note.
+  std::mutex auditionMutex_;
+  std::vector<std::int16_t> auditionPcm_;  // interleaved stereo, kAuditionFrames long
+  std::size_t auditionPos_ = 0;            // the device thread's cursor, guarded by the mutex
+  std::atomic<bool> auditionActive_{false};
+  int auditionCount_ = 0;       // UI thread only
+  int lastAuditionProgram_ = 0;  // UI thread only, for the headless check's verdict line
+  int lastAuditionKey_ = 0;
+  int auditionPeak_ = 0;  // the last slot's peak sample, so "it played" can be told from "it was silent"
   bool reverbBypassed_ = false;
+  bool reverbSoloed_ = false;
   int reverbWet_ = 100;
   std::uint64_t mutedMask_ = 0;
   std::string status_ = "audio not started";
@@ -219,6 +309,11 @@ class Playback {
   // `hasLoop()` reports too.
   std::int32_t loopStartTick_ = 0;
   std::int32_t loopEndTick_ = 0;
+  // The Player's own unrolled events, taken once at load. Held here rather than reached through the
+  // Player on demand, because the render thread is walking that same object and the views want the
+  // timeline on every paint.
+  akseq::play::ExpandedTimeline musicTimeline_;
+  bool hasTimeline_ = false;
 };
 
 }  // namespace akseq::ui

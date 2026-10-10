@@ -161,6 +161,8 @@ mml.cancel = 取消
 action.reverb = リバーブ OFF
 status.reverb.off = リバーブをバイパスしました
 status.reverb.on = リバーブを有効にしました
+status.reverb.solo = リバーブソロ: 入 (ドライ音をミュート)
+status.reverb.unsolo = リバーブソロ: 切 (通常再生に戻る)
 
 # --- 楽器 / サンプルモデル (docs/12) ------------------------------------------------------------
 app.tab.samples = サンプル
@@ -218,6 +220,7 @@ instrument.unity = 基準鍵
 instrument.finetune = 微調整
 instrument.adsrraw = ADSR 生値
 instrument.knob.hint = ノブをドラッグ、またはクリックして数値を入力 - 回すとグラフが動きます
+instrument.knob.readonly = 再生どおりの表示です。エンベロープの編集は未実装です
 instrument.samplefield.hint = 値を入力し、Enter で適用してマニフェストに保存、Escape で破棄します
 
 keyboard.nobank = サンプルバンクが読み込まれていないため、再生できません
@@ -278,7 +281,7 @@ driver.score.aram = ARAM
 driver.score.memory = メモリ
 driver.limit.channels = PSF の出力は 24 チャンネルまで、SPC 書き出しは 8 チャンネルまでになります
 driver.limit.aram = SPU のサンプル RAM は 512 KiB です。不足しても音が欠けることはありません
-driver.priority.todo = 未実装 - リリースを響かせるためにチャンネルを切り替えるエフェクトが必要です
+driver.priority.todo = 未実装 - このドライバーの最低優先度チャンネル割り当ては実装されていません
 driver.migrate.todo = ドライバーの移行は未着手です: {from} -> {to} はまだ実装されていません
 driver.migrate.same = この曲はすでに {name} です
 driver.dialog.title = 音楽システムドライバーの変更
@@ -301,7 +304,7 @@ song.aram.total = 合計
 song.aram.fit = バンクはハードウェアのサンプルメモリに収まっています
 song.aram.over = ハードウェアのサンプルメモリを {over} 超えています - 再生には影響しません (ハードウェアの上限)
 song.bank = サンプルバンク
-song.opcodes = イベント
+song.opcodes = オペコード
 song.nothing = 曲が読み込まれていません
 song.new.name = 新規楽曲
 
@@ -327,9 +330,10 @@ menu.edit.down.octave = 1オクターブ下げる
 menu.edit.modulation = モジュレーション...
 menu.edit.export.manifest = 音源マニフェストを書き出す...
 
-transport.playPause.hint = 再生 / 一時停止 (Space)
-transport.stop.hint = 停止して先頭へ
-transport.reverb.hint = SPUリバーブをバイパス
+transport.playPause.hint = 再生 / 一時停止 (Space, Shift+Space)
+transport.stop.hint = 停止 (Esc)
+transport.reverb.hint = エフェクト バイパス (R) - 左クリック: バイパス, 右クリック: ソロ
+transport.reverb.bypassed.hint = エフェクト バイパス中 (R) - 左クリック: 有効化, 右クリック: ソロ
 transport.tempo.hint = テンポ (BPM) - 入力してEnter
 transport.reverb = リバーブ
 
@@ -376,12 +380,24 @@ io.manifest.export = マニフェスト書き出し
 arrangement.level.hint = トラック {track}  レベル {value}
 arrangement.pan.hint = トラック {track}  パン {value}
 arrangement.pan.centre = 中央
+fx.tab.main = メイン
+rack.no.values = このトラックに {effect} の値はありません
+status.loopcount = トラック {track}  リピート x{after}（以前 x{before}）
+status.loopcount.noregion = その位置にループ領域がありません
+status.loopmove = トラック {track}  {achieved} ティック移動（要求 {requested}）
+status.move.done = トラック {track}  音符を {achieved} ティック移動（要求 {requested}）
+status.move.looped = トラック {track}: カウントループまたは分岐を使っているため、音符を時間方向に移動できません
+status.move.nowhere = トラック {track}: この音符は移動できる余地がありません
+undo.label.notemove = トラック {track} の音符移動: {before} -> {after}
+undo.label.loopmove = トラック {track} のリージョン移動: {before} -> {after}
 lanes.none = トラック {track} はエフェクトを使っていません
 lanes.points.one = {count} 点
 lanes.points = {count} 点
 
 # --- Qt shell: panes and dialogs (Q6b) --------------------------------------------------------
 keyboard.pressed = キー {key} (ベロシティ {velocity})
+#. ピアノ鍵盤のクリック。選択トラックの再生位置で有効な音色を試聴します。
+keyboard.audition = キー {key}  プログラム {program}
 instrument.tip.samples = {count} サンプル: {ids}
 instrument.sample.missing = {id} (バンクにありません)
 instrument.gmbank = GMバンク
@@ -438,7 +454,7 @@ modulation.tooltip.increase = {setting} を上げる
 modulation.hint = Escape で閉じます。変更はすぐに適用されます。
 modulation.shape.unsupported = このビルドでは対応していない波形
 
-help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
+help.bindings = Space 再生/一時停止   Esc 停止   N スナップ   M ミュート   S ソロ   L ループ   R リバーブ   F2 言語   F4 モジュレーション   Ins/Del ノート   Ctrl+Z/Y 元に戻す/やり直す   +/- 移調   Home/End 先頭/末尾   矢印 スクロール
 
 
 app.tab.songs.hint = 曲一覧 - フォルダ内の .minipsf
@@ -464,6 +480,7 @@ menu.view.rail = ナビゲーションレール
 menu.view.transport = トランスポートバー
 menu.view.status = ステータスバー
 menu.view.lanes = エフェクトレーン
+menu.view.rack = エフェクトラック
 menu.view.language = 言語
 menu.view.language.hint = このシェルが表示に使う言語
 menu.view.language.en = English
@@ -478,11 +495,18 @@ status.playback.unavailable = 再生できません: {detail}
 transport.play.hint = 再生 (Space)
 transport.pause.hint = 一時停止 (Shift+Space)
 transport.rewind.hint = 曲の先頭へ戻る (W)
-transport.loop.hint = 曲のループ区間を繰り返す (L)
+transport.loop.hint = ループ (L)
 transport.snap.hint = 編集をグリッドにスナップ (N)
 transport.bars.hint = 小節.拍（曲の拍子による）
 transport.progress.hint = 曲中の位置。網掛けはループ区間
-transport.stop.marker.hint = 停止して、最後に再生を開始した位置へ戻る
+transport.stop.marker.hint = 停止 (Esc)
+transport.effects.solo.hint = リバーブ ソロ (R) - 右クリックで通常再生に戻る
+transport.vu.adsr = ADSR
+transport.vu.adsr.hint = ADSR エンベロープレベル
+transport.vu.vol = 音量
+transport.vu.vol.hint = チャンネル音量値
+transport.vu.full = 全音量
+transport.vu.full.hint = 全音量 VU (チャンネルの実効振幅レベル)
 
 transport.meter.hint = 拍子（例: 4/4）。この曲の拍子をその場で変更します
 
@@ -505,6 +529,9 @@ status.insert.tempo = ティック {tick}（トラック {track}）に {bpm} bpm
 status.insert.meter = ティック {tick}（トラック {track}）に拍子 {meter} を挿入しました
 status.insert.cancelled = 挿入をキャンセルしました
 transport.channels.hint = SPU の24ボイス。点灯はそのボイスが発音中であることを示します。これはハードウェアの状態であり、トラックの状態ではありません（リリース後もエンベロープが減衰する間は点灯したままです）。
+transport.channels.adsr.hint = SPU 24チャンネル メーター: ADSR エンベロープレベル
+transport.channels.vol.hint = SPU 24チャンネル メーター: チャンネル音量値
+transport.channels.full.hint = SPU 24チャンネル メーター: チャンネルの実効出力振幅
 
 insert.position = 位置（小節:拍:ティック）
 insert.position.hint = 挿入位置を「小節:拍:ティック」で指定します。例: 3:2:048 は3小節目・2拍目・ティック48。
@@ -542,6 +569,10 @@ status.open.list = 曲を開くには、レールの「曲」タブを使うか�
 # ARAM ペイン (ui/aram_pane.cpp)。ARAM はハードウェア自身の名称。
 aram.breakdown = サンプル {samples}   オペコード {opcodes}   エコー {echo}
 aram.title = ARAM  {driver}
+aram.samples.hint = サンプル: {samples}
+aram.opcodes.hint = オペコード: {opcodes}
+aram.echo.hint = エコー: {echo}
+aram.reverb.hint = リバーブ: {reverb}
 
 # 枠なしウィンドウボタン (ui/shell.cpp, WindowButtons)。
 window.close = 閉じる
@@ -579,9 +610,29 @@ status.summary.nosong = 曲なし
 # 元に戻す/やり直すのラベル。status.undid / status.redid に埋め込まれるため、ここが英語だと
 # 日本語モードで文が半分英語になる。
 undo.label.key = キー {before} -> {after}（トラック {track}、{shifts} シフト）
+undo.label.loopcount = トラック {track} のリピート回数: x{before} -> x{after}
+undo.label.reverb = リバーブ プリセット {before} -> {after}
 undo.label.mml = MML 編集
 undo.label.selected = 音符を選択: トラック {track} イベント {event}
 
 # モジュレーション区間の終端。status.modulation.applied の後ろに付く。
 modulation.state.closed = 対応するオフイベントで終了
 modulation.state.stillOn = トラック終端でも継続
+
+# --- リバーブ プリセット (ui/reverb_dialog.cpp、Songs タブのリバーブ行から開く) ---
+#
+# プリセットはシーケンス ヘッダー内の 1 フィールド (Sequence::reverbType) なので、トラック単位ではなく
+# 楽曲全体に適用されます。7 つの PSX プリセットは FF7 ドライバーが持つレジスタ設定で、そのうち到達可能な
+# 6 つを変換側の表から列挙しているため、ここに出る数値と変換が照合する数値は食い違いません。
+song.reverb = リバーブ
+reverb.title = リバーブ プリセット
+reverb.note.song = プリセットは楽曲ヘッダー内の 1 つの値なので、トラック単位ではなく楽曲全体に適用されます。
+reverb.note.derived = FF4 のエコー遅延 {delay} ms から選択されました。FF4 のエコー フィードバックと 8 タップ FIR に相当するものは PlayStation 側にありません。減衰はプリセット自身のコーム係数が決め、SPU にユーザー フィルターはありません。
+reverb.col.preset = プリセット
+reverb.col.tap = 初回タップ
+reverb.col.extent = 広がり
+reverb.col.aram = バッファ
+reverb.unit.ms = ms
+reverb.current = (現在)
+reverb.hint = 楽曲のリバーブ プリセットを選択
+status.reverb.done = リバーブ プリセット {preset} (タイプ {type})

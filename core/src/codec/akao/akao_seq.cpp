@@ -614,6 +614,46 @@ CoverageReport measureCoverage(std::span<const std::uint8_t> image, const Sequen
 
 std::span<const std::uint16_t> deltaTimeTable() noexcept { return kDeltaTimeTable; }
 
+std::int32_t writtenTicksOfNote(std::span<const Event> events, std::size_t noteEventIndex) noexcept {
+  if (noteEventIndex >= events.size()) return 0;
+  const Event& note = events[noteEventIndex];
+  const std::int32_t start = std::max(note.tick, 0);
+  // `deltaTime` IS THE WRITTEN SPAN, but `duration` is taken as a floor: a hand-built event (a test, or an
+  // editor primitive) may set only the duration, and for every DECODED note `deltaTime >= duration` holds by
+  // construction — `duration` is `deltaTime` or `deltaTime - 2` — so the floor changes nothing for real data
+  // and keeps a synthetic event from collapsing to one tick.
+  std::int32_t end = start + std::max(std::max(note.deltaTime, note.duration), 1);
+  for (std::size_t i = noteEventIndex + 1; i < events.size(); ++i) {
+    const Event& e = events[i];
+    if (e.category != Category::Tie) break;
+    end = std::max(end, std::max(e.tick, 0) + std::max(std::max(e.deltaTime, e.duration), 0));
+  }
+  return std::max(end - start, 1);
+}
+
+std::int32_t writtenTicksOfNote(const Track& track, std::size_t noteEventIndex) noexcept {
+  return writtenTicksOfNote(std::span<const Event>(track.events), noteEventIndex);
+}
+
+std::int32_t audibleTicksOfNote(std::span<const Event> events, std::size_t noteEventIndex) noexcept {
+  if (noteEventIndex >= events.size()) return 0;
+  const Event& note = events[noteEventIndex];
+  const std::int32_t start = std::max(note.tick, 0);
+  std::int32_t end = start + std::max(note.duration, 1);
+  // The player's own rule, so the drawn length cannot disagree with the sound: a Tie retargets the pending
+  // note-off to `tie.tick + tie.deltaTime`, and `deltaTime` (not `duration`) is what it extends by.
+  for (std::size_t i = noteEventIndex + 1; i < events.size(); ++i) {
+    const Event& e = events[i];
+    if (e.category != Category::Tie) break;
+    end = std::max(end, std::max(e.tick, 0) + std::max(e.deltaTime, 0));
+  }
+  return std::max(end - start, 1);
+}
+
+std::int32_t audibleTicksOfNote(const Track& track, std::size_t noteEventIndex) noexcept {
+  return audibleTicksOfNote(std::span<const Event>(track.events), noteEventIndex);
+}
+
 const char* categoryName(Category category) noexcept {
   switch (category) {
     case Category::Note: return "Note";
