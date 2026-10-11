@@ -264,6 +264,11 @@ struct InstrumentMappingResult {
 // pull <atomic>, <mutex> and the audio interface into every translation unit that includes it.
 class ImportPreviewEngine;
 
+// The shell's audio owner, borrowed by the mapping modal so its two audition buttons play through the
+// device that is already open. Forward-declared: this header must not pull the audio layer into every
+// translation unit that includes it.
+class Playback;
+
 class InstrumentMappingDialog : public QDialog {
   Q_OBJECT
 
@@ -289,6 +294,10 @@ class InstrumentMappingDialog : public QDialog {
   ~InstrumentMappingDialog() override;
 
   [[nodiscard]] InstrumentMappingResult result() const noexcept { return result_; }
+
+  // WHERE THE AUDITION PLAYS. Called by the shell right after construction; a null pointer leaves the two
+  // columns' buttons present but inert rather than absent, so the layout a check measures is the real one.
+  void setPlayback(Playback* playback) { playback_ = playback; }
 
   [[nodiscard]] QString tooltipFor(int snesId) const;
 
@@ -393,6 +402,8 @@ class InstrumentMappingDialog : public QDialog {
   // contains none of it: that colour inside this dialog is the "darker panel" defect.
   QString windowSurface_;
   std::unique_ptr<ImportPreviewEngine> preview_;
+  // The shell's audio owner, or null. Not owned: it outlives this modal, which is a stack object.
+  Playback* playback_ = nullptr;
   // The button currently showing STOP. Typed as QToolButton because the painted class is local to the
   // .cpp; that file casts it back where the type is complete.
   QToolButton* playingButton_ = nullptr;

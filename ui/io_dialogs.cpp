@@ -12,6 +12,8 @@
 
 #include "io_dialogs.h"
 
+#include "playback.h"  // the audition columns call playAuditionFromBank on the shell's own player
+
 #include "theme.h"
 
 #include "akseq/base/error.h"
@@ -43,6 +45,7 @@
 #include <QSpinBox>
 #include <QStyle>
 #include <QToolButton>
+#include <QScreen>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QWindow>  // startSystemMove: the frameless dialogs' own drag
@@ -157,6 +160,12 @@ constexpr int kMaxTranspose = 48;
 // widest legal value is worse than one that is 4px too wide.
 constexpr int kTransposeBoxMinWidth = 46;
 
+// THE KEY A PREVIEW AUDITIONS ON, and the empty image the INPUT column passes. A preview is a single note
+// about one sample, not a phrase: middle C is the key a person expects to hear when they ask "what does this
+// one sound like", and it resolves on every bank these dialogs are given.
+constexpr int kPreviewKey = 60;
+const std::vector<std::uint8_t> kNoImage{};
+
 // THE WIDEST VALUE THE BOX CAN SHOW, so the column is measured from the font rather than guessed. "-48" is
 // the worst case and every row gets the same width, which is what makes the steppers line up in a column.
 [[nodiscard]] QString transposeSampleText() { return QString::number(-kMaxTranspose); }
@@ -194,6 +203,50 @@ class StepArrowButton : public QToolButton {
   static constexpr int kArrowWidth = 14;
   static constexpr int kArrowHeight = 11;
   Direction direction_;
+  Theme theme_;
+};
+
+// A SQUARE AUDITION BUTTON, one per column per row. Deliberately the plainest thing that reads as a
+// control: the same square side in every row, a glyph rather than a painted speaker, and the theme's own
+// accent when it is the one playing. `StepArrowButton` above is its sibling in the transpose column, and the
+// two are the same size so a row's controls line up.
+class SquarePlayButton : public QToolButton {
+ public:
+  SquarePlayButton(const Theme& theme, const QString& tip, QWidget* parent = nullptr)
+      : QToolButton(parent), theme_(theme) {
+    setObjectName(QStringLiteral("mapPlayButton"));
+    setFocusPolicy(Qt::NoFocus);
+    setCursor(Qt::PointingHandCursor);
+    setFixedSize(kSide, kSide);
+    setToolTip(tip);
+    setPlaying(false);
+    setTheme(theme);
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    setStyleSheet(QStringLiteral("QToolButton#mapPlayButton { background: %1; color: %2;"
+                                 " border: 1px solid %3; border-radius: 2px; padding: 0px;"
+                                 " font-size: 9px; }"
+                                 "QToolButton#mapPlayButton:hover { background: %4; color: #ffffff;"
+                                 " border-color: %5; }"
+                                 "QToolButton#mapPlayButton[playing=\"true\"] { background: %5;"
+                                 " color: #ffffff; border-color: %5; }")
+                      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(),
+                           theme_.controlBgHover.name(), theme_.accent.name()));
+  }
+
+  // PLAY or STOP. One function owns both the glyph and the property the stylesheet keys off, so the button
+  // cannot show PLAY while the engine is playing.
+  void setPlaying(bool playing) {
+    setText(playing ? QStringLiteral("\u25a0") : QStringLiteral("\u25b6"));
+    setProperty("playing", playing ? "true" : "false");
+    style()->unpolish(this);
+    style()->polish(this);
+  }
+
+ private:
+  static constexpr int kSide = 22;
   Theme theme_;
 };
 
@@ -706,8 +759,12 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     header->setObjectName(QStringLiteral("mapColumnHeader"));
     grid->addWidget(header, 0, column, 1, span);
   };
+  // THE THREE COLUMN HEADINGS sit over the three decisions. OUTPUT spans the dropdown AND its audition
+  // button, because they are one column to the user; leaving INPUT out was what made the header read as two
+  // stray words - the heading had no column under it yet.
+  addColumnHeader(1, "map.column.input", 1);
   addColumnHeader(2, "map.column.transpose", 1);
-  addColumnHeader(3, "map.column.output", 1);
+  addColumnHeader(3, "map.column.output", 2);
 
   // Collect all FF7 instruments for dropdown. ROW 0 IS NOT AN INSTRUMENT: it is the "no suggestion"
   // placeholder, and its program value is -1. The modal used to leave every row it could not match on
@@ -851,12 +908,28 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     stepUp_[snesId] = stepUp;
     stepDown_[snesId] = stepDown;
 
+    // ---- THE TWO AUDITION COLUMNS: the source sample on the left of the row, the mapped result on the
+    // right. INPUT plays the ORIGINAL sample at the pitch the input driver plays it (the transpose is
+    // ignored there by design); OUTPUT plays through the target bank with this row's transpose applied.
+    auto* inputPlay = new SquarePlayButton(
+        theme, QString::fromStdString(akseq::loc::tr("map.preview.hint")), scrollWidget);
+    auto* outputPlay = new SquarePlayButton(
+        theme, QString::fromStdString(akseq::loc::tr("map.preview.output.hint")), scrollWidget);
+    inputPlay_[snesId] = inputPlay;
+    outputPlay_[snesId] = outputPlay;
+    connect(inputPlay, &QToolButton::clicked, this,
+            [this, snesId, inputPlay]() { startPreview(snesId, false, inputPlay); });
+    connect(outputPlay, &QToolButton::clicked, this,
+            [this, snesId, outputPlay]() { startPreview(snesId, true, outputPlay); });
+
     const int line = static_cast<int>(grid->rowCount());
     auto* name = new QLabel(label, scrollWidget);
     name->setObjectName(QStringLiteral("mapRowLabel"));
     grid->addWidget(name, line, 0);
+    grid->addWidget(inputPlay, line, 1);
     grid->addWidget(transposeCell, line, 2);
     grid->addWidget(combo, line, 3);
+    grid->addWidget(outputPlay, line, 4);
   }
 
   // THE WIDTHS, ONCE, FROM THE FONT. Every dropdown is as wide as the widest entry in the whole column -
@@ -871,8 +944,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
         widestText = std::max(widestText, metrics.horizontalAdvance(combo->itemText(i)));
       }
     }
+    // THE CHROME THE TEXT SITS IN, from the style and the dialog sheet rather than from a guess: the arrow Qt
+    // reserves (PM_ScrollBarExtent), the sheet's own 8px padding a side, the border, and a small cushion -
+    // the first version assumed 6px of padding and every combo elided its last character.
     const int chrome = scrollWidget->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, scrollWidget) +
-                       2 * 6 + 2 + 4;
+                       2 * 8 + 2 + 6;
     for (auto& [id, combo] : combos_) {
       (void)id;
       combo->setMinimumWidth(widestText + chrome);
@@ -891,6 +967,23 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       box->setFixedWidth(boxWidth);
     }
   }
+  // WIDE ENOUGH FOR ITS OWN TABLE. The two audition columns cost horizontal room, and with no minimum
+  // the longest entry in the output column began to elide - "no suggestion (leave unchanged" - which is a
+  // dropdown whose text the user cannot read. Asked of the widget that has to fit (its minimum plus the
+  // scrollbar it may need), and CAPPED by the screen: a translation wider than the display must get a
+  // scrollbar rather than a window whose right edge is off screen.
+  {
+    const int contentMinimum =
+        scrollWidget->minimumSizeHint().width() + metrics::kScrollBarThickness;
+    scroll->setMinimumWidth(contentMinimum);
+    const QMargins margins = col->contentsMargins();
+    const int dialogMinimum = contentMinimum + margins.left() + margins.right();
+    const QScreen* screen = QGuiApplication::primaryScreen();
+    const int available =
+        screen != nullptr ? screen->availableGeometry().width() - 48 : dialogMinimum;
+    setMinimumWidth(std::max(540, std::min(dialogMinimum, available)));
+  }
+
   scroll->setWidget(scrollWidget);
   col->addWidget(scroll, 1);
 
@@ -949,6 +1042,69 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   btnRow->addWidget(applyBtn);
 
   col->addLayout(btnRow);
+}
+
+// ONE SLOT. Pressing a button while another is playing stops that one first, and pressing the playing one
+// stops it: a queue would play the previous instrument before the one the user just asked for.
+void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton* button) {
+  if (button == nullptr) return;
+  if (playingButton_ == button) {
+    stopPreview();
+    return;
+  }
+  stopPreview();
+
+  // WHICH BANK. The output column is the TARGET driver's sound - the whole point of the mapping is FF4 ->
+  // FF7 - so it renders through `targetBank_`; the input column renders the source. Either may be absent,
+  // and `playAuditionFromBank` then renders nothing rather than a tone that pretends to be the instrument.
+  const std::shared_ptr<const akseq::play::AkaoBank>& bank = output ? targetBank_ : banks_.ff4Bank;
+  const std::vector<std::uint8_t>& image = output ? banks_.image : kNoImage;
+
+  // WHICH PROGRAM. The output column previews what this row is ABOUT to become; a row left on the "no
+  // suggestion" placeholder previews the converter's own default for that program, which is what will
+  // actually play after the import - so the button never auditions something the mapping will not do.
+  int program = snesId;
+  if (output) {
+    const auto it = combos_.find(snesId);
+    if (it != combos_.end() && it->second != nullptr) {
+      const int idx = it->second->currentIndex();
+      if (idx >= 0 && idx < static_cast<int>(ff7Programs_.size()) && ff7Programs_[idx] >= 0) {
+        program = ff7Programs_[idx];
+      }
+    }
+  }
+
+  // THE ROW'S TRANSPOSE APPLIES TO THE OUTPUT ONLY, which is the contract in the header: the source is not
+  // retuned, so the input button keeps the pitch the input driver plays it at.
+  int key = kPreviewKey;
+  if (output) {
+    const auto box = transpose_.find(snesId);
+    if (box != transpose_.end() && box->second != nullptr) key += box->second->value();
+    lastOutputProgram_ = program;
+    lastOutputKey_ = key;
+  }
+
+  if (playback_ != nullptr) playback_->playAuditionFromBank(bank, image, program, key, 100);
+  ++previewCount_;
+  if (playback_ != nullptr) previewPeak_ = playback_->auditionPeak();
+  playingButton_ = button;
+  setPreviewButton(button, true);
+}
+
+void InstrumentMappingDialog::stopPreview() {
+  if (playback_ != nullptr) playback_->stopAudition();
+  if (playingButton_ != nullptr) setPreviewButton(playingButton_, false);
+  playingButton_ = nullptr;
+}
+
+void InstrumentMappingDialog::setPreviewButton(QToolButton* button, bool playing) {
+  // The painted class is local to this file, so the cast is where the type is complete - the header only
+  // promises a QToolButton*.
+  if (auto* square = dynamic_cast<SquarePlayButton*>(button); square != nullptr) {
+    square->setPlaying(playing);
+  } else if (button != nullptr) {
+    button->setText(playing ? QStringLiteral("\u25a0") : QStringLiteral("\u25b6"));
+  }
 }
 
 // THE TRANSPOSE THE USER SET FOR A ROW, read back from the widget rather than inferred from the result, so a
@@ -1052,12 +1208,19 @@ bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequen
 namespace akseq::ui {
 
 
-InstrumentMappingDialog::~InstrumentMappingDialog() = default;
+InstrumentMappingDialog::~InstrumentMappingDialog() {
+  // THE ENGINE MUST NOT OUTLIVE THE MODAL. A dialog closed with a button still sounding would leave the
+  // sample playing with nothing on screen to stop it - the same reason the shell stops audio on close.
+  stopPreview();
+}
 
 // ONE PLACE THAT CANNOT BE SKIPPED. Accept, Cancel and Escape all arrive here, so a mapping the user
 // REJECTED can never be left standing in `result_` for the shell to act on - that was the "Cancel still
 // imports the song" report, and it is why this is an override rather than a guard at four call sites.
 void InstrumentMappingDialog::done(int result) {
+  // Accept, Cancel and Escape all arrive here, so this is the one place that can guarantee a preview does
+  // not outlive the dialog by ANY route.
+  stopPreview();
   if (result != QDialog::Accepted) {
     result_ = InstrumentMappingResult{};
   }

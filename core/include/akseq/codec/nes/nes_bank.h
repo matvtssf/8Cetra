@@ -131,8 +131,13 @@ struct NesBankSample {
 // The kick, per docs/39 §5: a 0 -> 127 -> 0 DAC pulse of width `widthMs`, through the TND mixer
 // formula, then the 90 Hz and 440 Hz high-passes and the 14 kHz low-pass. One-shot; the tail after
 // the pulse is kept so the filters' decay is part of the sample.
+//
+// `unityKey` IS NOT OPTIONAL IN PRACTICE, whatever the default says: a drum has no pitch of its own, so
+// the key that plays it at its own rate is whatever key the sequence sends. The FF3 kick's notes land on
+// `kDrumKey` (24, nes_to_akao.cpp), so the bank must declare 24 or the sample is resampled by
+// 2^((24 - 69)/12) = 0.07 - a 28 ms drum stretched to 400 ms, which is the user's "very very weak".
 [[nodiscard]] NesBankSample synthesizeNesKick(double sampleRate, double widthMs = kNesKickWidthMs,
-                                              int amplitude = 32000);
+                                              int amplitude = 32000, int unityKey = 69);
 
 // A NOISE VOICE FOR ONE 2A03 PERIOD CODE, played back as PCM instead of through the SPU's own generator.
 //
@@ -160,6 +165,13 @@ struct NesBankVoiceSpec {
   std::string name;      // empty = the generator's own name
   int period = 0;        // the reference period the cycle is generated at
   int unityKey = 69;     // the key that reference period is, in the imported sequence
+  // THE VOICE'S OWN ADSR, when the source has one. A NES channel's volume comes from the driver's
+  // stepped envelope, and the PSX has no per-call volume API - so an envelope the driver plays by
+  // stepping a register has to become the articulation's ADSR (`adsrForFf3Envelope` fits it to the
+  // driver's curve). The default is the neutral full-sustain envelope with an instant release, which
+  // is what a channel with no envelope of its own must keep: the sequence's `Volume` events then do
+  // the shaping, exactly as before.
+  std::array<std::uint8_t, 8> adsrFields = {0, 15, 15, 127, 0, 1, 1, 4};
 };
 
 // One voice as it lands in the bank: the docs/12 shape (spuStart/spuLoop/unityKey/fineTuneCents),
@@ -175,6 +187,7 @@ struct NesBankVoice {
   int period = 0;
   double hz = 0.0;
   std::size_t pcmSamples = 0;
+  std::array<std::uint8_t, 8> adsrFields = {0, 15, 15, 127, 0, 1, 1, 4};
   std::vector<std::uint8_t> blocks;  // SPU ADPCM, 16 bytes per block
 };
 
@@ -231,6 +244,10 @@ inline constexpr int kNesInstrumentsPerVoice = 16;
   const int clamped = index < 0 ? 0 : (index >= kNesVoiceCount ? kNesVoiceCount - 1 : index);
   return static_cast<NesVoiceIndex>(clamped);
 }
+
+// Which contract slot a GENERATOR kind belongs to. Exposed so a caller holding a voice spec can find the
+// slot its envelope belongs in without duplicating the mapping (the implementation's `contractVoiceOf`).
+[[nodiscard]] NesVoiceIndex nesVoiceIndexOf(NesVoiceKind kind) noexcept;
 
 // The contract's own compile-time checks: the numbers must fit a byte-wide program field and the
 // voice count must not overflow it.

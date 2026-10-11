@@ -134,10 +134,16 @@ void Playback::renderForDevice(std::int16_t* interleaved, std::size_t frames) {
 // ---------------------------------------------------------------------------
 
 void Playback::playAudition(int program, int key, int velocity) {
+  playAuditionFromBank(bank_, image_, program, key, velocity);
+}
+
+void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                    const std::vector<std::uint8_t>& image, int program, int key,
+                                    int velocity) {
   // NO SONG, NO INSTRUMENT. The bank and the image are what make a key click sound like the track rather
   // than like a tone, and without them there is nothing honest to render — silence is better than a beep
   // that pretends to be the instrument.
-  if (player_ == nullptr || bank_ == nullptr) return;
+  if (player_ == nullptr || bank == nullptr) return;
   if (key < 0 || key > 127) return;
   velocity = std::clamp(velocity, akseq::edit::NoteVelocities::kMin, akseq::edit::NoteVelocities::kMax);
 
@@ -200,10 +206,10 @@ void Playback::playAudition(int program, int key, int velocity) {
 
   akseq::play::PlayerOptions options;
   options.sampleRate = kSampleRate;
-  options.bank = bank_;
+  options.bank = bank;
   // The drum kits (0xEC) live in the sequence overlay rather than in the sample bank, so the auditioner
   // gets the same image the song's own Player did.
-  options.image = image_;
+  options.image = image;
   options.loop = false;
 
   akseq::play::Player auditioner(toPlay, options);

@@ -128,6 +128,8 @@ NesVoiceIndex contractVoiceOf(NesVoiceKind kind) noexcept {
 
 }  // namespace
 
+NesVoiceIndex nesVoiceIndexOf(NesVoiceKind kind) noexcept { return contractVoiceOf(kind); }
+
 std::array<std::uint8_t, 8> nesDutySteps(NesPulseDuty duty) noexcept {
   // The 2A03's own sequences (docs/35 §1.2). The high-step counts are 1/2/4/6, which is where the
   // duty-cycle names come from.
@@ -244,10 +246,17 @@ NesBankSample synthesizeNesTriangle(int period, double sampleRate, int unityKey,
   return sample;
 }
 
-NesBankSample synthesizeNesKick(double sampleRate, double widthMs, int amplitude) {
+NesBankSample synthesizeNesKick(double sampleRate, double widthMs, int amplitude, int unityKey) {
   NesBankSample sample;
   sample.name = "Kick";
   sample.sampleRate = sampleRate;
+  // THE KEY THAT PLAYS THE DRUM AT ITS OWN RATE. A recording has no pitch of its own, so "unity" is
+  // defined by the sequence: the kick track lands on `kDrumKey` (24), and this must be that key. It
+  // defaulted to `NesBankSample`'s 69 and the builder never overrode it, so the 28 ms recording was
+  // resampled by 2^((24-69)/12) = 0.0703 - 400 ms of low rumble instead of a drum. The fix is here
+  // rather than in the builder so `synthesizeNesKick` and `synthesizeNesVoice` cannot disagree.
+  sample.unityKey = unityKey;
+  sample.fineTuneCents = 0;
   sample.looped = false;
   sample.loopStartSample = -1;
   sample.hz = 0.0;
@@ -384,7 +393,7 @@ NesBankSample synthesizeNesVoice(NesVoiceKind kind, int period, double sampleRat
     case NesVoiceKind::NoiseCodePeriodic:
       return synthesizeNesNoiseCode(period, sampleRate, unityKey, amplitude, true);
     case NesVoiceKind::Kick:
-      return synthesizeNesKick(sampleRate, kNesKickWidthMs, amplitude);
+      return synthesizeNesKick(sampleRate, kNesKickWidthMs, amplitude, unityKey);
   }
   return synthesizeNesPulse(NesPulseDuty::Duty50, period, sampleRate, unityKey, amplitude);
 }
@@ -454,6 +463,7 @@ NesBank buildNesBank(std::span<const NesBankVoiceSpec> specs, double sampleRate,
     voice.hz = sample.hz;
     voice.pcmSamples = sample.pcm.size();
     voice.blocks = stream.blocks;
+    voice.adsrFields = spec.adsrFields;
     cursor += static_cast<std::uint32_t>(voice.blocks.size());
     bank.voices.push_back(std::move(voice));
   }
@@ -476,15 +486,22 @@ std::shared_ptr<const akseq::play::AkaoBank> buildNesBankForImport(const NesBank
 
   // ONE ARTICULATION PER VOICE, in the same order, so articulation i is voice i.
   //
-  // THE RELEASE IS INSTANT, BECAUSE THE HARDWARE HAS NO RELEASE. A NES channel does not fade out: the
-  // driver writes the next note's registers, or clears the channel through `$4015`, and the sound stops
-  // where the note ends. The FF4 template's release (field 4 = rate 4, ~4.7 ms, chosen there by
-  // measurement) is a fade the source never had, and the user hears it — "ADSRs seem to have notes
-  // releasing when release should be instant". Rate 0 is the fastest the field offers: the measurements
-  // recorded on `ff4AdsrFields` run the other way (4 -> 4.7 ms, 8 -> 54 ms, 12 -> 503 ms, 16 -> 8 s), so
-  // the minimum of the same field is the register's own "no release". Everything else stays the FF4
-  // template — instant attack, a decay that cannot run (sustain level 15 sits above the envelope's
-  // 0x7FFF ceiling), and a sustain that holds for ever.
+  // THE RELEASE IS INSTANT BY DEFAULT, BECAUSE THE HARDWARE HAS NO RELEASE. A NES channel's sound stops
+  // where the note ends: the driver writes the next note's registers, or clears the channel through
+  // `$4015`. The FF4 template's release (field 4 = rate 4, ~4.7 ms, chosen there by measurement) is a
+  // fade the source never had, and the user hears it — "ADSRs seem to have notes releasing when release
+  // should be instant". Rate 0 is the fastest the field offers: the measurements recorded on
+  // `ff4AdsrFields` run the other way (4 -> 4.7 ms, 8 -> 54 ms, 12 -> 503 ms, 16 -> 8 s), so the minimum
+  // of the same field is the register's own "no release". Everything else stays the FF4 template —
+  // instant attack, a decay that cannot run (sustain level 15 sits above the envelope's 0x7FFF ceiling),
+  // and a sustain that holds for ever.
+  //
+  // A VOICE THAT HAS AN ENVELOPE OF ITS OWN OVERRIDES ALL OF IT: `spec.adsrFields` is where the FF3
+  // noise and kick carry the driver's own ASR curve (`adsrForFf3Envelope`). Those are the channels whose
+  // fadeout the user hears as missing - "the noise also needs to have ADSR applied to it based on the
+  // fadeout of the FF3 NES envelopes set... that should not be set as sequence fade outs, it should be
+  // set as ADSR" - and putting it in the articulation is what makes it survive the export, where a
+  // bank record is the only envelope the driver will read.
   std::array<std::uint8_t, 8> fields = akseq::play::ff4AdsrFields();
   fields[4] = 0;  // release rate: the fastest the field has, i.e. the NES's cut
   akao->articulations.reserve(bank.voices.size());
@@ -493,8 +510,8 @@ std::shared_ptr<const akseq::play::AkaoBank> buildNesBankForImport(const NesBank
     akseq::play::AkaoArticulation articulation;
     articulation.spuStart = voice.spuStart;
     articulation.spuLoop = voice.spuLoop;
-    articulation.adsrFields = fields;
-    articulation.adsr = akseq::play::adsrFromFields(fields.data());
+    articulation.adsrFields = voice.adsrFields;
+    articulation.adsr = akseq::play::adsrFromFields(voice.adsrFields.data());
     articulation.unityKey = voice.unityKey;
     articulation.fineTuneCents = voice.fineTuneCents;
     akao->articulations.push_back(articulation);

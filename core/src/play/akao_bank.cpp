@@ -1406,6 +1406,20 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
 
 std::array<std::uint32_t, 12> basePitchTableFor(int unityKey, int fineTuneCents) noexcept {
   std::array<std::uint32_t, 12> table{};
+  // THE TABLE MUST BE READABLE BY THE DRIVER, WHICH MEANS EVERY ENTRY MUST FIT ITS FIXED-POINT RANGE.
+  //
+  // A record is plausible when at least 8 of its 12 entries lie in [0x200, 0x10000] (`looksLikeArticulation`),
+  // and the reference bank's own records obey that: its lowest unity key is 48, which is exactly the key
+  // whose first entry is 0x10000. A DEEP SAMPLE - the NES kick at unity 24, the noise voices at 24..39 -
+  // asks for entries up to 0x12492, and the previous fix CLAMPED each one to 0x3FFF. That did not work, and
+  // the export proved it: clamping one entry to 0x3FFF leaves every other entry above 0x10000, so record 80
+  // (program 80) still failed the sanity test and `AkaoBank::find` validated only 80 of the 128 records the
+  // splice wrote. Program 96 (the kick) then wrapped to `96 % 80 = 16` - a pulse - which is the weak kick.
+  //
+  // The fix scales the WHOLE table by the smallest power of two that brings its largest entry into range,
+  // instead of distorting single entries. The semitone ratios inside an octave are exactly preserved; the
+  // deepest notes play one or two octaves low, which is what the driver's own arithmetic would do anyway
+  // and is the price of a record the driver will read at all.
   for (int c = 0; c < 12; ++c) {
     // table[c] is the rate for the C of the octave that contains the note `c`, and the driver shifts it
     // by whole octaves: PITCH(K) = table[K % 12] * 2^(floor(K/12) - 6). So the target
@@ -1416,18 +1430,20 @@ std::array<std::uint32_t, 12> basePitchTableFor(int unityKey, int fineTuneCents)
     // 0x10F4.
     const double semitones = (72.0 + c - unityKey) + fineTuneCents / 100.0;
     const double rate = 4096.0 * std::pow(2.0, semitones / 12.0);
-    // THE ENTRY MUST FIT THE PITCH REGISTER, OR THE RECORD IS NOT A RECORD. A voice with a low unity key
-    // asks for rates above the SPU pitch register's 14-bit ceiling (0x3FFF), and writing that value out
-    // made the articulation look invalid to `AkaoBank::find` - whose sanity window is [0x200, 0x10000] -
-    // so the validated record RUN STOPPED there. Measured: an imported NES bank whose kick sits at program
-    // 96 was parsed as 80 articulations, so `articulationForProgram(96)` wrapped to `96 % 80 = 16` and the
-    // kick played the wrong voice entirely. Clamping to what the register can hold keeps the record valid,
-    // is what the driver's own arithmetic would do modulo overflow, and leaves every entry that already
-    // fitted untouched.
-    constexpr double kMaxPitchRate = 0x3FFF;
     constexpr double kMinPitchRate = 0x0200;
-    const double clamped = std::clamp(rate, kMinPitchRate, kMaxPitchRate);
-    table[static_cast<std::size_t>(c)] = static_cast<std::uint32_t>(clamped);
+    const double floored = std::max(rate, kMinPitchRate);
+    table[static_cast<std::size_t>(c)] = static_cast<std::uint32_t>(floored);
+  }
+  std::uint32_t widest = 0;
+  for (const std::uint32_t v : table) widest = std::max(widest, v);
+  constexpr std::uint32_t kMaxPitchEntry = 0x10000;  // the sanity window's own ceiling
+  if (widest > kMaxPitchEntry) {
+    int shift = 0;
+    while ((widest >> shift) > kMaxPitchEntry) ++shift;
+    for (std::uint32_t& v : table) v >>= shift;
+  }
+  for (std::uint32_t& v : table) {
+    v = std::clamp(v, 0x0200u, kMaxPitchEntry);
   }
   return table;
 }

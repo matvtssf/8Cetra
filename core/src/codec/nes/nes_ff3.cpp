@@ -9,8 +9,12 @@
 #include "akseq/codec/nes/nes_ff3.h"
 
 #include <array>
+#include <cmath>
+#include <limits>
 #include <set>
 #include <unordered_set>
+
+#include "akseq/chip/spu_adsr.h"
 
 namespace akseq::codec::nes {
 
@@ -507,6 +511,136 @@ std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, st
       std::max(afterAttack, releaseTick - (static_cast<std::int32_t>(envelope.release.size()) - 1) * stepTicks);
   appendRun(envelope.release, releaseStart);
   return steps;
+}
+
+std::int32_t ff3EnvelopeTicks(const Ff3AsrEnvelope& envelope, std::int32_t stepTicks) {
+  if (stepTicks <= 0) return 0;
+  const std::size_t steps = envelope.attack.size() + envelope.decay.size();
+  if (steps == 0) return 0;
+  return static_cast<std::int32_t>(steps) * stepTicks;
+}
+
+namespace {
+
+// The AKAO field encoding (see play::adsrFromFields): [0] attack rate 7-bit (shift<<2|step), [1] decay
+// shift 4-bit, [2] sustain level 4-bit, [3] sustain rate 7-bit, [4] release 5-bit, [5..7] modes.
+std::array<std::uint8_t, 8> adsrFieldsFor(std::uint8_t decayShift, std::uint8_t sustainLevel,
+                                          std::uint8_t sustainRate, std::uint8_t sustainMode) {
+  std::array<std::uint8_t, 8> fields = {0, 15, 15, 127, 0, 1, 1, 4};
+  fields[1] = static_cast<std::uint8_t>(decayShift & 0x0F);
+  fields[2] = static_cast<std::uint8_t>(sustainLevel & 0x0F);
+  fields[3] = static_cast<std::uint8_t>(sustainRate & 0x7F);
+  fields[6] = sustainMode;
+  return fields;
+}
+
+chip::spu::EnvelopeRegister registerFor(const std::array<std::uint8_t, 8>& fields) {
+  const std::uint16_t adsr1 = static_cast<std::uint16_t>(
+      (static_cast<std::uint16_t>(fields[1] & 0x0F) << 4) | static_cast<std::uint16_t>(fields[2] & 0x0F));
+  const std::uint16_t adsr2 = static_cast<std::uint16_t>(
+      ((fields[6] & 4u) ? 0x8000u : 0u) | ((fields[6] & 2u) ? 0x4000u : 0u) |
+      (static_cast<std::uint16_t>(fields[3] & 0x7F) << 6) | static_cast<std::uint16_t>(fields[4] & 0x1F));
+  return chip::spu::EnvelopeRegister::fromRegister(
+      (static_cast<std::uint32_t>(adsr2) << 16) | adsr1);
+}
+
+}  // namespace
+
+double adsrFallToSilenceMs(const std::array<std::uint8_t, 8>& fields, unsigned sampleRate) {
+  chip::spu::Envelope env;
+  env.configure(registerFor(fields));
+  env.keyOn();
+  const unsigned limit = sampleRate * 10;  // ten seconds is longer than any FF3 envelope run
+  for (unsigned i = 0; i < limit; ++i) {
+    env.tick();
+    if (env.currentLevel() <= 0) return static_cast<double>(i) * 1000.0 / static_cast<double>(sampleRate);
+  }
+  return -1.0;  // holds for ever: a sustained envelope, not a fadeout
+}
+
+double adsrLevelAtSeconds(const std::array<std::uint8_t, 8>& fields, double seconds,
+                          unsigned sampleRate) {
+  chip::spu::Envelope env;
+  env.configure(registerFor(fields));
+  env.keyOn();
+  const unsigned samples = static_cast<unsigned>(std::max(seconds, 0.0) * static_cast<double>(sampleRate));
+  for (unsigned i = 0; i < samples; ++i) env.tick();
+  return static_cast<double>(env.currentLevel());
+}
+
+Ff3EnvelopeAdsr adsrForFf3Envelope(const Ff3AsrEnvelope& envelope, double stepIntervalSeconds,
+                                   double noteSeconds, unsigned sampleRate) {
+  Ff3EnvelopeAdsr result;
+  if (stepIntervalSeconds <= 0.0 || noteSeconds <= 0.0 || sampleRate == 0) return result;
+  std::vector<std::uint8_t> levels;
+  levels.insert(levels.end(), envelope.attack.begin(), envelope.attack.end());
+  levels.insert(levels.end(), envelope.decay.begin(), envelope.decay.end());
+  if (levels.empty()) return result;
+
+  // THE TARGET CURVE. The driver holds each run value for one call, so level `i` occupies
+  // [i*step, (i+1)*step) and the curve ends at `span` - the shorter of the envelope's own window and the
+  // note. Levels are 0..15 and the SPU's are 0..0x7FFF, so one level step is 0x800 apart.
+  const double span = std::min(static_cast<double>(levels.size()) * stepIntervalSeconds, noteSeconds);
+  if (span <= 0.0) result.missSeconds = 1.0;
+  const auto levelAt = [&](double t) -> double {
+    if (t >= span) return static_cast<double>(levels.back()) * 0x800;
+    const std::size_t index = std::min(static_cast<std::size_t>(t / stepIntervalSeconds),
+                                       levels.size() - 1);
+    return static_cast<double>(levels[index]) * 0x800;
+  };
+  constexpr int kPoints = 32;
+  std::array<double, kPoints> target{};
+  std::array<double, kPoints> targetTimes{};
+  for (int i = 0; i < kPoints; ++i) {
+    targetTimes[static_cast<std::size_t>(i)] = span * static_cast<double>(i) / (kPoints - 1);
+    target[static_cast<std::size_t>(i)] = levelAt(targetTimes[static_cast<std::size_t>(i)]);
+  }
+
+  // THE SEARCH. The SPU's decay is exponential and the driver's runs are not, so no register value is
+  // exactly right; the one with the least error is what gets written.
+  //
+  // It is a search over the SPU MODEL, not over a formula: the model in chip/spu_adsr.h is the same one
+  // the player and every SPU test use, so "the closest ADSR" means the closest thing the hardware will
+  // actually do. The decay segment carries the fall to the sustain floor, the sustain segment carries
+  // the fall from that floor to silence, and the four sustain modes cover both directions.
+  const std::size_t sampleCount = static_cast<std::size_t>(span * static_cast<double>(sampleRate));
+
+  double best = std::numeric_limits<double>::infinity();
+  std::array<std::uint8_t, 8> bestFields = result.fields;
+  for (int shift = 0; shift <= 15; ++shift) {
+    for (int level = 0; level <= 15; ++level) {
+      for (int mode = 0; mode < 4; ++mode) {
+        for (int rate = 0; rate <= 0x1F; ++rate) {
+          const std::array<std::uint8_t, 8> fields =
+              adsrFieldsFor(static_cast<std::uint8_t>(shift), static_cast<std::uint8_t>(level),
+                            static_cast<std::uint8_t>(rate), static_cast<std::uint8_t>(mode));
+          chip::spu::Envelope env;
+          env.configure(registerFor(fields));
+          env.keyOn();
+          double error = 0.0;
+          std::size_t point = 0;
+          for (std::size_t i = 0; i < sampleCount; ++i) {
+            env.tick();
+            const double t = static_cast<double>(i) / static_cast<double>(sampleRate);
+            while (point + 1 < static_cast<std::size_t>(kPoints) - 1 &&
+                   t >= targetTimes[point + 1]) {
+              ++point;
+            }
+            const double diff = static_cast<double>(env.currentLevel()) - target[point];
+            error += diff * diff;
+          }
+          error /= static_cast<double>(std::max<std::size_t>(sampleCount, 1));
+          if (error < best) {
+            best = error;
+            bestFields = fields;
+          }
+        }
+      }
+    }
+  }
+  result.fields = bestFields;
+  result.missSeconds = std::sqrt(best) / 0x7FFF;
+  return result;
 }
 
 }  // namespace akseq::codec::nes

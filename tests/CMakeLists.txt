@@ -368,6 +368,13 @@ target_link_libraries(nes_to_akao PRIVATE akseq_core)
 target_compile_options(nes_to_akao PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME nes_to_akao COMMAND nes_to_akao)
 
+# DIAGNOSTIC, not a test and not registered with ctest: prints the NES bank the importer builds,
+# record by record, so an export's articulation table can be compared against the bank that produced
+# it. Built on demand (ninja -C build-nes nes_export_diag).
+add_executable(nes_export_diag nes_export_diag.cpp)
+target_link_libraries(nes_export_diag PRIVATE akseq_core)
+target_compile_options(nes_export_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+
 # The iNES reader: which Final Fantasy a ROM is, and one song decoded out of it.
 add_executable(nes_rom nes_rom.cpp)
 target_link_libraries(nes_rom PRIVATE akseq_core)

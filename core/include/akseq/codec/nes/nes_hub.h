@@ -78,6 +78,13 @@ struct NesImportTally {
 struct NesHubSong {
   akseq::codec::akao::Sequence sequence;  // the document model
   NesImportTally tally;
+  // THE ENVELOPE THE SOURCE CHANNEL ACTUALLY PLAYS, for the two channels whose volume is an envelope
+  // rather than a sequence of events: the FF3 noise channel's own `$F5-$F7` selection (`envelope` is its
+  // index into the driver's 33-entry table, -1 when it never selects one) and how long its notes run
+  // (`spanTicks`, so a caller can turn the ASR runs into seconds and fit an ADSR). The kick has no
+  // envelope command of its own, so its fields are always -1/0. See `adsrForFf3Envelope` (nes_ff3.h).
+  int noiseEnvelope = -1;
+  std::int32_t noiseSpanTicks = 0;
 };
 
 // Land a decoded FF1 song in the document model. Never fails: the decoder has already rejected the

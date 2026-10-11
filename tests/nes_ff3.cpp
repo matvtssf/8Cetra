@@ -12,6 +12,9 @@
 
 #include "akseq/codec/nes/nes_ff3.h"
 
+#include "akseq/play/akao_bank.h"
+
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -324,8 +327,61 @@ void volumeEnvelopeTests() {
   checkEq(steps.back().tick, 100, "the release run ends ON the release tick");
 }
 
+// THE DRIVER'S ENVELOPE AS AN ARTICULATION ADSR.
+//
+// The user's instruction: "the noise also needs to have ADSR applied to it based on the fadeout of the
+// FF3 NES envelopes set.. that should not be set as sequence fade outs, it should be set as ADSR". The
+// import fits the driver's ASR curve to the SPU's ADSR register, so what this checks is that the fit is
+// a FADEOUT: it reaches silence, it takes about as long as the driver's own runs, and it is a better
+// approximation of the curve than the neutral hold the bank used before.
+void envelopeAdsrTests() {
+  std::printf(" envelope to ADSR\n");
+
+  // A fade-to-silence envelope with the shape the driver's runs have: a short attack to full, then a
+  // fall to zero. 16 steps at 7.5757 ms is 121 ms - the FF3 tick, from Battle 2's own tempo.
+  akseq::codec::nes::Ff3AsrEnvelope fade;
+  fade.attack = {15, 15};
+  fade.decay = {13, 11, 9, 7, 5, 3, 1, 0};
+  const double stepSeconds = 0.0075757;
+  const double noteSeconds = 0.3;
+  const auto fitted =
+      akseq::codec::nes::adsrForFf3Envelope(fade, stepSeconds, noteSeconds);
+  const double targetSeconds = static_cast<double>(fade.attack.size() + fade.decay.size()) * stepSeconds;
+  std::printf("    target fall %.0f ms, fitted fields [%u %u %u %u %u %u %u %u], miss %.4f\n",
+              targetSeconds * 1000.0, fitted.fields[0], fitted.fields[1], fitted.fields[2],
+              fitted.fields[3], fitted.fields[4], fitted.fields[5], fitted.fields[6], fitted.fields[7],
+              fitted.missSeconds);
+  const double fallMs = akseq::codec::nes::adsrFallToSilenceMs(fitted.fields);
+  std::printf("    fitted envelope reaches silence at %.1f ms\n", fallMs);
+  check(fallMs > 0.0, "the fitted envelope FADES TO SILENCE instead of holding");
+  check(fallMs >= targetSeconds * 1000.0 * 0.25,
+        "and it is not an instant collapse: it spans a real part of the driver's window");
+  check(fallMs <= targetSeconds * 1000.0 * 3.0,
+        "nor does it outlast the driver's window by an order of magnitude");
+  check(fitted.missSeconds < 0.25,
+        "the fit is a fit: the RMS level error is a quarter of full scale at worst");
+
+  // THE CONTROL. The neutral envelope the bank used before cannot fade at all - it holds at full level
+  // for ever - so the check above fails on it. If this ever stops being true, the fade check above has
+  // stopped measuring anything.
+  std::array<std::uint8_t, 8> neutral = akseq::play::ff4AdsrFields();
+  neutral[4] = 0;
+  checkEq(akseq::codec::nes::adsrFallToSilenceMs(neutral), -1.0,
+          "the neutral full-sustain envelope never reaches silence (the control)");
+
+  // A HELD envelope is not turned into a fade: a flat full-level run must stay a hold, or every sustained
+  // FF3 note would be given a decay the source does not have.
+  akseq::codec::nes::Ff3AsrEnvelope held;
+  held.attack = {15, 15, 15, 15, 15, 15, 15, 15};
+  const auto heldFit = akseq::codec::nes::adsrForFf3Envelope(held, stepSeconds, 0.12);
+  std::printf("    held envelope fitted as [%u %u %u ...] sustain %u, miss %.4f\n", heldFit.fields[1],
+              heldFit.fields[2], heldFit.fields[3], heldFit.fields[2], heldFit.missSeconds);
+  check(heldFit.fields[2] >= 12, "a full-level run keeps a high sustain level, not a fade");
+}
+
 int main() {
   volumeEnvelopeTests();
+  envelopeAdsrTests();
   std::printf("nes_ff3: FF3 (NES) decoder\n");
   tableTests();
   walkTests();

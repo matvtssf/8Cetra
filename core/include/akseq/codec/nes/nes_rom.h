@@ -17,7 +17,9 @@
 #include "akseq/codec/nes/nes_hub.h"
 #include "akseq/codec/nes/nes_to_akao.h"
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -64,6 +66,16 @@ struct NesRomSong {
   std::string detail;
   // The sequence the player/editor can open. `driver` is Akao: this is already the target form.
   akseq::codec::akao::Sequence sequence;
+  // THE ADSR THE SOURCE'S OWN ENVELOPES IMPLY, per bank voice, when the source has one. FF3's noise
+  // channel is shaped by the driver's stepped ASR envelope (`hubTally`/the hub's own report says which),
+  // and the user's instruction is that this fadeout belongs in the ARTICULATION rather than in a run of
+  // sequence `Volume` events. Empty entries mean "no envelope of its own": the bank keeps the neutral
+  // full-sustain default and the sequence's volume events do the shaping, as before. Indexed by
+  // `NesVoiceIndex` (nes_bank.h).
+  std::array<std::optional<std::array<std::uint8_t, 8>>, 8> voiceAdsrFields{};
+  // The RMS level error of each fitted envelope against the driver's own curve (0..1), so a caller can
+  // report the fit instead of claiming it. -1 where nothing was fitted.
+  std::array<double, 8> voiceAdsrMiss = {-1, -1, -1, -1, -1, -1, -1, -1};
   // The tallies from the two stages, so a UI can say what the import cost.
   NesImportTally hubTally;
   NesTargetTally targetTally;

@@ -219,4 +219,46 @@ struct Ff3EnvelopeStep {
                                                             std::int32_t stepTicks,
                                                             std::int32_t releaseTick);
 
+// THE DRIVER'S ENVELOPE, AS AN ARTICULATION'S ADSR.
+//
+// The NES has no per-voice ADSR: FF3's driver advances a 4-bit level once per `stepTicks` call
+// (ff3EnvelopeSteps above). The PSX SPU has no per-call API either - it has an ADSR register - so an
+// envelope that the driver plays by stepping a register has to become the articulation's envelope, and
+// that is what this returns: the eight AKAO ADSR fields (`play::adsrFromFields`' own encoding) whose
+// SPU trajectory is the closest fit to the driver's curve.
+//
+// `stepIntervalSeconds` is the real duration of one driver call (the caller owns it, because only the
+// caller knows the tick law), `noteSeconds` is the note's own length. `missSeconds` is the RMS of the
+// level error against the target curve, so a caller or a test can say HOW good the fit is instead of
+// assuming it is good.
+//
+// The fit is over the region an ADSR can express: a linear attack (the driver's levels rise through the
+// attack run), then decay/sustain to the envelope's own floor. The register values are searched, not
+// derived, because the SPU's decay is exponential and the driver's runs are not - and the value that
+// lands closest is the one worth writing, not the one a formula suggests.
+struct Ff3EnvelopeAdsr {
+  std::array<std::uint8_t, 8> fields = {0, 15, 15, 127, 0, 1, 1, 4};
+  double missSeconds = 0.0;
+};
+
+[[nodiscard]] Ff3EnvelopeAdsr adsrForFf3Envelope(const Ff3AsrEnvelope& envelope,
+                                                 double stepIntervalSeconds, double noteSeconds,
+                                                 unsigned sampleRate = 44100);
+
+// The window a whole envelope occupies when the driver plays it once: attack run, then decay run, at
+// `stepTicks` per call. Used to turn the curve into a duration the ADSR fit can be measured against.
+[[nodiscard]] std::int32_t ff3EnvelopeTicks(const Ff3AsrEnvelope& envelope,
+                                            std::int32_t stepTicks);
+
+// Milliseconds until a fitted envelope first reaches silence on the SPU model, or -1 when it holds for
+// ever. This is the measurement behind "the fadeout is now an ADSR": a fitted envelope that never
+// reaches zero is a hold, not the driver's fade.
+[[nodiscard]] double adsrFallToSilenceMs(const std::array<std::uint8_t, 8>& fields,
+                                         unsigned sampleRate = 44100);
+
+// The level the same envelope has reached after `seconds` (0..0x7FFF), so a fall can be checked at a
+// point rather than only at its end.
+[[nodiscard]] double adsrLevelAtSeconds(const std::array<std::uint8_t, 8>& fields, double seconds,
+                                        unsigned sampleRate = 44100);
+
 }  // namespace akseq::codec::nes

@@ -684,6 +684,11 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
   const std::uint16_t cycleBodyOffset = source.loopDest;
   int lastNoiseKey = -1;
   bool noiseOn = false;
+  // PER-ENVELOPE NOTE TIME, for the one channel whose volume has to leave the sequence: FF3's noise
+  // channel is shaped by the driver's ASR envelope, and the user's instruction is that it belongs in the
+  // articulation's ADSR rather than in a run of `Volume` events. A channel may switch envelopes mid-song,
+  // so the winner is the one it spends the most note time on - measured here, chosen by the caller.
+  std::map<int, std::int32_t> envelopeSpanTicks;
 
   // THE NOISE AND KICK CHANNELS MUST NAME THEIR OWN VOICE, because neither ever sends the `$F5-$F7`
   // timbre command that the branch below uses to name a voice. Without this seed both tracks land
@@ -775,6 +780,11 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       track.events.push_back(event);
       landedIndexByOffset[entry.offset] = static_cast<std::uint32_t>(track.events.size() - 1);
       if (kickChannel) ++tally.percussionEvents;
+      if (noiseChannel && volumeEnvelope >= 0) {
+        // The noise channel's own note time per envelope, so the fitted ADSR is the shape the channel
+        // actually spends the song in.
+        envelopeSpanTicks[volumeEnvelope] += span;
+      }
       ++tally.notes;
       tick += span;
       continue;
@@ -952,6 +962,21 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
                             tally);
   if (!source.reachedEnd && !source.loopsForever) {
     tally.losses.push_back("a track neither ended nor looped");
+  }
+  // THE ENVELOPE THE CHANNEL SPENDS THE SONG IN, reported for the noise channel: whichever of its
+  // `$F5-$F7` selections owns the most note time. This is what the ADSR fit is made against, because a
+  // single articulation can only carry one envelope.
+  if (noiseChannel && !envelopeSpanTicks.empty()) {
+    std::int32_t most = -1;
+    int winner = -1;
+    for (const auto& [index, span] : envelopeSpanTicks) {
+      if (span > most) {
+        most = span;
+        winner = index;
+      }
+    }
+    out.noiseEnvelope = winner;
+    out.noiseSpanTicks = most;
   }
 }
 

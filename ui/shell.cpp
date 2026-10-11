@@ -5692,6 +5692,10 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     preview.image = flattened_;
     InstrumentMappingDialog* mapDlg =
         new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
+    // THE AUDITION PLAYS THROUGH THE DEVICE THE SHELL ALREADY OWNS. The dialog is given the player rather
+    // than opening a second stream: one audio owner per process, and the preview is audible with the song
+    // playing, which is the case that matters when auditioning a mapping.
+    mapDlg->setPlayback(&playback_);
     // THE TOOLTIP, PRINTED. A `grab()` cannot show a hover, so the one claim a screenshot cannot reach
     // is what the row would say on hover. `tooltipFor` returns exactly that string, so a terminal run
     // proves it without a mouse - and it is the difference between "the tooltip exists" and "the
@@ -6211,7 +6215,25 @@ bool MainWindow::openNesSong(int songIndex, QString* error) {
       // Unity key 24 plays the synthesized drum at its own rate.
       {akseq::codec::nes::NesVoiceKind::Kick, "kick", 0, 24},
   }};
-  const auto nesBank = akseq::codec::nes::buildNesBank(specs, 44100.0, 0x1000);
+  // THE SOURCE'S OWN ENVELOPES BECOME ARTICULATION ADSRs. FF3's noise channel is shaped by the driver's
+  // stepped ASR envelope, and the user's instruction is that the fadeout belongs in the ADSR rather than
+  // in a run of sequence fade-outs. The import has already fitted it to the driver's curve
+  // (`decodeNesRomSong` -> `adsrForFf3Envelope`); this hands it to the voice it belongs to. Every other
+  // voice keeps the neutral full-sustain default, because their volume is the sequence's business.
+  std::array<akseq::codec::nes::NesBankVoiceSpec, 39> tunedSpecs = specs;
+  for (const akseq::codec::nes::NesBankVoiceSpec& spec : specs) {
+    const std::size_t slot =
+        static_cast<std::size_t>(akseq::codec::nes::nesVoiceIndexOf(spec.kind));
+    if (slot >= song.voiceAdsrFields.size() || !song.voiceAdsrFields[slot].has_value()) continue;
+    for (akseq::codec::nes::NesBankVoiceSpec& target : tunedSpecs) {
+      if (akseq::codec::nes::nesVoiceIndexOf(target.kind) !=
+          akseq::codec::nes::nesVoiceIndexOf(spec.kind)) {
+        continue;
+      }
+      target.adsrFields = *song.voiceAdsrFields[slot];
+    }
+  }
+  const auto nesBank = akseq::codec::nes::buildNesBank(tunedSpecs, 44100.0, 0x1000);
   std::shared_ptr<const akseq::play::AkaoBank> bank =
       akseq::codec::nes::buildNesBankForImport(nesBank);
 
@@ -6516,6 +6538,10 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         preview.image = flattened_;
         InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_,
                                        this, snesKinds, preview);
+        // THE AUDITION COLUMNS PLAY THROUGH THE SHELL'S DEVICE. Given the player rather than opening a
+        // second stream: one audio owner per process, and the preview is audible WITH the song playing,
+        // which is the case that matters when auditioning a mapping.
+        mapDlg.setPlayback(&playback_);
         if (mapDlg.exec() != QDialog::Accepted) {
           // CANCEL DOES NOT IMPORT - the missing early return. It used to fall straight through to the
           // conversion and the load, with an EMPTY mapping (silent converter defaults for every part),

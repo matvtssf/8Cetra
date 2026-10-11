@@ -2,6 +2,7 @@
 
 #include "akseq/codec/nes/nes_rom.h"
 
+#include "akseq/codec/nes/nes_bank.h"
 #include "akseq/codec/nes/nes_drivers.h"
 #include "akseq/codec/nes/nes_ff1.h"
 #include "akseq/codec/nes/nes_ff2.h"
@@ -306,6 +307,39 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
   }
   const NesHubSong hub = ff3ToHub(*ff3, envelopes.empty() ? nullptr : &envelopes);
   out.hubTally = hub.tally;
+  // THE NOISE CHANNEL'S ENVELOPE, AS AN ARTICULATION ADSR.
+  //
+  // The user's instruction: "the noise also needs to have ADSR applied to it based on the fadeout of the
+  // FF3 NES envelopes set.. that should not be set as sequence fade outs, it should be set as ADSR". The
+  // hub has already measured WHICH envelope the noise channel spends the song in (`noiseEnvelope`) and
+  // how long its notes run, and the driver's tick law turns both into seconds: FF3's tempo operand is
+  // the BPM (nes_hub.cpp, `$E0-$EF`), and the hub's master tick is one NES tick (docs/39 §1), i.e. a
+  // sixteenth of a beat at the sequence's own PPQN. The fit is against the driver's curve, and its
+  // residual is reported rather than hidden.
+  if (hub.noiseEnvelope >= 0 && hub.noiseEnvelope < static_cast<int>(envelopes.size()) &&
+      hub.noiseSpanTicks > 0) {
+    int bpm = 0;
+    for (const auto& track : hub.sequence.tracks) {
+      for (const auto& event : track.events) {
+        if (event.category != akseq::codec::akao::Category::Tempo) continue;
+        if (event.operand > 0) bpm = event.operand;  // FF3's tempo operand IS the BPM
+        break;
+      }
+      if (bpm > 0) break;
+    }
+    if (bpm <= 0) bpm = 120;
+    const double tickSeconds =
+        60.0 / (static_cast<double>(bpm) * static_cast<double>(hub.sequence.ppqn));
+    // The envelope advances one level per master tick (`ff3EnvelopeSteps(..., masterTick(1), ...)`),
+    // and the sequence's master tick is what `masterTick(1)` widens an NES tick to.
+    const double stepSeconds = tickSeconds;
+    const double noteSeconds = static_cast<double>(hub.noiseSpanTicks) * tickSeconds;
+    const auto fitted = adsrForFf3Envelope(envelopes[static_cast<std::size_t>(hub.noiseEnvelope)],
+                                           stepSeconds, noteSeconds);
+    const std::size_t slot = static_cast<std::size_t>(NesVoiceIndex::Noise);
+    out.voiceAdsrFields[slot] = fitted.fields;
+    out.voiceAdsrMiss[slot] = fitted.missSeconds;
+  }
   NesTargetSong target = nesToAkao(hub.sequence);
   out.targetTally = target.tally;
   out.sequence = std::move(target.sequence);

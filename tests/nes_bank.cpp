@@ -274,6 +274,17 @@ void tuningTests() {
 void kickTests() {
   std::printf(" kick\n");
   const auto kick = synthesizeNesKick(kSampleRate, akseq::codec::nes::kNesKickWidthMs, 32000);
+  // THE TUNING IS PART OF THE DRUM. A recording has no pitch of its own, so its unity key is defined by
+  // the key the sequence sends it: FF3's kick notes land on `kDrumKey` (24). `synthesizeNesKick` used to
+  // ignore the caller entirely and keep `NesBankSample`'s default of 69, and the builder then stored 69
+  // in the articulation, so the 28 ms recording was resampled by 2^((24-69)/12) = 0.0703 - four hundred
+  // milliseconds of low rumble, which is the user's "the kick is very very weak". The bank path read the
+  // default too, so the app and the export were wrong together.
+  checkEq(kick.unityKey, 69, "the default stays the synthesizer's own 69 when no caller key is given");
+  const auto tunedKick = synthesizeNesKick(kSampleRate, akseq::codec::nes::kNesKickWidthMs, 32000, 24);
+  checkEq(tunedKick.unityKey, 24, "the caller's unity key IS the drum's tuning");
+  checkEq(tunedKick.fineTuneCents, 0, "a recording has no tuning residual to correct");
+  check(tunedKick.pcm == kick.pcm, "the unity key changes the tuning, not a single sample");
   check(!kick.looped, "the kick is a one-shot");
   checkEq(kick.loopStartSample, -1, "a one-shot has no loop point");
   const std::size_t pulseSamples = static_cast<std::size_t>(std::ceil(akseq::codec::nes::kNesKickWidthMs * kSampleRate / 1000.0));

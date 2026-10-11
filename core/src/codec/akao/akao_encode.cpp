@@ -315,7 +315,64 @@ int EncodeReport::eventCoveragePercent() const noexcept {
   return static_cast<int>((100 * eventBytes) / total);
 }
 
+namespace {
+
+// WHY AN EXPORTED SEQUENCE NEEDS AN INITIAL-STATE BLOCK, MEASURED RATHER THAN ASSUMED.
+//
+// A converted sequence is played by the real PS1 AKAO driver, and that driver does not trust the
+// sequence to be well-formed: it looks for the song's initial state - Tempo (0xE8), TimeSignature
+// (0xFD, timebase then beats) and Measure (0xFE) - near the top of the first track, and until it
+// finds a consistent trio it does not play the sequence at all. The independent PSF player's own
+// detector (`psf2_provider_audacious.cc`, audacious_akao_initial_state_from_track) applies the same
+// rule, and it is the rule that made every NES export report `akao_detected=false`:
+//
+//   kickfix.minipsf   early track @0x1D001E: missing meter,measure   -> rejected
+//   ff4_rb2.minipsf   early track @0x1D0024: tempo/meter/measure      -> DETECTED
+//   normal_export     early track @0x1D0040: tempo/meter/measure      -> DETECTED
+//
+// (Measured with scratch/nes/akao_detect_replica.py, a byte-faithful port of that detector, run on
+// the RAM image the PSF itself supplies.) The NES landing emits the Tempo (nes_to_akao.cpp:349) but
+// no TimeSignature and no Measure, because the repo's model had no event for them: this app's own
+// `song_edit.cpp` says so plainly - "the sequence declares no 0xFD TimeSignature event".
+//
+// So the block is laid down here, at the one place that gives an image-less sequence its byte
+// layout, and only when the model does not already carry one (a decoded fixture that already has
+// its own is untouched). Consecutive bytes keep the trio inside the driver's 64-byte consistency
+// window, and 48 ticks per beat is this repo's own PPQN (`kPpqn`), which is what the reference
+// exports carry. 4/4 is the reference's own meter; a source that states another time signature
+// keeps its own 0xFD event and this block is not added at all.
+void ensureInitialStateBlock(Sequence& seq) {
+  if (seq.tracks.empty()) return;
+  Track& first = seq.tracks.front();
+  for (const Event& event : first.events) {
+    if (event.opcode == 0xFD || event.opcode == 0xFE) return;
+  }
+
+  const auto makeEvent = [](std::uint8_t opcode, const char* mnemonic, Category category,
+                            std::uint8_t a, std::uint8_t b, std::uint8_t operands) {
+    Event event;
+    event.opcode = opcode;
+    event.mnemonic = mnemonic;
+    event.category = category;
+    event.operandBytes = operands;
+    event.raw[0] = a;
+    event.raw[1] = b;
+    return event;
+  };
+
+  std::vector<Event> block;
+  block.reserve(2);
+  block.push_back(makeEvent(0xFD, "TimeSignature", Category::Meter,
+                            static_cast<std::uint8_t>(kPpqn), 4u, 2u));
+  block.push_back(makeEvent(0xFE, "Measure", Category::Meter, 1u, 0u, 1u));
+  first.events.insert(first.events.begin(), block.begin(), block.end());
+}
+
+}  // namespace
+
 void layoutImageLessSequence(Sequence& seq) {
+  ensureInitialStateBlock(seq);
+
   // THE TRACK BITMASK IS THE TRACK COUNT, and an imported NES model never sets it. `encode` writes
   // `seq.trackBits` into the header at 0x10 (akao_encode.cpp:187) and every consumer DERIVES the track
   // count from it with `std::popcount`, skipping any candidate whose mask is empty (akao_seq.cpp:681-684).

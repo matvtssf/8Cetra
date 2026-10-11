@@ -205,6 +205,17 @@ class Playback {
   //
   // `program` is an articulation index, the operand of the sequence's own `0xA1` ProgramChange.
   void playAudition(int program, int key, int velocity = 100);
+
+  // THE SAME AUDITION, RENDERED THROUGH A NAMED BANK. The instrument-mapping modal auditions TWO banks - the
+  // FF4 source it is importing FROM and the FF7 target it maps TO - and the loaded bank is only ever one of
+  // them, so "preview this row" cannot be expressed through `playAudition` alone. `image` is passed with the
+  // bank for the same reason the member is: the drum kits (0xEC) live in the sequence overlay, not the bank.
+  //
+  // One slot, shared with `playAudition`: starting either stops the other, because a mapping preview and a
+  // keyboard click are the same act on the same device.
+  void playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                            const std::vector<std::uint8_t>& image, int program, int key,
+                            int velocity = 100);
   void stopAudition();
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
