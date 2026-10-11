@@ -38,6 +38,11 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStringList>
+#include <QFontMetrics>
+#include <QGridLayout>
+#include <QSpinBox>
+#include <QStyle>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QWindow>  // startSystemMove: the frameless dialogs' own drag
@@ -142,6 +147,50 @@ void setError(QString* error, const akseq::base::Error& failure) {
   if (QFileInfo(path).suffix().compare(extension, Qt::CaseInsensitive) == 0) return path;
   return path + QLatin1Char('.') + extension;
 }
+
+// THE TRANSPOSE RANGE, in semitones. Raised from 24 to 48 when the FF4 set needed four octaves between the
+// source sample and the FF7 one it maps to (docs/17): "36 semitones did not fit in the old range".
+constexpr int kMaxTranspose = 48;
+
+// THE WIDEST VALUE THE BOX CAN SHOW, so the column is measured from the font rather than guessed. "-48" is
+// the worst case and every row gets the same width, which is what makes the steppers line up in a column.
+[[nodiscard]] QString transposeSampleText() { return QString::number(-kMaxTranspose); }
+
+// THE VERTICAL STEPPER IS OURS, not Qt's spin buttons: the value box carries no buttons of its own and these
+// two arrows drive it, one ABOVE the other. `modulation_dialog`'s pair does the same job, and the reason is
+// the same in both places - Qt's own stepper is two arrows side by side, which doubles the column's width for
+// a control that only ever moves one semitone at a time.
+class StepArrowButton : public QToolButton {
+ public:
+  enum class Direction { Up, Down };
+
+  StepArrowButton(Direction direction, const Theme& theme, QWidget* parent = nullptr)
+      : QToolButton(parent), direction_(direction), theme_(theme) {
+    setObjectName(QStringLiteral("mapStepArrow"));
+    setAutoRaise(true);
+    setFocusPolicy(Qt::NoFocus);
+    setCursor(Qt::PointingHandCursor);
+    setFixedSize(kArrowWidth, kArrowHeight);
+    // The glyph is a triangle in the catalog's language-free sense: it names a direction, not a word.
+    setText(direction == Direction::Up ? QStringLiteral("\u25b2") : QStringLiteral("\u25bc"));
+    setToolTip(QString::fromStdString(akseq::loc::tr(
+        direction == Direction::Up ? "map.transpose.up" : "map.transpose.down")));
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    setStyleSheet(QStringLiteral("QToolButton#mapStepArrow { background: transparent; border: none;"
+                                 " color: %1; padding: 0px; font-size: 8px; }"
+                                 "QToolButton#mapStepArrow:hover { color: %2; }")
+                      .arg(theme_.textDim.name(), theme_.accentHover.name()));
+  }
+
+ private:
+  static constexpr int kArrowWidth = 14;
+  static constexpr int kArrowHeight = 11;
+  Direction direction_;
+  Theme theme_;
+};
 
 // A short bridge over the catalog, so a dialog title reads like the title it is. Named `locText` rather than
 // `text` because `exportManifest` already declares a local `std::string text`, and a helper that is shadowed
@@ -563,12 +612,28 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const ImportPreviewBanks& previewBanks)
     : QDialog(parent), banks_(previewBanks) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
+  // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
+  // - a row tooltip that blames each name for a table that was never passed is a wrong diagnosis, and it is
+  // the difference between a scoring problem and a wiring one.
+  modelSize_ = static_cast<int>(ff7Model.instruments.size());
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setMinimumWidth(540);
   setMinimumHeight(400);
   // It took a Theme and discarded it, so this modal came out in Qt's default styling. Same shared sheet as
   // the other modals.
   setStyleSheet(theme.dialogStyleSheet());
+
+  // The modal's own additions to the shared dialog sheet: the column headings, the semitone box and the two
+  // stepper arrows. Everything else comes from `Theme::dialogStyleSheet`, so this stays three rules.
+  setStyleSheet(theme.dialogStyleSheet() +
+                QStringLiteral("QLabel#mapColumnHeader { color: %1; font-size: 11px; font-weight: bold;"
+                               " text-transform: uppercase; padding: 2px 4px; }"
+                               "QLabel#mapRowLabel { color: %2; }"
+                               "QSpinBox#mapTransposeBox { background: %3; color: %2;"
+                               " border: 1px solid %4; border-radius: 2px; padding: 0px 2px; }"
+                               "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }")
+                    .arg(theme.textDim.name(), theme.textPrimary.name(), theme.paneBg.name(),
+                         theme.border.name(), theme.accent.name()));
 
   auto* col = new QVBoxLayout(this);
   col->setContentsMargins(18, 18, 18, 18);
@@ -615,8 +680,29 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                        " { background: %1; }")
                             .arg(theme.panelBg.name()));
   auto* scrollWidget = new QWidget(scroll);
-  auto* form = new QFormLayout(scrollWidget);
-  form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+
+  // FIVE COLUMNS, IN THE ORDER THE DECISION IS MADE:
+  //
+  //   [ the input instrument ] [ its transpose ] [ the output instrument ]
+  //
+  // Colours, radii and padding come from the theme; the COLUMN WIDTHS are measured, because a dropdown that
+  // elides its own text is a dropdown the user cannot read. Column 5 is the slack: a wider window leaves the
+  // table where it is rather than spreading the columns apart.
+  auto* grid = new QGridLayout(scrollWidget);
+  grid->setContentsMargins(metrics::kPad, metrics::kPad, metrics::kPad, metrics::kPad);
+  grid->setHorizontalSpacing(metrics::kPad);
+  grid->setVerticalSpacing(metrics::kPadSmall);
+  for (int c = 0; c <= 4; ++c) grid->setColumnStretch(c, 0);
+  grid->setColumnStretch(5, 1);
+
+  // THE COLUMN HEADINGS, from the catalog and marked so the runtime language switch re-words them.
+  const auto addColumnHeader = [&](int column, const char* key, int span) {
+    auto* header = new QLabel(locText(key), scrollWidget);
+    header->setObjectName(QStringLiteral("mapColumnHeader"));
+    grid->addWidget(header, 0, column, 1, span);
+  };
+  addColumnHeader(2, "map.column.transpose", 1);
+  addColumnHeader(3, "map.column.output", 1);
 
   // Collect all FF7 instruments for dropdown. ROW 0 IS NOT AN INSTRUMENT: it is the "no suggestion"
   // placeholder, and its program value is -1. The modal used to leave every row it could not match on
@@ -708,16 +794,92 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       combo->setItemData(bestIdx, tip, Qt::ToolTipRole);
       combo->setToolTip(tip);
     } else {
-      combo->setToolTip(QString::fromStdString(akseq::loc::tr("map.noSuggestion.desc")));
+      // AN EMPTY MODEL IS NOT A NAME THAT MATCHED NOTHING: with no FF7 instruments handed in there is
+      // nothing to match against, and "no FF7 instrument answers to this name" would blame the name.
+      combo->setToolTip(
+          locText(modelSize_ == 0 ? "map.noModel" : "map.noSuggestion.desc"));
     }
     combo->setCurrentIndex(bestIdx);
     combos_[snesId] = combo;
-    // THE ROW'S SAMPLE IS WHAT THE CHOICE IS ABOUT, so changing it auditions the input side. The engine
-    // owns its own stream and stops it on the next change, in done() and in its destructor.
-    form->addRow(label, combo);
+    rowLabels_[snesId] = label;
+
+    // ---- THE TRANSPOSE COLUMN: a value box with OUR two arrows stacked at its right ----
+    //
+    // The box is `NoButtons` because Qt's stepper is two arrows SIDE BY SIDE, which reads as a different
+    // control from the transport's and doubles the column width. Typing is still allowed and still
+    // committed on focus-out (`keyboardTracking(false)`), because a half-typed number is not a transpose.
+    auto* transposeCell = new QWidget(scrollWidget);
+    auto* transposeRow = new QHBoxLayout(transposeCell);
+    transposeRow->setContentsMargins(0, 0, 0, 0);
+    transposeRow->setSpacing(0);
+
+    auto* box = new QSpinBox(transposeCell);
+    box->setObjectName(QStringLiteral("mapTransposeBox"));
+    box->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    box->setRange(-kMaxTranspose, kMaxTranspose);
+    box->setValue(0);
+    box->setKeyboardTracking(false);
+    box->setAccelerated(true);
+    box->setAlignment(Qt::AlignCenter);
+    // THE RANGE COMES FROM THE CODE. The sentence used to say "-24 to +24" while the box allowed 48, so
+    // the tooltip contradicted the control it described; a substitution cannot drift.
+    box->setToolTip(QString::fromStdString(akseq::loc::tr(
+        "map.transpose.hint",
+        {{"range", "-" + std::to_string(kMaxTranspose) + " to +" + std::to_string(kMaxTranspose)}})));
+    transposeRow->addWidget(box);
+
+    auto* stepColumn = new QWidget(transposeCell);
+    auto* stepLayout = new QVBoxLayout(stepColumn);
+    stepLayout->setContentsMargins(0, 0, 0, 0);
+    stepLayout->setSpacing(0);
+    auto* stepUp = new StepArrowButton(StepArrowButton::Direction::Up, theme, stepColumn);
+    auto* stepDown = new StepArrowButton(StepArrowButton::Direction::Down, theme, stepColumn);
+    stepUp->setTheme(theme);
+    stepDown->setTheme(theme);
+    stepLayout->addWidget(stepUp);
+    stepLayout->addWidget(stepDown);
+    transposeRow->addWidget(stepColumn);
+    connect(stepUp, &QToolButton::clicked, box, &QSpinBox::stepUp);
+    connect(stepDown, &QToolButton::clicked, box, &QSpinBox::stepDown);
+
+    transpose_[snesId] = box;
+    stepUp_[snesId] = stepUp;
+    stepDown_[snesId] = stepDown;
+
+    const int line = static_cast<int>(grid->rowCount());
+    auto* name = new QLabel(label, scrollWidget);
+    name->setObjectName(QStringLiteral("mapRowLabel"));
+    grid->addWidget(name, line, 0);
+    grid->addWidget(transposeCell, line, 2);
+    grid->addWidget(combo, line, 3);
   }
 
-  scrollWidget->setLayout(form);
+  // THE WIDTHS, ONCE, FROM THE FONT. Every dropdown is as wide as the widest entry in the whole column -
+  // including the " - closest match" suffix this dialog appends itself - so no row can elide its own text
+  // and the play buttons and steppers line up down the pane.
+  {
+    int widestText = 0;
+    for (const auto& [id, combo] : combos_) {
+      (void)id;
+      const QFontMetrics metrics(combo->font());
+      for (int i = 0; i < combo->count(); ++i) {
+        widestText = std::max(widestText, metrics.horizontalAdvance(combo->itemText(i)));
+      }
+    }
+    const int chrome = scrollWidget->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, scrollWidget) +
+                       2 * 6 + 2 + 4;
+    for (auto& [id, combo] : combos_) {
+      (void)id;
+      combo->setMinimumWidth(widestText + chrome);
+    }
+    // And the value box from the widest value the range can produce, plus the same chrome.
+    const QFontMetrics valueMetrics(font());
+    const int boxWidth = valueMetrics.horizontalAdvance(transposeSampleText()) + 2 * 6 + 2;
+    for (auto& [id, box] : transpose_) {
+      (void)id;
+      box->setFixedWidth(boxWidth);
+    }
+  }
   scroll->setWidget(scrollWidget);
   col->addWidget(scroll, 1);
 
@@ -727,14 +889,20 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // before for an unknown id, but here it is a state the user chose on purpose and can see.
   const auto collect = [this, ff7ProgValues]() {
     result_.mapping.clear();
+    result_.transpose.clear();
     for (auto& [snesId, combo] : combos_) {
       const int idx = combo->currentIndex();
       if (idx < 0 || idx >= static_cast<int>(ff7ProgValues.size())) {
         result_.mapping[snesId] = snesId;
-        continue;
+      } else if (ff7ProgValues[idx] >= 0) {  // < 0 is the placeholder: no suggestion
+        result_.mapping[snesId] = ff7ProgValues[idx];
       }
-      if (ff7ProgValues[idx] < 0) continue;  // the placeholder: no suggestion
-      result_.mapping[snesId] = ff7ProgValues[idx];
+      // THE TRANSPOSE IS READ IN THE SAME PASS, for the same reason the mapping is: the two are one answer
+      // about one row, and a second pass is a second chance for them to disagree.
+      const auto box = transpose_.find(snesId);
+      if (box != transpose_.end() && box->second != nullptr) {
+        result_.transpose[snesId] = box->second->value();
+      }
     }
   };
 
@@ -770,6 +938,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   btnRow->addWidget(applyBtn);
 
   col->addLayout(btnRow);
+}
+
+// THE TRANSPOSE THE USER SET FOR A ROW, read back from the widget rather than inferred from the result, so a
+// caller - or a check - can ask what the dialog is ABOUT to return without accepting it.
+int InstrumentMappingDialog::transposeFor(int snesId) const {
+  const auto it = transpose_.find(snesId);
+  if (it == transpose_.end() || it->second == nullptr) return 0;
+  return it->second->value();
 }
 
 QString InstrumentMappingDialog::tooltipFor(int snesId) const {

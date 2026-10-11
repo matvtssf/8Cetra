@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 561> kCatalog = {{
+inline constexpr std::array<Entry, 563> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -246,7 +246,9 @@ inline constexpr std::array<Entry, 561> kCatalog = {{
     {"map.replaceSoundbank", "Replace Soundbank", "サウンドバンクを差し替え"},
     {"map.replaceSoundbank.desc", "Transcode and use native input samples on FF7 driver", "元のサンプルを変換しFF7ドライバで使用します"},
     {"map.title", "Instrument Mapping", "楽器マッピング"},
-    {"map.transpose.hint", "Transposes the notation for the output driver, -24 to +24 semitones. The source sample is NOT retuned: the Input preview keeps the pitch the input driver plays it at, which is how a string sample recorded an octave high can be named where the target's own sample sits.", "出力ドライバ向けの記譜を-24〜+24半音で移調します。元のサンプルは調律し直しません。入力プレビューは入力ドライバが鳴らす高さのままなので、1オクターブ高く録られた弦サンプルでも、ターゲット側サンプルの位置に記譜できます。"},
+    {"map.transpose.down", "Lower this row's transpose by one semitone", "この行の移調を半音下げます"},
+    {"map.transpose.hint", "Transposes the notation for the output driver, {range} semitones. The source sample is NOT retuned: the Input preview keeps the pitch the input driver plays it at, which is how a string sample recorded an octave high can be named where the target's own sample sits.", "出力ドライバ用に記譜を{range} 半音移調します。元のサンプルは調律変更されません：入力プレビューは入力ドライバが奏る音程を保ちます。"},
+    {"map.transpose.up", "Raise this row's transpose by one semitone", "この行の移調を半音上げます"},
     {"map.unnamedInstrument", "Instrument {id}", "楽器 {id}"},
     {"menu.edit", "Edit", "編集"},
     {"menu.edit.delete", "Delete Note", "ノートを削除"},

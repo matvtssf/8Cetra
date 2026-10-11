@@ -582,7 +582,9 @@ map.preview.stop = Stop the preview.
 #. Tooltip on a row's Output play button.
 map.preview.output.hint = Play the transposed result: the output instrument at the pitch the notation now puts it on, so you can hear that the mapping and the transpose agree.
 #. Tooltip on the transpose column's value box. The user's own reason is the last clause.
-map.transpose.hint = Transposes the notation for the output driver, -24 to +24 semitones. The source sample is NOT retuned: the Input preview keeps the pitch the input driver plays it at, which is how a string sample recorded an octave high can be named where the target's own sample sits.
+map.transpose.hint = Transposes the notation for the output driver, {range} semitones. The source sample is NOT retuned: the Input preview keeps the pitch the input driver plays it at, which is how a string sample recorded an octave high can be named where the target's own sample sits.
+map.transpose.up = Raise this row's transpose by one semitone
+map.transpose.down = Lower this row's transpose by one semitone
 #. A row's tooltip when the FF7 instrument list handed to the modal is EMPTY, which is a different
 #. situation from "this name matches nothing": there is nothing to match against at all.
 map.noModel = The FF7 instrument list is empty, so there is nothing to suggest. Load an FF7 song first, or check that the FF7PSF folder is present.
