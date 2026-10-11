@@ -297,7 +297,12 @@ class InstrumentMappingDialog : public QDialog {
 
   // WHERE THE AUDITION PLAYS. Called by the shell right after construction; a null pointer leaves the two
   // columns' buttons present but inert rather than absent, so the layout a check measures is the real one.
-  void setPlayback(Playback* playback) { playback_ = playback; }
+  //
+  // DEFINED IN io_dialogs.cpp, NOT INLINE. This is also where the gated AKSEQ_MAP_PREVIEW_DEMO check is
+  // driven from: the demo must run after this method, because the constructor runs before the shell has
+  // wired the engine (see the definition). Keeping it out of the header also keeps the playback layer's
+  // definition out of every translation unit that includes this file.
+  void setPlayback(Playback* playback);
 
   [[nodiscard]] QString tooltipFor(int snesId) const;
 
@@ -314,6 +319,10 @@ class InstrumentMappingDialog : public QDialog {
   // silence are indistinguishable from outside.
   [[nodiscard]] int previewCount() const noexcept { return previewCount_; }
   [[nodiscard]] int lastPreviewPeak() const noexcept { return previewPeak_; }
+  // WHETHER THE LAST PREVIEW HAD TO BORROW THE OTHER COLUMN'S BANK, because its own was absent. A peak
+  // cannot say which bank produced it, and the two columns of this modal are two different banks, so the
+  // gated dump reads this to name the bank that actually answered rather than the one that was asked for.
+  [[nodiscard]] bool lastPreviewBorrowedBank() const noexcept { return lastPreviewBorrowed_; }
 
   // THE LAYOUT AS NUMBERS, so the things a screenshot is used for here - "the dropdowns line up", "the play
   // buttons are square", "nothing is clipped", "there is no darker panel" - are ASSERTED rather than
@@ -402,6 +411,7 @@ class InstrumentMappingDialog : public QDialog {
   // same derivation the audio uses; `name` is the bank's own name for it, empty for a bank that carries
   // none (the FF7 bank keeps its names in the user's instruments.json, so empty is correct there).
   const akseq::play::AkaoBank* lastPreviewBank_ = nullptr;
+  bool lastPreviewBorrowed_ = false;
   int lastPreviewArticulation_ = -1;
   int lastPreviewArticulationCount_ = 0;
   int lastPreviewProgram_ = -1;

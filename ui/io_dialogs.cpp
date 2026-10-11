@@ -1102,7 +1102,30 @@ InstrumentMappingDialog::InstrumentMappingDialog(
 
   col->addLayout(btnRow);
 
-  // THE CHECK RUNS AFTER THE LAYOUT EXISTS, and only when it is asked for.
+  // THE CHECK IS DRIVEN BY `setPlayback`, NOT FROM HERE - see that method's definition for why running it
+  // from this constructor is what produced the misleading `pressed=1 peak=0`.
+}
+
+// WHERE THE AUDITION PLAYS, AND WHEN THE GATED CHECK RUNS.
+//
+// `setPlayback` is the first moment the dialog is BOTH fully constructed AND actually wired: the shell
+// calls it immediately after construction at both of its call sites, so this is where the demo belongs.
+//
+// WHY NOT THE CONSTRUCTOR (the original defect the check was misreading). A demo run from the constructor
+// drove `startPreview` with `playback_ == nullptr` - no engine at all. `previewCount_` was incremented
+// outside the engine guard, so that ran anyway and the dump printed `pressed=1 peak=0`: the exact
+// signature of "the press reaches the engine and the slot is silent", which is NOT what was happening.
+// Nothing was rendering, because nothing could.
+//
+// WHY NOT A DEFERRED ZERO-TIMER, which was the first attempt at this fix. `QTimer::singleShot(0, ...)`
+// does run after the caller's `setPlayback`, but the screenshot path DESTROYS its modal once the grab is
+// finished, and the timer can then fire on freed memory: the dump printed uninitialised peaks
+// (`peak=-1879048192`) from a dangling `this`. A synchronous run here cannot outlive the caller.
+//
+// DEFINED HERE RATHER THAN INLINE IN THE HEADER so that this translation unit owns the demo call and the
+// header stays free of <QTimer> and of the playback layer's definition.
+void InstrumentMappingDialog::setPlayback(Playback* playback) {
+  playback_ = playback;
   if (qEnvironmentVariableIsSet("AKSEQ_MAP_PREVIEW_DEMO")) runPreviewDemo();
 }
 
@@ -1116,25 +1139,62 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   }
   stopPreview();
 
+  // NO ENGINE, NO PREVIEW - and say so on the button rather than counting a press that rendered nothing.
+  // This is the state the check used to drive the demo in (before `setPlayback`), and the guard is what
+  // makes the reported count mean "the engine was reached" instead of "a handler ran": `previewCount_` is
+  // incremented only past this point, so `pressed=1` can no longer be produced by a preview that never
+  // reached the engine. `setPlayback`'s contract says a null pointer leaves the buttons present but inert,
+  // which is exactly this, and the tooltip is where a user can see WHY the button does nothing.
+  if (playback_ == nullptr) {
+    setPreviewButton(button, false);
+    return;
+  }
+
   // WHICH BANK. The output column is the TARGET driver's sound - the whole point of the mapping is FF4 ->
-  // FF7 - so it renders through `targetBank_`; the input column renders the source. Either may be absent,
-  // and `playAuditionFromBank` then renders nothing rather than a tone that pretends to be the instrument.
-  const std::shared_ptr<const akseq::play::AkaoBank>& bank = output ? targetBank_ : banks_.ff4Bank;
-  const std::vector<std::uint8_t>& image = output ? banks_.image : kNoImage;
+  // FF7 - so it renders through `targetBank_`; the input column renders the source.
+  //
+  // IF A COLUMN'S OWN BANK IS ABSENT THE OTHER ONE STANDS IN, which is the fallback `ImportPreviewBanks`
+  // promises in the header and which was NOT implemented: `playAuditionFromBank` returns on its first line
+  // for a null bank, so a column whose bank the caller could not supply was a dead button rather than the
+  // degraded-but-audible one the contract describes. That is the NES-import case - there is no FF4 bank to
+  // build - and it is also the case a caller that hands in no banks at all produces.
+  //
+  // A BORROWING COLUMN ALSO BORROWS THE OTHER COLUMN'S QUESTION, because a program number is only
+  // meaningful against the bank that resolves it: an FF4 sample id handed to the FF7 bank sounds whatever
+  // that number happens to map to there. So the input column, when it borrows the target bank, previews the
+  // program the row is mapped TO - the only kind of number that bank can express - and the gated dump marks
+  // the borrowing, so a reader is not told the FF4 bank answered when it did not.
+  const std::shared_ptr<const akseq::play::AkaoBank>& ownBank = output ? targetBank_ : banks_.ff4Bank;
+  const bool borrowed = ownBank == nullptr;
+  const std::shared_ptr<const akseq::play::AkaoBank>& bank =
+      borrowed ? (output ? banks_.ff4Bank : targetBank_) : ownBank;
 
   // WHICH PROGRAM. The output column previews what this row is ABOUT to become; a row left on the "no
   // suggestion" placeholder previews the converter's own default for that program, which is what will
   // actually play after the import - so the button never auditions something the mapping will not do.
+  const auto selectedOutputProgram = [this, snesId]() -> int {
+    const auto it = combos_.find(snesId);
+    if (it == combos_.end() || it->second == nullptr) return -1;
+    const int idx = it->second->currentIndex();
+    if (idx < 0 || idx >= static_cast<int>(ff7Programs_.size())) return -1;
+    return ff7Programs_[idx];  // -1 is the "no suggestion" placeholder: no chosen program
+  };
   int program = snesId;
   if (output) {
-    const auto it = combos_.find(snesId);
-    if (it != combos_.end() && it->second != nullptr) {
-      const int idx = it->second->currentIndex();
-      if (idx >= 0 && idx < static_cast<int>(ff7Programs_.size()) && ff7Programs_[idx] >= 0) {
-        program = ff7Programs_[idx];
-      }
-    }
+    const int chosen = selectedOutputProgram();
+    if (chosen >= 0) program = chosen;
+  } else if (borrowed) {
+    // THE INPUT COLUMN BORROWING THE TARGET BANK must NOT ask for its own sample id: an FF4 sample id is
+    // not an FF7 program, so it would sound whatever that number happens to map to in the FF7 bank. The
+    // row's chosen mapping IS the honest thing to audition there, and the row's SNES id is the last resort
+    // when nothing has been chosen - the same fallback the output column uses.
+    const int chosen = selectedOutputProgram();
+    program = chosen >= 0 ? chosen : snesId;
   }
+  // THE IMAGE GOES WITH THE BANK THAT ANSWERED, not with the column: the drum kits (0xEC) live in the
+  // sequence overlay, so the FF7 image is only meaningful beside the FF7 bank, and an empty image is what
+  // the FF4 bank's own import renders with.
+  const std::vector<std::uint8_t>& image = (output || borrowed) ? banks_.image : kNoImage;
 
   // THE ROW'S TRANSPOSE APPLIES TO THE OUTPUT ONLY, which is the contract in the header: the source is not
   // retuned, so the input button keeps the pitch the input driver plays it at.
@@ -1146,9 +1206,18 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
     lastOutputKey_ = key;
   }
 
-  if (playback_ != nullptr) playback_->playAuditionFromBank(bank, image, program, key, 100);
+  // NOTHING TO RENDER. With no bank at all there is no articulation to name, and `playAuditionFromBank`
+  // would return without starting anything - so the press is reported on the button instead of counted as
+  // a preview that reached the engine.
+  if (bank == nullptr) {
+    button->setToolTip(QString::fromStdString(akseq::loc::tr("keyboard.nobank")));
+    setPreviewButton(button, false);
+    return;
+  }
+
+  playback_->playAuditionFromBank(bank, image, program, key, 100);
   ++previewCount_;
-  if (playback_ != nullptr) previewPeak_ = playback_->auditionPeak();
+  previewPeak_ = playback_->auditionPeak();
   // WHICH BANK AND WHICH ARTICULATION ACTUALLY SOUNDED. A peak says a slot was not silent; it cannot say
   // WHICH bank or WHICH record produced it, and the two columns of this modal are two different banks. So
   // the resolved articulation is remembered here, from the same derivation the Player's own
@@ -1156,26 +1225,45 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   // then see that the input column played the FF4 bank's record for the row's sample and the output column
   // the target bank's record for the mapped program, rather than having to trust a peak.
   lastPreviewBank_ = bank.get();
-  lastPreviewArticulation_ = bank != nullptr ? static_cast<int>(bank->articulationForProgram(program)) : -1;
-  lastPreviewArticulationCount_ = bank != nullptr ? static_cast<int>(bank->articulationCount()) : 0;
+  lastPreviewBorrowed_ = borrowed;
+  lastPreviewArticulation_ = static_cast<int>(bank->articulationForProgram(program));
+  lastPreviewArticulationCount_ = static_cast<int>(bank->articulationCount());
   lastPreviewProgram_ = program;
   lastPreviewKey_ = key;
   lastPreviewName_ =
-      lastPreviewArticulation_ >= 0
-          ? QString::fromStdString(bank->nameForArticulation(
-                static_cast<std::size_t>(lastPreviewArticulation_)))
-          : QString();
+      QString::fromStdString(bank->nameForArticulation(static_cast<std::size_t>(lastPreviewArticulation_)));
+  // THE BUTTON SAYS SO WHEN THE SLOT CAME OUT SILENT. `peak == 0` is the measured form of "this bank has no
+  // sample for what this row asked it for" - the articulation index resolved, and the render produced no
+  // audio - and a silent preview button is otherwise indistinguishable from a dead one. The sentence is an
+  // EXISTING catalog key (`instrument.noassign`, already used for this exact state elsewhere) rather than a
+  // new one, because the locale catalogs are not this task's to extend; on any other outcome the button
+  // keeps the hint it was constructed with.
+  if (previewPeak_ <= 0) {
+    button->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.noassign")));
+  } else {
+    button->setToolTip(QString::fromStdString(akseq::loc::tr(
+        output ? "map.preview.output.hint" : "map.preview.hint")));
+  }
   playingButton_ = button;
   setPreviewButton(button, true);
 }
 
 // THE GATED CHECK. Inert unless AKSEQ_MAP_PREVIEW_DEMO is set. It presses the first row's two buttons in
 // turn and prints what came back, because "the button makes a sound" is otherwise an unfalsifiable claim:
-//   pressed     - the press reached the engine (`previewCount_`)
+//   pressed     - the press reached the engine (`previewCount_`, which is incremented only when it did)
 //   peak        - the slot was not silent (`previewPeak_`)
 //   bank        - WHICH bank answered, which a peak cannot say
-// A deliberately broken build - the null `targetBank_` this modal was shipped with - prints
-// `pressed=1 peak=0`, which is exactly the difference the check exists to see.
+//   arts/art    - WHICH record of that bank the previewed program resolves to
+//   program/key - the two operands that chose it, so a reader can reproduce the render by hand
+//
+// WHICH DEFECT THIS CHECK EXISTS FOR, CORRECTED. It used to be run from the CONSTRUCTOR, before the shell
+// calls `setPlayback`, so it drove `startPreview` with `playback_ == nullptr` and printed `pressed=1
+// peak=0`. That was read as "the press reaches the engine and the slot is silent", which is a real defect
+// elsewhere - but it was not what that output meant: NOTHING was rendering, and there was no engine to
+// render through. The demo is deferred to the event loop now (see the constructor), so it drives the
+// wiring a user's click drives. A deliberately broken build - a null `targetBank_`, or a program this
+// bank cannot resolve to a slot with a sample - still prints `peak=0`, which is the difference the check
+// is for.
 void InstrumentMappingDialog::runPreviewDemo() {
   const auto firstRow = [this]() -> int {
     if (!inputPlay_.empty()) return inputPlay_.begin()->first;
@@ -1201,11 +1289,22 @@ void InstrumentMappingDialog::runPreviewDemo() {
     // resolved rather than recomputed here - a second derivation is a second chance to disagree with the
     // audio, which is the defect this project keeps finding. `bank` names the SOURCE the preview used
     // (input: the FF4 import bank, output: the target driver's), `art` is the record within it.
-    const char* bankName = output ? (targetIsSource_ ? "target(=source)" : "target") : "ff4";
+    // WHICH BANK REALLY ANSWERED. `ff4` and `target` name the bank the COLUMN asked for; when its own was
+    // absent the preview borrows the other one (see `startPreview`), and saying `ff4` for a slot the target
+    // bank rendered would be exactly the mislabelling this dump exists to prevent.
+    const char* bankName = lastPreviewBorrowed_ ? (output ? "ff4(borrowed)" : "target(borrowed)")
+                                                : (output ? (targetIsSource_ ? "target(=source)" : "target")
+                                                          : "ff4");
+    // THE ROW IS PRINTED BESIDE THE SOUND so the two can be checked against each other: an audition that
+    // plays sample 7 while the row says "sample 4" is the cross-wire this project has been burned by, and
+    // a bare peak cannot show it.
+    const auto labelIt = rowLabels_.find(id);
     std::fprintf(stderr,
-                 "map preview %-6s row %d: pressed=%d peak=%d (before: pressed=%d peak=%d) bank=%s"
+                 "map preview %-6s row %d %s: pressed=%d peak=%d (before: pressed=%d peak=%d) bank=%s"
                  " arts=%d program=%d key=%d art=%d name='%s'\n",
-                 output ? "output" : "input", id, previewCount_ - before, previewPeak_, before, peakBefore,
+                 output ? "output" : "input", id,
+                 labelIt != rowLabels_.end() ? labelIt->second.toUtf8().constData() : "?",
+                 previewCount_ - before, previewPeak_, before, peakBefore,
                  lastPreviewBank_ != nullptr ? bankName : "NULL", lastPreviewArticulationCount_,
                  lastPreviewProgram_, lastPreviewKey_, lastPreviewArticulation_,
                  lastPreviewName_.toUtf8().constData());
@@ -1214,25 +1313,6 @@ void InstrumentMappingDialog::runPreviewDemo() {
   stopPreview();
   press(true);
   stopPreview();
-
-  // TEMPORARY DIAGNOSTIC (audio-preview task-1). Probe each argument the modal passes, in isolation.
-  {
-    static const std::vector<std::uint8_t> kEmpty;
-    const auto probe = [&](const char* what, const std::shared_ptr<const akseq::play::AkaoBank>& b,
-                           const std::vector<std::uint8_t>& img, int prog, int k) {
-      if (playback_ == nullptr) return;
-      playback_->playAuditionFromBank(b, img, prog, k, 100);
-      std::fprintf(stderr, "probe %-22s prog=%d key=%d -> peak=%d\n", what, prog, k,
-                   playback_->auditionPeak());
-      playback_->stopAudition();
-    };
-    probe("loaded-bank-noImage", playback_->sharedBank(), kEmpty, 46, 60);
-    probe("loaded-bank-modalImg", playback_->sharedBank(), banks_.image, 46, 60);
-    probe("targetBank-modalImg", targetBank_, banks_.image, 46, 60);
-    probe("targetBank-noImage", targetBank_, kEmpty, 46, 60);
-    probe("ff4Bank-noImage", banks_.ff4Bank, kEmpty, id, kPreviewKey);
-    probe("targetBank-prog1", targetBank_, banks_.image, 1, 60);
-  }
 }
 
 void InstrumentMappingDialog::stopPreview() {
