@@ -132,6 +132,19 @@ if (-not $NoBuild) {
     # existing exe (-NoBuild) has to guess its provenance from the CURRENT commit and clock, which is how
     # a repackage came to describe a 01:07 binary as built at 08:25 from a commit that landed afterwards.
     # The sidecar is the only durable record of which source state a binary came from.
+    #
+    # THE COMMIT IS RESOLVED HERE, BEFORE THE SIDECAR IS WRITTEN. It used to be resolved ~40 lines further
+    # down, in the shared path, so the sidecar was always written with `$gitSha` still undefined: every
+    # provenance file this script produced recorded `commit: null, commitShort: null` - the one field whose
+    # whole purpose is to say WHICH source state the binary came from, missing from the record meant to
+    # carry it. `builtAtLocal` and `sourceHash` were correct, so nothing looked broken.
+    if (-not $gitSha) {
+        $gitSha   = (git -C $repo rev-parse HEAD 2>$null)
+        $gitShort = (git -C $repo rev-parse --short HEAD 2>$null)
+        $gitDate  = (git -C $repo log -1 --format=%cI 2>$null)
+        $gitDirty = [bool](git -C $repo status --porcelain 2>$null)
+        if (-not $gitSha) { $gitShort = 'unknown'; $gitDirty = $false }
+    }
     $provPath = Join-Path $build 'akseq-build-provenance.json'
     $prov = [ordered]@{
         builtAtLocal  = (Get-Date).ToString('yyyy-MM-dd HH:mm')
