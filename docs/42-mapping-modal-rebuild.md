@@ -1,7 +1,12 @@
 # 42 — The instrument-mapping modal: what a rewrite destroyed, and how to finish the rebuild
 
-**Status: half rebuilt. Stage 1 is committed and pushed (`b430cd1`); stage 2 is specified below and NOT
-started.** This file exists so the second half starts from a decision rather than from another dig.
+**Status: COMPLETE (2026-10-11).** Stage 1, the transpose column, is `b430cd1`. Stage 2, the two audition
+columns, landed in `9932216` and both buttons now render audible PCM — verified with
+`AKSEQ_MAP_PREVIEW_DEMO=1`: `input row 1 peak=6150 bank=ff4 arts=22 art=0 name='strings'` and
+`output row 1 peak=3778 bank=target arts=99 art=1`. The output column auditions the PROJECT's own FF7 bank
+(`fcc44ec`) rather than the app-wide bank, which was the "playing NES sounds" report. What follows is the
+record of the decisions that were taken, not outstanding work. The one thing still open is repackaging
+`dist\8Cetra\8Cetra.exe`: the link cannot replace a running `akseq-qt.exe`, so it needs the window closed.
 
 ## What happened
 
