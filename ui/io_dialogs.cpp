@@ -152,6 +152,11 @@ void setError(QString* error, const akseq::base::Error& failure) {
 // source sample and the FF7 one it maps to (docs/17): "36 semitones did not fit in the old range".
 constexpr int kMaxTranspose = 48;
 
+// THE FLOOR FOR THE VALUE BOX, in pixels. Three characters ("-48") plus the stylesheet's padding and a
+// caret's worth of room: measured at 9pt it lands a little under this, and a value box that clips its own
+// widest legal value is worse than one that is 4px too wide.
+constexpr int kTransposeBoxMinWidth = 46;
+
 // THE WIDEST VALUE THE BOX CAN SHOW, so the column is measured from the font rather than guessed. "-48" is
 // the worst case and every row gets the same width, which is what makes the steppers line up in a column.
 [[nodiscard]] QString transposeSampleText() { return QString::number(-kMaxTranspose); }
@@ -630,7 +635,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
                                "QSpinBox#mapTransposeBox { background: %3; color: %2;"
-                               " border: 1px solid %4; border-radius: 2px; padding: 0px 2px; }"
+                               " border: 1px solid %4; border-radius: 2px; padding: 0px 4px; }"
                                "QSpinBox#mapTransposeBox:focus { border: 1px solid %5; }")
                     .arg(theme.textDim.name(), theme.textPrimary.name(), theme.paneBg.name(),
                          theme.border.name(), theme.accent.name()));
@@ -641,7 +646,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
 
   // THE HEADER IS A PASSIVE CARD (`dialogCard`, which has no hover state), not the clickable `openCard`.
   auto* headerFrame = new QFrame(this);
-  headerFrame->setObjectName(QStringLiteral("dialogCard"));
+  headerFrame->setObjectName(QStringLiteral("dialogHeaderStrip"));
   auto* headerLayout = new QVBoxLayout(headerFrame);
   headerLayout->setContentsMargins(14, 12, 14, 12);
   headerLayout->setSpacing(4);
@@ -872,9 +877,15 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       (void)id;
       combo->setMinimumWidth(widestText + chrome);
     }
-    // And the value box from the widest value the range can produce, plus the same chrome.
+    // And the value box, sized for the WIDEST VALUE THE RANGE CAN PRODUCE - "-48", three characters with
+    // the sign - rather than for zero. Measured from the font with the stylesheet's own padding (4px a
+    // side), the border, and an allowance for the caret, with a floor so a small display font cannot shrink
+    // it to the point where "-48" is clipped. A fixed width is what makes every row's box the same width,
+    // which is what lets the boxes and the steppers line up as one column.
     const QFontMetrics valueMetrics(font());
-    const int boxWidth = valueMetrics.horizontalAdvance(transposeSampleText()) + 2 * 6 + 2;
+    const int boxWidth =
+        std::max(kTransposeBoxMinWidth,
+                 valueMetrics.horizontalAdvance(transposeSampleText()) + 2 * 4 + 2 + 6);
     for (auto& [id, box] : transpose_) {
       (void)id;
       box->setFixedWidth(boxWidth);

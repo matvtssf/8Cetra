@@ -162,6 +162,10 @@ QString Theme::dialogStyleSheet() const {
              // A PASSIVE CARD — a dialog's header strip. No hover state at all, so a pane the user can
              // only read cannot be mistaken for a control.
              "QFrame#dialogCard { background: %9; border: 1px solid %4; border-radius: 2px; }"
+             // A DIALOG HEADER IS A TITLE AREA, NOT A PANEL: no face, no rim, so the prompt and its
+             // sentence read as the top of the dialog instead of a box sitting inside it. Content cards
+             // keep `dialogCard`; only the strip carrying the title and the ✕ is this.
+             "QFrame#dialogHeaderStrip { background: transparent; border: none; }"
 
              // THE CLICKABLE CHOICE CARD in the Open modal — the ONLY `openCard` left, now that every
              // passive header is a `dialogCard`. This one IS a button, so it keeps its hover lift.

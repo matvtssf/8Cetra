@@ -63,7 +63,7 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
 
   // Modern Hero Header Strip
   auto* headerFrame = new QFrame(this);
-  headerFrame->setObjectName(QStringLiteral("dialogCard"));
+  headerFrame->setObjectName(QStringLiteral("dialogHeaderStrip"));
   auto* headerLayout = new QVBoxLayout(headerFrame);
   headerLayout->setContentsMargins(14, 12, 14, 12);
   headerLayout->setSpacing(4);
