@@ -108,7 +108,7 @@ So:
 Leave the tree in this state before reporting done:
 
 - zero warnings in `ui/` (the bar is zero-warning, not zero-error — warnings have found real bugs here);
-- `ctest` 46/46 and the `gate_` tests 5/5;
+- `ctest` 55/55 and the `gate_` tests 5/5;
 - every `--selftest-*` flag exits 0;
 - `--ui-strings` resolves in both `en` and `ja`;
 - one build tree (`build-ui`), one `akseq-qt.exe`, no stray processes.
@@ -146,6 +146,39 @@ user comes back to a modal they did not ask for. Concretely, for the SNES work:
 - The sidebar/rail is **always visible**; tabs are hidden when no song is loaded, but never the rail.
 - Icons live in a side rail, not vertical tabs.
 - The product is **8Cetra** (the 8 is an octave mark, not a version); AKAO is the format it reads.
+
+## 9. Commit and push every few major changes
+
+**The user's instruction, 2026-10-11: keep committing and pushing as work lands, not once at the end.**
+
+- After each **verified** increment — it builds, the tests pass, and for anything visual you have *looked* at the
+  screen — **commit it and push to `origin/main`.** A local commit is not enough on its own: the user runs the
+  tree from GitHub, and work that lives only in a checkout can be reset away by the next agent.
+- "Major" is deliberately loose: a fix the user asked for, or a checkpoint before starting something risky. Do
+  not batch a day's work into one commit, and do not push a knowingly-broken tree either.
+- Put the evidence in the message **body**, not just the title: which binary you verified against, which check
+  you ran, and what that check would do if the change were absent. `git log` is how the next round learns what
+  was actually measured — a message that says "fixed" and nothing else is worth nothing later.
+- **Never sweep another agent's in-flight files into a commit silently.** This tree is shared. If a commit has to
+  include someone else's unfinished work, say so in the message and name the files.
+- Stage explicit paths; `git add -A` is not safe here. Fixtures are never committed — `FF7PSF/`, `FF123NES/`,
+  `FF4SNES/`, `testdata/`, `*.sfc`, `*.spc`, `*.minipsf`, `*.psflib`, `*.nsf` and the rest of the D9 list in
+  `.gitignore`. (A SNES ROM was one `git add -A` away from permanent history on 2026-10-11; `*.sfc` was the gap.)
+- Repackage with `tools/package_dist.ps1 -BuildDir build-ui` when a change must reach the user. It **rebuilds**
+  first, and it correctly refuses to package while a running `akseq-qt.exe` holds the link (`LNK1104`) or if the
+  sources move during its build. Retry those refusals; never work around them by copying a stale exe into `dist`.
+
+### Why this rule exists
+
+On 2026-10-11 an unattended run rewrote `ui/io_dialogs.cpp` — 2235 lines became 782 — destroying the Open
+modal's overhaul (the frameless window, the platform labels, the press/release click fix) and the mapping
+modal's transpose column, its two audition columns and its preview engine. **All of it existed only in the
+working tree**: `git show HEAD:ui/io_dialogs.cpp` was 676 lines and contained none of the deleted identifiers,
+so there was nothing to restore from. What had been committed could be rebuilt; what had not was simply gone
+and had to be written again from the header's contract.
+
+That is the whole argument for committing often. The same session then restored the mapping modal across eight
+commits (`b430cd1` … `23bc553`), each one verified, instead of risking another single uncommitted heap.
 
 See `docs/README.md` for the documentation index and `docs/17-qt-migration-plan.md` for the migration log,
 which records each round's findings and open defects.
