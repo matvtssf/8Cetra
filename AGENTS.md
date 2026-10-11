@@ -10,9 +10,57 @@ When the user gives a numbered list, a bulleted list, or more than two requests 
 deliverable. Do not stop after the first item, do not report progress and wait, and do not ask whether to
 continue with items the user has already specified.
 
-**Create a goal before starting**, with `max_goal_rounds` large enough for the whole list (12–16 for a list of
-this size). The goal keeps the work alive across rounds. Mark it complete only when every item is done **and
-verified**; if the list turns out longer than expected, extend the goal rather than abandoning it.
+**Create a goal before starting.** The goal keeps the work alive across rounds. Mark it complete only when
+every item is done **and verified**; if the list turns out longer than expected, extend the goal rather than
+abandoning it.
+
+### 1a. A GOAL MUST NEVER END BECAUSE A ROUND COUNTER RAN OUT
+
+**The user's instruction, 2026-10-11: "goals must never be terminated due to round counters."**
+
+The harness enforces a hard budget. In `@deepseek-ai/dsh-goal-round-driver`:
+
+```js
+if (goal.roundsStarted >= goal.maxGoalRounds) {
+  /* block */ { code: "round-limit",
+                message: `Goal reached its configured limit of ${goal.maxGoalRounds} rounds.` }
+}
+```
+
+That is a bare counter comparison. It does not look at the work, the tests, or whether anything failed. When
+it trips, the goal latches `phase: "blocked"` with `blockedReason.code = "round-limit"` and the session's
+`activation` is **disarmed** — automatic continuation stops and the next turn never arrives.
+
+**This happened on 2026-10-11 and cost the round's momentum.** The goal was created with
+`max_goal_rounds: 16` (this section's own earlier advice, "12–16 for a list of this size" — advice that is
+simply wrong for a reverse-engineering list). Sixteen rounds later the counter expired mid-list, with the
+kick and ADSR items done and the decay's last mile, the vibrato emission, and the whole standing list still
+open. The word "blocked" then read as a judgement about the work. It was not: it was a budget I had set in
+the first two minutes.
+
+So, for every goal in this workspace:
+
+* **Create it with `max_goal_rounds: 256`** — the harness's own default. Never pass 12–16 again. The number
+  is a runaway backstop, not a plan; a goal is meant to be finished by a human marking it done, or by the
+  objective being genuinely met, never by a counter running down on real work.
+* **Check it before the last round, not after.** `get_goal` returns `roundsStarted` and `maxGoalRounds`. When
+  `roundsStarted` is within a few of `maxGoalRounds`, extend it *in that same turn*:
+  `update_goal { action: "edit", goal_id, revision, max_goal_rounds: 256 }`.
+* **If it has already latched `blocked`/`round-limit`, the fix is `resume`, and it needs the user.** The
+  policy in the tool contract reserves `edit`, `resume` and `pause` for a direct human request. So: say
+  plainly, in the report, that the goal is in `blocked`/`round-limit` and that one word from the user
+  ("resume") restarts it. **Never let a round end with the goal silently disarmed and the agent describing
+  the state as though the work had finished** — that was the actual failure here, not the counter.
+* **`blocked` is for a real, named, repeated obstruction** — three consecutive rounds against the same
+  concrete blocker. A round limit is not a blocker; it is an accounting artifact.
+* **Do not re-scope the objective to fit the budget.** If the counter is close, extend it; do not quietly drop
+  listed items so the goal can be reported complete.
+
+### 1b. Size the goal for the work, not for the message
+
+The 2026-10-11 list was six words long and became a multi-day effort: three game engines, a sample-bank
+format, a PSF container, a build-system trap, and a format ceiling that made one item impossible as
+specified. `max_goal_rounds` cannot be guessed from the length of the request. Take the default budget.
 
 ## 2. Do not stop to ask permission for what is already specified.
 

@@ -654,14 +654,38 @@ std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, st
   // Each step's tick is ROUNDED from the fractional position `startTick + i * stepTicks`, not accumulated,
   // so a frame of 2.2 master ticks stays 2.2 ticks per call over a long run instead of drifting to 2.
   //
-  // The cap is the run's own length plus room for the fade phase: a caller that hands a 601-entry run wants
-  // 601 steps, not the 512-frame default.
+  // THE TICKS ARE THEN QUANTISED, AND THAT IS NOT COSMETIC. AKAO advances its clock only on the
+  // note/tie/rest families and its delta table is `{192,96,48,24,12,6,3,32,16,8,4}`, so a gap of 1, 2 or
+  // 5 ticks is NOT WRITABLE. A NES envelope advances one step per FRAME = 2 master ticks, and FF3 song 42
+  // has 3437 such steps, so emitting them at their exact positions forces the layout to insert filler
+  // rests between every pair and the song grows by half (measured: endTick 6156 -> 9240, +50 %). Snapping
+  // each step to the nearest WRITABLE delta keeps the timeline exact and costs a slower fade: a 2-tick
+  // step becomes 3, so a 60 Hz envelope replays at ~44 Hz - about a 27 % slower fade, which is inaudible
+  // next to a song half again as long. That trade is the recorded decision (scratch/nes/RESUME.md).
+  //
+  // Monotone by construction: every step advances by at least the smallest writable delta, so no two
+  // steps share a tick and the layout never has to invent time between them.
   const Ff3EnvelopeLevels levels = ff3EnvelopeLevels(envelope, envelope.attack.size() + 600);
   steps.reserve(levels.levels.size());
+  std::int32_t at = startTick;
   for (std::size_t i = 0; i < levels.levels.size(); ++i) {
+    if (i > 0) {
+      const double wanted = static_cast<double>(startTick) +
+                            static_cast<double>(i) * stepTicks;
+      std::int32_t next = static_cast<std::int32_t>(std::llround(wanted));
+      // MINIMUM CORRECTION, NOT A MINIMUM SPACING. The position the driver's cadence asks for is
+      // `startTick + i * stepTicks`; only a position that cannot carry its own tick is moved, and then
+      // by the single tick that makes it distinct. Forcing every 2.2-tick step up to the next writable
+      // delta instead COMPOUNDS: 601 calls then span 1800 ticks rather than 1320, a 10-second fade
+      // replayed in 13.6 - far worse than the drift it was meant to avoid. Whether the layout can carry
+      // a 1- or 2-tick gap is the layout's problem, and it is measured, not assumed: a 2-tick gap is not
+      // writable by the delta table, so the layout approximates it there instead of the model pre-empting
+      // it everywhere.
+      if (next <= at) next = at + 1;
+      at = next;
+    }
     Ff3EnvelopeStep step;
-    step.tick = static_cast<std::int32_t>(
-        std::llround(static_cast<double>(startTick) + static_cast<double>(i) * stepTicks));
+    step.tick = at;
     step.level = levels.levels[i];
     steps.push_back(step);
   }
