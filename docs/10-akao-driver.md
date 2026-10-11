@@ -179,7 +179,8 @@ Two **separate** trigger switches, each on/off with no operands:
 Both do the same thing to note length: with either on, the `duration - 2` shortening is **not** applied.
 So the driver's default is **to cut a note just before the next one starts**, and legato or slur
 suppresses that cut. A note's encoded duration already reaches exactly to the next note's tick, which
-is why the cut is a constant two ticks rather than a computed overlap.
+is why the cut is a constant two ticks rather than a computed overlap. **That is the only thing they
+share — §10.5.3 measures what each one does to the attack, and they are not interchangeable.**
 
 This is why the piano roll shows sustained notes where a real driver would cut them: the duration
 encodes the full span, and the two-tick cut is the driver's, not the file's.
@@ -243,6 +244,64 @@ that error.
 release write and "the paired voice's own note ending" are both consistent with the writes seen, and the
 interval between the two varies (543 and 723 both occur for the same group mask), which fits the second
 reading better without proving it.
+
+### 10.5.3 Slur and legato are NOT the same, and the driver says so
+
+Both suppress the cut, which makes them look interchangeable - and that is the whole of their
+similarity. **Slur also removes the re-attack; legato does not.** Measured in the driver by A/B, on the
+user's own files, by rewriting one opcode byte and tracing the result.
+
+The patch is safe precisely because both switches have no operands, so the stream length and every byte
+offset are unchanged: `0xCC` SlurOn is written as `0xCD` SlurOff, and `0xD0` LegatoOn as `0xD1`
+LegatoOff, so the flag can never turn on and nothing else in the file moves. Tool:
+`scratch/verify/patch_ops.py`. Each patched file decodes identically in every other respect - same
+tracks, same 672 events, same 310 notes for Tango of Tears; same 957 for Farm Boy.
+
+| trace | KEYON writes | KEYOFF writes | PITCH writes |
+|---|---|---|---|
+| `314 Tango of Tears`, slur **on** | 93 | 318 | 1060 |
+| the same song, slur **off** | **167** | **358** | 1060 |
+| `205 Farm Boy`, legato **on** | 455 | 492 | 5426 |
+| the same song, legato **off** | 455 | **822** | 5426 |
+
+20 s and 55 s traces. The two halves say different things, and that is the answer:
+
+* **Slur changes the ATTACK.** With slur off the driver keys on **74 more times** while writing the
+  *same* number of pitch values. Per note, frame 270727 of Tango of Tears
+  (`scratch/verify/gate_sidebyside.py`):
+
+  ```
+  slur on    270727  PITCH v4 0x12F5             <- retune the sounding voice, no key-on
+  slur off   270727  PITCH v4 0x12F5  ON v4      <- the same pitch, re-attacked
+  ```
+
+  and the same shape at 275370, 285652 and 290475. The difference is localised to the spans: the 1.5 s
+  buckets before the first slur span are byte-for-byte identical in key-on counts, and every bucket
+  inside a span differs by +4 to +18. `0xCC` is not decoration - the driver really does join the notes.
+* **Legato does NOT change the attack.** With legato off the driver keys on **exactly as many times**
+  (455, unchanged) and writes **330 more key-offs**. Only the cut comes back. That matches reading the
+  legato span directly instead of by A/B: inside it, one voice took **127 key-ons and 16 key-offs** over
+  12.8 s (notes joined), where the same song cuts a key-off per note outside.
+
+So the rule is: **legato = "do not cut". Slur = "do not cut, and do not re-attack either"** - the
+sounding voice is bent to the next key. That is what the user described from listening, what `Cue::slur`
+implements (`core/src/play/player.cpp`), and now what the driver is measured doing. It also means the
+player is right not to read the legato flag at all: the decoder has already applied legato's only
+effect, its length.
+
+**What this settles and what it does not.** It settles legato, which docs/22 §3.1.2 recorded as unknown.
+It does not explain the doubled key-off write above, and the aggregate counts do not map one-to-one onto
+notes - key-off masks are group writes and a voice can be reallocated mid-span - so the per-note
+evidence is the load-bearing part of this section, not the totals.
+
+**A method note worth keeping.** The obvious way to neutralise a no-operand opcode is to overwrite it
+with another one, and `0xF3` looks ideal: docs/02 §2.16 lists it as "unknown meaning, but harmless", and
+our decoder walks it without complaint. It is **not harmless to the driver**. The same Tango of Tears
+copy with its twelve slur bytes replaced by `0xF3` produced **22** key-on writes instead of 93 - the
+music fell apart - while the patched file still decoded to the same 672 events and 310 notes. "Unknown
+and harmless" is a statement about this project's decoder, not about the driver, and it should not be
+used to build a control. Rewriting the switch as its own Off opcode (`0xCC` -> `0xCD`) keeps the driver's
+parse intact, which is why that is the patch above.
 
 ## 10.6 Reverb
 

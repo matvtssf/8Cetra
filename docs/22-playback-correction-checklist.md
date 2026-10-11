@@ -252,12 +252,20 @@ known to work before hunting the feature.**
 **`0xDA` appears in zero of the 90 FF7 fixtures**, so there is still no corpus coverage and no way to
 listen — the synthetic test is the only verification, and it is now the one that exists.
 
-#### 3.1.2 Legato
+#### 3.1.2 Legato — **RESOLVED 2026-10-11: length only, the player is already right**
 
-Still blocked: slur and legato both suppress the 2-tick cut (`docs/10` §10.5), but *how legato differs
-from slur* — whether it also glides, or only affects note length — is not established. Implementing it as
-"slur plus no cut" is a guess. `0xD0`/`0xD1` are decoded (`akao_seq.cpp:432`) and the player ignores the
-flag.
+Was: *"Still blocked: slur and legato both suppress the 2-tick cut, but how legato differs from slur —
+whether it also glides, or only affects note length — is not established. `0xD0`/`0xD1` are decoded
+(`akao_seq.cpp:432`) and the player ignores the flag."*
+
+**Measured in the driver by A/B (docs/10 §10.5.3).** Rewriting `0xD0` LegatoOn as `0xD1` LegatoOff in a
+copy of `205 Farm Boy` - the one FF7 song that uses legato and no slur - and tracing both: the driver
+issued **455 key-ons either way**, and **330 more key-offs** with the flag off. So legato suppresses the
+cut and does nothing else; it does not glide, and the notes are re-attacked exactly as before.
+
+**The player is correct as it stands.** It does not read the flag because it does not need to: the
+decoder has already applied legato's only effect, the `delta - 2` that is not subtracted. Reading the
+flag in the player would be redundant state, not a missing feature.
 
 
 **Correction: this section claimed "none of `0xDA`/`0xDB`/`0xCC`/`0xD0` is handled today". That is wrong.**
@@ -266,7 +274,7 @@ flag.
 | opcode | decoded | handled by the player | what is missing |
 |---|---|---|---|
 | `0xCC`/`0xCD` Slur On/Off | yes | **yes, fully** — `slurOfTrack` state, and a slur retunes the already-sounding voice without re-attacking it (`player.cpp:1486-1510`) | nothing |
-| `0xD0`/`0xD1` Legato On/Off | yes (`akao_seq.cpp:432`) | **no** | the player never reads the legato flag |
+| `0xD0`/`0xD1` Legato On/Off | yes (`akao_seq.cpp:432`) | **not read, and does not need to be** | nothing — see §3.1.2: the length is applied at decode and the driver re-attacks the note, which is what the player already does |
 | `0xDA`/`0xDB` Portamento On/Off | yes (`akao_seq.cpp:102`) | **yes — implemented and verified**, see §3.1.1 | nothing |
 
 **And the code already states the relationship between them.** The slur implementation carries this note
@@ -280,15 +288,17 @@ new mechanism: it is the same glide with a **speed**, which makes this a smaller
 It also means there is a working reference implementation in the same function to build the timed version
 from.
 
-**Legato's rule is still unknown.** Slur and legato both suppress the 2-tick note cut (`docs/10` §10.5),
-but *how legato differs from slur* — whether it also glides, or only affects note length — is not
-established, and `docs/10` records the same uncertainty. Implementing legato as "slur plus no cut" would
-be a guess.
+**Legato's rule is no longer unknown** — see §3.1.2 above: it suppresses the cut and changes nothing
+else. The same A/B run measured the other half too, and it is the opposite result: forcing `0xCC`
+SlurOn to `0xCD` SlurOff in `314 Tango of Tears` made the driver issue **74 more key-ons** at an
+unchanged pitch-write count, with the same pitch written to the same voice in both traces and a key-on
+present in only one of them. So slur really does retune the sounding voice instead of re-attacking it,
+and it is not interchangeable with legato.
 
 **What is genuinely left to do here:**
 
 1. **Portamento (`0xDA`/`0xDB`)** — **implemented, but NOT WORKING.** See §3.1.1.
-2. **Legato** — blocked on what it means, per above.
+2. ~~**Legato**~~ — **resolved**: nothing to implement, the existing behaviour matches the driver.
 3. **The rack row** — after 1.
 
 ### 3.2 Reverb DSP — **already implemented** (corrected)
