@@ -106,3 +106,30 @@ paint class.
 - Screenshots via `--rom "FF4SNES/Final Fantasy IV (Japan).sfc" --snes-song 10 --shot-dialog map`, and the
   same with `--locale ja`. Note `--shot-dialog` needs `--shot-dialog-dir` with an **existing** directory, or
   it writes into the working copy root.
+
+
+## Round notes (2026-10-11, later) - two items left open
+
+**The output preview plays the wrong driver's samples.** `shell.cpp` passes
+`preview.ff7Bank = playback_.sharedBank()` at both call sites (5689-5691 and 6536-6537): the bank loaded
+APP-WIDE. After an NES import that is the NES bank, so the mapping modal's "output driver" auditions NES
+sound. The user's own framing is the requirement: *"each driver needs to lock in its own sample set by
+default whenever a song is opening and utilize those instead of using what sample sets are in the app at
+the time."* The fix is to resolve the FF7 bank for the PROJECT (the bank the import will actually play
+through) rather than reading the live playback bank - which is also what the header comment on `targetBank_`
+always said ("resolved in the constructor from the PROJECT's own image, never from the source bank"). The
+factory to build it was not identified before this round ended.
+
+**The play buttons still render silence.** The gated check reports
+`map preview input row 1: pressed=1 peak=0 bank=present` (and the same for output): the press reaches the
+engine and a bank is present, but nothing is rendered. Working hypothesis, to verify first: the INPUT button
+previews `program = snesId` (row 1 -> 1), while the FF4 bank built for import stores its samples under the
+slot-encoded programs (`0x40 + k`, see the import log's "0x40 sample 7 flute -> program 46"), so program 1
+resolves to no sample. Prefer the bank's ACTUAL articulation for the row (the caller holds the
+sample-to-program map as `snesEntry.sampleIds`) over assuming the SNES program id is an articulation index.
+`AKSEQ_MAP_PREVIEW_DEMO=1` is the check; the item is done when it prints `peak>0` for both columns.
+
+**A layout regression outside this modal, not investigated.** The user reports the arrangement's W (write
+badge, `arrangement.write.badge`) and S (`mml.state.solo`) controls "flipped around" in the main sequence
+layout. Nothing in these rounds touched the arrangement view; the likely source is one of the parallel
+writers' rounds. Start from `git log -p` on `ui/arrangement_view.cpp` and `ui/song_panel.cpp`.

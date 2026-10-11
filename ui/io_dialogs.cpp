@@ -230,18 +230,16 @@ class SquarePlayButton : public QToolButton {
 
   void setTheme(const Theme& theme) {
     theme_ = theme;
-    // THE MODAL'S OWN COLOUR, not the control plate: a button whose face is a shade lighter than the
-    // surface it sits on reads as a raised chip, and this dialog is a list of rows. The face is the
-    // dialog's surface, the rim separates it, and hover/accent are the only two states that lift it - the
-    // same relationship the transport's buttons have with their own bar, at the same glyph size.
+    // THE MODAL'S OWN COLOUR, AND NO OUTLINE. A face a shade lighter than the surface reads as a raised
+    // chip, and a rim around it draws a box in a dialog that is a list of rows - the user asked for neither.
+    // The glyph IS the control; hover and the accent are the only two states that change anything, which is
+    // the same relationship the transport's buttons have with their own bar.
     setStyleSheet(QStringLiteral("QToolButton#mapPlayButton { background: %1; color: %2;"
-                                 " border: 1px solid %3; border-radius: 2px; padding: 0px;"
-                                 " font-size: %6px; }"
-                                 "QToolButton#mapPlayButton:hover { background: %4; color: #ffffff;"
-                                 " border-color: %5; }"
+                                 " border: none; padding: 0px; font-size: %4px; }"
+                                 "QToolButton#mapPlayButton:hover { background: %3; color: #ffffff; }"
                                  "QToolButton#mapPlayButton[playing=\"true\"] { background: %5;"
-                                 " color: #ffffff; border-color: %5; }")
-                      .arg(theme_.panelBg.name(), theme_.textPrimary.name(), theme_.border.name(),
+                                 " color: #ffffff; }")
+                      .arg(theme_.panelBg.name(), theme_.textPrimary.name(),
                            theme_.controlBgHover.name(), theme_.accent.name())
                       .arg(kGlyphPointSize));
   }
@@ -257,8 +255,9 @@ class SquarePlayButton : public QToolButton {
 
  private:
   static constexpr int kSide = metrics::kRowHeight + 8;  // square, and the transport's own button width
-  static constexpr int kGlyphPointSize = 12;             // the transport draws its glyph at 18px; this is
-                                                         // the same weight in a 30px square button
+  // THE TRANSPORT'S GLYPH SIZE, which is what was asked for twice. 18px inside a 30px square is the same
+  // proportion the transport's own buttons use, so the two read as the same control.
+  static constexpr int kGlyphPointSize = 18;
   Theme theme_;
 };
 
