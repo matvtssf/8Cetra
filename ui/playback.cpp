@@ -140,10 +140,13 @@ void Playback::playAudition(int program, int key, int velocity) {
 void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                     const std::vector<std::uint8_t>& image, int program, int key,
                                     int velocity) {
-  // NO SONG, NO INSTRUMENT. The bank and the image are what make a key click sound like the track rather
-  // than like a tone, and without them there is nothing honest to render — silence is better than a beep
-  // that pretends to be the instrument.
-  if (player_ == nullptr || bank == nullptr) return;
+  // THE BANK IS THE ONLY REQUIREMENT. It and the image are what make a click sound like the instrument
+  // rather than like a tone, so without a bank there is nothing honest to render and silence is better than
+  // a beep. A PLAYER is not required: the device renders the audition over silence when no song is loaded,
+  // which is the state the mapping modal is used in.
+  if (bank == nullptr) return;
+  // Start the device if nothing has - a preview must be audible before the import creates a Player.
+  if (output_ == nullptr) startAudio();
   if (key < 0 || key > 127) return;
   velocity = std::clamp(velocity, akseq::edit::NoteVelocities::kMin, akseq::edit::NoteVelocities::kMax);
 
@@ -302,7 +305,11 @@ Playback::~Playback() {
 }
 
 void Playback::startAudio() {
-  if (player_ == nullptr) return;
+  // NO PLAYER IS NOT THE SAME AS NO SOUND. The render callback is null-safe: with no Player it writes silence
+  // (see `renderForDevice`) and mixes the audition slot into it, which is exactly what an audition before a
+  // song is loaded needs. This guard used to make that impossible, and the instrument-mapping modal is the
+  // case that proves it: it opens before the song it is about to create exists, so its two preview buttons
+  // were silent by construction.
   if (output_ == nullptr) output_ = akseq::audio::createAudioOutput();
   if (output_ == nullptr) {
     status_ = "silent (no device backend)";

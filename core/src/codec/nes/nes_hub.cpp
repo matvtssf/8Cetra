@@ -662,6 +662,10 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
   // `$81E6` "update channel script"), and our tick conversion already knows what a tick is, so a step is
   // `masterTick(1)` apart. The release run is placed at the note's three-quarter point (docs/38).
   int volumeEnvelope = -1;
+  // THE TEMPO THIS CHANNEL'S STREAM SETS, because the envelope's step interval is a FRAME, and a frame
+  // is a tempo-dependent number of ticks: `ff3EnvelopeStepTicks` (nes_ff3.h) derives it. FF3's `$E0` IS
+  // the BPM, and the decoder's default is the frame law's own reference tempo.
+  double streamTempo = source.tempo > 0 ? static_cast<double>(source.tempo) : 150.0;
   NesImportTally& tally = out.tally;
   const bool noiseChannel = source.channel == Ff3Channel::Noise;
   const bool kickChannel = source.channel == Ff3Channel::Kick;
@@ -762,7 +766,14 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
                                                        // effect the hardware cannot play.
         const Ff3AsrEnvelope& curve = (*envelopes)[static_cast<std::size_t>(volumeEnvelope)];
         const std::int32_t releaseAt = tick + (span * 3) / 4;
-        for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, masterTick(1), releaseAt)) {
+        // ONE CALL PER NES FRAME, NOT PER MUSIC TICK. The driver's envelope routine runs every frame
+        // (nes_ff3.h's `ff3EnvelopeStepTicks` carries the disassembly), so a step is `2 * bpm / 150`
+        // master ticks: 2 at the frame law's reference tempo, 2.2 at Battle 2's 165 BPM. The old fixed
+        // `masterTick(1)` emitted 66 calls/s where the hardware makes 60, which is the measured
+        // 385/413-against-133/133 over-density.
+        const double stepTicks =
+            ff3EnvelopeStepTicks(streamTempo) * static_cast<double>(kNesTicksToMaster);
+        for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, stepTicks, releaseAt)) {
           // THE DRIVER STOPS ADVANCING WHEN THE NOTE ENDS, so a step past the note is not played: without
           // this the full attack+decay runs played under every note and one song grew from 1804 events to
           // 59244. The level is a 4-BIT field, and the runs carry values above it (0x1F appears), which is
@@ -815,6 +826,7 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       event.operandBytes = entry.operandBytes;
       track.events.push_back(event);
       landedIndexByOffset[entry.offset] = landedIndex;
+      if (entry.operands[0] > 0) streamTempo = static_cast<double>(entry.operands[0]);
       ++tally.tempoChanges;
       continue;
     }

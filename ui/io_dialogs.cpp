@@ -193,6 +193,9 @@ class StepArrowButton : public QToolButton {
 
   void setTheme(const Theme& theme) {
     theme_ = theme;
+    // NO FACE AT ALL: the two arrows are a stepper, not a pair of buttons, and a filled square behind each
+    // one is what made the column read as a plate. Only the glyph is drawn, in the dim ink the transport's
+    // own idle glyphs use.
     setStyleSheet(QStringLiteral("QToolButton#mapStepArrow { background: transparent; border: none;"
                                  " color: %1; padding: 0px; font-size: 8px; }"
                                  "QToolButton#mapStepArrow:hover { color: %2; }")
@@ -217,6 +220,8 @@ class SquarePlayButton : public QToolButton {
     setObjectName(QStringLiteral("mapPlayButton"));
     setFocusPolicy(Qt::NoFocus);
     setCursor(Qt::PointingHandCursor);
+    // PERFECTLY SQUARE, and the same side as the transport's buttons are wide - so a row's control and the
+    // transport's read as the same kind of object, which is what "same style as the transport" asks for.
     setFixedSize(kSide, kSide);
     setToolTip(tip);
     setPlaying(false);
@@ -225,15 +230,20 @@ class SquarePlayButton : public QToolButton {
 
   void setTheme(const Theme& theme) {
     theme_ = theme;
+    // THE MODAL'S OWN COLOUR, not the control plate: a button whose face is a shade lighter than the
+    // surface it sits on reads as a raised chip, and this dialog is a list of rows. The face is the
+    // dialog's surface, the rim separates it, and hover/accent are the only two states that lift it - the
+    // same relationship the transport's buttons have with their own bar, at the same glyph size.
     setStyleSheet(QStringLiteral("QToolButton#mapPlayButton { background: %1; color: %2;"
                                  " border: 1px solid %3; border-radius: 2px; padding: 0px;"
-                                 " font-size: 9px; }"
+                                 " font-size: %6px; }"
                                  "QToolButton#mapPlayButton:hover { background: %4; color: #ffffff;"
                                  " border-color: %5; }"
                                  "QToolButton#mapPlayButton[playing=\"true\"] { background: %5;"
                                  " color: #ffffff; border-color: %5; }")
-                      .arg(theme_.controlBg.name(), theme_.textPrimary.name(), theme_.border.name(),
-                           theme_.controlBgHover.name(), theme_.accent.name()));
+                      .arg(theme_.panelBg.name(), theme_.textPrimary.name(), theme_.border.name(),
+                           theme_.controlBgHover.name(), theme_.accent.name())
+                      .arg(kGlyphPointSize));
   }
 
   // PLAY or STOP. One function owns both the glyph and the property the stylesheet keys off, so the button
@@ -246,7 +256,9 @@ class SquarePlayButton : public QToolButton {
   }
 
  private:
-  static constexpr int kSide = 22;
+  static constexpr int kSide = metrics::kRowHeight + 8;  // square, and the transport's own button width
+  static constexpr int kGlyphPointSize = 12;             // the transport draws its glyph at 18px; this is
+                                                         // the same weight in a 30px square button
   Theme theme_;
 };
 
@@ -674,6 +686,28 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // - a row tooltip that blames each name for a table that was never passed is a wrong diagnosis, and it is
   // the difference between a scoring problem and a wiring one.
   modelSize_ = static_cast<int>(ff7Model.instruments.size());
+
+  // THE TARGET DRIVER'S BANK - the sound the OUTPUT column auditions and the sound the import will play
+  // through. Resolved HERE, in the constructor, from the bank the caller passed as `ff7Bank` (the project's
+  // own driver bank), NEVER from the source bank the input column is previewing: that is what makes the
+  // mapping go FF4 -> FF7 rather than FF4 -> FF4.
+  //
+  // THIS ASSIGNMENT WAS MISSING and it is why neither play button made a sound: `startPreview` passed the
+  // member to the engine and the member was never set, so the output column handed over a null bank and
+  // `playAuditionFromBank` returned on its first line. The fallback keeps the button honest rather than
+  // silently dead - if the caller gave us no target bank, the source is all there is to render, and
+  // `targetIsSource_` says so.
+  targetBank_ = banks_.ff7Bank;
+  if (targetBank_ == nullptr) {
+    targetBank_ = banks_.ff4Bank;
+    targetIsSource_ = targetBank_ != nullptr;
+  }
+  // Whether the model handed in describes the TARGET bank (its articulation count matches) rather than the
+  // source: a model built for the source carries the source's shape and names, which must not be used to
+  // label the output column.
+  modelDescribesTarget_ =
+      targetBank_ != nullptr && !ff7Model.instruments.empty() &&
+      static_cast<std::size_t>(ff7Model.instruments.size()) == targetBank_->articulationCount();
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setMinimumWidth(540);
   setMinimumHeight(400);
@@ -684,7 +718,8 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // The modal's own additions to the shared dialog sheet: the column headings, the semitone box and the two
   // stepper arrows. Everything else comes from `Theme::dialogStyleSheet`, so this stays three rules.
   setStyleSheet(theme.dialogStyleSheet() +
-                QStringLiteral("QLabel#mapColumnHeader { color: %1; font-size: 11px; font-weight: bold;"
+                QStringLiteral("QWidget#mapRowCell { background: transparent; }"
+                               "QLabel#mapColumnHeader { color: %1; font-size: 11px; font-weight: bold;"
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
                                "QSpinBox#mapTransposeBox { background: %3; color: %2;"
@@ -757,12 +792,18 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   const auto addColumnHeader = [&](int column, const char* key, int span) {
     auto* header = new QLabel(locText(key), scrollWidget);
     header->setObjectName(QStringLiteral("mapColumnHeader"));
+    // LEFT, explicitly: a heading that drifted to the centre of its column would stop reading as the top of
+    // the column it names, which is the whole job of a heading.
+    header->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     grid->addWidget(header, 0, column, 1, span);
   };
   // THE THREE COLUMN HEADINGS sit over the three decisions. OUTPUT spans the dropdown AND its audition
   // button, because they are one column to the user; leaving INPUT out was what made the header read as two
   // stray words - the heading had no column under it yet.
-  addColumnHeader(1, "map.column.input", 1);
+  // THE INPUT HEADING IS OVER COLUMN 0, which is where the input instruments are LISTED - the name column
+  // IS the input list. It sat over the button column before, which put a heading over a control and left
+  // the list it names unlabelled. Left-aligned with the names beneath it, like the other two.
+  addColumnHeader(0, "map.column.input", 1);
   addColumnHeader(2, "map.column.transpose", 1);
   addColumnHeader(3, "map.column.output", 2);
 
@@ -871,6 +912,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     // control from the transport's and doubles the column width. Typing is still allowed and still
     // committed on focus-out (`keyboardTracking(false)`), because a half-typed number is not a transpose.
     auto* transposeCell = new QWidget(scrollWidget);
+    // THE CELLS ARE TRANSPARENT. The dialog's own rule paints every nested widget of the scroll area with
+    // the panel surface (it is what stopped the "darker panel than the app" report), and these two little
+    // containers were caught by it: a dark plate wider than the two arrows standing in it. Naming them is
+    // what scopes the exception.
+    transposeCell->setObjectName(QStringLiteral("mapRowCell"));
     auto* transposeRow = new QHBoxLayout(transposeCell);
     transposeRow->setContentsMargins(0, 0, 0, 0);
     transposeRow->setSpacing(0);
@@ -891,6 +937,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     transposeRow->addWidget(box);
 
     auto* stepColumn = new QWidget(transposeCell);
+    stepColumn->setObjectName(QStringLiteral("mapRowCell"));
     auto* stepLayout = new QVBoxLayout(stepColumn);
     stepLayout->setContentsMargins(0, 0, 0, 0);
     stepLayout->setSpacing(0);
@@ -967,6 +1014,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       box->setFixedWidth(boxWidth);
     }
   }
+  // THE SLACK GOES BELOW THE LAST ROW. A QGridLayout spreads spare height across its rows when nothing
+  // claims it, which is what pushed the rows apart and made the list look like it was hanging from the
+  // bottom of the pane instead of starting at the top.
+  grid->setRowStretch(grid->rowCount(), 1);
+
   // WIDE ENOUGH FOR ITS OWN TABLE. The two audition columns cost horizontal room, and with no minimum
   // the longest entry in the output column began to elide - "no suggestion (leave unchanged" - which is a
   // dropdown whose text the user cannot read. Asked of the widget that has to fit (its minimum plus the
@@ -1042,6 +1094,9 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   btnRow->addWidget(applyBtn);
 
   col->addLayout(btnRow);
+
+  // THE CHECK RUNS AFTER THE LAYOUT EXISTS, and only when it is asked for.
+  if (qEnvironmentVariableIsSet("AKSEQ_MAP_PREVIEW_DEMO")) runPreviewDemo();
 }
 
 // ONE SLOT. Pressing a button while another is playing stops that one first, and pressing the playing one
@@ -1089,6 +1144,45 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   if (playback_ != nullptr) previewPeak_ = playback_->auditionPeak();
   playingButton_ = button;
   setPreviewButton(button, true);
+}
+
+// THE GATED CHECK. Inert unless AKSEQ_MAP_PREVIEW_DEMO is set. It presses the first row's two buttons in
+// turn and prints what came back, because "the button makes a sound" is otherwise an unfalsifiable claim:
+//   pressed     - the press reached the engine (`previewCount_`)
+//   peak        - the slot was not silent (`previewPeak_`)
+//   bank        - WHICH bank answered, which a peak cannot say
+// A deliberately broken build - the null `targetBank_` this modal was shipped with - prints
+// `pressed=1 peak=0`, which is exactly the difference the check exists to see.
+void InstrumentMappingDialog::runPreviewDemo() {
+  const auto firstRow = [this]() -> int {
+    if (!inputPlay_.empty()) return inputPlay_.begin()->first;
+    if (!combos_.empty()) return combos_.begin()->first;
+    return -1;
+  };
+  const int id = firstRow();
+  if (id < 0) {
+    std::fprintf(stderr, "map preview: no rows\n");
+    return;
+  }
+  const auto press = [&](bool output) {
+    const auto& table = output ? outputPlay_ : inputPlay_;
+    const auto it = table.find(id);
+    if (it == table.end() || it->second == nullptr) {
+      std::fprintf(stderr, "map preview: %s button missing for row %d\n", output ? "output" : "input", id);
+      return;
+    }
+    const int before = previewCount_;
+    const int peakBefore = previewPeak_;
+    startPreview(id, output, it->second);
+    std::fprintf(stderr,
+                 "map preview %-6s row %d: pressed=%d peak=%d (before: pressed=%d peak=%d) bank=%s\n",
+                 output ? "output" : "input", id, previewCount_ - before, previewPeak_, before, peakBefore,
+                 (output ? targetBank_ : banks_.ff4Bank) != nullptr ? "present" : "NULL");
+  };
+  press(false);
+  stopPreview();
+  press(true);
+  stopPreview();
 }
 
 void InstrumentMappingDialog::stopPreview() {

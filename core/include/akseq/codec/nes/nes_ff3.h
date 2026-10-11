@@ -156,6 +156,7 @@ struct Ff3Track {
   std::int32_t endTick = 0;
   // Channel state at the end of the pass.
   int tempo = 150;                 // BPM (docs/38 §2.4)
+  bool tempoSeen = false;          // this channel's own stream sent `$E0` (see decodeFf3Song)
   int channelVolume = 15;          // `$E1-$EE`; 2..15
   int octave = 0;                  // 0..5
   int dutyPercent = 125;           // 125/25/50 ($F5-$F7); stored as the percent
@@ -207,17 +208,37 @@ struct Ff3EnvelopeStep {
 };
 
 // Expand an envelope into the steps the driver would play. THE TIMING IS PASSED IN, NOT ASSUMED:
-// `stepTicks` is how many ticks one driver call covers and `releaseTick` is where the release run begins
-// (the driver's auto-release). Neither is guessed here - the call cadence of the driver's envelope routine
-// has to be read out of `scratch/quantam/ff3j.asm` first (see RESUME round 74), and a wrong constant would
-// make FF3 sound worse than the tallied state it is in now.
+// `stepTicks` is how many master ticks one driver call covers - `ff3EnvelopeStepTicks` below measures it -
+// and `releaseTick` is where the release run begins (the driver's auto-release). Neither is guessed here.
 //
 // The attack run plays from `startTick`, the decay run follows it, and the release run is laid so it ENDS
-// at `releaseTick`. Steps land at `startTick + i * stepTicks`.
+// at `releaseTick`. Steps land at `startTick + round(i * stepTicks)`, so a fractional interval (a frame is
+// 2.2 master ticks at Battle 2's 165 BPM, not a whole number of them) does not drift over a long run.
 [[nodiscard]] std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope,
                                                             std::int32_t startTick,
-                                                            std::int32_t stepTicks,
+                                                            double stepTicks,
                                                             std::int32_t releaseTick);
+
+// HOW LONG ONE ENVELOPE CALL IS, in the same master ticks `ff3EnvelopeSteps` takes.
+//
+// THE DRIVER CALLS ITS VOLUME-ENVELOPE ROUTINE ONCE PER NES FRAME, NOT ONCE PER MUSIC TICK
+// (scratch/quantam/ff3j.asm):
+//   `36/8B2D` "update music channels" adds the tempo to the tick accumulator, and when the sum does NOT
+//   reach 150 it falls through to `36/8B86`, which calls `36/857D` "update channel envelopes" once for
+//   every music channel. The tick path (`36/8B4E`) runs the channel SCRIPTS and then jumps back to the
+//   accumulator test, so a frame that fires a tick still reaches the envelope call - the call is per
+//   FRAME at every tempo. One call advances one level of the run it is in (`36/85FA`).
+//
+// So the step interval is one frame, and the caller's own tick law turns that into master ticks: a tick
+// lasts `150/bpm` frames (docs/38 §2.4), which is `bpm/150` ticks per frame, and this import widens an NES
+// tick to two master ticks (nes_hub.h's `kNesTicksToMaster`, the frame law whose reference tempo is 150).
+// A step is therefore `2 * bpm / 150` master ticks: exactly 2 at 150 BPM, 2.2 at Battle 2's 165.
+//
+// MEASURED on the hardware (scratch/nes/ff3_battle2_song.jsonl, 1,789,773 Hz clock): in the first 10 s the
+// driver writes $4000 and $4004 exactly 601 times each - 60.1 writes/s, the frame rate - and the attack
+// run's paired levels (`0F 0F 0E 0E 0D ...`) each hold two frames, i.e. one run byte per frame. A fixed
+// two master ticks is 1/2.2 = 10 % fast at 165 BPM, and it is the frame law's own value only at 150.
+[[nodiscard]] double ff3EnvelopeStepTicks(double bpm) noexcept;
 
 // THE DRIVER'S ENVELOPE, AS AN ARTICULATION'S ADSR.
 //

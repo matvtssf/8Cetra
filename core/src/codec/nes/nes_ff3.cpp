@@ -87,6 +87,7 @@ Result<Ff3Track> decodeFf3Track(std::span<const std::uint8_t> bank, std::uint16_
   }
 
   int tempo = 150;
+  bool tempoSeen = false;
   int channelVolume = 15;
   int octave = 0;
   int dutyPercent = 125;
@@ -214,6 +215,7 @@ Result<Ff3Track> decodeFf3Track(std::span<const std::uint8_t> bank, std::uint16_
         return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 tempo operand past the bank", offset);
       }
       tempo = bank[offset + 1];
+      tempoSeen = true;
       pushEvent(opcode, at, "Tempo", bank[offset + 1], 0, 1);
       offset += 2;
       continue;
@@ -383,6 +385,7 @@ Result<Ff3Track> decodeFf3Track(std::span<const std::uint8_t> bank, std::uint16_
   }
 
   track.tempo = tempo;
+  track.tempoSeen = tempoSeen;
   track.channelVolume = channelVolume;
   track.octave = octave;
   track.dutyPercent = dutyPercent;
@@ -424,6 +427,32 @@ Result<Ff3Song> decodeFf3Song(std::span<const std::uint8_t> bank,
     }
     song.noteCount += decoded->notes.size();
     song.tracks.push_back(*std::move(decoded));
+  }
+
+  // THE TEMPO IS THE DRIVER'S, NOT THE CHANNEL'S. `$E0` writes the song's own tempo register ($7F45), so a
+  // channel whose stream never sends one still plays at whatever tempo the song set (docs/38 §2.4). Each
+  // channel is decoded on its own, so without this a channel with no `$E0` would keep the 150 default, and
+  // an envelope replayed at that interval would run 10 % fast in a 165 BPM song (the interval is
+  // `ff3EnvelopeStepTicks`, which scales with the tempo). When the channels agree on one tempo it is
+  // propagated to all of them; a song whose channels disagree keeps each channel's own value, which is the
+  // honest limit of a per-track model - the real tempo would have to be followed over time.
+  int songTempo = 0;
+  bool agree = true;
+  for (const Ff3Track& track : song.tracks) {
+    if (!track.tempoSeen) continue;
+    if (songTempo == 0) {
+      songTempo = track.tempo;
+    } else if (track.tempo != songTempo) {
+      agree = false;
+    }
+  }
+  if (agree && songTempo > 0) {
+    for (Ff3Track& track : song.tracks) {
+      track.tempo = songTempo;
+      if (!track.tempoSeen) {
+        track.diagnostics.push_back("no $E0 in this channel; the song's own tempo is used");
+      }
+    }
   }
   return Result<Ff3Song>{std::move(song), Error{}};
 }
@@ -483,34 +512,52 @@ Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(std::span<const std
 }
 
 std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, std::int32_t startTick,
-                                              std::int32_t stepTicks, std::int32_t releaseTick) {
+                                              double stepTicks, std::int32_t releaseTick) {
   std::vector<Ff3EnvelopeStep> steps;
-  if (stepTicks <= 0) return steps;
+  if (!(stepTicks > 0.0)) return steps;
 
   // The attack run first, one level per call, then the decay run continuing straight on - which is what the
   // driver does: it stores the run value, increments that channel's offset, and moves to the decay state
   // when it reads the run's $FF terminator. The terminator is not a level.
-  const auto appendRun = [&](const std::vector<std::uint8_t>& run, std::int32_t from) {
+  //
+  // Each step's tick is ROUNDED from the fractional position `from + i * stepTicks`, not accumulated, so a
+  // frame of 2.2 master ticks stays 2.2 ticks per call over a long run instead of drifting to 2.
+  const auto tickAt = [](double from, std::size_t index, double interval) {
+    return static_cast<std::int32_t>(std::llround(from + static_cast<double>(index) * interval));
+  };
+  const auto appendRun = [&](const std::vector<std::uint8_t>& run, double from) {
     for (std::size_t i = 0; i < run.size(); ++i) {
       Ff3EnvelopeStep step;
-      step.tick = from + static_cast<std::int32_t>(i) * stepTicks;
+      step.tick = tickAt(from, i, stepTicks);
       step.level = run[i];
       steps.push_back(step);
     }
   };
-  appendRun(envelope.attack, startTick);
-  const std::int32_t afterAttack =
-      startTick + static_cast<std::int32_t>(envelope.attack.size()) * stepTicks;
+  appendRun(envelope.attack, static_cast<double>(startTick));
+  const double afterAttack =
+      static_cast<double>(startTick) + static_cast<double>(envelope.attack.size()) * stepTicks;
   appendRun(envelope.decay, afterAttack);
 
   // The release run is laid so it ENDS at `releaseTick`, so its first step is as many call intervals before
   // that as the run is long. A release that would start before the attack finished is placed immediately
   // after it instead of overlapping it.
   if (envelope.release.empty()) return steps;
-  const std::int32_t releaseStart =
-      std::max(afterAttack, releaseTick - (static_cast<std::int32_t>(envelope.release.size()) - 1) * stepTicks);
+  const double releaseStart = std::max(
+      afterAttack,
+      static_cast<double>(releaseTick) - static_cast<double>(envelope.release.size() - 1) * stepTicks);
   appendRun(envelope.release, releaseStart);
   return steps;
+}
+
+double ff3EnvelopeStepTicks(double bpm) noexcept {
+  // The frame law (nes_hub.h): one NES frame is `kNesTicksToMaster` (2) master ticks at the reference
+  // tempo, and a tick lasts `150/bpm` frames, so a frame is `bpm/150` ticks. The reference tempo is
+  // `kFf3FrameLawBpm` = the import's `kNesFrameLawBpm` (nes_to_akao.cpp), kept here as a literal because
+  // this header must not depend on the hub's.
+  constexpr double kFrameLawBpm = 150.0;
+  constexpr double kMasterTicksPerNesTick = 2.0;
+  if (!(bpm > 0.0)) bpm = kFrameLawBpm;
+  return kMasterTicksPerNesTick * bpm / kFrameLawBpm;
 }
 
 std::int32_t ff3EnvelopeTicks(const Ff3AsrEnvelope& envelope, std::int32_t stepTicks) {
@@ -602,14 +649,22 @@ Ff3EnvelopeAdsr adsrForFf3Envelope(const Ff3AsrEnvelope& envelope, double stepIn
   // It is a search over the SPU MODEL, not over a formula: the model in chip/spu_adsr.h is the same one
   // the player and every SPU test use, so "the closest ADSR" means the closest thing the hardware will
   // actually do. The decay segment carries the fall to the sustain floor, the sustain segment carries
-  // the fall from that floor to silence, and the four sustain modes cover both directions.
+  // the fall from that floor to silence.
+  //
+  // THE SUSTAIN MODES ARE THE DECREASING ONES ONLY (4 = decreasing linear, 6 = decreasing exponential).
+  // This is the fix for the defect the user heard, not a refinement: with the increasing modes (0-3) in
+  // the search, the least-error fit for a fade-to-silence envelope was `[0, 10, 2, 31, 0, 1, 0, 4]` - the
+  // fall was right and then the sustain segment RAMPED BACK UP toward maximum, so the hit swelled again
+  // instead of fading. Measured on the exported bank's own articulation (`psfinfo --audition`, 5 ms RMS
+  // after the onset): 0.171 0.150 0.130 ... 0.037, then 0.049 0.114 0.166 0.173. An envelope whose job is
+  // a fadeout must be monotone, so the modes that can turn around are not candidates at all.
   const std::size_t sampleCount = static_cast<std::size_t>(span * static_cast<double>(sampleRate));
 
   double best = std::numeric_limits<double>::infinity();
   std::array<std::uint8_t, 8> bestFields = result.fields;
   for (int shift = 0; shift <= 15; ++shift) {
     for (int level = 0; level <= 15; ++level) {
-      for (int mode = 0; mode < 4; ++mode) {
+      for (int mode = 4; mode <= 6; mode += 2) {
         for (int rate = 0; rate <= 0x1F; ++rate) {
           const std::array<std::uint8_t, 8> fields =
               adsrFieldsFor(static_cast<std::uint8_t>(shift), static_cast<std::uint8_t>(level),

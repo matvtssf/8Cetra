@@ -15,6 +15,7 @@
 #include "akseq/play/akao_bank.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -366,22 +367,158 @@ void envelopeAdsrTests() {
   // stopped measuring anything.
   std::array<std::uint8_t, 8> neutral = akseq::play::ff4AdsrFields();
   neutral[4] = 0;
-  checkEq(akseq::codec::nes::adsrFallToSilenceMs(neutral), -1.0,
+  checkEq(static_cast<long long>(akseq::codec::nes::adsrFallToSilenceMs(neutral)), -1LL,
           "the neutral full-sustain envelope never reaches silence (the control)");
 
-  // A HELD envelope is not turned into a fade: a flat full-level run must stay a hold, or every sustained
-  // FF3 note would be given a decay the source does not have.
+  // A HELD envelope is not turned into a fade: a flat full-level run must still be at full level at the
+  // end of its own window, or every sustained FF3 note would be given a decay the source does not have.
   akseq::codec::nes::Ff3AsrEnvelope held;
   held.attack = {15, 15, 15, 15, 15, 15, 15, 15};
   const auto heldFit = akseq::codec::nes::adsrForFf3Envelope(held, stepSeconds, 0.12);
-  std::printf("    held envelope fitted as [%u %u %u ...] sustain %u, miss %.4f\n", heldFit.fields[1],
-              heldFit.fields[2], heldFit.fields[3], heldFit.fields[2], heldFit.missSeconds);
-  check(heldFit.fields[2] >= 12, "a full-level run keeps a high sustain level, not a fade");
+  const double heldLevel = akseq::codec::nes::adsrLevelAtSeconds(heldFit.fields, 0.12);
+  std::printf("    held envelope fitted as [%u %u %u ...] sustain %u, miss %.4f, level at 120 ms %.0f\n",
+              heldFit.fields[1], heldFit.fields[2], heldFit.fields[3], heldFit.fields[2],
+              heldFit.missSeconds, heldLevel);
+  check(heldLevel > 0.5 * 0x7FFF,
+        "a full-level run is still near full level at the end of its window, not a fade");
+
+  // THE DECAY MUST NOT TURN AROUND. This is the defect the user heard after the first version: the fit
+  // was free to choose an INCREASING sustain mode, and it did - the level fell and then ramped back up
+  // (measured on the exported articulation: 0.171 0.150 ... 0.037, then 0.049 0.114 0.166 0.173). The
+  // sampled sequence below is what the SPU model actually does with the fitted fields, and it must be
+  // monotone after the attack.
+  {
+    double previous = -1.0;
+    double peakSeen = 0.0;
+    int rises = 0;
+    for (int ms = 0; ms <= 300; ++ms) {
+      const double level = akseq::codec::nes::adsrLevelAtSeconds(
+          fitted.fields, static_cast<double>(ms) / 1000.0);
+      peakSeen = std::max(peakSeen, level);
+      if (previous >= 0.0 && level > previous + 1.0 && peakSeen > 0.5 * 0x7FFF) ++rises;
+      previous = level;
+    }
+    checkEq(rises, 0, "the fitted fadeout never rises after its attack (no increasing sustain mode)");
+    checkEq(akseq::codec::nes::adsrLevelAtSeconds(fitted.fields, 2.0), 0.0,
+            "and it is silent by two seconds");
+  }
+}
+
+// THE DRIVER'S STEP SPEED DRIVES THE ENVELOPE REPLAY.
+//
+// The defect this pins: the landing called `ff3EnvelopeSteps(curve, tick, masterTick(1), releaseAt)` - a
+// fixed two master ticks per level, whatever the song's tempo - so the replay ran at the tempo's TICK rate
+// instead of the driver's own CALL rate. The driver calls its volume-envelope routine once per NES FRAME
+// (`36/8B86` calls `36/857D` on the no-tick path of `36/8B2D`), and two master ticks is one frame only at
+// the frame law's own 150 BPM.
+void envelopeSpeedTests() {
+  std::printf(" envelope step speed\n");
+  using akseq::codec::nes::Ff3AsrEnvelope;
+  using akseq::codec::nes::ff3EnvelopeStepTicks;
+  using akseq::codec::nes::ff3EnvelopeSteps;
+
+  // THE FRAME LAW IS THE REFERENCE AND THE TEMPO SCALES IT: one frame is two master ticks at 150 BPM
+  // (nes_hub.h's kNesTicksToMaster), and a NES tick lasts 150/bpm frames (docs/38 2.4), so a frame is
+  // bpm/150 master ticks.
+  check(std::abs(ff3EnvelopeStepTicks(150.0) - 2.0) < 1e-12,
+        "at the frame law's 150 BPM one envelope call is exactly two master ticks");
+  const double battle2 = ff3EnvelopeStepTicks(165.0);
+  check(std::abs(battle2 - 2.2) < 1e-12, "and Battle 2's 165 BPM makes it 2.2, not the fixed 2.0");
+  check(std::abs(ff3EnvelopeStepTicks(0.0) - 2.0) < 1e-12,
+        "a missing tempo falls back to the frame law rather than to zero");
+
+  // IN SECONDS it is one NES frame - which is the number `stepSeconds` in the ADSR fit has to be, so the
+  // two halves of the envelope cannot disagree about how fast the driver plays it.
+  const double tickSeconds = 60.0 / (165.0 * 48.0);  // the sequence's own master tick at 165 BPM
+  check(std::abs(battle2 * tickSeconds - 1.0 / 60.0) < 1e-9,
+        "2.2 master ticks at 165 BPM is one 60 Hz frame in seconds");
+
+  // THE RATE, which is what the hardware trace measures. The driver made 601 calls in the first 10 s of
+  // scratch/nes/ff3_battle2_song.jsonl (601 writes to $4000), i.e. 60.1 calls/s; the fixed interval gives
+  // 132/2 = 66, which is the defect.
+  const double ticksPerSecond = 48.0 * 165.0 / 60.0;
+  const double callsPerSecond = ticksPerSecond / battle2;
+  const double oldCallsPerSecond = ticksPerSecond / 2.0;
+  std::printf("    165 BPM: %.2f master ticks per step, %.2f calls/s (the fixed 2 gives %.2f)\n", battle2,
+              callsPerSecond, oldCallsPerSecond);
+  check(std::abs(callsPerSecond - 60.0) < 1e-9,
+        "the tempo-scaled replay runs at the frame law's 60 calls/s");
+  check(std::abs(callsPerSecond - 60.0988) < 0.1,
+        "which is the 2A03's own 60.0988 Hz to the 0.16 per cent the import's frame law carries");
+  check(oldCallsPerSecond > 65.0, "while the fixed two master ticks would run at ~66 calls/s");
+
+  // A RUN LONG ENOUGH TO SHOW THE DRIFT. 601 levels is exactly the number of calls the hardware makes in
+  // 10 s, so at 165 BPM the last one lands 1320 master ticks in - and the fixed interval puts it at 1200,
+  // ten per cent early. All the levels are equal so the count is the run's own length.
+  Ff3AsrEnvelope longRun;
+  longRun.attack.assign(601, 15);
+  const auto corrected = ff3EnvelopeSteps(longRun, 0, battle2, 0);
+  checkEq(static_cast<long long>(corrected.size()), 601, "every run byte becomes a step");
+  checkEq(corrected.back().tick, 1320, "601 calls span 10 s at the driver's frame cadence");
+  const auto fixed = ff3EnvelopeSteps(longRun, 0, 2, 0);  // the old call site's masterTick(1)
+  checkEq(fixed.back().tick, 1200, "the old fixed interval lands ten per cent early (the control)");
+  check(fixed.back().tick != corrected.back().tick,
+        "the two intervals disagree, which is what lets this test fail on the old behaviour");
+
+  // A FRACTIONAL INTERVAL MUST NOT DRIFT: 2.2 is rounded per step from the exact frame position, not
+  // accumulated from a truncated 2. Step 5 is 11 ticks (5 x 2.2), where a truncated interval would say 10.
+  checkEq(corrected[5].tick, 11, "step 5 is at 11 ticks, not 10: the fraction is not truncated");
+  bool exact = true;
+  for (std::size_t i = 0; i < corrected.size(); ++i) {
+    const auto expected = static_cast<std::int32_t>(
+        std::llround(static_cast<double>(i) * battle2));
+    if (corrected[i].tick != expected) exact = false;
+  }
+  check(exact, "and every step sits on the exact frame position for the whole run");
+
+  // AND THE SAME NUMBER IS THE ADSR FIT'S TIME BASE. nes_rom.cpp fits the noise channel's envelope with
+  // `stepSeconds = tickSeconds`, i.e. one MASTER TICK per call, but a call is a FRAME - 2.2 ticks in this
+  // song - so a fit done at the tick gives the driver's curve a window 2.2x too short and the FADEOUT it
+  // produces is that much too fast. The control is the same fit at the tick.
+  {
+    akseq::codec::nes::Ff3AsrEnvelope fade;
+    fade.attack = {15, 15, 14, 14, 13, 13, 12};
+    fade.decay = {11, 9, 7, 5, 3, 1, 0};
+    const double tickStep = tickSeconds;             // what nes_rom.cpp passes today
+    const double frameStep = battle2 * tickSeconds;  // one envelope call
+    const double tickFall = akseq::codec::nes::adsrFallToSilenceMs(
+        akseq::codec::nes::adsrForFf3Envelope(fade, tickStep, 0.3).fields);
+    const double frameFall = akseq::codec::nes::adsrFallToSilenceMs(
+        akseq::codec::nes::adsrForFf3Envelope(fade, frameStep, 0.3).fields);
+    std::printf("    fitted fade to silence: %.1f ms at the tick (%.2f ms/call), %.1f ms at the frame "
+                "(%.2f ms/call)\n",
+                tickFall, tickStep * 1000.0, frameFall, frameStep * 1000.0);
+    check(frameFall > tickFall * 1.6,
+          "a fadeout fitted at the driver's frame cadence is far longer than one fitted at the tick");
+  }
+
+  // THE TEMPO IS THE SONG'S, so a channel whose stream never sends `$E0` must still get the interval the
+  // song set - otherwise its envelope would run at the 150 default in a 165 BPM song.
+  {
+    std::vector<std::uint8_t> bank = makeBank();
+    const std::uint8_t sq1[] = {0xE0, 0xA5, 0x05, 0xFF};  // $E0 165 BPM, one note
+    const std::uint8_t sq2[] = {0x05, 0xFF};              // no $E0 at all
+    for (std::size_t i = 0; i < sizeof(sq1); ++i) bank[0x100 + i] = sq1[i];
+    for (std::size_t i = 0; i < sizeof(sq2); ++i) bank[0x110 + i] = sq2[i];
+    const std::array<std::uint16_t, 5> offsets = {cpu(0x100), cpu(0x110), 0xFFFF, 0xFFFF, 0xFFFF};
+    const auto song = decodeFf3Song(bank, offsets, 0x14);
+    check(song.ok(), "fixture E decodes");
+    if (song.ok()) {
+      check((*song).tracks[0].tempoSeen, "square 1 saw the $E0");
+      checkEq((*song).tracks[0].tempo, 165, "square 1's tempo is the operand");
+      check(!(*song).tracks[1].tempoSeen, "square 2 never sends $E0");
+      checkEq((*song).tracks[1].tempo, 165,
+              "square 2 gets the song's tempo, so its envelope uses the same interval");
+      check(std::abs(ff3EnvelopeStepTicks((*song).tracks[1].tempo) - 2.2) < 1e-12,
+            "which is the interval the landing passes for it");
+    }
+  }
 }
 
 int main() {
   volumeEnvelopeTests();
   envelopeAdsrTests();
+  envelopeSpeedTests();
   std::printf("nes_ff3: FF3 (NES) decoder\n");
   tableTests();
   walkTests();
