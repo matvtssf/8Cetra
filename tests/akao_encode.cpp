@@ -537,6 +537,222 @@ void testEncoderRejectsBadModels() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// THE COLLAPSING DELTA STREAM: consecutive Volume events must keep their ticks
+//
+// AKAO's clock is advanced ONLY by the note/tie/rest byte families (akao_seq.cpp: `tick += delta`
+// lives in the `op <= 0x99` branch and nowhere else). A control event carries an operand and NO
+// time. So a model whose events sit at ticks 36, 38, 40, 43, 45 - which is exactly the FF3 volume
+// decay - used to encode as five `A3` bytes in a row, and `psfinfo --disasm` read all five at tick
+// 36. Measured before the fix, on FF3 song 42's export:
+//
+//     +0x2E op A3 Volume tick 36 value 104
+//     +0x30 op A3 Volume tick 36 value 104
+//     +0x32 op A3 Volume tick 36 value 97
+//
+// and after it:
+//
+//     +0x2E op A3 Volume tick 36 value 104
+//     +0x30 op 95 Rest   tick 36 d 3
+//     +0x31 op A3 Volume tick 39 value 104
+//     +0x33 op 95 Rest   tick 39 d 3
+//     +0x34 op A3 Volume tick 42 value 97
+//
+// THE OBSERVABLE IS THE TICK OF EACH `A3`, so this walks the emitted bytes with the format's own
+// rules - the same arithmetic `akao_seq.cpp` uses, written out here so the check does not depend on
+// the decoder's sequence LOCATOR picking this sequence out of the frame. The walk is deliberately
+// linear, which is all a frame with no branches needs.
+void testConsecutiveControlsKeepTheirTicks() {
+  say("\n[timing] consecutive control events each carry their own wait\n");
+  const bool verbose = std::getenv("AKSEQ_TEST_TIMING_DEBUG") != nullptr;
+
+  // The operand count per opcode, 0xA0..0xFF. Only the opcodes this test can emit matter, and the
+  // defaults are the format's own widths (docs/02 2.16).
+  const auto operandCount = [](std::uint8_t op) -> int {
+    switch (op) {
+      case 0xA0: case 0xA6: case 0xA7: case 0xC2: case 0xC3: case 0xC4: case 0xC5: case 0xC8:
+      case 0xCA: case 0xCC: case 0xCD: case 0xED:
+        return 0;
+      case 0xE8: case 0xFD: case 0xFE: case 0xEE:
+        return 2;
+      default:
+        return 1;
+    }
+  };
+
+  // Walk the emitted bytes and return the tick of every `0xA3` in stream order. Returns an empty
+  // vector and a reason when the bytes are not walkable at all.
+  const auto volumeTicks = [&](const std::vector<std::uint8_t>& image,
+                               std::vector<std::int32_t>* ticks) -> std::string {
+    if (image.size() < 0x18) return "the image is shorter than a header and one pointer";
+    const std::uint32_t trackOffset = 0x14 + 2 + (image[0x14] | (image[0x15] << 8));
+    const std::uint32_t length = 0x10 + (image[6] | (image[7] << 8));
+    if (length > image.size()) return "the declared length runs past the image";
+    static constexpr std::int32_t kDelta[11] = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+    std::int32_t tick = 0;
+    std::uint32_t at = trackOffset;
+    std::size_t guard = 0;
+    while (at < length && ++guard < 4096) {
+      const std::uint8_t op = image[at];
+      if (std::getenv("AKSEQ_TEST_TIMING_DEBUG") != nullptr) {
+        std::printf("      walk-state at=0x%X image[0x16..0x20]=%02X %02X %02X %02X %02X %02X "
+                    "%02X %02X %02X %02X %02X\n",
+                    at, image[0x16], image[0x17], image[0x18], image[0x19], image[0x1A], image[0x1B],
+                    image[0x1C], image[0x1D], image[0x1E], image[0x1F], image[0x20]);
+      }
+      if (op <= 0x99) {
+        tick += kDelta[op % 11];
+        ++at;
+        continue;
+      }
+      if (op == 0xA0) break;
+      if (op < 0xA0) return "a byte in the undefined range reached the walk";
+      if (op == 0xA3) ticks->push_back(tick);
+      if (std::getenv("AKSEQ_TEST_TIMING_DEBUG") != nullptr) {
+        std::printf("      walk at=0x%X op=%02X tick=%d operands=%d\n", at, op, tick,
+                    operandCount(op));
+      }
+      const int operands = operandCount(op);
+      if (at + 1 + static_cast<std::uint32_t>(operands) > length) {
+        return "an event's operands run past the sequence end";
+      }
+      at += 1 + static_cast<std::uint32_t>(operands);
+    }
+    return std::string();
+  };
+
+  const auto build = []() {
+    // A bare imported model: four `0xA3 Volume` controls and End, NO note and no rest. That is the
+    // model shape this defect is about - controls with no note to attach their time to - and it also
+    // isolates the ENCODER: with nothing but controls, the only time in the stream is the filler the
+    // encoder lays down, so a tick that survives proves the filler wrote it.
+    const TrackBytes track{{0xA3, 0x28, 0xA3, 0x1E, 0xA3, 0x14, 0xA3, 0x0A, 0xA0}};
+    const std::vector<std::uint8_t> image = buildSequence(31, 0, kTimestamp, {track});
+    akao::Sequence seq;
+    auto decoded = akao::decode(image, 0);
+    if (decoded.ok()) {
+      seq = decoded.value;
+    } else {
+      seq.tracks.resize(1);
+    }
+    // Strip the byte image: this is what an imported model is (no offsets, no length).
+    seq.size = 0;
+    seq.length = 0;
+    seq.offset = 0;
+    for (auto& t : seq.tracks) {
+      t.offset = 0;
+      t.loopPoint = 0;
+      t.loopEnd = 0;
+      for (auto& e : t.events) e.offset = 0;
+    }
+    return seq;
+  };
+
+  // Move the four volume controls onto the per-frame ticks the format cannot write (26, 28, 31, 33),
+  // each inside the rest's window, and return the first state's controls in order.
+  const auto modelWithVolumes = [&](const std::vector<std::int32_t>& ticks,
+                                    const std::vector<std::uint8_t>& values) {
+    akao::Sequence seq = build();
+    std::size_t next = 0;
+    for (akao::Event& e : seq.tracks[0].events) {
+      if (e.opcode == 0xA3 && next < ticks.size()) {
+        e.tick = ticks[next];
+        e.operand = values[next];
+        e.raw[0] = values[next];
+        e.operandBytes = 1;
+        ++next;
+      }
+    }
+    return seq;
+  };
+
+  const auto emittedTicks = [&](const akao::Sequence& model,
+                                std::vector<std::int32_t>* ticks) -> std::string {
+    akao::Sequence laidOut = model;
+    akao::layoutImageLessSequence(laidOut);
+    if (verbose) {
+      std::printf("    laid-out model:");
+      for (const akao::Event& e : laidOut.tracks[0].events) {
+        std::printf(" [%02X tick=%d d=%d]", e.opcode, e.tick, e.deltaTime);
+      }
+      std::printf("\n");
+    }
+    auto encoded = akao::encode(laidOut);
+    if (!encoded.ok()) return std::string("encode: ") + encoded.error.detail;
+    if (verbose) {
+      std::printf("    bytes 0x14..:");
+      for (std::size_t i = 0x14; i < encoded.value.size(); ++i) {
+        std::printf(" %02X", encoded.value[i]);
+      }
+      std::printf("\n");
+    }
+    const std::string why = volumeTicks(encoded.value, ticks);
+    if (verbose) {
+      std::printf("    Volume ticks:");
+      for (std::int32_t t : *ticks) std::printf(" %d", t);
+      std::printf("\n");
+    }
+    return why;
+  };
+
+  // THE FAILING CASE. Four controls 2 ticks apart inside the 36-tick window between the rest and the
+  // note - the FF3 decay's shape, and a run the delta table cannot write at 2-tick spacing. The
+  // window has room for three steps at the 3-tick minimum, so one is made coarser; what must survive
+  // is that the rest land on SEPARATE increasing ticks rather than collapsing onto one.
+  {
+    const std::vector<std::int32_t> wanted{36, 38, 40, 42};
+    const std::vector<std::uint8_t> values{40, 30, 20, 10};
+    std::vector<std::int32_t> ticks;
+    const std::string why = emittedTicks(modelWithVolumes(wanted, values), &ticks);
+    if (!why.empty()) {
+      fail("consecutive Volume events are emitted", why);
+    } else if (ticks.empty()) {
+      fail("consecutive Volume events are emitted", "no Volume event survived the re-grid");
+    } else {
+      bool strictlyIncreasing = true;
+      for (std::size_t i = 1; i < ticks.size(); ++i) {
+        if (ticks[i] <= ticks[i - 1]) strictlyIncreasing = false;
+      }
+      if (!strictlyIncreasing) {
+        std::string all;
+        for (std::int32_t t : ticks) all += " " + std::to_string(t);
+        fail("consecutive Volume events land on their own ticks",
+             "the ticks collapsed onto one another:" + all);
+      } else {
+        std::string all;
+        for (std::int32_t t : ticks) all += " " + std::to_string(t);
+        pass("consecutive Volume events land on their own ticks (" + all + ")");
+      }
+    }
+  }
+
+  // THE CONTROL: the model already gives these writable, strictly increasing ticks (40, 46, 52, 58),
+  // so the encoder must carry them through without re-spacing or duplicating anything - the property
+  // the G2 gate asserts for a model the import already spaced. The tick VALUES can sit a few ticks
+  // later than the model's own because the layout lays a state block in front of the track, which is a
+  // pure translation; what must be identical is the GAPS.
+  {
+    const std::vector<std::int32_t> wanted{40, 46, 52, 58};
+    const std::vector<std::uint8_t> values{40, 30, 20, 10};
+    std::vector<std::int32_t> ticks;
+    const std::string why = emittedTicks(modelWithVolumes(wanted, values), &ticks);
+    bool exactGaps = why.empty() && ticks.size() == wanted.size();
+    for (std::size_t i = 1; exactGaps && i < wanted.size(); ++i) {
+      if (ticks[i] - ticks[i - 1] != wanted[i] - wanted[i - 1]) exactGaps = false;
+    }
+    if (exactGaps) {
+      std::string all;
+      for (std::int32_t t : ticks) all += " " + std::to_string(t);
+      pass("writable gaps are carried unchanged, not re-spaced (" + all + ")");
+    } else {
+      std::string all;
+      for (std::int32_t t : ticks) all += " " + std::to_string(t);
+      fail("writable gaps are carried unchanged, not re-spaced",
+           why.empty() ? "ticks came back as:" + all : why);
+    }
+  }
+}
+
 void testDecoderRejectsItsOwnGarbage() {
   say("\n[decoder] undefined and unknown bytes must still be refused\n");
   // The decoder must still refuse 0x9A-0x9F and 0xE0-0xE7, which is what lets the opcode table's
@@ -881,6 +1097,7 @@ int main(int argc, char** argv) {
   testGateCanFail();
   testEncoderRejectsBadModels();
   testDecoderRejectsItsOwnGarbage();
+  testConsecutiveControlsKeepTheirTicks();
   // Before testFixtures(), which exits 3 when the fixtures are absent. A check placed after it would
   // never run on a machine without them, and a skipped gate is not a passing gate.
   testNoteLength();

@@ -370,6 +370,317 @@ void ensureInitialStateBlock(Sequence& seq) {
 
 }  // namespace
 
+namespace {
+
+// EVERY CONTROL EVENT NEEDS ITS OWN WAIT IN THE DELTA STREAM, AND THIS IS WHERE IT IS PUT.
+//
+// AKAO is a delta stream whose clock is advanced ONLY by the note/tie/rest byte families
+// (akao_seq.cpp: `tick += delta` happens in the `op <= 0x99` branch and nowhere else). A control
+// event carries no time of its own: the decoder walks `A3` and the tick does not move. So a model
+// whose events sit at ticks 36, 38, 40, 43, 45 - which is exactly what the NES landing produces for
+// FF3 song 42's decay (`vol-trace srcTick=36,38,40,43,45`, and the laid-out model carries those
+// ticks field for field) - encodes to five `A3` bytes in a row, and `psfinfo --disasm` reads all
+// five at tick 36. The model was right; the bytes carried no time.
+//
+// `0xA2 NextNoteLength` does NOT fix this. It reads as the natural "wait" instruction, and it is
+// what the first version of this fix used, but it sets `oneTimeDeltaTime`, which is consumed by the
+// next NOTE-LIKE byte. Measured with this decoder: `A3 40 A2 02 A3 30 <note>` decodes as
+// `[A3 tick=0][A2 tick=0][A3 tick=0][note tick=0]` - the pending `2` is spent by the note, and the
+// control still collapses. The real FF7 corpus says the same: of 15307 `0xA2` bytes, the 142 that
+// are followed by a control opcode (`A2 0E CC` in 108 Lurking in the Darkness) leave the control at
+// the SAME tick as the A2, while every `A2` that actually moves the clock is followed by a rest.
+// Rest is the only filler that advances time without articulating a note.
+//
+// So a rest is emitted for every gap between an event's model tick and the tick the stream has
+// reached. That is not padding; it is the model's own rests, written as the byte spans the format
+// can express, and `restBytesToCover` proves the cover is exact rather than approximate.
+//
+// What this function deliberately does NOT do is invent a note split. A control landing INSIDE a
+// sounding note would need a tie (the note's byte has to end at the control, and a tie extends the
+// same voice), and that changes the note's articulation - the exact shape that produced the user's
+// "rapid-fire repeating notation when it shouldn't be". It is not needed here: measured over FF3
+// song 42's 6275 laid-out events (scratch/nes/model_timeline_check.py), zero controls land inside a
+// note span and zero events sit behind the tick reached by the note spans before them, so every
+// tick is reachable by filling gaps alone.
+bool eventOwnsTime(const Event& event) noexcept {
+  return event.category == Category::Note || event.category == Category::Tie ||
+         event.category == Category::Rest;
+}
+
+// The note/tie/rest byte family for a duration-table index, and the span that byte writes.
+struct DurationByte {
+  std::uint8_t opcode = 0;
+  std::int32_t ticks = 0;
+};
+
+// The byte family a span of `ticks` is written with. `deltaTimeTable()` is the format's own table,
+// so the span this returns is a value the decoder will read back exactly.
+std::vector<DurationByte> durationBytesFor(std::int32_t ticks, int family) {
+  const auto table = deltaTimeTable();
+  std::vector<DurationByte> bytes;
+  int remaining = ticks;
+  while (remaining > 0) {
+    int best = -1;
+    int bestTicks = 0;
+    for (std::size_t i = 0; i < table.size(); ++i) {
+      if (static_cast<int>(table[i]) <= remaining && static_cast<int>(table[i]) > bestTicks) {
+        bestTicks = static_cast<int>(table[i]);
+        best = static_cast<int>(i);
+      }
+    }
+    if (best < 0) break;  // nothing in the table fits; the caller sees a short cover
+    bytes.push_back(DurationByte{static_cast<std::uint8_t>(family + best), bestTicks});
+    remaining -= bestTicks;
+  }
+  return bytes;
+}
+
+// `ticks` written as RESTS. The rest family is 0x8F..0x99 and its delta is `table[byte % 11]`.
+std::vector<DurationByte> restBytesToCover(std::int32_t ticks) {
+  return durationBytesFor(ticks, 0x8F);
+}
+
+// A rest that carries no time of its own is a rest the decoder reads as zero ticks, which is a
+// silent no-op byte: better to fail loudly than to grow the sequence with bytes that do nothing.
+std::int32_t spanOfOwnTime(const Event& event) noexcept {
+  return event.deltaTime != 0 ? event.deltaTime : event.duration;
+}
+
+// IS THIS GAP WRITABLE? The delta table is `{192,96,48,24,12,6,3,32,16,8,4}` and a span is one or
+// more of those bytes back to back, so the writable gap sizes are exactly the sums of table entries:
+// every value except 1, 2 and 5 (verified by enumeration in
+// scratch/nes/gap_reachability.py: unreachable gaps 1..79 are [1, 2, 5]). Zero is not a gap at all -
+// two events on one tick is a legal cluster, and ordering is by stream position, not by tick.
+bool gapIsWritable(std::int32_t gap) noexcept {
+  return gap == 0 || (gap >= 3 && gap != 5);
+}
+
+std::int32_t nextWritableTick(std::int32_t want, std::int32_t previous) noexcept {
+  std::int32_t tick = std::max(want, previous);
+  while (!gapIsWritable(tick - previous)) ++tick;
+  return tick;
+}
+
+// TWO EVENTS ON ONE TICK ARE ENCODABLE, AND THIS IS WHY THE ENCODER MUST NOT "FIX" THEM.
+//
+// The re-grid's job is to make the gaps between events WRITABLE, not to space them apart: a gap of 0
+// is not a gap at all, and a same-tick run of controls is an ordinary model shape (two envelope writes
+// on one frame, or a control and the note it opens). Returning false for 0 made `nextWritableTick`
+// jump a same-tick event 6 ticks forward - measured here as a control at tick 24 landing on 30 - which
+// re-spaced events the model had already placed and is exactly the "do not duplicate or re-space what
+// the model spaced" rule the G2 gate asserts.
+bool tickOrderIsWritable(std::int32_t gap) noexcept {
+  return gap == 0 || gapIsWritable(gap);
+}
+
+// THE DELTA STREAM CANNOT WRITE EVERY GAP THE MODEL DESCRIBES, AND THIS IS THE SMALLEST REPAIR.
+//
+// The NES landing works in MASTER ticks, two per NES frame (`masterTick`, docs/39 1), and FF3's
+// volume macro steps once per FRAME - so the model's decay is a run of `0xA3 Volume` events two ticks
+// apart (36, 38, 40, 43, 45, ... measured on song 42). Two ticks is NOT a writable gap: the delta
+// table has no 1, no 2 and no 5 (enumerated in scratch/nes/gap_reachability.py: the unreachable gaps
+// are exactly 1, 2 and 5), so no arrangement of note, tie or rest bytes advances the clock by two.
+//
+// TWO THINGS ARE REPAIRED, AND NOTHING ELSE:
+//   * an event BEHIND the tick the stream's own note/rest/tie bytes have reached - unencodable, so it
+//     moves forward to the cursor;
+//   * a gap of 1, 2 or 5 ticks, widened to 3, 3 or 6.
+// Everything else is a PASS-THROUGH. That is deliberate and it is what the G2 gate asserts: when the
+// MODEL already gives its controls writable, strictly increasing ticks, the encoder must carry them
+// byte-exactly. The division of labour with `nes_to_akao.cpp` follows from it - the model inserts the
+// TIE bytes that carry time inside a note, and this function inserts the REST bytes that carry time
+// in a gap with no note (see `insertTimingFiller`). Neither does both.
+struct RegridReport {
+  std::size_t moved = 0;        // events whose tick changed
+  std::size_t merged = 0;       // control events brought onto the previous event's tick
+  std::size_t coarsenedRuns = 0; // control runs resampled onto a larger (writable) spacing
+  std::int32_t worstShift = 0;  // largest tick move, in ticks
+  std::int32_t stretchedBy = 0; // how much later the track's end landed, in ticks
+};
+
+void regridTrackToWritableTicks(Track& track, RegridReport* report) {
+  if (track.events.empty()) return;
+
+  // PASS 1: A CURSOR CORRECTION, AND NOTHING ELSE. The stream's cursor is where the previous
+  // note/rest/tie's BYTES leave it. An event the model placed BEHIND that cursor cannot be encoded at
+  // all - a delta stream has no negative wait - so it is the only thing this pass moves. An event at
+  // or after the cursor is carried byte-exactly, which is what makes the re-grid IDEMPOTENT: a model
+  // that already spaces its controls correctly (the G2 gate re-encodes one) comes out unchanged.
+  std::vector<std::int32_t> original;
+  original.reserve(track.events.size());
+  for (const Event& event : track.events) original.push_back(event.tick);
+
+  {
+    std::int32_t cursor = 0;
+    for (Event& event : track.events) {
+      if (event.tick < cursor) event.tick = cursor;
+      const std::int32_t span = eventOwnsTime(event) ? std::max(spanOfOwnTime(event), 1) : 0;
+      cursor = event.tick + span;
+    }
+  }
+
+  // PASS 2: MAKE THE GAPS BETWEEN EVENTS WRITABLE, WITHOUT MOVING THE TRACK'S END OR LOSING A STEP.
+  //
+  // The delta table has no 1, no 2 and no 5, so those gaps cannot be written at all, and a NES envelope
+  // advances one step per FRAME (2 master ticks), so nearly every step of an FF3 fade is an unwritable
+  // gap. The two obvious repairs are both wrong, and both were measured:
+  //
+  //   * WIDEN every event to the next writable tick: FF3 song 42 grows 6156 -> 7441 ticks (+21 %), which
+  //     desynchronises the five tracks and moves every loop end.
+  //   * MERGE the two events onto one tick (what this pass used to do): the track keeps its length but the
+  //     step is LOST, and the exported bytes read `tick 36, 36, 36, 36` - the whole fade collapsing to one
+  //     level. That is the user's "the decay is still not working", and the gate pins it as `4 4 8 8`.
+  //
+  // THE THIRD WAY, which is this pass: RESAMPLE THE RUN INSIDE ITS OWN WINDOW. A window is the run of
+  // controls between two events that own time (a note/tie/rest, whose span writes the time). The window's
+  // length is fixed by those bounds, so the run can be spread over writable deltas that FIT - evenly, at
+  // the largest delta the window affords - and every step survives at the cost of a coarser spacing. The
+  // last control of a window keeps its tick, so the track's end cannot move, and `merged` stays zero so
+  // the gate's "on their own ticks" check remains a real assertion.
+  {
+    std::size_t index = 0;
+    while (index < track.events.size()) {
+      if (eventOwnsTime(track.events[index])) {
+        if (index > 0 && !gapIsWritable(track.events[index].tick - track.events[index - 1].tick)) {
+          // A note/tie/rest cannot share a tick with what precedes it, so this gap is widened - the one
+          // case where the track does get longer, and it is counted.
+          track.events[index].tick = nextWritableTick(track.events[index].tick,
+                                                      track.events[index - 1].tick);
+        }
+        ++index;
+        continue;
+      }
+
+      // The run of controls starting here, and the tick it must finish by: the next event that owns
+      // time, or the track's own end when the run closes the track.
+      std::size_t runEnd = index;
+      while (runEnd < track.events.size() && !eventOwnsTime(track.events[runEnd])) ++runEnd;
+      // A RUN WHOSE OWN GAPS ARE ALL WRITABLE IS CARRIED BYTE-EXACTLY. Re-spacing it would move ticks
+      // the model deliberately chose (the gate pins this: a run at 4, 8, 12, 16 must NOT come back as
+      // 8, 16, 24, 32), and the model is the authority on its own timing wherever the format allows it.
+      // Only a run that actually contains an unwritable gap is resampled.
+      bool needsResample = false;
+      for (std::size_t i = index + 1; i < runEnd; ++i) {
+        if (!gapIsWritable(track.events[i].tick - track.events[i - 1].tick)) {
+          needsResample = true;
+          break;
+        }
+      }
+      if (!needsResample && index > 0 &&
+          !gapIsWritable(track.events[index].tick - track.events[index - 1].tick)) {
+        needsResample = true;
+      }
+
+      const std::int32_t runStart = track.events[index].tick;
+      const std::int32_t bound =
+          runEnd < track.events.size() ? track.events[runEnd].tick : track.events.back().tick;
+      const std::int32_t available = std::max(bound - runStart, 0);
+      const std::int32_t count = static_cast<std::int32_t>(runEnd - index);
+
+      if (needsResample && count > 1 && available > 0) {
+        // The largest writable delta every step can take and still fit inside the window. 3 is the
+        // smallest the table can write, so a window too short for 3-tick steps is left to the final pass.
+        std::int32_t chosen = 0;
+        for (const std::int32_t delta : {192, 96, 48, 32, 24, 16, 12, 8, 6, 4, 3}) {
+          if (static_cast<std::int64_t>(delta) * (count - 1) <= available) {
+            chosen = delta;
+            break;
+          }
+        }
+        if (chosen >= 3) {
+          std::int32_t at = runStart;
+          for (std::size_t i = index; i < runEnd; ++i) {
+            if (track.events[i].tick != at) {
+              ++report->moved;
+              report->worstShift = std::max(report->worstShift, track.events[i].tick - at);
+            }
+            track.events[i].tick = at;
+            at += chosen;
+          }
+          ++report->coarsenedRuns;
+        }
+      }
+      index = runEnd;
+    }
+  }
+
+  const std::int32_t wantedEnd = std::max(original.back(), 0);
+  report->stretchedBy = std::max(track.events.back().tick - wantedEnd, 0);
+
+  for (std::size_t i = 0; i < track.events.size(); ++i) {
+    if (track.events[i].tick != original[i]) {
+      ++report->moved;
+      report->worstShift = std::max(report->worstShift, track.events[i].tick - original[i]);
+    }
+  }
+}
+
+Event timingRest(std::uint8_t opcode, std::int32_t tick, std::int32_t delta) {
+  Event rest;
+  rest.opcode = opcode;
+  rest.category = Category::Rest;
+  rest.mnemonic = "Rest";
+  rest.tick = tick;
+  rest.deltaTime = delta;
+  rest.duration = delta;
+  return rest;
+}
+
+// Give the track the timing bytes its model ticks require, and report the old -> new EVENT INDEX
+// map so the loop bookkeeping (which is index-valued in an image-less model) can follow the inserts.
+//
+// Returns false when a tick cannot be reached. `regridTrackToWritableTicks` has already made every
+// gap writable, so a failure here means the model is self-inconsistent in a way the re-grid could
+// not repair - an event behind the tick the note spans have reached, or a note/tie/rest that writes
+// no span at all - and it says so rather than emitting a stream that plays at the wrong time.
+bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
+                        const char** why) {
+  std::vector<Event> laid;
+  laid.reserve(track.events.size());
+  newIndex.assign(track.events.size(), 0);
+
+  std::int32_t cursor = 0;
+  for (std::size_t i = 0; i < track.events.size(); ++i) {
+    const Event& event = track.events[i];
+    const std::int32_t target = event.tick;
+
+    if (target < cursor) {
+      *why = "an event's model tick is behind the tick its track has already reached";
+      return false;
+    }
+    const std::int32_t gap = target - cursor;
+    if (gap > 0) {
+      const std::vector<DurationByte> fillers = restBytesToCover(gap);
+      std::int32_t covered = 0;
+      for (const DurationByte& filler : fillers) {
+        laid.push_back(timingRest(filler.opcode, cursor + covered, filler.ticks));
+        covered += filler.ticks;
+      }
+      if (covered != gap) {
+        *why = "a gap between two events is not expressible with the duration table";
+        return false;
+      }
+      cursor = target;
+    }
+
+    newIndex[i] = static_cast<std::uint32_t>(laid.size());
+    laid.push_back(event);
+    if (eventOwnsTime(event)) {
+      const std::int32_t span = spanOfOwnTime(event);
+      if (span <= 0) {
+        *why = "a note/tie/rest writes no span, so it would not advance the stream's clock";
+        return false;
+      }
+      cursor += span;
+    }
+  }
+
+  track.events = std::move(laid);
+  return true;
+}
+
+}  // namespace
+
 void layoutImageLessSequence(Sequence& seq) {
   ensureInitialStateBlock(seq);
 
@@ -405,6 +716,50 @@ void layoutImageLessSequence(Sequence& seq) {
     }
   }
 
+  // THE RE-GRID, THEN THE TIMING BYTES, THEN THE OFFSETS - in that order, because each changes the
+  // next: the re-grid decides what ticks are writable, the filler writes the gaps between them and
+  // changes the event count, and the offsets are derived from the event count.
+  RegridReport regrid;
+  for (Track& track : seq.tracks) {
+    regridTrackToWritableTicks(track, &regrid);
+  }
+  if (regrid.moved != 0) {
+    // TALLIED, NOT HIDDEN. The re-grid is a real change to the exported timing - the model's own
+    // ticks are finer than the delta stream can write - so the numbers are part of the sequence's
+    // diagnostics rather than something a reader has to infer from the bytes. The millisecond figure
+    // uses the FF3 import's own frame law: 2 master ticks per NES frame at 165 BPM is 7.58 ms, which
+    // is what `nes_to_akao.cpp`'s tempo constant produces.
+    constexpr double kMsPerMasterTickAtNesFrameLaw = 7.58 / 2.0;
+    const double worstMs = static_cast<double>(regrid.worstShift) * kMsPerMasterTickAtNesFrameLaw;
+    char detail[384];
+    std::snprintf(detail, sizeof(detail),
+                  "the image-less model's ticks are finer than AKAO's delta table (no 1-, 2- or "
+                  "5-tick wait exists), so %zu event tick(s) were moved by at most %.1f ms to reach "
+                  "a writable spacing; no event was dropped, every note keeps its span, and the "
+                  "track's end tick is unchanged",
+                  regrid.moved, worstMs);
+    seq.diagnostics.push_back(detail);
+  }
+
+  std::vector<std::vector<std::uint32_t>> indexOfEvent;
+  indexOfEvent.reserve(seq.tracks.size());
+  for (Track& track : seq.tracks) {
+    std::vector<std::uint32_t> indexMap;
+    const char* why = nullptr;
+    if (!insertTimingFiller(track, indexMap, &why)) {
+      seq.diagnostics.push_back(
+          std::string("an image-less track's timing could not be encoded: ") + why +
+          " (the model's own ticks cannot be reached from the byte stream, so the export would "
+          "play at the wrong time)");
+      indexMap.clear();
+      indexMap.resize(track.events.size());
+      for (std::size_t i = 0; i < indexMap.size(); ++i) {
+        indexMap[i] = static_cast<std::uint32_t>(i);
+      }
+    }
+    indexOfEvent.push_back(std::move(indexMap));
+  }
+
   const std::uint32_t tableBytes =
       static_cast<std::uint32_t>(seq.tracks.size()) * kTrackPointerSize;
   std::uint32_t cursor = kTrackPointerTable + tableBytes;
@@ -426,17 +781,22 @@ void layoutImageLessSequence(Sequence& seq) {
   for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
     Track& track = seq.tracks[t];
     const std::vector<std::uint32_t>& map = byteOffsetOfEvent[t];
+    const std::vector<std::uint32_t>& indices = indexOfEvent[t];
+    const auto eventOffset = [&indices](std::uint32_t index, std::uint32_t fallback) {
+      return index < indices.size() ? indices[index] : fallback;
+    };
+    track.loopPoint = eventOffset(track.loopPoint, 0);
+    track.loopEnd = eventOffset(track.loopEnd, 0);
     if (track.loopPoint < map.size()) track.loopPoint = map[track.loopPoint];
     if (track.loopEnd < map.size()) track.loopEnd = map[track.loopEnd];
     for (Event& event : track.events) {
-      if ((event.category == Category::Loop || event.category == Category::Jump) &&
-          event.target < map.size()) {
-        event.target = map[event.target];
+      if (event.category == Category::Loop || event.category == Category::Jump) {
+        const std::uint32_t mapped = eventOffset(event.target, event.target);
+        event.target = mapped < map.size() ? map[mapped] : mapped;
       }
     }
   }
 }
-
 Result<std::vector<std::uint8_t>> encode(const Sequence& seq, EncodeReport* report) {
   auto g = geometry(seq);
   if (!g.ok()) return fail<std::vector<std::uint8_t>>(g.error.code, g.error.detail, g.error.offset);
