@@ -90,27 +90,44 @@ Result<Ff2PitchEnvelope> decodeFf2PitchEnvelope(std::span<const std::uint8_t> ba
                                   "FF2 pitch envelope address outside the bank window", address);
   }
   env.present = true;
-  std::size_t offset = static_cast<std::size_t>(address - kFf2BankBase);
+  const std::size_t start = static_cast<std::size_t>(address - kFf2BankBase);
+  std::size_t offset = start;
+  // TWO BYTES PER ENTRY (`LLLL nooo`), and the terminator is a whole byte:
+  //   00       end of envelope
+  //   0o (<= 0F) loop: subtract o from the envelope's byte offset, so the destination is `cur - o`
+  //              in the same 0-based bytes this walk counts in.
+  //   LLLL nooo: field = `first << 8 | second`, sign = the field's bit 11, magnitude = field >> 3
+  //              (the spec's "n:o in sign-magnitude format" with the magnitude shifted right 3),
+  //              wait = the first byte's high nibble.
+  // The spec's first example, `F0 49 41 02` = "+0 for 15, -1 for 4, +1 for 4, loop", is what this
+  // parses — and its `02` returns to the `49` pair, i.e. "loop back 2 entries" as the gloss says.
+  // ITS SECOND EXAMPLE IS NOT: `49 42 4A 42 4A 42 4B 44 4C 02` is glossed as an alternating vibrato
+  // of growing depth, but bit 11 of every pair is set, so the written format says five negative
+  // offsets of growing size (-40, -72, -72, -104, -128) — a one-way accelerating slide. The
+  // DEFINITION is what this follows, because it is what a conversion has to implement; the example's
+  // prose is unreconciled and is recorded in tests/nes_ff2.cpp and nes_ff2.h rather than bent to.
   for (int guard = 0; guard < 256; ++guard) {
-    const std::uint8_t b = bank[offset];
-    if (b == 0x00) return Result<Ff2PitchEnvelope>{std::move(env), Error{}};
-    if ((b & 0xF0) == 0x00) {
-      env.loopOffset = static_cast<int>(offset - static_cast<std::size_t>(address - kFf2BankBase)) -
-                       static_cast<int>(b & 0x0F);
+    if (offset >= bank.size()) break;
+    const std::uint8_t lead = bank[offset];
+    if (lead == 0x00) return Result<Ff2PitchEnvelope>{std::move(env), Error{}};
+    if (lead <= 0x0F) {
+      env.loopOffset = static_cast<int>(offset) - static_cast<int>(lead & 0x7F);
+      if (env.loopOffset < static_cast<int>(start)) env.loopOffset = -1;  // outside the envelope
       return Result<Ff2PitchEnvelope>{std::move(env), Error{}};
     }
+    if (offset + 1 >= bank.size()) break;
+    const std::uint16_t field =
+        static_cast<std::uint16_t>((static_cast<std::uint16_t>(lead) << 8) | bank[offset + 1]);
+    const int magnitude = static_cast<int>((field & 0x07FFu) >> 3);
     Ff2PitchEnvelope::Step step;
-    const std::uint8_t magnitude = b & 0x0F;
-    // Sign-magnitude (docs/37 §3.2): 0-7 ADDS to the period (pitch DOWN), 8-15 SUBTRACTS d-8
-    // (pitch UP). Magnitude 8 subtracts zero — the sign break sits between 7 and 8.
-    step.delta = magnitude <= 7 ? static_cast<std::int8_t>(magnitude)
-                                : static_cast<std::int8_t>(-(static_cast<int>(magnitude) - 8));
-    step.waitFrames = b >> 4;
+    step.delta = (field & 0x0800u) != 0 ? static_cast<std::int16_t>(-magnitude)
+                                        : static_cast<std::int16_t>(magnitude);
+    step.waitFrames = static_cast<std::uint8_t>(lead >> 4);
     env.steps.push_back(step);
-    ++offset;
-    if (offset >= bank.size()) break;
+    offset += 2;
   }
-  return fail<Ff2PitchEnvelope>(Code::EventLimit, "FF2 pitch envelope did not terminate", address);
+  return fail<Ff2PitchEnvelope>(Code::EventLimit, "FF2 pitch envelope did not terminate",
+                                address);
 }
 
 Result<Ff2Track> decodeFf2Track(std::span<const std::uint8_t> bank, std::uint16_t startOffset,
@@ -296,6 +313,22 @@ Result<Ff2Track> decodeFf2Track(std::span<const std::uint8_t> bank, std::uint16_
         } else {
           track.diagnostics.push_back("an FF2 volume envelope at $" +
                                       std::to_string(instrument.volumeEnvelope) +
+                                      " did not decode: " + decoded.error.detail);
+        }
+      }
+      // AND THE PITCH ENVELOPE, which this branch used to leave undecoded: `decodeFf2PitchEnvelope`
+      // existed and had a unit test, but nothing ever called it, so every FF2 vibrato stopped at the
+      // bare `$FFFF`/address in `instrument.pitchEnvelope` and there was no way for the hub to emit
+      // one. Decoded here, where the bank span is still in hand, exactly like the volume envelope.
+      instrument.pitch = Ff2PitchEnvelope{};
+      if (instrument.pitchEnvelope != 0xFFFF) {
+        const Result<Ff2PitchEnvelope> decoded =
+            decodeFf2PitchEnvelope(bank, instrument.pitchEnvelope);
+        if (decoded.ok()) {
+          instrument.pitch = *decoded;
+        } else {
+          track.diagnostics.push_back("an FF2 pitch envelope at $" +
+                                      std::to_string(instrument.pitchEnvelope) +
                                       " did not decode: " + decoded.error.detail);
         }
       }

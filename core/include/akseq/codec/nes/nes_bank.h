@@ -102,6 +102,40 @@ struct NesBankSample {
 // The triangle law (docs/35 §1.3): f = fCPU / (32 * (period + 1)); one clock per ramp step.
 [[nodiscard]] double nesTriangleHz(int period) noexcept;
 
+// ---------------------------------------------------------------------------
+// THE PITCH ENVELOPE'S CENTS, for the AKAO depth operand.
+//
+// FF2's `$F6` and FF3's `$F5-$F7` third operand are the same mechanism: a run of (hold frames,
+// signed period offset) pairs added to the channel's LOW PERIOD BYTE every frame. AKAO's vibrato
+// instead carries a RELATIVE-CENTS depth, and the conversion is per-note because an absolute period
+// offset is worth different cents at different pitches — 6.8 cents at period $FEx, 3.4 an octave up.
+// The decoded shape itself travels in the model (`VibratoShape`, akai_seq.h).
+// ---------------------------------------------------------------------------
+
+// THE DEPTH OPERAND FOR A NOTE, and why it is per-note.
+//
+// AKAO's `0xB5` depth is a RANGE IN CENTS: the player produces `65.1 * (depth & 0x7F) / 128` cents
+// peak-to-peak (player.cpp:1419-1428, measured at ~1.0175 cents p-p per depth unit on the SPU), so
+// the operand is cents/1.0175 rounded.
+//
+// The NES offset is a PERIOD ABSOLUTE, so its cents value is `1200 * log2(p / (p + offset))` — the SAME
+// period offset is worth about 6.8 cents at period $FEx and 3.4 cents an octave up. A single `0xB5`
+// for a whole song therefore cannot be right: it is right for one note and wrong by an octave's worth
+// of error for another. This function computes the operand from the note's OWN period.
+//
+// `key` is the MIDI key the converted sequence plays (so the period follows the same 12-TET the
+// target's own pitch register does — `nesPitchPeriodForNote`), and `amplitude` is the envelope's
+// period-unit swing. The result is clamped to 1..127: 0 would be an inaudible vibrato, which is not
+// what the source asked for.
+[[nodiscard]] int nesPitchDepthForNote(int key, int amplitude) noexcept;
+
+// The 2A03 period the target's pitch for `key` corresponds to, for the depth law above. Derived from
+// `nesPulseHz` inverted at A4 = 440 Hz, so it is the same law the bank's generated cycles use.
+[[nodiscard]] double nesPitchPeriodForNote(int key) noexcept;
+
+// The cents a one-period-unit swing is worth at `period` (positive = the note goes flat).
+[[nodiscard]] double nesPitchUnitCents(double period) noexcept;
+
 // docs/39 §5.2's mixer, evaluated for one DMC level with the other channels silent:
 // tnd = 159.79 / (22638/dmc + 100). It is public because the kick gate asserts the *model* (a
 // recorded reference does not exist by decision): level 127 must land on the documented ~0.574,

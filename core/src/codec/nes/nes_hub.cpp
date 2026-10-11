@@ -6,6 +6,7 @@
 #include "akseq/codec/nes/nes_bank.h"  // the program-number contract (nesProgramNumber)
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -21,9 +22,94 @@ using akseq::codec::akao::Event;
 using akseq::codec::akao::kPpqn;
 using akseq::codec::akao::SourceDriver;
 using akseq::codec::akao::Track;
+using akseq::codec::akao::VibratoShape;
 
 std::int32_t masterTick(std::int32_t sourceTick) noexcept {
   return sourceTick * kNesTicksToMaster;
+}
+
+// THE FRAME LAW (see nes_hub.h). One NES frame is `2 * bpm / 150` master ticks, which is exactly
+// `kNesTicksToMaster` at the 150 BPM frame law and 2.2 ticks at Battle 2's 165.
+double nesFrameTicks(double bpm) noexcept {
+  if (!(bpm > 0.0)) bpm = 150.0;
+  return static_cast<double>(kNesTicksToMaster) * bpm / 150.0;
+}
+
+std::int32_t nesFrameTicksRounded(double bpm) noexcept {
+  const double ticks = nesFrameTicks(bpm);
+  return static_cast<std::int32_t>(ticks + 0.5);
+}
+
+// The first cycle's length in frames: the holds up to the point the offset sequence would repeat.
+// A two-level square sums the two holds; a slide (one offset, or a run that never repeats) has no
+// cycle and returns 0, which leaves the rate at 0 and tells the codec the shape is a one-shot.
+double cycleFramesOf(const std::vector<int>& deltas, const std::vector<int>& holds) {
+  if (deltas.size() < 2) return 0.0;
+  // The cycle is the shortest prefix whose length is >= 2 and whose offset pattern repeats from the
+  // start. For the two-level vibrato that is exactly two entries.
+  for (std::size_t length = 2; length <= deltas.size(); ++length) {
+    if (deltas.size() % length != 0) continue;
+    bool repeats = true;
+    for (std::size_t i = length; i < deltas.size(); ++i) {
+      if (deltas[i] != deltas[i - length]) {
+        repeats = false;
+        break;
+      }
+    }
+    if (!repeats) continue;
+    double frames = 0.0;
+    for (std::size_t i = 0; i < length; ++i) frames += static_cast<double>(holds[i]);
+    return frames;
+  }
+  // No repeating prefix: a one-shot figure. Its own span is still the shape's duration, which is
+  // not a rate — leave it 0 so nothing arms a free-running LFO for it.
+  return 0.0;
+}
+
+// THE MODEL'S VIBRATO PAYLOAD FROM A DECODED PITCH ENVELOPE, whatever format it arrived in. Both
+// games' engines count their envelope in FRAMES, so the delay crosses through the frame law here;
+// the amplitude stays in the source's own period units, because the codec is what knows the note.
+//
+// `levels` counts DISTINCT offsets after the delay: 2 is a two-level square (what every NES vibrato
+// is, and what AKAO's shape 1 is), 1 is a one-way slide, and more is one of FF3's stepped figures
+// that AKAO's symmetric bipolar LFO can only approximate — the codec tallies which it got.
+//
+// THE RATE COMES FROM THE SHAPE'S OWN FRAME COUNTS, and this is the one place the NES rate is known:
+// a square in period-offset space has a full cycle of the SUM OF ITS HOLDS, so an alternation of two
+// 6-frame holds is 60.0988/12 = 5.008 Hz — the rate the song-42 hardware trace measures.
+VibratoShape vibratoFromSteps(std::int32_t delayFrames, const std::vector<int>& deltas,
+                              const std::vector<int>& holds, bool loops, double bpm) {
+  VibratoShape shape;
+  shape.delayTicks = static_cast<std::int32_t>(
+      std::lround(static_cast<double>(delayFrames) * nesFrameTicks(bpm)));
+  shape.loops = loops;
+  std::set<int> distinct;
+  for (const int delta : deltas) {
+    shape.amplitude = std::max(shape.amplitude, static_cast<int>(std::abs(delta)));
+    distinct.insert(delta);
+  }
+  shape.levels = static_cast<int>(distinct.size());
+  const double cycleFrames = cycleFramesOf(deltas, holds);
+  if (cycleFrames > 0.0) shape.rateHz = 60.0988 / cycleFrames;
+  return shape;
+}
+
+// The same, from an FF2 address-addressed envelope: its pairs are already `(frames, delta)`.
+VibratoShape vibratoFromFf2(const Ff2PitchEnvelope& envelope, double bpm) {
+  std::int32_t delayFrames = 0;
+  std::vector<int> deltas;
+  std::vector<int> holds;
+  bool moving = false;
+  for (const Ff2PitchEnvelope::Step& step : envelope.steps) {
+    if (!moving && step.delta == 0) {
+      delayFrames += static_cast<std::int32_t>(step.waitFrames);
+      continue;
+    }
+    moving = true;
+    deltas.push_back(static_cast<int>(step.delta));
+    holds.push_back(static_cast<int>(step.waitFrames));
+  }
+  return vibratoFromSteps(delayFrames, deltas, holds, envelope.loopOffset >= 0, bpm);
 }
 
 // The common shape of every landed event: the source's own byte in `opcode`/`raw`, the canonical
@@ -552,6 +638,16 @@ void landFf2Track(const Ff2Track& source, Track& track, NesHubSong& out) {
       event.signedOperand = static_cast<std::int32_t>(entry.instrument.volumeEnvelope);
       event.raw[1] = entry.instrument.ctrl;
       event.operandBytes = 2;
+      // FF2'S VIBRATO IS THIS EVENT'S PITCH ENVELOPE, and until now it died here: the `$F6` landing
+      // copied the address into `target` and stopped, the codec had no case for it, and the user's
+      // "the pitch envelopes are ignored" was literally true of the emitted sequence. The steps are
+      // decoded in the walker (nes_ff2.cpp), so the SHAPE travels on the arm event and the codec's
+      // `0xB4` emission is a plain read.
+      if (entry.instrument.pitch.present && !entry.instrument.pitch.steps.empty()) {
+        const int tempo = source.tempoOperand > 0 ? source.tempoOperand : 75;
+        event.vibrato = vibratoFromFf2(entry.instrument.pitch, ff2TempoToBpm(tempo));
+        event.hasVibrato = event.vibrato.amplitude > 0 || event.vibrato.loops;
+      }
       track.events.push_back(event);
       // The envelope the notes that follow will restart (docs/37 §3.1). The ADDRESS still travels in
       // `signedOperand` for readers that want the source fact; the STEPS are what make it audible.
@@ -658,7 +754,8 @@ std::int32_t ff3DurationOf(int lengthCode) {
 }
 
 void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
-                   const std::vector<Ff3AsrEnvelope>* envelopes) {
+                   const std::vector<Ff3AsrEnvelope>* envelopes,
+                   const std::vector<Ff3PitchEnvelope>* pitchEnvelopes) {
   // THE VOLUME ENVELOPE THIS TRACK SELECTED, if any: `$F5-$F7`'s low nibble. The driver advances one step
   // per MUSIC TICK (ff3j.asm: the per-channel loop at 36/8B8A calls "update channel envelopes" inside
   // `$81E6` "update channel script"), and our tick conversion already knows what a tick is, so a step is
@@ -896,6 +993,34 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
       event.raw[1] = entry.operands[0];
       event.raw[2] = entry.operands[1];
       event.operandBytes = entry.operandBytes;
+      // FF3'S VIBRATO IS THE THIRD OPERAND: `$F5-$F7 vv pp` selects pitch-envelope index `pp` (see
+      // nes_ff3.h's `decodeFf3PitchEnvelopes` for the 36:9EAB table and its two-byte entries). The
+      // selection is the arm event, so the decoded shape rides here — and it is THE hardware vibrato
+      // the trace shows on song 42's first square: index 7 is `18 00 06 FF 06 01 FC`, a 24-frame
+      // delay then a 6/6 square, 5.01 Hz at +/-1 period unit.
+      const int pitchIndex = entry.operands[1];
+      if (pitchEnvelopes != nullptr && pitchIndex >= 0 &&
+          pitchIndex < static_cast<int>(pitchEnvelopes->size())) {
+        const Ff3PitchEnvelope& pitch = (*pitchEnvelopes)[static_cast<std::size_t>(pitchIndex)];
+        if (pitch.present && !pitch.steps.empty()) {
+          std::vector<int> deltas;
+          std::vector<int> holds;
+          bool moving = false;
+          std::int32_t delayFrames = 0;
+          for (const Ff3PitchEnvelope::Step& step : pitch.steps) {
+            if (!moving && step.offset == 0) {
+              delayFrames += static_cast<std::int32_t>(step.frames);
+              continue;
+            }
+            moving = true;
+            deltas.push_back(static_cast<int>(step.offset));
+            holds.push_back(static_cast<int>(step.frames));
+          }
+          event.vibrato = vibratoFromSteps(delayFrames, deltas, holds, pitch.loopStep >= 0,
+                                           streamTempo);
+          event.hasVibrato = event.vibrato.amplitude > 0 || event.vibrato.loops;
+        }
+      }
       track.events.push_back(event);
       // FF3'S INDEXED ENVELOPES ARE THE ONE VOLUME MACRO THAT STILL DOES NOT SOUND, and the loss is
       // recorded rather than hidden: the index survives in `signedOperand`/`target` above, but no
@@ -1075,7 +1200,8 @@ NesHubSong ff2ToHub(const Ff2Song& song) {
   return out;
 }
 
-NesHubSong ff3ToHub(const Ff3Song& song, const std::vector<Ff3AsrEnvelope>* envelopes) {
+NesHubSong ff3ToHub(const Ff3Song& song, const std::vector<Ff3AsrEnvelope>* envelopes,
+                    const std::vector<Ff3PitchEnvelope>* pitchEnvelopes) {
   NesHubSong out;
   akseq::codec::akao::Sequence& sequence = out.sequence;
   NesImportTally& tally = out.tally;
@@ -1097,7 +1223,7 @@ NesHubSong ff3ToHub(const Ff3Song& song, const std::vector<Ff3AsrEnvelope>* enve
       ++tally.absentChannels;
       sequence.diagnostics.push_back("an absent FF3 channel landed as an empty track");
     } else {
-      landFf3Track(source, track, out, envelopes);
+      landFf3Track(source, track, out, envelopes, pitchEnvelopes);
     }
     sequence.noteCount += static_cast<std::size_t>(std::count_if(
         track.events.begin(), track.events.end(),

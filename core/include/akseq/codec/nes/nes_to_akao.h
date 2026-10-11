@@ -65,6 +65,18 @@ struct NesTargetTally {
   int noiseOn = 0;
   int noiseOff = 0;
   int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates
+  // THE PITCH MODULATION (FF2's `$F6` envelope, FF3's `$F5-$F7` third operand). `vibratoArms` is how
+  // many `0xB4` events were emitted at all — the number that is ZERO when the vibrato is dropped, and
+  // the one to read first. A one-shot NES pitch envelope (a period-linear slide) is NOT armed: AKAO's
+  // `0xB4` free-runs a square where the hardware slid once, so the slide is counted instead.
+  int vibratoArms = 0;
+  int vibratoSlidesTallied = 0;
+  int vibratoOffs = 0;          // 0xB6 events: an instrument change with no pitch envelope after one
+                                // that had it, because the player's vibrato is cleared only there
+  // The LARGEST rate error of any armed vibrato, in percent: AKAO's rate operand is an integer
+  // divisor on 6.53 Hz (docs/32 3.3) so a 5.008 Hz NES vibrato lands on 6.53 (+30.4%) and a 7.5 Hz
+  // one on the same code (-12.9%). There is no operand that removes it; this is the size of it.
+  double vibratoRateErrorPercent = 0.0;
   int loopStarts = 0;
   int loopUntils = 0;
   int infiniteLoopsAs256 = 0;   // an unbounded NES loop becomes 0xC9 with operand 0 (256 passes)

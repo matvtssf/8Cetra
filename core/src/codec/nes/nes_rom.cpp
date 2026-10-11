@@ -305,7 +305,17 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
       decoded.ok()) {
     envelopes = decoded.value;
   }
-  const NesHubSong hub = ff3ToHub(*ff3, envelopes.empty() ? nullptr : &envelopes);
+  // AND THE DRIVER'S PITCH ENVELOPES, `word[0x10]` at 36:9EAB — FF3's vibrato table. Without it a
+  // `$F5-$F7` pitch-envelope index is carried in the model's `target` and stops there, so no `0xB4`
+  // is ever emitted and the imported song has no vibrato at all.
+  std::vector<akseq::codec::nes::Ff3PitchEnvelope> pitchEnvelopes;
+  if (const auto decoded =
+          akseq::codec::nes::decodeFf3PitchEnvelopes(bankImage(rom, 16 + 0x36 * 0x2000));
+      decoded.ok()) {
+    pitchEnvelopes = decoded.value;
+  }
+  const NesHubSong hub = ff3ToHub(*ff3, envelopes.empty() ? nullptr : &envelopes,
+                                  pitchEnvelopes.empty() ? nullptr : &pitchEnvelopes);
   out.hubTally = hub.tally;
   // THE NOISE CHANNEL'S ENVELOPE, AS AN ARTICULATION ADSR.
   //

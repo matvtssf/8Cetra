@@ -161,6 +161,41 @@ double nesTriangleHz(int period) noexcept {
   return kNesCpuHz / (32.0 * (static_cast<double>(period) + 1.0));
 }
 
+// --- the pitch envelope's cents, for the AKAO depth operand ---------------------------------
+//
+// The period the target's pitch for `key` corresponds to: MIDI 12-TET at A4 = 440 Hz, inverted
+// through `nesPulseHz`. The ABSOLUTE accuracy of this does not matter to the depth law, and that is
+// worth stating: the cents an offset is worth is `1200 * log2(p / (p + d))`, whose scale is set by
+// the RATIO, so a constant factor on `p` cancels. What matters is that p is the right ORDER for the
+// note — the same period offset is 6.8 cents at $FEx and 3.4 cents an octave up.
+//
+// A4 (key 69) is period 253.2: 1789772.727 / (16 * 440) - 1.
+double nesPitchPeriodForNote(int key) noexcept {
+  const double hz = 440.0 * std::pow(2.0, static_cast<double>(key - 69) / 12.0);
+  if (hz <= 0.0) return 0.0;
+  return (kNesCpuHz / (16.0 * hz)) - 1.0;
+}
+
+double nesPitchUnitCents(double period) noexcept {
+  if (period <= 0.0) return 0.0;
+  // +1 period -> the frequency falls, so the note goes FLAT and the cents are positive.
+  return 1200.0 * std::log2(period / (period + 1.0));
+}
+
+int nesPitchDepthForNote(int key, int amplitude) noexcept {
+  const double period = nesPitchPeriodForNote(key);
+  if (period <= 0.0 || amplitude <= 0) return 0;
+  // The swing the hardware makes is `amplitude` period units, so the cents it is worth at THIS note
+  // is the unit's cents times the amplitude. (For small offsets the sum of unit swings and the
+  // single-swing value agree to well under a tenth of a cent, which is far below the operand's own
+  // 1.0175-cent step.)
+  const double cents = std::fabs(nesPitchUnitCents(period)) * static_cast<double>(amplitude);
+  // AKAO's `0xB5` depth is cents/1.0175 (the measured 65.1/128 cents-per-unit slope). Clamped to
+  // 1..127: a computed 0 would be an inaudible vibrato, and the source asked for one.
+  const int depth = static_cast<int>(std::lround(cents / 1.0175));
+  return std::clamp(depth, 1, 127);
+}
+
 double nesMixerTndLevel(int dmcLevel) noexcept {
   if (dmcLevel <= 0) return 0.0;                       // dmc 0 leaves the mixer at silence
   const double dmc = static_cast<double>(std::min(dmcLevel, 127));

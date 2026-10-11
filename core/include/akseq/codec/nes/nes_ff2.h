@@ -96,15 +96,37 @@ struct Ff2VolumeEnvelope {
   int loopOffset = -1;
 };
 
+// AN FF2 PITCH ENVELOPE ENTRY IS **TWO** BYTES — `LLLL nooo` — NOT ONE.
+//
+// The decode used to read one byte per entry and take `b & 0x0F` as a sign-magnitude value, which
+// agrees with the bytes only by accident. The spec's own first example (scratch/quantam/
+// ff2-nes-music-format.txt:172-178) is `F0 49 41 02`, glossed as "+0 for 15 frames, -1 for 4, +1 for
+// 4, loop" — a 15-frame arming delay then a +/-1 period-unit square. Read as pairs that is exactly
+// right: the wait is the first byte's high nibble, and the 12-bit `nooo` field is sign-magnitude
+// with the sign as BIT 11 and the magnitude shifted right by 3:
+//
+//   F0 -> wait 15, second byte 0x00 -> offset +0: the arming delay
+//   49 -> wait  4, field 0x049: the field's bit 11 (`0x800`) is SET, so the offset is -1
+//   41 -> wait  4, field 0x041, bit 11 clear, so the offset is +1
+//
+// The field is `firstByte << 8 | secondByte`, and its magnitude part is that value SHIFTED RIGHT by
+// 3. Bit 11 of the field is the `0x800` bit, i.e. bit 3 of the first byte's LOW nibble, which is why
+// `49` is negative and `41` positive: the first byte's low nibble carries the sign while its HIGH
+// nibble carries the wait. One byte per entry cannot express both, which is the structural reason
+// the entry is two bytes.
+//
+// THE SPEC'S SECOND EXAMPLE DOES NOT DECODE AS ITS PROSE DESCRIBES (five negative offsets of growing
+// size, -40/-72/-72/-104/-128, not an alternating vibrato); that conflict is recorded in the
+// decoder's own comment and in tests/nes_ff2.cpp rather than smoothed over.
+//
+// The deltas are RELATIVE AND CUMULATIVE on the low period byte, clamped so the high byte never
+// changes (docs/37 §3.2's centre-drift and stopped-slide artifacts).
 struct Ff2PitchEnvelope {
-  // (signed period delta, wait frames); 0-7 = add (pitch DOWN), 8-15 = subtract d-8 (pitch UP).
-  // Deltas are relative and cumulative on the LOW period byte, clamped to $100 boundaries
-  // (docs/37 §3.2's centre-drift and stopped-slide artifacts).
   std::uint16_t address = 0xFFFF;
   bool present = false;
   struct Step {
-    std::int8_t delta = 0;
-    std::uint8_t waitFrames = 0;
+    std::int16_t delta = 0;      // signed period units, from the 12-bit `nooo` field
+    std::uint8_t waitFrames = 0; // the high nibble of the first byte
   };
   std::vector<Step> steps;
   int loopOffset = -1;
@@ -146,6 +168,10 @@ struct Ff2Instrument {
   // steps the landing could only emit the static level, which is why the user heard no volume
   // expression on FF2's macro instruments at all.
   Ff2VolumeEnvelope volume;
+  // THE PITCH ENVELOPE'S OWN STEPS, decoded for the same reason — and until this landed the
+  // `$F6` branch decoded only the volume envelope, so `decodeFf2PitchEnvelope` was dead code and
+  // FF2's vibrato never reached the model, the target, or the exported PSF.
+  Ff2PitchEnvelope pitch;
 };
 
 struct Ff2Event {

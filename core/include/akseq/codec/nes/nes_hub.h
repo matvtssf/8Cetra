@@ -42,6 +42,7 @@
 #include "akseq/codec/nes/nes_ff2.h"
 #include "akseq/codec/nes/nes_ff3.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,17 @@ namespace akseq::codec::nes {
 
 // One NES tick is two master ticks (docs/39 §1).
 inline constexpr int kNesTicksToMaster = 2;
+
+// THE FRAME LAW. The NES engines' envelopes are counted in FRAMES while the model counts master
+// ticks, and a frame is a tempo-dependent number of ticks: `nesFrameTicks(bpm) = 2 * bpm / 150`, or
+// exactly `kNesTicksToMaster` at the 150 BPM frame law. It is the same law `ff3EnvelopeStepTicks`
+// (nes_ff3.h) applies to the volume envelopes, and it is here rather than in one landing because
+// both the volume and the pitch envelopes of both games are frame-counted.
+[[nodiscard]] double nesFrameTicks(double bpm) noexcept;
+
+// `nesFrameTicks` rounded to whole master ticks, for an operand like `0xB4`'s delay that is an
+// integer number of ticks.
+[[nodiscard]] std::int32_t nesFrameTicksRounded(double bpm) noexcept;
 
 // WHAT THE IMPORT LOST, COUNTED — docs/39 §7's tally contract. These are the numbers the import can
 // be held to; a zero means the source expressed it and the master carries it.
@@ -107,7 +119,14 @@ struct NesHubSong {
 // are supplied a track's `$F5-$F7` volume-envelope index is EXPANDED into `Volume` events; when they are
 // not, the import behaves exactly as before (the index is carried and tallied). That default is what keeps
 // this additive: no caller has to change, and nothing regresses if the table cannot be read.
+//
+// `pitchEnvelopes` are the driver's sixteen PITCH envelopes, `word[0x10]` at 36:9EAB (nes_ff3.h's
+// `decodeFf3PitchEnvelopes`). `$F5-$F7`'s third operand selects one of them — that selection is FF3's
+// vibrato — and when the table is supplied the arm event carries the decoded shape in
+// `Event::vibrato`/`Event::hasVibrato` so the model → AKAO codec can emit `0xB4`. Null leaves every
+// event as it was, which is the same additive contract the volume envelopes have.
 [[nodiscard]] NesHubSong ff3ToHub(const Ff3Song& song,
-                                  const std::vector<Ff3AsrEnvelope>* envelopes = nullptr);
+                                  const std::vector<Ff3AsrEnvelope>* envelopes = nullptr,
+                                  const std::vector<Ff3PitchEnvelope>* pitchEnvelopes = nullptr);
 
 }  // namespace akseq::codec::nes

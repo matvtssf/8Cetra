@@ -245,6 +245,51 @@ inline constexpr int kFf3VolumeEnvelopeCount = 33;
 [[nodiscard]] Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(
     std::span<const std::uint8_t> window);
 
+// ONE FF3 PITCH ENVELOPE (the vibrato/slide table), decoded from bank $36.
+//
+// `$F5-$F7`'s THIRD operand selects one of SIXTEEN entries. `36:9EAB` is a table of sixteen
+// little-endian pointers (`word[0x10]`, docs/38 §4.1) and each entry's data is a run of TWO-BYTE
+// pairs, not one-byte entries:
+//
+//     ff oo   apply signed period offset `oo` and hold it for `ff` frames
+//     00      end of envelope
+//     lo...   loop: the byte's high bit is set and the low seven bits are subtracted from the
+//             CURRENT data offset, so `0xFC` returns three bytes (i.e. to the previous pair)
+//
+// This is docs/38 §4.1's format with the two BYTE-ORDER ERRORS the ROM settles: the pair is
+// `LLLLLLLL oooooooo` = wait L frames THEN a signed offset (the doc prints it as `0LLLLLLL pp`),
+// and the loop operand is relative to the OFFSET byte's own address (the doc's "move the envelope
+// position back o bytes" without saying from where).
+//
+// VERIFIED against the ROM, `36:9EF4` = `18 00 | 06 FF | 06 01 | FC` (envelope 7): hold offset 0 for
+// 24 frames, then -1 for 6, +1 for 6, and loop to the -1 pair. That is a 12-frame square in
+// period-offset space = 5.01 Hz, and it is the envelope the hardware trace shows on FF3 song 42's
+// first square (scratch/nes/ff3_battle2_song.jsonl: the low period byte holds $7E for 24 frames and
+// then alternates $7D/$7E in exact 6-frame runs).
+struct Ff3PitchEnvelope {
+  std::uint16_t pointer = 0;   // the entry's own address in bank $36
+  bool present = false;
+  struct Step {
+    std::uint8_t frames = 0;   // how long the offset is held
+    std::int8_t offset = 0;    // signed period units, added to the low period byte
+  };
+  std::vector<Step> steps;
+  // The loop's destination as an INDEX INTO `steps` (-1 when the envelope terminates instead).
+  int loopStep = -1;
+  // THE LEADING RUN OF ZERO-OFFSET STEPS IS THE ARMING DELAY: the driver writes nothing while the
+  // offset is 0, so the note sits at its written period for those frames and the vibrato starts
+  // after them. This is the delay an AKAO `0xB4` carries.
+  std::uint16_t delayFrames = 0;
+  // The largest |offset| AFTER the delay — the depth in NES period units (the unit is absolute, so
+  // the cents it is worth depends on the note; see `nesPitchDepthForNote`).
+  int amplitude = 0;
+};
+
+// Decode the sixteen FF3 pitch envelopes from bank $36's window (the same $8000-$9FFF image
+// `decodeFf3VolumeEnvelopes` takes).
+[[nodiscard]] Result<std::vector<Ff3PitchEnvelope>> decodeFf3PitchEnvelopes(
+    std::span<const std::uint8_t> window);
+
 // One step of an expanded envelope: a level (0..15) to write at an absolute tick.
 struct Ff3EnvelopeStep {
   std::int32_t tick = 0;

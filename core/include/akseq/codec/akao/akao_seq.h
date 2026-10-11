@@ -52,6 +52,41 @@ enum class Category : std::uint8_t {
   Unknown,   // recognised as an opcode, meaning not established
 };
 
+// THE SOURCE TARGET'S PITCH-MODULATION ENVELOPE, ON THE EVENT THAT ARMED IT.
+//
+// The AKAO vocabulary has vibrato opcodes (0xB4/0xB5/0xB6) and this model has always been able to
+// carry them — but an event list is the AKAO side, and the sources this project also reads (NES FF2's
+// `$F6` and FF3's `$F5-$F7`) select vibrato from their OWN tables, indexed or address-addressed. The
+// arm event is the only place in the model where that selection is visible, so the decoded shape
+// travels with it.
+//
+// THE FIELDS ARE DELIBERATELY SOURCE-NEUTRAL. They say what the shape DOES (how long the note sits
+// before the LFO starts, how many of the source's own pitch units the two extremes differ by, and
+// whether the two extremes are the whole shape), not what the source's unit was: NES's unit is one
+// 2A03 period count, and the model → AKAO codec is what turns that into AKAO's relative-cents depth.
+// A model→Akao codec is the only consumer, so keeping the unit out of here costs nothing and stops
+// `akao_seq.h` — which every file in the project includes — from depending on the NES codec.
+struct VibratoShape {
+  // How long the source holds the note's own pitch before the shape first moves, in MASTER TICKS.
+  // The hub owns the conversion (its `nesFrameTicks` is the frame law) because a frame is a
+  // tempo-dependent number of ticks and the hub is where the tempo is known. 0 = starts at once.
+  std::int32_t delayTicks = 0;
+  // The swing in the source's own pitch units: the largest offset after the delay, as a magnitude.
+  int amplitude = 0;
+  // How many DISTINCT offsets the shape visits after the delay. 1 is a slide, 2 is a two-level
+  // square — which is what every NES vibrato is — and more is one of FF3's stepped figures, which
+  // AKAO's symmetric bipolar LFO can only approximate. The codec tallies which it got.
+  int levels = 0;
+  // THE SHAPE'S OWN RATE, and it has to be carried rather than derived: the target's rate operand is
+  // a divisor on a fixed base, so a conversion has to know the frequency it is trying to hit. The
+  // source knows it exactly — an NES pitch envelope's period in frames IS its rate — and anything
+  // downstream could only guess it back.
+  double rateHz = 0.0;
+  // False when the source's shape is a one-shot (a pitch slide that runs out), so a consumer knows
+  // not to arm a looping LFO for it.
+  bool loops = false;
+};
+
 struct Event {
   std::uint32_t offset = 0;        // index within the sequence
   std::uint8_t opcode = 0;
@@ -71,6 +106,10 @@ struct Event {
   std::int32_t operand = 0;        // convenience: first operand, or the little-endian pair
   std::int32_t signedOperand = 0;  // convenience: same, interpreted as signed
   std::uint32_t target = 0;        // destination index for branches
+  // Set on an imported source's vibrato arm event (see `VibratoShape`); `hasVibrato` is false for
+  // every AKAO event, so existing paths are untouched.
+  VibratoShape vibrato{};
+  bool hasVibrato = false;
 };
 
 // How deep counted `0xC8`..`0xC9` loops nest. The reference implementation keeps a fixed four-layer

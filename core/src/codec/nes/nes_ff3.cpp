@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <unordered_set>
@@ -543,6 +544,97 @@ Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(std::span<const std
     envelopes.push_back(std::move(envelope));
   }
   return Result<std::vector<Ff3AsrEnvelope>>{std::move(envelopes), Error{}};
+}
+
+Result<std::vector<Ff3PitchEnvelope>> decodeFf3PitchEnvelopes(std::span<const std::uint8_t> window) {
+  // `36:9EAB` is `word[0x10]` — the same shape as the volume directory above, one bank higher
+  // (ff3j.asm's "pointers to pitch envelope data", at $9EAB, sixteen entries).
+  constexpr std::uint16_t kDirectory = 0x9EAB;
+  constexpr std::size_t kEntryBytes = 2;
+
+  const auto inWindow = [&](std::uint16_t address, std::size_t bytes) {
+    return address >= kFf3BankBase &&
+           static_cast<std::size_t>(address - kFf3BankBase) + bytes <= window.size();
+  };
+  const auto readLe16 = [&](std::uint16_t address) {
+    const std::size_t at = address - kFf3BankBase;
+    return static_cast<std::uint16_t>(window[at] | (window[at + 1] << 8));
+  };
+
+  if (!inWindow(kDirectory, kFf3PitchEnvCount * kEntryBytes)) {
+    return fail<std::vector<Ff3PitchEnvelope>>(
+        Code::TrackOutOfRange, "the FF3 pitch-envelope directory is outside the bank window",
+        kDirectory);
+  }
+  std::vector<Ff3PitchEnvelope> envelopes;
+  envelopes.reserve(kFf3PitchEnvCount);
+  for (int index = 0; index < kFf3PitchEnvCount; ++index) {
+    Ff3PitchEnvelope envelope;
+    envelope.pointer =
+        readLe16(static_cast<std::uint16_t>(kDirectory + index * kEntryBytes));
+    if (!inWindow(envelope.pointer, 2)) {
+      return fail<std::vector<Ff3PitchEnvelope>>(
+          Code::TrackOutOfRange, "an FF3 pitch envelope's data is outside the bank window",
+          envelope.pointer);
+    }
+    envelope.present = true;
+    // THE LOOP BYTE IS A SIGNED RELATIVE OFFSET TO THE PAIR IT RETURNS TO. `ff3j.asm`'s own comment
+    // at 36:8707 is "if msb of last byte is set, add to pointer to jump backwards", and the
+    // ARITHMETIC is `LDA ($D8),Y` then `ADC $7FF2,X` on the byte that is already in `Y` — a signed
+    // 8-bit add, so `0xFC` is -4 and the target is four bytes back. VERIFIED against all sixteen
+    // entries in the ROM: entry 7's loop byte at `9EFA` = -4 -> `9EF6` (the first moving pair, after
+    // the 24-frame delay), entry 1's at `9ED6` -> `9ED2`, entry 2's at `9EDD` -> `9ED9`. Treating
+    // the byte as unsigned (the obvious reading of "subtract o bytes") put every target before the
+    // envelope's own data, which is how this was found: it cannot be right for any entry.
+    int loopByteOffset = -1;
+    std::size_t at = static_cast<std::size_t>(envelope.pointer - kFf3BankBase);
+    const std::size_t dataStart = at;
+    for (int guard = 0; guard < 128; ++guard) {
+      if (at >= window.size()) break;
+      const std::uint8_t frames = window[at];
+      // The terminator's low bit pattern is the same test the driver uses: a byte with the high bit
+      // set is the loop; a zero byte ends the envelope (`36/86F2`, `36/86F4`).
+      if (frames == 0x00) break;
+      if ((frames & 0x80) != 0) {
+        const int stepBack = static_cast<int>(static_cast<std::int8_t>(frames));  // 0xFC -> -4
+        loopByteOffset = static_cast<int>(at - dataStart) + stepBack;
+        break;
+      }
+      if (at + 1 >= window.size()) break;
+      Ff3PitchEnvelope::Step step;
+      step.frames = frames;
+      step.offset = static_cast<std::int8_t>(window[at + 1]);
+      envelope.steps.push_back(step);
+      at += 2;
+    }
+    // THE DELAY IS THE LEADING ZERO-OFFSET RUN, and the amplitude is what follows it. The driver
+    // writes the period every frame including during the zero run, but a zero offset means the
+    // written period is the note's own — which is silence as far as the vibrato is concerned. The
+    // hardware trace is the authority: envelope 7's 24-frame `00 18` pair shows as 24 identical
+    // writes of $7E, and only then does the value move.
+    std::size_t firstMoving = envelope.steps.size();
+    for (std::size_t i = 0; i < envelope.steps.size(); ++i) {
+      if (envelope.steps[i].offset != 0) {
+        firstMoving = i;
+        break;
+      }
+      envelope.delayFrames = static_cast<std::uint16_t>(envelope.delayFrames + envelope.steps[i].frames);
+    }
+    for (std::size_t i = firstMoving; i < envelope.steps.size(); ++i) {
+      envelope.amplitude = std::max(envelope.amplitude,
+                                    std::abs(static_cast<int>(envelope.steps[i].offset)));
+    }
+    if (loopByteOffset >= 0) {
+      // Byte offset -> step index. Every step is two bytes, and an odd offset cannot name a step's
+      // first byte, so a malformed loop is recorded as "no loop" rather than pointing at half a step.
+      if (loopByteOffset % 2 == 0) {
+        const int step = loopByteOffset / 2;
+        if (step >= 0 && step < static_cast<int>(envelope.steps.size())) envelope.loopStep = step;
+      }
+    }
+    envelopes.push_back(std::move(envelope));
+  }
+  return Result<std::vector<Ff3PitchEnvelope>>{std::move(envelopes), Error{}};
 }
 
 std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, std::int32_t startTick,
