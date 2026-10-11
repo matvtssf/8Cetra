@@ -94,6 +94,17 @@ NesTargetSong convertFf1() {
 void ff1Tests() {
   std::printf(" ff1 -> ako\n");
   const NesTargetSong converted = convertFf1();
+  // DIAGNOSTIC, kept because this block failed once without explanation: the first twelve events of the
+  // FF1 conversion with opcode, mnemonic, tick and key, so an inserted or reordered event is SEEN rather
+  // than inferred from shifted assertions. Run with AKSEQ_NES_ENV_DEBUG=1.
+  if (std::getenv("AKSEQ_NES_ENV_DEBUG") != nullptr && !converted.sequence.tracks.empty()) {
+    const auto& events = converted.sequence.tracks[0].events;
+    for (std::size_t i = 0; i < events.size() && i < 12; ++i) {
+      std::printf("ff1-event %2zu  op 0x%02X  %-14s tick %d  key %d  operand %d\n", i, events[i].opcode,
+                  events[i].mnemonic != nullptr ? events[i].mnemonic : "?", events[i].tick,
+                  events[i].key, events[i].operand);
+    }
+  }
   check(converted.sequence.driver == SourceDriver::Akao,
         "the converted sequence is AKAO, which is what the player reads");
   checkEq(static_cast<long long>(converted.sequence.tracks.size()), 3, "three tracks survive");
