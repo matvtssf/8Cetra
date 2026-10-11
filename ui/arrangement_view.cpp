@@ -38,7 +38,7 @@ constexpr int kRowGap = 4;
 constexpr int kRulerHeight = 22;
 
 // The label column's own parts, measured from the column's LEFT edge. `kTimelineOrigin` is 236, which is
-// what these have to fit inside; the row reads `N  <instrument>  [level]  <pan knob>  [W][M][S]`.
+// what these have to fit inside; the row reads `N  <instrument>  [level]  <pan knob>  [M][S][W]`.
 constexpr int kNumberWidth = 16;
 constexpr int kNameMin = 48;
 // The level bar and the pan knob's grab area. The level is 44px rather than the 48 the two-pot row used
@@ -332,7 +332,7 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
   const int cy = kRulerHeight + row.y - scrollY + row.height / 2;
   parts.row = QRect(0, kRulerHeight + row.y - scrollY, viewport()->width(), row.height);
 
-  // ---- THE ONE LEFT COLUMN: N  <instrument>  <pan pot>  [M][S] ----------------------------------
+  // ---- THE ONE LEFT COLUMN: N  <instrument>  <pan pot>  [M][S][W] --------------------------------
   //
   // The user: "the tracks are badly formed. We have numbers on the left, pan solo and mute on the right.
   // The pan, M and S buttons should be on the left column. It should read for track one for example:
@@ -348,14 +348,21 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
 
   // THE FIXED PARTS ARE PLACED FROM THE RIGHT OF THE COLUMN, so the name gets whatever is left and the
   // controls never wander with the length of an instrument name. Reading left to right the row is
-  //   N  <instrument>  [level]  <pan knob>  [W][M][S]
-  // — the user's original "1 <currently playing instrument name> <pan pot> [M] [S]" with W added, which
-  // is what makes a mixer drag able to reach the sequence at all.
+  //   N  <instrument>  [level]  <pan knob>  [M][S][W]
+  // — the user's original "1 <currently playing instrument name> <pan pot> [M] [S]", in that order, with
+  // W appended at the END of the row.
+  //
+  // THE W IS LAST, AND IT WAS NOT BEFORE. `c10af28` — the commit that added write mode — placed the W
+  // immediately left of M, so the three badges read `[W][M][S]` and the W and the S sat at each other's
+  // ends of the group. That is the user's report: "the W and S buttons got flipped around." The M/S pair
+  // is the control the user's own spec names, in the order it names it, and it is the pair a hand goes to
+  // while playing; the new control is appended after it rather than inserted into it. The three
+  // rectangles keep the same x — only which letter sits in which one moves.
   const int rightEdge = kTimelineOrigin - metrics::kPad;
-  parts.solo = QRect(rightEdge - kButtonWidth, cy - 8, kButtonWidth, 16);
+  parts.write = QRect(rightEdge - kButtonWidth, cy - 8, kButtonWidth, 16);
+  parts.solo = QRect(parts.write.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
   parts.mute = QRect(parts.solo.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
-  parts.write = QRect(parts.mute.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
-  parts.panTrack = QRect(parts.write.left() - kPartGap - kPanWidth, cy - 8, kPanWidth, 16);
+  parts.panTrack = QRect(parts.mute.left() - kPartGap - kPanWidth, cy - 8, kPanWidth, 16);
   parts.levelTrack = QRect(parts.panTrack.left() - kPartGap - kLevelWidth, cy - 3, kLevelWidth, 6);
 
   // Level: 0..127 AKAO VOLUME, not a −100..+100 trim.
@@ -833,7 +840,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       p.drawLine(x, y, x, y + row.height - 1);
     }
 
-    // ---- the label column: N  <instrument>  <pan pot>  [M][S] ----
+    // ---- the label column: N  <instrument>  <pan pot>  [M][S][W] ----
     const RowParts parts = rowPartsFor(row);
 
     p.setPen(muted ? theme_.textFaint : (selected ? theme_.textPrimary : theme_.textDim));
@@ -878,17 +885,8 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
                   knobSize >= 14 ? 2.0 : 1.0);
     p.setRenderHint(QPainter::Antialiasing, false);
 
-    // The W badge, between the knob and the M/S pair: write mode. Lit in the solo colour when the
-    // track's bit is set, because then a mixer drag WRITES the value into the sequence at the playhead —
-    // the one state in which the row's controls reach the model.
-    const bool writing = (writeMask_ >> row.track) & 1ULL;
-    p.setBrush(writing ? theme_.soloed : theme_.controlBg);
-    p.setPen(Qt::NoPen);
-    p.drawRoundedRect(parts.write, 2, 2);
-    p.setPen(writing ? theme_.windowBg : theme_.textFaint);
-    p.drawText(parts.write, Qt::AlignCenter, writeBadge);
-
-    // The M and S panels, in the row where the channel is named.
+    // The M and S panels, in the row where the channel is named — the user's `[M] [S]`, in that order,
+    // first in the group and unchanged.
     p.setBrush(muted ? theme_.muted : theme_.controlBg);
     p.setPen(Qt::NoPen);
     p.drawRoundedRect(parts.mute, 2, 2);
@@ -900,6 +898,17 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     p.drawRoundedRect(parts.solo, 2, 2);
     p.setPen(soloed ? theme_.windowBg : theme_.textDim);
     p.drawText(parts.solo, Qt::AlignCenter, soloBadge);
+
+    // The W badge, LAST in the row: write mode. Lit in the solo colour when the track's bit is set,
+    // because then a mixer drag WRITES the value into the sequence at the playhead — the one state in
+    // which the row's controls reach the model. It is drawn last because that is where it now sits, so
+    // the painter's order and the row's order are the same thing.
+    const bool writing = (writeMask_ >> row.track) & 1ULL;
+    p.setBrush(writing ? theme_.soloed : theme_.controlBg);
+    p.setPen(Qt::NoPen);
+    p.drawRoundedRect(parts.write, 2, 2);
+    p.setPen(writing ? theme_.windowBg : theme_.textFaint);
+    p.drawText(parts.write, Qt::AlignCenter, writeBadge);
 
     // A separator under the row, so the eye can follow a channel across the timeline.
     p.setPen(theme_.rowLine);
