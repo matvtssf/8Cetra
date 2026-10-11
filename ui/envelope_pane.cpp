@@ -1,5 +1,7 @@
 #include "envelope_pane.h"
 
+#include "knob.h"  // the shared Knob — the same control the arrangement's pan pot draws
+
 #include "akseq/chip/spu_adsr.h"
 #include "akseq/loc/loc.h"  // akseq::loc::tr — the pane's headings and labels come from the catalog
 
@@ -96,205 +98,10 @@ const char* kFieldKeys[8] = {
 // register cannot hold, which is how a UI proposes an edit the format refuses.
 constexpr int kFieldMax[8] = {127, 127, 15, 127, 127, 1, 1, 1};
 
-// The knob's own size. Small on purpose: eight of them plus their labels share the pane with a graph and the
-// space reserved for what comes next, and a knob's job is to be turned, not to be admired.
-constexpr int kKnobSize = 34;
-// The sweep of a knob, in the usual DAW sense: 270 degrees, opening downward so the label above it and the
-// value inside it are not crossed by the pointer at either end of the range.
-constexpr double kSweepDegrees = 270.0;
-constexpr double kStartDegrees = 225.0;
-constexpr double kPi = 3.14159265358979323846;
-
 }  // namespace
 
-// A KNOB. The user asked for the ADSR values to be rotary controls — "I don't know if you can make the ADSR
-// values knobs in the instrument view but that would be preferred" — and the catalog already carried the word
-// for the interaction (`instrument.knob.hint`: "drag a knob, or click it and type a number - the graph moves
-// as you turn it"). That key was unused until now because these fields were boxed numbers, which is also what
-// the same user's earlier complaint was about: "there are squares drawn around the knobs".
-//
-// IT IS NOT A QDial. QDial's appearance is the Qt style's, not this palette's, and the value has to be
-// readable inside the control to keep eight fields compact. So the body, the value arc and the pointer are
-// drawn from Theme tokens here.
-//
-// IT HAS NO Q_OBJECT, ON PURPOSE. A Qt signal would need moc to process this .cpp, and AUTOMOC's handling of
-// a Q_OBJECT in a .cpp is a build-order dependency this pane does not need; a std::function carries the one
-// notification a knob has.
-class Knob : public QWidget {
- public:
-  using Changed = std::function<void(int)>;
-
-  Knob(const Theme& theme, int maximum, Changed changed, QWidget* parent)
-      : QWidget(parent), theme_(theme), max_(std::max(1, maximum)), changed_(std::move(changed)) {
-    setFixedSize(kKnobSize, kKnobSize);
-    // A vertical drag is the gesture, so the pointer says so: a knob that looks clickable is a knob nobody
-    // tries to drag.
-    setCursor(Qt::SizeVerCursor);
-    setFocusPolicy(Qt::StrongFocus);
-  }
-
-  [[nodiscard]] int value() const { return value_; }
-  [[nodiscard]] int maximum() const { return max_; }
-
-  // SILENT: used when the pane is POPULATING the controls from the model. The pane guards its own writes with
-  // `loading_` as well — a knob that reported a change it was merely displaying would mark the bank dirty.
-  void setValue(int value) {
-    const int clamped = std::clamp(value, 0, max_);
-    if (clamped == value_) return;
-    value_ = clamped;
-    update();
-  }
-
-  void setTheme(const Theme& theme) {
-    theme_ = theme;
-    update();
-  }
-
- protected:
-  void paintEvent(QPaintEvent* event) override {
-    Q_UNUSED(event);
-    QPainter p(this);
-    p.setRenderHint(QPainter::Antialiasing, true);
-
-    const QRectF outer = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
-    const double fraction = static_cast<double>(value_) / static_cast<double>(max_);
-
-    // The unfilled track, then the value arc over it: the arc is how a knob is read at a glance, and the
-    // pointer is how it is read exactly.
-    p.setPen(QPen(theme_.gridLine, 3, Qt::SolidLine, Qt::FlatCap));
-    p.drawArc(outer, static_cast<int>(kStartDegrees * 16),
-              static_cast<int>(-kSweepDegrees * 16));
-    if (value_ > 0) {
-      p.setPen(QPen(theme_.accentHover, 3, Qt::SolidLine, Qt::FlatCap));
-      p.drawArc(outer, static_cast<int>(kStartDegrees * 16),
-                static_cast<int>(-kSweepDegrees * fraction * 16));
-    }
-
-    // The body: a raised disc, so the control reads as something to grab rather than as a hole.
-    const QRectF body = outer.adjusted(5.0, 5.0, -5.0, -5.0);
-    p.setPen(QPen(theme_.borderStrong, 1));
-    p.setBrush(theme_.panelAltBg);
-    p.drawEllipse(body);
-
-    // The pointer, at the same angle the arc ended at. It occupies the OUTER HALF of the body only, so the
-    // value printed in the centre stays clear of it at every angle — drawn from the centre outward, the
-    // number and the pointer crossed each other at the ends of the range.
-    const double radians = (kStartDegrees - kSweepDegrees * fraction) * kPi / 180.0;
-    const QPointF centre = body.center();
-    const double radius = body.width() / 2.0 - 2.0;
-    p.setPen(QPen(theme_.textPrimary, 2));
-    p.drawLine(QPointF(centre.x() + radius * 0.45 * std::cos(radians),
-                       centre.y() - radius * 0.45 * std::sin(radians)),
-               QPointF(centre.x() + radius * std::cos(radians),
-                       centre.y() - radius * std::sin(radians)));
-
-    // THE VALUE, INSIDE THE KNOB. Eight numbers that a reader has to compare; a knob without its value on it
-    // is a knob you have to drag to find out about.
-    p.setPen(theme_.textPrimary);
-    p.setFont(theme_.uiFont(-3, true));
-    p.drawText(QRectF(body.left(), centre.y() + 2.0, body.width(), 10.0),
-               Qt::AlignHCenter | Qt::AlignTop, QString::number(value_));
-  }
-
-  void mousePressEvent(QMouseEvent* event) override {
-    if (event->button() != Qt::LeftButton) {
-      QWidget::mousePressEvent(event);
-      return;
-    }
-    dragFromY_ = event->position().toPoint().y();
-    dragFromValue_ = value_;
-    dragging_ = true;
-    event->accept();
-  }
-
-  void mouseMoveEvent(QMouseEvent* event) override {
-    if (!dragging_) {
-      QWidget::mouseMoveEvent(event);
-      return;
-    }
-    // DRAG UP TO TURN UP, at a rate that makes the WHOLE RANGE reachable in about a hundred pixels whatever
-    // the field's width is: a 7-bit rate and a 1-bit mode cannot share one pixels-per-unit constant, and a
-    // mode that toggled on a 1px twitch would be unusable.
-    const int pixelsPerUnit = std::max(1, 100 / max_);
-    const int dy = dragFromY_ - event->position().toPoint().y();
-    applyUserValue(dragFromValue_ + dy / pixelsPerUnit);
-    event->accept();
-  }
-
-  void mouseReleaseEvent(QMouseEvent* event) override {
-    dragging_ = false;
-    QWidget::mouseReleaseEvent(event);
-  }
-
-  void wheelEvent(QWheelEvent* event) override {
-    const int notches = event->angleDelta().y() / 120;
-    if (notches == 0) {
-      QWidget::wheelEvent(event);
-      return;
-    }
-    // Accepted, so the wheel turns the knob instead of scrolling the pane it lives in.
-    applyUserValue(value_ + (notches > 0 ? 1 : -1));
-    event->accept();
-  }
-
-  void mouseDoubleClickEvent(QMouseEvent* event) override {
-    if (event->button() != Qt::LeftButton) {
-      QWidget::mouseDoubleClickEvent(event);
-      return;
-    }
-    beginTyping();
-    event->accept();
-  }
-
- private:
-  void applyUserValue(int value) {
-    const int clamped = std::clamp(value, 0, max_);
-    if (clamped == value_) return;
-    value_ = clamped;
-    update();
-    if (changed_) changed_(value_);
-  }
-
-  // "or click it and type a number" — the other half of `instrument.knob.hint`. A field over the knob rather
-  // than a dialog: a modal for one integer costs the user a window, and the value belongs where the knob is.
-  void beginTyping() {
-    if (editor_ == nullptr) {
-      editor_ = new QLineEdit(this);
-      editor_->setObjectName(QStringLiteral("envelopeKnobEditor"));
-      editor_->setAlignment(Qt::AlignCenter);
-      editor_->setFont(theme_.uiFont(-2));
-      connect(editor_, &QLineEdit::editingFinished, editor_, [this]() { commitTyping(); });
-    }
-    editor_->setGeometry(rect().adjusted(1, 1, -1, -1));
-    editor_->setText(QString::number(value_));
-    editor_->show();
-    editor_->selectAll();
-    editor_->setFocus();
-  }
-
-  void commitTyping() {
-    // Guarded: hiding the editor takes the focus away from it, which emits `editingFinished` again — a
-    // re-entrancy that would apply the value twice and, worse, read a text the user never typed.
-    if (committing_ || editor_ == nullptr || !editor_->isVisible()) return;
-    committing_ = true;
-    bool ok = false;
-    const int typed = editor_->text().toInt(&ok);
-    editor_->hide();
-    if (ok) applyUserValue(typed);
-    committing_ = false;
-    setFocus();
-  }
-
-  Theme theme_ = Theme::dark();
-  int max_ = 1;
-  int value_ = 0;
-  Changed changed_;
-  bool dragging_ = false;
-  int dragFromY_ = 0;
-  int dragFromValue_ = 0;
-  bool committing_ = false;
-  QLineEdit* editor_ = nullptr;
-};
+// The knobs themselves live in ui/knob.cpp now — the same class and painting the arrangement's pan pot
+// uses, extracted so the two panes draw one control rather than two opinions about one.
 
 EnvelopePane::EnvelopePane(const Theme& theme, QWidget* parent) : QWidget(parent) {
   theme_ = theme;
@@ -418,7 +225,7 @@ void EnvelopePane::setTheme(const Theme& theme) {
   //
   // The only QLineEdit left is the knob's type-a-number field, and it is styled here by object name so the
   // application's border cannot draw a square over a knob either.
-  setStyleSheet(QStringLiteral("QLabel { color: %1; }"
+  setStyleSheet(QStringLiteral("QLabel { background: transparent; color: %1; }"
                                "QLineEdit#envelopeKnobEditor { background: %2; color: %3;"
                                " border: 1px solid %4; border-radius: 0px; padding: 0px; }")
                     .arg(theme_.textDim.name(), theme_.panelAltBg.name(),

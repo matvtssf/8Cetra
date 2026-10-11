@@ -148,4 +148,20 @@ struct Program {
 
 [[nodiscard]] Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst);
 
+// A SELF-CONTAINED PSF1, built from a flattened chain and an image.
+//
+// WHY THIS IS NOT JUST "SERIALIZE THE CHAIN". A `.minipsf` is an overlay: it carries its sequence and
+// names its driver and sample bank through `_lib`, so it only plays beside the `.psflib` it came from.
+// Merging the chain's texts into ONE program (and dropping every `_lib` tag) makes a file that carries
+// its driver AND its bank, which is what an export has to do the moment the bank is not the one the
+// library holds - the FF4 import's replaced bank is exactly that case.
+//
+// `song` supplies what belongs to the song's own container (version, reserved bytes, tags);
+// `library` supplies the PS-X EXE header fields, because the entry point lives in the base member, not
+// the overlay; `image` is the flattened (and, by the caller, possibly rewritten) program text, loaded
+// at `flat.loadVma`. Every `_lib` tag is removed and `_selfcontained=1` added, which is what
+// `psf_selfcontained.py` does on disk and what the player's own loader skips a library for.
+[[nodiscard]] Result<Psf> makeSelfContained(const Psf& song, const Psf& library, const Program& flat,
+                                            const std::vector<std::uint8_t>& image);
+
 }  // namespace akseq::psf

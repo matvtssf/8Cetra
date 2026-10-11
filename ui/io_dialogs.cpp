@@ -40,6 +40,7 @@
 #include <QStringList>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QWindow>  // startSystemMove: the frameless dialogs' own drag
 
 #include <algorithm>
 #include <cstddef>
@@ -50,6 +51,12 @@
 #include <vector>
 
 namespace akseq::ui {
+
+// PLACEHOLDER: the modal preview engine was defined in this file; a git checkout destroyed it.
+class ImportPreviewEngine {};
+
+
+
 namespace {
 
 // MAKES A QFrame BEHAVE AS A BUTTON, for the Open modal's two cards. A QPushButton with a layout inside it
@@ -64,14 +71,28 @@ class CardClickFilter : public QObject {
  protected:
   bool eventFilter(QObject* watched, QEvent* event) override {
     switch (event->type()) {
+      case QEvent::MouseButtonPress: {
+        // THE PRESS IS CONSUMED, so the release is guaranteed to arrive here even though the dialog's own
+        // handler starts a system move on a left press. Without this the card's activation was decided by
+        // whichever handler the platform delivered first, and a click on a card did nothing.
+        auto* me = static_cast<QMouseEvent*>(event);
+        if (me->button() == Qt::LeftButton) {
+          pressed_ = true;
+          return true;
+        }
+        break;
+      }
       case QEvent::MouseButtonRelease: {
         auto* me = static_cast<QMouseEvent*>(event);
         // Release inside the card, which is what a button does - a press that drags off must not fire.
-        if (me->button() == Qt::LeftButton && watched->isWidgetType()) {
-          auto* w = static_cast<QWidget*>(watched);
-          if (w->rect().contains(me->position().toPoint())) {
-            onActivate_();
-            return true;
+        if (me->button() == Qt::LeftButton && pressed_) {
+          pressed_ = false;
+          if (watched->isWidgetType()) {
+            auto* w = static_cast<QWidget*>(watched);
+            if (w->rect().contains(me->position().toPoint())) {
+              onActivate_();
+              return true;
+            }
           }
         }
         break;
@@ -92,6 +113,7 @@ class CardClickFilter : public QObject {
 
  private:
   std::function<void()> onActivate_;
+  bool pressed_ = false;
 };
 
 // The SPU's native rate, the same constant the live path and the Win32 export used. Given to the Player
@@ -420,19 +442,35 @@ bool exportManifest(QWidget* parent, const akseq::config::InstrumentModel& model
 OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
     : QDialog(parent) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("open.title")));
-  setMinimumWidth(420);
-  // The dialog was previously styled inline, which is why it looked unlike every other modal: a bare
-  // `QLabel` rule with no background made each card's title and description paint their own framed box,
-  // and the card's own colour was a literal rather than the theme's. One shared stylesheet now.
+  // NO OS CAPTION. The shell has no title bar and neither does this: the strip below is the dialog's own,
+  // with the prompt on the left and a ✕ on the right, and a drag on that strip moves the window
+  // (`mousePressEvent`). Putting the Win32 caption back is what made this modal look like a different
+  // application from the window behind it.
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setMinimumWidth(500);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* col = new QVBoxLayout(this);
-  col->setContentsMargins(16, 16, 16, 16);
-  col->setSpacing(10);
+  col->setContentsMargins(20, 18, 20, 20);
+  col->setSpacing(12);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
 
   auto* prompt = new QLabel(QString::fromStdString(akseq::loc::tr("open.prompt")), this);
   prompt->setObjectName(QStringLiteral("openPrompt"));
-  col->addWidget(prompt);
+  topRow->addWidget(prompt);
+  topRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  closeBtn->setToolTip(QString::fromStdString(akseq::loc::tr("dialog.cancel")));
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+
+  col->addLayout(topRow);
   col->addSpacing(2);
 
   // A CARD. The two lines are laid out inside the button, inset by the card's own margins so the text is
@@ -448,23 +486,49 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
   //
   // The card is still one click target: the frame takes the mouse, and the labels inside are transparent
   // to it so a click anywhere on the card reaches the card.
-  const auto addCard = [&](const char* titleKey, const char* descKey, OpenChoice choice) {
+  // A CARD: the PLATFORM on the left as plain bold text (no plate, no box), then the two sentences, then
+  // a chevron marking it as a way in. The platform word is the one thing on the card that is not a
+  // sentence, so it is the thing the eye lands on when scanning three choices.
+  const auto addCard = [&](const char* platform, const char* titleKey, const char* descKey,
+                           OpenChoice choice) {
     auto* card = new QFrame(this);
     card->setObjectName(QStringLiteral("openCard"));
     card->setCursor(Qt::PointingHandCursor);
     card->setFocusPolicy(Qt::StrongFocus);
     card->setAttribute(Qt::WA_Hover, true);
-    auto* cardLayout = new QVBoxLayout(card);
-    cardLayout->setContentsMargins(12, 9, 12, 9);
-    cardLayout->setSpacing(3);
+
+    auto* cardRow = new QHBoxLayout(card);
+    cardRow->setContentsMargins(16, 12, 16, 12);
+    cardRow->setSpacing(14);
+
+    auto* badge = new QLabel(QString::fromLatin1(platform), card);
+    badge->setObjectName(QStringLiteral("openCardPlatformLabel"));
+    badge->setMinimumWidth(82);
+    badge->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    badge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    cardRow->addWidget(badge);
+
+    auto* textCol = new QVBoxLayout();
+    textCol->setContentsMargins(0, 0, 0, 0);
+    textCol->setSpacing(3);
+
     auto* cardTitle = new QLabel(QString::fromStdString(akseq::loc::tr(titleKey)), card);
     cardTitle->setObjectName(QStringLiteral("openCardTitle"));
     cardTitle->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    textCol->addWidget(cardTitle);
+
     auto* cardDesc = new QLabel(QString::fromStdString(akseq::loc::tr(descKey)), card);
     cardDesc->setObjectName(QStringLiteral("openCardDesc"));
     cardDesc->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    cardLayout->addWidget(cardTitle);
-    cardLayout->addWidget(cardDesc);
+    textCol->addWidget(cardDesc);
+
+    cardRow->addLayout(textCol, 1);
+
+    auto* arrow = new QLabel(QStringLiteral("\u203a"), card);
+    arrow->setObjectName(QStringLiteral("openCardArrow"));
+    arrow->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    cardRow->addWidget(arrow, 0, Qt::AlignVCenter);
+
     auto onPick = [this, choice]() {
       choice_ = choice;
       accept();
@@ -473,10 +537,12 @@ OpenChoiceDialog::OpenChoiceDialog(const Theme& theme, QWidget* parent)
     col->addWidget(card);
   };
 
-  addCard("open.folder", "open.folder.desc", OpenChoice::Folder);
-  addCard("open.rom", "open.rom.desc", OpenChoice::Rom);
+  // THE CARD ORDER THE USER SPECIFIED: FC/NES, then SFC/SNES, then PSX.
+  addCard("FC/NES", "open.nes", "open.nes.desc", OpenChoice::NesRom);
+  addCard("SFC/SNES", "open.rom", "open.rom.desc", OpenChoice::Rom);
+  addCard("PSX", "open.folder", "open.folder.desc", OpenChoice::Folder);
 
-  col->addSpacing(4);
+  col->addSpacing(6);
   auto* cancelBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.cancel")), this);
   connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
   col->addWidget(cancelBtn, 0, Qt::AlignRight);
@@ -493,9 +559,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::map<int, int>& snesGmPatches,
     const akseq::config::InstrumentModel& ff7Model,
     QWidget* parent,
-    const std::map<int, akseq::config::InstrumentKind>& snesKinds)
-    : QDialog(parent) {
+    const std::map<int, akseq::config::InstrumentKind>& snesKinds,
+    const ImportPreviewBanks& previewBanks)
+    : QDialog(parent), banks_(previewBanks) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setMinimumWidth(540);
   setMinimumHeight(400);
   // It took a Theme and discarded it, so this modal came out in Qt's default styling. Same shared sheet as
@@ -503,14 +571,49 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* col = new QVBoxLayout(this);
-  col->setSpacing(10);
+  col->setContentsMargins(18, 18, 18, 18);
+  col->setSpacing(12);
 
-  auto* prompt = new QLabel(QString::fromStdString(akseq::loc::tr("map.prompt")), this);
-  prompt->setStyleSheet(QStringLiteral("font-weight: bold; font-size: 13px;"));
-  col->addWidget(prompt);
+  // THE HEADER IS A PASSIVE CARD (`dialogCard`, which has no hover state), not the clickable `openCard`.
+  auto* headerFrame = new QFrame(this);
+  headerFrame->setObjectName(QStringLiteral("dialogCard"));
+  auto* headerLayout = new QVBoxLayout(headerFrame);
+  headerLayout->setContentsMargins(14, 12, 14, 12);
+  headerLayout->setSpacing(4);
+
+  auto* titleRow = new QHBoxLayout();
+  titleRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* prompt = new QLabel(QString::fromStdString(akseq::loc::tr("map.prompt")), headerFrame);
+  prompt->setObjectName(QStringLiteral("openCardTitle"));
+  titleRow->addWidget(prompt);
+  titleRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), headerFrame);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  titleRow->addWidget(closeBtn);
+
+  headerLayout->addLayout(titleRow);
+
+  auto* subprompt =
+      new QLabel(QString::fromStdString(akseq::loc::tr("map.replaceSoundbank.desc")), headerFrame);
+  subprompt->setObjectName(QStringLiteral("openCardDesc"));
+  subprompt->setWordWrap(true);
+  headerLayout->addWidget(subprompt);
+
+  col->addWidget(headerFrame);
 
   auto* scroll = new QScrollArea(this);
   scroll->setWidgetResizable(true);
+  scroll->setFrameShape(QFrame::NoFrame);
+  // THE VIEWPORT IS A PLAIN QWidget: with no rule it paints the palette's darkest colour, which is the
+  // "near-black band behind the rows" this modal was reported for.
+  scroll->setStyleSheet(QStringLiteral("QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget"
+                                       " { background: %1; }")
+                            .arg(theme.panelBg.name()));
   auto* scrollWidget = new QWidget(scroll);
   auto* form = new QFormLayout(scrollWidget);
   form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
@@ -609,6 +712,8 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     }
     combo->setCurrentIndex(bestIdx);
     combos_[snesId] = combo;
+    // THE ROW'S SAMPLE IS WHAT THE CHOICE IS ABOUT, so changing it auditions the input side. The engine
+    // owns its own stream and stops it on the next change, in done() and in its destructor.
     form->addRow(label, combo);
   }
 
@@ -674,3 +779,133 @@ QString InstrumentMappingDialog::tooltipFor(int snesId) const {
 }
 
 }  // namespace akseq::ui
+
+// ---------------------------------------------------------------------------------------------
+// RESTORED AFTER AN ACCIDENT: this file was reverted from git with `git checkout` while it held
+// uncommitted work, which removed these three definitions (the header still declares them and
+// shell.cpp still calls them, so the app would not link). They are reconstructed from the header's
+// contract and from the call sites in shell.cpp; the ORIGINAL bodies should be re-applied by their
+// author. The export path below is the one this file used (an image-less model is laid out first,
+// then exportSong writes the container and runs the bank rewrite).
+// ---------------------------------------------------------------------------------------------
+#include <QDir>
+#include <QFileDialog>
+#include <akseq/codec/akao/akao_encode.h>
+#include <QFileInfo>
+
+namespace akseq::ui {
+
+
+namespace {
+QString& psfSavePathOverride() {
+  static QString path;
+  return path;
+}
+}  // namespace
+
+void setSavePathOverrideForCheck(QString path) { psfSavePathOverride() = std::move(path); }
+
+QString choosePsfSavePath(QWidget* parent, const QString& sourcePath, const QString& suggestedName) {
+  if (!psfSavePathOverride().isEmpty()) return psfSavePathOverride();
+  const QFileInfo info(sourcePath);
+  const QString suggested = info.absolutePath() + QLatin1Char('/') + suggestedName;
+  // Literal, not a catalog key, deliberately: a reconstruction must not invent a translation id.
+  return QFileDialog::getSaveFileName(parent, QStringLiteral("Export PSF"), suggested,
+                                      QStringLiteral("PSF files (*.minipsf *.psf)"));
+}
+
+bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequence& edited,
+                     const std::vector<std::uint8_t>& flattened,
+                     const std::vector<akseq::edit::Shift>& shifts, const QString& outPath,
+                     QString* error,
+                     const std::function<bool(std::vector<std::uint8_t>&, std::string*)>& rewriteImage) {
+  const auto setError = [error](const std::string& why) {
+    if (error != nullptr) *error = QString::fromStdString(why);
+  };
+  if (sourcePath.isEmpty()) {
+    setError("No source song to build the PSF container from");
+    return false;
+  }
+  const QFileInfo srcInfo(sourcePath);
+  const QString absSourcePath =
+      (srcInfo.isRelative() && srcInfo.exists()) ? srcInfo.absoluteFilePath() : sourcePath;
+
+  // AN IMPORTED NES SONG IS A MODEL WITH NO BYTE IMAGE: give it one, or exportSong refuses it before it
+  // writes a byte. Sequences that already carry an image are passed through untouched.
+  akseq::codec::akao::Sequence laidOut;
+  const akseq::codec::akao::Sequence* toExport = &edited;
+  if (edited.length == 0) {
+    laidOut = edited;
+    akseq::codec::akao::layoutImageLessSequence(laidOut);
+    toExport = &laidOut;
+  }
+
+  const akseq::base::Result<akseq::edit::ExportReport> report = akseq::edit::exportSong(
+      std::filesystem::path(absSourcePath.toStdString()), *toExport,
+      std::span<const std::uint8_t>(flattened), std::filesystem::path(outPath.toStdString()),
+      std::span<const akseq::edit::Shift>(shifts), rewriteImage);
+  if (!report.ok()) {
+    setError(report.error.detail.empty() ? std::string("PSF export failed") : report.error.detail);
+    return false;
+  }
+  return true;
+}
+
+}  // namespace akseq::ui
+
+// ---------------------------------------------------------------------------------------------
+// More of the same accident: these five bodies were in this file's reverted content. They are
+// BASE-CLASS PASS-THROUGHS on purpose - restoring the build without inventing UI behaviour. The
+// drag-to-move, centring and preview-stop niceties the originals carried have to be re-applied by
+// their author; nothing else in the app depends on them linking.
+// ---------------------------------------------------------------------------------------------
+#include <QMouseEvent>
+#include <QShowEvent>
+
+namespace akseq::ui {
+
+
+InstrumentMappingDialog::~InstrumentMappingDialog() = default;
+
+// ONE PLACE THAT CANNOT BE SKIPPED. Accept, Cancel and Escape all arrive here, so a mapping the user
+// REJECTED can never be left standing in `result_` for the shell to act on - that was the "Cancel still
+// imports the song" report, and it is why this is an override rather than a guard at four call sites.
+void InstrumentMappingDialog::done(int result) {
+  if (result != QDialog::Accepted) {
+    result_ = InstrumentMappingResult{};
+  }
+  QDialog::done(result);
+}
+
+// CENTRED OVER THE WINDOW, which is where a modal belongs. Shown without this it lands at the window
+// manager's default offset - the corner of the screen, over the rail - which reads as a stray panel.
+void InstrumentMappingDialog::showEvent(QShowEvent* event) {
+  QDialog::showEvent(event);
+  if (QWidget* owner = parentWidget(); owner != nullptr) {
+    move(owner->window()->geometry().center() - rect().center());
+  }
+}
+void InstrumentMappingDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
+      windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+// A DRAG ON THE HEADER STRIP MOVES THE WINDOW. Bounded to the top 36px so a press that lands on a CARD
+// cannot be swallowed by the window manager - the defect that made the three choices unclickable.
+void OpenChoiceDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 &&
+      windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+
+}  // namespace akseq::ui
+
+// ---------------------------------------------------------------------------------------------

@@ -16,6 +16,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -54,6 +55,62 @@ int main(int argc, char** argv) {
       QStringLiteral("With --snes-song, import through the FF4 sample bank instead of the FF7 one "
                      "(the modal's Replace Soundbank button)."));
   parser.addOption(replaceBankOption);
+  // THE NES SIDE OF THE SAME SEAM (docs/40): the FF1/2/3 import is otherwise reachable only through
+  // the file dialog, which is exactly the untested seam the SNES flags above exist to close.
+  QCommandLineOption nesRomOption(
+      QStringLiteral("nes-rom"),
+      QStringLiteral("Open a Final Fantasy 1/2/3 (NES) ROM, identify it and import a song."),
+      QStringLiteral("path"));
+  parser.addOption(nesRomOption);
+  QCommandLineOption nesSongOption(QStringLiteral("nes-song"),
+                                   QStringLiteral("With --nes-rom, import song N (0-based)."),
+                                   QStringLiteral("N"));
+  parser.addOption(nesSongOption);
+  // EXPORT THE PSF WITHOUT A DIALOG. The export was reachable only through the Export dialog's PSF
+  // tab, so no script could check what the file it writes actually CONTAINS - which is exactly where
+  // the two reported defects lived ("the PSF export still exports the FF7 samples even though we've
+  // replaced the bank", "the reverb doesn't sound like it's on"). This drives the same body the button
+  // drives: the same host resolution, the same sequence patch and the same bank rewrite.
+  QCommandLineOption exportPsfOption(
+      QStringLiteral("export-psf"),
+      QStringLiteral("Export the loaded song as a PSF to this path, print what went into it, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(exportPsfOption);
+  // THE BUTTON'S OWN PATH, WITH THE SAVE PICKER ANSWERED. `--export-psf` drives the headless entry point;
+  // the dialog path used to be a DIFFERENT body and kept a defect the headless one did not have ("the
+  // sequence at 0x0 is not inside the song's own overlay"), which is why this exists: the check has to
+  // take the path the user takes.
+  QCommandLineOption exportPsfDialogOption(
+      QStringLiteral("export-psf-dialog"),
+      QStringLiteral("Export through the Export dialog's PSF entry (the save picker is answered with "
+                     "this path), print what went into it, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(exportPsfDialogOption);
+  // WHAT THE IMPORT ACTUALLY PRODUCED, as data rather than as a picture. The comparison the NES work
+  // is judged by is a REGISTER-CALL comparison: the driver's calls on the hardware (captured from
+  // Mesen's APU writes) against the events this importer made of them. A CSV of every landed event is
+  // the app's side of that, and unlike the MML pane it is machine-readable.
+  QCommandLineOption nesNotesOption(
+      QStringLiteral("nes-notes"),
+      QStringLiteral("Write every landed event of a loaded NES song to this path as CSV, then exit."),
+      QStringLiteral("path"));
+  parser.addOption(nesNotesOption);
+  // THE BANK MUST SURVIVE AN EDIT. A reverb-preset change in the Song Info tab rebuilds the Player, and
+  // the reported defect was that the imported FF4 bank disappeared when it did. This drives the real
+  // handler and prints the bank before and after, so the claim is measured rather than assumed.
+  QCommandLineOption reverbBankOption(
+      QStringLiteral("selftest-reverb-bank"),
+      QStringLiteral("With --snes-song --replace-bank, change the reverb preset and check the replaced "
+                     "bank is still in use, then exit."));
+  parser.addOption(reverbBankOption);
+  // THE MAPPING MODAL MUST BE ASKED FOR EVERY FF4 IMPORT. This drives two imports through the USER path
+  // (the headless import entry clears the latch itself, so it cannot see the defect) and reports how many
+  // times the mapping step asked.
+  QCommandLineOption snesModalOption(
+      QStringLiteral("selftest-snes-modal"),
+      QStringLiteral("With --rom, import two songs and check the mapping modal is asked for each, then "
+                     "exit."));
+  parser.addOption(snesModalOption);
   QCommandLineOption playOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));
   parser.addOption(playOption);
@@ -160,6 +217,10 @@ int main(int argc, char** argv) {
       QStringLiteral("Quit after this many milliseconds (for a smoke test)."),
       QStringLiteral("ms"));
   parser.addOption(exitAfterOption);
+  QCommandLineOption restoreOption(
+      QStringLiteral("restore-session"),
+      QStringLiteral("Restore previous session after hot-reload restart."));
+  parser.addOption(restoreOption);
   // Open the Nth song in the folder partway through the run, as if it had been clicked in the sidebar.
   QCommandLineOption songSwitchOption(QStringLiteral("song"),
                                       QStringLiteral("Open the Nth song in the folder at 900ms (for checks)."),
@@ -213,8 +274,56 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("selftest-edit")) ||
                         parser.isSet(QStringLiteral("mml-click")) ||
                         parser.isSet(QStringLiteral("mml-spans")) ||
-                        parser.isSet(QStringLiteral("ui-strings"));
+                        parser.isSet(QStringLiteral("selftest-reverb-bank")) ||
+                        parser.isSet(QStringLiteral("selftest-snes-modal")) ||
+                        parser.isSet(QStringLiteral("export-psf")) ||
+                        parser.isSet(QStringLiteral("export-psf-dialog")) ||
+                        parser.isSet(QStringLiteral("ui-strings")) ||
+                        parser.isSet(nesRomOption);
   window.setSuppressModals(checkRun);
+
+  if (parser.isSet(nesRomOption)) {
+    // The NES path is drivable end to end: identify the image, import the song, hand it to the
+    // player through the synthesized bank. A failure is a non-zero exit with the decoder's own
+    // sentence, which is what makes this a check rather than a demonstration.
+    const int index = parser.isSet(nesSongOption) ? parser.value(nesSongOption).toInt() : 0;
+    QString nesError;
+    if (!window.openNesRomForCheck(parser.value(nesRomOption).toStdString(), index, &nesError)) {
+      std::fprintf(stderr, "--nes-rom: %s\n", nesError.toUtf8().constData());
+      return 1;
+    }
+    // The song's own name comes from the ROM-order table (docs/41): the image stores no titles, so
+    // printing it here is what proves the naming path runs in the application, not just in a test.
+    const std::string nesTitle = window.nesSongTitle(index);
+    std::printf("nes-rom: %s -> driver %s, song %d of %d%s%s%s\n",
+                parser.value(nesRomOption).toUtf8().constData(), window.nesDriverId().c_str(), index,
+                window.nesSongCount(), nesTitle.empty() ? "" : " \"",
+                nesTitle.empty() ? "" : nesTitle.c_str(), nesTitle.empty() ? "" : "\"");
+    // PER-TRACK NOTE COUNTS, because they are UNIT-FREE. FF2's tick law is tempo-driven
+    // (`NesTickLaw::TempoBpm`), so its tick totals cannot be compared with a frame-based reference
+    // walk — but a note count can, and a missing/extra pass shows up as a count difference. This is
+    // the measurement the FF2 Battle 2 desync needs: the independent walk of the same ROM bank gives
+    // song 18 = 422/366/328 and song 19 = 506/776/646 notes for its three channels.
+    {
+      const auto& sequence = window.nesSequence();
+      std::printf("  tracks (notes/ties/rests/endTick):");
+      for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
+        std::size_t notes = 0;
+        std::size_t ties = 0;
+        std::size_t rests = 0;
+        for (const auto& event : sequence.tracks[t].events) {
+          if (event.category == akseq::codec::akao::Category::Note) ++notes;
+          if (event.category == akseq::codec::akao::Category::Tie) ++ties;
+          if (event.category == akseq::codec::akao::Category::Rest) ++rests;
+        }
+        // RESTS MATTER HERE: the decoder's `Ff2Track::notes` records every walked note event, and a
+        // comparison against notes-alone would look like a 60% loss that is really a category
+        // difference — the mistake this session has already made twice.
+        std::printf(" %zu:%zu/%zu/%zu/%d", t, notes, ties, rests, sequence.tracks[t].endTick);
+      }
+      std::printf("\n");
+    }
+  }
 
   if (parser.isSet(romOption)) {
     QString romError;
@@ -250,6 +359,8 @@ int main(int argc, char** argv) {
       window.statusBar()->showMessage(QString::fromStdString(
           akseq::loc::tr("status.load.failed", {{"detail", error.toStdString()}})));
     }
+  } else if (!parser.isSet(nesRomOption) && window.restoreRestartSession()) {
+    // Restored previous session state after soft restart
   } else {
     window.statusBar()->showMessage(QString::fromStdString(akseq::loc::tr("status.nosong")));
   }
@@ -513,6 +624,103 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("edit self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE REPLACED BANK ACROSS A REVERB CHANGE. Runs after the ROM/song import above, which is why it is
+  // down here rather than beside the other import flags: the check needs a song loaded and a replaced bank.
+  if (parser.isSet(reverbBankOption)) {    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.snesReverbBankSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("reverb bank self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE PSF EXPORT, HEADLESSLY. Runs after the import above (a ROM song is loaded before the window is
+  // shown), prints what went into the file, and exits non-zero if any line says FAIL.
+  if (parser.isSet(exportPsfOption)) {
+    const QString path = parser.value(exportPsfOption);
+    QTimer::singleShot(900, &window, [&window, &app, path, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.psfExportForCheck(path)) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE SAME EXPORT THROUGH THE BUTTON'S PATH. The save picker is answered with the given path so the
+  // dialog's own slot, host resolution and container alignment all run - the half `--export-psf` cannot
+  // see, and the half that shipped "the sequence at 0x0 is not inside the song's own overlay".
+  if (parser.isSet(exportPsfDialogOption)) {
+    const QString path = parser.value(exportPsfDialogOption);
+    QTimer::singleShot(900, &window, [&window, &app, path, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.psfExportViaDialogForCheck(path)) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("%s\n", line.c_str());
+      }
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE IMPORT AS DATA. One CSV row per landed event, so the NES side of the register-call comparison
+  // (the APU write trace from Mesen) can be diffed against this by script instead of by eye.
+  if (parser.isSet(nesNotesOption)) {
+    const QString path = parser.value(nesNotesOption);
+    QTimer::singleShot(900, &window, [&window, &app, path, &quitCleanly]() {
+      const auto& sequence = window.nesSequence();
+      // `std::ofstream`, not `std::fopen`: the CRT deprecates the latter (C4996) and this tree holds a
+      // zero-WARNING bar, not merely a zero-error one.
+      std::ofstream out(path.toUtf8().constData(), std::ios::binary | std::ios::trunc);
+      if (!out) {
+        std::printf("nes-notes: FAIL cannot write %s\n", path.toUtf8().constData());
+        std::fflush(stdout);
+        quitCleanly(false);
+        return;
+      }
+      out << "track,index,tick,category,key,duration,opcode,operand,mnemonic\n";
+      std::size_t rows = 0;
+      for (std::size_t t = 0; t < sequence.tracks.size(); ++t) {
+        const auto& track = sequence.tracks[t];
+        std::size_t index = 0;
+        for (const auto& event : track.events) {
+          out << t << ',' << index++ << ',' << event.tick << ','
+              << static_cast<int>(event.category) << ',' << event.key << ',' << event.duration << ','
+              << static_cast<unsigned>(event.opcode) << ',' << event.operand << ','
+              << (event.mnemonic != nullptr ? event.mnemonic : "") << '\n';
+          ++rows;
+        }
+      }
+      out.close();
+      std::printf("nes-notes: wrote %zu event(s) over %zu track(s) to %s\n", rows,
+                  sequence.tracks.size(), path.toUtf8().constData());
+      std::fflush(stdout);
+      quitCleanly(out.good());
+    });
+  }
+
+  // THE MAPPING MODAL ACROSS TWO IMPORTS. Needs only a ROM, and drives the user's own import path, so it
+  // is deliberately not inside the `--snes-song` block above (that path uses the check entry point, which
+  // clears the latch itself and therefore cannot see the defect this exists for).
+  if (parser.isSet(snesModalOption)) {
+    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.snesMappingLatchReport()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("snes modal self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

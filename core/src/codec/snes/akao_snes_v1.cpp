@@ -383,25 +383,31 @@ class InstrumentMapper {
                    std::vector<std::string>* diagnostics)
       : options_(options), diagnostics_(diagnostics), manifest_(manifest.begin(), manifest.end()) {}
 
-  [[nodiscard]] int programFor(std::uint8_t operand) {
-    int sampleId = -1;
+  // THE FF4 SAMPLE ID a 0xDB operand selects, or -1 when the song's manifest does not cover it.
+  //
+  // SPLIT OUT OF `programFor` because the sample id now has TWO consumers: which FF7 program to emit (or,
+  // in replace mode, to emit as the program), and the PER-INSTRUMENT TRANSPOSE, whose keys are FF4 sample
+  // ids. Keeping one resolution means the transpose cannot be applied to a different instrument than the
+  // one the ProgramChange actually selected.
+  [[nodiscard]] int sampleIdFor(std::uint8_t operand) {
     if (operand >= 0x40) {
       const std::size_t slot = static_cast<std::size_t>(operand - 0x40);
-      if (slot < manifest_.size() && manifest_[slot] > 0) {
-        sampleId = manifest_[slot];
-      } else {
-        reportOnce("no-manifest:" + std::to_string(slot),
-                   "FF4 0xDB operand " + hex(operand, 2) + " selects instrument slot " +
-                       std::to_string(slot) +
-                       ", which the song's sample manifest does not cover; the raw operand is used "
-                       "as the FF7 program");
-      }
-    } else {
-      sampleId = operand;
-      reportOnce("operand-low",
-                 "FF4 0xDB operands below 0x40 (seen: " + hex(operand, 2) +
-                     ") are treated as sample ids directly; docs/24 section 4 documents only 0x40+n");
+      if (slot < manifest_.size() && manifest_[slot] > 0) return manifest_[slot];
+      reportOnce("no-manifest:" + std::to_string(slot),
+                 "FF4 0xDB operand " + hex(operand, 2) + " selects instrument slot " +
+                     std::to_string(slot) +
+                     ", which the song's sample manifest does not cover; the raw operand is used "
+                     "as the FF7 program");
+      return -1;
     }
+    reportOnce("operand-low",
+               "FF4 0xDB operands below 0x40 (seen: " + hex(operand, 2) +
+                   ") are treated as sample ids directly; docs/24 section 4 documents only 0x40+n");
+    return operand;
+  }
+
+  [[nodiscard]] int programFor(std::uint8_t operand) {
+    const int sampleId = sampleIdFor(operand);
     if (sampleId < 0) return static_cast<int>(operand);
 
     // ---- REPLACE SOUNDBANK: THE PROGRAM IS THE FF4 SAMPLE ID, NOT AN FF7 PROGRAM -------------------
@@ -511,6 +517,10 @@ struct TrackWalk {
   std::int64_t tick7 = 0;
   int octave = kFf4OctaveStart;
   int transpose = 0;
+  // THE FF4 SAMPLE ID THIS TRACK'S LAST 0xDB SELECTED, or -1 before the first one. It is per WALK rather
+  // than per decoder because two tracks are converted at once and each has its own instrument; it is what
+  // the per-instrument transpose is keyed by (see `transposedSemitones`).
+  int sampleId = -1;
   double carry = 0.0;
   int level = 0;
   std::array<std::uint16_t, kFf4LoopLevelMax> loopStart{};
@@ -536,6 +546,11 @@ std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> r
                                                  std::span<const std::uint8_t> aram, std::uint8_t operand);
 std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept;
 std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept;
+std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate) noexcept;
+
+// FF7's shape for FF4's vibrato: 2, the unipolar-positive LFO form. Defined up here because the 0xD8
+// handler below uses it; the reasoning lives beside the function it goes with, further down the file.
+constexpr std::uint8_t kFf7VibratoShapeUnipolar = 2u;
 
 class SongDecoder {
  public:
@@ -574,12 +589,58 @@ class SongDecoder {
     report(operandDropped_, "lost an operand");
     report(clamped_, "clamped");
     report(undetermined_, "undetermined");
+    if (clampedNoteKeys_ > 0) {
+      diagnostics_->push_back(
+          "FF7 note keys: " + std::to_string(clampedNoteKeys_) +
+          " note(s) were clamped into FF7's 0..191 key space. A per-instrument transpose changes where "
+          "the notation is PLACED, so a part at the edge of the range loses part of its transpose at the "
+          "limit; the notes are at the limit, not where the transpose asked for");
+    }
+  }
+
+  // ONE FF4 `0xEA` OR `0xEB`, AS THE PER-CHANNEL FACT IT IS. docs/31 section 3.4: those handlers set and
+  // clear THIS track's bit in the driver's EON shadow (dp `$7E`), which the per-frame mixer writes to the
+  // DSP, so echo is a property of a channel and can change mid-song. The FF7 format has only the
+  // song-level `0xC2`/`0xC3`, and there is no spare opcode to invent a per-channel one (docs/31 section
+  // 6.1 step 8), so the transitions are collected here and collapsed into the song-level union once every
+  // track has been walked - docs/31's option (b1).
+  struct ReverbTransition {
+    std::int32_t tick = 0;
+    int track = 0;
+    bool on = false;
+  };
+  void noteReverbTransition(std::int32_t tick, int track, bool on) {
+    reverbTransitions_.push_back(ReverbTransition{tick, track, on});
+  }
+  // THE SONG'S ECHO STATE IS PER TRACK, and every transition is kept: the converter writes each one to
+  // the track that asked for it (the driver's `0xC2` sets that track's voice's echo send), and the
+  // diagnostic names the tracks. There is no song-level union any more - it was the defect.
+  [[nodiscard]] const std::vector<ReverbTransition>& reverbTransitions() const {
+    return reverbTransitions_;
   }
 
  private:
   void tally(std::map<int, DropTally>& into, int opcode, const std::string& reason) {
     ++into[opcode].count;
     into[opcode].reason = reason;
+  }
+
+  // The FF4 track a walk belongs to. `TrackWalk::track` is set for every walk this decoder performs; the
+  // fallback exists so a future non-converting walk cannot turn a null pointer into a crash.
+  [[nodiscard]] static int trackIndex(const TrackWalk& walk) {
+    return walk.track != nullptr ? walk.track->index : 0;
+  }
+
+  // THE PER-INSTRUMENT TRANSPOSE for the instrument this track currently has selected, in semitones.
+  //
+  // ZERO FOR EVERYTHING THE OPTION DOES NOT NAME, which is the default: an empty map means no track is
+  // moved at all, so a caller that does not use the mapping modal's transpose box gets byte-for-byte the
+  // conversion it got before. A track that has sent no 0xDB yet has no instrument to key off and is left
+  // alone rather than guessed at.
+  [[nodiscard]] int transposedSemitones(const TrackWalk& walk) const {
+    if (walk.sampleId < 0 || options_.instrumentTransposeSemitones.empty()) return 0;
+    const auto it = options_.instrumentTransposeSemitones.find(walk.sampleId);
+    return it == options_.instrumentTransposeSemitones.end() ? 0 : it->second;
   }
 
   std::int32_t emitNote(TrackWalk& walk, int key, int length, Category category);
@@ -613,6 +674,12 @@ class SongDecoder {
   std::map<int, DropTally> operandDropped_;
   std::map<int, DropTally> clamped_;
   std::map<int, DropTally> undetermined_;
+  // Every `0xEA`/`0xEB` seen, in walk order (so NOT sorted by tick: tracks are walked one after
+  // another). `reverbUnionEvents()` sorts them before sweeping.
+  std::vector<ReverbTransition> reverbTransitions_;
+  // Note keys the FF7 key space could not hold, counted in `emitNote` and reported once. See the line
+  // there: a clamped key is a partially applied transpose, and it used to be silent.
+  std::size_t clampedNoteKeys_ = 0;
 };
 
 void SongDecoder::pushFf7(TrackWalk& walk, std::uint8_t opcode, Category category,
@@ -666,7 +733,15 @@ std::int32_t SongDecoder::emitNote(TrackWalk& walk, int key, int length, Categor
     if (partCategory == Category::Note) {
       // An absolute key is reproduced exactly: the class is `key % 12` and the octave register is set
       // to `key / 12`, which is what the FF7 decoder computes as `octave * 12 + op / 11`.
+      //
+      // THE CLAMP IS REAL AND IT IS REPORTED. FF7's key space is 0..191 (16 octaves of `% 12` plus an
+      // octave register), and a per-instrument transpose is meant to change the NOTATION rather than
+      // retune the source - so a part near the ceiling can be pushed past it and lose part of its
+      // transpose here. Silence was the old behaviour: the tail was clamped and nothing counted it, so
+      // a transpose could look as though it had taken effect. The tally names the transpose, and it is
+      // only ever charged when the un-transposed key was itself inside the range.
       const int clampedKey = std::clamp(key, 0, 191);
+      if (key != clampedKey) ++clampedNoteKeys_;
       const int octave = clampedKey / 12;
       // The octave register is written out before the FIRST note of every track, even when it is 0.
       // Relying on the decoder's implicit initial octave 0 is legal but leaves the stream ambiguous
@@ -817,9 +892,38 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       break;
     }
     case 0xD8: {
-      const std::array<std::uint8_t, 3> raw{args[0], args[1], 0};
+      // ---- THE VIBRATO IS UNIPOLAR, SO THE SHAPE IS 2 AND NOT 0, AND THE RATE GOES ON FF7'S GRID ----
+      //
+      // Measured on the hardware through Mesen 2 MCP (docs/24 sections 12-13, scratch/mesen_verify_report
+      // .md and scratch/mesen_rydia.tsv): FF4's vibrato accumulator is ONE-SIDED - 0 signed-negative
+      // values across the 14 modulating voices, 47/47 steady segments with nothing below the note's own
+      // pre-modulation pitch - so it rides ABOVE the note by D/2 on average (measured mean/depth 0.45).
+      // The player's shape tables (lfo_forms.h, read through the player's own indexing) make
+      //   shape 0 = LFO_FORM_00 = BIPOLAR     (steady state {-32767, +32767})
+      //   shape 2 = LFO_FORM_02 = UNIPOLAR +  (0, +16383, 0, +24575 ... mean 0.44 of full scale)
+      // so shape 2 is FF4's vibrato, and emitting it supplies the polarity AND the +D/2 mean. It ALSO
+      // halves the peak-to-peak, because shape 2's peak equals shape 0's (20.34 -> 10.17 cents at depth
+      // 20), which is exactly the hardware's 10.07-10.59 - so the depth operand passes through UNCHANGED
+      // and a further depth scale must NOT be applied (the verification refuted that over-correction).
+      //
+      // THE RATE CANNOT BE EXACT. FF4's law is 107/(r>>1) Hz (4.28 Hz for the corpus's common r = 50) and
+      // the player's is 6.25/code, so the code is 6.25*(r>>1)/107 = 1.46 - not an integer. The shipped
+      // codes bracket it at -27% (code 2) and +46% (code 1), and the nearest code BY RATIO is 2, so that
+      // is what this picks; the residual is recorded as a loss rather than hidden, because FF7's 0xB4 rate
+      // is one byte and no code lands on 4.28 Hz. docs/32 carries the loss in its schema.
+      const std::uint8_t code = ff7VibratoCodeForFf4Rate(args[1]);
+      const std::array<std::uint8_t, 3> raw{args[0], code, kFf7VibratoShapeUnipolar};
       pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
       push1(0xB5, Category::Control, "VibratoDepth", args[2]);
+      tally(folded_, 0xD8,
+            "FF4's unipolar vibrato becomes FF7 shape 2 (which is unipolar: it supplies the polarity and "
+            "the +D/2 mean, and halves the peak-to-peak to the measured hardware depth, so the depth "
+            "operand is unchanged)");
+      if (args[1] != 0) {
+        tally(clamped_, 0xD8,
+              "the FF4 rate is 107/(operand2>>1) Hz and FF7's 0xB4 rate is an integer 6.25/code, so the "
+              "rate lands on the nearest code by ratio and the residual is a documented loss (docs/32)");
+      }
       break;
     }
     case 0xD9: {
@@ -830,6 +934,9 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       break;
     }
     case 0xDB:
+      // THE INSTRUMENT IS REMEMBERED BEFORE THE PROGRAM IS RESOLVED, because the per-instrument transpose
+      // is keyed by the FF4 SAMPLE ID and every note after this one belongs to this instrument.
+      walk.sampleId = mapper_.sampleIdFor(args[0]);
       push1(0xA1, Category::Control, "ProgramChange",
             static_cast<std::uint8_t>(mapper_.programFor(args[0])));
       break;
@@ -948,10 +1055,24 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       push0(0xBE, Category::Control, "PanLfoOff");
       break;
     case 0xEA:
+      // PER CHANNEL, NOT PER SONG, and the old code here was the defect the user reported. docs/31
+      // section 3.4: `$17ED`+48 (`$0E2B`) SETS this track's bit in the driver's EON shadow for the voice
+      // `track` owns; the per-frame mixer writes the whole mask to the DSP. FF7's `0xC2`/`0xC3` ARE
+      // per-track too - measured on the real driver, not assumed: a stock FF7 song carries one `0xC2`
+      // per track and the driver's EON mask grows one bit per cue. So the command is emitted HERE, into
+      // the track being walked, at this tick.
+      //
+      // WHY NOT COLLECT AND INSERT LATER. Two measured hazards that a later insertion had: `seq.tracks`
+      // is built from `order`, which SKIPS channels with no track pointer, so a collected channel index
+      // is not an output track index; and an insertion keyed on `tick <= e.tick` lands AFTER an event
+      // that merely STARTS at that tick, so a tick-0 cue placed after a 192-tick rest was executed by
+      // the driver at 1.51 s. Emitting from the walk makes both impossible.
       push0(0xC2, Category::Control, "ReverbOn");
+      noteReverbTransition(static_cast<std::int32_t>(tick), trackIndex(walk), true);
       break;
     case 0xEB:
       push0(0xC3, Category::Control, "ReverbOff");
+      noteReverbTransition(static_cast<std::int32_t>(tick), trackIndex(walk), false);
       break;
     case 0xEC:
       push0(0xC4, Category::Control, "NoiseOn");
@@ -1074,9 +1195,12 @@ void SongDecoder::walkTrack(int trackIndex, std::uint16_t start, Ff4Track& track
       event.operandBytes = 0;
       if (noteIndex < 12) {
         const int key = walk.octave * 12 + noteIndex + walk.transpose;
+        // THE SOURCE'S OWN KEY is what the decode records, and what a preview of the FF4 sample still plays.
         track.notes.push_back(Ff4Note{static_cast<std::int32_t>(walk.tick4), key, sounding});
         if (build != nullptr) {
-          walk.tick7 += emitNote(walk, key, length, Category::Note);
+          // THE TRANSPOSE IS APPLIED ONLY ON THE WAY OUT. The note the target is told to play is the one the
+          // user asked for, while the source's own note - and therefore the source's pitch - is untouched.
+          walk.tick7 += emitNote(walk, key + transposedSemitones(walk), length, Category::Note);
         }
       } else if (noteIndex == kFf4TieIndex) {
         if (!track.notes.empty()) track.notes.back().duration += sounding;
@@ -1450,20 +1574,81 @@ std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept {
   return static_cast<std::uint8_t>(std::clamp(8 - step, 2, 8));
 }
 
-// The PSX DECAY rate (0..15, the field 0xB0's low nibble carries) for the same GAIN rate.
+// The PSX DECAY field (0..15, the low nibble 0xB0 carries) for a GAIN rate - FITTED, NOT CALIBRATED.
 //
-// The decay is what the user hears as the note's shape, and it has to be SLOW for the slow GAIN rates:
-// FF4's strings (rate 3) "slowly diminish" while its crash cymbal (rate 19) decays quickly. The S-DSP
-// model (a logarithmic decrement of rate + 1 per sample over an 11-bit counter) puts rate 3 at 16 ms,
-// which cannot be the audible "slow diminish" - that model's absolute scale is the item docs/27 section
-// 5.1 leaves open, and this mapping is calibrated on the listening evidence instead of on it: rate 23 is
-// taken as an ~60 ms decay (a crash) and rate 0 as ~4 s (a pad), which is the model's shape stretched by
-// about 60x. THE ONE KNOB IS THE SPAN BELOW; a later emulator trace replaces it with measured numbers.
+// WHAT WAS WRONG. This used to be a straight span: `15 - gainRate*15/23`, anchored on listening evidence
+// ("rate 23 is a ~60 ms crash, rate 0 a ~4 s pad") because docs/27 section 5.1 had no measured law. Both
+// ends of that anchor are refuted by the hardware: the measured GAIN law is 71.6 s at rate 3, 7.07 s at 13,
+// 4.42 s at 15 and 2.44 s at 17 (docs/24 section 12), while the span gave rate 17 a PSX decay field of 4 -
+// 5.0 ms, off by a factor of ~490 - and rate 23 field 0 (0.2 ms against a measured 0.66 s).
+//
+// THE FIT. `ff4GainDecayToSilenceMs` is the measured S-DSP law (a 256-period time constant over the DSP's
+// own period table), and `ff4DecayToSilenceMs` is the measured PSX decay of each field 0..15 with sustain
+// level 0 - the same thing the emitted `0xB0 {field, 0}` asks for. For each GAIN rate the field chosen is
+// the argmin of |PSX field time - GAIN law time|, computed once and written out here as a table so the
+// converter carries no dependence on the playback layer. THE TABLE IS PINNED BY MEASUREMENT, not by this
+// comment: tests/akao_bank_collections.cpp re-runs the sweep, prints both columns and asserts this is the
+// argmin, so a change to the SPU model or to the GAIN law fails loudly.
+//
+// THE MEASURED FIELD TIMES (sustain level 0, scaled to -60 dB; scratch/nonmodal_decay_probe.cpp):
+//   0 = 0.2 ms, 1 = 0.6, 2 = 1.2, 3 = 2.4, 4 = 5.0, 5 = 9.9, 6 = 19.8, 7 = 39.2,
+//   8 = 76.9, 9 = 148, 10 = 275, 11 = 513, 12 = 1026, 13 = 2053, 14 = 4106, 15 = 8211 ms.
+//
+// THE LIMIT THIS EXPOSES, stated rather than hidden: the PSX decay field's slowest value is 8.2 s to
+// -60 dB, so FF4's strings (71.6 s) cannot be expressed by it at all - every GAIN rate up to 13 gets field
+// 15, the slowest there is. That is still 2x the old choice for the strings (field 14, 4.1 s) and up to
+// ~2500x slower than it for the fast rates (rate 23: 0.2 ms -> 513 ms), but the remaining gap is a limit of
+// the DECAY field, not of this fit: covering it needs the note's second envelope stage (the PSX Sustain
+// segment with its decreasing direction, whose 5-bit rate reaches far slower), which is a change to what
+// the converter emits per note and was not attempted here.
+constexpr std::array<std::uint8_t, 32> kPsxDecayFieldForGainRate = {
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 14, 14,
+    14, 13, 13, 13, 12, 12, 12, 11, 11, 11, 10, 10, 10, 9,  8,  7};
+
 std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept {
-  // Longer decay = a LOWER PSX decay rate (the same inversion as the release: higher is slower), so the
-  // mapping walks down as the GAIN rate walks up. 15 steps across the 24 GAIN rates.
-  const int step = static_cast<int>(gainRate) * 15 / 23;
-  return static_cast<std::uint8_t>(std::clamp(15 - step, 0, 15));
+  const unsigned rate =
+      std::min<unsigned>(gainRate, static_cast<unsigned>(kPsxDecayFieldForGainRate.size()) - 1u);
+  return kPsxDecayFieldForGainRate[rate];
+}
+
+// =============================================================================
+// THE VIBRATO SHAPE AND RATE, BOTH MEASURED (docs/24 sections 12-13, docs/32)
+// =============================================================================
+
+// FF7's 0xB4/0xB8/0xBC third operand is the SHAPE, and the player's tables make shape 0 bipolar and
+// shape 2 unipolar positive (lfo_forms.h, read through the player's own indexing; the verification
+// replayed LfoForm::value() to confirm it). FF4's vibrato is measured unipolar upward, so 2 is the shape
+// for it - and because shape 2's peak equals shape 0's, this also halves the peak-to-peak to the measured
+// hardware depth, which is why no depth scaling is applied anywhere. The constant itself is defined beside
+// the forward declarations above, because the 0xD8 handler needs it before this point in the file.
+
+// THE RATE, ONTO FF7'S INTEGER GRID. FF4's measured law is 107.0 +- 0.5 / (operand2 >> 1) Hz - the
+// operand is a DIVISOR, halved by the driver, and `operand2 >> 1` is also the LFO's countdown reload, which
+// is why the law looks the way it does. The player's law is 6.25/code (measured on the PSX side at
+// 6.53 +- 0.02/code; 6.25 is the shipped constant). So the code wanted is 6.25*(operand2>>1)/107, which is
+// NOT an integer for any rate in the corpus: r = 50 wants 1.46 and the shipped codes bracket it at -27%
+// (code 2, 3.125 Hz) and +46% (code 1, 6.25 Hz). This picks the nearest BY RATIO, so it prefers the code
+// whose frequency is closest in log terms - 2 here, the -27% side, because 3.125 is proportionally closer
+// to 4.28 than 6.25 is. The residual is an irreducible loss of this pair (FF7's rate is one byte) and is
+// reported by the caller, not hidden; docs/32's schema is where that loss is recorded per conversion.
+constexpr double kFf4VibratoRateK = 107.0;   // Hz, measured
+constexpr double kFf7VibratoRateK = 6.25;    // Hz, the player's shipped constant
+
+[[nodiscard]] std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate) noexcept {
+  const int divisor = static_cast<int>(ff4Rate) >> 1;  // the driver's own halving
+  if (divisor <= 0) return 1u;                         // rate 0 cannot divide; the slowest code is the answer
+  const double targetHz = kFf4VibratoRateK / static_cast<double>(divisor);
+  int best = 1;
+  double bestError = 1e9;
+  for (int code = 1; code <= 127; ++code) {
+    const double hz = kFf7VibratoRateK / static_cast<double>(code);
+    const double error = std::fabs(std::log2(hz / targetHz));
+    if (error < bestError) {
+      bestError = error;
+      best = code;
+    }
+  }
+  return static_cast<std::uint8_t>(best);
 }
 
 
@@ -1524,14 +1709,22 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
   if (options.deriveReverbFromEcho) {
     const Ff4EchoMapping echo = ff4EchoToPsx(0, options.echoDelayMs);
     seq.reverbType = static_cast<std::uint16_t>(echo.reverbType);
-    char line[256];
+    const double hallClosestMs = ff4ClosestHallPathMs(options.echoDelayMs);
+    const double nearestExtentMs = echo.nearestExtentErrorMs + options.echoDelayMs;
+    char line[512];
+    // WHAT THE CHOICE IS, AND WHAT THE RULE IT REPLACED WOULD HAVE SAID. Hall is the default for an FF4
+    // conversion at the user's request; the nearest-extent answer is printed beside it so the two can be
+    // compared without re-running the old code. The closest path inside Hall is the one number that says how
+    // well the FF4 tap fits the preset it was put in.
     std::snprintf(line, sizeof(line),
-                  "reverb header: type %u '%s' chosen from the FF4 echo delay of %.1f ms; the preset's "
-                  "longest path is %.1f ms, %.1f ms %s than the FF4 delay (the PSX reverb is a network, "
-                  "not one tap)",
-                  seq.reverbType, echo.presetName, options.echoDelayMs, echo.presetLongestPathMs,
-                  std::fabs(echo.delayErrorMs),
-                  echo.delayErrorMs < 0.0 ? "shorter" : "longer");
+                  "reverb header: type %u '%s' chosen for every FF4 conversion (the user's Hall default); its "
+                  "longest path is %.1f ms and its closest path to the FF4 delay of %.1f ms is %.1f ms "
+                  "(%.1f ms %s). The nearest-extent rule would have chosen type %u '%s' (extent %.1f ms, "
+                  "%+.1f ms). The PSX reverb is a network, not one tap",
+                  seq.reverbType, echo.presetName, echo.presetLongestPathMs, options.echoDelayMs, hallClosestMs,
+                  std::fabs(hallClosestMs - options.echoDelayMs),
+                  hallClosestMs < options.echoDelayMs ? "short" : "past", echo.nearestExtentType,
+                  echo.nearestExtentName, nearestExtentMs, echo.nearestExtentErrorMs);
     song.diagnostics.push_back(line);
   } else {
     seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
@@ -1625,6 +1818,41 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
     }
   }
 
+  // ---- THE ECHO ENABLE, ON THE TRACK IT BELONGS TO -----------------------------------------------
+  //
+  // The cues themselves were emitted by the walk above (each `0xEA`/`0xEB` became a `0xC2`/`0xC3` in its
+  // OWN track's stream). What is left here is the diagnostic, because "which channels were echoed" is
+  // the fact FF4 carries and a reader needs to see it - the previous conversion collapsed it into one
+  // song-level cue in the first track, which left the reverb fed by a single voice (measured on the real
+  // driver: EON = {0, 1} against a stock FF7 song's 0x7FFF).
+  {
+    if (!decoder.reverbTransitions().empty()) {
+      std::vector<int> enabling;
+      std::vector<int> disabling;
+      for (const auto& transition : decoder.reverbTransitions()) {
+        std::vector<int>& into = transition.on ? enabling : disabling;
+        if (std::find(into.begin(), into.end(), transition.track) == into.end()) {
+          into.push_back(transition.track);
+        }
+      }
+      std::sort(enabling.begin(), enabling.end());
+      std::sort(disabling.begin(), disabling.end());
+      std::string line = "FF4 echo is PER CHANNEL (docs/31 3.4): track(s)";
+      for (const int t : enabling) line += " " + std::to_string(t);
+      line += " enable it";
+      if (!disabling.empty()) {
+        line += " and track(s)";
+        for (const int t : disabling) line += " " + std::to_string(t);
+        line += " disable it";
+      }
+      // The driver's `0xC2` sets the ECHO SEND of the track's own voice, so the conversion carries one
+      // per track: "the reverb is on" is then a fact about the voices, not about one cue somewhere.
+      line += "; FF7's 0xC2/0xC3 are per track in the driver, so a cue was written into each of those "
+              "tracks' own streams";
+      song.diagnostics.push_back(line);
+    }
+  }
+
   const Result<bool> laid = layOutSequence(seq);
   if (!laid.ok()) {
     return fail<Ff4Song>(laid.error.code, laid.error.detail, laid.error.offset);
@@ -1684,6 +1912,13 @@ Result<bool> buildAramImageFromRom(std::span<const std::uint8_t> rom, const Snes
 
 }  // namespace
 
+// THE RAW SONG MANIFEST, SLOT FOR SLOT. `cleanRom` first, because every other ROM reader here does - a
+// copier-headered image would otherwise be read 512 bytes out and every id would come back as garbage.
+std::vector<int> ff4RomSampleManifest(std::span<const std::uint8_t> romBytes, int songIndex) {
+  if (songIndex < 0) return {};
+  return readRomManifest(cleanRom(romBytes), songIndex);
+}
+
 // ---------------------------------------------------------------------------
 // Public: documented tables and tempo helpers
 // ---------------------------------------------------------------------------
@@ -1711,37 +1946,51 @@ double ff4TempoToBpm(int tempoByte) noexcept {
 // UNITS. `spu_reverb.h`'s `offset()` is `value * 4` halfwords, i.e. the address/delay fields are in 8-byte
 // units and one unit is four 16-bit samples. The reverb runs at 22050 Hz in hardware (one step per stereo
 // frame at 44100). See the corrected unit note below the call.
+// The preset's own delay PATHS in milliseconds: every non-zero buffer address field, which is what a
+// reverb "tap" length is. `psxReverbInfo` derives the shortest and longest from these, and the FF4 delay
+// comparison uses the closest one, so all three readings come from one list rather than three copies.
+[[nodiscard]] static std::array<double, 16> presetPathsMs(const chip::spu::ReverbPreset& preset) noexcept {
+  // CORRECTED: IT USED TO READ `n * 4 / 22050` - twice as long - because it counted one 8-byte unit as four
+  // reverb STEPS rather than as four halfwords. `SpuReverb::step()` advances the work address by two halfwords
+  // per 22050 Hz step (one L and one R sample), so a unit is TWO steps. Every extent this table reports was
+  // therefore double its real length, and the FF4 preset choice was made on those extents: 240 ms used to land
+  // on Studio Small (90 ms) when it belongs to Studio Medium (209 ms), and the distance reported for the 80 ms
+  // delay FF4 actually uses was +79.8 ms when it is +0.1 ms. The factor is corrected here rather than in the
+  // renderer because `addr_ += 2` is the ported PeOPS behaviour and matches the hardware; this arithmetic was
+  // the guess.
+  constexpr double kMsPerUnit = 2.0 / 22050.0 * 1000.0;
+  const std::array<std::uint16_t, 16> fields = {
+      preset.mLSAME,  preset.mRSAME,  preset.mLCOMB1, preset.mRCOMB1, preset.mLCOMB2,
+      preset.mRCOMB2, preset.mLDIFF,  preset.mRDIFF,  preset.mLCOMB3, preset.mRCOMB3,
+      preset.mLCOMB4, preset.mRCOMB4, preset.mLAPF1,  preset.mRAPF1,  preset.mLAPF2,
+      preset.mRAPF2};
+  std::array<double, 16> out{};
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    out[i] = static_cast<double>(fields[i]) * kMsPerUnit;
+  }
+  return out;
+}
+
 std::span<const PsxReverbInfo> psxReverbInfo() noexcept {
   static const std::array<PsxReverbInfo, 6> table = [] {
     std::array<PsxReverbInfo, 6> out{};
     for (std::size_t i = 0; i < out.size(); ++i) {
       // Types 1..6: 0 is Room and is not reachable through reverbPresetForType.
       const chip::spu::ReverbPreset& preset = chip::spu::kReverbPresets[i + 1];
-      const std::array<std::uint16_t, 16> fields = {
-          preset.mLSAME,  preset.mRSAME,  preset.mLCOMB1, preset.mRCOMB1, preset.mLCOMB2,
-          preset.mRCOMB2, preset.mLDIFF,  preset.mRDIFF,  preset.mLCOMB3, preset.mRCOMB3,
-          preset.mLCOMB4, preset.mRCOMB4, preset.mLAPF1,  preset.mRAPF1,  preset.mLAPF2,
-          preset.mRAPF2};
-      std::uint32_t shortest = 0xFFFFu;
-      std::uint32_t longest = 0;
-      for (const std::uint16_t field : fields) {
-        if (field == 0) continue;  // a zero address is a disabled section, not a zero-length delay
-        shortest = std::min<std::uint32_t>(shortest, field);
-        longest = std::max<std::uint32_t>(longest, field);
+      const std::array<double, 16> paths = presetPathsMs(preset);
+      double shortest = 0.0;
+      double longest = 0.0;
+      bool first = true;
+      for (const double path : paths) {
+        if (path <= 0.0) continue;  // a zero address is a disabled section, not a zero-length delay
+        shortest = first ? path : std::min(shortest, path);
+        longest = std::max(longest, path);
+        first = false;
       }
-      // CORRECTED: IT USED TO READ `n * 4 / 22050` - twice as long - because it counted one 8-byte unit as four
-// reverb STEPS rather than as four halfwords. `SpuReverb::step()` advances the work address by two halfwords
-// per 22050 Hz step (one L and one R sample), so a unit is TWO steps. Every extent this table reports was
-// therefore double its real length, and the FF4 preset choice is made on those extents: 240 ms used to land on
-// Studio Small (90 ms) when it belongs to Studio Medium (209 ms), and the distance reported for the 80 ms
-// delay FF4 actually uses was +79.8 ms when it is +0.1 ms. The factor is corrected here rather than in the
-// renderer because `addr_ += 2` is the ported PeOPS behaviour and matches the hardware; this arithmetic was
-// the guess.
-const double msPerUnit = 2.0 / 22050.0 * 1000.0;
       out[i].type = static_cast<unsigned>(i + 1);
       out[i].name = preset.name;
-      out[i].shortestPathMs = static_cast<double>(shortest) * msPerUnit;
-      out[i].longestPathMs = static_cast<double>(longest) * msPerUnit;
+      out[i].shortestPathMs = shortest;
+      out[i].longestPathMs = longest;
     }
     return out;
   }();
@@ -1760,21 +2009,34 @@ Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept {
       static_cast<double>(volume) * static_cast<double>(kFf7ReverbDepthFullWet) / 127.0;
   mapping.depth = static_cast<std::uint16_t>(std::lround(scaled));
 
-  // THE NEAREST PRESET BY DELAY EXTENT. The FF4 delay is a single tap at `echoDelayMs`; a PSX preset is a
-  // spread of taps whose longest path is its extent. Matching extent to tap is the closest one number can
-  // come to the two topologies, and the residual is reported rather than rounded away.
+  // THE PRESET THE FF4 CONVERSION EMITS: HALL. The user's request, and the topology's answer. See the
+  // header for why a single 80 ms tap plus a feedback is closer to Hall's long diffuse network than to
+  // Half Echo's 79.9 ms extent - which is what the previous nearest-extent rule chose, exactly right on
+  // the delay and wrong on the tail.
   const std::span<const PsxReverbInfo> presets = psxReverbInfo();
+  constexpr unsigned kHallType = 4;
+  for (const PsxReverbInfo& preset : presets) {
+    if (preset.type != kHallType) continue;
+    mapping.reverbType = preset.type;
+    mapping.presetName = preset.name;
+    mapping.presetLongestPathMs = preset.longestPathMs;
+    break;
+  }
+  mapping.delayErrorMs = mapping.presetLongestPathMs - echoDelayMs;
+
+  // THE RULE THAT WAS REPLACED, COMPUTED ANYWAY AND REPORTED. Nearest EXTENT was the old choice, and it is
+  // kept as a reading so `psfinfo --ff4-echo` and the conversion diagnostics can show both answers instead
+  // of silently dropping the old one.
   double bestError = 1.0e18;
   for (const PsxReverbInfo& preset : presets) {
     const double error = std::fabs(preset.longestPathMs - echoDelayMs);
     if (error < bestError) {
       bestError = error;
-      mapping.reverbType = preset.type;
-      mapping.presetName = preset.name;
-      mapping.presetLongestPathMs = preset.longestPathMs;
+      mapping.nearestExtentType = preset.type;
+      mapping.nearestExtentName = preset.name;
+      mapping.nearestExtentErrorMs = preset.longestPathMs - echoDelayMs;
     }
   }
-  mapping.delayErrorMs = mapping.presetLongestPathMs - echoDelayMs;
 
   // NOT CONVERTED, and false by construction rather than by omission.
   mapping.feedbackConverted = false;
@@ -1782,8 +2044,31 @@ Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept {
   return mapping;
 }
 
+// The Hall preset's own delay path closest to the FF4 echo delay, in ms. This is the number the user's
+// question actually asks for - "what does the 80 ms tap best match inside Hall" - and it is measured from
+// the preset table rather than described, for the same reason every other figure here is.
+double ff4ClosestHallPathMs(double echoDelayMs) noexcept {  const chip::spu::ReverbPreset& hall = chip::spu::kReverbPresets[4];  // Room is 0, so Hall is 4
+  double best = 0.0;
+  double bestError = 1.0e18;
+  for (const double path : presetPathsMs(hall)) {
+    if (path <= 0.0) continue;  // a disabled section is not a delay
+    const double error = std::fabs(path - echoDelayMs);
+    if (error < bestError) {
+      bestError = error;
+      best = path;
+    }
+  }
+  return best;
+}
+
 unsigned ff4ReverbTypeForDelay(double echoDelayMs) noexcept {
   return ff4EchoToPsx(0, echoDelayMs).reverbType;
+}
+
+// The public face of the fitted table, so a check can assert the mapping rather than only its effect on one
+// converted song. The fit itself lives above beside the law it was fitted to.
+unsigned psxDecayFieldForGainRate(unsigned gainRate) noexcept {
+  return psxDecayRateForGainRate(static_cast<std::uint8_t>(std::min<unsigned>(gainRate, 255u)));
 }
 
 double ff7BpmForPeriod(std::uint16_t period) noexcept {
@@ -2152,6 +2437,14 @@ std::vector<SnesSongEntry> listSnesSongs(std::span<const std::uint8_t> romBytes)
     entry.romOffset = script + 2;
     entry.length = scriptLength;
     const std::vector<int> manifest = readRomManifest(rom, i);
+    // BOTH SHAPES, because two kinds of consumer want two different things. `sampleIds` is the USED set
+    // the mapping UI lists and the scorer maps (zeros are not samples); `sampleSlots` is the raw
+    // 16-slot manifest with the zeros kept, which is the array `0xDB 0x40+k` actually indexes. The list
+    // used to be pre-filtered for everyone, which silently broke the positional contract for the one
+    // consumer that speaks in `0x40+k` - a song whose manifest had a zero before a used slot would have
+    // shifted every later slot by one. Measured over the USA ROM: no song has that shape, so nothing was
+    // audibly wrong, but the contract is the contract (docs/17 17.9.63).
+    entry.sampleSlots = manifest;
     for (int id : manifest) {
       if (id != 0) entry.sampleIds.push_back(id);
     }

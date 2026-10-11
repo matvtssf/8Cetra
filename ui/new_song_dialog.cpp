@@ -8,9 +8,11 @@
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <algorithm>
 
@@ -78,14 +80,31 @@ akseq::codec::akao::Sequence buildNewSong(int trackCount, int defaultProgram) {
 
 NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(parent) {
   theme_ = theme;
-  // The Win32 dialog's own caption was hardcoded and unlocalized ("New Song - Music System Driver",
-  // app/main.cpp:3528), so there is no existing key for it. `song.new.name` is NOT reused here: that key is
-  // the default TITLE OF THE SONG this dialog creates, and a dialog that renamed itself if the default
-  // song name ever changed would be the wrong kind of coupling.
   setWindowTitle(QString::fromStdString(akseq::loc::tr("newsong.title")));
-  setMinimumWidth(360);
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setMinimumWidth(380);
 
   auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 16, 18, 18);
+  column->setSpacing(12);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* dialogTitle = new QLabel(QString::fromStdString(akseq::loc::tr("newsong.title")), this);
+  dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(dialogTitle);
+  topRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+
+  column->addLayout(topRow);
+
   auto* form = new QFormLayout();
   form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
 
@@ -156,12 +175,7 @@ NewSongDialog::NewSongDialog(const Theme& theme, QWidget* parent) : QDialog(pare
   // Trigger the initial note.
   emit driver_->currentIndexChanged(driver_->currentIndex());
 
-  setStyleSheet(QStringLiteral("QDialog, QLabel { background: %1; color: %2; }"
-                               "QComboBox, QSpinBox { background: %3; color: %2;"
-                               " border: 1px solid %4; border-radius: %5px; padding: 1px 4px; }")
-                    .arg(theme_.panelBg.name(), theme_.textPrimary.name(), theme_.paneBg.name(),
-                         theme_.border.name())
-                    .arg(metrics::kRadiusSmall));
+  setStyleSheet(theme_.dialogStyleSheet());
 }
 
 std::string NewSongDialog::driverId() const {
@@ -175,6 +189,15 @@ int NewSongDialog::trackCount() const { return tracks_->value(); }
 
 QString NewSongDialog::summary() const {
   return QStringLiteral("driver=%1 tracks=%2").arg(QString::fromStdString(driverId())).arg(trackCount());
+}
+
+void NewSongDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
 }
 
 }  // namespace akseq::ui

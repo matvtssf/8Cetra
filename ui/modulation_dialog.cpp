@@ -399,7 +399,7 @@ void ModulationDialog::applyStyle() {
                                // no frame, so this spin box has none either.
                                "QSpinBox { background: transparent; color: %2; border: none;"
                                " padding: 0px; }"
-                               "QLabel#modHeading { color: %2; }"
+                               "QLabel { background: transparent; } QLabel#modHeading { color: %2; }"
                                "QLabel#modSetting { color: %6; }"
                                "QLabel#modHint { color: %6; }")
                     .arg(theme_.controlBg.name(), theme_.textPrimary.name())

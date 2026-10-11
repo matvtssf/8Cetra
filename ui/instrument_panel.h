@@ -112,6 +112,17 @@ class InstrumentPanel : public QWidget {
 
  private:
   void rebuildList();
+  // WHETHER THE LOADED BANK SUPPLIES THE INSTRUMENT NAMES. True for the bank an FF4 import builds (it
+  // carries a name per articulation) and false for a bank read out of a PSF, whose names live in the FF7
+  // catalogue - so this is the one question that decides whose names the instrument list and the Name field
+  // show, and it is asked in one place.
+  [[nodiscard]] bool bankCarriesNames() const;
+  // THE PROGRAMS THE INSTRUMENT LIST SHOWS, in order: the bank's own when it carries names (one per program
+  // its `programMap` selects - the FF4 sample ids an imported song's ProgramChange carries), otherwise every
+  // program the model records. ONE derivation, because the rows and the "(n)" in the heading are the same
+  // claim and drifted apart the moment they were computed twice: the list showed 22 FF4 instruments under a
+  // heading that said 128.
+  [[nodiscard]] std::vector<int> listedPrograms() const;
   void showInstrument(int program);
   void showSample(int id);
   void commitFields();

@@ -15,8 +15,10 @@
 #include <QPainter>
 #include <QSet>
 #include <QVBoxLayout>
+#include <QtGlobal>
 
 #include <algorithm>
+#include <cstdio>
 
 namespace akseq::ui {
 
@@ -215,6 +217,7 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // the one that responded to a selection. A screenshot caught it; the report could not, because every number
   // it reads is read through the pointer, which was the live one.
   sampleView_ = new SampleViewPane(theme_, details);
+  sampleView_->setVisible(false);
   connect(sampleView_, &SampleViewPane::sampleSelected, this, [this](int id) {
     // The user clicked a sample in the list. The pane has already shown its waveform; what follows from the
     // click is the sample the KEYBOARD numbers its keys with, and the envelope beside it.
@@ -274,22 +277,23 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   if (keyboard_ != nullptr) keyboard_->setTheme(theme);
   if (sampleView_ != nullptr) sampleView_->setTheme(theme);
   setStyleSheet(QStringLiteral(
-                    "QLabel { color: %1; } QListWidget { background: %2; color: %1; border: none; }"
-                    "QListWidget::item { padding: 2px 6px; }"
-                    "QListWidget::item:selected { background: %3; color: %1; }"
-                    "QLineEdit, QSpinBox { background: %4; color: %1; border: 1px solid %5;"
-                    " border-radius: %6px; padding: 1px 4px; }"
-                    // The two-state switch reads as ONE control: the checked half takes the accent, the
-                    // other stays a plain button, so "which one is this instrument" is a glance rather
-                    // than a comparison of two checkbox marks.
-                    "QToolButton { background: %7; color: %1; border: 1px solid %5;"
-                    " border-radius: %6px; padding: 2px 8px; }"
-                    "QToolButton:checked { background: %3; color: %8; border: 1px solid %3; }")
+                    "QLabel { background: transparent; color: %1; }"
+                    "QListWidget { background: %2; color: %8; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: 12px; }"
+                    "QListWidget::item { padding: 6px 12px; margin: 2px 4px; border-radius: 2px; border-bottom: 1px solid rgba(255,255,255,0.03); color: %8; }"
+                    "QListWidget::item:hover { background: %7; color: #ffffff; }"
+                    "QListWidget::item:selected { background: %9; color: #ffffff; font-weight: bold; }"
+                    "QLineEdit { background: %4; color: %8; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: 12px; }"
+                    "QLineEdit:focus { border: 1px solid %3; background: %7; color: #ffffff; }"
+                    "QSpinBox { background: %4; color: %8; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: 12px; }"
+                    "QSpinBox:focus { border: 1px solid %3; background: %7; }"
+                    "QToolButton { background: %7; color: %1; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: 11px; margin-right: 2px; }"
+                    "QToolButton:hover { background: %9; color: #ffffff; border-color: %3; }"
+                    "QToolButton:checked { background: %3; color: #ffffff; border: 1px solid %3; font-weight: bold; }")
                     .arg(theme_.textDim.name(), theme_.sidebarBg.name(), theme_.accent.name(),
                          theme_.paneBg.name(), theme_.border.name())
                     .arg(metrics::kRadiusSmall)
-                    .arg(theme_.panelAltBg.name(), theme_.textPrimary.name()));
-  if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1));
+                    .arg(theme_.panelAltBg.name(), theme_.textPrimary.name(), theme_.controlBgHover.name()));
+  if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
   updateSummary();
 }
 
@@ -461,9 +465,8 @@ void InstrumentPanel::setTab(int tab) {
   // `applyColumnVisibility` consults the LOADED state as well, so a tab change cannot bring the column back
   // while there is no song.
   applyColumnVisibility();
-  // The Type switch belongs to an INSTRUMENT. A sample has no kind, and a switch that wrote one would be a
-  // control editing something the selection does not have.
   if (typeBlock_ != nullptr) typeBlock_->setVisible(tab_ == 0);
+  if (sampleView_ != nullptr) sampleView_->setVisible(tab_ == 1);
   rebuildList();
   // The Samples tab opens on a sample rather than on nothing, for the reason recorded in `setBank`: this
   // tab's list belongs to the sample view, so it has no `setCurrentRow(0)` of its own to run.
@@ -500,30 +503,96 @@ void InstrumentPanel::rebuildList() {
   // fills and which reports its own selection through `sampleSelected`. The panel's own list is the
   // INSTRUMENT list and is only built on the Instruments tab.
   if (tab_ == 0) {
+    // WHOSE INSTRUMENTS THIS LIST IS.
+    //
+    // The user's report: "when playing back an FF4 song with replaced instruments that it's still showing
+    // FF7's instrument names." The model is built by `modelFromBank` from the FF7 NAME CATALOG, so it holds
+    // 128 records named after FF7 programs; when the loaded bank is the FF4 one - which carries its OWN
+    // names, one per articulation - that list describes a different instrument set than the one playing.
+    //
+    // So when the bank carries names, THE BANK IS THE LIST: one row per program the bank's own
+    // `programMap` selects (the FF4 sample ids, which is what a ProgramChange in an imported FF4 song
+    // carries), named from `nameForArticulation` at the articulation `articulationForProgram` resolves. A
+    // PSF bank carries no articulation names and is listed exactly as before, all 128 programs - the
+    // FF7 catalogue IS its name source, and that is correct rather than a fallback.
+    const bool bankOwnsTheList = bankCarriesNames();
+    const std::vector<int> programs = listedPrograms();
+
     // `app.tab.instruments` is the catalog's own word for this list (the sidebar tab uses it too); the count
-    // and the brackets are layout.
+    // and the brackets are layout. The count is the number of ROWS, so "the full bank" is a number the user
+    // can check against the bank rather than a claim.
     heading_->setText(QStringLiteral("  %1 (%2)")
                           .arg(QString::fromStdString(akseq::loc::tr("app.tab.instruments")))
-                          .arg(model_.instruments.size()));
-    for (const auto& instrument : model_.instruments) {
+                          .arg(programs.size()));
+    for (const int program : programs) {
       // THE NAME, IF THERE IS ONE. A blank list of bare numbers is unreadable — the earlier version
       // labelled a row with the number alone, so 128 rows all looked the same and the list said nothing.
-      // `labelForProgram` is the model's own resolution: the instrument's name when it has one, else the
-      // number. Falling back to the number is honest; showing nothing is not.
-      const QString name =
-          QString::fromStdString(model_.labelForProgram(instrument.program)).trimmed();
-      QString label = QStringLiteral("%1").arg(instrument.program, 3, 10, QLatin1Char('0'));
-      if (!name.isEmpty() && name != QString::number(instrument.program)) {
+      // The bank's name comes first when there is one; the model's own resolution (the instrument's name,
+      // else the number) is the fallback, and falling back to the number is honest while showing nothing is
+      // not.
+      QString name;
+      if (bankOwnsTheList) {
+        name = QString::fromStdString(
+                   bank_->nameForArticulation(bank_->articulationForProgram(program)))
+                   .trimmed();
+      }
+      if (name.isEmpty()) {
+        name = QString::fromStdString(model_.labelForProgram(program)).trimmed();
+      }
+      QString label = QStringLiteral("%1").arg(program, 3, 10, QLatin1Char('0'));
+      if (!name.isEmpty() && name != QString::number(program)) {
         label += QStringLiteral("  %1").arg(name);
       }
       auto* item = new QListWidgetItem(label, list_);
-      item->setToolTip(instrumentTip(instrument));
+      // Row == program in both shapes (`modelFromBank` records every program 0..127 in order, and the bank's
+      // rows are program numbers themselves), so the tooltip's record is the same one `showInstrument` will
+      // read when this row is selected.
+      if (const akseq::config::Instrument* instrument = model_.instrumentForProgram(program)) {
+        item->setToolTip(instrumentTip(*instrument));
+      }
     }
   }
 
   loading_ = false;
   if (list_->count() > 0) list_->setCurrentRow(0);
+  // THE LIST, PRINTED, for a headless check: the names in the widget are the thing the user is looking at,
+  // and a screenshot alone cannot be grepped for "no FF7 name appears". Inert unless the variable is set.
+  if (qEnvironmentVariableIsSet("AKSEQ_INSTRUMENT_LIST_DUMP")) {
+    std::printf("instrument list: %d row(s), names from %s\n", list_->count(),
+                bankCarriesNames() ? "the loaded bank" : "the FF7 catalogue");
+    for (int i = 0; i < list_->count(); ++i) {
+      std::printf("  [%2d] %s\n", i, list_->item(i)->text().toUtf8().constData());
+    }
+    std::fflush(stdout);
+  }
   updateSummary();
+}
+
+bool InstrumentPanel::bankCarriesNames() const {
+  if (bank_ == nullptr) return false;
+  for (std::size_t i = 0; i < bank_->articulationCount(); ++i) {
+    if (!bank_->nameForArticulation(i).empty()) return true;
+  }
+  return false;
+}
+
+std::vector<int> InstrumentPanel::listedPrograms() const {
+  std::vector<int> programs;
+  if (bankCarriesNames()) {
+    // THE BANK'S OWN INSTRUMENTS, in program order. `programMap` is keyed by the number a ProgramChange
+    // carries (the FF4 sample id) and valued by the articulation it selects, so the entries that are not -1
+    // are exactly the instruments this bank can play.
+    for (std::size_t program = 0; program < bank_->programMap.size(); ++program) {
+      const std::int32_t articulation = bank_->programMap[program];
+      if (articulation >= 0 && static_cast<std::size_t>(articulation) < bank_->articulationCount()) {
+        programs.push_back(static_cast<int>(program));
+      }
+    }
+    return programs;
+  }
+  programs.reserve(model_.instruments.size());
+  for (const auto& instrument : model_.instruments) programs.push_back(instrument.program);
+  return programs;
 }
 
 void InstrumentPanel::showInstrument(int row) {
@@ -536,7 +605,17 @@ void InstrumentPanel::showInstrument(int row) {
   instrumentRow_ = row;
 
   loading_ = true;
-  name_->setText(QString::fromStdString(instrument.name));
+  // THE NAME FIELD FOLLOWS THE SAME RULE AS THE LIST ROW IT BELONGS TO. When the loaded bank carries its own
+  // articulation names, the list shows those; a field beside it still reading the FF7 catalogue would make
+  // the two controls disagree about the instrument the user just clicked — the "still showing FF7's
+  // instrument names" report, one control over.
+  {
+    std::string shown = instrument.name;
+    if (bankCarriesNames()) {
+      shown = displayedSampleName(bank_, bank_->articulationForProgram(instrument.program), shown);
+    }
+    name_->setText(QString::fromStdString(shown));
+  }
   source_->setText(QString::fromStdString(instrument.source));
   gmPatch_->setValue(instrument.generalMidiPatch);
   applyKindToWidgets(instrument.kind);
@@ -937,7 +1016,9 @@ void InstrumentPanel::retranslate() {
 }
 
 void InstrumentPanel::updateSummary() {
-  const int shown = tab_ == 0 ? static_cast<int>(model_.instruments.size())
+  // THE COUNT COMES FROM THE SAME DERIVATION THE LIST IS BUILT FROM, so a heading cannot describe a list
+  // other than the one on screen. It described 128 FF7 instruments above 22 FF4 rows for exactly one build.
+  const int shown = tab_ == 0 ? static_cast<int>(listedPrograms().size())
                               : static_cast<int>(model_.samples.size());
   // The same two words `rebuildList` headed the list with, from the same two keys — the heading is
   // re-set here whenever a field commits, so it must not drift from the one the list was built with.

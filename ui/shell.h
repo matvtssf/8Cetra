@@ -24,12 +24,14 @@
 #include "theme.h"
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/nes/nes_rom.h"  // NesRomProbe / decodeNesRomSong — the NES ROM import path
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/config/instrument_model.h"
 #include "akseq/config/instrument_names.h"
 #include "akseq/config/driver.h"  // `MusicSystemDriver`: `runningDriver()` returns one by reference
 #include "akseq/config/settings.h"
 #include "akseq/edit/undo.h"
+#include "akseq/edit/song_edit.h"  // `ImageRewrite`: how a replaced bank reaches the exported file
 #include "akseq/loc/loc.h"  // akseq::loc::Locale — the run-time language switch's parameter type
 #include "akseq/play/timeline_expand.h"  // the unrolled music timeline the timed panes draw
 
@@ -54,6 +56,7 @@ class QAction;
 class QKeyEvent;
 class QMouseEvent;
 class QTimer;
+class QFileSystemWatcher;
 
 namespace akseq::ui {
 
@@ -300,6 +303,11 @@ class MainWindow : public QMainWindow {
   // set them, so the app was storing two zoom fields it never filled in and restoring two values it never
   // applied. This is what makes them mean something.
   void applyStoredViewSettings();
+  // Live UI theme reload and quick soft restart
+  void reloadUiTheme();
+  void restartApplication();
+  bool restoreRestartSession();
+
   // The horizontal scale the settings file holds, or 0 for "fit". Read ONCE and kept, because the fit pass runs
   // many times and re-reading the file on each would be a disk hit per resize — and because the value must
   // survive the constructor, which cannot apply it before the panes exist.
@@ -315,6 +323,10 @@ class MainWindow : public QMainWindow {
   // fitted again — and worse, `saveViewSettings` would keep writing a scale the user never chose. That second
   // half is the defect docs/30 records: a scale that came from the FILE was recorded as this session's choice.
   bool storedScaleApplied_ = false;
+  void applyStoredDivider();
+  int storedDividerPercent_ = 42;
+  int storedDividerPercentRack_ = 25;
+  bool storedDividerApplied_ = false;
   [[nodiscard]] bool storedViewIsFit();
   [[nodiscard]] double storedViewPixelsPerTick();
   // THE ONE SETTINGS FILE THIS SESSION READS, resolved once: the session's own written path if there is one,
@@ -421,6 +433,46 @@ class MainWindow : public QMainWindow {
   // mapping feature exists to answer.
   [[nodiscard]] std::size_t snesSongCount() const { return snesSongs_.size(); }
   [[nodiscard]] std::vector<std::string> snesImportReport() const;
+
+  // THE TRACK ROWS' NAMES, as a text report. `ArrangementView::instrumentNameReport()` existed with no
+  // caller, which is why the user's "the track list is still showing FF7 samples" had no check that could
+  // catch it; this wires it into `--report` so the names can be read headlessly.
+  [[nodiscard]] std::vector<std::string> trackNameReport() const;
+
+  // ---- THE NES SIDE OF THE SAME SEAM (docs/40) ----------------------------------------------------
+  //
+  // The FF1/2/3 import is reachable through the file dialog and nothing else, which is exactly the
+  // untested seam the SNES entry points above exist to close. `openNesRomForCheck` runs the SAME
+  // pieces a click runs — identify the image by its driver's own tables, decode the song, synthesize
+  // the voice bank, hand both to the player — and returns the outcome instead of a status message.
+  bool openNesRomForCheck(const std::filesystem::path& romPath, int songIndex, QString* error);
+  // How many songs the open NES image holds, and which driver id it identified as ("ff1"/"ff2"/"ff3").
+  [[nodiscard]] int nesSongCount() const { return nesRomProbe_.songCount; }
+  [[nodiscard]] std::string nesDriverId() const { return driverId_; }
+  // The ROM's own name for a song (docs/41, `nes_song_names.h`) — an empty string when the open image
+  // is not a NES one or the number is past its table. A picker row and the status bar label a song
+  // with this: the ROM stores no titles, so the table is research rather than a lookup.
+  [[nodiscard]] std::string nesSongTitle(int song) const;
+  // The landed NES sequence, for the checks that must measure what the import actually produced. Note
+  // COUNTS are the unit-free figure: FF2's tick law is tempo-driven (registry `NesTickLaw::TempoBpm`),
+  // so its ticks cannot be compared with a frame-based reference walk, while a note count can.
+  [[nodiscard]] const akseq::codec::akao::Sequence& nesSequence() const { return nesSequence_; }
+  // THE MAPPING MODAL IS ASKED ONCE PER IMPORT - checked through the USER path, not the headless one.
+  //
+  // `openSnesSongForCheck` clears the remembered mapping itself, so it can never reproduce the latch the
+  // user hit; this drives `openSnesSong` twice, plants what pressing "Apply Mapping" leaves behind after
+  // the first import, and counts how many times the mapping step decided to ASK. The modal cannot be
+  // exec()d from a script, so the probe records the ask instead of showing the dialog - which is exactly
+  // the fact under test. Two asks for two imports and no leaked mapping is the pass.
+  [[nodiscard]] std::vector<std::string> snesMappingLatchReport();
+  // THE BANK MUST SURVIVE AN EDIT. The user's report: "when replacing soundbank, the music plays back,
+  // but the sample banks all disappear if I change the reverb mode in the Song Info tab". A reverb change
+  // is a model change, and `applyModelChange` rebuilds the Player - which re-read the FF7 bank out of the
+  // image unless the override was handed back. This drives the SHIPPING reverb handler (the same
+  // `applyReverbPreset` the dialog's accept path calls), then reads the bank the Player actually holds,
+  // and returns the before/after transcript. A check that only asked the model whether the preset changed
+  // would pass on the broken build, which is exactly the mistake AGENTS.md 5 records.
+  [[nodiscard]] std::vector<std::string> snesReverbBankSelfTest();
   // SHOW A DIALOG SO IT CAN BE PHOTOGRAPHED, and return it. A modal reachable only through a menu cannot
   // be inspected, and "verify visual work by looking at it" is a project rule (AGENTS.md 4) - a rule that
   // cannot be followed for dialogs is not a rule. The caller show()s this rather than exec()s it so the
@@ -474,9 +526,38 @@ class MainWindow : public QMainWindow {
   void onExportWav(double lengthSeconds = 0.0, double fadeSeconds = 0.0);
   void onExportPsf();
   void onExportManifest();
+  // ---- THE PSF EXPORT'S TWO HALVES, SPLIT SO A SCRIPT CAN DRIVE THEM ------------------------------
+  //
+  // The user's report: "the PSF export still exports the FF7 samples even though we've replaced the
+  // bank, and the reverb doesn't sound like it's on". Both are properties of the FILE, and neither could
+  // be checked because the only way in was a file dialog. These are the same body the button runs.
+  //
+  // The host container: the loaded song's own file, or a real FF7 song when the import has none (a ROM
+  // song's `songPath_` is a display name, not a path). Empty when nothing can serve as a host.
+  [[nodiscard]] QString psfExportHost() const;
+  // The bank rewrite the current load needs: non-empty only when this song plays through a bank the
+  // image does not hold (Replace Soundbank), because that bank has to travel inside the exported file.
+  // Non-const: it records what it spliced into `psfExportDetail_` for the check to print.
+  [[nodiscard]] akseq::edit::ImageRewrite psfBankRewrite();
+  // Export to a path the caller already has: the shipping body, without the dialog.
+  bool exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error);
+  // THE BUTTON'S OWN PATH: resolve the host, ask where it goes, then run `exportPsfTo`. Factored out of
+  // the button's slot so the check below can drive the same path with the save picker pre-answered.
+  bool exportPsfInteractive(QString* error);
+  // Export headlessly and return printable lines. A line containing "FAIL" means no file was written.
+  [[nodiscard]] std::vector<std::string> psfExportForCheck(const QString& outPath);
+  // THE SAME, THROUGH THE BUTTON'S PATH. `--export-psf` exercises the headless entry point, and that is
+  // exactly how the dialog path kept a defect the headless path did not have ("the sequence at 0x0 is not
+  // inside the song's own overlay"): the two used to be different bodies. This one answers the save
+  // picker with `outPath` and runs `exportPsfInteractive`, so the user's path is checkable.
+  [[nodiscard]] std::vector<std::string> psfExportViaDialogForCheck(const QString& outPath);
   // Where the instrument manifest belongs: `instruments.json` beside the song, or empty when the song has
   // no path yet — matching where the Win32 shell put it (app/main.cpp:1294).
   [[nodiscard]] QString instrumentManifestPath() const;
+  // THE MANIFEST OF THE SET THE SEQUENCE IS BEING CONVERTED INTO - selected by the running driver, not
+  // by the song's folder, so a ROM import gets the FF7 catalogue rather than the FF4 list that sits in
+  // an FF4SNES song folder. Empty when no implemented driver owns a catalogue.
+  [[nodiscard]] QString targetInstrumentManifestPath() const;
   // The frameless window's title strip. `QWidget::setWindowTitle` is NOT virtual, so there is no override to
   // hang this on; every caller goes through this helper instead, which sets both the OS title (the task
   // switcher still reads it) and the visible strip (the only place the window names itself on screen).
@@ -514,6 +595,10 @@ class MainWindow : public QMainWindow {
   // halfword in the sequence header — the change is applied through the same model-change path tempo and metre
   // use, so it is undoable and reaches both the Player and the export.
   void onReverbPresetChange();
+  // THE DIALOG'S ANSWER APPLIED. Split out of `onReverbPresetChange` so the headless check exercises the
+  // same three steps the user's click does - write the header field, commit through `applyModelChange`,
+  // report - rather than a second copy of them that could drift from the dialog path.
+  void applyReverbPreset(int chosen);
   // THE FILE PANE'S HANDLERS. `onExportDialog` is the one export entry point — the File menu and the Export
   // button both land on it, which is what "consolidate the Export entries to just Export" means in code.
   void onFileOpenRequested();
@@ -574,9 +659,18 @@ class MainWindow : public QMainWindow {
   void onSoloToggled(int track);
   void onGainChanged(int track, int gain);
   void onPanChanged(int track, int pan);
+  // THE WRITE-MODE MIXER COMMIT. With a track's W button on, a finished mixer drag lands here: the value
+  // is inserted into the sequence as a real AKAO event (0xA3 Volume / 0xAA Pan, one operand) at the
+  // playhead, through `applyModelChange` so the edit joins the undo stack like every other one. Without
+  // W, a mixer drag never reaches this — the song's file is untouched.
+  void writeMixerEvent(int track, std::uint8_t opcode, int value, const char* mnemonic,
+                       const char* undoKey);
   // Pushes the stored mixer values to whatever Player currently exists. Called after every Player
   // rebuild, because an edit that rebuilds the Player would otherwise reset the whole mixer.
   void applyMixer();
+  // WHAT THE SONG IS PLAYING, pushed into the arrangement's rows: the Player's live per-track volume and
+  // pan, so a row's level bar and pan knob follow the sequence's own events as the playhead moves.
+  void pushLiveMix();
   // Switch the UI language at run time — the View > Language menu and F2. It sets the locale, persists it to
   // the same settings file the remembered folder comes from, and re-words everything that can be re-worded
   // without a restart (see `retranslateUi`).
@@ -754,6 +848,11 @@ class MainWindow : public QMainWindow {
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
   std::map<int, int> rememberedSnesMapping_;
+  // THE TRANSPOSE THE USER SET, REMEMBERED LIKE THE MAPPING. The modal returns both maps and this one was
+  // read and dropped, so every row's transpose was lost before the decode even ran - the same shape of
+  // defect as the discarded Replace Soundbank flag beside it. Lives next to the mapping because the two are
+  // decided together and are handed to the converter together.
+  std::map<int, int> rememberedSnesTranspose_;
   // When true the mapping modal is skipped and the scorer's suggestions are used directly. Set by
   // `openSnesSongForCheck(..., autoMap = true)`; false everywhere else, so a click still asks.
   bool snesAutoMap_ = false;
@@ -765,8 +864,32 @@ class MainWindow : public QMainWindow {
   bool replaceSnesBank_ = false;
   // One printable line about the bank that was built, for `snesImportReport`.
   std::string snesBankDetail_;
+  // What the last PSF export did to the image - the splice's numbers, recorded by `psfBankRewrite` and
+  // printed by `psfExportForCheck`. "Which bytes did the file end up with" is the question, so the
+  // answer is a number rather than a claim that it worked.
+  std::vector<std::string> psfExportDetail_;
+  // THE MAPPING-LATCH PROBE. `snesMappingProbe_` makes the mapping step record that it WOULD have asked
+  // instead of exec()ing the modal (a script cannot click one), and the two counters are what
+  // `snesMappingLatchReport` asserts: how many times it asked, and how many remembered mappings were
+  // sitting there at the moment it did (the leak).
+  bool snesMappingProbe_ = false;
+  int snesMappingAsks_ = 0;
+  int snesMappingLeaked_ = 0;
 
   void openRom(const std::filesystem::path& romPath);
+  // THE NES SIDE OF THE SAME PICKER (docs/40): a `.nes` choice is identified by its driver's own
+  // tables (`nes_rom.h`'s `probeNesRom`) and its first song is decoded through the whole import path
+  // to the AKAO sequence. Kept beside `openRom` because the dialogue is one dialogue: the filter
+  // offers both families and the extension decides which loader runs.
+  void openNesRom(const std::filesystem::path& romPath);
+  // What the last NES ROM identified itself as, and how many songs it holds — the figures the status
+  // line reports and the song picker will use.
+  akseq::codec::nes::NesRomProbe nesRomProbe_{};
+  // The sequence the last NES song decoded to (`driver` is Akao: it is already target-form). Empty
+  // until a NES ROM is opened.
+  akseq::codec::akao::Sequence nesSequence_{};
+  int activeNesSongIndex_ = 0;
+  bool openNesSong(int songIndex, QString* error = nullptr);
   // The probe's own facts for the open ROM — the game title the dialog's info column leads with. Set
   // with `snesSongs_` by `openRom`, cleared with it when a folder takes over.
   akseq::codec::snes::SnesRomInfo romInfo_{};
@@ -853,6 +976,7 @@ class MainWindow : public QMainWindow {
   bool hasExpandedSeq_ = false;
   void refreshExpandedForViews();
   bool hasMusicTimeline_ = false;
+  QFileSystemWatcher* themeWatcher_ = nullptr;
 };
 
 }  // namespace akseq::ui

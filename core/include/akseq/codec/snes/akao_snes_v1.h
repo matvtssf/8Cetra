@@ -333,6 +333,16 @@ struct SnesConvertOptions {
   // FF4 sample id -> name, overriding the built-in mirror of FF4SNES/names.json.
   std::map<int, std::string> ff4SampleNames;
 
+  // FF4 SAMPLE ID -> THE SEMITONES THE NOTATION IS TRANSPOSED BY, for the mapping modal's per-instrument
+  // transpose box. Empty (the default) applies nothing, so no existing caller changes behaviour.
+  //
+  // THE SOURCE SOUND IS NOT RETUNED. This moves where the notes are NAMED AND PLACED for the target - the
+  // case the user named, "a string sample from FF4 might be sampled at a higher octave than a string
+  // sample in FF7" - and it is applied to the FF7 note key only. The FF4 note the decode records keeps the
+  // key the source driver played, and nothing here touches a sample's own tuning, so a preview of the
+  // source still sounds at the source's pitch.
+  std::map<int, int> instrumentTransposeSemitones;
+
   // Convert FF4 volume fades to 0xA9 ExpressionFade. When false they are dropped and counted.
   bool convertSwellsToExpressionFade = true;
   // PSX SPU reverb preset written into the sequence header when `deriveReverbFromEcho` is false.
@@ -384,19 +394,24 @@ struct SnesConvertOptions {
 //     are FIXED BY THE PRESET - `reverbType` in the sequence header selects one of six reachable presets,
 //     and the only continuous control AKAO offers is `0xEA`'s wet depth.
 //
-// So the mapping is: delay -> nearest preset, wet volume -> depth, feedback -> NOT CONVERTIBLE, FIR ->
+// So the mapping is: preset -> HALL by default, wet volume -> depth, feedback -> NOT CONVERTIBLE, FIR ->
 // NOT CONVERTIBLE. The two drops are properties of the topology rather than of this implementation:
 // there is no register on the PSX side to put them in.
 //
-// WHAT "NEAREST PRESET" MEANS, exactly: by the preset's own delay EXTENT - the longest delay path its
-// buffer covers, computed from the preset table's address fields (8-byte units, 4 sixteen-bit samples per
-// unit at the reverb's 22050 Hz). It is a nearest neighbour on ONE number, and `delayErrorMs` reports how
-// far the chosen preset is from the FF4 delay, so the approximation cannot be mistaken for a conversion.
+// WHY HALL, AND NOT THE NEAREST EXTENT. The first version chose by the preset's delay EXTENT - the longest
+// delay path its buffer covers, computed from the preset table's address fields (8-byte units, 4 sixteen-bit
+// samples per unit at the reverb's 22050 Hz). For FF4's 80 ms echo that lands on Half Echo, whose extent is
+// 79.9 ms: exact on the one number it measures, and wrong on the sound. The user's request was "can we
+// please make the Hall preset the default reverb for these conversions", and Hall is also what the FF4
+// setting actually resembles: a single 80 ms tap with a feedback of ~85 is a long diffuse tail, not a
+// 80 ms slap, and Hall's network (extent 504.5 ms) is the only reachable preset whose comb/all-pass
+// structure holds a tail of that length. The nearest-extent answer is still COMPUTED and REPORTED - see
+// `nearestExtentType` - so the rule that was replaced is on the record rather than deleted.
 struct PsxReverbInfo {
   unsigned type = 0;  // the `reverbType` value
   const char* name = "";
   double shortestPathMs = 0.0;
-  double longestPathMs = 0.0;  // the extent: the number the selection is made on
+  double longestPathMs = 0.0;  // the extent: the preset's longest delay path
 };
 
 // The reachable presets, types 1..6. Type 0 is Room and `reverbPresetForType(0)` returns nullptr, so Room
@@ -406,11 +421,17 @@ struct PsxReverbInfo {
 // One FF4 echo setting as far as the PSX side can express it. `feedbackConverted` and `firConverted` are
 // constants - false - and are fields rather than comments so a caller cannot forget them.
 struct Ff4EchoMapping {
-  unsigned reverbType = 1;
-  const char* presetName = "Studio Small";
-  double presetLongestPathMs = 0.0;
-  double delayErrorMs = 0.0;  // presetLongestPathMs - echoDelayMs; negative means the tail is shorter
-  std::uint16_t depth = 0;    // 0xEA depth, 0..10240, where 10240 is the observed full-wet value
+  unsigned reverbType = 4;              // the preset the FF4 conversion emits: Hall (see above)
+  const char* presetName = "Hall";
+  double presetLongestPathMs = 0.0;     // that preset's extent
+  double delayErrorMs = 0.0;            // presetLongestPathMs - echoDelayMs; negative means the tail is shorter
+  // THE RULE THAT WAS REPLACED, KEPT AS A READING. A pure "match the FF4 delay" rule picks by extent, and
+  // for FF4's 80 ms echo that is Half Echo (79.9 ms). Reported so the difference between the two choices is
+  // visible in `psfinfo --ff4-echo` and in the conversion diagnostics, rather than only in this comment.
+  unsigned nearestExtentType = 4;
+  const char* nearestExtentName = "Hall";
+  double nearestExtentErrorMs = 0.0;    // that preset's extent minus the FF4 delay
+  std::uint16_t depth = 0;              // 0xEA depth, 0..10240, where 10240 is the observed full-wet value
   bool feedbackConverted = false;
   bool firConverted = false;
 };
@@ -423,9 +444,23 @@ inline constexpr std::uint16_t kFf7ReverbDepthFullWet = 10240;
 // Pure: no state and no side effects, so the table psfinfo prints is the table the converter uses.
 [[nodiscard]] Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept;
 
-// Just the preset choice, for the sequence header, which needs the type and not the depth. Same
-// nearest-extent rule as `ff4EchoToPsx`.
+// Just the preset choice, for the sequence header, which needs the type and not the depth. The FF4
+// conversion emits HALL for every delay (see `ff4EchoToPsx`), so the delay is accepted and ignored: it is
+// kept in the signature because callers have one and because the reading it would have decided is still
+// available as `Ff4EchoMapping::nearestExtentType`.
 [[nodiscard]] unsigned ff4ReverbTypeForDelay(double echoDelayMs) noexcept;
+
+// The Hall preset's own delay path closest to the FF4 echo delay, in ms - the number that answers "what
+// does the FF4 tap best match inside Hall". Measured from the preset table, not described.
+[[nodiscard]] double ff4ClosestHallPathMs(double echoDelayMs) noexcept;
+
+// The PSX DECAY field (0..15, the low nibble of 0xB0) the converter emits for an FF4 GAIN rate. FITTED
+// FROM MEASUREMENT rather than calibrated: the field is the argmin of |the PSX field's own decay time -
+// the measured S-DSP GAIN decay law|, using `play::ff4DecayToSilenceMs` and
+// `play::ff4GainDecayToSilenceMs`. Exposed so tests/akao_bank_collections.cpp can re-run the sweep and
+// assert this is its argmin, which is what pins the table; the derivation and the measured field times are
+// in the definition.
+[[nodiscard]] unsigned psxDecayFieldForGainRate(unsigned gainRate) noexcept;
 
 // Decode the `.spc` snapshot's song and convert it to an FF7 AKAO Sequence the encoder can write.
 [[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeSpcToFf7(
@@ -455,7 +490,17 @@ struct SnesSongEntry {
   std::string title;
   std::uint32_t romOffset = 0;
   std::size_t length = 0;
+  // THE USED SAMPLES, in slot order, zeros removed. This is the list the mapping UI shows and the
+  // scorer maps; it is NOT positional - see `sampleSlots`.
   std::vector<int> sampleIds;
+  // THE RAW 16-SLOT MANIFEST, POSITIONALLY: `sampleSlots[k]` is the sample id `0xDB 0x40+k` selects, and
+  // 0 means the slot holds no instrument. Sibling to `sampleIds` rather than a replacement, because most
+  // consumers (the modal's rows, the scorer) want the used list and only the ones that speak in
+  // `0x40+k` - the `--snes-song` report and the SPC conversion's `songSampleIds` - need the positions.
+  // Kept separate because pre-filtering for everyone silently broke the positional contract: a song whose
+  // manifest had a zero before a used slot would shift every later slot by one (measured over the USA
+  // ROM: no song has that shape, so this is latent, not live - but the contract is the contract).
+  std::vector<int> sampleSlots;
 };
 
 // Probe and validate an SNES ROM image. `songCount` is measured by walking the song catalog, not
@@ -464,6 +509,16 @@ struct SnesSongEntry {
 
 // List all song routines available in the ROM, with the verified title and the sample manifest.
 [[nodiscard]] std::vector<SnesSongEntry> listSnesSongs(std::span<const std::uint8_t> romBytes);
+
+// THE SONG'S RAW SAMPLE MANIFEST, SLOT FOR SLOT - the ground truth a `0xDB 0x40+k` operand indexes.
+//
+// It is 16 entries because the ROM stores sixteen u16 per song, and a ZERO means "this slot has no
+// instrument". The entries are POSITIONAL: slot k is `manifest[k]`, and a caller that compacts the zeros
+// away is indexing a different array than the driver is. Exposed so a check can compare the id a slot
+// names with the sample data a note actually plays, which is the only way to see a cross-wire - a NAME
+// agreeing with an id proves nothing about which BRR came out.
+[[nodiscard]] std::vector<int> ff4RomSampleManifest(std::span<const std::uint8_t> romBytes,
+                                                    int songIndex);
 
 // Decode a ROM song by index and convert it to an FF7 AKAO Sequence. The ROM copy of a song carries
 // the 16-bit length prefix the SPC copy does not; everything else is the same walk, and the two agree

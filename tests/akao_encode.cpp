@@ -253,6 +253,75 @@ void testSyntheticRoundTrip() {
   }
 }
 
+// THE NES IMPORT'S SHAPE: a model with NO byte image.
+//
+// This is the case `--export-psf` could not encode at all ("size field (0) implies a length of 16, but the
+// sequence records 0"), and the case `akao::layoutImageLessSequence` exists for. It is tested as a ROUND
+// TRIP through the same functions the export and its readers use, because the interesting failure is not
+// whether the bytes are produced - the encoder's geometry gate already said that - but whether the bytes
+// are a sequence `findSequences`/`decodeAt` ACCEPT, which is how every consumer locates it.
+void testLayoutImageLessSequence() {
+  say("\n[layout] an image-less model is laid out, encodes, and decodes again\n");
+  TrackBytes t1{{0xA5, 0x04, 0x00, 0x16, 0xA0}};
+  TrackBytes t2{{0xA1, 0x2A, 0xA3, 0x64, 0x53, 0xA0}};
+  const std::vector<std::uint8_t> image = buildSequence(7, 3, kTimestamp, {t1, t2});
+  auto decoded = akao::decode(image, 0x800110C0);
+  if (!decoded.ok()) {
+    fail("the layout fixture decodes", std::string(akseq::base::codeName(decoded.error.code)) + ": " +
+                                          decoded.error.detail);
+    return;
+  }
+
+  // STRIP THE BYTE IMAGE. This is exactly what "imported from a NES ROM" means: events with opcodes and
+  // operands, and not one byte offset anywhere.
+  akao::Sequence bare = decoded.value;
+  bare.size = 0;
+  bare.length = 0;
+  bare.offset = 0;
+  // AND THE TRACK MASK, which is the bug this test exists for: every consumer derives the track count
+  // from the header's bitmask with `std::popcount`, so a model that never set it encodes a sequence that
+  // DECLARES ZERO TRACKS and no reader can find - the bytes look perfect and `findSequences` skips them.
+  // A fixture decoded from a real image already carries the mask, so it must be cleared here or this test
+  // would sail over the bug exactly as the real export did.
+  bare.trackBits = 0;
+  for (auto& track : bare.tracks) {
+    track.offset = 0;
+    track.loopPoint = 0;
+    track.loopEnd = 0;
+    for (auto& event : track.events) event.offset = 0;
+  }
+
+  akao::layoutImageLessSequence(bare);
+  if (bare.length == 0 ||
+      static_cast<std::uint32_t>(bare.size) + 0x10u != bare.length) {
+    fail("the layout sets size and length consistently", "length 0x" + std::to_string(bare.length));
+    return;
+  }
+  pass("the layout gives the model an image (length 0x" + std::to_string(bare.length) + ")");
+
+  auto encoded = akao::encode(bare, nullptr);
+  if (!encoded.ok()) {
+    fail("the laid-out model encodes", std::string(akseq::base::codeName(encoded.error.code)) + ": " +
+                                          encoded.error.detail);
+    return;
+  }
+  pass("the laid-out model encodes (" + std::to_string(encoded.value.size()) + " bytes)");
+
+  auto again = akao::decode(encoded.value, 0x800110C0);
+  if (!again.ok()) {
+    fail("the encoded bytes DECODE BACK, which is how every consumer finds a sequence",
+         std::string(akseq::base::codeName(again.error.code)) + ": " + again.error.detail);
+    return;
+  }
+  if (again.value.tracks.size() != bare.tracks.size()) {
+    fail("the round trip keeps every track",
+         std::to_string(again.value.tracks.size()) + " != " + std::to_string(bare.tracks.size()));
+    return;
+  }
+  pass("the encoded bytes decode back (" + std::to_string(again.value.tracks.size()) + " tracks, " +
+       std::to_string(again.value.noteCount) + " notes)");
+}
+
 void testGateCanFail() {
   say("\n[falsification] a changed model must change the bytes\n");
   // A corrupted event operand must move the output. This is the direct falsification of the gate:
@@ -808,6 +877,7 @@ int main(int argc, char** argv) {
   std::printf("G2 setup: fixture-independent checks (the gate must be able to fail)\n");
   std::fflush(stdout);
   testSyntheticRoundTrip();
+  testLayoutImageLessSequence();
   testGateCanFail();
   testEncoderRejectsBadModels();
   testDecoderRejectsItsOwnGarbage();

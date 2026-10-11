@@ -768,8 +768,11 @@ int main() {
       // it. A caller that does not gets the raw FF4 operand and a diagnostic saying so.
       SnesConvertOptions spcOptions = crossPath;
       spcOptions.songId = static_cast<std::uint16_t>(row.song);  // the ROM path writes the index
+      // THE SLOT-POSITIONAL MANIFEST, because `songSampleIds` is indexed by the `0xDB 0x40+k` operand
+      // while `sampleIds` has the zeros removed (docs/17 17.9.63). On this ROM no song has a gap before a
+      // used slot, so the two agree here; the contract is what is being honoured, not a live fix.
       for (const auto& entry : songs) {
-        if (entry.index == row.song) spcOptions.songSampleIds = entry.sampleIds;
+        if (entry.index == row.song) spcOptions.songSampleIds = entry.sampleSlots;
       }
       check(!spcOptions.songSampleIds.empty(),
             std::string("ROM song ") + std::to_string(row.song) + ": no sample manifest");

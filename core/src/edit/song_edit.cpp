@@ -561,7 +561,8 @@ bool applyByteShift(std::vector<std::uint8_t>& bytes, std::size_t at, int delta)
 Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const Sequence& edited,
                                 std::span<const std::uint8_t> flattened,
                                 const std::filesystem::path& outPath,
-                                std::span<const Shift> shifts) {
+                                std::span<const Shift> shifts,
+                                const ImageRewrite& rewriteImage) {
   auto chain = psf::loadChain(sourcePath);
   if (!chain.ok()) return Result<ExportReport>{ExportReport{}, chain.error};
 
@@ -638,10 +639,27 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   overlay.ranges = std::move(ranges.value);
 
   codec::akao::EncodeReport encodeReport{};
-  auto encoded = codec::akao::encodePreservingSource(edited, overlay, &encodeReport);
+  // AN IMAGE-LESS MODEL IS LAID OUT FIRST, then encoded plainly: there is no source image for the
+  // overlay path to preserve (see `layoutImageLessSequence` above). Everything that already carries a
+  // byte image keeps the overlay path unchanged.
+  codec::akao::Sequence laidOut;
+  const codec::akao::Sequence* toEncode = &edited;
+  // AN IMAGE-LESS MODEL IS LAID OUT FIRST. Gating this on the driver was tried and REVERTED: the converted
+  // NES sequence no longer reports driver `Nes` at this point, so the gate broke the NES export itself
+  // ("size field (0) implies a length of 16") - worse than the problem it was meant to solve. The FF4
+  // interaction is an open question, recorded in scratch/nes/RESUME.md.
+  if (edited.length == 0) {
+    laidOut = edited;
+    codec::akao::layoutImageLessSequence(laidOut);
+
+    toEncode = &laidOut;
+  }
+  auto encoded = toEncode == &edited
+                     ? codec::akao::encodePreservingSource(edited, overlay, &encodeReport)
+                     : codec::akao::encode(laidOut, &encodeReport);
   if (!encoded.ok()) return Result<ExportReport>{ExportReport{}, encoded.error};
 
-  if (encoded.value.size() != edited.length) {
+  if (encoded.value.size() != toEncode->length) {
     return Result<ExportReport>{
         ExportReport{},
         Error{Code::CorruptHeader, "exportSong: the encoder produced " +
@@ -657,7 +675,63 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   // and the version are carried through untouched.
   psf::WriteOptions options;
   options.preserveOriginalProgram = false;
-  auto bytes = psf::serialize(song, options);
+
+  psf::Psf toWrite = song;
+  // A REWRITE FORCES THE SELF-CONTAINED CONTAINER. The only rewrite this build has is the replaced
+  // sample bank, and a bank lives inside the merged program: an overlay that still names its `.psflib`
+  // would have the library's own bank put back over it, which is the defect this exists to fix. So the
+  // rewrite and the self-contained container are one request, not two.
+  const bool wantSelfContained = static_cast<bool>(rewriteImage) || outPath.extension() == ".psf";
+  if (wantSelfContained && chain.value.size() < 2) {
+    if (rewriteImage) {
+      return Result<ExportReport>{
+          ExportReport{},
+          Error{Code::Io,
+                "exportSong: replacing the sample bank needs a host whose bank lives in a `_lib` "
+                "library; this source is already self-contained"}};
+    }
+  }
+  if (wantSelfContained && chain.value.size() > 1) {
+    auto flat = psf::flatten(chain.value);
+    // WHERE THE SEQUENCE SITS IN THE FLATTENED IMAGE. It is NOT `sequenceInExe - 0x800`: that offset is
+    // relative to the SONG's own program, and the flattened image also carries the LIBRARY below it.
+    // For the FF7 pair the library's text starts at 0x80010000 and the song's at 0x801D0000, so the
+    // sequence belongs 0x1C0000 bytes into the image. Writing it at 0 punched the driver's own code out
+    // with note data, and the result was measurable: the exported file's driver never found a sequence
+    // (the oracle reported `driver=0`, no LSAX, no key-ons) while every byte of it looked plausible.
+    const bool haveOffset = flat.ok() && edited.vma >= flat.value.loadVma;
+    const std::size_t sequenceInImage =
+        haveOffset ? static_cast<std::size_t>(edited.vma - flat.value.loadVma) : 0;
+    const bool fits = haveOffset && flat.value.image.size() >= sequenceInImage + encoded.value.size();
+    if (!fits && rewriteImage) {
+      return Result<ExportReport>{
+          ExportReport{},
+          Error{Code::CorruptHeader,
+                "exportSong: the flattened image is too small to hold the edited sequence, so the bank "
+                "rewrite cannot be applied"}};
+    }
+    if (fits) {
+      std::copy(encoded.value.begin(), encoded.value.end(),
+                flat.value.image.begin() + static_cast<std::ptrdiff_t>(sequenceInImage));
+      if (rewriteImage) {
+        std::string rewriteError;
+        if (!rewriteImage(flat.value.image, &rewriteError)) {
+          return Result<ExportReport>{
+              ExportReport{},
+              Error{Code::Io, rewriteError.empty() ? "exportSong: the image rewrite failed"
+                                                   : rewriteError}};
+        }
+      }
+      auto made = psf::makeSelfContained(song, chain.value.front(), flat.value, flat.value.image);
+      if (made.ok()) {
+        toWrite = std::move(made.value);
+      } else if (rewriteImage) {
+        return Result<ExportReport>{ExportReport{}, made.error};
+      }
+    }
+  }
+
+  auto bytes = psf::serialize(toWrite, options);
   if (!bytes.ok()) return Result<ExportReport>{ExportReport{}, bytes.error};
 
   std::ofstream out(outPath, std::ios::binary);

@@ -318,3 +318,58 @@ add_executable(test_akao_snes test_akao_snes.cpp)
 target_link_libraries(test_akao_snes PRIVATE akseq_core)
 target_compile_options(test_akao_snes PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME test_akao_snes COMMAND test_akao_snes)
+
+# The Final Fantasy (NES, 1987) music decoder (docs/36). Fixture-free: the driver's own tables
+# are verbatim constants asserted against the document, and every stream in the walk tests is
+# assembled inside the test, so it runs on any machine.
+add_executable(nes_ff1 nes_ff1.cpp)
+target_link_libraries(nes_ff1 PRIVATE akseq_core)
+target_compile_options(nes_ff1 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_ff1 COMMAND nes_ff1)
+
+# The Final Fantasy II (NES, 1988) music decoder (docs/37). Fixture-free for the same reason:
+# Quantam's envelope dumps and the Main Theme's loop shape are rebuilt inside the test.
+add_executable(nes_ff2 nes_ff2.cpp)
+target_link_libraries(nes_ff2 PRIVATE akseq_core)
+target_compile_options(nes_ff2 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_ff2 COMMAND nes_ff2)
+
+# The Final Fantasy III (NES, 1990) music decoder (docs/38). Fixture-free like its siblings.
+add_executable(nes_ff3 nes_ff3.cpp)
+target_link_libraries(nes_ff3 PRIVATE akseq_core)
+target_compile_options(nes_ff3 PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_ff3 COMMAND nes_ff3)
+
+# The NES (2A03) sample-bank synthesis: the waveform laws, the tuning gate and the synthesized kick
+# (docs/40 Phase 2, docs/39 §3.1 and §5). Fixture-free.
+add_executable(nes_bank nes_bank.cpp)
+target_link_libraries(nes_bank PRIVATE akseq_core)
+target_compile_options(nes_bank PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_bank COMMAND nes_bank)
+
+# The NES import's driver registry (docs/40 Phase 1): where FF1/FF2/FF3's tables live in the ROMs,
+# cross-checked against the decoders' own accessors and the documents' quoted file offsets.
+add_executable(nes_drivers nes_drivers.cpp)
+target_link_libraries(nes_drivers PRIVATE akseq_core)
+target_compile_options(nes_drivers PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_drivers COMMAND nes_drivers)
+
+# FF1 landing in the document model (docs/40 §3's hub commitment): loops as edges, master ticks,
+# source bytes preserved, and the tally. Fixture-free.
+add_executable(nes_hub nes_hub.cpp)
+target_link_libraries(nes_hub PRIVATE akseq_core)
+target_compile_options(nes_hub PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_hub COMMAND nes_hub)
+
+# The model -> target codec: an imported NES sequence becomes the AKAO byte stream the existing
+# player reads (docs/40 §3, docs/39 §6.3/§7). Fixture-free.
+add_executable(nes_to_akao nes_to_akao.cpp)
+target_link_libraries(nes_to_akao PRIVATE akseq_core)
+target_compile_options(nes_to_akao PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_to_akao COMMAND nes_to_akao)
+
+# The iNES reader: which Final Fantasy a ROM is, and one song decoded out of it.
+add_executable(nes_rom nes_rom.cpp)
+target_link_libraries(nes_rom PRIVATE akseq_core)
+target_compile_options(nes_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME nes_rom COMMAND nes_rom)

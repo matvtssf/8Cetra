@@ -297,6 +297,67 @@ void testPolyphonySplitting() {
   fs::remove(tmpMidi);
 }
 
+// A KEY MIDI CANNOT HOLD IS NAMED IN THE FILE. FF7's key space runs to 191 and a per-instrument
+// transpose changes where the notation is PLACED, so a large positive transpose can put a part above
+// MIDI's 127. The export used to clamp silently - `data1 = clamp(key, 0, 127)` with nothing counted -
+// so a transpose looked as though it had taken effect while a cluster of notes all landed on 127. The
+// export has no warning channel of its own (`error` means failure), so the count goes into the file as
+// a text meta event; this is the check that it is there, and that the note really is at the limit.
+void testClampedKeyIsReported() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  using namespace akseq::midi;
+  Sequence seq;
+  seq.ppqn = 48;
+  seq.length = 4096;
+  seq.size = 4096 - 0x10;
+  seq.reverbType = 1;
+  Track track;
+  track.offset = 0x20;
+  std::uint32_t offset = 0x20;
+  for (const int key : {60, 140}) {
+    Event e;
+    e.offset = offset++;
+    e.opcode = 0x0B;
+    e.operandBytes = 0;
+    e.category = Category::Note;
+    e.mnemonic = "Note";
+    e.tick = 0;
+    e.duration = 48;
+    e.deltaTime = 48;
+    e.key = key;
+    track.events.push_back(e);
+  }
+  track.reachedEnd = true;
+  seq.tracks.push_back(std::move(track));
+
+  const std::string tmpMidi = "test_clamped_key.mid";
+  std::string err;
+  check(exportMidi(tmpMidi, seq, InstrumentModel{}, nullptr, &err),
+        "exportMidi with an out-of-range key succeeded");
+
+  std::ifstream in(tmpMidi, std::ios::binary);
+  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.close();
+  const std::string wanted = "clamped into MIDI's 0..127 key range";
+  const bool named = bytes.find(wanted) != std::string::npos;
+  std::printf("  key 140 export: warning text %s (%zu bytes in the file)\n",
+              named ? "present" : "MISSING", bytes.size());
+  check(named, "the export names the clamped key count in the file, not only in silence");
+  // And the note itself is at the limit rather than dropped: two note-ons, one of them 127.
+  std::size_t noteOns = 0;
+  bool saw127 = false;
+  for (std::size_t i = 0; i + 2 < bytes.size(); ++i) {
+    if (static_cast<std::uint8_t>(bytes[i]) == 0x90 && static_cast<std::uint8_t>(bytes[i + 2]) != 0) {
+      ++noteOns;
+      if (static_cast<std::uint8_t>(bytes[i + 1]) == 127) saw127 = true;
+    }
+  }
+  check(noteOns == 2, "both notes are still exported (a clamp is not a drop)");
+  check(saw127, "the out-of-range note is at MIDI's ceiling, which is what the warning says");
+  fs::remove(tmpMidi);
+}
+
 }  // namespace
 
 int main() {
@@ -304,6 +365,7 @@ int main() {
   testMidiRoundTrip();
   testPolyphonySplitting();
   testSf2Export();
+  testClampedKeyIsReported();
 
   std::printf("test_midi_sf2: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

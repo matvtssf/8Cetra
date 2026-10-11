@@ -125,56 +125,83 @@ Theme Theme::dark() {
 
 QString Theme::dialogStyleSheet() const {
   // Colours come from this Theme and nowhere else: %1 panel, %2 text, %3 pane, %4 border, %5 control,
-  // %6 control hover, %7 textDim, %8 accent.
+  // %6 control hover, %7 textDim, %8 accent, %9 panelAlt, %10 accentHover, %11 textFaint.
   return QStringLiteral(
-             // The dialog and its plain surfaces. LABELS ARE TRANSPARENT ON PURPOSE - a label with a
-             // background paints its own box, which is what made a card's two lines look like two
-             // separate framed elements in the Open modal.
-             "QDialog { background: %1; }"
+             // The dialog and its plain surfaces.
+             "QDialog { background: %1; color: %2; border: 1px solid %4; border-radius: 4px; }"
              "QLabel { background: transparent; color: %2; border: none; }"
-             "QLabel#dialogNote { color: %7; }"
-             "QLabel#openPrompt { font-weight: bold; font-size: 13px; color: %2; }"
-             "QLabel#openCardTitle { font-weight: bold; font-size: 12px; color: %2; }"
-             "QLabel#openCardDesc { font-size: 10px; color: %7; }"
+             "QLabel#dialogNote { color: %7; font-size: 11px; }"
+             "QLabel#dialogHeaderTitle { font-weight: bold; font-size: 14px; color: %2; }"
+             "QLabel#openPrompt { font-weight: bold; font-size: 14px; color: %2; }"
+             "QLabel#openCardTitle { font-weight: bold; font-size: 13px; color: %2; }"
+             "QLabel#openCardDesc { font-size: 11px; color: %7; }"
+             "QLabel#openCardPlatformLabel { background: transparent; border: none; font-size: 14px; font-weight: bold; color: %8; }"
+             "QLabel#openCardBadge { background: %1; border: 1px solid %4; border-radius: 2px;"
+             " padding: 2px 7px; font-weight: bold; font-size: 10px; color: %8; }"
+             "QLabel#openCardArrow { font-size: 14px; font-weight: bold; color: %7; }"
+             "QFrame#openCard:hover QLabel#openCardArrow { color: %10; }"
+             "QPushButton#modalCloseButton { background: transparent; border: none; color: %7; font-size: 13px; font-weight: bold; padding: 0px; border-radius: 2px; }"
+             "QPushButton#modalCloseButton:hover { background: %6; color: #ffffff; }"
+
              // Inputs.
-             "QSpinBox, QLineEdit, QComboBox { background: %3; color: %2;"
-             " border: 1px solid %4; border-radius: %9px; padding: 2px 6px;"
-             " selection-background-color: %8; }"
+             "QSpinBox { background: %3; color: %2; border: 1px solid %4; border-radius: 2px; padding: 1px 4px; selection-background-color: %8; min-height: 22px; }"
+             "QLineEdit, QComboBox { background: %3; color: %2; border: 1px solid %4; border-radius: 2px; padding: 4px 8px; selection-background-color: %8; min-height: 22px; }"
              "QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border: 1px solid %8; }"
-             // THE SPIN BOX'S STEPPER IS LEFT ENTIRELY TO QT, and that is a deliberate retreat after four
-             // failed attempts, each verified by looking at the pixels.
-             //
-             // What was tried, and what each actually rendered:
-             //   1. `::up-arrow { width:0; height:0; border-*: transparent; border-bottom: Npx solid }` -
-             //      the border-triangle idiom. Rendered a SOLID FILLED RECTANGLE. `background: none` on the
-             //      arrow did not change it.
-             //   2. A collapsing `qlineargradient` on the arrow. Also a solid rectangle - Qt paints a
-             //      sub-control's background across its ENTIRE rect, so neither trick can make a triangle.
-             //   3. Styling `::up-button` but omitting the `::up-arrow` rule, expecting Qt's native glyph to
-             //      remain. The arrows DISAPPEARED: styling the button at all stops Qt drawing its indicator.
-             //   4. Generating a real triangle PNG with QPainter and pointing `image: url(...)` at it. The
-             //      rules were inert and no file was written - not pursued to ground.
-             //
-             // So the honest choice is to define NOTHING for the stepper and keep Qt's own, which is
-             // correctly sized and themed for the widget' palette. It is the one part of these dialogs that
-             // does not literally match the stylesheet, and saying so is better than shipping a white block
-             // (or an invisible control) and calling it styled.
-             //             // Plain buttons: Cancel, and any QDialogButtonBox button.
+             "QComboBox QAbstractItemView { background: %1; color: %2; border: 1px solid %4;"
+             " selection-background-color: %8; selection-color: #ffffff; padding: 4px; }"
+
+             // Plain buttons and dialog actions.
              "QPushButton { background: %5; color: %2; border: 1px solid %4;"
-             " border-radius: %9px; padding: 4px 14px; min-height: 20px; }"
-             "QPushButton:hover { background: %6; }"
-             // A CARD BUTTON: the big choice buttons in the Open modal. Scoped by objectName so the plain
-             // rule cannot give the card a second border, and so the labels inside stay flat. `padding: 0`
-             // because the card's own layout supplies the inset - a button padding PLUS a layout margin is
-             // what pushed the card's text hard against its edge.
-             "QPushButton#openCard { background: %5; border: 1px solid %4;"
-             " border-radius: %10px; padding: 0px; text-align: left; }"
-             "QPushButton#openCard:hover { background: %6; border: 1px solid %8; }"
-             "QPushButton#openCard QLabel { background: transparent; border: none; }")
+             " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; font-size: 12px; }"
+             "QPushButton:hover { background: %6; border-color: %8; color: #ffffff; }"
+             "QPushButton:pressed { background: %9; }"
+             "QPushButton:disabled { background: %3; color: %11; border-color: %4; }"
+             "QPushButton:default, QPushButton#primaryButton { background: %8; color: #ffffff; border: 1px solid %8; }"
+             "QPushButton:default:hover, QPushButton#primaryButton:hover { background: %10; border-color: %10; }"
+
+             // A PASSIVE CARD — a dialog's header strip. No hover state at all, so a pane the user can
+             // only read cannot be mistaken for a control.
+             "QFrame#dialogCard { background: %9; border: 1px solid %4; border-radius: 2px; }"
+
+             // THE CLICKABLE CHOICE CARD in the Open modal — the ONLY `openCard` left, now that every
+             // passive header is a `dialogCard`. This one IS a button, so it keeps its hover lift.
+             "QFrame#openCard { background: %9; border: 1px solid %4;"
+             " border-radius: 3px; padding: 0px; }"
+             "QFrame#openCard:hover { background: %6; border: 1px solid %8; }"
+             "QFrame#openCard:focus { border: 1px solid %8; }"
+
+             // Tables in modals.
+             "QTableWidget { background: %3; border: 1px solid %4; border-radius: 3px;"
+             " gridline-color: %4; selection-background-color: %6; color: %2; }"
+             "QTableWidget::item { padding: 6px 10px; border-bottom: 1px solid %4; color: %2; }"
+             "QTableWidget::item:selected { background: %9; color: %2; }"
+             "QHeaderView::section { background: %1; color: %7; border: none; border-bottom: 1px solid %4;"
+             " border-right: 1px solid %4; padding: 7px 10px; font-weight: bold; font-size: 11px; }"
+
+             // Lists in modals.
+             "QListWidget { background: %3; border: 1px solid %4; border-radius: 3px; color: %2; }"
+             "QListWidget::item { padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.03); color: %2; }"
+             "QListWidget::item:selected { background: %6; color: #ffffff; }"
+             "QListWidget::item:hover { background: %9; }"
+
+             // Scroll areas.
+             "QScrollArea { background: transparent; border: none; }"
+             "QScrollArea > QWidget > QWidget { background: transparent; }"
+
+             // Tabs in modals.
+             "QTabWidget::pane { background: %9; border: 1px solid %4; border-radius: 3px; padding: 8px; }"
+             "QTabBar::tab { background: %3; color: %7; border: 1px solid %4; border-top-left-radius: 2px;"
+             " border-top-right-radius: 2px; padding: 6px 16px; font-weight: bold; font-size: 11px; margin-right: 2px; }"
+             "QTabBar::tab:selected { background: %9; color: %2; border-bottom: 1px solid %9; }"
+             "QTabBar::tab:hover { background: %6; }"
+
+             // Checkboxes in modals.
+             "QCheckBox { color: %2; font-size: 12px; spacing: 8px; }"
+             "QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid %4; border-radius: 2px; background: %3; }"
+             "QCheckBox::indicator:checked { background: %8; border-color: %8; }")
       .arg(panelBg.name(), textPrimary.name(), paneBg.name(), border.name(), controlBg.name(),
-           controlBgHover.name(), textDim.name(), accent.name())
-      .arg(metrics::kRadiusSmall)
-      .arg(metrics::kRadius);
+           controlBgHover.name(), textDim.name(), accent.name(), panelAltBg.name(), accentHover.name())
+      .arg(textFaint.name());
 }
 
 }  // namespace akseq::ui

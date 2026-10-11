@@ -226,6 +226,11 @@ void clampSettings(Settings& settings) noexcept {
   if (settings.windowY < -1) settings.windowY = -1;
   settings.dividerPercent =
       std::clamp(settings.dividerPercent, kMinDividerPercent, kMaxDividerPercent);
+  settings.dividerPercentRack =
+      std::clamp(settings.dividerPercentRack, kMinDividerPercent, kMaxDividerPercent);
+  if (settings.dividerPercent + settings.dividerPercentRack > 90) {
+    settings.dividerPercentRack = std::max(kMinDividerPercent, 90 - settings.dividerPercent);
+  }
   settings.arrangementZoom = std::clamp(settings.arrangementZoom, kMinZoom, kMaxZoom);
   // 0 is a real value here - it means "fit the pane" - so it is clamped separately rather than being
   // treated as an out-of-range zoom.
@@ -345,6 +350,8 @@ Settings parseSettings(std::string_view text) {
           ok = parseBool(value, settings.windowMaximized);
         } else if (key == "dividerPercent") {
           ok = parseInt(value, settings.dividerPercent);
+        } else if (key == "dividerPercentRack") {
+          ok = parseInt(value, settings.dividerPercentRack);
         } else if (key == "notationZoom") {
           ok = parseInt(value, settings.notationZoom);
         } else if (key == "timelineFit") {
@@ -412,6 +419,7 @@ std::string formatSettings(const Settings& settings) {
   appendInt(out, "windowH", value.windowH);
   appendBool(out, "windowMaximized", value.windowMaximized);
   appendInt(out, "dividerPercent", value.dividerPercent);
+  appendInt(out, "dividerPercentRack", value.dividerPercentRack);
   appendInt(out, "notationZoom", value.notationZoom);
   appendInt(out, "arrangementZoom", value.arrangementZoom);
   appendBool(out, "timelineFit", value.timelineFit);

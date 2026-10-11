@@ -8,10 +8,12 @@
 #include <QFont>
 #include <QHeaderView>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPushButton>  // `QDialogButtonBox::button()` returns one, and setText needs the complete type
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <span>
 
@@ -50,20 +52,45 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
                            QWidget* parent)
     : QDialog(parent), theme_(theme), currentType_(currentType) {
   setWindowTitle(text("reverb.title"));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumWidth(560);
-  // The shared dialog stylesheet, so this modal matches the Open and Tempo modals rather than coming out in
-  // Qt's default light styling.
+  setMinimumWidth(620);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 18, 18, 18);
+  column->setSpacing(12);
 
-  // THE SCOPE, SAID OUT LOUD. Reached from the Songs tab because the preset is a song-header field; saying so
-  // here is what stops the dialog reading as a setting for the selected track.
-  auto* note = new QLabel(text("reverb.note.song"), this);
+  // Modern Hero Header Strip
+  auto* headerFrame = new QFrame(this);
+  headerFrame->setObjectName(QStringLiteral("dialogCard"));
+  auto* headerLayout = new QVBoxLayout(headerFrame);
+  headerLayout->setContentsMargins(14, 12, 14, 12);
+  headerLayout->setSpacing(4);
+
+  auto* titleRow = new QHBoxLayout();
+  titleRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* title = new QLabel(text("reverb.title"), headerFrame);
+  title->setObjectName(QStringLiteral("openCardTitle"));
+  titleRow->addWidget(title);
+  titleRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), headerFrame);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  titleRow->addWidget(closeBtn);
+
+  headerLayout->addLayout(titleRow);
+
+  auto* note = new QLabel(text("reverb.note.song"), headerFrame);
   note->setWordWrap(true);
-  note->setObjectName(QStringLiteral("dialogNote"));
-  column->addWidget(note);
+  note->setObjectName(QStringLiteral("openCardDesc"));
+  headerLayout->addWidget(note);
+
+  column->addWidget(headerFrame);
 
   table_ = new QTableWidget(this);
   table_->setObjectName(QStringLiteral("reverbTable"));
@@ -81,9 +108,10 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
   for (int c = 1; c < 4; ++c) {
     table_->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
   }
+  table_->horizontalHeader()->setFixedHeight(30);
+  table_->verticalHeader()->setDefaultSectionSize(30);
 
-  // THE ROWS COME FROM THE CONVERTER'S OWN TABLE. `psxReverbInfo()` is what `ff4EchoToPsx` matches against, so
-  // a preset's numbers here are the numbers the derivation used - not a second copy that could drift.
+  // THE ROWS COME FROM THE CONVERTER'S OWN TABLE.
   const std::span<const akseq::codec::snes::PsxReverbInfo> presets = akseq::codec::snes::psxReverbInfo();
   table_->setRowCount(static_cast<int>(presets.size()));
   int currentRow = -1;
@@ -94,10 +122,8 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
     const bool isCurrent = static_cast<int>(preset.type) == currentType_;
     if (isCurrent) currentRow = row;
 
-    // The type number is shown because it is what the header stores and what the MML view prints as
-    // `#reverb N` - a user who reads "Half Echo" here and "#reverb 6" there needs the two to connect.
-    QString name = QStringLiteral("%1  %2").arg(preset.type).arg(QString::fromUtf8(preset.name));
-    if (isCurrent) name += QStringLiteral("  ") + text("reverb.current");
+    QString name = QStringLiteral("%1: %2").arg(preset.type).arg(QString::fromUtf8(preset.name));
+    if (isCurrent) name += QStringLiteral("  [") + text("reverb.current") + QStringLiteral("]");
 
     const auto* hardware = akseq::chip::spu::reverbPresetForType(preset.type);
     const std::size_t bufferBytes =
@@ -113,24 +139,15 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
                                  isCurrent));
     table_->setItem(row, 3, cell(buffer, isCurrent));
   }
-  // FALL BACK TO THE FIRST ROW when the header names a preset this build cannot reach (0, or past the table):
-  // every row is still a legal choice, and a dialog that opened with nothing selected would apply a type the
-  // user never saw.
   table_->selectRow(currentRow >= 0 ? currentRow : 0);
-  // THE TABLE IS AS TALL AS ITS ROWS, not as tall as the dialog. A QTableWidget's default policy expands it to
-  // whatever space is left, and the Japanese dialog - which is the taller of the two once the provenance line
-  // wraps - drew six rows and then a band of empty table, which reads as a seventh preset that failed to load.
   table_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
   {
-    int rowsHeight = table_->horizontalHeader()->sizeHint().height() + 2 * table_->frameWidth();
-    for (int row = 0; row < table_->rowCount(); ++row) rowsHeight += table_->rowHeight(row) + 1;
-    table_->setFixedHeight(rowsHeight);
+    int rowsHeight = table_->horizontalHeader()->height() + 2 * table_->frameWidth();
+    for (int row = 0; row < table_->rowCount(); ++row) rowsHeight += table_->rowHeight(row);
+    table_->setFixedHeight(rowsHeight + 6);
   }
   column->addWidget(table_);
 
-  // THE PROVENANCE, for a preset nobody chose. An FF4 import's preset is the output of a nearest-extent match on
-  // the S-DSP echo delay, and saying which delay - and what the match could not carry across - is the difference
-  // between a setting and a guess.
   if (derivedFromFf4Echo) {
     auto* derived = new QLabel(
         text("reverb.note.derived", {{"delay", QString::number(ff4EchoDelayMs, 'f', 0).toStdString()}}), this);
@@ -140,7 +157,10 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
   }
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-  buttons->button(QDialogButtonBox::Ok)->setText(text("dialog.ok"));
+  auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+  okBtn->setText(text("dialog.ok"));
+  okBtn->setObjectName(QStringLiteral("primaryButton"));
+  okBtn->setDefault(true);
   buttons->button(QDialogButtonBox::Cancel)->setText(text("dialog.cancel"));
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
@@ -151,6 +171,15 @@ void ReverbDialog::selectRowForCheck(int row) {
   if (table_ == nullptr) return;
   if (row < 0 || row >= table_->rowCount()) return;
   table_->selectRow(row);
+}
+
+void ReverbDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
 }
 
 int ReverbDialog::chosenType() const {

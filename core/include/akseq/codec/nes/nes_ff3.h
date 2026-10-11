@@ -1,0 +1,222 @@
+// Akao Sequencer — Final Fantasy III (NES, 1990) music decoder: Hiroshi Nakamura's engine in
+// PRG bank $36 (docs/38, from Quantam's specification v1.0 + the everything8215 disassembly).
+//
+// WHAT CHANGED FROM FF2 (docs/38 §7): FIVE channels (square 1, square 2, triangle, NOISE, and the
+// kick — the DMC driven in direct-load mode, docs/38 §3), indexed ASR volume envelopes (41
+// entries) and pitch envelopes (16 entries) in bank $36, note auto-release (sustain = 3/4 of the
+// note's length), hardware-sweep access (`$F8`), noise presets (`$F9`/`$FA`), TWO loop levels,
+// per-channel `$FF` ends, and direct-BPM tempo (the accumulator ticks at ≥ 150 — docs/38 §2.4).
+//
+// THE KICK CHANNEL IS NOT PITCHED. Its note handler is `LDA #$FF / STA $4011` gated by song
+// volume ≥ 5 (docs/38 §3): every kick note is a full-scale DAC pulse. The model records kick
+// notes as percussion events with key 0; the conversion synthesizes the pulse (docs/39 §5).
+//
+// NOISE NOTES CARRY NOISE VALUES, NOT MIDI KEYS. The noise key table (docs/38 §2.6, the driver's
+// own 4-octave table at 36:87BD) maps the note byte to a `$400E` period byte: octaves 0-1 are
+// white noise, 2-3 are periodic (tonal, ≈50 cents sharp), and octaves 4-5 exist only for the
+// presets. Ff3Note.key on the noise channel is the RAW NOISE VALUE; the channel kind tells the
+// consumer what it means.
+//
+// THE WALK (driver-exact, same split as nes_ff1.h/nes_ff2.h): counted `$FB` loops replay under
+// their two-level counters (`$FC` decrements the inner counter and jumps while non-zero; `$FD`
+// is the volta — when the inner counter's bit0 is set it ends the inner loop and jumps); the
+// walk stops when control returns to an already-processed `$FB`/`$FE`, at `$FF`, or at the
+// budget. Loops are recorded as edges with plays normalised (n+1 for a counted `$FB nn`).
+//
+// ENVELOPES ARE SELECTED BY INDEX (docs/38 §4): the model records the (duty, volume-envelope
+// index, pitch-envelope index) triple per track; the shared tables live at fixed bank-$36
+// addresses (36:9A7C volume, 36:9EAB pitch) and their decode is Phase 3's job, exactly as FF2's
+// address-addressed envelopes are recorded by address.
+
+#pragma once
+
+#include "akseq/base/error.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::nes {
+
+using base::Code;
+using base::Error;
+
+template <class T>
+using Result = base::Result<T>;
+
+// --- layout constants (docs/38 §§1-2; code+tables in bank $36, data across mapped banks) ----
+
+inline constexpr std::uint16_t kFf3BankBase = 0x8000;
+inline constexpr int kFf3ChannelCount = 5;         // sq1, sq2, tri, noise, kick
+inline constexpr int kFf3OctaveCount = 6;          // $EF-$F4; C2-B7 for squares
+inline constexpr int kFf3LengthCodeCount = 16;
+inline constexpr int kFf3VolumeEnvCount = 41;      // $29 structures at 36:9A7C
+inline constexpr int kFf3PitchEnvCount = 16;       // word[0x10] at 36:9EAB
+inline constexpr int kFf3LoopLevels = 2;           // `$FB` nests two deep (docs/38 §5)
+
+// MIDI key of the lowest C: the frequency table's first entry is $06AB ≈ 65.4 Hz = C2
+// (docs/38 §2.2), so key = 36 + octave*12 + pitchClass spans C2(36)-B7(95+12... the engine's own
+// six octaves span C2-B7 = MIDI 36-107 for the squares.
+inline constexpr int kFf3BaseMidiKey = 36;  // C2
+
+// The tempo accumulator's threshold (docs/38 §2.4): `36/8B31-8B4C` adds the tempo byte to a
+// 16-bit counter every frame and fires a tick when it reaches $96 = 150 (the high-byte subtract
+// is `SBC #$00`). tick = 2.5/t seconds; one tick is one frame at the default 150.
+inline constexpr int kFf3TempoThreshold = 150;
+
+inline constexpr std::size_t kFf3MaxEventsPerTrack = 100000;
+
+// The song pointer tables (docs/38 §1.1): five segments, each an array of words at a fixed CPU
+// address in a mapped bank. {first track id, table CPU address, containing-bank id}.
+struct Ff3TableSegment {
+  int firstTrack;             // first track id covered ($00-based)
+  std::uint16_t tableCpu;     // CPU address of the segment's first entry
+  std::uint8_t bank;          // the PRG bank mapped for it
+};
+inline constexpr Ff3TableSegment kFf3TrackTables[] = {
+    {0x00, 0xA000, 0x37}, {0x19, 0xA000, 0x38}, {0x2B, 0x8C77, 0x36},
+    {0x37, 0xB3AE, 0x39}, {0x3B, 0xB400, 0x09},
+};
+inline constexpr int kFf3SongCount = 65;  // $00-$40
+
+// The driver's own duration table (36:8805, verbatim; identical values to FF2's — docs/38 §2.2).
+[[nodiscard]] std::span<const std::uint16_t, kFf3LengthCodeCount> ff3Durations() noexcept;
+
+// The noise key table (36:87BD, verbatim; docs/38 §2.6): SIX octaves × 12 keys → the `$400E`
+// byte. Values ≥ $80 select the periodic mode (octaves 2-3); octave 4 is the closed-hi-hat row
+// ($04) and octave 5 the snare row ($0B) — the two `$F9`/`$FA` presets.
+[[nodiscard]] std::span<const std::uint8_t, 72> ff3NoiseKeys() noexcept;
+
+// The frequency table (36:872D, verbatim): six octaves × twelve 11-bit periods, indexed
+// [octave * 12 + pitchClass], octave 0 = C2. The same table serves squares and triangle.
+[[nodiscard]] std::span<const std::uint16_t, 72> ff3NoteFreqs() noexcept;
+
+// --- the decoded model ------------------------------------------------------
+
+enum class Ff3Channel : std::uint8_t {
+  Square1 = 0,
+  Square2 = 1,
+  Triangle = 2,
+  Noise = 3,
+  Kick = 4,
+};
+
+struct Ff3Note {
+  std::int32_t tick = 0;
+  std::int32_t key = 0;            // MIDI for sq/tri (36 + octave*12 + pitch); the RAW noise
+                                   // value for noise; 0 for kick (no pitch)
+  std::int32_t lengthTicks = 0;    // the written span; auto-release = 3/4 (docs/38 §4.2)
+  std::uint8_t lengthCode = 0;
+  std::uint8_t octave = 0;
+  std::uint16_t offset = 0;        // CPU offset of the note byte
+};
+
+struct Ff3Event {
+  std::uint16_t offset = 0;
+  std::int32_t tick = 0;
+  std::uint8_t opcode = 0;
+  // The command's own operand bytes where it has them (`$E0` tempo, `$F5-$F7` timbre, `$F8` sweep,
+  // `$FB` loop count), else zero. Kept because the hub landing (nes_hub.cpp) must copy the SOURCE's
+  // bytes rather than re-derive them.
+  std::array<std::uint8_t, 2> operands{};
+  std::uint8_t operandBytes = 0;
+  const char* mnemonic = "?";
+};
+
+struct Ff3LoopEdge {
+  enum class Kind : std::uint8_t {
+    Begin,     // `$FB nn` (level armed)
+    End,       // `$FC` (inner counter decremented; jump while non-zero)
+    Volta,     // `$FD` (jump taken when the inner counter's bit0 is set)
+    Goto,      // `$FE`
+  };
+  Kind kind = Kind::Goto;
+  std::uint16_t atOffset = 0;
+  std::uint16_t destOffset = 0;
+  std::int32_t count = 0;
+  bool infinite = false;
+};
+
+struct Ff3Track {
+  Ff3Channel channel = Ff3Channel::Square1;
+  bool present = false;
+  std::uint16_t startOffset = 0;
+  std::vector<Ff3Note> notes;
+  std::vector<Ff3Event> events;
+  std::vector<Ff3LoopEdge> loopEdges;
+  std::vector<std::string> diagnostics;
+  bool reachedEnd = false;
+  bool loopsForever = false;
+  bool budgetExhausted = false;
+  std::uint16_t loopDest = 0;
+  std::int32_t loopTick = 0;
+  std::int32_t endTick = 0;
+  // Channel state at the end of the pass.
+  int tempo = 150;                 // BPM (docs/38 §2.4)
+  int channelVolume = 15;          // `$E1-$EE`; 2..15
+  int octave = 0;                  // 0..5
+  int dutyPercent = 125;           // 125/25/50 ($F5-$F7); stored as the percent
+  int volumeEnvIndex = -1;         // `$F5-$F7` operand 2 ($FF = none)
+  int pitchEnvIndex = -1;          // operand 3 ($FF = none)
+};
+
+struct Ff3Song {
+  std::uint8_t trackNumber = 0;    // $00-$40
+  std::array<std::uint16_t, kFf3ChannelCount> streamOffsets{};  // CPU addresses, $FFFF = absent
+  std::vector<Ff3Track> tracks;
+  std::size_t noteCount = 0;
+  std::vector<std::string> diagnostics;
+};
+
+// Decode one channel's stream. Same termination contract as decodeFf1Track/decodeFf2Track.
+[[nodiscard]] Result<Ff3Track> decodeFf3Track(std::span<const std::uint8_t> bank,
+                                              std::uint16_t startOffset, Ff3Channel channel);
+
+// Decode one song from the five stream addresses (the caller resolved the pointer-table segment;
+// docs/38 §6). `$FFFF` = absent channel. `trackNumber` must be $00-$40.
+[[nodiscard]] Result<Ff3Song> decodeFf3Song(std::span<const std::uint8_t> bank,
+                                            const std::array<std::uint16_t, kFf3ChannelCount>&
+                                                streamOffsets,
+                                            std::uint8_t trackNumber);
+
+// ONE ASR VOLUME ENVELOPE, as the driver stores it: a directory entry holds pointers to the envelope's
+// attack, decay and release data, and each of those is "a list of envelope values terminated by FF"
+// (ff3j.asm, bank $36, at $9A7C). The levels are 0..15, which is what the driver multiplies by the
+// channel volume: `volume = channelVolume * (envelopeValue + modification)`.
+struct Ff3AsrEnvelope {
+  std::vector<std::uint8_t> attack;   // the run stored inline, right after the entry's three pointers
+  std::vector<std::uint8_t> decay;    // at the entry's second pointer
+  std::vector<std::uint8_t> release;  // at the entry's third pointer
+  std::uint16_t entry = 0;            // the entry's own address, for diagnostics
+};
+
+// Decode the whole volume-envelope directory. `window` is bank $36's $8000-$9FFF image, which is where the
+// driver keeps it - NOT the music bank the streams come from. The count comes from the DRIVER's own table
+// ($9A7C through $9ACC, 33 entries), not from a guess: docs/38 said 41 and the ROM says 33.
+inline constexpr int kFf3VolumeEnvelopeCount = 33;
+[[nodiscard]] Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(
+    std::span<const std::uint8_t> window);
+
+// One step of an expanded envelope: a level (0..15) to write at an absolute tick.
+struct Ff3EnvelopeStep {
+  std::int32_t tick = 0;
+  std::uint8_t level = 0;
+};
+
+// Expand an envelope into the steps the driver would play. THE TIMING IS PASSED IN, NOT ASSUMED:
+// `stepTicks` is how many ticks one driver call covers and `releaseTick` is where the release run begins
+// (the driver's auto-release). Neither is guessed here - the call cadence of the driver's envelope routine
+// has to be read out of `scratch/quantam/ff3j.asm` first (see RESUME round 74), and a wrong constant would
+// make FF3 sound worse than the tallied state it is in now.
+//
+// The attack run plays from `startTick`, the decay run follows it, and the release run is laid so it ENDS
+// at `releaseTick`. Steps land at `startTick + i * stepTicks`.
+[[nodiscard]] std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope,
+                                                            std::int32_t startTick,
+                                                            std::int32_t stepTicks,
+                                                            std::int32_t releaseTick);
+
+}  // namespace akseq::codec::nes

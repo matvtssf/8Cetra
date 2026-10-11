@@ -55,6 +55,9 @@ class ReverbDialog : public QDialog {
   // indexes are ignored rather than clamped, because a caller asking for a row that is not there has a bug.
   void selectRowForCheck(int row);
 
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
  private:
   Theme theme_;
   QTableWidget* table_ = nullptr;

@@ -30,7 +30,11 @@ constexpr int kToolbarHeight = 40;
 // is what is left over after the row's other needs). What is known and stable is the pane's CONTENT height:
 // 78px, from `--report`. 44 makes the header 26 + 44 = 70 and leaves the row ~78px after its margins, which is
 // clearance, plus 4px so the bottom rim is not touching the boundary.
-constexpr int kRibbonHeight = 48;
+//
+// 48 still clipped, reported from the sequencer view: the data pane's bottom rim sat on the ribbon's edge. 52
+// gives the row four more pixels of clearance — the padding the user asked for — without recomputing anything
+// from the pane, which is the trap the paragraph above records.
+constexpr int kRibbonHeight = 52;
 constexpr int kTitleHeight = 26;
 constexpr int kHeaderHeight = kTitleHeight + kRibbonHeight;
 // The frameless window's top strip: the menu bar plus the drag area beside it. This REPLACES the OS caption,
@@ -50,7 +54,7 @@ constexpr int kScrollBarThickness = 11;
 constexpr int kDividerThickness = 6;
 constexpr int kPad = 8;
 constexpr int kPadSmall = 4;
-constexpr int kRadius = 4;
+constexpr int kRadius = 2;
 constexpr int kRadiusSmall = 2;
 constexpr int kMinPaneHeight = 90;
 }  // namespace metrics

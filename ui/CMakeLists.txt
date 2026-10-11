@@ -42,6 +42,8 @@ add_executable(akseq-qt WIN32
   io_dialogs.cpp
   keyboard_pane.h
   keyboard_pane.cpp
+  knob.h
+  knob.cpp
   mml_view.h
   mml_view.cpp
   modulation_dialog.h

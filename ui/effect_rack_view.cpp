@@ -1,7 +1,9 @@
 #include "effect_rack_view.h"
 
 #include "akseq/edit/modulation.h"
+#include "akseq/edit/song_edit.h"  // bpmForPeriod — the tempo band reads the same conversion the player does
 #include "akseq/loc/loc.h"
+#include "akseq/view/song_layout.h"  // the bar grid the track list draws
 
 #include <QElapsedTimer>
 #include <QFontMetrics>
@@ -42,6 +44,11 @@ constexpr int kHeaderHeight = 34;
 // rescaled per lane — a lane that quietly changes scale is a lane that lies.
 constexpr double kValueMax = 127.0;
 constexpr int kPlotPad = 6;
+// THE TEMPO MAP, on the Main page. The user: "because it's also a timeline, maybe we can devote some
+// vertical room for the tempo map." A band pinned to the BOTTOM of the page — always visible however
+// many lanes the track has — carrying the song's own 0xE8 Tempo events as a step plot, which is what a
+// tempo map is: the speed holds, then it changes.
+constexpr int kTempoHeight = 30;
 
 }  // namespace
 
@@ -99,12 +106,22 @@ class LaneCanvas : public QWidget {
   [[nodiscard]] int xForTick(std::int32_t tick) const;
   [[nodiscard]] QString valuesText(const EffectLane& lane) const;
   void paintLane(QPainter& p, const EffectLane& lane, const QRect& band);
+  // The tempo map band at the bottom of the Main page, shared by every paint path that has a song.
+  void paintTempoBand(QPainter& p);
 
   int page_ = 0;
   const akseq::codec::akao::Sequence* seq_ = nullptr;
   int track_ = -1;
   EffectKind kind_ = EffectKind::Volume;
   std::vector<EffectLane> lanes_;
+  // THE SONG'S TEMPO MAP, tick -> BPM, sorted by tick. Collected in `rebuild` from the 0xE8 events and
+  // drawn as the Main page's bottom band; unused on the per-effect pages.
+  using TempoPoint = std::pair<std::int32_t, double>;
+  std::vector<TempoPoint> tempo_;
+  double tempoMin_ = 0.0;
+  double tempoMax_ = 0.0;
+  // The bar grid's ticks, one per measure — shared by every band the page draws.
+  std::vector<std::int32_t> measureTicks_;
   Theme theme_ = Theme::dark();
   int originX_ = 0;
   double pixelsPerTick_ = 1.0;
@@ -136,7 +153,44 @@ int LaneCanvas::xForTick(std::int32_t tick) const {
 
 void LaneCanvas::rebuild() {
   lanes_.clear();
-  if (seq_ == nullptr || track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
+  tempo_.clear();
+  measureTicks_.clear();
+  if (seq_ == nullptr) return;
+
+  // THE TEMPO MAP AND THE BAR GRID ARE SONG FACTS, not per-track ones, so they are collected before the
+  // track check: the Main page draws them whether or not a track has been chosen yet.
+  const int ppqn = seq_->ppqn > 0 ? seq_->ppqn : 48;
+  for (const auto& track : seq_->tracks) {
+    for (const auto& e : track.events) {
+      if (e.opcode != 0xE8 || e.category != akseq::codec::akao::Category::Tempo) continue;
+      const auto period = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      if (period == 0) continue;
+      tempo_.push_back({e.tick, akseq::edit::bpmForPeriod(period, ppqn)});
+    }
+  }
+  std::sort(tempo_.begin(), tempo_.end(),
+            [](const TempoPoint& a, const TempoPoint& b) { return a.first < b.first; });
+  tempoMin_ = 0.0;
+  tempoMax_ = 0.0;
+  for (const TempoPoint& point : tempo_) {
+    if (tempoMin_ == 0.0 || point.second < tempoMin_) tempoMin_ = point.second;
+    tempoMax_ = std::max(tempoMax_, point.second);
+  }
+
+  {
+    akseq::view::SongLayoutOptions gridOptions;
+    gridOptions.rowHeight = 1;
+    gridOptions.rowGap = 0;
+    gridOptions.rulerHeight = 0;
+    gridOptions.blockWidth = 1;
+    gridOptions.blockInset = 0;
+    gridOptions.labelWidth = 0;
+    const akseq::view::SongLayout gridLayout = akseq::view::buildSongLayout(*seq_, gridOptions);
+    measureTicks_.reserve(gridLayout.measures.size());
+    for (const auto& mark : gridLayout.measures) measureTicks_.push_back(mark.tick);
+  }
+
+  if (track_ < 0 || track_ >= static_cast<int>(seq_->tracks.size())) return;
 
   const auto all = akseq::edit::effectLanes(*seq_, static_cast<std::uint8_t>(track_), nullptr);
   if (page_ == 0) {
@@ -199,6 +253,16 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   p.fillRect(band, theme_.windowBg);
   p.setPen(theme_.border);
   p.drawLine(band.left(), band.top(), band.right(), band.top());
+
+  // THE BAR GRID, the same vertical lines per measure the track list's rows carry: "these vertical lines
+  // need to show in both the track list and the effects main." Drawn after the band's surface and before
+  // the curve, so a line reads as part of the band's background.
+  for (std::int32_t measureTick : measureTicks_) {
+    const int x = xForTick(measureTick);
+    if (x < band.left() + 1 || x > band.right()) continue;
+    p.setPen(theme_.gridLine);
+    p.drawLine(x, band.top() + 1, x, band.bottom());
+  }
 
   if (page_ == 0) {
     // The lane's label, in the left column, so it is never drawn over the data. The name comes from the
@@ -319,6 +383,9 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
     p.setPen(theme_.textFaint);
     p.drawText(rect(), Qt::AlignCenter,
                QString::fromStdString(akseq::loc::tr("status.track.none")));
+    // A SONG IS LOADED EVEN IF NO TRACK IS CHOSEN, and the tempo map is the song's, so the band still
+    // draws under the "select a track" sentence.
+    if (!tempo_.empty()) paintTempoBand(p);
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
@@ -332,12 +399,25 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                   akseq::loc::tr("lanes.none", {{"track", std::to_string(track_ + 1)}}))
             : QString::fromStdString(akseq::loc::tr("rack.no.values",
                                                     {{"effect", akseq::edit::effectKindName(kind_)}}));
-    p.drawText(rect(), Qt::AlignCenter, none);
+    // THE MESSAGE DOES NOT OWN THE WHOLE PAGE on Main: the tempo map below still draws, because a track
+    // that touches no effects is still a track in a song that has a tempo. The message is centred in the
+    // room above the band rather than across the whole widget.
+    if (page_ == 0 && !tempo_.empty()) {
+      const QRect above(0, 0, width(), height() - kTempoHeight);
+      p.drawText(above, Qt::AlignCenter, none);
+      paintTempoBand(p);
+    } else {
+      p.drawText(rect(), Qt::AlignCenter, none);
+    }
     lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
     return;
   }
 
   const int viewW = width();
+  // THE TEMPO MAP'S ROOM IS RESERVED FIRST, on the Main page: the lanes stop above it, so the band is
+  // visible however many effects the track has. "Devote some vertical room for the tempo map" — the user's
+  // own ask — is exactly this: the lanes' space ends where the band begins.
+  const int tempoTop = page_ == 0 && !tempo_.empty() ? height() - kTempoHeight : height();
   int y = 0;
   for (const auto& lane : lanes_) {
     // THE USER'S VERTICAL ZOOM scales the band. Clamped so a lane cannot be zoomed below the height at which
@@ -349,6 +429,7 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
                                      std::max(40, height() - kPlotPad * 2));
     const int bandW = std::max(1, viewW - originX_);
     const QRect band(originX_, y, bandW, bandH);
+    if (page_ == 0 && y + bandH > tempoTop) break;  // the tempo band owns the bottom of the page
     if (band.top() > height()) break;
 
     // The per-effect page's value strip, above its band. Drawn before the band so the band's own edge sits
@@ -370,7 +451,85 @@ void LaneCanvas::paintEvent(QPaintEvent* event) {
   p.setPen(theme_.border);
   p.drawLine(originX_ - 1, 0, originX_ - 1, height());
 
+  // ---- THE TEMPO MAP, pinned to the Main page's bottom ------------------------------------------
+  //
+  // A STEP PLOT, because that is what a tempo map is: the speed holds at one value, then it changes. The
+  // y scale spans the song's own BPM range — a song at a single tempo draws one centred line at that
+  // tempo rather than a flat line at an arbitrary edge.
+  if (page_ == 0 && !tempo_.empty()) {
+    paintTempoBand(p);
+  }
+
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+}
+
+// The band itself, shared by the normal paint and the no-lanes paint: one drawing of the tempo map,
+// whichever message shares the page with it.
+void LaneCanvas::paintTempoBand(QPainter& p) {
+  const int tempoTop = height() - kTempoHeight;
+  const int viewW = width();
+  {
+    const int bandW = std::max(1, viewW - originX_);
+    const QRect band(originX_, tempoTop, bandW, kTempoHeight);
+    p.fillRect(band, theme_.windowBg);
+    p.setPen(theme_.border);
+    p.drawLine(band.left(), band.top(), band.right(), band.top());
+
+    // The label column: the band's name at the top and the range it is drawn at at the bottom, so the
+    // plot is readable without hovering and the two texts do not overlap. "Tempo" from the catalog, like
+    // every band label.
+    p.setPen(theme_.textDim);
+    p.drawText(QRect(metrics::kPad, tempoTop + 2, std::max(40, originX_ - metrics::kPad * 2),
+                     kTempoHeight - 4),
+               Qt::AlignLeft | Qt::AlignTop,
+               QString::fromStdString(akseq::loc::tr("rack.tempo")));
+    p.setPen(theme_.textFaint);
+    p.drawText(QRect(metrics::kPad, tempoTop + 2, std::max(40, originX_ - metrics::kPad * 2),
+                     kTempoHeight - 4),
+               Qt::AlignLeft | Qt::AlignBottom,
+               QStringLiteral("%1-%2").arg(static_cast<int>(tempoMin_ + 0.5))
+                   .arg(static_cast<int>(tempoMax_ + 0.5)));
+
+    // The steps. The y scale pads by a tenth of the range so the first and last steps do not sit ON the
+    // band's edges; a flat map (min == max) is drawn as one CENTRED line, not a line glued to the bottom
+    // by a zero fraction.
+    const bool flat = tempoMax_ - tempoMin_ < 0.05;
+    const double span = flat ? 1.0 : (tempoMax_ - tempoMin_);
+    const int plotTop = band.top() + 4;
+    const int plotBottom = band.bottom() - 3;
+    const int plotH = std::max(1, plotBottom - plotTop);
+    const auto yForBpm = [&](double bpm) {
+      if (flat) return (plotTop + plotBottom) / 2;
+      const double f = std::clamp((bpm - tempoMin_) / span, 0.0, 1.0);
+      return plotBottom - static_cast<int>(std::lround(f * plotH));
+    };
+    p.setClipRect(band.adjusted(0, 1, 0, 0));
+    p.setPen(QPen(theme_.accentHover, 1.6));
+    p.setBrush(Qt::NoBrush);
+    QPainterPath steps;
+    bool started = false;
+    std::int32_t lastTick = 0;  // the song's own end, so the final tempo holds to the right edge
+    for (const auto& track : seq_->tracks) lastTick = std::max(lastTick, track.endTick);
+    for (const TempoPoint& point : tempo_) {
+      const int x = xForTick(point.first);
+      const int py = yForBpm(point.second);
+      if (!started) {
+        steps.moveTo(x, py);
+        started = true;
+      } else {
+        steps.lineTo(x, py);  // vertical: the change
+        steps.lineTo(x + 1, py);
+      }
+    }
+    if (started) steps.lineTo(xForTick(lastTick), yForBpm(tempo_.back().second));
+    p.drawPath(steps);
+    p.setPen(Qt::NoPen);
+    p.setBrush(theme_.accentHover);
+    for (const TempoPoint& point : tempo_) {
+      p.drawEllipse(QPointF(xForTick(point.first), yForBpm(point.second)), 2.0, 2.0);
+    }
+    p.setClipRect(QRect(), Qt::NoClip);
+  }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -424,14 +583,23 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
 void EffectRackView::setTheme(const Theme& theme) {
   theme_ = theme;
   if (tabs_ != nullptr) {
-    // The tab strip is a Qt widget, so its colours come from a stylesheet — one string, built from the
-    // theme, so the strip cannot hold a colour the theme does not know about.
+    // THE TABS DRESS LIKE THE TRANSPORT'S OWN MODE BUTTONS — the user: "can we make the tabs down below
+    // in the effects rack look more like the ADSR/VOL/FULL buttons?" Those buttons are the channel strip's
+    // mode switcher (see TransportBar's construction): a small bold label on the window background, a
+    // hover lift in the control colour, and the SELECTED tab lit in the accent with its own border. Same
+    // palette, same radius, so the rack reads as the same family of control.
+    QFont tabFont = tabs_->font();
+    tabFont.setPixelSize(7);
+    tabFont.setBold(true);
+    tabs_->setFont(tabFont);
     tabs_->setStyleSheet(
-        QStringLiteral("QTabBar::tab { background: %1; color: %2; border: 1px solid %3; "
-                       "padding: 4px 10px; margin-right: 1px; }"
-                       "QTabBar::tab:selected { background: %4; color: %5; border-bottom-color: %4; }")
-            .arg(theme_.panelBg.name(), theme_.textDim.name(), theme_.border.name(),
-                 theme_.headerBg.name(), theme_.textPrimary.name()));
+        QStringLiteral(
+            "QTabBar::tab { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; "
+            "padding: 2px 8px; margin-right: 1px; font-weight: bold; }"
+            "QTabBar::tab:hover { background: %4; color: %5; }"
+            "QTabBar::tab:selected { background: %6; color: %5; border: 1px solid %6; }")
+            .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
+                 theme_.controlBgHover.name(), theme_.textPrimary.name(), theme_.accent.name()));
   }
   applyTheme();
 }

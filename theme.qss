@@ -1,0 +1,111 @@
+/* ========================================================================= */
+/* 8Cetra Modern Theme Stylesheet (Live Hot-Reload)                          */
+/* ========================================================================= */
+
+/* General Transparency & Global Defaults */
+QLabel {
+    background: transparent;
+}
+
+/* Ensure Side Icon Rail has pristine icon display */
+#iconRail {
+    background: #191c24;
+    border-right: 1px solid #303848;
+}
+
+#iconRail QToolButton {
+    background: transparent;
+    border: none;
+    border-left: 2px solid transparent;
+    border-radius: 2px;
+    padding: 0px;
+}
+
+#iconRail QToolButton:hover {
+    background: #242936;
+}
+
+#iconRail QToolButton:checked {
+    background: #4a90e2;
+    border-left: 2px solid #5ba0f2;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Sidebar & Detail Lists (Instruments & Samples)                            */
+/* ------------------------------------------------------------------------- */
+
+QListWidget {
+    background: #13161d;
+    color: #dce2ec;
+    border-right: 1px solid #303848;
+    border-top: none;
+    border-bottom: none;
+    border-left: none;
+    font-size: 12px;
+}
+
+QListWidget::item {
+    padding: 6px 12px;
+    margin: 2px 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+    border-radius: 2px;
+    color: #dce2ec;
+}
+
+QListWidget::item:hover {
+    background: #242936;
+    color: #ffffff;
+}
+
+QListWidget::item:selected {
+    background: #283042;
+    color: #ffffff;
+    border-left: 3px solid #4a90e2;
+    font-weight: bold;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Instrument Metadata Inspector Form                                        */
+/* ------------------------------------------------------------------------- */
+
+QLineEdit {
+    background: #191c24;
+    color: #dce2ec;
+    border: 1px solid #303848;
+    border-radius: 2px;
+    padding: 4px 10px;
+    min-height: 24px;
+    font-size: 12px;
+}
+
+QLineEdit:focus {
+    border: 1px solid #4a90e2;
+    background: #1e222d;
+    color: #ffffff;
+}
+
+QSpinBox {
+    background: #191c24;
+    color: #dce2ec;
+    border: 1px solid #303848;
+    border-radius: 2px;
+    padding: 2px 8px;
+    min-height: 24px;
+    font-size: 12px;
+}
+
+QSpinBox:focus {
+    border: 1px solid #4a90e2;
+    background: #1e222d;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Dialogs & Popup Modals                                                    */
+/* ------------------------------------------------------------------------- */
+
+QDialog {
+    background: #191c24;
+    color: #dce2ec;
+    border: 1px solid #3e485c;
+    border-radius: 4px;
+}

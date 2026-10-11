@@ -197,6 +197,9 @@ class PianoRollView : public QAbstractScrollArea {
 
  signals:
   void pianoKeyClicked(int key);
+  // THE KEY IS UP. Emitted on mouse release after a keyboard press, so the shell can stop the audition —
+  // key-on on press, key-off on release, the user's own wording — rather than the old fixed-length blip.
+  void pianoKeyReleased();
   void playheadSeeked(std::int32_t tick);
   void noteSelected(int track, std::size_t eventIndex);
   // A committed pitch change or length change. Emitted on RELEASE, not on every mouse move: a drag is

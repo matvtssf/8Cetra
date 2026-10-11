@@ -236,14 +236,16 @@ int SampleViewPane::listCount() const { return list_ == nullptr ? 0 : list_->cou
 
 void SampleViewPane::setTheme(const Theme& theme) {
   theme_ = theme;
-  // The list is a control now, so it needs the panel's own treatment rather than the palette's defaults: a
-  // list with a bright selection bar in a dark pane reads as a different application.
-  setStyleSheet(QStringLiteral("QLabel { color: %1; }"
-                               "QListWidget { background: %2; color: %1; border: none; }"
-                               "QListWidget::item { padding: 1px 6px; }"
-                               "QListWidget::item:selected { background: %3; color: %1; }")
-                    .arg(theme_.textDim.name(), theme_.sidebarBg.name(), theme_.accent.name()));
-  if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1));
+  setStyleSheet(QStringLiteral(
+                    "QLabel { background: transparent; color: %1; }"
+                    "QListWidget { background: %2; color: %5; border: 1px solid %4; border-radius: 2px; font-size: 12px; }"
+                    "QListWidget::item { padding: 5px 8px; margin: 1px 2px; border-radius: 2px; border-bottom: 1px solid rgba(255,255,255,0.03); color: %5; }"
+                    "QListWidget::item:hover { background: %6; color: #ffffff; }"
+                    "QListWidget::item:selected { background: %7; color: #ffffff; font-weight: bold; }")
+                    .arg(theme_.textDim.name(), theme_.sidebarBg.name(), theme_.accent.name(),
+                         theme_.border.name(), theme_.textPrimary.name(), theme_.panelAltBg.name(),
+                         theme_.controlBgHover.name()));
+  if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1, true));
   if (auto* wave = static_cast<SampleWave*>(wave_)) wave->setTheme(theme);
   update();
 }
@@ -508,48 +510,57 @@ void SampleWave::paintEvent(QPaintEvent* event) {
     return;
   }
 
-  // The loop region first, so the waveform draws over it. A loop that cannot be seen is a loop nobody can
-  // reason about.
+  // The loop boundary lines.
   const int n = static_cast<int>(samples->size());
   if (loopStart_ >= 0 && loopEnd_ > loopStart_ && n > 0) {
     const int x0 = plot.left() + loopStart_ * plot.width() / n;
     const int x1 = plot.left() + loopEnd_ * plot.width() / n;
-    QColor loopFill = theme_.accent;
-    loopFill.setAlpha(38);
-    p.fillRect(QRect(x0, plot.top(), std::max(1, x1 - x0), plot.height()), loopFill);
     p.setPen(QPen(theme_.accent, 1, Qt::DashLine));
     p.drawLine(x0, plot.top(), x0, plot.bottom());
     p.drawLine(x1, plot.top(), x1, plot.bottom());
   }
 
-  // One vertical min/max span per output column, which is the honest way to draw a waveform: it shows the
-  // envelope of what is there rather than a single sample per pixel picked by whichever decimation the
-  // drawing code happened to use.
   const int mid = plot.center().y();
   const double half = std::max(1.0, (plot.height() - 8) / 2.0);
   const std::size_t count = samples->size();
   const int columns = plot.width();
 
-  p.setPen(theme_.accentHover);
+  // Baseline
+  p.setPen(theme_.rowLine);
+  p.drawLine(plot.left(), mid, plot.right(), mid);
+
+  // Line waveform: a single clean, continuous line waveform connecting the peak sample of each column
+  p.setRenderHint(QPainter::Antialiasing, true);
+  p.setPen(QPen(theme_.accentHover, 1.5));
+  QPainterPath wavePath;
+  bool started = false;
+
   for (int x = 0; x < columns; ++x) {
     const std::size_t from = static_cast<std::size_t>(x) * count / static_cast<std::size_t>(columns);
     std::size_t to = static_cast<std::size_t>(x + 1) * count / static_cast<std::size_t>(columns);
     if (to <= from) to = from + 1;
     if (to > count) to = count;
 
-    std::int16_t lo = 0;
-    std::int16_t hi = 0;
+    std::int16_t peak = 0;
     for (std::size_t i = from; i < to; ++i) {
-      lo = std::min(lo, (*samples)[i]);
-      hi = std::max(hi, (*samples)[i]);
+      const std::int16_t val = (*samples)[i];
+      if (std::abs(val) > std::abs(peak)) {
+        peak = val;
+      }
     }
-    const int y0 = mid - static_cast<int>(lo / 32768.0 * half);
-    const int y1 = mid - static_cast<int>(hi / 32768.0 * half);
-    p.drawLine(plot.left() + x, y0, plot.left() + x, y1);
+
+    const qreal px = plot.left() + x;
+    const qreal py = mid - (static_cast<qreal>(peak) / 32768.0 * half);
+
+    if (!started) {
+      wavePath.moveTo(px, py);
+      started = true;
+    } else {
+      wavePath.lineTo(px, py);
+    }
   }
 
-  p.setPen(theme_.rowLine);
-  p.drawLine(plot.left(), mid, plot.right(), mid);
+  p.drawPath(wavePath);
 
   // THE LOOP START VALUES, ON THE PICTURE (the user: "The waveform view should be showing any sample loop
   // start values"). Three labels in the catalog's own marker words, each at the line it names, each with the

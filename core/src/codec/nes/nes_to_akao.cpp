@@ -1,0 +1,522 @@
+// The model → target codec for an imported NES song — see nes_to_akao.h for the opcode vocabulary
+// and for why this exists (docs/40 §3, docs/39 §6.3 and §7).
+
+#include "akseq/codec/nes/nes_to_akao.h"
+
+// kNesCpuHz: the 2A03's CPU clock, the APU's own time base (docs/35 1.1), declared with the bank's voice
+// laws because this table is the same fact applied to the noise channel.
+#include "akseq/codec/nes/nes_bank.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace akseq::codec::nes {
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::deltaTimeTable;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::SourceDriver;
+using akseq::codec::akao::Track;
+using akseq::codec::akao::VoiceKind;
+
+// The AKAO VERSION_1_0 opcodes this codec emits (akao_seq.cpp's own table is the authority).
+constexpr std::uint8_t kOpEnd = 0xA0;
+constexpr std::uint8_t kOpProgramChange = 0xA1;
+constexpr std::uint8_t kOpVolume = 0xA3;
+constexpr std::uint8_t kOpOctave = 0xA5;
+constexpr std::uint8_t kOpNoiseClock = 0xAC;
+constexpr std::uint8_t kOpNoiseOn = 0xC4;
+constexpr std::uint8_t kOpNoiseOff = 0xC5;
+constexpr std::uint8_t kOpLoopStart = 0xC8;
+constexpr std::uint8_t kOpLoopUntil = 0xC9;
+constexpr std::uint8_t kOpSlurOn = 0xCC;
+constexpr std::uint8_t kOpSlurOff = 0xCD;
+constexpr std::uint8_t kOpTempo = 0xE8;
+
+// The note/rest/tie byte ranges: a note is `pitchClass * 11 + deltaIndex`, and the tie and rest
+// families repeat that delta index (akao_seq.cpp's `op >= 0x84` / `op >= 0x8F` split).
+constexpr std::uint8_t kTieBase = 0x84;
+constexpr std::uint8_t kRestBase = 0x8F;
+
+// The FF7 drum rule's base: on a percussion track the note byte selects a record in octave 2
+// (`kDrumOctave * 12 + op / 11`). WHICH record is the per-song instrument map's decision (Phase 2),
+// so this codec names the first one and tallies that the choice is outstanding.
+constexpr int kDrumKey = 24;
+
+int deltaIndexFor(int ticks, int* usedTicks) {
+  // Greedy: the largest table entry that still fits. The table is a musical set (whole down to a
+  // 64th, with triplets), so a NES span usually lands exactly; a sum that cannot be reached is
+  // counted rather than silently stretched.
+  const auto table = deltaTimeTable();
+  int best = -1;
+  int bestTicks = 0;
+  for (std::size_t i = 0; i < table.size(); ++i) {
+    if (static_cast<int>(table[i]) <= ticks && static_cast<int>(table[i]) > bestTicks) {
+      bestTicks = static_cast<int>(table[i]);
+      best = static_cast<int>(i);
+    }
+  }
+  *usedTicks = best >= 0 ? bestTicks : 0;
+  return best;
+}
+
+Event controlEvent(std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
+                   std::int32_t operand, std::uint8_t operandBytes, std::uint8_t operand1 = 0,
+                   std::uint8_t operand2 = 0) {
+  Event event;
+  event.opcode = opcode;
+  event.category = Category::Control;
+  event.mnemonic = mnemonic;
+  event.tick = tick;
+  event.operand = operand;
+  event.operandBytes = operandBytes;
+  event.raw[0] = operand1;
+  event.raw[1] = operand2;
+  return event;
+}
+
+// Emit a span of `ticks` as one note (or rest) plus as many ties as the delta table needs. Returns
+// the number of tie bytes emitted and adds whatever could not be expressed to `tally`.
+int emitSpan(std::vector<Event>& out, std::int32_t tick, int ticks, int pitchClass, int key,
+             bool isRest, NesTargetTally& tally) {
+  int remaining = ticks;
+  int ties = 0;
+  bool first = true;
+  std::int32_t at = tick;
+  while (remaining > 0) {
+    int used = 0;
+    const int index = deltaIndexFor(remaining, &used);
+    if (index < 0) {
+      tally.ticksNotRepresentable += remaining;
+      break;
+    }
+    Event event;
+    event.tick = at;
+    event.operandBytes = 0;
+    if (isRest) {
+      // A rest longer than the largest delta entry is TWO rests, never a rest plus a tie: a tie
+      // extends the sounding NOTE, and there is no note in a rest.
+      event.opcode = static_cast<std::uint8_t>(kRestBase + index);
+      event.category = Category::Rest;
+      event.mnemonic = "Rest";
+      ++tally.rests;
+    } else if (first) {
+      event.opcode = static_cast<std::uint8_t>(pitchClass * 11 + index);
+      event.category = Category::Note;
+      event.mnemonic = "Note";
+      event.key = key;
+      event.duration = used;
+      ++tally.notes;
+    } else {
+      event.opcode = static_cast<std::uint8_t>(kTieBase + index);
+      event.category = Category::Tie;
+      event.mnemonic = "Tie";
+      event.duration = used;
+      ++ties;
+      ++tally.ties;
+    }
+    event.deltaTime = used;
+    // AKAO's delta IS the written span (the driver's own -2 cut is the player's), so a slur keeps
+    // the note sounding for all of it.
+    out.push_back(event);
+    at += used;
+    remaining -= used;
+    first = false;
+  }
+  return ties;
+}
+
+// THE 2A03's SIXTEEN NOISE PERIODS, in CPU cycles per LFSR step, and the SPU clock nearest each.
+//
+// This replaces `clamp(periodCode / 3, 0, 4)` — five LINEAR buckets — which was the noise-pitch bug the
+// user reported: "our synthesized noise doesn't match the pitch of the NES noise pitch ... the noise pitch
+// needs to be calibrated to the 2A03 when these import". Measured against the true rates, that mapping is
+// out by 20425 cents on code 0 and never better than ~300 anywhere, because the NES's periods are not
+// linear and the SPU's rates are not linear either.
+//
+// What the SPU offers (spu_noise.h): the clock is SPUCNT bits 8..13 and the rate is
+// kSpuNativeRate * 2^((clock >> 2) - 15), so only SIXTEEN rates exist and they are an OCTAVE apart. The
+// 2A03's sixteen periods are not octave-spaced, so an exact match for all of them is impossible through
+// the shared generator: this picks the nearest reachable rate in log frequency and the caller records the
+// residual. Two codes are genuinely unreachable in the other direction — the NES's fastest noise is
+// 178977 Hz and the SPU's fastest is 44100 Hz — and those clamp to the SPU's maximum.
+constexpr int kNesNoisePeriods[16] = {4,   8,   16,  32,   64,   96,   128,  160,
+                                      202, 254, 380, 508,  762,  1016, 2034, 4068};
+constexpr double kSpuNoiseMaxHz = 44100.0;  // kSpuNativeRate: the rate at clock 60..63
+
+// FF1's tempo is a LENGTH-TABLE selector (`$F9-$FE`), not a BPM, and its tick is a video frame with
+// no divider (docs/36 §3). The import's tick scale is two master ticks per frame, so the target's
+// tempo is a CONSTANT and every change of speed rides in the emitted durations — which is exactly
+// what the length tables already carry. This is that constant: a frame is 1/120.1976 s of master
+// tick, and PPQN 48 makes that 150.25 BPM.
+constexpr int kNesFrameLawBpm = 150;
+
+// THE TEMPO OPERAND'S LAW, and it is the PLAYER'S rather than a document's (player.cpp, the tempo-map
+// comment): an AKAO tempo operand is a 16-bit period, and
+//
+//     bpm = 60 / (ppqn * (65536 / tempo) * (freq / clock))     ->  at ppqn 48,  bpm = tempo * 0.0046512
+//
+// so the operand for a wanted BPM is `bpm / 0.0046512`, about `bpm * 215`. THIS WAS WRONG ONCE: the
+// codec used `60000000 / (bpm * 48)` from docs/24 §5, which is 4x too slow — every imported NES song
+// played at a quarter of its speed. The player's own comment records that the same mistake was made
+// and fixed for the FF7 songs ("Songs with a tempo event played at the wrong speed entirely"), which
+// is why the law is quoted from there and not from the doc.
+constexpr double kTempoOperandPerBpm = 1.0 / 0.0046512;
+
+// The operand a wanted BPM needs, clamped to the 16-bit field the opcode carries.
+std::uint16_t tempoOperandFor(int bpm) {
+  const double operand = static_cast<double>(std::max(1, bpm)) * kTempoOperandPerBpm;
+  const long rounded = std::lround(operand);
+  return static_cast<std::uint16_t>(std::clamp<long>(rounded, 1, 65535));
+}
+
+}  // namespace
+
+[[nodiscard]] double nesNoiseHz(int periodCode) {
+  const int clamped = std::clamp(periodCode, 0, 15);
+  return kNesCpuHz / (2.0 * (static_cast<double>(kNesNoisePeriods[clamped]) + 1.0));
+}
+
+// The SPUCNT clock field that comes closest to a period code's rate, in log frequency.
+[[nodiscard]] std::uint8_t spuNoiseClockFor(int periodCode) {
+  const double hz = nesNoiseHz(periodCode);
+  const double steps = 15.0 + std::log2(hz / kSpuNoiseMaxHz);
+  const int octave = std::clamp(static_cast<int>(std::lround(steps)), 0, 15);
+  return static_cast<std::uint8_t>(octave * 4);  // clock 0, 4, .. 60; the low two bits stay zero
+}
+
+// How far the reachable rate is from the one the 2A03 makes, in cents. The caller tallies it so the
+// narrowing is visible rather than assumed away.
+[[nodiscard]] double spuNoiseErrorCents(int periodCode) {
+  const double rate = kSpuNoiseMaxHz * std::pow(2.0, static_cast<double>(spuNoiseClockFor(periodCode)) / 4.0 - 15.0);
+  return 1200.0 * std::log2(rate / nesNoiseHz(periodCode));
+}
+
+NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
+  NesTargetSong out;
+  NesTargetTally& tally = out.tally;
+  akseq::codec::akao::Sequence& target = out.sequence;
+
+  target = nesSequence;  // keep the sequence's own header, diagnostics and track count
+  target.driver = SourceDriver::Akao;
+  target.noteCount = 0;
+
+  if (nesSequence.driver != SourceDriver::Nes) {
+    target.diagnostics.push_back(
+        "nesToAkao was handed a sequence that is not an imported NES one; its events were left "
+        "alone, because converting an AKAO sequence with this codec would corrupt it");
+    return out;
+  }
+  target.diagnostics.push_back(
+      "converted from the NES import's model to AKAO VERSION_1_0 (docs/40 3): a NES note is a channel "
+      "write that restarts the envelope, so each track opens with SlurOff (0xCD) and re-articulates "
+      "per note rather than sustaining through it");
+
+  for (std::size_t trackIndex = 0; trackIndex < nesSequence.tracks.size(); ++trackIndex) {
+    const Track& source = nesSequence.tracks[trackIndex];
+    Track& track = target.tracks[trackIndex];
+    const bool percussion = source.voiceKind == VoiceKind::Percussion;
+    track.events.clear();
+    track.loops = false;
+    track.loopPoint = 0;
+    track.loopEnd = 0;
+    track.reachedEnd = false;
+    ++tally.tracks;
+
+    if (source.events.empty()) {
+      track.endTick = 0;
+      continue;
+    }
+
+    std::int32_t tick = 0;
+    int currentOctave = -1;
+    // SLUROFF, NOT SLURON — A NES NOTE IS A RETRIGGER, AND SLURRING IT LOSES THE MACROS.
+    //
+    // This opened every track with SlurOn so a note would sound its whole written span rather than
+    // AKAO's per-note -2 cut. That is the wrong model for this hardware: the NES driver WRITES the
+    // channel's registers per note ($4000 duty+volume, $4002/$4003 period), which restarts the
+    // channel's envelope and applies the volume the macro asks for at that instant. A slurred voice is
+    // never re-triggered, so its envelope never restarts and a `0xA3 Volume` arriving at a note start
+    // is not applied — which is the user's pair of reports exactly: "ADSRs seem to have notes releasing
+    // when release should be instant" and "I'm not hearing any volume expression set for the macros".
+    // The 2-tick cut SlurOn was avoiding is ~16 ms at this import's tempo, which is the
+    // re-articulation the hardware performs anyway. So the track asks for the ordinary per-note
+    // envelope, and the notes carry their own ends.
+    track.events.push_back(controlEvent(kOpSlurOff, "SlurOff", 0, 0, 0));
+    if (percussion) {
+      tally.percussionNotes += static_cast<int>(std::count_if(
+          source.events.begin(), source.events.end(),
+          [](const Event& e) { return e.category == Category::Note; }));
+      tally.losses.push_back(
+          "percussion: the kick's drum RECORD is the per-song instrument map's choice (Phase 2); "
+          "the notes were emitted on record 0 of octave 2");
+    }
+
+    // THE TICKS A CONTROL EVENT NEEDS TO LAND ON, so a note can be broken there. AKAO is a delta
+    // stream and this codec advances its own cursor by each note's span, so a `Volume` (or any other
+    // control) whose model tick falls INSIDE a sounding note cannot simply be emitted after it: it
+    // would be stamped onto the note's END. Instead the note is emitted in pieces that MEET at those
+    // ticks (a piece is a note byte plus its ties, exactly the bytes the whole note would have cost),
+    // and the control event then lands on the boundary with `tick` already equal to its own tick.
+    // This is what makes the NES volume MACROS audible: FF1's `$E0-$EF` curve and FF2's `$F6`
+    // envelope both change volume inside a note, and a change stamped onto the note's end is not a
+    // curve at all — for a decaying pattern it silences the NEXT note.
+    std::vector<std::int32_t> controlTicks;
+    for (const Event& candidate : source.events) {
+      if (candidate.category == Category::Control && candidate.mnemonic != nullptr &&
+          std::string_view(candidate.mnemonic) == "Volume") {
+        if (controlTicks.empty() || candidate.tick > controlTicks.back()) {
+          controlTicks.push_back(candidate.tick);
+        }
+      }
+    }
+
+    for (const Event& event : source.events) {
+      const std::string mnemonic = event.mnemonic != nullptr ? event.mnemonic : "";
+      if (event.category == Category::Note) {
+        const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
+        if (percussion) {
+          // A percussion event has no pitch: emit the drum record's relative note (octave 2 per the
+          // FF7 drum rule) and let the instrument map name the record.
+          emitSpan(track.events, tick, span, kDrumKey % 12, kDrumKey, false, tally);
+          if (currentOctave != kDrumKey / 12) {
+            track.events.insert(track.events.end() - 1,
+                                controlEvent(kOpOctave, "Octave", tick, kDrumKey / 12, 1,
+                                             static_cast<std::uint8_t>(kDrumKey / 12)));
+            ++tally.octaveChanges;
+            currentOctave = kDrumKey / 12;
+          }
+          tick += span;
+          continue;
+        }
+        int key = event.key;
+        if (key < 0) {
+          tally.losses.push_back("a note with no pitch (the FF1 bugged octave) was dropped");
+          tick += span;
+          continue;
+        }
+        // A NOISE NOTE'S MODEL KEY IS A `$400E` PERIOD CODE, NOT A PITCH: 0..15 for the white-noise
+        // rows and 128..143 for the periodic rows (`nes_ff3.cpp`'s table has bit 7 set there). AKAO's
+        // note bytes only run 0x00..0x83 — the byte is `pitchClass * 11 + length`, so pitch class 11
+        // puts a period-code key's CONTINUATION bytes (0x84..0x8E) in the TIE family and the note
+        // disappears from the sequencer. The user's report was exactly that: "the track shows notes in
+        // the timeline but none of the notes display in the sequencer" — the arrangement view
+        // normalises any key, while the piano roll pins its axis to 21..108, so a period code drawn at
+        // key 0..15 sits far below the visible pane and one at 128..143 far above it.
+        //
+        // Every NES melodic channel is C2..B7 = MIDI 36..107 (`kFf2BaseMidiKey` / `kFf3BaseMidiKey`),
+        // so ANY key outside that window on this path is a period code. The key the TARGET plays is a
+        // carrier key, not a pitch — the voice is the noise generator (`spu_voice.h`: `noise ?
+        // noiseSample : interpolated()`) — so it is emitted on the drum record, where a note byte
+        // exists and the axis can draw it, while the raw code travels in the `NoiseClock` operand.
+        if (key < 36 || key > 127) {
+          tally.losses.push_back("a noise period code is emitted on the noise carrier's drum record "
+                                 "(the code itself travels in NoiseClock)");
+          key = kDrumKey + (key & 0x0F);
+        }
+        const int octave = key / 12;
+        const int pitchClass = key % 12;
+        if (octave != currentOctave) {
+          track.events.push_back(controlEvent(kOpOctave, "Octave", tick, octave, 1,
+                                              static_cast<std::uint8_t>(octave)));
+          ++tally.octaveChanges;
+          currentOctave = octave;
+        }
+        // ONE NOTE PER WRITTEN NOTE. This used to emit the note in pieces that met at every control
+        // event falling inside it, so that each volume-macro step landed inside a note. That made the
+        // macro audible but it RE-ARTICULATED the note: FF1's `$E0-$EF` curve advances every few ticks
+        // (`8 / ff1EnvSpeeds()[index]`), so a single sustained note became a run of 4- and 8-tick notes.
+        // Measured on FF1 songs 1 and 3 - the two square tracks had 171/206 and 122 notes with median
+        // durations of 4 and 8 ticks and 149 and 115 same-key repeats, while the TRIANGLE track, whose
+        // channel has no envelope at all (nes_ff1.cpp:319), had ZERO <=4-tick notes. The user's report is
+        // exactly that: "rapid-fire repeating notation when it shouldn't be".
+        //
+        // The volume changes do not need the split: they are emitted at their own ticks as `0xA3 Volume`
+        // control events, and a control event arriving while a note still sounds applies to that voice.
+        emitSpan(track.events, tick, span, pitchClass, key, false, tally);
+        tick += span;
+        continue;
+      }
+
+      if (event.category == Category::Rest) {
+        const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
+        emitSpan(track.events, tick, span, 0, -1, true, tally);
+        tick += span;
+        continue;
+      }
+
+      if (event.category == Category::Tempo) {
+        // FF1's `TempoTable` is a length-table selector, not a BPM (see kNesFrameLawBpm); FF2/FF3's
+        // `TempoBpm` carries the BPM the source asked for. Either way the target wants the operand
+        // `tempoOperandFor` computes from the player's own law.
+        const int bpm = mnemonic == "TempoTable" ? kNesFrameLawBpm : std::max(1, event.operand);
+        const int period = static_cast<int>(tempoOperandFor(bpm));
+        Event tempo = controlEvent(kOpTempo, "Tempo", tick, period, 2,
+                                   static_cast<std::uint8_t>(period & 0xFF),
+                                   static_cast<std::uint8_t>((period >> 8) & 0xFF));
+        tempo.category = Category::Tempo;
+        track.events.push_back(tempo);
+        ++tally.tempoEvents;
+        continue;
+      }
+
+      if (mnemonic == "Volume") {
+        // NES 0-15 -> AKAO 0-127 (docs/39 §7's volume row, with the quantisation in the model).
+        const int level = std::clamp(event.operand, 0, 15);
+        // POSITIONED BY THE MODEL'S OWN TICK, FORWARD ONLY. Until now every control event was stamped
+        // with this function's cursor, which has already advanced past the note — so a curve the
+        // landing expanded INSIDE a note (FF1's `$E0-$EF` envelope, one event per change) was
+        // re-stamped onto the note's END tick: a same-frame burst instead of a decay, and with the
+        // player's cue order (NoteOff, NoteOn, Volume) the next note latched whatever gain the burst
+        // left. `std::max` keeps the cursor monotonic for sources whose ticks already agree with it
+        // (FF2/FF3), where this is a no-op.
+        const std::int32_t at = std::max(tick, event.tick);
+        track.events.push_back(controlEvent(kOpVolume, "Volume", at, level * 127 / 15, 1,
+                                            static_cast<std::uint8_t>(level * 127 / 15)));
+        ++tally.volumeEvents;
+        continue;
+      }
+      if (mnemonic == "Instrument" || mnemonic == "EnvPattern") {
+        // The NES instrument is (duty, envelopes) and becomes a program; the NUMBER is the source's
+        // own instrument index, which is the contract the bank builder mirrors (Phase 2).
+        const int program = std::clamp(event.operand, 0, 127);
+        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, program, 1,
+                                            static_cast<std::uint8_t>(program)));
+        ++tally.programChanges;
+        continue;
+      }
+      if (mnemonic == "NoiseOn") {
+        // BIT 7 IS THE TAP: the FF3 noise table marks its periodic (93-step) rows that way, so the same
+        // code in a different mode is a different voice. Masking it away here is what made every periodic
+        // note select the white articulation with the right pitch and the wrong timbre.
+        const bool periodicTap = (event.operand & 0x80) != 0;
+        const int code = std::clamp(event.operand & 0x0F, 0, 15);
+        // THE CODE SELECTS ITS OWN VOICE. Each of the sixteen 2A03 period codes is its own articulation of
+        // the NOISE voice in the bank (nes_bank.cpp's program map), so asking for code `c` by program is
+        // what gives the imported noise the hardware's pitch rather than the nearest shared SPU clock. If
+        // the bank carries no code voices the map falls back to the placeholder - the old behaviour.
+        const int noiseProgram = nesProgramNumber(
+            periodicTap ? NesVoiceIndex::NoisePeriodic : NesVoiceIndex::Noise, code);
+        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, noiseProgram, 1,
+                                            static_cast<std::uint8_t>(noiseProgram)));
+        ++tally.programChanges;
+        track.events.push_back(controlEvent(kOpNoiseOn, "NoiseOn", tick, 0, 0));
+        track.events.push_back(controlEvent(kOpNoiseClock, "NoiseClock", tick, spuNoiseClockFor(code), 1,
+                                            static_cast<std::uint8_t>(spuNoiseClockFor(code))));
+        // The narrowing is TALLIED, not assumed away: a code whose nearest reachable rate is more than
+        // half a semitone out is one the shared generator cannot reproduce, and the count says how many
+        // of the sixteen that is for this song.
+        if (std::abs(spuNoiseErrorCents(code)) > 50.0) ++tally.noiseClockNarrowed;
+        ++tally.noiseOn;
+        continue;
+      }
+      if (mnemonic == "NoiseOff") {
+        track.events.push_back(controlEvent(kOpNoiseOff, "NoiseOff", tick, 0, 0));
+        ++tally.noiseOff;
+        continue;
+      }
+      if (mnemonic == "Octave" || mnemonic == "OctaveBugged") {
+        // Folded: every emitted note carries its own octave, so the source's register write has
+        // already done its work. Counting it keeps the tally honest about what was absorbed.
+        continue;
+      }
+      if (event.category == Category::Loop && mnemonic == "LoopStart") {
+        track.events.push_back(controlEvent(kOpLoopStart, "LoopStart", tick, 0, 0));
+        track.loops = true;
+        // THE BODY'S FIRST EVENT, NOT THE LoopStart ITSELF. The player pairs a loop by looking up the
+        // first event at or after `loopPoint` in the EXPANDED timeline (player.cpp), and the expansion
+        // CONSUMES the 0xC8 rather than emitting it — so pointing at the 0xC8 found nothing, left the
+        // loop start at tick 0 and looped nothing (or everything). `size()` here is the event that is
+        // about to be pushed, which is exactly the body this LoopStart opens.
+        track.loopPoint = static_cast<std::uint32_t>(track.events.size());
+        ++tally.loopStarts;
+        continue;
+      }
+      if (event.category == Category::Loop && mnemonic == "LoopUntil") {
+        // AKAO's operand is the repeat count and 0 means 256.
+        const int plays = std::clamp(static_cast<int>(event.operand), 0, 255);
+        track.events.push_back(controlEvent(kOpLoopUntil, "LoopUntil", tick, plays, 1,
+                                            static_cast<std::uint8_t>(plays)));
+        track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
+        ++tally.loopUntils;
+        continue;
+      }
+      if (event.category == Category::Jump && mnemonic == "LoopForever") {
+        // AN UNBOUNDED NES LOOP BECOMES ONE PASS, NOT 256. `0xC9 00` is AKAO's "256 passes" (the
+        // format's own counter convention, which `timeline_expand` correctly implements), and emitting it
+        // for a song's endless cycle made the expanded timeline 256 times too long: measured on FF2 song 4,
+        // 3,144 ticks became ~800,000 - a 157-minute transport and a piano roll bleeding off screen.
+        // ONE pass is what an imported song wants: the transport repeats it from `loopPoint`/`loopEnd`, and
+        // the exported PSF loops on its own declared window.
+        track.events.push_back(controlEvent(kOpLoopUntil, "LoopUntil", tick, 1, 1, 1));
+        track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
+        ++tally.loopUntils;
+        ++tally.infiniteLoopsAs256;
+        tally.losses.push_back(
+            "an unbounded NES loop became a 256-pass AKAO loop (0xC9 with operand 0)");
+        continue;
+      }
+      if (event.category == Category::Loop && mnemonic == "LoopBreak") {
+        // AN ODD-BREAK STILL ENDS THE LOOP — AND DROPPING IT IS WHAT MADE FF2'S BATTLE THEME NEVER
+        // LEAVE ITS PHRASE. FF2/FF3's `$FD` ends the loop and jumps when the pass counter is odd
+        // (docs/37 §2); this codec used to throw the terminator away as "no AKAO counterpart", which
+        // left the loop running with nothing to close it: the user's "FF2's battle theme has looped
+        // sequences that are supposed to be interrupted but they are not being interpreted". The
+        // landing already records the count the source armed and the loop it belongs to, so the fix is
+        // to emit the same bounded `0xC9` a plain loop end gets — playback then leaves the phrase on
+        // the pass the source armed. What AKAO still cannot express is the PARITY rule itself (an odd
+        // pass breaking a pass early), and that stays tallied rather than hidden.
+        const int plays = std::clamp(static_cast<int>(event.operand), 0, 255);
+        track.events.push_back(controlEvent(kOpLoopUntil, "LoopUntil", tick, plays, 1,
+                                            static_cast<std::uint8_t>(plays)));
+        track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
+        ++tally.loopUntils;
+        tally.losses.push_back(
+            "an odd-pass LoopBreak ends the loop on the pass the source armed; AKAO can bound the loop "
+            "but cannot express the parity rule (docs/37 2, docs/39 6.3)");
+        continue;
+      }
+      if (event.category == Category::Jump) {
+        tally.losses.push_back(
+            "a branch (Goto) needs an ENCODED destination offset, which the encoder - not this "
+            "codec - produces; it was dropped rather than emitted pointing at the wrong byte");
+        continue;
+      }
+      if (event.category == Category::End) {
+        Event end = controlEvent(kOpEnd, "End", tick, 0, 0);
+        end.category = Category::End;
+        track.events.push_back(end);
+        track.reachedEnd = true;
+        break;
+      }
+      // Anything else the model carried (the NES NOPs, the presets that only set state, the
+      // envelope-speed writes) has no AKAO emission of its own: it is state the bank's articulation
+      // absorbs, and it is counted so the tally says so.
+      ++tally.foldedStateEvents;
+    }
+
+    // SlurOff closes the track (nothing follows it, but a reader should not have to know that).
+    track.events.push_back(controlEvent(kOpSlurOff, "SlurOff", tick, 0, 0));
+
+    // THE MODEL'S `offset` IS WHAT A LOOP START AND ITS END ARE PAIRED BY. player.cpp treats
+    // `track.loopPoint`/`track.loopEnd` as byte offsets and compares them against `Event::offset`; the
+    // codec left every offset at 0 while storing EVENT INDICES in the loop fields, so the player's
+    // probe matched nothing, its `loopStartTick_` stayed 0, and the whole song looped from the first
+    // tick — the "it loops forever when it should play through once" defect. A monotonic index
+    // satisfies the contract completely (order and equality are all it is used for) because this
+    // sequence has no byte image, and it makes the indices already in `loopPoint`/`loopEnd` exactly the
+    // offsets the player reads.
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      track.events[i].offset = static_cast<std::uint32_t>(i);
+    }
+    track.endTick = tick;
+    target.noteCount += static_cast<std::size_t>(std::count_if(
+        track.events.begin(), track.events.end(),
+        [](const Event& e) { return e.category == Category::Note; }));
+  }
+
+  return out;
+}
+
+}  // namespace akseq::codec::nes

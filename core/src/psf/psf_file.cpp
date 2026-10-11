@@ -491,7 +491,9 @@ Result<std::vector<Psf>> loadChainRec(const std::filesystem::path& path, int max
 }  // namespace
 
 Result<std::vector<Psf>> loadChain(const std::filesystem::path& psfPath, int maxDepth) {
-  return loadChainRec(psfPath, maxDepth, 0);
+  std::error_code ec;
+  const std::filesystem::path absPath = std::filesystem::absolute(psfPath, ec);
+  return loadChainRec(ec ? psfPath : absPath, maxDepth, 0);
 }
 
 Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
@@ -538,6 +540,63 @@ Result<Program> flatten(const std::vector<Psf>& chainDeepestFirst) {
   }
 
   return Result<Program>{std::move(program), Error{}};
+}
+
+Result<Psf> makeSelfContained(const Psf& song, const Psf& library, const Program& flat,
+                             const std::vector<std::uint8_t>& image) {
+  // The PS-X EXE header is 0x800 bytes before the text. `psf::kHeaderSize` is NOT this: it is the
+  // 16-byte PSF *container* header, and confusing the two patched 0x800 bytes early once already.
+  constexpr std::size_t kPsxExeHeaderSize = 0x800;
+  if (library.exe.size() < kPsxExeHeaderSize) {
+    return failResult<Psf>(Code::BadPsxExe, "makeSelfContained: the library program is shorter than a "
+                                            "PS-X EXE header");
+  }
+  if (image.empty()) {
+    return failResult<Psf>(Code::CorruptHeader, "makeSelfContained: the image is empty");
+  }
+
+  Psf out = song;
+  out.exe.assign(kPsxExeHeaderSize + image.size(), 0);
+  std::copy_n(library.exe.begin(), kPsxExeHeaderSize, out.exe.begin());
+
+  const auto putLe32 = [&out](std::size_t at, std::uint32_t v) {
+    out.exe[at + 0] = static_cast<std::uint8_t>(v & 0xFF);
+    out.exe[at + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+    out.exe[at + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
+    out.exe[at + 3] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
+  };
+  // The text's own address and size, in the header's own fields. The entry point (0x10) and stack
+  // (0x30) stay the library's, which is where the driver starts. [dossier 2.4]
+  putLe32(0x18, flat.loadVma);
+  putLe32(0x1C, static_cast<std::uint32_t>(image.size()));
+  std::copy(image.begin(), image.end(), out.exe.begin() + kPsxExeHeaderSize);
+
+  // NO `_lib` ANYWHERE, and say so: a player that still found a library reference would overlay the
+  // song back onto the ORIGINAL bank and undo the whole point of merging.
+  std::erase_if(out.tags.items, [](const auto& p) {
+    return p.first == "_lib" || p.first == "_lib2" || p.first == "_lib3" || p.first == "_lib4" ||
+           p.first == "_lib5";
+  });
+  out.tags.set("_selfcontained", "1");
+
+  // The tag SECTION is carried verbatim by `serialize`, so it has to be rebuilt here rather than left
+  // pointing at the old tag text. Same shape the parser accepts.
+  //
+  // `utf8` IS WRITTEN ONCE, FROM `declaresUtf8`, NOT FROM THE ITEM LIST. The tag parser merges repeated
+  // names into one value joined by newlines (that is how a multi-line comment survives), and every FF7
+  // fixture carries `utf8=1` twice - so re-emitting the item list verbatim produced a `utf8` tag whose
+  // value was "1\n1" beside a second `utf8=1` line. Measured in the exported file's own tag dump.
+  std::string tagText = "[TAG]\n";
+  if (out.tags.declaresUtf8) tagText += "utf8=1\n";
+  for (const auto& item : out.tags.items) {
+    if (nameEquals(item.first, "utf8")) continue;
+    tagText += item.first + "=" + item.second + "\n";
+  }
+  out.tagSection.assign(tagText.begin(), tagText.end());
+  out.hasTagSection = true;
+  // The stored compressed program is stale now; `serialize` re-deflates from `exe`.
+  out.program.clear();
+  return Result<Psf>{std::move(out), Error{}};
 }
 
 }  // namespace akseq::psf

@@ -1,0 +1,188 @@
+// Unit test for the iNES reader (nes_rom.h): identification by table signature and a song decoded
+// all the way to the AKAO sequence the player reads.
+//
+// THE IMAGES ARE SYNTHETIC AND THAT IS THE POINT: a real ROM is copyrighted fixture data (D9) and
+// must never be committed, but the identification logic is about WHERE the driver's tables are. So
+// this test builds iNES images whose PRG banks carry the real signatures at the registry's own
+// offsets — a wrong registry offset or a wrong signature fails here, and a real ROM then needs only
+// the byte-for-byte tables the validators already check.
+
+#include "akseq/codec/nes/nes_rom.h"
+
+#include "akseq/codec/nes/nes_drivers.h"
+#include "akseq/codec/nes/nes_song_names.h"  // the names the picker labels rows with (docs/41)
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+using akseq::codec::nes::decodeNesRomSong;
+using akseq::codec::nes::kNesDrivers;
+using akseq::codec::nes::NesGame;
+using akseq::codec::nes::nesGameId;
+using akseq::codec::nes::parseINesHeader;
+using akseq::codec::nes::probeNesRom;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& message) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", message.c_str());
+  }
+}
+
+void checkEq(long long actual, long long expected, const std::string& message) {
+  ++g_checks;
+  if (actual != expected) {
+    ++g_failures;
+    std::printf("  FAIL: %s (actual %lld, expected %lld)\n", message.c_str(), actual, expected);
+  }
+}
+
+// A synthetic iNES image big enough to hold the given bank file offsets.
+std::vector<std::uint8_t> makeRom(std::size_t size) {
+  std::vector<std::uint8_t> rom(size, 0x00);
+  rom[0] = 'N';
+  rom[1] = 'E';
+  rom[2] = 'S';
+  rom[3] = 0x1A;
+  const std::size_t prgBanks = (size - 16) / 0x4000;
+  rom[4] = static_cast<std::uint8_t>(prgBanks & 0xFF);
+  rom[5] = 0x00;
+  return rom;
+}
+
+void place(std::vector<std::uint8_t>& rom, std::size_t at, const std::uint8_t* bytes,
+           std::size_t length) {
+  for (std::size_t i = 0; i < length && at + i < rom.size(); ++i) rom[at + i] = bytes[i];
+}
+
+const std::uint8_t kFf1Pointer[16] = {0xC0, 0x80, 0xBD, 0x81, 0xBC, 0x82, 0x00, 0x00,
+                                      0xC1, 0x82, 0x0B, 0x83, 0x57, 0x83, 0x00, 0x00};
+const std::uint8_t kFf1Env[16] = {0x0F, 0x0F, 0x0E, 0x0E, 0x0D, 0x0D, 0x0C, 0x0C,
+                                  0x0B, 0x0B, 0x0A, 0x0A, 0x09, 0x09, 0x08, 0x08};
+const std::uint8_t kFf2Durations[16] = {0x60, 0x48, 0x30, 0x24, 0x20, 0x18, 0x12, 0x10,
+                                        0x0C, 0x09, 0x08, 0x06, 0x04, 0x03, 0x02, 0x01};
+const std::uint8_t kFf3Freqs[8] = {0xAB, 0x06, 0x4D, 0x06, 0xF3, 0x05, 0x9D, 0x05};
+
+void headerTests() {
+  std::printf(" header\n");
+  const auto notNes = makeRom(0x4000);
+  auto image = notNes;
+  image[0] = 'X';
+  check(!parseINesHeader(image).valid, "a wrong magic is rejected");
+  const auto rom = makeRom(0x8000);
+  const auto header = parseINesHeader(rom);
+  check(header.valid, "a well-formed iNES header parses");
+  checkEq(header.prgBanks16k, 1, "one 16 KB PRG bank is reported");
+  checkEq(header.mapper, 0, "mapper 0");
+}
+
+void identificationTests() {
+  std::printf(" identification\n");
+  // FF1: bank $0D with the pointer fingerprint and the envelope patterns.
+  auto ff1 = makeRom(0x40000);
+  const std::uint32_t bank0d = kNesDrivers[0].engineBankRomOffset;
+  place(ff1, bank0d + 0x0000, kFf1Pointer, sizeof(kFf1Pointer));
+  place(ff1, bank0d + 0x33C9, kFf1Env, sizeof(kFf1Env));
+  const auto probeFf1 = probeNesRom(ff1);
+  check(probeFf1.game == NesGame::Ff1, "FF1 is identified by its own two signatures");
+  checkEq(probeFf1.songCount, 24, "and it knows the ROM's 24-song table");
+  check(std::string(nesGameId(probeFf1.game)) == "ff1", "with the stable id the driver list uses");
+
+  // FF2: the same bank, its own duration table.
+  auto ff2 = makeRom(0x40000);
+  place(ff2, bank0d + 0x1CFD, kFf2Durations, sizeof(kFf2Durations));
+  const auto probeFf2 = probeNesRom(ff2);
+  check(probeFf2.game == NesGame::Ff2, "FF2 is identified from the same bank by its durations");
+  checkEq(probeFf2.songCount, 31, "and it knows the ROM's 31-song table");
+
+  // FF3: a different engine bank and a different signature.
+  auto ff3 = makeRom(0x80000);
+  place(ff3, kNesDrivers[2].engineBankRomOffset + 0x72D, kFf3Freqs, sizeof(kFf3Freqs));
+  const auto probeFf3 = probeNesRom(ff3);
+  check(probeFf3.game == NesGame::Ff3, "FF3 is identified by its frequency table in bank $36");
+  checkEq(probeFf3.songCount, 65, "and it knows the ROM's 65-track set");
+
+  // A cart that is none of them says so rather than guessing.
+  const auto other = makeRom(0x40000);
+  const auto probeOther = probeNesRom(other);
+  check(probeOther.game == NesGame::Unknown, "an empty image is not claimed to be a Final Fantasy");
+  check(!probeOther.detail.empty(), "and the probe explains itself");
+
+  // A truncated image must not be read past its end.
+  const auto tiny = makeRom(0x100);
+  const auto probeTiny = probeNesRom(tiny);
+  check(probeTiny.game == NesGame::Unknown, "a tiny image is not misidentified");
+}
+
+void decodeTests() {
+  std::printf(" decode\n");
+  // A synthetic FF1 bank with one song. THE POINTER TABLE IS THE IDENTIFICATION FINGERPRINT — in a
+  // real FF1 ROM it is the same bytes at bank offset 0 — so the streams live where that table points:
+  // CPU $80C0, $81BD and $82BC.
+  auto rom = makeRom(0x40000);
+  const std::uint32_t bank0d = kNesDrivers[0].engineBankRomOffset;
+  std::vector<std::uint8_t> prg(0x4000, 0x00);
+  const std::vector<std::uint8_t> sq1 = {0xF9, 0xD8, 0x58, 0xFF};
+  place(prg, 0x00, kFf1Pointer, sizeof(kFf1Pointer));
+  place(prg, 0x33C9, kFf1Env, sizeof(kFf1Env));
+  for (std::size_t i = 0; i < sq1.size(); ++i) prg[0x0C0 + i] = sq1[i];
+  prg[0x1BD] = 0xFF;  // square 2: ends immediately
+  prg[0x2BC] = 0xFF;  // triangle: ends immediately
+  for (std::size_t i = 0; i < prg.size(); ++i) rom[bank0d + i] = prg[i];
+
+  const auto song = decodeNesRomSong(rom, 0);
+  if (!song.ok) std::printf("    decode error: %s\n", song.error.c_str());
+  check(song.ok, "song 0 decodes out of the image");
+  check(song.game == NesGame::Ff1, "and it is an FF1 song");
+  check(song.sequence.driver == akseq::codec::akao::SourceDriver::Akao,
+        "the decode ends in the AKAO form the player reads, not the NES source form");
+  checkEq(static_cast<long long>(song.sequence.tracks.size()), 3, "three channels");
+  check(song.sequence.noteCount >= 1, "at least one note survives the whole path");
+  checkEq(song.hubTally.notes, 1, "the hub landing counted the one note");
+  check(song.targetTally.notes >= 1, "and the codec emitted it");
+  check(!song.detail.empty(), "the probe's evidence travels with the result");
+
+  // A song number outside the table is refused with a reason, not clamped.
+  const auto outOfRange = decodeNesRomSong(rom, 24);
+  check(!outOfRange.ok, "song 24 is outside the 24-song table");
+  check(outOfRange.error.find("outside") != std::string::npos, "and the error says so");
+
+  // THE NAMES (docs/41). The decode and the name table must agree on the numbering, which is the
+  // whole difficulty: the ROM carries no titles, so the assignment is research and has to be
+  // checkable against the decode rather than asserted in a comment.
+  checkEq(song.game == NesGame::Ff1 ? 1 : 0, 1, "the decoded song's game is what the names key on");
+  check(std::string(nesSongName(song.game, 0)) == "Prelude",
+        "FF1 song 0 is the Prelude (docs/36 §2.1's own first row)");
+  check(std::string(nesSongName(NesGame::Ff1, 23)) == "Treasure jingle 2",
+        "FF1's last song is the second treasure jingle");
+  check(nesSongName(NesGame::Ff1, 24) == nullptr, "a song past the table resolves to null");
+  check(std::string(nesSongName(NesGame::Ff2, 4)) == "Main Theme",
+        "FF2's Main Theme is song 4 (docs/37 §1.1)");
+  check(std::string(nesSongName(NesGame::Ff2, 30)) == "Sound Effect 5", "and its last is SFX 5");
+  check(std::string(nesSongName(NesGame::Ff3, 30)) == "Eternal Wind",
+        "FF3's song 31 is Eternal Wind (the .m3u tags song 31)");
+  check(std::string(nesSongName(NesGame::Ff3, 64)) == "Crystal Room",
+        "and its last is the Crystal Room jingle");
+  check(std::string(nesSongName(NesGame::Ff3, 0)) == "Resting at the Inn", "FF3 song 1 is the inn");
+  check(nesSongName(NesGame::Unknown, 0) == nullptr, "an unknown image has no names");
+  check(nesSongName(NesGame::Ff3, -1) == nullptr, "a negative song resolves to null");
+}
+
+}  // namespace
+
+int main() {
+  std::printf("nes_rom: the iNES reader\n");
+  headerTests();
+  identificationTests();
+  decodeTests();
+  std::printf("nes_rom: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

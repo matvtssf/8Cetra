@@ -60,7 +60,12 @@ class Playback {
   // Null (the default) is the FF7 path: find the bank in `image`.
   bool load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
             double playbackSeconds, double fadeSeconds, std::string* error,
-            std::shared_ptr<const akseq::play::AkaoBank> bankOverride = nullptr);
+            std::shared_ptr<const akseq::play::AkaoBank> bankOverride = nullptr,
+            // WHAT THE OVERRIDE IS, for the transport's bank line. The bank used to name itself, which
+            // made a NES import report "FF4 sample bank" while it was actually playing the synthesized
+            // 2A03 voices — the user's "the NES tones aren't being used", read off a label that was
+            // simply wrong. Empty keeps the FF4 wording for the original caller.
+            const std::string& bankOverrideLabel = std::string());
 
   void play();
   void pause();
@@ -200,6 +205,13 @@ class Playback {
   //
   // `program` is an articulation index, the operand of the sequence's own `0xA1` ProgramChange.
   void playAudition(int program, int key, int velocity = 100);
+  void stopAudition();
+  [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
+    return player_ ? player_->liveGainOfTrack(track) : -1;
+  }
+  [[nodiscard]] int livePanOfTrack(std::size_t track) const noexcept {
+    return player_ ? player_->livePanOfTrack(track) : -1;
+  }
   // WHETHER AN AUDITION IS STILL SOUNDING, AND HOW MANY HAVE BEEN STARTED. The count exists so a headless
   // check can prove the WIRING — that a click reaches this call in the shipped path — rather than only the
   // mechanism, which is the distinction AGENTS.md §5 records being got wrong here before.

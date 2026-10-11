@@ -107,6 +107,11 @@ struct AkaoSampleCollection {
   std::uint32_t sampleOffsetInImage = 0; // the section's first byte in the flattened image
   std::uint32_t sampleSize = 0;
   std::vector<std::uint8_t> samples;
+  // WHERE THIS COLLECTION'S ARTICULATION RECORD RUN STARTS IN THE IMAGE, 0 when unknown (a bank built
+  // by hand has no image). `AkaoBank::find` locates the run structurally, and the WRITER needs the same
+  // offset to put a different bank's records where the driver will read them - the FF4 export is the
+  // caller. It is an image offset, not an SPU address.
+  std::uint32_t tableOffsetInImage = 0;
   // The id of this collection's FIRST record. 0 for the primary; the reference hard-codes 53 for the
   // One-Winged Angel collection, and `find` DERIVES it instead - see `startingArtId` below.
   std::uint32_t startingArtId = 0;
@@ -121,6 +126,9 @@ struct AkaoBank {
   std::uint32_t sampleOffsetInImage = 0; // why the image offset is kept: for reporting
   std::uint32_t sampleSize = 0;
   std::vector<std::uint8_t> samples;     // the sample section, copied
+  // The primary collection's articulation-record run, mirrored from `collections[0]` so a writer can
+  // find it without walking the vector. 0 for a bank built by hand.
+  std::uint32_t articulationTableOffsetInImage = 0;
 
   // EVERY collection, primary first. Its `articulations` are this collection's own; `AkaoBank::
   // articulations` below is the MERGED view the player reads.
@@ -346,6 +354,20 @@ struct Ff4Bank {
 // for; see the definition for the numbers this returns.
 [[nodiscard]] double ff4ReleaseToSilenceMs(unsigned sampleRate, unsigned releaseRate) noexcept;
 
+// THE S-DSP GAIN DECAY LAW, MEASURED, in milliseconds to -60 dB for a GAIN rate 0..31 (docs/24 section 12,
+// scratch/mesen_verify_report.md section 3a: rate 3 = 71.6 s, 13 = 7.07 s, 15 = 4.42 s, 17 = 2.44 s,
+// 31 ~ 0.10 s, rate 0 holds). INFINITY for rate 0, which is a hold rather than a very slow decay, so an
+// argmin over it cannot pick a field by tie-break.
+[[nodiscard]] double ff4GainDecayToSilenceMs(unsigned gainRate) noexcept;
+
+// THE SAME MEASUREMENT FOR A PSX DECAY FIELD (0..15): key a voice on with the FF4 fields, the decay field
+// set to `decayRate` and sustain level 0 - which is what `0xB0 {field, 0}` means - and return the segment's
+// own time scaled to -60 dB through the exponential law. The decay stops at the sustain floor (0x800,
+// -24 dB), so the scaling is how the number becomes comparable with the GAIN law; the model measurement
+// itself is whatever chip/spu_adsr.cpp does with the register. tests/akao_bank_collections.cpp sweeps every
+// field, prints the table, and asserts the converter's mapping is the argmin of it.
+[[nodiscard]] double ff4DecayToSilenceMs(unsigned sampleRate, unsigned decayRate) noexcept;
+
 // The eight ADSR fields an FF4 instrument maps to. Exposed so the test can assert the mapping instead
 // of trusting the builder that writes it.
 [[nodiscard]] std::array<std::uint8_t, 8> ff4AdsrFields() noexcept;
@@ -390,5 +412,55 @@ struct Ff4Bank {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildFf4BankForImport(
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr);
+
+// =============================================================================
+// PUTTING A DIFFERENT BANK INTO A PSF IMAGE
+// =============================================================================
+//
+// A PSF export of an FF4 import has to PLAY the FF4 bank, and the thing that decides is not this
+// project's Player - it is the FF7 driver inside the image. The driver finds its bank through two
+// structures the image already carries, and `AkaoBank::find` locates the same two:
+//
+//   * a header 0x10 bytes before the sample section: SPU destination, then section size
+//     (image 0xE0000 / 0xE0010 in the FF7 psflib), and
+//   * the run of 64-byte articulation records that follows the samples, at a FIXED image offset
+//     (0x156000 in the FF7 psflib - measured, not assumed: patching record 21's start/loop there
+//     moves the SSA/LSAX the real driver writes).
+//
+// This rewrites both in place, so the driver uploads `bank`'s samples and reads `bank`'s records:
+//
+//   * the section's SIZE and destination are LEFT ALONE, because the driver's record table sits at a
+//     fixed image offset rather than at "samples + size" - growing or shrinking the section would move
+//     the table the driver still reads where it always did.
+//   * the 16 zero bytes the section begins with are preserved: they are the documented marker, and
+//     `headerAt` requires them, so the bank's own first sample is written 16 bytes further on.
+//   * every articulation address is shifted by the same amount, so a record's absolute SPU address
+//     points at the byte the bank's own upload would have put there.
+//   * RECORD INDEX p IS BUILT FROM `bank.articulationForProgram(p)`. This is the part a naive copy gets
+//     wrong, and it is measurable: with a converted FF4 sequence (programs are FF4 sample ids) the
+//     driver selects record index == program, while `buildFf4Bank` lays its records out in SAMPLE-ID
+//     order (index 0 is sample 1). Copying the list as-is would play sample p+1 for program p.
+//   * the rest of the record window is zeroed, so no sample from the bank being replaced survives
+//     anywhere a program could reach it.
+//
+// Fails, with a reason, when the image carries no bank to replace or the bank does not fit the room
+// the host's sample section has.
+struct BankSplice {
+  std::uint32_t sampleImageOffset = 0;  // where the samples were written
+  std::size_t sampleBytes = 0;          // how many bytes of bank were written
+  std::size_t recordsWritten = 0;       // records the driver will read from index 0
+  std::uint32_t spuDest = 0;            // the SPU address the samples land at
+  std::uint32_t tableImageOffset = 0;   // where the records were written
+};
+
+[[nodiscard]] bool replaceBankInImage(std::vector<std::uint8_t>& image, const AkaoBank& bank,
+                                      BankSplice* out, std::string* error);
+
+// The 12-entry base-pitch table a record carries, for an articulation whose natural rate is
+// `unityKey` plus `fineTuneCents`. Measured against the driver's own records: the driver plays key K
+// as `table[K % 12] * 2^(floor(K/12) - 6)`, so `table[c] = 4096 * 2^((72 + c - unityKey +
+// fineTuneCents/100) / 12)` reproduces `AkaoBank::pitchFor` exactly (checked entry for entry against
+// the FF7 image's own records, which agree to the last unit).
+[[nodiscard]] std::array<std::uint32_t, 12> basePitchTableFor(int unityKey, int fineTuneCents) noexcept;
 
 }  // namespace akseq::play

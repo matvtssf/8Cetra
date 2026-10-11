@@ -1,0 +1,512 @@
+// Akao Sequencer — Final Fantasy III (NES, 1990) music decoder. See nes_ff3.h for the format
+// and walk semantics; this file is the walker and the verbatim driver tables.
+//
+// Table sources (Entroper... everything8215 `ff3j.asm`, docs/38 quotes the same bytes):
+//   * durations          36:8805  (16 ticks; identical values to FF2's table)
+//   * noise keys         36:87BD  (48 entries; docs/38 §2.6)
+//   * note frequencies   36:872D  (72 words; octave 0 C = $06AB = C2)
+
+#include "akseq/codec/nes/nes_ff3.h"
+
+#include <array>
+#include <set>
+#include <unordered_set>
+
+namespace akseq::codec::nes {
+
+namespace {
+
+constexpr std::uint16_t kFf3NoteFreqs[72] = {
+    0x06AB, 0x064D, 0x05F3, 0x059D, 0x054C, 0x0501, 0x04B8, 0x0474,
+    0x0434, 0x03F7, 0x03BE, 0x0388, 0x0355, 0x0326, 0x02F9, 0x02CE,
+    0x02A6, 0x0280, 0x025C, 0x023A, 0x0219, 0x01FB, 0x01DE, 0x01C4,
+    0x01AA, 0x0193, 0x017C, 0x0167, 0x0152, 0x013F, 0x012D, 0x011C,
+    0x010C, 0x00FD, 0x00EF, 0x00E1, 0x00D5, 0x00C9, 0x00BE, 0x00B3,
+    0x00A9, 0x009F, 0x0096, 0x008E, 0x0086, 0x007E, 0x0077, 0x0070,
+    0x006A, 0x0064, 0x005E, 0x0059, 0x0054, 0x004F, 0x004B, 0x0046,
+    0x0042, 0x003E, 0x003B, 0x0038, 0x0034, 0x0031, 0x002F, 0x002C,
+    0x0029, 0x0027, 0x0025, 0x0023, 0x0021, 0x001F, 0x001D, 0x001B,
+};
+
+constexpr std::uint16_t kFf3Durations[kFf3LengthCodeCount] = {
+    0x60, 0x48, 0x30, 0x24, 0x20, 0x18, 0x12, 0x10,
+    0x0C, 0x09, 0x08, 0x06, 0x04, 0x03, 0x02, 0x01,
+};
+
+constexpr std::uint8_t kFf3NoiseKeys[72] = {
+    // octave 0 (white)                octave 1 (white, wraps immediately)
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+    0x0C, 0x0E, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F,
+    // octaves 2-3 (periodic, bit 7 set)
+    0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B,
+    0x8C, 0x8E, 0x8F, 0x8F, 0x8F, 0x8F, 0x8F, 0x8F, 0x8F, 0x8F, 0x8F, 0x8F,
+    // octave 4: closed hi-hat         octave 5: snare drum
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B,
+};
+
+[[nodiscard]] bool inWindow(std::span<const std::uint8_t> bank, std::uint16_t cpuAddr) noexcept {
+  const std::uint32_t index = static_cast<std::uint32_t>(cpuAddr) - kFf3BankBase;
+  return index < bank.size();
+}
+
+template <class T>
+Result<T> fail(Code code, std::string detail, std::uint64_t offset = 0) {
+  Result<T> r{};
+  r.error = Error{code, std::move(detail), offset};
+  return r;
+}
+
+}  // namespace
+
+std::span<const std::uint16_t, 72> ff3NoteFreqs() noexcept {
+  return std::span<const std::uint16_t, 72>{kFf3NoteFreqs, 72};
+}
+
+std::span<const std::uint16_t, kFf3LengthCodeCount> ff3Durations() noexcept {
+  return std::span<const std::uint16_t, kFf3LengthCodeCount>{kFf3Durations, kFf3LengthCodeCount};
+}
+
+std::span<const std::uint8_t, 72> ff3NoiseKeys() noexcept {
+  return std::span<const std::uint8_t, 72>{kFf3NoiseKeys, 72};
+}
+
+Result<Ff3Track> decodeFf3Track(std::span<const std::uint8_t> bank, std::uint16_t startOffset,
+                                Ff3Channel channel) {
+  Ff3Track track;
+  track.channel = channel;
+  track.present = true;
+  track.startOffset = startOffset;
+  if (!inWindow(bank, startOffset)) {
+    return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 stream start outside the bank window",
+                          startOffset);
+  }
+
+  int tempo = 150;
+  int channelVolume = 15;
+  int octave = 0;
+  int dutyPercent = 125;
+  int volumeEnvIndex = -1;
+  int pitchEnvIndex = -1;
+  std::int32_t tick = 0;
+
+  // TWO loop levels (docs/38 §5): `$FB` arms a level (counter = n), `$FC` decrements the INNER
+  // level and jumps while non-zero, `$FD` is the volta — when the inner counter's bit0 is set it
+  // ends the inner level and jumps. Counted loops replay under their counters (bounded);
+  // revisits of a `$FB`/`$FE` are the song's infinite loop and stop the walk.
+  std::vector<int> counters;  // innermost last; at most kFf3LoopLevels deep
+  // The bank offset of the `$FB` that armed each level (parallel to `counters`), so a re-entered
+  // armed loop can be distinguished from a legitimate counted replay.
+  std::vector<std::size_t> armedFbs;
+  std::unordered_set<std::size_t> loopCommandsSeen;
+
+  // EXACT CYCLE DETECTION ON THE DRIVER'S WHOLE CONTROL STATE, the rule that fixed FF2 (docs/37 §8) and
+  // that FF3 never received. FF3 has TWO loop levels (docs/38 §2.3), so its state at an instruction
+  // boundary is the offset plus BOTH counters; a revisit of a state the walk has already been in is a
+  // state the driver never leaves, and that — not a heuristic about `$FB`/`$FE` — is the song's infinite
+  // loop. A counted `$FC`/`$FD` replay changes a counter, so it is a NEW state and the walk follows the
+  // body exactly as often as the driver plays it, which is what keeps the volta's odd-pass break exact.
+  // Without this, FF3's five tracks stopped at five different ticks and the kick and noise layers fell
+  // silent early (measured: song 42 = 4620/3396/2388/828/396).
+  std::set<std::array<int, 3>> statesVisited;
+  const auto stateKey = [&](std::size_t at) {
+    std::array<int, 3> key = {static_cast<int>(at), -1, -1};
+    for (std::size_t i = 0; i < counters.size() && i < 2; ++i) key[i + 1] = counters[i];
+    return key;
+  };
+
+  std::size_t offset = static_cast<std::size_t>(startOffset - kFf3BankBase);
+  const auto pushEvent = [&](std::uint8_t opcode, std::uint16_t at, const char* mnemonic,
+                             std::uint8_t operand1 = 0, std::uint8_t operand2 = 0,
+                             std::uint8_t operandCount = 0) {
+    Ff3Event event;
+    event.offset = at;
+    event.tick = tick;
+    event.opcode = opcode;
+    event.mnemonic = mnemonic;
+    event.operands[0] = operand1;
+    event.operands[1] = operand2;
+    event.operandBytes = operandCount;
+    track.events.push_back(event);
+  };
+  const auto recordNote = [&](std::uint8_t b, std::uint16_t at) {
+    const std::uint8_t pitchClass = static_cast<std::uint8_t>(b >> 4);
+    const std::uint8_t lengthCode = static_cast<std::uint8_t>(b & 0x0F);
+    Ff3Note note;
+    note.tick = tick;
+    note.lengthTicks = kFf3Durations[lengthCode];
+    note.lengthCode = lengthCode;
+    note.octave = static_cast<std::uint8_t>(octave);
+    note.offset = at;
+    switch (channel) {
+      case Ff3Channel::Noise:
+        // The note byte's HIGH nibble + octave index the noise table (docs/38 §2.6's mapping is
+        // octave*12 + key over the 48-entry table); the driver indexes with the full octave.
+        note.key = kFf3NoiseKeys[static_cast<std::size_t>(octave) * 12 + pitchClass];
+        break;
+      case Ff3Channel::Kick:
+        note.key = 0;  // the kick has no pitch (docs/38 §3)
+        break;
+      default:
+        note.key = kFf3BaseMidiKey + octave * 12 + pitchClass;
+        break;
+    }
+    track.notes.push_back(note);
+    pushEvent(b, at, "Note");
+  };
+
+  while (true) {
+    if (offset >= bank.size()) {
+      return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 walk left the bank window", offset);
+    }
+    // THE CYCLE TEST, before the instruction executes (see `statesVisited` above).
+    if (!statesVisited.insert(stateKey(offset)).second) {
+      track.loopsForever = true;
+      track.loopDest = static_cast<std::uint16_t>(offset + kFf3BankBase);
+      track.loopTick = tick;
+      break;
+    }
+    if (track.events.size() + track.notes.size() >= kFf3MaxEventsPerTrack) {
+      track.budgetExhausted = true;
+      break;
+    }
+    const std::uint8_t opcode = bank[offset];
+    const std::uint16_t at = static_cast<std::uint16_t>(offset + kFf3BankBase);
+
+    if (opcode < 0xC0) {
+      // Note (docs/38 §2.2). FF3 requires ties to follow immediately, so a note's total length is
+      // exactly this byte's duration; auto-release at 3/4 is the consumer's rule.
+      recordNote(opcode, at);
+      tick += kFf3Durations[opcode & 0x0F];
+      ++offset;
+      continue;
+    }
+
+    if (opcode < 0xD0) {
+      // Rest (docs/38 §2.2): silences immediately; the timeline advances.
+      pushEvent(opcode, at, "Rest");
+      tick += kFf3Durations[opcode & 0x0F];
+      ++offset;
+      continue;
+    }
+
+    if (opcode < 0xE0) {
+      // Tie (docs/38 §2.2): MUST immediately follow its note; extends the sounding length.
+      const int ticks = kFf3Durations[opcode & 0x0F];
+      if (track.notes.empty()) {
+        track.diagnostics.push_back("a tie without a preceding note");
+      } else {
+        track.notes.back().lengthTicks += ticks;
+      }
+      pushEvent(opcode, at, "Tie");
+      tick += ticks;
+      ++offset;
+      continue;
+    }
+
+    if (opcode == 0xE0) {
+      // Tempo (docs/38 §2.4): direct BPM; the accumulator ticks at >= 150.
+      if (offset + 1 >= bank.size()) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 tempo operand past the bank", offset);
+      }
+      tempo = bank[offset + 1];
+      pushEvent(opcode, at, "Tempo", bank[offset + 1], 0, 1);
+      offset += 2;
+      continue;
+    }
+
+    if (opcode < 0xEF) {
+      // Channel volume $E1-$EE = 2..15 (docs/38 §2.3); only applied with a volume envelope.
+      channelVolume = opcode - 0xE0 + 1;
+      pushEvent(opcode, at, "Volume");
+      ++offset;
+      continue;
+    }
+
+    if (opcode < 0xF5) {
+      // Octave $EF-$F4 (docs/38 §2.3): 0-5.
+      octave = opcode - 0xEF;
+      pushEvent(opcode, at, "Octave");
+      ++offset;
+      continue;
+    }
+
+    if (opcode < 0xF8) {
+      // Timbre + envelopes (docs/38 §2.3): duty + volume-envelope index + pitch-envelope index.
+      if (offset + 2 >= bank.size()) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 timbre operands past the bank", offset);
+      }
+      dutyPercent = opcode == 0xF5 ? 125 : (opcode == 0xF6 ? 25 : 50);
+      volumeEnvIndex = bank[offset + 1];
+      pitchEnvIndex = bank[offset + 2];
+      pushEvent(opcode, at, "Timbre", bank[offset + 1], bank[offset + 2], 2);
+      offset += 3;
+      continue;
+    }
+
+    if (opcode == 0xF8) {
+      // Hardware sweep (docs/38 §2.5): the raw $4001 byte (docs/38 records its semitone law).
+      if (offset + 1 >= bank.size()) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 sweep operand past the bank", offset);
+      }
+      pushEvent(opcode, at, "Sweep", bank[offset + 1], 0, 1);
+      offset += 2;
+      continue;
+    }
+
+    if (opcode == 0xF9 || opcode == 0xFA) {
+      // Noise presets (docs/38 §2.3): they set OCTAVE + ENVELOPE + VOLUME, not just a flag —
+      // $F9 = closed hi-hat (octave 4, envelope 0, volume 8); $FA = snare (octave 5, envelope 1,
+      // volume 15).
+      if (opcode == 0xF9) {
+        octave = 4;
+        volumeEnvIndex = 0;
+        channelVolume = 8;
+      } else {
+        octave = 5;
+        volumeEnvIndex = 1;
+        channelVolume = 15;
+      }
+      pushEvent(opcode, at, opcode == 0xF9 ? "HiHatPreset" : "SnarePreset");
+      ++offset;
+      continue;
+    }
+
+    if (opcode == 0xFB) {
+      // Loop begin (docs/38 §2.3): arm a level; two deep.
+      if (offset + 1 >= bank.size()) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 $FB operand past the bank", offset);
+      }
+      const bool firstEncounter = loopCommandsSeen.insert(offset).second;
+      // No heuristic here any more: a `$FB` re-entered in the same driver STATE is caught by the exact
+      // `(offset, counters)` test at the top of the walk, and a `$FB` whose level already expired is a
+      // legitimate counted replay that re-arms.
+      if (firstEncounter) {
+        Ff3LoopEdge edge;
+        edge.kind = Ff3LoopEdge::Kind::Begin;
+        edge.atOffset = at;
+        edge.count = bank[offset + 1];
+        track.loopEdges.push_back(edge);
+        pushEvent(opcode, at, "LoopBegin", bank[offset + 1], 0, 1);
+      }
+      if (counters.size() >= kFf3LoopLevels) {
+        track.diagnostics.push_back("a third loop level was armed; the driver cannot represent it");
+        counters.pop_back();
+        armedFbs.pop_back();
+      }
+      counters.push_back(bank[offset + 1]);
+      armedFbs.push_back(offset);
+      offset += 2;
+      continue;
+    }
+
+    if (opcode == 0xFC || opcode == 0xFD) {
+      if (offset + 2 >= bank.size()) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 loop end past the bank window", offset);
+      }
+      const std::uint16_t dest = static_cast<std::uint16_t>(
+          static_cast<int>(bank[offset + 1]) | (static_cast<int>(bank[offset + 2]) << 8));
+      if (!inWindow(bank, dest)) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 loop end outside the bank window", dest);
+      }
+      const bool firstEncounter = loopCommandsSeen.insert(offset).second;
+      if (firstEncounter) {
+        Ff3LoopEdge edge;
+        edge.kind = opcode == 0xFC ? Ff3LoopEdge::Kind::End : Ff3LoopEdge::Kind::Volta;
+        edge.atOffset = at;
+        edge.destOffset = dest;
+        track.loopEdges.push_back(edge);
+        pushEvent(opcode, at, opcode == 0xFC ? "LoopEnd" : "Volta");
+      }
+      bool jump = false;
+      if (counters.empty()) {
+        // A loop end with no armed level: faithful to nothing — record and move on.
+        track.diagnostics.push_back("a loop end without an armed loop");
+      } else if (opcode == 0xFC) {
+        counters.back() -= 1;
+        jump = counters.back() != 0;
+        if (!jump) {
+          counters.pop_back();
+          armedFbs.pop_back();
+        }
+      } else {
+        // Volta: the inner counter's bit0 set means an odd pass — end the inner loop and jump.
+        jump = (counters.back() & 0x01) != 0;
+        if (jump) {
+          counters.pop_back();
+          armedFbs.pop_back();
+        }
+      }
+      if (jump) {
+        // Counted replays re-enter their `$FB` (which re-arms its level, exactly like the
+        // driver's counter write) — the walk stops only at `$FE` cycles and `$FF`.
+        offset = static_cast<std::size_t>(dest - kFf3BankBase);
+      } else {
+        offset += 3;
+      }
+      continue;
+    }
+
+    if (opcode == 0xFE) {
+      if (offset + 2 >= bank.size()) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 goto past the bank window", offset);
+      }
+      const std::uint16_t dest = static_cast<std::uint16_t>(
+          static_cast<int>(bank[offset + 1]) | (static_cast<int>(bank[offset + 2]) << 8));
+      if (!inWindow(bank, dest)) {
+        return fail<Ff3Track>(Code::TrackOutOfRange, "FF3 goto outside the bank window", dest);
+      }
+      const bool firstEncounter = loopCommandsSeen.insert(offset).second;
+      // A forward goto is followed; whether a goto CLOSES the song's cycle is decided by the exact
+      // `(offset, counters)` test when the destination is reached.
+      if (firstEncounter) {
+        Ff3LoopEdge edge;
+        edge.kind = Ff3LoopEdge::Kind::Goto;
+        edge.atOffset = at;
+        edge.destOffset = dest;
+        track.loopEdges.push_back(edge);
+      }
+      pushEvent(opcode, at, "Goto");
+      offset = static_cast<std::size_t>(dest - kFf3BankBase);
+      continue;
+    }
+
+    // $FF: end of THIS channel (docs/38 §2.3) — the other channels continue.
+    pushEvent(opcode, at, "End");
+    track.reachedEnd = true;
+    ++offset;
+    break;
+  }
+
+  track.tempo = tempo;
+  track.channelVolume = channelVolume;
+  track.octave = octave;
+  track.dutyPercent = dutyPercent;
+  track.volumeEnvIndex = volumeEnvIndex;
+  track.pitchEnvIndex = pitchEnvIndex;
+  track.endTick = tick;
+  if (track.budgetExhausted) {
+    track.diagnostics.push_back("event budget exhausted; the walk stopped mid-stream");
+  }
+  return Result<Ff3Track>{std::move(track), Error{}};
+}
+
+Result<Ff3Song> decodeFf3Song(std::span<const std::uint8_t> bank,
+                              const std::array<std::uint16_t, kFf3ChannelCount>& streamOffsets,
+                              std::uint8_t trackNumber) {
+  if (trackNumber > 0x40) {
+    return fail<Ff3Song>(Code::UnsupportedValue, "FF3 track number outside $00-$40", trackNumber);
+  }
+
+  Ff3Song song;
+  song.trackNumber = trackNumber;
+  song.streamOffsets = streamOffsets;
+
+  const Ff3Channel channels[kFf3ChannelCount] = {Ff3Channel::Square1, Ff3Channel::Square2,
+                                                 Ff3Channel::Triangle, Ff3Channel::Noise,
+                                                 Ff3Channel::Kick};
+  for (int i = 0; i < kFf3ChannelCount; ++i) {
+    const std::uint16_t stream = streamOffsets[static_cast<std::size_t>(i)];
+    Ff3Track track;
+    track.channel = channels[i];
+    if (stream == 0xFFFF) {
+      track.present = false;
+      song.tracks.push_back(std::move(track));
+      continue;
+    }
+    Result<Ff3Track> decoded = decodeFf3Track(bank, stream, channels[i]);
+    if (!decoded.ok()) {
+      return fail<Ff3Song>(decoded.error.code, decoded.error.detail, decoded.error.offset);
+    }
+    song.noteCount += decoded->notes.size();
+    song.tracks.push_back(*std::move(decoded));
+  }
+  return Result<Ff3Song>{std::move(song), Error{}};
+}
+
+Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(std::span<const std::uint8_t> window) {
+  // THE DIRECTORY AND ITS DATA LIVE IN BANK $36, at $9A7C and above (ff3j.asm: "pointers to volume
+  // envelope data", 33 entries from $9A7C to $9ACC). `window` is that bank's $8000-$9FFF image, which is NOT
+  // the music bank the streams come from - the caller has to pass both.
+  constexpr std::uint16_t kDirectory = 0x9A7C;
+  constexpr std::size_t kEntryBytes = 2;
+  // The driver's own record shape: three pointers (attack, decay, release), then the attack run INLINE.
+  constexpr std::size_t kEntryHeader = 6;
+
+  const auto inWindow = [&](std::uint16_t address, std::size_t bytes) {
+    return address >= kFf3BankBase &&
+           static_cast<std::size_t>(address - kFf3BankBase) + bytes <= window.size();
+  };
+  const auto readLe16 = [&](std::uint16_t address) {
+    const std::size_t at = address - kFf3BankBase;
+    return static_cast<std::uint16_t>(window[at] | (window[at + 1] << 8));
+  };
+  // A run ends at $FF. The 256-byte cap stops a malformed table from walking the bank.
+  const auto readRun = [&](std::uint16_t address, std::vector<std::uint8_t>& out) {
+    for (std::size_t i = 0; i < 256; ++i) {
+      if (!inWindow(static_cast<std::uint16_t>(address + i), 1)) return false;
+      const std::uint8_t value = window[address - kFf3BankBase + i];
+      if (value == 0xFF) return true;
+      out.push_back(value);
+    }
+    return false;
+  };
+
+  if (!inWindow(kDirectory, kFf3VolumeEnvelopeCount * kEntryBytes)) {
+    return fail<std::vector<Ff3AsrEnvelope>>(
+        Code::TrackOutOfRange, "the FF3 volume-envelope directory is outside the bank window", kDirectory);
+  }
+  std::vector<Ff3AsrEnvelope> envelopes;
+  envelopes.reserve(kFf3VolumeEnvelopeCount);
+  for (int index = 0; index < kFf3VolumeEnvelopeCount; ++index) {
+    const std::uint16_t entry = readLe16(static_cast<std::uint16_t>(kDirectory + index * kEntryBytes));
+    if (!inWindow(entry, kEntryHeader + 1)) {
+      return fail<std::vector<Ff3AsrEnvelope>>(
+          Code::TrackOutOfRange, "an FF3 volume envelope's entry is outside the bank window", entry);
+    }
+    Ff3AsrEnvelope envelope;
+    envelope.entry = entry;
+    const std::uint16_t decayAt = readLe16(static_cast<std::uint16_t>(entry + 2));
+    const std::uint16_t releaseAt = readLe16(static_cast<std::uint16_t>(entry + 4));
+    if (!readRun(static_cast<std::uint16_t>(entry + kEntryHeader), envelope.attack) ||
+        !readRun(decayAt, envelope.decay) || !readRun(releaseAt, envelope.release)) {
+      return fail<std::vector<Ff3AsrEnvelope>>(
+          Code::TrackOutOfRange, "an FF3 volume envelope's run is not terminated by $FF", entry);
+    }
+    envelopes.push_back(std::move(envelope));
+  }
+  return Result<std::vector<Ff3AsrEnvelope>>{std::move(envelopes), Error{}};
+}
+
+std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, std::int32_t startTick,
+                                              std::int32_t stepTicks, std::int32_t releaseTick) {
+  std::vector<Ff3EnvelopeStep> steps;
+  if (stepTicks <= 0) return steps;
+
+  // The attack run first, one level per call, then the decay run continuing straight on - which is what the
+  // driver does: it stores the run value, increments that channel's offset, and moves to the decay state
+  // when it reads the run's $FF terminator. The terminator is not a level.
+  const auto appendRun = [&](const std::vector<std::uint8_t>& run, std::int32_t from) {
+    for (std::size_t i = 0; i < run.size(); ++i) {
+      Ff3EnvelopeStep step;
+      step.tick = from + static_cast<std::int32_t>(i) * stepTicks;
+      step.level = run[i];
+      steps.push_back(step);
+    }
+  };
+  appendRun(envelope.attack, startTick);
+  const std::int32_t afterAttack =
+      startTick + static_cast<std::int32_t>(envelope.attack.size()) * stepTicks;
+  appendRun(envelope.decay, afterAttack);
+
+  // The release run is laid so it ENDS at `releaseTick`, so its first step is as many call intervals before
+  // that as the run is long. A release that would start before the attack finished is placed immediately
+  // after it instead of overlapping it.
+  if (envelope.release.empty()) return steps;
+  const std::int32_t releaseStart =
+      std::max(afterAttack, releaseTick - (static_cast<std::int32_t>(envelope.release.size()) - 1) * stepTicks);
+  appendRun(envelope.release, releaseStart);
+  return steps;
+}
+
+}  // namespace akseq::codec::nes

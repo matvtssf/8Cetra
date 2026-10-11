@@ -1,0 +1,407 @@
+// Unit test for the model → target codec (docs/40 §3's second hub commitment: "playback goes
+// model → existing player, and any target emission is a separate model→target codec with tallies").
+//
+//  1. THE EMITTED BYTES ARE AKAO'S: notes are `pitchClass * 11 + deltaIndex`, a longer span is
+//     carried by ties, a rest longer than the largest delta entry is two rests (a tie would extend a
+//     note that is not there), and `0xA5`/`0xA3`/`0xE8`/`0xC8`/`0xC9`/`0xA0` appear where the model
+//     said they would.
+//  2. THE NES SPAN IS PRESERVED: the track opens with `0xCC SlurOn`, so a converted note sounds for
+//     its whole written span instead of AKAO's per-note -2 cut.
+//  3. THE TALLY IS THE CONTRACT: the noise clock's narrowing, the folded state writes, the dropped
+//     odd-pass break and the unbounded loop that became a 256-pass loop are all counted.
+//
+// Fixture-free: the sequences are decoded and landed inside the test.
+
+#include "akseq/codec/nes/nes_bank.h"
+#include "akseq/codec/nes/nes_to_akao.h"
+
+#include "akseq/codec/nes/nes_ff1.h"
+#include "akseq/codec/nes/nes_ff3.h"
+#include "akseq/codec/nes/nes_hub.h"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::SourceDriver;
+using akseq::codec::nes::decodeFf1Song;
+using akseq::codec::nes::decodeFf3Song;
+using akseq::codec::nes::ff1ToHub;
+using akseq::codec::nes::ff3ToHub;
+using akseq::codec::nes::NesTargetSong;
+using akseq::codec::nes::nesToAkao;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& message) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", message.c_str());
+  }
+}
+
+void checkEq(long long actual, long long expected, const std::string& message) {
+  ++g_checks;
+  if (actual != expected) {
+    ++g_failures;
+    std::printf("  FAIL: %s (actual %lld, expected %lld)\n", message.c_str(), actual, expected);
+  }
+}
+
+std::vector<std::uint8_t> makeBank() { return std::vector<std::uint8_t>(0x4000, 0x00); }
+
+void place(std::vector<std::uint8_t>& bank, std::size_t at, std::vector<std::uint8_t> bytes) {
+  for (std::size_t i = 0; i < bytes.size(); ++i) bank[at + i] = bytes[i];
+}
+
+const Event* at(const NesTargetSong& converted, std::size_t track, std::size_t index) {
+  if (track >= converted.sequence.tracks.size()) return nullptr;
+  const auto& events = converted.sequence.tracks[track].events;
+  return index < events.size() ? &events[index] : nullptr;
+}
+
+void checkOpcode(const NesTargetSong& converted, std::size_t track, std::size_t index,
+                 std::uint8_t opcode, const char* name) {
+  const Event* event = at(converted, track, index);
+  if (event == nullptr) {
+    check(false, std::string(name) + ": no such event");
+    return;
+  }
+  checkEq(event->opcode, opcode, std::string(name) + ": opcode");
+}
+
+// The FF1 shape fixture from nes_hub's own test: tempo table 0, octave 0, a 192-frame note, a
+// 192-frame rest, envelope pattern 5, speed $0C, a counted `$D1` loop (2 plays), end.
+NesTargetSong convertFf1() {
+  auto bank = makeBank();
+  place(bank, 0x100, {0xF9, 0xD8, 0x58, 0xC8, 0xE5, 0xF8, 0x0C, 0xD1, 0x02, 0x81, 0xFF});
+  place(bank, 0x200, {0xFF});
+  place(bank, 0x210, {0xFF});
+  const auto song = decodeFf1Song(bank, {0x8100, 0x8200, 0x8210}, 0x01);
+  if (!song.ok()) return NesTargetSong{};
+  return nesToAkao(ff1ToHub(*song).sequence);
+}
+
+void ff1Tests() {
+  std::printf(" ff1 -> ako\n");
+  const NesTargetSong converted = convertFf1();
+  check(converted.sequence.driver == SourceDriver::Akao,
+        "the converted sequence is AKAO, which is what the player reads");
+  checkEq(static_cast<long long>(converted.sequence.tracks.size()), 3, "three tracks survive");
+
+  // SlurOff first, so every note re-articulates the way a NES channel write does; then the frame-law
+  // tempo. The source's own OCTAVE event is folded (every note emits the octave it needs), so it is not
+  // a second event here.
+  checkOpcode(converted, 0, 0, 0xCD, "sq1 slur OFF: a NES note restarts the envelope");
+  checkOpcode(converted, 0, 1, 0xE8, "sq1 tempo");
+  if (const Event* tempo = at(converted, 0, 1)) {
+    checkEq(tempo->category == Category::Tempo, true, "the tempo event keeps its category");
+    // THE PLAYER'S LAW (player.cpp): bpm = operand * 0.0046512 at ppqn 48, so 150 BPM is 32250.
+    // docs/24 §5's 60000000/(bpm*48) gave 8333 and played every imported song 4x too slow.
+    checkEq(tempo->operand, 32250, "150 BPM is the operand 150 / 0.0046512 = 32250");
+    checkEq(tempo->raw[0], 32250 & 0xFF, "and the operand bytes are little-endian");
+    checkEq(tempo->raw[1], (32250 >> 8) & 0xFF, "with the high byte second");
+  }
+  // The loop opens before its body, so it comes next; then the octave-and-note pair. FF1's base key
+  // is C3 (48), so pitch class 5 in octave 0 is key 53.
+  checkOpcode(converted, 0, 2, 0xC8, "sq1 loop start");
+  checkOpcode(converted, 0, 6, 0xA5, "sq1 octave for the note");
+  if (const Event* octave = at(converted, 0, 6)) {
+    checkEq(octave->operand, 4, "octave 4 for key 53");
+  }
+  // The note is 192 FRAMES = 384 master ticks: pitchClass 5, delta index 0 (the table's 192), so
+  // 5*11 + 0 = 55, with a tie byte to carry the second 192.
+  checkOpcode(converted, 0, 7, 55, "sq1 note byte");
+  if (const Event* note = at(converted, 0, 7)) {
+    checkEq(note->category == Category::Note, true, "and it is a note");
+    checkEq(note->deltaTime, 192, "carrying the first half of the span");
+    checkEq(note->key, 53, "with the absolute key");
+  }
+  checkOpcode(converted, 0, 8, 0x84, "sq1 tie for the rest of the span");
+  // THE FF1 ENVELOPE'S ATTACK LEVEL, as `0xA3`: the model carries the RAW 0..15 level and this is the
+  // ONE place it becomes AKAO's 0..127 — a level of 15 is 127. (Before, the model pre-scaled it and
+  // this clamp collapsed every level above 1 to 127, so the curve had three values.)
+  checkOpcode(converted, 0, 3, 0xA3, "sq1 envelope attack level");
+  checkOpcode(converted, 0, 4, 0xA3, "sq1 envelope curve change 1");
+  checkOpcode(converted, 0, 5, 0xA3, "sq1 envelope curve change 2");
+  if (const Event* attack = at(converted, 0, 3)) {
+    checkEq(attack->operand, 127, "raw level 15 is full AKAO volume, scaled exactly once");
+  }
+  if (const Event* tail = at(converted, 0, 5)) {
+    checkEq(tail->operand, 0, "and the curve reaches the pattern's final level inside the note");
+  }
+  // The 384-tick rest is ONE rest of 192 plus ANOTHER rest of 192 — never a tie.
+  checkOpcode(converted, 0, 9, 0x8F, "sq1 first rest chunk");
+  checkOpcode(converted, 0, 10, 0x8F, "sq1 second rest chunk");
+  if (const Event* rest = at(converted, 0, 10)) {
+    checkEq(rest->category == Category::Rest, true, "both chunks are rests");
+  }
+  checkOpcode(converted, 0, 11, 0xA1, "sq1 program change from the envelope pattern");
+  // The counted loop's end: 0xC9 carries the play count.
+  checkOpcode(converted, 0, 12, 0xC9, "sq1 loop until");
+  if (const Event* loop = at(converted, 0, 12)) {
+    checkEq(loop->operand, 2, "the normalized play count crosses as the operand");
+  }
+  checkOpcode(converted, 0, 13, 0xA0, "sq1 end");
+  check(converted.sequence.tracks[0].loops, "the track is marked as looping");
+  // THE LOOP PAIRING THE PLAYER READS (player.cpp): `loopPoint`/`loopEnd` are compared against
+  // `Event::offset`, so every event must carry its own offset and the loop fields must address the
+  // events they name. Without this the player's probe found nothing, left its loop start at 0 and
+  // looped the whole song from the first tick.
+  {
+    const auto& events = converted.sequence.tracks[0].events;
+    bool offsetsAreTheirs = true;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+      if (events[i].offset != i) offsetsAreTheirs = false;
+    }
+    check(offsetsAreTheirs, "every landed event carries its own offset");
+    const std::uint32_t loopStart = converted.sequence.tracks[0].loopPoint;
+    const std::uint32_t loopEnd = converted.sequence.tracks[0].loopEnd;
+    // THE BODY, not the 0xC8 itself: the timeline expansion consumes the LoopStart, so the player's
+    // probe looks up the first event AT OR AFTER `loopPoint` in the expanded stream — pointing at the
+    // LoopStart found nothing and left the loop start at tick 0.
+    check(loopStart > 0 && loopStart < events.size() && events[loopStart - 1].opcode == 0xC8,
+          "loopPoint addresses the body the LoopStart opens");
+    check(loopEnd < events.size() && events[loopEnd].opcode == 0xC9,
+          "loopEnd addresses the LoopUntil event");
+  }
+  checkEq(converted.tally.tempoEvents, 1, "tally: one tempo event");
+  checkEq(converted.tally.loopStarts, 1, "tally: one loop start");
+  checkEq(converted.tally.loopUntils, 1, "tally: one loop end");
+  checkEq(converted.tally.notes, 1, "tally: one note");
+  checkEq(converted.tally.rests, 2, "tally: the long rest became two rest bytes");
+  checkEq(converted.tally.ties, 1, "tally: one tie carried the note's second half");
+  checkEq(converted.tally.programChanges, 1, "tally: the envelope pattern became a program");
+  for (const std::string& loss : converted.tally.losses) {
+    std::printf("    tally note: %s\n", loss.c_str());
+  }
+}
+
+// The FF3 fixture from nes_hub's test: a square, two absent channels, the noise channel with two
+// presets, and the kick.
+NesTargetSong convertFf3() {
+  auto bank = makeBank();
+  place(bank, 0x100, {0xEF, 0x05, 0xFF});
+  place(bank, 0x200, {0xEF, 0xF9, 0x50, 0xFA, 0x50, 0xFF});
+  place(bank, 0x210, {0xEF, 0x05, 0x05, 0xFF});
+  const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0x8200, 0x8210};
+  const auto song = decodeFf3Song(bank, offsets, 0x07);
+  if (!song.ok()) return NesTargetSong{};
+  return nesToAkao(ff3ToHub(*song).sequence);
+}
+
+void ff3Tests() {
+  std::printf(" ff3 -> ako\n");
+  const NesTargetSong converted = convertFf3();
+  check(converted.sequence.driver == SourceDriver::Akao, "the FF3 conversion is AKAO too");
+
+  // The noise channel: the flag becomes 0xC4 + 0xAC, and the period code narrows to a rate.
+  const auto& noise = converted.sequence.tracks[3].events;
+  bool sawNoiseOn = false;
+  bool sawNoiseOff = false;
+  std::vector<int> clockRates;
+  for (const Event& event : noise) {
+    if (event.opcode == 0xC4) sawNoiseOn = true;
+    if (event.opcode == 0xAC) clockRates.push_back(static_cast<int>(event.raw[0]));
+    if (event.opcode == 0xC5) sawNoiseOff = true;
+  }
+  check(sawNoiseOn, "the noise flag becomes NoiseOn (0xC4)");
+  check(sawNoiseOff, "and NoiseOff (0xC5) where the channel stops");
+  checkEq(static_cast<long long>(clockRates.size()), 2, "one NoiseClock per flag raise");
+  if (clockRates.size() == 2) {
+    // THE SPUCNT CLOCK FIELD, chosen by nearest rate. The 2A03's code 4 is 13767 Hz and the reachable
+    // SPU rates are an octave apart, so the closest is 11025 Hz (clock 52) at -385 cents - the old
+    // five-bucket `code / 3` mapping said 1, which is 1.35 Hz, four octaves and a fifth away.
+    checkEq(clockRates[0], 52, "the hi-hat's code 4 takes clock 52 (11025 Hz, -385 cents)");
+    // Code 11 is 1758 Hz; the nearest reachable rate is 1378 Hz (clock 40) at -422 cents.
+    checkEq(clockRates[1], 40, "the snare's code 11 takes clock 40 (1378 Hz, -422 cents)");
+  }
+  checkEq(converted.tally.noiseOn, 2, "tally: the flag is raised for each row change");
+  checkEq(converted.tally.noiseOff, 1, "tally: and lowered once");
+  checkEq(converted.tally.noiseClockNarrowed, 2, "tally: both codes had to share a rate");
+
+  // ITEM 4'S ACTUAL DEFECT, PINNED. A noise note's model key is a `$400E` PERIOD CODE, not a pitch:
+  // 0..15 for the white-noise rows and 128..143 for the periodic rows. AKAO note bytes only run
+  // 0x00..0x83 (`pitchClass * 11 + length`), so a periodic code built from `key % 12` put its
+  // CONTINUATION bytes in the TIE family (0x84..0x8E) and the note vanished from the sequencer — the
+  // user's "the track shows notes in the timeline but none of the notes display in the sequencer".
+  // Every noise note must therefore be a legal note byte on the noise carrier's record, and the track
+  // must name the noise voice, or the generator is never selected and a pulse plays instead.
+  int noiseNotes = 0;
+  bool noiseNotesLegal = true;
+  bool noiseVoiceSeeded = false;
+  for (const Event& event : noise) {
+    if (event.category == Category::Note) {
+      ++noiseNotes;
+      if (event.opcode > 0x83 || event.key < 0 || event.key > 127) noiseNotesLegal = false;
+    }
+    if (event.opcode == 0xA1 &&
+        event.operand == akseq::codec::nes::nesProgramNumber(
+                             akseq::codec::nes::NesVoiceIndex::Noise, 0)) {
+      noiseVoiceSeeded = true;
+    }
+  }
+  checkEq(noiseNotes, 2, "the noise channel's two hits are NOTE events, not ties or rests");
+  check(noiseNotesLegal, "and every one is a legal AKAO note byte (0x00..0x83), so it can be drawn");
+  check(noiseVoiceSeeded, "the track names the noise voice, so the generator is what sounds");
+
+  // The kick: a percussion voice emits notes on the drum record and says so in the tally.
+  const auto& kick = converted.sequence.tracks[4].events;
+  int kickNotes = 0;
+  for (const Event& event : kick) {
+    if (event.category == Category::Note) {
+      ++kickNotes;
+      checkEq(event.key, 24, "a percussion note lands on octave 2's first record");
+    }
+  }
+  checkEq(kickNotes, 2, "both kick events became notes");
+  checkEq(converted.tally.percussionNotes, 2, "tally: two percussion notes");
+  bool kickLossStated = false;
+  for (const std::string& loss : converted.tally.losses) {
+    if (loss.find("drum RECORD") != std::string::npos) kickLossStated = true;
+    std::printf("    tally note: %s\n", loss.c_str());
+  }
+  check(kickLossStated, "the tally says the drum record is the instrument map's choice");
+  checkEq(converted.tally.notes, 5, "tally: five notes across the voices");
+}
+
+void guardTests() {
+  std::printf(" guard\n");
+  // Converting an AKAO sequence with this codec must not touch it.
+  akseq::codec::akao::Sequence akao;
+  akao.driver = SourceDriver::Akao;
+  akseq::codec::akao::Track track;
+  Event note;
+  note.opcode = 0x02;
+  note.category = Category::Note;
+  track.events.push_back(note);
+  akao.tracks.push_back(track);
+  const NesTargetSong converted = nesToAkao(akao);
+  checkEq(static_cast<long long>(converted.sequence.tracks[0].events.size()), 1,
+          "an AKAO sequence is passed through, not re-converted");
+  checkEq(converted.sequence.tracks[0].events[0].opcode, 0x02, "byte for byte");
+  check(!converted.sequence.diagnostics.empty(), "and the refusal is explained in a diagnostic");
+}
+
+// AN ODD-BREAK MUST STILL CLOSE ITS LOOP (the user's "FF2's battle theme has loops that are supposed
+// to be interrupted but they are not being interpreted"). `$FD` ends the loop and jumps when the pass
+// counter is odd (docs/37 §2); the codec used to DROP it as "no AKAO counterpart", which left the loop
+// with no closing 0xC9 so the phrase could never be left. This fixture is hand-built rather than taken
+// from a ROM, so the check fails for exactly one reason: the terminator not being emitted.
+void loopBreakTests() {
+  std::printf(" loop break\n");
+  akseq::codec::akao::Sequence landed;
+  landed.driver = SourceDriver::Nes;
+  akseq::codec::akao::Track track;
+
+  Event on;
+  on.opcode = 0x02;
+  on.category = Category::Note;
+  on.key = 60;
+  on.duration = 12;
+  track.events.push_back(on);
+
+  Event start;
+  start.opcode = 0xC8;
+  start.category = Category::Loop;
+  start.mnemonic = "LoopStart";
+  track.events.push_back(start);
+
+  Event body;
+  body.opcode = 0x03;
+  body.category = Category::Note;
+  body.key = 62;
+  body.duration = 12;
+  track.events.push_back(body);
+
+  Event brk;
+  brk.opcode = 0xFD;  // FF2/FF3's odd loop break
+  brk.category = Category::Loop;
+  brk.mnemonic = "LoopBreak";
+  brk.operand = 3;  // the count the source armed
+  brk.target = 1;   // the LoopStart's index
+  track.events.push_back(brk);
+  landed.tracks.push_back(track);
+
+  const NesTargetSong converted = nesToAkao(landed);
+  const auto& events = converted.sequence.tracks[0].events;
+  int closing = -1;
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    if (events[i].opcode == 0xC9) closing = static_cast<int>(i);
+  }
+  check(closing >= 0, "an odd-break emits a closing LoopUntil (0xC9) instead of vanishing");
+  if (closing >= 0) {
+    checkEq(events[static_cast<std::size_t>(closing)].operand, 3,
+            "and it carries the count the source armed");
+    checkEq(converted.sequence.tracks[0].loopEnd, static_cast<std::uint32_t>(closing),
+            "which is the track's loop end, so the phrase can be left");
+  }
+  bool saysParityIsLost = false;
+  bool saysDropped = false;
+  for (const std::string& loss : converted.tally.losses) {
+    if (loss.find("parity") != std::string::npos) saysParityIsLost = true;
+    if (loss.find("LoopBreak") != std::string::npos && loss.find("dropped") != std::string::npos) {
+      saysDropped = true;
+    }
+  }
+  check(saysParityIsLost, "the tally still says the parity rule itself is not expressible");
+  check(!saysDropped, "and no longer claims the break was dropped, because it is not");
+}
+
+}  // namespace
+
+// THE NOISE PITCH AGAINST THE 2A03'S OWN PERIODS, over the whole table rather than only the codes one
+// fixture happens to carry. The user's report was "our synthesized noise doesn't match the pitch of the
+// NES noise pitch ... the noise pitch needs to be calibrated to the 2A03 when these import", and what
+// this replaced was `clamp(code / 3, 0, 4)` - five LINEAR buckets against sixteen octave-spaced rates,
+// measured 11208 cents out on average over the codes Battle 2 uses, against 408 now.
+void noiseCalibrationTests() {
+  std::printf("\nnoise calibration\n");
+  // 44100 * 2^((clock >> 2) - 15), nearest in log frequency to CPU / (2 * (period + 1)).
+  const int expected[16] = {60, 60, 60, 56, 52, 52, 48, 48, 48, 44, 44, 40, 40, 36, 32, 28};
+  bool matches = true;
+  bool monotonic = true;
+  int previous = 64;
+  int withinHalfOctave = 0;
+  for (int code = 0; code < 16; ++code) {
+    const int clock = akseq::codec::nes::spuNoiseClockFor(code);
+    if (clock != expected[code]) matches = false;
+    if (clock > previous) monotonic = false;
+    previous = clock;
+    if (std::abs(akseq::codec::nes::spuNoiseErrorCents(code)) <= 600.0) ++withinHalfOctave;
+  }
+  check(matches, "every 2A03 code takes the nearest reachable SPU noise clock");
+  check(monotonic, "and a slower NES code never gets a faster clock");
+  // FOURTEEN OF THE SIXTEEN land inside half an octave. The exceptions are the two brightest: the NES's
+  // fastest noise is 178977 Hz and the SPU's fastest rate is 44100 Hz, so nothing can reach them - which
+  // is what per-code noise samples exist to fix, not the clock.
+  checkEq(withinHalfOctave, 14, "fourteen codes are inside half an octave");
+  check(akseq::codec::nes::spuNoiseErrorCents(0) < -1200.0, "code 0 is out of reach above the SPU's maximum rate");
+  check(akseq::codec::nes::spuNoiseErrorCents(1) < -1200.0, "code 1 likewise");
+  std::printf("    code  4: clock %2d  NES %8.1f Hz  %+6.0f cents\n", akseq::codec::nes::spuNoiseClockFor(4), akseq::codec::nes::nesNoiseHz(4),
+              akseq::codec::nes::spuNoiseErrorCents(4));
+  std::printf("    code 11: clock %2d  NES %8.1f Hz  %+6.0f cents\n", akseq::codec::nes::spuNoiseClockFor(11), akseq::codec::nes::nesNoiseHz(11),
+              akseq::codec::nes::spuNoiseErrorCents(11));
+  check(akseq::codec::nes::nesNoiseHz(15) > 200.0 && akseq::codec::nes::nesNoiseHz(0) > 100000.0,
+        "the period table spans the 2A03's real ~220 Hz to ~179 kHz");
+}
+
+int main() {
+  noiseCalibrationTests();
+  std::printf("nes_to_akao: the model -> target codec\n");
+  ff1Tests();
+  ff3Tests();
+  loopBreakTests();
+  guardTests();
+  std::printf("nes_to_akao: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

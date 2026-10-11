@@ -83,6 +83,7 @@ int main() {
     check(b.windowW == a.windowW && b.windowH == a.windowH, "window size");
     check(b.windowMaximized == a.windowMaximized, "maximized");
     check(b.dividerPercent == a.dividerPercent, "divider");
+    check(b.dividerPercentRack == a.dividerPercentRack, "rack divider");
     check(b.notationZoom == a.notationZoom, "notation zoom");
     check(b.arrangementZoom == a.arrangementZoom, "arrangement zoom");
     check(b.loop == a.loop, "loop");

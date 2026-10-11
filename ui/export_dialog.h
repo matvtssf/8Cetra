@@ -69,6 +69,9 @@ class ExportDialog : public QDialog {
   // headless check can assert it without building a dialog.
   [[nodiscard]] static double defaultFadeFor(double lengthSeconds);
 
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
  private:
   Theme theme_;
   QTabWidget* tabs_ = nullptr;

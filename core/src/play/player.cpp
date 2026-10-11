@@ -1294,12 +1294,26 @@ void Player::applyModulationCue(const Cue& cue) noexcept {
     // the live cue path and the seek/loop state replay call. Putting it anywhere else is how a seek
     // ends up restoring the instrument and the vibrato but not the reverb.
     case CueKind::Reverb:
-      if (cue.a == 0) {
-        songReverbEnabled_ = false;
-        reverb_.setEnabled(false);
-      } else if (cue.a == 1) {
-        songReverbEnabled_ = true;
-        reverb_.setEnabled(true);
+      // PER TRACK, THEN OR'D - and the reason is the driver's own behaviour, measured. `0xC2`/`0xC3`
+      // name a TRACK and the real FF7 driver sets the echo-send (EON) bit of that track's VOICE: a stock
+      // FF7 song carries one `0xC2` per track, and the driver's EON mask grows bit by bit as the voices
+      // key on. A converted FF4 song whose per-channel echo was collapsed into ONE song-level cue left
+      // the reverb fed by a single voice (measured: EON = {0, 1} where the stock song reaches 0x7FFF).
+      //
+      // The reverb here is a global effect on the summed mix, so this engine hears the effect whenever
+      // ANY track asks for it - which is the same answer the converter's old song-level union produced,
+      // now computed as it happens rather than baked into one track's stream. That is what lets the file
+      // carry the per-track form the driver needs while this engine hears the same thing it did before.
+      if (cue.a == 0 || cue.a == 1) {
+        if (cue.track >= 0) {
+          if (static_cast<std::size_t>(cue.track) >= reverbOnOfTrack_.size()) {
+            reverbOnOfTrack_.resize(static_cast<std::size_t>(cue.track) + 1, false);
+          }
+          reverbOnOfTrack_[static_cast<std::size_t>(cue.track)] = (cue.a == 1);
+        }
+        songReverbEnabled_ = std::any_of(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(),
+                                         [](bool on) { return on; });
+        reverb_.setEnabled(songReverbEnabled_);
       }
       if (cue.b >= 0) reverb_.setDepth(static_cast<std::uint16_t>(cue.b));
       break;
@@ -2239,6 +2253,7 @@ void Player::resetToFrame(std::uint64_t frame) noexcept {
   // and it drops `noteOnSeconds` with it: a note-on from the previous pass is not this pass's.
   for (Modulation& m : modulation_) m = Modulation{};
   songReverbEnabled_ = false;
+  std::fill(reverbOnOfTrack_.begin(), reverbOnOfTrack_.end(), false);
   reverb_.setEnabled(false);
   std::size_t index = 0;
   while (index < cues_.size() && cues_[index].frame < frame) {

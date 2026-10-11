@@ -550,10 +550,12 @@ newsong.driver.playable = Playable. {channels} hardware channels; AKAO {version}
 newsong.driver.roadmap = Roadmap: this driver is not playable yet. Its channel allocation rule ({channels} channels) is documented but not implemented.
 open.title = Open
 open.prompt = What would you like to open?
-open.folder = Folder (PSF / FF7)
+open.folder = Folder (FF7. FF8 and FF9 coming soon)
 open.folder.desc = Open a folder containing PlayStation .minipsf songs
-open.rom = ROM (SMC/SFC / FF2us, FF4j)
+open.rom = ROM, SPC coming soon (FF2us/FF4j. FF5 and FF6 coming soon)
 open.rom.desc = Open a Super Famicom / SNES ROM file (.sfc, .smc)
+open.nes = ROM, NSF coming soon (FF1, FF2, FF3)
+open.nes.desc = Open a Famicom / NES ROM file (.nes) — Final Fantasy 1, 2 or 3
 map.title = Instrument Mapping
 map.prompt = Map input instruments to output driver instruments:
 map.replaceSoundbank = Replace Soundbank
@@ -567,6 +569,23 @@ map.matchApprox = approximate match
 map.matchTooltip = Chosen for this sample by name (score {score}).
 map.matchGmTooltip = Chosen for this sample by its General MIDI number, not by its name (score {score}).
 map.matchKindRejected = A closer name was found and skipped: it is a drum and this instrument is melodic, or the reverse.
+#. The mapping modal's columns. INPUT is what FF4 sends; OUTPUT is what the FF7 driver will play. The
+#. transpose sits between them because it belongs to the input instrument, and it is a HEADER over its
+#. column of value boxes rather than a label repeated on every row.
+map.column.input = Input
+map.column.transpose = Transpose
+map.column.output = Output
+#. Tooltip on a row's Input play button, while it is stopped.
+map.preview.hint = Play this instrument's own sample, looped, so a short wavetable can be heard for as long as you need. Transposing does not retune it.
+#. Tooltip on the same button while it is playing.
+map.preview.stop = Stop the preview.
+#. Tooltip on a row's Output play button.
+map.preview.output.hint = Play the transposed result: the output instrument at the pitch the notation now puts it on, so you can hear that the mapping and the transpose agree.
+#. Tooltip on the transpose column's value box. The user's own reason is the last clause.
+map.transpose.hint = Transposes the notation for the output driver, -24 to +24 semitones. The source sample is NOT retuned: the Input preview keeps the pitch the input driver plays it at, which is how a string sample recorded an octave high can be named where the target's own sample sits.
+#. A row's tooltip when the FF7 instrument list handed to the modal is EMPTY, which is a different
+#. situation from "this name matches nothing": there is nothing to match against at all.
+map.noModel = The FF7 instrument list is empty, so there is nothing to suggest. Load an FF7 song first, or check that the FF7PSF folder is present.
 modulation.title = {kind} - track {track} - tick {tick}
 modulation.kind.vibrato = Vibrato
 modulation.kind.tremolo = Tremolo
@@ -730,6 +749,7 @@ io.filter.midi = MIDI files
 io.filter.psf = MiniPSF files
 io.filter.sf2 = SoundFont 2 banks
 io.filter.snesRom = SNES ROM files (*.sfc *.smc)
+io.filter.nesRom = NES ROM files (*.nes)
 io.filter.wav = WAVE audio
 io.title.exportManifest = Export instrument manifest
 io.title.exportMidi = Export MIDI
@@ -756,6 +776,19 @@ status.summary.nosong = no song
 # here renders as a half-English sentence in Japanese mode.
 undo.label.key = key {before} -> {after} on track {track} ({shifts} shifts)
 undo.label.mml = MML edit
+#. The W (write) button's badge, beside the arrangement row's M and S. A single letter, catalogued so the
+#. badge is resolved the same way its two siblings are rather than as a painter's literal.
+arrangement.write.badge = W
+#. The W button's status hints. Write mode is what lets a mixer drag reach the SEQUENCE: with it off, a
+#. volume/pan drag only rides the live mix; with it on, the value is written into the song at the playhead.
+arrangement.write.on = write mode ON for track {track}: mixer drags write into the song
+arrangement.write.off = write mode off for track {track}
+#. The undo labels for a write-mode mixer drag. Substituted into `status.undid` / `status.redid`.
+undo.label.volume = volume {value} on track {track} at tick {tick}
+undo.label.pan = pan {value} on track {track} at tick {tick}
+
+# The effect rack's Main tab: the tempo map band pinned under the effect lanes.
+rack.tempo = Tempo
 #. The undo label for a region's repeat count. A catalog sentence because it is substituted into
 #. `status.undid` / `status.redid`; an English literal here reads as half-English in Japanese (docs/21).
 undo.label.loopcount = repeat count on track {track}: x{before} -> x{after}

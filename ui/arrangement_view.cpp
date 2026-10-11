@@ -1,5 +1,7 @@
 #include "arrangement_view.h"
 
+#include "knob.h"  // paintKnobFace — the pan knob is the envelope pane's control
+
 #include "akseq/loc/loc.h"
 
 #include <QApplication>
@@ -36,16 +38,21 @@ constexpr int kRowGap = 4;
 constexpr int kRulerHeight = 22;
 
 // The label column's own parts, measured from the column's LEFT edge. `kTimelineOrigin` is 236, which is
-// what these have to fit inside; the row reads `N  <instrument>  <pan pot>  [M][S]`.
-constexpr int kNumberWidth = 20;
-constexpr int kNameMin = 56;
-// The level and pan pots are 48px each rather than the 84/56 the old right-hand rail used, because both
-// now have to fit INSIDE the 236px label column alongside the number, the name and the two buttons. A
-// 48px pot is still 0.38px per AKAO volume step, which is finer than a mouse can aim.
-constexpr int kLevelWidth = 48;
-constexpr int kPanWidth = 48;
-constexpr int kButtonWidth = 18;
-constexpr int kPartGap = 5;
+// what these have to fit inside; the row reads `N  <instrument>  [level]  <pan knob>  [W][M][S]`.
+constexpr int kNumberWidth = 16;
+constexpr int kNameMin = 48;
+// The level bar and the pan knob's grab area. The level is 44px rather than the 48 the two-pot row used
+// and the pan 40 rather than 48, because the row now also carries the W button and everything still has
+// to fit inside the 236px label column. A 40px knob grab is still 0.31px per AKAO pan step, which is
+// finer than a mouse can aim; the knob DISK itself is drawn at `kKnobMax` and the rest of the rect is
+// grab margin, the same deal the old 6px-tall pot offered.
+constexpr int kLevelWidth = 44;
+constexpr int kPanWidth = 40;
+constexpr int kButtonWidth = 14;
+constexpr int kPartGap = 4;
+// The pan knob's disk: the row is 22px at zoom 1.0 and the M/S/W badges are 16px, so the knob sits
+// between them — full size in a full row, smaller when the row is at its floor.
+constexpr int kKnobMax = 16;
 
 // A region rectangle is inset by this much per nesting level, so an inner region stays visible inside
 // its parent rather than covering it. The Win32 shell used `2 + depth * 3`.
@@ -112,8 +119,30 @@ void ArrangementView::setTimeline(const ExpandedTimeline* timeline) {
 }
 
 void ArrangementView::setInstrumentNames(std::vector<std::string> names) {
+  if (instrumentNames_ == names) return;
   instrumentNames_ = std::move(names);
   viewport()->update();
+}
+
+void ArrangementView::setLiveMix(std::vector<int> gains, std::vector<int> pans) {
+  // COMPARED, NOT BLINDLY WRITTEN: the shell pushes this every poll tick while playing, and a write that
+  // always invalidated would repaint the pane at 60 Hz even when nothing the user can see has changed.
+  bool changed = false;
+  const std::size_t count = std::min(liveGain_.size(), gains.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    if (liveGain_[i] != gains[i]) {
+      liveGain_[i] = gains[i];
+      changed = true;
+    }
+  }
+  const std::size_t panCount = std::min(livePan_.size(), pans.size());
+  for (std::size_t i = 0; i < panCount; ++i) {
+    if (livePan_[i] != pans[i]) {
+      livePan_[i] = pans[i];
+      changed = true;
+    }
+  }
+  if (changed) viewport()->update();
 }
 
 void ArrangementView::setSelectedTrack(int track) {
@@ -319,12 +348,14 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
 
   // THE FIXED PARTS ARE PLACED FROM THE RIGHT OF THE COLUMN, so the name gets whatever is left and the
   // controls never wander with the length of an instrument name. Reading left to right the row is
-  //   N  <instrument>  [level]  <pan pot>  [M][S]
-  // which is the user's own description: "1 <currently playing instrument name> <pan pot> [M] [S]".
+  //   N  <instrument>  [level]  <pan knob>  [W][M][S]
+  // — the user's original "1 <currently playing instrument name> <pan pot> [M] [S]" with W added, which
+  // is what makes a mixer drag able to reach the sequence at all.
   const int rightEdge = kTimelineOrigin - metrics::kPad;
   parts.solo = QRect(rightEdge - kButtonWidth, cy - 8, kButtonWidth, 16);
   parts.mute = QRect(parts.solo.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
-  parts.panTrack = QRect(parts.mute.left() - kPartGap - kPanWidth, cy - 3, kPanWidth, 6);
+  parts.write = QRect(parts.mute.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
+  parts.panTrack = QRect(parts.write.left() - kPartGap - kPanWidth, cy - 8, kPanWidth, 16);
   parts.levelTrack = QRect(parts.panTrack.left() - kPartGap - kLevelWidth, cy - 3, kLevelWidth, 6);
 
   // Level: 0..127 AKAO VOLUME, not a −100..+100 trim.
@@ -339,20 +370,32 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
   // silently ignored by the audio, every positive value became a raw volume (so +50 was near-silence),
   // and the self-test passed because it read its own copy back rather than the audio. 100 is AKAO's
   // neutral volume, so an untouched track is drawn at 100/127 of the bar.
-  const int gain = trackGain(static_cast<int>(row.track));
-  const int gainDisplay = gain >= 0 ? std::clamp(gain, 0, 127) : 100;
+  //
+  // WHAT IS DISPLAYED IS WHAT THE SONG IS PLAYING. The user: "these volumes and pan positions should
+  // match what the sequence is playing at the time." An override wins — it is what the user set; with no
+  // override the row shows the Player's LIVE value, which follows the song's own 0xA3/0xAA events as the
+  // playhead moves, and only falls back to the neutral default when neither is known.
+  const int trackIndexForRow = static_cast<int>(row.track);
+  const int gain = trackGain(trackIndexForRow);
+  const int gainDisplay = gain >= 0 ? std::clamp(gain, 0, 127)
+                                    : (liveGain_[static_cast<std::size_t>(trackIndexForRow)] >= 0
+                                           ? std::clamp(liveGain_[static_cast<std::size_t>(trackIndexForRow)], 0, 127)
+                                           : 100);
+  parts.levelValue = gainDisplay;
   parts.levelFill = QRect(parts.levelTrack.left(), parts.levelTrack.top(),
                           std::clamp(gainDisplay * parts.levelTrack.width() / 127, 1,
                                      parts.levelTrack.width()),
                           parts.levelTrack.height());
 
   // Pan: 0..127 with 64 as centre — the same units the song's own 0xAA/0xAB events use, and the same
-  // `>= 0` contract, so -1 means "the song's own pan stands".
-  const int pan = trackPan(static_cast<int>(row.track));
-  const int panDisplay = pan >= 0 ? std::clamp(pan, 0, 127) : 64;
-  const int dotX = parts.panTrack.left() + panDisplay * (parts.panTrack.right() - parts.panTrack.left()) / 127;
-  parts.panDot = QRect(std::clamp(dotX, parts.panTrack.left(), parts.panTrack.right()) - 3, cy - 6, 7,
-                       12);
+  // `>= 0` contract, so -1 means "the song's own pan stands". The knob's ARC fraction is this value over
+  // 127; the disk itself is drawn by the painter, centred in the grab rectangle.
+  const int pan = trackPan(trackIndexForRow);
+  const int panDisplay = pan >= 0 ? std::clamp(pan, 0, 127)
+                                  : (livePan_[static_cast<std::size_t>(trackIndexForRow)] >= 0
+                                         ? std::clamp(livePan_[static_cast<std::size_t>(trackIndexForRow)], 0, 127)
+                                         : 64);
+  parts.panValue = panDisplay;
 
   const int nameLeft = parts.number.right() + kPartGap;
   const int nameRight = parts.levelTrack.left() - kPartGap;
@@ -470,7 +513,13 @@ constexpr int kZoomEdge = 4;
 }  // namespace
 
 void ArrangementView::setVerticalZoom(double factor) {
-  const double clamped = std::clamp(factor, 0.3, 3.0);
+  // THE FLOOR IS THE M/S/W BUTTONS, and that is the user's own measure: "a good indicator would be the
+  // track's M/S/W buttons being the boundary of how tall a track can scale." The badges are 16px tall in a
+  // 22px row, so below 18px per row (16 + 2px of breathing room) the controls stop being readable —
+  // 18/22 is the smallest factor a row can take. Above, three rows of 44px already fill more pane than a
+  // channel can use.
+  constexpr double kMinZoomFactor = 18.0 / static_cast<double>(kBaseRowHeight);
+  const double clamped = std::clamp(factor, kMinZoomFactor, 3.0);
   if (clamped == verticalZoom_) return;
   verticalZoom_ = clamped;
   // The layout is keyed on it, so it must be rebuilt rather than merely repainted — `hasLayout_` is what the
@@ -705,6 +754,8 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   // Resolved once per paint, because the row loop below runs at frame rate.
   const QString mutedBadge = QString::fromStdString(akseq::loc::tr("mml.state.muted"));
   const QString soloBadge = QString::fromStdString(akseq::loc::tr("mml.state.solo"));
+  // The W badge, from the catalog like its two siblings, so the row's three badges resolve one way.
+  const QString writeBadge = QString::fromStdString(akseq::loc::tr("arrangement.write.badge"));
 
   // ---- measure ruler, pinned: it does not scroll vertically ------------------------------------
   p.fillRect(QRect(0, 0, viewW, kRulerHeight), theme_.headerBg);
@@ -769,6 +820,19 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       p.drawRect(QRect(0, y, viewW - 1, row.height - 1));
     }
 
+    // ---- the bar grid, per row so it sits UNDER the row's notes ------------------------------------
+    //
+    // "The sequencer has vertical division lines per bar, these vertical lines need to show in both the
+    // track list and the effects main." Drawn here — after the row's surface, before its blips — so a
+    // line reads as part of the row's background, the way the notation's grid reads behind its notes.
+    // Strong every fourth measure, matching the ruler's own accents above.
+    for (const auto& mark : layout_.measures) {
+      const int x = scale_->xForTick(mark.tick);
+      if (x < kTimelineOrigin || x > viewW) continue;
+      p.setPen(mark.number > 0 && mark.number % 4 == 1 ? theme_.gridLineStrong : theme_.gridLine);
+      p.drawLine(x, y, x, y + row.height - 1);
+    }
+
     // ---- the label column: N  <instrument>  <pan pot>  [M][S] ----
     const RowParts parts = rowPartsFor(row);
 
@@ -788,27 +852,41 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
                QFontMetrics(theme_.uiFont(-1)).elidedText(QString::fromStdString(name),
                                                          Qt::ElideRight, parts.name.width()));
 
-    // The per-track LEVEL, back in the row where the controls now live. A filled bar on a track, in the
-    // track's own colour, so a glance across the column reads each channel's balance.
+    // The per-track LEVEL, back in the row where the controls now live. NO COLOURS FOR VOLUME AMOUNTS —
+    // the user: "no colours for volume amounts, the pan pot looks good, we will keep that colour, the
+    // volume value should use that colour as well." So the fill uses the pan pot's own rule: the override
+    // colour when the user has set one, the accent when the song's own value stands, dimmed when muted.
     p.fillRect(parts.levelTrack, theme_.panelBg);
     p.setPen(theme_.border);
     p.drawRect(parts.levelTrack.adjusted(0, 0, -1, -1));
     p.setPen(Qt::NoPen);
-    p.fillRect(parts.levelFill, muted ? theme_.textFaint : theme_.trackColour(
-                                                      static_cast<int>(row.track)));
+    const QColor mixerInk =
+        muted ? theme_.textFaint
+              : (trackGain(static_cast<int>(row.track)) >= 0 ? theme_.soloed : theme_.accent);
+    p.fillRect(parts.levelFill, mixerInk);
 
-    // The pan pot. A dot on a track, with the centre tick drawn: pan's zero is meaningful, so it is shown
-    // rather than implied. 0..127 with 64 as centre — the same units the song's own 0xAA/0xAB events use,
-    // and the same `>= 0` contract, so -1 means "the song's own pan stands".
-    p.fillRect(parts.panTrack, theme_.panelBg);
-    const int centreX = parts.panTrack.center().x();
-    p.setPen(theme_.textFaint);
-    p.drawLine(centreX, parts.panTrack.top() - 2, centreX, parts.panTrack.bottom() + 2);
-    p.setPen(theme_.border);
-    p.drawRect(parts.panTrack.adjusted(0, 0, -1, -1));
+    // The PAN KNOB — the same control the envelope pane's ADSR values use (`ui/knob.cpp`'s shared face),
+    // per the user: "we have a knob style already in the sample/instrument tab, feel free to utilize it."
+    // 0..127 with 64 as centre; the value it shows follows `parts.panValue`, which is the override when
+    // one exists and the song's live pan otherwise.
+    const int knobSize = std::clamp(rowHeightPx() - 6, 10, kKnobMax);
+    const QRectF knobDisk(parts.panTrack.center().x() - knobSize / 2.0,
+                          parts.panTrack.center().y() - knobSize / 2.0, knobSize, knobSize);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    paintKnobFace(p, knobDisk, theme_,
+                  static_cast<double>(parts.panValue) / 127.0, mixerInk,
+                  knobSize >= 14 ? 2.0 : 1.0);
+    p.setRenderHint(QPainter::Antialiasing, false);
+
+    // The W badge, between the knob and the M/S pair: write mode. Lit in the solo colour when the
+    // track's bit is set, because then a mixer drag WRITES the value into the sequence at the playhead —
+    // the one state in which the row's controls reach the model.
+    const bool writing = (writeMask_ >> row.track) & 1ULL;
+    p.setBrush(writing ? theme_.soloed : theme_.controlBg);
     p.setPen(Qt::NoPen);
-    p.setBrush(trackPan(static_cast<int>(row.track)) >= 0 ? theme_.soloed : theme_.accent);
-    p.drawEllipse(parts.panDot);
+    p.drawRoundedRect(parts.write, 2, 2);
+    p.setPen(writing ? theme_.windowBg : theme_.textFaint);
+    p.drawText(parts.write, Qt::AlignCenter, writeBadge);
 
     // The M and S panels, in the row where the channel is named.
     p.setBrush(muted ? theme_.muted : theme_.controlBg);
@@ -834,8 +912,15 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     // buttons, which is the overlap the user reported. The clip is opened here and closed after the regions,
     // so it covers the blips and the region frames and nothing else — the row's own background and its
     // separator still span the full width.
+    //
+    // INTERSECT, NOT REPLACE. setClipRect's default operation is ReplaceClip, which DISCARDS the outer
+    // below-the-ruler clip this function saved at the top of the row loop — so a row scrolled up under the
+    // measure ruler painted its blips straight over the ruler (the user: "the measure header in the track
+    // list's z-index value is set low, if I scroll down the notes go over top of it"). IntersectClip keeps
+    // both: the row's rectangle AND the band below the ruler.
     p.save();
-    p.setClipRect(QRect(kTimelineOrigin, y, std::max(0, viewW - kTimelineOrigin), row.height));
+    p.setClipRect(QRect(kTimelineOrigin, y, std::max(0, viewW - kTimelineOrigin), row.height),
+                  Qt::IntersectClip);
 
     const QColor ink = theme_.trackColour(static_cast<int>(row.track));
     p.setPen(Qt::NoPen);
@@ -1003,8 +1088,21 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
     emit soloToggled(track);
     return;
   }
-  // The level bar is tested first: the two pots are adjacent and 6px tall, so their grab rectangles
-  // overlap vertically, and a press between them must go to the one whose x it is in.
+  // The W badge toggles write mode for this track: with it on, a mixer drag on this row ALSO writes the
+  // value into the sequence at the playhead (the shell does the model write, on release, as one undo
+  // step). With it off — the default — a drag only rides the live mix and the song's file is untouched.
+  if (parts.write.contains(pos)) {
+    writeMask_ ^= (1ULL << trackRow.track);
+    emit mixerHint(QString::fromStdString(akseq::loc::tr(
+        ((writeMask_ >> trackRow.track) & 1ULL) != 0 ? "arrangement.write.on"
+                                                     : "arrangement.write.off",
+        {{"track", std::to_string(track + 1)}})));
+    viewport()->update();
+    return;
+  }
+
+  // The level bar is tested first: the two pots are adjacent, so their grab rectangles overlap
+  // vertically, and a press between them must go to the one whose x it is in.
   if (parts.levelTrack.adjusted(-3, -6, 3, 6).contains(pos)) {
     drag_ = Drag::Level;
     dragTrack_ = track;
@@ -1151,6 +1249,26 @@ void ArrangementView::mouseReleaseEvent(QMouseEvent* event) {
     // ONE COMMIT PER GESTURE, and only if the pointer actually moved the region.
     if (track >= 0 && want != was) {
       emit regionMoveRequested(static_cast<std::size_t>(track), was, end, want);
+    }
+    QAbstractScrollArea::mouseReleaseEvent(event);
+    return;
+  }
+  if (drag_ == Drag::Level || drag_ == Drag::Pan) {
+    const int track = dragTrack_;
+    const Drag kind = drag_;
+    drag_ = Drag::None;
+    dragTrack_ = -1;
+    // WRITE MODE COMMITS ONCE, ON RELEASE. The drag itself already rode the live mix (that is what
+    // `gainChanged`/`panChanged` did per move); with the track's W bit set, the final value is ALSO
+    // written into the sequence at the playhead — one signal, one undo step, the same rule the region
+    // gestures follow. Without the bit, nothing reaches the model: the user's "changing them should not
+    // update the sequence, except when a W button is enabled".
+    if (track >= 0 && ((writeMask_ >> track) & 1ULL) != 0) {
+      if (kind == Drag::Level) {
+        emit volumeWriteRequested(track, trackGain(track));
+      } else {
+        emit panWriteRequested(track, trackPan(track));
+      }
     }
     QAbstractScrollArea::mouseReleaseEvent(event);
     return;

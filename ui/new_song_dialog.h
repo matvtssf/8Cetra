@@ -41,6 +41,9 @@ class NewSongDialog : public QDialog {
   // What the dialog will say it is doing, for a headless check.
   [[nodiscard]] QString summary() const;
 
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
  private:
   Theme theme_;
   QComboBox* driver_ = nullptr;

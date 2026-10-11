@@ -19,6 +19,8 @@
 #include "akseq/edit/loop_regions.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
+#include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
+#include "akseq/codec/nes/nes_song_names.h"  // the ROM-order song names (docs/41)
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
 
@@ -27,7 +29,11 @@
 #include <QButtonGroup>
 #include <QCloseEvent>
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileSystemWatcher>
 #include <QGuiApplication>
+#include <QProcess>
+#include <QTextStream>
 #include <QScreen>
 #include <QFileInfo>
 #include <QFileDialog>
@@ -2005,6 +2011,10 @@ void MainWindow::buildUi() {
     playback_.holdAtTick(target);
     playheadTick_ = target;
     roll_->setPlayheadTick(target);
+    if (arrangement_ != nullptr) arrangement_->setPlayheadTick(target);
+    pushTrackInstrumentNames();
+    updateInstrumentReadout();
+    pushLiveMix();
     transport_->setPosition(playback_.secondsAt(target), playback_.totalSeconds(), target, lastTick_);
   });
   connect(transport_, &TransportBar::tempoCommitted, this, &MainWindow::commitTempo);
@@ -2072,6 +2082,14 @@ void MainWindow::buildUi() {
   connect(arrangement_, &ArrangementView::soloToggled, this, &MainWindow::onSoloToggled);
   connect(arrangement_, &ArrangementView::gainChanged, this, &MainWindow::onGainChanged);
   connect(arrangement_, &ArrangementView::panChanged, this, &MainWindow::onPanChanged);
+  // THE WRITE-MODE COMMITS. One signal per drag, on release, into the same model path every other edit
+  // uses — so a written mixer move is undoable exactly like a moved note.
+  connect(arrangement_, &ArrangementView::volumeWriteRequested, this, [this](int track, int value) {
+    writeMixerEvent(track, 0xA3, value, "Volume", "undo.label.volume");
+  });
+  connect(arrangement_, &ArrangementView::panWriteRequested, this, [this](int track, int value) {
+    writeMixerEvent(track, 0xAA, value, "Pan", "undo.label.pan");
+  });
   connect(arrangement_, &ArrangementView::mixerHint, this,
           [this](const QString& text) { statusBar()->showMessage(text); });
   // THE REGION GESTURES. `docs/26` made the `#x` badge cycle a region's repeat count and the block
@@ -2191,6 +2209,9 @@ void MainWindow::buildUi() {
     playback_.holdAtTick(tick);
     playheadTick_ = tick;
     roll_->setPlayheadTick(tick);
+    if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
+    pushTrackInstrumentNames();
+    updateInstrumentReadout();
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
   });
   // The arrangement had no seek path at all before this round: its ruler and its lanes now emit the same
@@ -2199,6 +2220,10 @@ void MainWindow::buildUi() {
     playback_.holdAtTick(tick);
     playheadTick_ = tick;
     roll_->setPlayheadTick(tick);
+    if (arrangement_ != nullptr) arrangement_->setPlayheadTick(tick);
+    pushTrackInstrumentNames();
+    updateInstrumentReadout();
+    pushLiveMix();
     transport_->setPosition(playback_.displaySeconds(), playback_.totalSeconds(), tick, lastTick_);
   });
 
@@ -2225,6 +2250,11 @@ void MainWindow::buildUi() {
       // KEEP THE BAR ON SCREEN. This is the "follow" the user asked for: a song that is playing should not
       // run off the right edge of the pane while the transport counts up.
       followPlayhead(tick);
+      pushTrackInstrumentNames();
+      updateInstrumentReadout();
+      // THE MIXER DISPLAY FOLLOWS THE SONG. The Player's live per-track volume and pan are what the rows
+      // show when the user has not overridden them, so they are pushed as the playhead moves.
+      pushLiveMix();
     }
     // The MML pane highlights the token under the playhead. Only when it is the visible tab: an extra
     // selection over a hidden document is work nobody can see.
@@ -2289,9 +2319,27 @@ void MainWindow::buildUi() {
   verticalSplit_->addWidget(arrangement_);
   verticalSplit_->addWidget(roll_);
   verticalSplit_->addWidget(rack_);
-  verticalSplit_->setStretchFactor(0, 2);
-  verticalSplit_->setStretchFactor(1, 4);
-  verticalSplit_->setStretchFactor(2, 2);
+  connect(verticalSplit_, &QSplitter::splitterMoved, this, [this](int, int) {
+    // ONLY AFTER THE RESTORE, AND ONLY REAL SIZES. QSplitter emits splitterMoved for its OWN layout
+    // passes — every window resize moves the handles — so a connect-and-record would capture whatever
+    // transient distribution the first layout produced and call it the user's choice, losing the stored
+    // percentages before they were ever applied. The flag makes the handler silent until the restore has
+    // actually run; from then on every move (a drag, or the proportional redistribution of a resize) is
+    // the current state and is what `saveViewSettings` should write.
+    if (!storedDividerApplied_) return;
+    if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
+      const QList<int> sizes = verticalSplit_->sizes();
+      if (sizes.size() >= 3) {
+        const int total = verticalSplit_->height();
+        storedDividerPercent_ = std::clamp(sizes[0] * 100 / total,
+                                           akseq::config::kMinDividerPercent,
+                                           akseq::config::kMaxDividerPercent);
+        storedDividerPercentRack_ = std::clamp(sizes[2] * 100 / total,
+                                               akseq::config::kMinDividerPercent,
+                                               akseq::config::kMaxDividerPercent);
+      }
+    }
+  });
   // The rack gets a floor rather than a share of the split, so it does not collapse to nothing when the
   // window is small — a tab strip that cannot be seen is indistinguishable from no rack, and the tabs are
   // where the per-effect pages live.
@@ -2327,7 +2375,7 @@ void MainWindow::buildUi() {
   // NOTHING, anywhere. The edit lived in the pane's model and died with the process, which makes an
   // "editable manifest" indistinguishable from a read-only one. Same for `statusMessage`: the keyboard's
   // velocity readout was computed correctly and then thrown at a signal with no receiver.
-  connect(instruments_, &InstrumentPanel::saveRequested, this, &MainWindow::onExportManifest);
+  // Manifest export is performed explicitly via File menu, not triggered on field edits
   connect(instruments_, &InstrumentPanel::statusMessage, this,
           [this](const QString& text) { statusBar()->showMessage(text, 5000); });
   mainStack_->addWidget(instruments_);  // index 1
@@ -2446,6 +2494,10 @@ void MainWindow::buildUi() {
                                                           {"program", std::to_string(program)}}),
                              3000);
   });
+  // THE RELEASE IS THE KEY-OFF. The audition slot keeps sounding until this fires, so a held key sounds
+  // like a held key and the note ends when the finger comes up, with the fade `stopAudition` applies.
+  connect(roll_, &PianoRollView::pianoKeyReleased, this,
+          [this]() { playback_.stopAudition(); });
   connect(songPanel_, &SongPanel::driverChangeRequested, this, [this](const QString& id) {
     // The driver is a property of the SESSION, not of the sequence (shell.h says so where driverId_ is
     // declared), so changing it re-seeds nothing — it says which driver this song is being edited under,
@@ -2747,6 +2799,17 @@ void MainWindow::buildUi() {
     if (rack_ != nullptr) rack_->setVisible(on);
   });
 
+  viewMenu->addSeparator();
+  auto* reloadThemeAction = new QAction(QStringLiteral("Reload UI Style (F5)"), viewMenu);
+  reloadThemeAction->setShortcut(QKeySequence(Qt::Key_F5));
+  connect(reloadThemeAction, &QAction::triggered, this, &MainWindow::reloadUiTheme);
+  viewMenu->addAction(reloadThemeAction);
+
+  auto* restartAction = new QAction(QStringLiteral("Restart & Refresh App (Ctrl+Shift+R)"), viewMenu);
+  restartAction->setShortcut(QKeySequence(Qt::ControlModifier | Qt::ShiftModifier | Qt::Key_R));
+  connect(restartAction, &QAction::triggered, this, &MainWindow::restartApplication);
+  viewMenu->addAction(restartAction);
+
   refreshEditActions();
 
   // NO HUD. The status bar's bottom-right corner held Undo and Redo buttons, and the user asked for them to
@@ -2767,6 +2830,22 @@ void MainWindow::buildUi() {
   // pane unreachable.
   resetReverbPlaybackState();
   onRailChanged(0);
+
+  // Live UI theme file watcher setup
+  themeWatcher_ = new QFileSystemWatcher(this);
+  connect(themeWatcher_, &QFileSystemWatcher::fileChanged, this, [this](const QString&) {
+    reloadUiTheme();
+  });
+  const QStringList watchCandidates = {
+      QDir::current().filePath(QStringLiteral("theme.qss")),
+      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("theme.qss")),
+      QDir::current().filePath(QStringLiteral("scratch/live_theme.qss"))
+  };
+  for (const QString& path : watchCandidates) {
+    if (QFile::exists(path)) {
+      themeWatcher_->addPath(path);
+    }
+  }
 }
 
 void MainWindow::setLanguage(akseq::loc::Locale locale) {
@@ -2869,16 +2948,16 @@ void MainWindow::applyTheme() {
   // goes wrong quietly. Named tokens cannot shift under each other.
   QString sheet = QStringLiteral(R"(
     QMainWindow, QWidget { background: @window; color: @text; }
-    QLabel { color: @dim; }
+    QLabel { background: transparent; color: @dim; }
     /* THE EMPTY-STATE PAGE, shown when every tab is hidden. The label is the statement, the hint the way in. */
     #emptyStateLabel { color: @dim; }
     #emptyStateHint { color: @faint; }
     #iconRail { background: @sidebar; border-right: 1px solid @border; }
     #iconRail QToolButton {
-      background: transparent; border: none; border-left: 2px solid transparent;
+      background: transparent; border: none;
       border-radius: @radius; }
     #iconRail QToolButton:hover { background: @hover; }
-    #iconRail QToolButton:checked { background: @accent; border-left: 2px solid @accentHot; }
+    #iconRail QToolButton:checked { background: @accent; }
     QListWidget { background: @sidebar; color: @text; border: none; }
     QListWidget::item { padding: 3px 6px; }
     QListWidget::item:selected { background: @accent; color: @text; }
@@ -3003,6 +3082,96 @@ void MainWindow::applyTheme() {
   // the panel styling its own fields by object name; this is the belt to that brace.
   if (instruments_ != nullptr) instruments_->setTheme(theme_);
   if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
+}
+
+void MainWindow::reloadUiTheme() {
+  applyTheme();
+
+  const QStringList candidates = {
+      QDir::current().filePath(QStringLiteral("theme.qss")),
+      QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("theme.qss")),
+      QDir::current().filePath(QStringLiteral("scratch/live_theme.qss"))
+  };
+  for (const QString& path : candidates) {
+    if (QFile::exists(path)) {
+      QFile f(path);
+      if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QString extra = QString::fromUtf8(f.readAll());
+        if (!extra.isEmpty()) {
+          setStyleSheet(styleSheet() + QLatin1Char('\n') + extra);
+        }
+      }
+      if (themeWatcher_ != nullptr && !themeWatcher_->files().contains(path)) {
+        themeWatcher_->addPath(path);
+      }
+    }
+  }
+
+  if (instruments_ != nullptr) instruments_->setTheme(theme_);
+  if (songPanel_ != nullptr) songPanel_->setTheme(theme_);
+
+  statusBar()->showMessage(QStringLiteral("UI theme refreshed (F5)"), 4000);
+}
+
+void MainWindow::restartApplication() {
+  const QString statePath = QDir::temp().filePath(QStringLiteral("8cetra_session_restore.txt"));
+  QFile file(statePath);
+  if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    QTextStream out(&file);
+    out << "songPath=" << (songPath_.isEmpty() ? QString() : songPath_) << "\n";
+    out << "tick=" << (playback_.hasPlayer() ? playback_.currentTick() : 0) << "\n";
+    out << "playing=" << (playback_.isPlaying() ? 1 : 0) << "\n";
+    out << "rail=" << railIndex_ << "\n";
+    out << "track=" << selectedTrack() << "\n";
+    file.close();
+  }
+
+  const QString appExe = QCoreApplication::applicationFilePath();
+  QStringList args;
+  args << QStringLiteral("--restore-session");
+  QProcess::startDetached(appExe, args);
+  QCoreApplication::quit();
+}
+
+bool MainWindow::restoreRestartSession() {
+  const QString statePath = QDir::temp().filePath(QStringLiteral("8cetra_session_restore.txt"));
+  if (!QFile::exists(statePath)) return false;
+
+  QFile file(statePath);
+  if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+
+  QString songPath;
+  int tick = 0;
+  bool playing = false;
+  int rail = 0;
+  int track = -1;
+
+  QTextStream in(&file);
+  while (!in.atEnd()) {
+    const QString line = in.readLine().trimmed();
+    const int eq = line.indexOf(QLatin1Char('='));
+    if (eq < 0) continue;
+    const QString key = line.left(eq);
+    const QString val = line.mid(eq + 1);
+    if (key == QLatin1String("songPath")) songPath = val;
+    else if (key == QLatin1String("tick")) tick = val.toInt();
+    else if (key == QLatin1String("playing")) playing = (val.toInt() != 0);
+    else if (key == QLatin1String("rail")) rail = val.toInt();
+    else if (key == QLatin1String("track")) track = val.toInt();
+  }
+  file.close();
+  QFile::remove(statePath);
+
+  if (!songPath.isEmpty() && QFile::exists(songPath)) {
+    openSong(songPath, nullptr);
+    if (tick > 0) seekTo(tick);
+    if (playing) transportPlayStop();
+  }
+  if (rail >= 0) onRailChanged(rail);
+  if (track >= 0) onTrackSelected(track);
+
+  statusBar()->showMessage(QStringLiteral("Session restored"), 4000);
+  return true;
 }
 
 std::vector<std::string> MainWindow::geometryReport() const {
@@ -3218,6 +3387,13 @@ std::vector<std::string> MainWindow::geometryReport() const {
     out.push_back(regionLine);
     const std::string blipLine = arrangement_->blipOrderReport();
     if (!blipLine.empty()) out.push_back(blipLine);
+    // THE TRACK ROWS' NAMES, for the same reason: `ArrangementView::instrumentNameReport()` existed with no
+    // caller, which is why the user's "the instruments in the track list is still showing FF7 samples even
+    // though the songs replace the soundbanks" had no check that could catch it. A track row is named by the
+    // BANK IN USE, so these lines differ between an FF7 image and an imported NES song, and that is the point.
+    for (const std::string& line : arrangement_->instrumentNameReport()) {
+      out.push_back("trackName " + line);
+    }
   }
   // ---- THE EFFECT RACK -------------------------------------------------------------------------
   if (rack_ != nullptr) {
@@ -3495,6 +3671,21 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
         return;
       }
       break;
+    case Qt::Key_F5:
+      if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        restartApplication();
+      } else {
+        reloadUiTheme();
+      }
+      event->accept();
+      return;
+    case Qt::Key_R:
+      if (event->modifiers().testFlag(Qt::ControlModifier) && event->modifiers().testFlag(Qt::ShiftModifier)) {
+        restartApplication();
+        event->accept();
+        return;
+      }
+      break;
     default:
       break;
   }
@@ -3622,7 +3813,16 @@ void MainWindow::applyModelChange(const char* label) {
   seq_.noteCount = liveNotes;
 
   std::string playError;
-  playback_.load(seq_, flattened_, 0.0, 0.0, &playError);
+  // THE REPLACED BANK SURVIVES THE REBUILD. A model change (a reverb preset, a note edit, a tempo) rebuilds
+  // the Player, and `Playback::load` without an override re-reads the FF7 bank out of the image - so the
+  // FF4 samples the user had just imported through "Replace Soundbank" vanished while the music kept
+  // playing. That is the user's report exactly: "when replacing soundbank, the music plays back, but the
+  // sample banks all disappear if I change the reverb mode in the Song Info tab". The bank can only be
+  // handed back if the CURRENT load took the override path, which is what `bankWasOverridden()` reports -
+  // handing back a bank that was FOUND would take the override branch and misname it "FF4 sample bank".
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+  if (playback_.bankWasOverridden()) bankOverride = playback_.sharedBank();
+  playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride);
   // The mixer lives beside the Player, not on it, so every rebuild has to push it back. Without this
   // an edit would silently reset every level and pan to centre.
   applyMixer();
@@ -3790,14 +3990,35 @@ void MainWindow::onFileOpenRequested() {
     // sit in the Songs tab opens over it, and the load happens when the user accepts a row there. The
     // tab itself no longer has a list to fall back to.
     showSongListDialog(SongListDialog::Mode::Folder);
+  } else if (choiceDlg.choice() == OpenChoice::NesRom) {
+    // THE NES CARD'S OWN PICKER. Its filter is `*.nes` alone, so the card that says "NES ROM" cannot
+    // lead a user to a Super Famicom file, and the loader is the NES one — no extension sniffing.
+    const QString start =
+        romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
+    const QString filter =
+        QStringLiteral("%1;;%2").arg(uiText("io.filter.nesRom"), uiText("io.filter.allFiles"));
+    const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.nes"), start, filter);
+    if (chosen.isEmpty()) return;
+    openNesRom(std::filesystem::path(chosen.toStdString()));
   } else if (choiceDlg.choice() == OpenChoice::Rom) {
     const QString start = romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
-    // The same two catalog halves as the other ROM picker (docs/21).
-    const QString filter =
-        QStringLiteral("%1;;%2").arg(uiText("io.filter.snesRom"), uiText("io.filter.allFiles"));
+    // THE SNES CARD STILL ACCEPTS AN NES IMAGE (docs/40): the file filter lists both families and the
+    // extension decides which loader runs, so a user who reaches for the ROM card with a `.nes` file
+    // is not turned away. The NES card above is the explicit route; this one is the tolerant one.
+    const QString filter = QStringLiteral("%1;;%2;;%3")
+                               .arg(uiText("io.filter.snesRom"), uiText("io.filter.nesRom"),
+                                    uiText("io.filter.allFiles"));
     const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.rom"), start, filter);
     if (chosen.isEmpty()) return;
-    openRom(std::filesystem::path(chosen.toStdString()));
+    const std::filesystem::path chosenPath(chosen.toStdString());
+    std::string extension = chosenPath.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (extension == ".nes") {
+      openNesRom(chosenPath);
+    } else {
+      openRom(chosenPath);
+    }
   }
 }
 
@@ -3850,24 +4071,179 @@ void MainWindow::onExportDialog() {
 }
 
 void MainWindow::onExportPsf() {
-  if (!hasSong()) return;
-  const QString stem = songPath_.isEmpty() ? QStringLiteral("song")
-                                           : QFileInfo(songPath_).completeBaseName();
-
-  // exportSong PATCHES INTO THE ORIGINAL CONTAINER, so it needs the source path and cannot invent one. A
-  // song created in this session has no file yet, and saying so is the honest answer rather than writing a
-  // container that has no preserved bytes to preserve.
-  if (songPath_.isEmpty()) {
-    // `status.psf.nosource` — the existing key for this exact case (docs/21).
-    statusBar()->showMessage(uiText("status.psf.nosource"), 8000);
+  QString error;
+  if (!exportPsfInteractive(&error)) {
+    // An EMPTY error is a cancel, per the io convention `reportIoResult` documents: the user closed the
+    // save dialog, so there is nothing to report and nothing to write.
+    if (error.isEmpty()) {
+      statusBar()->showMessage(
+          uiText("status.export.cancelled", {{"what", uiText("io.psf.export").toStdString()}}), 4000);
+    } else {
+      reportIoResult(this, statusBar(), false, error, uiText("io.psf.export"));
+    }
     return;
   }
+  reportIoResult(this, statusBar(), true, error, uiText("io.psf.export"));
+}
 
+bool MainWindow::exportPsfInteractive(QString* error) {
+  if (error != nullptr) error->clear();
+  if (!hasSong()) {
+    if (error != nullptr) *error = QStringLiteral("no song is loaded");
+    return false;
+  }
+
+  QString hostPsf = psfExportHost();
+  if (hostPsf.isEmpty()) {
+    // Prompt user to pick a host PSF template
+    const QString filter = QStringLiteral("%1;;%2").arg(uiText("io.filter.psf"), uiText("io.filter.allFiles"));
+    hostPsf = QFileDialog::getOpenFileName(this, uiText("io.title.exportPsf"), QString(), filter);
+    if (hostPsf.isEmpty()) return false;
+  }
+
+  QString stem = QFileInfo(songPath_).completeBaseName();
+  if (stem.startsWith(QLatin1Char('['))) {
+    const int closeBracket = stem.indexOf(QLatin1Char(']'));
+    if (closeBracket >= 0 && closeBracket + 1 < stem.length()) {
+      stem = stem.mid(closeBracket + 1).trimmed();
+    }
+  }
+  if (stem.isEmpty()) stem = QStringLiteral("song");
+
+  // THE PICKER IS THE ONLY THING THIS PATH ADDS. The export itself - container alignment, sequence
+  // patch, bank rewrite - is `exportPsfTo`, the same body the headless check calls, so the two cannot
+  // diverge. They did: the button used to call the io layer's exporter directly and skipped the
+  // alignment, so every DIALOG export of an imported song failed with "the sequence at 0x0 is not
+  // inside the song's own overlay" while the headless check passed (docs/17 17.9.66a). The user's own
+  // report of that error is what found it.
+  const QString path =
+      akseq::ui::choosePsfSavePath(this, hostPsf, stem + QStringLiteral("_edited.minipsf"));
+  if (path.isEmpty()) return false;
+  return exportPsfTo(hostPsf, path, error);
+}
+
+QString MainWindow::psfExportHost() const {
+  // THE SONG'S OWN FILE WHEN IT HAS ONE. An FF4 ROM import does not: `songPath_` is a display name
+  // ("[rom] title"), so the file test fails and the container has to come from a real FF7 song. A PSF's
+  // driver, SPU setup and bank geometry live in the container and cannot be invented - which is why
+  // this is a search for a host rather than a synthetic container.
+  if (!songPath_.isEmpty() && QFile::exists(songPath_)) return songPath_;
+  std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
+  if (!std::filesystem::exists(defaultPsf)) {
+    defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+  }
+  if (!std::filesystem::exists(defaultPsf)) {
+    for (const auto& dir : {songFolder_, std::filesystem::path("FF7PSF")}) {
+      if (!dir.empty() && std::filesystem::exists(dir)) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+          if (entry.path().extension() == ".minipsf") {
+            defaultPsf = entry.path();
+            break;
+          }
+        }
+      }
+      if (std::filesystem::exists(defaultPsf)) break;
+    }
+  }
+  if (!std::filesystem::exists(defaultPsf)) return {};
+  return QString::fromStdString(std::filesystem::absolute(defaultPsf).string());
+}
+
+akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
+  // A REPLACED BANK HAS TO TRAVEL IN THE FILE. `bankWasOverridden` is the load path's own answer to
+  // "did this song play through a bank the image does not hold" - the FF4 import's Replace Soundbank.
+  // The image's own bank (a stock FF7 song) needs no rewrite: the container already carries it.
+  if (!playback_.bankWasOverridden()) return {};
+  const std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
+  if (bank == nullptr) return {};
+  return [this, bank](std::vector<std::uint8_t>& image, std::string* error) {
+    akseq::play::BankSplice splice;
+    if (!akseq::play::replaceBankInImage(image, *bank, &splice, error)) return false;
+    // PRINTED, NOT INFERRED: the whole question is which bytes the driver will read.
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "psf export: bank spliced: %zu record(s) at image +0x%X, %zu sample byte(s) at "
+                  "image +0x%X landing on SPU 0x%05X (host table was at +0x%X)",
+                  splice.recordsWritten, splice.tableImageOffset, splice.sampleBytes,
+                  splice.sampleImageOffset, splice.spuDest, splice.tableImageOffset);
+    psfExportDetail_.push_back(buf);
+    return true;
+  };
+}
+
+bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error) {
+  if (error != nullptr) error->clear();
+  if (hostPsf.isEmpty() || !QFile::exists(hostPsf)) {
+    if (error != nullptr) *error = QStringLiteral("no host PSF container is available");
+    return false;
+  }
+  psfExportDetail_.clear();
+
+  // Ensure sequence VMA and offset match the host container
+  if (seq_.vma == 0) {
+    auto chain = akseq::psf::loadChain(akseq::ui::songPath(hostPsf));
+    if (chain.ok()) {
+      auto flat = akseq::psf::flatten(chain.value);
+      if (flat.ok()) {
+        auto hostSeq = akseq::codec::akao::decode(flat.value.image, flat.value.loadVma);
+        if (hostSeq.ok()) {
+          seq_.vma = hostSeq.value.vma;
+          seq_.offset = hostSeq.value.vma - flat.value.loadVma;
+        }
+      }
+    }
+  }
+
+  return akseq::ui::exportPsfToPath(hostPsf, seq_, flattened_, undo_.shifts(), outPath, error,
+                                    psfBankRewrite());
+}
+
+std::vector<std::string> MainWindow::psfExportForCheck(const QString& outPath) {
+  std::vector<std::string> out;
+  if (!hasSong()) {
+    out.push_back("psf export: FAIL - no song is loaded");
+    return out;
+  }
+  const QString host = psfExportHost();
+  if (host.isEmpty()) {
+    out.push_back("psf export: FAIL - no host PSF container could be found (looked for "
+                  "FF7PSF/101 The Prelude.minipsf)");
+    return out;
+  }
+  out.push_back("psf export: host " + QFileInfo(host).fileName().toStdString());
+  const bool replaced = playback_.bankWasOverridden() && playback_.sharedBank() != nullptr;
+  out.push_back(std::string("psf export: bank ") +
+                (replaced ? "REPLACED - the bank in use is spliced into the exported image"
+                          : "the image's own - the container already carries it"));
   QString error;
-  reportIoResult(this, statusBar(),
-                 akseq::ui::exportPsf(this, songPath_, seq_, flattened_, undo_.shifts(),
-                                      stem + QStringLiteral("_edited.minipsf"), &error),
-                 error, uiText("io.psf.export"));
+  if (!exportPsfTo(host, outPath, &error)) {
+    out.push_back("psf export: FAIL - " + error.toStdString());
+    return out;
+  }
+  for (const std::string& line : psfExportDetail_) out.push_back(line);
+  out.push_back("psf export: wrote " + outPath.toStdString());
+  return out;
+}
+
+std::vector<std::string> MainWindow::psfExportViaDialogForCheck(const QString& outPath) {
+  std::vector<std::string> out;
+  out.push_back("psf export (button path): the save picker is answered with " + outPath.toStdString());
+  // The override makes `choosePsfSavePath` return immediately, so this runs the button's slot with its
+  // dialog answered - host resolution, the alignment in `exportPsfTo`, the sequence patch and the bank
+  // rewrite, in the order the user's click runs them.
+  akseq::ui::setSavePathOverrideForCheck(outPath);
+  QString error;
+  const bool ok = exportPsfInteractive(&error);
+  akseq::ui::setSavePathOverrideForCheck(QString());
+  if (!ok) {
+    out.push_back("psf export (button path): FAIL - " +
+                  (error.isEmpty() ? std::string("cancelled, nothing written") : error.toStdString()));
+    return out;
+  }
+  for (const std::string& line : psfExportDetail_) out.push_back(line);
+  out.push_back("psf export (button path): wrote " + outPath.toStdString());
+  return out;
 }
 
 void MainWindow::onExportManifest() {
@@ -3900,6 +4276,19 @@ QString MainWindow::instrumentManifestPath() const {
   if (songPath_.isEmpty()) return QString();
   const QFileInfo info(songPath_);
   return info.absolutePath() + QStringLiteral("/instruments.json");
+}
+
+// THE INSTRUMENT SET THE SEQUENCE IS BEING CONVERTED INTO, and where its catalogue lives.
+//
+// WHY NOT "beside the song". A ROM import has no song path yet, and the old fallback reached for
+// `songFolder_/instruments.json` - which is the FF4 list when the song was opened out of `FF4SNES/`. The
+// mapping's OUTPUT column lists FF7 programs, so FF4 names there are the source bank's words applied to
+// the target set: the dropdown could show the right program NUMBER with no name for it. The set is a
+// property of the DRIVER, not of the folder, so it is selected by the running driver here. Only FF7 is
+// implemented as a target in this build (`runningDriver()`), and its catalogue is the project's own.
+QString MainWindow::targetInstrumentManifestPath() const {
+  if (runningDriver().id == "ff7") return QStringLiteral("FF7PSF/instruments.json");
+  return QString();
 }
 
 InsertPosition MainWindow::currentPosition() const {
@@ -4465,6 +4854,61 @@ void MainWindow::onPanChanged(int track, int pan) {
   pan_[static_cast<std::size_t>(track)] = pan;
   playback_.setTrackPan(track, pan);
   arrangement_->setMixer(track, gain_[static_cast<std::size_t>(track)], pan);
+}
+
+// THE WRITE-MODE MIXER COMMIT. The bytes are the format's own: 0xA3 Volume and 0xAA Pan, each one
+// operand, the same opcodes the song plays (the decoder's table names them exactly this). The event goes
+// in at the PLAYHEAD — the position the user was looking at while they dragged — before the first event
+// LATER than that tick, so the list stays in tick order and `insertControlEventBytes`'s offset shifts
+// keep every later byte addressable.
+void MainWindow::writeMixerEvent(int track, std::uint8_t opcode, int value, const char* mnemonic,
+                                 const char* undoKey) {
+  if (!hasSong() || track < 0 || track >= static_cast<int>(seq_.tracks.size())) return;
+  const auto operand = static_cast<std::uint8_t>(std::clamp(value, 0, 127));
+  const std::int32_t tick = playheadTick_;
+
+  // WHERE THE EVENT GOES: before the first event LATER than the target tick. The same rule
+  // `insert_dialogs.cpp` uses; duplicated here rather than exported because the rule is three lines and
+  // the alternative is a shared header for one loop.
+  const auto& events = seq_.tracks[static_cast<std::size_t>(track)].events;
+  std::size_t index = events.size();
+  for (std::size_t i = 0; i < events.size(); ++i) {
+    if (events[i].tick > tick) {
+      index = i;
+      break;
+    }
+  }
+
+  const std::uint8_t operands[1] = {operand};
+  std::vector<akseq::edit::Shift> shifts;
+  auto r = akseq::edit::insertControlEventBytes(seq_, static_cast<std::size_t>(track), index, opcode,
+                                                std::span<const std::uint8_t>(operands), mnemonic,
+                                                &shifts);
+  if (!r.ok()) {
+    statusBar()->showMessage(uiText("status.drag.refused",
+                                    {{"detail", akseq::base::codeName(r.error.code)}}));
+    return;
+  }
+  applyModelChange(uiText(undoKey, {{"value", std::to_string(operand)},
+                                    {"track", std::to_string(track + 1)},
+                                    {"tick", std::to_string(tick)}})
+                       .toStdString()
+                       .c_str());
+}
+
+// WHAT THE SONG IS PLAYING, into the arrangement's rows. Read from the PLAYER — the same live per-track
+// values the audio is using right now — so the display cannot disagree with the sound. While nothing
+// plays the values hold at the last position, which is what a paused mixer should show.
+void MainWindow::pushLiveMix() {
+  if (arrangement_ == nullptr) return;
+  const std::size_t count = seq_.tracks.size();
+  std::vector<int> gains(count, -1);
+  std::vector<int> pans(count, -1);
+  for (std::size_t t = 0; t < count; ++t) {
+    gains[t] = playback_.liveGainOfTrack(t);
+    pans[t] = playback_.livePanOfTrack(t);
+  }
+  arrangement_->setLiveMix(std::move(gains), std::move(pans));
 }
 
 void MainWindow::applyMixer() {
@@ -5119,6 +5563,16 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     return new OpenChoiceDialog(theme_, this);
   }
   if (which == QLatin1String("songlist")) {
+    // NES MODE when the session's ROM is one of the three NES games: its rows are the ROM-order names
+    // from docs/41, which is what a picker over a card can label a song with.
+    if (nesRomProbe_.game != akseq::codec::nes::NesGame::Unknown && nesRomProbe_.songCount > 0) {
+      auto* dialog = new SongListDialog(theme_, SongListDialog::Mode::Nes, this);
+      std::vector<std::string> titles;
+      titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
+      for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
+      dialog->setNesSongs(titles, driverId_, activeNesSongIndex_);
+      return dialog;
+    }
     // THE SONG-LIST MODAL, fed from the session's own source: the ROM's songs when one is open, the
     // folder's files otherwise. The loaded song is the selected row when there is one, so the shot shows
     // the state a user returning to the picker would see.
@@ -5150,6 +5604,13 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     int den = 4;
     (void)akseq::edit::findTimeSignature(seq_, &tpb, &num, &den);
     return new InsertMeterDialog(theme_, tpb, num, num, den, InsertPosition{}, this);
+  }
+  if (which == QLatin1String("reverb")) {
+    return new ReverbDialog(theme_, static_cast<int>(seq_.reverbType), false, 0.0, this);
+  }
+  if (which == QLatin1String("export")) {
+    const QString title = songPath_.isEmpty() ? QStringLiteral("101 The Prelude") : QFileInfo(songPath_).completeBaseName();
+    return new ExportDialog(theme_, title, QStringLiteral("PlayStation (SPU)"), playback_.totalSeconds(), this);
   }
   // THE FF4 INSTRUMENT-MAPPING MODAL, for the same reason the three above exist: the preset the scorer
   // chooses is invisible to every test in the suite. `sample-link`'s 250 checks prove the SCORER ranks
@@ -5219,8 +5680,18 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     } else {
       std::sort(ids.begin(), ids.end());
     }
+    // THE PREVIEW BANKS TOO, so a photograph is of the dialog with the real samples behind its buttons
+    // rather than of the synthetic fallback every empty bank gets. Empty when no ROM is open, which the
+    // dialog handles by design - and this is the same struct the real call site in `openSnesSong` passes,
+    // so the screenshot path cannot show a differently-wired modal.
+    akseq::ui::ImportPreviewBanks preview;
+    if (!romBytes_.empty()) {
+      preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
+    }
+    preview.ff7Bank = playback_.sharedBank();
+    preview.image = flattened_;
     InstrumentMappingDialog* mapDlg =
-        new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds);
+        new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
     // THE TOOLTIP, PRINTED. A `grab()` cannot show a hover, so the one claim a screenshot cannot reach
     // is what the row would say on hover. `tooltipFor` returns exactly that string, so a terminal run
     // proves it without a mouse - and it is the difference between "the tooltip exists" and "the
@@ -5566,8 +6037,220 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
 }
 
-std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {
-  std::vector<std::filesystem::path> found;
+// ---- THE NES ROM PATH (docs/40) --------------------------------------------------------------
+//
+// The dialogue offers `.nes` beside `.sfc`/`.smc`, so this is where the other engine's image lands.
+// THE IDENTIFICATION IS THE DRIVER'S OWN TABLES, not the file's name and not the iNES header's
+// optional title (`probeNesRom`, nes_rom.h) — a renamed dump still opens, and a ROM that is not one
+// of the three is refused with the probe's own sentence.
+//
+// WHAT THIS DOES TODAY, PLAINLY: it identifies the game, decodes a song through the whole import
+// chain (bank -> decoder -> the document model -> the AKAO sequence) and reports what it found. It
+// hands that sequence to the player through the SYNTHESIZED NES bank, so an opened ROM plays.
+void MainWindow::openNesRom(const std::filesystem::path& romPath) {
+  QString error;
+  if (!openNesRomForCheck(romPath, 0, &error)) {
+    // The check's own sentence, whether the image was not one of the three or the song refused.
+    statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
+    return;
+  }
+  const auto* driver = akseq::config::driverById(driverId_);
+  const std::string gameName =
+      driver != nullptr ? uiText(std::string(driver->title).c_str()).toStdString()
+                        : std::string(driverId_);
+  // THE SONG'S OWN NAME LEADS, because that is what the user is looking at (docs/41): the ROM stores
+  // no titles, so this is the research table naming the row — and the game name is the fallback for a
+  // song the table does not reach rather than a silent blank.
+  const std::string songTitle = nesSongTitle(activeNesSongIndex_);
+  statusBar()->showMessage(uiText("status.rom.loaded",
+                                  {{"title", songTitle.empty() ? gameName : songTitle},
+                                   {"songs", std::to_string(nesRomProbe_.songCount)},
+                                   {"file", romPath.filename().string()}}),
+                           8000);
+
+  // THE PICKER. A card holds many songs and the table names them (docs/41), so the choice is a list
+  // rather than a number — and the row IS the song's title, which is what makes the names useful.
+  // `suppressModals_` keeps the headless check on the song it asked for.
+  if (!suppressModals_ && nesRomProbe_.songCount > 1) {
+    std::vector<std::string> titles;
+    titles.reserve(static_cast<std::size_t>(nesRomProbe_.songCount));
+    for (int i = 0; i < nesRomProbe_.songCount; ++i) titles.push_back(nesSongTitle(i));
+    SongListDialog picker(theme_, SongListDialog::Mode::Nes, this);
+    picker.setNesSongs(titles, driverId_, activeNesSongIndex_);
+    if (picker.exec() == QDialog::Accepted) {
+      const int row = picker.selectedRow();
+      if (row >= 0 && row != activeNesSongIndex_) {
+        QString songError;
+        if (!openNesSong(row, &songError) && !songError.isEmpty()) {
+          statusBar()->showMessage(
+              uiText("status.load.failed", {{"detail", songError.toStdString()}}));
+        }
+      }
+    }
+  }
+}
+
+std::string MainWindow::nesSongTitle(int song) const {
+  if (nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) return {};
+  const char* name = akseq::codec::nes::nesSongName(nesRomProbe_.game, song);
+  return name != nullptr ? std::string(name) : std::string();
+}
+
+bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int songIndex,
+                                    QString* error) {
+  std::ifstream f(romPath, std::ios::binary);
+  if (!f) {
+    if (error != nullptr) {
+      *error = QStringLiteral("ROM not found or unreadable: %1")
+                   .arg(QString::fromStdString(romPath.string()));
+    }
+    return false;
+  }
+  // `.assign` rather than a two-iterator construction: `T v(a, b)` with iterators is the classic
+  // most-vexing-parse (the compiler reads it as a function declaration, which is exactly what it did
+  // here), and `openRom` sidesteps it the same way.
+  std::vector<std::uint8_t> bytes;
+  bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  const auto probe = akseq::codec::nes::probeNesRom(bytes);
+  if (probe.game == akseq::codec::nes::NesGame::Unknown) {
+    if (error != nullptr) {
+      *error = QStringLiteral("not a recognised Final Fantasy 1/2/3 (NES) image: %1")
+                   .arg(QString::fromStdString(romPath.string()));
+    }
+    return false;
+  }
+
+  // ONE ROM IS OPEN AT A TIME: a NES image clears the SNES side (and `openRom` clears this one), so
+  // the ROM-mode song list can never draw one game's rows over another game's bytes.
+  romBytes_ = bytes;
+  romPath_ = romPath;
+  romInfo_ = {};
+  snesSongs_.clear();
+  activeSnesSongIndex_ = 0;
+  nesRomProbe_ = probe;
+  nesSequence_ = {};
+  driverId_ = akseq::codec::nes::nesGameId(probe.game);
+  return openNesSong(songIndex, error);
+}
+
+bool MainWindow::openNesSong(int songIndex, QString* error) {
+  if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
+    if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
+    return false;
+  }
+  const auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, songIndex);
+  if (!song.ok) {
+    // The decode's own sentence, not a rewrite: it names the channel, the address or the table that
+    // refused, which is the difference between a bug report and a guess.
+    if (error != nullptr) *error = QString::fromStdString(song.error);
+    return false;
+  }
+  activeNesSongIndex_ = songIndex;
+  nesSequence_ = song.sequence;
+  driverId_ = akseq::codec::nes::nesGameId(song.game);
+
+  // ---- AND PLAY IT -------------------------------------------------------------------------------
+  //
+  // THE NES BANK IS SYNTHESIZED PER VOICE, so there is no mapping modal here: the seven voices are
+  // generated (docs/39 §3.1, docs/40 Phase 2 — pulse/triangle from the chip's own waveform laws,
+  // the noise placeholder, and the kick from the `$4011` model of docs/39 §5), encoded to PSX ADPCM
+  // and assembled into the bank `Playback::load` takes. `programMap` then makes the sequence's
+  // program numbers select the right voice (nes_bank.h's contract).
+  constexpr int kReferencePeriod = 428;  // FF3's C4: the cycles are generated at a useful pitch
+  const std::array<akseq::codec::nes::NesBankVoiceSpec, 39> specs = {{
+      {akseq::codec::nes::NesVoiceKind::Pulse12, "pulse12", kReferencePeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Pulse25, "pulse25", kReferencePeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Pulse50, "pulse50", kReferencePeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Pulse75, "pulse75", kReferencePeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Triangle, "triangle", kReferencePeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::NoisePlaceholder, "noise", 253, 69},  // ~440 Hz sine
+      // THE SIXTEEN 2A03 NOISE PERIOD CODES, each its own PCM voice. The shared SPU noise generator has
+      // sixteen rates an OCTAVE apart while the 2A03's periods are not, so the calibrated clock (408 cents
+      // mean error over the codes Battle 2 uses) is as close as it can come; a voice that plays the
+      // hardware's own LFSR sequence has no such limit. THE UNITY KEY IS THE NOTE KEY the import emits for
+      // that code (`kDrumKey + code` = 24 + code), so the sample plays at step 1.0 and the step rate baked
+      // into its samples IS the 2A03's.
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise0", 0, 24},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise1", 1, 25},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise2", 2, 26},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise3", 3, 27},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise4", 4, 28},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise5", 5, 29},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise6", 6, 30},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise7", 7, 31},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise8", 8, 32},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise9", 9, 33},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise10", 10, 34},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise11", 11, 35},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise12", 12, 36},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise13", 13, 37},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise14", 14, 38},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise15", 15, 39},
+      // THE SAME SIXTEEN CODES ON THE PERIODIC TAP (bit0 XOR bit6, 93 steps), selected by bit 7 of the note's
+      // code - the FF3 table's periodic rows. Same unity keys, same reasoning: step 1.0, rate in the samples.
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP0", 0, 24},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP1", 1, 25},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP2", 2, 26},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP3", 3, 27},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP4", 4, 28},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP5", 5, 29},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP6", 6, 30},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP7", 7, 31},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP8", 8, 32},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP9", 9, 33},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP10", 10, 34},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP11", 11, 35},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP12", 12, 36},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP13", 13, 37},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP14", 14, 38},
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP15", 15, 39},
+      // THE KICK'S UNITY KEY IS THE KEY ITS NOTES ARRIVE ON. The kick lands on the drum record's
+      // relative note (kDrumKey = 24, nes_to_akao.cpp) and there is no drum-kit record for an imported
+      // NES sequence, so the note goes down the melodic path: with unityKey 0 the 7.4 ms drum was played
+      // FOUR TIMES TOO FAST — a 1.8 ms tick, which is the user's "it plays, but it's very very soft".
+      // Unity key 24 plays the synthesized drum at its own rate.
+      {akseq::codec::nes::NesVoiceKind::Kick, "kick", 0, 24},
+  }};
+  const auto nesBank = akseq::codec::nes::buildNesBank(specs, 44100.0, 0x1000);
+  std::shared_ptr<const akseq::play::AkaoBank> bank =
+      akseq::codec::nes::buildNesBankForImport(nesBank);
+
+  // THE FF7 IMAGE STILL HAS TO EXIST. The NES bank replaces the SAMPLES, not the session: the
+  // player and the panes read the FF7 image for everything else, and `openSnesSong` makes the same
+  // guarantee in the same words before its load. Without this, a NES ROM opened in a fresh session
+  // would hand `load` an empty image.
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
+    if (!std::filesystem::exists(defaultPsf)) defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    if (std::filesystem::exists(defaultPsf)) {
+      auto chain = akseq::psf::loadChain(defaultPsf);
+      if (chain.ok()) {
+        auto program = akseq::psf::flatten(chain.value);
+        if (program.ok()) flattened_ = program.value.image;
+      }
+    }
+  }
+
+  std::string playError;
+  seq_ = song.sequence;
+  // THE BANK SAYS WHAT IT IS: the synthesized 2A03 voices, not "FF4 sample bank".
+  char bankLabel[96];
+  std::snprintf(bankLabel, sizeof(bankLabel), "NES 2A03 bank (%zu synthesized voice%s)",
+                bank->articulationCount(), bank->articulationCount() == 1 ? "" : "s");
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+    if (error != nullptr) *error = QString::fromStdString(playError);
+    return false;
+  }
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  refreshFromModel();
+  return true;
+}
+
+std::vector<std::filesystem::path> MainWindow::folderSongPaths() const {  std::vector<std::filesystem::path> found;
   if (songFolder_.empty()) return found;
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(songFolder_, ec)) {
@@ -5604,8 +6287,12 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
   if (mode == SongListDialog::Mode::Rom) {
     QString error;
     if (!openSnesSong(row, &error)) {
-      statusBar()->showMessage(
-          uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      // AN EMPTY ERROR IS A CANCEL, NOT A FAILURE (the io convention `reportIoResult` documents): the user
+      // closed the mapping dialog without choosing, so there is nothing to report and nothing to load.
+      if (!error.isEmpty()) {
+        statusBar()->showMessage(
+            uiText("status.load.failed", {{"detail", error.toStdString()}}));
+      }
       return false;
     }
     return true;
@@ -5648,6 +6335,24 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   replaceSnesBank_ = replaceBankForThisImport;
   snesBankDetail_.clear();
 
+  // ---- EVERY FF4 IMPORT ASKS ABOUT ITS OWN MAPPING ------------------------------------------------
+  //
+  // THE LATCH. `rememberedSnesMapping_` was cleared only in `openSnesSongForCheck` (the headless
+  // entry), and the modal block below runs only while it is EMPTY. On the path a user takes - the song
+  // list calls `openSnesSong` directly - the map therefore survived the import, so the SECOND FF4 song
+  // skipped the modal entirely and silently inherited the first song's mapping (and transpose). The
+  // user: "if I open an FF4 song, and then replace a bank or apply mapping, then try to open another
+  // FF4 song, the map modal doesn't pop up again and I am locked in to something I don't necessarily
+  // want." `replaceSnesBank_` was already per-import (above); this is the other half of the same latch,
+  // and it is the one that suppressed the dialog.
+  //
+  // THE RULE NOW: one decision per import, always asked. A remembered mapping is a decision about ONE
+  // song's instrument set, not a session-wide preference, and nothing here is a "do not ask again"
+  // choice the user made - so there is nothing to preserve. A check run sets `snesAutoMap_`, which is
+  // how a script says "answer for me"; that path re-fills the map from the scorer below.
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+
   // Make sure we have the FF7 SPU bank in flattened_ for playback
   if (flattened_.empty()) {
     std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
@@ -5672,15 +6377,15 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // `gun1`: the user's "the samples don't map well" was this, exactly, and it was not a scoring problem
   // at all. Found by driving the import headlessly and reading the report, which the modal had hidden.
   //
-  // Built here from the SAME two sources `refreshFromModel` uses, so the mapping cannot be decided
-  // against a different model than the one the rest of the application then shows.
+  // THE MAPPING TARGET IS THE FF7 CATALOGUE, NOT WHATEVER BANK HAPPENS TO BE LOADED. This block used to
+  // prefer `playback_.bank()`, which is the FF4 bank (22 rows) after a replace-bank import - so the modal
+  // was handed an FF4-shaped model carrying FF7 names, and every target row came back unnamed. The name
+  // the user needs on the OUTPUT dropdown is the program's name in the set the sequence is being
+  // converted INTO, and that set is always the FF7 catalogue here. It is read out of `flattened_`, which
+  // the block above guarantees is the FF7 image even when the FF4 bank is the one playing.
   if (instrumentModel_.empty() && !flattened_.empty()) {
-    // Prefer the bank the Player already parsed; otherwise read it out of the flattened image. Either
-    // way the model is built from the FF7 bank the application will actually play through.
     std::size_t articulationCount = 0;
-    if (playback_.bank() != nullptr) {
-      articulationCount = playback_.bank()->articulationCount();
-    } else if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
+    if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
       articulationCount = found->articulationCount();
     }
     instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
@@ -5690,11 +6395,13 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // the scorer unnamed. The scorer then had nothing to match "harp", "strings" or "flute" against,
     // which is why all three came back "no suggestion" even though each is an EXACT name match. A bank
     // with no names is a bank the name-first mapping cannot use at all.
+    //
+    // THE FALLBACK IS THE TARGET SET'S MANIFEST, NOT THE SONG FOLDER'S. It used to reach for
+    // `songFolder_/instruments.json`, which for a song opened out of `FF4SNES/` is the FF4 instrument
+    // list - the SOURCE bank's words handed to a mapping whose target is the FF7 bank. Selected by the
+    // running driver instead, which is the set the conversion produces.
     QString jsonPath = instrumentManifestPath();
-    if (jsonPath.isEmpty()) {
-      const QString beside = QString::fromStdString((songFolder_ / "instruments.json").string());
-      jsonPath = QFile::exists(beside) ? beside : QStringLiteral("FF7PSF/instruments.json");
-    }
+    if (jsonPath.isEmpty()) jsonPath = targetInstrumentManifestPath();
     QFile jsonFile(jsonPath);
     if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
       const std::string jsonText = jsonFile.readAll().toStdString();
@@ -5788,18 +6495,61 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         // here would be the "everything lands on the first instrument" defect wearing a new hat.
       }
     } else {
-      InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_, this,
-                                     snesKinds);
-      if (mapDlg.exec() == QDialog::Accepted) {
+      // THE ASK IS RECORDED, AND THE MODAL IS SHOWN UNLESS THIS IS THE LATCH PROBE. The probe exists
+      // because the user's defect is about whether the QUESTION is asked at all, and a script cannot click
+      // a modal: `snesMappingLatchReport` drives this path twice and reads these two counters.
+      // `snesMappingLeaked_` is the size of the remembered mapping AT THE MOMENT OF ASKING - the previous
+      // song's mapping leaking into the next import is the other half of that report.
+      ++snesMappingAsks_;
+      snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
+      if (!snesMappingProbe_) {
+        // THE PREVIEW BANKS, WHICH WERE THE ONE PART OF THIS MODAL NOBODY HANDED IN. The dialog renders
+        // its two play buttons through whatever bank it is given, and an empty one makes the Player fall
+        // back to its SYNTHETIC preview bank - so both buttons played a beep while the modal claimed to
+        // demonstrate the FF4 and FF7 samples. That is the user's "I hear synthesised tones instead of the
+        // FF4 samples". The input column gets the bank this import WOULD replace with (the same builder the
+        // load below calls), and the output column the bank playback is holding now; the image goes with
+        // them because the FF4 drum kits are sequence-overlay samples rather than bank ones.
+        akseq::ui::ImportPreviewBanks preview;
+        preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
+        preview.ff7Bank = playback_.sharedBank();
+        preview.image = flattened_;
+        InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_,
+                                       this, snesKinds, preview);
+        if (mapDlg.exec() != QDialog::Accepted) {
+          // CANCEL DOES NOT IMPORT - the missing early return. It used to fall straight through to the
+          // conversion and the load, with an EMPTY mapping (silent converter defaults for every part),
+          // which is the user's "Cancel still imports the song". Nothing is remembered on this path: the
+          // mapping, the transpose and the bank flag are written only under the accepted branch below,
+          // and the empty error follows this project's io convention (empty = cancelled, non-empty =
+          // failed) so the caller can stay silent instead of reporting a failure that did not happen.
+          if (error != nullptr) error->clear();
+          return false;
+        }
         auto res = mapDlg.result();
         rememberedSnesMapping_ = res.mapping;
+        // THE TRANSPOSE IS REMEMBERED LIKE THE MAPPING. It was read from the result and dropped, so the
+        // semitones the user set were never handed to the converter and every row reverted to 0.
+        rememberedSnesTranspose_ = res.transpose;
         replaceSnesBank_ = res.replaceSoundbank;
       }
+      // A probe run leaves the mapping empty, which is what a user who closed the dialog without choosing
+      // would leave: the subject of the probe is the ask, not the answer.
     }
   }
 
   akseq::codec::snes::SnesConvertOptions opts{};
   opts.instrumentMapping = rememberedSnesMapping_;
+  opts.instrumentTransposeSemitones = rememberedSnesTranspose_;
+  // THE BANK CHOICE HAS TO REACH THE CONVERTER, NOT ONLY THE PLAYER. `replaceSnesBank_` was used below
+  // to load the FF4 bank and never here, so the sequence still carried FF7 programs while the FF4 bank
+  // played them: `AkaoBank::articulationForProgram` has no entry for an FF7 program, falls back to
+  // `program % 22`, and every part sounds a sample several slots away. Measured on The Dreadful Fight:
+  // the timpani part's FF7 program 45 -> 45 % 22 = row 1 = guit, the hihat's 37 -> row 15 = crash, the
+  // crash's 65 -> row 21 = whistle, the strings' 42 -> row 20 = timbale. The converter's own comment on
+  // `InstrumentMapper::programFor` describes this exact failure; the flag that switches it off was
+  // simply never set by this caller.
+  opts.replaceSoundbank = replaceSnesBank_;
   opts.convertSwellsToExpressionFade = true;
   opts.reverbType = 7;
 
@@ -5889,6 +6639,7 @@ bool MainWindow::openSnesSongForCheck(int songIndex, bool autoMap, QString* erro
   // A fresh decision each time: otherwise the second song in a batch would silently inherit the first
   // one's mapping, and a batch check would prove nothing about the scorer.
   rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
   snesBankDetail_.clear();
   snesAutoMap_ = autoMap;
   const bool ok = openSnesSong(songIndex, error, replaceBank);
@@ -5917,16 +6668,31 @@ std::vector<std::string> MainWindow::snesImportReport() const {
                 entry.index, entry.title.c_str(), seq_.tracks.size(), notes, seq_.ppqn);
   out.push_back(buf);
 
-  if (entry.sampleIds.empty()) {
+  // THE SLOT-POSITIONAL LIST, NOT THE USED-ONLY ONE. The line below says "0x40+k selects the k-th of
+  // them", and `sampleIds` has the zeros removed - so for a manifest with a gap the k-th entry of that
+  // list is NOT what `0x40+k` selects. `sampleSlots` keeps the zeros, so the row for a gap says so
+  // instead of printing the next instrument under the wrong operand. Printed only up to the last slot
+  // that holds an instrument, because the rest of the sixteen are padding.
+  std::size_t lastUsedSlot = 0;
+  for (std::size_t k = 0; k < entry.sampleSlots.size(); ++k) {
+    if (entry.sampleSlots[k] != 0) lastUsedSlot = k;
+  }
+  if (entry.sampleIds.empty() || entry.sampleSlots.empty()) {
     out.push_back("snes import: the ROM carries no sample manifest for this song, so the converter used "
                   "the raw 0x40+n operand (recorded in the sequence diagnostics)");
   } else {
-    std::snprintf(buf, sizeof(buf), "snes import: %zu manifest sample(s); the program 0x40+k selects the "
-                                    "k-th of them:",
-                  entry.sampleIds.size());
+    std::snprintf(buf, sizeof(buf), "snes import: %zu used sample(s) in %zu slot(s); the program 0x40+k "
+                                    "selects slot k:",
+                  entry.sampleIds.size(), lastUsedSlot + 1);
     out.push_back(buf);
-    for (std::size_t k = 0; k < entry.sampleIds.size(); ++k) {
-      const int id = entry.sampleIds[k];
+    for (std::size_t k = 0; k <= lastUsedSlot; ++k) {
+      const int id = entry.sampleSlots[k];
+      if (id == 0) {
+        std::snprintf(buf, sizeof(buf), "   0x%02X  slot %2zu  (no instrument in this slot)",
+                      static_cast<unsigned>(0x40 + k), k);
+        out.push_back(buf);
+        continue;
+      }
       const std::string name = akseq::codec::snes::ff4SampleName(id);
       const auto itMap = rememberedSnesMapping_.find(id);
       if (itMap != rememberedSnesMapping_.end()) {
@@ -5958,6 +6724,135 @@ std::vector<std::string> MainWindow::snesImportReport() const {
     std::snprintf(buf, sizeof(buf), "snes import: bank in use: NONE - playback has no bank");
   }
   out.push_back(buf);
+  // WHAT THE SEQUENCE ACTUALLY ASKS EACH TRACK FOR, first ProgramChange per track. With the FF4 bank
+  // loaded these MUST be FF4 sample ids: `InstrumentMapper::programFor` emits a sample id only when
+  // `replaceSoundbank` is set, and a caller that forgets it leaves FF7 programs in the sequence - which
+  // the FF4 bank then resolves as `program % 22`, sounding a sample several slots away. That was the
+  // user's cross-wire ("a guitar that should be a timpani"), so the readout is here rather than inferred
+  // from the bank name: the bank being right says nothing about what the notes ask it for.
+  {
+    std::string programs;
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      int first = -1;
+      for (const auto& event : seq_.tracks[t].events) {
+        if (event.opcode == 0xA1) {
+          first = event.raw[0];
+          break;
+        }
+      }
+      programs += " t" + std::to_string(t) + "=" + (first < 0 ? "?" : std::to_string(first));
+    }
+    out.push_back("snes import: first program per track:" + programs +
+                  (replaceSnesBank_ ? " (the FF4 bank is loaded, so these must be FF4 sample ids)"
+                                    : " (the FF7 bank is loaded, so these are FF7 programs)"));
+  }
+  // ---- THE REVERB CUES, WHICH THE USER SAID WERE NOT TURNING ON ------------------------------------
+  //
+  // FF4's echo enable is PER CHANNEL, and so is the FF7 driver's: run the real driver over a stock FF7
+  // song and its EON mask grows bit by bit as the tracks key their voices on, one `0xC2` on every track.
+  // The converter therefore writes each channel's own `0xEA`/`0xEB` to THAT track (docs/31 sections 3.4
+  // and 6.2), and this line is what makes it visible from the shipped binary: the cues must be spread
+  // over the tracks that asked for them, and a song whose source turns echo on must show a ReverbOn
+  // here. The earlier song-level union put a single cue in the first track's stream, which left the
+  // reverb fed by one voice - the defect the oracle measured as EON = {0, 1} instead of 0x7FFF.
+  {
+    std::string cues;
+    std::size_t count = 0;
+    std::size_t tracksWithCues = 0;
+    for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+      std::size_t onThisTrack = 0;
+      for (const auto& event : seq_.tracks[t].events) {
+        if (event.opcode != 0xC2 && event.opcode != 0xC3) continue;
+        if (!cues.empty()) cues += " ";
+        cues += "t" + std::to_string(t) + ":" +
+                std::string(event.opcode == 0xC2 ? "ReverbOn" : "ReverbOff") + "@" +
+                std::to_string(event.tick);
+        ++count;
+        ++onThisTrack;
+      }
+      if (onThisTrack > 0) ++tracksWithCues;
+    }
+    out.push_back("snes import: reverb cues (per track - the driver's 0xC2 sets that track's voice): " +
+                  (count == 0 ? std::string("none - every channel stays dry")
+                              : cues + " (" + std::to_string(tracksWithCues) + " track(s))"));
+  }
+  return out;
+}
+
+// TWO IMPORTS, TWO ASKS. The user: "if I open an FF4 song, and then replace a bank or apply mapping, then
+// try to open another FF4 song, the map modal doesn't pop up again and I am locked in to something I
+// don't necessarily want." The latch was `rememberedSnesMapping_`: the modal block runs only while it is
+// empty, and only the headless entry point ever cleared it, so the second import inherited the first
+// song's answer. `openSnesSong` now clears it per import; this drives that path twice and counts.
+//
+// WHY THE USER PATH AND NOT `openSnesSongForCheck`: the check entry clears the same state itself, so it
+// cannot reproduce the latch at all - it would pass on the broken build. This calls `openSnesSong`, plants
+// exactly what pressing "Apply Mapping" leaves behind after the first import, and then asks whether the
+// second import asks again. The modal cannot be exec()d from a script, so the mapping step records the ask
+// instead of showing the dialog (`snesMappingProbe_`), which is the fact under test.
+std::vector<std::string> MainWindow::snesMappingLatchReport() {
+  std::vector<std::string> out;
+  if (snesSongs_.empty()) {
+    out.push_back("mapping latch check: FAIL - no ROM is open, so nothing could be measured");
+    return out;
+  }
+
+  snesMappingProbe_ = true;
+  rememberedSnesMapping_.clear();
+  rememberedSnesTranspose_.clear();
+  std::vector<int> asksPerImport;
+  std::vector<int> leakedAtAsk;
+  QString lastError;
+  std::size_t considered = 0;
+  for (std::size_t i = 0; i < snesSongs_.size() && asksPerImport.size() < 2; ++i) {
+    if (snesSongs_[i].sampleIds.empty()) continue;  // a song with no manifest never asks
+    ++considered;
+    const int asksBefore = snesMappingAsks_;
+    QString error;
+    if (!openSnesSong(static_cast<int>(i), &error)) {
+      // A song that does not decode is skipped rather than counted: this check is about the ASK, and a
+      // decode failure happens after it. The error is kept for the report so a short run is not silent.
+      lastError = error;
+      continue;
+    }
+    asksPerImport.push_back(snesMappingAsks_ - asksBefore);
+    leakedAtAsk.push_back(snesMappingLeaked_);
+    if (asksPerImport.size() == 1) {
+      // WHAT PRESSING "Apply Mapping" LEAVES BEHIND. Without this the old latch has nothing to latch on and
+      // the check would pass on the broken build - the whole defect is that this state suppressed the
+      // dialog, so the probe has to create it exactly as the dialog does.
+      for (const int id : snesSongs_[i].sampleIds) rememberedSnesMapping_[id] = 7;
+      rememberedSnesTranspose_[1] = 12;
+    }
+  }
+  snesMappingProbe_ = false;
+
+  std::string line = "mapping latch check: considered " + std::to_string(considered) +
+                     " song(s); asks per completed import:";
+  for (const int asks : asksPerImport) line += " " + std::to_string(asks);
+  line += "; mapping present at each ask:";
+  for (const int leaked : leakedAtAsk) line += " " + std::to_string(leaked);
+  out.push_back(line);
+  if (!lastError.isEmpty()) {
+    out.push_back("mapping latch check: (a song was skipped: " + lastError.toStdString() + ")");
+  }
+  if (asksPerImport.size() < 2) {
+    out.push_back("mapping latch check: FAIL - fewer than two ROM songs completed an import");
+    return out;
+  }
+  for (const int asks : asksPerImport) {
+    if (asks != 1) {
+      out.push_back("mapping latch check: FAIL - the modal was not asked for EVERY import (the latch is "
+                    "back)");
+      return out;
+    }
+  }
+  if (leakedAtAsk[1] != 0) {
+    out.push_back("mapping latch check: FAIL - the previous song's mapping leaked into the next import");
+    return out;
+  }
+  out.push_back("mapping latch check: PASS - both imports asked, and the second one started with an "
+                "empty mapping");
   return out;
 }
 
@@ -6007,7 +6902,11 @@ int MainWindow::lastNotesPainted() const {
 bool MainWindow::cacheWasReused() const { return roll_ != nullptr && roll_->cacheWasReused(); }
 
 bool MainWindow::openSong(const QString& path, QString* error) {
-  const std::filesystem::path fsPath = path.toStdString();
+  const QFileInfo fileInfo(path);
+  const QString resolvedPath = (fileInfo.isRelative() && fileInfo.exists())
+                                   ? fileInfo.absoluteFilePath()
+                                   : path;
+  const std::filesystem::path fsPath = akseq::ui::songPath(resolvedPath);
 
   auto chain = akseq::psf::loadChain(fsPath);
   if (!chain.ok()) {
@@ -6031,7 +6930,7 @@ bool MainWindow::openSong(const QString& path, QString* error) {
 
   seq_ = std::move(decoded.value);
   flattened_ = program.value.image;
-  songPath_ = path;
+  songPath_ = resolvedPath;
 
   // The file's own declared playback window, so the song ends the way its tags say it should rather
   // than looping for ever. Read from the tags, not guessed (docs/08).
@@ -6154,6 +7053,18 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   // geometry for the whole session and drew nothing, which the report showed as `covers=100x30
   // earlyOutOffscreen=38` beside a window that was plainly the right size.
   if (watched == timelineHost_ && event->type() == QEvent::Resize) {
+    if (!storedDividerApplied_) {
+      applyStoredDivider();
+      if (!storedDividerApplied_) {
+        // THE SPLITTER LAGS THE HOST. The host's Resize is delivered before its layout gives the splitter
+        // its real height, so a restore attempted right here measured the stale one and bailed. A queued
+        // retry runs after that layout pass, when the height is real — this is what makes the stored
+        // percentages actually land on the first sequencer showing.
+        QTimer::singleShot(0, this, [this]() {
+          if (!storedDividerApplied_) applyStoredDivider();
+        });
+      }
+    }
     resolveTimelineScale();
     refreshTimelineScale();
     layoutPlayheadOverlay();
@@ -6289,6 +7200,8 @@ void MainWindow::refreshFromModel() {
   refreshTimelineScale();
   // The per-track instrument names in the arrangement's rows: `N <instrument> <pan> [M][S]`.
   pushTrackInstrumentNames();
+  // The rows' volume and pan, from the Player's own values, so a loaded song shows what it plays.
+  pushLiveMix();
   // The rack's tabs, from the effects the selected track actually touches.
   refreshEffectRack();
   // Elapsed/total seconds need the Player's tempo map; Q3 owns playback, so the time readout stays
@@ -6521,6 +7434,20 @@ std::filesystem::path MainWindow::activeSettingsPath() {
   return candidates.empty() ? std::filesystem::path() : candidates.front();
 }
 
+void MainWindow::applyStoredDivider() {
+  if (verticalSplit_ == nullptr || verticalSplit_->height() <= 50) return;
+  const int total = verticalSplit_->height();
+  const int top = total * std::clamp(storedDividerPercent_,
+                                     akseq::config::kMinDividerPercent,
+                                     akseq::config::kMaxDividerPercent) / 100;
+  const int bottom = total * std::clamp(storedDividerPercentRack_,
+                                        akseq::config::kMinDividerPercent,
+                                        akseq::config::kMaxDividerPercent) / 100;
+  const int middle = std::max(50, total - top - bottom);
+  verticalSplit_->setSizes({top, middle, bottom});
+  storedDividerApplied_ = true;
+}
+
 // THE VIEW, REMEMBERED: `true` applies the stored scale and vertical zooms.
 //
 // The settings file already had `notationZoom` and `arrangementZoom` parsed and written and NOTHING read or
@@ -6548,22 +7475,18 @@ void MainWindow::applyStoredViewSettings() {
     rack_->setVerticalZoom(s.zoomEffectRackV);
   }
 
-  // The divider as a percentage of the pane area, so it survives a different window size — and only once
-  // the splitter has one, because setting sizes on an unlaid-out splitter is setting them on nothing.
-  if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
-    const int total = verticalSplit_->height();
-    const int top = total * std::clamp(s.dividerPercent, akseq::config::kMinDividerPercent,
-                                       akseq::config::kMaxDividerPercent) /
-                    100;
-    verticalSplit_->setSizes({top, (total - top) / 2, (total - top) / 2});
-  }
+  storedDividerPercent_ = s.dividerPercent;
+  storedDividerPercentRack_ = s.dividerPercentRack;
+  storedDividerApplied_ = false;
+  applyStoredDivider();
 
   storedViewReport_ = "stored view: fit=" + std::to_string(storedFit_ ? 1 : 0) +
                       " ppt=" + std::to_string(storedPixelsPerTick_) +
                       " arrangementV=" + std::to_string(s.zoomArrangementV) +
                       " pianoRollV=" + std::to_string(s.zoomPianoRollV) +
                       " rackV=" + std::to_string(s.zoomEffectRackV) +
-                      " divider=" + std::to_string(s.dividerPercent) + "%";
+                      " divider=" + std::to_string(s.dividerPercent) + "%" +
+                      " rackDivider=" + std::to_string(s.dividerPercentRack) + "%";
 }
 
 // THE VIEW, WRITTEN. ONE DECISION IS MADE HERE AND IT IS THE ONE docs/30 LEFT OPEN.
@@ -6587,7 +7510,15 @@ void MainWindow::saveViewSettings() {
   if (rack_ != nullptr) settings.zoomEffectRackV = rack_->verticalZoom();
   if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
     const QList<int> sizes = verticalSplit_->sizes();
-    if (!sizes.isEmpty() && verticalSplit_->height() > 0) {
+    if (sizes.size() >= 3) {
+      const int total = verticalSplit_->height();
+      settings.dividerPercent = std::clamp(sizes[0] * 100 / total,
+                                           akseq::config::kMinDividerPercent,
+                                           akseq::config::kMaxDividerPercent);
+      settings.dividerPercentRack = std::clamp(sizes[2] * 100 / total,
+                                               akseq::config::kMinDividerPercent,
+                                               akseq::config::kMaxDividerPercent);
+    } else if (!sizes.isEmpty()) {
       settings.dividerPercent = std::clamp(sizes.first() * 100 / verticalSplit_->height(),
                                            akseq::config::kMinDividerPercent,
                                            akseq::config::kMaxDividerPercent);
@@ -6880,6 +7811,11 @@ std::pair<std::int32_t, std::int32_t> MainWindow::contentNoteRange() const {
 // the Player's own live program. A track changes instrument mid-song, so "the track's instrument" is a
 // question with a time in it.
 int MainWindow::programAtPlayhead(std::size_t track) const {
+  if (playback_.isPlaying()) {
+    if (const akseq::play::Player* player = playback_.player(); player != nullptr) {
+      return player->soundingProgramOfTrack(track);
+    }
+  }
   const akseq::codec::akao::Sequence& s = hasExpandedSeq_ ? expandedSeq_ : seq_;
   if (track < s.tracks.size()) {
     int program = -1;
@@ -6903,10 +7839,37 @@ void MainWindow::pushTrackInstrumentNames() {
   if (arrangement_ == nullptr) return;
   std::vector<std::string> names;
   names.reserve(seq_.tracks.size());
+  // THE BANK IN USE NAMES THE TRACKS, not the loaded image. `InstrumentModel` is built from the IMAGE, so
+  // with an overridden bank - which every NES import is - it labelled the rows with FF7 samples, which is
+  // the user's "the instruments in the track list is still showing FF7 samples even though the songs
+  // replace the soundbanks". When the bank was overridden its own articulation names are the truth
+  // (nes_bank.cpp pushes "Pulse12", "kick", "noise4", ...), reached through the same program map the
+  // player uses. A name that is missing or empty still falls back to the model.
+  const std::shared_ptr<const akseq::play::AkaoBank>& bank = playback_.sharedBank();
   for (std::size_t i = 0; i < seq_.tracks.size(); ++i) {
-    names.push_back(instrumentModel_.labelForProgram(programAtPlayhead(i)));
+    const int program = programAtPlayhead(i);
+    if (playback_.bankWasOverridden() && bank != nullptr && program >= 0 &&
+        static_cast<std::size_t>(program) < bank->programMap.size()) {
+      const std::int32_t articulation = bank->programMap[static_cast<std::size_t>(program)];
+      if (articulation >= 0 &&
+          static_cast<std::size_t>(articulation) < bank->articulationNames.size() &&
+          !bank->articulationNames[static_cast<std::size_t>(articulation)].empty()) {
+        names.push_back(bank->articulationNames[static_cast<std::size_t>(articulation)]);
+        continue;
+      }
+    }
+    names.push_back(instrumentModel_.labelForProgram(program));
   }
   arrangement_->setInstrumentNames(std::move(names));
+}
+
+std::vector<std::string> MainWindow::trackNameReport() const {
+  std::vector<std::string> out;
+  if (arrangement_ == nullptr) return out;
+  for (const std::string& line : arrangement_->instrumentNameReport()) {
+    out.push_back("track " + line);
+  }
+  return out;
 }
 
 // Which effects the selected track has INSERTED, pushed into the rack as tabs. `inUse` and not `on`: a track
@@ -7187,7 +8150,14 @@ void MainWindow::onReverbPresetChange() {
   // A CANCEL IS A REAL ANSWER and changes nothing, so there is nothing to report: the dialog closes and the
   // song is exactly as it was. Only an actual change gets a status line and an undo entry.
   if (dialog.exec() != QDialog::Accepted) return;
-  const int chosen = dialog.chosenType();
+  applyReverbPreset(dialog.chosenType());
+}
+
+// The three steps a confirmed preset change performs, in one place so the dialog path and the headless
+// check cannot diverge. `chosen` is `ReverbDialog::chosenType()`: a `reverbType` value, where 0 and
+// anything past the preset table mean "no reverb".
+void MainWindow::applyReverbPreset(int chosen) {
+  if (!hasSong()) return;
   const int before = static_cast<int>(seq_.reverbType);
   if (chosen == before) return;
   seq_.reverbType = static_cast<std::uint16_t>(chosen);
@@ -7199,6 +8169,52 @@ void MainWindow::onReverbPresetChange() {
   statusBar()->showMessage(uiText("status.reverb.done", {{"preset", std::to_string(chosen)},
                                                           {"type", std::to_string(chosen)}}),
                            6000);
+}
+
+// DOES THE REPLACED BANK SURVIVE A REVERB CHANGE? The user's report is that it did not, and the mechanism
+// was `applyModelChange` rebuilding the Player without handing the override back - a defect that lives in
+// the load path, so only a check that reads the BANK THE PLAYER HOLDS after a real change can see it. The
+// transcript prints the bank's name and articulation count before and after; the FF7 fixtures carry 93/99
+// articulations against the FF4 bank's 22, so "FF7 sample bank" appearing in the "after" line is the tell.
+std::vector<std::string> MainWindow::snesReverbBankSelfTest() {
+  std::vector<std::string> out;
+  auto describe = [this](const char* when) {
+    const auto bank = playback_.bank();
+    return std::string("reverb bank check: ") + when + ": " + playback_.bankName() + ", " +
+           std::to_string(bank == nullptr ? 0u : bank->articulationCount()) + " articulation(s), overridden=" +
+           (playback_.bankWasOverridden() ? "yes" : "no");
+  };
+  if (!hasSong()) {
+    out.push_back("reverb bank check: FAIL - no song is loaded, so nothing could be measured");
+    return out;
+  }
+  // A check that cannot see the bug must not report success: with the FF7 bank loaded there is no
+  // replacement to lose, and every reading below would be identical on the broken build.
+  if (!playback_.bankWasOverridden()) {
+    out.push_back("reverb bank check: FAIL - playback holds no replaced bank (import with --replace-bank)");
+    return out;
+  }
+  out.push_back(describe("before"));
+  const int before = static_cast<int>(seq_.reverbType);
+  // A DIFFERENT preset, so the change is a real model change and not a no-op that never reaches the load.
+  // Hall (4) unless that is already current, in which case Studio Small (1), the header default.
+  const int chosen = before == 4 ? 1 : 4;
+  applyReverbPreset(chosen);
+  out.push_back(describe("after "));
+  const auto bank = playback_.bank();
+  const bool presetTook = static_cast<int>(seq_.reverbType) == chosen;
+  const bool bankKept = playback_.bankWasOverridden() && bank != nullptr && !bank->empty();
+  if (!presetTook) {
+    out.push_back("reverb bank check: FAIL - the preset change did not reach the sequence header");
+  }
+  if (!bankKept) {
+    out.push_back("reverb bank check: FAIL - the replaced bank was dropped by the reverb change");
+  }
+  if (presetTook && bankKept) {
+    out.push_back("reverb bank check: PASS - reverbType " + std::to_string(chosen) +
+                  " applied and the replaced bank is still in use");
+  }
+  return out;
 }
 
 // ---- the checks ---------------------------------------------------------------------------------

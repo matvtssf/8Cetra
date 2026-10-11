@@ -1,0 +1,527 @@
+// Unit test for the FF1 → document model landing (docs/40 §3's first hub commitment).
+//
+//  1. NOTHING BESPOKE, NOTHING TARGET-SHAPED: the landed song is an `akao::Sequence` whose
+//     `driver` is `Nes`, every event carries a canonical `Category` (never `Unknown`), the source's
+//     own byte sits in `opcode`/`raw`, and a consumer switching on AKAO opcodes has been told not to.
+//  2. THE TICKS ARE THE MASTER'S: one NES tick is two master ticks (docs/39 §1), so a note written
+//     as 192 frames lands as a 384-tick span and the pass ends where the source's frame count says.
+//  3. LOOPS ARE EDGES, NOT REPLAYS: the decoder's trace contains a counted loop's body once per
+//     play; the landing keeps the first visit and closes the body with `LoopUntil` whose `operand`
+//     is the NORMALIZED play count (n+1) and whose `target` is the `LoopStart`'s event index — and
+//     an unbounded `$D0` becomes `LoopForever` onto the same index.
+//  4. FF1's PER-CHANNEL TEMPO SURVIVES: each track keeps its own `TempoTable` events, and the tally
+//     says how many tracks carried one.
+//
+// Fixture-free: every stream is built inside the test.
+
+#include "akseq/codec/nes/nes_hub.h"
+
+#include "akseq/codec/nes/nes_bank.h"
+#include "akseq/codec/nes/nes_ff1.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::SourceDriver;
+using akseq::codec::nes::decodeFf1Song;
+using akseq::codec::nes::decodeFf2Track;
+using akseq::codec::nes::decodeFf3Song;
+using akseq::codec::nes::ff1ToHub;
+using akseq::codec::nes::ff2ToHub;
+using akseq::codec::nes::ff3ToHub;
+using akseq::codec::nes::Ff2Channel;
+using akseq::codec::nes::Ff2Song;
+using akseq::codec::nes::NesHubSong;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& message) {
+  ++g_checks;
+  if (!condition) {
+    ++g_failures;
+    std::printf("  FAIL: %s\n", message.c_str());
+  }
+}
+
+void checkEq(long long actual, long long expected, const std::string& message) {
+  ++g_checks;
+  if (actual != expected) {
+    ++g_failures;
+    std::printf("  FAIL: %s (actual %lld, expected %lld)\n", message.c_str(), actual, expected);
+  }
+}
+
+std::vector<std::uint8_t> makeBank() { return std::vector<std::uint8_t>(0x4000, 0x00); }
+
+void place(std::vector<std::uint8_t>& bank, std::size_t at, std::vector<std::uint8_t> bytes) {
+  for (std::size_t i = 0; i < bytes.size(); ++i) bank[at + i] = bytes[i];
+}
+
+// The landed event at `index`, or nullptr so a bad index fails a check instead of crashing.
+const Event* at(const NesHubSong& landed, std::size_t track, std::size_t index) {
+  if (track >= landed.sequence.tracks.size()) return nullptr;
+  const auto& events = landed.sequence.tracks[track].events;
+  return index < events.size() ? &events[index] : nullptr;
+}
+
+void checkEvent(const NesHubSong& landed, std::size_t track, std::size_t index, Category category,
+                const char* mnemonic, long long tick, const std::string& what) {
+  const Event* event = at(landed, track, index);
+  if (event == nullptr) {
+    check(false, what + ": no such event");
+    return;
+  }
+  check(event->category == category, what + ": category");
+  check(std::string(event->mnemonic) == mnemonic, what + ": mnemonic is " + event->mnemonic);
+  checkEq(event->tick, tick, what + ": tick");
+}
+
+void shapeTests() {
+  std::printf(" shape\n");
+  auto bank = makeBank();
+  // Square 1: tempo table 0, octave 0, a 192-frame note ($58), a 192-frame rest ($C8), envelope
+  // pattern 5, envelope speed $0C, then a counted `$D1` loop back to the note, then $FF.
+  place(bank, 0x100, {0xF9, 0xD8, 0x58, 0xC8, 0xE5, 0xF8, 0x0C, 0xD1, 0x02, 0x81, 0xFF});
+  // Square 2: octave, one whole note (length code 0), end.
+  place(bank, 0x200, {0xD8, 0x50, 0xFF});
+  // Triangle: ends immediately.
+  place(bank, 0x210, {0xFF});
+  const auto song = decodeFf1Song(bank, {0x8100, 0x8200, 0x8210}, 0x01);
+  check(song.ok(), "the fixture song decodes");
+  if (!song.ok()) return;
+  const NesHubSong landed = ff1ToHub(*song);
+
+  check(landed.sequence.driver == SourceDriver::Nes,
+        "the landed sequence says its events are NES source bytes, not AKAO opcodes");
+  checkEq(landed.sequence.ppqn, 48, "the master runs at PPQN 48");
+  checkEq(static_cast<long long>(landed.sequence.tracks.size()), 3, "three channels, three tracks");
+  checkEq(static_cast<long long>(landed.sequence.noteCount), 2, "two notes survive to the model");
+
+  // The command stream, in the model's own vocabulary. The loop's body is landed ONCE.
+  checkEvent(landed, 0, 0, Category::Tempo, "TempoTable", 0, "sq1 tempo");
+  checkEvent(landed, 0, 1, Category::Control, "Octave", 0, "sq1 octave");
+  checkEvent(landed, 0, 2, Category::Loop, "LoopStart", 0, "sq1 loop start");
+  checkEvent(landed, 0, 3, Category::Control, "Volume", 0, "sq1 envelope attack level");
+  if (const Event* first = at(landed, 0, 3)) {
+    checkEq(first->operand, 15, "the curve starts at full volume, as a RAW 0..15 level");
+  }
+  checkEvent(landed, 0, 4, Category::Control, "Volume", 0, "sq1 envelope curve change 1");
+  checkEvent(landed, 0, 5, Category::Control, "Volume", 0, "sq1 envelope curve change 2");
+  checkEvent(landed, 0, 6, Category::Note, "Note", 0, "sq1 note");
+  // THE FF1 ENVELOPE EXPANSION, WHICH ROUND 23 LEFT UNCOVERED. `$E0-$EF` IS FF1's only volume, and the
+  // landing turns (pattern, `$F8` speed) into one Volume event per CHANGE inside the note's span. The
+  // note here starts before the stream's `$E5`/`$F8 0C`, so the driver's defaults (pattern 0, speed
+  // index 0 = rate 0x80 = 16 steps/frame) are in force and the whole 32-entry curve is traversed in
+  // under two frames: three changes, all at the note's own tick. The operands are the RAW 0..15 levels
+  // the codec scales ONCE.
+  //
+  // ONLY THE ATTACK LEVEL IS SCHEDULED TODAY, and the reason is recorded at the FF1 note in
+  // nes_hub.cpp: the model->target codec advances its OWN tick cursor by each note's span, so a
+  // control event whose tick falls inside a sounding note is stamped onto the note's END — where a
+  // decaying pattern's 0 is latched by the next note-on and silences it. The level that belongs at the
+  // note's own tick is written; the curve's later steps need the codec to interleave note and tie.
+  checkEvent(landed, 0, 7, Category::Rest, "Rest", 384, "sq1 rest");
+  checkEvent(landed, 0, 8, Category::Control, "EnvPattern", 768, "sq1 envelope pattern");
+  checkEvent(landed, 0, 9, Category::Control, "EnvSpeed", 768, "sq1 envelope speed");
+  checkEvent(landed, 0, 10, Category::Loop, "LoopUntil", 768, "sq1 loop end");
+  checkEvent(landed, 0, 11, Category::End, "End", 768, "sq1 end");
+  checkEq(static_cast<long long>(landed.sequence.tracks[0].events.size()), 12,
+          "twelve landed events: the replayed body is NOT transcribed twice, plus the curve");
+  if (const Event* note = at(landed, 0, 6)) {
+    checkEq(note->key, 53, "the note keeps its key (C3 + 5 = F3)");
+    checkEq(note->deltaTime, 384, "192 source frames are 384 master ticks");
+    checkEq(note->duration, 384, "and the note sounds its whole written span");
+    checkEq(note->raw[0], 0x58, "the source byte is preserved in raw[0]");
+    checkEq(note->opcode, 0x58, "and in opcode");
+    checkEq(note->operand, 8, "the length code is the operand");
+  }
+  if (const Event* rest = at(landed, 0, 7)) {
+    checkEq(rest->duration, 384, "the rest's span comes from the length table in force");
+    checkEq(rest->raw[0], 0xC8, "the rest keeps its source byte");
+  }
+  if (const Event* tempo = at(landed, 0, 0)) {
+    checkEq(tempo->operand, 0, "$F9 selects length table 0");
+    checkEq(tempo->raw[0], 0xF9, "the tempo command keeps its source byte");
+  }
+  if (const Event* speed = at(landed, 0, 9)) {
+    checkEq(speed->operand, 0x0C, "$F8's operand reaches the model");
+  }
+  if (const Event* pattern = at(landed, 0, 8)) {
+    checkEq(pattern->operand, 21,
+            "the pattern lands as the bank's program number 1*16+5 (Pulse25, instrument 5)");
+  }
+  // THE LOOP EDGE: normalized count (the source wrote 1, meaning 2 plays) and the destination as
+  // the LoopStart's index in this track's events.
+  if (const Event* loopEnd = at(landed, 0, 10)) {
+    checkEq(loopEnd->operand, 2, "the play count is normalized to plays ($D1 = n+1 = 2)");
+    checkEq(loopEnd->target, 2, "and the destination is the LoopStart's event index");
+    checkEq(loopEnd->raw[0], 0xD1, "the loop command keeps its source byte");
+  }
+  check(landed.sequence.tracks[0].loops, "the track is marked as looping");
+  checkEq(landed.sequence.tracks[0].loopPoint, 2, "loopPoint is the LoopStart's index");
+  checkEq(landed.sequence.tracks[0].loopEnd, 10, "loopEnd is the LoopUntil's index");
+  checkEq(landed.sequence.tracks[0].endTick, 768,
+          "the pass is 384 source frames = 768 master ticks (the repeat is the edge's count)");
+  check(landed.sequence.tracks[0].reachedEnd, "the channel ends at $FF");
+
+  // Square 2 landed independently: its own note and its own timeline, and no tempo of its own. Like
+  // square 1 it carries the driver's default envelope curve (three changes at the note's tick).
+  checkEvent(landed, 1, 0, Category::Control, "Octave", 0, "sq2 octave");
+  checkEvent(landed, 1, 1, Category::Control, "Volume", 0, "sq2 envelope attack level");
+  checkEvent(landed, 1, 2, Category::Control, "Volume", 0, "sq2 curve change 1");
+  checkEvent(landed, 1, 3, Category::Control, "Volume", 0, "sq2 curve change 2");
+  checkEvent(landed, 1, 4, Category::Note, "Note", 0, "sq2 note");
+  checkEvent(landed, 1, 5, Category::End, "End", 384, "sq2 end");
+  checkEq(landed.sequence.tracks[1].endTick, 384, "a whole note is 192 frames = 384 master ticks");
+  // The triangle is one End event at tick 0.
+  checkEq(static_cast<long long>(landed.sequence.tracks[2].events.size()), 1,
+          "the triangle is a single End event");
+  checkEq(landed.sequence.tracks[2].endTick, 0, "and spans nothing");
+
+  // NO EVENT IS UNCLASSIFIED, and none is a target opcode wearing a category.
+  int unclassified = 0;
+  for (const auto& track : landed.sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category == Category::Unknown) ++unclassified;
+    }
+  }
+  checkEq(unclassified, 0, "every landed event carries a canonical category");
+
+  // The tally is the number the import can be held to.
+  checkEq(landed.tally.tracks, 3, "tally: three tracks");
+  checkEq(landed.tally.notes, 2, "tally: two notes");
+  checkEq(landed.tally.rests, 1, "tally: one rest");
+  checkEq(landed.tally.tempoChanges, 1, "tally: one tempo change");
+  checkEq(landed.tally.octaveChanges, 2, "tally: two octave changes");
+  checkEq(landed.tally.instrumentChanges, 2, "tally: one pattern and one speed");
+  checkEq(landed.tally.countableLoops + landed.tally.infiniteLoops, 1, "tally: one loop edge");
+  checkEq(landed.tally.countableLoops, 1, "tally: one counted loop");
+  checkEq(landed.tally.infiniteLoops, 0, "tally: no unbounded loop");
+  checkEq(landed.tally.loopPlays, 2, "tally: two plays");
+  checkEq(landed.tally.perTrackTempos, 1, "tally: one track carried a tempo of its own");
+  checkEq(landed.tally.buggedOctaveNotes, 0, "tally: no bugged-octave notes");
+  for (const std::string& loss : landed.tally.losses) {
+    std::printf("    tally note: %s\n", loss.c_str());
+  }
+}
+
+void infiniteLoopTests() {
+  std::printf(" infinite loops\n");
+  auto bank = makeBank();
+  // Octave, a note, then `$D0` (unbounded) back to the note, then $FF (never reached).
+  place(bank, 0x300, {0xD8, 0x58, 0xD0, 0x01, 0x83, 0xFF});
+  place(bank, 0x310, {0xFF});
+  place(bank, 0x320, {0xFF});
+  const auto song = decodeFf1Song(bank, {0x8300, 0x8310, 0x8320}, 0x02);
+  check(song.ok(), "the unbounded fixture decodes");
+  if (!song.ok()) return;
+  const NesHubSong landed = ff1ToHub(*song);
+
+  checkEvent(landed, 0, 0, Category::Control, "Octave", 0, "unbounded: octave");
+  checkEvent(landed, 0, 1, Category::Loop, "LoopStart", 0, "unbounded: loop start");
+  checkEvent(landed, 0, 2, Category::Control, "Volume", 0, "unbounded: envelope attack level");
+  // The note's own envelope attack level sits between the note and the wrap.
+  checkEvent(landed, 0, 3, Category::Control, "Volume", 0, "unbounded: curve change 1");
+  checkEvent(landed, 0, 4, Category::Control, "Volume", 0, "unbounded: curve change 2");
+  checkEvent(landed, 0, 5, Category::Note, "Note", 0, "unbounded: note");
+  checkEvent(landed, 0, 6, Category::Jump, "LoopForever", 384, "unbounded: the wrap is a jump");
+  checkEq(static_cast<long long>(landed.sequence.tracks[0].events.size()), 7,
+          "the replayed note is landed once, plus its attack level and curve");
+  if (const Event* jump = at(landed, 0, 6)) {
+    checkEq(jump->target, 1, "the jump points at the LoopStart");
+    checkEq(jump->raw[0], 0xD0, "and keeps the source byte");
+  }
+  check(!landed.sequence.tracks[0].reachedEnd, "an unbounded loop never reaches $FF");
+  check(landed.sequence.tracks[0].loops, "but the track is marked as looping");
+  checkEq(landed.tally.infiniteLoops, 1, "tally: one unbounded loop");
+  checkEq(landed.tally.countableLoops, 0, "tally: no counted loop");
+  checkEq(landed.tally.countableLoops + landed.tally.infiniteLoops, 1, "tally: still one edge");
+}
+
+void buggedOctaveTests() {
+  std::printf(" bugged octaves\n");
+  auto bank = makeBank();
+  // `$DC` is the driver's mask bug: it indexes past the four-octave table, so the note's key is
+  // unknown (the decoder reports key = -1) but the byte is still transcribed.
+  place(bank, 0x400, {0xDC, 0x58, 0xFF});
+  place(bank, 0x410, {0xFF});
+  place(bank, 0x420, {0xFF});
+  const auto song = decodeFf1Song(bank, {0x8400, 0x8410, 0x8420}, 0x03);
+  check(song.ok(), "the bugged-octave fixture decodes");
+  if (!song.ok()) return;
+  const NesHubSong landed = ff1ToHub(*song);
+
+  checkEvent(landed, 0, 0, Category::Control, "OctaveBugged", 0, "bugged octave is named");
+  checkEvent(landed, 0, 1, Category::Control, "Volume", 0, "and its envelope attack level");
+  checkEvent(landed, 0, 2, Category::Control, "Volume", 0, "and its curve changes");
+  checkEvent(landed, 0, 3, Category::Control, "Volume", 0, "and its second curve change");
+  checkEvent(landed, 0, 4, Category::Note, "Note", 0, "and its note still lands");
+  if (const Event* event = at(landed, 0, 0)) {
+    checkEq(event->operand, 4, "$DC is octave index 4, past the table");
+  }
+  if (const Event* note = at(landed, 0, 4)) {
+    checkEq(note->key, -1, "the model keeps the decoder's key = -1 for it");
+    checkEq(note->raw[0], 0x58, "while the source byte is still exact");
+  }
+  checkEq(landed.tally.buggedOctaveNotes, 1, "tally: one bugged-octave note");
+}
+
+void ff2Tests() {
+  std::printf(" ff2\n");
+  // FF2's command set (docs/37 §2.3): `$F6` instrument (ctrl + two envelope addresses), `$F0`
+  // octave, a note with a TIE, `$E3` volume, `$E0 tt` tempo (BPM = 2*tt), `$FA` loop x4, a note,
+  // `$FC` back, `$FF`.
+  auto bank = makeBank();
+  place(bank, 0x100, {0xF6, 0x30, 0xFF, 0xFF, 0xFF, 0xFF,  // instrument: no envelopes
+                      0xF0,                                 // octave 0
+                      0x58,                                 // note: pitch 5, length code 8
+                      0xD8,                                 // tie, same code: +12 ticks
+                      0xE3,                                 // volume 3
+                      0xE0, 0x4B,                           // tempo operand $4B = 75 -> 150 BPM
+                      0xFA,                                 // loop x4
+                      0x50,                                 // note: pitch 5, length code 0 (96 ticks)
+                      0xFC, 0x0D, 0x81,                     // loop end -> $810D (the note)
+                      0xFF});
+  place(bank, 0x200, {0xFF});
+  place(bank, 0x210, {0xFF});
+  const auto sq1 = decodeFf2Track(bank, 0x8100, Ff2Channel::Square1);
+  const auto sq2 = decodeFf2Track(bank, 0x8200, Ff2Channel::Square2);
+  const auto tri = decodeFf2Track(bank, 0x8210, Ff2Channel::Triangle);
+  check(sq1.ok() && sq2.ok() && tri.ok(), "the FF2 fixture decodes");
+  if (!sq1.ok() || !sq2.ok() || !tri.ok()) return;
+  Ff2Song song;
+  song.trackNumber = 0;
+  song.tracks.push_back(*sq1);
+  song.tracks.push_back(*sq2);
+  song.tracks.push_back(*tri);
+  song.tracks[2].present = false;  // exercise the absent-channel path without a pointer table
+  const NesHubSong landed = ff2ToHub(song);
+
+  check(landed.sequence.driver == SourceDriver::Nes, "the FF2 landing is marked as NES source");
+  checkEq(static_cast<long long>(landed.sequence.tracks.size()), 3,
+          "three channels land as three tracks");
+  checkEq(landed.tally.absentChannels, 1, "tally: one absent channel");
+  checkEq(static_cast<long long>(landed.sequence.tracks[2].events.size()), 0,
+          "an absent channel is an empty track, keeping the channel -> track map");
+
+  checkEvent(landed, 0, 0, Category::Control, "Instrument", 0, "ff2 instrument");
+  checkEvent(landed, 0, 1, Category::Control, "Octave", 0, "ff2 octave");
+  checkEvent(landed, 0, 2, Category::Note, "Note", 0, "ff2 note");
+  checkEvent(landed, 0, 3, Category::Control, "Volume", 48, "ff2 volume");
+  checkEvent(landed, 0, 4, Category::Tempo, "TempoBpm", 48, "ff2 tempo");
+  // THE COUNTED LOOP IS UNROLLED, NOT COLLAPSED INTO AN EDGE. FF2's `$FD` odd break makes the
+  // passes contain different music, so AKAO's "repeat the same body N times" cannot express them;
+  // the landing therefore reproduces the walk literally, and `$FA` (four plays) appears here as the
+  // note four times, one per play, at the ticks the driver reaches them.
+  checkEvent(landed, 0, 5, Category::Note, "Note", 48, "the loop's first play");
+  checkEvent(landed, 0, 6, Category::Note, "Note", 240, "the loop's second play");
+  checkEvent(landed, 0, 7, Category::Note, "Note", 432, "the loop's third play");
+  checkEvent(landed, 0, 8, Category::Note, "Note", 624, "the loop's fourth play");
+  checkEvent(landed, 0, 9, Category::End, "End", 816, "ff2 end");
+  checkEq(static_cast<long long>(landed.sequence.tracks[0].events.size()), 10,
+          "the tie is folded into its note, and the four plays are four events");
+
+  if (const Event* note = at(landed, 0, 2)) {
+    checkEq(note->key, 41, "the note's key is C2 + 5");
+    checkEq(note->duration, 48, "the note plus its tie is 24 ticks = 48 master ticks");
+    checkEq(note->operand, 8, "the length code is the operand");
+    checkEq(note->raw[0], 0x58, "the source byte is preserved");
+  }
+  if (const Event* volume = at(landed, 0, 3)) {
+    checkEq(volume->operand, 3, "$E3 is volume 3 (no +1 in FF2)");
+  }
+  if (const Event* tempo = at(landed, 0, 4)) {
+    checkEq(tempo->operand, 150, "$E0 $4B is 150 BPM (BPM = 2 * operand)");
+    checkEq(tempo->raw[1], 0x4B, "and the source operand is kept in raw");
+    checkEq(tempo->operandBytes, 2, "a two-byte command says so");
+  }
+  if (const Event* instrument = at(landed, 0, 0)) {
+    checkEq(instrument->signedOperand, 0xFFFF,
+            "the volume envelope address is carried in the model's spare int32");
+    checkEq(instrument->target, 0xFFFF, "and so is the pitch envelope address");
+    checkEq(instrument->operand, 0,
+            "the operand is the program the ctrl's duty bits select ($30 = 12.5%, instrument 0)");
+    checkEq(instrument->raw[1], 0x30, "with the ctrl template in raw");
+  }
+  checkEq(landed.sequence.tracks[0].endTick, 816,
+          "the walk's whole timeline: 24 ticks + four 96-tick plays = 408 source ticks = 816 master");
+  check(landed.sequence.tracks[0].reachedEnd, "the FF2 channel ends at $FF");
+  // This fixture has NO `$FE` cycle: it is a counted loop followed by `$FF`, so the track ends and
+  // does not loop. The counted loop is recorded in the tally, not as a loop band.
+  check(!landed.sequence.tracks[0].loops, "a track with no song cycle is not marked as looping");
+  checkEq(landed.tally.notes, 5, "tally: five notes landed (the four plays are real music)");
+  checkEq(landed.tally.countableLoops, 1, "tally: the `$FA` counter is recorded");
+  checkEq(landed.tally.loopPlays, 4, "tally: with its four plays");
+  checkEq(landed.tally.tiesFolded, 1, "tally: one tie folded into its note");
+  checkEq(landed.tally.volumeChanges, 1, "tally: one volume change");
+  checkEq(landed.tally.tempoChanges, 1, "tally: one tempo change");
+  // Two: the square's `$F6`, and the SEEDED voice on the second square track, whose stream is a bare
+  // `$FF` (no timbre at all). The seed is what stops such a track falling to program 0 = Pulse12.
+  checkEq(landed.tally.instrumentChanges, 2, "tally: the timbre plus the seeded bare track");
+  checkEq(landed.tally.octaveChanges, 1, "tally: one octave change");
+  checkEq(landed.tally.countableLoops, 1, "tally: one counted loop");
+  checkEq(landed.tally.loopPlays, 4, "tally: four plays");
+  checkEq(landed.tally.tracks, 3, "tally: three tracks");
+  for (const std::string& loss : landed.tally.losses) {
+    std::printf("    tally note: %s\n", loss.c_str());
+  }
+}
+
+void ff3Tests() {
+  std::printf(" ff3\n");
+  // FF3's five channels (docs/38 §2): a melodic square, two absent channels, the noise channel with
+  // its two presets, and the kick channel.
+  auto bank = makeBank();
+  place(bank, 0x100, {0xEF, 0x05, 0xFF});              // octave 0, one 24-tick note, end
+  place(bank, 0x200, {0xEF, 0xF9, 0x50, 0xFA, 0x50, 0xFF});  // hi-hat row, then snare row
+  place(bank, 0x210, {0xEF, 0x05, 0x05, 0xFF});        // two kick events
+  const std::array<std::uint16_t, 5> offsets = {0x8100, 0xFFFF, 0xFFFF, 0x8200, 0x8210};
+  const auto song = decodeFf3Song(bank, offsets, 0x07);
+  check(song.ok(), "the FF3 fixture decodes");
+  if (!song.ok()) return;
+  const NesHubSong landed = ff3ToHub(*song);
+
+  check(landed.sequence.driver == SourceDriver::Nes, "the FF3 landing is marked as NES source");
+  checkEq(static_cast<long long>(landed.sequence.tracks.size()), 5,
+          "five NES voices land as five tracks");
+  checkEq(landed.tally.absentChannels, 2, "tally: two absent channels");
+  checkEq(static_cast<long long>(landed.sequence.tracks[1].events.size()), 0,
+          "an absent channel is an empty track");
+
+  // Square 1: THE SEEDED VOICE (its stream sends no `$F5-$F7`, so without the seed the track would
+  // play program 0 = Pulse12 by accident), then octave, note, end.
+  checkEvent(landed, 0, 0, Category::Control, "Instrument", 0, "ff3 square: the voice is seeded");
+  checkEvent(landed, 0, 1, Category::Control, "Octave", 0, "ff3 octave");
+  checkEvent(landed, 0, 2, Category::Note, "Note", 0, "ff3 note");
+  checkEvent(landed, 0, 3, Category::End, "End", 48, "ff3 end");
+  if (const Event* seed = at(landed, 0, 0)) {
+    checkEq(seed->operand, nesProgramNumber(akseq::codec::nes::NesVoiceIndex::Pulse12, 0),
+            "and it is the 12.5% default duty the hardware resets to");
+  }
+  if (const Event* note = at(landed, 0, 2)) {
+    checkEq(note->key, 36, "the melodic note is C2");
+    checkEq(note->duration, 48, "24 source ticks are 48 master ticks");
+  }
+
+  // THE NOISE CHANNEL: a placeholder program's notes with the FLAG in the sequence (the user's
+  // design). The flag carries the period code the note selects, and follows the key changes.
+  // Event 0 is the SEEDED PROGRAM: FF3's noise channel never sends `$F5-$F7`, so without this the
+  // track would fall to program 0 = Pulse12 and the generator would never be selected. 80 is
+  // `nesProgramNumber(NesVoiceIndex::Noise, 0)`.
+  checkEvent(landed, 3, 0, Category::Control, "Instrument", 0, "noise: the voice is seeded");
+  checkEvent(landed, 3, 1, Category::Control, "Octave", 0, "noise: octave");
+  checkEvent(landed, 3, 2, Category::Control, "HiHatPreset", 0, "noise: the hi-hat preset");
+  checkEvent(landed, 3, 3, Category::Control, "NoiseOn", 0, "noise: the flag goes on");
+  checkEvent(landed, 3, 4, Category::Note, "Note", 0, "noise: the first hit");
+  checkEvent(landed, 3, 5, Category::Control, "SnarePreset", 192, "noise: the snare preset");
+  checkEvent(landed, 3, 6, Category::Control, "NoiseOn", 192, "noise: the flag re-arms on a new row");
+  checkEvent(landed, 3, 7, Category::Note, "Note", 192, "noise: the second hit");
+  checkEvent(landed, 3, 8, Category::Control, "NoiseOff", 384, "noise: the flag goes off");
+  checkEvent(landed, 3, 9, Category::End, "End", 384, "noise: end");
+  if (const Event* seed = at(landed, 3, 0)) {
+    checkEq(seed->operand, nesProgramNumber(akseq::codec::nes::NesVoiceIndex::Noise, 0),
+            "the noise seed is the noise voice's own program (5 * 16)");
+  }
+  if (const Event* flag = at(landed, 3, 3)) {
+    checkEq(flag->operand, 0x04, "the flag carries the hi-hat row's period code");
+  }
+  if (const Event* flag = at(landed, 3, 6)) {
+    checkEq(flag->operand, 0x0B, "and the snare row's when the key changes");
+  }
+  if (const Event* note = at(landed, 3, 4)) {
+    checkEq(note->key, 0x04, "the noise note keeps the row's raw value, not a MIDI pitch");
+  }
+
+  // THE KICK: a percussion voice whose notes are events with no pitch, and — because FF3's kick
+  // channel sends no timbre command — a SEEDED program too. 96 is `nesProgramNumber(Kick, 0)`; with
+  // program 0 the kick played the Pulse12 articulation instead of the synthesized drum, which is the
+  // user's "only a tone that sounds like a pulse".
+  check(landed.sequence.tracks[4].voiceKind == akseq::codec::akao::VoiceKind::Percussion,
+        "the kick track is a percussion voice");
+  check(landed.sequence.tracks[0].voiceKind == akseq::codec::akao::VoiceKind::Melodic,
+        "and a square track is not");
+  checkEvent(landed, 4, 0, Category::Control, "Instrument", 0, "kick: the drum voice is seeded");
+  checkEvent(landed, 4, 1, Category::Control, "Octave", 0, "kick: octave");
+  checkEvent(landed, 4, 2, Category::Note, "Kick", 0, "kick: the first event");
+  checkEvent(landed, 4, 3, Category::Note, "Kick", 48, "kick: the second event");
+  checkEvent(landed, 4, 4, Category::End, "End", 96, "kick: end");
+  if (const Event* seed = at(landed, 4, 0)) {
+    checkEq(seed->operand, nesProgramNumber(akseq::codec::nes::NesVoiceIndex::Kick, 0),
+            "the kick seed is the kick voice's own program (6 * 16)");
+  }
+  if (const Event* kick = at(landed, 4, 2)) {
+    checkEq(kick->key, -1, "a percussion event carries no pitch");
+    checkEq(kick->duration, 48, "but it owns its timeline");
+  }
+
+  checkEq(landed.tally.notes, 5, "tally: one square + two noise + two kick notes");
+  checkEq(landed.tally.noiseFlags, 3, "tally: two flags on, one off");
+  checkEq(landed.tally.percussionEvents, 2, "tally: two percussion events");
+  checkEq(landed.tally.octaveChanges, 3, "tally: three octave changes");
+  checkEq(landed.tally.instrumentChanges, 3,
+          "tally: one seeded voice per channel that sends no timbre (square, noise, kick)");
+  checkEq(landed.tally.tracks, 5, "tally: five tracks");
+  for (const std::string& loss : landed.tally.losses) {
+    std::printf("    tally note: %s\n", loss.c_str());
+  }
+}
+
+void triangleOctaveTests() {
+  std::printf(" triangle octave\n");
+  // THE SAME BYTES DECODED ON TWO CHANNELS. docs/36 §4 and docs/37 §2.3 both state that the triangle
+  // sounds an octave BELOW the squares for the same written octave. The decoders give every channel the
+  // squares' key, so the landing has to drop channel 3 by an octave - and this is the check that would
+  // have caught it: measured against the hardware's own APU register stream (FF3 Battle 2, first 60 s),
+  // the imported triangle sat +15 semitones high until the landing subtracted 12.
+  auto bank = makeBank();
+  const std::vector<std::uint8_t> stream = {0xF6, 0x30, 0xFF, 0xFF, 0xFF, 0xFF,  // timbre, no envs
+                                            0xF0,                                // octave 0
+                                            0x05,                                // one note
+                                            0xFF};
+  place(bank, 0x100, stream);
+  place(bank, 0x300, stream);
+  const auto square = decodeFf2Track(bank, 0x8100, Ff2Channel::Square1);
+  const auto triangle = decodeFf2Track(bank, 0x8300, Ff2Channel::Triangle);
+  check(square.ok() && triangle.ok(), "the octave fixture decodes on both channels");
+  if (!square.ok() || !triangle.ok()) return;
+
+  Ff2Song song;
+  song.trackNumber = 0;
+  song.tracks.push_back(*square);
+  song.tracks.push_back(*triangle);
+  const NesHubSong landed = ff2ToHub(song);
+
+  int squareKey = -1;
+  int triangleKey = -1;
+  for (const Event& event : landed.sequence.tracks[0].events) {
+    if (event.category == Category::Note) squareKey = event.key;
+  }
+  for (const Event& event : landed.sequence.tracks[1].events) {
+    if (event.category == Category::Note) triangleKey = event.key;
+  }
+  checkEq(squareKey, 36, "square 1 plays the written octave 0 note as C2");
+  checkEq(triangleKey, 24, "and the SAME byte on channel 3 lands an octave lower (C1)");
+  checkEq(triangleKey, squareKey - 12, "which is the documented octave between the channels");
+}
+
+}  // namespace
+
+int main() {
+  std::printf("nes_hub: FF1/FF2/FF3 landed in the document model\n");
+  shapeTests();
+  infiniteLoopTests();
+  buggedOctaveTests();
+  ff2Tests();
+  triangleOctaveTests();
+  ff3Tests();
+  std::printf("nes_hub: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

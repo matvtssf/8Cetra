@@ -44,7 +44,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -816,6 +818,563 @@ int main() {
     }
     std::printf("  envelope programs whose first level would map to volume 0: %zu\n", silentProgramStarts);
     AKSEQ_CHECK(silentProgramStarts == 0);
+  }
+
+  // =============================================================================================
+  // [5] THE VIBRATO, IMPLEMENTED FROM THE MEASUREMENTS RATHER THAN FROM THE OPERAND.
+  // =============================================================================================
+  //
+  // docs/24 section 13 and docs/32 record what the hardware does: FF4's vibrato is UNIPOLAR (its
+  // accumulator never goes negative across the 14 modulating voices, and 47/47 steady segments have
+  // nothing below the note's own pre-modulation pitch), it rides +D/2 above the note on average, and its
+  // rate law is 107/(operand2>>1) Hz. FF7's shape tables make shape 0 bipolar and shape 2 unipolar, so the
+  // conversion must emit shape 2 - and because shape 2's peak equals shape 0's, that also halves the
+  // peak-to-peak to the measured hardware depth, which is why the depth operand passes through unchanged
+  // and no further depth scale may be applied. The rate cannot be exact (FF7's is an integer 6.25/code and
+  // r = 50 wants 1.46), so what is asserted is the nearest code BY RATIO: 2, the -27% side, not 1 at +46%.
+  std::printf("\n[5] the converted vibrato: unipolar shape 2, and the nearest rate code\n");
+  {
+    snes::SnesConvertOptions vopts{};
+    vopts.replaceSoundbank = true;
+    std::size_t vibratoEvents = 0;
+    std::size_t wrongShape = 0;
+    std::set<int> codes;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      const auto converted = snes::decodeSnesSongToFf7(rom, entry.index, vopts);
+      if (!converted.ok()) continue;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode != 0xB4) continue;
+          ++vibratoEvents;
+          codes.insert(event.raw[1]);
+          if (event.raw[2] != 2) ++wrongShape;
+        }
+      }
+    }
+    std::printf("  0xB4 Vibrato events: %zu; shape != 2: %zu; distinct rate codes:", vibratoEvents,
+                wrongShape);
+    for (const int code : codes) std::printf(" %d", code);
+    std::printf("\n");
+    AKSEQ_CHECK(vibratoEvents > 0);
+    AKSEQ_CHECK(wrongShape == 0);
+    // r = 50 is the corpus's common rate and wants 1.46; the nearest by ratio is 2, not 1.
+    AKSEQ_CHECK(codes.count(2) > 0);
+    // AND THE RAW-OPERAND COPY IS GONE. FF4's operand 2 is a divisor in the tens (50 in 88% of events,
+    // and `code 1` is the legitimate clamp for the few rates whose target exceeds FF7's fastest code), so
+    // a code above a single digit can only mean the old pass-through returned. That is the check that
+    // would fail if someone reverted the mapping.
+    AKSEQ_CHECK(!codes.empty() && *codes.rbegin() <= 3);
+  }
+
+  // =============================================================================================
+  // [6] SAMPLE IDENTITY, NOT NAMES: the replace-bank cross-wire, pinned by BRR DATA.
+  //
+  // THE USER'S REPORT, against Final Fantasy 4's "The Dreadful Fight": "I'm hearing a guitar that
+  // should be a timpani, for hihat I'm hearing crash, for crash I'm hearing the whistle, for the
+  // strings I'm hearing timpani." Root cause: `ui/shell.cpp` never set
+  // `SnesConvertOptions::replaceSoundbank`, so the sequence kept FF7 program numbers while the FF4
+  // bank played them, and `AkaoBank::articulationForProgram` resolved each as `program % 22`. The
+  // converter's own `InstrumentMapper::programFor` already documented this exact failure; the flag
+  // that switches it off was never set by the caller.
+  //
+  // WHY IDENTITY AND NOT NAMES. Every row here carries a name that agrees with its id - the pane said
+  // "strings" while the wrong BRR played. So what is asserted is the DATA: each articulation's decoded
+  // BRR (`Ff4BankRow::brrPcm`) is fingerprinted and compared with the row of the sample id the FF4
+  // driver selected. A name cannot make that comparison pass.
+  // =============================================================================================
+  std::printf("\n[6] sample identity after a replace-bank conversion (BRR data, not names)\n");
+  {
+    struct Case {
+      int slot;      // the FF4 `0xDB 0x40+slot` operand the driver uses
+      int track;     // the track that uses it
+      int sampleId;  // the sample the driver therefore selects
+    };
+    // MEASURED, not inferred: `28 The Dreadful Fight.spc`'s per-track 0xDB operands are
+    // 0x40,0x41,0x41,0x42,0x44,0x44,0x43,0x45 for tracks 0..7, and the ROM manifest's slots 0..5 hold
+    // 10,6,9,16,1,17. Slots 6..15 are zero.
+    const std::vector<Case> cases = {{0, 0, 10}, {1, 1, 6}, {1, 2, 6}, {2, 3, 9},
+                                     {4, 4, 1},  {4, 5, 1}, {3, 6, 16}, {5, 7, 17}};
+    const std::vector<int> manifest = snes::ff4RomSampleManifest(rom, 11);
+    std::printf("  ROM song 11 manifest slots:");
+    for (std::size_t i = 0; i < manifest.size(); ++i) std::printf(" %zu:%d", i, manifest[i]);
+    std::printf("\n");
+
+    // The identity of a row's DATA, so two rows cannot be confused by their names.
+    auto fingerprint = [](const std::vector<std::int16_t>& pcm) {
+      std::uint64_t h = 1469598103934665603ull;
+      for (const std::int16_t v : pcm) {
+        h ^= static_cast<std::uint64_t>(static_cast<std::uint16_t>(v));
+        h *= 1099511628211ull;
+      }
+      return h;
+    };
+    std::map<int, std::uint64_t> hashById;
+    for (const auto& row : built.rows) hashById[row.sampleId] = fingerprint(row.brrPcm);
+
+    // ---- the correct pipeline: the caller says the bank is being replaced ----
+    snes::SnesConvertOptions rep{};
+    rep.replaceSoundbank = true;
+    const auto replaceSeq = snes::decodeSnesSongToFf7(rom, 11, rep);
+    AKSEQ_CHECK(replaceSeq.ok());
+    if (replaceSeq.ok()) {
+      const auto& tracks = replaceSeq.value.tracks;
+      AKSEQ_CHECK_EQ(tracks.size(), std::size_t{8});
+      std::size_t wrongProgram = 0;
+      std::size_t wrongData = 0;
+      for (const Case& c : cases) {
+        if (static_cast<std::size_t>(c.track) >= tracks.size()) {
+          ++wrongProgram;
+          continue;
+        }
+        int program = -1;
+        for (const auto& event : tracks[static_cast<std::size_t>(c.track)].events) {
+          if (event.opcode == 0xA1) {
+            program = event.raw[0];
+            break;
+          }
+        }
+        const std::size_t art = built.bank.articulationForProgram(program);
+        const int rowId = art < built.rows.size() ? built.rows[art].sampleId : -1;
+        const std::uint64_t dataHash = art < built.rows.size() ? fingerprint(built.rows[art].brrPcm) : 0;
+        const auto expected = hashById.find(c.sampleId);
+        const bool idOk = program == c.sampleId && rowId == c.sampleId;
+        const bool dataOk = expected != hashById.end() && dataHash == expected->second;
+        if (!idOk) ++wrongProgram;
+        if (!dataOk) ++wrongData;
+        std::printf("  slot %d (0x%02X) track %d: driver selects id %2d -> program %d -> row id %2d, "
+                    "BRR hash %016llX %s\n", c.slot, 0x40 + c.slot, c.track, c.sampleId, program, rowId,
+                    static_cast<unsigned long long>(dataHash),
+                    idOk && dataOk ? "(matches the driver's sample)" : "(MISMATCH)");
+        AKSEQ_CHECK_EQ(manifest[static_cast<std::size_t>(c.slot)], c.sampleId);
+      }
+      AKSEQ_CHECK_EQ(wrongProgram, 0u);
+      AKSEQ_CHECK_EQ(wrongData, 0u);
+    }
+
+    // ---- the negative half: the flag is LOAD-BEARING ----
+    //
+    // Without it the converter emits the FF7 programs the modal's mapping chose (measured: the auto-map
+    // for this song is 10->45, 6->49, 9->78, 16->65, 1->42, 17->37), and the FF4 bank resolves them
+    // modulo its 22 rows. These are the user's four symptoms, reproduced from data: the timpani part
+    // plays guit, the hihat plays crash, the crash plays whistle, the strings play timbale - and the
+    // names on the rows agree with their ids throughout, which is why only an identity check sees it.
+    snes::SnesConvertOptions mapped{};
+    mapped.replaceSoundbank = false;
+    mapped.instrumentMapping = {{10, 45}, {6, 49}, {9, 78}, {16, 65}, {1, 42}, {17, 37}};
+    const auto mappedSeq = snes::decodeSnesSongToFf7(rom, 11, mapped);
+    AKSEQ_CHECK(mappedSeq.ok());
+    if (mappedSeq.ok()) {
+      struct UserCase {
+        int track;             // the part the user described
+        int shouldBe;          // the sample the FF4 driver selected for it
+        int heard;             // the sample the FF4 bank actually played
+        const char* words;     // the user's words
+      };
+      const std::vector<UserCase> userCases = {
+          {0, 10, 2, "a guitar that should be a timpani"},
+          {7, 17, 16, "for hihat I'm hearing crash"},
+          {6, 16, 22, "for crash I'm hearing the whistle"},
+          {4, 1, 21, "for the strings I'm hearing timpani (the row is timbale)"}};
+      for (const UserCase& uc : userCases) {
+        const auto& track = mappedSeq.value.tracks[static_cast<std::size_t>(uc.track)];
+        int program = -1;
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xA1) {
+            program = event.raw[0];
+            break;
+          }
+        }
+        const std::size_t art = built.bank.articulationForProgram(program);
+        const int rowId = art < built.rows.size() ? built.rows[art].sampleId : -1;
+        std::printf("  WITHOUT the flag: track %d should be id %2d, program %2d -> row id %2d "
+                    "(\"%s\")\n", uc.track, uc.shouldBe, program, rowId, uc.words);
+        // The program is an FF7 program that the FF4 bank cannot address, and the fallback is
+        // `program % articulationCount()`: that arithmetic is asserted, not the modulo by hand.
+        AKSEQ_CHECK_EQ(art, static_cast<std::size_t>(program) % built.bank.articulationCount());
+        AKSEQ_CHECK_EQ(rowId, uc.heard);
+        AKSEQ_CHECK(rowId != uc.shouldBe);
+      }
+      // Every track is cross-wired in this state: the failure is not one bad row.
+      std::size_t crossWired = 0;
+      for (const auto& track : mappedSeq.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode != 0xA1) continue;
+          const std::size_t art = built.bank.articulationForProgram(event.raw[0]);
+          const int rowId = art < built.rows.size() ? built.rows[art].sampleId : -1;
+          const bool addresses = event.raw[0] < 23 && rowId == event.raw[0];
+          if (!addresses) ++crossWired;
+          break;
+        }
+      }
+      std::printf("  WITHOUT the flag: %zu of %zu track(s) ask the FF4 bank for a program it cannot "
+                  "address\n", crossWired, mappedSeq.value.tracks.size());
+      AKSEQ_CHECK_EQ(crossWired, mappedSeq.value.tracks.size());
+    }
+  }
+
+  // =============================================================================================
+  // [7] THE MANIFEST IS POSITIONAL. `0xDB 0x40+k` indexes SLOT k, so a list with the zeros removed is
+  //     a different array. Nothing on this ROM is affected (no song has a gap before a used slot - every
+  //     zero is padding after the last instrument), so this pins the contract rather than a live fault:
+  //     a synthetic manifest with a zero inserted before a used slot must shift the ANSWER, which is
+  //     exactly what a compacting implementation would get wrong silently.
+  // =============================================================================================
+  std::printf("\n[7] the sample manifest is positional (0x40+k selects slot k)\n");
+  {
+    std::size_t positional = 0;
+    std::size_t ids = 0;
+    std::size_t gapSongs = 0;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      const std::vector<int> raw = snes::ff4RomSampleManifest(rom, entry.index);
+      if (entry.sampleSlots != raw) ++positional;
+      std::vector<int> used;
+      bool gap = false;
+      bool seenZero = false;
+      for (const int id : raw) {
+        if (id == 0) {
+          seenZero = true;
+          continue;
+        }
+        used.push_back(id);
+        if (seenZero) gap = true;
+      }
+      if (entry.sampleIds != used) ++ids;
+      if (gap) ++gapSongs;
+    }
+    std::printf("  %zu song(s): sampleSlots == the raw 16-slot manifest, sampleIds == its non-zero "
+                "subsequence; %zu song(s) have a zero before a used slot\n",
+                snes::listSnesSongs(rom).size(), gapSongs);
+    AKSEQ_CHECK_EQ(positional, 0u);
+    AKSEQ_CHECK_EQ(ids, 0u);
+
+    // THE REGRESSION, driven through the public SPC conversion: the same snapshot, two manifests that
+    // differ only by an inserted gap. `songSampleIds` is documented as the manifest `0xDB` indexes.
+    const std::filesystem::path spcPath =
+        std::filesystem::path(romPath).parent_path() / "28 The Dreadful Fight.spc";
+    if (!std::filesystem::exists(spcPath)) {
+      std::printf("  (28 The Dreadful Fight.spc not beside the ROM - the gap case was NOT driven)\n");
+    } else {
+      const std::vector<std::uint8_t> spc = readAll(spcPath.string());
+      auto firstProgramOf = [](const akao::Sequence& seq, std::size_t track) {
+        int program = -1;
+        if (track >= seq.tracks.size()) return program;
+        for (const auto& event : seq.tracks[track].events) {
+          if (event.opcode == 0xA1) {
+            program = event.raw[0];
+            break;
+          }
+        }
+        return program;
+      };
+      // Manifest as the ROM has it: slot 2 = 9 (what track 3's 0x42 selects), slot 4 = 1 (tracks 4/5).
+      std::vector<int> straight(16, 0);
+      straight[0] = 10; straight[1] = 6; straight[2] = 9; straight[3] = 16; straight[4] = 1; straight[5] = 17;
+      // The same list with a zero INSERTED before slot 2: every later slot moves up one, so `0x42` now
+      // names slot 2 = 6 and `0x44` names slot 4 = 16. An implementation that compacted the zeros would
+      // still answer 9 and 1 - the shifted answers - and these two assertions are what catch it.
+      std::vector<int> gapped(16, 0);
+      gapped[0] = 10; gapped[1] = 0; gapped[2] = 6; gapped[3] = 9; gapped[4] = 16; gapped[5] = 1; gapped[6] = 17;
+      snes::SnesConvertOptions sopts{};
+      sopts.replaceSoundbank = true;
+      sopts.songSampleIds = straight;
+      const auto straightSeq = snes::decodeSpcToFf7(spc, sopts);
+      sopts.songSampleIds = gapped;
+      const auto gappedSeq = snes::decodeSpcToFf7(spc, sopts);
+      AKSEQ_CHECK(straightSeq.ok() && gappedSeq.ok());
+      if (straightSeq.ok() && gappedSeq.ok()) {
+        std::printf("  track 3 (0x42): slot 2 = %d straight -> program %d; slot 2 = %d gapped -> program "
+                    "%d\n", straight[2], firstProgramOf(straightSeq.value, 3), gapped[2],
+                    firstProgramOf(gappedSeq.value, 3));
+        std::printf("  track 4 (0x44): slot 4 = %d straight -> program %d; slot 4 = %d gapped -> program "
+                    "%d\n", straight[4], firstProgramOf(straightSeq.value, 4), gapped[4],
+                    firstProgramOf(gappedSeq.value, 4));
+        AKSEQ_CHECK_EQ(firstProgramOf(straightSeq.value, 3), straight[2]);
+        AKSEQ_CHECK_EQ(firstProgramOf(gappedSeq.value, 3), gapped[2]);
+        AKSEQ_CHECK_EQ(firstProgramOf(straightSeq.value, 4), straight[4]);
+        AKSEQ_CHECK_EQ(firstProgramOf(gappedSeq.value, 4), gapped[4]);
+        // And the two conversions must actually DIFFER, or the check would pass on an implementation
+        // that ignored the manifest entirely.
+        AKSEQ_CHECK(firstProgramOf(straightSeq.value, 3) != firstProgramOf(gappedSeq.value, 3));
+      }
+    }
+  }
+
+  // =============================================================================================
+  // [8] FF4's ECHO IS PER CHANNEL, AND SO IS FF7'S COMMAND.
+  //
+  // The user: "the reverb commands for the channels are not turning on." docs/31 section 3.4: `0xEA`/`0xEB`
+  // set and clear THIS channel's bit in the driver's EON shadow, and its per-frame mixer writes the mask
+  // to the DSP. That part was understood; what was WRONG was the FF7 side. `0xC2`/`0xC3` were treated as
+  // one song-level switch, so the conversion collapsed the channels into a union timeline in the first
+  // track - and measured on the real driver that leaves the reverb fed by ONE voice (EON = {0, 1} where a
+  // stock FF7 song reaches 0x7FFF). The driver's `0xC2` sets the ECHO SEND of the TRACK's voice: a stock
+  // FF7 song carries one per track (Barret's Theme: 16 cues, EON -> 0xFFFF; Main Theme: 11 cues, EON =
+  // 0x1C8F = exactly those track bits).
+  //
+  // So the conversion now writes each channel's own `0xEA`/`0xEB` into THAT channel's own output track,
+  // and the player's model is the OR of the per-track flags (the effect it runs is global). This section
+  // pins both halves: the per-channel timelines must arrive intact, one per track, and the player must
+  // report ON while any track still asks for echo.
+  //
+  // The per-track masks below are docs/31 section 4's MEASURED reference data, re-derived here from the
+  // driver's own commands rather than copied, so a wrong reference fails as loudly as a wrong conversion.
+  // =============================================================================================
+  std::printf("\n[8] per-channel echo -> one cue per echoed track (docs/31 section 4)\n");
+  {
+    struct EchoSong {
+      int song;
+      const char* spc;
+    };
+    // ROM index and snapshot, from the table tests/test_akao_snes.cpp validates.
+    const std::vector<EchoSong> echoSongs = {
+        {39, "08 Fight 1.spc"}, {20, "03 Kingdom Baron.spc"}, {44, "02 Red Wings.spc"}};
+    const std::filesystem::path spcDir = std::filesystem::path(romPath).parent_path();
+    for (const EchoSong& es : echoSongs) {
+      const std::filesystem::path spcPath = spcDir / es.spc;
+      if (!std::filesystem::exists(spcPath)) {
+        std::printf("  (%s not beside the ROM - skipped)\n", es.spc);
+        continue;
+      }
+      struct Transition {
+        std::int32_t tick;
+        int track;
+        bool on;
+      };
+      const std::vector<std::uint8_t> spc = readAll(spcPath.string());
+      const auto ff4 = snes::decodeSpcSong(spc);
+      AKSEQ_CHECK(ff4.ok());
+      if (!ff4.ok()) continue;
+      std::vector<Transition> transitions;
+      for (const auto& track : ff4.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode != 0xEA && event.opcode != 0xEB) continue;
+          transitions.push_back(Transition{event.tick, track.index, event.opcode == 0xEA});
+        }
+      }
+      AKSEQ_CHECK(!transitions.empty());
+      std::vector<int> enabling;
+      std::vector<int> disabling;
+      for (const Transition& t : transitions) {
+        std::vector<int>& into = t.on ? enabling : disabling;
+        if (std::find(into.begin(), into.end(), t.track) == into.end()) into.push_back(t.track);
+      }
+      std::sort(enabling.begin(), enabling.end());
+      std::sort(disabling.begin(), disabling.end());
+
+      // THE PER-TRACK EXPECTATION, from the source's own transitions: each channel's timeline must
+      // arrive VERBATIM on one output track's stream. That single assertion rules out both old forms -
+      // the original "last command wins" global boolean, and the union collapse, which put every
+      // channel's transitions on one track under a derived timeline.
+      std::map<int, std::vector<std::pair<std::int32_t, std::uint8_t>>> byChannel;
+      for (const Transition& t : transitions) {
+        byChannel[t.track].push_back({t.tick, t.on ? std::uint8_t{0xC2} : std::uint8_t{0xC3}});
+      }
+      for (auto& entry : byChannel) {
+        std::stable_sort(entry.second.begin(), entry.second.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+      }
+
+      snes::SnesConvertOptions rep{};
+      rep.replaceSoundbank = true;
+      const auto seq = snes::decodeSnesSongToFf7(rom, es.song, rep);
+      AKSEQ_CHECK(seq.ok());
+      if (!seq.ok()) continue;
+
+      // Every output track that carries cues, in track order, with its own cue list.
+      std::vector<std::vector<std::pair<std::int32_t, std::uint8_t>>> emittedByTrack;
+      std::size_t emittedCount = 0;
+      for (const auto& track : seq.value.tracks) {
+        std::vector<std::pair<std::int32_t, std::uint8_t>> cues;
+        for (const auto& event : track.events) {
+          if (event.opcode == 0xC2 || event.opcode == 0xC3) cues.push_back({event.tick, event.opcode});
+        }
+        if (!cues.empty()) {
+          emittedByTrack.push_back(std::move(cues));
+          emittedCount += emittedByTrack.back().size();
+        }
+      }
+
+      std::string enableText;
+      for (const int t : enabling) enableText += std::to_string(t) + ",";
+      if (!enableText.empty()) enableText.pop_back();
+      std::string disableText;
+      for (const int t : disabling) disableText += std::to_string(t) + ",";
+      if (!disableText.empty()) disableText.pop_back();
+      std::printf("  song %2d '%s': enables {%s}, disables {%s}; source has %zu transition(s) over %zu "
+                  "channel(s), the conversion emitted %zu cue(s) over %zu track(s)\n",
+                  es.song, es.spc, enableText.c_str(), disableText.c_str(), transitions.size(),
+                  byChannel.size(), emittedCount, emittedByTrack.size());
+
+      // THE PIN AGAINST docs/31's MEASURED MASKS.
+      if (es.song == 39) {
+        AKSEQ_CHECK((enabling == std::vector<int>{0, 1, 2, 3, 6}));
+        AKSEQ_CHECK((disabling == std::vector<int>{4, 5, 7}));
+      }
+      if (es.song == 20) {
+        AKSEQ_CHECK((enabling == std::vector<int>{2, 3, 4, 5, 6}));
+        AKSEQ_CHECK((disabling == std::vector<int>{0, 1}));
+      }
+      // ONE FOR ONE: no cue is dropped, none is invented, and no two channels share a track.
+      // NOTE: a track's first cue may be an `EchoOff` - a channel whose echo is off from the start says
+      // so on its own track. The union era's "a song never starts by muting" was a property of that
+      // derived single timeline, not of the per-track encoding, and it is deliberately not asserted here.
+      AKSEQ_CHECK_EQ(emittedCount, transitions.size());
+      AKSEQ_CHECK_EQ(emittedByTrack.size(), byChannel.size());
+      if (emittedByTrack.size() == byChannel.size()) {
+        std::vector<std::vector<std::pair<std::int32_t, std::uint8_t>>> want;
+        for (const auto& entry : byChannel) want.push_back(entry.second);
+        // Track order and channel order are both ascending, and the converter builds its tracks in
+        // channel order, so the lists must line up element for element.
+        AKSEQ_CHECK(emittedByTrack == want);
+      }
+    }
+
+    // ---- THE PLAYER: THE EFFECT IS ON WHILE ANY TRACK ASKS FOR IT ---------------------------------
+    //
+    // Three shapes, all rendered through the real Player:
+    //   * one track asks, nobody turns it off                       -> ON
+    //   * one track asks, ANOTHER track turns its own echo off 1 s later -> still ON (this is the case
+    //     the union era reported OFF, and it is the one the fix exists for)
+    //   * the asking track turns its OWN echo off                   -> OFF
+    auto renderReverbState = [](int shape, double* secondsOut) {
+      akao::Sequence seq;
+      seq.ppqn = 48;
+      seq.length = 8192;
+      seq.size = 8192 - 0x10;
+      seq.reverbType = 3;  // the FF7 preset the shape asks for
+      std::uint32_t offset = 0x20;
+      auto control = [&offset](std::uint8_t opcode, std::int32_t tick) {
+        akao::Event e;
+        e.offset = offset++;
+        e.opcode = opcode;
+        e.operandBytes = 0;
+        e.category = akao::Category::Control;
+        e.mnemonic = opcode == 0xC2 ? "ReverbOn" : "ReverbOff";
+        e.tick = tick;
+        return e;
+      };
+      auto note = [&offset](std::int32_t tick) {
+        akao::Event e;
+        e.offset = offset++;
+        e.opcode = 0x0B;
+        e.operandBytes = 0;
+        e.category = akao::Category::Note;
+        e.mnemonic = "Note";
+        e.tick = tick;
+        e.duration = 48;
+        e.deltaTime = 48;
+        e.key = 60;
+        return e;
+      };
+      // Notes as well as cues: a track with no length would leave the cue frames with nothing to land on,
+      // and the first version of this check rendered a sequence whose timeline was empty - the player
+      // reported OFF for the shape that turns the reverb ON, which measured the CHECK rather than the
+      // engine. `reverb_bypass.cpp` builds the same shape for the same reason.
+      akao::Track first;
+      first.offset = offset++;
+      first.events.push_back(control(0xC2, 0));
+      if (shape == 2) first.events.push_back(control(0xC3, 96));  // it turns its own echo off again
+      for (int i = 0; i < 8; ++i) first.events.push_back(note(i * 48));
+      akao::Track second;
+      second.offset = offset++;
+      if (shape == 1) second.events.push_back(control(0xC3, 96));  // 1 s later, ANOTHER track
+      for (int i = 0; i < 8; ++i) second.events.push_back(note(i * 48));
+      first.reachedEnd = true;
+      second.reachedEnd = true;
+      seq.tracks.push_back(std::move(first));
+      seq.tracks.push_back(std::move(second));
+      akseq::play::PlayerOptions options;
+      options.playbackSeconds = 0.0;
+      options.fadeSeconds = 0.0;
+      akseq::play::Player player(seq, options);
+      std::vector<std::int16_t> pcm(44100 * 2 * 2, 0);  // 2 s
+      player.render(pcm.data(), 44100 * 2);
+      if (secondsOut != nullptr) *secondsOut = player.totalSeconds();
+      return player.songReverbEnabled();
+    };
+    double oneSeconds = 0.0;
+    double otherTrackSeconds = 0.0;
+    double ownOffSeconds = 0.0;
+    const bool oneTrack = renderReverbState(0, &oneSeconds);
+    const bool otherTrackOff = renderReverbState(1, &otherTrackSeconds);
+    const bool ownTrackOff = renderReverbState(2, &ownOffSeconds);
+    std::printf("  player state: one track asks = %s; ANOTHER track's EchoOff at 1 s = %s (the union era "
+                "called this OFF); the asking track's own EchoOff = %s (timelines %.2f / %.2f / %.2f s)\n",
+                oneTrack ? "ON" : "OFF", otherTrackOff ? "ON" : "OFF", ownTrackOff ? "ON" : "OFF",
+                oneSeconds, otherTrackSeconds, ownOffSeconds);
+    AKSEQ_CHECK(oneTrack);
+    // THE FIX, IN ONE LINE: a track turning its OWN echo off does not silence a channel that still asks.
+    AKSEQ_CHECK(otherTrackOff);
+    AKSEQ_CHECK(!ownTrackOff);
+
+    // AND THE CONVERTED FIGHT 1, THROUGH THE REAL PLAYER, PAST ITS LAST SOURCE EchoOff.
+    if (const auto converted = snes::decodeSnesSongToFf7(rom, 39, snes::SnesConvertOptions{}); converted.ok()) {
+      akseq::play::PlayerOptions options;
+      options.playbackSeconds = 0.0;
+      options.fadeSeconds = 0.0;
+      akseq::play::Player player(converted.value, options);
+      std::vector<std::int16_t> pcm(44100 * 2 * 3, 0);
+      player.render(pcm.data(), 44100 * 2);  // 2 s: past the tick-0 cues and the source's EchoOffs
+      std::printf("  converted Fight 1 through the player after the EchoOffs: reverb %s\n",
+                  player.songReverbEnabled() ? "ON" : "OFF");
+      AKSEQ_CHECK(player.songReverbEnabled());
+    }
+  }
+
+  // =============================================================================================
+  // [9] A TRANSPOSE THAT THE FORMAT CANNOT HOLD IS NAMED, NOT SILENT.
+  //
+  // The per-instrument transpose changes where the notation is PLACED, and FF7's key space is 0..191. A
+  // part near the floor can be pushed below it, and the old conversion clamped the key with nothing
+  // counting it - so a transpose could look as though it had taken effect while the notes sat at 0. The
+  // tallies cover the other commands and not this one; the diagnostic is what makes the loss visible.
+  // Driven with the modal's full -48, which reaches the floor on any song with a bass line.
+  // =============================================================================================
+  std::printf("\n[9] a transpose past the key-space floor is reported\n");
+  {
+    std::size_t songsWithClamp = 0;
+    std::size_t reportedNotes = 0;
+    std::string example;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      if (entry.sampleIds.empty()) continue;
+      snes::SnesConvertOptions opts{};
+      for (const int id : entry.sampleIds) opts.instrumentTransposeSemitones[id] = -48;
+      const auto seq = snes::decodeSnesSongToFf7(rom, entry.index, opts);
+      if (!seq.ok()) continue;
+      for (const std::string& line : seq.value.diagnostics) {
+        if (line.find("were clamped into FF7's 0..191 key space") == std::string::npos) continue;
+        ++songsWithClamp;
+        if (example.empty()) example = line;
+        break;
+      }
+    }
+    // Count the notes the diagnostic itself names, from the sample line, only to print a number.
+    if (!example.empty()) {
+      const std::size_t at = example.find(':');
+      if (at != std::string::npos) {
+        try {
+          reportedNotes = static_cast<std::size_t>(std::stoul(example.substr(at + 1)));
+        } catch (...) {
+        }
+      }
+    }
+    std::printf("  songs reporting a clamped key at transpose -48: %zu%s\n", songsWithClamp,
+                example.empty() ? "" : (" (first: " + example + ")").c_str());
+    AKSEQ_CHECK(songsWithClamp > 0);
+    // And a conversion with NO transpose must not report one: the diagnostic is a consequence of the
+    // transpose, not a constant.
+    std::size_t plainClamps = 0;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      if (entry.sampleIds.empty()) continue;
+      const auto seq = snes::decodeSnesSongToFf7(rom, entry.index, snes::SnesConvertOptions{});
+      if (!seq.ok()) continue;
+      for (const std::string& line : seq.value.diagnostics) {
+        if (line.find("were clamped into FF7's 0..191 key space") != std::string::npos) ++plainClamps;
+      }
+    }
+    std::printf("  songs reporting a clamped key with no transpose: %zu\n", plainClamps);
+    AKSEQ_CHECK_EQ(plainClamps, std::size_t{0});
+    (void)reportedNotes;
   }
 
   return finish("ff4_import");

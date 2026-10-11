@@ -32,6 +32,7 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/config/instrument_model.h"
+#include "akseq/edit/song_edit.h"  // Shift, and the ImageRewrite a replaced bank travels through
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
@@ -48,6 +49,10 @@
 
 class QWidget;
 class QComboBox;
+class QScrollArea;
+class QShowEvent;
+class QSpinBox;
+class QToolButton;
 
 namespace akseq::edit {
 class NoteVelocities;
@@ -148,20 +153,32 @@ struct ExportRenderState {
                              const QString& suggestedName,
                              QString* error);
 
-// Export the edited song as a PSF.
+// ASK WHERE A PSF EXPORT GOES - the dialog only.
 //
-// `sourcePath` is the container to build from and it is NOT optional: a MiniPSF's `_lib` tag names a
-// file that must sit beside it, so writing the song somewhere else produces a file that looks fine and
-// will not load. `flattened` must be the program the edited sequence was decoded from, because the
-// overlay supplies the bytes the model does not determine. `shifts` must be the length-changing edits
-// made since the decode (`edit::UndoStack::shifts()`); pass an empty list for a length-preserving edit.
-[[nodiscard]] bool exportPsf(QWidget* parent,
-                             const QString& sourcePath,
-                             const akseq::codec::akao::Sequence& edited,
-                             const std::vector<std::uint8_t>& flattened,
-                             const std::vector<akseq::edit::Shift>& shifts,
-                             const QString& suggestedName,
-                             QString* error);
+// THE EXPORT ITSELF IS `MainWindow::exportPsfTo`, WHICH BOTH PATHS CALL: the button and the headless
+// check. Splitting the picker out is what stops one of them from skipping the container alignment the
+// export needs (the defect of docs/17 17.9.66a: the dialog called the exporter directly and the sequence
+// still had `vma = 0`, which `exportSong` refuses). Returns an empty string when the user cancels.
+[[nodiscard]] QString choosePsfSavePath(QWidget* parent, const QString& sourcePath,
+                                        const QString& suggestedName);
+
+// A CHECK RUN'S ANSWER TO THE SAVE PICKER, for every export that uses one. Empty is the normal state and
+// restores the real dialog; `--export-psf-dialog` sets it so the button's OWN path can be driven by a
+// script. It exists because a check that cannot take the user's path verifies a different program.
+void setSavePathOverrideForCheck(QString path);
+
+// The same export, to a path the caller already has, with no file dialog.
+//
+// The dialog is the only difference: this is what a headless check (and the export button, once the
+// path is chosen) both end up in, so the two cannot diverge on the parts that matter - the container,
+// the sequence patch and the bank rewrite.
+[[nodiscard]] bool exportPsfToPath(const QString& sourcePath,
+                                   const akseq::codec::akao::Sequence& edited,
+                                   const std::vector<std::uint8_t>& flattened,
+                                   const std::vector<akseq::edit::Shift>& shifts,
+                                   const QString& outPath,
+                                   QString* error,
+                                   const akseq::edit::ImageRewrite& rewriteImage = {});
 
 // Export the instrument / sample model as a manifest, via `config::writeManifest`.
 //
@@ -184,6 +201,10 @@ enum class OpenChoice {
   Cancel = 0,
   Folder = 1,
   Rom = 2,
+  // AN NES CARD OF ITS OWN. FF1/2/3 are a different engine with a different container (iNES, not the
+  // SNES's), so folding them into the SNES card would offer the user one choice that opens two kinds
+  // of file with two different import paths behind it. The card says which.
+  NesRom = 3,
 };
 
 class OpenChoiceDialog : public QDialog {
@@ -193,6 +214,9 @@ class OpenChoiceDialog : public QDialog {
   explicit OpenChoiceDialog(const Theme& theme, QWidget* parent = nullptr);
   [[nodiscard]] OpenChoice choice() const noexcept { return choice_; }
 
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
  private:
   OpenChoice choice_ = OpenChoice::Cancel;
 };
@@ -201,11 +225,44 @@ class OpenChoiceDialog : public QDialog {
 // Instrument Mapping Modal (SNES -> FF7 Driver & Replace Soundbank)
 // ---------------------------------------------------------------------------
 
+// THE SOUND THE MODAL'S TWO PREVIEW BUTTONS PLAY.
+//
+// The modal owns no ROM and no sample bank, and it must not reach for one: it is built from the same data
+// the search uses, so the caller hands in the two banks the previews need.
+//
+//   * `ff4Bank` is the FF4 BRR set the import would use - the INPUT column's sound. The input button plays
+//     one of its samples by the FF4 SAMPLE ID, which is exactly how the source driver addresses it.
+//   * `ff7Bank` is the bank the import will PLAY THROUGH - the OUTPUT column's sound. Null is honest: the
+//     output preview then plays the source sample at the source program, moved by the row's transpose,
+//     which is the difference that column exists to demonstrate when there is no target sample to hear.
+//   * `image` is the FF7 image, for the drum kits (0xEC) that live in the sequence overlay rather than in
+//     the bank.
+//
+// Every field may be empty. The preview then renders through the Player's own SYNTHETIC preview bank - the
+// same degradation `Playback` has for a song whose bank was never located - so the buttons still start and
+// stop sound rather than being dead controls. That is not the FF4 sample, and a caller that holds the bank
+// should pass it.
+struct ImportPreviewBanks {
+  std::shared_ptr<const akseq::play::AkaoBank> ff4Bank;  // the INPUT column's samples
+  std::shared_ptr<const akseq::play::AkaoBank> ff7Bank;  // what the import will play through
+  std::vector<std::uint8_t> image;                       // the FF7 image, for the drum kits
+};
+
 struct InstrumentMappingResult {
   bool accepted = false;
   bool replaceSoundbank = false;
   std::map<int, int> mapping;
+  // FF4 SAMPLE ID -> THE SEMITONES THE NOTATION IS TRANSPOSED BY for the output driver.
+  //
+  // THE SOURCE IS NOT RETUNED. This says where the notes are named and placed for the target - the case
+  // the user named, "a string sample from FF4 might be sampled at a higher octave than a string sample in
+  // FF7" - and it never changes the pitch of the input preview, which is the FF4 driver's own sound.
+  std::map<int, int> transpose;
 };
+
+// The modal's own audio preview engine, defined in io_dialogs.cpp. Forward-declared so this header does not
+// pull <atomic>, <mutex> and the audio interface into every translation unit that includes it.
+class ImportPreviewEngine;
 
 class InstrumentMappingDialog : public QDialog {
   Q_OBJECT
@@ -218,23 +275,129 @@ class InstrumentMappingDialog : public QDialog {
       const std::map<int, int>& snesGmPatches,
       const akseq::config::InstrumentModel& ff7Model,
       QWidget* parent = nullptr,
-      // THE KIND OF EACH INPUT PROGRAM, when the caller knows it. It is LAST, after `parent`, so that the
-      // existing call site - which passes `this` as the sixth argument - keeps compiling and can adopt it
-      // one line at a time. Without it the dialog infers the kind from the name and the patch through
+      // THE KIND OF EACH INPUT PROGRAM, when the caller knows it. It is LAST but one, so that the existing
+      // call site - which passes `this` as the sixth argument - keeps compiling and can adopt it one line
+      // at a time. Without it the dialog infers the kind from the name and the patch through
       // `config::inferInstrumentKindFromName`, which is right for FF4's names but is still a guess: a
       // caller holding an `is_drum` flag should pass it.
-      const std::map<int, akseq::config::InstrumentKind>& snesKinds = {});
+      const std::map<int, akseq::config::InstrumentKind>& snesKinds = {},
+      // THE PREVIEW BANKS, also defaulted, for the same reason. See `ImportPreviewBanks`.
+      const ImportPreviewBanks& previewBanks = {});
+
+  // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
+  // dialog, and a modal that is accepted with a button still playing would leave the sample running.
+  ~InstrumentMappingDialog() override;
 
   [[nodiscard]] InstrumentMappingResult result() const noexcept { return result_; }
 
-  // THE TOOLTIP A ROW WOULD SHOW ON HOVER, for a diagnostic build to print. A screenshot cannot capture a
-  // hover, and the tooltip carries the two things a screenshot cannot prove: the catalog sentence with the
-  // score, and the one-line diagnostic reason underneath it. Empty when the row does not exist.
   [[nodiscard]] QString tooltipFor(int snesId) const;
 
+  // THE TRANSPOSE THE USER SET FOR A ROW, in semitones; 0 for a row that does not exist. Read back rather
+  // than inferred, so a caller - or a check - can ask the dialog what it is about to return.
+  [[nodiscard]] int transposeFor(int snesId) const;
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
+  // HOW MANY PREVIEWS HAVE BEEN STARTED, and the peak sample of the last slot. The count proves a press
+  // reached the engine; the peak proves the slot was not silent. The same pair `Playback` exposes for the
+  // keyboard's audition, and for the same reason: a button that starts nothing and a button that starts
+  // silence are indistinguishable from outside.
+  [[nodiscard]] int previewCount() const noexcept { return previewCount_; }
+  [[nodiscard]] int lastPreviewPeak() const noexcept { return previewPeak_; }
+
+  // THE LAYOUT AS NUMBERS, so the things a screenshot is used for here - "the dropdowns line up", "the play
+  // buttons are square", "nothing is clipped", "there is no darker panel" - are ASSERTED rather than
+  // eyeballed, and a regression in any of them produces a FAIL line instead of a picture somebody has to
+  // notice. An empty check is reported as FAIL rather than skipped: a report that passes because it found
+  // nothing to measure is the shape of check this project has been burned by.
+  [[nodiscard]] std::vector<std::string> layoutReportForCheck() const;
+
+ protected:
+  void showEvent(QShowEvent* event) override;
+  // Both accept buttons and Escape land here, so it is the one place that can stop a preview before the
+  // dialog closes. A rejected modal with a button still sounding would leave the sample playing.
+  void done(int result) override;
+
  private:
+  // READ THE WIDGETS INTO THE RESULT: the one pass both accept buttons use, so the mapping and the transpose
+  // they return cannot drift apart - and the same pass the Cancel check exercises.
+  void collectResult();
+  // STOP WHATEVER IS PLAYING and put its button back to PLAY. There is ONE slot, deliberately: a queue
+  // would play the previous instrument before the one the user just asked for.
+  void stopPreview();
+  // Press a row's preview. `button` is the square button that was clicked, so the toggle and the visuals
+  // cannot disagree. `output` chooses the column: Input plays the ORIGINAL sample at the FF4 driver's own
+  // pitch and IGNORES the transpose; Output plays the transposed result.
+  void startPreview(int snesId, bool output, QToolButton* button);
+  void setPreviewButton(QToolButton* button, bool playing);
+  // The AKSEQ_MAP_PREVIEW_DEMO hook. Inert unless that variable is set; see the definition.
+  void runPreviewDemo();
+  // The AKSEQ_MAP_CANCEL_CHECK hook: exercise the accept path and the reject path on ONE dialog and print what
+  // each hands back. Inert unless that variable is set.
+  void runCancelCheck();
+  // PROOF OF WHICH BANK THE OUTPUT BUTTON RENDERED: the same program and key are rendered through the target
+  // bank and through the source bank, and the button's own slot checksum is compared with both. A peak cannot
+  // tell two banks apart; a checksum can. Part of the gated dump, and const because it renders nothing else.
+  void printOutputRenderProof() const;
+
   InstrumentMappingResult result_{};
   std::map<int, QComboBox*> combos_;
+  // THE TWO COLUMNS' OWN SETS, so a check can print them side by side and show they are DIFFERENT: the
+  // INPUT rows are the source bank's instruments (FF4) and the OUTPUT items are the target driver's (FF7).
+  // A check that cannot print both cannot tell a correct direction from a reversed one.
+  std::map<int, QString> rowLabels_;
+  std::map<int, QSpinBox*> transpose_;
+  // THE VERTICAL STEPPER IS OURS, not Qt's: the value box carries no buttons of its own and these two
+  // arrows drive it, one above the other. Kept per row because the layout report has to prove they ARE
+  // stacked rather than side by side, which is the whole point of the control.
+  std::map<int, QToolButton*> stepUp_;
+  std::map<int, QToolButton*> stepDown_;
+  std::map<int, QToolButton*> inputPlay_;
+  std::map<int, QToolButton*> outputPlay_;
+  // HOW MANY FF7 INSTRUMENTS THE MODAL WAS HANDED. Zero is the state that makes every row fall back to "no
+  // suggestion", which is a DIFFERENT situation from a name that matches nothing - so it is remembered and
+  // reported rather than left to be inferred from the dropdowns.
+  int modelSize_ = 0;
+  // The scroller the rows live in, kept because the layout report has to ask the actual widget whether the
+  // content fits and what surface it painted.
+  QScrollArea* scroll_ = nullptr;
+  // The FF7 programs the dropdowns carry, row 0 being "no suggestion" (-1). A member rather than a
+  // captured local, because the collect pass and the press handlers both read it long after the
+  // constructor's locals are gone.
+  std::vector<int> ff7Programs_;
+  ImportPreviewBanks banks_;
+  // THE TARGET DRIVER'S BANK - resolved in the constructor from the PROJECT's own image, never from the
+  // source bank the input column is previewing. The OUTPUT column lists ITS instruments and the OUTPUT
+  // button renders through IT, which is what makes the mapping go FF4 -> FF7 rather than FF4 -> FF4.
+  std::shared_ptr<const akseq::play::AkaoBank> targetBank_;
+  // Whether the target resolution had to fall back to the SOURCE bank (no project image and the loaded bank
+  // is the source). Reported rather than hidden: it is the one state in which the output cannot be the
+  // target driver's sound at all.
+  bool targetIsSource_ = false;
+  // Whether the model handed in was built for the TARGET bank (its articulation count matches) rather than
+  // for the source. A model built for the source carries the source's shape and names, which must not be
+  // used to label the output column.
+  bool modelDescribesTarget_ = false;
+  // THE LAST OUTPUT PRESS, so the check can render the SAME program and key through both banks and compare.
+  int lastOutputProgram_ = -1;
+  int lastOutputKey_ = 0;
+  // The checksum of the last slot the preview engine rendered, so a check can say WHICH bank produced the
+  // sound rather than quoting a peak, which is the same number for any bank that answers.
+  std::uint64_t lastSlotChecksum_ = 0;
+  // The theme's own panel surface, kept as a NAME because the layout report has to compare it with a
+  // pixel: `Theme` is only forward-declared here, and the one thing the report needs from it is this
+  // colour. It is also the only colour the dialog may paint its surfaces with.
+  QString panelSurface_;
+  // The palette's darkest surface - `windowBg` - kept for the same reason and used to PROVE the modal
+  // contains none of it: that colour inside this dialog is the "darker panel" defect.
+  QString windowSurface_;
+  std::unique_ptr<ImportPreviewEngine> preview_;
+  // The button currently showing STOP. Typed as QToolButton because the painted class is local to the
+  // .cpp; that file casts it back where the type is complete.
+  QToolButton* playingButton_ = nullptr;
+  int previewCount_ = 0;
+  int previewPeak_ = 0;
 };
 
 }  // namespace akseq::ui

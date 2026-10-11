@@ -80,18 +80,42 @@ struct Event {
 // SVG/notation views. It was a bare `4` in each of them.
 inline constexpr int kLoopStackDepth = 4;
 
+// WHAT KIND OF VOICE A TRACK IS (docs/40 §3 item 1). A MELODIC track's notes carry pitch. A
+// PERCUSSION track's notes are events: what they sound is the articulation's business (or, for
+// FF3's kick, the synthesis model's), and their `key` is not a pitch. AKAO's own sources never need
+// this — FF7's percussion is ordinary notes on percussion programs — but the FF3 kick is a voice
+// whose sound has no sample pointer at all, so the distinction has to be sayable.
+enum class VoiceKind : std::uint8_t {
+  Melodic = 0,
+  Percussion = 1,
+};
+
 struct Track {
   std::uint32_t offset = 0;        // index within the sequence
   std::vector<Event> events;
   std::int32_t endTick = 0;
   bool reachedEnd = false;         // terminated at EVENT_END
   bool loops = false;              // has a counted loop (0xC9 LoopUntil)
+  // Melodic by default, so every existing path is unchanged.
+  VoiceKind voiceKind = VoiceKind::Melodic;
   // Both are BYTE offsets within the sequence, not ticks - a distinction the player got wrong once
   // already, and one that silently produces a nonsense loop point rather than an error. Map them
   // through the event list to get ticks.
   std::uint32_t loopPoint = 0;     // the 0xC8 LoopStart the loop returns to
   std::uint32_t loopEnd = 0;       // the 0xC9 LoopUntil that closes it
   std::size_t notesBeforeOctave = 0;  // notes emitted before any OCTAVE event
+};
+
+// WHICH DRIVER'S OPCODES THE EVENTS CARRY. An AKAO sequence's `Event::opcode` is the AKAO opcode
+// byte, and every consumer of this model may switch on it. A sequence imported from a DIFFERENT
+// music system cannot do that: docs/40's first hub commitment is that a non-AKAO source lands in
+// this model "never directly into target-driver opcodes", so an imported NES event's `opcode` is
+// its SOURCE byte (the D8 source blob) and its `category` is the canonical classification. This
+// field is what makes that distinction checkable instead of a convention in a comment — and it is
+// exactly the kind of small, gated model extension docs/40 §3 says to land when an import needs it.
+enum class SourceDriver : std::uint8_t {
+  Akao = 0,  // an AKAO file: `opcode` is an AKAO opcode and `toText`/the encoder understand it
+  Nes = 1,   // Final Fantasy 1/2/3 on the NES: `opcode` is the 2A03 stream byte (docs/36-38)
 };
 
 struct Sequence {
@@ -104,6 +128,8 @@ struct Sequence {
   std::uint8_t timestamp[6] = {};  // BCD: year, month, day, hour, minute, second
   std::uint32_t length = 0;        // 0x10 + size
   std::int32_t ppqn = kPpqn;
+  // Which driver's bytes the events came from. AKAO by default, so every existing path is unchanged.
+  SourceDriver driver = SourceDriver::Akao;
   std::vector<Track> tracks;
   std::vector<std::string> diagnostics;
   std::size_t noteCount = 0;

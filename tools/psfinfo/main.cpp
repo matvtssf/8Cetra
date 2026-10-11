@@ -1647,26 +1647,36 @@ int ff4EchoReport(const fs::path& path, double delayOverrideMs) {
                     ? "this song's set is [N,0,0,0,0,0,0,0]: a gain, not a filter, so nothing is lost"
                     : "this song's set is a REAL 8-tap filter, so this loss is audible");
   }
-  std::printf("  %-34s | reverbType %u '%s', longest path %.1f ms (%.1f ms %s)\n",
+  std::printf("  %-34s | reverbType %u '%s' - the FF4 conversion's HALL default\n",
               ("echo delay " + std::to_string(static_cast<int>(delay + 0.5)) + " ms (EDL " +
                std::to_string(edl) + ")")
                   .c_str(),
-              mapping.reverbType, mapping.presetName, mapping.presetLongestPathMs,
-              std::fabs(mapping.delayErrorMs),
-              mapping.delayErrorMs < 0.0 ? "short of the FF4 delay" : "past the FF4 delay");
-  std::printf("  %-34s |   the mapping is nearest-extent, not equal: one FIR-filtered tap\n", "");
-  std::printf("  %-34s |   against a comb/all-pass network, so the converted echo is %s\n", "",
-              mapping.delayErrorMs < 0.0 ? "TIGHTER than the original" : "LONGER than the original");
+              mapping.reverbType, mapping.presetName);
+  // THE TWO READINGS, BOTH PRINTED. Hall is emitted for every FF4 conversion (the user's request); the
+  // nearest-extent rule is what the converter used before and is still computed, so a reader can see what
+  // the choice used to be and how far Hall's own extent is from the single FF4 tap.
+  const double hallClosest = akseq::codec::snes::ff4ClosestHallPathMs(delay);
+  std::printf("  %-34s |   Hall's extent %.1f ms is %.1f ms past the tap; its CLOSEST path\n", "",
+              mapping.presetLongestPathMs, std::fabs(mapping.delayErrorMs));
+  std::printf("  %-34s |   to it is %.1f ms (%.1f ms %s)\n", "", hallClosest,
+              std::fabs(hallClosest - delay), hallClosest < delay ? "short" : "past");
+  std::printf("  %-34s |   the nearest-extent rule would pick type %u '%s' (extent %.1f ms, %+.1f ms)\n",
+              "", mapping.nearestExtentType, mapping.nearestExtentName,
+              mapping.nearestExtentErrorMs + delay, mapping.nearestExtentErrorMs);
+  std::printf("  %-34s |   one FIR-filtered tap against a comb/all-pass network: a network\n", "");
+  std::printf("  %-34s |   with a long diffuse tail is what the FF4 echo resembles, not a slap\n", "");
   std::printf("  %-34s | %s\n", "echo enable (FLG bit 5 / EA, EB)",
               echoEnabled ? "0xC2 ReverbOn (the snapshot has it on)" : "0xC3 ReverbOff");
 
-  // The table the choice is made from, so a reader can see why the nearest preset is the nearest.
+  // The table the choice is made from, so a reader can see where the FF4 delay sits among the presets and
+  // where the nearest-extent rule would have put it.
   std::printf("\n  the reachable PSX presets, by their own delay fields\n");
   std::printf("  %-4s %-14s %10s %10s %12s\n", "type", "name", "shortest", "longest", "vs FF4");
   for (const auto& preset : akseq::codec::snes::psxReverbInfo()) {
-    std::printf("  %-4u %-14s %8.1f ms %8.1f ms %+10.1f ms%s\n", preset.type, preset.name,
+    std::printf("  %-4u %-14s %8.1f ms %8.1f ms %+10.1f ms%s%s\n", preset.type, preset.name,
                 preset.shortestPathMs, preset.longestPathMs, preset.longestPathMs - delay,
-                preset.type == mapping.reverbType ? "  <- chosen" : "");
+                preset.type == mapping.reverbType ? "  <- chosen" : "",
+                preset.type == mapping.nearestExtentType ? "  <- nearest extent" : "");
   }
   std::printf("\n  Type 0 (Room) is absent because reverbPresetForType(0) returns null: it is not\n"
               "  reachable in this project, so it is not a candidate.\n");

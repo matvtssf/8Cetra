@@ -81,6 +81,11 @@ class ArrangementView : public QAbstractScrollArea {
   // The instrument names, one per track, from the shell's instrument model. Empty entries fall back to
   // the channel number so a row is never blank.
   void setInstrumentNames(std::vector<std::string> names);
+  [[nodiscard]] const std::vector<std::string>& instrumentNames() const noexcept { return instrumentNames_; }
+  // WHAT THE SONG IS PLAYING, per track: 0..127 volume and 0..127 pan, or -1 when not known. Pushed by
+  // the shell from the Player's live values so a row displays the sequence's own level at the playhead
+  // whenever the user has not overridden it.
+  void setLiveMix(std::vector<int> gains, std::vector<int> pans);
 
   // ONE computation of where a row's parts are, used by the painter AND the hit test. The Win32 shell
   // recomputed these in the paint and again in WM_LBUTTONDOWN, which is why a click could land
@@ -94,10 +99,14 @@ class ArrangementView : public QAbstractScrollArea {
     QRect name;      // the instrument name
     QRect levelTrack;  // the per-track level, 0..127
     QRect levelFill;
-    QRect panTrack;  // the pan pot
-    QRect panDot;
+    QRect panTrack;  // the PAN KNOB's bounding (grab) rectangle
+    QRect write;     // the W (write) button
     QRect mute;
     QRect solo;
+    // The DISPLAY values the painter draws: override if the user set one, else the song's live value,
+    // else the neutral default. Kept here so the hit test, the painter and the checks read one answer.
+    int levelValue = 100;
+    int panValue = 64;
   };
 
   [[nodiscard]] int selectedTrack() const { return selectedTrack_; }
@@ -195,6 +204,12 @@ class ArrangementView : public QAbstractScrollArea {
   void soloToggled(int track);
   void gainChanged(int track, int gain);
   void panChanged(int track, int pan);
+  // A WRITE-MODE MIXER DRAG COMMITTED, asking the shell to insert the value into the sequence at the
+  // playhead. Emitted ONCE on release — not per move — so a drag is one undo step, the same rule the
+  // region gestures follow. Only fires for a track whose W button is on; a drag on a track without it
+  // rides the live mix and never reaches the model.
+  void volumeWriteRequested(int track, int value);
+  void panWriteRequested(int track, int value);
   // What the pointer is doing right now, for the status line. A mixer with no readout is a guess.
   void mixerHint(const QString& text);
   // A click on a region block, asking for its repeat count to change. The shell owns the model write, so
@@ -293,6 +308,18 @@ class ArrangementView : public QAbstractScrollArea {
   // track's volume to 0 the first time the mixer was pushed — silence for the whole song.
   std::array<int, 64> gain_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
   std::array<int, 64> pan_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
+  // WHAT THE SONG ITSELF IS PLAYING, pushed by the shell from the Player's live per-track values. The
+  // user: "these volumes and pan positions should match what the sequence is playing at the time." The
+  // override above is what the USER has set; when there is no override, the row displays these instead
+  // of a default, so the display follows the song's own 0xA3/0xAA events as the playhead moves.
+  // -1 = not known (no Player, or the track does not exist).
+  std::array<int, 64> liveGain_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
+  std::array<int, 64> livePan_{[] { std::array<int, 64> a{}; a.fill(-1); return a; }()};
+  // THE W (WRITE) BUTTONS, one per row. With a track's bit set, a mixer drag on that row ALSO asks the
+  // shell to write the value into the sequence at the playhead (`volumeWriteRequested` /
+  // `panWriteRequested`); with it clear, a drag only rides the live mix and the song's file is untouched.
+  // The user: "Changing them should not update the sequence (except when a 'W' button is enabled)."
+  std::uint64_t writeMask_ = 0;
   // The drag in progress, if any.
   enum class Drag { None, Level, Pan, Region };
   Drag drag_ = Drag::None;

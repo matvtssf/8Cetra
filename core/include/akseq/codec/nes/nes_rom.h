@@ -1,0 +1,77 @@
+// Reading an iNES ROM: which Final Fantasy is it, and what does one of its songs look like?
+//
+// This is the piece the open dialogue needs. The registry (`nes_drivers.h`) says WHERE each game's
+// tables are; this says which game an actual file is, and then decodes a song out of it end to end:
+// bank -> that game's decoder -> the document model (`nes_hub.h`) -> the AKAO sequence the existing
+// player reads (`nes_to_akao.h`).
+//
+// IDENTIFICATION IS BY TABLE SIGNATURE, NOT BY FILE NAME OR HEADER TEXT. iNES headers carry an
+// optional title that most commercial dumps leave blank, and a user may have renamed the file to
+// anything. What cannot be renamed is the driver: FF1's pointer table (the Prelude's own five words)
+// plus its envelope patterns, FF2's duration table plus its header pointer table, FF3's frequency
+// and noise tables. Each is a fixed byte string at a fixed address inside its bank, which is what
+// `scratch/nes/validate_ff*_nsf.py` already proves against real images.
+
+#pragma once
+
+#include "akseq/codec/nes/nes_hub.h"
+#include "akseq/codec/nes/nes_to_akao.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::nes {
+
+// The iNES container's own facts (not the music's).
+struct INesHeader {
+  bool valid = false;
+  int prgBanks16k = 0;
+  int chrBanks8k = 0;
+  int mapper = 0;
+  bool hasTrainer = false;
+  std::string detail;
+};
+
+[[nodiscard]] INesHeader parseINesHeader(std::span<const std::uint8_t> rom) noexcept;
+
+// Which game the image is, or "unknown".
+enum class NesGame : std::uint8_t { Unknown = 0, Ff1 = 1, Ff2 = 2, Ff3 = 3 };
+
+[[nodiscard]] const char* nesGameId(NesGame game) noexcept;  // "ff1"/"ff2"/"ff3"/"unknown"
+
+// What was found in an image, with the evidence rather than just a verdict.
+struct NesRomProbe {
+  INesHeader header;
+  NesGame game = NesGame::Unknown;
+  std::string detail;
+  // How many songs the game's own table holds (24 for FF1, 31 for FF2, 65 for FF3), or 0 when the
+  // image is not one of the three.
+  int songCount = 0;
+  // The file offset of the bank the engine's tables were found in.
+  std::uint32_t engineBankFileOffset = 0;
+};
+
+[[nodiscard]] NesRomProbe probeNesRom(std::span<const std::uint8_t> rom);
+
+// One song decoded out of a ROM, all the way to the AKAO sequence.
+struct NesRomSong {
+  bool ok = false;
+  NesGame game = NesGame::Unknown;
+  int songNumber = 0;
+  std::string error;
+  std::string detail;
+  // The sequence the player/editor can open. `driver` is Akao: this is already the target form.
+  akseq::codec::akao::Sequence sequence;
+  // The tallies from the two stages, so a UI can say what the import cost.
+  NesImportTally hubTally;
+  NesTargetTally targetTally;
+};
+
+// Decode song `songNumber` (0-based, the engine's own numbering) from `rom`. A song whose channels
+// live in more than one bank (FF3 spreads them over five) is read from the bank that holds its
+// header, which is where its streams are: the header's own words are bank-relative.
+[[nodiscard]] NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber);
+
+}  // namespace akseq::codec::nes

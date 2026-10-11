@@ -17,10 +17,12 @@ namespace {
 // would have run 8.81% slow with nothing to show for it. One number, two consumers.
 constexpr unsigned kSampleRate = 48000;
 
-// THE AUDITION SLOT IS ONE SECOND, which is the note's own length: 96 ticks at the format's 48 ppqn is two
-// beats, and at the default 120 BPM that is exactly a second. The Win32 shell's `kAuditionSlotFrames` was
-// one second for the same reason, and a slot shorter than the note would clip a slow attack.
-constexpr std::size_t kAuditionFrames = kSampleRate;
+// THE AUDITION SLOT IS EIGHT SECONDS now, because the piano keyboard is a HELD note: key-on on press,
+// key-off on release (the user's own wording). The slot is pre-rendered — the whole note, start to end —
+// so it must be at least as long as the longest hold anyone will actually make, and a key-up that never
+// comes just lets it ring out and end. The note inside is written longer still (800 ticks at the
+// audition's own 120 BPM is over eight seconds), so the buffer, not the note, is what ends it.
+constexpr std::size_t kAuditionFrames = kSampleRate * 8;
 
 // Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
 // `frames * 2` samples written every time — a short write is a dropout, because the device has
@@ -162,12 +164,16 @@ void Playback::playAudition(int program, int key, int velocity) {
   note.offset = 1;
   // The Player reads the CATEGORY, the key and the duration, not the opcode byte — a note's pitch and its
   // length are packed into one opcode in the real stream, and this event is built rather than decoded.
+  //
+  // THE DURATION IS LONGER THAN THE SLOT, on purpose: the keyboard's key-off is the RELEASE (see
+  // `stopAudition`), so the note must still be sustaining when the buffer ends, however long the hold.
+  // The old fixed 96-tick note made every key click a one-second blip no matter what the finger did.
   note.opcode = 0x80;
   note.category = akseq::codec::akao::Category::Note;
   note.mnemonic = "Note";
   note.tick = 0;
   note.key = key;
-  note.duration = 96;  // 48 ppqn: two beats, so a slow attack is audible
+  note.duration = 800;  // > 8 s at the audition's own 120 BPM: the slot ends the note, not the score
   track.events.push_back(note);
 
   akseq::codec::akao::Event end;
@@ -175,9 +181,9 @@ void Playback::playAudition(int program, int key, int velocity) {
   end.opcode = 0xFF;
   end.category = akseq::codec::akao::Category::End;
   end.mnemonic = "End";
-  end.tick = 96;
+  end.tick = 800;
   track.events.push_back(end);
-  track.endTick = 96;
+  track.endTick = 800;
   track.reachedEnd = true;
   one.tracks.push_back(std::move(track));
 
@@ -228,6 +234,29 @@ void Playback::playAudition(int program, int key, int velocity) {
   // here rather than requiring the user to press play is the whole point of an audition; a machine with no
   // device degrades to silence, which is what `startAudio` already reports in `status_`.
   if (output_ == nullptr || !output_->isRunning()) startAudio();
+}
+
+void Playback::stopAudition() {
+  // THE KEY-OFF. The slot is pre-rendered, so a real ADSR release cannot be asked for after the fact;
+  // what a key-up CAN get is the note's remaining tail faded out over ~125 ms — audibly a release rather
+  // than the click a hard cut makes. The slot stays ACTIVE: the faded tail plays out under the device
+  // thread's own cursor and the slot ends by itself.
+  std::lock_guard<std::mutex> lock(auditionMutex_);
+  if (!auditionActive_.load(std::memory_order_relaxed)) return;
+  const std::size_t available = auditionPcm_.size() / 2;
+  const std::size_t pos = auditionPos_;
+  if (pos >= available) return;
+  const std::size_t fade = std::min<std::size_t>(available - pos, kSampleRate / 8);
+  for (std::size_t i = 0; i < fade; ++i) {
+    const double g = 1.0 - static_cast<double>(i) / static_cast<double>(fade);
+    const auto left = static_cast<double>(auditionPcm_[(pos + i) * 2]) * g;
+    const auto right = static_cast<double>(auditionPcm_[(pos + i) * 2 + 1]) * g;
+    auditionPcm_[(pos + i) * 2] =
+        static_cast<std::int16_t>(std::clamp(left, -32768.0, 32767.0));
+    auditionPcm_[(pos + i) * 2 + 1] =
+        static_cast<std::int16_t>(std::clamp(right, -32768.0, 32767.0));
+  }
+  auditionPcm_.resize((pos + fade) * 2);
 }
 
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
@@ -296,7 +325,8 @@ void Playback::stopAudio() {
 
 bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<std::uint8_t>& image,
                     double playbackSeconds, double fadeSeconds, std::string* error,
-                    std::shared_ptr<const akseq::play::AkaoBank> bankOverride) {
+                    std::shared_ptr<const akseq::play::AkaoBank> bankOverride,
+                    const std::string& bankOverrideLabel) {
   // The device must not be reading while the Player it points at is replaced. Both halves of that
   // guarantee are here: stop first, and keep the old Player alive until this scope ends.
   std::unique_ptr<akseq::play::Player> retired = std::move(player_);
@@ -338,10 +368,17 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   // any bank, and it cannot know about an override, so the replacement names itself here instead of
   // letting the transport claim the FF7 bank is playing when it is not.
   if (replaced) {
-    char name[64];
-    std::snprintf(name, sizeof(name), "FF4 sample bank (%zu articulation%s)",
-                  bank_->articulationCount(), bank_->articulationCount() == 1 ? "" : "s");
-    bankName_ = name;
+    // The override's own label when the caller supplied one (the NES import does), because the bank
+    // cannot name itself and "FF4 sample bank" over the synthesized 2A03 voices is a lie the user
+    // rightly read as "the NES tones aren't being used".
+    if (!bankOverrideLabel.empty()) {
+      bankName_ = bankOverrideLabel;
+    } else {
+      char name[64];
+      std::snprintf(name, sizeof(name), "FF4 sample bank (%zu articulation%s)",
+                    bank_->articulationCount(), bank_->articulationCount() == 1 ? "" : "s");
+      bankName_ = name;
+    }
   } else {
     bankName_ = player_->bankName();
   }

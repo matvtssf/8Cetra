@@ -1,0 +1,106 @@
+// Landing the NES decoders' output in the EXISTING document model — docs/40 §3's first hub
+// commitment: "the NES decoders land in the model — never a bespoke NES structure, never directly
+// into target-driver opcodes".
+//
+// =============================================================================
+// WHAT "THE MODEL" IS, AND WHAT LANDS WHERE
+// =============================================================================
+//
+// The model is `akseq::codec::akao::Sequence`/`Track`/`Event` (akao_seq.h): the one FF7 already
+// decodes into and re-encodes from byte-exactly, so it is D8's canonical score rather than a new
+// invention (docs/40 §3: the master format is GROWN, not built).
+//
+// An NES source cannot fill it the way an AKAO file does, and the two differences are made explicit
+// rather than papered over:
+//
+//   * **The opcode is the SOURCE byte.** `Event::opcode` is an AKAO opcode for an AKAO sequence, and
+//     consumers switch on it. A landed NES event carries the 2A03 stream byte instead (the D8
+//     source blob) with the canonical `Category` as its classification, and the sequence is marked
+//     `SourceDriver::Nes` so the distinction is checkable rather than conventional.
+//   * **Ticks are master ticks.** One NES tick is two master ticks at PPQN 48 (docs/39 §1: a NES
+//     whole note is 96 ticks, an AKAO whole note 192). The source tick law is recorded in the
+//     sequence's diagnostics, because the master stores ticks and the law that produced them
+//     (docs/40 §3 item 7).
+//
+// EVERYTHING THE SOURCE SAYS IS KEPT, including the facts the master has to carry differently:
+//
+//   * FF1's tempo is **per channel** (docs/36 §3) and the model's events are per track, so each
+//     track gets its own `Category::Tempo` events and nothing is narrowed — the tally counts them.
+//   * The instrument (`$E0-$EF` envelope pattern + `$F8` speed) becomes a `Category::Control`
+//     event carrying the source's own pattern/speed values.
+//   * Loops land as the model's own loop vocabulary — `Category::Loop` `LoopStart` at the body's
+//     first event and `LoopUntil` at its end, whose `operand` is the NORMALIZED play count and
+//     whose `target` is the index of that `LoopStart` — and FF1's `$D0` (unbounded) as a
+//     `Category::Jump` `LoopForever` onto the same index. This is the "loops as edges" requirement
+//     (docs/40 §3 item 4), expressed in the model instead of beside it.
+//   * `$D0`'s plays are normalized: the source's `n` means `n+1` plays (docs/36 §2.3).
+
+#pragma once
+
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/nes/nes_ff1.h"
+#include "akseq/codec/nes/nes_ff2.h"
+#include "akseq/codec/nes/nes_ff3.h"
+
+#include <string>
+#include <vector>
+
+namespace akseq::codec::nes {
+
+// One NES tick is two master ticks (docs/39 §1).
+inline constexpr int kNesTicksToMaster = 2;
+
+// WHAT THE IMPORT LOST, COUNTED — docs/39 §7's tally contract. These are the numbers the import can
+// be held to; a zero means the source expressed it and the master carries it.
+struct NesImportTally {
+  int tracks = 0;
+  int absentChannels = 0;      // header pointers that were $FFFF: landed as empty tracks
+  int notes = 0;
+  int rests = 0;
+  int tiesFolded = 0;          // a tie EXTENDS its note (docs/37 §2.2), so the span carries it
+  int tempoChanges = 0;
+  int octaveChanges = 0;
+  int instrumentChanges = 0;   // `$E0-$EF` patterns and `$F8` speeds (FF1), `$F6` timbres (FF2)
+  int volumeChanges = 0;       // `$E1-$EF`
+  int countableLoops = 0;      // `$D1-$D7` / `$F7-$FB`: loops with a play count
+  int infiniteLoops = 0;       // `$D0` / a `$FE` that closed a cycle
+  int loopPlays = 0;           // the summed normalized play counts
+  int nopCommands = 0;         // `$F0-$F7` in FF1, which the driver itself ignores
+  int buggedOctaveNotes = 0;   // notes under the `$DC-$DF` mask bug (the model keeps key = -1)
+  int perTrackTempos = 0;      // tracks that carried their own tempo (FF1's normal case)
+  int noiseFlags = 0;          // FF3: the noise on/off + period-code flag events (user design)
+  int percussionEvents = 0;    // FF3: kick notes, which carry no pitch
+  int sweptNotes = 0;          // FF3: `$F8` hardware-sweep commands
+  // One line per fact that did not survive as such. Empty on a faithful landing.
+  std::vector<std::string> losses;
+};
+
+struct NesHubSong {
+  akseq::codec::akao::Sequence sequence;  // the document model
+  NesImportTally tally;
+};
+
+// Land a decoded FF1 song in the document model. Never fails: the decoder has already rejected the
+// streams it cannot walk, and everything that survives the walk is expressible (the tally is what
+// says how).
+[[nodiscard]] NesHubSong ff1ToHub(const Ff1Song& song);
+
+// The same landing for FF2 (docs/37): its tie extends the note it follows (so the note's span
+// carries it and the tie is counted, not duplicated), its tempo is a real BPM (`$E0 tt`, BPM =
+// 2 * tt), its instrument is an address pair (`$F6`), and its loops arm their counter BEFORE the
+// body (`$F7 nn` / `$F8-$FB`), unlike FF1's trailing `$Dn`.
+[[nodiscard]] NesHubSong ff2ToHub(const Ff2Song& song);
+
+// The same landing for FF3 (docs/38): five channels, so the noise channel lands with the user's
+// NOISE FLAG design (`Control` `NoiseOn`/`NoiseOff` carrying the period code, docs/40 §3 item 1) and
+// the kick channel lands as a PERCUSSION voice (`Track::voiceKind`) whose notes are events with no
+// pitch. Its two loop levels become nested edge pairs, and its `$FD` odd-pass break is its own edge
+// kind, exactly as docs/39 §6.2 describes.
+// `envelopes` are the driver's own ASR volume envelopes, decoded from bank $36 (nes_ff3.h). When they
+// are supplied a track's `$F5-$F7` volume-envelope index is EXPANDED into `Volume` events; when they are
+// not, the import behaves exactly as before (the index is carried and tallied). That default is what keeps
+// this additive: no caller has to change, and nothing regresses if the table cannot be read.
+[[nodiscard]] NesHubSong ff3ToHub(const Ff3Song& song,
+                                  const std::vector<Ff3AsrEnvelope>* envelopes = nullptr);
+
+}  // namespace akseq::codec::nes

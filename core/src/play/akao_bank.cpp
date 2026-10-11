@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 
 namespace akseq::play {
 
@@ -177,6 +178,7 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
       best.spuDest = dest;
       best.sampleOffsetInImage = static_cast<std::uint32_t>(samplesAt);
       best.sampleSize = sampleSize;
+      best.articulationTableOffsetInImage = static_cast<std::uint32_t>(bestAt);
       best.samples.assign(data + samplesAt, data + samplesAt + sampleSize);
       best.articulations.clear();
       for (std::size_t i = 0; i < bestHere; ++i) {
@@ -191,6 +193,7 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
   primary.spuDest = best.spuDest;
   primary.sampleOffsetInImage = best.sampleOffsetInImage;
   primary.sampleSize = best.sampleSize;
+  primary.tableOffsetInImage = best.articulationTableOffsetInImage;
   primary.samples = best.samples;
   primary.startingArtId = 0;
   primary.articulations = best.articulations;
@@ -259,6 +262,7 @@ std::optional<AkaoBank> AkaoBank::find(std::span<const std::uint8_t> image) {
     extra.spuDest = targetDest;
     extra.sampleOffsetInImage = static_cast<std::uint32_t>(samplesAt);
     extra.sampleSize = sampleSize;
+    extra.tableOffsetInImage = static_cast<std::uint32_t>(tableAt);
     extra.samples.assign(data + samplesAt, data + samplesAt + sampleSize);
     extra.startingArtId = static_cast<std::uint32_t>(best.articulations.size());
     for (std::size_t i = 0; i < run; ++i) {
@@ -981,6 +985,76 @@ double ff4ReleaseToSilenceMs(unsigned sampleRate, unsigned releaseRate) noexcept
   return 1000.0 * static_cast<double>(samples) / static_cast<double>(rate);
 }
 
+// THE MEASURED S-DSP GAIN DECAY LAW, on its own, so the converter's decay field can be CHOSEN against it
+// rather than against the model this file used to carry.
+//
+// WHERE THE NUMBERS COME FROM. scratch/mesen_verify_report.md section 3a, measured on the SNES itself
+// through the mesen-mcp fork (docs/24 section 12): GAIN rate 0 holds for ever, rate 3 -> 71.6 s to -60 dB,
+// rate 13 -> 7.07 s, rate 15 -> 4.42 s, rate 17 (the driver's note-end value) -> 2.44 s, rate 31 -> about
+// 0.10 s. The law behind those anchors is the S-DSP's own period table: an exponential GAIN decrease
+// updates the envelope once every `period[rate]` samples and subtracts 1/256 of the current level per
+// update, so the time constant is 256 periods and the -60 dB time is tau * ln(1000). At 32000 Hz that
+// reproduces the whole table from one array: rate 3 = 256*1280/32000 * 6.9078 = 70.7 s (measured 71.6),
+// rate 13 = 7.07 s (measured 7.07), rate 17 = 2.65 s (measured 2.44), rate 31 = 0.06 s (measured ~0.10 -
+// the one anchor the model is short on, and it is 300x faster than any note FF4 plays).
+//
+// THE MODEL THIS REPLACES was "a logarithmic decrement of (rate + 1) per sample over an 11-bit counter,
+// i.e. 63.97/(rate+1) ms": 16 ms at rate 3, 3.6 ms at rate 17. Wrong by ~4400x at rate 3 and by ~680x at
+// rate 17, and it is why the converter sent fast PSX decay fields to FF4's slow string pads.
+constexpr std::array<std::uint16_t, 32> kSdspGainPeriodSamples = {
+    0,    2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256, 192, 160, 128, 96, 80,
+    64,   48,   40,   32,   24,   20,  16,  12,  10,  8,   6,   5,   4,   3,   2,  1};
+
+double ff4GainDecayToSilenceMs(unsigned gainRate) noexcept {
+  const unsigned rate = std::min<unsigned>(
+      gainRate, static_cast<unsigned>(kSdspGainPeriodSamples.size()) - 1u);
+  // Rate 0 is a HOLD, not a very slow decay: the envelope never leaves its level. Reported as infinity so
+  // an argmin over it cannot silently pick a field by tie-break; the caller decides what "as close to a
+  // hold as the PSX can get" means, and the slowest decay field is the only honest answer.
+  if (rate == 0) return std::numeric_limits<double>::infinity();
+  const double tauSeconds =
+      256.0 * static_cast<double>(kSdspGainPeriodSamples[rate]) / 32000.0;  // 32 kHz, the S-DSP clock
+  return 1000.0 * tauSeconds * std::log(1000.0);
+}
+
+// THE SAME MEASUREMENT FOR A PSX DECAY FIELD (0..15), which is what `0xB0`'s low nibble carries and what
+// the converter must choose.
+//
+// THE MEASUREMENT IS OF THE DECAY SEGMENT with sustain level 0, which is exactly what the converter emits
+// alongside it: `0xB0 {field, 0}` leaves the segment heading for the SPU's sustain level 0 - 0x800, i.e.
+// one sixteenth of full scale, -24 dB. A -60 dB figure therefore cannot be reached INSIDE the segment, so
+// the segment's own time is measured to its floor and scaled by the log of the ratio: the ramp is
+// exponential, so its time to any lower level is the floor time times ln(1000)/ln(0x7FFF/0x800). Measuring
+// the floor and scaling is not the same as modelling the slope: the floor time is what the SPU model in
+// chip/spu_adsr.cpp actually does with the register, and tests/akao_bank_collections.cpp prints the whole
+// sweep and picks the field from it.
+double ff4DecayToSilenceMs(unsigned sampleRate, unsigned decayRate) noexcept {
+  std::array<std::uint8_t, 8> fields = ff4AdsrFields();
+  fields[1] = static_cast<std::uint8_t>(decayRate & 0x0Fu);  // 0xB0's low nibble: the decay rate
+  fields[2] = 0;                                             // 0xB0's high nibble: sustain level 0
+  chip::spu::Envelope envelope;
+  envelope.configure(adsrFromFields(fields.data()));
+  envelope.keyOn();
+  const unsigned rate = sampleRate == 0 ? chip::spu::kSpuNativeRate : sampleRate;
+  // Past the attack (three samples at the FF4 fields) so the count is the decay's own.
+  std::size_t guard = 0;
+  while (envelope.phase == chip::spu::Phase::Attack && guard < 64) {
+    envelope.tick();
+    ++guard;
+  }
+  const std::int32_t floorLevel = chip::spu::sustainLevelOf(0);
+  const std::size_t limit = static_cast<std::size_t>(rate) * 60u;  // a 60 s ceiling on any field
+  std::size_t samples = 0;
+  while (envelope.phase == chip::spu::Phase::Decay && samples < limit) {
+    envelope.tick();
+    ++samples;
+  }
+  const double toSixtyDb =
+      std::log(1000.0) /
+      std::log(static_cast<double>(chip::spu::kEnvelopeMax) / static_cast<double>(floorLevel));
+  return 1000.0 * static_cast<double>(samples) / static_cast<double>(rate) * toSixtyDb;
+}
+
 Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc) {
   Ff4Bank result;
   const std::uint8_t* const data = rom.data();
@@ -1324,6 +1398,149 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
   if (detail != nullptr) *detail = summary;
 
   return std::make_shared<const AkaoBank>(std::move(built.bank));
+}
+
+// =============================================================================
+// REPLACING THE BANK INSIDE A PSF IMAGE - see the header for what and why
+// =============================================================================
+
+std::array<std::uint32_t, 12> basePitchTableFor(int unityKey, int fineTuneCents) noexcept {
+  std::array<std::uint32_t, 12> table{};
+  for (int c = 0; c < 12; ++c) {
+    // table[c] is the rate for the C of the octave that contains the note `c`, and the driver shifts it
+    // by whole octaves: PITCH(K) = table[K % 12] * 2^(floor(K/12) - 6). So the target
+    // 4096 * 2^((K - unityKey + fine/100)/12) is met when
+    //   table[c] = 4096 * 2^((72 + c - unityKey + fine/100)/12),
+    // because 72 + c is the note that key 72's own octave position maps to. Truncated, not rounded:
+    // the driver's own records are truncated, which is how art 37's second entry is 0x10F3 and not
+    // 0x10F4.
+    const double semitones = (72.0 + c - unityKey) + fineTuneCents / 100.0;
+    const double rate = 4096.0 * std::pow(2.0, semitones / 12.0);
+    // THE ENTRY MUST FIT THE PITCH REGISTER, OR THE RECORD IS NOT A RECORD. A voice with a low unity key
+    // asks for rates above the SPU pitch register's 14-bit ceiling (0x3FFF), and writing that value out
+    // made the articulation look invalid to `AkaoBank::find` - whose sanity window is [0x200, 0x10000] -
+    // so the validated record RUN STOPPED there. Measured: an imported NES bank whose kick sits at program
+    // 96 was parsed as 80 articulations, so `articulationForProgram(96)` wrapped to `96 % 80 = 16` and the
+    // kick played the wrong voice entirely. Clamping to what the register can hold keeps the record valid,
+    // is what the driver's own arithmetic would do modulo overflow, and leaves every entry that already
+    // fitted untouched.
+    constexpr double kMaxPitchRate = 0x3FFF;
+    constexpr double kMinPitchRate = 0x0200;
+    const double clamped = std::clamp(rate, kMinPitchRate, kMaxPitchRate);
+    table[static_cast<std::size_t>(c)] = static_cast<std::uint32_t>(clamped);
+  }
+  return table;
+}
+
+namespace {
+
+void writeLe32(std::vector<std::uint8_t>& image, std::size_t at, std::uint32_t v) {
+  image[at + 0] = static_cast<std::uint8_t>(v & 0xFF);
+  image[at + 1] = static_cast<std::uint8_t>((v >> 8) & 0xFF);
+  image[at + 2] = static_cast<std::uint8_t>((v >> 16) & 0xFF);
+  image[at + 3] = static_cast<std::uint8_t>((v >> 24) & 0xFF);
+}
+
+// One 64-byte record, in the format every reader here (and the driver) uses:
+//   +0x00 start, +0x04 loop, +0x08 eight ADSR fields, +0x10 twelve base pitches.
+void writeArticulationRecord(std::vector<std::uint8_t>& image, std::size_t at,
+                             const AkaoArticulation& art, std::uint32_t spuStart, std::uint32_t spuLoop) {
+  std::fill(image.begin() + static_cast<std::ptrdiff_t>(at),
+            image.begin() + static_cast<std::ptrdiff_t>(at + kArtSize), std::uint8_t{0});
+  writeLe32(image, at, spuStart);
+  writeLe32(image, at + 4, spuLoop);
+  std::memcpy(image.data() + at + 8, art.adsrFields.data(), art.adsrFields.size());
+  const std::array<std::uint32_t, 12> pitches = basePitchTableFor(art.unityKey, art.fineTuneCents);
+  for (std::size_t c = 0; c < pitches.size(); ++c) {
+    writeLe32(image, at + 0x10 + 4 * c, pitches[c]);
+  }
+}
+
+// The reference's own ceiling on a collection's record count: the primary table is 128 records, and
+// image 0x156000..0x158000 is exactly that. Used to bound the zeroing, never to index a record.
+constexpr std::size_t kMaxRecordsInTable = 128;
+
+}  // namespace
+
+bool replaceBankInImage(std::vector<std::uint8_t>& image, const AkaoBank& bank, BankSplice* out,
+                        std::string* error) {
+  const auto fail = [error](const std::string& why) {
+    if (error != nullptr) *error = why;
+    return false;
+  };
+  if (bank.samples.empty() || bank.articulations.empty()) {
+    return fail("replaceBankInImage: the replacement bank has no samples or no articulations");
+  }
+  const auto host = AkaoBank::find(image);
+  if (!host) {
+    return fail("replaceBankInImage: the image carries no sample bank to replace");
+  }
+  const std::size_t samplesAt = host->sampleOffsetInImage;
+  const std::size_t tableAt = host->articulationTableOffsetInImage;
+  const std::size_t sampleRoom = host->sampleSize;
+  if (tableAt == 0 || tableAt + kArtSize > image.size()) {
+    return fail("replaceBankInImage: the host image's articulation table could not be located");
+  }
+  // The section keeps its own sixteen zero bytes, and the bank's first sample goes after them.
+  constexpr std::size_t kZeroMarker = 0x10;
+  if (kZeroMarker + bank.samples.size() > sampleRoom) {
+    return fail("replaceBankInImage: the replacement bank needs " +
+                std::to_string(kZeroMarker + bank.samples.size()) +
+                " byte(s) of the host's sample section, which holds " + std::to_string(sampleRoom));
+  }
+
+  // WHICH RECORDS. `records` is indexed by the PROGRAM the driver will be handed, which is what makes
+  // index == program true for the driver AND `program % records.size()` true for this project's own
+  // Player reading the same file - the two agree because every program below the count maps to itself.
+  std::vector<const AkaoArticulation*> records;
+  const std::size_t programSpan = std::max<std::size_t>(bank.programMap.size(), bank.articulations.size());
+  records.reserve(programSpan);
+  for (std::size_t p = 0; p < programSpan; ++p) {
+    records.push_back(&bank.articulations[bank.articulationForProgram(static_cast<std::int32_t>(p))]);
+  }
+  if (records.size() > kMaxRecordsInTable) {
+    return fail("replaceBankInImage: " + std::to_string(records.size()) +
+                " records do not fit the host's " + std::to_string(kMaxRecordsInTable) +
+                "-record table");
+  }
+  if (tableAt + records.size() * kArtSize > image.size()) {
+    return fail("replaceBankInImage: the record table would run past the end of the image");
+  }
+
+  // THE ADDRESS SHIFT. Bank byte i is SPU `bank.spuDest + i`; it is written at the image byte that the
+  // host's destination maps to, sixteen bytes past the marker.
+  const std::uint32_t newBase = host->spuDest + static_cast<std::uint32_t>(kZeroMarker);
+  const std::int64_t delta = static_cast<std::int64_t>(newBase) - static_cast<std::int64_t>(bank.spuDest);
+  const auto shiftAddress = [delta](std::uint32_t a) -> std::uint32_t {
+    return static_cast<std::uint32_t>(static_cast<std::int64_t>(a) + delta);
+  };
+
+  // 1. the samples: the whole host section is cleared first, so nothing of the bank being replaced can
+  // be reached by any address.
+  std::fill(image.begin() + static_cast<std::ptrdiff_t>(samplesAt),
+            image.begin() + static_cast<std::ptrdiff_t>(samplesAt + sampleRoom), std::uint8_t{0});
+  std::copy(bank.samples.begin(), bank.samples.end(),
+            image.begin() + static_cast<std::ptrdiff_t>(samplesAt + kZeroMarker));
+
+  // 2. the records, then the rest of the window zeroed.
+  for (std::size_t p = 0; p < records.size(); ++p) {
+    const AkaoArticulation& art = *records[p];
+    writeArticulationRecord(image, tableAt + p * kArtSize, art, shiftAddress(art.spuStart),
+                            shiftAddress(art.spuLoop));
+  }
+  const std::size_t windowEnd =
+      std::min<std::size_t>(tableAt + kMaxRecordsInTable * kArtSize, image.size());
+  std::fill(image.begin() + static_cast<std::ptrdiff_t>(tableAt + records.size() * kArtSize),
+            image.begin() + static_cast<std::ptrdiff_t>(windowEnd), std::uint8_t{0});
+
+  if (out != nullptr) {
+    out->sampleImageOffset = static_cast<std::uint32_t>(samplesAt + kZeroMarker);
+    out->sampleBytes = bank.samples.size();
+    out->recordsWritten = records.size();
+    out->spuDest = newBase;
+    out->tableImageOffset = static_cast<std::uint32_t>(tableAt);
+  }
+  return true;
 }
 
 }  // namespace akseq::play

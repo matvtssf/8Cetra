@@ -315,6 +315,71 @@ int EncodeReport::eventCoveragePercent() const noexcept {
   return static_cast<int>((100 * eventBytes) / total);
 }
 
+void layoutImageLessSequence(Sequence& seq) {
+  // THE TRACK BITMASK IS THE TRACK COUNT, and an imported NES model never sets it. `encode` writes
+  // `seq.trackBits` into the header at 0x10 (akao_encode.cpp:187) and every consumer DERIVES the track
+  // count from it with `std::popcount`, skipping any candidate whose mask is empty (akao_seq.cpp:681-684).
+  // Left unset, the exported sequence declared ZERO tracks: the bytes were present, correctly placed and
+  // individually valid, and NO reader could find them - which is exactly the "NoSequence" the PSF export
+  // produced, and why this belongs here rather than with the caller.
+  seq.trackBits = 0;
+  for (std::size_t i = 0; i < seq.tracks.size(); ++i) {
+    seq.trackBits |= 1u << i;
+  }
+
+  // EVERY TRACK MUST END WITH THE AKAO TERMINATOR, byte 0xA0. Two things are true of an imported NES
+  // model and both leave a track unterminated: the landing records the ROM's own `$FF` in the End event's
+  // `opcode` for traceability (so the encoded byte is not 0xA0), and a track whose walk stopped at the
+  // song's cycle never sees `$FF` at all, so it has no End event. Either way the encoder wrote a stream
+  // that a reader walks straight past the sequence end with — measured as
+  // "TrackOutOfRange: track 1 ran past the sequence end at 1999", which is what the PSF export then
+  // produced once the track mask let the sequence be found at all.
+  for (Track& track : seq.tracks) {
+    if (track.events.empty() || track.events.back().category != Category::End) {
+      Event end;
+      end.category = Category::End;
+      end.mnemonic = "End";
+      end.opcode = 0xA0;
+      end.operandBytes = 0;
+      track.events.push_back(end);
+    } else {
+      track.events.back().opcode = 0xA0;
+      track.events.back().operandBytes = 0;
+    }
+  }
+
+  const std::uint32_t tableBytes =
+      static_cast<std::uint32_t>(seq.tracks.size()) * kTrackPointerSize;
+  std::uint32_t cursor = kTrackPointerTable + tableBytes;
+  std::vector<std::vector<std::uint32_t>> byteOffsetOfEvent;
+  byteOffsetOfEvent.reserve(seq.tracks.size());
+  for (Track& track : seq.tracks) {
+    std::vector<std::uint32_t> map;
+    map.reserve(track.events.size());
+    track.offset = cursor;
+    for (Event& event : track.events) {
+      map.push_back(cursor);
+      event.offset = cursor;
+      cursor += 1u + static_cast<std::uint32_t>(event.operandBytes);
+    }
+    byteOffsetOfEvent.push_back(std::move(map));
+  }
+  seq.length = cursor;
+  seq.size = static_cast<std::uint16_t>(cursor >= 0x10 ? cursor - 0x10 : 0);
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    Track& track = seq.tracks[t];
+    const std::vector<std::uint32_t>& map = byteOffsetOfEvent[t];
+    if (track.loopPoint < map.size()) track.loopPoint = map[track.loopPoint];
+    if (track.loopEnd < map.size()) track.loopEnd = map[track.loopEnd];
+    for (Event& event : track.events) {
+      if ((event.category == Category::Loop || event.category == Category::Jump) &&
+          event.target < map.size()) {
+        event.target = map[event.target];
+      }
+    }
+  }
+}
+
 Result<std::vector<std::uint8_t>> encode(const Sequence& seq, EncodeReport* report) {
   auto g = geometry(seq);
   if (!g.ok()) return fail<std::vector<std::uint8_t>>(g.error.code, g.error.detail, g.error.offset);

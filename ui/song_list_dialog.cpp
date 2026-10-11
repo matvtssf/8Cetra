@@ -11,9 +11,11 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <string>
 #include <string_view>
@@ -31,24 +33,45 @@ QString formatTime(double seconds) {
   return QStringLiteral("%1:%2").arg(total / 60).arg(total % 60, 2, 10, QLatin1Char('0'));
 }
 
-// One INFO ROW: a caption above its value, the readout shape every pane here uses. Both labels are
+// One INFO ROW: a caption and its value, the readout shape every pane here uses. Both labels are
 // returned because a row can be hidden for the mode that has nothing to say (a ROM song has no folder,
-// a folder file has no ROM offset). A pair, not the class's own InfoRow: a free function cannot name a
-// private nested type.
-std::pair<QLabel*, QLabel*> addInfoRow(QVBoxLayout* column, std::string_view captionKey) {
-  auto* caption = new QLabel(QString::fromStdString(akseq::loc::tr(captionKey)));
-  caption->setObjectName(QStringLiteral("songListCaption"));
-  caption->setWordWrap(true);
-  column->addWidget(caption);
+// a folder file has no ROM offset).
+std::pair<QLabel*, QLabel*> addInfoDetailRow(QVBoxLayout* column, std::string_view captionKey) {
+  auto* row = new QWidget();
+  auto* rowLayout = new QHBoxLayout(row);
+  rowLayout->setContentsMargins(0, 3, 0, 3);
+  rowLayout->setSpacing(8);
 
-  auto* value = new QLabel();
+  auto* caption = new QLabel(QString::fromStdString(akseq::loc::tr(captionKey)), row);
+  caption->setObjectName(QStringLiteral("songListCaption"));
+  rowLayout->addWidget(caption);
+
+  auto* value = new QLabel(row);
   value->setObjectName(QStringLiteral("songListValue"));
-  value->setWordWrap(true);
-  // Selectable, for the same reason the Song panel's readouts are: a title or an offset is something
-  // the user may want to copy, and a readout that cannot be copied is a screenshot.
   value->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  column->addWidget(value);
-  column->addSpacing(6);
+  rowLayout->addWidget(value, 1, Qt::AlignRight);
+
+  column->addWidget(row);
+  return {caption, value};
+}
+
+std::pair<QLabel*, QLabel*> addInfoTile(QHBoxLayout* rowLayout, std::string_view captionKey, const char* tileName) {
+  auto* tile = new QFrame();
+  tile->setObjectName(QString::fromLatin1(tileName));
+  auto* tileLayout = new QVBoxLayout(tile);
+  tileLayout->setContentsMargins(10, 8, 10, 8);
+  tileLayout->setSpacing(2);
+
+  auto* caption = new QLabel(QString::fromStdString(akseq::loc::tr(captionKey)), tile);
+  caption->setObjectName(QStringLiteral("songListTileCaption"));
+  tileLayout->addWidget(caption);
+
+  auto* value = new QLabel(tile);
+  value->setObjectName(QStringLiteral("songListTileValue"));
+  value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  tileLayout->addWidget(value);
+
+  rowLayout->addWidget(tile, 1);
   return {caption, value};
 }
 
@@ -58,27 +81,42 @@ std::pair<QLabel*, QLabel*> addInfoRow(QVBoxLayout* column, std::string_view cap
 
 SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
     : QDialog(parent), theme_(theme), mode_(mode) {
-  // Built fresh for every opening (see the header): the words are resolved once, here, and no
-  // retranslate path exists because the dialog does not outlive the action that opened it.
   setWindowTitle(QString::fromStdString(akseq::loc::tr("songlist.title")));
-  // WIDER THAN TALL, and that is the point of moving the list out of the Songs tab: a landscape
-  // dialog has room for the list AND its facts side by side, which a 220px tab column never did.
-  resize(880, 520);
-  setMinimumSize(720, 440);
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  resize(920, 560);
+  setMinimumSize(780, 480);
 
   auto* column = new QVBoxLayout(this);
-  column->setContentsMargins(metrics::kPad, metrics::kPad, metrics::kPad, metrics::kPad);
-  column->setSpacing(metrics::kPadSmall);
+  column->setContentsMargins(18, 16, 18, 16);
+  column->setSpacing(12);
+
+  // Top Title Bar Row
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* dialogTitle = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.title")), this);
+  dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(dialogTitle);
+  topRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+
+  column->addLayout(topRow);
 
   auto* row = new QHBoxLayout();
-  row->setSpacing(metrics::kPad);
+  row->setSpacing(14);
 
   // ---- the list: one row per song, in the order the source gave -------------------------
   list_ = new QListWidget(this);
   list_->setObjectName(QStringLiteral("songListDialogList"));
   list_->setUniformItemSizes(true);
   list_->setFrameShape(QFrame::NoFrame);
-  list_->setFixedWidth(300);
+  list_->setFixedWidth(340);
   row->addWidget(list_);
 
   // ---- the info column: what the selection is -------------------------------------------
@@ -86,8 +124,8 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   infoPane->setObjectName(QStringLiteral("songListInfo"));
   infoPane->setFrameShape(QFrame::NoFrame);
   auto* infoColumn = new QVBoxLayout(infoPane);
-  infoColumn->setContentsMargins(12, 10, 12, 10);
-  infoColumn->setSpacing(2);
+  infoColumn->setContentsMargins(16, 14, 16, 14);
+  infoColumn->setSpacing(10);
   buildInfoColumn(infoColumn);
   infoColumn->addStretch(1);
   row->addWidget(infoPane, 1);
@@ -101,18 +139,15 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
   buttons->addWidget(cancel);
   auto* acceptButton = new QPushButton(QString::fromStdString(akseq::loc::tr("action.open")), this);
+  acceptButton->setObjectName(QStringLiteral("primaryButton"));
   acceptButton->setDefault(true);
   connect(acceptButton, &QPushButton::clicked, this, &QDialog::accept);
   buttons->addWidget(acceptButton);
   column->addLayout(buttons);
 
-  // THE SELECTION DRIVES THE COLUMN. `itemActivated` is the double-click / Enter path, which accepts
-  // directly — the same verb the Open button performs.
   connect(list_, &QListWidget::currentRowChanged, this, &SongListDialog::onRowChanged);
   connect(list_, &QListWidget::itemActivated, this, [this](QListWidgetItem*) { accept(); });
 
-  // THE DEBOUNCE. One timer, restarted by every selection: it fires only when the selection has been
-  // still for 250 ms, so arrowing through the folder reads nothing until the user pauses on a file.
   parseTimer_ = new QTimer(this);
   parseTimer_->setSingleShot(true);
   parseTimer_->setInterval(250);
@@ -120,68 +155,131 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
 
   setStyleSheet(QStringLiteral(
                     "QDialog { background: %1; color: %2; }"
-                    "QLabel#songListCaption { color: %3; font-size: 11px; }"
-                    "QLabel#songListValue { color: %2; }"
-                    "QLabel#songListHint { color: %4; }"
-                    "QFrame#songListInfo { background: %5; border: 1px solid %6; border-radius: %7px; }"
-                    "QListWidget#songListDialogList { background: %5; color: %2; }"
-                    "QListWidget#songListDialogList::item { padding: 3px 6px; }"
-                    "QListWidget#songListDialogList::item:selected { background: %8; color: %2; }"
-                    "QPushButton { background: %9; color: %2; border: 1px solid %6;"
-                    " border-radius: %7px; padding: 4px 14px; }"
-                    "QPushButton:hover { background: %10; }"
-                    "QPushButton:default { border: 1px solid %11; }")
-                    .arg(theme_.panelBg.name())
-                    .arg(theme_.textPrimary.name())
-                    .arg(theme_.textDim.name())
-                    .arg(theme_.textFaint.name())
-                    .arg(theme_.paneBg.name())
-                    .arg(theme_.border.name())
-                    .arg(metrics::kRadius)
-                    .arg(theme_.accent.name())
-                    .arg(theme_.controlBg.name())
-                    .arg(theme_.controlBgHover.name())
-                    .arg(theme_.accentHover.name()));
+                    "QLabel { background: transparent; }"
+                    "QLabel#songListCaption { color: %3; font-size: 11px; font-weight: bold; text-transform: uppercase; }"
+                    "QLabel#songListValue { color: %2; font-size: 12px; font-family: monospace; font-weight: 600; }"
+                    "QLabel#songListHeroTitle { color: %2; font-size: 16px; font-weight: bold; }"
+                    "QLabel#songListHeroSub { color: %3; font-size: 11px; font-family: monospace; }"
+                    "QLabel#songListTileCaption { color: %3; font-size: 10px; font-weight: bold; text-transform: uppercase; }"
+                    "QLabel#songListTileValue { color: %2; font-size: 15px; font-weight: bold; font-family: monospace; }"
+                    "QLabel#songListHint { color: %4; font-size: 12px; padding: 12px; }"
+                    "QFrame#songListInfo { background: %5; border: 1px solid %6; border-radius: 3px; }"
+                    "QFrame#songListHero { background: %1; border: 1px solid %6; border-radius: 3px; padding: 12px 14px; }"
+                    "QFrame#songListTileContainer { background: transparent; }"
+                    "QFrame[objectName^=\"songListTile_\"] { background: %1; border: 1px solid %6; border-radius: 2px; }"
+                    "QFrame#songListDetails { background: %1; border: 1px solid %6; border-radius: 3px; padding: 10px 14px; }"
+                    "QListWidget#songListDialogList { background: %1; color: %2; border: 1px solid %6; border-radius: 3px; }"
+                    "QListWidget#songListDialogList::item { padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.03); }"
+                    "QListWidget#songListDialogList::item:selected { background: %7; color: #ffffff; }"
+                    "QListWidget#songListDialogList::item:hover { background: %9; }"
+                    "QPushButton { background: %10; color: %2; border: 1px solid %6;"
+                    " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; }"
+                    "QPushButton:hover { background: %7; border-color: %8; color: #ffffff; }"
+                    "QPushButton#primaryButton, QPushButton:default { background: %8; color: #ffffff; border: 1px solid %8; }"
+                    "QPushButton#primaryButton:hover, QPushButton:default:hover { background: %11; border-color: %11; }")
+                    .arg(theme_.paneBg.name())           // %1
+                    .arg(theme_.textPrimary.name())      // %2
+                    .arg(theme_.textDim.name())          // %3
+                    .arg(theme_.textFaint.name())        // %4
+                    .arg(theme_.panelBg.name())          // %5
+                    .arg(theme_.border.name())           // %6
+                    .arg(theme_.controlBgHover.name())   // %7
+                    .arg(theme_.accent.name())           // %8
+                    .arg(theme_.panelAltBg.name())       // %9
+                    .arg(theme_.controlBg.name())        // %10
+                    .arg(theme_.accentHover.name()));    // %11
 }
 
 void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
-  // The hint leads: with a selection the rows below answer "what is this", and before one the column
-  // says what it is for rather than showing twelve empty rows.
   hint_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.hint")), this);
   hint_->setObjectName(QStringLiteral("songListHint"));
   hint_->setWordWrap(true);
   column->addWidget(hint_);
-  column->addSpacing(6);
 
-  const auto title = addInfoRow(column, "song.title");
-  infoRow(Field::Title) = {title.first, title.second};
-  const auto file = addInfoRow(column, "song.filename");
-  infoRow(Field::File) = {file.first, file.second};
-  const auto folder = addInfoRow(column, "songlist.folder");
-  infoRow(Field::Folder) = {folder.first, folder.second};
-  const auto game = addInfoRow(column, "songlist.game");
-  infoRow(Field::Game) = {game.first, game.second};
-  const auto driver = addInfoRow(column, "driver.label");
-  infoRow(Field::Driver) = {driver.first, driver.second};
-  const auto akao = addInfoRow(column, "songlist.akao");
-  infoRow(Field::Akao) = {akao.first, akao.second};
-  const auto tracks = addInfoRow(column, "driver.score.tracks");
-  infoRow(Field::Tracks) = {tracks.first, tracks.second};
-  const auto channels = addInfoRow(column, "driver.score.channels");
-  infoRow(Field::Channels) = {channels.first, channels.second};
-  const auto length = addInfoRow(column, "songlist.length");
+  // 1. Hero Card: Title & File / Game
+  auto* heroCard = new QFrame(this);
+  heroCard->setObjectName(QStringLiteral("songListHero"));
+  auto* heroLayout = new QVBoxLayout(heroCard);
+  heroLayout->setContentsMargins(12, 10, 12, 10);
+  heroLayout->setSpacing(4);
+
+  auto* titleVal = new QLabel(heroCard);
+  titleVal->setObjectName(QStringLiteral("songListHeroTitle"));
+  titleVal->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  auto* titleCap = new QLabel(heroCard);
+  titleCap->setVisible(false);  // Title is prominent header
+  heroLayout->addWidget(titleVal);
+  infoRow(Field::Title) = {titleCap, titleVal};
+
+  auto* fileVal = new QLabel(heroCard);
+  fileVal->setObjectName(QStringLiteral("songListHeroSub"));
+  fileVal->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  auto* fileCap = new QLabel(heroCard);
+  fileCap->setVisible(false);
+  heroLayout->addWidget(fileVal);
+  infoRow(Field::File) = {fileCap, fileVal};
+
+  auto* gameVal = new QLabel(heroCard);
+  gameVal->setObjectName(QStringLiteral("songListHeroSub"));
+  gameVal->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  auto* gameCap = new QLabel(heroCard);
+  gameCap->setVisible(false);
+  heroLayout->addWidget(gameVal);
+  infoRow(Field::Game) = {gameCap, gameVal};
+
+  column->addWidget(heroCard);
+
+  // 2. Mini KPI Stat Tiles (Length, Tempo, Tracks, Channels)
+  auto* tileContainer = new QFrame(this);
+  tileContainer->setObjectName(QStringLiteral("songListTileContainer"));
+  auto* tileRow = new QHBoxLayout(tileContainer);
+  tileRow->setContentsMargins(0, 0, 0, 0);
+  tileRow->setSpacing(8);
+
+  const auto length = addInfoTile(tileRow, "songlist.length", "songListTile_length");
   infoRow(Field::Length) = {length.first, length.second};
-  const auto tempo = addInfoRow(column, "songlist.tempo");
+  const auto tempo = addInfoTile(tileRow, "songlist.tempo", "songListTile_tempo");
   infoRow(Field::Tempo) = {tempo.first, tempo.second};
-  const auto offset = addInfoRow(column, "songlist.offset");
+  const auto tracks = addInfoTile(tileRow, "driver.score.tracks", "songListTile_tracks");
+  infoRow(Field::Tracks) = {tracks.first, tracks.second};
+  const auto channels = addInfoTile(tileRow, "driver.score.channels", "songListTile_channels");
+  infoRow(Field::Channels) = {channels.first, channels.second};
+
+  column->addWidget(tileContainer);
+
+  // 3. Details Card (Driver, Akao, Folder, Offset, Bytes)
+  auto* detailsCard = new QFrame(this);
+  detailsCard->setObjectName(QStringLiteral("songListDetails"));
+  auto* detailsLayout = new QVBoxLayout(detailsCard);
+  detailsLayout->setContentsMargins(12, 10, 12, 10);
+  detailsLayout->setSpacing(6);
+
+  const auto driver = addInfoDetailRow(detailsLayout, "driver.label");
+  infoRow(Field::Driver) = {driver.first, driver.second};
+  const auto akao = addInfoDetailRow(detailsLayout, "songlist.akao");
+  infoRow(Field::Akao) = {akao.first, akao.second};
+  const auto folder = addInfoDetailRow(detailsLayout, "songlist.folder");
+  infoRow(Field::Folder) = {folder.first, folder.second};
+  const auto offset = addInfoDetailRow(detailsLayout, "songlist.offset");
   infoRow(Field::Offset) = {offset.first, offset.second};
-  const auto bytes = addInfoRow(column, "songlist.bytes");
+  const auto bytes = addInfoDetailRow(detailsLayout, "songlist.bytes");
   infoRow(Field::Bytes) = {bytes.first, bytes.second};
+
+  column->addWidget(detailsCard);
 }
 
 void SongListDialog::setRowVisible(Field field, bool visible) {
-  rows_[static_cast<std::size_t>(field)].caption->setVisible(visible);
-  rows_[static_cast<std::size_t>(field)].value->setVisible(visible);
+  auto& row = rows_[static_cast<std::size_t>(field)];
+  if (row.caption != nullptr) {
+    row.caption->setVisible(visible);
+    if (row.caption->parentWidget() != nullptr &&
+        row.caption->parentWidget()->objectName().startsWith(QStringLiteral("songListTile_"))) {
+      row.caption->parentWidget()->setVisible(visible);
+    }
+  }
+  if (row.value != nullptr) {
+    row.value->setVisible(visible);
+  }
 }
 
 void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow) {
@@ -240,12 +338,79 @@ void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongE
 
 int SongListDialog::selectedRow() const { return list_ == nullptr ? -1 : list_->currentRow(); }
 
+void SongListDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+
+void SongListDialog::setNesSongs(const std::vector<std::string>& titles, const std::string& driverId,
+                                 int currentRow) {
+  mode_ = Mode::Nes;
+  nesTitles_ = titles;
+  nesDriverId_ = driverId;
+  list_->clear();
+  for (std::size_t i = 0; i < titles.size(); ++i) {
+    // A row the research table does not reach says so: an unnamed row is honest, an invented title is
+    // not (docs/41 — the ROM stores no names, so every title here is an assignment).
+    const QString title = titles[i].empty() ? QStringLiteral("(unnamed)")
+                                            : QString::fromStdString(titles[i]);
+    const QString label = QStringLiteral("%1: %2").arg(static_cast<int>(i), 2, 10, QChar('0')).arg(title);
+    auto* item = new QListWidgetItem(label, list_);
+    item->setData(Qt::UserRole, static_cast<int>(i));
+  }
+  // A song inside a card has no folder, no tag length, no tempo in BPM and no file offset: the rows
+  // that answer those are hidden rather than left blank.
+  setRowVisible(Field::Folder, false);
+  setRowVisible(Field::Length, false);
+  setRowVisible(Field::Tempo, false);
+  setRowVisible(Field::Offset, false);
+  setRowVisible(Field::Bytes, false);
+  setRowVisible(Field::Game, true);
+  setRowVisible(Field::Channels, true);
+  const int row =
+      (currentRow >= 0 && currentRow < list_->count()) ? currentRow : (list_->count() > 0 ? 0 : -1);
+  // CLEAR BEFORE the selection — the same order the other two setters use.
+  clearInfo();
+  if (row >= 0) list_->setCurrentRow(row);
+}
+
 void SongListDialog::onRowChanged(int row) {
   if (row < 0) {
     clearInfo();
     return;
   }
   hint_->setVisible(false);
+
+  if (mode_ == Mode::Nes) {
+    // Everything a NES song can say comes from the research table and the registry: the card holds no
+    // titles and no per-song metadata, which is why docs/41 exists at all.
+    lastParsedRow_ = row;
+    if (row >= static_cast<int>(nesTitles_.size())) return;
+    infoRow(Field::Title)
+        .value->setText(nesTitles_[static_cast<std::size_t>(row)].empty()
+                            ? QStringLiteral("(unnamed)")
+                            : QString::fromStdString(nesTitles_[static_cast<std::size_t>(row)]));
+    infoRow(Field::File).value->setText(QString());
+    const auto* driver = akseq::config::driverById(nesDriverId_);
+    infoRow(Field::Game)
+        .value->setText(driver != nullptr
+                            ? QString::fromStdString(akseq::loc::tr(driver->title))
+                            : QString::fromStdString(nesDriverId_));
+    if (driver != nullptr) {
+      infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
+      // The hardware designation, untranslated like "SNES AKAO V1": this is the 2A03, and the game's
+      // music system rather than an AKAO version.
+      infoRow(Field::Akao).value->setText(QStringLiteral("NES 2A03"));
+      infoRow(Field::Tracks).value->setText(QString::number(driver->budget.maxTracks));
+      infoRow(Field::Channels)
+          .value->setText(QStringLiteral("%1").arg(driver->budget.channels));
+    }
+    return;
+  }
 
   if (mode_ == Mode::Rom) {
     lastParsedRow_ = row;

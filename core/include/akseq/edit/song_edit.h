@@ -47,6 +47,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <utility>
@@ -349,6 +350,19 @@ struct ExportReport {
   bool programRecompressed = true;
 };
 
+// A CALLER-SUPPLIED REWRITE OF THE EXPORTED IMAGE, applied after the edited sequence has been patched
+// into the flattened image and before the container is written.
+//
+// WHY IT EXISTS. One export cannot be expressed inside this file: replacing the SAMPLE BANK - the FF4
+// import's "Replace Soundbank" - needs `akseq::play::AkaoBank` and the bank layout, and `edit` must not
+// depend on `play` (the chip layer is optional, so a dependency here would break `AKSEQ_NO_CHIP`
+// builds). The caller owns that knowledge; this is the seam it comes through.
+//
+// A rewrite forces the SELF-CONTAINED container, because a replaced bank lives in the merged program:
+// an overlay that still names its `.psflib` would have the library's own bank overlaid back on top.
+// Return false with a reason to abort the export; the reason reaches the user.
+using ImageRewrite = std::function<bool(std::vector<std::uint8_t>& image, std::string* error)>;
+
 // Re-encode `edited` and write a new PSF built from `sourcePath`'s container.
 //
 // `flattened` must be the flattened program the edited sequence was decoded from, so the overlay
@@ -366,6 +380,7 @@ struct ExportReport {
                                               const Sequence& edited,
                                               std::span<const std::uint8_t> flattened,
                                               const std::filesystem::path& outPath,
-                                              std::span<const Shift> shifts = {});
+                                              std::span<const Shift> shifts = {},
+                                              const ImageRewrite& rewriteImage = {});
 
 }  // namespace akseq::edit

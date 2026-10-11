@@ -1,0 +1,84 @@
+// The model → target codec for an imported NES song — docs/40 §3's second hub commitment:
+// "playback goes model → existing player, and any target emission is a separate model→target codec
+// with tallies".
+//
+// =============================================================================
+// WHY A CODEC AND NOT A PLAYER CHANGE
+// =============================================================================
+//
+// A landed NES sequence (`nes_hub.h`) carries the 2A03's SOURCE bytes in `Event::opcode` and is
+// marked `SourceDriver::Nes`, because the model's first commitment is that an import never lands in
+// target opcodes. The player, the editor and the encoder all read AKAO opcodes. So the bridge is
+// this: turn the landed model into an AKAO sequence, once, explicitly, with every fact that could
+// not cross written into a tally — instead of teaching the player a second opcode set.
+//
+// The AKAO side is the real VERSION_1_0 vocabulary (`akao_seq.cpp`'s own table):
+//
+//   * notes are bytes 0x00-0x83 = `pitchClass * 11 + deltaIndex`, ties 0x84-0x8E and rests
+//     0x8F-0x99 share the same 11-entry delta table
+//     (`kDeltaTimeTable = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4}`);
+//   * `0xA0` End, `0xA1` ProgramChange, `0xA3` Volume, `0xA5` Octave, `0xA8` Expression,
+//     `0xAC` NoiseClock, `0xC4`/`0xC5` NoiseOn/Off, `0xC8` LoopStart, `0xC9` LoopUntil (operand 0
+//     means 256 passes), `0xE8` Tempo (2 operands), `0xEE` Jump.
+//
+// A NES note sounds its WHOLE written span (there is no driver-side cut), so the conversion emits
+// `0xCC SlurOn` once per track and gives every note its full duration; the AKAO per-note "delta - 2"
+// cut would otherwise notch every note in the song.
+//
+// WHAT THE TALLY SAYS, and why it is not an apology: what the two engines cannot share — the odd-pass
+// `LoopBreak` (docs/39 §6.3: "FF3's `FD` odd-break has no AKAO counterpart"), a resolved branch (an
+// AKAO Jump names an ENCODED offset the encoder, not this codec, produces), the percussion record,
+// the per-instrument program numbers, the noise clock's 14 codes against the SPU's 5 rates, and any
+// span the delta table cannot sum to exactly.
+
+#pragma once
+
+#include "akseq/codec/akao/akao_seq.h"
+
+#include <string>
+#include <vector>
+
+namespace akseq::codec::nes {
+
+struct NesTargetTally {
+  int tracks = 0;
+  int notes = 0;
+  int rests = 0;
+  int ties = 0;                 // extra tie bytes, because the span exceeded one delta entry
+  int octaveChanges = 0;
+  int tempoEvents = 0;
+  int volumeEvents = 0;
+  int programChanges = 0;
+  int noiseOn = 0;
+  int noiseOff = 0;
+  int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates
+  int loopStarts = 0;
+  int loopUntils = 0;
+  int infiniteLoopsAs256 = 0;   // an unbounded NES loop becomes 0xC9 with operand 0 (256 passes)
+  int percussionNotes = 0;
+  int foldedStateEvents = 0;    // NES writes whose effect the articulation/bank absorbs
+  int ticksNotRepresentable = 0;
+  std::vector<std::string> losses;
+
+  [[nodiscard]] int totalLosses() const { return static_cast<int>(losses.size()); }
+};
+
+struct NesTargetSong {
+  akseq::codec::akao::Sequence sequence;  // driver = Akao: this one the player understands
+  NesTargetTally tally;
+};
+
+// Convert a landed NES sequence (driver = Nes) into the AKAO sequence the existing player,
+// encoder and editor already consume. A sequence that is not `SourceDriver::Nes` is returned with a
+// diagnostic and unchanged events, so a caller cannot accidentally double-convert.
+[[nodiscard]] NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence);
+
+// THE NOISE CALIBRATION, exposed so it can be tested without a song in the way. `nesNoiseHz` is the
+// 2A03's LFSR rate for a period code, `spuNoiseClockFor` the SPUCNT clock (bits 8..13) whose rate is
+// nearest in log frequency - the SPU's sixteen rates are an OCTAVE apart, so this is as close as the
+// shared generator can come - and `spuNoiseErrorCents` is the residual that remains.
+[[nodiscard]] double nesNoiseHz(int periodCode);
+[[nodiscard]] std::uint8_t spuNoiseClockFor(int periodCode);
+[[nodiscard]] double spuNoiseErrorCents(int periodCode);
+
+}  // namespace akseq::codec::nes

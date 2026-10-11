@@ -127,6 +127,17 @@ struct Diff {
 // The "uncovered" failure is the expected outcome for real FF7 data today, and the error detail
 // names the first unclaimed byte. Use `measure()` then `encodePreservingSource()` to re-emit such
 // a sequence byte-exactly while keeping the gap visible.
+// GIVE A MODEL WITH NO BYTE IMAGE AN IMAGE, so it can be encoded at all.
+//
+// The NES import lands a model (docs/40): its events carry AKAO opcodes and their operands, but there is
+// no source image, so `Sequence::size`, `Sequence::length`, every `Track::offset` and every
+// `Event::offset` are zero — and `geometry()` refuses that with "size field (0) implies a length of 16,
+// but the sequence records 0", which is exactly what `--export-psf` printed for every imported NES song.
+// This lays the events out sequentially (one byte for the opcode plus `operandBytes`, the pointer table at
+// the front) and converts the model's INDEX-valued loop bookkeeping (`Track::loopPoint`/`loopEnd`, and a
+// Loop/Jump event's `target`) to the BYTE offsets the encoder and the player compare against.
+void layoutImageLessSequence(Sequence& seq);
+
 [[nodiscard]] Result<std::vector<std::uint8_t>> encode(const Sequence& seq,
                                                        EncodeReport* report = nullptr);
 

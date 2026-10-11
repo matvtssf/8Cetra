@@ -2850,3 +2850,862 @@ transport ribbon inspected. `--mml-spans` still exits 1 on the **pre-existing** 
 spans that this file already records, unchanged by this round. `tools/verify_checks.ps1` runs the whole battery
 as one command.
 
+
+### 17.9.58 The FF4 vibrato is implemented from the measurements
+
+The research round (docs/24 sections 12-13, docs/32, docs/31 - all written by the team this session) ended
+with four proposals marked NOT APPLIED. One is now implemented, and two are deliberately still not, for a
+reason the round itself established: a proposal built on an inference is not ready to ship.
+
+**APPLIED - THE VIBRATO SHAPE AND RATE** (`core/src/codec/snes/akao_snes_v1.cpp`, the `case 0xD8:` handler).
+The hardware says FF4's vibrato is UNIPOLAR (its accumulator never goes negative across the 14 modulating
+voices; 47/47 steady segments have nothing below the note's own pre-modulation pitch) and rides +D/2 above
+the note on average, with a rate law of `107/(operand2>>1)` Hz. FF7's shape tables make shape 0 bipolar and
+shape 2 unipolar positive, so the converter now emits **shape 2**, which supplies the polarity AND the +D/2
+mean AND halves the peak-to-peak to the measured hardware depth (20.34 -> 10.17 cents at depth 20, against
+the hardware's 10.07-10.59) - which is why the depth operand passes through unchanged and the "apply a 0.5
+depth scale too" proposal was REFUTED and is not applied. The rate goes through a new
+`ff7VibratoCodeForFf4Rate`, which picks the nearest FF7 integer code BY RATIO: r = 50 wants 1.46 and the
+shipped codes bracket it at -27% (code 2) and +46% (code 1), so code 2 is chosen. The residual is an
+irreducible loss of this pair (FF7's rate is one byte) and is tallied rather than hidden.
+
+Measured end to end over the 67-song set: **215 `0xB4` events, all with shape 2, rate codes {1, 2}** - no
+raw-operand pass-through survives - checked by `tests/ff4_import.cpp` section [5], which fails if the
+mapping is reverted. ctest 47/47.
+
+**NOT APPLIED, WITH THE REASON ON THE RECORD.** (1) `player.cpp:1251` and `:1267` use their rate operands
+as LITERAL Hz while the vibrato beside them divides - the two paths disagree, and the measurement says the
+vibrato form is right (FF7's law is `6.53 +- 0.02/code`, measured on the PSX side). They are left alone
+because what FF7's OWN tremolo and pan rates mean has never been measured: "fixing" them on the inference
+would change native FF7 playback, and the round's own rule is that an unmeasured convention does not get
+shipped. The measurement that would settle it is named in docs/32 section 7. (2) The tremolo SHAPE is left
+at 0 for the same reason: FF4's tremolo is measured to DIP (its output register is multiplied into the
+volume, so it can only attenuate) but which FF7 volume shape produces a dip rather than a boost is
+unmeasured, and guessing would be worse than leaving the known-bipolar form in place.
+
+### 17.9.59 The tree was found non-compiling: an in-flight NES/FF1 file wired into `akseq_core`
+
+**RECORDED BLOCKER — and it was resolved by the file's own owner before anyone else touched it.** At the start of the
+mapping-modal round `ninja -C build-ui` failed for every task in the session. `core/src/codec/nes/nes_ff1.cpp`
+(untracked, the NES/FF1 round's file — `docs/35`–`docs/40`, `FF123NES/`) is listed in `akseq_core` by an uncommitted
+one-line edit to `core/CMakeLists.txt`, and it did not compile under MSVC 14.51.36231:
+
+```
+core/src/codec/nes/nes_ff1.cpp(114): error C3445: copy-list-initialization of 'std::span<const uint16_t,48>' cannot use an explicit constructor
+core/src/codec/nes/nes_ff1.cpp(118): error C3445: ... 'std::span<const uint8_t,96>' ...
+core/src/codec/nes/nes_ff1.cpp(122): error C3445: ... 'std::span<const uint8_t,16>' ...
+core/src/codec/nes/nes_ff1.cpp(126): error C3445: ... 'std::span<const uint8_t,512>' ...
+core/src/codec/nes/nes_ff1.cpp(361): error C2440: 'return': cannot convert from 'akseq::codec::nes::Ff1Track' to 'akseq::base::Result<akseq::codec::nes::Ff1Track>'
+core/src/codec/nes/nes_ff1.cpp(388): error C2440: 'return': cannot convert from 'akseq::codec::nes::Ff1Song' to 'akseq::base::Result<akseq::codec::nes::Ff1Song>'
+```
+
+`akseq_core` would not build, so `akseq-qt` could not link and **no `ctest`, no selftest and no screenshot could be run
+by any task in the round**. The repair is six mechanical lines and nothing else — no restyling, no renaming — and it is
+recorded here because the same break would block the whole tree again:
+
+| line | before | after |
+| --- | --- | --- |
+| 114 | `return {kFf1NoteFreqs, kFf1FreqCount};` | `return std::span<const std::uint16_t, kFf1FreqCount>{kFf1NoteFreqs, kFf1FreqCount};` |
+| 118 | `return {kFf1TempoLengths, kFf1TempoTableCount * kFf1LengthCodeCount};` | `return std::span<const std::uint8_t, kFf1TempoTableCount * kFf1LengthCodeCount>{kFf1TempoLengths, kFf1TempoTableCount * kFf1LengthCodeCount};` |
+| 122 | `return {kFf1EnvSpeeds, kFf1EnvSpeedCount};` | `return std::span<const std::uint8_t, kFf1EnvSpeedCount>{kFf1EnvSpeeds, kFf1EnvSpeedCount};` |
+| 126 | `return {kFf1EnvPatterns, kFf1EnvPatternCount * kFf1EnvPatternSize};` | `return std::span<const std::uint8_t, kFf1EnvPatternCount * kFf1EnvPatternSize>{kFf1EnvPatterns, kFf1EnvPatternCount * kFf1EnvPatternSize};` |
+| 361 | `return track;` | `return Result<Ff1Track>{std::move(track), Error{}};` |
+| 388 | `return song;` | `return Result<Ff1Song>{std::move(song), Error{}};` |
+
+**HOW IT ACTUALLY RESOLVED, WITH THE TIMES.** The modal round reported the break instead of editing a file whose owner
+was mid-write: `nes_ff1.cpp` mtime 20:44:47, `nes_ff1.h` mtime 20:46:46 — 78 seconds before the first look — and a
+read-only recompile at 20:48:14 still showed all six errors with the mtimes unchanged. At **20:48:47 the owner rewrote
+`nes_ff1.cpp`** (17,962 → 18,287 bytes) with its own version of exactly these six fixes, after which a read-only
+recompile returned exit 0 and the tree built. **No one outside that round edited the file, and `core/CMakeLists.txt`
+was never touched** — the file belongs in the build; the wiring was not what broke. Its owner should still confirm the
+semantics are what it intended: at that moment its own `nes_ff1` test was failing 8 of 107 checks (envelope tables and
+walk lengths), and by the end of this round that test passes.
+
+### 17.9.60 The FF4 mapping modal: two titled columns, uniform dropdowns, square play/stop buttons, a transpose box, and the two patches still NOT WIRED
+
+The user's report was that the FF4 import mapping modal (the one shown when an FF4 song is imported) looked wrong and
+could not be used to judge the mapping: it painted a darker panel than the app, its dropdowns each sized to their own
+text, it had no way to hear either side of the mapping, and it had no per-instrument transpose. All four are addressed
+in `ui/io_dialogs.cpp` / `.h`.
+
+**1. THE DARKER PANEL IS GONE, AND THE FIX IS CHECKED ON PIXELS.** A `QScrollArea`'s viewport is a plain `QWidget`, so
+it painted the palette's darkest surface (`#0e1015`) inside a dialog whose own surface is the theme's panel
+(`#191d25`) — the near-black band behind the rows, visible in the "before" screenshot at
+`scratch/ui_map_before/map.png`. Two rules are appended to `Theme::dialogStyleSheet()` **from the dialog, using theme
+tokens, not literals**: the area, its viewport and the widget inside it take `panelBg`, and the frame is removed. (Those
+two rules belong in `ui/theme.cpp`; they are in `io_dialogs.cpp` because this round owns that file and not the theme.)
+The layout report GRABS the viewport and compares the painted pixel with the theme colour: `viewport painted #191d25,
+theme panel #191d25`.
+
+**2. THE DROPDOWNS ARE ONE WIDTH.** The width is measured with `QFontMetrics` over every item of every combo — including
+the ` - closest match` suffix the dialog itself appends — plus the style's own arrow width and the stylesheet's padding,
+and every combo is pinned to it. Measured on the laid-out widgets: **22 rows, width 205..205 logical pixels**.
+
+**3. TWO COLUMNS, TITLED.** A grid with the instrument's own name in column 0, `Input` in column 1 and `Output` in
+column 2, the headers drawn in the theme's own bold font. The titles are catalogued (`map.column.input`,
+`map.column.output`), so a Japanese build reads 入力 / 出力 rather than English.
+
+**4. THE INPUT COLUMN:** a **square** play button (30x30, the transport's 30px width, with the transport's own look —
+the theme's rounded rect, hover/pressed surfaces and the 18px `transportIcon` glyph, re-implemented here because
+`TransportButton` is private to `ui/shell.cpp` and this round does not edit it), a `Transpose` value box with up/down
+buttons (range -24..+24, the user's two octaves), and the row's name. The button toggles to the transport's blue STOP
+square while it is sounding, and pressing it again stops. **THE SOURCE IS NOT RETUNED**: the transpose is applied to the
+transposed result, never to the input preview's key, because the user's reason for the control is that "a string sample
+from FF4 might be sampled at a higher octave than a string sample in FF7" — it changes where the notes are NAMED for the
+target.
+
+**5. THE OUTPUT COLUMN:** the FF7 dropdown, plus one square play button per row that plays the TRANSPOSED result — the
+selected output program at the key the notation now puts it on (middle C + the row's transpose). The transpose is read
+at press time, so the button always plays what the dialog would return.
+
+**6. SCROLLING, WITH THE PROJECT'S OWN BARS.** One `QScrollArea` with `widgetResizable`, exactly as
+`instrument_panel.cpp` and `mml_view.cpp` use, so the bars come from the single `QScrollBar` rule in the shell's
+stylesheet. The dialog is then sized from the widget that has to fit (`scrollWidget->minimumSizeHint()`) plus one
+scrollbar thickness: without that it opened ~12 logical pixels too narrow and a HORIZONTAL bar sat under a table that
+did fit — measured, and now `viewport 568 wide, content needs 568`, horizontal bar not needed.
+
+**THE PREVIEW ENGINE** is new and lives in `io_dialogs.cpp` (`ImportPreviewEngine`). It is deliberately the same SHAPE
+as `Playback::playAudition`: the whole note is rendered on the UI thread into a slot, the device thread only mixes that
+slot, and the slot is published under a mutex the callback TRY-LOCKS — a `Player` is never touched from the audio
+thread, which is the use-after-free class `app/audio/wasapi_output.cpp` records. The slot is LOOPED by the device
+cursor, so a short wavetable sounds for as long as the user needs, and a sustaining note's tail is cross-faded into its
+head so the wrap is seamless (a decayed one-shot is left alone, so its re-trigger keeps its attack). There is ONE slot,
+deliberately: pressing another row's button stops the one that was sounding rather than queueing behind it.
+
+**WHAT WAS VERIFIED, AND HOW.** `ninja -C build-ui` clean; **all 26 `ui/` translation units recompiled with the
+project's `/W4 /permissive- /utf-8` flags: zero warnings, zero errors** (log `scratch/ui_map_warnings.log`);
+`ctest --test-dir build-ui` **48/48** (the 47 the project names, plus the NES round's new `nes_ff1`); `--ui-strings`
+**45 of 45** in **both** `en` and `ja` over a **557-key** catalog. The modal now prints its own layout as NUMBERS under
+`AKSEQ_MAP_PREVIEW_DEMO`, so the claims above are checks rather than impressions:
+
+```
+map layout: dropdowns PASS uniform: 22 row(s), width 205..205
+map layout: play buttons PASS: 44 button(s), side 30..30, width==height yes
+map layout: clipping PASS: fixed heights fit their fonts
+map layout: transpose PASS: 22 box(es) for 22 row(s), range -24..+24
+map layout: columns PASS: input='Input' output='Output'
+map layout: scrollbars PASS: vertical shown, horizontal not needed (viewport 568 wide, content needs 568)
+map layout: scroll surface PASS: viewport painted #191d25, theme panel #191d25
+```
+
+Screenshots, opened and looked at: `scratch/ui_map_after/map.png` (the modal itself, 1202x948 device pixels at
+devicePixelRatio 2.00) and `scratch/ui_map_demo/map.png` (the same modal with `AKSEQ_MAP_PREVIEW_DEMO=3`, which presses
+the first rows' previews and finishes on the last row's OUTPUT with the transpose set to +12 — row #3's transpose box
+reads 12 and its OUTPUT button is the blue STOP square while every other button is a green PLAY triangle). The same run
+prints the render check that a screenshot cannot give: `row 1 INPUT key=60 peak=7212`, `row 2 INPUT key=60 peak=7641`,
+`row 3 OUTPUT transpose=+12 key=72 peak=8089` — a non-zero peak means the slot rendered audio, and the key says the
+transpose moved the OUTPUT and left the INPUT at its own pitch.
+
+**NOT VERIFIED HEADLESSLY, SAID PLAINLY.** No one can HEAR the preview from a script. What is established is that a
+press reaches the engine (three presses, three slots), that each slot rendered non-silent PCM (peaks 7212/7641/8089 of
+32767), that the device stream is opened through the project's own `akseq_audio` backend, and that the button's state
+changes are rendered (the blue STOP square in the second screenshot). What is NOT established is anything about the
+sound itself: that the loop point is inaudible on a real sustaining sample, that the six-second slot wraps without a
+click for every instrument, and that the WASAPI stream starts and stops cleanly on every press. A human listening to
+one imported song is still the only check for those.
+
+**TWO PATCHES ARE STILL NOT WIRED, AND THEY ARE IN FILES THIS ROUND DOES NOT OWN** (`ui/shell.cpp`, `ui/shell.h` — the
+other writer's files). Until they land:
+
+* **the INPUT column plays the Player's SYNTHETIC preview bank, not the FF4 BRR sample.** `ImportPreviewBanks` is a new
+  defaulted last constructor parameter, and `MainWindow::openSnesSong` (the `else` branch at ~5891 that `exec()`s the
+  modal) must pass it:
+
+  ```cpp
+  akseq::ui::ImportPreviewBanks preview;
+  preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);  // the INPUT column's sound
+  preview.ff7Bank = playback_.sharedBank();                                      // the OUTPUT column's bank
+  InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_, this,
+                                 snesKinds, preview);
+  ```
+
+  The output column already falls back honestly without it — the source sample moved by the transpose — but the thing
+  the user asked to hear is the FF4 sample, and it needs this one call site.
+
+* **the transpose is not carried from the dialog into the conversion.** `InstrumentMappingResult::transpose` and
+  `SnesConvertOptions::instrumentTransposeSemitones` both exist, and the converter applies the map to the emitted FF7
+  note key (keyed by the FF4 sample id the track's `0xDB` selected, applied only on the way out so the source's own
+  note keeps the source key), but nothing copies the dialog's value into the options yet. `ui/shell.h` needs
+  `std::map<int, int> rememberedSnesTranspose_;`, `ui/shell.cpp` needs `rememberedSnesTranspose_ = res.transpose;`
+  beside `rememberedSnesMapping_ = res.mapping;`, and `opts.instrumentTransposeSemitones = rememberedSnesTranspose_;`
+  beside `opts.instrumentMapping = rememberedSnesMapping_;`. The OPTIONAL third piece is to pass the same `preview`
+  struct to the `dialogForCheck("map")` branch so the screenshot path shows real samples.
+
+### 17.9.61 The FF4 round's four non-modal defects: the bank survives a reverb change, Hall is the conversion's reverb, the decay field is fitted to the measured GAIN law, and the modal's two patches are wired
+
+Four reports against an FF4 import with "Replace Soundbank" pressed. The mapping modal itself is 17.9.60 and was owned by
+another writer; this round owns `ui/shell.cpp` / `.h`, the converter, and the tests.
+
+**A. THE REPLACED BANK SURVIVED NOTHING.** *"When replacing soundbank, the music plays back, but the sample banks all
+disappear if I change the reverb mode in the Song Info tab."* The mechanism was in `applyModelChange`: a reverb change is a
+model change, every model change rebuilds the Player through `Playback::load`, and that call was made with NO bank
+override - so `AkaoBank::find` ran on the FF7 image and the imported FF4 bank was replaced by the FF7 one while the music
+kept playing. `Playback` already had the two accessors the fix needs (`bankWasOverridden()` / `sharedBank()`) and its own
+header says a re-load "must hand the override back"; nothing called them. The fix is those two lines, and the bank can only
+be handed back when the CURRENT load took the override path, so a bank that was FOUND is not misnamed "FF4 sample bank".
+
+**PINNED BY `--selftest-reverb-bank`**, a new flag that drives the SHIPPING handler: `onReverbPresetChange`'s confirmed
+path was split into `applyReverbPreset(chosen)`, which the dialog path and the check both call, so the check cannot pass
+while the user's path is broken. It prints the bank before and after and asserts the preset reached the header AND that
+`bankWasOverridden()` still holds. On the pre-fix build the "after" line reads the FF7 bank (93/99 articulations against
+the FF4 bank's 22), which is the failure; with no replaced bank loaded it reports FAIL rather than a free pass, because a
+check that cannot see the bug must not report success.
+
+**B. HALL IS THE CONVERSION'S REVERB.** The FF4 echo was mapped by nearest EXTENT, which for the 80 ms EDL every snapshot
+holds picked Half Echo (extent 79.9 ms, 0.1 ms off). `ff4EchoToPsx` now emits **Hall (type 4)** for every FF4 conversion
+at the user's request, and the nearest-extent answer is still COMPUTED and reported as
+`Ff4EchoMapping::nearestExtentType/Name/ErrorMs` so the replaced rule stays on the record. `psfinfo --ff4-echo` on The
+Prelude now reads:
+
+```
+echo delay 80 ms (EDL 5)  | reverbType 4 'Hall' - the FF4 conversion's HALL default
+                          |   Hall's extent 504.5 ms is 424.5 ms past the tap; its CLOSEST path
+                          |   to it is 95.2 ms (15.2 ms past)
+                          |   the nearest-extent rule would pick type 6 'Half Echo' (extent 79.9 ms, -0.1 ms)
+```
+
+**What the 80 ms tap / EFB 85 best matches in Hall**: the tap falls between Hall's 56.96 ms and 95.24 ms paths, so Hall's
+closest path is **95.2 ms (+15.2 ms)** - the numbers are measured from the preset table (`ff4ClosestHallPathMs`), not
+described. Hall's own span is 28.5..504.5 ms, so the tap sits inside it, which Half Echo's 1.8..79.9 ms span only just
+does. The DELAY/EXTENT residual is now +424.5 ms and is reported rather than minimised: Hall is chosen for the SHAPE (the
+FF4 echo is one tap plus a feedback of 85/127, a long diffuse tail) not for the delay. **The depth mapping needs no
+adjustment**: `0xEA` is a function of EVOL alone (70/127 -> 5644 of 10240), the preset is a header field, and the two do
+not interact.
+
+**C. THE PSX DECAY FIELD IS FITTED TO THE MEASURED GAIN LAW.** The user: *"strings are fading out faster than they
+should"*. `psxDecayRateForGainRate` was a calibrated span, `15 - gainRate*15/23`, anchored on listening evidence because
+docs/27 section 5.1 had no measured law. The hardware measurement (docs/24 section 12) makes that anchor wrong: the S-DSP
+GAIN law is 71.6 s to -60 dB at rate 3, 7.07 s at 13, 4.42 s at 15, 2.44 s at 17. The span gave rate 17 a PSX decay field
+of 4 - **5.0 ms**, off by ~490x - and rate 23 field 0 (0.2 ms against 0.66 s).
+
+The law is now a function (`play::ff4GainDecayToSilenceMs`, the DSP's own period table with a 256-period time constant:
+rate 3 = 70.7 s, 13 = 7.07 s, 15 = 4.42 s, 17 = 2.65 s, all within 9% of the anchors), the PSX side is measured per field
+with sustain level 0 - exactly what the emitted `0xB0 {field, 0}` asks for - and the shipped mapping is the argmin of the
+two. Both columns are printed by `tests/akao_bank_collections.cpp` section 13 and the mapping is asserted against them:
+
+```
+  field      0     1     2     3     4     5     6     7     8     9    10    11    12    13    14    15
+  ms       0.2   0.6   1.2   2.4   5.0   9.9  19.8  39.2  76.9   148   275   513  1026  2053  4106  8211
+  fitted: 15,15,15,15,15,15,15,15,15,15,15,15,15,15,14,14,14,13,13,13,12,12,12,11,11,11,10,10,10,9,8,7
+```
+
+**THE LIMIT THIS EXPOSES, SAID PLAINLY.** The PSX decay field's slowest value reaches 8.2 s to -60 dB, so FF4's strings
+(70.7 s) cannot be expressed by it: every GAIN rate up to 13 gets field 15. That is 2x the old choice for the strings
+(field 14, 4.1 s) and up to ~2500x slower for the fast rates (rate 23: 0.2 ms -> 513 ms; rate 17: 5.0 ms -> 2053 ms), but
+the remaining gap is a limit of the DECAY field. Closing it needs the note's second envelope stage - the PSX Sustain
+segment with its decreasing direction, whose 5-bit rate reaches far slower - which changes what the converter emits per
+note and was not attempted here.
+
+**C2. THE QUIET DBASS, MEASURED.** Numbers rather than a fader:
+* the transcoded dbass sample is **not quiet**: -8.2 dBFS RMS / 27843 peak, the SECOND loudest of all 22 instruments
+  (strings -12.6 dBFS, harp -19.4, timpani -18.5; measured from `psfinfo --ff4-bank <rom> --ff4-dump`'s `_spu.wav`
+  files, i.e. the PSX ADPCM decoded back);
+* the sequence's own level is not attenuating it: in Fight 1 (ROM 39) the dbass track's FF4 volume is **160/255 = 63%**,
+  the HIGHEST of the eight tracks (strings 71 = 28%), per docs/31 4.3;
+* there is no per-articulation volume to attenuate it: `buildFf4Bank` writes no volume, and all 22 articulations share
+  ONE envelope (`ff4AdsrFields`), so no per-instrument GAIN rate is read at all (docs/27 section 6).
+So the level path is clean and the two things left are (i) the per-note DECAY, which is what the fitted table above
+changes - if the dbass's GAIN rate is the driver's frequent 0xB1 (rate 17) the OLD mapping gave it a 5.0 ms decay, which
+is a click rather than a note - and (ii) its SPECTRUM: centroid 175 Hz with no energy above 500 Hz
+(`FF4SNES/instruments.json`), which small speakers cannot reproduce at any level. A human ear is the only way to separate
+those two; what is established is that neither the sample's level nor the sequence's volume is the cause.
+
+**D. THE MODAL'S TWO NOT-WIRED PATCHES ARE WIRED** (the items 17.9.60 left open in files it did not own):
+* `openSnesSong` now passes `ImportPreviewBanks` to the dialog - `ff4Bank` from `buildFf4BankForImport(romBytes_, {}, ...)`
+  (the same builder the load below calls), `ff7Bank` from `playback_.sharedBank()`, and `image` from `flattened_` so an
+  FF4 drum kit, whose samples live in the sequence overlay, can preview too. Before this the INPUT and OUTPUT buttons both
+  fell back to the Player's SYNTHETIC bank, which is the user's "I hear synthesised tones instead of the FF4 samples".
+* `rememberedSnesTranspose_` (new member) is set from `res.transpose` beside `rememberedSnesMapping_`, and
+  `opts.instrumentTransposeSemitones` is set from it beside `opts.instrumentMapping`, so the semitones the user sets
+  reach the converter instead of being read and dropped.
+* the optional third piece is done as well: `dialogForCheck("map")` passes the same struct, so the screenshot path shows
+  the real samples rather than the fallback.
+
+**VERIFICATION.** `tests/akao_bank_collections` **619 checks, 0 failures** (section 13 is new); `tests/ff4_import`
+**115 checks, 0 failures** (it pins the 0xDC programs, the vibrato shape and rate); `tests/test_akao_snes` **190762
+checks, 0 failed** (the decoder/converter, including the ROM-vs-SPC byte equality which holds because it runs with
+`deriveReverbFromEcho` off); `ui/shell.cpp` and `ui/main.cpp` compile clean under the project's `/W4`; `--selftest-ui`
+PASS; `--ui-strings` **45 of 45 in both `en` and `ja`**; the `gate_` tests **5/5**; `ctest --test-dir build-ui` **48 of
+49** — the one failure is `nes_ff2`, the other round's in-flight NES decoder (its five failures are in NES tie/goto
+handling and it references nothing in `codec/snes`, `play/akao_bank` or `ui/`), not this round's. `psfinfo --ff4-echo`
+prints the Hall reading above, and `ff4import` prints the emitted header:
+
+```
+ff4import: note  reverb header: type 4 'Hall' chosen for every FF4 conversion (the user's Hall default); its longest
+                 path is 504.5 ms and its closest path to the FF4 delay of 80.0 ms is 95.2 ms (15.2 ms past). The
+                 nearest-extent rule would have chosen type 6 'Half Echo' (extent 79.9 ms, -0.1 ms).
+```
+
+**THE CHECK WAS PROVEN AGAINST THE BUG, not just against the fix.** With the two `applyModelChange` lines reverted, the
+same run prints `after : FF7 sample bank, 99 articulation(s), overridden=no` and exits 1 with
+`FAIL - the replaced bank was dropped by the reverb change`; restored, it prints the FF4 bank on both lines and exits 0.
+That is the user's bug reproduced headlessly, and it is the difference between a check and a decoration.
+
+**NOT VERIFIED, SAID PLAINLY.** Anything audible. No one can hear a reverb preset, a 3.3 s versus a 1.6 s decay, or the
+dbass from a script - the checks are the numbers, and the ear is still owed. The dbass investigation also leaves two
+things unmeasured: which GAIN rate its notes actually carry (no per-instrument GAIN table has been located in the ROM),
+and whether its 175 Hz spectrum is simply unreproducible on the speakers the report was heard through.
+
+### 17.9.62 The modal's five reported defects, and the instrument list that was still FF7's
+
+The user reported five things against the rebuilt mapping modal and, while they were being fixed, a sixth that is a
+correctness bug rather than a cosmetic one. All six are in `ui/io_dialogs.cpp`/`.h` and `ui/instrument_panel.cpp`/`.h`;
+the modal's own layout report carries a number for each of them.
+
+**1. THE TRANSPOSE IS A HEADER, NOT A LABEL.** The per-row `Transpose` caption is gone and `map.column.transpose` is a
+third column header between Input and Output (the Output header spans the dropdown and its button, which are one column
+to the user). The old `map.transpose.label` key was deleted from both catalogs rather than left orphaned;
+`tools/loc_keys.ps1` exits 0 and `--ui-strings` is 45 of 45 in both `en` and `ja`.
+
+**2. THE VALUE BOX IS CONDENSED: 82 -> 36 logical pixels.** It was sized from a `QSpinBox` probe's whole size hint; it is
+now measured from the font's own width for the widest value the range can produce (`-24`) plus the stylesheet's padding,
+and nothing else. Reported as `transpose box PASS: 36x30 px`.
+
+**3. THE STEPPERS ARE STACKED.** A `QSpinBox` draws its two arrows side by side, so the box now carries
+`setButtonSymbols(NoButtons)` and two painted `StepArrowButton`s sit in a 13px column beside it, the up arrow above the
+down one, each driving the box through `QSpinBox::stepUp`/`stepDown` (so the range guards are the box's own). Reported as
+`stepper 13x15 px per arrow, stacked yes` — and the check tests the geometry, not the intent: same column, down arrow
+entirely below up. The first version split a 30px box 14/14, which left a 2px strip that painted the palette's darkest
+colour — found by the new surface check as **1040 stray pixels**, and fixed by making the two arrows fill the height
+exactly (`side/2` and the remainder).
+
+**4. "THE SUGGESTIONS ARE ALL MISSING" — NOT THE NES ROUND, AND NOT THE MODAL.** The scorer works. `--rom` an FF2us image
+with `--snes-song 21` resolves real FF7 programs from the real import path in TWO different working directories
+(`0x40 sample 4 harp -> program 47`, `0x41 sample 1 strings -> program 42`, `0x42 sample 7 flute -> program 46`), and the
+FF1/2/3 drivers are all `Status::Future` in the registry (`core/include/akseq/config/driver.h`), so they never reach
+`runningDriver()` and cannot feed this model NES data. What the user was looking at is the state the modal's own caller
+puts it in: `MainWindow::dialogForCheck("map")` (`ui/shell.cpp` ~5265-5334) constructs the dialog with `instrumentModel_`
+and never builds it, while a check run loads no song either — so the model is empty, every row falls back, and the
+previews have no FF7 bank to play (the Player's synthetic bank, which is what "NES tones" describes). The real import path
+builds the model first (`ui/shell.cpp` 5767-5806, "THE FF7 MODEL MUST EXIST BEFORE THE MAPPING STEP") and works.
+
+The modal now SAYS which of the two it is instead of blaming each name: `map.noModel` is the row tooltip when the model is
+empty, and the report line carries the number —
+`suggestions PASS: 0 of 22 row(s), model has 0 FF7 instrument(s) - EMPTY MODEL, so every row must fall back`.
+The fix is one place in `ui/shell.cpp` (the other agent's file, so NOT APPLIED): build `instrumentModel_` before
+`new InstrumentMappingDialog(...)` exactly as `openSnesSong` does — the cleanest form is to extract that block into one
+helper and call it from both. Until it lands, `--shot-dialog map` shows 22 rows of "no suggestion", and that is the
+HARNESS's state rather than the scorer's.
+
+**5. THE TWO PLAY BUTTONS NOW MEASURE AND PAINT THE SAME — AND THE CHECK THAT MISSED IT WAS FIXED FIRST.** The old line
+read `44 button(s), side 30..30 PASS`, which is true and useless: a min..max over both columns cannot see a column that is
+uniformly wrong. The line now measures the two maps apart —
+`play buttons PASS: input 22 x 30px (square yes), output 22 x 30px (square yes), equal yes` — and fails when they differ.
+The user's eye was right about what they SAW: the widgets were both 30x30 and the glyphs both 16x20 device pixels, but the
+Input column's controls sat inside a plain container widget that painted the palette's darkest surface (`#0e1015`) behind
+them. That dark chip made the output button read as the larger one, and it is the same defect class as the darker panel: a
+QWidget with no rule paints the window colour. Both buttons are now added to the grid directly (no container), each paints
+`panelBg` as its own background, and the row's remaining container is named and given the panel surface by the sheet. The
+report proves it two ways: `modal surface PASS: 0 pixel(s) of the window colour #0e1015 inside the modal` (scanned over the
+whole grab) and `play button surface PASS: input #191d25, output #191d25, modal #191d25` — the latter measured as the
+DOMINANT colour of the button, because the first version sampled one corner and reported an antialiased blend.
+
+**6. THE INSTRUMENT LIST WAS STILL FF7'S AFTER A REPLACE-BANK IMPORT.** The model is built by `modelFromBank` from the FF7
+name catalog, so it holds 128 records named after FF7 programs; the FF4 bank carries its OWN `articulationNames` and its
+own `programMap`, and only the sample list and the Name field had been switched to them. `InstrumentPanel::rebuildList`
+now asks one question — `bankCarriesNames()` — and when the answer is yes THE BANK IS THE LIST: one row per program the
+bank's `programMap` selects (the FF4 sample ids a ProgramChange in an imported song carries), named from
+`nameForArticulation(articulationForProgram(program))`, with the model's label as the fallback only when the bank's name is
+empty. A PSF bank carries no articulation names and is listed exactly as before, all 128 programs. The Name field follows
+the same rule, so the field and the row cannot disagree.
+
+Two things this exposed, both fixed: the heading said **"INSTRUMENTS (128)" above 22 FF4 rows**, because `updateSummary()`
+computed the count from the model while `rebuildList()` built the rows — one predicate now feeds both
+(`listedPrograms()`); and the count is the number of ROWS, so "the full bank" is a number the user can check.
+
+**VERIFIED, AND HOW.** `ninja -C build-ui` clean; `ctest --test-dir build-ui` **48 of 49** — the one failure is the NES
+round's own `nes_ff2` test, in flight in a file this round does not own, and every pre-existing test passes;
+`--ui-strings` **45 of 45** in `en` and `ja`; `tools/loc_keys.ps1` clean. The modal's report is ten lines, all PASS, in
+`scratch/ui_map_after/`. Screenshots opened and read:
+
+* `scratch/ui_map_after/map.png` — Input / Transpose / Output headers, the condensed boxes with stacked arrows, both play
+  buttons on the panel surface, no stray darker surface anywhere in the dialog, no horizontal scrollbar.
+* `scratch/ui_map_demo/map.png` — the same modal with `AKSEQ_MAP_PREVIEW_DEMO=3`: row 3 reads transpose 12 and its OUTPUT
+  button is the blue STOP square while every other button is a green PLAY triangle; the log carries the render check
+  (`row 3 OUTPUT transpose=+12 key=72 peak=8089`, non-zero).
+* `scratch/ui_map_bank/instruments.png` — an FF4 import with `--replace-bank`, the Instruments tab: heading
+  **INSTRUMENTS (22)**, rows `001 strings` ... `022 whistle`, the Name field reading `strings`, no FF7 name anywhere.
+  Printed by the pane itself under `AKSEQ_INSTRUMENT_LIST_DUMP=1`:
+  `instrument list: 22 row(s), names from the loaded bank`.
+
+**NOT VERIFIED, SAID PLAINLY.** (1) Anything audible: the preview's loop seam and the bank's own samples still need an
+ear; what is established is that presses reach the engine and each slot rendered non-silent PCM. (2) The suggestions in
+the REAL modal: the harness path is fixed only by the `shell.cpp` patch above, and the real path was verified through the
+automap report rather than through the modal, because no flag can `exec()` the modal on the real import path. (3) The
+`--replace-bank` instrument list was verified on The Prelude only; another song's bank may be the song-restricted FF4 bank
+(fewer articulations), which the same code lists correctly by construction but which no screenshot has shown.
+
+**STILL NOT WIRED** (unchanged from 17.9.60, in the other agent's files): the preview banks, so the INPUT column plays the
+Player's synthetic preview bank rather than the FF4 BRR sample; and the transpose remembering, so the dialog's value does
+not reach `SnesConvertOptions::instrumentTransposeSemitones` in the import the user then hears. (Both were wired by
+`ff4-audio-fixes` later in the session; see 17.9.63 for what the preview banks then made possible.)
+
+### 17.9.63 The mapping's direction: the OUTPUT column was offering the SOURCE bank
+
+The user: *"The output instruments when mapping should be the current project's DRIVER sounds (ie: right now it's FF7).
+So the problem we're having at the moment is that the FF4 BRR instruments are mapping to the FF4 BRR instruments when
+they should be mapping to the FF7 ADPCM instruments."* A direction error, not a cosmetic one: the column that exists to
+say what an instrument BECOMES was describing what it already was.
+
+**WHAT WAS ACTUALLY WRONG, MEASURED.** Reproduced headlessly with an FF4 import that replaced the soundbank and then the
+modal (`--rom <FF2us> --snes-song 21 --replace-bank --shot-dialog map`), dumping both columns:
+
+```
+input  row #1   #1 strings [GM 48]          <- the FF4 source bank's own names
+output [  1] 0:                             <- the target column, with NO name at all
+output [ 43] 42:
+output target FAIL: ... model has 128 FF7 instrument(s)
+```
+
+Three separate faults, each visible in that dump:
+
+* **the target BANK was `playback_.sharedBank()`** - whatever playback holds, which after a Replace Soundbank import is
+  the FF4 bank. So the OUTPUT play button rendered the SOURCE sample: the column demonstrated the error to itself.
+* **the model handed in is built from the LOADED bank's articulation count** (`modelFromBank(playback_.bank()->
+  articulationCount(), ...)`, `ui/shell.cpp` 6378), so in that state it is a 22-sample model of a 99-articulation target -
+  the source's shape, carrying the source's samples. The OUTPUT column inherited that identity.
+* **its instrument names are empty in that state**, so every item read `NN: ` and the scorer - which matches NAMES -
+  found nothing at all. That is also the honest answer to the previous round's "the suggestions are all missing".
+
+**THE FIX, IN THE MODAL.** The target is now resolved as *the project's current driver's instrument set* and never as the
+source:
+
+* `AkaoBank::find(banks_.image)` over the application's own flattened image - that is where the current driver's
+  instrument set lives - with the bank playback holds only as a fallback, and only when it is NOT the source set
+  (compared by articulation count and sample bytes, because the FF4 bank is built more than once per session).
+* the items are the driver's own selection space (all 128 `ProgramChange` operands, including the ones it aliases onto an
+  articulation), and each item's IDENTITY comes from the target bank: which articulation it selects, and that
+  articulation's name when the bank carries one.
+* the model is used for names ONLY when it describes the target bank - its articulation count matching - so a
+  source-shaped model can no longer label the target column with the source's samples. A nameless item now reads
+  `Program 42` (the catalog's `map.program`) rather than `42: `, which is a target identity and not a borrowed one.
+* the OUTPUT play button renders through the target bank.
+* the report carries the direction as a NUMBER: `output target PASS: the current driver bank with 99 articulation(s),
+  source bank 22, same set no, model handed in does NOT describe the target`.
+
+**WHICH BANK RENDERED, PROVEN BY CHECKSUM AND NOT BY A PEAK.** A peak is the same number for any bank that holds a
+sample for that program and key, so it proves nothing about identity. The gated dump now renders the SAME program and key
+through the target bank and through the source bank and compares checksums:
+
+```
+map preview: column=OUTPUT program=42 key=72 bank=TARGET driver bank articulations=99 peak=6153 crc=52057f86be258d11
+map output render: button crc=52057f86be258d11 peak=6153 | target bank crc=52057f86be258d11 peak=6153 |
+                   source bank crc=bc64dda26619acdd peak=6947 | matches target yes, matches source no
+```
+
+**THE TWO SETS, SIDE BY SIDE.** With the FF7 catalogue in the model (an FF7 song loaded first), the dump and the
+screenshot agree - INPUT `#2 guit [GM 24] / #8 marimba [GM 12] / #9 dbass [GM 33]` against OUTPUT
+`73: Eguitar (GM 27) / 91: dulcimer (GM 15) / 78: Ebass (GM 33)`: FF4's guitar is mapped to FF7's Eguitar, its marimba
+to FF7's dulcimer, and `suggestions PASS: 22 of 22` with `output [ 43] 42: strings (GM 48) - closest match`. The
+screenshot read for this is `scratch/ui_map_dir2/map.png` (and `columns_zoom.png` for the two columns at 2x).
+
+**WHAT THE MODAL STILL CANNOT DO, AND WHO CAN.** In the replace-bank state the OUTPUT column now offers the correct
+TARGET (99 articulations of the FF7 bank, program numbers, preview through that bank) but its names cannot be FF7's,
+because the model it was handed was built from the FF4 bank and the FF7 catalogue never reached it. Those names live in
+`FF7PSF/instruments.json`, which the shell reads (it may not be read by a dialog). The fix is one place in
+`ui/shell.cpp` (still being written by another agent, so NOT APPLIED): the model used for the MAPPING STEP must be built
+from the project's own catalogue - the same thing `openSnesSong` already does at 5790-5806 - rather than from whatever
+bank is loaded, and its `instrumentManifestPath()` fallback (5794-5798) must pick the file by DRIVER, not by
+`songFolder_`, because a song folder of `FF4SNES` hands the mapping the FF4 names. Until then the modal reports
+`THE MODEL IS THE SOURCE BANK'S SHAPE, so it cannot name the target`, which is the exact sentence for that state.
+
+**VERIFIED:** `ninja -C build-ui` clean; ctest 49 of 50 (the one failure is the NES round's own new `nes_ff3` test, in
+flight); `--ui-strings` 45 of 45 in `en` and `ja`; the instrument PANE still lists the FF4 bank after a replace-bank
+import (`instrument list: 22 row(s), names from the loaded bank`) - 17.9.62's fix is intact, because "what is LOADED" and
+"what a mapping can TARGET" are now two separate questions asked in two separate places. **NOT VERIFIED:** anything
+audible (the checksum proves identity, not quality), and the real modal path - no flag can `exec()` the modal on a real
+import, so every result here comes from the `dialogForCheck("map")` path with the same banks passed in.
+
+### 17.9.64 The samples were cross-wired: the caller never told the converter the bank was replaced
+
+The user, against Final Fantasy 4's "The Dreadful Fight": *"I'm hearing a guitar that should be a timpani, for hihat I'm
+hearing crash, for crash I'm hearing the whistle, for the strings I'm hearing timpani."* A pattern, not four bugs.
+
+**THE FAULT IS ONE MISSING LINE, AND THE CORE HAD ALREADY DESCRIBED IT.** `ui/shell.cpp`'s `openSnesSong` used
+`replaceSnesBank_` (the modal's Replace Soundbank flag) only to choose the BANK for playback; it never set
+`SnesConvertOptions::replaceSoundbank`, which defaults to false. So the converted sequence kept FF7 PROGRAM numbers while
+the FF4 bank played them, and `AkaoBank::articulationForProgram` - which has no entry for an FF7 program - fell back to
+`program % 22`. `InstrumentMapper::programFor`'s own comment already described this failure and its fix ("the strings part
+was mapped to FF7 program 42, 42 % 22 = 20, and row 20 is sample 21 - a one-shot timbale standing in for a LOOPED string
+ensemble"); the flag that switches the fix on was simply never set by the caller. The core was right and the wiring was
+missing, which is also why every row's NAME was correct while the sound was not.
+
+**THE NUMBERS** (ROM song 11; the driver's `0xDB` operands read from `28 The Dreadful Fight.spc`; the ROM manifest's
+slots 0..5 hold 10, 6, 9, 16, 1, 17 and slots 6..15 are zero):
+
+```
+part              driver's 0xDB -> id     auto-mapped FF7 program -> what the FF4 bank played   the user's words
+timpani (track 0) 0x40 -> 10 timpani      45 -> 45 % 22 = row  1 = guit                        "a guitar that should be a timpani"
+hihat   (track 7) 0x45 -> 17 phh          37 -> 37 % 22 = row 15 = crash                       "for hihat I'm hearing crash"
+crash   (track 6) 0x43 -> 16 crash        65 -> 65 % 22 = row 21 = whistle                     "for crash I'm hearing the whistle"
+strings (track 4) 0x44 ->  1 strings      42 -> 42 % 22 = row 20 = timbale                     "for the strings I'm hearing timpani"
+```
+
+Three of the four reproduce EXACTLY; the fourth lands on **timbale** where the user said timpani - the same tuned-percussion
+family, and still "the strings part plays a tuned one-shot". The probe that produced the table is
+`scratch/nonmodal_wiring_probe.cpp`: it prints the raw manifest, the driver's operands, both converter modes, and a hash of
+each row's decoded BRR, so identity is established from DATA.
+
+**THE FIX** (task-14 scope extended by the Lead to this one line): `opts.replaceSoundbank = replaceSnesBank_;` beside the
+other `opts` in `openSnesSong`. With it the converter emits the FF4 SAMPLE ID as the program and the bank resolves it
+through its own `programMap`; `openSnesSongForCheck(..., replaceBank)` goes through the same function, so the headless path
+is covered too. A check-only readout was added in the same pass - `snesImportReport` now prints the first ProgramChange per
+track - because the bank being right says NOTHING about what the notes ask it for, which is precisely how this survived a
+pane whose names were all correct:
+
+```
+--rom <FF2us> --snes-song 11 --replace-bank
+  snes import: bank in use: FF4 sample bank (22 articulations), 22 articulation(s)
+  snes import: first program per track: t0=10 t1=6 t2=6 t3=9 t4=1 t5=1 t6=16 t7=17 (the FF4 bank is loaded, so these
+               must be FF4 sample ids)
+--rom <FF2us> --snes-song 11
+  snes import: first program per track: t0=45 t1=49 t2=49 t3=78 t4=42 t5=42 t6=65 t7=37 (the FF7 bank is loaded, ...)
+```
+
+**THE PERMANENT CHECK IS BY SAMPLE DATA, NOT BY NAME** (`tests/ff4_import.cpp` section [6], which grew this file from 115
+to 149 checks). For each of the eight tracks it compares the FF4 driver's selected sample id with the articulation the
+player would resolve, and compares an FNV fingerprint of that articulation's decoded BRR against the fingerprint of the
+row the driver's id names - so a name can never make it pass. Section [6]'s second half is the NEGATIVE half: with the
+flag off and the measured auto-map, it asserts the four user cases land on rows 2/16/22/21 (guit/crash/whistle/timbale)
+and that all 8 of 8 tracks ask the FF4 bank for a program it cannot address - so the flag is pinned as load-bearing rather
+than merely present.
+
+**WHICH PROGRAM IS RECORDED WITH THE FLAG ON - the user-visible answer.** `replaceSoundbank = true` records the FF4
+SAMPLE ID, and the modal's mapping is DELIBERATELY NOT APPLIED in that state: the FF4 bank already holds the sample the
+FF4 driver selected, so there is nothing to map onto, and `programFor` says so in a diagnostic. That IS a behaviour
+change to state plainly: **a manual mapping a user makes in the modal has no effect once Replace Soundbank is pressed.**
+The per-row TRANSPOSE still applies - it is keyed by sample id and applied to the emitted note key independently of the
+mode. In the other mode (the FF7 bank loaded) the mapping applies exactly as before.
+
+**THE TWO MAPPING-DIRECTION ITEMS 17.9.63 HANDED OVER, now landed in `ui/shell.cpp`.** (1) The model used for the MAPPING
+step is built from the project's OWN catalogue - `AkaoBank::find(flattened_)`, the FF7 image - instead of
+`playback_.bank()`, which after a Replace Soundbank import is the 22-row FF4 bank; that is the state 17.9.63 reports as
+`THE MODEL IS THE SOURCE BANK'S SHAPE`. `flattened_` is guaranteed to be the FF7 image even when the FF4 bank is the one
+playing, and `refreshFromModel` still rebuilds the pane's model from the loaded bank afterwards, so "what a mapping can
+TARGET" and "what is LOADED" stay two separate questions. (2) The manifest fallback is now
+`targetInstrumentManifestPath()`, selected by the RUNNING DRIVER (today FF7, `FF7PSF/instruments.json`) rather than by
+`songFolder_`, because `songFolder_/instruments.json` is the FF4 list when a song is opened out of `FF4SNES/` - the source
+bank's words handed to a mapping whose target is the FF7 bank. Both changes compile clean and the single-import path still
+maps by name (`--folder FF4SNES --rom <FF2us> --snes-song 11` produces the same FF7 programs 45/49/78/65/42/37).
+
+**THE MANIFEST IS POSITIONAL, AND NOW SAYS SO.** `0xDB 0x40+k` indexes SLOT k, but `listSnesSongs` pre-filtered the zeros
+out of the 16-slot manifest, so `entry.sampleIds` was a different array than the driver indexes. Measured over the USA ROM:
+**0 of 70 songs** have a zero before a used slot (every zero is padding after the last instrument), so nothing was audibly
+wrong - but it is a latent contract violation. `SnesSongEntry` now carries `sampleSlots` (the raw positional manifest,
+zeros kept) as a SIBLING of `sampleIds` (the used set the modal lists), the `--snes-song` report prints slot k for `0x40+k`
+and says "no instrument in this slot" for a gap, and the SPC path's `songSampleIds` uses the positional list.
+`tests/ff4_import.cpp` section [7] pins it two ways: for all 70 songs `sampleSlots == ff4RomSampleManifest(...)` and
+`sampleIds` is its non-zero subsequence, and a SYNTHETIC manifest with a zero inserted before a used slot is converted
+through `decodeSpcToFf7` to prove the answer shifts with position (track 3's `0x42` emits 9 straight and 6 gapped; track
+4's `0x44` emits 1 and 16) - which a compacting implementation would get silently wrong.
+
+**STILL OPEN, AND NOT MINE TO CLOSE.** (a) After a ROM import, `refreshFromModel` rebuilds `instrumentModel_` from the
+loaded bank and then re-applies only `instrumentManifestPath()`, which on a ROM import is a display path whose folder is
+the working directory - so the FF7 names the mapping step loaded are lost for the rest of the session, and the
+`--snes-song` report prints programs with an empty name column. The names are right WHERE THE MAPPING DECIDES (which is
+this round's item 1); the post-import pane/report naming is a separate defect. (b) `dialogForCheck("map")` still shows
+whatever `instrumentModel_` holds, which after a replace-bank import is FF4-shaped - a check-path artifact, not the user's
+import path, because the real modal is built before any load.
+
+**VERIFIED:** `ninja -C build-ui` clean with zero warnings in the `ui/` units this round touched; `ff4_import` **149
+checks, 0 failures** (the new [6] and [7]); `akao_bank_collections` **619 checks, 0 failures**; `test_akao_snes` **190762
+checks, 0 failed** (its SPC path now uses the positional manifest, and the ROM-vs-SPC byte equality still holds); the two
+shipping-path readings above. **NOT VERIFIED, SAID PLAINLY:** that it SOUNDS right - no script can hear a timpani - and
+the multi-import case item 1 actually fixes, because `main.cpp` imports a ROM song once per process and no flag can import
+two; the single-import evidence is that the mapping step's model is the 99-row FF7 catalogue (suggestions for programs
+37..78 exist), while the FF4-shaped-model state needs a second import to reach.
+
+### 17.9.64 The transpose range is +/-48, and Cancel is the dialog's too
+
+**1. THE RANGE.** The user: *"We need to increase the transpose range from +/- 24 to +/- 48 (the timpani for FF4 is 3
+octaves difference, wow eh?)"* - 36 semitones did not fit in the old range. `kMaxTranspose` is now 48, and the value box's
+width is **derived from the range** (`transposeSampleText()` returns the widest value the range can produce) rather than
+measured once from the literal `"-24"`, which is what would have left the box sized for the old range. Measured, from the
+dialog's own report:
+
+```
+transpose box PASS: 36x30 px for "-48" (18px of text + chrome, fits yes), stepper 13x15 px per arrow, stacked yes
+transpose header PASS: 'Transpose', 22 box(es) for 22 row(s), range -48..+48
+```
+
+The box is still 36px because `-48` occupies the same 18px of text as `-24` - so it neither clips nor balloons, and the
+line now states the value it was measured on and checks the fit independently of the derivation. Read in the image
+(`scratch/ui_map_demo/boxes_zoom.png`, row 3 at the full range): the box reads `48` inside its border with the stacked
+arrows beside it.
+
+**WHAT HAPPENS DOWNSTREAM, AND WHERE IT CLAMPS SILENTLY.** Two clamps, both of which can make a transpose look applied
+when it was not - and both in files this round does not own:
+
+* `core/src/codec/snes/akao_snes_v1.cpp:758` - `const int clampedKey = std::clamp(key, 0, 191);` inside `emitNote`, whose
+  caller at line 1209 passes `key + transposedSemitones(walk)`. A part already near the top of the format's range (FF4
+  keys reach 191) is silently pulled back to 191 when +48 is applied, and one near the bottom to 0. **No tally and no
+  diagnostic covers this**: the `clamped_`/`folded_` tallies exist for other commands, and
+  `SnesConvertOptions::instrumentTransposeSemitones` is read in exactly one place (`transposedSemitones`) with no
+  validation. The fix, for whoever owns that file: clamp-aware reporting - either a `clamped_` tally naming the transpose
+  as the cause, or a diagnostic per instrument whose notes hit the ceiling.
+* `core/src/midi/midi_io.cpp:133` - `noteOn.data1 = std::clamp(e.key, 0, 127);` so a key in 128..191 leaves MIDI as 127.
+  A transpose that pushes a part above 127 therefore exports one semitone-wide cluster rather than the intended notes.
+  That is the "the key must still land in 0..127" half of the question, and it is silent too.
+
+Neither is edited here (`core/` belongs to another round this session); both are reported with line numbers instead.
+
+**2. CANCEL.** The user: *"the Cancel button still imports the song."* Both halves were checked, and the fault is the
+caller's - with a second, defensive fix in the dialog:
+
+* **the dialog's half was already right, and is now explicit.** Cancel is wired to `QDialog::reject`, `done(Rejected)`
+  stops the preview, and `done` now BLANKS the result for any non-accepted outcome, so a caller that reads `result()`
+  without checking the return code cannot pick up a half-built mapping, a Replace Soundbank flag or stray semitones.
+  `collectResult()` was split out of the accept buttons' lambda so the Cancel check can exercise both paths on one
+  dialog. Measured:
+  `map cancel check: PASS | accept would return: accepted=1 mapping=1 transpose=22 replace=1 | after Cancel: dialog result=Rejected, accepted=0 mapping=0 transpose=0 replace=0`.
+* **the caller's half is one missing line.** `ui/shell.cpp` 5939-5946: `if (mapDlg.exec() == QDialog::Accepted) { ... }`
+  reads the result only on accept - but there is NO `else`, so a Cancel falls straight through to the conversion and the
+  load at 5950+. That is the whole defect. The fix, for the shell owner:
+
+  ```cpp
+  if (mapDlg.exec() != QDialog::Accepted) return false;   // Cancel abandons the import
+  auto res = mapDlg.result();
+  ```
+
+  Two notes for whoever applies it: `showSongListDialog` (~5705-5712) reports a `false` return as
+  `status.load.failed` with an empty detail, so a Cancel would read as a failed load unless that caller clears the
+  message or the error is given a "cancelled" sentence; and the remembered mapping/transpose are NOT written on cancel
+  today (both assignments sit inside the `Accepted` branch), so once the early return exists, nothing is remembered and
+  `replaceSnesBank_` - set before the modal from the caller's own argument - is not latched by a Cancel either.
+  (The separate "a second FF4 song does not re-open the modal" latch is task-16's, and is not this line.)
+
+**VERIFIED:** `ninja -C build-ui` clean; **ctest 50 of 50** (the NES round's tests now pass); `--ui-strings` unchanged and
+still 45 of 45 in both locales (no key was added or removed this round); the layout report numbers above; the zoomed
+screenshot read. **NOT VERIFIED:** the real `exec()`d modal path - no flag can run it, so the Cancel check drives
+`reject()` on the widget `ui/main.cpp` shows, one call below the button, and the CALLER's half is a code reading of
+`shell.cpp` rather than an executed path, because that file is another round's this session; and the clamp behaviour
+end-to-end, which needs a song whose notes sit at the top of the range (the two clamp lines are code readings, quoted
+with their line numbers).
+
+### 17.9.65 Per-channel echo becomes the song-level union; the modal latch; Cancel; and the two clamps made visible
+
+Four items, all in the replace-bank import path. 17.9.64's last paragraph names the two clamps as code readings
+"because that file is another round's this session" - this round owns `ui/shell.cpp`, and `core/src/midi/midi_io.cpp` is
+free, so they are fixed and checked here.
+
+**1. "THE REVERB COMMANDS FOR THE CHANNELS ARE NOT TURNING ON."** FF4's echo enable is PER CHANNEL: `0xEA`/`0xEB` set
+and clear THIS track's bit in the driver's EON shadow (docs/31 section 3.4), and the per-frame mixer writes the mask
+out. The converter pushed FF7's GLOBAL `0xC2`/`0xC3` from each track, and the player keeps one boolean, so the last
+command in tick order decided the whole song: Fight 1's three `0xEB`s (tracks 4, 5, 7) silenced the five tracks that
+asked for echo.
+
+**WHICH FIX, AND WHY NOT THE OTHER.** docs/31 names two candidates. (a) a per-track reverb send in the player, fed by a
+per-voice send bus in the chip's mix path: rejected for now on two counts, both structural. First, it needs a
+per-channel command in the FF7 stream and there is no spare opcode - docs/31 section 6.1 step 8 says exactly that, and
+inventing one changes the format for every reader, the encoder and the player together. Second, the send bus itself
+lives in `core/src/chip/spu_voice.{h,cpp}` (`render`/`mixFrame` sum all 24 voices into one stereo pair), outside this
+task's write scope. (b) the importer-side union: chosen. It is docs/31 section 6.3's own recommendation ("do (b1)
+first, then (a); do not do (a) alone"), it fixes the reported symptom - reverb present at all - and it needs no format
+addition. What it cannot do is make the rhythm tracks dry while the strings are wet; every voice is equally wet now.
+That is a smaller error than no reverb, and it is the honest limit of the FF7 format: **the per-track distribution
+remains open and needs the chip-side send plus a per-channel cue.**
+
+**WHAT CHANGED.** `SongDecoder` records every `0xEA`/`0xEB` as `{tick, track, on}` instead of emitting a global cue;
+`reverbUnionEvents()` sorts them, sweeps the per-track state, and emits a `0xC2` when the union becomes non-empty and a
+`0xC3` only if every track has turned echo off again. The events go into the first track's stream (they are global in
+FF7, which is also where the tempo and meter defaults already go), and the union is reported as a diagnostic naming both
+track sets. `0xEA` ReverbDepth stays global, exactly as task-12 verified: it is a function of EVOL alone.
+
+**WHICH SONGS CHANGE, MEASURED.** `scratch/reverb_union_probe.cpp` re-derives both answers from every snapshot's own
+commands: **65 snapshots carry 0xEA/0xEB and 21 of them change from "no reverb at all" to wet** because the last command
+in tick order was an EchoOff. Fight 1 (ROM 39) is the documented case and its masks match docs/31 section 4.3 exactly -
+enables {0,1,2,3,6}, disables {4,5,7} - and so does Kingdom Baron {2,3,4,5,6} / {0,1}. Red Wings toggles track 6
+mid-song, so this round asserts its union rather than one steady mask. Songs whose last command was already an EchoOn
+(44 of the 65) keep the sound they had; songs with no `0xEA`/`0xEB` at all stay dry.
+
+**PINNED BY** `tests/ff4_import.cpp` section [8]: for Fight 1, Kingdom Baron and Red Wings it re-derives the per-track
+sets from the driver's own commands, computes the union timeline INDEPENDENTLY, and asserts the converter's emitted
+`0xC2`/`0xC3` list equals it tick for tick and opcode for opcode - so a converter that goes back to one global cue per
+track fails. The same section drives a two-cue sequence through the real Player: the union shape (an EchoOn alone) must
+report ON and the old shape (an EchoOff on another track a second later) must report OFF, which is the check that fails
+if the state collapses back to "the last cue wins". The converted Fight 1 through the Player, rendered past all its
+source EchoOffs, reports `reverb ON`; with the converter temporarily reverted to the old per-track cues the same check
+prints `reverb OFF` and six assertions fail - the user's defect reproduced headlessly. The shipped binary prints the cue
+list itself: `snes import: reverb cues (song-level union of FF4's per-channel echo): ReverbOn@0`.
+
+**2. THE SECOND FF4 SONG DID NOT RE-OPEN THE MAP MODAL.** The user: *"if I open an FF4 song, and then replace a bank or
+apply mapping, then try to open another FF4 song, the map modal doesn't pop up again and I am locked in to something I
+don't necessarily want."* The latch was `rememberedSnesMapping_`: the modal block runs only while it is EMPTY, and only
+`openSnesSongForCheck` - the headless entry - ever cleared it. On the path a user takes (the song list calls
+`openSnesSong` directly) the map survived the import, so the second song silently inherited the first song's mapping AND
+transpose; the automap path fills the same member, so a `--snes-song` check run suppressed the next prompt too.
+`replaceSnesBank_` was already per-import. **The rule now is one decision per import, always asked**: the mapping and
+the transpose are cleared at the top of `openSnesSong`, and nothing there is a "do not ask again" choice the user made,
+so there is nothing to preserve.
+
+**PINNED BY** `--selftest-snes-modal`, which drives the USER path twice - `openSnesSongForCheck` clears the latch itself
+and would pass on the broken build - plants exactly what pressing "Apply Mapping" leaves behind after the first import,
+and counts the asks. It prints `asks per completed import: 1 1; mapping present at each ask: 0 0` and PASSes; with the
+two clear lines commented out it prints `1 0` and FAILs with "the modal was not asked for EVERY import (the latch is
+back)". The probe records the ask instead of exec()ing the modal, because no flag can click one.
+
+**3. CANCEL DOES NOT IMPORT** - task-15's hand-off, applied. `openSnesSong` now returns immediately when the mapping
+dialog is not accepted (`if (mapDlg.exec() != QDialog::Accepted) { error->clear(); return false; }`), before it can read
+a result or convert anything; the mapping, the transpose and the bank flag are written only on the accepted branch, so
+a Cancel leaves no remembered state behind. The caller treats an EMPTY error as "cancelled" and shows nothing, per the
+io convention `reportIoResult` documents, instead of reporting `status.load.failed` with an empty detail.
+
+**4. THE TWO SILENT CLAMPS.** (a) `emitNote` clamps a converted note key into FF7's 0..191 with nothing counting it, so
+a part pushed past the ceiling or floor by the per-instrument transpose lost part of its transpose invisibly. It now
+counts them, and `reportTallies` adds one diagnostic naming the transpose and the number of notes (measured: at
+transpose -48, 49 songs report one - 196 notes in the first - and with no transpose 0 do). (b) `midi_io.cpp` clamped a
+key in 128..191 to 127 with nothing said, so a large positive transpose exported a cluster instead of the intended
+notes. `exportMidi` now counts those keys and writes the number INTO THE FILE as a text meta event ("8Cetra: N note(s)
+were clamped into MIDI's 0..127 key range..."), because the export's only other channel, `error`, means failure; the
+notes still export, at the limit, and the file says so. An unrelated unused-local warning in `importMidi` (C4189,
+"format" read and never used) is gone in the same pass, since the file was being recompiled anyway.
+
+**VERIFIED:** `ninja -C build-ui` clean; **ctest 51 of 51**; `tests/ff4_import` **181 checks, 0 failures** (sections [8]
+and [9] are new); `tests/test_midi_sf2` **27 checks, 0 failures** (the clamped-key export check is new);
+`tests/akao_bank_collections` 619 checks 0 failures and `tests/test_akao_snes` 190762 checks 0 failed, both unchanged
+by the union; the shipped binary's `reverb cues: ReverbOn@0` for Fight 1 and The Prelude; `--selftest-snes-modal` PASS
+(and FAIL with the latch restored); `--selftest-reverb-bank` (17.9.61's check) still PASSes. **NOT VERIFIED:** that it
+SOUNDS right - no script can hear a reverb tail, and the union is a compromise (the rhythm tracks are wet too); and the
+real `exec()`d modal path, which no flag can drive - the Cancel half is the dialog owner's own headless check plus the
+caller's early return, and the latch half counts the ask rather than showing the dialog.
+### 17.9.66 The PSF export carries the replaced bank, and the reverb is per track - both measured against the real driver
+
+The user, with Final Fantasy 4's "The Dreadful Fight" (ROM song 11) loaded, the bank replaced and playback confirmed
+accurate: *"the PSF export still exports the FF7 samples even though we've 'replaced the bank' and the reverb doesn't
+sound like it's on. PSF export must be 1 to 1 with what's in 8Cetra's playback."* Both were true, and both are fixed.
+
+**THE INSTRUMENT: the PSF-SPU-Player oracle.** `tools/psf_mcp_client.py` drives a real PSF player's own emulator core
+over MCP; it runs the file's MIPS driver and reports every SPU register write with its sample position. That is what
+makes this round checkable at all: the question "which sample does the export play" is answered by the SSA register
+(the voice's start address) and "at what rate" by PITCH, not by an impression.
+
+**1. THE EXPORT WROTE THE SEQUENCE INTO THE FIRST TRACK'S STREAM AND THE FF7 BANK INTO THE IMAGE.** Two separate
+faults, both in the path a user reaches through the Export dialog:
+
+* the source was the FF7 `101 The Prelude.minipsf` whenever the loaded song had no file of its own (an FF4 ROM import's
+  `songPath_` is the display name `[rom] title`), so the export was a genuine FF7 PSF whose sequence had been written
+  over - the FF7 sample bank, driver and reverb came with the container. **The fix is the bank splice**: the FF4 bank
+  (`play::buildFf4BankForImport`) is written INTO the merged image, at the offsets the driver itself reads
+  - header at image +0xE0000, 16 zero marker bytes, samples at +0xE0010, and the 64-byte articulation records at the
+  FIXED image offset +0x156000. That the records are read from there is not an assumption: patching record 21's
+  start/loop at +0x156540 moved the SSA/LSAX the real driver wrote for The Prelude, and nothing else did.
+* **RECORD INDEX = PROGRAM, WHICH IS NOT THE BANK'S OWN ORDER.** The converted FF4 sequence's `ProgramChange` operands
+  are FF4 sample ids, and the driver selects articulation record number *program*; `buildFf4Bank` lays its records out
+  in sample-id order, so a straight copy would play sample p+1 for program p - the same off-by-one `programMap` exists
+  to fix in the player. The splice therefore writes `record[p] = bank.articulations[bank.articulationForProgram(p)]`
+  for p = 0..127, which also makes this project's own `program % count` read of the same file agree.
+* The base-pitch table is synthesized (`play::basePitchTableFor`) so the driver's
+  `PITCH = table[key % 12] * 2^(key/12 - 6)` equals `AkaoBank::pitchFor` - the driver references the table at key 72,
+  so entry *c* is `4096 * 2^((72 + c - unityKey + fineTuneCents/100)/12)`, truncated, which is what the FF7 image's own
+  records do (art 37's second entry is 0x10F3, not 0x10F4).
+* A SELF-CONTAINED EXPORT NEEDS NO `_lib`, and that path had never run: it wrote the sequence at flattened-image offset
+  `sequenceInExe - 0x800`, which is only the image offset when the sequence lives in the base library. For the FF7 pair
+  the sequence belongs at +0x1C0000, so the export punched the driver's own code out with note data - measured as
+  `driver=0`, no key-ons, no LSAX. `exportSong` now uses `edited.vma - flat.loadVma`, and the same fix makes a plain
+  `--export-psf` of a stock FF7 song trace identically to the file it came from (SSA {512, 6250}, LSAX {6254},
+  REVERB_VOL {0, 10240}, EON reaching 0x7FFF - byte for byte the stock song's own numbers).
+
+**2. THE REVERB WAS ONE VOICE.** The conversion collapsed FF4's per-channel `0xEA`/`0xEB` into ONE song-level
+`0xC2`/`0xC3` timeline in the first track, on the belief that FF7's command is global. Measured on the real driver, it
+is not: Barret's Theme carries 16 `0xC2` and its EON mask reaches 0xFFFF one bit at a time; Main Theme carries 11 and
+EON stops at 0x1C8F = exactly those track bits; Cait Sith's Theme has `0xC3` on three tracks and their bits are never
+set. So the converted export left the reverb fed by a single voice - EON = {0, 1} against FF4's own snapshot mask
+`$4D = 0x77`. Each FF4 `0xEA`/`0xEB` is now emitted as `0xC2`/`0xC3` **inside the track walk** (`push0`, so the cue
+belongs to that track's own stream at that tick - an after-the-fact insertion by channel index is wrong twice over,
+because `seq.tracks` skips empty channels and because a tick-keyed insert lands after an event that merely STARTS at
+that tick: the old export's tick-0 cue was executed by the driver at 1.51 s). The player's model is now the OR of the
+per-track flags, so the global effect it runs is on while any track asks - the same answer the union computed, and the
+reason `tests/ff4_import`'s "another track's EchoOff at 1 s" case flips from OFF to ON.
+
+**3. THE HEADLESS PATH.** `--export-psf <path>` drives the same body the dialog's PSF tab does (host resolution, the
+sequence patch, the bank rewrite) and prints what went into the file, including the splice's own numbers. It exists
+because the two defects above both lived in a path whose only entry was a file dialog.
+
+**MEASURED, ON THE ACTUAL EXPORT** (`scratch/verify/tdf_export.psf`):
+
+```
+psf export: bank spliced: 128 record(s) at image +0x156000, 113456 sample byte(s) at image +0xE0020
+           landing on SPU 0x01020 (host table was at +0x156000)
+oracle SSA  : {512, 516, 4094, 5870, 6390, 11512}  = the FF4 bank's own starts + 0x20 (strings 0x1020,
+              trumpet 0x7FF0, dbass 0xB770, timpani 0xC7B0, crash 0x167C0)
+oracle LSAX : {520, 4170, 6134, 6390, 11768}       = the same articulations' loop addresses
+oracle EON  : 0x0077 = voices {0,1,2,4,5,6}         = FF4's own snapshot mask (six echoed channels)
+REVERB_VOL  : 5644 (the sequence's own 0xEA depth, 55% of the 10240 full-wet reference)
+```
+
+And the two readers of the SAME file, this project's engine (`psfinfo --voice-trace`) and the real driver (the oracle),
+play the same five articulations with the same pitches: `python scratch/verify/compare_export.py` reports 5 of 5
+articulations present in both and pitch differences of at most 4 register units (<= 1 cent) on every note in the first
+six seconds - the residue is the 12-entry table's quantisation, which is a property of the format.
+
+**VERIFIED:** `ninja -C build-ui` clean, zero warnings in `ui/`; **ctest 55 of 55**; `tests/ff4_import` **177 checks,
+0 failures** (section [8] now pins each echoed channel's own timeline arriving intact on one output track, and the
+player's three shapes: one track asks = ON, ANOTHER track's EchoOff = ON, the asking track's own EchoOff = OFF);
+`--ui-strings` 45 of 45 in `en` and `ja`; `--selftest-ui`, `--selftest-transport`, `--selftest-edit`, `--mml-click`
+all exit 0; the imported song plays (`playing=1 ... bank="FF4 sample bank (22 articulations)"`, 90.52 s); the
+repackaged `dist/8Cetra/8Cetra.exe` is built from `build-ui`. **NOT VERIFIED, SAID PLAINLY:** that it SOUNDS 1:1 - the
+evidence is register-level (same sample addresses, same pitches, six voices feeding the reverb at the right depth), not
+an audio comparison; and `--mml-spans` still FAILs with the pre-existing "1143 spans overlap within a track" defect,
+which is not this round's and was failing before it.
+
+**FOUND, MEASURED, NOT FIXED - the reverb preset table is indexed one entry high.** With the oracle reading the SPU
+reverb coefficient registers (0x1F801DC0..), a stock song whose sequence header says `reverbType 3` (101 The Prelude)
+gets `00B1 007F 70F0 4FA8 ...` written - which is `kReverbPresets[2]`, "Studio Medium" - while
+`reverbPresetForType(3)` returns `kReverbPresets[3]`, "Studio Large". The driver maps header value N to the table's
+entry N-1 (type 1 = Room); the project's model maps N to entry N. So every FF7 song's reverb plays a different
+coefficient set here than on the hardware, and the FF4 export (header 4) plays Hall in this engine against Studio Large
+in a real player. It is a pre-existing mapping question with a cascade - `psxReverbInfo()` uses the same offset, and the
+conversion's Hall type constant, the reverb dialog's rows and four `spu_reverb` assertions all follow it - so it is
+recorded here rather than changed in the same pass that first made the reverb audible.
+
+**ALSO NOTED:** the two engines' tempo models disagree on the same stock FF7 file - The Prelude's 12-tick note spacing
+is 8117 frames in `--voice-trace` and 7281 in the real driver (~11%), independent of anything exported. It affects every
+song, not just FF4, and is its own investigation.
+
+### 17.9.66a The dialog path was a DIFFERENT body, and the user's own export found it
+
+The user, exporting through the Export dialog with The Dreadful Fight imported and the bank replaced:
+
+```
+PSF export failed: exportSong: the sequence at 0x0 is not inside the song's own overlay
+(0x2149384192 + 32768). Editing it here would mean editing the shared library
+```
+
+`0x2149384192` is `0x801D0000` - the Prelude's overlay - so the host was found and the container was
+right; `the sequence at 0x0` is `seq_.vma == 0`, which is what an FF4 ROM import's converted sequence has
+(it is not in an image yet). The export is supposed to fix that up from the host before it runs
+(`seq_.vma = hostSeq.vma; seq_.offset = ...`), and **that alignment lived only in `MainWindow::exportPsfTo`
+- the headless entry point**. The button went `onExportPsf` -> `io_dialogs::exportPsf` -> `exportSong`
+directly, skipping it. So `--export-psf` succeeded while every click on Export failed.
+
+**THIS IS AGENTS.md 5 EXACTLY, AND IT IS MINE**: I verified the binary I launched and the flag I added,
+not the path the user takes. The round's whole justification for `--export-psf` was "both defects lived
+behind a file dialog", and then the check I wrote took a different route past that dialog.
+
+**THE FIX - ONE BODY, AND A CHECK THAT TAKES THE BUTTON'S PATH.** `io_dialogs` keeps only the picker
+(`choosePsfSavePath`) and the core writer (`exportPsfToPath`); `MainWindow::exportPsfInteractive` is the
+button's body (resolve the host, ask for a path, then `exportPsfTo`), and `onExportPsf` is a status-bar
+wrapper around it. `--export-psf-dialog <path>` answers the save picker through
+`setSavePathOverrideForCheck` and runs `exportPsfInteractive`, so the user's path - host resolution, the
+alignment in `exportPsfTo`, the sequence patch, the bank rewrite - is what a script now drives. With the
+override unset, the real native save dialog runs exactly as before.
+
+**COMPILE-VERIFIED FIRST, THEN BLOCKED ON THE LINK - AND WHY THAT WAS NOT WORKED AROUND:** the box was
+running the previous `build-ui\ui\akseq-qt.exe` (the user's own session, started 22:49:54) and Windows locks
+a running image, so `link.exe` reported `LNK1104: cannot open file 'ui\akseq-qt.exe'`. Killing it from a
+second process is forbidden here (the kill is indistinguishable from a crash), so the round waited for the
+window to close rather than manufacturing a result. Everything up to the link - six translation units
+including `main.cpp`, `shell.cpp` and `io_dialogs.cpp` - compiled clean.
+
+**VERIFIED ONCE IT CLOSED.** `--export-psf-dialog scratch\verify\dialog_path_export.minipsf` on the FF4
+import wrote the file and printed the same splice numbers as the headless flag - no "sequence at 0x0", the
+user's error. THE TWO PATHS PRODUCE THE SAME BYTES (`SHA256 E384AC76...16FAC3` both ways), which is the
+property the defect was about: one body, two ways in. The repackaged `dist\8Cetra\8Cetra.exe`, run through
+that same dialog path, produced that same hash - so the binary the user launches carries the fix. The
+oracle on the dialog path's file: `driver=1`, SSA `{512,516,4094,5870,6390,11512}`, EON `0x0077`,
+REVERB_VOL 5644, and `tools/psf_export_compare.py` reports the app and the driver playing the same five
+articulations. ctest **55 of 55** again after the change.
+
+**THE LESSON, FOR THE NEXT ROUND:** a check flag is not the path unless it enters where the button enters.
+`--export-psf` should have called the button's body from the start, with only the picker stubbed; it does
+now, and `--export-psf-dialog` exists so the button's own route cannot rot unnoticed again.

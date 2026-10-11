@@ -415,7 +415,11 @@ void PianoRollView::rebuildLayout() {
   const int baseRowH = baseRowHeight_ > 0 ? baseRowHeight_ : 5;
   // THE USER'S VERTICAL ZOOM, on top of that scale. A row height that changed without `hasLayout_` being
   // cleared would draw the old rows at the new height and put the key column out of step with the notes.
-  const int rowH = std::clamp(static_cast<int>(std::lround(baseRowH * verticalZoom_)), 2, 60);
+  //
+  // THE 8px FLOOR IS THE MAXIMUM ZOOM-OUT, same rule as the arrangement's: "a maximum zoomout ... so there
+  // isn't too much on screen." Below 8px a key's black/white pattern and its note stop being readable and
+  // all 88 rows cram into a corner of the pane; the pane scrolls instead of squeezing.
+  const int rowH = std::clamp(static_cast<int>(std::lround(baseRowH * verticalZoom_)), 8, 60);
 
   akseq::view::PianoRollOptions options;
   options.title = title_.toStdString();
@@ -573,20 +577,37 @@ void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
                          (key % 12) == 8 || (key % 12) == 10;
     const bool sounding = std::binary_search(soundingKeys_.begin(), soundingKeys_.end(), key);
 
-    QColor face = isBlack ? theme_.keyBlack : theme_.keyWhite;
-    if (sounding) face = isBlack ? theme_.keyBlackAccent : theme_.keyWhiteAccent;
-    const int faceW = isBlack ? blackWidth : keySpanW;
     const int faceH = std::max(1, rowH - 1);
 
-    p.fillRect(QRect(0, y, faceW, faceH), face);
+    // THE WHITE KEY BED GOES UNDER EVERY ROW, INCLUDING AN ACCIDENTAL'S ROW.
+    //
+    // This was the whole defect, and it was invisible in the code: `keyBlack` is RGB(24,27,34) and the strip
+    // this column is painted on (`panelBg`) is RGB(25,29,37) — within 3 units of each other. With nothing
+    // drawn under a black key, the accidental's shortened fill and the bed it sat on were the same colour, so
+    // each accidental row read as ONE dark band spanning the full 56px column — measured in a screenshot, a
+    // black row was (25,29,37) from x=92 to x=202 with no keyWhite anywhere. "The black keys are extending to
+    // the edge of the keyboard when they shouldn't": they were, visually, because the white key they are
+    // supposed to be sitting ON was never painted.
+    //
+    // A black key is only shorter than a white one if the white one is behind it. That is also the order the
+    // on-screen keyboard stacks them in ("Then the black keys OVER them — the order a real keyboard is
+    // stacked in"), so the two surfaces now agree on how a keybed is built as well as on its colours.
+    const QColor bedFace = (!isBlack && sounding) ? theme_.keyWhiteAccent : theme_.keyWhite;
+    p.fillRect(QRect(0, y, keySpanW, faceH), bedFace);
+
+    if (isBlack) {
+      p.fillRect(QRect(0, y, blackWidth, faceH),
+                 sounding ? theme_.keyBlackAccent : theme_.keyBlack);
+    }
 
     // The seam between two keys, and the edge that makes a shortened black key read as sitting ON the
-    // white ones rather than merely being narrower.
+    // white ones rather than merely being narrower. The seam follows the KEY, not the row: a black key's
+    // seam is short and the white key's continues to the right of it.
     p.setPen(isBlack ? theme_.keyBlackEdge : theme_.keyWhiteShadow);
-    p.drawLine(0, y + faceH, faceW, y + faceH);
+    p.drawLine(0, y + faceH, isBlack ? blackWidth : keySpanW, y + faceH);
     if (isBlack) {
       p.setPen(theme_.keyBlackEdge);
-      p.drawLine(faceW - 1, y, faceW - 1, y + faceH);
+      p.drawLine(blackWidth - 1, y, blackWidth - 1, y + faceH);
     }
     // The keyboard's right edge. The DIVIDER is the 2px column drawn after this loop, at the same x.
     p.setPen(theme_.border);
@@ -594,8 +615,12 @@ void PianoRollView::paintKeyColumn(QPainter& p, int bodyY, int rowH) {
 
     // The octave caption. Every other pitch is placed by the key's own shape, which is why the octave is
     // the only label this column needs — and why it is drawn whenever the row can hold the text.
+    //
+    // ITS INK IS ALWAYS `keyBlack` NOW. The caption is right-aligned under the black keys' far edge, so it sits
+    // on the WHITE key bed whether or not the row is an accidental — the old pen keyed off `isBlack` and would
+    // have painted white-on-white the moment a C row was anything but a natural.
     if (row.isOctave && rowH >= 6) {
-      p.setPen(isBlack ? theme_.keyWhite : theme_.keyBlack);
+      p.setPen(theme_.keyBlack);
       p.drawText(QRect(0, y, keySpanW - 5, rowH), Qt::AlignRight | Qt::AlignVCenter,
                  QStringLiteral("C%1").arg(key / 12 - 1));
     }
@@ -1555,6 +1580,9 @@ void PianoRollView::mouseReleaseEvent(QMouseEvent* event) {
   if (!soundingKeys_.empty()) {
     soundingKeys_.clear();
     viewport()->update();
+    // THE KEY IS UP, and the shell stops the audition when it hears this — the release is the key-off,
+    // not just the end of the highlight.
+    emit pianoKeyReleased();
   }
 
   QAbstractScrollArea::mouseReleaseEvent(event);

@@ -1,0 +1,1058 @@
+// Landing FF1 in the document model — see nes_hub.h for the commitments this implements
+// (docs/40 §3, docs/39 §1, docs/36 §2-§4).
+
+#include "akseq/codec/nes/nes_hub.h"
+
+#include "akseq/codec/nes/nes_bank.h"  // the program-number contract (nesProgramNumber)
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string_view>
+#include <utility>
+
+namespace akseq::codec::nes {
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::kPpqn;
+using akseq::codec::akao::SourceDriver;
+using akseq::codec::akao::Track;
+
+std::int32_t masterTick(std::int32_t sourceTick) noexcept {
+  return sourceTick * kNesTicksToMaster;
+}
+
+// The common shape of every landed event: the source's own byte in `opcode`/`raw`, the canonical
+// category, and the master tick. `operandBytes` says how many of `raw` are meaningful.
+Event landedEvent(Category category, const char* mnemonic, std::uint8_t sourceOpcode,
+                  std::uint8_t operand, std::int32_t tick, std::int32_t deltaTime) {
+  Event event;
+  event.opcode = sourceOpcode;
+  event.category = category;
+  event.mnemonic = mnemonic;
+  event.tick = tick;
+  event.deltaTime = deltaTime;
+  event.operand = operand;
+  event.raw[0] = sourceOpcode;
+  event.operandBytes = 1;
+  return event;
+}
+
+// The FF1 length table in force, in frames: `lut_NoteLengths` indexed [tempoTable * 16 + code]
+// (docs/36 §3). The tempo table a track is in comes from its own `$F9-$FE` command, which is why
+// this is resolved per track rather than once per song.
+std::int32_t framesForLength(int tempoTable, int lengthCode) {
+  const auto lengths = ff1TempoLengths();
+  const std::size_t index =
+      static_cast<std::size_t>(tempoTable) * static_cast<std::size_t>(kFf1LengthCodeCount) +
+      static_cast<std::size_t>(lengthCode);
+  return index < lengths.size() ? static_cast<std::int32_t>(lengths[index]) : 0;
+}
+
+// --- one source track -------------------------------------------------------
+//
+// THE TRACE IS NOT THE SEQUENCE. The decoder's event log is a TRACE: a counted loop's body appears
+// in it once per play, because the walk really walks it again. The document model expresses that
+// repetition as a loop EDGE with a count (docs/40 §3 item 4, "loops as edges"), so the landing
+// keeps the FIRST visit to each source offset and drops the replays, carrying its own single-pass
+// master tick — the same shape an AKAO track has (one `LoopStart`, one `LoopUntil count`).
+// THE VOICE A CHANNEL *IS*, SEEDED WHEN THE STREAM NEVER NAMES ONE. A NES channel's timbre normally
+// arrives as a command — `$E0-$EF`'s envelope in FF1, `$F6` in FF2, `$F5-$F7` in FF3 — but not every
+// stream sends one: FF2 song 18's triangle track has no `$F6` at all. A track with NO instrument
+// event falls back to the bank's program 0, and program 0 is always Pulse12, so that triangle played
+// as a 12.5% pulse. That is the user's second report verbatim: "channel 3 should always be the
+// triangle; it doesn't sound like one" (and the same gap made the FF3 kick a pulse and the FF3 noise
+// channel a pulse before the FF3 seed). Seeding the channel's OWN voice at tick 0 fixes the whole
+// class, and a real timbre later in the stream still overrides it, because it lands later.
+void seedChannelVoiceIfUnnamed(Track& track, NesVoiceIndex voice, NesImportTally& tally) {
+  for (const Event& event : track.events) {
+    // `mnemonic` is a `const char*` interned literal, so it is compared by CONTENT: an address
+    // compare (C4130) would compare pointers and silently never match. "EnvPattern" counts as naming
+    // the voice too: FF1's `$E0-$EF` is its instrument command (docs/36 §2.2) and carries the program
+    // number on the bank's contract.
+    if (event.category != Category::Control) continue;
+    const std::string_view mnemonic(event.mnemonic);
+    if (mnemonic == "Instrument" || mnemonic == "EnvPattern") return;
+  }
+  Event seed = landedEvent(Category::Control, "Instrument", 0,
+                           static_cast<std::uint8_t>(nesProgramNumber(voice, 0)), 0, 0);
+  seed.operand = nesProgramNumber(voice, 0);
+  track.events.insert(track.events.begin(), seed);
+  ++tally.instrumentChanges;
+}
+
+void landTrack(const Ff1Track& source, Track& track, NesHubSong& out) {
+  NesImportTally& tally = out.tally;
+
+  // Where each loop's `LoopStart` landed, so its closing command can point at it.
+  std::map<std::uint16_t, std::uint32_t> loopStartIndex;
+  std::map<std::uint16_t, const Ff1LoopEdge*> edgeByCommand;
+  std::map<std::uint16_t, std::vector<const Ff1LoopEdge*>> edgesByBodyBegin;
+  for (const Ff1LoopEdge& edge : source.loopEdges) {
+    edgeByCommand[edge.atOffset] = &edge;
+    edgesByBodyBegin[edge.bodyBegin].push_back(&edge);
+  }
+  // The decoder records a note beside its event, and the note carries what the event does not.
+  std::map<std::uint16_t, const Ff1Note*> noteByOffset;
+  for (const Ff1Note& note : source.notes) noteByOffset[note.offset] = &note;
+
+  std::set<std::uint16_t> visited;
+  std::int32_t tick = 0;  // MASTER ticks, single pass
+  int tempoTable = 0;
+  bool trackHasTempo = false;
+  // FF1 HAS NO VOLUME OPCODE. The `$E0-$EF` envelope pattern IS the volume macro, and the `$F8` speed
+  // says how fast it is traversed (docs/36 §4/§5), so the walker keeps the channel's current pair and
+  // expands the curve over each note (see the note case). Without this an FF1 import is flat — the
+  // user's "I'm not hearing any volume expression set for the macros".
+  int currentEnvPattern = 0;
+  int currentEnvSpeed = 0;
+
+  for (const Ff1Event& entry : source.events) {
+    if (!visited.insert(entry.offset).second) continue;  // a replay: the loop edge carries it
+    const std::uint8_t opcode = entry.opcode;
+
+    // The volume macro's two halves, kept as the walk passes them (see the declaration above).
+    if (opcode >= 0xE0 && opcode <= 0xEF) currentEnvPattern = static_cast<int>(opcode & 0x0F);
+    if (opcode == 0xF8) currentEnvSpeed = static_cast<int>(entry.operand & 0x0F);
+
+    // A loop's body may begin here, and the model's `LoopStart` has to precede the body.
+    const auto begins = edgesByBodyBegin.find(entry.offset);
+    if (begins != edgesByBodyBegin.end()) {
+      for (const Ff1LoopEdge* edge : begins->second) {
+        Event start = landedEvent(Category::Loop, "LoopStart", 0, 0, tick, 0);
+        start.operandBytes = 0;  // the source's own byte for this edge is the `$Dn` at its END
+        loopStartIndex[edge->atOffset] = static_cast<std::uint32_t>(track.events.size());
+        track.events.push_back(start);
+      }
+    }
+
+    if (opcode < 0xC0 || opcode < 0xD0) {
+      if (opcode < 0xC0) {
+        // NOTE (docs/36 §2.2): key and written span come from the decoder's note record.
+        const auto found = noteByOffset.find(entry.offset);
+        if (found == noteByOffset.end()) {
+          out.tally.losses.push_back("a note event had no note record");
+          continue;
+        }
+        const Ff1Note& note = *found->second;
+        const std::int32_t span = masterTick(note.lengthFrames);
+        Event event = landedEvent(Category::Note, "Note", opcode, note.lengthCode, tick, span);
+        event.duration = span;  // a NES note sounds its whole written span (no driver cut)
+        // CHANNEL 3 SOUNDS AN OCTAVE LOWER THAN THE SQUARES, and the written byte says the same thing on
+        // both (docs/36 §4: "octave 0-5, C2-B7 for squares; triangle one octave lower"). The decoders
+        // give every channel the squares' key, so the triangle has to be dropped an octave HERE or it
+        // plays sharp. Measured against the hardware's own register stream (FF3 Battle 2, first 60 s):
+        // pulse1 and pulse2 agree within 0-1 semitone, while the triangle's pitches sat +15 semitones
+        // high because of exactly this.
+        event.key = source.channel == Ff1Channel::Triangle ? note.key - 12 : note.key;
+        // The source byte (in `raw[0]`, set by landedEvent) IS the pitch class and the length code;
+        // this is the same value the FF7 decoder puts in `signedOperand` for its note opcodes.
+        event.signedOperand = static_cast<std::int32_t>(opcode >> 4);
+        // THE ENVELOPE PROGRAM IS FF1'S ONLY VOLUME, and the level that belongs at the note's own tick
+        // now PRECEDES the note. The player's cue order inside a frame is NoteOff, NoteOn, Volume, so a
+        // level emitted before the note-on IS the level the note keys on; emitted after it (as it was)
+        // the note keyed on the PREVIOUS note's level and this one only took effect at the note's end.
+        // Four defects were fixed to get here: the `speed > 0` guard dropped speed index 0 — the
+        // FASTEST rate, `ff1EnvSpeeds()[0] = 0x80`; `framesPerStep` used the LUT index as if it were the
+        // 8.3 rate (the law is `8 / ff1EnvSpeeds()[index]`); the operand was pre-scaled to 0..127 and
+        // then clamped to 0..15 by the codec, collapsing every level >= 2 to 127; and the timing was
+        // stamped by the codec's own cursor. The model's contract is the RAW 0..15 level.
+        // The rest of the curve is the same expansion the FF2 landing now uses (one event per change,
+        // `8 / rate` frames apart) and is the next change here — it needs this fixture's expectations
+        // updated, since pattern 0 at rate 0x80 changes inside the note's first frames.
+        // CHANNEL 3 IS A GATED CHANNEL: the 2A03 triangle has no volume register at all, so a volume
+        // level or curve here is an effect the hardware cannot play (the user: "volume effects won't work
+        // on channel 3, it's a gated channel"). docs/36 4 says FF1's envelope select is squares-only.
+        const bool gatedTriangle = source.channel == Ff1Channel::Triangle;
+        const int attackVolume = gatedTriangle ? 0
+                                              : ff1EnvelopeVolumeAt(currentEnvPattern, currentEnvSpeed, 0);
+        if (!gatedTriangle) {
+          track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
+                                             static_cast<std::uint8_t>(attackVolume), tick, 0));
+          ++tally.volumeChanges;
+        }
+        // THE REST OF THE CURVE: one event per CHANGE, `8 / rate` frames apart, at the driver's own
+        // traversal law. Pushed AFTER the note, which is safe now that `nes_to_akao.cpp` breaks a
+        // sounding note into pieces at each `Volume` tick (`controlTicks`).
+        if (!gatedTriangle) {
+          const int rate =
+              static_cast<int>(ff1EnvSpeeds()[static_cast<std::size_t>(currentEnvSpeed)]);
+          const double framesPerStep = rate > 0 ? 8.0 / static_cast<double>(rate) : 0.0;
+          int lastVolume = attackVolume;
+          for (int step = 1;; ++step) {
+            const double frames =
+                framesPerStep > 0.0 ? static_cast<double>(step) * framesPerStep : 0.0;
+            const std::int32_t at = tick + masterTick(static_cast<int>(frames));
+            if (at >= tick + span) break;
+            const int volume = ff1EnvelopeVolumeAt(currentEnvPattern, currentEnvSpeed, step);
+            if (volume != lastVolume) {
+              lastVolume = volume;
+              track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
+                                                 static_cast<std::uint8_t>(volume), at, 0));
+              ++tally.volumeChanges;
+            }
+            if (framesPerStep <= 0.0) break;  // rate 0: the driver holds the first entry
+          }
+        }
+        track.events.push_back(event);
+        ++tally.notes;
+        if (note.key < 0) ++tally.buggedOctaveNotes;
+        tick += span;
+        continue;
+      }
+      // REST: the duration is the length table's entry for this code (docs/36 §2.2).
+      const std::int32_t span = masterTick(framesForLength(tempoTable, opcode & 0x0F));
+      Event event = landedEvent(Category::Rest, "Rest", opcode, opcode & 0x0F, tick, span);
+      event.duration = span;
+      track.events.push_back(event);
+      ++tally.rests;
+      tick += span;
+      continue;
+    }
+
+    if (opcode < 0xD8) {
+      // LOOP COMMAND: the body's end. The model's own vocabulary carries it, with the play count
+      // NORMALIZED (`$Dn` means n+1 plays, docs/36 §2.3) and the destination as the `LoopStart`'s
+      // event index.
+      const auto edge = edgeByCommand.find(entry.offset);
+      // COUNT 0 IS FOREVER, NOT "PLAY 255 TIMES". An AKAO `0xC9` with operand 0 is the UNBOUNDED loop -
+      // the FF7 songs' own convention - and the player's timeline expands a non-zero count into that many
+      // extra passes. A count-0 `LoopUntil` therefore made FF2 song 4's tidy 3,144-tick sequence expand to
+      // ~800,000 ticks: a 157-minute transport, a piano roll bleeding off screen, and the user's report
+      // "some songs are mass looping to a point where the notation is bleeding off screen". The COUNT
+      // decides, not only the opcode.
+      const bool infinite = opcode == 0xD0;
+      std::uint32_t target = 0;
+      int plays = 0;
+      if (edge != edgeByCommand.end()) {
+        const auto start = loopStartIndex.find(edge->second->atOffset);
+        if (start != loopStartIndex.end()) target = start->second;
+        plays = edge->second->plays;
+      } else {
+        tally.losses.push_back("a loop command had no decoded edge");
+      }
+      // `plays == 0` is the unbounded loop (see above); `$D0` is the driver's own infinite opcode.
+      const bool unbounded = infinite || plays == 0;
+      Event event = unbounded
+                        ? landedEvent(Category::Jump, "LoopForever", opcode, 0, tick, 0)
+                        : landedEvent(Category::Loop, "LoopUntil", opcode,
+                                      static_cast<std::uint8_t>(std::min(plays, 255)), tick, 0);
+      event.target = target;
+      track.events.push_back(event);
+      track.loops = true;
+      if (unbounded) {
+        ++tally.infiniteLoops;
+        track.loopPoint = target;
+      } else {
+        ++tally.countableLoops;
+        tally.loopPlays += plays;
+        track.loopPoint = target;
+        track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
+      }
+      continue;
+    }
+
+    if (opcode < 0xE0) {
+      // OCTAVE `$D8-$DF`: the driver masks `$07`, so `$DC-$DF` are the bugged selects (docs/36
+      // §2.2, "produce garbage frequencies") — the notes they produce are the key = -1 ones.
+      const int octave = opcode - 0xD8;
+      Event event = landedEvent(
+          Category::Control, octave > kFf1OctaveCount - 1 ? "OctaveBugged" : "Octave", opcode,
+          static_cast<std::uint8_t>(octave), tick, 0);
+      track.events.push_back(event);
+      ++tally.octaveChanges;
+      continue;
+    }
+
+    if (opcode < 0xF0) {
+      // INSTRUMENT: the `$E0-$EF` envelope pattern (docs/36 §4). The operand is a PROGRAM NUMBER on
+      // the bank's contract (nes_bank.h), because this engine has no duty command — square 1 is
+      // fixed at 25% and square 2 at 12.5% (docs/36 §4), which the channel identity carries.
+      const NesVoiceIndex voice = source.channel == Ff1Channel::Square1
+                                      ? NesVoiceIndex::Pulse25
+                                      : (source.channel == Ff1Channel::Square2 ? NesVoiceIndex::Pulse12
+                                                                               : NesVoiceIndex::Triangle);
+      Event event = landedEvent(Category::Control, "EnvPattern", opcode,
+                                static_cast<std::uint8_t>(
+                                    nesProgramNumber(voice, static_cast<int>(opcode & 0x0F))),
+                                tick, 0);
+      track.events.push_back(event);
+      ++tally.instrumentChanges;
+      continue;
+    }
+
+    if (opcode == 0xFF) {
+      Event event = landedEvent(Category::End, "End", opcode, 0, tick, 0);
+      event.operandBytes = 0;
+      track.events.push_back(event);
+      track.reachedEnd = true;
+      break;
+    }
+
+    if (opcode == 0xF8) {
+      // ENVELOPE SPEED (docs/36 §4): the source's own operand byte.
+      Event event = landedEvent(Category::Control, "EnvSpeed", opcode, entry.operand, tick, 0);
+      track.events.push_back(event);
+      ++tally.instrumentChanges;
+      continue;
+    }
+
+    if (opcode >= 0xF9) {
+      // TEMPO `$F9-$FE`: per channel in this engine, kept per track in the model (docs/40 §3 item
+      // 3). The master stores the tempo code, not a narrowed BPM.
+      tempoTable = (opcode - 0x09) & 0x0F;
+      trackHasTempo = true;
+      Event event = landedEvent(Category::Tempo, "TempoTable", opcode,
+                                static_cast<std::uint8_t>(tempoTable), tick, 0);
+      track.events.push_back(event);
+      ++tally.tempoChanges;
+      continue;
+    }
+
+    // $F0-$F7: "does absolutly nothing" (the disassembly's own words). Kept as an event so the
+    // import is a faithful transcription, and counted so nobody mistakes the driver's own dead
+    // bytes for expressiveness.
+    Event event = landedEvent(Category::Control, "Nop", opcode, 0, tick, 0);
+    track.events.push_back(event);
+    ++tally.nopCommands;
+  }
+
+  track.endTick = tick;
+  // NOTE: FF1 needs no seed here — its `$E0-$EF` envelope is MANDATORY in the driver (docs/36 §4),
+  // so every FF1 stream names its voice with an `EnvPattern` event, which this helper counts.
+  if (trackHasTempo) ++tally.perTrackTempos;
+  if (!source.reachedEnd && !source.loopsForever) {
+    tally.losses.push_back("a track neither ended nor looped");
+  }
+}
+
+}  // namespace
+
+// --- FF2 (docs/37) ----------------------------------------------------------
+//
+// Three differences from FF1 drive this landing, and each is visible in the code below:
+//
+//   * a TIE extends the note it follows (`$D0-$DF`, docs/37 §2.2), and the decoder has already added
+//     the tie's ticks to that note's `lengthTicks` — so the tie is COUNTED, not transcribed twice;
+//   * the tempo is a real BPM (`$E0 tt`, BPM = 2 * tt) and the accumulator is song-global, so the
+//     master stores the derived BPM on the event and keeps the source operand in `raw`;
+//   * a loop arms its counter BEFORE its body (`$F7 nn` / `$F8-$FB`), the opposite end of the body
+//     from FF1's trailing `$Dn`, so `LoopStart` lands at the arming command and the count is the
+//     play count directly (FF2 has no n+1 rule).
+namespace {
+
+std::int32_t ff2DurationOf(int lengthCode) {
+  const auto table = ff2Durations();
+  const std::size_t index = static_cast<std::size_t>(lengthCode);
+  return index < table.size() ? static_cast<std::int32_t>(table[index]) : 0;
+}
+
+void landFf2Track(const Ff2Track& source, Track& track, NesHubSong& out) {
+  NesImportTally& tally = out.tally;
+
+  std::map<std::uint16_t, const Ff2Note*> noteByOffset;
+  for (const Ff2Note& note : source.notes) noteByOffset[note.offset] = &note;
+
+  // EVERY EVENT IS LANDED IN WALK ORDER, AND NOTHING IS DEDUPLICATED. The previous landing dropped
+  // every repeat of a source offset on the assumption that a repeat is a loop replay the emitted
+  // `LoopStart`/`LoopUntil` edges would reproduce. That assumption is FALSE for FF2, and it was the
+  // desync the user hears:
+  //
+  //  * `$FD` is the ODD-PASS BREAK — the second pass of a phrase leaves it early (song 19's channel 0
+  //    plays body1, then body2, then body1 again and breaks to the tail). The passes therefore contain
+  //    DIFFERENT music even though they start at the same offsets, and AKAO's loop vocabulary (a
+  //    `0xC9` at the END of a body) cannot express a mid-body early exit at all.
+  //  * Landing an FF2 phrase as `LoopStart` + one deduplicated pass + `LoopUntil` produced TWO `0xC9`s
+  //    for one phrase (one from the `$FD`, one from the `$FC`) and lost the broken pass — which is
+  //    exactly "some don't get interrupted, some loop when they're not".
+  //
+  // The decoder's walk already IS the music: it unrolls a counted loop exactly as often as the driver
+  // plays it, and applies `$FD`'s parity on the pass the driver does. So the landing reproduces the
+  // walk literally, and expresses only the SONG's outer cycle as a loop (a `$FE` closing onto a state
+  // the driver has already been in) — the one loop AKAO's 0xC8/0xC9 can represent faithfully.
+  std::map<std::uint16_t, std::uint32_t> landedIndexByOffset;
+  std::int32_t tick = 0;
+  std::uint32_t loopBodyIndex = 0;
+  bool loopBodyPlaced = false;
+  // The channel volume the `$E1-$EF` writes have left in force. It is the BASE of the volume
+  // envelope's curve (`floor(channelVolume * value / 15)`, docs/37 §3.1), so the expansion needs the
+  // value at each note, not the track's final one.
+  int channelVolumeNow = source.channelVolume;
+  // The most recent `$F6`'s volume envelope: the curve a note-on restarts (`docs/37 §3.1`: the
+  // envelope's position resets at every note).
+  Ff2VolumeEnvelope volumeEnvelopeNow = source.instrument.volume;
+  // Where the song's outer cycle returns to, so its `LoopStart` can precede that body.
+  const bool hasCycle = source.loopsForever;
+  const std::uint16_t cycleBodyOffset = source.loopDest;
+
+  for (const Ff2Event& entry : source.events) {
+    // The song's outer loop starts here: the model's `LoopStart` must precede the body, and the
+    // cycle's destination is an ordinary music byte (not a loop command), so it is found by offset.
+    if (hasCycle && !loopBodyPlaced && entry.offset == cycleBodyOffset) {
+      Event start = landedEvent(Category::Loop, "LoopStart", 0, 0, tick, 0);
+      start.operandBytes = 0;
+      track.events.push_back(start);
+      loopBodyIndex = static_cast<std::uint32_t>(track.events.size() - 1);
+      loopBodyPlaced = true;
+      track.loops = true;
+    }
+    const std::uint8_t opcode = entry.opcode;
+    const std::uint32_t landedIndex = static_cast<std::uint32_t>(track.events.size());
+
+    if (opcode < 0xC0) {
+      const auto found = noteByOffset.find(entry.offset);
+      if (found == noteByOffset.end()) {
+        tally.losses.push_back("an FF2 note event had no note record");
+        continue;
+      }
+      const Ff2Note& note = *found->second;
+      const std::int32_t span = masterTick(note.lengthTicks);  // ties are already inside it
+      const std::int32_t noteTick = tick;
+      Event event = landedEvent(Category::Note, "Note", opcode, note.lengthCode, tick, span);
+      event.duration = span;
+      // Channel 3 is an octave below the squares for the same written octave — see the FF1 note above.
+      event.key = source.channel == Ff2Channel::Triangle ? note.key - 12 : note.key;
+      event.signedOperand = static_cast<std::int32_t>(opcode >> 4);
+
+      // THE VOLUME ENVELOPE IS THE MACRO. FF2's `$E1-$EF` write sets only the channel's BASE level,
+      // and docs/37 §2.3 says the hardware IGNORES it while a volume envelope is selected; the audible
+      // volume is `floor(channelVolume * value / 15)` (§3.1) and the curve restarts at every note-on.
+      // Before this NOTHING about the envelope reached the target — the user's "the volume register
+      // macros ... are all being ignored".
+      //
+      // The whole curve is scheduled now, and it can be, because `nes_to_akao.cpp` breaks a sounding
+      // note into pieces at each `Volume` tick (see `controlTicks` there). TWO TIMESCALES: the steps are
+      // counted in FRAMES while notes are counted in tempo-scaled ticks (docs/37 §2.4), so a step's tick
+      // offset is `waitFrames * tempoOperand / 75` in source ticks, then to master. Only CHANGES become
+      // events, so a tremolo written out longhand (`$BE87`'s 15:3 / 12:3) does not become one per frame.
+      //
+      // THE FIRST CHANGE IS PUSHED BEFORE THE NOTE EVENT. A change whose tick equals the note's own
+      // tick is not a boundary the codec can split at, and the player's cue order inside a frame is
+      // NoteOff, NoteOn, Volume — so putting it first makes the note key on and THEN take its attack
+      // level, instead of leaving that level at the previous note's end.
+      std::vector<std::pair<std::int32_t, int>> curve;
+      if (!volumeEnvelopeNow.steps.empty() && span > 0) {
+        const int tempo = source.tempoOperand > 0 ? source.tempoOperand : 75;
+        std::int32_t frames = 0;
+        int lastVolume = -1;
+        for (const Ff2VolumeEnvelope::Step& step : volumeEnvelopeNow.steps) {
+          const std::int32_t at = noteTick + masterTick(frames * tempo / 75);
+          if (at >= noteTick + span) break;
+          const int volume = (channelVolumeNow * static_cast<int>(step.value)) / 15;
+          if (volume != lastVolume) {
+            // Same tick as a change already scheduled: the later value wins.
+            if (!curve.empty() && curve.back().first == at) {
+              curve.back().second = volume;
+            } else {
+              curve.push_back({at, volume});
+            }
+            lastVolume = volume;
+          }
+          if (step.waitFrames == 0) break;  // a zero wait would repeat for ever
+          frames += step.waitFrames;
+        }
+      }
+      std::size_t nextChange = 0;
+      // CHANNEL 3 IS GATED (see the FF1 note): the triangle gets no volume events at all.
+      const bool ff2GatedTriangle = source.channel == Ff2Channel::Triangle;
+      if (!ff2GatedTriangle && !curve.empty() && curve.front().first <= noteTick) {
+        track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
+                                           static_cast<std::uint8_t>(curve.front().second), noteTick, 0));
+        ++tally.volumeChanges;
+        nextChange = 1;
+      }
+      track.events.push_back(event);
+      ++tally.notes;
+      for (; !ff2GatedTriangle && nextChange < curve.size(); ++nextChange) {
+        track.events.push_back(landedEvent(Category::Control, "Volume", 0xA3,
+                                           static_cast<std::uint8_t>(curve[nextChange].second),
+                                           curve[nextChange].first, 0));
+        ++tally.volumeChanges;
+      }
+      tick += span;
+      continue;
+    }
+
+    if (opcode < 0xD0) {
+      const std::int32_t span = masterTick(ff2DurationOf(opcode & 0x0F));
+      Event event = landedEvent(Category::Rest, "Rest", opcode, opcode & 0x0F, tick, span);
+      event.duration = span;
+      track.events.push_back(event);
+      ++tally.rests;
+      tick += span;
+      continue;
+    }
+
+    if (opcode < 0xE0) {
+      // TIE: the decoder has ALREADY added these ticks to the sounding note's `lengthTicks` and to
+      // its own tick cursor, so the master must not add them a second time — the tie is counted as
+      // a source fact, and its span is inside the note's.
+      ++tally.tiesFolded;
+      continue;
+    }
+
+    if (opcode == 0xE0) {
+      // TEMPO: BPM = 2 * operand (docs/37 §2.4). The master stores the BPM it will play at and the
+      // source's own operand byte in `raw`.
+      const int bpm = 2 * static_cast<int>(entry.operand);
+      Event event = landedEvent(Category::Tempo, "TempoBpm", opcode, entry.operand, tick, 0);
+      event.operand = bpm;
+      event.raw[1] = entry.operand;
+      event.operandBytes = 2;
+      track.events.push_back(event);
+      ++tally.tempoChanges;
+      continue;
+    }
+
+    if (opcode < 0xF0) {
+      // CHANNEL 3 IS GATED: the 2A03 triangle has no volume register, so the driver's channel volume is
+      // not an effect it can play. Consume the opcode and emit nothing.
+      if (source.channel == Ff2Channel::Triangle) continue;
+      // VOLUME `$E1-$EF`: the opcode carries the level (docs/37 §2.3, no +1).
+      Event event = landedEvent(Category::Control, "Volume", opcode,
+                                static_cast<std::uint8_t>(opcode - 0xE0), tick, 0);
+      track.events.push_back(event);
+      // The BASE the volume envelope scales (`floor(channelVolume * value / 15)`, docs/37 §3.1),
+      // kept for the notes that follow it.
+      channelVolumeNow = opcode - 0xE0;
+      ++tally.volumeChanges;
+      continue;
+    }
+
+    if (opcode < 0xF6) {
+      Event event = landedEvent(Category::Control, "Octave", opcode,
+                                static_cast<std::uint8_t>(opcode - 0xF0), tick, 0);
+      track.events.push_back(event);
+      ++tally.octaveChanges;
+      continue;
+    }
+
+    if (opcode == 0xF6) {
+      // INSTRUMENT `$F6`: the ctrl template and the two envelope ADDRESSES (docs/37 §2.3). Both
+      // addresses fit the model's own fields, so nothing about them is approximated — and the
+      // operand is the PROGRAM NUMBER the ctrl's own duty bits select (bits 6-7).
+      const int dutyBits = (static_cast<int>(entry.instrument.ctrl) >> 6) & 0x03;
+      const NesVoiceIndex voice =
+          source.channel == Ff2Channel::Triangle
+              ? NesVoiceIndex::Triangle
+              : (dutyBits == 0   ? NesVoiceIndex::Pulse12
+                 : dutyBits == 1 ? NesVoiceIndex::Pulse25
+                 : dutyBits == 2 ? NesVoiceIndex::Pulse50
+                                 : NesVoiceIndex::Pulse75);
+      Event event = landedEvent(Category::Control, "Instrument", opcode,
+                                static_cast<std::uint8_t>(nesProgramNumber(voice, 0)), tick, 0);
+      event.operand = nesProgramNumber(voice, 0);
+      event.target = entry.instrument.pitchEnvelope;
+      // The volume envelope's ADDRESS still has to be carried: `operand` is the program now, and
+      // `target` is the pitch envelope, so it goes in the one spare int32 this model has.
+      event.signedOperand = static_cast<std::int32_t>(entry.instrument.volumeEnvelope);
+      event.raw[1] = entry.instrument.ctrl;
+      event.operandBytes = 2;
+      track.events.push_back(event);
+      // The envelope the notes that follow will restart (docs/37 §3.1). The ADDRESS still travels in
+      // `signedOperand` for readers that want the source fact; the STEPS are what make it audible.
+      volumeEnvelopeNow = entry.instrument.volume;
+      ++tally.instrumentChanges;
+      continue;
+    }
+
+    if (opcode < 0xFC) {
+      // LOOP BEGIN `$F7 nn` / `$F8-$FB`: COUNTED, and ALREADY UNROLLED by the walk — the body that
+      // follows appears in this event list as many times as the driver plays it. Emitting a
+      // `LoopStart` here would ask AKAO to repeat a body that is already present, doubling it. Only
+      // the tally records the source's counter, so nothing is silently dropped from the report.
+      ++tally.countableLoops;
+      tally.loopPlays += opcode == 0xF7 ? static_cast<int>(entry.operand)
+                                        : static_cast<int>(opcode - 0xF6);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      continue;
+    }
+
+    if (opcode == 0xFC || opcode == 0xFD) {
+      // LOOP END / ODD BREAK: the walk already took the branch — and on an `$FD` pass it LEFT the
+      // phrase early, which is why the passes are unrolled above. A source fact with nothing left to
+      // schedule.
+      continue;
+    }
+
+    if (opcode == 0xFE) {
+      // GOTO `$FE`. Every intermediate goto is already reflected in the walk order (the decoder
+      // followed it), so it emits nothing — EXCEPT the one that closed the song's cycle, which
+      // becomes the model's own unbounded loop. `LoopForever` is encoded as `0xC9` operand 0
+      // (256 passes), AKAO's only way to say "for ever".
+      if (!source.loopsForever) continue;
+      Event event = landedEvent(Category::Jump, "LoopForever", opcode, 0, tick, 0);
+      event.target = loopBodyIndex;
+      track.events.push_back(event);
+      ++tally.infiniteLoops;
+      track.loops = true;
+      track.loopPoint = loopBodyIndex;
+      track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      continue;
+    }
+
+    Event event = landedEvent(Category::End, "End", opcode, 0, tick, 0);
+    event.operandBytes = 0;
+    track.events.push_back(event);
+    landedIndexByOffset[entry.offset] = landedIndex;
+    track.reachedEnd = true;
+    // FF2 §1 IS A SEQUENCE-LEVEL FEATURE THIS IMPORT STILL CANNOT EXPRESS, and the loss is recorded
+    // where it happens rather than left implicit: docs/37 §2.3 says `$FF` is "end of the whole track"
+    // — the FIRST channel to reach it stops everything and the interrupted (looping) track RESUMES
+    // from the position it was at. A single-track import has no way to schedule that resume, so each
+    // channel is walked to its own `$FF` and a fanfare that interrupted a battle theme in the game
+    // simply ends here. This is the part of the user's "some don't get interrupted" that is a MODEL
+    // gap, not a decode bug (the decode is exact — see the cycle rule in docs/37 §8).
+    tally.losses.push_back(
+        "an FF2 track reached $FF: the hardware stops the whole sequence and resumes the interrupted "
+        "track (docs/37 1), which a one-track-at-a-time import cannot schedule");
+    break;
+  }
+
+  if (hasCycle && !loopBodyPlaced) {
+    tally.losses.push_back("an FF2 song cycle did not land its loop body (the cycle's destination "
+                           "offset was never landed as an event)");
+  }
+
+  track.endTick = tick;
+  // The channel identity is the fallback voice. FF2 song 18's triangle stream carries NO `$F6` at
+  // all, so without this seed its track landed with no instrument event, the player resolved program
+  // 0 and the triangle played as a 12.5% pulse — the user's "channel 3 doesn't sound like a
+  // triangle". A real `$F6` still overrides it.
+  seedChannelVoiceIfUnnamed(track,
+                            source.channel == Ff2Channel::Triangle ? NesVoiceIndex::Triangle
+                                                                   : NesVoiceIndex::Pulse12,
+                            tally);
+  if (!source.reachedEnd && !source.loopsForever) {
+    tally.losses.push_back("a track neither ended nor looped");
+  }
+}
+
+}  // namespace
+
+// --- FF3 (docs/38) ----------------------------------------------------------
+//
+// Five channels, and the two that no AKAO source has: NOISE and the KICK.
+//
+//   * NOISE LANDS AS A FLAG, NOT AS A TRACK KIND (the user's design, docs/40 §3 item 1): the notes
+//     land on the channel's placeholder program like any others, and a `Control` `NoiseOn` event
+//     carrying the period code precedes the first noise note — re-emitted whenever the key (the
+//     period) changes, because that is what the effects lane has to draw — with `NoiseOff` where
+//     the channel stops sounding. Each target maps the period its own way (SNES `DF`, FF7 `0xAC`).
+//   * THE KICK LANDS AS A PERCUSSION VOICE (`Track::voiceKind`): its notes are events, so their
+//     `key` is -1 (the model's "not a note") and their mnemonic says what they are. The sound is
+//     the synthesis model's business (Phase 2's `synthesizeNesKick`), not a sample pointer's.
+//   * TWO LOOP LEVELS: `$FB` arms a level, `$FC` closes the innermost one, `$FD` is the odd-pass
+//     break (docs/39 §6.2's own edge kind, and docs/40 §3 item 4), `$FE` a branch.
+namespace {
+
+std::int32_t ff3DurationOf(int lengthCode) {
+  const auto table = ff3Durations();
+  const std::size_t index = static_cast<std::size_t>(lengthCode);
+  return index < table.size() ? static_cast<std::int32_t>(table[index]) : 0;
+}
+
+void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
+                   const std::vector<Ff3AsrEnvelope>* envelopes) {
+  // THE VOLUME ENVELOPE THIS TRACK SELECTED, if any: `$F5-$F7`'s low nibble. The driver advances one step
+  // per MUSIC TICK (ff3j.asm: the per-channel loop at 36/8B8A calls "update channel envelopes" inside
+  // `$81E6` "update channel script"), and our tick conversion already knows what a tick is, so a step is
+  // `masterTick(1)` apart. The release run is placed at the note's three-quarter point (docs/38).
+  int volumeEnvelope = -1;
+  NesImportTally& tally = out.tally;
+  const bool noiseChannel = source.channel == Ff3Channel::Noise;
+  const bool kickChannel = source.channel == Ff3Channel::Kick;
+  if (kickChannel) track.voiceKind = akseq::codec::akao::VoiceKind::Percussion;
+
+  std::map<std::uint16_t, const Ff3LoopEdge*> edgeByCommand;
+  for (const Ff3LoopEdge& edge : source.loopEdges) edgeByCommand[edge.atOffset] = &edge;
+  std::map<std::uint16_t, const Ff3Note*> noteByOffset;
+  for (const Ff3Note& note : source.notes) noteByOffset[note.offset] = &note;
+
+  std::map<std::uint16_t, std::uint32_t> landedIndexByOffset;
+  std::int32_t tick = 0;
+  // NO OFFSET DEDUP, for the reason FF2's landing lost its own (see the long note above): the walk IS the
+  // music — counted loops unrolled exactly as the driver plays them, a `$FD` volta breaking on the pass
+  // the driver breaks it — and only the SONG's outer cycle becomes a loop edge. FF3's five tracks used to
+  // end at five different ticks precisely because this dedup collapsed each channel differently.
+  std::uint32_t loopBodyIndex = 0;
+  bool loopBodyPlaced = false;
+  const bool hasCycle = source.loopsForever;
+  const std::uint16_t cycleBodyOffset = source.loopDest;
+  int lastNoiseKey = -1;
+  bool noiseOn = false;
+
+  // THE NOISE AND KICK CHANNELS MUST NAME THEIR OWN VOICE, because neither ever sends the `$F5-$F7`
+  // timbre command that the branch below uses to name a voice. Without this seed both tracks land
+  // with NO program at all, the player resolves program 0, and the NES bank's slot 0 is Pulse12 —
+  // which is exactly the user's two reports: the kick came out as "a tone that sounds like a pulse"
+  // instead of the synthesized drum (the round-25 one-shot `spuLoop` fix was necessary but could not
+  // be heard, because the kick's articulation was never selected), and the noise channel played the
+  // pulse too instead of its generator. A real `$F5-$F7` later in the stream still overrides this.
+  if (noiseChannel || kickChannel) {
+    const NesVoiceIndex channelVoice = kickChannel ? NesVoiceIndex::Kick : NesVoiceIndex::Noise;
+    Event seed = landedEvent(Category::Control, "Instrument", 0,
+                             static_cast<std::uint8_t>(nesProgramNumber(channelVoice, 0)), 0, 0);
+    seed.operand = nesProgramNumber(channelVoice, 0);
+    track.events.push_back(seed);
+    ++tally.instrumentChanges;
+  }
+
+  for (const Ff3Event& entry : source.events) {
+    // The song's outer cycle starts here: the model's `LoopStart` must precede the body, and the cycle's
+    // destination is an ordinary music byte, so it is found by offset (exactly as in the FF2 landing).
+    if (hasCycle && !loopBodyPlaced && entry.offset == cycleBodyOffset) {
+      Event start = landedEvent(Category::Loop, "LoopStart", 0, 0, tick, 0);
+      start.operandBytes = 0;
+      track.events.push_back(start);
+      loopBodyIndex = static_cast<std::uint32_t>(track.events.size() - 1);
+      loopBodyPlaced = true;
+      track.loops = true;
+    }
+    const std::uint8_t opcode = entry.opcode;
+    const std::uint32_t landedIndex = static_cast<std::uint32_t>(track.events.size());
+
+    if (opcode < 0xC0) {
+      const auto found = noteByOffset.find(entry.offset);
+      if (found == noteByOffset.end()) {
+        tally.losses.push_back("an FF3 note event had no note record");
+        continue;
+      }
+      const Ff3Note& note = *found->second;
+      const std::int32_t span = masterTick(note.lengthTicks);  // ties are already inside it
+
+      if (noiseChannel && note.key != lastNoiseKey) {
+        // The flag the whole noise design hangs on: raised (or re-armed with a new period code)
+        // before the note it applies to, so a target switches its generator rather than playing the
+        // placeholder sample.
+        Event flag = landedEvent(Category::Control, "NoiseOn", opcode,
+                                 static_cast<std::uint8_t>(note.key & 0xFF), tick, 0);
+        flag.operandBytes = 0;  // the source's own byte for this fact is the note that follows
+        track.events.push_back(flag);
+        noiseOn = true;
+        lastNoiseKey = note.key;
+        ++tally.noiseFlags;
+      }
+
+      Event event = landedEvent(Category::Note, kickChannel ? "Kick" : "Note", opcode,
+                                note.lengthCode, tick, span);
+      event.duration = span;
+      // Channel 3 (the triangle) is an octave below the squares for the same written octave; the kick
+      // has no pitch at all. See the FF1 note above for the measurement that found this.
+      event.key = kickChannel ? -1
+                              : (source.channel == Ff3Channel::Triangle ? note.key - 12 : note.key);
+      // THE ENVELOPE, EXPANDED INTO VOLUME EVENTS. volume = channelVolume * (envelopeValue + modification);
+      // the modification is not modelled, so the level alone is scaled by the channel volume, and the model's
+      // operand is 0..127 against the driver's 0..15.
+      if (envelopes != nullptr && volumeEnvelope >= 0 &&
+          static_cast<std::size_t>(volumeEnvelope) < envelopes->size() && !kickChannel && !noiseChannel &&
+          source.channel != Ff3Channel::Triangle) {   // CHANNEL 3 IS A GATED CHANNEL (the user: "it is
+                                                       // either on or off, so the volume effects playing on
+                                                       // channel 3 are incorrect"): the 2A03 triangle has no
+                                                       // volume register at all, and the driver gives it the
+                                                       // PITCH envelope only. Scaling its volume invents an
+                                                       // effect the hardware cannot play.
+        const Ff3AsrEnvelope& curve = (*envelopes)[static_cast<std::size_t>(volumeEnvelope)];
+        const std::int32_t releaseAt = tick + (span * 3) / 4;
+        for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, masterTick(1), releaseAt)) {
+          // THE DRIVER STOPS ADVANCING WHEN THE NOTE ENDS, so a step past the note is not played: without
+          // this the full attack+decay runs played under every note and one song grew from 1804 events to
+          // 59244. The level is a 4-BIT field, and the runs carry values above it (0x1F appears), which is
+          // what saturated the scaled volume at 127.
+          if (step.tick >= tick + span) break;
+          const int scaled = ((static_cast<int>(step.level) & 0x0F) * source.channelVolume * 8) / 15;
+          Event volume = landedEvent(Category::Control, "Volume", 0,
+                                     static_cast<std::uint8_t>(std::clamp(scaled, 0, 127)), step.tick, 0);
+          volume.operand = std::clamp(scaled, 0, 127);
+          track.events.push_back(volume);
+        }
+        ++tally.volumeChanges;
+      }
+      event.signedOperand = static_cast<std::int32_t>(opcode >> 4);
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = static_cast<std::uint32_t>(track.events.size() - 1);
+      if (kickChannel) ++tally.percussionEvents;
+      ++tally.notes;
+      tick += span;
+      continue;
+    }
+
+    if (opcode < 0xD0) {
+      const std::int32_t span = masterTick(ff3DurationOf(opcode & 0x0F));
+      Event event = landedEvent(Category::Rest, "Rest", opcode, opcode & 0x0F, tick, span);
+      event.duration = span;
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      ++tally.rests;
+      tick += span;
+      continue;
+    }
+
+    if (opcode < 0xE0) {
+      // TIE: already folded into its note's span by the decoder (and FF3 requires it to follow the
+      // note, docs/38 §2.2), so only the count moves here.
+      ++tally.tiesFolded;
+      continue;
+    }
+
+    if (opcode == 0xE0) {
+      Event event = landedEvent(Category::Tempo, "TempoBpm", opcode, entry.operands[0], tick, 0);
+      event.operand = static_cast<std::int32_t>(entry.operands[0]);  // FF3's tempo IS the BPM
+      event.raw[1] = entry.operands[0];
+      event.operandBytes = entry.operandBytes;
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      ++tally.tempoChanges;
+      continue;
+    }
+
+    if (opcode < 0xEF) {
+      // CHANNEL 3 IS GATED, as in FF2: consume the volume opcode and emit nothing for the triangle.
+      if (source.channel == Ff3Channel::Triangle) continue;
+      // `$E1-$EE`: channel volume 2..15 (there is no "1", docs/38 §2.3).
+      Event event = landedEvent(Category::Control, "Volume", opcode,
+                                static_cast<std::uint8_t>(opcode - 0xE0 + 1), tick, 0);
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      ++tally.volumeChanges;
+      continue;
+    }
+
+    if (opcode < 0xF5) {
+      Event event = landedEvent(Category::Control, "Octave", opcode,
+                                static_cast<std::uint8_t>(opcode - 0xEF), tick, 0);
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      ++tally.octaveChanges;
+      continue;
+    }
+
+    if (opcode < 0xF8) {
+      // TIMBRE `$F5-$F7 vv pp`: duty + volume-envelope INDEX + pitch-envelope INDEX. Three source
+      // bytes, which is exactly the model's `raw`; the two indices also get the model's own fields,
+      // and the OPERAND is the program number the opcode's own duty selects (nes_bank.h's contract).
+      const NesVoiceIndex voice =
+          source.channel == Ff3Channel::Triangle
+              ? NesVoiceIndex::Triangle
+              : (source.channel == Ff3Channel::Noise
+                     ? NesVoiceIndex::Noise
+                     : (source.channel == Ff3Channel::Kick
+                            ? NesVoiceIndex::Kick
+                            : (opcode == 0xF5   ? NesVoiceIndex::Pulse12
+                               : opcode == 0xF6 ? NesVoiceIndex::Pulse25
+                                                : NesVoiceIndex::Pulse50)));
+      const int instrumentIndex = static_cast<int>(entry.operands[0]) & 0x0F;
+      Event event = landedEvent(Category::Control, "Instrument", opcode,
+                                static_cast<std::uint8_t>(
+                                    nesProgramNumber(voice, instrumentIndex)),
+                                tick, 0);
+      event.operand = nesProgramNumber(voice, instrumentIndex);
+      event.target = entry.operands[1];
+      // As in FF2's `$F6`: the volume envelope's index needs a home that the program number no
+      // longer provides, and `signedOperand` is the model's spare int32.
+      event.signedOperand = static_cast<std::int32_t>(entry.operands[0]);
+      volumeEnvelope = static_cast<int>(entry.operands[0]) & 0x0F;
+      event.raw[1] = entry.operands[0];
+      event.raw[2] = entry.operands[1];
+      event.operandBytes = entry.operandBytes;
+      track.events.push_back(event);
+      // FF3'S INDEXED ENVELOPES ARE THE ONE VOLUME MACRO THAT STILL DOES NOT SOUND, and the loss is
+      // recorded rather than hidden: the index survives in `signedOperand`/`target` above, but no
+      // decoder for the 41 `struct[0x29]` tables at 36:9A7C exists yet (`nes_ff3.h:26-29` says their
+      // decode "is Phase 3's job"), so the curve cannot be expanded into Volume events the way FF1's
+      // `$E0-$EF` and FF2's `$F6` envelopes now are. Only `$E1-$EE`'s static channel level reaches the
+      // target on this channel. Writing this down is what keeps the user's "volume macros are ignored"
+      // report honest for FF3 instead of looking finished.
+      ++tally.instrumentChanges;
+      tally.losses.push_back(
+          "an FF3 indexed volume envelope is carried but not sounded (no decoder for the 41 tables at "
+          "36:9A7C yet - nes_ff3.h:26-29); only the static `$E1-$EE` level reaches the target here");
+      landedIndexByOffset[entry.offset] = landedIndex;
+      ++tally.instrumentChanges;
+      continue;
+    }
+
+    if (opcode == 0xF8) {
+      Event event = landedEvent(Category::Control, "Sweep", opcode, entry.operands[0], tick, 0);
+      event.raw[1] = entry.operands[0];
+      event.operandBytes = entry.operandBytes;
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      ++tally.sweptNotes;
+      continue;
+    }
+
+    if (opcode == 0xF9 || opcode == 0xFA) {
+      // The noise presets set octave, volume AND envelope (docs/38 §2.3), so the model records the
+      // command as a control change rather than three separately inferred ones.
+      Event event = landedEvent(Category::Control,
+                                opcode == 0xF9 ? "HiHatPreset" : "SnarePreset", opcode, 0, tick, 0);
+      event.operandBytes = 0;
+      track.events.push_back(event);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      continue;
+    }
+
+    if (opcode == 0xFB) {
+      // COUNTED LOOP BEGIN, ALREADY UNROLLED by the walk: emitting a `LoopStart` here would ask AKAO to
+      // repeat a body that is already present. Only the tally records the source's counter.
+      ++tally.countableLoops;
+      tally.loopPlays += static_cast<int>(entry.operands[0]);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      continue;
+    }
+
+    if (opcode == 0xFC || opcode == 0xFD) {
+      // LOOP END / VOLTA: the walk already took the branch (and on a volta pass it left the phrase
+      // early), so this is a source fact with nothing left to schedule.
+      continue;
+    }
+
+    if (opcode == 0xFE) {
+      // GOTO. Every intermediate goto is already reflected in the walk order, so it emits nothing —
+      // EXCEPT the one that closed the song's cycle, which becomes the model's unbounded loop.
+      if (!source.loopsForever) continue;
+      Event event = landedEvent(Category::Jump, "LoopForever", opcode, 0, tick, 0);
+      event.target = loopBodyIndex;
+      track.events.push_back(event);
+      ++tally.infiniteLoops;
+      track.loops = true;
+      track.loopPoint = loopBodyIndex;
+      track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
+      landedIndexByOffset[entry.offset] = landedIndex;
+      continue;
+    }
+
+    if (noiseChannel && noiseOn) {
+      // The flag has to be turned off before the channel ends, or a target would keep generating
+      // noise after the channel stopped asking for it.
+      Event off = landedEvent(Category::Control, "NoiseOff", 0, 0, tick, 0);
+      off.operandBytes = 0;
+      track.events.push_back(off);
+      ++tally.noiseFlags;
+    }
+    Event event = landedEvent(Category::End, "End", opcode, 0, tick, 0);
+    event.operandBytes = 0;
+    track.events.push_back(event);
+    landedIndexByOffset[entry.offset] = landedIndex;
+    track.reachedEnd = true;
+    break;
+  }
+
+  track.endTick = tick;
+  // A melodic FF3 channel that sends no `$F5-$F7` still has a channel identity; the third melodic
+  // channel is the triangle. (Noise and kick already carry the unconditional seed above, and this
+  // call is a no-op for them.)
+  seedChannelVoiceIfUnnamed(track,
+                            source.channel == Ff3Channel::Triangle ? NesVoiceIndex::Triangle
+                                                                   : NesVoiceIndex::Pulse12,
+                            tally);
+  if (!source.reachedEnd && !source.loopsForever) {
+    tally.losses.push_back("a track neither ended nor looped");
+  }
+}
+
+}  // namespace
+
+NesHubSong ff1ToHub(const Ff1Song& song) {
+  NesHubSong out;
+  akseq::codec::akao::Sequence& sequence = out.sequence;
+  NesImportTally& tally = out.tally;
+
+  sequence.driver = SourceDriver::Nes;
+  sequence.ppqn = kPpqn;
+  sequence.id = song.trackNumber;
+  sequence.diagnostics.push_back(
+      "imported from Final Fantasy (NES): one NES tick = 2 master ticks (docs/39 1)");
+  for (const std::string& line : song.diagnostics) sequence.diagnostics.push_back(line);
+
+  for (const Ff1Track& source : song.tracks) {
+    Track track;
+    track.offset = static_cast<std::uint32_t>(sequence.tracks.size());
+    landTrack(source, track, out);
+    sequence.noteCount += static_cast<std::size_t>(std::count_if(
+        track.events.begin(), track.events.end(),
+        [](const Event& event) { return event.category == Category::Note; }));
+    ++tally.tracks;
+    sequence.tracks.push_back(std::move(track));
+  }
+
+  if (tally.perTrackTempos > 1) {
+    // Not a loss in the model (per-track is richer than every target), but the number a target's
+    // conversion owes: AKAO's tempo is global.
+    tally.losses.push_back(
+        "FF1's tempo is per channel and " + std::to_string(tally.perTrackTempos) +
+        " tracks carry their own; a target with one global tempo must tally the narrowing");
+  }
+  return out;
+}
+
+NesHubSong ff2ToHub(const Ff2Song& song) {
+  NesHubSong out;
+  akseq::codec::akao::Sequence& sequence = out.sequence;
+  NesImportTally& tally = out.tally;
+
+  sequence.driver = SourceDriver::Nes;
+  sequence.ppqn = kPpqn;
+  sequence.id = song.trackNumber;
+  sequence.diagnostics.push_back(
+      "imported from Final Fantasy II (NES): one NES tick = 2 master ticks (docs/39 1)");
+  for (const std::string& line : song.diagnostics) sequence.diagnostics.push_back(line);
+
+  for (const Ff2Track& source : song.tracks) {
+    Track track;
+    track.offset = static_cast<std::uint32_t>(sequence.tracks.size());
+    if (!source.present) {
+      // An absent channel keeps its track, so the NES channel -> master track map stays 1:1 and a
+      // consumer can rely on track N being channel N.
+      ++tally.absentChannels;
+      sequence.diagnostics.push_back("an absent FF2 channel landed as an empty track");
+    } else {
+      landFf2Track(source, track, out);
+    }
+    sequence.noteCount += static_cast<std::size_t>(std::count_if(
+        track.events.begin(), track.events.end(),
+        [](const Event& event) { return event.category == Category::Note; }));
+    ++tally.tracks;
+    sequence.tracks.push_back(std::move(track));
+  }
+  return out;
+}
+
+NesHubSong ff3ToHub(const Ff3Song& song, const std::vector<Ff3AsrEnvelope>* envelopes) {
+  NesHubSong out;
+  akseq::codec::akao::Sequence& sequence = out.sequence;
+  NesImportTally& tally = out.tally;
+
+  sequence.driver = SourceDriver::Nes;
+  sequence.ppqn = kPpqn;
+  sequence.id = song.trackNumber;
+  sequence.diagnostics.push_back(
+      "imported from Final Fantasy III (NES): one NES tick = 2 master ticks (docs/39 1)");
+  sequence.diagnostics.push_back(
+      "the noise channel is a flag on a placeholder program (docs/39 3.3); the kick is a "
+      "percussion voice whose sample the bank builder synthesizes (docs/39 5)");
+  for (const std::string& line : song.diagnostics) sequence.diagnostics.push_back(line);
+
+  for (const Ff3Track& source : song.tracks) {
+    Track track;
+    track.offset = static_cast<std::uint32_t>(sequence.tracks.size());
+    if (!source.present) {
+      ++tally.absentChannels;
+      sequence.diagnostics.push_back("an absent FF3 channel landed as an empty track");
+    } else {
+      landFf3Track(source, track, out, envelopes);
+    }
+    sequence.noteCount += static_cast<std::size_t>(std::count_if(
+        track.events.begin(), track.events.end(),
+        [](const Event& event) { return event.category == Category::Note; }));
+    ++tally.tracks;
+    sequence.tracks.push_back(std::move(track));
+  }
+  return out;
+}
+
+}  // namespace akseq::codec::nes

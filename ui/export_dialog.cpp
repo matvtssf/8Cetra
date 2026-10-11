@@ -7,10 +7,12 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <algorithm>
 #include <cmath>
@@ -49,67 +51,99 @@ ExportDialog::ExportDialog(const Theme& theme, const QString& songTitle, const Q
                            double lengthSeconds, QWidget* parent)
     : QDialog(parent), theme_(theme) {
   setWindowTitle(text("export.title"));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumWidth(460);
-  // The last unstyled modal. It already held a Theme member and simply never applied it, so it came out in
-  // Qt's default light styling unlike every other dialog.
+  setMinimumWidth(520);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 18, 18, 18);
+  column->setSpacing(12);
 
-  // ---- THE FORMAT TABS, FIRST SO THE CHOICE LEADS ----
+  // ---- HEADER CARD ----
+  auto* headerFrame = new QFrame(this);
+  headerFrame->setObjectName(QStringLiteral("dialogCard"));
+  auto* headerLayout = new QVBoxLayout(headerFrame);
+  headerLayout->setContentsMargins(14, 12, 14, 12);
+  headerLayout->setSpacing(4);
+
+  auto* titleRow = new QHBoxLayout();
+  titleRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* headerTitle = new QLabel(text("export.title"), headerFrame);
+  headerTitle->setObjectName(QStringLiteral("openCardTitle"));
+  titleRow->addWidget(headerTitle);
+  titleRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), headerFrame);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  titleRow->addWidget(closeBtn);
+
+  headerLayout->addLayout(titleRow);
+
+  auto* note = new QLabel(text("export.note"), headerFrame);
+  note->setWordWrap(true);
+  note->setObjectName(QStringLiteral("openCardDesc"));
+  headerLayout->addWidget(note);
+
+  column->addWidget(headerFrame);
+
+  // ---- THE FORMAT TABS ----
   tabs_ = new QTabWidget(this);
   tabs_->addTab(new QWidget(this), text("export.tab.psf"));
   tabs_->addTab(new QWidget(this), text("export.tab.mid"));
   tabs_->addTab(new QWidget(this), text("export.tab.wav"));
   column->addWidget(tabs_);
 
-  // THE NOTE UNDER THE TABS explains what the selected format can and cannot do, because the three are genuinely
-  // different: PSF patches the original container, MID/SF2 hands the notes and samples to another sampler, and
-  // WAV is the audio itself.
-  auto* note = new QLabel(text("export.note"), this);
-  note->setWordWrap(true);
-  note->setObjectName(QStringLiteral("dialogNote"));
-  column->addWidget(note);
+  // ---- METADATA & SETTINGS CARD ----
+  auto* formCard = new QFrame(this);
+  formCard->setObjectName(QStringLiteral("dialogCard"));
+  auto* formCardLayout = new QVBoxLayout(formCard);
+  formCardLayout->setContentsMargins(16, 14, 16, 14);
+  formCardLayout->setSpacing(8);
 
-  // ---- METADATA, PREFILLED ----
   auto* form = new QFormLayout();
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
   form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
+  form->setSpacing(8);
 
-  title_ = new QLineEdit(songTitle, this);
+  title_ = new QLineEdit(songTitle, formCard);
   title_->setObjectName(QStringLiteral("exportTitle"));
   form->addRow(text("export.meta.title"), title_);
 
-  artist_ = new QLineEdit(this);
+  artist_ = new QLineEdit(formCard);
   artist_->setObjectName(QStringLiteral("exportArtist"));
   artist_->setPlaceholderText(text("export.meta.artistPlaceholder"));
   form->addRow(text("export.meta.artist"), artist_);
 
-  comment_ = new QLineEdit(this);
+  comment_ = new QLineEdit(formCard);
   comment_->setObjectName(QStringLiteral("exportComment"));
   form->addRow(text("export.meta.comment"), comment_);
 
-  // THE SOURCE SYSTEM, stated rather than entered: which music system the song is for is a fact about the FILE,
-  // so a text field would invite the user to write something the export cannot honour.
-  system_ = new QLabel(songSystem, this);
-  system_->setObjectName(QStringLiteral("exportSystem"));
+  system_ = new QLabel(songSystem, formCard);
+  system_->setObjectName(QStringLiteral("openCardBadge"));
   form->addRow(text("export.meta.system"), system_);
 
-  // ---- LENGTH AND FADEOUT, BOTH PREFILLED FROM THE SONG ----
-  length_ = makeSeconds(this, lengthSeconds, 3600);
+  length_ = makeSeconds(formCard, lengthSeconds, 3600);
   form->addRow(text("export.length"), length_);
-  fade_ = makeSeconds(this, defaultFadeFor(lengthSeconds), 600);
+  fade_ = makeSeconds(formCard, defaultFadeFor(lengthSeconds), 600);
   form->addRow(text("export.fadeout"), fade_);
 
-  includeSf2_ = new QCheckBox(text("export.includeSf2"), this);
+  includeSf2_ = new QCheckBox(text("export.includeSf2"), formCard);
   includeSf2_->setChecked(true);
   form->addRow(QString(), includeSf2_);
 
-  column->addLayout(form);
+  formCardLayout->addLayout(form);
+  column->addWidget(formCard);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-  buttons->button(QDialogButtonBox::Ok)->setText(text("dialog.ok"));
+  auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+  okBtn->setText(text("dialog.ok"));
+  okBtn->setObjectName(QStringLiteral("primaryButton"));
+  okBtn->setDefault(true);
   buttons->button(QDialogButtonBox::Cancel)->setText(text("dialog.cancel"));
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
@@ -148,6 +182,15 @@ double ExportDialog::lengthSeconds() const {
 }
 double ExportDialog::fadeSeconds() const {
   return fade_ == nullptr ? 0.0 : static_cast<double>(fade_->value());
+}
+
+void ExportDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
 }
 
 QString ExportDialog::summary() const {

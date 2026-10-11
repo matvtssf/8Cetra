@@ -5349,3 +5349,46 @@ evidence is in the sequence data and in this decoder:
 
 **SO THE MODEL NEEDS:** melodic instruments AND drum kits as distinct kinds, with the kind selectable per
 track from the sequence, and a drum note resolving through the drum kit rather than the melodic key map.
+### The modulator reference: where it lives, and where it should be shown (NOT IMPLEMENTED)
+
+The user went looking for the modulator image we used for FF7 and could not find it. **It is not in the tree** -
+a search of every png/jpg/webp/svg/gif outside `build/`, `dist/` and `_deps/` matching mod/lfo/vibr/trem/pan
+returns nothing, so it was either an external screenshot or something that only ever existed in a chat. The
+good news is that the image was a picture OF data that this repository already owns, and the data is better
+than a picture because it cannot go stale:
+
+| what | where | what it holds |
+|---|---|---|
+| the LFO forms themselves | `core/include/akseq/play/lfo_forms.h` | the eight `LfoForm` value sequences - shape 0 is the bipolar form (steady state `{-32767, +32767}`), shape 2 the unipolar-positive one (`+8191, 0, +16383, 0, ...`), and so on |
+| their test | `tests/lfo_forms.cpp` | what each form's sequence actually is, asserted rather than eyeballed |
+| the FF7 modulator census | docs/10 section 10.4 | `0xB4`/`0xB5` vibrato and `0xB8`/`0xB9` tremolo, with event counts and the shape index that appears in the set |
+| the FF4 modulator chart | docs/24 section 13 | the measured laws, polarity, cadence, delay, and the conversion losses |
+| the cross-system schema | docs/32 | the canonical fields, so a future system's modulator has a place to be described |
+
+**THE PROPOSED HOME IS THE SONG INFO TAB**, per the user, and the reason is the one they gave: someone
+writing Final Fantasy music needs to see what modulator a song is using without reverse-engineering it. The
+useful shape of that is a per-track list of the modulators the loaded song actually uses - kind (vibrato,
+tremolo, pan LFO), rate, depth, delay, and SHAPE - which is exactly the set of fields docs/32 already
+defines, so the tab would read the schema rather than invent its own vocabulary.
+
+**DRAW IT FROM THE TABLE, DO NOT SHIP AN IMAGE.** The one design decision worth recording now: `lfo_forms.h`
+is the authority for what each shape looks like, so the pane should render the shape from that table (the
+values are already a sampled sequence) instead of embedding a picture that can silently disagree with the
+code after the next edit. That also answers "the image is lost" permanently - it is reproducible.
+
+**NOT IMPLEMENTED, by the user's own instruction** ("we're not going to implement that just yet"). This entry
+exists so the material is findable and the decision is recorded; the two open-work items above (the visual
+image, and the modulator stats) are the ones it would satisfy.
+
+**THE IMAGES EXIST NOW, AND THEY ARE GENERATED, NOT DRAWN.** `python tools\make_modulator_reference.py`
+writes both, so they are reproducible and cannot drift from the data they describe:
+
+| image | shows |
+|---|---|
+| `docs/images/ff7-lfo-forms.png` | all 13 addressable FF7 shapes as step plots, parsed out of `lfo_forms.h`: each panel gives the shape index, the amplitudes, where the loop begins, the loop length and the mean. Labelled as AMPLITUDE profiles (the header's scale is 0x2000 = 1.0), because the SIGN a modulator gets is how a driver applies the form - which is why FF4's unipolar vibrato converts to shape 2 rather than shape 0. The footer names the shapes FF7's own songs use (vibrato 6, 1, 5, 0, 0x0A; tremolo 6, 0, 5, 0x0A). |
+| `docs/images/ff4-modulators.png` | three panels. The vibrato is plotted from a REAL capture (15 Rydia.spc, `scratch/mesen_rydia.tsv`): the measured rising staircase sitting on the note's own pitch line, then the alternation, with the frame range, register range and the 10.39-cent swing. Tremolo and pan are labelled schematics of measured register behaviour (a multiplier that only ever attenuates; an added offset that takes both signs), and the panel footer carries the rate law, the delay in frames and the cadence. |
+
+**Why the FF7 image is a step plot of amplitudes and not "the picture of the waveform":** the table holds
+amplitudes, and the form's sign is decided by the driver that applies it. Drawing a signed wave from these
+numbers would have been an invention - the first draft of the generator did exactly that and was corrected
+before it shipped.

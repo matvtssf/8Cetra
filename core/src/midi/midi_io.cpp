@@ -108,6 +108,18 @@ bool exportMidi(const std::string& path,
   const std::size_t numTracks = seq.tracks.empty() ? 1 : seq.tracks.size();
   std::vector<std::uint8_t> fileBytes;
 
+  // MIDI's key range is 0..127; the FF7/AKAO key space runs to 191, so a large positive per-instrument
+  // transpose can place a part where MIDI cannot name the note. The clamp below used to be silent, which
+  // let a transpose look as though it had taken effect. Count them first and put the number IN THE FILE
+  // as a text meta event: the export has no warning channel of its own (`error` means failure), and a
+  // reader of the MIDI file is the person who needs to know.
+  std::size_t clampedKeys = 0;
+  for (const auto& track : seq.tracks) {
+    for (const auto& e : track.events) {
+      if (e.category == codec::akao::Category::Note && (e.key < 0 || e.key > 127)) ++clampedKeys;
+    }
+  }
+
   // Header chunk: "MThd", size 6, format 1, numTracks, division = kPpqn (48)
   fileBytes.insert(fileBytes.end(), {'M', 'T', 'h', 'd'});
   writeU32BE(fileBytes, 6);
@@ -121,6 +133,22 @@ bool exportMidi(const std::string& path,
 
     std::vector<RawMidiEvent> rawEvents;
 
+    // THE WARNING TRAVELS IN THE FILE. Only the first track carries it, once, and only when there is
+    // something to warn about - an export with every key inside 0..127 is byte-for-byte what it was.
+    if (t == 0 && clampedKeys > 0) {
+      RawMidiEvent warning;
+      warning.tick = 0;
+      warning.status = 0xFF;
+      warning.data1 = 0x01;  // text event
+      const std::string text =
+          "8Cetra: " + std::to_string(clampedKeys) +
+          " note(s) were clamped into MIDI's 0..127 key range. A per-instrument transpose places the "
+          "notation, so a part moved past the range is at the limit rather than where the transpose "
+          "asked for.";
+      warning.metaData.assign(text.begin(), text.end());
+      rawEvents.push_back(warning);
+    }
+
     if (t < seq.tracks.size()) {
       const auto& track = seq.tracks[t];
       for (const auto& e : track.events) {
@@ -131,6 +159,9 @@ bool exportMidi(const std::string& path,
           noteOn.tick = e.tick;
           noteOn.status = static_cast<std::uint8_t>(0x90 | channel);
           noteOn.data1 = static_cast<std::uint8_t>(std::clamp(e.key, 0, 127));
+          // Clamped keys are counted above and named in the file's text meta event; the note still has to
+          // go somewhere, and the limit is the honest place for it (the alternative - dropping it - hides
+          // the transpose just as quietly).
           noteOn.data2 = static_cast<std::uint8_t>(std::clamp(vel, 1, 127));
           rawEvents.push_back(noteOn);
 
@@ -263,7 +294,8 @@ bool importMidi(const std::string& path,
     return false;
   }
 
-  std::uint16_t format = readU16BE(data.data(), 8);
+  // The format field (data[8..9]) is deliberately NOT read: both format 0 and format 1 import the same
+  // way here, and reading it into an unused local only produced a warning (C4189).
   std::uint16_t numTracks = readU16BE(data.data(), 10);
   std::uint16_t division = readU16BE(data.data(), 12);
   if (division == 0 || (division & 0x8000)) division = 48;  // fallback for SMPTE

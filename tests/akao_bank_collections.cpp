@@ -341,8 +341,67 @@ std::vector<std::uint8_t> buildImage(const Options& options) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// THE SPLICE ROUND TRIP, and the defect it exists for.
+//
+// `replaceBankInImage` writes one 64-byte record per program, each carrying a twelve-entry base-pitch
+// table computed from the articulation's unity key. A LOW UNITY KEY asks for rates above the SPU pitch
+// register's 14-bit ceiling, and the first version wrote those values out verbatim - which made the
+// record look invalid to `AkaoBank::find`'s sanity window, so its validated record RUN STOPPED at that
+// record. The shipped symptom was an imported NES bank whose kick sits at program 96 being parsed as 80
+// articulations, so `articulationForProgram(96)` wrapped to `96 % 80 = 16` and the kick played a pulse.
+//
+// So: splice a bank with a low unity key, read the image back, and require the record count to survive.
+// Entries are clamped into what the register can hold, every record stays valid, and the run is whole.
+void spliceRoundTripTests() {
+  std::printf("\n-- the splice round trip --\n");
+  std::vector<std::uint8_t> image = buildImage({});
+  const std::optional<AkaoBank> host = AkaoBank::find(image);
+  AKSEQ_CHECK(host.has_value());
+  if (!host.has_value()) return;
+
+  AkaoBank replacement;
+  replacement.spuDest = 0x1000;
+  replacement.samples.assign(64, 0x11);
+  replacement.articulations.resize(2);
+  for (akseq::play::AkaoArticulation& art : replacement.articulations) {
+    art.spuStart = 0x1010;
+    art.spuLoop = 0x1010;
+    art.unityKey = 24;  // the kick's own key, and low enough to push the table past 0x3FFF
+    art.fineTuneCents = 0;
+    art.adsrFields = {0, 15, 15, 127, 0, 1, 1, 4};
+    art.adsr = {};
+  }
+  // One record per program, up to the widest a 7-bit program operand can name: 128.
+  replacement.programMap.assign(128, -1);
+  for (std::size_t p = 0; p < 128; ++p) {
+    replacement.programMap[p] = static_cast<std::int32_t>(p % replacement.articulations.size());
+  }
+
+  akseq::play::BankSplice splice;
+  std::string error;
+  const bool ok = akseq::play::replaceBankInImage(image, replacement, &splice, &error);
+  AKSEQ_CHECK(ok);
+  if (!ok) {
+    std::printf("  splice refused: %s\n", error.c_str());
+    return;
+  }
+  AKSEQ_CHECK_EQ(splice.recordsWritten, 128u);
+
+  const std::optional<AkaoBank> reread = AkaoBank::find(image);
+  AKSEQ_CHECK(reread.has_value());
+  if (!reread.has_value()) return;
+  // THE ASSERTION THAT MATTERS: every record must survive the reader's validation, or every program at
+  // or above the break silently plays a different articulation.
+  AKSEQ_CHECK_EQ(reread->articulationCount(), 128u);
+  if (reread->articulationCount() != 128u) {
+    std::printf("  the reader accepted only %zu of the 128 records the splice wrote\n",
+                reread->articulationCount());
+  }
+}
 int main() {
   std::printf("test_akao_bank_collections: two sample sections, by shape and by overlap\n");
+  spliceRoundTripTests();
 
   // ---------------------------------------------------------------------------------------------
   // 1. Two collections, both found by shape, and the second one's id DERIVED from the bytes.
@@ -1244,41 +1303,138 @@ int main() {
                 static_cast<unsigned>(akseq::codec::snes::kFf7ReverbDepthFullWet), prelude.reverbType,
                 prelude.presetName, prelude.presetLongestPathMs, prelude.delayErrorMs);
     AKSEQ_CHECK_EQ(prelude.depth, 5644u);
-    AKSEQ_CHECK_EQ(prelude.reverbType, 6u);
-    AKSEQ_CHECK(std::string(prelude.presetName) == "Half Echo");
-    // THE MAPPING IS CLOSE, NOT MERELY SIGNED. This used to assert `delayErrorMs > 0.0` on the reasoning that a
-    // comb/all-pass network's extent must be longer than the single FF4 tap. That was true only because the
-    // ms-per-unit factor was twice its real value: with the corrected factor, Half Echo's extent is 79.9 ms
-    // against the FF4 delay of 80 ms, i.e. 0.1 ms SHORT. The invariant worth asserting is the one that catches a
-    // scale error in either direction - the chosen preset must be within a few ms of the delay it was chosen for.
-    // A doubled or halved factor puts this at ~80 ms and trips it immediately.
-    AKSEQ_CHECK(prelude.delayErrorMs > -5.0 && prelude.delayErrorMs < 5.0);
+    // HALL IS THE DEFAULT FOR AN FF4 CONVERSION, at the user's request. It is not the nearest extent and
+    // is not asserted to be: the nearest-extent answer is reported beside it (Half Echo, 79.9 ms) so the
+    // rule that was replaced stays on the record. What is asserted here is the choice, and the residual
+    // between the chosen preset's own extent (504.5 ms) and the single FF4 tap, which is large and
+    // deliberate - Hall's network is what holds a long diffuse tail.
+    AKSEQ_CHECK_EQ(prelude.reverbType, 4u);
+    AKSEQ_CHECK(std::string(prelude.presetName) == "Hall");
+    std::printf("  nearest-extent rule would have chosen type %u '%s' (extent %.1f ms, %+.1f ms)\n",
+                prelude.nearestExtentType, prelude.nearestExtentName,
+                prelude.nearestExtentErrorMs + 80.0, prelude.nearestExtentErrorMs);
+    AKSEQ_CHECK_EQ(prelude.nearestExtentType, 6u);
+    AKSEQ_CHECK(std::string(prelude.nearestExtentName) == "Half Echo");
+    // Half Echo's extent is 79.9 ms against the FF4 delay of 80 ms: the old rule was right by 0.1 ms and
+    // is still a rule that measures the wrong thing, which is why the choice moved and the reading stayed.
+    AKSEQ_CHECK(prelude.nearestExtentErrorMs > -5.0 && prelude.nearestExtentErrorMs < 5.0);
+    // HALL'S OWN FIT, MEASURED FROM ITS PRESET TABLE. The 80 ms FF4 tap lands between Hall's 56.96 ms and
+    // 95.24 ms paths, so the closest path is 95.24 ms (+15.2 ms) - the number the report quotes for "what
+    // the FF4 delay best matches in Hall".
+    const double hallClosest = akseq::codec::snes::ff4ClosestHallPathMs(80.0);
+    std::printf("  Hall's closest path to the 80 ms tap: %.1f ms (%+.1f ms)\n", hallClosest,
+                hallClosest - 80.0);
+    AKSEQ_CHECK(hallClosest > 80.0 && hallClosest < 133.0);
 
-    // The delay is what picks the preset, and it is monotonic in it: a longer FF4 delay must never
-    // choose a shorter preset.
-    double previousLongest = 0.0;
+    // The PRESET is Hall for every FF4 delay now - the delay still decides what the nearest-extent rule
+    // would have said, and that reading must not go backwards as the delay grows. `presetLongestPathMs`
+    // staying constant across the sweep is the positive statement that the choice no longer moves with it.
+    double previousNearestExtent = 0.0;
     for (const double delay : {3.0, 20.0, 80.0, 200.0, 500.0, 900.0, 1400.0}) {
       const akseq::codec::snes::Ff4EchoMapping mapped = akseq::codec::snes::ff4EchoToPsx(64, delay);
-      AKSEQ_CHECK(mapped.presetLongestPathMs >= previousLongest);
-      previousLongest = mapped.presetLongestPathMs;
+      AKSEQ_CHECK_EQ(mapped.reverbType, 4u);
+      AKSEQ_CHECK_EQ(mapped.presetLongestPathMs, prelude.presetLongestPathMs);
       AKSEQ_CHECK_EQ(mapped.reverbType, akseq::codec::snes::ff4ReverbTypeForDelay(delay));
+      AKSEQ_CHECK(mapped.nearestExtentErrorMs + delay >= previousNearestExtent);
+      previousNearestExtent = mapped.nearestExtentErrorMs + delay;
     }
-    // 240 ms - the figure an earlier measurement reported, from reading EON instead of EDL - lands on
-    // Studio Medium, and 80 ms - the value EDL actually holds in all 67 snapshots - lands on Half Echo.
-    // Both are asserted so the correction cannot silently revert.
-    //
-    // THE 240 ms ANSWER CHANGED when the ms-per-unit factor was corrected from 4 to 2 halfwords per reverb
-    // step: the preset extents halved, and 240 ms is 30 ms from Studio Medium (209 ms) but 150 ms from
-    // Studio Small (90 ms). The 80 ms answer did NOT change - Half Echo's extent is 79.9 ms, so it was
-    // already the right pick for the right reason, and the mapping's own reported error was the thing
-    // that was wrong (it claimed +79.8 ms; it is +0.1 ms).
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(240.0), 2u);
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(80.0), 6u);
+    // 240 ms and 80 ms both come back Hall; the 240 ms figure is kept because it used to land on Studio
+    // Medium, so the assertion still fails if the preset choice is accidentally reverted to nearest-extent.
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(240.0), 4u);
+    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(80.0), 4u);
 
     // THE TWO DROPS ARE FIELDS, not omissions: a caller reading the struct cannot mistake them for
     // converted values.
     AKSEQ_CHECK(!prelude.feedbackConverted);
     AKSEQ_CHECK(!prelude.firConverted);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 13. THE MEASURED GAIN DECAY LAW AND THE PSX DECAY FIELD IT FITS. This is the second half of the
+  //     envelope work: the release rate was already chosen by measurement (section 8), and the DECAY
+  //     field the converter emits per FF4 `0xDD` was still a calibrated span. The user's report is what
+  //     that cost - "strings are fading out faster than they should" - so the field is now the argmin of
+  //     the measured PSX decay sweep against the measured S-DSP GAIN law, and this section prints both
+  //     columns and asserts the mapping IS that argmin.
+  // ---------------------------------------------------------------------------------------------
+  std::printf("\n[13] FF4 GAIN decay law -> PSX decay field (measured, not calibrated)\n");
+  {
+    // THE MEASURED S-DSP LAW, from the hardware (docs/24 section 12, scratch/mesen_verify_report.md 3a):
+    // rate 3 = 71.6 s to -60 dB, 13 = 7.07 s, 15 = 4.42 s, 17 = 2.44 s, 0 = holds. The law is the DSP's
+    // own period table with a 256-period time constant; these four anchors are what it is checked against,
+    // and they are the reason the field below cannot be a straight linear span.
+    std::printf("  GAIN law anchors (measured on hardware):");
+    for (const auto& [rate, measuredMs] : {std::pair<unsigned, double>{3u, 71600.0},
+                                           {13u, 7070.0},
+                                           {15u, 4420.0},
+                                           {17u, 2440.0}}) {
+      const double lawMs = akseq::play::ff4GainDecayToSilenceMs(rate);
+      std::printf(" rate %u = %.0f ms (law %.0f)", rate, measuredMs, lawMs);
+      // Within 25% of the hardware: the law reproduces rate 17's 2.44 s at 2.65 s (8%) and rate 3's
+      // 71.6 s at 70.7 s (1%), so a quarter is a loose bound that still catches a wrong period table.
+      AKSEQ_CHECK(lawMs > measuredMs * 0.75 && lawMs < measuredMs * 1.25);
+    }
+    AKSEQ_CHECK(std::isinf(akseq::play::ff4GainDecayToSilenceMs(0)));
+    std::printf("\n");
+
+    // THE MEASURED PSX SWEEP, field 0..15, with sustain level 0 - which is what the converter emits
+    // (`0xB0 {field, 0}`). These are the numbers the fit is made on, printed so a reader can see the
+    // saturation rather than take the table on trust.
+    double fieldMs[16] = {};
+    std::printf("  PSX decay field sweep (sustain level 0, time to -60 dB):");
+    for (unsigned field = 0; field <= 15; ++field) {
+      fieldMs[field] = akseq::play::ff4DecayToSilenceMs(akseq::chip::spu::kSpuNativeRate, field);
+      std::printf(" %u=%.0f", field, fieldMs[field]);
+    }
+    std::printf("\n");
+    // Monotone and doubling per step: a model change that flattened or inverted it fails here rather than
+    // silently re-picking every field.
+    for (unsigned field = 1; field <= 15; ++field) {
+      AKSEQ_CHECK(fieldMs[field] > fieldMs[field - 1]);
+    }
+    std::printf("  the slowest field (15) reaches %.0f ms: FF4's strings want %.0f ms, so the DECAY field "
+                "cannot express them and every slow rate saturates at 15\n",
+                fieldMs[15], akseq::play::ff4GainDecayToSilenceMs(3));
+
+    // THE FIT, RE-DERIVED HERE. For each GAIN rate take the field whose measured time is closest to the
+    // measured law; rate 0 is a HOLD, so the closest reachable thing is the slowest field.
+    std::printf("\n  %4s %12s %8s %10s  %s\n", "rate", "GAIN law ms", "field", "field ms", "converter");
+    for (unsigned rate = 0; rate <= 31; ++rate) {
+      const double target = akseq::play::ff4GainDecayToSilenceMs(rate);
+      unsigned best = 0;
+      double bestError = 1e18;
+      for (unsigned field = 0; field <= 15; ++field) {
+        const double error = std::isinf(target) ? static_cast<double>(15u - field)
+                                                : std::fabs(fieldMs[field] - target);
+        if (error < bestError) {
+          bestError = error;
+          best = field;
+        }
+      }
+      const unsigned shipped = akseq::codec::snes::psxDecayFieldForGainRate(rate);
+      if (rate <= 23 || rate == 31) {
+        if (std::isinf(target)) {
+          std::printf("  %4u %12s %8u %10.1f  %u\n", rate, "hold", best, fieldMs[best], shipped);
+        } else {
+          std::printf("  %4u %12.1f %8u %10.1f  %u\n", rate, target, best, fieldMs[best], shipped);
+        }
+      }
+      // THE PIN. This is what makes the fitted table a measurement rather than a claim: the shipped field
+      // must be the argmin of the sweep above. The OLD span fails it at rate 17 (4 vs 13) and every rate
+      // from 19 up, so a revert is caught here.
+      AKSEQ_CHECK_EQ(shipped, best);
+    }
+    // The two anchors the report quotes, in both directions: the strings move from field 14 to 15 (4.1 s
+    // -> 8.2 s) and the fast rates move by orders of magnitude (rate 17: 5.0 ms -> 2053 ms).
+    AKSEQ_CHECK_EQ(akseq::codec::snes::psxDecayFieldForGainRate(3), 15u);
+    AKSEQ_CHECK_EQ(akseq::codec::snes::psxDecayFieldForGainRate(17), 13u);
+    AKSEQ_CHECK_EQ(akseq::codec::snes::psxDecayFieldForGainRate(23), 11u);
+    // Monotone: a faster GAIN rate must never ask for a SLOWER PSX decay (the two scales run in the same
+    // direction here for the first time - the old span ran them in opposite directions).
+    for (unsigned rate = 1; rate <= 31; ++rate) {
+      AKSEQ_CHECK(akseq::codec::snes::psxDecayFieldForGainRate(rate) <=
+                  akseq::codec::snes::psxDecayFieldForGainRate(rate - 1));
+    }
   }
 
   return akseq::chip::test::finish("test_akao_bank_collections");

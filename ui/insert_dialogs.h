@@ -102,6 +102,9 @@ class InsertTempoDialog : public QDialog {
   // One line for `--report` and the headless check: what this dialog would insert.
   [[nodiscard]] QString summary() const;
 
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
+
  private:
   Theme theme_;
   int ticksPerBeat_ = 48;
@@ -124,6 +127,9 @@ class InsertMeterDialog : public QDialog {
   [[nodiscard]] int numerator() const;
   [[nodiscard]] int denominator() const;
   [[nodiscard]] QString summary() const;
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
 
  private:
   Theme theme_;

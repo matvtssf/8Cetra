@@ -42,9 +42,9 @@ class SongListDialog : public QDialog {
 
  public:
   // WHERE THE LIST COMES FROM. `Folder` is the song folder's .psf/.minipsf files; `Rom` is the songs
-  // `listSnesSongs` read out of the open ROM. The mode decides what a row IS — a file path or an offset
-  // inside the ROM — and therefore what the info column can say about it.
-  enum class Mode { Folder, Rom };
+  // `listSnesSongs` read out of the open ROM; `Nes` is an FF1/FF2/FF3 ROM's own track table, whose
+  // titles come from the ROM-order research table (docs/41) because the image stores no names.
+  enum class Mode { Folder, Rom, Nes };
 
   SongListDialog(const Theme& theme, Mode mode, QWidget* parent = nullptr);
 
@@ -53,10 +53,17 @@ class SongListDialog : public QDialog {
   // ROM MODE. The probe's own facts (game title) head the info column.
   void setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
                    const akseq::codec::snes::SnesRomInfo& rom, int currentRow);
+  // NES MODE. One title per song in ROM order (empty means the table does not reach that row, and the
+  // list says so rather than inventing one); `driverId` is the "ff1"/"ff2"/"ff3" the image identified
+  // as, so the info column reads its facts out of the same registry the import uses.
+  void setNesSongs(const std::vector<std::string>& titles, const std::string& driverId, int currentRow);
 
   // The row the user accepted, or -1. The shell owns the load itself: the dialog never touches the
   // filesystem beyond the read-only parse a selection performs.
   [[nodiscard]] int selectedRow() const;
+
+ protected:
+  void mousePressEvent(QMouseEvent* event) override;
 
  private:
   // THE INFO COLUMN AS A FIXED SET OF ROWS, addressed by field. A row is a caption above its value;
@@ -85,6 +92,9 @@ class SongListDialog : public QDialog {
   std::vector<std::filesystem::path> folderPaths_;
   std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
   akseq::codec::snes::SnesRomInfo rom_{};
+  // NES MODE's own rows: one title per song in ROM order, and the driver id the image identified as.
+  std::vector<std::string> nesTitles_;
+  std::string nesDriverId_;
   QTimer* parseTimer_ = nullptr;
   int lastParsedRow_ = -1;
 };

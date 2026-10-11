@@ -26,15 +26,24 @@ CMakeUserPresets.json
 # User-supplied copyrighted fixtures — NEVER committed (dossier D9).
 # The FF7 PSF set, its .psflib sample bank, and any extracted audio are
 # third-party content. The repository ships a hash manifest instead.
+# FF123NES/ holds the user's NSF rips of the FF1/FF2/FF3 NES soundtracks —
+# the same policy (verification inputs, never committed; *.nsf is also ignored below).
 FF7PSF/
+FF123NES/
 /testdata/
 *.psf
 *.minipsf
 *.psflib
+*.nsf
 *.wav
 *.flac
 *.ogg
 *.spc
+# A SNES ROM is the same class of file as the PSF set and the NSF rips above - user-supplied, copyrighted,
+# and not ours to redistribute. *.spc, *.minipsf and *.psflib were already covered, which left
+# `FF4SNES/Final Fantasy IV (Japan).sfc` as the ONE file in that folder `git add -A` would have swept in:
+# verified with `git check-ignore`, it was TRACKABLE. This rule is what makes the fixture set whole.
+*.sfc
 # PSF player project files. The user's player writes a .pkf beside every .wav it records, so these appear
 # whenever reference material is added. .wav is already ignored above; .pkf was not, and three of them
 # made the tree look dirty after the user supplied vibrato recordings. NOT deleted - the user's tool may
@@ -78,3 +87,9 @@ tests/goldens/
 # block. The guard is right to complain; this rule is what makes it stop.
 __pycache__/
 *.pyc
+
+# Stray output from headless runs. `--shot-dialog <name>` with no `--shot-dialog-dir` writes `<name>.png`
+# into the WORKING DIRECTORY, so a check run leaves a screenshot at the repository root; testout.txt is the
+# same kind of leftover. Neither is source, and both otherwise reappear as untracked dirt every round.
+/open.png
+/testout.txt

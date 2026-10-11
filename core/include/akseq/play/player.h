@@ -418,6 +418,14 @@ class Player {
   [[nodiscard]] std::uint8_t soundingProgramOfTrack(std::size_t track) const noexcept {
     return track < programOfTrack_.size() ? programOfTrack_[track] : 0;
   }
+  [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
+    if (track >= gainOfTrack_.size()) return 100;
+    return std::clamp(static_cast<int>(gainOfTrack_[track] * 127 / 0x3FFF), 0, 127);
+  }
+  [[nodiscard]] int livePanOfTrack(std::size_t track) const noexcept {
+    if (track >= panOfTrack_.size()) return 64;
+    return std::clamp(static_cast<int>(panOfTrack_[track]), 0, 127);
+  }
 
   [[nodiscard]] std::uint8_t declaredProgramOfTrack(std::size_t track) const noexcept {
     return track < declaredProgram_.size() ? declaredProgram_[track] : 0;
@@ -452,6 +460,13 @@ class Player {
   [[nodiscard]] bool reverbSoloed() const noexcept {
     return reverbSoloed_.load(std::memory_order_relaxed);
   }
+  // WHETHER THE SONG'S OWN REVERB IS ON, before bypass/solo - the state the music's `0xC2`/`0xC3` cues
+  // set. Exposed for a headless check because this is the value that used to be decided by the LAST
+  // reverb command in tick order across all tracks (the FF4 per-channel defect, docs/31): a check renders
+  // a converted song past its final echo command and asserts this is true, which is what the old
+  // conversion could not produce. The render thread owns the value; a check reads it single-threaded
+  // after a render, which is the only way it may be read.
+  [[nodiscard]] bool songReverbEnabled() const noexcept { return songReverbEnabled_; }
 
   void releaseAllVoices(double seconds) noexcept {
     ringOutSeconds_.store(seconds, std::memory_order_relaxed);
@@ -877,6 +892,10 @@ class Player {
   // effect on every chunk while this is set rather than trying to out-order the cue stream.
   std::atomic<bool> reverbBypassed_{false};
   std::atomic<bool> reverbSoloed_{false};
+  // THE SONG'S REVERB IS THE OR OF THESE. `0xC2`/`0xC3` name a track and the real driver sets that
+  // track's voice's echo-send bit, so the per-track flags are what the sequence actually says; the
+  // global effect this engine runs is on whenever any of them is. See the case in `applyModulationCue`.
+  std::vector<bool> reverbOnOfTrack_;
   bool songReverbEnabled_ = false;
   // The ring-out, written by the UI thread and applied by the device thread.
   std::atomic<bool> ringOutRequested_{false};

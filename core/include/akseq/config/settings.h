@@ -74,6 +74,7 @@ struct Settings {
 
   // The pane divider, as a percentage of the pane area so it survives a different window size.
   int dividerPercent = 42;
+  int dividerPercentRack = 25;
   int notationZoom = 0;  // 0 means "fit the pane"
   int arrangementZoom = 100;
 

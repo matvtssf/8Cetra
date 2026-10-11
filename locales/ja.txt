@@ -424,10 +424,12 @@ newsong.driver.playable = 再生可能。ハードウェアチャンネル {chan
 newsong.driver.roadmap = ロードマップ: このドライバはまだ再生できません。チャンネル割り当て規則 ({channels} チャンネル) は記録されていますが未実装です。
 open.title = 開く
 open.prompt = 開く対象を選択してください:
-open.folder = フォルダ (PSF / FF7)
+open.folder = フォルダ (FF7。FF8・FF9近日対応)
 open.folder.desc = PlayStationの.minipsf楽曲フォルダを開きます
-open.rom = ROM (SMC/SFC / FF2us, FF4j)
+open.rom = ROM、SPC近日対応 (FF2us/FF4j。FF5・FF6近日対応)
 open.rom.desc = スーパーファミコンのROMファイル（.sfc / .smc）を開きます
+open.nes = ROM、NSF近日対応 (FF1、FF2、FF3)
+open.nes.desc = ファミコンのROMファイル（.nes）を開きます — ファイナルファンタジー I / II / III
 map.title = 楽器マッピング
 map.prompt = 入力楽器を出力ドライバの楽器に対応付けます:
 map.replaceSoundbank = サウンドバンクを差し替え
@@ -441,6 +443,14 @@ map.matchApprox = おおよその候補
 map.matchTooltip = 名前からこのサンプルに選ばれました（スコア {score}）。
 map.matchGmTooltip = 名前ではなくGeneral MIDI番号からこのサンプルに選ばれました（スコア {score}）。
 map.matchKindRejected = より近い名前がありましたが除外しました: 打楽器と旋律楽器が一致しないためです。
+map.column.input = 入力
+map.column.transpose = 移調
+map.column.output = 出力
+map.preview.hint = この楽器自身のサンプルをループ再生します。短い波形でも必要なだけ聴けます。移調してもこの音の高さは変わりません。
+map.preview.stop = プレビューを停止します。
+map.preview.output.hint = 移調後の結果を再生します。記譜が指す高さで出力楽器を鳴らすので、マッピングと移調が合っているかを耳で確認できます。
+map.transpose.hint = 出力ドライバ向けの記譜を-24〜+24半音で移調します。元のサンプルは調律し直しません。入力プレビューは入力ドライバが鳴らす高さのままなので、1オクターブ高く録られた弦サンプルでも、ターゲット側サンプルの位置に記譜できます。
+map.noModel = FF7楽器リストが空のため候補がありません。先にFF7の曲を読み込むか、FF7PSFフォルダがあるか確認してください。
 modulation.title = {kind} - トラック {track} - ティック {tick}
 modulation.kind.vibrato = ビブラート
 modulation.kind.tremolo = トレモロ
@@ -587,6 +597,7 @@ io.filter.midi = MIDI ファイル
 io.filter.psf = MiniPSF ファイル
 io.filter.sf2 = SoundFont 2 バンク
 io.filter.snesRom = SNES ROM ファイル (*.sfc *.smc)
+io.filter.nesRom = NES ROM ファイル (*.nes)
 io.filter.wav = WAVE 音声
 io.title.exportManifest = 楽器マニフェストの書き出し
 io.title.exportMidi = MIDI の書き出し
@@ -614,6 +625,18 @@ undo.label.loopcount = トラック {track} のリピート回数: x{before} -> 
 undo.label.reverb = リバーブ プリセット {before} -> {after}
 undo.label.mml = MML 編集
 undo.label.selected = 音符を選択: トラック {track} イベント {event}
+#. W（ライト）ボタンのバッジ。M / S と並ぶ 1 文字だが、描画側のリテラルではなくカタログで解決する。
+arrangement.write.badge = W
+#. W ボタンのステータス表示。オフの間はミキサー操作が曲に書き込まれず、オンのときだけ
+#. 再生位置の値がシーケンスに書き込まれる。
+arrangement.write.on = トラック {track} のライトモード ON: ミキサー操作が曲に書き込まれます
+arrangement.write.off = トラック {track} のライトモード OFF
+#. ライトモードでのミキサー操作の取り消しラベル。status.undid / status.redid に埋め込まれる。
+undo.label.volume = 音量 {value}（トラック {track}、ティック {tick}）
+undo.label.pan = パン {value}（トラック {track}、ティック {tick}）
+
+# エフェクトラックの Main タブ: エフェクトレーンの下に固定表示するテンポマップのバンド。
+rack.tempo = テンポ
 
 # モジュレーション区間の終端。status.modulation.applied の後ろに付く。
 modulation.state.closed = 対応するオフイベントで終了

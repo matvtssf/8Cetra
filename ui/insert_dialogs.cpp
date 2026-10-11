@@ -7,9 +7,11 @@
 #include <QFormLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMouseEvent>
 #include <QPushButton>  // `QDialogButtonBox::button()` returns one, and setText needs the complete type
 #include <QSpinBox>
 #include <QVBoxLayout>
+#include <QWindow>
 
 #include <algorithm>
 #include <vector>
@@ -84,13 +86,32 @@ InsertTempoDialog::InsertTempoDialog(const Theme& theme, int ticksPerBeat, int b
                                      double currentBpm, const InsertPosition& seed, QWidget* parent)
     : QDialog(parent), theme_(theme), ticksPerBeat_(ticksPerBeat), beatsPerMeasure_(beatsPerMeasure) {
   setWindowTitle(text("insert.tempo.title"));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumWidth(340);
-  // The shared dialog stylesheet, so this modal matches the Open modal and the shell instead of coming out
-  // in Qt's default light styling. Nothing here changes text or layout.
+  setMinimumWidth(360);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 16, 18, 18);
+  column->setSpacing(12);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* dialogTitle = new QLabel(text("insert.tempo.title"), this);
+  dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(dialogTitle);
+  topRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+
+  column->addLayout(topRow);
+
   auto* form = new QFormLayout();
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
   form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
@@ -99,8 +120,6 @@ InsertTempoDialog::InsertTempoDialog(const Theme& theme, int ticksPerBeat, int b
   seed_ = seed;
   form->addRow(text("insert.position"), at_);
 
-  // THE TEMPO FIELD. The range matches what the format can express (20..400 BPM), which `setTempo` enforces —
-  // offering a value the encoder will refuse would be a dialog that can produce a rejected edit.
   bpm_ = new QSpinBox(this);
   bpm_->setRange(20, 400);
   bpm_->setValue(static_cast<int>(currentBpm > 0.0 ? currentBpm + 0.5 : 120.0));
@@ -110,21 +129,29 @@ InsertTempoDialog::InsertTempoDialog(const Theme& theme, int ticksPerBeat, int b
 
   column->addLayout(form);
 
-  // SAID IN THE DIALOG, not only in the code. A tempo that changes over time is a thing a musician will look
-  // for here, so its absence is stated rather than left to be discovered.
   auto* note = new QLabel(text("insert.tempo.constant"), this);
   note->setWordWrap(true);
   note->setObjectName(QStringLiteral("dialogNote"));
   column->addWidget(note);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-  buttons->button(QDialogButtonBox::Ok)->setText(text("dialog.ok"));
+  auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+  okBtn->setText(text("dialog.ok"));
+  okBtn->setObjectName(QStringLiteral("primaryButton"));
+  okBtn->setDefault(true);
   buttons->button(QDialogButtonBox::Cancel)->setText(text("dialog.cancel"));
-  // The toolkit's accepted()/rejected(), so OK and Cancel mean exactly what they mean everywhere else — and so
-  // Escape cancels, which a hand-rolled pair would not give for free.
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);
+}
+
+void InsertTempoDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
 }
 
 InsertPosition InsertTempoDialog::position() const {
@@ -151,20 +178,36 @@ InsertMeterDialog::InsertMeterDialog(const Theme& theme, int ticksPerBeat, int b
                                      int denominator, const InsertPosition& seed, QWidget* parent)
     : QDialog(parent), theme_(theme), ticksPerBeat_(ticksPerBeat), beatsPerMeasure_(beatsPerMeasure) {
   setWindowTitle(text("insert.meter.title"));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setModal(true);
-  setMinimumWidth(340);
-  // The shared dialog stylesheet - see the note in InsertTempoDialog.
+  setMinimumWidth(360);
   setStyleSheet(theme.dialogStyleSheet());
 
   auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 16, 18, 18);
+  column->setSpacing(12);
+
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+
+  auto* dialogTitle = new QLabel(text("insert.meter.title"), this);
+  dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(dialogTitle);
+  topRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+
+  column->addLayout(topRow);
+
   auto* form = new QFormLayout();
   form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
   form->setFieldGrowthPolicy(QFormLayout::FieldsStayAtSizeHint);
 
-  // MEASURE ONLY. The user: "I mentioned it before but I really do not think we need a 'Beat' or 'Tick' field
-  // for changing the time signature considering they would only change at the start of a measure, anyway."
-  // A metre change applies from the top of a bar, so a beat and tick within it would be a value the format
-  // cannot honour — offering them would be offering a position the edit cannot land on.
   measure_ = new QLineEdit(this);
   measure_->setObjectName(QStringLiteral("insertMeasure"));
   measure_->setFixedWidth(96);
@@ -175,13 +218,8 @@ InsertMeterDialog::InsertMeterDialog(const Theme& theme, int ticksPerBeat, int b
   measure_->setToolTip(text("insert.measure.hint"));
   form->addRow(text("insert.measure"), measure_);
 
-  // ONE BLANK ROW, as asked: "keep one empty row between the measure row and the beats in a measure." It
-  // separates "where" from "what", which are two different decisions.
   form->addRow(QString(), new QWidget(this));
 
-  // THE TWO NUMBERS OF A TIME SIGNATURE. The user named them directly this time: "Call the top 'Measure Beats'
-  // and the bottom 'Beat Value' please." That supersedes the earlier best-judgement wording, which existed only
-  // because they had asked me not to borrow Cakewalk's labels verbatim.
   numerator_ = makeSpin(this, 1, 32, numerator > 0 ? numerator : 4);
   denominator_ = makeSpin(this, 1, 64, denominator > 0 ? denominator : 4);
   form->addRow(text("insert.meter.beats"), numerator_);
@@ -189,20 +227,29 @@ InsertMeterDialog::InsertMeterDialog(const Theme& theme, int ticksPerBeat, int b
 
   column->addLayout(form);
 
-  // A DENOMINATOR THE FORMAT CANNOT EXPRESS IS REFUSED BY THE CORE, and the reason is arithmetic rather than
-  // policy: ticksPerBeat is `ppqn * 4 / denominator` and must be a whole number, so 5 or 7 cannot be written.
-  // Said here so the refusal is expected rather than surprising.
   auto* note = new QLabel(text("insert.meter.note"), this);
   note->setWordWrap(true);
   note->setObjectName(QStringLiteral("dialogNote"));
   column->addWidget(note);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-  buttons->button(QDialogButtonBox::Ok)->setText(text("dialog.ok"));
+  auto* okBtn = buttons->button(QDialogButtonBox::Ok);
+  okBtn->setText(text("dialog.ok"));
+  okBtn->setObjectName(QStringLiteral("primaryButton"));
+  okBtn->setDefault(true);
   buttons->button(QDialogButtonBox::Cancel)->setText(text("dialog.cancel"));
   connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
   column->addWidget(buttons);
+}
+
+void InsertMeterDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
 }
 
 InsertPosition InsertMeterDialog::position() const {
