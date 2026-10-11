@@ -20,10 +20,16 @@ and are out of scope for now.
 | Signature | `AKAO` at the sequence offset |
 | Header | `0x14` bytes |
 | PPQN | **48** ticks per quarter note |
-| Census | 90 songs, 245,107 events, 96,411 notes, **0 unmodelled, 0 unknown reachable** |
+| Census | 90 songs, 245,107 events, 96,430 notes, **0 unmodelled, 0 unknown reachable** |
 | Tracks | max **24** (`417 World Crisis`), none above the SPU's 24 voices |
 
 All 90 songs declare a `length` tag; 80 also declare `fade`.
+
+> The notes figure read `96,411` until 2026-10-11. `psfinfo --decode FF7PSF` now reports **96,430**, and the
+> 19-note difference is exactly the `0x83` bytes the tie-boundary correction moved from `Tie` to `Note`
+> (docs/14 §5): counting `op 83` across the 90 files gives **19**, in `115 Oppressed People` (2),
+> `402 Weapon Raid` (4) and `417 World Crisis` (13) — the same three songs the decoder's own comment names.
+> The events figure and everything else in the census are unchanged.
 
 ## 10.2 Note encoding
 
@@ -167,8 +173,8 @@ Two **separate** trigger switches, each on/off with no operands:
 
 | | |
 |---|---|
-| `0xCC` SlurOn / `0xCD` SlurOff | 310 / 245 events |
-| `0xD0` LegatoOn / `0xD1` LegatoOff | 9 / 5 events |
+| `0xCC` SlurOn / `0xCD` SlurOff | **1576 / 1576 events** |
+| `0xD0` LegatoOn / `0xD1` LegatoOff | **91 / 91 events** |
 
 Both do the same thing to note length: with either on, the `duration - 2` shortening is **not** applied.
 So the driver's default is **to cut a note just before the next one starts**, and legato or slur
@@ -177,6 +183,66 @@ is why the cut is a constant two ticks rather than a computed overlap.
 
 This is why the piano roll shows sustained notes where a real driver would cut them: the duration
 encodes the full span, and the two-tick cut is the driver's, not the file's.
+
+> **Corrected 2026-10-11.** This table used to say `310 / 245` and `9 / 5`. Those were **truncated
+> censuses**: `--disasm` defaults to 48 events per track and hides the truncation (docs/20 §20.10.1),
+> so an early walk saw about a fifth of the stream and cut spans in half — which is why the on and off
+> counts did not match each other. Re-measured two independent ways that agree exactly:
+> `psfinfo --histogram FF7PSF` (`0xCC` 1576, `0xCD` 1576, `0xD0` 91, `0xD1` 91) and a per-file
+> `--disasm <file> 200000` walk (`scratch/verify/cut_census.py`, which mirrors the decoder's own rule at
+> `core/src/codec/akao/akao_seq.cpp:276`). **Every SlurOn has a matching SlurOff**, so these are spans.
+
+### 10.5.1 How much of the set is actually exempt from the cut
+
+Both switches are track data, so the cut is present per note and switched off per phrase. Measured over
+the 90 songs (`scratch/verify/cut_census.py`):
+
+| | |
+|---|---|
+| songs with at least one SlurOn | **56** |
+| songs with at least one LegatoOn | **13** |
+| songs using either | **57** |
+| notes in the cut (`delta - 2`) | 84,810 |
+| notes exempt (slur or legato in force) | 11,620 |
+| **exempt share of all notes** | **12.1 %** |
+
+The exemption is not spread evenly: `417 World Crisis` is 41.5 % exempt, `410 The Countdown Begins`
+38.3 %, `416 One-Winged Angel` 19.7 %, while many songs are 0.0 %. So "does this song get the cut?" has
+a per-song answer that the sequence itself supplies, even though the *size* of the cut cannot be set
+anywhere.
+
+### 10.5.2 The driver's own output: the cut is real, and it writes the key-off twice
+
+The reference model in §10.2 is a model. This is a measurement of the game's own driver, taken with the
+PSF-SPU-Player's emulator core (headlessly, the driver is what a PSF *is*):
+
+```powershell
+& .\tools\psf_trace.ps1 -Psf 'FF7PSF\101 The Prelude.minipsf' `
+    -Out scratch\verify\psf-prelude-gate.jsonl -Seconds 12 -RequireAkao
+```
+
+12 s of The Prelude, 4,776 undecimated SPU register writes, `akaoDetected=1`. Analysis:
+`scratch/verify/gate_writes.py`, `gate_timeline.py`, `gate_dupes.py`, `gate_measure.py`.
+
+Key-on / key-off register census: `KEYON_LO` 195, `KEYON_HI` 195, `KEYOFF_LO` 394, `KEYOFF_HI` 394 —
+and the LO and HI registers are written **at the same frame** for each event. So there are **195 key-on
+events and 394 key-off events: two key-off writes per note**, 543–724 frames apart, with the next key-on
+723–1011 frames after the second. The key-offs carry a fixed voice-group mask (observed `0x2400` =
+voices 10+13, `0x4800` = 11+14, `0x9000` = 12+15), so the writes are group writes rather than
+single-voice ones. At the song's opening the first note is keyed on at frame 7,606 and keyed off at
+13,260, and the next note is keyed on at 14,887: a **1,627-frame (36.9 ms) space** measured from the
+first key-off, or **904 frames (20.5 ms)** measured from the second. Two ticks at this song's own
+apparent rate is ~1,213 frames (27.5 ms), which the two readings bracket.
+
+**Deliberately not claimed:** a tick count. Our tempo model and the driver disagree on this very song by
+about 11 % (docs/17, "ALSO NOTED", line 3661), and the observed key-off instants do not land on our tick
+grid — so the frame figures above are the measurement and any ×48-PPQN reading of them would inherit
+that error.
+
+**Open, and marked so:** *why* the driver writes the key-off twice is not established. A redundant
+release write and "the paired voice's own note ending" are both consistent with the writes seen, and the
+interval between the two varies (543 and 723 both occur for the same group mask), which fits the second
+reading better without proving it.
 
 ## 10.6 Reverb
 
