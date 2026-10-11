@@ -35,10 +35,23 @@
 
 #include "akseq/codec/akao/akao_seq.h"
 
+#include <array>
 #include <string>
 #include <vector>
 
 namespace akseq::codec::nes {
+
+// WHICH KEY EACH NOISE VOICE HAS TO GO OUT ON, as data rather than as a bank pointer: this header must
+// not include the bank (the bank header includes this one), and the answer is a per-code key anyway.
+// `AkaoBank::driverKeyFor` computes it from the record's own base-pitch table.
+//
+// `noiseKey[code]` is the key whose FF7-driver pitch is unity for that code's voice, or -1 to use the
+// measured fallback rule (`kNesDrumKey + 12 + code`). The kick needs no entry: its key is the single
+// constant `kNesDrumPlayKey` (nes_bank.h).
+struct NesNoiseKeys {
+  std::array<int, 16> noiseKey{};
+  NesNoiseKeys() { noiseKey.fill(-1); }
+};
 
 struct NesTargetTally {
   int tracks = 0;
@@ -71,7 +84,11 @@ struct NesTargetSong {
 // Convert a landed NES sequence (driver = Nes) into the AKAO sequence the existing player,
 // encoder and editor already consume. A sequence that is not `SourceDriver::Nes` is returned with a
 // diagnostic and unchanged events, so a caller cannot accidentally double-convert.
-[[nodiscard]] NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence);
+//
+// `keys` carries the per-code noise keys measured off the bank this sequence will play through
+// (`NesNoiseKeys` above); the default uses the measured fallback rule.
+[[nodiscard]] NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
+                                      const NesNoiseKeys& keys = NesNoiseKeys{});
 
 // THE NOISE CALIBRATION, exposed so it can be tested without a song in the way. `nesNoiseHz` is the
 // 2A03's LFSR rate for a period code, `spuNoiseClockFor` the SPUCNT clock (bits 8..13) whose rate is

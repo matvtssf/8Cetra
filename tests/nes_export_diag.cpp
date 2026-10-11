@@ -52,5 +52,25 @@ int main() {
     std::printf("  art %3zu unity %3d : %08X %08X %08X ... %08X\n", i,
                 bank->articulations[i].unityKey, table[0], table[1], table[2], table[11]);
   }
+
+  // PLAYER VS DRIVER, ON THE SAME RECORD. The app plays the bank through `AkaoBank::pitchFor`; the
+  // export goes to the FF7 driver, which computes `table[key % 12] * 2^(key/12 - 6)` (integer shift).
+  // Unity - 0x1000 at 44100 Hz - is the drum's own rate, so this table is how "the exported kick's pitch
+  // does not match the sequencer" becomes a number.
+  std::printf("kick/noise rate: app pitchFor vs driver shift (unity 0x1000 = the sample's own rate)\n");
+  for (int program : {24, 36, 48, 80, 84, 88, 91, 96}) {
+    const std::size_t art = bank->articulationForProgram(program);
+    const auto& a = bank->articulations[art];
+    const auto table = akseq::play::basePitchTableFor(a.unityKey, a.fineTuneCents);
+    for (int key : {24, 36}) {
+      const std::uint16_t app = bank->pitchFor(key, art, 44100);
+      const int octave = key / 12;
+      std::int64_t driver = static_cast<std::int64_t>(table[static_cast<std::size_t>(key % 12)]);
+      driver = octave >= 6 ? driver << (octave - 6) : driver >> (6 - octave);
+      std::printf("  program %3d (%-8s) unity %3d key %2d : app 0x%04X  driver 0x%04llX\n", program,
+                  bank->nameForArticulation(art).c_str(), a.unityKey, key, app,
+                  static_cast<unsigned long long>(driver));
+    }
+  }
   return 0;
 }

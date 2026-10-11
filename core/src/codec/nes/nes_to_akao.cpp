@@ -193,7 +193,8 @@ std::uint16_t tempoOperandFor(int bpm) {
   return 1200.0 * std::log2(rate / nesNoiseHz(periodCode));
 }
 
-NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
+NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
+                        const NesNoiseKeys& keys) {
   NesTargetSong out;
   NesTargetTally& tally = out.tally;
   akseq::codec::akao::Sequence& target = out.sequence;
@@ -217,6 +218,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
     const Track& source = nesSequence.tracks[trackIndex];
     Track& track = target.tracks[trackIndex];
     const bool percussion = source.voiceKind == VoiceKind::Percussion;
+    int volumeTrace = 0;
     track.events.clear();
     track.loops = false;
     track.loopPoint = 0;
@@ -277,15 +279,20 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
       if (event.category == Category::Note) {
         const int span = event.deltaTime != 0 ? event.deltaTime : event.duration;
         if (percussion) {
-          // A percussion event has no pitch: emit the drum record's relative note (octave 2 per the
-          // FF7 drum rule) and let the instrument map name the record.
-          emitSpan(track.events, tick, span, kDrumKey % 12, kDrumKey, false, tally);
-          if (currentOctave != kDrumKey / 12) {
+          // THE KICK'S KEY IS THE ONE THE FF7 DRIVER PLAYS AT THE DRUM'S OWN RATE. The app's player
+          // treats a Percussion note as pitchless, so any key sounds right there - but the exported
+          // sequence goes to the driver, which transposes by `table[key % 12] >> (6 - key / 12)`.
+          // Measured on the exported bank's own kick record (`tests/nes_export_diag.exe`): key 24 gives
+          // the driver 0x0800, one octave LOW (a 56 ms thump), and key 36 gives 0x1000, unity - the
+          // 28 ms recording at its own rate, which is what the app plays.
+          constexpr int kKickKey = kNesDrumPlayKey;
+          emitSpan(track.events, tick, span, kKickKey % 12, kKickKey, false, tally);
+          if (currentOctave != kKickKey / 12) {
             track.events.insert(track.events.end() - 1,
-                                controlEvent(kOpOctave, "Octave", tick, kDrumKey / 12, 1,
-                                             static_cast<std::uint8_t>(kDrumKey / 12)));
+                                controlEvent(kOpOctave, "Octave", tick, kKickKey / 12, 1,
+                                             static_cast<std::uint8_t>(kKickKey / 12)));
             ++tally.octaveChanges;
-            currentOctave = kDrumKey / 12;
+            currentOctave = kKickKey / 12;
           }
           tick += span;
           continue;
@@ -311,9 +318,31 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
         // noiseSample : interpolated()`) — so it is emitted on the drum record, where a note byte
         // exists and the axis can draw it, while the raw code travels in the `NoiseClock` operand.
         if (key < 36 || key > 127) {
-          tally.losses.push_back("a noise period code is emitted on the noise carrier's drum record "
-                                 "(the code itself travels in NoiseClock)");
-          key = kDrumKey + (key & 0x0F);
+          // WHICH CODE, from the flag the model raised just before this note: the hub stamps the code on
+          // both `NoiseOn` and `NoiseClock`, and that is the only place it survives - on this path the
+          // note's own key is the raw `$400E` byte (or `| 0x80` for the periodic rows).
+          int code = key & 0x0F;
+          for (auto it = track.events.rbegin(); it != track.events.rend(); ++it) {
+            if (it->category != Category::Control || it->mnemonic == nullptr) continue;
+            const std::string_view flagName(it->mnemonic);
+            if (flagName == "NoiseOn" || flagName == "NoiseClock") {
+              code = it->operand & 0x0F;
+              break;
+            }
+          }
+          // THE KEY THE FF7 DRIVER PLAYS THE CODE'S VOICE AT UNITY, supplied by the caller that built the
+          // bank (`AkaoBank::driverKeyFor`). This is the user's "the noise clock in the exported PSF
+          // doesn't match what's playing in the player": the app plays the per-code PCM voice at the
+          // sample's own rate, while the driver applies its own `table[key % 12] >> (6 - key / 12)` to a
+          // record whose table is normalized, so the carrier key 24+code gave 0x0800 - HALF rate, a
+          // 120 ms burst stretched to 240 ms and an octave down. Measured on the app's real bank: the key
+          // is `36 + code` for codes 0..10, `35` for 11, `36..39` for 12..15.
+          const int measured = keys.noiseKey[static_cast<std::size_t>(code & 0x0F)];
+          const int carrier = measured >= 36 ? measured : kDrumKey + 12 + code;
+          tally.losses.push_back("a noise period code is emitted on the noise voice's own record at the "
+                                 "key the FF7 driver plays it at unity (code " +
+                                 std::to_string(code) + ", key " + std::to_string(carrier) + ")");
+          key = carrier;
         }
         const int octave = key / 12;
         const int pitchClass = key % 12;
@@ -362,8 +391,19 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
       }
 
       if (mnemonic == "Volume") {
-        // NES 0-15 -> AKAO 0-127 (docs/39 §7's volume row, with the quantisation in the model).
-        const int level = std::clamp(event.operand, 0, 15);
+        // THE OPERAND'S RANGE SAYS WHICH DOMAIN THE LANDING LEFT IT IN, because the landings disagree:
+        // FF3's already scales the driver's 4-bit level by the channel volume into the target's domain
+        // (`(level * channelVolume * 8) / 15`, giving 0..127), while FF1's carries the RAW 0..15 level.
+        //
+        // Treating them the same is what broke the decay: the target clamped FF3's 0..127 operands to
+        // 0..15 and scaled them AGAIN (`level * 127 / 15`), so every operand above 15 - i.e. every level
+        // at any real channel volume - collapsed to 127 and the curve vanished at the last step.
+        // Measured on FF3 song 42 with `AKSEQ_NES_ENV_DEBUG=1`: the landing emits 104, 104, 97, 97, 90
+        // and the target emitted 127 for every one of them.
+        //
+        // A value above 15 cannot be a raw NES level, so this is unambiguous, and it scales exactly once
+        // either way: FF1's level 15 -> 127, FF3's 104 -> 104.
+        //
         // POSITIONED BY THE MODEL'S OWN TICK, FORWARD ONLY. Until now every control event was stamped
         // with this function's cursor, which has already advanced past the note — so a curve the
         // landing expanded INSIDE a note (FF1's `$E0-$EF` envelope, one event per change) was
@@ -371,9 +411,15 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence) {
         // player's cue order (NoteOff, NoteOn, Volume) the next note latched whatever gain the burst
         // left. `std::max` keeps the cursor monotonic for sources whose ticks already agree with it
         // (FF2/FF3), where this is a no-op.
+        const int operand = std::clamp(event.operand, 0, 127);
+        const int volume = operand <= 15 ? operand * 127 / 15 : operand;
         const std::int32_t at = std::max(tick, event.tick);
-        track.events.push_back(controlEvent(kOpVolume, "Volume", at, level * 127 / 15, 1,
-                                            static_cast<std::uint8_t>(level * 127 / 15)));
+        if (std::getenv("AKSEQ_NES_ENV_DEBUG") != nullptr && volumeTrace < 14) {
+          std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d\n", event.tick, tick, at, volume);
+          ++volumeTrace;
+        }
+        track.events.push_back(
+            controlEvent(kOpVolume, "Volume", at, volume, 1, static_cast<std::uint8_t>(volume)));
         ++tally.volumeEvents;
         continue;
       }

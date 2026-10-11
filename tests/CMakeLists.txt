@@ -375,6 +375,17 @@ add_executable(nes_export_diag nes_export_diag.cpp)
 target_link_libraries(nes_export_diag PRIVATE akseq_core)
 target_compile_options(nes_export_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 
+# DIAGNOSTIC, not a test: the full 39-voice bank the exporter splices, with the key whose driver pitch is
+# unity per articulation - the measurement behind the noise rate and the kick pitch.
+add_executable(nes_noise_diag nes_noise_diag.cpp)
+target_link_libraries(nes_noise_diag PRIVATE akseq_core)
+target_compile_options(nes_noise_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+
+# DIAGNOSTIC: the FF3 volume envelopes' per-frame trajectories, for the "envelopes are too fast" report.
+add_executable(nes_env_diag nes_env_diag.cpp)
+target_link_libraries(nes_env_diag PRIVATE akseq_core)
+target_compile_options(nes_env_diag PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+
 # The iNES reader: which Final Fantasy a ROM is, and one song decoded out of it.
 add_executable(nes_rom nes_rom.cpp)
 target_link_libraries(nes_rom PRIVATE akseq_core)

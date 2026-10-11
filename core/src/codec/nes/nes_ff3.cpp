@@ -501,11 +501,45 @@ Result<std::vector<Ff3AsrEnvelope>> decodeFf3VolumeEnvelopes(std::span<const std
     envelope.entry = entry;
     const std::uint16_t decayAt = readLe16(static_cast<std::uint16_t>(entry + 2));
     const std::uint16_t releaseAt = readLe16(static_cast<std::uint16_t>(entry + 4));
-    if (!readRun(static_cast<std::uint16_t>(entry + kEntryHeader), envelope.attack) ||
-        !readRun(decayAt, envelope.decay) || !readRun(releaseAt, envelope.release)) {
+    if (!readRun(static_cast<std::uint16_t>(entry + kEntryHeader), envelope.attack)) {
       return fail<std::vector<Ff3AsrEnvelope>>(
-          Code::TrackOutOfRange, "an FF3 volume envelope's run is not terminated by $FF", entry);
+          Code::TrackOutOfRange, "an FF3 volume envelope's attack run is not terminated by $FF", entry);
     }
+    // THE DECAY AND RELEASE ARE A FADE RATE PLUS A MODIFICATION TABLE, not level runs (docs/38 §4.2).
+    // Keep the raw bytes for diagnostics, and parse the phase into the rate, the `0LLLLLLL vv` steps and
+    // the loop. A pointer of 0 means "no such phase".
+    const auto parsePhase = [&](std::uint16_t address, Ff3EnvelopePhase& phase,
+                                std::vector<std::uint8_t>& raw) {
+      phase.pointer = address;
+      if (address == 0 || !inWindow(address, 1)) return;
+      phase.present = true;
+      phase.fadeRate = window[address - kFf3BankBase];
+      std::size_t at = address - kFf3BankBase + 1;
+      // The table ends at a $00 byte, or leaves through a `1ooooooo` loop. The cap stops a malformed
+      // table from walking the bank (the same 256-byte ceiling `readRun` used).
+      for (std::size_t i = 0; i < 255; ++i) {
+        if (at >= window.size()) break;
+        const std::uint8_t value = window[at];
+        raw.push_back(value);
+        ++at;
+        if (value == 0x00) break;               // end of table: the fade continues unchanged
+        if ((value & 0x80) != 0) {              // 1ooooooo: loop back `o` bytes
+          phase.loops = true;
+          phase.loopTo = static_cast<std::uint16_t>(value & 0x7F);
+          break;
+        }
+        if (at >= window.size()) break;
+        const std::uint8_t offset = window[at];
+        raw.push_back(offset);
+        ++at;
+        Ff3EnvelopePhase::Step step;
+        step.frames = value;                    // 0LLLLLLL: L is 0..127 frames
+        step.offset = static_cast<std::int8_t>(offset);
+        phase.steps.push_back(step);
+      }
+    };
+    parsePhase(decayAt, envelope.decayPhase, envelope.decay);
+    parsePhase(releaseAt, envelope.releasePhase, envelope.release);
     envelopes.push_back(std::move(envelope));
   }
   return Result<std::vector<Ff3AsrEnvelope>>{std::move(envelopes), Error{}};
@@ -515,37 +549,30 @@ std::vector<Ff3EnvelopeStep> ff3EnvelopeSteps(const Ff3AsrEnvelope& envelope, st
                                               double stepTicks, std::int32_t releaseTick) {
   std::vector<Ff3EnvelopeStep> steps;
   if (!(stepTicks > 0.0)) return steps;
+  (void)releaseTick;  // the trajectory already ends where the driver's own level reaches 0
 
-  // The attack run first, one level per call, then the decay run continuing straight on - which is what the
-  // driver does: it stores the run value, increments that channel's offset, and moves to the decay state
-  // when it reads the run's $FF terminator. The terminator is not a level.
+  // THE STEPS ARE THE TRAJECTORY THE DRIVER PLAYS, one level per envelope call.
   //
-  // Each step's tick is ROUNDED from the fractional position `from + i * stepTicks`, not accumulated, so a
-  // frame of 2.2 master ticks stays 2.2 ticks per call over a long run instead of drifting to 2.
-  const auto tickAt = [](double from, std::size_t index, double interval) {
-    return static_cast<std::int32_t>(std::llround(from + static_cast<double>(index) * interval));
-  };
-  const auto appendRun = [&](const std::vector<std::uint8_t>& run, double from) {
-    for (std::size_t i = 0; i < run.size(); ++i) {
-      Ff3EnvelopeStep step;
-      step.tick = tickAt(from, i, stepTicks);
-      step.level = run[i];
-      steps.push_back(step);
-    }
-  };
-  appendRun(envelope.attack, static_cast<double>(startTick));
-  const double afterAttack =
-      static_cast<double>(startTick) + static_cast<double>(envelope.attack.size()) * stepTicks;
-  appendRun(envelope.decay, afterAttack);
-
-  // The release run is laid so it ENDS at `releaseTick`, so its first step is as many call intervals before
-  // that as the run is long. A release that would start before the attack finished is placed immediately
-  // after it instead of overlapping it.
-  if (envelope.release.empty()) return steps;
-  const double releaseStart = std::max(
-      afterAttack,
-      static_cast<double>(releaseTick) - static_cast<double>(envelope.release.size() - 1) * stepTicks);
-  appendRun(envelope.release, releaseStart);
+  // This used to walk the attack run, then the DECAY TABLE read as levels - which is the defect behind
+  // "the decay is still not working": those bytes are a fade rate plus a modification table, so the walk
+  // produced either seventeen bogus levels (envelope 0) or a shape the hardware never plays. For envelope
+  // 2, whose attack run is the paired `0F 0F 0E 0E 0D ...`, the hardware's own level over frames 2..6 is
+  // `12,12,11,11,10` - i.e. the ATTACK RUN IS the ramp - so the trajectory is what has to be emitted.
+  //
+  // Each step's tick is ROUNDED from the fractional position `startTick + i * stepTicks`, not accumulated,
+  // so a frame of 2.2 master ticks stays 2.2 ticks per call over a long run instead of drifting to 2.
+  //
+  // The cap is the run's own length plus room for the fade phase: a caller that hands a 601-entry run wants
+  // 601 steps, not the 512-frame default.
+  const Ff3EnvelopeLevels levels = ff3EnvelopeLevels(envelope, envelope.attack.size() + 600);
+  steps.reserve(levels.levels.size());
+  for (std::size_t i = 0; i < levels.levels.size(); ++i) {
+    Ff3EnvelopeStep step;
+    step.tick = static_cast<std::int32_t>(
+        std::llround(static_cast<double>(startTick) + static_cast<double>(i) * stepTicks));
+    step.level = levels.levels[i];
+    steps.push_back(step);
+  }
   return steps;
 }
 
@@ -560,11 +587,78 @@ double ff3EnvelopeStepTicks(double bpm) noexcept {
   return kMasterTicksPerNesTick * bpm / kFrameLawBpm;
 }
 
-std::int32_t ff3EnvelopeTicks(const Ff3AsrEnvelope& envelope, std::int32_t stepTicks) {
-  if (stepTicks <= 0) return 0;
-  const std::size_t steps = envelope.attack.size() + envelope.decay.size();
-  if (steps == 0) return 0;
-  return static_cast<std::int32_t>(steps) * stepTicks;
+std::int32_t ff3EnvelopeTicks(const Ff3AsrEnvelope& envelope, double stepTicks) {
+  if (!(stepTicks > 0.0)) return 0;
+  // THE WINDOW IS THE TRAJECTORY'S OWN LENGTH, not the attack+decay table sizes: the trajectory stops
+  // when the level reaches 0, which is where the note ends.
+  const Ff3EnvelopeLevels levels = ff3EnvelopeLevels(envelope);
+  if (levels.levels.empty()) return 0;
+  return static_cast<std::int32_t>(std::lround(static_cast<double>(levels.levels.size()) * stepTicks));
+}
+
+Ff3EnvelopeLevels ff3EnvelopeLevels(const Ff3AsrEnvelope& envelope, std::size_t maxFrames) {
+  Ff3EnvelopeLevels out;
+  if (envelope.attack.empty() || maxFrames == 0) return out;
+  out.levels.reserve(std::min<std::size_t>(maxFrames, 256));
+
+  // THE ATTACK RUN: one level per frame, straight from the table.
+  for (const std::uint8_t level : envelope.attack) {
+    if (out.levels.size() >= maxFrames) return out;
+    out.levels.push_back(static_cast<std::uint8_t>(level & 0x0F));
+  }
+  if (out.levels.back() == 0) {
+    out.ended = true;
+    return out;
+  }
+
+  // THE SUSTAIN PHASE: the level is `level - r*n` in hundredths, where `n` counts frames since the phase
+  // began, and the modification table contributes to the frame's COPY only. The driver stores the faded
+  // value ($7FE4) and reloads the copy from it every frame, so offsets never accumulate.
+  const Ff3EnvelopePhase& phase = envelope.decayPhase.present ? envelope.decayPhase
+                                                              : envelope.releasePhase;
+  std::int32_t levelHundredths = static_cast<std::int32_t>(out.levels.back()) * 100;
+  std::size_t stepIndex = 0;
+  int framesLeft = phase.steps.empty() ? 0 : phase.steps.front().frames;
+  std::size_t stepCursor = 0;   // byte position of the current step, for the loop target
+  while (out.levels.size() < maxFrames) {
+    levelHundredths -= static_cast<std::int32_t>(phase.fadeRate);
+    if (levelHundredths < 0) levelHundredths = 0;
+    std::int32_t level = levelHundredths / 100;
+
+    // The modification table: `0LLLLLLL vv` holds for L frames, then advances (with an optional
+    // `1ooooooo` loop back into the table).
+    if (!phase.steps.empty()) {
+      if (framesLeft == 0) {
+        if (phase.loops && phase.loopTo < phase.steps.size()) {
+          stepIndex = phase.loopTo;
+        } else {
+          ++stepIndex;
+          if (stepIndex >= phase.steps.size()) {
+            if (phase.loops) {
+              stepIndex = 0;
+            } else {
+              stepIndex = phase.steps.size() - 1;  // past the end: the fade continues unchanged
+            }
+          }
+        }
+        framesLeft = phase.steps[stepIndex].frames;
+        stepCursor = stepIndex;
+      }
+      if (framesLeft > 0) {
+        level += phase.steps[stepIndex].offset;
+        --framesLeft;
+      }
+    }
+    if (level < 0) level = 0;
+    if (level > 15) level = 15;
+    out.levels.push_back(static_cast<std::uint8_t>(level));
+    if (level == 0 && levelHundredths == 0) {
+      out.ended = true;
+      return out;
+    }
+    (void)stepCursor;
+  }
+  return out;
 }
 
 namespace {
@@ -619,9 +713,12 @@ Ff3EnvelopeAdsr adsrForFf3Envelope(const Ff3AsrEnvelope& envelope, double stepIn
                                    double noteSeconds, unsigned sampleRate) {
   Ff3EnvelopeAdsr result;
   if (stepIntervalSeconds <= 0.0 || noteSeconds <= 0.0 || sampleRate == 0) return result;
-  std::vector<std::uint8_t> levels;
-  levels.insert(levels.end(), envelope.attack.begin(), envelope.attack.end());
-  levels.insert(levels.end(), envelope.decay.begin(), envelope.decay.end());
+  // THE TARGET CURVE IS THE TRAJECTORY THE DRIVER PLAYS, not the raw tables: the attack run is one level
+  // per frame and the sustain phase is the fade rate applied frame by frame (see `ff3EnvelopeLevels`).
+  // Using the raw decay/release bytes here is what made every fitted envelope meaningless - they are a
+  // fade rate plus a modification table, not levels.
+  const Ff3EnvelopeLevels trajectory = ff3EnvelopeLevels(envelope);
+  std::vector<std::uint8_t> levels = trajectory.levels;
   if (levels.empty()) return result;
 
   // THE TARGET CURVE. The driver holds each run value for one call, so level `i` occupies

@@ -231,6 +231,25 @@ enum class NesVoiceIndex : std::uint8_t {
 inline constexpr int kNesVoiceCount = 8;
 inline constexpr int kNesInstrumentsPerVoice = 16;
 
+// THE KEY THE DRUM VOICES ARE BUILT AT. The import lands the kick on `kNesDrumKey`, the noise code
+// voices at `kNesDrumKey + code` (one key per drum slot, the same rule as `nesProgramNumber`), and the
+// kick's articulation declares it as its unity key.
+inline constexpr int kNesDrumKey = 24;
+
+// AND THE KEY THE SEQUENCE HAS TO SEND THE KICK, which is NOT the same number.
+//
+// The app's player treats a Percussion note as pitchless, so ANY key plays the drum at the
+// articulation's own rate and the sequencer has always sounded right. The EXPORTED sequence goes to the
+// FF7 driver, which has no percussion concept: it plays `table[key % 12] >> (6 - key / 12)`. Measured
+// (`tests/nes_export_diag.exe`) on the kick's own record:
+//
+//     key 24 : app 0x1000 (unity)   driver 0x0800   <- one octave LOW, the user's report
+//     key 36 : app 0x2000 (ignored) driver 0x1000   <- unity: the drum at its own rate
+//
+// so the target emits one octave above the declared unity key. The app never reads it, which is why this
+// is a sequence-side constant.
+inline constexpr int kNesDrumPlayKey = kNesDrumKey + 12;
+
 [[nodiscard]] constexpr std::int32_t nesProgramNumber(NesVoiceIndex voice,
                                                       int instrumentIndex) noexcept {
   return static_cast<std::int32_t>(voice) * kNesInstrumentsPerVoice +

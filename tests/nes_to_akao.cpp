@@ -260,7 +260,10 @@ void ff3Tests() {
   for (const Event& event : kick) {
     if (event.category == Category::Note) {
       ++kickNotes;
-      checkEq(event.key, 24, "a percussion note lands on octave 2's first record");
+      // Octave 3's first record (key 36), not octave 2's (24): the FF7 driver transposes a drum note by
+      // its key, and 24 makes it play the recording an octave low. See `kNesDrumPlayKey`.
+      checkEq(event.key, akseq::codec::nes::kNesDrumPlayKey,
+              "a percussion note lands on the key the driver plays at the drum's own rate");
     }
   }
   checkEq(kickNotes, 2, "both kick events became notes");

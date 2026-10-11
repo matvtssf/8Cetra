@@ -458,7 +458,12 @@ void ff3Tests() {
             "the kick seed is the kick voice's own program (6 * 16)");
   }
   if (const Event* kick = at(landed, 4, 2)) {
-    checkEq(kick->key, -1, "a percussion event carries no pitch");
+    // THE KICK'S KEY IS THE ONE THE DRIVER PLAYS AT THE DRUM'S OWN RATE. The app's player ignores a
+    // percussion note's key, but the exported sequence goes to the FF7 driver, which transposes by it:
+    // key 24 gives 0x0800 (one octave low, a 56 ms thump) and key 36 gives 0x1000, unity, which is the
+    // 28 ms recording at its own rate - what the app plays. See nes_bank.h's `kNesDrumPlayKey`.
+    checkEq(kick->key, akseq::codec::nes::kNesDrumPlayKey,
+            "a percussion event carries the key the DRIVER plays at unity");
     checkEq(kick->duration, 48, "but it owns its timeline");
   }
 

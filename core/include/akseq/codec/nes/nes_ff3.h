@@ -184,15 +184,59 @@ struct Ff3Song {
                                             std::uint8_t trackNumber);
 
 // ONE ASR VOLUME ENVELOPE, as the driver stores it: a directory entry holds pointers to the envelope's
-// attack, decay and release data, and each of those is "a list of envelope values terminated by FF"
-// (ff3j.asm, bank $36, at $9A7C). The levels are 0..15, which is what the driver multiplies by the
-// channel volume: `volume = channelVolume * (envelopeValue + modification)`.
+// attack, decay and release data (ff3j.asm, bank $36, at $9A7C). Levels are 0..15, which is what the
+// driver multiplies by the channel volume: `volume = channelVolume * (envelopeValue + modification)`.
+//
+// THE THREE PHASES ARE NOT THE SAME KIND OF TABLE (docs/38 §4.2):
+//   * ATTACK is a plain byte list, one level per FRAME ($0-$F); it sets the starting level, and many FF3
+//     "attack" tables are used as decays.
+//   * DECAY and RELEASE are a FADE RATE plus a modification table: the first byte is the rate `r` in
+//     hundredths of a level unit per frame (100 = one unit/frame), then `0LLLLLLL vv` = apply signed
+//     offset `vv` for `L` frames, `1ooooooo` = loop back `o` bytes, `00` = end of table, after which the
+//     fade continues unchanged.
+//
+// Reading the last two as LEVEL RUNS is the defect behind "the decay is still not working": envelope 0's
+// decay pointer is `00 00` (rate 0, empty table) and the decoder returned seventeen "levels" for it, so
+// the held trajectory saturated at 127. `attack` stays the level run it is; `decay`/`release` are kept
+// VERBATIM for diagnostics, and the parsed form is `decayPhase`/`releasePhase`.
+struct Ff3EnvelopePhase {
+  std::uint8_t fadeRate = 0;  // hundredths of a level unit per frame; 100 = one unit per frame
+  bool present = false;       // false when the pointer was unreadable or the data empty
+  struct Step {
+    std::uint8_t frames = 0;
+    std::int8_t offset = 0;   // signed, as the driver adds it to the per-frame copy
+  };
+  std::vector<Step> steps;
+  std::uint16_t loopTo = 0;   // `1ooooooo`: loop back this many bytes into the table; 0 = no loop
+  bool loops = false;
+  std::uint16_t pointer = 0;  // where the phase's data sits, for diagnostics
+};
+
 struct Ff3AsrEnvelope {
   std::vector<std::uint8_t> attack;   // the run stored inline, right after the entry's three pointers
-  std::vector<std::uint8_t> decay;    // at the entry's second pointer
-  std::vector<std::uint8_t> release;  // at the entry's third pointer
+  std::vector<std::uint8_t> decay;    // VERBATIM, diagnostics only - see `decayPhase`
+  std::vector<std::uint8_t> release;  // VERBATIM, diagnostics only - see `releasePhase`
+  Ff3EnvelopePhase decayPhase;
+  Ff3EnvelopePhase releasePhase;
   std::uint16_t entry = 0;            // the entry's own address, for diagnostics
 };
+
+// THE LEVEL TRAJECTORY THE DRIVER ACTUALLY PLAYS, one level per frame, from the entry's own tables. The
+// attack run is one level per frame; after it the decay phase's fade rate lowers the level while its
+// modification table offsets the per-frame COPY (the driver keeps the faded value in $7FE4 and reloads
+// $D5 from it every frame, so offsets do not accumulate). `ended` says the level reached 0, which is what
+// ends the note (docs/38 §4.2).
+//
+// THE TRAJECTORY IS AS LONG AS THE ENVELOPE PLAYS, not as long as the tables are: a fade rate of 0 holds
+// the level, and the caller's own note length decides where it stops. There is deliberately no "held"
+// early exit - a held level must still produce one entry per frame, or a caller counting frames would see
+// a three-entry table where the hardware plays three hundred frames.
+struct Ff3EnvelopeLevels {
+  std::vector<std::uint8_t> levels;  // 0..15, one per frame, silent once it reaches 0
+  bool ended = false;
+};
+[[nodiscard]] Ff3EnvelopeLevels ff3EnvelopeLevels(const Ff3AsrEnvelope& envelope,
+                                                  std::size_t maxFrames = 1024);
 
 // Decode the whole volume-envelope directory. `window` is bank $36's $8000-$9FFF image, which is where the
 // driver keeps it - NOT the music bank the streams come from. The count comes from the DRIVER's own table

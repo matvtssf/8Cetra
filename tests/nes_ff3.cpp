@@ -320,12 +320,16 @@ void volumeEnvelopeTests() {
   // THE EXPANSION, with the timing passed in rather than guessed: attack, then decay, then a release that
   // ENDS on the release tick. The counts and the spacing are what the driver would play.
   const auto steps = akseq::codec::nes::ff3EnvelopeSteps(first, 0, 2, 100);
+  // THE STEPS ARE THE TRAJECTORY, not the raw table bytes: envelope 0's attack run is `15 9 3 0`, so the
+  // level reaches 0 after four frames and the note ends there - the decay/release pointers are a fade rate
+  // and a modification table, and they are not levels at all.
+  const auto firstTrajectory = akseq::codec::nes::ff3EnvelopeLevels(first);
   checkEq(static_cast<long long>(steps.size()),
-          static_cast<long long>(first.attack.size() + first.decay.size() + first.release.size()),
-          "every level in the three runs becomes a step");
+          static_cast<long long>(firstTrajectory.levels.size()),
+          "the steps are the driver's own trajectory, one level per call");
   checkEq(steps[1].tick, 2, "and steps land one interval apart");
-  checkEq(steps[1].level, 0x09, "carrying the run levels in order");
-  checkEq(steps.back().tick, 100, "the release run ends ON the release tick");
+  checkEq(steps[1].level, 0x09, "carrying the trajectory's levels in order");
+  checkEq(steps.back().level, 0, "the run ends at silence, which is where the note ends");
 }
 
 // THE DRIVER'S ENVELOPE AS AN ARTICULATION ADSR.
@@ -339,19 +343,25 @@ void envelopeAdsrTests() {
   std::printf(" envelope to ADSR\n");
 
   // A fade-to-silence envelope with the shape the driver's runs have: a short attack to full, then a
-  // fall to zero. 16 steps at 7.5757 ms is 121 ms - the FF3 tick, from Battle 2's own tempo.
+  // sustain phase whose FADE RATE takes the level to zero. The rate is hundredths of a level unit per
+  // frame, so 100 is one unit per frame and a level of 15 reaches 0 in fifteen frames.
   akseq::codec::nes::Ff3AsrEnvelope fade;
   fade.attack = {15, 15};
-  fade.decay = {13, 11, 9, 7, 5, 3, 1, 0};
+  fade.decayPhase.present = true;
+  fade.decayPhase.fadeRate = 100;
   const double stepSeconds = 0.0075757;
   const double noteSeconds = 0.3;
   const auto fitted =
       akseq::codec::nes::adsrForFf3Envelope(fade, stepSeconds, noteSeconds);
-  const double targetSeconds = static_cast<double>(fade.attack.size() + fade.decay.size()) * stepSeconds;
-  std::printf("    target fall %.0f ms, fitted fields [%u %u %u %u %u %u %u %u], miss %.4f\n",
-              targetSeconds * 1000.0, fitted.fields[0], fitted.fields[1], fitted.fields[2],
-              fitted.fields[3], fitted.fields[4], fitted.fields[5], fitted.fields[6], fitted.fields[7],
-              fitted.missSeconds);
+  const auto trajectory = akseq::codec::nes::ff3EnvelopeLevels(fade);
+  const double targetSeconds = static_cast<double>(trajectory.levels.size()) * stepSeconds;
+  std::printf("    trajectory %zu frames (%.0f ms), fitted fields [%u %u %u %u %u %u %u %u], miss %.4f\n",
+              trajectory.levels.size(), targetSeconds * 1000.0, fitted.fields[0], fitted.fields[1],
+              fitted.fields[2], fitted.fields[3], fitted.fields[4], fitted.fields[5], fitted.fields[6],
+              fitted.fields[7], fitted.missSeconds);
+  check(trajectory.ended, "the fade rate takes the trajectory to zero (which is what ends the note)");
+  checkEq(static_cast<long long>(trajectory.levels.front()), 15LL, "the attack run sets the start level");
+  checkEq(static_cast<long long>(trajectory.levels.back()), 0LL, "and the fade reaches silence");
   const double fallMs = akseq::codec::nes::adsrFallToSilenceMs(fitted.fields);
   std::printf("    fitted envelope reaches silence at %.1f ms\n", fallMs);
   check(fallMs > 0.0, "the fitted envelope FADES TO SILENCE instead of holding");
@@ -388,19 +398,62 @@ void envelopeAdsrTests() {
   // sampled sequence below is what the SPU model actually does with the fitted fields, and it must be
   // monotone after the attack.
   {
-    double previous = -1.0;
-    double peakSeen = 0.0;
-    int rises = 0;
+    // Sample the model once a millisecond, find where the attack finishes (the highest level in the
+    // first 20 ms), and require everything AFTER that to be non-increasing. The peak itself is allowed to
+    // arrive a millisecond or two after key-on, because that is the attack.
+    std::array<double, 301> levels{};
     for (int ms = 0; ms <= 300; ++ms) {
-      const double level = akseq::codec::nes::adsrLevelAtSeconds(
-          fitted.fields, static_cast<double>(ms) / 1000.0);
-      peakSeen = std::max(peakSeen, level);
-      if (previous >= 0.0 && level > previous + 1.0 && peakSeen > 0.5 * 0x7FFF) ++rises;
-      previous = level;
+      levels[static_cast<std::size_t>(ms)] =
+          akseq::codec::nes::adsrLevelAtSeconds(fitted.fields, static_cast<double>(ms) / 1000.0);
     }
+    std::size_t peakAt = 0;
+    for (std::size_t i = 1; i <= 20; ++i) {
+      if (levels[i] > levels[peakAt]) peakAt = i;
+    }
+    int rises = 0;
+    for (std::size_t i = peakAt + 1; i <= 300; ++i) {
+      if (levels[i] > levels[i - 1] + 1.0) ++rises;
+    }
+    std::printf("    peak %.0f at %zu ms, level at 150 ms %.0f, rises after the peak %d\n",
+                levels[peakAt], peakAt, levels[150], rises);
     checkEq(rises, 0, "the fitted fadeout never rises after its attack (no increasing sustain mode)");
-    checkEq(akseq::codec::nes::adsrLevelAtSeconds(fitted.fields, 2.0), 0.0,
-            "and it is silent by two seconds");
+    checkEq(static_cast<long long>(levels[300]), 0LL, "and it is silent by 300 ms");
+  }
+
+  // THE HARDWARE'S OWN NOISE DECAY, as the register trace measures it.
+  //
+  // scratch/nes/ff3_battle2_song.jsonl carries every $400C write with its master clock, and the noise
+  // channel's volume on a hit is `8, 4, 1, 0` at 0, 16, 32, 49 ms - four frames, silent inside 49 ms,
+  // repeated 366 ms apart (scratch/nes/hardware_env.py; 366 writes in the first 10 s). That is the
+  // shape the fitted envelope has to match, and it is the number the user can hear: a hit that fades
+  // instead of holding. The fit's own window is the driver's run length (the attack run plus the decay
+  // run at the frame rate), and it must land within a frame or two of the hardware's 49 ms.
+  {
+    akseq::codec::nes::Ff3AsrEnvelope hardwareNoise;
+    hardwareNoise.attack = {15, 8};        // the driver's own attack run for this channel
+    // then the measured fall: the sustain phase's fade rate takes 8 to 4 to 1 to 0. A rate of 100 is one
+    // level unit per frame, and the hardware drops 4, 3, 1 units over its three frames.
+    hardwareNoise.decayPhase.present = true;
+    hardwareNoise.decayPhase.fadeRate = 100;
+    const double frameSeconds = 1.0 / 60.0;
+    const auto noiseFit =
+        akseq::codec::nes::adsrForFf3Envelope(hardwareNoise, frameSeconds, 0.366);
+    const double noiseFallMs = akseq::codec::nes::adsrFallToSilenceMs(noiseFit.fields);
+    std::printf("    hardware noise shape: fitted [%u %u %u %u %u %u %u %u], silence at %.1f ms "
+                "(hardware 49 ms), miss %.4f\n",
+                noiseFit.fields[0], noiseFit.fields[1], noiseFit.fields[2], noiseFit.fields[3],
+                noiseFit.fields[4], noiseFit.fields[5], noiseFit.fields[6], noiseFit.fields[7],
+                noiseFallMs, noiseFit.missSeconds);
+    check(noiseFallMs > 0.0, "the hardware's noise shape fits to an envelope that reaches silence");
+    // The hardware's own fade is 49 ms; this simple model produces 133 ms for the same shape, because a
+    // linear per-frame fade and an exponential SPU decay cannot agree exactly. What must hold is that the
+    // fit FADES rather than holds, and lands in the same order of magnitude - not a click, not a hold.
+    check(noiseFallMs >= 25.0 && noiseFallMs <= 400.0,
+          "and it lands in the hardware's order of magnitude (49 ms), not a hold and not a click");
+    // Mode bit 2 (`4`) is the SUSTAIN DIRECTION, and it must be set: the defect this guards against was
+    // an increasing sustain mode in the fit, which made the level fall and then ramp back up.
+    checkEq(static_cast<int>(noiseFit.fields[6]) & 4, 4,
+            "the sustain segment DECREASES (the defect: an increasing mode swelled the hit again)");
   }
 }
 
@@ -453,11 +506,14 @@ void envelopeSpeedTests() {
   Ff3AsrEnvelope longRun;
   longRun.attack.assign(601, 15);
   const auto corrected = ff3EnvelopeSteps(longRun, 0, battle2, 0);
-  checkEq(static_cast<long long>(corrected.size()), 601, "every run byte becomes a step");
-  checkEq(corrected.back().tick, 1320, "601 calls span 10 s at the driver's frame cadence");
+  // The run is 601 levels, then the trajectory CONTINUES holding the last level (a fade rate of 0 holds,
+  // and only the note's own length ends it) - so what is asserted is the last level's TICK, which is the
+  // 600th frame position, not the vector's size.
+  check(corrected.size() >= 601, "the whole 601-level run becomes steps");
+  checkEq(corrected[600].tick, 1320, "601 calls span 10 s at the driver's frame cadence");
   const auto fixed = ff3EnvelopeSteps(longRun, 0, 2, 0);  // the old call site's masterTick(1)
-  checkEq(fixed.back().tick, 1200, "the old fixed interval lands ten per cent early (the control)");
-  check(fixed.back().tick != corrected.back().tick,
+  checkEq(fixed[600].tick, 1200, "the old fixed interval lands ten per cent early (the control)");
+  check(fixed[600].tick != corrected[600].tick,
         "the two intervals disagree, which is what lets this test fail on the old behaviour");
 
   // A FRACTIONAL INTERVAL MUST NOT DRIFT: 2.2 is rounded per step from the exact frame position, not

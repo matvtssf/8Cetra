@@ -6,6 +6,8 @@
 #include "akseq/codec/nes/nes_bank.h"  // the program-number contract (nesProgramNumber)
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string_view>
@@ -750,8 +752,14 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
                                 note.lengthCode, tick, span);
       event.duration = span;
       // Channel 3 (the triangle) is an octave below the squares for the same written octave; the kick
-      // has no pitch at all. See the FF1 note above for the measurement that found this.
-      event.key = kickChannel ? -1
+      // has no pitch of its own.
+      //
+      // THE KICK'S KEY IS THE ONE THE DRIVER PLAYS AT THE DRUM'S OWN RATE (nes_bank.h's
+      // `kNesDrumPlayKey`), not -1. `-1` meant "no pitch" and the APP's player honours that for a
+      // Percussion track, but the exported sequence goes to the FF7 driver, which transposes by its own
+      // table: key 24 gives 0x0800 (one octave low, a 56 ms thump) and key 36 gives 0x1000, unity - the
+      // 28 ms recording at its own rate, which is what the app plays.
+      event.key = kickChannel ? kNesDrumPlayKey
                               : (source.channel == Ff3Channel::Triangle ? note.key - 12 : note.key);
       // THE ENVELOPE, EXPANDED INTO VOLUME EVENTS. volume = channelVolume * (envelopeValue + modification);
       // the modification is not modelled, so the level alone is scaled by the channel volume, and the model's
@@ -765,21 +773,29 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
                                                        // PITCH envelope only. Scaling its volume invents an
                                                        // effect the hardware cannot play.
         const Ff3AsrEnvelope& curve = (*envelopes)[static_cast<std::size_t>(volumeEnvelope)];
-        const std::int32_t releaseAt = tick + (span * 3) / 4;
         // ONE CALL PER NES FRAME, NOT PER MUSIC TICK. The driver's envelope routine runs every frame
         // (nes_ff3.h's `ff3EnvelopeStepTicks` carries the disassembly), so a step is `2 * bpm / 150`
-        // master ticks: 2 at the frame law's reference tempo, 2.2 at Battle 2's 165 BPM. The old fixed
-        // `masterTick(1)` emitted 66 calls/s where the hardware makes 60, which is the measured
-        // 385/413-against-133/133 over-density.
-        const double stepTicks =
-            ff3EnvelopeStepTicks(streamTempo) * static_cast<double>(kNesTicksToMaster);
-        for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, stepTicks, releaseAt)) {
+        // MASTER ticks: 2 at the frame law's reference tempo, 2.2 at Battle 2's 165 BPM.
+        //
+        // `ff3EnvelopeStepTicks` RETURNS MASTER TICKS ALREADY: multiplying by `kNesTicksToMaster` here as
+        // well was a double conversion (4.4 ticks per step, half speed), which is why the ramp never
+        // landed inside a note and every operand stayed at full scale.
+        const double stepTicks = ff3EnvelopeStepTicks(streamTempo);
+        const bool traceEnvelope = std::getenv("AKSEQ_NES_ENV_DEBUG") != nullptr;
+        int traced = 0;
+        for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, stepTicks, 0)) {
           // THE DRIVER STOPS ADVANCING WHEN THE NOTE ENDS, so a step past the note is not played: without
           // this the full attack+decay runs played under every note and one song grew from 1804 events to
           // 59244. The level is a 4-BIT field, and the runs carry values above it (0x1F appears), which is
           // what saturated the scaled volume at 127.
           if (step.tick >= tick + span) break;
           const int scaled = ((static_cast<int>(step.level) & 0x0F) * source.channelVolume * 8) / 15;
+          if (traceEnvelope && traced < 12) {
+            std::printf("env-trace ch=%d env=%d note tick=%d span=%d chanVol=%d step=%d level=%d scaled=%d\n",
+                        static_cast<int>(source.channel), volumeEnvelope, tick, span,
+                        source.channelVolume, traced, step.level, scaled);
+            ++traced;
+          }
           Event volume = landedEvent(Category::Control, "Volume", 0,
                                      static_cast<std::uint8_t>(std::clamp(scaled, 0, 127)), step.tick, 0);
           volume.operand = std::clamp(scaled, 0, 127);
