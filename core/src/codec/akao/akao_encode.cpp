@@ -656,6 +656,40 @@ bool insertTimingFiller(Track& track, std::vector<std::uint32_t>& newIndex,
         laid.push_back(timingRest(filler.opcode, cursor + covered, filler.ticks));
         covered += filler.ticks;
       }
+      // THE GAPS THE DURATION TABLE CANNOT SUM, AND WHY THIS IS THE FIX FOR THE DECAY.
+      //
+      // The table's smallest entry is 3, so a gap of 1 or 2 ticks has NO sum: `restBytesToCover` covers
+      // nothing, and this function used to return false - "a gap between two events is not expressible
+      // with the duration table" - which dropped the whole track's timing and made the export fall back
+      // to writing the events with no rests at all. Every FF3 envelope step is 2 master ticks apart (one
+      // per NES frame), so that fallback was EVERY track: the exported `0xA3 Volume` bytes ended up
+      // adjacent, the decoder's clock never moved, and the disassembly read them all at one tick. That
+      // is the user's "the decay is still not working", and it was never a format limitation.
+      //
+      // `0xA2 NextNoteLength` takes one operand which becomes the delta of the NEXT note-like byte
+      // (akao_seq.cpp: `useOneTime` -> `delta = oneTimeDeltaTime`), and a REST is note-like - so
+      // `A2 n` followed by a rest byte waits exactly n ticks. The earlier round's note explains why `A2`
+      // looked useless here: it is consumed by the next note or control, and a control does not advance
+      // the clock at all. Put a rest immediately after it and it advances the clock by any 1..255 ticks,
+      // which is exactly the 1- and 2-tick cover the table lacks.
+      if (covered != gap) {
+        const std::int32_t remaining = gap - covered;
+        if (remaining >= 1 && remaining <= 255) {
+          Event length;
+          length.opcode = 0xA2;  // NextNoteLength
+          length.category = Category::Control;
+          length.mnemonic = "NextNoteLength";
+          length.tick = cursor + covered;
+          length.operand = remaining;
+          length.operandBytes = 1;
+          length.raw[0] = static_cast<std::uint8_t>(remaining);
+          laid.push_back(length);
+          // The rest consumes the one-time delta, so its own opcode's table entry is irrelevant; delta 3
+          // is the smallest the table can write and the operand overrides it.
+          laid.push_back(timingRest(0x8F + 2, cursor + covered, remaining));
+          covered = gap;
+        }
+      }
       if (covered != gap) {
         *why = "a gap between two events is not expressible with the duration table";
         return false;
