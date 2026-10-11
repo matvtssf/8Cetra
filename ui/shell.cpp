@@ -5555,6 +5555,91 @@ QString MainWindow::newSongSummary() const {
 
 void MainWindow::selectRailForCheck(int index) { onRailChanged(index); }
 
+namespace {
+
+// =============================================================================
+// THE FF7 DRIVER'S OWN SAMPLE SET, LOCKED TO THE PROJECT
+// =============================================================================
+//
+// The user: "each driver needs to lock in its own sample set by default whenever a song is opening and
+// utilize those instead of using what sample sets are in the app at the time."
+//
+// THE BUG THIS REPLACES. Both of the mapping-modal call sites below handed the dialog
+// `playback_.sharedBank()` - the bank the APP-WIDE player happens to hold, which is the previous import's
+// bank and not this project's. Import an NES song (which loads a synthesized 2A03 bank) and the modal's
+// OUTPUT column then auditioned the NES voices for an FF4 -> FF7 mapping. Measured before this change:
+// the OUTPUT row rendered a bank with 39 articulations, and 39 is the synthesized NES bank's count, while
+// the FF7 project bank the same run plays through has 99.
+//
+// WHY THE PROJECT IMAGE IS THE RIGHT SOURCE, not a guess at it. The OUTPUT column is the FF7 DRIVER's
+// sound, and the driver that plays the converted sequence is the one inside the project's own FF7 image.
+// `openSnesSong` hands exactly that image to `Playback::load` with no bank override, so `Playback::load`
+// resolves its bank with `AkaoBank::find` on the same bytes - the same call made here, one step earlier.
+// This is therefore the identical resolution, not an approximation of it. `flattened_` is that image (it
+// is also where the modal's drum kits come from, which is why the dialog already gets it).
+//
+// LOCKED PER IMAGE, NOT RE-READ PER USE. The bank is resolved once and kept for as long as the project
+// image is byte-identical, so a second modal in the same session sees the SAME locked sample set rather
+// than rebuilding one, and a different project re-resolves. The key is the image's content - its size and
+// an FNV-1a hash of its bytes - because two different songs can share a size and the same image must not
+// be re-scanned on every open.
+//
+// WHAT THIS IS NOT. It is not a per-song bank registry: see the task note on the remaining gap in the
+// "lock each driver's sample set" model. The NES and FF4 import paths already hand `Playback::load` their
+// own bank for the song they just built; this closes the one place that read the app-wide player instead.
+std::shared_ptr<const akseq::play::AkaoBank> lockedFf7ProjectBank(
+    const std::vector<std::uint8_t>& projectImage, const Playback& appWide, const char* site) {
+  static std::uint64_t cachedHash = 0;
+  static std::size_t cachedBytes = 0;
+  static bool cached = false;
+  static std::shared_ptr<const akseq::play::AkaoBank> locked;
+
+  std::uint64_t hash = 1469598103934665603ull;  // FNV-1a, 64-bit
+  for (const std::uint8_t byte : projectImage) {
+    hash ^= byte;
+    hash *= 1099511628211ull;
+  }
+  if (projectImage.empty()) {
+    locked.reset();
+    cached = false;
+  } else if (!cached || hash != cachedHash || projectImage.size() != cachedBytes) {
+    cachedHash = hash;
+    cachedBytes = projectImage.size();
+    cached = true;
+    if (const auto found = akseq::play::AkaoBank::find(projectImage)) {
+      locked = std::make_shared<const akseq::play::AkaoBank>(*found);
+    } else {
+      locked.reset();
+    }
+  }
+
+  // THE ORIGIN AND THE COUNT, PRINTED. Which bank the OUTPUT column auditions is invisible to a
+  // screenshot - `grab()` shows the combo and the play button, not the samples behind them - and the
+  // defect this fixes is precisely "a different bank's samples behind the same button". So the resolving
+  // call states which bank it produced AND which bank the app-wide player would have supplied instead;
+  // the user's report is the difference between those two figures.
+  const akseq::play::AkaoBank* wide = appWide.bank();
+  if (locked != nullptr) {
+    std::printf("map preview banks [%s]: OUTPUT = FF7 PROJECT bank, origin=project image (flattened_), "
+                "%zu articulation(s), %u bytes at SPU 0x%05X; app-wide bank NOT used = \"%s\"",
+                site, locked->articulationCount(), locked->sampleSize, locked->spuDest,
+                appWide.bankName().c_str());
+  } else {
+    std::printf("map preview banks [%s]: OUTPUT = none, origin=project image (flattened_) has no FF7 bank; "
+                "app-wide bank NOT used = \"%s\"",
+                site, appWide.bankName().c_str());
+  }
+  if (wide != nullptr) {
+    std::printf(", %zu articulation(s)\n", wide->articulationCount());
+  } else {
+    std::printf(", no bank\n");
+  }
+  std::fflush(stdout);
+  return locked;
+}
+
+}  // namespace
+
 QWidget* MainWindow::dialogForCheck(const QString& which) {
   // Photographing a dialog needs it CONSTRUCTED and SHOWN, not exec()d - a modal loop blocks the timer
   // that takes the picture. So each branch builds the real dialog with representative values and hands
@@ -5688,7 +5773,9 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     if (!romBytes_.empty()) {
       preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
     }
-    preview.ff7Bank = playback_.sharedBank();
+    // THE PROJECT'S FF7 BANK, NEVER `playback_.sharedBank()`. See `lockedFf7ProjectBank`: the app-wide
+    // bank is the last import's, so an NES import made the OUTPUT column audition NES voices here.
+    preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "screenshot path");
     preview.image = flattened_;
     InstrumentMappingDialog* mapDlg =
         new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
@@ -6530,11 +6617,15 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         // back to its SYNTHETIC preview bank - so both buttons played a beep while the modal claimed to
         // demonstrate the FF4 and FF7 samples. That is the user's "I hear synthesised tones instead of the
         // FF4 samples". The input column gets the bank this import WOULD replace with (the same builder the
-        // load below calls), and the output column the bank playback is holding now; the image goes with
-        // them because the FF4 drum kits are sequence-overlay samples rather than bank ones.
+        // load below calls), and the output column the FF7 DRIVER'S OWN bank, locked to this project by
+        // `lockedFf7ProjectBank` - NOT `playback_.sharedBank()`, which is the previous import's bank: after
+        // an NES import that made the OUTPUT column audition NES voices for an FF4 -> FF7 mapping, which is
+        // the user's "each driver needs to lock in its own sample set ... instead of ... what sample sets
+        // are in the app at the time". The image goes with them because the FF4 drum kits are
+        // sequence-overlay samples rather than bank ones.
         akseq::ui::ImportPreviewBanks preview;
         preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
-        preview.ff7Bank = playback_.sharedBank();
+        preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "import step");
         preview.image = flattened_;
         InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_,
                                        this, snesKinds, preview);

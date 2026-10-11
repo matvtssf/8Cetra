@@ -394,6 +394,19 @@ class InstrumentMappingDialog : public QDialog {
   // The checksum of the last slot the preview engine rendered, so a check can say WHICH bank produced the
   // sound rather than quoting a peak, which is the same number for any bank that answers.
   std::uint64_t lastSlotChecksum_ = 0;
+  // WHICH BANK AND WHICH ARTICULATION THE LAST PREVIEW ACTUALLY RENDERED.
+  //
+  // A peak proves a slot was not silent but not WHICH of the two banks it came from, and this modal's two
+  // columns are two different banks - so the gated dump prints these instead. The articulation is the one
+  // the Player would resolve for the previewed program (`AkaoBank::articulationForProgram`), which is the
+  // same derivation the audio uses; `name` is the bank's own name for it, empty for a bank that carries
+  // none (the FF7 bank keeps its names in the user's instruments.json, so empty is correct there).
+  const akseq::play::AkaoBank* lastPreviewBank_ = nullptr;
+  int lastPreviewArticulation_ = -1;
+  int lastPreviewArticulationCount_ = 0;
+  int lastPreviewProgram_ = -1;
+  int lastPreviewKey_ = 0;
+  QString lastPreviewName_;
   // The theme's own panel surface, kept as a NAME because the layout report has to compare it with a
   // pixel: `Theme` is only forward-declared here, and the one thing the report needs from it is this
   // colour. It is also the only colour the dialog may paint its surfaces with.

@@ -829,6 +829,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       ff7ProgValues.push_back(p);
     }
   }
+  // THE MEMBER GETS THE SAME LIST THE DROPDOWNS CARRY, and this assignment is the whole reason the OUTPUT
+  // column could not honour a chosen program. `ff7Programs_` is declared in the header and read by
+  // `startPreview` to turn a combo INDEX back into a program number, but nothing ever filled it: the
+  // constructor built this local, filled every combo from it, and left the member empty. So
+  // `idx < ff7Programs_.size()` was always false - even for index 0 - and the output audition silently
+  // fell back to the row's SNES sample id, which an FF7 bank resolves as `snesId % articulationCount()`:
+  // the wrong instrument, and never the one the user had selected.
+  ff7Programs_ = ff7ProgValues;
 
   for (int snesId : usedSnesPrograms) {
     // The ROM often names a SNES program; when it does not, the fallback label is a catalog sentence rather
@@ -1141,6 +1149,22 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   if (playback_ != nullptr) playback_->playAuditionFromBank(bank, image, program, key, 100);
   ++previewCount_;
   if (playback_ != nullptr) previewPeak_ = playback_->auditionPeak();
+  // WHICH BANK AND WHICH ARTICULATION ACTUALLY SOUNDED. A peak says a slot was not silent; it cannot say
+  // WHICH bank or WHICH record produced it, and the two columns of this modal are two different banks. So
+  // the resolved articulation is remembered here, from the same derivation the Player's own
+  // `resolveProgram` uses (`AkaoBank::articulationForProgram`), and the gated dump prints it: a reader can
+  // then see that the input column played the FF4 bank's record for the row's sample and the output column
+  // the target bank's record for the mapped program, rather than having to trust a peak.
+  lastPreviewBank_ = bank.get();
+  lastPreviewArticulation_ = bank != nullptr ? static_cast<int>(bank->articulationForProgram(program)) : -1;
+  lastPreviewArticulationCount_ = bank != nullptr ? static_cast<int>(bank->articulationCount()) : 0;
+  lastPreviewProgram_ = program;
+  lastPreviewKey_ = key;
+  lastPreviewName_ =
+      lastPreviewArticulation_ >= 0
+          ? QString::fromStdString(bank->nameForArticulation(
+                static_cast<std::size_t>(lastPreviewArticulation_)))
+          : QString();
   playingButton_ = button;
   setPreviewButton(button, true);
 }
@@ -1173,15 +1197,42 @@ void InstrumentMappingDialog::runPreviewDemo() {
     const int before = previewCount_;
     const int peakBefore = previewPeak_;
     startPreview(id, output, it->second);
+    // WHICH BANK AND WHICH ARTICULATION THE SLOT ACTUALLY RENDERED, read back from what `startPreview`
+    // resolved rather than recomputed here - a second derivation is a second chance to disagree with the
+    // audio, which is the defect this project keeps finding. `bank` names the SOURCE the preview used
+    // (input: the FF4 import bank, output: the target driver's), `art` is the record within it.
+    const char* bankName = output ? (targetIsSource_ ? "target(=source)" : "target") : "ff4";
     std::fprintf(stderr,
-                 "map preview %-6s row %d: pressed=%d peak=%d (before: pressed=%d peak=%d) bank=%s\n",
+                 "map preview %-6s row %d: pressed=%d peak=%d (before: pressed=%d peak=%d) bank=%s"
+                 " arts=%d program=%d key=%d art=%d name='%s'\n",
                  output ? "output" : "input", id, previewCount_ - before, previewPeak_, before, peakBefore,
-                 (output ? targetBank_ : banks_.ff4Bank) != nullptr ? "present" : "NULL");
+                 lastPreviewBank_ != nullptr ? bankName : "NULL", lastPreviewArticulationCount_,
+                 lastPreviewProgram_, lastPreviewKey_, lastPreviewArticulation_,
+                 lastPreviewName_.toUtf8().constData());
   };
   press(false);
   stopPreview();
   press(true);
   stopPreview();
+
+  // TEMPORARY DIAGNOSTIC (audio-preview task-1). Probe each argument the modal passes, in isolation.
+  {
+    static const std::vector<std::uint8_t> kEmpty;
+    const auto probe = [&](const char* what, const std::shared_ptr<const akseq::play::AkaoBank>& b,
+                           const std::vector<std::uint8_t>& img, int prog, int k) {
+      if (playback_ == nullptr) return;
+      playback_->playAuditionFromBank(b, img, prog, k, 100);
+      std::fprintf(stderr, "probe %-22s prog=%d key=%d -> peak=%d\n", what, prog, k,
+                   playback_->auditionPeak());
+      playback_->stopAudition();
+    };
+    probe("loaded-bank-noImage", playback_->sharedBank(), kEmpty, 46, 60);
+    probe("loaded-bank-modalImg", playback_->sharedBank(), banks_.image, 46, 60);
+    probe("targetBank-modalImg", targetBank_, banks_.image, 46, 60);
+    probe("targetBank-noImage", targetBank_, kEmpty, 46, 60);
+    probe("ff4Bank-noImage", banks_.ff4Bank, kEmpty, id, kPreviewKey);
+    probe("targetBank-prog1", targetBank_, banks_.image, 1, 60);
+  }
 }
 
 void InstrumentMappingDialog::stopPreview() {
