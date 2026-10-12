@@ -722,6 +722,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // stepper arrows. Everything else comes from `Theme::dialogStyleSheet`, so this stays three rules.
   setStyleSheet(theme.dialogStyleSheet() +
                 QStringLiteral("QWidget#mapRowCell { background: transparent; }"
+                               "QCheckBox#mapNoiseBox { background: transparent; }"
                                "QLabel#mapColumnHeader { color: %1; font-size: 11px; font-weight: bold;"
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
@@ -1014,6 +1015,13 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       auto* noiseBox = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.noiseFlag")), cell);
       noiseBox->setObjectName(QStringLiteral("mapNoiseBox"));
       noiseBox->setChecked(true);  // "keep it enabled"
+      // THE LABEL ON THE LEFT, THE BOX ON THE RIGHT, ON A TRANSPARENT BACKGROUND. The user: *"The noise check
+      // box looks ugly. The noise label should be to the left with a transparent background and the check box
+      // should be on the right."* RightToLeft does the first half without a second widget - Qt draws a check
+      // box's text first and its indicator last in an RTL layout, so the word reads on the left and the box
+      // sits on the right - and the `mapNoiseBox` rule below keeps the panel surface off it, which is what the
+      // blue plate behind it was.
+      noiseBox->setLayoutDirection(Qt::RightToLeft);
       noiseBox->setToolTip(QString::fromStdString(akseq::loc::tr("map.noiseFlag.hint")));
       cellRow->addWidget(noiseBox, 0);
       noiseBoxes_[snesId] = noiseBox;

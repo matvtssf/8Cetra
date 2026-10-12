@@ -61,6 +61,9 @@ class QFileSystemWatcher;
 
 namespace akseq::ui {
 
+// The NES mapper's construction site returns this by pointer; `io_dialogs.h` carries its definition.
+class InstrumentMappingDialog;
+
 // WHERE THE SETTINGS FILE LIVES, in the order it should be looked for. Exposed because `main()` has to read the
 // persisted language BEFORE it constructs the window: every label in the window is resolved at construction, so
 // a language loaded afterwards is a language the first frame ignores. The shell owns the path list (it is the
@@ -955,6 +958,10 @@ class MainWindow : public QMainWindow {
   akseq::codec::akao::Sequence nesSequence_{};
   int activeNesSongIndex_ = 0;
   bool openNesSong(int songIndex, QString* error = nullptr, bool askAboutMapping = true);
+  // THE NES MAPPER'S ONE CONSTRUCTION SITE: the rows from the running driver's table and the two audition
+  // columns' own banks. Used by the import and by `dialogForCheck`, so a photograph or the gated preview demo
+  // measures the dialog a user gets.
+  InstrumentMappingDialog* nesMapperDialog();
   // The probe's own facts for the open ROM — the game title the dialog's info column leads with. Set
   // with `snesSongs_` by `openRom`, cleared with it when a folder takes over.
   akseq::codec::snes::SnesRomInfo romInfo_{};

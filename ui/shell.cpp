@@ -5309,6 +5309,11 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // (ninja does not re-stat a generator's output within the run that regenerates it). This flag is what
       // turns that into a FAIL line instead of a bracket on screen.
       "driver.current",      "driver.change",      "newsong.driver",     "driver.dialog.title",
+      // THE NES MAPPER'S "NOISE" CHECKBOX. Listed for the reason the paragraph above records: a catalog entry
+      // that no call site reaches, or a call site that resolves through something else, has to be a FAIL line
+      // here rather than a bracketed key or an English word in one locale only. The user asked for the Japanese
+      // setting explicitly, so the label and its explanation are both checked in both languages.
+      "map.noiseFlag",       "map.noiseFlag.hint",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -5839,25 +5844,11 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // SAME table `openNesSong` uses, so the photograph cannot show a differently-populated modal - which is
     // exactly the mistake this branch's FF4 half records below ("twenty-two rows labelled Instrument N").
     if (nesRomProbe_.game != akseq::codec::nes::NesGame::Unknown) {
-      const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
-          akseq::codec::nes::nesMapperRows(currentDriverId_);
-      std::vector<int> nesIds;
-      std::map<int, std::string> nesNames;
-      std::map<int, int> nesPreferred;
-      std::map<int, akseq::config::InstrumentKind> nesKinds;
-      std::set<int> noiseRows;
-      for (std::size_t i = 0; i < rows.size(); ++i) {
-        const int id = static_cast<int>(i);
-        nesIds.push_back(id);
-        nesNames[id] = rows[i]->sourceName;
-        nesPreferred[id] = static_cast<int>(rows[i]->program);
-        nesKinds[id] = rows[i]->voice == akseq::codec::nes::NesVoiceIndex::Kick
-                           ? akseq::config::InstrumentKind::Drum
-                           : akseq::config::InstrumentKind::Melodic;
-        if (rows[i]->noiseRow) noiseRows.insert(id);
-      }
-      return new InstrumentMappingDialog(theme_, nesIds, nesNames, {}, instrumentModel_, this, nesKinds, {},
-                                         nesPreferred, noiseRows);
+      // THE SAME CONSTRUCTION THE IMPORT USES, preview banks and all, so the photograph shows the dialog a user
+      // gets; `setPlayback` is what lets the gated AKSEQ_MAP_PREVIEW_DEMO drive its two audition buttons here.
+      InstrumentMappingDialog* dlg = nesMapperDialog();
+      dlg->setPlayback(&playback_);
+      return dlg;
     }
     std::vector<int> ids;
     std::map<int, std::string> names;
@@ -6379,6 +6370,60 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   return openNesSong(songIndex, error, askAboutMapping);
 }
 
+// THE NES MAPPER, BUILT IN ONE PLACE — the rows from the driver's own table, and THE TWO COLUMNS' OWN SOUNDS.
+//
+// The user: *"The input and output preview play buttons on the modal for FF123 don't work."* The cause was here:
+// the dialog was constructed with an EMPTY `ImportPreviewBanks`, which is exactly the dead-button case the
+// dialog's header names — both columns fall back to a null bank and `playAuditionFromBank` returns on its first
+// line. The INPUT column is the 2A03 (the same synthesized voices the replace path builds, at the default
+// envelopes, because the per-song envelope fit happens only after this dialog is answered); the OUTPUT column is
+// the running driver's own project bank from `lockedFf7ProjectBank`, which is the helper the SNES import step
+// uses, and the image goes with it because the drum kits are sequence-overlay samples.
+//
+// ONE CONSTRUCTION SITE, deliberately: the import and the `--shot-dialog map` photograph both call this, so the
+// photograph — and the gated `AKSEQ_MAP_PREVIEW_DEMO` run that drives the two buttons and counts how many
+// presses REACHED the engine — is of the dialog a user actually gets rather than of a differently-populated one.
+// That is the mistake `dialogForCheck`'s FF4 half records in its own words ("twenty-two rows labelled
+// Instrument N ... which looked like a scoring failure and was really a harness reading the wrong file").
+InstrumentMappingDialog* MainWindow::nesMapperDialog() {
+  const std::string driver(runningDriver().id);
+  const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
+      akseq::codec::nes::nesMapperRows(driver);
+  std::vector<int> ids;
+  std::map<int, std::string> names;
+  std::map<int, int> preferred;
+  std::map<int, akseq::config::InstrumentKind> kinds;
+  std::set<int> noiseRows;  // the rows that carry the "noise" checkbox
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const int id = static_cast<int>(i);  // the row's id IS its index: `openNesSong` expands by the same rule
+    ids.push_back(id);
+    names[id] = rows[i]->sourceName;
+    preferred[id] = static_cast<int>(rows[i]->program);
+    kinds[id] = rows[i]->voice == akseq::codec::nes::NesVoiceIndex::Kick
+                    ? akseq::config::InstrumentKind::Drum
+                    : akseq::config::InstrumentKind::Melodic;
+    if (rows[i]->noiseRow) noiseRows.insert(id);
+  }
+  constexpr int kPreviewPeriod = 428;  // FF3's C4, the reference the full bank specs use
+  const std::array<akseq::codec::nes::NesBankVoiceSpec, 8> previewSpecs = {{
+      {akseq::codec::nes::NesVoiceKind::Pulse12, "pulse12", kPreviewPeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Pulse25, "pulse25", kPreviewPeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Pulse50, "pulse50", kPreviewPeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Pulse75, "pulse75", kPreviewPeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::Triangle, "triangle", kPreviewPeriod, 60},
+      {akseq::codec::nes::NesVoiceKind::NoisePlaceholder, "noise", 253, 69},
+      {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise0", 0, 24},
+      {akseq::codec::nes::NesVoiceKind::Kick, "kick", 0, 24},
+  }};
+  akseq::ui::ImportPreviewBanks preview;
+  preview.ff4Bank = akseq::codec::nes::buildNesBankForImport(
+      akseq::codec::nes::buildNesBank(previewSpecs, 44100.0, 0x1000));
+  preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "nes import step");
+  preview.image = flattened_;
+  return new InstrumentMappingDialog(theme_, ids, names, {}, instrumentModel_, this, kinds, preview, preferred,
+                                     noiseRows);
+}
+
 bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping) {
   if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
     if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
@@ -6433,34 +6478,18 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
     const std::map<std::int32_t, std::int32_t> tableDefaults =
         akseq::codec::nes::nesDefaultProgramMap(driver);
     if (!tableDefaults.empty()) {
-      // THE ROWS COME FROM THE TABLE, not from a list here: `nesMapperRows` is the entries the user is asked
-      // about, and the noise channel is deliberately not one of them (the user: "noise shouldn't have to be
-      // mapped ... it should stay the sine wave with the noise flag enabled") - it is a FIXED entry, so it
-      // reaches the program map below without ever being a question.
+      // THE ROWS COME FROM THE TABLE, and a row's id is its INDEX in that list — the same contract
+      // `nesMapperDialog` builds the dialog with, so an id means the same 2A03 voice in both places.
       const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
           akseq::codec::nes::nesMapperRows(driver);
-      std::vector<int> ids;
-      std::map<int, std::string> names;
-      std::map<int, int> preferred;
-      std::map<int, akseq::config::InstrumentKind> kinds;
-      std::set<int> noiseRows;  // the rows the mapper puts a "noise" checkbox on
-      for (std::size_t i = 0; i < rows.size(); ++i) {
-        const int id = static_cast<int>(i);
-        ids.push_back(id);
-        names[id] = rows[i]->sourceName;
-        preferred[id] = static_cast<int>(rows[i]->program);
-        kinds[id] = rows[i]->voice == akseq::codec::nes::NesVoiceIndex::Kick
-                        ? akseq::config::InstrumentKind::Drum
-                        : akseq::config::InstrumentKind::Melodic;
-        if (rows[i]->noiseRow) noiseRows.insert(id);
-      }
       std::map<int, int> chosen;
-      if (!suppressModals_ && askAboutMapping && !ids.empty()) {
-        InstrumentMappingDialog mapDlg(theme_, ids, names, {}, instrumentModel_, this, kinds, {}, preferred,
-                                       noiseRows);
-        mapDlg.setPlayback(&playback_);
-        if (mapDlg.exec() == QDialog::Accepted) {
-          const InstrumentMappingResult res = mapDlg.result();
+      if (!suppressModals_ && askAboutMapping && !rows.empty()) {
+        std::unique_ptr<InstrumentMappingDialog> mapDlg(nesMapperDialog());
+        // THE AUDITION COLUMNS PLAY THROUGH THE SHELL'S DEVICE, exactly as the SNES import does: one audio
+        // owner per process, and the preview is audible with the song playing.
+        mapDlg->setPlayback(&playback_);
+        if (mapDlg->exec() == QDialog::Accepted) {
+          const InstrumentMappingResult res = mapDlg->result();
           replaceNesBank = res.replaceSoundbank;
           chosen = res.mapping;
           // THE "NOISE" CHECKBOX, on by default: unchecked, the chosen instrument on that row plays as an
@@ -6471,7 +6500,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
         // A CHECK CANNOT CLICK A MODAL. This is the same decision a user makes by accepting the dialog on its
         // defaults — including the checked noise box — which is what makes a mapped import measurable.
         replaceNesBank = false;
-        chosen = preferred;
+        for (std::size_t i = 0; i < rows.size(); ++i) chosen[static_cast<int>(i)] = rows[i]->program;
       }
       if (!replaceNesBank) {
         // START FROM THE WHOLE TABLE — fixed entries included — and let the user's per-voice choices override
