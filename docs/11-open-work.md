@@ -5723,3 +5723,26 @@ channel's period CHANGES, with frames converted at 60.0988 Hz. Two things were l
 NEXT: relaunch, sample the first ~1200 frames (20 s) of FF1 or FF3, and pair that timeline with the same song's
 PSF trace. The comparison itself is unchanged (44, steps 3-4): align on the first note-on, then read the
 cumulative error - constant means a tempo law, growing means tick rounding.
+
+### 44.2 A FRESH CONSOLE IS NOT ENOUGH - IT MUST BE PLAYING
+
+Ran the diagnostic that separates "my sampler is wrong" from "there is no music": stepped a FRESHLY launched
+FF1 (frame 2,674 onward, 700 frames ~12 s) reading the whole APU register file (\-\ and \,
+decimal 16384-16403 and 16405) once per frame and counting every change.
+
+    stepped 700 frames; registers that changed:
+      NONE - the console writes no APU register in this window: it is not playing music
+
+So the note-on rule is not what failed: **nothing is being written at all.** Both consoles tried so far were
+parked on a silent screen - FF1's title screen has no music, and it stays silent until a game is started, which
+is a long set_input sequence (new game, party creation) rather than one Start press.
+
+NEXT, in order of least work:
+1. Point the oracle at a ROM whose title/attract ALREADY plays music and sample the first ~1200 frames. The USA
+   FF2 prototype and the Japanese FF3 are the candidates to try first.
+2. If none does, drive set_input to reach gameplay and sample there - the trace does not care which song it is
+   as long as the SAME song is exported for the PSF side.
+3. Then pair the two timelines as 44.1 describes: align on the first note-on and read the cumulative error.
+
+(The diagnostic itself is worth keeping: "which APU registers changed in this window" distinguishes a silent
+console from a broken sampler in one run, and it is the first thing to do whenever the sampler reports zero.)
