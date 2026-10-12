@@ -120,7 +120,46 @@ No tempo value in BPM (six fixed length tables instead), no rests that silence s
 envelopes or vibrato of any kind, no noise/kick channels, no duty selection (§4), no per-note volume —
 the volume curve is the envelope pattern playing. Every one of those is an FF2 addition [Q's
 comparison list, docs/37 §6], and the FF2/FF3 length-table semantics (dots and triplets) do not exist
-here: FF1's 16 length indices are **eight distinct durations, duplicated** in the tables [D, see §2.4].
+here: FF1's 16 length indices are **eight distinct durations, duplicated** in the tables [D, see §3].
+
+### 2.4 Tie and legato: the engine has neither
+
+**Asked directly (2026-10-11): does FF1 have a legato mode? No - and it has no tie either.** The whole
+command space is the dispatch in `Music_DoScore` (`bank_0D.asm`, quoted): `$00–$BF` note, `$C0–$CF`
+rest, `$D0–$D7` loop, `$D8–$DF` octave, `$E0–$EF` envelope pattern, `$F0–$F7` nothing, `$F8` envelope
+speed, `$F9–$FE` tempo, `$FF` end. There is no per-note tie byte - the note encoding leaves no room
+(`$00–$BF` is 12 pitch classes × 16 lengths and `$C0–$CF` is the rest family) - and no sticky flag.
+
+**There is also nowhere for a mode to live.** The per-channel state is eleven bytes
+(`variables.inc:207–217`): `ch_scoreptr`, `ch_envptr`, `ch_envpos`, `ch_lenctr`, `ch_frqtblptr`,
+`ch_lentblptr`, `ch_envrate`, `ch_envrem`, `ch_vol`, `ch_loopctr`, `ch_freq` — each one is accounted
+for by the disassembly's own comments, and none is a mode bit. A note re-arms the envelope by calling
+`Music_Note` → `Music_ApplyTone` + `Music_ApplyLength`, and nothing gates that — the two length
+routines are separate and the difference between them *is* the re-arm:
+
+```
+Music_ApplyLength:        ; for notes
+    ...                   ; (the length lookup)
+    LDA #0
+    STA ch_envpos, X      ; reset the envelope counter (and env fraction) to restart the envelope pattern
+    STA ch_envrem, X
+    RTS
+
+Music_ApplyLength_Rest:   ; for rests
+    AND #$0F              ; exact same process -- except don't restart envelope pattern
+    ...
+```
+
+[D, `bank_0D.asm`: `Music_ApplyLength` is documented at `$B292 :: 0x372A2`, and
+`Music_ApplyLength_Rest` follows it directly]
+
+**What FF1 has instead is a square-channel sustain.** `Music_Rest` applies the length and then silences
+**only the triangle** (`CMP #CHAN_TRI` / `STA CHAN_TRI + ch_freq+1` with `$FF`), because a rest cannot
+reach the squares: *"rests are really only rests for the triangle, and are more like 'sustain note' for
+the squares, in that the squares will keep playing normally"* [D, `Music_Rest`]. The envelope pattern
+does not restart at a rest either (§4). So a rest between two square notes **extends** the first note at
+its current envelope position — audibly the same idea as a tie — but it is a property of the rest, not a
+command, not per-note, and it can never change pitch. docs/38 §7 has the three-engine answer.
 
 ---
 

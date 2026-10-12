@@ -9,9 +9,11 @@
 | **Quantam, "Final Fantasy II (NES) Music Format" v1.0** (Justin Olbrantz), https://github.com/TheRealQuantam/RetroDocs (`Final Fantasy II (NES) Music Format.txt`), local copy `scratch/quantam/ff2-nes-music-format.txt` | A reverse-engineering specification of the engine: full command set, both envelope systems, the track table with names and addresses, and the file-offset conversion | **[Q]** |
 | NESdev wiki APU pages | hardware facts only | **[V]** — docs/35 |
 
-The FF2 engine has no published disassembly of its own in this round's sources; where this
-document says something [Q] does not, it is marked [inference] and left for the extraction tool to
-confirm. FF1's engine is Toshiaki Imai's; FF2 and FF3 are Hiroshi Nakamura's, three distinct
+The FF2 engine had **no published disassembly** when this document was written. Its music engine now has
+one here: `tools/dis6502.py` (a 6502 disassembler, validated by reproducing the FF3 annotated listing
+byte for byte) reads bank `$0D`, `$9800–$9E0C` straight out of the ROM, and §2.3.1 records what it shows.
+The walker, the note handler and all nine `$E0`–`$FF` handlers are therefore **[D]** now; what lies
+outside that region stays [Q]. FF1's engine is Toshiaki Imai's; FF2 and FF3 are Hiroshi Nakamura's, three distinct
 codebases with "unmistakable" continuity of features and encoding [Q] (docs/38 §7 has the
 three-way table).
 
@@ -120,6 +122,65 @@ channel addresses per track (Sq1/Sq2/Tri; file offsets in [Q]):
 Differences vs FF3 that matter mechanically: FF2 addresses envelopes directly (FF3: by index),
 FF2 has the 75% duty and the hardware-fade bit (FF3 dropped both), FF2 has no noise/kick channels
 and no auto-release, and FF2's end-of-track is global with resume.
+
+### 2.3.1 The note path, read from the ROM — and the answer on legato
+
+**Asked directly (2026-10-11): does FF2 have a legato mode? No — a per-note tie is the only join, and
+there is no mode.** FF2's engine is disassembled in this repository now
+(`python tools/dis6502.py "FF123NES/Final Fantasy II (USA) (Proto).nes" 9971 9B10 34000`), and the
+structures line up with FF3's one for one:
+
+| bank `$0D` | what it is |
+|---|---|
+| `$9971` | the command walker: `LDA ($C3),Y`, split at `$E0` |
+| `$99C8` | the note / rest / tie handler, called for every command below `$E0` |
+| `$99FE`–`$9A4B` | the **note** path |
+| `$9A4C` … `$9ADF` | the nine `$E0`–`$FF` handlers |
+| `$9CFD` | the 16-entry length table `96 72 48 36 32 24 18 16 12 9 8 6 4 3 2 1`, found by its bytes |
+
+The class split, quoted (`$99C8`):
+
+```
+$99C8: 85 C8     STA $C8        ; the command byte
+$99CA: 29 0F     AND #$0F       ; its length code
+$99CD: BD FD 9C  LDA $9CFD,X    ; duration from the length table
+$99D2: 9D 07 6F  STA $6F07,X    ; the channel's duration counter
+$99D5: A5 C8     LDA $C8
+$99D7: C9 D0     CMP #$D0
+$99D9: 90 01     BCC $99DC      ; below $D0 -> note or rest
+$99DB: 60        RTS            ; $D0-$DF, the TIED LENGTH, returns HERE
+```
+
+and the note path re-arms before it sounds:
+
+```
+$99FE: E0 02     CPX #$02       ; triangle?
+$9A00: D0 05     BNE $9A07
+$9A02: A9 FF     LDA #$FF
+$9A04: 8D 21 6F  STA $6F21      ;   then $FF to the triangle's frequency high byte = silence
+$9A07: A9 00     LDA #$00
+$9A09: 9D 13 6F  STA $6F13,X    ; volume envelope position
+$9A0C: 9D 0A 6F  STA $6F0A,X    ; pitch envelope position
+$9A0F: 9D 16 6F  STA $6F16,X    ; (the second envelope system's two positions)
+$9A12: 9D 0D 6F  STA $6F0D,X
+$9A15: A9 0F     LDA #$0F
+$9A17: 95 C0     STA $C0,X      ; volume 15 - the note starts at full
+```
+
+So **a note re-arms the envelopes unconditionally, and a tie returns before that** — "continue the
+previous note" in one instruction. Note also that **only note, rest and tie touch the duration counter**
+(`$99D2` is the only store to `$6F07,X`), and the walker loops over every command without returning
+(`$9981 JMP $9971`), so a tie is always read at the moment the previous event's duration expires. That
+is why [Q]'s "extend its length by L" is exact rather than an approximation: a tie can never arrive
+early and re-time a note that is still counting. [D]
+
+The `$E0`–`$FF` dispatcher has exactly nine entries and every one is accounted for by §2.3's command
+set: `$E0` tempo (`$9A4C`, one operand), `$E1`–`$EF` volume
+(`$9A53`), `$F0`–`$F5` octave (`$9A5B`), `$F6` timbre + envelopes (`$9A63`, five operand bytes),
+`$F7`–`$FB` loop (`$9A82`), `$FC` end loop (`$9A95`), `$FD` odd break (`$9AB1`), `$FE` goto
+(`$9ACE`), `$FF` end of track (`$9ADF`). **Nothing is left over to be a mode**, which also settles
+[Q]'s caution that *"the current envelope positions will only be reset by the start of a new note"* —
+that is the code, not an inference. [D]
 
 ### 2.4 Tempo and the tick
 

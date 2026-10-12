@@ -124,6 +124,34 @@ Two changes vs FF2 worth calling out: envelope selection is now **by index** int
 (FF2: by address), and end-of-track is now **per channel** (FF2: the first channel to end stops
 everything and resumes the interrupted track) [Q].
 
+### 2.3.1 The note path — and the answer on legato
+
+**Asked directly (2026-10-11): does FF3 have a legato mode? No — a per-note tie is the only join, and
+there is no mode.** The walker at `$820B` splits at `$E0` (`CMP #$E0` / `BCC $826F`), and `$E0`–`$FF` is
+a 32-entry jump table at `$822F` whose targets are exactly the handlers §2.3 lists — 32 table entries,
+32 documented commands, so nothing is left over to be a mode. The note path is quoted:
+
+```
+36/8290: A5 D5     LDA $D5
+36/8292: C9 D0     CMP #$D0
+36/8294: B0 53     BCS $82E9       ; a TIE branches here, before any of what follows
+36/8296: C9 C0     CMP #$C0
+36/8298: B0 6D     BCS $8307       ; a REST branches here
+36/829A: BD 4A 7F  LDA $7F4A,X
+36/829D: 09 01     ORA #$01        ; key on
+36/829F: 29 FD     AND #$FD
+36/82A1: 9D 4A 7F  STA $7F4A,X
+36/82A4: A9 00     LDA #$00
+36/82A6: 9D BA 7F  STA $7FBA,X     ; and clear five envelope / decay positions
+36/82A9: 9D C8 7F  STA $7FC8,X
+36/82AC: 9D DD 7F  STA $7FDD,X
+36/82AF: 9D F9 7F  STA $7FF9,X
+36/82B2: 9D F2 7F  STA $7FF2,X
+```
+
+A note keys on and re-arms; a tie is branched **past** all of it. There is no sticky flag anywhere in
+the per-channel state and no command that could set one. [D]
+
 ### 2.4 Tempo and the tick
 
 One tick is one length-table unit. The tick clock is a **16-bit accumulator**: every frame the
@@ -391,6 +419,22 @@ no AKAO counterpart and converts as a sequence-level special case (docs/39 §6).
 The continuity of the `kL` note encoding and the 16-entry length table across all three engines is
 total [Q] — music "composed in earlier engines can be converted to work on later engines" [Q] —
 which is the same claim this repository's converter will rely on in reverse (docs/39).
+
+### 7.1 Legato: all three answer the same way — there is no such mode
+
+Asked directly on 2026-10-11, and answered from each engine's own code rather than from the specs:
+
+| engine | legato mode | tie | evidence |
+|---|---|---|---|
+| FF1 | **no** | **no tie at all**; a rest sustains the squares at their current envelope position | docs/36 §2.4 — `Music_DoScore`'s dispatch, and a per-channel state with no flag byte |
+| FF2 | **no** | `$dL`, may appear anywhere while the note sounds | docs/37 §2.3.1 — `$99D7` `CMP #$D0` branches a tie past the note path's four envelope clears |
+| FF3 | **no** | `$dL`, must immediately follow its note | docs/38 §2.3.1 — `36/8294` branches a tie past the key-on and five envelope clears |
+
+None of the three has a sticky switch, and **none needs one**: in these engines a note's written length
+*is* its sounding length, so there is no per-note cut for a legato mode to suppress. The AKAO target's
+`0xD0 LegatoOn` is something the **converter** asks for, to protect a NES note's full written span from
+AKAO's `delta - 2` (docs/10 §10.5, docs/39 §3.4) — it is not a feature the source driver can express.
+The per-note **tie** is the closest thing any of them has, and a tie cannot change pitch.
 
 ---
 
