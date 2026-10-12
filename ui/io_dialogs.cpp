@@ -727,7 +727,14 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // stepper arrows. Everything else comes from `Theme::dialogStyleSheet`, so this stays three rules.
   setStyleSheet(theme.dialogStyleSheet() +
                 QStringLiteral("QWidget#mapRowCell { background: transparent; }"
-                               "QCheckBox#mapNoiseBox { background: transparent; }"
+                               // THE REVERB COMBO'S PLATE. Every row's dropdown lives inside the scroll area, where
+                               // `Theme`'s stylesheet makes the chain transparent (`QScrollArea > QWidget >
+                               // QWidget`), so those combos show the dialog's surface through them. The reverb
+                               // combo sits OUTSIDE the scroll, in the dialog's own column, so it painted the
+                               // theme's own combo face instead - the user's *"the reverb drop down is also
+                               // darker, not sure why it has a different style"*. Transparent here is what makes
+                               // the two match: same border, same surface behind, same look.
+                               "QComboBox#mapReverbBox { background: transparent; }"
                                "QLabel#mapColumnHeader { color: %1; font-size: 11px; font-weight: bold;"
                                " text-transform: uppercase; padding: 2px 4px; }"
                                "QLabel#mapRowLabel { color: %2; }"
@@ -1013,29 +1020,23 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     // The user: *"you can put a little noise checkbox beside the instrument they choose and keep it enabled"*.
     // Checked, the import keeps the hardware's noise behaviour on that voice; unchecked, the instrument the
     // user mapped it to plays as an ordinary tone.
+    //
+    // IT IS ITS OWN GRID COLUMN, NOT A WRAPPER AROUND THE COMBO. Wrapping the combo in a transparent cell made
+    // the noise rows' dropdowns render on a different surface from every other row's — the user's *"do we know
+    // why the dropdowns for the noise channels look different than the other dropdowns?"* — because the combo's
+    // parent changed while the row's other widgets kept theirs. A separate column leaves the combo exactly where
+    // and how every other row's is, and puts the checkbox beside it.
+    grid->addWidget(combo, line, 3);
     if (noiseFlagRows_.count(snesId) != 0) {
-      auto* cell = new QWidget(scrollWidget);
-      cell->setObjectName(QStringLiteral("mapRowCell"));
-      auto* cellRow = new QHBoxLayout(cell);
-      cellRow->setContentsMargins(0, 0, 0, 0);
-      cellRow->setSpacing(6);
-      cellRow->addWidget(combo, 1);
-      auto* noiseBox = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.noiseFlag")), cell);
+      auto* noiseBox = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.noiseFlag")), scrollWidget);
       noiseBox->setObjectName(QStringLiteral("mapNoiseBox"));
       noiseBox->setChecked(true);  // "keep it enabled"
-      // THE LABEL ON THE LEFT, THE BOX ON THE RIGHT, ON A TRANSPARENT BACKGROUND. The user: *"The noise check
-      // box looks ugly. The noise label should be to the left with a transparent background and the check box
-      // should be on the right."* RightToLeft does the first half without a second widget - Qt draws a check
-      // box's text first and its indicator last in an RTL layout, so the word reads on the left and the box
-      // sits on the right - and the `mapNoiseBox` rule below keeps the panel surface off it, which is what the
-      // blue plate behind it was.
+      // THE LABEL ON THE LEFT, THE BOX ON THE RIGHT. RightToLeft does that without a second widget: Qt draws a
+      // check box's text first and its indicator last in an RTL layout.
       noiseBox->setLayoutDirection(Qt::RightToLeft);
       noiseBox->setToolTip(QString::fromStdString(akseq::loc::tr("map.noiseFlag.hint")));
-      cellRow->addWidget(noiseBox, 0);
       noiseBoxes_[snesId] = noiseBox;
-      grid->addWidget(cell, line, 3);
-    } else {
-      grid->addWidget(combo, line, 3);
+      grid->addWidget(noiseBox, line, 4);
     }
     grid->addWidget(outputPlay, line, 4);
   }
@@ -1482,13 +1483,19 @@ void InstrumentMappingDialog::runPreviewDemo() {
     const int noneIndex = reverbBox_->findData(0);
     reverbBox_->setCurrentIndex(presetTwo >= 0 ? presetTwo : 0);
     const int withReverb = pressPeak(outputRow, true);
+    const long long tailWithReverb = playback_ != nullptr ? playback_->auditionTailEnergy() : 0;
+    const int ringOuts = playback_ != nullptr ? playback_->auditionRingOuts() : 0;
     reverbBox_->setCurrentIndex(noneIndex >= 0 ? noneIndex : 0);
     const int withoutReverb = pressPeak(outputRow, true);
+    const long long tailDry = playback_ != nullptr ? playback_->auditionTailEnergy() : 0;
     reverbBox_->setCurrentIndex(wasIndex);
     std::fprintf(stderr,
-                 "map preview flag check: output row %d peak with reverb(2)=%d, with none=%d -> %s\n", outputRow,
-                 withReverb, withoutReverb,
-                 (withReverb != withoutReverb) ? "the preset changes the audio" : "NO EFFECT");
+                 "map preview flag check: output row %d peak with reverb(2)=%d, with none=%d -> %s; and after "
+                 "the STOP the audio still to play is %lld through the reverb (ring-outs=%d) vs %lld dry -> %s\n",
+                 outputRow, withReverb, withoutReverb,
+                 (withReverb != withoutReverb) ? "the preset changes the audio" : "NO EFFECT", tailWithReverb,
+                 ringOuts, tailDry,
+                 (tailWithReverb > tailDry) ? "the reverb rings out on stop" : "THE TAIL DID NOT RING");
   }
 }
 

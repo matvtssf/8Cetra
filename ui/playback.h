@@ -250,6 +250,11 @@ class Playback {
   // would leave every other check green and the key silent, which is the exact shape of defect the user
   // reported about the piano roll. The peak is taken while the slot is built, on the UI thread.
   [[nodiscard]] int auditionPeak() const { return auditionPeak_; }
+  // HOW MUCH AUDIO IS STILL AHEAD OF THE CURSOR, and how many stops handed over to a reverb tail. Read by the
+  // mapping modal's gated check so "it rings out on stop" is a number rather than a claim about a speaker; public
+  // for the same reason `auditionPeak` is.
+  [[nodiscard]] long long auditionTailEnergy();
+  [[nodiscard]] int auditionRingOuts() const { return auditionRingOuts_; }
 
   // PUBLIC because the device callback is a free function and has to name the type. It is not part of the
   // intended API, which is what this comment is for.
@@ -329,6 +334,19 @@ class Playback {
   // half-written note.
   std::mutex auditionMutex_;
   std::vector<std::int16_t> auditionPcm_;  // interleaved stereo, kAuditionFrames long
+  // THE RING-OUT SLOT: the same note RELEASED EARLY, so its reverb decays through the rest of the buffer. A stop
+  // hands over to this buffer's tail instead of fading the sustain away, because the reverb is the thing the
+  // user is listening to — *"the output preview when playing the reverb needs to ring out when a user hits
+  // stop"* — and a 1/8 s fade deletes exactly that. `auditionRingOutStart_` is the frame where the note is
+  // already released, so the handover never re-strikes it.
+  std::vector<std::int16_t> auditionRingOutPcm_;
+  std::size_t auditionRingOutStart_ = 0;
+  int auditionReverb_ = -1;  // the preset this audition plays through; < 0 means a dry audition
+  int auditionRingOuts_ = 0;  // stops that handed over to the tail: UI thread only, for the gated check
+  // HOW MUCH AUDIO IS STILL AHEAD OF THE CURSOR, for the gated check that a stop with a reverb rings out instead
+  // of going silent: a number, rather than a claim about a speaker.
+  //
+  // (Declared PUBLIC because the mapping modal's gated check reads it, the same way it reads `auditionPeak`.)
   std::size_t auditionPos_ = 0;            // the device thread's cursor, guarded by the mutex
   std::atomic<bool> auditionActive_{false};
   int auditionCount_ = 0;       // UI thread only

@@ -25,6 +25,11 @@ constexpr unsigned kSampleRate = 48000;
 // comes just lets it ring out and end. The note inside is written longer still (800 ticks at the
 // audition's own 120 BPM is over eight seconds), so the buffer, not the note, is what ends it.
 constexpr std::size_t kAuditionFrames = kSampleRate * 8;
+// THE RING-OUT'S TWO NUMBERS: how long the note sounds in the ring-out buffer before it is released (48 ticks,
+// about half a second at the auditioner's tempo), and where the handover starts (one second in, so the note's
+// own release has already happened and what the user hears from there is the reverb decaying).
+constexpr int kRingOutReleaseTicks = 48;
+constexpr std::size_t kRingOutTailStartFrames = kSampleRate;
 
 // Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
 // `frames * 2` samples written every time — a short write is a dropout, because the device has
@@ -270,6 +275,32 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   options.image = image;
   options.loop = false;
 
+  // THE RING-OUT BUFFER, rendered here because this is the only moment a Player is alive for this note: the SAME
+  // note RELEASED EARLY, through the same preset and flags, so that a stop has a tail to hand over to. Rendered
+  // only when a reverb preset is in force — a dry audition has no tail to ring — and stored under the lock the
+  // device thread reads, so a stop either sees the whole buffer or none of it.
+  if (auditionReverb > 0) {
+    akseq::codec::akao::Sequence ringOut = toPlay;
+    if (!ringOut.tracks.empty()) {
+      for (akseq::codec::akao::Event& event : ringOut.tracks[0].events) {
+        if (event.category == akseq::codec::akao::Category::Note) event.duration = kRingOutReleaseTicks;
+      }
+    }
+    akseq::play::Player ringOutPlayer(ringOut, options);
+    std::vector<std::int16_t> ringOutPcm(kAuditionFrames * 2, 0);
+    ringOutPlayer.render(ringOutPcm.data(), kAuditionFrames);
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    auditionRingOutPcm_ = std::move(ringOutPcm);
+    auditionRingOutStart_ = kRingOutTailStartFrames;
+    auditionReverb_ = auditionReverb;
+  } else {
+    // A DRY AUDITION HAS NO TAIL. Clearing both here is what stops a later dry stop from ringing out on a
+    // previous note's buffer, which would sound like a ghost.
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    auditionRingOutPcm_.clear();
+    auditionReverb_ = -1;
+  }
+
   akseq::play::Player auditioner(toPlay, options);
   std::vector<std::int16_t> pcm(kAuditionFrames * 2, 0);
   auditioner.render(pcm.data(), kAuditionFrames);
@@ -424,12 +455,40 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   if (output_ == nullptr || !output_->isRunning()) startAudio();
 }
 
+// HOW MUCH AUDIO IS STILL AHEAD OF THE CURSOR. The gated check prints this after a stop: a reverb audition that
+// rang out has seconds of decay left to play, while the dry path's 1/8 s fade leaves almost nothing. A number,
+// so "it rings out" is measured rather than asserted.
+long long Playback::auditionTailEnergy() {
+  std::lock_guard<std::mutex> lock(auditionMutex_);
+  if (!auditionActive_.load(std::memory_order_relaxed)) return 0;
+  const std::size_t frames = auditionPcm_.size() / 2;
+  long long sum = 0;
+  for (std::size_t i = auditionPos_; i < frames; ++i) {
+    sum += std::abs(static_cast<int>(auditionPcm_[i * 2])) +
+           std::abs(static_cast<int>(auditionPcm_[i * 2 + 1]));
+  }
+  return sum;
+}
+
 void Playback::stopAudition() {
   std::lock_guard<std::mutex> lock(auditionMutex_);
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   const std::size_t available = auditionPcm_.size() / 2;
   const std::size_t pos = auditionPos_;
   if (pos >= available) return;
+
+  // THE RING-OUT FIRST. When this audition is playing through a reverb preset, the stop hands over to the
+  // ring-out buffer's tail and leaves the slot ACTIVE, so the device keeps mixing the decay to the end of the
+  // slot: the user asked for exactly this — *"the output preview when playing the reverb needs to ring out when
+  // a user hits stop"* — and the release fade below is what used to delete it (a 1/8 s ramp, then the buffer is
+  // truncated at that point, so there was nothing left to ring).
+  if (auditionReverb_ > 0 && auditionRingOutPcm_.size() / 2 > kRingOutTailStartFrames) {
+    auditionPcm_ = std::move(auditionRingOutPcm_);
+    auditionRingOutPcm_.clear();
+    auditionPos_ = kRingOutTailStartFrames;
+    ++auditionRingOuts_;
+    return;  // still active: the tail plays out
+  }
 
   if (hasAuditionAdsr_) {
     // Stepping the SPU envelope from key-on up to pos, then calling keyOff()
