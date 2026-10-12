@@ -670,6 +670,7 @@ class SongDecoder {
   // The echo mapping is one decision for the whole song, so its diagnostic is printed once rather than
   // once per D4 event - a song may set the volume repeatedly inside a fade.
   bool echoReported_ = false;
+  double currentBpm_ = 100.0;
 
   std::vector<std::uint8_t> executed_;
   std::vector<std::int32_t> executedTick4_;
@@ -804,7 +805,9 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
   switch (opcode) {
     case 0xD2: {
       const int fade = args[0] | (args[1] << 8);
-      const std::uint16_t period = ff7PeriodForBpm(ff4TempoToBpm(args[2]));
+      const double bpm = ff4TempoToBpm(args[2]);
+      if (bpm > 0.0) currentBpm_ = bpm;
+      const std::uint16_t period = ff7PeriodForBpm(bpm);
       if (fade == 0) {
         const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(period & 0xFF),
                                              static_cast<std::uint8_t>((period >> 8) & 0xFF)};
@@ -919,7 +922,12 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // is what this picks; the residual is recorded as a loss rather than hidden, because FF7's 0xB4 rate
       // is one byte and no code lands on 4.28 Hz. docs/32 carries the loss in its schema.
       const std::uint8_t code = ff7VibratoCodeForFf4Rate(args[1]);
-      const std::array<std::uint8_t, 3> raw{args[0], code, kFf7VibratoShapeUnipolar};
+      // args[0] is delay in FF4 driver ticks (at 214.6 Hz, measured in docs/24 and docs/32).
+      // Convert to FF7 sequence ticks at current BPM (0.8 * bpm ticks/sec):
+      const double delaySeconds = static_cast<double>(args[0]) / 214.6;
+      const double bpm = currentBpm_ > 0.0 ? currentBpm_ : 100.0;
+      const int delayTicks = std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255);
+      const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShapeUnipolar};
       pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
       push1(0xB5, Category::Control, "VibratoDepth", args[2]);
       tally(folded_, 0xD8,

@@ -94,7 +94,7 @@ int deltaIndexFor(int ticks, int* usedTicks) {
 
 Event controlEvent(std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
                    std::int32_t operand, std::uint8_t operandBytes, std::uint8_t operand1 = 0,
-                   std::uint8_t operand2 = 0) {
+                   std::uint8_t operand2 = 0, std::uint8_t operand3 = 0) {
   Event event;
   event.opcode = opcode;
   event.category = Category::Control;
@@ -104,6 +104,7 @@ Event controlEvent(std::uint8_t opcode, const char* mnemonic, std::int32_t tick,
   event.operandBytes = operandBytes;
   event.raw[0] = operand1;
   event.raw[1] = operand2;
+  event.raw[2] = operand3;
   return event;
 }
 
