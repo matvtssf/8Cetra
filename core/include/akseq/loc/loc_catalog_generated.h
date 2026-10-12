@@ -330,7 +330,7 @@ inline constexpr std::array<Entry, 569> kCatalog = {{
     {"newsong.tracks", "Track count", "トラック数"},
     {"open.folder", "Folder (FF7. FF8 and FF9 coming soon)", "フォルダ (FF7。FF8・FF9近日対応)"},
     {"open.folder.desc", "Open a folder containing PlayStation .minipsf songs", "PlayStationの.minipsf楽曲フォルダを開きます"},
-    {"open.nes", "ROM, NSF coming soon (FF1, FF2, FF3)", "ROM、NSF近日対応 (FF1、FF2、FF3)"},
+    {"open.nes", "ROM (FF1, FF2, FF3. NSF coming soon)", "ROM (FF1、FF2、FF3。NSF は近日対応)"},
     {"open.nes.desc", "Open a Famicom / NES ROM file (.nes) — Final Fantasy 1, 2 or 3", "ファミコンのROMファイル（.nes）を開きます — ファイナルファンタジー I / II / III"},
     {"open.prompt", "What would you like to open?", "開く対象を選択してください:"},
     {"open.rom", "ROM or SPC (FF2us/FF4j ROM, FF5 .spc. FF6 coming soon)", "ROM または SPC (FF2us/FF4j の ROM、FF5 の .spc。FF6 は近日対応)"},
