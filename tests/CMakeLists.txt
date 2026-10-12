@@ -199,6 +199,17 @@ target_compile_definitions(ff5_convert PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_D
 add_test(NAME ff5_convert COMMAND ff5_convert)
 set_tests_properties(ff5_convert PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF5 ROM PATH. Opening an FF5 ROM is a deliverable and was verified only by a scratch/ harness, which
+# cannot fail a gate. Most of the risk lives in the GENERATED table, so those checks run fixture-free and
+# catch a stale or malformed table anywhere; only the decode checks need the ROM, and without it the test
+# still runs the table assertions before reporting SKIP.
+add_executable(ff5_rom ff5_rom.cpp)
+target_link_libraries(ff5_rom PRIVATE akseq_core)
+target_compile_options(ff5_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_rom PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_rom COMMAND ff5_rom)
+set_tests_properties(ff5_rom PROPERTIES SKIP_RETURN_CODE 3)
+
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known
 # length ending in END+Mute, and the frame count until the voice stops. Fixture-free.

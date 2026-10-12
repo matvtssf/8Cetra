@@ -94,7 +94,14 @@ for f in snaps:
         song_id = 0
     songs.append({
         "name": name, "id": song_id, "title": title,
-        "ptrs": ptrs,
+        # THE GAME'S OWN EIGHT POINTERS, with any that cannot be an ARAM address ZEROED RATHER THAN
+        # SHIPPED. Recording only the pointers that landed inside the buffer cost more songs than it
+        # gained (the rest became zero and the decoder read a track at $0000), so the rule is now the
+        # narrower one: keep every value the hardware could hold and blank only the impossible. Measured
+        # case: song 219 "Dear Friends" carries $E1C5 in its eighth slot, which is above ARAM entirely --
+        # a stale register, not a track. Shipping it would have the decoder read from $E1C5, and a table
+        # assertion in tests/ff5_rom.cpp now catches a row like that.
+        "ptrs": [q if 0x0200 <= q < 0xD200 else 0 for q in ptrs],
         # THE ZERO PAGE IS PER-SONG RUNTIME STATE, not shared code. It holds the driver's working
         # variables -- tempo, volume, transpose and the pointers the FA/F9 jumps resolve against (see
         # docs/44 on the `dp $06`/`dp $07` base) -- and the game sets them when it starts a song. Using
