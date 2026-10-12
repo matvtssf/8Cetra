@@ -49,6 +49,7 @@ class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QSplitter;
+class QSplitterHandle;
 class QStackedWidget;
 class QToolButton;
 class QMainWindow;
@@ -333,6 +334,13 @@ class MainWindow : public QMainWindow {
   // Called by the mouse-gated drag handler, and directly by `dividerSelfTest` so the persistence path can be
   // exercised without a mouse.
   void rememberDividers();
+  // THE TRACK LIST'S DIVIDER IS DRAGGED BY US. Qt's own drag path does nothing for a splitter's FIRST handle
+  // here - measured, and the user's own report - so `eventFilter` implements that one handle's drag on the
+  // same numbers the rest of this code uses. See the long note on the filter itself.
+  QPointer<QSplitterHandle> dividerHandle0_;
+  bool divider0Dragging_ = false;
+  int divider0StartY_ = 0;
+  QList<int> divider0StartSizes_;
   int storedDividerPercent_ = 42;
   int storedDividerPercentRack_ = 25;
   bool storedDividerApplied_ = false;

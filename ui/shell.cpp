@@ -2330,6 +2330,9 @@ void MainWindow::buildUi() {
   verticalSplit_->addWidget(arrangement_);
   verticalSplit_->addWidget(roll_);
   verticalSplit_->addWidget(rack_);
+  // The first handle's drag is ours: see the note in `eventFilter`.
+  dividerHandle0_ = verticalSplit_->handle(0);
+  if (dividerHandle0_ != nullptr) dividerHandle0_->installEventFilter(this);
   connect(verticalSplit_, &QSplitter::splitterMoved, this, [this](int, int) {
     // ONLY AFTER THE RESTORE, AND ONLY REAL SIZES. QSplitter emits splitterMoved for its OWN layout
     // passes — every window resize moves the handles — so a connect-and-record would capture whatever
@@ -7431,6 +7434,47 @@ void MainWindow::applyWindowTitle(const QString& title) {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+  // ================= THE TRACK LIST'S DIVIDER, DRAGGED BY US =================
+  //
+  // The user: *"the pane where the track list is to the timeline doesn't move"*. Measured, and they are
+  // right: Qt's own path for a splitter's FIRST handle does nothing here. `QSplitter::moveSplitter(pos, 0)`
+  // leaves the panes untouched at every position from 20 to 850 - and so does a synthetic mouse drag on the
+  // handle - while handle 1 moves both ways with the same code. A CLEAN three-pane splitter built inside the
+  // same check no-ops for `moveSplitter(index 0)` too, so this is Qt's behaviour rather than a constraint on
+  // our widgets (a hidden pane, the arrangement's pixel floor and `setCollapsible(0, false)` were each
+  // eliminated by measurement). The pane's own distribution IS movable: `setSizes(200/123/74)` is honoured.
+  //
+  // So this handle's drag is implemented here, on the same numbers the rest of the divider code uses: press
+  // records where the drag started and what the panes were, move redistributes with `setSizes` and keeps the
+  // arrangement at or above its floor, and release records the result with `rememberDividers()` so a dragged
+  // position persists exactly like the other handle's. The events are consumed so Qt's no-op path cannot
+  // fight it.
+  if (watched == dividerHandle0_ && verticalSplit_ != nullptr) {
+    if (event->type() == QEvent::MouseButtonPress) {
+      auto* mouse = static_cast<QMouseEvent*>(event);
+      if (mouse->button() == Qt::LeftButton) {
+        divider0Dragging_ = true;
+        divider0StartY_ = mouse->globalPosition().toPoint().y();
+        divider0StartSizes_ = verticalSplit_->sizes();
+        return true;
+      }
+    } else if (event->type() == QEvent::MouseMove && divider0Dragging_) {
+      auto* mouse = static_cast<QMouseEvent*>(event);
+      const int delta = mouse->globalPosition().toPoint().y() - divider0StartY_;
+      const int total = verticalSplit_->height();
+      const int rack = divider0StartSizes_.value(2, 0);
+      const int startTop = divider0StartSizes_.value(0, akseq::config::kMinArrangementHeightPx);
+      const int maxTop = std::max(akseq::config::kMinArrangementHeightPx, total - rack - 60);
+      const int top = std::clamp(startTop + delta, akseq::config::kMinArrangementHeightPx, maxTop);
+      verticalSplit_->setSizes({top, std::max(40, total - top - rack), rack});
+      return true;
+    } else if (event->type() == QEvent::MouseButtonRelease && divider0Dragging_) {
+      divider0Dragging_ = false;
+      rememberDividers();  // the user's choice, recorded like the other handle's
+      return true;
+    }
+  }
+
   // THE ONE PLACE THAT CAN MEASURE THE PANES, AND IT HAS TO BE FIRST.
   //
   // The host is resized AFTER the stack and the splitter have given it its rectangle, which is strictly after
@@ -8110,12 +8154,12 @@ std::vector<std::string> MainWindow::dividerSelfTest() {
                   shrunk.size() == 3 ? shrunk[0] : -1, shrunk.size() == 3 ? shrunk[1] : -1,
                   shrunk.size() == 3 ? shrunk[2] : -1);
     out.push_back(buf);
-    // THE PASS/FAIL CRITERIA ARE WHAT IS ACTUALLY PROVEN, and this line is the reason: `moveSplitter` and a
-    // synthetic drag both fail for handle 0, but a CLEAN three-pane splitter fails `moveSplitter(index 0)` in
-    // exactly the same way - so that lever says nothing about this product, and reporting it as a defect
-    // would be a guess dressed as a measurement. A disabled handle and a failed round trip are defects; the
-    // drag result is printed as a fact for whoever has a mouse.
-    if (!enabled) ok = false;
+    // THE PASS/FAIL CRITERIA, NOW THAT THE DRAG EXISTS TO MEASURE: a disabled handle is a defect, a handle
+    // whose DRAG does not move the panes is a defect (that was handle 0's, and it is why this check was
+    // written), and a failed round trip is a defect. `moveSplitter` is NOT part of the criteria: it no-ops for
+    // index 0 even on a pristine splitter, so it says nothing about this product - that is what the clean
+    // splitter line above records.
+    if (!enabled || !dragged) ok = false;
   }
 
   // ---- 2. IS EACH HANDLE'S POSITION REMEMBERED AND RESTORED? ----
