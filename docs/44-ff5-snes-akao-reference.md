@@ -724,27 +724,50 @@ rescue the finding, because `$CF`/`$D0` are written **only** by the prescan that
 > `$FF` for all 1,800 samples while music played** — so the `$028C`–`$0291` loop gated on `dp $EB` is **not**
 > a parked path in a *playing* run.
 
-**What is NOT established is what to call that range.** Under the `noteIndex = opcode / 15` law (§3.2), `$B4`–`$C2` is noteIndex
-> **12**. docs/24 §3 records FF4's noteIndex 12 as the **REST** and 13 as the **TIE**, so the naive
-> reading is that the flag marks *rests* — and "a rest suppresses key-off" is backwards.
->
-> **The driver's own split at `$0402`/`$0407` says V3 inverted them: index 12 is the TIE and 13 the REST.**
-> Two arguments support that, and the second is the strong one:
+**What is NOT established FROM THE BYTES ALONE is what to call that range.** Under the
+`noteIndex = opcode / 15` law (§3.2), `$B4`–`$C2` is noteIndex **12**. docs/24 §3 records FF4's noteIndex
+12 as the **REST** and 13 as the **TIE**, so the naive reading is that the flag marks *rests* — and "a rest
+suppresses key-off" is backwards.
+
+**And the driver's own split does not name its classes.** Reading `$03F3`–`$0410` byte by byte, the two
+special classes are only *distinguished*, never *labelled*:
+
+```
+$03F3  8D 00      MOV Y,#$00          ; build the note opcode
+$03F5  CD 0F      MOV X,#$0F
+$03F7  9E         DIV YA,X            ; A = index = op/15,  Y = durIndex = op%15
+$03FB  D4 3C      MOV $3C+X,A         ; start the duration counter
+$03FD  3F A7 05   CALL $05A7          ; ...
+$0402  78 B4 04   CMP $04,#$B4        ; low bound
+$0405  90 09      BCC $0410           ; BELOW $B4  -> a real NOTE
+$0407  78 C3 04   CMP $04,#$C3        ; high bound
+$040A  B0 03      BCS $040F           ; AT/ABOVE $C3 -> the OTHER class
+$040C  5F BF 04   JMP $04BF           ; the $B4-$C2 class -> the no-key-on path
+$040F  6F        RET                 ; the $C3+ class -> returns, no note
+```
+
+**The class at `$040C` takes a distinct path; the class at `$040F` returns without a note.** Which of those
+the driver's author considered the tie exists only in his head — the code distinguishes behaviourally and
+never names. **So the label has to be earned empirically, by watching which class produces a sustain.**
+
+> **[?] Two arguments for calling `$B4`–`$C2` the tie, and the strongest one is structural:**
 >
 > 1. **By idiom.** The string tracks `dp $14`/`$16`/`$18` open with four consecutive `$C3` bytes
->    (noteIndex 13), which reads naturally as ties extending a note, while `dp $1A` opens with
->    `$B4 $B4 $B4 $00` repeating, which reads naturally as a percussion pattern of rests. Suggestive, not
->    proof.
-> 2. **Because the other reading breaks the engine.** If index 12 were the rest, then a rest would suppress
->    the key-off of the preceding note, and index 13 — the "tie" — would fail to suppress it. The result
->    would be notes that never release across every rest in the score, and notes that re-articulate at every
->    tie. That is not a mechanism a shipped driver could have, and it is precisely the symptom this
->    research was asked to chase: **a decoder ported from FF4 keys on at every tie.**
+>    (the *other* class), which reads naturally as ties extending a note, while `dp $1A` opens with
+>    `$B4 $B4 $B4 $00` repeating, which reads naturally as a percussion pattern of rests. **This argument
+>    points the opposite way to the conclusion** and is recorded because it is honest: if `$C3`+ is the
+>    tie, then `$B4`–`$C2` is the rest, and the bitmap marks rests.
+> 2. **Because the other reading inverts the engine's behaviour.** The bitmap at `$00CF` gates the
+>    **key-off**. If `$B4`–`$C2` (the class the bitmap marks) were the rest, then a rest would suppress the
+>    release of the note before it and the "tie" class would release normally. A driver where rests sustain
+>    notes and ties do not is not a mechanism a shipped engine can have — which is the strongest single
+>    reason to read the bitmap as marking ties.
 >
-> So this document treats **12 = TIE, 13 = REST** as the working conclusion, agreeing with VGMTrans's V3
-> constants (`NOTEINDEX_TIE = 12`, `NOTEINDEX_REST = 13`) and with the driver's own split. It is marked
-> `[?]` rather than `[V]` only because no one has yet watched a `$B4`–`$C2` byte produce a sustained sound
-> on a voice — and that single trace would close it.
+> **So this document treats `$B4`–`$C2` as marking a held/tied note**, agreeing with VGMTrans's V3 constants
+> (`NOTEINDEX_TIE = 12`, `NOTEINDEX_REST = 13`), and marks it `[?]` rather than `[V]`. **The one trace that
+> closes it is a `$B4`–`$C2` byte watched producing a sustained sound on a voice** — and note that the live
+> attempt already made failed to show one (§4.1: the test voice's sample had already ended 100 frames
+> earlier), so this is not a formality.
 
 **[V] The four string tracks do contain bytes in the `$B4`–`$C2` range.** Raw 1 KB windows from Silent
 Beyond's zero-page track pointers contain, per track: `dp $14` → 53 occurrences of `$B4`–`$C2` against 93
@@ -956,13 +979,13 @@ the main loop happened to be idling when the dump was taken. This is a better ex
 share an entry point", and it means a decoder must not read anything from the PC beyond "the dump is
 mid-loop".
 
-### 4.4 What this means for the product
+### 4.4 What this means for the product — the four mechanisms, kept apart
 
-These are **three different mechanisms** and an importer must not collapse them:
+An importer must not collapse these:
 
 | what the music does | what the driver does | how it must render |
 |---|---|---|
-| a slur between two notes | a tie: the first note's key-off is suppressed and the second note's key-on is suppressed | one sustained note, **no re-articulation** |
+| a held note (a tie) | `$B4`–`$C2`: the next note's key-on is suppressed and the **previous** note's key-off is suppressed | one sustained note, **no re-articulation** |
 | a portamento / glide | `$D6`: **one command per note**, which parks a duration and an interval in state; a per-tick routine then moves the pitch for that note's length | a pitch ramp on that note, **not an effect lane** |
 | a shake or trill on one pitch | repeated short `$D6` with alternating small deltas | alternating short bends, **not** new notes |
 | vibrato / tremolo / pan LFO | `$D7`/`$D8`, `$D9`/`$DA`, `$DB`/`$DC` — genuine **on/off channel states** | an effect lane with a duration |
@@ -977,6 +1000,49 @@ Rendering a tie as two neighbouring notes re-articulates the string, which is au
 note, so a converter cannot simply "move the note" — it has to emit a ramp.
 
 ---
+
+### 4.5 Should this be called "FF5's slur", and should an FF5 output target support it?
+
+**Recommendation: call it a TIE, not a slur — and support it, but only after the confirming trace, because
+everything about it is cheap once the mechanism is known and expensive if the mechanism is wrong.**
+
+**On the name.** "Slur" carries two meanings in music and only one of them applies. In *articulation* a slur
+means playing notes legato — connected, without re-articulation — and that is exactly what this mechanism
+does. In *notation* a slur is a phrase mark spanning **notes of different pitches**, which this mechanism
+does not do: it extends the same pitch. **A tie is the precise name for "hold this pitch through", and it is
+also the name the rest of this document and docs/24 already use for the analogous construct in FF4.**
+
+**Using "slur" would therefore create a bug, not just a loose term.** A slur export path naturally accepts
+*several different pitches* under one mark; if the FF5 encoder then emits a tie per pitch it will produce a
+series of re-articulations where the user drew one continuous phrase, and the musical result is wrong in a
+way that is hard to see in a piano roll. **Tie is a narrower and safer contract: one pitch, one onset.**
+
+**On support — three conditions, in order:**
+
+1. **Confirm the semantics with one trace before writing the encoder path.** The gate is traced in code and
+   its bitmap is driven by exactly one routine, but **the only live attempt to demonstrate a sustain failed**
+   (§4.1 — the test voice's sample had already ended 100 frames before the bitmap was set). This round has
+   produced sixteen refuted or corrected claims, several of them confident readings that fell to one
+   measurement. **Do not build an output path on an unobserved behaviour.**
+2. **Decide the classification from that same trace**, not from idiom: §4.1 records that the idiom argument
+   actually points the *opposite* way to the working conclusion, and the label is the driver author's intent,
+   which the code does not carry.
+3. **Handle the off-by-one deliberately.** The bitmap is set by a **look-ahead prescan** that reads the
+   *next* note, so a tie suppresses the key-off of the note **before** it. An encoder must therefore emit the
+   tie *after* the note it extends and must not emit a note-off, which is the opposite of the naive
+   "start-of-tie" model that a UI is likely to produce.
+
+**Why it is worth the effort once those hold.** It is the **only** way to get a held note in FF5 without
+re-articulation, and the round's census shows the class is used widely: ties are how the driver extends notes
+across the whole soundtrack, and the effect the user asked about in *The Silent Beyond* is a *different*
+mechanism (`$D6`) that happens to sit in the same part of the music. **So an FF5 importer that drops ties
+will re-articulate held notes everywhere, not just in one passage** — which is precisely the symptom
+docs/24 §7 records for the first FF4 decoder, where a ported note-index assignment keyed on at every tie.
+
+**And keep the two apart in the model.** §4.4's table is the contract: a tie is a **note with no key-on and
+no key-off**; a `$D6` slide is a **per-note pitch ramp**; the LFOs (`$D7`–`$DC`) are **channel states with a
+lifetime**. Three different things that all sound like "expression", and collapsing any two of them is the
+cheapest way to make an FF5 export sound subtly wrong.
 
 ## 5. Effects
 
