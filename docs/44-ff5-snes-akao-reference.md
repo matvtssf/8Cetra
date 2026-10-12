@@ -948,18 +948,60 @@ bit 0 set in all 68 files. Timer 1 is also enabled (target `$80`) and T2's targe
 rates are **128 clocks per divider tick for T0/T1 and 16 for T2** — 8 kHz and 64 kHz respectively — which
 gives the tick rate of §3.4.
 
-**[?] What would unblock it, and it is one trace.** The main CPU's writes to the SNES APU ports
-`$2140`–`$2143` — which are the SPC's `$F4`–`$F7` — logged from reset through the start of a song. Replayed
-into the interpreter's `port_in[]`, the handshake would complete for real and the driver should reach the
-music loop. **That single trace unblocks four separate open items**: this section's `[M]` measurements, the
-`$192F` duration-ordering test (Q-10), the tie-versus-rest question (Q-14), and where `$FA`/`$F9` land
-(Q-17).
+**[V] And the snapshots cannot be driven to music at all — measured, at 5, 15 and 30 emulated seconds.**
+The file that produces the most DSP activity (`121 Royal Palace`, load PC `$0E63`) gives:
 
-**Until then, the modulation laws can still be read from the driver and tagged `[D]`** rather than `[M]` —
-the handlers, the LFO tables and the operand→rate/depth laws are static facts, and combined with the
-census's operand histograms (`$D7`/`$D8` vibrato, `$D9` tremolo at 14 occurrences in 5 songs) they give a
-quantitative answer to "which modulation does FF5 actually use" without executing anything. **That work is
-in progress and is tagged `[D]` throughout, deliberately.**
+| emulated seconds | instructions | DSP writes | **note-ons** | final PC | timers enabled |
+|---|---|---|---|---|---|
+| 5 | 753,152 | 1,176 | **0** | `$103D` | `[False, False, False]` |
+| 15 | 2,258,944 | 3,528 | **0** | `$1041` | `[False, False, False]` |
+| 30 | 4,517,632 | 7,059 | **0** | `$1047` | `[False, False, False]` |
+
+**The write count scales linearly with time (≈235/s) — one voice's volume written on a fixed per-frame
+cadence — and the timers are never enabled, so the driver is not taking ticks and cannot be advancing a
+sequence.** `final_pc` stays inside a ~4-byte window, and the end state reads `KOFF = 255` with `KON = 0`:
+**all eight voices keyed off.** This is an idle/silent park, not a song.
+
+**And the snapshot-PC path never even reaches the handshake.** Forcing port `$FE` non-zero changes nothing,
+because `$0267` is never executed. Hand-decoding the path shows why the PC lands where it does:
+
+```
+$028C  3F 68 0D   CALL $0D68
+$028F  EB         MOV Y,$EB
+$0290  FD         MOV A,Y
+$0291  F0 F9      BEQ $028C       ; if A == 0, loop back to the CALL
+$0293  8D 08      MOV Y,#$08
+$0295  F6 DF 19   MOV A,!$19DF+Y  ; the loader loop
+...
+$02A1  FE F2      DBNZ Y,$0295    ; <- THE SNAPSHOT PC
+```
+
+The snapshot PC sits *inside* a loop whose entry is the `BEQ $028C` at `$0291`, gated on `dp $EB` — which
+reads non-zero in every snapshot. **So the dump was taken from this parked state, and running from it
+executes the driver's idle path by design.**
+
+> **[?] The port-replay plan is therefore a HYPOTHESIS, not a result, and it is recorded that way.**
+> Replaying the main CPU's APU port writes *may* change the `dp $EB` decision and get the driver moving; it
+> is **untested until a capture exists**. The cheap question that decides it: **what sets `dp $EB`, and does
+> it ever change during a run?** If it never changes, these snapshots are idle-state dumps and the right
+> instrument is a **mid-playback snapshot** rather than a port replay.
+
+**[?] What would unblock it**, in order of how cheap it looks:
+
+1. **A snapshot taken MID-PLAYBACK.** This sidesteps the question entirely, and there is evidence it is the
+   real answer: **the fixture set's uniform load PC `$02A1` in 61 of 68 files** suggests all 68 were dumped
+   from this same parked state, i.e. one provenance rather than 68 independent captures.
+2. The main CPU's writes to the SNES APU ports `$2140`–`$2143` (the SPC's `$F4`–`$F7`), logged from reset
+   through the start of a song and replayed into the interpreter's `port_in[]`.
+
+**Either closes four open items at once**: this section's `[M]` measurements, the `$192F` duration-ordering
+test (Q-10), the tie-versus-rest question (Q-14), and where `$FA`/`$F9` land (Q-17).
+
+**Until then the modulation laws are read from the driver and tagged `[D]`** — the handlers, the LFO tables
+and the operand→rate/depth laws are static facts, and combined with the census's operand histograms
+(`$D7`/`$D8` vibrato, `$D9` tremolo at 14 occurrences in 5 songs) they give a quantitative answer to "which
+modulation does FF5 actually use" without executing anything. **That work is the deliverable now, tagged
+`[D]` throughout, deliberately.**
 
 ### 5.2 Echo
 
