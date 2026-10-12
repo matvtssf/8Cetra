@@ -298,22 +298,24 @@ w("  std::uint32_t loopOffset = 0;   // bytes into the audio; valid only when ha
 w("  std::uint16_t pcmSamples = 0;   // decoded 16-bit frames")
 w("  std::uint8_t hasLoop = 0;")
 w("  std::uint8_t usedBySongs = 0;   // how many of the 67 snapshots load this sample")
-w("  const char* sha1Prefix = \"\";    // first 8 hex of the content hash, for identity across runs")
+w("  // A STABLE IDENTITY FOR THE CONTENT, as a number rather than a string: a `const char*` in a")
+w("  // `constexpr` array points at storage that is not a constant expression, which does not compile.")
+w("  std::uint32_t contentHash = 0;  // first 8 hex digits of the content's sha1, as a number")
 w("};")
 w("")
 w(f"inline constexpr std::size_t kFf5LibrarySampleCount = {len(rows)};")
 w("")
-w(f"inline constexpr Ff5LibrarySample kFf5LibrarySamples[{max(1, len(rows))}] = {{{{")
+w(f"inline constexpr Ff5LibrarySample kFf5LibrarySamples[{max(1, len(rows))}] = {{")
 for r in rows:
     data = r["data"]
     sha = hashlib.sha1(data).hexdigest()[:8]
     pcm = (len(data) // 9) * 16
     songs = min(255, r["rec"]["songs"])
-    w('    {%uu, %uu, %uu, %uu, %u, %u, "%s"},' % (
+    w('    {%uu, %uu, %uu, %uu, %u, %u, 0x%su},' % (
         max(0, r["rom"]), len(data),
         r["rec"]["loopOffset"] if r["rec"]["hasLoop"] else 0,
         pcm, 1 if r["rec"]["hasLoop"] else 0, songs, sha))
-w("}};")
+w("};")
 w("")
 w("}  // namespace akseq::codec::snes")
 w("")

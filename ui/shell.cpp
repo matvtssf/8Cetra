@@ -6745,14 +6745,28 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   seq_ = std::move(converted.value);
 
   std::string playError;
-  // THE BANK. `replaceSnesBank_` is the mapping modal's Replace Soundbank choice, and it is honoured
-  // here for the same reason `openSnesSong` honours it: without it the sequence carries FF7 programs
-  // while an FF5 bank plays them, which is the mismatch the FF4 path's long comment describes. An FF5
-  // bank builder does not exist yet, so the choice is recorded rather than silently ignored, and the
-  // default path plays through the FF7 bank exactly as an FF4 import does by default.
+  // THE BANK. `replaceSnesBank_` is the mapping modal's Replace Soundbank choice, and it is honoured here
+  // for the same reason `openSnesSong` honours it: without it the sequence carries FF7 programs while an
+  // FF5 bank plays them, which is the mismatch the FF4 path's long comment describes.
+  //
+  // THIS USED TO SAY "not implemented yet" AND PLAY THE FF7 BANK. It now builds the real FF5 bank from the
+  // cartridge, which is what deliverable 4 asks for. The bank copies the ROM's own BRR bytes with NO
+  // resampling and NO re-encoding, because FF5's samples are already at the rate the S-DSP plays them --
+  // which is also why no loop-extension rule is needed here: every loop offset in the library is a whole
+  // number of 9-byte blocks, so a loop cannot be detuned by landing off the block grid.
+  //
+  // THE SNAPSHOT RESTRICTS THE BANK to the samples this song loaded. That is the same per-song subset rule
+  // `buildFf4BankForImport` follows, and it is why the replacement reaches the right instrument rather than
+  // the whole cartridge.
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (replaceSnesBank_) {
-    snesBankDetail_ = "FF5 sample-bank replacement is not implemented yet; playing through the FF7 bank";
+    bankOverride = akseq::play::buildFf5BankForImport(romBytes_, bytes, &snesBankDetail_);
+    if (bankOverride == nullptr) {
+      // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, or no library row matching
+      // this song's loaded slots), and playback falls back to the FF7 bank rather than playing silence as
+      // though the replacement had worked.
+      if (snesBankDetail_.empty()) snesBankDetail_ = "FF5 bank: not built; playing through the FF7 bank";
+    }
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
@@ -7670,6 +7684,12 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   std::snprintf(buf, sizeof(buf), "snes import: rom song %d '%s' -> %zu track(s), %zu note(s), ppqn %d",
                 entry.index, entry.title.c_str(), seq_.tracks.size(), notes, seq_.ppqn);
   out.push_back(buf);
+
+  // THE BANK, REPORTED RATHER THAN KEPT PRIVATE. `snesBankDetail_` was write-only: the builder wrote it
+  // and nothing ever read it, so a user could not tell whether "Replace Soundbank" had produced a bank or
+  // quietly fallen back to the FF7 one -- and a check could not see it either. It is the only signal that
+  // says whether the replacement is real, so it belongs in the report a script already reads.
+  if (!snesBankDetail_.empty()) out.push_back("snes-bank: " + snesBankDetail_);
 
   // THE SLOT-POSITIONAL LIST, NOT THE USED-ONLY ONE. The line below says "0x40+k selects the k-th of
   // them", and `sampleIds` has the zeros removed - so for a manifest with a gap the k-th entry of that

@@ -132,16 +132,25 @@ print("low-region patches: %d pairs total (%.0f KB) against %d bytes for 67 full
 
 # For the decoder, the per-song state that matters beyond the song data is the zero page (track
 # pointers) and the sample directory. Measure how many songs need a directory different from the first.
-dirs = []
-for s in songs:
-    a = open(os.path.join(D, s["name"]), 'rb').read()[0x100:0x10100]
-    dirs.append(bytes(a[0x1B00:0x1C00]))
+#
+# THE INDEX IS COMPUTED HERE, AT ROW-CREATION TIME, and shipped on the row. It used to be looked up during
+# emission as `seen[dirs[i]]`, where `dirs` was built by walking the SONG MAP and `i` was an index into the
+# SORTED row list -- two different orders. Every song therefore got the wrong directory, and the synthesized
+# image handed a ROM song a directory it never had: `ff5ResolveProgram` found no loaded slot, the per-song
+# bank was refused with "0 loaded slot(s)", and the mapping modal could have shown nothing. The decoder's
+# own note output did not change, which is why nothing caught it until the bank builder consumed the
+# directory directly.
 uniq_dirs = []
 seen = {}
-for i, d in enumerate(dirs):
+for s in songs:
+    a = open(os.path.join(D, s["name"]), 'rb').read()[0x100:0x10100]
+    d = bytes(a[0x1B00:0x1C00])
     if d not in seen:
         seen[d] = len(uniq_dirs)
         uniq_dirs.append(d)
+    # Recorded ON THE SONG, so the row and the directory cannot drift apart again.
+    s["directoryIndex"] = seen[d]
+    s["dirs"] = d
 print("distinct sample directories: %d of %d songs" % (len(uniq_dirs), len(songs)))
 
 lines = []
@@ -263,7 +272,7 @@ for i, s in enumerate(songs):
     ptr_text = ', '.join('0x%04Xu' % p for p in s["ptrs"])
     esc = s["title"].replace('\\', '\\\\').replace('"', '\\"')
     w(f'    {{{s["id"]}, "{esc}", 0x{s["lo"]:04X}u, {offsets[i]}u, {s["ext"]}u, '
-      f'{{{ptr_text}}}, {seen[dirs[i]]}, {i}, {i}}},')
+      f'{{{ptr_text}}}, {s["directoryIndex"]}, {i}, {i}}},')
 w("}};")
 w("")
 w("}  // namespace akseq::codec::snes")

@@ -6,12 +6,19 @@
 
 #include "akseq/chip/spu_adpcm.h"
 #include "akseq/chip/spu_adsr.h"
+// THE FF5 BANK READS THE CARTRIDGE THROUGH THE SNES CODEC, which is the layer that knows the ROM's layout.
+// `play` depending on `codec` is the direction the FF4 bank already takes.
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/codec/snes/akao_snes_v5_bank.h"
+#include "akseq/codec/snes/ff5_sample_library_generated.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <optional>
 
 namespace akseq::play {
 
@@ -1384,6 +1391,188 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
   if (detail != nullptr) *detail = summary;
 
   return std::make_shared<const AkaoBank>(std::move(built.bank));
+}
+
+// =============================================================================
+// THE FF5 BANK
+// =============================================================================
+
+// WHERE THE FF5 SAMPLE SECTION GOES IN SPU RAM, chosen to collide with nothing.
+//
+// The bank is a replacement, so the caller stops asking for the FF7 bank entirely and nothing from the FF7
+// image is uploaded -- but a fixed, unremarkable address is still better than reusing one of the FF7 image's
+// own locations, because a mistake in that arrangement would silently overwrite the FF7 samples rather than
+// fail. $2000 leaves the region the FF5 driver reports as its ARAM base free.
+namespace {
+constexpr std::uint32_t kFf5BankSpuDest = 0x2000;
+
+// WHICH LIBRARY ROW A SNAPSHOT'S SLOT HOLDS, matched by CONTENT.
+//
+// The two sides are addressed differently -- the library records FILE OFFSETS and `Ff5ProgramSample`
+// records ARAM addresses -- so this compares the bytes rather than converting between the address spaces.
+// The bytes ARE the same bytes: a snapshot's ARAM is the cartridge's sample data as the song loaded it. A
+// derived `romOffset` would need a delta that differs per song, and inventing one is the kind of guess that
+// has produced wrong sample data in this project before. A file-scope helper rather than a lambda because
+// the layout pass and the program-map pass both need it.
+[[nodiscard]] int ff5LibraryRowForSlot(std::span<const std::uint8_t> rom,
+                                      const akseq::codec::snes::SpcFile& spc,
+                                      const akseq::codec::snes::Ff5ProgramSample& res) {
+  namespace snes = akseq::codec::snes;
+  if (!res.slotLoaded || res.lengthBytes == 0) return -1;
+  // The directory names the 9-byte delimiter and the audio begins after it.
+  std::size_t aram = res.aramStart;
+  if (aram + 9 <= 0x10000 && spc.aram[aram] == 0x02 && spc.aram[aram + 1] == 0x00 &&
+      spc.aram[aram + 8] == 0x00) {
+    aram += 9;
+  }
+  for (std::size_t i = 0; i < snes::kFf5LibrarySampleCount; ++i) {
+    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[i];
+    if (s.romAddress == 0 || s.lengthBytes != res.lengthBytes) continue;
+    if (s.romAddress + s.lengthBytes > rom.size()) continue;
+    if (aram + s.lengthBytes > 0x10000) continue;
+    if (std::memcmp(rom.data() + s.romAddress, spc.aram.data() + aram, s.lengthBytes) == 0) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+}  // namespace
+
+std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8_t> rom,
+                                                      std::span<const std::uint8_t> spc,
+                                                      std::string* detail) {
+  namespace snes = akseq::codec::snes;
+  if (rom.size() < 0x100000) {
+    if (detail != nullptr) *detail = "FF5 bank: not a 1 MB+ Super Famicom image";
+    return nullptr;
+  }
+  // THE ROM IS CHECKED BEFORE IT IS READ. Every library row is a file offset into this image, so a
+  // different revision would copy the wrong bytes into SPU RAM and play them as samples -- a failure that
+  // sounds like corrupt audio rather than like a rejected file.
+  if (!snes::probeFf5Rom(rom).isFf5Rom) {
+    if (detail != nullptr) *detail = "FF5 bank: not the FF5 ROM this library was built from";
+    return nullptr;
+  }
+
+  // THE SNAPSHOT, WHEN GIVEN, RESTRICTS THE BANK TO THE SONG'S OWN SAMPLES. The identity is the CONTENT
+  // rather than the slot number, because different songs place the same instrument in different slots.
+  std::optional<snes::SpcFile> loadedSpc;
+  std::vector<std::uint8_t> wanted;
+  std::size_t songSlots = 0;
+  if (!spc.empty()) {
+    auto loaded = snes::loadSpc(spc);
+    if (!loaded.ok()) {
+      if (detail != nullptr) *detail = "FF5 bank: the snapshot could not be read";
+      return nullptr;
+    }
+    loadedSpc = loaded.value;
+    // MATCHING IS SNAPSHOT-ARAM AGAINST LIBRARY-ROM, because the two sides are addressed differently: the
+    // library records FILE OFFSETS and `Ff5ProgramSample` records ARAM addresses. The bytes are the same
+    // bytes -- the snapshot's ARAM IS the cartridge's sample data -- so comparing them directly is exact and
+    // avoids inventing a delta between the two address spaces, which is the kind of guess that has produced
+    // wrong sample data in this project before.
+    for (std::uint16_t slot = 0; slot < 42; ++slot) {
+      const snes::Ff5ProgramSample res =
+          snes::ff5ResolveProgram(*loadedSpc, static_cast<std::uint8_t>(slot));
+      if (!res.slotLoaded || res.lengthBytes == 0) continue;
+      ++songSlots;
+      const int row = ff5LibraryRowForSlot(rom, *loadedSpc, res);
+      if (row >= 0) wanted.push_back(static_cast<std::uint8_t>(row));
+    }
+    std::sort(wanted.begin(), wanted.end());
+    wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+    // AN EMPTY SUBSET IS A REFUSAL, NOT AN EMPTY BANK: a bank with no articulations plays silence and looks
+    // like a successful replacement, so saying so is better than shipping a silent bank.
+    if (wanted.empty()) {
+      if (detail != nullptr) {
+        *detail = "FF5 bank: the snapshot's " + std::to_string(songSlots) +
+                  " loaded slot(s) match no row in the library, so no bank was built";
+      }
+      return nullptr;
+    }
+  }
+
+  AkaoBank bank;
+  bank.spuDest = kFf5BankSpuDest;
+
+  // THE SECTION: the chosen rows' BRR bytes, copied VERBATIM. No resampling and no encoder, because the
+  // cartridge already holds FF5's samples at the rate the S-DSP plays them -- which also means no loop can
+  // be detuned by a ratio that is not 1, and why no `chooseLoopRepeats` equivalent is needed here.
+  std::map<std::uint8_t, std::uint32_t> spuStartByIndex;
+  for (std::size_t i = 0; i < snes::kFf5LibrarySampleCount; ++i) {
+    if (!wanted.empty() &&
+        std::find(wanted.begin(), wanted.end(), static_cast<std::uint8_t>(i)) == wanted.end()) {
+      continue;
+    }
+    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[i];
+    if (s.romAddress == 0 || s.lengthBytes == 0) continue;
+    if (s.romAddress + s.lengthBytes > rom.size()) continue;
+    // WHOLE BLOCKS ONLY, so the SPU's decoder is never left mid-block at the next sample's start. The
+    // library's own structural check already guarantees this, so a skip here would be a bug worth seeing.
+    if (s.lengthBytes % 9 != 0) continue;
+    spuStartByIndex[static_cast<std::uint8_t>(i)] =
+        bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
+    bank.samples.insert(bank.samples.end(), rom.begin() + s.romAddress,
+                        rom.begin() + s.romAddress + s.lengthBytes);
+  }
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  if (bank.samples.empty()) {
+    if (detail != nullptr) *detail = "FF5 bank: the library produced no whole-block sample to copy";
+    return nullptr;
+  }
+
+  // ONE ARTICULATION PER COPIED SAMPLE, in the order they were laid out.
+  std::size_t looped = 0;
+  for (const auto& entry : spuStartByIndex) {
+    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[entry.first];
+    AkaoArticulation art;
+    art.spuStart = entry.second;
+    // THE LOOP IS FOUND BY THE DSP SCANNING THE BRR STREAM'S OWN LOOP FLAG, so the flag in the COPIED bytes
+    // is what the hardware obeys -- and those bytes are the cartridge's, unmodified. `spuLoop` records the
+    // same address for a reader that wants it. A row with no loop keeps `spuStart`, which is what the
+    // format means by "no loop".
+    art.spuLoop = entry.second;
+    if (s.hasLoop != 0) {
+      art.spuLoop = entry.second + s.loopOffset;
+      ++looped;
+    }
+    // NO ADSR IS INVENTED. The library carries no ADSR fields, and the envelope comes from the sequence's
+    // own commands and the driver's $1A80 table, so this stays at the default rather than claiming values
+    // nobody measured -- a fabricated envelope would be a wrong sound presented as a feature.
+    art.unityKey = 72;
+    bank.articulations.push_back(art);
+    bank.articulationNames.emplace_back();
+  }
+
+  // PROGRAM -> ARTICULATION. An FF5 program IS its sample slot, so the mapping runs through the library by
+  // content. A program the bank cannot serve keeps -1 and falls back to the player's own rule rather than
+  // being given a wrong index.
+  bank.programMap.assign(256, -1);
+  if (loadedSpc.has_value()) {
+    for (std::uint16_t slot = 0; slot < 42; ++slot) {
+      const snes::Ff5ProgramSample res =
+          snes::ff5ResolveProgram(*loadedSpc, static_cast<std::uint8_t>(slot));
+      if (!res.slotLoaded || res.lengthBytes == 0) continue;
+      const int row = ff5LibraryRowForSlot(rom, *loadedSpc, res);
+      if (row < 0) continue;
+      const auto it = spuStartByIndex.find(static_cast<std::uint8_t>(row));
+      if (it == spuStartByIndex.end()) continue;
+      for (std::size_t a = 0; a < bank.articulations.size(); ++a) {
+        if (bank.articulations[a].spuStart == it->second) {
+          bank.programMap[slot] = static_cast<std::int32_t>(a);
+          break;
+        }
+      }
+    }
+  }
+
+  char counts[320];
+  std::snprintf(counts, sizeof(counts),
+                "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot), %u bytes of the cartridge's own "
+                "BRR, resampled 0 (FF5's samples are already at the DSP's rate)",
+                bank.articulations.size(), looped, bank.articulations.size() - looped, bank.sampleSize);
+  if (detail != nullptr) *detail = counts;
+  return std::make_shared<const AkaoBank>(std::move(bank));
 }
 
 // =============================================================================

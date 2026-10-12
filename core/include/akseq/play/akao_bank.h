@@ -413,6 +413,32 @@ struct Ff4Bank {
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr);
 
+// ---- THE FF5 BANK, and why it is much simpler than FF4's -------------------------------------------
+//
+// FF4's builder RESAMPLES and RE-ENCODES every sample, which is why it needs `chooseLoopRepeats` to extend
+// short loops: a re-encode lands the loop start on a block boundary by rounding, and a short loop rounded
+// onto the block grid is detuned. THE FF5 BANK ENCODES NOTHING. The cartridge already holds FF5's samples
+// as BRR at the exact rate the S-DSP plays them, so the bytes are copied verbatim. Consequences, each of
+// which removes work rather than adding it:
+//
+//   * NO RESAMPLING, so no loop can be detuned by a ratio that is not 1.
+//   * EVERY LOOP IS ALREADY BLOCK-ALIGNED. Measured on the generated library: all 60 loop offsets are whole
+//     multiples of 9 bytes (`loopOffsetBytes % 9 == 0` for every row), which is the structural reason no
+//     `chooseLoopRepeats` equivalent is needed here.
+//   * NO ENCODER, so there is no SNR figure to report -- and reporting one would be a fabrication.
+//
+// The bank is assembled from `ff5_sample_library_generated.h`, which is sourced FROM THE ROM: one
+// articulation per unique sample, in library order. `programMap` maps an FF5 program (its sample slot) to
+// the articulation that holds that sample, resolved through the library by CONTENT, because a song's slot
+// number is not the library's index.
+//
+// `spc`, when the caller has the song's snapshot, RESTRICTS the bank to the samples that snapshot had
+// loaded -- the same per-song subset rule `buildFf4BankForImport` follows, and the reason a replacement
+// reaches the right instrument rather than the whole cartridge.
+[[nodiscard]] std::shared_ptr<const AkaoBank> buildFf5BankForImport(
+    std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
+    std::string* detail = nullptr);
+
 // =============================================================================
 // PUTTING A DIFFERENT BANK INTO A PSF IMAGE
 // =============================================================================
