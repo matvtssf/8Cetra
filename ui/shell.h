@@ -446,6 +446,24 @@ class MainWindow : public QMainWindow {
   //
   // Open a ROM and populate the song list, as choosing "ROM" in the Open dialog does.
   bool openSnesRomForCheck(const std::filesystem::path& romPath, QString* error);
+  // THE FF5 SNAPSHOT'S EQUIVALENT, and it lives here rather than with the other SNES entry points for
+  // the same reason they do: a `.spc` is reachable only through a file dialog and the Open modal,
+  // neither of which a script can drive. A `.spc` is ONE song with no index to choose, so this is one
+  // call and it goes through the SAME `openSpc` a user's clicks call.
+  bool openSpc(const std::filesystem::path& spcPath, QString* error = nullptr);
+
+  // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
+  //
+  // The FF4 and NES imports both have a report for exactly this reason (`snesImportReport`,
+  // `nesImportReport`): a script cannot see the piano roll, so "did a song load, and does it have
+  // plausible content" has to be readable from stdout or it is not checkable at all. The per-track
+  // NOTE/TIE/REST split is printed rather than a note count alone because the decoder records every
+  // walked note event — comparing against notes alone looks like a large loss that is really a
+  // category difference, a mistake this session has already made twice.
+  [[nodiscard]] std::vector<std::string> spcImportReport() const;
+  // The label the title bar shows for the loaded song, so a check can assert identity rather than
+  // infer it from the absence of an error.
+  [[nodiscard]] std::string currentSongLabel() const { return songPath_.toStdString(); }
   // Decode and load one song from the open ROM. With `autoMap` true the mapping modal is SKIPPED and the
   // scorer's own suggestions are used instead - which is both what a script needs and a useful
   // behaviour in its own right ("stop asking, use your best guess"). With it false this behaves exactly
@@ -963,7 +981,10 @@ class MainWindow : public QMainWindow {
   //
   // A `.spc` is ONE SONG, not a ROM holding many, which is why this entry point takes no song index: there
   // is nothing to pick between.
-  bool openSpc(const std::filesystem::path& spcPath, QString* error = nullptr);
+  //
+  // DECLARED IN THE PUBLIC CHECK SECTION ABOVE, not here: a `.spc` is reachable only through a file
+  // dialog, so the headless `--spc` path needs to call it and a private member cannot be reached.
+
   // What the last NES ROM identified itself as, and how many songs it holds — the figures the status
   // line reports and the song picker will use.
   akseq::codec::nes::NesRomProbe nesRomProbe_{};

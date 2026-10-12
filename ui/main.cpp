@@ -398,19 +398,8 @@ int main(int argc, char** argv) {
     // decoder records every walked note event, so comparing against notes alone looks like a large
     // loss that is really a category difference — a mistake this session has already made twice.
     std::printf("spc: %s\n", parser.value(spcOption).toUtf8().constData());
-    std::printf("spc-title: %s\n", window.currentSongTitle().toUtf8().constData());
-    std::printf("spc-length-ticks: %d\n", window.currentSongLengthTicks());
-    std::printf("spc-tracks:");
-    for (int t = 0; t < static_cast<int>(window.currentSequence().tracks.size()); ++t) {
-      std::size_t notes = 0, ties = 0, rests = 0;
-      for (const auto& event : window.currentSequence().tracks[static_cast<std::size_t>(t)].events) {
-        if (event.category == akseq::codec::akao::Category::Note) ++notes;
-        if (event.category == akseq::codec::akao::Category::Tie) ++ties;
-        if (event.category == akseq::codec::akao::Category::Rest) ++rests;
-      }
-      std::printf(" %d:%zu/%zu/%zu", t, notes, ties, rests);
-    }
-    std::printf("\n");
+    // Printed so a script can read what was LOADED rather than infer it from the absence of an error.
+    for (const std::string& line : window.spcImportReport()) std::printf("%s\n", line.c_str());
     std::fflush(stdout);
   }
 

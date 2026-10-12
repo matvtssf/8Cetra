@@ -6497,6 +6497,31 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
   return true;
 }
 
+std::vector<std::string> MainWindow::spcImportReport() const {
+  std::vector<std::string> out;
+  out.push_back("spc-label: " + songPath_.toStdString());
+  out.push_back("spc-tracks: " + std::to_string(seq_.tracks.size()));
+  // THE TICK LENGTH OF THE WHOLE PIECE, which is the header's own `length` field — the number
+  // `akao::encode()` has to agree with, so printing it makes a silent length regression visible.
+  out.push_back("spc-length-ticks: " + std::to_string(seq_.length));
+  out.push_back("spc-track-bits: " + std::to_string(seq_.trackBits));
+  for (std::size_t t = 0; t < seq_.tracks.size(); ++t) {
+    std::size_t notes = 0, ties = 0, rests = 0;
+    for (const auto& event : seq_.tracks[t].events) {
+      if (event.category == akseq::codec::akao::Category::Note) ++notes;
+      if (event.category == akseq::codec::akao::Category::Tie) ++ties;
+      if (event.category == akseq::codec::akao::Category::Rest) ++rests;
+    }
+    out.push_back("spc-track " + std::to_string(t) + ": notes=" + std::to_string(notes) +
+                  " ties=" + std::to_string(ties) + " rests=" + std::to_string(rests) +
+                  " endTick=" + std::to_string(seq_.tracks[t].endTick));
+  }
+  // THE CONVERTER'S OWN DIAGNOSTICS, carried through, so a script sees the same drops and folds the
+  // conversion counted rather than only its note totals.
+  for (const std::string& d : seq_.diagnostics) out.push_back("spc-diag: " + d);
+  return out;
+}
+
 std::string MainWindow::nesSongTitle(int song) const {
   if (nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) return {};
   const char* name = akseq::codec::nes::nesSongName(nesRomProbe_.game, song);
