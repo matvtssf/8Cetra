@@ -5776,3 +5776,28 @@ NEXT, and the numbers name the fix: the fill must either use a window every cycl
 cycle's own multiple) or, when the cap makes that impossible, say so per track and emit ONE pass for every track -
 never a window some cycle cannot tile. FF1 song 0 is the control: window 3456, "1 track(s) repeat inside it",
 which is the well-behaved case (its own extra note is the re-grid: 2353 events, worst 6 ticks).
+
+### 44.4 THE FILL TRUSTS cycle.length, AND TRACK 1 PLAYS 12 TICKS LONGER
+
+Round 9 tried the capped-branch fix first, and the build proved it was the WRONG BRANCH for this song - worth
+recording because it narrows the cause to a specific number.
+
+FF2 Chocobo exports window = 768 master ticks and 768 = 4 x 192, so tracks 2 and 3 (cycles 192) TILE it
+exactly; the cap never engaged for them and my change to the capped path could not alter the file (it did not -
+byte-identical counts). What is wrong is TRACK 1:
+
+    track 1  endTick 780   op C9 LoopUntil tick 780  count 1
+    track 2  endTick 204   op C9 LoopUntil tick 204  count 4
+    track 3  endTick 204   op C9 LoopUntil tick 204  count 4
+
+Track 1's written body is **780** ticks while the window the fill used is **768** - a 12-tick disagreement between
+EndlessCycle::length (768, per the code's own comment "its three channels cycle at 768, 192 and 192 master
+ticks") and the track's actual endTick (780). So the fill fills against a window the longest track does not
+respect: track 1 loops at 780, tracks 2/3 at 4 x 192 = 768, and the parts are 12 ticks apart on the second pass -
+"the song breaks apart".
+
+NEXT: find where EndlessCycle::length and the emitted ndTick diverge (12 ticks, one NES tick = 2 master
+ticks, so 6 NES ticks: a length-table row, a tie, or the last note's span not being counted). Assert in a test
+that every endless cycle's length EQUALS its track's endTick, which the current code cannot satisfy for this song.
+The defensive change from round 9 stays: a count is only written when the window divides the cycle exactly and
+fits the driver's 8-bit operand, otherwise one pass - that is what the code's comment already promised.

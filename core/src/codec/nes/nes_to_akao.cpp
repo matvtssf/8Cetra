@@ -741,8 +741,16 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       if (cycle.track >= target.tracks.size()) continue;
       std::vector<Event>& events = target.tracks[cycle.track].events;
       if (cycle.event >= events.size()) continue;
-      const std::int64_t playsNow =
-          cycle.length > 0 ? std::clamp<std::int64_t>(window / cycle.length, 1, 255) : 1;
+      // THE FILL MUST TILE THE WINDOW EXACTLY, OR NOT HAPPEN AT ALL. This line used to be
+      // `clamp(window / cycle.length, 1, 255)` unconditionally, and when the cap had just replaced the LCM with
+      // the LONGEST CYCLE (see `capped` above) that division TRUNCATES for every cycle that does not divide it:
+      // track 1 ended at 780 while tracks 2 and 3 looped 204 x 4 = 816, so on the second pass the parts no
+      // longer lined up. That is the user's report, in their words: *"the psf exports but the song breaks
+      // apart."* The comment above promises "when the cap bites, every track keeps one pass"; this makes the code
+      // keep that promise, and it also covers a count the driver's 8-bit operand cannot hold (255).
+      const bool tilesExactly = !capped && cycle.length > 0 && window % cycle.length == 0 &&
+                                window / cycle.length <= 255;
+      const std::int64_t playsNow = tilesExactly ? std::max<std::int64_t>(1, window / cycle.length) : 1;
       Event& loop = events[cycle.event];
       loop.operand = static_cast<std::int32_t>(playsNow);
       loop.raw[0] = static_cast<std::uint8_t>(playsNow);
