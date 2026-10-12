@@ -553,6 +553,7 @@ std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> r
                                                  std::span<const std::uint8_t> aram, std::uint8_t operand);
 std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept;
 std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept;
+std::uint8_t psxSustainRateForGainRate(std::uint8_t gainRate) noexcept;
 std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate) noexcept;
 
 // FF7's shape for FF4's vibrato: 2, the unipolar-positive LFO form. Defined up here because the 0xD8
@@ -1044,21 +1045,25 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
     case 0xDD: {
       const std::uint8_t gainRate = args[0] & 0x1Fu;
       // In FF4, the GAIN envelope is the musical envelope that shapes the note while held.
-      // If gainRate == 0: hold at full volume (sustain level 15 = 100%).
-      // If gainRate > 0: decay towards silence during sustain (sustain level 0).
+      // Sony's architecture maps long musical decay to the Sustain Rate (SR) with 7-bit resolution
+      // and exponential decreasing mode, while bypassing the short 4-bit Decay segment (SL = 15).
+      const std::array<std::uint8_t, 2> envelope{0x0Fu, 0x0Fu};  // decay 15, sustain level 15 (100%)
+      pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
       if (gainRate == 0) {
-        const std::array<std::uint8_t, 2> envelope{0x0Fu, 0x0Fu};
-        pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
+        // Gain rate 0 holds at full volume forever while active.
+        push1(0xBB, Category::Control, "SustainMode", 0x01);       // hold mode
+        push1(0xB1, Category::Control, "AdsrSustainRate", 0x7F);   // 127 = never ticks
       } else {
-        const std::uint8_t decay = psxDecayRateForGainRate(gainRate);
-        const std::array<std::uint8_t, 2> envelope{static_cast<std::uint8_t>(decay & 0x0Fu), 0u};
-        pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
+        // Gain rate > 0 decays exponentially towards silence during sustain.
+        const std::uint8_t sr = psxSustainRateForGainRate(gainRate);
+        push1(0xBB, Category::Control, "SustainMode", 0x06);       // bit 2 = exp, bit 1 = decreasing
+        push1(0xB1, Category::Control, "AdsrSustainRate", sr);
       }
       // Release in ADSR must NEVER ring out: note-offs must quick-cut (field 4 = 4.7 ms)
       // so short notes in staccato tracks (like The Porno Magazine) cut off cleanly.
       push1(0xB2, Category::Control, "AdsrReleaseRate", 0x04);
       tally(folded_, 0xDD,
-            "GAIN rate shapes the note envelope while held; release is a quick-cut upon note-off");
+            "GAIN rate shapes the note sustain decay via SPU Sustain Rate; release is a quick-cut upon note-off");
       break;
     }
     case 0xDF:
@@ -1611,6 +1616,22 @@ std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> r
 // ring out across subsequent notes. The musical decay is governed by the GAIN envelope while held.
 std::uint8_t psxReleaseRateForGainRate(std::uint8_t /*gainRate*/) noexcept {
   return 0x04;
+}
+
+// SPU Sustain Rate (7-bit, 0..127) for SNES GAIN rates (0..31) in Exponential Decreasing mode.
+// Sony's SPU Sustain Rate (SR) is the direct architectural counterpart of the S-DSP's GAIN decay.
+// Rate 3 (strings) = SR 73 (32.22 s, matching the 32.5 s measured on hardware). Rate 0 = SR 127 (hold forever).
+constexpr std::array<std::uint8_t, 32> kPsxSustainRateForGainRate = {
+    127,  79,  76,  73,  75,  68,  69,  71,
+     64,  66,  60,  62,  63,  56,  58,  59,
+     52,  54,  55,  48,  49,  51,  44,  46,
+     40,  40,  43,  36,  37,  39,  34,  29,
+};
+
+std::uint8_t psxSustainRateForGainRate(std::uint8_t gainRate) noexcept {
+  const unsigned rate =
+      std::min<unsigned>(gainRate, static_cast<unsigned>(kPsxSustainRateForGainRate.size()) - 1u);
+  return kPsxSustainRateForGainRate[rate];
 }
 
 // The PSX DECAY field (0..15, the low nibble 0xB0 carries) for a GAIN rate - FITTED, NOT CALIBRATED.
