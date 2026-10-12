@@ -348,6 +348,19 @@ struct Ff5Song {
   std::size_t noteCount = 0;
   std::size_t unresolvedJumpCount = 0;
 
+  // THE SONG'S TEMPO OPERAND, as `$F3` carries it, or 0 when no `$F3` was walked.
+  //
+  // VGMTrans' AKAO V3 map names `$F3` EVENT_TEMPO with one operand and `$F4` EVENT_TEMPO_FADE with a fade
+  // length then the new tempo. The FIRST `$F3` wins here, because AKAO's tempo is SEQUENCER state: the driver
+  // stores it once and every track reads it, so a `$F3` in one track is the whole song's tempo rather than
+  // that track's. A `$F4` fade is recorded as a diagnostic instead of being applied, because a fade is a
+  // RAMP and this model carries one tempo per song -- pretending otherwise would be a worse lie than an
+  // honest note that the ramp was not modelled.
+  //
+  // ZERO MEANS "no tempo event found", and the converter must then fall back to its documented default
+  // rather than treating 0 as a tempo of zero. That is why this is 0 rather than a plausible constant.
+  int tempoOperand = 0;
+
   // opcode -> times seen, over every track. This is the census the conversion policy is
   // written from.
   std::map<int, std::size_t> commandCounts;

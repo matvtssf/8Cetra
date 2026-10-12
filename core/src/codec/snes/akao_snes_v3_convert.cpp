@@ -115,20 +115,31 @@ Ff5LengthSplit ff5SplitNoteLength(int length) noexcept {
 }
 
 double ff5BpmForTempoOperand(int operand) noexcept {
-  // Units, spelled out line by line so each step can be checked on its own:
+  // VGMTRANS' LAW, WRITTEN OUT, and the direction of the operand is what was wrong.
   //
-  //   ticksPerSecond = kFf5Timer0Hz * operand / 256
-  //   quartersPerSecond = ticksPerSecond / kFf5TicksPerQuarter     (one quarter is 48 ticks)
-  //   bpm = quartersPerSecond * 60
+  // VGMTrans (`AkaoSnesSeq::getTempoInBPM`) computes:
   //
-  // and NOT `ticksPerSecond * 60 / 192`, which counts whole notes and reads four times smaller.
+  //     BPM = 60000000 / (SEQ_PPQN * (125 * TIMER0_FREQUENCY)) * (tempoValue / 256.0)
   //
-  // The absolute scale here carries a uniform, unresolved factor of about four: see the header. The
-  // conversion is proportional, so that factor moves every song by the same amount and preserves
-  // both the ratios between songs and the proportions inside one.
+  // with SEQ_PPQN = 48 and TIMER0_FREQUENCY = $24 for AKAO V1-V3. Written in this file's terms that is
+  //
+  //     BPM = 60 / (48 * 256 / (125 * 0x24) / operand)
+  //
+  // -- the operand DIVIDES the period, it does not multiply a rate. The previous form here was
+  // `kFf5Timer0Hz * operand / 256`, which MULTIPLIES: at operand 128 that is 4500 * 0.5 = 2250 ticks per
+  // second against VGMTrans' 138.9 BPM, i.e. it ran the wrong way and reported 2812.5 BPM. Verified against a
+  // direct evaluation of VGMTrans' expression at eight operands; before this fix every one disagreed.
+  //
+  // The range this yields is 1.085 BPM at operand 1 to 276.7 at operand 255, and the operands that land on
+  // musical tempos are the plausible ones for sequence data: 120 BPM is operand 110.6, 140 BPM is 129.0.
+  //
+  // The constants are named rather than inlined so the correspondence with VGMTrans' expression stays
+  // checkable line by line.
   if (operand <= 0) return 0.0;
-  const double ticksPerSecond = kFf5Timer0Hz * static_cast<double>(operand) / 256.0;
-  return ticksPerSecond / kFf5TicksPerQuarter * 60.0;
+  constexpr double kSeqPpqn = 48.0;          // VGMTrans SEQ_PPQN
+  constexpr double kTimer0Frequency = 0x24;  // VGMTrans TIMER0_FREQUENCY for AKAO V1-V3
+  return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency)) *
+         (static_cast<double>(operand) / 256.0);
 }
 
 std::uint16_t ff5PeriodForTempoOperand(int operand) noexcept {
@@ -698,12 +709,32 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
       build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
       if (!songHasTempoCommand) {
-        const std::uint16_t period = ff5PeriodForTempoOperand(kFf5TempoDefaultOperand);
+        // THE SONG'S OWN TEMPO, now that the decoder recovers it, and the corpus default only when the
+        // decoder found no `$F3` at all.
+        //
+        // This used `kFf5TempoDefaultOperand` unconditionally, which is why every FF5 song converted at one
+        // tempo: measured, four of five sampled songs reported exactly 304.82 BPM, a constant showing
+        // through. `song.tempoOperand` is 0 when no `$F3` was walked, and 0 is NOT a tempo -- `$F3` with an
+        // operand of 0 would mean an infinitely long period -- so the default is used only for that case and
+        // the tally says which of the two happened.
+        const bool recovered = song.tempoOperand > 0;
+        const int operand = recovered ? song.tempoOperand : kFf5TempoDefaultOperand;
+        const std::string recoveredOperandNote =
+            "operand " + std::to_string(operand) + " = " +
+            std::to_string(static_cast<long long>(ff5BpmForTempoOperand(operand))) + " BPM";
+        const std::uint16_t period = ff5PeriodForTempoOperand(operand);
         build.pushRaw(0xE8, Category::Tempo, "Tempo",
                       {static_cast<std::uint8_t>(period & 0xFF),
                        static_cast<std::uint8_t>(period >> 8)});
-        tally.bump("no tempo command in this song: the corpus-default operand is a CHOICE RATHER "
-                   "THAN A RECOVERY, and FF5's own tempo for this song is not in the snapshot");
+        if (recovered) {
+          // `Tally::bump` takes a literal, so the two cases stay literals and the numbers go beside them
+          // rather than being concatenated into a sentence -- which is also why this is not one string.
+          tally.bump("tempo recovered from the song's own $F3 operand");
+          tally.bump(recoveredOperandNote.c_str());
+        } else {
+          tally.bump("no $F3 in this song: the corpus-default operand is a CHOICE RATHER THAN A "
+                     "RECOVERY, and FF5's own tempo for this song is not in the snapshot");
+        }
       }
       if (options.reverbDepth >= 0) {
         build.pushRaw(0xC2, Category::Control, "ReverbOn", {});

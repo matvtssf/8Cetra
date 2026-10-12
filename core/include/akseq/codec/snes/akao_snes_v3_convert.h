@@ -142,7 +142,27 @@ inline constexpr int kFf5TempoDefaultOperand = 130;
 inline constexpr int kFf5TempoInitOperand = 1;
 
 // SPC700 timer 0 at target $24. `$024D MOV $FA,#$24`, and no faster target exists in the driver.
-inline constexpr double kFf5Timer0Hz = 8000.0 / (256.0 - 0x24);
+// THE TIMER'S RATE, taken from VGMTrans' AKAO SNES model rather than derived here.
+//
+// VGMTrans (`AkaoSnesSeq::getTempoInBPM`) computes:
+//
+//     BPM = 60000000 / (SEQ_PPQN * (125 * TIMER0_FREQUENCY)) * (tempoValue / 256.0)
+//
+// Reading that as `ticksPerSecond = 125 * TIMER0_FREQUENCY` and `ticksPerQuarter = SEQ_PPQN` gives the SAME
+// shape this file already used -- `ticksPerSecond / ticksPerQuarter * 60` -- with a different rate:
+//
+//     125 * 0x24 = 4500 Hz
+//
+// against the `8000 / (256 - 0x24)` = 34.48 Hz that was derived here from the S-DSP timer divider alone. The
+// divider derivation is not wrong as arithmetic; it is the WRONG MODEL of what the sequence counts, which is
+// why the absolute tempo never matched even after the ratio had been shown to preserve every interval. Both
+// readings agree that the operand is a FRACTION OF A PERIOD (`operand / 256`), not a period in ticks -- that
+// the two differ by a constant factor is exactly the "unresolved absolute scale" this project recorded
+// against itself for several rounds.
+//
+// VGMTrans is the reference: it is a long-standing tool whose AKAO SNES handling has been checked against
+// real rips, and `0x24` is the value its map gives V3. The formula is used as the MODEL; no code is copied.
+inline constexpr double kFf5Timer0Hz = 125.0 * 0x24;
 
 // Ticks per quarter note, the tree's convention and what `akao::kBpmPerPeriod` assumes.
 inline constexpr double kFf5TicksPerQuarter = 48.0;

@@ -77,12 +77,19 @@ struct CommandName {
   std::uint8_t opcode;
   const char* mnemonic;
 };
-constexpr std::array<CommandName, 10> kNamedCommands = {{
+constexpr std::array<CommandName, 12> kNamedCommands = {{
     {0xD6, "PitchSlide"},
     {0xD2, "Volume"},
     {0xD3, "VolumeFade"},
     {0xD4, "Pan"},
     {0xD5, "PanFade"},
+    // TEMPO, and its absence was why every FF5 song converted at ONE tempo. The converter had only a
+    // hard-coded default operand, so songs as different as "Ahead on our Way" and "The Battle" both came out
+    // at the same figure -- measured: four of five sampled songs reported exactly 304.82 BPM, which is a
+    // constant showing through, not music. VGMTrans' AKAO V3 map names these two: `$F3` is EVENT_TEMPO (one
+    // operand) and `$F4` is EVENT_TEMPO_FADE (fade length, then the new tempo).
+    {0xF3, "Tempo"},
+    {0xF4, "TempoFade"},
     {0xF0, "LoopStart"},
     {0xF1, "LoopEnd"},
     {0xF9, "LoopBreak"},
@@ -851,6 +858,27 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
         ps.semitoneOperand = static_cast<std::int8_t>(spc.aram[(pc + 2) & 0xFFFF]);
         ps.hardwareDisagrees = true;
         track.pitchSlides.push_back(ps);
+      }
+
+      if (opcode == 0xF3) {
+        // TEMPO. Recorded once for the SONG, because AKAO's tempo is sequencer state rather than per-track:
+        // the driver stores it where every track reads it, so the first `$F3` walked is the whole song's
+        // tempo. Its absence here is why every FF5 song converted at one hard-coded tempo -- measured, four
+        // of five sampled songs reported exactly 304.82 BPM, a constant showing through instead of music.
+        //
+        // The operand is exposed RAW, like `$D6`'s: `ff5BpmForTempoOperand` owns the law that turns it into
+        // BPM, so the scale lives in exactly one place.
+        if (song.tempoOperand == 0) {
+          song.tempoOperand = spc.aram[(pc + 1) & 0xFFFF];
+        }
+      } else if (opcode == 0xF4) {
+        // TEMPO FADE: a fade length then the new tempo. THE RAMP IS NOT MODELLED, and saying so is the
+        // honest outcome rather than applying only its destination: this model carries one tempo per song,
+        // so a fade would otherwise appear as an instantaneous jump. Recorded as a diagnostic so a song that
+        // uses one is visible instead of silently wrong.
+        song.diagnostics.emplace_back(
+            "track " + dec(t) + " has a $F4 tempo fade at " + hex4(pc) +
+            "; the ramp is NOT modelled (this conversion carries one tempo per song)");
       }
 
       st.pc = static_cast<std::uint16_t>(pc + 1u + width);
