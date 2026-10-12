@@ -727,11 +727,63 @@ then −2, −2, −1). The two tracks are near-identical in shape — a two-voi
 **That is a small repeated bend.** Whether the shared ending construct adds an octave glide on top is the
 open question above, not a settled one.
 
-**The control case, and a negative result worth recording.** In *129 What?* the vouchable tracks contain
-only four `$D6`, each length 6, **alternating +1/−1 semitones** twelve ticks apart — a shake on one pitch,
-not a portamento between notes. **The bass portamento the user remembers was not found.** That is a failure
-to find, not proof of absence: the bass line may sit in a track that failed the walk, and 108 tracks still
-fail after the header correction (§5.4).
+**[V] On hardware, the Silent Beyond string passage is a CONTINUOUS PITCH SWEEP with no key events — a live
+bend inside one note, not a re-trigger and not a tie.** Measured through the Mesen 2 MCP at 60.0988 Hz, one
+sample per stepped frame, over 9,000 frames ≈ 150 s of music, on voice 3 with `SRCN` 35 (sample `$505E`, the
+string):
+
+| frames | pitch register | span | semitones | KON | KOFF |
+|---|---|---|---|---|---|
+| 14079–14097 | 3599 → 4809 | −501.8 c | **+5.02 st** | **0** | **0** |
+| 14965–14983 | 3599 → 4809 | −501.8 c | +5.02 st | 0 | 0 |
+| 16911–16937 | 7198 → 9619 | −501.9 c | +5.02 st | 0 | 0 |
+| 17245–17269 | 5712 → 7629 | −501.0 c | +5.01 st | 0 | 0 |
+| 17577–17601 | 7198 → 9619 | −501.9 c | +5.02 st | 0 | 0 |
+| 17909–17933 | 5712 → 7629 | −501.0 c | +5.01 st | 0 | 0 |
+
+Per-frame evidence from the first glide — no key events at all, and the envelope decaying monotonically
+*through* the sweep:
+
+```
+f14079  pitch=3599  envx=107  KON=00  KOFF=00
+f14083  pitch=3887  envx=101  KON=00  KOFF=00
+f14087  pitch=4223  envx=95   KON=00  KOFF=00
+f14093  pitch=4703  envx=88   KON=00  KOFF=F7   <- bit 3 CLEAR: voice 3 gets no KOFF
+f14097  pitch=4809  envx=83   KON=00  KOFF=00
+```
+
+**Six sweeps, all the same shape, all ~5 semitones, and zero pitch segments of 8 semitones or more anywhere
+in the 150-second window.** So the answer to the user's question is confirmed from hardware: **a pitch-bend
+technique, not a slur command and not a re-trigger.**
+
+**And re-triggering is separately real, which is what makes the distinction meaningful:** on ordinary note
+boundaries the driver *does* re-trigger, with **74 `KOFF`→`KON` pairs on the same voice and a 1-frame gap**
+(histogram `{1 frame: 74}`) — e.g. V3 `koff@f31` / `kon@f33`. **A 1-frame `KOFF`→`KON` is exactly what the
+tie logic of §4.1 would suppress**, so the two mechanisms are cleanly distinguishable on hardware and the
+strings test negative for re-triggering.
+
+> **[V] The magnitude contradicts an earlier reading of this document, and the register's direction is worth
+> stating because it is a trap.** An earlier draft expected ~12 semitones from the `$D6 06 0C` phrase. The
+> hardware measures **5.02 semitones — a perfect fourth — six times**. And on the S-DSP the pitch register is
+> a **period divider**, so a *larger* register value is a *lower* pitch: these sweeps go 3599 → 4809, i.e.
+> the register rises ~33% and **the pitch descends by 502 cents**. So both the sign and the amount of the
+> earlier expectation need re-checking, and **the six hardware measurements are now the reference to fit
+> against** — most likely candidates being which of `$D6`'s operands is the length and which the interval,
+> and whether the driver scales the interval or spreads it over a fixed tick count. **The $D6 semantics are
+> therefore `[?]`, and the *mechanism* is `[V]`.**
+
+**[?] The sampling limit, stated so no rate here is over-read.** One sample per stepped frame is 60.0988 Hz,
+Nyquist 30.05 Hz. The six sweeps are 10–14 samples long with 35–88 cent steps, so their shape and endpoints
+are real. **But the DSP registers are write-only and only their *current* contents are readable, so a value
+written and overwritten between two samples is invisible** — every rate derived this way is a **lower bound**
+on write activity. It cannot distinguish "the driver writes once per tick" from "several times within a tick".
+
+**And the once-only registers agree between static snapshot and live emulation, all five exactly:** `DIR`
+`$5D` `$1B`/`$1B`, `ESA` `$6D` `$D2`/`$D2`, `FLG` `$6C` `$10`/`$10`, `MVOL_L` `$0C` `$7F`/`$7F`, `MVOL_R` `$1C`
+`$7F`/`$7F`. Across the whole trace `MVOL`, `EVOL` (`$2D`/`$2D`), `FLG` `$10`, `EFB` `$64`, `DIR`, `ESA` and
+`EDL` `$05` are all constant, and `FLG` `$10` has bit 5 clear, consistent with §5.2. **`EON` stayed `$FF`
+for all 9,000 samples** — this song neither pins it to zero nor toggles it, so the trace neither confirms nor
+refutes per-track echo changes; that needs a song that actually changes `EON` mid-track.
 
 ### 4.2 Why this was hard: a static shared phrase that looks like a song's own bytes
 
@@ -1050,11 +1102,37 @@ all 68 files** by a completely different method. Two independent measurements, s
 > the totals.** Until then these are counts, not measurements — and that distinction is the whole point of
 > this document.
 
-**[V] And `occurrences_shared` summing to 0 is itself evidence.** The walk carves out an exception for the
-shared phrase bank but the exception never fires — nothing is ever attributed to the bank. That is a second,
-independent route to the conclusion that no track reaches the phrase, and it is consistent with the
-relative-operand bug being the cause of the unreachability *and* of the failed walks: **one bug, two
-symptoms.**
+**[V] `occurrences_shared` sums to 0** — the walk carves out an exception for the shared phrase bank and the
+exception never fires, so nothing is ever attributed to the bank.
+
+> **The base-add was tried as the explanation for that, and it is NOT the fix — reported as a negative.**
+> The `$FA` handler at `$0996` really does contain `ADDW YA,$06` and really does store the sum into the
+> track-pointer table at `dp $0C+X`/`$0D+X`, so the operand is **not** a bare absolute address. But
+> re-walking with `dest = dp[$06/$07] + operand` produces the **wrong signature**: clean terminations
+> *fall* (213 → 134) while loop-backs *rise* (284 → 395), with failures falling 39 → 7. **A correct jump
+> convention should produce more walks ending cleanly, not more that cycle** — that pattern is what a
+> *randomised* destination looks like, since most 16-bit values land somewhere in the song region and the
+> desync detector stops firing.
+>
+> **And `dp $06`/`$07` is not a plausible song base: it takes 65 distinct values over 67 songs**, ranging
+> from `$14B0` to `$F63C` — the look of an ordinary runtime variable, not a copy base. **Reading it from a
+> snapshot rather than at the instant the jump executes is exactly the trap this document warns about
+> elsewhere**, and it was walked into here.
+>
+> **So the `$FA` operand is relative `[V]`, its destination is unknown `[?]`, and 0 tracks reach the shared
+> bank under *either* convention.** The single-cause story — that the relative-operand bug explains the 108
+> failures, task-5's withdrawal *and* `occurrences_shared == 0` — is **retracted**: it needed the correct
+> base, the base is not obtainable statically, and **"the failure count moves" is therefore not evidence
+> that the convention was the bug.** Settling it needs `dp $06`/`$07` read at the instant `$FA` executes —
+> an interpreter or emulator measurement (Q-17), not another static walk.
+
+> **[?] The failure counts are SINGLE-SOURCED and the two walkers disagree by a factor of ~2.8.** The census
+> reports 108 failures; an independently written walker with a cruder loop model reports **39** on the same
+> 536 tracks — and its own clean-termination count (213) differs from the census's 324 too. Neither is a
+> reproduction of the other. **Until that is reconciled, "108 failures" and "39 failures" are each
+> single-sourced**, and the reconciliation is more valuable than another jump experiment: either the census's
+> criterion fires on something the other does not, or one loop model is hiding failures. Two numbers that
+> disagree by 2.8× cannot both describe the same corpus.
 
 | effect | occurrences / songs | | effect | occurrences / songs |
 |---|---|---|---|---|
@@ -1366,17 +1444,41 @@ more deterministic than driving the ROM's menus.
 **[V] `read_memory` takes `memory_type` as an INTEGER, and the key is spelled with an underscore.**
 
 ```json
-{"id":1,"method":"read_memory","address":0,"size":2048,"memory_type":22}
+{"id":1,"method":"read_memory","address":0,"size":2048,"memory_type":1}
 ```
 
 `McpServer.cpp` parses it with `ExtractInt(json, "memory_type", -1)`. A request that passes
 `"memoryType":"SpcRam"` as a **string** is not an error: the key is never found, the value defaults to
 `-1`, and the handler falls back to `GetCpuMemoryType(consoleType)` — returning **SNES CPU-bus bytes with
-no error at all**. The live indices are **`SpcRam = 22`** and **`SpcDspRegisters = 24`**.
+no error at all**.
+
+**[V] And the index numbers are NOT the ones the header's enum ordinals suggest.** They were established by
+**content matching** — comparing what came back against the `.spc` file's own bytes — not by reading
+`MemoryType.h`:
+
+| index | what it actually is | how it was identified |
+|---|---|---|
+| **1** | SPC ARAM (64 KiB) | 6 of 7 windows byte-identical to the `.spc` file |
+| 22 | SPC IPL ROM | `CD EF BD E8 00 C6 1D D0` at offset 0, and correctly never changes |
+| **23** | SPC DSP register file | `MVOL`/`DIR`/`FLG`/`ESA` match the `.spc` file exactly |
+| 24 | **hard zeros** | **not** the DSP, despite `SpcDspRegisters` being ordinal 24 |
+
+**This is the second silent wrong-answer trap in the same tool, and it bit twice.** Two early traces read
+indices 22 and 24 for ARAM and DSP — the ordinal-looking values — and produced a "frozen DSP" and a "frozen
+ARAM" that were pure artefacts of reading the IPL ROM and a zeroed buffer. **The general rule: identify a
+memory region by matching its CONTENT against a known file, never by trusting an enum's ordinal.** The
+correct indices for this round are **1 for ARAM and 23 for the DSP register file.**
 
 This is recorded as a first-class trap for the same reason docs/24 §7 exists: it is a silent
-wrong-answer generator, and it produced an all-zero DSP trace before it was caught. A tool that returns
-plausible zeros instead of failing is more dangerous than one that fails.
+wrong-answer generator. A tool that returns plausible zeros instead of failing is more dangerous than one
+that fails.
+
+**[V] Other operational hazards of this MCP build, all reproduced:**
+
+* **A second `load_rom` against a live instance KILLS the process** (reproduced 4×; the socket resets and the
+  last stdout line is the `load_rom` parse). **One launch, one load.**
+* The port `12345` is hardcoded and single-client, so a foreign `load_rom` silently replaces the media.
+* `step_frame` has a hard 1000 ms server-side timeout — chunks of ≤ 20 frames are safe.
 
 **[V] The emulator is a deterministic frame stepper, not a free-running poll.** `externalControl` is only
 ever assigned `false` in this build, so the "MCP owns the clock" branch is dead code and the
