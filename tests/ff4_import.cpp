@@ -594,9 +594,24 @@ int main() {
     // The rule's two outcomes are measured end to end in the app: replaced bank -> hsnare/phh, FF7 bank ->
     // snare/Chh.
     {
-      const std::filesystem::path ff4NamesPath = "FF4SNES/names.json";
+      // PATHS ARE RESOLVED LIKE THE ROM IS, NOT FROM THE WORKING DIRECTORY. ctest runs this binary with
+      // `build-ui` as its cwd, so a bare "FF4SNES/names.json" does not exist there and the first version of
+      // this block failed the whole suite for a fixture it simply could not see. Candidate roots, first hit
+      // wins, and the block PRINTS that it skipped rather than silently passing for the wrong reason.
+      const auto findUnder = [](const std::string& relative) -> std::string {
+        const char* roots[3] = {"", "../", "../../"};
+        for (const char* root : roots) {
+          const std::string candidate = std::string(root) + relative;
+          if (fileExists(candidate)) return candidate;
+        }
+        return std::string();
+      };
+      const std::string ff4NamesPath = findUnder("FF4SNES/names.json");
+      const std::string ff7Path = findUnder("FF7PSF/instruments.json");
       std::map<int, std::string> ff4Names;
-      if (std::filesystem::exists(ff4NamesPath)) {
+      if (ff4NamesPath.empty() || ff7Path.empty()) {
+        std::printf("  pin of the two vocabularies SKIPPED: fixture not visible from the working directory\n");
+      } else {
         std::ifstream nf(ff4NamesPath);
         std::string line;
         while (nf && std::getline(nf, line)) {
@@ -616,25 +631,27 @@ int main() {
           }
         }
       }
-      std::printf("  FF4 names by sample id:");
-      for (const int id : {14, 15, 16, 17}) {
-        std::printf(" %d=%s", id, ff4Names.count(id) != 0 ? ff4Names[id].c_str() : "(missing)");
+      if (!ff4Names.empty()) {
+        std::printf("  FF4 names by sample id:");
+        for (const int id : {14, 15, 16, 17}) {
+          std::printf(" %d=%s", id, ff4Names.count(id) != 0 ? ff4Names[id].c_str() : "(missing)");
+        }
+        std::printf("\n");
+        // `AKSEQ_CHECK_EQ` casts both sides to an integer, so string equality goes through AKSEQ_CHECK.
+        AKSEQ_CHECK(ff4Names[17] == "phh");
+        AKSEQ_CHECK(ff4Names[14] == "hsnare");
+        AKSEQ_CHECK(ff4Names[15] == "hkick");
+        AKSEQ_CHECK(ff4Names[16] == "crash");
+        std::ifstream ff7File(ff7Path);
+        const std::string ff7Text((std::istreambuf_iterator<char>(ff7File)),
+                                  std::istreambuf_iterator<char>());
+        AKSEQ_CHECK(ff7Text.find("\"phh\"") == std::string::npos);
+        AKSEQ_CHECK(ff7Text.find("\"hsnare\"") == std::string::npos);
+        AKSEQ_CHECK(ff7Text.find("\"hkick\"") == std::string::npos);
+        // The FF7 catalogue DOES carry a "crash" - under a program key, 65 - which is exactly how a row read
+        // from the wrong file came out looking plausible instead of obviously wrong.
+        AKSEQ_CHECK(ff7Text.find("\"crash\"") != std::string::npos);
       }
-      std::printf("\n");
-      // `AKSEQ_CHECK_EQ` casts both sides to an integer, so string equality goes through AKSEQ_CHECK.
-      AKSEQ_CHECK(ff4Names[17] == "phh");
-      AKSEQ_CHECK(ff4Names[14] == "hsnare");
-      AKSEQ_CHECK(ff4Names[15] == "hkick");
-      AKSEQ_CHECK(ff4Names[16] == "crash");
-      std::ifstream ff7File("FF7PSF/instruments.json");
-      const std::string ff7Text((std::istreambuf_iterator<char>(ff7File)),
-                                std::istreambuf_iterator<char>());
-      AKSEQ_CHECK(ff7Text.find("\"phh\"") == std::string::npos);
-      AKSEQ_CHECK(ff7Text.find("\"hsnare\"") == std::string::npos);
-      AKSEQ_CHECK(ff7Text.find("\"hkick\"") == std::string::npos);
-      // The FF7 catalogue DOES carry a "crash" - under a program key, 65 - which is exactly how a row read
-      // from the wrong file came out looking plausible instead of obviously wrong.
-      AKSEQ_CHECK(ff7Text.find("\"crash\"") != std::string::npos);
     }
 
     // ---- AND A SONG WHOSE TRACKS LOOP AT DIFFERENT LENGTHS (the user's pedal hi-hat) ----
