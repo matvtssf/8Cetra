@@ -350,6 +350,42 @@ Ff5MappingSource buildFf5MappingSource(const SpcFile& spc, const Ff5Song& song) 
   out.sourcePrograms.erase(std::unique(out.sourcePrograms.begin(), out.sourcePrograms.end()),
                            out.sourcePrograms.end());
 
+  // FILTER TO OPERANDS THAT NAME A REAL SLOT. This is DEFENSIVE: a modal must not list a program it
+  // cannot resolve.
+  //
+  // THE REASON IS MEASURED, AND IT IS NOT "THE WALKER DESYNCS" — an earlier version of this comment
+  // said that, and re-measurement refuted it. The real cause is that the DECODER reaches event
+  // addresses far outside the track they belong to, and on those addresses the byte it reads as an
+  // $EA is simply whatever data lives there.
+  //
+  // Measured (scratch/ff5/bank/diag_ea_origin.cpp):
+  //   * the decoder produces 704 $EA operands, 6 out of range;
+  //   * a width-aware walk honouring the driver's own $1887 operand lengths and STOPPING AT JUMPS
+  //     produces 918 operands with exactly ONE out of range — value 42, at $1CA3 in "117 Walking the
+  //     Snowy Mountains" track 0, where the byte really is $EA. That is a genuine slot-adjacent
+  //     program number, not garbage;
+  //   * the other five have NO $EA at their address in a walk from the track's own pointer. Each of
+  //     those tracks is ~100 bytes long before it hits a jump, yet the decoder's events for it run
+  //     to $7E9C / $87E0 / $5E60 / $5675 / $60BC — beyond ANY track's extent in that song.
+  //
+  // REPRODUCE (117 Walking the Snowy Mountains): track 0 starts at $1C29, the next-higher track
+  // pointer is $1CEA, its walk jumps at $1CDB — and the decoder reports events for that track up to
+  // $8D9F. So the five garbage operands are a symptom of the decoder walking OUTSIDE ITS TRACK, not
+  // of a misaligned byte read inside it. That is a defect in `decodeFf5SpcSong`'s traversal and must
+  // be fixed there; this filter is not a cure and is not offered as one.
+  //
+  // It is also why this module sees 704 operands where a stopping walk sees 918: the decoder follows
+  // jumps that walk cannot resolve, and pays for it in wrong addresses. Both counts are correct for
+  // what they measure.
+  out.sourcePrograms.erase(
+      std::remove_if(out.sourcePrograms.begin(), out.sourcePrograms.end(),
+                     [&](std::uint8_t p) {
+                       const Ff5ProgramKind kind = ff5ResolveProgram(spc, p).kind;
+                       return kind == Ff5ProgramKind::OutOfRange ||
+                              kind == Ff5ProgramKind::EmptySlot;
+                     }),
+      out.sourcePrograms.end());
+
   out.allResolve = true;
   for (const std::uint8_t p : out.sourcePrograms) {
     const Ff5ProgramSample res = ff5ResolveProgram(spc, p);
