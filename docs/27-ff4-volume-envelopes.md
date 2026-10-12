@@ -218,16 +218,39 @@ tick 384  A3 Volume 15          <- the source's volume came DOWN to 15
 tick 384  A9 ExpressionFade length 96 target 110   <- and our fade starts from expression 127
 ```
 
-**The fix is not a sign to flip, and that is why it is written down rather than guessed.** `0xA9` ramps a
-different quantity from the one FF4 ramps, so the two candidates are:
+**THE FIX, AND WHY IT IS NOT A SIGN TO FLIP.** FF4's volume now rides the **expression** dimension for the
+whole `0xF2` path, and the ramp's START is established explicitly:
 
-1. **Emulate the driver's own volume variable**: track the per-track volume the source has set (its
-   `F2 fade==0` writes and the last fade target), and emit `0xA8 Expression <that value>` before the `0xA9`
-   so the ramp starts where the hardware's does. Needs the player's Volume-vs-Expression combination rule to
-   be confirmed first, or the level is applied twice.
-2. **Ramp the volume dimension itself** — a staircase of `0xA3 Volume` steps instead of one `0xA9` — faithful
-   to what the hardware register does, at the cost of many events and a different sound between steps.
+* `0xF2` with `fade == 0` (a set) → `0xA8 Expression <volume>` (was `0xA3 Volume`).
+* `0xF2` with a fade → `0xA9 ExpressionFade <len> <target>`, which ramps from wherever the expression is —
+  and every `0xF2` above keeps that equal to the driver's own volume, so the ramp now runs from the source's
+  current volume to the source's target.
+* The first `0xF2` on a track first emits `0xA8 Expression 0`, because the driver's volume is 0 after reset
+  (the hardware shows the intro climbing out of silence) while the player's expression starts at 127. That
+  one event is the whole difference between a crescendo and a decrescendo.
 
-Either way the acceptance test is a listen against the hardware capture: `scratch/vol/hw_intro2.tsv` (the
-hardware, 1500 frames from 0) beside the same window of our render. The numbers to match are the table above.
+Two reasons this is the right home for the value. `0xA9` is the only ramp opcode in the format, so the
+quantity a fade can move *is* the expression — and that is exactly how the real FF7 songs write a fade-in
+(docs/11 section 17: `A8 Expression 0` then `A9` targets climbing). And a **staircase of `0xA3 Volume` steps
+was tried first and cannot work here**: `pushFf7` leaves `deltaTime` at 0 and the encoder writes deltas, so a
+burst of future-tick events appended at the current tick all encode at tick 0. That was measured, not
+assumed — the export carried 64 steps, every one at tick 0, while `AKSEQ_FF4_FADE_TRACE=1` showed the ticks
+computed correctly as 6, 12, ... 384.
+
+**Verified against the hardware capture the same way it was found** — our own playback, traced through the
+PSF-SPU-Player MCP, in the same window:
+
+| t | hardware voice 1 (of 127) | ours voice 1 (of 16383) | hardware voice 2 | ours voice 2 |
+|---|---|---|---|---|
+| 0.0 s | 3 | 0 | 0 | 0 |
+| 1.0 s | 7 | 2308 | 5 | 1593 |
+| 2.0 s | 13 | 4234 | 9 | 3130 |
+| 2.5 s | 18 | 4958 (held) | 14 | 3691 (held) |
+| 3.0 s | 21 | 4958 | 16 | 3691 |
+
+Both rise, and both hold after the fade completes; the remaining voices enter from silence at ~3.5-4 s on
+both sides. Before the fix ours fell (voice 1 `9631 -> 4958`). The acceptance files are
+`scratch/vol/hw_intro2.tsv` (hardware, 1500 frames from 0) and `scratch/verify/psf-cache/ours5.12s.jsonl`
+(ours), with `scratch/vol/analyze_volume.py` and `tools/spu_volume_trace.py` to print either.
+
 

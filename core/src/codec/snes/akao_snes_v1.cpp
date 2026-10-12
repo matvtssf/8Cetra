@@ -499,6 +499,12 @@ class InstrumentMapper {
 struct Ff7TrackBuild {
   std::vector<Event> events;
   int octave = 0;  // the FF7 decoder's octave register starts at 0
+  // THE FF4 DRIVER'S PER-TRACK VOLUME, AS THE LAST 0xF2 LEFT IT, or -1 before any 0xF2. The driver's
+  // volume is 0 after reset - the hardware shows the intro's voices climbing from silence - while the
+  // player's expression starts at 127, so the first 0xF2 on a track emits an explicit start. FF4's volume
+  // rides the EXPRESSION dimension in this conversion because that is the only dimension with a ramp
+  // opcode, and because that is how the real FF7 songs write a fade-in (docs/27 section 7).
+  int volume = -1;
   bool sawOctaveEvent = false;
   bool emittedTempo = false;
   bool loopForever = false;
@@ -1090,16 +1096,44 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
     case 0xF2: {
       const int fade = args[0] | (args[1] << 8);
       const int volume = (args[2] >> 1) & 0x7F;  // the reference decoder's own conversion
+      // ============ FF4'S PER-TRACK VOLUME LIVES ON THE EXPRESSION DIMENSION, AND THAT IS THE FIX ============
+      //
+      // MEASURED (docs/27 section 7). The user: "it seems like the volume fades are going the wrong
+      // direction", and they were. FF4's 0xF2 ramps the DRIVER's per-track volume, which after reset is ZERO
+      // - the hardware capture of Main Theme's intro shows every voice climbing out of silence (voice 1:
+      // 3, 7, 13, 18, 21 over four seconds; voice 2: 0, 5, 9, 14, 16) - while the old conversion wrote the
+      // fade as an FF7 `0xA9 ExpressionFade`, and the player's expression starts at its MAXIMUM. The same
+      // target was therefore approached from the wrong end: our own PSX trace fell where the SFC rose (voice
+      // 1: 9631 -> 4958; voice 2: 4695 -> 3691). Same target, opposite direction.
+      //
+      // Two things make this the right home for the value. (1) `0xA9` is the only ramp opcode there is, so
+      // the quantity a fade can move is the expression - and that is exactly how the real FF7 songs do a
+      // fade-in (docs/11 section 17: `A8 Expression 0` then `A9` targets climbing). (2) A staircase of
+      // `0xA3 Volume` steps was tried FIRST and cannot work in this converter: `pushFf7` leaves `deltaTime`
+      // at 0 and the encoder writes deltas, so a burst of future-tick events appended at the current tick
+      // all encode as tick 0 (measured: 64 steps, every one at tick 0, while `AKSEQ_FF4_FADE_TRACE=1` showed
+      // the ticks computed correctly as 6, 12, ... 384). Ramping the expression needs ONE event.
+      //
+      // The starting point has to be established explicitly: the driver's volume is 0 at reset, the player's
+      // expression is 127, so a track whose first 0xF2 is a fade would otherwise ramp down from full scale.
+      if (walk.ff7 != nullptr && walk.ff7->volume < 0) {
+        push1(0xA8, Category::Control, "Expression", 0);
+        walk.ff7->volume = 0;
+      }
       if (fade == 0) {
-        push1(0xA3, Category::Control, "Volume", static_cast<std::uint8_t>(volume));
+        if (walk.ff7 != nullptr) walk.ff7->volume = volume;
+        push1(0xA8, Category::Control, "Expression", static_cast<std::uint8_t>(volume));
       } else if (options_.convertSwellsToExpressionFade) {
         const int limit = std::clamp(fade, 1, 255);
         if (limit != fade) {
           tally(clamped_, 0xF2, "the FF4 fade length is 16-bit and 0xA9's length is one byte");
         }
         const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(limit),
-                                             static_cast<std::uint8_t>(volume)};
+                                              static_cast<std::uint8_t>(volume)};
+        // The ramp starts where the expression state is, which every 0xF2 above keeps equal to the driver's
+        // volume - so this is a ramp from the source's own current volume to the source's target.
         pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", tick, raw);
+        if (walk.ff7 != nullptr) walk.ff7->volume = volume;
       } else {
         tally(dropped_, 0xF2,
               "a volume fade was dropped because convertSwellsToExpressionFade is off");
