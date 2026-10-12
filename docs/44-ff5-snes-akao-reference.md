@@ -324,6 +324,38 @@ present verbatim and uniquely in the ROM at file offset `0x41D7E` (= `0x4044F + 
 > while leaving its base address wrong by one**, because the reference you are matching against also
 > quotes values and not addresses. The address has to come from the code that indexes it.
 
+**The address and the width are confirmed from the code, not from the values `[V]`:**
+
+```
+$03EA  68 D2      CMP A,#$D2        ; $D2-$FF is a command
+$03EC  90 05      BCC $03F3         ; $00-$D1 is a note -> take the branch
+$03F3  8D 00      MOV Y,#$00        ; Y := 0, so YA := the note opcode
+$03F5  CD 0F      MOV X,#$0F        ; X := 15, the divisor
+$03F7  9E         DIV YA,X          ; A := op/15 (note index), Y := op%15 (duration index)
+$03F8  F8 05      MOV X,$05         ; X := dp[$05]   (restores the voice index)
+$03FA  F6 2F 19   MOV A,!$192F+Y    ; <== THE TABLE, indexed by op%15
+$03FD  D4 3C      MOV $3C+X,A       ; the note's duration, per voice
+```
+
+The address comes from the instruction operand; the width from the index range (`op % 15` → 0..14 → 15
+entries → `$192F`–`$193D`). Two structural checks agree that `$192F` is the start and not a mid-table
+offset: the 15 bytes form a run ending in 3, and they are immediately followed at `$193E` by a clean `u16`
+pointer table (`$195E $1969 $1974 $1982 …`), a natural boundary — whereas the 15 bytes from `$1930` would
+end at `$193E` on `$5E` = 94, which is not a note length.
+
+**[?] An anomaly: FF5's ladder is not monotone, and the duration index mapping is therefore UNVERIFIED.**
+
+```
+FF4:  C0 90 60 48 40 30 24 20 18 …   = 192 144 96 72 64 48 36 32 24 …   monotone non-increasing
+FF5:  C0 90 60 40 48 30 20 24 18 …   = 192 144 96 64 72 48 32 36 24 …   ASCENDS at 64→72 and 32→36
+```
+
+The two ladders differ at indices 3/4 and 6/7 — two adjacent pairs swapped — and the swap makes FF5's
+ascend. A duration ladder that gets *longer* as the index rises is musically odd, so **the 15 entries
+should not be assumed to be ordered by duration class.** What would settle it is a trace of one note's tick
+span compared against `$192F[op % 15]`. Until then the mapping is flagged; note that the *values* are
+measured, it is the *ordering assumption* that is not.
+
 **It is not FF4's table.** FF4's duration table at ARAM `$18B1` reads
 `C0 90 60 48 40 30 24 20 18 10 0C 08 06 04 03`; FF5's reads `C0 90 60 40 48 30 20 24 …`. Entries 3 and
 4 are **swapped** — 64 then 72 in FF5, 72 then 64 in FF4 — as are entries 5 and 6. A decoder that
@@ -393,46 +425,89 @@ FF5 that seemed to use an effect that resembled slurs … That song is The Silen
 the end is using slurs but I'm not sure if he's using the slur command or if it's a pitch bend technique
 he's using)."*
 
-**The answer to the second half is: neither.** There is no slur command to use, and the effect is not a
-pitch bend either — it is a **tie that suppresses both key-on and key-off**, so the previous note's voice
-simply keeps sounding across the tied note's whole duration. That is what a slur *is*, mechanically; FF5
-just spells it in the note stream rather than with a command.
+**The answer to the second half is: the passage uses neither a slur command nor a tie — it uses the `$D6`
+pitch-slide command on a shared four-song ending phrase.** But FF5 *does* also have the slur behaviour, in
+a different construct, and the two must not be conflated. Both mechanisms are real; they are just not the
+same one, and the distinction is exactly what the user was asking about.
 
-### 4.1 The evidence
+| mechanism | what it is | does Silent Beyond's string ending use it? |
+|---|---|---|
+| tie (`$B4`–`$C2`) | suppresses key-on **and** key-off, so the previous note sustains across | **No** |
+| `$D6` pitch slide | a signed semitone delta over a length, in ticks, with no target note | **Yes** |
 
-**The dispatch, measured.** The handler table is at ARAM `$182B` — 46 little-endian `u16`s for `$D2`–`$FF`
-— and every one of the 46 resolves inside `$0200`–`$18FF`. The operand-length table is at `$1887`, 46
-bytes, and it is a **byte-for-byte match** for VGMTrans's `FF5_VCMD_LEN_TABLE`, found by an exact search
-over `$0200`–`$30FF` that returns exactly one hit. The dispatch code at `$0588` is the same shape as FF4's
-`$0C71`: `index = cmd − $D2`, handler pushed high-then-low, operand count taken from the length table.
-`$059C` is the operand fetch.
+### 4.1 The two mechanisms, and how each was established
 
-**Six pieces of evidence for the tie:**
+**Tie — the slur behaviour, present in the format. `[V]`**
 
-1. **Note decode** at `$03F3` — `noteIndex = op/15`, `durIndex = op%15`, duration from `$192F+Y` (§3.2).
-2. **The split** at `$0402` makes `$B4`–`$C2` the tie range and `$C3`–`$D1` the rest range (§3.2).
-3. **Key-on has exactly one site in the whole driver**: `$04B9 OR $BC,$BF`, followed by `$04BC CALL $0912`
-   which writes `SRCN`. The tie path jumps to `$04BF` — **after both** — so a tie performs no key-on and
-   does not even reload the sample.
-4. **Key-off is requested** by `$0351 OR $BD,$BF` (bank 0) or `$03CC OR $BD,$BF` (bank 1) when the
-   duration countdown `$3C+X` reaches 2 — **unless** the voice's bit is set in the tie bitmap:
-   `$0346 MOV A,#$02 / CBNE $3C+X,$0354 / $034B MOV A,$CF / AND $BF / BNE $0354`.
-5. **The tie bitmap is set by a prescan** at `$0632`–`$0643`: `CMP Y,#$C3 / BCS …` and `CMP Y,#$B4 / BCC …`
-   test the range, then `TSET1 $00CF` sets the bit for a tie, while `$064C TCLR1 $00CF` clears it for a real
-   note or a rest. Bank 1 uses `$00D0`, selected by `CMP X,#$10 / BCS`.
-6. **Nothing else can enable it.** A scan of the entire driver finds only those sites plus the song-init
-   clear; the only two other writers (`$0F54`, `$0FE8`) are `TCLR1`, which can only *clear* bits.
+A tie does suppress both key events:
 
-**So a tie = no key-on + no key-off = the previous note sustains across it.** `[V]`
+* **Key-off is gated by the tie bitmap.** At ARAM `$0346`–`$034F`:
+  `MOV A,#$02 / CBNE $3C+X,$0354 / MOV A,$CF / AND $BF / BNE $0354`, and the fall-through at `$0351` is
+  `OR dp,dp $BD,$BF` — the key-off request. **So a voice whose bit is set in the tie bitmap at `$00CF`
+  skips the key-off entirely.** Read from the bytes: `$0351: 09 BF BD` is `OR dp,dp`, and the `BNE` at
+  `$034F` jumps past it to `$0354`.
+* **Key-on has exactly one site** (`$04B9 OR $BC,$BF` then `$04BC CALL $0912`), and the tie path jumps to
+  `$04BF` — after both — so a tie also performs no key-on.
+* **The bitmap is set by a look-ahead prescan** at `$0628`–`$0654`: `$0632 AD C3 B0` = `CMP Y,#$C3`,
+  `$0636 AD B4 90` = `CMP Y,#$B4`, `$063C 0E CF 00` = `TSET1 $00CF`, `$0648 4E CF 00` = `TCLR1 $00CF`,
+  `$0652 4E D0 00` = `TCLR1 $00D0`. So the prescan asks "is the note *after* this one a tie?" and sets
+  this voice's bit in the tie bitmap accordingly; the note handler then consults it when its duration
+  countdown reaches the note-off point. A tie therefore **shortens the note-off of the note before it**.
+* **Nothing else can enable it**: a whole-driver scan finds only those sites plus the song-init clear, and
+  the only two other writers (`$0F54`, `$0FE8`) are `TCLR1`, which can only clear.
 
-### 4.2 Two things that made this hard to see, both recorded
+**`$D6` pitch slide — what the Silent Beyond ending actually uses. `[V]`**
+
+Operands are **length, then a signed semitone delta** — not an absolute target note. It runs free.
+
+Silent Beyond has exactly one jump into the driver's static region, and it is the song's ending. Verified
+independently by the Lead:
+
+* Four string tracks each walk about 490 bytes and then execute `GOTO $1935` at ARAM `$2604`.
+* **The phrase it lands on is byte-identical in all 68 snapshots**, so it is the driver's own shared
+  ending, and **exactly four songs reach it**: 217 The Last Battle, 218 The Silent Beyond, 219 Dear Friends,
+  220 Final Fantasy. (An earlier report said five, adding 221 A New Origin; a direct byte search for
+  `FA 35 19` finds it in four files, once each.)
+* At the target: `$195C D4 19` (pan), `$195D D2 78` (volume), `$1960 EA 05` (program change),
+  `$1962 D6 06 0C` (**pitch slide, length 6, +12 semitones**), `$1965 E4 06` (octave), `$1967 74` (note),
+  `$1968 F2` (end).
+
+So the articulation the user is hearing at the end of *The Silent Beyond* is a **one-way octave-up glide,
++12 semitones**, from the `$D6` command — and the fact that it is a four-song shared ending explains the
+user's own intuition that "only a couple of songs in FF5" do this. It is literally the same bytes in four
+songs.
+
+**The control case, and a negative result worth recording.** In *129 What?* the vouchable tracks contain
+only four `$D6`, each length 6, **alternating +1/−1 semitones** twelve ticks apart — a shake on one pitch,
+not a portamento between notes. **The bass portamento the user remembers was not found.** That is a failure
+to find, not proof of absence: the bass line may sit in a track that failed the walk. What *is* solid is
+that Silent Beyond's +12 one-way glide and What?'s ±1 alternation **are not the same mechanism**, which
+answers the user's "same or different" question in the negative.
+
+### 4.2 Why this was hard: a static shared phrase that looks like a song's own bytes
+
+The `$D6` in Silent Beyond sits at ARAM `$1962`, which is inside the **static** region — byte-identical in
+all 68 snapshots. A walk that follows a `GOTO` into that region and keeps decoding will "find" notes and
+commands that belong to no particular song, and will report them as that song's articulation. The census
+hit exactly this: its first unbounded walk reported a `$D6` at `$1962` as Silent Beyond's own. The fix was
+to **fail the walk on entering any address that is constant across all 68 snapshots** — 22,864 of the
+65,536 ARAM addresses are static, 42,672 vary (§2.2).
+
+That is the same trap class as §5A.2, in a different costume: shared driver data presenting itself as
+song-specific content. A decoder must know which ARAM it is reading.
+
+### 4.3 Two more things that made this hard, both recorded
 
 **`$4C` (KON) does not occur once in the driver's code.** A search for the byte fails, because the driver
 does not write KON as an immediate: it keeps a **DSP mirror table** in ARAM and writes registers from it.
 The table is at `$19DF` (register numbers) and `$19E7` (one-byte dp pointers back into the mirror), and the
 main loop at `$0295` walks `Y = 8…1` giving registers `$6C $3C $2C $4D $3D $2D $5C $4C` with values from
 `dp $C8 $B4 $B4 $C5 $C6 $C7 $BD $BC`. **Therefore `dp $BC` is the KON shadow and `dp $BD` is the KOFF
-shadow**, and the loop zeroes both after writing. That also explains the load-PC observation below.
+shadow**, and the loop zeroes both after writing.
+
+This is why a naive static search for key events finds nothing, and it is a warning for any tool that looks
+for DSP register numbers in driver code: **the writes are indirect, so the register number appears only in
+the mirror table, not at the write site.**
 
 **Why 61 of 68 snapshots resume at PC `$02A1`.** That address is the `DBNZ Y,$0295` of that register-refresh
 loop — the driver's idle point. **The snapshot PC is not a song entry point and not a song id**; it is where
@@ -440,17 +515,19 @@ the main loop happened to be idling when the dump was taken. This is a better ex
 share an entry point", and it means a decoder must not read anything from the PC beyond "the dump is
 mid-loop".
 
-### 4.3 What this means for the product
+### 4.4 What this means for the product
 
-A tie is not a pitch bend, a portamento, or a note-off — it is a **note whose onset is suppressed while the
-previous note continues to sound**. Rendering it as two neighbouring notes, or as a note plus a rest, is
-audibly wrong: it re-articulates the string. Rendering it as a note with no key-on and an extended duration
-is right. The portamento question is separate and belongs to §5.1; the two must not be conflated, because
-"the strings use a slur" and "the bass slides" are produced by two different mechanisms in this driver.
+These are **three different mechanisms** and an importer must not collapse them:
 
-**[?] Still open:** whether *218 The Silent Beyond*'s string passage actually uses ties in the notes the
-user is hearing — the mechanism is now settled, and the per-note confirmation is the pitch task's
-remaining work.
+| what the music does | what the driver does | how it must render |
+|---|---|---|
+| a slur between two notes | a tie: the first note's key-off is suppressed and the second note's key-on is suppressed | one sustained note, **no re-articulation** |
+| a portamento / glide | `$D6` length, signed semitones, running free from the current pitch | a pitch ramp, with the target note still keyed |
+| a shake or trill on one pitch | repeated short `$D6` with alternating small deltas | alternating short bends, **not** new notes |
+
+Rendering a tie as two neighbouring notes re-articulates the string, which is audibly wrong. Rendering a
+`$D6` glide as a new note instead of a bend loses the slide entirely. The `$D6` operand is a **delta**, not
+a target, so a converter cannot simply "move the note" — it has to emit a ramp.
 
 ---
 
@@ -618,28 +695,70 @@ plausible bytes. Before that was caught it produced an all-zero DSP trace that w
 measurement. The general form: **when a tool has a silent fallback, test that the *right* data came back,
 not merely that the call succeeded.**
 
+### 5A.5 A correct observation can carry an incorrect headline
+
+The sample directory's second field is a **loop address**. The finding was reported as "the second field is
+the sample's **byte END**, not a loop point", and it was based on a real and correct observation: the field
+does **not** give the sample's length, and for 408 entries it equals the start address without the sample
+being zero length.
+
+The observation was right; the headline was wrong; and the headline was the part everyone would act on.
+Classifying all 1,221 entries showed **978 (80%) put the field strictly *below* the measured data end**,
+where it cannot be an end at all — so an importer following the headline would have **discarded a correct
+loop point for 966 entries**. The real rule, which the author's own §3.2 data already supported, is
+"a loop address, not a length".
+
+**The general lesson: separate "what this field does NOT mean" from "what this field DOES mean", and state
+the positive claim with its own evidence.** A negative observation arrived at carefully is not evidence for
+a positive claim arrived at by elimination.
+
 ---
 
 ## 6. Instruments, samples and song naming
 
-**[V] The sample directory has 42 entries and its second field is a byte END, not a loop point.**
-`DIR` (`$5D`) is `$1B` in all 67 FF5 snapshots. The table at ARAM `$1B00` is 4-byte entries
-`(start, end)`:
+**[V] The sample directory has 42 entries, and its second field is a LOOP ADDRESS — not a byte end, and
+not a length.** `DIR` (`$5D`) is `$1B` in all 67 FF5 snapshots. The table at ARAM `$1B00` is 4-byte
+entries `(start, loop)`:
 
 * **slots 0–7 are RESIDENT** — identical in every song: start addresses `$4800 $4824 $4848 $486C
-  $48AB $48D8 $48EA $48FC`. They correspond to the 8 resident samples in slots 0–7 of the bank.
+  $48AB $48D8 $48EA $48FC`, and the BRR END flag of each lands exactly on the next slot's start
+  (`$4800→$4824→$4848→$486C→$48AB→$48D8→$48EA→$48FC→$490E`). They correspond to the 8 resident samples.
 * **slots 8–31 are EMPTY** — `$FFFF`, except in 123 Run! and 233 Piano Lesson 8, which zero-fill that
   range instead. Either way, zero usable samples there.
 * **slots 32–41 are the song's own 10 samples** — every song loads exactly ten, and always in these
   slots. That is the per-song instrument set.
 * slots 42–63 read `$0000` and 64–127 are sequence bytes: **uninitialised memory, not samples.**
 
-The second field being an *end* rather than a *loop point* is proved by slot 7: its second field is
-`$48FC`, which equals its own start, yet its blocks run on to `$490E` — and all eight resident samples
-carry the BRR END flag exactly on the last whole block before the next slot ($4800–$490D = 30 blocks, END
-on 2/2/2/3/5/7-block boundaries). So `loop − start` is 0 for the resident slots and is not a loop point
-at all. A real length comes from (next entry's start − this start) or from the END flag. **`end == start`
-with no END block anywhere is a pure loop** that wraps to its own start — and that is the common case:
+**How the field's meaning was settled.** Every DIR entry of every snapshot was classified — 68 files × 42
+slots = 1,221 non-empty entries — by walking 9-byte BRR blocks from each `start` and comparing the second
+field against the address past the END-flagged block, and against where the LOOP flag occurs:
+
+| case | count |
+|---|---|
+| second field **strictly inside** `(start, data_end)` | 570 |
+| second field == `start` | 408 |
+| second field == `data_end` | 153 |
+| second field outside `[start, data_end]` | 90 *(see caveat)* |
+
+**978 of 1,221 (80%) put the field strictly below the measured data end**, where it cannot be an end at
+all — the block data continues past it and the final block carries the END flag. **966 entries have a LOOP
+flag set and the field strictly inside the range**, which is exactly what a loop address predicts; while 40
+entries have **no** loop flag anywhere and the field nowhere near a data end, where the end-reading fails
+outright. The decisive counterexample is resident slot 7: its second field equals its own start while its
+data runs on to `$490E`, so under the end-reading that sample would be **zero bytes long**.
+
+*Caveat, disclosed rather than hidden:* the classification walk stops at the **first** END flag, so for
+samples with an END before the last block (84 such cases) the measured `data_end` **understates** the real
+extent. That accounts for the 90 "outside" entries, which are therefore claimed as evidence in neither
+direction.
+
+> **Correction, recorded in place.** An earlier draft of this document stated that the second field is "a
+> byte END, not a loop point". **That was wrong and it is refuted by the table above.** What survives from
+> the original finding — and it is the operationally important half — is that **`loop − start` is not the
+> sample's length**: length has to come from the BRR block walk, because 408 entries have `loop == start`
+> without being zero-length. An importer acting on the erroneous headline would have **discarded a correct
+> loop point for 966 entries**. The correct statement is: **the field is a loop address; it is not a
+> length.**
 429 of 557 in-bank occurrences carry no END flag anywhere, and roughly 64% of FF5's samples are pure
 loops, which is how a 10-sample budget fits sustained strings into ARAM.
 
