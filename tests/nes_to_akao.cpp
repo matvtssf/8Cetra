@@ -145,12 +145,17 @@ void ff1Tests() {
     checkEq(note->key, 53, "with the absolute key");
   }
   checkOpcode(converted, 0, 8, 0x84, "sq1 tie for the rest of the span");
-  // THE FF1 ENVELOPE'S ATTACK LEVEL, as `0xA3`: the model carries the RAW 0..15 level and this is the
+  // THE FF1 ENVELOPE'S ATTACK LEVEL, as `0xA8 Expression`: the model carries the RAW 0..15 level and this is the
   // ONE place it becomes AKAO's 0..127 — a level of 15 is 127. (Before, the model pre-scaled it and
   // this clamp collapsed every level above 1 to 127, so the curve had three values.)
-  checkOpcode(converted, 0, 3, 0xA3, "sq1 envelope attack level");
-  checkOpcode(converted, 0, 4, 0xA3, "sq1 envelope curve change 1");
-  checkOpcode(converted, 0, 5, 0xA3, "sq1 envelope curve change 2");
+  //
+  // `A8` RATHER THAN `A3`, and the driver's own files are the authority: they use `A8` on most tracks (values
+  // 16..66) while setting `A3 Volume` ONCE per track, because expression is the per-voice SCALE that a level over
+  // time belongs in (docs/11 44.8). These three assertions are the reason the change had to travel with them: it
+  // was attempted alone in 44.9, broke exactly here, and was reverted rather than left red.
+  checkOpcode(converted, 0, 3, 0xA8, "sq1 envelope attack level");
+  checkOpcode(converted, 0, 4, 0xA8, "sq1 envelope curve change 1");
+  checkOpcode(converted, 0, 5, 0xA8, "sq1 envelope curve change 2");
   if (const Event* attack = at(converted, 0, 3)) {
     checkEq(attack->operand, 127, "raw level 15 is full AKAO volume, scaled exactly once");
   }

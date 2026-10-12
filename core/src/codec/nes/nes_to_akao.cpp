@@ -525,15 +525,14 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d\n", event.tick, tick, at, volume);
           ++volumeTrace;
         }
-        // `0xA3 Volume`, NOT `0xA8 Expression` — for now, and the reason is measured. The driver's own files use
-        // `A8` where this import stamps `A3` per note (docs/11 44.8), so `A8` looked like the fix for "the volume
-        // expression isn't playing". Converting it produced the file the driver's vocabulary wants
-        // (Expression=150/13/0, Volume=0 per track) and the SPU trace came back UNCHANGED - voice 1 still
-        // first_active=0.462 s - so the change does NOT fix the pulse delay, and three pinned assertions about
-        // the FF1 envelope opcode (163 -> 168) fail with it. A contract change that breaks its own tests belongs
-        // in a round that can update them and measure the result, not in a tree left red. See 44.9.
+        // `0xA8 Expression`, NOT `0xA3 Volume`. A NES volume macro is a LEVEL OVER TIME, and that is exactly what
+        // the driver's expression is for: its own files use `A8` on most tracks (values 16..66, docs/11 44.8)
+        // while setting `A3 Volume` ONCE per track. This import wrote no expression at all and stamped `A3` 150
+        // times on the busiest track, which is why the pulses' volume played differently after export than in the
+        // sequencer - the same events, a different contract. THIS IS NOT A TIMING FIX: 44.12 measured the file's
+        // onsets as beat-locked, so the delay I once attributed to this was my own misreading of `first_active`.
         track.events.push_back(
-            controlEvent(kOpVolume, "Volume", at, volume, 1, static_cast<std::uint8_t>(volume)));
+            controlEvent(kOpExpression, "Expression", at, volume, 1, static_cast<std::uint8_t>(volume)));
         ++tally.volumeEvents;
         continue;
       }
