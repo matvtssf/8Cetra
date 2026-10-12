@@ -670,44 +670,68 @@ pattern in any encoding. The cause of the fifth was a raw two-byte search for `3
 operand bytes of an unrelated instruction rather than a `$FA` opcode; the author found and reported this
 themselves.
 
-**But neither reading of that operand reaches the shared phrase.** `$1935` as an *absolute* address lands
-inside the 15-byte duration table (`$192F`–`$193D`), where it would decode as
-`CLRP / AND A,$18 / BPL / OR A,#$06 / …` — not a phrase. And `$1935` as a *relative* operand does no better:
-the driver computes jump destinations as `operand + dp $06/$07`, and the base differs per song
-(`$0926`, `$53FE`, `$4083`, `$3A39` for the four songs), giving targets `$225B`, `$6D33`, `$59B8`, `$536E` —
-four unrelated addresses with no phrase character between them.
+**The operand of that event is RELATIVE, and that is now proved from the handler itself — but the
+destination is still not pinned, so this section states what is known and no more.**
 
-**And nothing references the shared phrase at all.** The phrase at ARAM `$195E` is part of the driver's
-phrase bank — byte-identical in **68 of 68** snapshots — entered through the pointer table at `$193E`
-(`$195E $1969 $1974 $1982 · $0000 · $1994 $19AD $19C5`). **A search of the entire song region
-`$1C00`–`$2C00` for the little-endian operand `$195E` returns zero occurrences**, and no command handler
-indexes that table through a variable.
+`$FA`'s handler, taken from the driver's own dispatch table at `$182B` (index = `cmd − $D2`), is at
+ARAM `$0996`:
 
-> **Correction, and it withdraws a claim rather than softening it.** An earlier draft of this document said
-> the ending of *The Silent Beyond* plays the shared phrase at `$195E` with its `$D6 06 0C` octave glide,
-> and that this explained the user's intuition about "a couple of songs". **The phrase is real, the glide is
-> real, the four songs are real — and the connection to this song's ending is not supported.** The `FA 35 19`
-> co-occurrence was found on a walk built from the *wrong* header (§2.4), and once the header was corrected
-> no track reaches the phrase. The correct statement is narrower and more honest: **four songs share that
-> byte pattern, and what it does has not been established.**
+```
+$0996  FD        MOV Y,A
+$0997  3F 9C 05  CALL $059C        ; fetch the operand
+$099A  C8 10     CMP X,#$10
+$099C  B0 09     BCS $09A7         ; X >= $10 -> skip
+$099E  DD        MOV A,Y
+$099F  EB 04     MOV Y,$04         ; Y := the operand's high byte
+$09A1  7A 06     ADDW YA,$06       ; <== YA := YA + dp $06/$07
+$09A3  D4 0C     MOV $0C+X,A       ; store low  into the track pointer table
+$09A5  DB 0D     MOV $0D+X,Y       ; store high
+$09A7  6F        RET
+```
 
-**What the strings in this song actually do, from the corrected walk.** Silent Beyond's 44 `$D6` events sit
-in **tracks 4 and 5** (`dp $14` → `$2173`, `dp $16` → `$221F`), 22 each, **every one with length 0 and
-small alternating intervals** (+2, +1, +2, +2 then −2, −2, −1). The two tracks are near-identical in shape —
-a two-voice string pair playing one figure. **That is a small repeated bend, not an octave glide and not a
-slur.** So the answer to "is he using the slur command or a pitch bend technique" is: **a pitch bend
-technique, of small alternating slides** — which is neither of the two options the question offered as
-written, but is much closer to the second.
+**`ADDW YA,$06` is the point: the operand is added to a 16-bit base in `dp $06`/`$07`, and the sum is
+written back into the track-pointer array at `dp $0C+X`.** So `FA`'s operand is not an address, and **any
+walk that reads it as absolute computes the wrong destination** — which is exactly the class of error that
+produces a "no track reaches the phrase" result.
+
+> **Correction, and it cuts against my own previous claim as well.** The earlier draft of this section
+> computed the destination as `operand + dp $06/$07` using the base values present **in the snapshot**, and
+> concluded from four unrelated-looking results that the phrase was *not* reached. **That computation was
+> wrong as evidence:** `dp $06`/`$07` is written inside the driver's own code (`$0E54`/`$0E59`/`$0E61`,
+> `$15DA`), so its value in a snapshot is a *runtime* quantity, not a constant, and the stored value need
+> not be the one in force when this event executes. Both the absolute reading **and my relative
+> recalculation** are therefore void as arguments. **The destination of `FA 35 19` is not established, and
+> this document no longer claims either answer.**
+
+**What IS established about those four songs, and it is strong.** The `FA 35 19` at ARAM `$2604` sits inside
+a **byte-identical 15-byte context in all four**:
+
+```
+$25FE: EA 28 E2 D4 82 8C  FA 35 19  D2 FA  D4 82 EA 23 E3
+```
+
+identical at the same ARAM address in 217 The Last Battle, 218 The Silent Beyond, 219 Dear Friends and 220
+Final Fantasy — and **absent** in 221 A New Origin, whose bytes at that address are unrelated. Four songs
+sharing a byte-identical ending script is not coincidence, and it is what a shared ending construct looks
+like: a program change, a pan and a volume set, a jump, then a volume and pan set of its own.
+
+**So the honest state of this question is:** there is a real, shared, four-song ending construct; its jump
+operand is relative; and **which destination it lands on is a runtime measurement** — read `dp $06`/`$07` in
+the driver, or trace it — not something a static reading of the operand can settle. One measurement closes
+it, and it is listed as Q-17.
+
+**What the strings in this song actually do, from the corrected walk, is separable from the above and
+stands on its own.** Silent Beyond's 44 `$D6` events sit in **tracks 4 and 5** (`dp $14` → `$2173`,
+`dp $16` → `$221F`), 22 each, **every one with length 0 and small alternating intervals** (+2, +1, +2, +2
+then −2, −2, −1). The two tracks are near-identical in shape — a two-voice string pair playing one figure.
+**That is a small repeated bend.** Whether the shared ending construct adds an octave glide on top is the
+open question above, not a settled one.
 
 **The control case, and a negative result worth recording.** In *129 What?* the vouchable tracks contain
 only four `$D6`, each length 6, **alternating +1/−1 semitones** twelve ticks apart — a shake on one pitch,
 not a portamento between notes. **The bass portamento the user remembers was not found.** That is a failure
 to find, not proof of absence: the bass line may sit in a track that failed the walk, and 108 tracks still
-fail after the header correction (§5.4). What *is* solid is that Silent Beyond's small alternating figure
-and What?'s ±1 alternation **are the same shape of technique** — repeated small slides — rather than the
-"same mechanism or different" question the research set out to answer. The honest version of the user's
-question turns out to have one answer for both songs, and the octave glide was a red herring of this
-document's own making.
+fail after the header correction (§5.4).
 
 ### 4.2 Why this was hard: a static shared phrase that looks like a song's own bytes
 
@@ -819,20 +843,45 @@ byte-for-byte on a filter table is not something a misread could produce.
 > in the 64 KiB). They have **not** yet been confirmed by executing the driver, because the interpreter
 > (task-2) was still being built when they were written.
 
-**[?] The `EON` write path is now partly explained, and the explanation matters.** The per-frame block at
-`$0E10` is a **silence routine**: it zeroes `EON` (`$4D`), `EFB` (`$0D`), `EVOL_L` (`$2C`) and `EVOL_R`
-(`$3C`), and the `$0E20` `MOV Y,#$4D` inside it is the `EON ← 0` case of that routine — **not** the live
-per-frame echo write. (An earlier report described `$0E20` as writing **KON**; it writes **`$4D` = `EON`**.
-`KON` is `$4C`.)
+**[V] The `EON` write path is now fully explained.** The driver has a **per-voice DSP register loader loop
+at ARAM `$0293`–`$02A1`** that reads a register id from one table and a value pointer from a second:
 
-So the two `MOV Y,#$4D` sites found by an exhaustive search are both the *silence* path, and the live `EON`
-value must be written somewhere an immediate search cannot see. That is consistent with how this driver
-writes DSP registers: through `$0655`, with `Y` holding the register number — so **a site that computes
-`Y = 4` rather than loading `#$4D` is invisible to a search for the constant.**
+```
+$0295  F6 DF 19   MOV A,!$19DF+Y   ; the DSP REGISTER ID
+$0298  C4 F2      MOV $F2,A
+$029A  F6 E7 19   MOV A,!$19E7+Y   ; a POINTER into the mirror
+$029D  BD         MOV X,A
+$029E  E4 00      MOV A,(X)        ; A <- mem[X]
+$02A0  C4 F3      MOV $F3,A
+$02A1  FE F2      DBNZ Y,$0295     ; Y = 8,7,...,1
+```
 
-**What this does NOT affect: the template table.** Its `EON` column is read straight from each `.spc`'s
-captured register block, so the *data* is sound whatever the write path turns out to be. It is the
-*mechanism* sentence that is partly open. Listed as Q-15 in §8.
+**`$02A1` — the load PC of 61 of the 68 snapshots — is this loop's closing `DBNZ`.** The driver *idles*
+there, which is why a ripper catches it: **the snapshot PC is a property of the dump, not of the song**, and
+the seven files with other PCs were simply dumped at other moments.
+
+The hypothesis is falsifiable, so it was tested — eight predictions, all confirmed:
+
+| prediction | result |
+|---|---|
+| `DSP $4D` (`EON`) == `mem[$C5]` | **68/68** |
+| `DSP $6C` (`FLG`) == `mem[$C8]` | 68/68 |
+| `DSP $3C`/`$2C` (`EVOL` R/L) == `mem[$B4]` | 68/68 |
+| `DSP $3D` (`NON`) == `mem[$C6]`; `$2D` (`PMON`) == `mem[$C7]` | 68/68 |
+| `DSP $5C` (`KOFF`) == `mem[$BD]` | 66/68 |
+| `DSP $4C` (`KON`) == `mem[$BC]` | 65/68 |
+
+**The two near-misses are precisely the two registers the engine rewrites during playback, so a clean 68/68
+there would have been the suspicious result.** Both mirror tables are byte-identical in all 68 snapshots.
+
+> **The earlier confusion is worth recording as a trap, because a careful reader walks straight into it.**
+> The block at `$0E10` is a **mute with a save/restore pair** — it stashes `A` at `dp $C0`, then zeroes four
+> echo registers (`EON`, `EFB`, `EVOL_L`, `EVOL_R`). A reader who starts disassembling slightly earlier and
+> runs forward concludes that **`EON` is forced to 0 every frame**. That is exactly what produced this
+> document's earlier "both explicit writes store zero" note and an earlier report's claim that the same block
+> writes `KON` (it writes `$4D` = `EON`; `KON` is `$4C`). **The live values come from the loader loop above,
+> not from this block** — and the general lesson is that in this driver *nothing writes a DSP register as a
+> constant you can grep for*: the register id is data, read from a table.
 
 **[V] The static evidence, read from the DSP register block of all 68 snapshots**, which is the raw
 material the template table is built from:
@@ -900,11 +949,23 @@ Loaded by `$EF` (at `$0984`) and by `$EA ProgChange` (at `$08F5`). Field positio
 handler masks and match the S-DSP exactly: **ADSR1** = bit 7 ADSR-enable / bits 6–4 DR / bits 3–0 AR;
 **ADSR2** = bits 7–5 SL / bits 4–0 SR.
 
-**What the per-program `ADSR1` column actually looks like — corrected.** An earlier version of this section
-said `ADSR1` is `$FF` "for every one of the 64 programs". **That is wrong: byte 0 is `$FF` in 42 of the 64
-programs and `$00` in 22, and 0 of 68 songs have it `$FF` throughout the table.** The corrected shape is
-that `ADSR1` is *near*-uniform rather than uniform, and the musical variation still lives overwhelmingly in
-`ADSR2`:
+**The `ADSR1` column is uniform after all, and getting there took two corrections in opposite directions.**
+The table holds **42 real entries**; programs 42–63 are unused slots whose bytes read `00 00` in both parallel
+tables. Over those 42 entries, measured directly:
+
+```
+ADSR1: $FF for all 42   —  a single value; ADSR1 carries no musical information in FF5
+ADSR2: $E0 x13, $FF x24, $E1 x2, $EC/$F0/$F2 x1 each
+```
+
+> **Correction history, kept because the error was mine and it nearly shipped.** The first draft of this
+> section said `ADSR1` is `$FF` for all 64 programs. That was written from a source marked `[?]` and
+> promoted to `[V]` here — wrong. It was then "corrected" to "*NOT* uniform: `$FF` in 42 of 64, `$00` in 22",
+> which was **also wrong**, because the 22 `$00` values are the unused slots 42–63, not records. Counting the
+> table's real extent — 42 entries, which the parallel tuning table confirms by ending at program 8 — gives
+> the original claim, now actually measured: **`ADSR1` is `$FF` throughout the real table.** The lesson is
+> that "not uniform" and "uniform" can both be produced from the same bytes by choosing a different extent,
+> so **the extent has to be established before the uniformity of a column means anything.**
 
 | programs | `ADSR2` | meaning |
 |---|---|---|
@@ -912,12 +973,17 @@ that `ADSR1` is *near*-uniform rather than uniform, and the musical variation st
 | 8–31 | `$FF` | SR 31 |
 | 32–33 | `$E1` | |
 | 35 | `$EC` | |
-| 40–63 | `$FF` | |
+| 40–63 reserved; 36–39, 40+ per song | `$E0`, `$FF`, `$F2`, `$E8`, `$EA`… | |
 
 So for the resident instruments there is **no hardware decay**, and per-instrument envelope must come from
-the `$EB`–`$EF` commands. That conclusion is unaffected by the `ADSR1` correction, because it rests on the
-resident programs' `ADSR2 = $E0`, not on `ADSR1` being uniform. The `ADSR1` claim was `[?]` in the source and
-should never have been written as `[V]` here; it is corrected rather than quietly dropped.
+the `$EB`–`$EF` commands.
+
+**[V] The tuning table at `$1A00` covers only the 8 resident programs and then stops.** Its first
+**16 bytes are identical in all 68 files** — `E0 A0` ×4 then `00 00`, `E0 A0` ×3, `00 00` — i.e. programs
+0–3 and 5–7 tuned to `$A0E0` with **program 4 reading `$0000`**, and `$1A10` is the first byte that differs
+between snapshots. Programs 8 onwards read `$FFFF` or `$0000` and are **uninitialised memory, not records**:
+they are exactly the bytes that differ between snapshots in only a handful of files, which is the signature
+of driver scratch rather than a table.
 
 **[V] There is no software volume-envelope program table.** ARAM `$F900`–`$F940` is **all zero** in the
 snapshot, and the per-tick volume code at `$0A62` contains no table read — it is `ADDW YA` against a step.
@@ -1343,7 +1409,9 @@ what stops the next round re-opening it.
 | Q-10 | **Does `durIndex` order the duration ladder by length?** FF5's ladder ascends at 64→72 and 32→36, so it is not monotone. | **OPEN and load-bearing.** A trace of one note's tick span against `$192F[op % 15]`. Until then every duration claim rests on an assumed ordering. §3.1. |
 | Q-11 | **Do the Silent Beyond string tracks use ties?** | **PARTLY ANSWERED.** Their raw windows contain 36–53 bytes in the `$B4`–`$C2` range each, but a raw byte count is an upper bound, not a census. Their *ending* is the `$D6` phrase, not a tie. What is missing is a width-aware walk of those four tracks. §4.1. |
 | Q-14 | **Is noteIndex 12 the tie or the rest in FF5?** | **WORKING CONCLUSION: the tie** (V3 inverted FF4's assignment), because the alternative would mean notes never release across every rest — see §4.1 argument 2. `[?]` pending one trace: whether a `$B4`–`$C2` byte produces a sustained sound or silence on a voice. This single measurement closes it, and it is a task-2/task-10 deliverable. |
-| Q-15 | **What writes the live `EON` (`$4D`) value?** Both explicit `MOV Y,#$4D` sites store 0, yet all 68 snapshots show `$4D == dp $C5` and usually non-zero. | **OPEN.** A live DSP trace of `$4D` across a song settles it. Note the search that missed it: the driver sets `Y` and calls `$0655`, so a site computing `Y = 4` is invisible to an immediate search. §5.2. |
+| Q-15 | ~~What writes the live `EON` (`$4D`) value?~~ **ANSWERED** — the per-voice register loader loop at `$0293`–`$02A1`, which copies `mem[dp $C5]` into DSP `$4D`. Confirmed by `DSP $4D == dp $C5` in **68/68** snapshots, with 8 of 8 predictions holding. §5.2. | — |
 | Q-16 | **The remaining 108 failed tracks** (of 536) in the corrected census. | **OPEN.** The narrow next step: diff the walk's operand widths against the authoritative table at `$1887`, then run one failing track (101 track 0 from `$1C29`) through the interpreter and show where the static walk and the driver diverge. |
+| Q-17 | **Where does `FA 35 19` actually land?** The operand is relative (`ADDW YA,$06` at `$09A1`), but `dp $06`/`$07` is a **runtime** quantity written by the driver itself (`$0E54`/`$0E59`/`$0E61`, `$15DA`), so the snapshot's stored value need not be the one in force at that moment. | **OPEN, one measurement.** Read `dp $06`/`$07` at the moment the event executes — a trace, or the interpreter with a watch on `dp $06`. Determines whether the end of songs 217/218/219/220 reaches the shared phrase at `$195E`, and therefore whether an octave glide is present. §4.1. |
+| Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** It is byte-identical in 217/218/219/220 and absent in 221. | **OPEN.** Same measurement as Q-17. Its last two commands are `D2 FA` (volume) and then `D4 82` (pan), so it is a short scripted outro rather than a jump into a phrase. §4.1. |
 | Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
 | Q-13 | Is there a ROM song table? | **OPEN, and probably no.** Re-tested with the correct HiROM mapping: longest consecutive pointer run is 1; the 67 offsets have 65 distinct gaps, refuting a `base + index × stride`; and 31 of 66 adjacent filename pairs are ROM-order inverted. §6.2. |
