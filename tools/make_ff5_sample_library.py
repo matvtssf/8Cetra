@@ -502,11 +502,30 @@ if os.path.exists(INSTRUMENTS):
 # The proof used here is the sample's own content hash where the old entry has one; where it does not, the
 # name is left behind rather than moved, and the count of what was carried is reported so the cost is
 # visible instead of silent.
+# THE KEY MUST SURVIVE THE LOOP-FLAG RELOCATION ABOVE, and a content hash does not.
+#
+# This is a regression I introduced myself: relocating the loop flag changes bytes, so it changes the sha1
+# of every relocated row -- 24 of the 25 looped ones. Names were carried by content hash, so they silently
+# stopped matching and sample_library.json fell from 40 names to 16. The user's own instruments.json was
+# untouched (it still holds all 40) because this script no longer writes it, which is the only reason the
+# damage was recoverable.
+#
+# The identity used now is (romAddress, lengthBytes): both are properties of WHERE THE SAMPLE LIVES, and
+# neither can be affected by flipping a flag bit. `previous_by_hash` is kept as a FALLBACK for an entry that
+# has no address, so nothing that matched before stops matching.
+previous_by_addr = {}
 previous_by_hash = {}
 for _k, _v in previous.items():
-    _h = _v.get("contentHash") if isinstance(_v, dict) else None
-    _n = _v.get("name") if isinstance(_v, dict) else None
-    if _h and _n and not str(_n).startswith(("Sample ", "Instrument ", "Boot ", "Resident ")):
+    if not isinstance(_v, dict):
+        continue
+    _h = _v.get("contentHash")
+    _n = _v.get("name")
+    if not _n or str(_n).startswith(("Sample ", "Instrument ", "Boot ", "Resident ")):
+        continue
+    _a, _l = _v.get("romAddress"), _v.get("lengthBytes")
+    if _a is not None and _l is not None:
+        previous_by_addr[(int(_a), int(_l))] = str(_n)
+    if _h:
         previous_by_hash[str(_h)] = str(_n)
 existing_names = {}
 if os.path.exists(NAMES):
@@ -518,7 +537,13 @@ carried = 0
 for m in manifest:
     m["name"] = ""
 for m in manifest:
-    # FIRST the content-hash match, which is a proof the recording is the same one the name was given to.
+    # FIRST the address, which the loop-flag relocation cannot change -- see the note above.
+    by_addr = previous_by_addr.get((m["romAddress"], m["lengthBytes"]))
+    if by_addr:
+        m["name"] = by_addr
+        carried += 1
+        continue
+    # THEN the content hash, as a fallback for an entry carrying no address.
     by_hash = previous_by_hash.get(m["sha1Prefix"])
     if by_hash:
         m["name"] = by_hash
