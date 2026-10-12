@@ -5535,17 +5535,29 @@ Two things follow, and they are the whole of the remaining work:
    the player does with them is: `min(loopPoint)` .. end of sequence (`player.cpp:457-511`), one wrap for
    every track (`player.cpp:2445-2447`). So tracks 2/3 play their 192 ticks once per 768-tick window instead
    of four times at their own rate.
-2. **The fix belongs in the landing, not in the renderer.** If each track's endless cycle is emitted with the
-   number of plays that fills the song's SHARED cycle, the single window becomes correct — and so does the
-   export, the MML (`]N` per track, which is the user's own question) and the notation, with no change to the
-   audio path. The shared cycle is the LCM of the per-track cycle lengths, **in time** (FF2's tempo is
-   per channel, so ticks are not comparable across tracks; Chocobo's are all endless and the Main Theme's
-   windows start at different ticks — 48 vs 72), capped so a pathological pair cannot blow the timeline up,
-   with the cap tallied. For Chocobo the ratios are 4 : 45 : 30 over a 1080-NES-tick cycle.
-3. A test must pin it: FF2 Chocobo's hub tally/model should carry those play counts, and the player's
-   expanded timeline should show the short tracks repeating inside one song cycle. `tests/playback_window.cpp`
-   renders PCM through the real Player, so it can assert the repetitions are audible rather than merely
-   present in the model.
+2. **The fix belongs in the landing, not in the renderer. IMPLEMENTED 2026-10-11** in `nes_to_akao.cpp`:
+   after every track has landed, the codec collects the endless cycles (each track's `LoopStart` tick to
+   its `LoopForever` tick), takes the **LCM** of their lengths as the song's shared window (capped at 16x
+   the longest, so coprime cycles cannot ask for an unusable timeline — the cap is tallied), and writes each
+   track's repeats into its `0xC9` operand. `0xC9 N` is exactly "the driver repeats the body N times", so
+   the model, the player's expansion, the exported PSF, the notation and the MML all agree with the
+   hardware, with **no change to the render path**. Verified on the real ROM:
+
+   | song | cycles (master ticks) | `C9` operands before | after |
+   |---|---|---|---|
+   | FF2 song 3, Chocobo | 768 / 192 / 192 | 1 / 1 / 1 | **1 / 4 / 4** |
+   | FF2 song 4, Main Theme | 3072 / 3072 / 3072 | 1 / 1 / 1 | 1 / 1 / 1 (unchanged) |
+
+   The export says so in its own notes: *"the NES channels loop independently, so each endless track
+   carries the repeats that fill the song's shared window (768 master ticks, the least common multiple of
+   the cycle lengths): 2 track(s) repeat inside it"*. The MML for Chocobo's tracks 2 and 3 now reads `]4`
+   instead of `]1` — the user's question answered in the text they were reading.
+3. **Pinned by a test.** `tests/nes_to_akao.cpp`'s `sharedWindowTests` builds two endless tracks (768 and
+   192 ticks) and asserts the operands are 1 and 4, the tally counts the filled track, the diagnostic names
+   the window, and that a SINGLE endless track is left at one pass. The falsification is on the shipped
+   path rather than in the abstract: the same export produced `count 1` on Chocobo's tracks 2/3 before this
+   change and `count 4` after it. `nes_to_akao`: 98 checks, 0 failures; `ctest` 55/55; zero warnings.
+
 
 
 

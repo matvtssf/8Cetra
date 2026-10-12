@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace akseq::codec::nes {
 namespace {
@@ -234,11 +235,24 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         "volume macros");
   }
 
+  // THE ENDLESS CYCLES, COLLECTED SO THE SHARED WINDOW CAN BE COMPUTED ONCE. A NES channel loops on its
+  // own; the transport loops the whole song at one window, so a track whose cycle is a fraction of that
+  // window needs its `0xC9` operand FILLED with the repeats that fit — see `the shared window` after the
+  // track loop, which is where the counts are decided and where the reason is written out.
+  struct EndlessCycle {
+    std::size_t track = 0;
+    std::size_t event = 0;   // the LoopUntil that closes it, filled in after every track has landed
+    std::int32_t length = 0; // master ticks, LoopStart to the close
+  };
+  std::vector<EndlessCycle> endlessCycles;
+
   for (std::size_t trackIndex = 0; trackIndex < nesSequence.tracks.size(); ++trackIndex) {
     const Track& source = nesSequence.tracks[trackIndex];
     Track& track = target.tracks[trackIndex];
     const bool percussion = source.voiceKind == VoiceKind::Percussion;
     int volumeTrace = 0;
+    // The tick this track's cycle opens at, so its length can be measured when it closes.
+    std::int32_t loopStartTick = -1;
     track.events.clear();
     track.loops = false;
     track.loopPoint = 0;
@@ -513,6 +527,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       if (event.category == Category::Loop && mnemonic == "LoopStart") {
         track.events.push_back(controlEvent(kOpLoopStart, "LoopStart", tick, 0, 0));
         track.loops = true;
+        loopStartTick = tick;
         // THE BODY'S FIRST EVENT, NOT THE LoopStart ITSELF. The player pairs a loop by looking up the
         // first event at or after `loopPoint` in the EXPANDED timeline (player.cpp), and the expansion
         // CONSUMES the 0xC8 rather than emitting it — so pointing at the 0xC8 found nothing, left the
@@ -532,27 +547,21 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         continue;
       }
       if (event.category == Category::Jump && mnemonic == "LoopForever") {
-        // AN UNBOUNDED NES LOOP BECOMES ONE PASS, NOT 256. `0xC9 00` is AKAO's "256 passes" (the
-        // format's own counter convention, which `timeline_expand` correctly implements), and emitting it
-        // for a song's endless cycle made the expanded timeline 256 times too long: measured on FF2 song 4,
-        // 3,144 ticks became ~800,000 - a 157-minute transport and a piano roll bleeding off screen.
-        // ONE pass is what an imported song wants: the transport repeats it from `loopPoint`/`loopEnd`, and
-        // the exported PSF loops on its own declared window.
+        // ONE PASS IS THE PLACEHOLDER; THE COUNT IS DECIDED AFTER EVERY TRACK HAS LANDED. `0xC9 00` is
+        // AKAO's "256 passes" (the format's own counter convention, which `timeline_expand` implements),
+        // and emitting it for a song's endless cycle made the expanded timeline 256 times too long:
+        // measured on FF2 song 4, 3,144 ticks became ~800,000 — a 157-minute transport. But one pass for
+        // EVERY track is the other error, and it is the one the user heard on FF2's Chocobo: the NES
+        // channels loop at their own rates, so a track whose cycle is a quarter of the song's window is
+        // silent for three quarters of every pass. The post-pass below fills each track's operand with the
+        // repeats that fit the shared window; this line keeps a valid `0xC9 1` for the single-track case.
         track.events.push_back(controlEvent(kOpLoopUntil, "LoopUntil", tick, 1, 1, 1));
         track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
         ++tally.loopUntils;
         ++tally.infiniteLoopsAs256;
-        // THE SENTENCE AND THE BYTE SAID DIFFERENT THINGS, and the sentence was the wrong one. It read
-        // "became a 256-pass AKAO loop (0xC9 with operand 0)" while the line above writes operand **1**:
-        // the two designs were tried, the 256-pass one was measured and rejected (the paragraph above),
-        // and only the message kept the old wording. It mattered because this is what a reader consults
-        // when the MML says `]1` and the source loops forever — the user's own question on FF2's Chocobo
-        // ("is it misinterpreting a loop number in the mml?"). The answer is in the bytes: one pass, and
-        // the play count the transport repeats it with is `loopPoint`/`loopEnd`, not the operand.
-        tally.losses.push_back(
-            "an unbounded NES loop is written as ONE pass (0xC9 operand 1) with the loop point and end "
-            "recorded, so the transport repeats it; a real driver would play the body once and fall "
-            "through to End, which is the AKAO encoding docs/39 6.3 prescribes");
+        if (loopStartTick >= 0 && tick > loopStartTick) {
+          endlessCycles.push_back({trackIndex, track.events.size() - 1, tick - loopStartTick});
+        }
         continue;
       }
       if (event.category == Category::Loop && mnemonic == "LoopBreak") {
@@ -618,6 +627,77 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     target.noteCount += static_cast<std::size_t>(std::count_if(
         track.events.begin(), track.events.end(),
         [](const Event& e) { return e.category == Category::Note; }));
+  }
+
+  // =============================================================================================
+  // THE SHARED LOOP WINDOW, AND WHY EVERY ENDLESS TRACK NEEDS A COUNT
+  // =============================================================================================
+  //
+  // The NES loops every channel INDEPENDENTLY. Our transport loops the whole song at ONE window -
+  // `min(loopPoint)` to the end of the sequence (`player.cpp`) - and wraps the render there. With one pass
+  // per track, a channel whose cycle is a fraction of that window sounds once per window instead of at its
+  // own rate. MEASURED on FF2 Chocobo in the USA prototype ROM (`scratch/nes/ff2_song3_walk.py`, pointed
+  // at the same bank image the import decodes): its three channels cycle at 768, 192 and 192 master ticks,
+  // so tracks 2 and 3 were held to one pass per 768-tick window instead of four - the user's "a problem
+  // with the sequence looping in track 2 and 3", and the reason their MML showed `]1` on every track.
+  //
+  // `0xC9`'s operand is exactly the remedy: it is how many times the DRIVER repeats the body. Filling it
+  // with `window / cycle` makes the model, the player's expansion, the exported PSF, the notation and the
+  // MML's `]N` all agree with the hardware. The window is the LEAST COMMON MULTIPLE of the cycle lengths -
+  // the first tick at which every channel is back where it started, which is also the only tick where a
+  // single-window loop can be phase-correct.
+  //
+  // THE LCM IS CAPPED, because two coprime cycles (1001 and 1000) would ask for a timeline thousands of
+  // passes long. When the cap bites, every track keeps one pass - the old behaviour - and the loss is
+  // recorded rather than hidden, since that song is now known to be beyond what one window can express.
+  if (endlessCycles.size() >= 2) {
+    constexpr std::int64_t kMaxEndlessWindowFactor = 16;
+    std::int64_t window = 0;
+    for (const EndlessCycle& cycle : endlessCycles) {
+      window = std::max<std::int64_t>(window, std::max(cycle.length, 0));
+    }
+    const std::int64_t cap = window * kMaxEndlessWindowFactor;
+    bool capped = false;
+    for (const EndlessCycle& cycle : endlessCycles) {
+      if (cycle.length <= 0) continue;
+      const std::int64_t next = std::lcm<std::int64_t>(window, cycle.length);
+      if (next > cap || next <= 0) {
+        capped = true;
+        break;
+      }
+      window = next;
+    }
+    if (capped) {
+      window = 0;
+      for (const EndlessCycle& cycle : endlessCycles) {
+        window = std::max<std::int64_t>(window, std::max(cycle.length, 0));
+      }
+    }
+    int filled = 0;
+    for (const EndlessCycle& cycle : endlessCycles) {
+      if (cycle.track >= target.tracks.size()) continue;
+      std::vector<Event>& events = target.tracks[cycle.track].events;
+      if (cycle.event >= events.size()) continue;
+      const std::int64_t playsNow =
+          cycle.length > 0 ? std::clamp<std::int64_t>(window / cycle.length, 1, 255) : 1;
+      Event& loop = events[cycle.event];
+      loop.operand = static_cast<std::int32_t>(playsNow);
+      loop.raw[0] = static_cast<std::uint8_t>(playsNow);
+      if (playsNow > 1) ++filled;
+    }
+    if (filled > 0) {
+      target.diagnostics.push_back(
+          "the NES channels loop independently, so each endless track carries the repeats that fill the "
+          "song's shared window (" + std::to_string(window) +
+          " master ticks, the least common multiple of the cycle lengths): " + std::to_string(filled) +
+          " track(s) repeat inside it, which is what the transport's single loop window needs");
+      tally.endlessLoopsFilled = filled;
+    }
+    if (capped) {
+      tally.losses.push_back(
+          "the endless cycles share no small common window, so every track was left with one pass and the "
+          "transport loops the longest one; a target with a per-track loop would not need this collapse");
+    }
   }
 
   return out;

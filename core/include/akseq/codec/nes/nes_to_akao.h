@@ -109,6 +109,11 @@ struct NesTargetTally {
   // `NesTargetOptions::legatoMode`, and ZERO — with a loss entry — when it does not: the number to
   // read first when a song's notes come out 2 ticks short.
   int legatoTracks = 0;
+  // HOW MANY ENDLESS TRACKS HAD THEIR `0xC9` OPERAND FILLED with the repeats that fit the song's shared
+  // loop window. The NES loops each channel independently and the transport loops the song at one window,
+  // so a track whose cycle is a fraction of that window needs its count raised or it sounds once per pass
+  // (FF2 Chocobo: 4). Zero means every endless track already filled the window.
+  int endlessLoopsFilled = 0;
   int percussionNotes = 0;
   int foldedStateEvents = 0;    // NES writes whose effect the articulation/bank absorbs
   int ticksNotRepresentable = 0;

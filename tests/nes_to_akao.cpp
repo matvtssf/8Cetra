@@ -386,6 +386,86 @@ void ff3Tests() {
   checkEq(converted.tally.notes, 5, "tally: five notes across the voices");
 }
 
+// EVERY ENDLESS TRACK CARRIES THE REPEATS THAT FILL THE SONG'S SHARED LOOP WINDOW.
+//
+// The user's report on FF2's Chocobo: "a problem with the sequence looping in track 2 and 3 ... in our MML
+// it only shows a ]1 so it only loops once". The NES loops every channel INDEPENDENTLY (the ROM walk in
+// scratch/nes/ff2_song3_walk.py measures Chocobo's cycles at 768, 192 and 192 master ticks), while the
+// transport loops the whole song at ONE window — so a track whose cycle is a quarter of that window must
+// repeat four times inside it, or it sounds once per pass and then sits silent. Measured on the real song:
+// operand 1 on the long track and 4 on the two short ones, i.e. the MML now reads `]1` and `]4`.
+//
+// The fixture is hand-built for the reason this file's other fixtures are: the check fails for exactly one
+// cause — the count not being filled — and nothing about a ROM has to be present for it to run.
+void sharedWindowTests() {
+  std::printf(" shared loop window\n");
+  akseq::codec::akao::Sequence landed;
+  landed.driver = SourceDriver::Nes;
+  for (const std::int32_t cycle : {768, 192}) {
+    akseq::codec::akao::Track track;
+    // THE LoopStart COMES FIRST, as the hub lands it: it is placed when the walk reaches the cycle's
+    // destination, which is the body's own first byte, so it precedes the body rather than following it.
+    Event start;
+    start.opcode = 0xC8;
+    start.category = Category::Loop;
+    start.mnemonic = "LoopStart";
+    start.tick = 0;
+    track.events.push_back(start);
+
+    Event note;
+    note.opcode = 0x02;
+    note.category = Category::Note;
+    note.key = 60;
+    note.tick = 0;
+    note.deltaTime = cycle;
+    note.duration = cycle;
+    track.events.push_back(note);
+
+    Event close;
+    close.opcode = 0xFE;
+    close.category = Category::Jump;
+    close.mnemonic = "LoopForever";
+    close.tick = cycle;
+    close.target = 0;  // the LoopStart's index
+    track.events.push_back(close);
+    landed.tracks.push_back(track);
+  }
+
+  const NesTargetSong converted = nesToAkao(landed);
+  std::vector<int> plays;
+  for (const auto& track : converted.sequence.tracks) {
+    for (const Event& event : track.events) {
+      if (event.opcode == 0xC9) plays.push_back(event.operand);
+    }
+  }
+  if (plays.size() != 2) {
+    check(false, "both endless tracks emit a closing LoopUntil (0xC9)");
+    return;
+  }
+  checkEq(plays[0], 1, "the longest cycle keeps a single pass");
+  checkEq(plays[1], 4, "a quarter-length cycle repeats four times in the shared window");
+  checkEq(converted.tally.endlessLoopsFilled, 1, "tally: one track needed filling");
+  bool saysWindow = false;
+  for (const std::string& note : converted.sequence.diagnostics) {
+    if (note.find("shared window") != std::string::npos && note.find("768") != std::string::npos) {
+      saysWindow = true;
+    }
+  }
+  check(saysWindow, "and the diagnostic names the window it filled them to");
+  // A SINGLE ENDLESS TRACK IS LEFT ALONE: its cycle IS the window, so there is nothing to fill and the
+  // pre-existing behaviour (one pass, the transport repeats it) stands.
+  akseq::codec::akao::Sequence single;
+  single.driver = SourceDriver::Nes;
+  single.tracks.push_back(landed.tracks[1]);
+  const NesTargetSong one = nesToAkao(single);
+  int singlePlays = -1;
+  for (const Event& event : one.sequence.tracks[0].events) {
+    if (event.opcode == 0xC9) singlePlays = event.operand;
+  }
+  checkEq(singlePlays, 1, "one endless track needs no fill: its own cycle is the window");
+  checkEq(one.tally.endlessLoopsFilled, 0, "and nothing is tallied as filled");
+}
+
 void guardTests() {
   std::printf(" guard\n");
   // Converting an AKAO sequence with this codec must not touch it.
@@ -513,6 +593,7 @@ int main() {
   ff1Tests();
   ff3Tests();
   noLegatoTests();
+  sharedWindowTests();
   loopBreakTests();
   guardTests();
   std::printf("nes_to_akao: %d checks, %d failures\n", g_checks, g_failures);
