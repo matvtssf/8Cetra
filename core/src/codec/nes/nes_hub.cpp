@@ -1130,6 +1130,20 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
     }
     out.noiseEnvelope = winner;
     out.noiseSpanTicks = most;
+    // THE MID-SONG ADSR LOSS, MEASURED. A single articulation carries one envelope, so the ones this
+    // channel switched to and away from mid-song are dropped - the winner's shape is applied to the whole
+    // track. That is the "mid-song ADSR" item on the standing list, and this reports how much of the
+    // song is affected (the note time NOT spent in the winning envelope) so the size is known before a
+    // per-envelope articulation scheme is built.
+    if (envelopeSpanTicks.size() > 1) {
+      std::int32_t total = 0;
+      for (const auto& [index, span] : envelopeSpanTicks) {
+        (void)index;
+        total += span;
+      }
+      out.envelopesSeen = static_cast<int>(envelopeSpanTicks.size());
+      out.envelopeLossTicks = total - most;
+    }
   }
 }
 

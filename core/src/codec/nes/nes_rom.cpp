@@ -326,6 +326,9 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
   // the BPM (nes_hub.cpp, `$E0-$EF`), and the hub's master tick is one NES tick (docs/39 §1), i.e. a
   // sixteenth of a beat at the sequence's own PPQN. The fit is against the driver's curve, and its
   // residual is reported rather than hidden.
+  // Carried from the ADSR fit below: the noise channel's mid-song envelope loss, attached to the target
+  // sequence once it exists (`hub` is const).
+  std::string midSongAdsrNote;
   if (hub.noiseEnvelope >= 0 && hub.noiseEnvelope < static_cast<int>(envelopes.size()) &&
       hub.noiseSpanTicks > 0) {
     int bpm = 0;
@@ -349,10 +352,30 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
     const std::size_t slot = static_cast<std::size_t>(NesVoiceIndex::Noise);
     out.voiceAdsrFields[slot] = fitted.fields;
     out.voiceAdsrMiss[slot] = fitted.missSeconds;
+    // THE MID-SONG ADSR LOSS, REPORTED. One articulation carries one envelope, so the fit above is made
+    // against the envelope the noise channel spends the MOST time in - and every note it spent in a
+    // different one gets that shape instead of its own. This is the "mid-song ADSR" item on the standing
+    // list, and the numbers here say how much of the song that is, so the cost of the single-articulation
+    // model is visible rather than assumed away.
+    if (hub.envelopeLossTicks > 0) {
+      const double lossSeconds = static_cast<double>(hub.envelopeLossTicks) * tickSeconds;
+      char detail[320];
+      std::snprintf(detail, sizeof(detail),
+                    "mid-song ADSR: the noise channel selects %d FF3 envelopes over the song, but an "
+                    "articulation carries one - the fitted shape is envelope %d's, and %.3f s of note "
+                    "time (over %.1f%% of the channel) belongs to a different envelope and gets the "
+                    "wrong fade",
+                    hub.envelopesSeen, hub.noiseEnvelope, lossSeconds,
+                    hub.envelopeLossTicks * 100.0 /
+                        static_cast<double>(hub.envelopeLossTicks + hub.noiseSpanTicks));
+      // `hub` is const, so the note is carried to the target sequence below rather than attached here.
+      midSongAdsrNote = detail;
+    }
   }
   NesTargetSong target = nesToAkao(hub.sequence);
   out.targetTally = target.tally;
   out.sequence = std::move(target.sequence);
+  if (!midSongAdsrNote.empty()) out.sequence.diagnostics.push_back(midSongAdsrNote);
   out.ok = true;
   return out;
 }

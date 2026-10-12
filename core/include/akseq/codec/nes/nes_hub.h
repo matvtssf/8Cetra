@@ -102,6 +102,12 @@ struct NesHubSong {
   // envelope command of its own, so its fields are always -1/0. See `adsrForFf3Envelope` (nes_ff3.h).
   int noiseEnvelope = -1;
   std::int32_t noiseSpanTicks = 0;
+  // THE MID-SONG ADSR LOSS. One articulation carries one envelope, so when a channel selects several
+  // `$F5-$F7` envelopes over the song only the winner's shape survives - and every note the channel spent
+  // in a different one gets the wrong fade. `envelopesSeen` is how many it selected, `envelopeLossTicks`
+  // the note time that is NOT covered by the winning envelope (so 0 means the choice was free).
+  int envelopesSeen = 0;
+  std::int32_t envelopeLossTicks = 0;
 };
 
 // Land a decoded FF1 song in the document model. Never fails: the decoder has already rejected the
