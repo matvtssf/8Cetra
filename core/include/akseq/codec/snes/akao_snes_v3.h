@@ -368,8 +368,23 @@ struct Ff5Song {
 struct Ff5Probe {
   bool isFf5 = false;
   bool looksLikeFf4Header = false;   // eight in-range pointers at ARAM $2000
-  int zeroPagePointersInSongArea = 0;  // of the eight at dp $0C+2t
-  int minimumPointerGap = 0;         // the shift test; 0 when fewer than two pointers
+  int zeroPagePointersInSongArea = 0;  // of the eight at dp $0C+2t, duplicates included
+  int minimumPointerGap = 0;         // over ALL non-zero pointers; 0 when fewer than two
+  // THE SAME GAP OVER DISTINCT IN-REGION POINTERS, and it is a DIFFERENT MEASUREMENT from the one
+  // above — which is the whole reason it exists. An UNUSED track slot repeats a neighbour's pointer,
+  // so a duplicate makes the all-pointers gap 0 while the live tracks are perfectly spaced. A zero
+  // gap is therefore the NORMAL encoding of an inactive track, not the "one stream read at several
+  // offsets" pattern the shift test exists to catch.
+  //
+  // Measured over all 68 fixtures: the all-pointers rule rejected 10 REAL songs this way — 109
+  // Requiem, 112 Good Night!, 125 The Ancient Library, 132 Music Box, and Piano Lessons 1-5 — every
+  // one of which has 1-4 duplicates and distinct gaps of 17-119. The rejected cluster's signature is
+  // gaps of 1, 2, 3, 4 with NO duplicates. 127 Musica Machina is the other false rejection: all eight
+  // pointers distinct and in-region with gaps [19,15,151,126,16,13,70], so its 13 is a real track
+  // spacing and the old threshold of 16 was simply too tight.
+  int minimumDistinctPointerGap = 0;
+  int distinctPointersInSongArea = 0;
+  int duplicatePointers = 0;
   std::string reason;
 };
 

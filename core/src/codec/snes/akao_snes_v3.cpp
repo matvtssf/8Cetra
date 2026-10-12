@@ -441,12 +441,48 @@ Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept {
     p.minimumPointerGap = minGap;
   }
 
-  // THE DISCRIMINATOR. The zero-page array must be populated and well spaced. The shift test's
-  // threshold is deliberately loose (16 bytes) because it only has to separate "eight separate
-  // stream starts" from "one stream read at eight offsets", and the observed values are 119 for
-  // the real array against 2, 1, 3, 4 for the rejected cluster.
+  // THE SAME MEASUREMENT OVER DISTINCT IN-REGION POINTERS, which is a different question and the one
+  // that actually separates the two shapes. See the field's comment in the header for the corpus
+  // measurements; in short: a duplicate pointer is an INACTIVE track, not a shift, and requiring the
+  // all-pointers gap to be large rejected ten real songs plus 127 Musica Machina.
+  {
+    std::vector<std::uint16_t> distinct;
+    for (int t = 0; t < kFf5TrackCount; ++t) {
+      const std::uint16_t v =
+          rd16(spc.aram, kFf5TrackPointerDp + 2u * static_cast<std::uint32_t>(t));
+      if (inSongRegion(v)) distinct.push_back(v);
+    }
+    std::sort(distinct.begin(), distinct.end());
+    distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+    p.distinctPointersInSongArea = static_cast<int>(distinct.size());
+    p.duplicatePointers = p.zeroPagePointersInSongArea - p.distinctPointersInSongArea;
+    if (distinct.size() >= 2) {
+      int minGap = 0x7FFFFFFF;
+      for (std::size_t i = 1; i < distinct.size(); ++i) {
+        minGap = std::min<int>(minGap, distinct[i] - distinct[i - 1]);
+      }
+      p.minimumDistinctPointerGap = minGap;
+    }
+  }
+
+  // THE DISCRIMINATOR.
+  //
+  // Two clauses, both corrected against the corpus after the original pair rejected 11 real songs.
+  //
+  //   * AT LEAST TWO DISTINCT in-region pointers. The original demanded SIX of the eight land
+  //     in-region, but an unused slot points wherever it was last left -- often into the sample area
+  //     -- so a song with three to five active tracks was refused. 112 Good Night!, 132 Music Box and
+  //     Piano Lessons 1-5 were all rejected for having too FEW tracks rather than the wrong shape.
+  //     The genuinely bogus file (ff6FierceBattle_ff5.spc) has ALL EIGHT pointers zero, which this
+  //     still refuses.
+  //
+  //   * THE SHIFT TEST OVER DISTINCT POINTERS, threshold 8. The test exists to separate "eight
+  //     separate stream starts" from "one stream read at eight offsets", and the observed values are
+  //     13-151 for real arrays against 1, 2, 3, 4 for that rejected cluster. It is measured on
+  //     DISTINCT pointers because a duplicate is an inactive track, not a shift. Distinct-gap 8 still
+  //     excludes the 1-4 cluster with a clear margin, and admits 127 Musica Machina's genuine 13.
   const bool zeroPageShaped =
-      p.zeroPagePointersInSongArea >= 6 && (ptrs.size() < 2 || p.minimumPointerGap >= 16);
+      p.distinctPointersInSongArea >= 2 && p.minimumDistinctPointerGap >= 8;
   p.isFf5 = zeroPageShaped;
   if (p.isFf5) {
     p.reason = "zero-page track array present and well spaced";

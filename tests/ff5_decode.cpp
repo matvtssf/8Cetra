@@ -236,6 +236,87 @@ void runSong(const std::string& dir, const Expected& want, bool printDigests) {
 
 }  // namespace
 
+// ---------------------------------------------------------------------------------------------
+// THE PROBE OVER THE WHOLE CORPUS — the check that would have caught eleven rejected songs.
+//
+// The discriminator in `probeFf5Spc` originally demanded six of the eight zero-page pointers land in
+// the sequence region AND that the minimum gap over ALL non-zero pointers be at least 16. Both
+// clauses were wrong, and each was wrong for a different reason:
+//
+//   * a DUPLICATE pointer is how an inactive track slot is encoded, so it makes the all-pointers gap
+//     0 while the live tracks are perfectly spaced. Ten real songs were refused for this;
+//   * 127 Musica Machina has all eight pointers distinct and in-region with gaps [19,15,151,126,16,
+//     13,70], so its 13 is a real track spacing and the threshold of 16 was simply too tight.
+//
+// The fix measures the gap over DISTINCT in-region pointers, and this test names the songs so a
+// regression says WHICH song broke rather than just a count. It also pins the one file that must
+// STAY rejected: `ff6FierceBattle_ff5.spc` has all eight pointers zero, which is genuinely not FF5.
+//
+// A test that only counted "how many were accepted" would pass if the wrong eleven were accepted, so
+// the rejected set is named too.
+void runProbeCensus(const std::string& dir) {
+  using namespace akseq::codec::snes;
+  std::printf("\n=== probeFf5Spc over the whole fixture corpus ===\n");
+
+  // Songs the probe must ACCEPT. Each was rejected by the old rule for a measured reason.
+  const char* kMustAccept[] = {
+      "109 Requiem.spc",            // 1 duplicate, distinct gap 33
+      "112 Good Night!.spc",        // 2 duplicates, distinct gap 17
+      "125 The Ancient Library.spc",// 1 duplicate, distinct gap 63
+      "127 Musica Machina.spc",     // no duplicates, distinct gap 13 -> the threshold-16 false rejection
+      "132 Music Box.spc",          // 4 duplicates, distinct gap 119
+      "226 Piano Lesson 1.spc",     // 2 duplicates
+      "230 Piano Lesson 5.spc",     // 1 duplicate, distinct gap 17
+      "218 The Silent Beyond.spc",
+      "101 Ahead on our Way.spc",
+  };
+  // The one file that must STAY rejected: every zero-page pointer is zero.
+  const char* kMustReject[] = {"ff6FierceBattle_ff5.spc"};
+
+  for (const char* name : kMustAccept) {
+    bool ok = false;
+    const auto bytes = readFile(dir + "/" + name, &ok);
+    if (!ok) {
+      std::printf("  SKIP  %s (fixture absent)\n", name);
+      continue;
+    }
+    auto spc = loadSpc(bytes);
+    if (!spc.ok()) {
+      check(false, std::string("loads: ") + name);
+      continue;
+    }
+    const Ff5Probe p = probeFf5Spc(*spc);
+    check(p.isFf5, std::string("probe accepts ") + name);
+    if (!p.isFf5) {
+      std::printf("        in-region %d distinct %d dup %d minGap %d minDistinctGap %d reason=%s\n",
+                  p.zeroPagePointersInSongArea, p.distinctPointersInSongArea, p.duplicatePointers,
+                  p.minimumPointerGap, p.minimumDistinctPointerGap, p.reason.c_str());
+    }
+    // And it must actually DECODE, which is the consequence the probe exists to gate.
+    auto song = decodeFf5SpcSong(bytes);
+    check(song.ok(), std::string("decodes: ") + name);
+    if (song.ok()) {
+      check(song->noteCount > 0, std::string("produces notes: ") + name);
+    }
+  }
+
+  for (const char* name : kMustReject) {
+    bool ok = false;
+    const auto bytes = readFile(dir + "/" + name, &ok);
+    if (!ok) {
+      std::printf("  SKIP  %s (fixture absent)\n", name);
+      continue;
+    }
+    auto spc = loadSpc(bytes);
+    if (!spc.ok()) continue;
+    const Ff5Probe p = probeFf5Spc(*spc);
+    check(!p.isFf5, std::string("probe REJECTS ") + name +
+                        " (all eight zero-page pointers are zero: genuinely not FF5)");
+    auto song = decodeFf5SpcSong(bytes);
+    check(!song.ok(), std::string("decode refuses ") + name);
+  }
+}
+
 int main(int argc, char** argv) {
   using namespace akseq::codec::snes;
   bool printDigests = false;
@@ -268,6 +349,8 @@ int main(int argc, char** argv) {
   for (const auto& s : kSongs) {
     runSong(dir, s, printDigests);
   }
+
+  runProbeCensus(dir);
 
   std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

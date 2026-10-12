@@ -2254,6 +2254,87 @@ therefore come from the ROM's own table, not from the `101`–`233` filename pre
 docs/41-nes-song-names.md records the general form of this trap for the NES games (album order is not ROM
 order, and a listing must never drive a picker's ordering); it applies unchanged here.
 
+#### 6.1.2 The `$EA` operand census, and a claimed desync that could not be reproduced
+
+```
+$EA operands seen                    : 863
+  resolving to a PRESENT slot        : 862  (99.88%)
+  NOT resolving                      : 1    (0.12%)
+  distinct bad values                : [(42, 1)]
+tracks stopped on an unresolved jump : 394
+```
+
+**This is the strongest single confirmation of §6.1.1's `program == slot` answer**, because it is a
+different method reaching the same place: the driver's code says the operand is stored unchanged, and the
+corpus says 99.88% of operands name a slot that actually exists. An arbitrary or offset mapping could not do
+that.
+
+> **[?] And it contradicts a cause stated elsewhere in the tree, so both readings are recorded.** The
+> instrument-mapping module carries a comment saying *"the decoder's raw walker desyncs on some tracks …
+> the corpus shows values like 138, 160, 209, 242, 244."* **No cluster in that range appears in the operands
+> this walk reaches**, and the single failure is 42. Either:
+>
+> * **the decoder reaches operands this walk does not** — which would mean it is reading bytes from outside
+>   the track, and that IS a real decoder defect worth fixing in the decoder rather than filtering at the
+>   mapping layer; or
+> * that comment was written from a sample rather than a corpus scan, and its stated cause needs replacing.
+>
+> **The filter itself is correct either way** — excluding non-instrument operands from a modal's row list is
+> right regardless of the cause. **Only the stated reason is in question, and a wrong stated cause is the
+> expensive part**, because it sends whoever debugs the desync next to the wrong place. Filed for the module's
+> author to re-measure; the number above is what the corpus shows.
+
+**[V] And 394 of the corpus's tracks stop on an unresolved jump** — most tracks, not the "3 of 8 on song
+101" figure that first described it. This is Q-17's wall: the `$FA`/`$F9` operand is relative to the base in
+`dp $06`/`$07`, and **solving for a base that makes every jump target land inside its own song yields ZERO
+valid bases across 8 songs** (66 distinct `dp $06/$07` values over 68 snapshots). **So most tracks are
+truncated at their first jump, and a consumer must read `stoppedOnUnresolvedJump` rather than assume a
+complete walk.**
+
+**[V] An FF5 sequence's `$EA` program number IS the sample directory slot. No arithmetic, no mapping
+table.** Established two independent ways:
+
+* **From the driver.** The dispatcher at ARAM `$0588` decodes as `SBC A,#$D2 / ASL A / MOV Y,A /
+  MOV A,$182C+Y / PUSH A / MOV A,$182B+Y / PUSH A / … / MOV A,$1887+Y`, so handler **low** bytes are at
+  `$182B+2i` and **high** at `$182C+2i` (`i = opcode − $D2`). `$EA`'s handler is `$08F5`, whose first
+  instruction is `MOV $5D+X,A` — the operand is stored **unchanged** as this track's sample number. **No
+  arithmetic sits between operand and `SRCN`.**
+* **From the corpus, which is what actually settles it.** **704 `$EA` operands across 36 songs; 698 are in
+  an addressable slot and all 698 resolve to a LOADED sample (698/698); 697 of 704 are in 32–41.** If the
+  mapping were arbitrary, operands would land on empty slots — and **slots 8–31 are loaded in 0 of 67
+  songs.**
+
+**So the "32" is a property of the DATA, not of the arithmetic:** the game loads its per-song instruments
+into slots 32–41 and the sequence names those slots directly. **Every song populates exactly
+`{0..7} ∪ {32..41}`** in the 64-entry tables, and that set *is* the evidence for the offset.
+
+> **[V] And a self-correction worth keeping, because the failure mode is silent.** An earlier read of the
+> dispatch table used `low = base + 2i, high = base + 2i + 1`, which takes the **next** entry's low byte as
+> **this** entry's high byte. That produces a table with alternating valid and invalid rows and very nearly
+> shipped as *"the `$08F5` handler belongs to `$FB`"*. **The base is named by the code itself: `$182B`.**
+
+**[C] Two off-by-two items in the driver reference from the research round, both now corrected there:**
+
+* the per-track sample array is at **`dp $5C + 2t`**, not `$5D+X`. Measured: `$5C+t` reads
+  `0,4,8,12,16,20,24,28` while `$5D+2t` reads `33,34,34,34,34,34,34,34`. So the write is `MOV $5C+X,A`
+  with `X = track × 2`.
+* the handler-table base is **`$182B`/`$182C`**, not the pair previously written.
+
+**[V] And the tuning table's slot 4 is a real anomaly, not noise.** It reads `$0000` in **all 67** songs
+while its neighbours read `$A0E0`. It is **not averaged away**: `ff5TuningSemitones(0)` returns **unity**
+rather than `log2(0)`, the byte order is pinned (`$A0E0` = −2.264 semitones), and a test fails if a
+byte-order flip would produce +8.15. **The meaning of the `$0000` remains unexplained**, and the module
+carries it as such.
+
+### 6.2 Song identity
+
+**[V] The filenames are a soundtrack order, not ROM ids, and the load-time `A` register is not a song id.**
+Across the 67 FF5 snapshots the `A` register takes only 43 distinct values, and four songs each share
+`A = $01`, four share `A = $02`, and four share `A = $80`. Any table of the form "song N is title T" must
+therefore come from the ROM's own table, not from the `101`–`233` filename prefixes and not from `A`.
+docs/41-nes-song-names.md records the general form of this trap for the NES games (album order is not ROM
+order, and a listing must never drive a picker's ordering); it applies unchanged here.
+
 **[V] Each song's sequence data IS in the ROM and IS unique per song.** The 48 bytes at ARAM `$1C00`
 match exactly one ROM location in 67 of 67 snapshots, and the song data spans ROM `0x05E5EA`–`0x10C802`.
 The chunk delta for ARAM `$1C00`–`$20FF` is `ROM = 0x5C9EA + addr` (verified at `$1C00`, `$1D00`,
