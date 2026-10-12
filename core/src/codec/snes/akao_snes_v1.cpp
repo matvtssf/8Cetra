@@ -922,9 +922,10 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // is what this picks; the residual is recorded as a loss rather than hidden, because FF7's 0xB4 rate
       // is one byte and no code lands on 4.28 Hz. docs/32 carries the loss in its schema.
       const std::uint8_t code = ff7VibratoCodeForFf4Rate(args[1]);
-      // args[0] is delay in FF4 driver ticks (at 214.6 Hz, measured in docs/24 and docs/32).
+      // args[0] is delay in video frames (at 60.0988 Hz, measured via Mesen MCP trace on $0400 countdown).
       // Convert to FF7 sequence ticks at current BPM (0.8 * bpm ticks/sec):
-      const double delaySeconds = static_cast<double>(args[0]) / 214.6;
+      constexpr double kSnesFps = 60.0988;
+      const double delaySeconds = static_cast<double>(args[0]) / kSnesFps;
       const double bpm = currentBpm_ > 0.0 ? currentBpm_ : 100.0;
       const int delayTicks = std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255);
       const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShapeUnipolar};
