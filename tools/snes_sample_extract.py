@@ -504,14 +504,33 @@ class FF5Profile(SnesGameProfile):
                     continue
                 loop_base = self.SAMPLE_DIR + 4 * slot
                 loop_field = aram[loop_base + 2] | (aram[loop_base + 3] << 8)
-                # SKIP THE DELIMITER. The directory names the delimiter's address; the audio starts
-                # nine bytes later. See `_ff5_sample_length`.
+                # SKIP THE DELIMITER, THEN STOP AT THE END FLAG.
+                #
+                # Two separate corrections, and the second is the one that made every sample wrong:
+                #
+                #   * the directory names the DELIMITER's address (9 bytes of `02 00*8`), and the audio
+                #     starts nine bytes later;
+                #   * the sample ENDS AT ITS END FLAG, not at the next slot's start. Using the gap
+                #     between directory entries as the length ran PAST the audio into whatever follows
+                #     — padding, alignment, or the next sample's own data. Measured on song 218: the
+                #     END-walk is exactly 9 bytes shorter than the extent for the resident eight and for
+                #     slots 32/33/35/41 (i.e. the extent was right up to the delimiter), but it is
+                #     3672, 3042 and 6462 bytes SHORTER for slots 36, 39 and 40 — and those three are
+                #     precisely the samples that came out with thousands of frames of silence on the end
+                #     and with openings identical to another slot's. This is what VGMTrans does: it
+                #     walks BRR blocks from the directory's address to the END flag.
                 data_start = start
                 if aram[start:start + 9] == self.SAMPLE_DELIMITER:
                     data_start = start + 9
-                data = bytes(aram[data_start:start + length])
+                end = data_start
+                while end + 9 <= min(data_start + length, 0x10000):
+                    end += 9
+                    if aram[end - 9] & 1:  # END flag on the block just consumed
+                        break
+                data = bytes(aram[data_start:end])
                 if not data:
                     continue
+                length = len(data)
                 key = (slot, start)
                 rec = pooled.get(key)
                 if rec is None:
@@ -606,15 +625,17 @@ class FF5Profile(SnesGameProfile):
             else:
                 rendered = pcm * repeats
 
-            # TRAILING SILENCE, NOT REPETITION. Played once, the resident percussion samples are 16 to
-            # 96 PCM frames — half a millisecond to three milliseconds — which is a click the ear may
-            # not register at all. Padding with silence makes them audible as a hit AND keeps the
-            # sample's own audio exactly as long as it really is, which repeating cannot do. The
-            # padding is a separate recorded field so a reader can always tell the two apart.
-            AUDIBLE_MIN = 3200  # 100 ms at 32 kHz: enough to register as a sound
+            # A SHORT SILENT TAIL, DELIBERATELY SHORT. The resident percussion samples are 16 to 96
+            # real PCM frames — half a millisecond to three — and a WAV that brief can be missed
+            # entirely when clicking quickly down the list. But padding them to 100 ms made the file
+            # 2% audio and 98% silence, which is worse than useless: the row's own numbers then
+            # describe the padding rather than the sound, and an autocorrelation of the file reports
+            # the padding's period instead of the sample's. 12 ms is enough for the click to register
+            # and small enough that the audio still dominates its own file.
+            AUDIBLE_TAIL = 384  # 12 ms at 32 kHz
             silence_pcm = 0
-            if len(rendered) < AUDIBLE_MIN:
-                silence_pcm = AUDIBLE_MIN - len(rendered)
+            if len(rendered) < AUDIBLE_TAIL:
+                silence_pcm = AUDIBLE_TAIL - len(rendered)
                 rendered = rendered + [0] * silence_pcm
 
             # A short fade at the very end so the audition does not close on a click.
