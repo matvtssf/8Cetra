@@ -5828,3 +5828,30 @@ THE EDIT THIS NAMES, for the next round (three lines, but they touch the cycle c
 UNTIL THEN the symptom is understood but not fixed: a song whose channels start at different points before their
 loop has no single-window representation, and the honest output for it is one pass per track rather than a
 12-tick drift.
+
+### 44.6 THE PULSE DELAY AND THE MISSING VOLUME EXPRESSION, MEASURED (FF2 CHOOBOO EXPORT)
+
+The user, after the loop fix: *"well it's certainly not fixed yet. The triangle plays properly, but the pulses go
+out of sync because of some delay. Their reverb do not play in the PSF, and the volume expression isn't playing
+either."* Three symptoms, one channel. The PSF-SPU MCP on the exported f2s3.psf (self-contained, no library:
+
+    akao=True  writes=825  seconds=12.0
+    register totals: VOLL 95, VOLR 95, PITCH 71, KEYON_LO 36, ADSR1 33, ADSR2 30
+    voice 0  first_active=0.1595 s   nonzero_envelope=245   pitch_writes=31
+    voice 2  first_active=0.2429 s   nonzero_envelope=628   pitch_writes=14
+    voice 1  first_active=0.4620 s   nonzero_envelope= 18   pitch_writes= 5
+
+**Voice 1 is the outlier by every measure**: it starts 0.30 s after voice 0, and it has 18 envelope snapshots
+against 245 and 628 - a channel with almost no volume movement. That is "the pulses go out of sync because of
+some delay" and "the volume expression isn't playing", in numbers. The triangle (the voice with the most envelope
+activity) is the one the user says plays properly.
+
+NEXT PROBES, in this order (each is one MCP call):
+1. Which TRACK each voice belongs to: compare the export's per-track ProgramChange operands with the voices that
+   light up, so "voice 1" can be named as pulse 1, pulse 2 or the triangle rather than guessed.
+2. Whether the late voice carries the volume events at all: count that track's  xA3 Volume /  xA8 Expression
+   events in psfinfo --disasm against the triangle's. The 0.30 s delay and the absent expression may be the
+   same defect - a channel whose control events were dropped or attributed to another track.
+3. The reverb claim, which the register totals cannot answer: the SPU's reverb configuration is NOT in the voice
+   register mirror, so "their reverb does not play" needs the reverb registers (delay/depth/feedback) read
+   directly, or the audible tail measured after a note stops on each voice.
