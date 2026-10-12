@@ -2341,8 +2341,11 @@ void MainWindow::buildUi() {
         // "the application isn't persisting with the divider settings", and it is also why the track list
         // stayed hidden — the sanitised 5% was then restored on the next launch.
         //
-        // A pane with no pixels is not a size to remember; require every one of the three to be real.
-        if (sizes[0] <= 0 || sizes[1] <= 0 || sizes[2] <= 0) return;
+        // NON-ZERO WAS STILL NOT ENOUGH: a PLAYING transport produced `sizes[0] == 1` (not zero, so the first
+        // guard passed), which clamps to the 5% minimum just the same. A layout is only worth remembering if
+        // every pane has the room this file gives it: the arrangement its own pixel floor, the rack its 74,
+        // and the middle something at all.
+        if (sizes[0] < akseq::config::kMinArrangementHeightPx || sizes[1] <= 0 || sizes[2] < 74) return;
         const int total = verticalSplit_->height();
         storedDividerPercent_ = std::clamp(sizes[0] * 100 / total,
                                            akseq::config::kMinDividerPercent,
@@ -8134,15 +8137,18 @@ std::pair<std::int32_t, std::int32_t> MainWindow::contentNoteRange() const {
   return {first, last};
 }
 
-// THE PROGRAM IN FORCE AT THE PLAYHEAD on a track: the last 0xA1 at or before the playhead, falling back to
-// the Player's own live program. A track changes instrument mid-song, so "the track's instrument" is a
-// question with a time in it.
+// THE PROGRAM IN FORCE AT THE PLAYHEAD on a track: the last 0xA1 at or before the playhead. A track changes
+// instrument mid-song, so "the track's instrument" is a question with a time in it.
+//
+// THE SCORE'S OWN 0xA1 COMES FIRST AND THE PLAYER IS THE FALLBACK - NOT THE OTHER WAY ROUND, WHICH IS WHAT IT
+// WAS. `soundingProgramOfTrack` answers in the BANK's program space; the score's 0xA1 carries the space the
+// IMPORT wrote and the manifests are keyed in (the FF4 SAMPLE ID, the NES channel's program). For FF4's Main
+// Theme the row for track 4 went from the score's id 4 ("strings") to the player's 42, which FF4SNES/names.json
+// does not contain, so the lookup missed and the FF7 catalogue named the row "Sine Wave Mid" - the user's *"it
+// did show the FF4 instrument manifest. Then it hit play. And poof, it turned into FF7's"*, and then *"FF1's
+// isn't working"*. Both imports fail the same way for the same reason: at load there is no player, so the scan
+// was used and every row was right until the transport started.
 int MainWindow::programAtPlayhead(std::size_t track) const {
-  if (playback_.isPlaying()) {
-    if (const akseq::play::Player* player = playback_.player(); player != nullptr) {
-      return player->soundingProgramOfTrack(track);
-    }
-  }
   const akseq::codec::akao::Sequence& s = hasExpandedSeq_ ? expandedSeq_ : seq_;
   if (track < s.tracks.size()) {
     int program = -1;
@@ -8150,10 +8156,21 @@ int MainWindow::programAtPlayhead(std::size_t track) const {
       if (e.tick > playheadTick_) break;
       if (e.opcode == 0xA1 && e.category == akseq::codec::akao::Category::Control) program = e.operand;
     }
-    if (program >= 0) return program;
+    if (program >= 0) {
+      if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+        std::fprintf(stderr, "  program: track %zu from the score = %d (manifest space)\n", track + 1,
+                     program);
+      }
+      return program;
+    }
   }
   if (const akseq::play::Player* player = playback_.player(); player != nullptr) {
-    return player->soundingProgramOfTrack(track);
+    const int live = player->soundingProgramOfTrack(track);
+    if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+      std::fprintf(stderr, "  program: track %zu from the PLAYER = %d (the score has no 0xA1 yet)\n",
+                   track + 1, live);
+    }
+    return live;
   }
   return 0;
 }
@@ -8182,6 +8199,16 @@ void MainWindow::pushTrackInstrumentNames() {
     // FF4 sample gets FF4's word for it (phh, hsnare, hkick) and a mapped FF7 program gets the FF7
     // catalogue's. `bankWasOverridden()` is exactly that switch: Replace hands the Player the FF4 bank,
     // Map leaves the FF7 bank in place (the import report says "soundbank left as the FF7 bank").
+    //
+    // THE TRACE IS HERE BECAUSE THE ROWS CHANGED ON PLAY. The user: *"I imported FF4's main theme, clicked
+    // replace and it did show the FF4 instrument manifest. Then it hit play. And poof, it turned into
+    // FF7's."* All three inputs to the decision above can change under a running transport, and this line
+    // says which one did: `AKSEQ_NAMES_TRACE=1`.
+    if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+      std::fprintf(stderr, "names: track %zu program %d ff4names %zu overridden %d driver %s\n", i + 1,
+                   program, ff4InstrumentNames_.size(), playback_.bankWasOverridden() ? 1 : 0,
+                   driverId_.c_str());
+    }
     if (!ff4InstrumentNames_.empty() && playback_.bankWasOverridden() && program >= 0) {
       int sampleId = program;
       for (const auto& [id, mappedProgram] : rememberedSnesMapping_) {
