@@ -450,7 +450,15 @@ class MainWindow : public QMainWindow {
   // the same reason they do: a `.spc` is reachable only through a file dialog and the Open modal,
   // neither of which a script can drive. A `.spc` is ONE song with no index to choose, so this is one
   // call and it goes through the SAME `openSpc` a user's clicks call.
-  bool openSpc(const std::filesystem::path& spcPath, QString* error = nullptr);
+  // `label` NAMES THE SONG WHEN IT IS NOT THE FILE. An FF5 ROM song is chosen from a generated table and
+  // has no `.spc` of its own, so the caller synthesises the image and passes the song's title here;
+  // without it the title bar and Song Info would show the ROM's filename for all 67 songs.
+  bool openSpc(const std::filesystem::path& spcPath, QString* error = nullptr,
+               const QString& label = {});
+  // THE BYTE-LEVEL ENTRY the two callers share: `openSpc` reads the file and delegates here, and the FF5
+  // ROM route synthesises the image in memory and calls this directly. One implementation, so a fix in the
+  // FF5 import cannot reach one route and miss the other.
+  bool openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error, const QString& label = {});
 
   // WHAT THE LAST FF5 IMPORT ACTUALLY LOADED, as printable lines.
   //

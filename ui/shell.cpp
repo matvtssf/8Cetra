@@ -6422,7 +6422,8 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   }
 }
 
-bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
+bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error,
+                         const QString& label) {
   // ---- READ THE SNAPSHOT -------------------------------------------------------------------------
   //
   // A `.spc` is not a ROM and does not go through any ROM path. It is the SPC700's own 64 KiB of ARAM
@@ -6430,6 +6431,10 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
   // and (for FF5) the sample directory are all already at the addresses the hardware used (docs/44 §1).
   // There is nothing to unpack and nothing to index: ONE FILE IS ONE SONG, which is why this entry point
   // takes no song number.
+  //
+  // `label` NAMES THE SONG WHEN IT IS NOT THE FILE. An FF5 ROM song is chosen from a generated table and
+  // has no `.spc` of its own, so the caller synthesises the image and passes the song's title here. Without
+  // it the title bar and Song Info would show the ROM's filename for all 67 songs.
   std::vector<std::uint8_t> bytes;
   {
     std::ifstream in(spcPath, std::ios::binary);
@@ -6439,7 +6444,19 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
     }
     bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
+  if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
 
+  return openSpcBytes(bytes, error, label);
+}
+
+// THE BYTE-LEVEL ENTRY, so a song that has no `.spc` file of its own can still go through the ONE FF5
+// path. `openSpc` reads the file and delegates here; the FF5 ROM route synthesises the image in memory
+// and calls this directly. THE FIRST ATTEMPT WROTE A TEMPORARY FILE instead, which failed with "cannot
+// write the temporary snapshot" -- an unnecessary dependency on a writable directory, and a second code
+// path that could drift. There is no file involved now.
+bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
+                              const QString& label) {
+  if (!label.isEmpty()) songDisplayTitle_ = label.toStdString();
   auto loaded = akseq::codec::snes::loadSpc(bytes);
   if (!loaded.ok()) {
     if (error) {
@@ -6465,7 +6482,7 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
   if (!ff5.isFf5 && !ff5.looksLikeFf4Header) {
     if (error) {
       *error = QStringLiteral("%1 does not look like an FF4 or FF5 sound snapshot (%2)")
-                   .arg(QString::fromStdString(spcPath.filename().string()),
+                   .arg(label.isEmpty() ? QStringLiteral("this image") : label,
                         QString::fromStdString(ff5.reason));
     }
     return false;
@@ -6484,7 +6501,7 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
       *error = QStringLiteral(
                    "%1 is an FF4 snapshot. FF4 music opens from its ROM on this card; a single .spc has "
                    "no song table, so the song cannot be identified yet.")
-                   .arg(QString::fromStdString(spcPath.filename().string()));
+                   .arg(label.isEmpty() ? QStringLiteral("this image") : label);
     }
     return false;
   }
@@ -6507,9 +6524,11 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
   //
   // The name is written to `songPath_` in the same "[file] title" shape an FF4 import uses, so the title
   // bar, the export dialog's suggested filename and the Song Info row all read the same way regardless of
-  // which game the song came from. `Ff5Song::title` comes from the snapshot's own 32-byte title field.
+  // which game the song came from. `Ff5Song::title` comes from the snapshot's own 32-byte title field --
+  // which for a song synthesised FROM THE ROM is the title the table supplied, so the ROM route needs no
+  // special case here.
   songPath_ = QStringLiteral("[%1] %2")
-                  .arg(QString::fromStdString(spcPath.stem().string()))
+                  .arg(label.isEmpty() ? QString::fromStdString(song.title) : label)
                   .arg(QString::fromStdString(song.title));
 
   // ---- THE INSTRUMENT MAPPING MODAL, THE SAME STEP FF4 GETS ----------------------------------------
@@ -6620,7 +6639,12 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
     }
   }
 
-  if (!suppressModals_ && !mappingSource.sourcePrograms.empty()) {
+  // A NON-INTERACTIVE OPEN MUST NOT RAISE THE MODAL. `snesAutoMap_` is set by `openSnesSongForCheck`,
+  // which is what `--snes-song` calls with `autoMap = true` -- "stop asking, use your best guess". The FF4
+  // path honours it; this one did not, so a scripted FF5 import opened a BLOCKING dialog and the run
+  // appeared to hang with no import. That is the reported symptom, and it is a defect in the check path
+  // rather than in the modal itself: a user's click leaves `snesAutoMap_` false and still gets asked.
+  if (!suppressModals_ && !snesAutoMap_ && !mappingSource.sourcePrograms.empty()) {
     std::vector<int> ids(mappingSource.sourcePrograms.begin(), mappingSource.sourcePrograms.end());
     // THE SOURCE COLUMN AUDITIONS THE FF5 SAMPLES THEMSELVES. Built from the snapshot's own ARAM, which
     // is where the bank module reads them from — see its note on why the ROM base does not apply to the
@@ -7182,48 +7206,46 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   activeSnesSongIndex_ = songIndex;
   const auto& snesEntry = snesSongs_[songIndex];
 
-  // ---- AN FF5 ROM SONG, WHICH GOES THROUGH ITS OWN DECODER ----------------------------------------
+  // ---- AN FF5 ROM SONG, WHICH ROUTES THROUGH THE `.spc` PATH ---------------------------------------
   //
-  // FF5's songs are not FF4's: different driver, different note encoding, different effect set. The
-  // index here is into the generated table rather than the ROM's catalogue, which is why the mode flag
-  // exists. The decode is checked BEFORE anything is loaded, so a song that cannot be reproduced from
-  // the ROM alone fails with an explanation instead of opening as something wrong -- see
-  // akhao_snes_v3_rom.h for why 20 of the 67 decode today and the rest do not.
+  // Reported from use: "music opened with the ROM is still not triggering the map modal and the music is
+  // not importing". BOTH were my fault, and the cause was that this branch was a SECOND, HAND-ROLLED load
+  // path that returned early:
+  //
+  //   * `return true` sat BEFORE the mapping modal, so the modal was never reached -- the whole point of
+  //     deliverable 4;
+  //   * it also skipped the per-import resets, the bank choice and the FF5 CONVERSION, so what it loaded
+  //     was a raw decoded song rather than the FF7 sequence the rest of the app expects;
+  //   * and it duplicated the load ~40 lines that `openSpc` already does properly.
+  //
+  // THE FIX IS TO STOP DUPLICATING. `buildFf5SpcFromRom` synthesises a real `.spc` for the chosen song
+  // (that is what the library exists for), and `openSpc` already handles an FF5 snapshot end to end:
+  // probe, mapping modal, conversion, bank choice, playback, metadata. So the song is written to a
+  // temporary snapshot and handed to that ONE path.
+  //
+  // The verification gate stays HERE, before anything is written or loaded, so a song that cannot be
+  // reproduced from the ROM alone still fails with its explanation rather than opening as something wrong.
   if (ff5RomMode_) {
-    akseq::codec::snes::Ff5ConvertOptions ff5Opts{};
-    ff5Opts.instrumentMapping = rememberedSnesMapping_;
-    ff5Opts.instrumentTransposeSemitones = rememberedSnesTranspose_;
-    ff5Opts.convertSwellsToExpressionFade = true;
-    ff5Opts.reverbType = 7;  // the same default the snapshot path uses; the converter overrides it
-    auto decoded = akseq::codec::snes::decodeFf5RomSongToFf7(
-        romBytes_, static_cast<std::size_t>(songIndex), ff5Opts);
-    if (!decoded.ok()) {
-      // THE FAILURE IS EXPLAINED RATHER THAN HIDDEN. 20 of the 67 songs decode from the ROM alone today
-      // (see akhao_snes_v3_rom.h): the driver cannot read the cartridge, so what plays a song is an
-      // ARAM state the game assembles, and reproducing it from the ROM is not finished. A song that
-      // cannot be decoded must say so and point at the route that works, never open as something wrong.
+    if (!akseq::codec::snes::ff5RomSongIsVerified(static_cast<std::size_t>(songIndex))) {
       if (error != nullptr) {
         *error = uiText("status.rom.ff5SongNeedsSnapshot",
                         {{"title", QString::fromStdString(snesEntry.title).toStdString()}});
       }
       return false;
     }
-    seq_ = std::move(decoded.value);
-    // THE SONG'S OWN NAME, so the title bar and Song Info say which song is loaded rather than naming
-    // the ROM that happens to contain all of them.
-    songDisplayTitle_ = snesEntry.title;
-    std::string playError;
-    std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
-    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
-      statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+    auto image = akseq::codec::snes::buildFf5SpcFromRom(
+        romBytes_, akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(songIndex)]);
+    if (!image.ok()) {
+      if (error != nullptr) {
+        *error = QStringLiteral("FF5 ROM image: %1")
+                     .arg(QString::fromStdString(image.error.detail));
+      }
+      return false;
     }
-    undo_.reset(seq_);
-    selectedEditTrack_ = -1;
-    selectedEditIndex_ = 0;
-    refreshEditActions();
-    resetReverbPlaybackState();
-    refreshFromModel();
-    return true;
+    // NO TEMPORARY FILE: the synthesised image goes straight to the byte-level entry, which is the same
+    // code `openSpc` runs after reading a snapshot. One path, so the mapping modal, the conversion, the
+    // bank choice and the per-import resets all apply to a ROM song exactly as they do to a `.spc`.
+    return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title));
   }
 
   // ---- THE BANK CHOICE IS PER IMPORT, AND DEFAULTS TO THE FF7 BANK --------------------------------
@@ -7812,6 +7834,20 @@ std::vector<std::string> MainWindow::nesImportSelfTest() {
 std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std::string> out;
   if (snesSongs_.empty()) {
     out.push_back("mapping latch check: FAIL - no ROM is open, so nothing could be measured");
+    return out;
+  }
+  // AN FF5 ROM CANNOT BE MEASURED BY THIS CHECK, and it must say so rather than report a failure.
+  //
+  // The check below skips any song whose `sampleIds` is empty (line 7848), because that list is the FF4
+  // per-song sample manifest and a song without one never asks for a mapping. FF5 ROM songs have no such
+  // manifest -- their samples come from the generated library keyed by CONTENT -- so every song is skipped,
+  // `considered` stays 0, and the check reports "FAIL - fewer than two ROM songs completed an import".
+  // That is the check being structurally inapplicable, not the FF5 mapping modal being broken. Reporting a
+  // FAIL for it would be exactly the misleading-gate failure this project keeps having to unpick.
+  if (ff5RomMode_) {
+    out.push_back("mapping latch check: SKIP - this check measures the FF4 per-song sample manifest, and "
+                  "an FF5 ROM song has none (its samples come from the generated library). The FF5 mapping "
+                  "modal is reached on the user's own import path and is not covered here.");
     return out;
   }
 
