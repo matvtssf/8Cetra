@@ -38,6 +38,7 @@ QString formatTime(double seconds) {
 // a folder file has no ROM offset).
 std::pair<QLabel*, QLabel*> addInfoDetailRow(QVBoxLayout* column, std::string_view captionKey) {
   auto* row = new QWidget();
+  row->setObjectName(QStringLiteral("songListDetailRow"));
   auto* rowLayout = new QHBoxLayout(row);
   rowLayout->setContentsMargins(0, 3, 0, 3);
   rowLayout->setSpacing(8);
@@ -87,26 +88,40 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   setMinimumSize(780, 480);
 
   auto* column = new QVBoxLayout(this);
-  column->setContentsMargins(18, 16, 18, 16);
+  column->setContentsMargins(18, 18, 18, 18);
   column->setSpacing(12);
 
-  // Top Title Bar Row
-  auto* topRow = new QHBoxLayout();
-  topRow->setContentsMargins(0, 0, 0, 0);
+  // Top Header Strip (matching InstrumentMappingDialog)
+  auto* headerFrame = new QFrame(this);
+  headerFrame->setObjectName(QStringLiteral("dialogHeaderStrip"));
+  auto* headerLayout = new QVBoxLayout(headerFrame);
+  headerLayout->setContentsMargins(14, 12, 14, 12);
+  headerLayout->setSpacing(4);
 
-  auto* dialogTitle = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.title")), this);
-  dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
-  topRow->addWidget(dialogTitle);
-  topRow->addStretch(1);
+  auto* titleRow = new QHBoxLayout();
+  titleRow->setContentsMargins(0, 0, 0, 0);
 
-  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
+  auto* prompt = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.title")), headerFrame);
+  prompt->setObjectName(QStringLiteral("openCardTitle"));
+  titleRow->addWidget(prompt);
+  titleRow->addStretch(1);
+
+  auto* closeBtn = new QPushButton(QStringLiteral("\u2715"), headerFrame);
   closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
   closeBtn->setFixedSize(24, 24);
   closeBtn->setCursor(Qt::PointingHandCursor);
   connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
-  topRow->addWidget(closeBtn);
+  titleRow->addWidget(closeBtn);
 
-  column->addLayout(topRow);
+  headerLayout->addLayout(titleRow);
+
+  auto* subprompt =
+      new QLabel(QString::fromStdString(akseq::loc::tr("songlist.hint")), headerFrame);
+  subprompt->setObjectName(QStringLiteral("openCardDesc"));
+  subprompt->setWordWrap(true);
+  headerLayout->addWidget(subprompt);
+
+  column->addWidget(headerFrame);
 
   auto* row = new QHBoxLayout();
   row->setSpacing(14);
@@ -115,14 +130,12 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   list_ = new QListWidget(this);
   list_->setObjectName(QStringLiteral("songListDialogList"));
   list_->setUniformItemSizes(true);
-  list_->setFrameShape(QFrame::NoFrame);
   list_->setFixedWidth(340);
   row->addWidget(list_);
 
   // ---- the info column: what the selection is -------------------------------------------
   auto* infoPane = new QFrame(this);
   infoPane->setObjectName(QStringLiteral("songListInfo"));
-  infoPane->setFrameShape(QFrame::NoFrame);
   auto* infoColumn = new QVBoxLayout(infoPane);
   infoColumn->setContentsMargins(16, 14, 16, 14);
   infoColumn->setSpacing(10);
@@ -153,54 +166,33 @@ SongListDialog::SongListDialog(const Theme& theme, Mode mode, QWidget* parent)
   parseTimer_->setInterval(250);
   connect(parseTimer_, &QTimer::timeout, this, &SongListDialog::parseSelectedFile);
 
-  setStyleSheet(QStringLiteral(
-                    "QDialog { background: %1; color: %2; }"
-                    "QLabel { background: transparent; }"
-                    "QLabel#songListCaption { color: %3; font-size: 11px; font-weight: bold; text-transform: uppercase; }"
-                    "QLabel#songListValue { color: %2; font-size: 12px; font-family: monospace; font-weight: 600; }"
-                    "QLabel#songListHeroTitle { color: %2; font-size: 16px; font-weight: bold; }"
-                    "QLabel#songListHeroSub { color: %3; font-size: 11px; font-family: monospace; }"
-                    "QLabel#songListTileCaption { color: %3; font-size: 10px; font-weight: bold; text-transform: uppercase; }"
-                    "QLabel#songListTileValue { color: %2; font-size: 15px; font-weight: bold; font-family: monospace; }"
-                    "QLabel#songListHint { color: %4; font-size: 12px; padding: 12px; }"
-                    "QFrame#songListInfo { background: %5; border: 1px solid %6; border-radius: 3px; }"
-                    "QFrame#songListHero { background: %1; border: 1px solid %6; border-radius: 3px; padding: 12px 14px; }"
-                    "QFrame#songListTileContainer { background: transparent; }"
-                    "QFrame[objectName^=\"songListTile_\"] { background: %1; border: 1px solid %6; border-radius: 2px; }"
-                    "QFrame#songListDetails { background: %1; border: 1px solid %6; border-radius: 3px; padding: 10px 14px; }"
-                    "QListWidget#songListDialogList { background: %1; color: %2; border: 1px solid %6; border-radius: 3px; }"
-                    "QListWidget#songListDialogList::item { padding: 6px 10px; border-bottom: 1px solid rgba(255,255,255,0.03); }"
-                    "QListWidget#songListDialogList::item:selected { background: %7; color: #ffffff; }"
-                    "QListWidget#songListDialogList::item:hover { background: %9; }"
-                    "QPushButton { background: %10; color: %2; border: 1px solid %6;"
-                    " border-radius: 2px; padding: 5px 16px; min-height: 22px; font-weight: 600; }"
-                    "QPushButton:hover { background: %7; border-color: %8; color: #ffffff; }"
-                    "QPushButton#primaryButton, QPushButton:default { background: %8; color: #ffffff; border: 1px solid %8; }"
-                    "QPushButton#primaryButton:hover, QPushButton:default:hover { background: %11; border-color: %11; }")
-                    .arg(theme_.paneBg.name())           // %1
-                    .arg(theme_.textPrimary.name())      // %2
-                    .arg(theme_.textDim.name())          // %3
-                    .arg(theme_.textFaint.name())        // %4
-                    .arg(theme_.panelBg.name())          // %5
-                    .arg(theme_.border.name())           // %6
-                    .arg(theme_.controlBgHover.name())   // %7
-                    .arg(theme_.accent.name())           // %8
-                    .arg(theme_.panelAltBg.name())       // %9
-                    .arg(theme_.controlBg.name())        // %10
-                    .arg(theme_.accentHover.name()));    // %11
+  setStyleSheet(
+      theme_.dialogStyleSheet() +
+      QStringLiteral(
+          "QLabel#songListCaption { color: %1; font-size: 11px; font-weight: bold; text-transform: uppercase; background: transparent; }"
+          "QLabel#songListValue { color: %2; font-size: 12px; font-family: monospace; font-weight: 600; background: transparent; }"
+          "QLabel#songListHeroTitle { color: %2; font-size: 16px; font-weight: bold; background: transparent; }"
+          "QLabel#songListHeroSub { color: %1; font-size: 11px; font-family: monospace; background: transparent; }"
+          "QLabel#songListTileCaption { color: %1; font-size: 10px; font-weight: bold; text-transform: uppercase; background: transparent; }"
+          "QLabel#songListTileValue { color: %2; font-size: 15px; font-weight: bold; font-family: monospace; background: transparent; }"
+          "QFrame#songListInfo { background: %3; border: 1px solid %4; border-radius: 3px; }"
+          "QFrame#songListHero { background: transparent; border: none; padding: 2px 0px; }"
+          "QFrame#songListTileContainer { background: transparent; border: none; }"
+          "QFrame[objectName^=\"songListTile_\"] { background: transparent; border: 1px solid %4; border-radius: 3px; }"
+          "QFrame#songListDetails { background: transparent; border: none; padding: 2px 0px; }"
+          "QWidget#songListDetailRow { background: transparent; }")
+          .arg(theme_.textDim.name(),      // %1
+               theme_.textPrimary.name(),  // %2
+               theme_.panelAltBg.name(),   // %3
+               theme_.border.name()));     // %4
 }
 
 void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
-  hint_ = new QLabel(QString::fromStdString(akseq::loc::tr("songlist.hint")), this);
-  hint_->setObjectName(QStringLiteral("songListHint"));
-  hint_->setWordWrap(true);
-  column->addWidget(hint_);
-
   // 1. Hero Card: Title & File / Game
   auto* heroCard = new QFrame(this);
   heroCard->setObjectName(QStringLiteral("songListHero"));
   auto* heroLayout = new QVBoxLayout(heroCard);
-  heroLayout->setContentsMargins(12, 10, 12, 10);
+  heroLayout->setContentsMargins(4, 2, 4, 4);
   heroLayout->setSpacing(4);
 
   auto* titleVal = new QLabel(heroCard);
@@ -251,7 +243,7 @@ void SongListDialog::buildInfoColumn(QVBoxLayout* column) {
   auto* detailsCard = new QFrame(this);
   detailsCard->setObjectName(QStringLiteral("songListDetails"));
   auto* detailsLayout = new QVBoxLayout(detailsCard);
-  detailsLayout->setContentsMargins(12, 10, 12, 10);
+  detailsLayout->setContentsMargins(4, 2, 4, 4);
   detailsLayout->setSpacing(6);
 
   const auto driver = addInfoDetailRow(detailsLayout, "driver.label");
@@ -272,9 +264,11 @@ void SongListDialog::setRowVisible(Field field, bool visible) {
   auto& row = rows_[static_cast<std::size_t>(field)];
   if (row.caption != nullptr) {
     row.caption->setVisible(visible);
-    if (row.caption->parentWidget() != nullptr &&
-        row.caption->parentWidget()->objectName().startsWith(QStringLiteral("songListTile_"))) {
-      row.caption->parentWidget()->setVisible(visible);
+    if (QWidget* p = row.caption->parentWidget()) {
+      if (p->objectName().startsWith(QStringLiteral("songListTile_")) ||
+          p->objectName() == QStringLiteral("songListDetailRow")) {
+        p->setVisible(visible);
+      }
     }
   }
   if (row.value != nullptr) {
@@ -383,7 +377,6 @@ void SongListDialog::onRowChanged(int row) {
     clearInfo();
     return;
   }
-  hint_->setVisible(false);
 
   if (mode_ == Mode::Nes) {
     // Everything a NES song can say comes from the research table and the registry: the card holds no
@@ -516,7 +509,6 @@ void SongListDialog::parseSelectedFile() {
 
 void SongListDialog::clearInfo() {
   lastParsedRow_ = -1;
-  hint_->setVisible(true);
   for (InfoRow& r : rows_) {
     if (r.value != nullptr) r.value->setText(QString());
   }

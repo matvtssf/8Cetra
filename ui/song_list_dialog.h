@@ -86,7 +86,6 @@ class SongListDialog : public QDialog {
   Mode mode_ = Mode::Folder;
 
   QListWidget* list_ = nullptr;
-  QLabel* hint_ = nullptr;
   std::array<InfoRow, static_cast<std::size_t>(Field::Count)> rows_{};
 
   std::vector<std::filesystem::path> folderPaths_;
