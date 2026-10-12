@@ -1,0 +1,798 @@
+# AKAO SNES V3 (Final Fantasy V) — verified reference
+
+**Status: in progress — research round 1.** Every claim below is tagged with the evidence that supports
+it, and each section names the measurement that produced it. Sections marked **[PENDING]** are owned by
+a named task and will be filled from its deliverable, not from recollection.
+
+Companion documents, in the order they should be read:
+
+| document | what it establishes |
+|---|---|
+| [24-ff4-snes-akao-reference.md](24-ff4-snes-akao-reference.md) | AKAO SNES **V1** (FF4/FF2us). The method this document follows, and the version FF5 must be compared against. |
+| [27-ff4-volume-envelopes.md](27-ff4-volume-envelopes.md) | FF4's two envelope mechanisms — hardware GAIN and a software level-program table. |
+| [31-ff4-per-channel-echo.md](31-ff4-per-channel-echo.md) | FF4's per-channel echo, and the converter defect a global echo boolean caused. |
+| [32-master-modulation-table.md](32-master-modulation-table.md) | The cross-system modulator schema (17 fields, physical units) that §[PENDING] fills in for FF5. |
+| [43-nes-vibrato-specification.md](43-nes-vibrato-specification.md) | The NES vibrato specification, for the pre-AKAO comparison. |
+
+**Why FF5 and not FF6.** VGMTrans classifies the SNES AKAO drivers into four versions:
+V1 = FF4, V2 = Romancing SaGa, **V3 = FF5**, V4 = Romancing SaGa 2 / FF6 / Chrono Trigger and others.
+FF5 is therefore the last version *before* the one that added the features the user remembers from FF6,
+which makes it the version that answers the question "what did the driver do before it could do that?".
+
+---
+
+## 1. The fixture set
+
+| what | file | size | identity |
+|---|---|---|---|
+| ROM | `FF5SNES/Final Fantasy V (Japan).sfc` | 2,097,152 B | SHA-1 `e937b54fff99838e2e853697e4f559359aa91fd6`, MD5 `d69b2115e17d1cf2cb3590d3f75febb9` |
+| snapshots | `FF5SNES/*.spc` | 68 files | AKAO SNES V3, xid6-tagged |
+
+**[V] The ROM has no copier header.** The file is exactly `0x200000` bytes, its internal LoROM header
+sits at file offset `0xFFC0` and reads `FINAL FANTASY 5`, and its checksum pair is `0x8382` /
+complement `0x8483` (a valid pair). Therefore **file offset equals ROM offset** and no arithmetic
+should ever subtract 512 from an address in this document. *(Measured on the file itself. An earlier
+draft of this document claimed a 512-byte header; that came from a directory listing that included the
+FF4 ROM and has been corrected. The mistake is recorded here because it is exactly the class of error
+§7 of docs/24 exists to catch.)*
+
+**[V] The `.spc` files are SPC700 Sound File v0.30 snapshots** with an `xid6` metadata chunk appended
+at the end of the file. Three size classes exist: **51 files at 66,156 bytes, 16 at 66,148, and one at
+65,920.** The 8-byte difference lies inside the ID666 text tag and does not touch ARAM or the DSP
+block. *(Independently derived by the verification task and reproduced here.)*
+
+**[V] One fixture is not an FF5 song.** `ff6FierceBattle_ff5.spc` is an FF6 driver song dumped under an
+FF5 filename: it is the only file with no ID666 tag, it is 236 bytes shorter than the rest, and its load
+PC (`$0E37`) is not an FF5 entry point. **It is excluded from every FF5-wide claim in this document**,
+and any count of "FF5 songs" here means **67**, not 68.
+
+---
+
+## 2. File and memory layout
+
+### 2.1 `.spc` field offsets
+
+| field | file offset | notes |
+|---|---|---|
+| ARAM (64 KiB) | `0x100` | the sequence, the samples, the driver |
+| DSP registers (128 B) | `0x10100` | the driver's *actual* echo and volume configuration |
+| `xid6` metadata | end of file | tagged; begins with `xid6` (`0x78696436`) |
+
+**[V] The register block is one byte later than the layout usually published, and the reason is visible in
+the file's own signature.** Bytes `0x1E`–`0x20` are literally `2E 33 30` = `".30"` (the `v0.30` of the
+signature), `0x21`–`0x23` are `1A 1A 1A`, and **`0x24` is `$1E` in all 68 files — the version-minor byte,
+not the ID666 flag.** That pushes the register block one byte along:
+
+```
+0x24  version minor ($1E)
+0x25-0x26  PC, little-endian
+0x27  A      0x28  X      0x29  Y      0x2A  PSW      0x2B  SP
+0x2E  the song title
+```
+
+The corroboration does **not** depend on the PC: under this layout `SP` reads `$FF`, `$FD` or `$FB` —
+which is what a stack pointer looks like — whereas under the published layout `SP` would be `$00` in all
+68 files. Anyone reading `A` or `X` from `0x28` gets the wrong byte.
+
+**[V] The program counter is therefore:**
+
+```
+pc = raw[0x25] | (raw[0x26] << 8)     ->  $02A1 in 61 of 68 files
+```
+
+Reading `LE16 @0x26` instead yields `0x8002`, `0x0202`, `0x4002` … — the PC's low byte leaked into the
+high half — and **0 of 68** files read `$02A1` that way. *(Derived three times independently — by the
+Lead, by the verification task, and by the bank task — which is why the layout above is stated with its
+structural reason and not merely as an offset.)*
+
+**[V] The ID666-present flag at `0x23` is `0x1A` in all 68 files, including the one with no tag.** Tag
+presence is derivable only from the file size, not from that byte.
+
+**[V] The seven files whose load PC is not `$02A1`:**
+
+| file | PC | file | PC |
+|---|---|---|---|
+| 121 Royal Palace | `$0E63` | 227 Piano Lesson 2 | `$02DB` |
+| 123 Run! | `$13D3` | 233 Piano Lesson 8 | `$038E` |
+| 209 Waltz Suomi | `$13D3` | `ff6FierceBattle_ff5` | `$0E37` |
+| 226 Piano Lesson 1 | `$0385` | | |
+
+A decoder or tracer calibrated only on the common case will mis-handle these seven; they are the
+natural trap for this fixture set and are listed so that a later reader can test against them.
+
+### 2.2 Which ARAM is the driver, and which is the song
+
+**[V] ARAM `$0200`–`$30FF` is byte-identical across all 68 files.** Everything that differs between two
+snapshots lies outside it — but that coarse statement is not precise enough to be safe, and the precise
+version is more useful. Comparing all 68 ARAM images byte by byte over the full 64 KiB:
+
+> **42,672 bytes differ somewhere; 22,864 are identical in every song.**
+
+The identical bytes form contiguous blocks, and the differing bytes form a different set of blocks. This
+is the map that says where a driver table can be and where a song can be:
+
+| ARAM range | status |
+|---|---|
+| `$0002`–`$001B`, `$0024`–`$002F`, `$003C`–`$004B`, `$0057`–`$006B`, `$0074`–`$007B`, `$0083`–`$008B`, `$00DA`–`$00ED`, `$010E`–`$011F`, `$012F`–`$013F`, `$014F`–`$01FE` | **varies** — the driver's zero page (variables) |
+| `$01FF`–`$19EF` (6,129 bytes) | **CONSTANT** — the driver: code and static tables |
+| `$19F0`–`$19FF` (16 bytes) | **varies** — see below |
+| `$1A10`–`$1A52`, `$1A54`–`$1A7F`, `$1A90`–`$1ABF`, `$1ACD`–`$1AFF` | **varies** |
+| `$1B20`–`$2FB8` (5,273 bytes) | **varies** — the largest non-sample block |
+| `$2FC2`–`$30AD` (236 bytes) | **varies** |
+| `$30AE`–`$4916` (6,249 bytes) | **CONSTANT** |
+| `$4917`–`$D1FF` (35,049 bytes) | **varies** — sample / BRR data |
+| `$D200`–`$FA00` (10,241 bytes) | **CONSTANT** |
+| `$FA01`–`$FFFF` | **varies** — the SPC700 stack page |
+
+*(73 isolated single-byte differences also exist, inside the zero page and the `$1A00`–`$1B00` and
+`$FA00` areas. They are listed in `scratch/ff5/probe_diff.py`'s output rather than here.)*
+
+**Two traps fall directly out of this table, and both cost time before they were caught:**
+
+1. **A sub-range of a varying region can be constant, and that makes a wrong claim look confirmed.**
+   `$2C00`–`$2C7F` is byte-identical across songs — but `$2C00` sits inside the *varying* range
+   `$1B20`–`$2FB8`. Checking five songs and finding `$2C00` constant is not evidence that `$2C00` is a
+   shared table; only the 68-file comparison is. An earlier draft of this document came close to
+   publishing `$2C00` as the song header on five songs' evidence. **Do not generalise a constant
+   sub-range to the region containing it.**
+2. **`$19F0`–`$19FF` is per-song while the six kilobytes before it are not.** Sixteen per-song bytes
+   immediately following the driver's static tables is exactly the shape of a per-song header — and
+   sixteen bytes is eight little-endian `u16`, which is precisely FF4's header size. This is stated as a
+   **hypothesis to be tested**, not a finding: if those eight words are track pointers they must land
+   inside the sequence region and every track must decode to a terminator. §3 will confirm or kill it.
+
+**[V] The ROM image is copied into ARAM in independent chunks, each with its own base.** Matching all
+256 ARAM pages against the ROM:
+
+| ARAM range | ROM source | what it is |
+|---|---|---|
+| `$0000`–`$18FF` | ROM `0x4044F + addr` | the driver: code and static tables |
+| `$1900`–`$1BFF` | *(not in the ROM)* | runtime-built: the sample directory and the driver's working tables |
+| `$1C00`–`$20FF` | ROM `0x5C9EA + addr` | per-song |
+| `$2C00`–`$47FF` | ROM `0x3F397 + addr` | per-song |
+| `$4A00`–`$72FF`, `$7300`–`$77FF`, `$7900`–`$7BFF`, `$7D00`–`$80FF` | four further independent chunks | sample / BRR data |
+
+Two consequences worth stating plainly:
+
+1. **The driver formula is `ROM offset = 0x4044F + ARAM address`**, verified page by page from
+   `$0200` upward. It applies to the driver, not to song data.
+2. **`$0000`–`$01FF` and `$1900`–`$1BFF` do not exist in the ROM at all.** They are built at runtime.
+   A per-song preset table that the driver constructs at load time therefore cannot be found by
+   searching the ROM, and a search that comes up empty is evidence about *where the table lives*, not
+   evidence that the search was careless.
+
+### 2.3 The sample directory at ARAM `$1B00`
+
+**[V] DSP `DIR` (`$5D`) is `$1B` in all 68 files**, so the hardware's sample directory is at ARAM
+`$1B00`. It is a table of 4-byte entries — `(start, loop)` as two little-endian `u16`s:
+
+| entry | start | loop | | entry | start |
+|---|---|---|---|---|---|
+| 0 | `$4800` | `$4800` | | 32 | `$490E` |
+| 1 | `$4824` | `$4824` | | 33 | `$4B60` |
+| 2 | `$4848` | `$4848` | | 34 | `$4B84` |
+| 3 | `$486C` | `$4887` | | 35 | `$505E` |
+| 4 | `$48AB` | `$48C6` | | 36 | `$5313` |
+| 5 | `$48D8` | `$48D8` | | 37 | `$5C0A` |
+| 6 | `$48EA` | `$48EA` | | 38 | `$7293` |
+| 7 | `$48FC` | `$48FC` | | 39 | `$76DD` |
+| 8–31 | `$FFFF` | `$FFFF` (empty) | | … continues at `$1B80` | |
+
+Three things follow, and all three are traps:
+
+* Entries **0–7 are resident** (present in every song), **8–31 are empty**, and **32 onward are the
+  per-song instruments**. A song's instrument `SRCN`s are therefore expected in the `$20`s, not `0`–`9`.
+* `$1B80` is **not a second table** — it is entry 32 of this one (`$1B00 + 32 × 4`). Reading it as its
+  own table is the same defect docs/24 §4.0 records for FF4, where reading one table at another
+  table's stride shipped as a bug.
+* Entry 0 is **used** in FF5, where FF4's was unused, and several entries have `loop == start`, which
+  is how this format spells "this sample does not loop".
+
+> **A correction is recorded here deliberately.** The first draft of this section listed the directory
+> as `$4800 $4824 $486C $4887 $48AB $48C6 $48D8 $48EA $48FC` — it walked 4 bytes but reported every
+> other entry, silently dropping `$4848` and duplicating later entries. The table above is the
+> corrected one. The same misread also produced a false claim that `$1B80` was a separate table.
+
+### 2.4 The song header is the zero page — not a block, and not FF4's shape
+
+**[V] FF5 does not use FF4's "eight u16 track pointers at ARAM `$2000`" layout.** Two independent
+refutations:
+
+* From the ARAM side, many songs are byte-identical across the whole eight-word sequence at `$2000` —
+  107 The Battle / 108 Victory's Fanfare / 109 Requiem are word-identical, as are 104 / 105 / 111 /
+  117 / 122 / 126 / 129 / 226 / 229 / 230. Songs cannot share a header.
+* From the ROM side, a 128-byte window taken from ARAM `$2040` matched the **same** ROM offset
+  (`0x67AA3`) for **eighteen** different songs. Only shared content can do that.
+
+So `$2000` is common copied data — specifically it sits inside the **resident sample area** the driver
+shares between songs. **Any decoder that assumes FF4's header shape here will produce garbage that looks
+plausible**, which is why this negative result is stated at this length.
+
+**[V] The actual header is the SPC700 zero page.** The driver keeps each track's sequence pointer in
+direct page, and the sequence data itself lives at ARAM `$1C00`–`$2400`. Measured on
+`218 The Silent Beyond.spc` (16-bit little-endian, so the value at `dp d` is `dp[d] | dp[d+1] << 8`):
+
+| dp | value | | dp | value |
+|---|---|---|---|---|
+| `$5E` | `$2207` | | `$14` | `$2173` |
+| `$60` | `$2209` | | `$16` | `$221F` |
+| `$62` | `$220D` | | `$18` | `$22E3` |
+| `$64` | `$2411` | | `$1A` | `$235A` |
+| `$66` | `$2415` | | `$DC` | `$220A` |
+| `$68` | `$2419` | | | |
+| `$6A` | `$241D` | | | |
+
+There are two clusters — `$5E`–`$6B` plus `$DC`, and `$14`–`$1B` — and which one is sequence tracks
+versus something else (percussion, SFX) is not yet established. **[?]** See §8 Q-7.
+
+**How this was proved, because the method is the point.** Take the bytes *at* a pointed-to address and
+search them in the ROM, requiring a **unique** match and stating the window length:
+
+| pointer | ARAM target | ROM address | implied base |
+|---|---|---|---|
+| `$2173` | `$2173` | `0x10CD75` | `0x10AC02` |
+| `$2207` | `$2207` | `0x10CE09` | `0x10AC02` |
+| `$220A` | `$220A` | `0x10CE0C` | `0x10AC02` |
+| `$2411` | `$2411` | unique | **`0x5F6DA`** |
+| `$2415` | `$2415` | unique | **`0x5F6DA`** |
+| `$2419` | `$2419` | unique | **`0x5F6DA`** |
+| `$241D` | `$241D` | unique | **`0x5F6DA`** |
+
+**There are TWO bases, not one.** The `$21xx`–`$23xx` cluster is copied from ROM at base `0x10AC02`; the
+`$24xx` cluster is copied from base `0x5F6DA`. Eight of the twelve pointers produce a window that is
+**unique in the entire 2 MiB ROM**, and at a 120-byte window `0x10AC02` explains eight pointers whose ARAM
+targets span 487 bytes (`$2173`…`$235A`) — so this is not a handful of clustered addresses agreeing by
+accident.
+
+> **Correction, recorded rather than hidden.** An earlier draft of this section asserted "three independent
+> pointers, one base". That was true of the three pointers checked and false of the full list: the `$24xx`
+> pointers resolve at a *different* base. A song assembled from two ROM chunks is unremarkable, but it means
+> **a single global base is not a property of the data** and must not be used as the proof. The proof is
+> per-cluster, and it is only well defined when each match's window length is stated.
+>
+> The failure mode here is worth naming because it is general: the check was done by taking the *mode* of
+> implied bases, and that method is fragile — at larger windows most pointers drop out and a coincidental
+> base can dominate what remains. Three runs of that method gave three different answers. **A "single
+> implied base" quoted without its window length is not a well-defined number.**
+
+**The first track pointer gives each song its own identity in the ROM**, which is the route to the ROM's
+numbering (§6):
+
+| song | dp `$14` | ROM address | | song | dp `$14` | ROM address |
+|---|---|---|---|---|---|---|
+| 101 Ahead on our Way | `$1EC5` | `0x5E8AF` | | 105 Lenna's Theme | `$1D3F` | `0x62703` |
+| 102 A Presentiment | `$206E` | `0x5F624` | | 106 Fate in Haze | `$1F0C` | `0x60A5C` |
+| 103 Four Valiant Hearts | `$1F60` | `0x67BC3` | | 107 The Battle | `$1F07` | `0x6C33B` |
+| 104 Hurry! Hurry! | `$1ECE` | `0x6A773` | | 108 Victory's Fanfare | `$1DBF` | `0x62A3E` |
+
+### 2.5 The ARAM layout, assembled
+
+Combining §2.2, §2.3 and §2.4, every region of the 64 KiB now has a name and an evidence tag:
+
+| ARAM range | what it is | evidence |
+|---|---|---|
+| `$0000`–`$00FF` | driver variables **and the per-track sequence pointers** | [V] pointers resolve to one ROM base |
+| `$0100`–`$19EF` | driver code and static tables | [V] constant across all 68 files |
+| `$1900`–`$190F` | 16 bytes of `(lo, hi)` pairs where `lo == -hi`; unidentified | [V] present; purpose [U] |
+| `$190F`–`$192F` | four 8-byte FIR echo presets | [V] constant; sets 1–3 identical to FF4's |
+| `$1930`–`$193E` | the note-duration table (§3.1) | [V] |
+| `$1A00`–`$1A10` | per-song per-voice value table, reads `E0 A0 E0 A0 …` | [V] varies; purpose [U] |
+| `$1A10`–`$1A40` | `$FF` fill | [V] |
+| `$1A40`–`$1A58` | per-song populated block | [V] varies |
+| `$1B00`–`$1B80` | resident sample directory, 4-byte `(start, loop)` entries | [V] |
+| `$1B80`–`$1C00` | per-song sample directory entries | [V] e.g. song 218 entry 32 = `$A167`/`$A5F0` |
+| `$1C00`–`$2400` (approx.) | **the sequence data**, copied from the ROM at a per-song base | [V] |
+| `$2400`–`$2FB8` | further sequence data, a second ROM chunk | [V] |
+| `$30AE`–`$4916` | constant; driver tables and the tail of the copied image | [V] |
+| `$4917`–`$D1FF` | sample / BRR data | [V] varies per song |
+| `$D200`–`$FA00` | constant | [V] |
+| `$FA00`–`$FFFF` | the SPC700 stack page (the driver loads most snapshots with `SP = $FF`) | [V] |
+
+The two `[U]` rows are honest gaps, not oversights: `$1900`'s pair table and `$1A00`'s value table were
+both found by structure, and neither has been tied to a use yet.
+
+---
+
+## 3. Command set
+
+**[PENDING — task-1, `scratch/ff5/driver/`]** The `$D2`–`$FF` table with operand widths and handler
+addresses, read from the driver's own dispatch table. Also the RAM variable map, the tempo law, the
+pitch law, and the loop semantics.
+
+Reference points to compare against once it lands: docs/24 §2 lists FF4 (V1); VGMTrans's V3 branch
+maps notes `$00`–`$D1` and commands `$D2`–`$FF` at the same boundary as V1 but with a different
+assignment — notably `$D2` volume, `$D3` volume fade, `$E4`–`$E6` octave, `$EB`–`$EF` ADSR, `$F3`
+tempo, `$F5`–`$F7` echo. That mapping is a **hypothesis** until the driver's own table confirms it.
+
+### 3.1 The note-duration table, located and read
+
+**[V] FF5's note-duration table is at ARAM `$192F`:**
+
+```
+$192F: C0 90 60 40 48 30 20 24 18 10 0C 08 06 04 03
+     = 192 144 96 64 72 48 32 36 24 16 12 8 6 4 3   ticks at PPQN 48
+```
+
+It sits in the constant block `$0100`–`$19EF`, so it is driver data present in every snapshot, and it is
+present verbatim and uniquely in the ROM at file offset `0x41D7E` (= `0x4044F + 0x192F`).
+
+> **The base address here was wrong by one in an earlier draft, and the way it was caught is worth
+> keeping.** The Lead read the table at `$1930` — where the bytes `C0 90 60 …` visibly begin — and verified
+> it by matching the 15 values against a reference implementation, which passed. The disassembly then
+> showed the driver fetching it with `MOV A,$192F+Y`, `Y = 0..14`, and `$192E` turned out to be `$EB`, the
+> tail of the preceding `MOV Y,#$C0` instruction. **A value-level match can confirm a table's contents
+> while leaving its base address wrong by one**, because the reference you are matching against also
+> quotes values and not addresses. The address has to come from the code that indexes it.
+
+**It is not FF4's table.** FF4's duration table at ARAM `$18B1` reads
+`C0 90 60 48 40 30 24 20 18 10 0C 08 06 04 03`; FF5's reads `C0 90 60 40 48 30 20 24 …`. Entries 3 and
+4 are **swapped** — 64 then 72 in FF5, 72 then 64 in FF4 — as are entries 5 and 6. A decoder that
+carries FF4's table into FF5 will produce three durations wrong per octave of the table, in a way that
+looks entirely plausible, which is why this is recorded with the bytes beside it rather than by
+reference. VGMTrans's `LoadEventMap` keeps separate `NOTE_DUR_TABLE_FF4` and `NOTE_DUR_TABLE_RS1`
+constants for exactly this reason, and FF5 (`AKAOSNES_V3_FF5`) uses the RS1 one: **[C] agrees with [V]**.
+
+### 3.2 Note, rest and tie — and the note-index assignment is inverted from FF4
+
+**[V] The note decode** is at ARAM `$03F3`: `MOV Y,#$00 / MOV X,#$0F / DIV`, so
+`noteIndex = opcode / 15` lands in `A` and `durIndex = opcode % 15` lands in **`Y`** (the SPC700's `DIV`
+leaves the remainder in `Y`). The duration is then fetched with `MOV A,$192F+Y`.
+
+**[V] The tie/rest assignment is the opposite of FF4's:**
+
+| range | meaning | index |
+|---|---|---|
+| `$00`–`$B3` | notes | 0–11 |
+| `$B4`–`$C2` | **TIE** | 12 |
+| `$C3`–`$D1` | **REST** | 13 |
+
+The split is at ARAM `$0402`: `CMP $04,#$B4 / BCC …` (below `$B4` is a real note), then
+`CMP $04,#$C3 / BCS …` (at or above `$C3` returns without a note = rest), else `JMP $04BF` (the tie path).
+FF4 has these the other way round — docs/24 §3 records rest at 12 and tie at 13 for V1 — and VGMTrans's
+V3 constants (`NOTEINDEX_TIE = 12`, `NOTEINDEX_REST = 13`) agree with the driver. **Carrying FF4's
+assignment into FF5 swaps every rest and tie in the score**, which is exactly the class of defect docs/24 §7
+was written to record.
+
+### 3.3 The dispatch mechanism
+
+**[V] The command dispatch is the same shape as FF4's, at different addresses.**
+
+| what | FF5 | FF4 (docs/24 §1.2) |
+|---|---|---|
+| handler table | ARAM `$182B`, 46 × `u16` | `$17ED`/`$17EE` |
+| operand-length table | ARAM `$1887`, 46 bytes | `$1849`, 48 bytes |
+| dispatch code | ARAM `$0588` | ARAM `$0C71` |
+| operand fetch | ARAM `$059C` | ARAM `$0C85` |
+
+The dispatch at `$0588` is
+`SBC A,#$D2 / ASL A / MOV Y,A / MOV A,$182C+Y / PUSH A / MOV A,$182B+Y / PUSH A / MOV A,Y / LSR A / MOV Y,A / MOV A,$1887+Y`
+— that is, `index = cmd − $D2`, handler address pushed high-then-low, and the operand count read from the
+length table. All 46 handler addresses resolve inside `$0200`–`$18FF`. **[V]**
+
+Two independent checks make this more than a reading:
+
+* **The length table is a byte-for-byte match for VGMTrans's `FF5_VCMD_LEN_TABLE`** (`AkaoSnesScanner.cpp`),
+  and an exact search for those 46 bytes over `$0200`–`$30FF` returns **exactly one hit**. A 46-byte
+  sequence matching by coincidence is not a realistic possibility, and the hit being unique rules out a
+  second, similar table.
+* **Every handler address lands inside the driver region**, which a wrong index base or a wrong stride
+  would not survive.
+
+This is the same kind of evidence docs/24 §1.2 used for FF4 (locate the tables by their access pattern and
+read them from the machine), and it supersedes VGMTrans's mapping as *evidence* while agreeing with it.
+
+---
+
+## 4. The slur question — ANSWERED
+
+**FF5 AKAO V3 has NO slur or legato opcode. All 46 commands `$D2`–`$FF` are accounted for and not one
+sets a slur flag. But FF5 does have the slur *behaviour*, and it lives in the note stream as the TIE.**
+
+The user's question, verbatim: *"I do not think it did [support slurs], there is only a couple songs in
+FF5 that seemed to use an effect that resembled slurs … That song is The Silent Beyond (The strings near
+the end is using slurs but I'm not sure if he's using the slur command or if it's a pitch bend technique
+he's using)."*
+
+**The answer to the second half is: neither.** There is no slur command to use, and the effect is not a
+pitch bend either — it is a **tie that suppresses both key-on and key-off**, so the previous note's voice
+simply keeps sounding across the tied note's whole duration. That is what a slur *is*, mechanically; FF5
+just spells it in the note stream rather than with a command.
+
+### 4.1 The evidence
+
+**The dispatch, measured.** The handler table is at ARAM `$182B` — 46 little-endian `u16`s for `$D2`–`$FF`
+— and every one of the 46 resolves inside `$0200`–`$18FF`. The operand-length table is at `$1887`, 46
+bytes, and it is a **byte-for-byte match** for VGMTrans's `FF5_VCMD_LEN_TABLE`, found by an exact search
+over `$0200`–`$30FF` that returns exactly one hit. The dispatch code at `$0588` is the same shape as FF4's
+`$0C71`: `index = cmd − $D2`, handler pushed high-then-low, operand count taken from the length table.
+`$059C` is the operand fetch.
+
+**Six pieces of evidence for the tie:**
+
+1. **Note decode** at `$03F3` — `noteIndex = op/15`, `durIndex = op%15`, duration from `$192F+Y` (§3.2).
+2. **The split** at `$0402` makes `$B4`–`$C2` the tie range and `$C3`–`$D1` the rest range (§3.2).
+3. **Key-on has exactly one site in the whole driver**: `$04B9 OR $BC,$BF`, followed by `$04BC CALL $0912`
+   which writes `SRCN`. The tie path jumps to `$04BF` — **after both** — so a tie performs no key-on and
+   does not even reload the sample.
+4. **Key-off is requested** by `$0351 OR $BD,$BF` (bank 0) or `$03CC OR $BD,$BF` (bank 1) when the
+   duration countdown `$3C+X` reaches 2 — **unless** the voice's bit is set in the tie bitmap:
+   `$0346 MOV A,#$02 / CBNE $3C+X,$0354 / $034B MOV A,$CF / AND $BF / BNE $0354`.
+5. **The tie bitmap is set by a prescan** at `$0632`–`$0643`: `CMP Y,#$C3 / BCS …` and `CMP Y,#$B4 / BCC …`
+   test the range, then `TSET1 $00CF` sets the bit for a tie, while `$064C TCLR1 $00CF` clears it for a real
+   note or a rest. Bank 1 uses `$00D0`, selected by `CMP X,#$10 / BCS`.
+6. **Nothing else can enable it.** A scan of the entire driver finds only those sites plus the song-init
+   clear; the only two other writers (`$0F54`, `$0FE8`) are `TCLR1`, which can only *clear* bits.
+
+**So a tie = no key-on + no key-off = the previous note sustains across it.** `[V]`
+
+### 4.2 Two things that made this hard to see, both recorded
+
+**`$4C` (KON) does not occur once in the driver's code.** A search for the byte fails, because the driver
+does not write KON as an immediate: it keeps a **DSP mirror table** in ARAM and writes registers from it.
+The table is at `$19DF` (register numbers) and `$19E7` (one-byte dp pointers back into the mirror), and the
+main loop at `$0295` walks `Y = 8…1` giving registers `$6C $3C $2C $4D $3D $2D $5C $4C` with values from
+`dp $C8 $B4 $B4 $C5 $C6 $C7 $BD $BC`. **Therefore `dp $BC` is the KON shadow and `dp $BD` is the KOFF
+shadow**, and the loop zeroes both after writing. That also explains the load-PC observation below.
+
+**Why 61 of 68 snapshots resume at PC `$02A1`.** That address is the `DBNZ Y,$0295` of that register-refresh
+loop — the driver's idle point. **The snapshot PC is not a song entry point and not a song id**; it is where
+the main loop happened to be idling when the dump was taken. This is a better explanation than "most songs
+share an entry point", and it means a decoder must not read anything from the PC beyond "the dump is
+mid-loop".
+
+### 4.3 What this means for the product
+
+A tie is not a pitch bend, a portamento, or a note-off — it is a **note whose onset is suppressed while the
+previous note continues to sound**. Rendering it as two neighbouring notes, or as a note plus a rest, is
+audibly wrong: it re-articulates the string. Rendering it as a note with no key-on and an extended duration
+is right. The portamento question is separate and belongs to §5.1; the two must not be conflated, because
+"the strings use a slur" and "the bass slides" are produced by two different mechanisms in this driver.
+
+**[?] Still open:** whether *218 The Silent Beyond*'s string passage actually uses ties in the notes the
+user is hearing — the mechanism is now settled, and the per-note confirmation is the pitch task's
+remaining work.
+
+---
+
+## 5. Effects
+
+### 5.1 Modulation — vibrato, tremolo, pan LFO, pitch modulation
+
+**[PENDING — task-4, `scratch/ff5/modulation/`]** The FF5 row of the docs/32 schema: rate in Hz, depth
+in cents/dB/pan units, delay, waveform, polarity, scope, cadence, and the enable/disable behaviour.
+
+### 5.2 Echo
+
+**[V] Echo is PER-TRACK in FF5 — the same model as FF4, and a global echo boolean is exactly as wrong
+here as it was for FF4.** The `$E2`/`$E3` handlers set and clear this track's own bit in a 16-channel
+bitmap (`dp $C9` low byte, `dp $CA` high byte), recompute the `EON` shadow at `dp $C5`, and the
+per-frame mixer writes that to DSP `$4D`. The track's own bit mask is at `dp $BF`, set per track by the
+engine. So a track's echo can change mid-song, and two tracks can disagree.
+
+Driver bytes, quoted: the handler table is split into low and high byte arrays
+(`low[$182C + 2i]`, `high[$182B + 2i]`, indexed by `op - $D2`), giving `$E2` → `$084E`, `$E3` → `$0867`.
+`$084E` does `CMP X,#$10 / BCS … / OR dp,dp $BF,$C9` and `$0867` does `TCLR1 !$00C9` — i.e. set-bit and
+clear-bit on a bitmap. The DSP write itself is `$0655: MOV $F2,Y / MOV $F3,A / RET`, and the per-frame
+EON write is `$0E20: MOV Y,#$4D / CALL $0655`. **[D]**
+
+This matters directly, because docs/31 records that our converter emitted a *global* echo boolean for
+FF4 and the **last track in tick order won** — which is the user-visible defect "reverb is not
+triggering for the channels that they're set to". FF5 would fail identically under the same model.
+
+**Echo command operand layouts, read from the handlers [D]:**
+
+| op | name | operands | semantics |
+|---|---|---|---|
+| `$E2` | EchoOn | 0 | per-track: sets this track's bit in `dp $C9`/`$CA` |
+| `$E3` | EchoOff | 0 | per-track: clears it |
+| `$F5` | EchoVolume | 1 | **one operand sets BOTH `EVOL_L` and `EVOL_R`**, and the driver halves it: `operand >> 1`. Tracks ≥ 8 are ignored (`CMP X,#$10 / BCS`). |
+| `$F6` | EchoVolumeFade | 2 | `(fade_length, target_volume)` in that order; step is `(target − current) / length` computed with `DIV`, stored as a 16-bit signed step |
+| `$F7` | EchoFeedbackFIR | 2 | `(feedback, fir_set)`; `EFB ← operand1`; operand 2 is **masked with `AND A,#$03`**, giving a set index 0–3, then scaled by 8 and 8 taps copied from ARAM `$190F` to DSP `$0F … $1F` |
+
+Two notes that a decoder or editor needs:
+
+* **`$F5` is a one-operand command that sets a two-register value.** Modelling it as "volume = operand"
+  would make every echo twice as loud as the driver's.
+* **`$F7`'s FIR index is masked to 0–3**, so a malformed operand cannot run off the preset table. FF4's
+  equivalent multiplied the index by 8 with **no** mask; FF5 is the safer of the two.
+* `EFB` and the FIR are **chip-global**, so as in FF4 the last `$F7` in tick order wins — but the `EON`
+  mask is per-track. An importer must preserve that distinction.
+
+**[V] The four FIR presets, from ARAM `$190F`** (driver data, present verbatim and uniquely in the ROM at
+file offset `0x41D5E` = `0x4044F + 0x190F`):
+
+| set | bytes | DC gain |
+|---|---|---|
+| 0 | `7F 00 00 00 00 00 00 00` | identity, +127/128 |
+| 1 | `0C 21 2B 2B 13 FE F3 F9` | +128/128 |
+| 2 | `58 BF DB F0 FE 07 0C 0C` | −1/128 |
+| 3 | `34 33 00 D9 E5 01 FC EB` | +13/128 |
+
+**Sets 1–3 are byte-identical to FF4's four presets at ARAM `$1891`.** Same engine, same filter bank —
+which is a useful cross-check on this document's whole approach, since two independent games agreeing
+byte-for-byte on a filter table is not something a misread could produce.
+
+> **Why the command semantics here are `[D]` and not `[M]`.** They were read from the driver's bytes, with
+> the disassembler validated by locating `$0655` (the single DSP-write routine, which occurs exactly once
+> in the 64 KiB). They have **not** yet been confirmed by executing the driver, because the interpreter
+> (task-2) was still being built. The template table below is `[V]` on its register values, because those
+> are the registers' own captured contents.
+
+**[V] The static evidence, read from the DSP register block of all 68 snapshots**, which is the raw
+material the template table is built from:
+
+| register | value(s) across the set |
+|---|---|
+| `DIR` `$5D` | `$1B` — every song |
+| `ESA` `$6D` | `$D2` — every song |
+| `MVOL` `$0C`/`$1C` | `$7F` — every song |
+| `EFB` `$0D` | `100`, `60`, `80`, `75`, `90`, `120`, `0` |
+| `EVOLL`/`EVOLR` `$2C`/`$3C` | `0`–`60` |
+| `EON` `$4D` | many distinct masks (`$0F`, `$42`, `$1F`, `$5F`, `$7F`, `$C7`, `$BF`, `$EE`, `$F0`, `$FF`, `$E7`, …) |
+| `FLG` `$6C` | `0`, `16`, `22`, `24`, `26` |
+| `FIR` `$0F`–`$1F` | 8 bytes, different per song |
+
+**[V] `FLG` bit 5 (`0x20`) is the echo-write-disable bit — and it is CLEAR in all 68 files.** Measured
+`FLG` (`$6C`) values are `0x10` × 37, `0x00` × 23, `0x18` × 4, `0x16` × 3, `0x1A` × 1, so **no FF5 song
+has echo disabled by that bit.** Bit 4 (`0x10`, set in 45 of the songs) is the noise clock select, not
+a mute. *(An earlier draft of this section warned that some songs were "configured but muted" via
+`FLG` bit 5. That was wrong and is corrected here: the inaudible-echo songs are the ones whose `EVOL` is
+zero — 121 Royal Palace, 123 Run!, 209 Waltz Suomi — plus the 12 songs whose `EON` mask is `$00`.)*
+
+**[V] `EFB` and `EVOL` figures, stated in hex so the units cannot drift.** `EFB` (`$0D`) is `0x64` × 53,
+`0x3C` × 5, `0x00` × 4, `0x50` × 2, and `0x78`/`0x5A`/`0x4B`/`0x46` × 1 each. `EVOL`
+(`$2C`/`$3C`) is `0x19` × 34, `0x28` × 12, `0x3C` × 6, `0x14` × 4, `0x00` × 4, `0x32` × 3, `0x25` × 2,
+`0x2A`/`0x2D`/`0x23` × 1 each. So the house default is `EFB = 0x64` (78% feedback) with `EVOL = 0x19`
+(19.5% wet) — a materially drier default than FF4's `0x46`/`0x23`. *(The first draft of this table
+printed these as decimals ("100, 60, 80, 75, 90, 120") which reads as if the registers were
+percentages. They are not; they are 0–127 chip values.)*
+
+Because these bytes are a **mid-song snapshot**, they give a song's actual settings but not the order
+the driver wrote them in and not whether a track changed echo mid-song. Claims of the second kind need
+the driver's handlers (§3) or a trace, and are tagged accordingly.
+
+### 5.3 Envelopes — ADSR and GAIN
+
+**[PENDING — task-7, `scratch/ff5/env/`]** Whether FF5 writes a hardware ADSR at note-on, whether it
+ever switches a voice into GAIN mode, and what `$D2`/`$D3` actually scale.
+
+The question, in the user's words: *"I believe they used mostly ADSR for volume changes in the
+instruments in this but it would be interesting to see if they used GAIN envelope."*
+
+### 5.4 The effect census
+
+**[PENDING — task-3, `scratch/ff5/census/`]** How often each command actually occurs across the set,
+which is what turns "the driver supports X" into "the driver uses X".
+
+---
+
+## 5A. Method lessons — checks that looked like proof and were not
+
+This section exists because four separate checks in this round passed while proving nothing, and each one
+was caught only by attacking the check itself. They are recorded here, not in a scratch file, because the
+next round on any Akao target will be tempted by the same four.
+
+### 5A.1 A tiling or gap audit is nearly information-free on the SPC700
+
+The SPC700 has **no illegal opcodes**: every one of the 256 byte values decodes as *something*. So a check
+of the form "walk the region following operand widths and confirm the decode tiles it with no gaps and no
+overlaps" can only fail at the far boundary — and it will usually land exactly on that boundary, because
+the region genuinely ends where the driver ends.
+
+**Measured, by null test:** tiling `$0200`–`$19FF` produced 2,964 instructions ending precisely at
+`$1A00`, the driver's own boundary, which reads as strong corroboration. The author then corrupted one
+opcode's length at a time — 2,773 corruptions — and re-ran the check. **It caught 0.3% of them.** A 2,964-
+instruction tiling is therefore worth almost nothing as evidence for an opcode table.
+
+**Consequence for docs/24:** §11 cites a gap/tiling audit as support for its 1,902-instruction walk over
+the FF4 driver. That citation must not be read as proof of the decode. It is a necessary-but-weak
+condition, and on this ISA it is close to vacuous.
+
+**What does work** is the opposite shape of test: corrupt one table entry at a time and confirm a
+*validator* that consumes the table notices. One task's Mesen-based validator was checked this way —
+one in-memory table entry corrupted per run — and caught **15 of 15**; that is real evidence, and it is the
+standard the rest of this round's tools are held to.
+
+### 5A.2 A constant sub-range inside a varying region will fool you
+
+`$2C00`–`$2C7F` is byte-identical across songs. That makes it look like a shared table, and a five-song
+check "confirms" it. But `$2C00` sits inside the range `$1B20`–`$2FB8`, which **does** vary per song — and
+only the full 68-file comparison exposes that. An early draft of this document came within one step of
+publishing `$2C00` as the song header on five songs' evidence.
+
+**The rule: never generalise a constant sub-range to the region containing it.** Only the whole-corpus
+comparison counts, and the whole-corpus comparison has to be *computed*, not estimated from a sample.
+
+### 5A.3 A sanity check whose pass rate is explained by a refuted hypothesis is not a check
+
+A header check reported "48 of 68 headers valid". That reads like a result. It was not one: the 20
+"failures" were an artefact of the very hypothesis (a fixed header block) that the same check was later
+used to refute. A pass rate is only meaningful when the check's failure mode is independent of the claim
+under test.
+
+### 5A.4 A tool that returns plausible wrong numbers beats one that fails
+
+The Mesen MCP `read_memory` call takes `memory_type` as an integer (§7.1). Passing the documented-looking
+`"memoryType":"SpcRam"` string does not error — it silently falls back to the SNES CPU bus and returns
+plausible bytes. Before that was caught it produced an all-zero DSP trace that would have been quoted as a
+measurement. The general form: **when a tool has a silent fallback, test that the *right* data came back,
+not merely that the call succeeded.**
+
+---
+
+## 6. Instruments, samples and song naming
+
+**[V] The sample directory has 42 entries and its second field is a byte END, not a loop point.**
+`DIR` (`$5D`) is `$1B` in all 67 FF5 snapshots. The table at ARAM `$1B00` is 4-byte entries
+`(start, end)`:
+
+* **slots 0–7 are RESIDENT** — identical in every song: start addresses `$4800 $4824 $4848 $486C
+  $48AB $48D8 $48EA $48FC`. They correspond to the 8 resident samples in slots 0–7 of the bank.
+* **slots 8–31 are EMPTY** — `$FFFF`, except in 123 Run! and 233 Piano Lesson 8, which zero-fill that
+  range instead. Either way, zero usable samples there.
+* **slots 32–41 are the song's own 10 samples** — every song loads exactly ten, and always in these
+  slots. That is the per-song instrument set.
+* slots 42–63 read `$0000` and 64–127 are sequence bytes: **uninitialised memory, not samples.**
+
+The second field being an *end* rather than a *loop point* is proved by slot 7: its second field is
+`$48FC`, which equals its own start, yet its blocks run on to `$490E` — and all eight resident samples
+carry the BRR END flag exactly on the last whole block before the next slot ($4800–$490D = 30 blocks, END
+on 2/2/2/3/5/7-block boundaries). So `loop − start` is 0 for the resident slots and is not a loop point
+at all. A real length comes from (next entry's start − this start) or from the END flag. **`end == start`
+with no END block anywhere is a pure loop** that wraps to its own start — and that is the common case:
+429 of 557 in-bank occurrences carry no END flag anywhere, and roughly 64% of FF5's samples are pure
+loops, which is how a 10-sample budget fits sustained strings into ARAM.
+
+**[V] The per-instrument records are two 2-byte-stride tables in ARAM:**
+
+| table | address | contents |
+|---|---|---|
+| tuning | `$1A00` | `u16` per patch — entry 0 is `E0 A0` = little-endian `$A0E0` |
+| ADSR | `$1A80` | two bytes per patch: `ADSR1`, `ADSR2` |
+
+The driver code that indexes them was verified byte-for-byte at ARAM `$08F7` **in all 68 snapshots**
+(`1C FD F6 00 1A D5 20 FB F6 01 1A D5 21 FB F6 80 1A D5 80 FC F6 81 1A D5 81 FC 6F`); the `ASL A` is
+what doubles the index into a 2-byte stride.
+
+**This is the largest structural difference from FF4.** FF4 has a **1-byte** tuning table at ARAM `$FF00`
+and **no** ADSR table at all (V1 hard-codes `$FF`/`$E0`); FF5 has a **2-byte** tuning table *and* a real
+per-patch ADSR table. Entries 0–7 of both FF5 tables are populated, **identical in all 67 songs** (tuning
+`$A0E0`; `ADSR1 = $FF`, `ADSR2 = $E0`, i.e. instant attack, full sustain) and belong to the 8 resident
+samples. Entry 8 of the tuning table is `$0000`.
+
+**[V] Nothing per-song lives in either table.** They are identical across all 67 songs, so **FF5's
+per-instrument tuning and envelope are sequence-driven, not table-driven** — a song sets what it needs
+with the `$E9` tuning and `$EB`–`$EF` ADSR commands. That is the direct answer to the question of how FF5
+varies instruments between songs, and it means an importer must take per-song tuning and envelope from the
+sequence, not from a bank record. The tables' extent beyond the 8 resident entries, and whether
+`$1A00`/`$1A80` continue past `$1A40`/`$1AC0` with further real data, is **not established**. **[?]**
+
+### 6.1 Every song loads exactly ten samples — but they are not the ROM's bytes
+
+**[V] The "a song loads only what it needs" rule from docs/23 holds in FF5, and more strictly than in
+FF4 — with one qualification that changes what an importer must do.**
+
+* **It holds:** no FF5 song loads the whole bank. Every song loads exactly 10 per-song samples in slots
+  32–41, costing 15,590–33,273 bytes of ARAM (median 22,167), out of a bank that occupies roughly 380 KB.
+* **The qualification, measured:** the loaded samples are **not byte-identical copies** of the ROM's
+  bytes. 580 of 670 are, and **90 are not** — and the *same* ROM sample appears at *different lengths* in
+  different songs:
+
+| ROM sample | loaded by | at lengths |
+|---|---|---|
+| `$04BA8A` | 30 songs | 1242 / 1269 / 2295 bytes |
+| `$04C7BD` | 53 songs | 2295 / 3033 bytes |
+| `$04E73F` | 8 songs | 711 / 1530 bytes |
+
+So the load path **re-encodes or resamples** the source BRR, and the sounding pitch and duration of "the
+same instrument" genuinely differ between songs. **An importer that decodes one ROM sample once and
+reuses it will be wrong for these three**; the per-song ARAM bytes are the authority, not the ROM. This is
+not in docs/23's rule and it is the single most important finding here for the importer.
+
+**[V] The bank is a global ROM bank of 65 distinct samples** spanning ROM `0x0446AC`–`0x05BF7E`, observed
+through 557 in-bank (song, slot) occurrences; 580 of 670 samples byte-matched into it, with 23 further
+short matches outside the bank flagged as spurious rather than counted. Usage is heavily skewed — 30
+samples are used by exactly one song, while five are used by 24 to 53 songs each.
+
+**[V] 664 of 670 samples are a whole number of 9-byte BRR blocks.** The 6 exceptions are all exactly 2189
+bytes = 243 blocks + 2, **unexplained and flagged as such** rather than rounded away.
+
+### 6.2 Song identity
+
+**[V] The filenames are a soundtrack order, not ROM ids, and the load-time `A` register is not a song id.**
+Across the 67 FF5 snapshots the `A` register takes only 43 distinct values, and four songs each share
+`A = $01`, four share `A = $02`, and four share `A = $80`. Any table of the form "song N is title T" must
+therefore come from the ROM's own table, not from the `101`–`233` filename prefixes and not from `A`.
+docs/41-nes-song-names.md records the general form of this trap for the NES games (album order is not ROM
+order, and a listing must never drive a picker's ordering); it applies unchanged here.
+
+**[V] Each song's sequence data IS in the ROM and IS unique per song.** The 48 bytes at ARAM `$1C00`
+match exactly one ROM location in 67 of 67 snapshots, and the song data spans ROM `0x05E5EA`–`0x10C802`.
+The chunk delta for ARAM `$1C00`–`$20FF` is `ROM = 0x5C9EA + addr` (verified at `$1C00`, `$1D00`,
+`$2000`, `$20FF`); `$0000`, `$1900` and `$1B00` do **not** match at that delta.
+
+**Not found, and stated as a gap rather than forced:** the pointer table indexing those 67 offsets. A full
+scan found one incidental 24-bit occurrence of a single song offset and **zero** runs of consecutive
+pointers, so FF5 is not laid out like FF4's 24-bit LoROM song table. Nor is there a ROM-side sample
+directory: no 3-byte or 2-byte pointer run into the sample bank, and no 10-value per-song manifest
+matching any song's bank-id list (0 of 67). **A ROM-only FF5 importer is therefore not possible from what
+is established**; the only enumeration of a song's samples is the live ARAM directory.
+
+---
+
+## 7. Tooling: how the measurements in this document were taken
+
+### 7.1 The Mesen 2 MCP interface, and the trap in it
+
+The emulator used for live confirmation is the **Mesen2 MCP-enabled fork** at
+`C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe`. It starts a native MCP server
+on TCP `127.0.0.1:12345` unconditionally at process start (`Core/Shared/Emulator.cpp` line ~98:
+`_mcpServer.reset(new McpServer(this, 12345)); _mcpServer->Start();`). It accepts a `.spc` directly —
+`BaseCartridge.cpp` detects the `SNES-SPC700 Sound File Data` magic and calls `LoadSpc()` — which is far
+more deterministic than driving the ROM's menus.
+
+**[V] `read_memory` takes `memory_type` as an INTEGER, and the key is spelled with an underscore.**
+
+```json
+{"id":1,"method":"read_memory","address":0,"size":2048,"memory_type":22}
+```
+
+`McpServer.cpp` parses it with `ExtractInt(json, "memory_type", -1)`. A request that passes
+`"memoryType":"SpcRam"` as a **string** is not an error: the key is never found, the value defaults to
+`-1`, and the handler falls back to `GetCpuMemoryType(consoleType)` — returning **SNES CPU-bus bytes with
+no error at all**. The live indices are **`SpcRam = 22`** and **`SpcDspRegisters = 24`**.
+
+This is recorded as a first-class trap for the same reason docs/24 §7 exists: it is a silent
+wrong-answer generator, and it produced an all-zero DSP trace before it was caught. A tool that returns
+plausible zeros instead of failing is more dangerous than one that fails.
+
+**[V] The emulator is a deterministic frame stepper, not a free-running poll.** `externalControl` is only
+ever assigned `false` in this build, so the "MCP owns the clock" branch is dead code and the
+`"mode":"external_controlled"` string in the `load_rom` response is a hardcoded label, not a flag. In
+practice the first memory read parks the core emulation thread, and frames advance only when the client
+calls `step_frame` — measured exactly (`frame_count` 3 → 14 on `step_frame(10)`, → 65 on
+`step_frame(50)`, no advance between commands). That is a *better* instrument than a free-running
+emulator, because a trace is reproducible. **One caveat:** `step_frame` has a hard 1000 ms response
+timeout, so it must be called in chunks of roughly 30–50 frames (~1.5 ms per frame).
+
+### 7.2 Launch discipline
+
+Never launch through a `.cmd`/`.bat` file, and check for a Mark-of-the-Web stream before every launch:
+
+```powershell
+Get-Item <exe> -Stream Zone.Identifier   # if this returns a stream, DO NOT launch
+```
+
+The Mesen build above was checked and carries no `Zone.Identifier`, so it raises no SmartScreen prompt.
+Run it as a managed background job so an unattended run cannot stall, and only ever kill your own
+process — a kill from a second process is indistinguishable from a crash.
+
+### 7.3 The reproducibility standard
+
+Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes that produced
+them live in `scratch/ff5/` (not committed — `scratch/` holds working notes, and the fixtures themselves
+are gitignored under D9):
+
+| probe | what it establishes |
+|---|---|
+| `probe_pc.py` | the PC-field layout, by testing candidate offsets against 61-of-68 agreement |
+| `probe_diff.py` | the exact per-byte ARAM variability map of §2.2 |
+| `probe_map.py` | the ARAM→ROM copy map of §2.2 |
+| `probe_header3.py` | the zero-page track pointers and the single-implied-ROM-base proof of §2.4 |
+| `probe_spc.py`, `probe_spc2.py` | the DSP register census used in §5.2 |
+
+---
+
+## 8. Open questions
+
+| # | question | what would settle it |
+|---|---|---|
+| Q-1 | ~~Where is the real song header, if not at `$2000`?~~ **ANSWERED**: the zero page. See §2.4. | — |
+| Q-2 | Is "echo on" per-channel or global in FF5? | **ANSWERED**: per-track, FF4's model. See §5.2. |
+| Q-3 | Does FF5 use tremolo or pitch modulation at all? | task-3's census and task-4's per-song list. |
+| Q-4 | Does FF5 use GAIN anywhere? | task-7, searching every write to DSP `$x7`. |
+| Q-5 | ~~What does the 16-byte block at ARAM `$19F0` mean?~~ **ANSWERED**: it is `$FF` fill in the samples examined. | — |
+| Q-6 | Are the ROM sample chunks (§2.2) a global bank sliced per song, or genuinely per-song data? | task-8, comparing chunk contents across songs. |
+| Q-7 | The two zero-page pointer clusters (`$5E`–`$6B` + `$DC`, and `$14`–`$1B`): which is sequence tracks and which is something else? | task-1's load path and task-3's track count per song. |
+| Q-8 | What are the `(lo, -lo)` pairs at ARAM `$1900`, and the `$A0E0`-style values at `$1A00`? | task-1, if the driver indexes them; a trace would identify both. |
+| Q-9 | Is the sequence really ROM-resident in the original hardware, or copied to ARAM? The per-song base `0x10AC02` for song 218 suggests a copy, but the same song's region `$2400`+ implies a different base (`0x5F6DA`). | task-8's ROM map: two bases for one song means either two copies or a multi-chunk loader. |
