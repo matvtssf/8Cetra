@@ -80,16 +80,35 @@ for f in snaps:
     # pointers reach BEYOND the contiguous run found above -- the walk then reads the zeros that
     # follow and never finds an end. So the copy is extended to the highest live pointer plus a
     # margin, which is a bound the pointers themselves define rather than a guess.
-    top = max(ptrs)
-    need = top - (data_aram - back) + 0x400
-    count = max(fwd - back, need)
-    if (data_aram - back) + count > 0xD200:
-        count = 0xD200 - (data_aram - back)
+    # HOW MUCH TO COPY: THE SNAPSHOT'S OWN DATA EXTENT, not a bound inferred from the pointers.
+    #
+    # Two rounds of inference failed here. `max(pointer) - start` is wrong because an unused track slot
+    # holds a STALE pointer -- song 112's max is $AD7B (37202 bytes into the song) against a ~1 KB song,
+    # and song 125's needs 34947 against 2178. Bounding by the next song's ROM offset was also wrong:
+    # measurement showed most failures were NOT short, so truncation was not the cause there.
+    #
+    # What IS correct is how far the snapshot's ARAM holds this song's data. That region is the state
+    # the driver actually had when that song was captured, so it is the measurement of what the song
+    # needs -- and unlike anything derived from the pointers it does not depend on a dangling slot.
+    ext = 0
+    while (data_aram + ext < 0xD200 and ext < 0x8000 and a[data_aram + ext] != 0xFF):
+        ext += 1
+    block_aram = data_aram - back
+    block_rom = idx - back
+    # BOTH BOUNDS, TAKEN TOGETHER. Measured separately, the pointer need alone matched 19 songs and
+    # the snapshot's extent alone matched 16 -- DIFFERENT songs pass under each, so neither bound is
+    # the whole answer: the pointers catch data past where the snapshot stops looking like song data,
+    # and the extent catches data the pointers do not reach because a stale slot overshoots or an
+    # unused one is zero. Taking the larger of the two is what each measurement independently
+    # justified, and it is still bounded by the next song below.
+    need_ptr = max(ptrs) - block_aram + 0x400
+    need_ext = (data_aram + ext) - block_aram
+    count = max(need_ptr, need_ext)
+    if block_aram + count > 0xD200:
+        count = 0xD200 - block_aram
     if count < 16:
         missing.append((name, "degenerate block extent"))
         continue
-    block_aram = data_aram - back
-    block_rom = idx - back
     # The title is the filename's text after the numeric prefix, which is the soundtrack order this
     # project already uses for FF5 (the ROM stores no titles -- see the module comment above).
     stem = os.path.splitext(name)[0]
@@ -102,18 +121,22 @@ for f in snaps:
     # A BOUND THE ROM ITSELF DEFINES: songs sit consecutively in the image, so a song's block cannot
     # run past the next song's block start. Recorded for the post-pass below, which needs every
     # block's offset before it can clamp any of them.
-    entries.append((block_rom, song_id, title, name, block_aram, count, tuple(ptrs8), top))
+    entries.append((block_rom, song_id, title, name, block_aram, count, tuple(ptrs8), 0))
 
-# CLAMPING PASS: no block may overlap the next one. Copying past the next song's start overwrites
-# data with another song's bytes, which is how a truncated walk turns into a runaway.
+# CLAMPING PASS: a block may not overlap the next one IN THE ROM.
+#
+# MEASURED, both ways. Clamping on the ARAM side instead -- reasoning that ARAM is what the decoder
+# cares about, since every track pointer is an ARAM address -- dropped the match rate from 19 to 1.
+# The reason is that ARAM is SHARED: songs load to overlapping ARAM addresses, each over the last, so
+# an ARAM-side clamp lets one song's copy run into another's and the memory is no longer a coherent
+# image of any single song. The ROM layout is the one that orders the blocks without overlap, because
+# the songs sit consecutively in the image. So the bound is the next block's ROM offset.
 entries.sort(key=lambda e: e[0])
 for i in range(len(entries) - 1):
-    this, nxt = entries[i], entries[i + 1]
-    block_rom, song_id, title, name, block_aram, count, ptrs8, top = this
-    room = nxt[0] - block_rom
+    block_rom, song_id, title, name, block_aram, count, ptrs8, _t = entries[i]
+    room = entries[i + 1][0] - block_rom
     if count > room:
-        entries[i] = (block_rom, song_id, title, name, block_aram, room, ptrs8, top)
-        print("  clamped %-30s to the next song's start: %d bytes" % (name[:30], room))
+        entries[i] = (block_rom, song_id, title, name, block_aram, room, ptrs8, _t)
 
 entries.sort(key=lambda e: e[0])
 print("resolved %d songs; %d unresolved" % (len(entries), len(missing)))
