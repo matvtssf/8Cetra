@@ -28,13 +28,15 @@ which makes it the version that answers the question "what did the driver do bef
 | ROM | `FF5SNES/Final Fantasy V (Japan).sfc` | 2,097,152 B | SHA-1 `e937b54fff99838e2e853697e4f559359aa91fd6`, MD5 `d69b2115e17d1cf2cb3590d3f75febb9` |
 | snapshots | `FF5SNES/*.spc` | 68 files | AKAO SNES V3, xid6-tagged |
 
-**[V] The ROM has no copier header.** The file is exactly `0x200000` bytes, its internal LoROM header
-sits at file offset `0xFFC0` and reads `FINAL FANTASY 5`, and its checksum pair is `0x8382` /
-complement `0x8483` (a valid pair). Therefore **file offset equals ROM offset** and no arithmetic
-should ever subtract 512 from an address in this document. *(Measured on the file itself. An earlier
-draft of this document claimed a 512-byte header; that came from a directory listing that included the
-FF4 ROM and has been corrected. The mistake is recorded here because it is exactly the class of error
-§7 of docs/24 exists to catch.)*
+**[V] The ROM has no copier header, and it is HiROM — not LoROM.** The file is exactly `0x200000`
+bytes, its internal header sits at file offset `0xFFC0` and reads `FINAL FANTASY 5`, and its checksum pair
+is `0x8382` / complement `0x8483` (a valid pair). The map-mode byte at `0xFFD5` is `$21`, which is HiROM;
+an earlier draft of this document called the cart LoROM, which would have made the ROM→SNES formula wrong.
+The correct conversion for a file offset is
+`((f >> 16) & 0xFF) << 16 | (f & 0xFFFF)`. Because **file offset equals ROM offset**, no arithmetic should
+ever subtract 512 from an address in this document. *(Measured on the file itself. An earlier draft claimed
+a 512-byte header; that came from a directory listing that included the FF4 ROM, and the LoROM label was a
+second, separate error in the same table.)*
 
 **[V] The `.spc` files are SPC700 Sound File v0.30 snapshots** with an `xid6` metadata chunk appended
 at the end of the file. Three size classes exist: **51 files at 66,156 bytes, 16 at 66,148, and one at
@@ -762,12 +764,18 @@ direction.
 429 of 557 in-bank occurrences carry no END flag anywhere, and roughly 64% of FF5's samples are pure
 loops, which is how a 10-sample budget fits sustained strings into ARAM.
 
-**[V] The per-instrument records are two 2-byte-stride tables in ARAM:**
+**[V] The per-instrument records are two 2-byte-stride tables in ARAM, each exactly 8 entries:**
 
-| table | address | contents |
-|---|---|---|
-| tuning | `$1A00` | `u16` per patch — entry 0 is `E0 A0` = little-endian `$A0E0` |
-| ADSR | `$1A80` | two bytes per patch: `ADSR1`, `ADSR2` |
+| table | address | entries | contents |
+|---|---|---|---|
+| tuning | `$1A00` — `$1A0F` | 8 | `u16` per patch — entry 0 is `E0 A0` = little-endian `$A0E0` |
+| ADSR | `$1A80` — `$1A8F` | 8 | two bytes per patch: `ADSR1`, `ADSR2` |
+
+The 8-entry extent is measured, not assumed: the identical-in-all-67 runs are exactly `$1A00`–`$1A0F` and
+`$1A80`–`$1A8F`; the first differing byte is `$1A10` / `$1A90`, followed by `$FF` fill to `$1A3F` /
+`$1ABF`. The bytes after the fill are non-zero but **only 2 of 67 snapshots differ from song 101 there**,
+which identifies them as driver scratch caught mid-write rather than a table. The patch index is bounded to
+8, matching the 8 resident samples. **No larger table hides after the fill** — that is an answer, not a gap.
 
 The driver code that indexes them was verified byte-for-byte at ARAM `$08F7` **in all 68 snapshots**
 (`1C FD F6 00 1A D5 20 FB F6 01 1A D5 21 FB F6 80 1A D5 80 FC F6 81 1A D5 81 FC 6F`); the `ASL A` is
@@ -786,16 +794,15 @@ varies instruments between songs, and it means an importer must take per-song tu
 sequence, not from a bank record. The tables' extent beyond the 8 resident entries, and whether
 `$1A00`/`$1A80` continue past `$1A40`/`$1AC0` with further real data, is **not established**. **[?]**
 
-### 6.1 Every song loads exactly ten samples — but they are not the ROM's bytes
+### 6.1 Every song loads exactly ten samples — and the shorter copies are truncations, not re-encodings
 
 **[V] The "a song loads only what it needs" rule from docs/23 holds in FF5, and more strictly than in
-FF4 — with one qualification that changes what an importer must do.**
+FF4.**
 
 * **It holds:** no FF5 song loads the whole bank. Every song loads exactly 10 per-song samples in slots
   32–41, costing 15,590–33,273 bytes of ARAM (median 22,167), out of a bank that occupies roughly 380 KB.
-* **The qualification, measured:** the loaded samples are **not byte-identical copies** of the ROM's
-  bytes. 580 of 670 are, and **90 are not** — and the *same* ROM sample appears at *different lengths* in
-  different songs:
+* **The same ROM sample is loaded at different lengths by different songs** — and the resolution matters
+  for the importer:
 
 | ROM sample | loaded by | at lengths |
 |---|---|---|
@@ -803,10 +810,21 @@ FF4 — with one qualification that changes what an importer must do.**
 | `$04C7BD` | 53 songs | 2295 / 3033 bytes |
 | `$04E73F` | 8 songs | 711 / 1530 bytes |
 
-So the load path **re-encodes or resamples** the source BRR, and the sounding pitch and duration of "the
-same instrument" genuinely differ between songs. **An importer that decodes one ROM sample once and
-reuses it will be wrong for these three**; the per-song ARAM bytes are the authority, not the ROM. This is
-not in docs/23's rule and it is the single most important finding here for the importer.
+**[V] The shorter copy is an exact byte PREFIX of the longer one, in all 4 length-variant pairs, with 0
+counterexamples.** The copies agree byte for byte on their shared prefix across all 30 / 53 / 8 uses (one
+distinct variant each), the longest variant is byte-identical to the ROM at the address claimed, and the
+block at each truncation point carries the LOOP flag (`$8A`, `$8A`, `$8A`, `$6A`).
+
+**So FF5 does NOT re-encode or resample at load time — it loads a TRUNCATED PREFIX of the same encoding,
+cutting the loop short.** **[V]** The instruction for an importer is therefore the opposite of what an
+earlier draft of this document said: **caching one decode per ROM sample is SAFE.** The per-song difference
+is only *where the sample ends and loops*, not how it is encoded.
+
+> **Correction, recorded in place.** An earlier draft warned that "FF5 resamples at load time, so caching
+> one decode per ROM sample will be WRONG", and called it the most important finding for the importer. That
+> was **retracted by the original author after a prefix test**: it was inferred from the different lengths
+> without checking whether the shorter copy was a prefix of the longer. It was, in every case. **The length
+> difference was real and the explanation was wrong** — the same failure shape as §5A.5.
 
 **[V] The bank is a global ROM bank of 65 distinct samples** spanning ROM `0x0446AC`–`0x05BF7E`, observed
 through 557 in-bank (song, slot) occurrences; 580 of 670 samples byte-matched into it, with 23 further
@@ -830,12 +848,25 @@ match exactly one ROM location in 67 of 67 snapshots, and the song data spans RO
 The chunk delta for ARAM `$1C00`–`$20FF` is `ROM = 0x5C9EA + addr` (verified at `$1C00`, `$1D00`,
 `$2000`, `$20FF`); `$0000`, `$1900` and `$1B00` do **not** match at that delta.
 
-**Not found, and stated as a gap rather than forced:** the pointer table indexing those 67 offsets. A full
-scan found one incidental 24-bit occurrence of a single song offset and **zero** runs of consecutive
-pointers, so FF5 is not laid out like FF4's 24-bit LoROM song table. Nor is there a ROM-side sample
-directory: no 3-byte or 2-byte pointer run into the sample bank, and no 10-value per-song manifest
-matching any song's bank-id list (0 of 67). **A ROM-only FF5 importer is therefore not possible from what
-is established**; the only enumeration of a song's samples is the live ARAM directory.
+**Not found, and stated as a gap rather than forced:** the pointer table indexing those 67 offsets. It was
+re-tested with the correct HiROM mapping and still negative — 24-bit HiROM pointers to a song address give
+27 incidental hits with a longest consecutive run of **1**, and the LoROM form gives 7. Sixteen-bit
+low-halves appear (65 of 67) but at 1–12 occurrences each, i.e. background. Two hard constraints make a
+flat indexed table implausible: the 67 song offsets have **65 distinct gaps** between sorted neighbours,
+so a `base + index × stride` layout is refuted; and **the ROM order is not the filename order — 31 of 66
+adjacent filename pairs are order-inverted.** So FF5 is not laid out like FF4's 24-bit song table, and
+**a ROM song id cannot currently be reported.** The per-song ROM offsets themselves *are* recorded, in the
+bank task's `bank.json`/`tables.md`, so an importer has the data even without the numbering.
+
+Nor is there a ROM-side sample directory: no 3-byte or 2-byte pointer run into the sample bank, and no
+10-value per-song manifest matching any song's bank-id list (0 of 67). **A ROM-only FF5 importer is
+therefore not possible from what is established**; the only enumeration of a song's samples is the live
+ARAM directory.
+
+**[V] The ROM order is not the filenames' order.** 31 of 66 adjacent filename pairs are order-inverted
+against the ROM offsets. This is worth stating explicitly because the `101`–`233` filenames look like a
+soundtrack ordering and are **not** the ROM's — the same trap docs/41-nes-song-names.md records for the NES
+games, now measured rather than assumed.
 
 ---
 
@@ -904,14 +935,21 @@ are gitignored under D9):
 
 ## 8. Open questions
 
-| # | question | what would settle it |
+Answered questions are kept in place, struck through, because knowing what *was* open and how it closed is
+what stops the next round re-opening it.
+
+| # | question | status / what would settle it |
 |---|---|---|
-| Q-1 | ~~Where is the real song header, if not at `$2000`?~~ **ANSWERED**: the zero page. See §2.4. | — |
-| Q-2 | Is "echo on" per-channel or global in FF5? | **ANSWERED**: per-track, FF4's model. See §5.2. |
-| Q-3 | Does FF5 use tremolo or pitch modulation at all? | task-3's census and task-4's per-song list. |
-| Q-4 | Does FF5 use GAIN anywhere? | task-7, searching every write to DSP `$x7`. |
-| Q-5 | ~~What does the 16-byte block at ARAM `$19F0` mean?~~ **ANSWERED**: it is `$FF` fill in the samples examined. | — |
-| Q-6 | Are the ROM sample chunks (§2.2) a global bank sliced per song, or genuinely per-song data? | task-8, comparing chunk contents across songs. |
-| Q-7 | The two zero-page pointer clusters (`$5E`–`$6B` + `$DC`, and `$14`–`$1B`): which is sequence tracks and which is something else? | task-1's load path and task-3's track count per song. |
-| Q-8 | What are the `(lo, -lo)` pairs at ARAM `$1900`, and the `$A0E0`-style values at `$1A00`? | task-1, if the driver indexes them; a trace would identify both. |
-| Q-9 | Is the sequence really ROM-resident in the original hardware, or copied to ARAM? The per-song base `0x10AC02` for song 218 suggests a copy, but the same song's region `$2400`+ implies a different base (`0x5F6DA`). | task-8's ROM map: two bases for one song means either two copies or a multi-chunk loader. |
+| Q-1 | Where is the real song header, if not at `$2000`? | **ANSWERED** — the zero page. §2.4. |
+| Q-2 | Is "echo on" per-channel or global in FF5? | **ANSWERED** — per-track, FF4's model. §5.2. |
+| Q-3 | Does FF5 use tremolo or pitch modulation at all? | **PARTLY ANSWERED** by the census: tremolo `$D9` is observed 5 times in 4 songs, pitch mod `$E0`/`$E1` likewise marginal. The **totals are understated** while the walk excludes failed tracks, so the census must be re-run through the static region before this is final. |
+| Q-4 | Does FF5 use GAIN anywhere? | task-7. A relevant fact already in hand: the per-patch ADSR table's resident entries are `ADSR1 $FF`/`ADSR2 $E0` (instant attack, full sustain) in all 67 songs, so for the resident instruments FF5 is **not** using hardware decay — which makes GAIN use unlikely but not yet excluded. |
+| Q-5 | What does the 16-byte block at ARAM `$19F0` mean? | **ANSWERED** — `$FF` fill in the samples examined. |
+| Q-6 | Are the ROM sample chunks a global bank sliced per song, or per-song data? | **ANSWERED** — a global bank of 65 samples; each song loads a 10-sample subset which is a **truncated prefix** of the ROM encoding. §6.1. |
+| Q-7 | The two zero-page pointer clusters (`$5E`–`$6B` + `$DC`, and `$14`–`$1B`): which is which? | **OPEN, and sharpened.** The census walks both: cluster A gives 469 walks, cluster B 268 with much shorter streams, role unresolved. **The two clusters resolve to different ROM bases** (`0x10AC02` and `0x5F6DA`), which is evidence they are two separately copied things. task-1's load path should name them. |
+| Q-8 | What are the `(lo, -lo)` pairs at ARAM `$1900`, and the `$A0E0` values at `$1A00`? | **$1A00 ANSWERED** — an 8-entry `u16` tuning table, `$A0E0` for the resident patches (§6). The `$1900` pairs remain **[U]**. |
+| Q-9 | Is the sequence ROM-resident or copied to ARAM? | **ANSWERED** — copied, from two chunks per song (§2.4). |
+| Q-10 | **Does `durIndex` order the duration ladder by length?** FF5's ladder ascends at 64→72 and 32→36, so it is not monotone. | **OPEN and load-bearing.** A trace of one note's tick span against `$192F[op % 15]`. Until then every duration claim rests on an assumed ordering. §3.1. |
+| Q-11 | **Do the Silent Beyond string tracks use ties?** | **OPEN.** The ending is the `$D6` shared phrase; whether the strings *also* contain ties is unmeasured. Read the four tracks' note bytes for a `$B4`–`$C2` in a tie position. §4. |
+| Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
+| Q-13 | Is there a ROM song table? | **OPEN, and probably no.** Re-tested with the correct HiROM mapping: longest consecutive pointer run is 1; the 67 offsets have 65 distinct gaps, refuting a `base + index × stride`; and 31 of 66 adjacent filename pairs are ROM-order inverted. §6.2. |
