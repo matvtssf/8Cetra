@@ -111,66 +111,66 @@ void envelopeTests() {
       checkEq((*env).loopOffset, 0, "the loop returns to the envelope's first byte");
     }
   }
-  // A pitch envelope entry is TWO BYTES: `LLLL nooo`, where `LLLL` is the wait in frames, `n` is
-  // the sign and `ooo` plus the second byte is the magnitude (docs/37 §3.2; the spec's gloss at
-  // ff2-nes-music-format.txt:172-178 reads `F0 49 41 02` as "delay 15, -1 for 4, +1 for 4, loop").
+  // AN FF2 PITCH ENVELOPE ENTRY IS ONE BYTE: `LLLL nooo` — high nibble = frames to wait, bit 3 of
+  // the low nibble = the sign, bits 0-2 = the magnitude in period units. Read out of the driver's own
+  // stepper (bank $0D `$9BB6`; nes_ff2.h quotes it), where `$9BE8 INC $6F16,X` is the one-byte step.
   //
-  // THE DEFECT THIS PINS is the entry WIDTH: the decode used to read ONE byte per entry and take
-  // `b & 0x0F` as the value, so a pair's value byte was consumed as the NEXT entry's control byte and
-  // the walk desynced from the driver's. The fixtures below therefore keep the wait nibble's low
-  // three bits zero, so the reading is the same under either mask and only the WIDTH decides what
-  // comes out.
+  // THE FIXTURES BELOW ARE THE GAME'S REAL BYTES. The two-byte reading this replaces made (+9, +32)
+  // out of `F0 49 41 02`, i.e. a 32-unit amplitude where the driver makes a 1-unit one, so every FF2
+  // import carried a maximum-depth vibrato at the wrong rate.
   {
     const std::size_t at = 0x140;
-    // wait 1, +0 (the arming delay); wait 2, +2.
-    const std::uint8_t example[] = {0x10, 0x00, 0x20, 0x10, 0x00};
+    // $BEC7, the most-used vibrato in the game: "+0 for 15 frames, -1 for 4, +1 for 4, loop".
+    const std::uint8_t example[] = {0xF0, 0x49, 0x41, 0x02, 0x00};
     for (std::size_t i = 0; i < sizeof(example); ++i) bank[at + i] = example[i];
     const auto env = decodeFf2PitchEnvelope(bank, cpu(at));
-    check(env.ok(), "the two-byte pitch envelope decodes");
+    check(env.ok(), "the driver's own vibrato envelope decodes");
     if (env.ok()) {
-      checkEq((*env).steps.size(), 2, "two pairs, and the walk stopped at the terminator");
-      if ((*env).steps.size() == 2) {
-        checkEq((*env).steps[0].delta, 0, "the first pair is the zero-offset arming delay");
-        checkEq((*env).steps[0].waitFrames, 1, "held for the first byte's high nibble");
-        checkEq((*env).steps[1].delta, 2, "and the second pair carries its OWN second byte: +2");
-        checkEq((*env).steps[1].waitFrames, 2, "with a 2-frame wait");
+      checkEq((*env).steps.size(), 3, "three entries, then the loop byte");
+      if ((*env).steps.size() == 3) {
+        checkEq((*env).steps[0].delta, 0, "`F0` is the arming delay: offset zero");
+        checkEq((*env).steps[0].waitFrames, 15, "held for 15 frames");
+        checkEq((*env).steps[1].delta, -1, "`49` is -1: bit 3 set, magnitude 1");
+        checkEq((*env).steps[1].waitFrames, 4, "held 4 frames");
+        checkEq((*env).steps[2].delta, 1, "`41` is +1");
+        checkEq((*env).steps[2].waitFrames, 4, "held 4 frames");
       }
+      checkEq((*env).loopOffset, 1, "`02` loops back two bytes, to the second entry");
     }
   }
-  // THE SIGN, from the high bit of the low nibble: `0x18` is 0001_1000, and the sign is set, so the
-  // magnitude comes back negative. `0x10` holds the same wait with the sign clear.
+  // THE MAGNITUDE IS THREE BITS, so an entry's offset cannot exceed 7 either way - which is the
+  // property the two-byte reading broke. `17` = wait 1, +7; `1F` = wait 1, -7.
   {
     const std::size_t at = 0x160;
-    const std::uint8_t example[] = {0x18, 0x00, 0x00};
+    const std::uint8_t example[] = {0x17, 0x1F, 0x00};
     for (std::size_t i = 0; i < sizeof(example); ++i) bank[at + i] = example[i];
     const auto env = decodeFf2PitchEnvelope(bank, cpu(at));
-    check(env.ok(), "the sign fixture decodes");
-    if (env.ok() && !(*env).steps.empty()) {
-      checkEq((*env).steps[0].waitFrames, 1, "wait 1 frames");
-      checkEq((*env).steps[0].delta, 0, "a zero magnitude is zero either way");
+    check(env.ok(), "the magnitude extremes decode");
+    if (env.ok() && (*env).steps.size() == 2) {
+      checkEq((*env).steps[0].waitFrames, 1, "wait 1 frame");
+      checkEq((*env).steps[0].delta, 7, "`17` is +7, the largest positive magnitude");
+      checkEq((*env).steps[1].delta, -7, "`1F` is -7, the largest negative");
     }
-    bank[at + 0] = 0x10;  // the same wait, sign cleared
-    bank[at + 1] = 0x08;  // 8 -> +1 after the 3-bit shift
-    const auto positive = decodeFf2PitchEnvelope(bank, cpu(at));
-    check(positive.ok() && !(*positive).steps.empty() && (*positive).steps[0].delta == 1,
-          "`10 08` is +1: the second byte is part of the value");
-    bank[at + 0] = 0x18;  // sign set, same second byte
-    const auto negative = decodeFf2PitchEnvelope(bank, cpu(at));
-    check(negative.ok() && !(*negative).steps.empty() && (*negative).steps[0].delta == -1,
-          "`18 08` is -1: the sign is the low nibble's high bit");
   }
-  // A LOOP BYTE IS ONE BYTE, and it returns to an earlier pair rather than ending the envelope.
+  // A LOOP BYTE is a zero high nibble with a nonzero low nibble, and it returns into the envelope.
   {
     const std::size_t at = 0x180;
-    const std::uint8_t example[] = {0x10, 0x00, 0x10, 0x08, 0x04, 0x00};
+    const std::uint8_t example[] = {0x14, 0x14, 0x02, 0x00};
     for (std::size_t i = 0; i < sizeof(example); ++i) bank[at + i] = example[i];
     const auto env = decodeFf2PitchEnvelope(bank, cpu(at));
     check(env.ok(), "the looping pitch envelope decodes");
     if (env.ok()) {
-      checkEq((*env).steps.size(), 2, "two pairs before the loop byte");
-      check((*env).loopOffset >= 0,
-            "the loop is found and points back into the envelope, not past its own data");
+      checkEq((*env).steps.size(), 2, "two entries before the loop byte");
+      checkEq((*env).loopOffset, 0, "`02` returns to the envelope's first byte");
     }
+  }
+  // $00 ends the envelope wherever it appears.
+  {
+    const std::size_t at = 0x1A0;
+    const std::uint8_t example[] = {0x11, 0x00};
+    for (std::size_t i = 0; i < sizeof(example); ++i) bank[at + i] = example[i];
+    const auto env = decodeFf2PitchEnvelope(bank, cpu(at));
+    check(env.ok() && (*env).steps.size() == 1, "one entry, then the terminator");
   }
   // $FFFF is "none" and is not an error.
   {

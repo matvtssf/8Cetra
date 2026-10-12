@@ -96,28 +96,33 @@ struct Ff2VolumeEnvelope {
   int loopOffset = -1;
 };
 
-// AN FF2 PITCH ENVELOPE ENTRY IS **TWO** BYTES — `LLLL nooo` — NOT ONE.
+// AN FF2 PITCH ENVELOPE ENTRY IS **ONE** BYTE — `LLLL nooo` — and that is read out of the driver.
 //
-// The decode used to read one byte per entry and take `b & 0x0F` as a sign-magnitude value, which
-// agrees with the bytes only by accident. The spec's own first example (scratch/quantam/
-// ff2-nes-music-format.txt:172-178) is `F0 49 41 02`, glossed as "+0 for 15 frames, -1 for 4, +1 for
-// 4, loop" — a 15-frame arming delay then a +/-1 period-unit square. Read as pairs that is exactly
-// right: the wait is the first byte's high nibble, and the 12-bit `nooo` field is sign-magnitude
-// with the sign as BIT 11 and the magnitude shifted right by 3:
+// FF2 has no published disassembly, so this was settled from the ROM with `tools/dis6502.py`
+// (bank $0D, CPU $9800-$9E0C). The stepper is at `$9BB6`:
 //
-//   F0 -> wait 15, second byte 0x00 -> offset +0: the arming delay
-//   49 -> wait  4, field 0x049: the field's bit 11 (`0x800`) is SET, so the offset is -1
-//   41 -> wait  4, field 0x041, bit 11 clear, so the offset is +1
+//   $9BC4  LDY $6F16,X                            ; the envelope's byte offset
+//   $9BC7  LDA ($C3),Y / AND #$F0 / BNE $9BE1     ; high nibble != 0 -> an entry
+//   $9BCD  LDA ($C3),Y / AND #$0F / BEQ $9C1B     ; both nibbles 0 -> the envelope has ended
+//   $9BD3  ... SBC -> offset -= low nibble, then JMP $9BC4   ; `0o` = a loop, re-read at once
+//   $9BE1  LSR x4 -> $6F0D,X                      ; the wait, in FRAMES, is the HIGH nibble
+//   $9BE8  INC $6F16,X                            ; the walk advances ONE byte per entry
+//   $9BEB  LDA ($C3),Y / AND #$0F                 ; the low nibble is the period offset
+//   $9BF3  AND #$08 / BNE $9C02                   ;   bit 3 is the sign
+//   $9C02  AND #$07                               ;   bits 0-2 are the magnitude, in period units
 //
-// The field is `firstByte << 8 | secondByte`, and its magnitude part is that value SHIFTED RIGHT by
-// 3. Bit 11 of the field is the `0x800` bit, i.e. bit 3 of the first byte's LOW nibble, which is why
-// `49` is negative and `41` positive: the first byte's low nibble carries the sign while its HIGH
-// nibble carries the wait. One byte per entry cannot express both, which is the structural reason
-// the entry is two bytes.
+// The volume stepper one routine away (`$9B56`, with `$9B81`/`$9B88` for the entry step) uses the
+// same convention, and this reading reproduces Quantam's own example `F0 49 41 02` = "+0 for 15
+// frames, -1 for 4, +1 for 4, loop" byte for byte.
 //
-// THE SPEC'S SECOND EXAMPLE DOES NOT DECODE AS ITS PROSE DESCRIBES (five negative offsets of growing
-// size, -40/-72/-72/-104/-128, not an alternating vibrato); that conflict is recorded in the
-// decoder's own comment and in tests/nes_ff2.cpp rather than smoothed over.
+// The two-byte reading this replaces did NOT: it made (+9, +32) out of those four bytes, i.e. a
+// 32-unit amplitude where the driver makes a 1-unit one, so every FF2 import got a maximum-depth
+// vibrato. Its premise — "one byte per entry cannot express both the wait and the offset" — was the
+// flaw: the driver's magnitude is only THREE bits, so one nibble does hold sign plus magnitude.
+//
+// The deltas are RELATIVE AND CUMULATIVE on the low period byte, and the driver refuses an update
+// that would carry it past $00 or $FF rather than writing the high byte (docs/37 §3.2's centre-drift
+// and stopped-slide artifacts; the checks are `$9BFD`/`$9C0E`).
 //
 // The deltas are RELATIVE AND CUMULATIVE on the low period byte, clamped so the high byte never
 // changes (docs/37 §3.2's centre-drift and stopped-slide artifacts).
@@ -125,8 +130,8 @@ struct Ff2PitchEnvelope {
   std::uint16_t address = 0xFFFF;
   bool present = false;
   struct Step {
-    std::int16_t delta = 0;      // signed period units, from the 12-bit `nooo` field
-    std::uint8_t waitFrames = 0; // the high nibble of the first byte
+    std::int16_t delta = 0;      // signed period units, from the low nibble's sign + 3-bit magnitude
+    std::uint8_t waitFrames = 0; // the high nibble of the same byte
   };
   std::vector<Step> steps;
   int loopOffset = -1;

@@ -268,6 +268,38 @@ $BEFB: +1:1  −1→0                     (continuous slide, +1 unit/frame)
 $BEFD: +3:1  +1:1  −1→1               (fast initial slide then steady)
 ```
 
+**Read out of the driver this round: the entry IS one byte, and here is the stepper [D].** FF2 has no
+published disassembly, so this comes from the ROM itself through `tools/dis6502.py` (bank `$0D`, CPU
+`$9800`–`$9E0C`). The pitch stepper is `$9BB6`:
+
+```
+$9BC4  LDY $6F16,X                            ; the envelope's byte offset
+$9BC7  LDA ($C3),Y / AND #$F0 / BNE $9BE1     ; high nibble != 0 -> an entry
+$9BCD  LDA ($C3),Y / AND #$0F / BEQ $9C1B     ; both nibbles 0 -> the envelope has ended
+$9BD3  ... SBC -> offset -= low nibble, JMP $9BC4    ; `0o` = a loop, re-read at once
+$9BE1  LSR x4 -> $6F0D,X                      ; the wait, in FRAMES, is the HIGH nibble
+$9BE8  INC $6F16,X                            ; ONE byte per entry
+$9BEB  LDA ($C3),Y / AND #$0F                 ; the low nibble is the period offset
+$9BF3  AND #$08 / BNE $9C02                   ;   bit 3 is the sign
+$9C02  AND #$07                               ;   bits 0-2 are the magnitude, in period units
+```
+
+`$9BFD` and `$9C0E` are the refusals that stop an update carrying the low period byte past `$FF` or
+`$00` — the rule [Q] states as "the engine never writes the high period byte". The **volume** stepper one
+routine away (`$9B56`, entry step at `$9B88`) uses the same convention, so this is the engine's shape,
+not a quirk of one envelope.
+
+**This mattered, because the C++ decoder had drifted to TWO bytes per entry.** That reading makes
+`F0 49 41 02` into (+9, +32) where the driver makes (+0 for 15 frames, −1 for 4, +1 for 4, loop): a
+32-unit amplitude against the driver's 1, i.e. **a maximum-depth vibrato** (clamped to AKAO depth 127) at
+the wrong rate. Fixed 2026-10-11 in `decodeFf2PitchEnvelope`, and `tests/nes_ff2.cpp` now pins the game's
+real bytes rather than a synthetic pair.
+
+**Which envelopes the tracks actually select** (`scratch/nes/ff2_pitch_envelopes.py`: the `$F6` operand
+pair over all 31 tracks): `$BEC7` **35 selections over 21 tracks**, `$BEE0` 6, `$BEDD` 3, `$BEE4` 3, and
+one each for `$BEC4`, `$BECB`, `$BEF9`, `$BEFB`, `$BEFD`. So FF2's vibrato is in practice **one
+envelope**: ±1 period unit, 4-frame half-periods (7.51 Hz), behind a 15-frame delay.
+
 **The modulator character, for docs/32 §9:** every FF2 vibrato is a **square wave in
 period-offset space** (hold −d, hold +d), depth typically ±1 period unit, half-periods of 3–4
 frames (≈7.5–10 Hz), often behind a 7–15 frame delay, with two envelopes whose depth **grows over

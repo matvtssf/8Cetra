@@ -92,39 +92,27 @@ Result<Ff2PitchEnvelope> decodeFf2PitchEnvelope(std::span<const std::uint8_t> ba
   env.present = true;
   const std::size_t start = static_cast<std::size_t>(address - kFf2BankBase);
   std::size_t offset = start;
-  // TWO BYTES PER ENTRY (`LLLL nooo`), and the terminator is a whole byte:
-  //   00       end of envelope
-  //   0o (<= 0F) loop: subtract o from the envelope's byte offset, so the destination is `cur - o`
-  //              in the same 0-based bytes this walk counts in.
-  //   LLLL nooo: field = `first << 8 | second`, sign = the field's bit 11, magnitude = field >> 3
-  //              (the spec's "n:o in sign-magnitude format" with the magnitude shifted right 3),
-  //              wait = the first byte's high nibble.
-  // The spec's first example, `F0 49 41 02` = "+0 for 15, -1 for 4, +1 for 4, loop", is what this
-  // parses — and its `02` returns to the `49` pair, i.e. "loop back 2 entries" as the gloss says.
-  // ITS SECOND EXAMPLE IS NOT: `49 42 4A 42 4A 42 4B 44 4C 02` is glossed as an alternating vibrato
-  // of growing depth, but bit 11 of every pair is set, so the written format says five negative
-  // offsets of growing size (-40, -72, -72, -104, -128) — a one-way accelerating slide. The
-  // DEFINITION is what this follows, because it is what a conversion has to implement; the example's
-  // prose is unreconciled and is recorded in tests/nes_ff2.cpp and nes_ff2.h rather than bent to.
+  // ONE BYTE PER ENTRY (`LLLL nooo`), read out of the driver's own stepper (nes_ff2.h has the
+  // listing, bank $0D `$9BB6`-$9C1E): high nibble = frames to wait, bit 3 of the low nibble = the
+  // sign, bits 0-2 = the magnitude in period units. `00` ends the envelope; a zero high nibble with
+  // a nonzero low nibble loops back that many bytes (the driver subtracts the low nibble from its
+  // offset and re-reads there, `$9BD3`-$9BDE).
   for (int guard = 0; guard < 256; ++guard) {
     if (offset >= bank.size()) break;
-    const std::uint8_t lead = bank[offset];
-    if (lead == 0x00) return Result<Ff2PitchEnvelope>{std::move(env), Error{}};
-    if (lead <= 0x0F) {
-      env.loopOffset = static_cast<int>(offset) - static_cast<int>(lead & 0x7F);
-      if (env.loopOffset < static_cast<int>(start)) env.loopOffset = -1;  // outside the envelope
+    const std::uint8_t b = bank[offset];
+    if (b == 0x00) return Result<Ff2PitchEnvelope>{std::move(env), Error{}};
+    if ((b & 0xF0) == 0x00) {
+      env.loopOffset = static_cast<int>(offset - start) - static_cast<int>(b & 0x0F);
+      if (env.loopOffset < 0) env.loopOffset = -1;  // outside the envelope
       return Result<Ff2PitchEnvelope>{std::move(env), Error{}};
     }
-    if (offset + 1 >= bank.size()) break;
-    const std::uint16_t field =
-        static_cast<std::uint16_t>((static_cast<std::uint16_t>(lead) << 8) | bank[offset + 1]);
-    const int magnitude = static_cast<int>((field & 0x07FFu) >> 3);
+    const int nibble = b & 0x0F;
+    const int magnitude = nibble & 0x07;
     Ff2PitchEnvelope::Step step;
-    step.delta = (field & 0x0800u) != 0 ? static_cast<std::int16_t>(-magnitude)
-                                        : static_cast<std::int16_t>(magnitude);
-    step.waitFrames = static_cast<std::uint8_t>(lead >> 4);
+    step.delta = static_cast<std::int16_t>((nibble & 0x08) != 0 ? -magnitude : magnitude);
+    step.waitFrames = static_cast<std::uint8_t>(b >> 4);
     env.steps.push_back(step);
-    offset += 2;
+    ++offset;
   }
   return fail<Ff2PitchEnvelope>(Code::EventLimit, "FF2 pitch envelope did not terminate",
                                 address);

@@ -468,6 +468,38 @@ The contrast with AKAO is exact and worth holding onto: there the **driver** ins
 docs/10 §10.5) and the sequence can only turn it off, which is why the target needs `0xD0 LegatoOn` — a
 NES note is already "full written span, re-attacked", which is precisely what AKAO's legato restores.
 
+### 7.3 Vibrato: FF1 has none, FF2 and FF3 have pitch envelopes
+
+Asked directly on 2026-10-11 ("I know FF3 does; FF1 and 2 are a mystery to me"), and answered from each
+engine's own code:
+
+| engine | vibrato? | the mechanism | what the songs actually select |
+|---|---|---|---|
+| **FF1** | **none at all** | there is no pitch modulation in the engine: the period is written once per note (a RAM latch in `ch_freq+1` suppresses rewrites, because rewriting `$4003` resets the duty) and the sweep unit is force-disabled every frame with `$7F` | nothing to select. The only modulation is the VOLUME tremolo in envelope patterns `$EC`–`$EF`, which the import already expands as `0xA3` events (docs/36 §5) |
+| **FF2** | **yes** | a pitch envelope chosen per instrument by `$F6`'s `pp qq` operand, **by address**; one byte per entry, applied to the period's low byte | `$BEC7` — **35 of 40 selections, 21 of 31 tracks**: ±1 period unit, 4-frame half-periods (7.51 Hz), 15-frame delay (docs/37 §3.2) |
+| **FF3** | **yes** | a pitch envelope chosen by index in `$F5`–`$F7`'s third operand; two-byte entries | env **7** — **56 of 84 selections, 34 of 65 tracks**: ±1 unit, 6-frame half-periods (5.01 Hz), 24-frame delay (§4.1) |
+
+Both engines' vibrato is therefore **one envelope in practice**, and it is a square wave in period-offset
+space, not a sine — which is why the nearest AKAO shape is the bipolar square rather than a sine.
+
+**And the state in this repo, measured rather than assumed.** FF2's and FF3's envelopes are decoded into
+the model and the hub turns them into a `VibratoShape` (`nes_hub.cpp`'s `vibratoFromFf2` /
+`vibratoFromSteps`), **but `nes_to_akao.cpp` emits no `0xB4`/`0xB5` from it** — so an imported FF1/2/3
+song currently plays with **no vibrato at all**. Measured end to end on 2026-10-11:
+
+```
+build-ui\ui\akseq-qt.exe --nes-rom "FF123NES\Final Fantasy II (USA) (Proto).nes" --nes-song 18 \
+    --export-psf scratch\verify\ff2-song18.psf
+build-ui\tools\psfinfo.exe --disasm scratch\verify\ff2-song18.psf   ->  zero Vibrato events
+```
+
+The mapping exists as a design in a scratch round (`scratch/nes/VIBRATO-RESEARCH.md` §5: one `0xB4` per
+envelope selection, with the depth computed per note from that note's period) and is **not implemented**.
+FF1 needs nothing: there is no vibrato to carry, and adding one would be inventing music the hardware did
+not play. The FF2 half of that pipeline had a second defect fixed on the same day: the decoder read two
+bytes per entry where the driver reads one (docs/37 §3.2) — which would have emitted a maximum-depth
+vibrato once the emission landed.
+
 ---
 
 ## 8. Source list
