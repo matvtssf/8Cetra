@@ -2553,6 +2553,37 @@ gives 0 differing bytes, and 16–18 for "119 The Fierce Battle" — a handful o
 7,000-byte region, not a per-song driver. So the low-region patches in the table are genuinely small, and
 they are not the reason the other 47 songs run away.
 
+### 7.3d The loop flag is the terminator, not a loop start — and what that means for a driver
+
+**[M] A BRR stream's LOOP FLAG sits on the LAST block of every one of the library's 25 looped samples.**
+Measured over `FF5SNES/sample_library.json` against the ROM: `directory loop offset == the first
+loop-flagged block` holds for **0** rows, and `rows whose LAST block carries the loop flag` is **25 of 25**.
+No row has the flag anywhere else, and no row lacks one.
+
+**Why this matters, because the two are easy to conflate.** The S-DSP does not take a loop start address
+from a register when a sample is uploaded: it finds the loop by scanning the BRR stream for the first block
+whose bit 1 is set, and repeats from there. So a stream whose only flagged block is the last one repeats the
+**entire sample**, not the sustain loop the directory names. Those are different loops, and this document
+has already been wrong once by treating them as one thing.
+
+**What the directory's second field is, then.** It is a **loop ADDRESS** (not a length — a `delta` of
+`loop - start` is +27/+594/+1242/+2295 on real rows), and a delta of `0` means **no loop**. It is what the
+driver writes to the DSP's LOOP register. The library keeps this field and reports it per sample with its
+seam measurement (§7.3b's loop work), and it is the loop a driver should honour.
+
+**The consequence for anyone playing this library — [U], because it is not yet built.** A driver must place
+the loop flag at the directory's loop offset rather than trusting the flag the extracted stream happens to
+carry. `buildFf5BankForImport` copies the cartridge's BRR verbatim, which is right for the audio and wrong
+for the loop point: it currently sets `AkaoArticulation::spuLoop` from the directory field while the copied
+bytes still carry the terminator flag, so the DSP would ignore `spuLoop` and repeat the whole sample. **No
+audible claim is made either way here** — the headless player starts no audio device for any game, FF4
+included, so this is a code-path reading rather than something heard.
+
+**This is a fix for the library generator, not for the reader.** Moving the flag is a one-bit change per
+looped row (clear bit 1 on the last block, set it on the block at `loopOffsetBytes`), and it should be done
+where the WAVs and the sample section are produced, so a `.wav` audition and a driver hear the same loop.
+Until it is done, treat the extracted loop points as **recorded and measured but not yet applied**.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in
