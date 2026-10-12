@@ -348,6 +348,13 @@ struct ExportReport {
   int eventCoveragePercent = 0;
   std::size_t sequenceOffsetInOverlay = 0;  // where the sequence sits in the song's own program
   bool programRecompressed = true;
+  // WHAT THE LAYOUT HAD TO SAY ABOUT ITSELF. An image-less model's layout can only report a problem
+  // through `Sequence::diagnostics`, and those were dropped here - so a track whose timing could not be
+  // expressed in AKAO's delta table was written with NO timing bytes at all and the export looked
+  // successful. That is exactly how "the FF3 decay is still not working" stayed hidden: every
+  // `0xA3 Volume` ended up adjacent, the stream's clock never advanced, and nothing told the caller.
+  // The notes are carried verbatim so a caller, and the user, can see them.
+  std::vector<std::string> layoutNotes;
 };
 
 // A CALLER-SUPPLIED REWRITE OF THE EXPORTED IMAGE, applied after the edited sequence has been patched

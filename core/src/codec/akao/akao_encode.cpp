@@ -781,8 +781,13 @@ void layoutImageLessSequence(Sequence& seq) {
     std::vector<std::uint32_t> indexMap;
     const char* why = nullptr;
     if (!insertTimingFiller(track, indexMap, &why)) {
+      // MARKED SO IT CANNOT BE MISTAKEN FOR AN INFORMATIONAL NOTE. The model's own ticks could not be
+      // reached from the byte stream, so this track is being written WITHOUT timing bytes and will play
+      // at the wrong time. The caller turns a leading "WARNING: " into a visible warning rather than
+      // another line of provenance - losing this distinction is what let the FF3 decay stay broken
+      // behind a successful-looking export.
       seq.diagnostics.push_back(
-          std::string("an image-less track's timing could not be encoded: ") + why +
+          std::string("WARNING: an image-less track's timing could not be encoded: ") + why +
           " (the model's own ticks cannot be reached from the byte stream, so the export would "
           "play at the wrong time)");
       indexMap.clear();

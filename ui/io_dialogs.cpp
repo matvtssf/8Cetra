@@ -1415,6 +1415,27 @@ bool exportPsfToPath(const QString& sourcePath, const akseq::codec::akao::Sequen
     setError(report.error.detail.empty() ? std::string("PSF export failed") : report.error.detail);
     return false;
   }
+  // THE LAYOUT'S NOTES ARE SHOWN, NOT SWALLOWED. Until now an image-less export could write a track
+  // with no timing bytes at all (its model ticks were not expressible in AKAO's delta table) and still
+  // report success - the notes lived in `Sequence::diagnostics` and nobody read them. That is how the
+  // FF3 volume decay stayed broken while every test was green.
+  //
+  // A note beginning "WARNING: " is a REAL problem with the file just written (wrong timing, not
+  // provenance), and it is raised through the same error channel the user already sees. The rest are
+  // informational and stay on stderr so the log has them without interrupting an export that worked.
+  std::string timingWarning;
+  for (const std::string& note : report.value.layoutNotes) {
+    if (note.rfind("WARNING: ", 0) == 0) {
+      if (timingWarning.empty()) timingWarning = note;
+      std::fprintf(stderr, "psf export: %s\n", note.c_str());
+    } else {
+      std::fprintf(stderr, "psf export: layout note: %s\n", note.c_str());
+    }
+  }
+  std::fflush(stderr);
+  if (!timingWarning.empty()) {
+    setError(timingWarning);
+  }
   return true;
 }
 

@@ -754,6 +754,10 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   report.preservedFromSource = encodeReport.preservedBytes;
   report.eventCoveragePercent = encodeReport.eventCoveragePercent();
   report.sequenceOffsetInOverlay = sequenceInExe;
+  // THE LAYOUT'S OWN NOTES ARE CARRIED OUT, NOT DROPPED. A layout that could not express a track's timing
+  // says so in `Sequence::diagnostics`; losing them here is what let an export with no timing bytes at all
+  // look successful, which is how the FF3 decay stayed broken behind a green test suite.
+  if (toEncode != nullptr) report.layoutNotes = toEncode->diagnostics;
   return Result<ExportReport>{report, Error{}};
 }
 
