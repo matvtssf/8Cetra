@@ -50,6 +50,17 @@ int main(int argc, char** argv) {
                                                    "instruments with the name scorer."),
                                     QStringLiteral("N"));
   parser.addOption(snesSongOption);
+
+  // ---- FF5 SNAPSHOTS GET THE SAME HEADLESS ENTRY POINT AS THE ROMS ---------------------------------
+  //
+  // The FF4/FF5 import is reachable only through a file dialog and the Open modal, neither of which a
+  // script can drive — and the two real defects of the round before last lived in exactly that
+  // unexercised seam (see the comment above `romOption`). A `.spc` is ONE song with no index to choose,
+  // so this is a single flag and it calls the SAME `openSpc` a user's clicks call.
+  QCommandLineOption spcOption(QStringLiteral("spc"),
+                               QStringLiteral("Open an FF5 .spc snapshot (or refuse it, saying why)."),
+                               QStringLiteral("path"));
+  parser.addOption(spcOption);
   QCommandLineOption replaceBankOption(
       QStringLiteral("replace-bank"),
       QStringLiteral("With --snes-song, import through the FF4 sample bank instead of the FF7 one "
@@ -373,6 +384,34 @@ int main(int argc, char** argv) {
       for (const std::string& line : window.snesImportReport()) std::printf("%s\n", line.c_str());
       std::fflush(stdout);
     }
+  }
+
+  if (parser.isSet(spcOption)) {
+    QString spcError;
+    if (!window.openSpc(parser.value(spcOption).toStdString(), &spcError)) {
+      // THE SHELL'S OWN SENTENCE, so a refusal a script reads is the refusal a user sees.
+      std::fprintf(stderr, "--spc: %s\n", spcError.toUtf8().constData());
+      return 1;
+    }
+    // Printed so a script can read what was LOADED rather than infer it from the absence of an error:
+    // the title, the tick length and a per-track note/tie/rest split. The split matters because the
+    // decoder records every walked note event, so comparing against notes alone looks like a large
+    // loss that is really a category difference — a mistake this session has already made twice.
+    std::printf("spc: %s\n", parser.value(spcOption).toUtf8().constData());
+    std::printf("spc-title: %s\n", window.currentSongTitle().toUtf8().constData());
+    std::printf("spc-length-ticks: %d\n", window.currentSongLengthTicks());
+    std::printf("spc-tracks:");
+    for (int t = 0; t < static_cast<int>(window.currentSequence().tracks.size()); ++t) {
+      std::size_t notes = 0, ties = 0, rests = 0;
+      for (const auto& event : window.currentSequence().tracks[static_cast<std::size_t>(t)].events) {
+        if (event.category == akseq::codec::akao::Category::Note) ++notes;
+        if (event.category == akseq::codec::akao::Category::Tie) ++ties;
+        if (event.category == akseq::codec::akao::Category::Rest) ++rests;
+      }
+      std::printf(" %d:%zu/%zu/%zu", t, notes, ties, rests);
+    }
+    std::printf("\n");
+    std::fflush(stdout);
   }
 
   const QStringList args = parser.positionalArguments();

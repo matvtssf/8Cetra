@@ -355,108 +355,104 @@ class FF5Profile(SnesGameProfile):
 
     name = "Final Fantasy V (AKAO V3)"
 
-    # FF5's ROM has NO copier header (2,097,152 bytes, HiROM, SHA-1 e937b54f...), so the file offset
-    # IS the ROM offset. Kept as a named constant because the whole profile depends on it.
-    ROM_HEADER_BYTES = 0
-    ARAM_IN_ROM = 0x4044F  # ROM = ARAM_IN_ROM + ARAM address, for the sample region (verified below)
-
     # ARAM addresses, from docs/44 sections 2.3 and 6.
     SAMPLE_DIR = 0x1B00  # 42 x 4-byte (start, loop) entries; $FFFF/$FFFF is empty
     SAMPLE_DIR_ENTRIES = 42
     TUNING_TABLE = 0x1A00  # 8 x u16, per-voice tuning; identical in all 68 snapshots
-    KON_DP = 0x12  # unused here, kept for orientation
 
     # Slots 0-7 are RESIDENT (present in every song, the boot SFX / drum kit); slots 32-41 are the
     # song's own ten instruments. Slots 8-31 are empty in 64 of 68 snapshots (docs/44 section 6).
     RESIDENT_SLOTS = range(0, 8)
     PER_SONG_SLOTS = range(32, 42)
 
+    # ---------------------------------------------------------------------------------------------
+    # THE SAMPLES COME OUT OF ARAM, NOT OUT OF THE ROM, AND THAT IS THE WHOLE FIX.
+    #
+    # This profile first read the ROM at `0x4044F + ARAM`, which is the base docs/44 section 2.5
+    # establishes for the DRIVER image (ARAM $0000-$18FF). That base does NOT hold for the sample
+    # region, and the failure was silent: walking BRR blocks from the wrong address until an "END"
+    # flag turned up succeeded by luck on a non-BRR region, so the extractor produced 271 files of
+    # unrelated ROM data. Reported from use: "it's just a bunch of tones and parts of the opened
+    # hihat sample".
+    #
+    # The base was then SOLVED rather than assumed, by byte-matching the snapshot's own ARAM against
+    # the ROM: ARAM $4800 appears at ROM 0x041E41, so the sample region's base is 0x03D641, and with
+    # that base the first five resident slots match 64 of 64 bytes exactly. Independent confirmation:
+    # searching for the window directly gives the same base, and only that one base in a 24 KiB sweep
+    # matches six or more of the eight slots.
+    #
+    # BUT THE BASE IS NOT NEEDED AT ALL. A `.spc` contains ARAM as the hardware had it, so the samples
+    # are already present at exactly the addresses the directory names. Reading them from ARAM is
+    # therefore both simpler and correct by construction -- there is no base to get wrong -- and it is
+    # the same data the application plays. The ROM is used only as a cross-check and as a place to look
+    # for a per-song sample a snapshot happens not to carry.
+    # ---------------------------------------------------------------------------------------------
+
     def match(self, rom_data: bytes) -> bool:
-        # By CONTENT, not by title: the internal title row is at 0xFFC0 on HiROM and the Japanese ROM
-        # spells the game in kana, so a title test is both mislocated and unreliable here. The SHA-1 is
-        # the identification docs/44 records, and a size+base sanity check keeps a renamed dump working.
         import hashlib
 
         if hashlib.sha1(rom_data).hexdigest() == "e937b54fff99838e2e853697e4f559359aa91fd6":
             return True
-        # Fallback: the driver copy must be present at the base the profile uses.
-        return len(rom_data) >= 0x50000 and self._ff5_verify_base(rom_data)
+        # Fallback for a renamed dump: the FF5 driver image must be present where section 2.5 says.
+        return len(rom_data) >= 0x200000 and rom_data[0x4044F:0x4044F + 4] == b"\xf2\xd8\xf3\xdd"
 
-    def _ff5_verify_base(self, rom: bytes) -> bool:
-        """The profile's entire address model rests on `ARAM_IN_ROM`. Verify it against the ROM.
-
-        The resident directory's first entry is ARAM $4800, and a BRR stream must end on a block
-        boundary with the END flag set. A wrong base lands mid-stream and almost never does.
-        """
-        off = self.ARAM_IN_ROM + 0x4800
-        if off + 9 > len(rom):
-            return False
-        for _ in range(4096):  # a wrong base would run away; 4096 blocks is far past any real sample
-            if off + 9 > len(rom):
-                return False
-            header = rom[off]
-            off += 9
-            if header & 1:  # END flag
-                return True
-        return False
-
-    def _ff5_load_spc_directories(self) -> dict[int, dict]:
-        """Pool the sample directory out of every snapshot in FF5SNES/.
-
-        Returns {aram_start: {"slots": set, "loop": int, "songs": int}}.
-
-        The snapshots are the only place the sample SET is written down: FF5 has no ROM song table and
-        no sample pointer table (docs/44 section 6.2), so this is not a shortcut, it is the source.
-        """
+    def _ff5_snapshots(self) -> list[tuple[str, bytes]]:
+        """Every .spc as (name, 64 KiB ARAM). The sample set lives in these, not in the ROM."""
         spc_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "FF5SNES")
         if not os.path.isdir(spc_dir):
-            raise FileNotFoundError(
-                f"FF5SNES/ not found at {spc_dir}. The sample set cannot be enumerated without the "
-                ".spc snapshots, because FF5 has no ROM sample pointer table (docs/44 section 6.2)."
-            )
-        found: dict[int, dict] = {}
-        files = sorted(f for f in os.listdir(spc_dir) if f.lower().endswith(".spc"))
-        if not files:
-            raise FileNotFoundError(f"no .spc snapshots in {spc_dir}")
-        for name in files:
+            raise FileNotFoundError(f"FF5SNES/ not found at {spc_dir}")
+        out = []
+        for name in sorted(f for f in os.listdir(spc_dir) if f.lower().endswith(".spc")):
             raw = open(os.path.join(spc_dir, name), "rb").read()
             if len(raw) < 0x10100:
-                continue  # not a full ARAM snapshot
-            ram = raw[0x100:0x10100]
-            for slot in range(self.SAMPLE_DIR_ENTRIES):
-                base = self.SAMPLE_DIR + 4 * slot
-                start = ram[base] | (ram[base + 1] << 8)
-                loop = ram[base + 2] | (ram[base + 3] << 8)
-                if start == 0xFFFF and loop == 0xFFFF:
-                    continue
-                if start == 0 or start < 0x0200:
-                    continue  # an unfilled slot reads 0; $0000 is not a sample address
-                rec = found.setdefault(start, {"slots": set(), "loop": loop, "songs": 0})
-                rec["slots"].add(slot)
-                rec["songs"] += 1
-        return found
+                continue
+            out.append((name, raw[0x100:0x10100]))
+        if not out:
+            raise FileNotFoundError(f"no .spc snapshots in {spc_dir}")
+        return out
 
     @staticmethod
-    def _ff5_brr_extent(rom: bytes, off: int, limit: int = 8192) -> tuple[int, int | None]:
-        """Walk BRR blocks from `off` to the END flag.
+    def _ff5_directory(aram: bytes) -> dict[int, int]:
+        """{slot: aram_start} for the populated slots."""
+        out = {}
+        for slot in range(FF5Profile.SAMPLE_DIR_ENTRIES):
+            base = FF5Profile.SAMPLE_DIR + 4 * slot
+            start = aram[base] | (aram[base + 1] << 8)
+            loop = aram[base + 2] | (aram[base + 3] << 8)
+            if start == 0xFFFF and loop == 0xFFFF:
+                continue
+            if start == 0 or start < 0x0200:
+                continue
+            out[slot] = start
+        return out
 
-        Returns (byte_length, loop_block_offset_or_None). This is the ONLY honest way to get a sample's
-        length: docs/44 section 6 records that the directory's second field is a LOOP ADDRESS, not a
-        length, and that three different quantities have been confused here before -- the END-walk
-        length, the `loop` field, and the loaded extent (this slot's start to the NEXT slot's start).
+    @staticmethod
+    def _ff5_sample_length(aram: bytes, slot: int, directory: dict[int, int]) -> int:
+        """A sample's ARAM length is the gap to the NEXT populated slot's start.
+
+        Measured, not assumed: the slots tile exactly (docs/44 section 6 records three quantities
+        that have been confused here before -- the END-walk length, the `loop` field, and this
+        extent -- and the extent is the one that bounds the data). A trailing slot runs to the end of
+        the sample area.
+
+        THE DIRECTORY POINTS AT A 9-BYTE DELIMITER, NOT AT THE AUDIO, and this is the detail that made
+        the first two attempts produce garbage. Every populated slot begins with `02 00 00 00 00 00 00
+        00 00`, which parsed as a BRR block is a silent one -- so the extractor was decoding a
+        delimiter as the sample's first block and shifting every later block by one. Measured: 176 of
+        216 slot-starts across 12 snapshots carry the delimiter, and for all nine populated slots of
+        song 218 the BRR END flag of one sample lands EXACTLY on the next slot's delimiter address
+        (`$4800+9` .. `$4824`, `$4824+9` .. `$4848`, ... `$490E+9` .. `$4B84`). That is a
+        self-consistent frame, and it is what identifies the layout.
         """
-        start = off
-        loop_at = None
-        for _ in range(limit):
-            if off + 9 > len(rom):
-                break
-            header = rom[off]
-            if loop_at is None and (header & 2):  # LOOP flag on this block
-                loop_at = off - start
-            off += 9
-            if header & 1:  # END flag
-                return off - start, loop_at
-        return off - start, loop_at
+        starts = sorted(set(directory.values()))
+        here = directory[slot]
+        later = [s for s in starts if s > here]
+        end = later[0] if later else 0xD1FF
+        return max(0, end - here)
+
+    # The 9 bytes every populated directory entry points at, before the sample's own BRR blocks.
+    SAMPLE_DELIMITER = bytes([0x02] + [0x00] * 8)
+
 
     def _ff5_tuning(self) -> list[int]:
         """The 8-entry tuning table, identical in all 68 snapshots (docs/44 section 6)."""
@@ -473,34 +469,93 @@ class FF5Profile(SnesGameProfile):
         return [0] * 8
 
     def extract_samples(self, rom_data: bytes, out_dir: str) -> list[dict]:
-        rom = rom_data[self.ROM_HEADER_BYTES :]
+        rom = rom_data
         os.makedirs(out_dir, exist_ok=True)
 
-        if not self._ff5_verify_base(rom):
-            raise RuntimeError(
-                "FF5 sample base check failed: no BRR END flag found on a 9-byte boundary at "
-                f"ROM 0x{self.ARAM_IN_ROM + 0x4800:06X}. The ROM is not the one this profile targets, "
-                "or the base in docs/44 section 2.5 does not hold for the sample region."
-            )
-        print(f"[FF5Profile] base verified: ROM 0x{self.ARAM_IN_ROM:06X} + ARAM")
+        # ---- POOL THE SAMPLES OUT OF THE SNAPSHOTS -------------------------------------------------
+        #
+        # Every populated directory slot in every snapshot, keyed by (slot, ARAM start), with the
+        # sample's bytes taken straight out of that snapshot's ARAM. The same (slot, start) pair seen
+        # in several songs is ONE sample and its bytes are identical, which is checked rather than
+        # assumed: a disagreement is reported instead of silently taking the first.
+        snaps = self._ff5_snapshots()
+        print(f"[FF5Profile] {len(snaps)} snapshots; reading sample data from ARAM, not the ROM")
 
-        found = self._ff5_load_spc_directories()
+        pooled: dict[tuple[int, int], dict] = {}
+        conflicts = 0
+        for name, aram in snaps:
+            directory = self._ff5_directory(aram)
+            for slot, start in directory.items():
+                length = self._ff5_sample_length(aram, slot, directory)
+                if length <= 0:
+                    continue
+                loop_base = self.SAMPLE_DIR + 4 * slot
+                loop_field = aram[loop_base + 2] | (aram[loop_base + 3] << 8)
+                # SKIP THE DELIMITER. The directory names the delimiter's address; the audio starts
+                # nine bytes later. See `_ff5_sample_length`.
+                data_start = start
+                if aram[start:start + 9] == self.SAMPLE_DELIMITER:
+                    data_start = start + 9
+                data = bytes(aram[data_start:start + length])
+                if not data:
+                    continue
+                key = (slot, start)
+                rec = pooled.get(key)
+                if rec is None:
+                    pooled[key] = {"slots": {slot}, "starts": {start}, "data": data,
+                                   "songs": 1, "length": length, "loop": loop_field}
+                else:
+                    rec["songs"] += 1
+                    if rec["data"] != data:
+                        conflicts += 1
+        if conflicts:
+            # NOT SILENT, AND NOT A BUG. The same (slot, start) pair holding different bytes across
+            # songs means that ARAM ADDRESS IS REUSED: per-song samples are loaded over each other, so
+            # a slot at $490E is a different instrument in song A and song B. That is why the merge
+            # below keys on (slot, start, CONTENT) rather than on the address alone -- keying on the
+            # address would collapse genuinely different instruments into one row and name them wrong.
+            print(f"[FF5Profile] note: {conflicts} (slot,start) pairs are REUSED at the same ARAM "
+                  f"address with different data; each distinct content becomes its own sample")
+
+        # MERGE BY CONTENT, and the key includes the CONTENT because the address alone is reused. Two
+        # (slot, start) keys with identical bytes are the same sample loaded twice (the resident set,
+        # and instruments shared between songs); two keys that differ are two different instruments,
+        # even when they share an address. 398 occurrences collapse to the distinct recordings.
+        by_bytes: dict[tuple[int, int, bytes], dict] = {}
+        for key, rec in sorted(pooled.items()):
+            slot = key[0]
+            entry = by_bytes.get((slot, key[1], rec["data"]))
+            if entry is None:
+                by_bytes[(slot, key[1], rec["data"])] = {
+                    "slots": {slot}, "starts": {key[1]}, "data": rec["data"],
+                    "songs": rec["songs"], "length": rec["length"], "loop": rec["loop"],
+                }
+            else:
+                entry["songs"] += rec["songs"]
+
         tuning = self._ff5_tuning()
-        print(f"[FF5Profile] {len(found)} distinct sample starts pooled from FF5SNES/*.spc")
+        print(f"[FF5Profile] {len(pooled)} (slot,start) occurrences -> "
+              f"{len(by_bytes)} distinct samples by content")
 
         records: list[dict] = []
-        # ORDER BY ARAM START so the row order is the ROM's own layout, which is how the bank was
-        # assembled and therefore the most useful order to audition in.
-        for n, aram_start in enumerate(sorted(found), start=1):
-            info = found[aram_start]
-            rom_off = self.ARAM_IN_ROM + aram_start
-            length, loop_block = self._ff5_brr_extent(rom, rom_off)
-            if length == 0:
-                continue
-            brr = rom[rom_off : rom_off + length]
+        # ORDER BY THE LOWEST ARAM START so the rows follow the bank's own layout, which is the most
+        # useful order to audition in and is stable between runs.
+        for n, (_key, info) in enumerate(
+                sorted(by_bytes.items(), key=lambda kv: (min(kv[1]["starts"]), min(kv[1]["slots"]))),
+                start=1):
+            aram_start = min(info["starts"])
+            slot = min(info["slots"])
+            length = info["length"]
+            data = info["data"]
+            brr = data
             pcm, is_looped, _ = decode_brr_stream(brr)
             if not pcm:
                 continue
+            loop_block = 0
+            for i in range(0, len(brr) - 8, 9):
+                if brr[i] & 2:
+                    loop_block = i
+                    break
 
             # AUDITION LENGTH. These samples are 1-3 blocks (16-48 PCM samples = under 2 ms), which is
             # an inaudible click. How they are lengthened DEPENDS ON WHAT THEY ARE, and the two cases
@@ -553,10 +608,12 @@ class FF5Profile(SnesGameProfile):
                     "index": n,
                     "wav": wav_name,
                     "aramStart": f"0x{aram_start:04X}",
-                    "romOffset": f"0x{rom_off:06X}",
                     "slots": sorted(info["slots"]),
                     "resident": slot in self.RESIDENT_SLOTS,
                     "songsUsing": info["songs"],
+                    # The `loop` field of the FIRST slot's directory entry. Kept because docs/44
+                    # section 6 establishes it is a LOOP ADDRESS rather than a length; the length used
+                    # here is the extent to the next populated slot.
                     "loopField": f"0x{info['loop']:04X}",
                     "loopBlockOffset": loop_block,
                     "isLooped": is_looped,

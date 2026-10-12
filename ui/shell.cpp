@@ -28,6 +28,7 @@
 // extension cannot tell the two games apart and `probeFf5Spc` is what does.
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
 
@@ -6443,31 +6444,57 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
 
   // ---- THE CONVERSION TO PLAYABLE AKAO --------------------------------------------------------------
   //
-  // THE CONVERSION IS THE ONE STEP THAT DOES NOT EXIST YET, and it is deliberately not faked. Everything
-  // above this line is real and committed: the snapshot loads, the driver is identified from its own
-  // data, and the sequence decodes to 788 notes for 218 The Silent Beyond with no unresolved jumps. What
-  // is missing is `ff5 -> FF7 AKAO`, which is shared task-13 and lands as its own files
-  // (`akao_snes_v3_convert.h/.cpp`).
+  // `decodeFf5SpcToFf7` does the whole job in one call: decode the snapshot, then convert to a Sequence
+  // that `akao::encode()` accepts with ZERO unclaimed bytes. It is the same contract FF4's
+  // `decodeSnesSongToFf7` satisfies, which is what lets the rest of this function mirror `openSnesSong`.
   //
-  // This is the single call site to change when it arrives. Until then the import stops here WITH A
-  // SENTENCE rather than loading a partial sequence: an empty or half-converted document would look like
-  // a successful import of a silent song, which is worse than a refusal because nothing about it is
-  // visibly wrong.
-  //
-  // What is worth recording for whoever fills this in: the sequence must be built so `akao::encode()`
-  // accepts it with ZERO unclaimed bytes, exactly as `decodeSnesSongToFf7` does for FF4 — header scalars
-  // (id, size, length, trackBits), every Track::offset, every Event::offset and operandBytes, contiguous
-  // events, and no gaps. The rest of this function then mirrors `openSnesSong`'s tail: move the sequence
-  // into `seq_`, load the bank, `playback_.load(...)`, `undo_.reset(seq_)`, `refreshFromModel()`.
-  if (error) {
-    *error = QStringLiteral(
-                 "%1: the FF5 sequence decoded (%2 notes, %3 tracks) but the FF5 -> FF7 conversion is not "
-                 "built into this binary yet, so it cannot be opened.")
-                 .arg(QString::fromStdString(song.title))
-                 .arg(song.noteCount)
-                 .arg(song.tracks.size());
+  // THE OPTIONS ARE DELIBERATELY MINIMAL. `songSampleIds` is handed the song's own directory slots
+  // because the converter uses them to resolve a ProgramChange to the right sample; the mapping and
+  // transpose maps are the ones the user remembered for SNES imports (empty on a first open, which the
+  // converter documents as "the program number is the sample id"). Nothing here invents a value.
+  akseq::codec::snes::Ff5ConvertOptions opts{};
+  opts.songSampleIds = song.sampleIds;
+  opts.instrumentMapping = rememberedSnesMapping_;
+  opts.instrumentTransposeSemitones = rememberedSnesTranspose_;
+  opts.convertSwellsToExpressionFade = true;
+  // FF5's echo is boot configuration rather than a per-song table: its delay measures 80 ms in all 57
+  // templates and its FIR set is 0 in all 56 non-silent ones (docs/44 section 5.2), so the converter
+  // picks the preset from the snapshot's own DSP echo registers. 7 is the same default the FF4 path
+  // uses and the converter overrides it from the snapshot when it can.
+  opts.reverbType = 7;
+
+  auto converted = akseq::codec::snes::convertFf5SongToFf7(song, opts);
+  if (!converted.ok()) {
+    if (error) {
+      *error = QStringLiteral("FF5 convert: %1")
+                   .arg(QString::fromStdString(converted.error.detail));
+    }
+    return false;
   }
-  return false;
+
+  seq_ = std::move(converted.value);
+
+  std::string playError;
+  // THE BANK. `replaceSnesBank_` is the mapping modal's Replace Soundbank choice, and it is honoured
+  // here for the same reason `openSnesSong` honours it: without it the sequence carries FF7 programs
+  // while an FF5 bank plays them, which is the mismatch the FF4 path's long comment describes. An FF5
+  // bank builder does not exist yet, so the choice is recorded rather than silently ignored, and the
+  // default path plays through the FF7 bank exactly as an FF4 import does by default.
+  std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+  if (replaceSnesBank_) {
+    snesBankDetail_ = "FF5 sample-bank replacement is not implemented yet; playing through the FF7 bank";
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
+    statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+  }
+
+  undo_.reset(seq_);
+  selectedEditTrack_ = -1;
+  selectedEditIndex_ = 0;
+  refreshEditActions();
+  resetReverbPlaybackState();
+  refreshFromModel();
+  return true;
 }
 
 std::string MainWindow::nesSongTitle(int song) const {
