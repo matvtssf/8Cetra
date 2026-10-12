@@ -429,22 +429,27 @@ DECODE SHA-256 78937cbeb535d6eae45aba3b51550004d748ad073111286983621194087700e5
 
 The hash covers `addr:length:bytes` per instruction, ascending — deliberately, because **an instruction
 *count* can agree while the instruction *split* differs**, which is exactly the class of bug that bit this
-table. **And it has been checked: a second decoder, written independently from two published ISA listings
-without reading this one's code, computes the identical SHA-256.** Two independent implementations
-therefore agree byte-for-byte on all 5,659 bytes of the driver — which is a much stronger statement than
-either agreeing with itself, and a stronger statement than the "69.6% walk coverage with 6 unexplained gaps"
-that the verifier had previously recorded as an open defect. Those "gaps" were never gaps in the code: a
-naive walk cannot follow this driver's push-hi/push-lo-then-`RET` dispatch idiom. A linear tiling of
-`$0200`–`$181A` reproduces the same instruction set, which also shows **there is no interleaved data in that
-range** — every byte belongs to exactly one instruction, ending precisely at `$181B`.
+table. **Three independent passes now produce the identical hash:**
 
-> **This is a cross-implementation check, not proof of the table** — see §5A.1: on an ISA with no illegal
-> opcodes, a contiguous walk can only fail at the far boundary, and a null test measured it catching 0.3% of
-> single-entry corruptions. Two decoders agreeing rules out a *split* error and a *desync*; it does not rule
-> out both having inherited the same wrong length for an opcode neither exercises. The evidence that the
-> table is *correct* is different and stronger: the 46-byte length table matches VGMTrans uniquely, the four
-> opcodes a previous round's disassembler got wrong are correct here, and a validator that consumes the
-> table catches in-memory corruption — subject to the coverage caveat in §5A.7.
+| check | what it proves | result |
+|---|---|---|
+| recursive walk from 70 roots | every instruction is **reachable** | 2,695 instructions, `$0200`–`$181A`, 0 unresolved targets |
+| plain linear tiling of the region | there is **nothing between** them — no interleaved data, no hidden holes | 2,695 instructions, ends exactly at `$181B` |
+| a decoder written independently from two published ISA listings | the instruction **split** is not an artefact of one implementation | identical SHA-256 |
+
+**The two halves prove different things and must not be merged:** the walk proves reachability, the tiling
+proves there is no gap. Together they mean `$0200`–`$181A` is code end to end, ending exactly where the four
+tables (`$181B`, `$182B`, `$1887`, `$18B5`) begin. That also retro-explains the six "gaps" an earlier naive
+walk reported: **they were never holes** — they were code reachable only through the push-hi/push-lo-then-
+`RET` dispatchers, which no branch-following walk can reach.
+
+> **And this is NOT evidence that the opcode table is correct.** A uniformly wrong table would tile just as
+> cleanly, and two decoders that inherited the same wrong length for an opcode neither exercises would hash
+> the same. The *table's* evidence is separate: the 46-byte length law matching VGMTrans uniquely, the four
+> opcodes a previous round's disassembler got wrong being correct here, and the coverage-inclusive
+> corruption test of §5A.7. **Region structure and table correctness are two claims; this section is only
+> the first.** Keeping them apart matters because this round already carries §5A.1, the lesson that tiling
+> must never be cited as evidence for a table.
 
 ### 3.4 The tempo law
 
@@ -648,55 +653,61 @@ present, not that the tracks execute them as notes. A trustworthy count needs th
 
 Operands are **length, then a signed semitone delta** — not an absolute target note. It runs free.
 
-**The ending phrase, and the relative-jump resolution.** Silent Beyond's string tracks contain a `GOTO`-class
-event whose operand bytes are `FA 35 19`, and **exactly four songs contain that byte sequence** — verified by
-a four-encoding search so a wrong opcode number could not silently produce a wrong count:
+**The ending phrase, and why it is probably NOT what the user is hearing — stated as the correction it is.**
+
+Four songs contain the byte sequence `FA 35 19`, verified with a four-encoding search so a wrong opcode
+number could not silently produce a wrong count:
 
 | byte pattern searched | files found |
 |---|---|
-| `FA 35 19` | **4** — 217 The Last Battle, 218 The Silent Beyond, 219 Dear Friends, 220 Final Fantasy, once each |
+| `FA 35 19` | **4** — 217 The Last Battle, 218 The Silent Beyond, 219 Dear Friends, 220 Final Fantasy, once each, always at ARAM `$2604` |
 | `F4 35 19` | 0 |
 | `FA 19 35` | 0 |
 | `F4 19 35` | 0 |
 
 **Exactly four songs, not five** — an earlier report listed 221 A New Origin, which does not contain the
-pattern in any of the four encodings. The cause of the fifth was a raw two-byte search for `35 19`, which
-matched operand bytes of an unrelated instruction rather than a `$FA` opcode; the author found and reported
-this themselves.
+pattern in any encoding. The cause of the fifth was a raw two-byte search for `35 19`, which matched
+operand bytes of an unrelated instruction rather than a `$FA` opcode; the author found and reported this
+themselves.
 
-**The jump operand `$1935` is not an absolute address, and this resolves an apparent contradiction.**
-`$1935` lies *inside* the 15-byte duration table (`$192F`–`$193D`), so executing there would decode
-`CLRP / AND A,$18 / BPL / OR A,#$06 / …`, which is not a phrase. But `$1935` is a perfectly valid
-**relative** operand: the driver computes jump destinations as `operand + dp $06/$07` (`ADDW $06` at
-`$0996`, `$0A27` and `$05CB`). So the operand is genuine and the phrase is reached through that base — with
-the value of `dp $06/$07` a property of the load, not of the song (`$1636` for song 101, `$FE53` for song
-218 in the snapshots).
+**But neither reading of that operand reaches the shared phrase.** `$1935` as an *absolute* address lands
+inside the 15-byte duration table (`$192F`–`$193D`), where it would decode as
+`CLRP / AND A,$18 / BPL / OR A,#$06 / …` — not a phrase. And `$1935` as a *relative* operand does no better:
+the driver computes jump destinations as `operand + dp $06/$07`, and the base differs per song
+(`$0926`, `$53FE`, `$4083`, `$3A39` for the four songs), giving targets `$225B`, `$6D33`, `$59B8`, `$536E` —
+four unrelated addresses with no phrase character between them.
 
-The ending phrase itself begins at ARAM `$195E` and reads
-`D2 78 EA 05 D6 06 0C E4 06 74 F2` — volume, program change, then
-**`$D6 06 0C` = pitch slide, length 6, +12 semitones**, then octave, note, end. It is byte-identical in
-**68 of 68** snapshots, i.e. part of the driver's shared phrase bank, which is entered through the 15-entry
-pointer table at `$193E`–`$195B` (`$195E $1969 $1974 $1982 … $19AD $19C5 $19D4`).
+**And nothing references the shared phrase at all.** The phrase at ARAM `$195E` is part of the driver's
+phrase bank — byte-identical in **68 of 68** snapshots — entered through the pointer table at `$193E`
+(`$195E $1969 $1974 $1982 · $0000 · $1994 $19AD $19C5`). **A search of the entire song region
+`$1C00`–`$2C00` for the little-endian operand `$195E` returns zero occurrences**, and no command handler
+indexes that table through a variable.
 
-> **Correction to an earlier draft of this paragraph.** It recorded the phrase as starting at `$195C`.
-> `$195C`–`$195D` is `D4 19`, a pointer — the last entry of the table at `$193E` — so the phrase starts two
-> bytes later, at `$195E`. The `$D6 06 0C` the verdict rests on is genuinely inside it.
+> **Correction, and it withdraws a claim rather than softening it.** An earlier draft of this document said
+> the ending of *The Silent Beyond* plays the shared phrase at `$195E` with its `$D6 06 0C` octave glide,
+> and that this explained the user's intuition about "a couple of songs". **The phrase is real, the glide is
+> real, the four songs are real — and the connection to this song's ending is not supported.** The `FA 35 19`
+> co-occurrence was found on a walk built from the *wrong* header (§2.4), and once the header was corrected
+> no track reaches the phrase. The correct statement is narrower and more honest: **four songs share that
+> byte pattern, and what it does has not been established.**
 
-**The other `$D6` material in the same song, and why it is a different figure.** Under the corrected header
-(§2.4), Silent Beyond's 44 `$D6` events sit in **tracks 4 and 5** (`dp $14` → `$2173`, `dp $16` → `$221F`),
-22 each, **every one with length 0 and small alternating intervals** (+2, +1, +2, +2 then −2, −2, −1). The
-two tracks are near-identical in shape — a two-voice string pair playing one figure — and that is a
-**small shake, not an octave glide**. So the song contains two distinct pitch techniques, and the +12
-shared-ending glide is a third thing again. **Which of the 44 events produced the specific sound the user
-heard cannot be said without a DSP trace**, and this document does not guess.
+**What the strings in this song actually do, from the corrected walk.** Silent Beyond's 44 `$D6` events sit
+in **tracks 4 and 5** (`dp $14` → `$2173`, `dp $16` → `$221F`), 22 each, **every one with length 0 and
+small alternating intervals** (+2, +1, +2, +2 then −2, −2, −1). The two tracks are near-identical in shape —
+a two-voice string pair playing one figure. **That is a small repeated bend, not an octave glide and not a
+slur.** So the answer to "is he using the slur command or a pitch bend technique" is: **a pitch bend
+technique, of small alternating slides** — which is neither of the two options the question offered as
+written, but is much closer to the second.
 
 **The control case, and a negative result worth recording.** In *129 What?* the vouchable tracks contain
 only four `$D6`, each length 6, **alternating +1/−1 semitones** twelve ticks apart — a shake on one pitch,
 not a portamento between notes. **The bass portamento the user remembers was not found.** That is a failure
 to find, not proof of absence: the bass line may sit in a track that failed the walk, and 108 tracks still
-fail after the header correction (§5.4). What *is* solid is that Silent Beyond's figures and What?'s ±1
-alternation **are not the same mechanism**, which answers the user's "same or different" question in the
-negative.
+fail after the header correction (§5.4). What *is* solid is that Silent Beyond's small alternating figure
+and What?'s ±1 alternation **are the same shape of technique** — repeated small slides — rather than the
+"same mechanism or different" question the research set out to answer. The honest version of the user's
+question turns out to have one answer for both songs, and the octave glide was a red herring of this
+document's own making.
 
 ### 4.2 Why this was hard: a static shared phrase that looks like a song's own bytes
 
