@@ -94,6 +94,11 @@ struct NesTargetOptions {
   // they did before — which is the user's condition: *"default ONLY FOR FF123 PLEASE"*. It is a placement of the
   // notation, not a retune: the input audition still plays the 2A03 voice at the chip's own pitch.
   std::map<std::int32_t, int> transpose;
+  // THE REVERB THE IMPORT ASKS FOR: the sequence header's preset, and whether every track gets `0xC2 ReverbOn`.
+  // -1 / false leave both exactly as they were, which is the default and the FF4 path — the values come from
+  // `nes_mapping.h`'s per-driver entry (`nesImportDefaultsFor`), so a NES import is FF123's business alone.
+  std::int32_t reverbType = -1;
+  bool reverbOnAllTracks = false;
 };
 
 struct NesTargetTally {
@@ -118,6 +123,11 @@ struct NesTargetTally {
   // part of what it asked for was not available (the same distinction `akao_snes_v1.cpp` draws for FF4).
   int transposedNotes = 0;
   int transposesClamped = 0;
+  // THE REVERB THE IMPORT SWITCHED ON. `reverbPresetName` is empty when no preset was asked for (or the build
+  // carries none), and `reverbTracks` counts the tracks that got `0xC2 ReverbOn` — so "is the reverb on, and
+  // what preset" is two facts a report can print rather than two things a reader has to assume.
+  int reverbTracks = 0;
+  std::string reverbPresetName;
   int noiseOn = 0;
   int noiseOff = 0;
   int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates

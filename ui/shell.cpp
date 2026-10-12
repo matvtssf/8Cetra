@@ -3867,6 +3867,12 @@ void MainWindow::refreshSongPanel() {
     facts.loopEnd = lastTick_;
   }
   facts.dirty = undo_.canUndo();
+  // THE REVERB ROW'S PRESET, which was never filled in. `SongFacts::reverbType` had a default of 0 and nothing
+  // ever assigned it, so the Songs tab's Reverb row read "None (Bypassed)" for EVERY song — including one whose
+  // header carries a preset, which is how an import that switches reverb on (a whole halfword and a `0xC2` on
+  // every track) could look like it had done nothing. The row compares this against `spu_reverb.h`'s table, so
+  // the value it wants is the sequence's own `reverbType`.
+  facts.reverbType = static_cast<int>(seq_.reverbType);
 
   songPanel_->setFacts(facts);
 }
@@ -5314,6 +5320,9 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // here rather than a bracketed key or an English word in one locale only. The user asked for the Japanese
       // setting explicitly, so the label and its explanation are both checked in both languages.
       "map.noiseFlag",       "map.noiseFlag.hint",
+      // THE MAPPER'S REVERB ROW, for the same reason: a catalog entry no call site reaches is a FAIL here
+      // rather than an English word or a bracketed key in one locale only.
+      "map.reverb",          "map.reverb.hint",    "map.reverb.none",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -6432,8 +6441,11 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
       akseq::codec::nes::buildNesBank(previewSpecs, 44100.0, 0x1000));
   preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "nes import step");
   preview.image = flattened_;
+  // THE REVERB ROW'S STARTING PRESET, from the same per-driver entry the import itself uses (2, Studio
+  // Medium, for FF7). A negative value means the driver has no entry, and the row is then not built at all.
+  const int reverbInitial = akseq::codec::nes::nesImportDefaultsFor(driver).reverbType;
   return new InstrumentMappingDialog(theme_, ids, names, {}, instrumentModel_, this, kinds, preview, preferred,
-                                     noiseRows, preferredTranspose, inputPrograms);
+                                     noiseRows, preferredTranspose, inputPrograms, reverbInitial);
 }
 
 bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping) {
@@ -6483,6 +6495,15 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
   }
 
   akseq::codec::nes::NesTargetOptions targetOptions{};
+  // THE IMPORT'S REVERB, from the same per-driver table the mapping's defaults come from: preset 2 (Studio
+  // Medium) and `0xC2 ReverbOn` on every track, for FF123. The user: *"please turn on the reverb for all 5
+  // tracks and make the default reverb for FF123 reverb template setting 2 (Studio Medium)"*.
+  {
+    const akseq::codec::nes::NesImportDefaults importDefaults =
+        akseq::codec::nes::nesImportDefaultsFor(runningDriver().id);
+    targetOptions.reverbType = importDefaults.reverbType;
+    targetOptions.reverbOnAllTracks = importDefaults.reverbOnAllTracks;
+  }
   bool replaceNesBank = true;  // the default, and the behaviour every earlier import had
   const std::string currentDriver(runningDriver().id);
   {
@@ -6507,13 +6528,26 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
           // THE "NOISE" CHECKBOX, on by default: unchecked, the chosen instrument on that row plays as an
           // ordinary tone instead of driving the target's noise generator.
           targetOptions.keepNoiseFlag = res.keepNoiseFlag;
-          // THE TRANSPOSE COLUMN, which is now REAL for a NES import. The dialog keys it by the row's id; the
-          // codec keys it by the NES PROGRAM the track is playing, so it is translated through the table's own
-          // voice — the same (voice, instrument) contract the audition uses.
+          // THE REVERB ROW, when the modal offered one: the chosen preset replaces the per-driver default, and
+          // "None" (0) switches nothing on rather than asking for a preset nobody chose.
+          if (res.reverbType >= 0) {
+            targetOptions.reverbType = res.reverbType;
+            targetOptions.reverbOnAllTracks = res.reverbType > 0;
+          }
+          // THE TRANSPOSE COLUMN, which is now REAL for a NES import — and filled for every INSTRUMENT of the
+          // voice, not just its base program. The codec keys the transpose by the program the track is playing,
+          // and a NES track plays `voice * 16 + instrument` (a pulse track's duty/envelope row is the
+          // instrument), so filling only the base meant the triangle moved (it always plays index 0) while
+          // every pulse track was left alone — exactly what the user heard: *"are the transpose values actually
+          // transposing the notes in the sequence? it doesn't sound like they are."* The program map is filled
+          // by the same rule, which is why the MAPPING always worked.
           for (const auto& [id, semitones] : res.transpose) {
             if (semitones == 0 || id < 0 || id >= static_cast<int>(rows.size())) continue;
-            targetOptions.transpose[akseq::codec::nes::nesProgramNumber(rows[static_cast<std::size_t>(id)]->voice,
-                                                                       0)] = semitones;
+            const akseq::codec::nes::NesVoiceIndex voice =
+                rows[static_cast<std::size_t>(id)]->voice;
+            for (int instrument = 0; instrument < akseq::codec::nes::kNesInstrumentsPerVoice; ++instrument) {
+              targetOptions.transpose[akseq::codec::nes::nesProgramNumber(voice, instrument)] = semitones;
+            }
           }
         }
       } else if (qEnvironmentVariableIsSet("AKSEQ_NES_MAP")) {
@@ -6522,8 +6556,11 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
         replaceNesBank = false;
         for (std::size_t i = 0; i < rows.size(); ++i) {
           chosen[static_cast<int>(i)] = rows[i]->program;
-          const int base = static_cast<int>(akseq::codec::nes::nesProgramNumber(rows[i]->voice, 0));
-          if (rows[i]->transpose != 0) targetOptions.transpose[base] = rows[i]->transpose;
+          if (rows[i]->transpose == 0) continue;
+          for (int instrument = 0; instrument < akseq::codec::nes::kNesInstrumentsPerVoice; ++instrument) {
+            targetOptions.transpose[akseq::codec::nes::nesProgramNumber(rows[i]->voice, instrument)] =
+                rows[i]->transpose;
+          }
         }
       }
       if (!replaceNesBank) {

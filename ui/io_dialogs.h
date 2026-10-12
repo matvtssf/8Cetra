@@ -254,6 +254,9 @@ struct InstrumentMappingResult {
   bool accepted = false;
   bool replaceSoundbank = false;
   std::map<int, int> mapping;
+  // THE REVERB THE USER CHOSE, as a `Sequence::reverbType` value (2 is Studio Medium in `spu_reverb.h`'s
+  // table); -1 means the caller asked for no reverb control at all and the import leaves the header alone.
+  int reverbType = -1;
   // THE "NOISE" CHECKBOX ON THE SOURCE'S NOISE ROW(S), one flag for all of them: true (the default, and what
   // every import did before the checkbox existed) keeps the hardware's noise behaviour on that voice, false
   // drops it so the mapped instrument sounds as an ordinary tone.
@@ -313,7 +316,12 @@ class InstrumentMappingDialog : public QDialog {
       // all live inside voice 0, and every row auditioned the 12.5% pulse. That is the user's *"the preview
       // player for the input sounds are only playing the 12.5% pulse and nothing else"*. Defaulted empty, so
       // the FF4 path is unchanged: there the id IS the sample id the bank answers.
-      const std::map<int, int>& inputPrograms = {});
+      const std::map<int, int>& inputPrograms = {},
+      // THE REVERB PRESET TO OFFER, as a `Sequence::reverbType`. -1 (the default) builds NO reverb row at all,
+      // so the FF4 mapping modal is exactly what it was; the NES mapper passes its per-driver default (2,
+      // Studio Medium) and the user can change it here. The user: *"are you adding a reverb selection to the
+      // mapping modal? That works for me."*
+      int reverbChoice = -1);
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -372,6 +380,9 @@ class InstrumentMappingDialog : public QDialog {
   // THE PROGRAM THE INPUT COLUMN ASKS ITS BANK FOR, by input id, when that is not simply the id. See the
   // constructor's comment: this is what makes a NES mapper row audition its own 2A03 voice.
   std::map<int, int> inputPrograms_;
+  // THE REVERB ROW: the preset to start on (< 0 = no row), and the combo itself when one was built.
+  int reverbChoice_ = -1;
+  QComboBox* reverbBox_ = nullptr;
   // THE "NOISE" CHECKBOXES, by input id — only the rows the caller named in `noiseFlagRows`. Read back in the
   // same pass as the mapping and the transpose, so the three cannot disagree about one row.
   std::map<int, QCheckBox*> noiseBoxes_;

@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 565> kCatalog = {{
+inline constexpr std::array<Entry, 568> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -247,6 +247,9 @@ inline constexpr std::array<Entry, 565> kCatalog = {{
     {"map.prompt", "Map input instruments to output driver instruments:", "入力楽器を出力ドライバの楽器に対応付けます:"},
     {"map.replaceSoundbank", "Replace Soundbank", "サウンドバンクを差し替え"},
     {"map.replaceSoundbank.desc", "Transcode and use native input samples on FF7 driver", "元のサンプルを変換しFF7ドライバで使用します"},
+    {"map.reverb", "REVERB", "リバーブ"},
+    {"map.reverb.hint", "The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.", "この取り込みがシーケンスヘッダーに書き込むリバーブプリセットです。すべてのトラックがリバーブに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。"},
+    {"map.reverb.none", "None (Bypassed)", "なし（バイパス）"},
     {"map.title", "Instrument Mapping", "楽器マッピング"},
     {"map.transpose.down", "Lower this row's transpose by one semitone", "この行の移調を半音下げます"},
     {"map.transpose.hint", "Transposes the notation for the output driver, {range} semitones. The source sample is NOT retuned: the Input preview keeps the pitch the input driver plays it at, which is how a string sample recorded an octave high can be named where the target's own sample sits.", "出力ドライバ用に記譜を{range} 半音移調します。元のサンプルは調律変更されません：入力プレビューは入力ドライバが奏る音程を保ちます。"},

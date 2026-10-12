@@ -855,3 +855,6 @@ songlist.length = LENGTH
 songlist.tempo = TEMPO
 songlist.offset = ROM OFFSET
 songlist.bytes = BYTES
+map.reverb = REVERB
+map.reverb.hint = The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.
+map.reverb.none = None (Bypassed)

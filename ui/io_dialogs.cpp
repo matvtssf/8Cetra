@@ -17,6 +17,7 @@
 #include "theme.h"
 
 #include "akseq/base/error.h"
+#include "akseq/chip/spu_reverb.h"  // the reverb presets this modal's reverb row offers
 #include "akseq/edit/effect_lanes.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
@@ -683,9 +684,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::map<int, int>& preferredPrograms,
     const std::set<int>& noiseFlagRows,
     const std::map<int, int>& preferredTranspose,
-    const std::map<int, int>& inputPrograms)
+    const std::map<int, int>& inputPrograms,
+    int reverbChoice)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
-      noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms) {
+      noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms),
+      reverbChoice_(reverbChoice) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
   // - a row tooltip that blames each name for a table that was never passed is a wrong diagnosis, and it is
@@ -1097,6 +1100,40 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   scroll->setWidget(scrollWidget);
   col->addWidget(scroll, 1);
 
+  // ===================== THE REVERB ROW =====================
+  //
+  // The preset the import will write into the sequence HEADER (`Sequence::reverbType`) — the other half of the
+  // reverb, whose per-track `0xC2 ReverbOn` the import emits for every track. The rows are the driver's own
+  // `spu_reverb.h` table, plus the "none" entry the Songs tab's own Reverb modal offers, so the two places a
+  // user can set this cannot name a preset differently. Only built when the caller asks for it: -1 means the
+  // FF4 mapping modal gains nothing, which is the user's "ONLY FOR FF123".
+  if (reverbChoice_ >= 0) {
+    auto* reverbRow = new QHBoxLayout();
+    reverbRow->setContentsMargins(12, 0, 12, 6);
+    auto* reverbLabel = new QLabel(QString::fromStdString(akseq::loc::tr("map.reverb")), this);
+    reverbLabel->setObjectName(QStringLiteral("mapColumnHeader"));
+    reverbLabel->setToolTip(QString::fromStdString(akseq::loc::tr("map.reverb.hint")));
+    auto* reverbBox = new QComboBox(this);
+    reverbBox->setObjectName(QStringLiteral("mapReverbBox"));
+    reverbBox->setToolTip(QString::fromStdString(akseq::loc::tr("map.reverb.hint")));
+    reverbBox->addItem(QString::fromStdString(akseq::loc::tr("map.reverb.none")), 0);
+    // THE TYPE IS THE TABLE INDEX: `reverbPresetForType` returns `&kReverbPresets[type]` and refuses 0, so the
+    // four reachable presets are indices 1..4 and index 0 (Room) is deliberately not offered — the text on each
+    // row is the preset's own name, so the number beside it is never the only thing naming it.
+    for (std::size_t i = 1; i < akseq::chip::spu::kReverbPresetCount; ++i) {
+      const akseq::chip::spu::ReverbPreset& preset = akseq::chip::spu::kReverbPresets[i];
+      reverbBox->addItem(QStringLiteral("%1: %2").arg(static_cast<int>(i)).arg(QString::fromUtf8(preset.name)),
+                         static_cast<int>(i));
+    }
+    const int wanted = reverbBox->findData(reverbChoice_);
+    if (wanted >= 0) reverbBox->setCurrentIndex(wanted);
+    reverbBox_ = reverbBox;
+    reverbRow->addWidget(reverbLabel, 0);
+    reverbRow->addStretch(1);
+    reverbRow->addWidget(reverbBox, 0);
+    col->addLayout(reverbRow);
+  }
+
   // ONE place that reads the rows into the result, so the two accept buttons cannot drift apart. A row
   // left on the "no suggestion" placeholder is OMITTED from the mapping rather than stored as a guess:
   // the converter then applies its own default for that program, which is the behaviour the mapping had
@@ -1105,6 +1142,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     result_.mapping.clear();
     result_.transpose.clear();
     result_.keepNoiseFlag = true;
+    // THE REVERB ROW IS PART OF THE SAME ANSWER, read here so the two accept buttons cannot disagree about it
+    // either: -1 stays -1 for a caller that built no row, and 0 is "none", which the shell turns into "no
+    // per-track ReverbOn" rather than a preset the user did not ask for.
+    if (reverbBox_ != nullptr) result_.reverbType = reverbBox_->currentData().toInt();
     for (auto& [snesId, combo] : combos_) {
       const int idx = combo->currentIndex();
       if (idx < 0 || idx >= static_cast<int>(ff7ProgValues.size())) {
@@ -1118,8 +1159,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       if (box != transpose_.end() && box->second != nullptr) {
         result_.transpose[snesId] = box->second->value();
       }
-      // AND THE NOISE CHECKBOX, read in the same pass: ONE flag for the whole dialog, because there is one
-      // noise channel — false as soon as any of its rows is unchecked.
+      // AND THE NOISE CHECKBOX, read in the same pass: ONE flag for the whole dialog, because there is one      // noise channel — false as soon as any of its rows is unchecked.
       const auto noiseBox = noiseBoxes_.find(snesId);
       if (noiseBox != noiseBoxes_.end() && noiseBox->second != nullptr && !noiseBox->second->isChecked()) {
         result_.keepNoiseFlag = false;

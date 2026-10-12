@@ -689,7 +689,7 @@ void mapperTests() {
     }
   }
   // The transposition itself, on the emitted OCTAVE register: key 60 is 5, and 12 semitones down is 4.
-  auto octaveOf = [](const std::map<std::int32_t, int>& transpose) {
+  auto octaveOf = [](const std::map<std::int32_t, int>& transpose, int instrumentIndex = 0) {
     akseq::codec::akao::Sequence landed;
     landed.driver = SourceDriver::Nes;
     akseq::codec::akao::Track track;
@@ -697,7 +697,7 @@ void mapperTests() {
     instrument.opcode = 0x01;
     instrument.category = Category::Control;
     instrument.mnemonic = "Instrument";
-    instrument.operand = akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse25, 0);
+    instrument.operand = akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse25, instrumentIndex);
     track.events.push_back(instrument);
     Event note;
     note.opcode = 0x02;
@@ -723,10 +723,61 @@ void mapperTests() {
     checkEq(moved.second, 1, "and the tally counts the note it moved");
   }
   {
+    // THE INSTRUMENT INDEX IS PART OF THE PROGRAM, and this is the case that made the pulses look untransposed:
+    // a NES track plays `voice * 16 + instrument`, the triangle always plays index 0, and a map that names only
+    // the voice's BASE program moves the triangle and nothing else. The shell fills all sixteen; this check
+    // pins the codec's half, which is that the program it looks up is the one the track actually sent.
+    const std::map<std::int32_t, int> perInstrument = {
+        {akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse25, 3), -12}};
+    const auto byIndex = octaveOf(perInstrument, 3);
+    checkEq(byIndex.first, 4, "a track playing instrument index 3 is transposed by its own program's entry");
+    checkEq(byIndex.second, 1, "and counted");
+    const auto missed = octaveOf({}, 3);
+    checkEq(missed.first, 5, "with no entry for that program the note is left alone");
+  }
+  {
     // NO MAP, NO MOVEMENT: this is the FF4 path and every other caller, and it is the user's "ONLY FOR FF123".
     const auto untouched = octaveOf({});
     checkEq(untouched.first, 5, "an empty transpose map leaves the notation exactly where the source put it");
     checkEq(untouched.second, 0, "and nothing is counted as transposed");
+  }
+
+  // ---- 5. the reverb, and its FF123 defaults ----
+  //
+  // The user: *"please turn on the reverb for all 5 tracks and make the default reverb for FF123 reverb template
+  // setting 2 (Studio Medium)"*. Both halves again: the PRESET (the header's `reverbType`) and the per-track
+  // switch (`0xC2 ReverbOn`), measured on the converted sequence.
+  {
+    const akseq::codec::nes::NesImportDefaults defaults = akseq::codec::nes::nesImportDefaultsFor("ff7");
+    checkEq(defaults.reverbType, 2, "the FF123 import asks for preset 2");
+    check(defaults.reverbOnAllTracks, "and for reverb on every track");
+    const akseq::codec::nes::NesImportDefaults none = akseq::codec::nes::nesImportDefaultsFor("ff8");
+    checkEq(none.reverbType, -1, "a driver with no entry leaves the preset alone");
+    check(!none.reverbOnAllTracks, "and switches nothing on");
+
+    akseq::codec::akao::Sequence landed;
+    landed.driver = SourceDriver::Nes;
+    for (int i = 0; i < 3; ++i) landed.tracks.push_back({});
+    NesTargetOptions options;
+    options.reverbType = defaults.reverbType;
+    options.reverbOnAllTracks = defaults.reverbOnAllTracks;
+    const NesTargetSong converted = nesToAkao(landed, {}, options);
+    checkEq(static_cast<int>(converted.sequence.reverbType), 2, "the converted sequence carries the preset");
+    int on = 0;
+    for (const akseq::codec::akao::Track& track : converted.sequence.tracks) {
+      for (const Event& event : track.events) {
+        if (event.opcode == 0xC2) ++on;
+      }
+    }
+    checkEq(on, 3, "every track opens with 0xC2 ReverbOn");
+    checkEq(converted.tally.reverbTracks, 3, "and the tally counts them");
+    check(converted.tally.reverbPresetName == "Studio Medium", "preset 2 is Studio Medium by its own name");
+
+    // NOTHING ASKED FOR, NOTHING CHANGED: the default an FF4 import and every other caller gets.
+    const NesTargetSong plain = nesToAkao(landed);
+    checkEq(static_cast<int>(plain.sequence.reverbType), static_cast<int>(landed.reverbType),
+            "with no reverb asked for the header is untouched");
+    checkEq(plain.tally.reverbTracks, 0, "and no track is switched on");
   }
 }
 

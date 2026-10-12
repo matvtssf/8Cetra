@@ -7,6 +7,7 @@
 // kNesCpuHz: the 2A03's CPU clock, the APU's own time base (docs/35 1.1), declared with the bank's voice
 // laws because this table is the same fact applied to the noise channel.
 #include "akseq/codec/nes/nes_bank.h"
+#include "akseq/chip/spu_reverb.h"  // reverbPresetForType: the preset name a reverbType stands for
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,9 @@ constexpr std::uint8_t kOpVolume = 0xA3;
 constexpr std::uint8_t kOpOctave = 0xA5;
 constexpr std::uint8_t kOpNoiseClock = 0xAC;
 constexpr std::uint8_t kOpNoiseOn = 0xC4;
+// `0xC2 ReverbOn`: one halfword in the sequence header selects the PRESET, and this opcode is what lets a track
+// into the reverb — the two together are "reverb on for this track", which is what the player requires.
+constexpr std::uint8_t kOpReverbOn = 0xC2;
 constexpr std::uint8_t kOpNoiseOff = 0xC5;
 constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
@@ -743,6 +747,37 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           "the endless cycles share no small common window, so every track was left with one pass and the "
           "transport loops the longest one; a target with a per-track loop would not need this collapse");
     }
+  }
+
+  // ===================== THE REVERB =====================
+  //
+  // The user: *"please turn on the reverb for all 5 tracks and make the default reverb for FF123 reverb template
+  // setting 2 (Studio Medium)"*. Two separate things and both are needed: `reverbType` in the sequence header
+  // selects the PRESET (2 is Studio Medium in spu_reverb.h's table — the driver's own vocabulary), and `0xC2
+  // ReverbOn` on a TRACK is what lets that track into the reverb at all (`player.cpp`'s `reverbOnOfTrack_`,
+  // whose any-of is the song-wide switch). A NES import had neither: no header preset and no per-track on.
+  //
+  // The values come from `nes_mapping.h`'s per-driver entry, and the defaults here leave both untouched — so a
+  // driver with no entry, and every caller that passes none, convert exactly as they did before.
+  if (options.reverbType >= 0) {
+    target.reverbType = static_cast<std::uint16_t>(options.reverbType);
+    const chip::spu::ReverbPreset* preset =
+        chip::spu::reverbPresetForType(static_cast<unsigned>(options.reverbType));
+    target.diagnostics.push_back(
+        std::string("the import asks for reverb preset ") + std::to_string(options.reverbType) +
+        (preset != nullptr ? std::string(" (") + preset->name + ")" : std::string(" (not a preset this build carries)")));
+    if (preset != nullptr) tally.reverbPresetName = preset->name;
+  }
+  if (options.reverbOnAllTracks) {
+    // AT THE FRONT OF EACH TRACK, so the switch is on before the first note: the player reads the cue in order,
+    // and a ReverbOn arriving after a note would leave that note dry.
+    for (akseq::codec::akao::Track& track : target.tracks) {
+      track.events.insert(track.events.begin(), controlEvent(kOpReverbOn, "ReverbOn", 0, 0, 0));
+      ++tally.reverbTracks;
+    }
+    target.diagnostics.push_back(
+        "reverb is switched on for every track (" + std::to_string(tally.reverbTracks) +
+        " track(s)), which is what the user asked for on a FF123 import");
   }
 
   return out;

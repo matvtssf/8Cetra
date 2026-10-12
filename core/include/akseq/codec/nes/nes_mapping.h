@@ -108,6 +108,27 @@ inline constexpr NesDefaultTarget kNesDefaultsFf7[] = {
   return -1;
 }
 
+// ===================== THE IMPORT'S REVERB, PER OUTPUT DRIVER =====================
+//
+// The user: *"please turn on the reverb for all 5 tracks and make the default reverb for FF123 reverb template
+// setting 2 (Studio Medium)"*. Setting 2 is `chip::spu::reverbPresetForType(2)` — "Studio Medium" in
+// spu_reverb.h's own table, which is the FF7 driver's own reverb vocabulary, not a new list. The per-track
+// switch is the sequence's own `0xC2 ReverbOn`, which is what the player reads (`player.cpp`'s
+// `reverbOnOfTrack_`).
+//
+// PER DRIVER, like the mapping table above and for the same reason: a driver whose reverb vocabulary differs
+// gets its own entry rather than having FF7's number applied to it. A driver with no entry leaves both alone,
+// which is what keeps every other caller's conversion byte-for-byte what it was.
+struct NesImportDefaults {
+  std::int32_t reverbType;        // the sequence header's preset; < 0 leaves the header untouched
+  bool reverbOnAllTracks;         // emit `0xC2 ReverbOn` on every track
+};
+
+[[nodiscard]] inline NesImportDefaults nesImportDefaultsFor(std::string_view driverId) noexcept {
+  if (driverId == "ff7") return NesImportDefaults{2, true};  // Studio Medium, on for every track
+  return NesImportDefaults{-1, false};
+}
+
 // THE ROWS THE MAPPER OFFERS: the entries the user is asked about, in table order. The shell builds its dialog
 // from THIS rather than from a list of its own, so "which voices does the mapper ask about" has one answer and
 // a new output driver's table decides it.
