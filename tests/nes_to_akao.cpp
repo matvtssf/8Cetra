@@ -870,12 +870,22 @@ void mapperTests() {
     const NesTargetSong converted = nesToAkao(landed, {}, options);
     checkEq(static_cast<int>(converted.sequence.reverbType), 2, "the converted sequence carries the preset");
     int on = 0;
+    int depth = 0;
+    int depthValue = -1;
     for (const akseq::codec::akao::Track& track : converted.sequence.tracks) {
       for (const Event& event : track.events) {
         if (event.opcode == 0xC2) ++on;
+        if (event.opcode == 0xEA) {
+          ++depth;
+          depthValue = event.operand;
+        }
       }
     }
     checkEq(on, 3, "every track opens with 0xC2 ReverbOn");
+    // ...AND THE DEPTH, which is what actually feeds the effect: ReverbOn alone is a track allowed into a reverb
+    // that receives nothing from it (docs/11 44.8, where the driver's own file writes `depth 10240`).
+    checkEq(depth, 3, "and with 0xEA ReverbDepth, without which the track contributes nothing to it");
+    checkEq(depthValue, 10240, "at the depth the driver's own files use");
     checkEq(converted.tally.reverbTracks, 3, "and the tally counts them");
     check(converted.tally.reverbPresetName == "Studio Medium", "preset 2 is Studio Medium by its own name");
 

@@ -33,6 +33,12 @@ constexpr std::uint8_t kOpNoiseOn = 0xC4;
 // `0xC2 ReverbOn`: one halfword in the sequence header selects the PRESET, and this opcode is what lets a track
 // into the reverb — the two together are "reverb on for this track", which is what the player requires.
 constexpr std::uint8_t kOpReverbOn = 0xC2;
+// `0xEA ReverbDepth`: the WORD that decides how much of a voice feeds the effect. `0xC2` only lets a track IN,
+// and a voice at depth 0 is switched on and contributes nothing — the user's *"their reverb do not play"*. The
+// value is the driver's own: FF7PSF/101 The Prelude.minipsf writes this opcode as `depth 10240` (docs/11 44.8),
+// and this import wrote it nowhere.
+constexpr std::uint8_t kOpReverbDepth = 0xEA;
+constexpr std::int32_t kReverbDepthValue = 10240;
 constexpr std::uint8_t kOpNoiseOff = 0xC5;
 constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
@@ -813,6 +819,19 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // and a ReverbOn arriving after a note would leave that note dry.
     for (akseq::codec::akao::Track& track : target.tracks) {
       track.events.insert(track.events.begin(), controlEvent(kOpReverbOn, "ReverbOn", 0, 0, 0));
+      // ...AND THE DEPTH BESIDE IT, because ReverbOn alone is a track that is allowed into a reverb that receives
+      // nothing from it. Emitted as a WORD, which is the shape the driver's own file uses.
+      Event depth;
+      depth.offset = 0;
+      depth.opcode = kOpReverbDepth;
+      depth.operandBytes = 2;
+      depth.raw[0] = static_cast<std::uint8_t>(kReverbDepthValue & 0xFF);
+      depth.raw[1] = static_cast<std::uint8_t>((kReverbDepthValue >> 8) & 0xFF);
+      depth.category = akseq::codec::akao::Category::Control;
+      depth.mnemonic = "ReverbDepth";
+      depth.tick = 0;
+      depth.operand = kReverbDepthValue;
+      track.events.insert(track.events.begin() + 1, depth);
       ++tally.reverbTracks;
     }
     target.diagnostics.push_back(
