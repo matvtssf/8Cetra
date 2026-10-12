@@ -878,7 +878,7 @@ void landFf3Track(const Ff3Track& source, Track& track, NesHubSong& out,
         // well was a double conversion (4.4 ticks per step, half speed), which is why the ramp never
         // landed inside a note and every operand stayed at full scale.
         const double stepTicks = ff3EnvelopeStepTicks(streamTempo);
-        const bool traceEnvelope = std::getenv("AKSEQ_NES_ENV_DEBUG") != nullptr;
+        const bool traceEnvelope = akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG");
         int traced = 0;
         for (const Ff3EnvelopeStep& step : ff3EnvelopeSteps(curve, tick, stepTicks, 0)) {
           // THE DRIVER STOPS ADVANCING WHEN THE NOTE ENDS, so a step past the note is not played: without

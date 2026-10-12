@@ -42,6 +42,7 @@
 //   1  at least one failure (reported with the song and the first differing byte)
 //   3  fixtures absent — CTest reports SKIP, which is never a pass (docs/04 4.5)
 
+#include "akseq/base/debug_env.h"
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/psf/psf_file.h"
@@ -564,7 +565,7 @@ void testEncoderRejectsBadModels() {
 // linear, which is all a frame with no branches needs.
 void testConsecutiveControlsKeepTheirTicks() {
   say("\n[timing] consecutive control events each carry their own wait\n");
-  const bool verbose = std::getenv("AKSEQ_TEST_TIMING_DEBUG") != nullptr;
+  const bool verbose = akseq::base::debugEnvSet("AKSEQ_TEST_TIMING_DEBUG");
 
   // The operand count per opcode, 0xA0..0xFF. Only the opcodes this test can emit matter, and the
   // defaults are the format's own widths (docs/02 2.16).
@@ -594,7 +595,7 @@ void testConsecutiveControlsKeepTheirTicks() {
     std::size_t guard = 0;
     while (at < length && ++guard < 4096) {
       const std::uint8_t op = image[at];
-      if (std::getenv("AKSEQ_TEST_TIMING_DEBUG") != nullptr) {
+      if (akseq::base::debugEnvSet("AKSEQ_TEST_TIMING_DEBUG")) {
         std::printf("      walk-state at=0x%X image[0x16..0x20]=%02X %02X %02X %02X %02X %02X "
                     "%02X %02X %02X %02X %02X\n",
                     at, image[0x16], image[0x17], image[0x18], image[0x19], image[0x1A], image[0x1B],
@@ -608,7 +609,7 @@ void testConsecutiveControlsKeepTheirTicks() {
       if (op == 0xA0) break;
       if (op < 0xA0) return "a byte in the undefined range reached the walk";
       if (op == 0xA3) ticks->push_back(tick);
-      if (std::getenv("AKSEQ_TEST_TIMING_DEBUG") != nullptr) {
+      if (akseq::base::debugEnvSet("AKSEQ_TEST_TIMING_DEBUG")) {
         std::printf("      walk at=0x%X op=%02X tick=%d operands=%d\n", at, op, tick,
                     operandCount(op));
       }

@@ -37,16 +37,22 @@
 
 #pragma once
 
+#include "akseq/base/debug_env.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/nes/nes_ff1.h"
 #include "akseq/codec/nes/nes_ff2.h"
 #include "akseq/codec/nes/nes_ff3.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 namespace akseq::codec::nes {
+
+// The debug-env gate lives in `akseq/base/debug_env.h` (`akseq::base::debugEnvSet`) so every subsystem
+// shares one warning-free implementation.
+using akseq::base::debugEnvSet;
 
 // One NES tick is two master ticks (docs/39 §1).
 inline constexpr int kNesTicksToMaster = 2;

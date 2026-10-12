@@ -1,6 +1,7 @@
 // The model → target codec for an imported NES song — see nes_to_akao.h for the opcode vocabulary
 // and for why this exists (docs/40 §3, docs/39 §6.3 and §7).
 
+#include "akseq/base/debug_env.h"
 #include "akseq/codec/nes/nes_to_akao.h"
 
 // kNesCpuHz: the 2A03's CPU clock, the APU's own time base (docs/35 1.1), declared with the bank's voice
@@ -414,7 +415,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         const int operand = std::clamp(event.operand, 0, 127);
         const int volume = operand <= 15 ? operand * 127 / 15 : operand;
         const std::int32_t at = std::max(tick, event.tick);
-        if (std::getenv("AKSEQ_NES_ENV_DEBUG") != nullptr && volumeTrace < 14) {
+        if (akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG") && volumeTrace < 14) {
           std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d\n", event.tick, tick, at, volume);
           ++volumeTrace;
         }

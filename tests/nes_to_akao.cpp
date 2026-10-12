@@ -13,6 +13,7 @@
 // Fixture-free: the sequences are decoded and landed inside the test.
 
 #include "akseq/codec/nes/nes_bank.h"
+#include "akseq/base/debug_env.h"
 #include "akseq/codec/nes/nes_to_akao.h"
 
 #include "akseq/codec/nes/nes_ff1.h"
@@ -97,7 +98,7 @@ void ff1Tests() {
   // DIAGNOSTIC, kept because this block failed once without explanation: the first twelve events of the
   // FF1 conversion with opcode, mnemonic, tick and key, so an inserted or reordered event is SEEN rather
   // than inferred from shifted assertions. Run with AKSEQ_NES_ENV_DEBUG=1.
-  if (std::getenv("AKSEQ_NES_ENV_DEBUG") != nullptr && !converted.sequence.tracks.empty()) {
+  if (akseq::base::debugEnvSet("AKSEQ_NES_ENV_DEBUG") && !converted.sequence.tracks.empty()) {
     const auto& events = converted.sequence.tracks[0].events;
     for (std::size_t i = 0; i < events.size() && i < 12; ++i) {
       std::printf("ff1-event %2zu  op 0x%02X  %-14s tick %d  key %d  operand %d\n", i, events[i].opcode,
