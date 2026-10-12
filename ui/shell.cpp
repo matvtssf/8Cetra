@@ -6792,10 +6792,16 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     for (const auto program : mappingSource.sourcePrograms) {
       if (program < 0 || program >= 42) continue;
       if (slotMapSong < 0 || slotMapSong >= akseq::codec::snes::kFf5SlotMapRows) continue;
-      const int slotSample = akseq::codec::snes::kFf5SlotMap[static_cast<std::size_t>(slotMapSong)]
-                                                              [static_cast<std::size_t>(program)];
-      if (slotSample < 0) continue;
-      const auto it = nameByIndex.find(slotSample);
+      // A 0-BASED LIBRARY POSITION, and the name below is looked up by the file's 1-BASED key. The two
+      // differ by one, and this file's earlier revision is what makes the conversion explicit: the slot
+      // table used to store the JSON's `index` field, so every row here resolved to the NEXT sample in
+      // the library. The names were wrong in exactly the same way and for the same reason -- measured,
+      // "Ahead on our Way" slot 32 showed `ebass` where the library's oboe is.
+      const int libraryPosition = akseq::codec::snes::kFf5SlotMap
+          [static_cast<std::size_t>(slotMapSong)][static_cast<std::size_t>(program)];
+      if (libraryPosition < 0) continue;
+      const int nameKey = libraryPosition + 1;  // the name files are keyed by the library's `index`
+      const auto it = nameByIndex.find(nameKey);
       if (it != nameByIndex.end()) ff5Names[program] = it->second;
     }
   }

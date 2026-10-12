@@ -275,15 +275,25 @@ std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, in
   (void)image;
   if (row < 0 || row >= 42) return {};
   if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf5SlotMapRows) return {};
-  const int libraryIndex =
+  // A 0-BASED LIBRARY POSITION. The slot table records the position the ROM bytes were found at, which is
+  // what indexes `kFf5LibrarySamples[]`; the NAME FILES are keyed by the library's `index` field, which
+  // `make_ff5_sample_library.py` emits 1-BASED. The two differ by exactly one.
+  //
+  // THIS WAS THE DEFECT. The table used to store the file's `index`, so this lookup asked the name files
+  // about the NEXT sample: measured over 101, 107, 110, 111 and 218, every loaded slot held the sample of
+  // the row one LOWER than the table claimed, and a name lookup was off by the same one. The bank still
+  // played a complete, plausible instrument -- which is why the user's report is "samples are still
+  // defaulting to FF7 samples" rather than "the wrong instrument plays".
+  const int libraryPosition =
       kFf5SlotMap[static_cast<std::size_t>(songIndex)][static_cast<std::size_t>(row)];
-  if (libraryIndex < 0) return {};
+  if (libraryPosition < 0) return {};
+  const std::string nameKey = std::to_string(libraryPosition + 1);
   // THE USER'S FILE FIRST, then the generated one: `instruments.json` is the file a person edits, and a
   // generated copy must never win over it. BOTH ARE NESTED, so both use `nestedNameMap`; the flat scan is for
   // FF4's differently-shaped file.
   for (const char* file : {"FF5SNES/instruments.json", "FF5SNES/sample_library.json"}) {
     const auto map = nestedNameMap(file);
-    const auto it = map.find(std::to_string(libraryIndex));
+    const auto it = map.find(nameKey);
     if (it != map.end() && !isPlaceholderName(it->second)) return it->second;
   }
   return {};

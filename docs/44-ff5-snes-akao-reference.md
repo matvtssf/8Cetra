@@ -2815,6 +2815,52 @@ already documents the "The Fierce Battle yields ZERO `$EA` operands" case and li
 slots instead. **A song with no `$EA` still converts** — asserted in `tests/ff5_convert.cpp`, so
 "no modal" cannot quietly become "no sequence".
 
+### 7.3i THE OFF-BY-ONE THAT MADE EVERY FF5 SAMPLES IMPORT PLAY THE WRONG SAMPLE
+
+**[V] The reported symptom.** "Samples are still defaulting to FF7 samples when I click replace soundbank."
+The 7.3h work made the sequence name the FF5 sample SLOT and the bank serve it, and the transport reported
+`FF5 sample bank (14 articulations)` — every visible sign of success — while the sound was wrong.
+
+**[V] The cause: the slot table stored a 1-BASED index where every consumer indexes a 0-BASED array.**
+`tools/make_ff5_sample_library.py` emits its manifest with `for index, r in enumerate(rows, start=1)`, so
+`sample_library.json`'s `index` field is `position + 1` — verified over all 40 rows. `make_ff5_slot_map.py`
+looked a slot's sample up by CONTENT, got the array POSITION, and then stored the row's `index` field.
+Every consumer indexes the generated ARRAY with it (`buildFf5BankForImport` copies
+`kFf5LibrarySamples[row]`), so every slot resolved to the NEXT sample in the library.
+
+Measured, on 101 / 107 / 110 / 111 / 218, matching each slot's loaded ARAM bytes against the library's ROM
+windows over every alignment in a ±24-byte window:
+
+| | before | after |
+| --- | --- | --- |
+| slots whose row holds the loaded sample | **0** | **all** |
+| slot 32's row, "Ahead on our Way" | claimed 20 (content found 19) | claimed 19 (content found 19) |
+| loop offsets agreeing with the cartridge | — | every looping sample |
+
+**This is why it was hard to see.** The wrong row is still a real FF5 sample of a plausible length, so the
+bank plays a complete, in-tune instrument rather than silence; the note counts, the tempo, the transport's
+bank name and the "program map serves every slot" check are all unchanged. Only the SAMPLE is wrong.
+
+**[V] The fix, in the generator rather than the table.** `make_ff5_slot_map.py` now stores the 0-based
+POSITION, which is what the array is indexed by. Two callers need the name files' key instead, and they add
+one explicitly: `ff5NameForRow` (`akao_snes_import_driver.cpp`) and the modal's name bridge in
+`ui/shell.cpp`. The names were wrong by the same one all along — "Ahead on our Way" slot 32 read `ebass`
+where the library's oboe is.
+
+**[V] THE TRAP THAT MADE THE FIRST VERIFICATION SAY "39 OF 39 WRONG" ON A CORRECT MAP.** The ROM route
+synthesises an `.spc` that carries the driver, the song bytes, the zero page and the sample DIRECTORY — but
+**not the sample data**. Its ARAM reads zero wherever a sample should be, so `ff5ResolveProgram`'s "loaded
+extent" is all zeros and any content comparison against it fails for every slot. Verified directly: slot
+32's ARAM at `$490E` in the synthesised image is 36 zero bytes. **Any future sample verification must read a
+real `FF5SNES/*.spc`, not `buildFf5SpcFromRom`.** (`entry.aramBytes` from the ROM image also feeds
+`findInRom`, which is why a ROM-image manifest reports a romOffset in low-ROM padding.)
+
+**[V] The guard.** `tests/ff5_slot_map.cpp` is a new ctest. It is fixture-free for the index space — a
+1-based value reaches `libraryRows`, one past the last valid position, so "no entry is outside the array"
+catches the old scheme — and, with the fixtures present, it compares every slot of five songs against the
+snapshot's own ARAM. Proven to catch the defect: with the old table restored, **4 checks fail and 39 of 39
+slots mismatch**; with the fix, 7 checks pass and 0 of 39 mismatch.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in

@@ -1,3 +1,16 @@
+# THE FF5 SLOT TABLE'S INDEX SPACE. The slot map stores a 0-based POSITION into `kFf5LibrarySamples[]`,
+# but the library JSON's `index` field is 1-based, and the generator used to store that field instead. Every
+# slot then resolved to the NEXT sample in the library -- which the user heard as "samples are still
+# defaulting to FF7 samples". This test is fixture-free for the index space (a 1-based value reaches
+# `libraryRows`, one past the last valid position) and uses the ROM, when present, to check that each row
+# holds the bytes the cartridge loaded.
+add_executable(ff5_slot_map ff5_slot_map.cpp)
+target_link_libraries(ff5_slot_map PRIVATE akseq_core)
+target_compile_options(ff5_slot_map PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_slot_map PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_slot_map COMMAND ff5_slot_map)
+set_tests_properties(ff5_slot_map PROPERTIES SKIP_RETURN_CODE 3)
+
 add_executable(psf_robustness psf_robustness.cpp)
 target_link_libraries(psf_robustness PRIVATE akseq_core)
 

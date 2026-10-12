@@ -18,6 +18,18 @@ snapshots.
 
 The result is keyed by snapshot ORDINAL, and the generated song table is built from the same sorted
 `FF5SNES/*.spc` list, so ordinal i is the same snapshot on both sides.
+
+WHAT THE VALUE IS, and the off-by-one this file got wrong for a whole round: the value is a **0-based
+POSITION into `kFf5LibrarySamples[]`**, because every consumer indexes the generated ARRAY with it
+(`buildFf5BankForImport` copies `kFf5LibrarySamples[row]`). It is NOT the library JSON's `index` field.
+
+Those two numbers differ by one. `tools/make_ff5_sample_library.py` emits its `index` **1-based**
+(`for index, r in enumerate(rows, start=1)`), so `sample_library.json`'s `index` is `position + 1` --
+verified over all 40 rows. This script used to store that field directly, which made every slot resolve
+to the NEXT sample in the library: measured on 101/107/110/111/218, every loaded slot held the sample of
+the row one LOWER than the map claimed. The bank is not detectable as wrong by ear-checking one note --
+it plays a complete, plausible instrument -- which is why it survived the mapping modal, the bank
+builder and the mixer. The user's report was "samples are still defaulting to FF7 samples".
 """
 import glob
 import io
@@ -36,11 +48,14 @@ lib = json.load(io.open(os.path.join(REPO, 'FF5SNES', 'sample_library.json'), en
 print("snapshots: %d   library rows: %d" % (len(snaps), len(lib)))
 
 # The library rows, indexed by their ROM window, so a slot's bytes can be looked up in the ROM.
+#
+# `pos` is the 0-based POSITION in the array; `idx` is the JSON's 1-based `index` field. The table stores
+# `pos`, because that is what indexes `kFf5LibrarySamples[]` in C++.
 rows = []
-for e in lib:
+for pos, e in enumerate(lib):
     a, n = e['romAddress'], e['lengthBytes']
     if a > 0 and a + n <= len(rom):
-        rows.append((e['index'], a, n))
+        rows.append((pos, a, n))
 
 table = []
 resolved = 0
@@ -97,6 +112,14 @@ with io.open(OUT, 'w', encoding='utf-8', newline='\n') as w:
     w.write("// romAddress compared 0x490E against 269898.\n")
     w.write("//\n")
     w.write("// -1 means no library sample: the slot is empty, or holds a variant the library did not keep.\n")
+    w.write("//\n")
+    w.write("// THE VALUE IS A **0-BASED POSITION** into `kFf5LibrarySamples[]`. It is NOT the library JSON's\n")
+    w.write("// `index` field, which is 1-BASED (`make_ff5_sample_library.py` emits `enumerate(..., start=1)`).\n")
+    w.write("// Every consumer indexes the generated ARRAY with this number -- `buildFf5BankForImport` copies\n")
+    w.write("// `kFf5LibrarySamples[row]` -- so storing the JSON's `index` made every slot resolve to the NEXT\n")
+    w.write("// sample in the library. Measured on 101/107/110/111/218, every loaded slot held the sample of the\n")
+    w.write("// row one LOWER than this table claimed. A caller that needs the NAME files' key adds one, because\n")
+    w.write("// `FF5SNES/instruments.json` and `sample_library.json` are keyed by the JSON's `index`.\n")
     w.write("#pragma once\n\n#include <array>\n#include <cstdint>\n\n")
     w.write("namespace akseq::codec::snes {\n\n")
     w.write("inline constexpr int kFf5SlotMapRows = %d;\n" % len(table))

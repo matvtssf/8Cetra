@@ -1475,6 +1475,13 @@ constexpr std::uint32_t kFf5BankSpuDest = 0x2000;
 //
 // `tools/make_ff5_slot_map.py` records the answer where it is knowable -- it reads these snapshots and can
 // say which sample each slot holds -- so this is a table lookup, and no search or arithmetic is involved.
+//
+// THE VALUE IS A 0-BASED POSITION into `kFf5LibrarySamples[]`, which is what `spuStartByIndex` and the
+// copy loop below are keyed by. It used to be the library JSON's 1-BASED `index`, and that single
+// difference is the defect this comment replaces: every slot copied the NEXT sample in the library, so an
+// FF5 song with its bank replaced played complete, plausible, WRONG instruments -- which is the user's
+// "samples are still defaulting to FF7 samples". Nothing here had to change for the fix; the generator did
+// (`make_ff5_slot_map.py` now stores the position), and the two name lookups add one back.
 [[nodiscard]] int ff5LibraryRowForSlot(int snapshotOrdinal, std::uint8_t slot) {
   namespace snes = akseq::codec::snes;
   if (snapshotOrdinal < 0 || snapshotOrdinal >= snes::kFf5SlotMapRows) return -1;
