@@ -23,11 +23,9 @@
 namespace akseq::ui {
 
 namespace {
-// The instrument list is the body's left column. Wide enough for "000  Sine Wave Mid" and no wider: every
-// pixel here is a pixel the 88-key keyboard does not get, and the keyboard is the sharpest instrument this
-// pane has for "is there room" (docs/17 §17.9.9: at 210px it was 4.0 px per white key, a texture). At 200px
-// the keyboard keeps ~780px, which is what lets a key carry its sample number at all.
-constexpr int kListColumnWidth = 200;
+// The instrument list is the body's left column. Wide enough for "000  Sine Wave Mid" and room for
+// longer instrument names; at 260px the keyboard still keeps plenty of room.
+constexpr int kListColumnWidth = 260;
 // THE NAME / SOURCE FIELDS' FLOOR. The user: "The source and name fields are far too short." They were sized
 // to their own hint (~150px) whatever the pane did; this is a width a real instrument name fits in, and
 // `ExpandingFieldsGrow` lets them take more when the pane has it.
@@ -63,6 +61,7 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   column->setSpacing(0);
 
   heading_ = new QLabel(this);
+  heading_->setObjectName(QStringLiteral("panelHeader"));
   heading_->setContentsMargins(metrics::kPad, metrics::kPadSmall, metrics::kPad, metrics::kPadSmall);
   column->addWidget(heading_);
 
@@ -155,8 +154,11 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // string, and that label is unreachable afterwards — so a language change could never re-word it. Holding the
   // pointers is what makes `retranslate()` possible.
   nameLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.name")), form_);
+  nameLabel_->setObjectName(QStringLiteral("formLabel"));
   sourceLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.source")), form_);
+  sourceLabel_->setObjectName(QStringLiteral("formLabel"));
   gmLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.gmpatch")), form_);
+  gmLabel_->setObjectName(QStringLiteral("formLabel"));
   formLayout->addRow(nameLabel_, name_);
   formLayout->addRow(sourceLabel_, source_);
   formLayout->addRow(gmLabel_, gmPatch_);
@@ -175,6 +177,7 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   // `instrument.kind`, whose value in both catalogs is already TYPE, so the label and the switch are one
   // catalog key apart and a translator still owns the word.
   typeLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.kind")), typeBlock_);
+  typeLabel_->setObjectName(QStringLiteral("formLabel"));
   typeLabel_->setFont(theme_.uiFont(-1));
   typeColumn->addWidget(typeLabel_);
 
@@ -287,21 +290,27 @@ void InstrumentPanel::setTheme(const Theme& theme) {
   if (sampleView_ != nullptr) sampleView_->setTheme(theme);
   setStyleSheet(QStringLiteral(
                     "QLabel { background: transparent; color: %1; }"
-                    "QListWidget { background: %2; color: %8; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: 12px; }"
-                    "QListWidget::item { padding: 6px 12px; margin: 2px 4px; border-radius: 2px; border-bottom: 1px solid rgba(255,255,255,0.03); color: %8; }"
-                    "QListWidget::item:hover { background: %7; color: #ffffff; }"
-                    "QListWidget::item:selected { background: %9; color: #ffffff; font-weight: bold; }"
-                    "QLineEdit { background: %4; color: %8; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: 12px; }"
-                    "QLineEdit:focus { border: 1px solid %3; background: %7; color: #ffffff; }"
-                    "QSpinBox { background: %4; color: %8; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: 12px; }"
-                    "QSpinBox:focus { border: 1px solid %3; background: %7; }"
-                    "QToolButton { background: %7; color: %1; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: 11px; margin-right: 2px; }"
-                    "QToolButton:hover { background: %9; color: #ffffff; border-color: %3; }"
-                    "QToolButton:checked { background: %3; color: #ffffff; border: 1px solid %3; font-weight: bold; }")
-                    .arg(theme_.textDim.name(), theme_.sidebarBg.name(), theme_.accent.name(),
-                         theme_.paneBg.name(), theme_.border.name())
-                    .arg(metrics::kRadiusSmall)
-                    .arg(theme_.panelAltBg.name(), theme_.textPrimary.name(), theme_.controlBgHover.name()));
+                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: 13px; text-transform: uppercase; }"
+                    "QLabel#formLabel { color: %1; font-weight: 600; font-size: 11px; text-transform: uppercase; }"
+                    "QListWidget { background: %3; color: %2; border-right: 1px solid %5; border-top: none; border-bottom: none; border-left: none; font-size: 12px; selection-background-color: %6; selection-color: #ffffff; outline: none; }"
+                    "QListWidget::item { padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
+                    "QListWidget::item:hover { background: %4; color: #ffffff; }"
+                    "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: #ffffff; font-weight: bold; }"
+                    "QLineEdit { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 4px 10px; min-height: 24px; font-size: 12px; }"
+                    "QLineEdit:focus { border: 1px solid %7; background: %4; color: #ffffff; }"
+                    "QSpinBox { background: %4; color: %2; border: 1px solid %5; border-radius: 2px; padding: 2px 8px; min-height: 24px; font-size: 12px; }"
+                    "QSpinBox:focus { border: 1px solid %7; background: %4; }"
+                    "QToolButton { background: %8; color: %2; border: 1px solid %5; border-radius: 2px; padding: 5px 14px; font-weight: 600; font-size: 11px; margin-right: 2px; }"
+                    "QToolButton:hover { background: %6; color: #ffffff; border-color: %7; }"
+                    "QToolButton:checked { background: %7; color: #ffffff; border: 1px solid %7; font-weight: bold; }")
+                    .arg(theme_.textDim.name(),         // %1
+                         theme_.textPrimary.name(),     // %2
+                         theme_.paneBg.name(),          // %3
+                         theme_.panelAltBg.name(),      // %4
+                         theme_.border.name(),          // %5
+                         theme_.controlBgHover.name(),  // %6
+                         theme_.accent.name(),          // %7
+                         theme_.controlBg.name()));     // %8
   if (typeLabel_ != nullptr) typeLabel_->setFont(theme_.uiFont(-1, true));
   updateSummary();
 }

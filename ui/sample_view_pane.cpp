@@ -29,7 +29,7 @@ constexpr int kWaveMinHeight = 132;
 // capped because the envelope and the keyboard share the same window, and a pane that grows without limit is a
 // pane that hides the two below it.
 constexpr int kWaveMaxHeight = 200;
-constexpr int kListWidth = 210;
+constexpr int kListWidth = 260;
 constexpr int kListMinHeight = 120;
 }  // namespace
 
@@ -86,6 +86,7 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   column->setSpacing(0);
 
   heading_ = new QLabel(this);
+  heading_->setObjectName(QStringLiteral("panelHeader"));
   heading_->setContentsMargins(metrics::kPad, metrics::kPadSmall, metrics::kPad, metrics::kPadSmall);
   // The pane's own title, from the catalog (`pane.sample` = "SAMPLE VIEW"). It used to be the word for one
   // sample, which the info line below now says with the id in it.
@@ -107,10 +108,12 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   // The line that names what is on screen, then the hardware numbers — both UNDER the waveform, where the
   // user asked for the metadata.
   title_ = new QLabel(this);
+  title_->setObjectName(QStringLiteral("sampleTitle"));
   title_->setWordWrap(true);
   title_->setText(QString::fromStdString(akseq::loc::tr("instrument.sample")));
   waveColumn->addWidget(title_);
   metadata_ = new QLabel(this);
+  metadata_->setObjectName(QStringLiteral("sampleMeta"));
   metadata_->setWordWrap(true);
   metadata_->setFont(theme_.uiFont(-1));
   waveColumn->addWidget(metadata_);
@@ -120,6 +123,7 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   listColumn->setContentsMargins(0, 0, 0, 0);
   listColumn->setSpacing(2);
   listHeading_ = new QLabel(this);
+  listHeading_->setObjectName(QStringLiteral("sectionHeader"));
   listHeading_->setText(QString::fromStdString(akseq::loc::tr("pane.samples")));
   listHeading_->setFont(theme_.uiFont(-1));
   listColumn->addWidget(listHeading_);
@@ -238,13 +242,20 @@ void SampleViewPane::setTheme(const Theme& theme) {
   theme_ = theme;
   setStyleSheet(QStringLiteral(
                     "QLabel { background: transparent; color: %1; }"
-                    "QListWidget { background: %2; color: %5; border: 1px solid %4; border-radius: 2px; font-size: 12px; }"
-                    "QListWidget::item { padding: 5px 8px; margin: 1px 2px; border-radius: 2px; border-bottom: 1px solid rgba(255,255,255,0.03); color: %5; }"
-                    "QListWidget::item:hover { background: %6; color: #ffffff; }"
-                    "QListWidget::item:selected { background: %7; color: #ffffff; font-weight: bold; }")
-                    .arg(theme_.textDim.name(), theme_.sidebarBg.name(), theme_.accent.name(),
-                         theme_.border.name(), theme_.textPrimary.name(), theme_.panelAltBg.name(),
-                         theme_.controlBgHover.name()));
+                    "QLabel#panelHeader { color: %2; font-weight: bold; font-size: 13px; text-transform: uppercase; }"
+                    "QLabel#sectionHeader { color: %1; font-weight: bold; font-size: 11px; text-transform: uppercase; }"
+                    "QLabel#sampleTitle { color: %2; font-weight: bold; font-size: 13px; }"
+                    "QLabel#sampleMeta { color: %1; font-size: 11px; font-family: monospace; }"
+                    "QListWidget { background: %3; color: %2; border: 1px solid %5; border-radius: 3px; font-size: 12px; selection-background-color: %6; selection-color: #ffffff; outline: none; }"
+                    "QListWidget::item { padding: 5px 10px; border-bottom: 1px solid rgba(255,255,255,0.04); color: %2; }"
+                    "QListWidget::item:hover { background: %4; color: #ffffff; }"
+                    "QListWidget::item:selected, QListWidget::item:selected:active, QListWidget::item:selected:!active { background: %6; color: #ffffff; font-weight: bold; }")
+                    .arg(theme_.textDim.name(),         // %1
+                         theme_.textPrimary.name(),     // %2
+                         theme_.paneBg.name(),          // %3
+                         theme_.panelAltBg.name(),      // %4
+                         theme_.border.name(),          // %5
+                         theme_.controlBgHover.name()));// %6
   if (listHeading_ != nullptr) listHeading_->setFont(theme_.uiFont(-1, true));
   if (auto* wave = static_cast<SampleWave*>(wave_)) wave->setTheme(theme);
   update();
