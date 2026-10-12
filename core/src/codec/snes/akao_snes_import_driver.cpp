@@ -14,9 +14,15 @@
 // song's SEQUENCE selects, so they come from the decoded events rather than from a table, and a caller
 // cannot work them out without decoding first -- which is exactly why the driver answers this itself.
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
+// The RECORDED slot table: the only join between an FF5 program and the library sample it holds,
+// because the two sides are addressed in different spaces (see `make_ff5_slot_map.py`).
+#include "akseq/codec/snes/ff5_slot_map_generated.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <map>
+#include <string>
 
 namespace akseq::codec::snes {
 namespace {
@@ -158,6 +164,131 @@ base::Result<akseq::codec::akao::Sequence> ff5DecodeSpc(std::span<const std::uin
   return decodeFf5SpcToFf7(spc, ff5Options(options));
 }
 
+// --- THE DRIVERS' OWN INSTRUMENT NAMES ---------------------------------------------------------------
+//
+// WHY THE DRIVER ANSWERS THIS. FF4's names are keyed by SAMPLE ID and FF5's by the LIBRARY's index over
+// unique samples, reached through a recorded slot table -- two different joins over two different key
+// spaces. That difference is real and belongs in the driver. What does NOT belong in the caller is a branch
+// per game: `ui/shell.cpp` resolved FF5's names itself, in a block whose comments record FIVE separate
+// faults it took to get right (a length gate that could never pass, a 24-byte ROM search that matched
+// low-ROM padding, restricting that search to real addresses and finding nothing, ARAM compared against ROM
+// offsets, and a name read bounded by the wrong brace). Every one of those was found by staring at the
+// join, which is the argument for it living where the data does.
+
+// A small flat JSON scan: `"<key>": "<value>"` pairs, used for both name files. No dependency, and tolerant
+// of key order, which the sorted writers make non-obvious -- an earlier round read the name BACKWARD only
+// and silently found nothing in the file that had it the other way round.
+std::map<std::string, std::string> flatStringMap(const std::filesystem::path& path) {
+  std::map<std::string, std::string> out;
+  std::ifstream in(path);
+  if (!in) return out;
+  std::string line;
+  while (std::getline(in, line)) {
+    const auto colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    const auto q1 = line.find('"');
+    const auto q2 = line.find('"', q1 + 1);
+    const auto q3 = line.find('"', colon + 1);
+    const auto q4 = line.find('"', q3 + 1);
+    if (q1 == std::string::npos || q2 == std::string::npos || q3 == std::string::npos ||
+        q4 == std::string::npos) {
+      continue;
+    }
+    out[line.substr(q1 + 1, q2 - q1 - 1)] = line.substr(q3 + 1, q4 - q3 - 1);
+  }
+  return out;
+}
+
+// A name file's placeholders are the extractor describing a row, not a name anyone chose.
+bool isPlaceholderName(const std::string& n) {
+  return n.empty() || n.rfind("Sample ", 0) == 0 || n.rfind("Instrument ", 0) == 0 ||
+         n.rfind("Boot ", 0) == 0 || n.rfind("Resident ", 0) == 0;
+}
+
+// THE NAME FOR AN ENTRY, from a file whose entries are OBJECTS.
+//
+// A LINE-ORIENTED SCAN DOES NOT WORK HERE, and this is the bug worth recording: `FF5SNES/instruments.json`
+// is nested -- `"<index>": { "blocks": ..., "contentHash": "...", "name": "b3", ... }` -- so taking the
+// FIRST quoted string on a line labelled `contentHash` yields the field name rather than any key, and the
+// whole file reduces to two pseudo-entries. Measured: a scan of that shape returned **2 entries** for a
+// 40-entry file, with the "keys" being `contentHash` and `name`. Every lookup then missed and every row came
+// back unnamed, which in the modal is indistinguishable from a user who has named nothing.
+//
+// The parse below walks the object structure instead. It is deliberately small -- no JSON dependency -- but
+// it tracks DEPTH, so a nested value cannot be mistaken for a top-level key.
+std::map<std::string, std::string> nestedNameMap(const std::filesystem::path& path) {
+  std::map<std::string, std::string> out;
+  std::ifstream in(path);
+  if (!in) return out;
+  std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+  // Find each `"<digits>": {` entry, then the `"name": "..."` inside it. Bounded by the entry's own closing
+  // brace, which is the boundary a previous round got wrong in the other direction (it compared against the
+  // first inner key and so rejected every entry).
+  std::size_t at = 0;
+  while (at < body.size()) {
+    const auto q1 = body.find('"', at);
+    if (q1 == std::string::npos) break;
+    const auto q2 = body.find('"', q1 + 1);
+    if (q2 == std::string::npos) break;
+    const std::string key = body.substr(q1 + 1, q2 - q1 - 1);
+    at = q2 + 1;
+    // A key of digits only; anything else is a field name inside an entry and is skipped.
+    if (key.empty() || key.find_first_not_of("0123456789") != std::string::npos) continue;
+    const auto open = body.find('{', at);
+    if (open == std::string::npos) break;
+    const auto close = body.find('}', open);
+    if (close == std::string::npos) break;
+    const auto nameKey = body.find("\"name\"", open);
+    if (nameKey != std::string::npos && nameKey < close) {
+      const auto colon = body.find(':', nameKey);
+      if (colon != std::string::npos) {
+        const auto v1 = body.find('"', colon + 1);
+        const auto v2 = body.find('"', v1 + 1);
+        if (v1 != std::string::npos && v2 != std::string::npos) {
+          const std::string value = body.substr(v1 + 1, v2 - v1 - 1);
+          if (!isPlaceholderName(value)) out[key] = value;
+        }
+      }
+    }
+    at = close;
+  }
+  return out;
+}
+
+// FF4: the row IS a sample id, and the names file is keyed by it.
+std::string ff4NameForRow(std::span<const std::uint8_t>, int, int row) {
+  static const std::map<std::string, std::string> names = flatStringMap("FF4SNES/names.json");
+  const auto it = names.find(std::to_string(row));
+  if (it != names.end() && !isPlaceholderName(it->second)) return it->second;
+  return ff4SampleName(row);
+}
+
+// FF5: the row is a PROGRAM (a sample slot), and the name belongs to the SAMPLE that slot holds. The bridge
+// is the RECORDED slot table, because it cannot be derived: the modal knows a program and an ARAM address,
+// the library knows a ROM offset, and for a real snapshot the bytes differ too.
+std::string ff5NameForRow(std::span<const std::uint8_t> image, int songIndex, int row) {
+  // `image` is genuinely unused, and saying so is better than an unnamed parameter: the FF5 address is the
+  // SONG ORDINAL, not anything read from the bytes, because the slot table was recorded per snapshot in the
+  // same sorted order the song table uses. The parameter stays so both drivers present the same shape -- a
+  // caller must not have to know which of the two reads its image.
+  (void)image;
+  if (row < 0 || row >= 42) return {};
+  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf5SlotMapRows) return {};
+  const int libraryIndex =
+      kFf5SlotMap[static_cast<std::size_t>(songIndex)][static_cast<std::size_t>(row)];
+  if (libraryIndex < 0) return {};
+  // THE USER'S FILE FIRST, then the generated one: `instruments.json` is the file a person edits, and a
+  // generated copy must never win over it. BOTH ARE NESTED, so both use `nestedNameMap`; the flat scan is for
+  // FF4's differently-shaped file.
+  for (const char* file : {"FF5SNES/instruments.json", "FF5SNES/sample_library.json"}) {
+    const auto map = nestedNameMap(file);
+    const auto it = map.find(std::to_string(libraryIndex));
+    if (it != map.end() && !isPlaceholderName(it->second)) return it->second;
+  }
+  return {};
+}
+
 // --- the registry ------------------------------------------------------------------------------------
 
 // PROBE ORDER, and it is not arbitrary: FF5's probe requires the internal title to be `FINAL FANTASY 5`,
@@ -166,9 +297,9 @@ base::Result<akseq::codec::akao::Sequence> ff5DecodeSpc(std::span<const std::uin
 // the same -- `probeRom`/`probeSpc` decide by CONTENT, never by "nothing else matched".
 constexpr SnesImportDriver kDrivers[] = {
     {"ff4", "Final Fantasy IV", ff4ProbeRom, ff4ProbeSpc, ff4ListSongs, ff4DecodeRomSong, ff4DecodeSpc,
-     ff4MappingRows},
+     ff4MappingRows, ff4NameForRow},
     {"ff5", "Final Fantasy V", ff5ProbeRom, ff5ProbeSpc, ff5ListSongs, ff5DecodeRomSong, ff5DecodeSpc,
-     ff5MappingRows},
+     ff5MappingRows, ff5NameForRow},
 };
 
 }  // namespace

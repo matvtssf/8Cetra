@@ -5956,64 +5956,16 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
           // snapshots and can say which sample each slot holds. `kFf5SlotMap[song][program]` is that
           // answer, and the song ordinal matches because both sides walk the same sorted `*.spc` list
           // (verified: 67 of 67 ordinals carry the same song).
+          // NAMES COME FROM THE DRIVER, which owns this join -- see `SnesImportDriver::nameForRow`. The
+          // caller resolving FF5's names itself is what produced the five separate faults the comment here
+          // used to list, and the driver is where the slot table and the name files both live.
           std::map<int, std::string> ff5LibraryNames;
-          {
-            // library index -> name, straight from the file the user edits.
-            std::map<int, std::string> nameByIndex;
-            std::ifstream nf("FF5SNES/instruments.json");
-            if (nf) {
-              std::stringstream ss;
-              ss << nf.rdbuf();
-              const std::string body = ss.str();
-              // The objects are written with sorted keys, so the index is read from the object's own
-              // leading key (for example `"20": {`) and the name from the `"name"` field within it.
-              std::size_t at = 0;
-              while ((at = body.find('"', at)) != std::string::npos) {
-                const auto keyEnd = body.find('"', at + 1);
-                if (keyEnd == std::string::npos) break;
-                const std::string key = body.substr(at + 1, keyEnd - at - 1);
-                const auto open = body.find('{', keyEnd);
-                if (open == std::string::npos) break;
-                if (key.find_first_not_of("0123456789") != std::string::npos) {
-                  at = keyEnd;
-                  continue;
-                }
-                // THE BOUND IS THE OBJECT'S CLOSING BRACE, not the next quote.
-                //
-                // This compared the name's position against the FIRST INNER KEY (`"blocks"`), which is
-                // always before `"name"` in a sorted object -- so the guard rejected EVERY entry, the
-                // name map came out empty, and every modal row kept its placeholder. That was the last of
-                // five separate faults on this one join, and the only one that was purely a coding slip.
-                const auto nameKey = body.find("\"name\"", open);
-                const auto objEnd = body.find('}', open);
-                if (nameKey != std::string::npos &&
-                    (objEnd == std::string::npos || nameKey < objEnd)) {
-                  const auto colon = body.find(':', nameKey);
-                  const auto q1 = body.find('"', colon + 1);
-                  const auto q2 = body.find('"', q1 + 1);
-                  if (q1 != std::string::npos && q2 != std::string::npos) {
-                    const std::string value = body.substr(q1 + 1, q2 - q1 - 1);
-                    if (!value.empty() && value.rfind("Sample ", 0) != 0 &&
-                        value.rfind("Instrument ", 0) != 0) {
-                      try {
-                        nameByIndex[std::stoi(key)] = value;
-                      } catch (...) {
-                      }
-                    }
-                  }
-                }
-                at = keyEnd;
-              }
-            }
-            const int song = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
+          if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+              importDriver != nullptr && importDriver->nameForRow != nullptr) {
+            const int songIndex = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
             for (const int program : ff5Ids) {
-              if (program < 0 || program >= 42) continue;
-              if (song < 0 || song >= akseq::codec::snes::kFf5SlotMapRows) continue;
-              const int slotSample = akseq::codec::snes::kFf5SlotMap[static_cast<std::size_t>(song)]
-                                                                  [static_cast<std::size_t>(program)];
-              if (slotSample < 0) continue;
-              const auto it = nameByIndex.find(slotSample);
-              if (it != nameByIndex.end()) ff5LibraryNames[program] = it->second;
+              const std::string n = importDriver->nameForRow(romBytes_, songIndex, program);
+              if (!n.empty()) ff5LibraryNames[program] = n;
             }
           }
           akseq::ui::ImportPreviewBanks preview;

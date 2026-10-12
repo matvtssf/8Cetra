@@ -138,7 +138,6 @@ void AramPane::setUsage(long long usedBytes, long long limitBytes, long long ban
                           .arg(pct));
   }
   applyBreakdown();
-  applyTargetOnlyNote();
 }
 
 void AramPane::applyBreakdown() {
@@ -165,7 +164,6 @@ void AramPane::retranslate() {
   if (title_ != nullptr && !driverName_.isEmpty()) {
     title_->setText(text("aram.title", {{"driver", driverName_.toStdString()}}));
   }
-  applyTargetOnlyNote();
   applyBreakdown();
 }
 
@@ -174,34 +172,8 @@ void AramPane::setDriverLabel(const QString& driverName) {
   if (title_ != nullptr) {
     title_->setText(text("aram.title", {{"driver", driverName.toStdString()}}));
   }
-  applyTargetOnlyNote();
 }
 
-// WHOSE BUDGET IS THIS? A one-line answer, shown when it is NOT the song's own.
-//
-// The user reported the symptom directly: on a Super Famicom song the pane read "11 KiB / 512 KiB" and
-// "ARAM PSX", and they asked "these y is the ram budget 512KB? Am I missing something?" They were not
-// missing anything -- 512 KiB is the FF7 TARGET's sample RAM, and 64 KiB is the Super Famicom's. The pane
-// describes the EDITING TARGET, which is a defensible choice (that is the hardware the converted song is
-// sized against) but only if it SAYS so. It did not, so on a source song it read as a fact about the source.
-//
-// The note appears exactly when a bank has NOT been loaded from the song's own source, because that is when
-// the number is furthest from what the user expects: a source bank contributes its own bytes to `samples`,
-// and with none loaded the figure is target bookkeeping alone.
-//
-// IT DOES NOT DECIDE THE PRODUCT QUESTION, and is not offered as deciding it. Whether the pane should show
-// the source budget, the target budget, or both is a choice for the user; this only stops the existing pane
-// from asserting something it does not mean.
-void AramPane::applyTargetOnlyNote() {
-  if (title_ == nullptr) return;
-  const bool noSourceBank = bankBytes_ == 0;
-  if (!noSourceBank || driverName_.isEmpty()) {
-    // The tooltip is the pane's existing one, restored rather than left as the note.
-    title_->setToolTip(QString());
-    return;
-  }
-  title_->setToolTip(text("aram.targetOnly", {{"driver", driverName_.toStdString()}}));
-}
 
 QString AramPane::readoutText() const { return readout_ == nullptr ? QString() : readout_->text(); }
 

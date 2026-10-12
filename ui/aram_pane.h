@@ -72,10 +72,6 @@ class AramPane : public QFrame {
   // The driver's name, so the limit is attributable: "512K" means little without knowing it is the PlayStation,
   // and "64K" without knowing it is the Super Famicom.
   void setDriverLabel(const QString& driverName);
-  // Words the pane title's TOOLTIP when the budget shown is the target's rather than the source's, which is
-  // the state the user mistook for a fact about their Super Famicom song. Renders nothing when a bank from
-  // the song's own source IS loaded, because then the number is not surprising.
-  void applyTargetOnlyNote();
 
   // RE-RESOLVE EVERY WORD THIS PANE OWNS, from the values it last held. A language switch does not call
   // `setUsage` again, so without this the ARAM breakdown keeps whichever language the pane was first filled

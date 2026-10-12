@@ -178,6 +178,40 @@ int main(int argc, char** argv) {
           "the FF4 driver's rows are the song's own sample manifest");
   }
 
+  // --- nameForRow: the join that took five faults to get right, now the driver's ------------------------
+  //
+  // The caller resolving FF5's names itself is what produced a block of code in `ui/shell.cpp` whose comments
+  // record FIVE separate faults. Moving the join into the driver is only worth anything if the driver
+  // actually answers, so this asserts it does -- and asserts the negative, that a row outside the key space
+  // yields NO name rather than a wrong one.
+  std::printf("=== nameForRow: two different joins, one contract ===\n");
+  for (const auto& d : drivers) {
+    check(d.nameForRow != nullptr, std::string("driver ") + d.id + " can name its rows");
+  }
+  if (forFf5->nameForRow != nullptr && probeIndex >= 0) {
+    const auto rows = forFf5->mappingRows(ff5Rom, probeIndex);
+    std::size_t named = 0;
+    for (const int r : rows) {
+      if (!forFf5->nameForRow(ff5Rom, probeIndex, r).empty()) ++named;
+    }
+    // NOT `named == rows.size()`: a row can legitimately be unnamed, and the caller falls back to its own
+    // placeholder label. What must not happen is EVERY row being unnamed, which is the state that left the
+    // modal showing "#32 Instrument 32" for five rounds.
+    check(named > 0, "the FF5 driver names at least one of its rows (" + std::to_string(named) + " of " +
+                         std::to_string(rows.size()) + ")");
+    check(forFf5->nameForRow(ff5Rom, probeIndex, -1).empty(), "a negative row is not named");
+    check(forFf5->nameForRow(ff5Rom, probeIndex, 42).empty(), "a row past the slot space is not named");
+    check(forFf5->nameForRow(ff5Rom, -1, 0).empty(), "a negative song index names nothing");
+  }
+  if (forFf4->nameForRow != nullptr && !ff4Songs.empty()) {
+    const auto ff4Rows = forFf4->mappingRows(ff4Rom, ff4Songs.front().index);
+    if (!ff4Rows.empty()) {
+      // FF4's names come from its own file and built-in table, so a row it lists should be nameable.
+      const std::string n = forFf4->nameForRow(ff4Rom, ff4Songs.front().index, ff4Rows.front());
+      check(!n.empty(), "the FF4 driver names its first row: '" + n + "'");
+    }
+  }
+
   std::printf("\nchecks: %d passed, %d failed\n", checks - failures, failures);
   return failures == 0 ? 0 : 1;
 }

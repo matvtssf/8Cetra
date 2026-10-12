@@ -223,7 +223,13 @@ target_compile_definitions(snes_import_driver PRIVATE
     "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
     "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
 add_test(NAME snes_import_driver COMMAND snes_import_driver)
-set_tests_properties(snes_import_driver PROPERTIES SKIP_RETURN_CODE 3)
+# THE WORKING DIRECTORY IS PART OF THE TEST, because a driver's `nameForRow` reads its names from a RELATIVE
+# path -- `FF5SNES/instruments.json` -- exactly as the rest of the application does. Under `ctest` the
+# process starts in the build directory, so the joins resolve to nothing and the name checks fail on a
+# correct build. Verified: the same binary passes from the source root and failed from `build-ui`, which is
+# how this was found rather than assumed.
+set_tests_properties(snes_import_driver PROPERTIES SKIP_RETURN_CODE 3
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
 
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known

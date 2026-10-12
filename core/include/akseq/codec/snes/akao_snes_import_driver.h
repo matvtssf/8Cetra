@@ -114,6 +114,23 @@ struct SnesImportDriver {
   // Returns the rows in the order the modal should show them. May be empty, which means the song would not
   // ask and is a legitimate answer rather than an error.
   std::vector<int> (*mappingRows)(std::span<const std::uint8_t> image, int songIndex) = nullptr;
+
+  // WHAT TO CALL ONE OF THOSE ROWS.
+  //
+  // Here for the same reason as `mappingRows`, and learned the same way: the two games key their names
+  // differently -- FF4's by SAMPLE ID out of `FF4SNES/names.json`, FF5's by the LIBRARY's index over unique
+  // samples, reached through the recorded slot table -- and the caller resolving FF5's itself is what
+  // produced a block of code in `ui/shell.cpp` whose comments record FIVE separate faults (a length gate
+  // that could never pass, a ROM search matching low-ROM padding, restricting it to real addresses and
+  // finding nothing, ARAM compared against ROM offsets, and a name read bounded by the wrong brace).
+  //
+  // A DRIVER RETURNS AN EMPTY STRING when it has no name, and the caller falls back to its own placeholder
+  // label. Empty is a legitimate answer, not an error.
+  //
+  // Takes RELATIVE paths, so a driver reads its data from the working directory exactly as the rest of the
+  // application does. A shipped build carries no FF5SNES/ or FF4SNES/ directory and every driver simply
+  // returns empty there, which is why the box does not go blank in a distribution.
+  std::string (*nameForRow)(std::span<const std::uint8_t> image, int songIndex, int row) = nullptr;
 };
 
 // --- the registry ------------------------------------------------------------------------------------
