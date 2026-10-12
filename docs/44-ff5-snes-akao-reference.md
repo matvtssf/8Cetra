@@ -2694,6 +2694,80 @@ arithmetic. No corrective constant has been applied: a "factor of about four" ch
 look right would be invisible afterwards, with every song reading plausibly and nothing recording that the
 scale was invented.
 
+### 7.3g THE TEMPO SOURCE, measured — and the one remaining uncertainty
+
+**[V] Only 19 of the 67 ROM songs yield an `$F3` the decoder can walk.** Measured with
+`tools/ff5tempo` (`build-ui\tools\ff5tempo.exe`), which prints the operand the decoder resolved, the
+source it came from, and the BPM/period the converter emits, per song. The other 48 songs therefore
+had NO tempo of their own, and the converter's `kFf5TempoDefaultOperand` (130) gave every one of them
+**141.06 BPM** whatever the cartridge did. That is the reported "FF5 tempo is inconsistent", and it
+was a fallback showing through rather than a law being wrong.
+
+**[V] `dp $7D` is per-song SONG STATE, and it is the missing tempo.** The driver's tempo arithmetic at
+`$0304` (`MOV A,$9C / EOR #$80 / MOV Y,$7D / MUL`) reads `$7D` on **every** main-loop pass, so `$7D`
+is the live divider rather than a variable only `$F3` touches. Measured over the 67 snapshots:
+
+| measurement | value |
+| --- | --- |
+| distinct `dp $7D` values | **27**, in `1..170` |
+| nonzero | 67 of 67 |
+| holding 1 (the driver's own reset, `$0E10 MOV $7D,#$01`) | **3** |
+| agreeing with the first `$F3` where the walk reaches one | 52 of 67 |
+
+The values are musical tempos rather than leftovers — 48 of the 67 sit in 78..170 — and where both
+exist the two agree. They disagree in exactly the way a tempo CHANGE looks: song 1 "A Presentiment"
+holds `$7D` = 80 with a first `$F3` of 100. **A `$F3` outranks `$7D`**, because the sequence's write
+is the later one; `$7D` is used only when the sequence supplies nothing.
+
+**[V] Three songs emitted NO TEMPO EVENT AT ALL, and that was a second, separate defect.**
+`Music Box` (31), `Critter Tripper Fritter!` (38) and `Waltz Suomi` (42) carry a tick-0 `$F3`; the
+converter's prologue was gated on `!songHasTempoCommand` ("let the `$F3` supply it"), and their merge
+walk stops on an unresolved jump before reaching it — so the gate suppressed the head tempo and the
+command that was to replace it never ran. A converted sequence with no `0xE8` plays at whatever the
+transport defaults to. The prologue now writes the head tempo **unconditionally** and a tick-0 `$F3`
+is emitted as nothing (it is that same value); a later `$F3` is still emitted.
+
+**[V] The result, per song.** After the fix, 66 of 67 songs carry their own tempo, 29 distinct
+operands from 18 to 250, and every converted sequence has an `0xE8`. Spot values, from
+`akseq-qt --rom ... --snes-song N`'s new `snes-tempo:` line:
+
+```
+ 0 Ahead on our Way      141.06 BPM   (was 141.06 by DEFAULT, its own state is also 130)
+ 3 Hurry! Hurry!         184.46 BPM   (was 141.06)
+ 6 The Battle            162.76 BPM   (was 141.06)
+36 Battle with Gilgamesh 179.04 BPM   (was 141.06)
+55 The Prelude           92.23 BPM   (was 141.06)
+```
+
+**[?] The SCALE of the tempo law is still not settled, and this fix does not claim it is.** §7.3e's
+"factor of about four" is a question about `kFf5Timer0Hz` (VGMTrans' `125 * 0x24` = 4500 Hz model),
+not about the operand, and a uniform scale error would not have produced the reported inconsistency —
+one wrong constant would have made every song wrong by the same factor. The correction constants were
+**not** touched here: no invented constant was multiplied through to make a number look right.
+
+Two hardware attempts were made and neither settled it, recorded so they are not repeated:
+
+* a live read of the tempo accumulator `dp $7E` under the Mesen 2 MCP. The accumulator's increment
+  per driver pass is measurable (21 per frame at `dp $9C` = $80, `dp $7D` = 130, rock-steady over
+  40 consecutive samples), but converting it to ticks/second needs `dp $9C`'s value **at the instant
+  the multiply runs** and the timer-0 rate, and the two did not reconcile: `$9C` reads 128 while the
+  instruction at `$0310` appears to add `$7D` back in, and the SPC700 `MUL`'s operand/result
+  convention leaves that ambiguous. **The reads are cheap; the interpretation is not.**
+* reading timer 0's counter. ARAM `$FD` in a snapshot holds the counter (`0x65`), but the emulator's
+  live ARAM reads **zero** there: the SPC700 timer counters are internal registers, so a debugger
+  memory read does not see them. Any future attempt must read `$FD` through the SPC700, not through
+  the debugger.
+
+The honest next step for the scale is an end-to-end timing comparison — the cartridge's note onsets
+against the converted sequence's — rather than more arithmetic on the increment. Everything needed
+for it is in place: `tools/ff5tempo` prints the per-song operand, and `measure_live.py` /
+`measure_onsets.py` under `scratch/ff5/tempo/` drive the emulator.
+
+**[V] The four ROM songs that do not import are unchanged by this.** 22 "Run!", 31 "Music Box",
+38 "Critter Tripper Fritter!" and 42 "Waltz Suomi" still fail, and their failure is the FF7 header's
+16-bit size field, not the tempo: the converted sequence needs 94,492 / 100,637 / 140,067 / 160,726
+bytes against a 65,535 maximum. Their extent/runaway cause is §7.3f's, and it is untouched here.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in

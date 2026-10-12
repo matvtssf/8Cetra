@@ -133,13 +133,19 @@ namespace akseq::codec::snes {
 // `dp $7D`'s value in the snapshot when a song sends no tempo command. THE CORPUS MODE: 12 of the
 // 68 snapshots hold exactly this, the median is 120 and the range is 1..170. It is a measured
 // default, not a musical preference, and it is a CHOICE RATHER THAN A RECOVERY.
+//
+// IT IS NOW THE LAST RESORT RATHER THAN THE SECOND. The decoder resolves a song's tempo from `$F3`
+// when the stream carries one and from the game's own `dp $7D` song state otherwise, so this is
+// reached only by a song that has neither -- 2 of the 67 ROM songs, both of which read the driver's
+// reset value. `kFf5TempoInitOperand` is declared in `akao_snes_v3.h`, beside `kFf5TempoDp`.
 inline constexpr int kFf5TempoDefaultOperand = 130;
 
 // What the driver leaves in the divider when it initialises a song (`$0E10 MOV $7D,#$01`). Kept
 // because it is the driver's own value and a reader will ask why it is not the default: at the
 // derived scale it is 0.178 BPM and a 192-tick note lasts 1352 s, so it is recorded as the REJECTED
-// alternative together with the number that rejects it.
-inline constexpr int kFf5TempoInitOperand = 1;
+// alternative together with the number that rejects it. The constant itself lives in
+// `akao_snes_v3.h` so the decoder can refuse it too.
+using snes::kFf5TempoInitOperand;
 
 // SPC700 timer 0 at target $24. `$024D MOV $FA,#$24`, and no faster target exists in the driver.
 // THE TIMER'S RATE, taken from VGMTrans' AKAO SNES model rather than derived here.

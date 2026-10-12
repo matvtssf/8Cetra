@@ -582,6 +582,24 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       break;
 
     case 0xF3: {  // Tempo — the operand is FF5's, mapped through the ONE proportional constant.
+      //
+      // THE HEAD TEMPO IS ALREADY IN THE FIRST TRACK'S PROLOGUE, and this is the reason: three songs
+      // (31 "Music Box", 38 "Critter Tripper Fritter!" and 42 "Waltz Suomi") carry an `$F3` the
+      // decoder can see, hold their first one at tick 0, and STILL converted with NO TEMPO EVENT AT
+      // ALL. Measured before this guard: their merge walk stops before reaching the `$F3` (they are
+      // three of the four songs whose walk truncates on an unresolved jump), so the prologue's
+      // `!songHasTempoCommand` gate suppressed the head tempo AND the command that was supposed to
+      // supply it never ran. A song with no 0xE8 at all is played by the transport at whatever tempo
+      // it defaults to, which is not this song's.
+      //
+      // So the prologue ALWAYS writes the head tempo and a tick-0 `$F3` here is a duplicate of it.
+      // A later one is a genuine mid-song change and is still emitted, with the same caveat the
+      // decoder already records: this model carries one tempo per song and the ramp of an `$F4` fade
+      // is not modelled.
+      if (build.tick == 0) {
+        tally.bump("$F3 at tick 0 is already the head tempo written by the prologue");
+        break;
+      }
       const std::uint16_t period = ff5PeriodForTempoOperand(a);
       build.pushRaw(0xE8, Category::Tempo, "Tempo",
                     {static_cast<std::uint8_t>(period & 0xFF),
@@ -689,12 +707,6 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;
-  bool songHasTempoCommand = false;
-  for (const Ff5Track& track : song.tracks) {
-    for (const Ff5Event& ev : track.events) {
-      if (ev.opcode == 0xF3 || ev.opcode == 0xF4) songHasTempoCommand = true;
-    }
-  }
 
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     const Ff5Track& source = song.tracks[t];
@@ -705,18 +717,30 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // ---- the meter and tempo prologue, on the first track only -------------------------------
     // FF5's driver has no time-signature command, and tools that identify a sequence as AKAO look
     // for 0xFD/0xFE near the tempo; without the pair a converted file renders but is not recognised.
+    //
+    // THE HEAD TEMPO IS UNCONDITIONAL, and that is a fix rather than a simplification. It used to be
+    // gated on `!songHasTempoCommand` -- "if the song issues an `$F3`, let that supply the tempo" --
+    // and that gate produced sequences with NO TEMPO AT ALL: three songs carry a tick-0 `$F3` the
+    // decoder sees, and their merge walk stops on an unresolved jump before reaching it, so the gate
+    // suppressed the prologue and the command that was to replace it never ran. Measured before this
+    // change: songs 31 "Music Box", 38 "Critter Tripper Fritter!" and 42 "Waltz Suomi" emitted zero
+    // 0xE8 events. A later `$F3` is still emitted by the walk; a tick-0 one is a duplicate of this.
     if (t == 0) {
       build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
       build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
-      if (!songHasTempoCommand) {
-        // THE SONG'S OWN TEMPO, now that the decoder recovers it, and the corpus default only when the
-        // decoder found no `$F3` at all.
+      {
+        // THE SONG'S OWN TEMPO. The decoder resolves it from `$F3` when the stream carries one and
+        // from the game's own song state (`dp $7D`) otherwise, so by the time it reaches here the
+        // operand is per-song in 66 of 67 cases. The corpus default is now the LAST resort -- for a
+        // song whose `dp $7D` holds the driver's reset value AND whose stream issues no `$F3` -- and
+        // the tally says which of the three happened rather than hiding it.
         //
-        // This used `kFf5TempoDefaultOperand` unconditionally, which is why every FF5 song converted at one
-        // tempo: measured, four of five sampled songs reported exactly 304.82 BPM, a constant showing
-        // through. `song.tempoOperand` is 0 when no `$F3` was walked, and 0 is NOT a tempo -- `$F3` with an
-        // operand of 0 would mean an infinitely long period -- so the default is used only for that case and
-        // the tally says which of the two happened.
+        // WHAT THIS FIXED, measured: the operand used to be `song.tempoOperand > 0 ? ... : default`,
+        // and since only 19 of 67 ROM songs yield an `$F3`, 48 songs converted at ONE tempo --
+        // 141.06 BPM, the default operand 130 -- whatever the cartridge did. That is the reported
+        // "tempo is inconsistent", and the numbers are in the census this change was made from.
+        const bool fromSequence = song.tempoFromSequence;
+        const bool fromSongState = !fromSequence && song.tempoFromSongState;
         const bool recovered = song.tempoOperand > 0;
         const int operand = recovered ? song.tempoOperand : kFf5TempoDefaultOperand;
         const std::string recoveredOperandNote =
@@ -726,14 +750,18 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         build.pushRaw(0xE8, Category::Tempo, "Tempo",
                       {static_cast<std::uint8_t>(period & 0xFF),
                        static_cast<std::uint8_t>(period >> 8)});
-        if (recovered) {
-          // `Tally::bump` takes a literal, so the two cases stay literals and the numbers go beside them
+        if (fromSequence) {
+          // `Tally::bump` takes a literal, so the cases stay literals and the numbers go beside them
           // rather than being concatenated into a sentence -- which is also why this is not one string.
-          tally.bump("tempo recovered from the song's own $F3 operand");
+          tally.bump("tempo from the song's own $F3 operand");
+          tally.bump(recoveredOperandNote.c_str());
+        } else if (fromSongState) {
+          tally.bump("tempo from the game's song state (dp $7D); this song issues no $F3");
           tally.bump(recoveredOperandNote.c_str());
         } else {
-          tally.bump("no $F3 in this song: the corpus-default operand is a CHOICE RATHER THAN A "
-                     "RECOVERY, and FF5's own tempo for this song is not in the snapshot");
+          tally.bump("no $F3 and no usable dp $7D: the corpus-default operand is a CHOICE RATHER "
+                     "THAN A RECOVERY, and FF5's own tempo for this song is not in the snapshot");
+          tally.bump(recoveredOperandNote.c_str());
         }
       }
       if (options.reverbDepth >= 0) {

@@ -150,6 +150,26 @@ inline constexpr std::uint16_t kFf5TrackPointerDp = 0x0C;
 // trace that eventually measures it has a named place to land (see trap 4).
 inline constexpr std::uint16_t kFf5JumpBaseDp = 0x06;
 
+// WHERE THE SONG'S TEMPO ACTUALLY LIVES: `dp $7D`, the 16-bit tempo divider's integer part
+// (`dp $7C` is its fraction). docs/44 §6 and the driver reference §5.2 record the storage from the
+// `$F3` handler, and the driver's own tempo arithmetic at `$0304` (`MOV A,$9C / EOR #$80 /
+// MOV Y,$7D / MUL`) reads `$7D` on EVERY main-loop pass, not only when a `$F3` arrives.
+//
+// WHY THIS CONSTANT EXISTS. Only 19 of 67 ROM songs carry a `$F3` the walk can reach, and the
+// converter used to give the other 48 ONE constant tempo. The value the game itself put in `$7D`
+// was sitting in the snapshot all along: measured over the 67 snapshots it takes 27 distinct
+// values, 1..170, and for songs the walk reaches a `$F3` in it agrees with that `$F3`. So `$7D` is
+// per-song SONG STATE rather than a leftover, and it is the right answer for a song whose sequence
+// never issues `$F3`. `kFf5TempoInitOperand` below is the one value that is a reset rather than a
+// tempo; the decoder refuses it and says so.
+inline constexpr std::uint16_t kFf5TempoDp = 0x7D;
+
+// What the driver leaves in the divider when it initialises a song (`$0E10 MOV $7D,#$01`). It is a
+// RESET rather than a tempo: at operand 1 the tempo law gives 1.085 BPM, which is what the converter's
+// header records as the number that rejects it. The decoder therefore refuses it as a song tempo and
+// says so, instead of passing a reset on as music.
+inline constexpr int kFf5TempoInitOperand = 1;
+
 // `$00..$D1` is note/rest/tie; `$D2..$FF` is the 46-entry command space.
 inline constexpr std::uint8_t kFf5NoteMaxOpcode = 0xD1;
 inline constexpr std::uint8_t kFf5FirstCommand = 0xD2;
@@ -348,7 +368,9 @@ struct Ff5Song {
   std::size_t noteCount = 0;
   std::size_t unresolvedJumpCount = 0;
 
-  // THE SONG'S TEMPO OPERAND, as `$F3` carries it, or 0 when no `$F3` was walked.
+  // THE SONG'S TEMPO OPERAND, from `$F3` when the sequence carries one, and otherwise from the
+  // SONG STATE at `dp $7D` (see `kFf5TempoDp`). Zero means NEITHER was available, and the converter
+  // must then fall back to its documented default rather than treating 0 as a tempo of zero.
   //
   // VGMTrans' AKAO V3 map names `$F3` EVENT_TEMPO with one operand and `$F4` EVENT_TEMPO_FADE with a fade
   // length then the new tempo. The FIRST `$F3` wins here, because AKAO's tempo is SEQUENCER state: the driver
@@ -357,9 +379,17 @@ struct Ff5Song {
   // RAMP and this model carries one tempo per song -- pretending otherwise would be a worse lie than an
   // honest note that the ramp was not modelled.
   //
-  // ZERO MEANS "no tempo event found", and the converter must then fall back to its documented default
-  // rather than treating 0 as a tempo of zero. That is why this is 0 rather than a plausible constant.
+  // `$F3` OUTRANKS `dp $7D`. They are the same variable, so the sequence's own write is the later and
+  // therefore the live one; the measured disagreement is visible in the census (song 1 "A Presentiment"
+  // sits at `$7D` = 80 with a first `$F3` of 100), which is exactly what a tempo CHANGE looks like.
   int tempoOperand = 0;
+
+  // WHICH SOURCE `tempoOperand` CAME FROM. A caller that reports the tempo has to be able to say
+  // whether the song declared it or the game's song state supplied it -- those are different claims,
+  // and before this flag the second one was not available at all.
+  bool tempoFromSongState = false;
+  // True once a `$F3` in the stream has supplied the operand, which outranks the song state above.
+  bool tempoFromSequence = false;
 
   // opcode -> times seen, over every track. This is the census the conversion policy is
   // written from.

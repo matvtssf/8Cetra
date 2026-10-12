@@ -7824,6 +7824,40 @@ std::vector<std::string> MainWindow::snesImportReport() const {
                 entry.index, entry.title.c_str(), seq_.tracks.size(), notes, seq_.ppqn);
   out.push_back(buf);
 
+  // ---- THE TEMPO THE IMPORT ACTUALLY WROTE --------------------------------------------------------
+  //
+  // This belongs in the report because the tempo is the thing the user reported as wrong and, until
+  // now, NOTHING printed it: `--snes-song` could be run on two songs and read identically whether one
+  // played at 141 BPM and the other at 84, so a script could not see a tempo regression at all. The
+  // number printed is read back out of the SEQUENCE, not recomputed from the operand, so a wrong
+  // ENCODING shows up here as well as a wrong operand.
+  //
+  // One exception is named rather than smoothed over: a sequence with NO 0xE8 at all plays at the
+  // transport's own default, which is not this song's tempo, and the line says so.
+  {
+    int tempoEvents = 0;
+    std::uint16_t firstPeriod = 0;
+    for (const auto& t : seq_.tracks) {
+      for (const auto& e : t.events) {
+        if (e.opcode != 0xE8 || e.operandBytes < 2) continue;
+        if (tempoEvents == 0) firstPeriod = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+        ++tempoEvents;
+      }
+    }
+    if (tempoEvents == 0) {
+      out.push_back("snes-tempo: NO tempo event in the converted sequence - the transport will use its "
+                    "own default, which is not this song's tempo");
+    } else {
+      const double bpm = 60.0 / (static_cast<double>(seq_.ppqn) *
+                                 (65536.0 / static_cast<double>(firstPeriod)) *
+                                 (0x43D1 / (33868800.0 / 8.0)));
+      std::snprintf(buf, sizeof(buf),
+                    "snes-tempo: %.2f BPM (period %u, %d tempo event(s) in the sequence)",
+                    bpm, static_cast<unsigned>(firstPeriod), tempoEvents);
+      out.push_back(buf);
+    }
+  }
+
   // THE BANK, REPORTED RATHER THAN KEPT PRIVATE. `snesBankDetail_` was write-only: the builder wrote it
   // and nothing ever read it, so a user could not tell whether "Replace Soundbank" had produced a bank or
   // quietly fallen back to the FF7 one -- and a check could not see it either. It is the only signal that

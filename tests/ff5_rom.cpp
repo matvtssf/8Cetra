@@ -25,6 +25,7 @@
 
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -137,6 +138,113 @@ int main() {
   }
   std::printf("  (rows with fewer than 8 live pointers: %d of %zu -- legitimate when a track is unused)\n",
               shortPointerRows, kFf5RomSongs.size());
+
+  // ---- THE SONG'S TEMPO, from the song state the table carries ---------------------------------
+  //
+  // WHY THIS IS HERE AND WHY IT IS FIXTURE-FREE. Each row's zero page IS the state the game wrote when
+  // it started that song, so `dp $7D` in it is that song's tempo — and the decoder now uses it for the
+  // songs whose stream carries no `$F3`. That is the fix for a measured defect: only 19 of the 67 songs
+  // yield an `$F3`, so 48 of them converted at ONE constant tempo (141.06 BPM) whatever the cartridge
+  // did, which is the reported "FF5 tempo is inconsistent". A regenerated table that emptied the zero
+  // pages, or a decoder that stopped reading `dp $7D`, would put that back — and both are in the build,
+  // so both are testable here.
+  std::printf("\n=== each song carries a usable tempo in its zero page ===\n");
+  {
+    using akseq::codec::snes::kFf5TempoDp;
+    using akseq::codec::snes::kFf5TempoInitOperand;
+    std::set<int> distinct;
+    int unset = 0;
+    int resetValue = 0;
+    for (std::size_t i = 0; i < kFf5RomSongs.size(); ++i) {
+      const std::size_t zp = kFf5RomSongs[i].zeroPageOffset;
+      check(zp < kFf5ZeroPages.size(),
+            "row " + std::to_string(i) + " has a zero page in range");
+      if (zp >= kFf5ZeroPages.size()) continue;
+      const int tempo = kFf5ZeroPages[zp][kFf5TempoDp];
+      if (tempo == 0) ++unset;
+      // 1 is the driver's own reset (`$0E10 MOV $7D,#$01`), not a tempo: the law makes it 1.085 BPM.
+      if (tempo == kFf5TempoInitOperand) ++resetValue;
+      if (tempo > kFf5TempoInitOperand) distinct.insert(tempo);
+    }
+    // THE ASSERTION THAT HAS TEETH: the tempo is per-song, not one number repeated. Measured over the
+    // 67 rows it takes 27 distinct values in 78..170 (excluding the two reset rows), so a table that
+    // had lost the zero pages would fail this by collapsing to one value.
+    check(distinct.size() >= 15,
+          "the songs' tempos are per-song, not one repeated value (distinct operands: " +
+              std::to_string(distinct.size()) + ")");
+    if (!distinct.empty()) {
+      check(*distinct.begin() >= 40 && *distinct.rbegin() <= 200,
+            "every per-song tempo operand is in a musically usable range (" +
+                std::to_string(*distinct.begin()) + ".." + std::to_string(*distinct.rbegin()) + ")");
+    }
+    // A FEW rows are legitimately the reset value -- songs 20 "Royal Palace" and 22 "Run!", both of
+    // which are also the rows whose decode fails -- and the decoder refuses those rather than playing
+    // 1.085 BPM. Reported, not asserted away: the count is what a reader needs to interpret the rest.
+    std::printf("  (zero-page dp $7D: %d row(s) unset, %d holding the driver's reset value %d; "
+                "%zu distinct usable tempo(s))\n",
+                unset, resetValue, kFf5TempoInitOperand, distinct.size());
+    check(unset == 0, "no row leaves dp $7D at zero (bad: " + std::to_string(unset) + ")");
+    check(resetValue <= 4, "at most a few rows hold the reset value (got " +
+                               std::to_string(resetValue) + ")");
+  }
+
+  // ---- THE TEMPO LAW ROUND-TRIPS ---------------------------------------------------------------
+  //
+  // `ff5BpmForTempoOperand` and `ff5PeriodForTempoOperand` must stay inverses THROUGH THE PLAYER'S OWN
+  // READER, because that is the pair whose disagreement shipped once already: a correct BPM was encoded
+  // as a period the transport then read back as 4.97 (`ff7PeriodForBpm` has neither `ppqn` nor `65536`
+  // in it). The check is the reader's own law, written out, not a second copy of the writer's.
+  std::printf("\n=== the tempo law's two halves are inverses through the player's reader ===\n");
+  {
+    using akseq::codec::snes::ff5BpmForTempoOperand;
+    using akseq::codec::snes::ff5PeriodForTempoOperand;
+    constexpr double kFreqV1 = 0x43D1;
+    constexpr double kClockPer8 = 33868800.0 / 8.0;
+    const auto readBack = [](std::uint16_t period) {
+      return 60.0 / (48.0 * (65536.0 / static_cast<double>(period)) * (kFreqV1 / kClockPer8));
+    };
+    // THE PERIOD IS A 16-BIT INTEGER, so an EXACT round trip is impossible in principle: at operand 1
+    // the period is 233, and one step of it is 0.4% of the tempo. A flat "0.1%" would therefore be a
+    // test of the quantisation rather than of the law. The honest question is whether the emitted
+    // period is the NEAREST one to the wanted BPM -- i.e. the tempo it reads back brackets the wanted
+    // tempo between the neighbouring periods. That is a statement about the law, not about precision.
+    int notNearest = 0;
+    int worstOperand = 0;
+    double worstRelGap = 0.0;
+    int monotoneBreaks = 0;
+    std::uint16_t previous = 0;
+    for (int operand = 1; operand <= 255; ++operand) {
+      const double want = ff5BpmForTempoOperand(operand);
+      const std::uint16_t period = ff5PeriodForTempoOperand(operand);
+      double lo = 0.0;
+      double hi = 1e9;
+      if (period > 1) lo = readBack(static_cast<std::uint16_t>(period - 1));
+      if (period < 65535) hi = readBack(static_cast<std::uint16_t>(period + 1));
+      const double got = readBack(period);
+      const bool bracketed = got >= lo - 1e-9 && got <= hi + 1e-9;
+      if (!bracketed) {
+        ++notNearest;
+        if (worstOperand == 0) worstOperand = operand;
+      }
+      const double gap = std::abs(got - want) / want;
+      if (gap > worstRelGap) worstRelGap = gap;
+      // A HIGHER operand must mean a HIGHER tempo, or a song's tempo changes run backwards.
+      if (period < previous) ++monotoneBreaks;
+      previous = period;
+    }
+    check(notNearest == 0,
+          "the emitted period is the NEAREST one to the wanted BPM (not nearest at operand " +
+              std::to_string(worstOperand) + ", count " + std::to_string(notNearest) + ")");
+    std::printf("  (largest operand -> period -> BPM gap: %.3f%%, which is the 16-bit period's own "
+                "quantisation at the slowest tempo)\n",
+                worstRelGap * 100.0);
+    check(monotoneBreaks == 0,
+          "the emitted period rises with the operand (breaks: " + std::to_string(monotoneBreaks) + ")");
+    // And the reset value is rejected for the reason the header records.
+    check(ff5BpmForTempoOperand(1) < 2.0,
+          "operand 1 is the unusable reset value (BPM " + std::to_string(ff5BpmForTempoOperand(1)) + ")");
+    check(ff5BpmForTempoOperand(0) == 0.0, "operand 0 reports no tempo rather than dividing by zero");
+  }
 
   // ---- THE ROM, if the fixture is present -----------------------------------------------------
   const std::string romPath = std::string(AKSEQ_FF5_DIR) + "/Final Fantasy V (Japan).sfc";

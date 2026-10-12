@@ -559,6 +559,34 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   song.title = spc.title;
   song.loadPc = spc.pc;
 
+  // ---- THE SONG'S TEMPO, FROM THE SONG STATE ------------------------------------------------
+  //
+  // `dp $7D` is the driver's own tempo divider, and the game writes it when it starts a song. It is
+  // therefore the ONLY tempo a sequence that never issues `$F3` has, and before this the converter
+  // gave every such song one corpus constant -- measured over the 67 ROM songs, 48 of them, all at
+  // 141.06 BPM whatever the cartridge actually did. That is the user's "tempo is inconsistent".
+  //
+  // MEASURED, from the 67 snapshots: `dp $7D` takes 27 distinct values in 1..170, and it AGREES with
+  // the first `$F3` in every song whose walk reaches one (19 of 67). Two songs read 1, which is the
+  // driver's own reset (`$0E10 MOV $7D,#$01`, docs/44) rather than a tempo: at operand 1 the tempo
+  // law gives 1.085 BPM, and the converter's header already records that number as what rejects it.
+  // So 1 and 0 are both REFUSED here and reported, rather than being passed on as a tempo.
+  {
+    const int fromSongState = static_cast<int>(spc.aram[kFf5TempoDp]);
+    const int fraction = static_cast<int>(spc.aram[kFf5TempoDp - 1u]);
+    if (fromSongState > kFf5TempoInitOperand) {
+      song.tempoOperand = fromSongState;
+      song.tempoFromSongState = true;
+      song.diagnostics.emplace_back(
+          "tempo: no `$F3` in this song's stream; took `dp $7D` = " + dec(fromSongState) +
+          " (fraction " + dec(fraction) + ") from the SONG STATE the game left in the snapshot");
+    } else {
+      song.diagnostics.emplace_back(
+          "tempo: `dp $7D` holds " + dec(fromSongState) +
+          ", which is the driver's reset value rather than a tempo; no tempo was recovered");
+    }
+  }
+
   const Ff5Probe probe = probeFf5Spc(spc);
   if (!probe.isFf5) {
     base::Error e;
@@ -927,10 +955,16 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         // tempo. Its absence here is why every FF5 song converted at one hard-coded tempo -- measured, four
         // of five sampled songs reported exactly 304.82 BPM, a constant showing through instead of music.
         //
+        // A `$F3` OUTRANKS the `dp $7D` this decode started from (see the assignment above): both are the
+        // same driver variable, and the sequence's write is the later one. `tempoFromSongState` is cleared
+        // so a caller can tell the two sources apart.
+        //
         // The operand is exposed RAW, like `$D6`'s: `ff5BpmForTempoOperand` owns the law that turns it into
         // BPM, so the scale lives in exactly one place.
-        if (song.tempoOperand == 0) {
+        if (!song.tempoFromSequence) {
           song.tempoOperand = spc.aram[(pc + 1) & 0xFFFF];
+          song.tempoFromSongState = false;
+          song.tempoFromSequence = true;
         }
       } else if (opcode == 0xF4) {
         // TEMPO FADE: a fade length then the new tempo. THE RAMP IS NOT MODELLED, and saying so is the
