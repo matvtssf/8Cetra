@@ -152,6 +152,20 @@ a 32-entry jump table at `$822F` whose targets are exactly the handlers §2.3 li
 A note keys on and re-arms; a tie is branched **past** all of it. There is no sticky flag anywhere in
 the per-channel state and no command that could set one. [D]
 
+Two details in that listing deserve naming. **The tie's branch target is `$82E9: 60 RTS`** — a tie is
+literally "store the duration and return", with no other side effect anywhere in the engine. And **the
+rest's target sets bit 1 of the channel's flag byte**:
+
+```
+36/8307: BD 4A 7F  LDA $7F4A,X
+36/830A: 09 02     ORA #$02       ; bit 1 = cut this channel
+36/830C: 9D 4A 7F  STA $7F4A,X
+```
+
+where a note sets bit 0 (`ORA #$01`) and clears bit 1 (`AND #$FD`). So bit 0 is "key on" and bit 1 is
+"silence", and **a written rest is the only in-sequence way to cut a sounding note early**: there is no
+length parameter anywhere that could shorten one. [D]
+
 ### 2.4 Tempo and the tick
 
 One tick is one length-table unit. The tick clock is a **16-bit accumulator**: every frame the
@@ -435,6 +449,24 @@ None of the three has a sticky switch, and **none needs one**: in these engines 
 `0xD0 LegatoOn` is something the **converter** asks for, to protect a NES note's full written span from
 AKAO's `delta - 2` (docs/10 §10.5, docs/39 §3.4) — it is not a feature the source driver can express.
 The per-note **tie** is the closest thing any of them has, and a tie cannot change pitch.
+
+### 7.2 So where does a gap between notes come from? Only from the data
+
+These drivers never shorten a note. Its written length is the time until the next event, and the next
+event starts exactly at that expiry, so there is no driver-side "cut before the next note" to ask for or
+to switch off. An audible gap therefore comes from one of two places:
+
+1. a written **rest** — FF2 and FF3 flag the channel for silence immediately (FF3: bit 1 of `$7F4A,X`,
+   §2.3.1), and that is the only early cut either driver has; or
+2. the instrument's **volume envelope** decaying to zero before the length runs out — the usual NES
+   articulation, and it belongs to the instrument rather than to the note.
+
+FF1 is stricter still: a rest silences only the **triangle**, so on its square channels a rest *sustains*
+the note and a gap can only come from the envelope (docs/36 §2.4).
+
+The contrast with AKAO is exact and worth holding onto: there the **driver** inserts the cut (2 ticks,
+docs/10 §10.5) and the sequence can only turn it off, which is why the target needs `0xD0 LegatoOn` — a
+NES note is already "full written span, re-attacked", which is precisely what AKAO's legato restores.
 
 ---
 
