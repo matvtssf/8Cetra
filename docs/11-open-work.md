@@ -5801,3 +5801,30 @@ ticks, so 6 NES ticks: a length-table row, a tie, or the last note's span not be
 that every endless cycle's length EQUALS its track's endTick, which the current code cannot satisfy for this song.
 The defensive change from round 9 stays: a count is only written when the window divides the cycle exactly and
 fits the driver's 8-bit operand, otherwise one pass - that is what the code's comment already promised.
+
+### 44.5 THE 12 TICKS ARE AN INTRO BEFORE THE LOOP POINT
+
+EndlessCycle::length is documented at its definition as "master ticks, LoopStart to the close" - measured FROM
+the LoopStart. Track::endTick is measured from tick 0. FF2 Chocobo track 1 fits those two facts exactly one
+way:
+
+    endTick 780 - cycle.length 768 = 12 master ticks (6 NES ticks) of INTRO before its LoopStart
+
+So the fill solves count x body = window while the track actually plays intro + count x body. No integer
+count can tile the window when there is an intro, and the exported track 1 (count 1) does not line up with
+tracks 2/3 (count 4 of a body that has no intro) - the parts are 12 ticks apart on the second pass. That is
+"the song breaks apart", and it is not a rounding error or a tempo law: it is a structural mismatch between what
+the fill measures and what the driver plays.
+
+THE EDIT THIS NAMES, for the next round (three lines, but they touch the cycle collection so read it first):
+
+1. EndlessCycle gains the intro: std::int32_t intro = 0; set where the cycle is pushed (the LoopStart's tick,
+   from the same walk that knows it).
+2. The fill requires intro == 0 for every cycle - alongside the round-9 guard that the window divides the body
+   exactly - and otherwise falls to ONE PASS for all tracks, which is the fallback the comment already promises.
+3. A test asserts intro + count x body == window for every endless track, which the current code cannot satisfy
+   for this song, and asserts that a song with no intros (FF1 song 0, the control) still fills.
+
+UNTIL THEN the symptom is understood but not fixed: a song whose channels start at different points before their
+loop has no single-window representation, and the honest output for it is one pass per track rather than a
+12-tick drift.
