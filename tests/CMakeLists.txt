@@ -186,6 +186,19 @@ target_compile_definitions(ff5_bank PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}
 add_test(NAME ff5_bank COMMAND ff5_bank)
 set_tests_properties(ff5_bank PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF5 -> FF7 CONVERSION. The converter is what makes an FF5 song editable here, and until this
+# existed it was verified only by a harness under `scratch/`, which is not in the build and so could
+# not fail a gate. Asserts the properties that matter: the tick timeline is preserved EXACTLY (FF5's
+# four extra lengths decompose rather than round), the result re-encodes, the held-note class $B4-$C2
+# reaches the output as ties, and the two readings docs/44 leaves OPEN — the tie-vs-rest label and the
+# $D6 interval scale — are REPORTED rather than presented as settled.
+add_executable(ff5_convert ff5_convert.cpp)
+target_link_libraries(ff5_convert PRIVATE akseq_core)
+target_compile_options(ff5_convert PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_convert PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_convert COMMAND ff5_convert)
+set_tests_properties(ff5_convert PROPERTIES SKIP_RETURN_CODE 3)
+
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known
 # length ending in END+Mute, and the frame count until the voice stops. Fixture-free.
