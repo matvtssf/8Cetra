@@ -41,6 +41,12 @@
 #include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
+// NAMED DIRECTLY. This file uses `akseq::play::AkaoBank` and `buildFf4BankForImport` but was reaching the
+// header that declares them only THROUGH `akao_snes_v1.h`. When an include was added to the bank module the
+// transitive path stopped providing it and this tool failed with "'play': the symbol to the left of a '::'
+// must be a type" -- an error that points at the USE and not at the missing include, which is what makes an
+// unspecified dependency worth naming even when it happens to compile.
+#include "akseq/play/akao_bank.h"
 #include "akseq/edit/song_edit.h"
 #include "akseq/psf/psf_file.h"
 
@@ -88,13 +94,14 @@ std::size_t countNotes(const akseq::codec::akao::Sequence& seq) {
 void usage() {
   std::printf(
       "usage: ff4import --rom <ff4.sfc> --song <index> --host <ff7.minipsf> --out <converted.minipsf>\n"
-      "                  [--map <ff4SampleId=ff7Program>]... [--quiet]\n"
+      "                  [--map <ff4SampleId=ff7Program>]... [--replace-bank] [--quiet]\n"
       "\n"
       "  --rom   a Final Fantasy IV / FF2us ROM: the song catalog and the per-song sample manifest\n"
       "  --song  the ROM song index to convert (see psfinfo --coverage or the app's song list)\n"
       "  --host  a Final Fantasy VII .minipsf whose container and driver will play the result\n"
       "  --out   where to write the converted .minipsf\n"
-      "  --map   override one instrument: the FF4 sample id and the FF7 program to use instead\n");
+      "  --map   override one instrument: the FF4 sample id and the FF7 program to use instead\n"
+      "  --replace-bank  replace host sample bank with transcoded FF4 samples and calibrated ADSR\n");
 }
 
 }  // namespace
@@ -126,6 +133,8 @@ int main(int argc, char** argv) {
       outPath = next("--out");
     } else if (a == "--quiet") {
       quiet = true;
+    } else if (a == "--replace-bank") {
+      options.replaceSoundbank = true;
     } else if (a == "--map") {
       const std::string spec = next("--map");
       const auto eq = spec.find('=');
@@ -220,7 +229,19 @@ int main(int argc, char** argv) {
   }
 
   // ---- 5. write ---------------------------------------------------------------------------------
-  auto report = akseq::edit::exportSong(hostPath, converted.value, image, outPath);
+  akseq::edit::ImageRewrite rewrite;
+  std::shared_ptr<const akseq::play::AkaoBank> bank;
+  if (options.replaceSoundbank) {
+    bank = akseq::play::buildFf4BankForImport(srcBytes, {});
+    if (bank) {
+      rewrite = [bank](std::vector<std::uint8_t>& img, std::string* err) {
+        akseq::play::BankSplice splice;
+        return akseq::play::replaceBankInImage(img, *bank, &splice, err);
+      };
+    }
+  }
+
+  auto report = akseq::edit::exportSong(hostPath, converted.value, image, outPath, {}, rewrite);
   if (!report.ok()) return fail(5, "export failed: " + report.error.detail);
 
   if (!quiet) {

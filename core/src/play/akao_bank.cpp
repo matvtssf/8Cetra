@@ -1485,8 +1485,34 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   int snapshotOrdinal = ff5SnapshotOrdinalForTitle(songTitle);
   std::vector<std::uint8_t> wanted;
   std::size_t songSlots = 0;
-  if (!spc.empty()) {
-    auto loaded = snes::loadSpc(spc);
+  // WITH NO SNAPSHOT, SYNTHESISE ONE FROM THE ROM.
+  //
+  // MEASURED DEFECT THIS FIXES, and it is the one the user reported as "the sample replacements aren't
+  // importing FF5's samples". The banks otherwise built fine -- 40 articulations, all of them the
+  // cartridge's own BRR -- and then EVERY program resolved to -1:
+  //
+  //     program 32 -> articulation -1   <-- NOT SERVED
+  //     program 35 -> articulation -1   <-- NOT SERVED
+  //     0 program(s) mapped of 256
+  //
+  // because the PROGRAM MAP is built inside this `if (!spc.empty())` branch, from the sample directory the
+  // snapshot carries at `$1B00`. With an empty `spc` that whole block was skipped, so the bank held 40
+  // samples that nothing could reach: the instruments fell back, and the song played through the FF7 bank's
+  // default while the transport still reported the FF5 bank as loaded -- a success that was not one.
+  //
+  // The ROM path legitimately has no `.spc` (the user's instruction is that snapshots are Mesen fixtures, not
+  // app inputs), and the ROM carries everything needed: the synthesized image is exactly what the import
+  // decodes from. So when the caller gives no snapshot and the title names a known ROM song, the image is
+  // built here and the map is populated from it.
+  std::vector<std::uint8_t> spcForMap(spc.begin(), spc.end());
+  if (spcForMap.empty() && !rom.empty() && snapshotOrdinal >= 0 &&
+      static_cast<std::size_t>(snapshotOrdinal) < snes::kFf5RomSongs.size()) {
+    auto synthesised =
+        snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[static_cast<std::size_t>(snapshotOrdinal)]);
+    if (synthesised.ok()) spcForMap = std::move(*synthesised);
+  }
+  if (!spcForMap.empty()) {
+    auto loaded = snes::loadSpc(spcForMap);
     if (!loaded.ok()) {
       if (detail != nullptr) *detail = "FF5 bank: the snapshot could not be read";
       return nullptr;

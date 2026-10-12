@@ -739,7 +739,26 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
         // honest behaviour for a jump that genuinely cannot be followed.
         const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
         const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
-        const std::uint16_t dest = inSongRegion(relative) ? relative : raw;
+        // ORDER: ABSOLUTE FIRST, RELATIVE SECOND -- and the order is what keeps a SNAPSHOT unchanged.
+        //
+        // VGMTrans reads these operands through `getShortAddress`, i.e. as APU ADDRESSES, and in a snapshot
+        // the operand already IS that address. The relative reading exists for the SYNTHESISED ROM images,
+        // whose copied bytes still carry ROM-side operands because the ROM's sequence data was never
+        // relocated.
+        //
+        // MEASURED BOTH WAYS, which is why the ORDER matters rather than either reading alone: trying RELATIVE
+        // first raised ROM coverage from 34 to 61 of 67 songs, but it ALSO moved a verified snapshot's decode
+        // -- `tests/ff5_decode.cpp`'s pinned digest changed, and `tests/ff5_convert.cpp` lost every ADSR event
+        // because the walk took a different branch and never reached the $EB-$EF commands. The fix for one
+        // input was corrupting the other.
+        //
+        // Requiring the absolute reading to land on a non-$00 byte separates the two with evidence rather than
+        // preference: a real target holds an opcode, while the gap the synthesis leaves is zeros. Where the
+        // absolute reading is unusable, the relative one still rescues the ROM song.
+        const std::uint16_t absolute = raw;
+        const std::uint16_t dest = (inSongRegion(absolute) && spc.aram[absolute] != 0x00)
+                                       ? absolute
+                                       : (inSongRegion(relative) ? relative : absolute);
         if (!inSongRegion(dest)) {
           // Neither reading lands in the song, so this is unresolved, NOT a desync.
           track.stoppedOnUnresolvedJump = true;
@@ -796,7 +815,26 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
         const std::uint16_t raw = rd16(spc.aram, pc + 2u);
         const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
         const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
-        const std::uint16_t dest = inSongRegion(relative) ? relative : raw;
+        // ORDER: ABSOLUTE FIRST, RELATIVE SECOND -- and the order is what keeps a SNAPSHOT unchanged.
+        //
+        // VGMTrans reads these operands through `getShortAddress`, i.e. as APU ADDRESSES, and in a snapshot
+        // the operand already IS that address. The relative reading exists for the SYNTHESISED ROM images,
+        // whose copied bytes still carry ROM-side operands because the ROM's sequence data was never
+        // relocated.
+        //
+        // MEASURED BOTH WAYS, which is why the ORDER matters rather than either reading alone: trying RELATIVE
+        // first raised ROM coverage from 34 to 61 of 67 songs, but it ALSO moved a verified snapshot's decode
+        // -- `tests/ff5_decode.cpp`'s pinned digest changed, and `tests/ff5_convert.cpp` lost every ADSR event
+        // because the walk took a different branch and never reached the $EB-$EF commands. The fix for one
+        // input was corrupting the other.
+        //
+        // Requiring the absolute reading to land on a non-$00 byte separates the two with evidence rather than
+        // preference: a real target holds an opcode, while the gap the synthesis leaves is zeros. Where the
+        // absolute reading is unusable, the relative one still rescues the ROM song.
+        const std::uint16_t absolute = raw;
+        const std::uint16_t dest = (inSongRegion(absolute) && spc.aram[absolute] != 0x00)
+                                       ? absolute
+                                       : (inSongRegion(relative) ? relative : absolute);
         if (!inSongRegion(dest)) {
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
