@@ -61,16 +61,22 @@ int main() {
   for (const MusicSystemDriver& driver : drivers()) {
     if (driver.status == DriverStatus::Current) ++currentCount;
   }
-  Check(currentCount == 2, "two drivers are marked Current: FF7 and FF4");
+  // THREE, NOT TWO, because FF5's IMPORT NOW WORKS. Leaving FF5 `Future` while a user could open
+// all 67 of its songs was the same lie FF4's entry documents: the status said "not supported"
+// about a driver in use. It also had a visible cost -- `runningDriver()` refused FF5 and fell
+// through to FF7, so an FF5 song reported PlayStation hardware and a 512 KiB budget.
+Check(currentCount == 3, "three drivers are marked Current: FF7, FF4 and FF5");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, because this build really does open FF4 music");
-  // AND THE STATUS MUST NOT RUN AHEAD OF THE CODE. FF5 is the case that would: its reference document
-  // (docs/44) is complete and evidence-tagged, which makes it TEMPTING to flip to Current, but a user
-  // still cannot open an FF5 song. `Current` means "this build plays it", so it stays Future until the
-  // import lands — the exact mistake, in the opposite direction, that FF4 was sitting in.
-  Check(driverById("ff5")->status == DriverStatus::Future,
-        "FF5 is Future: the reference exists, the import does not");
+  // AND THE STATUS MUST NOT LAG THE CODE EITHER. This assertion used to insist FF5 stay `Future` on the
+  // grounds that "a user still cannot open an FF5 song". That stopped being true: all 67 FF5 ROM songs
+  // import, decode and convert, and the `.spc` route works beside them. Leaving it `Future` had a measured
+  // cost rather than being merely stale -- `runningDriver()` refuses a non-Current driver and fell through
+  // to FF7, so an FF5 song reported "PS1 SPU" and a 512 KiB ARAM budget for a Super Famicom game with
+  // 64 KiB. `Current` means "this build plays it", which is now the case.
+  Check(driverById("ff5")->status == DriverStatus::Current,
+        "FF5 is Current: its songs open, decode and convert");
   Check(driverById("ff6")->status == DriverStatus::Future, "FF6 is Future");
   Check(defaultDriver().status == DriverStatus::Current, "the default driver is the Current one");
   Check(defaultDriver().id == kDefaultDriverId, "defaultDriver() resolves kDefaultDriverId");
@@ -146,7 +152,7 @@ int main() {
   Check(driverById("ff3")->status == DriverStatus::Future, "FF3 is Future, not Todo");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, not Future: this build really does open FF4 music");
-  Check(driverById("ff5")->status == DriverStatus::Future, "FF5 is Future");
+  Check(driverById("ff5")->status == DriverStatus::Current, "FF5 is Current");
   Check(driverById("ff6")->status == DriverStatus::Future, "FF6 is Future");
   int todoCount = 0;
   for (const MusicSystemDriver& driver : drivers()) {

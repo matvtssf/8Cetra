@@ -248,21 +248,26 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff4", "driver.title.ff4", AkaoVersion::Unknown, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 
-    // FF5 IS `Future` UNTIL ITS IMPORT LANDS, and it stays Future for a reason worth naming: this round
-    // built the REFERENCE (docs/44) and the evidence, and the decoder/UI work is in progress. Marking it
-    // `Current` before a user can open an FF5 song would repeat the FF4 mistake in the other direction.
+    // FF5 IS `Current` NOW, and the entry's own numbers were already right.
     //
-    // The three numbers are already the real ones, because they are FACTS ABOUT THE HARDWARE rather than
-    // claims about our code: the SPC700 has eight voices and 64 KiB of ARAM, and FF5 uses all eight
-    // (docs/44 §2.1 — `dp $BF` takes all eight bits, and the eight zero-page track pointers resolve for
-    // every song). Eight tracks is the format's own ceiling: the header is eight pointers and nothing more.
+    // The three numbers are FACTS ABOUT THE HARDWARE rather than claims about our code: the SPC700 has eight
+    // voices and 64 KiB of ARAM, and FF5 uses all eight (docs/44 §2.1 -- `dp $BF` takes all eight bits, and
+    // the eight zero-page track pointers resolve for every song). Eight tracks is the format's own ceiling:
+    // the header is eight pointers and nothing more.
+    //
+    // WHAT CHANGED, and why the status had to: a user opening an FF5 ROM song saw the SONG INFO pane report
+    // the PLAYSTATION's hardware -- "PS1 SPU", "ARAM PSX", and a "512 KiB" budget -- because `runningDriver()`
+    // answered with the editing target and nothing had told the shell this song came from a Super Famicom.
+    // That is the whole defect this status was blocking: with FF5 left `Future`, `runningDriver()` refused it
+    // and fell through to FF7. The import itself did not depend on the status, which is exactly how a wrong
+    // status can sit unnoticed -- the same trap FF4's entry documents above.
     //
     // `akaoVersion` stays `Unknown` DELIBERATELY. The field quotes VGMTrans's PlayStation-authored
     // `AkaoFormatVersion` enum, whose values are VERSION_1_0/3_1/3_2 and name FF7/FF8/FF9. FF5 is AKAO SNES
-    // V3 — a different enum from a different codebase (docs/44 §1) — and putting `V3_1` here because the
+    // V3 -- a different enum from a different codebase (docs/44 §1) -- and putting `V3_1` here because the
     // strings look similar would be a category error: it would make "migrate the driver" a label change
     // that silently targeted the PlayStation reverb. FF4's entry carries `Unknown` for the same reason.
-    {"ff5", "driver.title.ff5", AkaoVersion::Unknown, DriverStatus::Future,
+    {"ff5", "driver.title.ff5", AkaoVersion::Unknown, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 
     {"ff6", "driver.title.ff6", AkaoVersion::Unknown, DriverStatus::Future,

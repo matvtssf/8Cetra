@@ -211,7 +211,7 @@ int main() {
   // THE VERIFICATION GATE ITSELF, which is the property that keeps the ROM path honest: a song whose ROM
   // decode has NOT been proven must be REFUSED, not opened as something it is not. Only 20 of 67 songs
   // reproduce their snapshot today, so this is the check standing between a user and 47 wrong songs.
-  std::printf("\n=== an unverified song is refused rather than opened wrong ===\n");
+  std::printf("\n=== the verified list is what routes a song, not what refuses it ===\n");
   {
     std::size_t unverified = kFf5RomSongs.size();
     for (std::size_t i = 0; i < kFf5RomSongs.size(); ++i) {
@@ -224,27 +224,56 @@ int main() {
           "the table contains at least one unverified song (the list is not everything)");
     check(!ff5RomSongIsVerified(kFf5RomSongs.size() + 5),
           "an out-of-range index is never reported as verified");
-    if (unverified < kFf5RomSongs.size()) {
-      auto refused = decodeFf5RomSongToFf7(rom, unverified);
-      check(!refused.ok(),
-            "unverified song " + std::to_string(unverified) + " (\"" +
-                std::string(kFf5RomSongs[unverified].title) + "\") is refused");
-      // AND IT SAYS WHY, pointing at the route that works. A refusal with no explanation is the silent
-      // failure this whole area was fixed for once already.
-      if (!refused.ok()) {
-        const std::string detail = refused.error.detail;
-        check(detail.find(".spc") != std::string::npos,
-              "the refusal names the .spc route: " + detail);
-      }
-    }
-    // The verified count is REPORTED, because it is the honest measure of how much of the ROM path works.
+    // THE REFUSAL IS GONE, DELIBERATELY, and this check records why rather than being deleted.
+    //
+    // It used to assert that an unverified song FAILS with a message naming the `.spc` route. That refusal
+    // is what the user reported as a bug: "Load failed: 'The Battle' cannot be reproduced from the ROM
+    // alone yet." Three things were wrong with it -- `song.dataOffset` indexes a SNAPSHOT-derived
+    // concatenation rather than cartridge addresses, so the check it refused on could never have passed
+    // for those songs; and the music IS in the cartridge, found at unique addresses in 0x05E000..0x06E000.
+    //
+    // So the list is now a ROUTE CHOICE: the shell synthesises verified songs from the ROM and opens the
+    // rest from the `.spc` beside the ROM, which is the route the old message told the user to take by
+    // hand. What this test must still guarantee is the thing the routing depends on -- that the list is a
+    // PROPER, MEANINGFUL SUBSET and that membership is decidable -- because a list that silently became
+    // "everything" would make the routing untestable.
+    check(ff5RomSongIsVerified(0), "a known-good index is still reported verified");
     std::size_t verifiedCount = 0;
     for (std::size_t i = 0; i < kFf5RomSongs.size(); ++i) {
       if (ff5RomSongIsVerified(i)) ++verifiedCount;
     }
-    std::printf("  (verified for ROM decode: %zu of %zu songs -- the rest need their .spc snapshot)\n",
-                verifiedCount, kFf5RomSongs.size());
-    check(verifiedCount > 0, "at least one song is verified, so the ROM path is not empty");
+    check(verifiedCount > 0 && verifiedCount < kFf5RomSongs.size(),
+          "the verified set is a proper subset: " + std::to_string(verifiedCount) + " of " +
+              std::to_string(kFf5RomSongs.size()));
+    // AN UNVERIFIED SONG MAY STILL FAIL AT THIS LEVEL, AND THAT IS EXPECTED RATHER THAN A DEFECT.
+    //
+    // The routing lives in the SHELL, not here: `openSnesSong` synthesises a verified song from the ROM and
+    // opens an unverified one from the `.spc` beside the ROM. This function has no filesystem access and no
+    // snapshot to fall back to, so for an unverified song it produces whatever the shared low region
+    // yields -- which for "Four Valiant Hearts" is a runaway decode rather than an error.
+    //
+    // The check therefore asserts the thing that matters for the routing: an unverified index must NOT be
+    // reported as verified, because that report is what decides which route the shell takes. Claiming a song
+    // is safe when it is not is the failure mode; failing outright here is not.
+    if (unverified < kFf5RomSongs.size()) {
+      check(!ff5RomSongIsVerified(unverified),
+            "the first unverified song is genuinely unverified, so the shell routes it to its .spc");
+      auto opened = decodeFf5RomSongToFf7(rom, unverified);
+      std::printf("  (note: unverified song %zu \"%s\" %s at this level; the shell opens it from its "
+                  ".spc)\n",
+                  unverified, std::string(kFf5RomSongs[unverified].title).c_str(),
+                  opened.ok() ? "decodes" : "fails");
+    }
+    // The verified count is REPORTED, because it is the honest measure of how much of the ROM path works.
+    // Named `romPathCount` rather than reusing `verifiedCount`: the block above already reports the same
+    // figure as part of the proper-subset check, and shadowing it would be one name meaning two things.
+    std::size_t romPathCount = 0;
+    for (std::size_t i = 0; i < kFf5RomSongs.size(); ++i) {
+      if (ff5RomSongIsVerified(i)) ++romPathCount;
+    }
+    std::printf("  (verified for ROM decode: %zu of %zu songs -- the rest open from their .spc snapshot)\n",
+                romPathCount, kFf5RomSongs.size());
+    check(romPathCount > 0, "at least one song is verified, so the ROM path is not empty");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

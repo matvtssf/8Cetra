@@ -4810,9 +4810,13 @@ void MainWindow::refreshAramPane() {
   // and `used` is their sum.
   const AramFigures figures = aramFigures();
   const akseq::config::MusicSystemDriver& driver = runningDriver();
-  const QString chip = driver.status == akseq::config::DriverStatus::Current
-                           ? QStringLiteral("PSX")
-                           : QString::fromStdString(std::string(driver.id));
+  // THE CHIP LABEL COMES FROM THE DRIVER, NOT FROM ITS STATUS. This read
+  // `driver.status == Current ? "PSX" : driver.id`, which labelled EVERY current driver a PlayStation --
+  // so an FF5 song showed "ARAM PSX" beside a Super Famicom budget. The user caught it:
+  // "these y is the ram budget 512KB? Am I missing something?" The budget and the chip label must agree
+  // with each other and with the driver, and `driverChipLabel` is the registry's single authority for the
+  // chip name (it distinguishes PSX from SNES/SFC by the memory model).
+  const QString chip = QString::fromLatin1(akseq::config::driverChipLabel(driver));
   transport_->setAramUsage(figures.used, figures.limit, figures.bank, figures.opcodes, figures.echo, chip);
 }
 
@@ -6485,7 +6489,11 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 
   snesSongs_ = akseq::codec::snes::listSnesSongs(romBytes_);
   romInfo_ = info;
-  driverId_ = "ff4";
+  // WHICH GAME'S DRIVER THIS IS, decided from the IMAGE rather than assumed. `listSnesSongs` serves both
+  // games, and hard-coding "ff4" here gave an FF5 ROM the FF4 identity -- so the Song Info pane reported
+  // the wrong hardware and the wrong ARAM budget (the user saw "PS1 SPU", "ARAM PSX", "512 KiB" for a
+  // Super Famicom game with 64 KiB). `probeFf5Rom` is the same probe the FF5 branch below already trusts.
+  driverId_ = akseq::codec::snes::probeFf5Rom(romBytes_).isFf5Rom ? "ff5" : "ff4";
   statusBar()->showMessage(uiText("status.rom.loaded", {{"title", info.title},
                                                         {"songs", std::to_string(snesSongs_.size())},
                                                         {"file", romPath.filename().string()}}),
@@ -6653,13 +6661,23 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // `shell.h` records at length ("an FF4 import showed DRIVER MODE: FINAL FANTASY IV [FUTURE] while the
   // build played it on the PlayStation driver").
   //
-  // The name is written to `songPath_` in the same "[file] title" shape an FF4 import uses, so the title
-  // bar, the export dialog's suggested filename and the Song Info row all read the same way regardless of
-  // which game the song came from. `Ff5Song::title` comes from the snapshot's own 32-byte title field --
-  // which for a song synthesised FROM THE ROM is the title the table supplied, so the ROM route needs no
-  // special case here.
+  // THE DRIVER IDENTITY FOR A SNAPSHOT. Only FF5 reaches here -- an FF4 `.spc` was refused just above, so
+  // reaching this line means `ff5.isFf5` -- and without it the Song Info pane reports the EDITING TARGET's
+  // hardware instead: the user saw "PS1 SPU", "ARAM PSX" and a "512 KiB" budget for a Super Famicom game
+  // whose ARAM is 64 KiB. Same defect as the ROM route's, fixed the same way.
+  driverId_ = "ff5";
+
+  // THE BRACKET NAMES THE SOURCE, NOT THE SONG, and the user caught the difference: the subtitle read
+  // "[The Battle] The Battle" -- the same string twice, saying nothing about where the song came from.
+  //
+  // The FF4 route already does this correctly with `romPath_.stem()`, producing
+  // "[Final Fantasy IV (Japan)] Red Wings". The same rule applies here: `songSourceLabel_` is the source
+  // the CALLER opened -- the ROM's filename, or the snapshot's -- and it falls back to the song's own title
+  // only when no caller supplied one. A song reached THROUGH A ROM therefore still names the ROM even when
+  // its bytes came from a snapshot beside it, because that is what the user opened.
   songPath_ = QStringLiteral("[%1] %2")
-                  .arg(label.isEmpty() ? QString::fromStdString(song.title) : label)
+                  .arg(songSourceLabel_.isEmpty() ? QString::fromStdString(song.title)
+                                                  : songSourceLabel_)
                   .arg(QString::fromStdString(song.title));
 
   // ---- THE INSTRUMENT MAPPING MODAL, THE SAME STEP FF4 GETS ----------------------------------------
@@ -7399,6 +7417,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       };
       for (const std::filesystem::path& candidate : snapshots) {
         if (!std::filesystem::exists(candidate)) continue;
+        songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
         if (!openSpc(candidate, error, QString::fromStdString(snesEntry.title))) return false;
         snesBankDetail_ = "opened from this song's .spc snapshot; the ROM synthesis for it is not exact "
                           "yet (see docs/44)";
@@ -7456,6 +7475,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       // No snapshot beside the ROM: the synthesised image is all there is, and the caller will see
       // whatever it decodes to rather than a refusal.
     }
+    songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
     return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title));
   }
 

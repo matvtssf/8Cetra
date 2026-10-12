@@ -450,6 +450,9 @@ class MainWindow : public QMainWindow {
   // is the PSF folder -- measured: it resolved to .../FF7PSF, so a snapshot lookup through it found
   // nothing and the fallback silently did not fire.
   std::filesystem::path snesRomFolder_;
+  // THE SOURCE A SONG WAS OPENED FROM, for the "[source] title" subtitle. Empty falls back to the song's
+  // own title, which is what the old code always used -- and that produced "[The Battle] The Battle".
+  QString songSourceLabel_;
   // THE FF5 SNAPSHOT'S EQUIVALENT, and it lives here rather than with the other SNES entry points for
   // the same reason they do: a `.spc` is reachable only through a file dialog and the Open modal,
   // neither of which a script can drive. A `.spc` is ONE song with no index to choose, so this is one

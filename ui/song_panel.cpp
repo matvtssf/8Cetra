@@ -730,14 +730,23 @@ void SongPanel::refresh() {
     heroVersionBadge_->setText(QStringLiteral("AKAO %1")
                                    .arg(QString::fromLatin1(akseq::config::akaoVersionName(driver->akaoVersion))));
     heroVersionBadge_->show();
-  } else if (driverId == "ff4") {
-    heroVersionBadge_->setText(QStringLiteral("SNES AKAO V1"));
+  } else if (driverId == "ff4" || driverId == "ff5") {
+    // FF5 IS A SUPER FAMICOM DRIVER TOO. These two branches tested only for "ff4", so an FF5 song fell
+    // through to the PlayStation labels below and the Song Info pane told the user a Super Famicom game
+    // was a "PS1 SPU" whose ARAM is 512 KiB. The user caught it: "these y is the ram budget 512KB? Am I
+    // missing something?" They were not missing anything -- the pane was reading the wrong driver.
+    //
+    // The version differs because the drivers do: FF4 is AKAO SNES V1 and FF5 is AKAO SNES V3, which is a
+    // different enum from a different codebase (docs/44 section 1), so the two are named separately rather
+    // than merged under one label.
+    heroVersionBadge_->setText(driverId == "ff5" ? QStringLiteral("SNES AKAO V3")
+                                                 : QStringLiteral("SNES AKAO V1"));
     heroVersionBadge_->show();
   } else {
     heroVersionBadge_->hide();
   }
 
-  if (driverId == "ff4") {
+  if (driverId == "ff4" || driverId == "ff5") {
     heroSystemBadge_->setText(QStringLiteral("SNES S-DSP"));
     driverArchBadge_->setText(QStringLiteral("Super Nintendo"));
   } else {
