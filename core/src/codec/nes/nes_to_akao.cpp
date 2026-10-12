@@ -843,7 +843,23 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // AT THE FRONT OF EACH TRACK, so the switch is on before the first note: the player reads the cue in order,
     // and a ReverbOn arriving after a note would leave that note dry.
     for (akseq::codec::akao::Track& track : target.tracks) {
-      track.events.insert(track.events.begin(), controlEvent(kOpReverbOn, "ReverbOn", 0, 0, 0));
+      // THE TRACK'S OWN VOLUME, ONCE, BEFORE ANYTHING ELSE — which this import never wrote at all. Measured
+      // against the driver's own file: EVERY stock track sets `A3 Volume` exactly once (docs/11 44.15), while
+      // our export set none, so the driver's default applied and the imported song's level was not what the
+      // model asked for - the user's *"the volume is not playing"*. One event per track is also what the driver's
+      // files do, against the 150 `A8` events this import used to stamp on its busiest track.
+      Event volumeHead;
+      volumeHead.offset = 0;
+      volumeHead.opcode = kOpVolume;
+      volumeHead.operandBytes = 1;
+      volumeHead.raw[0] = 127;
+      volumeHead.category = akseq::codec::akao::Category::Control;
+      volumeHead.mnemonic = "Volume";
+      volumeHead.tick = 0;
+      volumeHead.operand = 127;
+      track.events.insert(track.events.begin(), volumeHead);
+      ++tally.volumeEvents;
+      track.events.insert(track.events.begin() + 1, controlEvent(kOpReverbOn, "ReverbOn", 0, 0, 0));
       // ...AND THE DEPTH BESIDE IT, because ReverbOn alone is a track that is allowed into a reverb that receives
       // nothing from it. Emitted as a WORD, which is the shape the driver's own file uses.
       Event depth;
@@ -858,8 +874,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       depth.operand = kReverbDepthValue;
       track.events.insert(track.events.begin() + 1, depth);
       ++tally.reverbTracks;
-    }
-    target.diagnostics.push_back(
+    }    target.diagnostics.push_back(
         "reverb is switched on for every track (" + std::to_string(tally.reverbTracks) +
         " track(s)), which is what the user asked for on a FF123 import");
   }
