@@ -360,3 +360,73 @@ test):
    against an NSF/ROM emulation of the same bar (the NES oracle; the same role Mesen plays for
    FF4), and loop-edge round-trips. The FF3 kick gate asserts the §5 recipe: the *model* (mixer
    formula, filter cutoffs, pulse width bounds) — there is no recorded reference, by decision.
+
+## 8. THE MAPPER: A NES IMPORT CAN MAP ONTO THE OUTPUT DRIVER'S BANK
+
+**Until this round a NES import could only REPLACE.** `openNesSong` synthesized the 2A03 voices and handed them
+to the Player, and the comment said exactly that — *"THE NES BANK IS SYNTHESIZED PER VOICE, so there is no
+mapping modal here"*. The user asked for the other half of the SNES path's deal:
+
+> *"FF1/2/3 only ever replaces, can we enable the mapper for it too? (and also the closest match defaults should
+> be the specs listed below)"*
+
+and the spec: pulse 12.5 → moog, pulse 25 and 75 → prophet, pulse 50 → bsine, triangle → tri5, kick → kick.
+
+### 8.1 The defaults are data, PER OUTPUT DRIVER
+
+`core/include/akseq/codec/nes/nes_mapping.h` holds one table per driver, keyed by the driver's stable id. The
+user's own reason for it:
+
+> *"I dunno this might have to change when we add more drivers, which means we'll have to build into our
+> instrument manifest defaults for each output driver we start supporting"*
+
+A driver with no table yields an empty program map, which is what keeps replace mode the behaviour of every
+driver this build ships no defaults for. The FF7 table, with the name each number was chosen by so a reviewer
+can check it against the manifest:
+
+| NES voice | FF7 program | name |
+|---|---|---|
+| pulse 12.5 | 3 | moog |
+| pulse 25 / 75 | 2 | prophet (the name appears twice, 2 and 11; the first is used) |
+| pulse 50 | 1 | Bsine |
+| triangle | 21 | triS — the spec's "tri5" is this instrument, spelled with an S |
+| kick | 64 | kick |
+| noise / noise (periodic) | 0 | Sine Wave Mid — see below |
+
+### 8.2 The noise channel: mapped, with a "noise" checkbox
+
+The user first ruled it out —
+
+> *"noise shouldn't have to be mapped by the way, it should stay the sine wave with the noise flag enabled"*
+
+— and then refined it:
+
+> *"nah let it be mapped. You can put a little noise checkbox beside the instrument they choose and keep it
+> enabled"*
+
+So the noise voices ARE mapper rows (defaulting to the driver's own sine, program 0) and their rows carry a
+**noise** checkbox, checked. Checked (the default, and what every import did before) the codec emits
+`0xC4 NoiseOn` / `0xAC NoiseClock` as it always has, so the target's noise generator replaces the mapped
+sample's data and the chosen instrument is the voice it is built around. Unchecked, those two events are
+dropped and the mapped instrument plays as an ordinary tone; `NesTargetTally::noiseFlagsDropped` counts it.
+
+### 8.3 What an import does now, and what was measured
+
+`openNesSong` prepares the FF7 image and the target catalogue (the modal's OUTPUT column), then offers
+`InstrumentMappingDialog` with one row per 2A03 voice, the driver table's program as that row's PREFERRED
+choice — a row with one is not marked as a name match, because it was a decision rather than a similarity
+guess. The dialog's **Replace Soundbank** button keeps the synthesized bank, which is the old behaviour.
+
+A check cannot click a modal, so `AKSEQ_NES_MAP=1` takes the table itself — the same decision a user makes by
+accepting the dialog on its defaults. Measured through the real import path, FF3 song 42 mapped:
+
+| | programs in the export | track rows |
+|---|---|---|
+| replace (default) | 28 / 14 / 1 / 76 … (the NES bank's own numbers) | 2A03 voices |
+| mapped | 2 / 1 / 3 / 0 … (the FF7 catalogue) | `Sine Wave Mid`, `prophet`, `triS`, `Sine Wave Mid`, `kick` |
+
+`tests/nes_to_akao.cpp`'s mapper section (124 checks, 0 failures) compares every default by NAME against
+`FF7PSF/instruments.json`, covers all sixteen instruments of all eight voices, counts the offered rows (8,
+two of them flagged for the checkbox), measures both checkbox states on the emitted `0xC4`/the tally, and
+asserts that a driver with no table offers nothing and defaults to nothing.
+
