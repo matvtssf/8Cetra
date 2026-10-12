@@ -1016,19 +1016,19 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     grid->addWidget(name, line, 0);
     grid->addWidget(inputPlay, line, 1);
     grid->addWidget(transposeCell, line, 2);
-    // THE "NOISE" CHECKBOX SITS BESIDE THE INSTRUMENT, on the rows the caller named — the NES noise channel.
-    // The user: *"you can put a little noise checkbox beside the instrument they choose and keep it enabled"*.
-    // Checked, the import keeps the hardware's noise behaviour on that voice; unchecked, the instrument the
-    // user mapped it to plays as an ordinary tone.
-    //
-    // IT IS ITS OWN GRID COLUMN, NOT A WRAPPER AROUND THE COMBO. Wrapping the combo in a transparent cell made
-    // the noise rows' dropdowns render on a different surface from every other row's — the user's *"do we know
-    // why the dropdowns for the noise channels look different than the other dropdowns?"* — because the combo's
-    // parent changed while the row's other widgets kept theirs. A separate column leaves the combo exactly where
-    // and how every other row's is, and puts the checkbox beside it.
-    grid->addWidget(combo, line, 3);
+    // THE "NOISE" CHECKBOX SITS BESIDE THE INSTRUMENT, INSIDE THE SAME CELL — never a new grid column. The user:
+    // *"your output previews for the noise extended the noise dropdowns ... That extension pushed the play
+    // preview buttons off of the modal that they're clipped out of view."* A fifth column widened every row and
+    // pushed the audition buttons past the edge, so the checkbox shares the OUTPUT cell with the combo instead:
+    // the combo keeps its own styling (the transparent rule below) and the cell's width does not change.
     if (noiseFlagRows_.count(snesId) != 0) {
-      auto* noiseBox = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.noiseFlag")), scrollWidget);
+      auto* cell = new QWidget(scrollWidget);
+      cell->setObjectName(QStringLiteral("mapRowCell"));  // transparent: the rule in this dialog's sheet
+      auto* cellRow = new QHBoxLayout(cell);
+      cellRow->setContentsMargins(0, 0, 0, 0);
+      cellRow->setSpacing(6);
+      cellRow->addWidget(combo, 1);
+      auto* noiseBox = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.noiseFlag")), cell);
       noiseBox->setObjectName(QStringLiteral("mapNoiseBox"));
       noiseBox->setChecked(true);  // "keep it enabled"
       // THE LABEL ON THE LEFT, THE BOX ON THE RIGHT. RightToLeft does that without a second widget: Qt draws a
@@ -1036,7 +1036,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       noiseBox->setLayoutDirection(Qt::RightToLeft);
       noiseBox->setToolTip(QString::fromStdString(akseq::loc::tr("map.noiseFlag.hint")));
       noiseBoxes_[snesId] = noiseBox;
-      grid->addWidget(noiseBox, line, 4);
+      cellRow->addWidget(noiseBox, 0);
+      grid->addWidget(cell, line, 3);
+    } else {
+      grid->addWidget(combo, line, 3);
     }
     grid->addWidget(outputPlay, line, 4);
   }
