@@ -446,6 +446,10 @@ class MainWindow : public QMainWindow {
   //
   // Open a ROM and populate the song list, as choosing "ROM" in the Open dialog does.
   bool openSnesRomForCheck(const std::filesystem::path& romPath, QString* error);
+  // THE DIRECTORY THE OPEN ROM CAME FROM. A song's `.spc` snapshot sits BESIDE its ROM, and `songFolder_`
+  // is the PSF folder -- measured: it resolved to .../FF7PSF, so a snapshot lookup through it found
+  // nothing and the fallback silently did not fire.
+  std::filesystem::path snesRomFolder_;
   // THE FF5 SNAPSHOT'S EQUIVALENT, and it lives here rather than with the other SNES entry points for
   // the same reason they do: a `.spc` is reachable only through a file dialog and the Open modal,
   // neither of which a script can drive. A `.spc` is ONE song with no index to choose, so this is one
