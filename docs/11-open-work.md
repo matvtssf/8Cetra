@@ -5704,3 +5704,22 @@ cursor, resume behind the mixer's cursor ( 37353f) - but the user has not heard 
 capture the nonzero-cursor number failed three times (a truncated filter, then stdout while the check writes to
 stderr, then an empty capture). The next round should run the packaged exe with AKSEQ_MAP_PREVIEW_DEMO and
 AKSEQ_AUDITION_FLAG_CHECK and read stderr, not stdout.
+
+### 44.1 THE SAMPLER WORKS; THE ORACLE MUST BE FRESH
+
+scratch/nes/apu_trace.py reads the 2A03's four period registers per frame and reports a note-on when a
+channel's period CHANGES, with frames converted at 60.0988 Hz. Two things were learned by running it:
+
+1. **ONE CONNECTION FOR THE WHOLE TRACE.** The fork's listener answers the second hundred connections with
+   WinError 10048 - Only one usage of each socket address is normally permitted, which killed the first
+   version. The sampler now holds one socket open and pipelines newline-delimited requests down it. That is the
+   shape to use for anything longer than a probe.
+2. **A LONG-RUNNING CONSOLE IS THE WRONG SUBJECT.** Running against the instance that had been up for twelve
+   minutes (frame 44,637) reported   note-on(s) on all four channels: the ROM is parked on a screen that is
+   not playing the song. The MCP has no reset and load_rom wedges the fork (see 44), so the trace must be taken
+   from a FRESHLY LAUNCHED instance - mesen_launch.ps1 with a timeout short enough that the sample lands inside
+   the song - or the console must be driven with set_input to start one.
+
+NEXT: relaunch, sample the first ~1200 frames (20 s) of FF1 or FF3, and pair that timeline with the same song's
+PSF trace. The comparison itself is unchanged (44, steps 3-4): align on the first note-on, then read the
+cumulative error - constant means a tempo law, growing means tick rounding.
