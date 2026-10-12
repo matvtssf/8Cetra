@@ -5895,3 +5895,37 @@ NEXT, in this order: check whether the FF7 driver's own files carry  xA8/ xEA at
 control), then emit  xA8 Expression with the FF123 import's per-note volume and  xEA ReverbDepth on every
 track, then re-measure the three voices with the SPU MCP (44.6) - first_active times should converge and the
 pulse channel's envelope activity should stop being an outlier.
+
+### 44.8 THE CONTROL: THE DRIVER'S OWN FILE USES A8 AND EA, AND SETS VOLUME ONCE PER TRACK
+
+The FF123 export and the driver's own vocabulary, side by side. The control is the host every export borrows,
+FF7PSF/101 The Prelude.minipsf, disassembled the same way:
+
+    stock FF7 file, per track:  Volume=1  ReverbOn=1  Expression=1..6  ReverbDepth=0..1
+      ReverbDepth operands seen: depth 10240
+      Expression operands seen:  value 33, 41, 16, 41, 33, 66 ...
+
+    our FF123 export:           Volume=150 (track 1), 13 (track 2), 0 (track 3)
+                                Expression=0 on every track
+                                ReverbDepth=0 on every track
+
+THREE DIFFERENCES, AND EACH ONE IS A SYMPTOM THE USER REPORTED:
+
+1. **Volume is set ONCE per track by the driver's own files; we stamp it per note** - 150 times on the busiest
+   track. If the driver charges time for each control event, that is the pulse delay (voice 1 starting 0.30 s
+   after voice 0, 44.6) - and it explains why the triangle, which carries ZERO volume events, is the track the
+   user reports playing properly. The FF123 import's per-note volume macro belongs in  xA8 Expression /
+    xA9 ExpressionFade, which is what the driver bends over time, not in  xA3.
+2. ** xA8 Expression is used by the driver's own files on most tracks and never by us.** The driver scales a
+   voice by its expression; our Player does not, so the pulses' level is at the driver's default instead of what
+   the model says - "the volume expression isn't playing".
+3. ** xEA ReverbDepth is a real opcode with a WORD operand** (depth 10240 in the stock file) and we never
+   write it.  xC2 ReverbOn only lets a track into the reverb; the depth is what feeds it. Depth zero means the
+   track is switched on and contributes nothing - "their reverb do not play".
+
+NEXT (all three in one change, then one measurement): emit  xEA ReverbDepth with the driver's own kind of value
+on every track that has reverb on; emit  xA8 Expression for the FF123 per-note volume instead of stamping
+ xA3 per note, keeping  xA3 once per track as the driver's files do; then re-run 44.6's per-voice measurement
+and require the three first_active times to converge and the pulse channel's envelope activity to stop being an
+outlier. The FF4 path already writes A8/A9 for its volume sets (kao_snes_v1.cpp case 0xF2), so the shape
+of the emission exists in this codebase to copy.
