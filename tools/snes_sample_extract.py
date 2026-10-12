@@ -61,11 +61,14 @@ def decode_brr_stream(brr_bytes: bytes) -> tuple[list[int], bool, int]:
         header = block[0]
         shift = header >> 4
         filter_mode = (header >> 2) & 3
-        loop_flag = (header & 2) != 0
+        # THE LOOP FLAG IS NOT READ HERE ANY MORE, and removing this is what fixes the loops.
+        #
+        # It used to set `is_looped = True` on ANY block carrying the flag -- including the FINAL block,
+        # whose flag is the ordinary stream TERMINATOR rather than a loop. That overrode the pre-scan
+        # above, which had already worked out the correct answer, so nearly every sample reported as
+        # looped and the caller repeated them. Reported from use: "loops don't sound right". The
+        # pre-scan is now the only source of `is_looped` and of the loop's offset.
         end_flag = (header & 1) != 0
-
-        if loop_flag:
-            is_looped = True
 
         for b in block[1:]:
             nybbles = (b >> 4, b & 0x0F)
@@ -522,8 +525,23 @@ class FF5Profile(SnesGameProfile):
                 data_start = start
                 if aram[start:start + 9] == self.SAMPLE_DELIMITER:
                     data_start = start + 9
+                # CLIP AT THE NEXT DIRECTORY START, because the BRR walk RUNS THROUGH OTHER SAMPLES.
+                #
+                # Measured, and this is the defect behind "some samples are parts of another sample":
+                # in "Fate in Haze" slot 35's stream walks from $6E1C to $7C6B, but slot 41 BEGINS at
+                # $79F5 -- inside it. 90 such overlapping adjacent pairs exist across the corpus, and the
+                # shape repeats (slot 41 at $79F5 is a frequent intruder), so the walk was decoding
+                # another sample's bytes as the tail of this one.
+                #
+                # So a sample ENDS at whichever comes first: its own END flag, or the next distinct
+                # directory address. Both are real boundaries; taking the earlier one is the only way to
+                # avoid claiming another sample's audio. The END flag is still what defines the length
+                # when it comes first, which is the case for 919 of 1118 adjacent pairs (82.2%).
+                later = sorted(s for s in directory.values() if s > start)
+                next_start = later[0] if later else 0x10000
+                walk_limit = min(data_start + length, next_start, 0x10000)
                 end = data_start
-                while end + 9 <= min(data_start + length, 0x10000):
+                while end + 9 <= walk_limit:
                     end += 9
                     if aram[end - 9] & 1:  # END flag on the block just consumed
                         break
@@ -531,11 +549,28 @@ class FF5Profile(SnesGameProfile):
                 if not data:
                     continue
                 length = len(data)
+                # THE LOOP POINT, from the DIRECTORY's own loop address rather than from a block flag.
+                #
+                # The directory entry is (start, loop) -- docs/44 section 4 records that the second field
+                # is a LOOP ADDRESS and not a length, and the driver writes it to the DSP's LOOP register.
+                # Measured across 12 snapshots, the delta is one of three shapes:
+                #   +0    the field EQUALS the start (and a delimiter sits at both addresses): the entry
+                #         simply repeats its start, which means NO LOOP. 72 of the entries sampled.
+                #   +27, +594, +1242, +2295, ...  the field points INTO the sample: a real loop point,
+                #         and every measured value is a whole number of 9-byte BRR blocks.
+                #
+                # THE ARITHMETIC THAT WAS WRONG: this used `loop_field - data_start`, subtracting the
+                # post-delimiter audio address. That pushed every result negative and made all 398 samples
+                # report "no loop" -- a red flag on the arithmetic rather than on the data, since the
+                # directory is not block-aligned to the delimiter. The offset is `loop - start`, ONCE.
+                loop_offset = loop_field - start
+                has_loop = loop_field != start and 0 <= loop_offset < length
                 key = (slot, start)
                 rec = pooled.get(key)
                 if rec is None:
                     pooled[key] = {"slots": {slot}, "starts": {start}, "data": data,
-                                   "songs": 1, "length": length, "loop": loop_field}
+                                   "songs": 1, "length": length, "loop": loop_field,
+                                   "loopOffset": loop_offset, "hasLoop": has_loop}
                 else:
                     rec["songs"] += 1
                     if rec["data"] != data:
@@ -549,21 +584,43 @@ class FF5Profile(SnesGameProfile):
             print(f"[FF5Profile] note: {conflicts} (slot,start) pairs are REUSED at the same ARAM "
                   f"address with different data; each distinct content becomes its own sample")
 
-        # MERGE BY CONTENT, and the key includes the CONTENT because the address alone is reused. Two
-        # (slot, start) keys with identical bytes are the same sample loaded twice (the resident set,
-        # and instruments shared between songs); two keys that differ are two different instruments,
-        # even when they share an address. 398 occurrences collapse to the distinct recordings.
-        by_bytes: dict[tuple[int, int, bytes], dict] = {}
+        # MERGE BY CONTENT ALONE, and carry the loop through this merge.
+        #
+        # TWO BUGS FIXED HERE, both reported from use.
+        #
+        # 1. "you have a LOT of multiples of the same samples". The key was (slot, start, data), so the
+        #    SAME recording appearing in two different slots became two rows. The samples are addressed by
+        #    SLOT, and different songs place the same instrument in different slots, so deduplicating on
+        #    the slot defeats the purpose. The key is now the CONTENT: identical bytes ARE the same
+        #    sample, which is what makes this a library of unique samples rather than a per-song dump.
+        #
+        # 2. "loops don't sound right". This merge REBUILT each record and simply forgot to copy
+        #    `loopOffset` and `hasLoop`, so every downstream reader saw them as absent and reported "no
+        #    loop" for all 398 samples -- including entries whose directory clearly names a loop point.
+        #    A rebuilt dict is exactly where a field goes missing, so the loop fields are copied here and
+        #    the manifest columns added at the same time.
+        by_bytes: dict[bytes, dict] = {}
         for key, rec in sorted(pooled.items()):
             slot = key[0]
-            entry = by_bytes.get((slot, key[1], rec["data"]))
+            entry = by_bytes.get(rec["data"])
             if entry is None:
-                by_bytes[(slot, key[1], rec["data"])] = {
+                by_bytes[rec["data"]] = {
                     "slots": {slot}, "starts": {key[1]}, "data": rec["data"],
                     "songs": rec["songs"], "length": rec["length"], "loop": rec["loop"],
+                    "loopOffset": rec.get("loopOffset", 0),
+                    "hasLoop": rec.get("hasLoop", False),
                 }
             else:
                 entry["songs"] += rec["songs"]
+                entry["slots"].add(slot)
+                entry["starts"].add(key[1])
+                # A sample found in several slots may carry a loop in one song and not another. Keep the
+                # FIRST real loop point rather than letting a later loopless entry erase it: the loop is a
+                # property of the recording, and a slot that names none is not evidence against it.
+                if not entry.get("hasLoop") and rec.get("hasLoop"):
+                    entry["loopOffset"] = rec.get("loopOffset", 0)
+                    entry["hasLoop"] = True
+                    entry["loop"] = rec.get("loop", entry.get("loop", 0))
 
         tuning = self._ff5_tuning()
         print(f"[FF5Profile] {len(pooled)} (slot,start) occurrences -> "
@@ -664,6 +721,13 @@ class FF5Profile(SnesGameProfile):
                     # here is the extent to the next populated slot.
                     "loopField": f"0x{info['loop']:04X}",
                     "loopBlockOffset": loop_block,
+                    # THE LOOP THE HARDWARE WOULD USE, as an offset into the audio. `loopField` is the raw
+                    # directory word; these two are the interpreted answer, and `hasLoop` is what stops a
+                    # consumer treating "no loop" as "loop from byte 0".
+                    "hasLoop": bool(info.get("hasLoop", False)),
+                    "loopOffsetBytes": int(info.get("loopOffset", 0)) if info.get("hasLoop") else 0,
+                    "loopOffsetPcm": (int(info.get("loopOffset", 0)) // 9 * 16) if info.get("hasLoop")
+                                     else 0,
                     "isLooped": is_looped,
                     "lengthBytes": length,
                     "blocks": length // 9,
@@ -765,7 +829,7 @@ def extract_from_rom(rom_path: str, out_dir: str, game_id: str | None = None) ->
             "index", "wav", "unityKey", "fineCents",
             "spuStart", "spuLoop", "adsr",
             "aramStart", "romOffset", "slots", "resident", "songsUsing",
-            "loopField", "isLooped",
+            "hasLoop", "loopOffsetBytes", "loopOffsetPcm", "loopField", "isLooped",
             "lengthBytes", "blocks", "pcmSamples", "auditionRepeats",
             "freqMult", "tuningVoice0",
         ]
