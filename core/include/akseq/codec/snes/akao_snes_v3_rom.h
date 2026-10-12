@@ -58,6 +58,7 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/ff5_rom_songs_generated.h"
+#include "akseq/codec/snes/ff5_rom_verified_generated.h"
 
 namespace akseq::codec::snes {
 

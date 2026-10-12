@@ -180,6 +180,7 @@ int main() {
   // Index 0 is "Ahead on our Way", verified against its snapshot to reproduce the same note counts.
   // Asserting the WHOLE corpus would fail, because 47 songs do not yet decode; asserting ONE known-good
   // song is a real regression guard for the ROM path as it stands.
+  check(ff5RomSongIsVerified(0), "index 0 is in the verified list");
   auto spc = buildFf5SpcFromRom(rom, kFf5RomSongs[0]);
   check(spc.ok(), "the loader builds an SPC image for song 0");
   if (spc.ok()) {
@@ -205,6 +206,45 @@ int main() {
   {
     auto seq = decodeFf5RomSongToFf7(rom, kFf5RomSongs.size() + 10);
     check(!seq.ok(), "an out-of-range song index is refused rather than reading past the table");
+  }
+
+  // THE VERIFICATION GATE ITSELF, which is the property that keeps the ROM path honest: a song whose ROM
+  // decode has NOT been proven must be REFUSED, not opened as something it is not. Only 20 of 67 songs
+  // reproduce their snapshot today, so this is the check standing between a user and 47 wrong songs.
+  std::printf("\n=== an unverified song is refused rather than opened wrong ===\n");
+  {
+    std::size_t unverified = kFf5RomSongs.size();
+    for (std::size_t i = 0; i < kFf5RomSongs.size(); ++i) {
+      if (!ff5RomSongIsVerified(i)) {
+        unverified = i;
+        break;
+      }
+    }
+    check(unverified < kFf5RomSongs.size(),
+          "the table contains at least one unverified song (the list is not everything)");
+    check(!ff5RomSongIsVerified(kFf5RomSongs.size() + 5),
+          "an out-of-range index is never reported as verified");
+    if (unverified < kFf5RomSongs.size()) {
+      auto refused = decodeFf5RomSongToFf7(rom, unverified);
+      check(!refused.ok(),
+            "unverified song " + std::to_string(unverified) + " (\"" +
+                std::string(kFf5RomSongs[unverified].title) + "\") is refused");
+      // AND IT SAYS WHY, pointing at the route that works. A refusal with no explanation is the silent
+      // failure this whole area was fixed for once already.
+      if (!refused.ok()) {
+        const std::string detail = refused.error.detail;
+        check(detail.find(".spc") != std::string::npos,
+              "the refusal names the .spc route: " + detail);
+      }
+    }
+    // The verified count is REPORTED, because it is the honest measure of how much of the ROM path works.
+    std::size_t verifiedCount = 0;
+    for (std::size_t i = 0; i < kFf5RomSongs.size(); ++i) {
+      if (ff5RomSongIsVerified(i)) ++verifiedCount;
+    }
+    std::printf("  (verified for ROM decode: %zu of %zu songs -- the rest need their .spc snapshot)\n",
+                verifiedCount, kFf5RomSongs.size());
+    check(verifiedCount > 0, "at least one song is verified, so the ROM path is not empty");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);
