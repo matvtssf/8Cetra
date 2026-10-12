@@ -2571,18 +2571,30 @@ has already been wrong once by treating them as one thing.
 driver writes to the DSP's LOOP register. The library keeps this field and reports it per sample with its
 seam measurement (§7.3b's loop work), and it is the loop a driver should honour.
 
-**The consequence for anyone playing this library — [U], because it is not yet built.** A driver must place
-the loop flag at the directory's loop offset rather than trusting the flag the extracted stream happens to
-carry. `buildFf5BankForImport` copies the cartridge's BRR verbatim, which is right for the audio and wrong
-for the loop point: it currently sets `AkaoArticulation::spuLoop` from the directory field while the copied
-bytes still carry the terminator flag, so the DSP would ignore `spuLoop` and repeat the whole sample. **No
-audible claim is made either way here** — the headless player starts no audio device for any game, FF4
-included, so this is a code-path reading rather than something heard.
+**The consequence for anyone playing this library — and it is now FIXED.** The S-DSP finds a loop by
+scanning the BRR stream, so a driver that copies the cartridge's bytes verbatim gets the cartridge's
+terminator flag and repeats the whole sample, ignoring any loop address it sets. That was true of this
+project's own bank builder for one round, and is recorded because the reasoning is the reusable part: **a
+copied stream carries the cartridge's flags, not the loop you intend.**
 
-**This is a fix for the library generator, not for the reader.** Moving the flag is a one-bit change per
-looped row (clear bit 1 on the last block, set it on the block at `loopOffsetBytes`), and it should be done
-where the WAVs and the sample section are produced, so a `.wav` audition and a driver hear the same loop.
-Until it is done, treat the extracted loop points as **recorded and measured but not yet applied**.
+**What was done, and where.** `tools/make_ff5_sample_library.py` now relocates the flag where the WAVs and
+the sample section are produced, so an audition and a driver hear the same loop: it clears bit 1 on the
+terminating block and sets it on the block at the directory's loop offset. **24 of the 25 looped rows moved**
+— the exception is `sfx5`, whose loop offset already names its only block, where the single `11` block
+already means "loop from here forever". It is deliberately NOT relocated in the reader, because a fix that
+reached only the driver would leave the audition and the hardware playing different loops.
+
+**Measured after the change, structurally rather than by ear:**
+* every one of the 25 looped rows has the LOOP flag on the block at its loop offset — **25 of 25**;
+* no sample lost its END flag — **25 of 25** still terminate, and **0** would play forever;
+* in the BUILT BANK, not merely in the header it came from: **25 of 25** looped articulations have the flag
+  at their `spuLoop` inside the copied SPU section, and **0 of 40** copied runs lost an END flag;
+* the audition WAVs agree: for the normal rows the rendered length is exactly `attack + 2 x loop`.
+
+**Still not claimed: that any of it is AUDIBLE.** The headless player starts no audio device for any game,
+FF4 included, so a rendered loop has not been heard here. The flags, the lengths and the addresses are
+measured; the sound is not.
+
 
 ### 7.4 The reproducibility probes
 

@@ -192,6 +192,46 @@ dropped = len(by_start) - len(maximal)
 print("maximal samples: %d of %d (dropped %d offset copies)" % (len(maximal), len(by_start), dropped))
 rows = maximal + [r for r in rows if r["rom"] < 0]
 
+# --- PUT THE LOOP FLAG WHERE THE DSP WILL ACTUALLY FIND IT ------------------------------------------
+#
+# THE DEFECT THIS FIXES, measured over all 25 looped rows: the LOOP FLAG sat on the LAST block of every one
+# of them -- `directory loop offset == the first loop-flagged block` held for 0 rows, and "the last block
+# carries the flag" for 25 of 25. The S-DSP does not take a loop start from a register at upload: it SCANS
+# the stream for the first block with bit 1 set and repeats from there. A stream flagged only at its end
+# therefore repeats the WHOLE SAMPLE, so the sustain loop the directory names is never reached, and a driver
+# setting the LOOP register to the directory's address is ignored.
+#
+# On the cartridge that is correct: the flag's job there is to terminate playback of a one-shot. Here the
+# library is a playable instrument set, so the flag has to say where the loop begins.
+#
+# The relocation is one bit each way: clear bit 1 on the last block (the terminator) and set it on the block
+# at the loop offset, unless those are the same block -- in which case the single `11` block is exactly the
+# "loop from here, forever" case and is left alone.
+#
+# IT IS DONE HERE, in the generator, and not in the bank builder, because the WAV audition and the sample
+# section must agree: a fix that reached only the driver would leave the audition and the hardware playing
+# different loops, which is the class of mismatch this project keeps having to unpick.
+relocated = 0
+for r in rows:
+    rec = r["rec"]
+    if not rec["hasLoop"]:
+        continue
+    data = bytearray(r["data"])
+    if len(data) < 18 or len(data) % 9 != 0:
+        continue
+    loop_block = (rec["loopOffset"] // 9) * 9
+    last = len(data) - 9
+    if loop_block < 0 or loop_block > last:
+        continue
+    if loop_block == last:
+        continue  # one block is both: END and LOOP on it already means "loop from here"
+    data[last] &= ~0x02          # clear the flag that was only terminating the sample
+    data[loop_block] |= 0x02     # and put it where the loop begins
+    r["data"] = bytes(data)
+    relocated += 1
+print("loop flags relocated to the loop start: %d of %d looped sample(s)"
+      % (relocated, sum(1 for r in rows if r["rec"]["hasLoop"])))
+
 # --- MEASURE THE LOOP SEAM, because a loop that clicks is worse than no loop -----------------------
 #
 # TWO DIFFERENT LOOP POINTS EXIST IN THIS DATA, and conflating them was a fault I have already made once:
@@ -348,10 +388,16 @@ for index, r in enumerate(rows, start=1):
         continue
     # One cycle by default for looped samples, a short tail otherwise -- the same audition rule the
     # extractor settled on after the user reported both "a lot of repeats" and silence-masked drums.
+    #
+    # A LOOPED SAMPLE PLAYS THE WHOLE ATTACK AND THEN THE SUSTAIN TWICE, which is what the DSP does once the
+    # loop flag sits at the loop start: `0..end` then `loop..end` repeatedly. This used to be
+    # `pcm[:loop_pcm] + pcm[loop_pcm:] * 2`, which audibly SKIPS the attack on every repeat -- so the
+    # audition did not demonstrate the loop the hardware would play, and fixing the flag without fixing this
+    # would have left the two disagreeing.
     has_loop = rec["hasLoop"]
     loop_pcm = (rec["loopOffset"] // 9) * 16 if has_loop else 0
     if has_loop and 0 < loop_pcm < len(pcm):
-        rendered = pcm[:loop_pcm] + pcm[loop_pcm:] * 2
+        rendered = pcm + pcm[loop_pcm:] * 2
     else:
         rendered = pcm + [0] * 384
     if len(rendered) < 384:
