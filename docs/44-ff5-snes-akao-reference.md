@@ -1005,21 +1005,56 @@ this but it would be interesting to see if they used GAIN envelope."* The answer
 hardware ADSR, and GAIN mode is structurally impossible in this driver.**
 
 **[V] ADSR1 is written at exactly one site (`$0945`) and ADSR2 at exactly one site (`$094C`)**, both from
-the per-voice shadows `$FC80+X` / `$FC81+X`. **[V] DSP `GAIN` (`$x7`) is never written as a voice register
-anywhere in the driver.** The only voice-register immediates in the `(v << 4) | n` idiom are `$05` (ADSR1,
-at `$093F`) and `$04` (KON, at `$0917`), and there is no `OR A,#$07` anywhere in the driver.
+the per-voice shadows `$FC80+X` / `$FC81+X`.
 
-**[V] GAIN mode is impossible because every ADSR path forces ADSR-enable.** The path ends
-`OR A,#$80` at `$092A` before storing the shadow, which sets ADSR1 bit 7 — and GAIN mode requires that bit
-to be **clear**. So FF5 cannot enter GAIN mode at note-on, at release, or ever. This is **the exact opposite
-of FF4**, where docs/27 records GAIN written at note-on (`$02E1`) and at release (`$18C0[0xDD]`) with
-ADSR1 cleared to switch the voice into GAIN mode.
+**[V] GAIN is written EXACTLY ONCE, at boot, to `$A0` for all eight voices — and never modified again.**
+The evidence is the fixtures themselves and needs no driver code at all: the S-DSP's power-on value for a
+voice's GAIN register is `$00`, yet **all eight GAIN registers hold `$A0` in 67 of the 68 snapshots**:
 
-> **A trap worth recording, because it makes a naive search report the wrong answer.** A full search *does*
-> find `MOV Y,#$07`, at `$023B` — inside a **power-on loop that writes `GAIN = $A0` (silence) to all eight
-> voices once**, as a reset. So "the driver writes GAIN" is true and means the opposite of what it looks
-> like. (The other `MOV Y,#$07` site at `$0446` is a data byte, not a register.) **A register-immediate
-> search finds writes; it does not find which of them are musical.**
+```
+voices 0..7 ($07, $17, ... $77):
+  67 files  A0 A0 A0 A0 A0 A0 A0 A0     <- not the boot value; something wrote it
+   1 file   00 00 00 00 00 00 00 00     <- ff6FierceBattle_ff5.spc, the excluded foreign outlier
+```
+
+That is **544 observations**, and the code behind it is the boot block at `$023B`:
+
+```
+$023B  8D 07      MOV Y,#$07        ; literal low nibble 7 = voice 0's GAIN
+$023D  CD A0      MOV X,#$A0
+$023F  CB F2      MOV $F2,Y         ; direct port write
+$0241  D8 F3      MOV $F3,X         ; write $A0
+$0243  DD         MOV A,Y
+$0244  60         CLRC
+$0245  88 10      ADC A,#$10        ; next voice's register base
+$0247  FD         MOV Y,A
+$0248  10 F5      BPL $023F         ; loop while the byte stays positive
+```
+
+Traced, it writes `$07 $17 $27 $37 $47 $57 $67 $77` — all eight voices' GAIN — with `$A0`, terminating when
+the register number reaches `$87`. **That matches the 67/68 snapshot pattern exactly, down to the value.**
+
+> **Correction, and it is the most instructive near-miss in this round.** An earlier version of this
+> section claimed **"GAIN is never written as a voice register"**. **That is false**, and it was closed *and
+> then refuted* rather than left open. The enumeration behind it was sound on the three routes it checked —
+> 18 `MOV Y,#imm` sites calling `$0655`, 13 direct `$F2` writes, and 2 occurrences of the computed
+> `(v<<4)|n` idiom — and **the site hid at their intersection**: `$023F` is one of the direct `$F2` writes,
+> but its `Y` is set by a **literal** `MOV Y,#$07` one instruction earlier, so the "literal" route assumed
+> the "direct write" route covered it and vice versa. **Neither did.**
+>
+> **This is the third instance in this round of the same failure shape** — after the tiling audit that was
+> worth 0.3%, and the EON search that could not see a computed register selector. **A claim closed by
+> enumeration is only as good as the routes the enumeration imagined**, and this document now treats
+> "enumerated, therefore closed" as a claim needing attack rather than a settled one.
+
+**The user's actual question is still answered NO, and now with better evidence.** GAIN holds **one constant
+value across all 68 songs and all 8 voices** — which is the *persistence* argument, and it is stronger than
+the enumeration was: if the note path wrote GAIN per note, the registers would vary. **The envelope is ADSR,
+not GAIN**, and the per-instrument envelope comes from `$EB`–`$EF` and the `$1A80` table.
+
+**One caveat, stated rather than resolved:** the S-DSP uses GAIN only when ADSR1 bit 7 = 0. If ADSR1 is
+`$FF` for the real programs as recorded below, the `$A0` is a **written-but-ignored default**. This document
+claims it is *written*, which is the structural fact; it does **not** claim it is audible.
 
 **[V] The per-instrument ADSR record is exactly 2 bytes, with no GAIN byte:**
 
@@ -1247,9 +1282,10 @@ opcode from an operand; the causal test is to re-walk with the base applied.
 
 ## 5A. Method lessons — checks that looked like proof and were not
 
-This section exists because **six** separate checks in this round passed while proving nothing or less than
-they appeared to, and each was caught only by attacking the check rather than the claim. They are recorded
-here, not in a scratch file, because the next round on any Akao target will be tempted by the same six.
+This section exists because **eight** separate checks in this round passed while proving nothing or less
+than they appeared to, and each was caught only by attacking the check rather than the claim. They are
+recorded here, not in a scratch file, because the next round on any Akao target will be tempted by the same
+eight.
 
 ### 5A.1 A tiling or gap audit is nearly information-free on the SPC700
 
@@ -1336,7 +1372,38 @@ within 6 bytes of one another whose contents are the *same run of bytes at four 
 track starts — and that is arithmetic on the values, requiring no ROM and no base. A test is worth quoting
 when its failure mode is genuinely reachable.
 
-### 5A.7 Null-test the validator's COVERAGE, not just the validator
+### 5A.7 A claim closed by enumeration is only as good as the routes the enumeration imagined
+
+**This is the third instance of one failure shape in this round**, and the instance that cost the most.
+
+The claim was "GAIN is never written as a voice register". It was closed by an enumeration across **three
+routes**: 18 `MOV Y,#imm` sites that call the DSP-write routine `$0655`, 13 direct `$F2` writes, and the 2
+occurrences of the computed `(v << 4) | n` register idiom. The enumeration was sound on every route it
+checked. **The site was at their intersection:** the boot block at `$023F` is one of the **direct `$F2`
+writes**, but its `Y` is set by a **literal** `MOV Y,#$07` one instruction earlier — so the "literal
+immediate" route assumed the "direct write" route covered it, and the "direct write" route assumed the
+literal route did. Neither did.
+
+**It was refuted by the fixtures alone, with no driver code:** the S-DSP's power-on GAIN value is `$00`, and
+all eight GAIN registers read `$A0` in **67 of 68** snapshots. That is 544 observations pointing at a write,
+and it is a one-command check that nobody ran because the claim looked closed.
+
+The two earlier instances, for the pattern:
+
+* **A tiling audit** (§5A.1) that samples a region it cannot fail in, because the ISA has no illegal opcodes.
+* **The EON search** (§5.2) that looked for a **constant** register number in a driver that sets the
+  register **indirectly** from a table.
+
+**The rule: state a closure by enumeration as "the routes I imagined account for it", and name the routes.**
+Then either attack it or leave it on the unendorsed list — because a claim that looks settled is exactly the
+one nobody checks, and this one survived being *closed by its author* and read as settled until an
+adversary happened to test the fixtures instead of the reasoning.
+
+**Corollary, and it is the practical one: a claim's own author is the worst-placed person to decide it is
+closed.** All three instances were closed by the person who did the work, in good faith, with a real
+enumeration. The check that killed this one took one command and needed none of their code.
+
+### 5A.8 Null-test the validator's COVERAGE, not just the validator
 
 A validator was null-tested the right way — import the module, corrupt one table entry in memory, re-run,
 confirm it is caught — and it passed **15 of 15**, which was reported (and repeated in this document) as the
@@ -1509,9 +1576,120 @@ games, now measured rather than assumed.
 
 ---
 
-## 7. Tooling: how the measurements in this document were taken
+## 7. How this was verified
 
-### 7.1 The Mesen 2 MCP interface, and the trap in it
+### 7.0 The shape of the verification
+An **independent adversarial task** ran alongside the research for the whole round, with its own SPC reader,
+its own SPC700 disassembler and its own ground-truth harness, written **without reading the other agents'
+code**. Its job was to attack claims, not to confirm them, and the standard it worked to is docs/24 §5 and
+§7 — a check that would pass whether or not the claim were true has verified nothing.
+
+**The result is the most useful part of this document.** Fourteen claims were corrected or refuted, and
+**five of those were the verifier's own work**, each stated where it mattered rather than in a private file:
+
+| refuted or corrected | by whom |
+|---|---|
+| The brief's "three files 8 bytes shorter" | verifier (it is 16 files; the gap is inside the ID666 tag) |
+| The SPC PC field offset | verifier (derived `0x25`, with the version-minor byte as the structural reason) |
+| A previous round's `mod_disasm.py`: four wrong opcode lengths | verifier (incl. `$F8` ×37 and `$FC` ×88 in the driver region) |
+| task-2's interpreter inherits all four | verifier, reported with the fix |
+| The Lead's "three pointers, one ROM base" | verifier |
+| The Lead's header addresses `dp $5E`/`$60`/`$62`… | verifier — refuted by the **shift test**, no ROM needed |
+| task-6's bit-op table (14 of 16 wrong from `$32`) | verifier, fixed and re-verified |
+| task-8's "the DIR field is a byte END" | verifier — **978 of 1,221 entries contradict it** |
+| task-8's "FF5 resamples at load time" | the author, on a prefix test |
+| task-6's "ADSR1 = `$FF` for all 64 programs" | verifier on extent; then the Lead's *correction of it* was itself wrong |
+| "the per-frame flush at `$0E20` writes KON" | verifier — `$4D` is `EON`, and the block is a mute |
+| task-3's "45 of 63 songs" | verifier — consistent, but the missing four were all-eight-failed |
+| The Lead's `$FA` base-add arithmetic | the Lead, then the verifier's controlled re-walk |
+| The verifier's own 39-failure walk | the verifier — its own revisit limit, `$F1` model and `$F9` offset |
+
+**And five hypotheses were tested and refuted by their own authors**, which is why the surviving claims are
+quotable: the tiling audit (worth 0.3%), the two-base significance, the 15-opcode null test's coverage, the
+`$FA`-dominance prediction (12 of 108), and the "one bug explains three symptoms" story.
+
+### 7.1 What the verification confirmed
+
+* **The driver decode has an identical SHA-256 across two independently written decoders** — 2,695
+  instructions, 5,659 code bytes. §3.3.
+* The `$192F` duration table and its address, **from the code that indexes it**, not from its values.
+* The slur key-off gate and the branch arithmetic (`$034F D0 03` → `$0354`), computed from the bytes.
+* The four-song `FA 35 19` count, by a four-encoding search.
+* The handler-table byte pairing (`handler = mem[$182C+2i] << 8 | mem[$182B+2i]`), 8 of 8, with all 46
+  handlers landing in `$0200`–`$18FF` under the correct pairing and **zero** under the wrong one.
+* The EON loader loop, 8 of 8 predictions, verified independently. §5.2.
+* The census's failure count, by an independent re-implementation agreeing **to the track** (324/104/108).
+* The duration-ladder difference, settled against **67 FF4 snapshots** searching for *both* sequences.
+* `static_addresses: 22864`, double-sourced from two unrelated methods.
+
+### 7.2 What is NOT endorsed — claims nobody has attacked
+
+This list exists so that nothing untested reads as tested. **Each of these is in this document on its
+author's evidence alone**, and an adversarial review has explicitly declined to endorse it:
+
+| claim | why it is unendorsed |
+|---|---|
+| ~~task-6's GAIN verdict~~ | **Attacked and corrected** — "GAIN is never written" was refuted; see §5.3. The ADSR conclusion survives on better evidence. |
+| `$D2`/`$D3` semantics and the fractional accumulator | Read from the handlers; not traced. |
+| The `$D2` → `0xA8` / `$D3` → `0xA9` FF7 mapping | Derived from the laws above, so it inherits their status. |
+| The 57-template count and the ROM FIR-table uniqueness | Counted, not attacked. |
+| task-8's revised sample-length finding and its negative ROM-song-table result | The negative is a search that found nothing; a second searcher might find it. |
+| task-7's envelopes beyond the `$1A00`/`$1A80` extent | Not audited. |
+| **All of task-4 (modulation measurement)** | The interpreter never produced a trace, so **the FF5 row of docs/32 is still empty.** |
+| The `$192F` note-span test (whether `durIndex` orders the ladder) | Needs a trace. Q-10. |
+| The `$18B5` voice-group table's indexing instruction | Not found. |
+| task-6's EON *mechanism sentence* as first written | Superseded by the loader-loop finding, which **is** verified. |
+
+**The GAIN row is kept in this table with its correction rather than deleted, because it makes the table's
+point: a claim can be closed by its own author, read as settled, and still be wrong.** That claim was
+enumerated across three routes and refuted by a one-line check of the fixtures that needed no driver code
+at all. **Keeping a claim on this list is what gives it a chance to be attacked** — promoting it to
+"settled" on the strength of an enumeration is how the error survived.
+
+**Two further caveats that apply to the whole document:**
+
+* **The census's effect totals are provisional** — no field separates failed-track bytes from clean ones,
+  so whether the 108 failed tracks are inside the 12,339 counts is undeterminable from the artefact. §5.4.
+* **The `12345` MCP port is single-client and this tree is shared.** A foreign `load_rom` silently replaces
+  the loaded media, which is how one early trace came to read a different song's registers. Any measurement
+  quoted here was taken with one launch and one load.
+
+### 7.3 The three claims this document most wants checked next
+
+1. **Q-10** — the duration ladder's ordering. It sits under every note length in the census, and the two
+   alternatives are now reduced to one live hypothesis.
+2. **Q-14** — noteIndex 12 as tie versus rest. The working conclusion rests on an argument (the alternative
+   breaks the engine), not a measurement.
+3. **Q-17** — where `$FA`/`$F9` actually land. The operand is relative for both; only the base is missing.
+
+All three, plus task-4 in full, need **one executing driver** — the SPC700 interpreter at
+`scratch/ff5/trace/`. That is the single blocking dependency of the whole round, and it is why the
+interpreter's own self-check (asserting the driver's loader-loop predictions, which hold in 66–68 of 68 real
+snapshots) matters more than any individual measurement it would produce.
+
+### 7.4 The reproducibility probes
+
+Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in
+`scratch/ff5/` (not committed — `scratch/` holds working notes, and the fixtures themselves are gitignored
+under D9):
+
+| probe | what it establishes |
+|---|---|
+| `probe_pc.py` | the PC-field layout, by testing candidate offsets against 61-of-68 agreement |
+| `probe_diff.py` | the per-byte ARAM variability map of §2.2, and the 22,864/42,672 split |
+| `probe_map.py` | the ARAM→ROM chunked copy map of §2.2 |
+| `probe_header3.py`, `probe_base.py` | the zero-page track pointers and the ROM-base test |
+| `probe_durtable.py`, `probe_f9.py` | the duration table at `$192F`; the `$F9`/`$FA` handlers |
+| `probe_adsr.py` | the `$1A00`/`$1A80` extents and the `ADSR1` uniformity |
+| `probe_eon.py`, `probe_eon2.py` | the `EON` writer search and the loader loop |
+| `probe_stinger.py`, `probe_ending.py` | the four-song `FA 35 19` context and its reachability |
+| `probe_spc.py`, `probe_spc2.py` | the DSP register census used in §5.2 |
+
+The driver task's own listing is `scratch/ff5/driver/ff5_driver.asm` (2,695 instructions) with
+`python scratch\ff5\driver\walk.py --verify` regenerating the decode hash, and the audit's verdict table is
+`scratch/ff5/audit/audit.md`.
+
+### 7.5 The Mesen 2 MCP interface, and the two silent traps in it
 
 The emulator used for live confirmation is the **Mesen2 MCP-enabled fork** at
 `C:\InfinityTester\SNES Version\mesen-mcp\bin\win-x64\Release\Mesen.exe`. It starts a native MCP server
@@ -1568,7 +1746,7 @@ calls `step_frame` — measured exactly (`frame_count` 3 → 14 on `step_frame(1
 emulator, because a trace is reproducible. **One caveat:** `step_frame` has a hard 1000 ms response
 timeout, so it must be called in chunks of roughly 30–50 frames (~1.5 ms per frame).
 
-### 7.2 Launch discipline
+### 7.6 Launch discipline
 
 Never launch through a `.cmd`/`.bat` file, and check for a Mark-of-the-Web stream before every launch:
 
@@ -1580,7 +1758,7 @@ The Mesen build above was checked and carries no `Zone.Identifier`, so it raises
 Run it as a managed background job so an unattended run cannot stall, and only ever kill your own
 process — a kill from a second process is indistinguishable from a crash.
 
-### 7.3 The reproducibility standard
+### 7.7 The reproducibility standard
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes that produced
 them live in `scratch/ff5/` (not committed — `scratch/` holds working notes, and the fixtures themselves
