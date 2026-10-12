@@ -581,6 +581,67 @@ int main() {
     }
     const akao::Sequence& seq = replaced.value;
 
+    // ---- AND A SONG WHOSE TRACKS LOOP AT DIFFERENT LENGTHS (the user's pedal hi-hat) ----
+    //
+    // FF4 loops each track by jumping back for ever (docs/24 section 2.1) and the tracks need NOT loop over
+    // the same span: Main Theme's melodic tracks loop 384..8832 (8448 ticks) while its percussion track's
+    // pattern is 48 ticks (384..432). One pass each - what every endless track used to get - left that track
+    // silent for 99% of the song, which is the user's "the pedal hihat plays the sequence but only plays it
+    // once when it loops throughout the entire song ... the note region for it stops prematurely at the top".
+    // The conversion now fills each endless track's `0xC9` operand with the repeats that fit the window every
+    // track shares, so this is the property: a track whose cycle is shorter than the widest window must
+    // carry `window / cycle` plays. Without the fill it carries 1 and this FAILS - which is the point.
+    {
+      int mainThemeIndex = -1;
+      for (const auto& song : snes::listSnesSongs(rom)) {
+        if (song.title == "Main Theme") mainThemeIndex = song.index;
+      }
+      AKSEQ_CHECK(mainThemeIndex >= 0);
+      if (mainThemeIndex >= 0) {
+        const auto converted = snes::decodeSnesSongToFf7(rom, mainThemeIndex, snes::SnesConvertOptions{});
+        AKSEQ_CHECK(converted.ok());
+        if (converted.ok()) {
+          std::int32_t widest = 0;
+          std::vector<std::int32_t> cycles(converted.value.tracks.size(), 0);
+          std::vector<int> counts(converted.value.tracks.size(), 1);
+          for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+            std::int32_t start = -1;
+            std::int32_t end = -1;
+            int operand = 1;
+            for (const auto& e : converted.value.tracks[t].events) {
+              if (e.opcode == 0xC8) start = e.tick;
+              if (e.opcode == 0xC9) {
+                end = e.tick;      // the LAST LoopUntil: an inner counted loop closes earlier
+                operand = e.operand;
+              }
+            }
+            if (start >= 0 && end > start) {
+              cycles[t] = end - start;
+              counts[t] = operand;
+              widest = std::max(widest, cycles[t]);
+            }
+          }
+          std::printf("  Main Theme per track (cycle ticks / plays):");
+          for (std::size_t t = 0; t < cycles.size(); ++t) {
+            std::printf(" t%zu=%d/%d", t + 1, cycles[t], counts[t]);
+          }
+          std::printf("   widest %d\n", widest);
+          int shortTracks = 0;
+          for (std::size_t t = 0; t < cycles.size(); ++t) {
+            if (cycles[t] <= 0) continue;
+            if (cycles[t] < widest) {
+              ++shortTracks;
+              AKSEQ_CHECK_EQ(counts[t], std::max(widest / cycles[t], 1));
+            } else {
+              AKSEQ_CHECK_EQ(counts[t], 1);
+            }
+          }
+          // NON-VACUITY: the song has to HAVE a short-cycle track, or the property above proves nothing.
+          AKSEQ_CHECK(shortTracks >= 1);
+        }
+      }
+    }
+
     std::set<int> emitted;
     for (const auto& track : seq.tracks) {
       for (const auto& e : track.events) {
