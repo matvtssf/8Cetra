@@ -734,20 +734,41 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   auto bytes = psf::serialize(toWrite, options);
   if (!bytes.ok()) return Result<ExportReport>{ExportReport{}, bytes.error};
 
-  std::ofstream out(outPath, std::ios::binary);
+  // A SELF-CONTAINED FILE MUST NOT BE CALLED `.minipsf`. A miniPSF is, by the format's own convention, a file
+  // that REQUIRES a `_lib` companion. This container has NONE — that is what `wantSelfContained` above is for:
+  // the bank lives inside the program so a library cannot put its own bank back over the rewritten one — and so
+  // a player that honours the convention goes looking for a library that will never come. That is the user's
+  // report in their words: *"PSF exportation for these FF123 songs don't seem to be working when I export to PSF
+  // and play in the psf spu app."* Measured on the exported file's tags: a stock FF7 file carries
+  // `_lib=Final Fantasy 7.psflib`, this export carries none, and the file was named `.minipsf`.
+  //
+  // FORCING THE SUFFIX IS THE HONEST FIX. The container is what it is; the name has to say so, rather than the
+  // writer quietly producing a library-dependent name for a library-free file. The rename is reported, not
+  // silent, because the file does not land where the user typed.
+  std::filesystem::path writePath = outPath;
+  std::string renameNote;
+  if (wantSelfContained && writePath.extension() == ".minipsf") {
+    const std::filesystem::path original = writePath;
+    writePath.replace_extension(".psf");
+    renameNote = "the sample bank was rewritten, so this file is SELF-CONTAINED (no `_lib`): it was written as " +
+                 writePath.filename().string() + " rather than " + original.filename().string() +
+                 ", because a .minipsf name promises a library this container does not have";
+  }
+
+  std::ofstream out(writePath, std::ios::binary);
   if (!out) {
     return Result<ExportReport>{ExportReport{},
-                                Error{Code::Io, "cannot write " + outPath.string()}};
+                                Error{Code::Io, "cannot write " + writePath.string()}};
   }
   out.write(reinterpret_cast<const char*>(bytes.value.data()),
             static_cast<std::streamsize>(bytes.value.size()));
   if (!out.good()) {
     return Result<ExportReport>{ExportReport{},
-                                Error{Code::Io, "write failed for " + outPath.string()}};
+                                Error{Code::Io, "write failed for " + writePath.string()}};
   }
 
   ExportReport report;
-  report.path = outPath;
+  report.path = writePath;
   report.bytesWritten = bytes.value.size();
   report.sequenceBytes = encoded.value.size();
   report.eventBytesFromModel = encodeReport.eventBytes;
@@ -758,6 +779,7 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   // says so in `Sequence::diagnostics`; losing them here is what let an export with no timing bytes at all
   // look successful, which is how the FF3 decay stayed broken behind a green test suite.
   if (toEncode != nullptr) report.layoutNotes = toEncode->diagnostics;
+  if (!renameNote.empty()) report.layoutNotes.push_back(renameNote);
   return Result<ExportReport>{report, Error{}};
 }
 
