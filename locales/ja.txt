@@ -601,6 +601,7 @@ io.filter.midi = MIDI ファイル
 io.filter.psf = MiniPSF ファイル
 io.filter.sf2 = SoundFont 2 バンク
 io.filter.snesRom = SNES ROM ファイル (*.sfc *.smc)
+io.filter.spc = SNES サウンドスナップショット (*.spc)
 io.filter.nesRom = NES ROM ファイル (*.nes)
 io.filter.wav = WAVE 音声
 io.title.exportManifest = 楽器マニフェストの書き出し

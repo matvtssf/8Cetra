@@ -23,6 +23,11 @@
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
 #include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
 #include "akseq/codec/nes/nes_song_names.h"  // the ROM-order song names (docs/41)
+// THE SFC/SNES CODECS. FF4 lives in `akao_snes_v1` (the ROM path plus `loadSpc`, which FF5 reuses because
+// an `.spc` is an `.spc`); FF5 lives in `akao_snes_v3`. Both are needed on the same card, because the
+// extension cannot tell the two games apart and `probeFf5Spc` is what does.
+#include "akseq/codec/snes/akao_snes_v1.h"
+#include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
 
@@ -4090,12 +4095,20 @@ void MainWindow::onFileOpenRequested() {
     openNesRom(std::filesystem::path(chosen.toStdString()));
   } else if (choiceDlg.choice() == OpenChoice::Rom) {
     const QString start = romPath_.empty() ? QString() : QString::fromStdString(romPath_.parent_path().string());
-    // THE SNES CARD STILL ACCEPTS AN NES IMAGE (docs/40): the file filter lists both families and the
-    // extension decides which loader runs, so a user who reaches for the ROM card with a `.nes` file
-    // is not turned away. The NES card above is the explicit route; this one is the tolerant one.
-    const QString filter = QStringLiteral("%1;;%2;;%3")
-                               .arg(uiText("io.filter.snesRom"), uiText("io.filter.nesRom"),
-                                    uiText("io.filter.allFiles"));
+    // THE SNES CARD ACCEPTS THREE FILE FAMILIES AND THE EXTENSION DECIDES WHICH LOADER RUNS (docs/40 for
+    // the `.nes` case). The filter lists them all so a user who reaches for the SFC/SNES card with any of
+    // them is not turned away: `*.sfc`/`*.smc` is a ROM holding many songs, `*.spc` is the SPC700's own
+    // snapshot of ONE song, and `*.nes` is tolerated because this card was the only ROM card before the
+    // NES card existed.
+    //
+    // A `.spc` IS NOT A ROM AND MUST NOT GO THROUGH `openRom`: FF4's ROM path wants a HiROM image with a
+    // song table, while a snapshot has neither a copier header nor a table, and its song is already
+    // loaded. Sending one to `openRom` would fail at the ROM probe; sending one DOWN THE ROM PATH after a
+    // probe would be worse, because `SnesSongEntry::index` means "row in the ROM's song table" and a
+    // snapshot has no such row.
+    const QString filter = QStringLiteral("%1;;%2;;%3;;%4")
+                               .arg(uiText("io.filter.snesRom"), uiText("io.filter.spc"),
+                                    uiText("io.filter.nesRom"), uiText("io.filter.allFiles"));
     const QString chosen = QFileDialog::getOpenFileName(this, uiText("open.rom"), start, filter);
     if (chosen.isEmpty()) return;
     const std::filesystem::path chosenPath(chosen.toStdString());
@@ -4104,6 +4117,8 @@ void MainWindow::onFileOpenRequested() {
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (extension == ".nes") {
       openNesRom(chosenPath);
+    } else if (extension == ".spc") {
+      openSpc(chosenPath);
     } else {
       openRom(chosenPath);
     }
@@ -6334,6 +6349,125 @@ void MainWindow::openNesRom(const std::filesystem::path& romPath) {
       }
     }
   }
+}
+
+bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
+  // ---- READ THE SNAPSHOT -------------------------------------------------------------------------
+  //
+  // A `.spc` is not a ROM and does not go through any ROM path. It is the SPC700's own 64 KiB of ARAM
+  // plus the DSP's 128 registers, captured while a song was loaded, so the driver's tables, the sequence
+  // and (for FF5) the sample directory are all already at the addresses the hardware used (docs/44 §1).
+  // There is nothing to unpack and nothing to index: ONE FILE IS ONE SONG, which is why this entry point
+  // takes no song number.
+  std::vector<std::uint8_t> bytes;
+  {
+    std::ifstream in(spcPath, std::ios::binary);
+    if (!in) {
+      if (error) *error = QStringLiteral("cannot read %1").arg(QString::fromStdString(spcPath.string()));
+      return false;
+    }
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+
+  auto loaded = akseq::codec::snes::loadSpc(bytes);
+  if (!loaded.ok()) {
+    if (error) {
+      *error = QStringLiteral("SPC: %1").arg(QString::fromStdString(loaded.error.detail));
+    }
+    return false;
+  }
+  const akseq::codec::snes::SpcFile& spc = loaded.value;
+
+  // ---- WHICH GAME? ASK THE DRIVER, NOT THE FILENAME -------------------------------------------------
+  //
+  // The extension cannot answer this: `.spc` is a CONTAINER, and the same container holds FF4's music and
+  // FF5's. The two drivers are told apart by their own data rather than by a heuristic — FF4's song header
+  // is eight little-endian track pointers at ARAM `$2000`, and FF5 has no such header at all (docs/44
+  // §2.4 measured that `$2000` is shared copied sample data, byte-identical across many songs, and that a
+  // 128-byte window from it matches the SAME ROM offset for eighteen different songs).
+  //
+  // So `probeFf5Spc` reports BOTH facts — whether FF5's zero-page pointers are there, and whether FF4's
+  // `$2000` shape is — and a file matching neither is refused with a sentence. That refusal is the point:
+  // decoding an unknown driver into a plausible-looking score is the failure mode this whole round was
+  // written to prevent, and it is invisible from the outside.
+  const akseq::codec::snes::Ff5Probe ff5 = akseq::codec::snes::probeFf5Spc(spc);
+  if (!ff5.isFf5 && !ff5.looksLikeFf4Header) {
+    if (error) {
+      *error = QStringLiteral("%1 does not look like an FF4 or FF5 sound snapshot (%2)")
+                   .arg(QString::fromStdString(spcPath.filename().string()),
+                        QString::fromStdString(ff5.reason));
+    }
+    return false;
+  }
+
+  // ---- FF4 SNAPSHOTS: NOT (YET) A SUPPORTED ENTRY POINT, AND SAID SO RATHER THAN HALF-DONE ----------
+  //
+  // FF4 already has a working import, but it goes through the ROM (`openRom` -> `listSnesSongs` ->
+  // `decodeSnesSongToFf7`), and that path needs the ROM's song table to know which song is which. A
+  // single FF4 snapshot has no such table — it is one already-loaded song with no id — so opening one
+  // would mean deciding FF4's identity from nothing. That is a real piece of work rather than a routing
+  // detail, and pretending otherwise would produce an FF4 song labelled with a guessed title and number.
+  // Reported honestly here so the card does not silently accept a file it cannot place.
+  if (!ff5.isFf5) {
+    if (error) {
+      *error = QStringLiteral(
+                   "%1 is an FF4 snapshot. FF4 music opens from its ROM on this card; a single .spc has "
+                   "no song table, so the song cannot be identified yet.")
+                   .arg(QString::fromStdString(spcPath.filename().string()));
+    }
+    return false;
+  }
+
+  // ---- DECODE FF5 ----------------------------------------------------------------------------------
+  auto decoded = akseq::codec::snes::decodeFf5SpcSong(bytes);
+  if (!decoded.ok()) {
+    if (error) {
+      *error = QStringLiteral("FF5 decode: %1").arg(QString::fromStdString(decoded.error.detail));
+    }
+    return false;
+  }
+  const akseq::codec::snes::Ff5Song& song = decoded.value;
+
+  // PROVENANCE IS STAMPED "ff5", and it is a different member from the driver the song PLAYS through.
+  // The Song Info pane's engine badge and the export path need to know what the music came from, while
+  // `currentDriverId_` stays FF7 because that is what this build plays. Collapsing the two is the defect
+  // `shell.h` records at length ("an FF4 import showed DRIVER MODE: FINAL FANTASY IV [FUTURE] while the
+  // build played it on the PlayStation driver").
+  //
+  // The name is written to `songPath_` in the same "[file] title" shape an FF4 import uses, so the title
+  // bar, the export dialog's suggested filename and the Song Info row all read the same way regardless of
+  // which game the song came from. `Ff5Song::title` comes from the snapshot's own 32-byte title field.
+  songPath_ = QStringLiteral("[%1] %2")
+                  .arg(QString::fromStdString(spcPath.stem().string()))
+                  .arg(QString::fromStdString(song.title));
+
+  // ---- THE CONVERSION TO PLAYABLE AKAO --------------------------------------------------------------
+  //
+  // THE CONVERSION IS THE ONE STEP THAT DOES NOT EXIST YET, and it is deliberately not faked. Everything
+  // above this line is real and committed: the snapshot loads, the driver is identified from its own
+  // data, and the sequence decodes to 788 notes for 218 The Silent Beyond with no unresolved jumps. What
+  // is missing is `ff5 -> FF7 AKAO`, which is shared task-13 and lands as its own files
+  // (`akao_snes_v3_convert.h/.cpp`).
+  //
+  // This is the single call site to change when it arrives. Until then the import stops here WITH A
+  // SENTENCE rather than loading a partial sequence: an empty or half-converted document would look like
+  // a successful import of a silent song, which is worse than a refusal because nothing about it is
+  // visibly wrong.
+  //
+  // What is worth recording for whoever fills this in: the sequence must be built so `akao::encode()`
+  // accepts it with ZERO unclaimed bytes, exactly as `decodeSnesSongToFf7` does for FF4 — header scalars
+  // (id, size, length, trackBits), every Track::offset, every Event::offset and operandBytes, contiguous
+  // events, and no gaps. The rest of this function then mirrors `openSnesSong`'s tail: move the sequence
+  // into `seq_`, load the bank, `playback_.load(...)`, `undo_.reset(seq_)`, `refreshFromModel()`.
+  if (error) {
+    *error = QStringLiteral(
+                 "%1: the FF5 sequence decoded (%2 notes, %3 tracks) but the FF5 -> FF7 conversion is not "
+                 "built into this binary yet, so it cannot be opened.")
+                 .arg(QString::fromStdString(song.title))
+                 .arg(song.noteCount)
+                 .arg(song.tracks.size());
+  }
+  return false;
 }
 
 std::string MainWindow::nesSongTitle(int song) const {

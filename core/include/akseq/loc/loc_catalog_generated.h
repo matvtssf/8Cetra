@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 568> kCatalog = {{
+inline constexpr std::array<Entry, 569> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -196,6 +196,7 @@ inline constexpr std::array<Entry, 568> kCatalog = {{
     {"io.filter.psf", "MiniPSF files", "MiniPSF ファイル"},
     {"io.filter.sf2", "SoundFont 2 banks", "SoundFont 2 バンク"},
     {"io.filter.snesRom", "SNES ROM files (*.sfc *.smc)", "SNES ROM ファイル (*.sfc *.smc)"},
+    {"io.filter.spc", "SNES sound snapshots (*.spc)", "SNES サウンドスナップショット (*.spc)"},
     {"io.filter.wav", "WAVE audio", "WAVE 音声"},
     {"io.manifest.export", "Manifest export", "マニフェスト書き出し"},
     {"io.midi.export", "MIDI export", "MIDI書き出し"},

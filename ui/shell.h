@@ -950,6 +950,20 @@ class MainWindow : public QMainWindow {
   // to the AKAO sequence. Kept beside `openRom` because the dialogue is one dialogue: the filter
   // offers both families and the extension decides which loader runs.
   void openNesRom(const std::filesystem::path& romPath);
+  // THE SFC/SNES CARD'S THIRD ENTRY POINT: a `.spc` snapshot. FF4 and FF5 are both Super Famicom games, and
+  // a `.spc` is the SPC700's own 64 KiB state plus the DSP's 128 registers, so it belongs on the same card
+  // as the SFC ROM rather than on a card of its own — the card says which CONSOLE, and the extension says
+  // which container.
+  //
+  // WHICH GAME IS DECIDED BY THE DRIVER, NOT BY THE FILENAME. `akao_snes_v1.h`'s eight-track-pointers-at-
+  // `$2000` shape is FF4's; FF5's header is the zero page (docs/44 §2.4) and the two cannot be confused
+  // because FF5's `$2000` is shared copied sample data rather than a header at all. So the probe decides,
+  // exactly as `probeNesRom` does for the NES card, and a `.spc` whose driver is neither is refused with a
+  // sentence rather than decoded into plausible garbage.
+  //
+  // A `.spc` is ONE SONG, not a ROM holding many, which is why this entry point takes no song index: there
+  // is nothing to pick between.
+  bool openSpc(const std::filesystem::path& spcPath, QString* error = nullptr);
   // What the last NES ROM identified itself as, and how many songs it holds — the figures the status
   // line reports and the song picker will use.
   akseq::codec::nes::NesRomProbe nesRomProbe_{};

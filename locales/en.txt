@@ -758,6 +758,7 @@ io.filter.midi = MIDI files
 io.filter.psf = MiniPSF files
 io.filter.sf2 = SoundFont 2 banks
 io.filter.snesRom = SNES ROM files (*.sfc *.smc)
+io.filter.spc = SNES sound snapshots (*.spc)
 io.filter.nesRom = NES ROM files (*.nes)
 io.filter.wav = WAVE audio
 io.title.exportManifest = Export instrument manifest
