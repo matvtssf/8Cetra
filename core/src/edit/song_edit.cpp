@@ -681,7 +681,16 @@ Result<ExportReport> exportSong(const std::filesystem::path& sourcePath, const S
   // sample bank, and a bank lives inside the merged program: an overlay that still names its `.psflib`
   // would have the library's own bank put back over it, which is the defect this exists to fix. So the
   // rewrite and the self-contained container are one request, not two.
-  const bool wantSelfContained = static_cast<bool>(rewriteImage) || outPath.extension() == ".psf";
+  // A PORTABLE FILE IS THE DEFAULT FOR BOTH NAMES. The user's report — *"PSF exportation for these FF123 songs
+  // don't seem to be working when I export to PSF and play in the psf spu app"* — is the OVERLAY case, and the
+  // reference player names it exactly: `library not found: ...\Final Fantasy 7.psflib / psf_start failed`. A
+  // mapped NES export is ~800 bytes that correctly names its library, so it plays only when the `.psflib` sits
+  // beside it, while a replaced one was already self-contained (354 KB) and played anywhere. Two names, two
+  // behaviours, one user expectation: the file should play. So `.minipsf` now asks for the same self-contained
+  // container as `.psf` whenever the source has a library to inline, and the rename note below explains what was
+  // written. The cost is size — ~500 KB instead of 1 KB — which is the right trade for a file the user carries.
+  const bool wantSelfContained = static_cast<bool>(rewriteImage) || outPath.extension() == ".psf" ||
+                                 outPath.extension() == ".minipsf";
   if (wantSelfContained && chain.value.size() < 2) {
     if (rewriteImage) {
       return Result<ExportReport>{
