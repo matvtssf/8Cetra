@@ -5443,3 +5443,77 @@ on the event count and on the third opcode.
 | `--selftest-reverb-bank` / `--selftest-snes-modal` | exit 0 with their real preconditions (`--rom FF4SNES\Final Fantasy IV (Japan).sfc`, `--snes-song 1 --replace-bank`); with a bare song they fail on "no ROM is open", identically in the pre-change binary |
 | stray processes | 0 `akseq-qt` left running |
 
+## 21. FF2 CHICOBO: THE TRACK NAMES WERE ALREADY RIGHT, AND THE LOOP PROBLEM IS THE PLAYER'S ONE WINDOW
+
+**Two reports, one round (2026-10-11):** *"the instrument names in the track pane in the sequencer view were
+not showing the NES instruments, they were showing the FF7 instruments ... the instrument list doesn't get
+purged and replaced"*, and *"FF2 Chocobo has a problem with the sequence looping in track 2 and 3. Is it
+misinterpreting a loop number in the mml? in our MML it only shows a ]1 so it only loops once, but I imagine
+the NES version does loop more than once."*
+
+### 21.1 The names: NOT REPRODUCED, and now pinned by a check that reproduces the ORDER
+
+Every surface I could look at shows the NES bank's own voices, in both binaries, for FF1, FF2 and FF3:
+
+| check | result |
+|---|---|
+| new `--nes-rom <rom> --selftest-nes-import` (loads FF7's Prelude, then re-imports the NES song through `openNesRomForCheck` — the FC/NES picker's own entry point) | song 3: `track 1 program=0 bank=pulse12 row=pulse12 PASS`, `track 2 program=16 bank=pulse25 row=pulse25 PASS`, `track 3 program=64 bank=triangle row=triangle PASS` |
+| the same check swept over FF2 songs 0/3/4/18/19/30 and FF1 songs 0/3 | every row names the NES voice; no FF7 name anywhere |
+| FF3 song 42 (five voices) | `pulse12`, `pulse25`, `triangle`, **`noise0`**, **`kick`** — the user's own rule, met |
+| `AKSEQ_INSTRUMENT_LIST_DUMP=1` on the NES import | `instrument list: 128 row(s), names from the loaded bank`, first rows `000 pulse12`, `016 pulse25`, `039 pulse50`, `064 triangle`, `080 noise0`, `096 kick` — and the same in the packaged `dist\8Cetra\8Cetra.exe` |
+| the pane itself, at full resolution (a downscaled read of the same screenshot first told me "Sine Wave Mid", which was WRONG) | `00 pulse12`, `01 pulse12` … `16 pulse25`: the bank's voices |
+
+The requirement behind the report — *"those names are not hardcoded, they should be following the live
+instrument that is playing in those tracks at all times"* — is implemented and was already: the row name is
+the bank's `articulationNames[programMap[programAtPlayhead(track)]]` (`pushTrackInstrumentNames`,
+`shell.cpp`), and `pushTrackInstrumentNames()` runs on every play tick (`shell.cpp:2254`), so a track
+renames itself as its instrument changes.
+
+**What is new is the reproduction of the ORDER.** Every NES check until now started a process with no song
+loaded, which cannot see "the previous song's list was not replaced". `--selftest-nes-import` loads another
+driver's song first and then the NES song, and compares the arrangement's own rows against the bank in use,
+including the row COUNT (a 13-entry list left over from a 13-track song is exactly what "not purged" looks
+like). It passes. If the user still sees FF7 names, the missing ingredient is the pane or the state, not the
+code path this check drives — a screenshot from that session is what would settle it.
+
+### 21.2 The loop: the ROM says the DECODER is right and the PLAYER is the problem
+
+`scratch/nes/ff2_song3_walk.py` walks FF2's own bank for one song and prints its control flow. **It must be
+pointed at the same image the application decodes** — the first version read the Japanese NSF while the app
+decoded the USA prototype, and the two have different tune tables, so it "proved" a 107-note Main Theme for
+a song the app reads as 30 notes. Found by its own bank signature: `ff2.nes` bank `$0D` at file `0x34010`.
+
+FF2 Chocobo (song 3) **in that ROM**, per channel:
+
+| channel | one cycle | ends with |
+|---|---|---|
+| 0 (square 1) | 30 notes, 270 ticks | `$FE 9F9A` → `LOOPS FOREVER`, cycle at `$9F9A` |
+| 1 (square 2) | **4 notes, 24 ticks** | `$FE 9FD4` → `LOOPS FOREVER` |
+| 2 (triangle) | **6 notes, 36 ticks** | `$FE 9FE2` → `LOOPS FOREVER` |
+
+The application's decoder reports **exactly** `30/270 4/24 6/36` (`AKSEQ_NES_TRACE=1`) — one cycle per
+channel, with `loops_forever` for all three. So:
+
+* **the `]1` is not a misinterpreting of a loop number.** `nes_to_akao` writes `0xC9 **operand 1**` for an
+  unbounded NES cycle deliberately (docs/39 §6.3: one pass plus the loop point, the transport repeats it),
+  and the MML prints that operand. The counted loops in the source (`$F8 2` and the `$FD` odd-pass break)
+  are unrolled into the body by the walk, so their counts are in the music, not in the `]1`.
+* **the decoding is right, and the defect is one window for all tracks.** The NES loops each channel
+  INDEPENDENTLY, so Chocobo's channels repeat every 270, 24 and 36 ticks. The player takes ONE song-level
+  window — `min(loopPoint)` to the end of the sequence (`player.cpp:457-511`) — and wraps the whole render
+  at it, so tracks 1 and 2 hold their 24/36-tick cycle once per 270-tick window instead of running at their
+  own rate. That is the user's "a problem with the sequence looping in track 2 and 3", audible.
+* a second, smaller gap: the exported PSF carries `C9 1` per track, so a real driver plays the body once
+  and falls through to `End`; only our own transport repeats it from `loopPoint`/`loopEnd`.
+
+**The fix is per-track loop windows in the player** (and, for export, a per-track infinite encoding such as
+an `0xEE` back-edge). That is not a one-line change: the render wraps a single frame range today
+(`player.cpp:2445-2447`), and the timeline/cue model is built for one loop. It needs its own round with
+rendered-audio verification, which is why it is written down here rather than rushed into this one.
+
+**The one thing that WAS plainly wrong is fixed:** the tally sentence for an unbounded loop said *"became a
+256-pass AKAO loop (0xC9 with operand 0)"* while the code writes operand **1**. The sentence is what a reader
+consults when the MML says `]1`, so it now states what the bytes do. `nes_to_akao`: 92 checks, 0 failures;
+`ninja -C build-ui` zero warnings; `ctest` 55/55.
+
+

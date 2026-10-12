@@ -6962,8 +6962,99 @@ std::vector<std::string> MainWindow::snesImportReport() const {
 // exactly what pressing "Apply Mapping" leaves behind after the first import, and then asks whether the
 // second import asks again. The modal cannot be exec()d from a script, so the mapping step records the ask
 // instead of showing the dialog (`snesMappingProbe_`), which is the fact under test.
-std::vector<std::string> MainWindow::snesMappingLatchReport() {
+// THE NES IMPORT AFTER ANOTHER ENGINE'S SONG — the order the user reported.
+//
+// WHY A NEW CHECK AND NOT AN EXISTING ONE: every headless NES import so far started a process with no song
+// loaded, so the pane's per-track names were built once, from the NES bank, and everything looked right.
+// The user's session had a song open (their words: "when an NES song is imported the instrument list
+// doesn't get purged and replaced before hand properly"), and a check that cannot reproduce the ORDER
+// cannot see the defect. This drives it: another driver's song first, then the NES ROM through
+// `openNesRomForCheck` — the same entry point the Open -> FC/NES picker uses — and then reads the
+// arrangement's own rows rather than a copy of the shell's intent.
+std::vector<std::string> MainWindow::nesImportSelfTest() {
   std::vector<std::string> out;
+  auto say = [&out](const char* fmt, auto... args) {
+    char buf[320];
+    std::snprintf(buf, sizeof(buf), fmt, args...);
+    out.push_back(buf);
+  };
+
+  if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
+    out.push_back("nes import: FAIL - no NES ROM is open, so nothing could be measured (pass --nes-rom)");
+    return out;
+  }
+  const std::filesystem::path romPath = romPath_;
+  const int songIndex = activeNesSongIndex_;
+
+  // 1. A SONG FROM ANOTHER ENGINE, so the per-track state has something to be stale WITH. The same host
+  // resolution `openNesSong` uses for its placeholder image, so a session with a `--folder` set works too.
+  std::filesystem::path other = songFolder_.empty()
+                                    ? std::filesystem::path()
+                                    : (songFolder_ / "101 The Prelude.minipsf");
+  if (!std::filesystem::exists(other)) other = "FF7PSF/101 The Prelude.minipsf";
+  QString error;
+  const bool otherLoaded = std::filesystem::exists(other) &&
+                           openSong(QString::fromStdString(other.string()), &error);
+  const std::size_t namesBefore =
+      arrangement_ == nullptr ? 0 : arrangement_->instrumentNames().size();
+  say("nes import: previous song %s (%s: %zu track(s), %zu row name(s))",
+      otherLoaded ? "loaded" : "NOT loaded", other.filename().string().c_str(), seq_.tracks.size(),
+      namesBefore);
+
+  // 2. THE NES SONG AGAIN, through the user's own path.
+  if (!openNesRomForCheck(romPath, songIndex, &error)) {
+    say("nes import: FAIL - the re-import refused: %s", error.toStdString().c_str());
+    return out;
+  }
+  say("nes import: re-imported song %d of the ROM -> %s, %zu track(s)", songIndex,
+      nesSongTitle(songIndex).c_str(), seq_.tracks.size());
+
+  // 3. EVERY ROW MUST NAME THE BANK IN USE. `instrumentNameReport` is the arrangement's own view of what
+  // it draws, and the row count is checked first because a list left over from a 13-track song is exactly
+  // what "not purged and replaced" looks like.
+  bool ok = true;
+  if (arrangement_ == nullptr) {
+    out.push_back("nes import: FAIL - the arrangement does not exist, so no row could be read");
+    return out;
+  }
+  const std::vector<std::string>& names = arrangement_->instrumentNames();
+  say("nes import: the pane now holds %zu row name(s) for %zu track(s)", names.size(),
+      seq_.tracks.size());
+  if (names.size() != seq_.tracks.size()) {
+    ok = false;
+    say("nes import: FAIL - the row list is %zu entries for %zu tracks: the previous song's list is still "
+        "there",
+        names.size(), seq_.tracks.size());
+  }
+  if (!playback_.bankWasOverridden()) {
+    ok = false;
+    say("nes import: FAIL - the player is not holding a replaced bank, so a name cannot be the NES bank's");
+  }
+  const std::shared_ptr<const akseq::play::AkaoBank>& bank = playback_.sharedBank();
+  for (std::size_t i = 0; i < seq_.tracks.size(); ++i) {
+    const int program = programAtPlayhead(i);
+    std::string expected;
+    if (bank != nullptr && program >= 0 &&
+        static_cast<std::size_t>(program) < bank->programMap.size()) {
+      const std::int32_t articulation = bank->programMap[static_cast<std::size_t>(program)];
+      if (articulation >= 0 &&
+          static_cast<std::size_t>(articulation) < bank->articulationNames.size()) {
+        expected = bank->articulationNames[static_cast<std::size_t>(articulation)];
+      }
+    }
+    const std::string actual = i < names.size() ? names[i] : std::string();
+    const bool rowOk = !expected.empty() && actual == expected;
+    if (!rowOk) ok = false;
+    say("nes import: track %zu program=%d bank=%s row=%s %s", i + 1, program,
+        expected.empty() ? "(none)" : expected.c_str(), actual.empty() ? "(none)" : actual.c_str(),
+        rowOk ? "PASS" : "FAIL");
+  }
+  say("nes import: %s", ok ? "PASS - every row names the bank in use"
+                           : "FAIL - a row does not name the bank in use");
+  return out;
+}
+
+std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std::string> out;
   if (snesSongs_.empty()) {
     out.push_back("mapping latch check: FAIL - no ROM is open, so nothing could be measured");
     return out;

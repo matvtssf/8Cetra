@@ -111,6 +111,15 @@ int main(int argc, char** argv) {
       QStringLiteral("With --rom, import two songs and check the mapping modal is asked for each, then "
                      "exit."));
   parser.addOption(snesModalOption);
+  // THE NES IMPORT'S OWN CROSS-ENGINE CHECK. The user's report is about the ORDER — a song was already
+  // loaded when the NES ROM was imported — so this loads another driver's song first and then re-imports
+  // the NES song through the same entry point the FC/NES picker uses, and compares the track rows against
+  // the bank in use. A single fresh import cannot reproduce it.
+  QCommandLineOption nesImportOption(
+      QStringLiteral("selftest-nes-import"),
+      QStringLiteral("With --nes-rom, load another driver's song, re-import the NES song, check the track "
+                     "rows name the NES bank, then exit."));
+  parser.addOption(nesImportOption);
   QCommandLineOption playOption(QStringLiteral("play"),
                                 QStringLiteral("Start playback immediately (for a headless check)."));
   parser.addOption(playOption);
@@ -276,6 +285,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("mml-spans")) ||
                         parser.isSet(QStringLiteral("selftest-reverb-bank")) ||
                         parser.isSet(QStringLiteral("selftest-snes-modal")) ||
+                        parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
@@ -721,6 +731,21 @@ int main(int argc, char** argv) {
         std::printf("  %s\n", line.c_str());
       }
       std::printf("snes modal self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // THE NES IMPORT AFTER ANOTHER ENGINE'S SONG. Runs after the `--nes-rom` import above, which is what
+  // gives it a ROM to re-import from.
+  if (parser.isSet(nesImportOption)) {
+    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.nesImportSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("nes import self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

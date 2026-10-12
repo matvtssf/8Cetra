@@ -542,8 +542,17 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         track.loopEnd = static_cast<std::uint32_t>(track.events.size() - 1);
         ++tally.loopUntils;
         ++tally.infiniteLoopsAs256;
+        // THE SENTENCE AND THE BYTE SAID DIFFERENT THINGS, and the sentence was the wrong one. It read
+        // "became a 256-pass AKAO loop (0xC9 with operand 0)" while the line above writes operand **1**:
+        // the two designs were tried, the 256-pass one was measured and rejected (the paragraph above),
+        // and only the message kept the old wording. It mattered because this is what a reader consults
+        // when the MML says `]1` and the source loops forever — the user's own question on FF2's Chocobo
+        // ("is it misinterpreting a loop number in the mml?"). The answer is in the bytes: one pass, and
+        // the play count the transport repeats it with is `loopPoint`/`loopEnd`, not the operand.
         tally.losses.push_back(
-            "an unbounded NES loop became a 256-pass AKAO loop (0xC9 with operand 0)");
+            "an unbounded NES loop is written as ONE pass (0xC9 operand 1) with the loop point and end "
+            "recorded, so the transport repeats it; a real driver would play the body once and fall "
+            "through to End, which is the AKAO encoding docs/39 6.3 prescribes");
         continue;
       }
       if (event.category == Category::Loop && mnemonic == "LoopBreak") {

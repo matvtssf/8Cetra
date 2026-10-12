@@ -465,6 +465,12 @@ class MainWindow : public QMainWindow {
   // exec()d from a script, so the probe records the ask instead of showing the dialog - which is exactly
   // the fact under test. Two asks for two imports and no leaked mapping is the pass.
   [[nodiscard]] std::vector<std::string> snesMappingLatchReport();
+  // THE NES IMPORT ACROSS TWO ENGINES. The user's report — "when an NES song is imported the instrument
+  // list doesn't get purged and replaced before hand properly" — is about the ORDER of two loads, so this
+  // loads a song from another driver first and then re-imports the NES song through the same entry point
+  // the FC/NES picker uses. A single fresh import cannot reproduce it, which is why the existing fresh-load
+  // checks were all green while the pane showed FF7 names. Needs `--nes-rom`.
+  [[nodiscard]] std::vector<std::string> nesImportSelfTest();
   // THE BANK MUST SURVIVE AN EDIT. The user's report: "when replacing soundbank, the music plays back,
   // but the sample banks all disappear if I change the reverb mode in the Song Info tab". A reverb change
   // is a model change, and `applyModelChange` rebuilds the Player - which re-read the FF7 bank out of the
