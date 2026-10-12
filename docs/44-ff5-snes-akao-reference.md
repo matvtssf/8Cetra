@@ -2596,6 +2596,38 @@ FF4 included, so a rendered loop has not been heard here. The flags, the lengths
 measured; the sound is not.
 
 
+### 7.3e The tempo scale is not the timer target -- measured
+
+**[V] The driver writes timer-0 target $24 for its main path and $40 for one section.** Scanning the
+driver's own ARAM for timer-target writes gives exactly three occurrences:
+
+```
+$024D: 8F 24 FA    MOV $FA,#$24      <- the value the tempo law was derived from
+$0250: 8F 80 FB    MOV $FB,#$80
+$0DB2: 8F 40 FA    MOV $FA,#$40      <- a second target
+$0DC1: 8F 24 FA    MOV $FA,#$24
+```
+
+Two distinct targets: **$24 (36.36 Hz)** and **$40 (41.67 Hz)**. So the header's $24 is CONFIRMED rather
+than mistaken, and the second target is only 1.15x faster -- it cannot account for the "factor of about
+four" the tempo law has always carried. **The scale fault is somewhere else.**
+
+Encoding note, because this project derived two wrong SPC700 operand-size tables by getting it backwards:
+`MOV $FA,#imm` assembles as `8F imm FA` -- immediate FIRST, then the register address.
+
+**[V] Three candidate causes are now eliminated**, each by measurement rather than argument: the law's
+SHAPE is proportional and monotone and matches the reference implementation term for term; the timer TARGET
+is measured above; and the PERIOD ENCODING was a separate real fault, fixed, where the period was written
+with `ff7PeriodForBpm` and read with `bpmForPeriod`. **Those two are not inverses** -- the writer has
+neither `ppqn` nor `65536` in it -- so a correct BPM was encoded as a period the reader misread.
+
+**[?] What remains is a units question**: how many timer ticks the driver counts per beat. Every constant
+in the chain has now been checked against the driver or the reference, so this needs a measurement (the
+note timing observed on hardware, or the note-length table's own unit confirmed) rather than more
+arithmetic. No corrective constant has been applied: a "factor of about four" chosen to make the numbers
+look right would be invisible afterwards, with every song reading plausibly and nothing recording that the
+scale was invented.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in
