@@ -115,6 +115,8 @@ struct NesTargetTally {
   // LEVEL CHANGES DROPPED BECAUSE A NOTE STARTS ON THE SAME TICK: the attack supersedes them, and leaving them in
   // was what made every computed level inaudible (docs/11 44.16).
   int expressionCancelledByAttack = 0;
+  // TICKS WHOSE EXPRESSION EVENTS HAD TO BE REORDERED so the attack precedes the decay tail (docs/11 44.16).
+  int expressionTicksReordered = 0;
   int programChanges = 0;
   // HOW MANY PROGRAM CHANGES WERE MAPPED onto the output driver's bank rather than left as the NES bank's own
   // numbers. Zero is replace mode; a mapped import reports its volume here so "did the mapper do anything" is

@@ -51,6 +51,10 @@ constexpr std::uint8_t kOpExpressionFade = 0xA9;
 constexpr std::uint8_t kOpNoiseOff = 0xC5;
 constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
+constexpr std::uint8_t kOpVibrato = 0xB4;
+constexpr std::uint8_t kOpVibratoDepth = 0xB5;
+constexpr std::uint8_t kOpVibratoOff = 0xB6;
+constexpr double kAkaoVibratoRate1Hz = 6.25;
 constexpr std::uint8_t kOpSlurOn = 0xCC;
 constexpr std::uint8_t kOpSlurOff = 0xCD;
 // LEGATO, NOT SLUR — the switch this codec opens every NES track with when the target has it. See
@@ -327,11 +331,18 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     } else {
       track.events.push_back(controlEvent(kOpSlurOff, "SlurOff", 0, 0, 0));
     }
+    akseq::codec::akao::VibratoShape currentVibrato{};
+    bool hasCurrentVibrato = false;
     // The mode's own closing byte, at the tick the track reaches: LegatoOff when the target was asked
     // for legato, SlurOff when it was not. A driver register is per track, so this is ceremony — but a
     // reader of the stream should not have to know that, and now it lands BEFORE the terminator (see
     // the End branch) instead of after it.
-    const auto closeMode = [&track, &options](std::int32_t at) {
+    const auto closeMode = [&track, &options, &hasCurrentVibrato, &tally](std::int32_t at) {
+      if (hasCurrentVibrato) {
+        track.events.push_back(controlEvent(kOpVibratoOff, "VibratoOff", at, 0, 0));
+        hasCurrentVibrato = false;
+        ++tally.vibratoOffs;
+      }
       track.events.push_back(options.legatoMode ? controlEvent(kOpLegatoOff, "LegatoOff", at, 0, 0)
                                                 : controlEvent(kOpSlurOff, "SlurOff", at, 0, 0));
     };
@@ -482,6 +493,13 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         //
         // The volume changes do not need the split: they are emitted at their own ticks as `0xA3 Volume`
         // control events, and a control event arriving while a note still sounds applies to that voice.
+        if (hasCurrentVibrato && currentVibrato.amplitude > 0) {
+          const int depth = nesPitchDepthForNote(key, currentVibrato.amplitude);
+          if (depth > 0) {
+            track.events.push_back(controlEvent(kOpVibratoDepth, "VibratoDepth", tick, depth, 1,
+                                                static_cast<std::uint8_t>(depth)));
+          }
+        }
         emitSpan(track.events, tick, span, pitchClass, key, false, tally);
         tick += span;
         continue;
@@ -598,6 +616,28 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, targetProgram, 1,
                                             static_cast<std::uint8_t>(targetProgram)));
         ++tally.programChanges;
+
+        if (event.hasVibrato) {
+          int code = 1;
+          if (event.vibrato.rateHz > 0.0) {
+            code = std::clamp(static_cast<int>(std::round(kAkaoVibratoRate1Hz / event.vibrato.rateHz)), 1, 20);
+            const double error = std::fabs(kAkaoVibratoRate1Hz / code - event.vibrato.rateHz) / event.vibrato.rateHz * 100.0;
+            tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
+          }
+          const int delay = std::clamp(event.vibrato.delayTicks, 0, 255);
+          constexpr std::uint8_t kShapeSquare = 1u;
+          track.events.push_back(controlEvent(kOpVibrato, "Vibrato", tick, delay, 3,
+                                              static_cast<std::uint8_t>(delay),
+                                              static_cast<std::uint8_t>(code),
+                                              kShapeSquare));
+          currentVibrato = event.vibrato;
+          hasCurrentVibrato = true;
+          ++tally.vibratoArms;
+        } else if (hasCurrentVibrato) {
+          track.events.push_back(controlEvent(kOpVibratoOff, "VibratoOff", tick, 0, 0));
+          hasCurrentVibrato = false;
+          ++tally.vibratoOffs;
+        }
         continue;
       }
       if (mnemonic == "NoiseOn") {
@@ -905,23 +945,55 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       depth.operand = kReverbDepthValue;
       track.events.insert(track.events.begin() + 1, depth);
       ++tally.reverbTracks;
-    }    target.diagnostics.push_back(
+    }
+    target.diagnostics.push_back(
         "reverb is switched on for every track (" + std::to_string(tally.reverbTracks) +
         " track(s)), which is what the user asked for on a FF123 import");
   }
 
-  // THE SAME-TICK CANCELLATION IS MEASURED BUT NOT FIXED HERE. 44.16 records it exactly: on the tick a note
-  // starts, our stream carries the previous note's decay tail immediately followed by the attack level
+  // THE SAME-TICK PAIR IS REORDERED, NOT DELETED. 44.16 measured the defect: on the tick a note starts, the stream
+  // carried the previous note's decay tail and then the attack level, one event later -
   //
-  //     A9 tick 4  length 4  target 118      (the tail)
-  //     A9 tick 4  length 1  target 127      (the attack, one event later)
+  //     A9 tick 4  length 4  target 118      the tail
+  //     A9 tick 4  length 1  target 127      the attack
   //
-  // so the level is back at maximum before the decay can be heard - which is why the SPU trace's ENVX is only ever
-  // 32767 and the model's 17.4 dB sweep renders as +2.1 dB. The obvious repair, DROPPING the cancelled events,
-  // was written and then reverted: it shifts every event offset after it and breaks 19 index-pinned assertions,
-  // and the rendered audio barely moved (rms 1675.1 -> 1648.6). The repair that keeps the stream's shape is to
-  // REORDER the same-tick pair (attack before tail) rather than delete either, and it needs those assertions
-  // examined on their own terms rather than patched wholesale. See docs/11 44.16.
+  // - so the level was back at maximum before the decay could sound, the driver's envelope never left full scale
+  // (the SPU trace's ENVX is only ever 32767), and the model's 17.4 dB per-note sweep rendered as +2.1 dB.
+  //
+  // The first repair tried was to DROP the cancelled events; it shifted every offset after each deletion, broke 19
+  // index-pinned assertions, and barely moved the audio (rms 1675.1 -> 1648.6). This one rewrites the same SLOTS in
+  // DESCENDING order of target, so the attack comes first and the decay steps follow it: the event count and every
+  // offset are unchanged, and the curve the model asked for is the curve the driver applies.
+  for (akseq::codec::akao::Track& track : target.tracks) {
+    std::size_t i = 0;
+    while (i < track.events.size()) {
+      const std::int32_t tick = track.events[i].tick;
+      std::size_t j = i;
+      std::vector<std::size_t> slots;
+      while (j < track.events.size() && track.events[j].tick == tick) {
+        const Event& event = track.events[j];
+        if (event.category == Category::Control && event.mnemonic != nullptr) {
+          const std::string_view name(event.mnemonic);
+          if (name == "Expression" || name == "ExpressionFade") slots.push_back(j);
+        }
+        ++j;
+      }
+      if (slots.size() > 1) {
+        std::vector<Event> picked;
+        picked.reserve(slots.size());
+        for (const std::size_t slot : slots) picked.push_back(track.events[slot]);
+        std::stable_sort(picked.begin(), picked.end(),
+                         [](const Event& a, const Event& b) { return a.operand > b.operand; });
+        bool changed = false;
+        for (std::size_t k = 0; k < slots.size(); ++k) {
+          if (track.events[slots[k]].operand != picked[k].operand) changed = true;
+          track.events[slots[k]] = picked[k];
+        }
+        if (changed) ++tally.expressionTicksReordered;
+      }
+      i = j;
+    }
+  }
 
   return out;
 }
