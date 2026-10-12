@@ -5571,6 +5571,64 @@ Two things follow, and they are the whole of the remaining work:
    path rather than in the abstract: the same export produced `count 1` on Chocobo's tracks 2/3 before this
    change and `count 4` after it. `nes_to_akao`: 98 checks, 0 failures; `ctest` 55/55; zero warnings.
 
+## 22. THE ROWS CHANGED WHEN YOU PRESSED PLAY, AND THE DIVIDER WAS BEING REWRITTEN BY THREE HANDS
+
+**Two reports, one root cause each, both found by looking rather than by reading a report** (2026-10-11).
+
+### 22.1 Imported instrument names survived loading and died at playback
+
+The user: *"I imported FF4's main theme, clicked replace and it did show the FF4 instrument manifest. Then it
+hit play. And poof, it turned into FF7's."* Then: *"FF1's isn't working"* — and then, correctly taking back
+their own assumption, *"my mistake"*: **both** were broken, identically.
+
+`programAtPlayhead` asked the **Player** first whenever a transport existed (`soundingProgramOfTrack`), and
+scanned the score's own `0xA1` only when there was no player. Those two are in different spaces:
+
+| track | at load (score `0xA1`) | during playback (Player) | manifest for that number |
+|---|---|---|---|
+| FF4 Main Theme, track 4 | FF4 sample id **4** → `strings` | FF7 program **42** | FF7 catalogue: `Sine Wave Mid` |
+| NES FF1, track 3 | NES channel program → `triangle` | wrong number → bank lookup misses | FF7 catalogue |
+
+So every import's rows were named out of the FF7 catalogue the moment the transport ran, and the manifests
+the imports bring - `FF4SNES/names.json` by sample id, the NES bank by its own program map - were missed
+entirely. Loading had no player, which is why the first screenshot in this whole session looked clean.
+
+**Fix:** the score's `0xA1` at the playhead wins; the Player is the fallback for a track whose `0xA1` has not
+been reached yet. Verified with the transport running, in **both** binaries: FF4 replace = `strings` / `hsnare`
+/ `phh` (352 programs resolved from the score, 0 from the player), mapped = `strings` / `snare` / `Chh`, FF1 =
+`pulse25` / `pulse12` / `triangle`, FF3 song 42 = `pulse25` / `pulse25` / `triangle` / `noise4` / `kick`.
+`AKSEQ_NAMES_TRACE=1` now prints each program's source permanently, because this defect was invisible in the
+report that had been trusted: the report said `trackName ... name=phh` while the pane drew something else only
+because the pane was **collapsed** (§22.2).
+
+### 22.2 The divider had three writers, and the guard was on the wrong one
+
+The user: *"your screenshots just proved another bug, that the application isn't persisting with the divider
+settings"*, then *"the divider is too high so you can't see the track list"*. Both were true, and they are the
+reason §22.1 could hide: with `dividerPercent=5` the arrangement is its header and no rows.
+
+1. **No floor.** The rack had a pixel floor (74); the arrangement had none, and 5% of a 1600-px split is 80 px.
+   Fixed with `kMinArrangementHeightPx = 132` in `settings.h`, enforced as the widget's minimum, against the
+   stored percentage, and with the pane non-collapsible.
+2. **The handlers were guarded, the writer was not.** Two rounds went into the `splitterMoved` handler
+   (non-zero sizes, then a mouse-button gate). `AKSEQ_SPLIT_TRACE=1` then showed the handler recording *nothing*
+   in the runs that kept resetting the file - because the writer was `saveViewSettings`, which re-derived the
+   percentages from `verticalSplit_->sizes()` on every save. At exit the panes are mid-teardown, the clamp turns
+   that into `kMinDividerPercent`, and out goes 5. It now writes `storedDividerPercent_` /
+   `storedDividerPercentRack_` - the drag's numbers, loaded from the file and updated only while a handle is
+   being dragged - falling back to the live sizes only when nothing was ever stored.
+
+Verified: file set to `25/12`, then a FF4 `--play --rail 3` run, a plain run, and a NES `--play` run - the file
+reads `25/12` after all three, where any one of them wrote `5/5` before. **Not verified:** that a real mouse
+drag is written back; a drag cannot be driven headlessly, so that path is argued from the code and the user
+dragging a handle and restarting is what closes it.
+
+**The lesson worth keeping:** three times this round the fix was applied where the code *looked* wrong rather
+than where the value was actually written, and each time the symptom came back with a new explanation. A trace
+at the point of the write (`AKSEQ_SPLIT_TRACE`, `AKSEQ_NAMES_TRACE`) is what ended it - the reports were right
+and the code reading was wrong.
+
+
 
 
 
