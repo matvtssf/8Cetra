@@ -5,27 +5,23 @@
 #include "akseq/loc/loc.h"
 
 #include <QFont>
-#include <QFontMetrics>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
-#include <QKeyEvent>
 #include <QLabel>
-#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
-#include <QScreen>
 #include <QScrollArea>
 #include <QSizePolicy>
 #include <QVBoxLayout>
 
+// The QFontMetrics / QKeyEvent / QMouseEvent / QScreen / <functional> / <utility> / <vector> includes that
+// used to sit here were for the driver dropdown and its pop-up menu, both of which are gone: the choice is
+// a modal the shell owns now, and the row is a label and a button.
 #include <algorithm>
-#include <functional>
 #include <string>
 #include <string_view>
-#include <utility>
-#include <vector>
 
 namespace akseq::ui {
 
@@ -35,7 +31,6 @@ QColor positive(const Theme& theme) { return theme.effectVibrato; }
 QColor caution(const Theme& theme) { return theme.effectVelocity; }
 
 constexpr int kMeterHeight = 16;
-constexpr int kMenuInset = 2;
 
 QString formatTime(double seconds) {
   const long long total = static_cast<long long>(seconds <= 0.0 ? 0.0 : seconds + 0.5);
@@ -175,196 +170,6 @@ class SongPanel::AramMeter : public QWidget {
 };
 
 // ===============================================================================================
-// DriverDropDown — Styled interactive dropdown matching modern web design.
-// ===============================================================================================
-class SongPanel::DriverDropDown : public QWidget {
- public:
-  explicit DriverDropDown(const Theme& theme, QWidget* parent = nullptr)
-      : QWidget(parent), theme_(theme) {
-    setMinimumHeight(30);
-    setMinimumWidth(260);
-    setFocusPolicy(Qt::StrongFocus);
-    setCursor(Qt::PointingHandCursor);
-    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-  }
-
-  std::function<void()> onOpen;
-
-  void setTheme(const Theme& theme) {
-    theme_ = theme;
-    update();
-  }
-
-  void setValue(const QString& text, bool currentDriver) {
-    value_ = text;
-    currentDriver_ = currentDriver;
-    update();
-  }
-
- protected:
-  void paintEvent(QPaintEvent*) override {
-    QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    const QRectF box = rect();
-    const qreal radius = 2.0;
-
-    QPainterPath path;
-    path.addRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
-
-    painter.fillPath(path, hasFocus() ? theme_.controlBgHover : theme_.panelAltBg);
-    painter.setPen(hasFocus() ? caution(theme_) : (hovered_ ? theme_.accent : theme_.border));
-    painter.drawPath(path);
-
-    painter.setFont(font());
-    painter.setPen(currentDriver_ ? positive(theme_) : caution(theme_));
-    const QRectF textRect = box.adjusted(12, 0, -28, 0);
-    painter.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, value_);
-
-    // Chevron arrow
-    const qreal cx = box.right() - 14;
-    const qreal cy = box.center().y();
-    QPolygonF arrow;
-    arrow << QPointF(cx - 4, cy - 2) << QPointF(cx + 4, cy - 2) << QPointF(cx, cy + 3);
-    painter.setBrush(theme_.textDim);
-    painter.setPen(Qt::NoPen);
-    painter.drawPolygon(arrow);
-  }
-
-  void enterEvent(QEnterEvent*) override {
-    hovered_ = true;
-    update();
-  }
-
-  void leaveEvent(QEvent*) override {
-    hovered_ = false;
-    update();
-  }
-
-  void mousePressEvent(QMouseEvent* event) override {
-    if (event->button() == Qt::LeftButton && onOpen) {
-      onOpen();
-    }
-  }
-
-  void keyPressEvent(QKeyEvent* event) override {
-    if ((event->key() == Qt::Key_Space || event->key() == Qt::Key_Return ||
-         event->key() == Qt::Key_Down) &&
-        onOpen) {
-      onOpen();
-      return;
-    }
-    QWidget::keyPressEvent(event);
-  }
-
- private:
-  Theme theme_;
-  QString value_;
-  bool currentDriver_ = false;
-  bool hovered_ = false;
-};
-
-// ===============================================================================================
-// DriverMenu — Pop-up menu for choosing target driver.
-// ===============================================================================================
-class SongPanel::DriverMenu : public QWidget {
- public:
-  struct Item {
-    QString text;
-    QString id;
-    bool buildPlays = false;
-    bool songOn = false;
-  };
-
-  DriverMenu(const Theme& theme, std::vector<Item> items, QWidget* parent = nullptr)
-      : QWidget(parent, Qt::Popup | Qt::FramelessWindowHint),
-        theme_(theme),
-        items_(std::move(items)) {
-    setAttribute(Qt::WA_DeleteOnClose);
-    setFocusPolicy(Qt::StrongFocus);
-    setMouseTracking(true);
-
-    QFontMetrics fm(theme_.uiFont());
-    int maxTextWidth = 0;
-    for (const Item& it : items_) {
-      maxTextWidth = std::max(maxTextWidth, fm.horizontalAdvance(it.text));
-    }
-    const int w = maxTextWidth + 36;
-    const int h = static_cast<int>(items_.size()) * 26 + kMenuInset * 2;
-    resize(std::max(w, 240), h);
-  }
-
-  std::function<void(const QString& id)> onPicked;
-
- protected:
-  void paintEvent(QPaintEvent*) override {
-    QPainter painter(this);
-    const QRect box = rect();
-    painter.fillRect(box, theme_.panelBg);
-    painter.setPen(theme_.borderStrong);
-    painter.drawRect(box.adjusted(0, 0, -1, -1));
-
-    painter.setFont(theme_.uiFont());
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-      const QRect row(kMenuInset, kMenuInset + i * 26, width() - kMenuInset * 2, 26);
-      if (i == hover_) {
-        painter.fillRect(row, theme_.controlBgHover);
-      }
-      painter.setPen(items_[i].buildPlays ? positive(theme_) : caution(theme_));
-      painter.drawText(row.adjusted(12, 0, -12, 0), Qt::AlignLeft | Qt::AlignVCenter, items_[i].text);
-    }
-  }
-
-  void mouseMoveEvent(QMouseEvent* event) override {
-    const int row = (event->pos().y() - kMenuInset) / 26;
-    const int next = (row >= 0 && row < static_cast<int>(items_.size())) ? row : -1;
-    if (next != hover_) {
-      hover_ = next;
-      update();
-    }
-  }
-
-  void mousePressEvent(QMouseEvent* event) override {
-    if (event->button() == Qt::LeftButton && hover_ >= 0 &&
-        hover_ < static_cast<int>(items_.size())) {
-      pick(hover_);
-    }
-  }
-
-  void keyPressEvent(QKeyEvent* event) override {
-    switch (event->key()) {
-      case Qt::Key_Up:
-        hover_ = hover_ <= 0 ? static_cast<int>(items_.size()) - 1 : hover_ - 1;
-        update();
-        break;
-      case Qt::Key_Down:
-        hover_ = (hover_ + 1) % static_cast<int>(items_.size());
-        update();
-        break;
-      case Qt::Key_Return:
-      case Qt::Key_Space:
-        if (hover_ >= 0 && hover_ < static_cast<int>(items_.size())) pick(hover_);
-        break;
-      case Qt::Key_Escape:
-        close();
-        break;
-      default:
-        QWidget::keyPressEvent(event);
-    }
-  }
-
- private:
-  void pick(int index) {
-    const QString id = items_[index].id;
-    close();
-    if (onPicked) onPicked(id);
-  }
-
-  Theme theme_;
-  std::vector<Item> items_;
-  int hover_ = -1;
-};
-
-// ===============================================================================================
 // SongPanel implementation
 // ===============================================================================================
 
@@ -380,7 +185,6 @@ void SongPanel::setTheme(const Theme& theme) {
   setFont(theme_.uiFont());
   applyStyle();
   if (meter_ != nullptr) meter_->setTheme(theme_);
-  if (driverDown_ != nullptr) driverDown_->setTheme(theme_);
   refresh();
 }
 
@@ -649,11 +453,40 @@ void SongPanel::build() {
   driverBodyLayout->setContentsMargins(18, 14, 18, 14);
   driverBodyLayout->setSpacing(4);
 
-  // Target Driver Dropdown Row
-  driverDown_ = new DriverDropDown(theme_, driverBody);
-  driverDown_->onOpen = [this]() { openDriverMenu(); };
-  addCardDetailRow(driverBodyLayout, QStringLiteral("Target Driver System"), "driver.label",
-                   driverDown_, QStringLiteral("Music system registry & hardware limits"));
+  // THE DRIVER IN FORCE: A READOUT PLUS ONE BUTTON.
+  //
+  // This row used to be a dropdown showing the SONG's driver id under a heading the catalogue rendered as
+  // "DRIVER MODE", with a hover hint that read "driver migration is not implemented yet: the Change button
+  // is a placeholder" — and picking an entry only printed a status line. Both halves were wrong, and the
+  // user named the first: "The 'Target driver system' is the wrong context ... What we should have in that
+  // section is: 'Current Driver System' and to the right of that, instead of a dropdown, we put the label
+  // of what current sound driver the sequencer is in ... and then have a 'Change' button to the right of
+  // it". So: the value is the driver IN FORCE (facts_.currentDriverId — a session fact, not the song's
+  // origin), the subtext is gone, and the choice lives behind the button, which opens a modal that offers
+  // only drivers this build can actually play (driver_change_dialog.h).
+  driverCurrentValue_ = new QLabel(driverBody);
+  driverCurrentValue_->setObjectName(QStringLiteral("songMonoValue"));
+  driverCurrentValue_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+  driverChangeButton_ = new QPushButton(driverBody);
+  driverChangeButton_->setObjectName(QStringLiteral("songChangeButton"));
+  driverChangeButton_->setCursor(Qt::PointingHandCursor);
+  connect(driverChangeButton_, &QPushButton::clicked, this, &SongPanel::driverChangeRequested);
+
+  // THE VALUE AND ITS BUTTON SHARE THE ROW'S RIGHT-HAND SLOT, which is why they arrive as one widget: a
+  // card row holds a single value, and stacking the two here leaves `addCardDetailRow` — and every other
+  // row on the pane — unchanged.
+  auto* driverValueRow = new QWidget(driverBody);
+  auto* driverValueLayout = new QHBoxLayout(driverValueRow);
+  driverValueLayout->setContentsMargins(0, 0, 0, 0);
+  driverValueLayout->setSpacing(10);
+  driverValueLayout->addWidget(driverCurrentValue_);
+  driverValueLayout->addWidget(driverChangeButton_);
+  // The label's text is the catalogue's own word rather than a literal that a later retranslate() corrects:
+  // the hints and headings around it are Qt-era English replaced at runtime, and this row should not add
+  // another one. The key travels with it so a language switch re-words it.
+  addCardDetailRow(driverBodyLayout, QString::fromStdString(akseq::loc::tr("driver.current")),
+                   "driver.current", driverValueRow);
 
   // Architecture version row
   driverAkaoVer_ = new QLabel(driverBody);
@@ -792,11 +625,14 @@ void SongPanel::applyStyle() {
       "QLabel#songBreakdownKey { color: %11; font-size: 10px; font-weight: bold; letter-spacing: 0.4px; }"
       "QLabel#songBreakdownVal { color: %8; font-size: 12px; font-weight: 600; font-family: monospace; }"
 
-      // Reverb Action Button
-      "QPushButton#songReverbButton { background: %4; color: %6; border: 1px solid %3;"
-      " border-radius: 2px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
-      "QPushButton#songReverbButton:hover { background: %13; border-color: %5; color: #ffffff; }"
-      "QPushButton#songReverbButton:pressed { background: %14; }"
+      // Card action buttons. The Change button beside "Current Driver System" shares this rule with the
+      // reverb button on purpose: they are the same kind of control (a row action that opens a modal), and
+      // a second rule would be a second place for their padding to drift apart.
+      "QPushButton#songReverbButton, QPushButton#songChangeButton { background: %4; color: %6;"
+      " border: 1px solid %3; border-radius: 2px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+      "QPushButton#songReverbButton:hover, QPushButton#songChangeButton:hover { background: %13;"
+      " border-color: %5; color: #ffffff; }"
+      "QPushButton#songReverbButton:pressed, QPushButton#songChangeButton:pressed { background: %14; }"
 
       // General Text
       "QLabel#songDim { color: %8; font-size: 11px; }"
@@ -824,6 +660,30 @@ void SongPanel::setFacts(const SongFacts& facts) {
   refresh();
 }
 
+// THE "CURRENT DRIVER SYSTEM" ROW: the driver the sequencer is in, plus the Change button's own word.
+//
+// IT READS `currentDriverId`, NOT `driverId`. The first is the driver in force (a session fact); the second
+// is where the song came from, and a ROM import stamps its provenance id there ("ff1"/"ff4"). Reading the
+// second is what printed "FINAL FANTASY IV   [FUTURE]" over a song the PlayStation driver was playing -
+// the "wrong context" the user reported.
+void SongPanel::updateCurrentDriverRow() {
+  if (driverCurrentValue_ == nullptr || driverChangeButton_ == nullptr) return;
+  // The button's word is set here rather than once at build time because a language switch walks LABELS
+  // (`retranslate`), and this is a QPushButton. `refresh()` runs at the end of that walk, so the button
+  // re-words with everything else instead of keeping the language it was built under.
+  driverChangeButton_->setText(QString::fromStdString(akseq::loc::tr("driver.change")));
+  const std::string id = facts_.currentDriverId.toStdString();
+  if (const akseq::config::MusicSystemDriver* running = akseq::config::driverById(id)) {
+    driverCurrentValue_->setText(QString::fromStdString(akseq::loc::tr(running->title)));
+    driverCurrentValue_->setStyleSheet(QStringLiteral("color: %1;").arg(positive(theme_).name()));
+  } else {
+    // Not a driver this build has: a stale id, or a build whose registry dropped one. Say so rather than
+    // drawing a name nothing can resolve.
+    driverCurrentValue_->setText(QString::fromStdString(akseq::loc::tr("driver.unknown")));
+    driverCurrentValue_->setStyleSheet(QStringLiteral("color: %1;").arg(caution(theme_).name()));
+  }
+}
+
 void SongPanel::refresh() {
   if (!facts_.loaded) {
     heroTitle_->setText(QStringLiteral("—"));
@@ -837,6 +697,9 @@ void SongPanel::refresh() {
     kpiTracksValue_->setText(QStringLiteral("0"));
     kpiNotesValue_->setText(QStringLiteral("0"));
     driverAkaoVer_->setText(QStringLiteral("—"));
+    // A SESSION FACT, SO IT SURVIVES HAVING NO SONG: the row keeps naming the driver in force rather than
+    // blanking to a dash, which is also what keeps the Change modal reachable from an empty session.
+    updateCurrentDriverRow();
     aramStatusBadge_->setText(QString());
     aramBudgetVal_->setText(QStringLiteral("0 / 0 KiB"));
     meter_->setReading(QString(), 0, 0);
@@ -899,15 +762,8 @@ void SongPanel::refresh() {
 
   kpiNotesValue_->setText(QString::number(facts_.noteCount));
 
-  // 3. Driver Dropdown & Architecture
-  driverDown_->setValue(
-      knownDriver
-          ? QStringLiteral("%1   [%2]")
-                .arg(QString::fromStdString(akseq::loc::tr(driver->title)))
-                .arg(QString::fromStdString(
-                    akseq::loc::tr(akseq::config::driverStatusKey(driver->status))))
-          : QString::fromStdString(akseq::loc::tr("driver.unknown")),
-      knownDriver && driver->status == akseq::config::DriverStatus::Current);
+  // 3. The driver in force, then the architecture of the song's own engine.
+  updateCurrentDriverRow();
 
   driverAkaoVer_->setText(
       knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown
@@ -994,58 +850,20 @@ void SongPanel::retranslate() {
   refresh();
 }
 
-void SongPanel::openDriverMenu() {
-  if (menu_ != nullptr) {
-    menu_->hide();
-    menu_->deleteLater();
-    menu_ = nullptr;
-  }
-
-  std::vector<DriverMenu::Item> items;
-  for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
-    DriverMenu::Item item;
-    item.text =
-        QStringLiteral("%1   %2")
-            .arg(QString::fromStdString(akseq::loc::tr(driver.title)),
-                 QString::fromStdString(
-                     akseq::loc::tr(akseq::config::driverStatusKey(driver.status))));
-    item.id = QString::fromLatin1(driver.id.data(), static_cast<int>(driver.id.size()));
-    item.buildPlays = driver.status == akseq::config::DriverStatus::Current;
-    item.songOn = item.id == facts_.driverId;
-    items.push_back(std::move(item));
-  }
-  if (items.empty()) return;
-
-  menu_ = new DriverMenu(theme_, std::move(items), this);
-  menu_->onPicked = [this](const QString& id) { emit driverChangeRequested(id); };
-
-  const QPoint below = driverDown_->mapToGlobal(QPoint(0, driverDown_->height() + 2));
-  menu_->move(below);
-  const QScreen* display = screen();
-  if (display != nullptr) {
-    const QRect available = display->availableGeometry();
-    QPoint target = menu_->pos();
-    if (target.y() + menu_->height() > available.bottom()) {
-      target.setY(std::max(available.top(),
-                           driverDown_->mapToGlobal(QPoint(0, 0)).y() - menu_->height() - 2));
-    }
-    if (target.x() + menu_->width() > available.right()) {
-      target.setX(std::max(available.left(), available.right() - menu_->width()));
-    }
-    menu_->move(target);
-  }
-  menu_->show();
-  menu_->setFocus();
-}
+// The pop-up driver menu that used to live here is gone with the dropdown: the choice is now a modal the
+// shell owns (`driver_change_dialog.h`), which is the same shape as New Song and offers only drivers this
+// build can actually play.
 
 QString SongPanel::summary() const {
-  const QString counts = QStringLiteral("loaded=%1 driver=%2 tracks=%3 notes=%4 channels=%5/%6")
-                             .arg(facts_.loaded ? 1 : 0)
-                             .arg(facts_.driverId.isEmpty() ? QStringLiteral("-") : facts_.driverId)
-                             .arg(facts_.trackCount)
-                             .arg(facts_.noteCount)
-                             .arg(facts_.channelsUsed)
-                             .arg(facts_.channelsBudget);
+  const QString counts =
+      QStringLiteral("loaded=%1 driver=%2 currentDriver=%3 tracks=%4 notes=%5 channels=%6/%7")
+          .arg(facts_.loaded ? 1 : 0)
+          .arg(facts_.driverId.isEmpty() ? QStringLiteral("-") : facts_.driverId)
+          .arg(facts_.currentDriverId.isEmpty() ? QStringLiteral("-") : facts_.currentDriverId)
+          .arg(facts_.trackCount)
+          .arg(facts_.noteCount)
+          .arg(facts_.channelsUsed)
+          .arg(facts_.channelsBudget);
   const QString memory = QStringLiteral(" aramKiB=%1/%2 bankKiB=%3 driverKiB=%4 opcodesKiB=%5")
                              .arg(kib(facts_.aramUsedBytes))
                              .arg(kib(facts_.aramTotalBytes))

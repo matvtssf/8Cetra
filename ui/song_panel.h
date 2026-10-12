@@ -32,7 +32,12 @@ struct SongFacts {
   QString fileName;       // the source file's name
   QString bankName;       // e.g. "FF7 sample bank", or empty
   QString bankSource;     // where the bank came from
-  QString driverId;       // "ff7" etc.
+  QString driverId;       // "ff7" etc. — WHERE THE SONG CAME FROM (an FF4 import is stamped "ff4")
+  // THE DRIVER THE SEQUENCER IS IN, which is a different fact from `driverId` above. A ROM import's
+  // provenance id names hardware this build does not run, so showing it as the driver in force read as
+  // "DRIVER MODE: FINAL FANTASY IV / FUTURE" on a song playing through the PlayStation driver. The pane's
+  // driver row shows THIS one, and its Change button opens the modal that sets it.
+  QString currentDriverId;
   int trackCount = 0;     // the sequence's track count
   int noteCount = 0;
   int channelsUsed = 0;   // distinct hardware channels the song's tracks land on
@@ -66,18 +71,22 @@ class SongPanel : public QWidget {
   [[nodiscard]] QString summary() const;
 
  signals:
-  void driverChangeRequested(const QString& driverId);
+  // THE PANE ASKS; THE SHELL OPENS THE MODAL. No id travels with this: the choice belongs to a modal the
+  // shell owns (driver_change_dialog.h), and the panel would otherwise have to know the registry's id
+  // space, decide what is selectable, and apply the result - three jobs it does not do anywhere else.
+  void driverChangeRequested();
   void reverbRequested();
 
  private:
   class AramMeter;
-  class DriverDropDown;
-  class DriverMenu;
 
   void build();
   void applyStyle();
   void refresh();
-  void openDriverMenu();
+  // The "Current Driver System" row's value and the Change button's word. Separate from `refresh()` because
+  // `refresh()` has an unloaded branch that returns early, and the driver is a SESSION fact that exists
+  // whether or not a song is open.
+  void updateCurrentDriverRow();
 
   Theme theme_ = Theme::dark();
   SongFacts facts_;
@@ -104,8 +113,10 @@ class SongPanel : public QWidget {
 
   // Sound Engine Driver Card
   QFrame* driverCard_ = nullptr;
-  DriverDropDown* driverDown_ = nullptr;
-  DriverMenu* menu_ = nullptr;
+  // THE ROW THAT REPLACED THE TARGET-DRIVER DROPDOWN: a readout of the driver in force plus the button
+  // that changes it. The dropdown and its pop-up menu are gone (see the .cpp for why).
+  QLabel* driverCurrentValue_ = nullptr;
+  QPushButton* driverChangeButton_ = nullptr;
   QLabel* driverArchBadge_ = nullptr;
   QLabel* driverAkaoVer_ = nullptr;
 

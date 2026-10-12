@@ -89,13 +89,96 @@ harmed by them.
 
 ## Open, stated plainly
 
-1. **The ff4 session's ARAM meter reads red (483 used / 64 total).** `refreshSongPanel` takes the budget
-   from `driverById("ff4")`, whose registry `aramBytes` is the SPC's 64 KiB — while an FF4 import plays
-   through the converted FF7 PSX bank the ribbon correctly reports (483K/512K). Pre-existing (the old tab
-   had the same numbers under the prose); the fix is a per-driver notion of "the budget the PLAYBACK uses",
-   which is a core/registry decision, not a tab layout one.
+1. **The ff4 session's ARAM meter reads red (483 used / 64 total). — CLOSED 2026-10-11**, by the round that
+   added the "Current Driver System" row: `refreshSongPanel` now takes the limit, the channel budget and
+   `maxTracks` from `runningDriver()` rather than `driverById(driverId_)`, so every import draws the
+   PlayStation budget the transport already reported. See the section above.
 2. **The folder picker's LENGTH row is empty for files without a `length` tag.** It shows what the file
    says; a dash would read better than an empty field. Cosmetic.
 3. **A ROM song's info column shows the driver's 8-track budget, not the song's used tracks** —
    `SnesSongEntry` carries no track count. Decoding each song on selection would answer it; not worth the
    IO in this round.
+
+## The driver row: "Target Driver System" out, "Current Driver System" + Change in (2026-10-11)
+
+**The user's report, verbatim:** *"The Sound Engine Driver pane has the correct system 'PlayStation 1'. The
+'Target driver system' is the wrong context. We should actually remove that label/subtext/drop down. What we
+should have in that section is: 'Current Driver System' and to the right of that, instead of a dropdown, we
+put the label of what current sound driver the sequencer is in (currently by default it's Final Fantasy VII)
+and then have a 'Change' button to the right of it, which then opens up a modal similar to the 'New Song'
+modal and has only the label (the same label from the New Song modal) 'Music system driver' and have the
+dropdown. Currently we won't have any other options in that modal but it may change as more drivers are
+supported and unique features are introduced."*
+
+### Why the old row was the wrong context — one member was carrying two meanings
+
+The row was a `DriverDropDown` (plus a `DriverMenu` pop-up) whose value came from
+`facts_.driverId` — the id of the driver the SONG CAME FROM. `openRom` stamps that "ff4" and `openNesRom`
+stamps "ff1"/"ff2"/"ff3" for provenance, so an FF4 import read **"DRIVER MODE: FINAL FANTASY IV / FUTURE"**
+while the build was playing it through the PlayStation driver. Its subtext said *"Music system registry &
+hardware limits"* and its hover hint said *"driver migration is not implemented yet: the Change button is a
+placeholder"* — a control announcing its own uselessness.
+
+**The fix is a second, distinct piece of state**: `MainWindow::currentDriverId_` (the driver the SEQUENCER
+is in, default `kDefaultDriverId` = ff7), separate from `driverId_` (provenance, still what the engine badge
+and the export/mapping paths read). `runningDriver()` resolves the session driver first and falls back to
+the registry's `Current` row, so a stale id can never hand the panes a budget from hardware this build
+cannot run. `shell.h` carries the warning not to collapse the two back into one.
+
+### What is on screen now
+
+| | before | after |
+|---|---|---|
+| row label | `driver.label` — rendered "DRIVER MODE" | `driver.current` — "Current Driver System" (現在のドライバーシステム) |
+| row value | the song's driver id + status word, in a dropdown | the driver in force, as a readout (`driver.title`, mono, accent) |
+| subtext | "Music system registry & hardware limits" | gone (the user asked for it removed) |
+| control | a pop-up menu of all ten registry rows | a **Change** button → `driver_change_dialog.{h,cpp}` |
+| picking something | set `driverId_` (provenance!) and printed a status line | sets `currentDriverId_`, refreshes the pane, names the new driver in the status bar |
+| the modal | (the old `driver.dialog.*` keys were orphaned) | title `driver.dialog.title`, ONE row — `newsong.driver` ("Music system driver", the same word New Song uses) → a combo of **`Current` drivers only** — plus OK/Cancel |
+
+**Only playable drivers are offered**, which is the difference from the New Song dialog's list: that one
+lists every registry row because a song may legitimately be *written for* a system this build cannot play,
+and its status word is the warning. "Which driver is the sequencer running" has no such answer, so the list
+is `status == Current` — today exactly one row, which is the user's own expectation. A second `Current`
+driver is all it would take for this to become a real choice.
+
+### Found by the screenshots, not by the compiler: the row rendered `[driver.current]`
+
+The first capture showed the raw catalogue key in brackets — `tr()` had not resolved it. Cause: `locgen`
+had regenerated the catalog, but ninja had already planned `loc.cpp` as up to date, so the binary held the
+OLD table; the build reported success. Second pass fixed it (docs/07 now carries the two-pass rule and the
+`--ui-strings` check that turns it into a FAIL line). `driver.current`, `driver.change`, `newsong.driver`
+and `driver.dialog.title` were added to `--ui-strings`' list in the same round: **49 of 49 resolved in both
+`en` and `ja`**, where the check would have caught this on the first build.
+
+### And the card was contradicting itself for imports, so the budget moved with the row
+
+Screenshotting an FF1 NES import showed the new row naming **FINAL FANTASY VII** above **"3 / 5"** hardware
+channels and **"118 KiB / 0 KiB (12131200%)"** — the 2A03's five channels and a *zero* ARAM total (the NES
+row's `aramBytes` is deliberately "not yet established"), while the transport one line above reported
+`PSX 512K`. That is the same "wrong context" the user named, in the same card, so `refreshSongPanel` now
+takes the budget, the channel limit and `maxTracks` from `runningDriver()` instead of
+`driverById(driverId_)`. The NES import now reads `3 / 24` and `118 KiB / 512 KiB (23%)`; the FF7 song is
+unchanged; **this closes open item 1 below** (the FF4 import's red 64 KiB meter) for every import, and
+matches the rule `shell.h` already states where `runningDriver()` is declared.
+
+**Still open, and it is the last disagreement in this card:** the *used* figure. For the NES import the tab
+computes `118 KiB` (bank + opcodes + echo) while the transport reports `11K` from `aramFigures()`. `shell.h`
+says these were meant to be "ONE SET OF ARAM FIGURES, COMPUTED ONCE", and the Song tab's copy of the
+arithmetic is what makes them differ; for the FF7 Prelude they happen to agree (487 KiB). The fix is to
+have `SongFacts` read `aramFigures()` rather than recompute, which is a change to how the used figure is
+derived and deserves its own round and its own before/after numbers.
+
+### Verification for this round
+
+* `ninja -C build-ui` — zero warnings (twice: the catalog edit needs two passes, §above);
+* `ctest` — **55/55**; `tools/verify_checks.ps1` — `selftest-ui`, `selftest-transport`, `selftest-edit`,
+  `mml-click`, `ui-strings en`, `ui-strings ja` (49 of 49) all exit 0 with 0 FAIL; `mml-spans` exits 1 with
+  the same 1143 overlaps, **identical in the pre-change binary** (pre-existing, docs/33);
+* `--selftest-ui` — `songs tab content: loaded=1 driver=ff7 currentDriver=ff7 tracks=13 ...`, i.e. the new
+  fact is visible in the headless readout;
+* screenshots looked at, not just taken: the pane and the modal in `en` and `ja`
+  (`scratch/songtab.png`, `scratch/driver.png`, `scratch/songtab-ja.png`), plus the FF1 NES import before
+  and after the budget alignment (`scratch/songtab-nes.png` → `scratch/songtab-nes2.png`);
+* one build tree (`build-ui`), one `akseq-qt.exe`, no stray processes.
+

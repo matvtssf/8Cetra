@@ -1,0 +1,117 @@
+#include "driver_change_dialog.h"
+
+#include "akseq/config/driver.h"
+#include "akseq/loc/loc.h"  // akseq::loc::tr — the driver names are CATALOG keys, resolved here
+
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QMouseEvent>
+#include <QPushButton>
+#include <QVBoxLayout>
+#include <QWindow>
+
+namespace akseq::ui {
+
+DriverChangeDialog::DriverChangeDialog(const Theme& theme, QWidget* parent) : QDialog(parent) {
+  theme_ = theme;
+  setWindowTitle(QString::fromStdString(akseq::loc::tr("driver.dialog.title")));
+  setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
+  setMinimumWidth(380);
+
+  auto* column = new QVBoxLayout(this);
+  column->setContentsMargins(18, 16, 18, 18);
+  column->setSpacing(12);
+
+  // The frameless header row, the same shape the New Song dialog uses: a title and a close glyph, with the
+  // press-and-drag handled below so a frameless dialog can still be moved.
+  auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(0, 0, 0, 0);
+  auto* dialogTitle =
+      new QLabel(QString::fromStdString(akseq::loc::tr("driver.dialog.title")), this);
+  dialogTitle->setObjectName(QStringLiteral("dialogHeaderTitle"));
+  topRow->addWidget(dialogTitle);
+  topRow->addStretch(1);
+  auto* closeBtn = new QPushButton(QStringLiteral("✕"), this);
+  closeBtn->setObjectName(QStringLiteral("modalCloseButton"));
+  closeBtn->setFixedSize(24, 24);
+  closeBtn->setCursor(Qt::PointingHandCursor);
+  connect(closeBtn, &QPushButton::clicked, this, &QDialog::reject);
+  topRow->addWidget(closeBtn);
+  column->addLayout(topRow);
+
+  // ONE ROW: the New Song dialog's own label for this field, and the driver list. The user asked for
+  // exactly this much ("has only the label (the same label from the New Song modal) 'Music system driver'
+  // and have the dropdown"), so there is no track spinner, no note, and no second field.
+  auto* form = new QFormLayout();
+  form->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
+  driver_ = new QComboBox(this);
+  int index = 0;
+  for (const akseq::config::MusicSystemDriver& d : akseq::config::drivers()) {
+    if (d.status != akseq::config::DriverStatus::Current) continue;  // see the header: not a possible answer
+    // `title` is a catalogue key, not a display name — the registry is deliberately language-neutral, so
+    // the key travels and the catalog resolves it, exactly as the New Song dialog does.
+    driver_->addItem(QString::fromStdString(akseq::loc::tr(d.title)));
+    driver_->setItemData(index, QString::fromLatin1(d.id.data(), static_cast<int>(d.id.size())),
+                         Qt::UserRole);
+    ++index;
+  }
+  // A BUILD WITH NO PLAYABLE DRIVER WOULD HAVE AN EMPTY COMBO, which reads as a broken dialog rather than
+  // as a statement about the build. `config/driver.h` asserts at compile time that the driver this build
+  // plays has a legato mode, and the registry's own static_asserts require a Current entry, so this is a
+  // belt-and-braces fallback rather than a path anyone should reach.
+  if (driver_->count() == 0) {
+    const akseq::config::MusicSystemDriver& fallback = akseq::config::defaultDriver();
+    driver_->addItem(QString::fromStdString(akseq::loc::tr(fallback.title)));
+    driver_->setItemData(0, QString::fromLatin1(fallback.id.data(), static_cast<int>(fallback.id.size())),
+                         Qt::UserRole);
+  }
+  form->addRow(QString::fromStdString(akseq::loc::tr("newsong.driver")), driver_);
+  column->addLayout(form);
+
+  auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+  connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+  column->addWidget(buttons);
+
+  setStyleSheet(theme_.dialogStyleSheet());
+}
+
+void DriverChangeDialog::setDriverId(const std::string& id) {
+  const QString want = QString::fromStdString(id);
+  for (int i = 0; i < driver_->count(); ++i) {
+    if (driver_->itemData(i, Qt::UserRole).toString() == want) {
+      driver_->setCurrentIndex(i);
+      return;
+    }
+  }
+  // NOT FOUND IS NOT AN ERROR HERE: the driver in force may be one this dialog cannot offer (a registry
+  // edit, or a session restored from a build that had another Current driver). Leaving the first — and
+  // today only — entry selected is the honest outcome, and `driverId()` reports what would be applied.
+}
+
+std::string DriverChangeDialog::driverId() const {
+  // Not `data`: QObject has a `data()` member, so a local of that name hides it (C4458) — the same trap
+  // new_song_dialog.cpp records.
+  const QVariant current = driver_->currentData(Qt::UserRole);
+  return current.toString().toStdString();
+}
+
+QString DriverChangeDialog::summary() const {
+  return QStringLiteral("driver=%1 options=%2")
+      .arg(QString::fromStdString(driverId()))
+      .arg(driver_->count());
+}
+
+void DriverChangeDialog::mousePressEvent(QMouseEvent* event) {
+  if (event->button() == Qt::LeftButton && event->position().y() < 36 && windowHandle() != nullptr) {
+    windowHandle()->startSystemMove();
+    event->accept();
+    return;
+  }
+  QDialog::mousePressEvent(event);
+}
+
+}  // namespace akseq::ui

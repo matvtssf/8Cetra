@@ -1,6 +1,7 @@
 #include "shell.h"
 
 #include "aram_pane.h"
+#include "driver_change_dialog.h"
 #include "export_dialog.h"
 #include "icons.h"
 #include "insert_dialogs.h"
@@ -2498,14 +2499,8 @@ void MainWindow::buildUi() {
   // like a held key and the note ends when the finger comes up, with the fade `stopAudition` applies.
   connect(roll_, &PianoRollView::pianoKeyReleased, this,
           [this]() { playback_.stopAudition(); });
-  connect(songPanel_, &SongPanel::driverChangeRequested, this, [this](const QString& id) {
-    // The driver is a property of the SESSION, not of the sequence (shell.h says so where driverId_ is
-    // declared), so changing it re-seeds nothing — it says which driver this song is being edited under,
-    // and the status line reports it so the change is not silent.
-    driverId_ = id.toStdString();
-    statusBar()->showMessage(QStringLiteral("%1: %2").arg(uiText("driver.label"), id), 6000);
-    refreshSongPanel();
-  });
+  connect(songPanel_, &SongPanel::driverChangeRequested, this,
+          [this]() { openDriverChangeDialog(); });
   mainStack_->addWidget(songPanel_);  // index 3
 
   // ---- the empty-state page: what the body shows when every tab is hidden ----------------
@@ -3725,6 +3720,10 @@ void MainWindow::refreshSongPanel() {
   facts.title = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).completeBaseName();
   facts.fileName = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
   facts.driverId = QString::fromStdString(driverId_);
+  // THE DRIVER IN FORCE, which is a different fact from `driverId_` above: a ROM import stamps its
+  // provenance there ("ff1"/"ff4"), and the Song Info pane's driver row must not show a music system this
+  // build cannot play as the one it is in.
+  facts.currentDriverId = QString::fromStdString(currentDriverId_);
   facts.trackCount = static_cast<int>(seq_.tracks.size());
   facts.noteCount = static_cast<int>(seq_.noteCount);
   facts.lengthSeconds = playback_.totalSeconds();
@@ -3742,12 +3741,24 @@ void MainWindow::refreshSongPanel() {
   // range for a budget.
   facts.channelsUsed = static_cast<int>(seq_.tracks.size());
 
-  // The DRIVER's own limits, from the registry rather than from a second copy here — the panel reports what
-  // the driver declares, so a driver change moves the budget with it.
-  if (const akseq::config::MusicSystemDriver* d = akseq::config::driverById(driverId_)) {
-    facts.channelsBudget = d->budget.channels;
-    facts.maxTracks = d->budget.maxTracks;
-    facts.aramTotalBytes = static_cast<long long>(d->budget.aramBytes);
+  // THE DRIVER'S OWN LIMITS — AND THEY ARE THE RUNNING DRIVER'S, NOT THE SONG'S ORIGIN'S.
+  //
+  // `runningDriver()` is the one authority for a BUDGET (shell.h states the rule where it is declared, and
+  // `aramFigures()` already uses it for the transport). Reading them off `driverById(driverId_)` instead is
+  // what made the Songs tab say "3 / 5" hardware channels and "118 KiB / 0 KiB (12131200%)" for an FF1 NES
+  // import — the 2A03's five channels against the PSX's 512 KiB the ribbon was reporting one line above it,
+  // and a 0 KiB total for a row whose `aramBytes` is deliberately "not yet established" (config/driver.h),
+  // which the percentage then divided by a 1-byte fallback.
+  //
+  // This is not a separate topic from the round that added the "Current Driver System" row: the user's
+  // complaint was that this card described the song's ORIGIN where it should describe the driver in force,
+  // and a row naming FINAL FANTASY VII above a 2A03 channel budget is that same contradiction. docs/34's
+  // first open item was this budget, observed on an FF4 import (64 KiB); it is closed here for every import.
+  {
+    const akseq::config::MusicSystemDriver& running = runningDriver();
+    facts.channelsBudget = running.budget.channels;
+    facts.maxTracks = running.budget.maxTracks;
+    facts.aramTotalBytes = static_cast<long long>(running.budget.aramBytes);
   }
 
   // THE ARAM FIGURES ARE ESTIMATES, which the panel labels. The bank's sample bytes are the real quantity;
@@ -4922,6 +4933,33 @@ void MainWindow::applyMixer() {
   }
 }
 
+void MainWindow::openDriverChangeDialog() {
+  DriverChangeDialog dialog(theme_, this);
+  // SEEDED WITH THE DRIVER IN FORCE, so it opens on the current answer rather than on the first registry row.
+  dialog.setDriverId(currentDriverId_);
+  if (dialog.exec() != QDialog::Accepted) return;
+
+  const std::string picked = dialog.driverId();
+  // NOTHING CHANGED IS THE ORDINARY ANSWER TODAY: this build has exactly one playable driver, so the
+  // dialog's selection IS the driver in force. Silence beats announcing a no-op.
+  if (picked.empty() || picked == currentDriverId_) return;
+
+  // EVERY ENTRY THE DIALOG CAN OFFER IS PLAYABLE (`driver_change_dialog.h` offers only `Current` rows), so
+  // this is a music system this build can run. What it is NOT is a rewrite of the song already loaded:
+  // converting a song from one driver's data to another's is migration, which is still a to-do — the same
+  // boundary the deleted placeholder hint used to describe, now stated where it actually applies instead of
+  // on a control that could not do anything.
+  currentDriverId_ = picked;
+  refreshSongPanel();
+  const akseq::config::MusicSystemDriver* chosen = akseq::config::driverById(currentDriverId_);
+  statusBar()->showMessage(
+      QStringLiteral("%1: %2").arg(
+          uiText("driver.current"),
+          QString::fromStdString(chosen != nullptr ? std::string(akseq::loc::tr(chosen->title))
+                                                   : std::string(akseq::loc::tr("driver.unknown")))),
+      6000);
+}
+
 void MainWindow::newSong(const QString& driverId, int trackCount) {
   // The driver is SESSION state, not sequence state: the format has no field for it, and inventing one
   // would mean writing a byte the song does not have. What it changes is which channel-allocation rule the
@@ -5190,6 +5228,16 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // the kind that get written as English literals and stay that way in one locale only.
       "map.noSuggestion",    "map.noSuggestion.desc", "map.matchBest",      "map.matchApprox",
       "map.matchTooltip",    "map.matchGmTooltip",
+      // THE SONG INFO PANE'S DRIVER ROW, which replaced "Target Driver System" and its dropdown with a
+      // "Current Driver System" readout and a Change button (driver_change_dialog.h). `driver.current` is
+      // the row's heading and `driver.change` its button; `newsong.driver` and `driver.dialog.title` are
+      // the modal's field label and header — the label the user asked to be the SAME word as New Song's.
+      //
+      // LISTING THEM HERE IS NOT BOOKKEEPING: on the first build after this round the row rendered as
+      // `[driver.current]`, because `locgen` had rewritten the catalog while `loc.cpp` kept the old table
+      // (ninja does not re-stat a generator's output within the run that regenerates it). This flag is what
+      // turns that into a FAIL line instead of a bracket on screen.
+      "driver.current",      "driver.change",      "newsong.driver",     "driver.dialog.title",
   };
   const std::size_t total = sizeof(keys) / sizeof(keys[0]);
   int failed = 0;
@@ -5646,6 +5694,13 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // it back for the caller to show.
   if (which == QLatin1String("open")) {
     return new OpenChoiceDialog(theme_, this);
+  }
+  // THE SONG INFO PANE'S DRIVER MODAL: built with the driver in force selected, which is the state a user
+  // pressing Change sees.
+  if (which == QLatin1String("driver")) {
+    auto* dialog = new DriverChangeDialog(theme_, this);
+    dialog->setDriverId(currentDriverId_);
+    return dialog;
   }
   if (which == QLatin1String("songlist")) {
     // NES MODE when the session's ROM is one of the three NES games: its rows are the ROM-order names
@@ -8043,6 +8098,15 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
 // THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with. Only a `Current` driver is
 // implemented and playing, so the budget every pane shows comes from here.
 const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
+  // THE SESSION'S CHOICE FIRST, because the Song Info pane names it and its own Change modal sets it. The
+  // status is CHECKED rather than trusted: `currentDriverId_` can only be set to a playable driver today,
+  // and a stale value (a settings file, a registry edit) must not hand every pane a budget from hardware
+  // this build cannot run.
+  if (const akseq::config::MusicSystemDriver* chosen =
+          akseq::config::driverById(currentDriverId_);
+      chosen != nullptr && chosen->status == akseq::config::DriverStatus::Current) {
+    return *chosen;
+  }
   for (const akseq::config::MusicSystemDriver& driver : akseq::config::drivers()) {
     if (driver.status == akseq::config::DriverStatus::Current) return driver;
   }

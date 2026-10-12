@@ -52,7 +52,7 @@ inline constexpr std::array<Entry, 563> kCatalog = {{
     {"driver.alloc.lowest", "no mapping: the lowest-priority free channel is used, whichever track it is", "対応付けなし: 空きチャンネルのうち最も優先度の低いものを、トラックに関係なく使います"},
     {"driver.alloc.onetoone", "tracks map to channels one to one", "トラックとチャンネルは 1 対 1 で対応します"},
     {"driver.change", "Change", "変更"},
-    {"driver.change.hint", "driver migration is not implemented yet: the Change button is a placeholder", "ドライバーの移行は未実装です: 変更ボタンは現時点ではプレースホルダーです"},
+    {"driver.current", "Current Driver System", "現在のドライバーシステム"},
     {"driver.dialog.close", "Close", "閉じる"},
     {"driver.dialog.note", "Migration rewrites the song for another driver. It is not implemented yet, so this is a placeholder.", "移行は曲を別のドライバー向けに書き換えます。まだ実装されていないため、これはプレースホルダーです。"},
     {"driver.dialog.title", "Change the music system driver", "音楽システムドライバーの変更"},

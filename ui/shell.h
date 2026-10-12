@@ -649,6 +649,9 @@ class MainWindow : public QMainWindow {
   // the running driver in another is exactly how an FF4 import came to show a SNES voice count beside a
   // PlayStation ARAM total.
   [[nodiscard]] const akseq::config::MusicSystemDriver& runningDriver() const;
+  // THE SONG INFO PANE'S "Current Driver System" CHANGE BUTTON: build the modal, and if it is accepted put
+  // the chosen driver in force. The pane asks and this writes, the same split every other pane action uses.
+  void openDriverChangeDialog();
   // Why the metre field reads what it does, for the report: blank has two causes and they need different fixes.
   QString meterFieldDebug_;
   // The mixer's mute/solo semantics. Solo is expressed to the Player as "mute everything else" rather
@@ -838,7 +841,20 @@ class MainWindow : public QMainWindow {
   std::string lastSoundingNote_;
   // The driver the current song is being edited under. A property of the SESSION, not of the sequence:
   // the format has no field for it, and pretending otherwise would mean writing an invented byte.
+  //
+  // TWO IDS, AND THEY ARE DIFFERENT FACTS — which is why there are two members now and not one. This one is
+  // PROVENANCE: `openRom` stamps "ff4" and `openNesRom` stamps "ff1"/"ff2"/"ff3", because the Song Info
+  // pane's engine badge and the export/mapping paths need to know what the music came from. It is not a
+  // driver this build can play.
   std::string driverId_ = "ff7";
+  // THE DRIVER THE SEQUENCER IS IN — the Song Info pane's "Current Driver System" row, which its Change
+  // button sets through `driver_change_dialog.h`. Only a `DriverStatus::Current` driver can be selected, so
+  // this is always one this build can actually play, and `runningDriver()` resolves it before falling back.
+  //
+  // The user's report is what forced the split: an FF4 import showed "DRIVER MODE: FINAL FANTASY IV
+  // [FUTURE]" while the build played it on the PlayStation driver, because one member was carrying both
+  // meanings. Do not collapse them back.
+  std::string currentDriverId_ = std::string(akseq::config::kDefaultDriverId);
   bool isNewSong_ = false;
   bool draggingPlayhead_ = false;
 

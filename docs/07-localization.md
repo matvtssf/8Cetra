@@ -196,6 +196,24 @@ which values it needs.
 the action buttons are wired. The transient status messages are in the catalog but not yet all routed
 through it; they are mechanical and are being moved as those code paths are next touched.
 
+**A CATALOG EDIT NEEDS TWO BUILD PASSES, AND THE FIRST ONE LOOKS FINE.** Learned by shipping the defect
+in 2026-10-11's driver-row round: `locgen` is an `add_custom_command` whose OUTPUT is
+`loc_catalog_generated.h`, and ninja decides what is stale BEFORE it runs the generator. The generator
+therefore rewrites the header while the compile of `loc.cpp` — which is what holds the table — has
+already been planned as up to date, so `ninja -C build-ui akseq-qt` reports success with the OLD table
+linked in. The row rendered as `[driver.current]`, the raw key in brackets, and nothing in the build said
+a word. The second `ninja` run sees the new mtime and rebuilds `loc.cpp` (52 targets on the run that
+caught it).
+
+The rule that follows: **after editing `locales/*.txt`, build twice before believing anything on
+screen**, and prefer a full `ninja -C build-ui` over a single target. `tests/loc_catalog` fails on the
+stale table too, but only once it has been RELINKED, which is the same trap — docs/33 already records its
+sibling ("a stale generated header will fail `loc_catalog` after a catalogue edit unless the test is
+relinked"). The cheap check that would have caught it on the first pass is `--ui-strings`: it prints
+`[UNRESOLVED: shows the key]` for a key the linked table cannot answer. That is why the keys belonging to
+a new pane belong in its list — `driver.current`/`driver.change`/`newsong.driver`/`driver.dialog.title`
+were added to it in the same round that made the mistake, taking it from 45 to 49 keys in both locales.
+
 **The locale and the tag code page are now PERSISTED** (docs/07 §7.2 asks for the override to be
 user-visible and persisted, and only the first half existed). `akseq::config` reads and writes a text
 settings file - text so the user can read and repair it - in `%APPDATA%\AkaoSequencer\settings.txt`, with

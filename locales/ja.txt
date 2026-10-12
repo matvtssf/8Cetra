@@ -255,9 +255,9 @@ mml.noseek = その位置に移動できるトークンがありません
 
 # --- ドライバーモード (音楽システム) -------------------------------------------------------------
 driver.label = ドライバーモード
+driver.current = 現在のドライバーシステム
 driver.unknown = (不明なドライバー)
 driver.change = 変更
-driver.change.hint = ドライバーの移行は未実装です: 変更ボタンは現時点ではプレースホルダーです
 driver.status.current = 現行
 driver.status.future = 将来対応
 driver.status.todo = 未着手

@@ -54,6 +54,8 @@ add_executable(akseq-qt WIN32
   song_panel.cpp
   song_list_dialog.h
   song_list_dialog.cpp
+  driver_change_dialog.h
+  driver_change_dialog.cpp
   new_song_dialog.h
   new_song_dialog.cpp
   insert_dialogs.h

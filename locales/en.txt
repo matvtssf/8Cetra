@@ -314,9 +314,14 @@ mml.noseek = there is no token at that point to seek to
 #. A "driver" is the music system the song is written for: Final Fantasy VII's AKAO driver, or a
 #. future one. Only the driver marked `driver.status.current` is playable in this build.
 driver.label = DRIVER MODE
+#. THE SEQUENCER'S OWN DRIVER, which is NOT the song's origin. A ROM import stamps `driverId_` with
+#. "ff1"/"ff4" for provenance, and the Song Info pane used to show THAT under this row's heading - so an
+#. FF4 import read "DRIVER MODE: FINAL FANTASY IV / FUTURE" while the build was playing it on the
+#. PlayStation driver. The row above `driver.label` is a column heading in the song-list modal; this key
+#. is the Song Info row that carries the driver the sequencer is actually in, with its Change button.
+driver.current = Current Driver System
 driver.unknown = (unknown driver)
 driver.change = Change
-driver.change.hint = driver migration is not implemented yet: the Change button is a placeholder
 driver.status.current = CURRENT
 #. Shown beside the driver that this build plays.
 driver.status.future = FUTURE
