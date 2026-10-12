@@ -581,6 +581,62 @@ int main() {
     }
     const akao::Sequence& seq = replaced.value;
 
+    // ---- THE TWO VOCABULARIES ARE KEYED DIFFERENTLY (the track-row naming report) ----------------
+    //
+    // The user: "showing crash when phh should show, playing kick when hsnare should show, showing hsnare
+    // when ff4's hkick should show." The cause was a key-space confusion, and that is what this pins:
+    // `FF4SNES/names.json` is keyed by the FF4 SAMPLE ID while `FF7PSF/instruments.json` is keyed by the FF7
+    // PROGRAM, so naming an FF4 row out of the FF7 file lands on a different instrument. phh is FF4 id 17,
+    // hsnare 14, hkick 15, crash 16 - and FF7's crash is PROGRAM 65, with no phh/hsnare/hkick at all.
+    //
+    // It is pinned as DATA rather than as the rule itself because the rule lives in the shell
+    // (`pushTrackInstrumentNames`, which decides by the bank in use), and this binary does not link the UI.
+    // The rule's two outcomes are measured end to end in the app: replaced bank -> hsnare/phh, FF7 bank ->
+    // snare/Chh.
+    {
+      const std::filesystem::path ff4NamesPath = "FF4SNES/names.json";
+      std::map<int, std::string> ff4Names;
+      if (std::filesystem::exists(ff4NamesPath)) {
+        std::ifstream nf(ff4NamesPath);
+        std::string line;
+        while (nf && std::getline(nf, line)) {
+          const auto colon = line.find(':');
+          if (colon == std::string::npos) continue;
+          const auto q1 = line.find('"');
+          const auto q2 = line.find('"', q1 + 1);
+          const auto q3 = line.find('"', colon + 1);
+          const auto q4 = line.find('"', q3 + 1);
+          if (q1 == std::string::npos || q2 == std::string::npos || q3 == std::string::npos ||
+              q4 == std::string::npos) {
+            continue;
+          }
+          try {
+            ff4Names[std::stoi(line.substr(q1 + 1, q2 - q1 - 1))] = line.substr(q3 + 1, q4 - q3 - 1);
+          } catch (...) {
+          }
+        }
+      }
+      std::printf("  FF4 names by sample id:");
+      for (const int id : {14, 15, 16, 17}) {
+        std::printf(" %d=%s", id, ff4Names.count(id) != 0 ? ff4Names[id].c_str() : "(missing)");
+      }
+      std::printf("\n");
+      // `AKSEQ_CHECK_EQ` casts both sides to an integer, so string equality goes through AKSEQ_CHECK.
+      AKSEQ_CHECK(ff4Names[17] == "phh");
+      AKSEQ_CHECK(ff4Names[14] == "hsnare");
+      AKSEQ_CHECK(ff4Names[15] == "hkick");
+      AKSEQ_CHECK(ff4Names[16] == "crash");
+      std::ifstream ff7File("FF7PSF/instruments.json");
+      const std::string ff7Text((std::istreambuf_iterator<char>(ff7File)),
+                                std::istreambuf_iterator<char>());
+      AKSEQ_CHECK(ff7Text.find("\"phh\"") == std::string::npos);
+      AKSEQ_CHECK(ff7Text.find("\"hsnare\"") == std::string::npos);
+      AKSEQ_CHECK(ff7Text.find("\"hkick\"") == std::string::npos);
+      // The FF7 catalogue DOES carry a "crash" - under a program key, 65 - which is exactly how a row read
+      // from the wrong file came out looking plausible instead of obviously wrong.
+      AKSEQ_CHECK(ff7Text.find("\"crash\"") != std::string::npos);
+    }
+
     // ---- AND A SONG WHOSE TRACKS LOOP AT DIFFERENT LENGTHS (the user's pedal hi-hat) ----
     //
     // FF4 loops each track by jumping back for ever (docs/24 section 2.1) and the tracks need NOT loop over
