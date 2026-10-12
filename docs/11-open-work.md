@@ -5746,3 +5746,33 @@ NEXT, in order of least work:
 
 (The diagnostic itself is worth keeping: "which APU registers changed in this window" distinguishes a silent
 console from a broken sampler in one run, and it is the first thing to do whenever the sampler reports zero.)
+
+### 44.3 THE FF123 LOOP FILL IS WRONG BY CONSTRUCTION - THE "BREAKS APART" EVIDENCE
+
+The user: *"the psf exports but the song breaks apart."* Read the export's own diagnostics and the exported
+file's loop operands (FF2 song 3, "Chocobo Theme", psfinfo --disasm):
+
+    layout note: the NES channels loop independently, so each endless track carries the repeats that fill the
+                 song's shared window (768 master ticks, the least common multiple of the cycle lengths):
+                 2 track(s) repeat inside it ...
+
+    track 1  endTick 780   op C9 LoopUntil tick 780  count 1
+    track 2  endTick 204   op C9 LoopUntil tick 204  count 4
+    track 3  endTick 204   op C9 LoopUntil tick 204  count 4
+
+**NO CYCLE DIVIDES THE WINDOW.** 204 x 4 = 816 and track 1's cycle is 780 - neither is 768, so the three loops
+do not tile the window they were filled to. Track 1 is in fact LONGER than the window, so it is restarted 12
+ticks early on every pass; tracks 2 and 3 run 48 ticks past it. The parts therefore do not line up on the second
+pass, or the third, and that is precisely "the song breaks apart".
+
+The same export states its own contract: the window is "the least common multiple of the cycle lengths" and is
+capped at 16x (docs/39 6.3, 
+es_to_akao.cpp's shared-window fill). LCM(204, 780) is 13260, so the cap engaged -
+which is the capped tally branch whose own sentence is "the endless cycles share no small common window, so
+every track was left with one pass and the transport loops the longest one". That sentence describes a DIFFERENT
+fallback from what the file contains: the file has count 4 and count 1, not one pass each.
+
+NEXT, and the numbers name the fix: the fill must either use a window every cycle divides (the true LCM, or each
+cycle's own multiple) or, when the cap makes that impossible, say so per track and emit ONE pass for every track -
+never a window some cycle cannot tile. FF1 song 0 is the control: window 3456, "1 track(s) repeat inside it",
+which is the well-behaved case (its own extra note is the re-grid: 2353 events, worst 6 ticks).
