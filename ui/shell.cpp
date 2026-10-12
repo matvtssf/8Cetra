@@ -7844,12 +7844,31 @@ bool MainWindow::openSongByIndexForCheck(int index) {
 // THE SETTINGS FILE IS RESOLVED ONCE. `settingsPath_` is set by the first successful write and read back by
 // every later read, so the app cannot end up writing one candidate and reading another — which is what a
 // fallback-write plus a first-existing read would otherwise do.
+//
+// AND ACROSS SESSIONS THE NEWEST FILE WINS, WHICH IS THE OTHER HALF OF THAT. The write below falls back to
+// the portable file beside the working directory when the preferred path cannot be written — a real case: a
+// roaming profile that is read-only, or the file being held open by another instance of this app while a
+// headless run saves. The READ used to walk the candidate list in a FIXED order and take the first that
+// existed, so a session that had fallen back to the portable file was read back from the stale preferred one:
+// the user's *"is there something that keeps overwriting my config file?"* and "it's supposed to remember the
+// position of my window and whether it's maximized" and "it doesn't remember the dividers" are all this —
+// two files, both written, only one ever read. The newest is the one this app wrote last, wherever that was;
+// the candidate order is kept only to break a tie.
 std::filesystem::path MainWindow::readableSettingsPath() {
   std::error_code ec;
+  std::filesystem::path newest;
+  std::filesystem::file_time_type newestTime{};
   for (const auto& candidate : settingsCandidates()) {
-    if (std::filesystem::exists(candidate, ec)) return candidate;
+    std::error_code existsEc;
+    if (!std::filesystem::exists(candidate, existsEc)) continue;
+    const std::filesystem::file_time_type written = std::filesystem::last_write_time(candidate, ec);
+    if (newest.empty() || (!ec && written > newestTime)) {
+      newest = candidate;
+      newestTime = written;
+    }
+    ec.clear();
   }
-  return {};
+  return newest;
 }
 
 std::filesystem::path MainWindow::activeSettingsPath() {
