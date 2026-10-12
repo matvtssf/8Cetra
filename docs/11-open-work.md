@@ -5954,3 +5954,31 @@ WHAT THIS LEAVES, for the next round, in order:
    delay fix. Land it together with the three test expectations updated (163 -> 168) and a measurement before and
    after, so the change and its evidence travel together.
 3. ReverbDepth is in and verified (f2d886b); the ear is the judge of whether the pulses now sound wet.
+
+### 44.10 THE ENCODER IS FAITHFUL AT THE START - THE LATE PULSE IS THE SOURCE'S OWN REST
+
+The probe 44.9 asked for: compare what the model says it has with what the file contains, per track. FF2 song 3,
+the shell's own line versus psfinfo --disasm:
+
+    model:  tracks (notes/ties/rests/endTick): 0:30/3/17/780  1:4/0/9/204  2:6/0/9/204
+
+    file:   track 1  notes 30  firstNoteTick 0    lastNoteTick 776   (endTick 780)
+            track 2  notes  4  firstNoteTick 36   lastNoteTick 180   (endTick 204)
+            track 3  notes  6  firstNoteTick 12   lastNoteTick 180   (endTick 204)
+
+EVERY NOTE COUNT MATCHES EXACTLY. Nothing was dropped, duplicated or moved by the encoder, and track 2 (a pulse)
+GENUINELY begins at tick 36 - the source's own rest, not an export artifact. At this tempo tick 36 lands right
+where the SPU trace saw that voice arrive (irst_active=0.4620 s, 44.6), so the two measurements agree about the
+cause and neither is a defect.
+
+WHAT THIS MEANS FOR THE USER'S "OUT OF SYNC": the entry is faithful, so either the original really does enter that
+way (and the sequencer's playback sounds the same as the export at the start), or the drift they hear happens
+LATER than the first note. That makes the remaining question a per-note alignment over several seconds, not a
+start offset - which is exactly what the two-oracle comparison was asked to answer, and the hardware side of it
+still needs a console that is actually playing (44.2: FF1's title is silent, so try the USA FF2 prototype or the
+Japanese FF3, whose titles are the candidates).
+
+NEXT PROBE, concrete: run the APU sampler (scratch/nes/apu_trace.py) against a console that is playing, take the
+psf-side trace of the same song, align on the FIRST note of each channel and print the per-note error series for
+ten seconds. A flat series means the export matches the hardware and the "desync" is the source's own phrasing; a
+ramp means a tempo/tick law, and the frame where it starts names the event.
