@@ -1394,6 +1394,27 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
   return std::make_shared<const AkaoBank>(std::move(built.bank));
 }
 
+
+// =============================================================================
+// ONE CALL FOR ANY SNES DRIVER
+// =============================================================================
+
+std::shared_ptr<const AkaoBank> akaoSnesBankForImport(std::string_view driverId,
+                                                      std::span<const std::uint8_t> rom,
+                                                      std::span<const std::uint8_t> spc,
+                                                      const char* songTitle,
+                                                      std::string* detail) {
+  // AN UNKNOWN ID IS REFUSED RATHER THAN DEFAULTED. Falling back to one of the two builders would produce a
+  // bank from the WRONG GAME, which plays wrong samples and looks exactly like success -- the failure shape
+  // this project keeps having to unpick. `detail` is always set on this path so a caller can say why.
+  if (driverId == "ff4") return buildFf4BankForImport(rom, spc, detail);
+  if (driverId == "ff5") return buildFf5BankForImport(rom, spc, detail, songTitle);
+  if (detail != nullptr) {
+    *detail = "no SNES bank builder for driver '" + std::string(driverId) + "'";
+  }
+  return nullptr;
+}
+
 // =============================================================================
 // THE FF5 BANK
 // =============================================================================

@@ -6827,13 +6827,17 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (replaceSnesBank_) {
     const std::string bankSongTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
-    bankOverride =
-        akseq::play::buildFf5BankForImport(romBytes_, bytes, &snesBankDetail_, bankSongTitle.c_str());
+    // ONE CALL, NOT A BRANCH ON THE GAME. `driverId_` is what this import already resolved from the image,
+    // so the bank follows the same identity the rest of the pane reports -- and a driver with no builder is
+    // refused by name rather than falling back to some other game's bank, which would play wrong samples and
+    // look exactly like success.
+    bankOverride = akseq::play::akaoSnesBankForImport(driverId_, romBytes_, bytes,
+                                                      bankSongTitle.c_str(), &snesBankDetail_);
     if (bankOverride == nullptr) {
-      // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, or no library row matching
-      // this song's loaded slots), and playback falls back to the FF7 bank rather than playing silence as
-      // though the replacement had worked.
-      if (snesBankDetail_.empty()) snesBankDetail_ = "FF5 bank: not built; playing through the FF7 bank";
+      // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
+      // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
+      // than playing silence as though the replacement had worked.
+      if (snesBankDetail_.empty()) snesBankDetail_ = "no bank built; playing through the FF7 bank";
     }
   }
   if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {

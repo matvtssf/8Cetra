@@ -133,6 +133,16 @@ struct SnesImportDriver {
   std::string (*nameForRow)(std::span<const std::uint8_t> image, int songIndex, int row) = nullptr;
 };
 
+// WHERE THE BANK BUILDER LIVES, and why it is NOT a member of the struct above.
+//
+// A driver's bank answers "give me a playable bank for this song", and both games answer it -- so it looks
+// like a member here. It cannot be one: the bank type is `akseq::play::AkaoBank`, and `play` already depends
+// on `codec`, so naming it in this header would make the dependency mutual to save one branch.
+//
+// It lives instead in `play/akao_bank.h` as `akaoSnesBankForImport(driverId, ...)`, keyed by the same driver
+// id this registry assigns. The caller makes ONE call and does not branch on the game -- which is the point
+// the member would have served, obtained without inverting a layer.
+
 // --- the registry ------------------------------------------------------------------------------------
 
 // Every registered driver, in probe order. A third party adds one by adding an entry to the registry, which

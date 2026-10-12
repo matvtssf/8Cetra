@@ -41,6 +41,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace akseq::play {
@@ -438,6 +439,24 @@ struct Ff4Bank {
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildFf5BankForImport(
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr, const char* songTitle = nullptr);
+
+// ---- ONE CALL FOR ANY SNES DRIVER, keyed by the id the import registry assigns ---------------------
+//
+// WHY THIS IS HERE AND NOT A MEMBER OF `codec::snes::SnesImportDriver`. A driver's bank answers "give me a
+// playable bank for this song" and both games answer it, so it looks like a member of that interface. It
+// cannot be one: the bank type is THIS header's, and `play` already depends on `codec`, so naming
+// `AkaoBank` there would make the dependency mutual to save one branch.
+//
+// So the dispatch is keyed by driver id instead, and the caller makes ONE call without branching on the
+// game -- which is the whole point the member would have served. **`driverId` is validated**: an unknown id
+// returns null with `detail` set rather than silently building some other game's bank, because a bank built
+// by the wrong driver plays wrong samples and looks like success.
+//
+// `songTitle` is needed only by FF5, whose per-song bank is restricted through the recorded slot table keyed
+// by snapshot ordinal. FF4 ignores it.
+[[nodiscard]] std::shared_ptr<const AkaoBank> akaoSnesBankForImport(
+    std::string_view driverId, std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
+    const char* songTitle = nullptr, std::string* detail = nullptr);
 
 // =============================================================================
 // PUTTING A DIFFERENT BANK INTO A PSF IMAGE
