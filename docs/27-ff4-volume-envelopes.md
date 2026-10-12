@@ -193,3 +193,41 @@ single hardcoded field set for all 22 instruments (`ff4AdsrFields`), which is wh
 applied" — the FF4 articulations all share one synthetic envelope, and the GAIN data that would
 differentiate them is not read at all. Both are conversion work, not research work, and neither is done
 here.
+
+## 7. MEASURED: the intro of Main Theme is a CRESCENDO on hardware and a DECRESCENDO in our import
+
+The user: *"FF4 Main Theme, can you measure the volume crescendo in the intro of the song in mesen and the
+psf spu apps via mcp? it seems like the volume fades are going the wrong direction."* Measured on both
+sides, and the direction IS inverted.
+
+| side | how | the intro |
+|---|---|---|
+| **hardware** (Mesen 2 MCP, the `07a Main Theme` SPC) | `scratch/vol/hw_volume_sampler.py` sampling the S-DSP register file once per emulated frame from **frame 0**; the port opens in `Emulator::Initialize`, so the sampler must connect *while Mesen boots* — a launcher-gated sampler starts ~210 frames (3.5 s) late, which is what the first attempt lost | **RISING from silence**: voice 1 `3 → 7 → 13 → 18 → 21` over the first 4 s; voice 2 `0 → 5 → 9 → 14 → 16`; voices 0/3/4/5/6/7 enter from 0 at ~4 s. `MVOL` 64 and `EVOL` 35 are **constant**, so the fade is per-voice VOL, not a global one. |
+| **ours** (PSF-SPU-Player MCP → `tools/spu_volume_trace.py`) | the imported `Main Theme` played by the PSX SPU: 611 `VOLL` writes over 12 s | **FALLING**: voice 1 `9631 → 4958` monotonically over the first 2.3 s, then held; voice 2 `4695 → 3691`. |
+
+**The mechanism, and why the sign is what it is.** FF4's `0xF2` (this document's section 4) ramps the
+**driver's per-voice volume** from wherever it currently is — and at a song's start that is *low or zero*,
+which is what the hardware shows — up to the target. The converter maps that fade onto FF7's
+`0xA9 ExpressionFade` (`akao_snes_v1.cpp:1090`), which ramps the **expression**, and the expression starts
+at the player's default of maximum. So the hardware ramps `low → target` while we ramp `max → target`: same
+target, opposite direction. The export says it plainly - track 6's intro is
+
+```
+tick 0    A3 Volume 67
+tick 384  A3 Volume 15          <- the source's volume came DOWN to 15
+tick 384  A9 ExpressionFade length 96 target 110   <- and our fade starts from expression 127
+```
+
+**The fix is not a sign to flip, and that is why it is written down rather than guessed.** `0xA9` ramps a
+different quantity from the one FF4 ramps, so the two candidates are:
+
+1. **Emulate the driver's own volume variable**: track the per-track volume the source has set (its
+   `F2 fade==0` writes and the last fade target), and emit `0xA8 Expression <that value>` before the `0xA9`
+   so the ramp starts where the hardware's does. Needs the player's Volume-vs-Expression combination rule to
+   be confirmed first, or the level is applied twice.
+2. **Ramp the volume dimension itself** — a staircase of `0xA3 Volume` steps instead of one `0xA9` — faithful
+   to what the hardware register does, at the cost of many events and a different sound between steps.
+
+Either way the acceptance test is a listen against the hardware capture: `scratch/vol/hw_intro2.tsv` (the
+hardware, 1500 frames from 0) beside the same window of our render. The numbers to match are the table above.
+
