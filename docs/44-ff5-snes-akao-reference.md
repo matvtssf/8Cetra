@@ -903,19 +903,29 @@ a target, so a converter cannot simply "move the note" — it has to emit a ramp
 
 ### 5.1 Modulation — vibrato, tremolo, pan LFO, pitch modulation
 
-**[?] The FF5 row of the docs/32 modulator schema is NOT yet measurable, and the reason is a property of
-the fixture set rather than a lack of effort.** The instrument exists and is validated (below), but **the
-snapshots cannot carry the driver all the way to playback**, and that is now diagnosed to the byte.
+**[?] The FF5 row of the docs/32 modulator schema is DELIVERED WITH ZERO `[M]` NUMBERS.** All 17 fields are
+present per effect, every physical-unit field is marked `[U]` with the exact test that would settle it, and
+each cell is split into "read from the code" versus "needs a trace". The task's status is recorded as
+**`BLOCKED_ON_MEASUREMENT`** rather than presented as finished.
 
-**[V] The blocker: the driver's init waits on a handshake from the MAIN CPU.** At ARAM `$0267`–`$0270` the
-driver reads port `$FE` and loops on `BEQ` until it has taken **16 non-zero reads**. Port `$FE` is driven by
-the main CPU, and **a `.spc` restores only the SPC's own state — nothing is left to drive that port.** So a
-standalone boot stalls before the music loop at `$028C` (which polls the timer output `$FD`).
+**The block is structural, and it is a property of the fixture set rather than a lack of effort: a `.spc`
+snapshot contains no main-CPU commands, and FF5's driver cannot advance a song without them.** The evidence
+is below, and it is the most important structural finding of this round.
 
-**This also resolves a puzzle that looked like a contradiction.** A trace shows `dsp_writes = 0` while the
-DSP register file reads `MVOL $7F`, `EVOL $19`, `DIR $1B` — i.e. populated registers with no writes. Those
-are the **dump-time** values, not values the run set. The registers were already configured when the snapshot
-was taken; the run never gets far enough to write them.
+**[V] The blocker is not a bug in the instrument and not merely a boot handshake: FF5's driver is
+command-driven, and a snapshot contains no commands.** At ARAM `$0D68` the driver reads the main CPU's port
+`$F4` and **returns immediately if nothing is there** — see §5.1.1, where the receiver and its echo
+handshake are quoted. The instrument that could measure this row is built and validated (§5.1.2); what it
+lacks is the command stream a main CPU would send.
+
+*(For the record, an earlier revision of this section attributed the stall to a port-`$FE` handshake at
+`$0267`. That loop exists but is **never reached** — see §5.1.1's instrumentation — and the correction is
+recorded because two agents independently tightened it.)*
+
+**That also resolves a puzzle that looked like a contradiction.** A trace shows `dsp_writes = 0` while the
+DSP register file reads `MVOL $7F`, `EVOL $19`, `DIR $1B` — populated registers with no writes. Those are
+the **dump-time** values, not values the run set: the registers were already configured when the snapshot
+was taken, and the run never gets far enough to write them.
 
 **[V] The instrument itself is validated and fast.** An SPC700 interpreter with a DSP write trace was built
 and checked by 90 assertions, all passing, plus four deliberate-break modes that each fail as they should
@@ -976,32 +986,75 @@ $0295  F6 DF 19   MOV A,!$19DF+Y  ; the loader loop
 $02A1  FE F2      DBNZ Y,$0295    ; <- THE SNAPSHOT PC
 ```
 
-The snapshot PC sits *inside* a loop whose entry is the `BEQ $028C` at `$0291`, gated on `dp $EB` — which
-reads non-zero in every snapshot. **So the dump was taken from this parked state, and running from it
-executes the driver's idle path by design.**
+The snapshot PC sits *inside* a loop whose entry is the `BEQ $028C` at `$0291`, gated on `dp $EB`.
 
-> **[?] The port-replay plan is therefore a HYPOTHESIS, not a result, and it is recorded that way.**
-> Replaying the main CPU's APU port writes *may* change the `dp $EB` decision and get the driver moving; it
-> is **untested until a capture exists**. The cheap question that decides it: **what sets `dp $EB`, and does
-> it ever change during a run?** If it never changes, these snapshots are idle-state dumps and the right
-> instrument is a **mid-playback snapshot** rather than a port replay.
+**[V] But that loop is never entered either — execution parks one level earlier, and `$028C` is never
+reached at all.** Point-instrumented over 120,000 instructions:
 
-**[?] What would unblock it**, in order of how cheap it looks:
+| measurement | result |
+|---|---|
+| times the music loop `$028C` is entered | **0** |
+| times `$0D68` (the routine it calls) is entered | **0** |
+| reads of ports `$F4`–`$F7` (main CPU ↔ SPC) | **0** |
+| writes to `dp $EB` / `$EC` over 10 emulated seconds | **0** — it reads `$FF` and never changes |
+| hot PCs | `$02F1`–`$0300`, ~9,973 hits each |
+| times the outer work loop at `$02D7` ran | 5 |
 
-1. **A snapshot taken MID-PLAYBACK.** This sidesteps the question entirely, and there is evidence it is the
-   real answer: **the fixture set's uniform load PC `$02A1` in 61 of 68 files** suggests all 68 were dumped
-   from this same parked state, i.e. one provenance rather than 68 independent captures.
-2. The main CPU's writes to the SNES APU ports `$2140`–`$2143` (the SPC's `$F4`–`$F7`), logged from reset
-   through the start of a song and replayed into the interpreter's `port_in[]`.
+**So `dp $EB` is a captured value, not a driven one** — nothing writes it, and the `BEQ` question is real
+but moot: the driver is parked in the **delay routine at `$02F1`–`$0300`** after running its per-voice work
+loop exactly five times. That is also the precise reason a synthetic handshake changes nothing: port `$FE`
+is never read because `$0270` is never reached, and `$0270` is never reached because `$028C` is never
+reached.
 
-**Either closes four open items at once**: this section's `[M]` measurements, the `$192F` duration-ordering
-test (Q-10), the tie-versus-rest question (Q-14), and where `$FA`/`$F9` land (Q-17).
+### 5.1.1 Why the port trace is NECESSARY, not merely plausible
 
-**Until then the modulation laws are read from the driver and tagged `[D]`** — the handlers, the LFO tables
-and the operand→rate/depth laws are static facts, and combined with the census's operand histograms
-(`$D7`/`$D8` vibrato, `$D9` tremolo at 14 occurrences in 5 songs) they give a quantitative answer to "which
-modulation does FF5 actually use" without executing anything. **That work is the deliverable now, tagged
-`[D]` throughout, deliberately.**
+**[V] `$0D68` — the routine the music loop calls — is the main-CPU command receiver, and it is
+idle-driven:**
+
+```
+$0D68  F8 F4      MOV X,dp $F4     ; read main-CPU byte 0
+$0D6A  F0 3B      BEQ $0DA7        ; nothing there -> RETURN
+$0D6C  BA F6      MOVW YA,dp $F6
+$0D6E  DA C3      MOVW dp $C3,YA
+$0D70  BA F4      MOVW YA,dp $F4
+$0D72  DA C1      MOVW dp $C1,YA
+$0D74  C4 F4      MOV dp $F4,A
+$0D76  64 F4      CMP A,dp $F4
+$0D78  F0 FC      BEQ $0D76        ; wait for the main CPU to ECHO the byte back
+$0D7A  5D         MOV X,A
+$0D7B  10 0D      BPL $0D8A        ; then dispatch on X: $12DB, $0FFE, $0EE2, ...
+```
+
+**With no port traffic the routine returns immediately at `$0D6A`. The driver cannot advance a song without
+main-CPU traffic, by construction.** That settles the route: replaying the main CPU's APU port writes is
+**the necessary unblock**, not one option among several — and it also argues *against* the mid-playback
+snapshot I had favoured, because such a snapshot would start from an unknown song state with no way to learn
+what command stream produced it.
+
+> **This reverses the recommendation in the previous revision of this section**, which suggested a
+> mid-playback snapshot might be the cheaper route. It was written before `$0D68` was decoded. The
+> handshake here is not a boot-time nuisance — it is the driver's command interface, and a `.spc` snapshot
+> by definition contains no commands.
+
+**And `EON`'s write path is confirmed from this direction too.** `$0E1E`–`$0E22` is
+`MOV A,#$00 / MOV Y,#$4D / CALL $0655` — **`EON` is written `$00` on the per-frame path**, and the branch at
+`$0E1C` (`MOV dp $C0,A`) is what carries a non-zero mirror value into it. So the non-zero `EON` in the
+snapshots comes from the **loader/init** path (§5.2), not from a per-frame rewrite of a shadow. That
+independently confirms §5.2's loader-loop finding from a second reading of the code.
+
+### 5.1.2 The modulation task's scope, stated honestly
+
+**[?] The docs/32 FF5 row is delivered with ZERO `[M]` numbers.** All 17 fields are present per effect,
+every physical-unit field is marked `[U]` with the exact test that would settle it, and each is split into
+"read from the code" versus "needs the trace". The dossier records the status as
+**`BLOCKED_ON_MEASUREMENT`** with the reason above rather than presenting the row as finished.
+
+**[V] And a warning about the numbers that must NOT be quoted:** a raw byte-frequency scan over the song
+region gives `$D7` = 816, `$D8` = 207, `$D9` = 175 across 68 songs — **those are not usage counts.** In a
+variable-length command stream an operand byte is indistinguishable from an opcode byte, so a raw scan
+counts both. **The parsed census's figures are the ones that mean something** (`$D9` tremolo at 14 events
+in 5 songs, §5.4), and the raw numbers are recorded here only so a future reader recognises them as noise
+rather than discovering them and believing them.
 
 ### 5.2 Echo
 
@@ -1976,6 +2029,8 @@ what stops the next round re-opening it.
 | Q-15 | ~~What writes the live `EON` (`$4D`) value?~~ **ANSWERED** — the per-voice register loader loop at `$0293`–`$02A1`, which copies `mem[dp $C5]` into DSP `$4D`. Confirmed by `DSP $4D == dp $C5` in **68/68** snapshots, with 8 of 8 predictions holding. §5.2. | — |
 | Q-16 | **The remaining 108 failed tracks** (of 536) in the corrected census. | **OPEN.** The narrow next step: diff the walk's operand widths against the authoritative table at `$1887`, then run one failing track (101 track 0 from `$1C29`) through the interpreter and show where the static walk and the driver diverge. |
 | Q-17 | **Where does `FA 35 19` actually land?** The operand is relative (`ADDW YA,$06` at `$09A1`), but `dp $06`/`$07` is a **runtime** quantity written by the driver itself (`$0E54`/`$0E59`/`$0E61`, `$15DA`), so the snapshot's stored value need not be the one in force at that moment. | **OPEN, one measurement.** Read `dp $06`/`$07` at the moment the event executes — a trace, or the interpreter with a watch on `dp $06`. Determines whether the end of songs 217/218/219/220 reaches the shared phrase at `$195E`, and therefore whether an octave glide is present. §4.1. |
+| Q-19 | **What is the main CPU's own driver doing during those 28 ms?** The main CPU streams commands to the SPC through ports `$2140`–`$2143`; knowing the call sites in the main program would explain why the `.spc` set was dumped where it was. | **OPEN, and genuinely outside this round's fixtures** — it requires disassembling the main program in `Final Fantasy V (Japan).sfc`, which is a different task from reverse-engineering the sound driver. Named so a future round can decide whether it is worth it. |
+| Q-20 | **Is there a mid-playback `.spc` on this machine?** | **OPEN, and it is the cheapest remaining route.** Any `.spc` whose load PC is not `$02A1` and whose timers are running would show what a live driver state looks like; the dump path and the playback path can then be compared directly, and the port trace becomes unnecessary. |
 | Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** It is byte-identical in 217/218/219/220 and absent in 221. | **OPEN.** Same measurement as Q-17. Its last two commands are `D2 FA` (volume) and then `D4 82` (pan), so it is a short scripted outro rather than a jump into a phrase. §4.1. |
 | Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
 | Q-13 | Is there a ROM song table? | **OPEN, and probably no.** Re-tested with the correct HiROM mapping: longest consecutive pointer run is 1; the 67 offsets have 65 distinct gaps, refuting a `base + index × stride`; and 31 of 66 adjacent filename pairs are ROM-order inverted. §6.2. |
