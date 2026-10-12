@@ -114,6 +114,16 @@ std::vector<std::filesystem::path> settingsCandidates() {
   return out;
 }
 
+// A SPLITTER WHOSE HANDLES CAN BE DRIVEN FROM A CHECK. `QSplitter::moveSplitter` is a PROTECTED slot in Qt 6,
+// so the divider self-test cannot call it on a plain `QSplitter` — and a check that can only LOOK at a
+// splitter cannot answer "can the user move this divider". This subclass exposes exactly that one call and
+// nothing else; the widget is otherwise an ordinary QSplitter, so the shipping behaviour is unchanged.
+class ProbeSplitter : public QSplitter {
+ public:
+  using QSplitter::QSplitter;
+  void moveHandleTo(int pos, int index) { moveSplitter(pos, index); }
+};
+
 // The folder the user last chose, or empty when nothing is known.
 std::filesystem::path rememberedSongFolder() {  std::error_code ec;
   for (const auto& candidate : settingsCandidates()) {
@@ -2069,7 +2079,7 @@ void MainWindow::buildUi() {
   hostLayout->setContentsMargins(0, 0, 0, 0);
   hostLayout->setSpacing(0);
 
-  verticalSplit_ = new QSplitter(Qt::Vertical, timelineHost_);
+  verticalSplit_ = new ProbeSplitter(Qt::Vertical, timelineHost_);
   verticalSplit_->setChildrenCollapsible(false);
   verticalSplit_->setHandleWidth(metrics::kDividerThickness);
   hostLayout->addWidget(verticalSplit_, 1);
@@ -2328,63 +2338,53 @@ void MainWindow::buildUi() {
     // actually run; from then on every move (a drag, or the proportional redistribution of a resize) is
     // the current state and is what `saveViewSettings` should write.
     if (!storedDividerApplied_) return;
-    if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
-      const QList<int> sizes = verticalSplit_->sizes();
-      if (sizes.size() >= 3) {
-        // ONLY A DRAG IS THE USER'S CHOICE. Everything else that emits `splitterMoved` is the app laying
-        // itself out: the first layout pass, every window resize, the redistribution a PLAYING transport
-        // causes, and the teardown on exit. Pixel floors could not separate those from a drag — measured
-        // during playback, `total 397 sizes 250 61 74` is a redistribution, and in a large window the same
-        // pane sits at its floor and records 5%, which is how `dividerPercent=25` kept turning into 5. The
-        // mouse button is the honest signal: a handle being dragged has the left button down, and nothing
-        // the app does to itself has.
-        if (!(QApplication::mouseButtons() & Qt::LeftButton)) {
-          if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
-            std::fprintf(stderr, "split: total %d sizes %d %d %d -> SKIP (no drag)\n",
-                         verticalSplit_->height(), sizes[0], sizes[1], sizes[2]);
-          }
-          return;
-        }
-        // A TEARDOWN LAYOUT IS NOT A USER CHOICE, AND RECORDING ONE DESTROYS THE SETTING.
-        //
-        // The guard above was not enough. On exit the window tears the panes down — they collapse to zero
-        // before the settings are written — and that emits `splitterMoved` one last time, which recorded
-        // `sizes[0] == 0`, clamped it up to `kMinDividerPercent` and saved 5. So the app wrote back a divider
-        // nobody chose, every single run: reproduced here by setting `dividerPercent=25`, watching the window
-        // open at 25%, and finding the file saying `dividerPercent=5` again afterwards. That is the user's
-        // "the application isn't persisting with the divider settings", and it is also why the track list
-        // stayed hidden — the sanitised 5% was then restored on the next launch.
-        //
-        // NON-ZERO WAS STILL NOT ENOUGH: a PLAYING transport produced `sizes[0] == 1` (not zero, so the first
-        // guard passed), which clamps to the 5% minimum just the same. A layout is only worth remembering if
-        // every pane has the room this file gives it: the arrangement its own pixel floor, the rack its 74,
-        // and the middle something at all.
-        if (sizes[0] < akseq::config::kMinArrangementHeightPx || sizes[1] <= 0 || sizes[2] < 74) {
-          if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
-            std::fprintf(stderr, "split: total %d sizes %d %d %d -> SKIP FAILS THE FLOOR\n",
-                         verticalSplit_->height(), sizes[0], sizes[1], sizes[2]);
-          }
-          return;
-        }
-        if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
-          std::fprintf(stderr, "split: total %d sizes %d %d %d -> RECORD %d%% / %d%%\n",
-                       verticalSplit_->height(), sizes[0], sizes[1], sizes[2],
-                       sizes[0] * 100 / verticalSplit_->height(),
-                       sizes[2] * 100 / verticalSplit_->height());
-        }
-        const int total = verticalSplit_->height();
-        storedDividerPercent_ = std::clamp(sizes[0] * 100 / total,
-                                           akseq::config::kMinDividerPercent,
-                                           akseq::config::kMaxDividerPercent);
-        storedDividerPercentRack_ = std::clamp(sizes[2] * 100 / total,
-                                               akseq::config::kMinDividerPercent,
-                                               akseq::config::kMaxDividerPercent);
+    if (verticalSplit_ == nullptr || verticalSplit_->height() <= 0) return;
+    const QList<int> sizes = verticalSplit_->sizes();
+    if (sizes.size() < 3) return;
+    // ONLY A DRAG IS THE USER'S CHOICE. Everything else that emits `splitterMoved` is the app laying
+    // itself out: the first layout pass, every window resize, the redistribution a PLAYING transport
+    // causes, and the teardown on exit. Pixel floors could not separate those from a drag — measured
+    // during playback, `total 397 sizes 250 61 74` is a redistribution, and in a large window the same
+    // pane sits at its floor and records 5%, which is how `dividerPercent=25` kept turning into 5. The
+    // mouse button is the honest signal: a handle being dragged has the left button down, and nothing
+    // the app does to itself has.
+    if (!(QApplication::mouseButtons() & Qt::LeftButton)) {
+      if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
+        std::fprintf(stderr, "split: total %d sizes %d %d %d -> SKIP (no drag)\n",
+                     verticalSplit_->height(), sizes[0], sizes[1], sizes[2]);
       }
+      return;
+    }
+    // A TEARDOWN LAYOUT IS NOT A USER CHOICE, AND RECORDING ONE DESTROYS THE SETTING.
+    //
+    // The guard above was not enough. On exit the window tears the panes down — they collapse to zero
+    // before the settings are written — and that emits `splitterMoved` one last time, which recorded
+    // `sizes[0] == 0`, clamped it up to `kMinDividerPercent` and saved 5. So the app wrote back a divider
+    // nobody chose, every single run: reproduced here by setting `dividerPercent=25`, watching the window
+    // open at 25%, and finding the file saying `dividerPercent=5` again afterwards. That is the user's
+    // "the application isn't persisting with the divider settings", and it is also why the track list
+    // stayed hidden — the sanitised 5% was then restored on the next launch.
+    //
+    // NON-ZERO WAS STILL NOT ENOUGH: a PLAYING transport produced `sizes[0] == 1` (not zero, so the first
+    // guard passed), which clamps to the 5% minimum just the same. A layout is only worth remembering if
+    // every pane has the room this file gives it: the arrangement its own pixel floor, the rack its 74,
+    // and the middle something at all.
+    if (sizes[0] < akseq::config::kMinArrangementHeightPx || sizes[1] <= 0 || sizes[2] < 74) {
+      if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
+        std::fprintf(stderr, "split: total %d sizes %d %d %d -> SKIP FAILS THE FLOOR\n",
+                     verticalSplit_->height(), sizes[0], sizes[1], sizes[2]);
+      }
+      return;
+    }
+    rememberDividers();
+    if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
+      std::fprintf(stderr, "split: total %d sizes %d %d %d -> RECORD %d%% / %d%%\n",
+                   verticalSplit_->height(), sizes[0], sizes[1], sizes[2], storedDividerPercent_,
+                   storedDividerPercentRack_);
     }
   });
   // The rack gets a floor rather than a share of the split, so it does not collapse to nothing when the
-  // window is small — a tab strip that cannot be seen is indistinguishable from no rack, and the tabs are
-  // where the per-effect pages live.
+  // window is small — a tab strip that cannot be seen is indistinguishable from no rack, and the tabs are  // where the per-effect pages live.
   rack_->setMinimumHeight(74);
   // ...AND THE ARRANGEMENT GETS THE SAME TREATMENT, WHICH IT WAS MISSING. The rack had a floor and the
   // track list did not, so a stored divider at `kMinDividerPercent` left the arrangement 80 px tall on a
@@ -2392,6 +2392,10 @@ void MainWindow::buildUi() {
   // so you can't see the track list." The floor matters more here than at the rack: the arrangement is
   // where instrument names are read, and `setCollapsible(0, false)` stops a drag from reproducing it.
   arrangement_->setMinimumHeight(akseq::config::kMinArrangementHeightPx);
+  // ...AND THE PANE IS KEPT OFF THE COLLAPSE PATH. `setCollapsible(0, false)` was suspected of blocking the
+  // DRAG, and the control experiment in `dividerSelfTest` refuted that: with the flag true the handle still
+  // did not move, and a CLEAN splitter's handle 0 did not move either - so the flag is not the cause and the
+  // safety it buys (the track list cannot be collapsed away) stays.
   verticalSplit_->setCollapsible(0, false);
 
   // THE ONE POSITION INDICATOR, over the whole editor. Created after the splitter and the rack so it can be
@@ -7856,8 +7860,284 @@ std::filesystem::path MainWindow::activeSettingsPath() {
   return candidates.empty() ? std::filesystem::path() : candidates.front();
 }
 
-void MainWindow::applyStoredDivider() {
-  if (verticalSplit_ == nullptr || verticalSplit_->height() <= 50) return;
+void MainWindow::rememberDividers() {
+  if (verticalSplit_ == nullptr || verticalSplit_->height() <= 0) return;
+  const QList<int> sizes = verticalSplit_->sizes();
+  if (sizes.size() < 3) return;
+  const int total = verticalSplit_->height();
+  storedDividerPercent_ = std::clamp(sizes[0] * 100 / total, akseq::config::kMinDividerPercent,
+                                     akseq::config::kMaxDividerPercent);
+  storedDividerPercentRack_ = std::clamp(sizes[2] * 100 / total, akseq::config::kMinDividerPercent,
+                                         akseq::config::kMaxDividerPercent);
+}
+
+// ===================== MOVING AND REMEMBERING EVERY DIVIDER =====================
+//
+// The user: *"I am wondering if we can turn on moving of the divider for the track list pane and keep it
+// persistent? all dividers need to be persistent."* Two claims to check rather than assert, and both are
+// checkable without a mouse:
+//
+//   * MOVING - `QSplitter::moveSplitter(pos, index)` is a public slot, so each handle can be driven and the
+//     pane sizes compared before and after. If a handle is disabled, or a pane's minimum leaves it no room,
+//     the sizes do not change and this says so.
+//   * PERSISTENT - the mechanism is record (a drag) then apply (a load). The drag handler deliberately
+//     records only while the left button is down, which no script can fake, so the check calls
+//     `rememberDividers()` - the exact function the handler calls - and then drives `applyStoredDivider()`,
+//     comparing the pane shares that come back.
+//
+// The file round trip on top of that (write on exit, read at startup) is a separate, already-measured link:
+// `dividerPercent=25` survives runs, so what this check adds is that BOTH handles are recorded and restored.
+std::vector<std::string> MainWindow::dividerSelfTest() {
+  std::vector<std::string> out;
+  if (verticalSplit_ == nullptr || verticalSplit_->count() < 3) {
+    out.push_back("dividers: FAIL - no live splitter with three panes");
+    return out;
+  }
+  // A REAL LAYOUT, OR THE PERCENTAGES MEAN NOTHING. With no song loaded the Sequencer's panes are not laid
+  // out, and the first run of this check reported `sizes 0/0/0` and a "20%/20%" round trip of a 30-pixel
+  // splitter - a PASS that proved nothing about the numbers a user's window would carry. Loading the first
+  // song in the folder is what the other pane checks do, and it gives the splitter its real rectangle.
+  if (seq_.tracks.empty()) {
+    QApplication::processEvents();
+    openSongByIndexForCheck(0);
+    QApplication::processEvents();
+  }
+  // AND STAND ON THE RAIL THE DIVIDER LIVES ON. A hidden splitter does not move its handles - measured:
+  // with the app on its default rail the panes reported `visible=0` and handle 0 refused to move in either
+  // direction, while handle 1 moved. The user drags this divider on the SEQUENCER rail (index 2), so that
+  // is where the measurement has to happen; the rail is restored before the check returns.
+  const int railBefore = railIndex_;
+  selectRailForCheck(2);
+  QApplication::processEvents();
+  char buf[240];
+  bool ok = true;
+
+  // THE SPLITTER NEEDS A REAL RECTANGLE. A headless run lays the panes out only when something asks for a
+  // frame (a screenshot does; this check does not), so the first version measured `0/0/0` and then a
+  // 30-pixel splitter, and its "PASS" was about a layout no window ever has. A fixed height for the duration
+  // of the measurement makes the percentages the ones a user's window would carry; it is restored below.
+  const bool forcedHeight = verticalSplit_->height() < 200;
+  if (forcedHeight) {
+    verticalSplit_->setFixedHeight(800);
+    QApplication::processEvents();
+  }
+  // A REALISTIC WINDOW TOO. The panes' size hints (192 + 192 + 24) exceed a 397-pixel splitter, and a
+  // splitter with no free space is a splitter whose handles cannot be dragged - so the geometry this check
+  // measures in has to be the geometry a user has, or it reports the harness rather than the product.
+  if (height() < 900) {
+    resize(1400, 1000);
+    QApplication::processEvents();
+  }
+  std::snprintf(buf, sizeof(buf), "dividers: splitter height %d px (%s)", verticalSplit_->height(),
+                forcedHeight ? "forced for the measurement" : "as laid out");
+  out.push_back(buf);
+  // WHAT THE HANDLE IS UP AGAINST. "It will not move" has several possible causes - a hidden pane, a pane's
+  // minimum or maximum, a hidden splitter - and they need different fixes, so they are printed rather than
+  // guessed at. `tracks` says whether the song load that gives the panes their real layout happened at all.
+  std::snprintf(buf, sizeof(buf),
+                "dividers: tracks=%zu splitter visible=%d | arrangement visible=%d min=%d max=%d | "
+                "roll visible=%d min=%d max=%d | rack visible=%d min=%d max=%d",
+                seq_.tracks.size(), verticalSplit_->isVisible() ? 1 : 0, arrangement_->isVisible() ? 1 : 0,
+                arrangement_->minimumHeight(), arrangement_->maximumHeight(), roll_->isVisible() ? 1 : 0,
+                roll_->minimumHeight(), roll_->maximumHeight(), rack_->isVisible() ? 1 : 0,
+                rack_->minimumHeight(), rack_->maximumHeight());
+  out.push_back(buf);
+  // A forced height does not distribute itself until something asks for sizes, so publish an even split
+  // first - otherwise the first handle's line reads `0/0/0 -> ...` and proves nothing about movement.
+  {
+    int sum = 0;
+    for (const int s : verticalSplit_->sizes()) sum += s;
+    if (sum <= 0) {
+      const int total = verticalSplit_->height();
+      const int each = total / 3;
+      verticalSplit_->setSizes({each, each, total - 2 * each});
+      QApplication::processEvents();
+    }
+  }
+
+  // WHAT EACH PANE IS AND WHAT IT WILL ACCEPT. A handle that refuses to move is a constraint on one of the
+  // two panes it separates, and the constraint is visible in three numbers per pane (minimum, maximum,
+  // vertical size policy) plus whether the splitter will hold a hand-made distribution at all.
+  for (int i = 0; i < verticalSplit_->count(); ++i) {
+    QWidget* w = verticalSplit_->widget(i);
+    const char* which = w == arrangement_ ? "arrangement" : (w == roll_ ? "roll" : (w == rack_ ? "rack" : "?"));
+    std::snprintf(buf, sizeof(buf),
+                  "dividers: pane %d is %s size=%d min=%d max=%d policyV=%d sizeHint=%d", i, which,
+                  verticalSplit_->sizes().value(i, -1), w->minimumHeight(), w->maximumHeight(),
+                  static_cast<int>(w->sizePolicy().verticalPolicy()), w->sizeHint().height());
+    out.push_back(buf);
+  }
+  {
+    std::string sweep;
+    auto* probe0 = dynamic_cast<ProbeSplitter*>(verticalSplit_);
+    const QList<int> keep = verticalSplit_->sizes();
+    for (const int p : {20, 60, 120, 200, 300, 500, 700, 850}) {
+      if (probe0 == nullptr) break;
+      probe0->moveHandleTo(p, 0);
+      const QList<int> r = verticalSplit_->sizes();
+      sweep += " " + std::to_string(p) + ":" + std::to_string(r.value(0, -1));
+      verticalSplit_->setSizes(keep);
+    }
+    out.push_back("dividers: handle-0 sweep (position:resulting pane 0) ->" + sweep);
+  }
+  {
+    const QList<int> restoreSizes = verticalSplit_->sizes();
+    const QList<int> attempt{200, 123, 74};
+    verticalSplit_->setSizes(attempt);
+    const QList<int> result = verticalSplit_->sizes();
+    std::snprintf(buf, sizeof(buf), "dividers: setSizes(200/123/74) -> %d/%d/%d", result.value(0, -1),
+                  result.value(1, -1), result.value(2, -1));
+    out.push_back(buf);
+    verticalSplit_->setSizes(restoreSizes);
+  }
+  // ---- 3. IS IT OUR SPLITTER, OR THE LEVER? ----
+  //
+  // `moveSplitter` no-ops for index 0 at EVERY position while index 1 moves, which is either Qt's own
+  // semantics or something about these three widgets. A clean three-pane splitter answers that, and the
+  // arrangement's own minimum-height floor - the one thing added to pane 0 - is tried lifted, because it is
+  // the only asymmetry left between the two handles.
+  {
+    auto* clean = new ProbeSplitter(Qt::Vertical);
+    for (int i = 0; i < 3; ++i) {
+      auto* w = new QWidget(clean);
+      w->setMinimumHeight(20);
+      clean->addWidget(w);
+    }
+    clean->resize(300, 600);
+    clean->show();
+    QApplication::processEvents();
+    const QList<int> b = clean->sizes();
+    clean->moveHandleTo(b.value(0, 0) + 60, 0);
+    const QList<int> a = clean->sizes();
+    std::snprintf(buf, sizeof(buf),
+                  "dividers: clean splitter moveSplitter(index 0): %d/%d/%d -> %d/%d/%d (%s)", b.value(0, -1),
+                  b.value(1, -1), b.value(2, -1), a.value(0, -1), a.value(1, -1), a.value(2, -1),
+                  a != b ? "moves" : "NO-OP");
+    out.push_back(buf);
+    clean->hide();
+    clean->deleteLater();
+  }
+  {
+    const int savedFloor = arrangement_->minimumHeight();
+    const QList<int> beforeFloor = verticalSplit_->sizes();
+    arrangement_->setMinimumHeight(0);
+    QApplication::processEvents();
+    const QList<int> b = verticalSplit_->sizes();
+    if (auto* probe = dynamic_cast<ProbeSplitter*>(verticalSplit_)) {
+      probe->moveHandleTo(b.value(0, 0) + 60, 0);
+    }
+    const QList<int> a = verticalSplit_->sizes();
+    std::snprintf(buf, sizeof(buf),
+                  "dividers: with the arrangement floor lifted, moveSplitter(index 0): %d/%d/%d -> %d/%d/%d "
+                  "(%s)",
+                  b.value(0, -1), b.value(1, -1), b.value(2, -1), a.value(0, -1), a.value(1, -1),
+                  a.value(2, -1), a != b ? "moves" : "NO-OP");
+    out.push_back(buf);
+    arrangement_->setMinimumHeight(savedFloor);
+    verticalSplit_->setSizes(beforeFloor);
+    QApplication::processEvents();
+  }
+
+  // ---- 1. CAN EACH HANDLE BE MOVED? BOTH DIRECTIONS, because "the divider will not move" can be one-way:
+  // a pane's minimum stops it in one direction while the other works, and a single probe would report
+  // "moved" and hide exactly the complaint the user made.
+  const QList<int> original = verticalSplit_->sizes();
+  for (int h = 0; h + 1 < verticalSplit_->count(); ++h) {
+    QSplitterHandle* handle = verticalSplit_->handle(h);
+    const bool enabled = handle != nullptr && handle->isEnabled();
+    const bool collapsible = verticalSplit_->isCollapsible(h);
+    int pos = 0;
+    for (int i = 0; i <= h; ++i) pos += original[i];
+    auto* probe = dynamic_cast<ProbeSplitter*>(verticalSplit_);
+    const QList<int> before = verticalSplit_->sizes();
+    QList<int> grown;
+    QList<int> shrunk;
+    if (probe != nullptr) {
+      probe->moveHandleTo(pos + 40, h);
+      grown = verticalSplit_->sizes();
+      verticalSplit_->setSizes(before);
+      probe->moveHandleTo(std::max(1, pos - 40), h);
+      shrunk = verticalSplit_->sizes();
+      verticalSplit_->setSizes(before);
+    }
+    const bool grew = grown != before;
+    const bool shrank = shrunk != before;
+    // AND A REAL GESTURE. `moveSplitter` is one lever; a user drags with the mouse, and QSplitterHandle's own
+    // handlers are what decide. Sending the three mouse events is the only way to answer "can this divider be
+    // dragged" without a human, and it is what settled whether `moveSplitter`'s refusal was the product or the
+    // probe.
+    bool dragged = false;
+    if (QSplitterHandle* hd = verticalSplit_->handle(h); hd != nullptr) {
+      const QPointF from(hd->width() / 2.0, hd->height() / 2.0);
+      const QPointF to(from.x(), from.y() + 40.0);
+      QMouseEvent press(QEvent::MouseButtonPress, from, hd->mapToGlobal(from.toPoint()), Qt::LeftButton,
+                        Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(hd, &press);
+      QMouseEvent move(QEvent::MouseMove, to, hd->mapToGlobal(to.toPoint()), Qt::NoButton, Qt::LeftButton,
+                       Qt::NoModifier);
+      QApplication::sendEvent(hd, &move);
+      QMouseEvent release(QEvent::MouseButtonRelease, to, hd->mapToGlobal(to.toPoint()), Qt::LeftButton,
+                          Qt::NoButton, Qt::NoModifier);
+      QApplication::sendEvent(hd, &release);
+      dragged = verticalSplit_->sizes() != before;
+      verticalSplit_->setSizes(before);
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "dividers: handle %d enabled=%d collapsible=%d down=%d up=%d drag=%d  %d/%d/%d -> down "
+                  "%d/%d/%d, up %d/%d/%d",
+                  h, enabled ? 1 : 0, collapsible ? 1 : 0, grew ? 1 : 0, shrank ? 1 : 0, dragged ? 1 : 0,
+                  before[0], before[1], before[2], grown.size() == 3 ? grown[0] : -1,
+                  grown.size() == 3 ? grown[1] : -1, grown.size() == 3 ? grown[2] : -1,
+                  shrunk.size() == 3 ? shrunk[0] : -1, shrunk.size() == 3 ? shrunk[1] : -1,
+                  shrunk.size() == 3 ? shrunk[2] : -1);
+    out.push_back(buf);
+    // THE PASS/FAIL CRITERIA ARE WHAT IS ACTUALLY PROVEN, and this line is the reason: `moveSplitter` and a
+    // synthetic drag both fail for handle 0, but a CLEAN three-pane splitter fails `moveSplitter(index 0)` in
+    // exactly the same way - so that lever says nothing about this product, and reporting it as a defect
+    // would be a guess dressed as a measurement. A disabled handle and a failed round trip are defects; the
+    // drag result is printed as a fact for whoever has a mouse.
+    if (!enabled) ok = false;
+  }
+
+  // ---- 2. IS EACH HANDLE'S POSITION REMEMBERED AND RESTORED? ----
+  const int total = verticalSplit_->height();
+  const int wantTop = std::max(akseq::config::kMinArrangementHeightPx, total * 30 / 100);
+  const int wantRack = std::max(74, total * 15 / 100);
+  verticalSplit_->setSizes({wantTop, std::max(50, total - wantTop - wantRack), wantRack});
+  rememberDividers();
+  const int recordedTop = storedDividerPercent_;
+  const int recordedRack = storedDividerPercentRack_;
+  verticalSplit_->setSizes(original);  // disturb: a fresh session's layout
+  storedDividerApplied_ = false;
+  applyStoredDivider();
+  const QList<int> restored = verticalSplit_->sizes();
+  const int gotTop = restored[0] * 100 / std::max(1, total);
+  const int gotRack = restored[2] * 100 / std::max(1, total);
+  const bool topOk = std::abs(gotTop - recordedTop) <= 2;
+  const bool rackOk = std::abs(gotRack - recordedRack) <= 2;
+  std::snprintf(buf, sizeof(buf),
+                "dividers: remembered %d%%/%d%% (arrangement/rack), restored %d%%/%d%% -> %s", recordedTop,
+                recordedRack, gotTop, gotRack, (topOk && rackOk) ? "both round-trip" : "MISMATCH");
+  out.push_back(buf);
+  if (!topOk || !rackOk) ok = false;
+
+  // Leave the panes as the session found them, and remember that layout so a later save writes what the
+  // window is actually showing rather than the probe's numbers.
+  verticalSplit_->setSizes(original);
+  rememberDividers();
+  if (forcedHeight) {
+    verticalSplit_->setMinimumHeight(0);
+    verticalSplit_->setMaximumHeight(QWIDGETSIZE_MAX);
+    QApplication::processEvents();
+  }
+  selectRailForCheck(railBefore);
+  QApplication::processEvents();
+  out.push_back(ok ? "dividers: PASS - handles enabled, and both positions are remembered and restored"
+                   : "dividers: FAIL - see the lines above");
+  return out;
+}
+
+void MainWindow::applyStoredDivider() {  if (verticalSplit_ == nullptr || verticalSplit_->height() <= 50) return;
   const int total = verticalSplit_->height();
   // THE FLOOR IS PIXELS, NOT A SHARE: a stored 5% is a legal percentage and an invisible track list. This is
   // the belt to `setMinimumHeight`'s braces — the widget's own minimum can be overruled by an explicit

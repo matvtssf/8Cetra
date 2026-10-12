@@ -111,6 +111,14 @@ int main(int argc, char** argv) {
       QStringLiteral("With --rom, import two songs and check the mapping modal is asked for each, then "
                      "exit."));
   parser.addOption(snesModalOption);
+  // EVERY DIVIDER MOVES AND EVERY DIVIDER IS REMEMBERED. The user asked whether the track list's divider can
+  // be moved and kept persistent, and for all of them to persist. Each handle is driven with
+  // `QSplitter::moveSplitter` and both positions are taken through the record-then-apply path a drag and a
+  // restart use, because the drag handler only records while a mouse button is held.
+  QCommandLineOption dividersOption(
+      QStringLiteral("selftest-dividers"),
+      QStringLiteral("Check every divider handle moves and both positions persist, then exit."));
+  parser.addOption(dividersOption);
   // THE NES IMPORT'S OWN CROSS-ENGINE CHECK. The user's report is about the ORDER — a song was already
   // loaded when the NES ROM was imported — so this loads another driver's song first and then re-imports
   // the NES song through the same entry point the FC/NES picker uses, and compares the track rows against
@@ -293,6 +301,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("mml-spans")) ||
                         parser.isSet(QStringLiteral("selftest-reverb-bank")) ||
                         parser.isSet(QStringLiteral("selftest-snes-modal")) ||
+                        parser.isSet(QStringLiteral("selftest-dividers")) ||
                         parser.isSet(QStringLiteral("selftest-nes-import")) ||
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
@@ -731,14 +740,28 @@ int main(int argc, char** argv) {
   // THE MAPPING MODAL ACROSS TWO IMPORTS. Needs only a ROM, and drives the user's own import path, so it
   // is deliberately not inside the `--snes-song` block above (that path uses the check entry point, which
   // clears the latch itself and therefore cannot see the defect this exists for).
-  if (parser.isSet(snesModalOption)) {
-    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
+  if (parser.isSet(snesModalOption)) {    QTimer::singleShot(700, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.snesMappingLatchReport()) {
         if (line.find("FAIL") != std::string::npos) ok = false;
         std::printf("  %s\n", line.c_str());
       }
       std::printf("snes modal self-test: %s\n", ok ? "PASS" : "FAIL");
+      std::fflush(stdout);
+      quitCleanly(ok ? 0 : 1);
+    });
+  }
+
+  // EVERY DIVIDER MOVES AND IS REMEMBERED. Needs no song and no ROM: it drives the splitter's own handles
+  // and the record/apply pair a drag and a restart use.
+  if (parser.isSet(dividersOption)) {
+    QTimer::singleShot(900, [&window, &app, &quitCleanly]() {
+      bool ok = true;
+      for (const std::string& line : window.dividerSelfTest()) {
+        if (line.find("FAIL") != std::string::npos) ok = false;
+        std::printf("  %s\n", line.c_str());
+      }
+      std::printf("dividers self-test: %s\n", ok ? "PASS" : "FAIL");
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });

@@ -328,6 +328,11 @@ class MainWindow : public QMainWindow {
   // half is the defect docs/30 records: a scale that came from the FILE was recorded as this session's choice.
   bool storedScaleApplied_ = false;
   void applyStoredDivider();
+  // Records BOTH handle positions from the live splitter into `storedDividerPercent_` /
+  // `storedDividerPercentRack_` - the numbers `saveViewSettings` writes and `applyStoredDivider` restores.
+  // Called by the mouse-gated drag handler, and directly by `dividerSelfTest` so the persistence path can be
+  // exercised without a mouse.
+  void rememberDividers();
   int storedDividerPercent_ = 42;
   int storedDividerPercentRack_ = 25;
   bool storedDividerApplied_ = false;
@@ -475,6 +480,13 @@ class MainWindow : public QMainWindow {
   // the FC/NES picker uses. A single fresh import cannot reproduce it, which is why the existing fresh-load
   // checks were all green while the pane showed FF7 names. Needs `--nes-rom`.
   [[nodiscard]] std::vector<std::string> nesImportSelfTest();
+
+  // MOVING AND REMEMBERING EVERY DIVIDER. The user: *"I am wondering if we can turn on moving of the divider
+  // for the track list pane and keep it persistent? all dividers need to be persistent."* Movement is
+  // measured rather than assumed - each handle is driven with `QSplitter::moveSplitter` and the pane sizes
+  // are compared before and after - and so is the record-then-apply round trip that persistence IS, because
+  // the drag handler deliberately records only while a mouse button is held, which no script can do.
+  [[nodiscard]] std::vector<std::string> dividerSelfTest();
   // THE BANK MUST SURVIVE AN EDIT. The user's report: "when replacing soundbank, the music plays back,
   // but the sample banks all disappear if I change the reverb mode in the Song Info tab". A reverb change
   // is a model change, and `applyModelChange` rebuilds the Player - which re-read the FF7 bank out of the
