@@ -33,6 +33,7 @@ set(AKSEQ_CORE_SOURCES
   src/codec/snes/akao_snes_v1.cpp
   src/codec/snes/akao_snes_v3.cpp
   src/codec/snes/akao_snes_v3_convert.cpp
+    src/codec/snes/akao_snes_v3_rom.cpp
   src/codec/snes/akao_snes_v5_bank.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp
