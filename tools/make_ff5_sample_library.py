@@ -156,6 +156,41 @@ for data, rec in samples.items():
 
 found = sum(1 for r in rows if r["rom"] >= 0)
 print("located in the ROM: %d of %d" % (found, len(rows)))
+
+# --- KEEP ONLY MAXIMAL SAMPLES ---------------------------------------------------------------------
+#
+# THE FAULT THE USER HEARD AS "repeating sounds with offsetting starts". Walking each sample's BRR stream
+# to its END flag OVER-COLLECTS: the same audio turns up again starting a little later, because a stream
+# that runs on reaches the next sample's data. Measured: 135 rows produced 95 containment relationships,
+# and EVERY ONE of them was a phantom -- the contained row's bytes matched the container's bytes at the
+# same offset in 377 of 377 comparisons and differed in NONE.
+#
+# So the contained rows are the SAME AUDIO at an earlier offset, heard as the same sound starting at a
+# different point. Two earlier attempts at this were wrong in opposite directions: clipping the walk at
+# the next directory address invented TRUNCATED copies, and walking to the END flag invents CONTAINED
+# ones. Neither is the rule. The rule is that a sample is MAXIMAL: keep a row only when no longer row
+# covers it.
+by_start: dict[int, dict] = {}
+for r in rows:
+    if r["rom"] < 0:
+        continue
+    cur = by_start.get(r["rom"])
+    if cur is None or len(r["data"]) > len(cur["data"]):
+        by_start[r["rom"]] = r
+
+starts = sorted(by_start)
+maximal = []
+for addr in starts:
+    ln = len(by_start[addr]["data"])
+    end = addr + ln
+    if any(o != addr and o <= addr and o + len(by_start[o]["data"]) >= end
+           and len(by_start[o]["data"]) > ln for o in starts):
+        continue  # contained in a longer sample: this is the same audio, offset
+    maximal.append(by_start[addr])
+
+dropped = len(by_start) - len(maximal)
+print("maximal samples: %d of %d (dropped %d offset copies)" % (len(maximal), len(by_start), dropped))
+rows = maximal + [r for r in rows if r["rom"] < 0]
 missing = [r for r in rows if r["rom"] < 0]
 if missing:
     print("  NOT in the ROM (absent, not merely hard to find):")
@@ -223,7 +258,8 @@ w("")
 io.open(OUT, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
 print("wrote %s" % OUT)
 print("  %d samples, %d with a ROM address, %d with a loop"
-      % (len(rows), found, sum(1 for r in rows if r["rec"]["hasLoop"])))
+      % (len(rows), sum(1 for r in rows if r["rom"] >= 0),
+         sum(1 for r in rows if r["rec"]["hasLoop"])))
 
 # --- THE LIBRARY IS THE SINGLE SOURCE, so it also emits the audition WAVs and the json ------------
 #
