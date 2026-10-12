@@ -210,52 +210,41 @@ So `$2000` is common copied data — specifically it sits inside the **resident 
 shares between songs. **Any decoder that assumes FF4's header shape here will produce garbage that looks
 plausible**, which is why this negative result is stated at this length.
 
-**[V] The actual header is the SPC700 zero page.** The driver keeps each track's sequence pointer in
-direct page, and the sequence data itself lives at ARAM `$1C00`–`$2400`. Measured on
-`218 The Silent Beyond.spc` (16-bit little-endian, so the value at `dp d` is `dp[d] | dp[d+1] << 8`):
+**[V] The actual header is the SPC700 zero page — but not at the addresses an earlier draft named.**
+The track stream pointers are **`dp $0C + 2t` for `t = 0…7`**, proved by the command interpreter at ARAM
+`$05A7`: `MOV A,$0C+X / MOV Y,$0D+X / MOVW $2C,YA`, with `X = 2t` (the tick loop does `INC X; INC X`).
 
-| dp | value | | dp | value |
-|---|---|---|---|---|
-| `$5E` | `$2207` | | `$14` | `$2173` |
-| `$60` | `$2209` | | `$16` | `$221F` |
-| `$62` | `$220D` | | `$18` | `$22E3` |
-| `$64` | `$2411` | | `$1A` | `$235A` |
-| `$66` | `$2415` | | `$DC` | `$220A` |
-| `$68` | `$2419` | | | |
-| `$6A` | `$241D` | | | |
+**[V] All eight pointers resolve to ONE base per song**, which is the test that discriminates:
 
-There are two clusters — `$5E`–`$6B` plus `$DC`, and `$14`–`$1B` — and which one is sequence tracks
-versus something else (percussion, SFX) is not yet established. **[?]** See §8 Q-7.
+| song | the eight pointers (`dp $0C`, `$0E`, … `$1A`) | implied base |
+|---|---|---|
+| 101 Ahead on our Way | `$1C29 $1CC7 $1D4E $1E41 $1EC5 $1FA8 $1FD9 $2091` | **all eight → `0x5C9EA`** |
+| 218 The Silent Beyond | `$1C2F $1D8B $1EB9 $1FF9 $2173 $221F $22E3 $235A` | **all eight → `0x10AC02`** |
 
-**How this was proved, because the method is the point.** Take the bytes *at* a pointed-to address and
-search them in the ROM, requiring a **unique** match and stating the window length:
+Each song's sequence is therefore a **single copied ROM chunk**, and the pointer array is real.
 
-| pointer | ARAM target | ROM address | implied base |
-|---|---|---|---|
-| `$2173` | `$2173` | `0x10CD75` | `0x10AC02` |
-| `$2207` | `$2207` | `0x10CE09` | `0x10AC02` |
-| `$220A` | `$220A` | `0x10CE0C` | `0x10AC02` |
-| `$2411` | `$2411` | unique | **`0x5F6DA`** |
-| `$2415` | `$2415` | unique | **`0x5F6DA`** |
-| `$2419` | `$2419` | unique | **`0x5F6DA`** |
-| `$241D` | `$241D` | unique | **`0x5F6DA`** |
-
-**There are TWO bases, not one.** The `$21xx`–`$23xx` cluster is copied from ROM at base `0x10AC02`; the
-`$24xx` cluster is copied from base `0x5F6DA`. Eight of the twelve pointers produce a window that is
-**unique in the entire 2 MiB ROM**, and at a 120-byte window `0x10AC02` explains eight pointers whose ARAM
-targets span 487 bytes (`$2173`…`$235A`) — so this is not a handful of clustered addresses agreeing by
-accident.
-
-> **Correction, recorded rather than hidden.** An earlier draft of this section asserted "three independent
-> pointers, one base". That was true of the three pointers checked and false of the full list: the `$24xx`
-> pointers resolve at a *different* base. A song assembled from two ROM chunks is unremarkable, but it means
-> **a single global base is not a property of the data** and must not be used as the proof. The proof is
-> per-cluster, and it is only well defined when each match's window length is stated.
+> **Correction, recorded in place, and it is a correction to my own method.** An earlier draft of this
+> section said the header was `dp $5E`, `$60`, `$62`, `$64`, `$66`, `$68`, `$6A` and `dp $DC`, and that the
+> pointers implied **two** ROM bases (`0x10AC02` for the `$21xx` cluster and `0x5F6DA` for the `$24xx` one).
+> **Both halves were wrong, and the reason is instructive:**
 >
-> The failure mode here is worth naming because it is general: the check was done by taking the *mode* of
-> implied bases, and that method is fragile — at larger windows most pointers drop out and a coincidental
-> base can dominate what remains. Three runs of that method gave three different answers. **A "single
-> implied base" quoted without its window length is not a well-defined number.**
+> * **`dp $5E`-$6A is not a pointer array at all.** It is the *odd bytes* of two interleaved **byte**
+>   arrays. The driver reads `$05AD MOV A,$5C+X` — a **single byte, the per-track loop level** — and
+>   `$0912 MOV Y,$5D+X` — a **single byte, the per-track sample number (`SRCN`)**. Read as 16-bit pairs
+>   those odd bytes spell `$2207 $2209 $220D …`, which is exactly the "cluster" I found. For song 218 the
+>   odd bytes are `$20 $22 $22 $22 $24 $24 $24 $24`, i.e. `SRCN` 32/34/36 — **and 32 is directory entry 32**,
+>   a cross-check against §2.3 that the byte reading is the right one. That `$5C+X` is a loop *level* and
+>   not a pointer is proved at `$09CD` (`$F0 LoopStart`): `INC $5C+X`, compare against `4t+4`, wrap to
+>   `4t`, then index `$FCC0+Y` (loop count), `$FCA0+Y` (LoopBreak counter) and `$FD00+2Y` (the saved
+>   stream pointer).
+> * **The "proof" I used could not have detected this.** A probe window taken from *anywhere inside* a
+>   copied chunk matches the ROM at that chunk's base — so it confirms the **chunk** and not the pointer.
+>   The test that does discriminate is "do all eight pointers, *as the code reads them*, imply one base",
+>   and they do.
+>
+> The earlier "two bases" observation was therefore an artefact of reading a byte array at 16-bit stride
+> and then matching arbitrary interior windows. It is the same failure as §5A.2 and §5A.5: a real pattern in
+> the bytes, with an invented explanation. The corrected structure is simpler and stronger.
 
 **The first track pointer gives each song its own identity in the ROM**, which is the route to the ROM's
 numbering (§6):
@@ -395,6 +384,7 @@ was written to record.
 |---|---|---|
 | handler table | ARAM `$182B`, 46 × `u16` | `$17ED`/`$17EE` |
 | operand-length table | ARAM `$1887`, 46 bytes | `$1849`, 48 bytes |
+| CPU-command table | ARAM `$181B`, 8 × `u16` (`$134D $133B $1323 $1305 $134D $134D $134D $135A`), dispatched at `$12DB` on `$F5 & 7` | — |
 | dispatch code | ARAM `$0588` | ARAM `$0C71` |
 | operand fetch | ARAM `$059C` | ARAM `$0C85` |
 
@@ -412,8 +402,103 @@ Two independent checks make this more than a reading:
 * **Every handler address lands inside the driver region**, which a wrong index base or a wrong stride
   would not survive.
 
-This is the same kind of evidence docs/24 §1.2 used for FF4 (locate the tables by their access pattern and
-read them from the machine), and it supersedes VGMTrans's mapping as *evidence* while agreeing with it.
+**[V] The decode closes.** Walking `$0200`–`$181A` from the three table roots (the `$D2`–`$FF` handler table,
+the `$181B` CPU-command table, and the 32-entry table at `$18B5`) produces **one contiguous instruction run
+of 2,695 instructions with 0 gaps and 0 unresolved branch targets.** Only `$181B`–`$18FF` — the tables
+themselves — is unreached.
+
+> **This is a consistency check, not proof of the table** — see §5A.1: on an ISA with no illegal opcodes, a
+> contiguous walk can only fail at the far boundary and a null test showed it catches 0.3% of single-entry
+> corruptions. The evidence that the table is *correct* is different and stronger: the 46-byte length table
+> matches VGMTrans uniquely, the four opcodes that a previous round's disassembler got wrong are correct
+> here, and an independent validator that consumes the table catches in-memory corruption 15 runs out of 15.
+
+### 3.4 The tempo law
+
+**[V] FF5 runs off SPC700 timer 0, and the tick rate is set by the timer's target value.**
+
+The main loop polls the timer: `$024A MOV $F1,#$F0 / MOV $FA,#$24 / MOV $FB,#$80 / MOV $F1,#$03`, then
+`$028F MOV Y,$FD / BEQ $028C` — `$FD` is the timer-0 flag. SPC700 timers 0 and 1 count at **8 kHz**, so
+
+```
+tick rate = 8000 / (256 − target)  Hz
+target $24 (36)  ->  36.3636 Hz, a 27.5 ms tick
+```
+
+The note countdown `$3C+X` is decremented **once per main-loop pass**, so **a duration-table entry is a
+count of timer-0 ticks**.
+
+The driver changes the target at runtime: `$0DAF` sets `$40` → 41.667 Hz, `$0DBE` restores `$24`, and
+`$13A7` writes `$FA` from a variable. So the tick rate is per-song and can change mid-song.
+
+**[?] The tempo operand is not a tick count**, and the operand→Hz constant is **not established**.
+`$F3` puts its operand in `dp $7D` (integer) with `dp $7C` (fraction) as a 16-bit fixed-point value, and
+`dp $7E` accumulates a per-tick increment derived from it at `$0304`. The formula needs `dp $9C`'s live
+value, which the snapshot cannot supply — so this document records *the instrument and the storage*, not a
+conversion constant. **What would settle it:** the driver dumps its own live state to ARAM `$FD80`–`$FD94`
+at `$13DE`, including `$7C`/`$7D` (the 16-bit tempo) and `$81`/`$82`; reading that region from a running
+song calibrates the constant without a breakpoint.
+
+### 3.5 The pitch law
+
+**[V] The pitch table is at ARAM `$18F5`, twelve little-endian `u16`s:**
+
+```
+0879  08FA  0983  0A14  0AAD  0B50  0BFC  0CB2  0D74  0E41  0F1A  1000
+```
+
+Read at `$0527`: `MOV X,#$0C / MOV Y,#$00 / DIV`, so `octave = note / 12` in `A` and `semitone = note % 12`
+**in `Y`** (the SPC700's `DIV` leaves the remainder in `Y`). The table is then indexed by `semitone * 2`
+(`MOV A,$18F5+Y` / `MOV A,$18F6+Y` at `$0533`/`$0538`).
+
+**It is equal temperament to within measurement error.** The largest adjacent-ratio deviation from
+`2^(1/12)` is 0.00023 in ratio terms (~0.4 cents), and `last / first = 1.888428` against `2^(11/12) =
+1.887749`. `$1000` is the S-DSP's unity rate, so **B at octave 4 plays at the sample's recorded rate** —
+which is the anchor that makes the table interpretable at all.
+
+```
+pitch = pitchTable[semitone] * (FB20 + FB40) * 2^(octave − 4)
+```
+
+with the multiply done as a `MUL` chain into `$08`/`$09` and the octave shift at `$056B`–`$0587` (`A`
+counts from 4 up to the octave, `ASL`/`ROL` or `LSR`/`ROR` per step). `FB20`/`FB21` are the per-program
+tuning loaded by `$EA` from the `$1A00` table (§6); `FB40` is the `$E9` addend. *The exact fixed-point
+weights of `FB20`/`FB40` are `[C]`, not asserted.*
+
+### 3.6 The DSP mirror tables, as bytes
+
+**[V]** The driver does not write DSP registers directly; a per-frame loop copies a mirror in the zero page
+to the chip. Since the byte `$4C` (KON) occurs **zero times** in `$0200`–`$18FF`, this indirection is the
+only way key events reach the hardware, and any tool that searches driver code for register numbers will
+find nothing.
+
+```
+$19DF (register numbers):  F2 4C 5C 2D 3D 4D 2C 3C 6C
+$19E7 (dp pointers):       6C BC BD C7 C6 C5 B4 B4 C8
+```
+
+Walked with `Y = 8…1` (the `DBNZ` exits at `Y = 0`, so the `Y = 0` pair `$F2`/`$6C` is never processed):
+
+| Y | register | source | meaning |
+|---|---|---|---|
+| 8 | `$6C` | `$C8` | `FLG` |
+| 7 | `$3C` | `$B4` | `EVOL` (right) |
+| 6 | `$2C` | `$B4` | `EVOL` (left) |
+| 5 | `$4D` | `$C5` | **`EON`** |
+| 4 | `$3D` | `$C6` | **`NON`** |
+| 3 | `$2D` | `$C7` | **`PMON`** |
+| 2 | `$5C` | `$BD` | **`KOFF`** |
+| 1 | `$4C` | `$BC` | **`KON`** |
+
+Three independent confirmations that the mapping is right: `$E2 EchoOn` (`$084E`) computes `$C5`,
+`$DE NoiseOn` (`$0877`) computes `$C6`, and `$E0 PitchModOn` (`$08CC`) computes `$C7` — each handler writes
+the shadow that this table sends to the register it names. That closes the loop from §5.2's per-track echo
+verdict to the hardware `EON` register.
+
+**[V] A ready-made state oracle exists.** `$13DE` copies the driver's live state to ARAM `$FD80`–`$FD94`:
+`$80` (tempo-fade countdown), `$7E`, `$B7`, `$B8`, `$B9`, `$C9`, `$CB`, `$CD`, `$CF`, `$D1`, `$D2`, `$D4`,
+`$D5`, `$06`/`$07`, **`$7C`/`$7D` (the 16-bit tempo)**, `$81`/`$82`, `$B3`. Any measurement of tempo,
+fades or the echo bitmaps can read that region instead of instrumenting the driver.
 
 ---
 
@@ -427,57 +512,138 @@ FF5 that seemed to use an effect that resembled slurs … That song is The Silen
 the end is using slurs but I'm not sure if he's using the slur command or if it's a pitch bend technique
 he's using)."*
 
-**The answer to the second half is: the passage uses neither a slur command nor a tie — it uses the `$D6`
-pitch-slide command on a shared four-song ending phrase.** But FF5 *does* also have the slur behaviour, in
-a different construct, and the two must not be conflated. Both mechanisms are real; they are just not the
-same one, and the distinction is exactly what the user was asking about.
+**The answer to the second half is: the passage uses a `$D6` pitch-slide on a shared four-song ending —
+not a slur command, and not the key-off gate either.**
 
-| mechanism | what it is | does Silent Beyond's string ending use it? |
+The user's question, verbatim: *"I do not think it did [support slurs], there is only a couple songs in
+FF5 that seemed to use an effect that resembled slurs … That song is The Silent Beyond (The strings near
+the end is using slurs but I'm not sure if he's using the slur command or if it's a pitch bend technique
+he's using)."*
+
+Three things are true and they must not be collapsed:
+
+| # | claim | status |
 |---|---|---|
-| tie (`$B4`–`$C2`) | suppresses key-on **and** key-off, so the previous note sustains across | **No** |
-| `$D6` pitch slide | a signed semitone delta over a length, in ticks, with no target note | **Yes** |
+| 1 | **FF5 has no slur or legato opcode.** All 46 commands `$D2`–`$FF` are accounted for and not one sets a slur flag. | `[V]` |
+| 2 | **FF5 can express a held note without a slur opcode.** A note byte in `$B4`–`$C2` (= noteIndex 12, the **tie**) suppresses that voice's key-off, so a legato/held-note mechanism exists. | `[V]` for the gate; working conclusion for 12 = tie, `[?]` pending one trace |
+| 3 | **The Silent Beyond ending is a one-way +12-semitone glide** from the `$D6` command, on a phrase shared by four songs. | `[V]` |
 
-### 4.1 The two mechanisms, and how each was established
+So the honest answer to the user is: **there is no slur command to have used, and the effect he is hearing
+at the end is a pitch bend — but "a couple of songs" is exactly right and it is literally four songs
+sharing one phrase.** FF5 separately does have a held-note mechanism, which is a different construct and
+is not what that ending uses.
 
-**Tie — the slur behaviour, present in the format. `[V]`**
+**The key-off gate — this is the measured fact, and it is the load-bearing one. `[V]`**
 
-A tie does suppress both key events:
+The key-off request is **conditional**: it is reached only if the duration counter is not yet at 2 **and**
+this voice's bit is clear in the note-byte bitmap at `$00CF`/`$00D0`.
 
-* **Key-off is gated by the tie bitmap.** At ARAM `$0346`–`$034F`:
-  `MOV A,#$02 / CBNE $3C+X,$0354 / MOV A,$CF / AND $BF / BNE $0354`, and the fall-through at `$0351` is
-  `OR dp,dp $BD,$BF` — the key-off request. **So a voice whose bit is set in the tie bitmap at `$00CF`
-  skips the key-off entirely.** Read from the bytes: `$0351: 09 BF BD` is `OR dp,dp`, and the `BNE` at
-  `$034F` jumps past it to `$0354`.
-* **Key-on has exactly one site** (`$04B9 OR $BC,$BF` then `$04BC CALL $0912`), and the tie path jumps to
-  `$04BF` — after both — so a tie also performs no key-on.
-* **The bitmap is set by a look-ahead prescan** at `$0628`–`$0654`: `$0632 AD C3 B0` = `CMP Y,#$C3`,
-  `$0636 AD B4 90` = `CMP Y,#$B4`, `$063C 0E CF 00` = `TSET1 $00CF`, `$0648 4E CF 00` = `TCLR1 $00CF`,
-  `$0652 4E D0 00` = `TCLR1 $00D0`. So the prescan asks "is the note *after* this one a tie?" and sets
-  this voice's bit in the tie bitmap accordingly; the note handler then consults it when its duration
-  countdown reaches the note-off point. A tie therefore **shortens the note-off of the note before it**.
-* **Nothing else can enable it**: a whole-driver scan finds only those sites plus the song-init clear, and
-  the only two other writers (`$0F54`, `$0FE8`) are `TCLR1`, which can only clear.
+```
+$0346  E8 02     MOV A,#$02
+$0348  DE 3C 09  CBNE $3C+X,$0354     ; next=$034B, rel=+9  -> $0354
+$034B  E4 CF     MOV A,$CF            ; the note-byte bitmap
+$034D  24 BF     AND A,$BF            ; this voice's bit
+$034F  D0 03     BNE $0354            ; next=$0351, rel=+3  -> $0354
+$0351  09 BF BD  OR dp,dp $BD,$BF     ; <== the KEY-OFF REQUEST, gated by BOTH
+```
+
+Both conditions converge on `$0354`, so `$0351` is reached only when both fail. The branch arithmetic was
+checked independently from the bytes rather than from the convention: `$D0` is 2 bytes, so the byte after
+`$034F` is `$0351`, and `$0351 + 3 = $0354`.
+
+**[V] `dp $BD` really is a key-off request bitmap, and `dp $BC` its key-on counterpart.** A linear sweep of
+`$0200`–`$19FF` (not walk-based, so no site can be missed by an unreached path) finds `$00BD` **set** by
+`TSET1` at `$0F57`, `$0FEB`, `$122A`, `$124F` and `$00BC` **cleared** by `TCLR1` at `$0F51`, `$0FEE`,
+`$122D`, `$1252` — paired clear-one/set-the-other sites, which is exactly a key-on-to-key-off transition.
+Three `OR`s merge request bitmaps into `$BF` (`OR $BF,$D6`, `OR $BF,$D7`, `OR $BF,$BC` at
+`$04B3`/`$04B6`/`$04B9`, plus `OR $BF,$BD` at `$0351` and `$03CC`), and the driver selects DSP KOFF
+(`$5C`) at exactly one site, `$0DAA MOV Y,#$5C`. *One link is not claimed as `[V]`: `$BF` reaching
+`$0DAA` is `[D]` rather than traced continuously. It does not affect the verdict, because the gate is
+upstream of `$BF` either way.*
+
+**The bitmaps at `$00CF`/`$00D0` are written by exactly one routine** — the look-ahead prescan at
+`$0628`–`$0654` — so the gate at `$034F` is driven solely by whether the next note byte lies in a
+particular range:
+
+```
+$0632  AD C3 B0   CMP Y,#$C3
+$0636  AD B4 90   CMP Y,#$B4
+$063C  0E CF 00   TSET1 $00CF      ; set when $B4 <= note byte < $C3
+$0648  4E CF 00   TCLR1 $00CF      ; clear otherwise
+$0652  4E D0 00   TCLR1 $00D0      ; bank 1
+```
+
+A falsification attempt was made against this: the same `AND`/`BNE` idiom appears just above at
+`$0340`–`$0344` gating on a **different** source byte (`$BB`), so the idiom is generic "is this voice
+flagged in this bitmap" and not tie-specific — a fair objection, recorded rather than hidden. It does not
+rescue the finding, because `$CF`/`$D0` are written **only** by the prescan that tests `$B4 <= Y < $C3`.
+
+> **[V] The measured fact: a note byte in `$B4`–`$C2` suppresses this voice's key-off, and therefore a
+> held-note / legato behaviour IS expressible in FF5 without any slur opcode.** That much is established
+> from the bytes, whatever the range is called.
+>
+> **What the range is called.** Under the `noteIndex = opcode / 15` law (§3.2), `$B4`–`$C2` is noteIndex
+> **12**. docs/24 §3 records FF4's noteIndex 12 as the **REST** and 13 as the **TIE**, so the naive
+> reading is that the flag marks *rests* — and "a rest suppresses key-off" is backwards.
+>
+> **The driver's own split at `$0402`/`$0407` says V3 inverted them: index 12 is the TIE and 13 the REST.**
+> Two arguments support that, and the second is the strong one:
+>
+> 1. **By idiom.** The string tracks `dp $14`/`$16`/`$18` open with four consecutive `$C3` bytes
+>    (noteIndex 13), which reads naturally as ties extending a note, while `dp $1A` opens with
+>    `$B4 $B4 $B4 $00` repeating, which reads naturally as a percussion pattern of rests. Suggestive, not
+>    proof.
+> 2. **Because the other reading breaks the engine.** If index 12 were the rest, then a rest would suppress
+>    the key-off of the preceding note, and index 13 — the "tie" — would fail to suppress it. The result
+>    would be notes that never release across every rest in the score, and notes that re-articulate at every
+>    tie. That is not a mechanism a shipped driver could have, and it is precisely the symptom this
+>    research was asked to chase: **a decoder ported from FF4 keys on at every tie.**
+>
+> So this document treats **12 = TIE, 13 = REST** as the working conclusion, agreeing with VGMTrans's V3
+> constants (`NOTEINDEX_TIE = 12`, `NOTEINDEX_REST = 13`) and with the driver's own split. It is marked
+> `[?]` rather than `[V]` only because no one has yet watched a `$B4`–`$C2` byte produce a sustained sound
+> on a voice — and that single trace would close it.
+
+**[V] The four string tracks do contain bytes in the `$B4`–`$C2` range.** Raw 1 KB windows from Silent
+Beyond's zero-page track pointers contain, per track: `dp $14` → 53 occurrences of `$B4`–`$C2` against 93
+of `$C3`–`$D1`; `dp $16` → 41 against 78; `dp $18` → 36 against 84; `dp $1A` → 36 against 85.
+*Caveat, disclosed:* a byte search over a raw window is an **upper bound, not an opcode census** — operands
+contain arbitrary bytes and the window runs past the track's end. So this shows the candidate bytes are
+present, not that the tracks execute them as notes. A trustworthy count needs the width-aware walk of §3.3.
 
 **`$D6` pitch slide — what the Silent Beyond ending actually uses. `[V]`**
 
 Operands are **length, then a signed semitone delta** — not an absolute target note. It runs free.
 
-Silent Beyond has exactly one jump into the driver's static region, and it is the song's ending. Verified
-independently by the Lead:
+Silent Beyond's string tracks end by jumping into the driver's static region. Verified independently,
+including a four-encoding search so that a wrong opcode number could not silently produce a wrong count:
 
-* Four string tracks each walk about 490 bytes and then execute `GOTO $1935` at ARAM `$2604`.
-* **The phrase it lands on is byte-identical in all 68 snapshots**, so it is the driver's own shared
-  ending, and **exactly four songs reach it**: 217 The Last Battle, 218 The Silent Beyond, 219 Dear Friends,
-  220 Final Fantasy. (An earlier report said five, adding 221 A New Origin; a direct byte search for
-  `FA 35 19` finds it in four files, once each.)
-* At the target: `$195C D4 19` (pan), `$195D D2 78` (volume), `$1960 EA 05` (program change),
-  `$1962 D6 06 0C` (**pitch slide, length 6, +12 semitones**), `$1965 E4 06` (octave), `$1967 74` (note),
-  `$1968 F2` (end).
+| byte pattern searched | files found |
+|---|---|
+| `FA 35 19` | **4** — 217 The Last Battle, 218 The Silent Beyond, 219 Dear Friends, 220 Final Fantasy, once each |
+| `F4 35 19` | 0 |
+| `FA 19 35` | 0 |
+| `F4 19 35` | 0 |
 
-So the articulation the user is hearing at the end of *The Silent Beyond* is a **one-way octave-up glide,
-+12 semitones**, from the `$D6` command — and the fact that it is a four-song shared ending explains the
-user's own intuition that "only a couple of songs in FF5" do this. It is literally the same bytes in four
+**Exactly four songs, not five** — an earlier report listed 221 A New Origin, which does not contain the
+pattern in any of the four encodings.
+
+The ending phrase begins at ARAM `$195E` and reads
+`D2 78 EA 05 D6 06 0C E4 06 74 F2` — volume, program change, then
+**`$D6 06 0C` = pitch slide, length 6, +12 semitones**, then octave, note, end. So the articulation the user
+is hearing is a **one-way octave-up glide**, and the fact that it is a four-song shared ending explains the
+user's own intuition that "only a couple of songs in FF5" do this — it is literally the same bytes in four
 songs.
+
+> **Two structural corrections to an earlier draft of this paragraph.** The phrase starts at **`$195E`**,
+> not `$195C`: `$195C`–`$195D` is `D4 19`, a little-endian pointer `$19D4` and the **last entry of the
+> pointer table beginning at `$193E`** (`$195E $1969 $1974 $1982 … $19AD $19C5 $19D4`). And the jump target
+> recorded as "GOTO `$1935`" is **not self-consistent**: `$1935` lies *inside* the 15-byte duration table
+> (`$192F`–`$193D`, and `$1935` = `$192F + 6`), so executing there would decode
+> `CLRP / AND A,$18 / BPL / OR A,#$06 / …`, which is not a phrase. So either `$FA` is not the GOTO the
+> census used, or its operand is not a plain address. **The four-song co-occurrence is measured and the
+> ending verdict does not depend on resolving this** — the phrase at `$195E` contains the `$D6 06 0C` and
+> that is what the ending plays — but the target needs resolving before anyone relies on the jump.
 
 **The control case, and a negative result worth recording.** In *129 What?* the vouchable tracks contain
 only four `$D6`, each length 6, **alternating +1/−1 semitones** twelve ticks apart — a shake on one pitch,
@@ -946,10 +1112,11 @@ what stops the next round re-opening it.
 | Q-4 | Does FF5 use GAIN anywhere? | task-7. A relevant fact already in hand: the per-patch ADSR table's resident entries are `ADSR1 $FF`/`ADSR2 $E0` (instant attack, full sustain) in all 67 songs, so for the resident instruments FF5 is **not** using hardware decay — which makes GAIN use unlikely but not yet excluded. |
 | Q-5 | What does the 16-byte block at ARAM `$19F0` mean? | **ANSWERED** — `$FF` fill in the samples examined. |
 | Q-6 | Are the ROM sample chunks a global bank sliced per song, or per-song data? | **ANSWERED** — a global bank of 65 samples; each song loads a 10-sample subset which is a **truncated prefix** of the ROM encoding. §6.1. |
-| Q-7 | The two zero-page pointer clusters (`$5E`–`$6B` + `$DC`, and `$14`–`$1B`): which is which? | **OPEN, and sharpened.** The census walks both: cluster A gives 469 walks, cluster B 268 with much shorter streams, role unresolved. **The two clusters resolve to different ROM bases** (`0x10AC02` and `0x5F6DA`), which is evidence they are two separately copied things. task-1's load path should name them. |
-| Q-8 | What are the `(lo, -lo)` pairs at ARAM `$1900`, and the `$A0E0` values at `$1A00`? | **$1A00 ANSWERED** — an 8-entry `u16` tuning table, `$A0E0` for the resident patches (§6). The `$1900` pairs remain **[U]**. |
-| Q-9 | Is the sequence ROM-resident or copied to ARAM? | **ANSWERED** — copied, from two chunks per song (§2.4). |
+| Q-7 | ~~Which zero-page pointer cluster is which?~~ **ANSWERED** — there was only ever one: the track pointers are `dp $0C + 2t`, `t = 0…7`. What looked like a second cluster was the odd bytes of two interleaved **byte** arrays (loop level at `$5C+X`, `SRCN` at `$5D+X`). §2.4. |
+| Q-8 | What are the `(lo, -lo)` pairs at ARAM `$1900`? | **ANSWERED** — there are none. `$1900` is inside the **pitch table**, which runs `$18F5`–`$190C`. §3.5. The `$1A00` values are the 8-entry tuning table (§6). |
+| Q-9 | Is the sequence ROM-resident or copied to ARAM? | **ANSWERED** — copied, one chunk per song, all eight pointers implying a single base. §2.4. |
 | Q-10 | **Does `durIndex` order the duration ladder by length?** FF5's ladder ascends at 64→72 and 32→36, so it is not monotone. | **OPEN and load-bearing.** A trace of one note's tick span against `$192F[op % 15]`. Until then every duration claim rests on an assumed ordering. §3.1. |
-| Q-11 | **Do the Silent Beyond string tracks use ties?** | **OPEN.** The ending is the `$D6` shared phrase; whether the strings *also* contain ties is unmeasured. Read the four tracks' note bytes for a `$B4`–`$C2` in a tie position. §4. |
+| Q-11 | **Do the Silent Beyond string tracks use ties?** | **PARTLY ANSWERED.** Their raw windows contain 36–53 bytes in the `$B4`–`$C2` range each, but a raw byte count is an upper bound, not a census. Their *ending* is the `$D6` phrase, not a tie. What is missing is a width-aware walk of those four tracks. §4.1. |
+| Q-14 | **Is noteIndex 12 the tie or the rest in FF5?** | **WORKING CONCLUSION: the tie** (V3 inverted FF4's assignment), because the alternative would mean notes never release across every rest — see §4.1 argument 2. `[?]` pending one trace: whether a `$B4`–`$C2` byte produces a sustained sound or silence on a voice. This single measurement closes it, and it is a task-2/task-10 deliverable. |
 | Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
 | Q-13 | Is there a ROM song table? | **OPEN, and probably no.** Re-tested with the correct HiROM mapping: longest consecutive pointer run is 1; the 67 offsets have 65 distinct gaps, refuting a `base + index × stride`; and 31 of 66 adjacent filename pairs are ROM-order inverted. §6.2. |
