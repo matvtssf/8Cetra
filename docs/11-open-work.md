@@ -6082,3 +6082,32 @@ onzero_envelope_snapshots for the same
 voice before and after). If the user then still hears the pulses as "out of sync", the remaining candidate is
 that the two pulse tracks share an articulation in the driver's voice allocation, which is a different
 investigation and needs the export's per-voice program map printed beside it.
+
+### 44.13 set_input's SCHEMA, FOUND BY PROBING - AND THE TITLE STILL WANTS MORE
+
+The launcher does not document set_input (the same gap that made step_frame a guess). Probed it directly and
+the fork answered on the eighth try:
+
+    {"method":"set_input"}                                    -> {"ok":true,"result":{"port":0,"buttons":0}}
+    {"method":"set_input","params":{"buttons":8}}             -> {"ok":true,"result":{"port":0,"buttons":8}}
+    {"method":"set_input","params":{"buttons":["start"]}}     -> {"ok":true,"result":{"port":0,"buttons":0}}   (ignored)
+    {"method":"set_input","params":{"button":8,"player":1}}   -> {"ok":true,"result":{"port":0,"buttons":0}}   (ignored)
+
+**{"buttons": <bitmask>} is the shape**, it echoes the applied state back (so a mis-typed key is visible rather
+than silent), and unknown keys are ignored rather than refused. NES Start is bit 3 = 8 in the standard controller
+byte, which is what was sent.
+
+IT WAS NOT ENOUGH FOR FF3. Five Start presses over ~200 frames registered on every call (the echo said so, and
+the frame counter advanced to 21,684) and the next 1,500 frames still produced **0 note-ons on all four channels**.
+Two candidates, and the next round can separate them in one run:
+  * FF3's title flow needs more presses (title -> menu -> new game -> ...), not five; or
+  * the bit mapping is Mesen's button INDEX rather than a bitmask (A=0 B=1 Select=2 Start=3), in which case the
+    value to send is 3, not 8.
+
+DISCRIMINATING TEST: sweep the bits one at a time - send 1,2,4,8,16,32,64,128 for a few frames each while
+watching \ and the period registers after every step - and see which value makes the console respond. That
+is one script and no guessing, and it also settles whether set_input latches for one frame or sticks.
+
+STATE OF THE HARDWARE TRACE: still blocked, on input rather than on the sampler (which is proven). Rounds 17 and
+26 are the two rounds against this same concrete obstruction; the policy wants three before calling the GOAL
+blocked, and the bit-sweep above is a real next step rather than another retry.
