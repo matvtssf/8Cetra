@@ -619,6 +619,9 @@ status.rom.offset.hint = ROM オフセット 0x{offset}、長さ {length} バイ
 status.rom.unreadable = ROM を読み込めません: {file}
 status.rom.unsupported = 未対応の ROM、または FF4 / FF2 ではありません: {file}
 status.rom.ff5NoTable = これはファイナルファンタジー V の ROM ですが、FF5 は ROM 内に曲リストを持ちません。曲は .spc サウンドスナップショットとして開いてください（同じ SFC/SNES カードで開けます）。
+status.rom.ff5BadImage = ファイナルファンタジー V のようですが、このビルドが対象とするイメージではありません（{reason}）。
+status.rom.ff5Loaded = {file} からファイナルファンタジー V の曲を {songs} 曲読み込みました
+status.rom.ff5SongNeedsSnapshot = 「{title}」は ROM だけからはまだ再現できません。.spc サウンドスナップショットとして開いてください。FF5 のドライバは実行時にサウンド RAM 上で曲を組み立てるため、その部分が未再現です。
 
 # 読み込み完了時に出す曲の概要行。
 status.summary = {song}  |  {tracks} トラック  |  {notes} ノート  |  {path}

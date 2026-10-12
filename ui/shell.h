@@ -970,6 +970,10 @@ class MainWindow : public QMainWindow {
   // sentence was both wrong-sounding and unhelpful: the file is fine, the GAME simply stores no song
   // table. This carries the real reason so the check prints what a user reads.
   std::string romRefusal_;
+  // TRUE WHEN THE OPEN ROM IS FINAL FANTASY V. Its songs come from a generated table rather than from
+  // the ROM's own catalogue, because FF5 stores no song table, so the import path has to know which
+  // kind of entry it is holding.
+  bool ff5RomMode_ = false;
   // THE NES SIDE OF THE SAME PICKER (docs/40): a `.nes` choice is identified by its driver's own
   // tables (`nes_rom.h`'s `probeNesRom`) and its first song is decoded through the whole import path
   // to the AKAO sequence. Kept beside `openRom` because the dialogue is one dialogue: the filter

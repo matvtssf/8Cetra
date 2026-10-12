@@ -29,6 +29,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
@@ -6273,41 +6274,61 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   romBytes_ = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
   romPath_ = romPath;
 
-  // ---- AN FF5 ROM IS TOLD SO, RATHER THAN OPENING TO AN EMPTY LIST --------------------------------
+  // ---- THE FF5 ROM, WHICH NOW LISTS ITS SONGS -----------------------------------------------------
   //
-  // Reported from use: "opening an FF5 rom doesn't pull up the song list like it does for FF4". The
-  // cause is that FF5 HAS NO ROM SONG TABLE — docs/44 section 6.2 established that independently
-  // (the longest consecutive pointer run is 1, the 67 offsets have 65 distinct gaps refuting a
-  // `base + index x stride` layout, and 31 of 66 adjacent filename-ordered pairs are ROM-order
-  // inverted). Its songs are enumerated from the `.spc` snapshots' own directories instead.
+  // Reported from use: "opening an FF5 rom doesn't pull up the song list like it does for FF4". FF5
+  // keeps no song table in its ROM -- proven at both byte alignments (see akhao_snes_v3_rom.h for the
+  // four tests) -- so the list comes from a table generated out of the `.spc` snapshots, which is the
+  // same standing as the title list: the Japanese ROM stores no titles either.
   //
-  // So this path could never have listed FF5 songs, and before this check it fell through to
-  // `listSnesSongs`, which returned nothing and opened an empty picker — a silent failure that reads
-  // as a bug in the list rather than a property of the game. Naming it is the whole fix.
-  //
-  // THE DETECTION IS THE ROM'S OWN TITLE ROW, which is the one identifier that is reliable here: the
-  // image is HiROM with no copier header, so `FINAL FANTASY 5` sits at the fixed header offset, and
-  // it is the same title bytes the FF5 profile's SHA-1 path already trusts.
+  // THE DECODE IS NOT YET COMPLETE FOR EVERY SONG, AND THAT IS SAID IN THE MESSAGE RATHER THAN HIDDEN.
+  // The SPC700 driver runs in ARAM and cannot read the cartridge, so what plays a song is an ARAM
+  // state the GAME assembles; reproducing that from the ROM alone currently decodes 20 of the 67
+  // correctly, the rest running away. Listing them is still right -- the songs are real and correctly
+  // named, and the snapshot route opens every one -- but a song that cannot be decoded must FAIL with
+  // an explanation, never open as something wrong.
   {
     const bool looksLikeFf5Rom =
         romBytes_.size() >= 0xFFD5 + 1 &&
         std::string(reinterpret_cast<const char*>(romBytes_.data() + 0xFFC0), 15) == "FINAL FANTASY 5";
     if (looksLikeFf5Rom) {
-      // CARRIED TO THE CHECK PATH, not just the status bar. `openRom`'s only outward signal is "did
-      // the song list grow", so `openSnesRomForCheck` used to report its own generic "not a
-      // recognised FF4/FF2 image" and OVERWROTE this sentence — the user's report was that opening an
-      // FF5 ROM "doesn't pull up the song list", and the generic message explains nothing about why.
-      // Storing the real reason here is what makes the check print what the status bar says.
-      romRefusal_ = uiText("status.rom.ff5NoTable").toStdString();
-      statusBar()->showMessage(QString::fromStdString(romRefusal_), 12000);
-      romBytes_.clear();
-      romPath_.clear();
-      romInfo_ = {};
+      const auto probe = akseq::codec::snes::probeFf5Rom(romBytes_);
+      if (!probe.isFf5Rom) {
+        romRefusal_ = uiText("status.rom.ff5BadImage", {{"reason", probe.reason}}).toStdString();
+        statusBar()->showMessage(QString::fromStdString(romRefusal_), 12000);
+        romBytes_.clear();
+        romPath_.clear();
+        romInfo_ = {};
+        return;
+      }
+      ff5RomMode_ = true;
+      snesSongs_.clear();
+      // THE LIST ORDER IS THE TABLE ORDER, and that is not cosmetic: `decodeFf5RomSongToFf7` indexes
+      // `kFf5RomSongs` by position, so if this loop enumerated them in a different sequence than the
+      // table's, a song that fails would be REPORTED as a different song that succeeds. That happened
+      // on the first attempt -- index 6 is "The Fierce Battle" in the table but "The Battle" in the
+      // list -- so the loop walks the table directly and stores the table index on the entry.
+      for (std::size_t i = 0; i < akseq::codec::snes::kFf5RomSongs.size(); ++i) {
+        const auto& s = akseq::codec::snes::kFf5RomSongs[i];
+        akseq::codec::snes::SnesSongEntry entry;
+        entry.index = static_cast<int>(i);  // the table position, which the decoder takes
+        entry.title = std::string(s.title);
+        entry.romOffset = 0;  // a table entry, not a ROM address
+        entry.length = 0;
+        snesSongs_.push_back(std::move(entry));
+      }
+      romRefusal_.clear();
+      statusBar()->showMessage(uiText("status.rom.ff5Loaded",
+                                      {{"songs", std::to_string(snesSongs_.size())},
+                                       {"file", romPath.filename().string()}}),
+                              9000);
+      if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
       return;
     }
   }
 
-  romRefusal_.clear();
+  ff5RomMode_ = false;
+
 
   auto info = akseq::codec::snes::probeSnesRom(romBytes_);
   if (!info.valid) {
@@ -7148,6 +7169,47 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   if (songIndex < 0 || songIndex >= static_cast<int>(snesSongs_.size())) return false;
   activeSnesSongIndex_ = songIndex;
   const auto& snesEntry = snesSongs_[songIndex];
+
+  // ---- AN FF5 ROM SONG, WHICH GOES THROUGH ITS OWN DECODER ----------------------------------------
+  //
+  // FF5's songs are not FF4's: different driver, different note encoding, different effect set. The
+  // index here is into the generated table rather than the ROM's catalogue, which is why the mode flag
+  // exists. The decode is checked BEFORE anything is loaded, so a song that cannot be reproduced from
+  // the ROM alone fails with an explanation instead of opening as something wrong -- see
+  // akhao_snes_v3_rom.h for why 20 of the 67 decode today and the rest do not.
+  if (ff5RomMode_) {
+    akseq::codec::snes::Ff5ConvertOptions ff5Opts{};
+    ff5Opts.instrumentMapping = rememberedSnesMapping_;
+    ff5Opts.instrumentTransposeSemitones = rememberedSnesTranspose_;
+    ff5Opts.convertSwellsToExpressionFade = true;
+    ff5Opts.reverbType = 7;  // the same default the snapshot path uses; the converter overrides it
+    auto decoded = akseq::codec::snes::decodeFf5RomSongToFf7(
+        romBytes_, static_cast<std::size_t>(songIndex), ff5Opts);
+    if (!decoded.ok()) {
+      // THE FAILURE IS EXPLAINED RATHER THAN HIDDEN. 20 of the 67 songs decode from the ROM alone today
+      // (see akhao_snes_v3_rom.h): the driver cannot read the cartridge, so what plays a song is an
+      // ARAM state the game assembles, and reproducing it from the ROM is not finished. A song that
+      // cannot be decoded must say so and point at the route that works, never open as something wrong.
+      if (error != nullptr) {
+        *error = uiText("status.rom.ff5SongNeedsSnapshot",
+                        {{"title", QString::fromStdString(snesEntry.title).toStdString()}});
+      }
+      return false;
+    }
+    seq_ = std::move(decoded.value);
+    std::string playError;
+    std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
+      statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+    }
+    undo_.reset(seq_);
+    selectedEditTrack_ = -1;
+    selectedEditIndex_ = 0;
+    refreshEditActions();
+    resetReverbPlaybackState();
+    refreshFromModel();
+    return true;
+  }
 
   // ---- THE BANK CHOICE IS PER IMPORT, AND DEFAULTS TO THE FF7 BANK --------------------------------
   //

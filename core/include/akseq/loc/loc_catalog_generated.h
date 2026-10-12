@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 570> kCatalog = {{
+inline constexpr std::array<Entry, 573> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -477,7 +477,10 @@ inline constexpr std::array<Entry, 570> kCatalog = {{
     {"status.reverb.on", "reverb on - the song's reverb events apply again", "リバーブを有効にしました"},
     {"status.reverb.solo", "reverb solo - dryness shut off (wet only)", "リバーブソロ: 入 (ドライ音をミュート)"},
     {"status.reverb.unsolo", "reverb unsolo - normal playback restored", "リバーブソロ: 切 (通常再生に戻る)"},
+    {"status.rom.ff5BadImage", "This looks like Final Fantasy V, but it is not the image this build was made for ({reason}).", "ファイナルファンタジー V のようですが、このビルドが対象とするイメージではありません（{reason}）。"},
+    {"status.rom.ff5Loaded", "Loaded {songs} Final Fantasy V songs from {file}", "{file} からファイナルファンタジー V の曲を {songs} 曲読み込みました"},
     {"status.rom.ff5NoTable", "This is the Final Fantasy V ROM, and FF5 stores no song list in it. Open its songs as .spc sound snapshots instead - the same SFC/SNES card takes them.", "これはファイナルファンタジー V の ROM ですが、FF5 は ROM 内に曲リストを持ちません。曲は .spc サウンドスナップショットとして開いてください（同じ SFC/SNES カードで開けます）。"},
+    {"status.rom.ff5SongNeedsSnapshot", "\"{title}\" cannot be reproduced from the ROM alone yet. Open its .spc sound snapshot instead - FF5's driver builds each song in sound RAM at run time, and that is not reconstructed yet.", "「{title}」は ROM だけからはまだ再現できません。.spc サウンドスナップショットとして開いてください。FF5 のドライバは実行時にサウンド RAM 上で曲を組み立てるため、その部分が未再現です。"},
     {"status.rom.loaded", "Loaded {title} ({songs} songs) from {file}", "{file} から {title} を読み込みました（{songs} 曲）"},
     {"status.rom.offset.hint", "ROM offset 0x{offset}, length {length} bytes", "ROM オフセット 0x{offset}、長さ {length} バイト"},
     {"status.rom.unreadable", "Could not read ROM: {file}", "ROM を読み込めません: {file}"},
