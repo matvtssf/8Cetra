@@ -191,6 +191,69 @@ for addr in starts:
 dropped = len(by_start) - len(maximal)
 print("maximal samples: %d of %d (dropped %d offset copies)" % (len(maximal), len(by_start), dropped))
 rows = maximal + [r for r in rows if r["rom"] < 0]
+
+# --- MEASURE THE LOOP SEAM, because a loop that clicks is worse than no loop -----------------------
+#
+# TWO DIFFERENT LOOP POINTS EXIST IN THIS DATA, and conflating them was a fault I have already made once:
+#   * the BRR block carrying the LOOP FLAG -- measured to be block 0 in all 25 looped samples, which is the
+#     DSP's ordinary wrap-to-start marker, not a chosen loop point;
+#   * the DIRECTION ENTRY's second field, which is what the driver writes to the DSP's LOOP register and
+#     is therefore the loop the hardware actually uses.
+# The library takes the directory field. This measures how well that loop JOINS, so a consumer can tell a
+# clean sustain loop from one that will click, rather than discovering it by listening.
+#
+# The DSP plays 0..end and then repeats loop..end forever, so the wrap is pcm[last] -> pcm[loopFrame].
+# A seam whose step is comparable to the signal's own largest step is ordinary; one far larger is a click.
+def decode_brr_pcm(data: bytes):
+    pcm = []
+    p1 = p2 = 0
+    for off in range(0, len(data) - 8, 9):
+        header = data[off]
+        shift = header >> 4
+        filt = (header >> 2) & 3
+        for b in data[off + 1:off + 9]:
+            for nyb in ((b >> 4) & 0x0F, b & 0x0F):
+                s = nyb - 16 if nyb >= 8 else nyb
+                s = (s << shift) if shift <= 12 else ((s >> 1) << 12)
+                if filt == 0:
+                    v = s
+                elif filt == 1:
+                    v = s + p1 + ((-p1) >> 4)
+                elif filt == 2:
+                    v = s + 2 * p1 - p2 + ((-3 * p1) >> 5) + (p2 >> 4)
+                else:
+                    v = s + 2 * p1 - p2 + ((-13 * p1) >> 6) + ((3 * p2) >> 4)
+                v = max(-32768, min(32767, v))
+                pcm.append(v)
+                p2, p1 = p1, v
+    return pcm
+
+
+clean = 0
+clicky = 0
+for r in rows:
+    rec = r["rec"]
+    if not rec["hasLoop"]:
+        continue
+    pcm = decode_brr_pcm(r["data"])
+    lp = (rec["loopOffset"] // 9) * 16
+    if not (0 <= lp < len(pcm)) or not pcm:
+        rec["seamJump"] = 0
+        rec["seamClean"] = False
+        continue
+    jump = abs(pcm[lp] - pcm[-1])
+    steps = [abs(pcm[i + 1] - pcm[i]) for i in range(len(pcm) - 1)]
+    inner = max(steps) if steps else 0
+    rec["seamJump"] = jump
+    # CLEAN when the wrap step is no worse than the signal's own motion. The `max(64, ...)` floor keeps a
+    # near-silent sample (inner step ~0) from being called dirty for a tiny absolute jump.
+    rec["seamClean"] = jump <= max(64, 2 * inner)
+    if rec["seamClean"]:
+        clean += 1
+    else:
+        clicky += 1
+print("loop seams: %d clean, %d will click (the DSP jumps end->loop, so a big step is audible)"
+      % (clean, clicky))
 missing = [r for r in rows if r["rom"] < 0]
 if missing:
     print("  NOT in the ROM (absent, not merely hard to find):")
@@ -310,6 +373,11 @@ for index, r in enumerate(rows, start=1):
         "blocks": len(data) // 9,
         "pcmSamples": len(pcm),
         "hasLoop": bool(has_loop),
+        # HOW WELL THE LOOP JOINS. Measured, not assumed: the DSP repeats end->loop forever, so a wrap
+        # step far larger than the signal's own motion is an audible click. A consumer should be able to
+        # tell a clean sustain loop from one that will click WITHOUT having to listen to all 40.
+        "loopSeamJump": int(rec.get("seamJump", 0)),
+        "loopIsClean": bool(rec.get("seamClean", False)),
         "loopOffsetBytes": rec["loopOffset"] if has_loop else 0,
         "loopOffsetPcm": loop_pcm,
         "sha1Prefix": hashlib.sha1(data).hexdigest()[:8],
@@ -327,7 +395,8 @@ print("wrote %s (one entry per unique sample)" % MANIFEST)
 # pipeline is what stops the two views drifting apart again -- the drift is what produced four different
 # counts for "the FF5 samples" in a single session.
 COLS = ["index", "wav", "romAddress", "lengthBytes", "blocks", "pcmSamples", "hasLoop",
-        "loopOffsetBytes", "loopOffsetPcm", "sha1Prefix", "usedBySongs", "slots"]
+        "loopOffsetBytes", "loopOffsetPcm", "loopSeamJump", "loopIsClean", "sha1Prefix",
+        "usedBySongs", "slots"]
 with io.open(os.path.join(AUDITION, "manifest.tsv"), "w", encoding="utf-8", newline="\n") as f:
     f.write("\t".join(COLS) + "\n")
     for m in manifest:
