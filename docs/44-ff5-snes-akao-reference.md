@@ -687,7 +687,27 @@ rescue the finding, because `$CF`/`$D0` are written **only** by the prescan that
 > held-note / legato behaviour IS expressible in FF5 without any slur opcode.** That much is established
 > from the bytes, whatever the range is called.
 >
-> **What the range is called.** Under the `noteIndex = opcode / 15` law (§3.2), `$B4`–`$C2` is noteIndex
+> **[V] And the tie mechanism fires in real playback — measured live, which is the first hard evidence
+> about ties this round has produced.** A live capture of the running driver shows `dp $CF`, the tie
+> bitmap, **changing during playback**:
+>
+> ```
+> dp $CF : min 0, max 4, distinct [0, 4], first change at FRAME 2945
+>          2 transitions: (2945, 0 -> 4), (3091, 4 -> 0)
+> ```
+>
+> **`$04` is bit 2 — voice 2 — held set for 146 frames (≈2.4 s).** In the snapshots `dp $CF` reads `$00`,
+> which is why a dump-time value could never classify anything, and that limitation was flagged before this
+> measurement existed. **So the gate is not vestigial: it is set and cleared during a real song.** What
+> remains to close Q-14 is correlating that window against voice 2's key events in the same trace — which is
+> pure analysis of data already on disk, not another emulator run.
+>
+> Also moving live in the same trace: `dp $BD` (KOFF shadow) takes `[0,1,2,4,5,8,243]`, `dp $BF` (voice
+> bits) uses **all eight bits**, `dp $BC` takes `[0,1,2,4,8,10,12]`, `dp $EA` 1–7. **And `dp $EB` stayed
+> `$FF` for all 1,800 samples while music played** — so the `$028C`–`$0291` loop gated on `dp $EB` is **not**
+> a parked path; the driver passes through it while playing.
+
+**What is NOT established is what to call that range.** Under the `noteIndex = opcode / 15` law (§3.2), `$B4`–`$C2` is noteIndex
 > **12**. docs/24 §3 records FF4's noteIndex 12 as the **REST** and 13 as the **TIE**, so the naive
 > reading is that the flag marks *rests* — and "a rest suppresses key-off" is backwards.
 >
@@ -1003,37 +1023,58 @@ $0270  D0 F7      BNE $0269
 CPU ports are `$F4`–`$F7` (`CpuRegs[0..3]`). **There is no main-CPU participation in this block and no port
 value to replay.**
 
-**[V] The driver configures its timers immediately before that wait loop.** Raw ARAM bytes, identical
-in all 68 snapshots:
+**[V] The driver initialises its timer *shadows* immediately before that wait loop — and the hardware
+timer register is written elsewhere.** Raw ARAM bytes, identical in all 68 snapshots:
 
 ```
-$024A: 8F F0 F1   MOV $F1,#$F0   ; CONTROL: timers enabled, speed select
-$024D: 8F 24 FA   MOV $FA,#$24   ; Timer 0 target
-$0250: 8F 80 FB   MOV $FB,#$80   ; Timer 1 target
-$0253: 8F 03 F1   MOV $F1,#$03   ; CONTROL: enable Timer 0 and Timer 1
+$024A: 8F F0 F1   MOV dp $F0,#$F1   ; RAM shadow cell $F0 := $F1
+$024D: 8F 24 FA   MOV dp $FA,#$24   ; RAM shadow cell $FA := $24   (Timer 0 target)
+$0250: 8F 80 FB   MOV dp $FB,#$80   ; RAM shadow cell $FB := $80   (Timer 1 target)
+$0253: 8F 03 F1   MOV dp $F1,#$03   ; RAM shadow cell $F1 := $03   (timer enable control)
 $0256: 3F C8 13   CALL $13C8
 $0259: E8 D2      MOV A,#$D2
 $025B: 8D 6D      MOV Y,#$6D
-$025D: 3F 55 06   CALL $0655     ; ESA := $D2
-...
+$025D: 3F 55 06   CALL $0655        ; ESA := $D2   (a REAL hardware write)
+$0260: E8 05      MOV A,#$05
+$0262: 8D 7D      MOV Y,#$7D
+$0264: 3F 55 06   CALL $0655        ; EDL := $05  (a REAL hardware write)
 $0267: E8 00      MOV A,#$00
-$0269: EB FE      MOV Y,$FE      ; Timer 1's output — CLEARED by this read
-$026B: F0 FC      BEQ $0269      ; spin while it reads 0
+$0269: EB FE      MOV Y,$FE         ; Timer 1's output — CLEARED by this read
+$026B: F0 FC      BEQ $0269         ; spin while it reads 0
 $026D: BC         INC A
 $026E: 68 10      CMP A,#$10
 $0270: D0 F7      BNE $0269
 ```
 
-So `$FA = $24` and `$FB = $80` are written by the driver on this path, and the `$F1` control register is
-written **twice** — `#$F0` then `#$03`.
+**[V] Which of these are hardware writes is decided by `Y`, not by the opcode.** The DSP/port write routine
+at `$0655` is `MOV $F2,Y / MOV $F3,A / RET` — **`Y` names the destination** — so a hardware write appears as
+`MOV Y,#reg` followed by `CALL $0655`. A search for exactly that pattern in `$0200`–`$1900` finds:
 
-> **A tool bug worth recording, because it very nearly produced a wrong conclusion.** The interpreter's own
-> disassembler prints `8F`'s operands **reversed** — `MOVDPIMP $F1F0` for the bytes `8F F0 F1`, i.e. address
-> and immediate swapped. Read that way, the block appears to contain *no* `$FA`/`$FB` target writes and no
-> `$F0` write, and a claim to that effect was in fact made and would have sent the round chasing a gate that
-> is already open. **The raw bytes say otherwise, and the fix is confirmed to be present in the driver.**
-> The lesson is the one this document keeps relearning: **check the bytes, not the listing** — a
-> disassembler's operand *order* is a convention, and a wrong one is invisible in the output.
+| site | `Y` | destination | kind |
+|---|---|---|---|
+| `$0211` | `$0C` | `MVOL_L` | hardware |
+| `$0216` | `$1C` | `MVOL_R` | hardware |
+| `$025B` | `$6D` | `ESA` | hardware |
+| `$0262` | `$7D` | `EDL` | hardware |
+| `$0274` | `$0C` | `MVOL_L` | hardware |
+| `$0279` | `$1C` | `MVOL_R` | hardware |
+
+**`$FA`, `$FB` and `$F0` are not in that list, because they are not DSP registers — they are SPC I/O ports
+written with `MOV $FA,#imm`, not through `$0655`.** And the hardware timer target *is* written, at
+`$13AA`: `$13A1 E8 24` (`MOV A,#$24`) … `$13A9`/`$13AA` store it to the `$FA` port. So the `$024A` block
+sets up **RAM shadows** that a later timer routine copies out.
+
+> **This distinction cost three readings to get right, so the whole sequence is recorded.** (1) The Lead
+> first read `8F F0 F1` as `MOV $F0,#$F0` and described the block as arming the timer hardware. (2) A
+> later reading declared there were **no** `$FA`/`$FB` writes at all, from an ambiguous listing. (3) The
+> correct reading is `MOV dp $FA,#$24` — **the bytes are `<dp> <imm>`, and the instruction stream is in the
+> opposite order to the assembler source**, which is the SPC700's rule and is confirmed inside the driver
+> itself: `$027E 8F FF BD` writes dp `$BD` := `$FF`, and `$0281 8F 07 EA` writes dp `$EA` := `$07`, both
+> of which are pure RAM variables and nonsense under the other reading.
+>
+> **The listing bug that caused this is fixed**: the disassembler now prints `MOVDPIMP dp $F0,#$F1` with
+> both roles spelled out, instead of an ambiguous `$F1F0`. **This is the third time in this round that a
+> listing was trusted over the bytes** — and each time the bytes won.
 
 **[V] And the actual park is a HALTED CPU, not a spin.** With timer interrupts modelled, a run stops after
 **60,000 instructions at final PC `$0000` with interrupt 1 taken**; with interrupts disabled the same file
@@ -1057,15 +1098,35 @@ the driver's own init but does not carry that stub; (b) the handler is installed
 overflow, so the emulated timing is too fast relative to init — testable by slowing the timer; or (c) these
 snapshots are simply not interrupt-ready, and `--no-irq` is the working route.
 
-**The cheap next test is therefore `--no-irq` for 30 emulated seconds** and a report of whether the driver
-ever reaches `$028C`/`$0D68` or writes a note-on. **That is the honest "does it play without interrupts"
-answer**, and it needs no external rig.
+**The cheap next test was `--no-irq` for 30 emulated seconds, and it has been run. [V] The answer is a
+second, independent stall:**
 
-> **The port-replay plan is cancelled for this reason, not the earlier one.** It cannot help when the CPU is
-> halted by its own interrupt vector. (And note the correction: an earlier revision of this section said the
-> `$F0`/`$FA`/`$FB` writes were absent from the driver. **They are present** — see the raw bytes above. The
-> `$F0` gate fix was nevertheless a genuine fidelity improvement that the interpreter was missing, and it
-> changed nothing on this path because `$F0` is never written here; the gate was already open.)
+| measurement | result |
+|---|---|
+| emulated seconds reached | 30.002 (3,544,832 instructions) |
+| stop reason | time limit, **not** a halt |
+| final PC / hot PCs | `$02FE`; `$02F1`–`$02FD` at ~590,778 hits each |
+| `dsp_writes` / note-ons | **0 / 0** |
+| timer overflows | `[58, 0, 0]` — timers still clock; only delivery is suppressed |
+| reached `$028C` (music loop) | **0 times** |
+| reached `$0D68` (command receiver) | **0 times** |
+| reached `$0269` (the `$FE` wait) | **0 times**, and `$FE` read **0 times** |
+
+**So the halt was masking a second blocker.** With interrupts off, the driver spins forever in a
+five-instruction delay loop at `$02F1`–`$02FD` and **never reaches the music loop, the command receiver, or
+even the `$FE` wait** — which also means the `$FE`/Timer-1 mechanism cannot be tested from this entry point,
+because execution never arrives there. **Two independent blockers, both measured, neither a bug in the
+instrument.**
+
+**And a useful by-product: 58 timer overflows in 30.002 s is 1.93 Hz**, consistent with the divider
+arithmetic rather than drifting — a second, independent confirmation of the timer model.
+
+> **[?] The one thing unresolved in that loop, stated rather than asserted:** it is five instructions
+> (`ASL dp $02` / `BCC` / `MOV dp,X` / `CALL $0B43` / `DECX` / `DECX` / `LSR dp $BF` / `BBC`) with no exit in
+> 590,000 iterations. `dp $BF` reads `$00`, and `BBC $BF.3` on a zero byte would **fall through** to the
+> `JMP $028C` at `$0301` — so either `$BF` is rewritten between the read and the branch, or the loop is
+> re-entered from `$028C` each iteration and `$BF` is re-set to `$80` each time. **Which is not known, and
+> the instrument's author explicitly declined to assert either.**
 
 **[V] And the fixture set is viable — a hypothesis to the contrary was tested and refuted.** All 68 files
 have **distinct ARAM hashes**, so every file carries a genuine per-song image rather than 68 dumps of one
@@ -1359,9 +1420,21 @@ value across all 68 songs and all 8 voices** — which is the *persistence* argu
 the enumeration was: if the note path wrote GAIN per note, the registers would vary. **The envelope is ADSR,
 not GAIN**, and the per-instrument envelope comes from `$EB`–`$EF` and the `$1A80` table.
 
-**One caveat, stated rather than resolved:** the S-DSP uses GAIN only when ADSR1 bit 7 = 0. If ADSR1 is
-`$FF` for the real programs as recorded below, the `$A0` is a **written-but-ignored default**. This document
-claims it is *written*, which is the structural fact; it does **not** claim it is audible.
+**One caveat, and it is now sharper than it was when this section was first written.** The S-DSP uses
+`GAIN` only when ADSR1 bit 7 is **0**, and the driver forces that bit **1** at `$092A` for every program. So
+the `$A0` is **written and then ignored** — the voice is in ADSR mode. This document therefore claims the
+`$A0` is **written**, which is the structural fact, and **explicitly does not claim it is audible.**
+
+> **A hardware trace appears to disagree, and the disagreement is recorded rather than resolved.**
+> A live capture of the running driver shows every note-on with `GAIN = $A0`, `ADSR1 = $FF`, `ADSR2 = $F2`
+> (41 of 41 events), and its author reads that as "the voices run in GAIN mode, so the GAIN refutation is
+> confirmed on hardware". **That reading conflicts with the driver forcing ADSR1 bit 7 to 1**, which selects
+> ADSR mode and makes GAIN inert. One of the two readings is wrong and this document does not know which:
+> the possibilities are that the chip's mode bit behaves differently from the datasheet, that `$092A`'s
+> `OR A,#$80` does not reach the register on the real path, or that the trace's author is reading a
+> written-but-inert byte as an active one. **What is certain is the byte value and the write count, and
+> both are consistent across two independent routes** — the driver's per-voice `$0242` loop and the
+> emulator's note-on trace. **[?] Q-21.**
 
 **[V] The per-instrument ADSR record is exactly 2 bytes, with no GAIN byte:**
 
@@ -2043,6 +2116,15 @@ that fails.
   last stdout line is the `load_rom` parse). **One launch, one load.**
 * The port `12345` is hardcoded and single-client, so a foreign `load_rom` silently replaces the media.
 * `step_frame` has a hard 1000 ms server-side timeout — chunks of ≤ 20 frames are safe.
+* **A trace that shows no activity may be measuring nothing at all.** Connecting before the console is ready
+  yields a *plausible, entirely empty* trace that reports success: one run produced 2,400 frames with zero
+  KON/KOFF, a frozen `ENDX`, a frozen `dp $EB`, and **0 of 256 ARAM pages ever changing**, with
+  `complete=True`. An identical rerun gave 41 KON events and 46 changing pages. The difference was **launch
+  timing** — a controlled A/B with `SETTLE=0` versus `SETTLE=10` gave identical results, isolating it to
+  *waiting for the listener to accept before connecting*, not to any settle delay.
+  **This is the third silent-empty-result trap in this one tool**, after the string `memoryType` form and
+  the wrong index numbers — and the generalisation is the same each time: **a tool that returns plausible
+  emptiness instead of failing is more dangerous than one that fails.**
 
 **[V] The emulator is a deterministic frame stepper, not a free-running poll.** `externalControl` is only
 ever assigned `false` in this build, so the "MCP owns the clock" branch is dead code and the
@@ -2104,7 +2186,9 @@ what stops the next round re-opening it.
 | Q-16 | **The remaining 108 failed tracks** (of 536) in the corrected census. | **OPEN.** The narrow next step: diff the walk's operand widths against the authoritative table at `$1887`, then run one failing track (101 track 0 from `$1C29`) through the interpreter and show where the static walk and the driver diverge. |
 | Q-17 | **Where does `FA 35 19` actually land?** The operand is relative (`ADDW YA,$06` at `$09A1`), but `dp $06`/`$07` is a **runtime** quantity written by the driver itself (`$0E54`/`$0E59`/`$0E61`, `$15DA`), so the snapshot's stored value need not be the one in force at that moment. | **OPEN, one measurement.** Read `dp $06`/`$07` at the moment the event executes — a trace, or the interpreter with a watch on `dp $06`. Determines whether the end of songs 217/218/219/220 reaches the shared phrase at `$195E`, and therefore whether an octave glide is present. §4.1. |
 | Q-19 | **What is the main CPU's own driver doing during those 28 ms?** The main CPU streams commands to the SPC through ports `$2140`–`$2143`; knowing the call sites in the main program would explain why the `.spc` set was dumped where it was. | **OPEN, and genuinely outside this round's fixtures** — it requires disassembling the main program in `Final Fantasy V (Japan).sfc`, which is a different task from reverse-engineering the sound driver. Named so a future round can decide whether it is worth it. |
-| Q-20 | **Is there a mid-playback `.spc` on this machine?** | **OPEN, and it is the cheapest remaining route.** Any `.spc` whose load PC is not `$02A1` and whose timers are running would show what a live driver state looks like; the dump path and the playback path can then be compared directly, and the port trace becomes unnecessary. |
+| Q-20 | **Is there a mid-playback `.spc` on this machine?** | **PARTLY ANSWERED.** The `.spc` path *does* run the driver in the emulator — 41 note-ons, 46 changing ARAM pages — while the ROM path boots to an uninitialised DSP. But **not every file runs**: `129 What?` gives zero KON and zero KOFF with all eight pitch registers constant for a full minute, and all 68 headers are byte-identical on every timer-relevant field, so the difference is in the **ARAM image or driver state**. That comparison is the best remaining lead and it may explain the interpreter's halt too. §5.1. |
+| Q-21 | **Is the boot-time `GAIN = $A0` active or inert?** The live trace shows `GAIN = $A0` with `ADSR1 = $FF` on all 41 note-ons; the datasheet says `GAIN` applies only when ADSR1 bit 7 is **0**, and the driver forces that bit **1**. | **OPEN, and recorded as a disagreement rather than resolved.** Three readings: the chip's mode bit differs from the datasheet; `$092A`'s `OR A,#$80` does not reach the register on the real path; or the byte is inert and being read as active. **A decisive test: does a voice's `ENVX` decay at a rate consistent with `ADSR2` (ADSR mode, `$A0` inert) or stay flat (GAIN mode)?** The trace already contains `ENVX`. §5.3. |
+| Q-22 | **Why does the change region for echo stop 44 pages in, where `EDL = $05` implies 81?** | **OPEN.** Most likely benign — 3.6 s may be too short for the ring to wrap that far — but that is a hypothesis. A longer capture on a sustained-echo song would show whether the region grows past `$EE00`. §5.1. |
 | Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** It is byte-identical in 217/218/219/220 and absent in 221. | **OPEN.** Same measurement as Q-17. Its last two commands are `D2 FA` (volume) and then `D4 82` (pan), so it is a short scripted outro rather than a jump into a phrase. §4.1. |
 | Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
 | Q-13 | Is there a ROM song table? | **OPEN, and probably no.** Re-tested with the correct HiROM mapping: longest consecutive pointer run is 1; the 67 offsets have 65 distinct gaps, refuting a `base + index × stride`; and 31 of 66 adjacent filename pairs are ROM-order inverted. §6.2. |
