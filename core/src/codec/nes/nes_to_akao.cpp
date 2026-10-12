@@ -910,6 +910,19 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         " track(s)), which is what the user asked for on a FF123 import");
   }
 
+  // THE SAME-TICK CANCELLATION IS MEASURED BUT NOT FIXED HERE. 44.16 records it exactly: on the tick a note
+  // starts, our stream carries the previous note's decay tail immediately followed by the attack level
+  //
+  //     A9 tick 4  length 4  target 118      (the tail)
+  //     A9 tick 4  length 1  target 127      (the attack, one event later)
+  //
+  // so the level is back at maximum before the decay can be heard - which is why the SPU trace's ENVX is only ever
+  // 32767 and the model's 17.4 dB sweep renders as +2.1 dB. The obvious repair, DROPPING the cancelled events,
+  // was written and then reverted: it shifts every event offset after it and breaks 19 index-pinned assertions,
+  // and the rendered audio barely moved (rms 1675.1 -> 1648.6). The repair that keeps the stream's shape is to
+  // REORDER the same-tick pair (attack before tail) rather than delete either, and it needs those assertions
+  // examined on their own terms rather than patched wholesale. See docs/11 44.16.
+
   return out;
 }
 

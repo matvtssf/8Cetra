@@ -112,6 +112,9 @@ struct NesTargetTally {
   // LEVELS ALREADY IN FORCE, so not written again. A number rather than a silent saving: the user asked whether
   // the excessive volume commands were the trouble, and this is how much of that traffic was repetition.
   int volumeRepeatsSkipped = 0;
+  // LEVEL CHANGES DROPPED BECAUSE A NOTE STARTS ON THE SAME TICK: the attack supersedes them, and leaving them in
+  // was what made every computed level inaudible (docs/11 44.16).
+  int expressionCancelledByAttack = 0;
   int programChanges = 0;
   // HOW MANY PROGRAM CHANGES WERE MAPPED onto the output driver's bank rather than left as the NES bank's own
   // numbers. Zero is replace mode; a mapped import reports its volume here so "did the mapper do anything" is
