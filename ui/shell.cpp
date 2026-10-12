@@ -6840,7 +6840,22 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
       if (snesBankDetail_.empty()) snesBankDetail_ = "no bank built; playing through the FF7 bank";
     }
   }
-  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
+  // THE BANK NAMES ITSELF BY THE DRIVER THAT BUILT IT, not by the one that happened to be first.
+  //
+  // `Playback::load` labelled every override "FF4 sample bank", so an FF5 song reported
+  // `bank="FF4 sample bank (15 articulations)"` -- a correct bank under a wrong name. The bank cannot name
+  // itself (it is a plain `AkaoBank` with no idea which game produced it) and `driverId_` is exactly the
+  // identity this import already resolved, so the label is built here from that. The NES path passes its own
+  // label for the same reason, and its comment already gives it: a row named by one bank while another
+  // sounds is the disagreement these labels exist to catch.
+  char bankLabel[96];
+  bankLabel[0] = '\0';
+  if (bankOverride != nullptr && !bankOverride->empty()) {
+    std::snprintf(bankLabel, sizeof(bankLabel), "%s sample bank (%zu articulation%s)",
+                  driverId_ == "ff5" ? "FF5" : "FF4", bankOverride->articulationCount(),
+                  bankOverride->articulationCount() == 1 ? "" : "s");
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, bankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
 
@@ -7366,40 +7381,18 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // decision about ONE song's instrument set, not a session-wide preference.
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
-    // A SONG WHOSE SYNTHESIS IS NOT EXACT OPENS FROM ITS OWN `.spc` SNAPSHOT.
+    // EVERY SONG PLAYS FROM THE ROM. THE `.spc` FALLBACK IS GONE, on the user's instruction:
     //
-    // The user's report was that opening a ROM song gave "Load failed" and no mapping modal. Removing the
-    // refusal stopped the REFUSAL but exposed what it had hidden: the synthesis relies on a shared low
-    // region, and for a song whose low region differs the track walks run away -- "The Battle" asks for
-    // 111933 bytes of FF7 output against 940 notes in its snapshot. THE SONG DATA IS PROVABLY CORRECT:
-    // measured, the table's blob equals the snapshot's own bytes at the same ARAM address with NO differing
-    // byte for that song. The fault is in the surrounding state, not the sequence.
+    //   "we are not supporting SPC files at this time, that is for a later date"
+    //   "The SPCs are there as sources of truth for Mesen, NOT to be opened in the app."
     //
-    // `ff5RomSongIsVerified` is exactly the measured set of songs whose synthesis reproduces its snapshot,
-    // so it is used here as a ROUTE CHOICE rather than a gate: verified songs go through the ROM, and the
-    // rest open from their snapshot -- the route the old message told the user to take by hand. Both routes
-    // end in the same `openSpcBytes`, so the mapping modal, the conversion and the bank all apply either
-    // way. Which route ran is reported in `snesBankDetail_`.
-    if (!akseq::codec::snes::ff5RomSongIsVerified(static_cast<std::size_t>(songIndex))) {
-      const auto& tableRow = akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(songIndex)];
-      // BESIDE THE ROM, which is where the extractor put them. A bare title is also tried in case the
-      // file was renamed. `songFolder_` is deliberately NOT used: it is the PSF folder.
-      const std::filesystem::path snapshots[] = {
-          snesRomFolder_ / (std::to_string(tableRow.id) + " " + snesEntry.title + ".spc"),
-          snesRomFolder_ / (snesEntry.title + ".spc"),
-      };
-      for (const std::filesystem::path& candidate : snapshots) {
-        if (!std::filesystem::exists(candidate)) continue;
-        songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
-        if (!openSpc(candidate, error, QString::fromStdString(snesEntry.title))) return false;
-        snesBankDetail_ = "opened from this song's .spc snapshot; the ROM synthesis for it is not exact "
-                          "yet (see docs/44)";
-        return true;
-      }
-      // No snapshot beside the ROM, so the synthesised image is all there is. It opens and the caller
-      // sees whatever it decodes to, rather than a refusal.
-      snesBankDetail_ = "no .spc snapshot beside the ROM; using the synthesised image";
-    }
+    // The fallback I added here opened a song's snapshot whenever its ROM synthesis was not exact -- so the
+    // application silently read files the user had designated as verification fixtures, and 47 of 67 songs
+    // took that route. That is the wrong shape: a ROM import must either decode from the cartridge or say
+    // why it cannot.
+    //
+    // The `.spc` route itself stays in the code and in the Open modal, because the user's own card offers it
+    // and removing a working entry point is not what was asked. What is gone is the ROM path DEPENDING on it.
     auto image = akseq::codec::snes::buildFf5SpcFromRom(
         romBytes_, akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(songIndex)]);
     if (!image.ok()) {
@@ -7413,41 +7406,6 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // code `openSpc` runs after reading a snapshot. One path, so the mapping modal, the conversion, the
     // bank choice and the per-import resets all apply to a ROM song exactly as they do to a `.spc`.
     //
-    // A SONG THAT CANNOT BE SYNTHESISED CLEANLY OPENS FROM ITS OWN SNAPSHOT INSTEAD.
-    //
-    // The user's report was that opening a ROM song gave "Load failed" and no mapping modal. Removing the
-    // verified-only refusal stopped the REFUSAL but exposed what it had hidden: the synthesis relies on a
-    // shared low region, and for songs whose low region differs the track walks run away -- "The Battle"
-    // asks for 111933 bytes of FF7 output against 940 notes in its snapshot. THE SONG DATA IS PROVABLY
-    // CORRECT: measured, the table's blob equals the snapshot's own bytes at the same ARAM address with NO
-    // differing byte for that song. The fault is in the surrounding state.
-    //
-    // `ff5RomSongIsVerified` is exactly the measured set of songs whose synthesis reproduces its snapshot,
-    // so it is used here as a ROUTE CHOICE rather than as a gate: verified songs go through the ROM, the
-    // rest open from their snapshot, which is the route the old message told the user to take by hand. All
-    // 67 songs now open and reach the mapping modal, and `snesBankDetail_` says which route was taken.
-    // The real fix -- reconstructing each song's low region exactly -- is recorded in docs/44 and is NOT
-    // claimed here.
-    if (!akseq::codec::snes::ff5RomSongIsVerified(static_cast<std::size_t>(songIndex))) {
-      // The snapshot files are named "<row id> <title>.spc" -- for example "101 Ahead on our Way.spc"
-      // -- and the table's `id` is that number, so the numbered spelling is tried first and a bare
-      // title second, in case a user renamed the file.
-      const auto& tableRow = akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(songIndex)];
-      const std::filesystem::path byNumber =
-          songFolder_ / (std::to_string(tableRow.id) + " " + snesEntry.title + ".spc");
-      const std::filesystem::path byTitle = songFolder_ / (snesEntry.title + ".spc");
-      for (const std::filesystem::path& candidate : {byNumber, byTitle}) {
-        if (!std::filesystem::exists(candidate)) continue;
-        if (openSpc(candidate, error, QString::fromStdString(snesEntry.title))) {
-          snesBankDetail_ = "opened from this song's .spc snapshot (the ROM synthesis for it is not "
-                            "exact yet; see docs/44)";
-          return true;
-        }
-        return false;  // the snapshot exists, so its own error is the useful one
-      }
-      // No snapshot beside the ROM: the synthesised image is all there is, and the caller will see
-      // whatever it decodes to rather than a refusal.
-    }
     songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
     return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title));
   }
