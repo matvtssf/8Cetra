@@ -1126,13 +1126,39 @@ exception never fires, so nothing is ever attributed to the bank.
 > that the convention was the bug.** Settling it needs `dp $06`/`$07` read at the instant `$FA` executes —
 > an interpreter or emulator measurement (Q-17), not another static walk.
 
-> **[?] The failure counts are SINGLE-SOURCED and the two walkers disagree by a factor of ~2.8.** The census
-> reports 108 failures; an independently written walker with a cruder loop model reports **39** on the same
-> 536 tracks — and its own clean-termination count (213) differs from the census's 324 too. Neither is a
-> reproduction of the other. **Until that is reconciled, "108 failures" and "39 failures" are each
-> single-sourced**, and the reconciliation is more valuable than another jump experiment: either the census's
-> criterion fires on something the other does not, or one loop model is hiding failures. Two numbers that
-> disagree by 2.8× cannot both describe the same corpus.
+**[V] The two walkers are now RECONCILED, and the census's figures are double-sourced.** An independently
+written walker at first reported 39 failures against the census's 108 — a 2.8× disagreement — and instead of
+leaving two unexplained numbers, the semantics were extracted and flipped one at a time:
+
+| variant | OK | LOOPING | FAILED |
+|---|---|---|---|
+| **the census's semantics, re-implemented independently** | **324** | **104** | **108** |
+| what the census actually reported | 324 | 104 | 108 |
+| + a "any revisit = LOOPING" limit instead of six allowed revisits | 248 | 229 | 59 |
+| + a "`$F1` ends the track" model instead of following the loop count | 210 | 283 | 43 |
+| + a wrong `$F9` operand offset | 333 | 104 | 99 |
+| + a range guard | 324 | 104 | 108 — **never fires, contributes nothing** |
+| all four together (the second walker) | 213 | 284 | 39 |
+
+**The second walker was the anomaly, not the census.** The direction is explained by a mechanism rather
+than asserted: the census's semantics walk *further* — six permitted revisits and a followed loop count — and
+walking further means more opportunities to step into a static address, which is exactly the direction the
+gap ran. The arithmetic is **not additive** (those are four separate single flips from the baseline and they
+interact), which is stated rather than smoothed into a clean decomposition.
+
+**[V] And the `$F9` operand order is settled from the driver's own handler**, not by analogy to FF4. `$F9`'s
+handler is at ARAM `$09A8`:
+
+```
+$09A8  C4 36     MOV $36,A        ; operand 1 = COUNT
+$09AA  3F 9C 05  CALL $059C
+$09AD  C4 34     MOV $34,A        ; operand 2 = destination LOW
+$09AF  3F 9C 05  CALL $059C
+$09B2  C4 35     MOV $35,A        ; operand 3 = destination HIGH
+```
+
+So `$F9` is `count, dest_lo, dest_hi` — **count first** — and `$FA` is `dest_lo, dest_hi`. That matches
+docs/24's FF4 record (`F5 count,dest`) and closes the last one-byte question in the census.
 
 | effect | occurrences / songs | | effect | occurrences / songs |
 |---|---|---|---|---|
