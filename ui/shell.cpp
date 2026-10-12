@@ -5889,6 +5889,51 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
       dlg->setPlayback(&playback_);
       return dlg;
     }
+    // AN FF5 ROM PHOTOGRAPHS THE FF5 MODAL, built from the same call the import makes. Leaving this
+    // branch on the FF4 files is how an earlier version of it came to show FF4's instrument names and GM
+    // numbers while being mistaken for the FF5 modal -- the photograph has to come from the same source as
+    // the thing it claims to show, or it is evidence of nothing.
+    if (ff5RomMode_ && !snesSongs_.empty()) {
+      const int idx = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
+      auto image = akseq::codec::snes::buildFf5SpcFromRom(
+          romBytes_, akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(idx)]);
+      if (image.ok()) {
+        auto loadedSpc = akseq::codec::snes::loadSpc(*image);
+        auto decoded = akseq::codec::snes::decodeFf5SpcSong(*image);
+        if (loadedSpc.ok() && decoded.ok()) {
+          const auto src = akseq::codec::snes::buildFf5MappingSource(*loadedSpc, *decoded);
+          std::vector<int> ff5Ids(src.sourcePrograms.begin(), src.sourcePrograms.end());
+          std::map<int, std::string> ff5Names;
+          const std::filesystem::path namesPath = "FF5SNES/names.json";
+          if (std::filesystem::exists(namesPath)) {
+            std::ifstream nf(namesPath);
+            std::string line;
+            while (nf && std::getline(nf, line)) {
+              const auto colon = line.find(':');
+              const auto q1 = line.find('"');
+              if (colon == std::string::npos || q1 == std::string::npos) continue;
+              const auto q2 = line.find('"', q1 + 1);
+              const auto q3 = line.find('"', colon + 1);
+              const auto q4 = line.find('"', q3 + 1);
+              if (q2 == std::string::npos || q3 == std::string::npos || q4 == std::string::npos) continue;
+              const std::string key = line.substr(q1 + 1, q2 - q1 - 1);
+              const std::string value = line.substr(q3 + 1, q4 - q3 - 1);
+              try {
+                ff5Names[std::stoi(key)] = value;
+              } catch (...) {
+              }
+            }
+          }
+          akseq::ui::ImportPreviewBanks preview;
+          preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "FF5 ROM map shot");
+          preview.image = flattened_;
+          InstrumentMappingDialog* dlg = new InstrumentMappingDialog(
+              theme_, ff5Ids, ff5Names, {}, instrumentModel_, this, {}, preview);
+          dlg->setPlayback(&playback_);
+          return dlg;
+        }
+      }
+    }
     std::vector<int> ids;
     std::map<int, std::string> names;
     std::map<int, int> gm;
@@ -7226,6 +7271,15 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // The verification gate stays HERE, before anything is written or loaded, so a song that cannot be
   // reproduced from the ROM alone still fails with its explanation rather than opening as something wrong.
   if (ff5RomMode_) {
+    // THE PER-IMPORT LATCH APPLIES HERE TOO, and this route was skipping it. The clear below (line ~7281)
+    // is on the FF4 path, and this branch returns before reaching it -- so a mapping the user applied to a
+    // PREVIOUS song survived into the FF5 import and pre-filled its modal. That is the same latch the FF4
+    // path documents at length ("if I open an FF4 song, and then replace a bank or apply mapping, then try
+    // to open another FF4 song, the map modal doesn't pop up again and I am locked in"), and the rule it
+    // settled on is one decision per import. Cleared here for the same reason: a remembered mapping is a
+    // decision about ONE song's instrument set, not a session-wide preference.
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
     if (!akseq::codec::snes::ff5RomSongIsVerified(static_cast<std::size_t>(songIndex))) {
       if (error != nullptr) {
         *error = uiText("status.rom.ff5SongNeedsSnapshot",
