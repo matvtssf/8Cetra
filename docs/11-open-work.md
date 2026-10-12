@@ -6049,3 +6049,36 @@ VERIFIED THIS ROUND, all green: ctest 55/55; --ui-strings 54/54 in en and ja; di
 nes-import PASS (tracks 40/77/104, "every row names the bank in use"); edit PASS (delete/undo/redo/transpose);
 snes-modal PASS (mapping latch, target catalogue); transport exit 0 (	imelineOrigin arrangement=236
 pianoRoll=236 aligned=PASS); reverb-bank PASS on songs 13, 1 and 2.
+
+### 44.12 THE "DELAY" WAS MY MEASUREMENT, NOT THE EXPORT - A CORRECTION
+
+Read every note onset in the exported file, per track, with the tempo operand (FF2 song 3):
+
+    tempo operand in the file: 30100
+    track 1: 30 notes  first=0   last=776  gaps 4/24/84   monotonic  withinEndTick  beat offsets: 5 distinct
+    track 2:  4 notes  first=36  last=180  gaps 48/48/48  monotonic  withinEndTick  beat offsets: ALL 36
+    track 3:  6 notes  first=12  last=180  gaps 24/24/48  monotonic  withinEndTick  beat offsets: 12 or 36
+
+EVERY TRACK IS BEAT-LOCKED AND MONOTONIC. Track 2 - the pulse I called "late" in 44.6 - has onsets exactly 48
+ticks apart, every one at tick % 48 == 36: a pulse entering on the last quaver of each bar, which is what the
+source writes (44.10 showed the same first tick of 36 in the model). There is no delay, no drift and no
+accumulation in the file's timing.
+
+**SO THE "0.30 s DELAY" I REPORTED WAS AN ARTEFACT OF MY OWN MEASUREMENT.** 44.6 compared
+irst_active_seconds from the SPU trace - which is the first NONZERO ENVELOPE snapshot, i.e. where the
+driver's ATTACK becomes audible - against another voice's, and read the difference as a note arriving late. It is
+not: it is the note's tick (36) plus that voice's own attack. The right comparison is note onset to note onset,
+and this is it. That correction matters because two rounds were spent treating a defect that does not exist.
+
+WHAT IS LEFT OF ITEM 4, honestly: the file's TIMING is faithful (onsets, counts and loop windows all match the
+model), and the file's TOOLKIT is now complete for reverb (ReverbDepth, fixed). The one remaining difference the
+driver's own control exposed is  xA8 Expression (44.8) - the per-note volume macro living in  xA3 Volume where
+the driver's files use A8 - which is about ARTICULATION and LEVEL, not time, and which was attempted and
+reverted once (44.9) because it broke three pinned assertions and had to travel with them.
+
+NEXT: land the A8 change WITH its three updated expectations and a before/after measurement of the per-voice
+envelope activity (not irst_active, which is what misled me - use 
+onzero_envelope_snapshots for the same
+voice before and after). If the user then still hears the pulses as "out of sync", the remaining candidate is
+that the two pulse tracks share an articulation in the driver's voice allocation, which is a different
+investigation and needs the export's per-voice program map printed beside it.
