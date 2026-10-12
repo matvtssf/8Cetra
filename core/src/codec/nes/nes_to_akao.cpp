@@ -44,6 +44,10 @@ constexpr std::int32_t kReverbDepthValue = 10240;
 // 150 times on the busiest track, where the driver's own files set volume ONCE per track. A NES volume macro is a
 // level over time, which is what expression is for; `0xA3` is the track's own volume and belongs at its head.
 constexpr std::uint8_t kOpExpression = 0xA8;
+// `0xA9 ExpressionFade`: a RAMP from the level in force to a new one over N ticks. This is the idiom the driver's
+// own files use for a curve - 5-6 `A8` plus 8-44 `A9` per track (docs/11 44.15) - where this import stamped up to
+// 150 instant `A8` sets on a single track. `raw[0]` is the duration in ticks and `raw[1]` the target level.
+constexpr std::uint8_t kOpExpressionFade = 0xA9;
 constexpr std::uint8_t kOpNoiseOff = 0xC5;
 constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
@@ -292,6 +296,9 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // track (docs/11 44.8), which the user's question names exactly: *"is it the excessive volume commands that is
     // causing the issue?"* A level equal to the one already in force says nothing, so it is not written.
     int lastExpression = -1;
+    // THE TICK THE LAST LEVEL WAS SET AT, so the next one can be a RAMP from it rather than an instant jump.
+    std::int32_t lastExpressionTick = 0;
+    bool lastExpressionTickSet = false;
     // LEGATO, NOT SLUR — AND THE ONE TIME SLUR WAS RIGHT IS RECORDED HERE SO IT IS NOT RE-LEARNED.
     //
     // An earlier round opened every track with `0xCC SlurOn` so a note would sound its whole written
@@ -545,8 +552,32 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           continue;
         }
         lastExpression = volume;
-        track.events.push_back(
-            controlEvent(kOpExpression, "Expression", at, volume, 1, static_cast<std::uint8_t>(volume)));
+        // A CURVE IS A RAMP, NOT A STAIRCASE OF INSTANT SETS. Measured against the driver's own file (docs/11
+        // 44.15): it carries 5-6 `A8 Expression` and 8-44 `A9 ExpressionFade` per track, while this import wrote
+        // 150 instant `A8` sets on one track - one per landing of a per-note envelope. The driver's own music
+        // BENDS the level over the interval between landings; ours snapped to each landing. So the first level of
+        // a track is an instant set (as the driver's files open) and every later one is a fade whose duration is
+        // the ticks since the previous level, clamped to the byte the format carries.
+        const std::int32_t since = lastExpressionTick > 0 || lastExpressionTickSet ? at - lastExpressionTick : 0;
+        const int fadeTicks = std::clamp<std::int32_t>(since, 1, 255);
+        if (!lastExpressionTickSet) {
+          track.events.push_back(
+              controlEvent(kOpExpression, "Expression", at, volume, 1, static_cast<std::uint8_t>(volume)));
+        } else {
+          Event fade;
+          fade.offset = 0;
+          fade.opcode = kOpExpressionFade;
+          fade.operandBytes = 2;
+          fade.raw[0] = static_cast<std::uint8_t>(fadeTicks);
+          fade.raw[1] = static_cast<std::uint8_t>(volume);
+          fade.category = akseq::codec::akao::Category::Control;
+          fade.mnemonic = "ExpressionFade";
+          fade.tick = at;
+          fade.operand = volume;
+          track.events.push_back(fade);
+        }
+        lastExpressionTick = at;
+        lastExpressionTickSet = true;
         ++tally.volumeEvents;
         continue;
       }

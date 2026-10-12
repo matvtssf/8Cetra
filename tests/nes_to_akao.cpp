@@ -153,9 +153,14 @@ void ff1Tests() {
   // 16..66) while setting `A3 Volume` ONCE per track, because expression is the per-voice SCALE that a level over
   // time belongs in (docs/11 44.8). These three assertions are the reason the change had to travel with them: it
   // was attempted alone in 44.9, broke exactly here, and was reverted rather than left red.
-  checkOpcode(converted, 0, 3, 0xA8, "sq1 envelope attack level");
-  checkOpcode(converted, 0, 4, 0xA8, "sq1 envelope curve change 1");
-  checkOpcode(converted, 0, 5, 0xA8, "sq1 envelope curve change 2");
+  // `A8` FOR THE FIRST LEVEL, `A9` FOR EVERY LATER ONE — the driver's own curve idiom (docs/11 44.15): its files
+  // carry 5-6 instant sets and 8-44 `A9 ExpressionFade` ramps per track, where this import used to stamp up to
+  // 150 instant sets on one track. These assertions are the reason the change had to travel with them: the first
+  // version of it (44.9) broke here and was reverted rather than left red, and the fade conversion moves the
+  // second and third exactly as predicted.
+  checkOpcode(converted, 0, 3, 0xA8, "sq1 envelope attack level (the first level is an instant set)");
+  checkOpcode(converted, 0, 4, 0xA9, "sq1 envelope curve change 1 is a FADE");
+  checkOpcode(converted, 0, 5, 0xA9, "sq1 envelope curve change 2 is a FADE");
   if (const Event* attack = at(converted, 0, 3)) {
     checkEq(attack->operand, 127, "raw level 15 is full AKAO volume, scaled exactly once");
   }
