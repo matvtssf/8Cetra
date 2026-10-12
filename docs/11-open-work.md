@@ -6014,3 +6014,38 @@ So the next useful step is NOT another emulator launch: it is a per-note dump of
 per-note dump, per track. If those agree, the export is faithful and everything the user hears differently is
 driver semantics - which is measurable with the SPU MCP alone, and the emulator becomes optional rather than
 blocking.
+
+## 45. THE VERIFICATION BAR, WITH THE INVOCATION EACH CHECK NEEDS
+
+Round 7's AGENTS rule is that every --selftest-* flag exits 0, but the flags are not interchangeable and the
+messages they print when misused read like code failures. This is the recipe that works, established the slow way
+over three rounds (a silent process, two wrong hypotheses, and two different path/env traps).
+
+    # the two that need nothing
+    dist\8Cetra\8Cetra.exe --selftest-dividers --exit-after 20000      -> dividers self-test: PASS
+    dist\8Cetra\8Cetra.exe --selftest-ui       --exit-after 20000      -> ui self-test: PASS
+
+    # the four that need a song or a ROM on the command line
+    --selftest-nes-import  --nes-rom "<rom>"  --nes-song 3
+    --selftest-edit        "<song.minipsf>"
+    --selftest-snes-modal  --rom "<rom.sfc>"
+    --selftest-transport   "<song.minipsf>"
+
+    # ...and the one that also needs the bank import flag it names
+    --selftest-reverb-bank --rom "<rom.sfc>" --snes-song 13 --replace-bank
+
+ALL OF THOSE NEED . tools\devshell.ps1 FIRST if the exe is the BUILD TREE's. Without the Qt environment it does
+not start at all: no output, no verdict, and Start-Process's ExitCode is **-1073741515 = 0xC0000135 =
+STATUS_DLL_NOT_FOUND**. That signature cost three rounds of reading silence as a code problem. --ui-strings
+kept answering throughout because it runs from the PACKAGED copy, which ships its own DLLs, and because it exits
+before the window is created.
+
+AND QUOTE THE PATHS. Start-Process -ArgumentList @('--nes-rom', ) joins with spaces, so a path containing
+one is split and the app reports ROM not found or unreadable: ...\Final. The Mesen launcher documents the same
+trap for its own ROM argument; it applies to this binary too. Either quote it (" +  + "") or run the exe
+with the call operator &, which quotes for you.
+
+VERIFIED THIS ROUND, all green: ctest 55/55; --ui-strings 54/54 in en and ja; dividers PASS; ui PASS;
+nes-import PASS (tracks 40/77/104, "every row names the bank in use"); edit PASS (delete/undo/redo/transpose);
+snes-modal PASS (mapping latch, target catalogue); transport exit 0 (	imelineOrigin arrangement=236
+pianoRoll=236 aligned=PASS); reverb-bank PASS on songs 13, 1 and 2.
