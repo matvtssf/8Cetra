@@ -359,36 +359,6 @@ span compared against `$192F[op % 15]`. Until then the mapping is flagged; note 
 measured, it is the *ordering assumption* that is not.
 
 **It is not FF4's table, and that is now confirmed from FF4's own bytes rather than from a document.** The
-two ladders are **permutations of the same 15 values**, differing by exactly two **adjacent transpositions**
-— indices (3,4) and (6,7):
-
-```
-FF4  ARAM $18B1   c0 90 60 48 40 30 24 20 18 10 0c 08 06 04 03   monotone non-increasing
-FF5  ARAM $192F   c0 90 60 40 48 30 20 24 18 10 0c 08 06 04 03   ASCENDS at 64->72 and 32->36
-```
-
-That is the signature of a transcription slip as readily as of a real difference, so it was settled against
-**67 FF4 snapshots on this machine**, searching for *both* sequences so the answer is whichever exists:
-
-| search | result |
-|---|---|
-| docs/24's FF4 sequence in FF4 ARAM | **67/67 files**, at `$18B1`, nowhere else |
-| FF5's sequence in FF4 ARAM | **0/67 files** |
-| FF4's `$18B1` region, all 67 files | `c0 90 60 48 40 30 24 20 …`, identical in every one |
-
-**So the two drivers genuinely differ, docs/24 §1.2 is correct, and FF5's non-monotone ladder is a real
-property of FF5's driver.** The alternative — that one table was mistyped and the two are the same — is
-**dead**.
-
-**[V] And the two drivers use the IDENTICAL index structure**, which is what makes the reordering look
-deliberate rather than incidental:
-
-| | FF4 | FF5 |
-|---|---|---|
-| index arithmetic | `mov x,#$0f / mov y,#$00 / div ya,x` | `MOV Y,#$00 / MOV X,#$0F / DIV YA,X` |
-| duration index | `op % 15` | `op % 15` |
-| table read | `mov a,$18b1+y` | `MOV A,!$192F+Y` |
-
 Same arithmetic, same `durIndex`, same single-byte table read — **so the non-monotonicity is in the DATA,
 not in the indexing**, which rules out the second alternative of "maybe FF5 indexes it differently". FF5
 kept the index structure and reordered two pairs, so `durIndex` 4 is *longer* than 3 and 7 longer than 6.
@@ -443,7 +413,61 @@ Two independent checks make this more than a reading:
 * **Every handler address lands inside the driver region**, which a wrong index base or a wrong stride
   would not survive.
 
-**[V] The decode closes, and it is hash-comparable.** Walking `$0200`–`$181A` from the five root classes
+**[V] The decode closes, and it is hash-comparable.** It is reached by `JMP $0FFE` from `$0D87`:
+
+```
+$0FFE  C8 F0     CMP X,#$F0
+$1000  B0 04     BCS $1006        ; X >= $F0  -> dispatch
+$1002  C8 90     CMP X,#$90
+$1004  B0 0D     BCS $1013        ; $90 <= X < $F0  -> RET, NO dispatch
+$1006  7D        MOV A,X
+$1007  28 1F     AND A,#$1F       ; index = X & $1F   (32 values)
+$1009  1C        ASL A            ; x2 -> the 2-byte stride
+$100A  FD        MOV Y,A
+$100B  F6 B6 18  MOV A,!$18B6+Y   ; HIGH byte  (the arrays are split)
+$100E  2D        PUSH A
+$100F  F6 B5 18  MOV A,!$18B5+Y   ; LOW byte
+$1012  2D        PUSH A
+$1013  6F        RET              ; RET into the pushed address = dispatch
+```
+
+**The index arithmetic is `Y = (X & $1F) << 1`, and the extent is now explained rather than asserted:
+32 entries × 2 bytes = 64 bytes = `$18B5`–`$18F4`, ending exactly where the pitch table begins at `$18F5`**
+— the byte the `AND #$1F` and `ASL` predict. There is also a real range guard: command values in
+`[$90, $F0)` return **without** dispatching, so those are deliberately ignored.
+
+**Where `X` comes from is the part that was missing:**
+
+```
+$0D70  BA F4     MOVW YA,$F4     ; read the IPL port pair ($F4/$F5)
+$0D72  DA C1     MOVW $C1,YA
+$0D74  C4 F4     MOV $F4,A       ; handshake
+$0D76  64 F4     CMP A,$F4
+$0D78  F0 FC     BEQ $0D76       ; spin until the other side answers
+$0D7A  5D        MOV X,A         ; <== X := THE BYTE RECEIVED FROM THE CPU
+$0D7B  10 0D     BPL $0D8A       ; bit 7 clear -> another path
+$0D7D  C8 FE     CMP X,#$FE
+$0D7F  D0 03     BNE $0D84
+$0D81  5F DB 12  JMP !$12DB      ; $FE -> the $181B CPU-command table
+$0D84  8F 00 F4  MOV $00,#$F4
+$0D87  5F FE 0F  JMP !$0FFE      ; <== otherwise the $18B5 table
+```
+
+**So `$18B5` is indexed by a byte the CPU sends over the IPL ports — not by any value the driver sets.**
+That is why no static index instruction could be found: **there isn't one.** It also explains the four
+`$1327` repeats that never fitted a voice-group reading — the table maps *port-command values mod 32* to
+handlers, so several distinct commands deliberately share a handler.
+
+**And it names a dispatch route this document's model was missing.** There are at least **three** distinct
+ways into the driver's command families: the sequence commands `$D2`–`$FF` (§3.3), the `$181B` CPU-command
+table reached when the port byte is `$FE` (index `$F5 & 7`), and the `$18B5` port-command dispatcher for
+everything else in `[$F0, $FF]` plus `$00`–`$1F`. **"The sequence drives everything" is incomplete.**
+
+> **[?] What this does NOT give.** Because the index is a runtime port value, **static analysis cannot
+> enumerate which of the 32 entries the game ever uses** — the same class of limit as the `dp $06`/`$07` base
+> for `$FA`. Closing *"what indexes the table"* is complete; closing *"which commands the game actually
+> sends"* needs a CPU-side or emulator trace of the port writes. Those are two different questions and this
+> document keeps them apart. Walking `$0200`–`$181A` from the five root classes
 (the `$D2`–`$FF` handler table at `$182B`, the `$181B` CPU-command table, the 32-entry table at `$18B5`, the
 entry at `$0200`, and the snapshot PCs) produces **one contiguous instruction run of 2,695 instructions
 across 5,659 code bytes, 0 gaps and 0 unresolved branch targets.** Only `$181B`–`$18FF` — the tables
@@ -905,6 +929,52 @@ Two notes that a decoder or editor needs:
   equivalent multiplied the index by 8 with **no** mask; FF5 is the safer of the two.
 * `EFB` and the FIR are **chip-global**, so as in FF4 the last `$F7` in tick order wins — but the `EON`
   mask is per-track. An importer must preserve that distinction.
+
+### 5.2.1 The echo templates
+
+**57 distinct templates across the 68 snapshots — 56 across the 67 real FF5 songs — of which 52 are audible
+and 5 are silent.** The table is read from each snapshot's captured DSP register block, and the complete
+machine-readable version is the echo task's `templates.json`.
+
+**[V] What varies and what does not, which is the whole character of FF5's reverb:**
+
+| parameter | across all 57 templates |
+|---|---|
+| `EDL` (`$7D`) | **`$05` = 80.0 ms in every single template** |
+| `ESA` (`$6D`) | **`$D2` in every single template** |
+| `EFB` (`$0D`) | `$64` (78%) ×43, `$3C` (47%) ×5, `$00` ×3, `$50` (63%) ×2, `$78`/`$5A`/`$46`/`$4B` ×1 each |
+| `EVOL` L/R (`$2C`/`$3C`) | `$19` (19.5%) ×25, `$28` (31%) ×11, `$3C` (47%) ×6, `$14` ×4, `$00` ×3, `$32` ×3, `$25` ×2, `$2A`/`$23`/`$2D` ×1 each |
+| **`EON`** (`$4D`) | **37 distinct masks** — this is what actually distinguishes the templates |
+| `FLG` (`$6C`) | `$10` ×33, `$00` ×16, `$18` ×4, `$16` ×3, `$1A` ×1 (bit 5 **clear** in all) |
+| **FIR set** | **set 0 ×56, and nothing else** |
+| `EVOL_L == EVOL_R` | in every template — **FF5 never pans its reverb** |
+
+**[V] Three findings that fall straight out of that table:**
+
+1. **FF5 seals the echo delay at 80 ms everywhere.** `EDL` and `ESA` never change, so **tone and amount are
+   the only echo parameters this soundtrack varies** — the "space" is fixed by the driver.
+2. **The four FIR presets at `$190F` are defined but almost never used: set 0 (a plain 80 ms delay line,
+   identity filter, gain +127/128) is selected 56 times out of 56.** Sets 1–3 exist and are byte-identical
+   to FF4's own presets, and FF5's music does not use them. So the perceived difference between songs is
+   **wet/dry balance and which voices are routed**, not filter colour.
+3. **The 37 distinct `EON` masks are doing most of the work**, which is exactly why the per-track routing
+   finding of §5.2 matters: in this soundtrack the echo is shaped chiefly by *which voices are sent to it*.
+
+**[V] And 5 templates are silent, for two different reasons** — worth distinguishing, because a template
+table that lists them as if audible would mislead:
+
+| reason | templates | songs |
+|---|---|---|
+| `EON = $00` — nothing routed to the echo unit | 2 | 7 (the Piano Lessons and others) |
+| `EVOL` L/R = `$00` — the wet path is silent | 3 | 4 |
+
+**Songs that differ by a single byte are called out** rather than merged: templates 2 and 3 differ *only* in
+`EON` (`$0B` vs `$1F`), and templates 44/45/46 differ *only* in `EVOL` at `EON = $FF`. That granularity is
+the point of building the table from the registers instead of from a preset list.
+
+**The largest single template covers 7 songs** (the Piano Lessons), and **the modal configuration is
+`EON` routed to some voices, `EFB` `$64`, `EVOL` `$19`, identity FIR, 80 ms** — a subtle, long, unfiltered
+slap. That is FF5's house reverb, and the deviations from it are what make the dramatic cues sound different.
 
 **[V] The four FIR presets, from ARAM `$190F`** (driver data, present verbatim and uniquely in the ROM at
 file offset `0x41D5E` = `0x4044F + 0x190F`):
