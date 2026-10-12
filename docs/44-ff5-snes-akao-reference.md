@@ -755,7 +755,43 @@ present, not that the tracks execute them as notes. A trustworthy count needs th
 
 **`$D6` pitch slide — what the Silent Beyond ending actually uses. `[V]`**
 
-Operands are **length, then a signed semitone delta** — not an absolute target note. It runs free.
+**It is a per-note COMMAND, not a switched-on effect — and the command itself does not bend anything.**
+`$D6`'s handler is at ARAM `$0778`, and its entire body writes **state** and returns:
+
+```
+$0778  BC        INC A
+$0779  D5 C1 FA  MOV $FAC1+X,A   ; X=$0C at entry, so this stores parameter 1 into state
+$077C  3F 9C 05  CALL $059C      ; fetch the next operand
+$077F  D5 20 01  MOV $0120+X,A   ; and store parameter 2 into state
+$0782  6F        RET
+```
+
+**No DSP register is written by the handler at all.** There is no `MOV Y,#reg / CALL $0655` in it, so `$D6`
+cannot produce a bend by itself. Compare `$F7` (echo feedback + FIR) at `$078B`, which *does* write eight
+DSP registers through `$0655` — the difference is unmistakable and it is what makes this reading safe.
+
+**So the picture is: the sequence issues one `$D6` per bend, the handler parks a duration and an interval in
+driver state, and a separate per-tick routine does the actual movement.** The per-tick stepper is at
+`$0BE7`/`$0BF0`, which reads the parked state, computes the voice's pitch-register slot with
+`XCN A / LSR A`, merges into the voice's pitch shadow via `E4 BF / 24 D6`, and falls through to the common
+`$05F`-class writer. **The bend therefore runs for the note's duration on the driver's own tick clock; the
+composer does not write per-tick pitch values.**
+
+**Answering the question as asked:** *not* manual pitch bends — one command per bend, and the driver
+interpolates — and *not* a switched-on effect either. There is **no** `$D6`-on/`$D6`-off pair the way there is
+`$D7`/`$D8` for vibrato, `$D9`/`$DA` for tremolo, and `$DB`/`$DC` for the pan LFO. A slide is a property of
+the note it is attached to, not a channel state that persists. That is the structural difference from the
+three LFO effects, and it is why a converter should emit a **ramp on that note** rather than an effect lane.
+
+> **[?] And an unresolved factor, stated rather than left as an arithmetic slip.** The phrase reads
+> `$D6 06 0C` — parameter 1 = `$06`, parameter 2 = `$0C` = 12 — which a "semitones" reading makes **+12**,
+> while the hardware measures **+5.02 semitones** six times, with zero segments ≥ 8 semitones in 150 s. The
+> ratio is 2.39. Two things could explain it and this document does not yet know which: the interval operand
+> is scaled somewhere in the stepper rather than used as a plain semitone count, or the slide does not run
+> to completion within its `$06` length and stops partway. **Weighing against the second: the loop reading
+> leaves `dp $EB` untouched, and a one-shot store would complete.** **What would settle it is a trace of the
+> voice's pitch register across one slide with the parked state read alongside it** — which is the same
+> executing-driver measurement that four other open items need.
 
 **The ending phrase, and why it is probably NOT what the user is hearing — stated as the correction it is.**
 
@@ -927,12 +963,18 @@ These are **three different mechanisms** and an importer must not collapse them:
 | what the music does | what the driver does | how it must render |
 |---|---|---|
 | a slur between two notes | a tie: the first note's key-off is suppressed and the second note's key-on is suppressed | one sustained note, **no re-articulation** |
-| a portamento / glide | `$D6` length, signed semitones, running free from the current pitch | a pitch ramp, with the target note still keyed |
+| a portamento / glide | `$D6`: **one command per note**, which parks a duration and an interval in state; a per-tick routine then moves the pitch for that note's length | a pitch ramp on that note, **not an effect lane** |
 | a shake or trill on one pitch | repeated short `$D6` with alternating small deltas | alternating short bends, **not** new notes |
+| vibrato / tremolo / pan LFO | `$D7`/`$D8`, `$D9`/`$DA`, `$DB`/`$DC` — genuine **on/off channel states** | an effect lane with a duration |
+
+**The distinction that matters for the importer is the last column: `$D6` is the only one of these that is
+NOT a channel state.** A slide belongs to a note; the three LFOs belong to the channel and persist until
+switched off. Collapsing a slide into an effect lane would give it a lifetime the driver never gives it, and
+collapsing an LFO into a per-note ramp would cut it off at every note boundary.
 
 Rendering a tie as two neighbouring notes re-articulates the string, which is audibly wrong. Rendering a
-`$D6` glide as a new note instead of a bend loses the slide entirely. The `$D6` operand is a **delta**, not
-a target, so a converter cannot simply "move the note" — it has to emit a ramp.
+`$D6` glide as a new note instead of a bend loses the slide entirely. The `$D6` operand is **not** a target
+note, so a converter cannot simply "move the note" — it has to emit a ramp.
 
 ---
 
