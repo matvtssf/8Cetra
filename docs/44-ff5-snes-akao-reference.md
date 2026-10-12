@@ -178,17 +178,21 @@ Two consequences worth stating plainly:
 **[V] DSP `DIR` (`$5D`) is `$1B` in all 68 files**, so the hardware's sample directory is at ARAM
 `$1B00`. It is a table of 4-byte entries — `(start, loop)` as two little-endian `u16`s:
 
-| entry | start | loop | | entry | start |
-|---|---|---|---|---|---|
-| 0 | `$4800` | `$4800` | | 32 | `$490E` |
-| 1 | `$4824` | `$4824` | | 33 | `$4B60` |
-| 2 | `$4848` | `$4848` | | 34 | `$4B84` |
-| 3 | `$486C` | `$4887` | | 35 | `$505E` |
-| 4 | `$48AB` | `$48C6` | | 36 | `$5313` |
-| 5 | `$48D8` | `$48D8` | | 37 | `$5C0A` |
-| 6 | `$48EA` | `$48EA` | | 38 | `$7293` |
-| 7 | `$48FC` | `$48FC` | | 39 | `$76DD` |
-| 8–31 | `$FFFF` | `$FFFF` (empty) | | … continues at `$1B80` | |
+| entry | start | loop | | entry | start | loop |
+|---|---|---|---|---|---|---|
+| 0 | `$4800` | `$4800` | | 32 | `$A167` | `$A5F0` |
+| 1 | `$4824` | `$4824` | | 33 | `$A734` | `$A986` |
+| 2 | `$4848` | `$4848` | | 34 | `$A9AA` | `$ACF8` |
+| 3 | `$486C` | `$4887` | | 35 | `$490E` | `$4D58` |
+| 4 | `$48AB` | `$48C6` | | 36 | `$4E9C` | `$5793` |
+| 5 | `$48D8` | `$48D8` | | 37 | `$8FD3` | `$A167` |
+| 6 | `$48EA` | `$48EA` | | 38 | `$92EB` | `$A47F` |
+| 7 | `$48FC` | `$48FC` | | 39 | `$7C6B` | `$86F7` |
+| 8–31 | `$FFFF` | `$FFFF` (empty) | | 40 | `$AA4C` | `$BBE0` |
+| | | | | 41 | `$C651` | `$CC0C` |
+
+**Entries 32–41 are PER-SONG** (`218 The Silent Beyond`'s values above), and there are exactly ten of
+them — one per instrument the song loads.
 
 Three things follow, and all three are traps:
 
@@ -200,10 +204,16 @@ Three things follow, and all three are traps:
 * Entry 0 is **used** in FF5, where FF4's was unused, and several entries have `loop == start`, which
   is how this format spells "this sample does not loop".
 
-> **A correction is recorded here deliberately.** The first draft of this section listed the directory
-> as `$4800 $4824 $486C $4887 $48AB $48C6 $48D8 $48EA $48FC` — it walked 4 bytes but reported every
-> other entry, silently dropping `$4848` and duplicating later entries. The table above is the
-> corrected one. The same misread also produced a false claim that `$1B80` was a separate table.
+> **A correction is recorded here deliberately, and it had to be applied TWICE.** The first draft of this
+> section listed the directory as `$4800 $4824 $486C $4887 $48AB $48C6 $48D8 $48EA $48FC` — it walked 4
+> bytes but reported every other entry, silently dropping `$4848` and duplicating later entries. That was
+> fixed **for entries 0–7 only**: the per-song half kept the same defect, listing `$490E $4B60 $4B84 …`,
+> which is `[start32, loop32, start33, loop33, …]` read as if it were one entry per value. The table above
+> now gives the measured `(start, loop)` **pairs** for both halves.
+>
+> **The general lesson, and it is the third time this exact shape has appeared: a column that "looks like
+> a list of addresses" can be the interleaved fields of a record.** Any table of a 4-byte-stride structure
+> must be printed as a table of *records*, not of fields.
 
 ### 2.4 The song header is the zero page — not a block, and not FF4's shape
 
@@ -287,8 +297,8 @@ Combining §2.2, §2.3 and §2.4, every region of the 64 KiB now has a name and 
 | `$0100`–`$19EF` | driver code and static tables | [V] constant across all 68 files |
 | `$1900`–`$190F` | 16 bytes of `(lo, hi)` pairs where `lo == -hi`; unidentified | [V] present; purpose [U] |
 | `$190F`–`$192F` | four 8-byte FIR echo presets | [V] constant; sets 1–3 identical to FF4's |
-| `$1930`–`$193E` | the note-duration table (§3.1) | [V] |
-| `$1A00`–`$1A10` | per-song per-voice value table, reads `E0 A0 E0 A0 …` | [V] varies; purpose [U] |
+| `$192F`–`$193D` | the note-duration table (§3.1) | [V] |
+| `$1A00`–`$1A10` | the 8-entry tuning table, `E0 A0` ×4 then `00 00` then `E0 A0` ×3 | [V] **constant in all 68** |
 | `$1A10`–`$1A40` | `$FF` fill | [V] |
 | `$1A40`–`$1A58` | per-song populated block | [V] varies |
 | `$1B00`–`$1B80` | resident sample directory, 4-byte `(start, loop)` entries | [V] |
@@ -388,15 +398,41 @@ leaves the remainder in `Y`). The duration is then fetched with `MOV A,$192F+Y`.
 | range | meaning | index |
 |---|---|---|
 | `$00`–`$B3` | notes | 0–11 |
-| `$B4`–`$C2` | **TIE** | 12 |
-| `$C3`–`$D1` | **REST** | 13 |
+| `$B4`–`$C2` | index 12 — **the class the `$00CF` bitmap marks**, i.e. the held note | 12 |
+| `$C3`–`$D1` | index 13 — **returns with no note** | 13 |
 
-The split is at ARAM `$0402`: `CMP $04,#$B4 / BCC …` (below `$B4` is a real note), then
-`CMP $04,#$C3 / BCS …` (at or above `$C3` returns without a note = rest), else `JMP $04BF` (the tie path).
-FF4 has these the other way round — docs/24 §3 records rest at 12 and tie at 13 for V1 — and VGMTrans's
-V3 constants (`NOTEINDEX_TIE = 12`, `NOTEINDEX_REST = 13`) agree with the driver. **Carrying FF4's
-assignment into FF5 swaps every rest and tie in the score**, which is exactly the class of defect docs/24 §7
-was written to record.
+**[V] The two ranges and their indices are certain** — `noteIndex = opcode / 15` puts `$B4`–`$C2` at 12 and
+`$C3`–`$D1` at 13, and the split at ARAM `$0402` (`CMP $04,#$B4 / BCC …`, then `CMP $04,#$C3 / BCS …`,
+else `JMP $04BF`) assigns them different paths. **[V] And that index 12 is the class the `$00CF` bitmap
+marks** — the prescan's actual write value has been observed live (§5.1.2).
+
+**[?] What is NOT certain is which WORD to attach to each range.** FF4 has these the other way round
+(docs/24 §3 records rest at 12 and tie at 13 for V1), and VGMTrans's V3 constants say FF5 swapped them.
+The working conclusion is **12 = TIE, 13 = REST**, on the structural argument in §4.1 — but it is a
+conclusion, not an observation, and **the document deliberately does not tag it `[V]`.** An earlier
+revision of this table did, which contradicted §4.1's `[?]` about the same fact; **this is the corrected,
+single-answer version.** The implementation consequence is in §3.2.1.
+
+**Carrying FF4's assignment into FF5 swaps every rest and tie in the score**, which is exactly the class of
+defect docs/24 §7 was written to record — so whichever way the label falls, the two games must not share
+one constant.
+
+#### 3.2.1 One place, not two: how the implementation must carry this
+
+**There must be exactly ONE named assumption in the codebase about which index is the tie.** The decoder
+exposes it as a single documented constant (`kFf5Index12IsTie`), and the converter reads it rather than
+deciding again. If the trace ever lands and flips the reading, **one line changes and nothing else does.**
+
+Two consequences a caller must respect, because they are the difference between a working decoder and a
+plausible-looking wrong one:
+
+* **The verified behaviour is separate from the label.** What is `[V]` is that the class the bitmap marks
+  **suppresses that voice's key-off** — `ff5SuppressesKeyOff()`. What is `[?]` is what to call it. A model
+  can implement the behaviour with confidence while the naming stays provisional, and that is the right
+  split: the behaviour is what the music does, the name is what we call it.
+* **A `[V]`-tagged *mechanism* must not be read as a `[V]`-tagged *classification*.** That distinction is
+  why §3.2 and §4.1 disagreed in an earlier revision, and it is the single most likely way for a wrong
+  rest/tie split to ship again.
 
 ### 3.3 The dispatch mechanism
 
@@ -1302,7 +1338,64 @@ what command stream produced it.
 snapshots comes from the **loader/init** path (§5.2), not from a per-frame rewrite of a shadow. That
 independently confirms §5.2's loader-loop finding from a second reading of the code.
 
-### 5.1.2 The modulation task's scope, stated honestly
+### 5.1.2 The spin is a HARDWARE INVARIANT in the fixtures, and this line of enquiry is closed
+
+**[V] The spin at `$02F1` is not an interpreter bug, not a counter, and not resolvable by any entry
+choice.** The loop is:
+
+```
+$02EB  E4 BA      MOV A,$BA
+$02ED  04 BB      OR  A,#$BB     ; IMMEDIATE $BB — this is `OR A,#imm`, not `OR A,dp`
+$02EF  C4 02      MOV $02,A
+$02F1  0B 02      ASL $02
+$02F3  90 05      BCC $02FA      ; carry clear -> skip the body
+$02F5  D8 05      MOV $05,X
+$02F7  3F 43 0B   CALL $0B43
+$02FA  1D         DEC X
+$02FB  1D         DEC X
+$02FC  4B BF      LSR $BF
+$02FE  73 BF F0   BBC $BF.3,$02F1   ; branch back while bit 3 is CLEAR
+```
+
+**The entry value of `dp $02` is `~dp $BA`** — because `$04 BB` is an *immediate* OR, not a direct-page one.
+**All 68 fixtures have `dp $BA = $00`, so `dp $02 = $FF` in every one**, and:
+
+| iteration | `dp $02` | carry | body runs? |
+|---|---|---|---|
+| 1 | `$FE` | 1 | no |
+| 2 | `$FC` | 1 | no |
+| … | … | 1 | no |
+| 8 | `$00` | 1 | no |
+| 9+ | `$00` | **1 forever** | **no, forever** |
+
+**Once `dp $02` reaches `$00`, `ASL $02` clears the carry forever, so `BCC` skips the body forever, so
+`dp $BF` is never touched again** — and the exit test is on `dp $BF` bit 3. The loop is a **fixed point**.
+Measured: `$BF` walks `$10→$20→$40→$80→$00` then `$00` forever, `$02` walks `$FF→…→$0F→$00` then `$00`
+forever, **64 of 68 fixtures hit this trap and 0 ever reach the music loop at `$028C`.**
+
+**And an interrupt cannot break it.** The IRQ rate was measured at 1 per 259,840 cycles while `LSR $BF` runs
+every 26 — four orders of magnitude apart — and four different planted ISR variants all left it spinning.
+
+> **This is a snapshot-method consequence, not a driver defect, and it closes this line of enquiry.**
+> `dp $BA`/`$BB` are the driver's voice-request state, set by the game when it starts a track; **a dumper
+> that loads the driver and the song data but never triggers playback leaves them at zero.** So these 68
+> snapshots are *pre-playback* states: the song data is present and real (the eight track pointers resolve,
+> §2.4), but the driver has never been asked to allocate voices.
+>
+> **The practical conclusion for the product: parsing FF5 songs from these snapshots is sound — the
+> sequence data is intact — but re-running the FF5 driver cannot be made to play from them, and no amount
+> of interpreter work will change that.** A mid-playback snapshot or a main-CPU port capture would be
+> needed *for execution only*. **The decoder does not depend on either.**
+
+**[V] And the `$B4`–`$C2` classification gained its first OBSERVED evidence — half of it.** A live
+single-step of the prescan at `$062F` shows it executing real driver code and **setting `$00CF` bit N for
+`$B4`/`$BB`/`$C2` and clearing it for `$B3`/`$C3`, recording the actual write value** (`$03` for `$B4`).
+**But the consumption side — `$034B MOV A,$CF / AND A,$BF / BNE` skipping the key-off — is still read, not
+observed**: both single-stepper attempts had harness bugs, so **there is still no KOFF/KON/ENDX on a live
+voice and Q-14 stays open.** The split in evidence strength is deliberate — **the class decision is now
+observed; the consequence is still inferred.**
+
+### 5.1.3 The modulation task's scope, stated honestly
 
 **[?] The docs/32 FF5 row is delivered with ZERO `[M]` numbers.** All 17 fields are present per effect,
 every physical-unit field is marked `[U]` with the exact test that would settle it, and each is split into
