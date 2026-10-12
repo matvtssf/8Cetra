@@ -2614,8 +2614,56 @@ cartridge has not been judged by ear, and the four clicking loops listed above a
 "Audio runs" is now evidence; "audio sounds right" is not.
 
 
-### 7.3e The tempo scale is not the timer target -- measured
+### 7.3f The `$FA`/`$F9` jump model, and FOUR failed attempts at the remaining songs
 
+**[V] A `$FA`/`$F9` destination is an APU address the driver computes as
+`(romAddress - addrROMRelocBase) + addrAPURelocBase`** (VGMTrans `AkaoSnesSeq::getShortAddress`). The two
+inputs this project decodes therefore need DIFFERENT arithmetic, and the bytes alone cannot say which they
+are:
+
+* in a **snapshot** the operand is already that APU address, so the ABSOLUTE reading is correct;
+* in a **synthesised ROM image** the bytes were copied verbatim, so the operands are still ROM-side values
+  the synthesis never relocated, and a reading relative to `dp $06/$07` reaches a real target.
+
+**Measured, four ways, and every single-rule approach failed:**
+
+| rule | ROM songs importing | snapshot |
+| --- | --- | --- |
+| relative-first | **63 of 67** | pinned digest moved, every ADSR event lost |
+| absolute-first | 50 of 67 | byte-identical |
+| tie-break on non-zero data | 47 of 67 | green |
+| prefer whichever reading lands on data | 47 of 67 | green |
+
+**[V] The input now declares itself.** `buildFf5SpcFromRom` writes PC 0 -- honest, since a ROM song has no
+captured SPC700 PC -- and all 67 real snapshots have a non-zero PC, so PC 0 means "synthesised".
+`Ff5DecodeOptions::jumpBaseFromZeroPage` selects the model. Result: **63 of 67 ROM songs AND the snapshot
+decode byte-for-byte unchanged** (`tests/ff5_decode.cpp`'s pinned digest does not move).
+
+**[V] THE RELOCATION IS NOT RECOVERABLE, and this is the important negative result.** `dp $06` is per-song
+RUNTIME STATE, not the ROM relocation: measured, `(aramBase - dp$06)` takes **66 distinct values across 67
+songs**. The correct relocation therefore cannot be derived from the zero page, and the relative reading that
+decodes 63 songs is an approximation rather than the real formula.
+
+**[V] AND FIXING THE RELOCATION DOES NOT FIX THE REMAINING FOUR.** Tried and measured: the ROM builder
+recorded `aramBase` in the SPC header's spare bytes at `0x2A/0x2B`, and the decoder relocated as
+`aramBase + operand` -- the mechanically correct form for verbatim bytes. Result **62 of 67**, WORSE: songs 22,
+31, 38 and 42 still failed, and song 10 broke. `addrROMRelocBase` cancels only if the synthesis copies from
+the block's true start, which the generator's own extent heuristics do not guarantee.
+
+**So the remaining four songs (22 "Run!", 31 "Music Box", 38 "Critter Tripper Fritter!", 42 "Waltz Suomi")
+are NOT explained by the jump model**, and the next attempt should start somewhere else:
+
+* song 31's tracks 4-8 all point at ARAM `$52B0`, which the snapshot marks as real data (44 distinct byte
+  values) while the synthesised image leaves `$00` there -- a BLOCK-EXTENT problem, not a jump problem;
+* songs 22 and 42 escape at the END of their own data on a `$FA`, so their operand's target lies outside the
+  copied extent.
+
+Both of those point at what the generator COPIES rather than at how a jump is resolved, and the extent fix
+that was written for it (`tools/make_ff5_table.py`, keeping the buffer to `max(live) + 0x400`) is measured as
+a net regression and is deliberately NOT applied -- see the commit that records the two songs it fixed
+against the two it broke.
+
+### 7.3e The tempo scale is not the timer target -- measured
 **[V] The driver writes timer-0 target $24 for its main path and $40 for one section.** Scanning the
 driver's own ARAM for timer-target writes gives exactly three occurrences:
 
