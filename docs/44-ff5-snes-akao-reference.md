@@ -1003,26 +1003,69 @@ $0270  D0 F7      BNE $0269
 CPU ports are `$F4`–`$F7` (`CpuRegs[0..3]`). **There is no main-CPU participation in this block and no port
 value to replay.**
 
-And the driver arms the timer itself, immediately before:
+**[V] The driver configures its timers immediately before that wait loop.** Raw ARAM bytes, identical
+in all 68 snapshots:
 
 ```
-$024A  MOV $F0,#$F0   ; bit3 TimersEnabled = 1, bit0 TimersDisabled = 0
-$024D  MOV $FA,#$24   ; Timer 0 target
-$0250  MOV $FB,#$80   ; Timer 1 target = 128
-$0253  MOV $F1,#$03   ; CONTROL: enable Timer 0 and Timer 1
+$024A: 8F F0 F1   MOV $F1,#$F0   ; CONTROL: timers enabled, speed select
+$024D: 8F 24 FA   MOV $FA,#$24   ; Timer 0 target
+$0250: 8F 80 FB   MOV $FB,#$80   ; Timer 1 target
+$0253: 8F 03 F1   MOV $F1,#$03   ; CONTROL: enable Timer 0 and Timer 1
+$0256: 3F C8 13   CALL $13C8
+$0259: E8 D2      MOV A,#$D2
+$025B: 8D 6D      MOV Y,#$6D
+$025D: 3F 55 06   CALL $0655     ; ESA := $D2
+...
+$0267: E8 00      MOV A,#$00
+$0269: EB FE      MOV Y,$FE      ; Timer 1's output — CLEARED by this read
+$026B: F0 FC      BEQ $0269      ; spin while it reads 0
+$026D: BC         INC A
+$026E: 68 10      CMP A,#$10
+$0270: D0 F7      BNE $0269
 ```
 
-> **Correction, and it reversed a plan mid-round.** An earlier revision of this section — and the Lead's
-> instruction to the tooling task — described `$FE` as a main-CPU port and proposed replaying a CPU port
-> capture to unblock the driver. **That was wrong.** The mistake was reading `EB FE` as "read a port"
-> without checking what `$FE` maps to in this emulator, and it was caught by an independent agent checking
-> the source rather than executing the instruction it was given.
->
-> **The consequence is also recorded because it is the useful part: the unblock is inside the interpreter's
-> timer model, not in any external capture.** The driver sets `$F0` bit 3; if the model does not honour it,
-> `TimersEnabled` stays false, `$FE` always reads 0, and the `$0269` loop spins forever — **which is exactly
-> the `$02F1`–`$0300` park measured above.** The testable prediction is clean: with `TimersEnabled` set and
-> Timer 1's target at `$80`, that loop **must exit after 16 ticks**.
+So `$FA = $24` and `$FB = $80` are written by the driver on this path, and the `$F1` control register is
+written **twice** — `#$F0` then `#$03`.
+
+> **A tool bug worth recording, because it very nearly produced a wrong conclusion.** The interpreter's own
+> disassembler prints `8F`'s operands **reversed** — `MOVDPIMP $F1F0` for the bytes `8F F0 F1`, i.e. address
+> and immediate swapped. Read that way, the block appears to contain *no* `$FA`/`$FB` target writes and no
+> `$F0` write, and a claim to that effect was in fact made and would have sent the round chasing a gate that
+> is already open. **The raw bytes say otherwise, and the fix is confirmed to be present in the driver.**
+> The lesson is the one this document keeps relearning: **check the bytes, not the listing** — a
+> disassembler's operand *order* is a convention, and a wrong one is invisible in the output.
+
+**[V] And the actual park is a HALTED CPU, not a spin.** With timer interrupts modelled, a run stops after
+**60,000 instructions at final PC `$0000` with interrupt 1 taken**; with interrupts disabled the same file
+runs **236,544 instructions (4× further)** and ends at `$02FB` still executing.
+
+| | IRQs modelled | `--no-irq` |
+|---|---|---|
+| instructions executed | **60,000** | 236,544 |
+| emulated seconds | 0.508 | 2.002 |
+| stop reason | **`stop`** | `stop_condition` |
+| final PC | **`$0000`** | `$02FB` |
+| interrupts taken | 1 | 0 |
+
+**The interrupt vector at ARAM `$FFFE` is `$FFFF`, and the IPL ROM's byte at `$FFFF` is `$FF` = `STOP`.** So
+the timer overflows, the interrupt is taken, the CPU reads a vector pointing at itself, executes `STOP`, and
+**halts permanently.** That is the whole story of "60,000 instructions then nothing".
+
+**[?] Why the vector is unset is not established, and three explanations remain:**
+(a) the real game's loader installs the handler before starting the driver, and the snapshot was taken after
+the driver's own init but does not carry that stub; (b) the handler is installed later than the first
+overflow, so the emulated timing is too fast relative to init — testable by slowing the timer; or (c) these
+snapshots are simply not interrupt-ready, and `--no-irq` is the working route.
+
+**The cheap next test is therefore `--no-irq` for 30 emulated seconds** and a report of whether the driver
+ever reaches `$028C`/`$0D68` or writes a note-on. **That is the honest "does it play without interrupts"
+answer**, and it needs no external rig.
+
+> **The port-replay plan is cancelled for this reason, not the earlier one.** It cannot help when the CPU is
+> halted by its own interrupt vector. (And note the correction: an earlier revision of this section said the
+> `$F0`/`$FA`/`$FB` writes were absent from the driver. **They are present** — see the raw bytes above. The
+> `$F0` gate fix was nevertheless a genuine fidelity improvement that the interpreter was missing, and it
+> changed nothing on this path because `$F0` is never written here; the gate was already open.)
 
 **[V] And the fixture set is viable — a hypothesis to the contrary was tested and refuted.** All 68 files
 have **distinct ARAM hashes**, so every file carries a genuine per-song image rather than 68 dumps of one
