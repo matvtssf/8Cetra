@@ -61,7 +61,19 @@ for f in snaps:
         later = [x for x in starts if x > s]
         next_start = later[0] if later else 0x10000
         data_start = s + 9 if a[s:s + 9] == DELIM else s
-        walk_limit = min(next_start, 0x10000)
+        # WALK TO THE SAMPLE'S OWN END FLAG, and do NOT clip at the next directory start.
+        #
+        # THE CLIP WAS MAKING THE DUPLICATES THE USER REPORTED. Measured: rows `cb694ad7` (234 bytes) and
+        # `89ab4a0f` (1701 bytes) are the SAME sample at the SAME ROM address 0x04513A, truncated at two
+        # different points -- because in one song the next directory entry begins before this sample's END
+        # flag, so the clip stopped early and produced a shortened copy of a sample the library already
+        # had. That IS "a LOT of multiples of the same samples".
+        #
+        # The END flag is the authoritative end of a BRR stream. Clipping by address was a workaround for
+        # the walk running into a neighbour, and it traded one fault for another: it invented short
+        # versions rather than letting the stream say where it ends. Content deduplication then collapses
+        # any genuine repeats, so walking to the true end is both correct and simpler.
+        walk_limit = 0x10000
         end = data_start
         while end + 9 <= walk_limit:
             end += 9
