@@ -335,6 +335,13 @@ It does not explain the doubled key-off write above, and the aggregate counts do
 notes - key-off masks are group writes and a voice can be reallocated mid-span - so the per-note
 evidence is the load-bearing part of this section, not the totals.
 
+**THIS IS THE SWITCH THE 2A03 IMPORT NOW USES** (2026-10-11, docs/39 §3.4). A NES note is a
+per-note register write — full written span, envelope re-attacking — which is legato's shape exactly
+and slur's opposite, so `nes_to_akao.cpp` opens every converted track with `0xD0`. The application is
+gated on `config::MusicSystemDriver::legatoMode`, because the SNES AKAO V1 line has no such command
+(`akao_snes_v1.cpp`), and the method note below is the reason a driver without it must be ASKED rather
+than written to and ignored.
+
 **A method note worth keeping.** The obvious way to neutralise a no-operand opcode is to overwrite it
 with another one, and `0xF3` looks ideal: docs/02 §2.16 lists it as "unknown meaning, but harmless", and
 our decoder walks it without complaint. It is **not harmless to the driver**. The same Tango of Tears

@@ -21,9 +21,20 @@
 //     `0xAC` NoiseClock, `0xC4`/`0xC5` NoiseOn/Off, `0xC8` LoopStart, `0xC9` LoopUntil (operand 0
 //     means 256 passes), `0xE8` Tempo (2 operands), `0xEE` Jump.
 //
-// A NES note sounds its WHOLE written span (there is no driver-side cut), so the conversion emits
-// `0xCC SlurOn` once per track and gives every note its full duration; the AKAO per-note "delta - 2"
-// cut would otherwise notch every note in the song.
+// A NES note sounds its WHOLE written span. The 2A03's driver re-writes the channel's registers per
+// note ($4000 duty+volume, $4002/$4003 period), so the note runs until the next write and its envelope
+// re-attacks at each one — there is no gap and no bend. AKAO's default is the opposite: a note byte
+// sounds for `delta - 2` unless slur or legato is in force (`akao_seq.cpp:276`). The conversion
+// therefore gives every note its full duration AND asks the target for LEGATO (`0xD0 LegatoOn`), not
+// slur: legato suppresses the cut and still re-attacks, while slur suppresses the cut by never
+// re-attacking — which is what silenced the NES volume macros when this codec used it (docs/10
+// §10.5.3 measures both on the FF7 driver's own files).
+//
+// ...AND ONLY A TARGET THAT HAS THE COMMAND GETS IT. That is `NesTargetOptions::legatoMode`, which by
+// default is the answer of the driver this build plays (`config::defaultDriver()`, config/driver.h).
+// A target without it falls back to `0xCD SlurOff` — the format's ordinary per-note cut — and the loss
+// is counted rather than hidden, because emitting an opcode a driver does not know is not harmless to
+// the driver (docs/10 §10.5.3's method note).
 //
 // WHAT THE TALLY SAYS, and why it is not an apology: what the two engines cannot share — the odd-pass
 // `LoopBreak` (docs/39 §6.3: "FF3's `FD` odd-break has no AKAO counterpart"), a resolved branch (an
@@ -34,6 +45,7 @@
 #pragma once
 
 #include "akseq/codec/akao/akao_seq.h"
+#include "akseq/config/driver.h"  // NesTargetOptions' default: the driver THIS BUILD plays
 
 #include <array>
 #include <string>
@@ -51,6 +63,19 @@ namespace akseq::codec::nes {
 struct NesNoiseKeys {
   std::array<int, 16> noiseKey{};
   NesNoiseKeys() { noiseKey.fill(-1); }
+};
+
+// WHAT THE TARGET DRIVER CAN EXPRESS THAT THIS CODEC WOULD LIKE TO SAY. One value rather than a chain
+// of booleans, and the default is not a guess: it is the answer of the driver this build plays, so an
+// import is gated on the real output driver's capability with no second place to keep in step
+// (config/driver.h's `legatoMode`, whose own comment carries the evidence and the version law).
+//
+// The fallback when it is false is deliberately NOT slur: slur keeps the written span but removes the
+// re-attack, and a NES import's volume macros are applied by the re-attack — that is the defect
+// `nes_to_akao.cpp` records fixing once already. A target without legato gets the format's ordinary
+// per-note cut (`0xCD SlurOff`) and a tally entry naming the notes it shortens.
+struct NesTargetOptions {
+  bool legatoMode = akseq::config::defaultDriver().legatoMode;
 };
 
 struct NesTargetTally {
@@ -80,6 +105,10 @@ struct NesTargetTally {
   int loopStarts = 0;
   int loopUntils = 0;
   int infiniteLoopsAs256 = 0;   // an unbounded NES loop becomes 0xC9 with operand 0 (256 passes)
+  // HOW MANY TRACKS OPENED IN LEGATO MODE (`0xD0`). One per non-empty track when the target answers
+  // `NesTargetOptions::legatoMode`, and ZERO — with a loss entry — when it does not: the number to
+  // read first when a song's notes come out 2 ticks short.
+  int legatoTracks = 0;
   int percussionNotes = 0;
   int foldedStateEvents = 0;    // NES writes whose effect the articulation/bank absorbs
   int ticksNotRepresentable = 0;
@@ -99,8 +128,12 @@ struct NesTargetSong {
 //
 // `keys` carries the per-code noise keys measured off the bank this sequence will play through
 // (`NesNoiseKeys` above); the default uses the measured fallback rule.
+//
+// `options` carries what the OUTPUT driver can express (`NesTargetOptions` above), and its default is
+// the running driver's own answer, so the ordinary call is `nesToAkao(landed)`.
 [[nodiscard]] NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
-                                      const NesNoiseKeys& keys = NesNoiseKeys{});
+                                      const NesNoiseKeys& keys = NesNoiseKeys{},
+                                      const NesTargetOptions& options = NesTargetOptions{});
 
 // THE NOISE CALIBRATION, exposed so it can be tested without a song in the way. `nesNoiseHz` is the
 // 2A03's LFSR rate for a period code, `spuNoiseClockFor` the SPUCNT clock (bits 8..13) whose rate is

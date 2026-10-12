@@ -141,6 +141,51 @@ struct MusicSystemDriver {
   // Separate from the effect flag because a driver can allocate lowest-priority-only without the
   // per-note alternation, and the user described both.
   bool adsrReleaseAlternation = false;
+
+  // =========================================================================
+  // DOES THIS DRIVER HAVE A LEGATO MODE? — the flag the 2A03 import now reads
+  // =========================================================================
+  //
+  // The user's request, 2026-10-11: "all 2A03 imports should have legato (not slur) mode enabled if the
+  // output driver supports it ... This will make the NES songs sound a bit more authentic."
+  //
+  // WHY IT IS RIGHT FOR A 2A03 SOURCE, in one paragraph: an AKAO note byte sounds for `delta - 2`
+  // ticks unless slur or legato is in force (`akao_seq.cpp:276`, `tools/vgmref/vgmref_akao.py:363`),
+  // and a NES driver's channel-write per note has no such gap — it re-writes `$4000` duty+volume and
+  // `$4002/$4003` period, so the note sounds its whole written span and the envelope RE-ATTACKS. Of
+  // the two switches that suppress the cut, only legato keeps the re-attack. Measured on this driver
+  // by A/B on the user's own files (docs/10 §10.5.3): with legato off, `205 Farm Boy` keys on exactly
+  // as many times (455) and writes 330 MORE key-offs; with slur off, `314 Tango of Tears` keys on 74
+  // more times with the same pitch writes. So legato = "do not cut", slur = "do not cut, and do not
+  // re-attack either" — and slur is exactly the wrong switch here, because a voice that is never
+  // re-attacked never applies the volume macro a NES import writes at each note (the user's reports:
+  // "ADSRs seem to have notes releasing when release should be instant", "I'm not hearing any volume
+  // expression set for the macros"). `nes_to_akao.cpp` opened every track with SlurOff for that
+  // reason; it opens with LegatoOn now.
+  //
+  // WHY IT IS A DRIVER FIELD AND NOT A CONSTANT IN THE CODEC: the user's own second half — "it could
+  // import it and the driver could just ignore the commands if it doesn't support it" — is NOT safe
+  // for this format, and the repository has already paid to learn that. docs/10 §10.5.3's method note:
+  // twelve slur bytes in Tango of Tears rewritten as `0xF3` ("unknown meaning, but harmless" in
+  // docs/02) produced 22 key-ons instead of 93 — the music fell apart while the file still decoded to
+  // the same events. An unknown opcode is harmless to OUR decoder, not to the driver. So an import
+  // must ask, and the answer is data.
+  //
+  // WHO ANSWERS TRUE, AND WHO CANNOT:
+  //   * VERSION_1_0 (FF7) — yes, `0xD0`/`0xD1` exist and the cut is real. Measured, above.
+  //   * VERSION_1_2 / VERSION_2 — not in this registry yet; the same law (`version < 3.0`) applies,
+  //     so they would answer yes too, and `legatoClaimsAreHonest` below allows it.
+  //   * VERSION_3_x (FF8/FF9) — no. Below VERSION_3_0 the note's length is implicit in the delta table
+  //     and the driver cuts it; from VERSION_3_0 the note byte carries its own length
+  //     (`vgmref_akao.py:341`) and there is no cut for legato to suppress, so a flag here would be
+  //     claiming an effect that does not exist (and `0xD0`'s meaning in those generations is
+  //     unverified).
+  //   * The SNES AKAO V1 line (FF4/FF5/FF6) — no, and this one is stated by our own decoder:
+  //     `akao_snes_v1.cpp:1192` — "V1 has no slur or legato command, so the reference's slur branch is
+  //     unreachable". Also `AkaoVersion::Unknown` for all three.
+  //   * The 2A03 rows (FF1/FF2/FF3) — no. They are SOURCES; their engines have no such switch, and the
+  //     whole point of this field is what an OUTPUT format can do.
+  bool legatoMode = false;
 };
 
 // The registry, in the order the UI shows it: the driver that WORKS first, then the ones that are
@@ -151,8 +196,12 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // the end-credits theme uses 24, and the format's track mask is what bounds it — hence maxTracks
     // 24 rather than 16. `adsrReleaseAlternation` is true because the user named it for THIS driver
     // ("Tifa's Theme for example"), even though OneToOne is the norm.
+    //
+    // `legatoMode` is TRUE for FF7 and true only here: `0xD0 LegatoOn`/`0xD1 LegatoOff` are in its
+    // VERSION_1_0 opcode table and the driver honours them (docs/10 §10.5.3). Every 2A03 import now
+    // opens its converted tracks with it — see the long note on the field.
     {"ff7", "driver.title.ff7", AkaoVersion::V1_0, DriverStatus::Current,
-     ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true},
+     ChannelAllocation::OneToOneWithReleaseAlternation, {24, 512u * 1024u, 24}, true, true, true},
 
     {"ff8", "driver.title.ff8", AkaoVersion::V3_1, DriverStatus::Future,
      ChannelAllocation::LowestPriority, {24, 512u * 1024u, 24}, true, false},
@@ -328,11 +377,43 @@ namespace detail {
   return true;
 }
 
+// A DRIVER MAY ONLY CLAIM A LEGATO MODE WHERE THE FORMAT REALLY HAS ONE. This is the whole point of
+// putting the flag on the registry rather than in the importer: the claim and its justification sit
+// beside each other, and a row that asserts the capability without the basis is a build error.
+//
+// The basis is exactly "the format implicitly cuts the note, so there is something to suppress":
+// `version < VERSION_3_0` (`tools/vgmref/vgmref_akao.py:363`). The SNES line carries
+// `AkaoVersion::Unknown` because its AKAO V1 is a different family entirely, and `akao_snes_v1.cpp`
+// records that V1 has no slur or legato command — so Unknown is refused here too, which also covers
+// the three 2A03 rows (sources, not output formats).
+[[nodiscard]] constexpr bool legatoClaimsAreHonest() noexcept {
+  for (const MusicSystemDriver& driver : drivers()) {
+    if (!driver.legatoMode) continue;
+    if (driver.akaoVersion == AkaoVersion::Unknown) return false;
+    if (driver.akaoVersion >= AkaoVersion::V3_0) return false;
+  }
+  return true;
+}
+
+// AND THE CLAIM IS USED. A flag nothing reads is a comment with a type; this one is read by the 2A03
+// import (`nes_to_akao.h`'s `NesTargetOptions`), and the driver this build plays must answer for it.
+[[nodiscard]] constexpr bool theRunningDriverCanExpressLegato() noexcept {
+  return defaultDriver().legatoMode;
+}
+
 }  // namespace detail
 
 static_assert(detail::idsAreUnique(), "two drivers share an id: driverById would silently hide one");
 static_assert(detail::allTitlesAreKeys(), "every driver title must be a catalogue key (driver.*)");
 static_assert(detail::budgetsAreSane(), "a driver has an impossible channel or memory budget");
+static_assert(detail::legatoClaimsAreHonest(),
+              "a driver claims a legato mode its format cannot have: legato suppresses the implicit "
+              "`delta - 2` cut, which exists only below VERSION_3_0 (vgmref_akao.py:363), and the "
+              "SNES V1 family has no such command at all (akao_snes_v1.cpp)");
+static_assert(detail::theRunningDriverCanExpressLegato(),
+              "the driver this build plays has no legato mode, so a 2A03 import cannot ask for the "
+              "full written span; either give that driver the command or state the fallback "
+              "explicitly at the import site");
 static_assert(driverById(kDefaultDriverId) != nullptr, "kDefaultDriverId names no driver in the table");
 static_assert(drivers().size() >= 6, "the user asked for FF1, FF2 and FF3 on the list as To-Dos");
 

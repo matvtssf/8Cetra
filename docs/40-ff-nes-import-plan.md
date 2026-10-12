@@ -282,6 +282,19 @@ the odd-pass break as its own vocabulary, exactly as docs/39 §6.2 describes.
 `tests/nes_hub.cpp` covers all three games (236 checks). Remaining: the model→target codec (playback
 wiring) with docs/39 §7's tallies, Phase 2's previews, and the Phase 4 oracle.
 
+**Note length lands as LEGATO, and only for a target that has the command (done, 2026-10-11).** The
+user's request — *"all 2A03 imports should have legato (not slur) mode enabled if the output driver
+supports it ... This will make the NES songs sound a bit more authentic"* — is docs/39 §3.4: a NES note
+sounds its whole written span and re-attacks, which is `0xD0 LegatoOn`'s shape and not `0xCC SlurOn`'s
+(slur keeps the span by removing the re-attack, and the re-attack is what applies the import's volume
+macros). The capability is data — `config::MusicSystemDriver::legatoMode`, true for FF7's VERSION_1_0,
+false for the SNES V1 line and for VERSION_3_x — and `NesTargetOptions` defaults to the running driver's
+answer, so the importer falls back to `0xCD SlurOff` plus a tally entry rather than emitting an opcode a
+driver may not know. The same round found and fixed a **pre-existing layout defect that had been eating
+the first event of the first track of every image-less export** (the inserted `0xFE Measure` declared one
+operand where the format takes two, so the byte after it was read back as the measure's high operand);
+docs/11 §20 records that, and `tests/akao_encode.cpp` now fails on the opcode stream if it returns.
+
 ### Phase 4 — Verification (the BPS discipline, T7/T8)
 * **Tuning gate**: for each synthesized sample, render one octave and assert the cents error against
   the period law (BPS's `tuning_gate.py` analogue).

@@ -5,8 +5,11 @@
 //     carried by ties, a rest longer than the largest delta entry is two rests (a tie would extend a
 //     note that is not there), and `0xA5`/`0xA3`/`0xE8`/`0xC8`/`0xC9`/`0xA0` appear where the model
 //     said they would.
-//  2. THE NES SPAN IS PRESERVED: the track opens with `0xCC SlurOn`, so a converted note sounds for
-//     its whole written span instead of AKAO's per-note -2 cut.
+//  2. THE NES SPAN IS PRESERVED BY LEGATO, NOT SLUR: the track opens with `0xD0 LegatoOn`, so a
+//     converted note sounds for its whole written span — AKAO's per-note -2 cut is suppressed — while
+//     the note still RE-ATTACKS, which is what applies the volume macro at each note. Slur would keep
+//     the span by removing the re-attack, which is the defect this replaced (and `noLegatoTests` below
+//     pins what a target that cannot do it gets instead).
 //  3. THE TALLY IS THE CONTRACT: the noise clock's narrowing, the folded state writes, the dropped
 //     odd-pass break and the unbounded loop that became a 256-pass loop are all counted.
 //
@@ -15,6 +18,9 @@
 #include "akseq/codec/nes/nes_bank.h"
 #include "akseq/base/debug_env.h"
 #include "akseq/codec/nes/nes_to_akao.h"
+// The capability the legato path is gated on lives on the driver registry, so the test reads the
+// registry's own answer rather than repeating "true".
+#include "akseq/config/driver.h"
 
 #include "akseq/codec/nes/nes_ff1.h"
 #include "akseq/codec/nes/nes_ff3.h"
@@ -110,10 +116,9 @@ void ff1Tests() {
         "the converted sequence is AKAO, which is what the player reads");
   checkEq(static_cast<long long>(converted.sequence.tracks.size()), 3, "three tracks survive");
 
-  // SlurOff first, so every note re-articulates the way a NES channel write does; then the frame-law
-  // tempo. The source's own OCTAVE event is folded (every note emits the octave it needs), so it is not
-  // a second event here.
-  checkOpcode(converted, 0, 0, 0xCD, "sq1 slur OFF: a NES note restarts the envelope");
+  // LEGATO FIRST (0xD0), then the frame-law tempo. The source's own OCTAVE event is folded (every note
+  // emits the octave it needs), so it is not a second event here.
+  checkOpcode(converted, 0, 0, 0xD0, "sq1 legato ON: a NES note keeps its span and still re-attacks");
   checkOpcode(converted, 0, 1, 0xE8, "sq1 tempo");
   if (const Event* tempo = at(converted, 0, 1)) {
     checkEq(tempo->category == Category::Tempo, true, "the tempo event keeps its category");
@@ -163,7 +168,26 @@ void ff1Tests() {
   if (const Event* loop = at(converted, 0, 12)) {
     checkEq(loop->operand, 2, "the normalized play count crosses as the operand");
   }
-  checkOpcode(converted, 0, 13, 0xA0, "sq1 end");
+  // THE MODE CLOSES, AND IT CLOSES BEFORE THE TERMINATOR. This used to be pushed after the loop, i.e.
+  // AFTER the `0xA0 End` the codec had already written, so a track's last event was a control byte —
+  // and `layoutImageLessSequence` appends a terminator to any track that does not end on one, which put
+  // a SECOND End in the exported stream plus a byte no reader reaches. Both halves are asserted: the
+  // closing flag's position AND that the terminator is last.
+  checkOpcode(converted, 0, 13, 0xD1, "sq1 legato OFF closes the mode");
+  checkOpcode(converted, 0, 14, 0xA0, "sq1 end");
+  {
+    const auto& events = converted.sequence.tracks[0].events;
+    check(!events.empty() && events.back().category == Category::End,
+          "the track's LAST event is the terminator, so the exporter appends no second one");
+    int legatoOn = 0;
+    int legatoOff = 0;
+    for (const Event& e : events) {
+      if (e.opcode == 0xD0) ++legatoOn;
+      if (e.opcode == 0xD1) ++legatoOff;
+    }
+    checkEq(legatoOn, 1, "one LegatoOn for the track");
+    checkEq(legatoOff, 1, "and one LegatoOff");
+  }
   check(converted.sequence.tracks[0].loops, "the track is marked as looping");
   // THE LOOP PAIRING THE PLAYER READS (player.cpp): `loopPoint`/`loopEnd` are compared against
   // `Event::offset`, so every event must carry its own offset and the loop fields must address the
@@ -193,9 +217,64 @@ void ff1Tests() {
   checkEq(converted.tally.rests, 2, "tally: the long rest became two rest bytes");
   checkEq(converted.tally.ties, 1, "tally: one tie carried the note's second half");
   checkEq(converted.tally.programChanges, 1, "tally: the envelope pattern became a program");
+  // ALL THREE tracks open in legato mode, including the two whose data is a bare `$FF`: the source
+  // events are not empty for them (they carry the End), so they get the flag too. That is also why the
+  // count is 3 and not 1.
+  checkEq(converted.tally.legatoTracks, 3, "tally: all three tracks opened with LegatoOn");
   for (const std::string& loss : converted.tally.losses) {
     std::printf("    tally note: %s\n", loss.c_str());
   }
+}
+
+// A TARGET THAT HAS NO LEGATO COMMAND. The user's request was conditional — "if the output driver
+// supports it" — so the other branch is a real path and is pinned here rather than left to inspection:
+// the track falls back to `0xCD SlurOff`, NO `0xD0` is emitted (writing an opcode a driver does not
+// know is not harmless to the driver: docs/10 §10.5.3's method note), the fallback is NOT slur-on
+// (slur would keep the span and lose the re-attack that applies the volume macros), and the tally says
+// what the fallback costs.
+void noLegatoTests() {
+  std::printf(" target without legato\n");
+  auto bank = makeBank();
+  place(bank, 0x100, {0xF9, 0xD8, 0x58, 0xC8, 0xE5, 0xF8, 0x0C, 0xD1, 0x02, 0x81, 0xFF});
+  place(bank, 0x200, {0xFF});
+  place(bank, 0x210, {0xFF});
+  const auto song = decodeFf1Song(bank, {0x8100, 0x8200, 0x8210}, 0x01);
+  if (!song.ok()) {
+    check(false, "the no-legato fixture decodes");
+    return;
+  }
+  akseq::codec::nes::NesTargetOptions options;
+  options.legatoMode = false;
+  const NesTargetSong converted = nesToAkao(ff1ToHub(*song).sequence, {}, options);
+
+  checkOpcode(converted, 0, 0, 0xCD, "without legato the track opens with SlurOff (the ordinary cut)");
+  const auto& events = converted.sequence.tracks[0].events;
+  bool anyLegato = false;
+  bool anySlurOn = false;
+  for (const Event& e : events) {
+    if (e.opcode == 0xD0 || e.opcode == 0xD1) anyLegato = true;
+    if (e.opcode == 0xCC) anySlurOn = true;
+  }
+  check(!anyLegato, "and not one legato byte is written to a driver that has no such command");
+  check(!anySlurOn, "slur is not the fallback either: it would keep the span and lose the re-attack");
+  checkEq(converted.tally.legatoTracks, 0, "tally: no track opened in legato mode");
+  check(!events.empty() && events.back().category == Category::End,
+        "the fallback track still ends on the terminator");
+  bool saysWhy = false;
+  for (const std::string& loss : converted.tally.losses) {
+    if (loss.find("legato") != std::string::npos && loss.find("2 ticks") != std::string::npos) {
+      saysWhy = true;
+    }
+    std::printf("    tally note: %s\n", loss.c_str());
+  }
+  check(saysWhy, "and the tally names the cost: every note 2 ticks short of its written span");
+  // THE DEFAULT IS THE RUNNING DRIVER'S ANSWER, not a hardcoded true: that is what makes "if the output
+  // driver supports it" a live gate rather than a comment.
+  check(akseq::codec::nes::NesTargetOptions{}.legatoMode ==
+            akseq::config::defaultDriver().legatoMode,
+        "NesTargetOptions' default is config::defaultDriver()'s own answer");
+  check(akseq::codec::nes::NesTargetOptions{}.legatoMode,
+        "which is true today: FF7 has 0xD0 and the build plays FF7");
 }
 
 // The FF3 fixture from nes_hub's test: a square, two absent channels, the noise channel with two
@@ -280,6 +359,24 @@ void ff3Tests() {
   }
   checkEq(kickNotes, 2, "both kick events became notes");
   checkEq(converted.tally.percussionNotes, 2, "tally: two percussion notes");
+  // THE PERCUSSION AND NOISE TRACKS GET THE SAME MODE AS THE MELODIC ONES. Legato is a per-track
+  // register and the 2A03's write-per-note reasoning is the same on a noise channel (the FF3 driver
+  // re-writes `$400E`/`$400C`), so no voice class is exempt — and a track missed here would be the one
+  // place a note still lost its tail.
+  int nonEmptyTracks = 0;
+  for (std::size_t t = 0; t < converted.sequence.tracks.size(); ++t) {
+    const auto& events = converted.sequence.tracks[t].events;
+    if (events.empty()) continue;
+    ++nonEmptyTracks;
+    checkEq(events.front().opcode, 0xD0, "every non-empty track opens with LegatoOn");
+    check(events.back().category == Category::End, "and ends on the terminator");
+  }
+  // THREE, not five: this fixture's two absent channels (`$FFFF`) land as empty tracks, and an empty
+  // track has nothing to which the mode could apply. The count is taken from the result rather than
+  // hardcoded so the assertion cannot drift from the fixture.
+  checkEq(nonEmptyTracks, 3, "this fixture has three non-empty tracks");
+  checkEq(converted.tally.legatoTracks, nonEmptyTracks,
+          "tally: every non-empty FF3 track opened with LegatoOn");
   bool kickLossStated = false;
   for (const std::string& loss : converted.tally.losses) {
     if (loss.find("drum RECORD") != std::string::npos) kickLossStated = true;
@@ -415,6 +512,7 @@ int main() {
   std::printf("nes_to_akao: the model -> target codec\n");
   ff1Tests();
   ff3Tests();
+  noLegatoTests();
   loopBreakTests();
   guardTests();
   std::printf("nes_to_akao: %d checks, %d failures\n", g_checks, g_failures);

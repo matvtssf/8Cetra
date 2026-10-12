@@ -5392,3 +5392,54 @@ writes both, so they are reproducible and cannot drift from the data they descri
 amplitudes, and the form's sign is decided by the driver that applies it. Drawing a signed wave from these
 numbers would have been an invention - the first draft of the generator did exactly that and was corrected
 before it shipped.
+
+## 20. THE 2A03 IMPORT ASKS FOR LEGATO NOW - and the layout had been eating the first event of every imported track
+
+**The user's request (2026-10-11):** *"all 2A03 imports should have legato (not slur) mode enabled if the
+output driver supports it ... This will make the NES songs sound a bit more authentic."* Done, and the
+reasoning is docs/39 §3.4: an AKAO note byte sounds for `delta - 2` unless slur or legato is on
+(`akao_seq.cpp:276`), a NES note sounds its whole written span and re-attacks, and of the two switches that
+suppress the cut **only legato keeps the re-attack** - measured on this driver by A/B in docs/10 §10.5.3
+(legato off: same 455 key-ons, 330 more key-offs; slur off: 74 more key-ons). Slur was never the right
+switch here; it was the cut's cost paid in the currency of the volume macros. `nes_to_akao.cpp` now opens
+every non-empty track with `0xD0 LegatoOn` and closes it with `0xD1 LegatoOff` before the terminator, and
+the application is gated on a new driver capability, `config::MusicSystemDriver::legatoMode` (true for
+FF7's VERSION_1_0; false for the SNES AKAO V1 line, which `akao_snes_v1.cpp` records as having no slur or
+legato command; false for VERSION_3_x, where the note carries its own length and there is no cut to
+suppress). `NesTargetOptions::legatoMode` defaults to the running driver's own answer, so the alternative
+the user floated - "import it and the driver could just ignore the commands" - is refused on evidence:
+docs/10 §10.5.3's method note measured twelve slur bytes rewritten as `0xF3` turning 93 key-ons into 22.
+A target without the command gets the old `0xCD SlurOff` and a tally entry naming the 2-tick cost.
+
+**AND THE VERIFICATION FOUND SOMETHING BIGGER, WHICH IS WHY IT WAS WORTH DOING END TO END.** Exporting
+FF1's Prelude and disassembling the PSF showed every track opening with `0xD0` **except the first one** -
+and the pre-change binary did the same thing with the `0xCD` it used to write. The cause was in the shared
+image-less layout, not in the NES codec: `layoutImageLessSequence` prepends
+`FD TimeSignature` and `FE Measure` to the first track, and the inserted Measure declared **one** operand
+where the format (and this project's own decoder table, `akao_seq.cpp`'s `kOpTable`) says **two**. Every
+event after it was laid one byte early, so the decoder read the next event's opcode as the measure's high
+operand. The disassembly said it plainly once the numbers were read rather than skimmed: `Measure measure
+53249`, and 53249 is `0xD001` - the measure's own `01` with the swallowed `D0` beside it. The model still
+contained the event, every count the export printed was unchanged, and only the BYTES lost it, which is
+why it survived a green test suite: `tests/akao_encode.cpp`'s image-less layout test compared track counts
+and note counts, never the opcode stream.
+
+Fixed (`makeEvent(0xFE, "Measure", ..., 2u)`), and pinned so it cannot come back silently: that test now
+compares the decoded first track's opcode stream against the model's, event for event, and asserts the
+block's own bytes (`FD 30 04 FE 01 00 <the model's first event>`). A deliberately narrowed Measure fails it
+on the event count and on the third opcode.
+
+**THE EVIDENCE, all of it reproducible from this tree:**
+
+| check | result |
+|---|---|
+| `ninja -C build-ui` | 90 targets, **zero warnings** |
+| `ctest --test-dir build-ui` | **55/55 passed** (includes `gate_g2_akao_roundtrip`) |
+| `akao_encode` (G2, fixture-free + 90 songs) | 38 checks passed; **90 songs byte-exact**; the new opcode-stream check passes |
+| `nes_to_akao` | 92 checks, 0 failures (the legato path AND the no-legato fallback, the latter a hand-set `NesTargetOptions{false}`) |
+| `driver_registry` | all checks passed (exactly one row claims `legatoMode`, and it is ff7) |
+| `--nes-rom` + `--export-psf` + `psfinfo --disasm`, FF1 song 0 / FF2 song 18 / FF3 song 42 | every track opens `0xD0` at tick 0 and closes `0xD1`; **3/3/5 `D0`, 3/3/5 `D1`, ZERO `0xCC`/`0xCD`** |
+| `tools\verify_checks.ps1` | selftest-ui, selftest-transport, selftest-edit, mml-click, ui-strings en/ja (45 of 45) all exit 0; `--mml-spans` FAILS with overlaps=1143 **in the pre-change binary too** - pre-existing, as AGENTS.md already records |
+| `--selftest-reverb-bank` / `--selftest-snes-modal` | exit 0 with their real preconditions (`--rom FF4SNES\Final Fantasy IV (Japan).sfc`, `--snes-song 1 --replace-bank`); with a bare song they fail on "no ROM is open", identically in the pre-change binary |
+| stray processes | 0 `akseq-qt` left running |
+

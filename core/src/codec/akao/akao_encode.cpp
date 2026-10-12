@@ -364,7 +364,22 @@ void ensureInitialStateBlock(Sequence& seq) {
   block.reserve(2);
   block.push_back(makeEvent(0xFD, "TimeSignature", Category::Meter,
                             static_cast<std::uint8_t>(kPpqn), 4u, 2u));
-  block.push_back(makeEvent(0xFE, "Measure", Category::Meter, 1u, 0u, 1u));
+  // TWO OPERANDS, NOT ONE — and getting this wrong ate the FIRST EVENT OF THE FIRST TRACK.
+  //
+  // `0xFE Measure` carries two operand bytes (`kOpTable`: `/* 0xFE */ {"Measure", Category::Meter, 2}`,
+  // and the format doc's own width table). This block was written with ONE, so the encoder laid the
+  // next event one byte too early: the event's opcode byte landed where the decoder reads the
+  // measure's high operand. The track still looked right — a measure number instead of a byte at one
+  // address — and the damage was invisible in every count the export reported, because the model
+  // still had the event; only the BYTES lost it. Measured on the FF1 NES import (2026-10-11) with
+  // `psfinfo --disasm out.psf`: track 1's `0xD0 LegatoOn` was read back as `Measure measure 53249`,
+  // and 53249 is 0xD001 — the measure's own `01` with the swallowed `D0` beside it. Tracks 2 and 3
+  // were unaffected (the block goes on the FIRST track only), which is what made it look like a
+  // per-track export defect rather than this line.
+  //
+  // The check that catches it is `testLayoutImageLessSequence`'s opcode-stream comparison: it is the
+  // event COUNT and the opcode at each index, not the note count, that fail.
+  block.push_back(makeEvent(0xFE, "Measure", Category::Meter, 1u, 0u, 2u));
   first.events.insert(first.events.begin(), block.begin(), block.end());
 }
 

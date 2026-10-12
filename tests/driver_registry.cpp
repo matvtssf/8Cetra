@@ -162,6 +162,43 @@ int main() {
   Check(driverById("ff1")->budget.channels == 5,
         "FF1's budget is the 2A03's five channels, not the SPU's 24");
 
+  // --- LEGATO: ONE DRIVER MAY CLAIM IT, AND IT IS NOT A GUESS ---------------------------------
+  //
+  // The user, 2026-10-11: "all 2A03 imports should have legato (not slur) mode enabled if the output
+  // driver supports it". The importer reads this flag, so the flag is pinned here: which row claims it,
+  // which rows cannot, and that the row it is on is the one whose format has the implicit `delta - 2`
+  // cut for legato to suppress (below VERSION_3_0 — vgmref_akao.py:363; the SNES V1 family has no such
+  // command at all — akao_snes_v1.cpp:1192). `config/driver.h`'s own static_asserts check the same law
+  // at compile time; this pins the DATA, so a row added later without a thought fails here by name.
+  {
+    int legatoRows = 0;
+    std::string whoClaimsIt;
+    for (const MusicSystemDriver& driver : drivers()) {
+      if (!driver.legatoMode) continue;
+      ++legatoRows;
+      whoClaimsIt = std::string(driver.id);
+      Check(driver.akaoVersion != AkaoVersion::Unknown,
+            "a driver claiming legato names an AKAO generation that has the command");
+      Check(driver.akaoVersion < AkaoVersion::V3_0,
+            "a driver claiming legato is below VERSION_3_0, where the note's length is implicit");
+    }
+    Check(legatoRows == 1, "exactly one driver in the registry claims a legato mode");
+    Check(whoClaimsIt == "ff7", "and it is FF7, the driver this build plays");
+    Check(defaultDriver().legatoMode,
+          "the running driver answers yes, so every 2A03 import gets 0xD0 LegatoOn");
+    // THE ROWS THAT MUST NOT CLAIM IT. FF8/FF9 carry the note's own length in the byte stream (no cut
+    // to suppress, and 0xD0's meaning there is unverified); FF4/FF5/FF6 are the SNES family whose own
+    // decoder records that V1 has no slur or legato command; FF1/FF2/FF3 are 2A03 SOURCES.
+    Check(!driverById("ff8")->legatoMode, "FF8 does not claim it: VERSION_3_1 has no implicit cut");
+    Check(!driverById("ff9")->legatoMode, "FF9 does not claim it either");
+    Check(!driverById("ff4")->legatoMode, "FF4 (SNES AKAO V1) has no legato command to claim");
+    Check(!driverById("ff5")->legatoMode, "FF5 likewise");
+    Check(!driverById("ff6")->legatoMode, "FF6 likewise");
+    Check(!driverById("ff1")->legatoMode, "FF1 is a 2A03 source, not an AKAO target");
+    Check(!driverById("ff2")->legatoMode, "FF2 likewise");
+    Check(!driverById("ff3")->legatoMode, "FF3 likewise");
+  }
+
   // --- ids and labels ------------------------------------------------------------------------
   for (const MusicSystemDriver& driver : drivers()) {
     const bool titleIsKey = driver.title.substr(0, 7) == "driver.";

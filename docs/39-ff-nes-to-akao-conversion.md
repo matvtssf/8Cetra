@@ -129,6 +129,48 @@ the flag, not the sample.
   both flag events together. FF4 sources already use them, the two FF7 music events prove the
   format carries them, and the editor lanes exist for both (docs/40 Phase 5).
 
+### 3.4 Note length: LEGATO, not slur — and only where the target has the command (IMPLEMENTED 2026-10-11)
+
+A NES note sounds its whole written span: the driver re-writes the channel's registers per note
+(`$4000` duty+volume, `$4002/$4003` period), which restarts the channel's envelope **and** applies the
+volume the macro asks for at that instant. AKAO's default is the opposite — a note byte sounds for
+`delta - 2` unless slur or legato is in force (`akao_seq.cpp:276`,
+`tools/vgmref/vgmref_akao.py:363`) — so an import that says nothing about it loses the tail of every
+note (≈16 ms at the NES frame law this import uses).
+
+Of the two switches that suppress that cut, **only legato is right here**, and the user's request was
+exactly that: *"all 2A03 imports should have legato (not slur) mode enabled if the output driver
+supports it ... This will make the NES songs sound a bit more authentic"* (2026-10-11). Measured on the
+FF7 driver by A/B (docs/10 §10.5.3): **legato leaves the attack alone** (`205 Farm Boy`: 455 key-ons
+with the flag on *and* off, 330 more key-offs with it off) while **slur removes the re-attack**
+(`314 Tango of Tears`: 74 more key-ons with slur off). A voice that is never re-attacked never applies
+the `0xA3 Volume` the landing writes at each note — which is precisely the pair of defects ("ADSRs seem
+to have notes releasing when release should be instant", "I'm not hearing any volume expression set
+for the macros") that had made this codec open tracks with `0xCD SlurOff` in the first place. Slur was
+never the fix; it was the cut's cost being paid in the wrong currency.
+
+So `nes_to_akao.cpp` opens every non-empty track with `0xD0 LegatoOn`, gives every note its full
+duration, and closes the mode with `0xD1 LegatoOff` **before** the terminator — and the decision is a
+**capability of the output driver**, not a constant in the importer:
+
+| driver | `legatoMode` | why |
+|---|---|---|
+| FF7 (AKAO VERSION_1_0) | **yes** | `0xD0`/`0xD1` are in its opcode table and it honours them (docs/10 §10.5.3) |
+| the SNES AKAO V1 line (FF4/5/6) | no | `akao_snes_v1.cpp`: "V1 has no slur or legato command" |
+| FF8/FF9 (VERSION_3_1/3_2) | no | from VERSION_3_0 the note byte carries its own length, so there is no cut for legato to suppress |
+| the 2A03 rows (FF1/2/3) | no | they are SOURCES; this field is about what an output format can do |
+
+The flag lives on `config::MusicSystemDriver` (`config/driver.h`), the importer reads it through
+`NesTargetOptions::legatoMode` (whose default *is* the running driver's answer), and a target without
+the command falls back to the old `0xCD SlurOff` and puts the cost in the tally — "every note sounds
+2 ticks shorter than its written span".
+
+**Do not "just emit it and let the driver ignore it".** That alternative was considered and rejected on
+evidence this repository already owns: an unknown opcode is harmless to *this project's decoder* and not
+to the driver. docs/10 §10.5.3's method note measured twelve slur bytes of Tango of Tears rewritten as
+`0xF3` — "unknown meaning, but harmless" in docs/02 — turning the song's 93 key-ons into 22, while the
+file still decoded to the same events. Hence a capability flag and a fallback, not blind emission.
+
 ---
 
 ## 4. Modulators: the docs/32 rows for FF2/FF3 (and FF1, pending docs/36)
@@ -284,6 +326,7 @@ for FF4's infinite loops (docs/24 §2.1's Prelude has no `F1` at all).
 
 | source feature | FF4 target | FF7 target | tally |
 |---|---|---|---|
+| NES note runs to the next channel write (no gap) | **no legato command**: the ordinary `delta - 2` cut stands, and slur is NOT used instead (it would keep the span by removing the re-attack that applies the volume macros) | **`0xD0 LegatoOn`**: the full written span, re-attack intact (§3.4) | one entry on a target without `legatoMode`, naming the 2-tick cost |
 | 4-bit volume 0–15 | scale ×8.5 | ×8.5 | `clamped_` (quantisation ±0.5 NES unit) |
 | period-linear vibrato depth | not_expressible exactly (FF4 absolute-register up-only) | expressible per-note register; pitch-dependent error if one depth is used | `folded_` with the cents at the arm register |
 | vibrato square shape | FF4 has no shape operand (docs/32 §2.1) | `B4` shape 01 | `folded_` (shape chosen) |

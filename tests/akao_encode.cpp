@@ -321,6 +321,56 @@ void testLayoutImageLessSequence() {
   }
   pass("the encoded bytes decode back (" + std::to_string(again.value.tracks.size()) + " tracks, " +
        std::to_string(again.value.noteCount) + " notes)");
+
+  // ---------------------------------------------------------------------------------------------
+  // NOTHING MAY BE SWALLOWED BY THE INITIAL-STATE BLOCK
+  // ---------------------------------------------------------------------------------------------
+  //
+  // The block this layout prepends is `FD TimeSignature` (2 operands) and `FE Measure` (2 operands).
+  // The Measure was written with ONE operand, so the encoder laid the model's own first event one byte
+  // too early and the decoder read that event's opcode as the measure's high operand. The track still
+  // looked plausible, every count the export printed was unchanged (the MODEL still had the event), and
+  // the only observable was the BYTES. Measured on the FF1 NES import: its `0xD0 LegatoOn` came back as
+  // `Measure measure 53249` = 0xD001, the measure's `01` with the swallowed `D0` beside it.
+  //
+  // So the check is the OPCODE STREAM, not the note count: the decoded track must have the model's
+  // event count and the same opcode at every index. A deliberately broken Measure (operandBytes 1)
+  // fails this on the event count and on the third opcode, which is the falsification that makes it a
+  // check rather than a formality.
+  {
+    const auto& wanted = bare.tracks[0].events;
+    const auto& got = again.value.tracks[0].events;
+    std::size_t firstDifference = 0;
+    bool sameStream = wanted.size() == got.size();
+    for (; sameStream && firstDifference < wanted.size(); ++firstDifference) {
+      if (wanted[firstDifference].opcode != got[firstDifference].opcode) sameStream = false;
+    }
+    if (!sameStream) {
+      fail("the first track survives the initial-state block",
+           "the model has " + std::to_string(wanted.size()) + " event(s) and the round trip decoded " +
+               std::to_string(got.size()) + "; first difference at event " +
+               std::to_string(firstDifference));
+    } else {
+      pass("the first track survives the initial-state block, opcode for opcode (" +
+           std::to_string(wanted.size()) + " events)");
+    }
+
+    // AND THE ROOT CAUSE ITSELF, IN THE BYTES. `dataStart` is 0x14 + 2 bytes per pointer, so with two
+    // tracks the block starts at 0x18: FD 30 04 | FE 01 00 | <the model's first event>. The high
+    // operand byte of the Measure is the one that used to be missing, so it is asserted directly -
+    // a future edit that widens or narrows 0xFE fails here by address, not by impression.
+    const std::size_t block = 0x14 + 2 * bare.tracks.size();
+    const bool blockIsWideEnough = encoded.value.size() >= block + 7;
+    if (!blockIsWideEnough || encoded.value[block] != 0xFD || encoded.value[block + 3] != 0xFE ||
+        encoded.value[block + 4] != 0x01 || encoded.value[block + 5] != 0x00 ||
+        encoded.value[block + 6] != wanted[2].opcode) {
+      fail("the inserted Measure writes its two operands",
+           blockIsWideEnough ? "bytes at the block are not FD 30 04 FE 01 00 <first event>"
+                             : "the encoded sequence is shorter than the block");
+    } else {
+      pass("the inserted Measure writes both operands, so the first event keeps its byte");
+    }
+  }
 }
 
 void testGateCanFail() {

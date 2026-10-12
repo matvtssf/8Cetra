@@ -33,6 +33,12 @@ constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
 constexpr std::uint8_t kOpSlurOn = 0xCC;
 constexpr std::uint8_t kOpSlurOff = 0xCD;
+// LEGATO, NOT SLUR — the switch this codec opens every NES track with when the target has it. See
+// `NesTargetOptions::legatoMode` (nes_to_akao.h) and config/driver.h's `legatoMode` for the evidence:
+// legato suppresses the driver's per-note cut and still re-attacks; slur suppresses the cut by never
+// re-attacking, which is what made the NES volume macros inaudible when this codec used it.
+constexpr std::uint8_t kOpLegatoOn = 0xD0;
+constexpr std::uint8_t kOpLegatoOff = 0xD1;
 constexpr std::uint8_t kOpTempo = 0xE8;
 
 // The note/rest/tie byte ranges: a note is `pitchClass * 11 + deltaIndex`, and the tie and rest
@@ -195,7 +201,7 @@ std::uint16_t tempoOperandFor(int bpm) {
 }
 
 NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
-                        const NesNoiseKeys& keys) {
+                        const NesNoiseKeys& keys, const NesTargetOptions& options) {
   NesTargetSong out;
   NesTargetTally& tally = out.tally;
   akseq::codec::akao::Sequence& target = out.sequence;
@@ -210,10 +216,23 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         "alone, because converting an AKAO sequence with this codec would corrupt it");
     return out;
   }
-  target.diagnostics.push_back(
-      "converted from the NES import's model to AKAO VERSION_1_0 (docs/40 3): a NES note is a channel "
-      "write that restarts the envelope, so each track opens with SlurOff (0xCD) and re-articulates "
-      "per note rather than sustaining through it");
+  if (options.legatoMode) {
+    target.diagnostics.push_back(
+        "converted from the NES import's model to AKAO VERSION_1_0 (docs/40 3): a NES note is a channel "
+        "write that restarts the envelope and sounds its whole written span, so each track opens with "
+        "LegatoOn (0xD0) - the driver keeps the note for the full delta and still re-attacks it, which "
+        "is what carries the volume macros");
+  } else {
+    target.diagnostics.push_back(
+        "converted from the NES import's model to an AKAO target whose format has NO legato command "
+        "(config/driver.h's legatoMode is false for it): each track opens with SlurOff (0xCD) and every "
+        "note loses the driver's 2-tick cut, because slur would keep the span by never re-attacking and "
+        "the NES volume macros arrive at the re-attack");
+    tally.losses.push_back(
+        "the output driver has no legato command (0xD0), so every note sounds 2 ticks shorter than its "
+        "written span; slur was not used instead because it removes the re-attack that applies the "
+        "volume macros");
+  }
 
   for (std::size_t trackIndex = 0; trackIndex < nesSequence.tracks.size(); ++trackIndex) {
     const Track& source = nesSequence.tracks[trackIndex];
@@ -234,19 +253,42 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
 
     std::int32_t tick = 0;
     int currentOctave = -1;
-    // SLUROFF, NOT SLURON — A NES NOTE IS A RETRIGGER, AND SLURRING IT LOSES THE MACROS.
+    // LEGATO, NOT SLUR — AND THE ONE TIME SLUR WAS RIGHT IS RECORDED HERE SO IT IS NOT RE-LEARNED.
     //
-    // This opened every track with SlurOn so a note would sound its whole written span rather than
-    // AKAO's per-note -2 cut. That is the wrong model for this hardware: the NES driver WRITES the
-    // channel's registers per note ($4000 duty+volume, $4002/$4003 period), which restarts the
-    // channel's envelope and applies the volume the macro asks for at that instant. A slurred voice is
-    // never re-triggered, so its envelope never restarts and a `0xA3 Volume` arriving at a note start
-    // is not applied — which is the user's pair of reports exactly: "ADSRs seem to have notes releasing
-    // when release should be instant" and "I'm not hearing any volume expression set for the macros".
-    // The 2-tick cut SlurOn was avoiding is ~16 ms at this import's tempo, which is the
-    // re-articulation the hardware performs anyway. So the track asks for the ordinary per-note
-    // envelope, and the notes carry their own ends.
-    track.events.push_back(controlEvent(kOpSlurOff, "SlurOff", 0, 0, 0));
+    // An earlier round opened every track with `0xCC SlurOn` so a note would sound its whole written
+    // span rather than AKAO's per-note -2 cut. That is the wrong switch for this hardware: the NES
+    // driver WRITES the channel's registers per note ($4000 duty+volume, $4002/$4003 period), which
+    // restarts the channel's envelope and applies the volume the macro asks for at that instant. A
+    // slurred voice is never re-triggered, so its envelope never restarts and a `0xA3 Volume` arriving
+    // at a note start is not applied — which is the user's pair of reports exactly: "ADSRs seem to have
+    // notes releasing when release should be instant" and "I'm not hearing any volume expression set
+    // for the macros". The fix then was SlurOff, which restored the re-attack and gave up the span.
+    //
+    // LEGATO GIVES BOTH, and it is the switch the user asked for (2026-10-11): "all 2A03 imports should
+    // have legato (not slur) mode enabled if the output driver supports it". Measured on this driver by
+    // A/B (docs/10 §10.5.3): legato off keys on exactly as many times and writes 330 more key-offs on
+    // `205 Farm Boy` — "legato = do not cut", the attack untouched. So the track asks for the full
+    // written span as well as the per-note envelope.
+    //
+    // AND ONLY WHEN THE TARGET HAS THE COMMAND. `options.legatoMode` is the output driver's own answer
+    // (config/driver.h); a driver without `0xD0` gets the old `0xCD SlurOff` and the tally says what
+    // that costs, because writing an opcode a driver does not know is not harmless TO THE DRIVER —
+    // docs/10 §10.5.3's method note measured twelve slur bytes rewritten as `0xF3` turning Tango of
+    // Tears' 93 key-ons into 22.
+    if (options.legatoMode) {
+      track.events.push_back(controlEvent(kOpLegatoOn, "LegatoOn", 0, 0, 0));
+      ++tally.legatoTracks;
+    } else {
+      track.events.push_back(controlEvent(kOpSlurOff, "SlurOff", 0, 0, 0));
+    }
+    // The mode's own closing byte, at the tick the track reaches: LegatoOff when the target was asked
+    // for legato, SlurOff when it was not. A driver register is per track, so this is ceremony — but a
+    // reader of the stream should not have to know that, and now it lands BEFORE the terminator (see
+    // the End branch) instead of after it.
+    const auto closeMode = [&track, &options](std::int32_t at) {
+      track.events.push_back(options.legatoMode ? controlEvent(kOpLegatoOff, "LegatoOff", at, 0, 0)
+                                                : controlEvent(kOpSlurOff, "SlurOff", at, 0, 0));
+    };
     if (percussion) {
       tally.percussionNotes += static_cast<int>(std::count_if(
           source.events.begin(), source.events.end(),
@@ -531,6 +573,11 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         continue;
       }
       if (event.category == Category::End) {
+        // THE MODE CLOSES BEFORE THE TERMINATOR, NOT AFTER IT. The flag used to be pushed after this
+        // loop, i.e. after the `0xA0 End` written here, which left a track's LAST event a control byte —
+        // and `layoutImageLessSequence` appends a terminator to any track that does not end on one, so
+        // the export carried a SECOND End plus a byte no reader ever reaches.
+        closeMode(tick);
         Event end = controlEvent(kOpEnd, "End", tick, 0, 0);
         end.category = Category::End;
         track.events.push_back(end);
@@ -543,8 +590,9 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       ++tally.foldedStateEvents;
     }
 
-    // SlurOff closes the track (nothing follows it, but a reader should not have to know that).
-    track.events.push_back(controlEvent(kOpSlurOff, "SlurOff", tick, 0, 0));
+    // A track whose walk stopped at the song's own cycle never sees `$FF`, so it has no End branch to
+    // close the mode in; close it here. A track that reached End already closed it above.
+    if (!track.reachedEnd) closeMode(tick);
 
     // THE MODEL'S `offset` IS WHAT A LOOP START AND ITS END ARE PAIRED BY. player.cpp treats
     // `track.loopPoint`/`track.loopEnd` as byte offsets and compares them against `Event::offset`; the
