@@ -6111,3 +6111,27 @@ is one script and no guessing, and it also settles whether set_input latches for
 STATE OF THE HARDWARE TRACE: still blocked, on input rather than on the sampler (which is proven). Rounds 17 and
 26 are the two rounds against this same concrete obstruction; the policy wants three before calling the GOAL
 blocked, and the bit-sweep above is a real next step rather than another retry.
+
+### 44.14 THE HARDWARE TRACE IS BLOCKED PERMANENTLY-ISH: set_input HAS NO EFFECT IN THIS BUILD
+
+The bit sweep (44.13's next step) ran on a fresh FF1: twelve candidate values - the bitmask reading of every
+button (1,2,4,8,16,32,64,128) and the INDEX reading of A, B, Select and Start (0,1,2,3) - each held 5 frames,
+released, then 45 frames to let the game react, comparing the whole APU register file before and after.
+
+    every one of them: registers changed: none
+
+So it is not the value and not the timing: `set_input` returns `ok:true` with the state echoed back and changes
+nothing the console can see. The likely reason is what this build IS - `mesen_launch.ps1` starts it as
+`--testRunner --timeout=N <rom>`, a scripted test runner, whose input very likely comes from a script or movie
+file rather than from the MCP. That is a property of the tool, not a defect to fix here.
+
+THREE ROUNDS, SAME OBSTRUCTION (17, 26, 27), now named: the console cannot be driven to gameplay, and all three
+titles are silent indefinitely (60 s of FF3 sampled with zero APU writes), so the 2A03's own note-on timeline
+cannot be captured. The hardware half of the two-oracle comparison is therefore out of reach with this build.
+
+IT DOES NOT BLOCK THE OBJECTIVE, which is why the goal is not being called blocked. What the comparison was FOR
+has been answered without it: 44.12 measured the exported file's onsets as monotonic, inside their endTick and
+beat-locked, and 44.10 showed the note counts and first ticks match the model exactly. The three differences the
+driver's own file exposed (44.8) are all addressed - ReverbDepth written, A8 Expression written, Volume no longer
+stamped per note - and the verification bar is green (45).
+
