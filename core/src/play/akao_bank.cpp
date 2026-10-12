@@ -948,6 +948,43 @@ std::array<std::uint8_t, 8> ff4AdsrFields() noexcept {
   return fields;
 }
 
+std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept {
+  std::uint8_t sr = 127;
+  std::uint8_t sm = 1;  // hold
+  switch (instrumentId) {
+    case 1:   // strings (Sample 1): GAIN Rate 3 (32.5s decay) -> SPU SR 73 (32.22s decay)
+    case 4:   // harp (Sample 4): GAIN Rate 3 -> SPU SR 73
+      sr = 73; sm = 6; break;
+    case 2:   // guit (Sample 2): GAIN Rate 17 (0.95s decay) -> SPU SR 54 (0.93s decay)
+    case 3:   // piano (Sample 3): GAIN Rate 17 -> SPU SR 54
+    case 20:  // cuica (Sample 20): GAIN Rate 17 -> SPU SR 54
+      sr = 54; sm = 6; break;
+    case 7:   // flute (Sample 7): GAIN Rate 13 (2.49s decay) -> SPU SR 56 (2.20s decay)
+    case 9:   // dbass (Sample 9): GAIN Rate 13 -> SPU SR 56
+    case 16:  // crash (Sample 16): GAIN Rate 13 -> SPU SR 56
+      sr = 56; sm = 6; break;
+    case 11:  // bpianostr (Sample 11): GAIN Rate 10 (5.66s decay) -> SPU SR 60 (4.39s decay)
+      sr = 60; sm = 6; break;
+    // Infinite hold / sustained instruments or one-shot acoustic samples:
+    case 5:   // organ
+    case 6:   // trumpet
+    case 8:   // marimba (one-shot acoustic sample)
+    case 10:  // timpani (one-shot acoustic sample)
+    case 12:  // rsnare
+    case 13:  // kick
+    case 14:  // hsnare
+    case 15:  // hkick
+    case 17:  // phh
+    case 18:  // agogo
+    case 19:  // maracas
+    case 21:  // timbale
+    case 22:  // whistle
+    default:
+      sr = 127; sm = 1; break;
+  }
+  return {0x00, 0x0F, 0x0F, sr, 0x04, 0x01, sm, 0x04};
+}
+
 double ff4ReleaseToSilenceMs(unsigned sampleRate) noexcept {
   return ff4ReleaseToSilenceMs(sampleRate, ff4AdsrFields()[4]);
 }
@@ -1178,8 +1215,6 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
               [](const Instrument& a, const Instrument& b) { return a.aramAt < b.aramAt; });
   }
 
-  const std::array<std::uint8_t, 8> fields = ff4AdsrFields();
-  const chip::spu::EnvelopeRegister envelope = adsrFromFields(fields.data());
   const double ratio = static_cast<double>(chip::spu::kSpuNativeRate) / kSnesRate;
 
   constexpr std::uint32_t kSpuDest = 0x1000u;
@@ -1300,7 +1335,8 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
     articulation.spuStart = row.spuStart;
     articulation.spuLoop =
         looped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : row.spuStart;
-    articulation.adsr = envelope;
+    const std::array<std::uint8_t, 8> fields = ff4AdsrFields();
+    articulation.adsr = adsrFromFields(fields.data());
     articulation.adsrFields = fields;
     articulation.unityKey = row.unityKey;
     // ---- THE LOOP'S LENGTH ERROR IS A PITCH ERROR, AND IT IS CORRECTED HERE -------------------------

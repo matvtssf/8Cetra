@@ -239,6 +239,22 @@ int main(int argc, char** argv) {
         return akseq::play::replaceBankInImage(img, *bank, &splice, err);
       };
     }
+  } else if (!options.instrumentMapping.empty()) {
+    const auto mapping = options.instrumentMapping;
+    rewrite = [mapping](std::vector<std::uint8_t>& img, std::string* /*err*/) {
+      const auto host = akseq::play::AkaoBank::find(img);
+      if (!host) return true;
+      const std::size_t tableAt = host->articulationTableOffsetInImage;
+      if (tableAt == 0 || tableAt + 64u > img.size()) return true;
+      for (const auto& [sampleId, ff7Prog] : mapping) {
+        if (ff7Prog < 0 || ff7Prog >= 128) continue;
+        const std::size_t recAt = tableAt + static_cast<std::size_t>(ff7Prog) * 64u;
+        if (recAt + 16u > img.size()) continue;
+        const auto fields = akseq::play::ff4InstrumentAdsrFields(sampleId);
+        std::memcpy(img.data() + recAt + 8, fields.data(), fields.size());
+      }
+      return true;
+    };
   }
 
   auto report = akseq::edit::exportSong(hostPath, converted.value, image, outPath, {}, rewrite);

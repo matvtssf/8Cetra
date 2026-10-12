@@ -4275,23 +4275,46 @@ QString MainWindow::psfExportHost() const {
 akseq::edit::ImageRewrite MainWindow::psfBankRewrite() {
   // A REPLACED BANK HAS TO TRAVEL IN THE FILE. `bankWasOverridden` is the load path's own answer to
   // "did this song play through a bank the image does not hold" - the FF4 import's Replace Soundbank.
-  // The image's own bank (a stock FF7 song) needs no rewrite: the container already carries it.
-  if (!playback_.bankWasOverridden()) return {};
-  const std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
-  if (bank == nullptr) return {};
-  return [this, bank](std::vector<std::uint8_t>& image, std::string* error) {
-    akseq::play::BankSplice splice;
-    if (!akseq::play::replaceBankInImage(image, *bank, &splice, error)) return false;
-    // PRINTED, NOT INFERRED: the whole question is which bytes the driver will read.
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "psf export: bank spliced: %zu record(s) at image +0x%X, %zu sample byte(s) at "
-                  "image +0x%X landing on SPU 0x%05X (host table was at +0x%X)",
-                  splice.recordsWritten, splice.tableImageOffset, splice.sampleBytes,
-                  splice.sampleImageOffset, splice.spuDest, splice.tableImageOffset);
-    psfExportDetail_.push_back(buf);
-    return true;
-  };
+  if (playback_.bankWasOverridden()) {
+    const std::shared_ptr<const akseq::play::AkaoBank> bank = playback_.sharedBank();
+    if (bank == nullptr) return {};
+    return [this, bank](std::vector<std::uint8_t>& image, std::string* error) {
+      akseq::play::BankSplice splice;
+      if (!akseq::play::replaceBankInImage(image, *bank, &splice, error)) return false;
+      // PRINTED, NOT INFERRED: the whole question is which bytes the driver will read.
+      char buf[512];
+      std::snprintf(buf, sizeof(buf),
+                    "psf export: bank spliced: %zu record(s) at image +0x%X, %zu sample byte(s) at "
+                    "image +0x%X landing on SPU 0x%05X (host table was at +0x%X)",
+                    splice.recordsWritten, splice.tableImageOffset, splice.sampleBytes,
+                    splice.sampleImageOffset, splice.spuDest, splice.tableImageOffset);
+      psfExportDetail_.push_back(buf);
+      return true;
+    };
+  }
+
+  // When mapped to FF7 instruments without bank replacement, the FF7 MIPS driver loads ADSR
+  // strictly from the bank's articulation records. Patch the mapped articulation records in the
+  // host image with the calibrated FF4 ADSR settings so the PSF export matches sequencer playback.
+  if (!rememberedSnesMapping_.empty()) {
+    const auto mapping = rememberedSnesMapping_;
+    return [mapping](std::vector<std::uint8_t>& image, std::string* /*error*/) {
+      const auto host = akseq::play::AkaoBank::find(image);
+      if (!host) return true;
+      const std::size_t tableAt = host->articulationTableOffsetInImage;
+      if (tableAt == 0 || tableAt + 64u > image.size()) return true;
+      for (const auto& [sampleId, ff7Prog] : mapping) {
+        if (ff7Prog < 0 || ff7Prog >= 128) continue;
+        const std::size_t recAt = tableAt + static_cast<std::size_t>(ff7Prog) * 64u;
+        if (recAt + 16u > image.size()) continue;
+        const auto fields = akseq::play::ff4InstrumentAdsrFields(sampleId);
+        std::memcpy(image.data() + recAt + 8, fields.data(), fields.size());
+      }
+      return true;
+    };
+  }
+
+  return {};
 }
 
 bool MainWindow::exportPsfTo(const QString& hostPsf, const QString& outPath, QString* error) {

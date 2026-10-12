@@ -373,6 +373,10 @@ struct Ff4Bank {
 // of trusting the builder that writes it.
 [[nodiscard]] std::array<std::uint8_t, 8> ff4AdsrFields() noexcept;
 
+// The calibrated eight ADSR fields for a specific FF4 instrument (1..22), derived from its canonical
+// S-DSP GAIN envelope. Written into the sample bank articulation records for both playback and PSF export.
+[[nodiscard]] std::array<std::uint8_t, 8> ff4InstrumentAdsrFields(int instrumentId) noexcept;
+
 // Read a whole file into memory. False when the file cannot be read.
 [[nodiscard]] bool readFileBytes(const std::string& path, std::vector<std::uint8_t>& out);
 
