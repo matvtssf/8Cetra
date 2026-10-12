@@ -463,7 +463,14 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] std::vector<std::string> spcImportReport() const;
   // The label the title bar shows for the loaded song, so a check can assert identity rather than
   // infer it from the absence of an error.
-  [[nodiscard]] std::string currentSongLabel() const { return songPath_.toStdString(); }
+  //
+  // PREFERS THE SONG'S OWN NAME over the path. An FF5 ROM song is chosen from a generated table and has
+  // NO file of its own, so a path-derived label showed the ROM's filename for every song in it -- the
+  // user could not tell which one was loaded. `songDisplayTitle_` carries the table's title (or the
+  // `.spc`'s embedded title) and the path remains the fallback for anything without one.
+  [[nodiscard]] std::string currentSongLabel() const {
+    return songDisplayTitle_.empty() ? songPath_.toStdString() : songDisplayTitle_;
+  }
   // Decode and load one song from the open ROM. With `autoMap` true the mapping modal is SKIPPED and the
   // scorer's own suggestions are used instead - which is both what a script needs and a useful
   // behaviour in its own right ("stop asking, use your best guess"). With it false this behaves exactly
@@ -974,6 +981,10 @@ class MainWindow : public QMainWindow {
   // the ROM's own catalogue, because FF5 stores no song table, so the import path has to know which
   // kind of entry it is holding.
   bool ff5RomMode_ = false;
+  // THE LOADED SONG'S OWN NAME, when it has one that is not its filename: an FF5 ROM song's table
+  // title, or a `.spc`'s embedded title. Empty means "use the path", which is right for a PSF or a
+  // plain file import.
+  std::string songDisplayTitle_;
   // THE NES SIDE OF THE SAME PICKER (docs/40): a `.nes` choice is identified by its driver's own
   // tables (`nes_rom.h`'s `probeNesRom`) and its first song is decoded through the whole import path
   // to the AKAO sequence. Kept beside `openRom` because the dialogue is one dialogue: the filter

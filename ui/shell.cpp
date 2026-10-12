@@ -3012,8 +3012,14 @@ void MainWindow::retranslateUi() {
   if (mmlCancelButton_ != nullptr) mmlCancelButton_->setText(uiText("mml.cancel"));
   // The window title carries the product name and the song, neither of which is translated, but the refresh is
   // what keeps the two in step after a language change has rebuilt anything around them.
-  const QString name = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
-  applyWindowTitle(name.isEmpty() ? QStringLiteral("8Cetra") : QStringLiteral("8Cetra — %1").arg(name));
+  //
+  // `currentSongLabel()` IS THE ONE SOURCE, and the "[file] title" shape stays visible rather than being
+  // stripped. FF4 / FF5 `.spc` imports already write that shape into `songPath_` so a reader can see
+  // which file a song came from; an FF5 ROM song instead carries its bare table title, because there is
+  // no file to name -- before this, all 67 ROM songs showed the ROM's filename and a user could not tell
+  // which one was loaded. Both panes read the same call, so they cannot disagree.
+  const QString label = QString::fromStdString(currentSongLabel());
+  applyWindowTitle(label.isEmpty() ? QStringLiteral("8Cetra") : QStringLiteral("8Cetra — %1").arg(label));
 }
 
 void MainWindow::applyTheme() {
@@ -3796,7 +3802,13 @@ void MainWindow::refreshSongPanel() {
   // The song has no title field of its own in this shell — the Win32 panel's editable title was one of the
   // fields whose rectangle was never wired, so the name shown is the FILE's stem, which is what the window
   // title and the notation header already use. One source, so the panel cannot disagree with them.
-  facts.title = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).completeBaseName();
+  //
+  // EXCEPT WHEN THE SONG NAMES ITSELF: an FF5 ROM song comes from a table of 67 with no file of its own, so
+  // the stem would have been the ROM's name for every one of them. `currentSongLabel()` prefers the song's
+  // own title and falls back to the path, and both this pane and the window title read it, so they still
+  // cannot disagree with each other.
+  facts.title = QString::fromStdString(currentSongLabel());
+  if (facts.title.isEmpty()) facts.title = QFileInfo(songPath_).completeBaseName();
   facts.fileName = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
   facts.driverId = QString::fromStdString(driverId_);
   // THE DRIVER IN FORCE, which is a different fact from `driverId_` above: a ROM import stamps its
@@ -7197,6 +7209,9 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       return false;
     }
     seq_ = std::move(decoded.value);
+    // THE SONG'S OWN NAME, so the title bar and Song Info say which song is loaded rather than naming
+    // the ROM that happens to contain all of them.
+    songDisplayTitle_ = snesEntry.title;
     std::string playError;
     std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
     if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
