@@ -2331,6 +2331,20 @@ void MainWindow::buildUi() {
     if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
       const QList<int> sizes = verticalSplit_->sizes();
       if (sizes.size() >= 3) {
+        // ONLY A DRAG IS THE USER'S CHOICE. Everything else that emits `splitterMoved` is the app laying
+        // itself out: the first layout pass, every window resize, the redistribution a PLAYING transport
+        // causes, and the teardown on exit. Pixel floors could not separate those from a drag — measured
+        // during playback, `total 397 sizes 250 61 74` is a redistribution, and in a large window the same
+        // pane sits at its floor and records 5%, which is how `dividerPercent=25` kept turning into 5. The
+        // mouse button is the honest signal: a handle being dragged has the left button down, and nothing
+        // the app does to itself has.
+        if (!(QApplication::mouseButtons() & Qt::LeftButton)) {
+          if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
+            std::fprintf(stderr, "split: total %d sizes %d %d %d -> SKIP (no drag)\n",
+                         verticalSplit_->height(), sizes[0], sizes[1], sizes[2]);
+          }
+          return;
+        }
         // A TEARDOWN LAYOUT IS NOT A USER CHOICE, AND RECORDING ONE DESTROYS THE SETTING.
         //
         // The guard above was not enough. On exit the window tears the panes down — they collapse to zero
@@ -2345,7 +2359,19 @@ void MainWindow::buildUi() {
         // guard passed), which clamps to the 5% minimum just the same. A layout is only worth remembering if
         // every pane has the room this file gives it: the arrangement its own pixel floor, the rack its 74,
         // and the middle something at all.
-        if (sizes[0] < akseq::config::kMinArrangementHeightPx || sizes[1] <= 0 || sizes[2] < 74) return;
+        if (sizes[0] < akseq::config::kMinArrangementHeightPx || sizes[1] <= 0 || sizes[2] < 74) {
+          if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
+            std::fprintf(stderr, "split: total %d sizes %d %d %d -> SKIP FAILS THE FLOOR\n",
+                         verticalSplit_->height(), sizes[0], sizes[1], sizes[2]);
+          }
+          return;
+        }
+        if (qEnvironmentVariableIsSet("AKSEQ_SPLIT_TRACE")) {
+          std::fprintf(stderr, "split: total %d sizes %d %d %d -> RECORD %d%% / %d%%\n",
+                       verticalSplit_->height(), sizes[0], sizes[1], sizes[2],
+                       sizes[0] * 100 / verticalSplit_->height(),
+                       sizes[2] * 100 / verticalSplit_->height());
+        }
         const int total = verticalSplit_->height();
         storedDividerPercent_ = std::clamp(sizes[0] * 100 / total,
                                            akseq::config::kMinDividerPercent,
