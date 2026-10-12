@@ -2136,13 +2136,80 @@ is only *where the sample ends and loops*, not how it is encoded.
 > without checking whether the shorter copy was a prefix of the longer. It was, in every case. **The length
 > difference was real and the explanation was wrong** — the same failure shape as §5A.5.
 
-**[V] The bank is a global ROM bank of 65 distinct samples** spanning ROM `0x0446AC`–`0x05BF7E`, observed
-through 557 in-bank (song, slot) occurrences; 580 of 670 samples byte-matched into it, with 23 further
-short matches outside the bank flagged as spurious rather than counted. Usage is heavily skewed — 30
-samples are used by exactly one song, while five are used by 24 to 53 songs each.
+**[V] The bank is a global ROM bank spanning ROM `0x0446AC`–`0x05BF7E`, observed through 557 in-bank
+(song, slot) occurrences; 580 of 670 samples byte-matched into it, with 23 further short matches outside
+the bank flagged as spurious rather than counted. Usage is heavily skewed — 30 samples are used by exactly
+one song, while five are used by 24 to 53 songs each.**
 
-**[V] 664 of 670 samples are a whole number of 9-byte BRR blocks.** The 6 exceptions are all exactly 2189
+> **[V] CORRECTION: it is ~130 distinct samples, not 65.** Matching by the full loaded extent (below) gives
+> **130 distinct ROM runs**, and the 670 `(song, slot)` samples collapse onto them — **53 of the 130 are
+> shared by more than one song**. The original figure of 65 came from a probe that matched a **32-byte
+> window and took the FIRST hit**, which silently collapsed distinct regions into one. That is the same
+> failure shape as §5A.1's tiling audit: **a probe that stops at the first match cannot count distinct
+> things**, and it reports a smaller number with no visible error.
+
+**[V] And three quantities that were being conflated, which matters because they differ:**
+
+| quantity | what it is | why it is not the others |
+|---|---|---|
+| END-walk length | bytes to the BRR block that ends the **loop** | **can stop early** — song 101 slot 34 ends at block 895 while its `loop` field is at block 255 |
+| the `loop` field's delta | where the **looped tail** starts | a minority shape; equals the extent in only 99 of 603 |
+| **the LOADED EXTENT** | this slot's `start` → the **next present slot's** `start` | the resident slots tile exactly, and so do the per-song slots |
+
+**Conflating these is what made two independent probes disagree about the same slot (2295 bytes against
+2673).** The measured shapes: **382 of 603** per-song samples carry the `loop` field strictly **inside** the
+extent — an **attack one-shot followed by a looped tail**. **Zero** per-song samples have the field equal to
+`start`.
+
+> **[V] CORRECTION: "field == start means the whole sample loops" is the RESIDENT slots' shape, not the
+> per-song ones'.** Stated in §2.3 as though it were general. It is not: it fits slots 0–7 and does not fit
+> 32–41, which are the ones a song actually plays from.
+>
+> **[V] CORRECTION to §2.3's counts.** The figures there (978 of 1,221 strictly inside, 966 with a LOOP
+> flag) came from a walk that "stops at the FIRST END flag" — so they measure the **loop terminus**, not the
+> extent. **They are loop-shape statistics and must not be quoted as extent figures.** The §2.3 conclusion
+> that the field is a *loop address rather than a length* survives and is strengthened: the field's delta
+> equals the extent in only **99 of 603** samples, a minority, so it cannot be a length.
+
+\**[V] 664 of 670 samples are a whole number of 9-byte BRR blocks.** The 6 exceptions are all exactly 2189
 bytes = 243 blocks + 2, **unexplained and flagged as such** rather than rounded away.
+
+#### 6.1.1 `program == slot` — the mapping the import rests on, and there is no table
+
+**[V] An FF5 sequence's `$EA` program number IS the sample directory slot. No arithmetic, no mapping
+table.** Established two independent ways:
+
+* **From the driver.** The dispatcher at ARAM `$0588` decodes as `SBC A,#$D2 / ASL A / MOV Y,A /
+  MOV A,$182C+Y / PUSH A / MOV A,$182B+Y / PUSH A / … / MOV A,$1887+Y`, so handler **low** bytes are at
+  `$182B+2i` and **high** at `$182C+2i` (`i = opcode − $D2`). `$EA`'s handler is `$08F5`, whose first
+  instruction is `MOV $5D+X,A` — the operand is stored **unchanged** as this track's sample number. **No
+  arithmetic sits between operand and `SRCN`.**
+* **From the corpus, which is what actually settles it.** **704 `$EA` operands across 36 songs; 698 are in
+  an addressable slot and all 698 resolve to a LOADED sample (698/698); 697 of 704 are in 32–41.** If the
+  mapping were arbitrary, operands would land on empty slots — and **slots 8–31 are loaded in 0 of 67
+  songs.**
+
+**So the "32" is a property of the DATA, not of the arithmetic:** the game loads its per-song instruments
+into slots 32–41 and the sequence names those slots directly. **Every song populates exactly
+`{0..7} ∪ {32..41}`** in the 64-entry tables, and that set *is* the evidence for the offset.
+
+> **[V] And a self-correction worth keeping, because the failure mode is silent.** An earlier read of the
+> dispatch table used `low = base + 2i, high = base + 2i + 1`, which takes the **next** entry's low byte as
+> **this** entry's high byte. That produces a table with alternating valid and invalid rows and very nearly
+> shipped as *"the `$08F5` handler belongs to `$FB`"*. **The base is named by the code itself: `$182B`.**
+
+**[C] Two off-by-two items in the driver reference from the research round, both now corrected there:**
+
+* the per-track sample array is at **`dp $5C + 2t`**, not `$5D+X`. Measured: `$5C+t` reads
+  `0,4,8,12,16,20,24,28` while `$5D+2t` reads `33,34,34,34,34,34,34,34`. So the write is `MOV $5C+X,A`
+  with `X = track × 2`.
+* the handler-table base is **`$182B`/`$182C`**, not the pair previously written.
+
+**[V] And the tuning table's slot 4 is a real anomaly, not noise.** It reads `$0000` in **all 67** songs
+while its neighbours read `$A0E0`. It is **not averaged away**: `ff5TuningSemitones(0)` returns **unity**
+rather than `log2(0)`, the byte order is pinned (`$A0E0` = −2.264 semitones), and a test fails if a
+byte-order flip would produce +8.15. **The meaning of the `$0000` remains unexplained**, and the module
+carries it as such.
 
 ### 6.2 Song identity
 
