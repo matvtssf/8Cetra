@@ -287,6 +287,11 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
     // beside the octave register rather than read once. -1 means no program has been sent yet, and a note
     // before any program is left where the source put it.
     int currentProgram = -1;
+    // THE LAST LEVEL THIS TRACK WAS TOLD, so a repeat can be skipped. The driver's own files set a track's volume
+    // ONCE and bend expression a handful of times; this import emitted up to 150 control events on the busiest
+    // track (docs/11 44.8), which the user's question names exactly: *"is it the excessive volume commands that is
+    // causing the issue?"* A level equal to the one already in force says nothing, so it is not written.
+    int lastExpression = -1;
     // LEGATO, NOT SLUR — AND THE ONE TIME SLUR WAS RIGHT IS RECORDED HERE SO IT IS NOT RE-LEARNED.
     //
     // An earlier round opened every track with `0xCC SlurOn` so a note would sound its whole written
@@ -531,6 +536,15 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // times on the busiest track, which is why the pulses' volume played differently after export than in the
         // sequencer - the same events, a different contract. THIS IS NOT A TIMING FIX: 44.12 measured the file's
         // onsets as beat-locked, so the delay I once attributed to this was my own misreading of `first_active`.
+        // COALESCE REPEATS. Measured against the driver's own files (docs/11 44.8): they write `A3 Volume` once
+        // per track and `A8 Expression` a handful of times (1..6), while this import wrote a control event for
+        // every volume landing - 150 of them on FF2 Chocobo's busiest track. A NES volume macro is a sparse curve,
+        // so most of those repeats were noise: the driver had to read 150 events to reproduce 20-odd levels.
+        if (volume == lastExpression) {
+          ++tally.volumeRepeatsSkipped;
+          continue;
+        }
+        lastExpression = volume;
         track.events.push_back(
             controlEvent(kOpExpression, "Expression", at, volume, 1, static_cast<std::uint8_t>(volume)));
         ++tally.volumeEvents;
