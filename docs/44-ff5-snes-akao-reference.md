@@ -2591,9 +2591,27 @@ reached only the driver would leave the audition and the hardware playing differ
   at their `spuLoop` inside the copied SPU section, and **0 of 40** copied runs lost an END flag;
 * the audition WAVs agree: for the normal rows the rendered length is exactly `attack + 2 x loop`.
 
-**Still not claimed: that any of it is AUDIBLE.** The headless player starts no audio device for any game,
-FF4 included, so a rendered loop has not been heard here. The flags, the lengths and the addresses are
-measured; the sound is not.
+**CORRECTED 2026-10-12: the paragraph that stood here was WRONG, and it was wrong for several rounds.**
+It said the headless player starts no audio device for any game, FF4 included, so a rendered loop could not
+be heard here. **That was never tested and it is false.** Measured, with the same `akseq-qt.exe`:
+
+```
+--rom "FF5SNES/Final Fantasy V (Japan).sfc" --snes-song 0 --replace-bank --play --exit-after 5000
+  playing=1 tick=21/8448  1.19s/519.84s  bpm=23.08  loop=1/1
+  audio="WASAPI 48000 Hz stereo"  bank="FF5 sample bank (15 articulations)"
+
+--rom "FF4SNES/Final Fantasy IV (Japan).sfc" --snes-song 1 --replace-bank --play --exit-after 5000
+  playing=1 tick=58/3072  1.19s/61.68s   bpm=61.85  loop=1/1
+  audio="WASAPI 48000 Hz stereo"  bank="FF4 sample bank (22 articulations)"
+```
+
+A real WASAPI device opens, the transport advances, and the correct per-game bank is loaded. So FF5
+**playback through the application is verified**, which the previous text denied.
+
+**What is still NOT claimed, and the distinction matters:** that the sound is CORRECT. The transport runs,
+the bank loads and the note counts are measured; whether the timbre, the loop seam and the pitch match the
+cartridge has not been judged by ear, and the four clicking loops listed above are known to be imperfect.
+"Audio runs" is now evidence; "audio sounds right" is not.
 
 
 ### 7.3e The tempo scale is not the timer target -- measured

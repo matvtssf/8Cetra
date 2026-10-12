@@ -503,7 +503,12 @@ Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept {
 
 namespace {
 
-constexpr std::int32_t kEventBudget = 200000;
+// THE WALK'S EVENT BUDGET IS A SAFETY NET, and 200000 events was not one. Every note advances the clock by
+// its own length, so 200000 events is HOURS of invented music -- which is why a desynchronised track failed
+// on the FF7 header's size field instead of on the real fault, and why the user read the message as a memory
+// problem. A real FF5 track is hundreds to a few thousand events; the longest in this corpus walks 175. The
+// cap sits far above anything musical while keeping one lost track from manufacturing a 400 KB sequence.
+constexpr std::int32_t kEventBudget = 20000;
 constexpr int kMaxRevisits = 6;  // the reconciled loop model; see the file header
 
 struct WalkState {
@@ -623,6 +628,31 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
     while (events < kEventBudget) {
       ++events;
       const std::uint16_t pc = st.pc;
+
+      // THE WALK IS TRAPPED WHEN ITS OWN ADDRESS BECOMES IMPOSSIBLE, and this is the fix for the six songs
+      // that still ran away after the jump base was corrected.
+      //
+      // MEASURED, on songs 22, 24, 31, 38, 42 and 58: their tracks desynchronise and the walk's address
+      // ends at `0x0007` or `0x0014` -- THE ZERO PAGE, which holds the driver's working variables, not
+      // sequence data. Nothing stopped it there, so it went on interpreting variables as opcodes until
+      // `kEventBudget` (200,000 events) ran out. Every note advances `st.tick` by its own length, so the
+      // result was a sequence claiming HOURS of music: song 24 produced 199,980 notes and converted to
+      // 401,177 bytes, which is what the user saw as "the memory required is higher than what the memory
+      // allows".
+      //
+      // The trap is a FACT ABOUT THE HARDWARE, not a heuristic: the S-DSP's driver never executes sequence
+      // bytecode below $1B00, because that region is driver code, the I/O registers and the zero page. A
+      // track address there means the walk has lost the sequence, and continuing can only invent music. The
+      // bound is the same `inSongRegion` the jump filter already uses, applied where a desynchronised walk
+      // is actually caught rather than only where a jump is taken.
+      //
+      // Reported rather than silent: the track is marked, the count is incremented, and the diagnostics name
+      // it, so a song that stops early says why instead of looking like a short song.
+      if (!inSongRegion(pc)) {
+        track.stoppedOnUnresolvedJump = true;
+        song.unresolvedJumpCount += 1;
+        break;
+      }
       ++st.visits[pc];
       if (st.visits[pc] > kMaxRevisits) {
         track.loopsForever = true;
