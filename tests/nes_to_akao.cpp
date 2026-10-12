@@ -675,7 +675,7 @@ void mapperTests() {
     const WantTranspose want[] = {{NesVoiceIndex::Pulse12, 0},   {NesVoiceIndex::Pulse25, -12},
                                   {NesVoiceIndex::Pulse50, -12}, {NesVoiceIndex::Pulse75, -12},
                                   {NesVoiceIndex::Triangle, -24}, {NesVoiceIndex::Noise, 0},
-                                  {NesVoiceIndex::NoisePeriodic, 0}, {NesVoiceIndex::Kick, 0}};
+                                  {NesVoiceIndex::NoisePeriodic, 0}, {NesVoiceIndex::Kick, 24}};
     const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
         akseq::codec::nes::nesMapperRows("ff7");
     for (const WantTranspose& wantRow : want) {

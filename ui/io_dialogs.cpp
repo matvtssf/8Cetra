@@ -1303,11 +1303,21 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   // THE ROW'S TRANSPOSE APPLIES TO THE OUTPUT ONLY, which is the contract in the header: the source is not
   // retuned, so the input button keeps the pitch the input driver plays it at.
   int key = kPreviewKey;
+  // ...AND SO DO THE REVERB AND THE NOISE FLAG, for the same reason: the OUTPUT column is auditioning what the
+  // IMPORT will sound like, and the import now carries both. The user: *"can you make the reverb apply to the
+  // output preview sounds?"* and *"we also need to make the noise play when the preview plays if their noise
+  // checkboxes are enabled"*. The input column stays dry and unflagged — the source is not processed, which is
+  // the same rule the transpose follows.
+  int previewReverb = -1;
+  bool previewNoise = false;
   if (output) {
     const auto box = transpose_.find(snesId);
     if (box != transpose_.end() && box->second != nullptr) key += box->second->value();
     lastOutputProgram_ = program;
     lastOutputKey_ = key;
+    if (reverbBox_ != nullptr) previewReverb = reverbBox_->currentData().toInt();
+    const auto noise = noiseBoxes_.find(snesId);
+    previewNoise = noise != noiseBoxes_.end() && noise->second != nullptr && noise->second->isChecked();
   }
 
   // NOTHING TO RENDER. With no bank at all there is no articulation to name, and `playAuditionFromBank`
@@ -1319,7 +1329,7 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
     return;
   }
 
-  playback_->playAuditionFromBank(bank, image, program, key, 100);
+  playback_->playAuditionFromBank(bank, image, program, key, 100, previewReverb, previewNoise);
   ++previewCount_;
   previewPeak_ = playback_->auditionPeak();
   // WHICH BANK AND WHICH ARTICULATION ACTUALLY SOUNDED. A peak says a slot was not silent; it cannot say
@@ -1424,6 +1434,61 @@ void InstrumentMappingDialog::runPreviewDemo() {
   if (outputRow >= 0) {
     press(outputRow, true);
     stopPreview();
+  }
+
+  // ===================== THE OUTPUT COLUMN'S TWO FLAGS, MEASURED =====================
+  //
+  // The user asked for both on the OUTPUT audition — *"can you make the reverb apply to the output preview
+  // sounds?"* and *"we also need to make the noise play when the preview plays if their noise checkboxes are
+  // enabled"* — and both are claims about AUDIO, so each is A/B'd here through the real buttons rather than
+  // asserted: the same row, pressed twice, with the flag on and off, printing what each rendered.
+  const auto pressPeak = [&](int id, bool output) {
+    const auto& table = output ? outputPlay_ : inputPlay_;
+    const auto it = table.find(id);
+    if (it == table.end() || it->second == nullptr) return -1;
+    stopPreview();
+    const int before = previewPeak_;
+    startPreview(id, output, it->second);
+    stopPreview();
+    return previewPeak_ == before && previewCount_ == 0 ? -2 : previewPeak_;
+  };
+
+  // THE NOISE FLAG: a noise row's output, its checkbox on and then off.
+  int noiseRowForCheck = -1;
+  for (const auto& [rowId, box] : noiseBoxes_) {
+    if (box != nullptr) {
+      noiseRowForCheck = rowId;
+      break;
+    }
+  }
+  if (noiseRowForCheck >= 0) {
+    QCheckBox* box = noiseBoxes_[noiseRowForCheck];
+    const bool wasChecked = box->isChecked();
+    box->setChecked(true);
+    const int withNoise = pressPeak(noiseRowForCheck, true);
+    box->setChecked(false);
+    const int withoutNoise = pressPeak(noiseRowForCheck, true);
+    box->setChecked(wasChecked);  // leave the dialog as the user will see it
+    std::fprintf(stderr,
+                 "map preview flag check: noise row %d output peak with the box CHECKED=%d, UNCHECKED=%d -> %s\n",
+                 noiseRowForCheck, withNoise, withoutNoise,
+                 (withNoise != withoutNoise) ? "the checkbox changes the audio" : "NO EFFECT");
+  }
+
+  // THE REVERB: the first row's output, through preset 2 and then through None.
+  if (reverbBox_ != nullptr) {
+    const int wasIndex = reverbBox_->currentIndex();
+    const int presetTwo = reverbBox_->findData(2);
+    const int noneIndex = reverbBox_->findData(0);
+    reverbBox_->setCurrentIndex(presetTwo >= 0 ? presetTwo : 0);
+    const int withReverb = pressPeak(outputRow, true);
+    reverbBox_->setCurrentIndex(noneIndex >= 0 ? noneIndex : 0);
+    const int withoutReverb = pressPeak(outputRow, true);
+    reverbBox_->setCurrentIndex(wasIndex);
+    std::fprintf(stderr,
+                 "map preview flag check: output row %d peak with reverb(2)=%d, with none=%d -> %s\n", outputRow,
+                 withReverb, withoutReverb,
+                 (withReverb != withoutReverb) ? "the preset changes the audio" : "NO EFFECT");
   }
 }
 

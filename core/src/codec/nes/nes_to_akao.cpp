@@ -352,13 +352,27 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           // the driver 0x0800, one octave LOW (a 56 ms thump), and key 36 gives 0x1000, unity - the
           // 28 ms recording at its own rate, which is what the app plays.
           constexpr int kKickKey = kNesDrumPlayKey;
-          emitSpan(track.events, tick, span, kKickKey % 12, kKickKey, false, tally);
-          if (currentOctave != kKickKey / 12) {
+          // THE TRANSPOSE APPLIES HERE TOO, and this branch is why the kick looked untransposed after the
+          // table asked for +24: it emits its own octave and `continue`s, so the melodic path's transpose below
+          // never sees these notes. The key is a CARRIER key rather than a pitch, but the driver still
+          // transposes it (`table[key % 12] >> (6 - key / 12)`), which is exactly what the user's +24 is for.
+          int kickKey = kKickKey;
+          if (!options.transpose.empty() && currentProgram >= 0) {
+            const auto want = options.transpose.find(currentProgram);
+            if (want != options.transpose.end() && want->second != 0) {
+              const int moved = kickKey + want->second;
+              kickKey = std::clamp(moved, 0, 191);
+              if (kickKey != moved) ++tally.transposesClamped;
+              ++tally.transposedNotes;
+            }
+          }
+          emitSpan(track.events, tick, span, kickKey % 12, kickKey, false, tally);
+          if (currentOctave != kickKey / 12) {
             track.events.insert(track.events.end() - 1,
-                                controlEvent(kOpOctave, "Octave", tick, kKickKey / 12, 1,
-                                             static_cast<std::uint8_t>(kKickKey / 12)));
+                                controlEvent(kOpOctave, "Octave", tick, kickKey / 12, 1,
+                                             static_cast<std::uint8_t>(kickKey / 12)));
             ++tally.octaveChanges;
-            currentOctave = kKickKey / 12;
+            currentOctave = kickKey / 12;
           }
           tick += span;
           continue;

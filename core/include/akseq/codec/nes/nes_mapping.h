@@ -92,7 +92,7 @@ inline constexpr NesDefaultTarget kNesDefaultsFf7[] = {
     // (cnoise, a snare) is the user's to do, and the checkbox is what keeps the hardware's noise behaviour.
     {NesVoiceIndex::Noise, "noise", 0, "Sine Wave Mid", true, true, 0},
     {NesVoiceIndex::NoisePeriodic, "noise (periodic)", 0, "Sine Wave Mid", true, true, 0},
-    {NesVoiceIndex::Kick, "kick", 64, "kick", true, false, 0},  // the spec
+    {NesVoiceIndex::Kick, "kick", 64, "kick", true, false, 24},  // the spec, at the user's +24
 };
 
 // ===================== THE LOOKUP =====================

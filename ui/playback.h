@@ -213,9 +213,15 @@ class Playback {
   //
   // One slot, shared with `playAudition`: starting either stops the other, because a mapping preview and a
   // keyboard click are the same act on the same device.
+  //
+  // `reverbType` and `noiseFlag` make the audition sound like the IMPORT it is auditioning, which is the point
+  // of the output column: the user asked for both — *"can you make the reverb apply to the output preview
+  // sounds?"* and *"we also need to make the noise play when the preview plays if their noise checkboxes are
+  // enabled"*. -1 / false (the defaults, and what the input column and the keyboard pass) leave the note dry,
+  // because the source is not processed and the input column must keep sounding like the chip.
   void playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                             const std::vector<std::uint8_t>& image, int program, int key,
-                            int velocity = 100);
+                            int velocity = 100, int reverbType = -1, bool noiseFlag = false);
 
   // Audition a specific sample (articulation id) with the given ADSR fields.
   void playAuditionForSample(int sampleId, int key, int velocity,

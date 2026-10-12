@@ -2,6 +2,7 @@
 
 #include "akseq/audio/audio_output.h"
 #include "akseq/chip/spu_adsr.h"
+#include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
 #include "akseq/edit/effect_lanes.h"
 
 #include <algorithm>
@@ -140,7 +141,7 @@ void Playback::playAudition(int program, int key, int velocity) {
 
 void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                                     const std::vector<std::uint8_t>& image, int program, int key,
-                                    int velocity) {
+                                    int velocity, int reverbType, bool noiseFlag) {
   // THE BANK IS THE ONLY REQUIREMENT. It and the image are what make a click sound like the instrument
   // rather than like a tone, so without a bank there is nothing honest to render and silence is better than
   // a beep. A PLAYER is not required: the device renders the audition over silence when no song is loaded,
@@ -150,6 +151,16 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   if (output_ == nullptr) startAudio();
   if (key < 0 || key > 127) return;
   velocity = std::clamp(velocity, akseq::edit::NoteVelocities::kMin, akseq::edit::NoteVelocities::kMax);
+
+  // THE TWO FLAGS THE IMPORT CARRIES, resolved once, here, so the sequence below is built with them:
+  //
+  //   * the REVERB preset the caller chose, unless the app is bypassing reverb — auditioning through a reverb
+  //     the song will not have would be a lie about the import, which is the one thing this column exists to
+  //     prevent;
+  //   * the NOISE clock for the noise flag, from the same helper the converter uses, at the middle of the
+  //     2A03's sixteen period codes.
+  const int auditionNoiseClock = akseq::codec::nes::spuNoiseClockFor(8);
+  const int auditionReverb = reverbBypassed_ ? -1 : reverbType;
 
   // A ONE-NOTE SEQUENCE: select the program, then play the key. `0xA1` ProgramChange is the event the
   // Player's cue builder turns into CueKind::Program, and its operand IS the articulation index — so
@@ -170,9 +181,35 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   programEvent.operand = program & 0x7F;
   track.events.push_back(programEvent);
 
+  // THE NOISE FLAG, when the caller asked for it: the same two events the import emits for a noise row
+  // (`0xC4 NoiseOn` + `0xAC NoiseClock`), so what the user hears is what the imported song will play. The user:
+  // *"we also need to make the noise play when the preview plays if their noise checkboxes are enabled"*. The
+  // clock is the middle of the 2A03's sixteen period codes — the audition is one note at a fixed key and the
+  // row's own code belongs to the source note rather than to this audition, so a representative code is the
+  // honest choice and is named as one.
+  if (noiseFlag) {
+    akseq::codec::akao::Event noiseOn;
+    noiseOn.offset = 0;
+    noiseOn.opcode = 0xC4;
+    noiseOn.category = akseq::codec::akao::Category::Control;
+    noiseOn.mnemonic = "NoiseOn";
+    noiseOn.tick = 0;
+    track.events.push_back(noiseOn);
+
+    akseq::codec::akao::Event noiseClock;
+    noiseClock.offset = 0;
+    noiseClock.opcode = 0xAC;
+    noiseClock.operandBytes = 1;
+    noiseClock.raw[0] = static_cast<std::uint8_t>(auditionNoiseClock);
+    noiseClock.category = akseq::codec::akao::Category::Control;
+    noiseClock.mnemonic = "NoiseClock";
+    noiseClock.tick = 0;
+    noiseClock.operand = auditionNoiseClock;
+    track.events.push_back(noiseClock);
+  }
+
   akseq::codec::akao::Event note;
-  note.offset = 1;
-  // The Player reads the CATEGORY, the key and the duration, not the opcode byte — a note's pitch and its
+  note.offset = 1;  // The Player reads the CATEGORY, the key and the duration, not the opcode byte — a note's pitch and its
   // length are packed into one opcode in the real stream, and this event is built rather than decoded.
   //
   // THE DURATION IS LONGER THAN THE SLOT, on purpose: the keyboard's key-off is the RELEASE (see
@@ -195,7 +232,24 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   track.events.push_back(end);
   track.endTick = 800;
   track.reachedEnd = true;
+  // THE REVERB SWITCH, at the very front of the track exactly as the import places it: the preset lives in the
+  // sequence header (`reverbType`, set on the copy below) and `0xC2 ReverbOn` is what lets the track into it,
+  // so an audition needs BOTH or it plays dry while the header claims a preset. The user: *"can you make the
+  // reverb apply to the output preview sounds?"*
+  if (auditionReverb > 0) {
+    akseq::codec::akao::Event reverbOn;
+    reverbOn.offset = 0;
+    reverbOn.opcode = 0xC2;
+    reverbOn.category = akseq::codec::akao::Category::Control;
+    reverbOn.mnemonic = "ReverbOn";
+    reverbOn.tick = 0;
+    track.events.insert(track.events.begin(), reverbOn);
+  }
   one.tracks.push_back(std::move(track));
+  // The PRESET half, in the header of the sequence the auditioner is built from: `0xC2 ReverbOn` above lets the
+  // track into the reverb, and this halfword is which reverb that is. Set on `one` before the velocity pass
+  // copies it, so an audition with a non-default velocity cannot lose it.
+  if (auditionReverb > 0) one.reverbType = static_cast<std::uint16_t>(auditionReverb);
 
   // THE VELOCITY IS APPLIED THE WAY THE VELOCITY LANE APPLIES IT, through the one function that owns that
   // arithmetic, so a key clicked quietly sounds the same as a note dragged quiet in the lane. The sequence
