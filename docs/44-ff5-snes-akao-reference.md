@@ -687,25 +687,42 @@ rescue the finding, because `$CF`/`$D0` are written **only** by the prescan that
 > held-note / legato behaviour IS expressible in FF5 without any slur opcode.** That much is established
 > from the bytes, whatever the range is called.
 >
-> **[V] And the tie mechanism fires in real playback — measured live, which is the first hard evidence
-> about ties this round has produced.** A live capture of the running driver shows `dp $CF`, the tie
-> bitmap, **changing during playback**:
+> **[V] And the tie mechanism fires in real playback, but the window does NOT demonstrate a tie — a
+> negative result, recorded as one.** A live capture shows `dp $CF`, the tie bitmap, **changing during
+> playback**:
 >
 > ```
 > dp $CF : min 0, max 4, distinct [0, 4], first change at FRAME 2945
 >          2 transitions: (2945, 0 -> 4), (3091, 4 -> 0)
 > ```
 >
-> **`$04` is bit 2 — voice 2 — held set for 146 frames (≈2.4 s).** In the snapshots `dp $CF` reads `$00`,
-> which is why a dump-time value could never classify anything, and that limitation was flagged before this
-> measurement existed. **So the gate is not vestigial: it is set and cleared during a real song.** What
-> remains to close Q-14 is correlating that window against voice 2's key events in the same trace — which is
-> pure analysis of data already on disk, not another emulator run.
+> **`$04` is bit 2 — voice 2 — held set for 146 frames (≈2.4 s).** So the gate is not vestigial: it is set
+> and cleared during a real song, where the snapshots' `dp $CF = $00` could never have shown it. **But the
+> prediction failed on its decisive clause:**
+
+| prediction for the `$CF` window | result |
+|---|---|
+| no `KOFF` on voice 2 | **holds** — 0 |
+| no `KON` on voice 2 | **holds** — 0 |
+| volume constant while sounding | **holds** — `(8,4)` in 72/72 samples |
+| **the voice still sounding** | **FAILS — `ENDX` bit 2 is RAISED in 67 of the 72 samples** |
+
+> **Voice 2's sample data had already ended, and its last `KOFF` was at frame 2845 — 100 frames *before*
+> `$CF` was set.** There was no held note for the bit to sustain. A counterexample hunt found **0 cases** of
+> a voice keying while its `$CF` bit was set, so the tie reading is neither confirmed nor refuted.
+>
+> **Q-14 therefore remains OPEN and now LEANS AGAINST the tie reading.** Three readings the data cannot
+> separate, stated rather than resolved: (1) `$CF` prepares the *next* note rather than holding the current
+> one, so the earlier `KOFF` is irrelevant; (2) `$CF` is not the tie bitmap at all — the gate at `$0346`
+> tests it, but this song may use it for something else; (3) a voice whose sample has already ended cannot be
+> tied in any meaningful sense, so the window is uninformative by construction. **What would decide it is the
+> driver's note-on/note-off REQUEST stream** — writes to `dp $BD`/`$BF` correlated with `$CF` — not the
+> resulting DSP state.
 >
 > Also moving live in the same trace: `dp $BD` (KOFF shadow) takes `[0,1,2,4,5,8,243]`, `dp $BF` (voice
 > bits) uses **all eight bits**, `dp $BC` takes `[0,1,2,4,8,10,12]`, `dp $EA` 1–7. **And `dp $EB` stayed
 > `$FF` for all 1,800 samples while music played** — so the `$028C`–`$0291` loop gated on `dp $EB` is **not**
-> a parked path; the driver passes through it while playing.
+> a parked path in a *playing* run.
 
 **What is NOT established is what to call that range.** Under the `noteIndex = opcode / 15` law (§3.2), `$B4`–`$C2` is noteIndex
 > **12**. docs/24 §3 records FF4's noteIndex 12 as the **REST** and 13 as the **TIE**, so the naive
@@ -1420,21 +1437,27 @@ value across all 68 songs and all 8 voices** — which is the *persistence* argu
 the enumeration was: if the note path wrote GAIN per note, the registers would vary. **The envelope is ADSR,
 not GAIN**, and the per-instrument envelope comes from `$EB`–`$EF` and the `$1A80` table.
 
-**One caveat, and it is now sharper than it was when this section was first written.** The S-DSP uses
-`GAIN` only when ADSR1 bit 7 is **0**, and the driver forces that bit **1** at `$092A` for every program. So
-the `$A0` is **written and then ignored** — the voice is in ADSR mode. This document therefore claims the
-`$A0` is **written**, which is the structural fact, and **explicitly does not claim it is audible.**
+**One caveat, and it is now SETTLED rather than open.** The S-DSP uses `GAIN` only when ADSR1 bit 7 is
+**0**, and the driver forces that bit **1** at `$092A` for every program. So the `$A0` is **written and then
+ignored** — the voice is in **ADSR mode**.
 
-> **A hardware trace appears to disagree, and the disagreement is recorded rather than resolved.**
-> A live capture of the running driver shows every note-on with `GAIN = $A0`, `ADSR1 = $FF`, `ADSR2 = $F2`
-> (41 of 41 events), and its author reads that as "the voices run in GAIN mode, so the GAIN refutation is
-> confirmed on hardware". **That reading conflicts with the driver forcing ADSR1 bit 7 to 1**, which selects
-> ADSR mode and makes GAIN inert. One of the two readings is wrong and this document does not know which:
-> the possibilities are that the chip's mode bit behaves differently from the datasheet, that `$092A`'s
-> `OR A,#$80` does not reach the register on the real path, or that the trace's author is reading a
-> written-but-inert byte as an active one. **What is certain is the byte value and the write count, and
-> both are consistent across two independent routes** — the driver's per-voice `$0242` loop and the
-> emulator's note-on trace. **[?] Q-21.**
+> **[V] And that was decided empirically, not from the datasheet.** A hardware trace was read first as
+> "the voices run in GAIN mode, so the GAIN finding is confirmed on hardware" — and that reading was
+> **withdrawn after challenge**, because the same trace showed `ADSR1 = $FF`. The question was then settled
+> from data already on disk: **a fixed-gain setting would hold `ENVX` flat, and what is observed is a smooth
+> multi-frame decay** —
+>
+> | voice | longest monotonic `ENVX` fall | slope |
+> |---|---|---|
+> | V0 | 57 frames (125 → 44) | 1.42 /frame |
+> | V1 | 26 frames (121 → 0) | 4.65 /frame |
+> | V2 | 26 frames (121 → 0) | 4.65 /frame |
+> | V3 | 51 frames (125 → 27) | 1.92 /frame |
+>
+> **That is an ADSR envelope running.** `ADSR1` bit 7 is set in every voice of every file sampled
+> (218: `FA,FF,FA,FA,F6,F6,F6,F6`; 129, 103 and 101: `$FF` ×8), with `GAIN = $A0` on all eight voices
+> throughout. **So: `GAIN` is written exactly once at boot, is inert, and the envelope is ADSR** — which is
+> the original conclusion, now reached by a route that can fail. Q-21 is closed.
 
 **[V] The per-instrument ADSR record is exactly 2 bytes, with no GAIN byte:**
 
@@ -2181,13 +2204,13 @@ what stops the next round re-opening it.
 | Q-9 | Is the sequence ROM-resident or copied to ARAM? | **ANSWERED** — copied, one chunk per song, all eight pointers implying a single base. §2.4. |
 | Q-10 | **Does `durIndex` order the duration ladder by length?** FF5's ladder ascends at 64→72 and 32→36, so it is not monotone. | **OPEN, and the alternatives are now dead.** The two ladders genuinely differ (confirmed from 67 FF4 snapshots), and the index structure is identical, so the non-monotonicity is in the **data**, not the indexing. Remaining hypothesis: either the composer used a deliberately reordered ladder, or the classes do not mean duration at all. **One trace of a note's tick span against `$192F[op % 15]`** settles it. §3.1. |
 | Q-11 | **Do the Silent Beyond string tracks use ties?** | **PARTLY ANSWERED.** Their raw windows contain 36–53 bytes in the `$B4`–`$C2` range each, but a raw byte count is an upper bound, not a census. Their *ending* is the `$D6` phrase, not a tie. What is missing is a width-aware walk of those four tracks. §4.1. |
-| Q-14 | **Is noteIndex 12 the tie or the rest in FF5?** | **WORKING CONCLUSION: the tie** (V3 inverted FF4's assignment), because the alternative would mean notes never release across every rest — see §4.1 argument 2. `[?]` pending one trace: whether a `$B4`–`$C2` byte produces a sustained sound or silence on a voice. This single measurement closes it, and it is a task-2/task-10 deliverable. |
+| Q-14 | **Is noteIndex 12 the tie or the rest in FF5?** | **OPEN, and now LEANING AGAINST the tie reading.** The `$CF` gate fires live (bit 2 held 146 frames), but voice 2's `ENDX` bit was raised for 67 of those 72 samples and its last `KOFF` was 100 frames *before* the bitmap was set — there was no held note to sustain. 0 counterexamples of a voice keying while its bit was set. **What decides it is the note-on/note-off REQUEST stream** (`dp $BD`/`$BF` correlated with `$CF`), not the resulting DSP state. §4.1. |
 | Q-15 | ~~What writes the live `EON` (`$4D`) value?~~ **ANSWERED** — the per-voice register loader loop at `$0293`–`$02A1`, which copies `mem[dp $C5]` into DSP `$4D`. Confirmed by `DSP $4D == dp $C5` in **68/68** snapshots, with 8 of 8 predictions holding. §5.2. | — |
 | Q-16 | **The remaining 108 failed tracks** (of 536) in the corrected census. | **OPEN.** The narrow next step: diff the walk's operand widths against the authoritative table at `$1887`, then run one failing track (101 track 0 from `$1C29`) through the interpreter and show where the static walk and the driver diverge. |
 | Q-17 | **Where does `FA 35 19` actually land?** The operand is relative (`ADDW YA,$06` at `$09A1`), but `dp $06`/`$07` is a **runtime** quantity written by the driver itself (`$0E54`/`$0E59`/`$0E61`, `$15DA`), so the snapshot's stored value need not be the one in force at that moment. | **OPEN, one measurement.** Read `dp $06`/`$07` at the moment the event executes — a trace, or the interpreter with a watch on `dp $06`. Determines whether the end of songs 217/218/219/220 reaches the shared phrase at `$195E`, and therefore whether an octave glide is present. §4.1. |
 | Q-19 | **What is the main CPU's own driver doing during those 28 ms?** The main CPU streams commands to the SPC through ports `$2140`–`$2143`; knowing the call sites in the main program would explain why the `.spc` set was dumped where it was. | **OPEN, and genuinely outside this round's fixtures** — it requires disassembling the main program in `Final Fantasy V (Japan).sfc`, which is a different task from reverse-engineering the sound driver. Named so a future round can decide whether it is worth it. |
-| Q-20 | **Is there a mid-playback `.spc` on this machine?** | **PARTLY ANSWERED.** The `.spc` path *does* run the driver in the emulator — 41 note-ons, 46 changing ARAM pages — while the ROM path boots to an uninitialised DSP. But **not every file runs**: `129 What?` gives zero KON and zero KOFF with all eight pitch registers constant for a full minute, and all 68 headers are byte-identical on every timer-relevant field, so the difference is in the **ARAM image or driver state**. That comparison is the best remaining lead and it may explain the interpreter's halt too. §5.1. |
-| Q-21 | **Is the boot-time `GAIN = $A0` active or inert?** The live trace shows `GAIN = $A0` with `ADSR1 = $FF` on all 41 note-ons; the datasheet says `GAIN` applies only when ADSR1 bit 7 is **0**, and the driver forces that bit **1**. | **OPEN, and recorded as a disagreement rather than resolved.** Three readings: the chip's mode bit differs from the datasheet; `$092A`'s `OR A,#$80` does not reach the register on the real path; or the byte is inert and being read as active. **A decisive test: does a voice's `ENVX` decay at a rate consistent with `ADSR2` (ADSR mode, `$A0` inert) or stay flat (GAIN mode)?** The trace already contains `ENVX`. §5.3. |
+| Q-20 | **Is there a mid-playback `.spc` on this machine?** | **PARTLY ANSWERED, and the remaining difference is characterised but NOT explained.** The `.spc` path *does* run the driver in the emulator — 41 note-ons, 46 changing ARAM pages — while the ROM path boots to an uninitialised DSP. But **not every file runs:** `129 What?` changes **5,556 bytes of its own ARAM** (so the driver *is* executing) yet every DSP value is frozen — `KON` distinct `[0]`, `KOFF` `[0]`, `ENDX` a single value `$EF`. All 68 headers are byte-identical on every timer-relevant field, and the driver itself differs by only 55 of 6,656 bytes between the two files, so **the difference is in song data and state**. The concrete lead: **What?'s eight track pointers span only `$1C25`–`$1D62` (~320 bytes) against Silent Beyond's `$1C2F`–`$235A` (~1,830 bytes)** — six times more compact — but **no pointer is degenerate** (all targets hold non-zero bytes, none null or out of range), so the compression is **a hypothesis, not the cause**. §5.1. |
+| Q-21 | ~~Is the boot-time `GAIN = $A0` active or inert?~~ **ANSWERED — inert; ADSR mode is active.** `ADSR1` bit 7 is set on every voice of every file sampled, and `ENVX` shows a smooth multi-frame decay (121 → 0 over 26 frames on V1/V2) where a fixed-gain setting would hold it flat. A hardware reading of "GAIN mode" was withdrawn after challenge. §5.3. | — |
 | Q-22 | **Why does the change region for echo stop 44 pages in, where `EDL = $05` implies 81?** | **OPEN.** Most likely benign — 3.6 s may be too short for the ring to wrap that far — but that is a hypothesis. A longer capture on a sustained-echo song would show whether the region grows past `$EE00`. §5.1. |
 | Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** It is byte-identical in 217/218/219/220 and absent in 221. | **OPEN.** Same measurement as Q-17. Its last two commands are `D2 FA` (volume) and then `D4 82` (pan), so it is a short scripted outro rather than a jump into a phrase. §4.1. |
 | Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
