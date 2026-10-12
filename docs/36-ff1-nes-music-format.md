@@ -161,6 +161,26 @@ does not restart at a rest either (§4). So a rest between two square notes **ex
 its current envelope position — audibly the same idea as a tie — but it is a property of the rest, not a
 command, not per-note, and it can never change pitch. docs/38 §7 has the three-engine answer.
 
+**How much of the music this actually affects** (measured over the NSF's 24 tracks,
+`scratch/verify/ff1_env_census.py`, which walks every stream with the same rules as the decoder):
+
+* The envelope position caps at `$1F` and **the 32nd entry is sustained forever**, so a square goes
+  silent only if that entry is `$00`. Exactly **six of the sixteen patterns end at `$00`** — `$E0`–`$E3`
+  (the decays) and `$EC`/`$ED` (decay with tremolo). The other ten end between `$01` and `$0F`; `$E4`
+  ends at `$0F`, full volume.
+* **20 of the 24 tracks select at least one square pattern with a non-zero tail** (most often `$EE`,
+  tail `$0B`). For those, a rest does not silence the square: the previous pitch keeps sounding and its
+  envelope keeps stepping through the rest, tremolo and all.
+* The song data shows the composers knew it. The triangle — the only channel a rest *can* silence —
+  carries **1,677 rests against 3,064 notes** (one rest per 1.8 notes), while the squares carry
+  **1,276 rests against 6,839 notes** (one per 5.4). Rests are the triangle's tool.
+
+**Open, and not modelled by the converter.** `nes_hub.cpp` emits an AKAO `Rest` for `$C0`–`$CF` on
+every channel and ends the sounding note at its written span, so on conversion a square rest becomes
+silence where the hardware holds the tone. That is the 20 tracks above. The faithful representation is a
+**hold** — the note carries on at its pitch while the envelope runs on — which is a conversion decision
+with fixture and pinned-digest consequences, so it is recorded here rather than changed in passing.
+
 ---
 
 ## 3. Timing
