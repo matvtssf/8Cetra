@@ -50,15 +50,51 @@ int main() {
   Check(driverById("ff5") != nullptr, "FF5 is on the list");
   Check(driverById("ff6") != nullptr, "FF6 is on the list");
 
-  // EXACTLY ONE driver is playable, and it is the default. Two "current" drivers would be a lie about
-  // what the build can open; none would leave the New Song dialog with nothing to offer.
+  // TWO DRIVERS ARE NOW PLAYABLE, AND THAT IS A CORRECTION RATHER THAN A RELAXATION. FF4 has been
+  // implemented end to end for several rounds — `akao_snes_v1.cpp` decodes the `.spc` and the ROM, the
+  // mapping modal has its own transpose column and two audition columns, and `--selftest-snes-modal`
+  // exists — while this test asserted it was `Future`. The check was enforcing a LIE about the build:
+  // the SNES card in the Open modal really does open an FF4 ROM, and the driver list really did say
+  // "not supported" about it. So the count is 2 (ff7 and ff4) and each is asserted BY NAME below, because
+  // a bare count is satisfied by the wrong pair.
   int currentCount = 0;
   for (const MusicSystemDriver& driver : drivers()) {
     if (driver.status == DriverStatus::Current) ++currentCount;
   }
-  Check(currentCount == 1, "exactly one driver is marked Current");
+  Check(currentCount == 2, "two drivers are marked Current: FF7 and FF4");
+  Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
+  Check(driverById("ff4")->status == DriverStatus::Current,
+        "FF4 is Current, because this build really does open FF4 music");
+  // AND THE STATUS MUST NOT RUN AHEAD OF THE CODE. FF5 is the case that would: its reference document
+  // (docs/44) is complete and evidence-tagged, which makes it TEMPTING to flip to Current, but a user
+  // still cannot open an FF5 song. `Current` means "this build plays it", so it stays Future until the
+  // import lands — the exact mistake, in the opposite direction, that FF4 was sitting in.
+  Check(driverById("ff5")->status == DriverStatus::Future,
+        "FF5 is Future: the reference exists, the import does not");
+  Check(driverById("ff6")->status == DriverStatus::Future, "FF6 is Future");
   Check(defaultDriver().status == DriverStatus::Current, "the default driver is the Current one");
   Check(defaultDriver().id == kDefaultDriverId, "defaultDriver() resolves kDefaultDriverId");
+
+  // A `Current` DRIVER MUST CARRY A REAL HARDWARE BUDGET, which is what stops the status from being a
+  // label with nothing behind it. `aramBytes == 0` means "not yet established" and is only honest on a
+  // placeholder, so every Current entry has to name the memory it actually plays from.
+  {
+    bool everyCurrentNamesItsMemory = true;
+    for (const MusicSystemDriver& driver : drivers()) {
+      if (driver.status == DriverStatus::Current && driver.budget.aramBytes == 0) {
+        everyCurrentNamesItsMemory = false;
+      }
+    }
+    Check(everyCurrentNamesItsMemory, "every Current driver names a real ARAM budget");
+    Check(driverById("ff4")->budget.aramBytes == 64u * 1024u,
+          "FF4's budget is the SPC700's 64 KiB, not a PlayStation figure");
+    Check(driverById("ff5")->budget.aramBytes == 64u * 1024u,
+          "FF5's budget is the SPC700's 64 KiB");
+    Check(driverById("ff5")->budget.channels == 8,
+          "FF5 outputs on all eight SPC voices (docs/44 section 2.1: dp $BF uses all eight bits)");
+    Check(driverById("ff5")->budget.maxTracks == 8,
+          "FF5's track ceiling is eight, because the song header is eight pointers and nothing more");
+  }
 
   // ---- THE ARAM PANE'S CHIP LABEL: EXACTLY TWO, AND THE RUNNING ONE WINS ---------------------------
   //
@@ -84,13 +120,16 @@ int main() {
     // inventing a third word.
     Check(onlyTheTwo, "every driver's chip label is one of exactly two strings");
     Check(labelCount == 3, "the three PlayStation drivers take the PSX label");
-    // AND WHAT A SESSION ACTUALLY SHOWS. Every driver this build plays is `Current`, and only ff7 is:
-    // so an FF4 import - whose `driverId_` is stamped "ff4" for provenance - still draws PlayStation
-    // numbers and must therefore say PSX.
-    Check(driverById("ff4")->status == DriverStatus::Future,
-          "the SNES drivers are Future, so the running driver is ff7");
+    // AND WHAT A SESSION ACTUALLY SHOWS. The SNES card in the Open modal imports an FF4 song and stamps
+    // `driverId_ = "ff4"` for PROVENANCE, but the song PLAYS through the FF7 engine, so the pane must draw
+    // PlayStation numbers and say PSX. That is the whole point of the user's complaint quoted above: the
+    // label names the budget being drawn, which is the RUNNING driver's, not the console the song came
+    // from. FF4's own `Current` status does not change this — being able to import FF4 music and being
+    // able to play it on FF4's own engine are different facts, and only the first is true here.
     Check(std::string(driverChipLabel(defaultDriver())) == "PSX",
           "the running driver's label is PSX, whatever game the song came from");
+    Check(std::string(driverChipLabel(*driverById("ff4"))) == "SNES/SFC",
+          "FF4's own budget is a SNES budget even though this build does not play on it");
   }
 
   // ONE STATE FOR "NOT YET", NOT TWO. These assertions used to require `Todo` for FF1/FF2/FF3, on the
@@ -105,7 +144,8 @@ int main() {
   Check(driverById("ff1")->status == DriverStatus::Future, "FF1 is Future, not Todo");
   Check(driverById("ff2")->status == DriverStatus::Future, "FF2 is Future, not Todo");
   Check(driverById("ff3")->status == DriverStatus::Future, "FF3 is Future, not Todo");
-  Check(driverById("ff4")->status == DriverStatus::Future, "FF4 is Future");
+  Check(driverById("ff4")->status == DriverStatus::Current,
+        "FF4 is Current, not Future: this build really does open FF4 music");
   Check(driverById("ff5")->status == DriverStatus::Future, "FF5 is Future");
   Check(driverById("ff6")->status == DriverStatus::Future, "FF6 is Future");
   int todoCount = 0;
