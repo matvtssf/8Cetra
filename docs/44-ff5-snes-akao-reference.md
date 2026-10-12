@@ -2441,7 +2441,6 @@ at all. **Keeping a claim on this list is what gives it a chance to be attacked*
   quoted here was taken with one launch and one load.
 
 ### 7.3 The three claims this document most wants checked next
-
 1. **Q-10** — the duration ladder's ordering. It sits under every note length in the census, and the two
    alternatives are now reduced to one live hypothesis.
 2. **Q-14** — noteIndex 12 as tie versus rest. The working conclusion rests on an argument (the alternative
@@ -2452,6 +2451,57 @@ All three, plus task-4 in full, need **one executing driver** — the SPC700 int
 `scratch/ff5/trace/`. That is the single blocking dependency of the whole round, and it is why the
 interpreter's own self-check (asserting the driver's loader-loop predictions, which hold in 66–68 of 68 real
 snapshots) matters more than any individual measurement it would produce.
+
+### 7.3b What the decoder actually covers, measured over the corpus
+
+Added 2026-10-12, after four separate FALSE ALARMS were all traced to the same cause: asserting on a
+narrower input or output than the feature under test. Each is recorded because the numbers are the
+ground truth and the mistakes are the reason to state them.
+
+**The decoder's real coverage, all 67 snapshots:** 17,156 events and **45 distinct opcodes**. Opcode
+counts for the ranges this document discusses: `$D2` 1804, `$D3` 104, `$D4` 688, `$D5` 102, `$D6` 617,
+`$D7` 111, `$D8` 7, `$D9` 14, `$DA` 17, `$DB` 17, `$DC` 45, `$DD` 71, `$DE` 52, `$DF` 33, `$E0` 22,
+`$E1` 27, `$E2` 200, `$E3` 128, `$E4` 845, `$E5` 4039, `$E6` 3995, `$E7` 3, `$E8` 7, `$E9` 11, `$EA` 776,
+`$EB` 91, `$EC` 22, `$ED` 47, `$EE` 137, `$EF` 44, `$F0` 526, `$F1` 1654, `$F2` 125, `$F3` 177, `$F4` 23,
+`$F5` 1, `$F7` 3, `$F8` 2, `$F9` 52. **52 of the 67 songs carry at least one ADSR-family event**
+(`$E9`–`$EE`), and all 67 contain ADSR-family BYTES.
+
+**A per-song opcode census is NOT a corpus fact.** "119 The Fierce Battle" decodes only EIGHT opcodes
+(`$D2 $D3 $E4 $E5 $E6 $F0 $F1 $FA`) and zero ADSR — it simply does not use ADSR. A conclusion drawn
+from it ("the converter's ADSR mapping is dead code") was false, and measuring the corpus refuted it.
+**Check the input before reading a zero as a defect.**
+
+**The converter emits FOUR envelope opcodes, not one:** `0xAD` (attack rate, from `$EB`), `0xB0`
+(decay+sustain, from `$EC` merged with `$ED`), `0xB1` (sustain rate, from `$EE`), `0xB3` (reset, from
+`$EF`). A check looking only for `0xB0` reports zero on a song that converts ADSR perfectly well through
+`$EE`/`$EF`. `$ED` legitimately emits nothing when no `$EC` preceded it on the track — that is the
+documented merge, not a loss.
+
+**What the ROM path can and cannot do, measured.** The SPC700 driver executes inside ARAM and **cannot
+read the cartridge**, so what plays a song is an ARAM state the SNES main CPU assembles. Consequences,
+each measured rather than assumed:
+
+* FF5's ROM holds **no song table** in any form tested at BOTH byte alignments: not the 67 known song
+  offsets as 16-bit values; not an ordered table satisfying `stored[k] − offset[k] == constant`; not a
+  dense run; not SNES CPU-address forms (bank:address, LoROM, HiROM, flat 24-bit); and no title string
+  table — none of the English titles appear at all.
+* Reading song bytes straight from the ROM decodes **20 of 67** correctly. The rest run away at note
+  counts in the hundreds of thousands.
+* **Ruled out as causes by experiment:** the driver workspace `$0100–$01FF` (splicing a snapshot's in
+  changed the count by zero), the zero page (per-song zero pages changed nothing), and capture
+  truncation (every failing song's pointers land inside the copied region).
+* **The real requirement:** the decoder needs ARAM content up to about `$FF00` — 58,288 bytes per song,
+  not the ~3 KB the song data occupies; copying the snapshot's region from `$1B00` reproduces the exact
+  note count while any PREFIX of it does not.
+* **So a table of ARAM states is not viable:** 3.7 MB raw for the per-song regions, and zlib reaches only
+  2.35 MB, comparable to the 4.3 MB of `.spc` files themselves.
+
+**Playback is UNVERIFIED and the harness cannot verify it.** `--play` leaves `playing=0` and reports
+`audio="silent: no bank"` for an FF5 `.spc` — and for the established **FF4** `.spc` on the same run,
+identically. So the player is not started in the headless harness for either game, and no conclusion about
+FF5 audibility can be drawn from it. What IS verified is that an FF5 song loads and yields a complete
+transport model (17,840 ticks, 8 tracks, 1,343 MML spans, a tempo) through the same `playback_.load` call
+the FF4 path uses.
 
 ### 7.4 The reproducibility probes
 
