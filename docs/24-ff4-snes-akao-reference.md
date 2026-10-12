@@ -1662,4 +1662,20 @@ not redundant in general: the bank's names come from the import's sample data wh
 reconciled vocabulary (`instruments.json` records a second, descriptive vocabulary in
 `FF4SNES/audition/names.json` that this file's note says the audio contradicts).
 
+### The rule, in the user's words (2026-10-11)
+
+Two statements, one rule, and they are what the code implements:
+
+* *"it's like the FF1/2/3. Any time an import replaces a soundbank, it should adopt its instrument
+  manifest."*
+* *"any time an import MAPS to the current driver, the instrument manifest should stick with the output
+  driver."*
+
+So the manifest follows **which bank is loaded**, not which ROM the song came from: Replace hands the Player
+the FF4 bank and the FF4 vocabulary is adopted (the FF1/2/3 behaviour, where the NES bank carries
+pulse12 / pulse25 / triangle / noise0 / kick and `--selftest-nes-import` checks exactly that); Map leaves the
+FF7 bank in place and the FF7 catalogue names the rows, because the FF7 programs are what is sounding.
+`bankWasOverridden()` is that switch, and it is the only thing the FF4 manifest lookup is gated on.
+
+
 
