@@ -5476,6 +5476,19 @@ including the row COUNT (a 13-entry list left over from a 13-track song is exact
 like). It passes. If the user still sees FF7 names, the missing ingredient is the pane or the state, not the
 code path this check drives — a screenshot from that session is what would settle it.
 
+**The surfaces, enumerated rather than sampled.** Only two places in the shell can display a per-item
+instrument name: the arrangement's track rows (`pushTrackInstrumentNames` → `ArrangementView`) and the
+Instrument panel's list/Name field (`InstrumentPanel`, bank name first, model label as fallback). Both were
+read at full resolution and both name the NES bank. Everything else that looks like it might — the
+transport's instrument readout (`updateInstrumentReadout`, which prints "ch N   M notes"), the piano roll,
+the effect rack — carries no instrument name at all. That is why the search ended here.
+
+**What was NOT done.** The check has not been falsified by deliberately breaking the name path (making
+`pushTrackInstrumentNames` ignore the bank) and watching it fail. That is the one piece of the discipline
+missing for item 1, and it is recorded rather than glossed: the behaviour was verified five ways on the
+shipped binaries, but "the check would catch it" is an argument from its construction, not a measurement.
+
+
 ### 21.2 The loop: the ROM says the DECODER is right and the PLAYER is the problem
 
 `scratch/nes/ff2_song3_walk.py` walks FF2's own bank for one song and prints its control flow. **It must be
