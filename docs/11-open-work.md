@@ -5982,3 +5982,35 @@ NEXT PROBE, concrete: run the APU sampler (scratch/nes/apu_trace.py) against a c
 psf-side trace of the same song, align on the FIRST note of each channel and print the per-note error series for
 ten seconds. A flat series means the export matches the hardware and the "desync" is the source's own phrasing; a
 ramp means a tempo/tick law, and the frame where it starts names the event.
+
+### 44.11 THE HARDWARE TRACE IS BLOCKED ON INPUT, AND WHAT THAT LEAVES ANSWERABLE
+
+Tried all three fixtures with the silent-console test first (400 frames each, the whole APU register file, every
+change counted):
+
+    FF1 (USA)            changes: NONE
+    FF2 (USA prototype)  changes: NONE
+    FF3 (Japan)          changes: NONE
+
+So every title screen in the fixture set is silent and the console has to be DRIVEN into the game before any
+music exists. The MCP has set_input, but its parameter schema is not documented in the launcher (the same gap
+that made step_frame a guess, 44), and reaching gameplay in these games is a new-game flow - names, classes,
+party - not one Start press. That is the blocker, and it is a blocker on AUTOMATION, not on the sampler: the
+sampler itself is proven (it steps frames, reads the registers over one pipelined connection and writes a JSON
+trace).
+
+WHAT REMAINS ANSWERABLE WITHOUT THE HARDWARE, and it is most of the question. The two-oracle comparison was
+asked for to find whether the *export* drifts. That can be split:
+
+  * ENCODER FIDELITY - does the file contain the model's notes, at the model's ticks? 44.10 answers the counts
+    and the first ticks per track (30/4/6 exactly, first notes at 0/36/12). Extending it to the FULL per-note
+    series for ten seconds is the same comparison at more points and needs no emulator - only a per-note dump of
+    the model, which the shell does not print today.
+  * DRIVER SEMANTICS - does the driver SOUND those notes the way our Player does? That is where 44.6-44.8 already
+    produced evidence: ReverbDepth missing (fixed), Expression missing (attempted, refuted as the delay
+    cause), Volume stamped per note where the driver's own files set it once.
+
+So the next useful step is NOT another emulator launch: it is a per-note dump of the model beside the file's
+per-note dump, per track. If those agree, the export is faithful and everything the user hears differently is
+driver semantics - which is measurable with the SPU MCP alone, and the emulator becomes optional rather than
+blocking.
