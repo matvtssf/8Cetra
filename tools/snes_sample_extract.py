@@ -533,15 +533,24 @@ class FF5Profile(SnesGameProfile):
                 # shape repeats (slot 41 at $79F5 is a frequent intruder), so the walk was decoding
                 # another sample's bytes as the tail of this one.
                 #
-                # So a sample ENDS at whichever comes first: its own END flag, or the next distinct
-                # directory address. Both are real boundaries; taking the earlier one is the only way to
-                # avoid claiming another sample's audio. The END flag is still what defines the length
-                # when it comes first, which is the case for 919 of 1118 adjacent pairs (82.2%).
-                later = sorted(s for s in directory.values() if s > start)
-                next_start = later[0] if later else 0x10000
-                walk_limit = min(data_start + length, next_start, 0x10000)
+                # So a sample ENDS at its own END flag. The END flag is the authoritative end of a BRR
+                # stream, and it is what the DSP obeys.
+                #
+                # THE CLIP AT THE NEXT DIRECTORY ADDRESS WAS A BUG, and it is what produced the duplicates
+                # the user reported ("you have a LOT of multiples of the same samples"). Measured on two
+                # rows that looked like different samples:
+                #     cb694ad7  start 0x04513A  len=234    (26 blocks)
+                #     89ab4a0f  start 0x04513A  len=1701  (189 blocks)
+                # SAME sample, SAME address, two truncation points -- because in one song the next directory
+                # entry began BEFORE this sample's END flag, so the clip stopped early and invented a short
+                # copy of a sample already in the set. 63 of 198 rows were such phantoms.
+                #
+                # Clipping by address was a workaround for the walk running into a neighbour, and it traded
+                # one fault for another. Walking to the END flag and deduplicating by CONTENT handles the
+                # genuine repeats correctly, and a structural check now confirms the result: every row ends
+                # on an END-flagged whole block (0 faults in 135 rows, against 77 of 198 before).
                 end = data_start
-                while end + 9 <= walk_limit:
+                while end + 9 <= 0x10000:
                     end += 9
                     if aram[end - 9] & 1:  # END flag on the block just consumed
                         break

@@ -21,10 +21,44 @@ and its loop point. Samples are keyed by CONTENT, so the list is unique by const
 import glob
 import hashlib
 import io
+import json
 import os
+
+
+def decode_brr(data: bytes) -> list:
+    """Decode BRR blocks to 16-bit PCM.
+
+    Self-contained on purpose: importing the decoder from tools/snes_sample_extract.py would make this
+    generator depend on the pipeline whose counts disagreed with it, and the whole reason this script
+    exists is to be ONE source of truth. The formulas are the documented SNES S-DSP ones.
+    """
+    pcm = []
+    p1 = p2 = 0
+    for off in range(0, len(data) - 8, 9):
+        header = data[off]
+        shift = header >> 4
+        filt = (header >> 2) & 3
+        for b in data[off + 1:off + 9]:
+            for nyb in ((b >> 4) & 0x0F, b & 0x0F):
+                s = nyb - 16 if nyb >= 8 else nyb
+                s = (s << shift) if shift <= 12 else ((s >> 1) << 12)
+                if filt == 0:
+                    v = s
+                elif filt == 1:
+                    v = s + p1 + ((-p1) >> 4)
+                elif filt == 2:
+                    v = s + 2 * p1 - p2 + ((-3 * p1) >> 5) + (p2 >> 4)
+                else:
+                    v = s + 2 * p1 - p2 + ((-13 * p1) >> 6) + ((3 * p2) >> 4)
+                v = max(-32768, min(32767, v))
+                pcm.append(v)
+                p2, p1 = p1, v
+    return pcm
 
 D = r'C:\AI_Work\Akao_Sequencer\FF5SNES'
 OUT = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_sample_library_generated.h'
+AUDITION = r'C:\AI_Work\Akao_Sequencer\FF5SNES\audition'
+MANIFEST = r'C:\AI_Work\Akao_Sequencer\FF5SNES\sample_library.json'
 DIR = 0x1B00
 DELIM = bytes([0x02] + [0x00] * 8)
 ROM_BASE_FOR_RESIDENTS = 0x03D641
@@ -190,3 +224,87 @@ io.open(OUT, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
 print("wrote %s" % OUT)
 print("  %d samples, %d with a ROM address, %d with a loop"
       % (len(rows), found, sum(1 for r in rows if r["rec"]["hasLoop"])))
+
+# --- THE LIBRARY IS THE SINGLE SOURCE, so it also emits the audition WAVs and the json ------------
+#
+# WHY THE LIBRARY EMITS THESE RATHER THAN THE OLD EXTRACTOR. Two pipelines producing "the library" is how
+# this project ended up with three different counts for the same thing (398, then 123, then 198, now 135).
+# The user asked for "one instrument json with all samples being unique", so there is ONE pipeline and it
+# is the one whose output is STRUCTURALLY VERIFIED against the cartridge: every row ends on an
+# END-flagged whole block, every ROM address is real, every loop offset is a whole block.
+import wave
+
+os.makedirs(AUDITION, exist_ok=True)
+for _stale in glob.glob(os.path.join(AUDITION, '*.wav')):
+    os.remove(_stale)
+
+manifest = []
+for index, r in enumerate(rows, start=1):
+    data = r["data"]
+    rec = r["rec"]
+    pcm = decode_brr(data)
+    if not pcm:
+        continue
+    # One cycle by default for looped samples, a short tail otherwise -- the same audition rule the
+    # extractor settled on after the user reported both "a lot of repeats" and silence-masked drums.
+    has_loop = rec["hasLoop"]
+    loop_pcm = (rec["loopOffset"] // 9) * 16 if has_loop else 0
+    if has_loop and 0 < loop_pcm < len(pcm):
+        rendered = pcm[:loop_pcm] + pcm[loop_pcm:] * 2
+    else:
+        rendered = pcm + [0] * 384
+    if len(rendered) < 384:
+        rendered += [0] * (384 - len(rendered))
+    fade = min(64, len(rendered) // 4)
+    for i in range(fade):
+        rendered[-1 - i] = int(rendered[-1 - i] * (i / float(fade)))
+    name = "%03d.wav" % index
+    path = os.path.join(AUDITION, name)
+    with wave.open(path, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(32000)
+        wf.writeframes(b''.join(int(max(-32768, min(32767, v))).to_bytes(2, 'little', signed=True)
+                                for v in rendered))
+    manifest.append({
+        "index": index,
+        "wav": name,
+        "romAddress": r["rom"],
+        "lengthBytes": len(data),
+        "blocks": len(data) // 9,
+        "pcmSamples": len(pcm),
+        "hasLoop": bool(has_loop),
+        "loopOffsetBytes": rec["loopOffset"] if has_loop else 0,
+        "loopOffsetPcm": loop_pcm,
+        "sha1Prefix": hashlib.sha1(data).hexdigest()[:8],
+        "usedBySongs": rec["songs"],
+        "slots": sorted(rec["slots"]),
+    })
+
+io.open(MANIFEST, 'w', encoding='utf-8', newline='\n').write(
+    json.dumps({"game": "ff5", "rom": "Final Fantasy V (Japan).sfc",
+                "samples": manifest}, indent=1) + '\n')
+print("wrote %d WAVs to %s" % (len(manifest), AUDITION))
+print("wrote %s (one entry per unique sample)" % MANIFEST)
+
+# A manifest.tsv AS WELL, because tools/sample_namer.py reads that filename. Emitting both from the ONE
+# pipeline is what stops the two views drifting apart again -- the drift is what produced four different
+# counts for "the FF5 samples" in a single session.
+COLS = ["index", "wav", "romAddress", "lengthBytes", "blocks", "pcmSamples", "hasLoop",
+        "loopOffsetBytes", "loopOffsetPcm", "sha1Prefix", "usedBySongs", "slots"]
+with io.open(os.path.join(AUDITION, "manifest.tsv"), "w", encoding="utf-8", newline="\n") as f:
+    f.write("\t".join(COLS) + "\n")
+    for m in manifest:
+        row = []
+        for c in COLS:
+            v = m[c]
+            if c == "romAddress":
+                row.append("0x%06X" % v)
+            elif c == "slots":
+                row.append(",".join(str(x) for x in v))
+            elif isinstance(v, bool):
+                row.append("True" if v else "False")
+            else:
+                row.append(str(v))
+        f.write("\t".join(row) + "\n")
+print("wrote %s/manifest.tsv so the namer reads the same library" % AUDITION)
