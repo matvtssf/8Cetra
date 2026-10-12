@@ -453,6 +453,112 @@ void sharedWindowTests() {
     }
   }
   check(saysWindow, "and the diagnostic names the window it filled them to");
+  // AN INTRO BEFORE THE LOOP POINT DEFEATS A SHARED WINDOW, AND IS REFUSED RATHER THAN HALF-APPLIED.
+  // `EndlessCycle::length` is measured FROM the LoopStart while `Track::endTick` is measured from tick 0, so a
+  // track whose body starts at tick 12 plays `intro + count x body` where the fill solves `count x body =
+  // window`. FF2 Chocobo's track 1 is the real case (endTick 780, body 768, twelve master ticks of intro) and it
+  // was 12 ticks out of step with the two channels that have none - the user's "the psf exports but the song
+  // breaks apart". This is that shape in miniature, with a control that must STILL fill.
+  auto twoEndlessTracks = [](bool firstHasIntro) {
+    akseq::codec::akao::Sequence seq;
+    seq.driver = SourceDriver::Nes;
+    // track A: an optional 12-tick pickup, then a 192-tick body that loops forever
+    akseq::codec::akao::Track a;
+    const std::int32_t intro = firstHasIntro ? 12 : 0;
+    if (intro > 0) {
+      Event pickup;
+      pickup.opcode = 0x02;
+      pickup.category = Category::Note;
+      pickup.key = 60;
+      pickup.tick = 0;
+      pickup.deltaTime = intro;
+      pickup.duration = intro;
+      a.events.push_back(pickup);
+    }
+    Event start;
+    start.opcode = 0xC8;
+    start.category = Category::Loop;
+    start.mnemonic = "LoopStart";
+    start.tick = intro;
+    a.events.push_back(start);
+    Event body;
+    body.opcode = 0x02;
+    body.category = Category::Note;
+    body.key = 62;
+    body.tick = intro;
+    body.deltaTime = 192;
+    body.duration = 192;
+    a.events.push_back(body);
+    Event close;
+    close.opcode = 0xFE;
+    close.category = Category::Jump;
+    close.mnemonic = "LoopForever";
+    close.tick = intro + 192;
+    close.target = intro > 0 ? 1 : 0;  // the LoopStart's index
+    a.events.push_back(close);
+    a.endTick = intro + 192;
+    seq.tracks.push_back(a);
+
+    // track B: half A's body, no intro - so without the guard the window (192) would fill it TWICE
+    akseq::codec::akao::Track b;
+    Event bStart;
+    bStart.opcode = 0xC8;
+    bStart.category = Category::Loop;
+    bStart.mnemonic = "LoopStart";
+    bStart.tick = 0;
+    b.events.push_back(bStart);
+    Event bBody;
+    bBody.opcode = 0x02;
+    bBody.category = Category::Note;
+    bBody.key = 64;
+    bBody.tick = 0;
+    bBody.deltaTime = 96;
+    bBody.duration = 96;
+    b.events.push_back(bBody);
+    Event bClose;
+    bClose.opcode = 0xFE;
+    bClose.category = Category::Jump;
+    bClose.mnemonic = "LoopForever";
+    bClose.tick = 96;
+    bClose.target = 0;
+    b.events.push_back(bClose);
+    b.endTick = 96;
+    seq.tracks.push_back(b);
+    return seq;
+  };
+  const auto playsOf = [](const NesTargetSong& song) {
+    std::vector<int> out;
+    for (const akseq::codec::akao::Track& track : song.sequence.tracks) {
+      for (const Event& event : track.events) {
+        if (event.opcode == 0xC9) out.push_back(event.operand);
+      }
+    }
+    return out;
+  };
+  {
+    const NesTargetSong refused = nesToAkao(twoEndlessTracks(true));
+    const std::vector<int> plays = playsOf(refused);
+    checkEq(static_cast<int>(plays.size()), 2, "an intro case: both tracks still close with a LoopUntil");
+    if (plays.size() == 2) {
+      checkEq(plays[0], 1, "the track with an intro before its loop point keeps ONE pass");
+      checkEq(plays[1], 1, "and the body-only track beside it does too, so the two cannot drift apart");
+    }
+    checkEq(refused.tally.endlessLoopsFilled, 0, "nothing is filled when the window cannot be tiled");
+  }
+  {
+    // THE CONTROL: the same pair with no intro anywhere still fills, which is what keeps this guard from
+    // silently disabling the feature it protects.
+    const NesTargetSong filled = nesToAkao(twoEndlessTracks(false));
+    const std::vector<int> plays = playsOf(filled);
+    checkEq(static_cast<int>(plays.size()), 2, "the control pair closes with a LoopUntil each");
+    if (plays.size() == 2) {
+      checkEq(plays[0], 1, "the body-only 192-tick track keeps one pass");
+      checkEq(plays[1], 2, "and the 96-tick track repeats twice in the same window");
+    }
+    checkEq(filled.tally.endlessLoopsFilled, 1, "the control still fills exactly one track");
+  }
+
+
   // A SINGLE ENDLESS TRACK IS LEFT ALONE: its cycle IS the window, so there is nothing to fill and the
   // pre-existing behaviour (one pass, the transport repeats it) stands.
   akseq::codec::akao::Sequence single;
