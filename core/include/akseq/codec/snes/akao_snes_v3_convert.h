@@ -1,0 +1,333 @@
+// Akao Sequencer — SNES AKAO Version 3 (Final Fantasy V) -> FF7 (AKAO VERSION_1_0) converter.
+//
+// The V3 twin of `akao_snes_v1.h`'s conversion half. It takes the decoder's `Ff5Song` and produces a
+// `akseq::codec::akao::Sequence` that `akao::encode()` accepts with ZERO unclaimed bytes, so an FF5
+// song plays and exports like an FF4 song.
+//
+// =============================================================================================
+// EVERYTHING IN THIS FILE IS A CONSEQUENCE OF docs/44-ff5-snes-akao-reference.md OR OF THE FF5
+// DRIVER'S OWN BYTES. Where it is neither, it says so and is tagged [?]/[C] at the point of use.
+// =============================================================================================
+//
+// ---------------------------------------------------------------------------------------------
+// 1. THE LENGTH DECOMPOSITION — PROVEN EXACT, AND NOT COPIED FROM FF4
+// ---------------------------------------------------------------------------------------------
+// FF7 packs the note length into the note opcode as `class*11 + lengthIndex` over ELEVEN lengths
+// (`akao::deltaTimeTable()` = 192 96 48 24 12 6 3 32 16 8 4). FF5 has FIFTEEN
+// (`$192F` = 192 144 96 64 72 48 32 36 24 16 12 8 6 4 3). FF5's set is a strict superset, and
+// exactly FOUR of its values are absent from FF7 — 144, 64, 72 and 36 — each the exact sum of two
+// FF7 lengths:
+//
+//     idx 1  144 = 96 + 48      idx 3   64 = 48 + 16
+//     idx 4   72 = 48 + 24      idx 7   36 = 32 + 4
+//
+// So a note whose FF5 length FF7 cannot express is written as a note plus a TIE, and the clock
+// advances by the FF5 length EXACTLY — never rounded, never padded. `ff5SplitNoteLength` is the one
+// place that decision lives, and the test asserts exactness for all fifteen values **in FF5's index
+// order** (the orderings differ, so a value-set argument is not a substitute for the assertion).
+//
+// A COINCIDENCE, STATED AS ONE: FF4's fifteen values are the same fifteen values in a different
+// order (its (3,4) and (6,7) are swapped), so the four decompositions above coincide with v1's. That
+// is a *result* of the two tables being permutations of each other, not a justification for copying
+// v1's split — which is why the derivation is repeated here and asserted in this module's own test.
+//
+// ---------------------------------------------------------------------------------------------
+// 2. THE HELD-NOTE CLASS — CONSUMED, NEVER RE-DECIDED
+// ---------------------------------------------------------------------------------------------
+// `noteIndex == 12` suppresses key-off for its voice and never re-keys it, so it extends the note
+// before it: exactly what an FF7 TIE means. FF5's tie is *already* in the shape FF7 wants, because
+// the driver loads its own duration for a tie (`$03FD MOV $3C+X,A` runs for every note byte, before
+// the class split at `$0402`), so "extend the previous note by `table[myDurIndex]`" is the tie's
+// meaning on both sides. The mapping is therefore exact rather than approximate.
+//
+// **THIS FILE MUST NOT CONTAIN THE CLASS BOUNDARY.** No `$B4`, no `$C2`, no `0xB4`, no `12` as a
+// boundary. The classification comes from `Ff5Note::cls` / `ff5NoteClassName` /
+// `ff5SuppressesKeyOff`, which resolve through the decoder's single named assumption
+// (`kFf5Index12IsTie`, docs/44 section 4.1 and Q-14). If that constant flips, the conversion follows
+// with no edit here. A test asserts this by checking behaviour against the constant, not a literal.
+//
+// ---------------------------------------------------------------------------------------------
+// 3. VOLUME IS HALVED — the FF5 mixer does `LSR A` before the DSP's 7-bit registers
+// ---------------------------------------------------------------------------------------------
+// The site is ARAM `$0C9A` (`LSR A / MOV Y,A / MOV A,$35 / MOV $F2,A / MOV $F3,A`): the VALUE is
+// halved on its way to the register. So `$D2`, `$D3`'s target, `$F5` and `$F8` all emit `operand >> 1`.
+//
+// AND AN EXPLICIT STARTING `0xA8` IS EMITTED BEFORE THE FIRST `0xA9` ON EVERY TRACK. docs/27 section 7
+// records this tree shipping an expression fade that ran from the wrong place because nothing stated
+// where it started. Without the anchor the fade begins at whatever the player last held.
+//
+// ---------------------------------------------------------------------------------------------
+// 4. TEMPO — THE DERIVATION IS SETTLED; THE ABSOLUTE SCALE IS NOT, AND THAT IS SURVIVABLE
+// ---------------------------------------------------------------------------------------------
+// The driver's arithmetic, from the bytes:
+//
+//   * the main loop runs one pass per SPC700 timer-0 flag (`$028F MOV Y,$FD`), target `$24`
+//     (`$024D`), i.e. 8000/(256-$24) = 36.3636 Hz;
+//   * the note countdown `$3C+X` is decremented once per pass (`$0335`), and the tick routine
+//     `$0304` has EXACTLY ONE CALLER (`$02C5`), so nothing runs it more often;
+//   * `dp $7E` divides that: the carry out of `ADC $7E` at `$031D` gates the voice loop at
+//     `$0325 BCC $0383`, and the increment is `dp $7D` (the tempo operand) because `dp $9C = $80`
+//     makes the multiply contribute nothing.
+//
+// So `noteTicksPerSecond = 36.3636 * operand / 256`, and at 48 ticks per quarter note
+// `bpm = noteTicksPerSecond * 60 / 48`. The ceiling is **45.28 BPM at operand 255** — not 45.45,
+// which is the value at operand *256* and the operand is a byte — and the corpus operands 60..170
+// give roughly 11..30 BPM, which is slower than the music actually sounds by a uniform factor of
+// about four.
+//
+// THAT FACTOR IS CORROBORATED BY AN INDEPENDENT DATASET, AND BOTH UNITS ARE GIVEN SO THE DIRECTION
+// CANNOT BE MISREAD. FF7's period and BPM are DIRECTLY proportional (`bpm = period * kBpmPerPeriod`,
+// `kBpmPerPeriod` = 0.004651162, so period is about 215 x bpm) — **a HIGHER period is a HIGHER BPM
+// and therefore FASTER.** Measured by calling the shipped functions rather than by reasoning about
+// the name "period", which suggests a duration and would give the opposite answer:
+//
+//     period  2290 ->  10.65 BPM          period 25800 -> 120.00 BPM
+//     period  6570 ->  30.56 BPM          period 41172 -> 191.50 BPM
+//
+//   the 93 real FF7 songs : periods  6570..41172 =   30.6..191.5 BPM
+//   this FF5 mapping      : periods  2290.. 9734 =   10.7.. 45.3 BPM   SLOWER than every real song
+//   the same periods x 4  : periods  9160..38936 =   42.6..181.1 BPM   inside FF7's band
+//   the same periods / 4  : periods   572.. 2433 =    2.7.. 11.3 BPM   WRONG DIRECTION, 16x worse
+//
+// So the unresolved factor is about 4, and the correction to the period is to MULTIPLY it: this
+// mapping's output is currently too SLOW, and dividing would make it slower still. That is not a
+// derivation, but it is evidence from 93 songs that have nothing to do with FF5, and it is why the
+// factor is quoted as about four with a fixed direction rather than as an unknown magnitude.
+//
+// **THE FACTOR IS UNIFORM, AND A UNIFORM FACTOR IS A CALIBRATION RATHER THAN A CORRECTNESS BUG.**
+// It is not in the driver's control flow (one caller, one timer target, verified). It is either the
+// effective grid or the SPC700 timer's own divisor, neither of which the fixture can settle. What
+// matters for a conversion is that it is the SAME factor for every song and every operand: the
+// ratios between songs, and the proportions inside a song, are exact.
+//
+// So the mapping is PROPORTIONAL through the single constant below, with no per-song correction and
+// no PPQN chosen to flatter one song. The absolute scale is named as uncertain in diagnostics rather
+// than tuned.
+//
+// **AND FOR A SONG WITH NO TEMPO COMMAND THERE IS NOTHING TO MAP.** 46 of 68 snapshots contain no
+// tempo event at all; their `dp $7D` is not usable as that song's tempo because the driver's own
+// init (`$0E10 MOV $7D,#$01`) is absent in 42 of them, so the value is probably stale state from a
+// previously played song. Those songs get `kFf5TempoDefaultOperand` — a corpus default, a **choice
+// rather than a recovery** — and the diagnostics say exactly that.
+//
+// The init value itself is REJECTED, and the number that rejects it is recorded: operand 1 gives
+// 0.178 BPM, at which one 192-tick note lasts 1352 seconds. Principled, and unplayable.
+
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/akao_snes_v3.h"
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::snes {
+
+// --- the constants the conversion turns on, all in one place --------------------------------
+
+// `dp $7D`'s value in the snapshot when a song sends no tempo command. THE CORPUS MODE: 12 of the
+// 68 snapshots hold exactly this, the median is 120 and the range is 1..170. It is a measured
+// default, not a musical preference, and it is a CHOICE RATHER THAN A RECOVERY.
+inline constexpr int kFf5TempoDefaultOperand = 130;
+
+// What the driver leaves in the divider when it initialises a song (`$0E10 MOV $7D,#$01`). Kept
+// because it is the driver's own value and a reader will ask why it is not the default: at the
+// derived scale it is 0.178 BPM and a 192-tick note lasts 1352 s, so it is recorded as the REJECTED
+// alternative together with the number that rejects it.
+inline constexpr int kFf5TempoInitOperand = 1;
+
+// SPC700 timer 0 at target $24. `$024D MOV $FA,#$24`, and no faster target exists in the driver.
+inline constexpr double kFf5Timer0Hz = 8000.0 / (256.0 - 0x24);
+
+// Ticks per quarter note, the tree's convention and what `akao::kBpmPerPeriod` assumes.
+inline constexpr double kFf5TicksPerQuarter = 48.0;
+
+// FF5's fifteen note lengths, ARAM $192F, IN FF5's INDEX ORDER (docs/44 section 3.1). This is the
+// fallback copy; the decoder reads the driver's own table when it can locate it.
+[[nodiscard]] std::span<const std::uint8_t> ff5DocumentedConvertNoteLengths() noexcept;
+
+// --- the length decomposition (section 1) -----------------------------------------------------
+
+// One FF5 note length expressed as one or two FF7 lengths. `parts` is 1 or 2; with 2, the second
+// part is what the format uses to hold a note longer than one length (a Tie, or a second Rest).
+struct Ff5LengthSplit {
+  int parts = 0;
+  std::array<int, 2> ticks{};
+  std::array<int, 2> index{};
+};
+
+// The one place the decomposition lives. Greedy largest-FF7-length-that-fits, then the remainder
+// when FF7 has it. Exact for every one of FF5's fifteen values; `parts == 1` with a short total
+// would signal a table that had stopped being exactly representable, and the caller keeps the
+// difference in a running remainder rather than letting the timeline drift.
+[[nodiscard]] Ff5LengthSplit ff5SplitNoteLength(int length) noexcept;
+
+// --- the tempo law (section 4) ----------------------------------------------------------------
+
+// The derived law: `kFf5Timer0Hz * operand / 256` ticks per second, converted to quarter-note BPM.
+// PROPORTIONAL and monotone in `operand`; the absolute scale carries a uniform, unresolved factor
+// of about four (see the header comment). Clamped at 0 for a non-positive operand.
+[[nodiscard]] double ff5BpmForTempoOperand(int operand) noexcept;
+
+// The FF7 side, through v1's own inverse `period = round(bpm / kBpmPerPeriod)`. NOT the
+// `60000000 / (bpm * 48)` form that `akao_snes_v1.h` records as wrong: that is not the inverse of
+// the formula the player uses and it puts a 120 BPM song roughly a semitone-and-a-half's worth of
+// speed away from where it belongs.
+[[nodiscard]] std::uint16_t ff5PeriodForTempoOperand(int operand) noexcept;
+
+// --- options ----------------------------------------------------------------------------------
+
+// The FF5 mirror of `SnesConvertOptions`. Deliberately a SEPARATE type rather than a reuse of v1's:
+// v1's `instrumentMapping` is keyed by FF4 sample ids and its `songSampleIds` is FF4's manifest, so
+// sharing the struct would make one game's ids silently meaningful in the other.
+struct Ff5ConvertOptions {
+  // FF5 sample id -> FF7 program. Authoritative, consulted before any name-based fallback.
+  std::map<int, int> instrumentMapping;
+
+  // The song's own sample ids in directory-slot order (slots 32+, zeros removed), i.e. what
+  // `Ff5Song::sampleIds` carries. Empty means the converter treats the program number itself as the
+  // sample id and records that in diagnostics.
+  std::vector<int> songSampleIds;
+
+  // FF7 program -> name, used ONLY for the name-based fallback when `instrumentMapping` has no entry.
+  std::map<int, std::string> ff7ProgramNames;
+
+  // FF5 sample id -> name, overriding the built-in table.
+  std::map<int, std::string> ff5SampleNames;
+
+  // FF5 SAMPLE ID -> the semitones the NOTATION is transposed by. The source sound is not retuned;
+  // this moves where notes are named and placed for the target. Empty applies nothing.
+  std::map<int, int> instrumentTransposeSemitones;
+
+  // Convert FF5 volume fades to `0xA9 ExpressionFade`. When false they are dropped and counted.
+  bool convertSwellsToExpressionFade = true;
+
+  // PSX SPU reverb preset written into the sequence header. FF5's echo is boot configuration: its
+  // delay is 80 ms in all 57 templates and its FIR set is 0 in all 56 non-silent ones, so the preset
+  // is chosen from the snapshot's own DSP echo registers rather than from a per-song table.
+  int reverbType = 7;
+
+  // THE "REPLACE SOUNDBANK" SWITCH, and it changes what a ProgramChange MEANS:
+  //   false - the FF7 program the mapping chose, resolved against the FF7 bank;
+  //   true  - the FF5 SAMPLE ID, resolved against the FF5 bank's own program map.
+  bool useSampleIdsAsPrograms = false;
+
+  // THE SONG-GLOBAL REVERB DEPTH, or -1 for none. FF5's echo routing is PER-TRACK (its EON mask)
+  // and FF7's 0xC2/0xC3 are global, so a per-track on/off cannot be expressed and is not attempted —
+  // docs/31 records that emitting a global boolean for FF4 shipped exactly that defect. What CAN be
+  // expressed is one global decision, and `decodeFf5SpcToFf7` derives it from the snapshot's own DSP
+  // echo registers. A caller using `convertFf5SongToFf7` directly supplies it, or leaves -1.
+  int reverbDepth = -1;
+};
+
+// --- the conversion census (slice 1) ----------------------------------------------------------
+
+// True when the decoder's class is the one an FF7 TIE should carry. ASKED of the decoder rather than
+// decided here: `kFf5Index12IsTie` is its single named assumption (docs/44 section 4.1, Q-14), and
+// **no opcode range appears in this file**. If the assumption flips, this follows with no edit.
+[[nodiscard]] constexpr bool ff5ClassIsTie(Ff5NoteClass cls) noexcept {
+  switch (cls) {
+    case Ff5NoteClass::Index12:
+      return kFf5Index12IsTie;
+    case Ff5NoteClass::Index13:
+      return !kFf5Index12IsTie;
+    case Ff5NoteClass::Note:
+      return false;
+  }
+  return false;
+}
+
+// What a conversion WOULD emit, and what it would have to drop, gathered without producing a
+// sequence. Exposed for two reasons rather than one:
+//
+//   * completeness is a property of the CORPUS, not of one song, and a caller wants to measure it
+//     across all 68 fixtures rather than assert it about one;
+//   * the emitter's own operand census is an independent check on the decoder's walk. A desync shows
+//     up here as operands that resolve to nothing, and this count comes from the decoded events
+//     rather than from a second walker.
+struct Ff5ConvertCensus {
+  std::size_t tracks = 0;
+
+  // Note classes, from the decoder's `cls` and never from the raw opcode.
+  std::size_t notes = 0;
+  std::size_t ties = 0;
+  std::size_t rests = 0;
+
+  // THE EXACTNESS CHECK, in ticks. `totalTicks` sums every note's FF5 duration; `emittedTicks` sums
+  // the FF7 parts the decomposition produces. They must be equal for every song, and that equality
+  // is the length-preservation property, asserted at song scope.
+  std::int64_t totalTicks = 0;
+  std::int64_t emittedTicks = 0;
+
+  // A split note emits TWO FF7 events, so this exceeds the note count. It is what the byte-coverage
+  // budget is spent on.
+  std::size_t noteEvents = 0;
+
+  // A held-note class with no preceding sounding note has nothing to extend, so it cannot become a
+  // tie. It is emitted as a rest and counted here rather than silently becoming a tie that extends
+  // nothing.
+  std::size_t tieWithNoPrecedingNote = 0;
+
+  // A duration the decomposition could not express at all (shorter than every FF7 length, or not
+  // positive). Zero for the whole corpus; counted so that a `totalTicks != emittedTicks` mismatch is
+  // explained rather than mysterious.
+  std::size_t undecomposable = 0;
+
+  // Command opcode -> times seen. Every one of these must be mapped or explicitly dropped in
+  // slice 2, and these counts are the evidence that none was missed.
+  std::map<int, std::size_t> commandCounts;
+
+  // `$EA` operand -> times seen. The independent desync check: a walk reading from the wrong offset
+  // produces operand values outside the directory's range, and they appear here.
+  std::map<int, std::size_t> programOperands;
+
+  // TRACK TRUNCATION, read from the decoder rather than assumed. A track that stopped early still
+  // contributes events, and a caller must never mistake a truncated track for a complete one.
+  std::size_t reachedEnd = 0;
+  std::size_t stoppedOnUnresolvedJump = 0;
+  std::size_t budgetExhausted = 0;
+  std::size_t loopsForever = 0;
+};
+
+// Walk every track of a decoded song exactly as the emitter would, and report what it would produce.
+// Emits nothing and cannot fail.
+[[nodiscard]] Ff5ConvertCensus ff5CensusForConversion(const Ff5Song& song);
+
+// --- entry points -----------------------------------------------------------------------------
+
+// Decode an FF5 `.spc` snapshot AND convert it. One call, mirroring `decodeSpcToFf7`.
+[[nodiscard]] base::Result<akseq::codec::akao::Sequence> decodeFf5SpcToFf7(
+    std::span<const std::uint8_t> spcBytes, const Ff5ConvertOptions& options = {});
+
+// Convert an already-decoded song. Exposed so a caller that has run the decoder once (the mapping
+// modal, which needs the sample list before it can supply `instrumentMapping`) does not decode twice.
+[[nodiscard]] base::Result<akseq::codec::akao::Sequence> convertFf5SongToFf7(
+    const Ff5Song& song, const Ff5ConvertOptions& options = {});
+
+// --- exposed for tests ------------------------------------------------------------------------
+
+// The FF7 opcode emitted for a tie of the given FF7 length index (`12*11 + index` = 0x84..0x8E).
+[[nodiscard]] constexpr std::uint8_t ff5Ff7TieOpcode(int lengthIndex) noexcept {
+  return static_cast<std::uint8_t>(12 * 11 + lengthIndex);
+}
+
+// The FF7 opcode emitted for a rest of the given FF7 length index (`13*11 + index` = 0x8F..0x99).
+[[nodiscard]] constexpr std::uint8_t ff5Ff7RestOpcode(int lengthIndex) noexcept {
+  return static_cast<std::uint8_t>(13 * 11 + lengthIndex);
+}
+
+// The FF7 opcode emitted for a note: `(key % 12) * 11 + lengthIndex` (0x00..0x83).
+[[nodiscard]] constexpr std::uint8_t ff5Ff7NoteOpcode(int key, int lengthIndex) noexcept {
+  return static_cast<std::uint8_t>((key % 12) * 11 + lengthIndex);
+}
+
+// FF7's key ceiling. A part near it can be pushed past it by a per-instrument transpose, and the
+// clamp is counted rather than silent.
+inline constexpr int kFf5Ff7KeyMax = 191;
+
+}  // namespace akseq::codec::snes

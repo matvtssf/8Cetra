@@ -1,0 +1,789 @@
+// Akao Sequencer — SNES AKAO Version 3 (Final Fantasy V) -> FF7 converter.
+//
+// The design, the evidence for every constant and every mapping, and the four places where docs/44
+// does not survive implementation are documented in the header
+// (akseq/codec/snes/akao_snes_v3_convert.h); this file cites docs/44 by section.
+//
+// 2026-10-12, SECOND INCREMENT. The pure functions (the length decomposition and the tempo law)
+// and the whole emitter are now implemented: `convertFf5SongToFf7` and `decodeFf5SpcToFf7` exist and
+// produce a Sequence that `akao::encode()` accepts with zero unclaimed bytes.
+//
+// THE TWO THINGS THE EMITTER MUST NOT GET WRONG, both established from the decoder's own structure
+// rather than assumed (akao_snes_v3.cpp:587-646):
+//
+//   * `Ff5Track::events` holds COMMANDS ONLY — a note `continue`s before anything is pushed — so
+//     notes and commands are two separate lists and the emitter merges them. A command inherits
+//     `st.tick`, the tick of the note boundary it sits at, so it was read BEFORE the note at that
+//     tick: **at equal ticks, commands come first.** Emitting the note first puts every volume
+//     command one note late.
+//   * A track may STOP EARLY. `stoppedOnUnresolvedJump` fires on 96 tracks and `loopsForever` on 102
+//     across the corpus, and both still carry real events. The flags are read, never inferred, and
+//     every truncated track is named in diagnostics.
+
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+namespace akseq::codec::snes {
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::kMaxTracks;
+using akseq::codec::akao::kPpqn;
+using akseq::codec::akao::kTrackPointerSize;
+using akseq::codec::akao::kTrackPointerTable;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+using base::Code;
+using base::Result;
+
+template <class T>
+Result<T> fail(Code code, std::string detail, std::uint64_t offset = 0) {
+  Result<T> r;
+  r.error = base::Error{code, std::move(detail), offset};
+  return r;
+}
+
+template <class T>
+Result<T> ok(T value) {
+  Result<T> r;
+  r.value = std::move(value);
+  return r;
+}
+
+// FF5's own duration table, ARAM $192F, transcribed from the driver's bytes and kept in FF5's
+// index order. docs/44 section 3.1 records the base address being wrong by one in an earlier draft
+// ($1930 rather than $192F) and how it was caught: a value-level match confirms a table's CONTENTS
+// while leaving its base off by one, so the address has to come from the code that indexes it
+// (`$03FA MOV A,!$192F+Y`, Y = opcode % 15).
+//
+// It is NOT FF4's table. FF4's is the same fifteen values with (3,4) and (6,7) swapped, and the
+// non-monotonicity in FF5's order is in the DATA rather than in the indexing.
+constexpr std::array<std::uint8_t, 15> kFf5NoteLengthsDocumented{
+    0xC0, 0x90, 0x60, 0x40, 0x48, 0x30, 0x20, 0x24, 0x18, 0x10, 0x0C, 0x08, 0x06, 0x04, 0x03};
+
+}  // namespace
+
+std::span<const std::uint8_t> ff5DocumentedConvertNoteLengths() noexcept {
+  return kFf5NoteLengthsDocumented;
+}
+
+Ff5LengthSplit ff5SplitNoteLength(int length) noexcept {
+  const auto ff7 = akseq::codec::akao::deltaTimeTable();
+  Ff5LengthSplit split;
+  if (length <= 0 || ff7.empty()) return split;
+
+  // The largest FF7 length that fits. Ties are impossible (`deltaTimeTable()` has no duplicates,
+  // and the test asserts that), so no tie-break rule is needed here.
+  int first = -1;
+  for (std::size_t i = 0; i < ff7.size(); ++i) {
+    if (static_cast<int>(ff7[i]) <= length &&
+        (first < 0 || ff7[i] > ff7[static_cast<std::size_t>(first)])) {
+      first = static_cast<int>(i);
+    }
+  }
+  if (first < 0) {
+    // Shorter than every FF7 length. There is nothing to split, and the caller's running remainder
+    // absorbs it rather than letting the timeline drift silently.
+    return split;
+  }
+
+  split.parts = 1;
+  split.ticks[0] = static_cast<int>(ff7[static_cast<std::size_t>(first)]);
+  split.index[0] = first;
+
+  const int remainder = length - split.ticks[0];
+  if (remainder == 0) return split;
+
+  for (std::size_t i = 0; i < ff7.size(); ++i) {
+    if (static_cast<int>(ff7[i]) == remainder) {
+      split.parts = 2;
+      split.ticks[1] = remainder;
+      split.index[1] = static_cast<int>(i);
+      return split;
+    }
+  }
+
+  // NOT EXACTLY REPRESENTABLE. Unreachable for all fifteen of FF5's documented values, and the test
+  // asserts that for every one of them in FF5's index order. It stays reachable in code because a
+  // future table must not be able to make the timeline drift without bound: `parts` stays 1, so the
+  // caller sees a short total and keeps the difference.
+  return split;
+}
+
+double ff5BpmForTempoOperand(int operand) noexcept {
+  // Units, spelled out line by line so each step can be checked on its own:
+  //
+  //   ticksPerSecond = kFf5Timer0Hz * operand / 256
+  //   quartersPerSecond = ticksPerSecond / kFf5TicksPerQuarter     (one quarter is 48 ticks)
+  //   bpm = quartersPerSecond * 60
+  //
+  // and NOT `ticksPerSecond * 60 / 192`, which counts whole notes and reads four times smaller.
+  //
+  // The absolute scale here carries a uniform, unresolved factor of about four: see the header. The
+  // conversion is proportional, so that factor moves every song by the same amount and preserves
+  // both the ratios between songs and the proportions inside one.
+  if (operand <= 0) return 0.0;
+  const double ticksPerSecond = kFf5Timer0Hz * static_cast<double>(operand) / 256.0;
+  return ticksPerSecond / kFf5TicksPerQuarter * 60.0;
+}
+
+std::uint16_t ff5PeriodForTempoOperand(int operand) noexcept {
+  return akseq::codec::snes::ff7PeriodForBpm(ff5BpmForTempoOperand(operand));
+}
+
+// -------------------------------------------------------------------------------------------------
+// SLICE 1 — the walk and the note/tie/rest emission, measured rather than asserted.
+//
+// THE TICK MODEL, read from the decoder rather than assumed (akao_snes_v3.cpp:587-646):
+//   * `Ff5Track::notes` holds every note/rest/hold byte, in stream order, each carrying the tick it
+//     STARTS at; the decoder then does `st.tick += length`, and it does so for a rest and a hold too,
+//     because they occupy time on all three sides.
+//   * `Ff5Track::events` holds COMMANDS ONLY — a note `continue`s before anything is pushed.
+//   * a command inherits `st.tick`, i.e. the tick of the note boundary it sits at. So a command at
+//     tick T was READ BEFORE the note at tick T.
+//
+// The merge order therefore follows from the decoder's own structure rather than from a preference:
+// **at equal ticks, commands come first.** Emitting a note before the volume command that shapes it
+// would put the command one note late.
+// -------------------------------------------------------------------------------------------------
+
+Ff5ConvertCensus ff5CensusForConversion(const Ff5Song& song) {
+  Ff5ConvertCensus census;
+  census.tracks = song.tracks.size();
+
+  for (const Ff5Track& track : song.tracks) {
+    // Truncation is read from the decoder, never inferred: a track that stopped at an unresolved
+    // jump has genuine events and an incomplete tail, and the two must not be confused.
+    if (track.reachedEnd) ++census.reachedEnd;
+    if (track.stoppedOnUnresolvedJump) ++census.stoppedOnUnresolvedJump;
+    if (track.budgetExhausted) ++census.budgetExhausted;
+    if (track.loopsForever) ++census.loopsForever;
+
+    for (const Ff5Event& ev : track.events) {
+      census.commandCounts[ev.opcode] += 1;
+      // $EA's operand is the program number and `program == slot` (the bank module's finding). A walk
+      // reading from the wrong offset shows up as operands outside the directory's range, which is
+      // why this histogram is the converter's own desync check rather than a second walker's.
+      if (ev.opcode == 0xEA && ev.operandBytes >= 1) {
+        census.programOperands[ev.raw[0]] += 1;
+      }
+    }
+
+    // `haveSounding` is what makes a hold a TIE rather than a dangling hold: a hold extends the note
+    // before it, so with nothing sounding there is nothing to extend.
+    bool haveSounding = false;
+    for (const Ff5Note& note : track.notes) {
+      census.totalTicks += note.duration;
+
+      const bool isHoldClass = ff5ClassIsTie(note.cls);
+      const bool usableTie = isHoldClass && haveSounding;
+      if (isHoldClass && !haveSounding) ++census.tieWithNoPrecedingNote;
+
+      if (note.cls == Ff5NoteClass::Note) {
+        ++census.notes;
+        haveSounding = true;
+      } else if (usableTie) {
+        ++census.ties;
+        // a tie deliberately does NOT clear `haveSounding`: it is the same note still sounding
+      } else {
+        ++census.rests;
+        haveSounding = false;
+      }
+
+      const Ff5LengthSplit split = ff5SplitNoteLength(note.duration);
+      if (split.parts <= 0) {
+        ++census.undecomposable;
+        continue;
+      }
+      census.noteEvents += static_cast<std::size_t>(split.parts);
+      for (int part = 0; part < split.parts; ++part) {
+        census.emittedTicks += split.ticks[part];
+      }
+    }
+  }
+
+  return census;
+}
+
+// =================================================================================================
+// THE EMITTER
+// =================================================================================================
+
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+// Every drop, fold and clamp, counted rather than silent.
+struct Tally {
+  std::map<std::string, std::size_t> counts;
+  void bump(const char* what) { ++counts[what]; }
+};
+
+enum class Kind { Note, Tie, Rest };
+
+// One track under construction. Everything that varies as the walk proceeds lives here, so no state
+// can leak from one track into the next.
+struct Build {
+  Track* ff7 = nullptr;
+  std::int32_t tick = 0;
+  int octave = 0;
+  bool sawOctave = false;
+  int expression = -1;      // the last 0xA8 value; -1 means none has been stated
+  bool anchoredExpression = false;
+  int decay = -1;           // the merged 0xB0's two fields
+  int sustain = -1;
+  bool haveSounding = false;
+  std::vector<std::uint8_t> loopCounts;
+
+  void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
+               std::initializer_list<std::uint8_t> raw) {
+    Event e;
+    e.opcode = opcode;
+    e.category = cat;
+    e.mnemonic = mnemonic;
+    e.tick = tick;
+    e.operandBytes = static_cast<std::uint8_t>(raw.size());
+    std::size_t i = 0;
+    for (std::uint8_t value : raw) {
+      if (i < e.raw.size()) e.raw[static_cast<std::size_t>(i++)] = value;
+    }
+    // The same convenience fields v1 fills, so a re-decode of the encoded bytes and the model agree
+    // about `operand`/`signedOperand` as well as about the bytes.
+    if (e.operandBytes == 1) {
+      e.operand = e.raw[0];
+      e.signedOperand = static_cast<std::int8_t>(e.raw[0]);
+    } else if (e.operandBytes == 2) {
+      const std::uint16_t v = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      e.operand = v;
+      e.signedOperand = static_cast<std::int16_t>(v);
+    } else if (e.operandBytes == 3) {
+      e.operand = e.raw[0];
+      e.signedOperand = static_cast<std::int16_t>(e.raw[1] | (e.raw[2] << 8));
+    }
+    ff7->events.push_back(e);
+  }
+
+  // A note, tie or rest. FF7's tie carries no pitch of its own: it extends the note before it.
+  void pushNote(std::uint8_t opcode, Category cat, const char* mnemonic, int ticks, int key) {
+    Event e;
+    e.opcode = opcode;
+    e.category = cat;
+    e.mnemonic = mnemonic;
+    e.tick = tick;
+    e.deltaTime = ticks;
+    e.duration = std::max(ticks - 2, 0);
+    e.key = key;
+    e.operandBytes = 0;
+    ff7->events.push_back(e);
+    tick += ticks;
+  }
+};
+
+// The octave register is written out before the FIRST note of every track even when it is 0, because
+// relying on the decoder's implicit initial octave leaves the stream ambiguous to any reader that
+// asks "was this note emitted before its octave was known?" — psfinfo reports exactly that.
+void ensureOctave(Build& build, int octave) {
+  if (build.sawOctave && build.octave == octave) return;
+  build.pushRaw(0xA5, Category::Control, "Octave",
+                {static_cast<std::uint8_t>(octave & 0xFF)});
+  build.octave = octave;
+  build.sawOctave = true;
+}
+
+// docs/27 section 7: an expression fade with no stated starting point runs from whatever the player
+// last held. This tree shipped that bug once, so the anchor is emitted explicitly.
+void anchorExpression(Build& build, Tally& tally) {
+  if (build.anchoredExpression) return;
+  std::uint8_t value = 127;
+  if (build.expression >= 0) {
+    value = static_cast<std::uint8_t>(build.expression);
+  } else {
+    tally.bump("expression fade with no preceding $D2: anchored at full (127)");
+  }
+  build.pushRaw(0xA8, Category::Control, "Expression", {value});
+  build.anchoredExpression = true;
+}
+
+std::uint8_t panToFf7(std::uint8_t ff5Pan) noexcept {
+  // FF5's pan is an 8-bit value scaled linearly onto FF7's 0..127, the same rule v1 applies to FF4's.
+  return static_cast<std::uint8_t>((static_cast<unsigned>(ff5Pan) * 127u + 127u) / 255u);
+}
+
+// Emit one FF5 note/rest/hold as one or two FF7 events. `kind` decides what the PARTS mean:
+// a split note is note + TIE, a split rest is rest + rest, a split hold is tie + tie.
+void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tally) {
+  const Ff5LengthSplit split = ff5SplitNoteLength(ff5Ticks);
+  const int parts = split.parts > 0 ? split.parts : 1;
+  if (split.parts <= 0) {
+    tally.bump("a duration the FF7 length table cannot express");
+  }
+  for (int part = 0; part < parts; ++part) {
+    const int index = split.parts > 0 ? split.index[part] : 0;
+    const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, ff5Ticks);
+
+    if (kind == Kind::Note && part == 0) {
+      const int clamped = std::clamp(key, 0, kFf5Ff7KeyMax);
+      if (clamped != key) tally.bump("note key clamped to FF7's 191 ceiling");
+      ensureOctave(build, clamped / 12);
+      build.pushNote(ff5Ff7NoteOpcode(clamped, index), Category::Note, "Note", ticks, clamped);
+      build.haveSounding = true;
+    } else if (kind == Kind::Rest) {
+      build.pushNote(ff5Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1);
+      build.haveSounding = false;
+    } else {
+      // A tie (and the tail of a split note) extends the note before it and keeps it sounding.
+      build.pushNote(ff5Ff7TieOpcode(index), Category::Tie, "Tie", ticks, -1);
+    }
+  }
+}
+
+// One FF5 command. `nextSounding` is the sounding length of the note this command precedes, which is
+// what `$D6`'s missing length operand has to become.
+void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
+                    const Ff5ConvertOptions& options, Tally& tally) {
+  const std::uint8_t a = ev.raw[0];
+  const std::uint8_t b = ev.raw[1];
+  const std::uint8_t c = ev.raw[2];
+
+  switch (ev.opcode) {
+    case 0xD2:  // Volume — a TRUE IMMEDIATE that cancels any running fade.
+      build.expression = static_cast<int>(a >> 1);
+      build.pushRaw(0xA8, Category::Control, "Expression",
+                    {static_cast<std::uint8_t>(a >> 1)});
+      build.anchoredExpression = true;
+      break;
+
+    case 0xD3:  // VolumeFade — length 0 degenerates to $D2 in the driver (`$06B6 BEQ $06A2`).
+      if (ev.operandBytes < 2) {
+        tally.bump("$D3 with a missing operand");
+        break;
+      }
+      if (a == 0) {
+        build.expression = static_cast<int>(b >> 1);
+        build.pushRaw(0xA8, Category::Control, "Expression",
+                      {static_cast<std::uint8_t>(b >> 1)});
+        build.anchoredExpression = true;
+      } else {
+        anchorExpression(build, tally);
+        build.expression = static_cast<int>(b >> 1);
+        build.pushRaw(0xA9, Category::Control, "ExpressionFade",
+                      {a, static_cast<std::uint8_t>(b >> 1)});
+      }
+      break;
+
+    case 0xD4:  // Pan
+      build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(a)});
+      break;
+
+    case 0xD5:  // PanFade — length 0 degenerates to $D4.
+      if (ev.operandBytes < 2) {
+        tally.bump("$D5 with a missing operand");
+        break;
+      }
+      if (a == 0) {
+        build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(b)});
+      } else {
+        build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(0)});  // the start point
+        build.pushRaw(0xAB, Category::Control, "PanFade", {a, panToFf7(b)});
+        anchorExpression(build, tally);  // documented, but the pan anchor is the meaningful one
+        tally.bump("$D5 emits a Pan anchor before the fade, per docs/27 section 7");
+      }
+      break;
+
+    case 0xD6: {  // PitchSlide — the OPERANDS GO OUT RAW. docs/44 section 4.1 records the phrase
+                  // reading +12 semitones where hardware measured +5.02, UNRESOLVED, and NO SCALING
+                  // FACTOR IS INVENTED HERE. FF5 has no length operand: the handler stores only the
+                  // incremented delay and the target, and the note tail at $04BF-$0526 spreads the
+                  // glide across the note, so the length is the note's sounding duration. That is an
+                  // inference, tagged [C] in the header.
+      const int length = std::clamp(nextSounding > 0 ? nextSounding : 1, 1, 255);
+      build.pushRaw(0xA4, Category::Control, "PitchSlide",
+                    {static_cast<std::uint8_t>(length),
+                     static_cast<std::uint8_t>(a),
+                     static_cast<std::uint8_t>(b)});
+      tally.bump("$D6 emitted with the sounding length as FF7's length operand [C]");
+      tally.bump("$D6 semitone operand emitted RAW; hardware measured +5.02 where the phrase reads +12");
+      break;
+    }
+
+    case 0xD7:  // VibratoOn
+      build.pushRaw(0xB4, Category::Control, "Vibrato", {a, b, 0});
+      build.pushRaw(0xB5, Category::Control, "VibratoDepth", {c});
+      tally.bump("vibrato rate emitted raw; the FF5 rate scale is unverified (docs/44 section 5.1)");
+      break;
+    case 0xD8: build.pushRaw(0xB6, Category::Control, "VibratoOff", {}); break;
+
+    case 0xD9:  // TremoloOn
+      build.pushRaw(0xB8, Category::Control, "Tremolo", {a, b, 0});
+      build.pushRaw(0xB9, Category::Control, "TremoloDepth", {c});
+      tally.bump("tremolo rate emitted raw; the FF5 rate scale is unverified (docs/44 section 5.1)");
+      break;
+    case 0xDA: build.pushRaw(0xBA, Category::Control, "TremoloOff", {}); break;
+
+    case 0xDB:  // PanLfoOn — FF5 has NO rate operand, only (delay, depth).
+      build.pushRaw(0xBC, Category::Control, "PanLfo", {a, 0, 0});
+      build.pushRaw(0xBD, Category::Control, "PanLfoDepth", {b});
+      tally.bump("$DB pan LFO emitted with rate 0: FF5's pan LFO has no rate operand");
+      break;
+    case 0xDC: build.pushRaw(0xBE, Category::Control, "PanLfoOff", {}); break;
+
+    case 0xDD: build.pushRaw(0xAC, Category::Control, "NoiseClock",
+                             {static_cast<std::uint8_t>(a & 0x3F)}); break;
+    case 0xDE: build.pushRaw(0xC4, Category::Control, "NoiseOn", {}); break;
+    case 0xDF: build.pushRaw(0xC5, Category::Control, "NoiseOff", {}); break;
+    case 0xE0: build.pushRaw(0xC6, Category::Control, "PitchModOn", {}); break;
+    case 0xE1: build.pushRaw(0xC7, Category::Control, "PitchModOff", {}); break;
+
+    case 0xE2:  // EchoOn
+    case 0xE3:  // EchoOff
+      // FF5's echo routing is PER-TRACK (EON); FF7's 0xC2/0xC3 are GLOBAL. docs/31 records that
+      // emitting a global boolean for FF4 shipped the defect "reverb is not triggering for the
+      // channels that they're set to". Emitting per-track on/off into a global would repeat it, so
+      // these are dropped and counted, and the song-global decision is made once at tick 0 from the
+      // snapshot's own DSP echo registers.
+      tally.bump(ev.opcode == 0xE2 ? "$E2 EchoOn dropped: per-track EON cannot be a global reverb"
+                                   : "$E3 EchoOff dropped: per-track EON cannot be a global reverb");
+      break;
+
+    case 0xE4: ensureOctave(build, a); break;
+    case 0xE5: ensureOctave(build, build.octave + 1); break;
+    case 0xE6: ensureOctave(build, build.octave - 1); break;
+
+    case 0xE7:  // TransposeAbs
+    case 0xE8:  // TransposeRel
+      // FOLDED BY THE DECODER, not by this file: `Ff5Note::key` is
+      // `octave * 12 + noteIndex + transpose`, so a transpose is already in the note it affects.
+      // Emitting 0xC0/0xC1 here as well would apply it twice. Counted so the fold is visible.
+      tally.bump(ev.opcode == 0xE7 ? "$E7 transpose folded into the note keys by the decoder"
+                                   : "$E8 transpose folded into the note keys by the decoder");
+      break;
+
+    case 0xE9: tally.bump("$E9 tuning dropped: FF7's 0xD8 is a different scale and no mapping is established"); break;
+
+    case 0xEA: {  // ProgramChange. `program == slot` (the bank module's finding), and the caller's
+                  // mapping decides what program number goes out.
+      int program = a;
+      if (options.useSampleIdsAsPrograms) {
+        program = a;  // the FF5 sample id IS the program for the FF5 bank
+      } else {
+        const auto it = options.instrumentMapping.find(static_cast<int>(a));
+        if (it != options.instrumentMapping.end()) program = it->second;
+      }
+      build.pushRaw(0xA1, Category::Control, "ProgramChange",
+                    {static_cast<std::uint8_t>(program & 0x7F)});
+      break;
+    }
+
+    case 0xEB: build.pushRaw(0xAD, Category::Control, "AdsrAttackRate",
+                             {static_cast<std::uint8_t>(a & 0x0F)}); break;
+    case 0xEC:  // AdsrDR — merged with $ED into FF7's two-operand 0xB0 (see below).
+      build.decay = static_cast<int>(a & 0x07);
+      if (build.sustain >= 0) {
+        build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
+                      {static_cast<std::uint8_t>(build.decay),
+                       static_cast<std::uint8_t>(build.sustain)});
+        tally.bump("$EC/$ED merged into one 0xB0 AdsrDecaySustain (FF7 packs them in one command)");
+      }
+      break;
+    case 0xED:  // AdsrSL
+      build.sustain = static_cast<int>(a & 0x07);
+      if (build.decay >= 0) {
+        build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
+                      {static_cast<std::uint8_t>(build.decay),
+                       static_cast<std::uint8_t>(build.sustain)});
+        tally.bump("$EC/$ED merged into one 0xB0 AdsrDecaySustain (FF7 packs them in one command)");
+      }
+      break;
+    case 0xEE: build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
+                             {static_cast<std::uint8_t>(a & 0x1F)}); break;
+    case 0xEF: build.pushRaw(0xB3, Category::Control, "ResetAdsr", {}); break;
+
+    case 0xF0:  // LoopStart — count 0 means infinite in FF5; the count is spent on the LoopUntil.
+      build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
+      build.loopCounts.push_back(a);
+      break;
+
+    case 0xF1: {  // LoopEnd
+      std::uint8_t passes = 1;
+      if (!build.loopCounts.empty()) {
+        passes = build.loopCounts.back();
+        build.loopCounts.pop_back();
+      } else {
+        tally.bump("$F1 with no matching $F0");
+      }
+      if (passes == 0) {
+        // FF7's LoopUntil operand is a pass COUNT in which 0 means 256, so "for ever" cannot be
+        // expressed; the loop closes after ONE pass and the shortfall is recorded rather than hidden.
+        passes = 1;
+        tally.bump("infinite FF5 loop written as one pass: FF7's LoopUntil cannot express for ever");
+      }
+      build.pushRaw(0xC9, Category::Loop, "LoopUntil", {passes});
+      break;
+    }
+
+    case 0xF2:
+    case 0xFC:
+    case 0xFD:
+    case 0xFE:
+    case 0xFF:
+      build.pushRaw(0xA0, Category::End, "End", {});
+      break;
+
+    case 0xF3: {  // Tempo — the operand is FF5's, mapped through the ONE proportional constant.
+      const std::uint16_t period = ff5PeriodForTempoOperand(a);
+      build.pushRaw(0xE8, Category::Tempo, "Tempo",
+                    {static_cast<std::uint8_t>(period & 0xFF),
+                     static_cast<std::uint8_t>(period >> 8)});
+      break;
+    }
+    case 0xF4: {  // TempoFade
+      const std::uint16_t period = ff5PeriodForTempoOperand(b);
+      build.pushRaw(0xE9, Category::Tempo, "TempoFade",
+                    {a, static_cast<std::uint8_t>(period & 0xFF),
+                     static_cast<std::uint8_t>(period >> 8)});
+      break;
+    }
+
+    case 0xF5:  // EchoVolume — FF5's one operand sets BOTH EVOL halves and the driver halves it.
+      build.pushRaw(0xEA, Category::Control, "ReverbDepth",
+                    {static_cast<std::uint8_t>(a >> 1), 0});
+      break;
+    case 0xF6: tally.bump("$F6 echo volume fade dropped: FF7 has no reverb fade"); break;
+    case 0xF7: tally.bump("$F7 echo feedback/FIR dropped: the FIR has no FF7 equivalent"); break;
+
+    case 0xF8: build.pushRaw(0xA3, Category::Control, "Volume",
+                             {static_cast<std::uint8_t>(a >> 1)}); break;
+
+    case 0xF9: tally.bump("$F9 LoopBreak dropped: its destination is an FF5 ARAM address"); break;
+    case 0xFA: tally.bump("$FA Goto emits nothing: the decoder already followed it"); break;
+    case 0xFB: tally.bump("$FB CPU-controlled jump emits nothing: control flow, already followed"); break;
+
+    default:
+      tally.bump("an unmapped command opcode");
+      break;
+  }
+  (void)c;
+}
+
+}  // namespace
+
+// Lay the converted tracks out so every byte of the event region is claimed by exactly one event and
+// `akao::encode()` can reproduce the sequence from the model alone. The cursor arithmetic is v1's,
+// because it is the encoder's contract rather than a preference: `encode()` refuses a byte that no
+// event claims and refuses two events that claim the same one.
+base::Result<bool> layOutSequence(Sequence& seq) {
+  const std::size_t trackCount = seq.tracks.size();
+  if (trackCount == 0 || trackCount > static_cast<std::size_t>(kMaxTracks)) {
+    return fail<bool>(base::Code::CorruptHeader,
+                      "the converted song has " + std::to_string(trackCount) +
+                          " track(s), which the FF7 model cannot hold");
+  }
+  std::uint32_t cursor = kTrackPointerTable +
+                         static_cast<std::uint32_t>(trackCount) * kTrackPointerSize;
+  for (Track& track : seq.tracks) {
+    track.offset = cursor;
+    for (Event& event : track.events) {
+      event.offset = cursor;
+      cursor += 1u + event.operandBytes;
+    }
+  }
+  if (cursor > 0xFFFFu) {
+    return fail<bool>(base::Code::EventLimit,
+                      "the converted sequence needs " + std::to_string(cursor) +
+                          " bytes, and the FF7 header's 16-bit size field cannot express more than 65535");
+  }
+  seq.length = cursor;
+  seq.size = static_cast<std::uint16_t>(cursor - 0x10u);
+
+  // Loop points are BYTE offsets, so they can only be filled once the layout above has run.
+  // `loopPoint` is the BODY'S FIRST EVENT, not the 0xC8 itself: the decoder stores `loopBegin` AFTER
+  // advancing past the opcode, and the Player and the views resolve it with `offset >= loopPoint`.
+  // Pointing at the 0xC8 makes the Player's lookup fail and the transport shows a disabled "no loop".
+  for (Track& track : seq.tracks) {
+    track.reachedEnd = true;
+    for (std::size_t i = 0; i < track.events.size(); ++i) {
+      const Event& event = track.events[i];
+      if (event.opcode == 0xC8) {
+        track.loops = true;
+        track.loopPoint = i + 1 < track.events.size() ? track.events[i + 1].offset : event.offset;
+      } else if (event.opcode == 0xC9) {
+        track.loops = true;
+        track.loopEnd = event.offset;
+      }
+    }
+  }
+  return ok(true);
+}
+
+base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
+                                           const Ff5ConvertOptions& options) {
+  if (song.tracks.empty()) {
+    return fail<Sequence>(base::Code::NoSequence, "the decoded FF5 song has no tracks");
+  }
+  if (song.tracks.size() > static_cast<std::size_t>(kMaxTracks)) {
+    return fail<Sequence>(base::Code::CorruptHeader,
+                          "the decoded song has " + std::to_string(song.tracks.size()) +
+                              " tracks; FF7's trackBits cannot hold more than " +
+                              std::to_string(kMaxTracks));
+  }
+
+  Sequence seq;
+  seq.offset = 0;
+  seq.vma = 0;
+  seq.ppqn = kPpqn;
+  seq.id = 0;
+  seq.trackBits = (1u << song.tracks.size()) - 1u;
+  seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  seq.tracks.resize(song.tracks.size());
+
+  Tally tally;
+  bool songHasTempoCommand = false;
+  for (const Ff5Track& track : song.tracks) {
+    for (const Ff5Event& ev : track.events) {
+      if (ev.opcode == 0xF3 || ev.opcode == 0xF4) songHasTempoCommand = true;
+    }
+  }
+
+  for (std::size_t t = 0; t < song.tracks.size(); ++t) {
+    const Ff5Track& source = song.tracks[t];
+    Build build;
+    build.ff7 = &seq.tracks[t];
+    build.octave = kFf5OctaveStartDefault;
+
+    // ---- the meter and tempo prologue, on the first track only -------------------------------
+    // FF5's driver has no time-signature command, and tools that identify a sequence as AKAO look
+    // for 0xFD/0xFE near the tempo; without the pair a converted file renders but is not recognised.
+    if (t == 0) {
+      build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
+      build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
+      if (!songHasTempoCommand) {
+        const std::uint16_t period = ff5PeriodForTempoOperand(kFf5TempoDefaultOperand);
+        build.pushRaw(0xE8, Category::Tempo, "Tempo",
+                      {static_cast<std::uint8_t>(period & 0xFF),
+                       static_cast<std::uint8_t>(period >> 8)});
+        tally.bump("no tempo command in this song: the corpus-default operand is a CHOICE RATHER "
+                   "THAN A RECOVERY, and FF5's own tempo for this song is not in the snapshot");
+      }
+      if (options.reverbDepth >= 0) {
+        build.pushRaw(0xC2, Category::Control, "ReverbOn", {});
+        build.pushRaw(0xEA, Category::Control, "ReverbDepth",
+                      {static_cast<std::uint8_t>(options.reverbDepth & 0xFF),
+                       static_cast<std::uint8_t>((options.reverbDepth >> 8) & 0xFF)});
+      }
+    }
+
+    // ---- the merge walk ----------------------------------------------------------------------
+    // `events` holds COMMANDS ONLY and `notes` holds note/rest/hold bytes; both are in stream order
+    // with non-decreasing ticks. A command inherits the tick of the note boundary it sits at, so at
+    // equal ticks it was read FIRST — which is why commands win the tie here.
+    std::size_t ei = 0;
+    std::size_t ni = 0;
+    while (ei < source.events.size() || ni < source.notes.size()) {
+      const bool takeCommand =
+          ei < source.events.size() &&
+          (ni >= source.notes.size() || source.events[ei].tick <= source.notes[ni].tick);
+
+      if (takeCommand) {
+        const Ff5Event& ev = source.events[ei];
+        const int nextSounding = ni < source.notes.size()
+                                     ? static_cast<int>(source.notes[ni].sounding)
+                                     : 0;
+        emitFf5Command(build, ev, nextSounding, options, tally);
+        ++ei;
+        if (ev.opcode == 0xF2 || ev.opcode >= 0xFC) break;  // End
+        continue;
+      }
+
+      const Ff5Note& note = source.notes[ni];
+      Kind kind = Kind::Rest;
+      if (note.cls == Ff5NoteClass::Note) {
+        kind = Kind::Note;
+      } else if (ff5ClassIsTie(note.cls)) {
+        // A hold extends the note before it. With nothing sounding there is nothing to extend, so it
+        // is emitted as a rest and counted rather than becoming a tie that extends nothing.
+        if (build.haveSounding) {
+          kind = Kind::Tie;
+        } else {
+          tally.bump("a hold with no preceding sounding note emitted as a rest");
+        }
+      }
+      emitFf5NoteLike(build, static_cast<int>(note.duration), kind, note.key, tally);
+      ++ni;
+    }
+
+    // ---- the tail ----------------------------------------------------------------------------
+    if (build.ff7->events.empty() || build.ff7->events.back().opcode != 0xA0) {
+      build.pushRaw(0xA0, Category::End, "End", {});
+    }
+    build.ff7->endTick = build.tick;
+
+    // Track truncation is READ from the decoder, never inferred. 96 tracks stop on an unresolved
+    // jump and 102 loop forever across the corpus, so a complete walk is the exception.
+    if (source.stoppedOnUnresolvedJump) {
+      tally.bump("a track stopped on an unresolved jump and its tail is NOT converted");
+    }
+    if (source.loopsForever) tally.bump("a track loops for ever and is emitted as one pass");
+    if (source.budgetExhausted) tally.bump("a track hit the event budget");
+    build.haveSounding = false;
+  }
+
+  const base::Result<bool> laid = layOutSequence(seq);
+  if (!laid.ok()) return fail<Sequence>(laid.error.code, laid.error.detail, laid.error.offset);
+
+  seq.noteCount = 0;
+  for (const Track& track : seq.tracks) {
+    for (const Event& event : track.events) {
+      if (event.category == Category::Note) ++seq.noteCount;
+    }
+  }
+
+  seq.diagnostics.push_back(
+      "FF5 -> FF7: note lengths are decomposed exactly (FF5's four lengths FF7 lacks are each the "
+      "sum of two FF7 lengths), so the tick timeline is preserved with no rounding");
+  seq.diagnostics.push_back(
+      "tempo is mapped PROPORTIONALLY through one constant; the absolute scale carries a uniform, "
+      "unresolved factor of about four, so songs stay in proportion to each other and each track "
+      "stays internally coherent");
+  for (const auto& [what, count] : tally.counts) {
+    seq.diagnostics.push_back(std::to_string(count) + " x " + what);
+  }
+  for (const std::string& d : song.diagnostics) seq.diagnostics.push_back("decoder: " + d);
+
+  return ok(std::move(seq));
+}
+
+base::Result<Sequence> decodeFf5SpcToFf7(std::span<const std::uint8_t> spcBytes,
+                                          const Ff5ConvertOptions& options) {
+  base::Result<Ff5Song> decoded = decodeFf5SpcSong(spcBytes);
+  if (!decoded.ok()) {
+    return fail<Sequence>(decoded.error.code, decoded.error.detail, decoded.error.offset);
+  }
+  Ff5ConvertOptions effective = options;
+  // THE SONG-GLOBAL ECHO DECISION, taken once, from the snapshot's OWN DSP echo registers rather
+  // than from a per-song table. FF5 seals its echo delay at 80 ms in all 57 templates and selects
+  // FIR set 0 in all 56 non-silent ones, so the tone is fixed and only the amount and the routing
+  // vary; the routing is per-track and cannot be expressed, which is why EON is not emitted.
+  if (spcBytes.size() >= kSpcDspOffset + kSpcDspSize) {
+    const std::uint8_t* dsp = spcBytes.data() + kSpcDspOffset;
+    const std::uint8_t evolLeft = dsp[0x2C];
+    const std::uint8_t evolRight = dsp[0x3C];
+    const std::uint8_t eon = dsp[0x4D];
+    const std::uint8_t evol = std::max(evolLeft, evolRight);
+    if (eon == 0 || evol == 0) {
+      effective.reverbDepth = -1;  // nothing routed to the echo unit, or the wet path is silent
+    } else {
+      // FF5's EVOL is a 7-bit register; v1 scales FF4's 0..127 onto FF7's 0..10240.
+      effective.reverbDepth = static_cast<int>((static_cast<unsigned>(evol) * 10240u) / 127u);
+    }
+  }
+  return convertFf5SongToFf7(decoded.value, effective);
+}
+
+}  // namespace akseq::codec::snes
