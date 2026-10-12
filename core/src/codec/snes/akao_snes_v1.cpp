@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <map>
 #include <set>
 #include <string>
@@ -1739,6 +1740,20 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
   seq.trackBits = (1u << order.size()) - 1u;
 
   bool anyTempo = false;
+  // THE ENDLESS LOOPS ARE COLLECTED SO THE SHARED WINDOW CAN BE COMPUTED ONCE, exactly as the NES import
+  // does it (`nes_to_akao.cpp`'s shared loop window). FF4 loops every track by jumping back for ever
+  // (docs/24 §2.1), and the tracks do NOT have to loop at the same length: measured on Main Theme, seven
+  // tracks loop over the whole song (384..8832) while the percussion track's pattern is 48 ticks
+  // (384..432). Each was written as ONE pass, so that track played once and then ended - the user's "the
+  // pedal hihat plays the sequence but only plays it once when it loops throughout the entire song".
+  // `0xC9`'s operand is the repeat count, so the fix is the same as the NES import's: give each endless
+  // track the repeats that fit the window every track shares (the LCM of the cycle lengths, capped).
+  struct PendingEndlessLoop {
+    std::size_t track = 0;
+    std::size_t event = 0;
+    std::int32_t length = 0;  // FF7 ticks, loop start to the closing LoopUntil
+  };
+  std::vector<PendingEndlessLoop> endlessLoops;
   for (int i : order) {
     Track track;
     const Ff7TrackBuild& build = builds[static_cast<std::size_t>(i)];
@@ -1746,7 +1761,73 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
     track.endTick = build.endTick;
     track.notesBeforeOctave = build.notesBeforeOctave;
     anyTempo = anyTempo || build.emittedTempo;
+    if (build.loopForever && build.loopEndTick > build.loopTick) {
+      // The closing `0xC9` this track's converter appended; the LAST one is the endless cycle's, since
+      // any counted loop inside the body closes earlier.
+      std::size_t closing = 0;
+      bool found = false;
+      for (std::size_t k = 0; k < track.events.size(); ++k) {
+        if (track.events[k].opcode == 0xC9) {
+          closing = k;
+          found = true;
+        }
+      }
+      if (found) {
+        endlessLoops.push_back({seq.tracks.size(), closing, build.loopEndTick - build.loopTick});
+      }
+    }
     seq.tracks.push_back(std::move(track));
+  }
+  // THE SHARED WINDOW. The transport loops the whole song at ONE window (`player.cpp`: `min(loopPoint)`
+  // to the end of the sequence), so a track whose cycle is a fraction of it must repeat inside that window
+  // or it sounds once per pass and then sits silent. Same rule, same cap and same reason as the NES
+  // import's `nes_to_akao.cpp`; if one of the two is changed, change the other.
+  if (endlessLoops.size() >= 2) {
+    constexpr std::int64_t kMaxWindowFactor = 16;
+    std::int64_t window = 0;
+    for (const PendingEndlessLoop& loop : endlessLoops) {
+      window = std::max<std::int64_t>(window, std::max(loop.length, 0));
+    }
+    const std::int64_t cap = window * kMaxWindowFactor;
+    bool capped = false;
+    for (const PendingEndlessLoop& loop : endlessLoops) {
+      if (loop.length <= 0) continue;
+      const std::int64_t next = std::lcm<std::int64_t>(window, loop.length);
+      if (next > cap || next <= 0) {
+        capped = true;
+        break;
+      }
+      window = next;
+    }
+    if (capped) {
+      window = 0;
+      for (const PendingEndlessLoop& loop : endlessLoops) {
+        window = std::max<std::int64_t>(window, std::max(loop.length, 0));
+      }
+    }
+    int filled = 0;
+    for (const PendingEndlessLoop& loop : endlessLoops) {
+      if (loop.track >= seq.tracks.size()) continue;
+      std::vector<Event>& events = seq.tracks[loop.track].events;
+      if (loop.event >= events.size()) continue;
+      const std::int64_t plays =
+          loop.length > 0 ? std::clamp<std::int64_t>(window / loop.length, 1, 255) : 1;
+      events[loop.event].operand = static_cast<std::int32_t>(plays);
+      events[loop.event].raw[0] = static_cast<std::uint8_t>(plays);
+      if (plays > 1) ++filled;
+    }
+    if (filled > 0) {
+      song.diagnostics.push_back(
+          "the FF4 tracks loop independently, so each endless track carries the repeats that fill the "
+          "song's shared window (" + std::to_string(window) +
+          " FF7 ticks, the least common multiple of the cycle lengths): " + std::to_string(filled) +
+          " track(s) repeat inside it, which is what the transport's single loop window needs");
+    }
+    if (capped) {
+      song.diagnostics.push_back(
+          "the endless FF4 cycles share no small common window, so every track keeps one pass and the "
+          "transport loops the longest one");
+    }
   }
   if (!anyTempo) {
     Event tempo;

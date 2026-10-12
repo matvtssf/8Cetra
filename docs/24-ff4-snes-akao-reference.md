@@ -1589,3 +1589,42 @@ stopped a mislabelled capture, and it is now a mandatory gate before sampling. T
 own; the second ignored its `--timeout` for some minutes and then also exited on its own. No process was
 killed, and the Item B data used here is from a later, single-instance session that fingerprinted 8/8 as
 Cry in Sorrow.
+
+## The endless loop's pass count, per track (2026-10-11)
+
+**This section corrects the conversion, not the reference.** §2.1's rule stands — FF4 loops a track by
+jumping back for ever — but the conversion to an FF7-form sequence wrote **one pass** for every endless
+track, and that is wrong for any song whose tracks loop at DIFFERENT lengths.
+
+The user heard it on Main Theme: *"the pedal hihat plays the sequence but only plays it once when it loops
+throughout the entire song. you can see the note region for it stops prematurely at the top."* The imported
+sequence (before the fix) said exactly that:
+
+| track | loop window (FF7 ticks) | cycle | `0xC9` operand |
+|---|---|---|---|
+| 1-7 | 384 .. 8832 | 8448 | 1 |
+| **8 (percussion)** | 384 .. **432** | **48** | 1 |
+
+Track 8's pattern is 48 ticks and the song's window is 8448, so one pass left it silent for 99% of the song,
+and its End at tick 432 is the "note region that stops prematurely".
+
+**The fix is the same rule the NES import uses** (`nes_to_akao.cpp`; the two are deliberately identical and
+say so in their comments, so a change to one must be made to the other). `0xC9`'s operand is the number of
+times the body plays, so after every track has been converted the code takes the **least common multiple**
+of the endless cycles as the song's shared window — the first tick at which every track is back where it
+started, and therefore the only tick at which a single-window loop is phase-correct — and writes
+`window / cycle` into each track's operand. The LCM is capped at 16x the longest cycle so two coprime
+lengths cannot ask for an unusable timeline; when the cap bites, every track keeps one pass and the
+diagnostic says so.
+
+Measured after the fix, on Main Theme: **track 8 = `0xC9 count 176`** (8448 / 48), tracks 1-7 unchanged at 1,
+and the export's own note reads *"the FF4 tracks loop independently, so each endless track carries the
+repeats that fill the song's shared window (8448 FF7 ticks, the least common multiple of the cycle
+lengths): 1 track(s) repeat inside it, which is what the transport's single loop window needs"*.
+
+**What the model still cannot express, stated rather than hidden:** the SNES driver loops each track
+independently and forever, so its tracks drift out of phase if their lengths are not multiples of one
+another; the LCM encoding keeps them phase-locked instead. For a song whose cycles divide the window
+exactly — Main Theme, and every FF4 song measured so far — the result is identical; a song whose cycles are
+mutually prime would be capped back to one pass and would need per-track loop windows in the player.
+
