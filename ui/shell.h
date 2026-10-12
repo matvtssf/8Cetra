@@ -260,6 +260,10 @@ class MainWindow : public QMainWindow {
   // when any check flag is present.
   void setSuppressModals(bool suppress) { suppressModals_ = suppress; }
 
+  void setShowKeyboardVelocityMeter(bool show) {
+    if (instruments_ != nullptr) instruments_->setShowVelocityMeter(show);
+  }
+
   [[nodiscard]] bool hasSong() const { return !seq_.tracks.empty(); }
   // THE TRANSPORT'S FOUR VERBS, each defined once. The buttons and the keys both call these, which is the
   // only way `Space` and the Play button can be guaranteed to do the same thing — the previous version had

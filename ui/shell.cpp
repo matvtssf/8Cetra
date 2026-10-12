@@ -2398,6 +2398,12 @@ void MainWindow::buildUi() {
   // Manifest export is performed explicitly via File menu, not triggered on field edits
   connect(instruments_, &InstrumentPanel::statusMessage, this,
           [this](const QString& text) { statusBar()->showMessage(text, 5000); });
+  connect(instruments_, &InstrumentPanel::auditionRequested, this,
+          [this](int sampleId, int key, int velocity, const std::array<std::uint8_t, 8>& adsr) {
+            playback_.playAuditionForSample(sampleId, key, velocity, adsr);
+          });
+  connect(instruments_, &InstrumentPanel::auditionStopped, this,
+          [this]() { playback_.stopAudition(); });
   mainStack_->addWidget(instruments_);  // index 1
 
   // --- MML: the sequence as text, where a narrow column would wrap every line ---
@@ -8739,6 +8745,27 @@ std::vector<std::string> MainWindow::auditionSelfTest() {
                 ": the piano key's click is connected in this window");
   out.push_back(std::string("audition: ") + (sounded ? "PASS" : "FAIL") +
                 ": the click started a note through the Playback");
+  if (instruments_ != nullptr && hasSong()) {
+    instruments_->setTab(0);
+    const int instBefore = playback_.auditionCount();
+    instruments_->auditionKeyPressForCheck(key, 100);
+    const int instAfter = playback_.auditionCount();
+    const int instPeak = playback_.auditionPeak();
+    instruments_->auditionKeyReleaseForCheck(key);
+    const bool instSounded = (instAfter > instBefore) && (instPeak > 0);
+    out.push_back(std::string("instrument tab audition: ") + (instSounded ? "PASS" : "FAIL") +
+                  ": instrument tab keyboard started note (peak=" + std::to_string(instPeak) + ")");
+
+    instruments_->setTab(1);
+    const int sampBefore = playback_.auditionCount();
+    instruments_->auditionKeyPressForCheck(key, 100);
+    const int sampAfter = playback_.auditionCount();
+    const int sampPeak = playback_.auditionPeak();
+    instruments_->auditionKeyReleaseForCheck(key);
+    const bool sampSounded = (sampAfter > sampBefore) && (sampPeak > 0);
+    out.push_back(std::string("sample tab audition: ") + (sampSounded ? "PASS" : "FAIL") +
+                  ": sample tab keyboard started note (peak=" + std::to_string(sampPeak) + ")");
+  }
   return out;
 }
 

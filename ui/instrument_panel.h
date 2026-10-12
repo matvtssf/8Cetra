@@ -104,11 +104,22 @@ class InstrumentPanel : public QWidget {
   // report, and a keyboard that lights nothing looks the same as one that is correct during a rest.
   [[nodiscard]] int soundingKeyCount() const;
 
+  // Visual velocity meter is hidden by default; can be enabled for debugging.
+  void setShowVelocityMeter(bool show);
+  [[nodiscard]] bool showVelocityMeter() const;
+
+  // Check / test helpers to simulate pressing and releasing a key on the keyboard.
+  void auditionKeyPressForCheck(int key, int velocity = 100);
+  void auditionKeyReleaseForCheck(int key);
+
  signals:
   // `path` is where the caller should write it. The panel does not touch the filesystem itself: where
   // the manifest lives is the shell's business, and a panel that wrote files would be untestable.
   void saveRequested();
   void statusMessage(const QString& text);
+  void auditionRequested(int sampleId, int key, int velocity,
+                         const std::array<std::uint8_t, 8>& adsr);
+  void auditionStopped();
 
  private:
   void rebuildList();

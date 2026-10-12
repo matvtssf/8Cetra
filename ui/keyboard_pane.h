@@ -118,6 +118,14 @@ class KeyboardPane : public QWidget {
   // Which key contains a point: BLACK KEYS FIRST, for the reason in the header.
   [[nodiscard]] int keyAt(const QPoint& pos) const;
 
+  // Visual velocity meter is hidden by default; can be enabled for debugging.
+  void setShowVelocityMeter(bool show);
+  [[nodiscard]] bool showVelocityMeter() const { return showVelocityMeter_; }
+
+  // Check / test helpers to simulate pressing and releasing a key.
+  void auditionKeyPressForCheck(int key, int velocity = 100);
+  void auditionKeyReleaseForCheck(int key);
+
  signals:
   void keyPressed(int key, int velocity);
   void keyReleased(int key);
@@ -167,6 +175,7 @@ class KeyboardPane : public QWidget {
   QRect whiteRect_[kKeyCount];
   QRect blackRect_[kKeyCount];
   bool laidOut_ = false;
+  bool showVelocityMeter_ = false;
 };
 
 }  // namespace akseq::ui

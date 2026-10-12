@@ -235,6 +235,10 @@ int main(int argc, char** argv) {
                                       QStringLiteral("Open the Nth song in the folder at 900ms (for checks)."),
                                       QStringLiteral("n"));
   parser.addOption(songSwitchOption);
+  QCommandLineOption debugVelocityOption(
+      QStringLiteral("debug-keyboard-velocity"),
+      QStringLiteral("Show visual velocity meter on the instrument/sample keyboard (for debugging)."));
+  parser.addOption(debugVelocityOption);
   parser.addPositionalArgument(QStringLiteral("song"), QStringLiteral("A .minipsf file to open."));
   parser.process(app);
 
@@ -250,6 +254,10 @@ int main(int argc, char** argv) {
   }
 
   akseq::ui::MainWindow window;
+
+  if (parser.isSet(debugVelocityOption)) {
+    window.setShowKeyboardVelocityMeter(true);
+  }
 
   // A persisted choice is honoured when no flag overrides it. It is read AFTER the flag and BEFORE the window
   // for the same ordering reason; without a settings file this is a no-op, which is the normal first run.

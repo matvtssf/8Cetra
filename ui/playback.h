@@ -216,6 +216,13 @@ class Playback {
   void playAuditionFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
                             const std::vector<std::uint8_t>& image, int program, int key,
                             int velocity = 100);
+
+  // Audition a specific sample (articulation id) with the given ADSR fields.
+  void playAuditionForSample(int sampleId, int key, int velocity,
+                             const std::array<std::uint8_t, 8>& adsr);
+  void playAuditionSampleFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                  const std::vector<std::uint8_t>& image, int sampleId, int key,
+                                  int velocity, const std::array<std::uint8_t, 8>& adsr);
   void stopAudition();
   [[nodiscard]] int liveGainOfTrack(std::size_t track) const noexcept {
     return player_ ? player_->liveGainOfTrack(track) : -1;
@@ -321,6 +328,8 @@ class Playback {
   int auditionCount_ = 0;       // UI thread only
   int lastAuditionProgram_ = 0;  // UI thread only, for the headless check's verdict line
   int lastAuditionKey_ = 0;
+  std::array<std::uint8_t, 8> lastAuditionAdsr_{};
+  bool hasAuditionAdsr_ = false;
   int auditionPeak_ = 0;  // the last slot's peak sample, so "it played" can be told from "it was silent"
   bool reverbBypassed_ = false;
   bool reverbSoloed_ = false;

@@ -38,7 +38,7 @@ Stated plainly, because a README that oversells is worse than none:
   `docs/08-playback-fidelity.md`.
 - **Japanese text input (IME) is not wired up.** The Japanese interface renders correctly; you
   cannot type Japanese into the tempo field.
-- **FF8 and FF9 AKAO are out of scope.** So are SPC import and custom sample banks.
+- **FF8 and FF9 AKAO are out of scope.** SNES (FF4 SPC/ROM) and NES (FF1, FF2, FF3 ROM) imports are now supported. Custom sample banks remain out of scope.
 
 ## You must supply your own fixtures
 
@@ -210,7 +210,8 @@ core/       the engine: no UI, no toolkit types
   include/akseq/edit/    the edit operations and the undo stack
   include/akseq/view/    piano-roll and song layout geometry
   include/akseq/loc/     localization
-app/        the Windows desktop application (all platform code lives here)
+ui/         the 8Cetra desktop application (Qt 6 shell)
+app/        the retired Win32 shell and audio subsystem
 tools/      command-line front ends
 tests/      the gates
 locales/    en.txt and ja.txt, the source of truth for every user-visible string
@@ -224,7 +225,7 @@ decision, and its verification log distinguishes claims checked against primary 
 claims merely recalled.
 
 Two documents are worth reading before changing anything: `docs/03-architecture.md` explains why
-this is a re-synthesiser rather than an emulator, and `docs/04-verification-strategy.md` explains
+this is a re-synthesiser rather than an emulator, and `docs/04-verification-and-testing.md` explains
 the rule that a skipped test is never a pass.
 
 ## Licence

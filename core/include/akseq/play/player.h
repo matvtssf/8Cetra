@@ -45,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -107,6 +108,10 @@ struct PlayerOptions {
   // It suppresses the layer at the CUE, so the primary keeps the track's full gain exactly as it did
   // before the feature existed. That is the correct "before" state, not an approximation of it.
   bool disableOverlay = false;
+
+  // When set, resolveProgram always returns this articulation index directly.
+  // Used for auditioning specific articulations from the instrument/sample panels.
+  std::optional<std::size_t> directArticulation;
 };
 
 // One entry of the synthetic bank. Public so a test can assert the mapping rather than trust it.
@@ -907,6 +912,7 @@ class Player {
   // note can key off the voices that just became muted - see the block at the top of render(). Only the
   // audio thread touches this one, so it is a plain member rather than an atomic.
   std::uint64_t muteMaskApplied_ = 0;
+  std::optional<std::size_t> directArticulation_;
 };
 
 // Render the whole song (or `maxSeconds`, whichever is shorter) to interleaved stereo PCM. For

@@ -52,6 +52,32 @@ void KeyboardPane::setTheme(const Theme& theme) {
   update();
 }
 
+void KeyboardPane::setShowVelocityMeter(bool show) {
+  if (showVelocityMeter_ != show) {
+    showVelocityMeter_ = show;
+    update();
+  }
+}
+
+void KeyboardPane::auditionKeyPressForCheck(int key, int velocity) {
+  pressedKey_ = key;
+  lastVelocity_ = velocity;
+  lastKey_ = key;
+  update();
+  emit keyPressed(key, velocity);
+}
+
+void KeyboardPane::auditionKeyReleaseForCheck(int key) {
+  if (pressedKey_ >= 0) {
+    const int k = pressedKey_;
+    pressedKey_ = -1;
+    update();
+    emit keyReleased(k);
+  } else {
+    emit keyReleased(key);
+  }
+}
+
 bool KeyboardPane::isBlackKey(int key) noexcept {
   // The pitch classes with a black key above them: C#, D#, F#, G#, A#. Written as a switch rather than
   // an arithmetic trick because the pattern is not uniform — that is the whole reason a keyboard has the
@@ -432,12 +458,14 @@ void KeyboardPane::paintEvent(QPaintEvent* event) {
   // (docs/19 item 3: "I'm not sure what the green lines are"), so the rule is no longer left to be guessed
   // from a colour: this line is the catalog's own sentence for it (`keyboard.velocity`) with the velocity
   // the last press produced in it, and it sits where the eye lands before the keys rather than on top of
-  // them.
-  p.setPen(theme_.textDim);
-  p.drawText(QRect(kSideMargin, 0, std::max(1, width() - kSideMargin * 2), kHintHeight),
-             Qt::AlignLeft | Qt::AlignVCenter,
-             QString::fromStdString(akseq::loc::tr(
-                 "keyboard.velocity", {{"velocity", std::to_string(lastVelocity_)}})));
+  // them. Kept available for debug, but hidden from the user by default.
+  if (showVelocityMeter_) {
+    p.setPen(theme_.textDim);
+    p.drawText(QRect(kSideMargin, 0, std::max(1, width() - kSideMargin * 2), kHintHeight),
+               Qt::AlignLeft | Qt::AlignVCenter,
+               QString::fromStdString(akseq::loc::tr(
+                   "keyboard.velocity", {{"velocity", std::to_string(lastVelocity_)}})));
+  }
 
   // The white keys first, edge to edge, so there is never a gap between two of them.
   for (int i = 0; i < kKeyCount; ++i) {
@@ -500,27 +528,30 @@ void KeyboardPane::paintEvent(QPaintEvent* event) {
   // and the number is the velocity that depth produced — the same function the mouse used, so what is on
   // screen cannot disagree with what was played. It stays after the button is released (dimmer), because a
   // marker that vanishes is a marker the user cannot look at; the bright form is the live press.
-  const int markedKey = pressedKey_ >= 0 ? pressedKey_ : lastKey_;
-  if (markedKey >= 0 && pressY_ >= 0) {
-    const QRect r = keyRect(markedKey);
-    if (r.isValid()) {
-      const bool live = pressedKey_ >= 0;
-      const int y = std::clamp(pressY_, r.top(), r.bottom());
-      QColor band = theme_.effectVelocity;
-      band.setAlpha(live ? 80 : 40);
-      p.fillRect(QRect(r.left(), y, r.width(), r.bottom() - y + 1), band);
-      QColor line = theme_.playhead;
-      line.setAlpha(live ? 255 : 130);
-      p.setPen(QPen(line, 2));
-      p.drawLine(r.left(), y, r.right(), y);
-      QColor ink = live ? theme_.playhead : theme_.textDim;
-      p.setPen(ink);
-      p.setFont(theme_.uiFont(-2, true));
-      if (y + 13 <= r.bottom()) {
-        p.drawText(QRect(r.left(), y + 1, r.width(), 12), Qt::AlignHCenter | Qt::AlignTop,
-                   QString::number(lastVelocity_));
+  // Kept available for debug, but hidden from the user by default.
+  if (showVelocityMeter_) {
+    const int markedKey = pressedKey_ >= 0 ? pressedKey_ : lastKey_;
+    if (markedKey >= 0 && pressY_ >= 0) {
+      const QRect r = keyRect(markedKey);
+      if (r.isValid()) {
+        const bool live = pressedKey_ >= 0;
+        const int y = std::clamp(pressY_, r.top(), r.bottom());
+        QColor band = theme_.effectVelocity;
+        band.setAlpha(live ? 80 : 40);
+        p.fillRect(QRect(r.left(), y, r.width(), r.bottom() - y + 1), band);
+        QColor line = theme_.playhead;
+        line.setAlpha(live ? 255 : 130);
+        p.setPen(QPen(line, 2));
+        p.drawLine(r.left(), y, r.right(), y);
+        QColor ink = live ? theme_.playhead : theme_.textDim;
+        p.setPen(ink);
+        p.setFont(theme_.uiFont(-2, true));
+        if (y + 13 <= r.bottom()) {
+          p.drawText(QRect(r.left(), y + 1, r.width(), 12), Qt::AlignHCenter | Qt::AlignTop,
+                     QString::number(lastVelocity_));
+        }
+        p.setFont(theme_.uiFont(-2));
       }
-      p.setFont(theme_.uiFont(-2));
     }
   }
 }

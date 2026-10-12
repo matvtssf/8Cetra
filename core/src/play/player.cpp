@@ -208,6 +208,7 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   pendingLayerKey_.assign(trackCount, -1);
   pendingLayerVoice_.assign(trackCount, kNoOverlayVoice);
   overlayDisabled_ = options.disableOverlay;
+  directArticulation_ = options.directArticulation;
 
   alternateVoiceOfTrack_.assign(trackCount, kNoAlternateVoice);
   alternateOnOfTrack_.assign(trackCount, false);
@@ -1526,6 +1527,7 @@ void Player::applyModulation(std::uint64_t frame) noexcept {
 }
 
 std::size_t Player::resolveProgram(std::int32_t program) const noexcept {
+  if (directArticulation_.has_value()) return *directArticulation_;
   const std::size_t p = static_cast<std::size_t>(program < 0 ? 0 : program);
   if (!bank_ || bank_->empty()) return p % 6;
   if (isOwa_ && p >= 53 && p <= 58 && bank_->articulationCount() >= 99) {

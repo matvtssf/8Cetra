@@ -38,7 +38,7 @@ Final Fantasy VII のオリジナル PlayStation サウンドトラックのた�
   リバースエンジニアリングの問題です — `docs/08-playback-fidelity.md` を参照してください。
 - **日本語入力 (IME) は未実装です。** 日本語インターフェースは正しく表示されますが、
   テンポ欄に日本語を入力することはできません。
-- **FF8 と FF9 の AKAO は対象外です。** SPC のインポートとカスタムサンプルバンクも同様です。
+- **FF8 と FF9 の AKAO は対象外です。** SNES (FF4 SPC/ROM) および NES (FF1, FF2, FF3 ROM) のインポートは対応済みです。カスタムサンプルバンクは引き続き対象外です。
 
 ## フィクスチャはご自身で用意してください
 
@@ -213,7 +213,8 @@ core/       エンジン: UI もツールキット型も含まない
   include/akseq/edit/    編集操作と undo スタック
   include/akseq/view/    ピアノロールと曲配置のジオメトリ
   include/akseq/loc/     ローカライズ
-app/        Windows デスクトップアプリケーション (プラットフォーム固有コードはすべてここ)
+ui/         8Cetra デスクトップアプリケーション (Qt 6 シェル)
+app/        旧 Win32 シェルおよびオーディオサブシステム
 tools/      コマンドラインフロントエンド
 tests/      ゲート
 locales/    en.txt と ja.txt。ユーザに見えるすべての文字列の唯一の出典
@@ -227,7 +228,7 @@ docs/       設計ドシエ — まず docs/README.md を読んでください
 区別しています。
 
 何かを変更する前に読む価値のある文書が 2 つあります。`docs/03-architecture.md` は、これが
-エミュレータではなく再合成器である理由を説明し、`docs/04-verification-strategy.md` は
+エミュレータではなく再合成器である理由を説明し、`docs/04-verification-and-testing.md` は
 スキップされたテストが決して合格にならないという規則を説明しています。
 
 ## ライセンス

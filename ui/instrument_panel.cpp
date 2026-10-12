@@ -243,6 +243,15 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
     emit statusMessage(QString::fromStdString(
         akseq::loc::tr("keyboard.pressed",
                        {{"key", std::to_string(key)}, {"velocity", std::to_string(velocity)}})));
+    const int sampleId =
+        (keyboard_->sampleForKey(key) >= 0) ? keyboard_->sampleForKey(key) : panelSample_;
+    if (sampleId >= 0 && envelope_ != nullptr) {
+      emit auditionRequested(sampleId, key, velocity, envelope_->fields());
+    }
+  });
+  connect(keyboard_, &KeyboardPane::keyReleased, this, [this](int key) {
+    Q_UNUSED(key);
+    emit auditionStopped();
   });
   detailColumn->addWidget(keyboard_);
   detailScroll->setWidget(details);
@@ -850,6 +859,22 @@ void InstrumentPanel::setSoundingFromSequence(const akseq::codec::akao::Sequence
 }
 
 int InstrumentPanel::soundingKeyCount() const { return soundingKeyCount_; }
+
+void InstrumentPanel::setShowVelocityMeter(bool show) {
+  if (keyboard_ != nullptr) keyboard_->setShowVelocityMeter(show);
+}
+
+bool InstrumentPanel::showVelocityMeter() const {
+  return keyboard_ != nullptr && keyboard_->showVelocityMeter();
+}
+
+void InstrumentPanel::auditionKeyPressForCheck(int key, int velocity) {
+  if (keyboard_ != nullptr) keyboard_->auditionKeyPressForCheck(key, velocity);
+}
+
+void InstrumentPanel::auditionKeyReleaseForCheck(int key) {
+  if (keyboard_ != nullptr) keyboard_->auditionKeyReleaseForCheck(key);
+}
 
 QString InstrumentPanel::sampleViewSummary() const {
   if (sampleView_ == nullptr) return QStringLiteral("(no sample view)");

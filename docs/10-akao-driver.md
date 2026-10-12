@@ -623,3 +623,45 @@ backward conditional branch is usually just a small loop — this driver has **1
 them waits would have been a worse error than the one being fixed. What matters is the asymmetry: the
 idle loop is **one** pattern and it is the only one that means the program finished, and everything else
 in that count can exit.
+
+---
+
+## 10.13 Multi-Collection Sample Bank Architecture & One-Winged Angel Choir (Articulations 93..98)
+
+FF7's sound driver supports secondary sample collections loaded alongside the primary sample bank. In the original game data:
+- **Collection 1 (Primary Bank)**: 93 articulations (0..92) loaded to SPU destination `0x01010` occupying 483,216 bytes (`0x75F90`), ending at `0x76FA0`.
+- **Collection 2 (Choir Bank)**: 6 choir articulations (`achoir`, `bchoir`, `c1choir`, `c2choir`, `dchoir`, `echoir`), unique to *One-Winged Angel* (`sequence.id == 82`).
+
+### 10.13.1 Non-Overlapping SPU Memory Relocation (`0x80000`)
+Historically, naive loaders placed Collection 2 directly over `0x38560..0x75A40` in SPU RAM, overwriting instruments 53..58 (tom, drumroll, Kbass, Abass, banjo, fiddle) and corrupting any song referencing RAM above `0x38560` (e.g. Cosmo Canyon, Wutai).
+
+In this application's engine:
+1. `kRamBytes` in `spu_voice.h` is expanded to 1 MB (`1024u * 1024u`).
+2. Collection 1's 93 articulations (0..92) remain completely intact at `0x01010..0x76FA0`.
+3. Collection 2 is relocated to start at **`0x80000`**, cleanly above Collection 1 with zero address overlap.
+4. Collection 2's articulations are given distinct IDs **93..98** (`AkaoBank::articulations[93..98]`).
+5. For *One-Winged Angel* (`sequence.id == 82`), sequence program changes 53..58 dynamically resolve via `Player::resolveProgram` to articulations 93..98, allowing all 90 songs across the soundtrack to play cleanly without RAM conflicts.
+
+---
+
+## 10.14 Sample Offsetting (Opcode `0xF2` ProgramChangeNoAttack) & Attack Bypass
+
+Several songs (*One-Winged Angel*, *The Fanfare Theme*, *The Prelude*, *Staff Roll*, *Reunion*, *Buried in the Snow*) use string articulations (such as sample 42) with immediate sustain rather than the slow swelling attack inherent to the beginning of the sample recording.
+
+### 10.14.1 Mechanism: `0xF2` vs `0xA1`
+This behaviour is encoded directly in the sequence stream via two distinct program change opcodes:
+* **`0xA1` (`ProgramChange`, MML `@`)**: Standard program change. Voice playback begins at the sample's attack boundary, `art.spuStart`.
+* **`0xF2` (`ProgramChangeNoAttack`, MML `@@`)**: Immediate sustain program change. The driver configures the SPU voice start address to **`art.spuLoop`**, skipping the initial attack swell completely and immediately playing from the sustained loop region.
+
+### 10.14.2 Engine & Sequencer Implementation
+- In `Player` and `voiceTrace`, `noAttackOfTrack_[track]` is latched on `0xF2`.
+- When key-on occurs with `noAttack` active, `voice.startBlock` is computed as `art.spuLoop / 16u` rather than `art.spuStart / 16u`.
+- Exposed in the UI sequencer rack and automation lanes as `EffectKind::SampleOffset` ("Sample Offset").
+
+---
+
+## 10.15 Opcode `0xF4` Overlay Voice Layering (*Anxious Heart*)
+
+Opcode `0xF4` is a dual-voice articulation layer command observed in `104 Anxious Heart`.
+- Rather than sounding a single SPU channel per note event, `0xF4` instructs the voice allocator to trigger two complementary string articulations simultaneously across paired hardware channels (e.g. keying 10 sounding voices across the track strip).
+- This explains why *Anxious Heart* renders with double the audible voice count of standard rippers and accounts for the rich layered string texture in the original PlayStation game. Detailed measurements and channel traces are documented in [docs/21-akao-overlay-voice-research.md](21-akao-overlay-voice-research.md).

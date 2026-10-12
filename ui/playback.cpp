@@ -1,6 +1,7 @@
 #include "playback.h"
 
 #include "akseq/audio/audio_output.h"
+#include "akseq/chip/spu_adsr.h"
 #include "akseq/edit/effect_lanes.h"
 
 #include <algorithm>
@@ -235,6 +236,17 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     ++auditionCount_;
     lastAuditionProgram_ = program & 0x7F;
     lastAuditionKey_ = key;
+    if (bank != nullptr) {
+      const std::size_t artIdx = bank->articulationForProgram(program);
+      if (artIdx < bank->articulations.size()) {
+        lastAuditionAdsr_ = bank->articulations[artIdx].adsrFields;
+        hasAuditionAdsr_ = true;
+      } else {
+        hasAuditionAdsr_ = false;
+      }
+    } else {
+      hasAuditionAdsr_ = false;
+    }
     auditionPeak_ = peak;
     auditionActive_.store(true, std::memory_order_relaxed);
   }
@@ -245,27 +257,179 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
   if (output_ == nullptr || !output_->isRunning()) startAudio();
 }
 
+void Playback::playAuditionForSample(int sampleId, int key, int velocity,
+                                     const std::array<std::uint8_t, 8>& adsr) {
+  playAuditionSampleFromBank(bank_, image_, sampleId, key, velocity, adsr);
+}
+
+void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::play::AkaoBank>& bank,
+                                         const std::vector<std::uint8_t>& image, int sampleId,
+                                         int key, int velocity,
+                                         const std::array<std::uint8_t, 8>& adsr) {
+  if (bank == nullptr) return;
+  if (output_ == nullptr) startAudio();
+  if (key < 0 || key > 127) return;
+  if (sampleId < 0 || static_cast<std::size_t>(sampleId) >= bank->articulationCount()) return;
+  velocity = std::clamp(velocity, akseq::edit::NoteVelocities::kMin, akseq::edit::NoteVelocities::kMax);
+
+  akseq::codec::akao::Sequence one;
+  one.ppqn = akseq::codec::akao::kPpqn;
+  akseq::codec::akao::Track track;
+  track.offset = 0;
+
+  akseq::codec::akao::Event programEvent;
+  programEvent.offset = 0;
+  programEvent.opcode = 0xA1;
+  programEvent.operandBytes = 1;
+  programEvent.raw[0] = static_cast<std::uint8_t>(sampleId & 0x7F);
+  programEvent.category = akseq::codec::akao::Category::Control;
+  programEvent.mnemonic = "ProgramChange";
+  programEvent.tick = 0;
+  programEvent.operand = sampleId & 0x7F;
+  track.events.push_back(programEvent);
+
+  int offset = 1;
+  auto addAdsr = [&](std::uint8_t opcode, std::uint8_t val) {
+    akseq::codec::akao::Event e;
+    e.offset = offset++;
+    e.opcode = opcode;
+    e.operandBytes = 1;
+    e.raw[0] = val;
+    e.operand = val;
+    e.category = akseq::codec::akao::Category::Control;
+    e.mnemonic = "Adsr";
+    e.tick = 0;
+    track.events.push_back(e);
+  };
+
+  addAdsr(0xAD, adsr[0]);
+  addAdsr(0xAE, adsr[1]);
+  addAdsr(0xAF, adsr[2]);
+  addAdsr(0xB1, adsr[3]);
+  addAdsr(0xB2, adsr[4]);
+  addAdsr(0xB7, adsr[5]);
+  addAdsr(0xBB, adsr[6]);
+  addAdsr(0xBF, adsr[7]);
+
+  const std::uint32_t noteOffset = static_cast<std::uint32_t>(offset++);
+  akseq::codec::akao::Event note;
+  note.offset = noteOffset;
+  note.opcode = 0x80;
+  note.category = akseq::codec::akao::Category::Note;
+  note.mnemonic = "Note";
+  note.tick = 0;
+  note.key = key;
+  note.duration = 800;
+  track.events.push_back(note);
+
+  akseq::codec::akao::Event end;
+  end.offset = offset++;
+  end.opcode = 0xFF;
+  end.category = akseq::codec::akao::Category::End;
+  end.mnemonic = "End";
+  end.tick = 800;
+  track.events.push_back(end);
+  track.endTick = 800;
+  track.reachedEnd = true;
+  one.tracks.push_back(std::move(track));
+
+  akseq::codec::akao::Sequence toPlay = one;
+  if (velocity != akseq::edit::NoteVelocities::kDefault) {
+    akseq::edit::NoteVelocities auditionVelocity;
+    auditionVelocity.set(0, noteOffset, velocity);
+    toPlay = akseq::edit::expandVelocityForPlayback(one, auditionVelocity);
+  }
+
+  akseq::play::PlayerOptions options;
+  options.sampleRate = kSampleRate;
+  options.bank = bank;
+  options.image = image;
+  options.loop = false;
+  options.directArticulation = static_cast<std::size_t>(sampleId);
+
+  akseq::play::Player auditioner(toPlay, options);
+  std::vector<std::int16_t> pcm(kAuditionFrames * 2, 0);
+  auditioner.render(pcm.data(), kAuditionFrames);
+
+  int peak = 0;
+  for (std::int16_t sample : pcm) peak = std::max(peak, std::abs(static_cast<int>(sample)));
+
+  {
+    std::lock_guard<std::mutex> lock(auditionMutex_);
+    auditionPcm_ = std::move(pcm);
+    auditionPos_ = 0;
+    ++auditionCount_;
+    lastAuditionProgram_ = sampleId;
+    lastAuditionKey_ = key;
+    lastAuditionAdsr_ = adsr;
+    hasAuditionAdsr_ = true;
+    auditionPeak_ = peak;
+    auditionActive_.store(true, std::memory_order_relaxed);
+  }
+
+  if (output_ == nullptr || !output_->isRunning()) startAudio();
+}
+
 void Playback::stopAudition() {
-  // THE KEY-OFF. The slot is pre-rendered, so a real ADSR release cannot be asked for after the fact;
-  // what a key-up CAN get is the note's remaining tail faded out over ~125 ms — audibly a release rather
-  // than the click a hard cut makes. The slot stays ACTIVE: the faded tail plays out under the device
-  // thread's own cursor and the slot ends by itself.
   std::lock_guard<std::mutex> lock(auditionMutex_);
   if (!auditionActive_.load(std::memory_order_relaxed)) return;
   const std::size_t available = auditionPcm_.size() / 2;
   const std::size_t pos = auditionPos_;
   if (pos >= available) return;
-  const std::size_t fade = std::min<std::size_t>(available - pos, kSampleRate / 8);
-  for (std::size_t i = 0; i < fade; ++i) {
-    const double g = 1.0 - static_cast<double>(i) / static_cast<double>(fade);
-    const auto left = static_cast<double>(auditionPcm_[(pos + i) * 2]) * g;
-    const auto right = static_cast<double>(auditionPcm_[(pos + i) * 2 + 1]) * g;
-    auditionPcm_[(pos + i) * 2] =
-        static_cast<std::int16_t>(std::clamp(left, -32768.0, 32767.0));
-    auditionPcm_[(pos + i) * 2 + 1] =
-        static_cast<std::int16_t>(std::clamp(right, -32768.0, 32767.0));
+
+  if (hasAuditionAdsr_) {
+    // Stepping the SPU envelope from key-on up to pos, then calling keyOff()
+    // and ticking to compute the release curve from the shown ADSR.
+    chip::spu::Envelope env;
+    env.configure(akseq::play::adsrFromFields(lastAuditionAdsr_.data()));
+    env.keyOn();
+    for (std::size_t i = 0; i < pos; ++i) {
+      env.tick();
+    }
+    const std::int32_t levelAtKeyOff = env.level;
+    env.keyOff();
+
+    std::size_t fade = 0;
+    const std::size_t maxRelease = std::min<std::size_t>(available - pos, kSampleRate * 4);
+    while (fade < maxRelease && env.isOn() && env.level > 0) {
+      const double g = levelAtKeyOff > 0
+                           ? (static_cast<double>(env.level) / static_cast<double>(levelAtKeyOff))
+                           : 0.0;
+      const auto left = static_cast<double>(auditionPcm_[(pos + fade) * 2]) * g;
+      const auto right = static_cast<double>(auditionPcm_[(pos + fade) * 2 + 1]) * g;
+      auditionPcm_[(pos + fade) * 2] =
+          static_cast<std::int16_t>(std::clamp(left, -32768.0, 32767.0));
+      auditionPcm_[(pos + fade) * 2 + 1] =
+          static_cast<std::int16_t>(std::clamp(right, -32768.0, 32767.0));
+      ++fade;
+      env.tick();
+    }
+    if (fade == 0) {
+      const std::size_t clickFade =
+          std::min<std::size_t>(available - pos, static_cast<std::size_t>(64));
+      for (std::size_t i = 0; i < clickFade; ++i) {
+        const double g = 1.0 - static_cast<double>(i) / static_cast<double>(clickFade);
+        auditionPcm_[(pos + i) * 2] = static_cast<std::int16_t>(auditionPcm_[(pos + i) * 2] * g);
+        auditionPcm_[(pos + i) * 2 + 1] =
+            static_cast<std::int16_t>(auditionPcm_[(pos + i) * 2 + 1] * g);
+      }
+      fade = clickFade;
+    }
+    auditionPcm_.resize((pos + fade) * 2);
+    hasAuditionAdsr_ = false;
+  } else {
+    const std::size_t fade = std::min<std::size_t>(available - pos, kSampleRate / 8);
+    for (std::size_t i = 0; i < fade; ++i) {
+      const double g = 1.0 - static_cast<double>(i) / static_cast<double>(fade);
+      const auto left = static_cast<double>(auditionPcm_[(pos + i) * 2]) * g;
+      const auto right = static_cast<double>(auditionPcm_[(pos + i) * 2 + 1]) * g;
+      auditionPcm_[(pos + i) * 2] =
+          static_cast<std::int16_t>(std::clamp(left, -32768.0, 32767.0));
+      auditionPcm_[(pos + i) * 2 + 1] =
+          static_cast<std::int16_t>(std::clamp(right, -32768.0, 32767.0));
+    }
+    auditionPcm_.resize((pos + fade) * 2);
   }
-  auditionPcm_.resize((pos + fade) * 2);
 }
 
 void Playback::mixAudition(std::int16_t* interleaved, std::size_t frames) noexcept {
