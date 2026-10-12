@@ -513,7 +513,7 @@ void Playback::stopAudition() {
     // THE JOIN'S BIGGEST SAMPLE STEP, gated: the number that says whether this is a crossfade or a cut. A hard
     // handover's first frame differs from the last frame of the note by the note's own amplitude; a crossfaded
     // one stays close to the waveform's own step.
-    if (akseq::base::debugEnv("AKSEQ_AUDITION_FLAG_CHECK")) {
+    if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
       int biggestStep = 0;
       for (std::size_t i = 1; i < joined.size() / 2; ++i) {
         biggestStep = std::max(biggestStep, std::abs(static_cast<int>(joined[i * 2]) -
