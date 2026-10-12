@@ -982,12 +982,17 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
         return static_cast<std::uint8_t>((level >> 1) & 0x7F);
       };
       // The program's FIRST byte is where the volume jumps to, so it is an instant set rather than a fade
-      // from wherever the previous note left the track.
-      push1(0xA3, Category::Control, "Volume", levelToExpression(program.front()));
+      // from wherever the previous note left the track. Both Volume and Expression are initialized so that
+      // fade-ins starting at a non-zero volume (e.g. strings) ramp smoothly from that starting value.
+      const std::uint8_t startLevel = levelToExpression(program.front());
+      push1(0xA3, Category::Control, "Volume", startLevel);
+      push1(0xA8, Category::Control, "Expression", startLevel);
+      if (walk.ff7 != nullptr) walk.ff7->volume = startLevel;
       tally(folded_, 0xDC,
-            "the first level of the envelope program is written as an instant Volume, and the rest as "
-            "ExpressionFades (the program itself is not a PSX envelope register)");
+            "the first level of the envelope program is written as an instant Volume and Expression, "
+            "and the rest as ExpressionFades (the program itself is not a PSX envelope register)");
       std::size_t at = 1;
+      std::int64_t currentTick = walk.tick7;
       while (at < program.size()) {
         // The run's direction: a descending run is a fade-out, an ascending one a fade-in. A flat run is
         // skipped entirely - asking for the level the track is already at is a no-op the driver performs
@@ -1007,9 +1012,11 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
           if (steps != length) {
             tally(clamped_, 0xDC, "an envelope program's run is longer than 0xA9's one-byte length");
           }
-          const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(length),
-                                                levelToExpression(program[end - 1])};
-          pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", walk.tick7, raw);
+          const std::uint8_t targetExpr = levelToExpression(program[end - 1]);
+          const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(length), targetExpr};
+          pushFf7(walk, 0xA9, Category::Control, "ExpressionFade", currentTick, raw);
+          currentTick += length;
+          if (walk.ff7 != nullptr) walk.ff7->volume = targetExpr;
         }
         at = end;
       }
@@ -1603,19 +1610,18 @@ std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> r
   return {};
 }
 
-// The PSX release rate for an FF4 GAIN exponential-decrease rate (`0xDD`'s operand, 0..23).
-//
-// THE TWO SCALES RUN IN OPPOSITE DIRECTIONS, so this cannot be the identity - which is what it was, and
-// which sent GAIN rate 17 (a 3.6 ms decrease) to PSX rate 17 (a release that never reaches -60 dB inside
-// ten seconds). Measured on this project's own SPU model (tests/akao_bank_collections.cpp prints the whole
-// sweep): PSX rate 0 = instant, 4 = 4.7 ms, 8 = 54 ms, 12 = 503 ms, 16 = 8 s, 20 and up = no tail inside
-// ten seconds. The S-DSP side is a logarithmic decrement of (rate + 1) per sample over an 11-bit counter,
-// i.e. 63.97 / (rate + 1) ms. Anchoring the two ends of the usable range gives one PSX step per four GAIN
-// steps: GAIN 0 -> PSX 8 (54 ms against the model's 64 ms), GAIN 17 -> PSX 4 (4.7 ms against 3.6 ms),
-// GAIN 23 -> PSX 3. The mapping is monotone DECREASING and is the one place this fit lives.
+// The PSX release rate for an FF4 GAIN exponential-decrease rate (`0xDD`'s operand, 0..31).
+// Measured against real SPU envelope decay (docs/45 section 5.2 and docs/46 section 4):
+// GAIN rate 17 ($B1, FF4 declick note-off) takes 0.95 s to -40 dB and 2.44 s to -60 dB on SNES,
+// which matches PSX release field 14 (2014 ms on PS1 SPU), exactly agreeing with ff4AdsrFields()[4].
+constexpr std::array<std::uint8_t, 32> kPsxReleaseRateForGainRate = {
+    16, 16, 16, 16, 16, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14, 14,
+    14, 14, 13, 13, 12, 12, 11, 11, 10, 10,  9,  9,  8,  7,  6,  6};
+
 std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept {
-  const int step = static_cast<int>(gainRate) / 4;
-  return static_cast<std::uint8_t>(std::clamp(8 - step, 2, 8));
+  const unsigned rate =
+      std::min<unsigned>(gainRate, static_cast<unsigned>(kPsxReleaseRateForGainRate.size()) - 1u);
+  return kPsxReleaseRateForGainRate[rate];
 }
 
 // The PSX DECAY field (0..15, the low nibble 0xB0 carries) for a GAIN rate - FITTED, NOT CALIBRATED.
