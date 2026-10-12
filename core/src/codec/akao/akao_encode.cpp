@@ -771,6 +771,13 @@ void layoutImageLessSequence(Sequence& seq) {
       end.mnemonic = "End";
       end.opcode = 0xA0;
       end.operandBytes = 0;
+      // THE END BYTE BELONGS AT THE TRACK'S END, NOT AT TICK 0. Left at the default it was the LAST
+      // event in the list sitting at tick 0, so the re-grid's cursor clamp pushed it forward by the
+      // whole song - and that single artifact then dominated the diagnostic: measured on FF3 song 42
+      // every one of the five tracks reported `moved=1 large=1 worst=<its full length>`, and tracks 3,
+      // 4 and 5 reported NOTHING ELSE. A terminator has no time of its own, so placing it where the
+      // track already ends is both more truthful and removes the false "worst shift = 6268 ticks".
+      end.tick = track.events.empty() ? 0 : track.events.back().tick;
       track.events.push_back(end);
     } else {
       track.events.back().opcode = 0xA0;
@@ -783,7 +790,33 @@ void layoutImageLessSequence(Sequence& seq) {
   // changes the event count, and the offsets are derived from the event count.
   RegridReport regrid;
   for (Track& track : seq.tracks) {
-    regridTrackToWritableTicks(track, &regrid);
+    RegridReport perTrack;
+    regridTrackToWritableTicks(track, &perTrack);
+    // WHICH TRACK OWNS THE SHIFT, PERMANENTLY. `moved`/`movedMaterially` are summed over every track
+    // and both passes, so one alarming total says nothing about which track to look at - and two rounds
+    // were spent forming hypotheses about the wrong one. This split is what found the real answer: an
+    // `End` event left at tick 0 made every track report `moved=1 large=1 worst=<its full length>`, and
+    // tracks 3, 4 and 5 reported nothing else at all. A per-track line costs nothing and is emitted
+    // only when a track actually moved.
+    if (perTrack.moved != 0) {
+      char split[224];
+      std::snprintf(split, sizeof(split),
+                    "re-grid track with %zu event(s): moved %zu (pass 1 %zu, pass 2 %zu), %zu by more "
+                    "than half a second, worst %d tick(s)",
+                    track.events.size(), perTrack.moved, perTrack.pass1Moved, perTrack.pass2Moved,
+                    perTrack.movedMaterially, perTrack.worstShift);
+      seq.diagnostics.push_back(split);
+    }
+    regrid.moved += perTrack.moved;
+    regrid.movedMaterially += perTrack.movedMaterially;
+    regrid.worstShift = std::max(regrid.worstShift, perTrack.worstShift);
+    regrid.pass1Moved += perTrack.pass1Moved;
+    regrid.pass1Materially += perTrack.pass1Materially;
+    regrid.pass1Worst = std::max(regrid.pass1Worst, perTrack.pass1Worst);
+    regrid.pass2Moved += perTrack.pass2Moved;
+    regrid.pass2Materially += perTrack.pass2Materially;
+    regrid.pass2Worst = std::max(regrid.pass2Worst, perTrack.pass2Worst);
+    regrid.coarsenedRuns += perTrack.coarsenedRuns;
   }
   if (regrid.moved != 0) {
     // TALLIED, NOT HIDDEN. The re-grid is a real change to the exported timing - the model's own
