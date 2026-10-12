@@ -2024,6 +2024,40 @@ you which inputs those are.** State the coverage of a null test — how many ent
 pass rate means less than it appears to. "15/15" from a hand-picked set is a different claim from "256/256
 exhaustive", and this round published the former as though it were the latter until the author caught it.
 
+### 5A.9 An error that makes the numbers look better is the one that does not get questioned
+
+**The single most useful lesson of the round, and it came out of a tally rather than a test.** Six arithmetic
+errors were caught here. Recording who caught them, and **which direction each pushed**, produces a pattern
+that is not random:
+
+| # | the error | caught by | direction |
+|---|---|---|---|
+| 1 | BPM and ticks-per-second columns conflated | a second author | neutral (both looked wrong) |
+| 2 | the driver's init value chosen as the tempo default | the author, on computing the magnitude | **reassuring** — a defensible-looking default |
+| 3 | ceiling quoted as 45.45 where the operand is a byte (45.28) | **a proof harness, not a person** | neutral |
+| 4 | a beat-unit conversion applied to a formula that had already done it | the Lead, on recomputation | **reassuring** — it made an impossible tempo law look correct |
+| 5 | period/BPM direction inverted, so "too slow" read as "too fast" | a second author, by **running the shipped function** | **reassuring** — it argued the conversion was already in range |
+| 6 | a numeric instruction from the Lead, refused and disproved by measurement | a second author | — |
+
+**Three of the six were the Lead's, and two of those three pushed the numbers in the reassuring
+direction.** Error 4 is the clearest: a wrong tempo law was declared "not broken at all" on the strength of
+an invented factor of 4, and it took a recomputation from first principles to show the formula already
+contained the conversion. Error 5 argued the converted output was fine when it was four times too slow.
+
+**The rule: when an error makes the result look better — in range, plausible, in proportion, or
+"already correct" — it is the error that survives review, because nothing downstream fails.**
+Errors that make things look worse announce themselves: a suite goes red, a file will not play, a number is
+obviously absurd. **An error that makes things look right has no symptom.** So the checks worth spending time
+on are the ones that can contradict a *satisfying* answer, which is why the proof harness that caught error 3
+— by asserting a magnitude a test could refute, rather than describing it in a comment — was worth more than
+any amount of careful re-reading.
+
+**And the process rule this round converged on, adopted by both authors before it ended: a numerical
+disagreement is settled by compiling and running a few-line program against the shipped function, not by
+argument.** Errors 5 and 6 were both resolved that way, in minutes, after paragraphs of reasoning had failed
+to settle them. **The name of a quantity is not its definition** — "period" reads like a duration, and
+reading it that way inverted a conclusion that a table two lines above had already stated correctly.
+
 ---
 
 ## 6. Instruments, samples and song naming
