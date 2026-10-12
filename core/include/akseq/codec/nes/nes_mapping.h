@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <map>
 #include <string_view>
+#include <vector>
 
 #include "akseq/codec/nes/nes_bank.h"
 
@@ -45,22 +46,43 @@ namespace akseq::codec::nes {
 // a reviewer can check the number against the manifest.
 struct NesDefaultTarget {
   NesVoiceIndex voice;
+  // WHAT THE ROW IS CALLED IN THE MAPPER, which is the SOURCE's name — "pulse12", "triangle", "kick" — not the
+  // target's: the input column lists what the song plays, and the output column beside it lists what it would
+  // become. Keeping it here means the shell does not carry a second list of voices.
+  const char* sourceName;
   std::int32_t program;
   const char* targetName;
+  // IS THIS A DECISION THE USER MAKES? Every row is offered except one kind: the noise channel, which the user
+  // has ruled out of the mapping entirely: *"noise shouldn't have to be mapped by the way, it should stay the
+  // sine wave with the noise flag enabled"*. A fixed entry is still written into the program map (a MAPPED
+  // import must not leave the noise track pointing at a NES bank number that the running bank cannot honour)
+  // but it is not offered as a row, so the question is never put.
+  bool userChoice;
+  // THE NOISE ROW CARRIES A "NOISE" CHECKBOX. The user's refinement: *"nah let it be mapped. You can put a
+  // little noise checkbox beside the instrument they choose and keep it enabled."* So the noise channel IS a
+  // mapper row — the user picks its instrument like any other — and the checkbox decides whether the import
+  // keeps the hardware's noise flag: checked (the default) the SPU's noise generator replaces the sample's data
+  // and the chosen instrument is the voice it is built around, unchecked the chosen instrument plays as an
+  // ordinary tone. The flag reaches the codec as `NesTargetOptions::keepNoiseFlag`.
+  bool noiseRow;
 };
 
 // ===================== THE TABLES, ONE PER OUTPUT DRIVER =====================
 //
 // FF7 ("ff7" is `config::kDefaultDriverId`), from FF7PSF/instruments.json and names.json.
 inline constexpr NesDefaultTarget kNesDefaultsFf7[] = {
-    {NesVoiceIndex::Pulse12, 3, "moog"},          // the spec
-    {NesVoiceIndex::Pulse25, 2, "prophet"},       // the spec
-    {NesVoiceIndex::Pulse50, 1, "Bsine"},         // the spec: "more interesting than going to square"
-    {NesVoiceIndex::Pulse75, 2, "prophet"},       // the spec
-    {NesVoiceIndex::Triangle, 21, "triS"},        // the spec's "tri5" is this instrument: 21, spelled triS
-    {NesVoiceIndex::Noise, 6, "cnoise"},          // not named by the user; closest noise program
-    {NesVoiceIndex::NoisePeriodic, 6, "cnoise"},  // ditto
-    {NesVoiceIndex::Kick, 64, "kick"},            // the spec
+    {NesVoiceIndex::Pulse12, "pulse12", 3, "moog", true, false},           // the spec
+    {NesVoiceIndex::Pulse25, "pulse25", 2, "prophet", true, false},        // the spec
+    {NesVoiceIndex::Pulse50, "pulse50", 1, "Bsine", true, false},          // "more interesting than square"
+    {NesVoiceIndex::Pulse75, "pulse75", 2, "prophet", true, false},        // the spec
+    {NesVoiceIndex::Triangle, "triangle", 21, "triS", true, false},        // the spec's "tri5": 21, triS
+    // THE NOISE CHANNEL IS A ROW, WITH A NOISE CHECKBOX BESIDE IT (the user's refinement above). Its default
+    // instrument is the driver's own sine — "Sine Wave Mid", program 0 — because that is the arrangement the
+    // user asked for first: "it should stay the sine wave with the noise flag enabled". Mapping it elsewhere
+    // (cnoise, a snare) is the user's to do, and the checkbox is what keeps the hardware's noise behaviour.
+    {NesVoiceIndex::Noise, "noise", 0, "Sine Wave Mid", true, true},
+    {NesVoiceIndex::NoisePeriodic, "noise (periodic)", 0, "Sine Wave Mid", true, true},
+    {NesVoiceIndex::Kick, "kick", 64, "kick", true, false},  // the spec
 };
 
 // ===================== THE LOOKUP =====================
@@ -74,6 +96,29 @@ inline constexpr NesDefaultTarget kNesDefaultsFf7[] = {
     }
   }
   return -1;
+}
+
+// THE ROWS THE MAPPER OFFERS: the entries the user is asked about, in table order. The shell builds its dialog
+// from THIS rather than from a list of its own, so "which voices does the mapper ask about" has one answer and
+// a new output driver's table decides it.
+[[nodiscard]] inline std::vector<const NesDefaultTarget*> nesMapperRows(std::string_view driverId) {
+  std::vector<const NesDefaultTarget*> out;
+  if (driverId != "ff7") return out;
+  for (const NesDefaultTarget& entry : kNesDefaultsFf7) {
+    if (entry.userChoice) out.push_back(&entry);
+  }
+  return out;
+}
+
+// THE ROWS THAT CARRY A "NOISE" CHECKBOX, in table order: the ones whose hardware behaviour the user may keep
+// or drop. The shell uses this to put the checkbox on exactly those rows and to read it back.
+[[nodiscard]] inline std::vector<const NesDefaultTarget*> nesNoiseRows(std::string_view driverId) {
+  std::vector<const NesDefaultTarget*> out;
+  if (driverId != "ff7") return out;
+  for (const NesDefaultTarget& entry : kNesDefaultsFf7) {
+    if (entry.noiseRow) out.push_back(&entry);
+  }
+  return out;
 }
 
 // EVERY program number of a voice maps to that voice's default, because the NES bank's program space is

@@ -83,6 +83,12 @@ struct NesTargetOptions {
   // driver's own sample bank. `nes_mapping.h` builds it from the per-driver default table, and a driver with
   // no table yields an empty map and therefore replaces, not maps.
   std::map<std::int32_t, std::int32_t> programMap;
+  // KEEP THE HARDWARE'S NOISE FLAG on the noise channel — the mapper's "noise" checkbox, on by default. Checked
+  // (true), the codec emits `0xC4 NoiseOn` / `0xAC NoiseClock` as it always has, so the SPU's noise generator
+  // replaces the mapped sample's data and the instrument the user chose on that row is the voice it is built
+  // around. Unchecked, those two events are dropped and the mapped instrument sounds as an ordinary tone —
+  // which is the user's *"let it be mapped ... a little noise checkbox beside the instrument they choose"*.
+  bool keepNoiseFlag = true;
 };
 
 struct NesTargetTally {
@@ -98,6 +104,10 @@ struct NesTargetTally {
   // numbers. Zero is replace mode; a mapped import reports its volume here so "did the mapper do anything" is
   // a number rather than an impression.
   int mappedPrograms = 0;
+  // NOISE FLAGS THE MAPPER'S CHECKBOX TURNED OFF. Zero is the default and the behaviour every import had;
+  // a positive number says how many `NoiseOn`/`NoiseClock` pairs were dropped because the user unchecked the
+  // box on the noise row.
+  int noiseFlagsDropped = 0;
   int noiseOn = 0;
   int noiseOff = 0;
   int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates

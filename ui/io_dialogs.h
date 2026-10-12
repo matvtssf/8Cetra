@@ -36,6 +36,7 @@
 #include "akseq/play/akao_bank.h"
 #include "akseq/play/player.h"
 
+#include <QCheckBox>  // the mapper's "noise" checkbox column
 #include <QDialog>
 #include <QString>
 
@@ -43,6 +44,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -252,6 +254,10 @@ struct InstrumentMappingResult {
   bool accepted = false;
   bool replaceSoundbank = false;
   std::map<int, int> mapping;
+  // THE "NOISE" CHECKBOX ON THE SOURCE'S NOISE ROW(S), one flag for all of them: true (the default, and what
+  // every import did before the checkbox existed) keeps the hardware's noise behaviour on that voice, false
+  // drops it so the mapped instrument sounds as an ordinary tone.
+  bool keepNoiseFlag = true;
   // FF4 SAMPLE ID -> THE SEMITONES THE NOTATION IS TRANSPOSED BY for the output driver.
   //
   // THE SOURCE IS NOT RETUNED. This says where the notes are named and placed for the target - the case
@@ -287,7 +293,16 @@ class InstrumentMappingDialog : public QDialog {
       // caller holding an `is_drum` flag should pass it.
       const std::map<int, akseq::config::InstrumentKind>& snesKinds = {},
       // THE PREVIEW BANKS, also defaulted, for the same reason. See `ImportPreviewBanks`.
-      const ImportPreviewBanks& previewBanks = {});
+      const ImportPreviewBanks& previewBanks = {},
+      // A PROGRAM THE CALLER ALREADY KNOWS IS RIGHT, per input id, which WINS over the name scorer. The NES
+      // importer has one: `nes_mapping.h`'s per-output-driver table says which program each 2A03 voice takes
+      // ("pulse 12.5 -> moog", "triangle -> triS", ...), and that is a decision rather than a similarity
+      // guess. Defaulted, so every existing call site is unchanged and keeps the scorer's suggestions.
+      const std::map<int, int>& preferredPrograms = {},
+      // THE ROWS THAT GET A "NOISE" CHECKBOX beside the instrument, checked. The NES noise channel's row is
+      // the one caller today: the user's *"you can put a little noise checkbox beside the instrument they
+      // choose and keep it enabled"*.
+      const std::set<int>& noiseFlagRows = {});
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -338,6 +353,14 @@ class InstrumentMappingDialog : public QDialog {
   void done(int result) override;
 
  private:
+  // THE CALLER'S OWN ANSWER, per input id, which the constructor takes and `collectResult` never touches: a
+  // row that has one starts on it and is not marked as a name match, because it is not one.
+  std::map<int, int> preferredPrograms_;
+  // THE "NOISE" CHECKBOXES, by input id — only the rows the caller named in `noiseFlagRows`. Read back in the
+  // same pass as the mapping and the transpose, so the three cannot disagree about one row.
+  std::map<int, QCheckBox*> noiseBoxes_;
+  // WHICH ROWS GET ONE, as the caller named them.
+  std::set<int> noiseFlagRows_;
   // READ THE WIDGETS INTO THE RESULT: the one pass both accept buttons use, so the mapping and the transpose
   // they return cannot drift apart - and the same pass the Cancel check exercises.
   void collectResult();

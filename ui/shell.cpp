@@ -21,6 +21,7 @@
 #include "akseq/edit/song_edit.h"
 #include "akseq/loc/loc.h"
 #include "akseq/codec/nes/nes_bank.h"  // the synthesized NES voices + their program contract
+#include "akseq/codec/nes/nes_mapping.h"  // the per-output-driver default map the NES mapper offers
 #include "akseq/codec/nes/nes_song_names.h"  // the ROM-order song names (docs/41)
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
@@ -6354,7 +6355,112 @@ bool MainWindow::openNesSong(int songIndex, QString* error) {
     if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
     return false;
   }
-  const auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, songIndex);
+
+  // ===================== THE MAPPER, FOR NES IMPORTS TOO =====================
+  //
+  // The user: *"FF1/2/3 only ever replaces, can we enable the mapper for it too? (and also the closest match
+  // defaults should be the specs listed below)"*. Until now this function could only REPLACE: it synthesized
+  // the 2A03 voices and handed them to the Player, which is still the default and the faithful choice when
+  // the user wants the chip's own sound. What is new is the other half of the SNES path's deal - MAP the
+  // source's voices onto the running driver's bank - with the defaults coming from `nes_mapping.h`, which is
+  // per OUTPUT DRIVER, so a driver with no table offers no mapping and keeps replacing.
+  //
+  // THE IMAGE AND THE TARGET CATALOGUE COME FIRST, because the modal's OUTPUT column is the driver's own
+  // instrument list: `openSnesSong` does the same two steps before its dialog, and a dialog whose output
+  // column is empty is the "every target row came back unnamed" defect that round already fixed.
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_ / "101 The Prelude.minipsf";
+    if (!std::filesystem::exists(defaultPsf)) defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    if (std::filesystem::exists(defaultPsf)) {
+      auto chain = akseq::psf::loadChain(defaultPsf);
+      if (chain.ok()) {
+        auto program = akseq::psf::flatten(chain.value);
+        if (program.ok()) flattened_ = program.value.image;
+      }
+    }
+  }
+  if (instrumentModel_.empty() && !flattened_.empty()) {
+    std::size_t articulationCount = 0;
+    if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
+      articulationCount = found->articulationCount();
+    }
+    instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
+    QString jsonPath = targetInstrumentManifestPath();
+    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
+    QFile jsonFile(jsonPath);
+    if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      const std::string jsonText = jsonFile.readAll().toStdString();
+      jsonFile.close();
+      std::string jsonError;
+      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
+    }
+  }
+
+  akseq::codec::nes::NesTargetOptions targetOptions{};
+  bool replaceNesBank = true;  // the default, and the behaviour every earlier import had
+  const std::string currentDriver(runningDriver().id);
+  {
+    const std::string& driver = currentDriver;
+    const std::map<std::int32_t, std::int32_t> tableDefaults =
+        akseq::codec::nes::nesDefaultProgramMap(driver);
+    if (!tableDefaults.empty()) {
+      // THE ROWS COME FROM THE TABLE, not from a list here: `nesMapperRows` is the entries the user is asked
+      // about, and the noise channel is deliberately not one of them (the user: "noise shouldn't have to be
+      // mapped ... it should stay the sine wave with the noise flag enabled") - it is a FIXED entry, so it
+      // reaches the program map below without ever being a question.
+      const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
+          akseq::codec::nes::nesMapperRows(driver);
+      std::vector<int> ids;
+      std::map<int, std::string> names;
+      std::map<int, int> preferred;
+      std::map<int, akseq::config::InstrumentKind> kinds;
+      std::set<int> noiseRows;  // the rows the mapper puts a "noise" checkbox on
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        const int id = static_cast<int>(i);
+        ids.push_back(id);
+        names[id] = rows[i]->sourceName;
+        preferred[id] = static_cast<int>(rows[i]->program);
+        kinds[id] = rows[i]->voice == akseq::codec::nes::NesVoiceIndex::Kick
+                        ? akseq::config::InstrumentKind::Drum
+                        : akseq::config::InstrumentKind::Melodic;
+        if (rows[i]->noiseRow) noiseRows.insert(id);
+      }
+      std::map<int, int> chosen;
+      if (!suppressModals_ && !ids.empty()) {
+        InstrumentMappingDialog mapDlg(theme_, ids, names, {}, instrumentModel_, this, kinds, {}, preferred,
+                                       noiseRows);
+        mapDlg.setPlayback(&playback_);
+        if (mapDlg.exec() == QDialog::Accepted) {
+          const InstrumentMappingResult res = mapDlg.result();
+          replaceNesBank = res.replaceSoundbank;
+          chosen = res.mapping;
+          // THE "NOISE" CHECKBOX, on by default: unchecked, the chosen instrument on that row plays as an
+          // ordinary tone instead of driving the target's noise generator.
+          targetOptions.keepNoiseFlag = res.keepNoiseFlag;
+        }
+      } else if (qEnvironmentVariableIsSet("AKSEQ_NES_MAP")) {
+        // A CHECK CANNOT CLICK A MODAL. This is the same decision a user makes by accepting the dialog on its
+        // defaults — including the checked noise box — which is what makes a mapped import measurable.
+        replaceNesBank = false;
+        chosen = preferred;
+      }
+      if (!replaceNesBank) {
+        // START FROM THE WHOLE TABLE — fixed entries included — and let the user's per-voice choices override
+        // it, so a voice the dialog did not offer (the noise channel) still crosses as its fixed program.
+        targetOptions.programMap = tableDefaults;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+          const auto found = chosen.find(static_cast<int>(i));
+          if (found == chosen.end()) continue;
+          for (int instrument = 0; instrument < akseq::codec::nes::kNesInstrumentsPerVoice; ++instrument) {
+            targetOptions.programMap[akseq::codec::nes::nesProgramNumber(rows[i]->voice, instrument)] =
+                found->second;
+          }
+        }
+      }
+    }
+  }
+
+  const auto song = akseq::codec::nes::decodeNesRomSong(romBytes_, songIndex, targetOptions);
   if (!song.ok) {
     // The decode's own sentence, not a rewrite: it names the channel, the address or the table that
     // refused, which is the difference between a bug report and a guess.
@@ -6468,10 +6574,19 @@ bool MainWindow::openNesSong(int songIndex, QString* error) {
   std::string playError;
   seq_ = song.sequence;
   // THE BANK SAYS WHAT IT IS: the synthesized 2A03 voices, not "FF4 sample bank".
-  char bankLabel[96];
+  char bankLabel[128];
   std::snprintf(bankLabel, sizeof(bankLabel), "NES 2A03 bank (%zu synthesized voice%s)",
                 bank->articulationCount(), bank->articulationCount() == 1 ? "" : "s");
-  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bank, bankLabel)) {
+  std::shared_ptr<const akseq::play::AkaoBank> loadBank = bank;
+  if (!replaceNesBank) {
+    // MAPPED: the RUNNING DRIVER'S bank plays, and the synthesized one is not handed over at all. The label
+    // says which bank is in use for the same reason `bank in use:` does on the SNES path - a row named by one
+    // bank while another sounds is exactly the disagreement that report exists to catch.
+    loadBank = {};
+    std::snprintf(bankLabel, sizeof(bankLabel), "%s sample bank (NES voices mapped)",
+                  currentDriver.c_str());
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, loadBank, bankLabel)) {
     if (error != nullptr) *error = QString::fromStdString(playError);
     return false;
   }

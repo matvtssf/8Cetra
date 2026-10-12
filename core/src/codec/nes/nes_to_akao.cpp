@@ -491,10 +491,10 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // `nes_mapping.h`. An unmapped number keeps the NES number, which is the replace path.
         const int program = std::clamp(event.operand, 0, 127);
         const auto mapped = options.programMap.find(program);
-        const int target = mapped != options.programMap.end() ? mapped->second : program;
-        if (mapped != options.programMap.end() && target != program) ++tally.mappedPrograms;
-        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, target, 1,
-                                            static_cast<std::uint8_t>(target)));
+        const int targetProgram = mapped != options.programMap.end() ? mapped->second : program;
+        if (mapped != options.programMap.end() && targetProgram != program) ++tally.mappedPrograms;
+        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, targetProgram, 1,
+                                            static_cast<std::uint8_t>(targetProgram)));
         ++tally.programChanges;
         continue;
       }
@@ -519,6 +519,14 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, targetNoise, 1,
                                             static_cast<std::uint8_t>(targetNoise)));
         ++tally.programChanges;
+        // THE MAPPER'S "NOISE" CHECKBOX, HONOURED HERE. Checked — the default — the two events that make the
+        // SPU generate noise are emitted as they always were. Unchecked, they are dropped, so the instrument
+        // the user mapped this row to plays as an ordinary tone; the loss is counted because "the noise went
+        // away" is the kind of change that should be findable rather than inferred.
+        if (!options.keepNoiseFlag) {
+          ++tally.noiseFlagsDropped;
+          continue;
+        }
         track.events.push_back(controlEvent(kOpNoiseOn, "NoiseOn", tick, 0, 0));
         track.events.push_back(controlEvent(kOpNoiseClock, "NoiseClock", tick, spuNoiseClockFor(code), 1,
                                             static_cast<std::uint8_t>(spuNoiseClockFor(code))));

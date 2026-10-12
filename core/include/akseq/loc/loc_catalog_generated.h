@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 563> kCatalog = {{
+inline constexpr std::array<Entry, 565> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -238,6 +238,8 @@ inline constexpr std::array<Entry, 563> kCatalog = {{
     {"map.noModel", "The FF7 instrument list is empty, so there is nothing to suggest. Load an FF7 song first, or check that the FF7PSF folder is present.", "FF7楽器リストが空のため候補がありません。先にFF7の曲を読み込むか、FF7PSFフォルダがあるか確認してください。"},
     {"map.noSuggestion", "no suggestion (leave unchanged)", "候補なし（変更しません）"},
     {"map.noSuggestion.desc", "No FF7 instrument answers to this name, so the converter's own default is kept. Pick one yourself if you know which sample belongs here.", "この名前に対応するFF7楽器がないため、変換側の既定値をそのまま使います。該当するサンプルが分かる場合は手動で選択してください。"},
+    {"map.noiseFlag", "noise", "ノイズ"},
+    {"map.noiseFlag.hint", "Keep the hardware's noise behaviour on this voice: the target's noise generator replaces the mapped sample's data, so the instrument you chose is the voice it is built around. Uncheck it and the mapped instrument plays as an ordinary tone.", "この声部でハードウェアのノイズ動作を保ちます。ターゲットのノイズ生成器がマップしたサンプルのデータを置き換えるため、選んだインストゥルメントがその声部の土台になります。チェックを外すと、マップしたインストゥルメントは通常の音色として鳴ります。"},
     {"map.preview.hint", "Play this instrument's own sample, looped, so a short wavetable can be heard for as long as you need. Transposing does not retune it.", "この楽器自身のサンプルをループ再生します。短い波形でも必要なだけ聴けます。移調してもこの音の高さは変わりません。"},
     {"map.preview.output.hint", "Play the transposed result: the output instrument at the pitch the notation now puts it on, so you can hear that the mapping and the transpose agree.", "移調後の結果を再生します。記譜が指す高さで出力楽器を鳴らすので、マッピングと移調が合っているかを耳で確認できます。"},
     {"map.preview.stop", "Stop the preview.", "プレビューを停止します。"},

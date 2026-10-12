@@ -26,6 +26,7 @@
 #include "akseq/sf2/sf2_export.h"
 
 #include <QByteArray>
+#include <QCheckBox>  // the mapper's "noise" checkbox on the source's noise row
 #include <QComboBox>
 #include <QEvent>
 #include <QFile>
@@ -678,8 +679,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const akseq::config::InstrumentModel& ff7Model,
     QWidget* parent,
     const std::map<int, akseq::config::InstrumentKind>& snesKinds,
-    const ImportPreviewBanks& previewBanks)
-    : QDialog(parent), banks_(previewBanks) {
+    const ImportPreviewBanks& previewBanks,
+    const std::map<int, int>& preferredPrograms,
+    const std::set<int>& noiseFlagRows)
+    : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
+      noiseFlagRows_(noiseFlagRows) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
   // - a row tooltip that blames each name for a table that was never passed is a wrong diagnosis, and it is
@@ -877,10 +881,24 @@ InstrumentMappingDialog::InstrumentMappingDialog(
         }
       }
     }
+    // THE CALLER'S OWN ANSWER WINS, AND IS NOT DRESSED UP AS A MATCH. The NES importer hands in
+    // `nes_mapping.h`'s per-driver table: pulse 12.5 is moog, pulse 50 is Bsine, the triangle is triS, the
+    // kick is kick. That is a decision, so the row starts on it and gets no "best match" suffix and no score
+    // tooltip - claiming the name search found it would be a false statement about how it was chosen.
+    bool preferredRow = false;
+    if (const auto preferred = preferredPrograms_.find(snesId); preferred != preferredPrograms_.end()) {
+      for (std::size_t i = 0; i < ff7ProgValues.size(); ++i) {
+        if (ff7ProgValues[i] == preferred->second) {
+          bestIdx = static_cast<int>(i);
+          preferredRow = true;
+          break;
+        }
+      }
+    }
     // `bestIdx == 0` after the search means the winning program is not in the list at all, which a model
     // built from the same instruments cannot produce; it is treated as "no suggestion" rather than as a
     // match, so a marking can never land on the placeholder row.
-    if (match.instrument != nullptr && bestIdx > 0) {
+    if (!preferredRow && match.instrument != nullptr && bestIdx > 0) {
       // MARKED, not just selected: the entry itself carries a suffix from the catalog, so a row that was
       // matched looks different from a row that was left alone. The score and the diagnostic reason go in
       // the tooltip - the sentence the user reads comes from `locales/*.txt`, the reason does not.
@@ -982,7 +1000,27 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     grid->addWidget(name, line, 0);
     grid->addWidget(inputPlay, line, 1);
     grid->addWidget(transposeCell, line, 2);
-    grid->addWidget(combo, line, 3);
+    // THE "NOISE" CHECKBOX SITS BESIDE THE INSTRUMENT, on the rows the caller named — the NES noise channel.
+    // The user: *"you can put a little noise checkbox beside the instrument they choose and keep it enabled"*.
+    // Checked, the import keeps the hardware's noise behaviour on that voice; unchecked, the instrument the
+    // user mapped it to plays as an ordinary tone.
+    if (noiseFlagRows_.count(snesId) != 0) {
+      auto* cell = new QWidget(scrollWidget);
+      cell->setObjectName(QStringLiteral("mapRowCell"));
+      auto* cellRow = new QHBoxLayout(cell);
+      cellRow->setContentsMargins(0, 0, 0, 0);
+      cellRow->setSpacing(6);
+      cellRow->addWidget(combo, 1);
+      auto* noiseBox = new QCheckBox(QString::fromStdString(akseq::loc::tr("map.noiseFlag")), cell);
+      noiseBox->setObjectName(QStringLiteral("mapNoiseBox"));
+      noiseBox->setChecked(true);  // "keep it enabled"
+      noiseBox->setToolTip(QString::fromStdString(akseq::loc::tr("map.noiseFlag.hint")));
+      cellRow->addWidget(noiseBox, 0);
+      noiseBoxes_[snesId] = noiseBox;
+      grid->addWidget(cell, line, 3);
+    } else {
+      grid->addWidget(combo, line, 3);
+    }
     grid->addWidget(outputPlay, line, 4);
   }
 
@@ -1053,6 +1091,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   const auto collect = [this, ff7ProgValues]() {
     result_.mapping.clear();
     result_.transpose.clear();
+    result_.keepNoiseFlag = true;
     for (auto& [snesId, combo] : combos_) {
       const int idx = combo->currentIndex();
       if (idx < 0 || idx >= static_cast<int>(ff7ProgValues.size())) {
@@ -1065,6 +1104,12 @@ InstrumentMappingDialog::InstrumentMappingDialog(
       const auto box = transpose_.find(snesId);
       if (box != transpose_.end() && box->second != nullptr) {
         result_.transpose[snesId] = box->second->value();
+      }
+      // AND THE NOISE CHECKBOX, read in the same pass: ONE flag for the whole dialog, because there is one
+      // noise channel — false as soon as any of its rows is unchecked.
+      const auto noiseBox = noiseBoxes_.find(snesId);
+      if (noiseBox != noiseBoxes_.end() && noiseBox->second != nullptr && !noiseBox->second->isChecked()) {
+        result_.keepNoiseFlag = false;
       }
     }
   };

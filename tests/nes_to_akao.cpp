@@ -521,7 +521,11 @@ void mapperTests() {
       {NesVoiceIndex::Pulse12, 3, "moog"},    {NesVoiceIndex::Pulse25, 2, "prophet"},
       {NesVoiceIndex::Pulse50, 1, "Bsine"},   {NesVoiceIndex::Pulse75, 2, "prophet"},
       {NesVoiceIndex::Triangle, 21, "triS"},  {NesVoiceIndex::Kick, 64, "kick"},
-      {NesVoiceIndex::Noise, 6, "cnoise"},    {NesVoiceIndex::NoisePeriodic, 6, "cnoise"},
+      // THE NOISE ROW IS MAPPED TOO, and its default is the driver's own sine: the user's *"noise shouldn't
+      // have to be mapped by the way, it should stay the sine wave with the noise flag enabled"*, refined by
+      // *"nah let it be mapped ... a little noise checkbox beside the instrument they choose"*.
+      {NesVoiceIndex::Noise, 0, "Sine Wave Mid"},
+      {NesVoiceIndex::NoisePeriodic, 0, "Sine Wave Mid"},
   };
   for (const Expected& want : expected) {
     const std::int32_t got = akseq::codec::nes::nesDefaultProgramFor(want.voice, "ff7");
@@ -543,6 +547,24 @@ void mapperTests() {
       if (found != map.end() && found->second == 21) ++triangleRows;
     }
     checkEq(triangleRows, 16, "all sixteen triangle programs map to triS");
+  }
+  // THE ROWS THE MAPPER IS BUILT FROM, and the two that carry the "noise" checkbox: eight voices are asked
+  // about and exactly the two noise entries are flagged, so the checkbox appears on the right rows and nowhere
+  // else. The shell builds its dialog from these lists rather than from one of its own.
+  {
+    const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
+        akseq::codec::nes::nesMapperRows("ff7");
+    const std::vector<const akseq::codec::nes::NesDefaultTarget*> noiseRows =
+        akseq::codec::nes::nesNoiseRows("ff7");
+    checkEq(static_cast<int>(rows.size()), 8, "the mapper offers a row per 2A03 voice");
+    checkEq(static_cast<int>(noiseRows.size()), 2, "and two of them carry a noise checkbox");
+    int flagged = 0;
+    for (const auto* row : rows) {
+      if (row->noiseRow) ++flagged;
+    }
+    checkEq(flagged, 2, "the checkbox rows are the noise voices");
+    checkEq(static_cast<int>(akseq::codec::nes::nesMapperRows("ff8").size()), 0,
+            "a driver with no table offers no rows");
   }
 
   // ---- 2. a converted track, mapped and unmapped ----
@@ -587,6 +609,57 @@ void mapperTests() {
     }
     checkEq(program, nesPulse12, "an unmapped import keeps the NES bank's own program (replace mode)");
     checkEq(replaced.tally.mappedPrograms, 0, "and nothing is counted as mapped");
+  }
+
+  // ---- 3. the noise channel's "noise" checkbox ----
+  //
+  // The user: *"you can put a little noise checkbox beside the instrument they choose and keep it enabled"*.
+  // Checked — the default — the import keeps the target's noise behaviour; unchecked, the mapped instrument
+  // plays as an ordinary tone. Both are measured on the events, not on the option.
+  auto noiseConverted = [](bool keepNoiseFlag) {
+    akseq::codec::akao::Sequence landed;
+    landed.driver = SourceDriver::Nes;
+    akseq::codec::akao::Track track;
+    Event on;
+    on.opcode = 0x01;
+    on.category = Category::Control;
+    on.mnemonic = "NoiseOn";
+    on.operand = 4;  // a 2A03 period code
+    track.events.push_back(on);
+    landed.tracks.push_back(track);
+    NesTargetOptions options;
+    options.programMap = akseq::codec::nes::nesDefaultProgramMap("ff7");
+    options.keepNoiseFlag = keepNoiseFlag;
+    return nesToAkao(landed, {}, options);
+  };
+  {
+    const NesTargetSong withFlag = noiseConverted(true);
+    int noiseOn = 0;
+    int clock = 0;
+    int program = -1;
+    for (const Event& event : withFlag.sequence.tracks[0].events) {
+      if (event.opcode == 0xC4) ++noiseOn;
+      if (event.opcode == 0xAC) ++clock;
+      if (event.opcode == 0xA1) program = event.operand;
+    }
+    // The noise voice's mapped program is the FF7 sine, and the two events that make the SPU generate noise
+    // are still there: "the sine wave with the noise flag enabled".
+    checkEq(program, 0, "a mapped noise voice takes the driver's sine (program 0)");
+    checkEq(noiseOn, 1, "the noise flag survives when the checkbox is on");
+    checkEq(clock, 1, "and so does its clock");
+    checkEq(withFlag.tally.noiseFlagsDropped, 0, "nothing is counted as dropped");
+  }
+  {
+    const NesTargetSong withoutFlag = noiseConverted(false);
+    int noiseOn = 0;
+    int program = -1;
+    for (const Event& event : withoutFlag.sequence.tracks[0].events) {
+      if (event.opcode == 0xC4) ++noiseOn;
+      if (event.opcode == 0xA1) program = event.operand;
+    }
+    checkEq(program, 0, "the program is mapped either way");
+    checkEq(noiseOn, 0, "unchecking the box drops the noise flag, so the instrument sounds as a tone");
+    checkEq(withoutFlag.tally.noiseFlagsDropped, 1, "and the drop is counted");
   }
 }
 
