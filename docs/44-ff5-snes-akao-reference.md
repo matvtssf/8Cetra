@@ -912,15 +912,16 @@ each cell is split into "read from the code" versus "needs a trace". The task's 
 snapshot contains no main-CPU commands, and FF5's driver cannot advance a song without them.** The evidence
 is below, and it is the most important structural finding of this round.
 
-**[V] The blocker is not a bug in the instrument and not merely a boot handshake: FF5's driver is
-command-driven, and a snapshot contains no commands.** At ARAM `$0D68` the driver reads the main CPU's port
-`$F4` and **returns immediately if nothing is there** — see §5.1.1, where the receiver and its echo
-handshake are quoted. The instrument that could measure this row is built and validated (§5.1.2); what it
-lacks is the command stream a main CPU would send.
+**[V] The blocker is now diagnosed as an interpreter-fixable timer model, and the fixtures are not at
+fault.** The driver waits on its **own Timer 1** — `$FE` is that timer's output, and the read clears it — so
+the fix is inside the emulator's timer model, not in any external capture. See §5.1.1, where the bytes and
+their meaning are given together, along with the testable prediction. §5.1.1 also records **two**
+mis-diagnoses of this block, including the Lead's, because the reasoning that produced them is the reusable
+part.
 
-*(For the record, an earlier revision of this section attributed the stall to a port-`$FE` handshake at
-`$0267`. That loop exists but is **never reached** — see §5.1.1's instrumentation — and the correction is
-recorded because two agents independently tightened it.)*
+**And a hypothesis to the contrary, tested and refuted:** all 68 snapshots have **distinct ARAM hashes**, so
+each carries a genuine per-song image. The uniform load PC is a dumper artefact, not an idle dump — which
+means the instrument's 90-check validation was measuring real content.
 
 **That also resolves a puzzle that looked like a contradiction.** A trace shows `dsp_writes = 0` while the
 DSP register file reads `MVOL $7F`, `EVOL $19`, `DIR $1B` — populated registers with no writes. Those are
@@ -972,39 +973,69 @@ cadence — and the timers are never enabled, so the driver is not taking ticks 
 sequence.** `final_pc` stays inside a ~4-byte window, and the end state reads `KOFF = 255` with `KON = 0`:
 **all eight voices keyed off.** This is an idle/silent park, not a song.
 
-**And the snapshot-PC path never even reaches the handshake.** Forcing port `$FE` non-zero changes nothing,
-because `$0267` is never executed. Hand-decoding the path shows why the PC lands where it does:
-
-```
-$028C  3F 68 0D   CALL $0D68
-$028F  EB         MOV Y,$EB
-$0290  FD         MOV A,Y
-$0291  F0 F9      BEQ $028C       ; if A == 0, loop back to the CALL
-$0293  8D 08      MOV Y,#$08
-$0295  F6 DF 19   MOV A,!$19DF+Y  ; the loader loop
-...
-$02A1  FE F2      DBNZ Y,$0295    ; <- THE SNAPSHOT PC
-```
-
-The snapshot PC sits *inside* a loop whose entry is the `BEQ $028C` at `$0291`, gated on `dp $EB`.
-
-**[V] But that loop is never entered either — execution parks one level earlier, and `$028C` is never
-reached at all.** Point-instrumented over 120,000 instructions:
+**[V] Point-instrumentation shows where the park is, and the cause is the interpreter's timer model, not the
+fixtures.** Over 120,000 instructions:
 
 | measurement | result |
 |---|---|
 | times the music loop `$028C` is entered | **0** |
 | times `$0D68` (the routine it calls) is entered | **0** |
-| reads of ports `$F4`–`$F7` (main CPU ↔ SPC) | **0** |
-| writes to `dp $EB` / `$EC` over 10 emulated seconds | **0** — it reads `$FF` and never changes |
+| reads of ports `$F4`–`$F7` | **0** |
+| writes to `dp $EB`/`$EC` over 10 emulated seconds | **0** — reads `$FF` and never changes |
 | hot PCs | `$02F1`–`$0300`, ~9,973 hits each |
 | times the outer work loop at `$02D7` ran | 5 |
 
-**So `dp $EB` is a captured value, not a driven one** — nothing writes it, and the `BEQ` question is real
-but moot: the driver is parked in the **delay routine at `$02F1`–`$0300`** after running its per-voice work
-loop exactly five times. That is also the precise reason a synthetic handshake changes nothing: port `$FE`
-is never read because `$0270` is never reached, and `$0270` is never reached because `$028C` is never
-reached.
+**And the block is a TIMER WAIT, not a CPU handshake.** This was mis-diagnosed twice — including by the
+Lead — so the bytes and their meaning are recorded together:
+
+```
+$0267  E8 10      MOV A,#$10
+$0269  EB FE      MOV Y,$FE        ; $FE is TIMER 1's OUTPUT, and the read CLEARS it
+$026B  F0 FC      BEQ $0269        ; spin while it reads 0
+$026D  BC         INC A
+$026E  68 10      CMP A,#$10
+$0270  D0 F7      BNE $0269
+```
+
+**`$FE` is not a CPU port in this build**: `Spc.cpp` maps it to `Timer1.GetOutput()`, and
+`SpcTimer.h` implements `GetOutput()` as `{ uint8_t value = _output & 0x0F; _output = 0; return value; }` —
+**it clears on read.** So the loop consumes one timer tick per read and waits for **sixteen ticks**. The
+CPU ports are `$F4`–`$F7` (`CpuRegs[0..3]`). **There is no main-CPU participation in this block and no port
+value to replay.**
+
+And the driver arms the timer itself, immediately before:
+
+```
+$024A  MOV $F0,#$F0   ; bit3 TimersEnabled = 1, bit0 TimersDisabled = 0
+$024D  MOV $FA,#$24   ; Timer 0 target
+$0250  MOV $FB,#$80   ; Timer 1 target = 128
+$0253  MOV $F1,#$03   ; CONTROL: enable Timer 0 and Timer 1
+```
+
+> **Correction, and it reversed a plan mid-round.** An earlier revision of this section — and the Lead's
+> instruction to the tooling task — described `$FE` as a main-CPU port and proposed replaying a CPU port
+> capture to unblock the driver. **That was wrong.** The mistake was reading `EB FE` as "read a port"
+> without checking what `$FE` maps to in this emulator, and it was caught by an independent agent checking
+> the source rather than executing the instruction it was given.
+>
+> **The consequence is also recorded because it is the useful part: the unblock is inside the interpreter's
+> timer model, not in any external capture.** The driver sets `$F0` bit 3; if the model does not honour it,
+> `TimersEnabled` stays false, `$FE` always reads 0, and the `$0269` loop spins forever — **which is exactly
+> the `$02F1`–`$0300` park measured above.** The testable prediction is clean: with `TimersEnabled` set and
+> Timer 1's target at `$80`, that loop **must exit after 16 ticks**.
+
+**[V] And the fixture set is viable — a hypothesis to the contrary was tested and refuted.** All 68 files
+have **distinct ARAM hashes**, so every file carries a genuine per-song image rather than 68 dumps of one
+idle state. **The uniform load PC `$02A1` is a property of the dumper tool stopping the SPC at a fixed point
+in its idle loop, not evidence of an idle dump.** *(An earlier revision of this section inferred the
+opposite from the PC histogram alone; the hash test kills it. The 90-check instrument validation was
+measuring a real instrument.)*
+
+**[?] And whether music follows is a SEPARATE question.** Once the timer loop exits, the driver reaches
+`$028C` and calls `$0D68`, the main-CPU command receiver of §5.1.1, which returns immediately when the port
+is empty. **So the timer fix gets the driver to the music loop; whether it then advances a song depends on
+the command stream.** That is not prejudged here — this document has already been wrong once by asserting a
+mechanism it had not tested.
 
 ### 5.1.1 Why the port trace is NECESSARY, not merely plausible
 
