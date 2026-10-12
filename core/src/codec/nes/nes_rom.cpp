@@ -202,10 +202,30 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
         // simply representing the passes as loop edges, as the hub contract says it should.
         int sourceTicks = 0;
         for (const auto& note : track.notes) sourceTicks += note.lengthTicks;
-        std::fprintf(stderr, " %zu/%d", track.notes.size(), sourceTicks);
+        // AND THE CYCLE, because the player loops on ONE window for every track. Whether that window can
+        // represent the song is decided by these numbers: FF2 Chocobo's three channels close their endless
+        // cycles at 270, 24 and 36 ticks — three different rates, which one window cannot express. Printed
+        // here so the defect and any fix for it are measured in the application rather than in a script.
+        std::fprintf(stderr, " %zu/%d(cycle@%d%s%s)", track.notes.size(), sourceTicks,
+                     track.loopTick, track.loopsForever ? ",endless" : "",
+                     track.loopDest != 0 ? "" : "");
       }
       std::fprintf(stderr, "\n");
       const NesHubSong probeHub = ff2ToHub(*ff2);
+      // THE LANDED WINDOW, per track: the ticks the model's own LoopStart/LoopUntil sit at. Compare the
+      // set of them with the cycles above — one window for all tracks is what the player wraps at.
+      for (std::size_t t = 0; t < probeHub.sequence.tracks.size(); ++t) {
+        std::int32_t start = -1;
+        std::int32_t end = -1;
+        for (const auto& e : probeHub.sequence.tracks[t].events) {
+          if (e.mnemonic == nullptr) continue;
+          const std::string_view name(e.mnemonic);
+          if (name == "LoopStart") start = e.tick;
+          if (name == "LoopUntil") end = e.tick;
+        }
+        std::fprintf(stderr, "  hub track %zu: window %d..%d, endTick %d\n", t + 1, start, end,
+                     probeHub.sequence.tracks[t].endTick);
+      }
       std::fprintf(stderr,
                    "ff2 hub: notes=%d rests=%d ties=%d volume=%d octave=%d loops=%d infin=%d losses=%zu\n",
                    probeHub.tally.notes, probeHub.tally.rests, probeHub.tally.tiesFolded,

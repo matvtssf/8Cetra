@@ -5516,4 +5516,36 @@ rendered-audio verification, which is why it is written down here rather than ru
 consults when the MML says `]1`, so it now states what the bytes do. `nes_to_akao`: 92 checks, 0 failures;
 `ninja -C build-ui` zero warnings; `ctest` 55/55.
 
+### 21.3 The numbers the fix has to work from, now printed by the application
+
+`AKSEQ_NES_TRACE=1` prints each FF2 channel's cycle and each landed track's window, so the next round does
+not have to re-derive them from a script:
+
+```
+song 3 (Chocobo):  30/270(cycle@390,endless)  4/24(cycle@102,endless)  6/36(cycle@102,endless)
+  hub track 1: window 12..endTick 780      hub track 2: 12..204      hub track 3: 12..204
+song 4 (Main Theme): 57/1560(cycle@1560) 57/1560(cycle@1572) 125/780(cycle@1560)
+  hub track 1: 48..3120    track 2: 72..3144    track 3: 48..3120
+```
+
+Two things follow, and they are the whole of the remaining work:
+
+1. **The per-track windows are right; the player's single wrap is what is wrong.** Track 1's window is ~4x
+   tracks 2 and 3's, which matches the decoder's own cycles (390 vs 102); the model is not the defect. What
+   the player does with them is: `min(loopPoint)` .. end of sequence (`player.cpp:457-511`), one wrap for
+   every track (`player.cpp:2445-2447`). So tracks 2/3 play their 192 ticks once per 768-tick window instead
+   of four times at their own rate.
+2. **The fix belongs in the landing, not in the renderer.** If each track's endless cycle is emitted with the
+   number of plays that fills the song's SHARED cycle, the single window becomes correct — and so does the
+   export, the MML (`]N` per track, which is the user's own question) and the notation, with no change to the
+   audio path. The shared cycle is the LCM of the per-track cycle lengths, **in time** (FF2's tempo is
+   per channel, so ticks are not comparable across tracks; Chocobo's are all endless and the Main Theme's
+   windows start at different ticks — 48 vs 72), capped so a pathological pair cannot blow the timeline up,
+   with the cap tallied. For Chocobo the ratios are 4 : 45 : 30 over a 1080-NES-tick cycle.
+3. A test must pin it: FF2 Chocobo's hub tally/model should carry those play counts, and the player's
+   expanded timeline should show the short tracks repeating inside one song cycle. `tests/playback_window.cpp`
+   renders PCM through the real Player, so it can assert the repetitions are audible rather than merely
+   present in the model.
+
+
 
