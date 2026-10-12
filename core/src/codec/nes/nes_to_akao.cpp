@@ -736,25 +736,39 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         window = std::max<std::int64_t>(window, std::max(cycle.length, 0));
       }
     }
+    // ALL OR NOTHING, AND THE TEST IS WHY. The window is SHARED by every track, so if one cycle cannot tile it,
+    // no track is filled. The first version of this guard decided per cycle and the pinned test caught it
+    // immediately: track A (12-tick intro) kept one pass while track B (body-only) was still filled to two, so
+    // A played 204 and B played 2 x 96 = 192 - the same drift this rule exists to prevent, reached another way.
+    // A guard that fills one track and refuses its neighbour is the bug, not the fix.
+    bool songTiles = !capped;
+    for (const EndlessCycle& cycle : endlessCycles) {
+      if (!songTiles || cycle.length <= 0) {
+        songTiles = false;
+        break;
+      }
+      const std::int32_t trackEnd = cycle.track < target.tracks.size()
+                                        ? target.tracks[cycle.track].endTick
+                                        : cycle.length;
+      // `cycle.length` is measured FROM the LoopStart while `endTick` is measured from tick 0, so a track with
+      // an INTRO before its loop point plays `intro + count x body` where the fill solves `count x body = window`.
+      // FF2 Chocobo track 1 is exactly that (endTick 780, body 768 - twelve master ticks of intro), and it sat
+      // twelve ticks out of step with the channels that have none: the user's "the song breaks apart".
+      const std::int32_t intro = std::max<std::int32_t>(0, trackEnd - cycle.length);
+      if (intro != 0 || window % cycle.length != 0 || window / cycle.length > 255) {
+        songTiles = false;
+        break;
+      }
+    }
     int filled = 0;
     for (const EndlessCycle& cycle : endlessCycles) {
       if (cycle.track >= target.tracks.size()) continue;
       std::vector<Event>& events = target.tracks[cycle.track].events;
       if (cycle.event >= events.size()) continue;
-      // ...AND IT MUST START AT TICK 0. `cycle.length` is measured FROM the LoopStart (see its definition), while
-      // the track's `endTick` is measured from tick 0, so a track with an INTRO before its loop point plays
-      // `intro + count x body` where the fill solved `count x body = window`. No count can tile the window then.
-      // FF2 Chocobo track 1 is exactly this case: endTick 780 - length 768 = 12 master ticks of intro, which left
-      // it 12 ticks out of step with the two channels that have none - the user's *"the psf exports but the song
-      // breaks apart."* The intro is derivable here without touching the collection walk, because before the fill
-      // the track's endTick IS one pass: intro + length.
-      const std::int32_t trackEnd = cycle.track < target.tracks.size()
-                                        ? target.tracks[cycle.track].endTick
-                                        : cycle.length;
-      const std::int32_t intro = std::max<std::int32_t>(0, trackEnd - cycle.length);
-      const bool tilesExactly = !capped && cycle.length > 0 && intro == 0 &&
-                                window % cycle.length == 0 && window / cycle.length <= 255;
-      const std::int64_t playsNow = tilesExactly ? std::max<std::int64_t>(1, window / cycle.length) : 1;
+      // THE PER-CYCLE NUMBERS STAY, but they no longer decide on their own: `songTiles` already answered for the
+      // whole song, and a cycle that would divide the window is only filled when every other cycle does too.
+      const std::int64_t playsNow =
+          songTiles && cycle.length > 0 ? std::max<std::int64_t>(1, window / cycle.length) : 1;
       Event& loop = events[cycle.event];
       loop.operand = static_cast<std::int32_t>(playsNow);
       loop.raw[0] = static_cast<std::uint8_t>(playsNow);

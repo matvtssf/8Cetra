@@ -537,11 +537,11 @@ void sharedWindowTests() {
   };
   {
     const NesTargetSong refused = nesToAkao(twoEndlessTracks(true));
-    const std::vector<int> plays = playsOf(refused);
-    checkEq(static_cast<int>(plays.size()), 2, "an intro case: both tracks still close with a LoopUntil");
-    if (plays.size() == 2) {
-      checkEq(plays[0], 1, "the track with an intro before its loop point keeps ONE pass");
-      checkEq(plays[1], 1, "and the body-only track beside it does too, so the two cannot drift apart");
+    const std::vector<int> introPlays = playsOf(refused);
+    checkEq(static_cast<int>(introPlays.size()), 2, "an intro case: both tracks still close with a LoopUntil");
+    if (introPlays.size() == 2) {
+      checkEq(introPlays[0], 1, "the track with an intro before its loop point keeps ONE pass");
+      checkEq(introPlays[1], 1, "and the body-only track beside it does too, so the two cannot drift apart");
     }
     checkEq(refused.tally.endlessLoopsFilled, 0, "nothing is filled when the window cannot be tiled");
   }
@@ -549,11 +549,11 @@ void sharedWindowTests() {
     // THE CONTROL: the same pair with no intro anywhere still fills, which is what keeps this guard from
     // silently disabling the feature it protects.
     const NesTargetSong filled = nesToAkao(twoEndlessTracks(false));
-    const std::vector<int> plays = playsOf(filled);
-    checkEq(static_cast<int>(plays.size()), 2, "the control pair closes with a LoopUntil each");
-    if (plays.size() == 2) {
-      checkEq(plays[0], 1, "the body-only 192-tick track keeps one pass");
-      checkEq(plays[1], 2, "and the 96-tick track repeats twice in the same window");
+    const std::vector<int> controlPlays = playsOf(filled);
+    checkEq(static_cast<int>(controlPlays.size()), 2, "the control pair closes with a LoopUntil each");
+    if (controlPlays.size() == 2) {
+      checkEq(controlPlays[0], 1, "the body-only 192-tick track keeps one pass");
+      checkEq(controlPlays[1], 2, "and the 96-tick track repeats twice in the same window");
     }
     checkEq(filled.tally.endlessLoopsFilled, 1, "the control still fills exactly one track");
   }
