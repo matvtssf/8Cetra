@@ -4024,6 +4024,13 @@ void MainWindow::onImportMidi() {
   soloMask_ = 0;
   playheadTick_ = 0;
   std::string ignored;
+  // THE BANK SURVIVES A MODEL CHANGE, SO ITS NAME MUST TOO.
+  //
+  // This reload passes no override and no label, and `Playback` keeps the replaced bank across a rebuild --
+  // so the bank stayed and its NAME fell back to a generic one. Measured: an FF5 song reported
+  // `FF4 sample bank` after a reverb change, which is both the wrong game and a lie about which samples were
+  // playing. `Playback` now remembers the last override label itself, so this call needs no change; the
+  // comment is here because the omission looks like an oversight and is not.
   playback_.load(seq_, flattened_, 0.0, 0.0, &ignored);
   applyMixer();
   applyMuteSolo();
@@ -7710,7 +7717,18 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     bankOverride = akseq::play::buildFf4BankForImport(romBytes_, {}, &detail);
     if (!detail.empty()) snesBankDetail_ = detail;
   }
-  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride)) {
+  // THE FF4 BANK NAMES ITSELF, the same way the FF5 path does. Without this the transport reports a generic
+  // "replaced sample bank" for a Super Famicom import that has a perfectly specific name, which is the same
+  // defect the FF5 label fixed in the opposite direction -- and both were found by reading the transport
+  // rather than by trusting that a bank had loaded.
+  char f4BankLabel[96];
+  f4BankLabel[0] = '\0';
+  if (bankOverride != nullptr && !bankOverride->empty()) {
+    std::snprintf(f4BankLabel, sizeof(f4BankLabel), "FF4 sample bank (%zu articulation%s)",
+                  bankOverride->articulationCount(),
+                  bankOverride->articulationCount() == 1 ? "" : "s");
+  }
+  if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, f4BankLabel)) {
     statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
   }
 

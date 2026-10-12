@@ -772,14 +772,37 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
     // rightly read as "the NES tones aren't being used".
     if (!bankOverrideLabel.empty()) {
       bankName_ = bankOverrideLabel;
+      // Remembered for the bank's lifetime: a reload that passes no label still describes THIS bank.
+      lastOverrideLabel_ = bankOverrideLabel;
     } else {
-      char name[64];
-      std::snprintf(name, sizeof(name), "FF4 sample bank (%zu articulation%s)",
-                    bank_->articulationCount(), bank_->articulationCount() == 1 ? "" : "s");
-      bankName_ = name;
+      // NO GAME NAME IS INVENTED HERE. This read "FF4 sample bank (%zu articulation%s)", which was true when
+      // FF4 was the only override this build had -- and became a LIE the moment FF5 could replace one too.
+      // Measured twice: `Playback::load` printed `bank="FF4 sample bank (15 articulations)"` for an FF5 song,
+      // and a reverb change reloads the Player WITHOUT a label, so the transport reverted to "FF4 sample bank"
+      // mid-session for a Super Famicom song playing FF5's samples.
+      //
+      // The bank genuinely cannot name itself -- it is a plain `AkaoBank` with no idea which game produced it
+      // -- so when the caller supplies no label the honest answer names only what is known: a replaced bank,
+      // and how many articulations it holds. A caller that knows the driver passes a label (the SNES and NES
+      // import paths both do), which is where the game name belongs.
+      // A RELOAD OF THE SAME BANK REUSES THE NAME IT ALREADY HAD.
+      //
+      // A reverb change rebuilds the Player and calls `load` again WITHOUT a label -- the bank is unchanged,
+      // only the reverb is -- so the name fell back to a generic one and the transport stopped saying which
+      // game's samples were playing. The label describes the BANK, so it belongs to the bank's lifetime and
+      // not to one load call: `lastOverrideLabel_` is that memory.
+      if (!lastOverrideLabel_.empty()) {
+        bankName_ = lastOverrideLabel_;
+      } else {
+        char name[64];
+        std::snprintf(name, sizeof(name), "replaced sample bank (%zu articulation%s)",
+                      bank_->articulationCount(), bank_->articulationCount() == 1 ? "" : "s");
+        bankName_ = name;
+      }
     }
   } else {
     bankName_ = player_->bankName();
+    lastOverrideLabel_.clear();
   }
   // Cached here rather than read through the Player on demand: these are the render thread's fields, and the
   // transport needs them every frame to draw the loop band. Copied once at load, they cannot race and cannot

@@ -179,6 +179,11 @@ class Playback {
   // "FF4 sample bank". The distinction only exists inside `load`, so it is reported from there rather than
   // guessed by a caller that cannot see which branch ran.
   [[nodiscard]] bool bankWasOverridden() const { return bankOverridden_; }
+  // The label the CURRENT replaced bank was loaded with. A reverb change reloads the same
+  // bank without a label, and without this the transport stops naming the game whose samples
+  // are playing -- measured: an FF5 bank was reported as the FF4 one. Cleared when a load
+  // carries no override, so a name cannot outlive its bank.
+  std::string lastOverrideLabel_;
 
   // ---------------------------------------------------------------------------
   // NOTE AUDITIONING (a piano-key click)
