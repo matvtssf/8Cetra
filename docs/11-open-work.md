@@ -5632,3 +5632,30 @@ and the code reading was wrong.
 
 
 
+
+## 43. FF123 MAPPING, REVERB AND PSF EXPORT - OPEN ITEMS (2026-10-11, late)
+
+**(1) DONE** - the transpose column applies on Apply Mapping only, never on Replace Soundbank (af68f8).
+
+**(2) OPEN - the audition's reverb does not ring out for the user, though the gated demo measures a real tail.**
+Measured in the packaged binary: output row 0 peak with reverb(2)=2863, with none=1638 ... after the STOP the
+audio still to play is 247138 through the reverb (ring-outs=4) vs 1816 dry. InstrumentMappingDialog::stopPreview
+calls the same Playback::stopAudition() the demo does, so the difference is state, not the call. Strongest
+untested suspect: Playback::reverbBypassed_, which playAuditionFromBank folds in as
+uditionReverb = reverbBypassed_ ? -1 : reverbType - with the transport's Reverb button bypassed the preview is
+dry AND loses its tail, while the Songs tab still reads "Studio Medium" because that row compares only the header
+preset. Fix if confirmed: let the MODAL audition the import's own reverb regardless of the app bypass. Second
+suspect: Playback::load() clearing the audition when the import lands on Apply. Ask the user whether the
+transport's Reverb button is lit in the failing session.
+
+**(3) DIAGNOSED - the exported FF123 PSF is self-contained but may be NAMED .minipsf.**
+Tag evidence, same parser on both files: a stock FF7 file carries [TAG]utf8=1 / _lib=Final Fantasy 7.psflib,
+the NES export carries [TAG]utf8=1 and NO _lib. That is BY DESIGN:
+song_edit.cpp:684 forces the self-contained container whenever the sample bank is rewritten
+(wantSelfContained = rewriteImage || extension == ".psf"), because an overlay that still names its .psflib
+would have the library's own bank put back over the rewritten one. A self-contained container is correct; naming
+it .minipsf is not, because a miniPSF by convention REQUIRES a _lib. The reference SPU player
+(audacious-psf-psf2-spu-core) played the file anyway - AKAO detected, 98 key-ons, voices active from 0.19 s, 12 s
+rendered - but only because the test folder held the psflib and AKSEQ_FF7PSF pointed at it.
+NEXT: when the export rewrites the bank, either force the .psf extension or keep a _lib reference; then
+verify by exporting WITHOUT any library in the folder and playing the result.
