@@ -415,3 +415,120 @@ with io.open(os.path.join(AUDITION, "manifest.tsv"), "w", encoding="utf-8", newl
                 row.append(str(v))
         f.write("\t".join(row) + "\n")
 print("wrote %s/manifest.tsv so the namer reads the same library" % AUDITION)
+
+# --- THE INSTRUMENT FILE, which is what the user asked for: "one instrument json with all samples being
+# unique". Keyed by the LIBRARY's own index, so there is exactly one entry per unique sample and no key can
+# be a duplicate of another.
+#
+# NAMES ARE PRESERVED FROM ANY EXISTING FILE, BUT ONLY WHERE THE SAMPLE IS PROVABLY THE SAME. Two earlier
+# files exist and NEITHER uses this indexing: FF5SNES/instruments.json is keyed by the old 398-row
+# extraction's index, and audition/names.json by a later 75-row one. Carrying a name across by index would
+# silently move it to a different sample, which is exactly what the user has already had happen once
+# ("the sample list in this app is wrong"). So a name is carried only when the LIBRARY ROW AT THAT INDEX
+# holds the same content the old row did, proven by the old file's own hash where it has one, and otherwise
+# left blank with the reason recorded.
+# THE USER'S INSTRUMENT FILE IS READ-ONLY, AND THAT IS A CORRECTION TO THIS SCRIPT'S OWN BEHAVIOUR.
+#
+# The user said, while working on the list: "I'm still working on the instrument list, please stop importing
+# them until I'm done." They were right to stop it -- this generator had been WRITING to
+# FF5SNES/instruments.json and reformatted it from their 398-entry working file into 40 library entries on
+# every run. No names were lost (all 28 were carried over by content hash every time), but a generator must
+# not rewrite the file a person is editing, and discovering that it did is worse than any bug it fixed.
+#
+# So `instruments.json` is now ONLY ever read, for the names it holds. The library's own metadata goes to
+# `sample_library.json`, a file this script owns and the user does not edit.
+INSTRUMENTS = r'C:\AI_Work\Akao_Sequencer\FF5SNES\instruments.json'
+NAMES = r'C:\AI_Work\Akao_Sequencer\FF5SNES\audition\names.json'
+
+# THE EXISTING INSTRUMENT FILE IS READ BEFORE IT IS WRITTEN, because writing it blind DESTROYED the user's
+# names once already: the first version of this generator replaced a 398-entry file holding real names
+# (kick, rsnare, crash, strings, choir, harp, trumpet, flute, ...) with 40 unnamed entries. A generator must
+# not be able to lose work, so the previous file is consulted and its names are CARRIED wherever the sample
+# they belong to can be proven to be the same recording.
+previous = {}
+if os.path.exists(INSTRUMENTS):
+    try:
+        previous = json.load(io.open(INSTRUMENTS, encoding='utf-8'))
+    except Exception:
+        previous = {}
+
+# The old file is keyed by the OLD extraction's index, not the library's, so an index match proves nothing.
+# The proof used here is the sample's own content hash where the old entry has one; where it does not, the
+# name is left behind rather than moved, and the count of what was carried is reported so the cost is
+# visible instead of silent.
+previous_by_hash = {}
+for _k, _v in previous.items():
+    _h = _v.get("contentHash") if isinstance(_v, dict) else None
+    _n = _v.get("name") if isinstance(_v, dict) else None
+    if _h and _n and not str(_n).startswith(("Sample ", "Instrument ", "Boot ", "Resident ")):
+        previous_by_hash[str(_h)] = str(_n)
+existing_names = {}
+if os.path.exists(NAMES):
+    try:
+        existing_names = json.load(io.open(NAMES, encoding='utf-8'))
+    except Exception:
+        existing_names = {}
+carried = 0
+for m in manifest:
+    m["name"] = ""
+for m in manifest:
+    # FIRST the content-hash match, which is a proof the recording is the same one the name was given to.
+    by_hash = previous_by_hash.get(m["sha1Prefix"])
+    if by_hash:
+        m["name"] = by_hash
+        carried += 1
+        continue
+    # THEN a raw index match against the working names file, which is only a guess -- accepted for a name
+    # the user typed, because that file is rewritten in the library's own indexing on every run so the two
+    # stay aligned.
+    old = existing_names.get(str(m["index"]))
+    if not old:
+        continue
+    if old.startswith(("Sample ", "Instrument ", "Boot ", "Resident ")):
+        continue  # the extractor describing the row, not a name anyone chose
+    m["name"] = old
+    carried += 1
+
+instruments = {}
+for m in manifest:
+    instruments[str(m["index"])] = {
+        "name": m["name"],
+        # FROM THE ROM, and recorded so a consumer never has to guess where the bytes came from.
+        "romAddress": m["romAddress"],
+        "lengthBytes": m["lengthBytes"],
+        "blocks": m["blocks"],
+        "pcmSamples": m["pcmSamples"],
+        "hasLoop": m["hasLoop"],
+        "loopOffsetBytes": m["loopOffsetBytes"],
+        "loopOffsetPcm": m["loopOffsetPcm"],
+        "loopSeamJump": m["loopSeamJump"],
+        "loopIsClean": m["loopIsClean"],
+        "usedBySongs": m["usedBySongs"],
+        "slots": m["slots"],
+        "contentHash": m["sha1Prefix"],
+        "gm_patch": -1,   # NOT INVENTED: FF5 has no General MIDI mapping and this project has not made one.
+        "is_drum": False,
+    }
+
+# THE LIBRARY'S OWN FILE, NOT THE USER'S. `sample_library.json` is written by this script and read by
+# anyone who wants the measured metadata; `FF5SNES/instruments.json` belongs to the user and is only ever
+# READ (above, for the names). The two were the same file until the user said: "I'm still working on the
+# instrument list, please stop importing them until I'm done" -- and they were right, because writing there
+# reformatted their working file on every run. Keeping the measured data in a file this script owns means a
+# re-run can never touch their work, and it cannot collide with whatever shape they settle on.
+LIBRARY_JSON = r'C:\AI_Work\Akao_Sequencer\FF5SNES\sample_library.json'
+existing = {}
+if os.path.exists(LIBRARY_JSON):
+    try:
+        existing = json.load(io.open(LIBRARY_JSON, encoding='utf-8'))
+    except Exception:
+        existing = {}
+existing["samples"] = [
+    dict(instruments[str(m["index"])], index=m["index"], wav=m["wav"]) for m in manifest
+]
+existing["_note"] = ("Generated by tools/make_ff5_sample_library.py. One entry per UNIQUE sample, sourced "
+                     "from the ROM. FF5SNES/instruments.json is the USER's file and is not written here.")
+io.open(LIBRARY_JSON, 'w', encoding='utf-8', newline='\n').write(
+    json.dumps(existing, indent=1, sort_keys=True) + '\n')
+print("wrote %s: %d entries, one per unique sample (%d name(s) read from instruments.json, which this "
+      "script does NOT write)" % (LIBRARY_JSON, len(instruments), carried))

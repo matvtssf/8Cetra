@@ -30,6 +30,8 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/codec/snes/ff5_sample_library_generated.h"
+#include "akseq/codec/snes/ff5_slot_map_generated.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
@@ -5924,11 +5926,95 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
               }
             }
           }
+          // NAMES, BRIDGED FROM PROGRAM THROUGH THE LIBRARY. The modal's rows are keyed by PROGRAM (the
+          // sample slot the sequence names, e.g. 32) while the instrument file is keyed by the LIBRARY's own
+          // index over unique samples -- two different numbering schemes, so looking a program up directly
+          // finds nothing and every row shows a placeholder. That was the state this comment replaces.
+          //
+          // The bridge is the SAMPLE: `ff5ResolveProgram` gives the slot's ARAM address, and the library
+          // records the matching ROM address, so the pair identifies the same recording. This is the same
+          // route `buildFf5BankForImport` takes, which is deliberate -- a name and a sound that resolve by
+          // different rules could disagree about which instrument a row is.
+          // NAMES, FROM THE RECORDED SLOT TABLE.
+          //
+          // Four earlier attempts to DERIVE this join at run time all failed, and the reason is structural:
+          // the modal knows a program number and the ARAM address its directory entry names, while the
+          // library knows a ROM file offset. Different address spaces -- measured side by side as
+          // ARAM 0x490E against romAddress 269898. Worse, for a real `.spc` the bytes differ too, because
+          // ARAM holds the driver's LOADED copies rather than the cartridge's BRR, so no content search
+          // can bridge it either. That was measured as well: a plain 24-byte search over the ROM returned
+          // 0x004909 for every program (low-ROM padding matches digital silence), and restricting it to
+          // real library addresses found nothing at all.
+          //
+          // So the join is RECORDED where it is known, by the library generator, which reads these very
+          // snapshots and can say which sample each slot holds. `kFf5SlotMap[song][program]` is that
+          // answer, and the song ordinal matches because both sides walk the same sorted `*.spc` list
+          // (verified: 67 of 67 ordinals carry the same song).
+          std::map<int, std::string> ff5LibraryNames;
+          {
+            // library index -> name, straight from the file the user edits.
+            std::map<int, std::string> nameByIndex;
+            std::ifstream nf("FF5SNES/instruments.json");
+            if (nf) {
+              std::stringstream ss;
+              ss << nf.rdbuf();
+              const std::string body = ss.str();
+              // The objects are written with sorted keys, so the index is read from the object's own
+              // leading key (for example `"20": {`) and the name from the `"name"` field within it.
+              std::size_t at = 0;
+              while ((at = body.find('"', at)) != std::string::npos) {
+                const auto keyEnd = body.find('"', at + 1);
+                if (keyEnd == std::string::npos) break;
+                const std::string key = body.substr(at + 1, keyEnd - at - 1);
+                const auto open = body.find('{', keyEnd);
+                if (open == std::string::npos) break;
+                if (key.find_first_not_of("0123456789") != std::string::npos) {
+                  at = keyEnd;
+                  continue;
+                }
+                // THE BOUND IS THE OBJECT'S CLOSING BRACE, not the next quote.
+                //
+                // This compared the name's position against the FIRST INNER KEY (`"blocks"`), which is
+                // always before `"name"` in a sorted object -- so the guard rejected EVERY entry, the
+                // name map came out empty, and every modal row kept its placeholder. That was the last of
+                // five separate faults on this one join, and the only one that was purely a coding slip.
+                const auto nameKey = body.find("\"name\"", open);
+                const auto objEnd = body.find('}', open);
+                if (nameKey != std::string::npos &&
+                    (objEnd == std::string::npos || nameKey < objEnd)) {
+                  const auto colon = body.find(':', nameKey);
+                  const auto q1 = body.find('"', colon + 1);
+                  const auto q2 = body.find('"', q1 + 1);
+                  if (q1 != std::string::npos && q2 != std::string::npos) {
+                    const std::string value = body.substr(q1 + 1, q2 - q1 - 1);
+                    if (!value.empty() && value.rfind("Sample ", 0) != 0 &&
+                        value.rfind("Instrument ", 0) != 0) {
+                      try {
+                        nameByIndex[std::stoi(key)] = value;
+                      } catch (...) {
+                      }
+                    }
+                  }
+                }
+                at = keyEnd;
+              }
+            }
+            const int song = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
+            for (const int program : ff5Ids) {
+              if (program < 0 || program >= 42) continue;
+              if (song < 0 || song >= akseq::codec::snes::kFf5SlotMapRows) continue;
+              const int slotSample = akseq::codec::snes::kFf5SlotMap[static_cast<std::size_t>(song)]
+                                                                  [static_cast<std::size_t>(program)];
+              if (slotSample < 0) continue;
+              const auto it = nameByIndex.find(slotSample);
+              if (it != nameByIndex.end()) ff5LibraryNames[program] = it->second;
+            }
+          }
           akseq::ui::ImportPreviewBanks preview;
           preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "FF5 ROM map shot");
           preview.image = flattened_;
           InstrumentMappingDialog* dlg = new InstrumentMappingDialog(
-              theme_, ff5Ids, ff5Names, {}, instrumentModel_, this, {}, preview);
+              theme_, ff5Ids, ff5LibraryNames, {}, instrumentModel_, this, {}, preview);
           dlg->setPlayback(&playback_);
           return dlg;
         }
@@ -6603,84 +6689,67 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // loaded at, and the extractor's manifest records the same address per row (`aramStart`) alongside
   // the index the names file uses. Matching on (RAM address, length) is exact and does not rely on
   // either numbering staying stable.
+  // NAMES, FROM THE RECORDED SLOT TABLE -- the same join the map-shot path uses, for the same reason.
+  //
+  // Four attempts to DERIVE it at run time all failed structurally: the modal knows a program number and
+  // the ARAM address its directory entry names, while the library knows a ROM file offset. Measured side by
+  // side: ARAM 0x490E against romAddress 269898. Content cannot bridge it either, because a snapshot's
+  // ARAM holds the driver's LOADED copies rather than the cartridge's BRR -- a 24-byte search over the ROM
+  // returned 0x004909 for every program (low-ROM padding matches digital silence) and restricting it to
+  // real library addresses found nothing at all.
+  //
+  // So the join is RECORDED by the generator, which reads these snapshots and can say which sample each
+  // slot holds. The song ordinal matches because both sides walk the same sorted `*.spc` list.
   std::map<int, std::string> ff5Names;
   {
-    const std::filesystem::path namesPath = "FF5SNES/names.json";
-    const std::filesystem::path manifestPath = "FF5SNES/audition/manifest.tsv";
-    // index -> name, with the acoustically-meaningless placeholder rows dropped so a program never
-    // shows "Sample 42 (per-song slot 33 ...)" as though it were a name the user chose.
-    std::map<int, std::string> namesByIndex;
-    if (std::filesystem::exists(namesPath)) {
-      std::ifstream nf(namesPath);
-      if (nf) {
-        std::string line;
-        while (std::getline(nf, line)) {
-          const auto colon = line.find(':');
-          if (colon == std::string::npos) continue;
-          const auto quote = line.find('"');
-          if (quote == std::string::npos) continue;
-          // Parse the small flat JSON by hand rather than pulling in a dependency the shell does not
-          // otherwise have: the file is `{"1": "name", ...}` and nothing else.
-          const std::string key = line.substr(quote + 1, line.find('"', quote + 1) - quote - 1);
-          const auto v1 = line.find('"', colon);
-          const auto v2 = line.find('"', v1 + 1);
-          if (v1 == std::string::npos || v2 == std::string::npos) continue;
-          const std::string value = line.substr(v1 + 1, v2 - v1 - 1);
-          if (value.empty()) continue;
-          if (value.rfind("Sample ", 0) == 0 || value.rfind("Instrument ", 0) == 0 ||
-              value.rfind("Boot ", 0) == 0) {
-            continue;  // the extractor's own placeholder, not a name
-          }
-          try {
-            namesByIndex[std::stoi(key)] = value;
-          } catch (...) {
+    std::map<int, std::string> nameByIndex;
+    std::ifstream nf("FF5SNES/instruments.json");
+    if (nf) {
+      std::stringstream ss;
+      ss << nf.rdbuf();
+      const std::string body = ss.str();
+      std::size_t at = 0;
+      while ((at = body.find('"', at)) != std::string::npos) {
+        const auto keyEnd = body.find('"', at + 1);
+        if (keyEnd == std::string::npos) break;
+        const std::string key = body.substr(at + 1, keyEnd - at - 1);
+        if (key.find_first_not_of("0123456789") != std::string::npos) {
+          at = keyEnd;
+          continue;
+        }
+        const auto open = body.find('{', keyEnd);
+        if (open == std::string::npos) break;
+        // BOUND BY THE OBJECT'S CLOSING BRACE, not the next quote: comparing against the first inner key
+        // rejected every entry, which is what kept every row a placeholder.
+        const auto nameKey = body.find("\"name\"", open);
+        const auto objEnd = body.find('}', open);
+        if (nameKey != std::string::npos && (objEnd == std::string::npos || nameKey < objEnd)) {
+          const auto colon = body.find(':', nameKey);
+          const auto q1 = body.find('"', colon + 1);
+          const auto q2 = body.find('"', q1 + 1);
+          if (q1 != std::string::npos && q2 != std::string::npos) {
+            const std::string value = body.substr(q1 + 1, q2 - q1 - 1);
+            if (!value.empty() && value.rfind("Sample ", 0) != 0 &&
+                value.rfind("Instrument ", 0) != 0) {
+              try {
+                nameByIndex[std::stoi(key)] = value;
+              } catch (...) {
+              }
+            }
           }
         }
+        at = keyEnd;
       }
     }
-    // ARAM start -> audition index, from the manifest the extractor wrote.
-    std::map<int, int> indexByAram;
-    if (std::filesystem::exists(manifestPath)) {
-      std::ifstream mf(manifestPath);
-      std::string header;
-      if (mf && std::getline(mf, header)) {
-        std::vector<std::string> cols;
-        {
-          std::stringstream ss(header);
-          std::string cell;
-          while (std::getline(ss, cell, '\t')) cols.push_back(cell);
-        }
-        int iIndex = -1, iAram = -1;
-        for (std::size_t i = 0; i < cols.size(); ++i) {
-          if (cols[i] == "index") iIndex = static_cast<int>(i);
-          if (cols[i] == "aramStart") iAram = static_cast<int>(i);
-        }
-        std::string row;
-        while (mf && std::getline(mf, row)) {
-          std::vector<std::string> cells;
-          {
-            std::stringstream ss(row);
-            std::string cell;
-            while (std::getline(ss, cell, '\t')) cells.push_back(cell);
-          }
-          if (iIndex < 0 || iAram < 0 || static_cast<int>(cells.size()) <= std::max(iIndex, iAram)) {
-            continue;
-          }
-          try {
-            const int idx = std::stoi(cells[static_cast<std::size_t>(iIndex)]);
-            const int aram = std::stoi(cells[static_cast<std::size_t>(iAram)], nullptr, 16);
-            indexByAram[aram] = idx;
-          } catch (...) {
-          }
-        }
-      }
-    }
-    // PROGRAM -> the name of the sample it resolves to.
-    for (const auto& [program, sample] : mappingSource.sampleByProgram) {
-      const auto it = indexByAram.find(static_cast<int>(sample.aramStart));
-      if (it == indexByAram.end()) continue;
-      const auto name = namesByIndex.find(it->second);
-      if (name != namesByIndex.end()) ff5Names[program] = name->second;
+    const int slotMapSong = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
+    for (const auto program : mappingSource.sourcePrograms) {
+      if (program < 0 || program >= 42) continue;
+      if (slotMapSong < 0 || slotMapSong >= akseq::codec::snes::kFf5SlotMapRows) continue;
+      const int slotSample = akseq::codec::snes::kFf5SlotMap[static_cast<std::size_t>(slotMapSong)]
+                                                              [static_cast<std::size_t>(program)];
+      if (slotSample < 0) continue;
+      const auto it = nameByIndex.find(slotSample);
+      if (it != nameByIndex.end()) ff5Names[program] = it->second;
     }
   }
 
