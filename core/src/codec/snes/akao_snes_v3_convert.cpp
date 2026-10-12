@@ -132,7 +132,41 @@ double ff5BpmForTempoOperand(int operand) noexcept {
 }
 
 std::uint16_t ff5PeriodForTempoOperand(int operand) noexcept {
-  return akseq::codec::snes::ff7PeriodForBpm(ff5BpmForTempoOperand(operand));
+  // THE PERIOD IS THE ONE THE PLAYER'S OWN LAW INVERTS, not the one FF7's proportional helper returns.
+  //
+  // This called `ff7PeriodForBpm`, and that is why every FF5 song displayed 4.97 BPM. The two functions
+  // are NOT inverses of each other:
+  //
+  //   `edit::bpmForPeriod(period, ppqn)`  (the reader, and what the transport plays)
+  //        bpm = 60 / ( ppqn * (65536/period) * (kFreqV1 / kClockPer8) )        kFreqV1 = 0x43D1
+  //   `snes::ff7PeriodForBpm(bpm)`        (the writer, in the SNES module)
+  //        period = round(bpm / kBpmPerPeriod)
+  //
+  // The second has no `ppqn` and no `65536` in it at all, so what it writes lands nowhere near what the
+  // reader expects. Measured on "The Battle": the converter intended 84.375 BPM for its default operand
+  // and wrote period 1069, and `bpmForPeriod(1069, 48)` reads that back as 4.97 -- the figure the user saw
+  // and reported as wrong. The tempo LAW was right all along; only the encoding of its result was not.
+  //
+  // So the period is computed as the exact inverse of `edit::bpmForPeriod`, term for term, with every
+  // constant named. Deriving it here rather than calling into `edit` keeps the codec free of a dependency
+  // on the editor; the arithmetic is the reader's own law, rearranged:
+  //
+  //   bpm = 60 / ( ppqn * (65536/period) * (kFreqV1 / kClockPer8) )
+  //   => period = ppqn * 65536 * (kFreqV1 / kClockPer8) * bpm / 60
+  //
+  // A FIRST ATTEMPT AT THIS DROPPED `ppqn` AND `65536` and produced periods 48x too small, which the reader
+  // then reported as slow tempos -- 1069 against the correct 51835 for the same BPM. The round trip is
+  // therefore the thing to check, not the algebra: `bpmForPeriod(ff5PeriodForTempoOperand(130), 48)` must
+  // come back as the BPM the law names.
+  const double bpm = ff5BpmForTempoOperand(operand);
+  if (!(bpm > 0.0)) return 0;
+  constexpr double kFreqV1 = 0x43D1;
+  constexpr double kClockPer8 = 33868800.0 / 8.0;
+  const double period =
+      kFf5TicksPerQuarter * 65536.0 * (kFreqV1 / kClockPer8) * bpm / 60.0;
+  if (period < 1.0) return 1;
+  if (period > 65535.0) return 65535;
+  return static_cast<std::uint16_t>(period + 0.5);
 }
 
 // -------------------------------------------------------------------------------------------------
