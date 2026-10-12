@@ -37,9 +37,24 @@ for f in snaps:
     if not ptrs:
         missing.append((name, "no usable track pointers"))
         continue
-    # THE WINDOW COMES FROM THE DATA START, which IS the lowest live track pointer: the song stores
-    # its sequence inline and every pointer aims inside that region (measured: `min(live) == ptrs[0]`
-    # for all 67 songs, and all eight pointers fall within it).
+    # THE EIGHT TRACK POINTERS THEMSELVES, which are NOT in the ROM.
+    #
+    # They live at ARAM `dp $0C + 2t` and are written by the game at load time, so a synthesised image
+    # that copies only the song's bytes leaves them ZERO -- and the decoder then has no tracks to walk
+    # and runs away, which is the ~1.2 million note count. Comparing the built image against the
+    # snapshot showed this precisely: the SONG AREA was byte-perfect (0 differing of 1280) while
+    # `$0000` onward, where the pointers live, differed. They are recorded here and written back.
+    ptrs8 = tuple(a[0x0C + 2 * t] | (a[0x0D + 2 * t] << 8) for t in range(8))
+    # THE SONG'S BLOCK STARTS BEFORE THE FIRST TRACK POINTER, and how far before is measured rather
+    # than assumed. A snapshot's ARAM from the lowest pointer onward matched the ROM for 512+ bytes,
+    # but synthesising the image from that pointer alone still decoded wrongly: comparing the built
+    # image against the snapshot byte for byte showed exactly 40 bytes missing, all of them in
+    # `$1C00..$1C28` -- a block that is ALSO contiguous with the ROM (it sits at ROM 0x5E5EA while the
+    # pointer's data starts at 0x5E613) and that the driver evidently needs before the first track.
+    #
+    # So the block is found by walking BACKWARD from the data start while the ROM and the snapshot
+    # still agree, then forward to the end of the agreement. That yields the whole contiguous block
+    # without hard-coding an offset that would differ per song.
     data_aram = min(ptrs)
     w = bytes(a[data_aram:data_aram + 48])
     if len(set(w)) < 8:
@@ -49,6 +64,32 @@ for f in snaps:
     if idx < 0:
         missing.append((name, "sequence data not found in this ROM"))
         continue
+
+    # Walk back while ROM and ARAM agree, but never before the directory page.
+    back = 0
+    while (data_aram - back - 1 >= 0x1B00 and idx - back - 1 >= 0
+           and rom[idx - back - 1] == a[data_aram - back - 1]):
+        back += 1
+    # Walk forward while they agree.
+    fwd = 0
+    while (data_aram + fwd < 0x10000 and idx + fwd < len(rom)
+           and rom[idx + fwd] == a[data_aram + fwd]):
+        fwd += 1
+    # COVER EVERY TRACK POINTER. Two songs matched perfectly once the pointers were written back
+    # (101: 749/749, 106: 674/674) while the rest still ran away, and the difference is that their
+    # pointers reach BEYOND the contiguous run found above -- the walk then reads the zeros that
+    # follow and never finds an end. So the copy is extended to the highest live pointer plus a
+    # margin, which is a bound the pointers themselves define rather than a guess.
+    top = max(ptrs)
+    need = top - (data_aram - back) + 0x400
+    count = max(fwd - back, need)
+    if (data_aram - back) + count > 0xD200:
+        count = 0xD200 - (data_aram - back)
+    if count < 16:
+        missing.append((name, "degenerate block extent"))
+        continue
+    block_aram = data_aram - back
+    block_rom = idx - back
     # The title is the filename's text after the numeric prefix, which is the soundtrack order this
     # project already uses for FF5 (the ROM stores no titles -- see the module comment above).
     stem = os.path.splitext(name)[0]
@@ -58,23 +99,23 @@ for f in snaps:
         song_id = int(parts[0])
     except ValueError:
         song_id = 0
-    # HOW MANY BYTES TO COPY, MEASURED RATHER THAN INFERRED.
-    #
-    # `max(pointer) - start` is NOT the extent: an unused track slot holds a stale pointer, and song
-    # 112's span came out at 37202 bytes against an actual ~1 KB song. Copying that much overwrote
-    # everything after the song in ARAM, and the decode produced ~220,000 notes per song instead of
-    # the snapshot's hundreds. The honest length is how far the snapshot's ARAM still matches the ROM
-    # from the data start -- that is where the song ends and whatever follows begins.
-    data = bytes(a[data_aram:data_aram + 0x4000])
-    count = 0
-    while count < len(data) and idx + count < len(rom) and rom[idx + count] == data[count]:
-        count += 1
-    if count < 16:
-        missing.append((name, "sequence data diverges from the ROM immediately"))
-        continue
-    entries.append((idx, song_id, title, name, data_aram, count))
+    # A BOUND THE ROM ITSELF DEFINES: songs sit consecutively in the image, so a song's block cannot
+    # run past the next song's block start. Recorded for the post-pass below, which needs every
+    # block's offset before it can clamp any of them.
+    entries.append((block_rom, song_id, title, name, block_aram, count, tuple(ptrs8), top))
 
-entries.sort()
+# CLAMPING PASS: no block may overlap the next one. Copying past the next song's start overwrites
+# data with another song's bytes, which is how a truncated walk turns into a runaway.
+entries.sort(key=lambda e: e[0])
+for i in range(len(entries) - 1):
+    this, nxt = entries[i], entries[i + 1]
+    block_rom, song_id, title, name, block_aram, count, ptrs8, top = this
+    room = nxt[0] - block_rom
+    if count > room:
+        entries[i] = (block_rom, song_id, title, name, block_aram, room, ptrs8, top)
+        print("  clamped %-30s to the next song's start: %d bytes" % (name[:30], room))
+
+entries.sort(key=lambda e: e[0])
 print("resolved %d songs; %d unresolved" % (len(entries), len(missing)))
 for m in missing:
     print("   unresolved: %s (%s)" % m)
@@ -106,17 +147,22 @@ lines.append("")
 lines.append("namespace akseq::codec::snes {")
 lines.append("")
 lines.append("struct Ff5RomSong {")
-lines.append("  std::uint32_t romOffset = 0;   // file offset of the song's sequence data")
-lines.append("  std::uint16_t aramBase = 0;    // where that data belongs in ARAM")
+lines.append("  std::uint32_t romOffset = 0;   // file offset of the song's block")
+lines.append("  std::uint16_t aramBase = 0;    // where that block belongs in ARAM")
 lines.append("  std::uint16_t byteCount = 0;   // how many bytes to copy")
 lines.append("  int id = 0;")
 lines.append("  std::string_view title;")
+lines.append("  // THE EIGHT TRACK POINTERS, which the ROM does NOT contain: the game writes them to")
+lines.append("  // `dp $0C + 2t` at load time. A synthesised image must write them back or the decoder has")
+lines.append("  // no tracks and runs away. Values are the ones the snapshot had.")
+lines.append("  std::array<std::uint16_t, 8> trackPointers{};")
 lines.append("};")
 lines.append("")
 lines.append(f"inline constexpr std::array<Ff5RomSong, {len(entries)}> kFf5RomSongs{{{{")
-for idx, song_id, title, name, aram, count in entries:
+for idx, song_id, title, name, aram, count, ptrs8, _top in entries:
     esc = title.replace('\\\\', '\\\\\\\\').replace('"', '\\"')
-    lines.append(f'    {{0x{idx:06X}u, 0x{aram:04X}u, 0x{count:04X}u, {song_id}, "{esc}"}},')
+    ptr_text = ', '.join('0x%04Xu' % p for p in ptrs8)
+    lines.append(f'    {{0x{idx:06X}u, 0x{aram:04X}u, 0x{count:04X}u, {song_id}, "{esc}", {{{ptr_text}}}}},')
 lines.append("}};")
 lines.append("")
 lines.append("}  // namespace akseq::codec::snes")

@@ -15,10 +15,22 @@ constexpr std::size_t kAramBytes = 0x10000;
 constexpr std::size_t kDspBytes = 0x80;
 constexpr std::size_t kSpcTotal = kSpcHeaderBytes + kAramBytes + kDspBytes;
 
-// The region the driver image occupies, from docs/44 section 2.5 and the decoder's own static-range
-// list. Copying beyond it would overwrite song data or the sample area.
+// The region the driver image occupies. docs/44 section 2.5 gives the ROM copy base for ARAM
+// $0000-$18FF, but THE DRIVER'S OWN TABLES SIT ABOVE THAT and the decoder needs them:
+//
+//   $182B  the 46-entry command dispatch table (handler addresses)
+//   $1887  the 46-entry command operand-length table
+//   $192F  the 15-byte note-duration table
+//   $1A00  the 8-entry tuning table
+//   $1A80  the 8-entry ADSR table
+//
+// Stopping the copy at $1900 left all of those zeroed, so `locateFf5Tables` failed its pattern
+// searches and the decoder fell back to the DOCUMENTED defaults -- which decode to roughly 1.2
+// MILLION notes instead of hundreds, because the walk never finds a track's end. The copy therefore
+// runs to $1B00, where the sample directory begins; that directory is runtime state rather than ROM
+// data, so it is deliberately left zeroed.
 constexpr std::uint32_t kDriverAramLow = 0x0000;
-constexpr std::uint32_t kDriverAramHigh = 0x1900;
+constexpr std::uint32_t kDriverAramHigh = 0x1B00;
 
 // `base::Result<T>` carries the value and an Error, with no factory helper, so failures are built
 // here rather than repeated at each return.
@@ -103,6 +115,17 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
   // ARAM addresses, so placing this anywhere else makes every one of them wrong.
   for (std::uint32_t i = 0; i < song.byteCount; ++i) {
     spc[kSpcHeaderBytes + song.aramBase + i] = rom[song.romOffset + i];
+  }
+
+  // --- the TRACK POINTERS -------------------------------------------------------------------------
+  // WRITTEN BACK, because the ROM does not contain them. They live at `dp $0C + 2t` and the game
+  // writes them when it loads a song; a synthesised image that omits them leaves the decoder with no
+  // tracks, which makes the walk run away and report ~1.2 million notes. Comparing the built image
+  // against a snapshot showed exactly this: the SONG AREA was byte-perfect while `$000C` was not.
+  for (std::size_t t = 0; t < song.trackPointers.size(); ++t) {
+    const std::uint16_t v = song.trackPointers[t];
+    spc[kSpcHeaderBytes + kFf5TrackPointerDp + 2 * t] = static_cast<std::uint8_t>(v & 0xFF);
+    spc[kSpcHeaderBytes + kFf5TrackPointerDp + 2 * t + 1] = static_cast<std::uint8_t>(v >> 8);
   }
 
   // --- the header ---------------------------------------------------------------------------------
