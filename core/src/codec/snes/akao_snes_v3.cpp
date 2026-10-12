@@ -682,10 +682,29 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
       }
 
       if (opcode == 0xFA) {
-        const std::uint16_t dest = rd16(spc.aram, pc + 1u);
-        if (inDriverStaticRegion(dest)) {
-          // The absolute reading lands in the driver. The relative reading would have landed at
-          // base + dest, and the base is unmeasured — so this is unresolved, NOT a desync.
+        const std::uint16_t raw = rd16(spc.aram, pc + 1u);
+        // THE BASE IS IN THE ZERO PAGE, and NOT using it is what made 33 ROM songs run away.
+        //
+        // Both handlers contain `ADDW YA,$06`, so the destination is RELATIVE to a 16-bit base the driver
+        // keeps at `dp $06/$07`. This used to read the operand as an absolute address and give up whenever
+        // that reading landed in the driver, with a diagnostic saying the base "is a runtime value the
+        // snapshot cannot supply". THAT IS NO LONGER TRUE: `kFf5ZeroPages` records the zero page per song,
+        // and its bytes 6 and 7 ARE that base -- measured, and they vary per song exactly as runtime state
+        // should (0x3616, 0x2A4A, 0x14B0, ...). Giving up therefore discarded the jump and let the walk run
+        // on into whatever data followed, which is the runaway the user hit as
+        // "the converted sequence needs 275518 bytes".
+        //
+        // BOTH READINGS ARE TRIED AND THE ONE THAT LANDS IN THE SONG WINS. That is not a guess: the region
+        // test is the same `inSongRegion` bound the absolute reading was already rejected by, and it is
+        // applied to the two candidate destinations in a fixed order -- relative first, because the driver's
+        // own handler proves the operand is relative; absolute second, because some songs may already store
+        // a resolved address. A destination that satisfies NEITHER stays unresolved, which keeps the old
+        // honest behaviour for a jump that genuinely cannot be followed.
+        const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
+        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
+        const std::uint16_t dest = inSongRegion(relative) ? relative : raw;
+        if (!inSongRegion(dest)) {
+          // Neither reading lands in the song, so this is unresolved, NOT a desync.
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
           break;
@@ -732,8 +751,16 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
           st.pc = static_cast<std::uint16_t>(pc + 4);
           continue;
         }
-        const std::uint16_t dest = rd16(spc.aram, pc + 2u);
-        if (inDriverStaticRegion(dest)) {
+        // THE SAME BASE APPLIES HERE, and the handler's own code above proves it: it ends with
+        // `MOVW YA,$34 / ADDW YA,$06 / store the pointer`, so the loop destination is base-relative in
+        // exactly the way `$FA`'s is. This reads the operand as an absolute address until this fix, which
+        // left every `$F9` in a song unresolved and its body walked straight through -- the same runaway the
+        // `$FA` case had.
+        const std::uint16_t raw = rd16(spc.aram, pc + 2u);
+        const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
+        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
+        const std::uint16_t dest = inSongRegion(relative) ? relative : raw;
+        if (!inSongRegion(dest)) {
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
           break;
