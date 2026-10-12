@@ -777,6 +777,7 @@ status.rom.loaded = Loaded {title} ({songs} songs) from {file}
 status.rom.offset.hint = ROM offset 0x{offset}, length {length} bytes
 status.rom.unreadable = Could not read ROM: {file}
 status.rom.unsupported = Unsupported ROM, or not FF4 / FF2: {file}
+status.rom.ff5NoTable = This is the Final Fantasy V ROM, and FF5 stores no song list in it. Open its songs as .spc sound snapshots instead - the same SFC/SNES card takes them.
 
 # The loaded-song summary line written at the end of every load.
 status.summary = {song}  |  {tracks} tracks  |  {notes} notes  |  {path}

@@ -38,6 +38,19 @@ def decode_brr_stream(brr_bytes: bytes) -> tuple[list[int], bool, int]:
     idx = 0
     is_looped = False
     loop_sample_offset = 0
+    # THE LOOP FLAG IS ONLY A LOOP IF IT POINTS BACKWARD. In this format the flag on the FINAL block
+    # is the normal terminator -- it marks where the stream ends -- so treating "any block has the
+    # loop bit" as "this sample loops" marked almost every sample as looped and the caller then
+    # repeated it hundreds of times to fill an audition window. Reported from use: "a lot of repeats".
+    #
+    # A genuine loop is a flag on a block that is NOT the last one: the DSP jumps back to it and the
+    # blocks after it play again.
+    _blocks = [brr_bytes[i:i + 9] for i in range(0, len(brr_bytes) - 8, 9)]
+    for _i, _b in enumerate(_blocks):
+        if (_b[0] & 2) and _i < len(_blocks) - 1:
+            is_looped = True
+            loop_sample_offset = _i * 16
+            break
 
     while idx < len(brr_bytes):
         block = brr_bytes[idx : idx + 9]
@@ -557,30 +570,32 @@ class FF5Profile(SnesGameProfile):
                     loop_block = i
                     break
 
-            # AUDITION LENGTH. These samples are 1-3 blocks (16-48 PCM samples = under 2 ms), which is
-            # an inaudible click. How they are lengthened DEPENDS ON WHAT THEY ARE, and the two cases
-            # are rendered differently on purpose:
+            # AUDITION LENGTH. Play the sample ONCE, and only repeat it when a repeat is genuinely
+            # informative. Reported from use at two stages: "parts of the opened hihat sample" (a
+            # parsing defect, fixed) and then "they're repeating in some cases ... a lot of repeats"
+            # (this).
             #
-            #   * LOOPED (the BRR stream has a repeat block): repeat the loop. That is what the
-            #     hardware does, so the audition is faithful.
-            #   * ONE-SHOT (no repeat block — 82 of the 271, and every one of them a drum or SFX
-            #     transient): repeat the hit with a short silence between strikes. A bare butt-join
-            #     would run the transients together into a buzz, and holding one longer is impossible
-            #     because there is no tail to hold. Repeating a hit is how these are auditioned on
-            #     hardware anyway — you strike it again.
+            # WHY THE FIRST VERSION REPEATED SO MUCH. It treated "any BRR block has the loop flag" as
+            # "this sample loops" and then repeated it up to 400 times to fill a 300 ms window. But
+            # these percussion samples have the loop flag set on EVERY block — that is how the driver
+            # re-triggers a drum hit while the note sustains — so almost every row came out as one hit
+            # repeated hundreds of times. Faithful to the hardware and useless for naming: what the ear
+            # needs is ONE hit, and the row already records the loop facts.
             #
-            # The repeat count and the gap are both recorded, so the rendered length is never mistaken
-            # for the sample's own.
-            TARGET_PCM = 9600  # 300 ms at 32 kHz: long enough to judge, short enough to scan quickly
+            # SO THE RULES ARE NOW CONSERVATIVE:
+            #   * a ONE-SHOT (no backward loop) plays once, full stop — the hit is the instrument;
+            #   * a sample that loops from the very FIRST block is a percussive re-trigger, not a
+            #     sustained tone, so it also plays once;
+            #   * only a genuine sustained loop — one that starts AFTER the attack — is repeated, and
+            #     at most 4 times, which is enough to judge pitch and timbre without turning the row
+            #     into a drone.
+            # `auditionRepeats` is recorded on every row, so none of this is hidden.
+            TARGET_PCM = 9600  # 300 ms at 32 kHz
+            loop_starts_at_top = (loop_block == 0)
             repeats = 1
             gap_pcm = 0
-            if len(pcm) < TARGET_PCM:
-                if is_looped:
-                    repeats = max(1, min(400, TARGET_PCM // max(1, len(pcm))))
-                else:
-                    # ~30 ms of silence between strikes so each onset is heard separately.
-                    gap_pcm = 960
-                    repeats = max(1, min(12, TARGET_PCM // max(1, len(pcm) + gap_pcm)))
+            if is_looped and not loop_starts_at_top and len(pcm) < TARGET_PCM:
+                repeats = max(1, min(4, TARGET_PCM // max(1, len(pcm))))
 
             if gap_pcm:
                 rendered = []
@@ -590,6 +605,18 @@ class FF5Profile(SnesGameProfile):
                         rendered.extend([0] * gap_pcm)
             else:
                 rendered = pcm * repeats
+
+            # TRAILING SILENCE, NOT REPETITION. Played once, the resident percussion samples are 16 to
+            # 96 PCM frames — half a millisecond to three milliseconds — which is a click the ear may
+            # not register at all. Padding with silence makes them audible as a hit AND keeps the
+            # sample's own audio exactly as long as it really is, which repeating cannot do. The
+            # padding is a separate recorded field so a reader can always tell the two apart.
+            AUDIBLE_MIN = 3200  # 100 ms at 32 kHz: enough to register as a sound
+            silence_pcm = 0
+            if len(rendered) < AUDIBLE_MIN:
+                silence_pcm = AUDIBLE_MIN - len(rendered)
+                rendered = rendered + [0] * silence_pcm
+
             # A short fade at the very end so the audition does not close on a click.
             fade = min(64, len(rendered) // 4)
             for i in range(fade):
@@ -622,6 +649,7 @@ class FF5Profile(SnesGameProfile):
                     "pcmSamples": len(pcm),
                     "auditionRepeats": repeats,
                     "auditionGapPcm": gap_pcm,
+                    "auditionSilencePcm": silence_pcm,
                     "tuningVoice0": f"0x{t0:04X}",
                     "unityKey": 60,
                     "fineCents": 0,

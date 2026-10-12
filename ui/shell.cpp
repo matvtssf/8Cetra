@@ -6272,6 +6272,42 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
   romBytes_ = std::vector<std::uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
   romPath_ = romPath;
 
+  // ---- AN FF5 ROM IS TOLD SO, RATHER THAN OPENING TO AN EMPTY LIST --------------------------------
+  //
+  // Reported from use: "opening an FF5 rom doesn't pull up the song list like it does for FF4". The
+  // cause is that FF5 HAS NO ROM SONG TABLE — docs/44 section 6.2 established that independently
+  // (the longest consecutive pointer run is 1, the 67 offsets have 65 distinct gaps refuting a
+  // `base + index x stride` layout, and 31 of 66 adjacent filename-ordered pairs are ROM-order
+  // inverted). Its songs are enumerated from the `.spc` snapshots' own directories instead.
+  //
+  // So this path could never have listed FF5 songs, and before this check it fell through to
+  // `listSnesSongs`, which returned nothing and opened an empty picker — a silent failure that reads
+  // as a bug in the list rather than a property of the game. Naming it is the whole fix.
+  //
+  // THE DETECTION IS THE ROM'S OWN TITLE ROW, which is the one identifier that is reliable here: the
+  // image is HiROM with no copier header, so `FINAL FANTASY 5` sits at the fixed header offset, and
+  // it is the same title bytes the FF5 profile's SHA-1 path already trusts.
+  {
+    const bool looksLikeFf5Rom =
+        romBytes_.size() >= 0xFFD5 + 1 &&
+        std::string(reinterpret_cast<const char*>(romBytes_.data() + 0xFFC0), 15) == "FINAL FANTASY 5";
+    if (looksLikeFf5Rom) {
+      // CARRIED TO THE CHECK PATH, not just the status bar. `openRom`'s only outward signal is "did
+      // the song list grow", so `openSnesRomForCheck` used to report its own generic "not a
+      // recognised FF4/FF2 image" and OVERWROTE this sentence — the user's report was that opening an
+      // FF5 ROM "doesn't pull up the song list", and the generic message explains nothing about why.
+      // Storing the real reason here is what makes the check print what the status bar says.
+      romRefusal_ = uiText("status.rom.ff5NoTable").toStdString();
+      statusBar()->showMessage(QString::fromStdString(romRefusal_), 12000);
+      romBytes_.clear();
+      romPath_.clear();
+      romInfo_ = {};
+      return;
+    }
+  }
+
+  romRefusal_.clear();
+
   auto info = akseq::codec::snes::probeSnesRom(romBytes_);
   if (!info.valid) {
     statusBar()->showMessage(
@@ -7291,8 +7327,14 @@ bool MainWindow::openSnesRomForCheck(const std::filesystem::path& romPath, QStri
   // reliable signal is whether the song list actually grew.
   if (snesSongs_.empty() || (snesSongs_.size() == before && before != 0)) {
     if (error) {
-      *error = QStringLiteral("not a recognised FF4/FF2 image: %1")
-                   .arg(QString::fromStdString(romPath.string()));
+      // THE SHELL'S OWN SENTENCE IF IT HAS ONE. `openRom` now records WHY it refused — an FF5 ROM has
+      // no in-ROM song table, which is a fact about the game rather than a bad file — and overwriting
+      // that with a generic "not a recognised FF4/FF2 image" is what left the user with no
+      // explanation. The generic text stays as the fallback for a genuinely unknown image.
+      *error = romRefusal_.empty()
+                   ? QStringLiteral("not a recognised FF4/FF2 image: %1")
+                         .arg(QString::fromStdString(romPath.string()))
+                   : QString::fromStdString(romRefusal_);
     }
     return false;
   }

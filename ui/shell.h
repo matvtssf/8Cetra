@@ -963,6 +963,13 @@ class MainWindow : public QMainWindow {
   int snesMappingLeaked_ = 0;
 
   void openRom(const std::filesystem::path& romPath);
+  // WHY THE LAST `openRom` REFUSED, in the shell's own words, or empty if it did not.
+  //
+  // `openRom` returns void and reports through the status bar, so `openSnesRomForCheck` could only see
+  // "the song list did not grow" and substituted its own generic sentence. For an FF5 ROM that
+  // sentence was both wrong-sounding and unhelpful: the file is fine, the GAME simply stores no song
+  // table. This carries the real reason so the check prints what a user reads.
+  std::string romRefusal_;
   // THE NES SIDE OF THE SAME PICKER (docs/40): a `.nes` choice is identified by its driver's own
   // tables (`nes_rom.h`'s `probeNesRom`) and its first song is decoded through the whole import path
   // to the AKAO sequence. Kept beside `openRom` because the dialogue is one dialogue: the filter
