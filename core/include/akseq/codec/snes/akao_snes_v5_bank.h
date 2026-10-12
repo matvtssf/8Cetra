@@ -287,6 +287,11 @@ struct Ff5MappingSource {
   // True when every source program in the song resolves to a loaded sample. False means the song
   // names a slot that loaded nothing, and the modal should say so rather than show a silent row.
   bool allResolve = false;
+  // TRUE WHEN THE SONG SELECTS NO PROGRAM AND THESE ROWS ARE ITS LOADED SLOTS INSTEAD. "The Fierce Battle"
+  // issues no $EA at all, so without a fallback the modal would have no rows and would never open -- the
+  // user could not map anything. Kept as a flag so a caller can tell a song that chooses its instruments
+  // from one that leaves them to the default, rather than the two being indistinguishable.
+  bool usedFallback = false;
 };
 
 [[nodiscard]] Ff5MappingSource buildFf5MappingSource(const SpcFile& spc, const Ff5Song& song);

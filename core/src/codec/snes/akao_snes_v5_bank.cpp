@@ -350,6 +350,38 @@ Ff5MappingSource buildFf5MappingSource(const SpcFile& spc, const Ff5Song& song) 
   out.sourcePrograms.erase(std::unique(out.sourcePrograms.begin(), out.sourcePrograms.end()),
                            out.sourcePrograms.end());
 
+  // FALL BACK TO THE SONG'S LOADED SLOTS WHEN IT SELECTS NO PROGRAM AT ALL, or the modal cannot open.
+  //
+  // MEASURED, and it corrected an assumption of mine: "The Fierce Battle" yields ZERO $EA operands. I first
+  // read that as a decoder fault, because the song's region contains 15 bytes equal to $EA -- but those are
+  // OPERANDS that happen to have that value (the same song decodes 383 $A5 note events, whose operand is a
+  // program byte), not commands. The driver's dispatch table gives $EA a one-byte operand and its real job
+  // is to select a sample, so a song that never issues it genuinely selects no program, and the decoder is
+  // right to report none.
+  //
+  // THE DEFECT IS THEREFORE IN THE UI CONTRACT, not the decode: the import opens the mapping modal only
+  // when `sourcePrograms` is non-empty, so for such a song the modal NEVER APPEARS and the user cannot map
+  // anything. That is exactly the reported symptom -- "not triggering the map modal" -- and it would affect
+  // any song that leaves its instruments to the default.
+  //
+  // The fallback is the song's own loaded instrument slots, which is what its notes will actually sound
+  // through. A modal row is a promise about what will be heard, and these are the instruments the snapshot
+  // has loaded, so the list is honest rather than invented. It is recorded in `usedFallback` so a caller can
+  // tell a song that SELECTS its programs from one that does not, instead of the two looking identical.
+  bool usedFallback = false;
+  if (out.sourcePrograms.empty()) {
+    for (const Ff5InstrumentSlot& slot : slots) {
+      if (slot.tuningIsSentinel && slot.adsrIsSentinel) continue;  // nothing loaded here
+      if (slot.program < 0 || slot.program > 0xFF) continue;
+      out.sourcePrograms.push_back(static_cast<std::uint8_t>(slot.program));
+    }
+    std::sort(out.sourcePrograms.begin(), out.sourcePrograms.end());
+    out.sourcePrograms.erase(std::unique(out.sourcePrograms.begin(), out.sourcePrograms.end()),
+                             out.sourcePrograms.end());
+    usedFallback = !out.sourcePrograms.empty();
+  }
+  out.usedFallback = usedFallback;
+
   // FILTER TO OPERANDS THAT NAME A REAL SLOT. This is DEFENSIVE: a modal must not list a program it
   // cannot resolve.
   //
