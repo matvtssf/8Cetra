@@ -78,9 +78,24 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
   std::uint8_t* aram = spc.data() + kSpcHeaderBytes;
 
   // --- the DRIVER IMAGE ---------------------------------------------------------------------------
-  // Code and tables, identical for every song. The decoder locates the dispatch table at $182B, the
+  // Code and tables, shared by every song. The decoder locates the dispatch table at $182B, the
   // operand lengths at $1887 and the note lengths at $192F by pattern; all of those live in here.
   std::memcpy(aram, kFf5DriverImage.data(), kFf5DriverImage.size());
+
+  // --- the PER-SONG LOW REGION --------------------------------------------------------------------
+  // The base image above is one snapshot's $0000-$1AFF. THAT REGION IS NOT IDENTICAL ACROSS SONGS -- it
+  // holds the driver's working state as well as its code, and measurement found a few hundred differing
+  // bytes per song out of 6912 (505 for one pair compared byte by byte). Applying the song's own sparse
+  // patch is what makes the region this song's rather than the first snapshot's, and it costs 23 KB for
+  // all 67 songs against 452 KB for 67 full copies.
+  //
+  // THIS IS THE FIX FOR THE SONGS THAT WOULD NOT DECODE. With a shared low region they ran away at note
+  // counts in the hundreds of thousands -- a track walking into state that did not belong to it.
+  if (song.lowPatchIndex < kFf5LowPatches.size()) {
+    for (const Ff5LowPatch& p : kFf5LowPatches[song.lowPatchIndex]) {
+      if (p.offset < kFf5DriverImage.size()) aram[p.offset] = p.value;
+    }
+  }
 
   // --- the SONG -----------------------------------------------------------------------------------
   // To the ARAM address it occupied, because the track pointers are absolute ARAM addresses.

@@ -106,14 +106,22 @@ for f in snaps:
 
 print("songs: %d" % len(songs))
 
-# The shared driver image: take it from the first snapshot but blank the zero page, which is runtime
-# state (track pointers, counters) rather than code, so a per-song write is what supplies it.
-driver = bytearray(songs[0]["data"][:0])  # placeholder, replaced below
+# The BASE low region ($0000-$1AFF): the shared driver image from the first snapshot. Every song's low
+# region is then stored as a SPARSE PATCH against it, because measurement showed the regions differ by
+# only a few hundred bytes per song (505 for one pair compared byte by byte) even though the region is
+# 6912 bytes -- so patches cost far less than 67 copies while keeping each song's own state.
 snap0 = open(os.path.join(D, songs[0]["name"]), 'rb').read()[0x100:0x10100]
-driver = bytearray(snap0[:DRIVER_HI])
-# $1B00-$1BFF is the SAMPLE DIRECTORY, which is per song (slots 32-41 are reloaded), so it is not
-# shared either. Record it per song below.
-driver_shared = bytes(driver[:DRIVER_HI])
+base_low = bytes(snap0[:0x1B00])
+
+patches = []
+for s in songs:
+    a = open(os.path.join(D, s["name"]), 'rb').read()[0x100:0x10100]
+    diff = [(i, a[i]) for i in range(0x1B00) if a[i] != base_low[i]]
+    patches.append(diff)
+total_patch_bytes = sum(len(p) * 2 for p in patches)
+print("low-region patches: %d pairs total (%.0f KB) against %d bytes for 67 full copies (%.0f KB)"
+      % (sum(len(p) for p in patches), total_patch_bytes / 1024.0, 0x1B00 * len(songs),
+         0x1B00 * len(songs) / 1024.0))
 
 # For the decoder, the per-song state that matters beyond the song data is the zero page (track
 # pointers) and the sample directory. Measure how many songs need a directory different from the first.
@@ -155,6 +163,7 @@ w("")
 w("#include <array>")
 w("#include <cstdint>")
 w("#include <string_view>")
+w("#include <vector>")
 w("")
 w("namespace akseq::codec::snes {")
 w("")
@@ -167,6 +176,7 @@ w("  std::uint32_t dataLength = 0;")
 w("  std::array<std::uint16_t, 8> trackPointers{};  // written to dp $0C by the game")
 w("  std::uint8_t directoryIndex = 0;               // into kFf5SampleDirectories")
 w("  std::uint32_t zeroPageOffset = 0;              // into kFf5ZeroPages")
+w("  std::uint32_t lowPatchIndex = 0;               // into kFf5LowPatches")
 w("};")
 w("")
 w("// The zero page is PER-SONG runtime state rather than shared code: it holds the driver's working")
@@ -184,13 +194,36 @@ w("}};")
 w("")
 w(f"inline constexpr std::uint32_t kFf5DriverAramHigh = 0x{DRIVER_HI:04X}u;")
 w("")
-w(f"inline constexpr std::array<std::uint8_t, {len(driver_shared)}> kFf5DriverImage{{{{")
-for i in range(0, len(driver_shared), 16):
-    chunk = driver_shared[i:i + 16]
+w("// The BASE low region, shared by every song, and a per-song SPARSE PATCH over it. `const`, not")
+w("// `constexpr`: 6912 initialisers in a constexpr array is more than the compiler wants to chew on.")
+w("// The patch exists because the region is the driver's CODE plus its working state, and the state")
+w("// differs per song -- by a few hundred bytes out of 6912, so patches cost a fraction of 67 copies.")
+w(f"inline const std::array<std::uint8_t, {len(base_low)}> kFf5DriverImage{{{{")
+for i in range(0, len(base_low), 16):
+    chunk = base_low[i:i + 16]
     w("    " + ' '.join('0x%02X,' % b for b in chunk))
 w("}};")
 w("")
-print("driver image: %d bytes" % len(driver_shared))
+w("struct Ff5LowPatch {")
+w("  std::uint16_t offset = 0;")
+w("  std::uint8_t value = 0;")
+w("};")
+w("")
+w("// Per song, the bytes of $0000-$1AFF that differ from kFf5DriverImage.")
+w(f"inline const std::array<std::vector<Ff5LowPatch>, {len(patches)}> kFf5LowPatches{{{{")
+for diff in patches:
+    if not diff:
+        w("    {},")
+        continue
+    w("    {")
+    for i in range(0, len(diff), 8):
+        chunk = diff[i:i + 8]
+        w("        " + ' '.join('{0x%04X, 0x%02X},' % (o, v) for o, v in chunk))
+    w("    },")
+w("}};")
+w("")
+print("driver base image: %d bytes; patches: %d pairs total"
+      % (len(base_low), sum(len(p) for p in patches)))
 
 total = sum(s["ext"] for s in songs)
 w(f"inline constexpr std::array<std::uint8_t, {total}> kFf5SongData{{{{")
@@ -223,7 +256,7 @@ for i, s in enumerate(songs):
     ptr_text = ', '.join('0x%04Xu' % p for p in s["ptrs"])
     esc = s["title"].replace('\\', '\\\\').replace('"', '\\"')
     w(f'    {{{s["id"]}, "{esc}", 0x{s["lo"]:04X}u, {offsets[i]}u, {s["ext"]}u, '
-      f'{{{ptr_text}}}, {seen[dirs[i]]}, {i}}},')
+      f'{{{ptr_text}}}, {seen[dirs[i]]}, {i}, {i}}},')
 w("}};")
 w("")
 w("}  // namespace akseq::codec::snes")
@@ -232,5 +265,5 @@ w("")
 io.open(OUT, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
 print("wrote %s" % OUT)
 print("table bytes: driver %d + songs %d + dirs %d = %d"
-      % (len(driver_shared), total, 256 * len(uniq_dirs),
-         len(driver_shared) + total + 256 * len(uniq_dirs)))
+      % (len(base_low), total, 256 * len(uniq_dirs),
+         len(base_low) + total + 256 * len(uniq_dirs)))
