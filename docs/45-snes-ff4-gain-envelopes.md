@@ -35,26 +35,26 @@ The table below records the direct hardware measurements captured via Mesen 2 MC
 
 | Rate | GAIN Byte | S-DSP Period ($P$) | Measured Slope ($\text{dB/s}$) | $-20\text{ dB}$ Time | $-40\text{ dB}$ Time | Measured $-60\text{ dB}$ | Theoretical $-60\text{ dB}$ | Musical Role in FF4 |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---|
-| **0** | `0xA0` | 0 (hold) | **0.00** (hold) | $\infty$ | $\infty$ | $\infty$ | $\infty$ | Infinite sustain (Trumpet, Organ, Horn, Synth) |
+| **0** | `0xA0` | 0 (hold) | **0.00** (hold) | $\infty$ | $\infty$ | $\infty$ | $\infty$ | Infinite sustain (trumpet [6], organ [5], whistle [22]) |
 | **1** | `0xA1` | 2048 | **-1.14** | $\infty$ | $\infty$ | **52.732 s** | 113.18 s | Ultra-slow pad decay |
 | **2** | `0xA2` | 1536 | **-1.52** | $\infty$ | $\infty$ | **39.352 s** | 84.88 s | Very slow pad decay |
-| **3** | `0xA3` | 1280 | **-1.85** | $\infty$ | $\infty$ | **32.500 s** | 70.74 s | **Strings Ensemble, Harp long sustain** |
-| **4** | `0xA4` | 1024 | **-2.32** | 1.631 s | $\infty$ | **25.886 s** | 56.59 s | Harp alternate decay |
+| **3** | `0xA3` | 1280 | **-1.85** | $\infty$ | $\infty$ | **32.500 s** | 70.74 s | **strings [1], harp [4] slow sustain** |
+| **4** | `0xA4` | 1024 | **-2.32** | 1.631 s | $\infty$ | **25.886 s** | 56.59 s | harp [4] alternate decay |
 | **5** | `0xA5` | 768 | **-3.12** | $\infty$ | $\infty$ | **19.234 s** | 42.44 s | Slow decay |
-| **6** | `0xA6` | 640 | **-3.80** | $\infty$ | $\infty$ | **15.807 s** | 35.37 s | Harp alternate decay |
+| **6** | `0xA6` | 640 | **-3.80** | $\infty$ | $\infty$ | **15.807 s** | 35.37 s | harp [4] alternate decay |
 | **7** | `0xA7` | 512 | **-4.83** | $\infty$ | $\infty$ | **12.419 s** | 28.29 s | Medium-slow decay |
-| **8** | `0xA8` | 384 | **-6.66** | $\infty$ | $\infty$ | **9.008 s** | 21.22 s | **Crash Cymbal, Pizzicato, Percussion** |
-| **9** | `0xA9` | 320 | **-8.25** | $\infty$ | $\infty$ | **7.269 s** | 17.68 s | Pizzicato Strings alternate |
-| **10** | `0xAA` | 256 | **-10.59** | 1.963 s | $\infty$ | **5.663 s** | 14.15 s | **Flute natural decay, Pizzicato Strings** |
-| **11** | `0xAB` | 192 | **-16.06** | 1.464 s | 1.997 s | **3.735 s** | 10.61 s | Snare Drum alternate decay |
+| **8** | `0xA8` | 384 | **-6.66** | $\infty$ | $\infty$ | **9.008 s** | 21.22 s | **bpianostr [11] alternate decay** |
+| **9** | `0xA9` | 320 | **-8.25** | $\infty$ | $\infty$ | **7.269 s** | 17.68 s | bpianostr [11] alternate |
+| **10** | `0xAA` | 256 | **-10.59** | 1.963 s | $\infty$ | **5.663 s** | 14.15 s | **bpianostr [11] canonical decay** |
+| **11** | `0xAB` | 192 | **-16.06** | 1.464 s | 1.997 s | **3.735 s** | 10.61 s | Percussive decay |
 | **12** | `0xAC` | 160 | **-19.23** | 1.231 s | 1.664 s | **3.121 s** | 8.84 s | Medium percussive decay |
-| **13** | `0xAD` | 128 | **-24.06** | 0.982 s | 1.331 s | **2.493 s** | 7.07 s | **Crash Cymbal canonical, Flute, Clarinet** |
-| **14** | `0xAE` | 96 | **-32.00** | 0.732 s | 0.998 s | **1.875 s** | 5.31 s | Crash Cymbal fast tail, Clarinet |
-| **15** | `0xAF` | 80 | **-38.42** | 0.616 s | 0.832 s | **1.562 s** | 4.42 s | Snare Drum, Harp Pluck |
-| **16** | `0xB0` | 64 | **-48.12** | 0.499 s | 0.666 s | **1.247 s** | 3.54 s | Bass Drum |
-| **17** | `0xB1` | 48 | **-62.87** | 0.366 s | 0.499 s | **0.954 s** | 2.65 s | **DRIVER NOTE-OFF RELEASE ($B1$), Bass Drum** |
+| **13** | `0xAD` | 128 | **-24.06** | 0.982 s | 1.331 s | **2.493 s** | 7.07 s | **crash [16], flute [7], dbass [9] canonical decay** |
+| **14** | `0xAE` | 96 | **-32.00** | 0.732 s | 0.998 s | **1.875 s** | 5.31 s | crash [16] fast tail |
+| **15** | `0xAF` | 80 | **-38.42** | 0.616 s | 0.832 s | **1.562 s** | 4.42 s | Harp fast pluck |
+| **16** | `0xB0` | 64 | **-48.12** | 0.499 s | 0.666 s | **1.247 s** | 3.54 s | Fast bass decay |
+| **17** | `0xB1` | 48 | **-62.87** | 0.366 s | 0.499 s | **0.954 s** | 2.65 s | **DRIVER NOTE-OFF RELEASE ($B1$), guit [2], piano [3], cuica [20]** |
 | **18** | `0xB2` | 40 | **-74.79** | 0.316 s | 0.416 s | **0.802 s** | 2.21 s | Fast release |
-| **19** | `0xB3` | 32 | **-93.04** | 0.250 s | 0.333 s | **0.645 s** | 1.77 s | Harp fast pluck / fast decrescendo |
+| **19** | `0xB3` | 32 | **-93.04** | 0.250 s | 0.333 s | **0.645 s** | 1.77 s | Fast decrescendo |
 | **20** | `0xB4` | 24 | **-123.68** | 0.183 s | 0.250 s | **0.485 s** | 1.33 s | Fast percussive release |
 | **21** | `0xB5` | 20 | **-154.85** | 0.166 s | 0.216 s | **0.387 s** | 1.11 s | Very fast release |
 | **22** | `0xB6` | 16 | **-184.27** | 0.133 s | 0.166 s | **0.326 s** | 0.88 s | Staccato release |
@@ -76,37 +76,44 @@ Measured across all 22 sample slots in `Final Fantasy IV (Japan).sfc` via Mesen 
 
 ### Key Architectural Discovery on Looping
 In the SNES S-DSP, looping is controlled by bit 1 of each 9-byte BRR block header (`0x02 = loop`).
-- **Exactly 10 instruments** possess the hardware loop bit in ROM: Samples 1, 2, 3, 5, 6, 7, 9, 11, 16, 22.
-- **Exactly 12 instruments** are true **ONE-SHOT** samples in ROM: Samples 4, 8, 10, 12, 13, 14, 15, 17, 18, 19, 20, 21.
+- **Exactly 10 instruments** possess the hardware loop bit in ROM: Samples 1 (`strings`), 2 (`guit`), 3 (`piano`), 5 (`organ`), 6 (`trumpet`), 7 (`flute`), 9 (`dbass`), 11 (`bpianostr`), 16 (`crash`), 22 (`whistle`).
+- **Exactly 12 instruments** are true **ONE-SHOT** samples in ROM: Samples 4 (`harp`), 8 (`marimba`), 10 (`timpani`), 12 (`rsnare`), 13 (`kick`), 14 (`hsnare`), 15 (`hkick`), 17 (`phh`), 18 (`agogo`), 19 (`maracas`), 20 (`cuica`), 21 (`timbale`).
 When a one-shot sample finishes playing on hardware, the S-DSP automatically sets `ENDX` and immediately clamps `ENVX` to zero.
-Long pad instruments that are one-shot (such as Sample 4 Strings Ensemble, 9009 bytes = 0.503 s at 32 kHz, or Sample 10 Choir Aahs, 9009 bytes) rely on note retriggering in sequences or pitch transpose down to extend duration.
+Acoustic instruments that are one-shot (such as Sample 4 `harp` pluck, 9009 bytes = 0.503 s at 32 kHz, or Sample 10 `timpani`, 9009 bytes) have their natural acoustic decay captured directly in the sample PCM, while looped instruments (such as Sample 1 `strings` or Sample 16 `crash`) rely on GAIN exponential decrease for their natural decay.
 
-### Complete Instrument Reference Table
+### Complete Instrument Reference Table (Reconciled with `FF4SNES/instruments.json`)
 
-| ID | Instrument Name | Length (B / Blk) | Loop Type & Offset | Unity Key | Fine Cents | Tuning Byte | Canonical GAIN | Canonical `0xDC` Envelope | Hardware Playback Nature | Measured $-20\text{ dB}$ | Measured $-60\text{ dB}$ |
-|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---|:---:|:---:|
-| **1** | Harp Arpeggio | 6048 / 672 | Loop (27 B) | 69 (A4) | 0 | `0x00` | Rate 3 (`0xA3`) | 11 (`FF 00`), 12, 14 | Infinite sustain with slow decay | $\infty$ | 32.51 s |
-| **2** | Snare Drum | 270 / 30 | Loop (0 B) | 69 (A4) | +7 | `0x01` | Rate 17 (`0xB1`) | 11 (`FF 00`) | Fast buzz loop with GAIN decay | 0.366 s | 0.955 s |
-| **3** | Bass Drum | 774 / 86 | Loop (0 B) | 71 (B4) | -8 | `0xE3` | Rate 17 (`0xB1`) | 11 (`FF 00`) | Low thump loop with GAIN decay | 0.366 s | 0.956 s |
-| **4** | Strings Ensemble | 9009 / 1001 | **One-Shot** (0.50 s) | 71 (B4) | -8 | `0xE3` | Rate 3 (`0xA3`) | 11 (`FF 00`), 0 | Slow pad, 0.50 s native duration | 0.166 s | 35.72 s |
-| **5** | Timpani | 2880 / 320 | Loop (0 B) | 69 (A4) | +13 | `0x02` | Rate 0 (`0xA0`) | 11 (`FF 00`) | Looped roll held until key-off | $\infty$ | $\infty$ |
-| **6** | Trumpet Lead | 432 / 48 | Loop (252 B) | 69 (A4) | +7 | `0x01` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Sustained lead held until key-off | $\infty$ | $\infty$ |
-| **7** | Crash Cymbal | 387 / 43 | Loop (0 B) | 71 (B4) | -8 | `0xE3` | Rate 13 (`0xAD`) | 11 (`FF 00`), 12 | High splash loop with GAIN decay | 0.982 s | 2.872 s |
-| **8** | Organ Sustained | 7884 / 876 | **One-Shot** (0.44 s) | 71 (B4) | -8 | `0xE3` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Sustained organ, 0.44 s native | 0.133 s | $\infty$ |
-| **9** | Flute / Piccolo | 1512 / 168 | Loop (0 B) | 69 (A4) | +13 | `0x02` | Rate 13 (`0xAD`) | 11 (`FF 00`) | Vibrato flute with medium GAIN decay | 0.982 s | 2.869 s |
-| **10** | Choir Aahs | 9009 / 1001 | **One-Shot** (0.50 s) | 69 (A4) | -7 | `0xFF` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Vocal choir pad, 0.50 s native | 0.166 s | $\infty$ |
-| **11** | Pizzicato Strings | 5364 / 596 | Loop (0 B) | 69 (A4) | +7 | `0x01` | Rate 10 (`0xAA`) | 11 (`FF 00`) | Plucked string loop with GAIN decay | 1.963 s | 6.310 s |
-| **12** | French Horn | 3942 / 438 | **One-Shot** (0.22 s) | 69 (A4) | +13 | `0x02` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Brass horn, 0.22 s native | 0.033 s | $\infty$ |
-| **13** | Oboe | 1359 / 151 | **One-Shot** (0.08 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Reedy oboe, 0.08 s native | 0.017 s | $\infty$ |
-| **14** | Acoustic Guitar | 4788 / 532 | **One-Shot** (0.27 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Plucked acoustic guitar, 0.27 s | 0.050 s | $\infty$ |
-| **15** | Acoustic Bass | 4788 / 532 | **One-Shot** (0.27 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Deep acoustic bass, 0.27 s | 0.050 s | $\infty$ |
-| **16** | Clarinet | 4869 / 541 | Loop (369 B) | 69 (A4) | 0 | `0x00` | Rate 13 (`0xAD`) | 11 (`FF 00`), 12 | Warm woodwind with GAIN decay | 0.982 s | 2.872 s |
-| **17** | Tubular Bell | 1971 / 219 | **One-Shot** (0.11 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Bell chime transient, 0.11 s | 0.017 s | $\infty$ |
-| **18** | Slap Bass | 2259 / 251 | **One-Shot** (0.13 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Funk slap bass, 0.13 s native | 0.017 s | $\infty$ |
-| **19** | Synth Lead | 1134 / 126 | **One-Shot** (0.06 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Square synth pulse, 0.06 s native | 0.017 s | $\infty$ |
-| **20** | Harpsichord | 1863 / 207 | **One-Shot** (0.10 s) | 69 (A4) | 0 | `0x00` | Rate 17 (`0xB1`) | 11 (`FF 00`) | Plucked harpsichord, 0.10 s native | 0.017 s | 0.955 s |
-| **21** | Tambourine | 3942 / 438 | **One-Shot** (0.22 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`) | Shaker / tambourine, 0.22 s native | 0.033 s | $\infty$ |
-| **22** | Castanet | 1395 / 155 | Loop (0 B) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`) | Percussive click loop held to key-off | $\infty$ | $\infty$ |
+| ID | Instrument Name | GM Patch | Length (B / Blk) | Loop Type & Offset | Unity Key | Fine Cents | Tuning Byte | Canonical GAIN | Canonical `0xDC` Envelope | Hardware Playback Nature | Measured $-20\text{ dB}$ | Measured $-60\text{ dB}$ |
+|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---|:---:|:---:|
+| **1** | strings | 48 | 6048 / 672 | Loop (27 B) | 69 (A4) | 0 | `0x00` | Rate 3 (`0xA3`) | 11 (`FF 00`), 12, 14 | Sustained looped string tone, slow decay | $\infty$ | 32.51 s |
+| **2** | guit | 24 | 270 / 30 | Loop (0 B) | 69 (A4) | +7 | `0x01` | Rate 17 (`0xB1`) | 11 (`FF 00`) | 15 ms looped guitar wavetable with GAIN decay | 0.366 s | 0.955 s |
+| **3** | piano | 0 | 774 / 86 | Loop (0 B) | 71 (B4) | -8 | `0xE3` | Rate 17 (`0xB1`) | 11 (`FF 00`) | 43 ms looped piano wavetable with GAIN decay | 0.366 s | 0.956 s |
+| **4** | harp | 46 | 9009 / 1001 | **One-Shot** (0.50 s) | 71 (B4) | -8 | `0xE3` | Rate 3 (`0xA3`) | 11 (`FF 00`), 0 | Plucked harp tone, natural acoustic decay | 0.166 s | 35.72 s |
+| **5** | organ | 19 | 2880 / 320 | Loop (0 B) | 69 (A4) | +13 | `0x02` | Rate 0 (`0xA0`) | 11 (`FF 00`) | Looped sustained organ tone (100% sustain) | $\infty$ | $\infty$ |
+| **6** | trumpet | 56 | 432 / 48 | Loop (252 B) | 69 (A4) | +7 | `0x01` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Sustained brass lead held until key-off | $\infty$ | $\infty$ |
+| **7** | flute | 73 | 387 / 43 | Loop (0 B) | 71 (B4) | -8 | `0xE3` | Rate 13 (`0xAD`) | 11 (`FF 00`), 12 | 21 ms looped wind wavetable with GAIN decay | 0.982 s | 2.872 s |
+| **8** | marimba | 12 | 7884 / 876 | **One-Shot** (0.44 s) | 71 (B4) | -8 | `0xE3` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Struck tonal mallet hit, natural acoustic decay | 0.133 s | $\infty$ |
+| **9** | dbass | 33 | 1512 / 168 | Loop (0 B) | 69 (A4) | +13 | `0x02` | Rate 13 (`0xAD`) | 11 (`FF 00`) | 84 ms looped deep double bass with GAIN decay | 0.982 s | 2.869 s |
+| **10** | timpani | 47 | 9009 / 1001 | **One-Shot** (0.50 s) | 69 (A4) | -7 | `0xFF` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Low tuned drum hit with two attacks, decays | 0.166 s | $\infty$ |
+| **11** | bpianostr | 1 | 5364 / 596 | Loop (0 B) | 69 (A4) | +7 | `0x01` | Rate 10 (`0xAA`) | 11 (`FF 00`) | Bright piano / string compound loop with GAIN decay | 1.963 s | 6.310 s |
+| **12** | rsnare | 128 (drum) | 3942 / 438 | **One-Shot** (0.22 s) | 69 (A4) | +13 | `0x02` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Noisy snare roll hit (51% energy > 4 kHz) | 0.033 s | $\infty$ |
+| **13** | kick | 128 (drum) | 1359 / 151 | **One-Shot** (0.08 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | 75 ms low bass drum thump (fundamental 67 Hz) | 0.017 s | $\infty$ |
+| **14** | hsnare | 128 (drum) | 4788 / 532 | **One-Shot** (0.27 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Hard noisy snare hit (4 ms attack, 55% > 4 kHz) | 0.050 s | $\infty$ |
+| **15** | hkick | 128 (drum) | 4788 / 532 | **One-Shot** (0.27 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Hard kick / low percussion (3 separate attacks) | 0.050 s | $\infty$ |
+| **16** | crash | 128 (drum) | 4869 / 541 | Loop (369 B) | 69 (A4) | 0 | `0x00` | Rate 13 (`0xAD`) | 11 (`FF 00`), 12 | Looped noisy crash cymbal with GAIN decay | 0.982 s | 2.872 s |
+| **17** | phh | 128 (drum) | 1971 / 219 | **One-Shot** (0.11 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Crisp pedal/closed hi-hat (95% energy > 4 kHz) | 0.017 s | $\infty$ |
+| **18** | agogo | 113 (drum) | 2259 / 251 | **One-Shot** (0.13 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Struck pitched metal agogo bell (f0 near 490 Hz) | 0.017 s | $\infty$ |
+| **19** | maracas | 128 (drum) | 1134 / 126 | **One-Shot** (0.06 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`), 0 | Fast shaker / maracas hit (centroid 8.0 kHz) | 0.017 s | $\infty$ |
+| **20** | cuica | 128 (drum) | 1863 / 207 | **One-Shot** (0.10 s) | 69 (A4) | 0 | `0x00` | Rate 17 (`0xB1`) | 11 (`FF 00`) | Friction drum cuica squeak (glides 550->850 Hz) | 0.017 s | 0.955 s |
+| **21** | timbale | 128 (drum) | 3942 / 438 | **One-Shot** (0.22 s) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`) | Pitched timbale drum hit (2 ms attack, tonal) | 0.033 s | $\infty$ |
+| **22** | whistle | 78 | 1395 / 155 | Loop (0 B) | 69 (A4) | 0 | `0x00` | Rate 0 (`0xA0`) | 11 (`FF 00`) | Sustained pipe whistle loop (tonal at 2.8 kHz) | $\infty$ | $\infty$ |
+| **100** | sfx0 | -1 | 36 / 4 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 00 click (1-2 ms) | - | - |
+| **101** | sfx1 | -1 | 36 / 4 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 01 click (1-2 ms) | - | - |
+| **102** | sfx2 | -1 | 9 / 1 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 02 click (< 1 ms) | - | - |
+| **103** | sfx3 | -1 | 27 / 3 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 03 click (1-2 ms) | - | - |
+| **104** | sfx4 | -1 | 27 / 3 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 04 noise click (centroid 2.8 kHz) | - | - |
+| **105** | sfx5 | -1 | 9 / 1 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 05 noise click (< 1 ms) | - | - |
+| **106** | sfx6 | -1 | 36 / 4 | Loop (0 B) | 60 (C4) | 0 | `0x00` | Rate 0 (`0xA0`) | - | Resident boot SFX 06 click (1-2 ms) | - | - |
 
 ---
 
