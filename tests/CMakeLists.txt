@@ -210,6 +210,21 @@ target_compile_definitions(ff5_rom PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/
 add_test(NAME ff5_rom COMMAND ff5_rom)
 set_tests_properties(ff5_rom PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE IMPORT-DRIVER REGISTRY. FF4 and FF5 were two parallel paths with differently-named entry points, and
+# the divergence produced real defects -- an FF5 ROM labelled an FF4 one, a mapping join wrong in five ways,
+# a tempo law whose writer was not the reader's inverse. The schema makes them one path; this test is what
+# holds it, and its most important assertions are the NEGATIVE ones: each probe must REFUSE the other game's
+# image, because `akaoSnesDriverForRom` returns the first claim and a wrong claim would decode songs through
+# the wrong codec.
+add_executable(snes_import_driver snes_import_driver.cpp)
+target_link_libraries(snes_import_driver PRIVATE akseq_core)
+target_compile_options(snes_import_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_import_driver PRIVATE
+    "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+    "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+add_test(NAME snes_import_driver COMMAND snes_import_driver)
+set_tests_properties(snes_import_driver PROPERTIES SKIP_RETURN_CODE 3)
+
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known
 # length ending in END+Mute, and the frame count until the voice stops. Fixture-free.

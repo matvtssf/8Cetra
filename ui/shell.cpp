@@ -31,6 +31,8 @@
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
+// THE IMPORT-DRIVER REGISTRY. Adding a game means adding a registry entry, not another branch here.
+#include "akseq/codec/snes/akao_snes_import_driver.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/play/timeline_expand.h"
@@ -6489,11 +6491,16 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 
   snesSongs_ = akseq::codec::snes::listSnesSongs(romBytes_);
   romInfo_ = info;
-  // WHICH GAME'S DRIVER THIS IS, decided from the IMAGE rather than assumed. `listSnesSongs` serves both
-  // games, and hard-coding "ff4" here gave an FF5 ROM the FF4 identity -- so the Song Info pane reported
-  // the wrong hardware and the wrong ARAM budget (the user saw "PS1 SPU", "ARAM PSX", "512 KiB" for a
-  // Super Famicom game with 64 KiB). `probeFf5Rom` is the same probe the FF5 branch below already trusts.
-  driverId_ = akseq::codec::snes::probeFf5Rom(romBytes_).isFf5Rom ? "ff5" : "ff4";
+  // WHICH GAME'S DRIVER THIS IS, asked of the REGISTRY rather than inferred.
+  //
+  // This used to be `probeFf5Rom(...).isFf5Rom ? "ff5" : "ff4"` -- the right answer derived by a hand-written
+  // two-way test that had already been wrong once, when the shared song-list call hard-coded "ff4" and an
+  // FF5 ROM reported the PlayStation's hardware and a 512 KiB budget. The registry answers the same
+  // question without a chain to edit: it probes every registered driver and takes the first to claim the
+  // image, so a third game becomes a registry entry rather than another ternery here.
+  if (const auto* driver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_); driver != nullptr) {
+    driverId_ = driver->id;
+  }
   statusBar()->showMessage(uiText("status.rom.loaded", {{"title", info.title},
                                                         {"songs", std::to_string(snesSongs_.size())},
                                                         {"file", romPath.filename().string()}}),

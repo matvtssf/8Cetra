@@ -1,0 +1,119 @@
+// Akao Sequencer -- ONE IMPORT-DRIVER SCHEMA, so every SNES input driver is reached the same way.
+//
+// WHY THIS EXISTS. FF4 and FF5 were built as two parallel paths with differently-named entry points, and by
+// the time FF5 worked the divergence had already cost real defects that nothing caught:
+//
+//   * the driver IDENTITY was never set for an FF5 ROM, because the shared song-list call hard-coded
+//     `driverId_ = "ff4"`, so an FF5 song reported the PlayStation's hardware and a 512 KiB budget;
+//   * the mapping modal's names resolved through a different join per game, and FF5's was wrong in five
+//     separate ways;
+//   * the tempo LAW diverged enough that a correct BPM was encoded as a period the reader misread.
+//
+// Each of those was a place where the two games SHOULD have been doing the same thing and were instead
+// doing two things. This header is the contract that makes them one thing.
+//
+// WHAT IT IS NOT. It is not an abstraction over the music formats -- FF4's AKAO V1 and FF5's AKAO V3 really
+// are different, and flattening them would lose the evidence docs/44 is built on. It abstracts the
+// QUESTIONS the application asks of any SNES driver:
+//
+//     can you read this image?  |  which songs does it hold?  |  decode one  |  what does it use?
+//
+// A driver answers those and nothing else. `ff4ImportDriver()` and `ff5ImportDriver()` are the two that
+// exist. A third party adding FF6, a romhack, or another game's AKAO variant implements this interface and
+// adds one registry entry -- and then gets the Open modal, the mapping modal, the bank replacement, the
+// export path and the Song Info surfaces without touching any of them.
+//
+// HOW A DRIVER IS CHOSEN: BY PROBE, never by file extension. `.spc` is a container that holds any SNES
+// game's music and `.sfc` holds whichever game it is, so `akaoSnesDriverForRom` and `akaoSnesDriverForSpc`
+// ask each registered driver in turn and take the first that claims the image.
+//
+// WHAT THE SCHEMA DELIBERATELY DOES NOT COVER YET, because guessing the shape would be worse than leaving
+// it out: the mapping modal's NAMES and the BANK BUILDER are still per-driver, because their inputs are the
+// parts that genuinely differ (FF4's names are keyed by sample id from `names.json`, FF5's by library index
+// through the recorded slot table; FF4's bank resamples and re-encodes while FF5's copies the cartridge
+// verbatim). Moving them under this interface is the next step and is NOT claimed here.
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace akseq::codec::snes {
+
+// ONE SONG A DRIVER OFFERS, in the shape the application consumes rather than in the driver's own.
+//
+// `index` is the driver's OWN handle for the song -- what its `decodeRomSong` takes back. FF4's is an index
+// into its ROM table and FF5's into its generated table, and the application must not care which.
+struct SnesImportSong {
+  int index = 0;
+  std::string title;
+  // THE DRIVER'S OWN ID, carried on the song so a caller that holds one can say where it came from without
+  // also holding the driver. This is what the Song Info pane needed and did not have, and its absence is
+  // exactly why an FF5 song displayed "PS1 SPU".
+  std::string driverId;
+  // False when the driver can OFFER the song but cannot yet reproduce it faithfully. The application shows
+  // this rather than hiding the song: a song that opens with a stated caveat is more useful than one that
+  // is withheld, and hiding it is how a wrong decode stays invisible.
+  bool verified = true;
+};
+
+// WHAT A DRIVER NEEDS TO KNOW BEFORE IT CAN DECODE. Driver-neutral on purpose: the application fills these
+// and the driver takes everything else from the image.
+struct SnesImportOptions {
+  // Sample id -> FF7 program, from the mapping modal. Empty means "the driver's own default", which is what
+  // a scripted import uses.
+  std::vector<std::pair<int, int>> instrumentMapping;
+  // Per-sample transposition in semitones, from the modal's TRANSPOSE column. Kept beside the mapping
+  // rather than inside it because the two are edited independently.
+  std::vector<std::pair<int, int>> transpose;
+  int reverbType = 7;
+  bool convertSwellsToExpressionFade = true;
+};
+
+// THE CONTRACT. Every method is pure with respect to the application: the same bytes and options must give
+// the same result, because the import path is not allowed to depend on hidden state.
+//
+// A NULL MEMBER MEANS "this driver cannot do that", and a caller must treat it as such rather than calling
+// it: a driver that reads only ROMs leaves `decodeSpc` null, and that is a fact about the driver rather
+// than an error for the caller to interpret.
+struct SnesImportDriver {
+  // THE DRIVER'S STABLE ID, matching `config::driverById` ("ff4", "ff5"). Never a display name.
+  const char* id = "";
+  // A human-readable name for the source, for a pane that must say which game a song came from.
+  const char* displayName = "";
+
+  // CAN YOU READ THIS IMAGE? A ROM or a snapshot; the driver decides which it was given.
+  bool (*probeRom)(std::span<const std::uint8_t> rom) = nullptr;
+  bool (*probeSpc)(std::span<const std::uint8_t> spc) = nullptr;
+
+  // WHICH SONGS? From a ROM only: a `.spc` snapshot holds exactly one song and cannot be enumerated.
+  std::vector<SnesImportSong> (*listSongs)(std::span<const std::uint8_t> rom) = nullptr;
+
+  // DECODE ONE. Two entry points because the two containers genuinely differ: a ROM holds many songs and
+  // needs an index; a snapshot holds one and needs none.
+  base::Result<akseq::codec::akao::Sequence> (*decodeRomSong)(
+      std::span<const std::uint8_t> rom, int songIndex, const SnesImportOptions& options) = nullptr;
+  base::Result<akseq::codec::akao::Sequence> (*decodeSpc)(
+      std::span<const std::uint8_t> spc, const SnesImportOptions& options) = nullptr;
+};
+
+// --- the registry ------------------------------------------------------------------------------------
+
+// Every registered driver, in probe order. A third party adds one by adding an entry to the registry, which
+// is the whole point of the schema: no `if (game == ...)` chain to edit.
+[[nodiscard]] std::span<const SnesImportDriver> snesImportDrivers() noexcept;
+
+// THE DRIVER FOR THIS IMAGE, by probe. Null when no driver claims it, which the caller must handle by
+// telling the user rather than by guessing a driver.
+[[nodiscard]] const SnesImportDriver* akaoSnesDriverForRom(std::span<const std::uint8_t> rom) noexcept;
+[[nodiscard]] const SnesImportDriver* akaoSnesDriverForSpc(std::span<const std::uint8_t> spc) noexcept;
+
+// The driver with this id, or null. For a caller that already knows which game it holds.
+[[nodiscard]] const SnesImportDriver* akaoSnesDriverById(std::string_view id) noexcept;
+
+}  // namespace akseq::codec::snes

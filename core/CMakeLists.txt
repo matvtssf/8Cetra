@@ -31,6 +31,9 @@ set(AKSEQ_CORE_SOURCES
   src/midi/midi_io.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
+  # THE IMPORT-DRIVER SCHEMA: one registry, so a new SNES input driver is added by implementing the
+  # interface and adding an entry, rather than by editing a chain of `if`s across the shell.
+  src/codec/snes/akao_snes_import_driver.cpp
   src/codec/snes/akao_snes_v3.cpp
   src/codec/snes/akao_snes_v3_convert.cpp
     src/codec/snes/akao_snes_v3_rom.cpp
