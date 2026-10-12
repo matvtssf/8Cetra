@@ -7864,7 +7864,27 @@ void MainWindow::saveViewSettings() {
   if (arrangement_ != nullptr) settings.zoomArrangementV = arrangement_->verticalZoom();
   if (roll_ != nullptr) settings.zoomPianoRollV = roll_->verticalZoom();
   if (rack_ != nullptr) settings.zoomEffectRackV = rack_->verticalZoom();
-  if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
+  // THE DIVIDER IS WRITTEN FROM THE DRAG, NOT FROM THE LIVE LAYOUT - WHICH IS THE BUG, THIRD TIME OF ASKING.
+  //
+  // This block re-derived the percentages from `verticalSplit_->sizes()` at SAVE time, so whatever layout the
+  // app happened to have when the settings were written became the stored value. At exit the panes are mid
+  // teardown and `sizes[0]` is at its floor or gone, and the clamp turns that into `kMinDividerPercent` — 5.
+  // Every guard added to the `splitterMoved` handler was therefore beside the point: the handler was not the
+  // writer that mattered. Measured: `dividerPercent=25` in the file, one `--play --rail 3` run, file says 5
+  // again, with the handler recording nothing at all.
+  //
+  // `storedDividerPercent_` and `storedDividerPercentRack_` are the DRAG's numbers: they are loaded from the
+  // file and updated only while a handle is actually being dragged (the mouse-button gate on the handler). So
+  // they are what to write back. The live sizes are still read when nothing was ever recorded and no stored
+  // value exists — a first run on a fresh machine — because then the layout IS the only thing there is.
+  if (storedDividerApplied_ || storedDividerPercent_ > 0) {
+    settings.dividerPercent = std::clamp(storedDividerPercent_,
+                                         akseq::config::kMinDividerPercent,
+                                         akseq::config::kMaxDividerPercent);
+    settings.dividerPercentRack = std::clamp(storedDividerPercentRack_,
+                                             akseq::config::kMinDividerPercent,
+                                             akseq::config::kMaxDividerPercent);
+  } else if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
     const QList<int> sizes = verticalSplit_->sizes();
     if (sizes.size() >= 3) {
       const int total = verticalSplit_->height();
