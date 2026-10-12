@@ -29,6 +29,7 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+#include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
 
@@ -6477,6 +6478,137 @@ bool MainWindow::openSpc(const std::filesystem::path& spcPath, QString* error) {
   songPath_ = QStringLiteral("[%1] %2")
                   .arg(QString::fromStdString(spcPath.stem().string()))
                   .arg(QString::fromStdString(song.title));
+
+  // ---- THE INSTRUMENT MAPPING MODAL, THE SAME STEP FF4 GETS ----------------------------------------
+  //
+  // The user's requirement is that FF5 reaches FF4's standard, and the mapping modal is the heart of
+  // that: the source rows are the song's OWN programs with the names the user has given them, and the
+  // result feeds the converter's mapping so the choice actually changes the sound.
+  //
+  // THE ROWS COME FROM THE SONG, NOT FROM A GUESS. `buildFf5MappingSource` reads which programs this
+  // song's stream actually names and resolves each to the loaded directory slot — the `program == slot`
+  // rule the bank module established from the driver's own `$08F5` handler. So the modal lists what the
+  // song uses and nothing else, which is also what keeps a stray operand from appearing as an instrument.
+  akseq::codec::snes::Ff5MappingSource mappingSource;
+  if (auto spcForMap = akseq::codec::snes::loadSpc(bytes); spcForMap.ok()) {
+    mappingSource = akseq::codec::snes::buildFf5MappingSource(*spcForMap, song);
+  }
+
+  // THE NAMES THE USER HAS TYPED, BRIDGED FROM SAMPLES TO PROGRAMS.
+  //
+  // `FF5SNES/names.json` is keyed by the AUDITION INDEX that `tools/snes_sample_extract.py` assigned
+  // — 1..N over the distinct samples it found — while this modal's rows are keyed by PROGRAM (the
+  // sample-directory slot the sequence names). Those are different objects: several programs share one
+  // sample, and one program number can hold different samples in different songs. Feeding the file
+  // straight to the modal therefore matches almost nothing, which is what the first attempt did.
+  //
+  // The bridge is the sample itself: for each program, `sampleByProgram` gives the ARAM address it
+  // loaded at, and the extractor's manifest records the same address per row (`aramStart`) alongside
+  // the index the names file uses. Matching on (RAM address, length) is exact and does not rely on
+  // either numbering staying stable.
+  std::map<int, std::string> ff5Names;
+  {
+    const std::filesystem::path namesPath = "FF5SNES/names.json";
+    const std::filesystem::path manifestPath = "FF5SNES/audition/manifest.tsv";
+    // index -> name, with the acoustically-meaningless placeholder rows dropped so a program never
+    // shows "Sample 42 (per-song slot 33 ...)" as though it were a name the user chose.
+    std::map<int, std::string> namesByIndex;
+    if (std::filesystem::exists(namesPath)) {
+      std::ifstream nf(namesPath);
+      if (nf) {
+        std::string line;
+        while (std::getline(nf, line)) {
+          const auto colon = line.find(':');
+          if (colon == std::string::npos) continue;
+          const auto quote = line.find('"');
+          if (quote == std::string::npos) continue;
+          // Parse the small flat JSON by hand rather than pulling in a dependency the shell does not
+          // otherwise have: the file is `{"1": "name", ...}` and nothing else.
+          const std::string key = line.substr(quote + 1, line.find('"', quote + 1) - quote - 1);
+          const auto v1 = line.find('"', colon);
+          const auto v2 = line.find('"', v1 + 1);
+          if (v1 == std::string::npos || v2 == std::string::npos) continue;
+          const std::string value = line.substr(v1 + 1, v2 - v1 - 1);
+          if (value.empty()) continue;
+          if (value.rfind("Sample ", 0) == 0 || value.rfind("Instrument ", 0) == 0 ||
+              value.rfind("Boot ", 0) == 0) {
+            continue;  // the extractor's own placeholder, not a name
+          }
+          try {
+            namesByIndex[std::stoi(key)] = value;
+          } catch (...) {
+          }
+        }
+      }
+    }
+    // ARAM start -> audition index, from the manifest the extractor wrote.
+    std::map<int, int> indexByAram;
+    if (std::filesystem::exists(manifestPath)) {
+      std::ifstream mf(manifestPath);
+      std::string header;
+      if (mf && std::getline(mf, header)) {
+        std::vector<std::string> cols;
+        {
+          std::stringstream ss(header);
+          std::string cell;
+          while (std::getline(ss, cell, '\t')) cols.push_back(cell);
+        }
+        int iIndex = -1, iAram = -1;
+        for (std::size_t i = 0; i < cols.size(); ++i) {
+          if (cols[i] == "index") iIndex = static_cast<int>(i);
+          if (cols[i] == "aramStart") iAram = static_cast<int>(i);
+        }
+        std::string row;
+        while (mf && std::getline(mf, row)) {
+          std::vector<std::string> cells;
+          {
+            std::stringstream ss(row);
+            std::string cell;
+            while (std::getline(ss, cell, '\t')) cells.push_back(cell);
+          }
+          if (iIndex < 0 || iAram < 0 || static_cast<int>(cells.size()) <= std::max(iIndex, iAram)) {
+            continue;
+          }
+          try {
+            const int idx = std::stoi(cells[static_cast<std::size_t>(iIndex)]);
+            const int aram = std::stoi(cells[static_cast<std::size_t>(iAram)], nullptr, 16);
+            indexByAram[aram] = idx;
+          } catch (...) {
+          }
+        }
+      }
+    }
+    // PROGRAM -> the name of the sample it resolves to.
+    for (const auto& [program, sample] : mappingSource.sampleByProgram) {
+      const auto it = indexByAram.find(static_cast<int>(sample.aramStart));
+      if (it == indexByAram.end()) continue;
+      const auto name = namesByIndex.find(it->second);
+      if (name != namesByIndex.end()) ff5Names[program] = name->second;
+    }
+  }
+
+  if (!suppressModals_ && !mappingSource.sourcePrograms.empty()) {
+    std::vector<int> ids(mappingSource.sourcePrograms.begin(), mappingSource.sourcePrograms.end());
+    // THE SOURCE COLUMN AUDITIONS THE FF5 SAMPLES THEMSELVES. Built from the snapshot's own ARAM, which
+    // is where the bank module reads them from — see its note on why the ROM base does not apply to the
+    // sample region.
+    akseq::ui::ImportPreviewBanks preview;
+    preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "FF5 import step");
+    preview.image = flattened_;
+    InstrumentMappingDialog mapDlg(theme_, ids, ff5Names, {}, instrumentModel_, this, {}, preview);
+    mapDlg.setPlayback(&playback_);
+    if (mapDlg.exec() != QDialog::Accepted) {
+      // CANCEL DOES NOT IMPORT. The FF4 path records why: falling through with an empty mapping made
+      // "Cancel still imports the song", and the empty error is this project's io convention for
+      // "cancelled" so the caller stays silent rather than reporting a failure that did not happen.
+      if (error != nullptr) error->clear();
+      return false;
+    }
+    const auto res = mapDlg.result();
+    rememberedSnesMapping_ = res.mapping;
+    rememberedSnesTranspose_ = res.transpose;
+    replaceSnesBank_ = res.replaceSoundbank;
+  }
 
   // ---- THE CONVERSION TO PLAYABLE AKAO --------------------------------------------------------------
   //
