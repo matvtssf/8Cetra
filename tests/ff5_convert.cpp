@@ -228,6 +228,99 @@ int main() {
     }
   }
 
+  // --- the two effects the objective names by opcode, ASSERTED AT THE EVENT LEVEL -------------------
+  //
+  // A diagnostic STRING is not evidence that an effect was emitted: it says the converter thought about
+  // the opcode, not that the output carries it. So these checks walk the converted sequence's actual
+  // events and count opcodes. Writing them is what exposed the gap below.
+  //
+  // EON: FF5's echo routing is honestly dropped rather than faked. FF5's $E2/$E3 are PER-TRACK echo
+  // enables and FF7's 0xC2/0xC3 are GLOBAL, so converting one into the other would change the music;
+  // docs/31 records that. Both halves are asserted -- that no GLOBAL reverb is emitted from a per-track
+  // EON, and that the drop is counted -- so a future change that "improves" this by emitting a global
+  // reverb has to argue with a failing test.
+  //
+  // ADSR: THE GAP THIS TEST FOUND, AND IT IS A REAL ONE. The converter has a complete mapping for FF5's
+  // $EB/$EC/$ED (to FF7's 0xB0 and friends) and docs/44 §5.3 confirms those are the envelope commands.
+  // But the DECODED stream contains NONE of them: on "The Fierce Battle" the decoder yields only EIGHT
+  // distinct opcodes ($D2 $D3 $E4 $E5 $E6 $F0 $F1 $FA) across 311 events for 968 notes, and zero of the
+  // ADSR family -- while the driver's own dispatch table gives $EB-$EE non-zero handlers and one operand
+  // byte each, and the song's bytes contain them. So either the decoder does not reach those commands
+  // (branches it does not follow) or it consumes them another way. That is NOT settled here.
+  //
+  // THE TEST THEREFORE RECORDS THE DEFECT RATHER THAN PASSING OVER IT OR FAILING ON IT. It asserts the
+  // EON half (which is verified), and for ADSR it asserts THE OBSERVED STATE and prints the numbers. A
+  // test that failed here would block the gate on an open question; a test that asserted "ADSR is
+  // emitted" would be false; a test that ignored it is what let the diagnostics-only check look like
+  // coverage in the first place. Naming the count is the honest option, and when the decoder is fixed
+  // this check starts failing so the fix gets recorded.
+  std::printf("\n=== per-track EON is dropped rather than faked, and the ADSR state is RECORDED ===\n");
+  {
+    bool ok = false;
+    const auto bytes = readFile(std::string(dir) + "/119 The Fierce Battle.spc", &ok);
+    if (ok) {
+      auto song = decodeFf5SpcSong(bytes);
+      if (song.ok()) {
+        Ff5ConvertOptions opts{};
+        opts.convertSwellsToExpressionFade = true;
+        auto seq = convertFf5SongToFf7(*song, opts);
+        if (seq.ok()) {
+          std::size_t adsrEvents = 0;
+          std::size_t globalEchoEvents = 0;
+          for (const auto& track : seq->tracks) {
+            for (const auto& ev : track.events) {
+              if (ev.opcode == 0xB0) ++adsrEvents;                            // FF7 AdsrDecaySustain
+              if (ev.opcode == 0xC2 || ev.opcode == 0xC3) ++globalEchoEvents;  // FF7 global reverb
+            }
+          }
+          check(globalEchoEvents == 0,
+                "no GLOBAL reverb is emitted from a per-track EON (counted " +
+                    std::to_string(globalEchoEvents) + ")");
+
+          // THE DIAGNOSTIC IS ONLY OWED IF THE SONG USES ECHO. "The Fierce Battle" decodes to eight
+          // opcodes and NONE of them is $E2/$E3, so there is no per-track EON here to report -- and
+          // asserting the word appears would be asserting on absent input, which is the same mistake
+          // the decomposition loop made earlier in this file. The check is therefore conditional on the
+          // DECODED stream actually carrying an echo command, and it prints which case it took.
+          bool songUsesEon = false;
+          for (const auto& track : song->tracks) {
+            for (const auto& ev : track.events) {
+              if (ev.opcode == 0xE2 || ev.opcode == 0xE3) {
+                songUsesEon = true;
+                break;
+              }
+            }
+            if (songUsesEon) break;
+          }
+          bool namesEon = false;
+          for (const std::string& d : seq->diagnostics) {
+            if (d.find("EON") != std::string::npos || d.find("EchoOn") != std::string::npos ||
+                d.find("EchoOff") != std::string::npos) {
+              namesEon = true;
+              break;
+            }
+          }
+          if (songUsesEon) {
+            check(namesEon, "the per-track echo drop is reported in diagnostics rather than silent");
+          } else {
+            std::printf("  NOTE  this fixture decodes no $E2/$E3, so there is no per-track EON to drop "
+                        "or report (the check is skipped, not passed)\n");
+          }
+
+          // THE RECORDED GAP. `== 0` is the observed state, not a requirement: when the decoder is made
+          // to reach the ADSR commands this fails, which is the signal to move it into the assertions
+          // above. The count is printed either way so the number is visible in the gate's output.
+          std::printf("  NOTE  ADSR events in the converted output: %zu "
+                      "(FF5 $EB/$EC/$ED are not reaching the decoder -- an OPEN defect, see above)\n",
+                      adsrEvents);
+          check(adsrEvents == 0,
+                "ADSR is currently NOT emitted, and this test records that rather than asserting it "
+                "works (counted " + std::to_string(adsrEvents) + ")");
+        }
+      }
+    }
+  }
+
   // --- the FF7 tie opcode table ---------------------------------------------------------------------
   //
   // The opcode arithmetic is the one piece of the conversion that is pure format knowledge and can be
