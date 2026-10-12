@@ -48,8 +48,16 @@ Category split, and it is off by one from what it looks like:
 
 ```
 isRest = op >= 0x8F
-isTie  = !isRest && op >= 0x83
+isTie  = !isRest && op >= 0x84
 ```
+
+> **Corrected 2026-10-11: this block read `op >= 0x83`.** `0x83` is not a tie — it is the last note,
+> pitch class 11 (B) at duration index 10, because `0x83 / 11 = 11` and `0x83 % 11 = 10`. The rule is
+> `op >= 0x84`, giving eleven tie lengths, and the reason is in docs/14 §5 (BRR890's decompiler uses
+> `(status - 0xF0) * 11`, so a note byte is always a multiple of 11 and `0x83` can never be one).
+> The old reading deleted that chromatic step from three songs: counting `op 83` over the 90 files
+> gives **19**, in `115 Oppressed People` (2), `402 Weapon Raid` (4) and `417 World Crisis` (13) — the
+> same 19 notes by which the census total in §10.1 moved.
 
 **A tie has no sound of its own**; it extends the note before it. `0x86` alone occurs **5,128 times**
 across the set, so ties are not a rarity to be tolerated — they are load-bearing.
@@ -288,6 +296,39 @@ sounding voice is bent to the next key. That is what the user described from lis
 implements (`core/src/play/player.cpp`), and now what the driver is measured doing. It also means the
 player is right not to read the legato flag at all: the decoder has already applied legato's only
 effect, its length.
+
+**The note is not cut at the join and not re-attacked either - it is bent, and it runs on.** Per voice
+over the same 20 s (`scratch/verify/gate_voicestats.py`), for the track the slur is written on:
+
+| Tango of Tears, voice 4 | key-ons | pitch writes | pitches per attack |
+|---|---|---|---|
+| slur **on** | **9** | 126 | **14.00** |
+| slur **off** | **126** | 126 | 1.00 |
+
+Every other voice in the song has identical counts in the two traces, so the change is confined to the
+slurred track. 126 written notes, 126 pitch changes, and one attack per fourteen of them: the voice is
+attacked at the top of a run and then bent from note to note, so the cut at each intermediate boundary is
+simply not written. The key-off masks say the same thing note by note - at frame 269642 the original
+writes `KEYOFF 0x0008` where the patched copy writes `0x0018`, and the difference is exactly the slurred
+voice's own bit, which the driver leaves out while a slur is in force. That is the shape the player
+implements as one voice with one note-off: the pending note-off is retargeted to the end of each
+slurred-into note rather than a second one being pushed (`core/src/play/player.cpp`). **Where exactly the
+driver writes the single release is not established** - 41 key-off writes in the trace carry the slurred
+voice's bit, and this analysis cannot yet separate the run ends from masks that name a voice already
+silent.
+
+**And "tie" is a third thing, not a synonym for slur** - the format has both, and they join notes in
+different ways:
+
+| | how it is expressed | pitch | what the driver writes |
+|---|---|---|---|
+| **tie** `0x84`-`0x8E` | a byte in the stream, carrying a length and no pitch | **cannot change** - the note before it simply lasts longer | nothing at all: the note before it is extended, so there is no new note to key on *(model - the tie path is gate-covered here but the driver's own tie handling has not been traced separately; slur has)* |
+| **slur** `0xCC`/`0xCD` | a sticky flag over ordinary notes, each with its own pitch | **changes** - the voice is bent to each new note | a PITCH write per note, with no key-on |
+
+So "a slur is a tie that can change pitch" is the right way to hold it, and the reason the driver must
+write a pitch for a slur and must not for a tie is that a tie has no pitch of its own to write. Audibly
+both keep one envelope running - no re-attack means the attack/decay in progress simply continues across
+the join - which is why they feel like the same gesture.
 
 **What this settles and what it does not.** It settles legato, which docs/22 §3.1.2 recorded as unknown.
 It does not explain the doubled key-off write above, and the aggregate counts do not map one-to-one onto
