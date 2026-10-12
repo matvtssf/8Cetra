@@ -2331,6 +2331,18 @@ void MainWindow::buildUi() {
     if (verticalSplit_ != nullptr && verticalSplit_->height() > 0) {
       const QList<int> sizes = verticalSplit_->sizes();
       if (sizes.size() >= 3) {
+        // A TEARDOWN LAYOUT IS NOT A USER CHOICE, AND RECORDING ONE DESTROYS THE SETTING.
+        //
+        // The guard above was not enough. On exit the window tears the panes down — they collapse to zero
+        // before the settings are written — and that emits `splitterMoved` one last time, which recorded
+        // `sizes[0] == 0`, clamped it up to `kMinDividerPercent` and saved 5. So the app wrote back a divider
+        // nobody chose, every single run: reproduced here by setting `dividerPercent=25`, watching the window
+        // open at 25%, and finding the file saying `dividerPercent=5` again afterwards. That is the user's
+        // "the application isn't persisting with the divider settings", and it is also why the track list
+        // stayed hidden — the sanitised 5% was then restored on the next launch.
+        //
+        // A pane with no pixels is not a size to remember; require every one of the three to be real.
+        if (sizes[0] <= 0 || sizes[1] <= 0 || sizes[2] <= 0) return;
         const int total = verticalSplit_->height();
         storedDividerPercent_ = std::clamp(sizes[0] * 100 / total,
                                            akseq::config::kMinDividerPercent,
