@@ -1461,6 +1461,10 @@ void InstrumentMappingDialog::runPreviewDemo() {
     // that only works at cursor 0 is caught. Blocking the UI thread is acceptable in a gated check.
     if (holdMillis > 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(holdMillis));
+      // ...AND LET THE CURSOR MOVE. A headless run has no device thread to advance it, so without this every stop
+      // lands at frame 0 and the key-off is never tested where a real stop finds it. Inert unless the gated check
+      // is on (that is `debugAdvanceAudition`'s own guard).
+      if (playback_ != nullptr) playback_->debugAdvanceAudition(44100 * holdMillis / 1000);
     }
     stopPreview();
     return previewPeak_ == before && previewCount_ == 0 ? -2 : previewPeak_;

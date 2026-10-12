@@ -255,6 +255,11 @@ class Playback {
   // for the same reason `auditionPeak` is.
   [[nodiscard]] long long auditionTailEnergy();
   [[nodiscard]] int auditionRingOuts() const { return auditionRingOuts_; }
+  // A CHECK HOOK, inert unless AKSEQ_AUDITION_FLAG_CHECK is set: consume the audition exactly as the device
+  // callback would, so the key-off can be tested at a cursor a REAL session would have. Without it every headless
+  // stop happens at frame 0 — there is no device thread to move the cursor — and "does the release work where
+  // the user's finger stops" goes unanswered.
+  void debugAdvanceAudition(int frames);
 
   // PUBLIC because the device callback is a free function and has to name the type. It is not part of the
   // intended API, which is what this comment is for.

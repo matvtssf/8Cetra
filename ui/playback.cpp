@@ -34,6 +34,9 @@ constexpr std::size_t kRingOutTailStartFrames = kSampleRate;
 // HOW LONG THE NOTE TAKES TO RELEASE INTO THE TAIL — a real key-off, not a step: the user's complaint was that a
 // stop "hard kill[s] the volume so you don't let the reverb ring out", and it was the step, not the tail.
 constexpr std::size_t kReleaseCrossfadeFrames = kSampleRate / 8;  // 125 ms
+// HOW FAR THE KEY-OFF REWINDS. The mixer renders ahead of what is audible, so resuming at the cursor skips the
+// difference and the stop has a hole in it; this covers a couple of device buffers.
+constexpr std::size_t kKeyOffRewindFrames = kSampleRate / 32;  // ~31 ms
 
 // Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
 // `frames * 2` samples written every time — a short write is a dropout, because the device has
@@ -468,6 +471,14 @@ void Playback::playAuditionSampleFromBank(const std::shared_ptr<const akseq::pla
   if (output_ == nullptr || !output_->isRunning()) startAudio();
 }
 
+void Playback::debugAdvanceAudition(int frames) {
+  if (!akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) return;
+  const std::size_t count = static_cast<std::size_t>(frames > 0 ? frames : 0);
+  if (count == 0) return;
+  std::vector<std::int16_t> scratch(count * 2, 0);
+  mixAudition(scratch.data(), count);  // the same call the device callback makes, so the cursor moves the same way
+}
+
 // HOW MUCH AUDIO IS STILL AHEAD OF THE CURSOR. The gated check prints this after a stop: a reverb audition that
 // rang out has seconds of decay left to play, while the dry path's 1/8 s fade leaves almost nothing. A number,
 // so "it rings out" is measured rather than asserted.
@@ -532,7 +543,13 @@ void Playback::stopAudition() {
                    noteTicks, tail);
     }
     auditionPcm_ = std::move(full);
-    auditionPos_ = pos;
+    // RESUME BEHIND THE CURSOR, not at it. `auditionPos_` is advanced by the MIXER, which renders a whole device
+    // buffer at a time, so it is ahead of what the user is hearing by one or two buffers. Resuming exactly at it
+    // drops that audio and the stop sounds as a short silence before the tail — the user's report, in their
+    // words: *"when it's shut off, it cuts the sound for a couple ticks and then the reverb does the reverb
+    // tail."* Rewinding by more than one buffer re-plays a couple of milliseconds instead of losing them, and a
+    // repeat that short is inaudible where a hole is not.
+    auditionPos_ = pos > kKeyOffRewindFrames ? pos - kKeyOffRewindFrames : 0;
     ++auditionRingOuts_;
     return;  // the channel stays active; the release and the reverb play out
   }
