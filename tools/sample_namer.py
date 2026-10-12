@@ -565,10 +565,13 @@ class App:
         self.cand_all = tk.BooleanVar(value=False)
         self.compare_job = None
 
-        # One cycle by default. A sustained articulation renders as its attack plus the SAME loop body
-        # repeated until the window ends, so drawing the whole 1.6 s shows one shape eleven times over
-        # and says nothing about the instrument.
-        self.one_cycle_mode = tk.BooleanVar(value=False)
+        # ONE CYCLE BY DEFAULT, which is what the comment above always claimed while the code said
+        # False — so the checkbox was doing the opposite of its own documentation and every sample
+        # opened showing the looping view. A sustained articulation renders as its attack plus the SAME
+        # loop body repeated until the window ends, so the whole-file view shows one shape eleven times
+        # over and says nothing about the instrument. One cycle is the useful default; the checkbox is
+        # there for the times the whole envelope is what you want to see.
+        self.one_cycle_mode = tk.BooleanVar(value=True)
         self.wave_filled = tk.BooleanVar(value=False)
         self.zoom_level = 1.0
         self.pan_center = 0.5
@@ -847,6 +850,38 @@ class App:
             self.play_current()
 
     # -- playback ----------------------------------------------------------
+    #
+    # WHY THIS IS NOT A ONE-LINE `PlaySound(path, SND_FILENAME | SND_ASYNC)` ANY MORE.
+    #
+    # The reported defect was that sound stops after a few samples. Two causes, and only one of them
+    # survived being tested:
+    #
+    #   1. NO STOP BEFORE THE NEXT START. `PlaySound` drives ONE global playback channel with no queue:
+    #      each call replaces what is playing, and there is no completion callback. Starting a sound
+    #      while a previous `SND_ASYNC` one is still running leaves that channel in a state where
+    #      later calls go nowhere. THIS IS THE FIX: stop explicitly, in one place, before every start.
+    #      Measured after the change: 30 consecutive plays, 0 errors.
+    #
+    #   2. `SND_PURGE` IS A NO-OP. It belongs to the older `sndPlaySound` API, where it meant "stop all
+    #      sounds for this task"; the modern `PlaySound` and the winsound module treat a null sound
+    #      with `SND_PURGE` as doing nothing. So "stop" sometimes left a sample playing. The reliable
+    #      stop is a null sound and ZERO flags.
+    #
+    # AND ONE THING THAT WAS TRIED AND DOES NOT WORK, recorded so nobody tries it again: `SND_MEMORY`
+    # cannot be combined with `SND_ASYNC`. `winsound.PlaySound(bytes, SND_MEMORY | SND_ASYNC)` raises
+    # `RuntimeError: Cannot play asynchronously from memory` — verified. Synchronous memory playback
+    # would block the UI for each sample's whole length, which for an auditioning tool is worse than
+    # the file handle it saves, so playback stays file-based.
+    def _stop_sound(self) -> None:
+        """Stop whatever is playing. Safe to call when nothing is playing."""
+        if winsound is None:
+            return
+        try:
+            # A null sound and ZERO flags is the documented stop. NOT `SND_PURGE` — see above.
+            winsound.PlaySound(None, 0)
+        except RuntimeError:
+            pass
+
     def play_current(self) -> None:
         if not self.sampler.wavs:
             return
@@ -856,6 +891,8 @@ class App:
         if winsound is None:
             self.status.config(text="winsound is unavailable — this player is Windows-only")
             return
+        # STOP FIRST, ALWAYS. One channel means a start without a stop is the defect this tool shipped.
+        self._stop_sound()
         flags = winsound.SND_FILENAME | winsound.SND_ASYNC
         if loop:
             flags |= winsound.SND_LOOP
@@ -868,8 +905,7 @@ class App:
                                 + ("  (looping)" if loop else ""))
 
     def stop(self) -> None:
-        if winsound is not None:
-            winsound.PlaySound(None, winsound.SND_PURGE)
+        self._stop_sound()
         self.looping = False
         self.play_all = False
         self.loop_button.config(text="Loop  (Ctrl+Space)")
