@@ -5834,6 +5834,31 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // is missing the dialog still builds; it just has nothing to name the rows with, which is itself worth
   // seeing.
   if (which == QLatin1String("map")) {
+    // THE NES MAPPER, when the session's ROM is one of the three NES games: its rows are the 2A03 voices, the
+    // driver's own table is their preferred program, and the noise row carries the checkbox. Built from the
+    // SAME table `openNesSong` uses, so the photograph cannot show a differently-populated modal - which is
+    // exactly the mistake this branch's FF4 half records below ("twenty-two rows labelled Instrument N").
+    if (nesRomProbe_.game != akseq::codec::nes::NesGame::Unknown) {
+      const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
+          akseq::codec::nes::nesMapperRows(currentDriverId_);
+      std::vector<int> nesIds;
+      std::map<int, std::string> nesNames;
+      std::map<int, int> nesPreferred;
+      std::map<int, akseq::config::InstrumentKind> nesKinds;
+      std::set<int> noiseRows;
+      for (std::size_t i = 0; i < rows.size(); ++i) {
+        const int id = static_cast<int>(i);
+        nesIds.push_back(id);
+        nesNames[id] = rows[i]->sourceName;
+        nesPreferred[id] = static_cast<int>(rows[i]->program);
+        nesKinds[id] = rows[i]->voice == akseq::codec::nes::NesVoiceIndex::Kick
+                           ? akseq::config::InstrumentKind::Drum
+                           : akseq::config::InstrumentKind::Melodic;
+        if (rows[i]->noiseRow) noiseRows.insert(id);
+      }
+      return new InstrumentMappingDialog(theme_, nesIds, nesNames, {}, instrumentModel_, this, nesKinds, {},
+                                         nesPreferred, noiseRows);
+    }
     std::vector<int> ids;
     std::map<int, std::string> names;
     std::map<int, int> gm;
