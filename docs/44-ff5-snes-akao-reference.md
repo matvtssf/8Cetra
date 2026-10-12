@@ -1,8 +1,18 @@
 # AKAO SNES V3 (Final Fantasy V) — verified reference
 
-**Status: in progress — research round 1.** Every claim below is tagged with the evidence that supports
-it, and each section names the measurement that produced it. Sections marked **[PENDING]** are owned by
-a named task and will be filled from its deliverable, not from recollection.
+**Status: research round 1 complete for everything that does not need an executing driver.** Every claim
+below is tagged with the evidence that supports it, and each section names the measurement that produced it.
+
+**The one blocking dependency is named up front:** the `.spc` snapshots cannot carry the driver to playback,
+because the driver's init waits on a handshake from the main CPU that a snapshot does not contain (§5.1).
+**Four open items sit behind that single trace** — the modulation measurements, the duration-ordering test,
+the tie-versus-rest question, and where `FA`/`F9` land. Everything else in this document is closed, and
+§7.2 lists explicitly which claims nobody has attacked.
+
+**The reference is the argument, not the conclusion.** Fourteen claims were corrected or refuted during this
+round, six of them by the agent who made them, and each correction is recorded in place beside the fact it
+replaced. §5A collects the eight checks that looked like proof and were not, because that list is the part
+most likely to save a future round real time.
 
 Companion documents, in the order they should be read:
 
@@ -11,7 +21,7 @@ Companion documents, in the order they should be read:
 | [24-ff4-snes-akao-reference.md](24-ff4-snes-akao-reference.md) | AKAO SNES **V1** (FF4/FF2us). The method this document follows, and the version FF5 must be compared against. |
 | [27-ff4-volume-envelopes.md](27-ff4-volume-envelopes.md) | FF4's two envelope mechanisms — hardware GAIN and a software level-program table. |
 | [31-ff4-per-channel-echo.md](31-ff4-per-channel-echo.md) | FF4's per-channel echo, and the converter defect a global echo boolean caused. |
-| [32-master-modulation-table.md](32-master-modulation-table.md) | The cross-system modulator schema (17 fields, physical units) that §[PENDING] fills in for FF5. |
+| [32-master-modulation-table.md](32-master-modulation-table.md) | The cross-system modulator schema (17 fields, physical units). §5.1 records why the FF5 row is not yet measurable and exactly what would fill it. |
 | [43-nes-vibrato-specification.md](43-nes-vibrato-specification.md) | The NES vibrato specification, for the pre-AKAO comparison. |
 
 **Why FF5 and not FF6.** VGMTrans classifies the SNES AKAO drivers into four versions:
@@ -297,14 +307,15 @@ both found by structure, and neither has been tied to a use yet.
 
 ## 3. Command set
 
-**[PENDING — task-1, `scratch/ff5/driver/`]** The `$D2`–`$FF` table with operand widths and handler
-addresses, read from the driver's own dispatch table. Also the RAM variable map, the tempo law, the
-pitch law, and the loop semantics.
+**[V] The command set is established from the driver's own dispatch tables.** All 46 commands `$D2`–`$FF`
+have a resolved handler inside `$0200`–`$18FF` and an operand width taken from the driver's own 46-byte
+table; `$00`–`$D1` is note/rest/tie over the 15-entry duration table of §3.1. The mechanisms are §3.3
+(dispatch), §3.4 (tempo), §3.5 (pitch) and §3.6 (the DSP mirror). The per-command semantics are recorded
+against the effects they belong to in §4 and §5 rather than duplicated here.
 
-Reference points to compare against once it lands: docs/24 §2 lists FF4 (V1); VGMTrans's V3 branch
-maps notes `$00`–`$D1` and commands `$D2`–`$FF` at the same boundary as V1 but with a different
-assignment — notably `$D2` volume, `$D3` volume fade, `$E4`–`$E6` octave, `$EB`–`$EF` ADSR, `$F3`
-tempo, `$F5`–`$F7` echo. That mapping is a **hypothesis** until the driver's own table confirms it.
+Reference point for comparison: docs/24 §2 lists FF4 (V1). VGMTrans's V3 branch maps notes `$00`–`$D1` and
+commands `$D2`–`$FF` at the same boundary as V1 but with a different assignment, and **the driver's own
+tables confirm most of it while the note-index assignment is the notable difference** — §3.2.
 
 ### 3.1 The note-duration table, located and read
 
@@ -625,6 +636,8 @@ at the end is a pitch bend — but "a couple of songs" is exactly right and it i
 sharing one phrase.** FF5 separately does have a held-note mechanism, which is a different construct and
 is not what that ending uses.
 
+### 4.1 The key-off gate, and the two mechanisms it separates
+
 **The key-off gate — this is the measured fact, and it is the load-bearing one. `[V]`**
 
 The key-off request is **conditional**: it is reached only if the duration counter is not yet at 2 **and**
@@ -890,8 +903,63 @@ a target, so a converter cannot simply "move the note" — it has to emit a ramp
 
 ### 5.1 Modulation — vibrato, tremolo, pan LFO, pitch modulation
 
-**[PENDING — task-4, `scratch/ff5/modulation/`]** The FF5 row of the docs/32 schema: rate in Hz, depth
-in cents/dB/pan units, delay, waveform, polarity, scope, cadence, and the enable/disable behaviour.
+**[?] The FF5 row of the docs/32 modulator schema is NOT yet measurable, and the reason is a property of
+the fixture set rather than a lack of effort.** The instrument exists and is validated (below), but **the
+snapshots cannot carry the driver all the way to playback**, and that is now diagnosed to the byte.
+
+**[V] The blocker: the driver's init waits on a handshake from the MAIN CPU.** At ARAM `$0267`–`$0270` the
+driver reads port `$FE` and loops on `BEQ` until it has taken **16 non-zero reads**. Port `$FE` is driven by
+the main CPU, and **a `.spc` restores only the SPC's own state — nothing is left to drive that port.** So a
+standalone boot stalls before the music loop at `$028C` (which polls the timer output `$FD`).
+
+**This also resolves a puzzle that looked like a contradiction.** A trace shows `dsp_writes = 0` while the
+DSP register file reads `MVOL $7F`, `EVOL $19`, `DIR $1B` — i.e. populated registers with no writes. Those
+are the **dump-time** values, not values the run set. The registers were already configured when the snapshot
+was taken; the run never gets far enough to write them.
+
+**[V] The instrument itself is validated and fast.** An SPC700 interpreter with a DSP write trace was built
+and checked by 90 assertions, all passing, plus four deliberate-break modes that each fail as they should
+(so the suite cannot pass vacuously):
+
+| check | result |
+|---|---|
+| opcode length histogram over all 256 opcodes | `{1: 75, 2: 99, 3: 82}` — matches the published ISA |
+| the four lengths a previous round's disassembler got wrong | `$5E`=3, `$F8`=2, `$F9`=2, `$FC`=1 — now correct |
+| static DSP anchors after running a real snapshot | `DIR $5D=$1B`, `ESA $6D=$D2`, `MVOL $0C/$1C=$7F` — **equal to the `.spc`'s own block** |
+| falsifiability | `--break adc_nocarry` fails 8 checks; `--break table_f8` fails the histogram; `--break shift_no_carry` and `--break timer_rate` fail theirs; the suite exits non-zero if a break is injected and nothing fails |
+| throughput | **5.3–5.5 emulated seconds per wall second** — 60 emulated seconds costs ~6–12 s |
+
+**[V] Entering at `$0200` rather than the snapshot PC works, and it confirms the GAIN finding from the code
+side.** The snapshot PC `$02A1` is the closing `DBNZ` of the driver's loader loop, so starting there stalls;
+starting at `$0200` with `X = $FF` produces 16 real timestamped DSP writes, **including the per-voice GAIN
+loop at `$0242` writing `$A0` to registers `$07 $17 $27 … $77`** — independently confirming §5.3's GAIN
+result from the driver's actual execution rather than from a fixture check.
+
+**What that trace is, and is not:** it is **initialisation, not music.** It ends at `$13D4` with zero
+note-ons. A related diagnostic worth recording so it is not mistaken for playback: `121 Royal Palace.spc`
+(load PC `$0E63`) produces **705 DSP writes in 3 emulated seconds** where most files produce 1 — but **704 of
+them are `V0_VOLL = $00`**, a repeating per-frame loop writing silence to one voice, with the timers
+disabled. That is the driver's silence path, not a song.
+
+**[V] The timer configuration, read from the driver rather than assumed.** FF5 uses **timer 0**: `$FD` (its
+output) is read at five sites (`$053C`, `$062E`, `$0DB8`, `$0DBA`, `$0EB5`), and the T0 target `$FA` is
+written at `$13AA` (`$13A1` loads `#$24`, `$13A5` loads `#$01`). The snapshots carry `$FA = $24` with `$F1`
+bit 0 set in all 68 files. Timer 1 is also enabled (target `$80`) and T2's target is `$FF`. The modelled
+rates are **128 clocks per divider tick for T0/T1 and 16 for T2** — 8 kHz and 64 kHz respectively — which
+gives the tick rate of §3.4.
+
+**[?] What would unblock it, and it is one trace.** The main CPU's writes to the SNES APU ports
+`$2140`–`$2143` — which are the SPC's `$F4`–`$F7` — logged from reset through the start of a song. Replayed
+into the interpreter's `port_in[]`, the handshake would complete for real and the driver should reach the
+music loop. **That single trace unblocks four separate open items**: this section's `[M]` measurements, the
+`$192F` duration-ordering test (Q-10), the tie-versus-rest question (Q-14), and where `$FA`/`$F9` land
+(Q-17).
+
+**Until then, the modulation laws can still be read from the driver and tagged `[D]`** rather than `[M]` —
+the handlers, the LFO tables and the operand→rate/depth laws are static facts, and combined with the
+census's operand histograms (`$D7`/`$D8` vibrato, `$D9` tremolo at 14 occurrences in 5 songs) they give a
+quantitative answer to "which modulation does FF5 actually use" without executing anything. **That work is
+in progress and is tagged `[D]` throughout, deliberately.**
 
 ### 5.2 Echo
 
