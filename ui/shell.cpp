@@ -6541,12 +6541,19 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
           // every pulse track was left alone — exactly what the user heard: *"are the transpose values actually
           // transposing the notes in the sequence? it doesn't sound like they are."* The program map is filled
           // by the same rule, which is why the MAPPING always worked.
-          for (const auto& [id, semitones] : res.transpose) {
-            if (semitones == 0 || id < 0 || id >= static_cast<int>(rows.size())) continue;
-            const akseq::codec::nes::NesVoiceIndex voice =
-                rows[static_cast<std::size_t>(id)]->voice;
-            for (int instrument = 0; instrument < akseq::codec::nes::kNesInstrumentsPerVoice; ++instrument) {
-              targetOptions.transpose[akseq::codec::nes::nesProgramNumber(voice, instrument)] = semitones;
+          // TRANSPOSE IS A MAPPING DECISION, NOT A REPLACE ONE. The user: *"The transpose should not affect when
+          // someone clicks 'replace', only 'apply'."* Replace keeps the synthesized 2A03 bank, whose voices play
+          // at the chip's own pitch — moving that notation retunes a faithful import for no reason — so the
+          // column is read only when these rows are being MAPPED onto the running driver's bank.
+          if (!replaceNesBank) {
+            for (const auto& [id, semitones] : res.transpose) {
+              if (semitones == 0 || id < 0 || id >= static_cast<int>(rows.size())) continue;
+              const akseq::codec::nes::NesVoiceIndex voice =
+                  rows[static_cast<std::size_t>(id)]->voice;
+              for (int instrument = 0; instrument < akseq::codec::nes::kNesInstrumentsPerVoice;
+                   ++instrument) {
+                targetOptions.transpose[akseq::codec::nes::nesProgramNumber(voice, instrument)] = semitones;
+              }
             }
           }
         }
