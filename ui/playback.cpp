@@ -297,12 +297,21 @@ void Playback::playAuditionFromBank(const std::shared_ptr<const akseq::play::Aka
     auditionRingOutPcm_ = std::move(ringOutPcm);
     auditionRingOutStart_ = kRingOutTailStartFrames;
     auditionReverb_ = auditionReverb;
+    // ...AND THE SOURCE ITSELF, so a stop can be a KEY OFF (see `stopAudition`): the sequence as it will be
+    // played, plus the bank, image and rate needed to re-render it with the note released at the cursor.
+    auditionSource_ = toPlay;
+    hasAuditionSource_ = true;
+    auditionBank_ = bank;
+    auditionImage_ = image;
+    auditionSampleRate_ = kSampleRate;
   } else {
     // A DRY AUDITION HAS NO TAIL. Clearing both here is what stops a later dry stop from ringing out on a
     // previous note's buffer, which would sound like a ghost.
     std::lock_guard<std::mutex> lock(auditionMutex_);
     auditionRingOutPcm_.clear();
     auditionReverb_ = -1;
+    hasAuditionSource_ = false;
+    auditionSource_.tracks.clear();
   }
 
   akseq::play::Player auditioner(toPlay, options);
@@ -486,6 +495,48 @@ void Playback::stopAudition() {
   // slot: the user asked for exactly this — *"the output preview when playing the reverb needs to ring out when
   // a user hits stop"* — and the release fade below is what used to delete it (a 1/8 s ramp, then the buffer is
   // truncated at that point, so there was nothing left to ring).
+  // ===================== PLAY IS A KEY ON, STOP IS A KEY OFF =====================
+  //
+  // The user: *"leave the channel active, and treat the play and stop as key on and key off."* So the source is
+  // kept, and a stop re-renders THE SAME audition with its note released exactly at the cursor — the voice's own
+  // release and the reverb's own decay then continue from the true state, with no buffer swap and no crossfade
+  // to smear. The first `pos` frames of the re-render are identical to what has already been heard (the sequence
+  // is unchanged up to the release, and the Player is deterministic), so mixing resumes at `pos` seamlessly.
+  if (hasAuditionSource_ && auditionReverb_ > 0) {
+    akseq::codec::akao::Sequence released = auditionSource_;
+    int noteTicks = 0;
+    if (!released.tracks.empty()) {
+      // FRAMES TO TICKS at the audition's own tempo: the one-note sequence carries no tempo event, so the
+      // Player's default 120 BPM applies and a tick is `1 / (2 * kPpqn)` of a second.
+      const double ticksPerFrame =
+          static_cast<double>(akseq::codec::akao::kPpqn * 2) / static_cast<double>(kSampleRate);
+      noteTicks = std::max(1, static_cast<int>(static_cast<double>(pos) * ticksPerFrame));
+      for (akseq::codec::akao::Event& event : released.tracks[0].events) {
+        if (event.category == akseq::codec::akao::Category::Note) event.duration = noteTicks;
+      }
+    }
+    akseq::play::PlayerOptions options;
+    options.sampleRate = auditionSampleRate_;
+    options.bank = auditionBank_;
+    options.image = auditionImage_;
+    options.loop = false;
+    akseq::play::Player player(released, options);
+    std::vector<std::int16_t> full(kAuditionFrames * 2, 0);
+    player.render(full.data(), kAuditionFrames);
+    if (akseq::base::debugEnvSet("AKSEQ_AUDITION_FLAG_CHECK")) {
+      long long tail = 0;
+      for (std::size_t i = pos; i < full.size() / 2; ++i) {
+        tail += std::abs(static_cast<int>(full[i * 2])) + std::abs(static_cast<int>(full[i * 2 + 1]));
+      }
+      std::fprintf(stderr, "audition key-off: released at frame %zu (%d ticks), tail energy %lld\n", pos,
+                   noteTicks, tail);
+    }
+    auditionPcm_ = std::move(full);
+    auditionPos_ = pos;
+    ++auditionRingOuts_;
+    return;  // the channel stays active; the release and the reverb play out
+  }
+
   if (auditionReverb_ > 0 && auditionRingOutPcm_.size() / 2 > kRingOutTailStartFrames) {
     // A CROSSFADE, NOT A JUMP. Handing the slot straight over to the ring-out buffer was a STEP from a loud
     // sustained note to a quiet decaying tail — the user heard exactly that: *"it's when you stop you hard kill
