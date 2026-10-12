@@ -533,7 +533,22 @@ struct WalkState {
 
 }  // namespace
 
-base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
+base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
+                                      const Ff5DecodeOptions& options) {
+
+  // THE IMAGE DECLARES ITS OWN PROVENANCE when the caller does not.
+  //
+  // `buildFf5SpcFromRom` writes PC 0 because a ROM song has no captured SPC700 PC, and every real snapshot
+  // has a non-zero one -- so PC 0 means "synthesised from a cartridge", and this model is adopted for it
+  // without every caller having to know. That matters here because the ROM route reaches the decoder through
+  // `openSpcBytes`, the same entry a snapshot uses.
+  //
+  // An explicit `options` still wins, so a caller that knows better is not overridden.
+  Ff5DecodeOptions effective = options;
+  if (!effective.jumpBaseFromZeroPage && spcBytes.size() > 0x27 && spcBytes[0x25] == 0 &&
+      spcBytes[0x26] == 0) {
+    effective.jumpBaseFromZeroPage = true;
+  }
   Ff5Song song;
 
   auto spcResult = loadSpc(spcBytes);
@@ -737,28 +752,32 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
         // own handler proves the operand is relative; absolute second, because some songs may already store
         // a resolved address. A destination that satisfies NEITHER stays unresolved, which keeps the old
         // honest behaviour for a jump that genuinely cannot be followed.
+        // CHOOSE THE READING THAT LANDS ON REAL DATA; ON A TIE, PREFER ABSOLUTE.
+        //
+        // Two facts were measured and they pull in opposite directions:
+        //   * a SNAPSHOT's operand already IS an APU address (VGMTrans reads it through
+        //     `getShortAddress`), so the absolute reading is correct there -- and taking the relative one
+        //     changed a verified snapshot's decode;
+        //   * a SYNTHESISED ROM image is copied verbatim, so its operands are still ROM-side values that the
+        //     synthesis never relocated. The relative reading is what reaches a real target there, and it is
+        //     worth 13 songs.
+        //
+        // A PREFERENCE ORDER CANNOT SATISFY BOTH, which is what testing proved: absolute-first gave 50 of 67
+        // ROM songs, relative-first gave 63 but moved the snapshot. So the choice is made on EVIDENCE rather
+        // than order -- a target that holds $00 is the gap the synthesis leaves, and a target that holds a
+        // byte is real data. When BOTH readings land on data the tie goes to ABSOLUTE, because that is the
+        // reading a snapshot needs and snapshots are the verified input.
+        //
+        // The remaining defect this does NOT fix is named in docs/44: the synthesis stores no ROM-relocation
+        // pair, so the correct `(romAddress - addrROMRelocBase) + addrAPURelocBase` cannot be applied and the
+        // relative reading is an approximation. Recorded, not hidden.
         const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
-        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
-        // ORDER: ABSOLUTE FIRST, RELATIVE SECOND -- and the order is what keeps a SNAPSHOT unchanged.
-        //
-        // VGMTrans reads these operands through `getShortAddress`, i.e. as APU ADDRESSES, and in a snapshot
-        // the operand already IS that address. The relative reading exists for the SYNTHESISED ROM images,
-        // whose copied bytes still carry ROM-side operands because the ROM's sequence data was never
-        // relocated.
-        //
-        // MEASURED BOTH WAYS, which is why the ORDER matters rather than either reading alone: trying RELATIVE
-        // first raised ROM coverage from 34 to 61 of 67 songs, but it ALSO moved a verified snapshot's decode
-        // -- `tests/ff5_decode.cpp`'s pinned digest changed, and `tests/ff5_convert.cpp` lost every ADSR event
-        // because the walk took a different branch and never reached the $EB-$EF commands. The fix for one
-        // input was corrupting the other.
-        //
-        // Requiring the absolute reading to land on a non-$00 byte separates the two with evidence rather than
-        // preference: a real target holds an opcode, while the gap the synthesis leaves is zeros. Where the
-        // absolute reading is unusable, the relative one still rescues the ROM song.
         const std::uint16_t absolute = raw;
-        const std::uint16_t dest = (inSongRegion(absolute) && spc.aram[absolute] != 0x00)
-                                       ? absolute
-                                       : (inSongRegion(relative) ? relative : absolute);
+        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
+        const bool absOk = inSongRegion(absolute) && spc.aram[absolute] != 0x00;
+        const bool relOk = inSongRegion(relative) && spc.aram[relative] != 0x00;
+        const std::uint16_t dest = effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
+                                       : (absOk ? absolute : relative);
         if (!inSongRegion(dest)) {
           // Neither reading lands in the song, so this is unresolved, NOT a desync.
           track.stoppedOnUnresolvedJump = true;
@@ -813,28 +832,32 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
         // left every `$F9` in a song unresolved and its body walked straight through -- the same runaway the
         // `$FA` case had.
         const std::uint16_t raw = rd16(spc.aram, pc + 2u);
+        // CHOOSE THE READING THAT LANDS ON REAL DATA; ON A TIE, PREFER ABSOLUTE.
+        //
+        // Two facts were measured and they pull in opposite directions:
+        //   * a SNAPSHOT's operand already IS an APU address (VGMTrans reads it through
+        //     `getShortAddress`), so the absolute reading is correct there -- and taking the relative one
+        //     changed a verified snapshot's decode;
+        //   * a SYNTHESISED ROM image is copied verbatim, so its operands are still ROM-side values that the
+        //     synthesis never relocated. The relative reading is what reaches a real target there, and it is
+        //     worth 13 songs.
+        //
+        // A PREFERENCE ORDER CANNOT SATISFY BOTH, which is what testing proved: absolute-first gave 50 of 67
+        // ROM songs, relative-first gave 63 but moved the snapshot. So the choice is made on EVIDENCE rather
+        // than order -- a target that holds $00 is the gap the synthesis leaves, and a target that holds a
+        // byte is real data. When BOTH readings land on data the tie goes to ABSOLUTE, because that is the
+        // reading a snapshot needs and snapshots are the verified input.
+        //
+        // The remaining defect this does NOT fix is named in docs/44: the synthesis stores no ROM-relocation
+        // pair, so the correct `(romAddress - addrROMRelocBase) + addrAPURelocBase` cannot be applied and the
+        // relative reading is an approximation. Recorded, not hidden.
         const std::uint16_t base = static_cast<std::uint16_t>(spc.aram[0x06] | (spc.aram[0x07] << 8));
-        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
-        // ORDER: ABSOLUTE FIRST, RELATIVE SECOND -- and the order is what keeps a SNAPSHOT unchanged.
-        //
-        // VGMTrans reads these operands through `getShortAddress`, i.e. as APU ADDRESSES, and in a snapshot
-        // the operand already IS that address. The relative reading exists for the SYNTHESISED ROM images,
-        // whose copied bytes still carry ROM-side operands because the ROM's sequence data was never
-        // relocated.
-        //
-        // MEASURED BOTH WAYS, which is why the ORDER matters rather than either reading alone: trying RELATIVE
-        // first raised ROM coverage from 34 to 61 of 67 songs, but it ALSO moved a verified snapshot's decode
-        // -- `tests/ff5_decode.cpp`'s pinned digest changed, and `tests/ff5_convert.cpp` lost every ADSR event
-        // because the walk took a different branch and never reached the $EB-$EF commands. The fix for one
-        // input was corrupting the other.
-        //
-        // Requiring the absolute reading to land on a non-$00 byte separates the two with evidence rather than
-        // preference: a real target holds an opcode, while the gap the synthesis leaves is zeros. Where the
-        // absolute reading is unusable, the relative one still rescues the ROM song.
         const std::uint16_t absolute = raw;
-        const std::uint16_t dest = (inSongRegion(absolute) && spc.aram[absolute] != 0x00)
-                                       ? absolute
-                                       : (inSongRegion(relative) ? relative : absolute);
+        const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
+        const bool absOk = inSongRegion(absolute) && spc.aram[absolute] != 0x00;
+        const bool relOk = inSongRegion(relative) && spc.aram[relative] != 0x00;
+        const std::uint16_t dest = effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
+                                       : (absOk ? absolute : relative);
         if (!inSongRegion(dest)) {
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;

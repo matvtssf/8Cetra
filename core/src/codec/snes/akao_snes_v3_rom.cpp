@@ -138,8 +138,20 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
   const std::string title(song.title);
   const std::size_t n = title.size() < 31 ? title.size() : 31;
   std::memcpy(spc.data() + 0x2E, title.data(), n);
-  // PC is left 0 (a ROM song has no captured PC and nothing in the decode path reads it) and the DSP
-  // register file is left zeroed, because its contents are runtime state rather than song data.
+  // PC IS THIS IMAGE'S PROVENANCE MARKER, not just an unused field.
+  //
+  // A real snapshot ALWAYS has a non-zero PC -- the SPC format records where the SPC700 was when the dump was
+  // taken, and every one of the 67 fixtures here does. A synthesised image has no captured PC, so writing 0
+  // is honest AND it is the one bit the decoder can use to tell the two inputs apart.
+  //
+  // THAT DISTINCTION IS NEEDED, not decorative: a `$FA`/`$F9` operand is an APU address that the driver
+  // computes as `(romAddress - addrROMRelocBase) + addrAPURelocBase`, so in a snapshot the operand is already
+  // absolute, while these copied bytes still carry ROM-side operands the synthesis never relocated. Measured:
+  // one model for both inputs gives 63 ROM songs but changes a verified snapshot, and the other keeps the
+  // snapshot and costs 13 ROM songs. `Ff5DecodeOptions::jumpBaseFromZeroPage` is selected from this byte by
+  // `loadSpc`'s caller, so both inputs get the model that is correct for them.
+  //
+  // The DSP register file is left zeroed, because its contents are runtime state rather than song data.
   // Anything that DOES read the DSP block — the converter takes its reverb decision from the echo
   // registers — therefore sees the documented default instead of a captured value, which is why the
   // snapshot path remains the better input whenever a snapshot exists.

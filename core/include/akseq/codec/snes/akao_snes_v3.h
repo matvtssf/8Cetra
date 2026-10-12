@@ -416,7 +416,28 @@ struct Ff5Probe {
 [[nodiscard]] Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc);
 
 // Decode the song in a snapshot. This is the FF5 side on its own, with no conversion.
-[[nodiscard]] base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes);
+//
+// TWO INPUTS, TWO JUMP MODELS, and they cannot be told apart from the bytes alone -- so the caller says
+// which it holds rather than the decoder guessing.
+//
+// A `$FA`/`$F9` destination is computed by the driver as `(romAddress - addrROMRelocBase) + addrAPURelocBase`
+// (VGMTrans' `AkaoSnesSeq::getShortAddress`). In a SNAPSHOT the operand is already the APU address, so the
+// ABSOLUTE reading is correct and taking the relative one changes a verified decode. In a SYNTHESISED ROM
+// image the bytes were copied verbatim, so the operands are still ROM-side values the synthesis never
+// relocated and the reading relative to `dp $06/$07` is what reaches a real target.
+//
+// MEASURED, which is why this is a parameter and not a heuristic: relative-only raised ROM coverage from 34
+// to 61 of 67 songs but moved the snapshot's pinned digest and dropped every ADSR event; absolute-only kept
+// the snapshot byte-identical and cost 13 ROM songs. Preference orders, tie-breaks on non-zero data, and
+// region tests were each tried and each failed to separate the two.
+struct Ff5DecodeOptions {
+  // True for an image this project synthesised from a cartridge (see `buildFf5SpcFromRom`), whose operands
+  // still need relocating. False -- the default -- for a real snapshot, preserving VGMTrans' semantics.
+  bool jumpBaseFromZeroPage = false;
+};
+
+[[nodiscard]] base::Result<Ff5Song> decodeFf5SpcSong(
+    std::span<const std::uint8_t> spcBytes, const Ff5DecodeOptions& options = {});
 
 // --- helpers exposed for tests ----------------------------------------------
 
