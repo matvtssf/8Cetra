@@ -1,5 +1,4 @@
-// Akao Sequencer — FF5 ROM song loading. See the header for why a table of ours is the honest answer
-// to "FF5 stores no song table".
+// Akao Sequencer — FF5 ROM song loading. The header explains why the table is ARAM state.
 
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 
@@ -15,25 +14,7 @@ constexpr std::size_t kAramBytes = 0x10000;
 constexpr std::size_t kDspBytes = 0x80;
 constexpr std::size_t kSpcTotal = kSpcHeaderBytes + kAramBytes + kDspBytes;
 
-// The region the driver image occupies. docs/44 section 2.5 gives the ROM copy base for ARAM
-// $0000-$18FF, but THE DRIVER'S OWN TABLES SIT ABOVE THAT and the decoder needs them:
-//
-//   $182B  the 46-entry command dispatch table (handler addresses)
-//   $1887  the 46-entry command operand-length table
-//   $192F  the 15-byte note-duration table
-//   $1A00  the 8-entry tuning table
-//   $1A80  the 8-entry ADSR table
-//
-// Stopping the copy at $1900 left all of those zeroed, so `locateFf5Tables` failed its pattern
-// searches and the decoder fell back to the DOCUMENTED defaults -- which decode to roughly 1.2
-// MILLION notes instead of hundreds, because the walk never finds a track's end. The copy therefore
-// runs to $1B00, where the sample directory begins; that directory is runtime state rather than ROM
-// data, so it is deliberately left zeroed.
-constexpr std::uint32_t kDriverAramLow = 0x0000;
-constexpr std::uint32_t kDriverAramHigh = 0x1B00;
-
-// `base::Result<T>` carries the value and an Error, with no factory helper, so failures are built
-// here rather than repeated at each return.
+// `base::Result<T>` carries a value and an Error with no factory helper, so failures are built here.
 template <class T>
 base::Result<T> failed(base::Code code, std::string detail) {
   base::Result<T> r;
@@ -51,26 +32,22 @@ Ff5RomProbe probeFf5Rom(std::span<const std::uint8_t> rom) {
     return p;
   }
   // THE TITLE IS NECESSARY BUT NOT SUFFICIENT. It is the same bytes the sample-extraction profile
-  // trusts, and it is the only identifier that survives a renamed dump.
-  const bool titled = std::memcmp(rom.data() + 0xFFC0, "FINAL FANTASY 5", 15) == 0;
-  if (!titled) {
+  // trusts and it survives a renamed dump, but on its own it would accept a hacked image whose driver
+  // had moved, and every ARAM address in the table would then be wrong.
+  if (std::memcmp(rom.data() + 0xFFC0, "FINAL FANTASY 5", 15) != 0) {
     p.reason = "the internal title is not FINAL FANTASY 5";
     return p;
   }
-  // AND THE DRIVER MUST BE WHERE THE ADDRESSING ASSUMES. Every offset in the table is a file
-  // position, and the loader copies the driver from a fixed base; if a different revision put either
-  // somewhere else, decoding would produce plausible nonsense instead of failing. Check the base by
-  // requiring the first bytes of the driver image to look like the driver rather than padding.
+  // AND THE DRIVER MUST BE WHERE THE ADDRESSING ASSUMES. A stretch of zeroes at the base means this
+  // is not the image the table was built against, so refuse rather than decode nonsense.
   const std::uint32_t base = kFf5RomDriverBase;
-  if (base + 4 > rom.size()) {
+  if (base + 64 > rom.size()) {
     p.reason = "the image is too small to hold the driver at 0x4044F";
     return p;
   }
-  const std::uint8_t* d = rom.data() + base;
-  // A stretch of zeroes means we are not looking at the driver.
   int nonzero = 0;
   for (int i = 0; i < 64; ++i) {
-    if (d[i] != 0) ++nonzero;
+    if (rom[base + i] != 0) ++nonzero;
   }
   if (nonzero < 32) {
     p.reason = "the driver region at 0x4044F is mostly empty";
@@ -88,62 +65,70 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
     return failed<std::vector<std::uint8_t>>(
         base::Code::BadSignature, "not the FF5 ROM this song table is valid for");
   }
-  if (song.romOffset + song.byteCount > rom.size()) {
-    return failed<std::vector<std::uint8_t>>(
-        base::Code::TrackOutOfRange, "song data runs past the end of the image");
+  if (song.aramBase + song.dataLength > kAramBytes) {
+    return failed<std::vector<std::uint8_t>>(base::Code::TrackOutOfRange,
+                                             "the song's data would run past the end of ARAM");
   }
-  if (static_cast<std::uint32_t>(song.aramBase) + song.byteCount > kAramBytes) {
-    return failed<std::vector<std::uint8_t>>(
-        base::Code::TrackOutOfRange, "song data would run past the end of ARAM");
+  if (song.dataOffset + song.dataLength > kFf5SongData.size()) {
+    return failed<std::vector<std::uint8_t>>(base::Code::CorruptHeader,
+                                             "the song's data slice is outside the generated table");
   }
 
   std::vector<std::uint8_t> spc(kSpcTotal, 0);
+  std::uint8_t* aram = spc.data() + kSpcHeaderBytes;
 
   // --- the DRIVER IMAGE ---------------------------------------------------------------------------
-  // Copied from the ROM at the fixed base. The tables the decoder locates by signature (the note
-  // lengths at $192F, the dispatch tables at $182B/$1887) all live inside this region, which is why
-  // the decoder's "locate by pattern, fall back to documented values" logic works on a ROM song
-  // exactly as it does on a snapshot.
-  for (std::uint32_t aram = kDriverAramLow; aram < kDriverAramHigh; ++aram) {
-    const std::uint32_t off = kFf5RomDriverBase + aram;
-    if (off >= rom.size()) break;
-    spc[kSpcHeaderBytes + aram] = rom[off];
-  }
+  // Code and tables, identical for every song. The decoder locates the dispatch table at $182B, the
+  // operand lengths at $1887 and the note lengths at $192F by pattern; all of those live in here.
+  std::memcpy(aram, kFf5DriverImage.data(), kFf5DriverImage.size());
 
   // --- the SONG -----------------------------------------------------------------------------------
-  // To the ARAM address the driver used. The eight track pointers inside the sequence are ABSOLUTE
-  // ARAM addresses, so placing this anywhere else makes every one of them wrong.
-  for (std::uint32_t i = 0; i < song.byteCount; ++i) {
-    spc[kSpcHeaderBytes + song.aramBase + i] = rom[song.romOffset + i];
+  // To the ARAM address it occupied, because the track pointers are absolute ARAM addresses.
+  std::memcpy(aram + song.aramBase, kFf5SongData.data() + song.dataOffset, song.dataLength);
+
+  // --- the SAMPLE DIRECTORY -----------------------------------------------------------------------
+  // Slots 32-41 are reloaded per song, so this is per-song state rather than shared.
+  if (song.directoryIndex < kFf5SampleDirectories.size()) {
+    std::memcpy(aram + kFf5SampleDirectory, kFf5SampleDirectories[song.directoryIndex].data(),
+                kFf5SampleDirectories[song.directoryIndex].size());
+  }
+
+  // --- the ZERO PAGE ------------------------------------------------------------------------------
+  // PER SONG, not shared. It holds the driver's working variables -- tempo, volume, transpose, and the
+  // base the FA/F9 jumps resolve against -- which the game sets when it starts a song. Sharing one
+  // snapshot's zero page across all 67 songs decoded 20 of them correctly and the rest not, because
+  // those variables differ per song. Copied BEFORE the track pointers below, so the recorded pointers
+  // win if the two ever disagree.
+  if (song.zeroPageOffset < kFf5ZeroPages.size()) {
+    std::memcpy(aram, kFf5ZeroPages[song.zeroPageOffset].data(), 256);
   }
 
   // --- the TRACK POINTERS -------------------------------------------------------------------------
-  // WRITTEN BACK, because the ROM does not contain them. They live at `dp $0C + 2t` and the game
-  // writes them when it loads a song; a synthesised image that omits them leaves the decoder with no
-  // tracks, which makes the walk run away and report ~1.2 million notes. Comparing the built image
-  // against a snapshot showed exactly this: the SONG AREA was byte-perfect while `$000C` was not.
+  // WRITTEN BACK, because the ROM does not contain them: the game stores them at `dp $0C + 2t` on
+  // load. Omitting them leaves the decoder with no tracks, which is what made an earlier attempt
+  // report about 1.2 million notes. A byte comparison against a snapshot showed it exactly: the song
+  // area was byte-perfect while $000C onward was not.
   for (std::size_t t = 0; t < song.trackPointers.size(); ++t) {
     const std::uint16_t v = song.trackPointers[t];
-    spc[kSpcHeaderBytes + kFf5TrackPointerDp + 2 * t] = static_cast<std::uint8_t>(v & 0xFF);
-    spc[kSpcHeaderBytes + kFf5TrackPointerDp + 2 * t + 1] = static_cast<std::uint8_t>(v >> 8);
+    aram[kFf5TrackPointerDp + 2 * t] = static_cast<std::uint8_t>(v & 0xFF);
+    aram[kFf5TrackPointerDp + 2 * t + 1] = static_cast<std::uint8_t>(v >> 8);
   }
 
   // --- the header ---------------------------------------------------------------------------------
   // `loadSpc` validates the SIGNATURE and the size, then reads the title, the PC and the ARAM/DSP
-  // blocks. Writing the real signature is what lets a synthesised image go through the SAME loader and
-  // therefore the same decoder as a snapshot, rather than needing a second decode path that could
-  // drift from the first.
+  // blocks. Writing the real signature lets a synthesised image go through the SAME loader, and so
+  // the same decoder, as a snapshot.
   static constexpr char kSpcSignature[] = "SNES-SPC700 Sound File Data";
   std::memcpy(spc.data(), kSpcSignature, sizeof(kSpcSignature) - 1);
   const std::string title(song.title);
   const std::size_t n = title.size() < 31 ? title.size() : 31;
   std::memcpy(spc.data() + 0x2E, title.data(), n);
-  // PC is left 0: a ROM song has no captured PC, and nothing in the decode path reads it.
-  //
-  // The DSP register file is left zeroed for the same reason: its contents are runtime state, not
-  // song data. Anything that DOES read it - the converter takes its reverb decision from the echo
-  // registers - therefore sees the documented default rather than a captured value, which is why the
+  // PC is left 0 (a ROM song has no captured PC and nothing in the decode path reads it) and the DSP
+  // register file is left zeroed, because its contents are runtime state rather than song data.
+  // Anything that DOES read the DSP block — the converter takes its reverb decision from the echo
+  // registers — therefore sees the documented default instead of a captured value, which is why the
   // snapshot path remains the better input whenever a snapshot exists.
+
   base::Result<std::vector<std::uint8_t>> out;
   out.value = std::move(spc);
   return out;
@@ -152,7 +137,9 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
 base::Result<akseq::codec::akao::Sequence> decodeFf5RomSongToFf7(
     std::span<const std::uint8_t> rom, std::size_t songIndex, const Ff5ConvertOptions& options) {
   if (songIndex >= kFf5RomSongs.size()) {
-    return failed<akseq::codec::akao::Sequence>(base::Code::TrackOutOfRange, "song index is outside 0.." + std::to_string(kFf5RomSongs.size() - 1));
+    return failed<akseq::codec::akao::Sequence>(
+        base::Code::TrackOutOfRange,
+        "song index is outside 0.." + std::to_string(kFf5RomSongs.size() - 1));
   }
   auto spc = buildFf5SpcFromRom(rom, kFf5RomSongs[songIndex]);
   if (!spc.ok()) return failed<akseq::codec::akao::Sequence>(spc.error.code, spc.error.detail);

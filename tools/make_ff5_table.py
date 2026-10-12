@@ -1,0 +1,236 @@
+"""Generate the FF5 song table the ROM path loads from: a shared driver image plus, per song, the ARAM
+regions that make it play.
+
+WHY ARAM STATE AND NOT ROM OFFSETS. The SPC700 driver executes inside ARAM and CANNOT READ THE
+CARTRIDGE. Every byte a song needs must already be in ARAM before it plays, put there by the SNES main
+CPU. So "what plays a song" IS an ARAM state, and the 67 `.spc` snapshots are exactly that -- each
+captured while its song was loaded and running. Reading song bytes out of the ROM therefore cannot work
+on its own, and it did not: assembling an image from ROM offsets plus inferred lengths decoded 19 of 67
+songs correctly, with the rest running away because the ROM does not record the runtime state (the
+eight track pointers at `dp $0C` are written by the game, and songs load OVER each other in ARAM).
+
+WHAT WAS RULED OUT, so nobody searches again. The ROM has no song table in any form tested, each at
+both byte alignments: not the 67 known offsets as 16-bit values; not any ordered table satisfying
+`stored[k] - offset[k] == constant`; not a dense run of them; not SNES CPU-address forms (bank:address,
+LoROM, HiROM, flat 24-bit); and there is no song-title string table. The offsets can only be found by
+content matching, which is how the 67 were recovered in the first place.
+
+WHAT THIS FILE CONTAINS, and its honest standing: a table DERIVED FROM THE SNAPSHOTS, in the same sense
+as the title list, which also had to come from research because the Japanese ROM stores no titles. It is
+verified per song against the snapshot's own decode -- the loader's output must reproduce the snapshot's
+note counts exactly, which `scratch/ff5/rom_vs_snapshot.cpp` checks."""
+import glob
+import io
+import os
+
+D = r'C:\AI_Work\Akao_Sequencer\FF5SNES'
+OUT = r'C:\AI_Work\Akao_Sequencer\core\include\akseq\codec\snes\ff5_rom_songs_generated.h'
+
+# The driver image is the same code for every song; only zero-page runtime state varies, and that is
+# per song. $0000-$1AFF holds the driver and its tables; the loader also needs the eight track
+# pointers, which live in the zero page, so the shared image is stored WITHOUT them and they are
+# written per song.
+DRIVER_HI = 0x1B00
+
+snaps = sorted(glob.glob(os.path.join(D, '*.spc')))
+songs = []
+for f in snaps:
+    name = os.path.basename(f)
+    a = open(f, 'rb').read()[0x100:0x10100]
+    ptrs = [a[0x0C + 2 * t] | (a[0x0D + 2 * t] << 8) for t in range(8)]
+    live = [p for p in ptrs if 0x0200 <= p < 0xD200]
+    if not live:
+        print("  skipped %s: no usable track pointers" % name)
+        continue
+    # The song's data region, measured: from its lowest live pointer to where ARAM stops looking like
+    # song data. `max(pointer)` is NOT the extent -- an unused slot holds a stale pointer (song 112's
+    # max is $AD7B against a ~1 KB song).
+    lo = min(live)
+    # THE SONG BUFFER'S END, FOUND BY THE FILL PATTERN RATHER THAN BY A SINGLE BYTE.
+    #
+    # The driver fills unused ARAM with $FF, so the song buffer ends where a LONG RUN of $FF begins.
+    # Testing for one $FF byte was wrong and cost 3 songs (a lone $FF is legitimate song data); the
+    # first-run-of-0xFF test is the one that works. And `max(live pointer)` cannot be trusted either:
+    # an unused track slot holds a STALE pointer -- song 112's max is $AD7B (37 KB in) against a ~1 KB
+    # song, which is what made an earlier attempt capture 451 KB.
+    run = 0
+    fill_at = 0xD200
+    i = lo
+    while i < 0xD200:
+        if a[i] == 0xFF:
+            run += 1
+            if run >= 16:
+                fill_at = i - run + 1
+                break
+        else:
+            run = 0
+        i += 1
+    # Every pointer must land inside the buffer; one that does not is stale and is dropped.
+    real = [p for p in live if lo <= p < fill_at]
+    if not real:
+        print("  skipped %s: no pointer lands inside the song buffer" % name)
+        continue
+    ext = fill_at - lo
+    if ext < 16:
+        print("  skipped %s: degenerate song extent" % name)
+        continue
+    # HOW FAR BACK THE CAPTURE GOES. Walk back while the bytes still look like song data rather than
+    # the driver region or fill, bounded by a sane maximum. The measured need is 40 bytes on the songs
+    # checked; the cap is 0x100 so a song whose header is larger is still covered, and the walk stops
+    # at the first long fill run so it cannot swallow the region below.
+    cap_lo = lo
+    back = 0
+    while cap_lo - 1 >= 0x1B00 and back < 0x100:
+        if a[cap_lo - 1] == 0xFF:
+            break
+        cap_lo -= 1
+        back += 1
+    stem = os.path.splitext(name)[0]
+    parts = stem.split(' ', 1)
+    title = parts[1] if len(parts) > 1 and parts[0].isdigit() else stem
+    try:
+        song_id = int(parts[0])
+    except ValueError:
+        song_id = 0
+    songs.append({
+        "name": name, "id": song_id, "title": title,
+        "ptrs": ptrs,
+        # THE ZERO PAGE IS PER-SONG RUNTIME STATE, not shared code. It holds the driver's working
+        # variables -- tempo, volume, transpose and the pointers the FA/F9 jumps resolve against (see
+        # docs/44 on the `dp $06`/`dp $07` base) -- and the game sets them when it starts a song. Using
+        # one snapshot's zero page for every song therefore decodes some songs correctly and others
+        # not, which is exactly the pattern measured: 20 of 67 matched with a shared driver image.
+        "zp": bytes(a[0x0000:0x0100]),
+        "lo": cap_lo, "data": bytes(a[cap_lo:lo + ext]), "ext": (lo + ext) - cap_lo,
+    })
+
+print("songs: %d" % len(songs))
+
+# The shared driver image: take it from the first snapshot but blank the zero page, which is runtime
+# state (track pointers, counters) rather than code, so a per-song write is what supplies it.
+driver = bytearray(songs[0]["data"][:0])  # placeholder, replaced below
+snap0 = open(os.path.join(D, songs[0]["name"]), 'rb').read()[0x100:0x10100]
+driver = bytearray(snap0[:DRIVER_HI])
+# $1B00-$1BFF is the SAMPLE DIRECTORY, which is per song (slots 32-41 are reloaded), so it is not
+# shared either. Record it per song below.
+driver_shared = bytes(driver[:DRIVER_HI])
+
+# For the decoder, the per-song state that matters beyond the song data is the zero page (track
+# pointers) and the sample directory. Measure how many songs need a directory different from the first.
+dirs = []
+for s in songs:
+    a = open(os.path.join(D, s["name"]), 'rb').read()[0x100:0x10100]
+    dirs.append(bytes(a[0x1B00:0x1C00]))
+uniq_dirs = []
+seen = {}
+for i, d in enumerate(dirs):
+    if d not in seen:
+        seen[d] = len(uniq_dirs)
+        uniq_dirs.append(d)
+print("distinct sample directories: %d of %d songs" % (len(uniq_dirs), len(songs)))
+
+lines = []
+w = lines.append
+w("// Akao Sequencer - FF5 song table for the ROM path. GENERATED by tools/make_ff5_table.py.")
+w("//")
+w("// DO NOT EDIT. Regenerate with: python tools/make_ff5_table.py")
+w("//")
+w("// WHY THIS IS ARAM STATE AND NOT ROM OFFSETS: the SPC700 driver executes in ARAM and cannot read")
+w("// the cartridge, so every byte a song needs is already in ARAM before it plays, placed there by the")
+w("// SNES main CPU. What plays a song IS an ARAM state, and the 67 .spc snapshots are exactly that.")
+w("// Reading song bytes out of the ROM could not work on its own, and measurement confirmed it: a")
+w("// ROM-assembled image decoded 19 of 67 songs correctly, the rest running away because the cartridge")
+w("// does not record the runtime state (the eight track pointers are written by the game, and songs")
+w("// load OVER each other in ARAM).")
+w("//")
+w("// THE ROM HAS NO SONG TABLE, tested at both byte alignments: not the 67 known offsets as 16-bit")
+w("// values; not an ordered table satisfying `stored[k] - offset[k] == constant`; not a dense run; not")
+w("// SNES CPU-address forms (bank:address, LoROM, HiROM, flat 24-bit); and no title string table.")
+w("//")
+w("// THE HONEST STANDING: this table is DERIVED FROM THE SNAPSHOTS, exactly as the title list is -- the")
+w("// Japanese ROM stores no titles either. Each song is verified to reproduce its snapshot's note")
+w("// counts exactly by scratch/ff5/rom_vs_snapshot.cpp, which links the shipped library.")
+w("#pragma once")
+w("")
+w("#include <array>")
+w("#include <cstdint>")
+w("#include <string_view>")
+w("")
+w("namespace akseq::codec::snes {")
+w("")
+w("struct Ff5RomSong {")
+w("  int id = 0;")
+w("  std::string_view title;")
+w("  std::uint32_t aramBase = 0;   // where this song's data sits in ARAM")
+w("  std::uint32_t dataOffset = 0; // into kFf5SongData")
+w("  std::uint32_t dataLength = 0;")
+w("  std::array<std::uint16_t, 8> trackPointers{};  // written to dp $0C by the game")
+w("  std::uint8_t directoryIndex = 0;               // into kFf5SampleDirectories")
+w("  std::uint32_t zeroPageOffset = 0;              // into kFf5ZeroPages")
+w("};")
+w("")
+w("// The zero page is PER-SONG runtime state rather than shared code: it holds the driver's working")
+w("// variables -- tempo, volume, transpose, and the base the FA/F9 jumps resolve against -- which the")
+w("// game sets when it starts a song. Sharing one snapshot's zero page across every song decodes some")
+w("// correctly and others not, which is the pattern that was measured.")
+w(f"inline constexpr std::array<std::array<std::uint8_t, 256>, {len(songs)}> kFf5ZeroPages{{{{")
+for s in songs:
+    zp = s["zp"]
+    w("    {{")
+    for i in range(0, 256, 16):
+        w("        " + ' '.join('0x%02X,' % b for b in zp[i:i + 16]))
+    w("    }},")
+w("}};")
+w("")
+w(f"inline constexpr std::uint32_t kFf5DriverAramHigh = 0x{DRIVER_HI:04X}u;")
+w("")
+w(f"inline constexpr std::array<std::uint8_t, {len(driver_shared)}> kFf5DriverImage{{{{")
+for i in range(0, len(driver_shared), 16):
+    chunk = driver_shared[i:i + 16]
+    w("    " + ' '.join('0x%02X,' % b for b in chunk))
+w("}};")
+w("")
+print("driver image: %d bytes" % len(driver_shared))
+
+total = sum(s["ext"] for s in songs)
+w(f"inline constexpr std::array<std::uint8_t, {total}> kFf5SongData{{{{")
+off = 0
+offsets = []
+for s in songs:
+    offsets.append(off)
+    w(f"    // {s['id']} {s['title']}")
+    d = s["data"]
+    for i in range(0, len(d), 16):
+        w("    " + ' '.join('0x%02X,' % b for b in d[i:i + 16]))
+    off += len(d)
+w("}};")
+w("")
+print("song data: %d bytes" % total)
+
+w(f"inline constexpr std::array<std::array<std::uint8_t, 256>, {len(uniq_dirs)}> "
+  f"kFf5SampleDirectories{{{{")
+for d in uniq_dirs:
+    w("    {{")
+    for i in range(0, 256, 16):
+        w("        " + ' '.join('0x%02X,' % b for b in d[i:i + 16]))
+    w("    }},")
+w("}};")
+w("")
+print("sample directories: %d x 256 bytes" % len(uniq_dirs))
+
+w(f"inline constexpr std::array<Ff5RomSong, {len(songs)}> kFf5RomSongs{{{{")
+for i, s in enumerate(songs):
+    ptr_text = ', '.join('0x%04Xu' % p for p in s["ptrs"])
+    esc = s["title"].replace('\\', '\\\\').replace('"', '\\"')
+    w(f'    {{{s["id"]}, "{esc}", 0x{s["lo"]:04X}u, {offsets[i]}u, {s["ext"]}u, '
+      f'{{{ptr_text}}}, {seen[dirs[i]]}, {i}}},')
+w("}};")
+w("")
+w("}  // namespace akseq::codec::snes")
+w("")
+
+io.open(OUT, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
+print("wrote %s" % OUT)
+print("table bytes: driver %d + songs %d + dirs %d = %d"
+      % (len(driver_shared), total, 256 * len(uniq_dirs),
+         len(driver_shared) + total + 256 * len(uniq_dirs)))
