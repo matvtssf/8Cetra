@@ -100,6 +100,20 @@ struct SnesImportDriver {
       std::span<const std::uint8_t> rom, int songIndex, const SnesImportOptions& options) = nullptr;
   base::Result<akseq::codec::akao::Sequence> (*decodeSpc)(
       std::span<const std::uint8_t> spc, const SnesImportOptions& options) = nullptr;
+
+  // WHICH INSTRUMENT ROWS THIS SONG WOULD ASK THE USER TO MAP.
+  //
+  // This is the question the mapping modal's row count answers, and it is here because its ABSENCE forced a
+  // caller to guess. `--selftest-snes-modal` decided whether a song would open the modal by testing
+  // `snesSongs_[i].sampleIds.empty()`, which is the FF4 per-song SAMPLE MANIFEST -- a field FF5 songs do not
+  // have at all. Every FF5 song was therefore skipped, `considered` stayed 0, and the check reported
+  // "FAIL - fewer than two ROM songs completed an import": a gate failing for a reason unrelated to what it
+  // measures. The honest fix is to let the DRIVER answer, since only the driver knows where its rows come
+  // from -- FF4's are the song's manifest, FF5's are the programs its sequence selects.
+  //
+  // Returns the rows in the order the modal should show them. May be empty, which means the song would not
+  // ask and is a legitimate answer rather than an error.
+  std::vector<int> (*mappingRows)(std::span<const std::uint8_t> image, int songIndex) = nullptr;
 };
 
 // --- the registry ------------------------------------------------------------------------------------

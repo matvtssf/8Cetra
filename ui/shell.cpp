@@ -6702,6 +6702,16 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     mappingSource = akseq::codec::snes::buildFf5MappingSource(*spcForMap, song);
   }
 
+  // THE ASK IS RECORDED HERE TOO, and its absence is what made the FF5 modal invisible to the gate.
+  //
+  // `snesMappingAsks_` was incremented ONLY inside the FF4 path's modal block, so `--selftest-snes-modal`
+  // reported "asks per completed import: 0 0" for an FF5 ROM -- a FAIL saying the modal was never shown,
+  // when in fact this branch asks on every import. The counter is a statement about "was the user asked",
+  // which is a fact about the IMPORT and not about which game it was, so it belongs where the decision is
+  // made rather than inside one game's copy of it.
+  ++snesMappingAsks_;
+  snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
+
   // THE NAMES THE USER HAS TYPED, BRIDGED FROM SAMPLES TO PROGRAMS.
   //
   // `FF5SNES/names.json` is keyed by the AUDITION INDEX that `tools/snes_sample_extract.py` assigned
@@ -8084,20 +8094,18 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std
     out.push_back("mapping latch check: FAIL - no ROM is open, so nothing could be measured");
     return out;
   }
-  // AN FF5 ROM CANNOT BE MEASURED BY THIS CHECK, and it must say so rather than report a failure.
+  // THE "WOULD THIS SONG ASK?" TEST NOW COMES FROM THE DRIVER, which is what removed the FF5 skip.
   //
-  // The check below skips any song whose `sampleIds` is empty (line 7848), because that list is the FF4
-  // per-song sample manifest and a song without one never asks for a mapping. FF5 ROM songs have no such
-  // manifest -- their samples come from the generated library keyed by CONTENT -- so every song is skipped,
-  // `considered` stays 0, and the check reports "FAIL - fewer than two ROM songs completed an import".
-  // That is the check being structurally inapplicable, not the FF5 mapping modal being broken. Reporting a
-  // FAIL for it would be exactly the misleading-gate failure this project keeps having to unpick.
-  if (ff5RomMode_) {
-    out.push_back("mapping latch check: SKIP - this check measures the FF4 per-song sample manifest, and "
-                  "an FF5 ROM song has none (its samples come from the generated library). The FF5 mapping "
-                  "modal is reached on the user's own import path and is not covered here.");
-    return out;
-  }
+  // This check used to test `snesSongs_[i].sampleIds.empty()` -- the FF4 per-song SAMPLE MANIFEST. FF5 songs
+  // have no such field, so every one was skipped, `considered` stayed 0, and the check reported "FAIL -
+  // fewer than two ROM songs completed an import". An FF5 skip was then bolted on to stop that false FAIL,
+  // which left the FF5 mapping path covered by NO GATE AT ALL.
+  //
+  // The question is "which rows would this song ask the user to map", and only the DRIVER knows where its
+  // rows come from: FF4's are the song's manifest, FF5's are the programs the sequence selects. So the
+  // driver answers it, and the check no longer has to know which game it is looking at.
+  const akseq::codec::snes::SnesImportDriver* importDriver =
+      akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
 
   snesMappingProbe_ = true;
   rememberedSnesMapping_.clear();
@@ -8107,7 +8115,13 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std
   QString lastError;
   std::size_t considered = 0;
   for (std::size_t i = 0; i < snesSongs_.size() && asksPerImport.size() < 2; ++i) {
-    if (snesSongs_[i].sampleIds.empty()) continue;  // a song with no manifest never asks
+    // A SONG WITH NO ROWS WOULD NOT ASK, so it is not evidence either way. Asked of the driver when one
+    // claimed this ROM, and of the FF4 manifest otherwise so a driverless image still behaves as before.
+    const std::vector<int> rows =
+        (importDriver != nullptr && importDriver->mappingRows != nullptr)
+            ? importDriver->mappingRows(romBytes_, static_cast<int>(i))
+            : snesSongs_[i].sampleIds;
+    if (rows.empty()) continue;
     ++considered;
     const int asksBefore = snesMappingAsks_;
     QString error;

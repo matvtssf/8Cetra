@@ -10,6 +10,10 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
+// For `buildFf5MappingSource`, which answers the FF5 driver's `mappingRows`: the rows are the programs the
+// song's SEQUENCE selects, so they come from the decoded events rather than from a table, and a caller
+// cannot work them out without decoding first -- which is exactly why the driver answers this itself.
+#include "akseq/codec/snes/akao_snes_v5_bank.h"
 
 #include <algorithm>
 #include <map>
@@ -70,6 +74,13 @@ std::vector<SnesImportSong> ff4ListSongs(std::span<const std::uint8_t> rom) {
   return out;
 }
 
+std::vector<int> ff4MappingRows(std::span<const std::uint8_t> rom, int songIndex) {
+  for (const SnesSongEntry& e : listSnesSongs(rom)) {
+    if (e.index == songIndex) return e.sampleIds;
+  }
+  return {};
+}
+
 base::Result<akseq::codec::akao::Sequence> ff4DecodeRomSong(std::span<const std::uint8_t> rom,
                                                           int songIndex,
                                                           const SnesImportOptions& options) {
@@ -116,6 +127,21 @@ std::vector<SnesImportSong> ff5ListSongs(std::span<const std::uint8_t> rom) {
   return out;
 }
 
+std::vector<int> ff5MappingRows(std::span<const std::uint8_t> rom, int songIndex) {
+  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf5RomSongs.size()) return {};
+  // A SONG THAT IS NOT VERIFIED IS STILL ASKED ABOUT. The shell opens it from the snapshot beside the ROM,
+  // and the modal it raises is the same modal, so the row count must be reported for it too -- returning
+  // empty here would make the gate skip exactly the songs whose routing is most interesting.
+  const auto image = buildFf5SpcFromRom(rom, kFf5RomSongs[static_cast<std::size_t>(songIndex)]);
+  if (!image.ok()) return {};
+  const auto loaded = loadSpc(*image);
+  if (!loaded.ok()) return {};
+  const auto song = decodeFf5SpcSong(*image);
+  if (!song.ok()) return {};
+  const Ff5MappingSource src = buildFf5MappingSource(loaded.value, song.value);
+  return std::vector<int>(src.sourcePrograms.begin(), src.sourcePrograms.end());
+}
+
 base::Result<akseq::codec::akao::Sequence> ff5DecodeRomSong(std::span<const std::uint8_t> rom,
                                                           int songIndex,
                                                           const SnesImportOptions& options) {
@@ -139,9 +165,10 @@ base::Result<akseq::codec::akao::Sequence> ff5DecodeSpc(std::span<const std::uin
 // order is therefore a statement of intent rather than a tie-break, and a future driver must be able to say
 // the same -- `probeRom`/`probeSpc` decide by CONTENT, never by "nothing else matched".
 constexpr SnesImportDriver kDrivers[] = {
-    {"ff4", "Final Fantasy IV", ff4ProbeRom, ff4ProbeSpc, ff4ListSongs, ff4DecodeRomSong,
-     ff4DecodeSpc},
-    {"ff5", "Final Fantasy V", ff5ProbeRom, ff5ProbeSpc, ff5ListSongs, ff5DecodeRomSong, ff5DecodeSpc},
+    {"ff4", "Final Fantasy IV", ff4ProbeRom, ff4ProbeSpc, ff4ListSongs, ff4DecodeRomSong, ff4DecodeSpc,
+     ff4MappingRows},
+    {"ff5", "Final Fantasy V", ff5ProbeRom, ff5ProbeSpc, ff5ListSongs, ff5DecodeRomSong, ff5DecodeSpc,
+     ff5MappingRows},
 };
 
 }  // namespace

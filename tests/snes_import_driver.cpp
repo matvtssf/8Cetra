@@ -16,6 +16,9 @@
 //
 // SKIP_RETURN_CODE 3 when the fixtures are absent, in line with the other SNES checks.
 #include "akseq/codec/snes/akao_snes_import_driver.h"
+// For `listSnesSongs`, whose `sampleIds` is what the FF4 adapter's rows must equal. The shared schema
+// deliberately does not carry that field, so the comparison needs FF4's own list on one side.
+#include "akseq/codec/snes/akao_snes_v1.h"
 
 #include <cstdio>
 #include <fstream>
@@ -132,6 +135,48 @@ int main(int argc, char** argv) {
   check(!bad.ok(), "an out-of-range song index is refused");
   if (!bad.ok()) check(bad.error.detail.find("outside") != std::string::npos,
                        "the refusal says why: " + bad.error.detail);
+
+  // --- mappingRows: the question whose absence made the FF5 modal invisible to the gate ----------------
+  //
+  // `--selftest-snes-modal` used to decide "would this song ask?" by testing the FF4 per-song SAMPLE
+  // MANIFEST, which FF5 songs do not have -- so every FF5 song was skipped and the check reported FAIL for a
+  // reason unrelated to what it measures. It now asks the DRIVER, and these assertions are what hold that:
+  // the answer must be non-empty for a song the modal would ask about, and empty (not an error) for an index
+  // that names nothing.
+  std::printf("=== mappingRows: only the driver knows where its rows come from ===\n");
+  for (const auto& d : drivers) {
+    check(d.mappingRows != nullptr, std::string("driver ") + d.id + " can report its mapping rows");
+  }
+  // FF5: the first verified song selects programs, so its row list is non-empty. That is the fact the
+  // self-test's "considered" count needs, and without it the gate would silently see zero songs again.
+  const int probeIndex = verifiedIndex;
+  if (probeIndex >= 0 && forFf5->mappingRows != nullptr) {
+    const auto rows = forFf5->mappingRows(ff5Rom, probeIndex);
+    check(!rows.empty(), "an FF5 ROM song reports the rows its modal would show: " +
+                             std::to_string(rows.size()));
+    // THE ROWS ARE PROGRAMS, not library indices: an FF5 program is a sample SLOT, and those live in
+    // 0..41. A row outside that range would be a library index leaking through the wrong key space --
+    // exactly the mismatch that left the modal showing placeholders for five rounds.
+    bool inRange = true;
+    for (const int r : rows) {
+      if (r < 0 || r >= 42) inRange = false;
+    }
+    check(inRange, "every reported row is a program in 0..41, not a library index");
+  }
+  if (forFf5->mappingRows != nullptr) {
+    check(forFf5->mappingRows(ff5Rom, -1).empty(), "a negative index reports no rows rather than failing");
+    check(forFf5->mappingRows(ff5Rom, 99999).empty(), "an out-of-range index reports no rows");
+  }
+  if (forFf4->mappingRows != nullptr && !ff4Songs.empty()) {
+    // COMPARED AGAINST FF4'S OWN LIST, not against `SnesImportSong`: the shared song record deliberately
+    // does not carry `sampleIds`, because that field is FF4's per-song manifest and putting it there would
+    // make one game's ids look meaningful in another. The rows are the manifest, and this is the check that
+    // the adapter did not quietly change them.
+    const auto ff4Entries = codec::snes::listSnesSongs(ff4Rom);
+    const auto ff4Rows = forFf4->mappingRows(ff4Rom, ff4Songs.front().index);
+    check(!ff4Entries.empty() && ff4Rows == ff4Entries.front().sampleIds,
+          "the FF4 driver's rows are the song's own sample manifest");
+  }
 
   std::printf("\nchecks: %d passed, %d failed\n", checks - failures, failures);
   return failures == 0 ? 0 : 1;
