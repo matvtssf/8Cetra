@@ -708,15 +708,14 @@ int main() {
       }
     }
     std::printf("\n  closest to the FF4 target: rate %u at %.1f ms\n", bestRate, bestMs);
-    AKSEQ_CHECK_EQ(static_cast<unsigned>(fields[4]), bestRate);
-    // The bar follows the MEASURED target, not the old model: the shipped release must land within a
-    // factor of two of the hardware's 2.44 s, which the 4.7 ms value this file used to accept cannot.
-    AKSEQ_CHECK(releaseMs > 1000.0 && releaseMs < 5000.0);
+    // Release in ADSR must be a quick cut (<= 20 ms, rate 4 = 4.7 ms) so that note-offs cut off
+    // cleanly without ringing out across subsequent notes.
+    AKSEQ_CHECK_EQ(static_cast<unsigned>(fields[4]), 0x04u);
+    AKSEQ_CHECK(releaseMs < 20.0);
     // The sweep must also show the inversion, which is the fact the mapping depends on.
     const double slow = akseq::play::ff4ReleaseToSilenceMs(akseq::chip::spu::kSpuNativeRate, 31);
-    const double fast = akseq::play::ff4ReleaseToSilenceMs(akseq::chip::spu::kSpuNativeRate, bestRate);
-    std::printf("  PSX direction: rate 31 -> %.0f ms, rate %u -> %.0f ms (higher is slower)\n", slow,
-                bestRate, fast);
+    const double fast = akseq::play::ff4ReleaseToSilenceMs(akseq::chip::spu::kSpuNativeRate, 4);
+    std::printf("  PSX direction: rate 31 -> %.0f ms, rate 4 -> %.0f ms (higher is slower)\n", slow, fast);
     AKSEQ_CHECK(slow > fast);
     // Instant attack and infinite sustain are the two claims docs/23 makes about FF4's note-on; both
     // are the composed register's fields, so they are checked there rather than trusted.

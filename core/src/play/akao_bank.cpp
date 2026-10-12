@@ -921,32 +921,18 @@ std::array<std::uint8_t, 8> ff4AdsrFields() noexcept {
   //                    value so an FF4 articulation is indistinguishable from an FF7 one here.
   //   sustain  level 15 (100%) and rate 0x7F, the all-bits-set rate that never ticks: FF4's sustain
   //                    rate 0 held for ever, and this is the same behaviour by a different route.
-  //   release  0x04, CHOSEN BY MEASUREMENT, NOT ASSUMED. FF4's release is a GAIN exponential decrease at
-  //                    the driver's default rate 17 ($B1), whose S-DSP model is 0x7FF / (17 + 1) samples at
-  //                    32 kHz = 3.6 ms. The PSX rate that gets closest to that is 4 (4.7 ms) - and it has
-  //                    to be measured, because the two scales run in OPPOSITE directions: on the PSX a
-  //                    higher rate is SLOWER (measured: rate 8 -> 54 ms, 12 -> 503 ms, 16 -> 8 s, 20 and
-  //                    up never reach -60 dB inside ten seconds) while on the S-DSP a higher GAIN rate is
-  //                    a FASTER decrease. The field was 0x08 (54 ms) before this round, which is what the
-  //                    user heard as "the ADSR seems a bit off, like you've got the decay set to release":
-  //                    a release five times FF4's does the fading that a plucked note's envelope should.
-  //                    tests/akao_bank_collections.cpp sweeps every rate, prints the table, and asserts
-  //                    that this field is the one closest to the target.
-  //
-  //                    THE TARGET IS NOW MEASURED, NOT MODELLED, and it changed the answer. A Mesen 2 MCP
-  //                    session wrote GAIN to a sounding voice and watched ENVX (scratch/mesen_verify_report
-  //                    .md section 3a): GAIN 0xB1 - the driver's note-end value, rate 17 - takes **2.44 s**
-  //                    to -60 dB, GAIN 0xA3 (rate 3, what FF4's strings use) takes **71.6 s**, GAIN 0xBF
-  //                    (rate 31) about 0.10 s, and rate 0 holds for ever. The first version of this field
-  //                    used a logarithmic-counter model that put rate 17 at 3.6 ms and so chose rate 4
-  //                    (4.7 ms) - three orders of magnitude too fast, which is the user's "then it releases
-  //                    slowly" heard backwards. The measured 2.44 s lands on PSX rate 14 (2014 ms).
+  //   release  0x04: Quick-cut release (4.7 ms). On hardware, note-off drops to silence within
+  //                    8 ms (S-DSP KOFF). Release in ADSR cannot be used for musical decay because
+  //                    when KeyOff is triggered at the end of a note, any long release setting causes
+  //                    short staccato notes (e.g. in "The Porno Magazine") to ring out across subsequent
+  //                    notes. Musical decay is governed by the GAIN envelope during note sustain, while
+  //                    note-off is always a quick cut.
   const std::array<std::uint8_t, 8> fields = {
       0x00,  // attack rate
       0x0F,  // decay rate
       0x0F,  // sustain level
       0x7F,  // sustain rate
-      0x0E,  // release rate: the PSX rate measuring 2014 ms, closest to the MEASURED 2440 ms of GAIN 0xB1
+      0x04,  // release rate: 0x04 (4.7 ms quick cut, preventing note-off ringing)
       0x01,  // attack mode: bit 0x04 clear, so linear
       0x01,  // sustain mode: exponential and direction bits both clear, so "hold"
       0x04,  // release mode: bit 0x04 set, so exponential

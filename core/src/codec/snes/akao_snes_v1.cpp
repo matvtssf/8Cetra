@@ -1042,15 +1042,23 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       tally(dropped_, 0xE6, "FF7's 0xA4 PitchSlide is one-shot and has no matching off");
       break;
     case 0xDD: {
-      // GAIN RELEASE IS THE RELEASE RATE OF THE NOTE.
-      // FF4 programs a voice with ADSR1 = $FF / ADSR2 = $E0 (instant attack, 100 % sustain) and the
-      // note sustains at full level while held. When key-off happens, the driver writes GAIN = $B1 (or
-      // the value 0xDD put there) and switches ADSR1 = $00 to decay the note to silence (declicking).
-      // On the PSX that maps directly to 0xB2 AdsrReleaseRate, keeping the sustain level at 100% so
-      // sustained instruments (strings, organ, leads) do not decay away prematurely while held.
-      push1(0xB2, Category::Control, "AdsrReleaseRate", psxReleaseRateForGainRate(args[0]));
+      const std::uint8_t gainRate = args[0] & 0x1Fu;
+      // In FF4, the GAIN envelope is the musical envelope that shapes the note while held.
+      // If gainRate == 0: hold at full volume (sustain level 15 = 100%).
+      // If gainRate > 0: decay towards silence during sustain (sustain level 0).
+      if (gainRate == 0) {
+        const std::array<std::uint8_t, 2> envelope{0x0Fu, 0x0Fu};
+        pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
+      } else {
+        const std::uint8_t decay = psxDecayRateForGainRate(gainRate);
+        const std::array<std::uint8_t, 2> envelope{static_cast<std::uint8_t>(decay & 0x0Fu), 0u};
+        pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
+      }
+      // Release in ADSR must NEVER ring out: note-offs must quick-cut (field 4 = 4.7 ms)
+      // so short notes in staccato tracks (like The Porno Magazine) cut off cleanly.
+      push1(0xB2, Category::Control, "AdsrReleaseRate", 0x04);
       tally(folded_, 0xDD,
-            "the GAIN rate sets the note's release rate; sustained instruments retain 100% sustain level");
+            "GAIN rate shapes the note envelope while held; release is a quick-cut upon note-off");
       break;
     }
     case 0xDF:
@@ -1598,18 +1606,11 @@ std::span<const std::uint8_t> ff4EnvelopeProgram(std::span<const std::uint8_t> r
   return {};
 }
 
-// The PSX release rate for an FF4 GAIN exponential-decrease rate (`0xDD`'s operand, 0..31).
-// Measured against real SPU envelope decay (docs/45 section 5.2 and docs/46 section 4):
-// GAIN rate 17 ($B1, FF4 declick note-off) takes 0.95 s to -40 dB and 2.44 s to -60 dB on SNES,
-// which matches PSX release field 14 (2014 ms on PS1 SPU), exactly agreeing with ff4AdsrFields()[4].
-constexpr std::array<std::uint8_t, 32> kPsxReleaseRateForGainRate = {
-    16, 16, 16, 16, 16, 15, 15, 15, 15, 15, 15, 14, 14, 14, 14, 14,
-    14, 14, 13, 13, 12, 12, 11, 11, 10, 10,  9,  9,  8,  7,  6,  6};
-
-std::uint8_t psxReleaseRateForGainRate(std::uint8_t gainRate) noexcept {
-  const unsigned rate =
-      std::min<unsigned>(gainRate, static_cast<unsigned>(kPsxReleaseRateForGainRate.size()) - 1u);
-  return kPsxReleaseRateForGainRate[rate];
+// The PSX release rate for an FF4 note-off: always quick-cut (field 4 = 4.7 ms, <= 8 ms KOFF).
+// Release in ADSR must never ring out, otherwise short staccato notes (e.g. in The Porno Magazine)
+// ring out across subsequent notes. The musical decay is governed by the GAIN envelope while held.
+std::uint8_t psxReleaseRateForGainRate(std::uint8_t /*gainRate*/) noexcept {
+  return 0x04;
 }
 
 // The PSX DECAY field (0..15, the low nibble 0xB0 carries) for a GAIN rate - FITTED, NOT CALIBRATED.
