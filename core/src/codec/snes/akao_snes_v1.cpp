@@ -1042,27 +1042,15 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       tally(dropped_, 0xE6, "FF7's 0xA4 PitchSlide is one-shot and has no matching off");
       break;
     case 0xDD: {
-      // GAIN RELEASE IS NOT ONLY A RELEASE - IT IS THE INSTRUMENT'S DECAY, AND THAT IS THE CORRECTION
-      // THIS ROUND MAKES. FF4 programs a voice with ADSR1 = $FF / ADSR2 = $E0 (instant attack, 100 %
-      // sustain) and the audible envelope is the GAIN byte, which `0xDD` sets to 0xA0 + rate. Reading the
-      // ADSR registers as the instrument's envelope - which is what the articulation's fields did - makes
-      // every note hold at full level and fade only after key-off, and the user's counter-example is
-      // exact: "you do have decay on a crash cymbal but it plays sustained until it released, then it
-      // releases slowly, it does not decay during its sustain like it is supposed to".
-      //
-      // So the GAIN rate becomes BOTH halves of the PSX envelope, per note:
-      //   * the DECAY, with sustain level 0 - the GAIN decrease runs to silence during the note, which is
-      //     what a crash cymbal's decay and a string's slow diminish are;
-      //   * the RELEASE, for what happens after key-off.
-      // FF7 programs these with 0xB0 (decay rate in the low nibble, sustain level in the high nibble) and
-      // 0xB2, and the player applies both to the sounding track (player.cpp, `case 0xB0` / `case 0xB2`).
-      const std::uint8_t decay = psxDecayRateForGainRate(args[0]);
-      const std::array<std::uint8_t, 2> envelope{static_cast<std::uint8_t>(decay & 0x0Fu), 0u};
-      pushFf7(walk, 0xB0, Category::Control, "DecayRateAndSustainLevel", walk.tick7, envelope);
+      // GAIN RELEASE IS THE RELEASE RATE OF THE NOTE.
+      // FF4 programs a voice with ADSR1 = $FF / ADSR2 = $E0 (instant attack, 100 % sustain) and the
+      // note sustains at full level while held. When key-off happens, the driver writes GAIN = $B1 (or
+      // the value 0xDD put there) and switches ADSR1 = $00 to decay the note to silence (declicking).
+      // On the PSX that maps directly to 0xB2 AdsrReleaseRate, keeping the sustain level at 100% so
+      // sustained instruments (strings, organ, leads) do not decay away prematurely while held.
       push1(0xB2, Category::Control, "AdsrReleaseRate", psxReleaseRateForGainRate(args[0]));
       tally(folded_, 0xDD,
-            "the GAIN rate becomes the note's decay (sustain level 0) and its release: FF4's audible "
-            "envelope is GAIN, its ADSR registers are only the note-on hold");
+            "the GAIN rate sets the note's release rate; sustained instruments retain 100% sustain level");
       break;
     }
     case 0xDF:
