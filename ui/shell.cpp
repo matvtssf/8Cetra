@@ -7425,6 +7425,41 @@ void MainWindow::refreshFromModel() {
     }
   }
 
+  // FF4'S OWN NAMES, BY SAMPLE ID, for an FF4 import's track rows. The block above loads the manifest
+  // beside the SONG - which for a ROM import is nothing, and the model then carries whatever the FF7
+  // catalogue says for the programs the mapping chose. FF4SNES/names.json is the only file that says "phh"
+  // or "hkick", and it is keyed by the ROM's sample id, so it is loaded here (once per load path, not per
+  // paint) and `pushTrackInstrumentNames` resolves each track's program back to its sample id.
+  //
+  // Read with the same hand-rolled line parser the mapping modal uses (an earlier version of THAT read
+  // instruments.json instead and photographed twenty-two rows labelled "Instrument N"), because the id is
+  // the JSON key and the name is its value: `"17": "phh"`.
+  ff4InstrumentNames_.clear();
+  if (driverId_ == "ff4") {
+    const std::filesystem::path namesPath = "FF4SNES/names.json";
+    if (std::filesystem::exists(namesPath)) {
+      std::ifstream nf(namesPath);
+      std::string line;
+      while (nf && std::getline(nf, line)) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const auto q1 = line.find('"');
+        const auto q2 = line.find('"', q1 + 1);
+        const auto q3 = line.find('"', colon + 1);
+        const auto q4 = line.find('"', q3 + 1);
+        if (q1 == std::string::npos || q2 == std::string::npos || q3 == std::string::npos ||
+            q4 == std::string::npos) {
+          continue;
+        }
+        try {
+          const int id = std::stoi(line.substr(q1 + 1, q2 - q1 - 1));
+          ff4InstrumentNames_[id] = line.substr(q3 + 1, q4 - q3 - 1);
+        } catch (...) {
+        }
+      }
+    }
+  }
+
   // THE METRE IS SET BY `refreshMeterField` AT THE END OF THIS FUNCTION, not here.
   //
   // This block used to compute it from `arrangement_->layout().firstTicksPerBeat`. That layout is built by the
@@ -8111,6 +8146,27 @@ void MainWindow::pushTrackInstrumentNames() {
   const std::shared_ptr<const akseq::play::AkaoBank>& bank = playback_.sharedBank();
   for (std::size_t i = 0; i < seq_.tracks.size(); ++i) {
     const int program = programAtPlayhead(i);
+    // AN FF4 IMPORT IN REPLACE MODE IS NAMED BY FF4'S OWN VOCABULARY, BY SAMPLE ID - AND ONLY IN REPLACE
+    // MODE. The user's rule, verbatim: "it should only show FF4's manifest if you REPLACE the instruments.
+    // If you MAP the instruments THEN it should show FF7's manifest." That is the same rule as the bank
+    // branch below, said from the other side: a row names the instrument that is PLAYING, so a replaced
+    // FF4 sample gets FF4's word for it (phh, hsnare, hkick) and a mapped FF7 program gets the FF7
+    // catalogue's. `bankWasOverridden()` is exactly that switch: Replace hands the Player the FF4 bank,
+    // Map leaves the FF7 bank in place (the import report says "soundbank left as the FF7 bank").
+    if (!ff4InstrumentNames_.empty() && playback_.bankWasOverridden() && program >= 0) {
+      int sampleId = program;
+      for (const auto& [id, mappedProgram] : rememberedSnesMapping_) {
+        if (mappedProgram == program) {
+          sampleId = id;
+          break;
+        }
+      }
+      const auto found = ff4InstrumentNames_.find(sampleId);
+      if (found != ff4InstrumentNames_.end() && !found->second.empty()) {
+        names.push_back(found->second);
+        continue;
+      }
+    }
     if (playback_.bankWasOverridden() && bank != nullptr && program >= 0 &&
         static_cast<std::size_t>(program) < bank->programMap.size()) {
       const std::int32_t articulation = bank->programMap[static_cast<std::size_t>(program)];

@@ -870,6 +870,16 @@ class MainWindow : public QMainWindow {
   std::vector<akseq::codec::snes::SnesSongEntry> snesSongs_;
   int activeSnesSongIndex_ = -1;
   std::map<int, int> rememberedSnesMapping_;
+  // FF4'S OWN INSTRUMENT NAMES, BY SAMPLE ID, for the arrangement's track rows.
+  //
+  // The two vocabularies are keyed differently and that is the whole bug this member exists for:
+  // `FF4SNES/names.json` is keyed by the FF4 SAMPLE ID (ids 1..22, plus 100..106 for the boot SFX) while the
+  // converted sequence carries FF7 PROGRAMS, and the FF7 catalogue is a third list keyed by program. Naming
+  // an FF4 import's rows from the FF7 catalogue therefore labels the wrong instrument - the user: "showing
+  // crash when phh should show, playing kick when hsnare should show, showing hsnare when ff4's hkick
+  // should show" - because FF4's phh is id 17, hsnare 14, hkick 15, crash 16, and FF7's crash is program 65.
+  // Loaded once in `refreshFromModel` for an FF4 import, empty for everything else.
+  std::map<int, std::string> ff4InstrumentNames_;
   // THE TRANSPOSE THE USER SET, REMEMBERED LIKE THE MAPPING. The modal returns both maps and this one was
   // read and dropped, so every row's transpose was lost before the decode even ran - the same shape of
   // defect as the discarded Replace Soundbank flag beside it. Lives next to the mapping because the two are

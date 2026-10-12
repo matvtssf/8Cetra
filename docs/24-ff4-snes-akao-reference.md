@@ -1628,3 +1628,38 @@ another; the LCM encoding keeps them phase-locked instead. For a song whose cycl
 exactly — Main Theme, and every FF4 song measured so far — the result is identical; a song whose cycles are
 mutually prime would be capped back to one pass and would need per-track loop windows in the player.
 
+## Which vocabulary names a track row: REPLACE uses FF4's, MAP uses FF7's (2026-10-11)
+
+**The user's rule, verbatim:** *"it should only show FF4's manifest if you REPLACE the instruments. If you
+MAP the instruments THEN it should show FF7's manifest."* That is the same rule as the import's soundbank
+choice, said from the other side: a track row names the instrument that is **playing**, so a replaced FF4
+sample gets FF4's word for it and a mapped FF7 program gets the FF7 catalogue's.
+
+The two files are keyed in different spaces, which is what made the wrong one possible:
+
+| file | keyed by | the names the user checked |
+|---|---|---|
+| `FF4SNES/names.json` (and `instruments.json`) | **FF4 sample id** (1..22, plus 100..106 boot SFX) | phh = **17**, hsnare = **14**, hkick = **15**, crash = **16** |
+| `FF7PSF/instruments.json` | **FF7 program** (0..127) | crash = **65**; phh / hsnare / hkick are absent |
+
+`pushTrackInstrumentNames` took the name from the bank in use only when `bankWasOverridden()`, and otherwise
+from `instrumentModel_.labelForProgram(program)` — whose names come from the manifest BESIDE THE SONG, i.e.
+the FF7 one for a ROM import. `FF4SNES/names.json` is now loaded once per load path
+(`ff4InstrumentNames_`, in `refreshFromModel`) and consulted **only when the bank was replaced**, by the
+track's **sample id**: `rememberedSnesMapping_` is inverted for a mapped import, and in Replace mode the
+emitted program IS the sample id.
+
+Measured on Main Theme, both modes, after the change:
+
+| mode | bank in use | track rows |
+|---|---|---|
+| `--replace-bank` | FF4 sample bank, 22 articulations | flute, guit, piano, strings, strings, strings, **hsnare**, **phh** |
+| mapped (default) | FF7 sample bank, 99 articulations | flute, Eguitar, piano, strings, strings, strings, **snare**, **Chh** |
+
+**Not claimed:** whether the two rows sets differed before the change for this song — the FF4 bank's own
+articulation names and `names.json` agree here, so the guard may be belt-and-braces for Main Theme. It is
+not redundant in general: the bank's names come from the import's sample data while `names.json` is the
+reconciled vocabulary (`instruments.json` records a second, descriptive vocabulary in
+`FF4SNES/audition/names.json` that this file's note says the audio contradicts).
+
+
