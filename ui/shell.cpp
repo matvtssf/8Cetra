@@ -6394,18 +6394,26 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
   std::map<int, int> preferred;
   std::map<int, akseq::config::InstrumentKind> kinds;
   std::set<int> noiseRows;  // the rows that carry the "noise" checkbox
+  std::map<int, int> preferredTranspose;
+  std::map<int, int> inputPrograms;
   for (std::size_t i = 0; i < rows.size(); ++i) {
-    const int id = static_cast<int>(i);  // the row's id IS its index: `openNesSong` expands by the same rule
+    // THE ROW'S ID IS ITS ORDINAL — what the user sees — AND THE PROGRAM THE INPUT AUDITION MUST ASK FOR IS
+    // PASSED SEPARATELY. The NES bank's program space is (voice, instrument), so an ordinal is not a program:
+    // asking the bank for program 0..7 played voice 0's first eight instruments, which is the user's *"the
+    // preview player for the input sounds are only playing the 12.5% pulse and nothing else"*.
+    const int id = static_cast<int>(i);
     ids.push_back(id);
     names[id] = rows[i]->sourceName;
     preferred[id] = static_cast<int>(rows[i]->program);
+    preferredTranspose[id] = rows[i]->transpose;
+    inputPrograms[id] = static_cast<int>(akseq::codec::nes::nesProgramNumber(rows[i]->voice, 0));
     kinds[id] = rows[i]->voice == akseq::codec::nes::NesVoiceIndex::Kick
                     ? akseq::config::InstrumentKind::Drum
                     : akseq::config::InstrumentKind::Melodic;
     if (rows[i]->noiseRow) noiseRows.insert(id);
   }
   constexpr int kPreviewPeriod = 428;  // FF3's C4, the reference the full bank specs use
-  const std::array<akseq::codec::nes::NesBankVoiceSpec, 8> previewSpecs = {{
+  const std::array<akseq::codec::nes::NesBankVoiceSpec, 9> previewSpecs = {{
       {akseq::codec::nes::NesVoiceKind::Pulse12, "pulse12", kPreviewPeriod, 60},
       {akseq::codec::nes::NesVoiceKind::Pulse25, "pulse25", kPreviewPeriod, 60},
       {akseq::codec::nes::NesVoiceKind::Pulse50, "pulse50", kPreviewPeriod, 60},
@@ -6413,6 +6421,10 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
       {akseq::codec::nes::NesVoiceKind::Triangle, "triangle", kPreviewPeriod, 60},
       {akseq::codec::nes::NesVoiceKind::NoisePlaceholder, "noise", 253, 69},
       {akseq::codec::nes::NesVoiceKind::NoiseCode, "noise0", 0, 24},
+      // THE PERIODIC TAP NEEDS A VOICE HERE TOO, or the "noise (periodic)" row asks its bank for a program that
+      // does not exist and falls back to articulation 0 — which the preview demo caught as that row auditioning
+      // pulse12 while its label said otherwise.
+      {akseq::codec::nes::NesVoiceKind::NoiseCodePeriodic, "noiseP0", 0, 24},
       {akseq::codec::nes::NesVoiceKind::Kick, "kick", 0, 24},
   }};
   akseq::ui::ImportPreviewBanks preview;
@@ -6421,7 +6433,7 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
   preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "nes import step");
   preview.image = flattened_;
   return new InstrumentMappingDialog(theme_, ids, names, {}, instrumentModel_, this, kinds, preview, preferred,
-                                     noiseRows);
+                                     noiseRows, preferredTranspose, inputPrograms);
 }
 
 bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping) {
@@ -6495,12 +6507,24 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
           // THE "NOISE" CHECKBOX, on by default: unchecked, the chosen instrument on that row plays as an
           // ordinary tone instead of driving the target's noise generator.
           targetOptions.keepNoiseFlag = res.keepNoiseFlag;
+          // THE TRANSPOSE COLUMN, which is now REAL for a NES import. The dialog keys it by the row's id; the
+          // codec keys it by the NES PROGRAM the track is playing, so it is translated through the table's own
+          // voice — the same (voice, instrument) contract the audition uses.
+          for (const auto& [id, semitones] : res.transpose) {
+            if (semitones == 0 || id < 0 || id >= static_cast<int>(rows.size())) continue;
+            targetOptions.transpose[akseq::codec::nes::nesProgramNumber(rows[static_cast<std::size_t>(id)]->voice,
+                                                                       0)] = semitones;
+          }
         }
       } else if (qEnvironmentVariableIsSet("AKSEQ_NES_MAP")) {
         // A CHECK CANNOT CLICK A MODAL. This is the same decision a user makes by accepting the dialog on its
-        // defaults — including the checked noise box — which is what makes a mapped import measurable.
+        // defaults — including the checked noise box and the transpose column's defaults.
         replaceNesBank = false;
-        for (std::size_t i = 0; i < rows.size(); ++i) chosen[static_cast<int>(i)] = rows[i]->program;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+          chosen[static_cast<int>(i)] = rows[i]->program;
+          const int base = static_cast<int>(akseq::codec::nes::nesProgramNumber(rows[i]->voice, 0));
+          if (rows[i]->transpose != 0) targetOptions.transpose[base] = rows[i]->transpose;
+        }
       }
       if (!replaceNesBank) {
         // START FROM THE WHOLE TABLE — fixed entries included — and let the user's per-voice choices override

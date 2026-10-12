@@ -661,6 +661,73 @@ void mapperTests() {
     checkEq(noiseOn, 0, "unchecking the box drops the noise flag, so the instrument sounds as a tone");
     checkEq(withoutFlag.tally.noiseFlagsDropped, 1, "and the drop is counted");
   }
+
+  // ---- 4. the transpose column, and its defaults for FF123 only ----
+  //
+  // The user read the numbers off their own screenshot — *"based on this screenshot can you make these the
+  // default transpose numbers?"* — with the condition *"default ONLY FOR FF123 PLEASE"*. Both halves are pinned
+  // here: the table's numbers, and that a caller which passes no transpose map gets the pre-column conversion.
+  {
+    struct WantTranspose {
+      NesVoiceIndex voice;
+      int semitones;
+    };
+    const WantTranspose want[] = {{NesVoiceIndex::Pulse12, 0},   {NesVoiceIndex::Pulse25, -12},
+                                  {NesVoiceIndex::Pulse50, -12}, {NesVoiceIndex::Pulse75, -12},
+                                  {NesVoiceIndex::Triangle, -24}, {NesVoiceIndex::Noise, 0},
+                                  {NesVoiceIndex::NoisePeriodic, 0}, {NesVoiceIndex::Kick, 0}};
+    const std::vector<const akseq::codec::nes::NesDefaultTarget*> rows =
+        akseq::codec::nes::nesMapperRows("ff7");
+    for (const WantTranspose& wantRow : want) {
+      int got = 12345;
+      for (const auto* row : rows) {
+        if (row->voice == wantRow.voice) got = row->transpose;
+      }
+      checkEq(got, wantRow.semitones,
+              std::string("the default transpose for voice ") +
+                  std::to_string(static_cast<int>(wantRow.voice)));
+    }
+  }
+  // The transposition itself, on the emitted OCTAVE register: key 60 is 5, and 12 semitones down is 4.
+  auto octaveOf = [](const std::map<std::int32_t, int>& transpose) {
+    akseq::codec::akao::Sequence landed;
+    landed.driver = SourceDriver::Nes;
+    akseq::codec::akao::Track track;
+    Event instrument;
+    instrument.opcode = 0x01;
+    instrument.category = Category::Control;
+    instrument.mnemonic = "Instrument";
+    instrument.operand = akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse25, 0);
+    track.events.push_back(instrument);
+    Event note;
+    note.opcode = 0x02;
+    note.category = Category::Note;
+    note.key = 60;  // C4 in the model's own key space (the FF2/FF3 base is MIDI 36)
+    note.duration = 12;
+    track.events.push_back(note);
+    landed.tracks.push_back(track);
+    NesTargetOptions options;
+    options.transpose = transpose;
+    const NesTargetSong converted = nesToAkao(landed, {}, options);
+    int octave = -1;
+    for (const Event& event : converted.sequence.tracks[0].events) {
+      if (event.opcode == 0xA5) octave = event.operand;
+    }
+    return std::pair<int, int>(octave, converted.tally.transposedNotes);
+  };
+  {
+    const std::map<std::int32_t, int> transpose = {
+        {akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse25, 0), -12}};
+    const auto moved = octaveOf(transpose);
+    checkEq(moved.first, 4, "a -12 transpose moves the notation an octave down (octave 5 -> 4)");
+    checkEq(moved.second, 1, "and the tally counts the note it moved");
+  }
+  {
+    // NO MAP, NO MOVEMENT: this is the FF4 path and every other caller, and it is the user's "ONLY FOR FF123".
+    const auto untouched = octaveOf({});
+    checkEq(untouched.first, 5, "an empty transpose map leaves the notation exactly where the source put it");
+    checkEq(untouched.second, 0, "and nothing is counted as transposed");
+  }
 }
 
 void loopBreakTests() {

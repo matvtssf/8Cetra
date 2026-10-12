@@ -65,24 +65,34 @@ struct NesDefaultTarget {
   // and the chosen instrument is the voice it is built around, unchecked the chosen instrument plays as an
   // ordinary tone. The flag reaches the codec as `NesTargetOptions::keepNoiseFlag`.
   bool noiseRow;
+  // THE DEFAULT TRANSPOSE FOR THIS VOICE, in semitones — the mapper's transpose column, pre-filled. The user
+  // read these off their own screenshot: *"based on this screenshot can you make these the default transpose
+  // numbers?"*, with the standing condition *"default ONLY FOR FF123 PLEASE"* — so they live in THIS table (the
+  // NES importer's, per output driver) and the FF4 path passes none, exactly as it did before.
+  //
+  // THE NES PULSES SIT HIGH: the 2A03's own parts are written near the top of the chip's range, and the FF7
+  // instruments they map to are sampled lower, so -12 on pulses 25/50/75 and -24 on the triangle puts the
+  // imported line where those samples actually sound. It is a transposition of the NOTATION, not a retune of
+  // the source: the input audition still plays the 2A03 voice at its own pitch (the dialog's contract).
+  int transpose;
 };
 
 // ===================== THE TABLES, ONE PER OUTPUT DRIVER =====================
 //
 // FF7 ("ff7" is `config::kDefaultDriverId`), from FF7PSF/instruments.json and names.json.
 inline constexpr NesDefaultTarget kNesDefaultsFf7[] = {
-    {NesVoiceIndex::Pulse12, "pulse12", 3, "moog", true, false},           // the spec
-    {NesVoiceIndex::Pulse25, "pulse25", 2, "prophet", true, false},        // the spec
-    {NesVoiceIndex::Pulse50, "pulse50", 1, "Bsine", true, false},          // "more interesting than square"
-    {NesVoiceIndex::Pulse75, "pulse75", 2, "prophet", true, false},        // the spec
-    {NesVoiceIndex::Triangle, "triangle", 21, "triS", true, false},        // the spec's "tri5": 21, triS
+    {NesVoiceIndex::Pulse12, "pulse12", 3, "moog", true, false, 0},        // the spec
+    {NesVoiceIndex::Pulse25, "pulse25", 2, "prophet", true, false, -12},   // the spec
+    {NesVoiceIndex::Pulse50, "pulse50", 1, "Bsine", true, false, -12},     // "more interesting than square"
+    {NesVoiceIndex::Pulse75, "pulse75", 2, "prophet", true, false, -12},   // the spec
+    {NesVoiceIndex::Triangle, "triangle", 21, "triS", true, false, -24},   // the spec's "tri5": 21, triS
     // THE NOISE CHANNEL IS A ROW, WITH A NOISE CHECKBOX BESIDE IT (the user's refinement above). Its default
     // instrument is the driver's own sine — "Sine Wave Mid", program 0 — because that is the arrangement the
     // user asked for first: "it should stay the sine wave with the noise flag enabled". Mapping it elsewhere
     // (cnoise, a snare) is the user's to do, and the checkbox is what keeps the hardware's noise behaviour.
-    {NesVoiceIndex::Noise, "noise", 0, "Sine Wave Mid", true, true},
-    {NesVoiceIndex::NoisePeriodic, "noise (periodic)", 0, "Sine Wave Mid", true, true},
-    {NesVoiceIndex::Kick, "kick", 64, "kick", true, false},  // the spec
+    {NesVoiceIndex::Noise, "noise", 0, "Sine Wave Mid", true, true, 0},
+    {NesVoiceIndex::NoisePeriodic, "noise (periodic)", 0, "Sine Wave Mid", true, true, 0},
+    {NesVoiceIndex::Kick, "kick", 64, "kick", true, false, 0},  // the spec
 };
 
 // ===================== THE LOOKUP =====================

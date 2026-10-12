@@ -89,6 +89,11 @@ struct NesTargetOptions {
   // around. Unchecked, those two events are dropped and the mapped instrument sounds as an ordinary tone —
   // which is the user's *"let it be mapped ... a little noise checkbox beside the instrument they choose"*.
   bool keepNoiseFlag = true;
+  // NES PROGRAM -> THE SEMITONES THE NOTATION IS TRANSPOSED BY, the mapper's transpose column. Empty (the
+  // default) moves nothing, so the FF4 path and every caller that does not use the column convert exactly as
+  // they did before — which is the user's condition: *"default ONLY FOR FF123 PLEASE"*. It is a placement of the
+  // notation, not a retune: the input audition still plays the 2A03 voice at the chip's own pitch.
+  std::map<std::int32_t, int> transpose;
 };
 
 struct NesTargetTally {
@@ -108,6 +113,11 @@ struct NesTargetTally {
   // a positive number says how many `NoiseOn`/`NoiseClock` pairs were dropped because the user unchecked the
   // box on the noise row.
   int noiseFlagsDropped = 0;
+  // NOTES THE TRANSPOSE MOVED, and notes it could not move all the way because the key space ends. Two numbers
+  // rather than one because they are different facts: the first says the column did something, the second says
+  // part of what it asked for was not available (the same distinction `akao_snes_v1.cpp` draws for FF4).
+  int transposedNotes = 0;
+  int transposesClamped = 0;
   int noiseOn = 0;
   int noiseOff = 0;
   int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates

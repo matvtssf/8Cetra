@@ -267,6 +267,11 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
 
     std::int32_t tick = 0;
     int currentOctave = -1;
+    // THE TRACK'S CURRENT NES PROGRAM, which is what the transpose column is keyed by: a transpose belongs to
+    // the VOICE, and a track can change voice (FF1's channels switch duty mid-song), so the value is carried
+    // beside the octave register rather than read once. -1 means no program has been sent yet, and a note
+    // before any program is left where the source put it.
+    int currentProgram = -1;
     // LEGATO, NOT SLUR — AND THE ONE TIME SLUR WAS RIGHT IS RECORDED HERE SO IT IS NOT RE-LEARNED.
     //
     // An earlier round opened every track with `0xCC SlurOn` so a note would sound its whole written
@@ -401,6 +406,22 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
                                  std::to_string(code) + ", key " + std::to_string(carrier) + ")");
           key = carrier;
         }
+        // THE MAPPER'S TRANSPOSE COLUMN, applied to the NOTATION. The user's screenshot settled the defaults
+        // (-12 on pulses 25/50/75, -24 on the triangle, 0 elsewhere) and asked for them "ONLY FOR FF123": an
+        // empty map is this codec's behaviour before the column existed, so the FF4 path is untouched. Keyed by
+        // the NES program the track currently has, because the transpose belongs to the VOICE, and applied
+        // before the octave register is resolved so a transposed line keeps its own `0xA5 Octave` events.
+        if (!options.transpose.empty() && currentProgram >= 0) {
+          const auto want = options.transpose.find(currentProgram);
+          if (want != options.transpose.end() && want->second != 0) {
+            const int moved = key + want->second;
+            // A TRANSPOSE THAT LEAVES THE KEY SPACE IS COUNTED, not silently clamped: 0xA5 Octave and the note
+            // byte's own key field only reach so far, and a partially applied transpose used to look applied.
+            key = std::clamp(moved, 0, 191);
+            if (key != moved) ++tally.transposesClamped;
+            ++tally.transposedNotes;
+          }
+        }
         const int octave = key / 12;
         const int pitchClass = key % 12;
         if (octave != currentOctave) {
@@ -490,6 +511,7 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // then every program is translated: pulse 12.5 to moog, triangle to triS, and so on, per the table in
         // `nes_mapping.h`. An unmapped number keeps the NES number, which is the replace path.
         const int program = std::clamp(event.operand, 0, 127);
+        currentProgram = program;  // the transpose follows the voice, so the note path needs this
         const auto mapped = options.programMap.find(program);
         const int targetProgram = mapped != options.programMap.end() ? mapped->second : program;
         if (mapped != options.programMap.end() && targetProgram != program) ++tally.mappedPrograms;

@@ -681,9 +681,11 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     const std::map<int, akseq::config::InstrumentKind>& snesKinds,
     const ImportPreviewBanks& previewBanks,
     const std::map<int, int>& preferredPrograms,
-    const std::set<int>& noiseFlagRows)
+    const std::set<int>& noiseFlagRows,
+    const std::map<int, int>& preferredTranspose,
+    const std::map<int, int>& inputPrograms)
     : QDialog(parent), banks_(previewBanks), preferredPrograms_(preferredPrograms),
-      noiseFlagRows_(noiseFlagRows) {
+      noiseFlagRows_(noiseFlagRows), preferredTranspose_(preferredTranspose), inputPrograms_(inputPrograms) {
   setWindowTitle(QString::fromStdString(akseq::loc::tr("map.title")));
   // HOW MANY INSTRUMENTS THE CALLER HANDED IN. Zero is a state this modal can be IN and must be able to SAY
   // - a row tooltip that blames each name for a table that was never passed is a wrong diagnosis, and it is
@@ -951,7 +953,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     box->setObjectName(QStringLiteral("mapTransposeBox"));
     box->setButtonSymbols(QAbstractSpinBox::NoButtons);
     box->setRange(-kMaxTranspose, kMaxTranspose);
-    box->setValue(0);
+    // THE ROW'S STARTING TRANSPOSE, when the caller knows one. Empty for the FF4 import — the user's "default
+    // ONLY FOR FF123" — and filled from the NES importer's per-driver table for a NES import.
+    const auto startTranspose = preferredTranspose_.find(snesId);
+    box->setValue(startTranspose != preferredTranspose_.end() ? startTranspose->second : 0);
     box->setKeyboardTracking(false);
     box->setAccelerated(true);
     box->setAlignment(Qt::AlignCenter);
@@ -1233,6 +1238,12 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
     return ff7Programs_[idx];  // -1 is the "no suggestion" placeholder: no chosen program
   };
   int program = snesId;
+  // ...UNLESS THE CALLER SAID WHICH PROGRAM THIS ROW'S SOURCE VOICE IS. The NES mapper's rows are numbered for
+  // the user, while its bank answers (voice, instrument) program numbers, so the row's own id is not a program
+  // there — asking for it played voice 0's neighbourhood, which is the reported "only the 12.5% pulse".
+  if (const auto wanted = inputPrograms_.find(snesId); wanted != inputPrograms_.end()) {
+    program = wanted->second;
+  }
   if (output) {
     const int chosen = selectedOutputProgram();
     if (chosen >= 0) program = chosen;
@@ -1318,17 +1329,11 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
 // bank cannot resolve to a slot with a sample - still prints `peak=0`, which is the difference the check
 // is for.
 void InstrumentMappingDialog::runPreviewDemo() {
-  const auto firstRow = [this]() -> int {
-    if (!inputPlay_.empty()) return inputPlay_.begin()->first;
-    if (!combos_.empty()) return combos_.begin()->first;
-    return -1;
-  };
-  const int id = firstRow();
-  if (id < 0) {
+  if (inputPlay_.empty() && combos_.empty()) {
     std::fprintf(stderr, "map preview: no rows\n");
     return;
   }
-  const auto press = [&](bool output) {
+  const auto press = [&](int id, bool output) {
     const auto& table = output ? outputPlay_ : inputPlay_;
     const auto it = table.find(id);
     if (it == table.end() || it->second == nullptr) {
@@ -1362,10 +1367,24 @@ void InstrumentMappingDialog::runPreviewDemo() {
                  lastPreviewProgram_, lastPreviewKey_, lastPreviewArticulation_,
                  lastPreviewName_.toUtf8().constData());
   };
-  press(false);
-  stopPreview();
-  press(true);
-  stopPreview();
+
+  // EVERY INPUT ROW, NOT JUST THE FIRST. The user: *"the preview player for the input sounds are only playing
+  // the 12.5% pulse and nothing else"* — a defect a first-row-only demo CANNOT see, because the first row was
+  // the one row that happened to be right. Walking the whole column and printing the articulation each button
+  // rendered is what turns "it plays something" into "it plays THIS row's voice": before this change every line
+  // below read `name='pulse12'`, whatever the row said.
+  for (const auto& [rowId, button] : inputPlay_) {
+    if (button == nullptr) continue;
+    press(rowId, false);
+    stopPreview();
+  }
+  // ...and the output column once, on the first row that has one, which is what this always did.
+  const int outputRow = !outputPlay_.empty() ? outputPlay_.begin()->first
+                                             : (!combos_.empty() ? combos_.begin()->first : -1);
+  if (outputRow >= 0) {
+    press(outputRow, true);
+    stopPreview();
+  }
 }
 
 void InstrumentMappingDialog::stopPreview() {

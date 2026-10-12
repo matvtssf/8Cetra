@@ -302,7 +302,18 @@ class InstrumentMappingDialog : public QDialog {
       // THE ROWS THAT GET A "NOISE" CHECKBOX beside the instrument, checked. The NES noise channel's row is
       // the one caller today: the user's *"you can put a little noise checkbox beside the instrument they
       // choose and keep it enabled"*.
-      const std::set<int>& noiseFlagRows = {});
+      const std::set<int>& noiseFlagRows = {},
+      // THE TRANSPOSE EACH ROW STARTS ON, in semitones. Defaulted empty, so every existing caller — the FF4
+      // import — keeps starting at 0: the user's *"default ONLY FOR FF123 PLEASE"*. The NES importer fills it
+      // from its per-output-driver table (-12 on pulses 25/50/75, -24 on the triangle, 0 elsewhere).
+      const std::map<int, int>& preferredTranspose = {},
+      // WHICH PROGRAM THE INPUT AUDITION SHOULD ASK FOR, per input id, when the id is NOT the source bank's
+      // program number. The NES mapper's rows are numbered 0..7 for the user's benefit, but the 2A03 bank's
+      // program space is (voice, instrument) — so without this the input column asked for programs 0..7, which
+      // all live inside voice 0, and every row auditioned the 12.5% pulse. That is the user's *"the preview
+      // player for the input sounds are only playing the 12.5% pulse and nothing else"*. Defaulted empty, so
+      // the FF4 path is unchanged: there the id IS the sample id the bank answers.
+      const std::map<int, int>& inputPrograms = {});
 
   // Stops any preview that is still sounding. The engine holds a device stream, so it must not outlive the
   // dialog, and a modal that is accepted with a button still playing would leave the sample running.
@@ -356,6 +367,11 @@ class InstrumentMappingDialog : public QDialog {
   // THE CALLER'S OWN ANSWER, per input id, which the constructor takes and `collectResult` never touches: a
   // row that has one starts on it and is not marked as a name match, because it is not one.
   std::map<int, int> preferredPrograms_;
+  // THE TRANSPOSE EACH ROW STARTS ON, by input id. Read when the row's box is built, and never written back.
+  std::map<int, int> preferredTranspose_;
+  // THE PROGRAM THE INPUT COLUMN ASKS ITS BANK FOR, by input id, when that is not simply the id. See the
+  // constructor's comment: this is what makes a NES mapper row audition its own 2A03 voice.
+  std::map<int, int> inputPrograms_;
   // THE "NOISE" CHECKBOXES, by input id — only the rows the caller named in `noiseFlagRows`. Read back in the
   // same pass as the mapping and the transpose, so the three cannot disagree about one row.
   std::map<int, QCheckBox*> noiseBoxes_;
