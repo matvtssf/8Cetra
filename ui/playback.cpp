@@ -1,6 +1,7 @@
 #include "playback.h"
 
 #include "akseq/audio/audio_output.h"
+#include "akseq/base/debug_env.h"  // debugEnv: the gated ring-out check
 #include "akseq/chip/spu_adsr.h"
 #include "akseq/codec/nes/nes_to_akao.h"  // spuNoiseClockFor: the clock the audition's noise flag carries
 #include "akseq/edit/effect_lanes.h"
@@ -30,6 +31,9 @@ constexpr std::size_t kAuditionFrames = kSampleRate * 8;
 // own release has already happened and what the user hears from there is the reverb decaying).
 constexpr int kRingOutReleaseTicks = 48;
 constexpr std::size_t kRingOutTailStartFrames = kSampleRate;
+// HOW LONG THE NOTE TAKES TO RELEASE INTO THE TAIL — a real key-off, not a step: the user's complaint was that a
+// stop "hard kill[s] the volume so you don't let the reverb ring out", and it was the step, not the tail.
+constexpr std::size_t kReleaseCrossfadeFrames = kSampleRate / 8;  // 125 ms
 
 // Called on the device thread. No allocation, no locking, no I/O (NFR-1), and exactly
 // `frames * 2` samples written every time — a short write is a dropout, because the device has
@@ -483,9 +487,46 @@ void Playback::stopAudition() {
   // a user hits stop"* — and the release fade below is what used to delete it (a 1/8 s ramp, then the buffer is
   // truncated at that point, so there was nothing left to ring).
   if (auditionReverb_ > 0 && auditionRingOutPcm_.size() / 2 > kRingOutTailStartFrames) {
-    auditionPcm_ = std::move(auditionRingOutPcm_);
+    // A CROSSFADE, NOT A JUMP. Handing the slot straight over to the ring-out buffer was a STEP from a loud
+    // sustained note to a quiet decaying tail — the user heard exactly that: *"it's when you stop you hard kill
+    // the volume so you don't let the reverb ring out"* — and it stayed a step however much tail followed it.
+    // So the note is released over `kReleaseCrossfadeFrames` while the tail rises underneath it, which is what a
+    // real key-off does.
+    const std::size_t noteFrames = available - pos;
+    const std::size_t tailFrames = auditionRingOutPcm_.size() / 2 - kRingOutTailStartFrames;
+    const std::size_t fade = std::min({noteFrames, tailFrames, kReleaseCrossfadeFrames});
+    std::vector<std::int16_t> joined((fade + tailFrames) * 2, 0);
+    for (std::size_t i = 0; i < fade; ++i) {
+      const double g = static_cast<double>(i) / static_cast<double>(fade);  // 0 -> note, 1 -> tail
+      for (int ch = 0; ch < 2; ++ch) {
+        const double note = static_cast<double>(auditionPcm_[(pos + i) * 2 + ch]) * (1.0 - g);
+        const double tail =
+            static_cast<double>(auditionRingOutPcm_[(kRingOutTailStartFrames + i) * 2 + ch]) * g;
+        joined[i * 2 + ch] = static_cast<std::int16_t>(std::clamp(note + tail, -32768.0, 32767.0));
+      }
+    }
+    for (std::size_t i = fade; i < fade + tailFrames; ++i) {
+      for (int ch = 0; ch < 2; ++ch) {
+        joined[i * 2 + ch] = auditionRingOutPcm_[(kRingOutTailStartFrames + (i - fade)) * 2 + ch];
+      }
+    }
+    // THE JOIN'S BIGGEST SAMPLE STEP, gated: the number that says whether this is a crossfade or a cut. A hard
+    // handover's first frame differs from the last frame of the note by the note's own amplitude; a crossfaded
+    // one stays close to the waveform's own step.
+    if (akseq::base::debugEnv("AKSEQ_AUDITION_FLAG_CHECK")) {
+      int biggestStep = 0;
+      for (std::size_t i = 1; i < joined.size() / 2; ++i) {
+        biggestStep = std::max(biggestStep, std::abs(static_cast<int>(joined[i * 2]) -
+                                                     static_cast<int>(joined[(i - 1) * 2])));
+      }
+      std::fprintf(stderr,
+                   "audition ring-out: crossfade %zu frames, tail %zu frames, biggest sample step at the join "
+                   "= %d (hard cut would be the note's own amplitude)\n",
+                   fade, tailFrames, biggestStep);
+    }
+    auditionPcm_ = std::move(joined);
     auditionRingOutPcm_.clear();
-    auditionPos_ = kRingOutTailStartFrames;
+    auditionPos_ = 0;
     ++auditionRingOuts_;
     return;  // still active: the tail plays out
   }

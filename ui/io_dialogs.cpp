@@ -26,6 +26,8 @@
 #include "akseq/psf/psf_file.h"
 #include "akseq/sf2/sf2_export.h"
 
+#include <chrono>
+#include <thread>
 #include <QByteArray>
 #include <QCheckBox>  // the mapper's "noise" checkbox on the source's noise row
 #include <QComboBox>
@@ -1446,13 +1448,20 @@ void InstrumentMappingDialog::runPreviewDemo() {
   // sounds?"* and *"we also need to make the noise play when the preview plays if their noise checkboxes are
   // enabled"* — and both are claims about AUDIO, so each is A/B'd here through the real buttons rather than
   // asserted: the same row, pressed twice, with the flag on and off, printing what each rendered.
-  const auto pressPeak = [&](int id, bool output) {
+  const auto pressPeak = [&](int id, bool output, int holdMillis = 0) {
     const auto& table = output ? outputPlay_ : inputPlay_;
     const auto it = table.find(id);
     if (it == table.end() || it->second == nullptr) return -1;
     stopPreview();
     const int before = previewPeak_;
     startPreview(id, output, it->second);
+    // THE USER LISTENS BEFORE STOPPING, and this demo did not: it pressed and stopped microseconds later, which
+    // is the one difference between its measurement and the report that a stop hard-kills the reverb. Holding
+    // here lets the device advance the audition's cursor exactly as a real stop would find it, so a handover
+    // that only works at cursor 0 is caught. Blocking the UI thread is acceptable in a gated check.
+    if (holdMillis > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(holdMillis));
+    }
     stopPreview();
     return previewPeak_ == before && previewCount_ == 0 ? -2 : previewPeak_;
   };
@@ -1485,7 +1494,8 @@ void InstrumentMappingDialog::runPreviewDemo() {
     const int presetTwo = reverbBox_->findData(2);
     const int noneIndex = reverbBox_->findData(0);
     reverbBox_->setCurrentIndex(presetTwo >= 0 ? presetTwo : 0);
-    const int withReverb = pressPeak(outputRow, true);
+    // HELD FOR A SECOND, like a user listening before they stop: see `pressPeak`'s comment.
+    const int withReverb = pressPeak(outputRow, true, 1000);
     const long long tailWithReverb = playback_ != nullptr ? playback_->auditionTailEnergy() : 0;
     const int ringOuts = playback_ != nullptr ? playback_->auditionRingOuts() : 0;
     reverbBox_->setCurrentIndex(noneIndex >= 0 ? noneIndex : 0);
