@@ -2345,6 +2345,13 @@ void MainWindow::buildUi() {
   // window is small — a tab strip that cannot be seen is indistinguishable from no rack, and the tabs are
   // where the per-effect pages live.
   rack_->setMinimumHeight(74);
+  // ...AND THE ARRANGEMENT GETS THE SAME TREATMENT, WHICH IT WAS MISSING. The rack had a floor and the
+  // track list did not, so a stored divider at `kMinDividerPercent` left the arrangement 80 px tall on a
+  // 1600-px window — its header and no rows. The user, on exactly that screenshot: "the divider is too high
+  // so you can't see the track list." The floor matters more here than at the rack: the arrangement is
+  // where instrument names are read, and `setCollapsible(0, false)` stops a drag from reproducing it.
+  arrangement_->setMinimumHeight(akseq::config::kMinArrangementHeightPx);
+  verticalSplit_->setCollapsible(0, false);
 
   // THE ONE POSITION INDICATOR, over the whole editor. Created after the splitter and the rack so it can be
   // told about both, and parented to the host rather than to the splitter: a splitter child clips to its own
@@ -7735,9 +7742,13 @@ std::filesystem::path MainWindow::activeSettingsPath() {
 void MainWindow::applyStoredDivider() {
   if (verticalSplit_ == nullptr || verticalSplit_->height() <= 50) return;
   const int total = verticalSplit_->height();
-  const int top = total * std::clamp(storedDividerPercent_,
-                                     akseq::config::kMinDividerPercent,
-                                     akseq::config::kMaxDividerPercent) / 100;
+  // THE FLOOR IS PIXELS, NOT A SHARE: a stored 5% is a legal percentage and an invisible track list. This is
+  // the belt to `setMinimumHeight`'s braces — the widget's own minimum can be overruled by an explicit
+  // `setSizes`, and this is the call that hands the splitter its numbers.
+  const int top = std::max(akseq::config::kMinArrangementHeightPx,
+                           total * std::clamp(storedDividerPercent_,
+                                              akseq::config::kMinDividerPercent,
+                                              akseq::config::kMaxDividerPercent) / 100);
   const int bottom = total * std::clamp(storedDividerPercentRack_,
                                         akseq::config::kMinDividerPercent,
                                         akseq::config::kMaxDividerPercent) / 100;

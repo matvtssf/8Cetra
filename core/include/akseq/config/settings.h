@@ -151,6 +151,18 @@ inline constexpr int kMaxZoom = 800;
 inline constexpr int kMinDividerPercent = 5;
 inline constexpr int kMaxDividerPercent = 95;
 
+// THE ARRANGEMENT'S FLOOR, IN PIXELS — A PERCENTAGE ALONE CANNOT HOLD THE TRACK LIST ON SCREEN.
+//
+// The user, on a screenshot of the Sequencer view: *"the divider is too high so you can't see the track
+// list."* `kMinDividerPercent` is 5, and 5% of a 1600-px window is 80 px, which is the arrangement's header
+// and no rows: the pane that names every track was legal to squeeze out of existence. The rack two panes
+// below already had a pixel floor for the same reason ("a tab strip that cannot be seen is indistinguishable
+// from no rack"); the arrangement now has one too, and it is expressed in pixels because a share is exactly
+// what failed. Four rows plus the header is enough to read the instrument names, which is what the pane is
+// for. `applyStoredDivider` enforces it against whatever is stored, and the splitter is made
+// non-collapsible so a drag cannot do it either.
+inline constexpr int kMinArrangementHeightPx = 132;
+
 // IS A REMEMBERED RECTANGLE STILL REACHABLE? A FREE FUNCTION, because it reads nothing from a `Settings` and
 // a caller restoring geometry has no instance to call it on. Pure geometry, so it is testable without a window
 // — and it is the fail-safe for "someone tries to open the app on a monitor that no longer exists".
