@@ -2768,6 +2768,53 @@ for it is in place: `tools/ff5tempo` prints the per-song operand, and `measure_l
 16-bit size field, not the tempo: the converted sequence needs 94,492 / 100,637 / 140,067 / 160,726
 bytes against a 65,535 maximum. Their extent/runaway cause is §7.3f's, and it is untouched here.
 
+### 7.3h THE MAPPING MODAL AND REPLACE SOUNDBANK, measured against FF4's path
+
+The user's second blocker is the mapping modal: an FF5 import raises it, and the FF5 choice has to be
+usable. Measured by comparing the two import functions side by side and by driving the replaced path
+through the shipped binary.
+
+**[V] The FF5 modal is structurally FF4's, and both choices are present.** Photographed from the real
+call (`akseq-qt --rom ... --snes-song 0 --shot-dialog map`): four rows on "Ahead on our Way" named
+`#32 oboe`, `#35 ebass`, `#38 kick`, `#41 crash`, a transposition column, FF7 output suggestions, the
+two audition columns, and **Replace Soundbank / Cancel / Apply Mapping** with Replace Soundbank as the
+default. So "map the samples or replace the bank" is the same question FF4 asks, not an FF5-only step.
+
+**[V] REPLACE SOUNDBANK WAS ONLY HALF-WIRED, and this is the defect that mattered.** The FF5 bank's
+program map is keyed by the cartridge's own sample slot (`bank.programMap[slot]`, slot = the `$EA`
+operand), so with the bank replaced the sequence MUST carry that slot. The converter's switch for it is
+`Ff5ConvertOptions::useSampleIdsAsPrograms`, and **nothing set it** — the FF5 import read the modal's
+`replaceSoundbank` and then converted as if mapping had been chosen. Measured on "Ahead on our Way"
+with slot 32 mapped to FF7 program 47:
+
+```
+  useSampleIdsAsPrograms=false -> 10 ProgramChange(s); 1 carries program 47, 0 carry slot 32
+  useSampleIdsAsPrograms=true  -> 10 ProgramChange(s); 0 carry program 47, 1 carries slot 32
+```
+
+The first line is what shipped: the FF5 bank was asked for program 47, has no entry for it, and
+`articulationForProgram` falls back to `program % articulationCount` — a sample several slots away.
+That is the same cross-wire docs/24 records for FF4 ("a guitar that should be a timpani"), and it is
+why "replace the soundbank and just have FF5 music playing in FF7's driver" could not sound right.
+`ui/shell.cpp` now sets `opts.useSampleIdsAsPrograms = replaceSnesBank_`, mirroring
+`opts.replaceSoundbank = replaceSnesBank_` in the FF4 path.
+
+**[V] The modal's row NAMES were read from another song's slot map on the `.spc` route.** The names
+come from `kFf5SlotMap[song][program]`, and the song was taken from `activeSnesSongIndex_`, falling back
+to 0. That index is set by `openSnesSong`, so the ROM route is right — but the Open modal's `.spc`
+route runs the same `openSpcBytes` with that index **stale** (the previous ROM song, or -1), so an
+independently opened snapshot was labelled out of song 0's slots. The ordinal is now derived from the
+decoded song's own title (the identity the slot map was recorded against) and the active index is used
+only after it has been checked to be the same song.
+
+**[V] NOT every song asks the mapping question, and that is correct rather than a defect.** The modal's
+rows are the programs the sequence SELECTS (`$EA` operands), so a song that selects none raises no
+modal. Measured: **119 "The Fierce Battle"** and **218 "The Silent Beyond"** carry zero `$EA` events,
+while 101 "Ahead on our Way" carries 10 and 107 "The Battle" carries 98. `buildFf5MappingSource`
+already documents the "The Fierce Battle yields ZERO `$EA` operands" case and lists the song's loaded
+slots instead. **A song with no `$EA` still converts** — asserted in `tests/ff5_convert.cpp`, so
+"no modal" cannot quietly become "no sequence".
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in

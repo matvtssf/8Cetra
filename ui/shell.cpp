@@ -6758,7 +6758,37 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
         at = keyEnd;
       }
     }
-    const int slotMapSong = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
+    // WHICH SONG'S SLOT MAP, and the answer must come from the IMAGE rather than from the last song
+    // this window happened to import.
+    //
+    // `activeSnesSongIndex_` is set by `openSnesSong`, so on the ROM route it is right. On the Open
+    // modal's `.spc` route -- the same `openSpcBytes` -- it is STALE: it still holds the index of the
+    // previous FF5 ROM song, or -1 when nothing has been imported, and the expression that stood here
+    // (`activeSnesSongIndex_ >= 0 ? ... : 0`) then named every row of an independently opened snapshot
+    // out of SONG 0's slot map. The modal's names are the thing a user maps by, so naming them from
+    // another song's slots is worse than leaving them unnamed: it is a wrong answer that looks right.
+    //
+    // The ordinal is derived from the decoded song's own TITLE, which is the identity the slot map was
+    // recorded against (`make_ff5_slot_map.py` walks the same sorted list), and the active index is
+    // trusted only after it has been checked to be the same song.
+    int slotMapSong = -1;
+    const std::string want = song.title;
+    if (activeSnesSongIndex_ >= 0 &&
+        static_cast<std::size_t>(activeSnesSongIndex_) < akseq::codec::snes::kFf5RomSongs.size() &&
+        std::string(akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(activeSnesSongIndex_)]
+                        .title) == want) {
+      slotMapSong = activeSnesSongIndex_;
+    } else {
+      for (std::size_t i = 0; i < akseq::codec::snes::kFf5RomSongs.size(); ++i) {
+        if (std::string(akseq::codec::snes::kFf5RomSongs[i].title) == want) {
+          slotMapSong = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    // A song with no row in the recorded slot map leaves `slotMapSong` at -1, so its rows stay
+    // UNNAMED -- which the modal already renders as a placeholder. Nothing is guessed and nothing is
+    // borrowed from another song.
     for (const auto program : mappingSource.sourcePrograms) {
       if (program < 0 || program >= 42) continue;
       if (slotMapSong < 0 || slotMapSong >= akseq::codec::snes::kFf5SlotMapRows) continue;
@@ -6823,6 +6853,23 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   opts.instrumentMapping = rememberedSnesMapping_;
   opts.instrumentTransposeSemitones = rememberedSnesTranspose_;
   opts.convertSwellsToExpressionFade = true;
+  // ---- THE BANK CHOICE HAS TO REACH THE CONVERTER, NOT ONLY THE PLAYER -----------------------------
+  //
+  // THE FF4 PATH'S DEFECT, REPEATED FOR FF5 AND FOUND BY READING THE TWO SIDE BY SIDE. `openSnesSong`
+  // sets `opts.replaceSoundbank = replaceSnesBank_`, and v1's converter documents why: with the FF4
+  // bank playing, a sequence that still carries FF7 PROGRAM NUMBERS has `articulationForProgram` find
+  // no entry, fall back to `program % 22`, and sound a sample several slots away. The converter's own
+  // `useSampleIdsAsPrograms` is this driver's switch for exactly that, and NOTHING SET IT -- so
+  // "Replace Soundbank" for FF5 loaded the cartridge's samples and then addressed them with FF7
+  // program numbers. That is the reported "replace the soundbank and just have FF5 music playing in
+  // FF7's driver", and only half of it was wired.
+  //
+  // One switch, two meanings, and they are the same decision: pressing Replace Soundbank means the
+  // sequence must name the FF5 SAMPLE ID, because that is what the FF5 bank's program map is keyed by
+  // (`bank.programMap[slot] = articulation`, and the slot IS the operand). Choosing mapping instead
+  // leaves it false, so the mapped FF7 program goes out and the FF7 bank plays it -- which is what
+  // "map to an FF7 instrument" means.
+  opts.useSampleIdsAsPrograms = replaceSnesBank_;
   // FF5's echo is boot configuration rather than a per-song table: its delay measures 80 ms in all 57
   // templates and its FIR set is 0 in all 56 non-silent ones (docs/44 section 5.2), so the converter
   // picks the preset from the snapshot's own DSP echo registers. 7 is the same default the FF4 path
@@ -7907,7 +7954,8 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   }
 
   std::snprintf(buf, sizeof(buf), "snes import: soundbank %s",
-                replaceSnesBank_ ? "REPLACED with the FF4 bank" : "left as the FF7 bank");
+                replaceSnesBank_ ? "REPLACED with the source game's own bank"
+                                 : "left as the FF7 bank");
   out.push_back(buf);
   // WHAT IS ACTUALLY LOADED, not what was asked for. The user reported that the MAPPED path was
   // playing FF4 samples, so the flag alone is not evidence - this reads the bank the Player really
@@ -7939,8 +7987,10 @@ std::vector<std::string> MainWindow::snesImportReport() const {
       programs += " t" + std::to_string(t) + "=" + (first < 0 ? "?" : std::to_string(first));
     }
     out.push_back("snes import: first program per track:" + programs +
-                  (replaceSnesBank_ ? " (the FF4 bank is loaded, so these must be FF4 sample ids)"
-                                    : " (the FF7 bank is loaded, so these are FF7 programs)"));
+                  (replaceSnesBank_
+                       ? (" (the " + std::string(driverId_ == "ff5" ? "FF5" : "FF4") +
+                          " bank is loaded, so these must be that game's own sample ids)")
+                       : " (the FF7 bank is loaded, so these are FF7 programs)"));
   }
   // ---- THE REVERB CUES, WHICH THE USER SAID WERE NOT TURNING ON ------------------------------------
   //

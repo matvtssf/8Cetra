@@ -38,10 +38,13 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -95,6 +98,7 @@ int main() {
   }
 
   using namespace akseq::codec::snes;
+
 
   std::printf("=== the converter preserves the tick timeline exactly ===\n");
   int songsChecked = 0;
@@ -304,6 +308,150 @@ int main() {
             std::printf("  NOTE  this fixture decodes no $E2/$E3, so the echo-drop diagnostic is not "
                         "owed (skipped, not passed)\n");
           }
+        }
+      }
+    }
+  }
+
+  // --- REPLACE SOUNDBANK MUST CHANGE WHAT A PROGRAMCHANGE MEANS --------------------------------------
+  //
+  // THE FF4 PATH'S DEFECT, WHICH THE FF5 PATH ALSO HAD. Pressing "Replace Soundbank" loads the source
+  // game's own bank, and a bank's `programMap` is keyed by that game's OWN ids (`bank.programMap[slot]`,
+  // where the slot IS the `$EA` operand). So the sequence must carry the FF5 SAMPLE SLOT. If it instead
+  // carries the FF7 program the mapping chose, the FF5 bank finds no entry for that number and falls back
+  // to `program % articulationCount` -- a sample several slots away, which sounds like a wrong instrument
+  // rather than like a missing bank. `openSnesSong` sets v1's `replaceSoundbank` for exactly this reason;
+  // the FF5 import set `useSampleIdsAsPrograms` NOWHERE, so its Replace Soundbank button loaded the
+  // cartridge's own samples and then addressed them with FF7 program numbers.
+  //
+  // MEASURED, on 101 "Ahead on our Way" with slot 32 mapped to FF7 program 47 (which the FF5 bank cannot
+  // serve), before the fix:
+  //     useSampleIds=false -> 10 ProgramChange(s); 1 carries program 47, 0 carry slot 32
+  //     useSampleIds=true  -> 10 ProgramChange(s); 0 carry program 47, 1 carries slot 32
+  //
+  // The assertions are on the EMITTED bytes rather than on the flag, because the operand the sequence
+  // actually sends is what the bank resolves; a caller that set the option and then emitted through some
+  // other path would pass a flag-only check.
+  std::printf("\n=== replace-soundbank emits the sample slot; mapping emits the mapped program ===\n");
+  {
+    bool fixtureOk = false;
+    const std::vector<std::uint8_t> bankBytes =
+        readFile(dir + "/101 Ahead on our Way.spc", &fixtureOk);
+    if (!fixtureOk) {
+      std::printf("  (skipping: 101 Ahead on our Way.spc is not present)\n");
+    } else {
+      const auto bankSong = decodeFf5SpcSong(bankBytes);
+      if (!bankSong.ok()) {
+        check(false, std::string("101 decodes for the replace-bank check: ") + bankSong.error.detail);
+      } else {
+        // The slots this song's sequence selects, so the assertions are about real operands.
+        std::vector<int> slots;
+        for (const auto& t : bankSong->tracks) {
+          for (const auto& ev : t.events) {
+            if (ev.opcode == 0xEA && ev.operandBytes >= 1) slots.push_back(ev.raw[0]);
+          }
+        }
+        const bool haveSlots = !slots.empty();
+        check(haveSlots, "the fixture selects at least one program (counted " +
+                             std::to_string(slots.size()) + ")");
+        if (!haveSlots) {
+          std::printf("  NOTE  this fixture cannot exercise the decision without a $EA, so the "
+                      "replace-bank assertions below are SKIPPED rather than passed\n");
+        } else {
+          const int slot = slots.front();
+          const int mappedTo = 47;  // an FF7 program the FF5 bank has no entry for
+
+          // Every 0xA1 (FF7 ProgramChange) operand the sequence emits, for one option set. 128 is the
+          // encoder's end marker rather than a program, so it is filtered rather than counted.
+          const auto emittedPrograms = [&bankSong, slot, mappedTo](bool sampleSlot, bool remap) {
+            Ff5ConvertOptions opts{};
+            opts.useSampleIdsAsPrograms = sampleSlot;
+            if (remap) opts.instrumentMapping[slot] = mappedTo;
+            std::vector<int> out;
+            const auto conv = convertFf5SongToFf7(*bankSong, opts);
+            if (!conv.ok()) return out;
+            for (const auto& t : conv->tracks) {
+              for (const auto& ev : t.events) {
+                if (ev.opcode == 0xA1 && ev.operandBytes >= 1 && ev.raw[0] != 128) {
+                  out.push_back(ev.raw[0]);
+                }
+              }
+            }
+            return out;
+          };
+          const auto countOf = [](const std::vector<int>& v, int want) {
+            int n = 0;
+            for (const int x : v) {
+              if (x == want) ++n;
+            }
+            return n;
+          };
+
+          // 1. REPLACE SOUNDBANK: every emitted program is one of the song's own slots, and the mapping
+          //    is NOT applied -- the sequence must name the sample, because that is what the FF5 bank's
+          //    program map is keyed by.
+          const std::vector<int> asSlots = emittedPrograms(true, true);
+          check(!asSlots.empty(), "the replace-bank conversion emits ProgramChange events");
+          int stray = 0;
+          for (const int p : asSlots) {
+            bool found = false;
+            for (const int s : slots) {
+              if (s == p) {
+                found = true;
+                break;
+              }
+            }
+            if (!found) ++stray;
+          }
+          check(stray == 0, "every emitted program is one of the song's own slots (stray: " +
+                                std::to_string(stray) + ")");
+          check(countOf(asSlots, mappedTo) == 0,
+                "the mapping is NOT applied when the bank is replaced (program " +
+                    std::to_string(mappedTo) + " must not appear)");
+
+          // 2. APPLY MAPPING: the mapped FF7 program reaches the sequence, and the slot it replaced does
+          //    not -- so the two buttons are genuinely different rather than the flag being ignored in
+          //    both directions. Without this half, a converter that always emitted the slot would pass.
+          const std::vector<int> asMapped = emittedPrograms(false, true);
+          check(!asMapped.empty(), "the mapping conversion emits ProgramChange events");
+          check(countOf(asMapped, mappedTo) > 0,
+                "the mapped program reaches the sequence when the bank is NOT replaced (slot " +
+                    std::to_string(slot) + " -> program " + std::to_string(mappedTo) + ", " +
+                    std::to_string(countOf(asMapped, mappedTo)) + " time(s))");
+        }
+      }
+    }
+  }
+
+  // A SONG THAT SELECTS NO PROGRAM AT ALL, which is a real shape rather than a curiosity: 119 "The
+  // Fierce Battle" and 218 "The Silent Beyond" carry no `$EA` (measured), so they emit NO ProgramChange
+  // and a bank is only ever addressed through the driver's own default. The mapping modal's rows come
+  // from these operands, so for such a song there is nothing to map -- and this asserts the conversion
+  // still produces a playable sequence rather than an empty one.
+  std::printf("\n=== a song with no $EA still converts \n");
+  {
+    bool fixtureOk = false;
+    const std::vector<std::uint8_t> bytes =
+        readFile(dir + "/119 The Fierce Battle.spc", &fixtureOk);
+    if (!fixtureOk) {
+      std::printf("  (skipping: 119 The Fierce Battle.spc is not present)\n");
+    } else {
+      const auto song = decodeFf5SpcSong(bytes);
+      if (!song.ok()) {
+        check(false, std::string("119 decodes: ") + song.error.detail);
+      } else {
+        int ea = 0;
+        for (const auto& t : song->tracks) {
+          for (const auto& ev : t.events) {
+            if (ev.opcode == 0xEA && ev.operandBytes >= 1) ++ea;
+          }
+        }
+        check(ea == 0, "119 selects no program (counted " + std::to_string(ea) + ")");
+        const auto conv = convertFf5SongToFf7(*song, {});
+        check(conv.ok(), conv.ok() ? "it still converts to a playable sequence"
+                                   : "it converts: " + conv.error.detail);
+        if (conv.ok()) {
+          check(!conv->tracks.empty(), "the converted sequence has tracks");
         }
       }
     }
