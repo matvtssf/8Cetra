@@ -1027,10 +1027,34 @@ before the first `0xA9`**, or the fade runs from the wrong place.
 ### 5.4 The effect census — which effects FF5 actually uses
 
 **[V] Corrected after the header fix of §2.4.** The first census ran on the wrong pointer array and its
-counts were void; the corrected walk gives **45 of 63 songs all-clean (up from 24)**, 324 tracks OK, 104
-LOOPING, and **108 FAILED of 536** — real desyncs, caused by an operand-width or semantic gap in the walk's
-table rather than by pointer arithmetic. Failed tracks are excluded from the totals **and every one is
-listed**; nothing is silently dropped.
+counts were void; the corrected walk gives **45 of the 63 songs that had any walkable track, with four
+further songs failing on all eight** — 111 Tenderness in the Air, 131 My Home Sweet Home, 209 Waltz Suomi
+and 222 The Prelude. The arithmetic closes: 45 + 18 + 4 = **67 songs**, and 324 OK + 104 LOOPING + 108
+FAILED = **536 tracks = 67 × 8**. `ff6FierceBattle_ff5.spc` is excluded.
+
+**[V] All 108 failures share one cause — `desync: static $ADDR`.** The walk fails a track when it enters an
+address that is byte-identical across all 68 snapshots, i.e. when it walks into the driver's static region.
+That is a single, sound desync detector rather than a mixed bag of error conditions.
+
+**[V] The static/varying split is double-sourced.** The census reports `static_addresses: 22864`, and the
+verification task's independently written ground-truth harness measured **22,864 ARAM bytes identical across
+all 68 files** by a completely different method. Two independent measurements, same number.
+
+> **[?] THE EFFECT TOTALS BELOW ARE PROVISIONAL, and the reason is stated rather than buried.** Each opcode
+> entry carries `occurrences`, `occurrences_song_owned` and `occurrences_shared`, and those sum exactly
+> (12,339 / 12,339 / 0). But **there is no field separating the bytes consumed by failed tracks from clean
+> ones**, so whether the 108 failed tracks' bytes are *inside* the 12,339 cannot be determined from the
+> artefact. If they are included, every effect count is inflated by precisely the bytes the walk is known to
+> be reading at the wrong alignment. **A `occurrences_walk_clean` field would make this checkable, and
+> re-running the walk with the relative jump base applied (§4.1) may change the failure count and therefore
+> the totals.** Until then these are counts, not measurements — and that distinction is the whole point of
+> this document.
+
+**[V] And `occurrences_shared` summing to 0 is itself evidence.** The walk carves out an exception for the
+shared phrase bank but the exception never fires — nothing is ever attributed to the bank. That is a second,
+independent route to the conclusion that no track reaches the phrase, and it is consistent with the
+relative-operand bug being the cause of the unreachability *and* of the failed walks: **one bug, two
+symptoms.**
 
 | effect | occurrences / songs | | effect | occurrences / songs |
 |---|---|---|---|---|
@@ -1039,9 +1063,9 @@ listed**; nothing is silently dropped.
 | `$D2` volume | 1391 / 42 | | `$EA` prog change | 734 / 36 |
 | `$F1` loop end | 1352 / 56 | | `$E4` octave | 724 / 57 |
 
-**Rarest observed:** `$E7` 1/1, `$F7` 1/1, `$F8` 2/2, `$E8` 3/2, `$D8` vibrato-off 4/3, `$F9` 6/5.
-**Tremolo is real but rare — `$D9` 14 occurrences in 5 songs** — so the user's uncertainty about tremolo was
-well founded.
+*Provisional, per the caveat above.* **Rarest observed:** `$E7` 1/1, `$F7` 1/1, `$F8` 2/2, `$E8` 3/2,
+`$D8` vibrato-off 4/3, `$F9` 6/5. **Tremolo is real but rare — `$D9` 14 occurrences in 5 songs** — so the
+user's uncertainty about tremolo was well founded.
 
 **[V] The echo commands are almost never used per-track: `$F5` EchoVolume never occurs in any song (0), and
 `$F6` EchoVolumeFade never occurs (0).** `$F7` EchoFeedbackFIR occurs **once, in one song**. That is
@@ -1051,15 +1075,16 @@ per track"** for the FF5 soundtrack, and it is why §5.2's template table is bui
 captured echo registers rather than from sequence events.
 
 **[V] Portamento is rare, as the user suspected:** `$D6` appears 563 times but in only **13 of 67 songs**.
-The user's memory of "a couple of times in the 'what' song" is directionally right.
 
 **[?] A warning about the walk's remaining 108 failures, and a failed "improvement" worth recording.** An
 attempt to decode *through* the static driver region — so that tracks ending in a shared phrase could
 complete — reached 10,790 static addresses spanning `$001C`–`$FA0A`, i.e. it decoded roughly 22 KB of driver
 **machine code as notes** and "observed" `$F5`/`$F6`/`$F7` purely out of code bytes. A zero-failure result
-was an artefact of removing the walk's only falsifier. The attempt was abandoned and the strict walk kept;
-the next step is to diff the walk's operand widths against the authoritative table at `$1887` and run one
-failing track through the interpreter.
+was an artefact of removing the walk's only falsifier. The attempt was abandoned and the strict walk kept.
+**A separate hypothesis — that the failures would be dominated by tracks containing a relative `$FA` — was
+tested and refuted: only 12 of the 108 failures have `$FA` anywhere in their consumed bytes, and none has
+`$F9` without `$FA`.** That is a correlation rather than a cause, since a raw byte search cannot tell an
+opcode from an operand; the causal test is to re-walk with the base applied.
 
 ---
 
