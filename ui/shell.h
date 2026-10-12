@@ -466,7 +466,12 @@ class MainWindow : public QMainWindow {
   // untested seam the SNES entry points above exist to close. `openNesRomForCheck` runs the SAME
   // pieces a click runs — identify the image by its driver's own tables, decode the song, synthesize
   // the voice bank, hand both to the player — and returns the outcome instead of a status message.
-  bool openNesRomForCheck(const std::filesystem::path& romPath, int songIndex, QString* error);
+  // `askAboutMapping` IS THE ORDER OF THE TWO MODALS. The user: *"the mapping pops up AFTER the song list is
+  // displayed, it should be the other way around"* — the ROM is opened by importing its first song so
+  // something is playing, and that import was raising the mapper for a song the user had not chosen yet, while
+  // the picker came afterwards. Opening a ROM therefore asks NOTHING, and the picker's own choice asks.
+  bool openNesRomForCheck(const std::filesystem::path& romPath, int songIndex, QString* error,
+                          bool askAboutMapping = true);
   // How many songs the open NES image holds, and which driver id it identified as ("ff1"/"ff2"/"ff3").
   [[nodiscard]] int nesSongCount() const { return nesRomProbe_.songCount; }
   [[nodiscard]] std::string nesDriverId() const { return driverId_; }
@@ -949,7 +954,7 @@ class MainWindow : public QMainWindow {
   // until a NES ROM is opened.
   akseq::codec::akao::Sequence nesSequence_{};
   int activeNesSongIndex_ = 0;
-  bool openNesSong(int songIndex, QString* error = nullptr);
+  bool openNesSong(int songIndex, QString* error = nullptr, bool askAboutMapping = true);
   // The probe's own facts for the open ROM — the game title the dialog's info column leads with. Set
   // with `snesSongs_` by `openRom`, cleared with it when a folder takes over.
   akseq::codec::snes::SnesRomInfo romInfo_{};

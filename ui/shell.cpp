@@ -6291,7 +6291,11 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 // hands that sequence to the player through the SYNTHESIZED NES bank, so an opened ROM plays.
 void MainWindow::openNesRom(const std::filesystem::path& romPath) {
   QString error;
-  if (!openNesRomForCheck(romPath, 0, &error)) {
+  // THE FIRST SONG PLAYS WITHOUT ASKING, because the user has not chosen one yet: the picker below is where a
+  // song is picked, and the mapper belongs to that choice. Importing song 0 with its dialog put the mapping in
+  // front of the song list - the user's *"the mapping pops up AFTER the song list is displayed, it should be
+  // the other way around"*.
+  if (!openNesRomForCheck(romPath, 0, &error, /*askAboutMapping=*/false)) {
     // The check's own sentence, whether the image was not one of the three or the song refused.
     statusBar()->showMessage(uiText("status.load.failed", {{"detail", error.toStdString()}}));
     return;
@@ -6339,7 +6343,7 @@ std::string MainWindow::nesSongTitle(int song) const {
 }
 
 bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int songIndex,
-                                    QString* error) {
+                                    QString* error, bool askAboutMapping) {
   std::ifstream f(romPath, std::ios::binary);
   if (!f) {
     if (error != nullptr) {
@@ -6372,10 +6376,10 @@ bool MainWindow::openNesRomForCheck(const std::filesystem::path& romPath, int so
   nesRomProbe_ = probe;
   nesSequence_ = {};
   driverId_ = akseq::codec::nes::nesGameId(probe.game);
-  return openNesSong(songIndex, error);
+  return openNesSong(songIndex, error, askAboutMapping);
 }
 
-bool MainWindow::openNesSong(int songIndex, QString* error) {
+bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping) {
   if (romBytes_.empty() || nesRomProbe_.game == akseq::codec::nes::NesGame::Unknown) {
     if (error != nullptr) *error = QStringLiteral("no NES ROM is open");
     return false;
@@ -6451,7 +6455,7 @@ bool MainWindow::openNesSong(int songIndex, QString* error) {
         if (rows[i]->noiseRow) noiseRows.insert(id);
       }
       std::map<int, int> chosen;
-      if (!suppressModals_ && !ids.empty()) {
+      if (!suppressModals_ && askAboutMapping && !ids.empty()) {
         InstrumentMappingDialog mapDlg(theme_, ids, names, {}, instrumentModel_, this, kinds, {}, preferred,
                                        noiseRows);
         mapDlg.setPlayback(&playback_);
