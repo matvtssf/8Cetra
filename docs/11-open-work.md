@@ -6135,3 +6135,50 @@ beat-locked, and 44.10 showed the note counts and first ticks match the model ex
 driver's own file exposed (44.8) are all addressed - ReverbDepth written, A8 Expression written, Volume no longer
 stamped per note - and the verification bar is green (45).
 
+
+### 44.16 THE VOLUME THAT NEVER PLAYED: THE ATTACK CANCELLED THE DECAY, AND THE TRACE FIELDS THAT MISLED ME
+
+Localised by a subagent measurement, then fixed here. The user's symptoms were "the sequence is not syncing up" and
+"the volume is not playing".
+
+TIMING IS FAITHFUL, measured two ways: the model's 30 melody notes match PSF voice 0's 30 key-ons one for one with
+a fit of t = 0.008578 * tick + 0.135 (max residual 8.6 ms over all 30), and every track's onsets are monotonic,
+inside its endTick and beat-locked (44.12).
+
+THE VOLUME DEFECT, in the exported stream itself. On the tick a note starts, our stream carried the previous
+note's decay tail and then the attack level, ONE EVENT LATER:
+
+    A9 tick 4  length 4  target 118      the tail
+    A9 tick 4  length 1  target 127      the attack
+
+so the level is back at maximum before the decay can sound. The driver's envelope therefore never leaves full
+scale - the SPU trace's ENVX is only ever 32767 - and the model's 17.4 dB per-note sweep renders as +2.1 dB. The
+stock file never emits that pair: its fades are HELD (A9 length 96 target 41, length 144 target 16).
+
+THE FIX (7f3a674): rewrite each tick's Expression/ExpressionFade events in place, DESCENDING by target, so the
+attack precedes the decay. In place matters - the first attempt DELETED the cancelled events, which shifted every
+offset, broke 19 index-pinned assertions and barely moved the audio (rms 1675.1 -> 1648.6). In-place keeps the
+count and every offset, the tests do not move, and the stream becomes attack-then-decay like the driver's own.
+
+  before: A9 tick 4 length 4 target 118 | A9 tick 4 length 1 target 127
+  after:  A9 tick 4 length 1 target 127 | A9 tick 4 length 4 target 118
+
+Measured after, with each note's window mapped by the law above: the model's FALLING notes now fall in the render
+(last-third/first-third rms 0.27, 0.29, 0.43, 0.67 where they were flat or rising) and its flat notes stay flat
+(1.12). Windows that overlap the other two tracks are contaminated by them - a limit of this measurement, not of
+the file; rendering one track alone finishes it.
+
+TWO TRACE FIELDS THAT MISLED ME, for the record, because both cost rounds:
+  * `first_active_seconds` is where the driver's ATTACK becomes audible, not where a note starts (44.12);
+  * `c.masterL/masterR` is the MAINVOL REGISTER, not audio - it holds two values over 720 frames and its "65343"
+    is 0xFF3F. The saturation I reported from it was an artifact, and the STOCK file shows the identical value.
+    Real audio comes from `build-ui\tools\psfinfo.exe --render <psf> <out.wav> <seconds>`, and the model's own
+    event list from `--nes-notes <file>`. Both are the tools this measurement needed and neither was used until
+    it was asked for three times.
+
+SHARED-TREE DISCLOSURE: commit 7f3a674 staged core/src/codec/nes/nes_to_akao.cpp while another writer was editing
+it, so it also contains that writer's in-flight vibrato emission (kOpVibrato/kOpVibratoDepth/kOpVibratoOff,
+VibratoShape currentVibrato, the closeMode lambda). It was not silent by intent - the file cannot be staged in
+pieces by path - but it is a rule 9 sweep and it is recorded here. Their code compiled once they repaired their
+own controlEvent call, which the package build caught after a targeted ninja had reported clean: build the WHOLE
+tree, not named targets, before believing it is green.

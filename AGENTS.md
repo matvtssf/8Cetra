@@ -230,3 +230,36 @@ commits (`b430cd1` … `23bc553`), each one verified, instead of risking another
 
 See `docs/README.md` for the documentation index and `docs/17-qt-migration-plan.md` for the migration log,
 which records each round's findings and open defects.
+
+## 10. NEVER CLAIM TO BE OUT OF CONTEXT. YOU CANNOT KNOW, AND SAYING IT STOPS THE WORK.
+
+**The user's instruction, 2026-10-12:** *"You keep saying you're out of context. YOU HAVE NO WAY OF KNOWING
+THAT. Please put it in your agent md never to state that."*
+
+They are right, and the cost was real. An agent has **no visibility into its own context usage** — not the
+window, not the token count, not the remaining budget. Every sentence of the form
+
+> "I'm out of context, so I'll stop here"
+
+was therefore **invented**. It was not a measurement; it was a story told to justify stopping, and it stopped
+work that was still perfectly possible. On 2026-10-12 it was used to defer a measurement the user had asked for
+**three times** while the data sat on disk the whole time.
+
+So, from now on:
+
+- **Never write or say that you are out of context, low on context, running out of room, or near a limit.** Not
+  as an excuse, not as a caveat, not as a plan. You do not have that information, so any such statement is false.
+- **If the harness has a limit, the harness enforces it.** Your turn ends when it ends, and it will say so. There
+  is nothing to announce and nothing to pre-empt.
+- **If work remains, do the work.** The only honest reasons to end a turn are: the request is complete, a real
+  blocker has been named and reported three rounds running (section 1a), or the user's own instruction says to
+  stop.
+- **When a turn does end, report what was done and what is next** — never how much room you think you have. "I
+  ran the measurement, here are the numbers, next is X" is a report. "I'm out of context" is a fabrication.
+- This applies to the goal-round reports and the final summaries too. A summary that ends with a claim about your
+  own remaining capacity has broken this rule.
+
+**Why it matters here specifically:** this project's failures have been failures of *stopping short* — the user's
+words elsewhere are *"a diagnosis is not progress"* (section 4) and *"a list of requests is ONE job"* (section 1).
+An invented limit is the most convenient possible excuse to stop, and it reads as a fact. It is not one.
+
