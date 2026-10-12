@@ -358,13 +358,43 @@ should not be assumed to be ordered by duration class.** What would settle it is
 span compared against `$192F[op % 15]`. Until then the mapping is flagged; note that the *values* are
 measured, it is the *ordering assumption* that is not.
 
-**It is not FF4's table.** FF4's duration table at ARAM `$18B1` reads
-`C0 90 60 48 40 30 24 20 18 10 0C 08 06 04 03`; FF5's reads `C0 90 60 40 48 30 20 24 …`. Entries 3 and
-4 are **swapped** — 64 then 72 in FF5, 72 then 64 in FF4 — as are entries 5 and 6. A decoder that
-carries FF4's table into FF5 will produce three durations wrong per octave of the table, in a way that
-looks entirely plausible, which is why this is recorded with the bytes beside it rather than by
-reference. VGMTrans's `LoadEventMap` keeps separate `NOTE_DUR_TABLE_FF4` and `NOTE_DUR_TABLE_RS1`
-constants for exactly this reason, and FF5 (`AKAOSNES_V3_FF5`) uses the RS1 one: **[C] agrees with [V]**.
+**It is not FF4's table, and that is now confirmed from FF4's own bytes rather than from a document.** The
+two ladders are **permutations of the same 15 values**, differing by exactly two **adjacent transpositions**
+— indices (3,4) and (6,7):
+
+```
+FF4  ARAM $18B1   c0 90 60 48 40 30 24 20 18 10 0c 08 06 04 03   monotone non-increasing
+FF5  ARAM $192F   c0 90 60 40 48 30 20 24 18 10 0c 08 06 04 03   ASCENDS at 64->72 and 32->36
+```
+
+That is the signature of a transcription slip as readily as of a real difference, so it was settled against
+**67 FF4 snapshots on this machine**, searching for *both* sequences so the answer is whichever exists:
+
+| search | result |
+|---|---|
+| docs/24's FF4 sequence in FF4 ARAM | **67/67 files**, at `$18B1`, nowhere else |
+| FF5's sequence in FF4 ARAM | **0/67 files** |
+| FF4's `$18B1` region, all 67 files | `c0 90 60 48 40 30 24 20 …`, identical in every one |
+
+**So the two drivers genuinely differ, docs/24 §1.2 is correct, and FF5's non-monotone ladder is a real
+property of FF5's driver.** The alternative — that one table was mistyped and the two are the same — is
+**dead**.
+
+**[V] And the two drivers use the IDENTICAL index structure**, which is what makes the reordering look
+deliberate rather than incidental:
+
+| | FF4 | FF5 |
+|---|---|---|
+| index arithmetic | `mov x,#$0f / mov y,#$00 / div ya,x` | `MOV Y,#$00 / MOV X,#$0F / DIV YA,X` |
+| duration index | `op % 15` | `op % 15` |
+| table read | `mov a,$18b1+y` | `MOV A,!$192F+Y` |
+
+Same arithmetic, same `durIndex`, same single-byte table read — **so the non-monotonicity is in the DATA,
+not in the indexing**, which rules out the second alternative of "maybe FF5 indexes it differently". FF5
+kept the index structure and reordered two pairs, so `durIndex` 4 is *longer* than 3 and 7 longer than 6.
+**Either the composer worked with a deliberately reordered ladder, or the ladder is not ordered by duration
+at all and the classes mean something else** — that is now the single live hypothesis, and the span trace
+of one note's ticks against `$192F[op % 15]` would settle it. See Q-10.
 
 ### 3.2 Note, rest and tie — and the note-index assignment is inverted from FF4
 
@@ -1146,19 +1176,42 @@ walking further means more opportunities to step into a static address, which is
 gap ran. The arithmetic is **not additive** (those are four separate single flips from the baseline and they
 interact), which is stated rather than smoothed into a clean decomposition.
 
-**[V] And the `$F9` operand order is settled from the driver's own handler**, not by analogy to FF4. `$F9`'s
-handler is at ARAM `$09A8`:
+**[V] And the criterion is not the source — measured, not assumed.** Both walkers test the identical
+predicate (address byte-identical across all 68 snapshots, outside the shared bank) over the identical
+22,864-byte set, recomputed independently:
+
+| | FAILED | LOOPING | OK | total steps taken |
+|---|---|---|---|---|
+| the census's walker | 108 | 104 | 324 | **62,532** |
+| the second walker | 39 | 284 | 213 | **30,356** |
+
+**Same predicate, same set, same code path — the only difference is how far each walk travels.** The census's
+travels **2.06× further** and fires **2.77× more often**; the failure count scales with trajectory length
+exactly as the mechanism predicts. **So the second walker does not enter static addresses without firing,
+and the census does not fire where the other would not — the second one simply stops earlier, before
+reaching the predicate.** The census needs no re-walk.
+
+**[V] `$F9`'s operand order is `count, dest_lo, dest_hi` — count FIRST — read from the driver's own handler**
+at ARAM `$09A8`, not by analogy to FF4:
 
 ```
-$09A8  C4 36     MOV $36,A        ; operand 1 = COUNT
+$09A8  C4 36     MOV $36,A        ; byte 1 -> dp $36  = the COUNT, fetched first
 $09AA  3F 9C 05  CALL $059C
-$09AD  C4 34     MOV $34,A        ; operand 2 = destination LOW
+$09AD  C4 34     MOV $34,A        ; byte 2 -> dp $34  = address LOW
 $09AF  3F 9C 05  CALL $059C
-$09B2  C4 35     MOV $35,A        ; operand 3 = destination HIGH
+$09B2  C4 35     MOV $35,A        ; byte 3 -> dp $35  = address HIGH
+$09C1  2E 36 08  CBNE $36,$09CC   ; compare the count
+$09C4  BA 34     MOVW YA,$34
+$09C6  7A 06     ADDW YA,$06      ; <== $F9 ALSO adds the base from dp $06/$07
 ```
 
-So `$F9` is `count, dest_lo, dest_hi` — **count first** — and `$FA` is `dest_lo, dest_hi`. That matches
-docs/24's FF4 record (`F5 count,dest`) and closes the last one-byte question in the census.
+This matches docs/24's FF4 record (`F5 count,dest`) and it was worth 9 tracks in the reconciliation.
+
+**[V] The relative-operand behaviour is a FAMILY property, not a `$FA` quirk.** `$F9` contains
+`ADDW YA,$06` too, so **both** members of the jump family add `dp $06`/`$07` to their operand. The operand
+is therefore not a bare absolute address for either — while the *destination* stays unknown for both, for
+the same reason (§4.1): the base is a runtime value. The census's `$F9` destinations are missing the
+base-add exactly as its `$FA` destinations are, so this is one open question, not two.
 
 | effect | occurrences / songs | | effect | occurrences / songs |
 |---|---|---|---|---|
@@ -1559,7 +1612,7 @@ what stops the next round re-opening it.
 | Q-7 | ~~Which zero-page pointer cluster is which?~~ **ANSWERED** — there was only ever one: the track pointers are `dp $0C + 2t`, `t = 0…7`. What looked like a second cluster was the odd bytes of two interleaved **byte** arrays (loop level at `$5C+X`, `SRCN` at `$5D+X`). §2.4. |
 | Q-8 | What are the `(lo, -lo)` pairs at ARAM `$1900`? | **ANSWERED** — there are none. `$1900` is inside the **pitch table**, which runs `$18F5`–`$190C`. §3.5. The `$1A00` values are the 8-entry tuning table (§6). |
 | Q-9 | Is the sequence ROM-resident or copied to ARAM? | **ANSWERED** — copied, one chunk per song, all eight pointers implying a single base. §2.4. |
-| Q-10 | **Does `durIndex` order the duration ladder by length?** FF5's ladder ascends at 64→72 and 32→36, so it is not monotone. | **OPEN and load-bearing.** A trace of one note's tick span against `$192F[op % 15]`. Until then every duration claim rests on an assumed ordering. §3.1. |
+| Q-10 | **Does `durIndex` order the duration ladder by length?** FF5's ladder ascends at 64→72 and 32→36, so it is not monotone. | **OPEN, and the alternatives are now dead.** The two ladders genuinely differ (confirmed from 67 FF4 snapshots), and the index structure is identical, so the non-monotonicity is in the **data**, not the indexing. Remaining hypothesis: either the composer used a deliberately reordered ladder, or the classes do not mean duration at all. **One trace of a note's tick span against `$192F[op % 15]`** settles it. §3.1. |
 | Q-11 | **Do the Silent Beyond string tracks use ties?** | **PARTLY ANSWERED.** Their raw windows contain 36–53 bytes in the `$B4`–`$C2` range each, but a raw byte count is an upper bound, not a census. Their *ending* is the `$D6` phrase, not a tie. What is missing is a width-aware walk of those four tracks. §4.1. |
 | Q-14 | **Is noteIndex 12 the tie or the rest in FF5?** | **WORKING CONCLUSION: the tie** (V3 inverted FF4's assignment), because the alternative would mean notes never release across every rest — see §4.1 argument 2. `[?]` pending one trace: whether a `$B4`–`$C2` byte produces a sustained sound or silence on a voice. This single measurement closes it, and it is a task-2/task-10 deliverable. |
 | Q-15 | ~~What writes the live `EON` (`$4D`) value?~~ **ANSWERED** — the per-voice register loader loop at `$0293`–`$02A1`, which copies `mem[dp $C5]` into DSP `$4D`. Confirmed by `DSP $4D == dp $C5` in **68/68** snapshots, with 8 of 8 predictions holding. §5.2. | — |
