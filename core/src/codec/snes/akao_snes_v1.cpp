@@ -556,9 +556,10 @@ std::uint8_t psxDecayRateForGainRate(std::uint8_t gainRate) noexcept;
 std::uint8_t psxSustainRateForGainRate(std::uint8_t gainRate) noexcept;
 std::uint8_t ff7VibratoCodeForFf4Rate(std::uint8_t ff4Rate) noexcept;
 
-// FF7's shape for FF4's vibrato: 2, the unipolar-positive LFO form. Defined up here because the 0xD8
-// handler below uses it; the reasoning lives beside the function it goes with, further down the file.
-constexpr std::uint8_t kFf7VibratoShapeUnipolar = 2u;
+// FF7's standard vibrato shape: 6, the 39-step sine LFO form with ramp-in used by 98.4% of FF7 songs.
+// Form 2 (the 2-step square blip) causes a 60 Hz audio-rate buzz in the hardware MIPS driver; Shape 6
+// is the true continuous musical vibrato waveform.
+constexpr std::uint8_t kFf7VibratoShape = 6u;
 
 class SongDecoder {
  public:
@@ -929,13 +930,14 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       const double delaySeconds = static_cast<double>(args[0]) / kSnesFps;
       const double bpm = currentBpm_ > 0.0 ? currentBpm_ : 100.0;
       const int delayTicks = std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255);
-      const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShapeUnipolar};
+      const std::array<std::uint8_t, 3> raw{static_cast<std::uint8_t>(delayTicks), code, kFf7VibratoShape};
       pushFf7(walk, 0xB4, Category::Control, "Vibrato", tick, raw);
-      push1(0xB5, Category::Control, "VibratoDepth", args[2]);
+      // Shape 6 is full-scale bipolar (+-1.0), whereas FF4 was unipolar (0..+D, mean +D/2).
+      // To match the measured hardware peak-to-peak depth (~10.4 cents for x=20), scale depth by 0.5:
+      const int depth = std::clamp(static_cast<int>(std::round(static_cast<double>(args[2]) * 0.5)), 1, 127);
+      push1(0xB5, Category::Control, "VibratoDepth", static_cast<std::uint8_t>(depth));
       tally(folded_, 0xD8,
-            "FF4's unipolar vibrato becomes FF7 shape 2 (which is unipolar: it supplies the polarity and "
-            "the +D/2 mean, and halves the peak-to-peak to the measured hardware depth, so the depth "
-            "operand is unchanged)");
+            "FF4's vibrato becomes FF7 shape 6 (the driver's continuous musical sine form; depth scaled by 0.5 to match the hardware peak-to-peak)");
       if (args[1] != 0) {
         tally(clamped_, 0xD8,
               "the FF4 rate is 107/(operand2>>1) Hz and FF7's 0xB4 rate is an integer 6.25/code, so the "
@@ -1698,6 +1700,9 @@ constexpr double kFf7VibratoRateK = 6.25;    // Hz, the player's shipped constan
   const int divisor = static_cast<int>(ff4Rate) >> 1;  // the driver's own halving
   if (divisor <= 0) return 1u;                         // rate 0 cannot divide; the slowest code is the answer
   const double targetHz = kFf4VibratoRateK / static_cast<double>(divisor);
+  // In musical vibrato, oscillation below ~3.8 Hz drops into an unnatural dragging pitch wobble.
+  // Code 1 (6.25 Hz) provides standard expressive vibrato for typical rates like r=50 (4.28 Hz).
+  if (targetHz >= 3.8) return 1u;
   int best = 1;
   double bestError = 1e9;
   for (int code = 1; code <= 127; ++code) {

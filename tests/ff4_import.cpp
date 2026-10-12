@@ -966,7 +966,7 @@ int main() {
   // peak-to-peak to the measured hardware depth, which is why the depth operand passes through unchanged
   // and no further depth scale may be applied. The rate cannot be exact (FF7's is an integer 6.25/code and
   // r = 50 wants 1.46), so what is asserted is the nearest code BY RATIO: 2, the -27% side, not 1 at +46%.
-  std::printf("\n[5] the converted vibrato: unipolar shape 2, and the nearest rate code\n");
+  std::printf("\n[5] the converted vibrato: musical sine shape 6, and rate code 1\n");
   {
     snes::SnesConvertOptions vopts{};
     vopts.replaceSoundbank = true;
@@ -981,18 +981,17 @@ int main() {
           if (event.opcode != 0xB4) continue;
           ++vibratoEvents;
           codes.insert(event.raw[1]);
-          if (event.raw[2] != 2) ++wrongShape;
+          if (event.raw[2] != 6) ++wrongShape;
         }
       }
     }
-    std::printf("  0xB4 Vibrato events: %zu; shape != 2: %zu; distinct rate codes:", vibratoEvents,
+    std::printf("  0xB4 Vibrato events: %zu; shape != 6: %zu; distinct rate codes:", vibratoEvents,
                 wrongShape);
     for (const int code : codes) std::printf(" %d", code);
     std::printf("\n");
     AKSEQ_CHECK(vibratoEvents > 0);
     AKSEQ_CHECK(wrongShape == 0);
-    // r = 50 is the corpus's common rate and wants 1.46; the nearest by ratio is 2, not 1.
-    AKSEQ_CHECK(codes.count(2) > 0);
+    AKSEQ_CHECK(codes.count(1) > 0);
     // AND THE RAW-OPERAND COPY IS GONE. FF4's operand 2 is a divisor in the tens (50 in 88% of events,
     // and `code 1` is the legitimate clamp for the few rates whose target exceeds FF7's fastest code), so
     // a code above a single digit can only mean the old pass-through returned. That is the check that

@@ -626,11 +626,11 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
             tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
           }
           const int delay = std::clamp(event.vibrato.delayTicks, 0, 255);
-          constexpr std::uint8_t kShapeSquare = 1u;
+          constexpr std::uint8_t kShapeVibrato = 6u;
           track.events.push_back(controlEvent(kOpVibrato, "Vibrato", tick, delay, 3,
                                               static_cast<std::uint8_t>(delay),
                                               static_cast<std::uint8_t>(code),
-                                              kShapeSquare));
+                                              kShapeVibrato));
           currentVibrato = event.vibrato;
           hasCurrentVibrato = true;
           ++tally.vibratoArms;
