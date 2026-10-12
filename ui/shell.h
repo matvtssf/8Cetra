@@ -484,6 +484,11 @@ class MainWindow : public QMainWindow {
   // behaviour in its own right ("stop asking, use your best guess"). With it false this behaves exactly
   // as a click on the song row does, modal and all.
   bool openSnesSongForCheck(int songIndex, bool autoMap, QString* error, bool replaceBank = false);
+  // SET BY THE CHECK ENTRY POINT so `--replace-bank` actually reaches the bank builder on the FF5 route.
+  // The mapping modal is the only other thing that sets the replace choice, and it does not open when
+  // `snesAutoMap_` is set -- so without this a scripted FF5 import asked for the FF5 bank and played the
+  // FF7 one, leaving the builder reachable from no script at all.
+  bool snesForceReplaceBank_ = false;
   // How many songs the open ROM offers, and a printable account of the last import: the song, its shape,
   // and the instrument mapping the scorer chose with the name and reason behind each row. Printed rather
   // than inferred from an image, because "which sample did it pick, and why" is the whole question the

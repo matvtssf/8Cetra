@@ -6781,6 +6781,16 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     replaceSnesBank_ = res.replaceSoundbank;
   }
 
+  // A CHECK CAN FORCE THE BANK, because the modal above is the only thing that ever sets it and the modal
+  // does not open when `snesAutoMap_` is set. Without this, `--snes-song N --replace-bank` asked for the FF5
+  // bank and silently played the FF7 one -- so the builder this file wires in was reachable from no script
+  // at all, and its output could not be observed through the application. The flag exists so the path a
+  // user's click takes can be exercised end to end.
+  if (snesForceReplaceBank_) {
+    replaceSnesBank_ = true;
+    snesForceReplaceBank_ = false;  // one import, one decision
+  }
+
   // ---- THE CONVERSION TO PLAYABLE AKAO --------------------------------------------------------------
   //
   // `decodeFf5SpcToFf7` does the whole job in one call: decode the snapshot, then convert to a Sequence
@@ -6829,7 +6839,9 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // the whole cartridge.
   std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
   if (replaceSnesBank_) {
-    bankOverride = akseq::play::buildFf5BankForImport(romBytes_, bytes, &snesBankDetail_);
+    const std::string bankSongTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
+    bankOverride =
+        akseq::play::buildFf5BankForImport(romBytes_, bytes, &snesBankDetail_, bankSongTitle.c_str());
     if (bankOverride == nullptr) {
       // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, or no library row matching
       // this song's loaded slots), and playback falls back to the FF7 bank rather than playing silence as
@@ -7728,8 +7740,10 @@ bool MainWindow::openSnesSongForCheck(int songIndex, bool autoMap, QString* erro
   rememberedSnesTranspose_.clear();
   snesBankDetail_.clear();
   snesAutoMap_ = autoMap;
+  snesForceReplaceBank_ = replaceBank;
   const bool ok = openSnesSong(songIndex, error, replaceBank);
   snesAutoMap_ = false;
+  snesForceReplaceBank_ = false;
   return ok;
 }
 

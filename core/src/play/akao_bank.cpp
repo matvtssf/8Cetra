@@ -11,6 +11,7 @@
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
+#include "akseq/codec/snes/ff5_slot_map_generated.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1406,33 +1407,34 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
 namespace {
 constexpr std::uint32_t kFf5BankSpuDest = 0x2000;
 
-// WHICH LIBRARY ROW A SNAPSHOT'S SLOT HOLDS, matched by CONTENT.
+// WHICH LIBRARY SAMPLE A SONG'S SLOT HOLDS, looked up in the RECORDED slot table.
 //
-// The two sides are addressed differently -- the library records FILE OFFSETS and `Ff5ProgramSample`
-// records ARAM addresses -- so this compares the bytes rather than converting between the address spaces.
-// The bytes ARE the same bytes: a snapshot's ARAM is the cartridge's sample data as the song loaded it. A
-// derived `romOffset` would need a delta that differs per song, and inventing one is the kind of guess that
-// has produced wrong sample data in this project before. A file-scope helper rather than a lambda because
-// the layout pass and the program-map pass both need it.
-[[nodiscard]] int ff5LibraryRowForSlot(std::span<const std::uint8_t> rom,
-                                      const akseq::codec::snes::SpcFile& spc,
-                                      const akseq::codec::snes::Ff5ProgramSample& res) {
+// This replaced a content search that could never succeed. The search compared a snapshot's ARAM against
+// the library's ROM bytes, but a snapshot's ARAM holds the driver's LOADED copies, which are not
+// byte-identical to the cartridge's BRR: measured, a 24-byte ROM search returned low-ROM padding (0x004909)
+// for every program, restricting it to real library addresses found nothing, and the two sides' addresses
+// are in different spaces (ARAM 0x490E against romAddress 269898). Every per-song bank was refused with
+// "the snapshot's 0 loaded slot(s) match no row in the library", which is that failure's visible symptom.
+//
+// `tools/make_ff5_slot_map.py` records the answer where it is knowable -- it reads these snapshots and can
+// say which sample each slot holds -- so this is a table lookup, and no search or arithmetic is involved.
+[[nodiscard]] int ff5LibraryRowForSlot(int snapshotOrdinal, std::uint8_t slot) {
   namespace snes = akseq::codec::snes;
-  if (!res.slotLoaded || res.lengthBytes == 0) return -1;
-  // The directory names the 9-byte delimiter and the audio begins after it.
-  std::size_t aram = res.aramStart;
-  if (aram + 9 <= 0x10000 && spc.aram[aram] == 0x02 && spc.aram[aram + 1] == 0x00 &&
-      spc.aram[aram + 8] == 0x00) {
-    aram += 9;
-  }
-  for (std::size_t i = 0; i < snes::kFf5LibrarySampleCount; ++i) {
-    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[i];
-    if (s.romAddress == 0 || s.lengthBytes != res.lengthBytes) continue;
-    if (s.romAddress + s.lengthBytes > rom.size()) continue;
-    if (aram + s.lengthBytes > 0x10000) continue;
-    if (std::memcmp(rom.data() + s.romAddress, spc.aram.data() + aram, s.lengthBytes) == 0) {
-      return static_cast<int>(i);
-    }
+  if (snapshotOrdinal < 0 || snapshotOrdinal >= snes::kFf5SlotMapRows) return -1;
+  if (slot >= 42) return -1;
+  return snes::kFf5SlotMap[static_cast<std::size_t>(snapshotOrdinal)][slot];
+}
+
+// THE SNAPSHOT ORDINAL FOR A SONG, from the title the generated table carries.
+//
+// Verified rather than assumed: for all 67 songs the table's title appears in the filename of the snapshot
+// at the same ordinal in the sorted `FF5SNES/*.spc` list, so this identity agrees with the way the slot map
+// was built.
+[[nodiscard]] int ff5SnapshotOrdinalForTitle(const char* title) {
+  namespace snes = akseq::codec::snes;
+  if (title == nullptr) return -1;
+  for (std::size_t i = 0; i < snes::kFf5RomSongs.size(); ++i) {
+    if (std::string(snes::kFf5RomSongs[i].title) == title) return static_cast<int>(i);
   }
   return -1;
 }
@@ -1440,7 +1442,7 @@ constexpr std::uint32_t kFf5BankSpuDest = 0x2000;
 
 std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8_t> rom,
                                                       std::span<const std::uint8_t> spc,
-                                                      std::string* detail) {
+                                                      std::string* detail, const char* songTitle) {
   namespace snes = akseq::codec::snes;
   if (rom.size() < 0x100000) {
     if (detail != nullptr) *detail = "FF5 bank: not a 1 MB+ Super Famicom image";
@@ -1457,6 +1459,9 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   // THE SNAPSHOT, WHEN GIVEN, RESTRICTS THE BANK TO THE SONG'S OWN SAMPLES. The identity is the CONTENT
   // rather than the slot number, because different songs place the same instrument in different slots.
   std::optional<snes::SpcFile> loadedSpc;
+  // The ordinal the slot table is keyed by. When the caller gave a title, use it; otherwise the table
+  // cannot be consulted and the whole-cartridge bank is the only honest answer.
+  int snapshotOrdinal = ff5SnapshotOrdinalForTitle(songTitle);
   std::vector<std::uint8_t> wanted;
   std::size_t songSlots = 0;
   if (!spc.empty()) {
@@ -1466,17 +1471,18 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
       return nullptr;
     }
     loadedSpc = loaded.value;
-    // MATCHING IS SNAPSHOT-ARAM AGAINST LIBRARY-ROM, because the two sides are addressed differently: the
-    // library records FILE OFFSETS and `Ff5ProgramSample` records ARAM addresses. The bytes are the same
-    // bytes -- the snapshot's ARAM IS the cartridge's sample data -- so comparing them directly is exact and
-    // avoids inventing a delta between the two address spaces, which is the kind of guess that has produced
-    // wrong sample data in this project before.
+    // THE SLOT'S IDENTITY COMES FROM THE RECORDED TABLE, NOT FROM A LENGTH.
+    //
+    // A zero-length gate used to sit here and it could never pass: `res.lengthBytes` is 0 for these slots
+    // (the same measurement that broke the modal's name join). The gate also guarded the wrong thing --
+    // `slotLoaded` already says the directory entry names a real sample, which is all this loop needs, and
+    // `lengthBytes` is the END-walk's result rather than a precondition for identification.
     for (std::uint16_t slot = 0; slot < 42; ++slot) {
       const snes::Ff5ProgramSample res =
           snes::ff5ResolveProgram(*loadedSpc, static_cast<std::uint8_t>(slot));
-      if (!res.slotLoaded || res.lengthBytes == 0) continue;
+      if (!res.slotLoaded) continue;
       ++songSlots;
-      const int row = ff5LibraryRowForSlot(rom, *loadedSpc, res);
+      const int row = ff5LibraryRowForSlot(snapshotOrdinal, static_cast<std::uint8_t>(slot));
       if (row >= 0) wanted.push_back(static_cast<std::uint8_t>(row));
     }
     std::sort(wanted.begin(), wanted.end());
@@ -1552,8 +1558,8 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
     for (std::uint16_t slot = 0; slot < 42; ++slot) {
       const snes::Ff5ProgramSample res =
           snes::ff5ResolveProgram(*loadedSpc, static_cast<std::uint8_t>(slot));
-      if (!res.slotLoaded || res.lengthBytes == 0) continue;
-      const int row = ff5LibraryRowForSlot(rom, *loadedSpc, res);
+      if (!res.slotLoaded) continue;
+      const int row = ff5LibraryRowForSlot(snapshotOrdinal, static_cast<std::uint8_t>(slot));
       if (row < 0) continue;
       const auto it = spuStartByIndex.find(static_cast<std::uint8_t>(row));
       if (it == spuStartByIndex.end()) continue;

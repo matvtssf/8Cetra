@@ -437,7 +437,7 @@ struct Ff4Bank {
 // reaches the right instrument rather than the whole cartridge.
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildFf5BankForImport(
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
-    std::string* detail = nullptr);
+    std::string* detail = nullptr, const char* songTitle = nullptr);
 
 // =============================================================================
 // PUTTING A DIFFERENT BANK INTO A PSF IMAGE
