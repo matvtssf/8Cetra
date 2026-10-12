@@ -483,9 +483,18 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
       if (mnemonic == "Instrument" || mnemonic == "EnvPattern") {
         // The NES instrument is (duty, envelopes) and becomes a program; the NUMBER is the source's
         // own instrument index, which is the contract the bank builder mirrors (Phase 2).
+        //
+        // AND THE MAPPER TURNS IT INTO THE OUTPUT DRIVER'S OWN PROGRAM. The number the hub emits is a NES BANK
+        // program — (voice, instrument) in the bank's own space — which is exactly right for replace mode and
+        // meaningless to the running driver's bank. A non-empty `programMap` says "this import is MAPPED", and
+        // then every program is translated: pulse 12.5 to moog, triangle to triS, and so on, per the table in
+        // `nes_mapping.h`. An unmapped number keeps the NES number, which is the replace path.
         const int program = std::clamp(event.operand, 0, 127);
-        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, program, 1,
-                                            static_cast<std::uint8_t>(program)));
+        const auto mapped = options.programMap.find(program);
+        const int target = mapped != options.programMap.end() ? mapped->second : program;
+        if (mapped != options.programMap.end() && target != program) ++tally.mappedPrograms;
+        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, target, 1,
+                                            static_cast<std::uint8_t>(target)));
         ++tally.programChanges;
         continue;
       }
@@ -501,8 +510,14 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // the bank carries no code voices the map falls back to the placeholder - the old behaviour.
         const int noiseProgram = nesProgramNumber(
             periodicTap ? NesVoiceIndex::NoisePeriodic : NesVoiceIndex::Noise, code);
-        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, noiseProgram, 1,
-                                            static_cast<std::uint8_t>(noiseProgram)));
+        // ...AND THE MAPPER OWNS THE PROGRAM HERE TOO, or a mapped import would keep the NES noise bank for
+        // its percussion while every other voice moved to the output driver's samples.
+        const auto mappedNoise = options.programMap.find(noiseProgram);
+        const int targetNoise =
+            mappedNoise != options.programMap.end() ? mappedNoise->second : noiseProgram;
+        if (mappedNoise != options.programMap.end() && targetNoise != noiseProgram) ++tally.mappedPrograms;
+        track.events.push_back(controlEvent(kOpProgramChange, "ProgramChange", tick, targetNoise, 1,
+                                            static_cast<std::uint8_t>(targetNoise)));
         ++tally.programChanges;
         track.events.push_back(controlEvent(kOpNoiseOn, "NoiseOn", tick, 0, 0));
         track.events.push_back(controlEvent(kOpNoiseClock, "NoiseClock", tick, spuNoiseClockFor(code), 1,

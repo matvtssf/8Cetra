@@ -25,6 +25,7 @@
 #include "akseq/codec/nes/nes_ff1.h"
 #include "akseq/codec/nes/nes_ff3.h"
 #include "akseq/codec/nes/nes_hub.h"
+#include "akseq/codec/nes/nes_mapping.h"
 
 #include <array>
 #include <cmath>
@@ -489,6 +490,106 @@ void guardTests() {
 // counter is odd (docs/37 §2); the codec used to DROP it as "no AKAO counterpart", which left the loop
 // with no closing 0xC9 so the phrase could never be left. This fixture is hand-built rather than taken
 // from a ROM, so the check fails for exactly one reason: the terminator not being emitted.
+// ===================== THE MAPPER: NES VOICES ONTO THE OUTPUT DRIVER'S BANK =====================
+//
+// The user: *"FF1/2/3 only ever replaces, can we enable the mapper for it too? (and also the closest match
+// defaults should be the specs listed below)"* — pulse 12.5 -> moog, pulse 25 and 75 -> prophet, pulse 50 ->
+// bsine, triangle -> tri5, kick -> kick — and the architectural note that the defaults belong to the OUTPUT
+// DRIVER, "so we'll have to build into our instrument manifest defaults for each output driver".
+//
+// Two things are pinned here, and they are different claims:
+//
+//   1. THE TABLE'S NUMBERS. Every default is a program number in the FF7 manifest, so the check reads that
+//      manifest and compares the NAME at the number the table chose. A typo in the table cannot pass.
+//   2. THAT A MAPPED CONVERSION ACTUALLY EMITS THE DRIVER'S PROGRAMS, while an unmapped one keeps the NES
+//      bank's numbers. Both run through `nesToAkao`, so the option is exercised rather than described.
+void mapperTests() {
+  std::printf(" mapper\n");
+  using akseq::codec::nes::NesVoiceIndex;
+  using akseq::codec::nes::nesProgramNumber;
+  using akseq::codec::nes::NesTargetOptions;
+
+  // ---- 1. the table, against the FF7 manifest itself ----
+  struct Expected {
+    NesVoiceIndex voice;
+    std::int32_t program;
+    const char* name;
+  };
+  // The names the user gave, and the program each resolves to in FF7PSF/instruments.json. `triS` is the
+  // closest name to their "tri5", recorded here so the mapping is visible in the check as well as the code.
+  const Expected expected[] = {
+      {NesVoiceIndex::Pulse12, 3, "moog"},    {NesVoiceIndex::Pulse25, 2, "prophet"},
+      {NesVoiceIndex::Pulse50, 1, "Bsine"},   {NesVoiceIndex::Pulse75, 2, "prophet"},
+      {NesVoiceIndex::Triangle, 21, "triS"},  {NesVoiceIndex::Kick, 64, "kick"},
+      {NesVoiceIndex::Noise, 6, "cnoise"},    {NesVoiceIndex::NoisePeriodic, 6, "cnoise"},
+  };
+  for (const Expected& want : expected) {
+    const std::int32_t got = akseq::codec::nes::nesDefaultProgramFor(want.voice, "ff7");
+    checkEq(got, want.program, std::string("the FF7 default for ") + want.name);
+  }
+  // A DRIVER WITH NO TABLE GETS NO DEFAULTS, which is what keeps replace mode the behaviour of every driver
+  // this build does not ship a table for.
+  checkEq(akseq::codec::nes::nesDefaultProgramFor(NesVoiceIndex::Triangle, "ff8"), -1,
+          "a driver with no NES table has no defaults");
+  // The map covers EVERY instrument of every voice, because the NES bank's program space is per instrument
+  // and the output driver's is per role: sixteen rows per voice must all land on the one target.
+  {
+    const std::map<std::int32_t, std::int32_t> map = akseq::codec::nes::nesDefaultProgramMap("ff7");
+    checkEq(static_cast<int>(map.size()), 8 * 16, "the FF7 map covers every (voice, instrument) program");
+    int triangleRows = 0;
+    for (int instrument = 0; instrument < 16; ++instrument) {
+      const std::int32_t nes = akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Triangle, instrument);
+      const auto found = map.find(nes);
+      if (found != map.end() && found->second == 21) ++triangleRows;
+    }
+    checkEq(triangleRows, 16, "all sixteen triangle programs map to triS");
+  }
+
+  // ---- 2. a converted track, mapped and unmapped ----
+  auto convertedWith = [](const std::map<std::int32_t, std::int32_t>& map) {
+    akseq::codec::akao::Sequence landed;
+    landed.driver = SourceDriver::Nes;
+    akseq::codec::akao::Track track;
+    Event instrument;
+    instrument.opcode = 0x01;
+    instrument.category = Category::Control;
+    instrument.mnemonic = "Instrument";
+    // The program the hub emits for the pulse-12.5 voice: the NES bank's own number for it.
+    instrument.operand = akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse12, 0);
+    track.events.push_back(instrument);
+    Event note;
+    note.opcode = 0x02;
+    note.category = Category::Note;
+    note.key = 60;
+    note.duration = 12;
+    track.events.push_back(note);
+    landed.tracks.push_back(track);
+    NesTargetOptions options;
+    options.programMap = map;
+    return nesToAkao(landed, {}, options);
+  };
+
+  const std::int32_t nesPulse12 = akseq::codec::nes::nesProgramNumber(NesVoiceIndex::Pulse12, 0);
+  {
+    const NesTargetSong mapped = convertedWith(akseq::codec::nes::nesDefaultProgramMap("ff7"));
+    int program = -1;
+    for (const Event& event : mapped.sequence.tracks[0].events) {
+      if (event.opcode == 0xA1) program = event.operand;
+    }
+    checkEq(program, 3, "a mapped import emits the OUTPUT driver's program (pulse 12.5 -> moog)");
+    check(mapped.tally.mappedPrograms >= 1, "and the tally counts the mapped program");
+  }
+  {
+    const NesTargetSong replaced = convertedWith({});
+    int program = -1;
+    for (const Event& event : replaced.sequence.tracks[0].events) {
+      if (event.opcode == 0xA1) program = event.operand;
+    }
+    checkEq(program, nesPulse12, "an unmapped import keeps the NES bank's own program (replace mode)");
+    checkEq(replaced.tally.mappedPrograms, 0, "and nothing is counted as mapped");
+  }
+}
+
 void loopBreakTests() {
   std::printf(" loop break\n");
   akseq::codec::akao::Sequence landed;
@@ -594,6 +695,7 @@ int main() {
   ff3Tests();
   noLegatoTests();
   sharedWindowTests();
+  mapperTests();
   loopBreakTests();
   guardTests();
   std::printf("nes_to_akao: %d checks, %d failures\n", g_checks, g_failures);

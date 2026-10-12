@@ -48,6 +48,7 @@
 #include "akseq/config/driver.h"  // NesTargetOptions' default: the driver THIS BUILD plays
 
 #include <array>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,12 @@ struct NesNoiseKeys {
 // per-note cut (`0xCD SlurOff`) and a tally entry naming the notes it shortens.
 struct NesTargetOptions {
   bool legatoMode = akseq::config::defaultDriver().legatoMode;
+  // NES PROGRAM -> OUTPUT DRIVER PROGRAM, and EMPTY MEANS "NO MAPPING": every program keeps the number the
+  // NES bank gave it, which is replace mode — the behaviour every import had before the mapper existed. A
+  // non-empty map is what makes an import MODE possible: the same landed model, emitted against the running
+  // driver's own sample bank. `nes_mapping.h` builds it from the per-driver default table, and a driver with
+  // no table yields an empty map and therefore replaces, not maps.
+  std::map<std::int32_t, std::int32_t> programMap;
 };
 
 struct NesTargetTally {
@@ -87,6 +94,10 @@ struct NesTargetTally {
   int tempoEvents = 0;
   int volumeEvents = 0;
   int programChanges = 0;
+  // HOW MANY PROGRAM CHANGES WERE MAPPED onto the output driver's bank rather than left as the NES bank's own
+  // numbers. Zero is replace mode; a mapped import reports its volume here so "did the mapper do anything" is
+  // a number rather than an impression.
+  int mappedPrograms = 0;
   int noiseOn = 0;
   int noiseOff = 0;
   int noiseClockNarrowed = 0;   // period codes that had to share one of the SPU's five rates
