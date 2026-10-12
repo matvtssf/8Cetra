@@ -1197,6 +1197,41 @@ NesHubSong ff2ToHub(const Ff2Song& song) {
     ++tally.tracks;
     sequence.tracks.push_back(std::move(track));
   }
+
+  // THE CROSS-TRACK STOP/RESUME, MEASURED (docs/37 1, 2.3): a `$FF` in FF2 does not merely end the channel
+  // that carries it - the FIRST channel to reach one stops the WHOLE song and resumes the previously
+  // playing channel. This import models `$FF` per track (each track ends where its own stream ended), so
+  // the two readings agree ONLY when every track reaches its `$FF` at the same tick, which is what a
+  // well-formed song does. When they disagree, the difference IS how much the import overruns the
+  // hardware, and this reports it rather than leaving it to be discovered by ear.
+  {
+    std::int32_t earliest = -1;
+    std::int32_t latest = 0;
+    bool allReachedEnd = true;
+    for (const Ff2Track& source : song.tracks) {
+      if (!source.present) continue;
+      if (!source.reachedEnd) {
+        allReachedEnd = false;
+        continue;
+      }
+      if (earliest < 0 || source.endTick < earliest) earliest = source.endTick;
+      if (source.endTick > latest) latest = source.endTick;
+    }
+    if (earliest >= 0 && latest > earliest) {
+      sequence.diagnostics.push_back(
+          "FF2 cross-track stop/resume: the channels reach `$FF` at different ticks (" +
+          std::to_string(earliest) + " to " + std::to_string(latest) + ", a spread of " +
+          std::to_string(latest - earliest) +
+          ") - the hardware stops the whole song at the FIRST one and resumes the previously playing "
+          "channel, which this import does not model, so these tracks play past that point");
+      tally.crossTrackStopSpreadTicks = latest - earliest;
+    }
+    if (!allReachedEnd) {
+      sequence.diagnostics.push_back(
+          "FF2 cross-track stop/resume: at least one channel never reaches `$FF` on the walked pass, so "
+          "the song's stop/resume structure is a cycle rather than a linear end");
+    }
+  }
   return out;
 }
 

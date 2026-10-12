@@ -67,6 +67,11 @@ inline constexpr int kNesTicksToMaster = 2;
 struct NesImportTally {
   int tracks = 0;
   int absentChannels = 0;      // header pointers that were $FFFF: landed as empty tracks
+  // THE FF2 CROSS-TRACK STOP/RESUME GAP, in ticks. `$FF` stops the WHOLE song on the hardware at the
+  // first channel to reach it, and this import models it per track, so a non-zero value here is how far
+  // the import plays past the point the hardware would have stopped. Zero means the channels agree and
+  // the import is faithful by construction.
+  std::int32_t crossTrackStopSpreadTicks = 0;
   int notes = 0;
   int rests = 0;
   int tiesFolded = 0;          // a tie EXTENDS its note (docs/37 §2.2), so the span carries it
