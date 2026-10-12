@@ -179,17 +179,38 @@ void waveformTests() {
           static_cast<long long>(std::lround(kSampleRate / nesTriangleHz(kPeriodC4))),
           "the triangle cycle is one period of samples");
   checkNear(measuredMean(triangle), 0.0, 200.0, "the triangle cycle is mean-zero");
-  // The ramp's own shape: the first half descends, the second ascends.
-  bool descends = true;
-  for (std::size_t i = 1; i <= 16 && i < triangle.pcm.size(); ++i) {
-    if (triangle.pcm[i] > triangle.pcm[i - 1]) descends = false;
+  // The ramp's own shape: monotone runs in BOTH directions. WHICH sample is the peak depends on the
+  // starting phase, and the phase is now a deliberate choice (see the key-on guard below), so this
+  // asserts the shape instead of one particular orientation of it.
+  bool rises = false;
+  bool falls = false;
+  for (std::size_t i = 1; i < triangle.pcm.size(); ++i) {
+    if (triangle.pcm[i] > triangle.pcm[i - 1]) rises = true;
+    if (triangle.pcm[i] < triangle.pcm[i - 1]) falls = true;
   }
-  bool ascends = true;
-  for (std::size_t i = triangle.pcm.size() / 2 + 1; i < triangle.pcm.size(); ++i) {
-    if (triangle.pcm[i] < triangle.pcm[i - 1]) ascends = false;
+  check(rises && falls, "the triangle has both a rising and a falling run");
+  // A triangle visits each level once per half period, so its largest single-sample step is one level.
+  // Anything larger would be a discontinuity inside the waveform.
+  double biggestStep = 0.0;
+  for (std::size_t i = 1; i < triangle.pcm.size(); ++i) {
+    biggestStep = std::max(biggestStep, std::abs(static_cast<double>(triangle.pcm[i]) -
+                                                 static_cast<double>(triangle.pcm[i - 1])));
   }
-  check(descends, "the triangle's first half descends");
-  check(ascends, "the triangle's second half ascends");
+  double trianglePeak = 0.0;
+  for (const auto value : triangle.pcm) {
+    trianglePeak = std::max(trianglePeak, std::abs(static_cast<double>(value)));
+  }
+  if (trianglePeak > 0.0) {
+    check(biggestStep / trianglePeak <= (2.0 / 15.0) + 0.02,
+          "no sample steps more than one of the ramp's levels, so the waveform is continuous");
+    // THE NOTE-ON CLICK GUARD. The cycle used to BEGIN AT FULL SCALE - the dump of the old code read
+    // `i=0 step=0 val=15 pcm=24000`, i.e. `first=24000` - and with `looped = true` and
+    // `loopStartSample = 0` the voice re-entered there on every key-on, from silence or from wherever the
+    // previous note had left it. Measured on FF3 song 42's triangle track: 761 discontinuities in 20 s,
+    // each a jump of 3856 against a local signal of 8. The cycle now starts on its zero crossing.
+    check(std::abs(static_cast<double>(triangle.pcm.front())) / trianglePeak < 0.2,
+          "the triangle cycle starts at its zero crossing, so a key-on does not step to full scale");
+  }
 
   const auto placeholder = synthesizeNesNoisePlaceholder(kSampleRate, 1000.0);
   int crossings = 0;

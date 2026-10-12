@@ -271,10 +271,29 @@ NesBankSample synthesizeNesTriangle(int period, double sampleRate, int unityKey,
       static_cast<std::size_t>(std::max(32.0, std::round(idealSamples)));
   sample.pcm.reserve(length);
   for (std::size_t i = 0; i < length; ++i) {
-    const std::size_t step = (i * 32) / length;        // 0..31
-    // The ramp's own values are 0..15; centring them on 7.5 makes the cycle mean-zero, which is
-    // again the post-high-pass shape, and the level is fixed by the waveform (docs/35 §1.2).
-    const double level = (static_cast<double>(steps[step]) - 7.5) / 7.5;
+    // THE CYCLE STARTS ON THE RISING ZERO CROSSING - the note-on click fix.
+    //
+    // The old code walked the 32-entry table with `(i * 32) / length`, and this dump is what it emitted:
+    //
+    //     tri dump i=0 step=0 val=15 pcm=24000
+    //     tri dump length=338 first=24000 half=-24000 peak=24000
+    //
+    // so the sample's FIRST value was +FULL SCALE. With `looped = true` and `loopStartSample = 0` the
+    // voice re-enters the sample at that value on EVERY key-on - from silence, or from wherever the
+    // previous note left it - which is the click: measured on FF3 song 42's triangle track (solo, mask
+    // 0xFFFFFFFB) as 761 discontinuities in 20 s, each a jump of 3856 against a local signal of 8, i.e.
+    // 62 % of that track's own peak. A triangle has no full-scale edges, so all of it was this phase.
+    //
+    // `u` runs 0..1 across the period and `sweep` is the triangle 0 -> +1 -> -1 -> 0, so u = 0 is the
+    // CROSSING, u = 0.25 the positive peak and u = 0.75 the negative one. The level law is
+    // `(value - 7.5) / 7.5`, so value 7.5 IS the audible zero crossing and a sweep of 0 lands exactly
+    // there. Pitch, period, tuning and loop length are untouched.
+    const double u = static_cast<double>(i) / static_cast<double>(length);
+    const double sweep = u < 0.25   ? (4.0 * u)
+                         : u < 0.75 ? (2.0 - (4.0 * u))
+                                    : ((4.0 * u) - 4.0);
+    const int level0 = std::clamp(static_cast<int>(std::lround(7.5 + (sweep * 7.5))), 0, 15);
+    const double level = (static_cast<double>(level0) - 7.5) / 7.5;
     sample.pcm.push_back(clampToPcm(level * static_cast<double>(amplitude)));
   }
   finishWaveformSample(sample);
