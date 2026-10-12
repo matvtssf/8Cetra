@@ -744,6 +744,11 @@ aram.samples.hint = Samples: {samples}
 aram.opcodes.hint = Opcodes: {opcodes}
 aram.echo.hint = Echo: {echo}
 aram.reverb.hint = Reverb: {reverb}
+#. Shown on the ARAM pane when the budget being described belongs to the driver this build PLAYS through,
+#. and no bank has been loaded from the song's own source. Without it the pane reads as a fact about the
+#. source: the user saw "11 KiB / 512 KiB" and "ARAM PSX" on a Super Famicom song whose ARAM is 64 KiB, and
+#. asked "Am I missing something?" - a fair question, because nothing said the 512 was the FF7 target's.
+aram.targetOnly = {driver} budget, no bank loaded from this song's source yet
 
 # The borderless window buttons (ui/shell.cpp, WindowButtons).
 window.close = Close

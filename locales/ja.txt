@@ -587,6 +587,9 @@ aram.samples.hint = サンプル: {samples}
 aram.opcodes.hint = オペコード: {opcodes}
 aram.echo.hint = エコー: {echo}
 aram.reverb.hint = リバーブ: {reverb}
+#. 再生に使うドライバのバジェットであり、この曲の元データからバンクをまだ読み込んでいないことを示す。
+#. これが無いと、Super Famicom の曲で「11 KiB / 512 KiB」「ARAM PSX」と表示され、元データの事実のように読めてしまう。
+aram.targetOnly = {driver} のバジェット、この曲の元データからバンクは未読み込み
 
 # 枠なしウィンドウボタン (ui/shell.cpp, WindowButtons)。
 window.close = 閉じる

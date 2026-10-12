@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 573> kCatalog = {{
+inline constexpr std::array<Entry, 574> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -38,6 +38,7 @@ inline constexpr std::array<Entry, 573> kCatalog = {{
     {"aram.opcodes.hint", "Opcodes: {opcodes}", "オペコード: {opcodes}"},
     {"aram.reverb.hint", "Reverb: {reverb}", "リバーブ: {reverb}"},
     {"aram.samples.hint", "Samples: {samples}", "サンプル: {samples}"},
+    {"aram.targetOnly", "{driver} budget, no bank loaded from this song's source yet", "{driver} のバジェット、この曲の元データからバンクは未読み込み"},
     {"aram.title", "ARAM  {driver}", "ARAM  {driver}"},
     {"arrangement.level.hint", "track {track}  level {value}", "トラック {track}  レベル {value}"},
     {"arrangement.pan.centre", "centre", "中央"},
