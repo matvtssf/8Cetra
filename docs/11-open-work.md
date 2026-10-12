@@ -5659,3 +5659,48 @@ it .minipsf is not, because a miniPSF by convention REQUIRES a _lib. The referen
 rendered - but only because the test folder held the psflib and AKSEQ_FF7PSF pointed at it.
 NEXT: when the export rewrites the bank, either force the .psf extension or keep a _lib reference; then
 verify by exporting WITHOUT any library in the folder and playing the result.
+
+## 44. THE DESYNC COMPARISON - THE ORACLE IS UP, AND THE RECIPE THAT WORKS
+
+The user: *"the psf output desyncs, when you finish that, please use mesen 2 mcp and psf spu mcp to compare
+the outputs to see what's happening."* This is the hardware side, verified working on 2026-10-11 23:34.
+
+LAUNCH (headless, self-terminating, no SmartScreen - the exe has no Zone.Identifier):
+
+    pwsh -File tools/mesen_launch.ps1 -Rom "FF123NES\Final Fantasy III (Japan).nes" -TimeoutSeconds 180
+
+It prints MCP READY and returns; the instance stops itself when the timeout expires, so nothing needs killing
+(and nothing may be killed - rule 7). OBSERVED: {"pid":43416,"port":12345,"headless":true},
+isible_windows=0.
+
+MCP SCHEMA, as measured (newline-delimited JSON, one request per connection, 127.0.0.1:12345):
+
+    {"method":"get_state","id":1}
+      -> {"ok":true,"result":{"rom_loaded":true,"console_type":2,"mode":"free_running",
+                              "frame_count":446,"pc":65349}}
+    {"method":"read_memory","params":{"address":16405,"length":1},"id":2}   -> {"value":3}   ()
+    {"method":"read_memory","params":{"address":"0x4002","length":2},"id":3} -> {"value":0}  (hex string is
+                                                                             accepted but read as 0)
+
+**USE DECIMAL ADDRESSES.** 4015 is decimal 16405 and answered 3 (channels enabled, the console is booted and
+playing), while the string "0x4002" answered 0. console_type: 2 is NES. Do NOT call load_rom - it answers
+ok:true and wedges the fork.
+
+THE COMPARISON, next steps, in this order:
+
+1. scratch/nes/apu_trace.py (to write): step the emulator frame by frame and read / (duty/length),
+   / (period) and  per frame. A period write that CHANGES is a note-on; log frame -> (channel,
+   period). Frames to seconds at 60.0988 Hz.
+2. The same song's PSF trace from 	ools/psf_mcp_client.py --song <exported.psf> --all, which already carries
+   register writes and voice snapshots with timestamps.
+3. Align on the FIRST note-on and compare every later one as a cumulative error series. A CONSTANT offset names
+   a tempo law (the export's own note: "one NES tick = 2 master ticks", docs/39 1); a GROWING error names tick
+   rounding, and the frame where growth starts names the event that triggers it (a tempo write or a loop window -
+   both are synthesised by the FF123 import).
+4. Fix what the numbers name, re-export, re-compare to a stated tolerance.
+
+DISCLOSURE CARRIED FORWARD: item 2 (the audition's reverb ring-out) is fixed by mechanism - key-off at the
+cursor, resume behind the mixer's cursor ( 37353f) - but the user has not heard it and my own attempt to
+capture the nonzero-cursor number failed three times (a truncated filter, then stdout while the check writes to
+stderr, then an empty capture). The next round should run the packaged exe with AKSEQ_MAP_PREVIEW_DEMO and
+AKSEQ_AUDITION_FLAG_CHECK and read stderr, not stdout.
