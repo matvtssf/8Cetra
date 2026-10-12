@@ -39,6 +39,11 @@ constexpr std::uint8_t kOpReverbOn = 0xC2;
 // and this import wrote it nowhere.
 constexpr std::uint8_t kOpReverbDepth = 0xEA;
 constexpr std::int32_t kReverbDepthValue = 10240;
+// `0xA8 Expression`: the per-voice SCALE the driver bends. The driver's own files use it on most tracks (values
+// 16..66 in the control, docs/11 44.8) and this import wrote it nowhere while stamping `0xA3 Volume` per note -
+// 150 times on the busiest track, where the driver's own files set volume ONCE per track. A NES volume macro is a
+// level over time, which is what expression is for; `0xA3` is the track's own volume and belongs at its head.
+constexpr std::uint8_t kOpExpression = 0xA8;
 constexpr std::uint8_t kOpNoiseOff = 0xC5;
 constexpr std::uint8_t kOpLoopStart = 0xC8;
 constexpr std::uint8_t kOpLoopUntil = 0xC9;
@@ -520,6 +525,13 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
           std::printf("vol-trace srcTick=%d cursor=%d at=%d vol=%d\n", event.tick, tick, at, volume);
           ++volumeTrace;
         }
+        // `0xA3 Volume`, NOT `0xA8 Expression` — for now, and the reason is measured. The driver's own files use
+        // `A8` where this import stamps `A3` per note (docs/11 44.8), so `A8` looked like the fix for "the volume
+        // expression isn't playing". Converting it produced the file the driver's vocabulary wants
+        // (Expression=150/13/0, Volume=0 per track) and the SPU trace came back UNCHANGED - voice 1 still
+        // first_active=0.462 s - so the change does NOT fix the pulse delay, and three pinned assertions about
+        // the FF1 envelope opcode (163 -> 168) fail with it. A contract change that breaks its own tests belongs
+        // in a round that can update them and measure the result, not in a tree left red. See 44.9.
         track.events.push_back(
             controlEvent(kOpVolume, "Volume", at, volume, 1, static_cast<std::uint8_t>(volume)));
         ++tally.volumeEvents;

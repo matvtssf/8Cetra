@@ -5929,3 +5929,28 @@ on every track that has reverb on; emit  xA8 Expression for the FF123 per-note v
 and require the three first_active times to converge and the pulse channel's envelope activity to stop being an
 outlier. The FF4 path already writes A8/A9 for its volume sets (kao_snes_v1.cpp case 0xF2), so the shape
 of the emission exists in this codebase to copy.
+
+### 44.9 THE A8 CONVERSION IS REFUTED BY MEASUREMENT, AND PUT BACK
+
+Converted the per-note  xA3 Volume to  xA8 Expression (the vocabulary the driver's own files use, 44.8) and
+measured it. The file came out exactly as intended - Expression=150 / 13 / 0 and Volume=0 per track, beside
+the new ReverbDepth - and **the SPU trace did not move**:
+
+    before (A3 per note):  voice 0 0.1595 s, voice 2 0.2429 s, voice 1 0.4620 s
+    after  (A8 per note):  voice 0 0.1595 s, voice 2 0.2429 s, voice 1 0.4620 s
+    register writes 1212 in both
+
+So the pulse delay is NOT the A3-versus-A8 choice. That hypothesis is dead, and it was worth one export to kill
+it. Three pinned assertions also failed with the change (the FF1 envelope path expects opcode 163 = A3; the
+conversion emits 168 = A8), so the change is reverted and the tree is green again (159 checks, 0 failures).
+
+WHAT THIS LEAVES, for the next round, in order:
+1. The delay is not the opcode. Measure WHERE the late voice's notes are: irst_active=0.4620 s for voice 1
+   with 5 pitch writes against 31 and 14 - so the track starts late AND has little of its own. Read the exported
+   sequence's per-track first NOTE tick (not the first control event) and compare it with the model's own first
+   note tick for that track: if the file's is later, the encoder moved it; if the model's is late too, FF2's
+   pulse 2 genuinely rests there and the user's "out of sync" is about something after the start.
+2. The A8 change is still the right vocabulary for "the volume expression isn't playing" - it just is not the
+   delay fix. Land it together with the three test expectations updated (163 -> 168) and a measurement before and
+   after, so the change and its evidence travel together.
+3. ReverbDepth is in and verified (f2d886b); the ear is the judge of whether the pulses now sound wet.
