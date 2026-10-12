@@ -495,6 +495,7 @@ struct RegridReport {
   std::size_t merged = 0;       // control events brought onto the previous event's tick
   std::size_t coarsenedRuns = 0; // control runs resampled onto a larger (writable) spacing
   std::int32_t worstShift = 0;  // largest tick move, in ticks
+  std::size_t movedMaterially = 0;  // events moved by more than ~0.5 s (see the note where it is set)
   std::int32_t stretchedBy = 0; // how much later the track's end landed, in ticks
 };
 
@@ -610,7 +611,14 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
   for (std::size_t i = 0; i < track.events.size(); ++i) {
     if (track.events[i].tick != original[i]) {
       ++report->moved;
-      report->worstShift = std::max(report->worstShift, track.events[i].tick - original[i]);
+      const std::int32_t shift = track.events[i].tick - original[i];
+      report->worstShift = std::max(report->worstShift, shift);
+      // A SHIFT THE EAR CAN ACTUALLY NOTICE. `worstShift` alone is a poor signal: it reports the single
+      // largest move, and one resampled control run can be large in ticks while landing inside a note
+      // that was going to sound for that long anyway. This counts the events moved by more than about
+      // 0.5 s at the NES frame law (63 ticks, since one frame is 2 master ticks and 7.58 ms), which is
+      // the number that says whether a listener could hear the model's timing being rewritten.
+      if (shift > 63) ++report->movedMaterially;
     }
   }
 }
@@ -765,13 +773,19 @@ void layoutImageLessSequence(Sequence& seq) {
     // is what `nes_to_akao.cpp`'s tempo constant produces.
     constexpr double kMsPerMasterTickAtNesFrameLaw = 7.58 / 2.0;
     const double worstMs = static_cast<double>(regrid.worstShift) * kMsPerMasterTickAtNesFrameLaw;
-    char detail[384];
+    // THE COUNT THAT MATTERS IS THE AUDIBLE ONE, so both are reported. `worstMs` is a single event's
+    // largest move and reads alarmingly (23.7 s on FF3 song 42) while the exported song still plays
+    // recognisably, because a control run resampled inside a long note moves in ticks without changing
+    // what is heard. `movedMaterially` counts events shifted by more than ~0.5 s, which is the number a
+    // listener could notice - so a reader can tell "the model's timing was rewritten" from "one corner of
+    // it was". Any change to this refactor should drive `movedMaterially` down, not `worstMs`.
+    char detail[448];
     std::snprintf(detail, sizeof(detail),
                   "the image-less model's ticks are finer than AKAO's delta table (no 1-, 2- or "
-                  "5-tick wait exists), so %zu event tick(s) were moved by at most %.1f ms to reach "
-                  "a writable spacing; no event was dropped, every note keeps its span, and the "
-                  "track's end tick is unchanged",
-                  regrid.moved, worstMs);
+                  "5-tick wait exists), so %zu event tick(s) were moved to reach a writable spacing - "
+                  "%zu of them by more than half a second, the largest by %.1f ms; no event was dropped, "
+                  "every note keeps its span, and the track's end tick is unchanged",
+                  regrid.moved, regrid.movedMaterially, worstMs);
     seq.diagnostics.push_back(detail);
   }
 
