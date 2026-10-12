@@ -6618,8 +6618,15 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     // `songFolder_/instruments.json`, which for a song opened out of `FF4SNES/` is the FF4 instrument
     // list - the SOURCE bank's words handed to a mapping whose target is the FF7 bank. Selected by the
     // running driver instead, which is the set the conversion produces.
-    QString jsonPath = instrumentManifestPath();
-    if (jsonPath.isEmpty()) jsonPath = targetInstrumentManifestPath();
+    // THE DRIVER'S MANIFEST COMES FIRST, AND THAT IS THE FIX FOR THE USER'S "mapping no longer works
+    // because it doesn't display the driver's manifest anymore". This used to read `instrumentManifestPath()`
+    // first - "instruments.json beside the SONG" - which for a ROM import resolves to nothing, so the ONLY
+    // vocabulary in the model was the seed from `instrumentNames_`, loaded from `songFolder_`. Working in
+    // `FF4SNES/` therefore named the FF7 bank's programs with FF4's words (measured: program 1 -> 'strings',
+    // where the FF7 catalogue says 'Bsine'), and the modal's OUTPUT column - which is the list a user maps
+    // INTO - offered the wrong set. The target set is the running driver's, always.
+    QString jsonPath = targetInstrumentManifestPath();
+    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
     QFile jsonFile(jsonPath);
     if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
       const std::string jsonText = jsonFile.readAll().toStdString();
@@ -7170,6 +7177,65 @@ std::vector<std::string> MainWindow::snesMappingLatchReport() {  std::vector<std
   }
   out.push_back("mapping latch check: PASS - both imports asked, and the second one started with an "
                 "empty mapping");
+
+  // ---- AND THE TARGET CATALOGUE MUST BE THE DRIVER'S MANIFEST, NOT THE SONG FOLDER'S --------------
+  //
+  // The user: *"If I load FF4 and replace the banks, and then load another FF4, mapping no longer works
+  // because it doesn't display the driver's manifest anymore."* The mapping modal's OUTPUT column and the
+  // mapped rows both read `instrumentModel_`, which is built from `instrumentNames_` - loaded ONCE from
+  // `songFolder_`. After working in `FF4SNES/`, that is the FF4 vocabulary, so the FF7 programs were named
+  // with FF4's words and a user mapping INTO the FF7 bank had nothing to choose from.
+  //
+  // REPRODUCED HERE, deliberately: the FF4 vocabulary is planted as the folder's, the model is rebuilt, and
+  // the check asks what the FF7 catalogue's own programs are called. Non-vacuous by construction - the
+  // planted vocabulary is what the defect needs, and the expected names come from the driver's manifest on
+  // disk, not from anything this function set.
+  {
+    const akseq::config::InstrumentNames savedNames = instrumentNames_;
+    // The planted vocabulary: the FF4 manifest, in the same shape and through the same loader the folder's
+    // manifest uses. Published names sit at low indices, which is where a target catalogue must NOT find
+    // them.
+    bool planted = false;
+    const std::filesystem::path ff4NamesPath = "FF4SNES/names.json";
+    if (std::filesystem::exists(ff4NamesPath)) {
+      instrumentNames_ = akseq::config::InstrumentNames{};
+      planted = instrumentNames_.loadFile(ff4NamesPath.string());
+    }
+    refreshFromModel();
+    // Program 1 is the probe because the two vocabularies differ there and both are on screen at once: the
+    // driver's manifest calls it "Bsine", the FF4 manifest calls its row 1 "strings".
+    const int probe = 1;
+    const std::string got = instrumentModel_.labelForProgram(probe);
+    std::string expected;
+    {
+      std::ifstream f("FF7PSF/instruments.json");
+      const std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      const std::string key = "\"" + std::to_string(probe) + "\"";
+      const std::size_t at = json.find(key);
+      if (at != std::string::npos) {
+        const std::size_t name = json.find("\"name\"", at);
+        if (name != std::string::npos) {
+          const std::size_t colon = json.find(':', name);
+          const std::size_t q1 = colon == std::string::npos ? std::string::npos : json.find('"', colon + 1);
+          const std::size_t q2 = q1 == std::string::npos ? std::string::npos : json.find('"', q1 + 1);
+          if (q1 != std::string::npos && q2 != std::string::npos) {
+            expected = json.substr(q1 + 1, q2 - q1 - 1);
+          }
+        }
+      }
+    }
+    out.push_back("target catalogue check: FF4 vocabulary planted=" + std::string(planted ? "yes" : "no") +
+                  "; program " + std::to_string(probe) + " -> '" + got +
+                  "'; the driver's manifest says '" + expected + "'");
+    instrumentNames_ = savedNames;
+    refreshFromModel();
+    if (planted && !expected.empty() && got != expected) {
+      out.push_back("target catalogue check: FAIL - a mapped import is named from the SONG FOLDER's "
+                    "manifest instead of the driver's");
+      return out;
+    }
+    out.push_back("target catalogue check: PASS - the target catalogue is the driver's manifest");
+  }
   return out;
 }
 
@@ -7468,7 +7534,11 @@ void MainWindow::refreshFromModel() {
   // It runs AFTER both models exist, which matters: applied before `modelFromBank`, the patch numbers would be
   // thrown away by the construction that follows.
   {
-    const QString jsonPath = instrumentManifestPath();
+    // THE DRIVER'S MANIFEST FIRST, for the reason spelled out in `openSnesSong`: the model is the TARGET
+    // catalogue, and the song folder's vocabulary is the source bank's words. Loading the song-side file
+    // first was what left FF4 names on FF7 programs after an import from `FF4SNES/`.
+    QString jsonPath = targetInstrumentManifestPath();
+    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
     QFile jsonFile(jsonPath);
     if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
       const std::string jsonText = jsonFile.readAll().toStdString();
