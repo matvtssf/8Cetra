@@ -20,14 +20,13 @@
 // simply gets no defaults, which leaves the existing replace-mode behaviour untouched.
 //
 // WHERE THE PROGRAM NUMBERS COME FROM. They are the output driver's OWN program numbers, read out of that
-// driver's instrument manifest (`FF7PSF/instruments.json` / `names.json` today), not invented here. Two of the
-// user's names needed a decision, and both are recorded rather than buried:
+// driver's instrument manifest (`FF7PSF/instruments.json` / `names.json` today), not invented here.
 //
-//   * "tri5" IS NOT IN THE FF7 MANIFEST. Searched both vocabularies: the triangle-family names are `moveTri`
-//     (programs 15 and 24) and `triS` (21). The default is `triS` (21), the closest by name, and the mapper
-//     lets the user pick anything else — this is a default, not a verdict.
-//   * "prophet" appears TWICE in the manifest (programs 2 and 11, the same name and gm patch). The first is
-//     used.
+// The user's spec says "triangle -> tri5" and the FF7 manifest spells program 21 `triS` — an S, in BOTH
+// vocabularies, confirmed by reading the raw JSON rather than the rendered list. That is the instrument
+// meant, so the triangle default is 21 and only the spelling in this comment needed correcting. (The
+// triangle-family names in the FF7 manifest are `moveTri` at 15 and 24 and `triS` at 21; nothing else is
+// close.) "prophet" appears TWICE (programs 2 and 11, same name and gm patch); the first is used.
 //
 // Instruments the user did not name — the noise channel and its periodic variant — take the closest noise
 // program in the manifest (`cnoise`, 6), which is a choice rather than a reading and is marked as such.
@@ -58,7 +57,7 @@ inline constexpr NesDefaultTarget kNesDefaultsFf7[] = {
     {NesVoiceIndex::Pulse25, 2, "prophet"},       // the spec
     {NesVoiceIndex::Pulse50, 1, "Bsine"},         // the spec: "more interesting than going to square"
     {NesVoiceIndex::Pulse75, 2, "prophet"},       // the spec
-    {NesVoiceIndex::Triangle, 21, "triS"},        // the spec says "tri5"; not in the manifest, triS is closest
+    {NesVoiceIndex::Triangle, 21, "triS"},        // the spec's "tri5" is this instrument: 21, spelled triS
     {NesVoiceIndex::Noise, 6, "cnoise"},          // not named by the user; closest noise program
     {NesVoiceIndex::NoisePeriodic, 6, "cnoise"},  // ditto
     {NesVoiceIndex::Kick, 64, "kick"},            // the spec

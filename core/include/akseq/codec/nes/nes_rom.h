@@ -84,6 +84,12 @@ struct NesRomSong {
 // Decode song `songNumber` (0-based, the engine's own numbering) from `rom`. A song whose channels
 // live in more than one bank (FF3 spreads them over five) is read from the bank that holds its
 // header, which is where its streams are: the header's own words are bank-relative.
-[[nodiscard]] NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber);
+//
+// `options` IS HOW AN IMPORT BECOMES A MAPPED IMPORT. It carries the target driver's own capabilities and —
+// the part the mapper needs — `NesTargetOptions::programMap`, the NES program -> output driver program table
+// built from `nes_mapping.h`. The default is empty, so every existing caller keeps the replace behaviour
+// exactly: the sequence is emitted against the NES bank's own numbers.
+[[nodiscard]] NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber,
+                                          const NesTargetOptions& options = NesTargetOptions{});
 
 }  // namespace akseq::codec::nes

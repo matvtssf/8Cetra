@@ -125,7 +125,8 @@ NesRomProbe probeNesRom(std::span<const std::uint8_t> rom) {
   return probe;
 }
 
-NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
+NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber,
+                            const NesTargetOptions& options) {
   NesRomSong out;
   const NesRomProbe probe = probeNesRom(rom);
   out.game = probe.game;
@@ -162,7 +163,7 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
     }
     const NesHubSong hub = ff1ToHub(*ff1);
     out.hubTally = hub.tally;
-    NesTargetSong target = nesToAkao(hub.sequence);
+    NesTargetSong target = nesToAkao(hub.sequence, {}, options);
     out.targetTally = target.tally;
     out.sequence = std::move(target.sequence);
     out.ok = true;
@@ -238,7 +239,7 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
     }
     const NesHubSong hub = ff2ToHub(*ff2);
     out.hubTally = hub.tally;
-    NesTargetSong target = nesToAkao(hub.sequence);
+    NesTargetSong target = nesToAkao(hub.sequence, {}, options);
     out.targetTally = target.tally;
     out.sequence = std::move(target.sequence);
     out.ok = true;
@@ -392,7 +393,7 @@ NesRomSong decodeNesRomSong(std::span<const std::uint8_t> rom, int songNumber) {
       midSongAdsrNote = detail;
     }
   }
-  NesTargetSong target = nesToAkao(hub.sequence);
+  NesTargetSong target = nesToAkao(hub.sequence, {}, options);
   out.targetTally = target.tally;
   out.sequence = std::move(target.sequence);
   if (!midSongAdsrNote.empty()) out.sequence.diagnostics.push_back(midSongAdsrNote);
