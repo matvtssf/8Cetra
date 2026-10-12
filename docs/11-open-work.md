@@ -5855,3 +5855,43 @@ NEXT PROBES, in this order (each is one MCP call):
 3. The reverb claim, which the register totals cannot answer: the SPU's reverb configuration is NOT in the voice
    register mirror, so "their reverb does not play" needs the reverb registers (delay/depth/feedback) read
    directly, or the audible tail measured after a note stops on each voice.
+
+### 44.7 WHY IT PLAYS IN THE SEQUENCER BUT NOT IN THE EXPORT
+
+The user: *"this is turning to be a larger PSF export failure for FF123's imported driver (what I don't
+understand, is if it plays in our sequencer, why doesn't it play when exported?)"* The answer is structural, and
+the measurements below say which half of it is at fault.
+
+**Our sequencer plays the MODEL with OUR Player. The export plays the same events re-encoded as AKAO bytes,
+executed by the FF7 DRIVER in the psflib.** Our Player implements the semantics we intended; the driver has its
+own. So a defect that appears only after export is either something our encoder dropped, or something the
+driver requires that our events do not say - never something wrong with the model, which is why it sounds right
+in the sequencer.
+
+Per-track control events in the EXPORTED ff2s3.psf (psfinfo --disasm, counted by opcode):
+
+    track 1: Volume=150  Expression=0  Fade=0  Program=1  Legato=1  ReverbOn=1  Tempo=1
+    track 2: Volume= 13  Expression=0  Fade=0  Program=1  Legato=1  ReverbOn=1  Tempo=0
+    track 3: Volume=  0  Expression=0  Fade=0  Program=1  Legato=1  ReverbOn=1  Tempo=0
+
+THE DATA IS THERE. The volume macros ARE in the file - 150 events on the busiest track - and ReverbOn is written
+on every track. So nothing was dropped by the encoder. What is missing is what the DRIVER needs:
+
+1. ** xA8 Expression is never written, on any track.** The driver scales a voice by its expression; our Player
+   does not. The SNES path learned this already: kao_snes_v1.cpp emits A8 Expression for FF4's volume sets
+   (its case 0xF2). The FF123 import writes  xA3 Volume per note and no expression at all, so the pulses'
+   volume behaves differently in the driver than in our Player - "the volume expression isn't playing".
+2. ** xEA ReverbDepth is never written.**  xC2 ReverbOn lets a track into the reverb; the depth is what
+   decides how much of it feeds the effect. A voice at depth 0 is switched on and inaudible in the effect -
+   "their reverb do not play", while the triangle, which the user says sounds right, is the one with no volume
+   events of its own to mask it.
+3. **The delay correlates with the volume-event count.** Track 1 carries 150 volume events and starts 0.30 s
+   after voice 0 (44.6); the triangle carries ZERO and is the track reported as playing properly. If the driver
+   charges a tick per control event, the busiest track is pushed behind the others by exactly this effect - so
+   the third symptom and the first are plausibly one defect, and the fix is to stop stamping a volume event per
+   note where the driver charges for it (or to batch them).
+
+NEXT, in this order: check whether the FF7 driver's own files carry  xA8/ xEA at all (a stock FF7 PSF is the
+control), then emit  xA8 Expression with the FF123 import's per-note volume and  xEA ReverbDepth on every
+track, then re-measure the three voices with the SPU MCP (44.6) - first_active times should converge and the
+pulse channel's envelope activity should stop being an outlier.
