@@ -2064,7 +2064,7 @@ void MainWindow::buildUi() {
   // three panes would each be reading freed memory. It lives as long as the window (freed at process exit,
   // like the Qt singletons beside it).
   timeline_ = new TimelineScale();
-  timeline_->setOriginX(kTimelineOrigin);
+  timeline_->setOriginX(timelineOrigin_);
 
   // THE OVERLAY'S HOST: a plain container holding the splitter and the overlay, so the overlay can span
   // every pane at once. A splitter child clips to its own rectangle and could never draw one bar across the
@@ -2089,6 +2089,15 @@ void MainWindow::buildUi() {
   arrangement_ = new ArrangementView(verticalSplit_);
   arrangement_->setTheme(theme_);
   connect(arrangement_, &ArrangementView::trackSelected, this, &MainWindow::onTrackSelected);
+  // THE TRACK LIST'S DIVIDER, REMEMBERED. The pane moves its own column; the shell owns the one number the
+  // axis, the lanes and the piano roll also start at, and the settings file is written on the way out. The
+  // pane never touches a file, so there is one place where this is persisted and one place to debug.
+  connect(arrangement_, &ArrangementView::labelWidthChanged, this, [this](int width) {
+    timelineOrigin_ = width;
+    if (timeline_ != nullptr) timeline_->setOriginX(width);
+    refreshTimelineScale();
+    if (roll_ != nullptr) roll_->update();
+  });
   connect(arrangement_, &ArrangementView::muteToggled, this, &MainWindow::onMuteToggled);
   connect(arrangement_, &ArrangementView::soloToggled, this, &MainWindow::onSoloToggled);
   connect(arrangement_, &ArrangementView::gainChanged, this, &MainWindow::onGainChanged);
@@ -7734,7 +7743,7 @@ void MainWindow::refreshFromModel() {
 // the next. Handing each pane its own history of that number is precisely how the panes came to disagree.
 void MainWindow::refreshTimelineScale() {
   if (timeline_ == nullptr) return;
-  timeline_->setOriginX(kTimelineOrigin);
+  timeline_->setOriginX(timelineOrigin_);
   // The two panes that hold the axis ITSELF (const pointer, mutated internally) get the object, so a scroll
   // one of them performs is visible to the other without a copy step that could round differently.
   if (arrangement_ != nullptr) {
@@ -8195,7 +8204,39 @@ std::vector<std::string> MainWindow::dividerSelfTest() {
   }
   selectRailForCheck(railBefore);
   QApplication::processEvents();
-  out.push_back(ok ? "dividers: PASS - handles enabled, and both positions are remembered and restored"
+  // ---- 4. THE TRACK LIST'S DIVIDER: DRAGGED, WIDENED, AND TAKEN BY THE WHOLE GUTTER ----
+  //
+  // The user: *"this divider between the timeline and the track list is still locked down, it needs to thicken up
+  // like the others are and allow me to move it (and when it moves the track name needs to expand). It also
+  // needs to be persistent."* Four claims, four numbers: the drag moves it, the name box grows with it, the
+  // shared axis origin follows (or the lanes would part company with the ruler), and the shell's remembered
+  // value matches so the settings file writes what the window shows.
+  if (arrangement_ != nullptr && timeline_ != nullptr) {
+    const int before = arrangement_->labelWidth();
+    QWidget* viewport = arrangement_->viewport();
+    const QPointF at(before, 40.0);
+    const QPointF to(before + 60.0, 40.0);
+    QMouseEvent press(QEvent::MouseButtonPress, at, viewport->mapToGlobal(at.toPoint()), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &press);
+    QMouseEvent move(QEvent::MouseMove, to, viewport->mapToGlobal(to.toPoint()), Qt::NoButton,
+                     Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &move);
+    QMouseEvent release(QEvent::MouseButtonRelease, to, viewport->mapToGlobal(to.toPoint()), Qt::LeftButton,
+                        Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(viewport, &release);
+    const int after = arrangement_->labelWidth();
+    const int axis = timeline_->originX();
+    std::snprintf(buf, sizeof(buf),
+                  "dividers: label column %d -> %d px after a +60 drag; shared axis origin %d, remembered %d",
+                  before, after, axis, timelineOrigin_);
+    out.push_back(buf);
+    if (after != before + 60 || axis != after || timelineOrigin_ != after) ok = false;
+    arrangement_->setLabelWidth(before);  // leave the session as it was found
+  }
+
+  out.push_back(ok ? "dividers: PASS - handles enabled, the label divider drags, and every position is "
+                     "remembered and restored"
                    : "dividers: FAIL - see the lines above");
   return out;
 }
@@ -8245,6 +8286,11 @@ void MainWindow::applyStoredViewSettings() {
   }
 
   storedDividerPercent_ = s.dividerPercent;
+  // THE LABEL COLUMN'S WIDTH, restored with everything else the view remembers. The clamp is the core's, so a
+  // hand-edited file cannot produce a column wider than the window.
+  timelineOrigin_ = std::clamp(s.timelineOrigin, akseq::config::kMinTimelineOrigin,
+                               akseq::config::kMaxTimelineOrigin);
+  if (arrangement_ != nullptr) arrangement_->setLabelWidth(timelineOrigin_);
   storedDividerPercentRack_ = s.dividerPercentRack;
   storedDividerApplied_ = false;
   applyStoredDivider();
@@ -8316,6 +8362,9 @@ void MainWindow::saveViewSettings() {
   if (!songFolder_.empty()) settings.songFolder = songFolder_.string();
 
   saveWindowGeometry(settings);
+  // The divider the user drags between the track list and the timeline, from the pane that is actually showing
+  // it rather than from the member - so the file records what the window looks like.
+  settings.timelineOrigin = arrangement_ != nullptr ? arrangement_->labelWidth() : timelineOrigin_;
 
   // TRY THE PREFERRED PATH, THEN THE OTHER CANDIDATES, AND REMEMBER WHICH ONE ACCEPTED.
   //

@@ -232,6 +232,7 @@ void clampSettings(Settings& settings) noexcept {
     settings.dividerPercentRack = std::max(kMinDividerPercent, 90 - settings.dividerPercent);
   }
   settings.arrangementZoom = std::clamp(settings.arrangementZoom, kMinZoom, kMaxZoom);
+  settings.timelineOrigin = std::clamp(settings.timelineOrigin, kMinTimelineOrigin, kMaxTimelineOrigin);
   // 0 is a real value here - it means "fit the pane" - so it is clamped separately rather than being
   // treated as an out-of-range zoom.
   if (settings.notationZoom != 0) {
@@ -366,6 +367,8 @@ Settings parseSettings(std::string_view text) {
       ok = parseDouble(value, settings.zoomEffectRackV);
     } else if (key == "arrangementZoom") {
           ok = parseInt(value, settings.arrangementZoom);
+    } else if (key == "timelineOrigin") {
+          ok = parseInt(value, settings.timelineOrigin);
         } else if (key == "loop") {
           ok = parseBool(value, settings.loop);
         } else if (key == "reverbWet") {
@@ -422,6 +425,7 @@ std::string formatSettings(const Settings& settings) {
   appendInt(out, "dividerPercentRack", value.dividerPercentRack);
   appendInt(out, "notationZoom", value.notationZoom);
   appendInt(out, "arrangementZoom", value.arrangementZoom);
+  appendInt(out, "timelineOrigin", value.timelineOrigin);
   appendBool(out, "timelineFit", value.timelineFit);
   appendDouble(out, "timelinePixelsPerTick", value.timelinePixelsPerTick);
   appendDouble(out, "zoomArrangementV", value.zoomArrangementV);

@@ -37,7 +37,7 @@ constexpr int kMaxRowPx = 44;
 constexpr int kRowGap = 4;
 constexpr int kRulerHeight = 22;
 
-// The label column's own parts, measured from the column's LEFT edge. `kTimelineOrigin` is 236, which is
+// The label column's own parts, measured from the column's LEFT edge. `labelWidth_` is 236, which is
 // what these have to fit inside; the row reads `N  <instrument>  [level]  <pan knob>  [M][S][W]`.
 constexpr int kNumberWidth = 16;
 constexpr int kNameMin = 48;
@@ -224,7 +224,7 @@ void ArrangementView::rebuildLayout() {
   akseq::view::SongLayoutOptions options;
   // THE LABEL COLUMN IS THE SHARED ORIGIN. Both panes have to start their timeline at the same pixel, or
   // "both panes match zoom" is only half true — the same tick would still be at two different x's.
-  options.labelWidth = kTimelineOrigin;
+  options.labelWidth = labelWidth_;
   options.rowHeight = static_cast<double>(rowHeightPx());
   options.rowGap = kRowGap;
   options.rulerHeight = kRulerHeight;
@@ -312,7 +312,7 @@ void ArrangementView::updateScrollBars() {
   // the scale is handed over CONST precisely so a pane cannot change the axis its siblings are drawing.
   // The shell re-fits from its own sizing, where it knows how wide the work area actually is.
   const int contentW =
-      kTimelineOrigin + static_cast<int>(std::lround(scale_->span() * scale_->pixelsPerTick()));
+      labelWidth_ + static_cast<int>(std::lround(scale_->span() * scale_->pixelsPerTick()));
 
   horizontalScrollBar()->setRange(0, std::max(0, contentW - availW));
   horizontalScrollBar()->setPageStep(availW);
@@ -340,7 +340,7 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
   // be there."
   //
   // So every part is laid out from the column's left edge at x=0 and they all end before
-  // `kTimelineOrigin`, where the timeline begins. The panel is 18x16 rather than 22x16 because three
+  // `labelWidth_`, where the timeline begins. The panel is 18x16 rather than 22x16 because three
   // fixed-width parts plus a name have to fit in 236px, and the buttons are the least important thing to
   // spend width on.
   const int x = metrics::kPad;
@@ -358,7 +358,7 @@ ArrangementView::RowParts ArrangementView::rowPartsFor(const akseq::view::TrackR
   // is the control the user's own spec names, in the order it names it, and it is the pair a hand goes to
   // while playing; the new control is appended after it rather than inserted into it. The three
   // rectangles keep the same x — only which letter sits in which one moves.
-  const int rightEdge = kTimelineOrigin - metrics::kPad;
+  const int rightEdge = labelWidth_ - metrics::kPad;
   parts.write = QRect(rightEdge - kButtonWidth, cy - 8, kButtonWidth, 16);
   parts.solo = QRect(parts.write.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
   parts.mute = QRect(parts.solo.left() - 2 - kButtonWidth, cy - 8, kButtonWidth, 16);
@@ -546,8 +546,8 @@ std::int32_t ArrangementView::tickForX(int x) const {
   // THE COORDINATE SPACES, which this had backwards.
   //
   // A mouse event's x is VIEWPORT-relative; the axis's `xForTick` is WIDGET-relative and its origin is
-  // `kTimelineOrigin`. So the body position is `x - origin + scroll`... except that `viewport()` starts at the
-  // scroll area's own left edge, which is already `kTimelineOrigin` across. Mixing the two gave a tick that
+  // `labelWidth_`. So the body position is `x - origin + scroll`... except that `viewport()` starts at the
+  // scroll area's own left edge, which is already `labelWidth_` across. Mixing the two gave a tick that
   // drifted further from the pointer the further right it was clicked - "it jumps all over the place" - while a
   // click near the ruler's left edge (small x, scrolled) happened to land close enough to look right.
   //
@@ -555,7 +555,7 @@ std::int32_t ArrangementView::tickForX(int x) const {
   //   bodyX = originX() - scrollbarValue();  tick = (x - bodyX) / ppt
   const double ppt = scale_->pixelsPerTick();
   if (ppt <= 0.0) return 0;
-  const int bodyX = kTimelineOrigin - scale_->scrollX();
+  const int bodyX = labelWidth_ - scale_->scrollX();
   const double tick = static_cast<double>(x - bodyX) / ppt;
   const std::int32_t last = scale_->span();
   if (tick <= 0.0) return 0;
@@ -771,7 +771,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
 
   for (const auto& mark : layout_.measures) {
     const int x = scale_->xForTick(mark.tick);
-    if (x < kTimelineOrigin - 1 || x > viewW) continue;
+    if (x < labelWidth_ - 1 || x > viewW) continue;
     const bool strong = mark.number > 0 && (mark.number % 4 == 1);
     p.setPen(strong ? theme_.gridLineStrong : theme_.gridLine);
     p.drawLine(x, strong ? 0 : kRulerHeight / 2, x, kRulerHeight - 1);
@@ -835,7 +835,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     // Strong every fourth measure, matching the ruler's own accents above.
     for (const auto& mark : layout_.measures) {
       const int x = scale_->xForTick(mark.tick);
-      if (x < kTimelineOrigin || x > viewW) continue;
+      if (x < labelWidth_ || x > viewW) continue;
       p.setPen(mark.number > 0 && mark.number % 4 == 1 ? theme_.gridLineStrong : theme_.gridLine);
       p.drawLine(x, y, x, y + row.height - 1);
     }
@@ -928,7 +928,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
     // list's z-index value is set low, if I scroll down the notes go over top of it"). IntersectClip keeps
     // both: the row's rectangle AND the band below the ruler.
     p.save();
-    p.setClipRect(QRect(kTimelineOrigin, y, std::max(0, viewW - kTimelineOrigin), row.height),
+    p.setClipRect(QRect(labelWidth_, y, std::max(0, viewW - labelWidth_), row.height),
                   Qt::IntersectClip);
 
     const QColor ink = theme_.trackColour(static_cast<int>(row.track));
@@ -963,7 +963,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
         // §10.5: "the duration encodes the full span, and the two-tick cut is the driver's, not the file's".
         const int x1 = scale_->xForTick(
             e.tick + akseq::codec::akao::writtenTicksOfNote(*eventsSource, ei));
-        if (x1 < kTimelineOrigin || x0 > viewW) continue;
+        if (x1 < labelWidth_ || x0 > viewW) continue;
         // A note is a short bar at a fixed height, which is what makes the texture readable: a two-tick
         // note must still be a visible mark.
         const double norm = (highKey == lowKey) ? 0.5 : static_cast<double>(e.key - lowKey) / span;
@@ -981,7 +981,7 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
       const QColor regionInk = ink.lighter(140);
       for (std::size_t pass = 0; pass < region.passes.size(); ++pass) {
         const QRect box = regionRectFor(row, region, pass);
-        if (box.isEmpty() || box.right() < kTimelineOrigin || box.left() > viewW) continue;
+        if (box.isEmpty() || box.right() < labelWidth_ || box.left() > viewW) continue;
         ++lastPaintedRegionPasses_;
 
         // AN OUTLINE, NOT A FILL. A filled block hides the very notes it is meant to bracket, and the
@@ -1023,10 +1023,45 @@ void ArrangementView::paintEvent(QPaintEvent* event) {
   // `PlayheadOverlay` draws it once, over the whole editor. Nothing here draws it.
 
   // ---- the label column's right edge, drawn last so rows cannot paint over it --------------------
-  p.setPen(theme_.border);
-  p.drawLine(kTimelineOrigin, 0, kTimelineOrigin, viewH);
+  //
+  // AND DRAWN AS A HANDLE, NOT AS A HAIRLINE. It was `p.drawLine(labelWidth_, ...)` — one pixel of a colour
+  // that also draws rows, so the boundary the user is expected to drag was invisible as a control. The same
+  // `kDividerThickness` the splitter handles use, in the same border colour, brightening under the pointer:
+  // "it needs to thicken up like the others are".
+  {
+    const QRect band = labelDividerRect();
+    p.fillRect(band, labelHover_ ? theme_.borderStrong : theme_.border);
+  }
 
   lastPaintMs_ = static_cast<double>(timer.nsecsElapsed()) / 1.0e6;
+}
+
+// ---- the label column's divider: the width the user drags -----------------------------------------
+//
+// The user: *"this divider between the timeline and the track list is still locked down, it needs to thicken up
+// like the others are and allow me to move it (and when it moves the track name needs to expand)."* The column
+// edge used to be a one-pixel `drawLine` — not a handle: nothing showed it could be grabbed and nothing could
+// grab it. It is now `kDividerThickness` wide, centred on the column's edge, in the same width and hover
+// colour the splitter handles use, and a press inside it drags the width. The row's own controls are laid out
+// from this width, so widening the column widens the NAME box and nothing else moves.
+QRect ArrangementView::labelDividerRect() const {
+  const int half = metrics::kDividerThickness / 2;
+  return QRect(labelWidth_ - half, 0, metrics::kDividerThickness, viewport()->height());
+}
+
+bool ArrangementView::overLabelDivider(const QPoint& pos) const {
+  return labelDividerRect().contains(pos);
+}
+
+void ArrangementView::setLabelWidth(int width) {
+  const int clamped = std::clamp(width, akseq::config::kMinTimelineOrigin, akseq::config::kMaxTimelineOrigin);
+  if (clamped == labelWidth_) return;
+  labelWidth_ = clamped;
+  // THE LAYOUT MOVES WITH THE COLUMN, not just the paint: `rowPartsFor` derives every row rect from this
+  // width, so the name box takes the space the controls leave and the hit tests stay on the drawn controls.
+  rebuildLayout();
+  viewport()->update();
+  emit labelWidthChanged(labelWidth_);
 }
 
 void ArrangementView::mousePressEvent(QMouseEvent* event) {
@@ -1035,6 +1070,18 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
     return;
   }
   if (!hasLayout_) rebuildLayout();
+  {
+    const QPoint pos = event->position().toPoint();
+    // THE DIVIDER IS TESTED FIRST: it overlaps the ruler strip and the top row's edge, so a press on it has to
+    // resize rather than seek, and the ruler's own test comes later in this handler.
+    if (overLabelDivider(pos)) {
+      labelDragActive_ = true;
+      labelDragStartX_ = pos.x();
+      labelDragStartWidth_ = labelWidth_;
+      setCursor(Qt::SplitHCursor);
+      return;
+    }
+  }
 
   const QPoint pos = event->position().toPoint();
 
@@ -1063,7 +1110,7 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
   // THE RULER SEEKS, and this must come BEFORE the row lookup: the ruler has no row, so `rowAtPoint` returns -1
   // and the old code returned there, leaving a press on the ruler strip with no effect. The zoom buttons above are
   // tested first because they share this strip.
-  if (pos.y() < kRulerHeight && pos.x() >= kTimelineOrigin) {
+  if (pos.y() < kRulerHeight && pos.x() >= labelWidth_) {
     draggingSeek_ = true;
     seekFromX(pos.x());
     return;
@@ -1078,12 +1125,12 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
 
   // A PRESS TO THE RIGHT OF THE CONTROLS IS A SEEK. The lane's empty area is the most natural place to click, and
   // it was previously inert: it fell through to nothing because it holds no control and no region.
-  if (pos.x() >= kTimelineOrigin && !parts.row.contains(pos)) {
+  if (pos.x() >= labelWidth_ && !parts.row.contains(pos)) {
     draggingSeek_ = true;
     seekFromX(pos.x());
     return;
   }
-  if (pos.x() >= kTimelineOrigin && parts.row.contains(pos)) {
+  if (pos.x() >= labelWidth_ && parts.row.contains(pos)) {
     // Inside the label column: not a seek. The controls there are handled below.
   }
 
@@ -1172,7 +1219,7 @@ void ArrangementView::mousePressEvent(QMouseEvent* event) {
     return;
   }
   // A press on the note texture also selects: it is the music, and the music belongs to this track.
-  if (pos.x() >= kTimelineOrigin) {
+  if (pos.x() >= labelWidth_) {
     setSelectedTrack(track);
     emit trackSelected(track);
   }
@@ -1215,6 +1262,21 @@ void ArrangementView::applyMixerDrag(const QPoint& pos) {
 }
 
 void ArrangementView::mouseMoveEvent(QMouseEvent* event) {
+  // THE DIVIDER DRAG OWNS THE GESTURE while it is active, and a bare hover near the edge offers the resize
+  // cursor - a handle nobody can see is a handle nobody uses.
+  if (labelDragActive_) {
+    const int x = event->position().toPoint().x();
+    setLabelWidth(labelDragStartWidth_ + (x - labelDragStartX_));
+    return;
+  }
+  {
+    const bool over = overLabelDivider(event->position().toPoint());
+    if (over != labelHover_) {
+      labelHover_ = over;
+      viewport()->update();
+    }
+    setCursor(over ? Qt::SplitHCursor : Qt::ArrowCursor);
+  }
   // DRAGGING THE RULER SCRUBS, which is what a ruler is for. Only while the button is held, so a bare hover
   // cannot move the position.
   if (draggingSeek_) {
@@ -1247,6 +1309,16 @@ void ArrangementView::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void ArrangementView::mouseReleaseEvent(QMouseEvent* event) {
+  // The divider's gesture ends here: the width was applied on every move, so there is nothing left to do but
+  // drop the drag state and let the pointer decide its own cursor again.
+  if (labelDragActive_) {
+    labelDragActive_ = false;
+    const bool over = overLabelDivider(event->position().toPoint());
+    labelHover_ = over;
+    setCursor(over ? Qt::SplitHCursor : Qt::ArrowCursor);
+    viewport()->update();
+    return;
+  }
   draggingSeek_ = false;
   if (drag_ == Drag::Region) {
     const int track = dragTrack_;
@@ -1308,6 +1380,11 @@ void ArrangementView::wheelEvent(QWheelEvent* event) {
 }
 
 void ArrangementView::leaveEvent(QEvent* event) {
+  if (labelHover_) {
+    labelHover_ = false;
+    viewport()->update();
+  }
+  setCursor(Qt::ArrowCursor);
   if (hoverTrack_ != -1) {
     hoverTrack_ = -1;
     viewport()->update();

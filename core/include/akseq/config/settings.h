@@ -75,6 +75,10 @@ struct Settings {
   // The pane divider, as a percentage of the pane area so it survives a different window size.
   int dividerPercent = 42;
   int dividerPercentRack = 25;
+  // The label column's width in pixels: the divider the user drags between the track list and the timeline.
+  // Spelled as a literal because `Settings` is declared before the bounds block below; the `static_assert`
+  // beside that block keeps the two in step.
+  int timelineOrigin = 236;
   int notationZoom = 0;  // 0 means "fit the pane"
   int arrangementZoom = 100;
 
@@ -150,6 +154,20 @@ inline constexpr int kMinZoom = 5;
 inline constexpr int kMaxZoom = 800;
 inline constexpr int kMinDividerPercent = 5;
 inline constexpr int kMaxDividerPercent = 95;
+
+// THE TRACK LIST'S OWN WIDTH, IN PIXELS — the column the arrangement draws its label column in and the axis,
+// the lanes and the piano roll all start at, so it is ONE number for all of them (docs/30's "the origin is one
+// number, not three"). It used to be the compile-time `kTimelineOrigin = 236` with no way to change it, and the
+// user: *"this divider between the timeline and the track list is still locked down, it needs to thicken up
+// like the others are and allow me to move it (and when it moves the track name needs to expand). It also
+// needs to be persistent."* The default is that same 236, so an untouched profile is unchanged, and the bounds
+// are what "the track name needs to expand" can actually use: the row's own controls need about 190 px, and a
+// column wider than half a large window would leave no timeline.
+inline constexpr int kDefaultTimelineOrigin = 236;
+inline constexpr int kMinTimelineOrigin = 120;
+inline constexpr int kMaxTimelineOrigin = 480;
+// `Settings::timelineOrigin` above uses the literal form of this default; if one moves, the other must.
+static_assert(kDefaultTimelineOrigin == 236, "Settings::timelineOrigin's default must match this constant");
 
 // THE ARRANGEMENT'S FLOOR, IN PIXELS — A PERCENTAGE ALONE CANNOT HOLD THE TRACK LIST ON SCREEN.
 //

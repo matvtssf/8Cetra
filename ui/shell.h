@@ -329,6 +329,10 @@ class MainWindow : public QMainWindow {
   // half is the defect docs/30 records: a scale that came from the FILE was recorded as this session's choice.
   bool storedScaleApplied_ = false;
   void applyStoredDivider();
+  // THE USER'S LABEL-COLUMN WIDTH, the one number the arrangement's divider moves and the shared timeline
+  // axis, the lanes and the piano roll all start at. Loaded from the settings file, applied to the views, and
+  // written back on every drag.
+  int timelineOrigin_ = akseq::config::kDefaultTimelineOrigin;
   // Records BOTH handle positions from the live splitter into `storedDividerPercent_` /
   // `storedDividerPercentRack_` - the numbers `saveViewSettings` writes and `applyStoredDivider` restores.
   // Called by the mouse-gated drag handler, and directly by `dividerSelfTest` so the persistence path can be

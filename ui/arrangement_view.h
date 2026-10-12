@@ -182,7 +182,14 @@ class ArrangementView : public QAbstractScrollArea {
   [[nodiscard]] std::string measureReport() const;
   // The x where the timeline body starts in this pane. Reported so the shell can assert that the
   // arrangement and the notation put tick 0 at the SAME pixel, which is what "in sync" means.
-  [[nodiscard]] int timelineOriginX() const { return kTimelineOrigin; }
+  [[nodiscard]] int timelineOriginX() const { return labelWidth_; }
+  // THE LABEL COLUMN'S WIDTH, WHICH THE USER DRAGS. The user: *"this divider between the timeline and the track
+  // list is still locked down, it needs to thicken up like the others are and allow me to move it (and when it
+  // moves the track name needs to expand). It also needs to be persistent."* The column's width IS the origin,
+  // so this is the one number the divider moves, the shell pushes into the shared `TimelineScale`, and the
+  // settings file remembers.
+  [[nodiscard]] int labelWidth() const noexcept { return labelWidth_; }
+  void setLabelWidth(int width);
   // The pixels-per-tick this pane actually draws with, so "the panes are in sync" can be checked as a
   // number instead of as an eyesight test. Comparing ORIGINS alone passed while the notation drew at 17x
   // the arrangement's scale.
@@ -199,6 +206,9 @@ class ArrangementView : public QAbstractScrollArea {
   }
 
  signals:
+  // THE DIVIDER WAS MOVED: the shell takes this, updates the shared axis origin and remembers it. One signal
+  // rather than the pane writing settings, so the pane stays a widget and the persistence stays in one place.
+  void labelWidthChanged(int width);
   void trackSelected(int track);
   void muteToggled(int track);
   void soloToggled(int track);
@@ -296,6 +306,17 @@ class ArrangementView : public QAbstractScrollArea {
   int selectedTrack_ = -1;
   std::uint64_t mutedMask_ = 0;
   std::uint64_t soloMask_ = 0;
+  // THE LABEL COLUMN'S WIDTH, AND THE STATE OF A DRAG ON ITS DIVIDER. Defaulted to the shared origin so an
+  // untouched profile is pixel-identical to before this existed.
+  int labelWidth_ = kTimelineOrigin;
+  bool labelDragActive_ = false;
+  int labelDragStartX_ = 0;
+  int labelDragStartWidth_ = kTimelineOrigin;
+  bool labelHover_ = false;
+  // The divider band, in the pane's coordinates: the handle is `kDividerThickness` wide, centred on the
+  // column's edge, and a press inside it starts a drag rather than selecting a row.
+  [[nodiscard]] QRect labelDividerRect() const;
+  [[nodiscard]] bool overLabelDivider(const QPoint& pos) const;
   double lastPaintMs_ = 0.0;
   int lastPaintedBlips_ = 0;
   int lastPaintedRegionPasses_ = 0;

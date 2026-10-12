@@ -37,6 +37,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+
+#include "akseq/config/settings.h"
 #include <utility>
 
 namespace akseq::ui {
@@ -46,7 +48,11 @@ namespace akseq::ui {
 // two panes could not line up. Wide enough for the arrangement's one-line track row — the channel
 // number, the instrument name, the pan pot and the M/S buttons — which is the row the user asked for:
 // "It should read for track one for example: 1 <currently playing instrument name> <pan pot> [M] [S]".
-inline constexpr int kTimelineOrigin = 236;
+//
+// AND IT IS A DEFAULT NOW, NOT A LAW: the same number is the settings file's `timelineOrigin`, because the
+// user drags the divider between the track list and the timeline and the whole gutter has to follow. The
+// default lives in core so the settings and the views cannot disagree about it.
+inline constexpr int kTimelineOrigin = akseq::config::kDefaultTimelineOrigin;
 
 // How wide the PIANO KEYS themselves are drawn inside the shared gutter. The column is `kTimelineOrigin`
 // wide so the notation's bars line up with the arrangement's and the rack's — which the user asked for in
