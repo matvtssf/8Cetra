@@ -496,6 +496,13 @@ struct RegridReport {
   std::size_t coarsenedRuns = 0; // control runs resampled onto a larger (writable) spacing
   std::int32_t worstShift = 0;  // largest tick move, in ticks
   std::size_t movedMaterially = 0;  // events moved by more than ~0.5 s (see the note where it is set)
+  // THE TWO PASSES COUNTED APART, so a large shift can be attributed instead of guessed.
+  std::size_t pass1Moved = 0;   // events pushed forward by the cursor clamp
+  std::int32_t pass1Worst = 0;  // the largest such push, in ticks
+  std::size_t pass1Materially = 0;  // and how many of them exceed ~0.5 s
+  std::size_t pass2Moved = 0;   // events moved by the control-run resample
+  std::int32_t pass2Worst = 0;
+  std::size_t pass2Materially = 0;
   std::int32_t stretchedBy = 0; // how much later the track's end landed, in ticks
 };
 
@@ -514,7 +521,16 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
   {
     std::int32_t cursor = 0;
     for (Event& event : track.events) {
-      if (event.tick < cursor) event.tick = cursor;
+      if (event.tick < cursor) {
+        // COUNTED SEPARATELY FROM PASS 2. `movedMaterially` is reported per track and both passes can
+        // set it, so without this split there is no way to tell which one owns a large shift - and
+        // assuming (wrongly) that the resample owned it cost a round.
+        report->pass1Moved += 1;
+        const std::int32_t push = cursor - event.tick;
+        report->pass1Worst = std::max(report->pass1Worst, push);
+        if (push > 63) report->pass1Materially += 1;
+        event.tick = cursor;
+      }
       const std::int32_t span = eventOwnsTime(event) ? std::max(spanOfOwnTime(event), 1) : 0;
       cursor = event.tick + span;
     }
@@ -594,6 +610,11 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
             if (track.events[i].tick != at) {
               ++report->moved;
               report->worstShift = std::max(report->worstShift, track.events[i].tick - at);
+              // PASS 2'S OWN COUNT, so the resample's contribution is separable from pass 1's.
+              ++report->pass2Moved;
+              const std::int32_t shift2 = std::abs(track.events[i].tick - at);
+              report->pass2Worst = std::max(report->pass2Worst, shift2);
+              if (shift2 > 63) report->pass2Materially += 1;
             }
             track.events[i].tick = at;
             at += chosen;
@@ -612,8 +633,7 @@ void regridTrackToWritableTicks(Track& track, RegridReport* report) {
     if (track.events[i].tick != original[i]) {
       ++report->moved;
       const std::int32_t shift = track.events[i].tick - original[i];
-      report->worstShift = std::max(report->worstShift, shift);
-      // A SHIFT THE EAR CAN ACTUALLY NOTICE. `worstShift` alone is a poor signal: it reports the single
+      report->worstShift = std::max(report->worstShift, shift);      // A SHIFT THE EAR CAN ACTUALLY NOTICE. `worstShift` alone is a poor signal: it reports the single
       // largest move, and one resampled control run can be large in ticks while landing inside a note
       // that was going to sound for that long anyway. This counts the events moved by more than about
       // 0.5 s at the NES frame law (63 ticks, since one frame is 2 master ticks and 7.58 ms), which is
@@ -783,9 +803,13 @@ void layoutImageLessSequence(Sequence& seq) {
     std::snprintf(detail, sizeof(detail),
                   "the image-less model's ticks are finer than AKAO's delta table (no 1-, 2- or "
                   "5-tick wait exists), so %zu event tick(s) were moved to reach a writable spacing - "
-                  "%zu of them by more than half a second, the largest by %.1f ms; no event was dropped, "
-                  "every note keeps its span, and the track's end tick is unchanged",
-                  regrid.moved, regrid.movedMaterially, worstMs);
+                  "%zu of them by more than half a second (pass 1 cursor clamp: %zu moved / %zu large / "
+                  "worst %d ticks; pass 2 control resample: %zu moved / %zu large / worst %d ticks), "
+                  "the largest by %.1f ms; no event was dropped, every note keeps its span, and the "
+                  "track's end tick is unchanged",
+                  regrid.moved, regrid.movedMaterially, regrid.pass1Moved, regrid.pass1Materially,
+                  regrid.pass1Worst, regrid.pass2Moved, regrid.pass2Materially, regrid.pass2Worst,
+                  worstMs);
     seq.diagnostics.push_back(detail);
   }
 
