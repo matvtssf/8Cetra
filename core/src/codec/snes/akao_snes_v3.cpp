@@ -1,0 +1,796 @@
+// Akao Sequencer — SNES AKAO Version 3 (Final Fantasy V) decoder. Implementation.
+//
+// The traps this file is written around — the register-block offset, the zero-page header, the
+// inverted note-index assignment, the relative `$FA`/`$F9` destination, the non-monotone
+// duration ladder and the loop-address directory field — are all documented in the header, with
+// the section of docs/44 each comes from. This file is the code for those statements.
+//
+// ONE THING TO KNOW BEFORE READING THE WALK: it uses the LOOP MODEL THAT WAS RECONCILED AGAINST
+// A SECOND WALKER, not the first one written. Allowing up to six revisits and following the loop
+// COUNT (rather than stopping at the first `$F1`) is what takes a census from 39 reported
+// failures to 108 on the same 536 tracks, and the two implementations agreed exactly once the
+// model was shared. A stricter model does not fail safe here — it silently under-reports.
+
+#include "akseq/codec/snes/akao_snes_v3.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace akseq::codec::snes {
+namespace {
+
+// --- the documented tables (docs/44 §3.1, §3.3) -----------------------------
+//
+// THE NOTE LENGTHS ARE THE DOCUMENT'S AND ARE ALSO FF5'S OWN, and they differ from FF4's:
+// indices 3/4 and 6/7 are transposed, which makes FF5's ladder ascend at 64->72 and 32->36.
+// Both tables were read from their own machines — FF5's here and FF4's from 67 FF4 snapshots,
+// searching for both candidate sequences so the answer was whichever exists. Do not "correct"
+// this table toward FF4's.
+constexpr std::array<std::uint8_t, kFf5NoteLengthCount> kNoteLengths = {
+    0xC0, 0x90, 0x60, 0x40, 0x48, 0x30, 0x20, 0x24, 0x18, 0x10, 0x0C, 0x08, 0x06, 0x04, 0x03,
+};
+
+// The 46 command operand widths, indexed by `cmd - $D2`. These are the driver's own table at
+// ARAM $1887; the values below were read out of that table, it is byte-identical in all 68
+// fixtures, and docs/44 §3.3 records that an exact search for these 46 bytes over $0200-$30FF
+// returns exactly ONE hit. So the "documented fallback" here is the driver's data and not a
+// guess — which is the only kind of fallback worth having.
+constexpr std::array<std::uint8_t, kFf5CommandCount> kCommandLengths = {
+    0x01, 0x02, 0x01, 0x02, 0x02, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03, 0x02, 0x02, 0x00, 0x00, 0x00,
+    0x00,
+};
+
+// DSP `DIR` ($5D) is $1B in all 68 fixtures (docs/44 §2.3), so the hardware's sample directory
+// page is $1B.
+constexpr std::uint8_t kSampleDirectoryPage = 0x1B;
+
+// The 18-byte signature of the dispatcher at ARAM $0588 (docs/44 §3.3). The three `MOV A,!abs+Y`
+// operands are wildcards: the pattern fixes the SHAPE and the code yields the addresses, which is
+// the difference between locating a table and hard-coding one.
+//
+//   A8 D2        SBC A,#$D2
+//   1C           ASL A
+//   FD           MOV Y,A
+//   F6 ?? ??     MOV A,!<high array>+Y     <- the handler table's HIGH half
+//   2D           PUSH A
+//   F6 ?? ??     MOV A,!<low array>+Y      <- the handler table's LOW half
+//   2D           PUSH A
+//   DD           MOV A,Y
+//   5C           LSR A
+//   FD           MOV Y,A
+//   F6 ?? ??     MOV A,!<length table>+Y   <- the operand-width table
+constexpr std::array<std::uint8_t, 18> kDispatchSignature = {
+    0xA8, 0xD2, 0x1C, 0xFD, 0xF6, 0x00, 0x00, 0x2D, 0xF6,
+    0x00, 0x00, 0x2D, 0xDD, 0x5C, 0xFD, 0xF6, 0x00, 0x00,
+};
+// Byte offsets inside the signature where each address operand begins.
+constexpr std::size_t kSigHighArray = 5;
+constexpr std::size_t kSigLowArray = 9;
+constexpr std::size_t kSigLengthTable = 16;
+
+// The command codes with a meaning established well enough to name. Everything else is reported
+// as `cmd_XX` rather than given a plausible-sounding name it has not earned.
+struct CommandName {
+  std::uint8_t opcode;
+  const char* mnemonic;
+};
+constexpr std::array<CommandName, 10> kNamedCommands = {{
+    {0xD6, "PitchSlide"},
+    {0xD2, "Volume"},
+    {0xD3, "VolumeFade"},
+    {0xD4, "Pan"},
+    {0xD5, "PanFade"},
+    {0xF0, "LoopStart"},
+    {0xF1, "LoopEnd"},
+    {0xF9, "LoopBreak"},
+    {0xFA, "Goto"},
+    {0xF2, "End"},
+}};
+
+[[nodiscard]] const char* commandMnemonic(std::uint8_t opcode) noexcept {
+  for (const auto& c : kNamedCommands) {
+    if (c.opcode == opcode) return c.mnemonic;
+  }
+  if (opcode >= 0xFC) return "End";  // $FC..$FF are documented duplicates of End
+  return "cmd";
+}
+
+// --- BRR ---------------------------------------------------------------------
+//
+// A BRR block is 9 bytes and its first byte carries END in bit 0 and LOOP in bit 1. The
+// sample direct is a START and a LOOP ADDRESS, so the LENGTH has to come from walking the
+// blocks to the one that carries END (docs/44 §2.3, §6).
+constexpr int kBrrBlockBytes = 9;
+constexpr int kBrrMaxBlocks = 4000;  // the largest sample in the fixtures is 500 blocks
+
+struct BrrWalk {
+  std::uint32_t lengthBytes = 0;
+  bool endFound = false;
+  bool loopFlagSeen = false;
+};
+
+[[nodiscard]] BrrWalk walkBrr(const std::array<std::uint8_t, kSpcAramSize>& aram,
+                              std::uint16_t start) noexcept {
+  BrrWalk out;
+  if (start == 0 || start >= kSpcAramSize) return out;
+  std::uint32_t addr = start;
+  for (int i = 0; i < kBrrMaxBlocks; ++i) {
+    if (addr + kBrrBlockBytes > kSpcAramSize) break;
+    const std::uint8_t b0 = aram[addr];
+    // A range nibble above 12 is not valid BRR; treat it as the end of the data rather than
+    // walking further into whatever follows.
+    if ((b0 >> 4) > 12) break;
+    if ((b0 & 0x02) != 0) out.loopFlagSeen = true;
+    if ((b0 & 0x01) != 0) {
+      out.endFound = true;
+      out.lengthBytes = addr + kBrrBlockBytes - start;
+      return out;
+    }
+    addr += kBrrBlockBytes;
+  }
+  return out;
+}
+
+// --- little helpers ----------------------------------------------------------
+
+[[nodiscard]] std::uint16_t rd16(const std::array<std::uint8_t, kSpcAramSize>& aram,
+                                 std::uint32_t addr) noexcept {
+  return static_cast<std::uint16_t>(aram[addr & 0xFFFF] |
+                                    (aram[(addr + 1) & 0xFFFF] << 8));
+}
+
+[[nodiscard]] std::string hex4(std::uint32_t v) {
+  char buf[8];
+  std::snprintf(buf, sizeof(buf), "$%04X", v & 0xFFFF);
+  return buf;
+}
+
+[[nodiscard]] std::string dec(long long v) {
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "%lld", v);
+  return buf;
+}
+
+// Is this address inside a region that is byte-identical in EVERY FF5 snapshot? A track script
+// cannot live there, so a walk that arrives here has gone wrong — and because `$FA`/`$F9`
+// operands are RELATIVE to an unmeasured base, "wrong" is the expected outcome of the absolute
+// reading rather than a bug in the stream.
+//
+// THE WHOLE STATIC SET, NOT JUST THE DRIVER. docs/44 §2.2 measures 22,864 identical bytes and
+// they are not one block: the driver at $01FF-$19EF is 6,129 of them, and a further 6,249 sit at
+// $30AE-$4916 and 10,241 at $D200-$FA00. An earlier version of this check tested only
+// $01FF-$19EF, which let a desynchronised track walk into the constant sample-area tail and the
+// echo buffer without complaint — measured on 101 Ahead on our Way, whose track 0 reaches
+// $30xx. The three ranges below are the ones this project measured itself (Phase 0 ground truth
+// agreed with the document byte for byte).
+struct StaticRange {
+  std::uint16_t low;
+  std::uint16_t high;  // exclusive
+};
+constexpr StaticRange kStaticRanges[] = {
+    {0x01FF, 0x19F0},  // the driver: code and its static tables
+    {0x30AE, 0x4917},  // constant; driver tables and the tail of the copied image
+    {0xD200, 0xFA01},  // constant; the echo buffer (DSP ESA is $D2 in every song)
+};
+
+[[nodiscard]] bool inDriverStaticRegion(std::uint16_t addr) noexcept {
+  for (const auto& r : kStaticRanges) {
+    if (addr >= r.low && addr < r.high) return true;
+  }
+  return false;
+}
+
+// The song-data region: everything that is not the driver and not the SPC stack page. Used only
+// as a sanity bound on a jump destination.
+constexpr std::uint16_t kSongRegionLow = 0x1B00;
+constexpr std::uint16_t kSongRegionHigh = 0xD200;
+
+[[nodiscard]] bool inSongRegion(std::uint16_t addr) noexcept {
+  return addr >= kSongRegionLow && addr < kSongRegionHigh;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Documented tables
+// ---------------------------------------------------------------------------------------------
+
+std::span<const std::uint8_t> ff5DocumentedNoteLengths() noexcept { return kNoteLengths; }
+
+std::span<const std::uint8_t> ff5DocumentedCommandLengths() noexcept { return kCommandLengths; }
+
+std::span<const std::uint8_t> ff5DocumentedSampleDirectoryPage() noexcept {
+  static const std::array<std::uint8_t, 1> page{kSampleDirectoryPage};
+  return page;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Note classification
+// ---------------------------------------------------------------------------------------------
+
+Ff5NoteClass ff5ClassifyNoteOpcode(std::uint8_t opcode) noexcept {
+  if (opcode <= kFf5NoteClassMaxOpcode) return Ff5NoteClass::Note;
+  if (opcode <= kFf5Index12MaxOpcode) return Ff5NoteClass::Index12;
+  return Ff5NoteClass::Index13;
+}
+
+const char* ff5NoteClassName(Ff5NoteClass cls) noexcept {
+  switch (cls) {
+    case Ff5NoteClass::Note:
+      return "note";
+    case Ff5NoteClass::Index12:
+      // THE ONE NAMED ASSUMPTION. `kFf5Index12IsTie` is the switch; this is the only place the
+      // class is spelled. docs/44 §3.2 tags it [V] and §4.1 tags it [?]; the two sections
+      // disagree in confidence, so it is represented as a switch rather than a fact.
+      return kFf5Index12IsTie ? "tie" : "rest";
+    case Ff5NoteClass::Index13:
+      return kFf5Index12IsTie ? "rest" : "tie";
+  }
+  return "?";
+}
+
+bool ff5SuppressesKeyOff(Ff5NoteClass cls) noexcept {
+  // VERIFIED, and independent of the naming: the prescan at ARAM $0632-$0651 sets the per-voice
+  // bit for `$B4 <= opcode < $C3` exactly, and that bit gates the key-off request at
+  // ARAM $0346-$0351. So index 12 is the class that holds a note on, whatever it is called.
+  return cls == Ff5NoteClass::Index12;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Table location
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// Find the driver's dispatcher by its instruction signature and pull the three table addresses
+// out of its own operands. Returns false when the signature is absent, and then the caller uses
+// the documented addresses and says so.
+bool locateDispatch(const SpcFile& spc, std::uint16_t* lowArray, std::uint16_t* highArray,
+                    std::uint16_t* lengthTable) {
+  const auto& aram = spc.aram;
+  for (std::size_t i = 0; i + kDispatchSignature.size() <= kSpcAramSize; ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < kDispatchSignature.size(); ++j) {
+      const bool wildcard = (j >= kSigHighArray && j < kSigHighArray + 2) ||
+                            (j >= kSigLowArray && j < kSigLowArray + 2) ||
+                            (j >= kSigLengthTable && j < kSigLengthTable + 2);
+      if (!wildcard && aram[i + j] != kDispatchSignature[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (!match) continue;
+    const std::uint16_t high = rd16(aram, static_cast<std::uint32_t>(i + kSigHighArray));
+    const std::uint16_t low = rd16(aram, static_cast<std::uint32_t>(i + kSigLowArray));
+    const std::uint16_t len = rd16(aram, static_cast<std::uint32_t>(i + kSigLengthTable));
+    // STRUCTURAL VALIDATION, and it is what makes this a location rather than a coincidence.
+    // The dispatcher pushes the HIGH half first and the LOW half second, so the pair must be
+    // adjacent with high == low + 1; the length table must be a distinct address; and all three
+    // must be inside the driver's static region.
+    if (high != static_cast<std::uint16_t>(low + 1)) continue;
+    if (len == low || len == high) continue;
+    if (!inDriverStaticRegion(low) || !inDriverStaticRegion(len)) continue;
+    *lowArray = low;
+    *highArray = high;
+    *lengthTable = len;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::vector<std::uint8_t> readFf5NoteLengths(const SpcFile& spc, std::uint16_t address,
+                                             bool* fromDriver) {
+  std::vector<std::uint8_t> out;
+  if (fromDriver != nullptr) *fromDriver = false;
+  // The driver's table is located by its 15-byte value sequence, which docs/44 §3.1 records as
+  // present verbatim and uniquely. Searching for the VALUES is safe here precisely because the
+  // address was already established from the code that indexes it — this confirms contents, and
+  // the caller passes the address.
+  if (address != 0 && static_cast<std::uint32_t>(address) + kFf5NoteLengthCount <= kSpcAramSize) {
+    out.assign(spc.aram.begin() + address, spc.aram.begin() + address + kFf5NoteLengthCount);
+    if (out == std::vector<std::uint8_t>(kNoteLengths.begin(), kNoteLengths.end())) {
+      if (fromDriver != nullptr) *fromDriver = true;
+      return out;
+    }
+    out.clear();
+  }
+  // Fallback: search the driver region for the sequence. $19F0 is the end of the driver's own
+  // static block (docs/44 §2.2), which is where a driver table can be.
+  for (std::uint32_t i = 0x0100; i + kFf5NoteLengthCount <= 0x19F0; ++i) {
+    if (std::equal(kNoteLengths.begin(), kNoteLengths.end(), spc.aram.begin() + i)) {
+      out.assign(spc.aram.begin() + i, spc.aram.begin() + i + kFf5NoteLengthCount);
+      if (fromDriver != nullptr) *fromDriver = true;
+      return out;
+    }
+  }
+  out.assign(kNoteLengths.begin(), kNoteLengths.end());
+  return out;
+}
+
+Ff5Tables locateFf5Tables(const SpcFile& spc) {
+  Ff5Tables t;
+
+  std::uint16_t low = 0, high = 0, len = 0;
+  const bool found = locateDispatch(spc, &low, &high, &len);
+
+  if (found) {
+    t.dispatchFromDriver = true;
+    t.handlerTableAddress = low;      // the LOW array; the pair is (low, low+1)
+    t.commandLengthAddress = len;
+    t.commandLengths.assign(spc.aram.begin() + len, spc.aram.begin() + len + kFf5CommandCount);
+    t.handlerAddresses.reserve(kFf5CommandCount);
+    for (int i = 0; i < kFf5CommandCount; ++i) {
+      const std::uint16_t lo =
+          spc.aram[static_cast<std::uint32_t>(low) + 2u * static_cast<std::uint32_t>(i)];
+      const std::uint16_t hi =
+          spc.aram[static_cast<std::uint32_t>(high) + 2u * static_cast<std::uint32_t>(i)];
+      t.handlerAddresses.push_back(static_cast<std::uint16_t>(lo | (hi << 8)));
+    }
+    t.allHandlersInDriverRange =
+        std::all_of(t.handlerAddresses.begin(), t.handlerAddresses.end(),
+                    [](std::uint16_t h) { return h >= 0x0200 && h < 0x1900; });
+  } else {
+    // Documented fallback (docs/44 §3.3). Recorded in the song's diagnostics by the caller.
+    t.handlerTableAddress = 0x182B;
+    t.commandLengthAddress = 0x1887;
+    t.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+  }
+
+  // The length table is validated against the driver's known law even on the fallback path: a
+  // table containing a width above 3 for a 2-byte-operand command space would desynchronise the
+  // walk immediately, so a mismatch is worth reporting rather than absorbing.
+  if (t.commandLengths.size() != static_cast<std::size_t>(kFf5CommandCount)) {
+    t.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+    t.dispatchFromDriver = false;
+  }
+
+  bool lengthsFromDriver = false;
+  // The duration table's address is established from the code (docs/44 §3.1) and is constant in
+  // the driver region; the value search confirms it.
+  t.noteLengths = readFf5NoteLengths(spc, 0x192F, &lengthsFromDriver);
+  t.noteLengthAddress = lengthsFromDriver ? 0x192F : 0;
+  t.noteLengthFromDriver = lengthsFromDriver;
+
+  // docs/44 Q-10: the VALUES are measured, the ORDERING is not. Stated on the struct so no
+  // consumer can miss it.
+  t.durationOrderingVerified = false;
+  return t;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Samples and instruments
+// ---------------------------------------------------------------------------------------------
+
+std::vector<Ff5SampleDirectoryEntry> readFf5SampleDirectory(const SpcFile& spc) {
+  std::vector<Ff5SampleDirectoryEntry> out;
+  const std::uint8_t page = spc.dsp[0x5D];
+  const std::uint32_t base = static_cast<std::uint32_t>(page) << 8;
+  for (int i = 0; i < 42; ++i) {
+    const std::uint32_t a = base + 4u * static_cast<std::uint32_t>(i);
+    if (a + 4 > kSpcAramSize) break;
+    Ff5SampleDirectoryEntry e;
+    e.index = i;
+    e.start = rd16(spc.aram, a);
+    e.loop = rd16(spc.aram, a + 2);
+    e.present = !(e.start == 0xFFFF || e.start == 0x0000);
+    e.resident = (i < 8);
+    if (e.present) {
+      const BrrWalk w = walkBrr(spc.aram, e.start);
+      e.lengthBytes = w.lengthBytes;
+      e.brrEndFound = w.endFound;
+      e.brrLoopFlagSeen = w.loopFlagSeen;
+    }
+    out.push_back(e);
+  }
+  return out;
+}
+
+Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc) {
+  Ff5InstrumentTables t;
+  // ARAM $1A00, 8 x u16. MEASURED: the leading 16 bytes are identical in all 68 fixtures and the
+  // first differing byte is $1A10. docs/44 §2.5 calls this range "varies" while §2.2's own map
+  // implies constant — the bytes say constant, and that is a finding reported with this task.
+  for (int i = 0; i < 8; ++i) {
+    t.tuning.push_back(rd16(spc.aram, 0x1A00u + 2u * static_cast<std::uint32_t>(i)));
+  }
+  // ARAM $1A80, 8 x 2 bytes; same measurement, first differing byte $1A90.
+  for (int i = 0; i < 8; ++i) {
+    const std::uint32_t a = 0x1A80u + 2u * static_cast<std::uint32_t>(i);
+    t.adsr.push_back({spc.aram[a], spc.aram[a + 1]});
+  }
+  return t;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Probing
+// ---------------------------------------------------------------------------------------------
+
+Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept {
+  Ff5Probe p;
+
+  // FF4's shape: eight u16 at ARAM $2000 that are pointers into the sequence area. In an FF5
+  // snapshot this region is SHARED SAMPLE DATA, so this test alone would give a false positive
+  // on many songs — which is exactly why the second half below exists.
+  int ff4Looking = 0;
+  for (int i = 0; i < 8; ++i) {
+    const std::uint16_t v = rd16(spc.aram, 0x2000u + 2u * static_cast<std::uint32_t>(i));
+    if (v >= 0x2000 && v < 0xD200) ++ff4Looking;
+  }
+  p.looksLikeFf4Header = (ff4Looking == 8);
+
+  // FF5's shape: the zero-page array. Count how many of the eight land in a plausible sequence
+  // region, and measure the minimum gap — the SHIFT TEST.
+  std::vector<std::uint16_t> ptrs;
+  for (int t = 0; t < kFf5TrackCount; ++t) {
+    const std::uint16_t v =
+        rd16(spc.aram, kFf5TrackPointerDp + 2u * static_cast<std::uint32_t>(t));
+    if (v != 0) ptrs.push_back(v);
+    if (inSongRegion(v)) ++p.zeroPagePointersInSongArea;
+  }
+  if (ptrs.size() >= 2) {
+    std::sort(ptrs.begin(), ptrs.end());
+    int minGap = 0x7FFFFFFF;
+    for (std::size_t i = 1; i < ptrs.size(); ++i) {
+      minGap = std::min<int>(minGap, ptrs[i] - ptrs[i - 1]);
+    }
+    p.minimumPointerGap = minGap;
+  }
+
+  // THE DISCRIMINATOR. The zero-page array must be populated and well spaced. The shift test's
+  // threshold is deliberately loose (16 bytes) because it only has to separate "eight separate
+  // stream starts" from "one stream read at eight offsets", and the observed values are 119 for
+  // the real array against 2, 1, 3, 4 for the rejected cluster.
+  const bool zeroPageShaped =
+      p.zeroPagePointersInSongArea >= 6 && (ptrs.size() < 2 || p.minimumPointerGap >= 16);
+  p.isFf5 = zeroPageShaped;
+  if (p.isFf5) {
+    p.reason = "zero-page track array present and well spaced";
+    if (p.looksLikeFf4Header) {
+      p.reason += "; $2000 also looks pointer-shaped, which in FF5 is shared sample data";
+    }
+  } else if (p.looksLikeFf4Header) {
+    p.reason = "FF4-shaped header at $2000 and no FF5 zero-page array";
+  } else {
+    p.reason = "neither layout recognised";
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The song walk
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr std::int32_t kEventBudget = 200000;
+constexpr int kMaxRevisits = 6;  // the reconciled loop model; see the file header
+
+struct WalkState {
+  std::int32_t tick = 0;
+  int octave = kFf5OctaveStartDefault;
+  int transpose = 0;
+  std::uint16_t pc = 0;
+  std::map<std::uint16_t, int> visits;
+  std::vector<std::pair<std::uint16_t, int>> loopStack;  // (body address, remaining or -1)
+  // $F9's COUNT, which is a per-loop-LEVEL counter rather than a jump count. The handler at
+  // ARAM $09A8 increments `!$FCA0+Y` (Y = the level) and jumps only when the incremented value
+  // EQUALS the operand, so the branch is taken once per `count` executions of that site.
+  std::map<int, int> loopBreakCounters;
+};
+
+}  // namespace
+
+base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes) {
+  Ff5Song song;
+
+  auto spcResult = loadSpc(spcBytes);
+  if (!spcResult.ok()) {
+    return {{}, spcResult.error};
+  }
+  const SpcFile& spc = *spcResult;
+  song.title = spc.title;
+  song.loadPc = spc.pc;
+
+  const Ff5Probe probe = probeFf5Spc(spc);
+  if (!probe.isFf5) {
+    base::Error e;
+    e.code = base::Code::NoSequence;
+    e.detail = "not an FF5 snapshot: " + probe.reason;
+    return {{}, e};
+  }
+
+  song.tables = locateFf5Tables(spc);
+  song.instruments = readFf5InstrumentTables(spc);
+
+  if (!song.tables.dispatchFromDriver) {
+    song.diagnostics.emplace_back(
+        "dispatch tables NOT located by signature in the snapshot; used the documented "
+        "addresses $182B/$1887 (docs/44 section 3.3)");
+  } else {
+    song.diagnostics.emplace_back(
+        "dispatch tables located by signature: handler low array at " +
+        hex4(song.tables.handlerTableAddress) + ", operand lengths at " +
+        hex4(song.tables.commandLengthAddress) + ", all 46 handlers inside $0200-$18FF: " +
+        (song.tables.allHandlersInDriverRange ? "yes" : "NO"));
+  }
+  if (!song.tables.allHandlersInDriverRange && song.tables.dispatchFromDriver) {
+    song.diagnostics.emplace_back(
+        "at least one handler address is outside $0200-$18FF; the handler table is suspect");
+  }
+  if (!song.tables.noteLengthFromDriver) {
+    song.diagnostics.emplace_back(
+        "note-duration table not confirmed at $192F; used the documented values");
+  }
+  song.diagnostics.emplace_back(
+      "note-duration ORDERING is UNVERIFIED (docs/44 Q-10): FF5's ladder ascends at 64->72 and "
+      "32->36, so durIndex is not assumed to order it by length");
+  song.diagnostics.emplace_back(
+      "note class $B4-$C2 is reported as '" +
+      std::string(kFf5Index12IsTie ? "tie" : "rest") +
+      "' by the named assumption kFf5Index12IsTie; the key-off suppression it performs is "
+      "verified, the NAME is not (docs/44 section 3.2 [V] vs 4.1 [?], Q-14)");
+  song.diagnostics.emplace_back(
+      "octave origin assumed to be " + dec(kFf5OctaveStartDefault) +
+      "; docs/44 does not reduce V3's octave handling to a constant and this is NOT carried over "
+      "from FF4 on evidence");
+  song.diagnostics.emplace_back(
+      "$FA/$F9 destinations are RELATIVE to a base in dp $06/$07 (both handlers contain "
+      "ADDW YA,$06). The base is a runtime value the snapshot cannot supply, so a jump whose "
+      "absolute reading lands in the driver's static region is reported as unresolved rather "
+      "than followed");
+  song.diagnostics.emplace_back(
+      "$D6 interval operand is exposed RAW. The phrase reads as +12 semitones and the hardware "
+      "measures +5.02; no scaling factor is applied (docs/44 section 4.1)");
+
+  // --- the sample directory and the song's own ten instruments -----------------
+  const auto dir = readFf5SampleDirectory(spc);
+  for (const auto& e : dir) {
+    if (e.present && !e.resident && e.index >= 32) {
+      song.songSamples.push_back(e);
+      song.sampleIds.push_back(e.index);
+    }
+  }
+  if (song.songSamples.size() != 10) {
+    song.diagnostics.emplace_back(
+        "the song's own sample block is expected to hold 10 entries in slots 32-41; found " +
+        dec(static_cast<long long>(song.songSamples.size())));
+  }
+
+  // --- the track pointers ------------------------------------------------------
+  for (int t = 0; t < kFf5TrackCount; ++t) {
+    song.trackPointers.push_back(
+        rd16(spc.aram, kFf5TrackPointerDp + 2u * static_cast<std::uint32_t>(t)));
+  }
+
+  // --- walk every used track ---------------------------------------------------
+  for (int t = 0; t < kFf5TrackCount; ++t) {
+    const std::uint16_t start = song.trackPointers[static_cast<std::size_t>(t)];
+    if (start == 0) continue;
+
+    Ff5Track track;
+    track.index = t;
+    track.startAddress = start;
+    track.octaveAtEnd = kFf5OctaveStartDefault;
+    track.loopLevelDp = spc.aram[0x5C + static_cast<std::uint32_t>(t)];
+    track.srcnDp = spc.aram[0x5D + static_cast<std::uint32_t>(t)];
+
+    WalkState st;
+    st.pc = start;
+    st.octave = kFf5OctaveStartDefault;
+    std::int32_t events = 0;
+
+    while (events < kEventBudget) {
+      ++events;
+      const std::uint16_t pc = st.pc;
+      ++st.visits[pc];
+      if (st.visits[pc] > kMaxRevisits) {
+        track.loopsForever = true;
+        track.loopAddress = pc;
+        track.loopTick = st.tick;
+        break;
+      }
+      const std::uint8_t opcode = spc.aram[pc];
+
+      Ff5Event ev;
+      ev.address = pc;
+      ev.tick = st.tick;
+      ev.opcode = opcode;
+
+      if (opcode <= kFf5NoteMaxOpcode) {
+        const int noteIndex = opcode / kFf5NoteIndexCount;
+        const int durIndex = opcode % kFf5NoteIndexCount;
+        const std::int32_t length =
+            song.tables.noteLengths[static_cast<std::size_t>(durIndex)];
+        Ff5Note n;
+        n.tick = st.tick;
+        n.opcode = opcode;
+        n.cls = ff5ClassifyNoteOpcode(opcode);
+        n.noteIndex = noteIndex;
+        n.durationIndex = durIndex;
+        n.duration = length;
+        n.sounding = length >= 2 ? length - 2 : length;
+        n.durationOrderingVerified = song.tables.durationOrderingVerified;
+        if (n.cls == Ff5NoteClass::Note) {
+          n.key = st.octave * 12 + noteIndex + st.transpose;
+        }
+        track.notes.push_back(n);
+        ++song.noteCount;
+        st.tick += length;  // a rest and a hold advance the clock too
+        st.pc = static_cast<std::uint16_t>(pc + 1);
+        continue;
+      }
+
+      // --- a command -----------------------------------------------------------
+      const std::size_t idx = static_cast<std::size_t>(opcode - kFf5FirstCommand);
+      const std::uint8_t width =
+          idx < song.tables.commandLengths.size() ? song.tables.commandLengths[idx] : 0;
+      ev.operandBytes = width;
+      for (int i = 0; i < 3; ++i) {
+        ev.raw[static_cast<std::size_t>(i)] =
+            static_cast<std::uint8_t>(spc.aram[(pc + 1 + i) & 0xFFFF]);
+      }
+      ev.mnemonic = commandMnemonic(opcode);
+      track.events.push_back(ev);
+      song.commandCounts[opcode] += 1;
+
+      // End: $F2 and the $FC..$FF duplicates.
+      if (opcode == 0xF2 || opcode >= 0xFC) {
+        track.reachedEnd = true;
+        track.endTick = st.tick;
+        break;
+      }
+
+      if (opcode == 0xFA) {
+        const std::uint16_t dest = rd16(spc.aram, pc + 1u);
+        if (inDriverStaticRegion(dest)) {
+          // The absolute reading lands in the driver. The relative reading would have landed at
+          // base + dest, and the base is unmeasured — so this is unresolved, NOT a desync.
+          track.stoppedOnUnresolvedJump = true;
+          song.unresolvedJumpCount += 1;
+          break;
+        }
+        if (dest <= pc) {
+          // A backward jump is a wrap. ONE PASS PLUS A LOOP POINT, which is this module's
+          // contract and v1's ("stops at the first wrap and records the loop point rather than
+          // spinning"). Unrolling instead is what turned 101 Ahead on our Way into 15,064 notes:
+          // the revisit cap then decides how many passes a listener gets, which is an arbitrary
+          // number dressed up as a decode.
+          track.loopsForever = true;
+          track.loopAddress = dest;
+          track.loopTick = st.tick;
+          break;
+        }
+        st.pc = dest;
+        continue;
+      }
+
+      if (opcode == 0xF9) {
+        // LAYOUT IS count, dest_lo, dest_hi — count FIRST. Settled from the handler at $09A8,
+        // which fetches the count into dp $36 before the address into dp $34/$35, not from the
+        // FF4 analogy. The address therefore starts at pc+2.
+        //
+        // AND THE COUNT IS NOT DECORATIVE. The same handler increments a per-LEVEL counter at
+        // `!$FCA0+Y` and takes the jump only when the incremented value equals the operand:
+        //
+        //     $09B8  MOV Y,$5C+X      ; Y := the loop level
+        //     $09BA  MOV A,!$FCA0+Y   ; A := that level's counter
+        //     $09BD  INC A            ; A++
+        //     $09BE  MOV !$FCA0+Y,A   ; store it back
+        //     $09C1  CBNE $36,$09CC   ; count != A -> SKIP the jump and fall through
+        //     $09C4  MOVW YA,$34 / ADDW YA,$06 / store the pointer   ; else jump
+        //
+        // Treating $F9 as an unconditional jump RUNS THE LOOP BODY `revisitLimit + 1` TIMES and
+        // inflates the note count enormously — measured on 101 Ahead on our Way, whose tracks 0,
+        // 2 and 4 came out at 5194, 5134 and 4644 notes against 38, 46 and 80 events, which is
+        // what a 7-pass unrolling of a long body looks like. That is the bug this comment fixes.
+        const std::uint8_t count = spc.aram[(pc + 1) & 0xFFFF];
+        const int level = static_cast<int>(st.loopStack.size());
+        const int now = ++st.loopBreakCounters[level];
+        if (count != 0 && now != static_cast<int>(count)) {
+          // Not yet: fall through past the three operand bytes.
+          st.pc = static_cast<std::uint16_t>(pc + 4);
+          continue;
+        }
+        const std::uint16_t dest = rd16(spc.aram, pc + 2u);
+        if (inDriverStaticRegion(dest)) {
+          track.stoppedOnUnresolvedJump = true;
+          song.unresolvedJumpCount += 1;
+          break;
+        }
+        st.pc = dest;
+        continue;
+      }
+
+      if (opcode == 0xF0) {
+        const std::uint8_t count = spc.aram[(pc + 1) & 0xFFFF];
+        if (static_cast<int>(st.loopStack.size()) >= kFf5LoopLevelMax) {
+          song.diagnostics.emplace_back(
+              "loop nesting exceeded " + dec(kFf5LoopLevelMax) + " at " + hex4(pc) +
+              "; the depth bound is FF4's used as a bound, not a measured V3 value");
+        }
+        st.loopStack.emplace_back(static_cast<std::uint16_t>(pc + 2),
+                                  count == 0 ? -1 : static_cast<int>(count) + 1);
+        st.pc = static_cast<std::uint16_t>(pc + 2);
+        continue;
+      }
+
+      if (opcode == 0xF1) {
+        // LOOP END. FINITE LOOPS ARE FOLLOWED, INFINITE ONES STOP — v1's contract, and the two
+        // halves are not interchangeable. Stopping at the FIRST `$F1` regardless of its count
+        // truncates any track whose first loop is an inner repeat: measured on 101 Ahead on our
+        // Way, track 1 came out at 2 notes. Following every loop to completion instead unrolls a
+        // long counted loop until the revisit cap decides how many passes a listener gets, which
+        // is what produced 15,064 notes for the same song. The line between them is the count:
+        // 0 means forever (stop, record the loop point), anything else is unrolled exactly.
+        if (!st.loopStack.empty()) {
+          auto& top = st.loopStack.back();
+          if (top.second < 0) {
+            track.loopsForever = true;
+            track.loopAddress = top.first;
+            track.loopTick = st.tick;
+            break;
+          }
+          if (top.second - 1 == 0) {
+            st.loopStack.pop_back();
+            st.pc = static_cast<std::uint16_t>(pc + 1);
+            continue;
+          }
+          top.second -= 1;
+          st.pc = top.first;
+          continue;
+        }
+        st.pc = static_cast<std::uint16_t>(pc + 1);
+        continue;
+      }
+
+      if (opcode == 0xD6) {
+        // Pitch slide. OPERANDS ARE EXPOSED RAW AND NOT INTERPRETED (docs/44 §4.1): the phrase
+        // reads +12 semitones and the hardware measures +5.02, so no scale is invented here.
+        Ff5PitchSlide ps;
+        ps.tick = st.tick;
+        ps.address = pc;
+        ps.lengthOperand = spc.aram[(pc + 1) & 0xFFFF];
+        ps.semitoneOperand = static_cast<std::int8_t>(spc.aram[(pc + 2) & 0xFFFF]);
+        ps.hardwareDisagrees = true;
+        track.pitchSlides.push_back(ps);
+      }
+
+      st.pc = static_cast<std::uint16_t>(pc + 1u + width);
+      if (st.pc >= kSpcAramSize) {
+        song.diagnostics.emplace_back("track " + dec(t) + " ran past the end of ARAM at " +
+                                      hex4(pc));
+        break;
+      }
+    }
+
+    if (events >= kEventBudget) {
+      track.budgetExhausted = true;
+      song.diagnostics.emplace_back("track " + dec(t) +
+                                    " hit the event budget without an End; it is neither "
+                                    "terminated nor a detected loop");
+    }
+
+    track.octaveAtEnd = st.octave;
+    track.transpose = st.transpose;
+    if (track.endTick == 0) track.endTick = st.tick;
+    song.tracks.push_back(std::move(track));
+  }
+
+  if (song.unresolvedJumpCount > 0) {
+    song.diagnostics.emplace_back(
+        dec(static_cast<long long>(song.unresolvedJumpCount)) +
+        " track(s) stopped on a relative jump whose destination could not be resolved: the "
+        "absolute reading lands in the driver's static region. NOT a desync - see the $FA/$F9 "
+        "note above. The measurement that would settle it is dp $06/$07 at the instant the jump "
+        "executes (docs/44 Q-17)");
+  }
+
+  return {std::move(song), {}};
+}
+
+}  // namespace akseq::codec::snes

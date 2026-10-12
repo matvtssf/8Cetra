@@ -1,0 +1,405 @@
+// Akao Sequencer — SNES AKAO Version 3 (Final Fantasy V) decoder.
+//
+// This module decodes an FF5 `.spc` snapshot into FF5's OWN note/event model. It is the V3
+// twin of `akao_snes_v1.h`/`.cpp` (FF4), and it mirrors that module's shape deliberately: the
+// same `SpcFile`, the same tables-located-by-pattern rule, the same "nothing is dropped
+// silently" contract, and diagnostics for everything that could not be established.
+//
+// WHY THIS FILE REUSES FF4'S `SpcFile` AND `loadSpc` INSTEAD OF DUPLICATING THEM.
+// An `.spc` is an `.spc`: the container layout is a property of the SPC file format and not of
+// the driver inside it. `akao_snes_v1.h` already defines `SpcFile`, `loadSpc`, and the six
+// `kSpc*` layout constants, and they are correct for FF5 apart from where V3 differs — which
+// is the register block being one byte later (see below). Duplicating them here would create a
+// second `SpcFile` type in the same namespace and a second loader to keep in step, so this
+// header includes `akao_snes_v1.h` and builds on it. The brief said "mirror loadSpc"; reusing
+// it is the same intent without the second copy, and the probe below is the FF5-specific part
+// that v1 cannot supply.
+//
+// ---------------------------------------------------------------------------------------------
+// THE SIX TRAPS, ALL OF THEM MEASURED, NONE OF THEM OBVIOUS
+// ---------------------------------------------------------------------------------------------
+//
+// 1. THE REGISTER BLOCK IS ONE BYTE LATER THAN THE LAYOUT USUALLY PUBLISHED (docs/44 §2.1).
+//    Bytes 0x1E-0x20 are literally `2E 33 30` = ".30", 0x21-0x23 are `1A 1A 1A`, and 0x24 is
+//    $1E in all 68 fixtures — the version-minor byte, not the ID666 flag. So:
+//        pc = raw[0x25] | (raw[0x26] << 8)     -> $02A1 in 61 of 68
+//        A @0x27  X @0x28  Y @0x29  PSW @0x2A  SP @0x2B
+//    Reading `LE16 @0x26` gives $8002/$0202/$4002 and reads $02A1 in ZERO of 68 files. The
+//    corroboration does not depend on the PC: under this layout SP reads $FF/$FD/$FB, which is
+//    what a stack pointer looks like; under the published layout SP would be $00 in all 68.
+//    `SpcFile::pc` from v1 already uses the right offset, so this file inherits the fix.
+//
+// 2. THE SONG HEADER IS THE ZERO PAGE, NOT A BLOCK (docs/44 §2.4).
+//    FF4 puts eight u16 track pointers at ARAM $2000. FF5 does not, and assuming it does
+//    produces plausible garbage — which is why this is spelled out. Two independent refutations:
+//    many FF5 songs are byte-identical across the whole eight-word sequence at $2000 (107/108/
+//    109 are word-identical), and a 128-byte window from $2040 matches ONE ROM offset for
+//    EIGHTEEN different songs; only shared content can do that.
+//    The real header is `dp $0C + 2t`, t = 0..7, proved by the interpreter at ARAM $05A7:
+//    `MOV A,$0C+X / MOV Y,$0D+X / MOVW $2C,YA` with X = 2t. All eight pointers resolve to ONE
+//    ROM base per song, which is the test that discriminates.
+//    **A SHIFT TEST, NOT A BASE TEST, IS WHAT SETTLES IT**, because a window taken from ANY
+//    address inside a chunk copied from ROM matches at that chunk's base — so the base test
+//    tests "is this inside a copied region", not "is this a pointer". An earlier draft named
+//    `dp $5E/$60/$62/$64/$66/$68/$6A/$DC`; those read one stream at four offsets (targets
+//    $2207/$2209/$220A/$220D, sorted gaps [2,1,3,516,4,4,4]). The real array's minimum gap is
+//    119 bytes. docs/44 §5A.6 records the lesson.
+//
+// 3. THE NOTE-INDEX ASSIGNMENT IS INVERTED FROM FF4 (docs/44 §3.2).
+//        $00-$B3  notes,  index 0..11
+//        $B4-$C2  index 12
+//        $C3-$D1  index 13
+//    FF4 has rest at 12 and tie at 13; V3 has them the other way round (VGMTrans's V3 constants
+//    `NOTEINDEX_TIE = 12`, `NOTEINDEX_REST = 13` agree with the driver). Carrying FF4's
+//    assignment across swaps every rest and tie in the score.
+//    **AND SEE `kFf5Index12IsTie` BELOW — the ASSIGNMENT is verified but the NAME is an
+//    assumption, and it is named in exactly one place on purpose.**
+//
+// 4. `$FA` AND `$F9` TAKE A RELATIVE DESTINATION, NOT AN ABSOLUTE ONE (docs/44 §3.3, §5.1).
+//    Both handlers contain `ADDW YA,$06`: the operand is added to a 16-bit base held in
+//    dp $06/$07 and the sum is the destination. A walk that reads the operand as absolute
+//    computes a destination wrong by the base — which is what made an earlier census report
+//    108 tracks as "desynced into static data" and made a shared phrase look unreachable.
+//    Operand layouts, settled from the handlers themselves rather than by analogy to FF4:
+//        $FA  dest_lo, dest_hi                 (handler $0996)
+//        $F9  count, dest_lo, dest_hi          (handler $09A8: count into dp $36 FIRST)
+//    `$F0` is loop start (1 operand: count) and `$F1` is loop end (0 operands).
+//    **THE BASE IS A RUNTIME VALUE AND CANNOT BE READ FROM A SNAPSHOT.** dp $06/$07 holds 65
+//    distinct values across 67 songs and is not a plausible copy base; the snapshot's value is
+//    the value at the moment of the dump, not at the moment of the jump. So this decoder does
+//    NOT invent one: it follows an `$FA`/`$F9` only when the destination is already inside the
+//    track's own region, and otherwise records the jump in diagnostics and stops the track
+//    rather than walking somewhere wrong. `ff5JumpBaseUnresolved` counts those.
+//
+// 5. THE DURATION TABLE IS FF5'S OWN AND IS NOT MONOTONE (docs/44 §3.1).
+//    ARAM $192F, 15 bytes: `C0 90 60 40 48 30 20 24 18 10 0C 08 06 04 03` = 192 144 96 64 72
+//    48 32 36 24 16 12 8 6 4 3 ticks at PPQN 48. FF4's is `C0 90 60 48 40 30 24 20 …`: the two
+//    are permutations of the same fifteen values differing by two adjacent transpositions, and
+//    FF5's ASCENDS at 64->72 and 32->36. Both were read from their own machines (this was
+//    settled against 67 FF4 snapshots, searching for BOTH sequences so the answer is whichever
+//    exists), so the difference is real and the non-monotonicity is in the DATA.
+//    The address is confirmed from the code that indexes it (`MOV A,!$192F+Y`, Y = op%15), not
+//    from the values: a value-level match can confirm contents while leaving the base off by
+//    one, which is exactly what happened once already (the earlier draft said $1930, and
+//    `$192E` turned out to be the tail of the preceding instruction).
+//    **[?] WHETHER `durIndex` ORDERS THIS LADDER BY LENGTH IS UNVERIFIED.** The values are
+//    measured; the ordering assumption is not. Every note length this decoder reports therefore
+//    carries `Ff5Tables::durationOrderingVerified == false` until a trace of one note's tick
+//    span against `$192F[op % 15]` lands.
+//
+// 6. THE SAMPLE DIRECTORY'S SECOND FIELD IS A LOOP ADDRESS, NOT A LENGTH (docs/44 §2.3, §6).
+//    4-byte entries at ARAM $1B00: `(start, loop)` little-endian u16 each. DSP `DIR` ($5D) is
+//    $1B in all 68 files. Entries 0-7 are RESIDENT (identical in every song), 8-31 are empty
+//    ($FFFF), 32+ are the song's own. **$1B80 is NOT a second table** — it is entry 32
+//    ($1B00 + 32*4); reading it as its own table is the defect docs/24 §4.0 records for FF4.
+//    Measured over 1221 non-empty entries: **978 put the field strictly BELOW the measured data
+//    end**, where it cannot be a length, and 966 have a BRR LOOP flag with the field strictly
+//    inside the range — which is what a loop address predicts. So sample LENGTH must come from
+//    walking 9-byte BRR blocks to the block carrying the END flag, and this file does that.
+//
+// ---------------------------------------------------------------------------------------------
+// TWO HONESTY REQUIREMENTS FROM THE BRIEF, BOTH IMPLEMENTED AS CODE AND NOT AS COMMENTS
+// ---------------------------------------------------------------------------------------------
+//
+// (a) THE `$B4-$C2` CLASS NAME IS AN ASSUMPTION AND IS NAMED IN ONE PLACE. See
+//     `kFf5Index12IsTie`. The BEHAVIOUR is verified — the class suppresses key-off for the
+//     voice, through the gate at ARAM $0346-$0351, and the branch arithmetic that makes it a
+//     gate was computed from the bytes and checked against the SPC700's relative-branch rule.
+//     What is NOT observed is which class the driver's author called the tie. If the trace
+//     lands and flips it, that one constant changes and `ff5ClassifyNoteOpcode` follows.
+//
+// (b) THE `$D6` INTERVAL OPERAND DOES NOT MATCH THE HARDWARE MEASUREMENT. The phrase reads as
+//     +12 semitones; the hardware measures six glides of +5.02 semitones with zero KON and zero
+//     KOFF on the gliding voice. **NO SCALING FACTOR IS INVENTED HERE.** The operands are
+//     exposed exactly as they appear in the stream, `Ff5Track::pitchSlides` carries both raw
+//     bytes, and the discrepancy is recorded once per song in diagnostics.
+//
+// ---------------------------------------------------------------------------------------------
+// WHAT THIS MODULE DOES *NOT* DO
+// ---------------------------------------------------------------------------------------------
+//
+// It does not convert to FF7. That is a separate workstream, and it is deliberately not here:
+// a converter built on an unverified duration ordering and an unmeasured jump base would be
+// built on sand. This module's job is to establish what the FF5 stream SAYS, with every
+// uncertainty named, so the converter's decisions can be argued from facts.
+
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/snes/akao_snes_v1.h"  // SpcFile, loadSpc, the kSpc* layout constants
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::snes {
+
+// --- AKAO SNES V3 constants (docs/44 §2.4, §3.1, §3.2, §3.3) ---------------
+
+inline constexpr int kFf5Ppqn = 48;
+inline constexpr int kFf5TrackCount = 8;
+
+// The track stream pointers are the eight u16 at `dp $0C + 2t`. NOT ARAM $2000 (see trap 2).
+inline constexpr std::uint16_t kFf5TrackPointerDp = 0x0C;
+
+// The jump base the `$FA`/`$F9` handlers add. Exposed so a caller can report it, and so the
+// trace that eventually measures it has a named place to land (see trap 4).
+inline constexpr std::uint16_t kFf5JumpBaseDp = 0x06;
+
+// `$00..$D1` is note/rest/tie; `$D2..$FF` is the 46-entry command space.
+inline constexpr std::uint8_t kFf5NoteMaxOpcode = 0xD1;
+inline constexpr std::uint8_t kFf5FirstCommand = 0xD2;
+inline constexpr int kFf5CommandCount = 46;
+inline constexpr int kFf5NoteIndexCount = 15;
+inline constexpr int kFf5NoteLengthCount = 15;
+
+// The three note classes (docs/44 §3.2). The boundaries are the driver's own compares at
+// ARAM $0402 (`CMP $04,#$B4 / BCC` then `CMP $04,#$C3 / BCS`).
+inline constexpr std::uint8_t kFf5NoteClassMaxOpcode = 0xB3;   // index 0..11
+inline constexpr std::uint8_t kFf5Index12MinOpcode = 0xB4;
+inline constexpr std::uint8_t kFf5Index12MaxOpcode = 0xC2;
+inline constexpr std::uint8_t kFf5Index13MinOpcode = 0xC3;     // .. $D1
+
+// FF5's octave origin is NOT assumed from FF4. FF4 starts at octave 6 (docs/24 §3); the V3
+// driver's octave handling was not reduced to a constant in docs/44, so this is left as a
+// named, overridable default rather than a silent carry-over, and `Ff5Song::diagnostics`
+// states that it was used. A wrong octave origin transposes every track by whole octaves.
+inline constexpr int kFf5OctaveStartDefault = 6;
+
+// Loop nesting. docs/44 does not establish V3's depth the way docs/24 §2.1 does for FF4, so
+// this is the FF4 value used as a BOUND (not as a claim) and recorded in diagnostics.
+inline constexpr int kFf5LoopLevelMax = 4;
+
+// ---------------------------------------------------------------------------------------------
+// THE ONE NAMED ASSUMPTION (docs/44 §3.2 [V] vs §4.1 [?], and Q-14)
+// ---------------------------------------------------------------------------------------------
+//
+// `noteIndex == 12` covers opcodes $B4-$C2. Its BEHAVIOUR is verified: the class sets a bit in
+// the per-voice bitmap at absolute $00CF/$00D0 through the prescan at ARAM $0632-$0651 (which
+// tests `$B4 <= Y < $C3` exactly), and that bit gates the key-off request at ARAM $0346-$0351 —
+// `CBNE $3C+X` and `BNE` both skip `OR $BF,$BD`, so the request is issued only when the class
+// bit is clear. So index 12 DOES suppress key-off.
+//
+// What is NOT verified is that the driver's author called that class the TIE. docs/44 §3.2 tags
+// the table `[V]` and cites VGMTrans's V3 constants; §4.1 tags the same question `[?]` because
+// no live trace has ever observed which class the key-off gate fires from. The two sections
+// disagree in confidence, and this constant is where that disagreement is resolved into one
+// switch instead of being spread through the decoder.
+//
+// IF THIS FLIPS: set it to false. `ff5ClassifyNoteOpcode` then reports index 12 as `Rest` and
+// index 13 as `Tie` — the FF4 assignment — and nothing else in this module changes. Every
+// consumer reads `Ff5Note::cls`, never the raw opcode, so exactly one line moves.
+inline constexpr bool kFf5Index12IsTie = true;
+
+// The documented tables, used ONLY when the driver's own copy cannot be located, exactly as v1
+// does. Exposed so a test can compare the driver's table against the document.
+[[nodiscard]] std::span<const std::uint8_t> ff5DocumentedNoteLengths() noexcept;
+[[nodiscard]] std::span<const std::uint8_t> ff5DocumentedCommandLengths() noexcept;
+[[nodiscard]] std::span<const std::uint8_t> ff5DocumentedSampleDirectoryPage() noexcept;
+
+// --- note classification ----------------------------------------------------
+
+enum class Ff5NoteClass : std::uint8_t {
+  Note,   // index 0..11, a real pitch
+  Index12,  // $B4-$C2 — see kFf5Index12IsTie; the class that suppresses key-off
+  Index13,  // $C3-$D1
+};
+
+// Classify by the driver's own boundaries. Pure, and the only place the boundaries appear.
+[[nodiscard]] Ff5NoteClass ff5ClassifyNoteOpcode(std::uint8_t opcode) noexcept;
+
+// What the class is CALLED, following `kFf5Index12IsTie`. Kept separate from the enum so the
+// naming assumption is visible at the point a caller prints it and not only in the constant.
+[[nodiscard]] const char* ff5NoteClassName(Ff5NoteClass cls) noexcept;
+
+// True when the class is the one whose key-off gate is suppressed — the behaviour, which is
+// verified, independent of what it is called.
+[[nodiscard]] bool ff5SuppressesKeyOff(Ff5NoteClass cls) noexcept;
+
+// --- the decoded FF5 side ---------------------------------------------------
+
+// One note, rest or tie. `cls` is authoritative; `opcode` is kept so a consumer can print the
+// raw byte, and so a flipped `kFf5Index12IsTie` can be seen against what the stream said.
+struct Ff5Note {
+  std::int32_t tick = 0;       // FF5 ticks, PPQN 48
+  std::int32_t key = 0;        // octave * 12 + noteIndex + transpose, for Ff5NoteClass::Note
+  std::int32_t duration = 0;   // ticks from the duration table; NOT "sounding" length
+  std::int32_t sounding = 0;   // duration - 2, the driver's release overlap
+  std::uint8_t opcode = 0;
+  Ff5NoteClass cls = Ff5NoteClass::Note;
+  int noteIndex = 0;
+  int durationIndex = 0;
+  bool durationOrderingVerified = false;  // false while docs/44 Q-10 is open
+};
+
+struct Ff5Event {
+  std::uint16_t address = 0;      // ARAM address of the opcode byte
+  std::int32_t tick = 0;
+  std::uint8_t opcode = 0;
+  std::uint8_t operandBytes = 0;
+  std::array<std::uint8_t, 3> raw{};
+  const char* mnemonic = "?";
+};
+
+// A pitch slide, decoded but NOT interpreted. `semitoneOperand` is the raw signed byte; the
+// hardware measures +5.02 semitones where the phrase reads as +12, and no scaling is applied
+// here. Both numbers are exposed so the discrepancy is inspectable per event.
+struct Ff5PitchSlide {
+  std::int32_t tick = 0;
+  std::uint16_t address = 0;
+  std::uint8_t lengthOperand = 0;
+  std::int8_t semitoneOperand = 0;
+  bool hardwareDisagrees = true;  // docs/44 §4.1; constant until the trace lands
+};
+
+struct Ff5Track {
+  int index = 0;
+  std::uint16_t startAddress = 0;
+  std::vector<Ff5Note> notes;
+  std::vector<Ff5Event> events;
+  std::vector<Ff5PitchSlide> pitchSlides;
+
+  bool reachedEnd = false;
+  bool loopsForever = false;      // stopped at the first wrap rather than spinning
+  bool budgetExhausted = false;   // the event budget ran out; NOT the same as a loop
+  // A relative jump whose base could not be resolved from the snapshot (trap 4). The track is
+  // STOPPED here and the reason is recorded, rather than followed to a guessed destination.
+  bool stoppedOnUnresolvedJump = false;
+  std::uint16_t loopAddress = 0;
+  std::int32_t loopTick = 0;
+  std::int32_t endTick = 0;
+
+  int octaveAtEnd = kFf5OctaveStartDefault;
+  int transpose = 0;
+
+  // The driver's own per-track state that the zero page holds (docs/44 §2.5): the loop level at
+  // `dp $5C + t` and the SRCN/sample number at `dp $5D + t`. Exposed because the mapping UI
+  // needs the sample a track actually plays, which is NOT the same as the program number.
+  std::uint8_t loopLevelDp = 0;
+  std::uint8_t srcnDp = 0;
+};
+
+struct Ff5Tables {
+  // Where each table was FOUND, and whether that came from the snapshot or the document.
+  std::uint16_t noteLengthAddress = 0;
+  std::uint16_t handlerTableAddress = 0;
+  std::uint16_t commandLengthAddress = 0;
+
+  bool noteLengthFromDriver = false;
+  bool dispatchFromDriver = false;
+
+  // 15 entries, always populated.
+  std::vector<std::uint8_t> noteLengths;
+  // 46 entries for $D2..$FF, always populated.
+  std::vector<std::uint8_t> commandLengths;
+  // 46 handler addresses, resolved from the driver's split table (low at base+2i, high at
+  // base+1+2i). Every one must land inside $0200-$18FF or the pair is rejected.
+  std::vector<std::uint16_t> handlerAddresses;
+
+  bool allHandlersInDriverRange = false;
+
+  // docs/44 §3.1 [?], Q-10: the VALUES are measured, the ORDERING assumption is not.
+  bool durationOrderingVerified = false;
+};
+
+// One entry of the sample directory at ARAM $1B00.
+struct Ff5SampleDirectoryEntry {
+  int index = 0;
+  bool present = false;
+  std::uint16_t start = 0;
+  std::uint16_t loop = 0;      // A LOOP ADDRESS. Not a length — see trap 6.
+  bool resident = false;       // slots 0-7, identical in every song
+  // Measured by walking 9-byte BRR blocks from `start`. `lengthBytes` is
+  // `brrEnd - start`; 0 when the walk could not reach an END-flagged block.
+  std::uint32_t lengthBytes = 0;
+  bool brrEndFound = false;
+  bool brrLoopFlagSeen = false;
+};
+
+struct Ff5InstrumentTables {
+  // ARAM $1A00, 8 x u16, identical in all 68 fixtures (measured: the leading 16 bytes are
+  // constant, first differing byte $1A10). docs/44 §2.5 calls this range "varies" and §2.2's
+  // map implies constant; the bytes say CONSTANT, and this decoder says so.
+  std::vector<std::uint16_t> tuning;   // 8 entries
+  // ARAM $1A80, 8 x 2 bytes. Same measurement.
+  std::vector<std::array<std::uint8_t, 2>> adsr;  // 8 entries
+  bool tuningIdenticalAcrossCorpus = true;
+  bool adsrIdenticalAcrossCorpus = true;
+};
+
+struct Ff5Song {
+  // Eight entries, 0 = unused, in track order. These are the values at `dp $0C + 2t`.
+  std::vector<std::uint16_t> trackPointers;
+
+  std::vector<Ff5Track> tracks;
+
+  // The song's own ten directory entries, i.e. slots 32-41 (docs/44 §6).
+  std::vector<Ff5SampleDirectoryEntry> songSamples;
+  // The used sample numbers, zeros removed, in slot order — what the mapping modal lists.
+  std::vector<int> sampleIds;
+
+  Ff5Tables tables;
+  Ff5InstrumentTables instruments;
+
+  std::size_t noteCount = 0;
+  std::size_t unresolvedJumpCount = 0;
+
+  // opcode -> times seen, over every track. This is the census the conversion policy is
+  // written from.
+  std::map<int, std::size_t> commandCounts;
+
+  std::string title;
+  std::uint16_t loadPc = 0;
+
+  std::vector<std::string> diagnostics;
+};
+
+// --- probing ----------------------------------------------------------------
+
+// What an FF5 snapshot looks like, and what an FF4 one looks like, so a caller can tell them
+// apart. FF4's shape is eight u16 at ARAM $2000 that are track pointers; FF5's is the zero-page
+// array and FF4's shape ABSENT. Both halves are checked, because either alone is a weak test:
+// an FF4 snapshot's $2000 is a live header, while an FF5 snapshot's $2000 is shared sample data
+// that can easily look pointer-shaped.
+struct Ff5Probe {
+  bool isFf5 = false;
+  bool looksLikeFf4Header = false;   // eight in-range pointers at ARAM $2000
+  int zeroPagePointersInSongArea = 0;  // of the eight at dp $0C+2t
+  int minimumPointerGap = 0;         // the shift test; 0 when fewer than two pointers
+  std::string reason;
+};
+
+[[nodiscard]] Ff5Probe probeFf5Spc(const SpcFile& spc) noexcept;
+
+// --- decoding ---------------------------------------------------------------
+
+// Locate the driver's own tables inside a snapshot. Returns the addresses found and whether
+// each came from the driver or from the documented fallback. Never throws; a failure to locate
+// is reported in the result rather than guessed at.
+[[nodiscard]] Ff5Tables locateFf5Tables(const SpcFile& spc);
+
+// Read the sample directory, the tuning table and the ADSR table, and walk each present sample's
+// BRR blocks to get its real length (trap 6).
+[[nodiscard]] std::vector<Ff5SampleDirectoryEntry> readFf5SampleDirectory(const SpcFile& spc);
+[[nodiscard]] Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc);
+
+// Decode the song in a snapshot. This is the FF5 side on its own, with no conversion.
+[[nodiscard]] base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes);
+
+// --- helpers exposed for tests ----------------------------------------------
+
+// The driver's own note-length table read from the snapshot at its located address, or the
+// documented values when it could not be located. `fromDriver` reports which.
+[[nodiscard]] std::vector<std::uint8_t> readFf5NoteLengths(const SpcFile& spc, std::uint16_t address,
+                                                           bool* fromDriver);
+
+// True when `opcode` is a command ($D2..$FF).
+[[nodiscard]] constexpr bool ff5IsCommand(std::uint8_t opcode) noexcept {
+  return opcode >= kFf5FirstCommand;
+}
+
+}  // namespace akseq::codec::snes

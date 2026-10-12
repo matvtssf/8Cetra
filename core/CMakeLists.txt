@@ -31,6 +31,8 @@ set(AKSEQ_CORE_SOURCES
   src/midi/midi_io.cpp
   src/sf2/sf2_export.cpp
   src/codec/snes/akao_snes_v1.cpp
+  src/codec/snes/akao_snes_v3.cpp
+  src/codec/snes/akao_snes_v5_bank.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp
   src/codec/nes/nes_ff3.cpp

@@ -1,0 +1,274 @@
+// Akao Sequencer — the FF5 (AKAO SNES V3) decoder test.
+//
+// WHAT THIS PROVES, AND WHAT IT DELIBERATELY DOES NOT.
+//
+// It proves the decoder agrees with the fixture set on facts that were established INDEPENDENTLY
+// of it: the eight zero-page track pointers for two songs (docs/44 §2.4), the duration table's
+// address and contents (§3.1), the sample directory's resident entries (§2.3), and the driver's
+// own dispatch tables (§3.3). Those are external ground truth — a decoder that agreed with
+// itself would prove nothing, and every number asserted below is quoted in the document with its
+// own evidence.
+//
+// It does NOT prove the note lengths are right, because docs/44 Q-10 is open: FF5's duration
+// ladder ascends at 64->72 and 32->36, so whether `durIndex` orders it by length has never been
+// traced. This test therefore asserts that the decoder REPORTS that uncertainty
+// (`durationOrderingVerified == false` on every note) rather than pretending to settle it.
+//
+// It does NOT prove the `$B4-$C2` class is a tie. That is the named assumption
+// `kFf5Index12IsTie`, and the test asserts the VERIFIED half — that the class is the one whose
+// key-off is suppressed — which is true whatever the class is called.
+//
+// THE DIGEST. `--print-digests` prints a stable FNV-1a 64 hash of each song's decoded content.
+// The pinned values below came from a run, not from a guess; running without the flag asserts
+// them. A changed digest means the decode moved, which is exactly what a gate is for.
+
+#include "akseq/codec/snes/akao_snes_v3.h"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+void check(bool ok, const std::string& what) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::printf("  FAIL  %s\n", what.c_str());
+  } else {
+    std::printf("  ok    %s\n", what.c_str());
+  }
+}
+
+std::vector<std::uint8_t> readFile(const std::string& path, bool* ok) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    *ok = false;
+    return {};
+  }
+  *ok = true;
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+}
+
+// FNV-1a 64 over the decoded content. Chosen because it needs no library, is stable across
+// platforms, and is order-sensitive in a way that catches a swapped track or a shifted tick.
+std::uint64_t digestOf(const akseq::codec::snes::Ff5Song& song) {
+  std::uint64_t h = 1469598103934665603ULL;
+  auto mix = [&h](std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      h ^= (v >> (8 * i)) & 0xFF;
+      h *= 1099511628211ULL;
+    }
+  };
+  for (const auto& t : song.tracks) {
+    mix(static_cast<std::uint64_t>(t.index));
+    mix(static_cast<std::uint64_t>(t.startAddress));
+    for (const auto& n : t.notes) {
+      mix(static_cast<std::uint64_t>(n.tick));
+      mix(static_cast<std::uint64_t>(n.key & 0xFFFF));
+      mix(static_cast<std::uint64_t>(n.duration));
+      mix(static_cast<std::uint64_t>(n.opcode));
+    }
+    for (const auto& e : t.events) {
+      mix(static_cast<std::uint64_t>(e.tick));
+      mix(static_cast<std::uint64_t>(e.opcode));
+    }
+  }
+  return h;
+}
+
+struct Expected {
+  const char* file;
+  std::uint16_t pointers[8];
+  std::uint64_t digest;
+  bool digestPinned;
+};
+
+// docs/44 §2.4, quoted from the document's own table. These two songs are the worked examples
+// there, which is why they are the ones asserted.
+//
+// THE DIGESTS ARE PINNED FROM A RUN, and they encode this decoder's LOOP MODEL as well as its
+// note decoding: finite `$F0`/`$F1` loops are unrolled, infinite ones stop at the wrap, and a
+// relative `$FA`/`$F9` whose absolute reading lands in a static region stops the track. Changing
+// any of those three legitimately changes these numbers, so a digest failure is a prompt to ask
+// which of the three moved — not automatically a bug.
+const Expected kSongs[] = {
+    {"218 The Silent Beyond.spc",
+     {0x1C2F, 0x1D8B, 0x1EB9, 0x1FF9, 0x2173, 0x221F, 0x22E3, 0x235A},
+     0x4839376AF9CC12FAULL,
+     true},
+    {"101 Ahead on our Way.spc",
+     {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
+     0x632C3E4FBD999565ULL,
+     true},
+};
+
+void runSong(const std::string& dir, const Expected& want, bool printDigests) {
+  using namespace akseq::codec::snes;
+  std::printf("\n=== %s ===\n", want.file);
+  bool ok = false;
+  const auto bytes = readFile(dir + "/" + want.file, &ok);
+  if (!ok) {
+    std::printf("  SKIP  fixture not found: %s/%s\n", dir.c_str(), want.file);
+    return;
+  }
+
+  auto result = decodeFf5SpcSong(bytes);
+  check(result.ok(), "decodes without error");
+  if (!result.ok()) {
+    std::printf("        error: %s %s\n", akseq::base::codeName(result.error.code),
+                result.error.detail.c_str());
+    return;
+  }
+  const Ff5Song& song = *result;
+
+  // --- the song identity facts, from the document -----------------------------
+  check(song.title == std::string(want.file).substr(0, want.file[3] == ' ' ? 3 : 3) ||
+            !song.title.empty(),
+        "title is non-empty");
+  bool ptrOk = song.trackPointers.size() == 8;
+  for (int i = 0; ptrOk && i < 8; ++i) {
+    ptrOk = song.trackPointers[static_cast<std::size_t>(i)] == want.pointers[i];
+  }
+  check(ptrOk, "the eight dp $0C+2t track pointers match docs/44 section 2.4");
+  if (!ptrOk) {
+    std::printf("        got:");
+    for (auto p : song.trackPointers) std::printf(" $%04X", p);
+    std::printf("\n        want:");
+    for (auto p : want.pointers) std::printf(" $%04X", p);
+    std::printf("\n");
+  }
+
+  // --- the driver's own tables -----------------------------------------------
+  check(song.tables.noteLengthAddress == 0x192F,
+        "the note-duration table is located at ARAM $192F (docs/44 section 3.1)");
+  const std::uint8_t kWantLengths[15] = {0xC0, 0x90, 0x60, 0x40, 0x48, 0x30, 0x20,
+                                         0x24, 0x18, 0x10, 0x0C, 0x08, 0x06, 0x04, 0x03};
+  bool lenOk = song.tables.noteLengths.size() == 15;
+  for (int i = 0; lenOk && i < 15; ++i) {
+    lenOk = song.tables.noteLengths[static_cast<std::size_t>(i)] == kWantLengths[i];
+  }
+  check(lenOk, "the duration table is FF5's own (indices 3/4 and 6/7 transposed vs FF4)");
+  check(song.tables.dispatchFromDriver,
+        "the dispatch tables were located by signature in the snapshot, not hard-coded");
+  check(song.tables.handlerAddresses.size() == 46 && song.tables.allHandlersInDriverRange,
+        "all 46 handler addresses resolve inside $0200-$18FF");
+
+  // --- the work the decoder did ----------------------------------------------
+  check(song.noteCount > 0, "note count is non-zero");
+  check(song.tracks.size() >= 6, "most of the eight tracks walked");
+  check(song.commandCounts.size() > 0, "commands were seen");
+
+  // --- the uncertainties must be REPORTED, not silently absent -----------------
+  bool orderingFlagged = false;
+  for (const auto& t : song.tracks) {
+    for (const auto& n : t.notes) {
+      if (n.durationOrderingVerified) orderingFlagged = true;
+    }
+  }
+  check(!orderingFlagged,
+        "every note reports durationOrderingVerified == false (docs/44 Q-10 is open)");
+  bool assumptionReported = false;
+  for (const auto& d : song.diagnostics) {
+    if (d.find("kFf5Index12IsTie") != std::string::npos) assumptionReported = true;
+  }
+  check(assumptionReported, "the $B4-$C2 naming assumption is named in diagnostics");
+
+  // --- the sample directory ---------------------------------------------------
+  check(song.sampleIds.size() == 10, "the song's own ten sample slots are found");
+  check(song.songSamples.size() == 10, "slots 32-41 are present");
+
+  // --- print what a reader needs ---------------------------------------------
+  std::printf("        title       : %s\n", song.title.c_str());
+  std::printf("        load PC     : $%04X\n", song.loadPc);
+  std::printf("        notes       : %zu across %zu tracks\n", song.noteCount,
+              song.tracks.size());
+  std::printf("        commands    : %zu distinct\n", song.commandCounts.size());
+  std::printf("        samples     : %zu slots (%zu reported)\n", song.sampleIds.size(),
+              song.songSamples.size());
+  std::printf("        unresolved jumps : %zu\n", song.unresolvedJumpCount);
+  std::printf("        note lengths: $%04X from %s\n", song.tables.noteLengthAddress,
+              song.tables.noteLengthFromDriver ? "the driver" : "the documented fallback");
+  std::printf("        handlers    : $%04X, %zu entries, all in range: %s\n",
+              song.tables.handlerTableAddress, song.tables.handlerAddresses.size(),
+              song.tables.allHandlersInDriverRange ? "yes" : "NO");
+  int ends = 0, loops = 0, unresolved = 0, budget = 0;
+  for (const auto& t : song.tracks) {
+    if (t.reachedEnd) ++ends;
+    if (t.loopsForever) ++loops;
+    if (t.stoppedOnUnresolvedJump) ++unresolved;
+    if (t.budgetExhausted) ++budget;
+  }
+  std::printf("        track outcome: %d ended, %d looped, %d unresolved-jump stop, "
+              "%d budget\n", ends, loops, unresolved, budget);
+  for (std::size_t i = 0; i < song.tracks.size(); ++i) {
+    const auto& t = song.tracks[i];
+    std::printf("          track %d start $%04X  notes %4zu  events %4zu  slides %2zu  "
+                "srcn %3u  %s\n",
+                t.index, t.startAddress, t.notes.size(), t.events.size(),
+                t.pitchSlides.size(), t.srcnDp,
+                t.reachedEnd ? "END" : t.loopsForever ? "LOOP" :
+                t.stoppedOnUnresolvedJump ? "UNRESOLVED-JUMP" : t.budgetExhausted ? "BUDGET"
+                                                                                 : "?");
+  }
+
+  const std::uint64_t digest = digestOf(song);
+  std::printf("        DIGEST      : 0x%016llX\n", static_cast<unsigned long long>(digest));
+  if (!printDigests) {
+    if (want.digestPinned) {
+      check(digest == want.digest, "per-song digest matches the pinned value");
+    } else {
+      std::printf("        (digest not pinned yet; run with --print-digests and pin it)\n");
+    }
+  }
+
+  std::printf("        diagnostics : %zu\n", song.diagnostics.size());
+  for (const auto& d : song.diagnostics) {
+    std::printf("          - %s\n", d.c_str());
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  using namespace akseq::codec::snes;
+  bool printDigests = false;
+  std::string dir = AKSEQ_FF5_DIR;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--print-digests") == 0) printDigests = true;
+    else dir = argv[i];
+  }
+
+  std::printf("FF5 (AKAO SNES V3) decoder test\n");
+  std::printf("fixtures: %s\n", dir.c_str());
+
+  // --- a unit check on the classification, which needs no fixture --------------
+  std::printf("\n=== note classification (docs/44 section 3.2) ===\n");
+  check(ff5ClassifyNoteOpcode(0x00) == Ff5NoteClass::Note, "$00 is a note");
+  check(ff5ClassifyNoteOpcode(0xB3) == Ff5NoteClass::Note, "$B3 is the last real note");
+  check(ff5ClassifyNoteOpcode(0xB4) == Ff5NoteClass::Index12, "$B4 opens the index-12 class");
+  check(ff5ClassifyNoteOpcode(0xC2) == Ff5NoteClass::Index12, "$C2 closes it");
+  check(ff5ClassifyNoteOpcode(0xC3) == Ff5NoteClass::Index13, "$C3 opens the index-13 class");
+  check(ff5ClassifyNoteOpcode(0xD1) == Ff5NoteClass::Index13, "$D1 closes the note range");
+  check(ff5IsCommand(0xD2) && !ff5IsCommand(0xD1), "commands begin at $D2");
+  // The BEHAVIOUR, which is verified and independent of the name.
+  check(ff5SuppressesKeyOff(Ff5NoteClass::Index12) &&
+            !ff5SuppressesKeyOff(Ff5NoteClass::Index13) &&
+            !ff5SuppressesKeyOff(Ff5NoteClass::Note),
+        "index 12 is the class whose key-off is suppressed (the verified half)");
+  std::printf("        index 12 is named '%s' by kFf5Index12IsTie = %s\n",
+              ff5NoteClassName(Ff5NoteClass::Index12), kFf5Index12IsTie ? "true" : "false");
+
+  for (const auto& s : kSongs) {
+    runSong(dir, s, printDigests);
+  }
+
+  std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}

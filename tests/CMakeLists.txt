@@ -159,6 +159,33 @@ target_compile_options(ff4_import PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,
 add_test(NAME ff4_import COMMAND ff4_import)
 set_tests_properties(ff4_import PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF5 (AKAO SNES V3) DECODER. Asserts against the FF5SNES fixtures on facts established
+# independently of the decoder: the eight zero-page track pointers for two songs, the duration
+# table's address and contents, the sample directory's ten per-song slots, and the driver's own
+# dispatch tables located by signature. It also asserts that the two OPEN questions (the duration
+# ORDERING, docs/44 Q-10, and the $B4-$C2 class NAME) are REPORTED rather than silently assumed,
+# because a decoder that hid them would pass while being wrong.
+add_executable(ff5_decode ff5_decode.cpp)
+target_link_libraries(ff5_decode PRIVATE akseq_core)
+target_compile_options(ff5_decode PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_decode PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_decode COMMAND ff5_decode)
+set_tests_properties(ff5_decode PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE FF5 INSTRUMENT / SAMPLE BANK. Answers the question the mapping modal rests on — how a `$EA`
+# program number reaches a sample — and pins the three corrections this project made to its own
+# reading of the FF5 bank: the directory's second field is a LOOP ADDRESS and not a length, the
+# tables at $1A00/$1A80 index by the program number the driver stores unchanged as the SRCN, and a
+# ROM sample loaded at two lengths is a byte PREFIX rather than a re-encode (so one cached decode
+# per ROM sample is safe). Needs the FF5SNES fixtures, so it exits 3 and CTest reports SKIP without
+# them — a skipped test is not a passing test (docs/04 4.5).
+add_executable(ff5_bank ff5_bank.cpp)
+target_link_libraries(ff5_bank PRIVATE akseq_core)
+target_compile_options(ff5_bank PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_bank PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_bank COMMAND ff5_bank)
+set_tests_properties(ff5_bank PROPERTIES SKIP_RETURN_CODE 3)
+
 # How many SOURCE samples a voice consumes per second for a given pitch register and output rate. This
 # is the measurement the choir's octave question needs and that audio cannot give: a chain of known
 # length ending in END+Mute, and the frame count until the voice stops. Fixture-free.
