@@ -1105,7 +1105,22 @@ int main() {
   // project already fixed once, which gave ten looped samples an offset of ZERO) or index it by row rather
   // than by upload order. Either moves every offset here and fails.
   {
-    const RomChoice dbassRom = findFf4Rom();
+    // THE ROM MUST BE FOUND WITHOUT THE ENVIRONMENT VARIABLE, or this check SKIPS under `ctest` and verifies
+    // nothing -- which is the failure mode the project's own rules single out: "a check that passes before and
+    // after the fix has verified nothing". `findFf4Rom()` looks at $AKSEQ_FF4_ROM and two absolute paths from
+    // another machine; the fixtures beside this tree are what a gate run actually has, so they are tried too.
+    RomChoice dbassRom = findFf4Rom();
+    if (!dbassRom.found) {
+      std::error_code romEc;
+      for (const std::filesystem::directory_entry& entry :
+           std::filesystem::directory_iterator("FF4SNES", romEc)) {
+        if (romEc) break;
+        if (entry.path().extension() != ".sfc") continue;
+        dbassRom.path = entry.path().string();
+        dbassRom.found = true;
+        break;
+      }
+    }
     if (dbassRom.found) {
       const std::vector<std::uint8_t> romBytes = readAllBytes(dbassRom.path);
       // Find a snapshot that actually loads dbass, rather than depending on one being named.
