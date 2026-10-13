@@ -701,7 +701,13 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   seq.offset = 0;
   seq.vma = 0;
   seq.ppqn = kPpqn;
-  seq.id = 0;
+  // IDENTIFICATION. AKAO's header carries a 16-bit id at 0x04, and an FF7 song's is its index in the
+  // soundtrack (101 The Prelude reads 96). This wrote 0, and the exported PSF's driver then initialised
+  // and never ran the sequence -- measured with psf_spu_trace: 245 register writes and 2 KEYON against a
+  // known-good FF7 export's 2486 writes and 188 KEYON, with no voice ever going active. 0 is not a song
+  // index, so it is not a plausible id; the converter now takes the id from the source song's own
+  // identity instead of inventing a zero.
+  seq.id = static_cast<std::uint16_t>(options.songId);
   seq.trackBits = (1u << song.tracks.size()) - 1u;
   seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
   seq.tracks.resize(song.tracks.size());

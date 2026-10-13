@@ -249,6 +249,15 @@ struct Ff5ConvertOptions {
   // expressed is one global decision, and `decodeFf5SpcToFf7` derives it from the snapshot's own DSP
   // echo registers. A caller using `convertFf5SongToFf7` directly supplies it, or leaves -1.
   int reverbDepth = -1;
+
+  // THE HEADER'S 16-BIT ID AT 0x04. An AKAO sequence carries one, and an FF7 song's is its index in the
+  // soundtrack -- 101 "The Prelude" reads 96. This converter wrote 0 and the exported PSF then did not
+  // play: measured with `psf_spu_trace`, the driver initialised its voices and idled (245 register writes,
+  // 2 KEYON) against a known-good FF7 export's 2486 writes and 188 KEYON, with no voice ever active.
+  //
+  // 0 IS NOT A SONG INDEX, so it was never a plausible id; the default keeps it non-zero. A caller that
+  // knows the source song's ordinal passes it, which is what the FF5 import does.
+  int songId = 1;
 };
 
 // --- the conversion census (slice 1) ----------------------------------------------------------

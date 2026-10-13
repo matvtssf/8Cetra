@@ -6909,6 +6909,13 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // leaves it false, so the mapped FF7 program goes out and the FF7 bank plays it -- which is what
   // "map to an FF7 instrument" means.
   opts.useSampleIdsAsPrograms = replaceSnesBank_;
+  // THE HEADER'S SONG ID, from the ordinal this import already resolved. An AKAO sequence carries a
+  // 16-bit id at 0x04 and the converter wrote 0; the exported PSF then initialised and IDLED -- measured
+  // with psf_spu_trace, 245 register writes and 2 KEYON against a working FF7 export's 2486 writes and
+  // 188 KEYON, with no voice ever active. With a non-zero id the same export plays (1774 writes, 172
+  // KEYON, 951 active voice snapshots). The song's own table ordinal is the honest value: it identifies
+  // the song the way an FF7 sequence's id identifies its index in the soundtrack.
+  opts.songId = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ + 1 : 1;
   // FF5's echo is boot configuration rather than a per-song table: its delay measures 80 ms in all 57
   // templates and its FIR set is 0 in all 56 non-silent ones (docs/44 section 5.2), so the converter
   // picks the preset from the snapshot's own DSP echo registers. 7 is the same default the FF4 path
