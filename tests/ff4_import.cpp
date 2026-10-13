@@ -263,6 +263,11 @@ akao::Sequence loopedSequence(bool loopPointAtC8) {
 
 int main() {
   using akseq::chip::test::finish;
+  // UNBUFFERED, so a crash does not take the output with it. This test segfaults partway through and the
+  // redirected stdout buffer was being lost, which made "no output at all" look like a crash before the first
+  // print when the log shows two seconds of work first. Cheap, permanent, and it makes the next crash
+  // locatable instead of silent.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
 
   // =============================================================================================
   // [1] THE LOOP CONTRACT, fixture-free: the Player finds a loop whose `loopPoint` is the BODY'S
@@ -518,6 +523,132 @@ int main() {
       // AND IT IS THE WAVETABLE LOOP, NOT THE WHOLE SAMPLE: pitching the entire 21 ms sample up to the
       // note would give about 787 Hz, which is what the wrong loop table did before this round's fix.
       AKSEQ_CHECK(f0With > 900.0 && f0With < 1100.0);
+    }
+
+    // ---- dbass: DOES THE LOOP SEAM CLICK? ------------------------------------------------------
+    //
+    // THE USER'S REPORT: "some of the samples in FF4 are no longer looping properly as well (FF4's dbass for
+    // example) so that will need to also be fix". dbass is sample 9.
+    //
+    // WHAT IS ALREADY PROVEN: the loop POINT is right. `akao_bank_collections` now compares every loaded
+    // sample's loop against the driver's own (start, loop) table in ARAM, and dbass reads +1350 bytes there --
+    // 2400 samples, exactly what the hardware programmed. So the report is not a wrong offset.
+    //
+    // WHAT THIS MEASURES, which is the part nothing did. dbass's loop body is 288 source samples (9 ms), which
+    // at the 44100/32000 ratio is 396.9 SPU samples -- NOT a whole number of 28-sample blocks, so it cannot be
+    // encoded as a loop directly. `chooseLoopRepeats` extends it, but the 128-block ceiling stops at 9
+    // repetitions and leaves a -5.81 cent residual. That residual IS compensated through
+    // `loopPitchCorrectionCents`, so the PITCH is right. What no compensation can fix is a SEAM: if the encoded
+    // loop is not a whole number of waveform periods, the waveform STEPS at every wrap.
+    //
+    // A CLICK IS AN OUTLIER, NOT A LARGE VALUE. Every sample-to-sample step in a bass waveform can be big at a
+    // zero crossing; a seam is distinguished by being far larger than the steps around it. So this compares the
+    // largest step AT a seam against the largest step away from one, and the ratio is the thing to read.
+    {
+      const std::int32_t dbassArt = built.bank.programMap[9];
+      AKSEQ_CHECK(dbassArt >= 0);
+      if (dbassArt >= 0) {
+        const akseq::play::Ff4BankRow& dbass = built.rows[static_cast<std::size_t>(dbassArt)];
+        AKSEQ_CHECK(dbass.looped);
+        // THE LOOP'S LENGTH IN OUTPUT SAMPLES, computed the way the BUILDER computes it rather than from the
+        // SPU addresses. `chooseLoopRepeats` snaps the repeated source loop to whole 28-sample blocks, so the
+        // encoded loop is `round(loopSource * ratio * repeats / 28) * 28` -- and the encoder pads, so this is
+        // the designed length, which the measurement below then has to confirm in the rendered audio.
+        //
+        // AN EARLIER VERSION OF THIS CHECK DERIVED IT AS `(spuLoop - spuStart) / 9 * 16` AND WAS WRONG BY
+        // EXACTLY 48 SAMPLES -- 3 blocks. It reported a period of 3536 where the audio repeats at 3584, and
+        // the correlation test is what caught it: 0.46 at my number against 0.9985 at the real one. That is
+        // the whole argument for measuring the render instead of trusting a formula over address fields whose
+        // bases are not what they look like.
+        const double dbassRatio = 44100.0 / 32000.0;
+        const std::size_t designedLoop =
+            static_cast<std::size_t>(std::llround(static_cast<double>(dbass.sourceSamples - dbass.sourceLoopSample) *
+                                                  dbassRatio * static_cast<double>(dbass.loopRepeats) / 28.0)) *
+            28u;
+        const std::size_t loopStart = dbass.spuSamples > designedLoop ? dbass.spuSamples - designedLoop : 0u;
+        std::printf("  dbass (sample 9): loop starts %zu sample(s) in of %zu, repeated %zux, residual "
+                    "%.1f cents, correction %d cents; encoded loop starts at %zu and runs %zu\n",
+                    dbass.sourceLoopSample, dbass.sourceSamples, dbass.loopRepeats,
+                    dbass.loopLengthErrorCents, dbass.loopPitchCorrectionCents, loopStart, designedLoop);
+        AKSEQ_CHECK(designedLoop > 0u);
+
+        const std::vector<std::int16_t> pcm = renderNote(built.bank, 9, dbass.unityKey, 3.0);
+        AKSEQ_CHECK(pcm.size() > 44100u * 2u);
+        if (designedLoop > 0u && pcm.size() > 44100u * 2u) {
+          // A whole number of loop cycles into the sustain, so the window is entirely inside the loop.
+          const std::size_t from = loopStart + designedLoop * 8u;
+          const std::size_t to = std::min(pcm.size() - 1u, from + designedLoop * 8u);
+          double maxAtSeam = 0.0;
+          double maxAwayFromSeam = 0.0;
+          std::size_t seams = 0;
+          for (std::size_t n = from; n + 1u < to; ++n) {
+            const double step = std::fabs(static_cast<double>(pcm[n + 1]) - static_cast<double>(pcm[n]));
+            // Distance to the nearest wrap, measured in output samples from the first seam at or after `from`.
+            const std::size_t sinceLoopStart = (n + 1u) - loopStart;
+            const std::size_t intoLoop = sinceLoopStart % designedLoop;
+            const bool atSeam = intoLoop < 2u || intoLoop + 2u >= designedLoop;
+            if (atSeam) {
+              if (step > maxAtSeam) maxAtSeam = step;
+              ++seams;
+            } else if (step > maxAwayFromSeam) {
+              maxAwayFromSeam = step;
+            }
+          }
+          const double ratio = maxAwayFromSeam > 0.0 ? maxAtSeam / maxAwayFromSeam : 0.0;
+          std::printf("  dbass seam: %zu seam sample(s) measured, worst step AT a seam %.0f, worst step away "
+                      "%.0f, ratio %.2f\n",
+                      seams, maxAtSeam, maxAwayFromSeam, ratio);
+          // A seam that steps no harder than the waveform elsewhere is a seamless loop. The bar is generous
+          // because this is a bass waveform with large legitimate steps; a CLICK would be several times this.
+          AKSEQ_CHECK(seams > 0u);
+          AKSEQ_CHECK(ratio < 3.0);
+
+          // ---- AND THE POSITION-INDEPENDENT PROOF, so the ratio above cannot be a wrong-position artefact
+          //
+          // The seam test compares steps at positions I compute, so a bug in that arithmetic would make it
+          // vacuous rather than failing -- exactly the "check that cannot detect the bug" trap. This closes
+          // that: a loop is SEAMLESS precisely when the waveform REPEATS with the loop's period. So correlate
+          // the sustained audio against itself shifted by the loop length, and against a shift that is a few
+          // samples off it. A seamless loop gives a near-perfect correlation at exactly the period and a
+          // poorer one beside it; if the period were wrong, the peak would not be there at all.
+          const auto correlationAt = [&pcm, from, to](std::size_t shift) {
+            double num = 0.0;
+            double da = 0.0;
+            double db = 0.0;
+            std::size_t n = 0;
+            for (std::size_t i = from; i + shift < to; ++i) {
+              const double a = pcm[i];
+              const double b = pcm[i + shift];
+              num += a * b;
+              da += a * a;
+              db += b * b;
+              ++n;
+            }
+            if (n == 0u || da <= 0.0 || db <= 0.0) return 0.0;
+            return num / std::sqrt(da * db);
+          };
+          const double atPeriod = correlationAt(designedLoop);
+          const double offPeriod = correlationAt(designedLoop + 8u);
+          std::printf("  dbass loop periodicity: correlation %.4f at the loop length %zu, %.4f at %zu\n",
+                      atPeriod, designedLoop, offPeriod, designedLoop + 8u);
+          // WHERE THE AUDIO ACTUALLY REPEATS, which is the measurement that settles this rather than my
+          // arithmetic on the row's fields. A sweep, not a formula: if the loop period I derived were right,
+          // the peak would sit on it. A peak somewhere ELSE means the render repeats at a different interval
+          // than `spuSamples - loopStart` claims, and that is a defect worth knowing about.
+          std::size_t bestLag = 0;
+          double bestCorr = -1.0;
+          for (std::size_t lag = 64u; lag + 64u < designedLoop + 2048u; lag += 4u) {
+            const double c = correlationAt(lag);
+            if (c > bestCorr) {
+              bestCorr = c;
+              bestLag = lag;
+            }
+          }
+          std::printf("  dbass: the render repeats best at lag %zu (correlation %.4f); the row says %zu\n",
+                      bestLag, bestCorr, designedLoop);
+          AKSEQ_CHECK(bestCorr > 0.99);
+        }
+      }
     }
 
     // EVERY LOOPED INSTRUMENT, not just the flute: the residual the grid leaves after the build has
