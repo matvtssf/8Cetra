@@ -6956,6 +6956,11 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     // look exactly like success.
     bankOverride = akseq::play::akaoSnesBankForImport(driverId_, romBytes_, bytes,
                                                       bankSongTitle.c_str(), &snesBankDetail_);
+    // FF5'S OWN NAMES GO ON THE BANK BEFORE ANYTHING ELSE SEES IT, so the track rows, the instrument pane
+    // and the transport's label all describe the same instrument with the same word. Without this the bank's
+    // articulations are unnamed and every FF5 row falls through to the FF7 catalogue, whose program 0 is
+    // "Sine Wave Mid" -- the user's "all instruments are sine waves".
+    bankOverride = ff5BankWithNames(bankOverride);
     if (bankOverride == nullptr) {
       // A REFUSAL IS REPORTED, NOT HIDDEN: the detail says why (wrong image, no library row matching this
       // song's loaded slots, or no builder for this driver), and playback falls back to the FF7 bank rather
@@ -9765,6 +9770,74 @@ int MainWindow::programAtPlayhead(std::size_t track) const {
     return live;
   }
   return 0;
+}
+
+// FF5'S OWN NAMES, ATTACHED TO THE BANK'S ARTICULATIONS. See the declaration in shell.h for why this is
+// here rather than in `buildFf5BankForImport`, and for the defect it fixes.
+//
+// THE JOIN, spelled out because it is three numberings deep and each one has bitten this project already:
+//   * a PROGRAM is the FF5 sample SLOT the sequence names (32..41 for a song's own instruments);
+//   * `kFf5SlotMap[songOrdinal][program]` is the 0-BASED POSITION into `kFf5LibrarySamples[]`, or -1;
+//   * `FF5SNES/names.json` is keyed by the library JSON's 1-based `index`, so the key is position + 1.
+// The bank's articulations are one per COPIED sample in ASCENDING library-position order -- that is the
+// order `buildFf5BankForImport` lays them out (`spuStartByIndex` is a std::map keyed by the library index)
+// -- so the k-th articulation is the k-th wanted position, and the two orders line up by construction.
+std::shared_ptr<const akseq::play::AkaoBank> MainWindow::ff5BankWithNames(
+    const std::shared_ptr<const akseq::play::AkaoBank>& bank) const {
+  namespace snes = akseq::codec::snes;
+  if (bank == nullptr || bank->articulations.empty()) return bank;
+  if (driverId_ != "ff5") return bank;
+  const int ordinal = activeSnesSongIndex_;
+  if (ordinal < 0 || ordinal >= snes::kFf5SlotMapRows) return bank;
+
+  // The name files, once per call. Absent is not an error: the caller keeps the unnamed bank, which falls
+  // through to the existing behaviour rather than inventing a name.
+  std::map<int, std::string> names;
+  {
+    std::ifstream nf("FF5SNES/names.json");
+    std::string line;
+    while (nf && std::getline(nf, line)) {
+      const auto colon = line.find(':');
+      const auto q1 = line.find('"');
+      if (colon == std::string::npos || q1 == std::string::npos) continue;
+      const auto q2 = line.find('"', q1 + 1);
+      const auto q3 = line.find('"', colon + 1);
+      const auto q4 = line.find('"', q3 + 1);
+      if (q2 == std::string::npos || q3 == std::string::npos || q4 == std::string::npos) continue;
+      try {
+        names[std::stoi(line.substr(q1 + 1, q2 - q1 - 1))] = line.substr(q3 + 1, q4 - q3 - 1);
+      } catch (...) {
+      }
+    }
+  }
+  if (names.empty()) return bank;
+
+  // THE WANTED POSITIONS, in the order the builder laid them out: ascending, deduped.
+  std::vector<int> positions;
+  for (std::size_t slot = 0; slot < snes::kFf5SlotMap[0].size(); ++slot) {
+    const int pos = snes::kFf5SlotMap[static_cast<std::size_t>(ordinal)][slot];
+    if (pos < 0 || pos >= static_cast<int>(snes::kFf5LibrarySampleCount)) continue;
+    positions.push_back(pos);
+  }
+  std::sort(positions.begin(), positions.end());
+  positions.erase(std::unique(positions.begin(), positions.end()), positions.end());
+
+  auto named = std::make_shared<akseq::play::AkaoBank>(*bank);
+  named->articulationNames.assign(named->articulations.size(), std::string{});
+  std::size_t filled = 0;
+  for (std::size_t i = 0; i < positions.size() && i < named->articulationNames.size(); ++i) {
+    const auto found = names.find(positions[i] + 1);  // +1: the name files are keyed by the JSON's index
+    if (found != names.end() && !found->second.empty()) {
+      named->articulationNames[i] = found->second;
+      ++filled;
+    }
+  }
+  if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+    std::fprintf(stderr, "names: ff5 bank ordinal %d names %zu positions %zu articulations %zu filled %zu\n",
+                 ordinal, names.size(), positions.size(), named->articulations.size(), filled);
+  }
+  // NOTHING NAMED MEANS NOTHING GAINED: give the caller the original rather than a copy that names nothing.
+  return filled == 0 ? bank : std::static_pointer_cast<const akseq::play::AkaoBank>(named);
 }
 
 // Push each track's instrument name into the arrangement's rows, for the `N <instrument> <pan> [M][S]`

@@ -1091,6 +1091,28 @@ class MainWindow : public QMainWindow {
   // Push each track's instrument name into the arrangement's rows, for the `N <instrument> <pan> [M][S]`
   // column the user asked for. Called wherever the model changes, from the same place the readouts are.
   void pushTrackInstrumentNames();
+  // FF5'S OWN NAMES, ON THE BANK'S ARTICULATIONS.
+  //
+  // THE DEFECT THIS FIXES, reported as "when I load FF5 songs now all instruments are sine waves". The
+  // naming path in `pushTrackInstrumentNames` tries three sources in order, and the LAST is
+  // `instrumentModel_`, which is the FF7 CATALOGUE -- whose program 0 is literally named "Sine Wave Mid".
+  // The first source is FF4's manifest, the second is `bank->articulationNames`, and the FF5 bank left that
+  // vector EMPTY: `buildFf5BankForImport` pushes `articulationNames.emplace_back()` where the FF4 builder
+  // pushes the row's own name. So every FF5 row fell through to the FF7 catalogue and read "Sine Wave Mid"
+  // -- and auditioning it was silent, because that FF7 name has no FF5 sample behind it.
+  //
+  // WHY THE NAME IS ATTACHED HERE RATHER THAN IN THE BUILDER. The FF5 library is generated from
+  // `sample_library.json` and carries a `contentHash` rather than a name, deliberately (a `const char*` in
+  // that `constexpr` array does not compile), so the builder has no name to attach. The names live in
+  // `FF5SNES/names.json`, keyed by the library JSON's 1-based `index`, and the bridge from a PROGRAM to that
+  // key is the generated slot table (`kFf5SlotMap`, 0-based positions, +1 for the name files' key). That
+  // table exists precisely because the join cannot be derived at run time, which is why this cannot be done
+  // inside the core builder from the ROM alone.
+  //
+  // A COPY IS RETURNED, not a mutation: `Playback` and the panes share one `shared_ptr<const AkaoBank>`, so
+  // naming it in place would need the const cast this project does not do.
+  [[nodiscard]] std::shared_ptr<const akseq::play::AkaoBank> ff5BankWithNames(
+      const std::shared_ptr<const akseq::play::AkaoBank>& bank) const;
   // The mixer row's controls, checked as geometry AND as values. Exists because the per-track level bar
   // was deleted with the right-hand rail and no existing check could see that a control had vanished.
   [[nodiscard]] std::vector<std::string> mixerRowSelfTest();
