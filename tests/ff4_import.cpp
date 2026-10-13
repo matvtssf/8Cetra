@@ -966,7 +966,7 @@ int main() {
   // peak-to-peak to the measured hardware depth, which is why the depth operand passes through unchanged
   // and no further depth scale may be applied. The rate cannot be exact (FF7's is an integer 6.25/code and
   // r = 50 wants 1.46), so what is asserted is the nearest code BY RATIO: 2, the -27% side, not 1 at +46%.
-  std::printf("\n[5] the converted vibrato: musical sine shape 6, and rate code 1\n");
+  std::printf("\n[5] the converted vibrato: replace mode (shape 2, code 2) vs mapped mode (shape 6, code 1)\n");
   {
     snes::SnesConvertOptions vopts{};
     vopts.replaceSoundbank = true;
@@ -981,21 +981,43 @@ int main() {
           if (event.opcode != 0xB4) continue;
           ++vibratoEvents;
           codes.insert(event.raw[1]);
-          if (event.raw[2] != 6) ++wrongShape;
+          if (event.raw[2] != 2) ++wrongShape;
         }
       }
     }
-    std::printf("  0xB4 Vibrato events: %zu; shape != 6: %zu; distinct rate codes:", vibratoEvents,
+    std::printf("  Replace mode: 0xB4 events: %zu; shape != 2: %zu; distinct rate codes:", vibratoEvents,
                 wrongShape);
     for (const int code : codes) std::printf(" %d", code);
     std::printf("\n");
     AKSEQ_CHECK(vibratoEvents > 0);
     AKSEQ_CHECK(wrongShape == 0);
-    AKSEQ_CHECK(codes.count(1) > 0);
-    // AND THE RAW-OPERAND COPY IS GONE. FF4's operand 2 is a divisor in the tens (50 in 88% of events,
-    // and `code 1` is the legitimate clamp for the few rates whose target exceeds FF7's fastest code), so
-    // a code above a single digit can only mean the old pass-through returned. That is the check that
-    // would fail if someone reverted the mapping.
+    AKSEQ_CHECK(codes.count(2) > 0);
+
+    // Mapped mode (replaceSoundbank = false)
+    snes::SnesConvertOptions mopts{};
+    mopts.replaceSoundbank = false;
+    std::size_t mappedVib = 0;
+    std::size_t wrongMappedShape = 0;
+    std::set<int> mappedCodes;
+    for (const auto& entry : snes::listSnesSongs(rom)) {
+      const auto converted = snes::decodeSnesSongToFf7(rom, entry.index, mopts);
+      if (!converted.ok()) continue;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& event : track.events) {
+          if (event.opcode != 0xB4) continue;
+          ++mappedVib;
+          mappedCodes.insert(event.raw[1]);
+          if (event.raw[2] != 6) ++wrongMappedShape;
+        }
+      }
+    }
+    std::printf("  Mapped mode: 0xB4 events: %zu; shape != 6: %zu; distinct rate codes:", mappedVib,
+                wrongMappedShape);
+    for (const int code : mappedCodes) std::printf(" %d", code);
+    std::printf("\n");
+    AKSEQ_CHECK(mappedVib > 0);
+    AKSEQ_CHECK(wrongMappedShape == 0);
+    AKSEQ_CHECK(mappedCodes.count(1) > 0);
     AKSEQ_CHECK(!codes.empty() && *codes.rbegin() <= 3);
   }
 

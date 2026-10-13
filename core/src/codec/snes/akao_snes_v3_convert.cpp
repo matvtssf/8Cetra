@@ -458,11 +458,22 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       break;
     }
 
-    case 0xD7:  // VibratoOn
-      build.pushRaw(0xB4, Category::Control, "Vibrato", {a, b, 0});
-      build.pushRaw(0xB5, Category::Control, "VibratoDepth", {c});
-      tally.bump("vibrato rate emitted raw; the FF5 rate scale is unverified (docs/44 section 5.1)");
+    case 0xD7: { // VibratoOn
+      if (options.useSampleIdsAsPrograms) {
+        // REPLACE SOUNDBANKS: Convert to closest settings of the original music system.
+        // For FF5: utilize Shape 2 (unipolar vibrato) and match FF5's original speed setting.
+        build.pushRaw(0xB4, Category::Control, "Vibrato", {a, b, 2});
+        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {c});
+        tally.bump("vibrato converted in replace mode (unipolar shape 2)");
+      } else {
+        // APPLY SETTINGS / MAPPED: Typical FF7 vibrato settings (shape 6 sine, rate 1).
+        build.pushRaw(0xB4, Category::Control, "Vibrato", {a, 1, 6});
+        const std::uint8_t depth = static_cast<std::uint8_t>(std::clamp(static_cast<int>(c) / 2, 1, 127));
+        build.pushRaw(0xB5, Category::Control, "VibratoDepth", {depth});
+        tally.bump("vibrato mapped to FF7 typical settings (shape 6 sine, rate 1)");
+      }
       break;
+    }
     case 0xD8: build.pushRaw(0xB6, Category::Control, "VibratoOff", {}); break;
 
     case 0xD9:  // TremoloOn

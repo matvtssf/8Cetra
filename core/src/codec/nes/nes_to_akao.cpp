@@ -495,7 +495,10 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         // The volume changes do not need the split: they are emitted at their own ticks as `0xA3 Volume`
         // control events, and a control event arriving while a note still sounds applies to that voice.
         if (hasCurrentVibrato && currentVibrato.amplitude > 0) {
-          const int depth = nesPitchDepthForNote(key, currentVibrato.amplitude);
+          int depth = nesPitchDepthForNote(key, currentVibrato.amplitude);
+          if (!options.programMap.empty()) {
+            depth = std::clamp(static_cast<int>(std::round(static_cast<double>(depth) * 0.7)), 1, 127);
+          }
           if (depth > 0) {
             track.events.push_back(controlEvent(kOpVibratoDepth, "VibratoDepth", tick, depth, 1,
                                                 static_cast<std::uint8_t>(depth)));
@@ -619,18 +622,28 @@ NesTargetSong nesToAkao(const akseq::codec::akao::Sequence& nesSequence,
         ++tally.programChanges;
 
         if (event.hasVibrato) {
+          const bool isReplaceMode = options.programMap.empty();
           int code = 1;
-          if (event.vibrato.rateHz > 0.0) {
-            code = std::clamp(static_cast<int>(std::round(kAkaoVibratoRate1Hz / event.vibrato.rateHz)), 1, 20);
-            const double error = std::fabs(kAkaoVibratoRate1Hz / code - event.vibrato.rateHz) / event.vibrato.rateHz * 100.0;
-            tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
+          std::uint8_t shape = 1u;
+          if (isReplaceMode) {
+            // REPLACE SOUNDBANKS: Faithful conversion to closest settings in the music system.
+            // Shape 1 (bipolar square, LFO_FORM_01) matches the original 2-level square vibrato.
+            shape = 1u;
+            if (event.vibrato.rateHz > 0.0) {
+              code = std::clamp(static_cast<int>(std::round(kAkaoVibratoRate1Hz / event.vibrato.rateHz)), 1, 20);
+              const double error = std::fabs(kAkaoVibratoRate1Hz / code - event.vibrato.rateHz) / event.vibrato.rateHz * 100.0;
+              tally.vibratoRateErrorPercent = std::max(tally.vibratoRateErrorPercent, error);
+            }
+          } else {
+            // APPLY SETTINGS / MAPPED: Import sequence into current driver in typical FF7 style.
+            shape = 6u;  // standard FF7 39-step sine vibrato
+            code = 1u;   // standard FF7 vibrato rate
           }
           const int delay = std::clamp(event.vibrato.delayTicks, 0, 255);
-          constexpr std::uint8_t kShapeVibrato = 6u;
           track.events.push_back(controlEvent(kOpVibrato, "Vibrato", tick, delay, 3,
                                               static_cast<std::uint8_t>(delay),
                                               static_cast<std::uint8_t>(code),
-                                              kShapeVibrato));
+                                              shape));
           currentVibrato = event.vibrato;
           hasCurrentVibrato = true;
           ++tally.vibratoArms;
