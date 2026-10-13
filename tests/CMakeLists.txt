@@ -116,6 +116,16 @@ target_link_libraries(modulation PRIVATE akseq_core)
 target_compile_options(modulation PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME modulation COMMAND modulation)
 
+# THE CUE TRACE AND MODULATION TRAJECTORY: the two rings the MCP log tools read (docs/47 §2.3).
+# Fixture-free and mostly audio-free. What it pins is the CURSOR CONTRACT — every record exactly once,
+# aged-out records reported rather than dropped — because a log that quietly loses records makes a
+# diagnosis confident and wrong. It also asserts that tracing is OFF until asked and that a traced render
+# is byte-identical to an untraced one, which is the whole justification for touching the audio path.
+add_executable(cue_trace cue_trace.cpp)
+target_link_libraries(cue_trace PRIVATE akseq_core)
+target_compile_options(cue_trace PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+add_test(NAME cue_trace COMMAND cue_trace)
+
 # The articulation-name file. Fixture-free: text in, names out. Mostly about the ways USER-AUTHORED
 # data goes wrong - a stray comma, a truncated entry, a key that is not a number - because none of
 # those may throw or discard the entries that were fine.
@@ -288,6 +298,18 @@ add_test(NAME song_layout COMMAND song_layout)
 add_test(NAME loc_catalog COMMAND loc_catalog)
 add_test(NAME encoding COMMAND encoding)
 add_test(NAME settings COMMAND settings)
+
+# THE SIGNAL AUDIT, RUN BY CTEST INSTEAD OF BY HAND. `tools/signal_audit.py` finds signals that are
+# declared and emitted but never connected — a feature that looks finished and does nothing, which no test
+# of the view can see, because a test of the view exercises the view (docs/29). It was a deliberate manual
+# step, which is how such a signal survives to a release.
+#
+# HONEST DESCRIPTION OF WHAT IT IS WORTH: the tool exits 0 whatever it finds, so this gate cannot fail on an
+# unconnected signal; what it guarantees is that the audit RUNS on every ctest and its numbers land in
+# Testing/Temporary/LastTest.log, where a fourth unconnected signal is visible. It fails (rather than
+# skipping) when no Python interpreter can be found, because an audit that cannot run must not read green.
+# See tests/signal_audit.cmake for the measurements and the reasoning.
+include(signal_audit.cmake)
 
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped

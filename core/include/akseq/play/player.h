@@ -150,6 +150,11 @@ inline constexpr double kAkaoVibratoRate1Hz = 6.25;  // 1/6.25 s = 160.0 ms, exa
   return kAkaoVibratoRate1Hz / static_cast<double>(divisor);
 }
 
+// The NAME of a `Player::CueRecord::kind`, for human output and for a test's assertion message. Lives here
+// rather than in the application so the core's own tests can name a cue without duplicating the table — and
+// so adding a CueKind without adding its name is a visible omission. An unknown value returns "Unknown".
+[[nodiscard]] const char* cueKindName(std::uint8_t kind) noexcept;
+
 // ---------------------------------------------------------------------------
 // Player
 // ---------------------------------------------------------------------------
@@ -319,6 +324,132 @@ class Player {
   [[nodiscard]] std::uint16_t voicePitch(std::size_t voice) const noexcept {
     return voice < voicePitches_.size() ? static_cast<std::uint16_t>(voicePitches_[voice]) : 0;
   }
+  // ---------------------------------------------------------------------------
+  // THE CUE TRACE (docs/47): what this player emitted, frame-stamped
+  // ---------------------------------------------------------------------------
+  //
+  // WHY IT EXISTS. Everything the transport shows is a CURRENT value — position, level, pitch — and none of
+  // it can answer "this note cut off early", which is a question about the ORDER and TIMING of emissions.
+  // The application's MCP server (`akseq_cue_log`, docs/47 §3.1) needs the emission history, and it needs it
+  // without adding a branch, an allocation or a lock to the path that renders audio.
+  //
+  // THE CONTRACT, and it is deliberately narrow:
+  //   * the ring is PREALLOCATED in the constructor, and recording is OFF until `startCueTrace()` is called;
+  //   * `recordCue` is called from the RENDER thread only, and only while recording is on — it does an
+  //     atomic load, a bounded index, plain stores into one slot, and a release store of the head. No
+  //     allocation, no lock, no syscall. That is the whole audio-path cost of this feature;
+  //   * `peekCues` is called from ANOTHER thread (the MCP server marshals it to the GUI thread) and copies
+  //     out records that are already complete. It is safe because the writer only ever moves forward and the
+  //     ring is far larger than the number of cues that can be emitted between two polls;
+  //   * `kind` is the numeric value of `CueKind` — stable, and load-bearing: the MCP tool reports it and a
+  //     test asserts on it. `cueKindName()` maps it for human output.
+  //
+  // A record's `frame` is the OUTPUT frame the cue was applied at, not the tick it was decoded from. Those
+  // differ once a song changes tempo or repeats a counted loop, and the frame is the one that aligns with the
+  // audio.
+  struct CueRecord {
+    std::uint64_t frame = 0;          // output frame the cue was applied at
+    std::uint8_t kind = 0;            // numeric CueKind
+    std::uint8_t track = 0;           // 0-based track
+    std::uint8_t voice = 0xFF;        // the chip voice this track's cue landed on, 0xFF = none
+    std::uint8_t flags = 0;           // bit 0: the cue was a slur (no re-key)
+    std::int32_t a = 0;               // key / program / value — the cue's own `a`
+    std::int32_t b = 0;               // the cue's own `b` (end frame for NoteOff, volume for Pan, ...)
+    // THE VOICE'S REGISTERS AS THEY STOOD IMMEDIATELY AFTER THE CUE WAS APPLIED. This is what makes one log
+    // serve both `akseq_cue_log` (intent) and `akseq_spu_log` (the hardware view) without a second funnel:
+    // a divergence between `a`/`b` and these values is exactly the class of defect the two-view split exists
+    // to expose.
+    //
+    // THE TWO ADSR HALF-WORDS, not a decoded struct and not a packed 32-bit word. The SPU takes ADSR as two
+    // 16-bit writes (docs: `EnvelopeRegister`, core/include/akseq/chip/spu_adsr.h:82-100 — "Split the 32-bit
+    // register word as the SPU does"), so reporting the two writes is reporting what was written. Decoding
+    // them into shifts and steps would be this tool's interpretation, and a tool that interprets the value it
+    // is supposed to observe cannot be the evidence for a disagreement about it.
+    std::uint16_t adsrLow = 0;        // 1F801C08h + N*10h: attack/decay/sustain-level
+    std::uint16_t adsrHigh = 0;       // 1F801C0Ah + N*10h: sustain/release
+    std::uint16_t pitch = 0;          // the voice's pitch register
+    std::int16_t volumeLeft = 0;      // the voice's left volume register level
+    std::int16_t volumeRight = 0;     // the voice's right volume register level
+    std::uint16_t envelopeLevel = 0;  // the envelope's level at this instant, 0..32767
+  };
+
+  static constexpr std::size_t kCueTraceCapacity = 8192;
+  // How many records one `peekCues` call may return. A caller polls; it does not drag the whole ring.
+  static constexpr std::size_t kCueTraceMaxRead = 4096;
+
+  // Turn recording on and reset the ring. Called on the GUI thread, typically once, when the MCP server is
+  // enabled. Safe to call again (a reload calls it again): the counters reset, so no stale record is served
+  // as if it belonged to the new song. The ring itself is ALLOCATED HERE, once, and only if tracing is
+  // actually asked for — which is what makes `--mcp-port 0` cost nothing but a null pointer.
+  void startCueTrace() {
+    if (!cueTrace_) cueTrace_ = std::make_unique<std::array<CueRecord, kCueTraceCapacity>>();
+    cueTraceSeq_.store(0, std::memory_order_relaxed);
+    cueTraceOn_.store(true, std::memory_order_release);
+  }
+  void stopCueTrace() noexcept { cueTraceOn_.store(false, std::memory_order_release); }
+  [[nodiscard]] bool cueTracing() const noexcept {
+    return cueTraceOn_.load(std::memory_order_acquire);
+  }
+  // Total cues recorded since `startCueTrace`, for a caller's cursor arithmetic.
+  [[nodiscard]] std::uint64_t cueTraceSeq() const noexcept {
+    return cueTraceSeq_.load(std::memory_order_acquire);
+  }
+  // Copy up to `max` records that have NOT yet been returned. `cursor` is an absolute sequence number: pass
+  // 0 to start from the oldest record still retained (which sets `skipped` to what had already aged out),
+  // then feed the returned `next` back in. Returns the number of records written to `out`.
+  //
+  // `skipped` — records that were in the ring's lifetime but are no longer retained — is an OUTPUT rather
+  // than a silent gap: docs/47 §3.1 requires aged-out records to be reported, not dropped.
+  std::size_t peekCues(std::uint64_t cursor, CueRecord* out, std::size_t max,
+                       std::uint64_t* next, std::uint64_t* skipped) const noexcept;
+
+  // ---------------------------------------------------------------------------
+  // THE MODULATION TRAJECTORY
+  // ---------------------------------------------------------------------------
+  //
+  // WHAT IT IS FOR. "The vibrato is wrong" is a question about a WAVEFORM OVER TIME, and neither the cue log
+  // nor a snapshot can answer it: the cue says "vibrato armed, depth 10, shape 6" and the log then contains
+  // nothing until the note ends. This is the missing middle — the pitch and volume registers as the
+  // modulation actually moved them, one record per step.
+  //
+  // A SEPARATE RING FROM THE CUE TRACE, deliberately. A modulation step costs one record PER TRACK PER STEP
+  // (five per second per sounding track), which is two orders of magnitude denser than the cue stream; sharing
+  // one ring would let a vibrato flush every note-on out of the window a diagnosis needs.
+  struct ModRecord {
+    std::uint64_t frame = 0;
+    std::uint16_t pitch = 0;          // the voice's pitch register after this step
+    std::uint8_t track = 0;
+    std::uint8_t voice = 0xFF;
+    // WHICH MODULATORS ARE ACTUALLY MOVING THIS TRACK, so a caller can tell a vibrato from a tremolo from a
+    // pitch slide without re-deriving it from the register values (which cannot distinguish a tremolo from a
+    // fader move).
+    bool vibrato = false;
+    bool tremolo = false;
+    bool pitchSlide = false;
+    bool panLfo = false;
+    std::int16_t volumeLeft = 0;
+    std::int16_t volumeRight = 0;
+  };
+
+  static constexpr std::size_t kModTraceCapacity = 8192;
+
+  void startModTrace() {
+    if (!modTrace_) modTrace_ = std::make_unique<std::array<ModRecord, kModTraceCapacity>>();
+    modTraceSeq_.store(0, std::memory_order_relaxed);
+    modTraceOn_.store(true, std::memory_order_release);
+  }
+  void stopModTrace() noexcept { modTraceOn_.store(false, std::memory_order_release); }
+  [[nodiscard]] bool modTracing() const noexcept {
+    return modTraceOn_.load(std::memory_order_acquire);
+  }
+  // Same cursor contract as `peekCues`: absolute sequence numbers, aged-out records reported in `skipped`.
+  std::size_t peekModulation(std::uint64_t cursor, ModRecord* out, std::size_t max,
+                             std::uint64_t* next, std::uint64_t* skipped) const noexcept;
+  // The modulation step, in output frames. `why_silent` and a pitch trace both need it: a value that moves
+  // once per 64 frames is quantised, and a caller that assumed per-frame movement would read aliasing as
+  // noise. Defined here because the render loop's `% kModulationStep` test is the authority.
+  static constexpr std::uint64_t kModulationStepFrames = 64;
+
   [[nodiscard]] std::uint64_t notesTriggered() const noexcept { return notesTriggered_; }
   // How many note-offs the render applied. A SLUR IS ONE VOICE, so a slurred pair must end ONCE: the
   // note being bent away from has its note-off retargeted to the end of the chain rather than being left
@@ -595,6 +726,13 @@ class Player {
   };
 
   void apply(const Cue& cue) noexcept;
+  // ONE EMISSION, RECORDED. Called from the render thread only, right after a cue has been applied (or
+  // skipped by a guard), and only while `cueTraceOn_`. Plain stores plus one release store — see the public
+  // contract above for why this is allowed on the audio path.
+  void recordCue(const Cue& cue, std::uint64_t frame) noexcept;
+  // One modulation step's effect on one track, recorded on the render thread. Same rules as `recordCue`.
+  void recordModulation(std::size_t track, std::size_t voice, std::uint64_t frame,
+                        bool vibrato, bool tremolo, bool pitchSlide, bool panLfo) noexcept;
   // One implementation of the four modulation cues, shared by the live cue path and the seek/loop
   // state replay, so a seek cannot restore the instrument and the volume but forget the vibrato.
   void applyModulationCue(const Cue& cue) noexcept;
@@ -641,6 +779,27 @@ class Player {
   void applyOverlayBalance(std::size_t track) noexcept;
   std::vector<Cue> cues_;
   std::size_t nextCue_ = 0;
+  // ---- THE CUE TRACE RING (docs/47 §2.3) ---------------------------------------------------------
+  //
+  // ON THE HEAP, POINTED AT BY A unique_ptr, AND THAT IS NOT AN OPTIMISATION — it is a correctness
+  // requirement MEASURED the hard way. These two rings are ~600 KB together and `Player` is constructed on
+  // the STACK in several call sites (tests/ff4_import.cpp:223, tests/pause_resume.cpp:160 and others), so
+  // inline arrays overflowed the 1 MB default stack: `pause_resume`, `ff4_import` and `playback_window` all
+  // died with 0xC00000FD (STATUS_STACK_OVERFLOW) BEFORE THEIR FIRST PRINTF, which is what a pre-main-looking
+  // crash really is here — a constructor frame larger than the stack. Holding the storage behind a pointer
+  // keeps `sizeof(Player)` small enough for every existing call site, and a null ring means an ordinary run
+  // allocates nothing at all.
+  //
+  // `cueTraceSeq_` is published with release AFTER the slot's plain stores, so a reader that has seen seq N
+  // can read record N-1.
+  std::unique_ptr<std::array<CueRecord, kCueTraceCapacity>> cueTrace_;
+  std::atomic<std::uint64_t> cueTraceSeq_{0};  // total records written
+  std::atomic<bool> cueTraceOn_{false};
+  // The modulation trajectory, on the same pattern and for the same reason — including the heap allocation,
+  // so `sizeof(Player)` stays small (see the cue ring above).
+  std::unique_ptr<std::array<ModRecord, kModTraceCapacity>> modTrace_;
+  std::atomic<std::uint64_t> modTraceSeq_{0};
+  std::atomic<bool> modTraceOn_{false};
   std::size_t tracks_ = 0;
   std::vector<std::uint8_t> programOfTrack_;
   std::vector<bool> noAttackOfTrack_;

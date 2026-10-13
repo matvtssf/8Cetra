@@ -12,10 +12,15 @@
 namespace akseq::play {
 namespace {
 
-// The modulation step. Vibrato is a waveform and has to be sampled often enough to be one: 64 frames
+// THE MODULATION STEP. Vibrato is a waveform and has to be sampled often enough to be one: 64 frames
 // at 44.1 kHz is 1.45 ms, which is 0.7% of the period of even a 20 Hz rate. The render loop only
 // takes steps this short while something is actually modulating.
-constexpr std::size_t kModulationStep = 64;
+//
+// THE VALUE LIVES IN THE HEADER now (`Player::kModulationStepFrames`) because the MCP layer needs it to
+// interpret a pitch trajectory: a value that moves once per 64 frames is quantised, and a caller that
+// assumed per-frame movement would read aliasing as noise. Defined once there and aliased here, so the two
+// cannot drift.
+constexpr std::size_t kModulationStep = Player::kModulationStepFrames;
 
 using codec::akao::Category;
 using codec::akao::Event;
@@ -1625,6 +1630,180 @@ void Player::applyOverlayBalance(std::size_t track) noexcept {
   layerVoice.volumeRight.level = side(secondaryGain, rightGain);
 }
 
+// ============================================================================
+// THE CUE TRACE (docs/47 §2.3) — what the render thread emitted, frame-stamped
+// ============================================================================
+
+// The names, in `CueKind` order. A table rather than a switch so that a kind whose name is forgotten is a
+// visible hole in this list rather than a silently-defaulting branch. Kept private to this file and exposed
+// through `cueKindName` so the core's own tests and the MCP server name a cue the same way.
+namespace {
+constexpr const char* kCueKindNames[] = {
+    "Program",        "Adsr",           "Drum",          "OverlayOff",    "OverlayOn",
+    "OverlayBalance", "AlternateVoiceOff", "AlternateVoiceOn", "NoteOff",   "NoteOn",
+    "Volume",         "Pan",            "Tempo",         "Vibrato",       "VibratoOff",
+    "Tremolo",        "TremoloOff",     "VibratoDepth",  "TremoloDepth",  "Reverb",
+    "PitchSlide",     "PanLfo",         "PanLfoOff",     "PanLfoDepth",   "Tuning",
+    "NoiseOn",        "NoiseOff",       "PitchModOn",    "PitchModOff",   "NoiseClock",
+};
+static_assert(std::size(kCueKindNames) == 30,
+              "the CueKind enum grew or shrank: add the name here in enum order");
+}  // namespace
+
+const char* cueKindName(std::uint8_t kind) noexcept {
+  return kind < std::size(kCueKindNames) ? kCueKindNames[kind] : "Unknown";
+}
+
+// ONE CUES'S EMISSION, RECORDED. RENDER THREAD ONLY, and only while tracing is on.
+//
+// This is the one place this feature touches the audio path, so its cost is stated rather than assumed:
+// one relaxed atomic load, one acquire load, a mask and an index, eleven plain stores, then one release
+// store. No allocation, no lock, no syscall, no branch on anything but the enable flag. It is called once
+// per applied cue — tens of times a second on a dense song — not once per sample.
+void Player::recordCue(const Cue& cue, std::uint64_t frame) noexcept {
+  if (!cueTraceOn_.load(std::memory_order_acquire)) return;
+  // THE POINTER IS READ ONCE. `startCueTrace` is the only thing that allocates it and it runs on the GUI
+  // thread before recording is enabled, so a null here means tracing was never asked for — the branch that
+  // makes an ordinary run free.
+  auto* ring = cueTrace_.get();
+  if (ring == nullptr) return;
+  const std::uint64_t seq = cueTraceSeq_.load(std::memory_order_relaxed);
+  const std::size_t slot = static_cast<std::size_t>(seq % kCueTraceCapacity);
+  CueRecord& r = (*ring)[slot];
+  r.frame = frame;
+  r.kind = static_cast<std::uint8_t>(cue.kind);
+  r.track = cue.track;
+  // THE VOICE THE CUE LANDED ON, read from the same map `apply()` wrote. 0xFF when the track has no voice
+  // (a Program cue before the track's first note, or a cue for a track that never sounded) — reported as
+  // "none" rather than as voice 0, which would be a lie about which channel made the sound.
+  const std::uint8_t v = cue.track < voiceOfTrack_.size() ? voiceOfTrack_[cue.track] : 0xFF;
+  r.voice = v;
+  r.flags = cue.slur ? 1 : 0;
+  r.a = cue.a;
+  r.b = cue.b;
+  // THE REGISTERS AS THEY STAND NOW, which is why this is called AFTER `apply()`: the point of the second
+  // view is the state the cue PRODUCED, not the state it replaced.
+  if (v < chip::spu::kVoiceCount) {
+    const auto& voice = chip_.voices[v];
+    // ENCODE THE TWO WRITES, which is the inverse of what `EnvelopeRegister::fromRegister` decodes. Written
+    // out rather than kept as the decoded struct so the value reported is the register value.
+    const auto& reg = voice.envelope.reg;
+    r.adsrLow = static_cast<std::uint16_t>(
+        (static_cast<std::uint16_t>(reg.attackShift & 0x1Fu) << 10) |
+        (static_cast<std::uint16_t>(reg.attackStep & 0x3u) << 8) |
+        (reg.attackExponential ? 0x8000u : 0u) |
+        (static_cast<std::uint16_t>(reg.decayShift & 0xFu) << 4) |
+        static_cast<std::uint16_t>(reg.sustainLevel & 0xFu));
+    r.adsrHigh = static_cast<std::uint16_t>(
+        (reg.sustainExponential ? 0x8000u : 0u) | (reg.sustainDecreasing ? 0x4000u : 0u) |
+        (static_cast<std::uint16_t>(reg.sustainShift & 0x1Fu) << 8) |
+        (static_cast<std::uint16_t>(reg.sustainStep & 0x3u) << 6) |
+        (reg.releaseExponential ? 0x20u : 0u) |
+        static_cast<std::uint16_t>(reg.releaseShift & 0x1Fu));
+    r.pitch = voice.pitch;
+    r.volumeLeft = static_cast<std::int16_t>(voice.volumeLeft.level);
+    r.volumeRight = static_cast<std::int16_t>(voice.volumeRight.level);
+    r.envelopeLevel = static_cast<std::uint16_t>(std::clamp(voice.envelope.level, 0, 32767));
+  } else {
+    r.adsrLow = 0;
+    r.adsrHigh = 0;
+    r.pitch = 0;
+    r.volumeLeft = 0;
+    r.volumeRight = 0;
+    r.envelopeLevel = 0;
+  }
+  // THE RELEASE STORE PUBLISHES THE SLOT. A reader that has seen seq N may read record N-1; the fields
+  // above are therefore visible before the record is.
+  cueTraceSeq_.store(seq + 1, std::memory_order_release);
+}
+
+std::size_t Player::peekCues(std::uint64_t cursor, CueRecord* out, std::size_t max,
+                             std::uint64_t* next, std::uint64_t* skipped) const noexcept {
+  if (next != nullptr) *next = cursor;
+  if (skipped != nullptr) *skipped = 0;
+  if (out == nullptr || max == 0) return 0;
+  const auto* ring = cueTrace_.get();
+  if (ring == nullptr) return 0;
+
+  const std::uint64_t seq = cueTraceSeq_.load(std::memory_order_acquire);
+  if (seq == 0) return 0;
+  // THE OLDEST RECORD STILL RETAINED. The ring holds the most recent kCueTraceCapacity records, so this is
+  // the smallest sequence number whose slot has not been overwritten.
+  const std::uint64_t oldest = seq > kCueTraceCapacity ? seq - kCueTraceCapacity : 0;
+  std::uint64_t from = cursor;
+  if (from < oldest) {
+    // AGED OUT, AND REPORTED. docs/47 §3.1: records no longer retained are counted, never silently dropped
+    // — a caller that has been away must be able to tell "nothing happened" from "you missed it".
+    if (skipped != nullptr) *skipped = oldest - from;
+    from = oldest;
+  }
+  if (from >= seq) return 0;
+
+  const std::size_t want = static_cast<std::size_t>(
+      std::min<std::uint64_t>(seq - from, std::min<std::uint64_t>(max, kCueTraceMaxRead)));
+  for (std::size_t i = 0; i < want; ++i) {
+    const std::uint64_t s = from + i;
+    out[i] = (*ring)[static_cast<std::size_t>(s % kCueTraceCapacity)];
+  }
+  if (next != nullptr) *next = from + want;
+  return want;
+}
+
+// ONE MODULATION STEP'S EFFECT, RECORDED. RENDER THREAD ONLY, and only while tracing is on. One record per
+// modulating track per step — see the header for why this is a separate ring from the cue trace.
+void Player::recordModulation(std::size_t track, std::size_t voice, std::uint64_t frame, bool vibrato,
+                              bool tremolo, bool pitchSlide, bool panLfo) noexcept {
+  if (!modTraceOn_.load(std::memory_order_acquire)) return;
+  auto* ring = modTrace_.get();
+  if (ring == nullptr) return;
+  const std::uint64_t seq = modTraceSeq_.load(std::memory_order_relaxed);
+  ModRecord& r = (*ring)[static_cast<std::size_t>(seq % kModTraceCapacity)];
+  r.frame = frame;
+  r.track = static_cast<std::uint8_t>(track);
+  r.vibrato = vibrato;
+  r.tremolo = tremolo;
+  r.pitchSlide = pitchSlide;
+  r.panLfo = panLfo;
+  if (voice < chip::spu::kVoiceCount) {
+    const auto& v = chip_.voices[voice];
+    r.voice = static_cast<std::uint8_t>(voice);
+    r.pitch = v.pitch;
+    r.volumeLeft = static_cast<std::int16_t>(v.volumeLeft.level);
+    r.volumeRight = static_cast<std::int16_t>(v.volumeRight.level);
+  } else {
+    r.voice = 0xFF;
+    r.pitch = 0;
+    r.volumeLeft = 0;
+    r.volumeRight = 0;
+  }
+  modTraceSeq_.store(seq + 1, std::memory_order_release);
+}
+
+std::size_t Player::peekModulation(std::uint64_t cursor, ModRecord* out, std::size_t max,
+                                   std::uint64_t* next, std::uint64_t* skipped) const noexcept {
+  if (next != nullptr) *next = cursor;
+  if (skipped != nullptr) *skipped = 0;
+  if (out == nullptr || max == 0) return 0;
+  const auto* ring = modTrace_.get();
+  if (ring == nullptr) return 0;
+  const std::uint64_t seq = modTraceSeq_.load(std::memory_order_acquire);
+  if (seq == 0) return 0;
+  const std::uint64_t oldest = seq > kModTraceCapacity ? seq - kModTraceCapacity : 0;
+  std::uint64_t from = cursor;
+  if (from < oldest) {
+    if (skipped != nullptr) *skipped = oldest - from;
+    from = oldest;
+  }
+  if (from >= seq) return 0;
+  const std::size_t want = static_cast<std::size_t>(
+      std::min<std::uint64_t>(seq - from, std::min<std::uint64_t>(max, kCueTraceMaxRead)));
+  for (std::size_t i = 0; i < want; ++i) {
+    out[i] = (*ring)[static_cast<std::size_t>((from + i) % kModTraceCapacity)];
+  }
+  if (next != nullptr) *next = from + want;
+  return want;
+}
+
 void Player::apply(const Cue& cue) noexcept {
   if (cue.track >= tracks_) return;
   // CLAIM THE PRIMARY BEFORE THE REFERENCE BELOW IS TAKEN. Doing it here rather than inside the NoteOn
@@ -2454,6 +2633,10 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     const std::uint64_t current = framesRendered_ + done;
     while (nextCue_ < cues_.size() && cues_[nextCue_].frame <= current) {
       apply(cues_[nextCue_]);
+      // RECORD AFTER APPLYING, and with `current` rather than the cue's own frame: `apply` has just written
+      // the voice registers the trace reports, and `current` is the frame the render is at. The two differ
+      // only by the within-chunk offset, which is bounded by the chunk and is reported as what it is.
+      recordCue(cues_[nextCue_], current);
       ++nextCue_;
       ++cuesApplied_;
     }
@@ -2603,6 +2786,16 @@ void Player::render(std::int16_t* interleaved, std::size_t frames) noexcept {
     // at a point that depends on where the call happened to stop.
     if (const std::uint64_t at = elapsedFrames_ + done; at % kModulationStep == 0) {
       applyModulation(at);
+      // THE TRAJECTORY, recorded after the step so the registers are the ones it produced. Only while the
+      // GUI side has asked for it: `recordModulation` re-checks the flag, so an ordinary run pays one atomic
+      // load per step and nothing else.
+      if (modTraceOn_.load(std::memory_order_acquire)) {
+        for (std::size_t t = 0; t < modulation_.size(); ++t) {
+          const Modulation& m = modulation_[t];
+          if (!m.vibrato && !m.tremolo && m.pitchSlide == 0.0 && !m.panLfo && m.tuning == 0.0) continue;
+          recordModulation(t, voiceOfTrack_[t], at, m.vibrato, m.tremolo, m.pitchSlide != 0.0, m.panLfo);
+        }
+      }
     }
   }
   // The fade the PSF's own `fade` tag asks for, applied to the finished mix so it is one linear ramp
