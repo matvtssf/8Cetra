@@ -171,8 +171,8 @@ instruction operand rather than from the classifier. (V1–V3 use 15; V4 has no 
 | `$1881`–`$18F8` | VCMD handler address table, 60 × `u16` | `[V]` ROM `0x051D91` |
 | `$18F9`–`$1934` | VCMD operand-length table, 60 B | `[V]` ROM `0x051E09` |
 | `$1935`–`$1971` | a **second** 60-byte table, not yet identified as a use site | `[U]` |
-| `$1994`–`$19A4` | **the DSP mirror register-number table**, 17 bytes: `0F 4C 2D 3D 6C 5C 4D 2C 3C 0D 0F 1F 2F 3F 4F 5F 6F` | `[V]` task-3 |
-| `$19A5`–`$19B5` | **the mirror's zero-page pointer table**, 17 bytes: `7F 22 89 88 8A 24 87 4D 4D 76 66 68 6A 6C 6E 70 72` | `[V]` task-3 |
+| `$1994`–`$19A4` | **the DSP mirror's register-number table**, 17 bytes: `0F 4C 2D 3D 6C 5C 4D 2C 3C 0D 0F 1F 2F 3F 4F 5F 6F` | `[V]` |
+| `$19A5`–`$19B5` | **the mirror's zero-page pointer table**, 17 bytes: `7F 22 89 88 8A 24 87 4D 4D 76 66 68 6A 6C 6E 70 72` | `[V]` |
 | `$19C0`–`$1BFF` | **runtime-built**: the per-program **tuning** (`$1A00`, 2 B × 64) and **ADSR** (`$1A80`, 2 B × 64) tables | `[V]` §10.4 |
 | `$1B00`–`$1B60` | the sample directory the DSP's `DIR` register names — **`DIR = $1B` in all 166 files**; `(start, loop)` pairs, no length field | `[V]` task-1 |
 | `$2400`–`$2BFF`, `$9C00`–`$F5FF`, `$CC00`–`$D1FF` | `$FF` fill, **per song** | `[V]` task-1 |
@@ -443,25 +443,36 @@ Because both the vibrato/tremolo rate and the echo sweep are derived from the sa
 because the mapping modal will need both, they are collected here and derived in full in
 [50-ff6-effects-specification.md](50-ff6-effects-specification.md) §2.
 
-**[D] The LFO rate law**, from ARAM `$133C` and the phase accumulator at `$1366`:
+**[D] The LFO rate law**, from ARAM `$133C` and the accumulator step at `$1366` — derived in full, with the
+operand order corrected, in [50-ff6-effects-specification.md](50-ff6-effects-specification.md) §2:
 
 ```
-increment    = ((rate + 1) << 14) / (depth + 1)        ; the divisor is DEPTH, not rate
-period_ticks = 65536 / increment = 4 x (depth + 1) / (rate + 1)
+increment    = max(4, floor( ((rate + 1) x 256) / max(depth, 1) ))     ; the divisor is DEPTH
+period_ticks = 65536 / increment
 ```
 
-**and in the common case `depth = 255`** — which is what the handlers pass — it collapses to
+**and in the common case `depth = 255`** — which is what the handlers pass — it collapses to something
+exactly linear:
 
 ```
-f_LFO = 8000 / (256 - $27) / (4 x (rate + 1)) = 9.2166 / (rate + 1)  Hz
+increment = (rate + 1) x 256
+f_LFO     = 0.144 x (rate + 1)   Hz
 ```
 
-giving **9.22 Hz at `rate` 0 down to 0.144 Hz at `rate` 63** — a 64-step grid covering a 64:1 range.
+giving **0.144 Hz at `rate` 0 up to 9.25 Hz at `rate` 63** — a 64-step grid covering a 64:1 range, in which
+**a larger `rate` is a faster LFO**.
 
 > **The single most important consequence for the mapping modal:** FF4's slowest expressible vibrato is
-> 4.28 Hz (docs/32), so **most of FF6's rate grid — everything below about 1 Hz — cannot be expressed in
-> FF4 at all**, while FF7's grid *can* reach it. The FF4→FF7 conversion lost rate range at the fast end
-> (docs/32); the FF6→FF4 conversion loses it at the **slow** end, and for the opposite reason.
+> 4.28 Hz (docs/32), so **FF6's entire slow half — everything below about 4 Hz, which is most of the grid —
+> cannot be expressed in FF4 at all**, while FF7's grid *can* reach it. The FF4→FF7 conversion lost rate
+> range at the fast end (docs/32); the FF6→FF4 conversion loses it at the **slow** end, and for the opposite
+> reason.
+
+> **This section was WRONG in the first draft of this document, and the direction of the error is worth
+> recording.** It read `f = 9.2166 / (rate + 1)` — a *slower* LFO for a larger rate — because the
+> disassembler was printing `dp,dp` operands in encoding order, so the register that holds the rate and the
+> one that holds the depth were transposed. **The rate law inverted with them.** With the decoder fixed
+> (see §12 item 5), the law is monotone increasing in `rate` and the grid runs the other way.
 
 ---
 
@@ -575,13 +586,13 @@ So, per voice and per note byte:
 
 | note class | `$59`/`$5A` (held) | `$5B`/`$5C` (slur) | `$5F`/`$60` (legato) |
 |---|---|---|---|
-| note (`$00`–`$A7`) | **cleared**, then **re-set if slur or legato is on** | cleared | cleared |
+| note (`$00`–`$A7`) | **cleared, then re-set if slur or legato is on** | **untouched** (`$04A9` branches over the clears) | **untouched** |
 | tie (`$A8`–`$B5`) | set | untouched | untouched |
-| rest (`$B6`–`$C3`) | (falls to the same clear/re-set block) | cleared | cleared |
+| rest (`$B6`–`$C3`) | cleared, then re-set if slur or legato is on | **cleared** | **cleared** |
 
 **`$59`/`$5A` is a per-note "hold this voice" latch, and it is the tie mechanism** — and note carefully
-that a **note byte clears the slur and legato flags**. Slurs survive for one note, not indefinitely
-(§8.3).
+that **only a REST clears the slur and legato flags.** A note byte deliberately branches *over* the two
+`TCLR1`s at `$04B0`/`$04B3`, so a slur survives from `$E4` until the next rest (§8.4).
 
 ### 8.2 The slur opcode
 
@@ -712,30 +723,41 @@ down and, on expiry, decides whether to key the voice **off**:
 035d  04 84       or a $84
 035f  24 8f       and a $8f
 0361  d0 03       bne $0366
-0363  09 8f 24    or $8f,$24             ; <== THE KEY-OFF REQUEST
+0363  09 8f 24    or $24,$8f             ; <== SET the KEY-OFF request (dp $24 -> DSP $5C)
 0366  ...                                  ; continue to the next voice
 ```
 
-**So the two slur-adjacent behaviours are two different gates on two different events:**
+**So the two slur behaviours are two gates on two different events — and the key-off one is the primary:**
 
 | event | gate | what it reads | effect |
 |---|---|---|---|
-| **key-on** (§8.3) | `$0465`–`$048A` | the **slur** `$5B`/`$5C` and **legato** `$5F`/`$60` flags | suppresses the key-on, so the voice keeps its envelope |
-| **key-off** (here) | `$034C`–`$0351` | the **held-note latch** `$0059`/`$005A` | suppresses the key-off, so the note keeps sounding |
+| **key-off** (here) | `$034C`–`$0351` | the **held-note latch** `$0059`/`$005A` | suppresses the key-off, so the note keeps sounding into the next note |
+| **key-on** (§8.3) | `$0465`–`$048A` | the **slur** `$5B`/`$5C` and **legato** `$5F`/`$60` flags, via the one-shot gate `$5D`/`$5E` | after the first slurred note, suppresses the key-on so the envelope is not restarted |
 
-and the held-note latch is set **only for the tie class** (§8.1, at `$04AB`) — or re-set for a note byte
-when a slur or legato flag is active. So:
+and the held-note latch is set in two ways, both at ARAM `$04A3`–`$04BF` (§8.1): **by the tie class**, and
+**by any note byte while a slur or legato flag is active**. So:
 
-* **A tie (`$A8`–`$B5`) makes the note sound for two durations** — its own, and then the next one, because
-  the key-off at the first expiry is skipped. That is exactly FF5's tie mechanism, and it is why the class
-  is called the tie.
-* **A slur (`$E4`) suppresses the key-on** of the following note, so that note does not re-articulate.
-  Nothing about the slur path reaches `$034C`, so **a slur does not by itself hold a note past its own
-  duration** — the note still ends and keys off normally, and only the *next* note's attack is removed.
+* **A tie (`$A8`–`$B5`) makes the note sound for two durations** — its own and the next — because the
+  key-off at the first expiry is skipped. That is exactly FF5's tie mechanism, and it is why the class is
+  called the tie.
+* **A slur (`$E4`) holds a note past its own duration *and* removes the next note's attack**, because the
+  note byte re-sets the held latch while the slur flag is on, and the one-shot gate suppresses the key-on
+  once it has been consumed.
 
-This resolves the apparent contradiction between the FF5 and FF6 models and gives the converter a rule:
-**tie = suppress key-off; slur = suppress key-on.** They are not interchangeable and a converter that maps
-one to the other will produce a different articulation in both directions.
+**One more detail that decides how long a slur lasts: only a REST clears the flags.** At ARAM `$04A9` the
+note class branches to `$04B6`, **over** the two `TCLR1`s at `$04B0`/`$04B3`; only the rest class reaches
+them. So a slur runs from `$E4` until the next rest — **not for one note**, and never terminated by
+`$E5`/`$E7`, which are `ret`s.
+
+This gives the converter a rule and corrects the first draft of this document, which had the two
+suppressions the wrong way round: **tie = suppress key-off; slur = suppress key-off *and* (after its first
+note) the key-on.** They are not interchangeable, and mapping one to the other changes the articulation in
+both directions.
+
+**[D] And the key-off fires two ticks before the duration ends.** The counter at `$25+x` is decremented at
+`$0336` and the key-off path is taken on the pass that reaches 2 (`$0349`). **That is the driver-side
+truth behind VGMTrans' `dur = len - 2`** — it is a **release-timing rule, not a length edit**, and an
+earlier draft of this document listed it as unverified.
 
 ---
 
@@ -750,27 +772,51 @@ of `$10` (so `x = 2 * semitone`):
 | high | `$F600 + x` | `$F601+x` current program, `$F620+x`/`$F621+x` volume+fraction, `$F740+x`/`$F741+x` program tuning, `$F760+x`/`$F761+x` note tuning + slide accumulator, `$F7C0+x` LFO phase, `$F8C0+x`/`$F8E0+x` vibrato/pitch base, `$F900+x`/`$F901+x` ADSR1/ADSR2 shadow |
 | bitmap | zero page | `$5B`–`$61` per-voice flags, `$62`/`$63` noise frequency per half, `$83`–`$8F` group/state bitmaps |
 
-**[V] The S-DSP is reached only through a mirrored write pair.** Two sites write the chip's ports:
+**[V] And the driver's per-frame loop that pushes that state to the chip reads a mirror table at ARAM
+`$1994`/`$19A5`** — 17 register numbers and 17 zero-page pointers, paired by index:
 
 ```
-1015  e4 8d       mov a $8d              ; from the handler at $1000:
-1017  8d 7d       mov y,#$7d
-1019  cb f2       mov dp,y $f2           ; port address
-101B  e4 f3       mov a $f3              ; read back (the DSP's own register file)
-101D  28 0f       and a,#$0f
-101F  c4 81       mov dp,a $81
-1021  8d xx       mov y,#<reg>
-1023  cb f2       mov dp,y $f2
-1025  e4 f3       mov a $f3
-1027  28 0f       and a,#$0f
-1029  08 20       or a,#$20
-102B  c4 f3       mov dp,a $f3           ; <== the value write
+$1994 (register numbers):  0F 4C 2D 3D 6C 5C 4D 2C 3C 0D 0F 1F 2F 3F 4F 5F 6F
+$19A5 (dp pointers):       7F 22 89 88 8A 24 87 4D 4D 76 66 68 6A 6C 6E 70 72
 ```
 
-and the register numbers the driver writes are visible as immediate operands at the call sites: `$6F`
-(FLG), `$6C` (ENDX read-back), and the voice register addresses built from the voice index. **A search of
-driver code for register numbers alone would find almost nothing**, because the numbers are computed —
-which is the same trap `docs/44` §3.6 records for FF5.
+walked from ARAM `$0285` (`mov a,!$1994+y / mov dp,a $f2 / mov a,!$19a5+y / mov x,a / mov a,(x) /
+mov dp,a $f3 / dbnz y,$0285`), so it is a genuine table-driven copy and not a computed walk. The pairs
+that matter for this document:
+
+| index | DSP register | value read from | meaning |
+|---|---|---|---|
+| 1 | `$4C` | `dp $22` | **KON** |
+| 5 | `$5C` | `dp $24` | **KOFF** |
+| 6 | `$4D` | `dp $87` | **EON** |
+| 7 | `$2C` | `dp $88` | **NON** |
+| 8 | `$3C` | `dp $89` | **PMON** |
+| 0 / 9 | `$0F` | `dp $7F` / `dp $0D` | FIR taps |
+| 15 | `$6F` | `dp $70` | FLG |
+
+**And this is what settles the two key flags beyond argument.** `dp $22` is the KON request cell and
+`dp $24` the KOFF request cell, which is why `or $22,$8f` at `$048D` is a key-on **request** and
+`or $24,$8f` at `$0363` is a key-off **request** (§8).
+
+**[D] The S-DSP is reached only through a mirrored write pair.** The single-register writer is at
+ARAM `$101E`:
+
+```
+101E  8d 7d       mov y,#$7d
+1020  cb f2       mov dp,y $f2           ; port address
+1022  e4 f3       mov a $f3              ; read back (the DSP's own register file)
+1024  28 0f       and a,#$0f
+1026  c4 81       mov dp,a $81
+1028  8d xx       mov y,#<reg>
+102A  cb f2       mov dp,y $f2
+102C  e4 f3       mov a $f3
+102E  28 0f       and a,#$0f
+1030  08 20       or a,#$20
+1032  c4 f3       mov dp,a $f3           ; <== the value write
+```
+
+**A search of driver code for register numbers finds almost nothing**, because the numbers are either in
+the mirror table or computed from the voice index — the same trap docs/44 §3.6 records for FF5.
 
 ---
 
@@ -907,6 +953,19 @@ Recorded in the spirit of docs/44 §5A, because each one cost time in this round
    every frame and could be mistaken for "GAIN is used with a fixed value". It is not used: ADSR1 bit 7 is
    set on every voice, and the hardware ignores GAIN in that mode. **The state read alone does not decide
    it; the mode bit does.**
+5. **A decoder that prints operands in encoding order inverts every gate that uses `dp,dp`.** The SPC700
+   spells these `op $dst,$src` but encodes `$src` first, and this round's disassembler printed them in
+   encoding order — so `09 8f 22`, which is `or $22,$8f` and **sets** a bit in the KON request cell, was
+   read as "or $8f,$22" and understood as a suppression. **The slur verdict in the first draft of these
+   documents was the opposite of the truth because of it.** It was caught by asking what the operand means
+   at a site where the answer is known from hardware: `8F 27 FA` is the boot write of SPC timer 0's target
+   `$FA` (which independently confirms §6's `$27`), and `8A CB F2` would have asked a 7-bit DSP port for
+   register `$CB`. **Check a decoder against a site whose meaning is known from the hardware, not against
+   another site in the same file.**
+6. **And the same class of error can hide in a length table.** A 256-entry length table that *sums* to the
+   right total can still assign the wrong rows, which desynchronises any walk that crosses one. The test
+   that settles it is not the histogram but **alignment**: with the corrected table, all 60 handler entries
+   land on instruction boundaries and a linear walk from `$0200` reaches `$1C00` exactly.
 
 ---
 
@@ -920,8 +979,9 @@ Recorded in the spirit of docs/44 §5A, because each one cost time in this round
 | Q-4 | What is the second 60-byte table at ARAM `$1935`? | find its reader |
 | Q-5 | What is the data at ARAM `$1B00`? | compare against the DSP `DIR` page (task-1: `DIR = $1B` in all 166 snapshots, 24 live entries) |
 | Q-6 | The exact fixed-point weighting of the two tuning addends (§7) | compare a computed pitch against a live `PITCH` register read |
-| Q-7 | ~~The `$1A50`/`$1A70` tables' roles in the vibrato/tremolo stepper~~ **partly** CLOSED: the two LFOs run off the divider at `$133C` and the accumulator at `$1366`, and the rate law is derived (docs/50 §2). The remaining part is the **depth** law | the same capture as docs/50 §14 item 1 |
+| Q-7 | ~~The `$1A50`/`$1A70` tables' roles in the vibrato/tremolo stepper~~ **partly** CLOSED: the two LFOs run off the divider at `$133C` and the accumulator step at `$1366`, and the rate law is derived and corrected (docs/50 §2). The remaining part is the **depth** law | the same capture as docs/50 §14 item 3 |
 | Q-8 | Whether the tempo constant `125` is right for FF6 | compare a measured song duration against the computed BPM |
-| Q-9 | **Why does `216 uh`'s `PITCH` oscillate when its sequence issues no `$C8`/`$C9`/`$D2`?** (`[M]`: 180 distinct `PITCH` values and 203 reversals on voice 0; PMON/NON/ECON all zero) | a longer capture watching ARAM alongside the DSP registers, to see which driver state moves |
+| Q-9 | **Why does `216 uh` move pitch when its sequence issues no `$C8`/`$C9`/`$D2`?** **Measured, and the user was right:** a 1.000-rows-per-frame capture finds **209 slide runs** of 6–7 frames with `ENVX` held at 127 and ratios (`65/64`, `34/35`) that no twelve-tone table contains. The mechanism is unread | watch ARAM alongside the DSP registers, or read the per-tick consumer at `$0754`–`$0776` to the end |
+| Q-12 | **A sampling stride at the period of the thing measured aliases it to a constant.** The same song, sampled at 2.00 frames per row, showed **0** mid-note pitch changes; at 1.00 frame per row, **1133**. Any future pitch-shape claim must state its stride | — (a method rule, not a fact to close) |
 | Q-10 | Why does the ROM's driver image start at `0x050710` rather than at a rounder base? | a CPU-side trace of the transfer, or the same two-sided argument applied to a second anchor |
 | Q-11 | The `$E9`/`$EA` SFX jump destination model | a song that uses them, traced — the 77-song census found **none** that does |

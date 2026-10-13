@@ -110,78 +110,73 @@ VibratoOff (`$CA`, ARAM `$138C`) kills the effect by zeroing the control byte an
 
 ### 2.1 The rate law, derived from the driver
 
-**[D] ARAM `$133C`** turns the `rate` operand into a 16-bit phase increment:
+**[D] ARAM `$133C`** turns the `rate` operand into a 16-bit **phase increment**. With the operand order
+corrected (this round's third decoder fix — see §15), the code reads:
 
 ```
-133C  28 3f       and a,#$3f        ; 6-bit rate, 0..63
-133E  bc          inc a             ; a := rate + 1        (never 0)
+133C  28 3f       and a,#$3f        ; rate, 6 bits, 0..63
+133E  bc          inc a             ; a := rate + 1
 133F  8d 00       mov y,#$00
-1341  cb 99       mov dp,y $99
-1343  f8 98       mov x $98         ; X := depth operand
-1345  f0 06       beq $134d
-1347  9e          div ya,x          ; YA := 256 / depth
-1348  c4 99       mov dp,a $99
+1341  cb 99       mov dp,y $99      ; high byte := 0
+1343  f8 98       mov x $98         ; X := the DEPTH operand (the divisor)
+1345  f0 06       beq $134d         ; depth == 0 -> skip the divide
+1347  9e          div ya,x          ; YA / depth
+1348  c4 99       mov dp,a $99      ; high := quotient
 134A  e8 00       mov a,#$00
-134C  9e          div ya,x          ; (remainder folded in)
+134C  9e          div ya,x          ; fold the remainder back in
 134D  c4 98       mov dp,a $98
-134F  4b 99       lsr $99           ; >> 2, i.e. the whole word is divided by 4
+134F  4b 99       lsr $99           ; $98/$99 >>= 2
 1351  6b 98       ror $98
 1353  4b 99       lsr $99
 1355  6b 98       ror $98
+1357  ba 98       movw ya $98
+1359  d0 02       bne $135d
+135B  ab 98       inc $98            ; a zero result is raised to 1
+135D  0b 98       asl $98           ; $98/$99 <<= 2
+135F  2b 99       rol $99
+1361  0b 98       asl $98
+1363  2b 99       rol $99
 ```
 
-So the increment is `((rate + 1) << 16) / (depth + 1) / 4` = `((rate + 1) << 14) / (depth + 1)`, with
-**`depth = 0` treated as `depth = 1`** (the `beq` skips the division).
-
-**[D] The phase accumulator at ARAM `$1366`** adds the increment every tick and wraps at 16 bits:
+so, evaluated exactly as the SPC700 evaluates it — including the `>>2` then `<<2`, which clears the low
+two bits and floors the value before the driver's "never zero" guard:
 
 ```
-1371  78 80 a2    cmp $80,#$a2      ; the voice index bounds check
-1374  90 0d       bcc $1383
-1376  78 c0 a2    cmp $c0,#$a2
-1379  b0 08       bcs $1383
-137B  58 ff 98    eor $ff,#$98      ; : the 16-bit accumulator
-137E  58 ff 99    eor $ff,#$99      ; :
-1381  3a 98       incw $98
+increment = max(4, floor( ((rate + 1) x 256) / max(depth, 1) ))     (low 2 bits cleared)
+period_ticks = 65536 / increment
 ```
 
-Combining the two, **with the increment written as a 16-bit word and the phase wrapping at `2^16`:**
+**[D] And at `depth = 255` — the value the handlers pass — the whole thing collapses to something exactly
+linear:** `increment = (rate + 1) x 256`, so
 
 ```
-period_ticks = 65536 / (((rate + 1) << 14) / (depth + 1))
+period_ticks = 256 / (rate + 1)
+f_LFO        = 36.8664 / (256 / (rate + 1))
+             = 0.144 x (rate + 1)   Hz
 ```
 
-**[D] And in the common case `depth = 255`** — which is what the handlers pass, because the depth operand
-reaches `$133C` as the divisor — the expression collapses to the clean, usable law:
+| `rate` | increment | LFO period | LFO frequency |
+|---|---|---|---|
+| 0 | 256 | 256 ticks (6.94 s) | **0.144 Hz** |
+| 1 | 512 | 128 ticks (3.47 s) | 0.288 Hz |
+| 3 | 1028 | 64 ticks (1.74 s) | 0.578 Hz |
+| 7 | 2056 | 32 ticks (868 ms) | 1.157 Hz |
+| 15 | 4112 | 16 ticks (434 ms) | 2.313 Hz |
+| 31 | 8224 | 8 ticks (217 ms) | 4.626 Hz |
+| 63 | 16448 | 4 ticks (108 ms) | **9.253 Hz** |
 
-```
-period_ticks = 4 x (rate + 1)                       (depth = 255)
-f_LFO        = 8000 / (256 - $27) / (4 x (rate + 1))
-             = 36.8664 / (4 x (rate + 1))  Hz
-             = 9.2166 / (rate + 1)         Hz
-```
+**The rate grid is a 64:1 range in 64 nearly-equal steps**, and **`rate` is directly proportional to
+frequency** — a larger rate is a *faster* LFO. *(An earlier draft of this document had that backwards and
+said `f = 9.22 / (rate + 1)`; the divisor in `$133C` is the **depth**, not the rate, and the inversion came
+from reading the wrong register. The table above is the corrected derivation.)*
 
-| `rate` | LFO period | LFO frequency |
-|---|---|---|
-| 0 | 4 ticks (108.5 ms) | **9.22 Hz** |
-| 1 | 8 ticks (217 ms) | 4.61 Hz |
-| 3 | 16 ticks (434 ms) | 2.30 Hz |
-| 7 | 32 ticks (868 ms) | 1.15 Hz |
-| 15 | 64 ticks (1.74 s) | 0.58 Hz |
-| 31 | 128 ticks (3.47 s) | 0.29 Hz |
-| 63 | 256 ticks (6.94 s) | 0.14 Hz |
-
-**[?] The `9.2166 / (rate + 1)` form is derived from the code and is NOT yet confirmed against a live
-measurement.** It assumes the phase step runs once per tick and that the tick rate is
-`8000 / (256 - $27) = 36.8664 Hz` (docs/49 §6). Both assumptions are individually supported, but the
-combined law has not been checked against a captured pitch trace. **This is the single most valuable
-measurement the Mesen rig could make next**, and it is listed in §11.
-
-> **A refuted first draft, recorded because the reasoning was convincing.** The first reading of `$133C`
-> took `256 / (rate + 1)` as the whole law, giving `f = 36.87 x (rate + 1) / 256` — i.e. rate 0 = 0.14 Hz
-> and rate 15 = 2.3 Hz, a *slower* LFO for a *larger* rate. That is backwards, and it is backwards because
-> the division is by `depth`, not by `rate`: the `mov x,$98` at `$1343` is the operand register, and `$98`
-> holds the depth. **Reading which register is the divisor is the whole game here.**
+**[?] The law is derived from the instructions and has NOT been confirmed against a live pitch capture.**
+It assumes the phase step runs once per tick and that the tick rate is `8000 / (256 - $27) = 36.8664 Hz`
+(docs/49 §6). Both are individually supported; the combination is not measured. **This is the single most
+valuable measurement the Mesen rig could make next.** Note also that at low `depth` the formula drives the
+increment to the `max(4, …)` floor and then to zero for high `rate` — which means either the depth operand
+is not used at small values in practice, or the `>>2`/`<<2` pair does something this reading misses.
+**Both are stated rather than smoothed over.**
 
 ### 2.2 The depth law
 
@@ -211,9 +206,12 @@ the divisor, so **depth and rate are not independent**: at a fixed `rate`, incre
 LFO as well as reducing its excursion by an amount that has not been separated.
 
 **[M] And the live trace shows the effect is real.** In *216 uh* every sounding voice's `PITCH` register
-oscillates: voice 0 with 180 distinct values over 1,020 samples and **203 direction reversals**, voice 1
-with 80 distinct values and 145 reversals, while voices 6 and 7 are `FLAT` at `4096` (unity). Per-voice
-`PITCH` min/max and reversal counts are in `scratch/ff6/D/trace_216.jsonl.analysis.json`.
+oscillates: voice 0 shows **180 distinct values over 1,020 samples**, voice 1 shows 80 distinct values,
+while voices 6 and 7 are `FLAT` at `4096` (unity). Per-voice `PITCH` min/max are in
+`scratch/ff6/D/trace_216.jsonl.analysis.json`. **The direction-reversal counts in that file are not
+reproducible** — re-deriving them with the analysis script's own rule gives **113 for voice 0 and 34 for
+voice 1**, against the 203/145 the file reports; the distinct-value counts and the flat voices do
+reproduce. Use the distinct counts, and treat the reversal counts as an artefact of that script.
 
 ---
 
@@ -473,46 +471,110 @@ it is a `[?]` about intent.
 **So "the program number IS the SRCN"** — `$DC ProgChange n` writes SRCN `n` directly. That matches
 VGMTrans' model, where program `n` maps to sample `n`.
 
-**[D] And the two gates are on two different events, which is the whole answer.** The note-off path has its
-own gate at ARAM `$034C`:
+### 6.2 What slur and legato actually change — and it is the KEY-OFF that is primary
+
+**[D] The key-off gate at ARAM `$034C` reads the held-note latch, and the note path sets it from the
+slur/legato flags.** This is the mechanism, and an earlier draft of this document had it back to front
+because the decoder printed `dp,dp` operands in encoding order (see §15):
 
 ```
-0336  9b 25       dec $25+x        ; the note's tick counter
+0334  d8 a3       mov dp,x $a3            ; save the voice index
+0336  9b 25       dec $25+x               ; the note's tick counter
 0338  d0 05       bne $033f
-033a  3f d9 03    call !$03d9       ; the duration expired
+033a  3f d9 03    call !$03d9             ; the duration expired
+033d  2f 27       bra $0366
+033f  8d 00       mov y,#$00
 ...
-034c  f6 59 00    mov a !$0059+y   ; the held-note latch
-034f  24 8f       and a $8f
-0351  d0 13       bne $0366        ; flagged -> SKIP the key-off
+034c  f6 59 00    mov a !$0059+y          ; <== THE HELD-NOTE LATCH
+034f  24 8f       and a $8f               ; is this voice flagged?
+0351  d0 13       bne $0366               ; YES -> SKIP the key-off
 ...
-0363  09 8f 24    or $8f,$24       ; the key-off request
+0363  09 8f 24    or $24,$8f              ; <== SET the key-off request (dp $24 -> DSP $5C KOFF)
 ```
 
-So:
+and the latch `$0059`/`$005A` is set **by a note byte, when slur or legato is active**:
 
-| event | gate | reads | effect |
-|---|---|---|---|
-| **key-on** | `$0465`–`$048A` | slur `$5B`/`$5C`, legato `$5F`/`$60` | suppresses the key-on |
-| **key-off** | `$034C`–`$0351` | held-note latch `$0059`/`$005A` | suppresses the key-off |
+```
+04A3  ad b6       cmp y,#$b6
+04A5  b0 09       bcs $04b0               ; Y >= $B6 -> REST -> clears both flags
+04A7  ad a8       cmp y,#$a8
+04A9  90 0b       bcc $04b6               ; Y <  $A8 -> NOTE -> jumps OVER the clears
+04AB  0e 59 00    tset1 !$0059            ; tie class: SET the held latch
+04AE  2f 33       bra $04e3
+04B0  4e 5b 00    tclr1 !$005b            ; ONLY A REST reaches here: clear SLUR
+04B3  4e 5f 00    tclr1 !$005f            ;                               clear LEGATO
+04B6  4e 59 00    tclr1 !$0059            ; clear the held latch
+04B9  e4 5b       mov a $5b
+04BB  04 5f       or a $5f
+04BD  24 8f       and a $8f
+04BF  0e 59 00    tset1 !$0059            ; re-set it if slur or legato is on
+```
 
-**`$0059`/`$005A` is set only by the tie class** (`$04AB`) and re-set by a note byte when slur or legato
-is active. Therefore:
+**Note the branch at `$04A9`: it jumps to `$04B6`, over the two `TCLR1`s at `$04B0`/`$04B3`.** So **only a
+REST clears the slur and legato flags** — not a note. A slur therefore persists across notes until a rest.
 
-* **A tie (`$A8`–`$B5`) sounds for two durations** — its own and the next — because the key-off is skipped.
-* **A slur suppresses the following note's key-on**, and **does not** hold the current note past its own
-  duration. Nothing on the slur path reaches `$034C`.
+**[D] The key-on gate at ARAM `$0463` is the second gate, and its direction matters too.** With the operand
+order corrected, `or $22,$8f` at `$048D` **sets** the key-on request (dp `$22` is the DSP `$4C` KON cell in
+the mirror table of §9), so `$048D` is the *request* and the branch to `$0490` is the *suppression*:
 
-**The converter rule this establishes:** *tie = suppress key-off; slur = suppress key-on.* They are not
-interchangeable, and mapping one to the other changes the articulation in both directions. This also
-reconciles the FF5 and FF6 models: FF5's tie is FF6's tie, and FF6 adds a key-on gate that FF5 did not
-have.
+```
+0463  d0 34       bne $0499      ; voice already keyed -> the slur/legato path
+0465  e4 8f       mov a $8f
+0467  24 5f       and a $5f      ; LEGATO?
+0469  d0 22       bne $048d      ; yes  -> $048D = KEY-ON REQUESTED
+046B  e4 8f       mov a $8f
+046D  24 5b       and a $5b      ; SLUR?
+046F  f0 1c       beq $048d      ; no slur -> $048D = KEY-ON REQUESTED
+0471  24 5d       and a $5d      ; the slur one-shot gate
+0473  d0 1b       bne $0490      ; gate already used -> $0490 = KEY-ON SUPPRESSED
+0475  09 8f 5d    or $5d,$8f     ; first slurred note: consume the gate
+0478  2f 13       bra $048d      ; -> $048D = KEY-ON REQUESTED
+...
+048D  09 8f 22    or $22,$8f     ; dp $22 -> DSP KON: KEY-ON REQUESTED
+0490  09 8f db    or $db,$8f     ; pitch update requested
+0493  09 8f dc    or $dc,$8f     ; DSP/voice update requested
+0496  3f 29 15    call !$1529     ; write the voice's SRCN + ADSR to the chip
+```
 
-> **The honest answer to the user's slur question.** FF6 slur is a **key-on suppression on the note path**,
-> not a note-length change and not a pitch bend. It is *not* FF5's mechanism (FF5 gates the key-**off** via
-> the index-12 tie bitmap and has no slur opcode at all). It is closest to VGMTrans' model, which treats
-> both commands as a boolean that suppresses the `len - 2` note-off shortening — and **that model and this
-> driver disagree**: VGMTrans changes the *duration*, FF6 changes the *key-on*. **They need to be
-> reconciled before either is trusted for a converter.**
+| state at the note | key-on | what the note does |
+|---|---|---|
+| no slur, no legato | **requested** | ordinary note |
+| **legato on** | **requested** | re-keys; `$0490`'s suppression is *not* taken |
+| **slur on, gate not yet used** | **requested**, and the gate `$5D`/`$5E` is consumed | the first slurred note re-articulates |
+| **slur on, gate already used** | **suppressed** (`$0490`) | a later slurred note takes the pitch without re-keying |
+
+**So the complete slur mechanism is two gates working together:**
+
+1. **Key-off suppression (primary).** While slur or legato is on, every note byte re-sets the held latch
+   `$0059`/`$005A`, so the key-off at `$0351` is skipped and the voice keeps sounding into the next note.
+   **That is what makes it a slur rather than a re-articulation.**
+2. **Key-on suppression (secondary).** After the first slurred note has consumed the one-shot gate, later
+   notes in the same slur do not re-key — so the envelope is not restarted.
+
+**And the flags are cleared only by a rest** (`$04B0`), never by `$E5`/`$E7` (which are `ret`s) and never by
+a note. **A slur therefore lasts from `$E4` until the next rest** — not "one note", which an earlier draft
+of this document said.
+
+**[D] `!$1529` is the voice-write routine, and it answers a separate question** — the program number *is*
+the SRCN:
+
+```
+1529  f5 01 f6    mov a !$f601+x     ; the current program
+152C  fd          mov y,a
+152D  7d          mov a,x
+152E  9f          xcn a
+152F  5c          lsr a
+1530  08 04       or a,#$04          ; -> DSP register $x4 = SRCN
+1532  c4 f2       mov dp,a $f2       ; port address
+1534  cb f3       mov dp,y $f3       ; port value = the program number
+```
+
+**[D] And a bonus finding: the key-off fires when the duration counter reaches 2.** At `$0349` the loop
+does `cbne $25+x,…` and the note's counter is decremented at `$0336`; the key-off is reached on the pass
+that takes it to 2. **That is the driver-side truth behind VGMTrans' `dur = len - 2`** — it is a
+**release-timing rule**, not a length edit. An earlier draft of this document listed that as unverified; it
+is now read out of the driver, and it means the `- 2` should be modelled as "key off two ticks early",
+which is a different thing from shortening the note.
 
 ---
 
@@ -528,11 +590,12 @@ does**: it sets the per-voice held-note latch `$0059` (§6 of docs/49). Index 13
 clear/re-set block. **So index 12 = TIE and index 13 = REST**, the same assignment as FF5 and the opposite
 of FF4.
 
-> **A label swap worth recording, because it is easy to get wrong twice.** The operand masks of `$DE`/`$DF`
-> and the names `AdsrDR`/`AdsrSL` do not line up: the handler the command table calls `$DF AdsrSL` writes
-> `$F901` **bits 4–0**, which is the S-DSP's **SR** field, and `$E0 AdsrSR` writes bits 7–5, which is
-> **SL**. The commands are numbered `$DD AR / $DE DR / $DF SR / $E0 SL`, and a reader who trusts the label
-> will swap the last two. **The register bit positions are the authority, not the names.**
+> **A label question that is now settled, and an earlier draft of this document got it wrong.** The command
+> table names `$DF` **AdsrSR** and `$E0` **AdsrSL**, and the handlers agree: `$DF` (ARAM `$157B`) writes
+> ADSR2 **bits 4–0**, which is the S-DSP's **SR** field, and `$E0` (ARAM `$158D`) writes **bits 7–5**,
+> which is **SL**. An earlier draft of this document claimed the names and the writes were swapped; they
+> are not, and docs/49 §4 has the correct table. **The register bit positions are the authority, and they
+> confirm VGMTrans' naming here.**
 
 **[D] The one-shot duration `$E8`, ARAM `$174B`,** overrides the next note's length by writing the counter
 the ladder read also targets:
@@ -700,13 +763,14 @@ for; each row is a complete, real configuration read out of the hardware registe
 | `104 Locke` | `$1F` | `$19` `$19` | `$46` | `7F 1A 17 25 06 20 FF E0` | — | — |
 | `105 Battle Theme` | `$33` | — | — | `7F 30 09 4D 02 20 FF E0` | — | — |
 | `201 Terra` | `$00` | — | — | `7F 0D 0D A8 1F 22 F4 E8` | — | — |
-| `216 uh` | `$00` | `$19` `$19` | `$46` | `7F 25 14 90 0A 22 FF E0` (first of **82** distinct vectors) | `$CD` | `$05` |
+| `216 uh` | `$07` / `$03` (live) | `$19` `$19` | `$46` | `7F 25 14 90 0A 22 FF E0` (first of **82** distinct vectors) | `$CD` | `$05` |
 
 **Reading the templates:**
 
-* **Every FIR vector begins `7F` and ends `FF F0`/`FF E0`.** That is a low-pass-ish, short-delay shape; the
-  eight taps are the standard S-DSP FIR table, and the distinct vectors are the *presets* the composer
-  selected between.
+* **The taps of the 82 vectors measured live all begin `7F` and end `FF F0`/`FF E0`** — a low-pass-ish,
+  short-delay shape. *(This is a property of the vectors that song uses, **not** of the format: across the
+  whole fixture set only 155 of 166 snapshots begin `7F` and 119 of 166 end `FF F0`/`FF E0`, so a READER
+  must not assume it.)*
 * **The taps move during a song.** In *216 uh* there are **82 distinct FIR vectors** over 2,289 frames,
   with the most-used one held for 662 frames. So FF6 does not have four fixed echo presets the way FF4 has
   (docs/31: FF4 has four 8-byte presets at `$1891`); **it has a much larger set addressed by index and
@@ -715,6 +779,9 @@ for; each row is a complete, real configuration read out of the hardware registe
 * **`EFB` takes at least two values across the set (`$64` and `$46`)**, so feedback is per song.
 * **`ESA = $CD`, `EDL = $05`** in the songs where they were read; **both differ from FF5's** (`ESA $D2`),
   so the echo buffer's ARAM location is not shareable across the two games' fixtures.
+* **Echo *enable* and echo *configuration* are independent.** In *216 uh* the live trace shows EON taking
+  `$07` and `$03` (four changes) while the FIR coefficients change **82** times — so a song can set up echo
+  machinery it barely enables, and the snapshot's `$00` reading for that song is not the whole story.
 
 **[?] The FIR preset table's address and the meaning of the `$F8` "filter index" operand are not
 established.** `$F8 EchoFirFade` takes `(fadeLength, filterIndex)`, and `filterIndex` must select one of the
@@ -767,34 +834,71 @@ issues — which is a useful signal for the converter: they do not need a mappin
   it's there" is right, and the earlier live finding that `216 uh` never sets PMON is not a contradiction:
   a different song does.**
 
-### 10.1 `216 uh` does NOT use pitch slides — the user's recollection, checked and refuted
+### 10.1 `216 uh` — the user's recollection was RIGHT, and this document's first answer was wrong
 
-**[V] The user's brief said the "what" song (*216 uh*) uses portamento for bass slides. It does not.**
-`216 uh` is ROM header `0x098E16` with 8 tracks, and all 8 decode cleanly to loop-backs. Its **complete**
-command set is:
+> **A correction, and it is the most instructive one in this document.** An earlier draft of this section
+> said `216 uh` does not slide, on the strength of a ROM decode showing zero `$C8` in its command stream
+> **and** a live capture that found no mid-note pitch movement. The live capture was **aliased**, and the
+> conclusion was therefore wrong. The user's memory was right.
+
+**[V] The ROM decode is correct as far as it goes:** `216 uh` is ROM header `0x098E16` with 8 tracks, all
+decoding cleanly, and its command stream contains **zero `$C8`, zero `$D2`, zero `$C9`, zero `$E4`**. That
+part stands, and it is genuinely useful — it says the effect is not commanded from the sequence.
+
+**[V] But the voice does slide, and the dense capture proves it.** `D_mesen.md` §2.4, from a **1.000
+rows-per-frame** free-run capture of 4,563 frames:
 
 ```
-Volume, Pan, VolumeFade, EchoOff, Octave, OctaveUp, OctaveDown, ProgChange,
-AdsrSR, LoopStart, LoopEnd, Tempo, EchoVolume, MasterVolume, LoopBreak, Goto,
-EchoFeedbackFade, EchoFirFade
+v0 frames 1743..1749   6 steps   2542 -> 2578   (ratio 65/64)   srcn 32   ENVX 127 on all 7 frames
 ```
 
-**Zero `$C8` PitchSlide, zero `$D2` PitchMod, zero `$C9` Vibrato, zero `$E4` Slur**, on all eight tracks.
+**`ENVX = 127` on every frame of the run means the note never restarted and never decayed** — the driver
+rewrote `PITCH` seven frames running while the voice held. That is a slide. **209 such runs** in that
+trace, and the ratios are the second, independent proof: `65/64`, `34/35`, `51/53`, `36/37` are values **no
+twelve-tone pitch table contains**, so the register is passing *between* table entries — which only a slide
+does.
 
-**What the user is probably hearing, stated as a hypothesis with two candidates:**
+### 10.2 Why the first answer was wrong: a 2-frame sampling stride aliased the effect to a constant
 
-1. **`$C5 VolumeFade` on the bass tracks.** This is the only continuous modulation `216 uh` issues on those
-   voices, and a volume ramp on a low sustained note can read as a slide.
-2. **A DSP-side or CPU-side effect set outside the sequence.** The live trace confirms the possibility: the
-   song's `PITCH` registers *do* oscillate (voice 0: 180 distinct values, 203 direction reversals), so
-   something is moving pitch — but nothing in the sequence commands it, and PMON/NON/ECON all read `0` for
-   the whole 2,289-frame capture. **`[?]` The oscillating `PITCH` with no commanding `$C9`/`$C8` is a real
-   open question**, and it is the strongest argument for one more live measurement.
+**This is the part worth keeping.** The earlier capture stepped at **2.00 emulated frames** per row, and
+the modulation has a period of **about 2 frames** — so every sample landed at the *same phase* and the
+oscillation **aliased to a constant**. Measured:
 
-> **This is the honest form of the answer.** The bass lines in `216 uh` do not slide in the sequence data,
-> and saying so is more useful than mapping a `$C8` that is not there. The song that does slide is
-> `205 Slam Shuffle`. **If the user means a different song, the census now has the list** — 15 songs, with
-> per-site tick offsets in the JSON — so the question can be re-aimed at a named song in one step.
+| trace | sampling interval | mid-note pitch changes (all 8 voices) |
+|---|---|---|
+| stepped | 2.00 frames | **0** |
+| stepped | 2.00 frames | **0** |
+| dense free-run | **1.00 frame** | **1133** (615 on voice 0 alone) |
+
+**The stepped trace did not blur the answer — it reported the opposite answer**, with 99.9 %
+frame-exact rows and no error anywhere. It still found 164–226 slide *candidates*, because a 2-frame stride
+keeps every other point of a 7-frame ramp; what it could not support was any **per-frame continuity** claim
+— which is exactly what "the note is still sounding while the pitch moves" is.
+
+> **The general lesson, and it belongs beside docs/44 §5A.** `[V]` A sampling rate at or near the period of
+> the thing being measured does not average it out; it can make it look **static and perfectly clean**. Two
+> separate measurements agreed with each other and were both wrong about the same fact, because one was a
+> ROM decode (which correctly shows no command) and the other was an aliased capture (which correctly shows
+> no movement at the sampled phase). **Agreement between two instruments is not confirmation when they
+> share a blind spot.**
+
+### 10.3 And the slide is real, so what drives it? `[?]`
+
+The command stream issues nothing, and the pitch moves anyway. Two facts constrain the answer:
+
+* **There are 209 runs of 6–7 frames**, i.e. the modulation period is roughly **2–4 frames**.
+* **`$E4`/`$C9`/`$C8`/`$D2` are all absent**, so this is not a commanded vibrato or portamento.
+
+**The most likely reading is that the driver carries a default LFO state that runs without a `$C9`**, with
+its increment near the top of the grid (docs/50 §2.1: `increment = (rate+1) x 256`, so a 4-frame period is
+`rate` 63 — the fastest step). **That is a hypothesis, not a finding**, and it is now open question 1 in
+§14. What is `[V]` is that the movement exists, is not commanded by the sequence, and is fast.
+
+> **The honest form of the answer to the user.** Their recollection of bass slides in `216 uh` is
+> **correct**, and the reason the sequence data does not show a `$C8` is that the effect is not commanded
+> there. The song that *does* command portamento is `205 Slam Shuffle` (871 of the soundtrack's 1,853
+> `$C8` sites, track 2 from tick 792 every 48 ticks to tick 45,144, operands `[8, 3]`) — so both readings
+> are now on record: **`216 uh` slides from driver state; `205 Slam Shuffle` slides from the sequence.**
 
 ## 11. Effects the user listed, and the honest status of each
 
@@ -804,7 +908,7 @@ EchoFeedbackFade, EchoFirFade
 | **Expression fades** | **Follows from the above: if there is no expression event for FF6, there is no expression fade either.** The closest are `$C5 VolumeFade` (per-voice volume) and `$F3 PanFade`. `[C]` | §9 |
 | **Vibrato** | **Yes.** `$C9` on / `$CA` off, `(delay, rate, depth)`, rate law derived: `f = 9.22 / (rate + 1)` Hz. Used in **61 of 77 songs**. `[D]` + `[?]` on the constant | §2, §10 |
 | **Tremolo** | **Yes.** `$CB` on / `$CC` off, identical arithmetic to vibrato, its own state block. **6 songs.** `[D]` | §3, §10 |
-| **Portamento** | **Yes.** `$C8 (length, semitones)`; a per-note ramp accumulated into the pitch addend. No "off" command in V4. **1,853 occurrences in 15 songs — and NOT in `216 uh`** (§10.1). `[D]`+`[V]` | §5, §10 |
+| **Portamento** | **Yes.** `$C8 (length, semitones)`; a per-note ramp accumulated into the pitch addend. No "off" command in V4. **1,853 occurrences in 15 songs**; `205 Slam Shuffle` holds 871 of them. **And `216 uh` slides too — from driver state, not from a command** (§10.1–10.3), which is what the user remembered. `[D]`+`[V]` | §5, §10 |
 | **Slurs** | **Yes, and more than FF5 had.** `$E4`/`$E5` slur plus `$E6`/`$E7` legato; slur suppresses the **key-on**, the tie suppresses the **key-off**. **9,415 occurrences in 45 of 77 songs.** `[D]`+`[V]` | §6, §10 |
 | **Pitch modulation** | **Yes, the hardware PMON.** `$D2`/`$D3` set a per-group bitmap at `$89`, kept disjoint from noise by construction. **69 occurrences in 10 songs.** Not used in *216 uh* (`[M]`: 0 frames) — but a different song does. `[D]`+`[M]`+`[V]` | §8, §10 |
 | **Echo / reverb** | **Yes, per-voice, with 82 measured FIR vectors in one song.** Six commands plus master volume. `[M]` | §9 |
@@ -854,10 +958,11 @@ that bit for **all eight voices at once**, which is why GAIN can never take over
 | ADSR1, live trace | `$FF` on every voice throughout |
 | outlier | `ff6FierceBattle_test.spc` has GAIN `$00` — and it is not an FF6 song (docs/49 §1) |
 
-**`$A0` decodes as `0xA0 = 1010 0000`: the ADSR-enable bit set, direct mode, and GAIN value `0`.** So even
-the constant that *is* there is "the ADSR mode selector with a zero gain", not a gain envelope. **And the
-S-DSP's power-on GAIN is `$00`, so a non-zero GAIN is positive evidence that a write happened** — which is
-what makes the snapshot census a real measurement rather than a coincidence.
+**`$A0` is the mode selector with a non-zero gain value** — `0xA0 = 1010 0000`: bit 7 set (fixed/ADSR-mode
+select), direct-gain mode, **GAIN value `$20` = 32**, which is *set* and then never used because ADSR1's
+bit 7 puts the voice in ADSR mode. So the constant that *is* there is a configured-but-inert gain, not a
+gain envelope. **And the S-DSP's power-on GAIN is `$00`, so a non-zero GAIN is positive evidence that a
+write happened** — which is what makes the snapshot census a real measurement rather than a coincidence.
 
 **4. There is no software level-program table either.** FF6 has no analogue of FF4's `$DC` level-program
 table (docs/27): `$DC` here loads SRCN, tuning and ADSR, and nothing else. So the FF4 §27 "GAIN versus
@@ -952,13 +1057,14 @@ glide. *Loss:* a target that glides within one note will produce a different ges
 
 | # | question | blocks | what would close it |
 |---|---|---|---|
-| 1 | **Is `f = 9.2166 / (rate + 1)` right?** | every vibrato/tremolo conversion | capture a voice's `PITCH` register for a known `rate` with the note stream known, and measure the oscillation period in frames |
-| 2 | **Why does `216 uh`'s `PITCH` oscillate when the sequence issues no `$C8`/`$C9`/`$D2`?** (`[M]`: 180 distinct values and 203 reversals on voice 0, with PMON/NON/ECON all 0 for the whole capture) | the "impression of a slide" the user reported, and possibly an effect path not yet found | a longer capture watching ARAM alongside the DSP registers, to see which driver state moves |
-| 3 | **The cents-per-depth-unit law** | depth conversion | the same capture as (1), at two depths |
-| 4 | **The FIR preset table's address** and the meaning of `$F8`'s filter index | the echo templates | search the driver for the index → eight-tap lookup, or watch which bytes change when `$F8` fires |
-| 5 | **VGMTrans says `dur = len - 2` and `dur = len` when slurred; the driver says slur is a key-on gate** | the whole duration model | re-derive the `- 2` from FF6's driver |
+| 1 | **Why does `216 uh`'s pitch slide when the sequence commands no `$C8`/`$C9`/`$D2`?** (`[V]`: 209 runs of 6–7 frames with `ENVX` constant at 127, ratios like `65/64` that no 12-tone table contains) | the vibrato/portamento model, and any song that moves pitch without commanding it | watch ARAM alongside the DSP registers to see which driver state moves, or read the per-tick consumer at `$0754`–`$0776` to the end |
+| 2 | **Is `f = 0.144 x (rate + 1)` right?** | every vibrato/tremolo conversion | capture a voice's `PITCH` for a known `rate` with the note stream known, at **1.000 rows per frame** — see §10.2 for why the stride matters |
+| 3 | **The cents-per-depth-unit law** | depth conversion | the same capture, at two depths |
+| 4 | **Does a `$D4`/`$D2`/`$D0` bitmap apply per voice or per voice *group*?** The handlers branch on `X < $10`, i.e. a semitone half — but the bitmaps are then merged with `$83`/`$84`, so the granularity may be finer than the branch suggests | echo, noise and PMON routing | a song that echoes some voices and not others, traced |
+| 5 | **The FIR preset table's address** and the meaning of `$F8`'s filter index | the echo templates | search the driver for the index → eight-tap lookup, or watch which bytes change when `$F8` fires |
 | 6 | **The PMON source/destination pairing** | `$D2` conversion | a song that uses it — `205 Slam Shuffle` or `303 The Fierce Battle` — traced live |
 | 7 | **Does the pan slide run to completion or reverse?** (task-3 reports the slide ALU reverses the step on expiry) | `$CD` conversion | one live capture of a `$CD` site |
 | 8 | **Which of `dp $4C`/`dp $4D` is echo left** | the echo templates | the mirror table, or one live `$F2` write |
 | 9 | **Why `$E5`/`$E7` point at a `ret`** | slur intent | a song that uses them, traced — they are issued 4,173 and 438 times, so the driver *does* dispatch them |
+| 10 | **Is `dur = len - 2` a release-timing rule everywhere, or is it also a length rule?** §6.2 reads the key-off firing when the counter reaches 2; whether the note's *sounding* length is also shortened needs one trace | the duration model | trace one note's envelope start and `KOFF` against the ladder value |
 
