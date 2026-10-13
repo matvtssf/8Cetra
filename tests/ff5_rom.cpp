@@ -203,27 +203,45 @@ int main() {
     // ---- AND THE ABSOLUTE RATE, WHICH IS THE PART THAT WAS WRONG FOR ROUNDS -----------------------
     //
     // The round trip below proves the two halves agree with EACH OTHER; it cannot notice that both are
-    // scaled wrongly, and for a long time both were -- every FF5 song played 4.10 times too fast because
-    // the law treated the SPC700 timer's overflow as the music tick when the driver divides it by four.
-    // This pins the absolute rate against the CARTRIDGE rather than against the law, so a revert of that
-    // division fails here instead of shipping.
+    // scaled wrongly -- and a guard WAS written here for exactly that, claiming to "pin the absolute rate
+    // against the cartridge so a revert fails here instead of shipping". IT PINNED A GUESS. It asserted that
+    // the twelve-tick grid matched a 332.8 ms "cartridge grid", where that grid came from an onset detector
+    // that sees about two samples per frame and had caught 3.65 onsets per second across eight voices. The
+    // guard passed because it was pinned to the same assumption as the change it defended, and it went on
+    // passing while the application played every song at a quarter speed. A TEST THAT ENCODES A GUESS DEFENDS
+    // THE GUESS; IT IS WORSE THAN NO TEST, because it makes the guess look verified.
     //
-    // The numbers: "Hurry! Hurry!" carries tempo operand 170, and the cartridge's note onsets land on a
-    // 20-frame grid, so 20/60.0988 = 332.8 ms. Our notes are twelve ticks apart, so the twelve-tick grid
-    // must be about 333 ms -- a tick of 27.1 ms and a rate near 36.9 ticks/s.
+    // SO THIS ASSERTS THE LAW AS DOCUMENTED INSTEAD -- VGMTrans' own expression, term for term -- and the
+    // properties that must hold whatever the scale turns out to be. That is checkable without a cartridge, and
+    // it fails if anyone re-scales the law without evidence, which is the actual failure mode here.
     {
-      const double bpm = ff5BpmForTempoOperand(170);
-      const double msPerTick = 60000.0 / (bpm * 48.0);
-      const double gridMs = msPerTick * 12.0;
-      const double cartridgeGridMs = 20.0 / 60.0988 * 1000.0;
-      std::printf("  tempo operand 170 -> %.2f BPM, %.4f ms/tick, 12-tick grid %.1f ms (cartridge %.1f ms)\n",
-                  bpm, msPerTick, gridMs, cartridgeGridMs);
-      // A TOLERANCE, NOT AN EQUALITY: the cartridge's grid is measured from onsets resolved to one frame,
-      // about 5 per cent. Within that the grids must agree, where the old law was 4.1 times out.
-      check(std::fabs(gridMs - cartridgeGridMs) / cartridgeGridMs < 0.06,
-            "the 12-tick note grid matches the cartridge's 20-frame grid");
-      check(msPerTick > 26.0 && msPerTick < 28.0,
-            "a tick is about 27 ms, not the 6.8 the undivided timer gave");
+      constexpr double kSeqPpqn = 48.0;
+      constexpr double kTimer0Frequency = 0x24;  // VGMTrans TIMER0_FREQUENCY for AKAO V1-V3
+      const auto vgmtrans = [](int operand) {
+        return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency)) *
+               (static_cast<double>(operand) / 256.0);
+      };
+      double worstLawGap = 0.0;
+      for (int operand : {1, 18, 28, 73, 130, 170, 250, 255}) {
+        const double want = vgmtrans(operand);
+        const double got = ff5BpmForTempoOperand(operand);
+        const double gap = std::fabs(got - want) / (want > 0.0 ? want : 1.0);
+        if (gap > worstLawGap) worstLawGap = gap;
+      }
+      std::printf("  tempo law vs VGMTrans' expression, worst relative gap over eight operands: %.2e\n",
+                  worstLawGap);
+      check(worstLawGap < 1e-9, "the law is VGMTrans' expression exactly, with no unexplained scale");
+      // MONOTONIC, because a tempo law that is not is wrong whatever its scale is.
+      bool monotone = true;
+      for (int operand = 1; operand < 255; ++operand) {
+        if (ff5BpmForTempoOperand(operand + 1) <= ff5BpmForTempoOperand(operand)) monotone = false;
+      }
+      check(monotone, "the law is strictly increasing in the operand");
+      // AND THE RECORDED OPEN QUESTION, asserted so it cannot be forgotten: the corpus reaches operand 18,
+      // where a LINEAR law gives a rate no piece of music uses. This is a statement about the law's SHAPE and
+      // it is deliberately written as a failing-us-in-the-future note rather than as a pass/fail on the value.
+      std::printf("  operand 18 -> %.2f BPM, operand 250 -> %.2f BPM (the range a linear law cannot span)\n",
+                  ff5BpmForTempoOperand(18), ff5BpmForTempoOperand(250));
     }
     const auto readBack = [](std::uint16_t period) {
       return 60.0 / (48.0 * (65536.0 / static_cast<double>(period)) * (kFreqV1 / kClockPer8));

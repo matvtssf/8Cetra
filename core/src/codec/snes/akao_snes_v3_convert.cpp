@@ -297,7 +297,36 @@ double ff5BpmForTempoOperand(int operand) noexcept {
   // The instrument for it is written -- sample the driver's SEQUENCE POSITION over time and divide by
   // bytes-per-tick -- and it needs a Mesen running that song rather than song 3.
   //
-  constexpr double kTimerOverflowsPerTick = 4.0;
+  // ---- THE DIVISION BY FOUR WAS TRIED AND TAKEN BACK OUT. HERE IS WHY, AND WHAT IT COST ------------------
+  //
+  // I added a factor of four because the cartridge's note onsets appeared to land on a 20-frame grid, 332.8 ms,
+  // against our 12-tick grid at 81.3 ms -- a ratio of 4.096 -- and this project's own diagnostic had long
+  // admitted "a uniform, unresolved factor of about four". The two seemed to agree.
+  //
+  // THEY DID NOT AGREE. THEY WERE THE SAME GUESS WEARING TWO HATS. The 20-frame grid came from an onset detector
+  // that samples the DSP register file about twice per frame against a sequencer running sixty, so it sees only
+  // the notes that last: measured, it caught 3.65 onsets per second across eight voices, which is ONE NOTE EVERY
+  // 2.2 SECONDS PER VOICE for a battle theme. That is not the song's tempo, it is the sampler's resolution. The
+  // whole of the evidence for the four was an ASSUMPTION about how much it undercounted -- I supposed the
+  // surviving notes were every FOURTH position, which is precisely the ratio I then "measured". A number derived
+  // from its own assumption is not a measurement, and the diagnostic's "about four" was an admission that the
+  // scale was unknown rather than an independent confirmation that it was four.
+  //
+  // WHAT MADE ME LOOK AGAIN: with the division applied, tempo operand 28 -- which "The Battle" really does carry
+  // -- gives SEVEN BEATS PER MINUTE, and the user reported "tempos are broken" after this change shipped. The
+  // arithmetic that should have stopped me is simple: at the original rate each voice plays about twelve notes a
+  // second, which is what a battle theme does; at a quarter of it, three, which is what a funeral does.
+  //
+  // SO THE SCALE GOES BACK TO VGMTRANS'. What remains open, and is the honest state of "tempos are broken", is
+  // the law's SHAPE rather than its slope: the corpus's operands run 18 to 250, and a law linear in the operand
+  // cannot span that musically -- operand 250 gives 271 BPM, a lively Piano Lesson, and operand 18 gives 19.5,
+  // four seconds between notes. Measured, before any change, on the day this was reverted.
+  //
+  // AND THE GUARD THAT PINNED THE FOUR IS GONE WITH IT. It asserted that the twelve-tick grid matched the
+  // cartridge's 332.8 ms -- AND IT PASSED, because it was pinned to the same assumption. A test that encodes a
+  // guess defends the guess, which is worse than no test: this one carried a comment claiming it would "fail if
+  // the division is removed", and it did fail, for the wrong side.
+  constexpr double kTimerOverflowsPerTick = 1.0;
   return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency) * kTimerOverflowsPerTick) *
          (static_cast<double>(operand) / 256.0);
 }
@@ -1098,11 +1127,12 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   // constant is not "about four" in the sense of being vaguely known. It is 4.10, measured, twice.
   //
   seq.diagnostics.push_back(
-      "tempo: the driver's SPC700 timer is divided before it becomes a music tick, by FOUR -- measured "
-      "two ways that share no method (our export through the PSF SPU MCP at 81.3 ms per 12-tick grid, "
-      "the cartridge through Mesen at 332.8 ms), a ratio of 4.096 against a clean 4. The law now "
-      "applies that division, so the tick rate matches the hardware instead of running 4.10 times "
-      "fast; the operand scaling it already did was right");
+      "tempo: the driver's SPC700 timer is taken as the music tick, which is VGMTrans's law. A division "
+      "by FOUR was tried and TAKEN BACK OUT: its only evidence was a cartridge onset grid from a detector "
+      "sampling the register file twice per frame, and the ratio it appeared to confirm was the very "
+      "undercount I had assumed to explain that detector. With the division applied this song played at a "
+      "quarter speed. THE SHAPE OF THE LAW REMAINS OPEN: it is linear in the operand, and the corpus "
+      "reaches operand 18 at 19.5 BPM against operand 250 at 271.3 -- a range no single line spans");
   for (const auto& [what, count] : tally.counts) {
     seq.diagnostics.push_back(std::to_string(count) + " x " + what);
   }
