@@ -1642,11 +1642,36 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
       art.spuLoop = entry.second + s.loopOffset;
       ++looped;
     }
-    // NO ADSR IS INVENTED. The library carries no ADSR fields, and the envelope comes from the sequence's
-    // own commands and the driver's $1A80 table, so this stays at the default rather than claiming values
-    // nobody measured -- a fabricated envelope would be a wrong sound presented as a feature.
+    // THE NEUTRAL FULL-SUSTAIN ENVELOPE, NOT NOTHING.
+    //
+    // This said "NO ADSR IS INVENTED ... this stays at the default rather than claiming values nobody
+    // measured -- a fabricated envelope would be a wrong sound presented as a feature." The reasoning was
+    // reasonable and the result was SILENCE, which is the user's report: "when I click Replace soundbank, I
+    // see all of FF5's samples in the timeline, but they are not actually playing."
+    //
+    // ALL ZERO IS NOT A NEUTRAL ENVELOPE ON THE PSX SPU. MEASURED on this bank before the change
+    // (scratch/ff5/tempo/probe_adsr_bank): every articulation carried `adsrFields` 00 00 00 00 00 00 00 00,
+    // i.e. attackShift 0 and attackStep 0 -- an attack RATE of zero, so the envelope never leaves level 0
+    // and the voice outputs nothing however correct its sample address is. The samples were present, in the
+    // uploaded window, and addressed right; they were inaudible.
+    //
+    // `ff4AdsrFields` IS THE PROJECT'S OWN ANSWER, not a value invented here: `akao_bank.h` declares it, the
+    // NES bank already uses it as "a neutral full-sustain envelope" (nes_bank.h), and its comment records
+    // every field against a measurement -- instant attack (full scale in 3 samples), sustain level 100%
+    // held, and a 4.7 ms release so note-off does not ring across the next note. A SNES articulation has no
+    // envelope of its own to read (the library carries none) and the DRIVER shapes each note from the
+    // sequence's own commands, which the converter emits separately -- so the neutral envelope is the
+    // correct base for FF5 for exactly the reason it is for FF4 and the NES, and the per-note shape still
+    // comes from the song.
+    const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
+    art.adsrFields = neutralEnvelope;
+    art.adsr = adsrFromFields(neutralEnvelope.data());
     art.unityKey = 72;
     bank.articulations.push_back(art);
+    // LEFT UNNAMED HERE, AND NAMED BY THE CALLER: the generated FF5 library carries a `contentHash` rather
+    // than a name (a `const char*` in that `constexpr` array does not compile), so the builder has no name to
+    // attach. `MainWindow::ff5BankWithNames` fills these from `FF5SNES/names.json` through the generated slot
+    // table before anything reads the bank.
     bank.articulationNames.emplace_back();
   }
 
