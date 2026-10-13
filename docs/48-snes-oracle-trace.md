@@ -75,6 +75,50 @@ and only un-vibratoed notes survive it.
 
 ---
 
+## 2b. THE SONG CAN CHANGE UNDER THE TRACE — loading a `.spc` does not pin it
+
+**This section was written the hard way and it invalidates a habit, not just a number.**
+
+`mesen_launch.ps1 -Rom "104 Hurry! Hurry!.spc"` loaded that snapshot and twenty-five seconds later ARAM no
+longer held that song. Measured, byte for byte, against the snapshot itself:
+
+    $1C29  live 14 C9 E2 C3 C3 E4 05 05 6E 50 41 26
+           snap E4 05 F0 01 F0 01 AF CD AF CD AF CD
+    $1C8D  live F3 47 CB F3 45 CB F3 43 CB F3 41 CB
+           snap E4 05 F0 01 F0 01 82 CD 82 CD 82 CD
+    ... 0 of 7 tracks match
+
+The live bytes at those addresses are **sample** data, not sequence data, and they repeat in the way BRR blocks
+make a wavetable repeat. A different song had uploaded its samples over the region where song 3's sequence had
+been. That is only possible because of the same fact as section 2: **a `.spc` restores the APU state and leaves
+**the SNES CPU running**, so the ROM keeps issuing driver commands and starting songs is one of them.
+
+THE TRANSIENT AND THIS ARE THE SAME BUG AT TWO SCALES. The transient contaminates the first second with voices
+that belong to no song; this can replace the entire song at any moment, at any point in a trace.
+
+**AND THERE IS NO WAY TO FREEZE IT.** Measured against the MCP:
+
+    pause        -> invalid command
+    resume       -> invalid command
+    reset        -> invalid command
+    step         -> invalid command
+    list_methods -> invalid command
+    get_state    -> ok, and it reports mode "free_running" and the CPU's pc
+
+So a trace cannot be made safe by pausing the machine. It has to be made safe by **checking**, which is cheap:
+verify the song's identity by its DATA at the start of a trace and again at the end, and throw the window away if
+it changed. `identify_song.py` does exactly that — it compares the bytes at the song's track starts against the
+snapshot, because those are data and do not move while the song plays, unlike the driver's track POINTERS,
+which a first version of the check compared and which therefore reported "different song" for a song simply in
+progress. **A pointer is a position; identity has to come from content.**
+
+WHAT THIS MEANS FOR NUMBERS ALREADY TAKEN. A trace is only usable as "the cartridge playing song N" if the song
+did not change underneath it, and the earlier rounds did not check. What argues that they were measuring song 3
+for their windows: the instrument set they observed is exactly the set that song can reach — {32, 33, 36, 39,
+40, 41} from the starting instruments plus {37, 38} and {34} from program changes — and a stray song would not
+produce that set. What does NOT argue for it is any check, because there was none. **Short windows taken early
+are the ones to trust; the long ones carry this uncertainty and should be re-taken with a guard.**
+
 ## 3. THE TWO DECODE PATHS — say which one you measured
 
 The application imports through `buildFf5SpcFromRom`, which synthesises an ARAM image from the cartridge. A
