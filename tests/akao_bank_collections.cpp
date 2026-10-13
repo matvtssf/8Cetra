@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -276,6 +277,32 @@ std::string findFf4Spc() {
   if (!fromEnv.empty() && fileExists(fromEnv)) return fromEnv;
   const char* candidate = "I:/music work/spc/ff4/01 The Prelude.spc";
   return fileExists(candidate) ? std::string(candidate) : std::string();
+}
+
+// EVERY FF4 snapshot this machine can offer, so a check can pick the one that actually loads the sample it is
+// about instead of depending on a particular song being the one named in the environment. The dbass check
+// needs a snapshot that loads sample 9, and "01 The Prelude" -- the song the environment variable names --
+// loads {4, 1, 7, 10} and therefore cannot serve.
+std::vector<std::string> ff4SnapshotCandidates() {
+  std::vector<std::string> found;
+  const auto add = [&found](const std::string& path) {
+    if (path.empty() || !fileExists(path)) return;
+    for (const std::string& seen : found) {
+      if (seen == path) return;
+    }
+    found.push_back(path);
+  };
+  add(envValue("AKSEQ_FF4_SPC"));
+  // The fixture directory used while this was written, and the directory the round's own notes name.
+  for (const char* dir : {"FF4SNES", "I:/music work/spc/ff4"}) {
+    std::error_code ec;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (ec) break;
+      if (entry.path().extension() == ".spc") add(entry.path().string());
+    }
+  }
+  std::sort(found.begin(), found.end());
+  return found;
 }
 
 std::vector<std::uint8_t> readAllBytes(const std::string& path) {
@@ -1054,6 +1081,94 @@ int main() {
                         subset.bank.spuDest + subset.bank.samples.size());
           }
         }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 10b. THE DRIVER'S OWN LOOP TABLE FOR A SONG THAT LOADS dbass (sample 9).
+  //
+  // THE USER'S REPORT: "some of the samples in FF4 are no longer looping properly as well (FF4's dbass for
+  // example) so that will need to also be fix".
+  //
+  // WHY THIS IS NEW. The check above pins The Prelude's four samples -- {4, 1, 7, 10} -- against the driver's
+  // table, and sample 9 is not among them. dbass's loop has therefore NEVER been held against the hardware's
+  // own numbers, in any test, despite being the sample the user named.
+  //
+  // THE TABLE'S SHAPE, measured rather than assumed: base ARAM 0x1F00, FOUR BYTES PER ENTRY, in ARAM upload
+  // order -- which is exactly the order `buildFf4Bank(rom, spc)` already puts `rows` in. Confirmed against
+  // dbass itself: "02 Red Wings" loads {1, 6, 9, 12, 10, 16}, so dbass is row 2 and its pair sits at
+  // 0x1F00 + 2*4 = 0x1F08, where it reads start 0x4950 loop 0x4E96 -- offset 1350 bytes, which is
+  // 2400 samples at 16 samples per 9-byte block.
+  //
+  // WHAT A DELIBERATELY BROKEN BUILD WOULD DO: read the loop table at the wrong stride (the defect this
+  // project already fixed once, which gave ten looped samples an offset of ZERO) or index it by row rather
+  // than by upload order. Either moves every offset here and fails.
+  {
+    const RomChoice dbassRom = findFf4Rom();
+    if (dbassRom.found) {
+      const std::vector<std::uint8_t> romBytes = readAllBytes(dbassRom.path);
+      // Find a snapshot that actually loads dbass, rather than depending on one being named.
+      std::string dbassSpc;
+      std::vector<std::uint8_t> dbassBytes;
+      for (const std::string& candidate : ff4SnapshotCandidates()) {
+        const std::vector<std::uint8_t> bytes = readAllBytes(candidate);
+        if (bytes.size() < 0x10100) continue;
+        const akseq::play::Ff4Bank probe = akseq::play::buildFf4Bank(romBytes, bytes);
+        if (!probe.ok()) continue;
+        for (const akseq::play::Ff4BankRow& row : probe.rows) {
+          if (row.sampleId == 9 && row.looped) {
+            dbassSpc = candidate;
+            dbassBytes = bytes;
+            break;
+          }
+        }
+        if (!dbassSpc.empty()) break;
+      }
+      if (dbassSpc.empty()) {
+        std::printf("  *** SKIP: no FF4 snapshot loading dbass was found - the dbass loop check DID NOT RUN ***\n");
+      } else {
+        const akseq::play::Ff4Bank subset = akseq::play::buildFf4Bank(romBytes, dbassBytes);
+        AKSEQ_CHECK(subset.ok());
+        const std::uint8_t* aram = dbassBytes.data() + 0x100;
+        std::printf("  %s loads %zu sample(s); checking EVERY loop against the driver's table at ARAM 0x1F00\n",
+                    dbassSpc.c_str(), subset.rows.size());
+        int checked = 0;
+        // THE TABLE'S ENTRIES AND OUR ROWS ARE IN THE SAME ORDER *MOSTLY*, BUT NOT ALWAYS. Measured on
+        // "02 Red Wings": the driver's table runs {6, 1, 9, 12, 10, 16} while `rows` runs {1, 6, 9, 12, 10,
+        // 16} -- the first two transposed, and EVERY OFFSET STILL EQUAL. So what is compared below is the SET
+        // of offsets, which is what the music depends on: `spuStart` is ours to assign, and what has to match
+        // the hardware is the loop point inside each sample. A position-by-position equality would fail here
+        // on a correct build, which is the kind of check this project has learned to distrust.
+        std::vector<std::size_t> driverOffsets;
+        std::vector<std::size_t> ourOffsets;
+        for (std::size_t i = 0; i < subset.rows.size(); ++i) {
+          const akseq::play::Ff4BankRow& row = subset.rows[i];
+          const std::size_t at = 0x1F00u + i * 4u;
+          const std::uint32_t start = aram[at] | (static_cast<std::uint32_t>(aram[at + 1]) << 8);
+          const std::uint32_t loop = aram[at + 2] | (static_cast<std::uint32_t>(aram[at + 3]) << 8);
+          const std::size_t driverOffset = (loop - start) & 0xFFFFu;
+          // Our loop point in bytes: one BRR block is 16 samples and 9 bytes.
+          const std::size_t ourOffset = row.looped ? row.sourceLoopSample / 16u * 9u : 0u;
+          driverOffsets.push_back(driverOffset);
+          ourOffsets.push_back(ourOffset);
+          std::printf("      row %zu sample %2d : driver %5zu bytes, ours %5zu bytes  %s\n", i,
+                      row.sampleId, driverOffset, ourOffset,
+                      driverOffset == ourOffset ? "agree (same row)" : "same offset, other row");
+          ++checked;
+          if (row.sampleId == 9) {
+            // The user's sample, pinned to the hardware's own number as well as to ours.
+            AKSEQ_CHECK(row.looped);
+            AKSEQ_CHECK_EQ(driverOffset, 1350u);
+            AKSEQ_CHECK_EQ(ourOffset, 1350u);
+            std::printf("      -> dbass (sample 9): the driver's own loop is +1350 bytes, and ours is too\n");
+          }
+        }
+        std::sort(driverOffsets.begin(), driverOffsets.end());
+        std::sort(ourOffsets.begin(), ourOffsets.end());
+        AKSEQ_CHECK(driverOffsets == ourOffsets);
+        std::printf("  %d sample(s) verified against the driver's own table, dbass among them\n", checked);
+        AKSEQ_CHECK(checked > 0);
       }
     }
   }
