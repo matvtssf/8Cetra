@@ -58,6 +58,15 @@ struct SongFacts {
   std::int32_t loopStart = 0;
   std::int32_t loopEnd = 0;
   bool dirty = false;              // unsaved edits
+  // MUSIC THIS FILE DOES NOT CONTAIN, in one sentence, or empty.
+  //
+  // A source can hold music whose PLAYBACK the sequence alone cannot decide -- FF6's `$FC
+  // CpuControlledJump` jumps only if a bit the GAME CPU writes is set, and `Dancing Mad` gates a first
+  // region and then a second -- so a track that stops at such a gate is TRUNCATED, not complete. This
+  // carries that fact to the pane the user looks at; before it existed the information lived in
+  // `Sequence::diagnostics`, which nothing user-visible read, and the truncation was invisible in the
+  // running app.
+  QString importNote;
 };
 
 class SongPanel : public QWidget {
@@ -119,6 +128,11 @@ class SongPanel : public QWidget {
   QPushButton* driverChangeButton_ = nullptr;
   QLabel* driverArchBadge_ = nullptr;
   QLabel* driverAkaoVer_ = nullptr;
+  // THE "IMPORT NOTE" ROW: the value label and its row, both hidden when `SongFacts::importNote` is empty.
+  // The ROW is kept as well as the label because hiding only the label leaves a row's height behind, which
+  // reads as a blank field rather than as "nothing to report".
+  QLabel* importNote_ = nullptr;
+  QWidget* importNoteRow_ = nullptr;
 
   // SPU Sample Memory (ARAM) Card
   QFrame* aramCard_ = nullptr;

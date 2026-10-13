@@ -373,6 +373,33 @@ legato flags is the note byte, at ARAM `$04B0`–`$04BF` (§8.1). *(This correct
 this round that called `$0FD3` "the sequence-init routine": the sequence-init routine is at ARAM `$0AC3`,
 and the two were confused because their first 16 bytes are identical.)*
 
+> **CORRECTION (2026-10-13, the implementation round): THE TABLE PRINTED IN §4 IS NOT THE ROM'S TABLE.**
+> The listing above differs from the bytes at ROM `0x051E09` at **twenty of its sixty opcodes.**
+> Measured by diffing the ROM against the printed rows, opcode by opcode (ROM value first):
+>
+> ```
+> $D2 0/1   $D8 0/1   $DD 1/0   $E2 1/2   $E3 0/1   $E4 0/2   $E5 0/2   $E6 0/3   $E7 0/2
+> $E9 1/2   $EC 0/2   $ED 0/2   $F0 1/2   $F1 2/0   $F2 1/0   $F3 2/0   $F4 1/3   $F5 3/2
+> $F8 2/0   $FC 2/0
+> ```
+>
+> **The ROM is the witness**, for the reason §2.1 gives for everything else here: it is what the driver
+> executes. And the ROM's values read correctly against the handlers — `$E2 LoopStart` takes its count (1),
+> `$E3 LoopEnd` takes nothing (0), `$E4`/`$E6` take nothing (0), `$F5 LoopBreak` takes a count plus a `u16`
+> (3), `$F6 Goto` takes a `u16` (2), `$FC CpuControlledJump` takes a `u16` destination (2) — while the
+> printed table has **`$F5` and `$F6` swapped** and `$D2`/`$D8`/`$DD` wrong.
+>
+> **Why the sentence above survived:** the claim "the operands match `FF6_VCMD_LEN_TABLE` exactly" was
+> checked for the table's EXISTENCE (those 60 bytes occur exactly once in the 3 MiB ROM — true, and it was
+> the discriminator that pinned the whole ROM/ARAM mapping) and not for its CONTENT row by row. Occurrence
+> and equality are different tests, and passing the first was read as passing both. **A table that occurs
+> exactly once at the right address is still a table whose rows have to be read.**
+>
+> The implementation carries both: `core/src/codec/snes/akao_snes_v4.cpp`'s `kCommandLengths` holds the
+> ROM's values with this diff recorded beside it, and the runtime walk reads ROM `0x051E09` regardless — so
+> a disagreement between constant and cartridge cannot change the music, and the constant is only the
+> fallback.
+
 **[V] FF6's `$F7`/`$F8` are the FF6-specific commands** — the operands of `$C4`–`$FF` match VGMTrans'
 `FF6_VCMD_LEN_TABLE` exactly, and the FF4/FF5/RS2/LAL length tables do **not** occur in the ROM at all.
 The FF6-vs-RS2-vs-LAL discriminator sits at six indices: `$EA` (1/0/1), `$F4` (1/2/2), `$F5` (3/1/1),

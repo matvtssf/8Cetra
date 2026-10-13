@@ -79,8 +79,11 @@ QFrame* createCardFrame(QWidget* parent, const QString& titleText, std::string_v
 }
 
 // Helper to construct a key-value row within a card.
-void addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::string_view labelKey,
-                      QWidget* valueWidget, const QString& hintText = QString()) {
+// RETURNS THE ROW, so a caller can hide it. An empty value would still take a row's height and read as a
+// blank field, which is worse than no row: the "Import Note" row below is hidden whenever there is nothing
+// to say, and that needs the row widget rather than only the value label.
+QWidget* addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::string_view labelKey,
+                          QWidget* valueWidget, const QString& hintText = QString()) {
   auto* row = new QWidget();
   auto* rowLayout = new QHBoxLayout(row);
   rowLayout->setContentsMargins(0, 7, 0, 7);
@@ -107,6 +110,7 @@ void addCardDetailRow(QVBoxLayout* layout, const QString& labelText, std::string
   rowLayout->addWidget(valueWidget, 0, Qt::AlignRight | Qt::AlignVCenter);
 
   layout->addWidget(row);
+  return row;
 }
 
 }  // namespace
@@ -495,6 +499,34 @@ void SongPanel::build() {
   addCardDetailRow(driverBodyLayout, QStringLiteral("Driver Architecture"), "driver.version",
                    driverAkaoVer_, QStringLiteral("Sound sequence instruction set"));
 
+  // ---- THE IMPORT NOTE: WHAT THE SONG DOES NOT CONTAIN --------------------------------------------
+  //
+  // WHY THIS ROW EXISTS. A source can hold music the sequence ALONE cannot decide, and the app has to say
+  // so where the user looks rather than only in a diagnostic list. The case that forced it is FF6's
+  // `$FC CpuControlledJump`: the handler reads a real destination from the sequence and jumps only if a
+  // bit in `dp $DD` is set -- a cell the GAME CPU writes and the sequence never contains. THE CONSEQUENCE
+  // IS MUSICAL, not technical: `Dancing Mad` gates a first region and then a second, so the app must never
+  // present that song as one song with one loop, and `116 The Phantom Train` loses the music after its
+  // gate entirely. docs/51 measures both.
+  //
+  // BEFORE THIS ROW the information existed only in `Sequence::diagnostics`, which was printed by the
+  // headless check and by NOTHING a user sees -- so the truncation was invisible in the running app. That
+  // is the same shape as the FF3 volume decay docs/11 records, where a note reached no surface for weeks
+  // while every test was green.
+  //
+  // IT IS HIDDEN WHEN THERE IS NOTHING TO SAY, so a song with a complete import is unchanged: an empty
+  // label would still take a row's height and read as a blank field.
+  importNote_ = new QLabel(driverBody);
+  importNote_->setObjectName(QStringLiteral("songMonoValue"));
+  importNote_->setWordWrap(true);
+  importNote_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  importNoteRow_ = addCardDetailRow(driverBodyLayout, QStringLiteral("Import Note"), "song.importNote",
+                                    importNote_, QStringLiteral("Music this file does not contain"));
+  importNote_->setVisible(false);
+  if (importNoteRow_ != nullptr) {
+    importNoteRow_->setVisible(false);
+  }
+
   // Channel allocation rule
   auto* allocRule = new QLabel(QStringLiteral("Direct 1:1 Channel Allocation"), driverBody);
   allocRule->setObjectName(QStringLiteral("songMonoValue"));
@@ -755,6 +787,21 @@ void SongPanel::refresh() {
   }
 
   heroStatusBadge_->setText(facts_.dirty ? QStringLiteral("MODIFIED") : QStringLiteral("CLEAN DECODED"));
+
+  // 1b. THE IMPORT NOTE, which is the one row a user needs when the file they opened does not hold all of
+  // its own music. Both the label and its row disappear when there is nothing to say, so a complete import
+  // is unchanged rather than carrying a blank field.
+  if (importNote_ != nullptr) {
+    importNote_->setText(facts_.importNote);
+    const bool hasNote = !facts_.importNote.isEmpty();
+    importNote_->setVisible(hasNote);
+    if (importNoteRow_ != nullptr) importNoteRow_->setVisible(hasNote);
+    // A WARNING COLOUR, NOT THE NEUTRAL ONE. This row says the music is incomplete, which is a different
+    // claim from the facts around it, and a reader scanning the pane has to be able to tell the two apart
+    // without reading the sentence.
+    importNote_->setStyleSheet(hasNote ? QStringLiteral("color: %1;").arg(caution(theme_).name())
+                                       : QString());
+  }
 
   // 2. KPI Metrics
   kpiLengthValue_->setText(formatTime(facts_.lengthSeconds));

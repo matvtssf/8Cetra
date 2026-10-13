@@ -3858,6 +3858,35 @@ void MainWindow::refreshSongPanel() {
   if (facts.title.isEmpty()) facts.title = QFileInfo(songPath_).completeBaseName();
   facts.fileName = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
   facts.driverId = QString::fromStdString(driverId_);
+
+  // ---- MUSIC THIS FILE DOES NOT CONTAIN, INTO THE PANE THE USER READS -------------------------------
+  //
+  // The decoder records WHY a track stopped, and for FF6 the reason that matters musically is an `$FC
+  // CpuControlledJump`: the jump is taken only if a bit the GAME CPU writes is set, so a track that ends
+  // there is TRUNCATED. `Dancing Mad` gates a first region and then a second, and the app must never
+  // present that song as one song with one loop; `116 The Phantom Train` loses everything after its gate.
+  //
+  // THESE NOTES WERE REACHING NOBODY. They were written into `Sequence::diagnostics`, which the headless
+  // check prints and no user-visible surface read -- so the running app showed a truncated song as a whole
+  // one. This lifts them into `SongFacts::importNote`, which the Song Info pane shows in a warning colour.
+  //
+  // THE MATCH IS ON THE DECODER'S OWN PHRASE, which is stable because it is produced in one place
+  // (`akao_snes_v4.cpp`), and the test is deliberately narrow: only a truncated-track note becomes an
+  // import note, so the converter's many "dropped X" notes stay in the diagnostics where a script reads
+  // them rather than turning the pane into a log.
+  {
+    int truncated = 0;
+    for (const std::string& d : seq_.diagnostics) {
+      if (d.find("CpuControlledJump") != std::string::npos) ++truncated;
+    }
+    if (truncated > 0) {
+      facts.importNote = QStringLiteral(
+                             "%1 track(s) stop at an FF6 $FC CpuControlledJump. The jump happens only if "
+                             "a flag the GAME sets is on, so the music after that point is not decidable "
+                             "from the ROM alone and is NOT in this import.")
+                             .arg(truncated);
+    }
+  }
   // THE DRIVER IN FORCE, which is a different fact from `driverId_` above: a ROM import stamps its
   // provenance there ("ff1"/"ff4"), and the Song Info pane's driver row must not show a music system this
   // build cannot play as the one it is in.
