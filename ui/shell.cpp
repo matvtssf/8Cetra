@@ -8717,6 +8717,46 @@ void MainWindow::refreshFromModel() {
     }
   }
 
+  // AND THE MANIFEST, WHICH THE APPLICATION WROTE AND NEVER READ BACK.
+  //
+  // `onExportManifest` writes one through `config::writeManifest`, and `config::parseManifest` is its
+  // documented other half -- but NOTHING in the Qt shell ever called the parser. The retired Win32
+  // shell did (`app/main.cpp:1346`), so this is a gap the port left: an edit made in the pane could be
+  // exported to a `.manifest` and then lost on the next load, because the only file the load path
+  // read was `instruments.json`. That made the pane's fields effectively read-only for anything the
+  // JSON does not carry -- which is exactly the GM drum NOTE the drum-kit round added.
+  //
+  // IT RUNS AFTER `instruments.json` ON PURPOSE. `parseManifest` leaves fields it does not mention
+  // untouched, so the JSON establishes the catalogue and the manifest overlays the user's own edits on
+  // top. The reverse order would let a stale JSON overwrite an edit without saying so.
+  {
+    QString manifestPath = targetInstrumentManifestPath();
+    if (manifestPath.isEmpty()) manifestPath = instrumentManifestPath();
+    if (!manifestPath.isEmpty() && manifestPath.endsWith(QStringLiteral("instruments.json"))) {
+      // The JSON path and the manifest path are the same BASE name only when the song folder has an
+      // `instruments.json`; the manifest is `instruments.manifest` beside it.
+      manifestPath.chop(QStringLiteral("instruments.json").size());
+      manifestPath += QStringLiteral("instruments.manifest");
+    }
+    QFile manifestFile(manifestPath);
+    if (!manifestPath.isEmpty() && manifestFile.exists() &&
+        manifestFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      const std::string manifestText = manifestFile.readAll().toStdString();
+      manifestFile.close();
+      // THE PANE GETS IT TOO. Applying it only to the shell's copy would leave the screen showing one
+      // model and an export writing another, which is the failure the `instruments.json` block above
+      // was written to prevent, one file over.
+      instruments_->applyManifest(manifestText);
+      std::string manifestError;
+      akseq::config::parseManifest(manifestText, instrumentModel_, &manifestError);
+      // REPORTED, NOT SWALLOWED. A malformed line is a typo the user can fix, and the parser's whole
+      // contract is that it names them rather than dropping them in silence.
+      if (!manifestError.empty()) {
+        std::fprintf(stderr, "instruments.manifest: %s", manifestError.c_str());
+      }
+    }
+  }
+
   // FF4'S OWN NAMES, BY SAMPLE ID, for an FF4 import's track rows. The block above loads the manifest
   // beside the SONG - which for a ROM import is nothing, and the model then carries whatever the FF7
   // catalogue says for the programs the mapping chose. FF4SNES/names.json is the only file that says "phh"

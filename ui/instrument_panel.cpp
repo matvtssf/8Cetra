@@ -411,10 +411,37 @@ void InstrumentPanel::applyInstrumentJson(const std::string& jsonText) {
   updateSummary();
 }
 
+void InstrumentPanel::applyManifest(const std::string& manifestText) {
+  // THE SAME SHAPE AS `applyInstrumentJson`, deliberately: read through core's own parser, rebuild the
+  // views from the model rather than patching fields, and hold the selection across the rebuild. Two
+  // loaders with two behaviours is how one control ends up describing a different model than another.
+  if (manifestText.empty()) return;
+  std::string error;
+  // Core's contract: a manifest with a few bad lines still applies the rest and REPORTS them. The pane
+  // does not print, so the errors are kept where the summary can carry them.
+  const bool ok = akseq::config::parseManifest(manifestText, model_, &error);
+  jsonStatus_ = ok ? QStringLiteral("manifest applied") : QStringLiteral("manifest refused");
+  if (!ok) {
+    updateSummary();
+    return;
+  }
+  const int keepRow = instrumentRow_;
+  const int keepSample = currentSampleId_;
+  loading_ = true;
+  rebuildList();
+  loading_ = false;
+  pushSampleList();
+  if (tab_ == 0 && keepRow >= 0 && keepRow < static_cast<int>(model_.instruments.size())) {
+    showInstrument(keepRow);
+  } else if (tab_ == 1 && keepSample >= 0) {
+    showSample(keepSample);
+  }
+  updateSummary();
+}
+
 namespace {
 
-// THE NAME TO SHOW FOR A BANK ARTICULATION: the BANK's own when it carries one, otherwise the model's.
-//
+// THE NAME TO SHOW FOR A BANK ARTICULATION: the BANK's own when it carries one, otherwise the model's.//
 // The model's sample names come from the FF7 name catalog looked up BY INDEX, so a bank whose articulations
 // are not FF7 programs gets FF7's names for them - with Replace Soundbank, FF4's strings (articulation 0)
 // was shown as "Sine Wave Mid", FF7 program 0's name. `AkaoBank::nameForArticulation` returns empty for a

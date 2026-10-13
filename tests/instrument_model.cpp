@@ -815,6 +815,37 @@ void testADrumNoteIsANoteAndNotAProgram() {
     CHECK(!noteInPatch, "the note never lands in the patch field, where it would select Fretless Bass",
           noteInPatch ? "gm_patch 35 FOUND" : "absent", "absent");
   }
+
+  // 5. THE MANIFEST CARRIES IT TOO, AND BACK. `writeManifest`/`parseManifest` are the pair the app
+  //    saves and loads through (`onExportManifest` writes one; ui/shell.cpp now reads one on load), so
+  //    an edit to this field has to survive that round trip or the UI's new control is a dead end.
+  {
+    InstrumentModel model = modelFromBank(1, InstrumentNames{});
+    Instrument* kick = const_cast<Instrument*>(model.instrumentForProgram(0));
+    kick->name = "kick";
+    kick->kind = InstrumentKind::Drum;
+    kick->drumNote = 35;
+
+    const std::string manifest = akseq::config::writeManifest(model);
+    // The setting's own spelling is `instrument.<program>.<field>=<value>` -- dots, as the writer
+    // actually emits it. The assertion was written with spaces first and failed against a correct
+    // writer, which is worth recording: the manifest format is not guessed at here, it is read off.
+    const bool noteLine = manifest.find("instrument.0.note=35") != std::string::npos;
+    CHECK(noteLine, "the manifest writes the drum note as a 'note' setting, not as a 'gm' patch",
+          noteLine ? "instrument.0.note=35" : "MISSING", "instrument.0.note=35");
+
+    InstrumentModel restored = modelFromBank(1, InstrumentNames{});
+    std::string errors;
+    CHECK(akseq::config::parseManifest(manifest, restored, &errors), "the manifest reads back", "true",
+          "true");
+    const Instrument* back = restored.instrumentForProgram(0);
+    CHECK(back != nullptr && back->drumNote == 35,
+          "and the note survives the round trip the app saves and loads through",
+          back != nullptr ? std::to_string(back->drumNote) : "nullptr", "35");
+    CHECK(back != nullptr && back->generalMidiPatch == -1,
+          "without leaking into the patch field, where 35 would be Fretless Bass",
+          back != nullptr ? std::to_string(back->generalMidiPatch) : "nullptr", "-1");
+  }
 }
 
 void testTheFf4DataSatisfiesTheContractTheModalNeeds() {

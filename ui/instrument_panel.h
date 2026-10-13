@@ -78,6 +78,12 @@ class InstrumentPanel : public QWidget {
   // nothing loaded it, so every GM field showed -1 while the answers sat on disk. The SHELL reads the file
   // (this panel does not touch the filesystem — that is what makes it testable) and hands the text over here.
   void applyInstrumentJson(const std::string& jsonText);
+  // AND THE MANIFEST, WHICH IS THE HALF THAT CARRIES THE USER'S OWN EDITS. `instruments.json` is the
+  // catalogue (names, patches, the drum flag); a `.manifest` is what `onExportManifest` writes when the
+  // pane's fields are committed, and until this existed nothing read it back -- so an edit to a field
+  // the JSON does not carry, such as the GM drum NOTE, could be exported and then lost. Applied AFTER
+  // the JSON, because `parseManifest` leaves fields it does not mention untouched.
+  void applyManifest(const std::string& manifestText);
   // A one-line description of what the panel is showing, for the status bar and for a headless check.
   //
   // THIS IS WHERE THE LAYOUT IS READ BACK. docs/19's five items are claims about ARRANGEMENT — a field block
