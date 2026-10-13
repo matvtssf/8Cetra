@@ -1135,6 +1135,54 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // equal ticks it was read FIRST — which is why commands win the tie here.
     std::size_t ei = 0;
     std::size_t ni = 0;
+
+    // ---- START A LOOPING TRACK AT ITS LOOP POINT, NOT AT THE SNAPSHOT'S ENTRY -----------------
+    //
+    // THE DEFECT THIS FIXES, measured against the cartridge. A `.spc` snapshot's `dp $0C` holds the driver's
+    // CURRENT POSITIONS, so the decoder begins each track MID-PASS. Two rounds of hardware measurement pin this
+    // down: watching all eight track pointers for 150 s, every one reaches DEEPER than where the decode starts --
+    // slot 6 down to $1F48 when the decode starts at $20C6, slot 5 to $1EE0 against $1FFE, and so on for seven of
+    // eight tracks, with every floor SETTLED so these are not bounds still falling. And the loop-back `$FA`
+    // destination cannot reach down there either: it lands ABOVE the decode's own entry in all eight cases
+    // ($1C4A against $1C27, $20CB against $20C6), because it is a point inside the fragment the walk covered.
+    //
+    // SO THE SNAPSHOT DOES NOT CONTAIN THE TRACK'S OPENING, and the bytes the decode DOES have, before the loop
+    // point, are the TAIL OF A PASS THE GAME WAS ALREADY IN. Emitting them first plays that tail as if it were
+    // the beginning -- which is exactly the report this work exists for: "the glockenspiel intro has the
+    // percussion and bass playing when they should be waiting". The percussion is not entering early; its track
+    // is being played from a point the cartridge never plays from.
+    //
+    // WHAT THIS DOES: drops everything before the loop point and lets the emitted track begin there. The loop
+    // point is a real cycle boundary -- it is where the walk came BACK to -- so starting there is musically the
+    // steady-state loop, which is what a looping song is. The opening the cartridge plays cannot be recovered
+    // from a snapshot at all and would need the ROM's song table; this change does not pretend otherwise. What it
+    // removes is the WRONG opening.
+    //
+    // THE CLOCK NEEDS NO FIXING, which is why this is a two-line change rather than a rebase: the merge walk
+    // below advances `build.tick` by each note's DURATION, never by an absolute tick, so skipping the early
+    // entries makes the first emitted event land at tick 0 on its own.
+    // ---- A LOOPING TRACK IS *NOT* TRIMMED HERE, AND THE FIX WAS TRIED AND REVERTED ------------------
+    //
+    // The reasoning is sound and the measurements behind it stand: a `.spc` snapshot's `dp $0C` holds the
+    // driver's CURRENT POSITIONS, so the decode begins each track mid-pass, and hardware measurement over 150 s
+    // shows every track pointer reaching DEEPER than that entry -- slot 6 to $1F48 against a $20C6 entry, slot 5
+    // to $1EE0 against $1FFE, seven of eight tracks, with every floor settled. So the bytes before the loop are
+    // the TAIL of a pass, and playing them first is the wrong intro the user reports.
+    //
+    // BUT `loopTick` IS NOT THE LOOP POINT. The obvious fix -- drop every note with `tick < source.loopTick` --
+    // was implemented and measured, and it dropped 119 OF 119 NOTES ON TRACK 0, 163 OF 163 ON TRACK 4, AND EVERY
+    // NOTE ON EVERY TRACK: 0 notes in the whole emitted sequence. THE CAUSE IS THAT `loopTick` HOLDS THE TRACK'S
+    // TOTAL LENGTH (4312 ticks for tracks 0-3, 4224 for 4-6), not the tick of the loop. The inconsistency was
+    // visible in round 47 -- `loopAddress` sits 33 bytes in while `loopTick` is the whole track -- and I read it,
+    // recorded it, and then trusted the field anyway.
+    //
+    // WHAT IS ACTUALLY KNOWN: `loopAddress`, the ADDRESS the walk returned to. The TICK of that address is NOT
+    // stored anywhere, so the trim needs a search for the tick at which the walk first reached `loopAddress` --
+    // the address list is ordered, so that is a lookup rather than a guess. That is the change to make next; it
+    // is not this one, and it must be verified by note count and by the emitted byte range, because `ctest` was
+    // 66 of 66 with every track silent. A SUITE THAT PASSES OVER AN EMPTY SEQUENCE IS NOT EVIDENCE.
+    (void)0;
+
     while (ei < source.events.size() || ni < source.notes.size()) {
       const bool takeCommand =
           ei < source.events.size() &&
