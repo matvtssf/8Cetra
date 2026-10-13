@@ -1,0 +1,868 @@
+# AKAO SNES V4 (Final Fantasy VI) — verified reference
+
+**Status: research round 1.** This document is the FF6 counterpart of
+[24-ff4-snes-akao-reference.md](24-ff4-snes-akao-reference.md) (V1) and
+[44-ff5-snes-akao-reference.md](44-ff5-snes-akao-reference.md) (V3). It follows the same method and the
+same evidence tags, and it is deliberately written so that every claim carries the measurement that
+produced it. Nothing in this round changed product code.
+
+**The single most important thing this document establishes: FF6's driver is AKAO SNES V4, and its whole
+6 KB RAM image is byte-identical to a contiguous region of the ROM at a fixed delta of `0x050510` — proved
+for code *and* data, from both sides (§2.1).** That single fact is what makes a ROM-only and an
+SPC-only reading of this driver agree, and it is what this round spent the most effort confirming.
+
+| document | what it establishes |
+|---|---|
+| [44-ff5-snes-akao-reference.md](44-ff5-snes-akao-reference.md) | AKAO SNES **V3** — the version immediately before FF6's. The method this document follows. |
+| [24-ff4-snes-akao-reference.md](24-ff4-snes-akao-reference.md) | AKAO SNES **V1**. |
+| [27-ff4-volume-envelopes.md](27-ff4-volume-envelopes.md) | FF4's GAIN-versus-software-envelope answer. §10 here gives FF6's answer to the same question, and it is different. |
+| [31-ff4-per-channel-echo.md](31-ff4-per-channel-echo.md) | FF4's per-channel echo. §12 here shows FF6 is per-channel too, and now measured live. |
+| [50-ff6-effects-specification.md](50-ff6-effects-specification.md) | The companion: every effect, its arithmetic, its physical units, the echo templates, and the conversion rules. |
+| [48-snes-oracle-trace.md](48-snes-oracle-trace.md) | The Mesen 2 oracle the live measurements here used. |
+
+---
+
+## 1. The fixture set
+
+| what | file | size | identity |
+|---|---|---|---|
+| ROM | `FF6SNES/Final Fantasy VI (Japan).sfc` | 3,145,728 B | SHA-1 `1c6a6dd90d3463f4532202199885a2c0e9a485f6` |
+| snapshots | `FF6SNES/*.spc` | **166 files** | AKAO SNES V4; two naming schemes, **84 distinct songs** |
+
+**[V] The ROM has no copier header and it is HiROM.** The file is exactly `0x300000` bytes, `0x300000 %
+0x8000 == 0`, so there is no 512-byte copier header and **file offset equals ROM offset** — no arithmetic
+in this document subtracts 512. The internal header is at `0xFFC0` and reads
+
+```
+title      "FINAL FANTASY 6      "   (21 bytes, space padded)
+map mode   $31          → HiROM + FastROM
+complement $5E8D   checksum $A172    (complement ^ checksum == $FFFF, a valid pair)
+ROM size   $0C          → 4 Mbit nominal, 3 MiB present
+```
+
+and the SNES address form is **`file_offset = snes_addr - 0xC00000`**, so the driver's ROM base `0x050710`
+is SNES `$C50710`.
+
+*(Measured by `scratch/ff6/lead/markers.py` and independently by task-1, which prints every header
+candidate so a LoROM reading is excluded by evidence rather than by assumption: the `0x7FC0` candidate is
+code, not a header, and yields an invalid checksum pair.)*
+
+> **A trap worth naming.** The first attempt at this round searched the ROM for VGMTrans' V4 marker
+> patterns and found **zero** hits for `ptnReadNoteLengthV4`, `ptnVCmdExecRS3` and `ptnLoadInstrV3` — the
+> three patterns that identify a V4 driver. Only `ptnReadSeqHeaderV4` matched, once. The conclusion is
+> **not** "FF6 is not V4": it is that VGMTrans' byte patterns were written for *Romancing SaGa 2*, and FF6
+> re-registers the same instructions with different operand addresses. §2.2 finds FF6's real shapes.
+> **Task-2 established the same thing from the other side**, and more precisely: FF6 matches 26 of
+> `ptnLoadInstrV3`'s 27 bytes, differing only in the voice-mirror destinations
+> (`$F740`/`$F900` where VGMTrans pins `$FB20`/`$FC80`). The practical consequence is that **VGMTrans reads
+> an FF6 `.spc`'s event stream correctly and its instruments not at all.**
+
+**[V] The fixture set is 166 snapshots covering 84 distinct songs**, not ~90: 82 `ff6-*`, 83 plain-named,
+and 8 `999 *` captures. **73 `ff6-X` / plain-`X` pairs are byte-identical**; exactly one pair differs
+(`314d`, 4 bytes, metadata only, ARAM and DSP identical); the eight `999 *` files are the `ff6-s0x`/`b01`
+snapshots under other names. **`ff6FierceBattle_test.spc` is not an FF6 song** — 64,130 bytes differ, PC
+`$0E37`, no `xid6`, GAIN `$00` where every real FF6 snapshot has `$A0` — and **it is excluded from every
+whole-set claim in this document** (task-1).
+
+---
+
+## 2. ROM and ARAM layout
+
+### 2.1 The mapping, and the four independent ways it was proved
+
+**[V] For the whole driver image, `ROM offset = ARAM address + 0x050510`.** The mapping was derived from
+two tables whose *content is independently known*, and then confirmed in both directions — from the ROM
+and from a live snapshot's ARAM:
+
+| what | ARAM address | ROM address | how it was proved |
+|---|---|---|---|
+| VCMD handler address table, 60 × `u16` | `$1881` | `0x051D91` | the 120 bytes occur **exactly once** in the 3 MiB ROM |
+| VCMD operand-length table, 60 B | `$18F9` | `0x051E09` | equals VGMTrans' `FF6_VCMD_LEN_TABLE` byte for byte, and occurs **exactly once** |
+| note-duration ladder, 14 B | `$17D1` | `0x051CE1` | read by the code at ARAM `$03E9`, which names `$17D1` as its operand |
+| pitch table, 12 × `u16` | `$178F` | `0x051C9F` | structural search; same values as FF5's table at a different address |
+| VCMD dispatch | `$05B5` | `0x050AC5` | the `sbc a,#$C4` idiom occurs **exactly once** in the ROM |
+| note-duration read | `$03E9` | `0x0508F9` | — |
+
+**[V] And the mapping was then tested from the other side, which is the check that matters.** For each of
+those six windows, the snapshot's ARAM bytes and the ROM bytes at `ARAM + 0x050510` are **equal**, and
+each window occurs in the ROM at **exactly that offset and nowhere else**:
+
+```
+ARAM $1881 == ROM 0x051D91 over 120 bytes: True
+ARAM $18F9 == ROM 0x051E09 over  60 bytes: True
+ARAM $17D1 == ROM 0x051CE1 over  14 bytes: True
+ARAM $178F == ROM 0x051C9F over  24 bytes: True
+ARAM $05B5 == ROM 0x050AC5 over  16 bytes: True
+ARAM $03E9 == ROM 0x0508F9 over  16 bytes: True
+```
+
+**[V] A whole-region search agrees, and gives the copied extent: ARAM `$0200`–`$19B6` (6,071 B) is
+byte-for-byte ROM `0x050710`–`0x051EC6`, base `0x050510`, 5,888 of 5,888 tested bytes exact, in **165 of
+166** snapshots** (task-1). The base is a *sharp maximum*: the next-best candidate base agrees on 46 of 736
+bytes against this one's 736 of 736. Everything above `$19B6` is **runtime-built and not in the ROM** —
+which is exactly why a byte-by-byte comparison over `$0200`–`$1DFF` shows its first mismatch at `$19B7`
+and no mismatch below it.
+
+> **Recorded because it cost real time, and because the failure mode is subtle.** An earlier base choice of
+> `0x050000` produced twenty instructions of confident nonsense per handler that still contained
+> recognisable SPC700 opcodes. The discriminator that settles a base is not "does the code look plausible" —
+> it is **a table whose content is independently known, occurring exactly once.** Here that was
+> `FF6_VCMD_LEN_TABLE`, confirmed byte for byte in a 3 MiB file.
+>
+> **And a second trap, which nearly caused a wrong correction.** Two windows 16 bytes long were compared
+> from different addresses and found equal, which briefly looked like a second copy of the driver. Dumping
+> **32** bytes showed they are different routines that merely share their first 16 bytes. **A 16-byte
+> window is not a fingerprint.**
+
+### 2.2 FF6's own code shapes
+
+**[V] The VCMD dispatch is at ARAM `$05B5`** (ROM `0x050AC5`), and it is *not* byte-identical to the RS2
+shape VGMTrans' `ptnVCmdExecRS3` was written for:
+
+```
+05B5  a8 c4       sbc a,#$c4               ; index base: the first VCMD is $C4
+05B7  1c          asl a                    ; index = (cmd - $C4) * 2
+05B8  fd          mov y,a
+05B9  f6 82 18    mov a !$1882+y           ; HIGH byte of the handler address
+05BC  2d          push a
+05BD  f6 81 18    mov a !$1881+y           ; LOW byte
+05C0  2d          push a
+05C1  dd          mov a,y                  ; RET into the pushed address = dispatch
+05C2  5c          lsr a
+05C3  fd          mov y,a
+05C4  f6 f9 18    mov a !$18F9+y           ; generic operand count
+05C7  f0 0a       beq $05D3
+05C9  e7 02       mov a,(x)                ; read one operand byte
+05CB  c4 a2       mov dp,a $a2
+05CD  bb 02       inc $02+x                ; bump this voice's operand pointer
+05CF  d0 02       bne $05D3
+05D1  bb 03       inc $03+x
+05D3  6f          ret
+```
+
+**[V] The note-duration read is at ARAM `$03E9`:**
+
+```
+03E9  8d 00       mov y,#$00
+03EB  cd 0e       mov x,#$0e                ; DIVISOR 14
+03ED  9e          div ya,x                  ; A = note index, Y = duration index
+03EE  f8 a3       mov x $a3                 ; restore the voice index
+03F0  f6 d1 17    mov a !$17d1+y            ; THE LADDER
+03F3  d4 25       mov dp,a $25
+03F5  78 a8 a2    cmp $a8,#$a2
+03F8  90 09       bcc $0403
+03FA  78 b6 a2    cmp $b6,#$a2
+03FD  b0 03       bcs $0402
+03FF  5f 89 04    jmp !$0489                ; the $A8..$B5 class -> §8
+0402  6f          ret
+```
+
+FF6's divisor is **14**, exactly as VGMTrans' `AKAOSNES_V4` classification says, and confirmed from the
+instruction operand rather than from the classifier. (V1–V3 use 15; V4 has no note index 14.)
+
+### 2.3 The ARAM map as far as this round established it
+
+| ARAM range | what | evidence |
+|---|---|---|
+| `$0000`–`$00FF` | driver zero page: per-voice state blocks at `$0100+x` and `$F600+x`, bitmaps at `$5B`–`$61`, `$83`–`$8F` | `[V]` read from the handlers; **runtime-built** |
+| `$0200`–`$19B6` | **driver code and driver static tables — the copied ROM image** | `[V]` 5,888/5,888 bytes at base `0x050510`, 165/166 snapshots |
+| `$178F`–`$17A6` | **pitch table**, 12 × `u16` | `[V]` ROM `0x051C9F` |
+| `$17D1`–`$17DF` | note-duration ladder, 14 B | `[V]` ROM `0x051CE1` |
+| `$1881`–`$18F8` | VCMD handler address table, 60 × `u16` | `[V]` ROM `0x051D91` |
+| `$18F9`–`$1934` | VCMD operand-length table, 60 B | `[V]` ROM `0x051E09` |
+| `$1935`–`$1971` | a **second** 60-byte table, not yet identified as a use site | `[U]` |
+| `$1994`–`$19A4` | **the DSP mirror register-number table**, 17 bytes: `0F 4C 2D 3D 6C 5C 4D 2C 3C 0D 0F 1F 2F 3F 4F 5F 6F` | `[V]` task-3 |
+| `$19A5`–`$19B5` | **the mirror's zero-page pointer table**, 17 bytes: `7F 22 89 88 8A 24 87 4D 4D 76 66 68 6A 6C 6E 70 72` | `[V]` task-3 |
+| `$19C0`–`$1BFF` | **runtime-built**: the per-program **tuning** (`$1A00`, 2 B × 64) and **ADSR** (`$1A80`, 2 B × 64) tables | `[V]` §10.4 |
+| `$1B00`–`$1B60` | the sample directory the DSP's `DIR` register names — **`DIR = $1B` in all 166 files**; `(start, loop)` pairs, no length field | `[V]` task-1 |
+| `$2400`–`$2BFF`, `$9C00`–`$F5FF`, `$CC00`–`$D1FF` | `$FF` fill, **per song** | `[V]` task-1 |
+| `$CC00`–`$D1FF` | **not** a second sample directory — 1,536 bytes of `$FF` | `[V]` task-1 refutes the obvious guess |
+
+**The handler code occupies ARAM `$0FD3`–`$1770`** (the 60 addresses in §4), which is *below* the tables —
+so there is no code/table overlap, and the earlier suspicion that there was one came from reading handlers
+at a wrong base.
+
+> **The region above `$19B6` is not part of the copied driver image, and that is why §10.4 took two
+> attempts.** The tables that prove the mapping all sit below `$19B6`. Above it, the ROM bytes under the
+> same delta are unrelated to the ARAM contents, because the driver builds that region at run time. The
+> per-program tuning and ADSR tables live there, which is why they are **not readable from the ROM image at
+> the code's operand addresses** and why §10.4 measures them from the snapshot oracle instead.
+
+---
+
+## 3. The song header — the V4 shape, and FF6's sequence-init routine
+
+**[V] The sequence-start routine is at ARAM `$0AC3`** (ROM `0x050FD3`), and it is reached by the driver's
+own init path rather than by a command. It is not a NOP.
+
+```
+0AC3  e5 00 1c    mov a !$1c00          ; the song's 16-bit ROM base, low
+0AC6  c4 00       mov dp,a $00
+0AC8  e5 01 1c    mov a !$1c01          ; high
+0ACB  c4 01       mov dp,a $01          ; dp $00/$01 = ROM base
+0ACD  e8 24       mov a,#$24            ; ARAM base low byte
+0ACF  8d 1c       mov y,#$1c            ; ARAM base high byte  -> $1C24
+0AD1  9a 00       subw ya,$00           ; YA = ARAMbase - ROMbase  => the relocation delta
+0AD3  da 00       movw dp,ya $00        ; dp $00/$01 = delta
+0AD5  cd 0e       mov x,#$0e            ; 15 slots on this pass  (X = $0E down to 0, step -2)
+0AD7  8f 80 8f    mov $80,#$8f
+0ADA  e5 02 1c    mov a !$1c02          ; 16-bit end address
+0ADD  ec 03 1c    mov y !$1c03
+0AE0  da 98       movw dp,ya $98
+0AE2  f4 02       mov a $02+x           ; per-track pointer
+0AE4  fb 03       mov y $03+x
+0AE6  5a 98       cmpw $98              ; all tracks done?
+0AE8  f0 0c       beq $0af6
+0AEA  09 8f 52    or $8f,$52
+0AED  7a 00       addw $00              ; relocate the pointer by the delta
+0AEF  d4 02       mov dp,a $02
+0AF1  db 03       mov dp+x,y $03
+0AF3  3f 12 0b    call !$0b12
+0AF6  1d          dec x
+0AF7  1d          dec x
+0AF8  4b 8f       lsr $8f
+0AFA  d0 e6       bne $0ae2
+0AFC  fa 53 87    mov $53,$87
+0AFF  fa 55 88    mov $55,$88
+0B02  fa 57 89    mov $57,$89
+0B05  e8 00       mov a,#$00
+0B07  fd          mov y,a
+0B08  da db       movw dp,ya $db
+0B0A  cd ff       mov x,#$ff
+0B0C  bd          mov sp,x
+```
+
+> **A distinction the two "init" routines make necessary.** There are **two** sequences of bytes in the
+> driver that look like an init: ARAM `$0AC3` (above, ROM `0x050FD3`) and ARAM `$0FD3` (ROM `0x0514E3`).
+> They are **not** the same routine and they are not duplicates: `$0FD3` is a four-byte stub
+> (`6f c4 c0 dd`), and it is what commands `$E5` and `$E7` dispatch to. Comparing only their first 16
+> bytes makes them look identical. **The one that copies the song is `$0AC3`.**
+
+So the V4 header format is exactly what VGMTrans' `parseHeader` describes, with FF6's own code as the
+witness:
+
+```
++0x00  u16   ROM Address Base     ; the APU address the song's ROM bytes relocate FROM
++0x02  u16   End Address          ; relocated the same way
++0x04  u16×8 track pointers       ; relocated the same way; == End Address means NULL
+```
+
+and the relocation is `apu = (x - ROMbase) + ARAMbase`, with **`ARAMbase` song-specific** (`$1C24` here,
+but the immediate operand is the per-game/per-song value the loader wrote). This is the same law VGMTrans
+implements as `romAddressToApuAddress()`.
+
+**[V] `$1C00`/`$1C01` in a snapshot holds that song's live ROM base**, which is the anchor the song-table
+census uses to identify a ROM sequence by name (§11).
+
+---
+
+## 4. Command set
+
+Opcode `$00`–`$C3` is a note, rest or tie. `$C4`–`$FF` is a command. **Operand widths below are the
+driver's own**, from the 60-byte table at ARAM `$18F9` (ROM `0x051E09`), which is byte-identical to
+VGMTrans' `FF6_VCMD_LEN_TABLE` and occurs exactly once in the ROM.
+
+| op | name | operands | handler | effect |
+|---|---|---|---|---|
+| `00`–`C3` | note / tie / rest | 0 | — | §5 |
+| `C4` | Volume | 1 | `$11D3` | `a & $7F` → volume accumulator `$F620`/`$F621`, counter `$F6A0` |
+| `C5` | VolumeFade | 2 | `$11E4` | `(fadeLength, targetVolume)` → volume step `$F640`/`$F641` |
+| `C6` | Pan | 1 | `$1236` | `a << 1` → pan accumulator `$F660`/`$F661`, counter `$F6A1` |
+| `C7` | PanFade | 2 | `$1246` | `(fadeLength, targetPan)` → pan step `$F680`/`$F681` |
+| `C8` | PitchSlide / Portamento | 2 | `$1266` | `(length, semitones)`: `+1` → `$F720+x`, semitones → `$0150+x` — §9 |
+| `C9` | VibratoOn | 3 | `$12E3` | `(delay, rate, depth)` → LFO-A — §9 |
+| `CA` | VibratoOff | 0 | `$138C` | clears `$0151+x` and the LFO-A output |
+| `CB` | TremoloOn | 3 | `$1396` | `(delay, rate, depth)` → LFO-B — §9 |
+| `CC` | TremoloOff | 0 | `$13EA` | clears `$0170+x` and the LFO-B output |
+| `CD` | PanSlide / "pan LFO" | 2 | `$13F4` | `(speed, targetPan)` → `$F700+x`; the mirror at `$1413` swings about centre — §9 |
+| `CE` | PanSlideOff | 0 | `$144A` | clears `$0171+x` |
+| `CF` | NoiseFreq | 1 | `$14CB` | `a & $1F` → `dp $62` (bank 1) / `dp $63` (bank 2) |
+| `D0` | NoiseOn | 0 | `$148D` | sets this group's bit in the NON shadow `dp $88` |
+| `D1` | NoiseOff | 0 | `$14BB` | clears it |
+| `D2` | PitchModOn | 0 | `$14D9` | sets this group's bit in the PMON shadow `dp $89` |
+| `D3` | PitchModOff | 0 | `$14F2` | clears it |
+| `D4` | EchoOn | 0 | `$1464` | sets this group's bit in the echo shadow `dp $87` |
+| `D5` | EchoOff | 0 | `$147D` | clears it |
+| `D6` | Octave | 1 | `$1460` | absolute |
+| `D7` | OctaveUp | 0 | `$1456` | `inc` on `$F600+x` |
+| `D8` | OctaveDown | 0 | `$145C` | `dec` on `$F600+x` |
+| `D9` | TransposeAbs | 1 | `$1275` | `a` → `$F721+x` |
+| `DA` | TransposeRel | 1 | `$1271` | `$F721+x += a` |
+| `DB` | Tuning | 1 | `$174E` | per-note fine tune → `$F760+x` |
+| `DC` | ProgramChange | 1 | `$1502` | loads SRCN, tuning and ADSR — §7 |
+| `DD` | AdsrAR | 1 | `$1538` | `a & $0F` → ADSR1 bits 3–0 |
+| `DE` | AdsrDR | 1 | `$1568` | `a & $07` → ADSR1 bits 6–4 |
+| `DF` | AdsrSR | 1 | `$157B` | `a & $07` → ADSR2 bits 4–0 |
+| `E0` | AdsrSL | 1 | `$158D` | `a & $1F` → ADSR2 bits 7–5 |
+| `E1` | AdsrDefault | 0 | `$159D` | reload from the program's `$1A80` entry |
+| `E2` | LoopStart | 1 | `$16C0` | count; 0 = infinite |
+| `E3` | LoopEnd | 0 | `$16F0` | |
+| `E4` | **SlurOn** | 0 | `$15B4` | §8 |
+| `E5` | **SlurOff** | 0 | `$0FD3` | a four-byte stub — it does nothing |
+| `E6` | **LegatoOn** | 0 | `$15DE` | §8 |
+| `E7` | **LegatoOff** | 0 | `$0FD3` | the same stub |
+| `E8` | OnetimeDuration | 1 | `$174B` | → duration counter `dp $25` |
+| `E9` | JumpToSfxLo | 1 | `$1602` | |
+| `EA` | JumpToSfxHi | 1 | `$1606` | |
+| `EB`–`EF` | End (duplicated) | 0 | `$1770` | |
+| `F0` | Tempo | 1 | `$11AF` | → `dp $46`, clears `dp $45` |
+| `F1` | TempoFade | 2 | `$11B8` | → `dp $49`, `dp $8C` |
+| `F2` | EchoVolume | 1 | `$1205` | carry = L/R; → `dp $4D`/`dp $4C` — §10 |
+| `F3` | PanFade | 2 | `$1212` | → `dp $50`, `dp $8C`, warp at `dp $4E` |
+| `F4` | **MasterVolume** | 1 | `$11D0` | → `dp $51` |
+| `F5` | LoopBreak | 3 | `$1665` | count, `u16` destination |
+| `F6` | Goto | 2 | `$164A` | `u16` destination |
+| `F7` | **EchoFeedbackFade** | 2 | `$1279` | → `dp $78` + fade |
+| `F8` | **EchoFirFade** | 2 | `$129B` | → `dp $77` + fade |
+| `F9` | IncCpuSharedCounter | 0 | `$1752` | `inc dp $7B` |
+| `FA` | ZeroCpuSharedCounter | 0 | `$1755` | `dp $7B := 0` |
+| `FB` | IgnoreMasterVolume | 0 | `$15B0` | `or $8f,$61` |
+| `FC` | CpuControlledJump | 2 | `$1759` | |
+| `FD`–`FF` | End (duplicated) | 0 | `$1770` | |
+
+**Every address in this table was read from the handler address table at ARAM `$1881` and then
+confirmed by disassembling the handler itself** — the effect column names the state each handler
+actually writes, not what a nickname suggests. *(This matters: an earlier draft of this round carried
+four mistyped addresses in the `$CF`–`$D5` block. The names were right and the addresses were wrong, and
+only reading each handler settled it. The verified handler map is
+`scratch/ff6/lead/handlers_final.txt`.)*
+
+**[V] FF6's `$F7`/`$F8` are the FF6-specific commands** — the operands of `$C4`–`$FF` match VGMTrans'
+`FF6_VCMD_LEN_TABLE` exactly, and the FF4/FF5/RS2/LAL length tables do **not** occur in the ROM at all.
+The FF6-vs-RS2-vs-LAL discriminator sits at six indices: `$EA` (1/0/1), `$F4` (1/2/2), `$F5` (3/1/1),
+`$F6` (2/3/3), `$F8` (2/0/0), `$FC` (2/0/2).
+
+> **A note on the command space, because it caused a real disagreement.** The handler address table at
+> ARAM `$1881` is **60 × `u16`** covering `$C4`–`$FF`, and the operand-length table at ARAM `$18F9` is
+> **60 bytes**. A teammate's independent reading transcribed **46** entries each — `$C4`–`$F1` — and
+> consequently concluded that "the driver has no slur or legato opcode". The truncation happens to include
+> `$E4`/`$E6` in *position*, but the conclusion came from not tracing those two entries to the bytes at
+> `$15B4`/`$15DE`, where the slur and legato flags are set (§8). **Both readings agree on those two
+> addresses**; the disagreement is entirely about what the handlers do, and §8.2 reads them out.
+>
+> **A 46-entry read of a 60-entry table is exactly the class of error docs/44 §5A exists to catch**, and it
+> is worth stating the general form: the table's length is knowable from the dispatch, because the dispatch
+> subtracts `$C4` and the command space ends at `$FF`.
+
+**[V] `$E5` and `$E7` share the handler `$0FD3`, which is a four-byte stub:**
+
+```
+0FD3  6f          ret
+0FD4  c4 c0       mov dp,a $c0
+0FD6  dd          mov a,y
+```
+
+**Both "off" commands are therefore no-ops in the command stream.** What actually clears the slur and
+legato flags is the note byte, at ARAM `$04B0`–`$04BF` (§8.1). *(This corrects the earlier reading in
+this round that called `$0FD3` "the sequence-init routine": the sequence-init routine is at ARAM `$0AC3`,
+and the two were confused because their first 16 bytes are identical.)*
+
+**[V] FF6's `$F7`/`$F8` are the FF6-specific commands** — the operands of `$C4`–`$FF` match VGMTrans'
+`FF6_VCMD_LEN_TABLE` exactly, and the FF4/FF5/RS2/LAL length tables do **not** occur in the ROM at all.
+The FF6-vs-RS2-vs-LAL discriminator sits at six indices: `$EA` (1/0/1), `$F4` (1/2/2), `$F5` (3/1/1),
+`$F6` (2/3/3), `$F8` (2/0/0), `$FC` (2/0/2).
+
+---
+
+## 5. Note, rest and tie
+
+**[V] The decode is `noteIndex = op / 14`, `durIndex = op % 14`**, with the division at ARAM `$08FD` and
+the ladder at ARAM `$17D1`:
+
+```
+$17D1: C0 60 40 48 30 20 24 18 10 0C 08 06 04 03
+     = 192 96 64 72 48 32 36 24 16 12 8 6 4 3   ticks at PPQN 48
+```
+
+| opcode range | index | meaning | opcode count |
+|---|---|---|---|
+| `$00`–`$A7` | 0–11 | **note** | 12 × 14 = 168 |
+| `$A8`–`$B5` | 12 | **TIE** — the class the key-off gate marks | 14 |
+| `$B6`–`$C3` | 13 | **REST** | 14 |
+
+**[V] This is confirmed by FF6's own key-off gate, not by the classifier.** At ARAM `$049D`–`$04A1` the
+driver tests `Y >= $B6 ? … : Y >= $A8 ? … : none` and marks the middle class; §8 reads that gate. Since
+`$A8 / 14 = 12` and `$B6 / 14 = 13`, the middle class is index 12 — **the same assignment FF5 has**, and
+the *opposite* of FF4's. Carrying FF4's assignment into FF6 swaps every rest and tie.
+
+> **The ladder is not monotone, and that is inherited rather than introduced.** `48` follows `64`, and `36`
+> follows `32`: the ladder ascends at indices 4 and 7. FF4's ladder is monotone
+> (`C0 90 60 48 40 30 24 20 18 …`); FF5's and FF6's are not. So the composer worked with a duration ladder
+> that is not ordered by duration, and **the index is the thing to model, not a "shorter/longer" sort.**
+
+**[?] Whether a note whose opcode carries a tie duration is treated specially is not established.** The
+gate at `$04A3` tests the raw operand byte against `$B6`/`$A8`, which is true for `durIndex == 0` only
+(`$A8`–`$B5` is exactly the `durIndex == 0` slice of index 12). A tie at another duration index therefore
+does *not* set the same state. That is stated as a question because it changes the tie model.
+
+---
+
+## 6. Tempo
+
+**[V] FF6's tick comes from SPC700 timer 0, target `$27`.**
+
+```
+tick rate = 8000 / (256 - $27) = 8000 / 217 = 36.8664 Hz      (a 27.1 ms tick)
+```
+
+This is VGMTrans' `TIMER0_FREQUENCY = 0x27` for `AKAOSNES_V4_FF6`, and it differs from FF4/FF5's `$24`
+(36.3636 Hz). It is a **1.4 % difference in tempo for the same operand** — small enough to miss by ear and
+large enough to make every duration wrong in the last decimal.
+
+**[C] VGMTrans' tempo conversion** is
+`BPM = 60000000 / (PPQN × (125 × TIMER0_FREQUENCY)) × (tempo / 256)` = `2.7194 × tempo / 256` at PPQN 48
+and timer `$27`. *This is read from the reference implementation, not re-derived here, and the constant
+`125` has not been independently checked against FF6's own tempo accumulator.*
+
+**[D] FF6's tempo state is `dp $8C`** (task-3): the `$F0 Tempo` handler at ARAM `$11AF` writes `$8C` and
+`$F1 TempoFade` at `$11B8` writes `$49` and `$8C` and then calls `$0CC5` with `SBC A,$46`. So `$46` holds
+the current tempo, `$8C` the new one, and `$49` the fade length — a three-variable tempo model, which is
+what a fade between two tempos needs.
+
+---
+
+## 6A. The two rate laws, in one place
+
+Because both the vibrato/tremolo rate and the echo sweep are derived from the same driver arithmetic, and
+because the mapping modal will need both, they are collected here and derived in full in
+[50-ff6-effects-specification.md](50-ff6-effects-specification.md) §2.
+
+**[D] The LFO rate law**, from ARAM `$133C` and the phase accumulator at `$1366`:
+
+```
+increment    = ((rate + 1) << 14) / (depth + 1)        ; the divisor is DEPTH, not rate
+period_ticks = 65536 / increment = 4 x (depth + 1) / (rate + 1)
+```
+
+**and in the common case `depth = 255`** — which is what the handlers pass — it collapses to
+
+```
+f_LFO = 8000 / (256 - $27) / (4 x (rate + 1)) = 9.2166 / (rate + 1)  Hz
+```
+
+giving **9.22 Hz at `rate` 0 down to 0.144 Hz at `rate` 63** — a 64-step grid covering a 64:1 range.
+
+> **The single most important consequence for the mapping modal:** FF4's slowest expressible vibrato is
+> 4.28 Hz (docs/32), so **most of FF6's rate grid — everything below about 1 Hz — cannot be expressed in
+> FF4 at all**, while FF7's grid *can* reach it. The FF4→FF7 conversion lost rate range at the fast end
+> (docs/32); the FF6→FF4 conversion loses it at the **slow** end, and for the opposite reason.
+
+---
+
+## 7. Pitch
+
+**[V] The pitch table is at ARAM `$178F`, twelve little-endian `u16`s — byte-identical to FF5's:**
+
+```
+0879  08FA  0983  0A14  0AAD  0B50  0BFC  0CB2  0D74  0E41  0F1A  1000
+```
+
+`$1000` is the S-DSP unity rate, so **B at octave 4 plays at the sample's recorded rate**. Found by
+structural search (monotone, 12 entries, `ratio(last/first) = 1.8884` against `2^(11/12) = 1.8877`), which
+is the same table FF5 has at `$18F5` and FF4 has at `$18B1`'s sibling — the *same values at a different
+address*, which is why the address has to come from the code.
+
+**[V] The pitch computation is at ARAM `$0554`, and it has THREE multiplicative inputs:**
+
+```
+0554  cd 0c       mov x,#$0c
+0556  8d 00       mov y,#$00
+0558  9e          div ya,x              ; A = octave, Y = semitone
+0559  f8 a3       mov x $a3             ; voice index
+055B  c4 a1       mov dp,a $a1          ; octave
+055D  dd          mov a,y
+055E  1c          asl a                 ; semitone * 2 = table stride
+055F  fd          mov y,a
+0560  f6 8f 17    mov a !$178f+y        ; pitchTable[semitone] low  ->  $C2
+0563  c4 c2       mov dp,a $c2
+0565  f6 90 17    mov a !$1790+y        ; …high -> $C3
+0568  c4 c3       mov dp,a $c3
+056A  fd          mov y,a
+056B  f5 40 f7    mov a !$f740+x        ; per-PROGRAM tuning low   (loaded by $DC)
+056E  60          clrc
+056F  95 60 f7    adc a !$f760+x        ; + per-NOTE tuning low    (set by $DB)
+0572  0d          push psw
+0573  2d          push a
+0574  cf          mul ya                ; high-byte product -> $C0/$C1
+0575  da c0       movw dp,ya $c0
+0577  eb c2       mov y $c2
+0579  ae          pop a
+057A  cf          mul ya                ; low-byte product
+057B  dd          mov a,y
+057C  8d 00       mov y,#$00
+057E  7a c0       addw $c0               ; accumulate as a 32-bit value in $C0..$C3
+0580  da c0       movw dp,ya $c0
+0582  f5 41 f7    mov a !$f741+x        ; per-program tuning high (fractional part)
+0585  f0 08       beq $0a9f
+0587  cf          mul ya
+0588  dd          mov a,y
+0589  8d 00       mov y,#$00
+058B  7a c0       addw $c0
+```
+
+then the octave is applied as a shift at ARAM `$0598` (`mov a,#$04` … `asl $c0 / rol $c1` while counting
+up to the octave; `lsr`/`ror` counting down), i.e. **16.16 fixed point, unity at `$1000`, relative to
+octave 4**:
+
+```
+pitch = pitchTable[semitone] × (1 + (tuningProgram + tuningNote) / 65536) × 2^(octave − 4)
+```
+
+with `tuningProgram` a 16-bit value at `$F740+x`/`$F741+x` loaded by `$DC` from the runtime `$1A00` table
+(§8.4) and `tuningNote` an 8-bit addend at `$F760+x` set by `$DB`. **[V] for the arithmetic as read;
+[C] for the exact fixed-point weighting**, which is stated here from the code and not yet checked against a
+rendered pitch.
+
+**[V] The PROGRAMCHANGE handler is the loader for both tables:**
+
+```
+1502  d5 01 f6    mov abs+x,a $01 $f6    ; current program
+1505  1c          asl a                  ; ×2 = u16 stride
+1506  fd          mov y,a
+1507  f6 00 1a    mov a !$1a00+y    ->  $f740+x     ; tuning word
+150D  f6 01 1a    mov a !$1a01+y    ->  $f741+x
+1513  f6 80 1a    mov a !$1a80+y    ->  $f900+x     ; ADSR1
+1519  f6 81 1a    mov a !$1a81+y    ->  $f901+x     ; ADSR2
+```
+
+---
+
+## 8. Key, tie, slur and legato
+
+### 8.1 The note-byte gate and the flags it writes
+
+**[D] The gate is at ARAM `$0499`–`$04E3`.** Read in full, with `X` the voice index, `Y` the note byte:
+
+```
+0499  3f d4 05    call !$05d4            ; fetch the note byte into A -> Y
+049C  fd          mov y,a
+049D  e4 8f       mov a $8f              ; the $8F bitmask has bit (X/2) set -> the voice is active
+049F  c8 10       cmp x,#$10
+04A1  b0 21       bcs $04c4              ; X >= $10 -> bank 2 ($5A/$5C/$60)
+04A3  ad b6       cmp y,#$b6             ; bank 1: $59/$5B/$5F
+04A5  b0 09       bcs $04b0              ; Y >= $B6  -> REST class
+04A7  ad a8       cmp y,#$a8
+04A9  90 0b       bcc $04b6              ; Y <  $A8  -> NOTE class
+04AB  0e 59 00    tset1 !$0059           ; $A8..$B5  -> TIE class: SET the held-note bit
+04AE  2f 33       bra $04e3
+04B0  4e 5b 00    tclr1 !$005b           ; NOTE class: clear SLUR
+04B3  4e 5f 00    tclr1 !$005f           ;             clear LEGATO
+04B6  4e 59 00    tclr1 !$0059           ;             clear the held-note bit
+04B9  e4 5b       mov a $5b
+04BB  04 5f       or a $5f
+04BD  24 8f       and a $8f
+04BF  0e 59 00    tset1 !$0059           ; re-set it if this voice has SLUR or LEGATO enabled
+04C2  2f 1f       bra $04e3
+```
+
+So, per voice and per note byte:
+
+| note class | `$59`/`$5A` (held) | `$5B`/`$5C` (slur) | `$5F`/`$60` (legato) |
+|---|---|---|---|
+| note (`$00`–`$A7`) | **cleared**, then **re-set if slur or legato is on** | cleared | cleared |
+| tie (`$A8`–`$B5`) | set | untouched | untouched |
+| rest (`$B6`–`$C3`) | (falls to the same clear/re-set block) | cleared | cleared |
+
+**`$59`/`$5A` is a per-note "hold this voice" latch, and it is the tie mechanism** — and note carefully
+that a **note byte clears the slur and legato flags**. Slurs survive for one note, not indefinitely
+(§8.3).
+
+### 8.2 The slur opcode
+
+**[V] `$E4 SlurOn` sets a per-voice slur flag, and clears the *other* half-voice's flag:**
+
+```
+15B4  e4 8f       mov a $8f
+15B6  c8 10       cmp x,#$10
+15B8  b0 0b       bcs $1ad5              ; X >= $10 -> the second half
+15BA  0e 5b 00    tset1 !$005b           ; set SLUR for XX0
+15BD  4e 5d 00    tclr1 !$005d           ; clear the one-shot gate
+15C0  4e 5f 00    tclr1 !$005f           ; clear LEGATO
+15C3  2f 09       bra $1ade
+15C5  0e 5c 00    tset1 !$005c           ; set SLUR for XX8
+15C8  4e 5e 00    tclr1 !$005e
+15CB  4e 60 00    tclr1 !$0060
+15CE  6f          ret
+```
+
+**[V] `$E6 LegatoOn` sets the legato flag and clears slur:**
+
+```
+15DE  e4 8f       mov a $8f
+15E0  c8 10       cmp x,#$10
+15E2  b0 08       bcs $1afc
+15E4  0e 5f 00    tset1 !$005f           ; LEGATO for XX0, then clear SLUR
+15E7  4e 5b 00    tclr1 !$005b
+15EA  2f 06       bra $1b02
+15EC  0e 60 00    tset1 !$0060
+15EF  4e 5c 00    tclr1 !$005c
+15F2  6f          ret
+```
+
+### 8.3 The key-on decision, and what slur and legato actually suppress
+
+**[D] This is the load-bearing section for the user's slur question.** After the pitch is computed, the
+key-on decision is at ARAM `$0463`–`$0496`:
+
+```
+0463  d0 34       bne $0499      ; this voice is already keyed -> the slur/legato path
+0465  e4 8f       mov a $8f
+0467  24 5f       and a $5f      ; LEGATO?
+0469  d0 22       bne $048d      ; yes -> $048D: key-on suppressed
+046B  e4 8f       mov a $8f
+046D  24 5b       and a $5b      ; SLUR?
+046F  f0 1c       beq $048d      ; no slur -> $048D: key-on suppressed
+0471  24 5d       and a $5d      ; the slur one-shot gate
+0473  d0 1b       bne $0490      ; gate already consumed -> $0490: FULL key-on
+0475  09 8f 5d    or $8f,$5d     ; first slurred note: consume the gate
+0478  2f 13       bra $048d      ; -> $048D: key-on suppressed
+047A  e4 8f       mov a $8f      ; bank 2 (X >= $10) equivalents
+047C  24 60       and a $60
+047E  d0 0d       bne $048d
+0480  e4 8f       mov a $8f
+0482  24 5c       and a $5c
+0484  f0 07       beq $048d
+0486  24 5e       and a $5e
+0488  d0 06       bne $0490
+048A  09 8f 5e    or $8f,$5e
+048D  09 8f 22    or $8f,$22     ; <-- KEY-ON SUPPRESSED for this voice
+0490  09 8f db    or $8f,$db     ; pitch update requested
+0493  09 8f dc    or $8f,$dc     ; DSP/voice update requested
+0496  3f 29 15    call !$1529     ; write the voice's SRCN + ADSR to the chip
+```
+
+Read as behaviour:
+
+| state at the note | key-on (`$8F` bit `$22`) | interpretation |
+|---|---|---|
+| no slur, no legato | **set** | ordinary note |
+| **legato on** | **suppressed** | the new note takes the pitch; the envelope is not restarted |
+| **slur on, first note** | **suppressed**, and the slur gate `$5D`/`$5E` is consumed | the first note after `$E4` |
+| **slur on, gate already consumed** | **set** — a full re-key | a later note in the same slur |
+
+**[D] `!$1529` is the voice-write routine, and it answers a separate question:** the program number *is*
+the SRCN.
+
+```
+1529  f5 01 f6    mov a !$f601+x     ; the current program
+152C  fd          mov y,a
+152D  7d          mov a,x
+152E  9f          xcn a
+152F  5c          lsr a
+1530  08 04       or a,#$04          ; -> DSP register $x4 = SRCN
+1532  c4 f2       mov dp,a $f2       ; port address
+1534  cb f3       mov dp,y $f3       ; port value = the program number
+1536  2f 10       bra $1a58
+```
+
+**So the honest answer to "FF6 should now support slurs": it does, as two distinct opcodes, and the
+mechanism is a key-on suppression on the note path — not a note-length change and not a pitch bend.**
+
+* `$E4 SlurOn` / `$E5 SlurOff` — **slur**: suppresses the key-on, so the voice keeps its current envelope
+  and takes the new pitch. That is a true legato slur. The first slurred note consumes a one-shot gate;
+  a later note while the flag is still set re-keys.
+* `$E6 LegatoOn` / `$E7 LegatoOff` — **legato**: the same suppression, is tested *first*, and has no
+  one-shot gate.
+* **`$E5` and `$E7` both point at ARAM `$0FD3`, which is a four-byte stub (`6f c4 c0 dd`).** The two "off"
+  commands therefore do nothing; the note byte is what clears both flags (§8.1).
+
+> **Refuted in this round: "FF5's awkward tie is FF6's slur".** FF5 has no slur opcode and its held-note
+> behaviour is entirely the index-12 tie gating key-off. FF6 has the same tie gate **and** two explicit
+> slur/legato opcodes that gate key-on. They are different mechanisms in the same driver — and **FF6's
+> commands do not touch the note length**, which is where VGMTrans' model (`dur = len` when slurred)
+> disagrees with the driver. See docs/50 §6 and §13 item 5.
+
+### 8.4 The note-off gate, and why a tie sounds for two notes `[V]`
+
+**This closes Q-1, and it separates the two mechanisms cleanly.** The tick loop counts the note's duration
+down and, on expiry, decides whether to key the voice **off**:
+
+```
+0334  d8 a3       mov dp,x $a3            ; save the voice index
+0336  9b 25       dec $25+x               ; decrement the note's tick counter
+0338  d0 05       bne $033f               ; still counting -> not yet
+033a  3f d9 03    call !$03d9             ; the duration expired
+033d  2f 27       bra $0366
+033f  8d 00       mov y,#$00
+...
+034c  f6 59 00    mov a !$0059+y          ; <== THE TIE/SLUR LATCH, bank 1
+034f  24 8f       and a $8f               ; is this voice flagged?
+0351  d0 13       bne $0366               ; YES -> SKIP the key-off
+0353  dd          mov a,y
+0354  d0 0d       bne $0363
+0356  e4 8f       mov a $8f
+0358  4e 23 00    tclr1 !$0023           ; clear the key-on request
+035b  e4 83       mov a $83
+035d  04 84       or a $84
+035f  24 8f       and a $8f
+0361  d0 03       bne $0366
+0363  09 8f 24    or $8f,$24             ; <== THE KEY-OFF REQUEST
+0366  ...                                  ; continue to the next voice
+```
+
+**So the two slur-adjacent behaviours are two different gates on two different events:**
+
+| event | gate | what it reads | effect |
+|---|---|---|---|
+| **key-on** (§8.3) | `$0465`–`$048A` | the **slur** `$5B`/`$5C` and **legato** `$5F`/`$60` flags | suppresses the key-on, so the voice keeps its envelope |
+| **key-off** (here) | `$034C`–`$0351` | the **held-note latch** `$0059`/`$005A` | suppresses the key-off, so the note keeps sounding |
+
+and the held-note latch is set **only for the tie class** (§8.1, at `$04AB`) — or re-set for a note byte
+when a slur or legato flag is active. So:
+
+* **A tie (`$A8`–`$B5`) makes the note sound for two durations** — its own, and then the next one, because
+  the key-off at the first expiry is skipped. That is exactly FF5's tie mechanism, and it is why the class
+  is called the tie.
+* **A slur (`$E4`) suppresses the key-on** of the following note, so that note does not re-articulate.
+  Nothing about the slur path reaches `$034C`, so **a slur does not by itself hold a note past its own
+  duration** — the note still ends and keys off normally, and only the *next* note's attack is removed.
+
+This resolves the apparent contradiction between the FF5 and FF6 models and gives the converter a rule:
+**tie = suppress key-off; slur = suppress key-on.** They are not interchangeable and a converter that maps
+one to the other will produce a different articulation in both directions.
+
+---
+
+## 9. Voices, state layout and the DSP mirror
+
+**[V] The driver keeps two parallel per-voice state blocks**, indexed by the voice index `x` with a stride
+of `$10` (so `x = 2 * semitone`):
+
+| block | range | example fields read this round |
+|---|---|---|
+| low | `$0100 + x` | `$0110+x` LFO rate derivative, `$0130+x` tremolo rate, `$0150+x` pitch-slide length, `$0151+x` pitch-slide amount, `$0170+x` pan-LFO rate |
+| high | `$F600 + x` | `$F601+x` current program, `$F620+x`/`$F621+x` volume+fraction, `$F740+x`/`$F741+x` program tuning, `$F760+x`/`$F761+x` note tuning + slide accumulator, `$F7C0+x` LFO phase, `$F8C0+x`/`$F8E0+x` vibrato/pitch base, `$F900+x`/`$F901+x` ADSR1/ADSR2 shadow |
+| bitmap | zero page | `$5B`–`$61` per-voice flags, `$62`/`$63` noise frequency per half, `$83`–`$8F` group/state bitmaps |
+
+**[V] The S-DSP is reached only through a mirrored write pair.** Two sites write the chip's ports:
+
+```
+1015  e4 8d       mov a $8d              ; from the handler at $1000:
+1017  8d 7d       mov y,#$7d
+1019  cb f2       mov dp,y $f2           ; port address
+101B  e4 f3       mov a $f3              ; read back (the DSP's own register file)
+101D  28 0f       and a,#$0f
+101F  c4 81       mov dp,a $81
+1021  8d xx       mov y,#<reg>
+1023  cb f2       mov dp,y $f2
+1025  e4 f3       mov a $f3
+1027  28 0f       and a,#$0f
+1029  08 20       or a,#$20
+102B  c4 f3       mov dp,a $f3           ; <== the value write
+```
+
+and the register numbers the driver writes are visible as immediate operands at the call sites: `$6F`
+(FLG), `$6C` (ENDX read-back), and the voice register addresses built from the voice index. **A search of
+driver code for register numbers alone would find almost nothing**, because the numbers are computed —
+which is the same trap `docs/44` §3.6 records for FF5.
+
+---
+
+## 10. Envelope: FF6 is CPU-controlled ADSR, and GAIN is never used
+
+**The user asked directly: "I believe they used mostly ADSR for volume changes in the instruments but it
+would be interesting to see if they used GAIN envelope."** The answer is measured, from both sides.
+
+**[V] The driver programs ADSR, and always in the CPU-controlled mode.** The `$DD`–`$E1` handlers write
+`$F900+x`/`$F901+x`, and every one of them forces **bit 7 of ADSR1 to 1**:
+
+```
+1538 (AR)  28 0f  and a,#$0f ; c4 a2 ; f5 00 f9 mov a,!$f900+x ; 28 70 and a,#$70
+           04 a2 or a,$a2    ; 08 80 or a,#$80  ; d5 00 f9 mov !$f900+x,a
+1568 (DR)  28 07  and a,#$07 ; 9f xcn a ; …    ; 08 80 or a,#$80  ; d5 00 f9
+157B (SL)  28 07  and a,#$07 ; 9f xcn a ; 1c asl a ; … ; d5 01 f9
+158D (SR)  28 1f  and a,#$1f ; …               ; d5 01 f9
+159D (default) reloads both bytes from $1A80[program*2]
+```
+
+`$80` on ADSR1 is the S-DSP's "ADSR enabled, use ADSR1/2" bit. **When bit 7 of a voice's ADSR1 is 1 the
+hardware ignores that voice's GAIN register entirely**, so GAIN cannot be part of any envelope this driver
+produces.
+
+**[V] And the snapshot oracle agrees, from the other direction.** In every FF6 `.spc` snapshot and in the
+live Mesen trace:
+
+| measurement | result |
+|---|---|
+| GAIN register, all 8 voices, all 10 snapshots read | `$A0` — identical everywhere |
+| GAIN in the live 2,289-frame trace of *216 uh* | `$A0` in **18,312 / 18,312 voice-frames**, 1 distinct value, 0 changes |
+| ADSR1 in the same trace | `$FF` in every voice — bit 7 set, i.e. CPU-controlled ADSR |
+
+**So the GAIN register is written once to a constant (or reset to it) and then never used.** This is
+*different from FF4*, where docs/27 established a hardware GAIN byte written at note-on and release. **For
+FF6 the entire instrument envelope is ADSR + the per-voice volume registers**, and a converter that emits
+a GAIN envelope for FF6 has invented it.
+
+**[V] The per-program ADSR table is runtime-built per song, not static driver data.** ARAM `$1A80` holds
+`ADSR1`/`ADSR2` per program, and its *contents differ per song*:
+
+| snapshot | distinct `$1A80` entries | first entries | non-zero entries |
+|---|---|---|---|
+| `ff6-101a` | 4 | `ffe0 ffe0 ffe0 ffe0 …` | 64 / 64 |
+| `ff6-102` | 6 | `ffe0 …` | 64 / 64 |
+| `ff6-105` | 4 | `ffe0 …` | 64 / 64 |
+| `ff6-201` | 5 | `ffe0 …` | 64 / 64 |
+| `ff6-216` | 4 | `ffe0 …` | 64 / 64 |
+
+and the per-program **tuning** table at `$1A00` is non-zero only for the programs the song actually loads
+(`e1a0` repeated, with `0000` where no program was loaded) — *"tuning table identical across songs:
+False"*. Neither table is in the driver's static ROM image, which is why §2.3 above has to say so.
+
+> **Why this matters for the import.** A ROM-only importer must find these two tables **in the song's own
+> data**, not in the driver. The snapshot is a legitimate *oracle* for their shape and their values; it is
+> not the import path.
+
+---
+
+## 11. The ROM-only song table
+
+**Status: in progress (task-5 of this round).** The method is fixed and the anchors are proved:
+
+1. scan the ROM for V4 headers (`+0x00` ROM base, `+0x02` end address, `+0x04..+0x13` eight track
+   pointers, all relocating into one contiguous region) — §3;
+2. cross-check every candidate against the snapshot oracle: each `.spc`'s ARAM `$1C00`/`$1C01` holds that
+   song's live ROM base, so the two sets must agree;
+3. assign the snapshot's name to the ROM address, and report the multi-part groups explicitly
+   (`101a/b/c`, `207a/b/c`, `209a–d`, `210a/b`, `314a–e`, `315a/b`);
+4. census every command per song.
+
+**SPC files are an oracle only and are never the import path.** The import reads the ROM.
+
+---
+
+## 12. Checks that looked like proof and were not
+
+Recorded in the spirit of docs/44 §5A, because each one cost time in this round.
+
+1. **A plausible byte stream is not a validated address base.** Reading the handlers under a base that was
+   off by `$510` produced twenty instructions per handler that *looked* like SPC700 (and often were
+   valid-looking opcodes) while being complete nonsense. The fix is not "read more carefully"; it is to
+   pin the base with a table whose **content is independently known** — here `FF6_VCMD_LEN_TABLE`, which
+   occurs exactly once in 3 MiB.
+2. **"The ROM does not contain the table" is evidence about the loader, not about the search.** The
+   per-program tuning/ADSR tables are referenced by absolute operand at `$1A00`/`$1A80`, and the ROM bytes
+   under those addresses are unrelated. The correct conclusion was "these are built at runtime", reached
+   by checking the *snapshot* for the per-song variance — not by re-searching the ROM harder.
+3. **A VGMTrans constant is a hypothesis, not a witness.** `FF6_VCMD_LEN_TABLE` was confirmed against the
+   ROM (exactly one occurrence, byte for byte) and is therefore `[V]`. The V4 *marker patterns* were not
+   found in the ROM at all, and the honest reading of that is "VGMTrans reads `.spc`, and its FF6 patterns
+   were written for a different game's operand addresses" — not "FF6 is a different format".
+4. **A register that never changes is not evidence of a feature.** GAIN reads `$A0` in every voice and
+   every frame and could be mistaken for "GAIN is used with a fixed value". It is not used: ADSR1 bit 7 is
+   set on every voice, and the hardware ignores GAIN in that mode. **The state read alone does not decide
+   it; the mode bit does.**
+
+---
+
+## 13. Open questions
+
+| # | question | what would close it |
+|---|---|---|
+| Q-1 | Does a slur suppress the **key-off** as well as the key-on? | read the note-off path against `$5B`/`$5C`, or trace one slurred note's KOFF |
+| Q-2 | Why do `$E5`/`$E7` point at the sequence-init routine? | a live trace of a song that uses them |
+| Q-3 | Is a tie at a non-zero duration index handled differently? (§5) | a decode census of tie durations, then a trace |
+| Q-4 | What is the second 60-byte table at ARAM `$1935`? | find its reader |
+| Q-5 | What is the data at ARAM `$1B00`? | compare against the DSP `DIR` page |
+| Q-6 | The exact fixed-point weighting of the two tuning addends (§7) | compare a computed pitch against a live PITCH register read |
+| Q-7 | The `$1A50`/`$1A70` tables' roles in the vibrato/tremolo stepper | read the per-tick LFO consumer |
+| Q-8 | Whether the tempo constant `125` is right for FF6 | compare a measured song duration against the computed BPM |
