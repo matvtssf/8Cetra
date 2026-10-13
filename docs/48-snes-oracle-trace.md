@@ -1,0 +1,154 @@
+# 48 — A repeatable SNES hardware oracle, which `akseq_oracle_trace` does not have
+
+`docs/47` §3.2 states the gap in its own words:
+
+> `akseq_oracle_trace` … returns **nothing usable for NES or SNES imports** — there is no equivalent repeatable
+> hardware trace for those (§4.5 of the mission), and this tool says so rather than returning an empty success.
+
+**For SNES that is no longer true, and this document is the missing half.** It is written by the agent that
+built and used the trace while chasing the FF5 import, and it records the two artefacts that cost that work the
+most — both of which a new implementation would otherwise rediscover.
+
+Nothing here is new code. The scripts live in `scratch/ff5/oracle/` and are deliberately scratch: they are a
+recipe to fold into `akseq_oracle_trace` when that lands, not a second server to maintain.
+
+---
+
+## 1. The mechanism
+
+**Mesen 2's MCP build loads a `.spc` snapshot directly.** Verified:
+
+```
+pwsh -File tools\mesen_launch.ps1 -Rom "<some.spc>" -TimeoutSeconds 150
+  -> MCP READY on 127.0.0.1:12345, visible_windows=0
+  -> {"rom_loaded": true, "console_type": 0, "frame_count": 472,
+      "dsp_mvol": 127, "dsp_dir": 27, "dsp_envx": [122,0,0,0,89,0,0,0], "voices_sounding": 2}
+```
+
+So the oracle can be pointed at a **named song** rather than at whatever the game's attract mode happens to be
+playing — which is what makes it usable as a reference at all.
+
+### Register reads that matter
+
+| what | call | notes |
+|---|---|---|
+| S-DSP register file | `read_memory` `memory_type: 23`, address 0, size 128 | **`PITCH` is `$x2/$x3` (16-bit LE), `SRCN` is `$x4`, `ENVX` is `$x9`, `KON` is `$4C`** — everything needed per voice, at one address |
+| ARAM | `read_memory` `memory_type: 21`, 256 bytes per request | the driver's tables, the sequence, the sample directory |
+
+`PITCH` is a playback-rate multiplier: `0x1000` (4096) is unity, and the sample leaves the DAC at
+`32000 * pitch / 4096` Hz.
+
+### The rules, all measured
+
+* **One socket for the whole trace.** A second connection gets `WinError 10048` (`docs/11` §44.1). Open once,
+  pipeline newline-delimited JSON down it.
+* **Decimal addresses only.** A hex string is accepted and read as `0`.
+* **Never call `load_rom`.** It answers `ok: true` and wedges the fork.
+* **The instance stops itself.** `mesen_launch.ps1` bounds it; nothing needs killing, and killing is forbidden.
+
+---
+
+## 2. THE LOAD TRANSIENT — discard the first ~1000 frames
+
+**This is the artefact that cost two rounds.** Mesen restores a `.spc`'s APU state — ARAM, the DSP register
+file, the SPC700's registers — and **leaves the SNES CPU running whatever the ROM was doing.** Two consequences:
+
+1. the DSP registers start out holding **whatever the captured moment left there, including voices mid-note**;
+2. those voices **decay away** over the first second rather than belonging to the song.
+
+Measured, and the shape is unmistakable — hits per quarter of the trace:
+
+```
+instrument 34 : first hit at FRAME 1     quarters {177, 135, 4, 16, 1}
+every instrument the song plays : first hit at frame 366..1790, runs to the end
+```
+
+Instrument 34 was **never in the music**. It was a frozen voice, and two rounds were spent treating its 52..72
+spread as a decoder defect. **Any trace taken from a `.spc` must discard roughly the first 1000 frames, and say
+so in its output.**
+
+The same non-atomicity shows up within the trace: the register file is read asynchronously, so a
+`(srcn, pitch)` pair sampled across a program switch can pair the new sample number with the previous note's
+pitch. Filtering to voice states that survive into the next sample, or to key-on rows only, is a partial
+mitigation — and note that **the key-on filter is biased**, because vibrato changes the pitch between samples
+and only un-vibratoed notes survive it.
+
+---
+
+## 3. THE TWO DECODE PATHS — say which one you measured
+
+The application imports through `buildFf5SpcFromRom`, which synthesises an ARAM image from the cartridge. A
+trace naturally decodes a `.spc`. **They disagree.**
+
+For "104 Hurry! Hurry!", 5 of 8 tracks differ — **same start addresses, same bytes** (zero differences over
+track 0's first 96), same decoder, different output:
+
+```
+track 7 : ROM path keys 74, 81        snapshot path keys 72..190
+          cartridge says 74 and 81 -> the ROM path is right HERE
+```
+
+The cause is the jump base. `$FA`/`$F9` carry a destination relative to a 16-bit base the driver keeps at
+`dp $06/$07`, and the walk reads that pair from whichever image it was handed. In a snapshot it is the driver's
+**runtime** value (`$775B` for that song); in the synthesised image it is whatever the ROM holds there, which is
+not a runtime base at all. The walk tries both readings and keeps the one landing on real data, so a different
+base takes a different branch through identical bytes.
+
+**A trace must therefore compare against the path the product uses, and say which it used.** Neither path is
+right everywhere: on instrument 32 the snapshot's keys covered the cartridge better than the ROM's.
+
+---
+
+## 4. What the trace found, as a worked example
+
+Comparing the cartridge against the **ROM path**, transient discarded, for that song:
+
+```
+instruments exact: 6 of 10   (33, 36, 37, 38, 39, 41)
+cartridge keys missing: 8 of 70 = 11%
+```
+
+and by count rather than by presence — which is a much stronger statement:
+
+```
+srcn 37 : 53 hits, all key 69        srcn 41 : 6 hits, all key 69
+srcn 38 : 20 hits, all key 69        srcn 35 : 3 hits, all key 69
+```
+
+Three findings came out of that table and none of them from reading code:
+
+* **the percussion rule** — a drum program sounds at `60 + noteIndex`, not through the octave. The cartridge
+  playing a single key per drum is what showed it, and the fix (`2fe20ab`) corrected notes the user had reported
+  as "wrong octaves";
+* **srcn 35 is not in the music** — the song can only reach ten instruments and 35 is not one of them; three
+  sporadic hits against 20..193 for every real instrument is a sound effect triggered by the still-running ROM;
+* **the tuning base** — a wrong `unity` would smear a single-key drum across several keys. It does not, which is
+  an independent confirmation of `unity = 69 - t` that does not depend on our own output.
+
+---
+
+## 5. Limits, stated before anyone builds on it
+
+* **It measures the game's driver, not our model.** Disagreement is a finding about us, not about the trace.
+* **The ROM is still running.** It can inject sound effects and, in principle, driver commands. Discarding the
+  transient removes the frozen voices but not that possibility; instrument counts are the tell.
+* **`PITCH` needs the note to mean anything.** A register value is only interpretable beside the key that
+  produced it, and the note can only come from the sequence — so a per-voice trace of `SRCN` and `KON` **with
+  their ticks** is the instrument to build next, not another aggregate.
+* **A `.spc` is a snapshot of a moment**, so a trace covers a slice of the song, not the song. Set comparisons
+  must therefore be a subsumption question ("is every key the cartridge played among ours"), never an equality.
+
+---
+
+## 6. The scripts this describes
+
+| file | what it does |
+|---|---|
+| `scratch/ff5/oracle/dsp_timeline.py` | samples the DSP register file and logs `(frame, voice, srcn, pitch, envx, kon)` to JSON |
+| `scratch/ff5/oracle/capture_instant.py` | one instant of ARAM + DSP registers, saved together |
+| `scratch/ff5/oracle/wrap_spc.py` | wraps a captured ARAM + DSP pair into a `.spc` the project's own decoder can read |
+| `scratch/ff5/oracle/compare_keys.py`, `which_base.py`, `rom_path_compare.py` | the comparisons, each stating which path it measured |
+| `scratch/ff5/tempo/probe_two_paths.cpp` | the only thing in the tree that decodes **both** images and reports how they differ |
+
+They are scratch on purpose. When `akseq_oracle_trace` grows a SNES arm, these are the recipe — and §2 and §3
+are the two things it must do that an obvious implementation will not.
