@@ -693,6 +693,75 @@ int main(int argc, char** argv) {
           "signature of every note landing in one octave");
   }
 
+  // --- THE TUNING APPLICATION, ASSERTED AGAINST THE PITCH IT PRODUCES --------------------------------
+  //
+  // `ff5Tuning` turns the driver's 16-bit tuning word into `unityKey` and `fineTuneCents` with VGMTrans'
+  // AKAOSNES_V3 law. THAT LAW HAD AN OPEN QUESTION -- whether the base key is 69 (VGMTrans) or 72 (what the
+  // builder hard-coded before it applied the table at all) -- and the answer came from measuring the pitch the
+  // finished bank actually drives, not from reading either convention:
+  //
+  //   scratch/ff5/oracle/hurry_export.psf, exported and rendered through the PSF SPU core, then read back with
+  //   `psfinfo --voice-trace`, gives (key, pitch) per track. Inverting the engine's own table entry,
+  //   `pitch = 4096 * 2^((key - unityKey + fine/100)/12)`, yields the unity key the articulation is carrying:
+  //
+  //       program 32  (key 71, pitch 4600) -> 68.99        program 39  (key 50, pitch 1344) -> 69.29
+  //       program 33  (key 53, pitch 1609) -> 69.18        program 40  (key 77, pitch 6416) -> 69.23
+  //       program 36  (key 74, pitch 5430) -> 69.12        program 41  (key 81, pitch 8173) -> 69.04
+  //       program 37  (key 81, pitch 6144) -> 73.98        <-- the kick
+  //
+  // Six programs land within a third of a semitone of 69. The seventh is the kick, whose tuning word is
+  // 0x00C0 = -4.98 semitones, and 69 - (-4.98) = 73.98 exactly -- so the base key is 69, and the tuning
+  // ADDS to the unity key with the sign VGMTrans gives it, which is the point that was genuinely in doubt.
+  //
+  // THE ASSERTION BELOW is the same relation applied to the bank directly, so the table cannot silently stop
+  // reaching the articulation: for every articulation whose slot carries a tuning word, the key and fine tune
+  // it holds must reconstruct `69 - t`.
+  std::printf("\n[tuning] the driver's tuning table reaches the articulation with the right sign\n");
+  {
+    const auto& row = snes::kFf5RomSongs[3u];  // "104 Hurry! Hurry!"
+    const auto image = snes::buildFf5SpcFromRom(rom, row);
+    check(image.ok(), "the ROM synthesises a snapshot for the tuning check");
+    if (image.ok()) {
+      std::string detail;
+      const std::string title(row.title);
+      const std::shared_ptr<const akseq::play::AkaoBank> bank =
+          akseq::play::buildFf5BankForImport(rom, *image, &detail, title.c_str());
+      const auto loaded = snes::loadSpc(*image);
+      check(bank != nullptr && loaded.ok(), "the tuning check has a bank and a snapshot");
+      if (bank != nullptr && loaded.ok()) {
+        int checked = 0;
+        int worstCents = 0;
+        for (std::size_t slot = 0; slot < bank->programMap.size() && slot < 42u; ++slot) {
+          const std::int32_t art = bank->programMap[slot];
+          if (art < 0 || static_cast<std::size_t>(art) >= bank->articulationCount()) continue;
+          const auto slots = snes::ff5InstrumentSlots(*loaded);
+          if (slot >= slots.size() || slots[slot].tuningIsSentinel) continue;
+          if (slots[slot].tuning == 0) continue;  // a zero word is the un-tuned case; nothing to check
+          const double t = snes::ff5TuningSemitones(slots[slot].tuning);
+          const akseq::play::AkaoArticulation& a = bank->articulations[static_cast<std::size_t>(art)];
+          // The articulation must reconstruct 69 - t. It carries unityKey and fineTuneCents, and the engine
+          // forms the exponent as (key - unityKey + fine/100), so unityKey - fine/100 is the quantity to
+          // compare. A loop-error correction rides along in fineTuneCents, so the tolerance is a few cents --
+          // which is still far tighter than the 3 semitones that separated 69 from 72.
+          const double implied = static_cast<double>(a.unityKey) - a.fineTuneCents / 100.0;
+          const double want = 69.0 - t;
+          const int cents = static_cast<int>(std::lround(std::abs(implied - want) * 100.0));
+          worstCents = std::max(worstCents, cents);
+          ++checked;
+        }
+        std::printf("  %d articulation(s) with a tuning word; worst deviation from (69 - t): %d cent(s)\n",
+                    checked, worstCents);
+        check(checked >= 8, "the tuning check actually saw tuning words (" + std::to_string(checked) + ")");
+        // 0 from base 72 instead of 69 would be 300 cents out; the measured worst case is dominated by the
+        // loop-error correction, which is a legitimate few cents.
+        check(worstCents <= 40,
+              "every articulating key reconstructs 69 - t within 40 cents (worst " +
+                  std::to_string(worstCents) +
+                  ") -- 300 cents out is the signature of the old hard-coded base 72");
+      }
+    }
+  }
+
   std::printf("\nff5_bank: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
