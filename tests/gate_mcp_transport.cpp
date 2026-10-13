@@ -335,13 +335,57 @@ int main(int argc, char** argv) {
         R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"akseq_no_such_tool","arguments":{}}})"));
     check(unknown.find("unknown tool") != std::string::npos, "an unknown tool is refused by name");
     const std::string p2 = contentText(akseq::mcp::handleRpcForTest(
-        R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"akseq_render","arguments":{"from_seconds":0,"to_seconds":1,"path":"x.wav"}}})"));
-    check(p2.find("not implemented") != std::string::npos,
-          "a declared-but-unbuilt P2 tool refuses BY NAME rather than returning an empty success");
+        R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"akseq_tool_that_does_not_exist","arguments":{}}})"));
+    check(p2.find("unknown tool") != std::string::npos,
+          "a tool that is not in the table is refused by name");
     const std::string wrongType = contentText(akseq::mcp::handleRpcForTest(
         R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"akseq_track","arguments":{"track":"zero"}}})"));
     check(wrongType.find("must be a number") != std::string::npos,
           "a wrong-typed argument is refused rather than coerced");
+  }
+
+  // ---- [6b] THE P2 TOOLS ARE IMPLEMENTED, not merely listed (docs/47 §6 phase 2) ----
+  //
+  // This check REPLACED one that asserted a P2 tool refused with "not implemented": when the P2 surface
+  // landed, that assertion failed, which is the gate doing its job. What it asserts now is that a render
+  // produces AUDIBLE audio (the first version produced silence because the loaded image was empty), and that
+  // the UI tools answer with the real widget tree.
+  {
+    const std::string state = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"akseq_ui_state","arguments":{}}})"));
+    check(state.find("\"tab_count\"") != std::string::npos, "akseq_ui_state reports the shell's state",
+          state.substr(0, 160));
+    const std::string geometry = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"akseq_ui_geometry","arguments":{"object":"transportPosition"}}})"));
+    check(geometry.find("\"clipped_by_parent\"") != std::string::npos,
+          "akseq_ui_geometry reports a rect and whether a parent clips it", geometry.substr(0, 160));
+    const std::string missing = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"akseq_ui_geometry","arguments":{"object":"no_such_widget"}}})"));
+    check(missing.find("no widget named") != std::string::npos,
+          "akseq_ui_geometry refuses an unknown widget with a sentence");
+    const std::string topAt = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"akseq_ui_top_at","arguments":{"x":200,"y":300}}})"));
+    check(topAt.find("\"ancestors\"") != std::string::npos,
+          "akseq_ui_top_at answers which widget is on top, with its ancestors", topAt.substr(0, 160));
+    // A BUTTON CLICK IS REFUSED WITHOUT THE OPT-IN, because a synthetic click runs the slot and MEASURED, one
+    // of them wedged the GUI thread permanently. The tool must ask rather than do it.
+    const std::string click = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"akseq_ui_click","arguments":{"object":"transportToggle"}}})"));
+    check(click.find("allow_buttons") != std::string::npos,
+          "akseq_ui_click refuses a button without an explicit opt-in", click.substr(0, 200));
+    // NO `path` IS GIVEN, DELIBERATELY: the render then uses the application's own output directory, which is
+    // resolved from the executable's location. A relative path here failed under ctest, because ctest runs the
+    // gate with its working directory set to the BUILD TREE — MEASURED as "cannot write
+    // scratch/mcp/gate-render.wav". Passing nothing also exercises the default-path branch, which is the one a
+    // caller who does not care will use.
+    const std::string render = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"akseq_render","arguments":{"from_seconds":0,"to_seconds":0.5}}})"));
+    check(render.find("\"analysis\"") != std::string::npos, "akseq_render returns an analysis",
+          render.substr(0, 200));
+    // AUDIBLE, NOT SILENT. This is the assertion that catches the empty-image defect: a render of a song that
+    // plays must have a non-zero peak in at least one window.
+    check(render.find("\"silent\":false") != std::string::npos,
+          "AKSEQ_RENDER PRODUCED AUDIBLE AUDIO (not silence)", render.substr(0, 300));
   }
 
   // ---- [7] THE SEAM'S OWN HEALTH, and the inertness of `running()` after a refused start ----

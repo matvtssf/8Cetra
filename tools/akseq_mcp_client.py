@@ -116,18 +116,25 @@ class McpClient:
     def tools(self) -> list:
         return self.rpc("tools/list", {}).get("tools", [])
 
-    def call(self, name: str, **arguments) -> dict:
+    def call(self, tool: str, arguments: dict | None = None, **kwargs) -> dict:
         """Call a tool and return its payload as a dict.
 
         An MCP tool result carries its payload as TEXT inside a content block, and `isError` marks a refusal.
         This unpacks both: a refusal raises `McpError` with the server's own sentence, because a caller that
         has to check an error flag will eventually forget to.
+
+        THE TOOL'S NAME PARAMETER IS `tool`, NOT `name`, and that is deliberate: `akseq_run_gate` and several
+        other tools take an argument literally called `name`, so a parameter named `name` here would collide
+        with them — MEASURED as `TypeError: got multiple values for argument 'name'`. Arguments can be passed
+        as a dict or as keywords; the dict form is the safe one for a key that shadows anything.
         """
-        result = self.rpc("tools/call", {"name": name, "arguments": arguments})
+        payload = dict(arguments or {})
+        payload.update(kwargs)
+        result = self.rpc("tools/call", {"name": tool, "arguments": payload})
         content = result.get("content", [])
         text = content[0].get("text", "") if content else ""
         if result.get("isError"):
-            raise McpError(f"{name}: {text}")
+            raise McpError(f"{tool}: {text}")
         try:
             return json.loads(text) if text else {}
         except json.JSONDecodeError:

@@ -93,7 +93,24 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
+#include <utility>
+
+// THE MCP DEBUG SEAM'S P2 TOOLS NEED THE WIDGET, PIXMAP AND EVENT CLASSES IN FULL, not the forward
+// declarations `shell.h` uses: `invokeScreenshot` grabs and crops a QPixmap, and the input tools construct
+// real QMouseEvent / QKeyEvent / QWheelEvent objects and send them in process (docs/47 §3.2 — a synthetic
+// event that goes through Qt's own delivery is the whole point, because raw Win32 `PostMessage` clicks are
+// what this project has already been burned by).
+#include <QApplication>
+#include <QBuffer>
+#include <QCursor>
+#include <QDateTime>
+#include <QIODevice>
+#include <QKeyEvent>
+#include <QMouseEvent>
+#include <QPixmap>
+#include <QWheelEvent>
 
 // THE IN-APP MCP SERVER'S SEAM (docs/47), LAST. The implementation of `makeShellDebugSeam` is at the bottom
 // of this file because it reads this class's own state; the header carries only the interface, so the MCP
@@ -10874,8 +10891,8 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     if (isLoadedSong) {
       trackCount = w_->seq_.tracks.size();
       noteCount = w_->seq_.noteCount;
-      if (!w_->flattened_.empty()) {
-        imageHash = akseq::base::Sha256::hexOf(w_->flattened_);
+      if (const std::vector<std::uint8_t> image = loadedImage(); !image.empty()) {
+        imageHash = akseq::base::Sha256::hexOf(image);
       }
       decodeDigest = akseq::base::Sha256::hexOf(akseq::codec::akao::toText(w_->seq_, true));
       // The payload is read from the FILE so the hash identifies the revision on disk rather than our copy.
@@ -11341,21 +11358,1069 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
     return true;
   }
 
-  // ---- P2 and beyond: refused by name -----------------------------------------------------------------
+  // ---- P2 and beyond, through ONE door ---------------------------------------------------------------
+  //
+  // A single `invoke` rather than twenty typed virtuals, for the reason the seam header gives: the audio and
+  // UI tools take a dozen optional parameters each, and a typed seam for them would be a second copy of every
+  // tool's schema that could drift from the first.
+  //
+  // WHAT IS IMPLEMENTED AND WHAT IS NOT IS STATED, not implied: an unknown name is refused with a sentence
+  // naming it, so a tool listed in `tools/list` but unbuilt is a NAMED refusal rather than an empty success.
 
-  bool invoke(const std::string& name, const std::string&, std::string* out, std::string* error) override {
-    *error = "'" + name + "' is declared but not implemented in this build (docs/47 §6: phase 1 ships the "
-                     "P1 surface, and a tool that is listed but silently does nothing would be worse than "
-                     "one that refuses)";
-    if (out != nullptr) out->clear();
+  bool invoke(const std::string& name, const std::string& args, std::string* out,
+              std::string* error) override {
+    if (name == "akseq_screenshot") return invokeScreenshot(args, out, error);
+    if (name == "akseq_ui_state") return invokeUiState(args, out, error);
+    if (name == "akseq_ui_geometry") return invokeUiGeometry(args, out, error);
+    if (name == "akseq_ui_top_at") return invokeUiTopAt(args, out, error);
+    if (name == "akseq_ui_click") return invokeUiClick(args, out, error);
+    if (name == "akseq_ui_key") return invokeUiKey(args, out, error);
+    if (name == "akseq_ui_drag") return invokeUiDrag(args, out, error);
+    if (name == "akseq_ui_wheel") return invokeUiWheel(args, out, error);
+    if (name == "akseq_render") return invokeRender(args, out, error);
+    if (name == "akseq_ab_render") return invokeAbRender(args, out, error);
+    if (name == "akseq_analyze") return invokeAnalyze(args, out, error);
+    if (name == "akseq_oracle_trace") return invokeOracleTrace(args, out, error);
+    if (name == "akseq_run_gate") return invokeRunGate(args, out, error);
+    *error = "'" + name +
+             "' is declared but not implemented in this build (docs/47 §6 — the P1 and P2 surface ships "
+             "first; see the tool's own description for what it will do)";
     return false;
   }
 
  private:
+  // ---- A TINY ARGUMENT READER FOR THE `invoke` TOOLS -------------------------------------------------
+  //
+  // The server has a real JSON parser; this side needs numbers, booleans and short strings out of an object
+  // it has already validated as an object. A second full parser here would be a second thing to get wrong.
+  [[nodiscard]] static bool argNum2(const std::string& args, const std::string& key, double* out) {
+    const std::string pattern = "\"" + key + "\":";
+    const std::size_t at = args.find(pattern);
+    if (at == std::string::npos) return false;
+    const char* start = args.c_str() + at + pattern.size();
+    char* end = nullptr;
+    const double value = std::strtod(start, &end);
+    if (end == start) return false;
+    *out = value;
+    return true;
+  }
+  [[nodiscard]] static bool argStr2(const std::string& args, const std::string& key, std::string* out) {
+    const std::string pattern = "\"" + key + "\":\"";
+    const std::size_t at = args.find(pattern);
+    if (at == std::string::npos) return false;
+    const std::size_t start = at + pattern.size();
+    const std::size_t end = args.find('"', start);
+    if (end == std::string::npos) return false;
+    *out = args.substr(start, end - start);
+    return true;
+  }
+  [[nodiscard]] static bool argBool2(const std::string& args, const std::string& key, bool* out) {
+    const std::string pattern = "\"" + key + "\":";
+    const std::size_t at = args.find(pattern);
+    if (at == std::string::npos) return false;
+    const std::string rest = args.substr(at + pattern.size(), 5);
+    if (rest.rfind("true", 0) == 0) {
+      *out = true;
+      return true;
+    }
+    if (rest.rfind("false", 0) == 0) {
+      *out = false;
+      return true;
+    }
+    return false;
+  }
+  // A widget by its Qt object name, or nullptr with a sentence naming what was asked for.
+  [[nodiscard]] QWidget* widgetByName(const std::string& objectName, std::string* error) const {
+    QWidget* widget = w_->findChild<QWidget*>(QString::fromStdString(objectName));
+    if (widget == nullptr) {
+      *error = "no widget named '" + objectName +
+               "' (the names are the ones set with setObjectName; akseq_ui_state lists the shell's own "
+               "children)";
+    }
+    return widget;
+  }
+  // Where a widget sits in WINDOW coordinates, plus whether a parent clips it. Both are needed: a widget
+  // with a correct rect can still be clipped to nothing by an ancestor's geometry, and that is a shipped
+  // failure mode here (AGENTS.md §6).
+  void describeGeometry(QWidget* widget, std::string* out) const {
+    const QRect inWindow(widget->mapTo(w_, QPoint(0, 0)), widget->size());
+    QWidget* parent = widget->parentWidget();
+    QRect parentRect;
+    bool clipped = false;
+    if (parent != nullptr) {
+      parentRect = QRect(parent->mapTo(w_, QPoint(0, 0)), parent->size());
+      clipped = !parentRect.contains(inWindow);
+    }
+    std::string o = "{";
+    o += "\"object\":\"" + widget->objectName().toStdString() + "\",";
+    o += "\"class\":\"" + std::string(widget->metaObject()->className()) + "\",";
+    o += "\"x\":" + std::to_string(inWindow.x()) + ",";
+    o += "\"y\":" + std::to_string(inWindow.y()) + ",";
+    o += "\"w\":" + std::to_string(inWindow.width()) + ",";
+    o += "\"h\":" + std::to_string(inWindow.height()) + ",";
+    o += "\"visible\":";
+    o += widget->isVisible() ? "true" : "false";
+    o += ",\"enabled\":";
+    o += widget->isEnabled() ? "true" : "false";
+    o += ",\"clipped_by_parent\":";
+    o += clipped ? "true" : "false";
+    o += ",\"parent\":\"" + (parent != nullptr ? parent->objectName().toStdString() : std::string()) + "\"";
+    if (clipped) {
+      o += ",\"parent_rect\":[" + std::to_string(parentRect.x()) + "," + std::to_string(parentRect.y()) +
+           "," + std::to_string(parentRect.width()) + "," + std::to_string(parentRect.height()) + "]";
+    }
+    o += "}";
+    *out = o;
+  }
+
+  // ---- akseq_screenshot -----------------------------------------------------------------------------
+
+  bool invokeScreenshot(const std::string& args, std::string* out, std::string* error) {
+    std::string path;
+    if (!argStr2(args, "path", &path)) {
+      std::error_code ec;
+      const std::filesystem::path dir = outputDir("shots");
+      std::filesystem::create_directories(dir, ec);
+      // THE DIRECTORY IS NOT CREATED BY `create_directories` ABOVE FOR THE DEFAULT: that call ran on a
+      // path that does not exist yet, and `ofstream`/`QPixmap::save` will not make one. MEASURED as
+      // "could not write the screenshot" for the default path while an explicit path worked.
+      std::filesystem::create_directories(dir, ec);
+      if (ec) {
+        *error = "cannot create the screenshot directory " + dir.string() + ": " + ec.message();
+        return false;
+      }
+      path = (dir / ("shot-" + std::to_string(QDateTime::currentMSecsSinceEpoch()) + ".png")).string();
+    }
+    QPixmap shot = w_->grab();
+    double cropX = 0.0;
+    double cropY = 0.0;
+    double cropW = 0.0;
+    double cropH = 0.0;
+    if (argNum2(args, "crop_x", &cropX) && argNum2(args, "crop_y", &cropY) &&
+        argNum2(args, "crop_w", &cropW) && argNum2(args, "crop_h", &cropH) && cropW > 0 && cropH > 0) {
+      shot = shot.copy(QRect(static_cast<int>(cropX), static_cast<int>(cropY), static_cast<int>(cropW),
+                             static_cast<int>(cropH)));
+    }
+    const bool saved = !shot.isNull() && shot.save(QString::fromStdString(path), "PNG");
+    std::string o = "{";
+    o += "\"saved\":";
+    o += saved ? "true" : "false";
+    o += ",\"path\":\"" + path + "\",";
+    o += "\"width\":" + std::to_string(shot.width()) + ",";
+    o += "\"height\":" + std::to_string(shot.height()) + ",";
+    o += "\"device_pixel_ratio\":" + std::to_string(w_->devicePixelRatioF());
+    bool includeBase64 = false;
+    if (argBool2(args, "include_base64", &includeBase64) && includeBase64) {
+      QByteArray bytes;
+      QBuffer buffer(&bytes);
+      buffer.open(QIODevice::WriteOnly);
+      shot.save(&buffer, "PNG");
+      o += ",\"base64\":\"" + bytes.toBase64().toStdString() + "\"";
+    }
+    o += "}";
+    *out = o;
+    if (!saved) {
+      *error = "could not write the screenshot to " + path;
+      return false;
+    }
+    return true;
+  }
+
+  // ---- akseq_ui_state --------------------------------------------------------------------------------
+
+  bool invokeUiState(const std::string&, std::string* out, std::string* error) {
+    (void)error;
+    std::string o = "{";
+    o += "\"has_song\":";
+    o += w_->hasSong() ? "true" : "false";
+    o += ",\"selected_track\":" + std::to_string(w_->selectedTrack());
+    o += ",\"rail_index\":" + std::to_string(w_->railIndex_);
+    o += ",\"tab_count\":" + std::to_string(w_->mainStack_ != nullptr ? w_->mainStack_->count() : 0);
+    o += ",\"tab_index\":" + std::to_string(w_->mainStack_ != nullptr ? w_->mainStack_->currentIndex() : -1);
+    o += ",\"edit_mode\":";
+    // THE MML EDIT MODE IS WHAT THE PAGE SHOWS, not a flag: the editor is a page of the stack, so the
+    // question "is the user editing the text" is answered by whether that page is the current one.
+    o += (w_->mainStack_ != nullptr && w_->mainStack_->currentIndex() == w_->mmlTabIndex_) ? "true" : "false";
+    o += ",\"dirty\":";
+    o += w_->undo_.canUndo() ? "true" : "false";
+    o += ",\"undo_depth\":" + std::to_string(w_->undo_.undoDepth());
+    o += ",\"driver\":\"" + w_->driverId_ + "\",";
+    o += "\"song\":\"" + jsonEscapeLocal(w_->currentSongLabel()) + "\",";
+    o += "\"status\":\"" + jsonEscapeLocal(w_->statusBar() != nullptr
+                                              ? w_->statusBar()->currentMessage().toStdString()
+                                              : std::string()) + "\",";
+    o += "\"horizontal_zoom\":" + std::to_string(w_->scaleForCheck());
+    o += ",\"zoom_is_fit\":";
+    o += w_->scaleIsFitForCheck() ? "true" : "false";
+    o += ",\"selected_edit_track\":" + std::to_string(w_->selectedEditTrack_);
+    o += ",\"selected_edit_index\":" + std::to_string(static_cast<long long>(w_->selectedEditIndex_));
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_ui_geometry / akseq_ui_top_at -----------------------------------------------------------
+
+  bool invokeUiGeometry(const std::string& args, std::string* out, std::string* error) {
+    std::string objectName;
+    if (!argStr2(args, "object", &objectName)) {
+      *error = "give 'object': the widget's Qt object name";
+      return false;
+    }
+    QWidget* widget = widgetByName(objectName, error);
+    if (widget == nullptr) return false;
+    describeGeometry(widget, out);
+    return true;
+  }
+
+  // WHICH WIDGET WOULD REALLY RECEIVE A CLICK AT A POINT. Qt's own hit test, so the answer agrees with a real
+  // click by construction rather than by a second implementation of the same geometry.
+  bool invokeUiTopAt(const std::string& args, std::string* out, std::string* error) {
+    double x = 0.0;
+    double y = 0.0;
+    if (!argNum2(args, "x", &x) || !argNum2(args, "y", &y)) {
+      *error = "give integer 'x' and 'y' in window coordinates";
+      return false;
+    }
+    const QPoint point(static_cast<int>(x), static_cast<int>(y));
+    QWidget* hit = w_->childAt(point);
+    std::string o = "{";
+    o += "\"x\":" + std::to_string(point.x()) + ",\"y\":" + std::to_string(point.y()) + ",";
+    o += "\"top\":";
+    if (hit != nullptr) {
+      describeGeometry(hit, &o);
+    } else {
+      o += "null";
+    }
+    // THE ANCESTOR CHAIN, because "which widget is on top" is only half the question: which PANE it belongs
+    // to is how a caller finds the control it thought it was clicking.
+    o += ",\"ancestors\":[";
+    for (QWidget* parent = hit != nullptr ? hit->parentWidget() : nullptr; parent != nullptr;
+         parent = parent->parentWidget()) {
+      o += "\"" + jsonEscapeLocal(parent->objectName().toStdString()) + "\"";
+      if (parent->parentWidget() != nullptr) o += ",";
+    }
+    o += "]}";
+    *out = o;
+    return true;
+  }
+
+  // ---- in-process input ------------------------------------------------------------------------------
+  //
+  // `QApplication::sendEvent` WITH A REAL QMouseEvent / QKeyEvent, which is what `QTest::mouseClick` does
+  // internally. Deliberately not the Qt Test module: linking it into the shipped application would add a
+  // runtime DLL that `tools/package_dist.ps1` does not ship, and a missing DLL means the user's exe does not
+  // start (docs/25). Same mechanism, no new shipped dependency.
+
+  bool invokeUiClick(const std::string& args, std::string* out, std::string* error) {
+    std::string objectName;
+    if (!argStr2(args, "object", &objectName)) {
+      *error = "give 'object': the widget's Qt object name";
+      return false;
+    }
+    QWidget* widget = widgetByName(objectName, error);
+    if (widget == nullptr) return false;
+    if (!widget->isEnabled() || !widget->isVisible()) {
+      *error = "the widget '" + objectName + "' is not clickable (visible=" +
+               (widget->isVisible() ? "true" : "false") +
+               ", enabled=" + (widget->isEnabled() ? "true" : "false") +
+               "); a synthetic event would still be delivered, which is exactly why this refuses rather than "
+               "reporting a click that no user could make";
+      return false;
+    }
+    // A BUTTON CLICK IS OPT-IN, AND THAT IS A MEASURED SAFETY RAIL RATHER THAN CAUTION.
+    //
+    // `QApplication::sendEvent` delivers the press and release, Qt emits `clicked`, and the SLOT RUNS — so a
+    // click is not a read, it is an action with whatever side effects the control has. MEASURED on
+    // `transportToggle` (the Play button): the click never returned, the GUI thread stayed wedged, and EVERY
+    // later tool call timed out against it, while clicks on a QLineEdit and a QFrame returned instantly. The
+    // seam cannot tell from here what a button's slot does, and a debug tool that can silently brick the
+    // application it is debugging is worse than one that asks first. `allow_buttons: true` is the opt-in.
+    bool allowButtons = false;
+    (void)argBool2(args, "allow_buttons", &allowButtons);  // absent means false, which is the safe default
+    if (!allowButtons && widget->inherits("QAbstractButton")) {
+      *error = "'" + objectName +
+               "' is a button: a synthetic click RUNS its slot (this is an action, not a read). Re-send with "
+               "\"allow_buttons\": true if that is what you want — and note that a wedged slot wedges every "
+               "later tool call, because the GUI thread is the one the server marshals to.";
+      return false;
+    }
+    double x = 0.0;
+    double y = 0.0;
+    const bool havePoint = argNum2(args, "x", &x) && argNum2(args, "y", &y);
+    const QPoint local = havePoint ? QPoint(static_cast<int>(x), static_cast<int>(y))
+                                   : QRect(QPoint(0, 0), widget->size()).center();
+    const std::string before = stateDigest();
+    const QPoint global = widget->mapToGlobal(local);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), QPointF(global), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(widget, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), QPointF(global), Qt::LeftButton,
+                        Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(widget, &release);
+    QCoreApplication::processEvents();
+    *out = clickResult(objectName, local, before);
+    return true;
+  }
+
+  bool invokeUiKey(const std::string& args, std::string* out, std::string* error) {
+    std::string key;
+    if (!argStr2(args, "key", &key)) {
+      *error = "give 'key': one of the accepted key names (see the tool description)";
+      return false;
+    }
+    int qtKey = 0;
+    if (!keyFromName(key, &qtKey)) {
+      *error = "unknown key '" + key + "'";
+      return false;
+    }
+    double repeat = 1.0;
+    if (!argNum2(args, "repeat", &repeat)) repeat = 1.0;
+    const int presses = std::clamp(static_cast<int>(repeat), 1, 200);
+    QWidget* target = QApplication::focusWidget();
+    if (target == nullptr) target = w_;
+    const std::string before = stateDigest();
+    for (int i = 0; i < presses; ++i) {
+      QKeyEvent down(QEvent::KeyPress, qtKey, Qt::NoModifier);
+      QApplication::sendEvent(target, &down);
+      QKeyEvent up(QEvent::KeyRelease, qtKey, Qt::NoModifier);
+      QApplication::sendEvent(target, &up);
+      QCoreApplication::processEvents();
+    }
+    std::string o = "{";
+    o += "\"ok\":true,\"key\":\"" + jsonEscapeLocal(key) + "\",";
+    o += "\"repeat\":" + std::to_string(presses) + ",";
+    o += "\"target\":\"" + jsonEscapeLocal(target->objectName().toStdString()) + "\",";
+    o += "\"changed\":" + std::string(before != stateDigest() ? "true" : "false");
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  bool invokeUiDrag(const std::string& args, std::string* out, std::string* error) {
+    std::string objectName;
+    if (!argStr2(args, "object", &objectName)) {
+      *error = "give 'object': the widget to drag within";
+      return false;
+    }
+    QWidget* widget = widgetByName(objectName, error);
+    if (widget == nullptr) return false;
+    double fx = 0.0;
+    double fy = 0.0;
+    double tx = 0.0;
+    double ty = 0.0;
+    if (!argNum2(args, "from_x", &fx) || !argNum2(args, "from_y", &fy) || !argNum2(args, "to_x", &tx) ||
+        !argNum2(args, "to_y", &ty)) {
+      *error = "give from_x, from_y, to_x, to_y";
+      return false;
+    }
+    const std::string before = stateDigest();
+    const QPoint from(static_cast<int>(fx), static_cast<int>(fy));
+    const QPoint to(static_cast<int>(tx), static_cast<int>(ty));
+    const QPoint globalFrom = widget->mapToGlobal(from);
+    const QPoint globalTo = widget->mapToGlobal(to);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(from), QPointF(globalFrom), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(widget, &press);
+    // MOVE IN STEPS, because a drag handler that only reacts to a MOVE it can distinguish from the press (the
+    // usual `manhattanLength()` test) will ignore a single jump.
+    const int steps = 8;
+    for (int i = 1; i <= steps; ++i) {
+      const QPoint at = from + (to - from) * i / steps;
+      QMouseEvent move(QEvent::MouseMove, QPointF(at), QPointF(widget->mapToGlobal(at)), Qt::NoButton,
+                       Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(widget, &move);
+    }
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(to), QPointF(globalTo), Qt::LeftButton,
+                        Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(widget, &release);
+    QCoreApplication::processEvents();
+    std::string o = "{";
+    o += "\"ok\":true,\"object\":\"" + jsonEscapeLocal(objectName) + "\",";
+    o += "\"from\":[" + std::to_string(from.x()) + "," + std::to_string(from.y()) + "],";
+    o += "\"to\":[" + std::to_string(to.x()) + "," + std::to_string(to.y()) + "],";
+    o += "\"changed\":" + std::string(before != stateDigest() ? "true" : "false");
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  bool invokeUiWheel(const std::string& args, std::string* out, std::string* error) {
+    std::string objectName;
+    if (!argStr2(args, "object", &objectName)) {
+      *error = "give 'object': the widget to send the wheel event to";
+      return false;
+    }
+    QWidget* widget = widgetByName(objectName, error);
+    if (widget == nullptr) return false;
+    double x = 0.0;
+    double y = 0.0;
+    double delta = 0.0;
+    if (!argNum2(args, "x", &x) || !argNum2(args, "y", &y) || !argNum2(args, "delta", &delta)) {
+      *error = "give x, y and delta (eighths of a degree; 120 is one notch)";
+      return false;
+    }
+    const QPoint local(static_cast<int>(x), static_cast<int>(y));
+    const std::string before = stateDigest();
+    QWheelEvent wheel(QPointF(local), QPointF(widget->mapToGlobal(local)), QPoint(0, 0),
+                      QPoint(0, static_cast<int>(delta)), Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase,
+                      false);
+    QApplication::sendEvent(widget, &wheel);
+    QCoreApplication::processEvents();
+    std::string o = "{";
+    o += "\"ok\":true,\"object\":\"" + jsonEscapeLocal(objectName) + "\",";
+    o += "\"delta\":" + std::to_string(static_cast<int>(delta)) + ",";
+    o += "\"changed\":" + std::string(before != stateDigest() ? "true" : "false");
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_render / akseq_ab_render / akseq_analyze --------------------------------------------------
+  //
+  // THE SAME PLAYER THE APPLICATION PLAYS, rendered offline through a FRESH Player built from the loaded
+  // sequence. Not a second audio path: docs/47 §3.2 says a render cannot reproduce a device-only defect, and
+  // that is stated rather than hidden.
+  struct RenderedAudio {
+    std::vector<std::int16_t> interleaved;
+    unsigned sampleRate = 44100;
+    std::size_t frames = 0;
+  };
+
+  // Render [from,to) seconds of a sequence. `patches` (offset/bytes pairs) are applied to the IMAGE COPY
+  // first, which is what makes an A/B experiment possible: the loaded song is never modified.
+  bool renderWindow(const akseq::codec::akao::Sequence& seq, std::vector<std::uint8_t> image, double from,
+                    double to, RenderedAudio* out, std::string* error) {
+    if (to <= from) {
+      *error = "'to_seconds' must be greater than 'from_seconds'";
+      return false;
+    }
+    if (to - from > 600.0) {
+      *error = "refusing to render more than 600 s in one call";
+      return false;
+    }
+    akseq::play::PlayerOptions options;
+    options.sampleRate = 44100;
+    options.loop = false;
+    options.image = image;
+    if (auto bank = akseq::play::AkaoBank::find(image)) {
+      options.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
+    }
+    akseq::play::Player player(seq, options);
+    const std::size_t skip = static_cast<std::size_t>(from * options.sampleRate);
+    const std::size_t frames = static_cast<std::size_t>((to - from) * options.sampleRate);
+    std::vector<std::int16_t> silent;
+    out->interleaved.assign(frames * 2, 0);
+    // RENDER FROM THE START AND DISCARD THE LEAD-IN: a Player has no seek-to-seconds, and rendering only the
+    // window would miss every cue that sets the track state up before it.
+    if (skip > 0) {
+      silent.assign(skip * 2, 0);
+      player.render(silent.data(), skip);
+    }
+    player.render(out->interleaved.data(), frames);
+    out->sampleRate = options.sampleRate;
+    out->frames = frames;
+    return true;
+  }
+
+  static void writeWav(const std::string& path, const RenderedAudio& audio, std::string* error) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      *error = "cannot write " + path;
+      return;
+    }
+    const std::uint32_t dataBytes = static_cast<std::uint32_t>(audio.interleaved.size() * 2);
+    const std::uint32_t riffBytes = 36 + dataBytes;
+    const std::uint16_t channels = 2;
+    const std::uint16_t bits = 16;
+    const std::uint32_t rate = audio.sampleRate;
+    const std::uint32_t byteRate = rate * channels * bits / 8;
+    const std::uint16_t blockAlign = channels * bits / 8;
+    out.write("RIFF", 4);
+    out.write(reinterpret_cast<const char*>(&riffBytes), 4);
+    out.write("WAVEfmt ", 8);
+    const std::uint32_t fmtSize = 16;
+    const std::uint16_t pcm = 1;
+    out.write(reinterpret_cast<const char*>(&fmtSize), 4);
+    out.write(reinterpret_cast<const char*>(&pcm), 2);
+    out.write(reinterpret_cast<const char*>(&channels), 2);
+    out.write(reinterpret_cast<const char*>(&rate), 4);
+    out.write(reinterpret_cast<const char*>(&byteRate), 4);
+    out.write(reinterpret_cast<const char*>(&blockAlign), 2);
+    out.write(reinterpret_cast<const char*>(&bits), 2);
+    out.write("data", 4);
+    out.write(reinterpret_cast<const char*>(&dataBytes), 4);
+    out.write(reinterpret_cast<const char*>(audio.interleaved.data()), dataBytes);
+  }
+
+  // RMS, peak and a zero-crossing pitch estimate over `windows` equal slices. The estimator is the one the
+  // project already uses, and its limit is recorded: docs/22 §3.1.1 shows a zero-crossing estimate that could
+  // not see a known octave change, which is why `akseq_snapshot` reports the register instead.
+  void analyzeAudio(const RenderedAudio& audio, int windows, std::string* out) const {
+    const int n = std::clamp(windows, 1, 64);
+    std::string o = "{\"sample_rate\":" + std::to_string(audio.sampleRate);
+    o += ",\"frames\":" + std::to_string(audio.frames);
+    o += ",\"windows\":[";
+    for (int i = 0; i < n; ++i) {
+      const std::size_t from = audio.frames * static_cast<std::size_t>(i) / static_cast<std::size_t>(n);
+      const std::size_t to = audio.frames * static_cast<std::size_t>(i + 1) / static_cast<std::size_t>(n);
+      double sum = 0.0;
+      int peak = 0;
+      std::size_t crossings = 0;
+      bool positive = false;
+      for (std::size_t f = from; f < to; ++f) {
+        const double left = audio.interleaved[f * 2];
+        const double right = audio.interleaved[f * 2 + 1];
+        sum += (left * left + right * right) * 0.5;
+        peak = std::max(peak, std::abs(audio.interleaved[f * 2]));
+        const bool nowPositive = left > 0.0;
+        if (f > from && nowPositive != positive) ++crossings;
+        positive = nowPositive;
+      }
+      const std::size_t count = to > from ? to - from : 1;
+      const double rms = std::sqrt(sum / static_cast<double>(count));
+      o += "{";
+      o += "\"index\":" + std::to_string(i) + ",";
+      o += "\"from_seconds\":" +
+           std::to_string(static_cast<double>(from) / static_cast<double>(audio.sampleRate)) + ",";
+      o += "\"to_seconds\":" +
+           std::to_string(static_cast<double>(to) / static_cast<double>(audio.sampleRate)) + ",";
+      o += "\"rms\":" + std::to_string(rms) + ",";
+      o += "\"peak\":" + std::to_string(peak) + ",";
+      o += "\"silent\":";
+      o += peak == 0 ? "true" : "false";
+      o += ",";
+      o += "\"pitch_hz_by_zero_crossing\":" +
+           std::to_string(crossings > 0 ? static_cast<double>(crossings) * audio.sampleRate /
+                                              (2.0 * static_cast<double>(count))
+                                        : 0.0);
+      o += "}";
+      if (i + 1 != n) o += ",";
+    }
+    o += "]}";
+    *out = o;
+  }
+
+  bool invokeRender(const std::string& args, std::string* out, std::string* error) {
+    double from = 0.0;
+    double to = 0.0;
+    std::string path;
+    if (!argNum2(args, "from_seconds", &from) || !argNum2(args, "to_seconds", &to)) {
+      *error = "give from_seconds and to_seconds";
+      return false;
+    }
+    if (!argStr2(args, "path", &path)) {
+      std::error_code ec;
+      const std::filesystem::path dir = outputDir("render");
+      std::filesystem::create_directories(dir, ec);
+      std::filesystem::create_directories(dir, ec);
+      if (ec) {
+        *error = "cannot create the render directory " + dir.string() + ": " + ec.message();
+        return false;
+      }
+      path = (dir / ("render-" + std::to_string(QDateTime::currentMSecsSinceEpoch()) + ".wav")).string();
+    }
+    RenderedAudio audio;
+    if (!renderWindow(w_->seq_, loadedImage(), from, to, &audio, error)) return false;
+    writeWav(path, audio, error);
+    if (!error->empty()) return false;
+    std::string analysis;
+    double windows = 8.0;
+    // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
+    (void)argNum2(args, "windows", &windows);
+    analyzeAudio(audio, static_cast<int>(windows), &analysis);
+    std::string o = "{\"path\":\"" + jsonEscapeLocal(path) + "\",";
+    o += "\"frames\":" + std::to_string(audio.frames) + ",";
+    o += "\"sample_rate\":" + std::to_string(audio.sampleRate) + ",";
+    o += "\"analysis\":" + analysis;
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // THE METHOD THAT SETTLED SLUR-VS-LEGATO BY HAND, GENERALIZED. Apply byte patches to a copy of the image,
+  // render both sides, and report the structured difference: the first frame at which the CUE STREAMS diverge,
+  // per-kind cue count deltas, and the audio difference. The cue divergence is the finding that matters: if
+  // the two renders differ in audio but not in cues, the change was below the cue layer.
+  bool invokeAbRender(const std::string& args, std::string* out, std::string* error) {
+    std::vector<std::pair<std::size_t, std::vector<std::uint8_t>>> patches;
+    // `patches` is an array of objects; a full parse here would be a second parser, so the shapes accepted are
+    // spelled out in the tool description and a malformed entry is refused rather than skipped.
+    const std::string marker = "\"offset\":";
+    std::size_t at = 0;
+    while ((at = args.find(marker, at)) != std::string::npos) {
+      std::size_t offset = 0;
+      {
+        const char* start = args.c_str() + at + marker.size();
+        char* end = nullptr;
+        offset = static_cast<std::size_t>(std::strtoull(start, &end, 10));
+        if (end == start) {
+          *error = "every patch needs an integer 'offset'";
+          return false;
+        }
+      }
+      const std::size_t bytesAt = args.find("\"bytes\":", at);
+      if (bytesAt == std::string::npos) {
+        *error = "every patch needs a 'bytes' array";
+        return false;
+      }
+      const std::size_t open = args.find('[', bytesAt);
+      const std::size_t close = args.find(']', open);
+      if (open == std::string::npos || close == std::string::npos) {
+        *error = "a patch's 'bytes' must be an array of numbers";
+        return false;
+      }
+      std::vector<std::uint8_t> bytes;
+      std::string digits;
+      for (std::size_t i = open + 1; i < close; ++i) {
+        const char c = args[i];
+        if (c >= '0' && c <= '9') {
+          digits += c;
+        } else if (!digits.empty()) {
+          bytes.push_back(static_cast<std::uint8_t>(std::atoi(digits.c_str())));
+          digits.clear();
+        }
+      }
+      if (!digits.empty()) bytes.push_back(static_cast<std::uint8_t>(std::atoi(digits.c_str())));
+      patches.emplace_back(offset, std::move(bytes));
+      at = close;
+    }
+    if (patches.empty()) {
+      *error = "give 'patches': at least one {offset, bytes} to apply to a COPY of the image";
+      return false;
+    }
+    double from = 0.0;
+    double to = 2.0;
+    // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
+    (void)argNum2(args, "from_seconds", &from);
+    // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
+    (void)argNum2(args, "to_seconds", &to);
+
+    std::vector<std::uint8_t> patched = loadedImage();
+    std::size_t applied = 0;
+    for (const auto& [offset, bytes] : patches) {
+      if (offset + bytes.size() > patched.size()) {
+        *error = "patch at offset " + std::to_string(offset) + " runs past the end of the image (" +
+                 std::to_string(patched.size()) + " bytes)";
+        return false;
+      }
+      for (std::size_t i = 0; i < bytes.size(); ++i) patched[offset + i] = bytes[i];
+      applied += bytes.size();
+    }
+
+    // THE CUE STREAMS FIRST, because a cue difference is what a caller can act on and it costs a fraction of
+    // a render. Each side is its own Player with its own trace, so the comparison is like for like.
+    struct Side {
+      std::vector<akseq::play::Player::CueRecord> cues;
+      std::uint64_t total = 0;
+    };
+    const auto traceSide = [&](const std::vector<std::uint8_t>& image, Side* side) {
+      akseq::play::PlayerOptions options;
+      options.sampleRate = 44100;
+      options.loop = false;
+      options.image = image;
+      if (auto bank = akseq::play::AkaoBank::find(image)) {
+        options.bank = std::make_shared<const akseq::play::AkaoBank>(std::move(*bank));
+      }
+      akseq::play::Player player(w_->seq_, options);
+      player.startCueTrace();
+      const std::size_t frames = static_cast<std::size_t>(to * options.sampleRate);
+      std::vector<std::int16_t> discard(frames * 2, 0);
+      player.render(discard.data(), frames);
+      side->total = player.cueTraceSeq();
+      side->cues.assign(akseq::play::Player::kCueTraceMaxRead, {});
+      std::uint64_t next = 0;
+      std::uint64_t skipped = 0;
+      const std::size_t got = player.peekCues(0, side->cues.data(), side->cues.size(), &next, &skipped);
+      side->cues.resize(got);
+    };
+    Side original;
+    Side changed;
+    traceSide(loadedImage(), &original);
+    traceSide(patched, &changed);
+
+    std::size_t firstDivergence = std::min(original.cues.size(), changed.cues.size());
+    for (std::size_t i = 0; i < std::min(original.cues.size(), changed.cues.size()); ++i) {
+      const auto& a = original.cues[i];
+      const auto& b = changed.cues[i];
+      if (a.frame != b.frame || a.kind != b.kind || a.track != b.track || a.a != b.a || a.b != b.b) {
+        firstDivergence = i;
+        break;
+      }
+    }
+    // Per-kind count deltas, which is the shape of the difference rather than one example of it.
+    int before[32] = {};
+    int after[32] = {};
+    for (const auto& r : original.cues) ++before[r.kind < 32 ? r.kind : 31];
+    for (const auto& r : changed.cues) ++after[r.kind < 32 ? r.kind : 31];
+    std::string deltas = "[";
+    bool first = true;
+    for (int k = 0; k < 32; ++k) {
+      if (before[k] == after[k] && before[k] == 0) continue;
+      if (!first) deltas += ",";
+      first = false;
+      deltas += "{\"kind\":\"" + std::string(akseq::play::cueKindName(static_cast<std::uint8_t>(k))) +
+                "\",\"before\":" + std::to_string(before[k]) + ",\"after\":" + std::to_string(after[k]) +
+                "}";
+    }
+    deltas += "]";
+
+    RenderedAudio a;
+    RenderedAudio b;
+    if (!renderWindow(w_->seq_, loadedImage(), from, to, &a, error)) return false;
+    if (!renderWindow(w_->seq_, patched, from, to, &b, error)) return false;
+    std::size_t audioFirstDiff = std::min(a.interleaved.size(), b.interleaved.size());
+    for (std::size_t i = 0; i < std::min(a.interleaved.size(), b.interleaved.size()); ++i) {
+      if (a.interleaved[i] != b.interleaved[i]) {
+        audioFirstDiff = i;
+        break;
+      }
+    }
+
+    std::string o = "{";
+    o += "\"bytes_applied\":" + std::to_string(applied) + ",";
+    o += "\"patches\":" + std::to_string(patches.size()) + ",";
+    o += "\"original_cues\":" + std::to_string(original.total) + ",";
+    o += "\"changed_cues\":" + std::to_string(changed.total) + ",";
+    o += "\"first_cue_divergence\":" + std::to_string(firstDivergence) + ",";
+    o += "\"cue_streams_identical\":";
+    o += (original.total == changed.total && firstDivergence == original.cues.size()) ? "true" : "false";
+    o += ",\"cue_kind_deltas\":" + deltas + ",";
+    o += "\"first_audio_difference_frame\":" +
+         std::to_string(audioFirstDiff == std::min(a.interleaved.size(), b.interleaved.size()) ? -1
+                                                                                              : static_cast<long long>(audioFirstDiff / 2));
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_analyze: a WAV on disk, or the loaded song's own timeline --------------------------------
+  bool invokeAnalyze(const std::string& args, std::string* out, std::string* error) {
+    double windows = 8.0;
+    // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
+    (void)argNum2(args, "windows", &windows);
+    std::string path;
+    if (argStr2(args, "path", &path)) {
+      std::ifstream in(path, std::ios::binary);
+      if (!in) {
+        *error = "cannot read " + path;
+        return false;
+      }
+      std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                      std::istreambuf_iterator<char>());
+      if (bytes.size() < 44 || std::memcmp(bytes.data(), "RIFF", 4) != 0) {
+        *error = path + " is not a RIFF/WAVE file";
+        return false;
+      }
+      std::uint16_t channels = 2;
+      std::uint32_t rate = 44100;
+      std::uint16_t bits = 16;
+      std::memcpy(&channels, bytes.data() + 22, 2);
+      std::memcpy(&rate, bytes.data() + 24, 4);
+      std::memcpy(&bits, bytes.data() + 34, 2);
+      // THE `data` CHUNK IS FOUND, not assumed at 44: a writer may put extra chunks before it, and assuming
+      // the offset would read metadata as audio.
+      std::size_t dataAt = 0;
+      std::uint32_t dataLen = 0;
+      for (std::size_t i = 12; i + 8 <= bytes.size();) {
+        const bool isData = std::memcmp(bytes.data() + i, "data", 4) == 0;
+        std::uint32_t chunkLen = 0;
+        std::memcpy(&chunkLen, bytes.data() + i + 4, 4);
+        if (isData) {
+          dataAt = i + 8;
+          dataLen = chunkLen;
+          break;
+        }
+        i += 8 + chunkLen + (chunkLen % 2);
+      }
+      if (dataAt == 0 || bits != 16) {
+        *error = "only 16-bit PCM WAV is supported (and the file must carry a data chunk)";
+        return false;
+      }
+      RenderedAudio audio;
+      audio.sampleRate = rate;
+      const std::size_t samples = std::min<std::size_t>(dataLen / 2, bytes.size() - dataAt) / 2;
+      audio.frames = samples;
+      audio.interleaved.resize(samples * 2, 0);
+      std::memcpy(audio.interleaved.data(), bytes.data() + dataAt, samples * 2 * sizeof(std::int16_t));
+      if (channels == 1) {
+        for (std::size_t f = 0; f < samples; ++f) audio.interleaved[f * 2 + 1] = audio.interleaved[f * 2];
+      }
+      std::string analysis;
+      analyzeAudio(audio, static_cast<int>(windows), &analysis);
+      std::string o = "{\"source\":\"" + jsonEscapeLocal(path) + "\",\"channels\":" +
+                      std::to_string(channels) + ",\"analysis\":" + analysis + "}";
+      *out = o;
+      return true;
+    }
+    double from = 0.0;
+    double to = 2.0;
+    // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
+    (void)argNum2(args, "from_seconds", &from);
+    // AN OPTIONAL ARGUMENT: absent keeps the default just above, so the answer is deliberately unused.
+    (void)argNum2(args, "to_seconds", &to);
+    RenderedAudio audio;
+    if (!renderWindow(w_->seq_, loadedImage(), from, to, &audio, error)) return false;
+    std::string analysis;
+    analyzeAudio(audio, static_cast<int>(windows), &analysis);
+    std::string o = "{\"source\":\"the loaded song\",\"analysis\":" + analysis + "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_oracle_trace: the REAL driver's own key-ons, from tools\psf_trace.ps1 -------------------
+  bool invokeOracleTrace(const std::string& args, std::string* out, std::string* error) {
+    std::string path;
+    if (!argStr2(args, "path", &path)) {
+      *error = "give 'path': the .minipsf/.psf to trace";
+      return false;
+    }
+    if (!std::filesystem::exists(path)) {
+      *error = "no such file: " + path;
+      return false;
+    }
+    // THE TOOL'S OWN REFUSAL IS CARRIED THROUGH, including for a format it cannot trace. It cannot trace a NES
+    // or SNES import at all — there is no repeatable hardware trace for those (docs/20 §20.11) — so this says
+    // so rather than returning an empty success.
+    //
+    // THE EXTENSION IS PARSED FROM THE PATH, not searched for in it. The first version compared
+    // `path.compare(path.size() - 7, 7, ".minipsf")`, which is correct only while the length guard happens to
+    // line up and reads as a range check nobody can verify at a glance; the extension is now extracted and
+    // lower-cased once.
+    std::string extension;
+    if (const std::size_t dot = path.find_last_of('.'); dot != std::string::npos) {
+      extension = path.substr(dot);
+      for (char& c : extension) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (extension != ".psf" && extension != ".minipsf") {
+      *error = "akseq_oracle_trace wraps tools/psf_trace.ps1, which traces PS1 PSF files only. '" + path +
+               "' has extension '" + (extension.empty() ? std::string("(none)") : extension) +
+               "', and there is NO repeatable hardware trace for NES or SNES imports (docs/20 §20.11). "
+               "Refusing rather than returning an empty summary.";
+      return false;
+    }
+    const std::filesystem::path script = repoRoot() / "tools" / "psf_trace.ps1";
+
+    const std::filesystem::path outDir = outputDir("trace");
+    std::error_code ec;
+    std::filesystem::create_directories(outDir, ec);
+    const std::filesystem::path jsonl = outDir / "oracle.jsonl";
+    const QString command = QStringLiteral("pwsh -NoProfile -File \"%1\" -Psf \"%2\" -Out \"%3\"")
+                                .arg(QString::fromStdString(script.string()),
+                                     QString::fromStdString(path),
+                                     QString::fromStdString(jsonl.string()));
+    QProcess process;
+    process.start(command);
+    if (!process.waitForFinished(180000)) {
+      process.kill();
+      *error = "the oracle trace did not finish within 180 s";
+      return false;
+    }
+    const QString stdoutText = QString::fromUtf8(process.readAllStandardOutput());
+    const QString stderrText = QString::fromUtf8(process.readAllStandardError());
+    const int code = process.exitCode();
+    if (code != 0) {
+      *error = "tools/psf_trace.ps1 exited " + std::to_string(code) + ": " +
+               stderrText.trimmed().toStdString();
+      return false;
+    }
+    std::string o = "{";
+    o += "\"path\":\"" + jsonEscapeLocal(path) + "\",";
+    o += "\"jsonl\":\"" + jsonEscapeLocal(jsonl.string()) + "\",";
+    o += "\"exit_code\":" + std::to_string(code) + ",";
+    o += "\"summary\":\"" + jsonEscapeLocal(stdoutText.right(4000).trimmed().toStdString()) + "\"";
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- akseq_run_gate: one named ctest gate, bounded ------------------------------------------------
+  bool invokeRunGate(const std::string& args, std::string* out, std::string* error) {
+    std::string name;
+    if (!argStr2(args, "name", &name)) {
+      *error = "give 'name': the ctest test name, e.g. gate_mcp_transport";
+      return false;
+    }
+    // AN ALLOW-LIST, because a tool that can run any process is not a debug seam. Only `gate_*` names are
+    // accepted, so this cannot be turned into an arbitrary command runner.
+    if (name.rfind("gate_", 0) != 0) {
+      *error = "'" + name + "' is not a gate: only names beginning with 'gate_' are accepted, so this tool "
+                             "cannot run arbitrary commands";
+      return false;
+    }
+    const std::filesystem::path ctest =
+        "C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/"
+        "CMake/CMake/bin/ctest.exe";
+    if (!std::filesystem::exists(ctest)) {
+      *error = "ctest was not found at " + ctest.string() +
+               "; pass the gate by running the test binary directly";
+      return false;
+    }
+    QProcess process;
+    // THE TREE THE GATE LIVES IN, LOOKED FOR RATHER THAN NAMED. `build-mcp` is a verification tree this round
+    // created, and hard-coding it would make this tool answer "no test project" on the canonical `build-ui`.
+    // A directory holding a `CTestTestfile.cmake` is a ctest tree; the first that exists wins.
+    std::filesystem::path ctestDir;
+    for (const char* candidate : {"build-ui", "build-mcp", "build-release", "build-verify-release"}) {
+      if (std::filesystem::exists(repoRoot() / candidate / "CTestTestfile.cmake")) {
+        ctestDir = repoRoot() / candidate;
+        break;
+      }
+    }
+    if (ctestDir.empty()) {
+      *error = "no ctest tree found under " + repoRoot().string() +
+               " (looked for build-ui, build-mcp, build-release, build-verify-release)";
+      return false;
+    }
+    process.setWorkingDirectory(QString::fromStdString(ctestDir.string()));
+    process.start(QString::fromStdString(ctest.string()),
+                  {QStringLiteral("-R"), QString::fromStdString("^" + name + "$"),
+                   QStringLiteral("--output-on-failure")});
+    if (!process.waitForFinished(300000)) {
+      process.kill();
+      *error = "the gate did not finish within 300 s";
+      return false;
+    }
+    const QString text = QString::fromUtf8(process.readAllStandardOutput());
+    const int code = process.exitCode();
+    std::string o = "{";
+    o += "\"name\":\"" + jsonEscapeLocal(name) + "\",";
+    o += "\"passed\":";
+    o += code == 0 ? "true" : "false";
+    o += ",\"exit_code\":" + std::to_string(code) + ",";
+    o += "\"output\":\"" + jsonEscapeLocal(text.right(4000).toStdString()) + "\"";
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  // ---- helpers for the input tools ------------------------------------------------------------------
+
+  // A DIGEST OF THE STATE THE UI TOOLS ARE EXPECTED TO CHANGE, so "what changed" is a fact rather than a
+  // claim. Not a full state dump: selection, tab, rail, scroll and the transport are what a click or a key
+  // move, and comparing more would make every event look like it changed something.
+  [[nodiscard]] std::string stateDigest() const {
+    std::string d;
+    d += std::to_string(w_->selectedTrack());
+    d += "|" + std::to_string(w_->railIndex_);
+    d += "|" + std::to_string(w_->mainStack_ != nullptr ? w_->mainStack_->currentIndex() : -1);
+    d += "|" + std::to_string(w_->playback_.displayTick());
+    d += "|" + std::to_string(w_->scaleForCheck());
+    d += "|";
+    d += w_->undo_.canUndo() ? "dirty" : "clean";
+    d += "|" + std::to_string(w_->selectedEditTrack_);
+    d += "|" + std::to_string(static_cast<long long>(w_->selectedEditIndex_));
+    // (A MOUSE-POSITION TERM USED TO BE FOLDED IN HERE.) It recorded where the CURSOR was, which this seam
+    // never moves, so it could not distinguish a click that worked from one that did not — and it cost a
+    // global coordinate map on every event. Removed rather than kept as a term that measured nothing.
+    return d;
+  }
+
+  std::string clickResult(const std::string& objectName, const QPoint& at, const std::string& before) const {
+    std::string o = "{";
+    o += "\"ok\":true,\"object\":\"" + jsonEscapeLocal(objectName) + "\",";
+    o += "\"point\":[" + std::to_string(at.x()) + "," + std::to_string(at.y()) + "],";
+    o += "\"changed\":" + std::string(before != stateDigest() ? "true" : "false") + ",";
+    o += "\"status\":\"" + jsonEscapeLocal(w_->statusBar() != nullptr
+                                               ? w_->statusBar()->currentMessage().toStdString()
+                                               : std::string()) + "\",";
+    o += "\"selected_track\":" + std::to_string(w_->selectedTrack());
+    o += "}";
+    return o;
+  }
+
+  // The key names an LLM is likely to send, mapped to Qt. Letters and digits are handled by rule so the table
+  // stays about the keys that need one.
+  [[nodiscard]] static bool keyFromName(const std::string& key, int* qtKey) {
+    static const struct {
+      const char* name;
+      int key;
+    } kTable[] = {
+        {"left", Qt::Key_Left},     {"right", Qt::Key_Right},   {"up", Qt::Key_Up},
+        {"down", Qt::Key_Down},     {"enter", Qt::Key_Return},  {"return", Qt::Key_Return},
+        {"esc", Qt::Key_Escape},    {"escape", Qt::Key_Escape},{"space", Qt::Key_Space},
+        {"tab", Qt::Key_Tab},       {"backspace", Qt::Key_Backspace},
+        {"delete", Qt::Key_Delete}, {"home", Qt::Key_Home},     {"end", Qt::Key_End},
+        {"pageup", Qt::Key_PageUp}, {"pagedown", Qt::Key_PageDown},
+    };
+    for (const auto& entry : kTable) {
+      if (key == entry.name) {
+        *qtKey = entry.key;
+        return true;
+      }
+    }
+    if (key.size() == 1) {
+      const char c = key[0];
+      if (c >= 'a' && c <= 'z') {
+        *qtKey = Qt::Key_A + (c - 'a');
+        return true;
+      }
+      if (c >= 'A' && c <= 'Z') {
+        *qtKey = Qt::Key_A + (c - 'A');
+        return true;
+      }
+      if (c >= '0' && c <= '9') {
+        *qtKey = Qt::Key_0 + (c - '0');
+        return true;
+      }
+    }
+    if (key.size() >= 2 && (key[0] == 'f' || key[0] == 'F')) {
+      const int n = std::atoi(key.c_str() + 1);
+      if (n >= 1 && n <= 12) {
+        *qtKey = Qt::Key_F1 + (n - 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // WHERE THE CHECKOUT IS, found rather than assumed. The application's working directory is wherever the
+  // user launched it (a check runs it from `build-mcp`, a shortcut runs it from wherever), so a repo-relative
+  // path built from `current_path()` is wrong for at least one of them. MEASURED: `akseq_oracle_trace` looked
+  // for `C:\AI_Work\tools\psf_trace.ps1`, because ctest's working directory is `build-mcp` and the code took
+  // its parent. This walks UP from the running executable looking for a marker only the checkout has.
+  [[nodiscard]] std::filesystem::path repoRoot() const {
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::absolute(QCoreApplication::applicationDirPath().toStdString(), ec);
+    for (int depth = 0; depth < 8 && !dir.empty(); ++depth) {
+      if (std::filesystem::exists(dir / "AGENTS.md", ec) && std::filesystem::exists(dir / "tools", ec)) {
+        return dir;
+      }
+      const std::filesystem::path parent = dir.parent_path();
+      if (parent == dir) break;
+      dir = parent;
+    }
+    return std::filesystem::current_path(ec);  // the honest fallback: say where we looked, do not guess
+  }
+
+  // A writable output directory for the tools that produce files. Beside the checkout, for the reason the
+  // screenshots record: `%TEMP%` refused to be created on this machine.
+  [[nodiscard]] std::filesystem::path outputDir(const char* leaf) const {
+    std::error_code ec;
+    const std::filesystem::path dir = repoRoot() / "scratch" / "mcp" / leaf;
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+  }
+
+  // THE IMAGE THE LOADED SONG WAS DECODED FROM. `MainWindow::flattened_` is the editor's copy and is EMPTY
+  // for a song that was merely opened — MEASURED, not assumed, and it is why `akseq_render` first returned
+  // silence and `akseq_ab_render` reported "the image is 0 bytes". Rather than reading the private member and
+  // hoping, this asks the file the shell actually opened, through the same two psfinfo calls the analysis
+  // wrappers use, so the render's bank and the fingerprint's image hash are the same bytes.
+  [[nodiscard]] std::vector<std::uint8_t> loadedImage() const {
+    if (!w_->flattened_.empty()) return w_->flattened_;
+    std::vector<std::uint8_t> image;
+    std::uint32_t vma = 0;
+    std::string ignored;
+    const std::string path = w_->songPath_.toStdString();
+    if (!path.empty() && flattenFile(path, &image, &vma, &ignored)) return image;
+    return {};
+  }
+
   // Flatten a PSF to the image a player would build. The SAME two calls `psfinfo` makes, so a hash or a
   // coverage figure produced here is comparable with one produced there.
   bool flattenFile(const std::string& path, std::vector<std::uint8_t>* image, std::uint32_t* vma,
-                   std::string* error) {
+                   std::string* error) const {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) {
       *error = "no such file: " + path;

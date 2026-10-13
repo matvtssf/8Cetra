@@ -211,13 +211,13 @@ def check_transport(exe: Path, song: str) -> None:
 
         # ---- a refusal is a reason, not an empty success ----
         try:
-            client.call("akseq_track", track=9999)
+            client.call("akseq_track", {"track": 9999})
             check("an out-of-range track is refused", False, "the call succeeded")
         except McpError as exc:
             check("an out-of-range track is refused with a reason", "track" in str(exc).lower(),
                   str(exc))
         try:
-            client.call("akseq_nonexistent_tool")
+            client.call("akseq_nonexistent_tool", {})
             check("an unknown tool is refused", False, "the call succeeded")
         except McpError:
             check("an unknown tool is refused", True)
@@ -239,7 +239,7 @@ def check_agreement(exe: Path, song: str) -> None:
     port = free_port()
     process, client, _ = spawn(exe, ["--exit-after", "60000"], port)
     try:
-        mcp = client.call("akseq_decode", path=song)
+        mcp = client.call("akseq_decode", {"path": song})
         proc = subprocess.run([str(psfinfo), "--disasm", song, "1000000"], capture_output=True, text=True,
                               cwd=str(REPO))
         text = proc.stdout
@@ -271,12 +271,12 @@ def check_agreement(exe: Path, song: str) -> None:
         # what the wrappers are checked against here.
         check("psfinfo --coverage ran for reference", raw.returncode in (0, 1),
               f"exit {raw.returncode}")
-        dig = client.call("akseq_digest", path=song)
+        dig = client.call("akseq_digest", {"path": song})
         check("akseq_digest returns a digest", len(dig.get("decode_digest", "")) == 64,
               str(dig.get("decode_digest"))[:16])
-        rt = client.call("akseq_roundtrip", path=song)
+        rt = client.call("akseq_roundtrip", {"path": song})
         check("akseq_roundtrip reports a byte-exact verdict", "byte_exact" in rt, json.dumps(rt)[:160])
-        bank = client.call("akseq_bank", path=song)
+        bank = client.call("akseq_bank", {"path": song})
         check("akseq_bank reports articulations", bank.get("articulations", 0) > 0,
               str(bank.get("articulations")))
     finally:

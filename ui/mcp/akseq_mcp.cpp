@@ -757,6 +757,64 @@ const ToolDef kToolsP2[] = {
   return false;
 }
 
+// PUT A PARSED ARGUMENT OBJECT BACK INTO A STRING, for the seam's `invoke` door.
+//
+// The server parses the request JSON once (so a malformed request is rejected with a code rather than a
+// half-read key), and the P2 seam tools take their optional parameters as one object. Writing that object back
+// out is a few lines and keeps ONE parser in the process: the alternative — a second hand-written reader on
+// the shell side for every tool's arguments — is a second thing to get wrong, which is exactly what the
+// per-tool typed virtuals were avoided to prevent.
+void serializeJsonValue(std::string& out, const Json& value) {
+  switch (value.type) {
+    case Json::Type::Null: out += "null"; return;
+    case Json::Type::Bool: out += value.boolean ? "true" : "false"; return;
+    case Json::Type::Number: {
+      char buf[40];
+      // Integers print without a decimal point, so `offset: 16` reaches the seam as 16 and not as 16.000000 —
+      // the seam's reader uses strtoull for offsets, and it stops at the '.'.
+      if (value.number == static_cast<double>(static_cast<long long>(value.number))) {
+        std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(value.number));
+      } else {
+        std::snprintf(buf, sizeof(buf), "%.17g", value.number);
+      }
+      out += buf;
+      return;
+    }
+    case Json::Type::String:
+      out += '"';
+      jsonEscape(out, value.str);
+      out += '"';
+      return;
+    case Json::Type::Array: {
+      out += '[';
+      for (std::size_t i = 0; i < value.items.size(); ++i) {
+        if (i != 0) out += ',';
+        serializeJsonValue(out, value.items[i]);
+      }
+      out += ']';
+      return;
+    }
+    case Json::Type::Object: {
+      out += '{';
+      for (std::size_t i = 0; i < value.fields.size(); ++i) {
+        if (i != 0) out += ',';
+        out += '"';
+        jsonEscape(out, value.fields[i].first);
+        out += "\":";
+        serializeJsonValue(out, value.fields[i].second);
+      }
+      out += '}';
+      return;
+    }
+  }
+}
+
+std::string serializeJson(const Json& value) {
+  std::string out;
+  serializeJsonValue(out, value);
+  return out;
+}
+
 // ============================================================================
 // §4  the job queue — the one hop from the transport thread to the GUI thread
 // ============================================================================
@@ -1456,12 +1514,17 @@ void runJob(Job& job) {
     return;
   }
   if (isP2Tool(job.tool)) {
-    // A P2 tool is LISTED and REFUSED BY NAME. Its description says what it will do; this says it is not
-    // implemented in this build, which is a different and more honest answer than an empty success.
-    job.ok = false;
-    job.error = std::string("'") + job.tool +
-                "' is declared but not implemented in this build (phase "
-                "1 ships the P1 surface; see docs/47 §6)";
+    // A P2 TOOL IS SPECIALISED AND HAS MANY OPTIONAL PARAMETERS, so it goes through the seam's single
+    // `invoke` door rather than a typed virtual per tool (see `DebugSeam::invoke` for why). The seam answers
+    // false with a SENTENCE for a name it does not implement, so a tool listed in `tools/list` and not built
+    // is a named refusal rather than an empty success — which was this branch's whole content before the P2
+    // tools landed, and is still what an unimplemented one gets.
+    const std::string name = job.tool;
+    const bool ok = g_seam->invoke(name, serializeJson(job.args), &job.body, &job.error);
+    job.ok = ok;
+    if (!ok && job.error.empty()) {
+      job.error = "'" + name + "' failed without a reason (this is a defect)";
+    }
     return;
   }
   const std::string name = job.tool;
@@ -1612,8 +1675,11 @@ std::string handleRpcDocument(const std::string& body) {
                                 std::string("{\"error\":\"unknown tool '") + job->tool + "'\"}", true));
   }
   // The analysis wrappers decode and hash whole files, so they get their own deadline. A caller reading
-  // the tool description knows which tools are slow.
-  if (!def->gui || std::string(def->name).rfind("akseq_decode", 0) == 0 ||
+  // the tool description knows which tools are slow. The P2 tools get it too: a render, an oracle trace and a
+  // bounded gate run are all seconds-long by nature, and a 5 s deadline would refuse work that is progressing
+  // — MEASURED as `akseq_ui_click` timing out, because one slow window render in the same run held the GUI
+  // thread past the deadline for every other queued job.
+  if (!def->gui || isP2Tool(job->tool) || std::string(def->name).rfind("akseq_decode", 0) == 0 ||
       std::string(def->name).rfind("akseq_coverage", 0) == 0 ||
       std::string(def->name).rfind("akseq_roundtrip", 0) == 0 ||
       std::string(def->name).rfind("akseq_bank", 0) == 0 ||
