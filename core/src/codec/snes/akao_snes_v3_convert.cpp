@@ -259,6 +259,36 @@ double ff5BpmForTempoOperand(int operand) noexcept {
   // from a reported 184 to a reported 46 -- and its notes still land every TWELVE ticks, which is 325 ms,
   // which IS the cartridge's own grid. The reported BPM is an artefact of where a beat is placed; the tick
   // rate is what the ear hears, and that is what now matches.
+  // ---- WHAT THE DIVISION IS VERIFIED FOR, AND WHAT IT IS NOT ------------------------------------------
+  //
+  // THE FOUR IS VERIFIED AT ONE POINT, AGAINST THE CARTRIDGE. Song 3 "Hurry! Hurry!" carries operand 170;
+  // the cartridge's note onsets land on a 20-frame grid (332.8 ms) and ours on twelve ticks, and with the
+  // division applied the twelve-tick grid comes out at 325.3 ms. That is the measurement the constant rests
+  // on, and it is pinned by a guard in `tests/ff5_rom.cpp` that fails if the division is removed.
+  //
+  // WHAT IT IS NOT: THE LAW'S SHAPE ACROSS THE OPERAND RANGE IS STILL UNVERIFIED, and the corrected law
+  // makes that visible rather than hiding it. The corpus reaches operand 18 at one end ("Royal Palace") and
+  // 250 at the other ("Piano Lesson 4"), and a law LINEAR in the operand predicts:
+  //
+  //     operand  18 ->  4.88 BPM ->  3.91 ticks/s -> 3072 ms between notes
+  //     operand 170 -> 46.12 BPM -> 36.89 ticks/s ->  325 ms between notes
+  //     operand 250 -> 67.82 BPM -> 54.25 ticks/s ->  221 ms between notes
+  //
+  // THREE SECONDS BETWEEN NOTES IS NOT MUSIC. So either the low operands are not tempos at all, or the law is
+  // not linear in the operand -- and this file does not know which, which is why it says so here instead of
+  // leaving a plausible-looking table to be quoted onward.
+  //
+  // ONE THING THAT MAKES THE SECOND EXPLANATION LIKELY, and it is worth recording because it is checkable:
+  // every song whose tempo comes from the SONG STATE (`dp $7D`) rather than from an `$F3` event is at the low
+  // end -- "Hurry! Hurry!" at 170 is one of the few high ones -- while the `$F3` events cluster higher. `dp
+  // $7D` is whatever the game last wrote there, and the reader already refuses operands 0 and 1 on the grounds
+  // that they are the driver's reset value rather than a tempo. An operand of 18 may be the same kind of
+  // thing: a value the game left in a byte that is usually a tempo, in a song that never asked for one.
+  //
+  // SETTLING IT NEEDS THE CARTRIDGE, and it is a small measurement: one LOW-operand song's true note rate.
+  // The instrument for it is written -- sample the driver's SEQUENCE POSITION over time and divide by
+  // bytes-per-tick -- and it needs a Mesen running that song rather than song 3.
+  //
   constexpr double kTimerOverflowsPerTick = 4.0;
   return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency) * kTimerOverflowsPerTick) *
          (static_cast<double>(operand) / 256.0);
