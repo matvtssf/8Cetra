@@ -6849,9 +6849,30 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     // THE SOURCE COLUMN AUDITIONS THE FF5 SAMPLES THEMSELVES. Built from the snapshot's own ARAM, which
     // is where the bank module reads them from — see its note on why the ROM base does not apply to the
     // sample region.
+    //
+    // THAT SENTENCE WAS ABOVE CODE THAT DID NOT DO IT. The block set `ff7Bank` (the TARGET) and `image`, and
+    // left `ff4Bank` -- the SOURCE slot, named for FF4 because FF4 came first -- at its default of NULL.
+    // `ImportPreviewBanks` documents null as "fall back to the other column's bank", so the INPUT column
+    // borrowed the FF7 bank and auditioned the row's raw id in it: FF5 slot 33 is FF7 program 33, which is
+    // "trombone"; slot 36 is FF7's "horn"; slot 40 is "snare". The user, verbatim: *"'clav' plays ff7's
+    // trombone, chh plays ff7's horn, conga plays ff7's 'snare'"*. The comment was true of the intent and
+    // false of the code.
+    //
+    // THE SAME CALL THE IMPORT MAKES, deliberately: `akaoSnesBankForImport` with the driver id this song
+    // resolved to, so the sample a row auditions is the sample that row will PLAY. Two builders would be two
+    // chances to disagree about which recording a row is.
     akseq::ui::ImportPreviewBanks preview;
     preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "FF5 import step");
     preview.image = flattened_;
+    {
+      std::string previewBankDetail;
+      const std::string previewTitle(song.title);
+      preview.ff4Bank = akseq::play::akaoSnesBankForImport("ff5", romBytes_, bytes,
+                                                           previewTitle.c_str(), &previewBankDetail);
+      if (preview.ff4Bank == nullptr && qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+        std::fprintf(stderr, "names: FF5 preview source bank NOT built: %s\n", previewBankDetail.c_str());
+      }
+    }
     InstrumentMappingDialog mapDlg(theme_, ids, ff5Names, {}, instrumentModel_, this, {}, preview);
     mapDlg.setPlayback(&playback_);
     if (mapDlg.exec() != QDialog::Accepted) {
