@@ -278,12 +278,20 @@ double ff5BpmForTempoOperand(int operand) noexcept {
   // not linear in the operand -- and this file does not know which, which is why it says so here instead of
   // leaving a plausible-looking table to be quoted onward.
   //
-  // ONE THING THAT MAKES THE SECOND EXPLANATION LIKELY, and it is worth recording because it is checkable:
-  // every song whose tempo comes from the SONG STATE (`dp $7D`) rather than from an `$F3` event is at the low
-  // end -- "Hurry! Hurry!" at 170 is one of the few high ones -- while the `$F3` events cluster higher. `dp
-  // $7D` is whatever the game last wrote there, and the reader already refuses operands 0 and 1 on the grounds
-  // that they are the driver's reset value rather than a tempo. An operand of 18 may be the same kind of
-  // thing: a value the game left in a byte that is usually a tempo, in a song that never asked for one.
+  // AND ONE HYPOTHESIS I WROTE HERE AND THEN MEASURED, WHICH WAS BACKWARDS. I claimed that the songs taking
+  // their tempo from the SONG STATE sat at the low end, which would have made the absurd ones stale bytes
+  // rather than tempos. THE DATA SAYS THE OPPOSITE:
+  //
+  //     tempo from `dp $7D` (the song state): 47 songs, operands 75..170   -- narrow, all high
+  //     tempo from an `$F3` event           : 19 songs, operands 18..250   -- the FULL range
+  //
+  // So the state byte lives in a tight high band -- which is what a tempo looks like -- and the EXTREMES come
+  // from `$F3`, the explicit in-stream tempo command. "Royal Palace" is at 18 and "Piano Lesson 4" at 250, and
+  // BOTH ARE $F3 SONGS: those operands are deliberate, not leftovers.
+  //
+  // WHICH MAKES THE OTHER EXPLANATION THE LIKELY ONE, and it is a real finding rather than a shrug: IF THE LOW
+  // OPERANDS ARE DELIBERATE TEMPOS, THEN A LAW LINEAR IN THE OPERAND CANNOT BE RIGHT, because it turns a
+  // deliberately-set tempo into four seconds per note. The SHAPE of the law is wrong, not just its scale.
   //
   // SETTLING IT NEEDS THE CARTRIDGE, and it is a small measurement: one LOW-operand song's true note rate.
   // The instrument for it is written -- sample the driver's SEQUENCE POSITION over time and divide by
