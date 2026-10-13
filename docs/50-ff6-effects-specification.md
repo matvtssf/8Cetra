@@ -724,26 +724,98 @@ coefficients can be named.
 
 ---
 
-## 10. Effects the user listed, and the honest status of each
+## 10. The per-song effect census — what the soundtrack actually uses
+
+**[V] Measured across all 77 ROM songs** (task-5; `scratch/ff6/rom_song_table.json` carries a per-site tick
+offset and operand list for every `$C8`/`$C9`/`$CB`/`$CD`/`$D2`/`$E4`/`$E6` occurrence). Four songs could
+not be decoded to a terminator, so their counts are **lower bounds** and are marked.
+
+| effect | command(s) | occurrences | songs |
+|---|---|---|---|
+| **Slur** | `$E4` / `$E5` | **5,242 / 4,173** | **45 / 42** |
+| Legato | `$E6` / `$E7` | 881 / 438 | 17 / 12 |
+| **Vibrato** | `$C9` / `$CA` | **1,493 / 373** | **61 / 11** |
+| **Tremolo** | `$CB` / `$CC` | 142 / 125 | 6 / 1 |
+| **Pitch slide (portamento)** | `$C8` | **1,853** | **15** |
+| Pan slide | `$CD` / `$CE` | 31 / 9 | 6 / 1 |
+| **Pitch modulation** | `$D2` / `$D3` | **43 / 26** | **10 / 4** |
+| Noise | `$CF` / `$D0` / `$D1` | 28 / 11 / 8 | 4 / 4 / 1 |
+| Echo | `$D4` / `$D5` | 2,944 / 1,292 | 76 / 53 |
+| Echo volume / feedback / FIR | `$F2` / `$F7` / `$F8` | 80 / 81 / 80 | 77 / 77 / 77 |
+| Master volume | `$F4` | 38 | 38 |
+| One-time duration | `$E8` | 83 | 12 |
+| Volume / fade | `$C4` / `$C5` | 29,170 / 2,364 | 77 / 45 |
+| Pan / fade | `$C6` / `$C7` | 10,070 / 785 | 77 / 9 |
+| ADSR | `$DD` / `$DF` / `$E0` | 1,787 / 19 / 2,779 | 36 / 3 / 36 |
+| Tempo / fade | `$F0` / `$F1` | 642 / 19 | 77 / 8 |
+
+**Never used anywhere in the 77 songs: `$D9` TransposeAbs, `$DE` AdsrDR, `$E1` AdsrDefault, `$E9`/`$EA`
+JumpToSfx, `$F3` PanFade, `$FA` ZeroCpuCounter.** Six commands the format defines and the music never
+issues — which is a useful signal for the converter: they do not need a mapping to be *correct*, only to be
+*supported*.
+
+**The headlines, for the three effects the user asked about specifically:**
+
+* **Slur is everywhere** — 9,415 occurrences across 45 of 77 songs. The heaviest users are
+  `119 The Serpent Trench` (936 on / 936 off), `303 The Fierce Battle` (694 / 667), `211 Setzer` (497 / 94),
+  `205 Slam Shuffle` (222 / 0) and `117 Wild West`. **32 songs use none.**
+* **Portamento is rare and concentrated** — 1,853 occurrences in 15 songs, and `205 Slam Shuffle` alone
+  holds 871 of them (track 2 from tick 792, one `$C8` every 48 ticks out to tick 45,144, operands
+  `[8, 3]`). `307 Searching for Friends` (306) and `203 Techno de Chocobo` (177) are the next largest.
+* **Pitch modulation is rare and real** — 69 total, in 10 songs, led by `205 Slam Shuffle` (10, track 7
+  every 4,848 ticks) and `303 The Fierce Battle` (9, track 1 every 3,408 ticks). **So the user's "I know
+  it's there" is right, and the earlier live finding that `216 uh` never sets PMON is not a contradiction:
+  a different song does.**
+
+### 10.1 `216 uh` does NOT use pitch slides — the user's recollection, checked and refuted
+
+**[V] The user's brief said the "what" song (*216 uh*) uses portamento for bass slides. It does not.**
+`216 uh` is ROM header `0x098E16` with 8 tracks, and all 8 decode cleanly to loop-backs. Its **complete**
+command set is:
+
+```
+Volume, Pan, VolumeFade, EchoOff, Octave, OctaveUp, OctaveDown, ProgChange,
+AdsrSR, LoopStart, LoopEnd, Tempo, EchoVolume, MasterVolume, LoopBreak, Goto,
+EchoFeedbackFade, EchoFirFade
+```
+
+**Zero `$C8` PitchSlide, zero `$D2` PitchMod, zero `$C9` Vibrato, zero `$E4` Slur**, on all eight tracks.
+
+**What the user is probably hearing, stated as a hypothesis with two candidates:**
+
+1. **`$C5 VolumeFade` on the bass tracks.** This is the only continuous modulation `216 uh` issues on those
+   voices, and a volume ramp on a low sustained note can read as a slide.
+2. **A DSP-side or CPU-side effect set outside the sequence.** The live trace confirms the possibility: the
+   song's `PITCH` registers *do* oscillate (voice 0: 180 distinct values, 203 direction reversals), so
+   something is moving pitch — but nothing in the sequence commands it, and PMON/NON/ECON all read `0` for
+   the whole 2,289-frame capture. **`[?]` The oscillating `PITCH` with no commanding `$C9`/`$C8` is a real
+   open question**, and it is the strongest argument for one more live measurement.
+
+> **This is the honest form of the answer.** The bass lines in `216 uh` do not slide in the sequence data,
+> and saying so is more useful than mapping a `$C8` that is not there. The song that does slide is
+> `205 Slam Shuffle`. **If the user means a different song, the census now has the list** — 15 songs, with
+> per-site tick offsets in the JSON — so the question can be re-aimed at a named song in one step.
+
+## 11. Effects the user listed, and the honest status of each
 
 | the user's list | status | where |
 |---|---|---|
-| **Expression** | **No `$C4`-style expression event exists in FF6's V4 tail.** VGMTrans maps `addExpression` (`EVENT_VOLUME_ALT`) for FM/CT/RS3/GH/BSGAME only, and **not** for `AKAOSNES_V4_FF6`, whose `$F4` is `MasterVolume`. `[V]` | §9.1; docs/49 §4 |
-| **Expression fades** | **Follows from the above: if there is no expression event for FF6, there is no expression fade either.** The closest are `$C5 VolumeFade` (per-voice volume) and `$F3 EchoVolumeFade`. `[C]` | §9.1 |
-| **Vibrato** | **Yes.** `$C9` on / `$CA` off, `(delay, rate, depth)`, rate law derived: `f = 9.22 / (rate + 1)` Hz. `[D]` + `[?]` on the constant | §2 |
-| **Tremolo** | **Yes.** `$CB` on / `$CC` off, identical arithmetic to vibrato, its own state block. `[D]` | §3 |
-| **Portamento** | **Yes.** `$C8 (length, semitones)`; a per-note ramp accumulated into the pitch addend. No "off" command in V4. `[D]` | §5 |
-| **Slurs** | **Yes, and more than FF5 had.** `$E4`/`$E5` slur plus `$E6`/`$E7` legato; a key-on suppression on the note path. `[D]` | §6 |
-| **Pitch modulation** | **Yes, the hardware PMON.** `$D2`/`$D3` set a per-group bitmap at `$89`, kept disjoint from noise by construction. Not used in *216 uh* (`[M]`: 0 frames). `[D]`+`[M]` | §8 |
+| **Expression** | **No `$C4`-style expression event exists in FF6's V4 tail.** VGMTrans maps `addExpression` (`EVENT_VOLUME_ALT`) for FM/CT/RS3/GH/BSGAME only, and **not** for `AKAOSNES_V4_FF6`, whose `$F4` is `MasterVolume`. `[V]` | §9; docs/49 §4 |
+| **Expression fades** | **Follows from the above: if there is no expression event for FF6, there is no expression fade either.** The closest are `$C5 VolumeFade` (per-voice volume) and `$F3 PanFade`. `[C]` | §9 |
+| **Vibrato** | **Yes.** `$C9` on / `$CA` off, `(delay, rate, depth)`, rate law derived: `f = 9.22 / (rate + 1)` Hz. Used in **61 of 77 songs**. `[D]` + `[?]` on the constant | §2, §10 |
+| **Tremolo** | **Yes.** `$CB` on / `$CC` off, identical arithmetic to vibrato, its own state block. **6 songs.** `[D]` | §3, §10 |
+| **Portamento** | **Yes.** `$C8 (length, semitones)`; a per-note ramp accumulated into the pitch addend. No "off" command in V4. **1,853 occurrences in 15 songs — and NOT in `216 uh`** (§10.1). `[D]`+`[V]` | §5, §10 |
+| **Slurs** | **Yes, and more than FF5 had.** `$E4`/`$E5` slur plus `$E6`/`$E7` legato; slur suppresses the **key-on**, the tie suppresses the **key-off**. **9,415 occurrences in 45 of 77 songs.** `[D]`+`[V]` | §6, §10 |
+| **Pitch modulation** | **Yes, the hardware PMON.** `$D2`/`$D3` set a per-group bitmap at `$89`, kept disjoint from noise by construction. **69 occurrences in 10 songs.** Not used in *216 uh* (`[M]`: 0 frames) — but a different song does. `[D]`+`[M]`+`[V]` | §8, §10 |
 | **Echo / reverb** | **Yes, per-voice, with 82 measured FIR vectors in one song.** Six commands plus master volume. `[M]` | §9 |
-| **Pan slide** | **Yes.** `$CD`/`$CE`, `(speed, targetPan)` — a mirrored ramp, **not** a free-running LFO. `[D]` | §4 |
-| **Volume / pan fades** | **Yes.** `$C5 VolumeFade`, `$C7 PanFade`, `$F1 TempoFade`, `$F3 EchoVolumeFade`, `$F7`/`$F8` echo fades. `[V]` | docs/49 §4 |
-| **Noise** | **Yes.** `$CF NoiseFreq (a & $1F)`, `$D0` on, `$D1` off, with its own `$88` bitmap. `[D]` | §8 |
-| **ADSR vs GAIN** | **ADSR only — GAIN is never used.** `[V]`+`[M]` | §11 |
+| **Pan slide** | **Yes.** `$CD`/`$CE`, `(speed, targetPan)` — a mirrored ramp, **not** a free-running LFO. **6 songs.** `[D]` | §4, §10 |
+| **Volume / pan fades** | **Yes.** `$C5 VolumeFade`, `$C7 PanFade`, `$F1 TempoFade`, `$F3 PanFade`, `$F7`/`$F8` echo fades. `[V]` | docs/49 §4 |
+| **Noise** | **Yes.** `$CF NoiseFreq (a & $1F)`, `$D0` on, `$D1` off, with its own `$88` bitmap. **4 songs.** `[D]` | §8, §10 |
+| **ADSR vs GAIN** | **ADSR only — GAIN is never used.** `[V]`+`[M]` | §12 |
 
 ---
 
-## 11. ADSR versus GAIN — the user's question, answered
+## 12. ADSR versus GAIN — the user's question, answered
 
 > *"I believe they used mostly ADSR for volume changes in the instruments in this but it would be
 > interesting to see if they used GAIN envelope."*
@@ -799,7 +871,7 @@ are the `$DD`–`$E1` ADSR parameter writes.
 
 ---
 
-## 12. Conversion and mapping rules (for the mapping modal's convert button)
+## 13. Conversion and mapping rules (for the mapping modal's convert button)
 
 **Status: nothing here is implemented.** These are the rules the measurements imply, written so the
 implementation round has a specification rather than a guess. Every rule states what it loses.
@@ -876,15 +948,17 @@ glide. *Loss:* a target that glides within one note will produce a different ges
 
 ---
 
-## 13. Open questions, ranked by what they block
+## 14. Open questions, ranked by what they block
 
 | # | question | blocks | what would close it |
 |---|---|---|---|
 | 1 | **Is `f = 9.2166 / (rate + 1)` right?** | every vibrato/tremolo conversion | capture a voice's `PITCH` register for a known `rate` with the note stream known, and measure the oscillation period in frames |
-| 2 | **The cents-per-depth-unit law** | depth conversion | the same capture, at two depths |
-| 3 | **The FIR preset table's address** and the meaning of `$F8`'s filter index | the echo templates | search the driver for the index → eight-tap lookup, or watch which bytes change when `$F8` fires |
-| 4 | **Does a slur suppress the key-off too?** | the slur model | read the note-off path against `$5B`/`$5C`, or trace one slurred note's `KOFF` |
+| 2 | **Why does `216 uh`'s `PITCH` oscillate when the sequence issues no `$C8`/`$C9`/`$D2`?** (`[M]`: 180 distinct values and 203 reversals on voice 0, with PMON/NON/ECON all 0 for the whole capture) | the "impression of a slide" the user reported, and possibly an effect path not yet found | a longer capture watching ARAM alongside the DSP registers, to see which driver state moves |
+| 3 | **The cents-per-depth-unit law** | depth conversion | the same capture as (1), at two depths |
+| 4 | **The FIR preset table's address** and the meaning of `$F8`'s filter index | the echo templates | search the driver for the index → eight-tap lookup, or watch which bytes change when `$F8` fires |
 | 5 | **VGMTrans says `dur = len - 2` and `dur = len` when slurred; the driver says slur is a key-on gate** | the whole duration model | re-derive the `- 2` from FF6's driver |
-| 6 | **The PMON source/destination pairing** | `$D2` conversion | a song that uses it, traced |
-| 7 | **Which of `$4C`/`$4D` is echo left** | the echo templates | the mirror table, or one live `$F2` write |
-| 8 | **Why `$E5`/`$E7` point at a `ret`** | slur intent | a song that uses them, traced |
+| 6 | **The PMON source/destination pairing** | `$D2` conversion | a song that uses it — `205 Slam Shuffle` or `303 The Fierce Battle` — traced live |
+| 7 | **Does the pan slide run to completion or reverse?** (task-3 reports the slide ALU reverses the step on expiry) | `$CD` conversion | one live capture of a `$CD` site |
+| 8 | **Which of `dp $4C`/`dp $4D` is echo left** | the echo templates | the mirror table, or one live `$F2` write |
+| 9 | **Why `$E5`/`$E7` point at a `ret`** | slur intent | a song that uses them, traced — they are issued 4,173 and 438 times, so the driver *does* dispatch them |
+

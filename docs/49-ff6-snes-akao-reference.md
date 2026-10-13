@@ -232,11 +232,27 @@ own init path rather than by a command. It is not a NOP.
 0B0C  bd          mov sp,x
 ```
 
-> **A distinction the two "init" routines make necessary.** There are **two** sequences of bytes in the
-> driver that look like an init: ARAM `$0AC3` (above, ROM `0x050FD3`) and ARAM `$0FD3` (ROM `0x0514E3`).
-> They are **not** the same routine and they are not duplicates: `$0FD3` is a four-byte stub
-> (`6f c4 c0 dd`), and it is what commands `$E5` and `$E7` dispatch to. Comparing only their first 16
-> bytes makes them look identical. **The one that copies the song is `$0AC3`.**
+> **Three corrections from the song census that belong in the driver model, each byte-measured.**
+>
+> 1. **Song data is NOT in the driver's ROM window.** `ROM = ARAM + 0x050510` holds for the *driver image
+>    only*. Songs live in separate windows: for a snapshot, the 36-byte image at ARAM `$1C24` occurs in the
+>    ROM exactly once at `S`, and `S − D` is `0x08FFDC` or `0x07FFDC`, so the window base is `0x090000` or
+>    `0x080000` and **the header is at `W + D − 0x24`**. `D` (the word at ARAM `$1C00`) is the *track
+>    region* address, **not** the header address. Worked example, `216 uh`: header ROM `0x098E16`, `D =
+>    $8E3A`, `E = $90B6`, and track data at ROM `0x098E3A` equals ARAM `$1C24`.
+> 2. **`$E5`/`$E7` are the stubs** (above) — the routine at ROM `0x0514E3` is a single `6f`. The
+>    relocation routine quoted in §3 begins at **ARAM `$0AD5`** (ROM `0x050FE5`); its first two instructions
+>    (`e5 00 1c / c4 00`) are at `$0AD3`–`$0AD4`.
+> 3. **The dispatch entry is `$05B7`** (the first instruction is `asl a`); `$05B5` is the `sbc a,#$C4` that
+>    precedes it. Both readings name the same instruction pair — this document quotes from `$05B5` to show
+>    the index base.
+>
+> **And one caution on `$D6`.** The census calls `$D6` "a relative pitch offset (the same `$F600+x` cell
+> `$D7`/`$D8` step)". The cell is right; **"relative" is not.** `$040E`–`$0415` reads that cell, multiplies
+> it by **`#$0c` (12)**, and adds the note index — so the value is an **octave number**, and `$D6` sets it
+> absolutely while `$D7`/`$D8` step it by ±1. VGMTrans' names stand, but the census's gloss does not, and it
+> is worth stating because a converter that treats `$F600+x` as a semitone offset will be a factor of 12
+> out.
 
 So the V4 header format is exactly what VGMTrans' `parseHeader` describes, with FF6's own code as the
 witness:
@@ -816,17 +832,57 @@ False"*. Neither table is in the driver's static ROM image, which is why §2.3 a
 
 ## 11. The ROM-only song table
 
-**Status: in progress (task-5 of this round).** The method is fixed and the anchors are proved:
+**Complete, and cross-checked against the oracle in both directions** (task-5;
+`scratch/ff6/E_songtable.md` and the machine-readable `scratch/ff6/rom_song_table.json`).
 
-1. scan the ROM for V4 headers (`+0x00` ROM base, `+0x02` end address, `+0x04..+0x13` eight track
-   pointers, all relocating into one contiguous region) — §3;
-2. cross-check every candidate against the snapshot oracle: each `.spc`'s ARAM `$1C00`/`$1C01` holds that
-   song's live ROM base, so the two sets must agree;
-3. assign the snapshot's name to the ROM address, and report the multi-part groups explicitly
-   (`101a/b/c`, `207a/b/c`, `209a–d`, `210a/b`, `314a–e`, `315a/b`);
-4. census every command per song.
+**[V] 84 header candidates were found by a ROM-only predicate; 77 were confirmed against the snapshot
+oracle, byte for byte.** The predicate, stated so it can be re-run:
 
-**SPC files are an oracle only and are never the import path.** The import reads the ROM.
+```
+scan the whole ROM one byte at a time (the header can sit at an ODD offset),
+for each window base W in {0x080000, 0x090000}:
+    D    = u16(H)                       ; the TRACK REGION address, not the header
+    E    = u16(H+2)
+    span = (E - D) mod 0x10000
+require  W + D - 0x24 == H               ; the header is 0x24 bytes before the track region
+require  span >= 0x10
+require  every track pointer t:  t == E (NULL)  or  (t - D) mod 0x10000 < span
+require  W + D + span <= 0x300000
+```
+
+**Four traps the census had to handle, all of which a naive scanner gets wrong:** the header can be at an
+**odd** offset (so the scan step must be 1); a pointer equal to `E` is **NULL** and must not be rejected;
+`E` can wrap the window (`105 Battle Theme` has `D = $FE69`, `E = $054B`); and the `(E - D)` arithmetic
+must be done **modulo `0x10000`**, because the relocation arithmetic in the driver wraps.
+
+**[V] The 7 unconfirmed candidates decode as valid V4 sequences but have no snapshot at all** — inferred
+unused or sound-effect data, and deliberately **not** counted among the 77.
+
+**[V] The snapshot set is 166 files → 86 distinct → 77 ROM songs.** 80 pairs are byte-identical (`ff6-xxx`
+against the named file). Two snapshots are not ROM songs: `999 Dancing Mad (Full)` is a composite of
+`314a`–`314e` (its 36-byte image has no ROM hit), and `ff6FierceBattle_test.spc` is a foreign driver.
+And **`314a`, `314b` and `314c` all resolve to ONE header, `0x095559`** — they are three snapshots of one
+ROM sequence, not three songs.
+
+**The multi-part groups are real songs with their own headers**, except that one case:
+
+| group | ROM headers |
+|---|---|
+| `101a/b/c` Opening Theme | `0x0983DD` / `0x08B49F` / `0x08C884` — three songs |
+| `207a/b/c` Overture | `0x096BC4` / `0x0970DC` / `0x0971CB` — three songs |
+| `209a–d` Wedding Waltz-Duel | `0x0905EB` / `0x097A08` / `0x097CED` / `0x097F7E` — four songs |
+| `210a/b` Grand Finale | `0x099761` / `0x08F474` — two songs |
+| `314a–e` Dancing Mad | `0x095559` / `0x095559` / `0x095559` / `0x09B9BB` / `0x09AEA1` — **three snapshots, one song, plus two more** |
+| `315a/b` Ending Theme | `0x09BAFB` / `0x09DF41` — two songs |
+
+**SPC files are an oracle only and are never the import path.** The import reads the ROM, and the ROM side
+is now complete: every one of the 77 songs has a header offset, a track region, an end address, a track
+count, and a full command histogram in the JSON.
+
+**Four songs could not be decoded to a terminator** and their per-song counts are **lower bounds**, stated
+rather than forced: `116 The Phantom Train` (0/8 tracks — all hit `$FC CpuControlledJump`),
+`314a Dancing Mad part 1` (0/8, same cause), `105 Battle Theme` (5/8), and `3.15 / 315b Ending Theme
+part 2` (6/8, unbalanced `LoopEnd`).
 
 ---
 
@@ -858,11 +914,14 @@ Recorded in the spirit of docs/44 §5A, because each one cost time in this round
 
 | # | question | what would close it |
 |---|---|---|
-| Q-1 | Does a slur suppress the **key-off** as well as the key-on? | read the note-off path against `$5B`/`$5C`, or trace one slurred note's KOFF |
-| Q-2 | Why do `$E5`/`$E7` point at the sequence-init routine? | a live trace of a song that uses them |
-| Q-3 | Is a tie at a non-zero duration index handled differently? (§5) | a decode census of tie durations, then a trace |
+| ~~Q-1~~ | ~~Does a slur suppress the key-off as well as the key-on?~~ **CLOSED** in §8.4: they are gates on different events — the tie latch `$0059`/`$005A` suppresses the **key-off** at `$034C`, the slur flags suppress the **key-on** at `$0465`. A slur does *not* hold a note past its own duration | — |
+| Q-2 | Why do `$E5`/`$E7` point at a four-byte `ret`? | a live trace of a song that uses them — and they are issued 4,173 and 438 times, so the driver does dispatch them |
+| Q-3 | Is a tie at a non-zero duration index handled differently? (§5, §8.1) | a decode census of tie durations, then a trace |
 | Q-4 | What is the second 60-byte table at ARAM `$1935`? | find its reader |
-| Q-5 | What is the data at ARAM `$1B00`? | compare against the DSP `DIR` page |
-| Q-6 | The exact fixed-point weighting of the two tuning addends (§7) | compare a computed pitch against a live PITCH register read |
-| Q-7 | The `$1A50`/`$1A70` tables' roles in the vibrato/tremolo stepper | read the per-tick LFO consumer |
+| Q-5 | What is the data at ARAM `$1B00`? | compare against the DSP `DIR` page (task-1: `DIR = $1B` in all 166 snapshots, 24 live entries) |
+| Q-6 | The exact fixed-point weighting of the two tuning addends (§7) | compare a computed pitch against a live `PITCH` register read |
+| Q-7 | ~~The `$1A50`/`$1A70` tables' roles in the vibrato/tremolo stepper~~ **partly** CLOSED: the two LFOs run off the divider at `$133C` and the accumulator at `$1366`, and the rate law is derived (docs/50 §2). The remaining part is the **depth** law | the same capture as docs/50 §14 item 1 |
 | Q-8 | Whether the tempo constant `125` is right for FF6 | compare a measured song duration against the computed BPM |
+| Q-9 | **Why does `216 uh`'s `PITCH` oscillate when its sequence issues no `$C8`/`$C9`/`$D2`?** (`[M]`: 180 distinct `PITCH` values and 203 reversals on voice 0; PMON/NON/ECON all zero) | a longer capture watching ARAM alongside the DSP registers, to see which driver state moves |
+| Q-10 | Why does the ROM's driver image start at `0x050710` rather than at a rounder base? | a CPU-side trace of the transfer, or the same two-sided argument applied to a second anchor |
+| Q-11 | The `$E9`/`$EA` SFX jump destination model | a song that uses them, traced — the 77-song census found **none** that does |
