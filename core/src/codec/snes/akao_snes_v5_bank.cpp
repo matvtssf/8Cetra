@@ -345,41 +345,36 @@ Ff5MappingSource buildFf5MappingSource(const SpcFile& spc, const Ff5Song& song) 
   Ff5MappingSource out;
   const std::vector<Ff5InstrumentSlot> slots = ff5InstrumentSlots(spc);
 
-  out.sourcePrograms = ff5SongProgramOperands(song);
+  // ---- THE ROWS ARE EVERY SAMPLE THE SONG HAS LOADED, NOT ONLY THE ONES THE WALK NAMES -----------------
+  //
+  // THE REPORTED DEFECT: "when I load an FF5 song from the ROM, I see incorrect or incomplete sample lists
+  // ... FF5 Battle theme only had 4 samples when I know it has more than that". This function used to build
+  // its rows from `ff5SongProgramOperands` alone -- the `$EA` operands the DECODER's walk reaches -- and
+  // docs/44 records at length that a large fraction of tracks STOP EARLY (96 tracks on an unresolved jump,
+  // 102 looping for ever, and the walk on some songs leaves its own track). So the row list was only as
+  // complete as the walk, and the walk is the part known to be incomplete.
+  //
+  // MEASURED over the 67 snapshots (scratch/ff5/tempo/probe_sample_coverage.cpp): every song LOADS 18 slots
+  // (8 resident + 10 of its own), while the decode names as few as ZERO of them. "The Battle" -- the song
+  // the user reported -- names 4 and loads 18. The modal therefore showed 4 rows for a song that sounds
+  // through 18 samples, and the 14 unlisted ones could not be mapped at all: they kept the FF7 default,
+  // which is the SAME symptom by a second route ("samples are still wrong").
+  //
+  // A ROW IS A PROMISE ABOUT WHAT WILL BE HEARD, and what will be heard is decided by the SAMPLE DIRECTORY
+  // -- the driver plays whatever slot the sequence names, and every loaded slot is a slot the song can
+  // name. So the rows are the loaded slots, unioned with the operands the walk did reach (which can name a
+  // slot the directory has since emptied, and must still be listable and honest about resolving nothing).
+  for (const Ff5InstrumentSlot& slot : slots) {
+    if (slot.tuningIsSentinel && slot.adsrIsSentinel) continue;  // nothing loaded here
+    if (slot.program < 0 || slot.program > 0xFF) continue;
+    out.sourcePrograms.push_back(static_cast<std::uint8_t>(slot.program));
+  }
+  // The walk's own operands are added WITHOUT being trusted to be the whole list.
+  bool usedFallback = false;  // kept for callers that ask "was the walk the only source?" -- it never is now
+  for (const std::uint8_t p : ff5SongProgramOperands(song)) out.sourcePrograms.push_back(p);
   std::sort(out.sourcePrograms.begin(), out.sourcePrograms.end());
   out.sourcePrograms.erase(std::unique(out.sourcePrograms.begin(), out.sourcePrograms.end()),
                            out.sourcePrograms.end());
-
-  // FALL BACK TO THE SONG'S LOADED SLOTS WHEN IT SELECTS NO PROGRAM AT ALL, or the modal cannot open.
-  //
-  // MEASURED, and it corrected an assumption of mine: "The Fierce Battle" yields ZERO $EA operands. I first
-  // read that as a decoder fault, because the song's region contains 15 bytes equal to $EA -- but those are
-  // OPERANDS that happen to have that value (the same song decodes 383 $A5 note events, whose operand is a
-  // program byte), not commands. The driver's dispatch table gives $EA a one-byte operand and its real job
-  // is to select a sample, so a song that never issues it genuinely selects no program, and the decoder is
-  // right to report none.
-  //
-  // THE DEFECT IS THEREFORE IN THE UI CONTRACT, not the decode: the import opens the mapping modal only
-  // when `sourcePrograms` is non-empty, so for such a song the modal NEVER APPEARS and the user cannot map
-  // anything. That is exactly the reported symptom -- "not triggering the map modal" -- and it would affect
-  // any song that leaves its instruments to the default.
-  //
-  // The fallback is the song's own loaded instrument slots, which is what its notes will actually sound
-  // through. A modal row is a promise about what will be heard, and these are the instruments the snapshot
-  // has loaded, so the list is honest rather than invented. It is recorded in `usedFallback` so a caller can
-  // tell a song that SELECTS its programs from one that does not, instead of the two looking identical.
-  bool usedFallback = false;
-  if (out.sourcePrograms.empty()) {
-    for (const Ff5InstrumentSlot& slot : slots) {
-      if (slot.tuningIsSentinel && slot.adsrIsSentinel) continue;  // nothing loaded here
-      if (slot.program < 0 || slot.program > 0xFF) continue;
-      out.sourcePrograms.push_back(static_cast<std::uint8_t>(slot.program));
-    }
-    std::sort(out.sourcePrograms.begin(), out.sourcePrograms.end());
-    out.sourcePrograms.erase(std::unique(out.sourcePrograms.begin(), out.sourcePrograms.end()),
-                             out.sourcePrograms.end());
-    usedFallback = !out.sourcePrograms.empty();
-  }
   out.usedFallback = usedFallback;
 
   // FILTER TO OPERANDS THAT NAME A REAL SLOT. This is DEFENSIVE: a modal must not list a program it
