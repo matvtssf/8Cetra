@@ -9,7 +9,10 @@
 //   * the `_lib` chain resolves, and the flattened image takes PC/SP from the deepest library
 //     with every overlay landing inside the library's address range
 //
-// Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped, never "pass").
+// Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped, never "pass"),
+//             4 `--disasm` output truncated by an explicit event cap (docs/20 20.10.1). Deliberately
+//             NOT 3: 3 already means "skipped, not failed" tool-wide, and overloading it would let a
+//             truncated dump be read as a skip - the very confusion 20.10.1 exists to remove.
 
 #include "akseq/psf/psf_file.h"
 #include "akseq/base/sha256.h"
@@ -402,6 +405,11 @@ std::string describeOperands(const akao::Event& e) {
   return buf;
 }
 
+// `--disasm` with no count passes this, so "no cap" cannot be confused with "cap of 0 events". The
+// default used to be 48, which printed 624 of the Prelude's 4535 events (13.8%), ended "... 1074 more"
+// and exited 0 - a partial dump that looked complete (docs/20 20.10.1).
+constexpr std::size_t kNoEventLimit = static_cast<std::size_t>(-1);
+
 // Load a MiniPSF, resolve its `_lib` chain, flatten the overlay, and decode the sequence.
 int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
   auto chain = loadChain(path);
@@ -452,6 +460,8 @@ int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
                 notesBeforeOctave);
   }
 
+  std::size_t cappedTracks = 0;
+  std::size_t cappedEvents = 0;
   for (std::size_t ti = 0; ti < seq.tracks.size(); ++ti) {
     const akao::Track& track = seq.tracks[ti];
     std::printf("\ntrack %2zu  offset +0x%-5X events %-5zu endTick %-6d %s", ti + 1, track.offset,
@@ -495,8 +505,21 @@ int disasm(const fs::path& path, std::size_t maxEventsPerTrack) {
       }
     }
     if (track.events.size() > shown) {
-      std::printf("    ... %zu more\n", track.events.size() - shown);
+      ++cappedTracks;
+      cappedEvents += track.events.size() - shown;
+      // Loud, because the old line ("... N more") was printed and then the tool returned 0, so a
+      // capped dump was indistinguishable from a complete one by anything but reading every line.
+      std::printf("    TRUNCATED   cap %zu, shown %zu, total %zu, hidden %zu\n", maxEventsPerTrack,
+                  shown, track.events.size(), track.events.size() - shown);
     }
+  }
+  if (cappedTracks != 0) {
+    std::printf(
+        "\nTRUNCATED: %zu of %zu track(s) capped at %zu event(s) per track; %zu event(s) not shown.\n"
+        "           Run `--disasm <file>` with NO count to dump every event, or `--disasm <file>"
+        " <count>` with a larger count.\n",
+        cappedTracks, seq.tracks.size(), maxEventsPerTrack, cappedEvents);
+    return 4;
   }
   return 0;
 }
@@ -1223,7 +1246,9 @@ void usage() {
       "\n"
       "INSPECT\n"
       "  psfinfo <file>                   header, PS-X EXE fields, tags, `_lib` chain, layout\n"
-      "  psfinfo --disasm <file>          decode the AKAO sequence and dump the event stream\n"
+      "  psfinfo --disasm <file> [cap]    decode the AKAO sequence and dump the event stream; with no\n"
+      "                                   `cap` every event is dumped. An explicit `cap` limits each\n"
+      "                                   track and, if it bites, prints TRUNCATED and exits 4\n"
       "  psfinfo --pianoroll <file> [out] write an SVG piano roll for one song\n"
       "  psfinfo --histogram <dir>        opcode census over the whole collection\n"
       "  psfinfo --gaps <file>            bytes the decoder never reaches\n"
@@ -1317,7 +1342,8 @@ void usage() {
       "\n"
       "  --verbose                        more detail, where a mode has any\n"
       "  --help                           this text\n\n"
-      "Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped)\n");
+      "Exit codes: 0 pass, 1 gate failure, 2 usage/IO error, 3 fixtures absent (skipped),\n"
+      "            4 --disasm truncated by an explicit event cap (see docs/20 20.10.1)\n");
 }
 
 }  // namespace
@@ -4517,7 +4543,8 @@ int main(int argc, char** argv) {
       std::printf("error: --disasm needs a file\n");
       return 2;
     }
-    const std::size_t maxEvents = (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : 48;
+    const std::size_t maxEvents =
+        (argc > 3) ? static_cast<std::size_t>(std::atoll(argv[3])) : kNoEventLimit;
     const int rc = disasm(fs::path(argv[2]), maxEvents);
     return rc;
   }
