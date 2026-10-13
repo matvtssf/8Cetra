@@ -76,7 +76,7 @@ void Playback::beginTail() {
   if (tailActive_.load(std::memory_order_relaxed)) return;  // already ringing
   // The playhead's frozen value for this ring-out, captured BEFORE anything clears `heldTick_`.
   tailHeldTick_ = heldTick_;
-  savedMuteMask_ = renderTarget_.player->mutedTracks();
+  savedMuteMask_ = mutedMask_;
   renderTarget_.player->setMutedTracks(~std::uint64_t{0});  // all 64: key-off everything, start nothing
   tailFramesLeft_.store(static_cast<std::int64_t>(kTailSeconds * kSampleRate),
                         std::memory_order_relaxed);
@@ -701,11 +701,16 @@ void Playback::startAudio() {
     status_ = "silent (no device backend)";
     return;
   }
-  akseq::audio::AudioOutputDesc desc;
-  desc.sampleRate = kSampleRate;
-  // The callback target holds BOTH the Playback (for the paused flag) and the Player (to render).
   renderTarget_.self = this;
   renderTarget_.player = player_.get();
+  if (output_->isRunning()) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "WASAPI %u Hz stereo", kSampleRate);
+    status_ = buf;
+    return;
+  }
+  akseq::audio::AudioOutputDesc desc;
+  desc.sampleRate = kSampleRate;
   if (!output_->start(desc, &renderThunk, &renderTarget_)) {
     status_ = "silent: " + output_->lastError();
     return;
@@ -763,6 +768,8 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
   options.reverbWetPercent = reverbWet_;
 
   player_ = std::make_unique<akseq::play::Player>(seq, options);
+  renderTarget_.self = this;
+  renderTarget_.player = player_.get();
   // NAMED FOR WHAT IS ACTUALLY PLAYING. `Player::bankName()` answers "FF7 sample bank" whenever it holds
   // any bank, and it cannot know about an override, so the replacement names itself here instead of
   // letting the transport claim the FF7 bank is playing when it is not.
@@ -829,6 +836,11 @@ bool Playback::load(const akseq::codec::akao::Sequence& seq, const std::vector<s
 
 void Playback::play() {
   if (player_ == nullptr) return;
+  if (output_ == nullptr || !output_->isRunning()) {
+    startAudio();
+  }
+  renderTarget_.self = this;
+  renderTarget_.player = player_.get();
   stopped_ = false;
   // A finished song restarts rather than sitting at its end doing nothing, which is what pressing play on
   // a stopped transport means. A PAUSED song must not: its cursor is exactly where the user left it, and
@@ -843,7 +855,7 @@ void Playback::play() {
   // the playing branch and the stale tail does not interleave with the new playback.
   tailActive_.store(false, std::memory_order_relaxed);
   tailFramesLeft_.store(0, std::memory_order_relaxed);
-  if (player_ != nullptr) player_->setMutedTracks(savedMuteMask_);
+  if (player_ != nullptr) player_->setMutedTracks(mutedMask_);
   // A pending stop rewind is cancelled by an explicit play: the user changed their mind, and honouring a
   // stale rewind would start the song from zero while the cursor says otherwise.
   if (pendingRewind_.exchange(false, std::memory_order_relaxed)) {

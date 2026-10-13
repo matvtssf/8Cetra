@@ -5999,7 +5999,14 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
             }
           }
           akseq::ui::ImportPreviewBanks preview;
-          preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "FF5 ROM map shot");
+          {
+            std::string previewBankDetail;
+            const std::string previewTitle(akseq::codec::snes::kFf5RomSongs[static_cast<std::size_t>(idx)].title);
+            preview.sourceBank = akseq::play::akaoSnesBankForImport("ff5", romBytes_, *image,
+                                                                   previewTitle.c_str(), &previewBankDetail);
+            preview.sourceBank = ff5BankWithNames(preview.sourceBank);
+          }
+          preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF5 ROM map shot");
           preview.image = flattened_;
           InstrumentMappingDialog* dlg = new InstrumentMappingDialog(
               theme_, ff5Ids, ff5LibraryNames, {}, instrumentModel_, this, {}, preview);
@@ -6071,11 +6078,11 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     // so the screenshot path cannot show a differently-wired modal.
     akseq::ui::ImportPreviewBanks preview;
     if (!romBytes_.empty()) {
-      preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
+      preview.sourceBank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
     }
     // THE PROJECT'S FF7 BANK, NEVER `playback_.sharedBank()`. See `lockedFf7ProjectBank`: the app-wide
     // bank is the last import's, so an NES import made the OUTPUT column audition NES voices here.
-    preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "screenshot path");
+    preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "screenshot path");
     preview.image = flattened_;
     InstrumentMappingDialog* mapDlg =
         new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
@@ -6862,14 +6869,15 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
     // resolved to, so the sample a row auditions is the sample that row will PLAY. Two builders would be two
     // chances to disagree about which recording a row is.
     akseq::ui::ImportPreviewBanks preview;
-    preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "FF5 import step");
+    preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF5 import step");
     preview.image = flattened_;
     {
       std::string previewBankDetail;
-      const std::string previewTitle(song.title);
-      preview.ff4Bank = akseq::play::akaoSnesBankForImport("ff5", romBytes_, bytes,
-                                                           previewTitle.c_str(), &previewBankDetail);
-      if (preview.ff4Bank == nullptr && qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+      const std::string previewTitle = songDisplayTitle_.empty() ? song.title : songDisplayTitle_;
+      preview.sourceBank = akseq::play::akaoSnesBankForImport("ff5", romBytes_, bytes,
+                                                             previewTitle.c_str(), &previewBankDetail);
+      preview.sourceBank = ff5BankWithNames(preview.sourceBank);
+      if (preview.sourceBank == nullptr && qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
         std::fprintf(stderr, "names: FF5 preview source bank NOT built: %s\n", previewBankDetail.c_str());
       }
     }
@@ -7143,9 +7151,9 @@ InstrumentMappingDialog* MainWindow::nesMapperDialog() {
       {akseq::codec::nes::NesVoiceKind::Kick, "kick", 0, 24},
   }};
   akseq::ui::ImportPreviewBanks preview;
-  preview.ff4Bank = akseq::codec::nes::buildNesBankForImport(
+  preview.sourceBank = akseq::codec::nes::buildNesBankForImport(
       akseq::codec::nes::buildNesBank(previewSpecs, 44100.0, 0x1000));
-  preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "nes import step");
+  preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "nes import step");
   preview.image = flattened_;
   // THE REVERB ROW'S STARTING PRESET, from the same per-driver entry the import itself uses (2, Studio
   // Medium, for FF7). A negative value means the driver has no entry, and the row is then not built at all.
@@ -7761,8 +7769,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         // are in the app at the time". The image goes with them because the FF4 drum kits are
         // sequence-overlay samples rather than bank ones.
         akseq::ui::ImportPreviewBanks preview;
-        preview.ff4Bank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
-        preview.ff7Bank = lockedFf7ProjectBank(flattened_, playback_, "import step");
+        preview.sourceBank = akseq::play::buildFf4BankForImport(romBytes_, {}, nullptr);
+        preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "import step");
         preview.image = flattened_;
         InstrumentMappingDialog mapDlg(theme_, snesEntry.sampleIds, snesNames, snesGm, instrumentModel_,
                                        this, snesKinds, preview);

@@ -245,9 +245,9 @@ class OpenChoiceDialog : public QDialog {
 // stop sound rather than being dead controls. That is not the FF4 sample, and a caller that holds the bank
 // should pass it.
 struct ImportPreviewBanks {
-  std::shared_ptr<const akseq::play::AkaoBank> ff4Bank;  // the INPUT column's samples
-  std::shared_ptr<const akseq::play::AkaoBank> ff7Bank;  // what the import will play through
-  std::vector<std::uint8_t> image;                       // the FF7 image, for the drum kits
+  std::shared_ptr<const akseq::play::AkaoBank> sourceBank;  // the INPUT column's samples (source game: FF1-3, FF4, FF5...)
+  std::shared_ptr<const akseq::play::AkaoBank> targetBank;  // what the import will play through (target project bank)
+  std::vector<std::uint8_t> image;                          // target image, for the drum kits
 };
 
 struct InstrumentMappingResult {

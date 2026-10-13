@@ -707,37 +707,25 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // `playAuditionFromBank` returned on its first line. The fallback keeps the button honest rather than
   // silently dead - if the caller gave us no target bank, the source is all there is to render, and
   // `targetIsSource_` says so.
-  targetBank_ = banks_.ff7Bank;
+  targetBank_ = banks_.targetBank;
   if (targetBank_ == nullptr) {
-    targetBank_ = banks_.ff4Bank;
+    targetBank_ = banks_.sourceBank;
     targetIsSource_ = targetBank_ != nullptr;
   }
 
   // EVERY INPUT ROW'S RESOLUTION, PRINTED AT CONSTRUCTION under the project's trace switch. No click needed:
   // "which bank does the INPUT button use, and what does it resolve to" is answerable the moment the modal
   // exists, and the answer for every row at once beats the answer for whichever button someone pressed.
-  //
-  // WHY THIS EXISTS. The user has reported three times that the input preview plays the wrong samples --
-  // "clav plays ff7's trombone, chh plays ff7's horn", then "strings is not playing the strings sample", then
-  // "the samples have not changed and are still the FF7 samples". The wiring has been traced and the DATA
-  // behind it verified against the cartridge (all 15 of "Hurry! Hurry!"'s slots are byte-identical to what the
-  // song loaded), so the only unknown left is which bank this column resolves -- and that has never been
-  // observable: `AKSEQ_MAP_PREVIEW_DEMO` runs only from `setPlayback` and has not fired once under the
-  // headless checks. This prints it from the same members `startPreview` reads.
-  //
-  // READING IT: `borrowed=1` or `bank=target(borrowed)` means the source bank is ABSENT and the column fell
-  // back to the FF7 bank -- the reported symptom exactly. `bank=ff4(source)` beside an FF5 name means the
-  // column resolves correctly and the report is about something else.
   if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
     for (const int id : usedSnesPrograms) {
       int program = id;
       const auto mapped = inputPrograms_.find(id);
       if (mapped != inputPrograms_.end()) program = mapped->second;
-      const bool inputBorrowed = banks_.ff4Bank == nullptr;
+      const bool inputBorrowed = banks_.sourceBank == nullptr;
       const std::shared_ptr<const akseq::play::AkaoBank>& inputBank =
-          inputBorrowed ? targetBank_ : banks_.ff4Bank;
+          inputBorrowed ? targetBank_ : banks_.sourceBank;
       std::fprintf(stderr, "map input row %-4d -> bank=%-18s borrowed=%d program=%-4d ", id,
-                   inputBorrowed ? "target(borrowed)" : "ff4(source)", inputBorrowed ? 1 : 0, program);
+                   inputBorrowed ? "target(borrowed)" : "source", inputBorrowed ? 1 : 0, program);
       if (inputBank == nullptr) {
         std::fprintf(stderr, "articulation=-  name='(no bank)'\n");
       } else {
@@ -746,6 +734,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
                      inputBank->articulationCount(), inputBank->nameForArticulation(art).c_str());
       }
     }
+    std::fflush(stderr);
   }
   // Whether the model handed in describes the TARGET bank (its articulation count matches) rather than the
   // source: a model built for the source carries the source's shape and names, which must not be used to
@@ -1303,10 +1292,10 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   // that number happens to map to there. So the input column, when it borrows the target bank, previews the
   // program the row is mapped TO - the only kind of number that bank can express - and the gated dump marks
   // the borrowing, so a reader is not told the FF4 bank answered when it did not.
-  const std::shared_ptr<const akseq::play::AkaoBank>& ownBank = output ? targetBank_ : banks_.ff4Bank;
+  const std::shared_ptr<const akseq::play::AkaoBank>& ownBank = output ? targetBank_ : banks_.sourceBank;
   const bool borrowed = ownBank == nullptr;
   const std::shared_ptr<const akseq::play::AkaoBank>& bank =
-      borrowed ? (output ? banks_.ff4Bank : targetBank_) : ownBank;
+      borrowed ? (output ? banks_.sourceBank : targetBank_) : ownBank;
 
   // WHICH PROGRAM. The output column previews what this row is ABOUT to become; a row left on the "no
   // suggestion" placeholder previews the converter's own default for that program, which is what will
@@ -1461,9 +1450,9 @@ void InstrumentMappingDialog::runPreviewDemo() {
     // WHICH BANK REALLY ANSWERED. `ff4` and `target` name the bank the COLUMN asked for; when its own was
     // absent the preview borrows the other one (see `startPreview`), and saying `ff4` for a slot the target
     // bank rendered would be exactly the mislabelling this dump exists to prevent.
-    const char* bankName = lastPreviewBorrowed_ ? (output ? "ff4(borrowed)" : "target(borrowed)")
+    const char* bankName = lastPreviewBorrowed_ ? (output ? "source(borrowed)" : "target(borrowed)")
                                                 : (output ? (targetIsSource_ ? "target(=source)" : "target")
-                                                          : "ff4");
+                                                          : "source");
     // THE ROW IS PRINTED BESIDE THE SOUND so the two can be checked against each other: an audition that
     // plays sample 7 while the row says "sample 4" is the cross-wire this project has been burned by, and
     // a bare peak cannot show it.
