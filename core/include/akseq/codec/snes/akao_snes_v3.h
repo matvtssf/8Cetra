@@ -355,10 +355,18 @@ struct Ff5SampleDirectoryEntry {
 };
 
 struct Ff5InstrumentTables {
-  // ARAM $1A00, 8 x u16, identical in all 68 fixtures (measured: the leading 16 bytes are
-  // constant, first differing byte $1A10). docs/44 §2.5 calls this range "varies" and §2.2's
-  // map implies constant; the bytes say CONSTANT, and this decoder says so.
-  std::vector<std::uint16_t> tuning;   // 8 entries
+  // ARAM $1A00, 8 x u16. MEASURED: the leading 16 bytes are identical in all 68 fixtures and the
+  // first differing byte is $1A10. docs/44 §2.5 calls this range "varies" and §2.2's map implies
+  // constant; the bytes say CONSTANT, and this decoder says so.
+  //
+  // AND THE NAME IS WRONG -- THESE ARE NOT PITCH RATIOS. For "The Battle" the eight values are $A0E0 seven times
+  // with one $0000, which read as a 12.4 rate would be 10.05 TIMES UNITY -- not a frequency at all. $A0E0 IS AN
+  // ARAM ADDRESS, and seven identical pointers plus one zero is the shape of a POINTER TABLE for eight resident
+  // samples, not a tuning table. THE REAL TUNING WAS MEASURED SEPARATELY: sampling the DSP's own pitch registers
+  // ($x2/$x3) while the song plays gives $1000 (unity) on SRCN 34, 37 and 39 and $0C00 on SRCN 35 and 38 --
+  // EXACTLY 0.75 of it, which is 2^(-5/12), A PERFECT FOURTH BELOW. So the cartridge's tuning is PER SAMPLE and
+  // it is not in this table. Kept as `tuning` only because callers reference it; treat the values as opaque.
+  std::vector<std::uint16_t> tuning;   // 8 entries, NOT pitch ratios -- see above
   // ARAM $1A80, 8 x 2 bytes. Measured: EIGHT IDENTICAL $FF/$E0 ENTRIES in every fixture -- a uniform default,
   // which is why it cannot be the source of the envelopes the DSP actually holds.
   std::vector<std::array<std::uint8_t, 2>> adsr;  // 8 entries
