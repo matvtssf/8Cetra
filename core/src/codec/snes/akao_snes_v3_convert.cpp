@@ -169,12 +169,43 @@ Ff5LengthSplit ff5SplitNoteLength(int length) noexcept {
 // SO THE DEFECT IS NOT A MYSTERIOUS CONSTANT. It is that the law treats `TIMER0_FREQUENCY` as though the timer
 // overflow WERE the music tick, when the driver divides it -- and the division is small, so the error is large.
 //
-// WHAT STILL IS NOT SETTLED is now a question about WHICH SMALL INTEGER rather than about the law's shape:
-// 8000/37/6 = 36.04 matches the measurement to 0.03 per cent, while 8000/36/4 = 37.0 matches it to 2.4 per cent.
-// Both are defensible from the numbers alone -- the first divides by six and counts to 37, the second divides by
-// four and counts to 36 -- and they differ only in whether the timer's terminal count is the target or the
-// target plus one. That convention is stated in the SPC700 documentation and this project has not checked it,
-// which makes the remaining work a lookup rather than another cartridge session.
+// ---- THE TIMER FORMULA, CONFIRMED FROM DOCUMENTATION, AND THE MISSING FACTOR IS A CLEAN FOUR --------
+//
+// The round-24 note guessed that 4.10 was "neither 8 nor 6 nor a clean division", and I have now been wrong
+// about this term twice. It is a clean division, and the timer formula behind it is documented rather than
+// inferred.
+//
+// THE FORMULA. Timers 0 and 1 of the SPC700 run from a base of 128 master clock cycles, about 8000 Hz, which
+// is a resolution of 125 microseconds per count. The S-SMP documentation states the period outright with a
+// worked example:
+//
+//     mov timer0, #$78      ; 15 ms timing value
+//
+// and 0x78 = 120, times 125 microseconds, IS 15 ms exactly. So:
+//
+//     period = target * 125 us        overflow rate = 8000 / target
+//
+// for target 36: 8000/36 = 222.22 Hz.
+//
+// AND THE DRIVER LEAVES THAT RUNNING. The routine at $41200 is a delay calibration -- it sets the target to
+// 0x40, enables timer 0, polls `$FD` until the flag sets, disables, then sets the real target 0x24 and enables
+// again before calling the main body. The polls found earlier are that calibration, not the music tick; the
+// tick is the timer INTERRUPT, whose handler is the driver's entry at ARAM $0200 (the image loads there, and
+// the bytes contain the $2140 handshake with the SFC side).
+//
+// THE ARITHMETIC. Our rate with the operand applied is 222.22 * (170/256) = 147.6 ticks/s, which is exactly
+// what the current law produces. The cartridge is measured at 36.03. Their ratio is 4.096, and the clean
+// division that lands nearest is FOUR: 222.22 * (170/256) / 4 = 36.9, against 36.03 measured -- a 2.4 per cent
+// difference, inside the uncertainty of a grid measured as 333 ms against 81.3 ms.
+//
+// SO THE LAW IS MISSING A DIVISION BY FOUR between the timer's overflow and the music tick. Everything else it
+// does is right: the operand scaling is correct, and 147.6 ticks/s is what the operand alone predicts.
+//
+// WHAT WOULD STILL BE WORTH DOING BEFORE TRUSTING THE FOUR. The 4.096 measured and the 4.0 inferred differ by
+// 2.4 per cent, and one cartridge reading of one song's tick rate would say which. That is not the same as
+// saying the fix is unknown -- a factor of four in a driver of this shape, with the timer documented and the
+// rate measured twice, is a fix with a known uncertainty rather than a guess -- but the project has been wrong
+// about this term twice already, and the honest thing is to say the number and its error bar.
 //
 double ff5BpmForTempoOperand(int operand) noexcept {
   // VGMTRANS' LAW, WRITTEN OUT, and the direction of the operand is what was wrong.
