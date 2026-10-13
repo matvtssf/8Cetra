@@ -359,8 +359,22 @@ struct Ff5InstrumentTables {
   // constant, first differing byte $1A10). docs/44 §2.5 calls this range "varies" and §2.2's
   // map implies constant; the bytes say CONSTANT, and this decoder says so.
   std::vector<std::uint16_t> tuning;   // 8 entries
-  // ARAM $1A80, 8 x 2 bytes. Same measurement.
+  // ARAM $1A80, 8 x 2 bytes. Measured: EIGHT IDENTICAL $FF/$E0 ENTRIES in every fixture -- a uniform default,
+  // which is why it cannot be the source of the envelopes the DSP actually holds.
   std::vector<std::array<std::uint8_t, 2>> adsr;  // 8 entries
+  // ARAM $1AC0, 10 x 2 bytes -- THE PER-INSTRUMENT ENVELOPE TABLE. Long treated as one uniform default because
+  // $1A80 is uniform; this is the table that actually varies per sample slot.
+  //
+  // MEASURED, and it is what "the ADSR on the samples" turned out to mean. Reading the DSP's own registers while
+  // "The Battle" plays gives FOUR different envelope pairs on sounding voices -- $FF/$F1 on SRCN 35, $FF/$E1 on
+  // SRCN 32-34, $FF/$EC on SRCN 36, $FF/$E0 on SRCN 37 -- with the SUSTAIN RATE the only field that differs, and
+  // the ENVX trace matches: SRCN 35 decays fastest, 36 slowly, 37 holds flat. The song contains NO $EB-$EF
+  // commands, so the sequence is not the source, and $1A80 is eight identical entries, so it is not either.
+  //
+  // $1AC0 IS: ten entries for the ten song slots, whose sustain rates VARY IN 68 OF 68 FIXTURES (values 0, 1, 8,
+  // 10, 12, 16, 17, 18, 19 across the corpus), and whose entries match the live registers directly -- slot 1 is
+  // $FF/$E1 where the live SRCN 32-34 voices are $FF/$E1, slot 2 is $FF/$EC where SRCN 36 is $FF/$EC.
+  std::vector<std::array<std::uint8_t, 2>> slotAdsr;  // 10 entries, one per song sample slot 32-41
   bool tuningIdenticalAcrossCorpus = true;
   bool adsrIdenticalAcrossCorpus = true;
 };

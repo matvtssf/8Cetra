@@ -702,6 +702,24 @@ Ff5InstrumentTables readFf5InstrumentTables(const SpcFile& spc) {
     const std::uint32_t a = 0x1A80u + 2u * static_cast<std::uint32_t>(i);
     t.adsr.push_back({spc.aram[a], spc.aram[a + 1]});
   }
+  // ARAM $1AC0, 10 x 2 bytes -- THE PER-INSTRUMENT ENVELOPE TABLE, and the one the driver actually uses.
+  //
+  // $1A80 IS A UNIFORM DEFAULT AND $1AC0 IS THE REAL TABLE. That distinction is measured, not inferred:
+  //   * $1A80 holds EIGHT IDENTICAL $FF/$E0 entries in every fixture, so it cannot produce the four different
+  //     envelope pairs the DSP holds while "The Battle" plays;
+  //   * $1AC0 holds TEN entries -- one per song sample slot -- whose SUSTAIN RATES VARY IN 68 OF 68 FIXTURES
+  //     (0, 1, 8, 10, 12, 16, 17, 18, 19 across the corpus), and whose entries match the live registers
+  //     directly: slot 1 is $FF/$E1 where the live SRCN 32-34 voices are $FF/$E1, slot 2 is $FF/$EC where
+  //     SRCN 36 is $FF/$EC.
+  // The song contains NO $EB-$EF commands, so the sequence is not the source of those envelopes either.
+  //
+  // The earlier code read only $1A80 and therefore converted ONE envelope for every instrument -- which is the
+  // shape of "the ADSR is all messed up", and why the emitted sequence carried a single $B1 operand where the
+  // cartridge has four distinct sustain rates.
+  for (int i = 0; i < 10; ++i) {
+    const std::uint32_t a = 0x1AC0u + 2u * static_cast<std::uint32_t>(i);
+    t.slotAdsr.push_back({spc.aram[a], spc.aram[a + 1]});
+  }
   return t;
 }
 
