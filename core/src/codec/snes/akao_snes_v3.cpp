@@ -1239,7 +1239,27 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     //     srcn 35                     : the cartridge plays key 69 and this decode has NO program 35
     //     srcn 34                     : the cartridge plays 52..72 and this decode has ONLY 69
     //
-    // 19 of 85 cartridge keys missing, 22 per cent.
+    // 8 of 70 cartridge keys missing -- 11 per cent -- once the LOAD TRANSIENT is discarded, which is the
+    // single most important thing learned about measuring this song. See below.
+    //
+    // ---- THE LOAD TRANSIENT: DISCARD THE FIRST ~1000 FRAMES OF ANY MESEN TRACE OF A .spc ---------------
+    //
+    // Mesen 2 loads a .spc's APU STATE -- ARAM, the DSP registers, the SPC700's registers -- and leaves the
+    // SNES CPU running whatever the ROM was doing. Two consequences, and the second is the one that cost two
+    // rounds of wrong conclusions:
+    //
+    //   1. the DSP registers hold whatever the captured moment left there, INCLUDING VOICES MID-NOTE, and
+    //   2. those voices decay away over the first second or so rather than belonging to the song.
+    //
+    // MEASURED: instrument 34's hits start at frame 1 -- the instant of the load -- and fall by quarter of the
+    // trace as 177, 135, 4, 16, 1, while every instrument the SONG plays first appears at frame 366..1790 and
+    // runs to the end. Instrument 34 is not part of the music at all; it is a voice the snapshot froze. Two
+    // rounds were spent treating its 52..72 spread as a per-program percussion rule this decoder was missing,
+    // and the "30 to 49 per cent" mismatch was largely this artefact plus the truncation bug below.
+    //
+    // WITH THE TRANSIENT DISCARDED the picture is: 6 of 10 instruments exact (33, 36, 37, 38, 39, 41), and the
+    // whole disagreement is 8 keys in 4 instruments -- srcn 34 missing 53/60/64, srcn 32 missing 50/52/57,
+    // srcn 35 (the cartridge plays 69, this decode has no program 35) and srcn 40 missing 76.
     //
     // CORRECTION TO A FIGURE THIS FILE CARRIED EARLIER: 30 to 49 per cent was reported while my own comparison
     // script was truncating every key list at twenty entries, so a program holding 41 keys was compared as
