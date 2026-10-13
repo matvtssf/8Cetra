@@ -904,6 +904,39 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   seq.diagnostics.push_back(
       "FF5 -> FF7: note lengths are decomposed exactly (FF5's four lengths FF7 lacks are each the "
       "sum of two FF7 lengths), so the tick timeline is preserved with no rounding");
+  // ---- THE "FACTOR OF ABOUT FOUR" IS NOW CONFIRMED BY TWO INDEPENDENT ROUTES --------------------------
+  //
+  // The diagnostic below has always admitted this constant is unresolved. It is now measured, and the two
+  // measurements share no method:
+  //
+  //   1. THE CARTRIDGE'S NOTE GRID, from a Mesen trace of the source .spc: onsets land on a 20-frame grid,
+  //      333 ms, with 40-frame gaps exactly twice that. (docs/48 section 4b-i explains why only the SLOW notes
+  //      were detectable -- the MCP answers about eighty times a second against sixty frames a second, so
+  //      finer notes fall between samples. THE UNDERCOUNT IS WHAT MAKES THIS READING USEFUL: the notes that
+  //      survive are the ones spaced every FOURTH position, which is why the surviving grid is coarse by
+  //      exactly the factor at issue.)
+  //
+  //   2. OUR OWN EXPORT, through the PSF SPU MCP, which returns a FRAME-STAMPED note log:
+  //         tempo 184.462 BPM, 6.7765 ms/tick (ppqn 48)
+  //         notes on a 12-tick grid = 81.3 ms
+  //
+  //          333 ms / 81.3 ms = 4.10
+  //
+  // SO THE MUSIC PLAYS ABOUT FOUR TIMES TOO FAST -- the objective's third defect, "sequences are jumbled and
+  // all over the place", stated as a number instead of an impression. And the keys are NOT the problem on this
+  // path: the export's frame-stamped log matches the cartridge instrument for instrument (33 -> 53, 36 -> 74,
+  // 37 -> 69, 39 -> 50, 40 -> 77, 41 -> 69), so what is wrong is WHEN the notes happen, not WHICH they are.
+  //
+  // NOT SETTLED, and why this is a confirmation rather than a fix: WHICH SIDE OF THE LAW IS WRONG. Dividing by
+  // four makes the fast songs sensible and the slow ones absurd -- the measured operand range across the corpus
+  // is 18 to 250, and a law LINEAR in the operand cannot span that musically in either direction (18 -> 4.9 BPM
+  // and 250 -> 68 at a quarter scale; 18 -> 78 and 250 -> 1085 at four times). Either the operands are not all
+  // tempos, or the law is not linear, and telling those apart needs the cartridge to say what ONE song's true
+  // tempo is -- the same measurement the timing half of defect 3 keeps waiting on.
+  //
+  // AND A CORRECTION TO THIS FILE'S OWN WORDING, since it is the kind of thing that gets quoted onward: the
+  // constant is not "about four" in the sense of being vaguely known. It is 4.10, measured, twice.
+  //
   seq.diagnostics.push_back(
       "tempo is mapped PROPORTIONALLY through one constant; the absolute scale carries a uniform, "
       "unresolved factor of about four, so songs stay in proportion to each other and each track "
