@@ -207,6 +207,32 @@ Ff5LengthSplit ff5SplitNoteLength(int length) noexcept {
 // rate measured twice, is a fix with a known uncertainty rather than a guess -- but the project has been wrong
 // about this term twice already, and the honest thing is to say the number and its error bar.
 //
+// ---- THE FF5 (S-DSP) TO FF7 (PSX SPU) ADSR CONVERSION TABLES -----------------------------------------
+//
+// FROM docs/46-snes-psx-adsr-conversion.md SECTION 5, "Master Bidirectional Conversion Tables". That document
+// measured both chips -- the S-DSP through Mesen 2 and the PSX SPU through the PSF SPU player -- and matched
+// them BY MEASURED TIME rather than by register value, because the two encodings are not the same shape and,
+// for attack and decay, not even the same direction. The measured data is in
+// scratch/adsr_measured_conversion.json and the generator is tools/adsr_cross_conversion.py.
+//
+// WHY A COPY IS WRONG AT ALL, in the document's own words: "On SNES, AR 15 is fastest (instant, 0.06 ms) and
+// AR 0 is slowest (4096 ms). On PS1, AR 0 is fastest and higher AR values are slower. BLINDLY TRANSFERRING
+// NIBBLES INVERTS THE MUSICAL ENVELOPE COMPLETELY (fast percussion becomes sluggish swells; slow pads become
+// staccato hits)."
+//
+// THE TABLES ARE INDEXED BY THE S-DSP FIELD, whose widths the decoder already extracts:
+//
+//   attack rate   AR  0..15   ($EB & 0x0F)   -> docs/46 section 5.1
+//   decay rate    DR  0..7    ($EC & 0x07)   -> section 5.3
+//   sustain level SL  0..7    ($ED & 0x07)   -> section 5.2, which is (SL*2)+1 and EXACT
+//   sustain rate  SR  0..31   ($EE & 0x1F)   -> section 5.4
+//
+// Attacks the document measures as "Linear or Exp" use the linear column, which is the lower of the two and the
+// one whose error is smaller at those points; the exponential alternative is within 1.6-3.2 per cent either way
+// and the choice is recorded here rather than left implicit.
+// THE TABLES THEMSELVES ARE IN THE HEADER, so the conversion test can pin them rather than restating them:
+// `kFf5AttackRateToFf7`, `kFf5DecayRateToFf7`, `kFf5SustainRateToFf7`. Their derivation from
+// docs/46 section 5 is documented there, beside them.
 double ff5BpmForTempoOperand(int operand) noexcept {
   // VGMTRANS' LAW, WRITTEN OUT, and the direction of the operand is what was wrong.
   //
@@ -733,10 +759,43 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       break;
     }
 
+    // ---- THE ADSR FIELDS ARE CONVERTED, NOT COPIED, AND COPYING THEM WAS THE "SLURRING" --------------
+    //
+    // THE DEFECT THIS FIXES, reported by the user as "The Battle is still trilling/slurring, the ADSR is all
+    // messed up" and exactly what docs/46 section 1 warns about:
+    //
+    //   "INVERTED RATE ORDERING. On SNES, AR 15 is fastest (instant, 0.06 ms) and AR 0 is slowest (4096 ms). On
+    //    PS1, AR 0 is fastest and higher AR values are slower. BLINDLY TRANSFERRING NIBBLES INVERTS THE
+    //    MUSICAL ENVELOPE COMPLETELY (fast percussion becomes sluggish swells; slow pads become staccato hits)."
+    //
+    // The four `$EB`..`$EE` handlers used to pass their S-DSP fields straight into FF7's commands: a 4-bit
+    // attack rate into a 7-bit field, a 3-bit decay rate into a 4-bit nibble, a 3-bit sustain LEVEL into a
+    // 4-bit one, a 5-bit sustain rate into a 7-bit one. Every one of those is the wrong shape AND, for attack
+    // and decay, the wrong DIRECTION -- so a percussive note got a slow swell and a sustained note got chopped,
+    // which is heard as trilling and slurring.
+    //
+    // THE TABLES ARE docs/46 SECTION 5, "Master Bidirectional Conversion Tables", measured against Mesen 2 and
+    // the PSF SPU tracer and stored in scratch/adsr_measured_conversion.json. They match the two chips by
+    // MEASURED TIME rather than by register value:
+    //
+    //   attack   AR 0..15 -> PS1 AR 65,62,59,57,54,51,49,46,43,41,38,35,33,30,27,0   (docs/46 section 5.1)
+    //   sustain  SL 0..7  -> PS1 SL (SL*2)+1                                          (section 5.2, EXACT)
+    //   decay    DR 0..7  -> PS1 DR 13,12,12,11,10,10,9,8                             (section 5.3)
+    //   sustain  SR 0..31 -> PS1 SR 127,74,72,71,70,68,67,66,64,63,62,60,59,58,56,55,
+    //                               54,52,51,50,48,47,46,44,43,42,40,39,38,36,34,30    (section 5.4)
+    //
+    // SUSTAIN LEVEL IS THE ONE EXACT CASE and is worth stating: SNES has 8 steps of 1/8 and PS1 has 16 of 1/16,
+    // so `(SL*2)+1` maps 12.5% to 12.5% and 100% to 100% with 0.00 dB error at every step. The old code's
+    // `a & 0x07` put SNES SL 7 -- full volume -- at PS1 SL 7, which is 50%: EVERY SUSTAINED NOTE PLAYED AT HALF
+    // THE LEVEL IT SHOULD.
+    //
+    // AND THE ORDER IS NOT SYMMETRIC, which is what made the copy look plausible: FF7's `$AD` and `$B1` take
+    // 0..127 like PS1's, while `$B0` packs a 4-bit sustain level with a 4-bit decay rate. The converted values
+    // all fit those widths by construction -- the tables above never exceed 127 or 15.
     case 0xEB: build.pushRaw(0xAD, Category::Control, "AdsrAttackRate",
-                             {static_cast<std::uint8_t>(a & 0x0F)}); break;
+                             {kFf5AttackRateToFf7[a & 0x0F]}); break;
     case 0xEC:  // AdsrDR — merged with $ED into FF7's two-operand 0xB0 (see below).
-      build.decay = static_cast<int>(a & 0x07);
+      build.decay = static_cast<int>(kFf5DecayRateToFf7[a & 0x07]);
       if (build.sustain >= 0) {
         build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
                       {static_cast<std::uint8_t>(build.decay),
@@ -745,7 +804,7 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       }
       break;
     case 0xED:  // AdsrSL
-      build.sustain = static_cast<int>(a & 0x07);
+      build.sustain = static_cast<int>((a & 0x07) * 2 + 1);
       if (build.decay >= 0) {
         build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
                       {static_cast<std::uint8_t>(build.decay),
@@ -754,7 +813,7 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       }
       break;
     case 0xEE: build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
-                             {static_cast<std::uint8_t>(a & 0x1F)}); break;
+                             {kFf5SustainRateToFf7[a & 0x1F]}); break;
     case 0xEF: build.pushRaw(0xB3, Category::Control, "ResetAdsr", {}); break;
 
     case 0xF0:  // LoopStart — count 0 means infinite in FF5; the count is spent on the LoopUntil.

@@ -237,6 +237,17 @@ target_compile_definitions(ff5_convert PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_D
 add_test(NAME ff5_convert COMMAND ff5_convert)
 set_tests_properties(ff5_convert PROPERTIES SKIP_RETURN_CODE 3)
 
+# The FF5 -> FF7 ADSR conversion tables. docs/46 section 5 measured them against Mesen 2 and the PSF SPU player,
+# and the defect they replace was a RAW COPY that "inverts the musical envelope completely" -- so this pins the
+# tables' PROPERTIES (attack ordering reversed, sustain level exact, every value inside its target field) rather
+# than restating rows, and then checks a real song's emitted commands stay in range.
+add_executable(ff5_adsr_conversion ff5_adsr_conversion.cpp)
+target_link_libraries(ff5_adsr_conversion PRIVATE akseq_core)
+target_compile_options(ff5_adsr_conversion PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_adsr_conversion PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_adsr_conversion COMMAND ff5_adsr_conversion)
+set_tests_properties(ff5_adsr_conversion PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 ROM PATH. Opening an FF5 ROM is a deliverable and was verified only by a scratch/ harness, which
 # cannot fail a gate. Most of the risk lives in the GENERATED table, so those checks run fixture-free and
 # catch a stale or malformed table anywhere; only the decode checks need the ROM, and without it the test

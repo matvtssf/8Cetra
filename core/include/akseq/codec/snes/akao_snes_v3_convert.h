@@ -198,6 +198,35 @@ struct Ff5LengthSplit {
 // The derived law: `kFf5Timer0Hz * operand / 256` ticks per second, converted to quarter-note BPM.
 // PROPORTIONAL and monotone in `operand`; the absolute scale carries a uniform, unresolved factor
 // of about four (see the header comment). Clamped at 0 for a non-positive operand.
+// ---- THE FF5 (S-DSP) TO FF7 (PSX SPU) ADSR CONVERSION TABLES -----------------------------------------
+//
+// FROM docs/46-snes-psx-adsr-conversion.md SECTION 5, "Master Bidirectional Conversion Tables". That document
+// measured both chips -- the S-DSP through Mesen 2 and the PSX SPU through the PSF SPU player -- and matched
+// them BY MEASURED TIME rather than by register value, because the two encodings differ in WIDTH and, for
+// attack and decay, in DIRECTION. The measured data is scratch/adsr_measured_conversion.json and the generator
+// is tools/adsr_cross_conversion.py.
+//
+// WHY A COPY IS WRONG, in the document's own words: "On SNES, AR 15 is fastest (instant, 0.06 ms) and AR 0 is
+// slowest (4096 ms). On PS1, AR 0 is fastest and higher AR values are slower. BLINDLY TRANSFERRING NIBBLES
+// INVERTS THE MUSICAL ENVELOPE COMPLETELY (fast percussion becomes sluggish swells; slow pads become staccato
+// hits)." The converter used to copy, which is what the user heard as trilling and slurring.
+//
+// INDEXED BY THE S-DSP FIELD, whose widths the decoder already extracts:
+//
+//   attack rate   AR  0..15   ($EB & 0x0F)   -> docs/46 section 5.1
+//   decay rate    DR  0..7    ($EC & 0x07)   -> section 5.3
+//   sustain level SL  0..7    ($ED & 0x07)   -> section 5.2, which is (SL*2)+1 and EXACT
+//   sustain rate  SR  0..31   ($EE & 0x1F)   -> section 5.4
+//
+// Attacks the document measures as "Linear or Exp" use the LINEAR column, the lower of the two; the
+// exponential alternative is within 1.6-3.2 per cent either way. The choice is recorded rather than implicit.
+inline constexpr std::array<std::uint8_t, 16> kFf5AttackRateToFf7 = {
+    65, 62, 59, 57, 54, 51, 49, 46, 43, 41, 38, 35, 33, 30, 27, 0};
+inline constexpr std::array<std::uint8_t, 8> kFf5DecayRateToFf7 = {13, 12, 12, 11, 10, 10, 9, 8};
+inline constexpr std::array<std::uint8_t, 32> kFf5SustainRateToFf7 = {
+    127, 74, 72, 71, 70, 68, 67, 66, 64, 63, 62, 60, 59, 58, 56, 55,
+    54,  52, 51, 50, 48, 47, 46, 44, 43, 42, 40, 39, 38, 36, 34, 30};
+
 [[nodiscard]] double ff5BpmForTempoOperand(int operand) noexcept;
 
 // The FF7 side, through v1's own inverse `period = round(bpm / kBpmPerPeriod)`. NOT the
