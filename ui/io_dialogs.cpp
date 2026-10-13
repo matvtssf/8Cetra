@@ -1352,6 +1352,26 @@ void InstrumentMappingDialog::startPreview(int snesId, bool output, QToolButton*
   lastPreviewKey_ = key;
   lastPreviewName_ =
       QString::fromStdString(bank->nameForArticulation(static_cast<std::size_t>(lastPreviewArticulation_)));
+  // AND SAY IT EVERY TIME A BUTTON IS PRESSED, under the same trace switch the track rows use, so the one
+  // question this path keeps raising can be answered from a user's own click instead of a headless harness.
+  //
+  // THE QUESTION IT ANSWERS, and it has been asked three times now: WHICH BANK DID THE PRESS ACTUALLY USE.
+  // The INPUT column is supposed to audition the SOURCE driver's samples, and the FF5 modal once passed no
+  // source bank at all -- so the column borrowed the FF7 bank and auditioned the row's raw id in it, which is
+  // why slot 33 sounded FF7's trombone and slot 36 its horn. The wiring is fixed and the data behind it is
+  // verified against the cartridge (scratch/ff5/tempo/probe_bank_vs_song.py: all 15 of "Hurry! Hurry!"'s
+  // slots are byte-identical to what the song loaded), so the remaining question is what a CLICK resolves,
+  // and this prints that rather than leaving it to inference. `AKSEQ_MAP_PREVIEW_DEMO` was the harness for
+  // it, but it only runs from `setPlayback` and never fired under the headless checks.
+  if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+    std::fprintf(stderr,
+                 "map preview: %s row %d -> bank=%s borrowed=%d program=%d articulation=%d of %d "
+                 "name='%s' peak=%d\n",
+                 output ? "output" : "input", snesId,
+                 output ? "target" : "ff4(source=the import's own bank)", borrowed ? 1 : 0, program,
+                 lastPreviewArticulation_, lastPreviewArticulationCount_,
+                 lastPreviewName_.toStdString().c_str(), previewPeak_);
+  }
   // THE BUTTON SAYS SO WHEN THE SLOT CAME OUT SILENT. `peak == 0` is the measured form of "this bank has no
   // sample for what this row asked it for" - the articulation index resolved, and the render produced no
   // audio - and a silent preview button is otherwise indistinguishable from a dead one. The sentence is an
