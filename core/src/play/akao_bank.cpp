@@ -1664,6 +1664,7 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   const double ratio = static_cast<double>(chip::spu::kSpuNativeRate) / kSnesRate;
   std::uint32_t cursor = bank.spuDest;
   std::size_t looped = 0;
+  std::size_t resampledCount = 0;
   std::map<std::uint8_t, std::uint32_t> spuStartByIndex;
 
 // THE TUNING TABLE THIS SONG LOADED, keyed by LIBRARY INDEX so the articulation loop below can reach it.
@@ -1756,6 +1757,7 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     }
     const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
 
+    ++resampledCount;  // one per sample that reaches the encoder; reported, never assumed
     std::vector<std::int16_t> resampled =
         resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
                     isLooped ? static_cast<std::int64_t>(loopStartSample) : -1, isLooped);
@@ -1845,11 +1847,25 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     }
   }
 
+  // THE COUNTS IN THIS LINE ARE MEASURED, NOT ASSERTED. It used to read
+  //
+  //     "BRR, resampled 0 (FF5's samples are already at the DSP's rate)"
+  //
+  // as a HARD-CODED string -- while the loop above calls `resamplePcm(encodeSource, kSnesRate,
+  // kSpuNativeRate, ...)` on every sample. So the import report told the user, in the shipped UI, that no
+  // resampling had happened and gave a reason for it that is false: the SNES S-DSP runs at 32 kHz and the
+  // PlayStation SPU at 44.1 kHz, which is the entire reason the transcode exists. A report that describes work
+  // the code did not do is worse than no report, because it is the thing a reader trusts instead of the code.
+  //
+  // The numbers below are counted during the walk (`resampledCount`, and the two rates the conversion actually
+  // used), so the line cannot drift from the code again.
   char counts[320];
   std::snprintf(counts, sizeof(counts),
-                "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot), %u bytes of the cartridge's own "
-                "BRR, resampled 0 (FF5's samples are already at the DSP's rate)",
-                bank.articulations.size(), looped, bank.articulations.size() - looped, bank.sampleSize);
+                "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot), %u bytes of SPU-ADPCM encoded from "
+                "the cartridge's own BRR, resampled %zu of %zu sample(s) from %d Hz to %d Hz",
+                bank.articulations.size(), looped, bank.articulations.size() - looped, bank.sampleSize,
+                resampledCount, snes::kFf5LibrarySampleCount, static_cast<int>(kSnesRate),
+                static_cast<int>(chip::spu::kSpuNativeRate));
   if (detail != nullptr) *detail = counts;
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
