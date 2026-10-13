@@ -1181,7 +1181,54 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     // the address list is ordered, so that is a lookup rather than a guess. That is the change to make next; it
     // is not this one, and it must be verified by note count and by the emitted byte range, because `ctest` was
     // 66 of 66 with every track silent. A SUITE THAT PASSES OVER AN EMPTY SEQUENCE IS NOT EVIDENCE.
-    (void)0;
+    // ---- START A LOOPING TRACK AT ITS LOOP POINT, NOT AT THE SNAPSHOT'S ENTRY -----------------
+    //
+    // THE DEFECT, MEASURED AGAINST THE CARTRIDGE. Every track of the corpus ends its decode at a backward `$FA`,
+    // and the decoder stops there -- "one pass plus a loop point" -- so the emitted track runs from the SNAPSHOT'S
+    // MID-PLAY POSITION to the wrap. Hardware measurement over 150 s shows every track pointer reaching hundreds
+    // of bytes BELOW that entry (slot 6 to $1F48 against a $20C6 entry), because the cartridge keeps looping and
+    // therefore plays the whole loop body, of which the decoder has only the tail. Reading the two regions out of
+    // the snapshot confirms both are real sequence data, so this is not a mis-read: THE EMITTED TRACK IS A
+    // FRAGMENT, and the user hears it as "the sequences are jumbled and all over the place".
+    //
+    // AN EARLIER ATTEMPT AT THIS WAS REVERTED, AND THE REASON IT FAILED IS NOW KNOWN. It dropped every note with
+    // `tick < source.loopTick` and silenced the entire sequence -- 119 of 119 notes on track 0 -- because
+    // `loopTick` IS NOT THE LOOP POINT. The decoder sets it at the moment of the wrap, so it is the tick at the
+    // END of the loop body, not the start; trimming before it trims everything. THE START IS `loopAddress`, and
+    // its tick has to be found rather than read: the walk visited that address twice, once on its first pass and
+    // once at the wrap, and the FIRST visit is the one that matters.
+    //
+    // AND THAT IS COMPUTABLE NOW, which it was not before: `Ff5Note` records its own `address` (added this
+    // session), so the earliest event or note sitting at `loopAddress` gives the tick directly.
+    //
+    // THE COMMANDS ARE KEPT WHILE THE NOTES ARE DROPPED, which is also learned from the failed attempt: its first
+    // version dropped both and `ff5_convert` caught it immediately -- "slot 32 -> program 47" went from one
+    // occurrence to none -- because the pre-loop bytes carry the state the loop runs under (program, octave,
+    // volume, ADSR, transpose). A loop body is not self-contained.
+    std::int32_t loopStartTick = -1;
+    if (source.loopsForever && source.loopAddress != 0) {
+      for (const auto& ev : source.events) {
+        if (ev.address == source.loopAddress) {
+          loopStartTick = ev.tick;
+          break;
+        }
+      }
+      for (const auto& n : source.notes) {
+        if (n.address == source.loopAddress && (loopStartTick < 0 || n.tick < loopStartTick)) {
+          loopStartTick = n.tick;
+        }
+      }
+      // ONLY TRIM WHEN THE LOOP POINT LIES AFTER THE ENTRY. If it equals the entry there is nothing to drop, and
+      // a tick of zero would mean the loop begins at the start already.
+      if (loopStartTick > 0) {
+        const std::size_t ntBefore = ni;
+        while (ni < source.notes.size() && source.notes[ni].tick < loopStartTick) ++ni;
+        if (ni > ntBefore) {
+          tally.bump("a looping track is emitted FROM ITS LOOP POINT, keeping the pre-loop COMMANDS for the state "
+                     "they establish: the notes before it are the tail of a pass the snapshot caught mid-way");
+        }
+      }
+    }
 
     while (ei < source.events.size() || ni < source.notes.size()) {
       const bool takeCommand =
