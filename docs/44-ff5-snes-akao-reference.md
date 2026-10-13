@@ -2913,6 +2913,61 @@ never built; FF5 is V3, so the port needs V3's map and its `TIMER0_FREQUENCY` di
 stream against `decodeFf5SpcSong` on the 67 snapshots is the measurement that would show WHERE the walk
 stops and whether it should, rather than inferring it from the tracks that stop.
 
+### 7.3k THE PSF EXPORT NOW PLAYS, AND THE ONE QUESTION THAT IS STILL OPEN
+
+**[V] How the export was brought from silence to sounding.** Rendering it with `psf_spu_trace` (the
+PSF-SPU player's own emulator core, headless) rather than trusting the file turned four separate defects
+into measurements. The tool's own numbers, same host, same code path:
+
+| export | register writes | KEYON | active voice snapshots |
+| --- | --- | --- | --- |
+| plain FF7 song (**control**) | 2486 | 188 | 1309 |
+| FF5, song id **0** | 245 | 2 | **0** |
+| FF5, song id **1** | 1774 | 172 | **951** |
+
+The control is what makes the rest attributable: a plain FF7 export through this path reproduces its
+source exactly, so the container and the export mechanism were never the fault.
+
+1. **`flattened_` was empty on the FF5 route.** `openSnesSong` loads the FF7 host image explicitly; the
+   FF5 path reaches `openSpcBytes` directly and never did. The encoder's overlay check compares the
+   sequence's frame offset against that image, so it refused with *"the source frame holds 0 byte(s) with
+   the sequence at 1835008"*. It also made `AkaoBank::find(flattened_)` find nothing — which is why the
+   transport could say *"bank in use: NONE"* while the FF5 bank was loaded, and why
+   `SongFacts::aramBankBytes` read 0. **That empty image was the real cause of the "12K out of 512".**
+2. **The FF5 bank's program map was 256 entries where the FF7 driver's table is 128.** A ProgramChange
+   operand is one byte, and `replaceBankInImage` writes one RECORD per program into a 128-record table,
+   so the export died with *"256 records do not fit the host's 128-record table"* while the FF4 bank (128
+   all along) exported fine.
+3. **The AKAO header's `id` at 0x04 was 0**, and the driver initialises and then idles at 0. An FF7
+   sequence's id is its index in the soundtrack (101 "The Prelude" reads 96). `Ff5ConvertOptions::songId`
+   now comes from the song's own table ordinal.
+4. **The synthesised ROM image carried no DSP block** (§7.3j's sibling): `DIR` = 0 pointed the sample
+   directory at ARAM `$0000`. Measured 3 present song slots against the snapshot's 10; now 10, identical.
+
+**[?] THE OPEN QUESTION: which articulation table does the FF7 driver read at runtime?**
+With the export playing, the driver keys samples at **0x21A, 0x36B, 0xABB, 0xEAA** — and those are
+exactly the FF5 bank's INTERNAL sample offsets (538 / 875 / 2747 / 3754), i.e. the values from BEFORE
+`replaceBankInImage` shifted them into the host's section. The spliced table is present and correct: the
+records at image `+0x156800` carry `spuStart` 0x1020 / 0x103B / 0x1056 and, for program 32, 0x55D7.
+Searched: the observed values appear NOWHERE in the exported image as u32, nor as u16 in any of
+`raw`, `<<1`, `<<3`, `<<4`, `>>1`, `>>3`, `>>4` — so the driver is not reading them from a table in this
+file at all. `AkaoBank::find` reports **one** collection for the FF5 image and **two** for the FF7 control,
+so a second table exists in the control that the replacement path never writes; whether the driver reads
+that one, or builds its own from the executable's own data, is the question to answer.
+
+**The next step is a disassembly, not more searching.** The FF7 driver's record-fetch is the thing to
+read: find where it loads its table pointer and what it adds to a record's `spuStart` before writing the
+SSA register, then make `replaceBankInImage` write whichever table it uses. Two probes are ready and
+cheap: `scratch/ff5/tempo/find_driver_table.py` (encoding search) and
+`scratch/ff5/tempo/which_table.py` (candidate tables), and `psf_spu_trace` gives the oracle — a correct
+replacement must show the driver keying addresses from the spliced range (0x1020..0x9251 for this bank)
+instead of 0x21A/0x36B/0xABB/0xEAA.
+
+**[V] The in-app path is NOT blocked by this.** The application plays its own `AkaoBank` through
+`Player::resolveProgram` -> `AkaoBank::articulationForProgram`, which uses `programMap` directly and never
+touches the PSF container, so the replaced bank is what the sequencer sounds. This question is about the
+EXPORTED file, which is the artifact the PSF-SPU tool audits.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in
