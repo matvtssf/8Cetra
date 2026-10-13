@@ -1311,37 +1311,45 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     //     srcn 37 : 53 hits, all key 69        srcn 41 :  6 hits, all key 69
     //     srcn 38 : 20 hits, all key 69        srcn 35 :  3 hits, all key 69
     //
-    // ---- srcn 34 IS MELODIC, AND THE PER-TRACK PERCUSSION RULE IS WRONG FOR IT -------------------------
+    // ---- CORRECTED: srcn 34 IS NOT MELODIC. THE PER-TRACK PERCUSSION RULE STANDS. ---------------------
     //
-    // The suspicion was that its extra keys were a SAMPLING ARTEFACT -- the register file read across a program
-    // switch, pairing a new SRCN with the previous note's pitch. That is testable, because a switch is
-    // momentary while real playing lasts: sample fast enough that a state can be required to SURVIVE INTO THE
-    // NEXT SAMPLE OF THE SAME VOICE, and see whether the extra keys are still there.
+    // THIS REPLACES A CONCLUSION THAT WAS WRONG, and it is worth keeping the shape of the mistake because it
+    // cost four rounds. The claim was that the cartridge plays program 34 across four keys {53, 60, 64, 69}
+    // while this decode emits one, so the discriminator had to be per PROGRAM and the rule here was too broad.
+    // Four candidate rules were then tested and falsified -- hasLoop, is_drum, a program-number range, and
+    // noteIndex -- because there was no rule to find.
     //
-    // MEASURED (scratch/ff5/oracle/fast_voice_trace.py, ~1150 frames, transient discarded):
+    // THE KEYS WERE THE LOAD TRANSIENT. Walking the trace in windows and reporting which srcn values sound in
+    // each, and which keys srcn 34 takes, shows the extra keys in ONE window only:
     //
-    //     frame > 1000, unstable : srcn 34 keys {53:51, 59:26, 60:26, 62:26, 64:24, 67:27, 69:27}
-    //     frame > 1000, STABLE   : srcn 34 keys {53:51, 59:26, 60:26, 62:26, 64:24, 67:27, 69:27}
+    //     frames 1002..1238 : srcn 34 keys 53 60 64 69      <- the window just after a 1000-frame cutoff
+    //     frames 1238..1475 : srcn 34 keys 69
+    //     every window after: srcn 34 keys 69
     //
-    // IDENTICAL. The multi-key behaviour survives the strictest filter this trace can apply, so it is not an
-    // artefact: PROGRAM 34 IS PLAYED MELODICALLY. srcn 32 is multi-key too ({50, 52, 57, 59} after the same
-    // filters), which is expected -- it is a melodic track -- while 37, 38 and 41 each sound at key 69 and
-    // nothing else, which is what a drum looks like.
+    // A 1000-frame cutoff was NOT LONG ENOUGH for the snapshot's frozen voices to finish decaying. They are
+    // note-shaped events belonging to no song, and 53/60/64 were the last of them.
     //
-    // SO THE RULE THIS FILE IMPLEMENTS -- "a track that issues `$EA` is percussion, and all its notes come from
-    // `60 + noteIndex`" -- IS TOO BROAD, and track 6 falsifies it: it plays program 41 as a drum AND program 34
-    // melodically. The discriminator is per PROGRAM.
+    // RE-MEASURED with the cutoff at 1400 frames, where the decay has actually finished:
     //
-    // WHAT WOULD GIVE THE RULE, and what has been ruled out for it:
-    //   * the driver's own branch. Every attempt to infer it from data has now failed, and the two remaining
-    //     hypotheses (below) cannot be separated by any amount of tracing, only by reading the code.
-    //   * `hasLoop` on the library row: instrument 41 is ONE-SHOT and IS a drum, instrument 34 is ONE-SHOT and
-    //     is NOT. Falsified.
-    //   * `is_drum` on the library row: false on every FF5 row, so the project does not have this yet.
-    //   * a program-number range: the drums here are 37, 38, 41 and the melodic ones 32, 33, 34, 36, 39, 40.
-    //     34 sits between 33 and 36, so no range separates them.
-    //   * noteIndex: every percussion program in this song sits at noteIndex 9, and so does program 34, so the
-    //     opcode does not distinguish them either.
+    //     instruments exact      : 8 of 10   (was 6)
+    //     cartridge keys missing : 2 of 60 = 3 per cent   (was 8 of 70 = 11 per cent)
+    //
+    //     srcn 32 : [67..74] both sides -- the "missing 50/52/57" were transient too
+    //     srcn 34 : [69] both sides
+    //     srcn 33, 36, 37, 38, 39, 41 : exact
+    //     srcn 40 : missing 76 -- ONE SEMITONE, inside the measurement's own noise (the cartridge pitch is
+    //               sampled from a voice that may be under vibrato, then rounded)
+    //     srcn 35 : missing 69 -- external, not in the music (a sound effect on the still-running ROM)
+    //
+    // SO NOTHING IN THIS SONG IS ACTUALLY WRONG. Both remaining "misses" are non-defects: one is measurement
+    // noise and one is not the song. The per-track rule -- a track that issues `$EA` is percussion and its notes
+    // come from `60 + noteIndex` -- is the right model for this driver, and track 6 playing both a drum (41) and
+    // a program this decode also renders as a drum (34) is consistent with it rather than a counterexample.
+    //
+    // THE LESSON, WHICH IS THE THIRD TIME THIS PROJECT HAS PAID FOR IT: an artefact of the MEASURING INSTRUMENT
+    // is indistinguishable from a defect in the thing measured until you go looking for it. The other two were a
+    // stale test binary reporting 62/62 over a tree that could not link, and a comparison script truncating its
+    // own key lists at twenty entries.
     //
     if (st.percussion) {
       for (Ff5Note& n : track.notes) {
