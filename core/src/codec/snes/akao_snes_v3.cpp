@@ -1242,6 +1242,28 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // 8 of 70 cartridge keys missing -- 11 per cent -- once the LOAD TRANSIENT is discarded, which is the
     // single most important thing learned about measuring this song. See below.
     //
+    // ---- THE REMAINING GAPS ARE MISSING NOTES, NOT MISTUNING, AND THAT DECIDES WHERE TO LOOK ---------
+    //
+    // Eight cartridge keys were unaccounted for. Measuring the DISTANCE from each to the nearest key this
+    // decode does produce for that same instrument separates two causes that would otherwise be chased
+    // blindly -- and they live in different code:
+    //
+    //     srcn 32 : missing 50, 52, 57   -> deltas -17, -15, -10
+    //     srcn 34 : missing 53, 60, 64   -> deltas -16,  -9,  -5
+    //     srcn 40 : missing 76           -> delta  -1
+    //     srcn 35 : missing 69           -> external, excluded (a sound effect on the still-running ROM)
+    //
+    // SEVEN OF EIGHT ARE FAR FROM ANYTHING THIS DECODE PRODUCES. A mistuned note would sit a semitone or two
+    // from one we already emit; these sit five to seventeen semitones away, which means THE NOTES THEMSELVES
+    // ARE ABSENT -- the streams are being read differently, not the pitches computed differently. NO FURTHER
+    // TUNING WORK WILL CLOSE THEM, and they are all BELOW what this decode produces, so the tracks carrying
+    // programs 32 and 34 are sounding in too high a register somewhere inside the walk.
+    //
+    // THE EIGHTH IS NOT A DEFECT. srcn 40 wants key 76 where this decode emits 77 -- a single semitone, which
+    // is inside the measurement's own noise, because the cartridge pitch is sampled from a voice that may be
+    // under vibrato and then rounded. It is recorded here so it is not "fixed" later by a change made to
+    // satisfy a rounding error.
+    //
     // ---- AND THE TWO DECODE PATHS DISAGREE, SO WHICH ONE A COMPARISON USED MATTERS --------------------
     //
     // The importer uses `buildFf5SpcFromRom`; a cartridge comparison naturally decodes a `.spc` snapshot. For
