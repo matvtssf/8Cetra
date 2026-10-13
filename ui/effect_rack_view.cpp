@@ -131,19 +131,7 @@ class LaneCanvas : public QWidget {
 };
 
 QColor LaneCanvas::laneColour(EffectKind kind) const {
-  // From the THEME, not literals — the same rule and the same switch the lanes pane below uses. A colour a
-  // painter names itself is a colour the theme cannot change.
-  switch (kind) {
-    case EffectKind::Volume:       return theme_.effectVolume;
-    case EffectKind::Pan:          return theme_.effectPan;
-    case EffectKind::VibratoDepth: return theme_.effectVibrato;
-    case EffectKind::TremoloDepth: return theme_.effectTremolo;
-    case EffectKind::ReverbDepth:  return theme_.effectReverb;
-    case EffectKind::SampleOffset: return theme_.effectSampleOffset;
-    case EffectKind::Velocity:     return theme_.effectVelocity;
-    case EffectKind::PanLfo:       return theme_.effectPanLfo;
-    default:                       return theme_.effectUnknown;
-  }
+  return theme_.effectColour(kind, Theme::EffectSegmentType::Set);
 }
 
 int LaneCanvas::xForTick(std::int32_t tick) const {
@@ -297,64 +285,124 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
   const int midY = (plotTop + plotBottom) / 2;
   p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
 
-  // The panbrello band first, so the centre line is drawn on top of it. `banded` means at least one point
-  // carries an LFO excursion; where it does not, low == high and the band is a zero-height line.
-  if (lane.banded) {
+  // Determine end of track for holding static envelope values.
+  std::int32_t lastTick = 0;
+  if (seq_ != nullptr) {
+    if (track_ >= 0 && track_ < static_cast<int>(seq_->tracks.size())) {
+      lastTick = seq_->tracks[track_].endTick;
+    } else {
+      for (const auto& trk : seq_->tracks) lastTick = std::max(lastTick, trk.endTick);
+    }
+  }
+  if (!lane.points.empty() && lastTick < lane.points.back().tick) {
+    lastTick = lane.points.back().tick;
+  }
+
+  // The panbrello band first, so the centre line is drawn on top of it.
+  if (lane.banded && !lane.points.empty()) {
     QPainterPath upper;
     QPainterPath lower;
-    bool started = false;
-    for (const auto& pt : lane.points) {
-      const int x = xForTick(pt.tick);
-      if (x < 0) continue;
-      if (!started) {
-        upper.moveTo(x, yForValue(pt.bandHigh));
-        lower.moveTo(x, yForValue(pt.bandLow));
-        started = true;
+    const int x0 = xForTick(lane.points.front().tick);
+    upper.moveTo(x0, yForValue(lane.points.front().bandHigh));
+    lower.moveTo(x0, yForValue(lane.points.front().bandLow));
+
+    for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+      const auto& ptA = lane.points[i];
+      const auto& ptB = lane.points[i + 1];
+      const int xB = xForTick(ptB.tick);
+      if (ptA.fadeStart) {
+        upper.lineTo(xB, yForValue(ptB.bandHigh));
+        lower.lineTo(xB, yForValue(ptB.bandLow));
       } else {
-        upper.lineTo(x, yForValue(pt.bandHigh));
-        lower.lineTo(x, yForValue(pt.bandLow));
+        upper.lineTo(xB, yForValue(ptA.bandHigh));
+        upper.lineTo(xB, yForValue(ptB.bandHigh));
+        lower.lineTo(xB, yForValue(ptA.bandLow));
+        lower.lineTo(xB, yForValue(ptB.bandLow));
       }
     }
-    if (started) {
-      QPainterPath closed = upper;
-      for (auto it = lane.points.rbegin(); it != lane.points.rend(); ++it) {
-        const int x = xForTick(it->tick);
-        if (x >= 0) closed.lineTo(x, yForValue(it->bandLow));
-      }
-      p.setPen(Qt::NoPen);
-      QColor fill = ink;
-      fill.setAlpha(46);
-      p.setBrush(fill);
-      p.drawPath(closed);
+
+    const auto& ptLast = lane.points.back();
+    const int xEnd = xForTick(lastTick);
+    if (xEnd > xForTick(ptLast.tick)) {
+      upper.lineTo(xEnd, yForValue(ptLast.bandHigh));
+      lower.lineTo(xEnd, yForValue(ptLast.bandLow));
     }
+
+    QPainterPath closed = upper;
+    closed.connectPath(lower.toReversed());
+    p.setPen(Qt::NoPen);
+    QColor fill = ink;
+    fill.setAlpha(46);
+    p.setBrush(fill);
+    p.drawPath(closed);
   }
 
-  // The lane's own curve: straight segments between breakpoints, because that is what the value actually
-  // does. The model states the curve once rather than re-deriving the player's per-frame emission.
-  p.setPen(QPen(ink, 1.6));
-  p.setBrush(Qt::NoBrush);
-  QPainterPath curve;
-  bool haveCurve = false;
-  for (const auto& pt : lane.points) {
-    const int x = xForTick(pt.tick);
-    if (x < 0) continue;
+  // The envelope segments:
+  // - A fade continuously ramps diagonally between its start and target.
+  // - A static set value holds straight horizontally (jump interpolation) until the next breakpoint.
+  // - Distinct colors signify the action: fade out, fade in, and static set.
+  const auto segColour = [&](const EffectPoint& ptA, const EffectPoint& ptB) -> QColor {
+    if (ptA.fadeStart) {
+      if (ptB.value > ptA.value) {
+        return theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+      } else if (ptB.value < ptA.value) {
+        return theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+      }
+    }
+    return theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+  };
+
+  if (lane.points.size() == 1) {
+    const auto& pt = lane.points.front();
+    const int xA = xForTick(pt.tick);
+    const int xEnd = std::max(xA, xForTick(lastTick));
     const int py = yForValue(pt.value);
-    if (!haveCurve) {
-      curve.moveTo(x, py);
-      haveCurve = true;
-    } else {
-      curve.lineTo(x, py);
+    p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+    p.drawLine(xA, py, xEnd, py);
+  } else if (lane.points.size() > 1) {
+    for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+      const auto& ptA = lane.points[i];
+      const auto& ptB = lane.points[i + 1];
+      const int xA = xForTick(ptA.tick);
+      const int xB = xForTick(ptB.tick);
+      const int yA = yForValue(ptA.value);
+      const int yB = yForValue(ptB.value);
+
+      const QColor col = segColour(ptA, ptB);
+      p.setPen(QPen(col, 1.8));
+
+      if (ptA.fadeStart) {
+        // Continuous ramp.
+        p.drawLine(xA, yA, xB, yB);
+      } else {
+        // Static set value: holds straight horizontally until next event, then steps.
+        p.drawLine(xA, yA, xB, yA);
+        if (yA != yB) {
+          p.drawLine(xB, yA, xB, yB);
+        }
+      }
+    }
+
+    // After the last breakpoint: value stays static to the end of the track.
+    const auto& ptLast = lane.points.back();
+    const int xLast = xForTick(ptLast.tick);
+    const int xEnd = xForTick(lastTick);
+    if (xEnd > xLast) {
+      const int yLast = yForValue(ptLast.value);
+      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+      p.drawLine(xLast, yLast, xEnd, yLast);
     }
   }
-  if (haveCurve) p.drawPath(curve);
 
-  // Breakpoint dots, so a lane with a single point is still visibly a value rather than an empty band.
+  // Breakpoint dots.
   p.setPen(Qt::NoPen);
-  p.setBrush(ink);
   for (const auto& pt : lane.points) {
     const int x = xForTick(pt.tick);
     if (x < 0) continue;
-    if (lane.points.size() <= 64) p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.0, 2.0);
+    if (lane.points.size() <= 64) {
+      p.setBrush(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set));
+      p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.5, 2.5);
+    }
   }
 
   p.restore();
@@ -533,6 +581,101 @@ void LaneCanvas::paintTempoBand(QPainter& p) {
 }
 
 // -------------------------------------------------------------------------------------------------
+// RackTabBar — tabs with each effect's distinctive colour (Main + per-effect tabs).
+// -------------------------------------------------------------------------------------------------
+class RackTabBar : public QTabBar {
+ public:
+  explicit RackTabBar(QWidget* parent = nullptr) : QTabBar(parent) {
+    setMouseTracking(true);
+  }
+
+  void setTheme(const Theme& theme) {
+    theme_ = theme;
+    update();
+  }
+
+  void setKinds(const std::vector<EffectKind>& kinds) {
+    kinds_ = kinds;
+    update();
+  }
+
+  [[nodiscard]] QSize tabSizeHint(int index) const override {
+    QFont tabFont = font();
+    tabFont.setPixelSize(8);
+    tabFont.setBold(true);
+    QFontMetrics fm(tabFont);
+    const int textW = fm.horizontalAdvance(tabText(index));
+    return QSize(textW + 18, 20);
+  }
+
+  [[nodiscard]] QSize minimumTabSizeHint(int index) const override {
+    return tabSizeHint(index);
+  }
+
+ protected:
+  void paintEvent(QPaintEvent* /*event*/) override {
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+
+    QFont tabFont = font();
+    tabFont.setPixelSize(8);
+    tabFont.setBold(true);
+    p.setFont(tabFont);
+
+    const int cur = currentIndex();
+    const QPoint mousePos = mapFromGlobal(QCursor::pos());
+
+    for (int i = 0; i < count(); ++i) {
+      const QRect r = tabRect(i);
+      if (!r.isValid() || r.isEmpty()) continue;
+
+      const bool selected = (i == cur);
+      const bool hovered = r.contains(mousePos) && !selected;
+
+      QColor col;
+      if (i == 0) {
+        col = theme_.accent;
+      } else if (i - 1 < static_cast<int>(kinds_.size())) {
+        col = theme_.effectColour(kinds_[i - 1], Theme::EffectSegmentType::Set);
+      } else {
+        col = theme_.effectUnknown;
+      }
+
+      const QRect fillRect = r.adjusted(1, 2, -1, -2);
+      if (selected) {
+        p.setPen(QPen(col, 1.2));
+        QColor bg = col;
+        bg.setAlpha(55);
+        p.setBrush(bg);
+        p.drawRoundedRect(fillRect, 2.5, 2.5);
+
+        // Top accent indicator bar in the effect color
+        p.fillRect(QRect(fillRect.left() + 2, fillRect.top(), fillRect.width() - 4, 2), col);
+
+        p.setPen(theme_.textPrimary);
+        p.drawText(fillRect, Qt::AlignCenter, tabText(i));
+      } else {
+        p.setPen(hovered ? theme_.borderStrong : theme_.border);
+        p.setBrush(hovered ? theme_.controlBgHover : theme_.windowBg);
+        p.drawRoundedRect(fillRect, 2.0, 2.0);
+
+        // Top accent indicator bar in the effect color
+        p.fillRect(QRect(fillRect.left() + 3, fillRect.top(), fillRect.width() - 6, 2), col);
+
+        // Label in the effect color
+        p.setPen(hovered ? theme_.textPrimary : col);
+        p.drawText(fillRect.adjusted(0, 1, 0, 0), Qt::AlignCenter, tabText(i));
+      }
+    }
+  }
+
+ private:
+  Theme theme_ = Theme::dark();
+  std::vector<EffectKind> kinds_;
+};
+
+// -------------------------------------------------------------------------------------------------
 // EffectRackView
 // -------------------------------------------------------------------------------------------------
 
@@ -546,7 +689,7 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
   stack_ = new QStackedWidget(this);
   layout->addWidget(stack_, 1);
 
-  tabs_ = new QTabBar(this);
+  tabs_ = new RackTabBar(this);
   tabs_->setExpanding(false);
   tabs_->setDrawBase(false);
   tabs_->setUsesScrollButtons(true);
@@ -582,24 +725,9 @@ EffectRackView::EffectRackView(QWidget* parent) : QWidget(parent) {
 
 void EffectRackView::setTheme(const Theme& theme) {
   theme_ = theme;
-  if (tabs_ != nullptr) {
-    // THE TABS DRESS LIKE THE TRANSPORT'S OWN MODE BUTTONS — the user: "can we make the tabs down below
-    // in the effects rack look more like the ADSR/VOL/FULL buttons?" Those buttons are the channel strip's
-    // mode switcher (see TransportBar's construction): a small bold label on the window background, a
-    // hover lift in the control colour, and the SELECTED tab lit in the accent with its own border. Same
-    // palette, same radius, so the rack reads as the same family of control.
-    QFont tabFont = tabs_->font();
-    tabFont.setPixelSize(7);
-    tabFont.setBold(true);
-    tabs_->setFont(tabFont);
-    tabs_->setStyleSheet(
-        QStringLiteral(
-            "QTabBar::tab { background: %1; color: %2; border: 1px solid %3; border-radius: 2px; "
-            "padding: 2px 8px; margin-right: 1px; font-weight: bold; }"
-            "QTabBar::tab:hover { background: %4; color: %5; }"
-            "QTabBar::tab:selected { background: %6; color: %5; border: 1px solid %6; }")
-            .arg(theme_.windowBg.name(), theme_.textFaint.name(), theme_.border.name(),
-                 theme_.controlBgHover.name(), theme_.textPrimary.name(), theme_.accent.name()));
+  auto* rackTabs = static_cast<RackTabBar*>(tabs_);
+  if (rackTabs != nullptr) {
+    rackTabs->setTheme(theme_);
   }
   applyTheme();
 }
@@ -706,6 +834,11 @@ void EffectRackView::rebuildTabs() {
   const int index = std::clamp(keep, 0, std::max(0, tabs_->count() - 1));
   tabs_->setCurrentIndex(index);
   stack_->setCurrentIndex(index);
+  auto* rackTabs = static_cast<RackTabBar*>(tabs_);
+  if (rackTabs != nullptr) {
+    rackTabs->setKinds(kinds_);
+    rackTabs->setTheme(theme_);
+  }
   lastPaintMs_ = 0.0;
 }
 

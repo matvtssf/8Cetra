@@ -5756,6 +5756,12 @@ QString MainWindow::newSongSummary() const {
 
 void MainWindow::selectRailForCheck(int index) { onRailChanged(index); }
 
+void MainWindow::selectRackTabForCheck(int tabIndex) {
+  if (rack_ != nullptr) {
+    rack_->selectTab(tabIndex);
+  }
+}
+
 namespace {
 
 // =============================================================================

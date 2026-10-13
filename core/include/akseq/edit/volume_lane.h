@@ -32,6 +32,8 @@ struct VolumePoint {
   // state at tick 0 where the value is the driver's own default and no operand exists to edit.
   std::uint32_t volumeOffset = 0xFFFFFFFFu;
   std::uint32_t expressionOffset = 0xFFFFFFFFu;
+  bool fadeStart = false;
+  bool fadeEnd = false;
 };
 
 // The breakpoints, in tick order, beginning with the driver's starting state at tick 0.

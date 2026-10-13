@@ -11,6 +11,12 @@
 #include <QFont>
 #include <QString>
 
+#include <cstdint>
+
+namespace akseq::edit {
+enum class EffectKind : std::uint8_t;
+}
+
 namespace akseq::ui {
 
 // A metric scale, so spacing is a decision rather than an accident. Values are device-independent
@@ -121,16 +127,43 @@ struct Theme {
   //
   // They are DERIVED, not invented: `effectKindColour` maps the core's `EffectKind` onto these, so a new
   // effect kind added to the core is a compile-time gap here rather than a silent fallback.
+  enum class EffectSegmentType : std::uint8_t {
+    Set,      // Static/set value (middle)
+    FadeIn,   // Increasing ramp (light)
+    FadeOut   // Decreasing ramp (dark)
+  };
+
   QColor effectVolume;
+  QColor effectVolumeFadeIn;
+  QColor effectVolumeFadeOut;
   QColor effectPan;
+  QColor effectPanFadeIn;
+  QColor effectPanFadeOut;
   QColor effectVibrato;
+  QColor effectVibratoFadeIn;
+  QColor effectVibratoFadeOut;
   QColor effectTremolo;
+  QColor effectTremoloFadeIn;
+  QColor effectTremoloFadeOut;
   QColor effectReverb;
+  QColor effectReverbFadeIn;
+  QColor effectReverbFadeOut;
   QColor effectSampleOffset;
+  QColor effectSampleOffsetFadeIn;
+  QColor effectSampleOffsetFadeOut;
   QColor effectVelocity;
+  QColor effectVelocityFadeIn;
+  QColor effectVelocityFadeOut;
   // The pan LFO shares the pan colour: they are the same parameter, driven by a table instead of a line.
   QColor effectPanLfo;
+  QColor effectPanLfoFadeIn;
+  QColor effectPanLfoFadeOut;
   QColor effectUnknown;  // the fallback for a kind this build does not know
+  QColor effectUnknownFadeIn;
+  QColor effectUnknownFadeOut;
+
+  [[nodiscard]] QColor effectColour(akseq::edit::EffectKind kind,
+                                    EffectSegmentType type = EffectSegmentType::Set) const;
 
   // The keyboard's three surfaces. A piano key is not a control and does not follow controlBg: white keys
   // are near-white in every DAW, and the shadowed edge is what makes a black key read as raised.

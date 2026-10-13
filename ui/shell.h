@@ -435,6 +435,8 @@ class MainWindow : public QMainWindow {
   void selectTrackForCheck(int track);
   // Select a rail tab as if its icon had been clicked, for a headless check.
   void selectRailForCheck(int index);
+  // Select an effect rack tab by index, for a headless check.
+  void selectRackTabForCheck(int tabIndex);
 
   // ---- THE FF4 IMPORT, DRIVABLE WITHOUT A MOUSE ------------------------------------------------
   //

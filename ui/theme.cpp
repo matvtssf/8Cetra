@@ -1,5 +1,6 @@
 #include "theme.h"
 
+#include "akseq/edit/effect_lanes.h"
 #include "akseq/view/piano_roll.h"
 
 #include <array>
@@ -101,17 +102,51 @@ Theme Theme::dark() {
   t.transportReverbHover = QColor(250, 158, 66);
   t.transportReverbSolo = QColor(176, 88, 20);
 
-  // The effect lanes. Byte-identical to the values they were lifted from — these are NOT new colours,
-  // they are the same colours with a name. Kept together and in the effect-list order the core uses.
-  t.effectVolume = QColor(150, 200, 255);
-  t.effectPan = QColor(198, 150, 236);
-  t.effectVibrato = QColor(150, 226, 170);
-  t.effectTremolo = QColor(226, 176, 96);
-  t.effectReverb = QColor(120, 200, 232);
-  t.effectSampleOffset = QColor(230, 160, 200);
-  t.effectVelocity = QColor(255, 214, 140);
+  // The effect lanes:
+  // Volume: green family (dark green = fade out, light green = fade in, middle green = set).
+  t.effectVolume = QColor(56, 184, 88);
+  t.effectVolumeFadeIn = QColor(132, 228, 150);
+  t.effectVolumeFadeOut = QColor(28, 110, 48);
+
+  // Pan: purple family.
+  t.effectPan = QColor(180, 130, 230);
+  t.effectPanFadeIn = QColor(218, 185, 252);
+  t.effectPanFadeOut = QColor(115, 70, 165);
+
+  // Vibrato: turquoise/cyan family.
+  t.effectVibrato = QColor(50, 195, 180);
+  t.effectVibratoFadeIn = QColor(140, 235, 225);
+  t.effectVibratoFadeOut = QColor(25, 120, 110);
+
+  // Tremolo: amber/orange family.
+  t.effectTremolo = QColor(226, 165, 75);
+  t.effectTremoloFadeIn = QColor(250, 205, 130);
+  t.effectTremoloFadeOut = QColor(145, 95, 30);
+
+  // Reverb: blue family.
+  t.effectReverb = QColor(75, 165, 240);
+  t.effectReverbFadeIn = QColor(155, 210, 255);
+  t.effectReverbFadeOut = QColor(35, 95, 160);
+
+  // Sample Offset: rose/pink family.
+  t.effectSampleOffset = QColor(225, 130, 180);
+  t.effectSampleOffsetFadeIn = QColor(250, 180, 215);
+  t.effectSampleOffsetFadeOut = QColor(145, 65, 105);
+
+  // Velocity: gold/yellow family.
+  t.effectVelocity = QColor(235, 195, 80);
+  t.effectVelocityFadeIn = QColor(255, 230, 145);
+  t.effectVelocityFadeOut = QColor(155, 120, 30);
+
+  // Pan LFO shares Pan's palette.
   t.effectPanLfo = t.effectPan;
+  t.effectPanLfoFadeIn = t.effectPanFadeIn;
+  t.effectPanLfoFadeOut = t.effectPanFadeOut;
+
+  // Unknown fallback shares Volume's palette.
   t.effectUnknown = t.effectVolume;
+  t.effectUnknownFadeIn = t.effectVolumeFadeIn;
+  t.effectUnknownFadeOut = t.effectVolumeFadeOut;
 
   // The keyboard. A piano key is its own surface, for the reason in the header.
   t.keyWhite = QColor(226, 232, 242);
@@ -121,6 +156,47 @@ Theme Theme::dark() {
   t.keyBlackEdge = QColor(70, 76, 90);
   t.keyBlackAccent = QColor(210, 180, 100);
   return t;
+}
+
+QColor Theme::effectColour(akseq::edit::EffectKind kind, EffectSegmentType type) const {
+  switch (kind) {
+    case akseq::edit::EffectKind::Volume:
+      return type == EffectSegmentType::FadeIn ? effectVolumeFadeIn
+           : type == EffectSegmentType::FadeOut ? effectVolumeFadeOut
+           : effectVolume;
+    case akseq::edit::EffectKind::Pan:
+      return type == EffectSegmentType::FadeIn ? effectPanFadeIn
+           : type == EffectSegmentType::FadeOut ? effectPanFadeOut
+           : effectPan;
+    case akseq::edit::EffectKind::VibratoDepth:
+      return type == EffectSegmentType::FadeIn ? effectVibratoFadeIn
+           : type == EffectSegmentType::FadeOut ? effectVibratoFadeOut
+           : effectVibrato;
+    case akseq::edit::EffectKind::TremoloDepth:
+      return type == EffectSegmentType::FadeIn ? effectTremoloFadeIn
+           : type == EffectSegmentType::FadeOut ? effectTremoloFadeOut
+           : effectTremolo;
+    case akseq::edit::EffectKind::ReverbDepth:
+      return type == EffectSegmentType::FadeIn ? effectReverbFadeIn
+           : type == EffectSegmentType::FadeOut ? effectReverbFadeOut
+           : effectReverb;
+    case akseq::edit::EffectKind::SampleOffset:
+      return type == EffectSegmentType::FadeIn ? effectSampleOffsetFadeIn
+           : type == EffectSegmentType::FadeOut ? effectSampleOffsetFadeOut
+           : effectSampleOffset;
+    case akseq::edit::EffectKind::Velocity:
+      return type == EffectSegmentType::FadeIn ? effectVelocityFadeIn
+           : type == EffectSegmentType::FadeOut ? effectVelocityFadeOut
+           : effectVelocity;
+    case akseq::edit::EffectKind::PanLfo:
+      return type == EffectSegmentType::FadeIn ? effectPanLfoFadeIn
+           : type == EffectSegmentType::FadeOut ? effectPanLfoFadeOut
+           : effectPanLfo;
+    default:
+      return type == EffectSegmentType::FadeIn ? effectUnknownFadeIn
+           : type == EffectSegmentType::FadeOut ? effectUnknownFadeOut
+           : effectUnknown;
+  }
 }
 
 QString Theme::dialogStyleSheet() const {

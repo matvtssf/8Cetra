@@ -98,23 +98,7 @@ void EffectLanesView::resizeEvent(QResizeEvent* event) {
 }
 
 QColor EffectLanesView::laneColour(akseq::edit::EffectKind kind) const {
-  // From the THEME, not literals. The values are byte-identical to the Win32 shell's per-kind colours —
-  // what moved is only where they live. A colour a painter names itself is a colour the theme cannot
-  // change, and that is the whole rule this shell's design system rests on; sixteen exceptions to it
-  // (these nine plus the keyboard's five and the modulation modal's two) made the rule decorative.
-  switch (kind) {
-    case akseq::edit::EffectKind::Volume:       return theme_.effectVolume;
-    case akseq::edit::EffectKind::Pan:          return theme_.effectPan;
-    case akseq::edit::EffectKind::VibratoDepth: return theme_.effectVibrato;
-    case akseq::edit::EffectKind::TremoloDepth: return theme_.effectTremolo;
-    case akseq::edit::EffectKind::ReverbDepth:  return theme_.effectReverb;
-    case akseq::edit::EffectKind::SampleOffset: return theme_.effectSampleOffset;
-    case akseq::edit::EffectKind::Velocity:     return theme_.effectVelocity;
-    case akseq::edit::EffectKind::PanLfo:       return theme_.effectPanLfo;
-    // A kind this build does not know still draws in a DEFINED colour rather than an undefined one, so a
-    // core that grows a kind does not produce invisible lanes in an older shell.
-    default:                                    return theme_.effectUnknown;
-  }
+  return theme_.effectColour(kind, Theme::EffectSegmentType::Set);
 }
 
 int EffectLanesView::xForTick(std::int32_t tick) const {
@@ -234,67 +218,121 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
     const int midY = (plotTop + plotBottom) / 2;
     p.drawLine(band.left() + 1, midY, band.right() - 1, midY);
 
-    // The panbrello band first, so the centre line is drawn on top of it. `banded` means at least one
-    // point carries an LFO excursion; where it does not, low == high and the band is a zero-height
-    // line, which is exactly the "no panbrello here" the model describes.
-    if (lane.banded) {
+    std::int32_t lastTick = 0;
+    if (seq_ != nullptr) {
+      if (track_ >= 0 && track_ < static_cast<int>(seq_->tracks.size())) {
+        lastTick = seq_->tracks[track_].endTick;
+      } else {
+        for (const auto& trk : seq_->tracks) lastTick = std::max(lastTick, trk.endTick);
+      }
+    }
+    if (!lane.points.empty() && lastTick < lane.points.back().tick) {
+      lastTick = lane.points.back().tick;
+    }
+
+    // The panbrello band first, so the centre line is drawn on top of it.
+    if (lane.banded && !lane.points.empty()) {
       QPainterPath upper;
       QPainterPath lower;
-      bool started = false;
-      for (const auto& pt : lane.points) {
-        const int x = xForTick(pt.tick);
-        if (x < 0) continue;
-        if (!started) {
-          upper.moveTo(x, yForValue(pt.bandHigh));
-          lower.moveTo(x, yForValue(pt.bandLow));
-          started = true;
+      const int x0 = xForTick(lane.points.front().tick);
+      upper.moveTo(x0, yForValue(lane.points.front().bandHigh));
+      lower.moveTo(x0, yForValue(lane.points.front().bandLow));
+
+      for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+        const auto& ptA = lane.points[i];
+        const auto& ptB = lane.points[i + 1];
+        const int xB = xForTick(ptB.tick);
+        if (ptA.fadeStart) {
+          upper.lineTo(xB, yForValue(ptB.bandHigh));
+          lower.lineTo(xB, yForValue(ptB.bandLow));
         } else {
-          upper.lineTo(x, yForValue(pt.bandHigh));
-          lower.lineTo(x, yForValue(pt.bandLow));
+          upper.lineTo(xB, yForValue(ptA.bandHigh));
+          upper.lineTo(xB, yForValue(ptB.bandHigh));
+          lower.lineTo(xB, yForValue(ptA.bandLow));
+          lower.lineTo(xB, yForValue(ptB.bandLow));
         }
       }
-      if (started) {
-        QPainterPath closed = upper;
-        // Walk the lower edge backwards to close the band.
-        for (auto it = lane.points.rbegin(); it != lane.points.rend(); ++it) {
-          const int x = xForTick(it->tick);
-          if (x >= 0) closed.lineTo(x, yForValue(it->bandLow));
-        }
-        p.setPen(Qt::NoPen);
-        QColor fill = ink;
-        fill.setAlpha(46);
-        p.setBrush(fill);
-        p.drawPath(closed);
+
+      const auto& ptLast = lane.points.back();
+      const int xEnd = xForTick(lastTick);
+      if (xEnd > xForTick(ptLast.tick)) {
+        upper.lineTo(xEnd, yForValue(ptLast.bandHigh));
+        lower.lineTo(xEnd, yForValue(ptLast.bandLow));
       }
+
+      QPainterPath closed = upper;
+      closed.connectPath(lower.toReversed());
+      p.setPen(Qt::NoPen);
+      QColor fill = ink;
+      fill.setAlpha(46);
+      p.setBrush(fill);
+      p.drawPath(closed);
     }
 
-    // The lane's own curve: straight segments between breakpoints, because that is what the value
-    // actually does — the model states the curve once rather than re-deriving the player's per-frame
-    // emission, which would be a second implementation of the same arithmetic.
-    p.setPen(QPen(ink, 1.6));
-    p.setBrush(Qt::NoBrush);
-    QPainterPath curve;
-    bool haveCurve = false;
-    for (const auto& pt : lane.points) {
-      const int x = xForTick(pt.tick);
-      if (x < 0) continue;
+    // The envelope segments:
+    // - A fade continuously ramps diagonally between its start and target.
+    // - A static set value holds straight horizontally (jump interpolation) until the next breakpoint.
+    // - Distinct colors signify the action: fade out, fade in, and static set.
+    const auto segColour = [&](const akseq::edit::EffectPoint& ptA,
+                               const akseq::edit::EffectPoint& ptB) -> QColor {
+      if (ptA.fadeStart) {
+        if (ptB.value > ptA.value) {
+          return theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+        } else if (ptB.value < ptA.value) {
+          return theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        }
+      }
+      return theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+    };
+
+    if (lane.points.size() == 1) {
+      const auto& pt = lane.points.front();
+      const int xA = xForTick(pt.tick);
+      const int xEnd = std::max(xA, xForTick(lastTick));
       const int py = yForValue(pt.value);
-      if (!haveCurve) {
-        curve.moveTo(x, py);
-        haveCurve = true;
-      } else {
-        curve.lineTo(x, py);
+      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+      p.drawLine(xA, py, xEnd, py);
+    } else if (lane.points.size() > 1) {
+      for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
+        const auto& ptA = lane.points[i];
+        const auto& ptB = lane.points[i + 1];
+        const int xA = xForTick(ptA.tick);
+        const int xB = xForTick(ptB.tick);
+        const int yA = yForValue(ptA.value);
+        const int yB = yForValue(ptB.value);
+
+        const QColor col = segColour(ptA, ptB);
+        p.setPen(QPen(col, 1.8));
+
+        if (ptA.fadeStart) {
+          p.drawLine(xA, yA, xB, yB);
+        } else {
+          p.drawLine(xA, yA, xB, yA);
+          if (yA != yB) {
+            p.drawLine(xB, yA, xB, yB);
+          }
+        }
+      }
+
+      const auto& ptLast = lane.points.back();
+      const int xLast = xForTick(ptLast.tick);
+      const int xEnd = xForTick(lastTick);
+      if (xEnd > xLast) {
+        const int yLast = yForValue(ptLast.value);
+        p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+        p.drawLine(xLast, yLast, xEnd, yLast);
       }
     }
-    if (haveCurve) p.drawPath(curve);
 
-    // Breakpoint dots, so a lane with a single point is still visibly a value rather than an empty band.
+    // Breakpoint dots.
     p.setPen(Qt::NoPen);
-    p.setBrush(ink);
     for (const auto& pt : lane.points) {
       const int x = xForTick(pt.tick);
       if (x < 0) continue;
-      if (lane.points.size() <= 64) p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.0, 2.0);
+      if (lane.points.size() <= 64) {
+        p.setBrush(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set));
+        p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.5, 2.5);
+      }
     }
 
     p.restore();

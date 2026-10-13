@@ -32,6 +32,7 @@ void fadePoints(std::vector<EffectPoint>& points, const Event& e, std::int32_t f
   start.value = fromValue;
   start.offset = e.offset;
   start.rawValue = static_cast<int>(e.raw[0]);  // the LENGTH, which is what the start point owns
+  start.fadeStart = true;
   points.push_back(start);
 
   EffectPoint end;
@@ -276,6 +277,8 @@ std::vector<EffectLane> effectLanes(const Sequence& sequence, std::uint8_t track
       combinedPoint.combined = true;
       combinedPoint.secondaryRaw = point.expression;
       combinedPoint.secondaryOffset = point.expressionOffset;
+      combinedPoint.fadeStart = point.fadeStart;
+      combinedPoint.fadeEnd = point.fadeEnd;
       volume.points.push_back(combinedPoint);
     }
     lanes.push_back(std::move(volume));

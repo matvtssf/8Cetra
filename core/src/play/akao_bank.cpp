@@ -1709,9 +1709,24 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     if (brr.pcm.size() < 32u) continue;
 
     const std::span<const std::int16_t> source(brr.pcm);
+    // WHETHER IT LOOPS STAYS THE LIBRARY'S ANSWER, AND THAT WAS CHECKED RATHER THAN ASSUMED.
+    //
+    // Reading it from THIS song's directory instead looks more correct -- a directory entry that names a loop
+    // address is the song saying "this loops, here" -- and it was tried. It is wrong on this path, and the
+    // measurement that says so is `scratch/ff5/tempo/probe_loop_conflict.cpp`. For the four slots the
+    // per-song answer would have changed (34, 35, 37, 38) the directory's loop offset equals the sample's
+    // length EXACTLY -- 1125/1125, 4500/4500, 2700/2700, 3033/3033 -- which is the driver's convention for a
+    // ONE-SHOT: point the loop at the end. The library's `hasLoop == 0` for those rows is therefore right, and
+    // a per-song `isLooped` would have turned four one-shots into whole-sample loops.
     const bool isLooped = (s.hasLoop != 0);
     std::size_t sourceLoop = source.size();
     if (isLooped) {
+      // THE LIBRARY'S OFFSET, WHICH IS ALREADY MEASURED FROM THE SAMPLE'S FIRST BYTE (5a72c47). Reading it
+      // from the song's own directory instead was tried and is WRONG HERE, for a reason worth keeping: the
+      // ROM route synthesises an image whose ARAM SAMPLE AREA IS ENTIRELY ZERO, so the delimiter block the
+      // per-song reading has to detect is never there, every offset came out exactly 9 too large, and the
+      // builder's `loopBlock >= blocks` guard then reset them to 0. The library was generated from REAL
+      // snapshots, where the delimiter is visible, so it is the side that can answer this.
       std::size_t loopBlock = s.loopOffset / 9u;
       const std::size_t blocks = source.size() / 16u;
       if (loopBlock >= blocks) loopBlock = 0;

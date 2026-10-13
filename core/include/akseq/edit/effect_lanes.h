@@ -80,6 +80,8 @@ struct EffectPoint {
   // The value the point was read from, before any combining. For Volume this differs from `value`, which
   // is volume x expression; the editor needs the number that goes back into the operand.
   int rawValue = 0;
+  // True for the first point of a fade - the one where the ramp begins.
+  bool fadeStart = false;
   // True for the second point of a fade - the one at the far end - because editing THAT means editing
   // the fade's target rather than its length.
   bool fadeEnd = false;

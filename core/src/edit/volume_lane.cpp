@@ -22,12 +22,16 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
         current.volume = static_cast<int>(e.operand) & 0x7F;
         current.volumeOffset = e.offset;  // so a drag on this point can write the operand back
         current.tick = e.tick;
+        current.fadeStart = false;
+        current.fadeEnd = false;
         points.push_back(current);
         break;
       case 0xA8:  // Expression
         current.expression = static_cast<int>(e.operand) & 0x7F;
         current.expressionOffset = e.offset;
         current.tick = e.tick;
+        current.fadeStart = false;
+        current.fadeEnd = false;
         points.push_back(current);
         break;
       case 0xA9: {  // ExpressionFade: length then target, exactly as the player reads them
@@ -40,10 +44,14 @@ std::vector<VolumePoint> volumeLane(const Sequence& sequence, std::uint8_t track
         // The fade's own event owns both ends of the ramp, so both carry its offset - and editing the
         // START point of a fade is editing its LENGTH, while editing the END is editing its target.
         from.expressionOffset = e.offset;
+        from.fadeStart = true;
+        from.fadeEnd = false;
         points.push_back(from);
         current.expression = target;
         current.expressionOffset = e.offset;
         current.tick = e.tick + length;
+        current.fadeStart = false;
+        current.fadeEnd = true;
         points.push_back(current);
         break;
       }

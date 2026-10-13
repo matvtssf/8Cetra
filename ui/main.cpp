@@ -221,6 +221,11 @@ int main(int argc, char** argv) {
                                                "3 Sequencer, 4 MML, 5 Samples)."),
                                 QStringLiteral("n"));
   parser.addOption(railOption);
+  QCommandLineOption rackTabOption(
+      QStringLiteral("rack-tab"),
+      QStringLiteral("Select a 0-based effect rack tab (0 Main, 1..N inserted effects)."),
+      QStringLiteral("n"));
+  parser.addOption(rackTabOption);
   QCommandLineOption zoomOption(QStringLiteral("zoom"),
                                 QStringLiteral("Zoom the shared axis by this factor, for a headless check."),
                                 QStringLiteral("factor"));
@@ -540,6 +545,11 @@ int main(int argc, char** argv) {
     bool ok = false;
     const int n = parser.value(railOption).toInt(&ok);
     if (ok) QTimer::singleShot(600, [&window, n]() { window.selectRailForCheck(n - 1); });
+  }
+  if (parser.isSet(rackTabOption)) {
+    bool ok = false;
+    const int n = parser.value(rackTabOption).toInt(&ok);
+    if (ok) QTimer::singleShot(800, [&window, n]() { window.selectRackTabForCheck(n); });
   }
   if (parser.isSet(newSongOption)) {
     const QString spec = parser.value(newSongOption);
