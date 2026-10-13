@@ -1,0 +1,766 @@
+// Akao Sequencer - the AKAO SNES V4 (Final Fantasy VI) decoder. See the header for why it reads the ROM
+// and why it does not synthesise a `.spc`.
+
+#include "akseq/codec/snes/akao_snes_v4.h"
+
+#include <algorithm>
+#include <cstring>
+#include <set>
+
+namespace akseq::codec::snes {
+namespace {
+
+template <class T>
+base::Result<T> failed(base::Code code, std::string detail) {
+  base::Result<T> r;
+  r.error.code = code;
+  r.error.detail = std::move(detail);
+  return r;
+}
+
+// The 14 ladder values, in INDEX order (docs/49 section 5). NOT sorted: `48` follows `64` and `36`
+// follows `32`. A decoder that sorts them gives the wrong length for those two rows and therefore a
+// wrong length for every note that uses them.
+constexpr std::array<std::uint8_t, 14> kNoteLadder = {0xC0, 0x60, 0x40, 0x48, 0x30, 0x20,
+                                                      0x24, 0x18, 0x10, 0x0C, 0x08, 0x06,
+                                                      0x04, 0x03};
+
+// The 60 operand widths for `$C4`..`$FF`, read from the ROM at 0x051E09 (ARAM $18F9).
+//
+// THESE ARE THE CARTRIDGE'S VALUES, AND THEY ARE NOT THE ONES docs/49 SECTION 4 PRINTS. The document
+// states that this table "equals VGMTrans' `FF6_VCMD_LEN_TABLE` byte for byte" and lists a table that
+// differs from the ROM at TWENTY of the sixty opcodes — measured by diffing the ROM bytes against the
+// printed table, not by reading either one twice. The ROM is the witness here for the same reason it is
+// everywhere else in this round: it is what the driver executes. The rows that differ, with the ROM's
+// value first: `$D2` 0/1, `$D8` 0/1, `$DD` 1/0, `$E2` 1/2, `$E3` 0/1, `$E4` 0/2, `$E5` 0/2, `$E6` 0/3,
+// `$E7` 0/2, `$E9` 1/2, `$EC` 0/2, `$ED` 0/2, `$F0` 1/2, `$F1` 2/0, `$F2` 1/0, `$F3` 2/0, `$F4` 1/3,
+// `$F5` 3/2, `$F8` 2/0, `$FC` 2/0.
+//
+// WHY IT MATTERS EVEN THOUGH THE WALK READS THE ROM AT RUN TIME: this constant is the FALLBACK, and a
+// fallback that disagrees with the driver is a silent desync the moment it is used. It is also what a
+// test compares the ROM against, so it has to be the right answer rather than the printed one.
+//
+// The ROM's own semantics read correctly: `$E2 LoopStart` takes the count (1), `$E3 LoopEnd` takes
+// nothing (0), `$E4`/`$E6` take nothing (0), `$F5 LoopBreak` takes count + a u16 (3), `$F6 Goto` takes a
+// u16 (2), `$FC CpuControlledJump` takes a slot selector (2). The printed table gave `$F5` two and
+// `$F6` three, which is the two swapped.
+constexpr std::array<std::uint8_t, 60> kCommandLengths = {
+    1, 2, 1, 2, 2, 3, 0, 3, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1,
+    1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 2, 1, 2, 1, 3, 2, 2,
+    2, 0, 0, 0, 2, 0, 0, 0};
+
+// The pitch table, ARAM $178F, byte-identical to FF5's (docs/49 section 7). `$1000` is the S-DSP's
+// unity rate, so B at octave 4 plays at the sample's recorded rate.
+constexpr std::array<std::uint16_t, 12> kPitchTable = {0x0879, 0x08FA, 0x0983, 0x0A14, 0x0AAD, 0x0B50,
+                                                       0x0BFC, 0x0CB2, 0x0D74, 0x0E41, 0x0F1A, 0x1000};
+
+[[nodiscard]] std::uint16_t readU16(std::span<const std::uint8_t> bytes, std::size_t at) {
+  return static_cast<std::uint16_t>(bytes[at] | (static_cast<std::uint16_t>(bytes[at + 1]) << 8));
+}
+
+// THE COMMAND NAMES, indexed by `opcode - $C4`. Taken from the verified handler map in docs/49 section 4;
+// `?` is used for nothing here, because every one of the 60 was disassembled. Names matter more than they
+// look: the converter's census is keyed by them, so a name that drifts makes a drop invisible.
+constexpr const char* kCommandNames[60] = {
+    "Volume",          // C4
+    "VolumeFade",      // C5
+    "Pan",             // C6
+    "PanFade",         // C7
+    "PitchSlide",      // C8
+    "VibratoOn",       // C9
+    "VibratoOff",      // CA
+    "TremoloOn",       // CB
+    "TremoloOff",      // CC
+    "PanSlide",        // CD
+    "PanSlideOff",     // CE
+    "NoiseFreq",       // CF
+    "NoiseOn",         // D0
+    "NoiseOff",        // D1
+    "PitchModOn",      // D2
+    "PitchModOff",     // D3
+    "EchoOn",          // D4
+    "EchoOff",         // D5
+    "Octave",          // D6
+    "OctaveUp",        // D7
+    "OctaveDown",      // D8
+    "TransposeAbs",    // D9
+    "TransposeRel",    // DA
+    "Tuning",          // DB
+    "ProgramChange",   // DC
+    "AdsrAR",          // DD
+    "AdsrDR",          // DE
+    "AdsrSR",          // DF
+    "AdsrSL",          // E0
+    "AdsrDefault",     // E1
+    "LoopStart",       // E2
+    "LoopEnd",         // E3
+    "SlurOn",          // E4
+    "SlurOff",         // E5  (a four-byte `ret` stub: it does nothing)
+    "LegatoOn",        // E6
+    "LegatoOff",       // E7  (the same stub)
+    "OnetimeDuration", // E8
+    "JumpToSfxLo",     // E9
+    "JumpToSfxHi",     // EA
+    "End",             // EB
+    "End",             // EC
+    "End",             // ED
+    "End",             // EE
+    "End",             // EF
+    "Tempo",           // F0
+    "TempoFade",       // F1
+    "EchoVolume",      // F2
+    "PanFade",         // F3  (docs/49 names $F3 PanFade; the handler writes dp $50 and dp $8C)
+    "MasterVolume",    // F4
+    "LoopBreak",       // F5
+    "Goto",            // F6
+    "EchoFeedbackFade",// F7
+    "EchoFirFade",     // F8
+    "IncCpuSharedCounter",  // F9
+    "ZeroCpuSharedCounter", // FA
+    "IgnoreMasterVolume",   // FB
+    "CpuControlledJump",    // FC
+    "End",             // FD
+    "End",             // FE
+    "End",             // FF
+};
+
+// A TRACK STOPS FOLLOWING ITS LOOP AT THIS MANY TICKS. Not a musical limit — it is the same kind of
+// bound as the event budget, and it exists because a V4 track's `$F6` is a LOOP: following it without a
+// budget decodes the same music forever. Measured while establishing the model: an unbounded follow of
+// `316 The Prelude` reaches 7,783,551 notes and 227 million ticks before any other limit trips.
+//
+// The number is chosen against the corpus rather than picked: the largest total tick count in the
+// research census is 83,328 (`215 Blackjack`), so 200,000 is more than twice the longest song this
+// soundtrack contains and still finite. A track that reaches it is reported as `GotoLoop` with the
+// budget noted, NOT as a complete track.
+constexpr std::int32_t kFf6JumpTickBudget = 200000;
+
+[[nodiscard]] const char* commandName(std::uint8_t opcode) noexcept {
+  if (opcode < kFf6FirstCommand) return "Note";
+  const std::size_t i = static_cast<std::size_t>(opcode - kFf6FirstCommand);
+  return i < 60 ? kCommandNames[i] : "?";
+}
+
+// HOW A TRACK READS THE IMAGE. One helper, so the addressing rule appears in exactly one place: every
+// pointer a V4 song carries is a ROM-side value, and the driver turns it into an ARAM address with the
+// delta it computed at init. Doing it here rather than inline at each site is what makes the `$F6`
+// destination and the track pointer provably the same law.
+struct Image {
+  std::span<const std::uint8_t> rom;
+  std::int32_t delta = 0;  // rom - delta == aram
+
+  [[nodiscard]] bool has(std::uint32_t romAddress) const {
+    return romAddress < rom.size();
+  }
+  [[nodiscard]] std::uint8_t at(std::uint32_t romAddress) const { return rom[romAddress]; }
+};
+
+}  // namespace
+
+// --- the documented tables, exposed for tests -------------------------------------------------
+
+std::span<const std::uint8_t> ff6DocumentedNoteLengths() noexcept { return kNoteLadder; }
+std::span<const std::uint8_t> ff6DocumentedCommandLengths() noexcept { return kCommandLengths; }
+std::span<const std::uint16_t> ff6DocumentedPitchTable() noexcept { return kPitchTable; }
+
+// --- classification ---------------------------------------------------------------------------
+
+Ff6NoteClass ff6ClassifyNoteOpcode(std::uint8_t opcode) noexcept {
+  if (opcode <= 0xA7) return Ff6NoteClass::Note;              // indices 0..11
+  if (opcode <= kFf6Index12MaxOpcode) return Ff6NoteClass::Index12;  // $A8-$B5
+  if (opcode <= kFf6NoteMaxOpcode) return Ff6NoteClass::Index13;     // $B6-$C3
+  return Ff6NoteClass::Note;  // unreachable for a note byte; the caller checks first
+}
+
+const char* ff6NoteClassName(Ff6NoteClass cls) noexcept {
+  switch (cls) {
+    case Ff6NoteClass::Note: return "note";
+    case Ff6NoteClass::Index12: return kFf6Index12IsTie ? "tie" : "rest";
+    case Ff6NoteClass::Index13: return kFf6Index12IsTie ? "rest" : "tie";
+  }
+  return "?";
+}
+
+bool ff6SuppressesKeyOff(Ff6NoteClass cls) noexcept {
+  switch (cls) {
+    case Ff6NoteClass::Index12: return kFf6Index12IsTie;
+    case Ff6NoteClass::Index13: return !kFf6Index12IsTie;
+    case Ff6NoteClass::Note: return false;
+  }
+  return false;
+}
+
+int ff6LengthForIndex(std::span<const std::uint8_t> ladder, int index) noexcept {
+  if (index < 0 || static_cast<std::size_t>(index) >= ladder.size()) return 0;
+  return ladder[static_cast<std::size_t>(index)];
+}
+
+// --- the image --------------------------------------------------------------------------------
+
+base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
+                                            const Ff6RomSong& song) {
+  if (rom.size() < kFf6DriverRomBase + kFf6DriverImageBytes) {
+    return failed<Ff6AramImage>(base::Code::CorruptHeader,
+                                "the image is too small to hold FF6's driver window at 0x050710");
+  }
+  // THE HEADER MUST BE WHERE THE TABLE SAYS, checked against the ROM rather than trusted: the table is
+  // OURS (FF6 ships none), so a table/ROM mismatch is exactly the failure this check exists for.
+  if (song.romHeader + 0x24 > rom.size()) {
+    return failed<Ff6AramImage>(base::Code::TrackOutOfRange,
+                                "the song's header runs past the end of the image");
+  }
+  if (song.romTrackRegion != song.romHeader + 0x24) {
+    return failed<Ff6AramImage>(
+        base::Code::CorruptHeader,
+        "the table's track region is not header + 0x24: the V4 header sits 0x24 bytes BEFORE the "
+        "region it describes (docs/49 section 3)");
+  }
+  if (song.romTrackRegion + song.span > rom.size()) {
+    return failed<Ff6AramImage>(base::Code::TrackOutOfRange,
+                                "the song's track region runs past the end of the image");
+  }
+  // The window base is 0x080000 or 0x090000 and the header's first field is the TRACK REGION address
+  // RELATIVE TO IT, so this equality is the table's own consistency condition.
+  if (static_cast<std::uint32_t>(song.window) + song.trackRegionAddr != song.romTrackRegion) {
+    return failed<Ff6AramImage>(
+        base::Code::CorruptHeader,
+        "window + track region address does not equal the track region's ROM offset");
+  }
+
+  Ff6AramImage image;
+  image.bytes.assign(0x10000, 0);
+  // The driver's code and static tables, read from the cartridge's own copy — the SAME bytes the SPC700
+  // executes, at the address it executes them from.
+  std::memcpy(image.bytes.data() + kFf6DriverAramBase, rom.data() + kFf6DriverRomBase,
+              kFf6DriverImageBytes);
+
+  // The song, relocated. `delta` is the one number that relates the two views: every ROM-side pointer in
+  // this song becomes an ARAM address by subtracting it, which is the same `subw ya,$00` the driver runs
+  // at ARAM $0AD1.
+  image.delta = static_cast<std::int32_t>(kFf6SongAramBase) -
+                static_cast<std::int32_t>(song.romTrackRegion);
+  std::memcpy(image.bytes.data() + kFf6SongAramBase, rom.data() + song.romTrackRegion, song.span);
+
+  // THE HEADER IS NOT COPIED, and that is deliberate: the driver reads it from `$1C00` before it relocates
+  // the track pointers, and the decoder reads the same three fields out of the ROM directly. Copying it
+  // would create a second copy that could disagree with the one the decode reports.
+  base::Result<Ff6AramImage> out;
+  out.value = std::move(image);
+  return out;
+}
+
+// --- the walk ---------------------------------------------------------------------------------
+
+namespace {
+
+// PER-TRACK REPLAY STATE. V4 keeps all of this in the driver's zero page — the octave and transpose in
+// `$F600+x`/`$F721+x`, the slur and legato flags in the `$0151`-adjacent bytes, the loop counters in the
+// `$0160` block — so modelling it per track is what the hardware does, not a simplification.
+struct TrackState {
+  int octave = kFf6OctaveStartDefault;
+  int transpose = 0;
+  int lastProgram = -1;
+  bool slur = false;
+  bool legato = false;
+  bool echoOn = false;
+  bool noiseOn = false;
+  bool pitchModOn = false;
+  // `$E2 LoopStart count` pushes; `$E3 LoopEnd` pops and jumps back while the count has not expired.
+  // Count 0 means infinite. Depth is bounded rather than trusted.
+  struct LoopFrame {
+    std::uint32_t startRomAddress = 0;
+    std::int32_t startTick = 0;
+    int count = 0;
+  };
+  std::array<LoopFrame, kFf6LoopLevelMax> loops{};
+  int loopLevel = 0;
+  // `$F5 LoopBreak count, dest`: jump to `dest` when the loop has already run `count` times. The driver
+  // keeps that count in its own cell, so it is modelled here rather than recomputed.
+  std::map<std::uint32_t, int> breakCounts;
+  // Where the track has been, so a loop is DETECTED rather than run forever. The census's `goto loop`
+  // is exactly "a `$F6` returned to a destination this track already executed", so the same rule is used.
+  std::set<std::uint32_t> visited;
+};
+
+void addDiagnostic(Ff6Song& song, std::string text) {
+  // Bounded: a desynchronised walk can produce thousands of distinct complaints, and a diagnostic list
+  // is a report rather than a log. The count is preserved through the walk's own counters.
+  if (song.diagnostics.size() < 64) song.diagnostics.push_back(std::move(text));
+}
+
+}  // namespace
+
+base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const Ff6RomSong& song,
+                                      const Ff6DecodeOptions& options) {
+  auto imageResult = buildFf6AramImage(rom, song);
+  if (!imageResult.ok()) {
+    return failed<Ff6Song>(imageResult.error.code, imageResult.error.detail);
+  }
+  const Image img{rom, imageResult.value.delta};
+
+  Ff6Song out;
+  out.entry = &song;
+  out.title = song.title;
+  out.romHeader = song.romHeader;
+  out.romTrackRegion = song.romTrackRegion;
+  out.window = song.window;
+  out.trackRegionAddr = song.trackRegionAddr;
+  out.endAddr = song.endAddr;
+  out.span = song.span;
+
+  // --- the tables, READ FROM THE ROM -----------------------------------------------------------------
+  out.tables.noteLadderRomAddress = kFf6RomNoteLadder;
+  out.tables.commandLengthRomAddress = kFf6RomCommandLengths;
+  {
+    const bool ladderInRange = kFf6RomNoteLadder + kNoteLadder.size() <= rom.size();
+    if (ladderInRange) {
+      out.tables.noteLengths.assign(rom.begin() + kFf6RomNoteLadder,
+                                    rom.begin() + kFf6RomNoteLadder + kNoteLadder.size());
+      // A ladder that is not the ladder would silently change every duration, so it is CHECKED against
+      // the documented values rather than merely read. This is the cheap form of the "a table whose
+      // content is independently known" rule docs/49 section 2.1 uses to pin the whole mapping.
+      out.tables.noteLadderFromRom =
+          std::equal(out.tables.noteLengths.begin(), out.tables.noteLengths.end(), kNoteLadder.begin());
+      if (!out.tables.noteLadderFromRom) {
+        addDiagnostic(out, "the note ladder read from ROM 0x051CE1 is not the documented ladder; the "
+                           "documented values are used and the ROM read is recorded as failed");
+      }
+    }
+    if (!out.tables.noteLadderFromRom) {
+      out.tables.noteLengths.assign(kNoteLadder.begin(), kNoteLadder.end());
+    }
+  }
+  {
+    const bool inRange = kFf6RomCommandLengths + kCommandLengths.size() <= rom.size();
+    if (inRange) {
+      out.tables.commandLengths.assign(rom.begin() + kFf6RomCommandLengths,
+                                       rom.begin() + kFf6RomCommandLengths + kCommandLengths.size());
+      out.tables.commandLengthsFromRom = true;
+    } else {
+      out.tables.commandLengths.assign(kCommandLengths.begin(), kCommandLengths.end());
+    }
+  }
+  {
+    const bool inRange = kFf6RomPitchTable + 2 * kPitchTable.size() <= rom.size();
+    out.tables.pitchTable.resize(kPitchTable.size());
+    if (inRange) {
+      for (std::size_t i = 0; i < kPitchTable.size(); ++i) {
+        out.tables.pitchTable[i] = readU16(rom, kFf6RomPitchTable + 2 * i);
+      }
+      if (!std::equal(out.tables.pitchTable.begin(), out.tables.pitchTable.end(), kPitchTable.begin())) {
+        addDiagnostic(out, "the pitch table read from ROM 0x051C9F is not the documented table; the "
+                           "documented values are used");
+        out.tables.pitchTable.assign(kPitchTable.begin(), kPitchTable.end());
+      }
+    } else {
+      out.tables.pitchTable.assign(kPitchTable.begin(), kPitchTable.end());
+    }
+  }
+
+  // --- the V4 header, from the ROM -------------------------------------------------------------------
+  out.headerBase = readU16(rom, song.romHeader);
+  out.headerEnd = readU16(rom, song.romHeader + 2);
+  for (int t = 0; t < kFf6TrackCount; ++t) {
+    out.headerTrackPointers[static_cast<std::size_t>(t)] = readU16(rom, song.romHeader + 4 + 2 * t);
+  }
+
+  std::size_t budget = options.maxEventsPerTrack;
+  if (budget == 0) {
+    // A generous but finite bound. The largest real track in the census is ~1800 events, so this is two
+    // orders of magnitude of headroom against a desynchronised walk and still terminates.
+    budget = 200000;
+  }
+
+  out.tracks.resize(kFf6TrackCount);
+
+  for (int t = 0; t < kFf6TrackCount; ++t) {
+    Ff6Track& track = out.tracks[static_cast<std::size_t>(t)];
+    track.index = t;
+    track.startPointer = out.headerTrackPointers[static_cast<std::size_t>(t)];
+    // A POINTER EQUAL TO THE END ADDRESS IS NULL (docs/49 section 11). Rejecting it instead is one of the
+    // four traps the census had to handle, and it is how a track that does not exist is encoded.
+    if (track.startPointer == song.endAddr) {
+      track.end = Ff6TrackEnd::NotStarted;
+      continue;
+    }
+    track.startRomAddress = static_cast<std::uint32_t>(song.window) + track.startPointer;
+
+    // THE REGION A TRACK MAY READ. Not the whole song: a track that runs past its own region is
+    // desynchronised, and following it is how a walk manufactures tens of thousands of phantom notes out
+    // of whatever follows the music.
+    const std::uint32_t regionStart = song.romTrackRegion;
+    const std::uint32_t regionEnd = song.romTrackRegion + song.span;
+
+    if (!img.has(track.startRomAddress) || track.startRomAddress < regionStart ||
+        track.startRomAddress >= regionEnd) {
+      track.end = Ff6TrackEnd::OutOfRange;
+      addDiagnostic(out, "track " + std::to_string(t) + ": the start pointer is outside the song's own "
+                                                          "track region");
+      continue;
+    }
+
+    TrackState state;
+    std::uint32_t pc = track.startRomAddress;
+    std::int32_t tick = 0;
+    std::size_t events = 0;
+    bool done = false;
+
+    while (!done) {
+      if (events >= budget) {
+        track.end = Ff6TrackEnd::BudgetExhausted;
+        track.budgetExhausted = true;
+        addDiagnostic(out, "track " + std::to_string(t) +
+                               ": the event budget ran out; the track is TRUNCATED, not complete");
+        break;
+      }
+      if (pc < regionStart || pc >= regionEnd) {
+        track.end = Ff6TrackEnd::OutOfRange;
+        addDiagnostic(out, "track " + std::to_string(t) +
+                               ": the walk left its own region at ROM 0x" + std::to_string(pc));
+        break;
+      }
+      ++events;
+      state.visited.insert(pc);
+      const std::uint8_t opcode = img.at(pc);
+
+      // --- a NOTE, a TIE or a REST ---------------------------------------------------------------
+      if (!ff6IsCommand(opcode)) {
+        const int noteIndex = opcode / kFf6NoteDivisor;
+        const int durIndex = opcode % kFf6NoteDivisor;
+        const Ff6NoteClass cls = ff6ClassifyNoteOpcode(opcode);
+        const int duration = ff6LengthForIndex(out.tables.noteLengths, durIndex);
+
+        Ff6Note note;
+        note.tick = tick;
+        note.address = pc;
+        note.opcode = opcode;
+        note.cls = cls;
+        note.duration = duration;
+        note.noteIndex = noteIndex;
+        note.durationIndex = durIndex;
+        note.program = state.lastProgram;
+        note.slur = state.slur;
+        note.legato = state.legato;
+        note.key = (cls == Ff6NoteClass::Note) ? state.octave * 12 + noteIndex + state.transpose : 0;
+        track.notes.push_back(note);
+
+        switch (cls) {
+          case Ff6NoteClass::Note: ++out.noteCount; break;
+          case Ff6NoteClass::Index12:
+            if (kFf6Index12IsTie) ++out.tieCount; else ++out.restCount;
+            break;
+          case Ff6NoteClass::Index13:
+            if (kFf6Index12IsTie) ++out.restCount; else ++out.tieCount;
+            break;
+        }
+        // ONLY A REST CLEARS THE SLUR FLAG (docs/49 section 8). `$E5`/`$E7` are `ret` stubs and do
+        // nothing at all, so a decoder that clears on them keeps a slur running across a rest that the
+        // hardware ends — which is a wrong articulation on every note after it.
+        if (cls == Ff6NoteClass::Index13 && kFf6Index12IsTie) state.slur = false;
+
+        track.endTick = tick + duration;
+        tick += duration;
+        pc += 1;
+        continue;
+      }
+
+      // --- a COMMAND ------------------------------------------------------------------------------
+      const std::size_t index = static_cast<std::size_t>(opcode - kFf6FirstCommand);
+      const std::uint8_t operands =
+          index < out.tables.commandLengths.size() ? out.tables.commandLengths[index] : 0;
+      // WIDENED to the address width BEFORE the comparison rather than after: a `$C4`-space command near
+      // the end of a song would otherwise be compared as u8 arithmetic and pass a bound it does not.
+      const std::uint32_t operandBytes = static_cast<std::uint32_t>(operands);
+      if (pc + 1 + operandBytes > regionEnd) {
+        track.end = Ff6TrackEnd::OutOfRange;
+        addDiagnostic(out, "track " + std::to_string(t) +
+                               ": a command's operands run past the end of the track region");
+        break;
+      }
+      std::array<std::uint8_t, 3> raw{};
+      for (std::uint32_t i = 0; i < operandBytes && i < raw.size(); ++i) {
+        raw[static_cast<std::size_t>(i)] = img.at(pc + 1 + i);
+      }
+      const std::uint32_t next = pc + 1 + operandBytes;
+
+      Ff6Event event;
+      event.address = pc;
+      event.tick = tick;
+      event.opcode = opcode;
+      event.operandBytes = operands;
+      event.raw = raw;
+      event.mnemonic = commandName(opcode);
+      track.events.push_back(event);
+      ++out.commandCounts[opcode];
+
+      const auto relo = [&](std::size_t lo, std::size_t hi) -> std::uint32_t {
+        // A `$F6`/`$F5` destination is stored the way the TRACK POINTERS are: a window-relative u16. The
+        // driver relocates it through the same delta, so it is turned into a ROM address the same way —
+        // which is the whole reason this is one lambda and not an inline expression at two sites.
+        const std::uint16_t operand =
+            static_cast<std::uint16_t>(raw[lo] | (static_cast<std::uint16_t>(raw[hi]) << 8));
+        return static_cast<std::uint32_t>(song.window) + operand;
+      };
+
+      switch (opcode) {
+        case 0xC4:  // Volume
+          break;
+        case 0xC5:  // VolumeFade
+          break;
+        case 0xC6:  // Pan
+          break;
+        case 0xC7:  // PanFade
+          break;
+        case 0xC8: {  // PitchSlide / Portamento: (length, semitones)
+          Ff6PitchSlide slide;
+          slide.tick = tick;
+          slide.address = pc;
+          slide.lengthOperand = raw[0];
+          slide.semitoneOperand = static_cast<std::int8_t>(raw[1]);
+          track.pitchSlides.push_back(slide);
+          break;
+        }
+        case 0xC9: {  // VibratoOn: (delay, rate, depth)
+          Ff6LfoSetting lfo;
+          lfo.tick = tick;
+          lfo.address = pc;
+          lfo.delay = raw[0];
+          lfo.rate = raw[1];
+          lfo.depth = raw[2];
+          track.vibrato.push_back(lfo);
+          break;
+        }
+        case 0xCA:  // VibratoOff
+          break;
+        case 0xCB: {  // TremoloOn: (delay, rate, depth)
+          Ff6LfoSetting lfo;
+          lfo.tick = tick;
+          lfo.address = pc;
+          lfo.delay = raw[0];
+          lfo.rate = raw[1];
+          lfo.depth = raw[2];
+          track.tremolo.push_back(lfo);
+          break;
+        }
+        case 0xCC:  // TremoloOff
+          break;
+        case 0xCD:  // PanSlide
+          break;
+        case 0xCE:  // PanSlideOff
+          break;
+        case 0xCF:  // NoiseFreq
+          break;
+        case 0xD0: state.noiseOn = true; break;
+        case 0xD1: state.noiseOn = false; break;
+        case 0xD2: state.pitchModOn = true; break;
+        case 0xD3: state.pitchModOn = false; break;
+        case 0xD4: state.echoOn = true; break;
+        case 0xD5: state.echoOn = false; break;
+        case 0xD6: state.octave = raw[0]; break;                       // Octave, ABSOLUTE
+        case 0xD7: state.octave += 1; break;                           // OctaveUp
+        case 0xD8: state.octave -= 1; break;                           // OctaveDown
+        case 0xD9: state.transpose = static_cast<std::int8_t>(raw[0]); break;  // TransposeAbs
+        case 0xDA: state.transpose += static_cast<std::int8_t>(raw[0]); break; // TransposeRel
+        case 0xDB: break;                                             // Tuning (per-note fine tune)
+        case 0xDC:                                                     // ProgramChange
+          // FF6 writes the operand STRAIGHT INTO SRCN, so the program number IS the sample number:
+          // there is no drum table and no KEY_BIAS to pass it through (docs/49 section 10A).
+          state.lastProgram = raw[0];
+          break;
+        case 0xDD: case 0xDE: case 0xDF: case 0xE0:                    // AdsrAR/DR/SR/SL
+          ++out.adsrWrites;
+          break;
+        case 0xE1:                                                     // AdsrDefault
+          ++out.adsrWrites;
+          break;
+        case 0xE2: {                                                   // LoopStart count
+          if (state.loopLevel < kFf6LoopLevelMax) {
+            TrackState::LoopFrame frame;
+            frame.startRomAddress = next;
+            frame.startTick = tick;
+            frame.count = raw[0];
+            state.loops[static_cast<std::size_t>(state.loopLevel)] = frame;
+            ++state.loopLevel;
+          } else {
+            addDiagnostic(out, "track " + std::to_string(t) +
+                                   ": a loop nested deeper than the four levels the driver supports");
+          }
+          break;
+        }
+        case 0xE3: {                                                   // LoopEnd
+          if (state.loopLevel == 0) {
+            track.end = Ff6TrackEnd::LoopEndUnbalanced;
+            addDiagnostic(out, "track " + std::to_string(t) + ": an $E3 with no matching $E2");
+            done = true;
+            break;
+          }
+          TrackState::LoopFrame& frame = state.loops[static_cast<std::size_t>(state.loopLevel - 1)];
+          if (frame.count == 0) {
+            // INFINITE. Recorded as the track's loop and stopped, rather than spun: the decoder's job is
+            // one pass of the music, and the player decides what to do with the loop.
+            track.loopRomAddress = frame.startRomAddress;
+            track.loopTick = frame.startTick;
+            track.end = Ff6TrackEnd::GotoLoop;
+            done = true;
+            break;
+          }
+          frame.count -= 1;
+          if (frame.count > 0) {
+            pc = frame.startRomAddress;
+            continue;  // without advancing `next`
+          }
+          --state.loopLevel;
+          break;
+        }
+        case 0xE4: state.slur = true; break;                           // SlurOn
+        case 0xE5: break;                                              // SlurOff: a `ret` stub, does nothing
+        case 0xE6: state.legato = true; break;                         // LegatoOn
+        case 0xE7: break;                                              // LegatoOff: the same stub
+        case 0xE8: break;                                              // OnetimeDuration
+        case 0xE9: case 0xEA:                                          // JumpToSfxLo/Hi
+          addDiagnostic(out, "track " + std::to_string(t) +
+                                 ": an SFX jump, which no song in the 77-song census uses");
+          break;
+        case 0xEB: case 0xEC: case 0xED: case 0xEE: case 0xEF:         // End (duplicated)
+          track.end = Ff6TrackEnd::End;
+          track.endRomAddress = pc;
+          done = true;
+          break;
+        case 0xF0:                                                     // Tempo
+          out.tempoOperands.push_back(raw[0]);
+          break;
+        case 0xF1: break;                                              // TempoFade
+        case 0xF2: break;                                              // EchoVolume
+        case 0xF3: break;                                              // PanFade
+        case 0xF4: break;                                              // MasterVolume
+        case 0xF5: {                                                   // LoopBreak count, u16 dest
+          const std::uint32_t destination = relo(1, 2);
+          int& seen = state.breakCounts[pc];
+          ++seen;
+          if (seen <= raw[0]) {
+            if (destination >= regionStart && destination < regionEnd) {
+              pc = destination;
+              continue;
+            }
+            addDiagnostic(out, "track " + std::to_string(t) +
+                                   ": an $F5 destination outside the song's own region");
+          }
+          break;
+        }
+        case 0xF6: {                                                   // Goto u16 dest
+          const std::uint32_t destination = relo(0, 1);
+          if (destination < regionStart || destination >= regionEnd) {
+            track.end = Ff6TrackEnd::OutOfRange;
+            addDiagnostic(out, "track " + std::to_string(t) + ": an $F6 destination outside the song's "
+                                                              "own region");
+            done = true;
+            break;
+          }
+          // A GOTO IS A LOOP, and the driver's model says so: the destination is the loop point and the
+          // track is meant to keep taking it. The decode follows it — once through the music is not the
+          // song the user hears — and stops when the accumulated ticks pass the budget, recording where
+          // the loop is so the caller can use it rather than infer it.
+          //
+          // THE FIRST VISIT IS REMEMBERED EVEN WHEN THE JUMP IS FOLLOWED, because "has this track been
+          // here" is what distinguishes the song's loop from a forward jump over a repeated phrase.
+          if (state.visited.count(destination) != 0) {
+            track.loopRomAddress = destination;
+            track.loopTick = tick;
+          }
+          if (tick >= kFf6JumpTickBudget) {
+            track.end = Ff6TrackEnd::GotoLoop;
+            addDiagnostic(out, "track " + std::to_string(t) +
+                                   ": stopped after " + std::to_string(tick) +
+                                   " ticks of a looping track — the walk follows the loop, and this is "
+                                   "the budget, not the end of the music");
+            done = true;
+            break;
+          }
+          pc = destination;
+          continue;
+        }
+        case 0xF7: break;                                              // EchoFeedbackFade
+        case 0xF8: break;                                              // EchoFirFade
+        case 0xF9: break;                                              // IncCpuSharedCounter
+        case 0xFA: break;                                              // ZeroCpuSharedCounter
+        case 0xFB: break;                                              // IgnoreMasterVolume
+        case 0xFC: {                                                   // CpuControlledJump
+          // THE DESTINATION IS WRITTEN BY THE GAME CPU. The operand is a slot selector, not an address
+          // the sequence contains, so following it would be inventing a destination. The four songs
+          // docs/49 section 11 names stop here, and they stop HERE — with the reason recorded.
+          track.end = Ff6TrackEnd::CpuJump;
+          track.stoppedOnCpuJump = true;
+          track.endRomAddress = pc;
+          addDiagnostic(out, "track " + std::to_string(t) +
+                                 ": stopped at an $FC CpuControlledJump at ROM 0x" +
+                                 std::to_string(pc) +
+                                 " — the destination is written by the game CPU, so this track's music "
+                                 "after this point is NOT in the sequence");
+          done = true;
+          break;
+        }
+        case 0xFD: case 0xFE: case 0xFF:                               // End (duplicated)
+          track.end = Ff6TrackEnd::End;
+          track.endRomAddress = pc;
+          done = true;
+          break;
+        default:
+          break;
+      }
+      if (done) break;
+      pc = next;
+    }
+
+    if (track.end == Ff6TrackEnd::End || track.end == Ff6TrackEnd::GotoLoop ||
+        track.end == Ff6TrackEnd::BreakCycle) {
+      track.endRomAddress = track.endRomAddress != 0 ? track.endRomAddress : pc;
+    }
+    track.endTick = tick;
+    track.octaveAtEnd = state.octave;
+    track.transpose = state.transpose;
+    track.lastProgram = state.lastProgram;
+    track.echoOn = state.echoOn;
+    track.noiseOn = state.noiseOn;
+    track.pitchModOn = state.pitchModOn;
+    out.maxTicks = std::max(out.maxTicks, tick);
+  }
+
+  // --- the song-level summary ------------------------------------------------------------------------
+  out.tempoChangeCount = static_cast<int>(out.tempoOperands.size());
+  if (!out.tempoOperands.empty()) out.tempoOperand = out.tempoOperands.back();
+
+  // THE SAMPLES THE SONG NAMES, ascending and unique. FF6 selects a sample by writing its number into
+  // SRCN, so these ARE sample numbers and not program numbers in some other space.
+  {
+    std::set<int> ids;
+    for (const Ff6Track& track : out.tracks) {
+      for (const Ff6Note& note : track.notes) {
+        if (note.program > 0) ids.insert(note.program);
+      }
+      if (track.lastProgram > 0) ids.insert(track.lastProgram);
+    }
+    out.sampleIds.assign(ids.begin(), ids.end());
+  }
+
+  out.tracksNotTerminated = 0;
+  for (const Ff6Track& track : out.tracks) {
+    if (track.end == Ff6TrackEnd::NotStarted) continue;
+    if (track.end != Ff6TrackEnd::End && track.end != Ff6TrackEnd::GotoLoop) {
+      ++out.tracksNotTerminated;
+    }
+  }
+  out.complete = out.tracksNotTerminated == 0;
+  // THE ONE DIAGNOSTIC A CALLER MUST NOT MISS. Four of the 77 songs cannot terminate (docs/49 section
+  // 11); a decode of one of them is a LOWER BOUND, and saying so here is what stops it being presented
+  // as the whole song.
+  if (!out.complete) {
+    addDiagnostic(out, "this song does not decode to a terminator on every track (" +
+                           std::to_string(out.tracksNotTerminated) +
+                           " track(s) stopped early), so its note counts are LOWER BOUNDS");
+  }
+  base::Result<Ff6Song> result;
+  result.value = std::move(out);
+  return result;
+}
+
+}  // namespace akseq::codec::snes

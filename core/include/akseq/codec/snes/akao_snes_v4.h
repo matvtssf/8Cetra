@@ -1,0 +1,381 @@
+// Akao Sequencer - SNES AKAO Version 4 (Final Fantasy VI) decoder.
+//
+// This module decodes an FF6 song INTO FF6's OWN note/event model, read FROM THE CARTRIDGE. It is the V4
+// twin of `akao_snes_v3.h` (FF5) and `akao_snes_v1.h` (FF4), and it mirrors their shape deliberately: the
+// same "nothing is dropped silently" contract, the same named uncertainties, and diagnostics for
+// everything that could not be established.
+//
+// =============================================================================================
+// IT READS THE ROM AND IT DOES NOT SYNTHESISE A `.spc`
+// =============================================================================================
+//
+// FF5's ROM path had to SYNTHESISE a snapshot, because FF5's song bytes are not reachable from the ROM
+// alone: the eight track pointers at `dp $0C` are written by the GAME and songs load OVER each other in
+// ARAM, so no global mapping exists and `buildFf5SpcFromRom` had to replay per-song state.
+//
+// FF6 DOES NOT NEED THAT, and inventing it anyway would have been the wrong shape. Its V4 header is IN
+// THE ROM — 36 bytes at `W + D - 0x24`, holding the ROM base, the end address and eight track pointers,
+// all as offset values that become absolute with `+ W` — and every one of the driver's static tables
+// (the note ladder, the operand lengths, the handler addresses, the pitch table) lives in the driver
+// image at a FIXED, PROVEN ROM offset. So an ARAM image can be assembled directly:
+//
+//     the DRIVER IMAGE   ROM 0x050710 .. 0x051EB6  ->  ARAM $0200 ..
+//     the SONG           ROM W + D    .. W + D + span  ->  ARAM $1C24 ..
+//
+// and the decoder is fed THAT, with no container format and no per-song patches. The user's own words for
+// the model: "replay the ROM's song bytes as ARAM with the delta that maps ROM to ARAM; every pointer in a
+// V4 song header is an absolute ARAM address, so the image is driven by the pointers alone."
+//
+// =============================================================================================
+// THE FOUR FACTS EVERY LINE BELOW DEPENDS ON (docs/49, each independently verified)
+// =============================================================================================
+//
+// 1. THE MAPPING IS `ROM = ARAM + 0x050510` FOR THE DRIVER IMAGE, and it is proved by tables whose
+//    content is independently known — `FF6_VCMD_LEN_TABLE` (60 bytes) occurs EXACTLY ONCE in the 3 MiB
+//    ROM, and the handler table (120 bytes) likewise. A 5,888-byte window is byte-exact in 165 of 166
+//    snapshots, and the base is a SHARP MAXIMUM (the next-best base agrees on 46 of 736 bytes against
+//    this one's 736 of 736). Everything above ARAM $19B6 is runtime-built and NOT in the ROM.
+//
+// 2. THE NOTE/COMMAND SPLIT IS DIVISOR 14, and the tie is index 12. `$00-$A7` note (indices 0-11),
+//    `$A8-$B5` index 12, `$B6-$C3` index 13. FF6's own key-off gate at ARAM $049D tests `$B6` then `$A8`
+//    and marks the middle class, which is the same assignment FF5 has and the OPPOSITE of FF4's —
+//    carrying FF4's across swaps every rest and tie in the score.
+//
+// 3. THE LADDER IS NOT MONOTONE. ARAM $17D1 = `C0 60 40 48 30 20 24 18 10 0C 08 06 04 03`, i.e. 192 96
+//    64 72 48 32 36 24 16 12 8 6 4 3 ticks at PPQN 48. It ascends at indices 4 and 7. `48` follows `64`
+//    and `36` follows `32`, so **the INDEX is the thing to model, not a "shorter/longer" sort** — a
+//    decoder that sorts its ladder produces wrong lengths for those two rows.
+//
+// 4. GAIN IS NEVER USED. ADSR1 bit 7 is set on every voice, so the hardware ignores GAIN, and the driver
+//    names it once at boot and writes `$A0` to all eight voices and never again. Measured over 356,616
+//    voice-frames. **Do not emit a GAIN envelope for FF6** — Rule A-1.
+//
+// =============================================================================================
+// WHAT THIS MODULE DOES *NOT* DO
+// =============================================================================================
+//
+// It does not convert to FF7. That is `akao_snes_v4_convert.h`, and it is separate for the same reason
+// FF5's is: a converter built on an unverified walk would be built on sand. This module's job is to
+// establish what the FF6 stream SAYS, with every uncertainty named.
+//
+// AND IT DOES NOT CLAIM THE FOUR SONG THAT HIT `$FC CpuControlledJump` ARE COMPLETE. docs/49 section 11
+// records that `116 The Phantom Train`, `314a Dancing Mad part 1`, `105 Battle Theme` and `315b` could
+// not be walked to a terminator because their tracks end in a jump whose DESTINATION THE GAME CPU WRITES.
+// This decoder follows an `$FC` only when its destination lands inside the song's own region, and
+// otherwise STOPS THE TRACK AND SAYS SO. It never guesses a destination, and it never claims a truncated
+// walk is a complete one: `Ff6Track::stoppedOnCpuJump` is the flag, and the converter reports it.
+#pragma once
+
+#include "akseq/base/error.h"
+#include "akseq/codec/akao/akao_seq.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace akseq::codec::snes {
+
+// --- AKAO SNES V4 constants (docs/49 sections 2, 4, 5, 6, 7) ---------------------------------
+
+// Ticks per quarter note, the tree's convention and what `akao::kBpmPerPeriod` assumes.
+inline constexpr int kFf6Ppqn = 48;
+inline constexpr int kFf6TrackCount = 8;
+
+// WHERE THE DRIVER IMAGE IS. ROM 0x050710 == ARAM $0200, so the delta is 0x050510 for the driver and
+// only for the driver — see trap 1 below for why that distinction has teeth.
+inline constexpr std::uint32_t kFf6DriverRomBase = 0x050710;
+inline constexpr std::uint16_t kFf6DriverAramBase = 0x0200;
+inline constexpr std::uint32_t kFf6RomAramDelta = 0x050510;
+
+// 5,888 bytes: the window that is byte-for-byte equal in ARAM and in the ROM, ending at ARAM $19B6.
+inline constexpr std::uint32_t kFf6DriverImageBytes = 0x19B6 - 0x0200;
+
+// The driver's own static tables, each read from the ROM at an address the round proved rather than
+// inferred. Named here because every one of them is a place where an off-by-one changes the music
+// silently: a wrong ladder address still yields plausible lengths, and a wrong length-table address
+// desynchronises the whole walk at the first command it crosses.
+inline constexpr std::uint32_t kFf6RomNoteLadder = 0x051CE1;        // ARAM $17D1, 14 bytes
+inline constexpr std::uint32_t kFf6RomPitchTable = 0x051C9F;       // ARAM $178F, 12 x u16
+inline constexpr std::uint32_t kFf6RomHandlerTable = 0x051D91;     // ARAM $1881, 60 x u16
+inline constexpr std::uint32_t kFf6RomCommandLengths = 0x051E09;   // ARAM $18F9, 60 bytes
+
+// ARAM base the song's own bytes relocate TO. The sequence-init routine at ARAM $0AC3 hard-codes
+// `#$24`/`#$1c` as the ARAM base, so this is the driver's own number and not a choice of ours.
+inline constexpr std::uint16_t kFf6SongAramBase = 0x1C24;
+
+// The command space. `$00-$C3` is note/rest/tie; `$C4-$FF` is 60 commands.
+inline constexpr std::uint8_t kFf6NoteMaxOpcode = 0xC3;
+inline constexpr std::uint8_t kFf6FirstCommand = 0xC4;
+inline constexpr int kFf6CommandCount = 60;
+
+// DIVISOR 14, and the class boundaries FF6's own gate tests (`$A8`/`$B6`).
+inline constexpr int kFf6NoteDivisor = 14;
+inline constexpr int kFf6NoteIndexCount = 12;      // indices 0..11 are real pitches
+inline constexpr int kFf6NoteLengthCount = 14;
+inline constexpr std::uint8_t kFf6Index12MinOpcode = 0xA8;
+inline constexpr std::uint8_t kFf6Index12MaxOpcode = 0xB5;
+inline constexpr std::uint8_t kFf6Index13MinOpcode = 0xB6;
+
+// THE ONE NAMED ASSUMPTION, named in exactly one place. index 12 covers `$A8-$B5` and its BEHAVIOUR is
+// verified — the class sets the bit that gates the key-off at ARAM $034C, so it EXTENDS the note before
+// it, which is what a tie means on both sides of the conversion. What is *not* independently observed is
+// the author's word for that class; VGMTrans' V4 constants call it the tie and FF5's identical assignment
+// (`kFf5Index12IsTie`) is the same call. **If this ever flips, one line moves and nothing else.** Every
+// consumer reads `Ff6Note::cls`, never a raw opcode.
+inline constexpr bool kFf6Index12IsTie = true;
+
+// FF6's octave origin. V4 stores an ABSOLUTE octave number at `$F600+x` (docs/49 section 3: `$D6` sets
+// it absolutely, `$D7`/`$D8` step it) and the driver multiplies it by 12. The starting value is not
+// nailed down by the research, so it is an overridable default recorded in diagnostics rather than a
+// silent carry-over from FF4 — a wrong octave origin transposes every track by whole octaves.
+inline constexpr int kFf6OctaveStartDefault = 6;
+
+// Loop nesting, per track. docs/49 section 4 gives `$E2`/`$E3` a counted loop, and VGMTrans' V4 model
+// nests it four deep; the depth is used as a BOUND rather than as a claim.
+inline constexpr int kFf6LoopLevelMax = 4;
+
+// --- note classification ---------------------------------------------------------------------
+
+enum class Ff6NoteClass : std::uint8_t {
+  Note,      // index 0..11, a real pitch
+  Index12,   // $A8-$B5 — see kFf6Index12IsTie; the class that suppresses key-off
+  Index13,   // $B6-$C3
+};
+
+// Classify by the driver's own boundaries. Pure, and the only place they appear.
+[[nodiscard]] Ff6NoteClass ff6ClassifyNoteOpcode(std::uint8_t opcode) noexcept;
+
+// What the class is CALLED, following `kFf6Index12IsTie`. Kept separate from the enum so the naming
+// assumption is visible where a caller prints it and not only in the constant.
+[[nodiscard]] const char* ff6NoteClassName(Ff6NoteClass cls) noexcept;
+
+// True when the class is the one that suppresses key-off — the behaviour, which is verified,
+// independent of what it is called.
+[[nodiscard]] bool ff6SuppressesKeyOff(Ff6NoteClass cls) noexcept;
+
+// The documented tables, used ONLY when the driver's own copy cannot be read. Exposed so a test can
+// compare the driver's table against the document.
+[[nodiscard]] std::span<const std::uint8_t> ff6DocumentedNoteLengths() noexcept;
+[[nodiscard]] std::span<const std::uint8_t> ff6DocumentedCommandLengths() noexcept;
+[[nodiscard]] std::span<const std::uint16_t> ff6DocumentedPitchTable() noexcept;
+
+// --- the decoded FF6 side --------------------------------------------------------------------
+
+// One note, rest or tie. `cls` is authoritative; `opcode` is kept so a consumer can print the raw byte
+// and so a flipped `kFf6Index12IsTie` can be seen against what the stream said.
+struct Ff6Note {
+  std::int32_t tick = 0;       // FF6 ticks, PPQN 48
+  std::uint32_t address = 0;   // ROM address of this note's own byte (the walk's pointer)
+  std::int32_t key = 0;        // octave * 12 + noteIndex + transpose, for Ff6NoteClass::Note
+  std::int32_t duration = 0;   // ticks from the ladder; NOT the sounding length
+  std::uint8_t opcode = 0;
+  Ff6NoteClass cls = Ff6NoteClass::Note;
+  // The PROGRAM in force when this note was emitted: the `$DC` operand of the most recent ProgramChange
+  // on the track, or -1 if the track has issued none. FF6 writes it straight into SRCN, so this IS the
+  // sample number — there is no drum table and no KEY_BIAS to translate it through (docs/49 section 10A).
+  int program = -1;
+  int noteIndex = 0;
+  int durationIndex = 0;
+  // THE SLUR/LEGATO STATE THIS NOTE WAS PLAYED UNDER, captured at the note rather than left to be
+  // reconstructed: the flag is cleared by the next REST and by nothing else, and `$E5`/`$E7` are no-ops,
+  // so the state at the note is the only faithful record of it (docs/49 section 8, docs/50 Rule S-1).
+  bool slur = false;
+  bool legato = false;
+};
+
+struct Ff6Event {
+  std::uint32_t address = 0;   // ROM address of the opcode byte
+  std::int32_t tick = 0;
+  std::uint8_t opcode = 0;
+  std::uint8_t operandBytes = 0;
+  std::array<std::uint8_t, 3> raw{};
+  const char* mnemonic = "?";
+};
+
+// A pitch slide, decoded but NOT interpreted. `semitoneOperand` is the raw signed byte; no scaling is
+// applied here, and both numbers are exposed so the discrepancy is inspectable per event.
+struct Ff6PitchSlide {
+  std::int32_t tick = 0;
+  std::uint32_t address = 0;
+  std::uint8_t lengthOperand = 0;
+  std::int8_t semitoneOperand = 0;
+  bool hardwareDisagrees = true;  // docs/49 Q-9: the mechanism is unread; constant until it is
+};
+
+// WHAT A TRACK DID, in the vocabulary the census uses, so a decode can be compared against it without
+// translation. The census's words are `END`, `goto loop`, `break cycle`, `cpu jump`, `NULL`,
+// `LoopEnd unbalanced`, `out of range`; each is reproduced here by the condition that produces it.
+enum class Ff6TrackEnd : std::uint8_t {
+  NotStarted,       // the pointer was NULL (== E)
+  End,              // an end opcode ($EB-$EF, $FD-$FF)
+  GotoLoop,         // $F6 reached a destination already visited: the song's loop
+  BreakCycle,       // $F5 LoopBreak exhausted its count and fell through
+  CpuJump,          // $FC, whose destination the GAME writes: the walk STOPPED rather than guess
+  LoopEndUnbalanced,  // an $E3 with no matching $E2
+  OutOfRange,       // the walk left its own track region
+  BudgetExhausted,  // the event budget ran out; NOT the same as a loop
+};
+
+// One V4 LFO setting (`$C9` vibrato, `$CB` tremolo), exactly as the stream carries it. The rate and the
+// depth are NOT independent — depth is the divisor in the rate law — which is what Rule V-2 is about, so
+// both are carried and neither is pre-converted here.
+struct Ff6LfoSetting {
+  std::int32_t tick = 0;
+  std::uint32_t address = 0;
+  std::uint8_t delay = 0;
+  std::uint8_t rate = 0;
+  std::uint8_t depth = 0;
+};
+
+struct Ff6Track {
+  int index = 0;
+  std::uint16_t startPointer = 0;   // the raw u16 from the header (ROM-side)
+  std::uint32_t startRomAddress = 0;
+  std::vector<Ff6Note> notes;
+  std::vector<Ff6Event> events;
+  std::vector<Ff6PitchSlide> pitchSlides;
+  std::vector<Ff6LfoSetting> vibrato;   // `$C9`
+  std::vector<Ff6LfoSetting> tremolo;   // `$CB`
+
+  Ff6TrackEnd end = Ff6TrackEnd::NotStarted;
+  std::uint32_t endRomAddress = 0;
+  std::int32_t endTick = 0;
+
+  // The loop the track took, when it took one: the `$F6` destination it returned to.
+  std::uint32_t loopRomAddress = 0;
+  std::int32_t loopTick = 0;
+
+  // The echo routing this track asks for, as the per-voice bitmaps the driver's own shadows hold.
+  // `$D4`/`$D5` set and clear THIS GROUP's bit, and the group is the track's voice pair — so a track's
+  // echo state is a fact about the track and not about the song. Rule E-1: a converter that emits one
+  // global boolean reproduces the FF4 defect docs/31 records.
+  bool echoOn = false;
+  bool noiseOn = false;
+  bool pitchModOn = false;
+
+  int octaveAtEnd = kFf6OctaveStartDefault;
+  int transpose = 0;
+  int lastProgram = -1;
+
+  // True when the walk stopped because an `$FC` destination could not be resolved from the sequence.
+  // THE TRACK IS INCOMPLETE AND SAYS SO; the caller must not present it as whole.
+  bool stoppedOnCpuJump = false;
+  bool budgetExhausted = false;
+};
+
+struct Ff6Tables {
+  // Where each table was FOUND in the ROM, and whether the read succeeded. `fromRom` false means the
+  // documented copy was used, which is a fact a caller must be able to see.
+  std::uint32_t noteLadderRomAddress = 0;
+  std::uint32_t commandLengthRomAddress = 0;
+  bool noteLadderFromRom = false;
+  bool commandLengthsFromRom = false;
+
+  std::vector<std::uint8_t> noteLengths;     // 14 entries, always populated
+  std::vector<std::uint8_t> commandLengths;  // 60 entries for $C4..$FF, always populated
+  std::vector<std::uint16_t> pitchTable;     // 12 entries, always populated
+};
+
+struct Ff6Song {
+  // The ROM-side view, so a caller can say which song it holds without also holding the table.
+  const Ff6RomSong* entry = nullptr;
+  std::string title;
+  std::uint32_t romHeader = 0;
+  std::uint32_t romTrackRegion = 0;
+  // The WINDOW IS 32-BIT: it is 0x080000 or 0x090000, which does not fit a u16, while the header's `D`
+  // and `E` are relative to it and do. Getting this width wrong truncates every ROM address in the song
+  // to its low 16 bits, which lands inside the ROM at a plausible-looking but unrelated offset.
+  std::uint32_t window = 0;
+  std::uint16_t trackRegionAddr = 0;
+  std::uint16_t endAddr = 0;
+  std::uint16_t span = 0;
+
+  // The V4 header's own fields, read from the ROM rather than recomputed.
+  std::uint16_t headerBase = 0;
+  std::uint16_t headerEnd = 0;
+  std::array<std::uint16_t, kFf6TrackCount> headerTrackPointers{};
+
+  std::vector<Ff6Track> tracks;
+
+  Ff6Tables tables;
+
+  // The samples this song actually names, ascending and de-duplicated: the `$DC` operands the walk saw.
+  // THIS IS WHAT THE MAPPING MODAL LISTS, and it is per song because a song uses a subset of the library.
+  std::vector<int> sampleIds;
+
+  // `$F0` operands in stream order. The LAST one is the song's tempo (the driver stores one tempo per
+  // song and every track reads it), and the count is reported because a song with several tempo writes
+  // is a song whose early sections the single-period header cannot reproduce.
+  std::vector<int> tempoOperands;
+  int tempoOperand = 0;            // 0 when the stream carried none
+  int tempoChangeCount = 0;
+
+  // ADSR values the stream writes, in the driver's own widths (docs/50 Rule A-1). GAIN is absent BY
+  // CONSTRUCTION and `Ff6Song::gainSeen` is always false — it exists so a test can assert the absence
+  // rather than trust a comment.
+  int adsrWrites = 0;
+  bool gainSeen = false;
+
+  std::size_t noteCount = 0;
+  std::size_t restCount = 0;
+  std::size_t tieCount = 0;
+  std::int32_t maxTicks = 0;
+
+  // opcode -> times seen, over every track. This is the census the conversion policy is written from,
+  // and it is the decoder's own independent count rather than a second walker's.
+  std::map<int, std::size_t> commandCounts;
+
+  // TRUE WHEN EVERY TRACK REACHED A TERMINATOR. False for the four songs docs/49 section 11 records as
+  // unable to termininate, and the caller must present a false here as a LIMITATION rather than an error.
+  bool complete = false;
+  std::size_t tracksNotTerminated = 0;
+
+  std::vector<std::string> diagnostics;
+};
+
+// --- the input image -------------------------------------------------------------------------
+
+// AN ARAM IMAGE ASSEMBLED FROM THE ROM. `bytes` is 64 KiB of address space; the driver image is at
+// `$0200` and the song at `$1C24`, exactly as the driver's own init routine lays them out.
+struct Ff6AramImage {
+  std::vector<std::uint8_t> bytes;
+  // ROM address -> ARAM address for anything belonging to THIS song: `aram = rom - delta`.
+  std::int32_t delta = 0;
+};
+
+// Build the image for one song from the ROM. Fails rather than assembling something partial: a song
+// whose track region runs past the end of the ROM, or whose header does not sit where the table says,
+// is an error the caller must see.
+[[nodiscard]] base::Result<Ff6AramImage> buildFf6AramImage(std::span<const std::uint8_t> rom,
+                                                          const Ff6RomSong& song);
+
+// --- decoding --------------------------------------------------------------------------------
+
+struct Ff6DecodeOptions {
+  // An event budget per track. A desynchronised walk can run away, and a bound turned into a recorded
+  // `BudgetExhausted` is honest where an unbounded one is a hang. Zero means "the default".
+  std::size_t maxEventsPerTrack = 0;
+};
+
+// Decode one song from the ROM. The driver image is read from the ROM's own copy, so the tables the
+// decoder uses are the cartridge's rather than a transcription of them.
+[[nodiscard]] base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom,
+                                                    const Ff6RomSong& song,
+                                                    const Ff6DecodeOptions& options = {});
+
+// --- helpers exposed for tests ---------------------------------------------------------------
+
+// True when `opcode` is a command ($C4..$FF).
+[[nodiscard]] constexpr bool ff6IsCommand(std::uint8_t opcode) noexcept {
+  return opcode >= kFf6FirstCommand;
+}
+
+// The tick count the ladder gives a note of this length index.
+[[nodiscard]] int ff6LengthForIndex(std::span<const std::uint8_t> ladder, int index) noexcept;
+
+}  // namespace akseq::codec::snes

@@ -18,13 +18,21 @@ target_link_libraries(ff5tempo PRIVATE akseq_core)
 add_executable(ff4import ff4import/main.cpp)
 target_link_libraries(ff4import PRIVATE akseq_core)
 
+# ff6census - decode every FF6 ROM song and print four counts per song beside the committed research
+# census. The comparison is over 77 songs, so it is a measurement before it is an assertion: this prints
+# WHICH song and WHICH column disagreed, where a test could only say that one of them did.
+add_executable(ff6census ff6census/main.cpp)
+target_link_libraries(ff6census PRIVATE akseq_core)
+
 
 if(MSVC)
   target_compile_options(psfinfo PRIVATE /W4 /permissive-)
   target_compile_options(ff4import PRIVATE /W4 /permissive-)
   target_compile_options(ff5tempo PRIVATE /W4 /permissive-)
+  target_compile_options(ff6census PRIVATE /W4 /permissive-)
 else()
   target_compile_options(psfinfo PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff4import PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_options(ff5tempo PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(ff6census PRIVATE -Wall -Wextra -Wpedantic)
 endif()

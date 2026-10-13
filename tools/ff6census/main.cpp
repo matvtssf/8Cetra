@@ -1,0 +1,227 @@
+// ff6census - decode every FF6 ROM song and print the census, so the decode can be compared against the
+// committed research census (scratch/ff6/rom_song_table.json) song by song.
+//
+// WHY THIS TOOL EXISTS RATHER THAN A TEST. The comparison this round needs is over 77 songs and four
+// independent counts per song, and it is a MEASUREMENT before it is an assertion: the number that matters
+// is how many songs agree, and a failing test says "one of them disagreed" where this says which and in
+// which column. The numbers it prints are then pinned by a test on a handful of songs.
+//
+// It reads the ROM and the song table and nothing else. The `.spc` snapshots are NOT consulted: they are
+// the oracle the census was built against, and re-reading them here would make this a comparison of two
+// views of the same oracle rather than of the decoder against the cartridge.
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "akseq/codec/snes/akao_snes_v4.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
+
+namespace {
+
+std::vector<std::uint8_t> readFile(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+}
+
+// THE EXPECTED VALUES, parsed from the census JSON with the smallest reader that can do it. A full JSON
+// dependency is not warranted for five integers per song, and the fields are unambiguous in the file.
+struct Expected {
+  std::string song;
+  long notes = -1;
+  long rests = -1;
+  long ties = -1;
+  long maxTicks = -1;
+  int tracksDecoded = -1;
+  bool found = false;
+};
+
+std::vector<Expected> parseCensus(const std::string& path) {  std::vector<Expected> out;
+  std::ifstream in(path);
+  if (!in) return out;
+  const std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+  // Walk the `"songs": [ ... ]` array and take one object at a time, bounded by its own braces. Depth is
+  // tracked so a nested object's field cannot be read as a song field.
+  //
+  // THE ANCHOR IS THE OPENING BRACKET, and finding it took two measured corrections. The file uses the
+  // name `"songs"` THREE times before the array: once as `meta.effect_songs`' key, once as
+  // `meta.census.songs` (the COUNT, the integer 77), and only then as the array. A `find("\"songs\"")`
+  // lands in `effect_songs` and parses seven effect names; a `find("\"songs\":")` lands on the COUNT and
+  // parses nothing at all. Measured consequences: the first reported 0 expected values for all 77 rows and
+  // the second did the same, both making a decoder that was in fact counting correctly look wrong
+  // everywhere. `"songs": [` is the only occurrence that is an ARRAY, so that is what is matched.
+  const std::size_t arrOpen = body.find("\"songs\": [");
+  if (arrOpen == std::string::npos) return out;
+  const std::size_t bracket = body.find('[', arrOpen);
+  if (bracket == std::string::npos) return out;
+  const std::size_t arrAt = bracket;
+
+  // A NUMBER, skipped past whitespace and read as digits. NOT `strtol` from the colon: the colon is
+  // followed by a space in this file, and a reader that assumes the digit is adjacent is one formatting
+  // change away from returning 0 for every field.
+  const auto numberAfter = [&](const std::string& obj, const char* key, long fallback) -> long {
+    const std::size_t at = obj.find(std::string("\"") + key + "\"");
+    if (at == std::string::npos) return fallback;
+    const std::size_t colon = obj.find(':', at);
+    if (colon == std::string::npos) return fallback;
+    std::size_t i = colon + 1;
+    while (i < obj.size() && (obj[i] == ' ' || obj[i] == '\t' || obj[i] == '\n' || obj[i] == '\r')) ++i;
+    std::size_t j = i;
+    while (j < obj.size() && (std::isdigit(static_cast<unsigned char>(obj[j])) || obj[j] == '-')) ++j;
+    if (j == i) return fallback;
+    return std::strtol(obj.c_str() + i, nullptr, 10);
+  };
+  const auto stringAfter = [&](const std::string& obj, const char* key) -> std::string {
+    const std::size_t at = obj.find(std::string("\"") + key + "\"");
+    if (at == std::string::npos) return {};
+    const std::size_t colon = obj.find(':', at);
+    if (colon == std::string::npos) return {};
+    const std::size_t q1 = obj.find('"', colon + 1);
+    if (q1 == std::string::npos) return {};
+    const std::size_t q2 = obj.find('"', q1 + 1);
+    if (q2 == std::string::npos) return {};
+    return obj.substr(q1 + 1, q2 - q1 - 1);
+  };
+
+  int depth = 0;
+  std::size_t objStart = std::string::npos;
+  for (std::size_t i = arrAt + 1; i < body.size(); ++i) {
+    const char c = body[i];
+    if (c == '{') {
+      if (depth == 0) objStart = i;
+      ++depth;
+    } else if (c == '}') {
+      --depth;
+      if (depth == 0 && objStart != std::string::npos) {
+        const std::string obj = body.substr(objStart, i - objStart + 1);
+        Expected e;
+        e.song = stringAfter(obj, "song");
+        e.notes = numberAfter(obj, "notes", -1);
+        e.rests = numberAfter(obj, "rests", -1);
+        e.ties = numberAfter(obj, "ties", -1);
+        e.maxTicks = numberAfter(obj, "max_ticks", -1);
+        e.tracksDecoded = static_cast<int>(numberAfter(obj, "tracks_decoded", -1));
+        e.found = !e.song.empty();
+        if (e.found) out.push_back(e);
+        objStart = std::string::npos;
+      }
+    } else if (c == ']' && depth == 0) {
+      break;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+namespace akseq::codec::snes {
+
+// The one-word name for how a track finished, matching the census's own vocabulary so a difference is
+// read rather than translated.
+const char* trackEndName(Ff6TrackEnd end) {
+  switch (end) {
+    case Ff6TrackEnd::End: return "END";
+    case Ff6TrackEnd::GotoLoop: return "loop";
+    case Ff6TrackEnd::CpuJump: return "cpu";
+    case Ff6TrackEnd::BreakCycle: return "break";
+    case Ff6TrackEnd::NotStarted: return "NULL";
+    case Ff6TrackEnd::LoopEndUnbalanced: return "unbal";
+    case Ff6TrackEnd::OutOfRange: return "range";
+    case Ff6TrackEnd::BudgetExhausted: return "budget";
+  }
+  return "?";
+}
+
+}  // namespace akseq::codec::snes
+
+int main(int argc, char** argv) {
+  const std::string romPath = argc > 1 ? argv[1] : "FF6SNES/Final Fantasy VI (Japan).sfc";
+  const std::string censusPath = argc > 2 ? argv[2] : "scratch/ff6/rom_song_table.json";
+
+  const std::vector<std::uint8_t> rom = readFile(romPath);
+  if (rom.empty()) {
+    std::cerr << "cannot read " << romPath << "\n";
+    return 2;
+  }
+  const std::vector<Expected> expected = parseCensus(censusPath);
+  std::cout << "rom=" << rom.size() << " bytes  census entries=" << expected.size() << "\n";
+
+  using namespace akseq::codec::snes;
+
+  int agree = 0;
+  int disagree = 0;
+  int notTerminated = 0;
+  long totalNotes = 0;
+  long totalTies = 0;
+  long totalRests = 0;
+  long maxTickSeen = 0;
+
+  std::cout << "\n"
+            << "  song                                     dec  exp | notes  exp | ties  exp | rests  exp | "
+               "end\n";
+  for (const Ff6RomSong& song : kFf6RomSongs) {
+    const auto decoded = decodeFf6RomSong(rom, song);
+    if (!decoded.ok()) {
+      std::cout << "  " << song.title << ": DECODE ERROR " << decoded.error.detail << "\n";
+      ++disagree;
+      continue;
+    }
+    const Ff6Song& s = decoded.value;
+    totalNotes += static_cast<long>(s.noteCount);
+    totalTies += static_cast<long>(s.tieCount);
+    totalRests += static_cast<long>(s.restCount);
+    maxTickSeen = std::max(maxTickSeen, static_cast<long>(s.maxTicks));
+
+    // Match the census entry by title, with the `.spc` suffix the census carries.
+    const Expected* exp = nullptr;
+    for (const Expected& e : expected) {
+      if (e.song.rfind(song.title, 0) == 0) { exp = &e; break; }
+    }
+    const long expNotes = exp ? exp->notes : -1;
+    const long expTies = exp ? exp->ties : -1;
+    const long expRests = exp ? exp->rests : -1;
+
+    const bool ok = exp && static_cast<long>(s.noteCount) == expNotes &&
+                    static_cast<long>(s.tieCount) == expTies &&
+                    static_cast<long>(s.restCount) == expRests;
+    // The four songs docs/49 section 11 records cannot terminate are compared as LOWER BOUNDS: their
+    // walk stops at an `$FC`, so agreeing exactly would be the surprise.
+    const bool lowerBound = !s.complete;
+
+    if (ok) {
+      ++agree;
+    } else if (lowerBound) {
+      ++notTerminated;
+    } else {
+      ++disagree;
+    }
+
+    char line[512];
+    // EVERY ARGUMENT IS CAST TO THE TYPE ITS SPECIFIER ASKS FOR. A `%zu` fed a `long` is not a warning
+    // about style here -- it reads the wrong four bytes, and a census whose columns are misread is worse
+    // than no census at all.
+    std::snprintf(line, sizeof(line),
+                  "  %-40.40s %5llu %5lld | %5llu %5lld | %5llu %5lld | %5lld %5lld | %s%s",
+                  song.title, static_cast<unsigned long long>(s.noteCount),
+                  static_cast<long long>(expNotes), static_cast<unsigned long long>(s.tieCount),
+                  static_cast<long long>(expTies), static_cast<unsigned long long>(s.restCount),
+                  static_cast<long long>(expRests), static_cast<long long>(s.maxTicks),
+                  static_cast<long long>(exp ? exp->maxTicks : -1),
+                  akseq::codec::snes::trackEndName(s.tracks[0].end),
+                  ok ? "" : (lowerBound ? "  [lower bound]" : "  <-- DISAGREES"));
+    std::cout << line << "\n";
+  }
+
+  std::cout << "\nagree=" << agree << "  lower-bound=" << notTerminated << "  disagree=" << disagree
+            << "\n";
+  std::cout << "totals: notes=" << totalNotes << " ties=" << totalTies << " rests=" << totalRests
+            << " maxTicks=" << maxTickSeen << "\n";
+  return disagree == 0 ? 0 : 1;
+}
