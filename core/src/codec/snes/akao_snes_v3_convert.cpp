@@ -285,6 +285,7 @@ struct Build {
   int decay = -1;           // the merged 0xB0's two fields
   int sustain = -1;
   bool haveSounding = false;
+  double currentBpm = 120.0;
   std::vector<std::uint8_t> loopCounts;
 
   void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
@@ -459,15 +460,21 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
     }
 
     case 0xD7: { // VibratoOn
+      constexpr double kSnesFps = 60.0988;
+      const double delaySeconds = static_cast<double>(a) / kSnesFps;
+      const double bpm = build.currentBpm > 0.0 ? build.currentBpm : 120.0;
+      const std::uint8_t delayTicks = static_cast<std::uint8_t>(
+          std::clamp(static_cast<int>(std::round(delaySeconds * 0.8 * bpm)), 0, 255));
+
       if (options.useSampleIdsAsPrograms) {
         // REPLACE SOUNDBANKS: Convert to closest settings of the original music system.
         // For FF5: utilize Shape 2 (unipolar vibrato) and match FF5's original speed setting.
-        build.pushRaw(0xB4, Category::Control, "Vibrato", {a, b, 2});
+        build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, b, 2});
         build.pushRaw(0xB5, Category::Control, "VibratoDepth", {c});
         tally.bump("vibrato converted in replace mode (unipolar shape 2)");
       } else {
         // APPLY SETTINGS / MAPPED: Typical FF7 vibrato settings (shape 6 sine, rate 1).
-        build.pushRaw(0xB4, Category::Control, "Vibrato", {a, 1, 6});
+        build.pushRaw(0xB4, Category::Control, "Vibrato", {delayTicks, 1, 6});
         const std::uint8_t depth = static_cast<std::uint8_t>(std::clamp(static_cast<int>(c) / 2, 1, 127));
         build.pushRaw(0xB5, Category::Control, "VibratoDepth", {depth});
         tally.bump("vibrato mapped to FF7 typical settings (shape 6 sine, rate 1)");
@@ -612,6 +619,7 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
         break;
       }
       const std::uint16_t period = ff5PeriodForTempoOperand(a);
+      build.currentBpm = ff5BpmForTempoOperand(a);
       build.pushRaw(0xE8, Category::Tempo, "Tempo",
                     {static_cast<std::uint8_t>(period & 0xFF),
                      static_cast<std::uint8_t>(period >> 8)});
@@ -619,6 +627,7 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
     }
     case 0xF4: {  // TempoFade
       const std::uint16_t period = ff5PeriodForTempoOperand(b);
+      build.currentBpm = ff5BpmForTempoOperand(b);
       build.pushRaw(0xE9, Category::Tempo, "TempoFade",
                     {a, static_cast<std::uint8_t>(period & 0xFF),
                      static_cast<std::uint8_t>(period >> 8)});
@@ -730,6 +739,7 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     Build build;
     build.ff7 = &seq.tracks[t];
     build.octave = kFf5OctaveStartDefault;
+    build.currentBpm = ff5BpmForTempoOperand(song.tempoOperand > 0 ? song.tempoOperand : kFf5TempoDefaultOperand);
 
     // ---- the meter and tempo prologue, on the first track only -------------------------------
     // FF5's driver has no time-signature command, and tools that identify a sequence as AKAO look
