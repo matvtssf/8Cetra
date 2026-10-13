@@ -876,6 +876,53 @@ False"*. Neither table is in the driver's static ROM image, which is why §2.3 a
 
 ---
 
+## 10A. Percussion — FF6 has no drum table, and VGMTrans' model does not apply
+
+**The user's list did not mention drums, but VGMTrans models a drum kit for V4, and the difference matters
+for an importer, so it is settled here.**
+
+**[V] There is no percussion table in FF6.** VGMTrans' `ptnReadPercussionTableV4` — a 3-byte-stride table of
+`(instrument index, key, pan)` — finds **zero** hits in the FF6 ROM and **zero** in every FF6 `.spc`
+(task-2 measured this independently from the source side; this round confirmed it from the byte side). Even
+its core idiom (`8D 03 CF` = `mov y,#$03 / mul ya`, the multiply-by-3 that computes the table stride) does
+not occur anywhere in the driver.
+
+**[V] And there is no `KEY_BIAS`.** VGMTrans' drum model keys a percussion note at `noteIndex + KEY_BIAS`
+with `KEY_BIAS = 60`. A search for the constant `$3C` in any arithmetic position
+(`adc a,#$3c`, `mov a,#$3c`, `cmp a,#$3c`) over the whole driver image returns **nothing**. So the
+"a drum sounds at `60 + noteIndex`" rule that docs/48 §4 found useful for FF5 has no counterpart here.
+
+**What FF6 does instead is simpler, and it is already in the command set:**
+
+* `$DC ProgramChange n` writes the program number **directly into the S-DSP's `SRCN` register** — the
+  driver's own voice-write routine at ARAM `$1529` computes register `$x4` and writes the program number
+  as its value (§8.3).
+* Therefore **program `n` *is* sample `n`**, with no per-program remapping and no kit indirection.
+* Percussion is then just **a program number whose sample happens to be a drum**, selected by the same
+  `$DC` every other instrument uses. Which programs those are is a property of the song's data and the
+  bank, not of the driver.
+
+**[V] And the sample directory is resident and tiny.** The DSP's `DIR` register is `$1B` in all 166
+snapshots (task-1), and the directory at ARAM `$1B00` holds **exactly the same eight entries in every
+snapshot read** — `$4800 $4824 $4848 $486C $48AB $48D8 $48EA $48FC` — with entries 8–23 empty (`$FFFF`):
+
+| entry | start | loop | | entry | start | loop |
+|---|---|---|---|---|---|---|
+| 0 | `$4800` | `$4800` | | 4 | `$48AB` | `$48C6` |
+| 1 | `$4824` | `$4824` | | 5 | `$48D8` | `$48D8` |
+| 2 | `$4848` | `$4848` | | 6 | `$48EA` | `$48EA` |
+| 3 | `$486C` | `$4887` | | 7 | `$48FC` | `$4917` |
+
+**So only eight samples are resident, and a song's own instruments must therefore live above entry 7** —
+which is exactly what the live trace shows: the voices key `SRCN` 32–42, never 0–7. A reader who assumes
+FF6's songs use the resident directory is looking at the wrong eight samples.
+
+**Consequence for an importer:** there is nothing to model for FF6 percussion beyond "program = SRCN". The
+drum-kit indirection, the bias table and the per-kit key range that docs/48 records for FF5 are **absent**,
+and a converter that emits them will produce pitches the driver never plays.
+
+---
+
 ## 11. The ROM-only song table
 
 **Complete, and cross-checked against the oracle in both directions** (task-5;
