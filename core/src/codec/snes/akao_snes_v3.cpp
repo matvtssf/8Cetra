@@ -1242,6 +1242,25 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // 8 of 70 cartridge keys missing -- 11 per cent -- once the LOAD TRANSIENT is discarded, which is the
     // single most important thing learned about measuring this song. See below.
     //
+    // ---- AND THE TWO DECODE PATHS DISAGREE, SO WHICH ONE A COMPARISON USED MATTERS --------------------
+    //
+    // The importer uses `buildFf5SpcFromRom`; a cartridge comparison naturally decodes a `.spc` snapshot. For
+    // "104 Hurry! Hurry!" those two disagree on 5 of 8 tracks -- SAME START ADDRESSES, SAME BYTES (zero
+    // differences over track 0's first 96), same decoder, different output -- because `$FA`/`$F9` resolve
+    // against `dp $06/$07`, the driver's runtime jump base, which the snapshot carries ($775B here) and the
+    // synthesised image cannot. The walk tries both readings and keeps the one landing on real data, so a
+    // different base sends the same bytes down a different branch.
+    //
+    // THE CARTRIDGE SETTLES WHICH IS RIGHT WHERE THEY DIFFER MOST: track 7 (instrument 36) is keys 74 and 81
+    // on the ROM path and 72..190 on the snapshot path, and the cartridge plays 74 and 81. So the ROM path is
+    // right there, and the out-of-range keys that alarmed this project for several rounds belong to a path
+    // NOTHING IN THE PRODUCT TAKES.
+    //
+    // BUT NOT WHOLESALE: on instrument 32 the SNAPSHOT's keys (60..74) cover the cartridge better than the
+    // ROM's (67..74), so each path is closer for a different instrument. Any further accuracy claim has to say
+    // WHICH PATH it measured, and the next measurement is the ROM path across all songs with the transient
+    // below discarded.
+    //
     // ---- THE LOAD TRANSIENT: DISCARD THE FIRST ~1000 FRAMES OF ANY MESEN TRACE OF A .spc ---------------
     //
     // Mesen 2 loads a .spc's APU STATE -- ARAM, the DSP registers, the SPC700's registers -- and leaves the
