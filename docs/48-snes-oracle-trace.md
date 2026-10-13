@@ -214,6 +214,36 @@ The consequence, measured rather than argued: a first pass counted **3.65 note o
 does; it is what the sampler can see. **The number is an undersample, not a tempo**, and building a tempo
 conclusion on it would have been exactly the error this document exists to prevent.
 
+### 4b-i. THREE ATTEMPTS TO MEASURE TIMING BY POLLING, AND ALL THREE FAILED
+
+Each is worth recording, because together they say the limit is the METHOD and not the cleverness of the
+filter. Timing is the last unmeasured half of defect 3, so "we tried three ways" is the honest state.
+
+**1. COUNT ENVELOPES LEAVING SILENCE (round 16).** A note onset is envx going from 0 to non-zero. Measured:
+**3.65 onsets/s**, which across eight voices is one note every 2.2 seconds per voice -- not what "Hurry! Hurry!"
+does. It is what the sampler can see.
+
+**2. TRUST THE KEY-ON FLAG (section 2c).** Impossible: `kon` is a sampled boolean, true when `$4C` happened to
+be caught before the DSP cleared it -- 23 times in 6400 rows.
+
+**3. DETECT ENVELOPE RISES (this round).** The principled version: a frozen voice DECAYS and only ever falls,
+while a real note is keyed on and RISES, so a rise should be an onset with no flag and no cutoff. Measured:
+**9.89 onsets/s**, and two things wrong with it. The gaps histogram is dominated by ZERO -- 159 onsets share a
+frame with another voice -- because the sampler resolves about two samples per frame and the note grid is finer
+than that. And voice 4 shows rises beginning at FRAME 4, inside the transient, so a frozen or re-keyed voice
+produces rises too and the direction test is not sufficient on its own.
+
+**WHAT THE THREE NUMBERS DO AND DO NOT SAY.** 3.65/s and 9.89/s are both UNDERCOUNTS of the same quantity, so
+their ratio is meaningless and neither can be compared with our decode's ~56 notes/s across eight voices. **The
+gap between 9.89 and 56 is not evidence of a tempo error** -- it is the difference between a sampler and a
+sequence. Reporting it as a defect would be the exact fabricated finding this document exists to prevent, and it
+is named here so a later round does not mistake it for one.
+
+**THE METHOD IS THE LIMIT.** The MCP answers about eighty times a second and the SNES runs sixty frames a
+second, so a poll cannot see every event; no filter recovers events that were never sampled. Timing needs the
+events RECORDED rather than sampled -- which is a frame-stamped key-on log, or a driver-side trace where a key-on
+is an instruction rather than a register state.
+
 **What timing needs is a FRAME-STAMPED key-on log**, which is what `akseq_spu_log` in `docs/47` provides -- a key
 on is a register write carrying a frame, not a state to be sampled. Until that exists, the honest position is
 that the timing half of defect 3 is UNMEASURED.
