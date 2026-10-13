@@ -712,6 +712,41 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     targetBank_ = banks_.ff4Bank;
     targetIsSource_ = targetBank_ != nullptr;
   }
+
+  // EVERY INPUT ROW'S RESOLUTION, PRINTED AT CONSTRUCTION under the project's trace switch. No click needed:
+  // "which bank does the INPUT button use, and what does it resolve to" is answerable the moment the modal
+  // exists, and the answer for every row at once beats the answer for whichever button someone pressed.
+  //
+  // WHY THIS EXISTS. The user has reported three times that the input preview plays the wrong samples --
+  // "clav plays ff7's trombone, chh plays ff7's horn", then "strings is not playing the strings sample", then
+  // "the samples have not changed and are still the FF7 samples". The wiring has been traced and the DATA
+  // behind it verified against the cartridge (all 15 of "Hurry! Hurry!"'s slots are byte-identical to what the
+  // song loaded), so the only unknown left is which bank this column resolves -- and that has never been
+  // observable: `AKSEQ_MAP_PREVIEW_DEMO` runs only from `setPlayback` and has not fired once under the
+  // headless checks. This prints it from the same members `startPreview` reads.
+  //
+  // READING IT: `borrowed=1` or `bank=target(borrowed)` means the source bank is ABSENT and the column fell
+  // back to the FF7 bank -- the reported symptom exactly. `bank=ff4(source)` beside an FF5 name means the
+  // column resolves correctly and the report is about something else.
+  if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+    for (const int id : usedSnesPrograms) {
+      int program = id;
+      const auto mapped = inputPrograms_.find(id);
+      if (mapped != inputPrograms_.end()) program = mapped->second;
+      const bool inputBorrowed = banks_.ff4Bank == nullptr;
+      const std::shared_ptr<const akseq::play::AkaoBank>& inputBank =
+          inputBorrowed ? targetBank_ : banks_.ff4Bank;
+      std::fprintf(stderr, "map input row %-4d -> bank=%-18s borrowed=%d program=%-4d ", id,
+                   inputBorrowed ? "target(borrowed)" : "ff4(source)", inputBorrowed ? 1 : 0, program);
+      if (inputBank == nullptr) {
+        std::fprintf(stderr, "articulation=-  name='(no bank)'\n");
+      } else {
+        const std::size_t art = inputBank->articulationForProgram(program);
+        std::fprintf(stderr, "articulation=%zu of %zu  name='%s'\n", art,
+                     inputBank->articulationCount(), inputBank->nameForArticulation(art).c_str());
+      }
+    }
+  }
   // Whether the model handed in describes the TARGET bank (its articulation count matches) rather than the
   // source: a model built for the source carries the source's shape and names, which must not be used to
   // label the output column.
