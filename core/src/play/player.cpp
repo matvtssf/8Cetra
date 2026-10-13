@@ -169,6 +169,10 @@ Player::Player(const Sequence& sequence, const PlayerOptions& options) {
   const std::size_t trackCount = std::min<std::size_t>(sequence.tracks.size(), chip::spu::kVoiceCount);
   tracks_ = trackCount;
   modulation_.assign(trackCount, Modulation{});
+  // -1 is "this track has not keyed since the song started", the same sentinel the modulation uses for
+  // `noteOnSeconds`. A snapshot of a track that has not played must say so rather than report key 0, which
+  // is a real key (C-1) and would read as a defect.
+  lastNoteKeyOfTrack_.assign(trackCount, -1);
   voiceBasePitch_.assign(trackCount, 0);
   voiceBaseLeft_.assign(trackCount, 0);
   voiceBaseRight_.assign(trackCount, 0);
@@ -1974,6 +1978,11 @@ void Player::apply(const Cue& cue) noexcept {
       // note must let that note's NoteOff stop it rather than leaving it ringing, and unmuting
       // mid-phrase works at once because the track's program, volume and pan never went stale.
       if (isTrackMuted(cue.track)) break;
+      // THE KEY THIS TRACK IS NOW PLAYING, for `akseq_snapshot` (docs/47 §3.1). Recorded AFTER the mute
+      // check on purpose: a muted track that receives a note-on is NOT playing that key, so a snapshot of a
+      // muted track showing the key it would have played would be a lie of exactly the kind this tool exists
+      // to catch. A SLUR is recorded too, because a slur retunes the sounding voice.
+      lastNoteKeyOfTrack_[cue.track] = cue.a;
       // SLUR (0xCC/0xCD). The user's description is exact - "it plays the starting note, then instantly
       // pitch bends to the next note the frame it is triggered on" - which is portamento at the highest
       // speed. So the glide completes in the frame the note arrives: the already-sounding voice is
