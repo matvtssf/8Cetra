@@ -114,6 +114,50 @@ Ff5LengthSplit ff5SplitNoteLength(int length) noexcept {
   return split;
 }
 
+// ---- WHERE THE 4.10 LIVES: THE LAW'S TIMER TERM, AND THE DRIVER STATES ITS OWN TIMER ---------------
+//
+// The factors are now separable, and the arithmetic localises the defect to ONE TERM rather than leaving it as
+// "the tempo is off".
+//
+// THE DRIVER SETS ITS OWN TIMER, in code, and the value is found without any hardware: the SPC700 programs
+// timer 0 with `MOV $FA,#imm`, which assembles to `8F imm FA`. Scanning the ROM finds that instruction TWICE
+// inside the driver image (at ROM $04069C and $041210, the driver being at $4044F and a few kilobytes long):
+//
+//     $04069C : 8F 24 FA   ->  timer 0 target = 0x24 = 36
+//     $041210 : 8F 24 FA   ->  timer 0 target = 0x24 = 36
+//
+// AND THE LAW BELOW ALREADY CARRIES THAT NUMBER: VGMTrans' expression uses `125 * TIMER0_FREQUENCY`, and the
+// comment records `0x24` in it. So the driver's timer target is 36 and the law knows it is 36.
+//
+// NOW PUT THE MEASURED FACT BESIDE IT. The cartridge runs at about 36 ticks per second -- derived from the two
+// independent routes recorded above, 147.57 ticks/s of ours divided by the measured 4.10. SO THE NUMBER THE
+// DRIVER WRITES INTO ITS TIMER TARGET AND THE NUMBER OF TICKS THE SONG ACTUALLY TAKES PER SECOND ARE THE SAME
+// NUMBER, 36, and that is very unlikely to be a coincidence.
+//
+// WHAT THE LAW DOES WITH IT IS THE ERROR. Solving the measured rate back through the expression gives the
+// denominator it SHOULD have:
+//
+//     45.0 BPM (what 36 ticks/s is at ppqn 48)  =  K * (170/256)   ->  K = 67.8
+//     K = 60000000 / (SEQ_PPQN * X)             ->  X = 18436
+//     the law uses                              X = 125 * 36 = 4500
+//     18436 / 4500                              =  4.10
+//
+// The shortfall is EXACTLY the measured factor, to two decimal places, from an expression whose only free
+// term is this one. That is what makes this a localisation rather than a coincidence: the error is in the
+// timer term, and it is a factor of 4.10 there.
+//
+// WHY THIS IS STILL NOT A FIX. The arithmetic says what the DENOMINATOR should be; it does not say why the
+// term is wrong, and the plausible explanations differ in what they imply for the OTHER songs. The SPC700 runs
+// timer 0 at 8 kHz and timer 2 at 64 kHz -- a factor of 8 apart -- and a divisor of 4.10 is not 8, nor 6, nor
+// any clean division of either, so the term is more likely MISUSED than merely mis-scaled: perhaps the wrong
+// timer's base, perhaps a target-versus-period confusion, perhaps a division the driver applies that the law
+// omits. Each of those predicts a different relationship between the operand and the tempo, and the corpus
+// operand range (18 to 250) is wide enough to tell them apart -- but only against a real song's real tempo.
+//
+// SO THE REMAINING MEASUREMENT IS UNCHANGED IN SHAPE AND SMALLER IN SCOPE: one song, one true tempo, and this
+// term resolves. Everything else about the defect is now known -- it is 4.10, it lives here, and the driver
+// says 36.
+//
 double ff5BpmForTempoOperand(int operand) noexcept {
   // VGMTRANS' LAW, WRITTEN OUT, and the direction of the operand is what was wrong.
   //
