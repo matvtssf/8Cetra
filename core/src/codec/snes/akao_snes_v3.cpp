@@ -726,7 +726,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
   // short.
   constexpr std::uint32_t kTrackNoteBudget = 2048;
   song.diagnostics.emplace_back(
-      "song data region: $" + hex4(kSongRegionLow) + "..$" + hex4(songDataEnd) +
+      "song data region: " + hex4(kSongRegionLow) + ".." + hex4(songDataEnd) +
       " (the end is the lowest sample-directory start, reported for reference); a track is truncated if it"
       " accumulates more than " + dec(kTrackNoteBudget) +
       " notes, twice the corpus's busiest real track (1078)");
@@ -781,9 +781,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         track.stoppedOnUnresolvedJump = true;
         song.unresolvedJumpCount += 1;
         song.diagnostics.emplace_back(
-            "track " + dec(t) + " walked to $" + hex4(pc) +
-            (!inSongRegion(pc) ? ", outside the song region" : ", into the sample area (the song's data ends at $" + hex4(songDataEnd) + ")") +
-            "; truncated there");
+            "track " + dec(t) + " walked to " + hex4(pc) + ", outside the song region; truncated there");
         break;
       }
       // AND THE NOTE BOUND, for a walk that circles INSIDE the song's own bytes (see `kTrackNoteBudget`).
@@ -793,7 +791,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         song.unresolvedJumpCount += 1;
         song.diagnostics.emplace_back(
             "track " + dec(t) + " accumulated more than " + dec(kTrackNoteBudget) +
-            " notes at $" + hex4(pc) + "; truncated, because the corpus's busiest real track holds 1078");
+            " notes at " + hex4(pc) + "; truncated, because the corpus's busiest real track holds 1078");
         break;
       }
       ++st.visits[pc];
