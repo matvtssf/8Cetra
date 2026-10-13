@@ -2968,6 +2968,57 @@ instead of 0x21A/0x36B/0xABB/0xEAA.
 touches the PSF container, so the replaced bank is what the sequencer sounds. This question is about the
 EXPORTED file, which is the artifact the PSF-SPU tool audits.
 
+### 7.3l WHY FOUR SONGS COULD NOT BE IMPORTED, AND THE THREE BOUNDS IT TOOK TO FIND THE RIGHT ONE
+
+**[V] The defect.** `inSongRegion` bounds a track walk to `$1B00..$D200`. Every byte above the song's own
+data is the ARAM **sample area**, and sample bytes are almost all below `$D2` — which the walk reads as
+**NOTES**. Nothing stopped a track there, so a desynchronised walk manufactured music out of samples.
+
+MEASURED (`scratch/ff5/tempo/probe_tracks`), on the ROM-synthesised images:
+
+| song | tracks | notes |
+| --- | --- | --- |
+| 38 Critter Tripper Fritter! | 7 tracks × 0 commands | **20,000 notes each** (140,000) |
+| 22 Run! | — | 93,905 |
+| the corpus's busiest **real** track | — | **1,078** (A New Origin); nothing above 2,000 |
+
+Those phantom notes made four songs need **94,492..160,726** bytes against the FF7 header's **65,535**-byte
+ceiling, so they could not be imported at all — the user's "won't load" symptom, by a route nobody had
+measured. Songs 22, 31, 38 and 42.
+
+**[V] Three bounds were tried. TWO WERE REJECTED, and that is the part worth keeping.**
+
+* **The song's data end** — the lowest non-resident sample-directory start, i.e. the first byte of the
+  sample area. It took **all 67** songs to converting, which is why it was nearly adopted. **IT WAS WRONG.**
+  `tests/ff5_decode.cpp`'s pinned digests caught it: it cut 13 notes from "The Silent Beyond" (track 6
+  105→93, track 7 92→91) **and stopped seven tracks of "107 The Battle" while they were still in their own
+  music**, costing that fixture its envelope commands and breaking `ff5_convert`'s ADSR check. The 13 notes
+  *did* look phantom — the walk stopped at `$CF43`/`$CFCB`, inside slot 41's sample (`$C651..$CC0C`) — but a
+  bound that also truncates real music is not justified by the phantom notes it happens to remove. **The pin
+  was re-taken on that phantom evidence and then reverted** when the second symptom appeared; it is back to
+  its original value, and the episode is recorded in the test file so the reasoning is not lost.
+* **A byte span** (a track may not move more than N bytes from its start): never worked at any threshold.
+  Song 42 still needed 66,401 bytes with a 16 KiB cap; an 8 KiB cap already cut 13 notes from a real track.
+  Measured track extents run 13..49,044 bytes with a median of 101, so span cannot separate "long" from
+  "runaway".
+* **A notes-per-command ratio**: **no separation at all.** Over 534 tracks the highest ratio among tracks
+  with 8+ commands is **24.2**, and that is a *real* track of "Four Valiant Hearts".
+
+**[V] What was adopted: a per-track NOTE CEILING of 2048, and the value is measured, not chosen** — twice
+the corpus's own maximum (1,078). A runaway (13,000–20,000) hits it at once; real music cannot. A track that
+hits it is marked `stoppedOnUnresolvedJump` and named in the diagnostics.
+
+MEASURED AFTER: `ctest` 61/61 with **both pinned digests unchanged** (`0x4839376AF9CC12FA`,
+`0x632C3E4FBD999565`) — the check that would have caught the wrong bound, and did; `ff5_convert`'s ADSR check
+passes (103 ADSR-family events in, 4 envelope commands out); and **all 67 ROM songs convert**, measured
+through the shipped path (`scratch/ff5/tempo/sweep_conversions.py`, one process per song, parsing the report
+`--snes-song N --replace-bank` prints).
+
+**[?] What this does NOT do.** Songs 38 and 42 still carry 14,343 and 16,007 notes — the ceiling truncates
+each runaway track at 2048 rather than finding its real end, so those two songs are **importable but not yet
+correct**. Finding the true track end is the same open question as §7.3f's jump base (docs/44 Q-17): the
+`$FA`/`$F9` destination needs `dp $06/$07` at the instant the jump executes, which a snapshot cannot supply.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in
