@@ -3850,7 +3850,7 @@ void MainWindow::refreshSongPanel() {
   // and a row naming FINAL FANTASY VII above a 2A03 channel budget is that same contradiction. docs/34's
   // first open item was this budget, observed on an FF4 import (64 KiB); it is closed here for every import.
   {
-    const akseq::config::MusicSystemDriver& running = budgetDriver();
+    const akseq::config::MusicSystemDriver& running = runningDriver();
     facts.channelsBudget = running.budget.channels;
     facts.maxTracks = running.budget.maxTracks;
     facts.aramTotalBytes = static_cast<long long>(running.budget.aramBytes);
@@ -4841,7 +4841,7 @@ void MainWindow::refreshAramPane() {
   // disagreed by an estimated driver share; the pane is now handed the same three numbers the panel shows,
   // and `used` is their sum.
   const AramFigures figures = aramFigures();
-  const akseq::config::MusicSystemDriver& driver = budgetDriver();
+  const akseq::config::MusicSystemDriver& driver = runningDriver();
   // THE CHIP LABEL COMES FROM THE DRIVER, NOT FROM ITS STATUS. This read
   // `driver.status == Current ? "PSX" : driver.id`, which labelled EVERY current driver a PlayStation --
   // so an FF5 song showed "ARAM PSX" beside a Super Famicom budget. The user caught it:
@@ -8029,17 +8029,18 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   // to the right machine, are readable rather than inferred.
   {
     const AramFigures fig = aramFigures();
-    const akseq::config::MusicSystemDriver& budget = budgetDriver();
+    const akseq::config::MusicSystemDriver& budget = runningDriver();
     // The registry's id and chip label are `string_view`s, so they are materialised before `snprintf` --
     // `%s` on a view is a wrong-argument warning here, and warnings are the bar.
     const std::string budgetId(budget.id);
     const std::string chip(akseq::config::driverChipLabel(budget));
     std::snprintf(buf, sizeof(buf),
-                  "snes-aram: %lld KiB used of %lld KiB limit (bank %lld + opcodes %lld + echo %lld), "
-                  "budget from driver '%s' (%s), %d channel(s), %d track(s)",
+                  "snes-aram: %lld KiB used of %lld KiB limit (bank %lld + opcodes %lld + echo %lld); "
+                  "limit from the OUTPUT driver '%s' (%s), %d channel(s), %d track(s); this song's import "
+                  "driver is '%s'",
                   (fig.used + 512) / 1024, (fig.limit + 512) / 1024, (fig.bank + 512) / 1024,
                   (fig.opcodes + 512) / 1024, (fig.echo + 512) / 1024, budgetId.c_str(), chip.c_str(),
-                  budget.budget.channels, budget.budget.maxTracks);
+                  budget.budget.channels, budget.budget.maxTracks, driverId_.c_str());
     out.push_back(buf);
   }
   // WHAT THE SEQUENCE ACTUALLY ASKS EACH TRACK FOR, first ProgramChange per track. With the FF4 bank
@@ -9941,13 +9942,24 @@ void MainWindow::layoutPlayheadOverlay() {
 // ---------------------------------------------------------------------------------------------
 // The ARAM figures, computed once
 // ---------------------------------------------------------------------------------------------
-// THE LIMIT IS THE HARDWARE THE SAMPLES BELONG TO. This read `runningDriver()` unconditionally, with the
-// note that "ff4/ff5/ff6 are `Future` in the registry: this build plays everything through the PlayStation
-// SPU model, so the budget is ff7's 512 KiB". FF4 and FF5 are now `Current`, each declaring the SPC700's
-// real eight voices and 64 KiB, so that reasoning no longer holds and the consequence was visible: an FF5
-// song with the cartridge's own samples loaded was measured against a PlayStation total.
+// THE LIMIT IS THE OUTPUT DRIVER'S, WHICH IS THE HARDWARE ACTUALLY PLAYING THE SONG.
 //
-// See `budgetDriver` in shell.h for the rule and for the user's report that produced it.
+// This went one round too far and the user caught it: *"that modal should be showing the memory usage for
+// the output driver that's currently being used, and that's FF7, so that should be whatever/512K. At some
+// point you changed that and now FF4's and FF7's memory does not display correctly."*
+//
+// The detour was mine. An earlier report — "this is a super famicom/nintendo game soundtrack and this isn't
+// a WAVETABLE chip but a SAMPLE chip, why would that memory count be accurate?" — was about the USED figure,
+// and that figure WAS wrong: `Playback::load` had no image on the FF5 route, so `AkaoBank::find` found
+// nothing, the bank counted 0 and the pane printed sequence+echo as though it were the total. THAT was the
+// defect, and it is fixed by loading the flattened image (see the FF5 open path). Reading the complaint as
+// "the limit must come from the song's origin" was a second, wrong fix layered on top of a right one: it
+// made the pane describe where the music CAME FROM instead of what is PLAYING it, so an FF4 or FF7 session
+// showed a budget belonging to hardware that was not making the sound.
+//
+// THE RULE, restored: this pane answers "how much of the OUTPUT driver's memory is this song using", so its
+// limit is `runningDriver()` — the driver the Song Info pane names and whose Change modal sets it. The
+// song's origin is real information but it belongs beside the song, not in a meter about the mix.
 MainWindow::AramFigures MainWindow::aramFigures() const {
   AramFigures figures;
   if (playback_.bank() != nullptr && !playback_.bank()->empty()) {
@@ -9956,16 +9968,16 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   figures.opcodes = static_cast<long long>(seq_.size);
   figures.echo = static_cast<long long>(
       akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
-  figures.limit = static_cast<long long>(budgetDriver().budget.aramBytes);
+  figures.limit = static_cast<long long>(runningDriver().budget.aramBytes);
   // EXACTLY THE SUM OF THE PARTS THE PANE PRINTS. An estimated driver share used to be added here and not to
   // the panel's figure, which is how the two came to disagree; the pane now prints these three and their sum.
   figures.used = figures.bank + figures.opcodes + figures.echo;
   return figures;
 }
 
-// THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with. Only a `Current` driver is
-// implemented and playing, so the budget every pane shows comes from here UNLESS the song's own driver is
-// also one this build can run -- see `budgetDriver` below, which is what the panes actually ask.
+// THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with: the OUTPUT driver, the one
+// making the sound, which is what every meter about the mix must describe. The Song Info pane names it and
+// its own Change modal sets it, so `currentDriverId_` is asked first.
 const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
   // THE SESSION'S CHOICE FIRST, because the Song Info pane names it and its own Change modal sets it. The
   // status is CHECKED rather than trusted: `currentDriverId_` can only be set to a playable driver today,
@@ -9980,19 +9992,6 @@ const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
     if (driver.status == akseq::config::DriverStatus::Current) return driver;
   }
   return akseq::config::drivers().front();  // the registry's static_assert guarantees at least one
-}
-
-// THE DRIVER WHOSE HARDWARE THE BUDGETS DESCRIBE. The import's own driver wins when this build can actually
-// run it AND its memory has been established -- an FF5 song is measured against the SPC700's 64 KiB whether
-// the session is in FF7 mode or not, because those are the samples it is carrying. Anything else keeps the
-// editing target's budget, which is genuinely what it plays on.
-const akseq::config::MusicSystemDriver& MainWindow::budgetDriver() const {
-  if (const akseq::config::MusicSystemDriver* own = akseq::config::driverById(driverId_);
-      own != nullptr && own->status == akseq::config::DriverStatus::Current &&
-      own->budget.aramBytes > 0) {
-    return *own;
-  }
-  return runningDriver();
 }
 
 // ---------------------------------------------------------------------------------------------
