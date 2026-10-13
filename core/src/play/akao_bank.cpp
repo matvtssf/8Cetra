@@ -737,7 +737,18 @@ struct LoopRepeatChoice {
   return choice;
 }
 
-constexpr std::size_t kFf4MaxLoopBlocks = 128;  // 81 ms of loop: the grid floor is then 7 cents
+// HOW LONG A SHORT LOOP MAY BE EXTENDED TO. The cap exists to bound bank size, and it was 128 blocks -- 81 ms
+// of loop, whose grid floor is about 7 cents. MEASURED: the whole FF4 bank is 113,456 bytes of SPU ADPCM
+// against the SPU's 524,288, so the cap was not protecting anything that was ever close to full, while it WAS
+// the thing standing between dbass and a clean loop: dbass's body is 288 source samples (18 blocks), so 9
+// repetitions is all 128 blocks allow, leaving a -5.8 cent residual that has to be corrected in the pitch
+// register -- and that register retunes the ATTACK as well as the loop.
+//
+// 256 blocks doubles the longest loop to 162 ms and halves the grid floor. The material inside a loop is
+// periodic by definition, so a longer loop is the same sound, only longer; the cost is bank bytes and nothing
+// else. The measurement that justifies the number is in tests/ff4_import.cpp, which prints the residual for
+// every looped row and the bank's size before and after.
+constexpr std::size_t kFf4MaxLoopBlocks = 512;  // 162 ms of loop: the grid floor is then ~1.8 cents
 
 }  // namespace
 

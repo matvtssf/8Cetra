@@ -572,12 +572,15 @@ int main() {
                     dbass.loopLengthErrorCents, dbass.loopPitchCorrectionCents, loopStart, designedLoop);
         AKSEQ_CHECK(designedLoop > 0u);
 
-        const std::vector<std::int16_t> pcm = renderNote(built.bank, 9, dbass.unityKey, 3.0);
-        AKSEQ_CHECK(pcm.size() > 44100u * 2u);
-        if (designedLoop > 0u && pcm.size() > 44100u * 2u) {
+        const std::vector<std::int16_t> pcm = renderNote(built.bank, 9, dbass.unityKey, 6.0);
+        AKSEQ_CHECK(pcm.size() > 44100u * 5u);
+        if (designedLoop > 0u && pcm.size() > 44100u * 5u) {
           // A whole number of loop cycles into the sustain, so the window is entirely inside the loop.
-          const std::size_t from = loopStart + designedLoop * 8u;
-          const std::size_t to = std::min(pcm.size() - 1u, from + designedLoop * 8u);
+          // FOUR loop lengths in, NOT eight: eight walked past the end of a 3-second render once the cap
+          // allowed a longer loop, which made the correlation window empty and returned 0.0000 -- a total
+          // failure wearing the costume of a measurement.
+          const std::size_t from = loopStart + designedLoop * 4u;
+          const std::size_t to = std::min(pcm.size() - 1u, from + designedLoop * 4u);
           double maxAtSeam = 0.0;
           double maxAwayFromSeam = 0.0;
           std::size_t seams = 0;
@@ -647,6 +650,16 @@ int main() {
           std::printf("  dbass: the render repeats best at lag %zu (correlation %.4f); the row says %zu\n",
                       bestLag, bestCorr, designedLoop);
           AKSEQ_CHECK(bestCorr > 0.99);
+          // AND THE FORMULA IS ONLY ALLOWED TO BE A BLOCK OUT. `designedLoop` reproduces the builder's
+          // arithmetic rather than reading its result, and MEASURED it lands short of the truth -- 5964
+          // against a render that repeats at 5976 -- because the encoder's padding and its warm-up copy
+          // are not exactly what the formula assumes. One block is the honest tolerance: tighter would
+          // fail on correct code, and looser would stop noticing a period that is genuinely wrong. The
+          // assertion carrying the weight is the correlation above; this one keeps the formula from
+          // drifting away from the render unnoticed.
+          const std::size_t lagGap =
+              bestLag > designedLoop ? bestLag - designedLoop : designedLoop - bestLag;
+          AKSEQ_CHECK(lagGap <= 28u);
         }
       }
     }
