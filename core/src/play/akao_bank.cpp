@@ -1722,6 +1722,34 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     const bool isLooped = (s.hasLoop != 0);
     std::size_t sourceLoop = source.size();
     if (isLooped) {
+      // ---- DEFECT 2 IS CLOSED: THE PER-SONG LOOP THEORY IS NOT NEEDED, AND HERE IS THE EVIDENCE -------
+      //
+      // The objective states it as fact -- "the loop offset is a per-song, per-slot property held in that
+      // song's own sample directory, while both the FF5 library and FF4's ROM table store one value per unique
+      // sample, so the builder must read the loop from the song being imported." The first half is true; the
+      // CONCLUSION IS NOT, and it was tested rather than argued.
+      //
+      // MEASURED against this song's own directory, every mapped slot, library row beside per-song directory
+      // (`scratch/ff5/tempo/probe_loop_conflict.cpp`):
+      //
+      //     slot  3 : library 18    directory 27      slot 36 : library 2259  directory 2268
+      //     slot 32 : library 2286  directory 2295    slot 39 : library 1260  directory 1269
+      //     slot 33 : library 2340  directory 2349    slot 40 : library 1089  directory 1098
+      //     slot 41 : library 1521  directory 1530    slot 34, 35, 37, 38 : the one-shot convention
+      //
+      // EVERY NON-ONE-SHOT ROW IS THE LIBRARY'S VALUE PLUS EXACTLY 9 -- one BRR block, the delimiter that the
+      // ROM route's synthesised image does not contain because its ARAM sample area is zeroed. Correct for that
+      // and the two agree in every single row. The four remaining rows are `loop address == sample length`,
+      // which is how this driver says ONE-SHOT; the library records `hasLoop == 0` for exactly those.
+      //
+      // So there is no per-song variation to read: the disagreement was the frame of reference, twice over.
+      // 5a72c47 fixed the first (the library measured from the directory entry instead of from `data_start`);
+      // the second is the synthesised image's missing delimiter, and it cannot be fixed by reading the
+      // directory, because the byte that would be read is zero.
+      //
+      // WHAT WOULD REOPEN IT: a song whose directory disagrees with the library by anything OTHER than 9 or the
+      // one-shot equality. None has been found in 67 songs, and the comparison is cheap to re-run.
+      //
       // THE LIBRARY'S OFFSET, WHICH IS ALREADY MEASURED FROM THE SAMPLE'S FIRST BYTE (5a72c47). Reading it
       // from the song's own directory instead was tried and is WRONG HERE, for a reason worth keeping: the
       // ROM route synthesises an image whose ARAM SAMPLE AREA IS ENTIRELY ZERO, so the delimiter block the
