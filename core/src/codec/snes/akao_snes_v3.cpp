@@ -1289,56 +1289,38 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     //     srcn 37 : 53 hits, all key 69        srcn 41 :  6 hits, all key 69
     //     srcn 38 : 20 hits, all key 69        srcn 35 :  3 hits, all key 69
     //
-    // ONE THING REMAINS UNEXPLAINED and is named rather than rounded off: srcn 34 takes FOUR keys,
-    // {53: 9, 60: 10, 64: 10, 69: 37}. It is track 6's OTHER program, so 69 is the drum value and 37 of its
-    // 66 samples sit there -- but 53, 60 and 64 lie inside TRACK 3's range (program 39, keys 35..74), and this
-    // decode gives program 34 a single note opcode at noteIndex 9 and therefore one pitch. Either the register
-    // file is being sampled across a program switch, which is the non-atomicity this trace has shown before,
-    // or program 34 is genuinely played at several pitches and the stream that does it has not been found.
-    // The trace cannot separate those two; a per-voice trace of SRCN and KON with their ticks could.
+    // ---- srcn 34 IS MELODIC, AND THE PER-TRACK PERCUSSION RULE IS WRONG FOR IT -------------------------
     //
+    // The suspicion was that its extra keys were a SAMPLING ARTEFACT -- the register file read across a program
+    // switch, pairing a new SRCN with the previous note's pitch. That is testable, because a switch is
+    // momentary while real playing lasts: sample fast enough that a state can be required to SURVIVE INTO THE
+    // NEXT SAMPLE OF THE SAME VOICE, and see whether the extra keys are still there.
     //
-    // ---- THE LOAD TRANSIENT: DISCARD THE FIRST ~1000 FRAMES OF ANY MESEN TRACE OF A .spc ---------------
+    // MEASURED (scratch/ff5/oracle/fast_voice_trace.py, ~1150 frames, transient discarded):
     //
-    // Mesen 2 loads a .spc's APU STATE -- ARAM, the DSP registers, the SPC700's registers -- and leaves the
-    // SNES CPU running whatever the ROM was doing. Two consequences, and the second is the one that cost two
-    // rounds of wrong conclusions:
+    //     frame > 1000, unstable : srcn 34 keys {53:51, 59:26, 60:26, 62:26, 64:24, 67:27, 69:27}
+    //     frame > 1000, STABLE   : srcn 34 keys {53:51, 59:26, 60:26, 62:26, 64:24, 67:27, 69:27}
     //
-    //   1. the DSP registers hold whatever the captured moment left there, INCLUDING VOICES MID-NOTE, and
-    //   2. those voices decay away over the first second or so rather than belonging to the song.
+    // IDENTICAL. The multi-key behaviour survives the strictest filter this trace can apply, so it is not an
+    // artefact: PROGRAM 34 IS PLAYED MELODICALLY. srcn 32 is multi-key too ({50, 52, 57, 59} after the same
+    // filters), which is expected -- it is a melodic track -- while 37, 38 and 41 each sound at key 69 and
+    // nothing else, which is what a drum looks like.
     //
-    // MEASURED: instrument 34's hits start at frame 1 -- the instant of the load -- and fall by quarter of the
-    // trace as 177, 135, 4, 16, 1, while every instrument the SONG plays first appears at frame 366..1790 and
-    // runs to the end. Instrument 34 is not part of the music at all; it is a voice the snapshot froze. Two
-    // rounds were spent treating its 52..72 spread as a per-program percussion rule this decoder was missing,
-    // and the "30 to 49 per cent" mismatch was largely this artefact plus the truncation bug below.
+    // SO THE RULE THIS FILE IMPLEMENTS -- "a track that issues `$EA` is percussion, and all its notes come from
+    // `60 + noteIndex`" -- IS TOO BROAD, and track 6 falsifies it: it plays program 41 as a drum AND program 34
+    // melodically. The discriminator is per PROGRAM.
     //
-    // WITH THE TRANSIENT DISCARDED the picture is: 6 of 10 instruments exact (33, 36, 37, 38, 39, 41), and the
-    // whole disagreement is 8 keys in 4 instruments -- srcn 34 missing 53/60/64, srcn 32 missing 50/52/57,
-    // srcn 35 (the cartridge plays 69, this decode has no program 35) and srcn 40 missing 76.
+    // WHAT WOULD GIVE THE RULE, and what has been ruled out for it:
+    //   * the driver's own branch. Every attempt to infer it from data has now failed, and the two remaining
+    //     hypotheses (below) cannot be separated by any amount of tracing, only by reading the code.
+    //   * `hasLoop` on the library row: instrument 41 is ONE-SHOT and IS a drum, instrument 34 is ONE-SHOT and
+    //     is NOT. Falsified.
+    //   * `is_drum` on the library row: false on every FF5 row, so the project does not have this yet.
+    //   * a program-number range: the drums here are 37, 38, 41 and the melodic ones 32, 33, 34, 36, 39, 40.
+    //     34 sits between 33 and 36, so no range separates them.
+    //   * noteIndex: every percussion program in this song sits at noteIndex 9, and so does program 34, so the
+    //     opcode does not distinguish them either.
     //
-    // CORRECTION TO A FIGURE THIS FILE CARRIED EARLIER: 30 to 49 per cent was reported while my own comparison
-    // script was truncating every key list at twenty entries, so a program holding 41 keys was compared as
-    // though it held 20 and everything past the cut read as missing. The decoder was better than the measurement
-    // said. That is recorded rather than quietly fixed because the same class of error -- my own tooling
-    // producing a false negative -- has now happened twice here: the other was a stale test binary reporting
-    // 62/62 over code that would have failed.
-    //
-    // WHAT IS RULED OUT, each by measurement, so a later attempt does not repeat them:
-    //   * "the drums are simply at octave 5" -- tracks 5 and 6 have ZERO $E4/$E5/$E6 events, so they never
-    //     touch the octave and cannot reach 69 that way. Tracks 0 and 2, which are melodic, have one $E4 and 9
-    //     and 22 $E5/$E6 -- the commands are real and this decoder applies them.
-    //   * "it is a per-TRACK flag" -- VGMTrans' model, and what this code implements; instrument 34 falsifies
-    //     it, because the cartridge plays it across 52..72 while `60 + noteIndex` spans only 60..73.
-    //   * "the drum tracks are contaminating the trace" -- filtering to voice states that survive into the next
-    //     sample of the same voice, and separately to key-on rows only, leaves 34 at 52..72 either way.
-    //   * the library's `hasLoop` (instrument 41 is a one-key drum whose hasLoop is 1) and its `is_drum` (false
-    //     on every FF5 row).
-    //
-    // THE NEXT ATTEMPT MUST BE THE DRIVER'S OWN BRANCH, NOT ANOTHER COMPARISON. Every program whose noteIndex
-    // VARIES is melodic in this song, and every percussion program sits at noteIndex 9 alone, so the streams
-    // cannot separate `60 + noteIndex` from a fixed drum pitch. The comparison gives the answer per program;
-    // only the driver gives the rule.
     if (st.percussion) {
       for (Ff5Note& n : track.notes) {
         if (n.cls == Ff5NoteClass::Note) {
