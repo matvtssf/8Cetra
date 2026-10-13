@@ -1167,6 +1167,34 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
         build.pushRaw(0xA1, Category::Control, "ProgramChange",
                       {static_cast<std::uint8_t>(program & 0xFF)});
         tally.bump("a track with no tick-0 $EA starts from the driver's per-track instrument (dp $5C+2t+1)");
+
+        // ---- AND ITS ENVELOPE, THE SAME WAY THE $EA PATH DOES IT --------------------------------
+        //
+        // MEASURED GAP THIS CLOSES. Of the eight tracks of "The Battle", 4, 6 and 7 issue NO $EA AT ALL -- the
+        // song's only selections are programs 32, 33, 38 and 39, on tracks 0 to 3 and 5 -- so the per-instrument
+        // envelope added to the $EA handler never fires for them and they play on whatever the synthesiser holds.
+        // This is the other place the instrument is chosen, so it is the other place its envelope belongs.
+        //
+        // The slot index is `srcnDp - 32` for the same reason as in the $EA path -- FF5's sample slots are 32 to
+        // 41 and $1AC0 holds ten entries in that order -- and a value outside that range emits nothing rather
+        // than indexing off the end or inventing an envelope.
+        if (build.instruments != nullptr && source.srcnDp >= 32) {
+          const std::size_t slot = static_cast<std::size_t>(source.srcnDp - 32);
+          if (slot < build.instruments->slotAdsr.size()) {
+            const auto& e = build.instruments->slotAdsr[slot];
+            if (e[0] != 0 || e[1] != 0) {
+              const std::uint8_t ar = static_cast<std::uint8_t>((e[0] >> 4) & 0x0F);
+              const std::uint8_t dr = static_cast<std::uint8_t>(e[0] & 0x07);
+              const std::uint8_t sl = static_cast<std::uint8_t>((e[1] >> 5) & 0x07);
+              const std::uint8_t sr = static_cast<std::uint8_t>(e[1] & 0x1F);
+              build.pushRaw(0xAD, Category::Control, "AdsrAttack", {kFf5AttackRateToFf7[ar]});
+              build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
+                            {kFf5DecayRateToFf7[dr], static_cast<std::uint8_t>((sl * 2) + 1)});
+              build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sr]});
+              tally.bump("a track's tick-0 instrument also emits ITS OWN envelope from $1AC0, converted");
+            }
+          }
+        }
       }
     }
 
