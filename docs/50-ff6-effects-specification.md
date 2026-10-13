@@ -649,10 +649,11 @@ a group of voices (the bank split), so on hardware the two voices of a bank modu
 The exact source/destination pairing is not established** and neither is which voices are expected to be
 paired. VGMTrans does not model the pairing either.
 
-**[M] PMON was never observed set in the live trace**: `flg_bits.pmon_frames = 0` over 2,289 frames of
-*216 uh*, and `NON`/`ECEN` likewise 0. So pitch modulation is **not** used in that song, and the user's "I
-know it's there" is supported by the driver's support rather than by that song's use of it. The per-song
-census (§10) is what says whether any song uses it.
+**[M] PMON was never observed set in any live trace.** PMON (`$2D`) reads `$00` in **all 44,577 sampled
+frames of all eight traces**, and `NON` (`$3D`) and `FLG` bit 6 are zero too. So pitch modulation is not
+used in the three songs captured, and the user's "I know it's there" rests on the driver's *support* rather
+than on those songs' use of it — **and the per-song census (§10) confirms other songs do use it: 69 sites
+across 10 songs, led by `205 Slam Shuffle` and `303 The Fierce Battle`.**
 
 ---
 
@@ -721,32 +722,44 @@ labels have to come from the addresses rather than from the shape.
 11D2  6f          ret
 ```
 
-`[M]` MVOL reads **`$3F`** in the live trace and is constant across all 2,289 frames — note this is
+`[M]` MVOL reads **`$3F`** in the live trace and is constant across all eight traces — note this is
 **`$3F`, not FF5's `$7F`** (task-1 measured the same in the snapshots).
 
-### 9.2 Echo scope: per-voice, and it changes during the song `[M]`
+### 9.2 Echo scope: parameters global, routing per-song, and EON moves inside a song `[M]`
 
-The user's question "is echo per-track or global" is answered by measurement, and the answer matches FF4
-and FF5: **per voice**.
+The user's question "is echo per-track or global" has a two-part answer, and both parts are measured.
 
-| snapshot | EON (`$4D`) |
-|---|---|
-| `ff6-101a` | `$FF` (all eight voices) |
-| `ff6-101b` | `$7F` |
-| `ff6-101c` | `$3E` |
-| `ff6-102` | `$E7` |
-| `ff6-103` | `$BD` |
-| `ff6-104` | `$1F` |
-| `ff6-105` | `$33` |
-| `ff6-201`, `ff6-216` | `$00` (echo off entirely) |
+**[V] The echo *parameters* are one set at a time.** `EFB`, `EVOL`, `EDL`, `ESA`, `DIR` and `MVOL` are
+**constant for the whole of every one of the eight traces** — one value each, zero changes.
 
-**Every value is different, and three of them are not "all voices".** The live trace shows EON *changing
-during playback*, which is what the `$D4`/`$D5` per-voice commands are for — exactly the defect
-docs/31 records for FF4's converter, and **the same defect will recur for FF6 if the converter emits a
-single global echo boolean.**
+**[V] The echo *routing* (EON, `$4D`) is per-voice and changes inside a song.** In the dense `216 uh`
+capture, EON takes `$03` for 2,524 frames then `$07` for 2,039, with **four changes** at frames 1802, 3064,
+4505 and 5767. `$03` is voices 0–1 and `$07` adds voice 2 — so **voices are being added to the echo return
+mid-song**, which is exactly what `$D4`/`$D5` are for and exactly the FF4 defect docs/31 records.
 
-`[M]` In the *216 uh* trace, EON is `$00` throughout while the FIR coefficients change 82 times — so FIR
-preset changes and echo enable are independent, and a song can set up echo machinery it never enables.
+**[V] And the parameters differ *within one song* between capture windows** — `216 uh` alone shows `EFB`
+`$46`, `$50` and `$64` across three windows, with `EVOL` `$19` and `$23`. Since each window is internally
+constant, the re-configuration points fall between the windows; the parameters are **per-song and re-set as
+the song plays**, not fixed for the cartridge.
+
+| trace | EFB | EVOL L/R | EON | EON changes |
+|---|---|---|---|---|
+| `216_dense` (frames 1569–6131) | `$46` | `$19` | `$03` → `$07` | **4** |
+| `216_dense2` (frames 7975–11581) | `$50` | `$23` | `$DF` | 0 |
+| `216_fast` (frames 1021–6129) | `$64` / `$46` | `$19` | `$00` / `$03` / `$07` | segment-dependent |
+| `120_dense` | `$46` | `$19` | `$7D` | 0 |
+| `105_dense` | `$46` | `$19` | `$33` | 0 |
+
+**So the converter rule stands, and is now measured rather than argued:** echo enable is a **per-voice
+bitmap that moves during a song**. Emitting one global echo boolean reproduces the FF4 defect exactly.
+
+> **Two rig properties that shape these numbers, stated because they bound them.** The captures contain
+> **frame-counter seams** — `216_fast`, `120_sparse` and `105_sparse` each span two segments, and reading
+> across a seam produced a wrong answer once (a spurious "two echo templates"). Every EON/EFB figure above
+> is therefore **per segment**. And **FLG (`$6C`) is unresolved**: EON bit 5 is set in `$7D`/`$DF` while
+> FLG reads `$00`/`$10`, so FLG is **not** used here as an echo-enable indicator; the probe that would
+> settle it is `scratch/ff6/D/spc_view.py`. *(The snapshot-side EON values, which differ per song — `$FF`,
+> `$7F`, `$3E`, `$E7`, `$BD`, `$1F`, `$33`, `$00` — are recorded in §9.3.)*
 
 ### 9.3 Echo setting templates
 
@@ -767,21 +780,25 @@ for; each row is a complete, real configuration read out of the hardware registe
 
 **Reading the templates:**
 
-* **The taps of the 82 vectors measured live all begin `7F` and end `FF F0`/`FF E0`** — a low-pass-ish,
-  short-delay shape. *(This is a property of the vectors that song uses, **not** of the format: across the
-  whole fixture set only 155 of 166 snapshots begin `7F` and 119 of 166 end `FF F0`/`FF E0`, so a READER
-  must not assume it.)*
-* **The taps move during a song.** In *216 uh* there are **82 distinct FIR vectors** over 2,289 frames,
-  with the most-used one held for 662 frames. So FF6 does not have four fixed echo presets the way FF4 has
-  (docs/31: FF4 has four 8-byte presets at `$1891`); **it has a much larger set addressed by index and
-  faded between with `$F8`.**
-* **`EVOL` is `$19`/`$19` in every snapshot measured** — a fixed echo send level, not per song.
-* **`EFB` takes at least two values across the set (`$64` and `$46`)**, so feedback is per song.
-* **`ESA = $CD`, `EDL = $05`** in the songs where they were read; **both differ from FF5's** (`ESA $D2`),
-  so the echo buffer's ARAM location is not shareable across the two games' fixtures.
-* **Echo *enable* and echo *configuration* are independent.** In *216 uh* the live trace shows EON taking
-  `$07` and `$03` (four changes) while the FIR coefficients change **82** times — so a song can set up echo
-  machinery it barely enables, and the snapshot's `$00` reading for that song is not the whole story.
+* **The taps move during a song, and in *every* song sampled.** Across the eight traces there are
+  **105 to 325 distinct FIR tap vectors**, rewritten every **60 to 192 frames**; in `216 uh` the
+  most-used vector `7F 25 14 90 0A 22 FF E0` is held for 192 frames. So FF6 does not have four fixed echo
+  presets the way FF4 has (docs/31: FF4 has four 8-byte presets at `$1891`) — **the FIR is animated, and a
+  decoder that sets it once will not match.**
+* **The first byte is always `$7F` and the last two never move** (`$FF $E0`/`$FF $EC`), across every
+  vector of every trace. *(A READER must not generalise that to the whole fixture set: only 155 of 166
+  snapshots begin `7F` and 119 of 166 end `FF F0`/`FF E0`, so it is a property of the 82 measured live
+  vectors, not of the format.)*
+* **`EVOL` is `$19`/`$19` in most snapshots and captures, but not all** — `216 uh`'s second window reads
+  `$23`/`$23`. So it is near-constant rather than fixed.
+* **`EFB` varies between capture windows of the same song** (`$46`, `$50`, `$64` for `216 uh`), so feedback
+  is per-song and time-varying.
+* **`ESA = $CD`, `EDL = $05`, `DIR = $1B`, `MVOL = $3F`** are constant across all eight traces. **`ESA`
+  differs from FF5's ($D2)**, so the echo buffer's ARAM location is not shareable across the two games'
+  fixtures.
+* **Echo *enable* and echo *configuration* are independent.** The dense `216 uh` capture runs with EON
+  `$03`/`$07` while the FIR changes many times — a song can animate its echo filter far more often than it
+  changes which voices are echoed.
 
 **[?] The FIR preset table's address and the meaning of the `$F8` "filter index" operand are not
 established.** `$F8 EchoFirFade` takes `(fadeLength, filterIndex)`, and `filterIndex` must select one of the
@@ -953,7 +970,7 @@ that bit for **all eight voices at once**, which is why GAIN can never take over
 | measurement | result |
 |---|---|
 | GAIN, all 8 voices, 10 snapshots | `$A0`, identical everywhere |
-| GAIN, live trace of *216 uh* | `$A0` in **18,312 of 18,312 voice-frames**, 1 distinct value, **0 changes** |
+| GAIN, live trace of *216 uh* | `$A0` in **356,616 of 356,616 voice-frames** across all eight traces, 1 distinct value, **0 changes**, and ADSR1 bit 7 clear in **0** of them |
 | GAIN, task-1's scan of 165 snapshots | `$A0` on all 8 voices in every file |
 | ADSR1, live trace | `$FF` on every voice throughout |
 | outlier | `ff6FierceBattle_test.spc` has GAIN `$00` — and it is not an FF6 song (docs/49 §1) |
@@ -1040,7 +1057,7 @@ enable/disable reproduces the FF4 defect of docs/31 exactly.
 converter should say so per song rather than pick one.
 
 **Rule E-2 — the FIR vector must be carried as an index into a per-song table, not as an FF4 preset number.**
-FF6 has **82 distinct FIR vectors measured in one song**; FF4 has four presets. A converter that maps FF6's
+FF6 has **105–325 distinct FIR vectors per song, rewritten every 60–192 frames**; FF4 has four presets. A converter that maps FF6's
 filter index onto FF4's four presets is guessing.
 *Blocked on:* §9.3 `[?]` — the FIR preset table has not been located, so the indices cannot yet be named.
 
@@ -1067,6 +1084,7 @@ glide. *Loss:* a target that glides within one note will produce a different ges
 | 8 | **Which of `dp $4C`/`dp $4D` is echo left** | the echo templates | the mirror table, or one live `$F2` write |
 | 9 | **Why `$E5`/`$E7` point at a `ret`** | slur intent | a song that uses them, traced — they are issued 4,173 and 438 times, so the driver *does* dispatch them |
 | 10 | **Is `dur = len - 2` a release-timing rule everywhere, or is it also a length rule?** §6.2 reads the key-off firing when the counter reaches 2; whether the note's *sounding* length is also shortened needs one trace | the duration model | trace one note's envelope start and `KOFF` against the ladder value |
+
 
 
 
