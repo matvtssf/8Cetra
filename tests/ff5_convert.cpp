@@ -387,15 +387,31 @@ int main() {
             return n;
           };
 
-          // 1. REPLACE SOUNDBANK: every emitted program is one of the song's own slots, and the mapping
-          //    is NOT applied -- the sequence must name the sample, because that is what the FF5 bank's
-          //    program map is keyed by.
+          // 1. REPLACE SOUNDBANK: every emitted program is a slot this song can actually serve, and the
+          //    mapping is NOT applied -- the sequence must name the sample, because that is what the FF5
+          //    bank's program map is keyed by.
+          //
+          // THE ACCEPTED SET IS THE `$EA` OPERANDS PLUS THE DRIVER'S PER-TRACK INSTRUMENTS, and that second
+          // half is a fact this check was missing rather than a loosening to make a failure go away.
+          // MEASURED (scratch/ff5/tempo/probe_fixture_srcn): "101 Ahead on our Way" issues `$EA` for only
+          // four of its eight tracks (operands 32, 35, 38, 41) while the driver's per-track instrument state
+          // holds 33, 34, 34, 34, 40, 36, 40, 40. A track with no `$EA` keeps the FF7 driver's initial
+          // program -- 0, the resident SOUND-EFFECT sample `sfx1` -- which is the user's "when I click
+          // Replace all samples are sfx1". The converter now starts each track from the driver's own field,
+          // and a value recovered that way is by definition not an `$EA` operand.
+          //
+          // THE ASSERTION STILL BITES: anything in NEITHER set names a sample this song has no reason to
+          // hold, which is the wrong-instrument defect this check exists to catch.
           const std::vector<int> asSlots = emittedPrograms(true, true);
           check(!asSlots.empty(), "the replace-bank conversion emits ProgramChange events");
+          std::vector<int> acceptable = slots;
+          for (const auto& t : bankSong->tracks) {
+            acceptable.push_back(static_cast<int>(t.srcnDp));
+          }
           int stray = 0;
           for (const int p : asSlots) {
             bool found = false;
-            for (const int s : slots) {
+            for (const int s : acceptable) {
               if (s == p) {
                 found = true;
                 break;
@@ -403,8 +419,10 @@ int main() {
             }
             if (!found) ++stray;
           }
-          check(stray == 0, "every emitted program is one of the song's own slots (stray: " +
-                                std::to_string(stray) + ")");
+          check(stray == 0,
+                "every emitted program is one of the song's own slots or the driver's per-track "
+                "instrument (stray: " +
+                    std::to_string(stray) + ")");
           check(countOf(asSlots, mappedTo) == 0,
                 "the mapping is NOT applied when the bank is replaced (program " +
                     std::to_string(mappedTo) + " must not appear)");

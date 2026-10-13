@@ -778,6 +778,43 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       }
     }
 
+    // ---- the track's STARTING INSTRUMENT, on every track --------------------------------------
+    //
+    // THE DEFECT THIS FIXES: "when I click Replace all samples are sfx1". Most FF5 tracks never issue a
+    // ProgramChange of their own -- MEASURED, "104 Hurry! Hurry!" carries `$EA` only in its two percussion
+    // tracks (25 and 6 of them, because a drum track changes sample per hit), leaving SIX tracks with none.
+    // A track with no ProgramChange keeps the FF7 driver's initial program, which is 0, and slot 0 is the
+    // resident SOUND-EFFECT sample the library names `sfx1`. So six of eight tracks played an effect at the
+    // bank's first instrument, and every row read `sfx1`.
+    //
+    // WHERE THE INSTRUMENT ACTUALLY IS. The driver keeps a per-track instrument in its own zero page, and
+    // the decoder now reads it at `dp $5C + 2t + 1` (see `Ff5Track::srcnDp` for the layout and the 544-track
+    // measurement that identifies the field). This writes it as the track's FIRST program, which is what the
+    // hardware does -- the driver starts the track on the instrument already in its state.
+    //
+    // A TRACK THAT SETS ITS OWN INSTRUMENT AT TICK 0 KEEPS IT: no prologue is written, so the stream's own
+    // `$EA` is not duplicated and the song's data wins wherever it speaks. That is the same shape as the head
+    // tempo above, and for the same reason -- a prologue that overrode a command the song actually issues
+    // would be inventing an instrument rather than recovering one.
+    {
+      bool setsOwnAtTickZero = false;
+      for (const Ff5Event& ev : source.events) {
+        if (ev.opcode != 0xEA || ev.operandBytes < 1) continue;
+        setsOwnAtTickZero = (ev.tick == 0);
+        break;  // only the FIRST $\EA$ matters: it is what the track starts on
+      }
+      if (!setsOwnAtTickZero) {
+        int program = static_cast<int>(source.srcnDp);
+        if (!options.useSampleIdsAsPrograms) {
+          const auto it = options.instrumentMapping.find(program);
+          if (it != options.instrumentMapping.end()) program = it->second;
+        }
+        build.pushRaw(0xA1, Category::Control, "ProgramChange",
+                      {static_cast<std::uint8_t>(program & 0xFF)});
+        tally.bump("a track with no tick-0 $EA starts from the driver's per-track instrument (dp $5C+2t+1)");
+      }
+    }
+
     // ---- the merge walk ----------------------------------------------------------------------
     // `events` holds COMMANDS ONLY and `notes` holds note/rest/hold bytes; both are in stream order
     // with non-decreasing ticks. A command inherits the tick of the note boundary it sits at, so at

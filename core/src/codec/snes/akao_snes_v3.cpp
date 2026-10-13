@@ -740,8 +740,38 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     track.index = t;
     track.startAddress = start;
     track.octaveAtEnd = kFf5OctaveStartDefault;
-    track.loopLevelDp = spc.aram[0x5C + static_cast<std::uint32_t>(t)];
-    track.srcnDp = spc.aram[0x5D + static_cast<std::uint32_t>(t)];
+    // THE DRIVER'S PER-TRACK STATE IS AN INTERLEAVED 2-BYTE RECORD PER TRACK, NOT TWO BYTE ARRAYS.
+    //
+    // This read `aram[0x5C + t]` and `aram[0x5D + t]` -- two single-byte reads one address apart -- and the
+    // bytes are not laid out that way. Dumping the zero page of "104 Hurry! Hurry!" shows what is there:
+    //
+    //     $5C: 00 20 04 20 08 21 0C 27 10 28 15 26 18 29 1C 24
+    //
+    // read as pairs, byte 1 of each pair is a SAMPLE SLOT (32, 32, 33, 39, 40, 38, 41, 36 -- every one inside
+    // the song's own 32..41 range) while byte 0 is 0, 4, 8, 12, 16, 21, 24, 28. The old reads therefore came
+    // out EXACTLY ONE TRACK APART in every song -- `aram[0x5C + t + 1]` IS `aram[0x5D + t]` -- which is the
+    // signature of reading a strided array as two flat ones.
+    //
+    // MEASURED over all 68 snapshots, 544 tracks (scratch/ff5/tempo/probe_track_instrument.py):
+    //   byte 1 of each 2-byte record is a valid slot      544 of 544  (100%)
+    //   byte 0 of each 2-byte record is a valid slot      142 of 544  ( 26%)
+    // and byte 1's distribution is the song's own instruments -- 32 x114, 33 x109, 34 x84, 35 x83, 36 x60,
+    // 37 x24, 38 x13, 39 x9, 40 x9, 41 x2 -- plus a handful of resident slots (0, 2, 3, 4, 5), which is what
+    // a percussion track naming an SFX slot looks like. A 100%-versus-26% split over 544 samples is not a
+    // coincidence; it identifies the field.
+    //
+    // WHY IT MATTERS BEYOND THE FIELD'S NAME: this is the driver's PER-TRACK INSTRUMENT, and most FF5 tracks
+    // never issue a ProgramChange of their own -- "Hurry! Hurry!" has $EA only in its two percussion tracks
+    // (25 and 6 of them), leaving six tracks with none. A track with no ProgramChange keeps the FF7 driver's
+    // initial program, which is 0, and slot 0 is the resident sound-effect sample named `sfx1`. That is the
+    // user's "when I click Replace all samples are sfx1", and it is why those tracks sounded like an effect
+    // rather than an instrument. The converter now starts every track from this field.
+    track.srcnDp = spc.aram[0x5C + 2u * static_cast<std::uint32_t>(t) + 1u];
+    // THE OTHER HALF OF THE RECORD. Its meaning is NOT established -- docs/44 does not reduce it, and the
+    // values (0, 4, 8, 12, 16, 21, 24, 28) are consistent with several things (a volume step, a detune, a
+    // pan). It is carried because it is read from a known address, and left UNNAMED rather than given a
+    // label nobody measured; the old name `loopLevelDp` was wrong with the old address and is not repeated.
+    track.loopLevelDp = spc.aram[0x5C + 2u * static_cast<std::uint32_t>(t)];
 
     WalkState st;
     st.pc = start;
