@@ -154,7 +154,7 @@ const Expected kSongs[] = {
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
-     0x75BFA55ACD322D01ULL,
+     0xD05D91AAC1F00E69ULL,
      true},
 };
 

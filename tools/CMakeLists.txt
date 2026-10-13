@@ -6,6 +6,10 @@ target_link_libraries(psfinfo PRIVATE akseq_core)
 # FF5 tempo as inconsistent and the two candidate causes (a per-song fallback vs a uniform scale
 # error) are told apart by exactly these columns.
 add_executable(ff5tempo ff5tempo/main.cpp)
+# std::fopen is correct here and the C4996 deprecation is MSVC's opinion about a portable C API, not a
+# defect: this tool reads a ROM and writes nothing, so there is no overflow to guard. Silenced for THIS target
+# only, with the reason, rather than project-wide where it would hide a real fopen_s case later.
+target_compile_definitions(ff5tempo PRIVATE _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(ff5tempo PRIVATE akseq_core)
 
 # ff4import - a Super Famicom .spc snapshot plus a Final Fantasy VII .minipsf container in, a FF7 PSF

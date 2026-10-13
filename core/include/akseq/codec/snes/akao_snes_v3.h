@@ -288,6 +288,9 @@ struct Ff5Track {
   bool budgetExhausted = false;   // the event budget ran out; NOT the same as a loop
   // A relative jump whose base could not be resolved from the snapshot (trap 4). The track is
   // STOPPED here and the reason is recorded, rather than followed to a guessed destination.
+  // The track issues $EA (ProgramChange), i.e. it changes instrument per hit: a percussion track, whose
+  // notes come from 60 + noteIndex rather than through the octave. See the note in the walk.
+  bool percussion = false;
   bool stoppedOnUnresolvedJump = false;
   std::uint16_t loopAddress = 0;
   std::int32_t loopTick = 0;

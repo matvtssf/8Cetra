@@ -522,6 +522,8 @@ struct WalkState {
   std::int32_t tick = 0;
   int octave = kFf5OctaveStartDefault;
   int transpose = 0;
+  // Set when the track issues  (ProgramChange); see the percussion note in the command path.
+  bool percussion = false;
   std::uint16_t pc = 0;
   std::map<std::uint16_t, int> visits;
   std::vector<std::pair<std::uint16_t, int>> loopStack;  // (body address, remaining or -1)
@@ -853,7 +855,12 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         n.sounding = length >= 2 ? length - 2 : length;
         n.durationOrderingVerified = song.tables.durationOrderingVerified;
         if (n.cls == Ff5NoteClass::Note) {
-          n.key = st.octave * 12 + noteIndex + st.transpose;
+          // TWO PATHS, as VGMTrans has them: a percussion instrument sounds at 60 + noteIndex, a
+          // melodic one through the octave. KEY_BIAS is 60 (AkaoSnesInstr.h). The transpose is
+          // SUBTRACTED on the percussion path and ADDED on the melodic one, which is VGMTrans' own
+          // asymmetry rather than a transcription slip.
+          n.key = st.percussion ? (60 + noteIndex - st.transpose)
+                                : (st.octave * 12 + noteIndex + st.transpose);
         }
         track.notes.push_back(n);
         ++song.noteCount;
@@ -1148,6 +1155,42 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         st.transpose += static_cast<std::int8_t>(spc.aram[(pc + 1u) & 0xFFFF]);
       }
 
+      // ---- PERCUSSION, WHICH CHANGES WHAT A NOTE OPCODE MEANS --------------------------------------
+      //
+      // A percussion track's note does NOT go through the octave at all. VGMTrans' reader has two paths and
+      // the difference is the whole of this defect (`AkaoSnesSeq.cpp`):
+      //
+      //     if (percussion) addNoteByDur(..., noteIndex + AkaoSnesDrumKitRgn::KEY_BIAS - transpose, ...);
+      //     else            note = octave * 12 + noteIndex;
+      //
+      // with `KEY_BIAS = 60` (`AkaoSnesInstr.h`). So a percussion instrument sounds at `60 + noteIndex`, while
+      // the melodic path would put the same opcode at `octave * 12 + noteIndex` -- an octave higher at the
+      // default octave of 6.
+      //
+      // MEASURED AGAINST THE CARTRIDGE, which is what found this. "104 Hurry! Hurry!" was run in Mesen from its
+      // own snapshot and its S-DSP pitch registers traced, then each pitch turned into a key with the now
+      // settled `unity = 69 - t` (scratch/ff5/oracle/compare_keys.py):
+      //
+      //     srcn 37 (kick), 38, 41 and 35 : the cartridge plays key 69, this decoder produced 81
+      //     srcn 33                       : the cartridge plays 52..68, this decoder matched EXACTLY
+      //
+      // 69 is `60 + 9` and 81 is `6*12 + 9`: the same noteIndex through the two different formulas. And 9 is
+      // what the streams actually carry -- track 5's bytes are `EA 25 8C EA 26 8C`, and `0x8C / 15 == 9`.
+      //
+      // HOW A TRACK IS KNOWN TO BE PERCUSSION. V3's event map has no Percussion On opcode, so the flag cannot
+      // come from one; FF5 signals it by CHANGING PROGRAM PER HIT, which is exactly what `$EA` is. Counted per
+      // track over the same song:
+      //
+      //     tracks 0..4 and 7 : 0 `$EA` events
+      //     track 5           : 25 of its 33 events
+      //     track 6           :  6 of its 14 events
+      //
+      // A separation that clean is the driver's own encoding, not a heuristic -- and it is the same set of
+      // tracks the cartridge hears an octave lower than this decoder was producing.
+      if (opcode == 0xEA) {
+        st.percussion = true;
+      }
+
       st.pc = static_cast<std::uint16_t>(pc + 1u + width);
       if (st.pc >= kSpcAramSize) {
         song.diagnostics.emplace_back("track " + dec(t) + " ran past the end of ARAM at " +
@@ -1161,6 +1204,27 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       song.diagnostics.emplace_back("track " + dec(t) +
                                     " hit the event budget without an End; it is neither "
                                     "terminated nor a detected loop");
+    }
+
+    // ---- A PERCUSSION TRACK IS PERCUSSION FROM ITS FIRST NOTE, INCLUDING BEFORE ITS FIRST `$EA` --------
+    //
+    // The flag is only learned when `$EA` is reached, so notes emitted before it still went through the octave
+    // -- and the cartridge does not agree with those either. Measured on "104 Hurry! Hurry!": instrument 41
+    // came out as {69, 81} where the cartridge plays {69} alone, the 81 being the notes this walk saw before
+    // track 6's first ProgramChange, which is its very first event.
+    //
+    // So a track that turns out to be percussion has its keys recomputed here, once the whole track has been
+    // walked and the flag is known. The recomputation uses the track's FINAL transpose, which is the honest
+    // limit of a one-pass decoder: a percussion track that changed its transpose partway would need two
+    // passes. None in this corpus does, and `tests/ff5_bank.cpp` fails loudly if the keys stop converging on
+    // the cartridge's.
+    if (st.percussion) {
+      for (Ff5Note& n : track.notes) {
+        if (n.cls == Ff5NoteClass::Note) {
+          n.key = 60 + n.noteIndex - st.transpose;
+        }
+      }
+      track.percussion = true;
     }
 
     track.octaveAtEnd = st.octave;

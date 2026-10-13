@@ -781,6 +781,63 @@ int main(int argc, char** argv) {
     }
   }
 
+  // --- THE PERCUSSION PATH, WHICH IS A DIFFERENT NOTE FORMULA ENTIRELY ---------------------------------
+  //
+  // A percussion track's note does not go through the octave. VGMTrans has two paths (`AkaoSnesSeq.cpp`) and
+  // the difference was the whole of the remaining key mismatch against the cartridge:
+  //
+  //     if (percussion) noteIndex + KEY_BIAS - transpose      // KEY_BIAS = 60, AkaoSnesInstr.h
+  //     else            octave * 12 + noteIndex
+  //
+  // MEASURED, "104 Hurry! Hurry!" run in Mesen from its own snapshot with the S-DSP pitch registers traced:
+  // the cartridge plays the drum slots 37, 38, 41 and 35 at key 69 while this decoder produced 81. 69 is
+  // `60 + 9` and 81 is `6*12 + 9` -- the same noteIndex through the two formulas, and 9 is what the streams
+  // carry (`EA 25 8C`, and 0x8C / 15 == 9). After the fix instrument 38 decodes to {69} and instrument 41 to
+  // {69}, both matching the cartridge exactly, and the number of instruments whose every cartridge key is
+  // reproduced went 2 -> 4.
+  //
+  // THE DISCRIMINATOR IS `$EA`, because V3's event map has no Percussion On opcode and FF5 signals it by
+  // changing program per hit. Counted per track over that song: tracks 0-4 and 7 have ZERO `$EA` events, track
+  // 5 has 25 of its 33, track 6 has 6 of its 14 -- a separation that clean is an encoding, not a heuristic.
+  //
+  // THE ASSERTION IS THE FORMULA'S OWN RANGE. A real note's noteIndex is 0..13, so a percussion key must land
+  // in 60..73; the melodic path at the default octave would put the same notes at 72..85. A percussion track
+  // whose keys reach past 73 has fallen back through the octave, which is exactly the defect this guards.
+  std::printf("\n[percussion] percussion tracks use 60 + noteIndex, not the octave\n");
+  {
+    std::size_t percTracks = 0;
+    std::size_t melodicTracks = 0;
+    int worstKey = -1;
+    for (std::size_t ordinal = 0; ordinal < snes::kFf5RomSongs.size(); ++ordinal) {
+      const auto image = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[ordinal]);
+      if (!image.ok()) continue;
+      const auto decoded = snes::decodeFf5SpcSong(*image);
+      if (!decoded.ok()) continue;
+      for (const snes::Ff5Track& tr : decoded->tracks) {
+        if (tr.percussion) {
+          ++percTracks;
+          for (const snes::Ff5Note& n : tr.notes) {
+            if (n.cls != snes::Ff5NoteClass::Note) continue;
+            if (n.key > worstKey) worstKey = n.key;
+          }
+        } else {
+          ++melodicTracks;
+        }
+      }
+    }
+    std::printf("  %zu percussion track(s), %zu melodic; highest percussion key %d (60..73 expected)\n",
+                percTracks, melodicTracks, worstKey);
+    check(percTracks > 50, "the corpus has percussion tracks to check (" + std::to_string(percTracks) + ")");
+    check(melodicTracks > 300,
+          "and melodic tracks, which must NOT be treated as percussion (" + std::to_string(melodicTracks) +
+              ")");
+    // 74 and above is the melodic octave's territory; a percussion key there means the formula was missed on
+    // at least one track. The bound is 73 because a real note's noteIndex stops at 13.
+    check(worstKey <= 73,
+          "no percussion key leaves 60..73 (highest " + std::to_string(worstKey) +
+              ") -- 74+ is the signature of the octave path being applied to a drum");
+  }
+
   std::printf("\nff5_bank: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -156,10 +156,12 @@ int main() {
         unclaimed += n;
         if (n > largestGap) largestGap = n;
       }
-      char buf[512];
-      std::snprintf(buf, sizeof(buf), "%s: unclaimed %zu bytes in %zu span(s), largest %zu",
+      // NOT uf: an earlier local of that name is still in scope in this function, and shadowing it is
+      // warning C4456 -- which this project's bar of zero warnings does not allow.
+      char gapReport[512];
+      std::snprintf(gapReport, sizeof(gapReport), "%s: unclaimed %zu bytes in %zu span(s), largest %zu",
                     f.file, unclaimed, ranges->size(), largestGap);
-      check(largestGap <= 512, buf);
+      check(largestGap <= 512, gapReport);
     }
     auto encoded = akseq::codec::akao::encode(*seq);
     if (!encoded.ok()) {
