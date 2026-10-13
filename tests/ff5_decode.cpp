@@ -120,16 +120,41 @@ struct Expected {
 // WHAT WAS ADOPTED is a per-track NOTE CEILING of 2048. It is measured, not guessed: across all 67 snapshots
 // the busiest single track holds 1,078 notes ("A New Origin") and the next 598, so 2048 is twice the
 // corpus's own maximum and cannot touch real music, while a runaway track -- observed at 13,000 to 20,000
-// notes -- hits it immediately. With it, both pins below are UNCHANGED, `ff5_convert`'s envelope check passes,
-// and all 67 songs convert.
+// notes -- hits it immediately. With it, all 67 songs convert. (The two pins below were UNCHANGED by that
+// work; they move for the reason given next, and that sentence used to say "both pins below are UNCHANGED"
+// until the note keys changed.)
+//
+// ---- WHY THESE TWO PINS MOVED: THE OCTAVE AND TRANSPOSE COMMANDS WERE IMPLEMENTED ----------------------
+//
+// `$E4`/`$E5`/`$E6` set, raise and lower the octave, and `$E7`/`$E8` set and shift the transpose. None of them
+// was implemented. `st.octave` was declared, reset once per track, and READ when each note's key was formed --
+// and NOTHING EVER WROTE IT -- so every key was
+//
+//     key = <a constant> + noteIndex + 0,   noteIndex in 0..11
+//
+// and a track's key span could not exceed 11 semitones BY CONSTRUCTION. `digestOf` hashes `n.key` three lines
+// into its note loop, so this pin HAD to move. It is not re-pinned to make a failure go away, and the old
+// values are recorded here so the movement stays auditable:
+//
+//     218 The Silent Beyond.spc : 0x4839376AF9CC12FA -> 0x8DEF71C37AC99B82
+//     101 Ahead on our Way.spc  : 0x632C3E4FBD999565 -> 0x75BFA55ACD322D01
+//
+// WHAT JUSTIFIES IT, measured rather than asserted: across all 67 songs the tracks whose notes span more than
+// an octave went 0 -> 256 of 528, and the distinct keys in the corpus went 12 (72..83) -> 100. The opcodes are
+// VGMTrans' AKAOSNES_V3 map (AkaoSnesSeq.cpp line 312 onward), and the driver's OWN `commandLengths` table
+// independently reports $E4=1 $E5=0 $E6=0 $E7=1 $E8=1 -- which is what rules out a desynchronised walk, since
+// a wrong operand width would step into the operand and misread every event after it.
+//
+// THE SHAPE IS GUARDED SEPARATELY by `tests/ff5_bank.cpp [octave]`, which asserts the music's shape instead of
+// a hash, so a future collapse back into one octave fails loudly even if these pins move again.
 const Expected kSongs[] = {
     {"218 The Silent Beyond.spc",
      {0x1C2F, 0x1D8B, 0x1EB9, 0x1FF9, 0x2173, 0x221F, 0x22E3, 0x235A},
-     0x4839376AF9CC12FAULL,
+     0x8DEF71C37AC99B82ULL,
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
-     0x632C3E4FBD999565ULL,
+     0x75BFA55ACD322D01ULL,
      true},
 };
 
