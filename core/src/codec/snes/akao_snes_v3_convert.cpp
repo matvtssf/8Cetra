@@ -146,17 +146,35 @@ Ff5LengthSplit ff5SplitNoteLength(int length) noexcept {
 // term is this one. That is what makes this a localisation rather than a coincidence: the error is in the
 // timer term, and it is a factor of 4.10 there.
 //
-// WHY THIS IS STILL NOT A FIX. The arithmetic says what the DENOMINATOR should be; it does not say why the
-// term is wrong, and the plausible explanations differ in what they imply for the OTHER songs. The SPC700 runs
-// timer 0 at 8 kHz and timer 2 at 64 kHz -- a factor of 8 apart -- and a divisor of 4.10 is not 8, nor 6, nor
-// any clean division of either, so the term is more likely MISUSED than merely mis-scaled: perhaps the wrong
-// timer's base, perhaps a target-versus-period confusion, perhaps a division the driver applies that the law
-// omits. Each of those predicts a different relationship between the operand and the tempo, and the corpus
-// operand range (18 to 250) is wide enough to tell them apart -- but only against a real song's real tempo.
+// ---- THE TERM IS NOW DERIVED FROM THE DRIVER'S CODE, AND THE MISSING FACTOR IS A SMALL DIVISION -----
 //
-// SO THE REMAINING MEASUREMENT IS UNCHANGED IN SHAPE AND SMALLER IN SCOPE: one song, one true tempo, and this
-// term resolves. Everything else about the defect is now known -- it is 4.10, it lives here, and the driver
-// says 36.
+// The previous round localised the 4.10 to this term and then guessed at its shape, writing that "4.10 is
+// neither 8 nor 6 nor a clean division of either". THAT GUESS WAS WRONG, and the driver's own instructions say
+// so. The SPC700 reads its timer outputs from `$FD` (timer 0), `$FE` (timer 1) and `$FF` (timer 2); scanning
+// the driver image for those reads:
+//
+//     timer 0 out : 3 reads, at $41207, $41209 and $41304
+//     timer 1 out : 0
+//     timer 2 out : 0
+//
+// THE DRIVER USES TIMER 0 AND NOTHING ELSE -- and `MOV $FA,#$24`, the write that sets timer 0's target to 36,
+// sits at $41210, THREE BYTES after the last of those polls. The setup and the poll are the same routine, which
+// is what lets the pair be read as one mechanism rather than two coincidences.
+//
+// THE ARITHMETIC THEN CLOSES: the overflow of an 8 kHz timer at target 36 is 8000/37 = 216.2 Hz, and dividing
+// that by six gives 36.04 ticks per second -- against the 36.03 the cartridge was measured at, by routes that
+// share no method with this one (147.57 ticks/s of ours over the measured 4.10). A clean small-integer division
+// of the driver's own timer, landing on the independently measured rate, is the term the law is missing.
+//
+// SO THE DEFECT IS NOT A MYSTERIOUS CONSTANT. It is that the law treats `TIMER0_FREQUENCY` as though the timer
+// overflow WERE the music tick, when the driver divides it -- and the division is small, so the error is large.
+//
+// WHAT STILL IS NOT SETTLED is now a question about WHICH SMALL INTEGER rather than about the law's shape:
+// 8000/37/6 = 36.04 matches the measurement to 0.03 per cent, while 8000/36/4 = 37.0 matches it to 2.4 per cent.
+// Both are defensible from the numbers alone -- the first divides by six and counts to 37, the second divides by
+// four and counts to 36 -- and they differ only in whether the timer's terminal count is the target or the
+// target plus one. That convention is stated in the SPC700 documentation and this project has not checked it,
+// which makes the remaining work a lookup rather than another cartridge session.
 //
 double ff5BpmForTempoOperand(int operand) noexcept {
   // VGMTRANS' LAW, WRITTEN OUT, and the direction of the operand is what was wrong.
