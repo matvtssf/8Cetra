@@ -1601,10 +1601,11 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   AkaoBank bank;
   bank.spuDest = kFf5BankSpuDest;
 
-  // THE SECTION: the chosen rows' BRR bytes, copied VERBATIM. No resampling and no encoder, because the
-  // cartridge already holds FF5's samples at the rate the S-DSP plays them -- which also means no loop can
-  // be detuned by a ratio that is not 1, and why no `chooseLoopRepeats` equivalent is needed here.
+  const double ratio = static_cast<double>(chip::spu::kSpuNativeRate) / kSnesRate;
+  std::uint32_t cursor = bank.spuDest;
+  std::size_t looped = 0;
   std::map<std::uint8_t, std::uint32_t> spuStartByIndex;
+
   for (std::size_t i = 0; i < snes::kFf5LibrarySampleCount; ++i) {
     if (!wanted.empty() &&
         std::find(wanted.begin(), wanted.end(), static_cast<std::uint8_t>(i)) == wanted.end()) {
@@ -1613,66 +1614,97 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
     const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[i];
     if (s.romAddress == 0 || s.lengthBytes == 0) continue;
     if (s.romAddress + s.lengthBytes > rom.size()) continue;
-    // WHOLE BLOCKS ONLY, so the SPU's decoder is never left mid-block at the next sample's start. The
-    // library's own structural check already guarantees this, so a skip here would be a bug worth seeing.
     if (s.lengthBytes % 9 != 0) continue;
-    spuStartByIndex[static_cast<std::uint8_t>(i)] =
-        bank.spuDest + static_cast<std::uint32_t>(bank.samples.size());
-    bank.samples.insert(bank.samples.end(), rom.begin() + s.romAddress,
-                        rom.begin() + s.romAddress + s.lengthBytes);
-  }
-  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
-  if (bank.samples.empty()) {
-    if (detail != nullptr) *detail = "FF5 bank: the library produced no whole-block sample to copy";
-    return nullptr;
-  }
 
-  // ONE ARTICULATION PER COPIED SAMPLE, in the order they were laid out.
-  std::size_t looped = 0;
-  for (const auto& entry : spuStartByIndex) {
-    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[entry.first];
-    AkaoArticulation art;
-    art.spuStart = entry.second;
-    // THE LOOP IS FOUND BY THE DSP SCANNING THE BRR STREAM'S OWN LOOP FLAG, so the flag in the COPIED bytes
-    // is what the hardware obeys -- and those bytes are the cartridge's, unmodified. `spuLoop` records the
-    // same address for a reader that wants it. A row with no loop keeps `spuStart`, which is what the
-    // format means by "no loop".
-    art.spuLoop = entry.second;
-    if (s.hasLoop != 0) {
-      art.spuLoop = entry.second + s.loopOffset;
-      ++looped;
+    const std::span<const std::uint8_t> brrSpan(rom.data() + s.romAddress, s.lengthBytes);
+    const BrrStream brr = decodeBrr(brrSpan);
+    if (brr.pcm.size() < 32u) continue;
+
+    const std::span<const std::int16_t> source(brr.pcm);
+    const bool isLooped = (s.hasLoop != 0);
+    std::size_t sourceLoop = source.size();
+    if (isLooped) {
+      std::size_t loopBlock = s.loopOffset / 9u;
+      const std::size_t blocks = source.size() / 16u;
+      if (loopBlock >= blocks) loopBlock = 0;
+      sourceLoop = loopBlock * 16u;
     }
-    // THE NEUTRAL FULL-SUSTAIN ENVELOPE, NOT NOTHING.
-    //
-    // This said "NO ADSR IS INVENTED ... this stays at the default rather than claiming values nobody
-    // measured -- a fabricated envelope would be a wrong sound presented as a feature." The reasoning was
-    // reasonable and the result was SILENCE, which is the user's report: "when I click Replace soundbank, I
-    // see all of FF5's samples in the timeline, but they are not actually playing."
-    //
-    // ALL ZERO IS NOT A NEUTRAL ENVELOPE ON THE PSX SPU. MEASURED on this bank before the change
-    // (scratch/ff5/tempo/probe_adsr_bank): every articulation carried `adsrFields` 00 00 00 00 00 00 00 00,
-    // i.e. attackShift 0 and attackStep 0 -- an attack RATE of zero, so the envelope never leaves level 0
-    // and the voice outputs nothing however correct its sample address is. The samples were present, in the
-    // uploaded window, and addressed right; they were inaudible.
-    //
-    // `ff4AdsrFields` IS THE PROJECT'S OWN ANSWER, not a value invented here: `akao_bank.h` declares it, the
-    // NES bank already uses it as "a neutral full-sustain envelope" (nes_bank.h), and its comment records
-    // every field against a measurement -- instant attack (full scale in 3 samples), sustain level 100%
-    // held, and a 4.7 ms release so note-off does not ring across the next note. A SNES articulation has no
-    // envelope of its own to read (the library carries none) and the DRIVER shapes each note from the
-    // sequence's own commands, which the converter emits separately -- so the neutral envelope is the
-    // correct base for FF5 for exactly the reason it is for FF4 and the NES, and the per-note shape still
-    // comes from the song.
+
+    std::size_t loopRepeats = 1;
+    std::size_t loopStartSample = sourceLoop;
+    std::vector<std::int16_t> extended;
+    const std::int16_t* encodeData = source.data();
+    std::size_t encodeCount = source.size();
+    if (isLooped && sourceLoop < source.size()) {
+      const std::size_t loopSource = source.size() - sourceLoop;
+      const LoopRepeatChoice choice = chooseLoopRepeats(loopSource, sourceLoop, ratio, kFf4MaxLoopBlocks);
+      loopRepeats = choice.repeats;
+      if (loopRepeats > 1) {
+        extended.reserve(sourceLoop + loopSource * (loopRepeats + 1));
+        extended.assign(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop));
+        for (std::size_t copy = 0; copy <= loopRepeats; ++copy) {
+          extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
+                          source.end());
+        }
+        loopStartSample = sourceLoop + loopSource;
+        encodeData = extended.data();
+        encodeCount = extended.size();
+      }
+    }
+    const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+
+    std::vector<std::int16_t> resampled =
+        resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
+                    isLooped ? static_cast<std::int64_t>(loopStartSample) : -1, isLooped);
+    if (resampled.empty()) continue;
+
+    std::size_t loopBlock = 0;
+    double loopErrorCents = 0.0;
+    if (isLooped) {
+      const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
+      const std::size_t outLoop =
+          static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
+      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
+      if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
+      const std::size_t ideal = static_cast<std::size_t>(
+          std::llround(static_cast<double>(encodeSource.size() - loopStartSample) * ratio));
+      const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
+      if (ideal > 0 && actual > 0) {
+        loopErrorCents = 1200.0 * std::log2(static_cast<double>(ideal) / static_cast<double>(actual));
+      }
+    }
+
+    const AdpcmStream encoded = encodeSpuAdpcm(
+        resampled, isLooped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
+    if (encoded.blocks.empty()) continue;
+
+    const std::uint32_t artStart = cursor;
+    const std::uint32_t artLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
+
+    spuStartByIndex[static_cast<std::uint8_t>(i)] = artStart;
+
+    AkaoArticulation art;
+    art.spuStart = artStart;
+    art.spuLoop = artLoop;
     const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
     art.unityKey = 72;
+    if (isLooped) {
+      art.fineTuneCents = static_cast<int>(std::lround(loopErrorCents));
+      ++looped;
+    }
     bank.articulations.push_back(art);
-    // LEFT UNNAMED HERE, AND NAMED BY THE CALLER: the generated FF5 library carries a `contentHash` rather
-    // than a name (a `const char*` in that `constexpr` array does not compile), so the builder has no name to
-    // attach. `MainWindow::ff5BankWithNames` fills these from `FF5SNES/names.json` through the generated slot
-    // table before anything reads the bank.
     bank.articulationNames.emplace_back();
+
+    bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+  }
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  if (bank.samples.empty()) {
+    if (detail != nullptr) *detail = "FF5 bank: the library produced no whole-block sample to copy";
+    return nullptr;
   }
 
   // PROGRAM -> ARTICULATION. An FF5 program IS its sample slot, so the mapping runs through the library by
