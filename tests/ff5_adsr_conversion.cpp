@@ -131,8 +131,15 @@ int main(int argc, char** argv) {
           }
           std::printf("  emitted: %d attack, %d decay/sustain, %d sustain-rate\n", attack, decaySustain,
                       sustainRate);
-          check(attack > 0 || decaySustain > 0 || sustainRate > 0,
-                "the song's envelopes reach the output at all");
+          // ALL THREE, NOT AT LEAST ONE. "The Battle" emits "$EA x98, $ED x3, $EE x2, $EF x2" -- it has NO $EB
+          // and NO $EC -- and the old code emitted 0xB0 only when BOTH $EC and $ED had been seen, so this song
+          // reached the output with ZERO attack and ZERO decay/sustain and played on whatever envelope the
+          // synthesiser held. A check for "at least one of the three" would have PASSED on that, so it asserts
+          // every kind instead: a song whose stream names any of the four fields must come out with a complete
+          // envelope, because the defaults in the table are what fill the fields it did not name.
+          check(attack > 0, "an attack rate reaches the output");
+          check(decaySustain > 0, "a decay/sustain command reaches the output, built from default and set fields");
+          check(sustainRate > 0, "a sustain rate reaches the output");
           check(inRange, "every emitted envelope operand fits the field FF7 reads it from");
         }
       }

@@ -497,8 +497,16 @@ struct Build {
   bool sawOctave = false;
   int expression = -1;      // the last 0xA8 value; -1 means none has been stated
   bool anchoredExpression = false;
-  int decay = -1;           // the merged 0xB0's two fields
-  int sustain = -1;
+  // PRE-SEEDED FROM FF5 DEFAULT ENVELOPE, NOT LEFT UNSET. MEASURED on "The Battle": its ADSR family is
+  // "$EA x98, $ED x3, $EE x2, $EF x2" -- THERE IS NO $EB AND NO $EC AT ALL. 0xB0 was emitted only when BOTH
+  // $EC and $ED had been seen, so this song got NO decay and NO sustain command and played on whatever
+  // envelope the synthesiser happened to hold. docs/44: the per-patch table at ARAM $1A80 holds ADSR1 = $FF
+  // and ADSR2 = $E0 -- "instant attack, full sustain, no decay" -- in all 67 songs; in S-DSP fields that is
+  // AR 15, DR 7, SL 7, SR 0, which the conversion tables turn into PS1 attack 0, decay 8, sustain level 15
+  // and sustain rate 127. A song setting only SOME of the four fields now emits a COMPLETE 0xB0 built from
+  // the field it set plus the default for the other, instead of emitting nothing at all.
+  int decay = 8;     // S-DSP DR 7 through kFf5DecayRateToFf7 (docs/46 section 5.3)
+  int sustain = 15;  // S-DSP SL 7 through (SL*2)+1, full volume (docs/46 section 5.2)
   bool haveSounding = false;
   double currentBpm = 120.0;
   std::vector<std::uint8_t> loopCounts;
@@ -814,7 +822,21 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       break;
     case 0xEE: build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
                              {kFf5SustainRateToFf7[a & 0x1F]}); break;
-    case 0xEF: build.pushRaw(0xB3, Category::Control, "ResetAdsr", {}); break;
+    // $EF IS "ADSR DEFAULT", AND FF7's $B3 IS NOT THE SAME DEFAULT. `$B3` resets to the SYNTHESISER's own
+    // envelope, which is not the one FF5 means: docs/44 records FF5's per-patch table at ARAM $1A80 as
+    // ADSR1 = $FF, ADSR2 = $E0 -- "instant attack, full sustain, no decay" -- in ALL 67 songs. So emit THAT
+    // envelope explicitly, converted through the same tables as every other ADSR command: attack 0 (instant),
+    // decay 8, sustain level 15 (full), sustain rate 127 (hold). Emitting $B3 handed the song whatever the
+    // player defaults to, which is the class of bug this section exists to remove.
+    case 0xEF:
+      build.decay = 8;
+      build.sustain = 15;
+      build.pushRaw(0xAD, Category::Control, "AdsrAttackRate", {0});
+      build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
+                    {static_cast<std::uint8_t>(build.decay), static_cast<std::uint8_t>(build.sustain)});
+      build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {127});
+      tally.bump("$EF ADSR default emitted as FF5's own default envelope, not FF7's $B3 reset");
+      break;
 
     case 0xF0:  // LoopStart — count 0 means infinite in FF5; the count is spent on the LoopUntil.
       build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
