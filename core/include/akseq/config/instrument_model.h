@@ -38,6 +38,28 @@ enum class InstrumentKind : std::uint8_t {
   Drum = 1,
 };
 
+// A DRUM'S NUMBER IS A NOTE, NOT A PROGRAM, and this is the whole reason the two are separate
+// fields. General MIDI names a melodic instrument by PROGRAM (0..127) and a kit piece by PERCUSSION
+// NOTE (35..81): channel 10 ignores the program and keys the kit by note. So a kick is program 0
+// (or none) but NOTE 35, and a snare is NOTE 38 -- and there is no program that means "kick".
+//
+// Until this field existed the note had nowhere to live but `generalMidiPatch`, which made a drum
+// row indistinguishable from a melodic one that happened to be holding 35 (Fretless Bass). The
+// user's report: "instead of choosing 128: Standard Drum Kit / Percussion you chose the note numbers
+// that the drums are assigned to ... we really do need to support bank numbers and drum note numbers
+// if they are to play in an assigned drum kit".
+//
+// -1 is "not assigned" (the export supplies a fallback by name), and the values below are the two
+// non-note states a kit can be in. 0 is deliberately free: GM percussive notes start at 35.
+inline constexpr int kDrumNoteUnassigned = -1;
+// "Percussion, unspecified" -- what FF4SNES/instruments.json writes as gm_patch 128 and what
+// `inferInstrumentKindFromName` reads as a drum. A real note number is a better answer, and this is
+// what an instrument that has not been given one holds.
+inline constexpr int kDrumNoteAny = 0;
+// GM's percussive note range on channel 10, inclusive.
+inline constexpr int kDrumNoteMin = 35;
+inline constexpr int kDrumNoteMax = 81;
+
 // One sample: the bank's articulation, plus the two pieces of documentation the user asked for.
 struct Sample {
   int id = -1;                 // stable: the bank's articulation index
@@ -45,6 +67,9 @@ struct Sample {
   std::string source;          // editable free text: where this sample came from
   int generalMidiPatch = -1;   // editable; -1 means "not assigned"
   int generalMidiBank = 0;     // editable: MIDI bank number (0..127)
+  // A sample can be a kit piece too. Reported for the same reason the patch is: the Samples view
+  // reads this struct and must be able to say what the sound is without holding the bank.
+  int drumNote = kDrumNoteUnassigned;
   // Address and pitch are REPORTED here for the UI, and are the bank's values, not the user's. They are
   // copies rather than references so a view can be handed a Sample without also holding the bank.
   std::uint32_t spuStart = 0;
@@ -60,6 +85,9 @@ struct Instrument {
   std::string source;                  // editable free text
   int generalMidiPatch = -1;           // editable; -1 means "not assigned"
   int generalMidiBank = 0;             // editable: MIDI bank number (0..127)
+  // THE KIT PIECE, as a GM percussion note (35..81). Read only when `kind == Drum`; a melodic
+  // instrument leaves it at kDrumNoteUnassigned and nothing changes for it.
+  int drumNote = kDrumNoteUnassigned;
   InstrumentKind kind = InstrumentKind::Melodic;
   std::vector<int> samples;            // SAMPLE IDS assigned to this instrument, in order
   // DERIVED, NOT AUTHORITATIVE: whether any sequence event selects this instrument as a drum kit.
@@ -88,7 +116,17 @@ struct InstrumentModel {
 
   // The name to show for a sample: its own name, or "#<id>" so an unnamed one still reads.
   [[nodiscard]] std::string labelForSample(int id) const;
+
+  // THE NOTE A DRUM PROGRAM PLAYS, resolved for an exporter. Never returns a program: the caller
+  // writes it into a note-on data byte, which lives in the same 0..127 space as a program but means
+  // something else. See the note on `Instrument::drumNote`.
+  [[nodiscard]] int drumNoteForProgram(int program) const;
 };
+
+// True when a number is a GM percussive note rather than a GM program. THE RANGES OVERLAP -- 46 is
+// both Orchestral Harp and Open Hi-Hat -- which is exactly why a note cannot be stored in the patch
+// field and recovered later by looking at the value.
+[[nodiscard]] bool isGmDrumNote(int value) noexcept;
 
 // ---------------------------------------------------------------------------
 // FINDING "THE SAME" INSTRUMENT IN ANOTHER BANK, BY NAME

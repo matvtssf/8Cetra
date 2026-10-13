@@ -146,6 +146,19 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   gmPatch_->setSpecialValueText(QStringLiteral("—"));
   gmPatch_->setFixedWidth(80);
 
+  // THE KIT PIECE FIELD. A drum's number is a GM PERCUSSION NOTE (35..81) while a melodic
+  // instrument's is a PROGRAM (0..127), and the same integer means different things in the two
+  // spaces -- 46 is Orchestral Harp and also Open Hi-Hat. So the note gets its own control rather
+  // than being typed into the patch field, which is where the user's FF5 notes had to live when
+  // there was nowhere else for them. 0 renders as "—" for the same reason -1 does on the patch:
+  // "no particular piece" is a real state and must not read as note zero, which does not exist
+  // (GM's percussive notes start at 35).
+  gmDrumNote_ = new QSpinBox(form_);
+  gmDrumNote_->setRange(akseq::config::kDrumNoteAny, akseq::config::kDrumNoteMax);
+  gmDrumNote_->setSpecialValueText(QStringLiteral("—"));
+  gmDrumNote_->setFixedWidth(80);
+  gmDrumNote_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote.set")));
+
   // The three field labels, each an EXISTING catalog key — the Win32 shell labelled the same three fields
   // with the same keys (app/main.cpp:4921), so the panel and the shell cannot describe them differently.
   // `instrument.gmpatch` is the catalog's word for the GM number ("GM"), not a second label.
@@ -159,9 +172,12 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   sourceLabel_->setObjectName(QStringLiteral("formLabel"));
   gmLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.gmpatch")), form_);
   gmLabel_->setObjectName(QStringLiteral("formLabel"));
+  gmDrumNoteLabel_ = new QLabel(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote")), form_);
+  gmDrumNoteLabel_->setObjectName(QStringLiteral("formLabel"));
   formLayout->addRow(nameLabel_, name_);
   formLayout->addRow(sourceLabel_, source_);
   formLayout->addRow(gmLabel_, gmPatch_);
+  formLayout->addRow(gmDrumNoteLabel_, gmDrumNote_);
   // The form takes the slack (stretch 1); the switch stays its own width at the far right.
   fieldRowLayout->addWidget(form_, 1, Qt::AlignTop);
 
@@ -264,6 +280,7 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
   connect(name_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
   connect(source_, &QLineEdit::editingFinished, this, &InstrumentPanel::commitFields);
   connect(gmPatch_, &QSpinBox::editingFinished, this, &InstrumentPanel::commitFields);
+  connect(gmDrumNote_, &QSpinBox::editingFinished, this, &InstrumentPanel::commitFields);
 
   connect(list_, &QListWidget::currentRowChanged, this, [this](int row) {
     if (row < 0 || loading_) return;
@@ -636,6 +653,11 @@ void InstrumentPanel::showInstrument(int row) {
   }
   source_->setText(QString::fromStdString(instrument.source));
   gmPatch_->setValue(instrument.generalMidiPatch);
+  // A MELODIC ROW SHOWS THE PLACEHOLDER, not the model's -1: this spinbox is 0-based (`0` is its
+  // "—"), so -1 would be clamped to 0 and read as "a kit piece was chosen".
+  gmDrumNote_->setValue(instrument.kind == akseq::config::InstrumentKind::Drum
+                            ? instrument.drumNote
+                            : akseq::config::kDrumNoteAny);
   applyKindToWidgets(instrument.kind);
   loading_ = false;
 
@@ -711,6 +733,12 @@ void InstrumentPanel::showSample(int id) {
       bank_, static_cast<std::size_t>(sample->id < 0 ? 0 : sample->id), sample->name)));
   source_->setText(QString::fromStdString(sample->source));
   gmPatch_->setValue(sample->generalMidiPatch);
+  // A kit piece is shown by its NOTE where the sample carries one, and by the placeholder otherwise.
+  // The field is not part of a sample's edit path (the Samples tab has no Type switch), so this is a
+  // READ of the file's own value rather than a control the user is invited to change here.
+  gmDrumNote_->setValue(akseq::config::isGmDrumNote(sample->drumNote) ? sample->drumNote
+                                                                    : akseq::config::kDrumNoteAny);
+  gmDrumNote_->setEnabled(akseq::config::isGmDrumNote(sample->drumNote));
   loading_ = false;
 
   showResolvedSample(id);
@@ -729,6 +757,11 @@ void InstrumentPanel::applyKindToWidgets(akseq::config::InstrumentKind kind) {
   const bool drum = kind == akseq::config::InstrumentKind::Drum;
   if (kindDrum_ != nullptr) kindDrum_->setChecked(drum);
   if (kindMelodic_ != nullptr) kindMelodic_->setChecked(!drum);
+  // THE KIT PIECE FIELD IS LIVE ONLY FOR A DRUM. A melodic instrument has no kit piece, and leaving
+  // the control enabled would invite a number that the export would ignore -- a field that accepts an
+  // edit and then does nothing is worse than a disabled one.
+  if (gmDrumNote_ != nullptr) gmDrumNote_->setEnabled(drum);
+  if (gmDrumNoteLabel_ != nullptr) gmDrumNoteLabel_->setEnabled(drum);
 }
 
 QString InstrumentPanel::instrumentTip(const akseq::config::Instrument& instrument) const {
@@ -768,6 +801,9 @@ void InstrumentPanel::commitFields() {
   const std::string newName = name_->text().toStdString();
   const std::string newSource = source_->text().toStdString();
   const int newPatch = gmPatch_->value();
+  // 0 IS THE CONTROL'S "—" AND THE MODEL'S kDrumNoteAny, so it maps straight through; a melodic row
+  // commits -1 instead, because it has no kit piece and "unassigned" is the honest value for one.
+  const int newDrumNote = gmDrumNote_->value();
 
   bool changed = false;
   if (tab_ == 0) {
@@ -780,12 +816,17 @@ void InstrumentPanel::commitFields() {
     // THE TYPE SWITCH COMMITS THROUGH HERE TOO, so a click on it and an Enter in a text field cannot leave
     // the model and the widgets describing different states.
     const auto newKind = kindFromWidgets();
+    const int drumNote = newKind == akseq::config::InstrumentKind::Drum
+                             ? newDrumNote
+                             : akseq::config::kDrumNoteUnassigned;
     changed = instrument.name != newName || instrument.source != newSource ||
-              instrument.generalMidiPatch != newPatch || instrument.kind != newKind;
+              instrument.generalMidiPatch != newPatch || instrument.kind != newKind ||
+              instrument.drumNote != drumNote;
     if (!changed) return;
     instrument.name = newName;
     instrument.source = newSource;
     instrument.generalMidiPatch = newPatch;
+    instrument.drumNote = drumNote;
     instrument.kind = newKind;
 
     // The list label and tooltip have to follow the edit, or the row would keep the old name while the field
@@ -808,6 +849,13 @@ void InstrumentPanel::commitFields() {
     sample->name = newName;
     sample->source = newSource;
     sample->generalMidiPatch = newPatch;
+    // A SAMPLE HAS NO KIND SWITCH, and this field belongs to the INSTRUMENT tab's selection -- so
+    // the sample's own state decides, not the widget: a sample whose patch is the drum marker (or a
+    // real percussion note migrated out of it) keeps whatever note it carries, and anything else has
+    // no kit piece to name.
+    const bool sampleIsKitPiece =
+        sample->generalMidiPatch == 128 || akseq::config::isGmDrumNote(sample->generalMidiPatch);
+    if (!sampleIsKitPiece) sample->drumNote = akseq::config::kDrumNoteUnassigned;
     // The row that shows this name is in another pane, so the list is rebuilt FROM THE MODEL rather than
     // patched here: one source of truth, and the pane's own selection is restored by `pushSampleList`.
     pushSampleList();
@@ -1031,6 +1079,12 @@ void InstrumentPanel::retranslate() {
     sourceLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.source")));
   }
   if (gmLabel_ != nullptr) gmLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.gmpatch")));
+  if (gmDrumNoteLabel_ != nullptr) {
+    gmDrumNoteLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote")));
+  }
+  if (gmDrumNote_ != nullptr) {
+    gmDrumNote_->setToolTip(QString::fromStdString(akseq::loc::tr("instrument.gmdrumnote.set")));
+  }
   if (typeLabel_ != nullptr) typeLabel_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind")));
   if (kindMelodic_ != nullptr) {
     kindMelodic_->setText(QString::fromStdString(akseq::loc::tr("instrument.kind.melodic")));

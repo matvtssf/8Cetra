@@ -712,6 +712,111 @@ void testInstrumentJsonIntoAnEmptyModelLeavesNoSamples() {
         kick != nullptr ? std::to_string(static_cast<int>(kick->kind)) : "nullptr", "1");
 }
 
+void testADrumNoteIsANoteAndNotAProgram() {
+  // A DRUM'S NUMBER IS A PERCUSSION NOTE, AND A MELODIC INSTRUMENT'S IS A PROGRAM. The two live in
+  // the same 0..127 space and MEAN DIFFERENT THINGS there -- 46 is Orchestral Harp as a program and
+  // Open Hi-Hat as a note -- so a note recovered from the patch field is a guess, and this is the
+  // test that the two are kept apart.
+  //
+  // The user's report, which is what this exists for: "instead of choosing 128: Standard Drum Kit /
+  // Percussion you chose the note numbers that the drums are assigned to ... we really do need to
+  // support bank numbers and drum note numbers if they are to play in an assigned drum kit".
+  using namespace akseq::config;
+
+  // 1. THE RANGES OVERLAP, which is why the value alone cannot answer the question.
+  CHECK(isGmDrumNote(46), "46 is inside GM's percussive note range", "true", "true");
+  CHECK(isGmDrumNote(35) && isGmDrumNote(81), "the kit's own range is 35..81", "true", "true");
+  CHECK(!isGmDrumNote(34) && !isGmDrumNote(82), "34 and 82 are outside it", "false", "false");
+  CHECK(!isGmDrumNote(-1) && !isGmDrumNote(128), "-1 and the 128 marker are not notes", "false",
+        "false");
+
+  // 2. A FILE THAT PUT THE NOTE IN `gm_patch` IS MIGRATED, because that is what FF5SNES/instruments.json
+  //    did before this field existed: `kick` carried `"gm_patch": 35`.
+  {
+    InstrumentModel model;
+    const std::string json =
+        "{ \"6\": { \"name\": \"kick\", \"gm_patch\": 35, \"gm_bank\": 0, \"is_drum\": true },"
+        "  \"7\": { \"name\": \"crash\", \"gm_patch\": 128, \"gm_bank\": 0, \"is_drum\": true },"
+        "  \"16\": { \"name\": \"strings\", \"gm_patch\": 48, \"gm_bank\": 0, \"is_drum\": false } }";
+    CHECK(akseq::config::loadInstrumentJson(json, model, nullptr), "the drum file loads", "true",
+          "true");
+    const Instrument* kick = model.instrumentForProgram(6);
+    CHECK(kick != nullptr && kick->drumNote == 35,
+          "a note in `gm_patch` on a drum row becomes the drum NOTE",
+          kick != nullptr ? std::to_string(kick->drumNote) : "nullptr", "35");
+    CHECK(kick != nullptr && kick->generalMidiPatch == 128,
+          "and the patch keeps the 128 marker, which is not a program and not a note",
+          kick != nullptr ? std::to_string(kick->generalMidiPatch) : "nullptr", "128");
+    CHECK(model.drumNoteForProgram(6) == 35, "the resolver returns the assigned note", "35", "35");
+
+    // The marker is NOT migrated: 128 is not a note.
+    const Instrument* crash = model.instrumentForProgram(7);
+    CHECK(crash != nullptr && crash->drumNote == kDrumNoteUnassigned,
+          "the 128 marker is left as a marker", "unassigned", "-1");
+    // AND A MELODIC ROW IS UNTOUCHED: 48 is a program (String Ensemble 1), not a note, and the row
+    // is not a drum, so the migration must not fire on it.
+    const Instrument* strings = model.instrumentForProgram(16);
+    CHECK(strings != nullptr && strings->generalMidiPatch == 48 && strings->drumNote == kDrumNoteUnassigned,
+          "a melodic row's patch is not mistaken for a note", "48 / unassigned", "48 / -1");
+  }
+
+  // 3. AN EXPLICIT NOTE WINS; the name decides only when there is none. `rsnare` is the case that
+  //    proves the keyword table needs "longest first": "snare" is inside "rsnare".
+  {
+    InstrumentModel model = modelFromBank(1, InstrumentNames{});
+    Instrument* kick = const_cast<Instrument*>(model.instrumentForProgram(0));
+    kick->name = "kick";
+    kick->kind = InstrumentKind::Drum;
+    CHECK(model.drumNoteForProgram(0) == 35, "a drum called kick resolves to note 35 without metadata",
+          "35", "35");
+    kick->drumNote = 40;
+    CHECK(model.drumNoteForProgram(0) == 40, "an assigned note beats the name", "40", "40");
+    kick->drumNote = kDrumNoteAny;
+    CHECK(model.drumNoteForProgram(0) == 35, "the 0 'any percussion' marker falls back to the name",
+          "35", "35");
+
+    Instrument* rs = const_cast<Instrument*>(model.instrumentForProgram(1));
+    rs->name = "rsnare";
+    rs->kind = InstrumentKind::Drum;
+    // THE VALUE IS READ ONCE. `CHECK(cond, what, got, want)` is a macro, so a `got` expression that
+    // calls the function again can disagree with the condition it is describing -- and when it does,
+    // the failure prints "got 40 / want 40" and reads like a broken test rather than a real one.
+    const int rsNote = model.drumNoteForProgram(1);
+    CHECK(rsNote == 40, "rsnare is the ELECTRIC snare (40), not the acoustic 38",
+          std::to_string(rsNote), "40");
+    Instrument* chh = const_cast<Instrument*>(model.instrumentForProgram(2));
+    chh->name = "Chh";
+    CHECK(model.drumNoteForProgram(2) == 42, "Chh is the closed hi-hat (42)", "42", "42");
+    Instrument* crash = const_cast<Instrument*>(model.instrumentForProgram(3));
+    crash->name = "crash";
+    CHECK(model.drumNoteForProgram(3) == 49, "crash is Crash Cymbal 1 (49)", "49", "49");
+  }
+
+  // 4. THE ROUND TRIP: an instrument written with a note reads back with it, and the note does NOT
+  //    come back as a program.
+  {
+    InstrumentModel model;
+    const std::string json =
+        "{ \"2\": { \"name\": \"kick\", \"gm_patch\": 128, \"gm_bank\": 0, \"is_drum\": true,"
+        " \"drum_note\": 35 } }";
+    CHECK(akseq::config::loadInstrumentJson(json, model, nullptr), "the drum_note file loads", "true",
+          "true");
+    const Instrument* kick = model.instrumentForProgram(2);
+    CHECK(kick != nullptr && kick->drumNote == 35 && kick->generalMidiPatch == 128,
+          "drum_note travels in its own field", "35 / 128", "35 / 128");
+    const std::string written = akseq::config::writeInstrumentJson(model);
+    // The `got` expression must DIFFER when the condition is false, or a failure prints "want X /
+    // got X" and reads like a broken test rather than a broken writer. This one did exactly that
+    // until it was spotted.
+    const bool noteWritten = written.find("\"drum_note\": 35") != std::string::npos;
+    const bool noteInPatch = written.find("\"gm_patch\": 35") != std::string::npos;
+    CHECK(noteWritten, "and it is written back out", noteWritten ? "present" : "MISSING",
+          "present");
+    CHECK(!noteInPatch, "the note never lands in the patch field, where it would select Fretless Bass",
+          noteInPatch ? "gm_patch 35 FOUND" : "absent", "absent");
+  }
+}
+
 void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
   // THE INPUT SIDE, measured on the repository's own file rather than on the table above: one name and one
   // patch per id, read from the INSTRUMENTS, plus a drum flag that agrees with what the name implies. That
@@ -906,6 +1011,7 @@ int main() {
   testKindInferenceFromANameAndAPatch();
   testGuitarIsNotAnsweredByFretNoise();
   testInstrumentJsonIntoAnEmptyModelLeavesNoSamples();
+  testADrumNoteIsANoteAndNotAProgram();
   testTheFf4DataSatisfiesTheContractTheModalNeeds();
   testTheRealFf7VocabularyIsReachedByName();
   testTheDrumDPrefixIsHandledAndOnlyForDrums();

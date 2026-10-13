@@ -83,6 +83,128 @@ const Instrument* InstrumentModel::instrumentForGm(int bank, int patch) const no
   return nullptr;
 }
 
+// THE DRUM NOTE, AND WHY IT IS NOT A PROGRAM.
+//
+// A kit piece is named by a PERCUSSION NOTE, not by a program: General MIDI keys channel 10's kit by
+// note, ignores the program on that channel, and has no program that means "kick". So `drumNote` is
+// resolved here and written into a note-on data byte, and the value must never be fed to a Program
+// Change -- 35 in a program byte selects Fretless Bass, which is the failure the user reported as
+// "you chose the note numbers that the drums are assigned to ... not supported right now".
+bool isGmDrumNote(int value) noexcept {
+  return value >= kDrumNoteMin && value <= kDrumNoteMax;
+}
+
+namespace {
+
+// LONGEST KEYWORD WINS, so `rsnare` is the rim snare (40) and not caught by `snare` (38), and
+// `high tom` is 50 rather than `tom`. Every entry is named by General MIDI's own note names, and the
+// numbering is checked by tests/instrument_model.cpp against the published table.
+struct DrumNoteName {
+  const char* keyword;
+  int note;
+};
+
+constexpr DrumNoteName kDrumNoteNameTable[] = {
+    // 35..44 -- the standard kit.
+    {"acoustic bass drum", 35}, {"bass drum", 35}, {"kick", 35},
+    // THE RIM / 2ND SNARE IS ITS OWN ROW. It was simply ABSENT from the table, so FF4's and FF5's
+    // `rsnare` matched the plain `snare` below and came out as 38 instead of the electric snare's
+    // 40 -- exactly the collision the longest-keyword-wins loop exists to settle, with no longer
+    // keyword present to win it. Found by the `rsnare` case in tests/instrument_model.cpp.
+    {"rsnare", 40},
+    {"side stick", 37},         {"rimshot", 37},  {"rim", 37},
+    {"acoustic snare", 38},     {"snare", 38},
+    {"hand clap", 39},          {"clap", 39},
+    {"electric snare", 40},
+    {"low floor tom", 41},      {"floor tom", 41},
+    {"closed hi-hat", 42},      {"closed hh", 42}, {"chh", 42}, {"closed hat", 42},
+    {"high floor tom", 43},
+    {"pedal hi-hat", 44},       {"pedal hh", 44}, {"phh", 44},
+    // 45..50 -- toms and the open hat.
+    {"low tom", 45},            {"low mid tom", 47}, {"high mid tom", 48},
+    {"high tom", 50},           {"tom", 45},
+    {"open hi-hat", 46},        {"open hh", 46},  {"ohh", 46}, {"open hat", 46},
+    {"low-mid tom", 47},        {"hi-mid tom", 48},
+    // 49..59 -- cymbals and the latin kit.
+    {"crash cymbal 1", 49},     {"crash 1", 49},  {"crash", 49},
+    {"ride cymbal 1", 51},      {"ride", 51},
+    {"chinese cymbal", 52},     {"china", 52},
+    {"ride bell", 53},          {"bell", 53},
+    {"tambourine", 54},         {"tamb", 54},
+    {"splash cymbal", 55},      {"splash", 55},   {"cymbal", 49},
+    {"cowbell", 56},            {"cow bell", 56},
+    {"crash cymbal 2", 57},
+    {"vibraslap", 58},
+    {"ride cymbal 2", 59},
+    // 60..81 -- latin, then the sound effects.
+    {"hi bongo", 60},           {"bongo", 60},
+    {"low bongo", 61},          {"conga", 62},    {"hi conga", 62}, {"low conga", 64},
+    {"high timbale", 65},       {"timbale", 65},
+    {"low timbale", 66},
+    {"high agogo", 67},         {"agogo", 67},
+    {"low agogo", 68},
+    {"cabasa", 69},
+    {"maracas", 70},
+    {"whistle", 71},
+    {"low whistle", 72},
+    {"guiro", 73},              {"short guiro", 73}, {"long guiro", 74},
+    {"claves", 75},             {"clave", 75},
+    {"high wood block", 76},    {"wood block", 76}, {"woodblock", 76},
+    {"low wood block", 77},
+    {"mute cuica", 78},         {"cuica", 79},    {"open cuica", 79},
+    {"mute triangle", 80},      {"triangle", 81}, {"open triangle", 81},
+};
+
+// THE LAST RESORT, AND IT IS A PLACEHOLDER RATHER THAN AN ANSWER. A drum with no note and a name
+// this table cannot read still has to export as SOME note, because a note-on with no key is not a
+// thing. 39 (Hand Clap) is chosen only because it is inside the kit's own range and is a plain
+// percussive hit; a caller that cares must assign `drumNote` or name the instrument.
+constexpr int kDrumNoteFallback = 39;
+
+int drumNoteFromName(const std::string& rawName) {
+  // LOWERCASED WITH NON-ALPHANUMERICS FOLDED TO SPACES, so "R-Snare", "r_snare" and "rsnare" all
+  // reach the same keyword, and the space-joined names ("high tom") can still match.
+  std::string name;
+  name.reserve(rawName.size());
+  for (const char c : rawName) {
+    if (c >= 'A' && c <= 'Z') {
+      name.push_back(static_cast<char>(c - 'A' + 'a'));
+    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+      name.push_back(c);
+    } else {
+      name.push_back(' ');
+    }
+  }
+
+  const DrumNoteName* best = nullptr;
+  std::size_t bestLength = 0;
+  for (const DrumNoteName& entry : kDrumNoteNameTable) {
+    const std::size_t length = std::char_traits<char>::length(entry.keyword);
+    if (length <= bestLength) continue;
+    if (name.find(entry.keyword) == std::string::npos) continue;
+    best = &entry;
+    bestLength = length;
+  }
+  return best == nullptr ? kDrumNoteFallback : best->note;
+}
+
+}  // namespace
+
+int InstrumentModel::drumNoteForProgram(int program) const {
+  const Instrument* inst = instrumentForProgram(program);
+  if (inst == nullptr) return kDrumNoteFallback;
+  // THE USER'S OWN NUMBER WINS, always. -1 was never assigned (fall through to the name), and
+  // kDrumNoteAny says "percussion, unspecified" -- which the name can often improve on, and which
+  // would otherwise export as a note that means nothing particular.
+  if (inst->drumNote != kDrumNoteUnassigned && inst->drumNote != kDrumNoteAny) {
+    return inst->drumNote;
+  }
+  // No note assigned, so the name decides: the same evidence `inferInstrumentKindFromName` uses for
+  // the KIND, applied to the note. This is why FF4's `kick`/`rsnare`/`chh` need no new metadata to
+  // export as a real kit -- their names already say which piece they are.
+  return drumNoteFromName(inst->name);
+}
+
 const Sample* InstrumentModel::sampleForGm(int bank, int patch) const noexcept {
   for (const Sample& s : samples) {
     if (s.generalMidiPatch == patch && s.generalMidiBank == bank) {
@@ -853,6 +975,9 @@ std::string writeManifest(const InstrumentModel& model) {
     if (sample.generalMidiBank > 0) {
       appendField(out, "sample", sample.id, "bank", std::to_string(sample.generalMidiBank));
     }
+    if (sample.drumNote != kDrumNoteUnassigned) {
+      appendField(out, "sample", sample.id, "note", std::to_string(sample.drumNote));
+    }
   }
 
   for (const Instrument& instrument : model.instruments) {
@@ -865,6 +990,12 @@ std::string writeManifest(const InstrumentModel& model) {
     if (instrument.generalMidiBank > 0) {
       appendField(out, "instrument", instrument.program, "bank",
                   std::to_string(instrument.generalMidiBank));
+    }
+    // A drum note is written as `note`, NOT as `gm`: the two live in different spaces and a reader
+    // that confused them would send 35 to a Program Change and get Fretless Bass.
+    if (instrument.drumNote != kDrumNoteUnassigned) {
+      appendField(out, "instrument", instrument.program, "note",
+                  std::to_string(instrument.drumNote));
     }
     if (instrument.kind == InstrumentKind::Drum) {
       appendField(out, "instrument", instrument.program, "kind", "drum");
@@ -941,6 +1072,9 @@ bool parseManifest(const std::string& text, InstrumentModel& model, std::string*
       } else if (field == "bank") {
         int v = 0;
         if (parseInt(value, v)) sample->generalMidiBank = v;
+      } else if (field == "note") {
+        int v = 0;
+        if (parseInt(value, v)) sample->drumNote = v;
       } else if (error != nullptr) {
         *error += std::string(key) + ": unknown sample field\n";
       }
@@ -965,6 +1099,9 @@ bool parseManifest(const std::string& text, InstrumentModel& model, std::string*
       } else if (field == "bank") {
         int v = 0;
         if (parseInt(value, v)) instrument->generalMidiBank = v;
+      } else if (field == "note") {
+        int v = 0;
+        if (parseInt(value, v)) instrument->drumNote = v;
       } else if (field == "samples") {
         std::vector<int> ids;
         std::size_t p = 0;
@@ -1146,6 +1283,8 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
       std::string instSource;
       int gmPatch = -1;
       int gmBank = 0;
+      int drumNote = kDrumNoteUnassigned;
+      bool sawDrumNote = false;
       bool isDrum = false;
 
       while (i < text.size()) {
@@ -1173,6 +1312,9 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
           parseJsonNum(text, i, gmPatch);
         } else if (propKey == "gm_bank" || propKey == "bank") {
           parseJsonNum(text, i, gmBank);
+        } else if (propKey == "drum_note" || propKey == "note") {
+          parseJsonNum(text, i, drumNote);
+          sawDrumNote = true;
         } else if (propKey == "is_drum") {
           parseJsonBoolVal(text, i, isDrum);
         } else if (propKey == "kind") {
@@ -1182,6 +1324,18 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
         } else {
           skipJsonVal(text, i);
         }
+      }
+
+      // A DRUM NOTE HIDING IN `gm_patch` IS READ AS A NOTE, NOT AS A PROGRAM. Files written before
+      // `drum_note` existed record the kit piece where the patch goes -- FF5SNES/instruments.json
+      // carries `"gm_patch": 35` on `kick`, 49 on `crash` -- and 35 is also a real program (Fretless
+      // Bass). The drum flag is what disambiguates: on a drum row, a value inside GM's percussive
+      // note range is the NOTE, and it is moved there rather than left in the patch field, where any
+      // Program Change would select the wrong instrument. `gm_patch` keeps the 128 that the FF4 file
+      // and the namer use for "some percussion", because that is not a note and not a program.
+      if (isDrum && !sawDrumNote && isGmDrumNote(gmPatch)) {
+        drumNote = gmPatch;
+        gmPatch = 128;
       }
 
       if (index >= 0) {
@@ -1202,6 +1356,7 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
           if (!instSource.empty()) s->source = instSource;
           if (gmPatch >= 0) s->generalMidiPatch = gmPatch;
           s->generalMidiBank = gmBank;
+          if (drumNote != kDrumNoteUnassigned) s->drumNote = drumNote;
         }
 
         Instrument* inst = const_cast<Instrument*>(model.instrumentForProgram(index));
@@ -1225,6 +1380,12 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
           if (!instSource.empty()) inst->source = instSource;
           if (gmPatch >= 0) inst->generalMidiPatch = gmPatch;
           inst->generalMidiBank = gmBank;
+          // AND THE NOTE, which the SAMPLE branch above has always done and this one had not. The
+          // omission is invisible in the patch -- the migration still rewrote `gm_patch` 35 to the
+          // 128 marker -- so the drum looked correctly labelled with no kit piece at all, which
+          // `drumNoteForProgram` then filled in from the NAME. It was caught by the round-trip check
+          // "drum_note travels in its own field" failing with both sides printing "35 / 128".
+          if (drumNote != kDrumNoteUnassigned) inst->drumNote = drumNote;
           if (isDrum) inst->kind = InstrumentKind::Drum;
         }
       }
@@ -1237,10 +1398,23 @@ bool loadInstrumentJson(const std::string& jsonText, InstrumentModel& model, std
 
 std::string writeInstrumentJson(const InstrumentModel& model) {
   std::string out = "{\n";
-  const std::size_t maxCount = std::max(model.instruments.size(), model.samples.size());
+  // ⚠ THE IDS ARE THE PROGRAMS THE MODEL ACTUALLY HAS, NOT 0..maxCount-1. The old loop took
+  // `max(instruments.size(), samples.size())` as the id range and asked for each id in turn, which
+  // only works while every program below that count exists -- true by accident for the 128-program
+  // models this was written against, because `modelFromBank` creates all of them. A SPARSE model
+  // silently wrote NOTHING: a file holding a single instrument at program 2 made the bound 1, so the
+  // loop visited id 0 only, found neither an instrument nor a sample there, and emitted `{}`.
+  // Found by the drum-note round-trip check in tests/instrument_model.cpp, which is the first caller
+  // to hand this a one-entry model.
+  std::vector<int> ids;
+  ids.reserve(model.instruments.size() + model.samples.size());
+  for (const Instrument& instrument : model.instruments) ids.push_back(instrument.program);
+  for (const Sample& sample : model.samples) ids.push_back(sample.id);
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+
   bool first = true;
-  for (std::size_t i = 0; i < maxCount; ++i) {
-    const int id = static_cast<int>(i);
+  for (const int id : ids) {
     const Instrument* inst = model.instrumentForProgram(id);
     const Sample* s = model.sampleById(id);
     if (!inst && !s) continue;
@@ -1252,12 +1426,20 @@ std::string writeInstrumentJson(const InstrumentModel& model) {
     int patch = inst && inst->generalMidiPatch >= 0 ? inst->generalMidiPatch : (s ? s->generalMidiPatch : -1);
     int bank = inst ? inst->generalMidiBank : (s ? s->generalMidiBank : 0);
     bool isDrum = inst ? (inst->kind == InstrumentKind::Drum) : false;
+    // A drum's note is NOT written into `gm_patch`: that field holds a PROGRAM everywhere else in
+    // this format, and a reader that took 35 for one would select Fretless Bass. It travels in its
+    // own field, and only when there is one to travel -- so a file that never used a drum note is
+    // byte-for-byte what it was.
+    const int note = inst && inst->drumNote != kDrumNoteUnassigned
+                         ? inst->drumNote
+                         : (s ? s->drumNote : kDrumNoteUnassigned);
 
     out += "  \"" + std::to_string(id) + "\": {\n";
     out += "    \"name\": \"" + name + "\",\n";
     out += "    \"gm_patch\": " + std::to_string(patch) + ",\n";
     out += "    \"gm_bank\": " + std::to_string(bank) + ",\n";
-    out += "    \"is_drum\": " + std::string(isDrum ? "true" : "false") + "\n";
+    out += "    \"is_drum\": " + std::string(isDrum ? "true" : "false") + ",\n";
+    out += "    \"drum_note\": " + std::to_string(note) + "\n";
     out += "  }";
   }
   out += "\n}\n";

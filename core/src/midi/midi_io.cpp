@@ -92,6 +92,52 @@ struct RawMidiEvent {
   std::vector<std::uint8_t> metaData;
 };
 
+// THE CHANNEL HAS TO BE PER EVENT, not `t % 16`, because a drum track must go to MIDI's channel 10
+// (index 9) whatever track it came from. General MIDI puts the kit there and ignores the program on
+// it, which is the only way a drum part plays as percussion at all: on any other channel note 35 is
+// Fretless Bass. Before this, an FF5 drum track exported as pitched notes on a melodic channel --
+// the user's "we really do need to support bank numbers and drum note numbers if they are to play
+// in an assigned drum kit".
+struct ChannelPlan {
+  std::vector<std::uint8_t> trackChannel;  // per sequence track, 0..15
+  bool anyDrum = false;
+};
+
+constexpr std::uint8_t kMidiDrumChannel = 9;  // zero-based; "channel 10" in every MIDI document
+
+// MELODIC TRACKS TAKE THE LOW CHANNELS AND SKIP 10. A track is a drum track when the model labels
+// its current program a drum; a track that never changes program keeps the melodic default.
+ChannelPlan planChannels(const codec::akao::Sequence& seq,
+                         const config::InstrumentModel& model) {
+  ChannelPlan plan;
+  plan.trackChannel.assign(seq.tracks.size(), 0);
+
+  std::vector<bool> isDrumTrack(seq.tracks.size(), false);
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    const auto& track = seq.tracks[t];
+    for (const auto& e : track.events) {
+      if (e.category != codec::akao::Category::Control) continue;
+      if (e.opcode != 0xA1 && e.opcode != 0xF2) continue;
+      const auto* inst = model.instrumentForProgram(e.operand);
+      if (inst != nullptr && inst->kind == config::InstrumentKind::Drum) {
+        isDrumTrack[t] = true;
+      }
+    }
+  }
+
+  std::uint8_t next = 0;
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    if (isDrumTrack[t]) {
+      plan.trackChannel[t] = kMidiDrumChannel;
+      plan.anyDrum = true;
+      continue;
+    }
+    if (next == kMidiDrumChannel) ++next;  // channel 10 is the kit's, never a melodic track's
+    plan.trackChannel[t] = next;
+    if (next < 15) ++next;
+  }
+  return plan;
+}
 }  // namespace
 
 bool exportMidi(const std::string& path,
@@ -106,6 +152,7 @@ bool exportMidi(const std::string& path,
   }
 
   const std::size_t numTracks = seq.tracks.empty() ? 1 : seq.tracks.size();
+  const ChannelPlan channels = planChannels(seq, model);
   std::vector<std::uint8_t> fileBytes;
 
   // MIDI's key range is 0..127; the FF7/AKAO key space runs to 191, so a large positive per-instrument
@@ -129,7 +176,12 @@ bool exportMidi(const std::string& path,
 
   for (std::size_t t = 0; t < numTracks; ++t) {
     std::vector<std::uint8_t> trackBytes;
-    const std::uint8_t channel = static_cast<std::uint8_t>(t % 16);
+    // FROM THE PLAN, not `t % 16`: a drum track goes to channel 10 whatever track index it has.
+    const std::uint8_t channel =
+        t < channels.trackChannel.size() ? channels.trackChannel[t] : static_cast<std::uint8_t>(t % 16);
+    // THE KIT THIS TRACK IS PLAYING, as a program number, so a drum note can be turned into the
+    // note the ASSIGNED kit piece asks for. -1 means "no drum program selected on this track yet".
+    int activeDrumProgram = -1;
 
     std::vector<RawMidiEvent> rawEvents;
 
@@ -155,10 +207,17 @@ bool exportMidi(const std::string& path,
         if (e.category == codec::akao::Category::Note) {
           int vel = velocities ? velocities->get(static_cast<std::uint8_t>(t), e.offset) : 100;
           if (vel <= 0) vel = 100;
+          // A DRUM NOTE'S BYTE IS A KIT PIECE, NOT A PITCH. On a drum track the key is meaningless
+          // (`akao_seq.cpp` reads it as `kDrumOctave * 12 + rel`, and the player throws the octave
+          // away), so what gets written is the note the ASSIGNED kit piece asks for -- `kick` 35,
+          // `crash` 49. Without this a drum part arrived as pitched notes: key 24 plays C1, and on
+          // channel 10 note 24 is not a kit piece at all.
+          const bool drum = activeDrumProgram >= 0;
+          const int key = drum ? model.drumNoteForProgram(activeDrumProgram) : std::clamp(e.key, 0, 127);
           RawMidiEvent noteOn;
           noteOn.tick = e.tick;
           noteOn.status = static_cast<std::uint8_t>(0x90 | channel);
-          noteOn.data1 = static_cast<std::uint8_t>(std::clamp(e.key, 0, 127));
+          noteOn.data1 = static_cast<std::uint8_t>(std::clamp(key, 0, 127));
           // Clamped keys are counted above and named in the file's text meta event; the note still has to
           // go somewhere, and the limit is the honest place for it (the alternative - dropping it - hides
           // the transpose just as quietly).
@@ -174,17 +233,30 @@ bool exportMidi(const std::string& path,
         } else if (e.category == codec::akao::Category::Control) {
           if (e.opcode == 0xA1 || e.opcode == 0xF2) {
             // Program Change
-            int prog = e.operand;
-            int gmPatch = prog % 128;
+            const int prog = e.operand;
+            const auto* row = model.instrumentForProgram(prog);
+            const bool rowIsDrum = row != nullptr && row->kind == config::InstrumentKind::Drum;
+            // THE KIT, AND ONLY THE KIT. A drum's note number is NOT a program: writing 35 as a
+            // Program Change would select Fretless Bass on the very channel that expects a kit. So a
+            // drum program selects a KIT -- the standard kit unless the row asks for another -- and
+            // the piece it plays comes from the note instead.
+            int gmPatch = rowIsDrum ? 0 : prog % 128;
             int gmBank = 0;
 
-            if (const auto* inst = model.instrumentForProgram(prog)) {
-              if (inst->generalMidiPatch >= 0) gmPatch = inst->generalMidiPatch;
+            if (const auto* inst = row) {
+              if (inst->generalMidiPatch >= 0 && inst->generalMidiPatch <= 127) {
+                gmPatch = inst->generalMidiPatch;
+              }
               gmBank = inst->generalMidiBank;
             } else if (const auto* s = model.sampleById(prog)) {
-              if (s->generalMidiPatch >= 0) gmPatch = s->generalMidiPatch;
+              if (s->generalMidiPatch >= 0 && s->generalMidiPatch <= 127) {
+                gmPatch = s->generalMidiPatch;
+              }
               gmBank = s->generalMidiBank;
             }
+            // The kit this track is now playing, so the notes below resolve against it. Set even
+            // when the row had no kit program: the DRUM FLAG is what decides, not the patch value.
+            if (rowIsDrum) activeDrumProgram = prog;
 
             if (gmBank > 0) {
               RawMidiEvent bankSelect;

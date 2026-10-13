@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 573> kCatalog = {{
+inline constexpr std::array<Entry, 575> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -146,6 +146,8 @@ inline constexpr std::array<Entry, 573> kCatalog = {{
     {"instrument.finetune", "fine tune", "微調整"},
     {"instrument.gm.unset", "(not assigned - 0 is a real patch: Acoustic Grand Piano)", "(未設定 - 0 は実際の音色: アコースティックグランドピアノ)"},
     {"instrument.gmbank", "GM bank", "GMバンク"},
+    {"instrument.gmdrumnote", "GM NOTE", "GM ノート"},
+    {"instrument.gmdrumnote.set", "the General MIDI percussion note this kit piece plays - 35 kick, 38 snare, 42 closed hi-hat. A drum's number is a NOTE, not a program: channel 10 keys the kit by it, and a program change there would select an instrument instead of a piece.", "このキット部位が鳴らす General MIDI の打楽器ノート番号です - 35 がキック、38 がスネア、42 がクローズドハイハット。ドラムの番号はプログラムではなくノートです: チャンネル 10 はノートでキットを選び、そこでのプログラムチェンジは部位ではなく楽器を選んでしまいます。"},
     {"instrument.gmpatch", "GM", "GM"},
     {"instrument.hint", "click a name to type it, an origin to describe where the sample came from", "名前をクリックすると入力、由来をクリックすると出典を記入できます"},
     {"instrument.kind", "TYPE", "タイプ"},

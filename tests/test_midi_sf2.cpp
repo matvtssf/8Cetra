@@ -358,14 +358,157 @@ void testClampedKeyIsReported() {
   fs::remove(tmpMidi);
 }
 
+// A DRUM PART MUST LEAVE AS A DRUM PART.
+//
+// The user's report: "instead of choosing 128: Standard Drum Kit / Percussion you chose the note
+// numbers that the drums are assigned to, which is not a bad thing.. it's just not supported right
+// now ... we really do need to support bank numbers and drum note numbers if they are to play in an
+// assigned drum kit".
+//
+// What was wrong is that General MIDI says a kit lives on channel 10 and is keyed by NOTE. A drum
+// track exported on channel 3 with the track's own pitch exports as a melodic instrument playing
+// those pitches -- the kit never appears, and the assigned note (35 kick, 49 crash) was written
+// nowhere at all, because the note byte came from `e.key`. This asserts the three bytes that decide
+// it, read out of the FILE rather than out of the model:
+//
+//   * the NOTE is the assigned kit piece (35 for `kick`), not the AKAO key the track carried;
+//   * the CHANNEL is 10 (status nibble 9), so a GM player routes it to a kit;
+//   * the program change on that channel is a KIT (0), not the note number 35 -- writing 35 there
+//     would select Fretless Bass on the one channel that expects percussion.
+void testDrumInstrumentExportsToChannelTen() {
+  using namespace akseq::codec::akao;
+  using namespace akseq::config;
+  using namespace akseq::midi;
+
+  InstrumentNames names;
+  InstrumentModel model = modelFromBank(10, names);
+  // Program 3 is the kick; program 4 is a melodic instrument, so the export has to split them.
+  if (Instrument* kick = const_cast<Instrument*>(model.instrumentForProgram(3))) {
+    kick->name = "kick";
+    kick->kind = InstrumentKind::Drum;
+    kick->drumNote = 35;          // Acoustic Bass Drum
+    kick->generalMidiPatch = 128; // the project's "percussion" marker, NOT a program
+    kick->generalMidiBank = 0;
+  }
+  if (Instrument* lead = const_cast<Instrument*>(model.instrumentForProgram(4))) {
+    lead->name = "Lead";
+    lead->generalMidiPatch = 81;
+  }
+
+  Sequence seq;
+  seq.ppqn = kPpqn;
+  seq.tracks.resize(2);
+
+  // A DRUM TRACK: program change to the kit, then two notes whose keys are the AKAO drum keys, which
+  // mean nothing as pitches -- the point is that they do NOT come out as those pitches.
+  for (int t = 0; t < 2; ++t) {
+    Event pc;
+    pc.tick = 0;
+    pc.category = Category::Control;
+    pc.opcode = 0xA1;
+    pc.operand = t == 0 ? 3 : 4;
+    pc.raw[0] = static_cast<std::uint8_t>(t == 0 ? 3 : 4);
+    seq.tracks[static_cast<std::size_t>(t)].events.push_back(pc);
+
+    Event n;
+    n.tick = 12 + t * 24;
+    n.category = Category::Note;
+    n.key = t == 0 ? 24 : 67;  // the drum key 24, and a real pitch G4 for the melodic track
+    n.duration = 12;
+    n.opcode = static_cast<std::uint8_t>((n.key % 12) * 11);
+    seq.tracks[static_cast<std::size_t>(t)].events.push_back(n);
+  }
+
+  const std::string tmpMidi = "test_drums.mid";
+  std::string err;
+  check(exportMidi(tmpMidi, seq, model, nullptr, &err), "drum export succeeded");
+
+  // THE STREAM IS CLOSED BEFORE THE FILE IS REMOVED, and that is a real defect this test found in
+  // itself rather than a style point: `std::filesystem::remove` on a file this process still holds
+  // open THROWS on Windows ("The process cannot access the file because it is being used by another
+  // process"), and `main` had no handler, so the whole binary died with 0xC0000409 after every check
+  // had passed -- which reads exactly like a crash in the code under test. The ordinary fixes are
+  // both wrong here: closing it explicitly and then forgetting means the next read reopens it, and
+  // leaving it open makes the cleanup throw. Scoping it is the one that cannot be got wrong.
+  std::vector<char> raw;
+  bool opened = false;
+  {
+    std::ifstream in(tmpMidi, std::ios::binary);
+    opened = in.good();
+    if (in) {
+      in.seekg(0, std::ios::end);
+      const std::streamoff size = in.tellg();
+      in.seekg(0, std::ios::beg);
+      if (size > 0) raw.resize(static_cast<std::size_t>(size));
+      in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    }
+  }
+  check(opened, "drum export wrote a file that opens");
+  const std::string bytes(raw.begin(), raw.end());
+  check(!bytes.empty(), "drum export wrote a non-empty file");
+
+  // A minimal scan for the events that matter. Running status is not used by this writer, so a note
+  // on is the two bytes `9c nn` with a nonzero velocity.
+  bool sawDrumNote35 = false;
+  bool sawDrumKey24 = false;
+  bool sawKitProgramChange = false;
+  bool sawNoteAsFretlessProgram = false;
+  bool sawMelodicNote67 = false;
+  std::size_t channelTenNoteOns = 0;
+  for (std::size_t i = 0; i + 2 < bytes.size(); ++i) {
+    const auto status = static_cast<std::uint8_t>(bytes[i]);
+    const auto d1 = static_cast<std::uint8_t>(bytes[i + 1]);
+    const auto d2 = static_cast<std::uint8_t>(bytes[i + 2]);
+    if (status == 0x99 && d2 != 0) {  // note on, channel 10
+      ++channelTenNoteOns;
+      if (d1 == 35) sawDrumNote35 = true;
+      if (d1 == 24) sawDrumKey24 = true;
+    }
+    if (status == 0xC9) {  // program change, channel 10
+      if (d1 == 0) sawKitProgramChange = true;
+      if (d1 == 35) sawNoteAsFretlessProgram = true;
+    }
+    if (status == 0x90 && d2 != 0 && d1 == 67) sawMelodicNote67 = true;
+  }
+  std::printf("  drum export: ch10 noteOns=%zu kitPc=%d note35=%d key24Leaked=%d\n",
+              channelTenNoteOns, sawKitProgramChange ? 1 : 0, sawDrumNote35 ? 1 : 0,
+              sawDrumKey24 ? 1 : 0);
+
+  check(channelTenNoteOns == 1, "exactly one note leaves on channel 10 (the drum track)");
+  check(sawDrumNote35, "the drum note is the ASSIGNED kit piece (35 Acoustic Bass Drum)");
+  check(!sawDrumKey24, "the AKAO drum key 24 is NOT exported as the pitch C1");
+  check(sawKitProgramChange, "channel 10 gets a KIT program change, so a GM player picks a drum kit");
+  check(!sawNoteAsFretlessProgram,
+        "the kit piece number is NOT written as a program (35 would be Fretless Bass)");
+  check(sawMelodicNote67, "the melodic track still exports its own pitch, on its own channel");
+  fs::remove(tmpMidi);
+}
+
 }  // namespace
 
 int main() {
+  // UNBUFFERED, so a crash's last line is visible rather than lost with the buffer. This file has
+  // already cost one debugging round to exactly that: the test looked as though it printed nothing.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("running MIDI and SF2 tests...\n");
-  testMidiRoundTrip();
-  testPolyphonySplitting();
-  testSf2Export();
-  testClampedKeyIsReported();
+  // AN UNCAUGHT EXCEPTION IS A DIAGNOSIS, NOT A MYSTERY. Without this handler the binary died with
+  // 0xC0000409 and printed nothing, which is indistinguishable from a segfault in the code under
+  // test -- and it cost a round of bisecting a drum export that was working the whole time. The
+  // actual fault was `fs::remove` on a file the test still had open. One handler is cheaper than
+  // that round was.
+  try {
+    testMidiRoundTrip();
+    testPolyphonySplitting();
+    testSf2Export();
+    testClampedKeyIsReported();
+    testDrumInstrumentExportsToChannelTen();
+  } catch (const std::exception& e) {
+    std::printf("THREW std::exception: %s\n", e.what());
+    return 2;
+  } catch (...) {
+    std::printf("THREW a non-standard exception\n");
+    return 3;
+  }
 
   std::printf("test_midi_sf2: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

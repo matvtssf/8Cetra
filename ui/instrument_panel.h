@@ -165,6 +165,11 @@ class InstrumentPanel : public QWidget {
   QLineEdit* name_ = nullptr;
   QLineEdit* source_ = nullptr;
   QSpinBox* gmPatch_ = nullptr;
+  // THE KIT PIECE, which is a NOTE and therefore has its own field: 35 is a kick as a note and
+  // Fretless Bass as a program, so the two cannot share a control. Only enabled while the switch says
+  // DRUM, because a melodic instrument has no kit piece to name.
+  QSpinBox* gmDrumNote_ = nullptr;
+  QLabel* gmDrumNoteLabel_ = nullptr;
   QLabel* heading_ = nullptr;
   // The "no song loaded" sentence, and the body it replaces. Both held so `setLoadedState` can swap them.
   QLabel* nothing_ = nullptr;
