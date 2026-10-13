@@ -910,7 +910,67 @@ void ff4Tuning(std::uint8_t tuningByte, int& unityKey, int& fineCents) noexcept 
   fineCents = static_cast<int>(std::lround(fine * 100.0));
 }
 
-// Sum of squared error between two PCM buffers over the shorter of the two.
+// VGMTRANS' AKAOSNES_V3 TUNING LAW, which is the one FF5 needs and which this bank was not using at all.
+//
+// The driver keeps a per-slot tuning TABLE and reads it with its own instrument routine -- VGMTrans located
+// that routine by signature and the disassembly is unambiguous:
+//
+//     //090b: f6 00 1a   mov a,$1a00+y      ; y = srcn*2, set by `asl a` / `mov y,a`
+//     //090e: d5 20 fb   mov $fb20+x,a
+//     //     f6 01 1a   mov a,$1a01+y      ; the second byte of the same 16-bit entry
+//     //     f6 80 1a   mov a,$1a80+y      ; and the ADSR table beside it
+//
+// so `addrTuningTable + srcn * 2`, little-endian, is right for V3 -- which is what the decoder's
+// `ff5InstrumentSlots` already reads at `$1A00`.
+//
+// VGMTrans' `AkaoSnesRgn` (AkaoSnesInstr.cpp, the `else` branch of the V1/V2 test) turns that 16-bit word
+// into a pitch, and it is not a linear one:
+//
+//     pitch_scale = (tuning1 <= 0x7f) ? 1.0 + tuning1/256.0 : tuning1/256.0;
+//     pitch_scale += tuning2 / 65536.0;
+//     fine = modf(log2(pitch_scale) * 12.0, &coarse);      // semitones
+//     if (fine >= 0.5)  { coarse += 1; fine -= 1; }        // normalise into [-0.5, 0.5)
+//     else if (fine <= -0.5) { coarse -= 1; fine += 1; }
+//     unityKey = 69 - coarse;   fineTune = fine * 100;
+//
+// MEASURED on "104 Hurry! Hurry!" with the decoder's own reading of the same word: slot 0 is 0xA0E0, whose
+// scale is 224/256 + 160/65536 = 0.87744 and whose semitones are log2(.87744)*12 = -2.263 -- exactly the
+// -2.264 the decoder reports. That agreement is what says the address, the stride, the endianness and the law
+// are all the same on both sides, and that the only thing missing is that the bank never applied it.
+//
+// WHAT IT COSTS TODAY: `buildFf5BankForImport` hardcodes `unityKey = 72` and takes `fineTuneCents` from the
+// LOOP error alone. Slot 37 of that song (the kick) implies -4.98 semitones, so it currently plays about five
+// semitones sharp; the resident slots imply -2.26; slot 32 implies +0.03. That is the user's "tuning for
+// samples are wrong".
+//
+// THE BASE KEY IS VGMTRANS' 69, AND THAT IS THE ONE NUMBER THIS CHANGE NEEDS THE CARTRIDGE TO CONFIRM: the
+// evidence for 69 is a second implementation's convention rather than a pitch measured off the SFC, and the
+// bank used 72. `scratch/ff5/tempo/probe_tuning_apply.cpp` prints both, and the Mesen-vs-PSF pitch comparison
+// is what decides it.
+void ff5Tuning(std::uint16_t tuningWord, int& unityKey, int& fineCents) noexcept {
+  const double t1 = static_cast<double>(tuningWord & 0xFFu);
+  const double t2 = static_cast<double>((tuningWord >> 8) & 0xFFu);
+  double scale = t1 <= 0x7F ? 1.0 + t1 / 256.0 : t1 / 256.0;
+  scale += t2 / 65536.0;
+  if (scale <= 0.0) {
+    unityKey = 72;  // degenerate: keep the bank's old default rather than divide by zero
+    fineCents = 0;
+    return;
+  }
+  const double semitones = std::log2(scale) * 12.0;
+  double coarse = 0.0;
+  double fine = std::modf(semitones, &coarse);
+  if (fine >= 0.5) {
+    coarse += 1.0;
+    fine -= 1.0;
+  } else if (fine <= -0.5) {
+    coarse -= 1.0;
+    fine += 1.0;
+  }
+  unityKey = 69 - static_cast<int>(coarse);
+  fineCents = static_cast<int>(std::lround(fine * 100.0));
+}
+
 void accumulateError(std::span<const std::int16_t> reference, std::span<const std::int16_t> measured,
                      double& signal, double& noise, double& worst) noexcept {
   const std::size_t count = std::min(reference.size(), measured.size());
@@ -1606,6 +1666,34 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   std::size_t looped = 0;
   std::map<std::uint8_t, std::uint32_t> spuStartByIndex;
 
+// THE TUNING TABLE THIS SONG LOADED, keyed by LIBRARY INDEX so the articulation loop below can reach it.
+//
+// THE TUNING IS A PER-SONG, PER-SLOT PROPERTY -- it lives in the driver's own table at ARAM `$1A00`, which
+// the game fills when it starts the song -- while an articulation here is one per UNIQUE SAMPLE. So the
+// mapping is: library index -> the first slot of THIS song that holds it -> that slot's tuning word. Doing it
+// in the other direction (one tuning per library row, stored in the generated library) would be the same
+// frame-of-reference mistake the loop offsets had, where a content-keyed table was asked a per-song question.
+std::vector<int> tuningUnityKey(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 72);
+std::vector<int> tuningFineCents(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 0);
+std::vector<bool> tuningApplied(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), false);
+std::size_t tuningSlotsUsed = 0;
+if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf5SlotMapRows) {
+  const std::vector<snes::Ff5InstrumentSlot> slots = snes::ff5InstrumentSlots(*loadedSpc);
+  for (std::size_t slot = 0; slot < slots.size() && slot < 42u; ++slot) {
+    const int libIndex = snes::kFf5SlotMap[static_cast<std::size_t>(snapshotOrdinal)][slot];
+    if (libIndex < 0 || libIndex >= static_cast<int>(snes::kFf5LibrarySampleCount)) continue;
+    if (tuningApplied[static_cast<std::size_t>(libIndex)]) continue;  // first slot that holds it wins
+    if (slots[slot].tuningIsSentinel) continue;
+    int unity = 72;
+    int fine = 0;
+    ff5Tuning(slots[slot].tuning, unity, fine);
+    tuningUnityKey[static_cast<std::size_t>(libIndex)] = unity;
+    tuningFineCents[static_cast<std::size_t>(libIndex)] = fine;
+    tuningApplied[static_cast<std::size_t>(libIndex)] = true;
+    ++tuningSlotsUsed;
+  }
+}
+
   for (std::size_t i = 0; i < snes::kFf5LibrarySampleCount; ++i) {
     if (!wanted.empty() &&
         std::find(wanted.begin(), wanted.end(), static_cast<std::uint8_t>(i)) == wanted.end()) {
@@ -1689,9 +1777,14 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
     const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
-    art.unityKey = 72;
+    art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)];
+    // TWO INDEPENDENT CORRECTIONS, SUMMED BECAUSE THEY ARE INDEPENDENT. `tuningFineCents` is the driver's own
+    // fine tune for this slot (`ff5Tuning`); `loopErrorCents` is how far the resampled loop body landed from
+    // its ideal length, which is a property of OUR encoding rather than of the cartridge. Before this the
+    // first was absent entirely and `unityKey` was a hardcoded 72.
+    art.fineTuneCents = tuningFineCents[static_cast<std::size_t>(i)] +
+                        (isLooped ? static_cast<int>(std::lround(loopErrorCents)) : 0);
     if (isLooped) {
-      art.fineTuneCents = static_cast<int>(std::lround(loopErrorCents));
       ++looped;
     }
     bank.articulations.push_back(art);
