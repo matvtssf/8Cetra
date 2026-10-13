@@ -37,6 +37,11 @@
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/play/timeline_expand.h"
 #include "akseq/psf/psf_file.h"
+// THE IN-APP MCP SERVER'S SEAM (docs/47) is included at the END of this file's include block, and the
+// placement is load-bearing rather than tidiness. Put earlier, it makes the compiler report
+// `'uint8_t': is not a member of 'akseq::chip::spu::std'` a hundred times in spu_adsr.h/spu_adpcm.h —
+// headers that use `std::uint8_t` without including <cstdint> themselves, so they depend on whatever
+// happened to come first. Last, every dependency they need is already in place and the tree compiles.
 
 #include <QAction>
 #include <QApplication>
@@ -87,7 +92,21 @@
 #include <bitset>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
 #include <filesystem>
+
+// THE IN-APP MCP SERVER'S SEAM (docs/47), LAST. The implementation of `makeShellDebugSeam` is at the bottom
+// of this file because it reads this class's own state; the header carries only the interface, so the MCP
+// transport never sees a widget header. `sha256` is here because two of the seam's tools hash rather than
+// return (a bank is hundreds of kilobytes; the question asked of it is "are these the same bytes").
+//
+// THE PLACEMENT IS LOAD-BEARING, NOT TIDINESS. Included higher up, this makes the compiler report
+// `'uint8_t': is not a member of 'akseq::chip::spu::std'` a hundred times inside spu_adsr.h and
+// spu_adpcm.h — headers that use `std::uint8_t` without including <cstdint> themselves, so they depend on
+// what happened to be included first. Measured both ways: earlier, the build fails; here, it compiles.
+#include "akseq/base/sha256.h"
+#include "akseq/codec/akao/akao_encode.h"
+#include "mcp/akseq_debug_seams.h"
 
 namespace akseq::ui {
 
@@ -1666,6 +1685,13 @@ TransportBar::TransportBar(const Theme& theme, QWidget* parent) : QWidget(parent
 
 void TransportBar::mousePressEvent(QMouseEvent* event) {
   QWidget::mousePressEvent(event);
+}
+
+// THE METRE AS THE RIBBON IS SHOWING IT. Defined here rather than inline in shell.h because `meter_` is a
+// `QLabel*` and that header only forward-declares QLabel (docs/47's seam asks the transport for the
+// rendered string instead of reaching for `ticksPerBeat_`/`numerator_`, which are private to this class).
+std::string TransportBar::meterText() const {
+  return meter_ != nullptr ? meter_->text().toStdString() : std::string();
 }
 
 void TransportBar::setTempo(double bpm) {
@@ -10631,4 +10657,752 @@ std::string MainWindow::seekHoldSelfTest() {
   return out;
 }
 
+class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
+ public:
+  explicit ShellDebugSeam(akseq::ui::MainWindow* window) : w_(window) {}
+
+  // ---- helpers ---------------------------------------------------------------------------------
+
+  // The live player, or nullptr. Read through `Playback`, which owns it, rather than caching a pointer: a
+  // load REPLACES the Player, and a cached pointer would be a use-after-free dressed up as a snapshot.
+  [[nodiscard]] const akseq::play::Player* player() const {
+    return w_->playback_.hasPlayer() ? w_->playback_.player() : nullptr;
+  }
+
+  // The raster the cue trace is stamped in. `Playback` renders at the device rate; the trace records the
+  // Player's own output frames, so this is the rate a frame-to-seconds conversion must use.
+  static constexpr double kOutputRate = 44100.0;
+
+  [[nodiscard]] std::string formatName() const {
+    const std::string& driver = w_->driverId_;
+    if (driver == "ff7") return w_->hasSong() ? "AKAO V1_0" : "unknown";
+    if (driver == "ff4" || driver == "ff5") return "SNES V1";
+    if (driver == "nes") return "NES import";
+    return "unknown";
+  }
+
+  [[nodiscard]] std::string meterText() const {
+    // ASK THE TRANSPORT, which owns the two numbers: `TransportBar::ticksPerBeat_` and `numerator_` are its
+    // private fields, NOT MainWindow's, and an earlier version of this looked for them on the window — the
+    // compiler was right to refuse. The rendered string is what the user sees, so a snapshot and the ribbon
+    // cannot disagree about the metre.
+    if (w_->transport_ != nullptr) {
+      const std::string text = w_->transport_->meterText();
+      if (!text.empty()) return text;
+    }
+    return "4/4";
+  }
+
+  void fillStatus(akseq::mcp::StatusInfo* s) const {
+    const bool hasSong = w_->hasSong();
+    s->loaded = hasSong;
+    s->playing = w_->playback_.isPlaying();
+    s->paused = w_->playback_.isPaused();
+    s->stopped = w_->playback_.isStopped();
+    s->path = w_->songPath_.toStdString();
+    s->displayName = w_->currentSongLabel();
+    s->format = formatName();
+    s->driverId = w_->driverId_;
+    s->bankName = w_->playback_.bankName();
+    s->audioStatus = w_->playback_.status();
+    s->tick = w_->playback_.displayTick();
+    s->lastTick = w_->playback_.hasMusicTimeline() ? w_->playback_.musicLastTick() : 0;
+    s->seconds = w_->playback_.displaySeconds();
+    s->totalSeconds = w_->playback_.totalSeconds();
+    if (const akseq::play::Player* p = player(); p != nullptr) {
+      s->frames = p->framesRendered();
+      s->secondsPerTick = p->effectiveBpm() > 0.0 ? 60.0 / (p->effectiveBpm() * 48.0) : 0.0;
+      s->loopCount = p->loopCount();
+      s->cuesRecorded = p->cueTraceSeq();
+      s->traceRecording = p->cueTracing();
+      s->mutedMask = p->mutedTracks();
+    }
+    s->bpm = w_->playback_.bpmAtPlayhead();
+    s->meter = meterText();
+    s->tracks = static_cast<int>(w_->seq_.tracks.size());
+    s->hasLoop = w_->playback_.hasLoop();
+    s->looping = w_->playback_.looping();
+    s->loopStartTick = w_->playback_.loopStartTick();
+    s->loopEndTick = w_->playback_.loopEndTick();
+    s->soloMask = w_->soloMask_;
+  }
+
+  [[nodiscard]] akseq::mcp::TrackState trackStateFor(std::size_t index) const {
+    akseq::mcp::TrackState t;
+    t.index = static_cast<int>(index);
+    t.exists = index < w_->seq_.tracks.size();
+    if (!t.exists) return t;
+    const akseq::play::Player* p = player();
+    if (p == nullptr) return t;
+    t.declaredProgram = p->declaredProgramOfTrack(index);
+    t.soundingProgram = p->soundingProgramOfTrack(index);
+    t.articulation = t.soundingProgram;
+    t.volume = p->liveGainOfTrack(index);
+    t.pan = p->livePanOfTrack(index);
+    const std::uint64_t bit = index < 64 ? (std::uint64_t{1} << index) : 0;
+    const bool muted = (w_->mutedMask_ & bit) != 0;
+    const bool soloed = (w_->soloMask_ & bit) != 0;
+    if (muted && soloed) {
+      t.muteState = 3;  // muted by its own mask while soloed: silent, and the mask is why
+    } else if (muted) {
+      t.muteState = 1;
+    } else if (soloed) {
+      t.muteState = 2;
+    }
+    t.currentKey = p->currentKeyOfTrack(index);
+    const std::uint8_t voice = p->primaryVoiceOf(index);
+    t.voice = voice == 0xFF ? -1 : static_cast<int>(voice);
+    if (t.voice >= 0) {
+      t.pitch = p->voicePitch(static_cast<std::size_t>(t.voice));
+      t.envelopeLevel = p->voiceLevel(static_cast<std::size_t>(t.voice));
+      t.sounding = (p->soundingVoices() & (std::uint32_t{1} << t.voice)) != 0;
+    }
+    const std::uint8_t overlay = p->overlayVoiceOf(index);
+    t.hasOverlay = overlay != 0xFF;
+    t.overlayVoice = t.hasOverlay ? static_cast<int>(overlay) : -1;
+    t.overlayArticulation = p->overlayArticulationOf(index);
+    t.hasAlternate = p->isAlternateOn(index);
+    const std::uint8_t alt = p->alternateVoiceOf(index);
+    t.alternateVoice = alt == akseq::play::Player::kNoAlternateVoice ? -1 : static_cast<int>(alt);
+    // Transpose and tuning are the driver's registers; the Player does not publish them separately, so the
+    // snapshot reports what it can defend and says 0 rather than inventing a value.
+    t.transpose = 0;
+    t.tuning = 0;
+    if (const auto* adsr = p->adsrOfTrack(index); adsr != nullptr) {
+      for (std::size_t i = 0; i < 8; ++i) t.adsrFields[i] = (*adsr)[i];
+    }
+    t.vibratoArmed = p->vibratoArmedOf(index);
+    t.vibratoRateHz = p->vibratoRateHzOf(index);
+    t.vibratoDepth = p->vibratoDepthOf(index);
+    t.tremoloArmed = p->tremoloArmedOf(index);
+    t.tremoloRateHz = p->tremoloRateHzOf(index);
+    t.tremoloDepth = p->tremoloDepthOf(index);
+    return t;
+  }
+
+  // ---- state -----------------------------------------------------------------------------------
+
+  akseq::mcp::StatusInfo status() override {
+    akseq::mcp::StatusInfo s;
+    fillStatus(&s);
+    return s;
+  }
+
+  akseq::mcp::SnapshotInfo snapshot(const std::vector<int>& tracks) override {
+    akseq::mcp::SnapshotInfo out;
+    fillStatus(&out.status);
+    if (const akseq::play::Player* p = player(); p != nullptr) {
+      out.soundingVoiceMask = p->soundingVoices();
+    }
+    if (tracks.empty()) {
+      for (std::size_t i = 0; i < w_->seq_.tracks.size(); ++i) out.tracks.push_back(trackStateFor(i));
+    } else {
+      for (int index : tracks) {
+        if (index < 0) continue;
+        out.tracks.push_back(trackStateFor(static_cast<std::size_t>(index)));
+      }
+    }
+    return out;
+  }
+
+  bool track(int index, std::size_t offset, std::size_t limit, akseq::mcp::TrackInfo* out,
+             std::string* error) override {
+    if (index < 0 || static_cast<std::size_t>(index) >= w_->seq_.tracks.size()) {
+      *error = "no such track: the loaded song has " + std::to_string(w_->seq_.tracks.size()) + " track(s)";
+      return false;
+    }
+    const akseq::codec::akao::Track& track = w_->seq_.tracks[static_cast<std::size_t>(index)];
+    out->index = index;
+    out->trackCount = static_cast<int>(w_->seq_.tracks.size());
+    out->offset = track.offset;
+    out->endTick = track.endTick;
+    out->reachedEnd = track.reachedEnd;
+    out->loops = track.loops;
+    out->loopPoint = track.loopPoint;
+    out->eventCount = track.events.size();
+    out->from = offset;
+    for (std::size_t i = offset; i < track.events.size() && out->events.size() < limit; ++i) {
+      const akseq::codec::akao::Event& e = track.events[i];
+      akseq::mcp::EventInfo info;
+      info.offset = e.offset;
+      info.tick = e.tick;
+      info.opcode = e.opcode;
+      info.mnemonic = e.mnemonic != nullptr ? e.mnemonic : "";
+      info.category = static_cast<int>(e.category);
+      info.key = e.key;
+      info.duration = e.duration;
+      info.deltaTime = e.deltaTime;
+      out->events.push_back(std::move(info));
+    }
+    out->state = trackStateFor(static_cast<std::size_t>(index));
+    return true;
+  }
+
+  // ---- fingerprint ------------------------------------------------------------------------------
+  //
+  // THE PAYLOAD HASH IS OF THE FILE'S OWN BYTES, so two revisions of the same song are comparable before
+  // anything is decoded. The IMAGE hash covers the flattened PS-X image — which is what actually differs
+  // when a `_lib` changes — and the DECODE digest is the decoder's own text digest, so "the bytes changed
+  // but the music did not" is visible as one hash moving and the other not.
+  std::string songFingerprint(const std::string& pathOrEmpty, std::string* error) override {
+    namespace fs = std::filesystem;
+    std::string path = pathOrEmpty;
+    bool isLoadedSong = false;
+    if (path.empty()) {
+      path = w_->songPath_.toStdString();
+      isLoadedSong = true;
+      if (path.empty()) {
+        *error = "no song path: nothing is loaded and no 'path' was given";
+        return {};
+      }
+    }
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+      *error = "no such file: " + path;
+      return {};
+    }
+    const auto size = static_cast<unsigned long long>(fs::file_size(path, ec));
+
+    // The file's own payload (everything after the header), hashed. For a ROM import there is no PSF file
+    // to hash and the honest answer is the image we hold, so that case is reported by name.
+    std::string payloadHash = "n/a";
+    std::string imageHash = "n/a";
+    std::string decodeDigest = "n/a";
+    std::size_t trackCount = 0;
+    std::size_t noteCount = 0;
+
+    if (isLoadedSong) {
+      trackCount = w_->seq_.tracks.size();
+      noteCount = w_->seq_.noteCount;
+      if (!w_->flattened_.empty()) {
+        imageHash = akseq::base::Sha256::hexOf(w_->flattened_);
+      }
+      decodeDigest = akseq::base::Sha256::hexOf(akseq::codec::akao::toText(w_->seq_, true));
+      // The payload is read from the FILE so the hash identifies the revision on disk rather than our copy.
+      std::ifstream in(path, std::ios::binary);
+      if (in) {
+        std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                        std::istreambuf_iterator<char>());
+        payloadHash = akseq::base::Sha256::hexOf(bytes);
+      }
+    } else {
+      auto chain = akseq::psf::loadChain(fs::path(path));
+      if (chain.ok()) {
+        std::vector<std::uint8_t> bytes;
+        for (const auto& psf : chain.value) {
+          bytes.insert(bytes.end(), psf.exe.begin(), psf.exe.end());
+        }
+        if (!bytes.empty()) payloadHash = akseq::base::Sha256::hexOf(bytes);
+        auto program = akseq::psf::flatten(chain.value);
+        if (program.ok()) {
+          imageHash = akseq::base::Sha256::hexOf(program.value.image);
+          auto decoded = akseq::codec::akao::decode(program.value.image, program.value.loadVma);
+          if (decoded.ok()) {
+            trackCount = decoded.value.tracks.size();
+            noteCount = decoded.value.noteCount;
+            decodeDigest = akseq::base::Sha256::hexOf(akseq::codec::akao::toText(decoded.value, true));
+          }
+        }
+      } else {
+        *error = "not a PSF: " + path + " (" + akseq::base::codeName(chain.error.code) + ")";
+        return {};
+      }
+    }
+
+    std::string o = "{";
+    o += "\"path\":\"";
+    o += jsonEscapeLocal(path);
+    o += "\",";
+    o += "\"size\":" + std::to_string(size) + ",";
+    o += "\"payload_sha256\":\"" + payloadHash + "\",";
+    o += "\"image_sha256\":\"" + imageHash + "\",";
+    o += "\"decode_digest\":\"" + decodeDigest + "\",";
+    o += "\"tracks\":" + std::to_string(trackCount) + ",";
+    o += "\"note_count\":" + std::to_string(noteCount);
+    o += "}";
+    return o;
+  }
+
+  // ---- transport -------------------------------------------------------------------------------
+
+  bool loadSong(const std::string& path, std::string* error) override {
+    QString qerror;
+    if (!w_->openSong(QString::fromStdString(path), &qerror)) {
+      *error = qerror.toStdString();
+      return false;
+    }
+    // A LOAD STARTS A NEW TRACE, AND ENABLES IT IF THE SERVER ASKED FOR ONE.
+    //
+    // Both halves matter and the first version got them wrong. `setTraceEnabled` runs when the SERVER starts,
+    // and at that moment there is often no Player at all — no song is loaded yet — so the call is a no-op and
+    // the Player built by the NEXT load starts with tracing OFF. The fix is to re-apply the intent here,
+    // once there is a Player to apply it to: reset the counters so no record from the previous song is served
+    // as if it belonged to this one.
+    if (akseq::play::Player* p = const_cast<akseq::play::Player*>(player()); p != nullptr) {
+      if (w_->mcpTraceRequested_) {
+        // RESET, not `start`: a new song's records must not be served as if they belonged to the previous
+        // one. `startCueTrace` is deliberately idempotent and does NOT reset (see player.h) because a
+        // caller's cursor is absolute, so the load is the one place that may ask for a reset.
+        p->resetCueTrace();
+        p->resetModTrace();
+      }
+    }
+    return true;
+  }
+
+  bool play(std::string* error) override {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    // THE DIRECT VERB, NOT THE TOGGLE. `transportPlayPause` is a toggle: called while playing it PAUSES. A
+    // tool named `play` that sometimes pauses is a tool an LLM cannot use, so each of the three transport
+    // tools calls the verb that means what it says.
+    if (!w_->playback_.isPlaying()) w_->transportPlayPause();
+    return true;
+  }
+
+  bool pause(std::string* error) override {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    if (!w_->playback_.isPlaying()) {
+      *error = "nothing is playing, so there is nothing to pause";
+      return false;
+    }
+    w_->transportPlayPause();
+    return true;
+  }
+
+  bool stop(std::string* error) override {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    // `transportStop`, NOT `transportPlayStop`. MEASURED, and it was a real defect in the first version:
+    // `transportPlayStop` is the Space key's Play/Stop TOGGLE, so calling it on a PAUSED transport STARTED
+    // playback and reported success — `akseq_stop` after `akseq_pause` ran the song. The seam must call the
+    // verb, not the key binding.
+    w_->transportStop();
+    return true;
+  }
+
+  bool seek(double value, bool bySeconds, std::string* error) override {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    std::int32_t tick = 0;
+    if (bySeconds) {
+      if (value < 0.0) {
+        *error = "seconds must not be negative";
+        return false;
+      }
+      // `tickAtSeconds` is not exposed on Playback, so the tick is found by asking the player where a time
+      // falls — the same bisection the progress bar's scrub handler uses (shell.cpp, `progressSeek`), copied
+      // rather than re-derived so a seek through this seam lands where a click lands. The conversion is
+      // monotonic, so it is exact to the tick.
+      std::int32_t lo = 0;
+      std::int32_t hi = w_->lastTick_;
+      while (lo < hi) {
+        const std::int32_t mid = lo + (hi - lo) / 2;
+        if (w_->playback_.secondsAt(mid) < value) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      tick = std::clamp(lo, 0, w_->lastTick_);
+    } else {
+      if (value < 0.0) {
+        *error = "tick must not be negative";
+        return false;
+      }
+      tick = static_cast<std::int32_t>(value);
+    }
+    // `holdAtTick` AND `seekToTick`, for the reason the scrub handler records: a seek alone is a request the
+    // render thread applies, so while nothing is rendering the cursor never moves and the caller would be
+    // told the seek landed when nothing happened.
+    w_->playback_.holdAtTick(tick);
+    w_->playback_.seekToTick(tick);
+    w_->playheadTick_ = tick;
+    return true;
+  }
+
+  bool setLoop(bool on, std::string* error) override {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    if (on && !w_->playback_.hasLoop()) {
+      *error = "this song has no counted loop, so looping cannot be switched on";
+      return false;
+    }
+    w_->playback_.setLooping(on);
+    return true;
+  }
+
+  bool setMute(int track, bool on, std::string* error) override { return setMask(track, on, true, error); }
+  bool setSolo(int track, bool on, std::string* error) override { return setMask(track, on, false, error); }
+
+  bool setMask(int track, bool on, bool mute, std::string* error) {
+    if (track < 0 || track >= 64) {
+      *error = "track must be 0..63 (the mute mask is 64 bits)";
+      return false;
+    }
+    const std::uint64_t bit = std::uint64_t{1} << track;
+    std::uint64_t& mask = mute ? w_->mutedMask_ : w_->soloMask_;
+    mask = on ? (mask | bit) : (mask & ~bit);
+    // THE SAME CODE PATH THE BUTTONS USE. Muting silences a HELD note as well as the next one, which is the
+    // Player's own behaviour when the mask changes; soloing rebuilds the effective mask the Player sees.
+    if (mute) {
+      w_->playback_.setMutedMask(w_->mutedMask_ | w_->soloMask_);
+    } else {
+      w_->playback_.setMutedMask(w_->mutedMask_ | (w_->soloMask_ != 0 ? ~w_->soloMask_ : 0));
+    }
+    return true;
+  }
+
+  bool panic(std::string* error) override {
+    if (!w_->hasSong()) {
+      *error = "no song is loaded";
+      return false;
+    }
+    w_->transportStop();
+    w_->playback_.setMutedMask(0);
+    w_->mutedMask_ = 0;
+    w_->soloMask_ = 0;
+    return true;
+  }
+
+  // ---- the traces ------------------------------------------------------------------------------
+
+  void setTraceEnabled(bool on) override {
+    // REMEMBER THE INTENT ON THE WINDOW, not only on the current Player. The server enables tracing at
+    // startup, when there is usually no song loaded and therefore no Player; the intent has to survive until
+    // `loadSong` builds one (see `MainWindow::mcpTraceRequested_`).
+    w_->mcpTraceRequested_ = on;
+    if (akseq::play::Player* p = const_cast<akseq::play::Player*>(player()); p != nullptr) {
+      if (on) {
+        p->startCueTrace();
+        p->startModTrace();
+      } else {
+        p->stopCueTrace();
+        p->stopModTrace();
+      }
+    }
+  }
+
+  akseq::mcp::CueWindow cues(std::uint64_t since, std::size_t limit, int trackFilter) override {
+    akseq::mcp::CueWindow out;
+    const akseq::play::Player* p = player();
+    if (p == nullptr) return out;
+    out.recording = p->cueTracing();
+    out.totalRecorded = p->cueTraceSeq();
+    // READ A WINDOW LARGE ENOUGH TO FILTER. A track filter cannot be pushed into the ring (the ring is
+    // chronological), so the read asks for enough records that a filtered answer is not silently short —
+    // bounded by the ring's own maximum read.
+    const std::size_t want = trackFilter >= 0 ? akseq::play::Player::kCueTraceMaxRead : limit;
+    std::vector<akseq::play::Player::CueRecord> raw(want);
+    std::uint64_t next = since;
+    std::uint64_t skipped = 0;
+    const std::size_t got = p->peekCues(since, raw.data(), want, &next, &skipped);
+    out.skipped = skipped;
+    out.nextSince = next;
+    // THE RANGE ACTUALLY READ, in sequence numbers. A caller proves contiguity from this rather than from the
+    // records' content, which is not unique.
+    out.from = skipped > 0 ? since + skipped : since;
+    out.to = next;
+    for (std::size_t i = 0; i < got; ++i) {
+      if (trackFilter >= 0 && raw[i].track != trackFilter) continue;
+      out.records.push_back(raw[i]);
+      if (out.records.size() >= limit) break;
+    }
+    return out;
+  }
+
+  akseq::mcp::ModWindow modulation(std::uint64_t since, std::size_t limit, int trackFilter) override {
+    akseq::mcp::ModWindow out;
+    const akseq::play::Player* p = player();
+    if (p == nullptr) return out;
+    out.recording = p->modTracing();
+    const std::size_t want = trackFilter >= 0 ? akseq::play::Player::kCueTraceMaxRead : limit;
+    std::vector<akseq::play::Player::ModRecord> raw(want);
+    std::uint64_t next = since;
+    std::uint64_t skipped = 0;
+    const std::size_t got = p->peekModulation(since, raw.data(), want, &next, &skipped);
+    out.skipped = skipped;
+    out.nextSince = next;
+    out.from = skipped > 0 ? since + skipped : since;
+    out.to = next;
+    for (std::size_t i = 0; i < got; ++i) {
+      if (trackFilter >= 0 && raw[i].track != trackFilter) continue;
+      out.records.push_back(raw[i]);
+      if (out.records.size() >= limit) break;
+    }
+    return out;
+  }
+
+  // ---- analysis wrappers -----------------------------------------------------------------------
+  //
+  // THE SAME CORE FUNCTIONS `psfinfo` CALLS, not a reimplementation: that is the whole point of the
+  // agreement check in docs/47 §6, and a second decoder would make the two free to disagree.
+
+  bool decodeFile(const std::string& path, std::string* out, std::string* error) override {
+    std::vector<std::uint8_t> image;
+    std::uint32_t vma = 0;
+    if (!flattenFile(path, &image, &vma, error)) return false;
+    auto decoded = akseq::codec::akao::decode(image, vma);
+    if (!decoded.ok()) {
+      *error = std::string("decode failed: ") + decoded.error.detail;
+      return false;
+    }
+    const akseq::codec::akao::Sequence& seq = decoded.value;
+    std::size_t events = 0;
+    std::size_t ended = 0;
+    std::size_t loops = 0;
+    for (const auto& t : seq.tracks) {
+      events += t.events.size();
+      if (t.reachedEnd) ++ended;
+      if (t.loops) ++loops;
+    }
+    std::string o = "{";
+    o += "\"id\":" + std::to_string(seq.id) + ",";
+    o += "\"size\":" + std::to_string(seq.size) + ",";
+    o += "\"ppqn\":" + std::to_string(seq.ppqn) + ",";
+    o += "\"track_bits\":" + std::to_string(seq.trackBits) + ",";
+    o += "\"tracks\":" + std::to_string(seq.tracks.size()) + ",";
+    o += "\"events\":" + std::to_string(events) + ",";
+    o += "\"notes\":" + std::to_string(seq.noteCount) + ",";
+    o += "\"tracks_at_end\":" + std::to_string(ended) + ",";
+    o += "\"tracks_at_loop\":" + std::to_string(loops) + ",";
+    o += "\"tracks_unresolved\":" + std::to_string(seq.tracks.size() - ended - loops) + ",";
+    o += "\"decode_digest\":\"" + akseq::base::Sha256::hexOf(akseq::codec::akao::toText(seq, true)) + "\",";
+    o += "\"per_track\":[";
+    for (std::size_t i = 0; i < seq.tracks.size(); ++i) {
+      const auto& t = seq.tracks[i];
+      o += "{\"track\":" + std::to_string(i) + ",\"offset\":" + std::to_string(t.offset) +
+           ",\"events\":" + std::to_string(t.events.size()) + ",\"end_tick\":" + std::to_string(t.endTick) +
+           ",\"termination\":\"" + (t.reachedEnd ? "EVENT_END" : (t.loops ? "loops" : "unresolved")) + "\"}";
+      if (i + 1 != seq.tracks.size()) o += ",";
+    }
+    o += "]}";
+    *out = o;
+    return true;
+  }
+
+  bool coverageFile(const std::string& path, std::string* out, std::string* error) override {
+    std::vector<std::uint8_t> image;
+    std::uint32_t vma = 0;
+    if (!flattenFile(path, &image, &vma, error)) return false;
+    auto decoded = akseq::codec::akao::decode(image, vma);
+    if (!decoded.ok()) {
+      *error = std::string("decode failed: ") + decoded.error.detail;
+      return false;
+    }
+    const auto report = akseq::codec::akao::measureCoverage(image, decoded.value);
+    std::string o = "{";
+    o += "\"image_bytes\":" + std::to_string(image.size()) + ",";
+    o += "\"sequence_length\":" + std::to_string(report.length) + ",";
+    o += "\"traced_bytes\":" + std::to_string(report.tracedBytes) + ",";
+    o += "\"reachable_bytes\":" + std::to_string(report.reachableBytes) + ",";
+    o += "\"unmodelled_bytes\":" + std::to_string(report.unmodelledBytes()) + ",";
+    o += "\"unknown_reachable\":" + std::to_string(report.unknownReachable) + ",";
+    o += "\"budget_exhausted\":";
+    o += report.budgetExhausted ? "true" : "false";
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  bool roundtripFile(const std::string& path, std::string* out, std::string* error) override {
+    std::vector<std::uint8_t> image;
+    std::uint32_t vma = 0;
+    if (!flattenFile(path, &image, &vma, error)) return false;
+    auto decoded = akseq::codec::akao::decode(image, vma);
+    if (!decoded.ok()) {
+      *error = std::string("decode failed: ") + decoded.error.detail;
+      return false;
+    }
+    // WHAT IS COMPARED, AND WHY IT NEEDS THE OVERLAY. `encode()` reproduces THE MODEL and REFUSES when the
+    // walk did not reach every byte — which is the honest behaviour and also the common case: measured on
+    // 101 The Prelude it stops at byte 0x0014BC. The encoder's own answer to that is
+    // `measure()` + `encodePreservingSource()`: the model supplies the event bytes, an explicitly declared
+    // overlay supplies the bytes no event claims, and an overlay that overlaps an EVENT is an error so a
+    // decoding regression cannot hide inside the copy. That is the real round trip, so that is what this
+    // tool runs — reporting how many bytes came from each side rather than hiding the gap behind a refusal.
+    auto overlayRanges = akseq::codec::akao::measure(decoded.value);
+    if (!overlayRanges.ok()) {
+      *error = std::string("could not measure the model's unclaimed bytes: ") + overlayRanges.error.detail;
+      return false;
+    }
+    akseq::codec::akao::SourceOverlay overlay;
+    overlay.source = image;
+    overlay.sourceOffset = decoded.value.offset;
+    overlay.ranges = std::move(overlayRanges.value);
+
+    akseq::codec::akao::EncodeReport report;
+    auto encoded = akseq::codec::akao::encodePreservingSource(decoded.value, overlay, &report);
+    if (!encoded.ok()) {
+      *error = std::string("encode refused: ") + encoded.error.detail;
+      return false;
+    }
+    const std::size_t offset = decoded.value.offset;
+    const std::size_t length = std::min(encoded.value.size(), image.size() > offset ? image.size() - offset : 0);
+    bool identical = length == encoded.value.size();
+    std::size_t firstDiff = encoded.value.size();
+    for (std::size_t i = 0; i < length; ++i) {
+      if (encoded.value[i] != image[offset + i]) {
+        identical = false;
+        firstDiff = i;
+        break;
+      }
+    }
+    std::string o = "{";
+    o += "\"sequence_offset\":" + std::to_string(offset) + ",";
+    o += "\"sequence_bytes\":" + std::to_string(encoded.value.size()) + ",";
+    o += "\"comparable_bytes\":" + std::to_string(length) + ",";
+    o += "\"byte_exact\":";
+    o += identical ? "true" : "false";
+    o += ",";
+    if (!identical) o += "\"first_difference\":" + std::to_string(firstDiff) + ",";
+    o += "\"event_bytes\":" + std::to_string(report.eventBytes) + ",";
+    o += "\"preserved_bytes\":" + std::to_string(report.preservedBytes) + ",";
+    o += "\"events\":" + std::to_string(report.events);
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  bool digestFile(const std::string& path, const std::string& expected, std::string* out,
+                  std::string* error) override {
+    std::vector<std::uint8_t> image;
+    std::uint32_t vma = 0;
+    if (!flattenFile(path, &image, &vma, error)) return false;
+    auto decoded = akseq::codec::akao::decode(image, vma);
+    if (!decoded.ok()) {
+      *error = std::string("decode failed: ") + decoded.error.detail;
+      return false;
+    }
+    const std::string digest = akseq::base::Sha256::hexOf(akseq::codec::akao::toText(decoded.value, true));
+    std::string o = "{";
+    o += "\"decode_digest\":\"" + digest + "\"";
+    if (!expected.empty()) {
+      o += ",\"matches\":";
+      o += (digest == expected) ? "true" : "false";
+      o += ",\"expected\":\"" + expected + "\"";
+    }
+    o += "}";
+    *out = o;
+    return true;
+  }
+
+  bool bankFile(const std::string& path, std::string* out, std::string* error) override {
+    std::vector<std::uint8_t> image;
+    std::uint32_t vma = 0;
+    if (!flattenFile(path, &image, &vma, error)) return false;
+    auto located = akseq::play::AkaoBank::find(image);
+    if (!located.has_value()) {
+      *error = "no sample bank found in this image (it may be a song-only PSF whose bank lives in a _lib)";
+      return false;
+    }
+    const akseq::play::AkaoBank& b = *located;
+    // THE SAMPLE BYTES ARE HASHED, NOT RETURNED. A bank is hundreds of kilobytes; the question this tool
+    // answers is "are these the same bank", and a hash answers it in one line. Both places a bank keeps
+    // samples are covered: the top-level section and every collection.
+    std::vector<std::uint8_t> sampleBytes = b.samples;
+    std::size_t sampleTotal = b.samples.size();
+    for (const auto& collection : b.collections) {
+      sampleTotal += collection.samples.size();
+      sampleBytes.insert(sampleBytes.end(), collection.samples.begin(), collection.samples.end());
+    }
+    std::string o = "{";
+    o += "\"articulations\":" + std::to_string(b.articulationCount()) + ",";
+    o += "\"collections\":" + std::to_string(b.collections.size()) + ",";
+    o += "\"sample_bytes\":" + std::to_string(sampleTotal) + ",";
+    o += "\"bank_sha256\":\"" + akseq::base::Sha256::hexOf(sampleBytes) + "\",";
+    o += "\"entries\":[";
+    for (std::size_t i = 0; i < b.articulationCount(); ++i) {
+      const auto& a = b.articulations[i];
+      o += "{\"index\":" + std::to_string(i) + ",\"start_block\":" + std::to_string(a.spuStart / 16) +
+           ",\"loop_block\":" + std::to_string(a.spuLoop / 16) +
+           ",\"size\":" + std::to_string(a.spuLoop > a.spuStart ? a.spuLoop - a.spuStart : 0) +
+           ",\"unity_key\":" + std::to_string(a.unityKey) + ",\"adsr\":[";
+      for (std::size_t k = 0; k < a.adsrFields.size(); ++k) {
+        o += std::to_string(a.adsrFields[k]);
+        if (k + 1 != a.adsrFields.size()) o += ",";
+      }
+      o += "]}";
+      if (i + 1 != b.articulationCount()) o += ",";
+    }
+    o += "]}";
+    *out = o;
+    return true;
+  }
+
+  // ---- P2 and beyond: refused by name -----------------------------------------------------------------
+
+  bool invoke(const std::string& name, const std::string&, std::string* out, std::string* error) override {
+    *error = "'" + name + "' is declared but not implemented in this build (docs/47 §6: phase 1 ships the "
+                     "P1 surface, and a tool that is listed but silently does nothing would be worse than "
+                     "one that refuses)";
+    if (out != nullptr) out->clear();
+    return false;
+  }
+
+ private:
+  // Flatten a PSF to the image a player would build. The SAME two calls `psfinfo` makes, so a hash or a
+  // coverage figure produced here is comparable with one produced there.
+  bool flattenFile(const std::string& path, std::vector<std::uint8_t>* image, std::uint32_t* vma,
+                   std::string* error) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+      *error = "no such file: " + path;
+      return false;
+    }
+    auto chain = akseq::psf::loadChain(std::filesystem::path(path));
+    if (!chain.ok()) {
+      *error = "not a readable PSF: " + path;
+      return false;
+    }
+    auto program = akseq::psf::flatten(chain.value);
+    if (!program.ok()) {
+      *error = "could not flatten the PSF image: " + path;
+      return false;
+    }
+    *image = program.value.image;
+    *vma = program.value.loadVma;
+    return true;
+  }
+
+  static std::string jsonEscapeLocal(const std::string& s) {
+    std::string o;
+    for (unsigned char c : s) {
+      if (c == '"' || c == '\\') {
+        o += '\\';
+        o += static_cast<char>(c);
+      } else if (c < 0x20) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+        o += buf;
+      } else {
+        o += static_cast<char>(c);
+      }
+    }
+    return o;
+  }
+
+  akseq::ui::MainWindow* w_ = nullptr;
+};
+
 }  // namespace akseq::ui
+
+namespace akseq::mcp {
+
+DebugSeam* makeShellDebugSeam(void* mainWindow) {
+  if (mainWindow == nullptr) return nullptr;
+  return new akseq::ui::MainWindow::ShellDebugSeam(static_cast<akseq::ui::MainWindow*>(mainWindow));
+}
+
+}  // namespace akseq::mcp

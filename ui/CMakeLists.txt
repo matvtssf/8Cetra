@@ -68,7 +68,19 @@ add_executable(akseq-qt WIN32
   export_dialog.cpp
   piano_roll_view.h
   piano_roll_view.cpp
+  mcp/akseq_debug_seams.h
+  mcp/akseq_mcp.h
+  mcp/akseq_mcp.cpp
 )
+
+# THE IN-APP MCP SERVER (docs/47). Winsock + std::thread rather than QTcpServer, deliberately: a Qt network
+# class would add a runtime DLL that `tools/package_dist.ps1` does not ship today, and a missing runtime DLL
+# means the user's dist\8Cetra\8Cetra.exe will not start — the failure docs/25 exists for. `start()` is
+# inert unless `--mcp-port N` (or AKSEQ_MCP_PORT) is given, so an ordinary run opens no socket and starts no
+# thread.
+if(WIN32)
+  target_link_libraries(akseq-qt PRIVATE ws2_32)
+endif()
 
 # The project's own WASAPI backend, not a Qt audio class: docs/03 §3.8 keeps the audio thread out of
 # the toolkit's hands. Linked only when the target exists, so a build without the audio backend still

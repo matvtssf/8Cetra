@@ -7,6 +7,8 @@
 #include "shell.h"
 #include "akseq/config/settings.h"
 #include "akseq/loc/loc.h"
+#include "mcp/akseq_debug_seams.h"
+#include "mcp/akseq_mcp.h"
 #include "theme.h"
 
 #include <QApplication>
@@ -15,6 +17,7 @@
 #include <QTimer>
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -106,6 +109,18 @@ int main(int argc, char** argv) {
       QStringLiteral("Write every landed event of a loaded NES song to this path as CSV, then exit."),
       QStringLiteral("path"));
   parser.addOption(nesNotesOption);
+  // THE DEBUG SEAM'S DOOR (docs/47). A loopback MCP server an LLM or a script drives, so a playback defect
+  // can be answered from tool calls instead of guessed at. INERT unless this is given or AKSEQ_MCP_PORT is
+  // set: no socket, no thread, no cost — which is why it can be off by default in a shipped product.
+  //
+  // `0` means the same as absent, deliberately, so a script can pass a port variable that may be empty
+  // without accidentally enabling the server on a well-known port.
+  QCommandLineOption mcpPortOption(
+      QStringLiteral("mcp-port"),
+      QStringLiteral("Serve the akseq-mcp debug seam on 127.0.0.1:<port> (0 or absent = off, or set "
+                     "AKSEQ_MCP_PORT). See docs/47-mcp-and-debugging.md."),
+      QStringLiteral("port"));
+  parser.addOption(mcpPortOption);
   // THE BANK MUST SURVIVE AN EDIT. A reverb-preset change in the Song Info tab rebuilds the Player, and
   // the reported defect was that the imported FF4 bank disappeared when it did. This drives the real
   // handler and prints the bank before and after, so the claim is measured rather than assumed.
@@ -322,6 +337,7 @@ int main(int argc, char** argv) {
                         parser.isSet(QStringLiteral("export-psf")) ||
                         parser.isSet(QStringLiteral("export-psf-dialog")) ||
                         parser.isSet(QStringLiteral("ui-strings")) ||
+                        parser.isSet(mcpPortOption) ||
                         parser.isSet(nesRomOption);
   window.setSuppressModals(checkRun);
 
@@ -818,6 +834,58 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
       quitCleanly(ok ? 0 : 1);
     });
+  }
+
+  // ---- THE MCP DEBUG SEAM, OFF UNLESS ASKED FOR (docs/47) ------------------------------------------
+  //
+  // Started HERE, after the window exists: the server's dispatcher is a QObject on this thread, and every
+  // tool call it serves is marshalled onto this thread by a Qt event. Starting it any earlier would create
+  // the dispatcher before there is anything to dispatch to.
+  //
+  // The port comes from the flag first and the environment second, and `0` means OFF in both — so a script
+  // can pass a variable that happens to be empty without enabling a server on a well-known port. Absent,
+  // this whole block costs one string comparison: `start(0, ...)` returns before WSAStartup.
+  {
+    bool portOk = false;
+    int mcpPort = 0;
+    if (parser.isSet(mcpPortOption)) {
+      mcpPort = parser.value(mcpPortOption).toInt(&portOk);
+      if (!portOk || mcpPort < 0 || mcpPort > 65535) {
+        std::fprintf(stderr, "--mcp-port: expected a port number 0..65535\n");
+        return 1;
+      }
+    } else {
+      // `_dupenv_s` rather than `getenv`: the CRT deprecates the latter (C4996) and this tree holds a
+      // zero-warning bar, not merely a zero-error one.
+      char* envValue = nullptr;
+      std::size_t envSize = 0;
+      if (_dupenv_s(&envValue, &envSize, "AKSEQ_MCP_PORT") == 0 && envValue != nullptr) {
+        const std::string text(envValue);
+        std::free(envValue);
+        if (!text.empty()) {
+          mcpPort = std::atoi(text.c_str());
+          if (mcpPort < 0 || mcpPort > 65535) {
+            std::fprintf(stderr, "AKSEQ_MCP_PORT: expected a port number 0..65535\n");
+            return 1;
+          }
+        }
+      }
+    }
+    if (mcpPort > 0) {
+      // The trace rings are enabled with the server and only with it: an ordinary run must not pay for a
+      // diagnostic nobody asked for.
+      if (akseq::mcp::DebugSeam* seam = akseq::mcp::makeShellDebugSeam(&window); seam != nullptr) {
+        seam->setTraceEnabled(true);
+        if (!akseq::mcp::start(mcpPort, seam)) {
+          // A seam that cannot start must not stop the product from running, so this is a warning with the
+          // reason on stdout and the application carries on.
+          std::fprintf(stderr, "akseq-mcp: failed to start on port %d (see stdout)\n", mcpPort);
+        }
+        // The seam is owned by the server for the life of the process; there is one and it outlives every
+        // job, so it is deliberately not deleted here (the reference implementation's contract too).
+      }
+      QObject::connect(&app, &QCoreApplication::aboutToQuit, [] { akseq::mcp::stop(); });
+    }
   }
 
   return app.exec();

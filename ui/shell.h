@@ -98,6 +98,12 @@ class TransportBar : public QWidget {
   void setLoopRangeTicks(long long startTick, long long endTick, long long lastTick);
   // The sequence's metre, so the bar/beat readout is computed rather than assumed to be 4/4.
   void setMeterInfo(int ticksPerBeat, int numerator);
+  // THE METRE AS THE TRANSPORT IS SHOWING IT, for a snapshot. `ticksPerBeat_` and `numerator_` are this
+  // class's private fields, so a caller with no widget access (the MCP debug seam) asks for the rendered
+  // string rather than reaching for the two numbers. Declared here and DEFINED in shell.cpp because
+  // `QLabel` is only forward-declared in this header — an inline body dereferencing `meter_` would need the
+  // full definition, which is what the compiler said (C2027: use of undefined type 'QLabel').
+  [[nodiscard]] std::string meterText() const;
   // WHICH OF THE 24 HARDWARE CHANNELS ARE SOUNDING, one bit per SPU voice. The transport forwards it to the
   // visualizer; the mask comes from the Player's render, so it reports the VOICES rather than the tracks.
   void setSoundingVoices(std::uint32_t mask);
@@ -269,6 +275,22 @@ class MainWindow : public QMainWindow {
   }
 
   [[nodiscard]] bool hasSong() const { return !seq_.tracks.empty(); }
+  // THE DEBUG SEAM, AS A NESTED CLASS. It reads the sequence, the flattened image, the Playback and the
+  // mute/solo masks — all private, and correctly so. Nesting it is how it gets that access: a nested class
+  // is a member, so the compiler grants it the enclosing class's access without widening the public
+  // surface by a single method. Defined at the bottom of `shell.cpp`, next to the state it reads; the
+  // interface it implements is `akseq::mcp::DebugSeam` (ui/mcp/akseq_debug_seams.h), so the MCP transport
+  // file never sees a widget header (docs/47 §2.4).
+  //
+  // THE NAME IS NOT `DebugSeam`, AND THAT IS LOAD-BEARING. Called `DebugSeam` it shadows the interface of
+  // the same name inside the class's own scope, and the `: public akseq::mcp::DebugSeam` base clause then
+  // resolves to the class BEING DEFINED — which is a compile error at best and a silent loss of the
+  // enclosing class's access at worst. Renamed after that was measured.
+  class ShellDebugSeam;
+  // WHETHER THE MCP TRACE WAS ASKED FOR, kept on the WINDOW because the answer has to outlive the Player:
+  // the server enables tracing when it starts, which is usually BEFORE any song is loaded and therefore
+  // before any Player exists, so the request has to be re-applied by the next `loadSong`.
+  bool mcpTraceRequested_ = false;
   // THE TRANSPORT'S FOUR VERBS, each defined once. The buttons and the keys both call these, which is the
   // only way `Space` and the Play button can be guaranteed to do the same thing — the previous version had
   // the play/pause logic copied into the button handler and again into `keyPressEvent`, and the two had

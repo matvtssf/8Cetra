@@ -377,11 +377,23 @@ class Player {
   // How many records one `peekCues` call may return. A caller polls; it does not drag the whole ring.
   static constexpr std::size_t kCueTraceMaxRead = 4096;
 
-  // Turn recording on and reset the ring. Called on the GUI thread, typically once, when the MCP server is
-  // enabled. Safe to call again (a reload calls it again): the counters reset, so no stale record is served
-  // as if it belonged to the new song. The ring itself is ALLOCATED HERE, once, and only if tracing is
-  // actually asked for — which is what makes `--mcp-port 0` cost nothing but a null pointer.
+  // Turn recording on, allocating the ring on first use. Called on the GUI thread, typically once, when the
+  // MCP server is enabled.
+  //
+  // IDEMPOTENT, AND THAT IS LOAD-BEARING. It must NOT reset the counters when recording is already on,
+  // because a caller's cursor is an absolute sequence number and a reset makes every previously returned
+  // record eligible again — MEASURED as `akseq_cue_log` re-reporting its whole previous window: the second
+  // read at `next_since` returned the first 20 records again, which at a poll boundary reads as "this note
+  // plays twice". A reset is what `resetCueTrace()` is for, and only a new song may ask for one.
   void startCueTrace() {
+    if (!cueTrace_) cueTrace_ = std::make_unique<std::array<CueRecord, kCueTraceCapacity>>();
+    cueTraceOn_.store(true, std::memory_order_release);
+  }
+  // START OVER: drop every record and reset the sequence to zero. For a LOAD, where the old records belong
+  // to a song that is no longer loaded. After this, a caller must also reset its cursor to 0 — which is why
+  // the tool reports `total_recorded` beside `next_since`, so a caller can see that the sequence went
+  // backwards rather than silently reading a stale window.
+  void resetCueTrace() {
     if (!cueTrace_) cueTrace_ = std::make_unique<std::array<CueRecord, kCueTraceCapacity>>();
     cueTraceSeq_.store(0, std::memory_order_relaxed);
     cueTraceOn_.store(true, std::memory_order_release);
@@ -433,7 +445,12 @@ class Player {
 
   static constexpr std::size_t kModTraceCapacity = 8192;
 
+  // Same contract as `startCueTrace`: idempotent, with `resetModTrace` for the load case.
   void startModTrace() {
+    if (!modTrace_) modTrace_ = std::make_unique<std::array<ModRecord, kModTraceCapacity>>();
+    modTraceOn_.store(true, std::memory_order_release);
+  }
+  void resetModTrace() {
     if (!modTrace_) modTrace_ = std::make_unique<std::array<ModRecord, kModTraceCapacity>>();
     modTraceSeq_.store(0, std::memory_order_relaxed);
     modTraceOn_.store(true, std::memory_order_release);
@@ -571,6 +588,55 @@ class Player {
   }
   // Which bank is in use, for a status line: "FF7" or "preview".
   [[nodiscard]] const char* bankName() const noexcept { return bank_ ? "FF7 sample bank" : "preview"; }
+  // THE MODULATION THE RENDER HOLDS FOR A TRACK, in the units the render uses: rates in Hz, depths in
+  // sixteenths of a semitone (vibrato) or of full scale (tremolo). `armed` is what is IN FORCE — a song
+  // whose 0xB4 was followed by 0xB6 reports `vibrato = false`, which is the first question "the vibrato is
+  // wrong" has to answer. Getters rather than the struct itself: `Modulation` is defined deep in the private
+  // section with the reasoning for each field, and exposing the storage type would mean moving that comment
+  // block or duplicating it — so the debug seam reads the six values it reports and nothing more.
+  [[nodiscard]] double vibratoRateHzOf(std::size_t track) const noexcept {
+    if (track >= modulation_.size()) return 0.0;
+    return modulation_[track].vibrato ? modulation_[track].vibratoRateHz : 0.0;
+  }
+  [[nodiscard]] double vibratoDepthOf(std::size_t track) const noexcept {
+    if (track >= modulation_.size()) return 0.0;
+    return modulation_[track].vibrato ? modulation_[track].vibratoDepth : 0.0;
+  }
+  [[nodiscard]] bool vibratoArmedOf(std::size_t track) const noexcept {
+    return track < modulation_.size() && modulation_[track].vibrato;
+  }
+  [[nodiscard]] double tremoloRateHzOf(std::size_t track) const noexcept {
+    if (track >= modulation_.size()) return 0.0;
+    return modulation_[track].tremolo ? modulation_[track].tremoloRateHz : 0.0;
+  }
+  [[nodiscard]] double tremoloDepthOf(std::size_t track) const noexcept {
+    if (track >= modulation_.size()) return 0.0;
+    return modulation_[track].tremolo ? modulation_[track].tremoloDepth : 0.0;
+  }
+  [[nodiscard]] bool tremoloArmedOf(std::size_t track) const noexcept {
+    return track < modulation_.size() && modulation_[track].tremolo;
+  }
+
+  // ---- WHAT A DEBUG SEAM NEEDS AND THE TRANSPORT DOES NOT (docs/47 §3.1 `akseq_snapshot`) -----------
+  //
+  // `akseq_snapshot` reports per-track values the transport never shows: the vibrato a track has ARMED,
+  // the key it last keyed, and the ADSR fields the sequence has edited. Each of these exists as a private
+  // member already; these are read-only doors onto them, so the snapshot cannot invent a second state
+  // model. All three are GUI-thread reads of render-thread-written fields, which is the same contract
+  // every other accessor here has and the same one `liveGainOfTrack` documents.
+
+  // THE KEY THIS TRACK LAST KEYED ON, or -1 when it has not keyed since the song started. The note NAME is
+  // deliberately not computed here: naming a key needs the bank's articulation, so the caller that has the
+  // bank does it.
+  [[nodiscard]] int currentKeyOfTrack(std::size_t track) const noexcept {
+    return track < lastNoteKeyOfTrack_.size() ? lastNoteKeyOfTrack_[track] : -1;
+  }
+  // The ADSR fields in force for a track, or nullptr for a track that does not exist. An ARRAY rather than
+  // eight getters because the sequence edits these one field at a time (0xAD..0xB2) and a caller comparing
+  // two snapshots wants the whole register, not eight round trips.
+  [[nodiscard]] const std::array<std::uint8_t, 8>* adsrOfTrack(std::size_t track) const noexcept {
+    return track < adsrOfTrack_.size() ? &adsrOfTrack_[track] : nullptr;
+  }
 
   // Ask the player to restart from the beginning. Safe to call from the UI thread while the device
   // thread is rendering: the request is honoured by the render thread, so nothing is mutated
@@ -881,6 +947,10 @@ class Player {
   std::vector<bool> nextNoteUseAlternateOfTrack_;
   std::vector<std::uint8_t> alternateReleaseOfTrack_;
   std::vector<std::uint8_t> lastNoteVoiceOfTrack_;
+  // THE KEY EACH TRACK LAST KEYED, -1 while it has not played one. A debug seam reads it
+  // (`currentKeyOfTrack`); the audio path never does, which is why it is a plain vector written on the
+  // note-on path and read only from the GUI thread.
+  std::vector<std::int32_t> lastNoteKeyOfTrack_;
   std::vector<std::int32_t> gainOfTrack_;  // 0..0x3FFF, from Volume/Expression
   std::vector<std::int32_t> panOfTrack_;   // 0..127, 64 = centre
   double bpm_ = 120.0;
