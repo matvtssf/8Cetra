@@ -118,8 +118,22 @@ for f in snaps:
             continue
         lb = DIR + 4 * slot
         loop_field = a[lb + 2] | (a[lb + 3] << 8)
-        loop_off = loop_field - s
-        has_loop = loop_field != s and 0 <= loop_off < len(data)
+        # THE LOOP OFFSET IS MEASURED FROM WHERE THE SAMPLE ACTUALLY STARTS, NOT FROM THE DIRECTORY ENTRY.
+        #
+        # This was `loop_field - s`, and `s` is the DIRECTORY's start address while `data` begins at
+        # `data_start`, which is `s + 9` whenever a delimiter block precedes the sample (line 97 above). So
+        # for those samples the recorded offset was one BRR block too large, and the bank builder -- which
+        # decodes `rom[romAddress ..]`, i.e. from `data_start` -- put the loop 9 bytes (16 PCM samples) too
+        # far in. That shortens the looped body by one block: a buzz, a click at every wrap, and a loop whose
+        # pitch is off by the ratio of the two lengths. The user hears it as "samples are no longer looping
+        # properly".
+        #
+        # MEASURED against the driver's own sample directory in real snapshots
+        # (scratch/ff5/tempo/probe_hw_loop.py), which is authoritative because those two addresses are what
+        # the S-DSP is actually given: of 20 looped rows, 7 were off by exactly +9 and the rest differed for
+        # reasons this line does not address (see the probe's output and docs/44).
+        loop_off = loop_field - data_start
+        has_loop = loop_field > data_start and 0 <= loop_off < len(data)
         rec = samples.get(data)
         if rec is None:
             samples[data] = {"slots": {slot}, "aram": {s}, "songs": 1,
