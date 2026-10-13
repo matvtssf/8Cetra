@@ -1274,9 +1274,28 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // agree about WHICH instruments are right even where their key sets differ -- which is the reassuring
     // half of the two-path split: the disagreement is in a handful of notes, not in the structure.
     //
-    // srcn 35 IS THE SHARPEST OF THE FOUR because it is not "some keys wrong" but "an instrument absent": the
-    // cartridge plays program 35 and this decode never produces a note carrying it. That is a track-assignment
-    // question, not a pitch one, and it is the next thing to chase.
+    // ---- SETTLED SINCE: srcn 35 IS NOT IN THE MUSIC, AND THE DRUM RULE IS CONFIRMED BY COUNTS ----------
+    //
+    // The song can only reach programs {32, 33, 36, 39, 40, 41} from its tracks' starting instruments and
+    // {37, 38} (track 5) and {34} (track 6) from `$EA`. EVERY instrument the cartridge plays maps onto that
+    // list EXCEPT srcn 35 -- and srcn 35 has THREE sampled hits against 20 to 193 for every real instrument.
+    // A ROM that is still running because Mesen restored only the APU state can trigger a sound effect on
+    // whatever sample it likes, and three sporadic hits is what that looks like. So its "missing key 69" is
+    // not a decode defect, and the mismatch is 7 keys in 69 rather than 8 in 70.
+    //
+    // AND THE PERCUSSION RULE IS NOW CONFIRMED BY COUNT rather than by presence -- every one of these sounds
+    // at key 69, ALWAYS, hundreds of samples of it:
+    //
+    //     srcn 37 : 53 hits, all key 69        srcn 41 :  6 hits, all key 69
+    //     srcn 38 : 20 hits, all key 69        srcn 35 :  3 hits, all key 69
+    //
+    // ONE THING REMAINS UNEXPLAINED and is named rather than rounded off: srcn 34 takes FOUR keys,
+    // {53: 9, 60: 10, 64: 10, 69: 37}. It is track 6's OTHER program, so 69 is the drum value and 37 of its
+    // 66 samples sit there -- but 53, 60 and 64 lie inside TRACK 3's range (program 39, keys 35..74), and this
+    // decode gives program 34 a single note opcode at noteIndex 9 and therefore one pitch. Either the register
+    // file is being sampled across a program switch, which is the non-atomicity this trace has shown before,
+    // or program 34 is genuinely played at several pitches and the stream that does it has not been found.
+    // The trace cannot separate those two; a per-voice trace of SRCN and KON with their ticks could.
     //
     //
     // ---- THE LOAD TRANSIENT: DISCARD THE FIRST ~1000 FRAMES OF ANY MESEN TRACE OF A .spc ---------------
