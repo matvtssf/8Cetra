@@ -39,11 +39,26 @@ not say, it is marked [inference].
   (docs/35 §2). One channel is *primed* per frame when a song starts; the request variable
   `music_track` doubles as the state machine: `0` = playing, `|$40` = new-song request, `$80` = ended,
   `$81` = ended and channels silenced [D, `Music_NewSong`/`MusicPlay`].
-* **Authorship:** the ROM credits "**PROGRAMMED BY NASIR**" (Nasir Gebelli, the game's programmer) and
-  the anti-piracy check exists "to prevent you from removing NASIR's name in the credits" [D];
-  Quantam's spec attributes the engine to Toshiaki Imai [Q, docs/38 §1]; GilGalad's rebuild header says
-  "It is unknown who actually wrote the code for this music driver" [D]. Uematsu composed the music
-  (FF2's ROM credits him in text [D]); **who wrote the FF1 driver is undocumented** [U].
+* **Authorship: the driver is attributed to Toshiaki Imai, and it is explicitly NOT one of Hiroshi
+  Nakamura's engines** — the split matters because "Nakamura" is the name attached to the other two
+  (docs/37 §1, docs/38 §1), and FF1 is the odd one out. The evidence:
+  * Quantam's spec calls it *"Toshiaki Imai's Final Fantasy engine"*, against *"the subsequent engines
+    by **Hiroshi Nakamura**"* [Q] — and the FF3 spec repeats the pairing in as many words.
+  * Outside the ROM: the Final Fantasy Wiki says Imai *"designed the sound driver used for the original
+    Final Fantasy"*, and IMDb credits him with the game's sound programming. VGMPF's NES sound-driver
+    list files Nakamura's driver under *"Final Fantasy I & II (**Final Fantasy II only**)"* — the FF1
+    side of that cartridge is explicitly not his. And **VGMdb, whose FF3 product page carries
+    `Music Program: Hiroshi Nakamura` outright (docs/38 §1), records no music programmer at all for
+    FF1** — its Famicom block is just *Music: Nobuo Uematsu* (<https://vgmdb.net/product/163>).
+    [external]
+  * The cart itself names **no sound author**: it credits *"**PROGRAMMED BY NASIR**"* (Nasir Gebelli,
+    the game's programmer), and the anti-piracy check exists *"to prevent you from removing NASIR's
+    name in the credits"* [D]. Uematsu composed the music. GilGalad's rebuild header still says
+    *"It is unknown who actually wrote the code for this music driver"* [D].
+
+  So: **Imai wrote FF1's engine, Nakamura wrote FF2's and FF3's** [Q + external]; the ROM's silence on
+  the sound author is why this rests on those sources rather than on the cart, and that is recorded
+  rather than smoothed into a certainty.
 
 ---
 
@@ -325,6 +340,15 @@ the length-index idea are constant across all three [Q]. FF2 also keeps FF1's sq
 the rewrite [D].
 
 ## 9. Source list
+
+* **Authorship, per game (2026-10-12).** VGMdb product pages: *Final Fantasy III* (NES, 1990)
+  <https://vgmdb.net/product/173> carries **`Music Program: Hiroshi Nakamura`**; *Final Fantasy* (NES,
+  1987) <https://vgmdb.net/product/163> carries **no music programmer** — only *Music: Nobuo Uematsu*.
+  Corroborating FF1's attribution to Imai: the Final Fantasy Wiki (<https://finalfantasy.fandom.com/wiki/Toshiaki_Imai>,
+  "designed the sound driver used for the original Final Fantasy"), IMDb's FF1 full credits, and VGMPF's
+  NES sound-driver list (<https://vgmpf.com/Wiki/index.php?title=Famicom/NES_Sound_Driver_List>), whose
+  Nakamura entry is scoped to *"Final Fantasy I & II (Final Fantasy II only)"*. The same list of sources
+  is recorded in docs/37 §1 (FF2) and docs/38 §1 (FF3); **the three documents must agree**.
 
 * Entroper/FF1Disassembly (= Disch's FF1 NES v1.0 disassembly) —
   https://github.com/Entroper/FF1Disassembly (`Final Fantasy Disassembly/bank_0D.asm` for everything

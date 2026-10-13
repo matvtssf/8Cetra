@@ -26,10 +26,19 @@ it is why a *recording* (not a rip) is the right capture strategy.
 
 ## 1. Driver overview
 
-* Author: **Hiroshi Nakamura** (FF2 and FF3); FF1's engine was Toshiaki Imai's. "Both engines, as
-  well as that of the original Final Fantasy... all show a clear evolution of features and music
-  format over time; Final Fantasy II builds on Final Fantasy, and III then builds on II" [Q].
-  (The driver programmer is credited nowhere; the ROM's own text credits "**MUSIC N.UEMATSU**" [D].)
+* **Author: Hiroshi Nakamura — documented, not inferred.** VGMdb's product page for *Final Fantasy III*
+  carries **`Music Program: Hiroshi Nakamura`** among the Famicom release's credits
+  (<https://vgmdb.net/product/173>; its tabs separate the NES, DS and Pixel Remaster credit blocks, and
+  the NES rows are *Music: Nobuo Uematsu* · *Sound Effect: Hiroyuki Itou, Takashi Tokita, Masanori
+  Hoshino, Toshiyuki Inoue* · **Music Program: Hiroshi Nakamura**). [Q] says the same in words —
+  *"The Final Fantasy III sound engine, like that of Final Fantasy II, was **developed by Hiroshi
+  Nakamura**"* — and then draws the contrast that keeps the three engines straight: *"both engines, as
+  well as that of the original Final Fantasy **developed by Toshiaki Imai**, all show a clear evolution
+  of features and music format over time; Final Fantasy II builds on Final Fantasy, and III then builds
+  on II"* [Q]. So **Nakamura wrote FF2's and FF3's engines; FF1's is Imai's** (docs/36 §1, docs/37 §1) —
+  and the FF1 and FF2 product pages on VGMdb name **no** music programmer at all, so that split is
+  carried by the FF3 credit plus FF2's own in-ROM credit and [Q], not by a blanket attribution.
+  FF3's ROM itself credits no driver programmer — its text credits only "**MUSIC N.UEMATSU**" [D].
 * Five channels, each with its **own event stream**: square 1, square 2, triangle, **noise**, and
   the **kick drum** (DMC pop) [Q]. Pure 2A03 — no expansion audio. The engine is one bank-resident
   unit with entry points `$8000` (init) / `$8003` (update), called once per video frame from the
@@ -512,4 +521,10 @@ vibrato once the emission landed.
   (lengths), `36/8815` (decay durations), `36/8825` (volume product table), `36/85BB`/`36/86DE`
   (envelope loaders), `36/89BF`/`36/899F`/`36/8A00` (bank switching).
 * NESdev wiki APU pages (docs/35 §4) for the hardware laws the driver relies on.
+* **VGMdb product pages**, for the authorship question only: *Final Fantasy III* (NES, 1990)
+  <https://vgmdb.net/product/173> — **`Music Program: Hiroshi Nakamura`**, the documented credit this
+  document's §1 rests on; *Final Fantasy* (NES, 1987) <https://vgmdb.net/product/163> and *Final
+  Fantasy II* <https://vgmdb.net/product/168> — **neither names a music programmer**, which is why the
+  FF2 attribution leans on the ROM's own "PROGRAM ASSIST HIROSHI NAKAMURA" (docs/37 §1) and FF1's on
+  Quantam's spec plus the Final Fantasy Wiki / IMDb (docs/36 §1).
 * Sibling documents: docs/35 (APU baseline), docs/36 (FF1), docs/37 (FF2), docs/39 (conversion).

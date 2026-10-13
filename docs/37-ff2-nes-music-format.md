@@ -8,6 +8,7 @@
 |---|---|---|
 | **Quantam, "Final Fantasy II (NES) Music Format" v1.0** (Justin Olbrantz), https://github.com/TheRealQuantam/RetroDocs (`Final Fantasy II (NES) Music Format.txt`), local copy `scratch/quantam/ff2-nes-music-format.txt` | A reverse-engineering specification of the engine: full command set, both envelope systems, the track table with names and addresses, and the file-offset conversion | **[Q]** |
 | NESdev wiki APU pages | hardware facts only | **[V]** — docs/35 |
+| **VGMdb product pages**, for the authorship question only: *Final Fantasy II* (NES, 1988) https://vgmdb.net/product/168 — *Music Compose: Nobuo Uematsu*, *Sound Design: Masanori Hoshino*, **no music programmer**; *Final Fantasy III* https://vgmdb.net/product/173 — **`Music Program: Hiroshi Nakamura`** | who the credits name as the music programmer, per game | **[external]** — docs/36 §1, docs/38 §1 |
 
 The FF2 engine had **no published disassembly** when this document was written. Its music engine now has
 one here: `tools/dis6502.py` (a 6502 disassembler, validated by reproducing the FF3 annotated listing
@@ -31,9 +32,17 @@ file offset = `addr + $2C010` [Q]. (FF3 distributes instead — docs/38 §1.1.)
   not part of the music engine at all**: FF2's percussion is ad-hoc SFX (plus a small raw-register
   SFX mini-driver at bank `$05`, `$BA00–$BB5E`, running square 2 + noise from 33 scripts), and
   five sound effects ride in the music track table as non-looping tracks [Q + D].
-* In-ROM credits: "**MUSIC COMPOSE NOBUO UEMATSU**", "SOUND DESIGN MASANORI HOSHINO", "PROGRAM
-  ASSIST HIROSHI NAKAMURA" [D]; [Q] attributes the FF2/FF3 engines to Nakamura (and FF1's to
-  Toshiaki Imai) — consistent with the credit but not proven by it [C/V].
+* **Author: Hiroshi Nakamura.** The ROM's own credits name him — "**PROGRAM ASSIST HIROSHI
+  NAKAMURA**", beside "MUSIC COMPOSE NOBUO UEMATSU" and "SOUND DESIGN MASANORI HOSHINO" [D] — and
+  Quantam's spec attributes the engine to him outright, contrasting it with *"Toshiaki Imai's Final
+  Fantasy engine"* [Q]. VGMPF's NES sound-driver list also files his driver for FF2 [external].
+  **Note that VGMdb's FF2 product page does not**: <https://vgmdb.net/product/168> lists *Music Compose:
+  Nobuo Uematsu* and *Sound Design: Masanori Hoshino* and **no music programmer**, where its FF3 page
+  (docs/38 §8) carries *Music Program: Hiroshi Nakamura* outright. So FF2's attribution rests on the
+  cart's own credit plus [Q], and the only step still on [Q] is from "credited as *program assist*" to
+  "wrote the engine" — the ROM does not label him the music programmer [C/V].
+
+  Taken together: **FF2 and FF3 are Nakamura's engines and FF1's is Imai's** (docs/36 §1, docs/38 §1).
 * 31 track numbers (`$00`–`$1E`); track 0 is Silence (an empty header, no end-of-track command) and
   **the Main Theme occupies three track numbers** (`4`, `5`, `6`, same data) [Q].
 * A feature neither neighbour has: when a **non-looping track** (a fanfare) interrupts a looping
