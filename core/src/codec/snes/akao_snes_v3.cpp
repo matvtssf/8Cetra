@@ -1261,6 +1261,24 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // WHICH PATH it measured, and the next measurement is the ROM path across all songs with the transient
     // below discarded.
     //
+    // ---- THAT MEASUREMENT, DONE: 6 OF 10 INSTRUMENTS EXACT, 8 KEYS IN 70 MISSING ----------------------
+    //
+    // Cartridge from frame > 1000 (transient discarded), our keys from the ROM PATH, "104 Hurry! Hurry!":
+    //
+    //     srcn 33, 36, 37, 38, 39, 41 : NO cartridge key missing      <- exact
+    //     srcn 40 : missing 76                                        srcn 32 : missing 50, 52, 57
+    //     srcn 34 : missing 53, 60, 64                                srcn 35 : missing 69, and this
+    //                                                                      decode has no program 35 at all
+    //
+    // 8 of 70 keys = 11 per cent. The same six instruments are exact on the snapshot path, so the two paths
+    // agree about WHICH instruments are right even where their key sets differ -- which is the reassuring
+    // half of the two-path split: the disagreement is in a handful of notes, not in the structure.
+    //
+    // srcn 35 IS THE SHARPEST OF THE FOUR because it is not "some keys wrong" but "an instrument absent": the
+    // cartridge plays program 35 and this decode never produces a note carrying it. That is a track-assignment
+    // question, not a pitch one, and it is the next thing to chase.
+    //
+    //
     // ---- THE LOAD TRANSIENT: DISCARD THE FIRST ~1000 FRAMES OF ANY MESEN TRACE OF A .spc ---------------
     //
     // Mesen 2 loads a .spc's APU STATE -- ARAM, the DSP registers, the SPC700's registers -- and leaves the
