@@ -1620,6 +1620,21 @@ std::string handleRpcDocument(const std::string& body) {
       std::string(def->name).rfind("akseq_digest", 0) == 0) {
     job->timeoutMs = kAnalysisTimeoutMs;
   }
+  // WITHOUT A RUNNING SERVER, RUN THE JOB HERE. This is the in-process test path (see
+  // `handleRpcForTest`): there is no dispatcher because `start()` was never called, and the caller IS the
+  // GUI thread — which is the thread the dispatcher would have marshalled to, so running it directly is the
+  // same execution, minus the hop. With a server running, the normal queue-and-wait path is used.
+  if (g_dispatcher == nullptr) {
+    runJob(*job);
+    g_jobs.fetch_add(1);
+    if (!job->ok) {
+      std::string payload = "{\"error\":\"";
+      jsonEscape(payload, job->error);
+      payload += "\"}";
+      return rpcResult(idRaw, toolContent(payload, true));
+    }
+    return rpcResult(idRaw, toolContent(job->body.empty() ? "{}" : job->body, false));
+  }
   const bool answered = submitAndWait(job);
   if (!answered) {
     std::string payload = "{\"error\":\"";
@@ -1908,6 +1923,8 @@ int statusJson(char* buf, int cap) {
 // GUI thread (or must have pumped the event loop); the gate uses it from the application itself, and the
 // socket-based probe covers the framed path.
 std::string handleRpcForTest(const std::string& requestBody) { return handleRpcDocument(requestBody); }
+
+void attachSeamForTest(DebugSeam* seam) { g_seam = seam; }
 
 int toolCount() { return static_cast<int>(toolCountAll()); }
 

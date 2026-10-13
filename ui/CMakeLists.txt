@@ -15,69 +15,22 @@ message(STATUS "akseq-ui: Qt ${Qt6_VERSION} at ${Qt6_DIR}")
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
+# THE SHELL'S SOURCES LIVE IN THE TOP-LEVEL CMakeLists.txt, because `tests/` is configured BEFORE this
+# directory and the MCP gate there needs the same list. See the comment above `AKSEQ_UI_SOURCES` at the root.
+if(NOT DEFINED AKSEQ_UI_SOURCES)
+  message(FATAL_ERROR "akseq-ui: AKSEQ_UI_SOURCES is not defined; the root CMakeLists.txt must set it "
+                      "before add_subdirectory(ui)")
+endif()
+
 add_executable(akseq-qt WIN32
   main.cpp
-  theme.h
-  theme.cpp
-  icons.h
-  icons.cpp
-  shell.h
-  shell.cpp
-  playback.h
-  playback.cpp
-  arrangement_view.h
-  arrangement_view.cpp
-  effect_lanes_view.h
-  effect_lanes_view.cpp
-  effect_rack_view.h
-  effect_rack_view.cpp
-  playhead_overlay.h
-  playhead_overlay.cpp
-  timeline_scale.h
-  envelope_pane.h
-  envelope_pane.cpp
-  instrument_panel.h
-  instrument_panel.cpp
-  io_dialogs.h
-  io_dialogs.cpp
-  keyboard_pane.h
-  keyboard_pane.cpp
-  knob.h
-  knob.cpp
-  mml_view.h
-  mml_view.cpp
-  modulation_dialog.h
-  modulation_dialog.cpp
-  sample_view_pane.h
-  sample_view_pane.cpp
-  song_panel.h
-  song_panel.cpp
-  song_list_dialog.h
-  song_list_dialog.cpp
-  driver_change_dialog.h
-  driver_change_dialog.cpp
-  new_song_dialog.h
-  new_song_dialog.cpp
-  insert_dialogs.h
-  insert_dialogs.cpp
-  reverb_dialog.h
-  reverb_dialog.cpp
-  aram_pane.h
-  aram_pane.cpp
-  export_dialog.h
-  export_dialog.cpp
-  piano_roll_view.h
-  piano_roll_view.cpp
-  mcp/akseq_debug_seams.h
-  mcp/akseq_mcp.h
-  mcp/akseq_mcp.cpp
+  ${AKSEQ_UI_SOURCES}
 )
 
 # THE IN-APP MCP SERVER (docs/47). Winsock + std::thread rather than QTcpServer, deliberately: a Qt network
 # class would add a runtime DLL that `tools/package_dist.ps1` does not ship today, and a missing runtime DLL
 # means the user's dist\8Cetra\8Cetra.exe will not start — the failure docs/25 exists for. `start()` is
-# inert unless `--mcp-port N` (or AKSEQ_MCP_PORT) is given, so an ordinary run opens no socket and starts no
-# thread.
+# inert unless `--mcp-port N` (or AKSEQ_MCP_PORT) is given, so an ordinary run opens no socket and no thread.
 if(WIN32)
   target_link_libraries(akseq-qt PRIVATE ws2_32)
 endif()
@@ -88,7 +41,6 @@ endif()
 if(TARGET akseq_audio)
   target_link_libraries(akseq-qt PRIVATE akseq_audio)
   target_compile_definitions(akseq-qt PRIVATE AKSEQ_HAS_AUDIO=1)
-  message(STATUS "akseq-ui: Qt shell will play audio through akseq_audio")
 else()
   message(STATUS "akseq-ui: no audio backend; the Qt shell runs silent")
 endif()

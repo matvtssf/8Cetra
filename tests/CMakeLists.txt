@@ -311,6 +311,54 @@ add_test(NAME settings COMMAND settings)
 # See tests/signal_audit.cmake for the measurements and the reasoning.
 include(signal_audit.cmake)
 
+# THE MCP TRANSPORT GATE (docs/47 §6 phase 1 item 1). It drives the REAL dispatch path in process — the only
+# way to reach the dispatcher on the GUI thread without a second process — round-trips
+# initialize/tools/list/akseq_status, drives load -> play -> pause -> seek -> stop and asserts the transport
+# ADVANCED, and asserts the server is inert without the flag.
+#
+# IT BUILDS THE REAL SHELL, from `AKSEQ_UI_SOURCES` rather than a copy of the file list, because the seam
+# reads the real MainWindow's sequence, Playback and masks: a gate against a stub would test the transport
+# and nothing about the application, which is the failure docs/47 §2.4 exists to avoid. One list, two
+# consumers, so the gate cannot come to build a different shell than the one that ships.
+#
+# IT NEEDS Qt AND IT NEEDS A FIXTURE, and both are handled honestly rather than by weakening the check:
+# without Qt the gate is not built at all, and without the fixture it exits 3, which ctest reports as SKIP —
+# a skipped gate is never a passing gate (docs/04 §4.5).
+#
+# THE SOCKET HALF IS NOT HERE. `tools/akseq_mcp_probe.py` drives a real client over a real port (readiness
+# line, HTTP framing, inertness by an actual connect) and is run by `tools/akseq_mcp_probe.ps1`. A ctest case
+# that opened a port would depend on a free port and could collide with a developer's running app, which is
+# the flakiness this project has been bitten by.
+find_package(Qt6 QUIET COMPONENTS Core Gui Widgets)
+if(Qt6_FOUND AND DEFINED AKSEQ_UI_SOURCES_ABS)
+  add_executable(gate_mcp_transport gate_mcp_transport.cpp ${AKSEQ_UI_SOURCES_ABS})
+  # AUTOMOC FOR THIS TARGET, and it is required rather than tidy: the shell's classes declare Q_OBJECT, and
+  # the generated `metaObject`/`qt_metacall`/signal bodies exist only if something runs moc. `ui/CMakeLists.txt`
+  # turns AUTOMOC on for its own directory, which does NOT reach this target in a sibling directory — MEASURED
+  # as 129 unresolved externals (`QMetaObject`, `qt_metacall`, `noteStartMoved`, ...). Set on the TARGET so it
+  # cannot leak into the other test targets.
+  set_target_properties(gate_mcp_transport PROPERTIES AUTOMOC ON)
+  target_include_directories(gate_mcp_transport PRIVATE ${CMAKE_SOURCE_DIR}/ui)
+  target_link_libraries(gate_mcp_transport PRIVATE akseq_core Qt6::Core Qt6::Gui Qt6::Widgets)
+  if(WIN32)
+    target_link_libraries(gate_mcp_transport PRIVATE ws2_32)
+  endif()
+  if(TARGET akseq_audio)
+    target_link_libraries(gate_mcp_transport PRIVATE akseq_audio)
+    target_compile_definitions(gate_mcp_transport PRIVATE AKSEQ_HAS_AUDIO=1)
+  endif()
+  if(MSVC)
+    target_compile_options(gate_mcp_transport PRIVATE /W4 /permissive- /utf-8)
+  else()
+    target_compile_options(gate_mcp_transport PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME gate_mcp_transport
+           COMMAND gate_mcp_transport "${AKSEQ_FIXTURE_DIR}/101 The Prelude.minipsf")
+  set_tests_properties(gate_mcp_transport PROPERTIES SKIP_RETURN_CODE 3)
+else()
+  message(STATUS "gate_mcp_transport: skipped (Qt or the shell's source list is unavailable)")
+endif()
+
 # Gate G2 (docs/04 4.2): decode -> re-encode must be byte-identical for every song. Needs the
 # user-supplied fixtures, so it exits 3 when they are absent and CTest reports SKIP. A skipped
 # gate is never a passing gate (docs/04 4.5).

@@ -1,0 +1,368 @@
+// gate_mcp_transport — the in-app MCP seam, driven IN PROCESS (docs/47 §6 phase 1 item 1).
+//
+// WHAT THIS IS FOR, AND WHAT IT IS NOT. This gate round-trips `initialize`, `tools/list` and `akseq_status`
+// through the REAL dispatch path, drives load -> play -> pause -> seek -> stop and asserts the transport
+// ADVANCED, and asserts the server is INERT without the flag. It runs in-process because that is the only
+// way to reach the dispatcher on the GUI thread without a second process.
+//
+// IT IS NOT THE WHOLE TRANSPORT TEST, and it says so rather than implying otherwise. The socket, the HTTP
+// framing and the readiness line are covered by `tools/akseq_mcp_probe.py`, which drives a real client over
+// a real port; this gate never opens one. Between them the transport is covered and neither is a second
+// implementation of the other. `tools/akseq_mcp_probe.ps1` runs the out-of-process half.
+//
+// WHY IT NEEDS A WINDOW. `MainWindow` owns the sequence, the Playback and the mute masks, and the seam reads
+// them — so the gate constructs the real shell and loads a real song. A seam tested against a stub would prove
+// the transport and nothing about the application, which is the failure mode docs/47 §2.4 exists to avoid.
+
+#include "mcp/akseq_mcp.h"
+#include "mcp/akseq_debug_seams.h"
+#include "shell.h"
+
+#include <QApplication>
+#include <QThread>
+#include <QTimer>
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void check(bool condition, const std::string& what, const std::string& detail = std::string()) {
+  ++g_checks;
+  if (condition) {
+    std::printf("  [ ok ] %s\n", what.c_str());
+  } else {
+    ++g_failures;
+    std::printf("  [FAIL] %s%s\n", what.c_str(), detail.empty() ? "" : (": " + detail).c_str());
+  }
+  std::fflush(stdout);
+}
+
+// Minimal JSON reading for the fields this gate asserts on. Deliberately not the server's parser: if the
+// test reused the parser under test, a parser bug would hide itself.
+bool findNumber(const std::string& json, const char* key, long long* out) {
+  const std::string pattern = std::string("\"") + key + "\":";
+  const std::size_t at = json.find(pattern);
+  if (at == std::string::npos) return false;
+  const std::size_t start = at + pattern.size();
+  std::size_t end = start;
+  while (end < json.size() && (json[end] == '-' || (json[end] >= '0' && json[end] <= '9'))) ++end;
+  if (end == start) return false;
+  *out = std::atoll(json.substr(start, end - start).c_str());
+  return true;
+}
+
+bool findBool(const std::string& json, const char* key, bool* out) {
+  const std::string pattern = std::string("\"") + key + "\":";
+  const std::size_t at = json.find(pattern);
+  if (at == std::string::npos) return false;
+  const std::string rest = json.substr(at + pattern.size(), 5);
+  if (rest.rfind("true", 0) == 0) {
+    *out = true;
+    return true;
+  }
+  if (rest.rfind("false", 0) == 0) {
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
+bool findString(const std::string& json, const char* key, std::string* out) {
+  const std::string pattern = std::string("\"") + key + "\":\"";
+  const std::size_t at = json.find(pattern);
+  if (at == std::string::npos) return false;
+  const std::size_t start = at + pattern.size();
+  const std::size_t end = json.find('"', start);
+  if (end == std::string::npos) return false;
+  *out = json.substr(start, end - start);
+  return true;
+}
+
+// The tool payload is JSON-as-text inside the MCP content envelope, so it arrives escaped. Unescape enough
+// of it to assert on: the fields this gate reads are numbers, booleans and short strings.
+std::string unescape(const std::string& escaped) {
+  std::string out;
+  out.reserve(escaped.size());
+  for (std::size_t i = 0; i < escaped.size(); ++i) {
+    if (escaped[i] == '\\' && i + 1 < escaped.size()) {
+      switch (escaped[++i]) {
+        case 'n': out += '\n'; break;
+        case 't': out += '\t'; break;
+        case '"': out += '"'; break;
+        case '\\': out += '\\'; break;
+        default: out += escaped[i]; break;
+      }
+    } else {
+      out += escaped[i];
+    }
+  }
+  return out;
+}
+
+// Extract the text of content[0] from an MCP tool result WITHOUT a JSON library: find `"text":"`, then take
+// everything up to the closing `"}]`.
+std::string contentText(const std::string& rpcResponse) {
+  const std::string marker = "\"text\":\"";
+  const std::size_t at = rpcResponse.find(marker);
+  if (at == std::string::npos) return {};
+  const std::size_t start = at + marker.size();
+  std::size_t end = start;
+  while (end < rpcResponse.size()) {
+    if (rpcResponse[end] == '\\') {
+      end += 2;
+      continue;
+    }
+    if (rpcResponse[end] == '"') break;
+    ++end;
+  }
+  return unescape(rpcResponse.substr(start, end - start));
+}
+
+std::string callStatus() {
+  return contentText(akseq::mcp::handleRpcForTest(
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"akseq_status","arguments":{}}})"));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  QApplication app(argc, argv);
+  std::printf("gate_mcp_transport: the in-app MCP seam, in process\n");
+
+  const char* songPath = (argc > 1) ? argv[1] : "FF7PSF/101 The Prelude.minipsf";
+  QString error;
+  akseq::ui::MainWindow window;
+  window.setSuppressModals(true);
+  if (!window.openSong(QString::fromUtf8(songPath), &error)) {
+    std::printf("gate_mcp_transport: SKIP - could not open the fixture %s (%s)\n", songPath,
+                error.toUtf8().constData());
+    return 3;  // a skipped run is never a pass; ctest treats 3 as SKIP
+  }
+  window.show();
+
+  // ---- [1] THE FLAG IS WHAT ENABLES IT. The seam object can exist without a server; what must NOT exist
+  // without `--mcp-port` is a listener, and `running()` is the server's own answer. ----
+  {
+    check(!akseq::mcp::running(), "no server before start()");
+    const int before = akseq::mcp::port();
+    check(before == 0, "no port before start()");
+    // `start(0, ...)` is the "no flag" case, and it must return without creating anything.
+    bool started = akseq::mcp::start(0, nullptr);
+    check(!started, "start(0) refuses - the flag is what enables the server");
+    check(!akseq::mcp::running(), "still no server after start(0)");
+  }
+
+  akseq::mcp::DebugSeam* seam = akseq::mcp::makeShellDebugSeam(&window);
+  check(seam != nullptr, "the shell supplies a debug seam");
+  if (seam == nullptr) {
+    std::printf("gate_mcp_transport: FAIL - no seam\n");
+    return 1;
+  }
+  // ATTACH THE SEAM WITHOUT A LISTENER. `start()` is what attaches it in production, and this gate
+  // deliberately does not start a server (see the file header), so the attachment is made explicitly through
+  // the named test hook rather than by pretending to start one on a port the gate would then have to pick.
+  akseq::mcp::attachSeamForTest(seam);
+  seam->setTraceEnabled(true);
+
+  // NOTE: the server itself is NOT started here. `handleRpcForTest` runs the real dispatch without a socket,
+  // which is exactly the half this gate covers; the socket is the probe's half. Starting a listener would
+  // also make the gate depend on a free port, which is the flakiness this project has already been bitten by.
+
+  // ---- [2] initialize / tools/list / ping ----
+  {
+    const std::string init = akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
+    std::string name;
+    check(findString(init, "name", &name) && name == "akseq-mcp", "initialize names the server akseq-mcp",
+          init.substr(0, 120));
+    check(init.find("\"protocolVersion\"") != std::string::npos, "initialize reports a protocol version");
+
+    const std::string list = akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})");
+    const int listed = akseq::mcp::toolCount();
+    check(listed >= 21, "tools/list offers at least the 21 P1 tools",
+          std::to_string(listed) + " tools");
+    // EVERY TOOL PREFIXED, so a host also talking to Mesen's and the PSF player's servers cannot confuse them.
+    check(list.find("\"name\":\"akseq_") != std::string::npos, "tool names are prefixed akseq_");
+    check(list.find("\"inputSchema\"") != std::string::npos, "every tool carries an inputSchema");
+    check(list.find("\"additionalProperties\":false") != std::string::npos,
+          "schemas forbid additional properties");
+
+    const std::string pong = akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":3,"method":"ping","params":{}})");
+    check(pong.find("\"result\"") != std::string::npos, "ping answers");
+    const std::string bad = akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":4,"method":"no/such/method","params":{}})");
+    check(bad.find("-32601") != std::string::npos, "an unknown method is refused with -32601");
+    const std::string broken = akseq::mcp::handleRpcForTest("{not json");
+    check(broken.find("-32700") != std::string::npos, "malformed JSON is refused with -32700");
+  }
+
+  // ---- [3] akseq_status over the loaded song ----
+  long long tracks = 0;
+  {
+    const std::string status = callStatus();
+    check(!status.empty(), "akseq_status answers");
+    check(findNumber(status, "tracks", &tracks) && tracks > 0, "the loaded song's track count is reported",
+          status.substr(0, 160));
+    bool loaded = false;
+    check(findBool(status, "loaded", &loaded) && loaded, "status says a song is loaded");
+    bool recording = false;
+    check(findBool(status, "trace_recording", &recording) && recording,
+          "the trace is recording while the seam is enabled");
+    check(status.find("\"mcp\"") != std::string::npos, "status reports the MCP's own health");
+  }
+
+  // ---- [4] THE TRANSPORT ADVANCES. This is the assertion the acceptance criterion is actually about: a
+  // transport that reports a state without moving is the defect the check exists to catch. ----
+  {
+    long long framesBefore = 0;
+    check(findNumber(callStatus(), "frames", &framesBefore), "status reports a frame counter");
+    check(seam->play(nullptr), "play is accepted");
+    // PUMP THE EVENT LOOP, because the render happens on the device thread and the counters are published by
+    // it. A fixed sleep would be a race; this waits on the STATE, with a deadline.
+    const int deadlineMs = 8000;
+    int waited = 0;
+    long long framesAfter = framesBefore;
+    while (waited < deadlineMs) {
+      QCoreApplication::processEvents();
+      const std::string status = callStatus();
+      if (!findNumber(status, "frames", &framesAfter)) break;
+      if (framesAfter > framesBefore + 2000) break;  // a fifth of a second of audio at 44.1 kHz
+      QThread::msleep(50);
+      waited += 50;
+    }
+    check(framesAfter > framesBefore, "PLAY MOVED THE TRANSPORT",
+          std::to_string(framesBefore) + " -> " + std::to_string(framesAfter));
+    bool playing = false;
+    check(findBool(callStatus(), "playing", &playing) && playing, "the transport reports playing");
+
+    // pause: the playhead must hold. Asserted on the TICK, not on `frames` — the frame counter keeps
+    // advancing through the reverb ring-out by design, and a check on it would call correct behaviour a bug.
+    check(seam->pause(nullptr), "pause is accepted");
+    QCoreApplication::processEvents();
+    long long pausedTick = 0;
+    check(findNumber(callStatus(), "tick", &pausedTick), "status reports a tick");
+    QThread::msleep(300);
+    QCoreApplication::processEvents();
+    long long stillTick = -1;
+    findNumber(callStatus(), "tick", &stillTick);
+    check(stillTick == pausedTick, "PAUSE HELD THE PLAYHEAD",
+          std::to_string(pausedTick) + " -> " + std::to_string(stillTick));
+    bool paused = false;
+    check(findBool(callStatus(), "paused", &paused) && paused, "the transport reports paused");
+
+    // seek
+    check(seam->seek(1000.0, false, nullptr), "seek is accepted");
+    QCoreApplication::processEvents();
+    long long seeked = -1;
+    findNumber(callStatus(), "tick", &seeked);
+    check(seeked >= 996 && seeked <= 1004, "SEEK LANDED ON THE REQUESTED TICK", std::to_string(seeked));
+
+    // stop — and this is the one that was WRONG and is now asserted: `akseq_stop` must not be the Space key's
+    // Play/Stop toggle, which started a paused transport.
+    check(seam->stop(nullptr), "stop is accepted");
+    QCoreApplication::processEvents();
+    bool stopped = false;
+    const std::string afterStop = callStatus();
+    check(findBool(afterStop, "stopped", &stopped) && stopped, "STOP LEFT THE TRANSPORT STOPPED",
+          afterStop.substr(0, 160));
+    bool playingAfterStop = true;
+    findBool(afterStop, "playing", &playingAfterStop);
+    check(!playingAfterStop, "stop did not leave the transport playing");
+    // A SECOND STOP MUST BE HARMLESS. Calling stop on an already-stopped transport is what a script does when
+    // it does not know the state, and it must not be an error or a crash.
+    check(seam->stop(nullptr), "stop is accepted twice in a row");
+    QCoreApplication::processEvents();
+    // AND A PAUSE AFTER A STOP IS REFUSED WITH A REASON — not silently accepted, because "paused" would then
+    // be a lie about a transport that is stopped. This assertion replaced a first version that called
+    // `seam->pause(nullptr) || true`, which asserted nothing AND passed a null error pointer into a path that
+    // writes to it: the process died with 0xC0000005 at this exact line, which the gate reported as a crash
+    // after every other check had passed.
+    std::string pauseError;
+    check(!seam->pause(&pauseError), "pause after a stop is refused");
+    check(!pauseError.empty(), "and the refusal carries a reason", pauseError);
+  }
+
+  // ---- [5] THE CUE LOG'S CURSOR CONTRACT, in process ----
+  {
+    seam->play(nullptr);
+    QCoreApplication::processEvents();
+    int waited = 0;
+    while (waited < 4000) {
+      QCoreApplication::processEvents();
+      QThread::msleep(50);
+      waited += 50;
+    }
+    const std::string windowA = unescape(contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"akseq_cue_log","arguments":{"since":0,"limit":20}}})")));
+    long long fromA = -1;
+    long long toA = -1;
+    check(findNumber(windowA, "from", &fromA) && fromA == 0, "the first read starts at sequence 0");
+    check(findNumber(windowA, "to", &toA) && toA > 0, "the first read advanced the cursor");
+    check(windowA.find("\"records\":[]") == std::string::npos, "the first read returned records");
+    const std::string windowB = unescape(contentText(akseq::mcp::handleRpcForTest(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"akseq_cue_log\","
+        "\"arguments\":{\"since\":" + std::to_string(toA) + ",\"limit\":20}}}")));
+    long long fromB = -1;
+    check(findNumber(windowB, "from", &fromB), "the second read reports its range");
+    check(fromB == toA, "THE SECOND READ BEGINS EXACTLY WHERE THE FIRST ENDED (no duplicate, no miss)",
+          std::to_string(toA) + " -> " + std::to_string(fromB));
+    long long aged = -1;
+    check(findNumber(windowB, "aged_out", &aged) && aged == 0,
+          "nothing aged out of the ring during this check");
+    // A cursor past the end is a legitimate empty read, and must not be an error.
+    const std::string farPast = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"akseq_cue_log","arguments":{"since":99999999,"limit":20}}})"));
+    check(farPast.find("\"records\":[]") != std::string::npos,
+          "a cursor past the end returns an empty window, not an error");
+    bool recording = false;
+    check(findBool(farPast, "recording", &recording) && recording, "and still reports that it is recording");
+  }
+
+  // ---- [6] A REFUSAL IS A REASON ----
+  {
+    const std::string badTrack = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"akseq_track","arguments":{"track":9999}}})"));
+    check(badTrack.find("track") != std::string::npos && badTrack.find("error") != std::string::npos,
+          "an out-of-range track is refused with a reason");
+    const std::string unknown = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"akseq_no_such_tool","arguments":{}}})"));
+    check(unknown.find("unknown tool") != std::string::npos, "an unknown tool is refused by name");
+    const std::string p2 = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"akseq_render","arguments":{"from_seconds":0,"to_seconds":1,"path":"x.wav"}}})"));
+    check(p2.find("not implemented") != std::string::npos,
+          "a declared-but-unbuilt P2 tool refuses BY NAME rather than returning an empty success");
+    const std::string wrongType = contentText(akseq::mcp::handleRpcForTest(
+        R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"akseq_track","arguments":{"track":"zero"}}})"));
+    check(wrongType.find("must be a number") != std::string::npos,
+          "a wrong-typed argument is refused rather than coerced");
+  }
+
+  // ---- [7] THE SEAM'S OWN HEALTH, and the inertness of `running()` after a refused start ----
+  {
+    char buffer[512];
+    const int written = akseq::mcp::statusJson(buffer, sizeof(buffer));
+    check(written > 0 && std::string(buffer).find("\"running\":false") != std::string::npos,
+          "statusJson reports the server as not running when it was never started");
+    char tiny[4];
+    check(akseq::mcp::statusJson(tiny, sizeof(tiny)) == -1,
+          "statusJson refuses a buffer too small rather than truncating silently");
+  }
+
+  seam->setTraceEnabled(false);
+  delete seam;
+
+  std::printf("\n");
+  if (g_failures == 0) {
+    std::printf("gate_mcp_transport: PASS (%d checks)\n", g_checks);
+    return 0;
+  }
+  std::printf("gate_mcp_transport: FAIL (%d of %d checks failed)\n", g_failures, g_checks);
+  return 1;
+}

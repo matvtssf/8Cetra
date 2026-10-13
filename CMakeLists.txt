@@ -60,9 +60,93 @@ if(NOT IS_ABSOLUTE "${AKSEQ_FIXTURE_DIR}")
   get_filename_component(AKSEQ_FIXTURE_DIR "${CMAKE_SOURCE_DIR}/${AKSEQ_FIXTURE_DIR}" ABSOLUTE)
 endif()
 
+# THE QT SHELL'S SOURCES, DECLARED HERE RATHER THAN IN ui/CMakeLists.txt, because TWO targets need them and
+# they live in two different subdirectories:
+#
+#   * `akseq-qt` — the product, in ui/ (plus its own main.cpp);
+#   * `tests/gate_mcp_transport` — the in-process MCP gate, which drives the REAL MainWindow, because the MCP
+#     seam reads that class's sequence, Playback and masks. A gate against a stub would test the transport and
+#     nothing about the application, which is the failure docs/47 §2.4 exists to avoid.
+#
+# The list cannot live in `ui/CMakeLists.txt`: `add_subdirectory(tests)` runs BEFORE `add_subdirectory(ui)`
+# below, so a variable set there does not exist yet when `tests/` is configured — MEASURED as
+# "No SOURCES given to target: gate_mcp_transport", an add_executable with an empty list. Declared at the top
+# level, both subdirectories see it, and ONE list means the gate cannot come to build a different shell than
+# the one that ships.
+set(AKSEQ_UI_SOURCES
+  theme.h
+  theme.cpp
+  icons.h
+  icons.cpp
+  shell.h
+  shell.cpp
+  playback.h
+  playback.cpp
+  arrangement_view.h
+  arrangement_view.cpp
+  effect_lanes_view.h
+  effect_lanes_view.cpp
+  effect_rack_view.h
+  effect_rack_view.cpp
+  playhead_overlay.h
+  playhead_overlay.cpp
+  timeline_scale.h
+  envelope_pane.h
+  envelope_pane.cpp
+  instrument_panel.h
+  instrument_panel.cpp
+  io_dialogs.h
+  io_dialogs.cpp
+  keyboard_pane.h
+  keyboard_pane.cpp
+  knob.h
+  knob.cpp
+  mml_view.h
+  mml_view.cpp
+  modulation_dialog.h
+  modulation_dialog.cpp
+  sample_view_pane.h
+  sample_view_pane.cpp
+  song_panel.h
+  song_panel.cpp
+  song_list_dialog.h
+  song_list_dialog.cpp
+  driver_change_dialog.h
+  driver_change_dialog.cpp
+  new_song_dialog.h
+  new_song_dialog.cpp
+  insert_dialogs.h
+  insert_dialogs.cpp
+  reverb_dialog.h
+  reverb_dialog.cpp
+  aram_pane.h
+  aram_pane.cpp
+  export_dialog.h
+  export_dialog.cpp
+  piano_roll_view.h
+  piano_roll_view.cpp
+  # THE IN-APP MCP SERVER (docs/47): the transport and the one seams header.
+  mcp/akseq_debug_seams.h
+  mcp/akseq_mcp.h
+  mcp/akseq_mcp.cpp)
+# These paths are relative to THIS file, and `tests/` is a different directory — so they are re-based for the
+# test target below rather than silently resolving against the wrong directory.
+set(AKSEQ_UI_SOURCES_ABS "")
+foreach(_ui_source IN LISTS AKSEQ_UI_SOURCES)
+  list(APPEND AKSEQ_UI_SOURCES_ABS "${CMAKE_SOURCE_DIR}/ui/${_ui_source}")
+endforeach()
+
 add_subdirectory(core)
 add_subdirectory(tools)
-add_subdirectory(tests)
+# `tests` IS ADDED LAST, AFTER THE AUDIO BACKEND AND THE UI, AND THAT ORDER IS LOAD-BEARING.
+#
+# `tests/CMakeLists.txt` now builds `gate_mcp_transport`, which needs two things that exist only in later
+# subdirectories: the shell's sources (`AKSEQ_UI_SOURCES`, set at the top of this file) and `akseq_audio`,
+# which the Qt shell links `if(TARGET akseq_audio)`. Configured before them, the gate linked WITHOUT the audio
+# backend and failed with one unresolved external (`akseq::audio::createAudioOutput`) — the same class of
+# silent-divergence the audio-backend comment below records, caught this time by the linker rather than by a
+# user hearing nothing. Every other test target is unaffected by the move, because none of them depends on a
+# target defined later.
 
 # THE WINDOWS SHELL IS RETIRED (docs/17-qt-migration-plan.md phase Q7).
 #
@@ -105,6 +189,10 @@ endif()
 if(WIN32 AND NOT AKSEQ_NO_CHIP)
   add_subdirectory(ui)
 endif()
+
+# THE TEST SUITE, LAST: see the ordering note above `add_subdirectory(core)`. It needs the audio backend and
+# the shell to exist, because `gate_mcp_transport` drives the real application.
+add_subdirectory(tests)
 
 # ---------------------------------------------------------------------------
 # Acceptance gates (docs/04-verification-and-testing.md).

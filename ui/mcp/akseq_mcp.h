@@ -61,13 +61,26 @@ int statusJson(char* buf, int cap);
 
 // The one test hook. `handleRpcForTest` runs one JSON-RPC request through the REAL dispatch path and
 // returns the response body, WITHOUT a socket, so a check can exercise `initialize`, `tools/list`,
-// `tools/call` and the error cases in-process and on any thread.
+// `tools/call` and the error cases in-process.
 //
-// IT IS NOT A SECOND IMPLEMENTATION: it calls exactly the function the HTTP handler calls. What it skips
-// is the socket, the HTTP framing and the readiness line — which is why the acceptance gate still drives
-// a real client over a real port (docs/47 §6 phase 1 item 1) and this exists for the cases a port-based
-// check cannot reach cheaply.
+// IT RUNS ON THE CALLING THREAD, and with no server started it executes each tool DIRECTLY. That is the same
+// execution the dispatcher would perform — the caller must be the GUI thread, which is where the dispatcher
+// would have marshalled to — minus the hop and the deadline. With a server running, the normal queue-and-wait
+// path is used instead, so the transport is exercised either way.
+//
+// IT IS NOT A SECOND IMPLEMENTATION: it calls exactly the function the HTTP handler calls. What it skips is
+// the socket, the HTTP framing and the readiness line — which is why `tools/akseq_mcp_probe.py` still drives
+// a real client over a real port, and this exists for the cases a port-based check cannot reach cheaply.
 std::string handleRpcForTest(const std::string& requestBody);
+
+// Attach the seam WITHOUT starting a server. `start()` attaches it as part of bringing the listener up; this
+// is the in-process test path, where there is deliberately no socket. Calling it twice replaces the seam, so a
+// check can point the same process at a different window.
+//
+// It exists as a named function rather than as an optional argument to `start` so that the ONLY way to attach
+// a seam outside a running server is a call whose name says it is for tests — a production path that attached
+// a seam with no listener would be a seam nobody could reach.
+void attachSeamForTest(DebugSeam* seam);
 
 // The number of tools `tools/list` will report. Exposed so a check can assert the surface did not shrink.
 int toolCount();
