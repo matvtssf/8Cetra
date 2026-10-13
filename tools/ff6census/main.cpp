@@ -19,10 +19,12 @@
 #include <vector>
 
 #include "akseq/codec/akao/akao_encode.h"
+#include "akseq/play/akao_bank.h"
 #include "akseq/codec/snes/akao_snes_v4.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/ff6_slot_map_generated.h"
 
 namespace {
 
@@ -279,6 +281,79 @@ int main(int argc, char** argv) {
               << "  arrange(path exercised on the LFO-dense song)=" << encodedArrange
               << "  failed=" << failed << "  totalBytes=" << totalBytes << "\n";
     if (!firstFailure.empty()) std::cout << "  first failure: " << firstFailure << "\n";
+  }
+
+  // ---- THE SAMPLE BANK, FOR EVERY SONG ---------------------------------------------------------------
+  //
+  // FF6's program map is PER SONG -- `$DC` writes straight into SRCN, and slot 33 holds 24 different
+  // samples across the corpus -- so a bank is only correct if it was built FOR this song. That makes "does
+  // it build for all 77, and does every program the song names resolve" the check that matters, and it is
+  // a different question from whether the library itself is sound (the extraction answers that).
+  {
+    using namespace akseq::codec::snes;
+    int built = 0;
+    int refused = 0;
+    std::size_t totalArticulations = 0;
+    std::size_t totalMapped = 0;
+    std::size_t songsWhoseProgramsAreCovered = 0;
+    std::string firstRefusal;
+    std::string firstProgramGap;
+    std::string firstBankDetail;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      std::string detail;
+      const auto bank = akseq::play::akaoSnesBankForImport("ff6", rom, {}, kFf6RomSongs[i].title, &detail);
+      if (bank == nullptr) {
+        ++refused;
+        if (firstRefusal.empty()) firstRefusal = std::string(kFf6RomSongs[i].title) + ": " + detail;
+        continue;
+      }
+      ++built;
+      totalArticulations += bank->articulations.size();
+      if (firstBankDetail.empty() && detail.find("resolved to no articulation") != std::string::npos) {
+        firstBankDetail = std::string(kFf6RomSongs[i].title) + ": " + detail;
+      }
+      std::size_t mapped = 0;
+      for (std::int32_t a : bank->programMap) {
+        if (a >= 0) ++mapped;
+      }
+      totalMapped += mapped;
+      // EVERY PROGRAM THE SONG ACTUALLY NAMES must resolve, or the import has a silent hole: the decoder
+      // already collected them, so this compares the bank against the song rather than against itself.
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (decoded.ok()) {
+        bool covered = true;
+        for (const int program : decoded.value.sampleIds) {
+          if (program < 0 || static_cast<std::size_t>(program) >= bank->programMap.size() ||
+              bank->programMap[static_cast<std::size_t>(program)] < 0) {
+            covered = false;
+            // NAMED, NOT COUNTED. "one song is not covered" is a number nobody can act on; which program,
+            // in which song, is the thing that can be fixed, so the first gap is printed with both.
+            if (firstProgramGap.empty()) {
+              firstProgramGap = std::string(kFf6RomSongs[i].title) + ": program " +
+                                std::to_string(program) + " is named by the song but has no articulation";
+              // THE SONG'S OWN VIEW, printed with the gap so the cause is readable rather than searched
+              // for: which samples the decode named, and what the bank resolved them to.
+              std::string named;
+              for (const int p : decoded.value.sampleIds) {
+                named += std::to_string(p) + " ";
+              }
+              std::string resolved;
+              for (const int p : decoded.value.sampleIds) {
+                const std::int16_t row = ff6LibraryRowFor(static_cast<int>(i), p);
+                resolved += std::to_string(row) + " ";
+              }
+              firstProgramGap += "\n    named samples: " + named + "\n    slot-map rows: " + resolved;
+            }
+          }
+        }
+        if (covered) ++songsWhoseProgramsAreCovered;
+      }
+    }
+    std::cout << "ff6 bank: built=" << built << "/" << kFf6RomSongCount << "  refused=" << refused
+              << "  articulations=" << totalArticulations << "  mappedPrograms=" << totalMapped
+              << "  songsWhoseNamedProgramsAllResolve=" << songsWhoseProgramsAreCovered << "\n";
+    if (!firstRefusal.empty()) std::cout << "  first refusal: " << firstRefusal << "\n";
+    if (!firstProgramGap.empty()) std::cout << "  first program gap: " << firstProgramGap << "\n";
   }
 
   std::cout << "\nagree=" << agree << "  lower-bound=" << notTerminated << "  disagree=" << disagree

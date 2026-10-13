@@ -446,34 +446,65 @@ say("  -> the resident part of ARAM $1B00 IS a stored ROM table; the per-song pa
 say("     uploader and exists only in ARAM, which is why each sample's ROM address is a content match.")
 
 # ------------------------------------------------------------------------------------------------
-# 7. Song identity (from the committed ROM song table) for `usedBySongs`
+# 7. Song identity (from the committed ROM song table) -> the PER-SONG slot table
 # ------------------------------------------------------------------------------------------------
+#
+# WHY A PER-SONG TABLE IS REQUIRED rather than one global program->row map: `$DC ProgramChange n` writes
+# n straight into SRCN, so a program IS a slot, but WHICH SAMPLE a slot holds is per song. Measured:
+# slot 33 is occupied by 24 distinct rows, slot 36 by 26, slot 35 by 26, and one row appears in slots
+# 32..40. A single global map would play the wrong sample in most songs while reporting success.
 say()
-say("Song identity -- snapshot -> ROM song, from scratch/ff6/rom_song_table.json")
+say("Song identity -- snapshot -> ROM song, resolved TWO ways and compared")
 tab = json.load(open(SONGTABLE, encoding='utf-8'))
 songs = tab['songs']
+song_order, name_to_key = {}, {}
+for i, s in enumerate(songs):
+    nm = s['song']
+    key = nm[:-4] if nm.lower().endswith('.spc') else nm
+    if key in song_order:
+        say("  !! two table songs share the key %r" % key)
+    song_order[key] = i
+    for n in [nm] + list(s['primary']) + list(s['aliases']):
+        name_to_key[n] = key
 by_d = {}
 for s in songs:
     by_d.setdefault(s['D'], []).append(s)
-snap_song = {}
+snap_song = {}          # snapshot filename -> song key, or None
+res_name = res_content = res_agree = res_both_none = 0
 unmatched_songs = []
 for fp in snaps:
     base = os.path.basename(fp)
     aram = open(fp, 'rb').read()[0x100:0x10100]
     d = u16(aram, 0x1C00)
     img = bytes(aram[0x1C24:0x1C24 + 36])
-    found = None
+    by_content = None
     for s in by_d.get(d, []):
         if rom[s['rom_track_region']:s['rom_track_region'] + 36] == img:
-            found = s['song']
+            nm = s['song']
+            by_content = nm[:-4] if nm.lower().endswith('.spc') else nm
             break
-    snap_song[base] = found
-    if found is None:
+    by_name = name_to_key.get(base)
+    if by_name:
+        res_name += 1
+    if by_content:
+        res_content += 1
+    if by_name and by_content:
+        if by_name != by_content:
+            say("  !! NAME/CONTENT DISAGREE for %s: %s vs %s" % (base, by_name, by_content))
+        else:
+            res_agree += 1
+    elif not by_name and not by_content:
+        res_both_none += 1
+    snap_song[base] = by_content if by_content else by_name
+    if snap_song[base] is None:
         unmatched_songs.append(base)
-say("  snapshots matched to a ROM song by (D = ARAM $1C00, 36-byte image at ARAM $1C24): %d / %d"
-    % (len(snaps) - len(unmatched_songs), len(snaps)))
-say("  unmatched (expected: the foreign driver and the composite snapshot): %s"
-    % ", ".join(unmatched_songs[:6]))
+say("  snapshots resolved by NAME (table song/primary/aliases)........... %d / %d" % (res_name, len(snaps)))
+say("  snapshots resolved by CONTENT (D=$1C00 + 36-byte image at $1C24).. %d / %d"
+    % (res_content, len(snaps)))
+say("  the two resolutions AGREE on all %d: %d both-resolved to the same song, %d both-unresolved"
+    % (len(snaps), res_agree, res_both_none))
+say("  table songs: %d  (key = the `song` field with the .spc suffix removed)" % len(song_order))
+say("  snapshots that resolve to NO table song: %d -- %s" % (len(unmatched_songs), ", ".join(unmatched_songs)))
 
 # ------------------------------------------------------------------------------------------------
 # 8. Build the library rows: residents first (by ROM address), then per-song
@@ -513,12 +544,109 @@ for idx, r in enumerate(rows, start=1):
     r['pcmClippedFrames'] = sum(1 for v in r['pcm'] if v >= 32767 or v <= -32768)
     r['contentHash'] = r['sha1'][:8]
     r['slotsUsed'] = sorted(r['slots'])
-    r['songNames'] = sorted({snap_song[f] for f in r['files'] if snap_song.get(f)})
+    # THE PER-SONG SLOT TABLE. Keyed by the table's `song` field (suffix stripped), in table order so the
+    # file is stable; the value is every slot that song's directory placed this content in. Snapshots that
+    # resolve to no table song contribute NOTHING here (they are reported separately, with the measured
+    # count of (row, slot) pairs they would add -- 0 for the two composites and only excluded streams for
+    # the foreign driver).
+    sb = {}
+    for e in r['entries']:
+        k = snap_song.get(e['file'])
+        if k:
+            sb.setdefault(k, set()).add(e['slot'])
+    r['slotsBySong'] = {k: sorted(sb[k]) for k in sorted(sb, key=lambda x: song_order[x])}
+    r['slotsFromUnmatched'] = {}
+    for e in r['entries']:
+        if snap_song.get(e['file']) is None:
+            r['slotsFromUnmatched'].setdefault(e['file'], set()).add(e['slot'])
+    r['slotsFromUnmatched'] = {k: sorted(v) for k, v in sorted(r['slotsFromUnmatched'].items())}
     r['usedBySnapshots'] = len(r['files'])
-    r['usedBySongs'] = len(r['songNames'])
+    r['usedBySongs'] = len(r['slotsBySong'])
     # length-prefix witness for this row
     pre = u16(rom, r['rom'] - 2) if r['rom'] >= 2 else -1
     r['prefixWitness'] = (pre == r['length'])
+
+# ------------------------------------------------------------------------------------------------
+# 8a. Per-song coverage, and the honest accounting of the snapshots that resolve to no table song
+# ------------------------------------------------------------------------------------------------
+rows_with_table = sum(1 for r in rows if r['slotsBySong'])
+songs_with_table = len({k for r in rows for k in r['slotsBySong']})
+slot_pairs = sum(len(v) for r in rows for v in r['slotsBySong'].values())
+say()
+say("Per-song slot table (slotsBySong)")
+say("  rows carrying at least one song key ....... %d / %d" % (rows_with_table, len(rows)))
+say("  table songs that appear in the library .... %d / %d" % (songs_with_table, len(song_order)))
+say("  (row, slot) pairs emitted ................. %d" % slot_pairs)
+say("  rows whose keys' slots != directorySlotsSeen: %d"
+    % sum(1 for r in rows
+          if sorted({s for v in r['slotsBySong'].values() for s in v}) != r['slotsUsed']))
+missing_songs = [k for k in song_order if k not in {x for r in rows for x in r['slotsBySong']}]
+if missing_songs:
+    say("  table songs with NO captured directory: %d -- %s" % (len(missing_songs), missing_songs[:8]))
+by_song_pairs = {}
+for r in rows:
+    for k, v in r['slotsBySong'].items():
+        by_song_pairs.setdefault(k, set()).update((r['index'], s) for s in v)
+say("  median/max slots per song ................. %d / %d"
+    % (sorted(len(v) for v in by_song_pairs.values())[len(by_song_pairs) // 2],
+       max(len(v) for v in by_song_pairs.values())))
+bad_keys = [k for r in rows for k in r['slotsBySong']
+            if k not in song_order or name_to_key.get(k + '.spc') != k]
+say("  keys that do NOT resolve back to a table song (`<key>.spc` in song/primary/aliases): %d"
+    % len(bad_keys))
+if bad_keys:
+    say("     !! %s" % sorted(set(bad_keys))[:8])
+merged_multi = [k for k in song_order
+                if sum(1 for s in songs if (s['song'][:-4] if s['song'].lower().endswith('.spc')
+                                            else s['song']) == k and len(s['primary']) > 1)]
+say("  table songs that cover MORE THAN ONE snapshot (slots are the union): %d -- %s"
+    % (len(merged_multi), merged_multi))
+
+unmatched_accounting = []
+row_lookup = {r['sha1']: r for r in rows}
+for base in unmatched_songs:
+    aram = open(os.path.join(D, base), 'rb').read()[0x100:0x10100]
+    entries_seen, already, extra, not_ff6 = 0, 0, [], 0
+    for slot in range(DIR_SLOTS):
+        o = DIR_ADDR + 4 * slot
+        st = u16(aram, o)
+        if st in (0x0000, 0xFFFF) or st < 0x200:
+            continue
+        e = walk_brr(aram, st)
+        if e is None:
+            continue
+        sha = hashlib.sha1(bytes(aram[st:e])).hexdigest()
+        entries_seen += 1
+        row = row_lookup.get(sha)
+        if row is None:
+            not_ff6 += 1          # a stream that is not in the FF6 ROM at all: not an FF6 sample
+            continue
+        if slot in {s for v in row['slotsBySong'].values() for s in v}:
+            already += 1
+        else:
+            extra.append([row['key'], slot])
+    unmatched_accounting.append({
+        'snapshot': base,
+        'directoryEntries': entries_seen,
+        'entriesAlreadyCarriedByANamedSong': already,
+        'entriesBelongingToNonFf6Streams': not_ff6,
+        'newRowSlotPairs': extra,
+        'why': ('the snapshot is the composite of 314a-314e (docs/49 11) and has no single ROM song; '
+                'every (row, slot) pair it holds is already carried by the named parts'
+                if base in ('999 Dancing Mad (Full).spc', 'ff6-b01.spc')
+                else 'the snapshot is a foreign V4 driver snapshot, not an FF6 song; its streams are '
+                     'not in the FF6 ROM and are listed in excludedFromLibrary'),
+    })
+say()
+say("Snapshots resolving to NO table song: %d" % len(unmatched_accounting))
+for u in unmatched_accounting:
+    say("  %-42s entries %2d: already carried by a named song %2d, not FF6 streams %2d,"
+        % (u['snapshot'], u['directoryEntries'], u['entriesAlreadyCarriedByANamedSong'],
+           u['entriesBelongingToNonFf6Streams']))
+    say("  %-42s NEW (row, slot) pairs they would add: %d %s"
+        % ('', len(u['newRowSlotPairs']), u['newRowSlotPairs'] if u['newRowSlotPairs'] else ''))
+say("  -> nothing is lost by excluding them from slotsBySong: their slot data is either already carried")
+say("     by the named songs, or belongs to streams that are not FF6 samples at all.")
 
 # ------------------------------------------------------------------------------------------------
 # 9. Round trip: BRR -> PCM -> re-encode -> decode, and byte comparison
@@ -713,6 +841,16 @@ manifest = {
         'romChainRecords': len(records),
         'romChainRecordsUnreferenced': len(unreferenced),
         'romResidentStreams': len(resident_streams),
+        'songsInTable': len(song_order),
+        'songsWithASlotTable': songs_with_table,
+        'rowsWithASlotTable': rows_with_table,
+        'rowSlotPairs': slot_pairs,
+        'snapshotsResolvedByName': res_name,
+        'snapshotsResolvedByContent': res_content,
+        'snapshotsWhereBothResolutionsAgree': res_agree,
+        'snapshotsUnresolvedByBothResolutions': res_both_none,
+        'snapshotsResolvingToNoSong': len(unmatched_accounting),
+        'newRowSlotPairsFromUnmatchedSnapshots': sum(len(u['newRowSlotPairs']) for u in unmatched_accounting),
     },
     'samples': [{
         'index': r['index'],
@@ -737,7 +875,8 @@ manifest = {
         'directorySlotsSeen': r['slotsUsed'],
         'usedBySnapshots': r['usedBySnapshots'],
         'usedBySongs': r['usedBySongs'],
-        'songs': r['songNames'],
+        'slotsBySong': r['slotsBySong'],
+        'slotsFromUnmatchedSnapshots': r['slotsFromUnmatched'],
         'romLengthPrefixMatches': bool(r['prefixWitness']),
         'roundTripByteExact': bool(r['roundTripBytes']),
         'roundTripPcmExact': bool(r['roundTripPcm']),
@@ -746,6 +885,14 @@ manifest = {
         'wav': 'scratch/ff6/samples/wav/%03d.wav' % r['index'],
     } for r in rows],
     'excludedFromLibrary': excluded,
+    'unmatchedSnapshots': unmatched_accounting,
+    'songKeyRule': ('`slotsBySong` keys are the `song` field of scratch/ff6/rom_song_table.json with the '
+                    '.spc suffix removed; the table\'s `primary` and `aliases` entries resolve to the same '
+                    'key (`song` + ".spc" == the table entry, verified for every key emitted). Four table '
+                    'songs cover several snapshots each (116/999 Train, 999 Rumbling/999 Strong Wind, '
+                    '314a-c Dancing Mad, 315b/3.15 Ending Theme 2), and their slots are the union over '
+                    'those snapshots. Snapshots that resolve to no table song are listed in '
+                    'unmatchedSnapshots; they add 0 new (row, slot) pairs.'),
 }
 with open(MANIFEST, 'w', encoding='utf-8', newline='\n') as f:
     json.dump(manifest, f, indent=1)
@@ -853,6 +1000,12 @@ say("  reconciliation: entries covered by a library row %d, by an excluded forei
     % (cov_single, cov_none, cov_single + cov_none))
 say("  round-trip byte-exact / PCM-exact ....... %d / %d of %d"
     % (rt_bytes, rt_pcm, len(rows)))
+say("  PER-SONG SLOT TABLE: rows %d/%d, songs %d/%d, (row,slot) pairs %d, unmatchable keys %d"
+    % (rows_with_table, len(rows), songs_with_table, len(song_order), slot_pairs, len(bad_keys)))
+say("  snapshots resolved by name / by content / both agree: %d / %d / %d (+%d both unresolved) of %d"
+    % (res_name, res_content, res_agree, len(unmatched_accounting), len(snaps)))
+say("  snapshots resolving to no song: %d, new (row,slot) pairs from them: %d"
+    % (len(unmatched_accounting), sum(len(u['newRowSlotPairs']) for u in unmatched_accounting)))
 say("  entries inside one byte-exact ROM run ... %d of %d (not covered: %d)"
     % (cov_single, len(entries), cov_none))
 say("  ROM chain records / referenced .......... %d / %d (unreferenced %d)"

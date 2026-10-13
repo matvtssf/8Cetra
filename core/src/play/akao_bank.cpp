@@ -12,6 +12,11 @@
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
+// THE FF6 BANK'S TWO INPUTS: the ROM-sourced library (content-keyed facts only) and the PER-SONG
+// program -> row join, which is what makes a correct FF6 bank possible at all. See `buildFf6BankForImport`.
+#include "akseq/codec/snes/ff6_sample_library_generated.h"
+#include "akseq/codec/snes/ff6_slot_map_generated.h"
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1516,6 +1521,11 @@ std::shared_ptr<const AkaoBank> buildFf4BankForImport(std::span<const std::uint8
 // ONE CALL FOR ANY SNES DRIVER
 // =============================================================================
 
+// Defined below, beside the FF5 builder it is modelled on. Declared here so the dispatcher can name it
+// without a forward reference to a definition that comes later in the file.
+std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8_t> rom,
+                                                      std::string* detail, const char* songTitle);
+
 std::shared_ptr<const AkaoBank> akaoSnesBankForImport(std::string_view driverId,
                                                       std::span<const std::uint8_t> rom,
                                                       std::span<const std::uint8_t> spc,
@@ -1526,34 +1536,10 @@ std::shared_ptr<const AkaoBank> akaoSnesBankForImport(std::string_view driverId,
   // this project keeps having to unpick. `detail` is always set on this path so a caller can say why.
   if (driverId == "ff4") return buildFf4BankForImport(rom, spc, detail);
   if (driverId == "ff5") return buildFf5BankForImport(rom, spc, detail, songTitle);
-  if (driverId == "ff6") {
-    // THE FF6 BANK IS NOT BUILT YET, AND IT SAYS SO RATHER THAN RETURNING SOMETHING WRONG.
-    //
-    // The library IS ready: 71 ROM-sourced samples, content-keyed, verified 71/71 by round trip and by
-    // `brr == rom[romAddress..+length]` re-read from disk (FF6SNES/sample_library.json). What is missing is
-    // the PROGRAM -> SAMPLE join, and it is missing for a measured reason rather than an oversight:
-    //
-    // FF6's `$DC ProgramChange n` writes n straight into SRCN, so a program IS a SLOT -- but WHICH SAMPLE a
-    // slot holds is PER SONG. The library is content-keyed, so one library row can appear in many slots (row
-    // 15 appears in slots 32..40) and one slot holds many different rows across the corpus: slot 33 is
-    // occupied by 24 distinct library rows, slot 36 by 26, slot 35 by 26. A single program->row table is
-    // therefore not merely imprecise, it is wrong for most songs -- and a bank built on it would play the
-    // wrong sample while reporting success, which is the failure shape this file's other builders exist to
-    // prevent.
-    //
-    // WHAT WOULD CLOSE IT: the per-song slot table. It is obtainable -- the snapshots carry it and the
-    // extraction already reads it -- and the manifest needs one more field per row, `slotsBySong`. Until
-    // that lands, the FF6 import plays through the caller's own bank (the FF7 one) with the mapping the
-    // modal chose, which is honest and audible; only the Replace-Soundbank path is unavailable.
-    if (detail != nullptr) {
-      *detail =
-          "FF6 bank: not built yet. The sample library is ready (71 ROM-sourced samples), but its "
-          "program-to-sample join is PER SONG and the library is content-keyed, so a single table would "
-          "play the wrong sample for most songs (slot 33 alone holds 24 distinct library rows across the "
-          "corpus). The join needs the per-song slot table, which the extraction can emit.";
-    }
-    return nullptr;
-  }
+  // FF6 NEEDS THE SONG'S TITLE, and it is not an optional nicety: its program map is PER SONG (slot 33
+  // holds 24 different samples across the corpus), so a bank built without knowing which song it is for
+  // would map most programs to the wrong sample. The title is the song's identity in the ROM table.
+  if (driverId == "ff6") return buildFf6BankForImport(rom, detail, songTitle);
   if (detail != nullptr) {
     *detail = "no SNES bank builder for driver '" + std::string(driverId) + "'";
   }
@@ -1934,6 +1920,233 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
                 resampledCount, snes::kFf5LibrarySampleCount, static_cast<int>(kSnesRate),
                 static_cast<int>(chip::spu::kSpuNativeRate));
   if (detail != nullptr) *detail = counts;
+  return std::make_shared<const AkaoBank>(std::move(bank));
+}
+
+// =============================================================================
+// THE FF6 BANK
+// =============================================================================
+//
+// WHY IT CAN EXIST NOW, AND WHY IT COULD NOT BEFORE. This builder was refused for several rounds with a
+// stated reason rather than a wrong bank: FF6's `$DC ProgramChange n` writes n straight into SRCN, so a
+// program IS a slot -- but WHICH SAMPLE a slot holds belongs to the SONG. Measured from the library, slot
+// 33 is occupied by 24 different rows across the corpus, slot 36 by 26, slot 35 by 26, and one row appears
+// in slots 32..40. A single program -> row table therefore plays the WRONG SAMPLE for most songs while
+// reporting success, which is the failure shape the other two builders exist to prevent.
+//
+// `ff6_slot_map_generated.h` is the missing join: program -> library row, PER SONG, derived from each
+// snapshot's runtime sample directory and cross-checked against the ROM by content. The bank below is
+// otherwise FF5's shape, because it is the same problem: the cartridge already holds the samples as BRR
+// at the rate the S-DSP plays them, so nothing is re-encoded from scratch -- the bytes are decoded and
+// re-encoded to the PS1's ADPCM at the PS1's rate, which is what a replacement bank is.
+std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8_t> rom,
+                                                      std::string* detail, const char* songTitle) {
+  namespace snes = akseq::codec::snes;
+  if (!snes::probeFf6Rom(rom).isFf6Rom) {
+    if (detail != nullptr) *detail = "FF6 bank: not the FF6 ROM this library was built from";
+    return nullptr;
+  }
+  // THE SONG'S ORDINAL, because the program map is per song. Without a title there is no honest map:
+  // the bank would have to guess which song's directory applies, and every wrong guess is a wrong sample.
+  int songIndex = -1;
+  if (songTitle != nullptr) {
+    for (std::size_t i = 0; i < snes::kFf6RomSongCount; ++i) {
+      if (std::strcmp(snes::kFf6RomSongs[i].title, songTitle) == 0) {
+        songIndex = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (songIndex < 0) {
+    if (detail != nullptr) {
+      *detail = "FF6 bank: the song is not one of the 77 in the ROM table, and the program map is PER "
+                "SONG, so there is no honest map to build";
+    }
+    return nullptr;
+  }
+
+  AkaoBank bank;
+  bank.spuDest = kFf5BankSpuDest;  // the same collision-free section the FF5 bank uses
+  const double ratio = static_cast<double>(chip::spu::kSpuNativeRate) / kSnesRate;
+
+  std::uint32_t cursor = bank.spuDest;
+  std::size_t looped = 0;
+  std::size_t encodedCount = 0;
+  // LIBRARY POSITION -> ARTICULATION INDEX, so the program map can be filled after the walk rather than
+  // searched per program. A position that produced no articulation (an absent or unusable sample) keeps
+  // -1 and its programs stay unmapped.
+  std::vector<std::int32_t> articulationForRow(static_cast<std::size_t>(snes::kFf6LibrarySampleCount), -1);
+
+  for (std::size_t i = 0; i < snes::kFf6LibrarySampleCount; ++i) {
+    const snes::Ff6LibrarySample& s = snes::kFf6LibrarySamples[i];
+    if (s.romAddress == 0 || s.lengthBytes == 0) continue;
+    if (s.romAddress + s.lengthBytes > rom.size()) continue;
+    if (s.lengthBytes % 9 != 0) continue;
+
+    const std::span<const std::uint8_t> brrSpan(rom.data() + s.romAddress, s.lengthBytes);
+    const BrrStream brr = decodeBrr(brrSpan);
+    if (brr.pcm.size() < 32u) continue;
+
+    const std::span<const std::int16_t> source(brr.pcm);
+    // WHETHER IT LOOPS IS THE LIBRARY'S ANSWER, on the same grounds FF5's builder records: the extraction
+    // established it from the real snapshots, where the driver's own `loop == start` and parked-at-end
+    // conventions are visible, and it is a property of the SAMPLE rather than of one song's use of it.
+    const bool isLooped = (s.hasLoop != 0);
+    std::size_t sourceLoop = source.size();
+    if (isLooped) {
+      std::size_t loopBlock = s.loopOffset / 9u;
+      const std::size_t blocks = source.size() / 16u;
+      if (loopBlock >= blocks) loopBlock = 0;
+      sourceLoop = loopBlock * 16u;
+    }
+
+    std::size_t loopRepeats = 1;
+    std::size_t loopStartSample = sourceLoop;
+    std::vector<std::int16_t> extended;
+    const std::int16_t* encodeData = source.data();
+    std::size_t encodeCount = source.size();
+    if (isLooped && sourceLoop < source.size()) {
+      const std::size_t loopSource = source.size() - sourceLoop;
+      const LoopRepeatChoice choice = chooseLoopRepeats(loopSource, sourceLoop, ratio, kFf4MaxLoopBlocks);
+      loopRepeats = choice.repeats;
+      if (loopRepeats > 1) {
+        extended.reserve(sourceLoop + loopSource * (loopRepeats + 1));
+        extended.assign(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop));
+        for (std::size_t copy = 0; copy <= loopRepeats; ++copy) {
+          extended.insert(extended.end(), source.begin() + static_cast<std::ptrdiff_t>(sourceLoop),
+                          source.end());
+        }
+        loopStartSample = sourceLoop + loopSource;
+        encodeData = extended.data();
+        encodeCount = extended.size();
+      }
+    }
+    const std::span<const std::int16_t> encodeSource(encodeData, encodeCount);
+
+    ++encodedCount;
+    std::vector<std::int16_t> resampled =
+        resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
+                    isLooped ? static_cast<std::int64_t>(loopStartSample) : -1, isLooped);
+    if (resampled.empty()) continue;
+
+    std::size_t loopBlock = 0;
+    double loopErrorCents = 0.0;
+    if (isLooped) {
+      const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
+      const std::size_t outLoop =
+          static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
+      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
+      if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
+      const std::size_t ideal = static_cast<std::size_t>(
+          std::llround(static_cast<double>(encodeSource.size() - loopStartSample) * ratio));
+      const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
+      if (ideal > 0 && actual > 0) {
+        loopErrorCents = 1200.0 * std::log2(static_cast<double>(ideal) / static_cast<double>(actual));
+      }
+    }
+
+    const AdpcmStream encoded = encodeSpuAdpcm(
+        resampled, isLooped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
+    if (encoded.blocks.empty()) continue;
+
+    const std::uint32_t artStart = cursor;
+    const std::uint32_t artLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
+
+    AkaoArticulation art;
+    art.spuStart = artStart;
+    art.spuLoop = artLoop;
+    const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
+    art.adsrFields = neutralEnvelope;
+    art.adsr = adsrFromFields(neutralEnvelope.data());
+    // UNITY KEY 72 AND THE LOOP ERROR ONLY. FF6's per-note tuning is a SEQUENCE command (`$DB`) rather
+    // than a per-slot table the way FF5's is, so there is no slot tuning to add here -- and inventing one
+    // would be a different kind of wrong from leaving it out. The resampling error is ours and is applied.
+    art.unityKey = 72;
+    art.fineTuneCents = isLooped ? static_cast<int>(std::lround(loopErrorCents)) : 0;
+    if (isLooped) ++looped;
+    articulationForRow[i] = static_cast<std::int32_t>(bank.articulations.size());
+    bank.articulations.push_back(art);
+    bank.articulationNames.emplace_back();
+
+    bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
+    cursor += static_cast<std::uint32_t>(encoded.blocks.size());
+  }
+
+  bank.sampleSize = static_cast<std::uint32_t>(bank.samples.size());
+  if (bank.samples.empty()) {
+    if (detail != nullptr) *detail = "FF6 bank: the library produced no whole-block sample to copy";
+    return nullptr;
+  }
+
+  // PROGRAM -> ARTICULATION, THROUGH THE PER-SONG JOIN. This is the whole reason the builder could not
+  // exist before: for THIS song, program n is the slot the song's own directory loaded, and that slot's
+  // sample is the library row the map names.
+  bank.programMap.assign(kProgramMapSize, -1);
+  std::size_t mapped = 0;
+  for (int program = 0; program < static_cast<int>(kProgramMapSize); ++program) {
+    const std::int16_t row = snes::ff6LibraryRowFor(songIndex, program);
+    if (row == snes::kFf6NoLibraryRow) continue;
+    // ONE-BASED MANIFEST INDEX -> ZERO-BASED ARRAY POSITION, AND THIS WAS A REAL DEFECT.
+    //
+    // `kFf6SlotMap` carries the library JSON's `index` field, which is 1-BASED (the extraction emits
+    // `enumerate(..., start=1)`), while `articulationForRow` and `kFf6LibrarySamples` are indexed from 0.
+    // Using the value directly made EVERY lookup one row off, and the symptom was small and misleading:
+    // 76 of 77 songs still resolved every program they name, because a one-row shift usually lands on a
+    // row that exists. The bank would have played the NEIGHBOURING sample and reported success -- the
+    // failure shape this file's other builders exist to catch. The conversion is written once, here, with
+    // the same rule `ff5NameForRow` documents for FF5's 1-based name files.
+    if (row < 1) continue;
+    const std::size_t position = static_cast<std::size_t>(row - 1);
+    if (position >= articulationForRow.size()) continue;
+    const std::int32_t articulation = articulationForRow[position];
+    if (articulation < 0) continue;
+    bank.programMap[static_cast<std::size_t>(program)] = articulation;
+    ++mapped;
+  }
+  if (mapped == 0) {
+    if (detail != nullptr) *detail = "FF6 bank: this song's programs match no library row, so no bank was "
+                                     "built rather than a silent one";
+    return nullptr;
+  }
+  // FILLED BEFORE THE SUMMARY SO THE SUMMARY CAN CARRY IT: a program that resolved to no
+  // articulation is a fact about this song's bank, not a footnote.
+  std::string unresolvedNote;
+  {
+    std::size_t unresolved = 0;
+    int firstUnresolvedProgram = -1;
+    for (int program = 0; program < static_cast<int>(kProgramMapSize); ++program) {
+      const std::int16_t row = snes::ff6LibraryRowFor(songIndex, program);
+      if (row == snes::kFf6NoLibraryRow) continue;
+      if (row < 1) continue;
+      const std::size_t position = static_cast<std::size_t>(row - 1);
+      if (position < articulationForRow.size() && articulationForRow[position] >= 0) continue;
+      ++unresolved;
+      if (firstUnresolvedProgram < 0) firstUnresolvedProgram = program;
+    }
+    if (unresolved > 0) {
+      unresolvedNote = "; " + std::to_string(unresolved) +
+                       " program(s) this song's directory names resolved to no articulation (first: "
+                       "program " + std::to_string(firstUnresolvedProgram) + "), so those voices fall back";
+    }
+  }
+
+  // THE SUMMARY IS BUILT AS A `std::string`, AND THAT IS A FIX RATHER THAN A STYLE CHOICE. It used to be a
+  // fixed `char counts[352]` with the unresolved-program note appended by `std::strcat`, which overflowed
+  // the buffer and took the process down with a stack-buffer-overrun once the note was non-empty. Measured:
+  // `ff6census.exe` died at exit code 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN) partway through printing,
+  // which looked like a decoder fault and was not. A string cannot have that failure.
+  std::string summary =
+      "FF6 bank: " + std::to_string(bank.articulations.size()) + " articulation(s) (" +
+      std::to_string(looped) + " looped, " + std::to_string(bank.articulations.size() - looped) +
+      " one-shot), " + std::to_string(bank.sampleSize) +
+      " bytes of SPU-ADPCM encoded from the cartridge's own BRR, resampled " +
+      std::to_string(encodedCount) + " of " + std::to_string(snes::kFf6LibrarySampleCount) +
+      " sample(s) from " + std::to_string(static_cast<int>(kSnesRate)) + " Hz to " +
+      std::to_string(static_cast<int>(chip::spu::kSpuNativeRate)) + " Hz; " + std::to_string(mapped) +
+      " of " + std::to_string(kProgramMapSize) +
+      " program(s) mapped through the PER-SONG slot table for '" + std::string(songTitle) + "'" +
+      unresolvedNote;
+  if (detail != nullptr) *detail = summary;
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
 
