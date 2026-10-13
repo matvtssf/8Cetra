@@ -1228,6 +1228,28 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // limit of a one-pass decoder: a percussion track that changed its transpose partway would need two
     // passes. None in this corpus does, and `tests/ff5_bank.cpp` fails loudly if the keys stop converging on
     // the cartridge's.
+    // ---- OPEN: THE DISCRIMINATOR IS PER PROGRAM, NOT PER TRACK, AND THE RULE IS NOT YET KNOWN ----------
+    //
+    // Measured against the cartridge on "104 Hurry! Hurry!", per PROGRAM rather than per track:
+    //
+    //     instruments 35, 37, 38, 41 : the cartridge sounds a SINGLE key, 69  -> percussion
+    //     instrument 34              : the cartridge sounds keys 52..72       -> MELODIC
+    //
+    // and instrument 34 is played by TRACK 6, which is a percussion track by every other measure. 60 +
+    // noteIndex spans 60..73, so 52..59 is unreachable that way and those notes are being forced an octave or
+    // more away from where the hardware puts them.
+    //
+    // WHAT IS RULED OUT, each by measurement, so the next attempt does not repeat them:
+    //   * "the drums are just at octave 5" -- tracks 5 and 6 have ZERO $E4/$E5/$E6 events, so they never
+    //     touch the octave and cannot reach 69 that way. (Tracks 0 and 2, which are melodic, have 1 $E4 and
+    //     9 and 22 $E5/$E6 -- the commands are real and this decoder applies them.)
+    //   * "it is a per-TRACK flag" -- VGMTrans' model, and what this code implements; instrument 34 falsifies it.
+    //   * hasLoop on the library row -- instrument 41 is a one-key drum with hasLoop == 1.
+    //   * is_drum on the library row -- every FF5 row carries false, so the project does not have this yet.
+    //
+    // WHAT WOULD SETTLE IT: the driver's own branch. The pitch path is reachable -- the tuning table was found
+    // the same way -- and one disassembly of the routine that picks a pitch for a note would answer it, where
+    // another comparison cannot: the comparison gives the answer per PROGRAM and the driver gives the RULE.
     if (st.percussion) {
       for (Ff5Note& n : track.notes) {
         if (n.cls == Ff5NoteClass::Note) {
