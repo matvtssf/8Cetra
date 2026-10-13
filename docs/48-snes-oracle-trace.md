@@ -127,6 +127,43 @@ Three findings came out of that table and none of them from reading code:
 
 ---
 
+## 4b. WHAT POLLING CANNOT MEASURE: note timing
+
+Defect 3 of the FF5 objective is "note TIMING, track assignment and order must match the cartridge". Pitch has
+been measured exhaustively against the cartridge; timing has not been measured at all, and this is why.
+
+**The MCP answers about eighty times a second. The SNES advances sixty frames a second.** A fast burst therefore
+samples roughly twice per frame -- measured: a 1500-sample burst with no delay covered 15 frames. That is enough
+to see a note that lasts, and NOT enough to count notes that come and go.
+
+The consequence, measured rather than argued: a first pass counted **3.65 note onsets per second** for
+"Hurry! Hurry!", which across eight voices is one note every 2.2 seconds per voice. That is not what that song
+does; it is what the sampler can see. **The number is an undersample, not a tempo**, and building a tempo
+conclusion on it would have been exactly the error this document exists to prevent.
+
+**What timing needs is a FRAME-STAMPED key-on log**, which is what `akseq_spu_log` in `docs/47` provides -- a key
+on is a register write carrying a frame, not a state to be sampled. Until that exists, the honest position is
+that the timing half of defect 3 is UNMEASURED.
+
+### What CAN be measured without hardware, and was
+
+* **ORDER**: every track's notes are non-decreasing in tick. Measured for "Hurry! Hurry!": **zero inversions**
+  across all eight tracks. An inversion would mean the walk took a branch that reordered the music.
+* **TRACK ASSIGNMENT**: the driver keeps `dp $5C + 2t` per track, whose second byte is that track's starting
+  instrument, so the image states the assignment outright. Seven of eight tracks start their first note on
+  exactly that instrument.
+
+**AND THE EIGHTH IS NOT A DEFECT, which is worth recording because it looked like one.** Track 5's record says
+instrument 38 and its first note carries 37. Its stream begins:
+
+    $1DE6  EA 25 8F ...
+
+`EA` is the program change, so the track switches to 37 BEFORE it sounds anything -- 38 is a default it never
+uses. **A check that demanded "first note == the `$5C` value" would fail here on correct behaviour**, so no
+such assertion was written. The probe prints the count as "tracks whose first note contradicts the driver's
+own starting instrument: 1" and the byte-level reason is recorded HERE, where it cannot be mistaken for a
+defect the next time someone reads the number.
+
 ## 5. Limits, stated before anyone builds on it
 
 * **It measures the game's driver, not our model.** Disagreement is a finding about us, not about the trace.
