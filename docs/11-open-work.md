@@ -5700,7 +5700,7 @@ THE COMPARISON, next steps, in this order:
 4. Fix what the numbers name, re-export, re-compare to a stated tolerance.
 
 DISCLOSURE CARRIED FORWARD: item 2 (the audition's reverb ring-out) is fixed by mechanism - key-off at the
-cursor, resume behind the mixer's cursor ( 37353f) - but the user has not heard it and my own attempt to
+cursor, resume behind the mixer's cursor (037353f) - but the user has not heard it and my own attempt to
 capture the nonzero-cursor number failed three times (a truncated filter, then stdout while the check writes to
 stderr, then an empty capture). The next round should run the packaged exe with AKSEQ_MAP_PREVIEW_DEMO and
 AKSEQ_AUDITION_FLAG_CHECK and read stderr, not stdout.
@@ -5715,7 +5715,7 @@ channel's period CHANGES, with frames converted at 60.0988 Hz. Two things were l
    version. The sampler now holds one socket open and pipelines newline-delimited requests down it. That is the
    shape to use for anything longer than a probe.
 2. **A LONG-RUNNING CONSOLE IS THE WRONG SUBJECT.** Running against the instance that had been up for twelve
-   minutes (frame 44,637) reported   note-on(s) on all four channels: the ROM is parked on a screen that is
+   minutes (frame 44,637) reported 0 note-on(s) on all four channels: the ROM is parked on a screen that is
    not playing the song. The MCP has no reset and load_rom wedges the fork (see 44), so the trace must be taken
    from a FRESHLY LAUNCHED instance - mesen_launch.ps1 with a timeout short enough that the sample lands inside
    the song - or the console must be driven with set_input to start one.
@@ -5849,7 +5849,7 @@ activity) is the one the user says plays properly.
 NEXT PROBES, in this order (each is one MCP call):
 1. Which TRACK each voice belongs to: compare the export's per-track ProgramChange operands with the voices that
    light up, so "voice 1" can be named as pulse 1, pulse 2 or the triangle rather than guessed.
-2. Whether the late voice carries the volume events at all: count that track's  xA3 Volume /  xA8 Expression
+2. Whether the late voice carries the volume events at all: count that track's 0xA3 Volume / 0xA8 Expression
    events in psfinfo --disasm against the triangle's. The 0.30 s delay and the absent expression may be the
    same defect - a channel whose control events were dropped or attributed to another track.
 3. The reverb claim, which the register totals cannot answer: the SPU's reverb configuration is NOT in the voice
@@ -5877,11 +5877,11 @@ Per-track control events in the EXPORTED ff2s3.psf (psfinfo --disasm, counted by
 THE DATA IS THERE. The volume macros ARE in the file - 150 events on the busiest track - and ReverbOn is written
 on every track. So nothing was dropped by the encoder. What is missing is what the DRIVER needs:
 
-1. ** xA8 Expression is never written, on any track.** The driver scales a voice by its expression; our Player
+1. **0xA8 Expression is never written, on any track.** The driver scales a voice by its expression; our Player
    does not. The SNES path learned this already: kao_snes_v1.cpp emits A8 Expression for FF4's volume sets
-   (its case 0xF2). The FF123 import writes  xA3 Volume per note and no expression at all, so the pulses'
+   (its case 0xF2). The FF123 import writes 0xA3 Volume per note and no expression at all, so the pulses'
    volume behaves differently in the driver than in our Player - "the volume expression isn't playing".
-2. ** xEA ReverbDepth is never written.**  xC2 ReverbOn lets a track into the reverb; the depth is what
+2. **0xEA ReverbDepth is never written.** 0xC2 ReverbOn lets a track into the reverb; the depth is what
    decides how much of it feeds the effect. A voice at depth 0 is switched on and inaudible in the effect -
    "their reverb do not play", while the triangle, which the user says sounds right, is the one with no volume
    events of its own to mask it.
@@ -5891,8 +5891,8 @@ on every track. So nothing was dropped by the encoder. What is missing is what t
    the third symptom and the first are plausibly one defect, and the fix is to stop stamping a volume event per
    note where the driver charges for it (or to batch them).
 
-NEXT, in this order: check whether the FF7 driver's own files carry  xA8/ xEA at all (a stock FF7 PSF is the
-control), then emit  xA8 Expression with the FF123 import's per-note volume and  xEA ReverbDepth on every
+NEXT, in this order: check whether the FF7 driver's own files carry 0xA8/0xEA at all (a stock FF7 PSF is the
+control), then emit 0xA8 Expression with the FF123 import's per-note volume and 0xEA ReverbDepth on every
 track, then re-measure the three voices with the SPU MCP (44.6) - first_active times should converge and the
 pulse channel's envelope activity should stop being an outlier.
 
@@ -5914,25 +5914,25 @@ THREE DIFFERENCES, AND EACH ONE IS A SYMPTOM THE USER REPORTED:
 1. **Volume is set ONCE per track by the driver's own files; we stamp it per note** - 150 times on the busiest
    track. If the driver charges time for each control event, that is the pulse delay (voice 1 starting 0.30 s
    after voice 0, 44.6) - and it explains why the triangle, which carries ZERO volume events, is the track the
-   user reports playing properly. The FF123 import's per-note volume macro belongs in  xA8 Expression /
-    xA9 ExpressionFade, which is what the driver bends over time, not in  xA3.
-2. ** xA8 Expression is used by the driver's own files on most tracks and never by us.** The driver scales a
+   user reports playing properly. The FF123 import's per-note volume macro belongs in 0xA8 Expression /
+   0xA9 ExpressionFade, which is what the driver bends over time, not in 0xA3.
+2. **0xA8 Expression is used by the driver's own files on most tracks and never by us.** The driver scales a
    voice by its expression; our Player does not, so the pulses' level is at the driver's default instead of what
    the model says - "the volume expression isn't playing".
-3. ** xEA ReverbDepth is a real opcode with a WORD operand** (depth 10240 in the stock file) and we never
-   write it.  xC2 ReverbOn only lets a track into the reverb; the depth is what feeds it. Depth zero means the
+3. **0xEA ReverbDepth is a real opcode with a WORD operand** (depth 10240 in the stock file) and we never
+   write it. 0xC2 ReverbOn only lets a track into the reverb; the depth is what feeds it. Depth zero means the
    track is switched on and contributes nothing - "their reverb do not play".
 
-NEXT (all three in one change, then one measurement): emit  xEA ReverbDepth with the driver's own kind of value
-on every track that has reverb on; emit  xA8 Expression for the FF123 per-note volume instead of stamping
- xA3 per note, keeping  xA3 once per track as the driver's files do; then re-run 44.6's per-voice measurement
+NEXT (all three in one change, then one measurement): emit 0xEA ReverbDepth with the driver's own kind of value
+on every track that has reverb on; emit 0xA8 Expression for the FF123 per-note volume instead of stamping
+0xA3 per note, keeping 0xA3 once per track as the driver's files do; then re-run 44.6's per-voice measurement
 and require the three first_active times to converge and the pulse channel's envelope activity to stop being an
 outlier. The FF4 path already writes A8/A9 for its volume sets (kao_snes_v1.cpp case 0xF2), so the shape
 of the emission exists in this codebase to copy.
 
 ### 44.9 THE A8 CONVERSION IS REFUTED BY MEASUREMENT, AND PUT BACK
 
-Converted the per-note  xA3 Volume to  xA8 Expression (the vocabulary the driver's own files use, 44.8) and
+Converted the per-note 0xA3 Volume to 0xA8 Expression (the vocabulary the driver's own files use, 44.8) and
 measured it. The file came out exactly as intended - Expression=150 / 13 / 0 and Volume=0 per track, beside
 the new ReverbDepth - and **the SPU trace did not move**:
 
@@ -6072,7 +6072,7 @@ and this is it. That correction matters because two rounds were spent treating a
 
 WHAT IS LEFT OF ITEM 4, honestly: the file's TIMING is faithful (onsets, counts and loop windows all match the
 model), and the file's TOOLKIT is now complete for reverb (ReverbDepth, fixed). The one remaining difference the
-driver's own control exposed is  xA8 Expression (44.8) - the per-note volume macro living in  xA3 Volume where
+driver's own control exposed is 0xA8 Expression (44.8) - the per-note volume macro living in 0xA3 Volume where
 the driver's files use A8 - which is about ARTICULATION and LEVEL, not time, and which was attempted and
 reverted once (44.9) because it broke three pinned assertions and had to travel with them.
 
@@ -6182,3 +6182,21 @@ VibratoShape currentVibrato, the closeMode lambda). It was not silent by intent 
 pieces by path - but it is a rule 9 sweep and it is recorded here. Their code compiled once they repaired their
 own controlEvent call, which the package build caught after a targeted ninja had reported clean: build the WHOLE
 tree, not named targets, before believing it is green.
+
+
+### 44.17 Open Item: Investigate FF7 AKAO Vibrato Rate/Speed in PSF Exporter
+
+**Flagged by the user (2026-10-12):** *"the vibrato speed plays incorrectly in the PSF exporter so we'll have to flag that we need to investigate that our FF7 Akao values might not be correct."*
+
+**The core question to investigate:**
+In exported PSF files, the vibrato oscillation speed / rate sounds incorrect when played back through the PSX sound driver and SPU emulator.
+
+**Items to check and verify:**
+1. **The FF7 driver's own LFO rate implementation**:
+   - Inspect driver routine `0x8002ED74` (which handles the rate operand from opcode `0xB4` at offset `120($s0)`).
+   - Our player currently assumes `f = 6.25 / code` (or measured `6.53 / code` Hz). We need to verify whether the MIPS driver decrements by `code` per SPU frame (240 Hz), or whether it indexes an internal table, or whether the rate operand has a different scaling factor.
+2. **PSF SPU MCP measurement**:
+   - Use `tools/psf_mcp_client.py` (`register_writes` with `reg="PITCH"`) on exported PSFs across various `0xB4` rate codes (1, 2, 3, etc.) to extract the exact timestamps of pitch peaks and zero-crossings directly from the emulator.
+   - Measure the actual hardware oscillation period (in milliseconds and Hz) produced by the PSX driver for each code.
+3. **Reconcile our importer emission and player model**:
+   - Once the true rate law of the FF7 driver is pinned down from the MIPS disassembly and SPU pitch writes, update the rate conversion functions in `core/src/codec/snes/akao_snes_v1.cpp` (`ff7VibratoCodeForFf4Rate`), `core/src/codec/nes/nes_to_akao.cpp`, and `core/src/play/player.cpp`.
