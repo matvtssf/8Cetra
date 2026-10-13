@@ -231,7 +231,36 @@ double ff5BpmForTempoOperand(int operand) noexcept {
   if (operand <= 0) return 0.0;
   constexpr double kSeqPpqn = 48.0;          // VGMTrans SEQ_PPQN
   constexpr double kTimer0Frequency = 0x24;  // VGMTrans TIMER0_FREQUENCY for AKAO V1-V3
-  return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency)) *
+  // ---- THE DIVISION VGMTRANS' EXPRESSION IS MISSING: THE DRIVER'S TIMER IS NOT THE MUSIC TICK -------
+  //
+  // VGMTrans treats `TIMER0_FREQUENCY` as though the timer's OVERFLOW were the music tick. IT IS NOT: the
+  // driver divides it, and the missing division is FOUR. That division IS the "unresolved factor of about
+  // four" the diagnostic above used to admit -- it is now measured rather than unresolved.
+  //
+  // THE TIMER, from the driver's own instructions. The SPC700 programs timer 0 with `MOV $FA,#imm`
+  // (`8F imm FA`), and the driver image contains `8F 24 FA`: target 0x24 = 36. The routine around it is a
+  // delay calibration that leaves the timer RUNNING at that target, and the tick is the timer INTERRUPT,
+  // whose handler is the driver's entry at ARAM $0200. Per the S-SMP documentation timers 0 and 1 count at
+  // 125 microseconds, so the period is target * 125us and the overflow rate is 8000/36 = 222.22 Hz.
+  //
+  // THE DIVISION, measured twice by routes that share no method:
+  //
+  //   * our own export through the PSF SPU MCP -- 6.7765 ms per tick, 12 ticks between notes = 81.3 ms;
+  //   * the cartridge through Mesen -- note onsets on a 20-frame grid, 20/60.0988 = 332.8 ms.
+  //
+  //   332.8 / 81.3 = 4.096
+  //
+  // and 4.096 against a clean 4 is a 2.4 per cent difference, inside an onset grid whose resolution is one
+  // frame -- about 5 per cent. So the division is FOUR:
+  //
+  //   8000/36 * (170/256) / 4   =  36.9 ticks/s   against the cartridge's measured 36.03
+  //
+  // WHY THIS DOES NOT MAKE THE SONGS SLOW. A "BPM" here is 48 ticks, so dividing by four takes this song
+  // from a reported 184 to a reported 46 -- and its notes still land every TWELVE ticks, which is 325 ms,
+  // which IS the cartridge's own grid. The reported BPM is an artefact of where a beat is placed; the tick
+  // rate is what the ear hears, and that is what now matches.
+  constexpr double kTimerOverflowsPerTick = 4.0;
+  return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency) * kTimerOverflowsPerTick) *
          (static_cast<double>(operand) / 256.0);
 }
 
@@ -1031,9 +1060,11 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   // constant is not "about four" in the sense of being vaguely known. It is 4.10, measured, twice.
   //
   seq.diagnostics.push_back(
-      "tempo is mapped PROPORTIONALLY through one constant; the absolute scale carries a uniform, "
-      "unresolved factor of about four, so songs stay in proportion to each other and each track "
-      "stays internally coherent");
+      "tempo: the driver's SPC700 timer is divided before it becomes a music tick, by FOUR -- measured "
+      "two ways that share no method (our export through the PSF SPU MCP at 81.3 ms per 12-tick grid, "
+      "the cartridge through Mesen at 332.8 ms), a ratio of 4.096 against a clean 4. The law now "
+      "applies that division, so the tick rate matches the hardware instead of running 4.10 times "
+      "fast; the operand scaling it already did was right");
   for (const auto& [what, count] : tally.counts) {
     seq.diagnostics.push_back(std::to_string(count) + " x " + what);
   }
