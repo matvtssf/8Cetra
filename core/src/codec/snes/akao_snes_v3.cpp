@@ -199,6 +199,47 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
   return addr >= kSongRegionLow && addr < kSongRegionHigh;
 }
 
+// ---- AND THE OBVIOUS CEILING IS NOT A SAFE ONE: 11 OF 67 SONGS ALREADY CROSS IT ----------------------
+//
+// The last section says the walk should be bounded by the song's own data end rather than by $D200, and that
+// a fix doing exactly that was tried and REVERTED because it removed every ADSR command from the song the
+// converter test checks. THIS IS THE MEASUREMENT THAT EXPLAINS WHY, and it goes further than expected.
+//
+// For every ROM song: the computed data end (`songDataEnd`, the lowest non-resident sample-directory start)
+// against the highest address any track actually REACHED. Measured (scratch/ff5/tempo/probe_data_end.cpp):
+//
+//     song 11 : data end $490E, reached $AD7B     (-25709 bytes past)
+//     song 20 : data end $490E, reached $AC92
+//     song 24 : data end $490E, reached $A4A3
+//     song 31 : data end $490E, reached $52B0
+//     song 40 : data end $509D, reached $6079
+//     song 58 : data end $7B8A, reached $9A9F
+//     song 59 : data end $562B, reached $B40E
+//     song 60 : data end $4E9C, reached $AE4B
+//     song 61 : data end $490E, reached $B4E2
+//     song 62 : data end $490E, reached $B030
+//     song 63 : data end $490E, reached $B710
+//
+//     ELEVEN OF SIXTY-SEVEN SONGS.
+//
+// TWO CONCLUSIONS, AND THEY PULL AGAINST EACH OTHER, which is why this is recorded rather than acted on:
+//
+//   * THE DESYNC IS WIDESPREAD, NOT ONE SONG. Every address in that right-hand column is inside the sample
+//     region, where a byte reads as a note. Those eleven decodes are manufacturing music out of waveforms --
+//     which is the user's "sequences are out of order" in exactly the way round 28 describes, and it is not a
+//     rare pathology but one song in six;
+//   * SO THE BOUND IS RIGHT AND THE CEILING IS WRONG. `songDataEnd` is BELOW where those songs walk AND below
+//     where at least one song legitimately needs to reach, or bounding by it would not have removed the ADSR
+//     commands. A value that is simultaneously too high for the desynced songs and too low for a correct one
+//     cannot be repaired by moving it.
+//
+// WHAT THAT IMPLIES FOR THE NEXT ATTEMPT, stated so it is not re-derived: the ceiling has to come from
+// SOMETHING THAT KNOWS WHERE THE SEQUENCE ENDS -- the song header's end, or the driver's own idea of it -- or
+// the walk has to stop when it stops making sense (a jump target that no track pointer shares, an event count
+// no real song reaches). `songDataEnd` was inferred from the sample directory, and the sample directory does
+// not know where the sequence ends: ARAM holds driver, sequence and samples at once, and a song's tracks are
+// not required to sit below every sample.
+//
 // ---- THE BOUND THAT ADMITS THE SAMPLES, AND THE USER-VISIBLE DEFECT IT CAUSES ------------------------
 //
 // `kSongRegionHigh` is $D200, and everything between the song's last byte and $D200 IS SAMPLE DATA -- BRR
