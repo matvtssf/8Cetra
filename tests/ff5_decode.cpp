@@ -150,7 +150,22 @@ struct Expected {
 const Expected kSongs[] = {
     {"218 The Silent Beyond.spc",
      {0x1C2F, 0x1D8B, 0x1EB9, 0x1FF9, 0x2173, 0x221F, 0x22E3, 0x235A},
-     0x8DEF71C37AC99B82ULL,
+     // RE-PINNED, with the measurement that justifies it rather than the change being waved through.
+     //
+     // The decode moved because a `$FA` destination is now disambiguated by the song's own TRACK CLUSTER when
+     // the chosen reading lands far outside it and the alternative lands inside. MEASURED on "The Battle", the
+     // song that exposed it: its track 0 takes real gotos at $1CD0 with operand $C07E and at $1D87 with operand
+     // $C13A; `dp $06/$07` is $5BCC and the driver reaches its destination with `ADDW YA,$06` and 16-bit wrap,
+     // so the RELATIVE readings $1C4A and $1D06 fall inside the song's own $1C27..$20EE while the absolute
+     // readings are 40 KB away in the sample region. Applying that took The Battle's ties from 31 and 37 to 13
+     // and 6, made every track end together instead of at 7561/4312/4356/7325/4721/4388, and removed ten
+     // clamped keys and one orphaned hold.
+     //
+     // WHAT CHANGED HERE IS ONE SONG'S CONTENT AND NOT ITS ROUTING: the track-start check above still passes
+     // with the SAME eight addresses, and "101 Ahead on our Way" still matches its old digest exactly. So the
+     // change is in what the walk READ, not in where it went -- which is what a corrected jump resolution
+     // should do.
+     0x4B2D264C23787154ULL,
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},

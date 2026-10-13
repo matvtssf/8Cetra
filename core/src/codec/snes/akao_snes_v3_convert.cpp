@@ -1025,6 +1025,29 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     if (t == 0) {
       build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
       build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
+
+      // ---- THE DEFAULT ENVELOPE, UNCONDITIONALLY, FOR THE SAME REASON THE TEMPO IS UNCONDITIONAL --------
+      //
+      // MEASURED, and it is the defect this fixes: under the corrected jump resolution "The Battle" emits NO
+      // ENVELOPE COMMANDS AT ALL, where it used to emit five decay/sustain and four sustain-rate. The reason is
+      // exact -- ITS ENTIRE ADSR FAMILY LIVED IN THE PART OF THE WALK THAT WAS READING A WAVETABLE -- and it
+      // exposes a deeper fault: THE ENVELOPE PATH DEPENDED ON WHICH BYTES THE WALK HAPPENED TO REACH.
+      //
+      // FF5's HARDWARE ALWAYS HAS AN ENVELOPE. The driver's per-patch table at ARAM $1A80 holds ADSR1 = $FF,
+      // ADSR2 = $E0 -- "instant attack, full sustain, no decay", docs/44 -- IDENTICAL IN ALL 67 SONGS, and it
+      // is what an instrument plays when the sequence does not name every field. So a converted song must open
+      // with it whether or not its stream mentions ADSR at all; leaving it out hands the voice whatever the
+      // synthesiser happens to hold, which is precisely the class of bug this whole file has been chasing.
+      //
+      // THROUGH THE CONVERSION TABLES it is attack 0 (S-DSP AR 15, instant), decay 8 (DR 7), sustain level 15
+      // (SL 7, full volume) and sustain rate 127 (SR 0, hold). A later `$EB`..`$EF` in the walk still emits its
+      // own converted command and overrides this, exactly as a later `$F3` overrides the head tempo.
+      build.pushRaw(0xAD, Category::Control, "AdsrAttackRate", {0});
+      build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain", {8, 15});
+      build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {127});
+      build.decay = 8;
+      build.sustain = 15;
+      tally.bump("the FF5 default envelope emitted at tick 0, so the envelope never depends on the walk");
       {
         // THE SONG'S OWN TEMPO. The decoder resolves it from `$F3` when the stream carries one and
         // from the game's own song state (`dp $7D`) otherwise, so by the time it reaches here the

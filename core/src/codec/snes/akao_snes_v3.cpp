@@ -1233,8 +1233,45 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
         const bool absOk = inSongRegion(absolute) && spc.aram[absolute] != 0x00;
         const bool relOk = inSongRegion(relative) && spc.aram[relative] != 0x00;
-        const std::uint16_t dest = effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
-                                       : (absOk ? absolute : relative);
+        // ---- THE TIE-BREAK, NARROWED TO THE CASE THAT CANNOT BE RIGHT -------------------------------
+        //
+        // MEASURED, on the two real gotos track 0 of "The Battle" takes:
+        //
+        //     $1CD0  FA  operand $C07E    absolute $C07E (sample region)   relative $5BCC + $C07E = $1C4A
+        //     $1D87  FA  operand $C13A    absolute $C13A (sample region)   relative $5BCC + $C13A = $1D06
+        //
+        // `dp $06/$07` is $5BCC for this song; the driver's own handler reaches its destination with
+        // `ADDW YA,$06`; the addition WRAPS at 16 bits; and the song's tracks live at $1C27..$20EE. SO THE
+        // RELATIVE READING IS INSIDE THE SONG AND THE ABSOLUTE READING IS 40 KB AWAY IN THE SAMPLES -- and
+        // the code takes the absolute one, because `jumpBaseFromZeroPage` is decided by two bytes of the SPC
+        // ID666 tag area ($25/$26 = A1 02 here).
+        //
+        // WHY THIS IS ASYMMETRIC, AND WHY THAT MATTERS. An earlier attempt overrode whenever the OTHER
+        // reading was closer to the track cluster, and cost 27 of 48 songs their envelope commands. THE
+        // EVIDENCE THAT A JUMP IS MIS-RESOLVED IS NOT SYMMETRIC: it is that the CHOSEN reading lands FAR from
+        // the song while the OTHER lands INSIDE it. For these jumps that is 40 KB against nothing; for a
+        // correct jump, whichever reading was chosen, the alternative is not inside the song either.
+        std::uint16_t clusterLo = 0xFFFF;
+        std::uint16_t clusterHi = 0;
+        for (const std::uint16_t p : song.trackPointers) {
+          if (p == 0) continue;
+          if (p < clusterLo) clusterLo = p;
+          if (p > clusterHi) clusterHi = p;
+        }
+        const auto nearCluster = [clusterLo, clusterHi](std::uint16_t a) {
+          if (clusterLo == 0xFFFF) return false;
+          return a >= static_cast<int>(clusterLo) - 4096 && a <= static_cast<int>(clusterHi) + 4096;
+        };
+        const bool absNear = nearCluster(absolute);
+        const bool relNear = nearCluster(relative);
+        const bool chosenNear = effective.jumpBaseFromZeroPage ? relNear : absNear;
+        const bool otherNear = effective.jumpBaseFromZeroPage ? absNear : relNear;
+        const bool overrideByCluster = (!chosenNear && otherNear) &&
+                                       (effective.jumpBaseFromZeroPage ? absOk : relOk);
+        const std::uint16_t dest = overrideByCluster
+                                       ? (effective.jumpBaseFromZeroPage ? absolute : relative)
+                                       : (effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
+                                                                         : (absOk ? absolute : relative));
         if (!inSongRegion(dest)) {
           // Neither reading lands in the song, so this is unresolved, NOT a desync.
           track.stoppedOnUnresolvedJump = true;
@@ -1313,8 +1350,45 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         const std::uint16_t relative = static_cast<std::uint16_t>(base + raw);
         const bool absOk = inSongRegion(absolute) && spc.aram[absolute] != 0x00;
         const bool relOk = inSongRegion(relative) && spc.aram[relative] != 0x00;
-        const std::uint16_t dest = effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
-                                       : (absOk ? absolute : relative);
+        // ---- THE TIE-BREAK, NARROWED TO THE CASE THAT CANNOT BE RIGHT -------------------------------
+        //
+        // MEASURED, on the two real gotos track 0 of "The Battle" takes:
+        //
+        //     $1CD0  FA  operand $C07E    absolute $C07E (sample region)   relative $5BCC + $C07E = $1C4A
+        //     $1D87  FA  operand $C13A    absolute $C13A (sample region)   relative $5BCC + $C13A = $1D06
+        //
+        // `dp $06/$07` is $5BCC for this song; the driver's own handler reaches its destination with
+        // `ADDW YA,$06`; the addition WRAPS at 16 bits; and the song's tracks live at $1C27..$20EE. SO THE
+        // RELATIVE READING IS INSIDE THE SONG AND THE ABSOLUTE READING IS 40 KB AWAY IN THE SAMPLES -- and
+        // the code takes the absolute one, because `jumpBaseFromZeroPage` is decided by two bytes of the SPC
+        // ID666 tag area ($25/$26 = A1 02 here).
+        //
+        // WHY THIS IS ASYMMETRIC, AND WHY THAT MATTERS. An earlier attempt overrode whenever the OTHER
+        // reading was closer to the track cluster, and cost 27 of 48 songs their envelope commands. THE
+        // EVIDENCE THAT A JUMP IS MIS-RESOLVED IS NOT SYMMETRIC: it is that the CHOSEN reading lands FAR from
+        // the song while the OTHER lands INSIDE it. For these jumps that is 40 KB against nothing; for a
+        // correct jump, whichever reading was chosen, the alternative is not inside the song either.
+        std::uint16_t clusterLo = 0xFFFF;
+        std::uint16_t clusterHi = 0;
+        for (const std::uint16_t p : song.trackPointers) {
+          if (p == 0) continue;
+          if (p < clusterLo) clusterLo = p;
+          if (p > clusterHi) clusterHi = p;
+        }
+        const auto nearCluster = [clusterLo, clusterHi](std::uint16_t a) {
+          if (clusterLo == 0xFFFF) return false;
+          return a >= static_cast<int>(clusterLo) - 4096 && a <= static_cast<int>(clusterHi) + 4096;
+        };
+        const bool absNear = nearCluster(absolute);
+        const bool relNear = nearCluster(relative);
+        const bool chosenNear = effective.jumpBaseFromZeroPage ? relNear : absNear;
+        const bool otherNear = effective.jumpBaseFromZeroPage ? absNear : relNear;
+        const bool overrideByCluster = (!chosenNear && otherNear) &&
+                                       (effective.jumpBaseFromZeroPage ? absOk : relOk);
+        const std::uint16_t dest = overrideByCluster
+                                       ? (effective.jumpBaseFromZeroPage ? absolute : relative)
+                                       : (effective.jumpBaseFromZeroPage ? (relOk ? relative : absolute)
+                                                                         : (absOk ? absolute : relative));
         if (!inSongRegion(dest)) {
           track.stoppedOnUnresolvedJump = true;
           song.unresolvedJumpCount += 1;
