@@ -524,6 +524,8 @@ struct WalkState {
   int transpose = 0;
   // Set when the track issues  (ProgramChange); see the percussion note in the command path.
   bool percussion = false;
+  // The program the track is currently on, from the $EA operand. -1 until the first one.
+  int program = -1;
   std::uint16_t pc = 0;
   std::map<std::uint16_t, int> visits;
   std::vector<std::pair<std::uint16_t, int>> loopStack;  // (body address, remaining or -1)
@@ -778,6 +780,12 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     WalkState st;
     st.pc = start;
     st.octave = kFf5OctaveStartDefault;
+    // AND THE TRACK'S STARTING PROGRAM, so a note carries one even before the first $EA. Most FF5 tracks never
+    // issue a ProgramChange at all -- measured on "104 Hurry! Hurry!", tracks 0-4 and 7 have ZERO $EA events
+    // and only 5 and 6 have any -- so leaving the program unset made most of the music unattributable to an
+    // instrument, which is what broke the cartridge comparison per program. srcnDp IS that instrument: the
+    // driver's own per-track record, and the same byte the importer reads to give a track its opening sample.
+    st.program = static_cast<int>(track.srcnDp);
     std::int32_t events = 0;
 
     while (events < kEventBudget) {
@@ -849,6 +857,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         n.tick = st.tick;
         n.opcode = opcode;
         n.cls = ff5ClassifyNoteOpcode(opcode);
+        n.program = st.program;
         n.noteIndex = noteIndex;
         n.durationIndex = durIndex;
         n.duration = length;
@@ -1189,6 +1198,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       // tracks the cartridge hears an octave lower than this decoder was producing.
       if (opcode == 0xEA) {
         st.percussion = true;
+        st.program = static_cast<int>(spc.aram[(pc + 1u) & 0xFFFF]);
       }
 
       st.pc = static_cast<std::uint16_t>(pc + 1u + width);

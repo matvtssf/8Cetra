@@ -251,6 +251,10 @@ struct Ff5Note {
   std::int32_t sounding = 0;   // duration - 2, the driver's release overlap
   std::uint8_t opcode = 0;
   Ff5NoteClass cls = Ff5NoteClass::Note;
+  // The PROGRAM in force when this note was emitted: the $EA operand of the most recent
+  // ProgramChange on the track, or -1 if the track has issued none. A percussion track changes
+  // program PER HIT, so a note cannot be attributed to an instrument from the track alone.
+  int program = -1;
   int noteIndex = 0;
   int durationIndex = 0;
   bool durationOrderingVerified = false;  // false while docs/44 Q-10 is open
