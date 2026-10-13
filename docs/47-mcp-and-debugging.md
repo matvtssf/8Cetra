@@ -1,18 +1,20 @@
 # 47 — MCP and debugging: making 8Cetra answerable by an LLM
 
-**Status:** written before the code, as the mission requires. §2–§5 are the plan. Sections are
-marked where a claim is a measurement rather than a design decision.
+**Status: P1 and P2 are IN and verified; P3 is not.** This section is the round's record — what shipped,
+what the checks measured, and what is still open. The plan below (§2–§6) is kept as written before the code,
+because it is the specification the implementation is answerable to; where reality differed, the difference
+is recorded in §8 rather than edited out of the plan.
 
-**The problem this exists for.** A user says one of five sentences — *"this note cuts off"*, *"the
-vibrato is wrong"*, *"this track is silent"*, *"it clicks"*, *"the loop point is off"* — and today the
-honest answer costs a round trip: build a fixture, write a probe script, guess which of the 40 CLI
-flags is the right one, read a text dump, and hope the defect is inside the window that dump covers.
-The toolkit is genuinely good (docs/20); what is missing is not measurement capability. It is that
-**none of it can be pointed at the live process**, and none of it speaks a protocol an LLM can call.
+**The problem this exists for.** A user says one of five sentences — *"this note cuts off"*, *"the vibrato
+is wrong"*, *"this track is silent"*, *"it clicks"*, *"the loop point is off"* — and today the honest answer
+costs a round trip: build a fixture, write a probe script, guess which of the 40 CLI flags is the right one,
+read a text dump, and hope the defect is inside the window that dump covers. The toolkit is genuinely good
+(docs/20); what is missing is not measurement capability. It is that **none of it can be pointed at the live
+process**, and none of it speaks a protocol an LLM can call.
 
 This document specifies an MCP server hosted by the application, plus the diagnostics gaps that make
-"comprehensive" not yet true. It is the plan and the reference; the recipes in §5 are the part that
-makes this faster rather than merely better-equipped.
+"comprehensive" not yet true. It is the plan and the reference; the recipes in §5 are the part that makes
+this faster rather than merely better-equipped.
 
 Evidence tags, as docs/32 §0 and docs/35 use them:
 
@@ -23,6 +25,25 @@ Evidence tags, as docs/32 §0 and docs/35 use them:
 | **[C]** | **Code reading** — a fact about the source at a named location. |
 | **[B]** | **Borrowed** from the reference implementation `C:\BPS_Engine` (read-only), with the file cited. |
 | **[U]** | **Unverified / open.** Named, with what would settle it. |
+
+## 0.1 How to use it, in three commands
+
+```powershell
+# 1. The whole transport, out of process, over a real socket (inertness, transport advancing, cursor
+#    contiguity, agreement with psfinfo). Exit 0 = pass, 1 = a check failed, 2 = the harness could not run.
+pwsh -NoProfile -File tools\akseq_mcp_probe.ps1 -BuildDir build-ui
+
+# 2. The same seam in process, as a ctest gate (round trip, transport advanced, refusals).
+ctest --test-dir build-ui -R gate_mcp_transport --output-on-failure
+
+# 3. Drive a live application by hand, and leave it running for an LLM to talk to.
+build-ui\ui\akseq-qt.exe --mcp-port 8791
+python tools\akseq_mcp_client.py --port 8791 --list
+python tools\akseq_mcp_client.py --port 8791 --call akseq_cue_log --args '{"since":0,"limit":8}'
+```
+
+The server is **off** unless `--mcp-port N` (or `AKSEQ_MCP_PORT`) is given: no socket, no thread, no cost.
+
 
 ---
 
@@ -417,3 +438,63 @@ assertion, bounded in time.
 
 Every claim of "done" in the round reports must name: which binary, which check, and what the check
 would do if the change were absent (AGENTS.md §5).
+
+---
+
+## 8. What shipped, and what the checks measured
+
+Written after the code, and kept separate from the plan above so the plan stays a specification rather than a
+description. Every number here is a measurement, not an estimate.
+
+### 8.1 Status against §6
+
+| phase | state | evidence |
+|---|---|---|
+| Phase 0 — this document | **DONE** | committed `dddfcb0` before any code |
+| Phase 1 — transport, state, trace | **DONE** | `ctest` **65/65** including `gate_mcp_transport` (**56 checks**); `tools\akseq_mcp_probe.ps1` **PASS (67 checks)**; zero warnings |
+| Phase 2 — audio and UI | **DONE** | the ten P2 tools implemented in the shell seam; `akseq_render` on 101 The Prelude reports peak 6003, rms 2740 in its first window, i.e. audible |
+| Phase 3 — `akseq_run_gate`, `akseq_experiment` | **PARTLY** | `akseq_run_gate` is IN (restricted to `gate_*` names so it cannot become an arbitrary command runner). `akseq_experiment` is **NOT implemented**: it is listed and refuses by name. |
+
+### 8.2 The six §4 gaps
+
+| gap | status | evidence |
+|---|---|---|
+| `--disasm` silently printed 13.8 % and exited 0 | **FIXED** | [M] `build-mcp\tools\psfinfo.exe`: no count → exit 0, 4570 lines, 0 TRUNCATED; `--disasm F 48` → **exit 4**, 14 TRUNCATED lines. Exit **4**, not 3: 3 already means "fixtures absent, run skipped" tree-wide, and overloading it would let a truncated dump read as a skip. |
+| `--mml-spans` printed `FAIL` and exited 0 | **FIXED before this round** | [M] exits **1**. The underlying `overlaps=1143` is still genuinely violated and is recorded as a defect, not a pass. |
+| `signal_audit.py` not in ctest | **FIXED** | `gate_signal_audit` (test #40) runs it. Its honest worth: the tool has no `sys.exit()`, so the gate cannot fail on an unconnected signal — it makes the audit RUN and puts the numbers in `LastTest.log`. It FAILS (not skips) when no interpreter is found. Measured: declared 48 / connected 42 / internal 3 / **unconnected 3**. The script also had a hardcoded absolute `ui` path, which made a moved checkout scan zero files and still exit 0; fixed. |
+| Qt ignores `PostMessage` clicks | **FIXED** | `akseq_ui_click` / `_key` / `_drag` / `_wheel` inject **in-process** `QMouseEvent`/`QKeyEvent`/`QWheelEvent` through `QApplication::sendEvent`. Not Qt Test: linking it into the shipped exe would add a DLL `package_dist.ps1` does not ship. |
+| no repeatable NES hardware trace | **DOCUMENTED** | docs/20 §20.11 records the absence, measured: `git ls-files scratch` is empty, so the FF3 JSONLs are remembered, not committed. |
+| AGENTS.md's stale `ctest 55/55` | **FIXED** | AGENTS §7 is now a rule ("every test `ctest -N` lists, every `gate_` green") with a dated snapshot, because a count written in prose goes stale — it moved 62 → 64 → 65 within one round. |
+
+### 8.3 Five defects the tools found in themselves
+
+Recorded because each was invisible until a tool was exercised, and each looked like something else:
+
+1. **`kvUint` emitted `"key"value` — no colon.** Every unsigned field was malformed JSON. A strict client
+   dropped the whole `records` array while `next_since` (same emitter) still advanced, so the cursor moved
+   and the records vanished. A whole class of fields silently lost.
+2. **`akseq_stop` was the Space key's toggle.** Mapped onto `transportPlayStop`, stopping a *paused*
+   transport STARTED it and reported success.
+3. **Tracing was enabled before any Player existed**, so it was a no-op and a later load started with
+   tracing off. The intent now lives on the window and is re-applied on load.
+4. **The trace rings were inline `std::array` members** (~600 KB), and `Player` is constructed on the stack
+   in several tests: `pause_resume`, `ff4_import` and `playback_window` all died with 0xC00000FD
+   (STATUS_STACK_OVERFLOW) *before their first printf*. Now heap-allocated behind a `unique_ptr`, which also
+   means an ordinary run allocates nothing.
+5. **`akseq_render` produced silence** and `akseq_ab_render` reported "the image is 0 bytes":
+   `MainWindow::flattened_` is the EDITOR's copy and is empty for a song that was merely opened. The seam
+   now asks the file the shell opened.
+
+### 8.4 New open questions
+
+| # | question | what would settle it |
+|---|---|---|
+| U-7 | **`akseq_ui_click` on a `QAbstractButton` wedges the GUI thread permanently.** [M] The click returned only at the 60 s deadline, and every later tool call then timed out against a thread that never came back; clicks on a `QLineEdit` and a `QFrame` returned instantly, and `akseq_play` through the seam (the same underlying verb) is instant. So it is the button's `clicked` slot, not the audio path, and not the event synthesis. The tool now REFUSES a button unless the caller passes `"allow_buttons": true`, because a synthetic click is an action that runs a slot and a debug seam must not silently brick the application it is debugging. | A stack sample of the wedged GUI thread. Not taken this round, so the rail stands in place of the diagnosis. |
+| U-8 | `akseq_run_gate` picks the first ctest tree it finds (`build-ui` before `build-mcp`), so on a machine with two configured trees it may run a gate built from older sources. | Pass the tree explicitly, or assert the tree's `CMakeCache.txt` mtime against the sources. |
+| U-9 | The `%TEMP%` refusal (`Access is denied` creating a directory under it) is a property of this machine's profile path, not necessarily of another. The default output directory therefore lives beside the checkout, which assumes the checkout is writable. | Try `%LOCALAPPDATA%` as the first choice and fall back to the checkout. |
+
+### 8.5 What an LLM should read first
+
+§0.1 for the commands, §3 for the tool surface and each tool's **cannot** note, and §5 for the recipes.
+§8.4 lists the things this document would otherwise imply are solved.
+
