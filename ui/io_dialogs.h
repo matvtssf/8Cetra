@@ -254,6 +254,18 @@ struct InstrumentMappingResult {
   bool accepted = false;
   bool replaceSoundbank = false;
   std::map<int, int> mapping;
+  // CONVERT OR ARRANGE, for a source that has its own LFO to give up.
+  //
+  // The user's description of the two buttons: Convert "translates over the music from the FF6 music system
+  // into the current driver's (including LFO)", while Arrange "keeps the default FF7 vibrato, and re-maps
+  // the entire song to FF7's samples (as if you were listening to the song in FF7 itself, it would take on
+  // FF7's stylistic choices and it would be arranged)".
+  //
+  // FALSE IS CONVERT, and it is the default because it is the literal translation: a caller that offers
+  // only one button gets the source's own performance rather than a restyling. Only FF6 has a second
+  // meaning for this today -- `akao_snes_import_driver.h`'s `SnesImportOptions::arrange` says which drivers
+  // read it, and which deliberately do not.
+  bool arrange = false;
   // THE REVERB THE USER CHOSE, as a `Sequence::reverbType` value (2 is Studio Medium in `spu_reverb.h`'s
   // table); -1 means the caller asked for no reverb control at all and the import leaves the header alone.
   int reverbType = -1;

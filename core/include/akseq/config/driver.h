@@ -270,7 +270,19 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     {"ff5", "driver.title.ff5", AkaoVersion::Unknown, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 
-    {"ff6", "driver.title.ff6", AkaoVersion::Unknown, DriverStatus::Future,
+    // FF6 IS `Current` NOW, and the entry's numbers were already right for the same reason FF5's are:
+    // eight SPC700 voices, 64 KiB of ARAM, and eight tracks because the V4 header is eight pointers.
+    //
+    // WHAT THIS STATUS UNBLOCKS is the same defect FF5's entry documents, and it would have been identical:
+    // `runningDriver()` answers with the editing target unless the song's driver id is `Current`, so with
+    // FF6 left `Future` an FF6 song's Song Info pane would have reported the PLAYSTATION's hardware --
+    // "PS1 SPU", "ARAM PSX", a 512 KiB budget -- while the import itself worked. The import never depends
+    // on this status, which is exactly how a wrong status sits unnoticed.
+    //
+    // `akaoVersion` stays `Unknown` for the reason FF4's and FF5's do: the field quotes VGMTrans's
+    // PLAYSTATION-authored enum (VERSION_1_0/3_1/3_2). FF6 is AKAO SNES V4 -- a different enum from a
+    // different codebase (docs/49 section 1) -- so `UnsupportedVersion`-style guesses are a category error.
+    {"ff6", "driver.title.ff6", AkaoVersion::Unknown, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 };
 

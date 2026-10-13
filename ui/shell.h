@@ -999,6 +999,12 @@ class MainWindow : public QMainWindow {
   // THE MODAL'S "Replace Soundbank" CHOICE. It used to be set by the dialog and then thrown away, so the
   // button did nothing an "Apply Mapping" did not. It now selects the bank the import plays through.
   bool replaceSnesBank_ = false;
+  // WHICH OF THE MODAL'S TWO ACCEPT PATHS WAS TAKEN, for a source whose modulators have to travel or be
+  // replaced. The modal's two buttons already say what the user described -- "Convert Original" carries the
+  // source's own LFO, "Arrange to Driver" keeps the target's -- and this is the flag that makes them differ.
+  // Only the FF6 converter reads it (`SnesImportOptions::arrange`); FF4 and FF5 ignore it, which is a fact
+  // about their sources rather than a silent failure.
+  bool snesArrange_ = false;
   // One printable line about the bank that was built, for `snesImportReport`.
   std::string snesBankDetail_;
   // What the last PSF export did to the image - the splice's numbers, recorded by `psfBankRewrite` and

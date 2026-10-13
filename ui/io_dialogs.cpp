@@ -1207,6 +1207,10 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   connect(replaceBtn, &QPushButton::clicked, this, [this, collect]() {
     result_.accepted = true;
     result_.replaceSoundbank = true;
+    // CONVERT. The label is "Convert Original", and for a source with its own LFO that is exactly what the
+    // user described: "translates over the music from the FF6 music system into the current driver's
+    // (including LFO)". So the source's own modulators are CARRIED, not replaced.
+    result_.arrange = false;
     collect();
     accept();
   });
@@ -1224,6 +1228,17 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   connect(applyBtn, &QPushButton::clicked, this, [this, collect]() {
     result_.accepted = true;
     result_.replaceSoundbank = false;
+    // ARRANGE. The label is "Arrange to Driver", and the user's description of the ARRANGE button is:
+    // "keeps the default FF7 vibrato, and re-maps the entire song to FF7's samples (as if you were
+    // listening to the song in FF7 itself, it would take on FF7's stylistic choices and it would be
+    // arranged)". So the source's LFO is DELIBERATELY DISCARDED -- that is what "takes on FF7's stylistic
+    // choices" means for a modulator -- and the mapping goes onto the target's own palette.
+    //
+    // THE BUTTONS THE USER DESCRIBED THEREFORE ALREADY EXIST under these two labels; what was missing is
+    // that `arrange` was never set, so both paths emitted the same modulators. It is set here, and it is
+    // the ONLY difference the flag carries: the bank choice stays `replaceSoundbank`, which is the button's
+    // own existing meaning ("Convert Original" replaces the bank, "Arrange to Driver" does not).
+    result_.arrange = true;
     collect();
     accept();
   });

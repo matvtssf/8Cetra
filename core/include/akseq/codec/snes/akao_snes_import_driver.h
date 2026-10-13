@@ -73,6 +73,19 @@ struct SnesImportOptions {
   std::vector<std::pair<int, int>> transpose;
   int reverbType = 7;
   bool convertSwellsToExpressionFade = true;
+
+  // ARRANGE RATHER THAN CONVERT, for a driver whose source has an LFO to give up. The user described the
+  // difference: Convert translates the source's music system into the target's INCLUDING its LFO, while
+  // Arrange keeps the TARGET's default vibrato and re-maps the song onto the target's own samples, "as if
+  // you were listening to the song in [the target] itself".
+  //
+  // IT IS FALSE BY DEFAULT AND THAT IS THE HONEST DEFAULT: Convert is the literal translation, and a
+  // caller that has not thought about it wants the source's own performance rather than a restyling.
+  //
+  // A DRIVER THAT HAS NO LFO CONCEPT IGNORES IT. FF4's and FF5's converters do not read it, so turning it
+  // on for them changes nothing — which is a fact about their sources rather than a silent failure, and
+  // this comment is where a reader learns it instead of inferring it from an unused parameter.
+  bool arrange = false;
 };
 
 // THE CONTRACT. Every method is pure with respect to the application: the same bytes and options must give

@@ -1526,6 +1526,34 @@ std::shared_ptr<const AkaoBank> akaoSnesBankForImport(std::string_view driverId,
   // this project keeps having to unpick. `detail` is always set on this path so a caller can say why.
   if (driverId == "ff4") return buildFf4BankForImport(rom, spc, detail);
   if (driverId == "ff5") return buildFf5BankForImport(rom, spc, detail, songTitle);
+  if (driverId == "ff6") {
+    // THE FF6 BANK IS NOT BUILT YET, AND IT SAYS SO RATHER THAN RETURNING SOMETHING WRONG.
+    //
+    // The library IS ready: 71 ROM-sourced samples, content-keyed, verified 71/71 by round trip and by
+    // `brr == rom[romAddress..+length]` re-read from disk (FF6SNES/sample_library.json). What is missing is
+    // the PROGRAM -> SAMPLE join, and it is missing for a measured reason rather than an oversight:
+    //
+    // FF6's `$DC ProgramChange n` writes n straight into SRCN, so a program IS a SLOT -- but WHICH SAMPLE a
+    // slot holds is PER SONG. The library is content-keyed, so one library row can appear in many slots (row
+    // 15 appears in slots 32..40) and one slot holds many different rows across the corpus: slot 33 is
+    // occupied by 24 distinct library rows, slot 36 by 26, slot 35 by 26. A single program->row table is
+    // therefore not merely imprecise, it is wrong for most songs -- and a bank built on it would play the
+    // wrong sample while reporting success, which is the failure shape this file's other builders exist to
+    // prevent.
+    //
+    // WHAT WOULD CLOSE IT: the per-song slot table. It is obtainable -- the snapshots carry it and the
+    // extraction already reads it -- and the manifest needs one more field per row, `slotsBySong`. Until
+    // that lands, the FF6 import plays through the caller's own bank (the FF7 one) with the mapping the
+    // modal chose, which is honest and audible; only the Replace-Soundbank path is unavailable.
+    if (detail != nullptr) {
+      *detail =
+          "FF6 bank: not built yet. The sample library is ready (71 ROM-sourced samples), but its "
+          "program-to-sample join is PER SONG and the library is content-keyed, so a single table would "
+          "play the wrong sample for most songs (slot 33 alone holds 24 distinct library rows across the "
+          "corpus). The join needs the per-song slot table, which the extraction can emit.";
+    }
+    return nullptr;
+  }
   if (detail != nullptr) {
     *detail = "no SNES bank builder for driver '" + std::string(driverId) + "'";
   }

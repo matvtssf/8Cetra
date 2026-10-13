@@ -6516,6 +6516,48 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
 
   ff5RomMode_ = false;
 
+  // ---- FF6, AND THE BRANCH IS ASKED OF THE REGISTRY RATHER THAN OF A TITLE STRING -------------------
+  //
+  // FF6 needs the same treatment FF5's block above gives it, and for a related reason: its songs are NOT in
+  // the FF4 shape `listSnesSongs` looks for, so the FF4 path below would refuse a perfectly good cartridge.
+  // But the MECHANISM is different and that difference is worth keeping in one place. FF5's block does a
+  // literal `"FINAL FANTASY 5"` title compare and a direct `probeFf5Rom` call, which is exactly the
+  // hand-written two-way test the FF5 comment at the bottom of this function records as having been wrong
+  // once already. FF6 therefore goes through the DRIVER REGISTRY: `akaoSnesDriverForRom` probes every
+  // registered driver and takes the first that claims the image, so a fourth game becomes a registry entry
+  // rather than a fourth title compare here.
+  //
+  // WHAT THE FF6 PATH DOES NOT DO, stated so nobody has to infer it: it does not read a `.spc`. FF6's V4
+  // song headers are in the cartridge, so the list is the ROM's own and the decode never leaves it.
+  if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+      importDriver != nullptr && std::string_view(importDriver->id) == "ff6") {
+    if (importDriver->listSongs == nullptr) {
+      romRefusal_ = "the FF6 driver cannot list songs, which is a fact about this build rather than the ROM";
+      statusBar()->showMessage(QString::fromStdString(romRefusal_), 12000);
+      romBytes_.clear();
+      romPath_.clear();
+      romInfo_ = {};
+      return;
+    }
+    snesSongs_.clear();
+    for (const akseq::codec::snes::SnesImportSong& s : importDriver->listSongs(romBytes_)) {
+      akseq::codec::snes::SnesSongEntry entry;
+      entry.index = s.index;
+      entry.title = s.title;
+      entry.romOffset = 0;  // a table entry, not a ROM address
+      entry.length = 0;
+      snesSongs_.push_back(std::move(entry));
+    }
+    driverId_ = importDriver->id;
+    romRefusal_.clear();
+    statusBar()->showMessage(uiText("status.rom.ff5Loaded",
+                                    {{"songs", std::to_string(snesSongs_.size())},
+                                     {"file", romPath.filename().string()}}),
+                             9000);
+    if (!suppressModals_) showSongListDialog(SongListDialog::Mode::Rom);
+    return;
+  }
+
 
   auto info = akseq::codec::snes::probeSnesRom(romBytes_);
   if (!info.valid) {
@@ -7614,6 +7656,148 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     //
     songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
     return openSpcBytes(*image, error, QString::fromStdString(snesEntry.title));
+  }
+
+  // ---- AN FF6 ROM SONG: THE DRIVER'S OWN DECODE, ITS OWN ROWS, AND THE MODAL THE USER ASKS FOR ------
+  //
+  // The user's expectation, verbatim: "the user can open the FF6 rom, find the entire song list, select a
+  // song, a mapping modal pops up with the BRR samples on the left column and the output driver's sample
+  // list on the right. Clicking 'Convert' translates over the music from the FF6 music system into the
+  // current driver's (including LFO) ... and clicking 'Arrange' keeps the default FF7 vibrato, and re-maps
+  // the entire song to FF7's samples".
+  //
+  // HOW THIS DIFFERS FROM THE FF4 PATH BELOW, and why it is a branch rather than more of that code. The FF4
+  // block builds its row list from `snesEntry.sampleIds` (a manifest the ROM carries), reads names out of
+  // `FF4SNES/names.json`, and calls `decodeSnesSongToFf7`. FF6 has NONE of those: its rows are the samples
+  // the SONG names, the driver answers them (that is what `mappingRows` is for), and there are deliberately
+  // NO NAMES AT ALL -- the user names every sample themselves, so this path must not invent one.
+  //
+  // THE MODAL IS STILL SHOWN, WITH UNNAMED ROWS. That is the requirement rather than an unfinished state:
+  // the left column lists the FF6 samples as neutral placeholders because those are the facts, and the
+  // right column lists the FF7 catalogue, which IS named. A modal that refused to open until the user had
+  // named the samples would make the feature unusable in exactly the window where they want to try it.
+  if (const auto* importDriver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+      importDriver != nullptr && std::string_view(importDriver->id) == "ff6") {
+    // THE PER-IMPORT LATCH, as everywhere else: one decision per import, always asked.
+    rememberedSnesMapping_.clear();
+    rememberedSnesTranspose_.clear();
+
+    // The FF7 catalogue has to exist before the modal, for the reason the FF4 path documents at length:
+    // the OUTPUT column is the set being mapped INTO, and an empty model makes every row "no suggestion".
+    if (instrumentModel_.empty() && !flattened_.empty()) {
+      std::size_t articulationCount = 0;
+      if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
+        articulationCount = found->articulationCount();
+      }
+      instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
+      QString jsonPath = targetInstrumentManifestPath();
+      if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
+      QFile jsonFile(jsonPath);
+      if (!jsonPath.isEmpty() && jsonFile.exists() &&
+          jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const std::string jsonText = jsonFile.readAll().toStdString();
+        jsonFile.close();
+        std::string jsonError;
+        akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
+      }
+    }
+
+    // THE ROWS, ASKED OF THE DRIVER. FF6 writes `$DC ProgramChange` straight into SRCN, so these numbers
+    // ARE sample numbers -- there is no drum table and no KEY_BIAS to translate them through.
+    std::vector<int> ids;
+    if (importDriver->mappingRows != nullptr) {
+      ids = importDriver->mappingRows(romBytes_, snesEntry.index);
+    }
+    // NAMES ARE EMPTY ON PURPOSE. `nameForRow` returns nothing until the user has named the library, and
+    // the driver's contract says an empty string is a legitimate answer the caller falls back from.
+    std::map<int, std::string> ff6Names;
+    std::map<int, int> ff6Gm;
+    std::map<int, akseq::config::InstrumentKind> ff6Kinds;
+
+    if (!ids.empty() && !snesAutoMap_) {
+      ++snesMappingAsks_;
+      snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
+      if (!snesMappingProbe_) {
+        // THE PREVIEW BANKS. The source side is the FF6 bank, which is not built yet (the library is being
+        // extracted from the ROM and the user names it afterwards), so an empty source bank makes the
+        // input audition fall back to the synthetic preview -- stated here rather than left to be
+        // discovered, because a preview button that beeps while claiming to demonstrate FF6's samples is
+        // exactly the FF4 defect this block's counterpart records.
+        akseq::ui::ImportPreviewBanks preview;
+        preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {}, nullptr);
+        preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "import step");
+        preview.image = flattened_;
+        InstrumentMappingDialog mapDlg(theme_, ids, ff6Names, ff6Gm, instrumentModel_, this, ff6Kinds,
+                                       preview);
+        mapDlg.setPlayback(&playback_);
+        if (mapDlg.exec() != QDialog::Accepted) {
+          // CANCEL DOES NOT IMPORT, and the empty error follows this project's io convention (empty =
+          // cancelled, non-empty = failed) so the caller stays silent rather than reporting a failure.
+          if (error != nullptr) error->clear();
+          return false;
+        }
+        auto res = mapDlg.result();
+        rememberedSnesMapping_ = res.mapping;
+        rememberedSnesTranspose_ = res.transpose;
+        // CONVERT vs ARRANGE. This is the one driver where the modal's second button means something
+        // different, so the choice travels to the converter rather than being collapsed into the mapping.
+        snesArrange_ = res.arrange;
+        replaceSnesBank_ = res.replaceSoundbank;
+        songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+      }
+    } else if (!ids.empty() && snesAutoMap_) {
+      // A scripted import answers for itself: no names to score against, so every row keeps the converter's
+      // own default (which for FF6 is the sample number itself, since program IS SRCN).
+      songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
+    }
+
+    akseq::codec::snes::SnesImportOptions opts{};
+    for (const auto& [sampleId, program] : rememberedSnesMapping_) {
+      opts.instrumentMapping.emplace_back(sampleId, program);
+    }
+    for (const auto& [sampleId, semis] : rememberedSnesTranspose_) {
+      opts.transpose.emplace_back(sampleId, semis);
+    }
+    opts.reverbType = 7;
+    opts.convertSwellsToExpressionFade = true;
+    opts.arrange = snesArrange_;
+
+    if (importDriver->decodeRomSong == nullptr) {
+      if (error) *error = QStringLiteral("FF6 decode: this build's FF6 driver cannot decode a ROM song");
+      return false;
+    }
+    auto decoded = importDriver->decodeRomSong(romBytes_, snesEntry.index, opts);
+    if (!decoded.ok()) {
+      if (error) {
+        *error = QStringLiteral("FF6 decode: %1").arg(QString::fromStdString(decoded.error.detail));
+      }
+      return false;
+    }
+
+    seq_ = std::move(decoded.value);
+    songPath_ = QStringLiteral("[%1] %2")
+                    .arg(QString::fromStdString(romPath_.stem().string()))
+                    .arg(QString::fromStdString(snesEntry.title));
+
+    // THE IMPORT'S OWN DIAGNOSTICS TRAVEL INTO THE SEQUENCE, so the trace of what Convert gave up (a
+    // dropped FIR, a per-voice echo the target cannot express) is visible rather than inferred.
+    std::string playError;
+    std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
+    if (replaceSnesBank_) {
+      std::string detail;
+      bankOverride = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {}, nullptr, &detail);
+      snesBankDetail_ = detail;
+    }
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, "FF6 sample bank")) {
+      statusBar()->showMessage(uiText("status.playback.unavailable", {{"detail", playError}}));
+    }
+    undo_.reset(seq_);
+    selectedEditTrack_ = -1;
+    selectedEditIndex_ = 0;
+    refreshEditActions();
+    resetReverbPlaybackState();
+    refreshFromModel();
+    return true;
   }
 
   // ---- THE BANK CHOICE IS PER IMPORT, AND DEFAULTS TO THE FF7 BANK --------------------------------

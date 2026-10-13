@@ -10,6 +10,11 @@
 #include "akseq/codec/snes/akao_snes_v1.h"
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
+// THE FF6 PATH. Its ROM loader is the whole import: FF6 ships its V4 headers in the cartridge, so unlike
+// FF5 there is no snapshot to synthesise and no snapshot converter to keep in step with the ROM one.
+#include "akseq/codec/snes/akao_snes_v4_convert.h"
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
 // For `buildFf5MappingSource`, which answers the FF5 driver's `mappingRows`: the rows are the programs the
 // song's SEQUENCE selects, so they come from the decoded events rather than from a table, and a caller
 // cannot work them out without decoding first -- which is exactly why the driver answers this itself.
@@ -44,6 +49,20 @@ Ff5ConvertOptions ff5Options(const SnesImportOptions& o) {
   for (const auto& [sampleId, semis] : o.transpose) out.instrumentTransposeSemitones[sampleId] = semis;
   out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
   out.reverbType = o.reverbType;
+  return out;
+}
+
+// THE ONE DRIVER WITH TWO PATHS. `arrange` is the difference between the modal's Convert and Arrange
+// buttons (docs/50 section 13 and the header of `akao_snes_v4_convert.h`), and it is translated here for
+// the same reason the other two are: a field added to the contract and translated in only one place would
+// make the modal's two buttons behave identically and look like a UI fault.
+Ff6ConvertOptions ff6Options(const SnesImportOptions& o) {
+  Ff6ConvertOptions out;
+  for (const auto& [sampleId, program] : o.instrumentMapping) out.instrumentMapping[sampleId] = program;
+  for (const auto& [sampleId, semis] : o.transpose) out.instrumentTransposeSemitones[sampleId] = semis;
+  out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
+  out.reverbType = o.reverbType;
+  out.arrange = o.arrange;
   return out;
 }
 
@@ -163,6 +182,68 @@ base::Result<akseq::codec::akao::Sequence> ff5DecodeSpc(std::span<const std::uin
                                                        const SnesImportOptions& options) {
   return decodeFf5SpcToFf7(spc, ff5Options(options));
 }
+
+// --- FF6 -------------------------------------------------------------------------------------------
+
+bool ff6ProbeRom(std::span<const std::uint8_t> rom) { return probeFf6Rom(rom).isFf6Rom; }
+
+// FF6 HAS NO SNAPSHOT PATH, and saying so here is the point of `probeSpc` being allowed to be null.
+//
+// The user's constraint is explicit: the `.spc` files are musical reference and oracle only, because the
+// whole sample library must be supported for the output library that is coming, and "SPC support comes
+// later". So rather than a probe that answers "no", this driver's `probeSpc` is NULL -- a driver that
+// cannot read an image says so by not offering the method, which the contract above calls out as "a fact
+// about the driver rather than an error for the caller to interpret".
+std::vector<SnesImportSong> ff6ListSongs(std::span<const std::uint8_t> rom) {
+  std::vector<SnesImportSong> out;
+  const Ff6RomProbe probe = probeFf6Rom(rom);
+  if (!probe.isFf6Rom) return out;
+  out.reserve(kFf6RomSongCount);
+  for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+    SnesImportSong song;
+    song.index = static_cast<int>(i);
+    song.title = kFf6RomSongs[i].title;
+    song.driverId = "ff6";
+    // THE VERIFIED FLAG TRAVELS WITH THE SONG, so a caller can offer a song with a stated caveat rather
+    // than hiding it. Four of the 77 end at an `$FC CpuControlledJump` whose destination the game CPU
+    // writes (docs/49 section 11), and their decode is a LOWER BOUND -- which the song's own import
+    // reports. Unlike FF5, the flag here is not "can this be reproduced at all": every FF6 song decodes,
+    // and what differs is whether the decode is the WHOLE song.
+    song.verified = ff6RomSongIsComplete(i);
+    out.push_back(std::move(song));
+  }
+  return out;
+}
+
+std::vector<int> ff6MappingRows(std::span<const std::uint8_t> rom, int songIndex) {
+  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf6RomSongCount) return {};
+  // THE ROWS ARE THE SAMPLES THE SONG ACTUALLY NAMES. FF6's `$DC ProgramChange` writes its operand
+  // straight into SRCN, so the operand IS the sample number -- there is no drum table and no KEY_BIAS to
+  // translate it through (docs/49 section 10A) -- and the mapping modal's rows are therefore read out of
+  // the decoded sequence rather than from a directory the song would have to carry.
+  //
+  // A SONG THAT DOES NOT DECODE STILL ANSWERS. Returning empty for a song whose walk stopped early would
+  // hide exactly the songs whose mapping is most interesting, which is the defect the contract's
+  // `mappingRows` comment records for FF5.
+  auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[static_cast<std::size_t>(songIndex)]);
+  if (!decoded.ok()) return {};
+  return decoded.value.sampleIds;
+}
+
+base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSong(std::span<const std::uint8_t> rom,
+                                                           int songIndex,
+                                                           const SnesImportOptions& options) {
+  if (songIndex < 0 || static_cast<std::size_t>(songIndex) >= kFf6RomSongCount) {
+    return {akseq::codec::akao::Sequence{},
+            base::Error{base::Code::NoSequence,
+                        "FF6: song index " + std::to_string(songIndex) + " is outside the table"}};
+  }
+  return decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(songIndex), ff6Options(options));
+}
+
+// FF6's own names: none yet, and empty is a legitimate answer the caller falls back from. The user names
+// every sample themselves, so a driver that invented names here would be putting words in their mouth.
+std::string ff6NameForRow(std::span<const std::uint8_t>, int, int) { return {}; }
 
 // --- THE DRIVERS' OWN INSTRUMENT NAMES ---------------------------------------------------------------
 //
@@ -310,6 +391,12 @@ constexpr SnesImportDriver kDrivers[] = {
      ff4MappingRows, ff4NameForRow},
     {"ff5", "Final Fantasy V", ff5ProbeRom, ff5ProbeSpc, ff5ListSongs, ff5DecodeRomSong, ff5DecodeSpc,
      ff5MappingRows, ff5NameForRow},
+    // FF6'S `probeSpc` AND `decodeSpc` ARE NULL, AND THAT IS THE DRIVER SAYING WHAT IT IS. A V4 song is
+    // read from the cartridge; a snapshot is not an import path here (the user's constraint, and the
+    // reason the whole sample library is being built from the ROM). Null is the contract's own way of
+    // saying "this driver cannot do that", so the shell does not have to special-case the game.
+    {"ff6", "Final Fantasy VI", ff6ProbeRom, nullptr, ff6ListSongs, ff6DecodeRomSong, nullptr,
+     ff6MappingRows, ff6NameForRow},
 };
 
 }  // namespace

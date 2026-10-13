@@ -1016,6 +1016,37 @@ Recorded in the spirit of docs/44 §5A, because each one cost time in this round
 
 ---
 
+## 12A. Multiple loop points, and the one command that selects a loop from outside the sequence
+
+**See [51-ff6-multiple-loop-points.md](51-ff6-multiple-loop-points.md).** §4 of this document lists
+`$FC CpuControlledJump` as one row of the command table and records, in §11, that **four songs could
+not be decoded to a terminator — `314a Dancing Mad (part 1)`, `116 The Phantom Train`, `105 Battle
+Theme` and `315b` — because their tracks hit `$FC`**. That is not a decoding failure; it is the
+mechanism, and the new document measures it.
+
+**[V] The short form, so this section is useful without opening the other one.** `$FC`'s handler at
+ARAM `$1759` reads its two operand bytes and then tests `mov a $8f / and a $dd / beq $176f` — the
+jump is taken **only if the voice's bit in `dp $DD` is set, and taking it clears the bit**. `dp $DD`
+is written by the **game CPU** through the APU ports, so **the sequence carries the `$FC`
+destination but not the decision**, and a ROM-only decoder cannot know which of the two
+continuations the cartridge would take.
+
+**[V] And `Dancing Mad`'s `314a`/`314b`/`314c` are the case in point.** They are three snapshots of
+the **one** sequence at header `0x095559` (§11) — three phases of the same boss fight — and it uses
+**16 `$FC` sites, two per track**: a head gate at tick 2688 (track 5 at 1824) whose destination
+begins a second, differently-looped region, and a second gate inside that region. Following both
+directions of `$FC` is what makes the song decodable at all; the single-direction walk this
+document's census uses stops at tick 2688 and reports `notes 356`, `tracks_decoded 0`, which is a
+**lower bound on the opening section, not the song**.
+
+**No other AKAO driver here can do this** — FF4/FF5's `$F5 LoopBreak` is a volta decided by its own
+count, and FF7's `0xF0`/`0xF1` are conditional on the loop counter. The reason is structural: a
+loop selected by external state needs a condition the sequence cannot contain. That, the full
+per-track measurements, and the product decision it forces are in
+[51-ff6-multiple-loop-points.md](51-ff6-multiple-loop-points.md).
+
+---
+
 ## 13. Open questions
 
 | # | question | what would close it |
