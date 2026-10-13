@@ -199,6 +199,49 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
   return addr >= kSongRegionLow && addr < kSongRegionHigh;
 }
 
+// ---- THE BOUND THAT ADMITS THE SAMPLES, AND THE USER-VISIBLE DEFECT IT CAUSES ------------------------
+//
+// `kSongRegionHigh` is $D200, and everything between the song's last byte and $D200 IS SAMPLE DATA -- BRR
+// wavetables, every byte of which reads as a note or a command because they are not sequence bytecode and do
+// not know it. A walk that reaches there manufactures music out of a waveform.
+//
+// MEASURED, on "The Battle" loaded from its own snapshot. The application reports this in its diagnostics:
+//
+//     1 x operand 28 = 7 BPM
+//     1 x tempo from the song's own $F3 operand
+//     decoder: tempo: no `$F3` in this song's stream; took `dp $7D` = 150
+//     decoder: track 0 has a $F4 tempo fade at $C0BE; the ramp is NOT modelled
+//     decoder: track 6 has a $F4 tempo fade at $C4FF; the ramp is NOT modelled
+//
+// Three things are wrong in those five lines at once. The song is given a tempo of SEVEN BPM -- five ticks a
+// second, three seconds between notes. The decoder says in the same breath that the stream has no `$F3` and
+// that it took 150 from the song state, yet a tempo is emitted "from the song's own `$F3` operand". And the
+// fades it found sit at $C0BE and $C4FF, which are ABOVE THE SONG'S OWN DATA END OF $490E and inside the
+// sample region.
+//
+// SO THE WALK LEFT THE SEQUENCE and read a tempo and a pile of notes out of a wavetable. That is the user's
+// "TEMPOS ARE BROKEN", and it is very likely their "SEQUENCES ARE OUT OF ORDER" as well: garbage notes are out
+// of order by construction, which is why a song that never leaves the sequence -- song 3, checked tick by tick
+// -- shows zero inversions while the songs they hear as jumbled do not.
+//
+// WHAT LETS IT OUT IS THIS HELPER, USED IN TWO PLACES WHERE THE SONG'S OWN END IS WHAT BELONGS:
+//
+//   * the walk's desync check, `if (!inSongRegion(pc))` -- whose own comment SAYS the upper bound is "the
+//     song's own data end (see `songDataEnd` above), NOT `inSongRegion`'s $D200". THE COMMENT WAS WRITTEN AND
+//     THE CODE WAS NOT CHANGED; it still called this function. A comment is not a bound;
+//   * the jump filter, `inSongData`'s absence at the `$FA` handler, where a destination of $C0BE passes
+//     `inSongRegion` and is therefore ACCEPTED and followed.
+//
+// AND A FIX WAS ATTEMPTED AND REVERTED, so the next attempt starts further along. Bounding both places by
+// `song.dataEndAddress` -- which IS set before the walk, at the assignment that stores it on the song -- makes
+// the decode stop where it should on "The Battle", and BREAKS TWO TESTS: `ff5_convert` reports "ADSR reaches
+// the output as FF7 envelope commands (counted 0)" and `ff5_decode`'s pinned digest moves. A bound that
+// removes every ADSR command is too tight for at least one song, so `songDataEnd` -- defined as the lowest
+// non-resident sample-directory start -- is NOT the right ceiling on its own. The next attempt should find out
+// WHY it is too small for that song rather than loosening the number until the tests pass, because loosening it
+// is what produced this defect in the first place.
+//
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------
