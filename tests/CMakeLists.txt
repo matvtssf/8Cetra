@@ -199,6 +199,21 @@ target_compile_definitions(ff5_bank PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}
 add_test(NAME ff5_bank COMMAND ff5_bank)
 set_tests_properties(ff5_bank PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE FF5 GM NUMBERS, READ BY THE APPLICATION'S OWN LOADER. `FF5SNES/instruments.json` carried -1 in
+# every `gm_patch` until the round that filled them in, and a file of numbers is worth nothing if the
+# reader does not read it -- this project already shipped a build where the GM fields showed -1
+# because nothing loaded the file at all. So this test calls `loadInstrumentJson`, the same function
+# ui/shell.cpp calls, and asserts what the model holds: the 40 named samples' numbers, the
+# program-vs-percussion-note collisions (harp 46 is not Open Hi-Hat; flute 73 is not Short Guiro),
+# and that the 358 stub entries are markers WITHOUT the drum flag. Fixture-gated: FF5SNES/ is not
+# committed, so it exits 3 and CTest reports SKIP without the file.
+add_executable(ff5_gm_json ff5_gm_json.cpp)
+target_link_libraries(ff5_gm_json PRIVATE akseq_core)
+target_compile_options(ff5_gm_json PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_gm_json PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_gm_json COMMAND ff5_gm_json)
+set_tests_properties(ff5_gm_json PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 -> FF7 CONVERSION. The converter is what makes an FF5 song editable here, and until this
 # existed it was verified only by a harness under `scratch/`, which is not in the build and so could
 # not fail a gate. Asserts the properties that matter: the tick timeline is preserved EXACTLY (FF5's
