@@ -200,6 +200,31 @@ int main() {
     using akseq::codec::snes::ff5PeriodForTempoOperand;
     constexpr double kFreqV1 = 0x43D1;
     constexpr double kClockPer8 = 33868800.0 / 8.0;
+    // ---- AND THE ABSOLUTE RATE, WHICH IS THE PART THAT WAS WRONG FOR ROUNDS -----------------------
+    //
+    // The round trip below proves the two halves agree with EACH OTHER; it cannot notice that both are
+    // scaled wrongly, and for a long time both were -- every FF5 song played 4.10 times too fast because
+    // the law treated the SPC700 timer's overflow as the music tick when the driver divides it by four.
+    // This pins the absolute rate against the CARTRIDGE rather than against the law, so a revert of that
+    // division fails here instead of shipping.
+    //
+    // The numbers: "Hurry! Hurry!" carries tempo operand 170, and the cartridge's note onsets land on a
+    // 20-frame grid, so 20/60.0988 = 332.8 ms. Our notes are twelve ticks apart, so the twelve-tick grid
+    // must be about 333 ms -- a tick of 27.1 ms and a rate near 36.9 ticks/s.
+    {
+      const double bpm = ff5BpmForTempoOperand(170);
+      const double msPerTick = 60000.0 / (bpm * 48.0);
+      const double gridMs = msPerTick * 12.0;
+      const double cartridgeGridMs = 20.0 / 60.0988 * 1000.0;
+      std::printf("  tempo operand 170 -> %.2f BPM, %.4f ms/tick, 12-tick grid %.1f ms (cartridge %.1f ms)\n",
+                  bpm, msPerTick, gridMs, cartridgeGridMs);
+      // A TOLERANCE, NOT AN EQUALITY: the cartridge's grid is measured from onsets resolved to one frame,
+      // about 5 per cent. Within that the grids must agree, where the old law was 4.1 times out.
+      check(std::fabs(gridMs - cartridgeGridMs) / cartridgeGridMs < 0.06,
+            "the 12-tick note grid matches the cartridge's 20-frame grid");
+      check(msPerTick > 26.0 && msPerTick < 28.0,
+            "a tick is about 27 ms, not the 6.8 the undivided timer gave");
+    }
     const auto readBack = [](std::uint16_t period) {
       return 60.0 / (48.0 * (65536.0 / static_cast<double>(period)) * (kFreqV1 / kClockPer8));
     };
