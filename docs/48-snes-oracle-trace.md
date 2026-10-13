@@ -119,6 +119,35 @@ for their windows: the instrument set they observed is exactly the set that song
 produce that set. What does NOT argue for it is any check, because there was none. **Short windows taken early
 are the ones to trust; the long ones carry this uncertainty and should be re-taken with a guard.**
 
+## 2c. TWO DATA-QUALITY TRAPS IN THE TRACE ITSELF, both found by trying to remove a guess
+
+Section 2 filtered the load transient with a CONSTANT -- first 1000 frames, then 1400 -- and a constant that has
+already been wrong once is not a method. The obvious principle is available: **a frozen voice decays and is never
+re-keyed, while a note the song plays is KEYED ON, so the trace's own key-on records should say where the music
+starts, with no number to choose.** It does not work, and the two reasons are worth recording because both are
+properties of the RECORDING rather than of the cartridge.
+
+**TRAP 1: `kon` IS A SAMPLED BOOLEAN, NOT A KEY-ON EVENT.** The tracer recorded `1` whenever the `$4C` register
+happened to read non-zero at the moment it sampled. The S-DSP CLEARS `$4C` once the key-on is latched, so catching
+it is luck -- this trace has 23 of them across 6400 rows, which is what the sampler caught and not what the song
+played. **A field that is true when a condition is observed and false when it is merely missed cannot detect the
+condition.** Recording the register is not the same as recording the event.
+
+**TRAP 2: THE ROWS ARE NOT SORTED BY FRAME.** The trace covers frames 1..2896 in a scrambled order -- the first
+row is frame 402, and there are rows at frame 46, 205 and 546 further down. Any analysis that assumes "the first
+matching row is the earliest" is therefore wrong, and the first attempt at the key-on filter fell straight into
+it: it read the first key-on as frame 46, INSIDE the transient, and produced a 24-per-cent mismatch that was
+pure contamination rather than a finding.
+
+**WHAT SURVIVES.** Section 2's empirical cutoff stands, and so does the round-19 result measured with it -- 8 of
+10 instruments exact and 3 per cent of keys missing -- because that filter compares `frame` VALUES and does not
+care what order the rows arrived in. The lesson is narrower than "the trace is bad": **a filter over a field is
+safe, a filter over a position is not, and a flag is only a flag if missing the event cannot clear it.**
+
+**WHAT A FUTURE TRACER MUST DO**: read `$4C` in a burst tight enough that a set bit cannot be missed between
+samples, or better, record the key-on from the DRIVER's side, where it is an instruction rather than a register
+state. And SORT the rows by frame before writing them, so no later analysis has to know.
+
 ## 3. THE TWO DECODE PATHS — say which one you measured
 
 The application imports through `buildFf5SpcFromRom`, which synthesises an ARAM image from the cartridge. A
