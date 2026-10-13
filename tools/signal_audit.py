@@ -1,8 +1,22 @@
 import io
+import os
 import re
 import glob
 
-ui = r'C:\AI_Work\Akao_Sequencer\ui'
+# RESOLVED FROM THIS FILE, NOT HARDCODED. `ui` used to be the literal
+# `C:\AI_Work\Akao_Sequencer\ui`, which is correct on exactly one machine at one checkout location. Move
+# the repo (or run a copy) and `glob` returns nothing: the audit printed "0 declared signals, 0
+# connected" and exited 0 - a green check that scanned no files at all, which is the same class of
+# defect this audit was written to catch.
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ui = os.path.join(REPO_ROOT, 'ui')
+
+# An empty scan is a FAILURE, not a pass. Without this, a moved/renamed `ui/` produced the most
+# reassuring possible output ("=== UNCONNECTED (0) ===") from the least possible evidence.
+if not glob.glob(os.path.join(ui, '*.h')):
+    print('signal_audit: no headers found under %s' % ui)
+    print('signal_audit: refusing to report success on an empty scan')
+    raise SystemExit(2)
 
 # THE SCAN MUST COVER EVERY FILE THAT CONNECTS, NOT ONLY shell.cpp.
 #
@@ -11,7 +25,7 @@ ui = r'C:\AI_Work\Akao_Sequencer\ui'
 # and is the right owner for it. An audit that assumes one owner invents defects, which is worse than the
 # check it replaced because it sends someone to fix working code.
 all_ui = ''
-for path in sorted(glob.glob(ui + r'\*.cpp')):
+for path in sorted(glob.glob(os.path.join(ui, '*.cpp'))):
     all_ui += io.open(path, encoding='utf-8').read()
 
 # Signals that are genuinely internal to their own widget, with the reason. An allow-list is required and it
@@ -40,8 +54,8 @@ INTERNAL = {
 }
 
 declared = {}
-for path in sorted(glob.glob(ui + r'\*.h')):
-    name = path.rsplit('\\', 1)[-1]
+for path in sorted(glob.glob(os.path.join(ui, '*.h'))):
+    name = os.path.basename(path)
     lines = io.open(path, encoding='utf-8').read().split('\n')
     in_signals = False
     for line in lines:
@@ -67,7 +81,8 @@ for sig, owners in sorted(declared.items()):
     else:
         unconnected.append((sig, owners))
 
-print('files scanned: %d headers, %d sources' % (len(glob.glob(ui + r'\*.h')), len(glob.glob(ui + r'\*.cpp'))))
+print('files scanned: %d headers, %d sources' %
+      (len(glob.glob(os.path.join(ui, '*.h'))), len(glob.glob(os.path.join(ui, '*.cpp')))))
 print('declared signals:', len(declared))
 print('connected somewhere in ui/:', len(declared) - len(unconnected) - len(internal))
 print('internal, with the reason:', len(internal))
@@ -77,3 +92,12 @@ for sig, owners in unconnected:
     print('  %-24s declared in %s' % (sig, ','.join(owners)))
 if not unconnected:
     print('  (none)')
+
+# SAID OUT LOUD, IN THE LOG, BECAUSE THE EXIT CODE DOES NOT SAY IT. This tool always exits 0 when it
+# can run at all; the gate wired in tests/signal_audit.cmake therefore passes even with unconnected
+# signals present. Printing the caveat here means the ctest log cannot be read as a clean bill of
+# health without the number right above it.
+print()
+print('RESULT: %d unconnected signal(s).' % len(unconnected))
+print('        Exit 0 means "the audit ran", NOT "zero unconnected signals". See')
+print('        tests/signal_audit.cmake and docs/29-unconnected-signals.md.')
