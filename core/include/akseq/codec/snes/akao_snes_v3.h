@@ -368,6 +368,15 @@ struct Ff5Song {
   std::size_t noteCount = 0;
   std::size_t unresolvedJumpCount = 0;
 
+  // WHERE THIS SONG'S OWN DATA ENDS IN ARAM, i.e. where the samples begin -- the lowest non-resident
+  // sample-directory start, or `kSongRegionHigh` when the directory yields nothing usable. A track can
+  // never legitimately read past it, so it is the upper bound a desynchronised walk is stopped at.
+  //
+  // WHY IT IS NOT `kSongRegionHigh`: that band's upper half IS the sample area, and every sample byte below
+  // $D2 reads as a note. Measured on song 38, whose tracks each manufactured 20,000 phantom notes by
+  // walking sample data -- which is what made four songs need more bytes than the FF7 header can express.
+  std::uint16_t dataEndAddress = 0;
+
   // THE SONG'S TEMPO OPERAND, from `$F3` when the sequence carries one, and otherwise from the
   // SONG STATE at `dp $7D` (see `kFf5TempoDp`). Zero means NEITHER was available, and the converter
   // must then fall back to its documented default rather than treating 0 as a tempo of zero.

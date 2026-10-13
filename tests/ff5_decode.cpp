@@ -98,6 +98,30 @@ struct Expected {
 // relative `$FA`/`$F9` whose absolute reading lands in a static region stops the track. Changing
 // any of those three legitimately changes these numbers, so a digest failure is a prompt to ask
 // which of the three moved — not automatically a bug.
+//
+// THEY WERE THE DECIDING EVIDENCE ON 2026-10-12, when a walk bound was added to stop tracks that read the
+// ARAM SAMPLE AREA as notes (those phantom notes made four songs need 94,492..160,726 bytes against the FF7
+// header's 65,535-byte ceiling, so they could not be imported at all). THIS PIN IS WHY THE RIGHT BOUND WAS
+// FOUND RATHER THAN THE FIRST ONE THAT WORKED, and the three candidates are recorded here so none is
+// retried:
+//
+//   * A DATA-END BOUND -- stop a track at the lowest non-resident sample-directory start ($490E here, the
+//     first byte of the sample area). It converted all 67 songs, and it is WRONG: it cut 13 notes from this
+//     song and, worse, it stopped seven tracks of "107 The Battle" while they were still in their own music,
+//     which cost that fixture its envelope commands (`ff5_convert`'s ADSR check is what caught it). Those 13
+//     notes did look phantom -- the walk stopped at $CF43 and $CFCB, past $490E and inside slot 41's sample
+//     ($C651..$CC0C) -- but a bound that also truncates real music is not made right by that.
+//   * A BYTE-SPAN bound (a track may not move more than N bytes from its start): never worked at any
+//     threshold. Song 42 still needed 66,401 bytes with a 16 KiB cap, while an 8 KiB cap already cut track 6
+//     of this song from 105 notes to 93.
+//   * A NOTES-PER-COMMAND ratio: no separation. Over 534 tracks the highest ratio among tracks with 8+
+//     commands is 24.2, and that is a REAL track of "Four Valiant Hearts".
+//
+// WHAT WAS ADOPTED is a per-track NOTE CEILING of 2048. It is measured, not guessed: across all 67 snapshots
+// the busiest single track holds 1,078 notes ("A New Origin") and the next 598, so 2048 is twice the
+// corpus's own maximum and cannot touch real music, while a runaway track -- observed at 13,000 to 20,000
+// notes -- hits it immediately. With it, both pins below are UNCHANGED, `ff5_convert`'s envelope check passes,
+// and all 67 songs convert.
 const Expected kSongs[] = {
     {"218 The Silent Beyond.spc",
      {0x1C2F, 0x1D8B, 0x1EB9, 0x1FF9, 0x2173, 0x221F, 0x22E3, 0x235A},

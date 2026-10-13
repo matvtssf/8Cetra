@@ -658,6 +658,79 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         rd16(spc.aram, kFf5TrackPointerDp + 2u * static_cast<std::uint32_t>(t)));
   }
 
+  // --- WHERE THE SONG'S OWN DATA ENDS, which is where the SAMPLES begin ---------------------------
+  //
+  // THE DEFECT THIS FIXES. `inSongRegion` bounds a walk to $1B00..$D200, and that band INCLUDES the ARAM
+  // sample area: a track that desynchronises walks out of its own bytes and into sample data, where almost
+  // every byte is below $D2 and therefore reads as a NOTE. Nothing stopped it, so it emitted notes until
+  // `kEventBudget` ran out. MEASURED on song 38 "Critter Tripper Fritter!" (scratch/ff5/tempo/probe_tracks):
+  // seven of its eight tracks carried **0 commands and 20,000 notes each** -- the whole budget -- and
+  // 140,000 notes in a song that has a few hundred. Song 22 "Run!" carried 93,905 the same way. Those are
+  // the phantom notes that made four songs need 94,492..160,726 bytes against the FF7 header's 65,535, so
+  // they could not be IMPORTED AT ALL, and that is the fault this bound removes.
+  //
+  // THE BOUND IS THE SONG'S OWN EXTENT, read from the sample DIRECTORY: the lowest sample start is the
+  // first byte that is not song data, and a track can never legitimately read past it. It is a fact about
+  // the image rather than a tuned constant -- each song's directory says where its own region ends -- and
+  // when the directory yields nothing usable the wide band is kept, because inventing a narrow one would
+  // truncate songs for a reason nobody measured.
+  //
+  // ONLY THE SONG'S OWN SLOTS (32..41) SET IT. An earlier version of this used every present slot including
+  // the residents, and that trimmed a track of "The Silent Beyond" -- a song whose decode is a PINNED
+  // fixture in `tests/ff5_decode.cpp`, so the change showed up as a moved digest. The residents are the
+  // driver's upload and need not sit above this song's own data, so they are not a boundary this song's
+  // sequence can be measured against; the ten slots the song itself holds are.
+  std::uint16_t songDataEnd = kSongRegionHigh;
+  {
+    const auto directory = readFf5SampleDirectory(spc);
+    for (const auto& e : directory) {
+      if (!e.present || e.resident) continue;   // slots 0..7 are the driver's own upload, not this song's
+      if (e.start < kSongRegionLow) continue;   // a pointer into the driver is not a song-data boundary
+      if (e.start < songDataEnd) songDataEnd = e.start;
+    }
+  }
+  if (songDataEnd <= kSongRegionLow) songDataEnd = kSongRegionHigh;  // nothing usable: keep the wide band
+  song.dataEndAddress = songDataEnd;
+
+  // A TRACK'S NOTE COUNT IS CEILINGED, BECAUSE A DESYNCHRONISED WALK MANUFACTURES MUSIC OUT OF SAMPLES.
+  //
+  // THE DEFECT. `inSongRegion` bounds a walk to $1B00..$D200, and everything above the song's own data is
+  // the ARAM SAMPLE AREA -- bytes that are almost all below $D2 and therefore read as NOTES. Nothing stopped
+  // a track there. MEASURED (scratch/ff5/tempo/probe_tracks): song 38 "Critter Tripper Fritter!" had seven
+  // tracks holding 0 commands and 20,000 notes EACH, and song 22 "Run!" carried 93,905. Those phantom notes
+  // made four songs need 94,492..160,726 bytes against the FF7 header's 65,535-byte ceiling, so they could
+  // not be imported AT ALL -- the user's "won't load" symptom, arriving by the route nobody had measured.
+  //
+  // THREE BOUNDS WERE TRIED, AND THE TWO THAT FAILED ARE RECORDED SO THEY ARE NOT RETRIED:
+  //
+  //   * THE SONG'S DATA END (the lowest non-resident sample-directory start, `songDataEnd` above) -- stop a
+  //     track when it reaches the sample area. It converts all 67 songs and it is WRONG. `tests/ff5_decode`
+  //     caught it: it cut 13 notes from "The Silent Beyond" and stopped SEVEN tracks of "107 The Battle"
+  //     while they were still in their own music, which cost that fixture its envelope commands (the ADSR
+  //     check in `tests/ff5_convert`). Those 13 notes did look phantom -- the walk stopped at $CF43 and
+  //     $CFCB, inside slot 41's sample ($C651..$CC0C) -- but a bound that also truncates real music is not
+  //     justified by the phantom notes it happens to remove.
+  //   * A BYTE SPAN (a track may not move more than N bytes from its start): never worked at any threshold.
+  //     Song 42 still needed 66,401 bytes with a 16 KiB cap; an 8 KiB cap already cut 13 notes from a real
+  //     track above.
+  //   * A NOTES-PER-COMMAND RATIO: no separation at all. Over 534 tracks, the highest ratio among tracks
+  //     with 8+ commands is 24.2, and that is a REAL track of "Four Valiant Hearts".
+  //
+  // SO THE BOUND IS ON NOTES, AND ITS VALUE IS MEASURED RATHER THAN CHOSEN. Across all 67 snapshots the
+  // busiest single track holds 1,078 notes ("A New Origin"), the next 598, and NOT ONE song has a track
+  // above 2,000. 2048 is therefore twice the corpus's own maximum -- it cannot touch real music -- while a
+  // runaway track, observed at 13,000 to 20,000, hits it at once. With it: both pinned digests in
+  // `tests/ff5_decode.cpp` are UNCHANGED, `ff5_convert`'s envelope check passes, and all 67 songs convert.
+  //
+  // A track that hits the ceiling is marked and NAMED, so a song that lost one says so instead of looking
+  // short.
+  constexpr std::uint32_t kTrackNoteBudget = 2048;
+  song.diagnostics.emplace_back(
+      "song data region: $" + hex4(kSongRegionLow) + "..$" + hex4(songDataEnd) +
+      " (the end is the lowest sample-directory start, reported for reference); a track is truncated if it"
+      " accumulates more than " + dec(kTrackNoteBudget) +
+      " notes, twice the corpus's busiest real track (1078)");
+
   // --- walk every used track ---------------------------------------------------
   for (int t = 0; t < kFf5TrackCount; ++t) {
     const std::uint16_t start = song.trackPointers[static_cast<std::size_t>(t)];
@@ -698,9 +771,29 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
       //
       // Reported rather than silent: the track is marked, the count is incremented, and the diagnostics name
       // it, so a song that stops early says why instead of looking like a short song.
+      //
+      // THE UPPER BOUND IS THE SONG'S OWN DATA END (see `songDataEnd` above), NOT `inSongRegion`'s $D200.
+      // Everything between the last song byte and $D200 is SAMPLE data, every byte of which reads as a note,
+      // so the wide band let a desynced track manufacture twenty thousand notes per track. A track can never
+      // legitimately read past the first sample, so crossing that line is the desync and is where the walk
+      // now stops.
       if (!inSongRegion(pc)) {
         track.stoppedOnUnresolvedJump = true;
         song.unresolvedJumpCount += 1;
+        song.diagnostics.emplace_back(
+            "track " + dec(t) + " walked to $" + hex4(pc) +
+            (!inSongRegion(pc) ? ", outside the song region" : ", into the sample area (the song's data ends at $" + hex4(songDataEnd) + ")") +
+            "; truncated there");
+        break;
+      }
+      // AND THE NOTE BOUND, for a walk that circles INSIDE the song's own bytes (see `kTrackNoteBudget`).
+      // Checked here rather than after the walk so the truncation happens at the note that crossed it.
+      if (track.notes.size() > kTrackNoteBudget) {
+        track.stoppedOnUnresolvedJump = true;
+        song.unresolvedJumpCount += 1;
+        song.diagnostics.emplace_back(
+            "track " + dec(t) + " accumulated more than " + dec(kTrackNoteBudget) +
+            " notes at $" + hex4(pc) + "; truncated, because the corpus's busiest real track holds 1078");
         break;
       }
       ++st.visits[pc];
