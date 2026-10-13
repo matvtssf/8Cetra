@@ -364,18 +364,35 @@ Ff5MappingSource buildFf5MappingSource(const SpcFile& spc, const Ff5Song& song) 
   // -- the driver plays whatever slot the sequence names, and every loaded slot is a slot the song can
   // name. So the rows are the loaded slots, unioned with the operands the walk did reach (which can name a
   // slot the directory has since emptied, and must still be listable and honest about resolving nothing).
+  //
+  // ---- BUT SLOTS 0..7 ARE THE SOUND-EFFECT RESIDENTS, AND THEY ARE NOT MUSICAL INSTRUMENTS -------------
+  //
+  // MEASURED: all 67 snapshots load EIGHT resident slots plus ten of their own. The residents are the
+  // driver's sound-effect bank -- the library names them `sfx1`..`sfx5` and the rest resolve to nothing --
+  // and they are loaded for every song whether or not the music touches them. Listing them made the modal
+  // 8 rows longer for every song, on instruments a person mapping INSTRUMENTS cannot use. The user:
+  // "There are a number of samples loading that are not technically used in the music (only sound
+  // effects) so they should not be listed in the mapper."
+  //
+  // THEY ARE STILL LOADED, still in the bank, and still reachable: a sequence that names slot 3 gets it
+  // through the bank's own program map. What changes is only what the modal ASKS ABOUT.
+  //
+  // `kFf5DirResidentSlots` is the boundary the bank module already defines (0..7 resident, 32..41 the
+  // song's own), so this uses the same constant the rest of the codec does rather than a new literal.
   for (const Ff5InstrumentSlot& slot : slots) {
     if (slot.tuningIsSentinel && slot.adsrIsSentinel) continue;  // nothing loaded here
     if (slot.program < 0 || slot.program > 0xFF) continue;
+    if (slot.program < kFf5DirResidentSlots) continue;  // a sound-effect resident, not an instrument
     out.sourcePrograms.push_back(static_cast<std::uint8_t>(slot.program));
   }
-  // The walk's own operands are added WITHOUT being trusted to be the whole list.
-  bool usedFallback = false;  // kept for callers that ask "was the walk the only source?" -- it never is now
+  // The walk's own operands are added WITHOUT being trusted to be the whole list. A resident slot the
+  // sequence really does name is kept, because for THAT song it is part of the music and the user must be
+  // able to see and map it -- the filter above removes the unused residents, not the used ones.
   for (const std::uint8_t p : ff5SongProgramOperands(song)) out.sourcePrograms.push_back(p);
   std::sort(out.sourcePrograms.begin(), out.sourcePrograms.end());
   out.sourcePrograms.erase(std::unique(out.sourcePrograms.begin(), out.sourcePrograms.end()),
                            out.sourcePrograms.end());
-  out.usedFallback = usedFallback;
+  out.usedFallback = false;  // the rows are no longer "the walk, or the directory instead of it"
 
   // FILTER TO OPERANDS THAT NAME A REAL SLOT. This is DEFENSIVE: a modal must not list a program it
   // cannot resolve.

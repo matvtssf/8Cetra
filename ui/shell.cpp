@@ -3850,7 +3850,7 @@ void MainWindow::refreshSongPanel() {
   // and a row naming FINAL FANTASY VII above a 2A03 channel budget is that same contradiction. docs/34's
   // first open item was this budget, observed on an FF4 import (64 KiB); it is closed here for every import.
   {
-    const akseq::config::MusicSystemDriver& running = runningDriver();
+    const akseq::config::MusicSystemDriver& running = budgetDriver();
     facts.channelsBudget = running.budget.channels;
     facts.maxTracks = running.budget.maxTracks;
     facts.aramTotalBytes = static_cast<long long>(running.budget.aramBytes);
@@ -4841,7 +4841,7 @@ void MainWindow::refreshAramPane() {
   // disagreed by an estimated driver share; the pane is now handed the same three numbers the panel shows,
   // and `used` is their sum.
   const AramFigures figures = aramFigures();
-  const akseq::config::MusicSystemDriver& driver = runningDriver();
+  const akseq::config::MusicSystemDriver& driver = budgetDriver();
   // THE CHIP LABEL COMES FROM THE DRIVER, NOT FROM ITS STATUS. This read
   // `driver.status == Current ? "PSX" : driver.id`, which labelled EVERY current driver a PlayStation --
   // so an FF5 song showed "ARAM PSX" beside a Super Famicom budget. The user caught it:
@@ -8014,6 +8014,29 @@ std::vector<std::string> MainWindow::snesImportReport() const {
     std::snprintf(buf, sizeof(buf), "snes import: bank in use: NONE - playback has no bank");
   }
   out.push_back(buf);
+
+  // ---- THE ARAM FIGURES THE PANES PRINT, so the budget can be checked from a script -------------------
+  //
+  // The user's challenge was that a Super Famicom song showed a memory count that cannot be right for the
+  // hardware, and the pane printed it with no way to see which numbers were behind it or which driver the
+  // limit came from. Both are here now: the same `aramFigures()` call the pane and the Songs tab use, and
+  // the driver whose budget was taken -- so "used" being the sum of its own parts, and the limit belonging
+  // to the right machine, are readable rather than inferred.
+  {
+    const AramFigures fig = aramFigures();
+    const akseq::config::MusicSystemDriver& budget = budgetDriver();
+    // The registry's id and chip label are `string_view`s, so they are materialised before `snprintf` --
+    // `%s` on a view is a wrong-argument warning here, and warnings are the bar.
+    const std::string budgetId(budget.id);
+    const std::string chip(akseq::config::driverChipLabel(budget));
+    std::snprintf(buf, sizeof(buf),
+                  "snes-aram: %lld KiB used of %lld KiB limit (bank %lld + opcodes %lld + echo %lld), "
+                  "budget from driver '%s' (%s), %d channel(s), %d track(s)",
+                  (fig.used + 512) / 1024, (fig.limit + 512) / 1024, (fig.bank + 512) / 1024,
+                  (fig.opcodes + 512) / 1024, (fig.echo + 512) / 1024, budgetId.c_str(), chip.c_str(),
+                  budget.budget.channels, budget.budget.maxTracks);
+    out.push_back(buf);
+  }
   // WHAT THE SEQUENCE ACTUALLY ASKS EACH TRACK FOR, first ProgramChange per track. With the FF4 bank
   // loaded these MUST be FF4 sample ids: `InstrumentMapper::programFor` emits a sample id only when
   // `replaceSoundbank` is set, and a caller that forgets it leaves FF7 programs in the sequence - which
@@ -9845,13 +9868,13 @@ void MainWindow::layoutPlayheadOverlay() {
 // ---------------------------------------------------------------------------------------------
 // The ARAM figures, computed once
 // ---------------------------------------------------------------------------------------------
-// ONE SET OF FIGURES. Both the transport's pane and the Songs tab's `SongFacts` used to derive these
-// independently — the pane added an estimated driver share the panel never set, so the same song read "116K"
-// in one place and "113K" in the other while the code claimed they could not disagree.
+// THE LIMIT IS THE HARDWARE THE SAMPLES BELONG TO. This read `runningDriver()` unconditionally, with the
+// note that "ff4/ff5/ff6 are `Future` in the registry: this build plays everything through the PlayStation
+// SPU model, so the budget is ff7's 512 KiB". FF4 and FF5 are now `Current`, each declaring the SPC700's
+// real eight voices and 64 KiB, so that reasoning no longer holds and the consequence was visible: an FF5
+// song with the cartridge's own samples loaded was measured against a PlayStation total.
 //
-// THE LIMIT IS THE RUNNING DRIVER'S, NOT THE SONG'S ORIGIN'S. A ROM import stamps `driverId_` with "ff4" for
-// provenance, but ff4/ff5/ff6 are `Future` in the registry: this build plays everything through the
-// PlayStation SPU model, so the budget is ff7's 512 KiB. That is the user's own rule, quoted in shell.h.
+// See `budgetDriver` in shell.h for the rule and for the user's report that produced it.
 MainWindow::AramFigures MainWindow::aramFigures() const {
   AramFigures figures;
   if (playback_.bank() != nullptr && !playback_.bank()->empty()) {
@@ -9860,7 +9883,7 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
   figures.opcodes = static_cast<long long>(seq_.size);
   figures.echo = static_cast<long long>(
       akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
-  figures.limit = static_cast<long long>(runningDriver().budget.aramBytes);
+  figures.limit = static_cast<long long>(budgetDriver().budget.aramBytes);
   // EXACTLY THE SUM OF THE PARTS THE PANE PRINTS. An estimated driver share used to be added here and not to
   // the panel's figure, which is how the two came to disagree; the pane now prints these three and their sum.
   figures.used = figures.bank + figures.opcodes + figures.echo;
@@ -9868,7 +9891,8 @@ MainWindow::AramFigures MainWindow::aramFigures() const {
 }
 
 // THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with. Only a `Current` driver is
-// implemented and playing, so the budget every pane shows comes from here.
+// implemented and playing, so the budget every pane shows comes from here UNLESS the song's own driver is
+// also one this build can run -- see `budgetDriver` below, which is what the panes actually ask.
 const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
   // THE SESSION'S CHOICE FIRST, because the Song Info pane names it and its own Change modal sets it. The
   // status is CHECKED rather than trusted: `currentDriverId_` can only be set to a playable driver today,
@@ -9883,6 +9907,19 @@ const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
     if (driver.status == akseq::config::DriverStatus::Current) return driver;
   }
   return akseq::config::drivers().front();  // the registry's static_assert guarantees at least one
+}
+
+// THE DRIVER WHOSE HARDWARE THE BUDGETS DESCRIBE. The import's own driver wins when this build can actually
+// run it AND its memory has been established -- an FF5 song is measured against the SPC700's 64 KiB whether
+// the session is in FF7 mode or not, because those are the samples it is carrying. Anything else keeps the
+// editing target's budget, which is genuinely what it plays on.
+const akseq::config::MusicSystemDriver& MainWindow::budgetDriver() const {
+  if (const akseq::config::MusicSystemDriver* own = akseq::config::driverById(driverId_);
+      own != nullptr && own->status == akseq::config::DriverStatus::Current &&
+      own->budget.aramBytes > 0) {
+    return *own;
+  }
+  return runningDriver();
 }
 
 // ---------------------------------------------------------------------------------------------

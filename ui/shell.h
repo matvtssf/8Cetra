@@ -736,6 +736,24 @@ class MainWindow : public QMainWindow {
   // the running driver in another is exactly how an FF4 import came to show a SNES voice count beside a
   // PlayStation ARAM total.
   [[nodiscard]] const akseq::config::MusicSystemDriver& runningDriver() const;
+  // THE HARDWARE THE BUDGETS DESCRIBE, which is the IMPORT'S OWN driver when that driver is one this build
+  // can run, and the editing target otherwise.
+  //
+  // WHY THE RULE CHANGED. `runningDriver()` alone was defended by "ff4/ff5/ff6 are `Future` in the
+  // registry: this build plays everything through the PlayStation SPU model, so the budget is ff7's
+  // 512 KiB". That sentence stopped being true when FF4 and FF5 were made `Current`, and the user caught
+  // the consequence: a Super Famicom song -- a SAMPLE chip with eight voices and 64 KiB of ARAM, not the
+  // PlayStation's 512 KiB -- was reporting a PlayStation total, and a bank of the cartridge's own samples
+  // was measured against a memory the cartridge never had. Their words: "this is a super famicom/nintendo
+  // game soundtrack ... why would that memory count be accurate?"
+  //
+  // So a song imported as FF4 or FF5 is measured against the SFC budget its own driver declares, which is
+  // the hardware the samples came from and the hardware the sequence was written for. A song with no such
+  // driver (an FF7 song, a `.spc` opened without a game) keeps the editing target's budget, because that
+  // is genuinely what it plays on. The fallback is explicit rather than implied: a driver is used here
+  // only when it is `Current` AND its `aramBytes` has been established, so a placeholder row can never
+  // hand a pane a budget for hardware nobody has measured.
+  [[nodiscard]] const akseq::config::MusicSystemDriver& budgetDriver() const;
   // THE SONG INFO PANE'S "Current Driver System" CHANGE BUTTON: build the modal, and if it is accepted put
   // the chosen driver in force. The pane asks and this writes, the same split every other pane action uses.
   void openDriverChangeDialog();
