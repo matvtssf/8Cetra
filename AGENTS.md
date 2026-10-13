@@ -156,7 +156,12 @@ So:
 Leave the tree in this state before reporting done:
 
 - zero warnings in `ui/` (the bar is zero-warning, not zero-error — warnings have found real bugs here);
-- `ctest` 55/55 and the `gate_` tests 5/5;
+- `ctest` — **every** test listed by `ctest -N --test-dir build-<tree>` passes, and **every `gate_` test is
+  green**. The count is not the contract and a number written here goes stale: **[measured 2026-10-12 in
+  `build-mcp`: 64 tests, 6 of them `gate_`]** — and it was **62** at the start of that same round, which is the
+  point. The MCP track adds `gate_mcp_transport` plus its helpers on top of that. `ctest -N` is the list; this
+  line is only a snapshot of it, so do not treat a stale count as a reason to skip the suite: run it and read
+  what it says;
 - every `--selftest-*` flag exits 0;
 - `--ui-strings` resolves in both `en` and `ja`;
 - one build tree (`build-ui`), one `akseq-qt.exe`, no stray processes.

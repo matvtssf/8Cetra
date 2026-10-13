@@ -209,7 +209,7 @@ Every command below takes `$pf = build-ui\tools\psfinfo.exe`.
 | Mode | Exact command line | What a correct result looks like |
 |---|---|---|
 | Header / layout | `& $pf 'FF7PSF\101 The Prelude.minipsf'` | `image`, `sequence` (vma), `id / size`, `reverb type`, `timestamp`, `ppqn`, `track bits -> N track(s)`, `events … notes: …`, `termination: N at EVENT_END, N at a loop point, 0 unresolved`. **[measured]** Prelude: `ppqn 48`, `track bits 0x001FFF -> 13 track(s)`, `events 4535 notes: 2767`, `termination: 0 at EVENT_END, 13 at a loop point, 0 unresolved`. **A nonzero `unresolved` here is the defect**: at least one track neither reached END nor a loop point. |
-| Event stream | `& $pf --disasm <file> 1000000` | Per-track header (`track N offset +0x… events N endTick N loops (returns to +0x…)`) then one line per event `+0x… op XX <Name> tick …`. **[measured]** Prelude with the big cap: 4535 event lines, last event `op EE Jump tick 10048 target +0x116E`. |
+| Event stream | `& $pf --disasm <file>` | Per-track header (`track N offset +0x… events N endTick N loops (returns to +0x…)`) then one line per event `+0x… op XX <Name> tick …`. **[measured]** Prelude with no cap: 4535 event lines (4570 lines including the headers), last event `op EE Jump tick 10048 target +0x116E`, exit 0. An explicit `[cap]` still truncates on purpose, but prints `TRUNCATED` and exits 4 — see §20.10.1. |
 | Piano roll (visual) | `& $pf --pianoroll <file> out.svg` | An SVG whose note blocks start at the first tick and end at the track's `endTick`. **Look at it** — a roll that is blank, or that stops early, is a decode that stopped early. |
 | Opcode census | `& $pf --histogram FF7PSF` | One row per opcode across the collection, with a count. An opcode that never appears anywhere is either unused or **undecoded**; cross-check against `--coverage`. |
 | Unreached bytes | `& $pf --gaps <file>` | Bytes the single-path decoder never reaches. A handful is normal (data between sequences); a large run inside a track's extent is a decode that gave up. |
@@ -295,6 +295,28 @@ These are the modes that **exit 1 on failure**, so they are the ones a script ma
 | `--decode` | Every track resolves at END or at a loop point. This is the same claim the header's `termination:` line makes for one file, applied to the collection. |
 | `--coverage-gate` | 100 % of each sequence is explained by the model and**0 unknown reachable opcodes**. "[measured] 100% model coverage floor, 0 unknown reachable opcodes" is the documented floor in `scratch/arch-recon/REPORT.md` §D9. |
 
+#### The ctest gates
+
+`ctest` carries its own `gate_` tests. **The authoritative list is `ctest -N --test-dir <build tree>`, not this
+table** — the table is a snapshot and the count moves. **[measured 2026-10-12 in `build-mcp`: 64 tests, 6 of
+them `gate_`]** (`gate_g1_psf_container`, `gate_m2_akao_decode`, `gate_m2_golden_digest`, `gate_signal_audit`,
+`gate_g2_akao_roundtrip`, `gate_decoder_coverage`) — it was 62 earlier the same round, which is why the list is
+`ctest -N` and not this paragraph. Every one of them must be green.
+
+| Test | What it runs | Correct result |
+|---|---|---|
+| `gate_signal_audit` | `tools/signal_audit.py`, via `tests/signal_audit.cmake` | Exits 0. **[measured]** it currently prints `declared signals: 48 / connected somewhere in ui/: 42 / internal, with the reason: 3 / === UNCONNECTED (3) ===` (`bodyWidthChanged`, `saveRequested`, `verticalZoomChanged`) and exits 0. **It cannot fail on an unconnected signal**: the tool has no `sys.exit()` at all. Its worth is narrower and real — ctest re-runs it and records a *passing* test's output in `Testing/Temporary/LastTest.log`, so the numbers are in the log on every run and a fourth unconnected signal is visible there even though the exit code does not move. See docs/29. |
+| `gate_mcp_transport` | the in-app MCP transport seam (docs/47) | Landing with the MCP track. **Not in `ctest -N` at the time this table was written**, so it is named here as expected rather than measured. |
+
+Two decisions in `tests/signal_audit.cmake` are deliberate and should not be "simplified" later:
+
+* **No `SKIP_RETURN_CODE 3`.** The module *fails* when no Python interpreter can be found, rather than
+  skipping. `3` in this repository means "fixtures absent — the run was skipped, never a pass" (this section,
+  and `SKIP_RETURN_CODE 3` throughout `tests/CMakeLists.txt`), and a skipped verification reading as a green
+  one is the failure mode this whole round exists to remove.
+* **The interpreter is passed to the test explicitly** (`-DAKSEQ_SIGNAL_AUDIT_PYTHON=…`) and the tool is run
+  with the repo root as its working directory, so the audit cannot silently resolve a different tree.
+
 ### 20.6.6 `--digest` and `--golden` — the regression detector
 
 ```powershell
@@ -378,7 +400,8 @@ Set `PATH` first (§20.6) and quote the song path.
 The 8Cetra app cannot tell you whether a **converted** `.minipsf` sounds right, because it re-synthesises
 rather than emulates. This helper does: it drives PSF-SPU-Player's own `psf_spu_trace` target (built from
 `C:\AI_Work\PSF-SPU-Player`, see that repo's `MCP-BUILD.md`) and writes a JSONL trace of every SPU register
-write plus 60 Hz voice snapshots.
+write plus 60 Hz voice snapshots. **The NES/2A03 side has no equivalent in this repository** — the FF3 traces
+that exist are untracked, and nothing re-derives them. See §20.11.
 
 ```powershell
 & .\tools\psf_trace.ps1 -Psf 'FF7PSF\101 The Prelude.minipsf' `
@@ -490,23 +513,44 @@ Run these **in order**; each one narrows the fault domain of the next.
 
 ## 20.10 Known defects found while writing this inventory
 
-### 20.10.1 `--disasm` silently prints 13.8 % of a song by default
+### 20.10.1 `--disasm` silently printed 13.8 % of a song by default — FIXED
 
-`--disasm <file>` takes an optional `maxEventsPerTrack` that **the `--help` text does not mention**, and it
-defaults to **48**. On `101 The Prelude`:
+**Was.** `--disasm <file>` took an optional `maxEventsPerTrack` that the `--help` text did not mention, and it
+defaulted to **48**. **[measured]** on the pre-change `build-mcp\tools\psfinfo.exe`, `101 The Prelude`:
 
 ```powershell
-& $pf --disasm 'FF7PSF\101 The Prelude.minipsf'            # 624 events printed  = 48 x 13 tracks
-& $pf --disasm 'FF7PSF\101 The Prelude.minipsf' 1000000    # 4535 events printed
+& $pf --disasm 'FF7PSF\101 The Prelude.minipsf'            # 672 lines, ended "... 1074 more", exit 0
+& $pf --disasm 'FF7PSF\101 The Prelude.minipsf' 48         # identical: 672 lines, exit 0
+& $pf --disasm 'FF7PSF\101 The Prelude.minipsf' 1000000    # 4570 lines, exit 0
 ```
 
-**624 of 4535 = 13.8 %.** The default run ends with `... 1074 more`, so the truncation is *detectable* but
-easy to miss, and every partial dump looks like a complete one. **Always pass `1000000`.** A decode verdict
-taken from a default `--disasm` is a verdict on one seventh of the song.
+**624 of 4535 = 13.8 %.** The default run ended with `... 1074 more` and **returned 0**, so the truncation was
+*detectable* but every partial dump looked like a complete one — the tool's own success code said the dump was
+fine.
 
-### 20.10.2 `--mml-spans` prints `FAIL` and exits 0 — a script cannot see the failure
+**Now.** **[measured against `build-mcp\tools\psfinfo.exe` after the fix:]**
 
-**This is a real defect and it is not fixed here** (`ui/` is owned elsewhere in this round).
+| Command | Result |
+|---|---|
+| `& $pf --disasm <file>` | **every event** — Prelude 4535 event lines (4570 lines with the headers), last event `op EE Jump tick 10048 target +0x116E`, exit 0 |
+| `& $pf --disasm <file> 48` | one `TRUNCATED   cap 48, shown 48, total N, hidden N` line per capped track, a summary naming cap / shown / total / hidden and how to see the rest, and **exit 4** |
+| `& $pf --disasm <file> 1000000` | 4570 lines, exit 0 |
+
+An explicit cap is still available for a deliberately bounded look; it is just no longer the default and no
+longer silent. `--help` documents the optional `[cap]` and the exit code now.
+
+**Why exit 4 and not 3.** `3` is this tool's tool-wide "fixtures absent — the run was skipped, never a pass"
+code (§20.6) and is what `SKIP_RETURN_CODE 3` means in `tests/CMakeLists.txt`. Reusing it for "truncated"
+would have made a partial dump read as a *skip*, which is the same defect as the original one moved one level
+up into the exit code. `4` is therefore reserved for "output truncated by an explicit cap", and it is
+documented in three places: the header comment of `tools\psfinfo\main.cpp`, its `--help`, and here.
+**Do not fold it back to 3.**
+
+### 20.10.2 `--mml-spans` printed `FAIL` and exited 0 — the exit-code half is FIXED
+
+**The exit code is fixed; the invariant it reports is still genuinely violated.** The previous version of this
+section said "this is a real defect and it is not fixed here". That is stale: it is half fixed, and which half
+matters.
 
 ```powershell
 $env:Path = "C:\Qt\6.9.3\msvc2022_64\bin;$env:Path"
@@ -522,20 +566,62 @@ mml spans: total=4522 tracks=13 textBytes=14150 maxEndTick=10049 negatives=0 out
 mml span tiling: overlaps=1143 gaps=0 FAIL: spans overlap within a track
 ```
 
-and the process **exits 0**. Two separate problems:
+and the process used to **exit 0**. **[measured 2026-10-12 against `build-mcp\ui\akseq-qt.exe`: exit 1]** —
+`ui\main.cpp` now accumulates `ok` over `window.mmlSpanReport()` and calls `quitCleanly(ok ? 0 : 1)` (the
+`--mml-spans` block, `:570–576`), failing on any line containing `FAIL`. That is the same shape its siblings
+`--mml-click`, `--selftest-transport` and `--ui-strings` already used, and the same shape every other report
+flag in that file uses. **A script can see the failure now.** The line numbers this section used to quote
+(`:259–265` for `app.exit(0)`, `:267–277`, `:279–289`, `:291–303` for the siblings) have moved; they were
+stale, not wrong about the behaviour they described.
+
+What is left, and it is the real one:
 
 1. **The tiling invariant is genuinely violated** — `overlaps=1143` on the Prelude. The MML span model
    produces 1143 mutually overlapping spans within a track, which is a real defect in the MML layer, not a
-   reporting artefact. It has been failing unnoticed because of (2).
-2. **The failure is unreadable by a script.** `ui\main.cpp:259–265` calls `app.exit(0)` unconditionally after
-   printing the report. Every sibling report flag does it correctly: `--mml-click` (`:267–277`),
-   `--selftest-transport` (`:279–289`) and `--ui-strings` (`:291–303`) each scan their own lines for `FAIL`
-   and call `app.exit(ok ? 0 : 1)`.
-
-**The fix** is to make `--mml-spans` match its siblings — accumulate `ok` over `window.mmlSpanReport()`,
-failing on any line containing `FAIL`, and `app.exit(ok ? 0 : 1)`. Until that lands, **a green `--mml-spans`
-means nothing** and the 1143 overlaps can only be found by reading the text output by eye.
+   reporting artefact. It went unnoticed for exactly as long as the exit code was unconditional: the failure
+   was always printed, and nothing could fail on it. The exit code is fixed; **the 1143 overlaps are not**,
+   and they are now visible to any script instead of needing a human to read the text output by eye.
 
 > Also note `--mml-spans`'s other output is not itself a pass: `negatives=0 outOfRange=0
 > nonPositiveRanges=0` are the *only* invariants it currently checks, and `overlaps`/`gaps` are reported
 > without being asserted.
+
+## 20.11 The NES/2A03 side has no repeatable hardware trace
+
+`tools\psf_trace.ps1` (§20.8) is the PS1 answer and it **is** committed: it drives PSF-SPU-Player's own core and
+writes an undecimated JSONL of every SPU register write, so a later reader can replay what the driver actually
+did. **There is no NES/2A03 equivalent, and that is an absence in the repository, not an oversight in this
+document.**
+
+**What exists is not in the repository.** The FF3 captures live under `scratch\nes\`:
+
+| Path | Size | State |
+|---|---|---|
+| `scratch\nes\ff3_battle2_song.jsonl` | 31,944,130 bytes | untracked (gitignored) |
+| `scratch\nes\ff3_battle2_regs.jsonl` | 993,484 bytes | untracked (gitignored) |
+| `scratch\nes\ff3_song1_regs.jsonl` | 364,004 bytes | untracked (gitignored) |
+| `scratch\nes\apu_trace.py`, `mesen_apu_trace.py`, `mesen_record.py` | the capture scripts | untracked (gitignored) |
+
+**[measured]** `git check-ignore -v` resolves all of these to `.gitignore:79` (`/scratch/`), and
+`git ls-files scratch` is **empty**: not one file under `scratch/` is committed. So the trace is *remembered* —
+it exists on the machine this round ran on — and a fresh clone cannot re-derive it. `scratch\nes\RESUME.md`
+records 939,619 APU writes for `ff3_battle2_song.jsonl`; that number is a note about a file that a clone does
+not have, and there is no committed schema or digest, so a new capture could not be compared with the old one
+even by hand.
+
+**What recording it would take** — named here so the next round does not have to re-derive the shape:
+
+1. A **headless** run with an APU-write hook — Mesen 2, or the `mesen-mcp` fork's native MCP endpoint, with no
+   window and never a fresh download carrying a `Zone.Identifier` stream (AGENTS.md §7). Never windowed, and
+   never a `.cmd` launcher.
+2. A **committed schema** for the trace record (frame, cycle, register, value, PC), so a reader does not have
+   to reverse-engineer the JSONL.
+3. A **committed digest** over the canonicalised trace, the way `psfinfo --digest` does it for PS1 (§20.6.6),
+   so a capture that changes becomes visible instead of being trusted.
+4. Committing the schema and the digest, **not** the multi-megabyte trace: the dump is a transcription of the
+   music, and the same reasoning that keeps `--golden` output out of the repository applies.
+
+**Deliberately not done this round.** It needs a headless emulator path, which is its own piece of work, and
+this round does not launch Mesen. It is recorded as an absence (docs/47 U-6) so that no later round reads the
+FF1/FF2/FF3 format documents (docs/35–38) as though a hardware register trace backed them: they rest on the
+ROMs' own disassembly and the drivers' own constants, not on a recorded APU stream.
