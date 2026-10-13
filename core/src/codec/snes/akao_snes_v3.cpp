@@ -1260,10 +1260,47 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
         //
         // The operand is exposed RAW, like `$D6`'s: `ff5BpmForTempoOperand` owns the law that turns it into
         // BPM, so the scale lives in exactly one place.
+        //
+        // ---- AND IT MUST AGREE WITH THE SONG STATE, WHICH IS THE DESYNC TEST THAT NEEDS NO ADDRESS ---------
+        //
+        // A `$F3` reached by a DESYNCED walk is not a tempo, it is whatever byte the walk landed on, and this
+        // is exactly what the user hears as "tempos are broken". MEASURED on "The Battle": its eight tracks
+        // start in a 1.2 KB cluster at $1C27..$20EE, the walk ran out to $C0BE some 40 KB away, found an `$F3`
+        // there and took operand 28 from it -- SEVEN BEATS PER MINUTE at the old scale, 30 now -- while the
+        // song's own `dp $7D` says 150, which is 162.76 BPM. It also read `$F4` fades at $C0BE, $C0C2 and
+        // $C4FF that no track can contain.
+        //
+        // WHY AGREEMENT IS THE RIGHT TEST, and it is this file's own measurement rather than a new
+        // assumption. The note above the song-state read records that `dp $7D` "AGREES with the first `$F3` in
+        // every song whose walk reaches one (19 of 67)". Agreement is therefore the NORMAL case, and a wild
+        // disagreement is the anomaly. So a sequence `$F3` is accepted only when it is within a factor of two
+        // of the song state -- a tolerance wide enough to hold every legitimate disagreement a fade or a
+        // revision could produce, and far narrower than the 5.4x that "The Battle" showed (28 against 150).
+        //
+        // REFUSING IS SAFER THAN ACCEPTING, and that asymmetry is the point: `dp $7D` is read from a driver
+        // variable the GAME set for this song, so it is right whenever the snapshot is, while a `$F3` from a
+        // lost walk is right only by luck. When they disagree the song state is the one with evidence behind
+        // it, and the disagreement is reported rather than hidden.
         if (!song.tempoFromSequence) {
-          song.tempoOperand = spc.aram[(pc + 1) & 0xFFFF];
-          song.tempoFromSongState = false;
-          song.tempoFromSequence = true;
+          const int fromSequence = static_cast<int>(spc.aram[(pc + 1) & 0xFFFF]);
+          const int fromSongState = static_cast<int>(spc.aram[kFf5TempoDp]);
+          const bool songStateIsUsable = fromSongState > kFf5TempoInitOperand;
+          const bool agrees = !songStateIsUsable ||
+                              (fromSequence * 2 >= fromSongState && fromSequence <= fromSongState * 2);
+          if (agrees) {
+            song.tempoOperand = fromSequence;
+            song.tempoFromSongState = false;
+            song.tempoFromSequence = true;
+          } else {
+            song.diagnostics.emplace_back(
+                "tempo: a `$F3` at " + hex4(static_cast<std::uint16_t>(pc)) + " gives operand " +
+                dec(fromSequence) + " but the song state says " + dec(fromSongState) +
+                ", a factor of " + dec((fromSequence > 0)
+                                           ? static_cast<long long>(fromSongState / fromSequence)
+                                           : 0) +
+                " apart; THE SONG STATE IS KEPT, because a `$F3` that disagrees that far is far more likely "
+                "to be a byte a lost walk landed on than a tempo the game meant");
+          }
         }
       } else if (opcode == 0xF4) {
         // TEMPO FADE: a fade length then the new tempo. THE RAMP IS NOT MODELLED, and saying so is the
