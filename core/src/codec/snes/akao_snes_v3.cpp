@@ -199,6 +199,39 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
   return addr >= kSongRegionLow && addr < kSongRegionHigh;
 }
 
+// ---- I READ THE CROSSING WRONG. THE SECTION BELOW IS A MEASUREMENT, NOT A DIAGNOSIS. -----------------
+//
+// Below: eleven of sixty-seven ROM songs walk past their computed data end, and I concluded from it that "the
+// desync is one song in six" and that those decodes "manufacture music out of waveforms".
+//
+// THAT CONCLUSION IS RETRACTED, and the same probe over the SNAPSHOTS -- the path the application actually
+// takes, since FF5 loads with `--spc` -- is what killed it. MOST SNAPSHOTS CROSS, including this one:
+//
+//     "104 Hurry! Hurry!"   data end $490E, reached $A6D4
+//
+// AND THAT IS THE SONG WHOSE DECODE WAS VERIFIED AGAINST THE CARTRIDGE AND FOUND TO MATCH EIGHT OF TEN
+// INSTRUMENTS EXACTLY. A DECODE CANNOT BE BOTH CORRECT AND MOSTLY READING WAVETABLES. So the crossing is not
+// the defect; the reading I put on it was. (Fifth of its kind here: the stale test binary, the truncated key
+// list, the mislabelled slot map, the empty correlation window, and now this.)
+//
+// WHY IT CROSSES, and why that is entirely normal: `songDataEnd` is the lowest RESIDENT sample start, and
+// $490E appears for nearly EVERY song because that is simply where the resident sample area begins -- it is not
+// a per-song measurement at all. A SONG'S SEQUENCE CAN LEGITIMATELY LIVE ABOVE THE RESIDENT SAMPLES, because
+// which samples are resident depends on which song was loaded, while the sequence is wherever that song put it.
+// Crossing the line therefore says NOTHING about whether a walk is lost, and the numbers below are a description
+// of the data rather than evidence of a defect.
+//
+// AND FOR THE USER'S REPORT THE CONSEQUENCE IS THE OPPOSITE OF WHAT I WROTE. "The Battle" reaches $C51B, and
+// the `$F4` tempo fades it reports sit at $C0BE, $C0C2 and $C4FF -- JUST BELOW THAT, SO THEY ARE REAL SEQUENCE
+// EVENTS. The tempo of 7 BPM it is given is NOT a byte read out of a wavetable: IT IS A REAL `$F3` OPERAND OF
+// 28, CONVERTED BY A LAW THAT TURNS IT INTO SEVEN BEATS PER MINUTE. THE BOUND WAS NEVER THE BUG, and reverting
+// the bound fix was the right call for the right reason.
+//
+// WHICH PUTS THE WEIGHT BACK WHERE ROUND 25 LEFT IT, and that is the honest state: THE TEMPO LAW IS LINEAR IN
+// THE OPERAND, the corpus's operands run 18 to 250, and a linear law cannot span that musically -- 250 is a
+// lively Piano Lesson and 18 is FOUR SECONDS BETWEEN NOTES. THE SHAPE OF THE LAW IS WHAT IS WRONG, not its
+// scale, and not any bound.
+//
 // ---- AND THE OBVIOUS CEILING IS NOT A SAFE ONE: 11 OF 67 SONGS ALREADY CROSS IT ----------------------
 //
 // The last section says the walk should be bounded by the song's own data end rather than by $D200, and that
