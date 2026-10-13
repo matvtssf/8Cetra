@@ -243,6 +243,38 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
 // -- and it needs no threshold in address space at all. Note that the message at the song-state read says
 // "no `$F3` in this song's stream" UNCONDITIONALLY: it does not actually scan. The first step is to make that
 // scan real, and then to let it refuse a wildly disagreeing `$F3`.
+//
+// THAT IS NOW DONE (round 32) and it fixes the reported tempo: "The Battle" refuses an `$F3` at $C2EB that says
+// 28 against a song state of 150, and plays at 162.76 BPM instead of 30. It does NOT fix the desync, and the
+// search for that has since eliminated a FOURTH candidate, which is worth recording so it is not retried.
+//
+// ---- ELIMINATED: THE JUMP READING IS NOT THE CAUSE ---------------------------------------------------
+//
+// The `$FA` handler resolves a destination two ways -- absolute, or relative to `dp $06/$07` -- and picks
+// between them, with `jumpBaseFromZeroPage` choosing which to prefer. That flag is set at the top of the decode
+// from TWO BYTES OF THE SPC HEADER, `$25` and `$26`, which sit in the ID666 tag area and have nothing to do with
+// a song's jump semantics. It looked like the answer, because `dp $06/$07` for "The Battle" is $5BCC -- ABOVE
+// $490E, the start of the sample area -- so a relative jump would have to be NEGATIVE to reach tracks at
+// $1C27..$20EE. A base pointing into the samples is not a sequence base.
+//
+// MEASURED, by decoding the same bytes with the flag forced each way (scratch/ff5/tempo/probe_ab_jump):
+//
+//     header bytes $25/$26 = A1 02 -- NOT ZERO, so the heuristic NEVER FIRES for this song
+//     RELATIVE: track 0 ends 4312, 36 notes, end-tick spread 288..4312
+//     ABSOLUTE: track 0 ends 7561, 49 notes, end-tick spread 288..7561   <- WHAT THE APPLICATION DOES
+//
+// So the decoder ALREADY uses the absolute reading here and STILL desyncs. The header heuristic is ugly and
+// should be replaced by something measured, but it is NOT this defect: forcing the other reading makes the song
+// SHORTER, not coherent. Both readings also report tempo operand 150, which is the round-32 refusal doing its
+// work rather than the reading being right.
+//
+// FOUR CANDIDATES ELIMINATED NOW, each by measurement rather than argument: `inSongRegion` is too wide;
+// `songDataEnd` is not a ceiling; the track-start cluster truncates by 43 per cent; and the jump reading is
+// already absolute and still loses the walk. WHAT REMAINS, and what the diagnostics have been pointing at all
+// along, is the COMMAND STREAM ITSELF: "The Battle" reports "16 x $F1 with no matching $F0", and a loop-close
+// with no loop-open is exactly what a desynchronised walk produces. The lengths come from the driver's own ARAM
+// table, so the next measurement is whether an opcode in this song's stream is being given the wrong width --
+// or is one the table does not cover.
 
 // ---- I READ THE CROSSING WRONG. THE SECTION BELOW IS A MEASUREMENT, NOT A DIAGNOSIS. -----------------
 //
