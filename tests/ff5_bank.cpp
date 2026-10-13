@@ -636,6 +636,63 @@ int main(int argc, char** argv) {
     }
   }
 
+  // --- THE OCTAVE GUARD. The defect this catches was invisible to every other test in this file. --------
+  //
+  // `$E4`/`$E5`/`$E6` set, raise and lower the octave, and `$E7`/`$E8` set and shift the transpose. NONE of
+  // them was implemented, so `st.octave` was declared, reset once per track, and then read when each note's
+  // key was formed -- while nothing ever wrote it. Every note of every song was forced into the starting
+  // octave.
+  //
+  // MEASURED BEFORE AND AFTER, all 67 songs:
+  //
+  //     tracks whose notes span more than an octave:    0 of 528  ->  256 of 528
+  //     distinct keys in the whole corpus:              12 (72..83) -> 100
+  //
+  // WHY EVERY OTHER TEST MISSED IT. The pinned digests in `tests/ff5_decode.cpp` did NOT move when the fix
+  // landed: nothing in this suite hashed a note KEY, so the largest defect in the FF5 decode was compatible
+  // with a fully green suite. This asserts the SHAPE OF THE MUSIC instead -- 67 songs of real music cannot
+  // live inside one octave, so a decoder that produces that is wrong however green everything else is.
+  std::printf("\n[octave] the corpus is not collapsed into one octave\n");
+  {
+    std::size_t tracksWithNotes = 0;
+    std::size_t tracksOverOctave = 0;
+    int lowest = 9999;
+    int highest = -1;
+    std::set<int> distinct;
+    for (std::size_t ordinal = 0; ordinal < snes::kFf5RomSongs.size(); ++ordinal) {
+      const auto image = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[ordinal]);
+      if (!image.ok()) continue;
+      const auto decoded = snes::decodeFf5SpcSong(*image);
+      if (!decoded.ok()) continue;
+      for (const snes::Ff5Track& tr : decoded->tracks) {
+        std::set<int> keys;
+        for (const snes::Ff5Note& n : tr.notes) {
+          if (n.cls != snes::Ff5NoteClass::Note) continue;
+          keys.insert(n.key);
+          distinct.insert(n.key);
+          if (n.key < lowest) lowest = n.key;
+          if (n.key > highest) highest = n.key;
+        }
+        if (keys.empty()) continue;
+        ++tracksWithNotes;
+        if (*keys.rbegin() - *keys.begin() > 12) ++tracksOverOctave;
+      }
+    }
+    std::printf("  %zu track(s) with notes; %zu span more than an octave; keys %d..%d over %zu distinct\n",
+                tracksWithNotes, tracksOverOctave, lowest, highest, distinct.size());
+    check(tracksWithNotes > 400,
+          "the corpus decodes enough tracks for this to mean anything (" + std::to_string(tracksWithNotes) +
+              ")");
+    // THE FLOORS ARE FAR BELOW THE MEASURED VALUES on purpose: this guards against the octave STATE
+    // COLLAPSING again, it is not a pin on a number a legitimate future fix may move.
+    check(tracksOverOctave > 100,
+          "at least 100 tracks span more than an octave (measured 256 with the octave commands implemented, "
+          "0 without them) -- a collapse towards 0 means $E4..$E6 stopped being applied");
+    check(distinct.size() > 40,
+          "the corpus uses more than 40 distinct keys (measured 100; 12 without the fix) -- about 12 is the "
+          "signature of every note landing in one octave");
+  }
+
   std::printf("\nff5_bank: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

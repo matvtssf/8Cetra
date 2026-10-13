@@ -1097,6 +1097,57 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
             "; the ramp is NOT modelled (this conversion carries one tempo per song)");
       }
 
+      // ---- OCTAVE AND TRANSPOSE, WHICH WERE NOT IMPLEMENTED AT ALL --------------------------------
+      //
+      // THIS IS THE "THE SEQUENCES ARE JUMBLED AND ALL OVER THE PLACE" DEFECT, and it is the largest
+      // single defect in the FF5 decode. `st.octave` is declared at the top of the walk, reset per track,
+      // and READ when a note's key is formed --
+      //
+      //     n.key = st.octave * 12 + noteIndex + st.transpose;
+      //
+      // -- but NOTHING EVER WROTE IT, and neither did anything write `st.transpose`. So every note on every
+      // track of every song was forced into the starting octave, and the whole corpus collapsed into the
+      // twelve keys that octave can express.
+      //
+      // MEASURED BEFORE THIS CHANGE (scratch/ff5/tempo/probe_key_range.cpp, all 67 songs):
+      //
+      //     tracks with notes: 528
+      //     tracks whose notes span MORE than an octave: 0   (0.0%)
+      //     key range across the WHOLE corpus: 72..83, 12 distinct keys
+      //
+      // Zero of 528 tracks leaving one octave is not a style, it is a missing instruction. Melodies were
+      // flattened into whatever octave their track started in, so every leap across an octave became a
+      // step, and parts that belong in different registers piled onto the same one -- which is exactly
+      // what "jumbled and all over the place" describes.
+      //
+      // THE OPCODES ARE VGMTRANS' AKAOSNES_V3 MAP, which is the same reference this decoder already uses
+      // for its note decomposition. In `AkaoSnesSeq.cpp`, `else if (version == AKAOSNES_V3)` begins at
+      // line 312 and its event map carries:
+      //
+      //     EventMap[0xe4] = EVENT_OCTAVE;          // one operand: the new octave, unsigned
+      //     EventMap[0xe5] = EVENT_OCTAVE_UP;       // no operand
+      //     EventMap[0xe6] = EVENT_OCTAVE_DOWN;     // no operand
+      //     EventMap[0xe7] = EVENT_TRANSPOSE_ABS;   // one operand, SIGNED
+      //     EventMap[0xe8] = EVENT_TRANSPOSE_REL;   // one operand, SIGNED, added to the current value
+      //
+      // and the handlers are read directly off VGMTrans rather than inferred: `$E4` stores the byte into
+      // `octave`; `$E5`/`$E6` step it; `$E7` stores the byte as a signed transpose; `$E8` adds
+      // (`addTranspose(..., transpose + newTranspose, "Transpose (Relative)")`).
+      //
+      // The operand WIDTHS come from the same `commandLengths` table every other command here uses, so
+      // `width` already describes these opcodes and the advance at the bottom of the loop is unchanged.
+      if (opcode == 0xE4) {
+        st.octave = static_cast<int>(spc.aram[(pc + 1u) & 0xFFFF]);
+      } else if (opcode == 0xE5) {
+        ++st.octave;
+      } else if (opcode == 0xE6) {
+        --st.octave;
+      } else if (opcode == 0xE7) {
+        st.transpose = static_cast<std::int8_t>(spc.aram[(pc + 1u) & 0xFFFF]);
+      } else if (opcode == 0xE8) {
+        st.transpose += static_cast<std::int8_t>(spc.aram[(pc + 1u) & 0xFFFF]);
+      }
+
       st.pc = static_cast<std::uint16_t>(pc + 1u + width);
       if (st.pc >= kSpcAramSize) {
         song.diagnostics.emplace_back("track " + dec(t) + " ran past the end of ARAM at " +
