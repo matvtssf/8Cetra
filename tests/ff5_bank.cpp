@@ -41,6 +41,8 @@
 
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
+#include "akseq/codec/snes/akao_snes_v3_rom.h"
+#include "akseq/play/akao_bank.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -567,6 +569,70 @@ int main(int argc, char** argv) {
     } else {
       check(digest == pinned,
             "bank digest matches the pinned value (a moved resolver or ROM match fails here)");
+    }
+  }
+
+  // --- THE FORMAT GATE, WHICH DID NOT EXIST FOR FF5 AND IS WHY THE BUG SURVIVED -----------------
+  //
+  // THE DEFECT THIS WOULD HAVE CAUGHT, in one assertion. `buildFf5BankForImport` used to insert the
+  // cartridge's 9-byte BRR blocks into `bank.samples` VERBATIM, while the output engine is the PlayStation
+  // SPU, which decodes 16-byte SPU-ADPCM blocks. Feeding it 9-byte blocks misaligns every header against the
+  // nibble data that follows, so the loop and end flags are read from the wrong bits and voices cut out,
+  // click, or go silent. Fixed in bae945b by mirroring FF4's pipeline (decodeBrr -> chooseLoopRepeats ->
+  // resamplePcm -> encodeSpuAdpcm).
+  //
+  // The guard already existed for FF4 -- `tests/akao_bank_collections.cpp` asserts
+  // `bank.samples.size() % 16u == 0u` and block-aligned articulation addresses -- but that section builds
+  // ONLY `buildFf4Bank`, so a second driver's bank was never put through it and nothing failed. A 9-byte
+  // block format cannot produce a size that is a multiple of 16, so this one line is the whole gate.
+  //
+  // IT IS WRITTEN AGAINST THE BANK, NOT THE IMPORTER, on purpose: any future driver's bank (FF6) must pass
+  // the same invariants, and the failure it reports names the format rather than a symptom a user would
+  // describe as "buzzing".
+  std::printf("\n[format] the bank is in the TARGET chip's format, not the cartridge's\n");
+  {
+    const auto& row = snes::kFf5RomSongs[3u];  // "104 Hurry! Hurry!", the song several probes used
+    const auto image = snes::buildFf5SpcFromRom(rom, row);
+    check(image.ok(), "the ROM synthesises a snapshot for the format gate");
+    if (image.ok()) {
+      std::string detail;
+      const std::string title(row.title);
+      const std::shared_ptr<const akseq::play::AkaoBank> bank =
+          akseq::play::buildFf5BankForImport(rom, *image, &detail, title.c_str());
+      check(bank != nullptr, "the FF5 bank builds for the format gate");
+      if (bank != nullptr) {
+        std::printf("  %zu articulation(s), %zu sample byte(s), spuDest $%05X\n", bank->articulationCount(),
+                    bank->samples.size(), bank->spuDest);
+        // 1. THE SECTION IS WHOLE SPU-ADPCM BLOCKS. A multiple of 9 means BRR got through again.
+        check(bank->samples.size() % 16u == 0u,
+              "the sample section is a whole number of 16-byte SPU-ADPCM blocks (got " +
+                  std::to_string(bank->samples.size()) + " bytes; a multiple of 9 means raw BRR)");
+        check(bank->samples.size() % 9u != 0u || bank->samples.size() == 0u,
+              "the sample section is NOT a multiple of the 9-byte BRR block size");
+        const std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
+        for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+          const auto& art = bank->articulations[i];
+          // 2. EVERY ADDRESS A VOICE WILL BE GIVEN IS BLOCK-ALIGNED AND INSIDE THE SECTION. A start address
+          //    off the 16-byte grid decodes a header out of nibble data, which is the audible defect.
+          if (art.spuStart % 16u != 0u || art.spuLoop % 16u != 0u || art.spuStart < bank->spuDest ||
+              art.spuStart >= end || art.spuLoop < art.spuStart || art.spuLoop >= end) {
+            check(false, "articulation " + std::to_string(i) + " has a start/loop outside the section or "
+                         "off the 16-byte grid (start " + std::to_string(art.spuStart) + ", loop " +
+                             std::to_string(art.spuLoop) + ")");
+            break;
+          }
+        }
+        check(true, "every articulation's start and loop are 16-byte aligned and inside the section");
+        // 3. AND THE ENVELOPE OPENS. An all-zero ADSR is an attack rate of zero, which the SPU renders as
+        //    silence however correct the sample address is -- a defect this path has already had once.
+        bool anyEnvelope = false;
+        for (const auto& art : bank->articulations) {
+          for (const auto b : art.adsrFields) {
+            if (b != 0) anyEnvelope = true;
+          }
+        }
+        check(anyEnvelope, "the articulations carry a non-zero envelope (all-zero is SILENT on the SPU)");
+      }
     }
   }
 
