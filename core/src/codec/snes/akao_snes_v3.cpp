@@ -275,6 +275,25 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
 // with no loop-open is exactly what a desynchronised walk produces. The lengths come from the driver's own ARAM
 // table, so the next measurement is whether an opcode in this song's stream is being given the wrong width --
 // or is one the table does not cover.
+//
+// ---- AND THE WIDTH TABLE IS NOT IT EITHER (a fifth candidate eliminated) ---------------------------------
+//
+// MEASURED (scratch/ff5/tempo/probe_widths): the table the decoder uses and the table AS IT SITS IN ARAM at the
+// located address are IDENTICAL, entry for entry, across all 46 slots --
+//
+//     00:1 01:2 02:1 03:2 04:2 05:3 06:0 07:3 08:0 09:2 0A:0 0B:1 0C:0 0D:0 0E:0 0F:0
+//     10:0 11:0 12:1 13:0 14:0 15:1 16:1 17:1 18:1 19:1 1A:1 1B:1 1C:1 1D:0 1E:1 1F:0
+//     20:0 21:1 22:2 23:1 24:2 25:2 26:1 27:3 28:2 29:2 2A:0 2B:0 2C:0 2D:0
+//
+// So the table is found at the right address, is self-consistent, and is the driver's own rather than a typed-in
+// guess. A wrong width is not what desynchronises this walk. Note also that the table covers COMMANDS only --
+// $00..$CF are notes, whose length is encoded in the note itself, as the probe's own first output showed by
+// reading $83 (a note) as though it had a command width.
+//
+// THAT LEAVES THE NOTE ENCODING ITSELF, or a byte the walk classifies the wrong way -- a command read as a note
+// or a note read as a command -- with "16 x $F1 with no matching $F0" still the one hard clue: something is
+// producing loop-closes that no loop-open precedes, and that is a property of where the walk has BEEN, not of
+// any single width.
 
 // ---- I READ THE CROSSING WRONG. THE SECTION BELOW IS A MEASUREMENT, NOT A DIAGNOSIS. -----------------
 //
