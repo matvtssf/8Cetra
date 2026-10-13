@@ -854,6 +854,61 @@ void testTheFf4DataSatisfiesTheContractTheModalNeeds() {
   }
 }
 
+void testTheRealFf7DrumRowsCarryKitPieces() {
+  // FF7PSF/instruments.json marks 26 rows `is_drum` and gave every one of them a `gm_patch` in
+  // 115..119 -- General MIDI's PERCUSSIVE PROGRAMS. A program is not a kit piece: channel 10 ignores
+  // the program and keys the kit by NOTE, so `kick` at program 116 had no note that made it a kick,
+  // and FF7's drums could not play in a kit any more than FF5's could. The user: "the GM Notes for
+  // FF7's samples are not filled in for the drums, can you please do that and I'll audit everything
+  // later".
+  //
+  // Fixture-gated: FF7PSF is gitignored, so `ff7Model` prints SKIP and this returns.
+  std::string source;
+  const InstrumentModel model = ff7Model(&source);
+  if (model.empty()) return;
+
+  int drums = 0;
+  int withNote = 0;
+  int melodicWithNote = 0;
+  for (const Instrument& inst : model.instruments) {
+    if (inst.kind == InstrumentKind::Drum) {
+      ++drums;
+      if (akseq::config::isGmDrumNote(inst.drumNote)) ++withNote;
+    } else if (inst.drumNote != akseq::config::kDrumNoteUnassigned) {
+      ++melodicWithNote;
+    }
+  }
+  CHECK(drums == 26, "the FF7 list marks 26 rows as drums", std::to_string(drums), "26");
+  CHECK(withNote == drums,
+        "EVERY FF7 drum row carries a GM percussion note now -- 0 before this round",
+        std::to_string(withNote) + " of " + std::to_string(drums), "all");
+  CHECK(melodicWithNote == 0,
+        "and no melodic row was given one, which would make a program look like a note",
+        std::to_string(melodicWithNote), "0");
+
+  // The pins: four kit pieces whose GM note is not a matter of taste. `kick` is the one the MIDI
+  // export test uses end to end, so it is asserted here as well as there.
+  struct Pin {
+    const char* name;
+    int note;
+  };
+  const Pin kPins[] = {{"kick", 35}, {"snare", 38}, {"Chh", 42}, {"Ohh", 46}, {"crash", 49}};
+  for (const Pin& pin : kPins) {
+    const Instrument* found = nullptr;
+    for (const Instrument& inst : model.instruments) {
+      if (inst.kind == InstrumentKind::Drum && inst.name == pin.name) {
+        found = &inst;
+        break;
+      }
+    }
+    // `check` takes a `const char* what`, so the sentence is built in a local that outlives the call.
+    const std::string what = std::string("FF7 `") + pin.name + "` is the kit piece at note " +
+                             std::to_string(pin.note);
+    CHECK(found != nullptr && found->drumNote == pin.note, what.c_str(),
+          found != nullptr ? std::to_string(found->drumNote) : "not found", std::to_string(pin.note));
+  }
+}
+
 void testTheRealFf7VocabularyIsReachedByName() {
   // THE PINS FROM task-5, against the REAL FF7PSF/instruments.json - not a mock. Each row is the FF4 name,
   // the kind the FF4 data implies, and the FF7 instrument the name must reach.
@@ -1014,6 +1069,7 @@ int main() {
   testADrumNoteIsANoteAndNotAProgram();
   testTheFf4DataSatisfiesTheContractTheModalNeeds();
   testTheRealFf7VocabularyIsReachedByName();
+  testTheRealFf7DrumRowsCarryKitPieces();
   testTheDrumDPrefixIsHandledAndOnlyForDrums();
   testShortAbbreviationsDoNotFireInsideWords();
 
