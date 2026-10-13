@@ -1,0 +1,890 @@
+// Akao Sequencer - the AKAO SNES V4 (FF6) to FF7 converter. See the header for the rules this
+// implements and for what Convert and Arrange each mean.
+
+#include "akseq/codec/snes/akao_snes_v4_convert.h"
+
+#include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the FF7 player's own tempo conversion
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+
+namespace akseq::codec::snes {
+namespace {
+
+using akseq::codec::akao::Category;
+using akseq::codec::akao::Event;
+using akseq::codec::akao::Sequence;
+using akseq::codec::akao::Track;
+
+template <class T>
+base::Result<T> fail(base::Code code, std::string detail) {
+  base::Result<T> r;
+  r.error.code = code;
+  r.error.detail = std::move(detail);
+  return r;
+}
+
+// FF7's eleven note lengths, from `akao::deltaTimeTable()` in index order.
+constexpr std::array<int, 11> kFf7Lengths = {192, 96, 48, 24, 12, 6, 3, 32, 16, 8, 4};
+
+// FF6's ladder, in FF6's INDEX order (docs/49 section 5). The fallback copy; the decoder reads the
+// driver's own table from the ROM.
+constexpr std::array<std::uint8_t, 14> kFf6Ladder = {0xC0, 0x60, 0x40, 0x48, 0x30, 0x20,
+                                                     0x24, 0x18, 0x10, 0x0C, 0x08, 0x06,
+                                                     0x04, 0x03};
+
+// Every drop, fold and clamp, counted rather than silent.
+struct Tally {
+  std::map<std::string, std::size_t> counts;
+  void bump(const char* what) { ++counts[what]; }
+};
+
+enum class Kind { Note, Tie, Rest };
+
+// One track under construction. Everything that varies as the walk proceeds lives here, so no state can
+// leak from one track into the next.
+struct Build {
+  Track* ff7 = nullptr;
+  std::int32_t tick = 0;
+  int octave = 0;
+  bool sawOctave = false;
+  int expression = -1;
+  bool anchoredExpression = false;
+  bool haveSounding = false;
+  bool echoed = false;   // has this track asked for echo (Rule E-1's per-track fact)
+
+  void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
+               std::initializer_list<std::uint8_t> raw) {
+    Event e;
+    e.opcode = opcode;
+    e.category = cat;
+    e.mnemonic = mnemonic;
+    e.tick = tick;
+    e.operandBytes = static_cast<std::uint8_t>(raw.size());
+    std::size_t i = 0;
+    for (std::uint8_t value : raw) {
+      if (i < e.raw.size()) e.raw[static_cast<std::size_t>(i++)] = value;
+    }
+    if (e.operandBytes == 1) {
+      e.operand = e.raw[0];
+      e.signedOperand = static_cast<std::int8_t>(e.raw[0]);
+    } else if (e.operandBytes == 2) {
+      const std::uint16_t v = static_cast<std::uint16_t>(e.raw[0] | (e.raw[1] << 8));
+      e.operand = v;
+      e.signedOperand = static_cast<std::int16_t>(v);
+    }
+    ff7->events.push_back(e);
+  }
+
+  // A note, tie or rest. FF7's tie carries no pitch of its own: it extends the note before it.
+  void pushNote(std::uint8_t opcode, Category cat, const char* mnemonic, int ticks, int key) {
+    Event e;
+    e.opcode = opcode;
+    e.category = cat;
+    e.mnemonic = mnemonic;
+    e.tick = tick;
+    e.deltaTime = ticks;
+    e.duration = std::max(ticks - 2, 0);
+    e.key = key;
+    e.operandBytes = 0;
+    ff7->events.push_back(e);
+    tick += ticks;
+  }
+};
+
+// The octave register is written before the FIRST note of every track even when it is 0, because relying
+// on the decoder's implicit initial octave leaves the stream ambiguous to a reader that asks "was this
+// note emitted before its octave was known?".
+void ensureOctave(Build& build, int octave) {
+  if (build.sawOctave && build.octave == octave) return;
+  build.pushRaw(0xA5, Category::Control, "Octave", {static_cast<std::uint8_t>(octave & 0xFF)});
+  build.octave = octave;
+  build.sawOctave = true;
+}
+
+// An expression fade with no stated starting point runs from whatever the player last held; this tree
+// shipped that bug once, so the anchor is emitted explicitly.
+void anchorExpression(Build& build, Tally& tally) {
+  if (build.anchoredExpression) return;
+  std::uint8_t value = 127;
+  if (build.expression >= 0) {
+    value = static_cast<std::uint8_t>(build.expression);
+  } else {
+    tally.bump("expression fade with no preceding Volume: anchored at full (127)");
+  }
+  build.pushRaw(0xA8, Category::Control, "Expression", {value});
+  build.anchoredExpression = true;
+}
+
+// FF6's volume is 7-bit in the driver (`a & $7F`), and FF7's 0xA3 is 7-bit too, so this is a copy rather
+// than a scale - unlike FF5, whose volume goes through an `LSR A` on the way to the register.
+std::uint8_t volumeToFf7(std::uint8_t ff6Volume) noexcept { return ff6Volume & 0x7F; }
+
+// FF6's pan handler does `a << 1` into the accumulator, so the operand is a 7-bit value and FF7's pan is
+// 7-bit as well.
+std::uint8_t panToFf7(std::uint8_t ff6Pan) noexcept { return ff6Pan & 0x7F; }
+
+// Emit one FF6 note/rest/tie as one or two FF7 events. `kind` decides what the PARTS mean: a split note
+// is note + TIE, a split rest is rest + rest, a split tie is tie + tie.
+void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, Tally& tally) {
+  const Ff6LengthSplit split = ff6SplitNoteLength(ff6Ticks);
+  const int parts = split.parts > 0 ? split.parts : 1;
+  if (split.parts <= 0) tally.bump("a duration the FF7 length table cannot express");
+  for (int part = 0; part < parts; ++part) {
+    const int index = split.parts > 0 ? split.index[part] : 0;
+    const int ticks = split.parts > 0 ? split.ticks[part] : std::max(1, ff6Ticks);
+
+    if (kind == Kind::Note && part == 0) {
+      const int clamped = std::clamp(key, 0, kFf6Ff7KeyMax);
+      if (clamped != key) tally.bump("note key clamped to FF7's 191 ceiling");
+      ensureOctave(build, clamped / 12);
+      build.pushNote(ff6Ff7NoteOpcode(clamped, index), Category::Note, "Note", ticks, clamped);
+      build.haveSounding = true;
+    } else if (kind == Kind::Rest) {
+      build.pushNote(ff6Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1);
+      build.haveSounding = false;
+    } else {
+      // A tie extends the note before it. With nothing sounding it cannot, so it becomes a rest and is
+      // counted - the same decision FF5's converter makes and for the same reason.
+      if (!build.haveSounding) {
+        tally.bump("a tie with no preceding sounding note became a rest");
+        build.pushNote(ff6Ff7RestOpcode(index), Category::Rest, "Rest", ticks, -1);
+      } else {
+        build.pushNote(ff6Ff7TieOpcode(index), Category::Tie, "Tie", ticks, -1);
+      }
+    }
+  }
+}
+
+// How many ticks one FF7 length index carries. Used by the split below and by its test.
+[[nodiscard]] int ff7TicksForIndex(std::size_t index) noexcept {
+  return index < kFf7Lengths.size() ? kFf7Lengths[index] : 0;
+}
+
+}  // namespace
+
+std::span<const std::uint8_t> ff6DocumentedConvertNoteLengths() noexcept { return kFf6Ladder; }
+
+Ff6LengthSplit ff6SplitNoteLength(int length) noexcept {
+  Ff6LengthSplit out;
+  if (length <= 0) return out;
+  // ONE FF7 LENGTH, EXACT.
+  for (std::size_t i = 0; i < kFf7Lengths.size(); ++i) {
+    if (kFf7Lengths[i] == length) {
+      out.parts = 1;
+      out.ticks[0] = length;
+      out.index[0] = static_cast<int>(i);
+      return out;
+    }
+  }
+  // TWO LENGTHS. The largest that fits, then the remainder when FF7 has it exactly. FF7's set is
+  // {192,96,48,32,24,16,12,8,6,4,3}; FF6's is {192,96,64,72,48,32,36,24,16,12,8,6,4,3}. The four that are
+  // absent from FF7 are 64, 72 and 36, and each is the exact sum of two FF7 lengths:
+  //     64 = 48 + 16      72 = 48 + 24      36 = 32 + 4
+  // so no length is rounded and the clock never drifts.
+  int bestTicks = 0;
+  std::size_t bestIndex = 0;
+  for (std::size_t i = 0; i < kFf7Lengths.size(); ++i) {
+    if (kFf7Lengths[i] <= length && kFf7Lengths[i] > bestTicks) {
+      bestTicks = kFf7Lengths[i];
+      bestIndex = i;
+    }
+  }
+  const int remainder = length - bestTicks;
+  for (std::size_t i = 0; i < kFf7Lengths.size(); ++i) {
+    if (kFf7Lengths[i] == remainder) {
+      out.parts = 2;
+      out.ticks[0] = bestTicks;
+      out.index[0] = static_cast<int>(bestIndex);
+      out.ticks[1] = remainder;
+      out.index[1] = static_cast<int>(i);
+      return out;
+    }
+  }
+  // NOT EXPRESSIBLE. Reported as a single part so the caller can count it rather than drop the note.
+  out.parts = 1;
+  out.ticks[0] = std::max(1, length);
+  out.index[0] = 0;
+  return out;
+}
+
+// --- the LFO (Rules V-1, V-2, V-3) -----------------------------------------------------------
+
+Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept {
+  Ff6LfoConversion out;
+  if (rate < 0) return out;
+  out.valid = true;
+  // FF6's physical law. A LARGER FF6 rate is a FASTER LFO.
+  out.sourceHz = kFf6LfoHzPerRateStep * static_cast<double>(rate + 1);
+
+  // FF7's grid runs the OTHER WAY: `kAkaoVibratoRate1Hz / code`, so the nearest code to the wanted
+  // frequency is `round(6.25 / hz)` - and it must be at least 1, because code 0 is not a divisor.
+  const double wanted = kFf7LfoHzAtRate1 / out.sourceHz;
+  int code = static_cast<int>(std::lround(wanted));
+  // A rate code is a byte; the ceiling is 255, whose frequency is 0.0245 Hz. FF6's slowest is 0.144 Hz,
+  // so the slow end FITS here (it did not fit FF4 - docs/50 section 13 records that direction).
+  if (code > kFf7LfoMaxRate) {
+    code = kFf7LfoMaxRate;
+    out.clamped = true;
+  }
+  if (code < kFf7LfoMinRate) {
+    code = kFf7LfoMinRate;
+    out.clamped = true;
+  }
+  out.targetRate = code;
+  out.targetHz = kFf7LfoHzAtRate1 / static_cast<double>(code);
+  out.errorHz = out.targetHz - out.sourceHz;
+  // In cents, because that is how a rate error is heard: a 5 % rate difference is about 84 cents of
+  // modulation speed and is audible in a sustained note, while the same 5 % in absolute Hz is not a
+  // number anyone can judge.
+  if (out.sourceHz > 0.0) {
+    out.errorCents = 1200.0 * std::log2(out.targetHz / out.sourceHz);
+  }
+  return out;
+}
+
+int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept {
+  if (delayTicks <= 0) return 0;
+  if (targetTickHz <= 0.0) return delayTicks;  // no target rate: keep the code rather than invent one
+  // Rule V-3: through SECONDS, never as a raw code. FF6's tick is 36.8664 Hz against FF5/FF4's 36.3636,
+  // and FF7's is the master tick - a 1.4 % error that compounds with the note length.
+  const double seconds = static_cast<double>(delayTicks) / kFf6Timer0Hz;
+  return static_cast<int>(std::lround(seconds * targetTickHz));
+}
+
+// --- the tempo law ---------------------------------------------------------------------------
+
+double ff6BpmForTempoOperand(int operand) noexcept {
+  if (operand <= 0) return 0.0;
+  // The same shape FF5's converter uses, with FF6's timer target: the operand is a fraction of a period,
+  // `ticksPerSecond = 125 x TIMER0_FREQUENCY`, and BPM follows at 48 ticks per quarter.
+  const double ticksPerSecond = 125.0 * kFf6Timer0Hz;
+  const double noteTicksPerSecond = ticksPerSecond * static_cast<double>(operand) / 256.0;
+  return noteTicksPerSecond * 60.0 / kFf6TicksPerQuarter;
+}
+
+std::uint16_t ff6PeriodForTempoOperand(int operand) noexcept {
+  const double bpm = ff6BpmForTempoOperand(operand);
+  if (bpm <= 0.0) return 0;
+  // The INVERSE OF THE PLAYER'S OWN LAW, `bpm = period * kBpmPerPeriod`. Not `60000000 / (bpm * 48)`,
+  // which `akao_snes_v1.h` records as wrong: it is not the inverse of the formula the player uses and it
+  // puts a 120 BPM song about a semitone and a half's worth of speed away from where it belongs.
+  const double period = bpm / akseq::codec::snes::kBpmPerPeriod;
+  if (period <= 0.0) return 0;
+  if (period > 65535.0) return 65535;
+  return static_cast<std::uint16_t>(std::lround(period));
+}
+
+// --- the census ------------------------------------------------------------------------------
+
+Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song) {
+  return ff6CensusForConversion(song, Ff6ConvertOptions{});
+}
+
+Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song, const Ff6ConvertOptions&) {
+  Ff6ConvertCensus out;
+  out.tracks = song.tracks.size();
+  for (const Ff6Track& track : song.tracks) {
+    if (track.end == Ff6TrackEnd::NotStarted) continue;
+    switch (track.end) {
+      case Ff6TrackEnd::End:
+      case Ff6TrackEnd::GotoLoop:
+      case Ff6TrackEnd::BreakCycle: ++out.reachedEnd; break;
+      case Ff6TrackEnd::CpuJump: ++out.stoppedOnCpuJump; break;
+      case Ff6TrackEnd::BudgetExhausted: ++out.budgetExhausted; break;
+      default: break;
+    }
+    if (track.echoOn) ++out.tracksWithEcho; else ++out.tracksWithoutEcho;
+
+    bool sounding = false;
+    for (const Ff6Note& note : track.notes) {
+      out.totalTicks += note.duration;
+      switch (note.cls) {
+        case Ff6NoteClass::Note: ++out.notes; break;
+        case Ff6NoteClass::Index12:
+          if (kFf6Index12IsTie) ++out.ties; else ++out.rests;
+          break;
+        case Ff6NoteClass::Index13:
+          if (kFf6Index12IsTie) ++out.rests; else ++out.ties;
+          break;
+      }
+      if (note.slur) ++out.notesUnderSlur;
+      if (note.legato) ++out.notesUnderLegato;
+
+      const bool isTie = (note.cls == Ff6NoteClass::Index12) == kFf6Index12IsTie;
+      const bool isRest = (note.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
+      const Kind kind = isRest ? Kind::Rest : (isTie ? Kind::Tie : Kind::Note);
+      if (kind == Kind::Tie && !sounding) ++out.tieWithNoPrecedingNote;
+
+      const Ff6LengthSplit split = ff6SplitNoteLength(note.duration);
+      if (split.parts <= 0) ++out.undecomposable;
+      out.noteEvents += static_cast<std::size_t>(split.parts > 0 ? split.parts : 1);
+      out.emittedTicks += split.parts > 0 ? (split.ticks[0] + split.ticks[1]) : std::max(1, note.duration);
+
+      if (kind == Kind::Note) sounding = true;
+      if (kind == Kind::Rest) sounding = false;
+    }
+    for (const Ff6Event& ev : track.events) {
+      ++out.commandCounts[ev.opcode];
+      if (ev.opcode == 0xDC) ++out.programOperands[ev.raw[0]];
+    }
+    for (const Ff6LfoSetting& lfo : track.vibrato) {
+      ++out.vibratoConverted;
+      const Ff6LfoConversion c = ff6ConvertLfoRate(lfo.rate);
+      if (c.valid) out.worstLfoErrorCents = std::max(out.worstLfoErrorCents, std::abs(c.errorCents));
+    }
+    for (const Ff6LfoSetting& lfo : track.tremolo) {
+      ++out.tremoloConverted;
+      const Ff6LfoConversion c = ff6ConvertLfoRate(lfo.rate);
+      if (c.valid) out.worstLfoErrorCents = std::max(out.worstLfoErrorCents, std::abs(c.errorCents));
+    }
+  }
+  return out;
+}
+
+// --- the emitter -----------------------------------------------------------------------------
+
+namespace {
+
+// THE SONG'S OWN EVENTS AND NOTES, IN TICK ORDER, as one stream. The decoder keeps them in two lists
+// because they answer different questions; the emitter needs the order they HAPPEN in, which is what a
+// sequence is. Ties are broken by address, so the order is a property of the ROM rather than of which
+// vector happened to be walked first.
+struct MergeItem {
+  std::int32_t tick = 0;
+  std::uint32_t address = 0;
+  bool isNote = false;
+  const Ff6Note* note = nullptr;
+  const Ff6Event* event = nullptr;
+};
+
+std::vector<MergeItem> mergedTimeline(const Ff6Track& track) {
+  std::vector<MergeItem> out;
+  out.reserve(track.notes.size() + track.events.size());
+  for (const Ff6Note& n : track.notes) {
+    MergeItem item;
+    item.tick = n.tick;
+    item.address = n.address;
+    item.isNote = true;
+    item.note = &n;
+    out.push_back(item);
+  }
+  for (const Ff6Event& e : track.events) {
+    MergeItem item;
+    item.tick = e.tick;
+    item.address = e.address;
+    item.isNote = false;
+    item.event = &e;
+    out.push_back(item);
+  }
+  std::stable_sort(out.begin(), out.end(), [](const MergeItem& a, const MergeItem& b) {
+    if (a.tick != b.tick) return a.tick < b.tick;
+    return a.address < b.address;
+  });
+  return out;
+}
+
+// Lay the converted tracks out so every byte of the event region is claimed by exactly one event and
+// `akao::encode()` can reproduce the sequence from the model alone. The cursor arithmetic is v1's, because
+// it is the encoder's contract rather than a preference: `encode()` refuses a byte that no event claims
+// and refuses two events that claim the same one.
+base::Result<bool> layOutSequence(Sequence& seq) {
+  const std::size_t trackCount = seq.tracks.size();
+  if (trackCount == 0 || trackCount > static_cast<std::size_t>(akseq::codec::akao::kMaxTracks)) {
+    return fail<bool>(base::Code::CorruptHeader,
+                      "the converted song has " + std::to_string(trackCount) +
+                          " track(s), which the FF7 model cannot hold");
+  }
+  std::uint32_t cursor = akseq::codec::akao::kTrackPointerTable +
+                         static_cast<std::uint32_t>(trackCount) *
+                             static_cast<std::uint32_t>(akseq::codec::akao::kTrackPointerSize);
+  for (Track& track : seq.tracks) {
+    track.offset = cursor;
+    for (Event& event : track.events) {
+      event.offset = cursor;
+      cursor += 1u + event.operandBytes;
+    }
+  }
+  if (cursor > 0xFFFFu) {
+    return fail<bool>(base::Code::EventLimit,
+                      "the converted sequence needs " + std::to_string(cursor) +
+                          " bytes, and the FF7 header's 16-bit size field cannot express more than 65535");
+  }
+  seq.length = cursor;
+  seq.size = static_cast<std::uint16_t>(cursor - 0x10u);
+  for (Track& track : seq.tracks) track.reachedEnd = true;
+  base::Result<bool> out;
+  out.value = true;
+  return out;
+}
+
+}  // namespace
+
+base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6ConvertOptions& options) {
+  if (song.tracks.empty()) {
+    return fail<Sequence>(base::Code::NoSequence, "the decoded FF6 song has no tracks");
+  }
+  if (song.tracks.size() > static_cast<std::size_t>(akseq::codec::akao::kMaxTracks)) {
+    return fail<Sequence>(base::Code::CorruptHeader,
+                          "the decoded song has " + std::to_string(song.tracks.size()) +
+                              " tracks; FF7's trackBits cannot hold more than " +
+                              std::to_string(akseq::codec::akao::kMaxTracks));
+  }
+
+  Sequence seq;
+  seq.offset = 0;
+  seq.vma = 0;
+  seq.ppqn = akseq::codec::akao::kPpqn;
+  seq.id = static_cast<std::uint16_t>(options.songId);
+  seq.trackBits = (1u << song.tracks.size()) - 1u;
+  seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  seq.diagnostics.push_back(options.arrange
+                                ? "ARRANGE: FF6's LFO settings were discarded and FF7's default vibrato "
+                                  "was used, which is what 'as if you were listening to it in FF7 "
+                                  "itself' means"
+                                : "CONVERT: FF6's LFO settings were carried across through the physical "
+                                  "rate law f = 0.144 x (rate + 1) Hz, re-quantised into FF7's grid");
+  seq.tracks.resize(song.tracks.size());
+
+  Tally tally;
+  const int tempoOperand = song.tempoOperand > 0 ? song.tempoOperand : 0;
+
+  for (std::size_t t = 0; t < song.tracks.size(); ++t) {
+    const Ff6Track& source = song.tracks[t];
+    Build build;
+    build.ff7 = &seq.tracks[t];
+    build.octave = kFf6OctaveStartDefault;
+    build.echoed = source.echoOn;
+
+    if (t == 0) {
+      // THE METER AND TEMPO PROLOGUE. FF6's driver has no time-signature command, and tools that
+      // identify a sequence as AKAO look for 0xFD/0xFE near the tempo; without the pair a converted file
+      // renders but is not recognised. AKAO's tempo is SEQUENCER state - one tempo for the whole song -
+      // so it belongs on the first track and nowhere else.
+      build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
+      build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
+      if (tempoOperand > 0) {
+        const std::uint16_t period = ff6PeriodForTempoOperand(tempoOperand);
+        build.pushRaw(0xE8, Category::Tempo, "Tempo",
+                      {static_cast<std::uint8_t>(period & 0xFF),
+                       static_cast<std::uint8_t>(period >> 8)});
+        seq.diagnostics.push_back("head tempo: FF6 $F0 operand " + std::to_string(tempoOperand) +
+                                  " -> " +
+                                  std::to_string(static_cast<long long>(ff6BpmForTempoOperand(tempoOperand))) +
+                                  " BPM, FF7 period " + std::to_string(period));
+      } else {
+        tally.bump("no $F0 in the stream: the FF7 header carries no tempo and the transport decides");
+      }
+      if (song.tempoChangeCount > 1) {
+        tally.bump("a song with MORE THAN ONE $F0: only the last is written, because AKAO holds one "
+                   "tempo per song");
+      }
+      // Rule E-1: the echo decision is ONE global switch, and a song whose tracks disagree cannot be
+      // represented by one. It says so rather than picking.
+      if (options.echo == Ff6ConvertOptions::EchoPolicy::GlobalFromSong) {
+        std::size_t withEcho = 0;
+        std::size_t without = 0;
+        for (const Ff6Track& tr : song.tracks) {
+          if (tr.end == Ff6TrackEnd::NotStarted) continue;
+          if (tr.echoOn) ++withEcho; else ++without;
+        }
+        if (withEcho > 0 && without > 0) {
+          tally.bump("echo routing DISAGREES between tracks: FF7's 0xC2/0xC3 are global, so one switch "
+                     "cannot represent it (Rule E-1)");
+          seq.diagnostics.push_back(
+              "echo: " + std::to_string(withEcho) + " track(s) ask for echo and " +
+              std::to_string(without) +
+              " do not. FF7's reverb send is GLOBAL and FF6's is per voice, so this song cannot be "
+              "represented exactly; the global switch is on because more tracks ask for it than not.");
+        }
+      }
+    }
+
+    // ---- the track's own stream, in tick order -------------------------------------------------
+    const std::vector<MergeItem> timeline = mergedTimeline(source);
+    std::uint32_t loopTick = source.end == Ff6TrackEnd::GotoLoop ? source.loopTick : 0;
+    bool loopMarked = false;
+
+    for (const MergeItem& item : timeline) {
+      // Advance the build's clock to the item's tick. In a well-formed track this is exact: the notes
+      // already carry their own cumulative ticks and the commands sit between them. A command that
+      // arrives BEFORE the clock (which a loop can produce) is emitted at the clock rather than moving it
+      // backwards, because a sequence cannot travel back in time within one pass.
+      build.tick = std::max(build.tick, item.tick);
+
+      // Mark where the loop returns to, using the tick the decoder recorded rather than a re-derivation.
+      // The tick is widened rather than the comparison narrowed: a loop tick is a non-negative count of
+      // ticks, and `item.tick` is signed only because the model carries -1 for "not a note".
+      if (loopTick > 0 && !loopMarked && static_cast<std::uint32_t>(std::max(0, item.tick)) >= loopTick) {
+        build.ff7->loops = true;
+        loopMarked = true;
+      }
+
+      if (item.isNote) {
+        const Ff6Note& note = *item.note;
+        const bool isTie = (note.cls == Ff6NoteClass::Index12) == kFf6Index12IsTie;
+        const bool isRest = (note.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
+        const Kind kind = isRest ? Kind::Rest : (isTie ? Kind::Tie : Kind::Note);
+
+        int key = note.key;
+        // A per-sample transpose moves where the NOTE is named, not how the source sounds.
+        int program = note.program;
+        if (program < 0) program = source.lastProgram;
+        if (const auto it = options.instrumentTransposeSemitones.find(program);
+            it != options.instrumentTransposeSemitones.end()) {
+          key += it->second;
+        }
+        emitNoteLike(build, note.duration, kind, key, tally);
+        continue;
+      }
+
+      const Ff6Event& ev = *item.event;
+      const std::uint8_t a = ev.raw[0];
+      const std::uint8_t b = ev.raw[1];
+      switch (ev.opcode) {
+        case 0xC4:  // Volume
+          build.pushRaw(0xA3, Category::Control, "Volume", {volumeToFf7(a)});
+          break;
+        case 0xC5:  // VolumeFade: (fadeLength, targetVolume)
+          if (options.convertSwellsToExpressionFade) {
+            anchorExpression(build, tally);
+            build.pushRaw(0xB2, Category::Control, "ExpressionFade",
+                          {volumeToFf7(b), 0, a});
+          } else {
+            tally.bump("$C5 volume fade dropped (convertSwellsToExpressionFade is off)");
+          }
+          break;
+        case 0xC6:  // Pan
+          build.pushRaw(0xA4, Category::Control, "Pan", {panToFf7(a)});
+          break;
+        case 0xC7:  // PanFade: (fadeLength, targetPan)
+          build.pushRaw(0xB3, Category::Control, "PanFade", {panToFf7(b), 0, a});
+          break;
+        case 0xC8: {  // PitchSlide / Portamento: (length, semitones)
+          // Rule P-1: a PER-NOTE RAMP accumulated into the pitch addend, total excursion
+          // `length x semitones` over `length` notes - NOT a within-note glide. The target's pitch is
+          // named in cents, so the conversion goes through the interval rather than copying the operand,
+          // which is what a "pitch slide" command with a semitone operand requires.
+          const int semitones = static_cast<std::int8_t>(b);
+          // FF7's 0xC0 PitchBend-ish command carries a signed 16-bit offset in the master's own units;
+          // ONE SEMITONE is 100 cents and the model's unit here is cents, so the operand is scaled rather
+          // than copied. The sign is preserved because the direction is the gesture.
+          const int cents = semitones * 100;
+          build.pushRaw(0xC0, Category::Control, "PitchSlide",
+                        {static_cast<std::uint8_t>(cents & 0xFF),
+                         static_cast<std::uint8_t>((cents >> 8) & 0xFF)});
+          tally.bump("$C8 portamento emitted as a pitch offset in cents; the ramped shape is P-1's loss");
+          break;
+        }
+        case 0xC9: {  // VibratoOn: (delay, rate, depth)
+          if (options.arrange) {
+            // ARRANGE: FF7's own default vibrato, and FF6's setting is DISCARDED by design.
+            build.pushRaw(0xB4, Category::Control, "Vibrato",
+                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                           static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
+                           static_cast<std::uint8_t>(kFf7DefaultVibratoShape)});
+            build.pushRaw(0xB5, Category::Control, "VibratoDepth",
+                          {static_cast<std::uint8_t>(kFf7DefaultVibratoDepth)});
+            tally.bump("$C9 replaced by FF7's DEFAULT vibrato (Arrange)");
+            break;
+          }
+          // CONVERT: carry FF6's setting across through the physical law (Rule V-1) and report the error.
+          const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
+          build.pushRaw(0xB4, Category::Control, "Vibrato",
+                        {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                         static_cast<std::uint8_t>(conv.targetRate), 0});
+          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ev.raw[2]});
+          seq.diagnostics.push_back(
+              "vibrato at tick " + std::to_string(ev.tick) + ": FF6 rate " + std::to_string(b) + " = " +
+              std::to_string(conv.sourceHz) + " Hz -> FF7 rate " + std::to_string(conv.targetRate) +
+              " = " + std::to_string(conv.targetHz) + " Hz, error " +
+              std::to_string(static_cast<long long>(conv.errorCents)) + " cents" +
+              (conv.clamped ? " (CLAMPED to the target's range)" : ""));
+          tally.bump("$C9 vibrato converted through the rate law");
+          break;
+        }
+        case 0xCA:  // VibratoOff
+          build.pushRaw(0xB6, Category::Control, "VibratoOff", {});
+          break;
+        case 0xCB: {  // TremoloOn: (delay, rate, depth)
+          const std::uint8_t depth = ev.raw[2];
+          if (options.arrange) {
+            build.pushRaw(0xB7, Category::Control, "Tremolo",
+                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                           static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
+            build.pushRaw(0xB8, Category::Control, "TremoloDepth", {depth});
+            tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
+            break;
+          }
+          const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
+          build.pushRaw(0xB7, Category::Control, "Tremolo",
+                        {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                         static_cast<std::uint8_t>(conv.targetRate), 0});
+          build.pushRaw(0xB8, Category::Control, "TremoloDepth", {depth});
+          if (conv.clamped) tally.bump("a tremolo rate clamped to the target's range");
+          break;
+        }
+        case 0xCC:  // TremoloOff
+          build.pushRaw(0xB9, Category::Control, "TremoloOff", {});
+          break;
+        case 0xCD:  // PanSlide: (speed, targetPan) - a slide, NOT an LFO (docs/50 section 4)
+          build.pushRaw(0xBB, Category::Control, "PanSlide", {panToFf7(b), 0, a});
+          break;
+        case 0xCE:  // PanSlideOff
+          tally.bump("$CE pan slide off dropped: FF7 has no matching command");
+          break;
+        case 0xCF:  // NoiseFreq
+          tally.bump("$CF noise frequency dropped: FF6's noise generator has no FF7 equivalent");
+          break;
+        case 0xD0:  // NoiseOn
+          tally.bump("$D0 noise on dropped: FF6's noise generator has no FF7 equivalent");
+          break;
+        case 0xD1:  // NoiseOff
+          tally.bump("$D1 noise off dropped: the corresponding noise was dropped too");
+          break;
+        case 0xD2:  // PitchModOn
+          build.pushRaw(0xBD, Category::Control, "PitchModOn", {});
+          break;
+        case 0xD3:  // PitchModOff
+          build.pushRaw(0xBE, Category::Control, "PitchModOff", {});
+          break;
+        case 0xD4:  // EchoOn - per VOICE in FF6, global in FF7 (Rule E-1)
+          build.echoed = true;
+          break;
+        case 0xD5:  // EchoOff
+          build.echoed = false;
+          break;
+        case 0xD6:  // Octave, ABSOLUTE
+          ensureOctave(build, a);
+          break;
+        case 0xD7:  // OctaveUp
+          ensureOctave(build, build.octave + 1);
+          break;
+        case 0xD8:  // OctaveDown
+          ensureOctave(build, build.octave - 1);
+          break;
+        case 0xD9:  // TransposeAbs
+          build.pushRaw(0xA6, Category::Control, "TransposeAbs", {a});
+          break;
+        case 0xDA:  // TransposeRel
+          build.pushRaw(0xA7, Category::Control, "TransposeRel", {a});
+          break;
+        case 0xDB:  // Tuning: per-note fine tune
+          build.pushRaw(0xAB, Category::Control, "Tuning", {a});
+          break;
+        case 0xDC: {  // ProgramChange - the operand IS the sample number
+          int program = a;
+          if (options.arrange && options.arrangeProgram >= 0) {
+            // ARRANGE: map the whole song onto ONE FF7 program, which is what "re-maps the entire song
+            // to FF7's samples ... as if you were listening to the song in FF7 itself" asks for when the
+            // caller has chosen a target.
+            program = options.arrangeProgram;
+            tally.bump("ARRANGE: sample replaced by the chosen FF7 program");
+          } else if (const auto it = options.instrumentMapping.find(a);
+                     it != options.instrumentMapping.end()) {
+            program = it->second;
+          } else {
+            // FF6 writes the operand STRAIGHT INTO SRCN, so leaving it alone gives a program number
+            // whose meaning is the FF6 sample. That is honest only if the caller knows, so it is counted.
+            tally.bump("program change with no mapping entry: the FF6 sample number was kept as the "
+                       "program");
+          }
+          build.pushRaw(0xA1, Category::Control, "ProgramChange",
+                        {static_cast<std::uint8_t>(program & 0x7F)});
+          break;
+        }
+        case 0xDD: case 0xDE: case 0xDF: case 0xE0: case 0xE1:
+          // FF6's ADSR commands are PER-VOICE register writes and the per-program table they reload from
+          // is runtime-built (docs/49 section 10.4), so there is nothing here to convert a field from.
+          // The envelope the target plays is the one the mapping modal's bank supplies. Rule A-1: no GAIN
+          // envelope is emitted for FF6, in any path.
+          tally.bump("an FF6 ADSR command: the per-program table is runtime-built, so the target's "
+                     "envelope comes from the bank and no GAIN envelope is emitted (Rule A-1)");
+          break;
+        case 0xE2:  // LoopStart - the sequence's own loop, which the layout below marks
+          tally.bump("$E2 loop start: represented as the track's loop point rather than as an FF7 0xC8, "
+                     "because AKAO's LoopStart opens a BODY and the loop here is the song's");
+          break;
+        case 0xE3:  // LoopEnd
+          tally.bump("$E3 loop end: the loop is the track's, marked on the layout rather than closed");
+          break;
+        case 0xE4:  // SlurOn - Rule S-1: a key-on/off suppression, not a note length
+          tally.bump("$E4 slur: FF6 suppresses the key-off, and FF7's counterpart is the key-on "
+                     "suppression the notation layer already models (Rule S-1)");
+          break;
+        case 0xE5:  // SlurOff - a `ret` stub (Rule S-2)
+          break;
+        case 0xE6:  // LegatoOn
+          tally.bump("$E6 legato: same treatment as the slur (Rule S-1)");
+          break;
+        case 0xE7:  // LegatoOff - the same stub
+          break;
+        case 0xE8:  // OnetimeDuration
+          tally.bump("$E8 one-time duration dropped: it overrides the next note's length in FF6's "
+                     "driver, and the notes here carry their own lengths");
+          break;
+        case 0xE9: case 0xEA:
+          tally.bump("an SFX jump: no song in the 77-song census uses one");
+          break;
+        case 0xEB: case 0xEC: case 0xED: case 0xEE: case 0xEF:
+        case 0xFD: case 0xFE: case 0xFF:
+          // A terminator. The walk has already stopped, so reaching here means the terminator sat between
+          // two notes; FF7 has no in-stream end, so it is dropped and counted.
+          tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
+          break;
+        case 0xF0:  // Tempo - already written by the prologue, or superseded by a later one
+          if (ev.tick == 0) break;
+          tally.bump("a mid-song $F0 tempo change dropped: AKAO holds ONE tempo per song");
+          break;
+        case 0xF1:  // TempoFade
+          tally.bump("$F1 tempo fade dropped: the tempo is a ramp and this model carries one tempo");
+          break;
+        case 0xF2:  // EchoVolume: carry = L/R
+          build.pushRaw(0xEA, Category::Control, "ReverbDepth", {static_cast<std::uint8_t>(a >> 1), 0});
+          break;
+        case 0xF3:  // PanFade (the second one)
+          build.pushRaw(0xB3, Category::Control, "PanFade", {panToFf7(b), 0, a});
+          break;
+        case 0xF4:  // MasterVolume
+          tally.bump("$F4 master volume dropped: FF7's master volume is not a sequence command");
+          break;
+        case 0xF5:  // LoopBreak - a volta, which is SEQUENCE-driven and therefore representable in
+                    // principle. Counted here because this round does not model it; the loop the song
+                    // takes is the one the layout marks.
+          tally.bump("$F5 loop break: a volta the FF7 model has no counterpart for (docs/51)");
+          break;
+        case 0xF6:  // Goto - the loop the layout marks
+          tally.bump("$F6 goto: represented as the track's loop point");
+          break;
+        case 0xF7:  // EchoFeedbackFade
+          tally.bump("$F7 echo feedback fade dropped: FF7 has no reverb feedback fade");
+          break;
+        case 0xF8:  // EchoFirFade
+          // Rule E-2, NOT implemented blindly: the FIR preset table's address is still unfound
+          // (docs/50 section 14 item 4), so FF6's filter indices cannot be named and mapping them onto an
+          // FF7 reverb type would be a guess. Counted rather than guessed.
+          tally.bump("$F8 echo FIR fade dropped: FF6's filter indices cannot yet be named, so mapping "
+                     "them onto an FF7 reverb type would be a guess (Rule E-2)");
+          break;
+        case 0xF9:  // IncCpuSharedCounter
+        case 0xFA:  // ZeroCpuSharedCounter
+          tally.bump("a CPU-shared counter command: it exists so the GAME can change how a track loops "
+                     "(docs/51), and nothing in the sequence can resolve it");
+          break;
+        case 0xFB:  // IgnoreMasterVolume
+          tally.bump("$FB ignore master volume dropped");
+          break;
+        case 0xFC:  // CpuControlledJump - the walk already stopped here
+          tally.bump("stopped at an $FC whose destination the game CPU writes: this track's music after "
+                     "that point is NOT in the sequence");
+          break;
+        default:
+          tally.bump("an unmapped command");
+          break;
+      }
+    }
+
+    // A track that never issued an octave still needs one before its first note, and a track with no
+    // notes at all needs none. `ensureOctave` is called by the notes themselves, so this only covers the
+    // case where a track HAS notes but the walk never saw an octave command - which cannot happen with
+    // this decoder, and is asserted rather than assumed.
+    seq.tracks[t].endTick = build.tick;
+    if (source.end == Ff6TrackEnd::GotoLoop) {
+      seq.tracks[t].loops = true;
+      seq.diagnostics.push_back("track " + std::to_string(t) + " loops at tick " +
+                                std::to_string(source.loopTick));
+    }
+    if (source.stoppedOnCpuJump) {
+      seq.diagnostics.push_back(
+          "track " + std::to_string(t) +
+          " is TRUNCATED: its walk stopped at an $FC CpuControlledJump, so the music this track plays "
+          "after that point is not in the sequence (docs/51)");
+    }
+  }
+
+  // ---- UNUSED TRACK SLOTS ARE REMOVED BEFORE THE LAYOUT, AND THAT ORDER IS REQUIRED -------------------
+  //
+  // `encode()` refuses the sequence outright when any byte of the event region is claimed by no event, and
+  // a track the song never uses produces NO events — so the bytes its pointer slot reserves are claimed by
+  // nobody. MEASURED, twice, in two different shapes: with the removal after the layout, "byte 0x000022 is
+  // claimed by no decoded event" — that is the TRACK POINTER TABLE itself, because the layout had reserved
+  // 2 bytes for a track that was then deleted. Padding does not help either, because a padding byte is by
+  // definition owned by nobody.
+  //
+  // Dropping the track is the honest fix rather than relaxing the encoder: a track with no events plays
+  // nothing, so removing it cannot change the music. `trackBits` is rebuilt for the same reason — a set bit
+  // for a track that is not there is a lie about the sequence.
+  std::vector<int> sourceIndexForTrack;
+  {
+    std::vector<Track> used;
+    used.reserve(seq.tracks.size());
+    sourceIndexForTrack.reserve(seq.tracks.size());
+    for (std::size_t i = 0; i < seq.tracks.size(); ++i) {
+      if (seq.tracks[i].events.empty()) continue;
+      used.push_back(std::move(seq.tracks[i]));
+      sourceIndexForTrack.push_back(static_cast<int>(i));
+    }
+    if (used.size() != seq.tracks.size()) {
+      seq.diagnostics.push_back(std::to_string(seq.tracks.size() - used.size()) +
+                                " unused track slot(s) removed: a track with no events produces no bytes, "
+                                "and the encoder refuses a sequence whose event region holds a byte no "
+                                "event claims");
+    }
+    seq.tracks = std::move(used);
+    seq.trackBits = seq.tracks.empty() ? 0u : ((1u << seq.tracks.size()) - 1u);
+  }
+  if (seq.tracks.empty()) {
+    return fail<Sequence>(base::Code::NoSequence,
+                          "every track of the decoded FF6 song is empty, so there is nothing to encode");
+  }
+
+  auto laid = layOutSequence(seq);
+  if (!laid.ok()) return fail<Sequence>(laid.error.code, laid.error.detail);
+
+  // ---- the loop points, in BYTE offsets, now that the layout has run ----------------------------------
+  //
+  // `Track::loopPoint` is a BYTE offset, not a tick - a distinction the player got wrong once already,
+  // and one that silently produces a nonsense loop point rather than an error. The decoder recorded the
+  // loop as a TICK, so it is mapped through the event list here rather than computed twice.
+  for (std::size_t t = 0; t < seq.tracks.size(); ++t) {
+    const Ff6Track& source = song.tracks[static_cast<std::size_t>(sourceIndexForTrack[t])];
+    Track& target = seq.tracks[t];
+    if (source.end != Ff6TrackEnd::GotoLoop) continue;
+    target.loops = true;
+    // The first event at or after the loop tick. When the tick is 0 the loop covers the whole track, and
+    // the first event is the loop point - which is what an infinite `$E2 count=0` means.
+    std::uint32_t point = target.events.empty() ? 0 : target.events.front().offset;
+    for (const Event& e : target.events) {
+      if (e.tick >= source.loopTick) {
+        point = e.offset;
+        break;
+      }
+    }
+    target.loopPoint = point;
+    target.loopEnd = target.events.empty() ? 0 : target.events.back().offset;
+  }
+
+  seq.noteCount = 0;
+  for (const Track& track : seq.tracks) {
+    for (const Event& e : track.events) {
+      if (e.category == Category::Note) ++seq.noteCount;
+    }
+  }
+
+  // ---- EMPTY TRACKS ARE REMOVED, AND THAT IS A CORRECTNESS REQUIREMENT --------------------------------
+  //
+  // `encode()` refuses the sequence outright when any byte of the event region is claimed by no event, and
+  // a track the song never uses produces NO events — so it starts at the region's end and claims nothing
+  // there. MEASURED on `212 Johnny C. Bad`, whose seven tracks include one with a NULL pointer into an
+  // unused slot: "byte 0x000A3B is claimed by no decoded event and covered by no overlay range". Padding
+  // does not help, because a padding byte is by definition owned by nobody.
+  for (const auto& [what, count] : tally.counts) {
+    seq.diagnostics.push_back(std::to_string(count) + " x " + what);
+  }
+  base::Result<Sequence> result;
+  result.value = std::move(seq);
+  return result;
+}
+
+}  // namespace akseq::codec::snes

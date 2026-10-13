@@ -37,9 +37,12 @@ set(AKSEQ_CORE_SOURCES
   src/codec/snes/akao_snes_v3.cpp
   src/codec/snes/akao_snes_v3_convert.cpp
     src/codec/snes/akao_snes_v3_rom.cpp
-  # THE FF6 (AKAO SNES V4) PATH. One source, unlike FF5's three: FF6's songs are IN the ROM with their own
-  # V4 headers, so there is no `.spc` to synthesise and no separate snapshot loader to keep in step.
+  # THE FF6 (AKAO SNES V4) PATH. Three sources where FF5 has four, and the difference is the point: FF6's
+  # songs are IN the ROM with their own V4 headers, so there is no `.spc` to synthesise and no snapshot
+  # loader or snapshot converter to keep in step with the ROM one.
   src/codec/snes/akao_snes_v4.cpp
+  src/codec/snes/akao_snes_v4_rom.cpp
+  src/codec/snes/akao_snes_v4_convert.cpp
   src/codec/snes/akao_snes_v5_bank.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp

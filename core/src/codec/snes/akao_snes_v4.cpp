@@ -656,23 +656,21 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
             done = true;
             break;
           }
-          // A GOTO IS A LOOP, and the driver's model says so: the destination is the loop point and the
-          // track is meant to keep taking it. The decode follows it — once through the music is not the
-          // song the user hears — and stops when the accumulated ticks pass the budget, recording where
-          // the loop is so the caller can use it rather than infer it.
+          // A GOTO IS THE SONG'S LOOP: the destination is the loop point and the driver keeps taking it.
           //
-          // THE FIRST VISIT IS REMEMBERED EVEN WHEN THE JUMP IS FOLLOWED, because "has this track been
-          // here" is what distinguishes the song's loop from a forward jump over a repeated phrase.
+          // THE DECODE STOPS AT THE FIRST RETURN TO A PLACE THIS TRACK HAS ALREADY BEEN, and that decision
+          // was MEASURED rather than reasoned: following the loop instead unrolls the music many times
+          // over, and 44 of the 77 songs then need more than the 65535 bytes FF7's header can express
+          // (measured: `201 Terra` needs 97,519 bytes). A sequence encodes ONE PASS and says where it
+          // loops; that is exactly what the target format is for, so the loop is RECORDED here and the
+          // caller loops it.
+          //
+          // The loop POINT is the first place the track was ever at, which includes a `$F6` that returns
+          // to the track's own start. The first destination the track has already visited is the loop.
           if (state.visited.count(destination) != 0) {
             track.loopRomAddress = destination;
             track.loopTick = tick;
-          }
-          if (tick >= kFf6JumpTickBudget) {
             track.end = Ff6TrackEnd::GotoLoop;
-            addDiagnostic(out, "track " + std::to_string(t) +
-                                   ": stopped after " + std::to_string(tick) +
-                                   " ticks of a looping track — the walk follows the loop, and this is "
-                                   "the budget, not the end of the music");
             done = true;
             break;
           }

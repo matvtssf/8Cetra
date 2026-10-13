@@ -18,7 +18,10 @@
 #include <string>
 #include <vector>
 
+#include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/snes/akao_snes_v4.h"
+#include "akseq/codec/snes/akao_snes_v4_convert.h"
+#include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
 
 namespace {
@@ -219,9 +222,67 @@ int main(int argc, char** argv) {
     std::cout << line << "\n";
   }
 
+  // ---- THE WHOLE PATH, ON EVERY SONG: ROM -> decode -> convert -> encode ------------------------------
+  //
+  // The count comparison above tests the DECODER. This tests everything after it, and it is the check
+  // that matters most for the import: `akao::encode()` refuses a byte that no event claims and refuses two
+  // events that claim the same one, so "it encoded" is the encoder's own assertion that the converted
+  // model is a complete description of the sequence rather than a plausible-looking event list.
+  //
+  // Both paths are exercised, because Convert and Arrange differ in what they emit and a check on one
+  // says nothing about the other.
+  {
+    using namespace akseq::codec::snes;
+    int encodedConvert = 0;
+    int encodedArrange = 0;
+    int failed = 0;
+    std::size_t totalBytes = 0;
+    std::string firstFailure;
+    // A REPRESENTATIVE SONG FOR THE ARRANGE PATH rather than all 77: Arrange only changes what an LFO and
+    // a program change emit, and `216 uh` is the corpus's LFO-dense song.
+    std::size_t arrangeSample = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      if (std::string(kFf6RomSongs[i].title).find("216") != std::string::npos) arrangeSample = i;
+    }
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto seq = decodeFf6RomSongToFf7(rom, i, Ff6ConvertOptions{});
+      if (!seq.ok()) {
+        ++failed;
+        if (firstFailure.empty()) {
+          firstFailure = std::string(kFf6RomSongs[i].title) + ": convert failed: " + seq.error.detail;
+        }
+        continue;
+      }
+      akseq::codec::akao::EncodeReport report;
+      const auto bytes = akseq::codec::akao::encode(seq.value, &report);
+      if (!bytes.ok()) {
+        ++failed;
+        if (firstFailure.empty()) {
+          firstFailure = std::string(kFf6RomSongs[i].title) + ": encode failed: " + bytes.error.detail;
+        }
+        continue;
+      }
+      ++encodedConvert;
+      totalBytes += bytes.value.size();
+      if (i == arrangeSample) {
+        Ff6ConvertOptions arrange;
+        arrange.arrange = true;
+        const auto arranged = decodeFf6RomSongToFf7(rom, i, arrange);
+        if (arranged.ok()) {
+          akseq::codec::akao::EncodeReport arrangeReport;
+          const auto arrangeBytes = akseq::codec::akao::encode(arranged.value, &arrangeReport);
+          if (arrangeBytes.ok()) ++encodedArrange;
+        }
+      }
+    }
+    std::cout << "convert+encode: convert=" << encodedConvert << "/" << kFf6RomSongCount
+              << "  arrange(path exercised on the LFO-dense song)=" << encodedArrange
+              << "  failed=" << failed << "  totalBytes=" << totalBytes << "\n";
+    if (!firstFailure.empty()) std::cout << "  first failure: " << firstFailure << "\n";
+  }
+
   std::cout << "\nagree=" << agree << "  lower-bound=" << notTerminated << "  disagree=" << disagree
-            << "\n";
-  std::cout << "totals: notes=" << totalNotes << " ties=" << totalTies << " rests=" << totalRests
+            << "\n";  std::cout << "totals: notes=" << totalNotes << " ties=" << totalTies << " rests=" << totalRests
             << " maxTicks=" << maxTickSeen << "\n";
   return disagree == 0 ? 0 : 1;
 }
