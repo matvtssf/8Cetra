@@ -1228,28 +1228,41 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // limit of a one-pass decoder: a percussion track that changed its transpose partway would need two
     // passes. None in this corpus does, and `tests/ff5_bank.cpp` fails loudly if the keys stop converging on
     // the cartridge's.
-    // ---- OPEN: THE DISCRIMINATOR IS PER PROGRAM, NOT PER TRACK, AND THE RULE IS NOT YET KNOWN ----------
+    // ---- WHAT THE CARTRIDGE STILL DISAGREES ABOUT, AND BY HOW MUCH --------------------------------
     //
-    // Measured against the cartridge on "104 Hurry! Hurry!", per PROGRAM rather than per track:
+    // Measured per PROGRAM against "104 Hurry! Hurry!" running in Mesen, with each DSP pitch turned into a key
+    // through the settled `unity = 69 - t`. SIX OF TEN INSTRUMENTS NOW MATCH EXACTLY:
     //
-    //     instruments 35, 37, 38, 41 : the cartridge sounds a SINGLE key, 69  -> percussion
-    //     instrument 34              : the cartridge sounds keys 52..72       -> MELODIC
+    //     srcn 33, 36, 37, 38, 39, 41 : no cartridge key missing at all
+    //     srcn 40                     : one key missing, 76
+    //     srcn 32                     : seven missing, 50..65 -- all BELOW the 60..74 this decode produces
+    //     srcn 35                     : the cartridge plays key 69 and this decode has NO program 35
+    //     srcn 34                     : the cartridge plays 52..72 and this decode has ONLY 69
     //
-    // and instrument 34 is played by TRACK 6, which is a percussion track by every other measure. 60 +
-    // noteIndex spans 60..73, so 52..59 is unreachable that way and those notes are being forced an octave or
-    // more away from where the hardware puts them.
+    // 19 of 85 cartridge keys missing, 22 per cent.
     //
-    // WHAT IS RULED OUT, each by measurement, so the next attempt does not repeat them:
-    //   * "the drums are just at octave 5" -- tracks 5 and 6 have ZERO $E4/$E5/$E6 events, so they never
-    //     touch the octave and cannot reach 69 that way. (Tracks 0 and 2, which are melodic, have 1 $E4 and
-    //     9 and 22 $E5/$E6 -- the commands are real and this decoder applies them.)
-    //   * "it is a per-TRACK flag" -- VGMTrans' model, and what this code implements; instrument 34 falsifies it.
-    //   * hasLoop on the library row -- instrument 41 is a one-key drum with hasLoop == 1.
-    //   * is_drum on the library row -- every FF5 row carries false, so the project does not have this yet.
+    // CORRECTION TO A FIGURE THIS FILE CARRIED EARLIER: 30 to 49 per cent was reported while my own comparison
+    // script was truncating every key list at twenty entries, so a program holding 41 keys was compared as
+    // though it held 20 and everything past the cut read as missing. The decoder was better than the measurement
+    // said. That is recorded rather than quietly fixed because the same class of error -- my own tooling
+    // producing a false negative -- has now happened twice here: the other was a stale test binary reporting
+    // 62/62 over code that would have failed.
     //
-    // WHAT WOULD SETTLE IT: the driver's own branch. The pitch path is reachable -- the tuning table was found
-    // the same way -- and one disassembly of the routine that picks a pitch for a note would answer it, where
-    // another comparison cannot: the comparison gives the answer per PROGRAM and the driver gives the RULE.
+    // WHAT IS RULED OUT, each by measurement, so a later attempt does not repeat them:
+    //   * "the drums are simply at octave 5" -- tracks 5 and 6 have ZERO $E4/$E5/$E6 events, so they never
+    //     touch the octave and cannot reach 69 that way. Tracks 0 and 2, which are melodic, have one $E4 and 9
+    //     and 22 $E5/$E6 -- the commands are real and this decoder applies them.
+    //   * "it is a per-TRACK flag" -- VGMTrans' model, and what this code implements; instrument 34 falsifies
+    //     it, because the cartridge plays it across 52..72 while `60 + noteIndex` spans only 60..73.
+    //   * "the drum tracks are contaminating the trace" -- filtering to voice states that survive into the next
+    //     sample of the same voice, and separately to key-on rows only, leaves 34 at 52..72 either way.
+    //   * the library's `hasLoop` (instrument 41 is a one-key drum whose hasLoop is 1) and its `is_drum` (false
+    //     on every FF5 row).
+    //
+    // THE NEXT ATTEMPT MUST BE THE DRIVER'S OWN BRANCH, NOT ANOTHER COMPARISON. Every program whose noteIndex
+    // VARIES is melodic in this song, and every percussion program sits at noteIndex 9 alone, so the streams
+    // cannot separate `60 + noteIndex` from a fixed drum pitch. The comparison gives the answer per program;
+    // only the driver gives the rule.
     if (st.percussion) {
       for (Ff5Note& n : track.notes) {
         if (n.cls == Ff5NoteClass::Note) {
