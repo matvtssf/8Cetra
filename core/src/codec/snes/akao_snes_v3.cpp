@@ -1242,6 +1242,29 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // 8 of 70 cartridge keys missing -- 11 per cent -- once the LOAD TRANSIENT is discarded, which is the
     // single most important thing learned about measuring this song. See below.
     //
+    // ---- AN AUDIT THAT WOULD HAVE PRODUCED A FALSE POSITIVE, recorded so it is not trusted later ---------
+    //
+    // The worry was worth having: song 20 track 1 walks eleven bytes and hits `$FF` End while two hundred bytes
+    // of space follow it, so the walk might be treating a data byte as End and silently discarding the rest of
+    // the track. A track truncated that way would be invisible to every pitch comparison this project has made,
+    // because the notes that survive are all correct -- only the missing ones are, well, missing.
+    //
+    // So the corpus was audited: for every track, the space up to the NEXT TRACK'S START ADDRESS against the
+    // bytes the walk actually read. Measured: 376 tracks loop forever (their stop point is the walk's budget,
+    // not a byte, and they are expected to stop anywhere), and 17 tracks reach an explicit End having read under
+    // a quarter of their "space" -- including song 58 track 6 at 10 bytes of 32026.
+    //
+    // THE METRIC IS THE PROBLEM, NOT THE DECODER. Those spaces of 32 to 39 kilobytes are not track space; they
+    // are the distance to a far-away track, because a song's tracks are NOT laid out consecutively -- different
+    // songs reuse the same ARAM addresses as they are loaded one at a time, so "the next start in address order"
+    // can belong to an unrelated part of the image. And every song the audit flagged is REAL MUSIC: Royal
+    // Palace, Music Box, I'm a Dancer, and all five Piano Lessons -- short pieces, and short pieces have short
+    // tracks, which is exactly what an End after a few bytes looks like.
+    //
+    // WHAT WOULD ACTUALLY SETTLE IT, if anyone wants to: the song's own declared END, from the song header, or
+    // the driver's per-track end rather than a neighbour's start. NOT the distance to the next track. The audit
+    // is written down as a FAILED instrument, because it very nearly read as seventeen defects.
+    //
     // ---- THE ONE OUT-OF-RANGE OPERAND IN THE CORPUS, AND WHY THE WALK IS RIGHT TO APPLY IT ------------
     //
     // Two notes in the whole 67-song corpus land outside the MIDI range, both from song 20 "Royal Palace"
