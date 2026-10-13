@@ -492,6 +492,12 @@ enum class Kind { Note, Tie, Rest };
 // can leak from one track into the next.
 struct Build {
   Track* ff7 = nullptr;
+  // THE SONG'S PER-INSTRUMENT ENVELOPE TABLE, at ARAM $1AC0. Set by the track loop so the $EA handler can emit
+  // the envelope belonging to the instrument being selected. Until this existed, every conversion rule used
+  // $1A80 -- which is EIGHT IDENTICAL $FF/$E0 entries and therefore ONE envelope for the whole corpus. The live
+  // DSP registers disagree: four different pairs on "The Battle" alone, with the sustain rate the only differing
+  // field, and $1AC0's entries match them slot for slot.
+  const snes::Ff5InstrumentTables* instruments = nullptr;
   std::int32_t tick = 0;
   int octave = 0;
   bool sawOctave = false;
@@ -764,6 +770,40 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       }
       build.pushRaw(0xA1, Category::Control, "ProgramChange",
                     {static_cast<std::uint8_t>(program & 0x7F)});
+
+      // ---- AND THE INSTRUMENT'S OWN ENVELOPE, FROM $1AC0 ------------------------------------------
+      //
+      // THIS IS WHERE "THE ADSR ON THE SAMPLES" BELONGS. Selecting an instrument is what changes the envelope on
+      // the cartridge: reading the DSP's registers while "The Battle" plays shows four different pairs on
+      // sounding voices -- $FF/$F1 on SRCN 35, $FF/$E1 on SRCN 32-34, $FF/$EC on SRCN 36, $FF/$E0 on SRCN 37 --
+      // with the SUSTAIN RATE the only field that differs, and the ENVX trace agreeing: 35 decays fastest, 36
+      // slowly, 37 holds flat because its rate is zero. The song issues NO $EB-$EF at all (measured: zero events),
+      // so the instrument selection is the only event that can carry it -- and $EA is issued 98 times.
+      //
+      // THE SLOT INDEX IS `a - 32`: FF5's sample slots are 32 to 41 and $1AC0 holds ten entries in that order.
+      // The bounds test checks that rather than assuming it.
+      //
+      // THE FIELDS ARE CONVERTED, NOT COPIED, exactly as the $EB-$EE handlers do it -- docs/46 section 1 warns
+      // that transferring the nibbles verbatim INVERTS the envelope, because SNES AR 15 is fastest while PS1 AR 0
+      // is. An all-zero entry is an UNUSED SLOT, not an envelope, so it emits nothing rather than overwriting a
+      // good envelope with a zero attack.
+      if (build.instruments != nullptr && a >= 32) {
+        const std::size_t slot = static_cast<std::size_t>(a - 32);
+        if (slot < build.instruments->slotAdsr.size()) {
+          const auto& e = build.instruments->slotAdsr[slot];
+          if (e[0] != 0 || e[1] != 0) {
+            const std::uint8_t ar = static_cast<std::uint8_t>((e[0] >> 4) & 0x0F);
+            const std::uint8_t dr = static_cast<std::uint8_t>(e[0] & 0x07);
+            const std::uint8_t sl = static_cast<std::uint8_t>((e[1] >> 5) & 0x07);
+            const std::uint8_t sr = static_cast<std::uint8_t>(e[1] & 0x1F);
+            build.pushRaw(0xAD, Category::Control, "AdsrAttack", {kFf5AttackRateToFf7[ar]});
+            build.pushRaw(0xB0, Category::Control, "AdsrDecaySustain",
+                          {kFf5DecayRateToFf7[dr], static_cast<std::uint8_t>((sl * 2) + 1)});
+            build.pushRaw(0xB1, Category::Control, "AdsrSustainRate", {kFf5SustainRateToFf7[sr]});
+            tally.bump("a $EA instrument selection emits ITS OWN envelope from $1AC0, converted");
+          }
+        }
+      }
       break;
     }
 
@@ -1007,6 +1047,7 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     const Ff5Track& source = song.tracks[t];
     Build build;
+    build.instruments = &song.instruments;   // so $EA can emit the instrument's own envelope from $1AC0
     build.ff7 = &seq.tracks[t];
     build.octave = kFf5OctaveStartDefault;
     build.currentBpm = ff5BpmForTempoOperand(song.tempoOperand > 0 ? song.tempoOperand : kFf5TempoDefaultOperand);
