@@ -151,10 +151,47 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
   // snapshot and costs 13 ROM songs. `Ff5DecodeOptions::jumpBaseFromZeroPage` is selected from this byte by
   // `loadSpc`'s caller, so both inputs get the model that is correct for them.
   //
-  // The DSP register file is left zeroed, because its contents are runtime state rather than song data.
-  // Anything that DOES read the DSP block — the converter takes its reverb decision from the echo
-  // registers — therefore sees the documented default instead of a captured value, which is why the
-  // snapshot path remains the better input whenever a snapshot exists.
+  // ---- THE DSP BLOCK IS NOT OPTIONAL, AND LEAVING IT ZERO COST THE SAMPLE DIRECTORY ------------------
+  //
+  // This used to be left entirely zeroed, on the reasoning that the DSP registers are runtime state rather
+  // than song data. THAT REASONING WAS WRONG FOR ONE REGISTER, and it is the register that decides which
+  // sample every note plays: `readFf5SampleDirectory` takes the directory's PAGE from DSP `$5D` (DIR), so a
+  // zero DSP block points the directory at ARAM `$0000` instead of `$1B00`.
+  //
+  // MEASURED on "The Battle" (`scratch/ff5/tempo/probe_directory.cpp`): the raw directory bytes at `$1B00`
+  // are IDENTICAL between the synthesised image and the snapshot -- the DATA was always right -- but the
+  // synthesised one reported 3 present song slots against the snapshot's 10, because it was reading
+  // zero-page state and driver code as if they were directory entries. That truncated `songSampleIds` to 3,
+  // which is what the FF5 export reported as "the song's own sample block is expected to hold 10 entries in
+  // slots 32-41; found 3", and a truncated directory is a wrong-sample defect of exactly the kind this round
+  // is chasing.
+  //
+  // THE VALUES ARE MEASURED CONSTANTS, NOT COPIED RUNTIME STATE. Three registers are IDENTICAL in all 68
+  // snapshots, which is what the driver writing them at boot looks like -- verified register by register
+  // (`scratch/ff5/tempo/probe_dsp_boot.py`):
+  //
+  //     $5D DIR   = 0x1B   the sample directory page: ARAM $1B00, the address the driver uses
+  //     $6D ESA   = 0xD2   the echo ring's start page
+  //     $7D EDL   = 0x05   its length
+  //     $0C/$1C MVOL = 0x7F  master volume, full (the driver's own `MOV $0C,#$7F` at $0272)
+  //
+  // Everything ELSE in the block is genuinely per-song runtime state and is deliberately left zero --
+  // measured as varying across the corpus: EFB/EVOL (the echo a song chose), EON/PMON/NON (per-voice
+  // routing), KON/KOFF/ENDX (playback strobes), FLG (echo-enable plus the mute bit), and every per-voice
+  // register. Copying one snapshot's values would be claiming another song's echo settings as this one's,
+  // which is the mistake docs/31 records in the opposite direction. In particular FLG stays 0: this project
+  // has no established FF5 echo preset from these registers, and 0 means "echo disabled", which is the
+  // honest default for an image that is not asserting one.
+  {
+    constexpr std::size_t kDsp = kSpcHeaderBytes + kAramBytes;
+    static_assert(kSpcHeaderBytes + kAramBytes + kDspBytes == kSpcTotal,
+                  "a .spc is the header, then ARAM, then the DSP register file");
+    spc[kDsp + 0x5D] = 0x1B;  // DIR  -> ARAM $1B00, where the sample directory was copied above
+    spc[kDsp + 0x6D] = 0xD2;  // ESA  -> the echo ring's start page
+    spc[kDsp + 0x7D] = 0x05;  // EDL  -> the echo ring's length
+    spc[kDsp + 0x0C] = 0x7F;  // MVOL_L, the driver's own full-scale master volume
+    spc[kDsp + 0x1C] = 0x7F;  // MVOL_R
+  }
 
   base::Result<std::vector<std::uint8_t>> out;
   out.value = std::move(spc);

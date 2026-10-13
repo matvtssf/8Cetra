@@ -6656,6 +6656,39 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // whose ARAM is 64 KiB. Same defect as the ROM route's, fixed the same way.
   driverId_ = "ff5";
 
+  // ---- THE FF7 HOST IMAGE, WHICH THIS PATH NEVER LOADED --------------------------------------------
+  //
+  // `flattened_` IS THE FF7 IMAGE EVERY EXPORT IS BUILT ON, and the FF4 route loads it explicitly
+  // (`openSnesSong`, "Make sure we have the FF7 SPU bank in flattened_ for playback"). The FF5 route
+  // reaches `openSpcBytes` directly and never did, and the consequence was measurable in two places at
+  // once:
+  //
+  //   * `AkaoBank::find(flattened_)` finds nothing, so the transport reported `bank in use: NONE -
+  //     playback has no bank` while the FF5 bank WAS loaded -- and `SongFacts::aramBankBytes` read 0, so
+  //     the ARAM pane's "used" was the sequence and echo alone. That is the "12K out of 512".
+  //   * the PSF export's overlay check compares the sequence's frame offset against `flattened_.size()`
+  //     (akao_encode.cpp), so an EMPTY image refuses with "the source frame holds 0 byte(s) with the
+  //     sequence at 1835008, which cannot hold a 1930-byte sequence" -- measured, and it is why an FF5
+  //     song could not be exported at all while an FF4 song exported 128 records and 113456 sample bytes.
+  //
+  // The same resolution order the FF4 path uses, so the two cannot disagree about which container an
+  // export lands in.
+  if (flattened_.empty()) {
+    std::filesystem::path defaultPsf = songFolder_.empty()
+                                           ? std::filesystem::path()
+                                           : (songFolder_ / "101 The Prelude.minipsf");
+    if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+      defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+    }
+    if (std::filesystem::exists(defaultPsf)) {
+      auto chain = akseq::psf::loadChain(defaultPsf);
+      if (chain.ok()) {
+        auto prog = akseq::psf::flatten(chain.value);
+        if (prog.ok()) flattened_ = prog.value.image;
+      }
+    }
+  }
+
   // THE BRACKET NAMES THE SOURCE, NOT THE SONG, and the user caught the difference: the subtitle read
   // "[The Battle] The Battle" -- the same string twice, saying nothing about where the song came from.
   //

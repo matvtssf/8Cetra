@@ -23,6 +23,17 @@
 
 namespace akseq::play {
 
+// THE SIZE OF A BANK'S PROGRAM MAP, and it is the DRIVER'S number rather than a bank's preference: an
+// AKAO ProgramChange operand is ONE BYTE, so no program above 127 exists to map, and the FF7 image's own
+// articulation table is exactly 128 records (`kMaxRecordsInTable` in this file, which
+// `replaceBankInImage` enforces when it writes one record per program into that table).
+//
+// IT LIVES AT FILE SCOPE BECAUSE BOTH BUILDERS USE IT. The FF4 builder declared its own local copy and
+// has always used 128; the FF5 builder allocated 256, which is why an FF5 song could not be exported at
+// all -- measured, "replaceBankInImage: 256 records do not fit the host's 128-record table" -- while the
+// FF4 bank exported 128 records and 113456 sample bytes. One constant, so the two cannot disagree again.
+constexpr std::size_t kProgramMapSize = 128;
+
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, exactly as VGMTrans
 // does. The bit positions are the documented ones (see chip/spu_adsr.h): attack is shift 14-10 and
 // step 9-8, so the 7-bit AKAO attack rate spans bits 14-8 directly; likewise sustain spans 12-6.
@@ -1378,7 +1389,6 @@ Ff4Bank buildFf4Bank(std::span<const std::uint8_t> rom, std::span<const std::uin
   // caller's ProgramChange carries. The articulation list here is in ROM id order for the full bank
   // but in ARAM upload order for an SPC-restricted one, so the row a sample lands on cannot be
   // computed from the id - it is recorded here, where the build still knows both.
-  constexpr std::size_t kProgramMapSize = 128;  // a ProgramChange operand is one byte
   result.bank.programMap.assign(kProgramMapSize, -1);
   for (std::size_t i = 0; i < result.rows.size(); ++i) {
     const int id = result.rows[i].sampleId;
@@ -1643,7 +1653,15 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
   // PROGRAM -> ARTICULATION. An FF5 program IS its sample slot, so the mapping runs through the library by
   // content. A program the bank cannot serve keeps -1 and falls back to the player's own rule rather than
   // being given a wrong index.
-  bank.programMap.assign(256, -1);
+  //
+  // 128 ENTRIES, NOT 256, and the number is the FF7 DRIVER'S OWN TABLE SIZE rather than a round number.
+  // The sequence's ProgramChange operand is ONE BYTE, so no program above 127 exists to map -- and
+  // `replaceBankInImage` writes one articulation RECORD per program into the host image's table, which is
+  // 128 records long (`kMaxRecordsInTable`). At 256 this bank could not be exported at all: measured,
+  // "replaceBankInImage: 256 records do not fit the host's 128-record table", which is what stopped the
+  // FF5 PSF export while the FF4 bank (128 entries, kProgramMapSize) exported 128 records and 113456
+  // sample bytes. The FF4 builder has used 128 all along; this one differed for no reason.
+  bank.programMap.assign(kProgramMapSize, -1);
   if (loadedSpc.has_value()) {
     for (std::uint16_t slot = 0; slot < 42; ++slot) {
       const snes::Ff5ProgramSample res =
