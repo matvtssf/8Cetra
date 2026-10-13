@@ -246,6 +246,13 @@ enum class Ff5NoteClass : std::uint8_t {
 // raw byte, and so a flipped `kFf5Index12IsTie` can be seen against what the stream said.
 struct Ff5Note {
   std::int32_t tick = 0;       // FF5 ticks, PPQN 48
+  // THE ARAM ADDRESS OF THE NOTE'S OWN BYTE. It costs two bytes and its ABSENCE has now blocked measurement
+  // twice: the hardware's track pointer advances by ONE BYTE PER NOTE, so the distribution of pointer step sizes
+  // on the cartridge IS the distribution of instruction widths -- and there is no way to compute the decode's own
+  // distribution to set beside it unless a note remembers where it came from. A probe in round 53 printed a
+  // misleading table for exactly this reason, showing huge steps because it could only see the gaps between
+  // COMMANDS and had to skip every note in between.
+  std::uint16_t address = 0;
   std::int32_t key = 0;        // octave * 12 + noteIndex + transpose, for Ff5NoteClass::Note
   std::int32_t duration = 0;   // ticks from the duration table; NOT "sounding" length
   std::int32_t sounding = 0;   // duration - 2, the driver's release overlap

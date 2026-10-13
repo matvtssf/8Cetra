@@ -1147,6 +1147,7 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
             song.tables.noteLengths[static_cast<std::size_t>(durIndex)];
         Ff5Note n;
         n.tick = st.tick;
+        n.address = static_cast<std::uint16_t>(pc);  // so a note's width can be measured, not just its time
         n.opcode = opcode;
         n.cls = ff5ClassifyNoteOpcode(opcode);
         n.program = st.program;
