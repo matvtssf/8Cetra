@@ -43,7 +43,7 @@ split right is the difference between a working modulator and a modulator that r
 042E  f5 51 01    mov a !$0151+x      ; vibrato/pan-LFO slot: nonzero = effect active
 0431  f0 05       beq $0438
 0433  c4 a2       mov dp,a $a2
-0435  3f 02 13    call !$1302         ; <-- vibrato / pan LFO step
+0435  3f 02 13    call !$1302         ; <-- vibrato / pan-slide step
 0438  f5 70 01    mov a !$0170+x      ; tremolo slot
 043B  f0 07       beq $0444
 043D  c4 a2       mov dp,a $a2
@@ -57,7 +57,7 @@ per effect per voice.** Read from the handlers:
 |---|---|---|---|---|---|---|---|
 | Vibrato `$C9` | `$F6C0+x` | `$0110+x` | `$F6C0+x` | `$F6C1+x` | `$0151+x`, bits `$70` | `$F7C0+x`/`$F7C1+x` | `$F8C0+x`/`$F8C1+x` |
 | Tremolo `$CB` | `$F6E0+x` | `$0130+x` | `$F6E0+x` | `$F6E1+x` | `$0170+x`, bits `$70` | `$F800+x`/`$F801+x` | `$F860+x`/`$F861+x` |
-| Pan LFO `$CD` | `$F700+x` | `$0190+x` | `$F700+x` | `$F701+x` | `$0171+x` | `$F880+x`/`$F881+x` | — |
+| Pan slide `$CD` | `$F701+x` | `$0190+x` | `$F700+x` | `$F701+x` | `$0171+x` | `$F880+x`/`$F881+x` | (pan accumulator) |
 | Pitch slide `$C8` | `$F720+x` | — | — | `$F720+x` | `$F760+x` addend | `$F761+x` accumulator | — |
 
 > **The stride is real and it is a trap.** `$F6C0`, `$F6E0`, `$F700` are `$20` apart, and `$F7C0`,
@@ -111,7 +111,7 @@ VibratoOff (`$CA`, ARAM `$138C`) kills the effect by zeroing the control byte an
 ### 2.1 The rate law, derived from the driver
 
 **[D] ARAM `$133C`** turns the `rate` operand into a 16-bit **phase increment**. With the operand order
-corrected (this round's third decoder fix — see §15), the code reads:
+corrected (this round's third decoder fix — see docs/49 §12), the code reads:
 
 ```
 133C  28 3f       and a,#$3f        ; rate, 6 bits, 0..63
@@ -475,7 +475,7 @@ VGMTrans' model, where program `n` maps to sample `n`.
 
 **[D] The key-off gate at ARAM `$034C` reads the held-note latch, and the note path sets it from the
 slur/legato flags.** This is the mechanism, and an earlier draft of this document had it back to front
-because the decoder printed `dp,dp` operands in encoding order (see §15):
+because the decoder printed `dp,dp` operands in encoding order (see docs/49 §12):
 
 ```
 0334  d8 a3       mov dp,x $a3            ; save the voice index
@@ -906,10 +906,10 @@ its increment near the top of the grid (docs/50 §2.1: `increment = (rate+1) x 2
 |---|---|---|
 | **Expression** | **No `$C4`-style expression event exists in FF6's V4 tail.** VGMTrans maps `addExpression` (`EVENT_VOLUME_ALT`) for FM/CT/RS3/GH/BSGAME only, and **not** for `AKAOSNES_V4_FF6`, whose `$F4` is `MasterVolume`. `[V]` | §9; docs/49 §4 |
 | **Expression fades** | **Follows from the above: if there is no expression event for FF6, there is no expression fade either.** The closest are `$C5 VolumeFade` (per-voice volume) and `$F3 PanFade`. `[C]` | §9 |
-| **Vibrato** | **Yes.** `$C9` on / `$CA` off, `(delay, rate, depth)`, rate law derived: `f = 9.22 / (rate + 1)` Hz. Used in **61 of 77 songs**. `[D]` + `[?]` on the constant | §2, §10 |
+| **Vibrato** | **Yes.** `$C9` on / `$CA` off, `(delay, rate, depth)`, rate law derived: `f = 0.144 x (rate + 1)` Hz. Used in **61 of 77 songs**. `[D]` + `[?]` on the constant | §2, §10 |
 | **Tremolo** | **Yes.** `$CB` on / `$CC` off, identical arithmetic to vibrato, its own state block. **6 songs.** `[D]` | §3, §10 |
 | **Portamento** | **Yes.** `$C8 (length, semitones)`; a per-note ramp accumulated into the pitch addend. No "off" command in V4. **1,853 occurrences in 15 songs**; `205 Slam Shuffle` holds 871 of them. **And `216 uh` slides too — from driver state, not from a command** (§10.1–10.3), which is what the user remembered. `[D]`+`[V]` | §5, §10 |
-| **Slurs** | **Yes, and more than FF5 had.** `$E4`/`$E5` slur plus `$E6`/`$E7` legato; slur suppresses the **key-on**, the tie suppresses the **key-off**. **9,415 occurrences in 45 of 77 songs.** `[D]`+`[V]` | §6, §10 |
+| **Slurs** | **Yes, and more than FF5 had.** `$E4`/`$E5` slur plus `$E6`/`$E7` legato. **The slur's primary effect is suppressing the KEY-OFF** (the held latch `$0059` is re-set by every note byte while the flag is on, and `$034C` `bne`-skips the key-off) **and its secondary effect is suppressing the key-on** after its one-shot gate. Only a REST clears the flag. **9,415 occurrences in 45 of 77 songs.** `[D]`+`[V]` | §6, §10 |
 | **Pitch modulation** | **Yes, the hardware PMON.** `$D2`/`$D3` set a per-group bitmap at `$89`, kept disjoint from noise by construction. **69 occurrences in 10 songs.** Not used in *216 uh* (`[M]`: 0 frames) — but a different song does. `[D]`+`[M]`+`[V]` | §8, §10 |
 | **Echo / reverb** | **Yes, per-voice, with 82 measured FIR vectors in one song.** Six commands plus master volume. `[M]` | §9 |
 | **Pan slide** | **Yes.** `$CD`/`$CE`, `(speed, targetPan)` — a mirrored ramp, **not** a free-running LFO. **6 songs.** `[D]` | §4, §10 |
@@ -987,30 +987,30 @@ Expressed in the 17-field schema of docs/32:
 
 | field | FF6 (V4) value | source |
 |---|---|---|
-| kind | vibrato / tremolo / pan LFO / pitch slide | `[D]` |
+| kind | vibrato / tremolo / pan slide / pitch slide | `[D]` |
 | rate unit | **6-bit code, 0–63** | `[D]` |
-| rate law | `f = 9.2166 / (rate + 1)` Hz (for `depth = 255`) | `[D]`, `[?]` unconfirmed |
-| rate range | `9.22 Hz` (rate 0) down to `0.144 Hz` (rate 63) | derived |
+| rate law | `increment = (rate + 1) x 256` at `depth = 255`, so `f = 0.144 x (rate + 1)` Hz | `[D]`, `[?]` unconfirmed |
+| rate range | `0.144 Hz` (rate 0) up to `9.25 Hz` (rate 63) | derived |
+| rate direction | **a larger `rate` is a FASTER LFO** | `[D]` |
 | depth unit | 8-bit code, **not independent of rate** — the same operand is the divisor in the rate law | `[D]` |
 | delay unit | 8-bit **tick** count | `[D]` (the countdown at `$0111+x`) |
-| polarity | **unipolar/positive** on the first half-period, with a `eor` sign flip at the accumulator wrap | `[D]` |
+| polarity | the increment is negated and the accumulator incremented while the voice index is in `[$80,$C0)`, which is the sign flip at the half-period | `[D]` at `$1371`–`$1381` |
 | scope | per voice, per half (`X < $10` / `X >= $10`) | `[D]` |
 | cadence | **the tick**, via the `$042E` dispatcher — not the note | `[D]` |
-| enable/disable | control byte `$0151+x` (vibrato/pan LFO), `$0170+x` (tremolo) — nonzero = active | `[D]` |
-| inverse law | **yes**: larger `rate` = slower | `[D]` |
+| enable/disable | control byte `$0151+x` (vibrato), `$0170+x` (tremolo) — nonzero = active | `[D]` |
 
-**The rate grid is the headline number for conversion:** FF6's vibrato covers 9.22 Hz down to 0.14 Hz in
-64 steps, i.e. roughly 2 % per step at the fast end. **FF4's lowest expressible rate is 4.28 Hz
-(docs/32), so FF6's slow vibrato (below ~1 Hz) is outside FF4's range entirely** — exactly the
-rate-grid loss the schema exists to surface, and it runs the *opposite* way from the FF4→FF7 case docs/32
-records.
+**The rate grid is the headline number for conversion:** FF6's vibrato covers 0.144 Hz up to 9.25 Hz in 64
+near-equal steps, i.e. roughly 6 % per step. **FF4's slowest expressible rate is 4.28 Hz (docs/32), so most
+of FF6's grid — everything below about 4 Hz — is outside FF4's range entirely** — exactly the rate-grid
+loss the schema exists to surface. It runs the *opposite* way from the FF4→FF7 case docs/32 records: that
+one lost range at the fast end, this one loses it at the slow end.
 
 ### 12.2 Rules, with their losses
 
 **Rule V-1 — vibrato and tremolo convert by rate, not by code.**
-Convert `rate` through the physical law `f = 9.2166 / (rate + 1)`, then re-quantise into the target's rate
-grid. *Loss:* at the slow end the target may not reach `0.14 Hz`; report the nearest achievable and the
-error in cents-per-second rather than silently clamping.
+Convert `rate` through the physical law `f = 0.144 x (rate + 1)`, then re-quantise into the target's rate
+grid. *Loss:* at the slow end the target may not reach `0.144 Hz`; report the nearest achievable and the
+error rather than silently clamping.
 
 **Rule V-2 — depth must be converted together with rate, because FF6 couples them.**
 FF6's `depth` operand is the divisor in the rate law. A converter that copies `depth` to the target's
@@ -1067,4 +1067,6 @@ glide. *Loss:* a target that glides within one note will produce a different ges
 | 8 | **Which of `dp $4C`/`dp $4D` is echo left** | the echo templates | the mirror table, or one live `$F2` write |
 | 9 | **Why `$E5`/`$E7` point at a `ret`** | slur intent | a song that uses them, traced — they are issued 4,173 and 438 times, so the driver *does* dispatch them |
 | 10 | **Is `dur = len - 2` a release-timing rule everywhere, or is it also a length rule?** §6.2 reads the key-off firing when the counter reaches 2; whether the note's *sounding* length is also shortened needs one trace | the duration model | trace one note's envelope start and `KOFF` against the ladder value |
+
+
 
