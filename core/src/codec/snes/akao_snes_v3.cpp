@@ -333,6 +333,46 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
 // ELIMINATED BY MEASUREMENT, AND TWO OF THEM WERE ELIMINATED ONLY BECAUSE A PROBE WAS CHECKED AGAINST THE
 // DECODER'S OWN CONSTANTS RATHER THAN TRUSTED. A probe that models the format slightly wrong manufactures a
 // precise, plausible, entirely false mechanism -- twice in this one round.
+//
+// ---- AND THEN THE DESYNC WAS FOUND, FIXED, MEASURED -- AND REVERTED, WITH THE NUMBERS (round 35) ---------
+//
+// Round 34's retraction was right and its method was not: walking the track to its END, with the note width
+// correct, found the real gotos. Track 0 of "The Battle" takes two:
+//
+//     $1CD0  FA  operand $C07E     absolute $C07E (sample region)   relative $5BCC + $C07E = $1C4A
+//     $1D87  FA  operand $C13A     absolute $C13A (sample region)   relative $5BCC + $C13A = $1D06
+//
+// `dp $06/$07` is $5BCC for this song, the driver's own handler reaches its destination with `ADDW YA,$06`, the
+// addition wraps at 16 bits, and the song's tracks live at $1C27..$20EE. SO THE RELATIVE READING IS CORRECT AND
+// LANDS INSIDE THE SONG, WHILE THE ABSOLUTE READING LANDS 40 KB AWAY IN THE SAMPLES -- AND THE CODE TAKES THE
+// ABSOLUTE ONE, because `jumpBaseFromZeroPage` is decided by two bytes of the SPC ID666 tag area ($25/$26 =
+// A1 02 here, not zero, so the flag stays false). Everything this file has been chasing -- the $F4 "fades" at
+// $C0BE/$C0C2/$C4FF, the $F3 at $C2EB whose 28 disagreed with the song state, the 31 and 37 ties, the ragged
+// track ends -- comes from those two jumps landing in a wavetable.
+//
+// THE FIX THAT WAS TRIED: break the tie with the track cluster instead of the header bytes. $1C4A and $1D06 are
+// near the song's tracks, $C07E and $C13A are 40 KB away, so "which candidate is closer to the song" answers it
+// with no threshold. IT WORKED ON THIS SONG AND WAS STILL WRONG:
+//
+//     ties          31 -> 13 and 37 -> 6
+//     track ends    7561/4312/4356/7325/4721/4388  ->  ALL 4312 or 4224
+//     tempo         162.76 BPM, 13 x $F1 instead of 16, NO clamped keys, NO orphaned hold
+//     AND ENVELOPE COMMANDS: 27 of 48 songs emitted them before, ZERO after.
+//
+// THAT LAST LINE IS WHY IT WAS REVERTED. A probe over every snapshot, run against the library built BEFORE the
+// change and again after, gives 27 of 48 songs emitting envelope commands before and NONE after, and the
+// converter test's own fixture reports "ADSR reaches the output as FF7 envelope commands (counted 0)". The song
+// it checks IS this one, so its envelopes had been coming from the desynced tail -- but TWENTY-SEVEN SONGS
+// CHANGING AT ONCE IS NOT A FIXTURE PROBLEM, IT IS THE OVERRIDE BEING TOO BROAD. Some songs in this corpus
+// genuinely use absolute destinations, and a rule that overrides whenever the other reading is merely NEARER
+// the cluster rewrites those jumps too.
+//
+// WHAT THE NEXT ATTEMPT SHOULD DO, so it is not re-derived: THE TIE-BREAK IS RIGHT AND ITS SCOPE IS NOT. The
+// evidence that a jump is mis-resolved is not "the other reading is nearer" but "THE CHOSEN READING IS FAR FROM
+// THE SONG WHILE THE OTHER IS INSIDE IT" -- this code picks a candidate landing 40 KB away when a candidate
+// 40 KB closer is available, and that ASYMMETRY is what should trigger an override. Whatever the rule, measure
+// it against the 27-song envelope count BEFORE believing it, because that count is the only thing in this
+// corpus that noticed the last one was wrong.
 
 // ---- I READ THE CROSSING WRONG. THE SECTION BELOW IS A MEASUREMENT, NOT A DIAGNOSIS. -----------------
 //
