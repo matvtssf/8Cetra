@@ -2861,6 +2861,58 @@ catches the old scheme — and, with the fixtures present, it compares every slo
 snapshot's own ARAM. Proven to catch the defect: with the old table restored, **4 checks fail and 39 of 39
 slots mismatch**; with the fix, 7 checks pass and 0 of 39 mismatch.
 
+### 7.3j THE SAMPLE LIST WAS ONLY AS COMPLETE AS THE DECODER'S WALK
+
+**[V] The reported symptom.** "when I load an FF5 song from the ROM, I see incorrect or incomplete sample
+lists ... FF5 Battle theme only had 4 samples when I know it has more than that."
+
+**[V] The cause.** `buildFf5MappingSource` built the modal's rows from `ff5SongProgramOperands` alone —
+the `$EA` operands the DECODER's walk reaches — and §7.3f records that a large fraction of tracks stop
+early (96 on an unresolved jump, 102 looping for ever, and some walks leave their own track). The row list
+was therefore exactly as complete as the least reliable part of the pipeline. The fallback that listed the
+song's LOADED slots ran only when the operand list was **empty**, so a song with four operands and eighteen
+loaded samples got four rows.
+
+Measured over the 67 snapshots (`scratch/ff5/tempo/probe_sample_coverage.cpp`):
+
+| song | loaded slots | slots the decode names |
+| --- | --- | --- |
+| The Battle | 18 | **4** |
+| Lenna's Theme | 18 | **0** |
+| The Fierce Battle | 18 | **0** |
+| every one of the 67 | 18 | as few as 0 |
+
+The 14 unlisted slots on "The Battle" could not be mapped at all, so they kept the FF7 default — the same
+"samples are wrong" symptom by a second route, independent of §7.3i's wrong-sample bug.
+
+**[V] The fix, and the rule it follows.** A modal row is a promise about what will be HEARD, and what is
+heard is decided by the sample DIRECTORY: the driver plays whatever slot the sequence names, and every
+LOADED slot is one the song can name. So the rows are the loaded slots, unioned with the operands the walk
+did reach (a walk operand can name a slot the directory has since emptied, and must still be listable and
+honest about resolving nothing). Measured result, the modal's INPUT column:
+
+```
+The Battle         #32 strings  #33 trumpet  #34 ebass   #35 crash  #36 chh   #37 ohh
+                   #38 kick     #39 rsnare   #40 glock   #41 (none)
+Ahead on our Way   #32 oboe     #33 trumpet  #34 strings #35 ebass  #36 chh   #37 ohh
+                   #38 kick     #39 rsnare   #40 harp    #41 crash
+```
+
+**[V] VGMTrans AGREES with the slot reading, and is the right tool for the decode half.** Its V3 event map
+gives `$EA` = `EVENT_PROGCHANGE`, whose handler is one line — `uint8_t newProg = readByte(curOffset++);
+addProgramChange(...)` — so VGMTrans also treats the operand as the sample number, with no mapping table and
+no percussion remap for V3. That is the same "program == slot" rule this tree's bank module established from
+the driver's own `$08F5` handler.
+
+**What VGMTrans would settle next, and has not yet been used for.** It is an independent DECODER of the same
+bytes, so its natural job here is the opposite direction from this section: instead of "which slots are
+loaded", "which programs does the walk produce" — the number that came out at 4 where 18 samples exist. The
+tree already carries `tools/vgmref/vgmref_akao.py`, a VGMTrans-derived reference for AKAO **V1** ported for
+FF7 (`AkaoTrack::readEvent`, `LoadEventMap`, `getTempoInBPM`) with a CLI path documented in its README and
+never built; FF5 is V3, so the port needs V3's map and its `TIMER0_FREQUENCY` differences. Diffing its event
+stream against `decodeFf5SpcSong` on the 67 snapshots is the measurement that would show WHERE the walk
+stops and whether it should, rather than inferring it from the tracks that stop.
+
 ### 7.4 The reproducibility probes
 
 Every `[V]` claim above can be re-derived from the fixtures with a short script. The probes live in
