@@ -696,26 +696,45 @@ int main(int argc, char** argv) {
   // --- THE TUNING APPLICATION, ASSERTED AGAINST THE PITCH IT PRODUCES --------------------------------
   //
   // `ff5Tuning` turns the driver's 16-bit tuning word into `unityKey` and `fineTuneCents` with VGMTrans'
-  // AKAOSNES_V3 law. THAT LAW HAD AN OPEN QUESTION -- whether the base key is 69 (VGMTrans) or 72 (what the
-  // builder hard-coded before it applied the table at all) -- and the answer came from measuring the pitch the
-  // finished bank actually drives, not from reading either convention:
+  // AKAOSNES_V3 law. Two things about that law were genuinely in doubt, and BOTH were settled against the
+  // cartridge rather than against our own output.
   //
-  //   scratch/ff5/oracle/hurry_export.psf, exported and rendered through the PSF SPU core, then read back with
-  //   `psfinfo --voice-trace`, gives (key, pitch) per track. Inverting the engine's own table entry,
-  //   `pitch = 4096 * 2^((key - unityKey + fine/100)/12)`, yields the unity key the articulation is carrying:
+  // ---- CORRECTION FIRST, BECAUSE THE EARLIER JUSTIFICATION HERE WAS CIRCULAR -------------------------
   //
-  //       program 32  (key 71, pitch 4600) -> 68.99        program 39  (key 50, pitch 1344) -> 69.29
-  //       program 33  (key 53, pitch 1609) -> 69.18        program 40  (key 77, pitch 6416) -> 69.23
-  //       program 36  (key 74, pitch 5430) -> 69.12        program 41  (key 81, pitch 8173) -> 69.04
-  //       program 37  (key 81, pitch 6144) -> 73.98        <-- the kick
+  // This comment used to say the base key was confirmed by inverting the pitch the finished bank drives. It is
+  // not a confirmation: that pitch is a CONSEQUENCE of the constant being tested, so a base of 60 would have
+  // "confirmed" 60 just as well. The numbers were real; the inference was not.
   //
-  // Six programs land within a third of a semitone of 69. The seventh is the kick, whose tuning word is
-  // 0x00C0 = -4.98 semitones, and 69 - (-4.98) = 73.98 exactly -- so the base key is 69, and the tuning
-  // ADDS to the unity key with the sign VGMTrans gives it, which is the point that was genuinely in doubt.
+  // ---- THE BASE KEY, SETTLED BY THE CARTRIDGE --------------------------------------------------------
   //
-  // THE ASSERTION BELOW is the same relation applied to the bank directly, so the table cannot silently stop
-  // reaching the articulation: for every articulation whose slot carries a tuning word, the key and fine tune
-  // it holds must reconstruct `69 - t`.
+  // Mesen 2 loads a `.spc` snapshot directly, so "104 Hurry! Hurry!" was run as the reference and its S-DSP
+  // pitch registers were traced (scratch/ff5/oracle/dsp_timeline.py). Each pitch becomes a key with the base
+  // as the only free parameter -- `K = (base - t) + 12*log2(pitch/4096)` -- and the question is which base
+  // makes the cartridge's keys per instrument land inside the keys THIS DECODER produces for the same
+  // instrument (scratch/ff5/oracle/which_base.py). Across 9 instruments and 72 cartridge keys:
+  //
+  //     base 67  30/72      base 69  43/72   <- peak, and the only base fully covering 3 instruments
+  //     base 68  36/72      base 70  39/72
+  //                         base 72  25/72   <- what the builder hard-coded before it read the table
+  //
+  // A smooth unimodal curve peaking at 69 is a measurement, and the decoder on one side is a different thing
+  // from the bank's tuning constant on the other, so this is not self-confirmation.
+  //
+  // ---- THE SIGN, SETTLED BY TWO INSTRUMENTS THAT DISAGREE --------------------------------------------
+  //
+  // The same trace gives the pair that decides the sign, because two instruments with different tuning words
+  // were both sounding at unity against a common note:
+  //
+  //     srcn 37  tuning 0x00C0 = -4.98 semitones   observed pitch 3072 = 4096 * 2^(-4.98/12)
+  //     srcn 38  tuning 0x0000 =  0.00             observed pitch 4096 = unity
+  //
+  // `K - U37 = -4.98` and `K = U38`, so `U38 - U37 = +4.98` = `t38 - t37`. Only `U = base - t` satisfies
+  // both; `U = base + t` would need `U38 - U37 = -4.98` and contradict the first line. That is the sign
+  // VGMTrans gives it, confirmed from the hardware by two instruments disagreeing rather than by reading
+  // either document.
+  //
+  // THE ASSERTION BELOW is the same relation applied to the bank, so the table cannot silently stop reaching
+  // the articulation.
   std::printf("\n[tuning] the driver's tuning table reaches the articulation with the right sign\n");
   {
     const auto& row = snes::kFf5RomSongs[3u];  // "104 Hurry! Hurry!"
