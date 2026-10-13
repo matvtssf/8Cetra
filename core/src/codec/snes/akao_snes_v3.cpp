@@ -310,28 +310,29 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
 //     $1C3C  D7 0C ...    through to
 //     $1C42 0A x8         eight repeated notes
 //     $1C49  0A           note
-//     $1C4B  FA D4 8C     *** A REAL GOTO, WIDTH 2, OPERAND $8CD4 ***
+//     $1C4B  FA D4 8C     *** claimed to be A REAL GOTO, WIDTH 2, OPERAND $8CD4 ***
 //
-// EVERY STEP ALIGNS, the bytes either side of it read as clean sequence, and $FA is genuinely a command at
-// $1C4B rather than an operand of its neighbour. So the walk is NOT misaligned when it takes this jump: THE
-// GOTO IS REAL AND ITS TARGET IS $8CD4, WHICH IS IN THE SAMPLE REGION. The song's tracks live at
-// $1C27..$20EE, so $8CD4 is not a track, not a shared block, and not anything this song's other tracks use.
+// THAT CLAIM WAS WRONG, AND TWO INDEPENDENT MEASUREMENTS KILLED IT. First, the decoder's own constants say a
+// note is ONE BYTE, not two: `kFf5NoteMaxOpcode = 0xD1` with `durIndex = op % 15` and `noteIndex = op / 15`,
+// so a note byte carries its own pitch AND duration and has no length byte after it. The hand-walk above
+// advanced TWO bytes per note, which shifted everything after the first note by one and turned `$D2`'s operand
+// `$FA` into an apparent command. Read at one byte per note the sequence is
 //
-// AND THE DECODER FOLLOWS IT, because $8CD4 satisfies both of the tests it applies: `inSongRegion` spans
-// $1B00..$D200 and admits it, and `spc.aram[$8CD4] != 0` because sample data is not zero. WHERE IT LANDS IS
-// WHERE THE EARLIER FINDINGS CAME FROM -- the $F4 "fades" at $C0BE/$C0C2/$C4FF, the $F3 at $C2EB whose operand
-// 28 disagreed with the song state, and the 31 and 37 ties. They are all reads from the bytes after $8CD4.
+//     $1C49  0A           note
+//     $1C4A  D2 FA        command, one operand
+//     $1C4C  D4 8C        command, one operand
+//     $1C4E  EA 21        program change
 //
-// WHY THE OPERAND DOES NOT RESOLVE, stated exactly, because it names the missing input: VGMTrans resolves a
-// goto as `(romAddress - addrROMRelocBase) + addrAPURelocBase`, a ROM address relocated into ARAM. This
-// decoder has neither half of that pair in a snapshot, so it tries an absolute reading and a `dp $06/$07`
-// relative one, and for this jump NEITHER IS RIGHT: the absolute is $8CD4, in the samples, and the relative is
-// $5BCC + $8CD4 = $E8A0, outside the region entirely. The operand $8CD4 is a ROM-SIDE value, and without the
-// relocation pair there is no arithmetic on it that reaches $1C27..$20EE.
+// and there is no goto at all. Second, an independent test agreed: treating every `$FA` in the song as a
+// relocated ROM address, the delta each would need to land inside the song was computed, and the supposed goto
+// at $1C4B demanded -29357..-17838 while the other fourteen demanded -17756..-17359. IT DOES NOT FIT, and the
+// band the others share is itself what noise bytes agreeing would produce. (scratch/ff5/tempo/probe_delta)
 //
-// WHICH IS WHY THE NEXT STEP IS NOT ANOTHER BOUND. Four bounds and two width hypotheses have been eliminated;
-// the missing thing is the RELOCATION PAIR, and the place to get it is the ROM (or the driver's own variables,
-// which the ROM path already reads), not a cleverer guess applied to the same two candidates.
+// SO THE DESYNC IS NOT THIS INSTRUCTION EITHER, and the counting of eliminated candidates goes to SIX: the
+// region bound, the song data end, the track cluster, the jump reading, the width table, and now this. EACH WAS
+// ELIMINATED BY MEASUREMENT, AND TWO OF THEM WERE ELIMINATED ONLY BECAUSE A PROBE WAS CHECKED AGAINST THE
+// DECODER'S OWN CONSTANTS RATHER THAN TRUSTED. A probe that models the format slightly wrong manufactures a
+// precise, plausible, entirely false mechanism -- twice in this one round.
 
 // ---- I READ THE CROSSING WRONG. THE SECTION BELOW IS A MEASUREMENT, NOT A DIAGNOSIS. -----------------
 //
