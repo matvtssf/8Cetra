@@ -230,7 +230,43 @@ GM_NAME_BY_PATCH: dict[int, str] = {num: label for num, label in GM_INSTRUMENTS}
 GM_PATCH_VALUES: list[str] = [label for _num, label in GM_INSTRUMENTS]
 
 # Keyword guesses for GM patch from instrument name
+#
+# A NUMBER MEANS ONE OF TWO THINGS, and the drum rows below are the second one. A melodic
+# instrument gets its GM PROGRAM (0-127); a drum-kit piece gets its GM PERCUSSION NOTE (35-81),
+# which is what General MIDI actually names a kit piece by -- channel 10 ignores the program and
+# keys the kit by note. 128 is neither: it is this project's own "percussion, unspecified" marker,
+# which FF4SNES/instruments.json writes on its nine drum rows and which
+# `inferInstrumentKindFromName` reads as a drum rather than as a patch.
+#
+# THE FIRST SIX DRUM ROWS USED TO RETURN THAT MARKER, which told the user nothing: `kick` and
+# `crash` came out identical, and neither said which kit piece it was. They now return the note
+# the kit piece is named by, matching FF5SNES/instruments.json's own entries (kick 35, hsnare 38,
+# rsnare 40, chh 42, ohh 46, crash 49, conga 62, maracas 70, guiro 73, clave 75, clap 39). The
+# marker is still what a name this table cannot place gets, which is the honest answer for it.
+#
+# ORDER MATTERS: the first row whose keyword appears in the name wins, so a specific name must
+# precede the general one it contains.
 GM_KEYWORD_MAP: list[tuple[list[str], int, bool]] = [
+    # GM PERCUSSION NOTES, keyed by "Standard" kit (GM2 note numbers; 0-based channel 10).
+    # `rsnare` MUST PRECEDE `snare`: "snare" is a substring of "rsnare", so the general row wins
+    # otherwise and the rim snare comes back as the head snare -- measured, not assumed.
+    (["kick"], 35, True),
+    (["rsnare"], 40, True),
+    (["snare"], 38, True),
+    (["clap"], 39, True),
+    (["chh", "closed hat", "closed hi-hat"], 42, True),
+    (["ohh", "pedal hat", "open hat", "open hi-hat"], 46, True),
+    (["crash"], 49, True),
+    (["toms", "tom"], 47, True),
+    (["conga"], 62, True),
+    (["maracas"], 70, True),
+    (["guiro"], 73, True),
+    (["clave"], 75, True),
+    # SPECIFIC NAMES THE GENERAL ROWS BELOW WOULD GET WRONG, so they are answered first.
+    # `steeldrum` used to match "steel" -> 25 Steel Guitar, and `glock` matched nothing at all.
+    (["glock"], 9, False),
+    (["steeldrum", "steel drum", "steel drums"], 114, False),
+    (["clav"], 7, False),
     (["piano", "grand"], 0, False),
     (["epiano", "rhodes"], 4, False),
     (["harpsichord"], 6, False),
