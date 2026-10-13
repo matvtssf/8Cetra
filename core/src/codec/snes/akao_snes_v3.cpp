@@ -1242,6 +1242,35 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
     // 8 of 70 cartridge keys missing -- 11 per cent -- once the LOAD TRANSIENT is discarded, which is the
     // single most important thing learned about measuring this song. See below.
     //
+    // ---- THE ONE OUT-OF-RANGE OPERAND IN THE CORPUS, AND WHY THE WALK IS RIGHT TO APPLY IT ------------
+    //
+    // Two notes in the whole 67-song corpus land outside the MIDI range, both from song 20 "Royal Palace"
+    // track 1, and both because that track contains the literal bytes `E4 0E` -- an octave command with
+    // operand 14. Keys 173 and 169 follow.
+    //
+    // A DISTRIBUTION ANSWERS WHETHER THAT IS PLAUSIBLE, and one song cannot:
+    //
+    //     operand ->  1:2   2:13   3:41   4:209   5:372   6:77   7:11   14:1
+    //                726 octave commands across 59 songs; EXACTLY ONE above 8.
+    //
+    // So 14 is a genuine outlier -- but "outlier" was not enough to conclude anything, because the other
+    // explanation is that the walk desynced. IT DID NOT: the driver's own length table gives `$E4` one
+    // operand (the same byte the whole table is read from), and the walk is self-consistent either side of it
+    // -- the note before is key 72 as the default octave 6 predicts, and the note after is 173 as octave 14
+    // predicts. Reading the byte correctly is the whole of the decoder's obligation here.
+    //
+    // WHAT THE CARTRIDGE WOULD DO WITH IT is the interesting part, and it is NOT the same as playing it. A
+    // note at octave 14 is far above anything the S-DSP can produce -- the pitch register is 14 bits and
+    // `4096 * 2^((14*12+5-69)/12)` is astronomical -- so on hardware this is an effective SILENCE, however
+    // the register clamps. `E4 0E` sits at tick 170 of a track that ends at 238, which is where a driver would
+    // put such a thing.
+    //
+    // SO THE TWO KEYS ARE A DRIVER BEHAVIOUR AND NOT A DECODE ERROR, and this file leaves them alone: the
+    // conversion places them inside FF7's key space and they are audible there, which is a DIFFERENCE from the
+    // cartridge rather than a bug in reading it. Changing it would mean deciding what the DSP does with an
+    // out-of-range pitch, and that is a measurement nobody has taken -- so it is recorded as an open question
+    // with the evidence attached, not "fixed" on a guess.
+    //
     // ---- THE REMAINING GAPS ARE MISSING NOTES, NOT MISTUNING, AND THAT DECIDES WHERE TO LOOK ---------
     //
     // Eight cartridge keys were unaccounted for. Measuring the DISTANCE from each to the nearest key this
