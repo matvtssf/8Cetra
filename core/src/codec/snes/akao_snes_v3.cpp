@@ -199,6 +199,51 @@ constexpr std::uint16_t kSongRegionHigh = 0xD200;
   return addr >= kSongRegionLow && addr < kSongRegionHigh;
 }
 
+// ---- "TEMPOS ARE BROKEN", TRACED TO ITS CAUSE AND TO A FIX THAT DOES NOT WORK ------------------------
+//
+// MEASURED on "The Battle" (snapshot 107) -- the song the user reported, and also the fixture the converter
+// test checks:
+//
+//     its eight tracks start at   $1C27 $1CDD $1D95 $1E4C $1F07 $1FFE $20C6 $20EE     (a 1.2 KB cluster)
+//     the walk reports $F4 tempo fades at $C0BE, $C0C2, $C4FF                        (about 40 KB away)
+//     and takes a tempo of 28 from up there  ->  "1 x operand 28 = 30 BPM"
+//     while its own song state says dp $7D = 150  ->  162.76 BPM
+//
+// NO TRACK CAN CONTAIN $C0BE. The walk jumped out of the song and kept reading, and the tempo it invented IS
+// the user's "tempos are broken". The same fault explains their other two complaints on this song: desynced
+// bytes produced 31 and 37 TIES where a bounded decode has 13 and 6 (the "slurs"), and tracks ended at
+// 7561 / 4312 / 4356 / 7325 / 4721 / 4388 instead of together (the "out of order").
+//
+// AND IT IS NOT RARE. Measured before any change, the walk's furthest address against the span of the song's
+// own track starts:
+//
+//     correct songs   "The Fierce Battle" 0.0x, "Royal Palace" 0.0x, "The Last Battle" 0.1x
+//     desynced songs  "Gilgamesh" 7.9x, "The Decisive Battle" 14.2x, "The Battle" 34.4x, "Hurry! Hurry!" 51.4x
+//     32 OF 67 SNAPSHOTS ended more than 8 KB past their last track start.
+//
+// THE OBVIOUS FIX IS THE CLUSTER, AND IT WAS TRIED AND REVERTED, and the numbers say why it cannot work.
+// Bounding every jump to within 4x the track-start span (floor 4 KB) fixed every axis at once: desynced
+// snapshots fell from 32 to 6, the tempo became 162.76, ties fell to 13 and 6, no key was clamped and no hold
+// was orphaned. AND IT CUT THE SONG TO 4312 TICKS FROM 7561 -- A LOSS OF 43 PER CENT -- AND EVERY SONG IN THE
+// CORPUS STOPPED EMITTING ENVELOPE COMMANDS. The converter test caught it ("ADSR reaches the output as FF7
+// envelope commands (counted 0)"), and a probe over all 67 snapshots confirmed the general case rather than a
+// bad fixture: every song with ADSR input emitted zero envelope commands. The probe's own note had said what
+// that would mean -- "If it IS zero, the converter lost that path and the check must stay and fail" -- and it
+// was, and it did. The bound was measuring coherence AT THE WRONG LENGTH.
+//
+// WHAT THAT PROVES: THE SONG'S SEQUENCE IS MUCH LARGER THAN ITS TRACK-START SPAN, so the cluster is not a
+// ceiling either. Three bounds have now been tried and each fails for the same reason: `inSongRegion` admits
+// the samples; `songDataEnd` is not a ceiling because a sequence can legitimately live above the resident
+// samples ("Royal Palace" tracks start at $A7D4); and the track cluster is far too small because a song's data
+// extends well past its opening bytes. The desync is real, and none of the three finds where the sequence ends.
+//
+// WHAT TO DO INSTEAD, and it is smaller and safer than any of them: THE TEMPO DOES NOT HAVE TO DEPEND ON THE
+// WALK BEING PERFECT. The decoder already reads `dp $7D` from the song state before walking, and for this song
+// that value is RIGHT while the walk's `$F3` is wrong, so a disagreement between the two IS the desync signal
+// -- and it needs no threshold in address space at all. Note that the message at the song-state read says
+// "no `$F3` in this song's stream" UNCONDITIONALLY: it does not actually scan. The first step is to make that
+// scan real, and then to let it refuse a wildly disagreeing `$F3`.
+
 // ---- I READ THE CROSSING WRONG. THE SECTION BELOW IS A MEASUREMENT, NOT A DIAGNOSIS. -----------------
 //
 // Below: eleven of sixty-seven ROM songs walk past their computed data end, and I concluded from it that "the
