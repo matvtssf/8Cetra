@@ -1219,6 +1219,7 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   btnRow->addWidget(cancelBtn);
 
   auto* applyBtn = new QPushButton(QString::fromStdString(akseq::loc::tr("map.apply")), this);
+  applyBtn->setToolTip(QString::fromStdString(akseq::loc::tr("map.apply.desc")));
   applyBtn->setStyleSheet(QStringLiteral("font-weight: bold;"));
   connect(applyBtn, &QPushButton::clicked, this, [this, collect]() {
     result_.accepted = true;

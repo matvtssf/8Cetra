@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 575> kCatalog = {{
+inline constexpr std::array<Entry, 576> kCatalog = {{
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -228,7 +228,8 @@ inline constexpr std::array<Entry, 575> kCatalog = {{
     {"lanes.none", "track {track} uses no effects", "トラック {track} はエフェクトを使っていません"},
     {"lanes.points", "{count} pts", "{count} 点"},
     {"lanes.points.one", "{count} pt", "{count} 点"},
-    {"map.apply", "Apply Mapping", "マッピングを適用"},
+    {"map.apply", "Arrange to Driver", "ドライバ音色にアレンジ"},
+    {"map.apply.desc", "Re-route the song to the current driver's instrument palette using this mapping. Modulators such as vibrato and tremolo are affected.", "上のマッピング表に従って現在のドライバの楽器パレットを割り当て、アレンジして演奏します。ビブラートやトレモロなどのモジュレーションも反映されます。"},
     {"map.cancel", "Cancel", "キャンセル"},
     {"map.column.input", "Input", "入力"},
     {"map.column.output", "Output", "出力"},
@@ -248,8 +249,8 @@ inline constexpr std::array<Entry, 575> kCatalog = {{
     {"map.preview.stop", "Stop the preview.", "プレビューを停止します。"},
     {"map.program", "Program {number}", "プログラム {number}"},
     {"map.prompt", "Map input instruments to output driver instruments:", "入力楽器を出力ドライバの楽器に対応付けます:"},
-    {"map.replaceSoundbank", "Replace Soundbank", "サウンドバンクを差し替え"},
-    {"map.replaceSoundbank.desc", "Transcode and use native input samples on FF7 driver", "元のサンプルを変換しFF7ドライバで使用します"},
+    {"map.replaceSoundbank", "Convert Original", "原曲仕様に変換"},
+    {"map.replaceSoundbank.desc", "Transcode and use native input samples on current driver. Modulators such as vibrato and tremolo are affected.", "元のサンプルを変換し現在のドライバで使用します。ビブラートやトレモロなどのモジュレーションも反映されます。"},
     {"map.reverb", "REVERB", "リバーブ"},
     {"map.reverb.hint", "The reverb preset this import writes into the sequence header. Every track is switched into the reverb, so this is the sound the imported song comes back with; 'None' leaves the header's preset alone.", "この取り込みがシーケンスヘッダーに書き込むリバーブプリセットです。すべてのトラックがリバーブに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。"},
     {"map.reverb.none", "None (Bypassed)", "なし（バイパス）"},
