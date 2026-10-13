@@ -217,6 +217,124 @@ void testSf2Export() {
   fs::remove(tmpSf2);
 }
 
+void testTheSf2CarriesARealDrumBank() {
+  // A DRUM KIT IS NOT A MELODIC PRESET. SoundFont 2 keeps percussion in its own bank -- bank 128,
+  // program 0, with one ZONE PER KEY -- because on channel 10 the KEY selects the kit piece. A
+  // melodic preset has a single zone that answers every key with the same instrument transposed, so
+  // before this the drum rows exported as one drum played at twelve pitches and the kit never
+  // appeared. This reads the file back and asserts the bank, the program, and the key ranges.
+  using namespace akseq::play;
+  using namespace akseq::config;
+  using namespace akseq::sf2;
+
+  AkaoBank bank;
+  bank.spuDest = 0x1000;
+  bank.samples.resize(16, 0);
+  bank.samples[1] = 0x01;
+  AkaoArticulation art;
+  art.spuStart = 0x1000;
+  art.spuLoop = 0x1000;
+  art.unityKey = 60;
+  art.fineTuneCents = 0;
+  bank.articulations.push_back(art);
+
+  InstrumentNames names;
+  names.set(0, "kick");
+  InstrumentModel model = modelFromBank(2, names);
+  if (Instrument* kick = const_cast<Instrument*>(model.instrumentForProgram(0))) {
+    kick->name = "kick";
+    kick->kind = InstrumentKind::Drum;
+    kick->drumNote = 35;
+  }
+  if (Instrument* lead = const_cast<Instrument*>(model.instrumentForProgram(1))) {
+    lead->name = "Lead";
+    lead->generalMidiPatch = 81;
+  }
+
+  const std::string tmpSf2 = "test_drum_bank.sf2";
+  std::string err;
+  check(exportSf2(tmpSf2, bank, model, &err), "SF2 with a drum row exports");
+
+  std::ifstream in(tmpSf2, std::ios::binary);
+  check(in.good(), "the SF2 opens");
+  std::vector<char> raw;
+  if (in) {
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    in.seekg(0, std::ios::beg);
+    if (size > 0) raw.resize(static_cast<std::size_t>(size));
+    in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+  }
+  in.close();
+  const std::string bytes(raw.begin(), raw.end());
+
+  // Walk the RIFF chunks to `pdta`, then its sub-chunks. Reading the file rather than the writer's
+  // intentions is the point: an index one word out produces a file that still parses and plays the
+  // wrong sample.
+  auto u16 = [&bytes](std::size_t at) -> std::uint16_t {
+    return static_cast<std::uint16_t>(static_cast<std::uint8_t>(bytes[at]) |
+                                      (static_cast<std::uint8_t>(bytes[at + 1]) << 8));
+  };
+  auto u32 = [&bytes](std::size_t at) -> std::uint32_t {
+    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[at])) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[at + 1])) << 8) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[at + 2])) << 16) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(bytes[at + 3])) << 24);
+  };
+
+  std::size_t phdr = std::string::npos;
+  std::size_t pgen = std::string::npos;
+  for (std::size_t i = 0; i + 8 < bytes.size(); ++i) {
+    const std::string tag = bytes.substr(i, 4);
+    if (tag == "phdr" && phdr == std::string::npos) phdr = i + 8;
+    if (tag == "pgen" && pgen == std::string::npos) pgen = i + 8;
+  }
+  check(phdr != std::string::npos && pgen != std::string::npos,
+        "the SF2 carries phdr and pgen chunks");
+
+  // A preset header is 38 bytes: 20 name, wPreset, wBank, wPresetBagNdx, 3 x u32.
+  bool sawDrumBank = false;
+  bool sawDrumProgram0 = false;
+  std::size_t drumBagNdx = 0;
+  for (std::size_t at = phdr; at + 38 <= bytes.size(); at += 38) {
+    const std::string name = bytes.substr(at, 20);
+    if (name.rfind("EOP", 0) == 0) break;
+    const std::uint16_t preset = u16(at + 20);
+    const std::uint16_t bankWord = u16(at + 22);
+    if (bankWord == 128) {
+      sawDrumBank = true;
+      if (preset == 0) {
+        sawDrumProgram0 = true;
+        drumBagNdx = u16(at + 24);
+      }
+    }
+  }
+  check(sawDrumBank, "the SF2 has a preset on bank 128, which is where a MIDI player looks for drums");
+  check(sawDrumProgram0, "and it is program 0, the drum kit");
+
+  // THE KEY RANGE IS THE WHOLE POINT: the drum preset's zone must name ONE note -- 35, the kick --
+  // rather than the default full range. Generators are (oper, amount) pairs, 4 bytes each.
+  bool sawKeyRangeForKick = false;
+  bool sawDrumInstrumentGen = false;
+  for (std::size_t g = pgen + drumBagNdx * 4; g + 4 <= bytes.size(); g += 4) {
+    const std::uint16_t oper = u16(g);
+    if (oper != 43 && oper != 41) break;  // the zone ended or a later zone began
+    if (oper == 43) {
+      const std::uint16_t range = u16(g + 2);
+      if (range == ((35 << 8) | 35)) sawKeyRangeForKick = true;
+    }
+    if (oper == 41) sawDrumInstrumentGen = true;
+  }
+  check(sawKeyRangeForKick,
+        "the drum zone is pinned to key 35, so note 35 IS the kick and other keys do not transpose it");
+  check(sawDrumInstrumentGen, "and that zone names the instrument to play for it");
+
+  std::printf("  sf2 drum bank: bank128=%d program0=%d keyRange35=%d instrumentGen=%d (%zu bytes)\n",
+              sawDrumBank ? 1 : 0, sawDrumProgram0 ? 1 : 0, sawKeyRangeForKick ? 1 : 0,
+              sawDrumInstrumentGen ? 1 : 0, bytes.size());
+  fs::remove(tmpSf2);
+}
+
 void testPolyphonySplitting() {
   using namespace akseq::codec::akao;
   using namespace akseq::config;
@@ -500,6 +618,7 @@ int main() {
     testMidiRoundTrip();
     testPolyphonySplitting();
     testSf2Export();
+    testTheSf2CarriesARealDrumBank();
     testClampedKeyIsReported();
     testDrumInstrumentExportsToChannelTen();
   } catch (const std::exception& e) {

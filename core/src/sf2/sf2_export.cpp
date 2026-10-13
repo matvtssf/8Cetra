@@ -3,6 +3,7 @@
 
 #include "akseq/sf2/sf2_export.h"
 #include "akseq/chip/spu_adpcm.h"
+#include "akseq/config/instrument_model.h"
 
 #include <algorithm>
 #include <cstring>
@@ -12,6 +13,15 @@
 
 namespace akseq::sf2 {
 namespace {
+
+// THE DRUM BANK. SoundFont 2 keeps percussion in its own BANK: bank 128, program 0, and a MIDI player
+// sends a note on channel 10 with no program change at all. Every note 35..81 must have a preset ZONE
+// that names the instrument to play for that one key, because the KEY is the kit piece -- a melodic
+// preset's single zone answers every key with the same instrument transposed, which for a kit is
+// exactly wrong.
+constexpr std::uint16_t kSf2DrumBank = 128;
+constexpr int kSf2DrumNoteFirst = 35;
+constexpr int kSf2DrumNoteLast = 81;
 
 void writeU16LE(std::vector<std::uint8_t>& buf, std::uint16_t val) {
   buf.push_back(static_cast<std::uint8_t>(val & 0xFF));
@@ -246,6 +256,35 @@ bool exportSf2(const std::string& path,
     std::vector<std::uint8_t> imodChunk;  // terminal only
     std::vector<std::uint8_t> igenChunk;
 
+    // THE DRUM ZONES COME FIRST INSIDE THIS CHUNK, so the melodic instruments keep the index they
+    // had (`i`) and every existing preset still points at the same place. Each drum row gets one
+    // instrument zone whose sample is the row's own first assigned sample.
+    std::vector<std::pair<int, std::uint16_t>> drumZones;  // (gm note, instrument index)
+    for (const config::Instrument& instrument : model.instruments) {
+      if (instrument.kind != config::InstrumentKind::Drum) continue;
+      if (instrument.samples.empty()) continue;
+      const std::size_t sampleIndex =
+          static_cast<std::size_t>(instrument.samples.front()) % samples.size();
+      const int note = model.drumNoteForProgram(instrument.program);
+      if (note < kSf2DrumNoteFirst || note > kSf2DrumNoteLast) continue;
+      const std::uint16_t index = static_cast<std::uint16_t>(samples.size() + drumZones.size());
+      writeFixedString(instChunk, instrument.name, 20);
+      writeU16LE(instChunk, index);  // wInstBagNdx
+      // ibag: generator index in PAIRS, because every generator below is a two-word entry.
+      writeU16LE(ibagChunk, static_cast<std::uint16_t>((samples.size() + drumZones.size()) * 4));
+      writeU16LE(ibagChunk, 0);  // wInstModNdx
+      const auto& s = samples[sampleIndex];
+      writeU16LE(igenChunk, 43);  // overridingRootKey
+      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.unityKey));
+      writeU16LE(igenChunk, 52);  // fineTune
+      writeU16LE(igenChunk, static_cast<std::uint16_t>(s.fineTuneCents));
+      writeU16LE(igenChunk, 54);  // sampleModes
+      writeU16LE(igenChunk, s.loopRepeat ? 1 : 0);
+      writeU16LE(igenChunk, 53);  // sampleID
+      writeU16LE(igenChunk, static_cast<std::uint16_t>(sampleIndex));
+      drumZones.emplace_back(note, index);
+    }
+
     for (std::size_t i = 0; i < samples.size(); ++i) {
       const auto& s = samples[i];
 
@@ -273,9 +312,9 @@ bool exportSf2(const std::string& path,
     }
     // Terminal inst
     writeFixedString(instChunk, "EOI", 20);
-    writeU16LE(instChunk, static_cast<std::uint16_t>(samples.size()));
+    writeU16LE(instChunk, static_cast<std::uint16_t>(samples.size() + drumZones.size()));
     // Terminal ibag
-    writeU16LE(ibagChunk, static_cast<std::uint16_t>(samples.size() * 4));
+    writeU16LE(ibagChunk, static_cast<std::uint16_t>((samples.size() + drumZones.size()) * 4));
     writeU16LE(ibagChunk, 0);
     // Terminal imod
     for (int k = 0; k < 10; ++k) imodChunk.push_back(0);
@@ -320,6 +359,31 @@ bool exportSf2(const std::string& path,
       // pgen: oper 41 (instrument) -> instIndex
       writeU16LE(pgenChunk, 41);
       writeU16LE(pgenChunk, static_cast<std::uint16_t>(instIndex));
+
+      ++presetCount;
+    }
+
+    // THE DRUM PRESET, ON BANK 128. One preset, and one ZONE PER KIT PIECE: the `keyRange` generator
+    // (43) pins each zone to its own note, so note 35 answers with the kick and 49 with the crash
+    // instead of every key transposing one instrument. This is the whole difference between a kit and
+    // a melody, and without it a drum track exported to SF2 played one drum at twelve pitches.
+    for (const auto& [note, instrumentIndex] : drumZones) {
+      writeFixedString(phdrChunk, "Drum Kit", 20);
+      writeU16LE(phdrChunk, 0);                 // wPreset: program 0
+      writeU16LE(phdrChunk, kSf2DrumBank);      // wBank 128: percussion
+      writeU16LE(phdrChunk, static_cast<std::uint16_t>(presetCount));
+      writeU32LE(phdrChunk, 0);  // dwLibrary
+      writeU32LE(phdrChunk, 0);  // dwGenre
+      writeU32LE(phdrChunk, 0);  // dwMorphology
+
+      // pbag: TWO generators, so the next zone starts two generator entries along.
+      writeU16LE(pbagChunk, static_cast<std::uint16_t>(presetCount * 2));
+      writeU16LE(pbagChunk, 0);
+
+      writeU16LE(pgenChunk, 43);  // keyRange
+      writeU16LE(pgenChunk, static_cast<std::uint16_t>((note << 8) | note));
+      writeU16LE(pgenChunk, 41);  // instrument
+      writeU16LE(pgenChunk, instrumentIndex);
 
       ++presetCount;
     }
