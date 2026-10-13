@@ -357,7 +357,8 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     const int xA = xForTick(pt.tick);
     const int xEnd = std::max(xA, xForTick(lastTick));
     const int py = yForValue(pt.value);
-    p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+    p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.2, Qt::SolidLine,
+                  Qt::RoundCap, Qt::RoundJoin));
     p.drawLine(xA, py, xEnd, py);
   } else if (lane.points.size() > 1) {
     for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
@@ -368,16 +369,30 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
       const int yA = yForValue(ptA.value);
       const int yB = yForValue(ptB.value);
 
-      const QColor col = segColour(ptA, ptB);
-      p.setPen(QPen(col, 1.8));
-
       if (ptA.fadeStart) {
-        // Continuous ramp.
+        // Continuous ramp: bright neon for fade in, deep dark for fade out.
+        QColor rampCol;
+        if (ptB.value > ptA.value) {
+          rampCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+        } else if (ptB.value < ptA.value) {
+          rampCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        } else {
+          rampCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+        }
+        p.setPen(QPen(rampCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawLine(xA, yA, xB, yB);
       } else {
-        // Static set value: holds straight horizontally until next event, then steps.
+        // Static set value (hold node type): stays horizontal at set value.
+        const QColor holdCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+        p.setPen(QPen(holdCol, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawLine(xA, yA, xB, yA);
+
+        // When a value change (jump/step) happens at xB:
         if (yA != yB) {
+          const QColor stepCol = (ptB.value > ptA.value)
+              ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+              : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+          p.setPen(QPen(stepCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
           p.drawLine(xB, yA, xB, yB);
         }
       }
@@ -389,19 +404,35 @@ void LaneCanvas::paintLane(QPainter& p, const EffectLane& lane, const QRect& ban
     const int xEnd = xForTick(lastTick);
     if (xEnd > xLast) {
       const int yLast = yForValue(ptLast.value);
-      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.0,
+                    Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
       p.drawLine(xLast, yLast, xEnd, yLast);
     }
   }
 
-  // Breakpoint dots.
-  p.setPen(Qt::NoPen);
-  for (const auto& pt : lane.points) {
+  // Breakpoint dots: distinct action colors and crisp node indicators.
+  for (std::size_t i = 0; i < lane.points.size(); ++i) {
+    const auto& pt = lane.points[i];
     const int x = xForTick(pt.tick);
     if (x < 0) continue;
     if (lane.points.size() <= 64) {
-      p.setBrush(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set));
-      p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.5, 2.5);
+      QColor dotCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+      if (pt.fadeStart && i + 1 < lane.points.size()) {
+        dotCol = (lane.points[i + 1].value > pt.value)
+            ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+            : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+      } else if (pt.fadeEnd && i > 0) {
+        dotCol = (pt.value > lane.points[i - 1].value)
+            ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+            : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+      } else if (i > 0 && lane.points[i - 1].value != pt.value) {
+        dotCol = (pt.value > lane.points[i - 1].value)
+            ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+            : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+      }
+      p.setPen(QPen(theme_.windowBg, 1.0));
+      p.setBrush(dotCol);
+      p.drawEllipse(QPointF(x, yForValue(pt.value)), 3.0, 3.0);
     }
   }
 
@@ -554,27 +585,42 @@ void LaneCanvas::paintTempoBand(QPainter& p) {
     p.setClipRect(band.adjusted(0, 1, 0, 0));
     p.setPen(QPen(theme_.accentHover, 1.6));
     p.setBrush(Qt::NoBrush);
-    QPainterPath steps;
-    bool started = false;
     std::int32_t lastTick = 0;  // the song's own end, so the final tempo holds to the right edge
     for (const auto& track : seq_->tracks) lastTick = std::max(lastTick, track.endTick);
+
+    // Draw tempo map as pure HOLD / JUMP node interpolation (never diagonal lines):
+    // The BPM holds horizontally, then jumps vertically at each tempo change.
+    QPainterPath steps;
+    int prevX = -1;
+    int prevPy = -1;
+
     for (const TempoPoint& point : tempo_) {
       const int x = xForTick(point.first);
       const int py = yForBpm(point.second);
-      if (!started) {
+      if (prevX < 0) {
         steps.moveTo(x, py);
-        started = true;
       } else {
-        steps.lineTo(x, py);  // vertical: the change
-        steps.lineTo(x + 1, py);
+        // HOLD at the previous BPM horizontally until this tick:
+        steps.lineTo(x, prevPy);
+        // JUMP vertically to the new BPM:
+        if (py != prevPy) {
+          steps.lineTo(x, py);
+        }
       }
+      prevX = x;
+      prevPy = py;
     }
-    if (started) steps.lineTo(xForTick(lastTick), yForBpm(tempo_.back().second));
+    if (prevX >= 0) {
+      // Hold at final BPM horizontally to end of song:
+      steps.lineTo(xForTick(lastTick), prevPy);
+    }
+    p.setPen(QPen(theme_.accentHover, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
     p.drawPath(steps);
     p.setPen(Qt::NoPen);
-    p.setBrush(theme_.accentHover);
+    p.setBrush(theme_.accent);
     for (const TempoPoint& point : tempo_) {
-      p.drawEllipse(QPointF(xForTick(point.first), yForBpm(point.second)), 2.0, 2.0);
+      p.drawEllipse(QPointF(xForTick(point.first), yForBpm(point.second)), 2.5, 2.5);
     }
     p.setClipRect(QRect(), Qt::NoClip);
   }

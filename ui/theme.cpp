@@ -102,41 +102,41 @@ Theme Theme::dark() {
   t.transportReverbHover = QColor(250, 158, 66);
   t.transportReverbSolo = QColor(176, 88, 20);
 
-  // The effect lanes:
-  // Volume: green family (dark green = fade out, light green = fade in, middle green = set).
-  t.effectVolume = QColor(56, 184, 88);
-  t.effectVolumeFadeIn = QColor(132, 228, 150);
-  t.effectVolumeFadeOut = QColor(28, 110, 48);
+  // The effect lanes with dramatic, unmistakable contrast between actions:
+  // Volume: green family (dark green = fade out / decrease, light neon green = fade in / increase, middle green = set / hold).
+  t.effectVolume = QColor(36, 195, 75);            // vibrant rich emerald / Kelly green
+  t.effectVolumeFadeIn = QColor(100, 255, 100);     // electric glowing neon light green
+  t.effectVolumeFadeOut = QColor(12, 105, 38);      // deep dark forest pine green
 
   // Pan: purple family.
-  t.effectPan = QColor(180, 130, 230);
-  t.effectPanFadeIn = QColor(218, 185, 252);
-  t.effectPanFadeOut = QColor(115, 70, 165);
+  t.effectPan = QColor(170, 95, 245);              // vibrant medium purple
+  t.effectPanFadeIn = QColor(235, 185, 255);        // bright glowing lavender
+  t.effectPanFadeOut = QColor(85, 25, 145);         // deep dark royal purple
 
   // Vibrato: turquoise/cyan family.
-  t.effectVibrato = QColor(50, 195, 180);
-  t.effectVibratoFadeIn = QColor(140, 235, 225);
-  t.effectVibratoFadeOut = QColor(25, 120, 110);
+  t.effectVibrato = QColor(30, 200, 185);          // vivid bright turquoise
+  t.effectVibratoFadeIn = QColor(110, 255, 240);    // electric bright glowing cyan/aqua
+  t.effectVibratoFadeOut = QColor(12, 95, 88);      // deep dark teal
 
   // Tremolo: amber/orange family.
-  t.effectTremolo = QColor(226, 165, 75);
-  t.effectTremoloFadeIn = QColor(250, 205, 130);
-  t.effectTremoloFadeOut = QColor(145, 95, 30);
+  t.effectTremolo = QColor(240, 150, 35);          // rich warm orange
+  t.effectTremoloFadeIn = QColor(255, 225, 100);    // bright glowing sunny yellow/amber
+  t.effectTremoloFadeOut = QColor(125, 60, 10);     // deep dark burnt amber
 
   // Reverb: blue family.
-  t.effectReverb = QColor(75, 165, 240);
-  t.effectReverbFadeIn = QColor(155, 210, 255);
-  t.effectReverbFadeOut = QColor(35, 95, 160);
+  t.effectReverb = QColor(45, 155, 245);           // vivid saturated azure/blue
+  t.effectReverbFadeIn = QColor(135, 225, 255);     // bright electric sky blue
+  t.effectReverbFadeOut = QColor(15, 70, 145);      // deep dark navy blue
 
   // Sample Offset: rose/pink family.
-  t.effectSampleOffset = QColor(225, 130, 180);
-  t.effectSampleOffsetFadeIn = QColor(250, 180, 215);
-  t.effectSampleOffsetFadeOut = QColor(145, 65, 105);
+  t.effectSampleOffset = QColor(235, 95, 175);     // vivid hot pink
+  t.effectSampleOffsetFadeIn = QColor(255, 185, 230); // bright light pink
+  t.effectSampleOffsetFadeOut = QColor(120, 30, 85);  // deep dark wine/plum
 
   // Velocity: gold/yellow family.
-  t.effectVelocity = QColor(235, 195, 80);
-  t.effectVelocityFadeIn = QColor(255, 230, 145);
-  t.effectVelocityFadeOut = QColor(155, 120, 30);
+  t.effectVelocity = QColor(245, 195, 40);         // rich gold
+  t.effectVelocityFadeIn = QColor(255, 245, 125);   // bright electric lemon
+  t.effectVelocityFadeOut = QColor(135, 95, 12);    // deep dark bronze
 
   // Pan LFO shares Pan's palette.
   t.effectPanLfo = t.effectPan;

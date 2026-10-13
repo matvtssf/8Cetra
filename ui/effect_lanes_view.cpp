@@ -290,7 +290,8 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
       const int xA = xForTick(pt.tick);
       const int xEnd = std::max(xA, xForTick(lastTick));
       const int py = yForValue(pt.value);
-      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+      p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.2, Qt::SolidLine,
+                    Qt::RoundCap, Qt::RoundJoin));
       p.drawLine(xA, py, xEnd, py);
     } else if (lane.points.size() > 1) {
       for (std::size_t i = 0; i + 1 < lane.points.size(); ++i) {
@@ -301,37 +302,70 @@ void EffectLanesView::paintEvent(QPaintEvent* event) {
         const int yA = yForValue(ptA.value);
         const int yB = yForValue(ptB.value);
 
-        const QColor col = segColour(ptA, ptB);
-        p.setPen(QPen(col, 1.8));
-
         if (ptA.fadeStart) {
+          // Continuous ramp: bright neon for fade in, deep dark for fade out.
+          QColor rampCol;
+          if (ptB.value > ptA.value) {
+            rampCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn);
+          } else if (ptB.value < ptA.value) {
+            rampCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+          } else {
+            rampCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+          }
+          p.setPen(QPen(rampCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
           p.drawLine(xA, yA, xB, yB);
         } else {
+          // Static set value (hold node type): stays horizontal at set value.
+          const QColor holdCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+          p.setPen(QPen(holdCol, 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
           p.drawLine(xA, yA, xB, yA);
+
+          // When a value change (jump/step) happens at xB:
           if (yA != yB) {
+            const QColor stepCol = (ptB.value > ptA.value)
+                ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+                : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+            p.setPen(QPen(stepCol, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
             p.drawLine(xB, yA, xB, yB);
           }
         }
       }
 
+      // After the last breakpoint: value stays static to the end of the track.
       const auto& ptLast = lane.points.back();
       const int xLast = xForTick(ptLast.tick);
       const int xEnd = xForTick(lastTick);
       if (xEnd > xLast) {
         const int yLast = yForValue(ptLast.value);
-        p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 1.8));
+        p.setPen(QPen(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set), 2.0,
+                      Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawLine(xLast, yLast, xEnd, yLast);
       }
     }
 
-    // Breakpoint dots.
-    p.setPen(Qt::NoPen);
-    for (const auto& pt : lane.points) {
+    // Breakpoint dots: distinct action colors and crisp node indicators.
+    for (std::size_t i = 0; i < lane.points.size(); ++i) {
+      const auto& pt = lane.points[i];
       const int x = xForTick(pt.tick);
       if (x < 0) continue;
       if (lane.points.size() <= 64) {
-        p.setBrush(theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set));
-        p.drawEllipse(QPointF(x, yForValue(pt.value)), 2.5, 2.5);
+        QColor dotCol = theme_.effectColour(lane.kind, Theme::EffectSegmentType::Set);
+        if (pt.fadeStart && i + 1 < lane.points.size()) {
+          dotCol = (lane.points[i + 1].value > pt.value)
+              ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+              : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        } else if (pt.fadeEnd && i > 0) {
+          dotCol = (pt.value > lane.points[i - 1].value)
+              ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+              : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        } else if (i > 0 && lane.points[i - 1].value != pt.value) {
+          dotCol = (pt.value > lane.points[i - 1].value)
+              ? theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeIn)
+              : theme_.effectColour(lane.kind, Theme::EffectSegmentType::FadeOut);
+        }
+        p.setPen(QPen(theme_.windowBg, 1.0));
+        p.setBrush(dotCol);
+        p.drawEllipse(QPointF(x, yForValue(pt.value)), 3.0, 3.0);
       }
     }
 
