@@ -222,6 +222,37 @@ struct Ff5LengthSplit {
 // exponential alternative is within 1.6-3.2 per cent either way. The choice is recorded rather than implicit.
 inline constexpr std::array<std::uint8_t, 16> kFf5AttackRateToFf7 = {
     65, 62, 59, 57, 54, 51, 49, 46, 43, 41, 38, 35, 33, 30, 27, 0};
+
+// THE SAME TABLE'S **EXPONENTIAL** COLUMN, WITH ITS OWN MODE. docs/46 section 5.1 measures BOTH a linear and
+// an exponential PS1 attack rate for each SNES AR and prints a "Recommended Mode" column: Exponential for AR
+// 0, 1, 3, 4, 6, 7, 9, 10, 12 and 13 (its exponential error is 1.6-3.2 per cent against the linear column's
+// 3.2-7.1), "Linear or Exp" for 2, 5, 8, 11 and 14, and **Linear (Instant)** for AR 15, whose exponential
+// alternative is 81 per cent out.
+//
+// The plain `kFf5AttackRateToFf7` above is the LINEAR column, and pairing it with a linear mode is
+// self-consistent -- but it is not the row the document recommends, and the exponential column with
+// `kFf5AttackModeFf7 = 0x04` is. The two columns are different NUMBERS for the same mode, so they must not be
+// mixed: a linear rate value read in exponential mode, or the reverse, is a duration error on every note.
+inline constexpr std::array<std::uint8_t, 16> kFf5AttackRateToFf7Exp = {
+    62, 59, 56, 54, 51, 48, 46, 43, 40, 38, 35, 32, 30, 27, 24, 0};
+
+// The PS1 mode fields `adsrFromFields` reads: attack bit 0x04 = exponential, sustain bit 0x04 = exponential and
+// bit 0x02 = DECREASE, release bit 0x04 = exponential. Every field below is a docs/46 section 5 row.
+inline constexpr std::uint8_t kFf5AttackModeExponential = 0x04;
+inline constexpr std::uint8_t kFf5AttackModeLinear = 0x00;      // AR 15, "Linear (Instant)"
+inline constexpr std::uint8_t kFf5SustainModeHold = 0x01;      // SR 0: the S-DSP holds for ever
+inline constexpr std::uint8_t kFf5SustainModeDecrease = 0x06;  // SR 1..31: exponential decrease
+inline constexpr std::uint8_t kFf5ReleaseModeExponential = 0x04;
+// docs/46 section 5.5: the SNES has NO configurable release -- KOFF is hardwired -- so the FF5/FF6 release is
+// the PS1 equivalent of Standard KOFF: RR 6, Exponential, 7.94 ms measured, 0.8 per cent error. FF4's 0x04 is
+// NOT this: it was chosen for FF4's GAIN-based declick envelope (docs/45), machinery FF5's driver does not
+// have. The user corrected exactly this: "FF5 and FF6 should not be using FF4 ADSR."
+inline constexpr std::uint8_t kFf5ReleaseRateFf7 = 6;
+
+// The driver's own DEFAULT envelope, `$1A80` = eight identical `$FF/$E0` entries in all 68 fixtures. It is an
+// FF5 value, so it converts through the same tables: AR 15 (instant, linear), DR 7, SL 7, SR 0 (hold).
+inline constexpr std::uint8_t kFf5DefaultAdsr1 = 0xFF;
+inline constexpr std::uint8_t kFf5DefaultAdsr2 = 0xE0;
 inline constexpr std::array<std::uint8_t, 8> kFf5DecayRateToFf7 = {13, 12, 12, 11, 10, 10, 9, 8};
 inline constexpr std::array<std::uint8_t, 32> kFf5SustainRateToFf7 = {
     127, 74, 72, 71, 70, 68, 67, 66, 64, 63, 62, 60, 59, 58, 56, 55,

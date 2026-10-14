@@ -4047,22 +4047,48 @@ where SRCN 36 is `$FF/$EC`").
 **The fix uses the CONVERTER'S OWN conversion**, not a second one: the `$EA` handler in
 `akao_snes_v3_convert.cpp` already turns a slot's ADSR1/ADSR2 into FF7 fields through
 `kFf5AttackRateToFf7` / `kFf5DecayRateToFf7` / `kFf5SustainRateToFf7` (docs/46 section 5's measured tables --
-SNES AR 15 is fastest and PS1 AR 0 is, so a verbatim nibble copy INVERTS the envelope). The bank now assigns
-each articulation the envelope of the FIRST song slot that holds its sample (the same rule the tuning uses),
-and keeps FF4's modes and 0x04 release, because FF5's release is the S-DSP KOFF quick cut rather than an ADSR
-field.
+SNES AR 15 is fastest and PS1 AR 0 is, so a verbatim nibble copy INVERTS the envelope). The bank assigns each
+articulation the envelope of the FIRST song slot that holds its sample (the same rule the tuning uses).
+
+**CORRECTED 2026-10-14: FF5 USES NO FF4 ADSR MACHINERY AT ALL.** The first version of this fix kept FF4's
+modes and its `0x04` release. The user corrected the conversion itself -- *"FF5 and FF6 should not be using FF4
+ADSR. FF4's ADSR was used as a form of declicking and marcatoing since it faded before a note ended, but it
+relied on GAIN envelope. FF5 and FF6 are straight sample ADSR."* -- and every field now names its docs/46 row,
+**including the mode that table recommends**:
+
+| field | source | value |
+|---|---|---|
+| attack rate | docs/46 **5.1**, the row's Recommended Mode -> the **exponential** column (`kFf5AttackRateToFf7Exp`, added this round) | mode `0x04`, except **AR 15**, which 5.1 calls "Linear (Instant)" (its exponential alternative is +81% out) -> rate 0, mode `0x00`. The driver's `$1A80` default is AR 15, so the default attack is instant and linear. |
+| decay rate | docs/46 **5.3** | PS1 decay is exponential in hardware, so 5.3 has no mode column; its values are measured for that mode. |
+| sustain | docs/46 **5.2** (level, exactly `(SL*2)+1`) and **5.4** (rate) | 5.4's PS1 column is measured for an exponential DECREASE -> mode **`0x06`**, except **SR 0**, which 5.4 calls "(Hold)" -> **`0x01`**. Before this, every FF5 instrument HELD its sustain instead of decaying it. |
+| release | docs/46 **5.5** | **RR 6, Exponential** -- the measured PS1 equivalent of the SNES's hardwired KOFF: **7.94 ms against 8.00 ms, 0.8%**. FF4's `0x04` is FF4's GAIN declick envelope and is not used. |
+
+**THE `$1A80`/`$1AC0` READ IS LEGITIMATE HERE FOR A REASON THAT DOES NOT TRANSFER TO FF6, and the distinction is
+worth keeping.** FF5's envelope comes out of a **SNAPSHOT** -- live ARAM the driver has already initialised --
+so the bytes ARE the driver's built state. FF6 has no snapshot path, read its equivalent table out of the
+cartridge IMAGE, and got garbage that looked exactly like ADSR pairs (the table sits above the driver image's
+end at `$19B6`); its decisive test is `ARAM == ROM + 0x050510` byte for byte, which three known static FF6
+tables pass and that one fails. A snapshot is the driver's built state; a cartridge image is not.
+
+**A row a song does not load converts the driver's OWN default**, `$1A80` = `$FF/$E0`, through the same tables
+-> `{0, 8, 15, 127, 6, 0x00, 0x01, 0x04}`. The whole-cartridge bank (no song) therefore carries an FF5
+envelope too, not FF4's.
 
 **[V] Measured, per articulation** (`scratch/ff5/ab/probe_adsr.exe`, which prints the song's own `$1AC0` word
-beside the fields the bank writes):
+beside the eight fields and says which of the two sources each row came from):
 
 | song | bank | distinct envelopes | from the song's own table | example |
 |---|---|---|---|---|
-| 0 "Ahead on our Way" | 40 articulations | **6** (was 1) | 10 | slot 41 `$FF/$F0` -> atk 0, dec 8, susL 15, **susR 54**; slot 33 `$FF/$E1` -> **susR 74**; slot 38 `$FF/$E0` -> susR 127 |
-| 6 "The Battle" | 40 articulations | **5** (was 1) | 9 | slot 34 `$FF/$EC` -> **susR 59**; slot 35/40 `$FF/$F0` -> susR 54; slot 33 `$FF/$E1` -> susR 74 |
+| 0 "Ahead on our Way" | 40 articulations | **5** (was 1, and 6 before the mode/release correction) | 10 | slot 41 `$FF/$F0` -> `00 08 0F 36 06 00 06 04` (susR 54, exponential decrease); slot 33 `$FF/$E1` -> susR 74; slot 38 `$FF/$E0` -> susR 127, mode `0x01` (hold) |
+| 6 "The Battle" | 40 articulations | **4** (was 1) | 9 | slot 34 `$FF/$EC` -> `00 08 0F 3B 06 00 06 04` (susR 59); slots 35/40 `$FF/$F0` -> susR 54; slot 33 `$FF/$E1` -> susR 74 |
 
-Rows the song does not load (no slot, so no envelope to read) keep the FF4 neutral default, which is why the
-count is 5-6 rather than ten; the whole-cartridge bank (no song at all) therefore still reports ONE envelope,
-by construction, and that is not the path a song plays through -- the song route is the one the user hears, and
+The count fell from 6 to 5 (song 0) because a `$FF/$E0` slot now converts to EXACTLY the driver's default
+fields -- correct, and the reason the two are indistinguishable by value, which is why the probe labels a row
+by WHICH SLOT it came from rather than by comparing its bytes.
+
+Rows the song does not load keep the FF5 driver default (no slot envelope to read), which is why the count is
+4-5 rather than ten; the whole-cartridge bank (no song at all) reports ONE envelope, by construction, and that
+is not the path a song plays through -- the song route is the one the user hears, and
 it is fixed. `ctest -R 'ff5_|ff4_import'` 9/9, including `ff5_bank`'s envelope check.
 
 

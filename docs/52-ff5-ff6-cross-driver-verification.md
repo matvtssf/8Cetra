@@ -282,3 +282,59 @@ belongs in docs/44 with its evidence rather than being left looking merely unfin
   where that class lives).
 * FF4 and the FF7 bank were not measured: the two SNES drivers under change are the subject, and the FF7
   bank's own loops have a different provenance (a PSF image) that this probe does not open.
+
+## 9. Round 2: what the user's own listening reports turned into
+
+The user's reports are the highest-grade evidence in this repository — they hear the cartridge and we do not —
+so the measurements their reports named are recorded here, including the one that was WRONG.
+
+**The ADSR was never assigned.** Measured by the Lead's `lead_census adsr`: **1 distinct envelope across 40
+FF5 articulations and across 71 FF6 ones**, because both builders assigned `ff4AdsrFields()` (FF4's neutral
+envelope) to every articulation (`core/src/play/akao_bank.cpp`, then lines 2130 and 2537). The user gave the
+reason it matters: *"FF4's ADSR was used as a form of declicking and marcatoing since it faded before a note
+ended, but it relied on GAIN envelope. FF5 and FF6 are straight sample ADSR."*
+* FF5 is FIXED the way the user directed. The envelope comes from the driver's own live per-slot table
+  (`$1AC0`, exposed by the decoder as `Ff5Song::instruments.slotAdsr`, read from a SNAPSHOT — the driver's
+  built state, not the cartridge image), converted field by field through
+  [docs/46](46-snes-psx-adsr-conversion.md): attack §5.1's **Recommended Mode** (the exponential column, with
+  AR 15 correctly the one linear/instant row), decay §5.3, sustain level §5.2, sustain rate §5.4 (exponential
+  decrease except SR 0 = hold), and release §5.5's measured KOFF equivalent — **RR 6, Exponential, 7.94 ms
+  against the SNES's hardwired 8.00 ms**. FF4's modes and its `0x04` GAIN release are gone, and rows a song
+  does not load convert the driver's OWN default (`$1A80` = `$FF/$E0`) through the same tables. Measured:
+  song 0 **5 distinct envelopes**, song 6 **4**, from 1.
+* FF6 is RETRACTED and OPEN. An attempt read the table out of ROM at `0x051F90` (`$1A80` + the ARAM→ROM
+  delta) and produced **54 plausible-looking pairs** — which was GARBAGE, and its author caught it an hour
+  after the Lead committed it. The decisive test is **`ARAM == ROM + 0x050510`, byte for byte**: it holds for
+  three FF6 tables known to be static (`$17D1`, `$178F`, `$18F9`) and FAILS for `$1A80`, because `$1A80` sits
+  ABOVE the driver image's end at `$19B6` / ROM `0x051EB6`. The live cartridge reads `ff e0 ff e0 ...` there.
+  So `$1A80` is built at runtime by code inside the image, and the route is to disassemble that
+  initialisation path. The same warning applies to `$1A00`: FF6's "samples are misaligned" must be measured
+  through the bank's own per-row quantities and a RENDERED pitch, never by reading ROM `$1A00` and calling it
+  a tuning table. Recorded as R-6 in docs/49. **The ARAM==ROM test is now the standard any future table read
+  must pass first.**
+
+**Looped sequences were not looping.** Two defects, one per driver, both the same class — a loop the SOURCE
+expresses by a means we did not translate:
+* FF5 emitted a `0xC8` only for the source's `$F0`; a track that loops by the DRIVER's means (a backward
+  `$FA`/`$F9`, decoded as `loopsForever` + `loopAddress`) was trimmed to one pass and closed with `End`.
+  Measured over all 67 snapshots: tracks that loop **340 cartridge / 249 before / 372 after**; songs with
+  FEWER looping tracks than the cartridge **27 of 67 → 3 of 67**; `0xCA LoopAgain` closes 0 → 294. Every track
+  of "Tenderness in the Air" — one of the songs the user names — was in that class.
+* FF6's converter represents loops as per-track METADATA, which this engine honours but an exported AKAO
+  sequence does not: an encoded PSF loops only through an in-stream `0xC8`..`0xC9` pair, and the FF6
+  converter emits **0 in-stream Loop events across 458 metadata-looping tracks in 61 songs**, while FF5's
+  emits 498 `0xC8` + 1,611 `0xC9`. A PSF exported from any looping FF6 song therefore plays once and stops.
+  Measured and recorded as R-5 in docs/49; the fix is in progress.
+
+**FF6's bank numbers moved with the loop-flag rule** (§3). The BRR END block's own LOOP bit decides WHETHER a
+sample loops and the library decides WHERE — the directory cannot override the hardware's bit — so the bank
+now reads **71 articulations / 48 looped / 23 one-shot / 421,376 bytes** (was 44 looped / 27 one-shot /
+413,504) and agrees with the cartridge's own flag count exactly. Row 41's END header `0x05` (END=1, LOOP=0) is
+the one that mattered: it sustained forever here and plays once on hardware.
+
+**The ARAM readout** (§5) was ruled on by the user and is settled: the limit is the current OUTPUT driver's
+maximum (512 KiB, FF7/PSX) and the used figure is the LOADED SONG's live working set — its samples resolved
+through `AkoBank::articulationForProgram`, plus sequence, driver runtime and the selected reverb's buffer —
+recomputed so re-mapping moves it, with the library total labelled beside it. FF7 keeps its own answer because
+it loads its whole bank per song. The Lead's earlier reading (the whole library) is recorded as WRONG here and
+in docs/34, because it was briefed that way and a round was built on it.

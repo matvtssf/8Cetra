@@ -1961,18 +1961,48 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     }
   }
 }
+// ---- docs/46 SECTION 5, FIELD BY FIELD, WITH THE MODE EACH TABLE RECOMMENDS -------------------------
+//
+// The user corrected the conversion itself: "FF5 and FF6 should not be using FF4 ADSR. FF4's ADSR was used as
+// a form of declicking and marcatoing since it faded before a note ended, but it relied on GAIN envelope. FF5
+// and FF6 are straight sample ADSR." Every field below therefore comes from docs/46's own table for the S-DSP
+// nibble it converts, INCLUDING the mode:
+//
+//   attack   docs/46 5.1, the row's "Recommended Mode" -- the EXPONENTIAL column
+//            (`kFf5AttackRateToFf7Exp`) with `kFf5AttackModeExponential`, except AR 15 which the same table
+//            recommends as Linear (Instant) at rate 0. The plain linear table is a different column for a
+//            different mode and must not be paired with this one.
+//   decay    docs/46 5.3 (`kFf5DecayRateToFf7`). The PS1 decay is exponential in hardware, so there is no mode
+//            byte for it; the table's values are measured for that mode.
+//   sustain  docs/46 5.2 for the LEVEL, exactly (SL*2)+1, and 5.4 for the RATE (`kFf5SustainRateToFf7`), whose
+//            PS1 column is measured for an exponential DECREASE -- so the mode is 0x06, except SR 0, which the
+//            table calls "(Hold)" and which is the S-DSP holding for ever: `kFf5SustainModeHold`.
+//   release  docs/46 5.5: the SNES has no configurable release, KOFF is hardwired, so the PS1 equivalent of
+//            Standard KOFF is RR 6 with an exponential release mode -- 7.94 ms measured against 8.00 ms, 0.8
+//            per cent. FF4's 0x04 belongs to FF4's GAIN envelope and is not used here.
 const auto ff5EnvelopeFor = [](std::uint8_t adsr1, std::uint8_t adsr2) {
   const std::uint8_t ar = static_cast<std::uint8_t>((adsr1 >> 4) & 0x0F);
   const std::uint8_t dr = static_cast<std::uint8_t>(adsr1 & 0x07);
   const std::uint8_t sl = static_cast<std::uint8_t>((adsr2 >> 5) & 0x07);
   const std::uint8_t sr = static_cast<std::uint8_t>(adsr2 & 0x1F);
-  std::array<std::uint8_t, 8> fields = ff4AdsrFields();
-  fields[0] = snes::kFf5AttackRateToFf7[ar];
+  std::array<std::uint8_t, 8> fields{};
+  fields[0] = snes::kFf5AttackRateToFf7Exp[ar];
   fields[1] = snes::kFf5DecayRateToFf7[dr];
   fields[2] = static_cast<std::uint8_t>((sl * 2) + 1);
   fields[3] = snes::kFf5SustainRateToFf7[sr];
+  fields[4] = snes::kFf5ReleaseRateFf7;
+  fields[5] = ar == 15 ? snes::kFf5AttackModeLinear : snes::kFf5AttackModeExponential;
+  fields[6] = sr == 0 ? snes::kFf5SustainModeHold : snes::kFf5SustainModeDecrease;
+  fields[7] = snes::kFf5ReleaseModeExponential;
   return fields;
 };
+
+// THE FALLBACK FOR A ROW THIS SONG DOES NOT LOAD IS THE DRIVER'S OWN DEFAULT, CONVERTED -- NOT FF4's.
+// `$1A80` is eight identical `$FF/$E0` entries in all 68 fixtures, an FF5 value, so it goes through
+// `ff5EnvelopeFor` like every other envelope; using `ff4AdsrFields()` here would put an FF4 GAIN-declick
+// envelope on rows that are simply not loaded. (The user: "FF5 and FF6 should not be using FF4 ADSR.")
+const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
+    ff5EnvelopeFor(snes::kFf5DefaultAdsr1, snes::kFf5DefaultAdsr2);
 
   // THE BANK IS THE WHOLE GAME'S LIBRARY, WITH THIS SONG'S OWN ROWS FIRST.
   //
@@ -2191,7 +2221,7 @@ const auto ff5EnvelopeFor = [](std::uint8_t adsr1, std::uint8_t adsr2) {
     // carries the source (`$1AC0` via the decoder's `slotAdsr`) and why the conversion is the converter's own.
     const std::array<std::uint8_t, 2>& rowAdsr = adsrByRow[static_cast<std::size_t>(i)];
     const std::array<std::uint8_t, 8> neutralEnvelope =
-        (rowAdsr[0] != 0 || rowAdsr[1] != 0) ? ff5EnvelopeFor(rowAdsr[0], rowAdsr[1]) : ff4AdsrFields();
+        (rowAdsr[0] != 0 || rowAdsr[1] != 0) ? ff5EnvelopeFor(rowAdsr[0], rowAdsr[1]) : ff5DefaultEnvelope;
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
     art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)];
