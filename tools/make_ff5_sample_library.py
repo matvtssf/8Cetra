@@ -79,7 +79,9 @@ snaps = sorted(glob.glob(os.path.join(D, '*.spc')))
 #   * the sample's length is the gap to the next distinct directory start;
 #   * the loop offset is `loop - start`, ONCE -- subtracting the post-delimiter address pushed every
 #     result negative and made all 398 samples report "no loop";
-#   * a loop whose field EQUALS the start means NO LOOP, not a loop from byte 0.
+#   * a loop whose field EQUALS the start is a WHOLE-SAMPLE LOOP when the sample's END block carries the
+#     LOOP bit -- see the measurement at `end_block_loops` below. It was written as "means NO LOOP", which is
+#     true only for a one-shot, and that is how the three resident wavetables came out unlooped.
 samples: dict[bytes, dict] = {}
 for f in snaps:
     a = open(f, 'rb').read()[0x100:0x10100]
@@ -132,8 +134,33 @@ for f in snaps:
         # (scratch/ff5/tempo/probe_hw_loop.py), which is authoritative because those two addresses are what
         # the S-DSP is actually given: of 20 looped rows, 7 were off by exactly +9 and the rest differed for
         # reasons this line does not address (see the probe's output and docs/44).
+        # A LOOP WHOSE FIELD IS AT (OR BEFORE) THE SAMPLE'S FIRST BLOCK IS A WHOLE-SAMPLE LOOP, AND THE
+        # DELIMITER WAS ERASING IT.
+        #
+        # `loop_field > data_start` was the entire test, so the three resident wavetables -- the 27-byte
+        # samples every song loads into slots 0, 1 and 2 -- came out `hasLoop: 0`. Their directory entry is
+        # `start == loop` and a DELIMITER block sits at `start` (detected just above), so `loop_field` is 9
+        # BELOW `data_start`, the test could not pass, and the bank emitted the most-used instruments in the
+        # game as one-shots.
+        #
+        # MEASURED on the cartridge's own bytes (scratch/ff5/ab/probe_resident_bytes.py): slot 0 is
+        # `$4800  02 00 00 00 00 00 00 00 00`, a silent delimiter block whose own bit 1 is set, then three
+        # audio blocks and a last block `$481B  8B DC CB CC DC CC CC CC CD` carrying END **and** LOOP. The
+        # S-DSP repeats a stream for ever when its END block says LOOP, wrapping to the directory's loop
+        # address, which here IS `$4800`. So these samples sustain a 64-sample wavetable on hardware and
+        # stopped after 48 samples in this library: 201 slot-instances across the 67 snapshots, and the shape
+        # of the user's "FF4's dbass no longer looping properly" family of reports.
+        #
+        # `end - 9` is the END block's first byte (the walk stopped on it, so bit 1 there is the flag the DSP
+        # reads). That flag -- not the address arithmetic -- is the authority once the directory points at or
+        # before the sample's first block.
+        end_block_loops = bool(a[end - 9] & 0x02)
         loop_off = loop_field - data_start
-        has_loop = loop_field > data_start and 0 <= loop_off < len(data)
+        if loop_field <= data_start:
+            has_loop = end_block_loops
+            loop_off = 0
+        else:
+            has_loop = 0 <= loop_off < len(data)
         rec = samples.get(data)
         if rec is None:
             samples[data] = {"slots": {slot}, "aram": {s}, "songs": 1,

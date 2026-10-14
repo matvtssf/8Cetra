@@ -607,8 +607,24 @@ int main(int argc, char** argv) {
         check(bank->samples.size() % 16u == 0u,
               "the sample section is a whole number of 16-byte SPU-ADPCM blocks (got " +
                   std::to_string(bank->samples.size()) + " bytes; a multiple of 9 means raw BRR)");
-        check(bank->samples.size() % 9u != 0u || bank->samples.size() == 0u,
-              "the sample section is NOT a multiple of the 9-byte BRR block size");
+        // 2. AND NO RAW BRR GOT THROUGH. The check that used to sit here asserted `size % 9 != 0`, on the
+        //    theory that a multiple of nine means BRR. THAT IS A COINCIDENCE DETECTOR, NOT A DETECTOR: a
+        //    section of 4401 SPU-ADPCM blocks is 70416 bytes, a multiple of both 16 and 9, and it appeared
+        //    the moment the three resident wavetables became loops (they repeat many times, so the section
+        //    grew to exactly that). What actually distinguishes the two encodings is the BLOCK SIZE, so the
+        //    invariant asserted now is that every articulation's own extent is a whole number of 16-byte
+        //    blocks -- true by construction for SPU-ADPCM, false for a 9-byte-stride BRR copy.
+        for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
+          const std::size_t begin = bank->articulations[i].spuStart - bank->spuDest;
+          std::size_t extent = bank->samples.size() - begin;
+          for (const auto& other : bank->articulations) {
+            const std::size_t at = other.spuStart - bank->spuDest;
+            if (at > begin && at - begin < extent) extent = at - begin;
+          }
+          check(extent > 0u && extent % 16u == 0u,
+                "articulation " + std::to_string(i) + "'s extent is whole 16-byte SPU-ADPCM blocks (got " +
+                    std::to_string(extent) + " bytes)");
+        }
         const std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->samples.size());
         for (std::size_t i = 0; i < bank->articulations.size(); ++i) {
           const auto& art = bank->articulations[i];

@@ -38,9 +38,9 @@ struct Ff5LibrarySample {
 inline constexpr std::size_t kFf5LibrarySampleCount = 40;
 
 inline constexpr Ff5LibrarySample kFf5LibrarySamples[40] = {
-    {269898u, 27u, 0u, 48u, 0, 68, 0x8cd3433cu},
-    {269934u, 27u, 0u, 48u, 0, 68, 0x238f9c3eu},
-    {269970u, 27u, 0u, 48u, 0, 68, 0xf8029735u},
+    {269898u, 27u, 0u, 48u, 1, 68, 0xa6566cf1u},
+    {269934u, 27u, 0u, 48u, 1, 68, 0x69817e22u},
+    {269970u, 27u, 0u, 48u, 1, 68, 0x256244ebu},
     {270006u, 54u, 18u, 96u, 1, 68, 0xbdc10efdu},
     {270069u, 36u, 18u, 64u, 1, 68, 0x350798ebu},
     {280236u, 2700u, 0u, 4800u, 0, 23, 0x755321adu},
