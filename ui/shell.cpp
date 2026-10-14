@@ -1051,19 +1051,36 @@ class SpuChannelStrip : public QWidget {
 
   void setColumns(int columns) {
     const int wanted = columns >= 24 ? 24 : 12;
-    if (wanted == columns_) return;
+    // THE ROW'S MINIMUM FOLLOWS THE STRIP'S ACTUAL WIDTH, and that is a fix rather than a tidy-up. This used to
+    // be `setMinimumWidth(singleRowWidth() + 34 + 12)` with NO test on how many columns were being drawn, so a
+    // TWO-ROW strip (12 columns, 208 px) still demanded the SINGLE-ROW width's 384 px from the pane for ever.
+    // The ribbon row is file pane + transport + data pane + channel pane + ARAM pane, measured at 800 px:
+    // 208 + 244 + 208 + 384 + 208 = 1252 px of demand in an 800 px window. Qt resolves that by clipping the
+    // RIGHTMOST widget — the ARAM pane, i.e. the surface the user's report was about — which is why its readout
+    // was cut to "243K / 64" at the default window size. With the demand following the drawn arrangement the
+    // row fits: 208 + 244 + 208 + 254 + 208 = 1122 px of natural width against 800 px, and Qt compresses the
+    // surplus out of the flexible panes instead of clipping the last one.
+    //
+    // THE EARLY RETURN BELOW MOVES AFTER THIS: a resize that keeps 24 columns as 24 must still re-apply the
+    // minimum, because the pane's minimum is per arrangement and survives every mode change otherwise.
+    const int w = (wanted >= 24 ? singleRowWidth() : 12 * kCellW + 11 * kCellGap + 2);
+    setMinimumWidth(w);
+    // Both ends fixed, as before: a strip free to stretch would draw its cells under an axis that no longer
+    // matches them, and the column mode is what decides the width, not the space on offer.
+    setMaximumWidth(w);
+    if (QWidget* pane = parentWidget()) {
+      pane->setMinimumWidth(w + 34 + 12);  // 34 for mode buttons + spacing, 12 for pane margins
+    }
+    if (wanted == columns_) {
+      updateGeometry();
+      return;
+    }
     columns_ = wanted;
     const int rows = wanted >= 24 ? 1 : 2;
     const int cellH = (rows == 1) ? kCellH1 : kCellH2;
     const int numH = (rows == 1) ? kNumberH1 : kNumberH2;
-    const int w = wanted * kCellW + (wanted - 1) * kCellGap + 2;
     const int h = rows * (cellH + numH + 1) + (rows - 1) * kCellGap + 2;
-    setMinimumWidth(w);
-    setMaximumWidth(w);
     setFixedHeight(h);
-    if (QWidget* pane = parentWidget()) {
-      pane->setMinimumWidth(w + 34 + 12);  // 34 for mode buttons + spacing, 12 for pane margins
-    }
     updateGeometry();
     update();
   }
@@ -3948,49 +3965,48 @@ void MainWindow::refreshSongPanel() {
   // range for a budget.
   facts.channelsUsed = static_cast<int>(seq_.tracks.size());
 
-  // THE DRIVER'S OWN LIMITS — AND THEY ARE THE RUNNING DRIVER'S, NOT THE SONG'S ORIGIN'S.
+  // THE VOICE, TRACK AND ARAM BUDGETS ALL COME FROM THE RUNNING DRIVER — the driver actually playing the song.
   //
-  // `runningDriver()` is the one authority for a BUDGET (shell.h states the rule where it is declared, and
-  // `aramFigures()` already uses it for the transport). Reading them off `driverById(driverId_)` instead is
-  // what made the Songs tab say "3 / 5" hardware channels and "118 KiB / 0 KiB (12131200%)" for an FF1 NES
-  // import — the 2A03's five channels against the PSX's 512 KiB the ribbon was reporting one line above it,
-  // and a 0 KiB total for a row whose `aramBytes` is deliberately "not yet established" (config/driver.h),
-  // which the percentage then divided by a 1-byte fallback.
+  // HOW MANY VOICES the mix can hold is a fact about the driver in force. HOW MUCH SAMPLE RAM the meter shows is
+  // the SAME driver's maximum, per the user's rule: *"The purpose of the ARAM output is to show the maximum of
+  // the current driver. Because FF7 is the only current OUTPUT driver, 512K must be used. In the future when we
+  // have SNES output drivers, THEN we will use 64K."* There is no second budget and no origin-based one — the
+  // 2026-10-13 round added one on its own reading and it was removed.
   //
-  // This is not a separate topic from the round that added the "Current Driver System" row: the user's
-  // complaint was that this card described the song's ORIGIN where it should describe the driver in force,
-  // and a row naming FINAL FANTASY VII above a 2A03 channel budget is that same contradiction. docs/34's
-  // first open item was this budget, observed on an FF4 import (64 KiB); it is closed here for every import.
+  // Reading all of these off `driverById(driverId_)` (the song's ORIGIN) is what made the Songs tab say "3 / 5"
+  // hardware channels and "118 KiB / 0 KiB (12131200%)" for an FF1 NES import — the 2A03's five channels
+  // against the PSX's 512 KiB the ribbon was reporting one line above it, and a 0 KiB total for a row whose
+  // `aramBytes` is deliberately "not yet established" (config/driver.h). `runningDriver()` refuses a `Future`
+  // row, so the NES stamp keeps answering with the session's driver.
   {
     const akseq::config::MusicSystemDriver& running = runningDriver();
     facts.channelsBudget = running.budget.channels;
     facts.maxTracks = running.budget.maxTracks;
-    facts.aramTotalBytes = static_cast<long long>(running.budget.aramBytes);
   }
 
-  // THE ARAM FIGURES ARE ESTIMATES, which the panel labels. The bank's sample bytes are the real quantity;
-  // the driver and opcode shares are what this session holds, so an estimate that moves with the driver is
-  // the honest thing to show rather than a precise-looking number the format never carried.
-  if (playback_.bank() != nullptr && !playback_.bank()->empty()) {
-    facts.aramBankBytes = static_cast<long long>(playback_.bank()->samples.size());
-  }
-  // THE SEQUENCE'S OWN BYTES ARE REAL, NOT ESTIMATED: `Sequence::size` is the AKAO block's own length field, so
-  // a longer song genuinely occupies more of the budget — the user: "if the musical sequence gets large, it
-  // should affect the used memory, as well." The driver share remains an estimate and the panel says so.
-  facts.aramOpcodesBytes = static_cast<long long>(seq_.size);
-
-  // THE ECHO DELAY LINE, derived from the reverb preset's own delay fields rather than assumed. Reverb is not
-  // implemented yet, so this is zero today — but the arithmetic is the hardware's, so the number will be right
-  // the moment the feature lands, and `reverbBufferBytes` is the same function the renderer sizes its buffer
-  // from. The user: "If Reverb or echo (not yet implemented) length increases, RAM should increase too based on
-  // the hardware limitations."
+  // THE ARAM FIGURES ARE THE ONES THE RIBBON PRINTS, copied in rather than recomputed. They used to be derived
+  // here a second time — `aramBankBytes` from the bank, `aramTotalBytes` from `runningDriver()`, `aramUsedBytes`
+  // from a third sum — which is how the same song could read one number in the pane and another in this card.
+  // ONE computation, in `aramFigures`, and both surfaces read it. What that number COUNTS is the whole sample
+  // library resident in the bank, not the opened song's bytes, which is the user's report on this card.
   {
-    const auto& preset = akseq::chip::spu::kReverbPresets[0];
-    facts.aramEchoBytes = static_cast<long long>(akseq::chip::spu::reverbBufferBytes(preset));
+    const AramFigures figures = aramFigures();
+    facts.aramUsedBytes = figures.used;
+    facts.aramTotalBytes = figures.limit;
+    facts.aramSamplesBytes = figures.samples;
+    facts.aramLibraryBytes = figures.libraryBytes;
+    facts.aramDriverBytes = figures.driverRuntime;
+    facts.aramOpcodesBytes = figures.opcodes;
+    facts.aramEchoBytes = figures.echo;
+    facts.aramSongArticulations = figures.songArticulations;
+    facts.aramBankArticulations = figures.bankArticulations;
+    facts.aramUnmappedPrograms = figures.unmappedPrograms;
+    // WHOSE MAXIMUM THE LIMIT IS, from the same driver `aramFigures` took it from, as that driver's own title.
+    if (const akseq::config::MusicSystemDriver* owner = akseq::config::driverById(figures.outputDriverId);
+        owner != nullptr) {
+      facts.aramBudgetOwner = QString::fromStdString(std::string(akseq::loc::tr(owner->title)));
+    }
   }
-
-  facts.aramUsedBytes = facts.aramBankBytes + facts.aramDriverBytes + facts.aramOpcodesBytes +
-                        facts.aramEchoBytes;
 
   // The tempo and the loop, from the same two places the ribbon reads — so the panel cannot disagree with
   // the transport about the song it is describing.
@@ -4926,11 +4942,37 @@ void TransportBar::setSoundingLevels(std::uint32_t mask, const std::uint16_t* le
   setSoundingLevels(mask, levels, nullptr, nullptr, count);
 }
 
-void TransportBar::setAramUsage(long long usedBytes, long long limitBytes, long long bankBytes,
-                                     long long opcodeBytes, long long echoBytes, const QString& driverName) {
+void TransportBar::setAramUsage(long long usedBytes, long long limitBytes, long long samplesBytes,
+                                     long long opcodeBytes, long long driverRuntimeBytes, long long echoBytes,
+                                     const QString& driverName) {
   if (aramPane_ == nullptr) return;
-  aramPane_->setUsage(usedBytes, limitBytes, bankBytes, opcodeBytes, echoBytes);
+  aramPane_->setUsage(usedBytes, limitBytes, samplesBytes, opcodeBytes, driverRuntimeBytes, echoBytes);
   aramPane_->setDriverLabel(driverName);
+}
+
+// WHAT THE SAMPLE FIGURE IS MADE OF, forwarded: the loaded bank's total, the song's articulation count, the
+// bank's, and how many programs select no sample. The pane's own number stays the SONG's; these are what let a
+// reader tell it apart from the library's.
+void TransportBar::setAramSampleDetail(long long libraryBytes, int songArticulations, int bankArticulations,
+                                      int unmappedPrograms) {
+  if (aramPane_ == nullptr) return;
+  aramPane_->setSampleDetail(libraryBytes, songArticulations, bankArticulations, unmappedPrograms);
+}
+
+// WHAT THE ARAM PANE ACTUALLY PRINTED, and whether its (estimated) driver cell is on screen. Read back from
+// the widget for `--report`, because the user's report was about the thing on screen: a check on the arithmetic
+// cannot tell whether the pane drew it, and the cell is dropped when the window is too narrow for four.
+QString TransportBar::aramPaneReadout() const {
+  return aramPane_ == nullptr ? QString() : aramPane_->readoutText();
+}
+bool TransportBar::aramPaneDriverCellVisible() const {
+  return aramPane_ != nullptr && aramPane_->driverCellVisible();
+}
+// The pane's own width and the width its contents need, so a check can see whether the ribbon clipped it. A
+// clipped label still holds its full text, so the readout string alone cannot prove the pane fits.
+int TransportBar::aramPaneWidth() const { return aramPane_ == nullptr ? 0 : aramPane_->ownWidth(); }
+int TransportBar::aramPaneNaturalWidth() const {
+  return aramPane_ == nullptr ? 0 : aramPane_->naturalWidth();
 }
 
 int TransportBar::movingChannelCount() const {
@@ -4949,19 +4991,21 @@ int TransportBar::soundingChannelCount() const {
 
 void MainWindow::refreshAramPane() {
   if (transport_ == nullptr) return;
-  // ONE COMPUTATION, in `aramFigures`. The pane and the Songs tab used to derive these independently and
-  // disagreed by an estimated driver share; the pane is now handed the same three numbers the panel shows,
-  // and `used` is their sum.
+  // ONE COMPUTATION, in `aramFigures`. The pane and the Songs tab read the SAME function — `refreshSongPanel`
+  // copies these figures into `SongFacts` rather than deriving them — so the two cannot disagree, and the four
+  // parts are the parts the pane draws.
   const AramFigures figures = aramFigures();
+  // THE CHIP LABEL COMES FROM THE DRIVER THE LIMIT CAME FROM. The budget and the chip label must agree with
+  // each other and with the driver, and `driverChipLabel` is the registry's single authority for the chip
+  // name — so both are taken from the one driver `aramFigures` used, never resolved a second time.
   const akseq::config::MusicSystemDriver& driver = runningDriver();
-  // THE CHIP LABEL COMES FROM THE DRIVER, NOT FROM ITS STATUS. This read
-  // `driver.status == Current ? "PSX" : driver.id`, which labelled EVERY current driver a PlayStation --
-  // so an FF5 song showed "ARAM PSX" beside a Super Famicom budget. The user caught it:
-  // "these y is the ram budget 512KB? Am I missing something?" The budget and the chip label must agree
-  // with each other and with the driver, and `driverChipLabel` is the registry's single authority for the
-  // chip name (it distinguishes PSX from SNES/SFC by the memory model).
   const QString chip = QString::fromLatin1(akseq::config::driverChipLabel(driver));
-  transport_->setAramUsage(figures.used, figures.limit, figures.bank, figures.opcodes, figures.echo, chip);
+  transport_->setAramUsage(figures.used, figures.limit, figures.samples, figures.opcodes,
+                           figures.driverRuntime, figures.echo, chip);
+  // THE LIBRARY TOTAL AND WHAT THE SAMPLE FIGURE IS MADE OF go to the pane's hint, so the two figures are
+  // labelled apart on the surface the user asked about rather than one number pretending to be the other.
+  transport_->setAramSampleDetail(figures.libraryBytes, figures.songArticulations, figures.bankArticulations,
+                                  figures.unmappedPrograms);
 }
 
 void MainWindow::resetReverbPlaybackState() {
@@ -5499,6 +5543,11 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
       // that printed its own key; listing them here is what keeps a future edit from quietly turning any of
       // them back into English in one locale only.
       "aram.breakdown",      "aram.title",         "window.minimize",     "window.close",
+      // THE ARAM BREAKDOWN'S OWN HINTS. `aram.driver.hint` names the estimated share the pane now draws as a
+      // fourth cell, and `aram.used.hint` names the sum's parts on the readout — the two strings a reader needs
+      // to reconcile the columns with the total. Listed here for the same reason as every other key: a catalog
+      // entry proves the catalog is consistent, while this proves a call site REACHES it.
+      "aram.driver.hint",    "aram.used.hint",     "aram.samples.hint",
       "pane.file",           "pane.file.hint",     "io.filter.midi",      "io.title.exportWav",
       "io.filter.allFiles",  "map.unnamedInstrument",
       "status.rom.unreadable", "status.rom.loaded", "status.summary",     "status.songlist",
@@ -8547,26 +8596,59 @@ std::vector<std::string> MainWindow::snesImportReport() const {
 
   // ---- THE ARAM FIGURES THE PANES PRINT, so the budget can be checked from a script -------------------
   //
-  // The user's challenge was that a Super Famicom song showed a memory count that cannot be right for the
-  // hardware, and the pane printed it with no way to see which numbers were behind it or which driver the
-  // limit came from. Both are here now: the same `aramFigures()` call the pane and the Songs tab use, and
-  // the driver whose budget was taken -- so "used" being the sum of its own parts, and the limit belonging
-  // to the right machine, are readable rather than inferred.
+  // The user's report is about SCOPE: *"The song's sequence data, and the amount of RAM used for the samples
+  // used in that song only. That being said samples may swap in and out at any time based on what the musician
+  // uses from the master sound library, the usage should be re-evaluated if that's the case"*, against
+  // *"the total RAM should be what the current driver's hardware supports, which is FF7, which is PSX, which is
+  // 512K"*. So both readings of the sample number are printed and labelled: `songSamples` is what this song
+  // uses, `bankTotal` is what the loaded bank holds (the imported library), and the articulation counts say
+  // which is which. `used` is the sum of its OWN PARTS, so a reader never has to add anything up.
   {
     const AramFigures fig = aramFigures();
+    // THE CURRENT OUTPUT DRIVER, whose maximum the limit is — see `aramFigures`. The id and chip are read from
+    // the same driver, so the report cannot name one machine and quote another's memory.
     const akseq::config::MusicSystemDriver& budget = runningDriver();
     // The registry's id and chip label are `string_view`s, so they are materialised before `snprintf` --
     // `%s` on a view is a wrong-argument warning here, and warnings are the bar.
     const std::string budgetId(budget.id);
     const std::string chip(akseq::config::driverChipLabel(budget));
+    std::string bankLabel("none");
+    if (const auto bank = playback_.bank(); bank != nullptr && !bank->empty()) {
+      bankLabel = playback_.bankName();
+    }
     std::snprintf(buf, sizeof(buf),
-                  "snes-aram: %lld KiB used of %lld KiB limit (bank %lld + opcodes %lld + echo %lld); "
-                  "limit from the OUTPUT driver '%s' (%s), %d channel(s), %d track(s); this song's import "
-                  "driver is '%s'",
-                  (fig.used + 512) / 1024, (fig.limit + 512) / 1024, (fig.bank + 512) / 1024,
-                  (fig.opcodes + 512) / 1024, (fig.echo + 512) / 1024, budgetId.c_str(), chip.c_str(),
-                  budget.budget.channels, budget.budget.maxTracks, driverId_.c_str());
+                  "snes-aram: %lld KiB used of %lld KiB limit (songSamples %lld + opcodes %lld + driver %lld "
+                  "+ echo %lld); limit from '%s' (%s), %d channel(s), %d track(s); session driver '%s', song "
+                  "driver '%s'",
+                  (fig.used + 512) / 1024, (fig.limit + 512) / 1024, (fig.samples + 512) / 1024,
+                  (fig.opcodes + 512) / 1024, (fig.driverRuntime + 512) / 1024, (fig.echo + 512) / 1024,
+                  budgetId.c_str(), chip.c_str(), budget.budget.channels, budget.budget.maxTracks,
+                  currentDriverId_.c_str(), driverId_.c_str());
     out.push_back(buf);
+    // THE SAMPLE TERM IN FULL, because this is the figure the user's rule is about and a single KiB number
+    // cannot show whether it is the song's set or the library's: the bank's total, the whole bank's articulation
+    // count against the articulations this song actually selects, how many programs the sequence changes to,
+    // and how many of those select no sample (percussion and noise voices, charged nothing rather than invented).
+    std::snprintf(buf, sizeof(buf),
+                  "snes-aram samples: '%s' holds %zu byte(s) / %d articulation(s); this song uses %zu byte(s) "
+                  "across %d articulation(s) from %d program(s), %d of which select no sample",
+                  bankLabel.c_str(), static_cast<std::size_t>(fig.libraryBytes), fig.bankArticulations,
+                  static_cast<std::size_t>(fig.samples), fig.songArticulations, fig.programs,
+                  fig.unmappedPrograms);
+    out.push_back(buf);
+    // WHAT THE PANE ITSELF PRINTS, read back out of the widget rather than recomputed — the user's report was
+    // about the thing on screen, and a script that only checks the arithmetic cannot tell whether the pane
+    // drew it. The cell count is here because the pane drops its (estimated) driver cell when the window is too
+    // narrow to hold four, and "the four cells are on screen" must be checkable, not assumed.
+    if (transport_ != nullptr) {
+      const QString ref = transport_->aramPaneReadout();
+      std::snprintf(buf, sizeof(buf),
+                    "snes-aram pane: '%s', driver cell %s, width %d px of %d px natural (window %d)",
+                    ref.isEmpty() ? "(empty)" : ref.toUtf8().constData(),
+                    transport_->aramPaneDriverCellVisible() ? "shown" : "hidden",
+                    transport_->aramPaneWidth(), transport_->aramPaneNaturalWidth(), this->width());
+      out.push_back(buf);
+    }
   }
   // WHAT THE SEQUENCE ACTUALLY ASKS EACH TRACK FOR, first ProgramChange per track. With the FF4 bank
   // loaded these MUST be FF4 sample ids: `InstrumentMapper::programFor` emits a sample id only when
@@ -10507,42 +10589,174 @@ void MainWindow::layoutPlayheadOverlay() {
 // ---------------------------------------------------------------------------------------------
 // The ARAM figures, computed once
 // ---------------------------------------------------------------------------------------------
-// THE LIMIT IS THE OUTPUT DRIVER'S, WHICH IS THE HARDWARE ACTUALLY PLAYING THE SONG.
+// THE LIMIT IS THE CURRENT OUTPUT DRIVER'S MAXIMUM. That is what this number IS: not where the music came
+// from, not the machine that first held the samples — the memory of the driver that is PLAYING the song.
 //
-// This went one round too far and the user caught it: *"that modal should be showing the memory usage for
-// the output driver that's currently being used, and that's FF7, so that should be whatever/512K. At some
-// point you changed that and now FF4's and FF7's memory does not display correctly."*
+// THE USER'S RULE, 2026-10-13, after a round of mine took the source driver's budget instead: *"The purpose of
+// the ARAM output is to show the maximum of the current driver. Because FF7 is the only current OUTPUT driver,
+// 512K must be used. In the future when we have SNES output drivers, THEN we will use 64K."* So `runningDriver()`
+// — the driver the Song Info pane names and whose Change modal sets it — is the ONLY authority here, and the
+// day a Super Famicom driver becomes `Current` this pane will read 64K because `runningDriver()` will say so.
+// It is not a switch to add now.
 //
-// The detour was mine. An earlier report — "this is a super famicom/nintendo game soundtrack and this isn't
-// a WAVETABLE chip but a SAMPLE chip, why would that memory count be accurate?" — was about the USED figure,
-// and that figure WAS wrong: `Playback::load` had no image on the FF5 route, so `AkaoBank::find` found
-// nothing, the bank counted 0 and the pane printed sequence+echo as though it were the total. THAT was the
-// defect, and it is fixed by loading the flattened image (see the FF5 open path). Reading the complaint as
-// "the limit must come from the song's origin" was a second, wrong fix layered on top of a right one: it
-// made the pane describe where the music CAME FROM instead of what is PLAYING it, so an FF4 or FF7 session
-// showed a budget belonging to hardware that was not making the sound.
+// This is the same rule the user gave a round earlier and I broke: *"that modal should be showing the memory
+// usage for the output driver that's currently being used, and that's FF7, so that should be whatever/512K. At
+// some point you changed that and now FF4's and FF7's memory does not display correctly."* An earlier report —
+// "this is a super famicom/nintendo game soundtrack and this isn't a WAVETABLE chip but a SAMPLE chip, why
+// would that memory count be accurate?" — was about the USED figure, and that figure WAS wrong: `Playback::load`
+// had no image on the FF5 route, so `AkaoBank::find` found nothing, the bank counted 0 and the pane printed
+// sequence+echo as though it were the total. THAT was the defect, and it is fixed by loading the flattened image
+// (see the FF5 open path). Reading the complaint as "the limit must come from the song's origin" was a second,
+// wrong fix layered on top of a right one: it made the pane describe where the music CAME FROM instead of what is
+// PLAYING it, so an FF4 or FF7 session showed a budget belonging to hardware that was not making the sound.
 //
-// THE RULE, restored: this pane answers "how much of the OUTPUT driver's memory is this song using", so its
-// limit is `runningDriver()` — the driver the Song Info pane names and whose Change modal sets it. The
-// song's origin is real information but it belongs beside the song, not in a meter about the mix.
+// ⚠ THE 2026-10-13 REPORT IS ABOUT SCOPE, AND THE USER HAS SINCE STATED THE SCOPE PRECISELY — IT IS THE LOADED
+// SONG, NOT THE LIBRARY. *"your purpose was to ensure that the usage in the ARAM pane only showed what the
+// currently loaded song was using, NOT what the full sound library was using."* So the report is NOT a request
+// for the library's total and NOT a request to change which machine's maximum is quoted: the figure is the
+// loaded song's own cost, against the current output driver's maximum (512K today). FF7 is the near-miss that
+// made this confusing — it loads its whole bank for every song, so for FF7 "the song" and "the library" are the
+// same bytes, EXCEPT One Winged Angel, which overwrites part of its library for that song's choirs.
+//
+// ⚠ AND THAT MAKES THE FF5/FF6 WHOLE-LIBRARY BANK A TRAP FOR THIS METER. ff5 and ff6 now import the ENTIRE
+// game library into the bank (240 KiB / 413 KiB) because the importer must offer every sample — but a song does
+// not have all of that resident, and `playback_.bank()->samples.size()` would then report the LIBRARY as the
+// song's usage. Measured on the current tree: FF5 song 1 reads `243K / 512K` with `bank 231 KiB` when the set
+// that song actually loads is its ~15 slots. The bank row must therefore count the LOADED SONG's samples, and
+// where that number comes from is an OPEN DECISION recorded in docs/34 rather than guessed at here: the driver's
+// own per-song load data (FF5's slot table / FF6's per-song program map), a per-song bank kept beside the
+// library, or the sequence's referenced set (measured 10/15/34 on FF5 songs 0/1/2 — NOT the resident set, so it
+// would have to be labelled an approximation).
 MainWindow::AramFigures MainWindow::aramFigures() const {
   AramFigures figures;
-  if (playback_.bank() != nullptr && !playback_.bank()->empty()) {
-    figures.bank = static_cast<long long>(playback_.bank()->samples.size());
-  }
+  // 1. THE LIMIT IS THE CURRENT OUTPUT DRIVER'S MAXIMUM — see the block comment above.
+  const akseq::config::MusicSystemDriver& driver = runningDriver();
+  figures.outputDriverId = driver.id;
+  figures.limit = static_cast<long long>(driver.budget.aramBytes);
+  // 2. THE SAMPLES THE LOADED SONG USES, resolved live through the driver's own table.
+  aramFillSamples(figures);
+  // 3. THE SEQUENCE AND THE ECHO DELAY LINE, both measured.
   figures.opcodes = static_cast<long long>(seq_.size);
   figures.echo = static_cast<long long>(
       akseq::chip::spu::reverbBufferBytes(akseq::chip::spu::kReverbPresets[0]));
-  figures.limit = static_cast<long long>(runningDriver().budget.aramBytes);
-  // EXACTLY THE SUM OF THE PARTS THE PANE PRINTS. An estimated driver share used to be added here and not to
-  // the panel's figure, which is how the two came to disagree; the pane now prints these three and their sum.
-  figures.used = figures.bank + figures.opcodes + figures.echo;
+  // `driverRuntime` is zero until something measures it — an estimated member of the sum, not a number invented
+  // to fill a row, and zero is the honest value while nothing has measured it.
+  figures.driverRuntime = 0;
+  // 4. EXACTLY THE SUM OF THE PARTS THE PANE PRINTS — the song's own samples, not the library's.
+  figures.used = figures.samples + figures.opcodes + figures.driverRuntime + figures.echo;
   return figures;
 }
 
+// THE SAMPLES THE LOADED SONG USES. This is the half of the ARAM figure with the rule in it, and the rule is the
+// user's: *"the amount of RAM used for the samples used in that song only. That being said samples may swap in
+// and out at any time based on what the musician uses from the master sound library, the usage should be
+// re-evaluated if that's the case"*.
+//
+// LIVE, NOT REMEMBERED. Every program change in the sequence is resolved through
+// `AkaoBank::articulationForProgram` — the SAME call the Player uses to sound a note, so the meter cannot
+// disagree with the audio — on every recompute. Re-map a slot in the import modal and this changes, because
+// nothing here is cached and nothing is read from a frozen per-song table.
+//
+// FF7 IS THE EXCEPTION, AND IT IS THE USER'S OWN: *"FF7 loads all of its sound bank for every song except for
+// One Winged Angel where it overwrites some of its library for the one winged angel choirs"*. So for a PSF song
+// the song's samples ARE the bank's total, including the choir collection — do not shrink that reading. (The
+// One-Winged Angel override itself is the Player's, because it needs the song rather than the bank; the choir
+// samples are part of the bank's own collections, so they are counted here.)
+//
+// HOW AN ARTICULATION'S BYTES ARE MEASURED. The bank lays its samples out contiguously, so an articulation has
+// no length field: its extent is the gap from its `spuStart` to the NEXT distinct `spuStart` in the bank, and
+// the last one in a section runs to that section's end. Anything else would either invent a length or
+// double-count a shared sample — and shared samples are real, not hypothetical: ff5 appends a second
+// articulation for a slot whose tuning differs, and those copies share one `spuStart`, so they must be counted
+// once. Articulations with `spuStart == 0` have no sample assigned (percussion and noise voices land here) and
+// contribute zero rather than the whole section.
+void MainWindow::aramFillSamples(AramFigures& out) const {
+  const auto bank = playback_.bank();
+  if (bank == nullptr || bank->empty()) return;
+
+  // THE BANK'S OWN SECTION, WHICH IS THE PRIMARY COLLECTION'S — and `samples.size()` rather than the SUM over
+  // `collections`, which was the first thing I wrote here and was WRONG in a way only a measurement showed:
+  // an FF7 image holds TWO collections (the 472 KiB primary and the One-Winged Angel choir), and summing them
+  // reported 717 KiB as `101 The Prelude`'s footprint when that song loads only the primary. Measured:
+  // `songSamplesKiB=717 libraryKiB=717` against docs/17's recorded `487K / 512K (95%)` for the same song.
+  // The choir collection is not additive — the user's words are that One-Winged Angel *"overwrites some of its
+  // library"* for the choirs, so the resident footprint of that song is of the same order as the primary's,
+  // not primary-plus-choir. A single-section import bank (FF5/FF6) is unaffected: there the two are equal.
+  out.libraryBytes = static_cast<long long>(bank->samples.size());
+  if (out.libraryBytes == 0) out.libraryBytes = static_cast<long long>(bank->sampleSize);
+  out.bankArticulations = static_cast<int>(bank->articulationCount());
+
+  if (driverId_ == "ff7") {
+    out.samples = out.libraryBytes;
+    out.songArticulations = out.bankArticulations;
+    return;
+  }
+
+  const std::size_t count = bank->articulations.size();
+  if (count == 0) return;
+
+  // EVERY PROGRAM THE SEQUENCE CHANGES TO. All of them, in every track — a song may change program mid-piece,
+  // which is exactly the "samples may swap in and out" the rule names.
+  std::vector<std::int32_t> programs;
+  for (const auto& track : seq_.tracks) {
+    for (const auto& event : track.events) {
+      if (event.opcode != 0xA1) continue;
+      programs.push_back(static_cast<std::int32_t>(event.raw[0]));
+    }
+  }
+  std::sort(programs.begin(), programs.end());
+  programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+  out.programs = static_cast<int>(programs.size());
+
+  // THE SAMPLES THIS SONG USES, KEYED BY (SECTION, ADDRESS) RATHER THAN BY ARTICULATION INDEX. Both keys are
+  // needed and both are measured facts, not caution:
+  //   * two articulations can share one `spuStart` — ff5 appends a copy for a slot whose tuning differs, and
+  //     those copies are one sample's bytes — so keying by index would count the same bytes twice;
+  //   * the FF7 image's two collections OVERLAP in SPU RAM (`akao_bank.cpp`: `0x1010..0x76FA0` against
+  //     `0x38560..0x75A40`, "whichever is written last owns the bytes"), so an extent must never run from a
+  //     primary address to a choir address — that is not a gap in one section, it is two sections sharing one.
+  struct UsedSample {
+    const akseq::play::AkaoSampleCollection* collection = nullptr;
+    std::uint32_t start = 0;
+  };
+  std::vector<UsedSample> usedSamples;
+  for (const std::int32_t program : programs) {
+    const std::size_t art = bank->articulationForProgram(program);
+    if (art >= count || bank->articulations[art].spuStart == 0) {
+      // PERCUSSION AND NOISE VOICES LAND HERE, and they are counted rather than charged for: a voice with no
+      // sample of its own occupies no sample RAM, and inventing bytes for it would be the lie this meter is
+      // supposed not to tell.
+      ++out.unmappedPrograms;
+      continue;
+    }
+    const auto* collection = bank->collectionForArticulation(art);
+    const std::uint32_t start = bank->articulations[art].spuStart;
+    const bool seen = std::any_of(usedSamples.begin(), usedSamples.end(), [&](const UsedSample& s) {
+      return s.collection == collection && s.start == start;
+    });
+    if (!seen) usedSamples.push_back(UsedSample{collection, start});
+  }
+  out.songArticulations = static_cast<int>(usedSamples.size());
+
+  for (const UsedSample& used : usedSamples) {
+    // THE EXTENT IS THE GAP TO THE NEXT DISTINCT SAMPLE ADDRESS IN THE SAME SECTION, or the section's own end
+    // for the last one — the bank lays samples out contiguously, so there is no length field to read.
+    std::uint32_t end = bank->spuDest + static_cast<std::uint32_t>(bank->sampleSize);
+    if (used.collection != nullptr) end = used.collection->spuDest + used.collection->sampleSize;
+    std::uint32_t next = end;
+    for (std::size_t j = 0; j < count; ++j) {
+      if (bank->collectionForArticulation(j) != used.collection) continue;
+      const std::uint32_t other = bank->articulations[j].spuStart;
+      if (other > used.start && other < next) next = other;
+    }
+    if (next > used.start) out.samples += static_cast<long long>(next) - static_cast<long long>(used.start);
+  }
+}
+
 // THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with: the OUTPUT driver, the one
-// making the sound, which is what every meter about the mix must describe. The Song Info pane names it and
-// its own Change modal sets it, so `currentDriverId_` is asked first.
+// making the sound, which is what every meter about the mix must describe — INCLUDING the ARAM limit, which is
+// the maximum of THIS driver and nothing else (see the block comment above `aramFigures`). The Song Info pane
+// names it and its own Change modal sets it, so `currentDriverId_` is asked first.
 const akseq::config::MusicSystemDriver& MainWindow::runningDriver() const {
   // THE SESSION'S CHOICE FIRST, because the Song Info pane names it and its own Change modal sets it. The
   // status is CHECKED rather than trusted: `currentDriverId_` can only be set to a playable driver today,

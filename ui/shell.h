@@ -42,6 +42,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <string>
 #include <utility>
 
 class QLabel;
@@ -116,8 +117,22 @@ class TransportBar : public QWidget {
   // exactly how a stale feed looks, so both are reported.
   [[nodiscard]] int movingChannelCount() const;
   // The ARAM budget, forwarded to the pane. MainWindow computes it because it owns the sequence and the bank.
-  void setAramUsage(long long usedBytes, long long limitBytes, long long bankBytes, long long opcodeBytes,
-                     long long echoBytes, const QString& driverName);
+  // `driverRuntimeBytes` is the estimated share and `echoBytes` the reverb delay line; the pane prints all four
+  // parts, so the sum it shows is the sum of what it draws.
+  void setAramUsage(long long usedBytes, long long limitBytes, long long samplesBytes, long long opcodeBytes,
+                    long long driverRuntimeBytes, long long echoBytes, const QString& driverName);
+  // WHAT THE SAMPLE FIGURE IS MADE OF — the loaded bank's total, the song's articulations, the bank's, and the
+  // programs that select no sample — for the pane's samples hint. The pane's number is the SONG's samples.
+  void setAramSampleDetail(long long libraryBytes, int songArticulations, int bankArticulations,
+                           int unmappedPrograms);
+  // WHAT THE PANE PRINTED AND WHETHER ITS FOURTH CELL IS ON SCREEN, for `--report`. Read from the widget, so a
+  // check can see the drawn result rather than re-deriving the arithmetic the pane was handed.
+  [[nodiscard]] QString aramPaneReadout() const;
+  [[nodiscard]] bool aramPaneDriverCellVisible() const;
+  // The pane's width and the width its contents need. A clipped pane still reports its full readout text, so
+  // "does the ribbon fit" is a question only these two numbers can answer.
+  [[nodiscard]] int aramPaneWidth() const;
+  [[nodiscard]] int aramPaneNaturalWidth() const;
   // How many of the 24 channels are lit. Exposed so --report can show it without indChild, which needs a
   // Q_OBJECT the strip does not have.
   [[nodiscard]] int soundingChannelCount() const;
@@ -735,30 +750,61 @@ class MainWindow : public QMainWindow {
   // The audio RAM budget, from the sequence's own size and the parsed bank.
   void refreshAramPane();
   void resetReverbPlaybackState();
-  // ONE SET OF ARAM FIGURES, COMPUTED ONCE. Both the transport's pane and the Songs tab's `SongFacts` used to
-  // derive these independently — the pane added an estimated driver share that the panel never set, so the same
-  // song read "116K" in one place and "113K" in the other while the code claimed they could not disagree.
+  // THE LIMIT IS THE CURRENT OUTPUT DRIVER'S MAXIMUM, AND THE USED FIGURE IS THE LOADED SONG'S OWN COST.
   //
-  // THE LIMIT IS THE RUNNING DRIVER'S, NOT THE SONG'S ORIGIN'S. A ROM import stamps `driverId_` with "ff4" for
-  // provenance, but ff4/ff5/ff6 are `Future` in the driver registry: this build plays everything through the
-  // PlayStation SPU model, so the running budget is ff7's 512 KiB. The user's own rule: "because the driver is
-  // in FF7 mode, shouldn't the total ARAM be 512 and not 64? 64 should be the limit only when the driver is in
-  // FF4 5 and 6 mode right? (which we haven't actually set up yet)". See `aramFigures` in shell.cpp for the
-  // full account, including why `used` is exactly the sum of the parts the pane prints.
+  // The user's rule, 2026-10-13: *"the total RAM should be what the current driver's hardware supports, which
+  // is FF7, which is PSX, which is 512K"*, and *"The song's sequence data, and the amount of RAM used for the
+  // samples used in that song only. That being said samples may swap in and out at any time based on what the
+  // musician uses from the master sound library, the usage should be re-evaluated if that's the case"*.
+  //
+  // So: `limit` is `runningDriver().budget.aramBytes` and nothing else — the day a Super Famicom driver is
+  // `Current`, this reads 64 KiB because that function says so. `samples` is the LOADED SONG's sample bytes,
+  // resolved live through `AkaoBank::articulationForProgram` — the same table the player sounds notes with —
+  // so re-mapping a slot in the import modal moves this number. `libraryBytes` is the whole bank's section
+  // bytes, kept BESIDE it rather than instead of it, and the two are labelled apart on screen.
+  //
+  // FF7 IS THE CASE THAT SHOWS WHY "SONG" AND "BANK" USUALLY COINCIDE: the user's words are that "FF7 loads all
+  // of its sound bank for every song except for One Winged Angel where it overwrites some of its library for
+  // the choirs", so for a PSF song the samples-used figure IS the bank's total.
   struct AramFigures {
     long long used = 0;
     long long limit = 0;
-    long long bank = 0;
+    // THE LOADED SONG'S OWN SAMPLES — the row the pane and the card print.
+    long long samples = 0;
+    // THE WHOLE LOADED BANK'S SAMPLE BYTES, for the labelled second figure: for an FF5/FF6 import this is the
+    // game's imported library, and for a PSF song it equals `samples`.
+    long long libraryBytes = 0;
     long long opcodes = 0;
     long long echo = 0;
+    // An ESTIMATE of the driver's own resident footprint, zero when nothing measured it — never a number
+    // invented to make a breakdown look complete. It is a member of the sum, so the pane's parts add up.
+    long long driverRuntime = 0;
+    // The OUTPUT driver whose maximum `limit` is, and whose chip the pane's label names. Carried so the label
+    // cannot be taken from a second, differently-resolved driver and describe a different machine from the
+    // number beside it.
+    std::string outputDriverId;
+    // WHAT THE SAMPLE FIGURE IS MADE OF, so the report can show which quantity it is rather than a bare number:
+    // the distinct articulations the song's programs select, the bank's own articulation count, how many
+    // distinct programs the sequence changes to, and how many of those select nothing (percussion and noise
+    // voices legitimately select no sample, and they contribute zero rather than an invented byte count).
+    int songArticulations = 0;
+    int bankArticulations = 0;
+    int programs = 0;
+    int unmappedPrograms = 0;
   };
   [[nodiscard]] AramFigures aramFigures() const;
+  // THE SAMPLE HALF OF THE FIGURES, filled from the bank and the sequence as they are RIGHT NOW. Separate
+  // because it is the half with the rule in it (see `AramFigures`), and because `aramFigures()` must stay a
+  // small, obvious function: this is called on every refresh, so a re-map in the import modal is reflected
+  // without anything being remembered between frames.
+  void aramFillSamples(AramFigures& out) const;
   // THE DRIVER THAT IS RUNNING, as opposed to the one the song is labelled with. Only a `DriverStatus::Current`
   // driver is implemented and playing (see `config/driver.h`); a `Future` row — a ROM import's "ff4", or an id
-  // from an old settings file — describes hardware this build does not run, so every BUDGET the panes show comes
-  // from here instead. It exists as one function because reading the budgets off `driverId_` in one place and off
-  // the running driver in another is exactly how an FF4 import came to show a SNES voice count beside a
-  // PlayStation ARAM total.
+  // from an old settings file — describes hardware this build does not run, so every BUDGET the panes show
+  // comes from here, including the ARAM maximum.
+  // It exists as one function because reading the budgets off `driverId_` in one place and off the running
+  // driver in another is exactly how an FF4 import came to show a SNES voice count beside a PlayStation ARAM
+  // total.
   [[nodiscard]] const akseq::config::MusicSystemDriver& runningDriver() const;
   // THE SONG INFO PANE'S "Current Driver System" CHANGE BUTTON: build the modal, and if it is accepted put
   // the chosen driver in force. The pane asks and this writes, the same split every other pane action uses.

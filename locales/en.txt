@@ -759,8 +759,10 @@ aram.breakdown = samples {samples}   opcodes {opcodes}   echo {echo}
 #. The three-part budget line under the ARAM meter. Values are sizes such as 471K.
 aram.title = ARAM  {driver}
 #. Pane title; {driver} is the driver name (ff7, ff4). ARAM is hardware, not a translatable word.
-aram.samples.hint = Samples: {samples}
+aram.samples.hint = Samples used by this song: {samples} ({articulations} articulation(s)); the loaded bank holds {library} ({bankArticulations} articulation(s)); {unmapped} program(s) select no sample
 aram.opcodes.hint = Opcodes: {opcodes}
+aram.driver.hint = Driver runtime (estimated): {driver}
+aram.used.hint = Used: {used} of {limit} — samples + opcodes + driver runtime + echo
 aram.echo.hint = Echo: {echo}
 aram.reverb.hint = Reverb: {reverb}
 

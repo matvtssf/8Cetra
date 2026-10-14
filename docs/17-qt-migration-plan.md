@@ -2604,6 +2604,19 @@ FF4 import, FF7 bank (mapped)      ARAM PSX  483K / 512K (94%)   472K + 2K + 10K
 All three say PSX because all three are played by this build's PlayStation driver, which is the user's own
 point; and the breakdown sums to the total in each (§17.9.… the "three numbers and a guess" fix).
 
+> **⚠ Re-measured 2026-10-13 — the rule in this section STANDS, and a round that changed it was reverted.**
+> This section is right: the ARAM limit is the CURRENT OUTPUT driver's maximum, and the label comes from
+> `config::driverChipLabel()` of the very driver the limit came from, so the two cannot disagree. A later
+> round of mine moved the limit to the song's SOURCE driver (64 KiB for an FF5/FF6 import) and showed the
+> whole imported library as the used figure; **the user rejected both** — *"The purpose of the ARAM output is
+> to show the maximum of the current driver. Because FF7 is the only current OUTPUT driver, 512K must be
+> used. In the future when we have SNES output drivers, THEN we will use 64K."* — and the used figure is the
+> loaded song's own working set. So the three rows below are still the three rows, and the FF4 row still says
+> PSX 512K. Measured on `build-ui\ui\akseq-qt.exe`: FF5 `A Presentiment` reads `ARAM PSX 93K / 512K (18%)`,
+> FF6 `316 The Prelude` reads `ARAM PSX 44K / 512K (9%)`. The full account, the measurements and the rejected
+> rule are in docs/34 ("The ARAM readout: the LOADED SONG's working set, against the OUTPUT driver's
+> maximum").
+
 **2. THE SAMPLE PANE'S LOOP END WAS ACTUALLY ITS LOOP START, AND THAT WAS MY MISS.** I found it in the
 previous round and reported it instead of fixing it, because another writer was mid-flight in `ui/` and I
 read "avoid interrupting" as "touch nothing in the interface". That was too broad: `sample_view_pane.cpp`

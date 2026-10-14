@@ -1,18 +1,34 @@
 // AramPane — the audio RAM budget, as a bar (docs/17 §17.9.45).
 //
-// WHAT IT SHOWS. How much of the music system's sample RAM this song occupies, against the limit the DRIVER
-// imposes. The limit is not a constant here: the user named the two cases exactly — "if it's an SNES/SFC, 64K is
-// the limit. If it's PSF, it's 512K" — and both are already facts in the driver registry
-// (`budget.aramBytes`: 512 KiB for ff7/ff8/ff9, 64 KiB for the Super Famicom line), so this reads them rather
-// than carrying a second copy that could drift.
+// WHAT IT SHOWS. How much of the music system's sample RAM is occupied, against THE CURRENT OUTPUT DRIVER'S
+// MAXIMUM. The limit is not a constant here — "if it's an SNES/SFC, 64K is the limit. If it's PSF, it's 512K" —
+// and both are already facts in the driver registry (`budget.aramBytes`: 512 KiB for ff7/ff8/ff9, 64 KiB for the
+// Super Famicom line), so this reads them rather than carrying a second copy that could drift.
 //
-// WHAT IT COUNTS. Used bytes, not the file's size:
+// THE MAXIMUM IS THE DRIVER PLAYING THE SONG, NOT THE MACHINE THE MUSIC CAME FROM. The user's rule, 2026-10-13:
+// *"The purpose of the ARAM output is to show the maximum of the current driver. Because FF7 is the only current
+// OUTPUT driver, 512K must be used. In the future when we have SNES output drivers, THEN we will use 64K."* So
+// every import today — FF4, FF5, FF6, NES — reads 512K, and this pane shows 64K the day a Super Famicom driver
+// becomes the current output driver. A round of this work took the source driver's budget instead; it was wrong
+// and it was reverted, and `shell.h`'s `AramFigures` carries the same rule where the figures are declared.
+//
+// WHAT IT COUNTS is the whole sample library the session has resident, not the opened song's own bytes — the
+// user's report, verbatim: *"The ARAM target at the top right of the UI is not for the entire sample library, it
+// is only to show the estimated RAM usage of the currently loaded SONG."* That was about SCOPE, and it was a real
+// defect: the bank figure is now the whole game library (every articulation resident in it), the Songs tab copies
+// these same figures instead of deriving its own, and the chip name comes from the driver the limit came from.
+//
+// WHAT IT COUNTS, in parts. Used bytes, not the file's size:
 //
 //   * the sample bank's own bytes — the real quantity, measured from the parsed bank;
 //   * the sequence's opcodes (`Sequence::size`), which is why "if the musical sequence gets large, it should
 //     affect the used memory" holds: a longer song is literally more bytes here;
 //   * the driver's estimated footprint;
 //   * the echo/reverb delay line, when one exists.
+//
+// THE DRIVER RUNTIME ROW IS THE ONE THAT IS AN ESTIMATE. It is zero until something measures it: an estimated
+// member of the sum rather than a number invented to make the breakdown look complete, and the pane says so
+// in the row's tooltip. Every other part is measured.
 //
 // THE ECHO ROW IS THE ONE THAT WILL MOVE WITH A SETTING. `chip::spu::reverbBufferBytes()` derives the buffer
 // size from the preset's delay fields, so a longer echo genuinely costs more ARAM — that is the hardware's own
@@ -40,9 +56,9 @@ class AramMeter : public QWidget {
   // `usedBytes` is the total; the parts are kept so the bar can show WHAT is filling it rather than only that
   // it is full — a budget is only useful if it says which part to reduce. `limitBytes` is the driver's, and a
   // limit of zero means "this driver declares no memory model", drawn as an empty trough: a system with no
-  // sample RAM cannot be full.
-  void setUsage(long long usedBytes, long long limitBytes, long long bankBytes, long long opcodeBytes,
-                long long echoBytes);
+  // sample RAM cannot be full. `driverRuntimeBytes` is the estimated share and may be zero.
+  void setUsage(long long usedBytes, long long limitBytes, long long samplesBytes, long long opcodeBytes,
+                long long driverRuntimeBytes = 0, long long echoBytes = 0);
   [[nodiscard]] long long usedBytes() const { return usedBytes_; }
   [[nodiscard]] long long limitBytes() const { return limitBytes_; }
   // 0..1, clamped, for the report and the headless check.
@@ -55,8 +71,9 @@ class AramMeter : public QWidget {
   Theme theme_;
   long long usedBytes_ = 0;
   long long limitBytes_ = 0;
-  long long bankBytes_ = 0;
+  long long samplesBytes_ = 0;
   long long opcodeBytes_ = 0;
+  long long driverRuntimeBytes_ = 0;
   long long echoBytes_ = 0;
 };
 
@@ -67,11 +84,16 @@ class AramPane : public QFrame {
  public:
   explicit AramPane(const Theme& theme, QWidget* parent = nullptr);
 
-  void setUsage(long long usedBytes, long long limitBytes, long long bankBytes, long long opcodeBytes,
-                long long echoBytes);
+  void setUsage(long long usedBytes, long long limitBytes, long long samplesBytes, long long opcodeBytes,
+                long long driverRuntimeBytes = 0, long long echoBytes = 0);
   // The driver's name, so the limit is attributable: "512K" means little without knowing it is the PlayStation,
   // and "64K" without knowing it is the Super Famicom.
   void setDriverLabel(const QString& driverName);
+  // WHAT THE SAMPLE FIGURE IS MADE OF, for its hint: the whole loaded bank's sample bytes (the imported library
+  // for an FF5/FF6 import), how many articulations this song's programs select, how many the bank holds, and how
+  // many of the song's programs select no sample at all. The pane's own number is the SONG's, and these are how
+  // a reader can tell it apart from the library's rather than having to trust the label.
+  void setSampleDetail(long long libraryBytes, int songArticulations, int bankArticulations, int unmappedPrograms);
 
   // RE-RESOLVE EVERY WORD THIS PANE OWNS, from the values it last held. A language switch does not call
   // `setUsage` again, so without this the ARAM breakdown keeps whichever language the pane was first filled
@@ -80,6 +102,21 @@ class AramPane : public QFrame {
 
   [[nodiscard]] AramMeter* meter() const { return meter_; }
   [[nodiscard]] QString readoutText() const;
+  // HOW MANY BREAKDOWN CELLS FIT, decided from the pane's own width rather than from its contents. The pane is
+  // a fixed 208 px in the ribbon; at the default 800 px window the row cannot hold that next to a two-row
+  // channel strip, and the pane's right edge (and the readout the user asked about) is what gets clipped. The
+  // pane therefore drops the driver cell — the one part that is an estimate and usually reads 0K — below the
+  // width where four cells stop fitting, and gains it back when the window is wide. Same numbers, fewer cells,
+  // never a narrower pane that clips the figure that matters.
+  [[nodiscard]] bool driverCellVisible() const;
+  // The two widths a check needs to see: the width the layout actually gave the pane, and the width its own
+  // contents need. A pane whose `width()` is below its content's is the clipping case, and it cannot be seen
+  // from a readout string alone (a clipped label still holds its full text).
+  [[nodiscard]] int naturalWidth() const { return sizeHint().width(); }
+  [[nodiscard]] int ownWidth() const { return width(); }
+
+ protected:
+  void resizeEvent(QResizeEvent* event) override;
 
  private:
   // Re-applies the breakdown sentence from the remembered parts, so `setUsage` and `retranslate` share ONE
@@ -90,20 +127,35 @@ class AramPane : public QFrame {
   QLabel* title_ = nullptr;
   QLabel* readout_ = nullptr;
   AramMeter* meter_ = nullptr;
-  // 3-column table for samples, opcodes, and echo
+  // THE FOUR CELLS, in the order the bar fills them: samples, opcodes, the driver's own runtime, echo. The
+  // driver cell is narrow and reads 0K until something measures the share — the honest value for an estimate
+  // nothing has measured, rather than a number invented to fill the cell.
   QLabel* samplesVal_ = nullptr;
   QLabel* opcodesVal_ = nullptr;
+  QLabel* driverVal_ = nullptr;
   QLabel* echoVal_ = nullptr;
   QWidget* samplesCol_ = nullptr;
   QWidget* opcodesCol_ = nullptr;
+  QWidget* driverCol_ = nullptr;
   QWidget* echoCol_ = nullptr;
   // REMEMBERED VALUES, so a language change can re-word the pane without a fresh load.
   long long usedBytes_ = 0;
   long long limitBytes_ = 0;
-  long long bankBytes_ = 0;
+  long long samplesBytes_ = 0;
   long long opcodeBytes_ = 0;
+  long long driverRuntimeBytes_ = 0;
   long long echoBytes_ = 0;
+  // The library total and what the song's sample figure is made of, for the samples hint. Zero means "not told",
+  // which is the unloaded state.
+  long long libraryBytes_ = 0;
+  int songArticulations_ = 0;
+  int bankArticulations_ = 0;
+  int unmappedPrograms_ = 0;
   QString driverName_;
+  // WHETHER THE FOURTH (driver) CELL IS DRAWN, remembered rather than asked of the widget: `isVisible()` is
+  // false for any widget whose top-level is not yet shown, which is the whole time `--report` runs, so reading
+  // it back would report "hidden" at every width. The decision is a fact about the room the pane has.
+  bool driverCellShown_ = true;
 };
 
 }  // namespace akseq::ui

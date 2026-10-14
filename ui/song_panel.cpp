@@ -378,12 +378,27 @@ void SongPanel::build() {
 
   // ---------------------------------------------------------------------------------------------
   // Card A: SPU Sample Memory (ARAM) (Left Column)
+  //
+  // WHOSE MEMORY THIS IS, in the user's words: *"the amount of RAM used for the samples used in that song only.
+  // That being said samples may swap in and out at any time based on what the musician uses from the master
+  // sound library, the usage should be re-evaluated if that's the case"*, and *"the total RAM should be what the
+  // current driver's hardware supports, which is FF7, which is PSX, which is 512K"*. So the card shows the
+  // LOADED SONG's working set — its own samples, resolved live through the driver's program map — against the
+  // CURRENT OUTPUT driver's maximum, with the imported library's total named beside it rather than shown as the
+  // number itself. The card reads the same `MainWindow::aramFigures()` the ribbon's pane reads, so the two
+  // surfaces cannot disagree.
   // ---------------------------------------------------------------------------------------------
   aramStatusBadge_ = new QLabel(contentWidget_);
   aramStatusBadge_->setObjectName(QStringLiteral("songBadgeGreen"));
   QWidget* aramBadgePtr = aramStatusBadge_;
   aramCard_ = createCardFrame(contentWidget_, QStringLiteral("SPU SAMPLE MEMORY (ARAM)"),
                               "song.section.memory", &aramBadgePtr);
+  // The heading's own hint: the badge next to it is the fit sentence, and "which memory" is the question a
+  // bare "WITHIN BUDGET" cannot answer.
+  aramCard_->setToolTip(QStringLiteral(
+      "The loaded song's working set — the samples this song uses, plus its sequence, the driver's own runtime "
+      "and the echo buffer — against the maximum of the driver the badge names. The imported library's total is "
+      "named under the cells."));
 
   auto* aramBody = new QWidget(aramCard_);
   auto* aramBodyLayout = new QVBoxLayout(aramBody);
@@ -397,6 +412,12 @@ void SongPanel::build() {
   auto* budgetLabel = new QLabel(QStringLiteral("Allocation Budget"), aramBody);
   budgetLabel->setObjectName(QStringLiteral("songRowLabel"));
   budgetRow->addWidget(budgetLabel);
+  // WHOSE BUDGET, filled on every refresh from the driver the figures came from. The row above the meter is
+  // the only place a reader can learn that the total belongs to the Super Famicom rather than to the
+  // PlayStation the Songs tab names as the session driver.
+  aramBudgetOwnerVal_ = new QLabel(aramBody);
+  aramBudgetOwnerVal_->setObjectName(QStringLiteral("songRowHint"));
+  budgetRow->addWidget(aramBudgetOwnerVal_);
   budgetRow->addStretch(1);
 
   aramBudgetVal_ = new QLabel(aramBody);
@@ -416,28 +437,54 @@ void SongPanel::build() {
   breakdownLayout->setContentsMargins(12, 10, 12, 10);
   breakdownLayout->setSpacing(8);
 
-  auto addBreakdownCell = [](QHBoxLayout* row, const QString& title, QLabel** valOut) {
+  auto addBreakdownCell = [](QHBoxLayout* row, const QString& title, const QString& hint, QLabel** valOut) {
     auto* cell = new QVBoxLayout();
     cell->setContentsMargins(0, 0, 0, 0);
     cell->setSpacing(2);
 
     auto* k = new QLabel(title);
     k->setObjectName(QStringLiteral("songBreakdownKey"));
+    if (!hint.isEmpty()) k->setToolTip(hint);
     cell->addWidget(k);
 
     auto* v = new QLabel(QStringLiteral("0 KiB"));
     v->setObjectName(QStringLiteral("songBreakdownVal"));
     v->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    // THE HINT GOES ON BOTH, because the value is what the pointer lands on and the label is what the eye
+    // reaches for. The four hints say which parts are measured and which is an estimate, which is the one thing
+    // a four-cell breakdown cannot show by itself.
+    if (!hint.isEmpty()) v->setToolTip(hint);
     cell->addWidget(v);
     *valOut = v;
 
     row->addLayout(cell, 1);
   };
 
-  addBreakdownCell(breakdownLayout, QStringLiteral("SAMPLE BANK"), &aramBankVal_);
-  addBreakdownCell(breakdownLayout, QStringLiteral("OPCODES"), &aramOpcodesVal_);
-  addBreakdownCell(breakdownLayout, QStringLiteral("DRIVER RUNTIME"), &aramDriverVal_);
-  addBreakdownCell(breakdownLayout, QStringLiteral("ECHO BUFFER"), &aramEchoVal_);
+  addBreakdownCell(breakdownLayout, QStringLiteral("SONG SAMPLES"),
+                   QStringLiteral("The samples THIS SONG uses, resolved through the driver's own program map "
+                                  "and summed to the end of the bank's layout — not the whole imported library, "
+                                  "and not the unused samples in the song. Re-evaluated on every refresh, so "
+                                  "re-mapping a slot moves it."),
+                   &aramBankVal_);
+  addBreakdownCell(breakdownLayout, QStringLiteral("OPCODES"),
+                   QStringLiteral("The sequence's own bytes (`Sequence::size`), so a longer song genuinely "
+                                  "occupies more of the budget. Measured."),
+                   &aramOpcodesVal_);
+  addBreakdownCell(breakdownLayout, QStringLiteral("DRIVER RUNTIME"),
+                   QStringLiteral("The driver's own resident footprint. This is an ESTIMATE and reads 0 KiB "
+                                  "until something measures it — not a number invented to fill the cell."),
+                   &aramDriverVal_);
+  addBreakdownCell(breakdownLayout, QStringLiteral("ECHO BUFFER"),
+                   QStringLiteral("The reverb delay line, derived from the preset's own delay fields. Zero "
+                                  "while reverb is not implemented."),
+                   &aramEchoVal_);
+
+  // ONE MORE SENTENCE UNDER THE CELLS, because four cells cannot say which machine's budget they are a
+  // fraction of. `refresh()` fills it with the driver the figures came from, so it cannot be typed out of date.
+  aramSourceVal_ = new QLabel(aramBody);
+  aramSourceVal_->setObjectName(QStringLiteral("songRowHint"));
+  aramSourceVal_->setWordWrap(true);
+  aramBodyLayout->addWidget(aramSourceVal_);
 
   aramBodyLayout->addWidget(breakdownFrame);
   aramCard_->layout()->addWidget(aramBody);
@@ -762,23 +809,26 @@ void SongPanel::refresh() {
     heroVersionBadge_->setText(QStringLiteral("AKAO %1")
                                    .arg(QString::fromLatin1(akseq::config::akaoVersionName(driver->akaoVersion))));
     heroVersionBadge_->show();
-  } else if (driverId == "ff4" || driverId == "ff5") {
-    // FF5 IS A SUPER FAMICOM DRIVER TOO. These two branches tested only for "ff4", so an FF5 song fell
-    // through to the PlayStation labels below and the Song Info pane told the user a Super Famicom game
-    // was a "PS1 SPU" whose ARAM is 512 KiB. The user caught it: "these y is the ram budget 512KB? Am I
-    // missing something?" They were not missing anything -- the pane was reading the wrong driver.
+  } else if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
+    // FF5 AND FF6 ARE SUPER FAMICOM DRIVERS TOO, and ff6 was MISSING from this test until the ARAM round's own
+    // screenshots showed it: an FF6 ROM import rendered **"PS1 SPU"** beside a 64 KiB Super Famicom budget,
+    // which is the very contradiction the FF5 half of this comment was written about ("these y is the ram
+    // budget 512KB? Am I missing something?"). The original test listed only "ff4"; FF5 was added; FF6 was left
+    // out, so it fell through to the PlayStation branch below. An ARAM meter answering to the SFC while the
+    // badge above it says PlayStation is exactly the mismatch this round is about.
     //
-    // The version differs because the drivers do: FF4 is AKAO SNES V1 and FF5 is AKAO SNES V3, which is a
-    // different enum from a different codebase (docs/44 section 1), so the two are named separately rather
-    // than merged under one label.
-    heroVersionBadge_->setText(driverId == "ff5" ? QStringLiteral("SNES AKAO V3")
-                                                 : QStringLiteral("SNES AKAO V1"));
+    // The version differs because the drivers do: FF4 is AKAO SNES V1, FF5 is AKAO SNES V3 and FF6 is AKAO SNES
+    // V4 -- different enums from different codebases (docs/44 section 1, docs/49 section 1) -- so each is named
+    // rather than merged under one label.
+    heroVersionBadge_->setText(driverId == "ff5"   ? QStringLiteral("SNES AKAO V3")
+                               : driverId == "ff6" ? QStringLiteral("SNES AKAO V4")
+                                                   : QStringLiteral("SNES AKAO V1"));
     heroVersionBadge_->show();
   } else {
     heroVersionBadge_->hide();
   }
 
-  if (driverId == "ff4" || driverId == "ff5") {
+  if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
     heroSystemBadge_->setText(QStringLiteral("SNES S-DSP"));
     driverArchBadge_->setText(QStringLiteral("Super Nintendo"));
   } else {
@@ -841,13 +891,58 @@ void SongPanel::refresh() {
                               .arg(kib(facts_.aramUsedBytes))
                               .arg(kib(facts_.aramTotalBytes))
                               .arg(pct));
+  // THE BUDGET'S OWNER, beside the total it belongs to. The value is the driver's title, filled by the shell
+  // from the driver `aramFigures` took the limit from — never typed here, so the name and the number cannot
+  // describe two different machines.
+  if (aramBudgetOwnerVal_ != nullptr) {
+    aramBudgetOwnerVal_->setText(facts_.aramBudgetOwner.isEmpty()
+                                     ? QString()
+                                     : QStringLiteral("(%1)").arg(facts_.aramBudgetOwner));
+    aramBudgetOwnerVal_->setToolTip(
+        facts_.aramBudgetOwner.isEmpty()
+            ? QString()
+            : QStringLiteral("The limit above is this driver's own sample RAM — the driver the sequencer is "
+                             "running, which is the hardware the music is played through. It is 512 KiB while "
+                             "Final Fantasy VII is the only current output driver, and it becomes the Super "
+                             "Famicom's 64 KiB when a SNES output driver is in force."));
+  }
 
   meter_->setReading(QString(), facts_.aramUsedBytes, facts_.aramTotalBytes);
 
-  aramBankVal_->setText(QStringLiteral("%1 KiB").arg(kib(facts_.aramBankBytes)));
+  aramBankVal_->setText(QStringLiteral("%1 KiB").arg(kib(facts_.aramSamplesBytes)));
   aramOpcodesVal_->setText(QStringLiteral("%1 KiB").arg(kib(facts_.aramOpcodesBytes)));
   aramDriverVal_->setText(QStringLiteral("%1 KiB").arg(kib(facts_.aramDriverBytes)));
   aramEchoVal_->setText(QStringLiteral("%1 KiB").arg(kib(facts_.aramEchoBytes)));
+
+  // WHICH MEMORY THE FOUR CELLS ABOVE ARE A FRACTION OF. Four numbers and a percentage cannot say whose
+  // budget they are measured against, and that is exactly the question the user's report asks. The sentence
+  // names what was COUNTED (the resident bank) and what it was measured AGAINST (the driver's budget) — the
+  // budget owner itself is named by the badge in the header, and both come from the same call.
+  if (aramSourceVal_ != nullptr) {
+    const QString bank = facts_.bankName.isEmpty() ? QStringLiteral("no bank loaded") : facts_.bankName;
+    const QString owner = facts_.aramBudgetOwner.isEmpty() ? QStringLiteral("the output driver's maximum")
+                                                           : facts_.aramBudgetOwner + QStringLiteral("'s maximum");
+    // THE SENTENCE SAYS WHICH QUANTITY THE NUMBER IS, and names the library beside it. "the whole library
+    // resident in the bank" is what this read before, and it was wrong: the meter is the loaded song's working
+    // set, and the library's total is the second figure.
+    aramSourceVal_->setText(
+        QStringLiteral("Counted: the loaded song's working set in %1 — %2 articulation(s) used by this song + "
+                       "the sequence + the driver runtime + echo, against %3. The imported bank holds %4 "
+                       "articulation(s) / %5 KiB.")
+            .arg(bank)
+            .arg(facts_.aramSongArticulations)
+            .arg(owner)
+            .arg(facts_.aramBankArticulations)
+            .arg(kib(facts_.aramLibraryBytes)));
+    aramSourceVal_->setToolTip(
+        QStringLiteral("The SONG SAMPLES cell is the samples this song's programs select, resolved through the "
+                       "driver's own program map on every refresh — not the whole imported library, and not the "
+                       "samples the song does not use. The maximum is the CURRENT OUTPUT driver's sample RAM "
+                       "(512 KiB while Final Fantasy VII is the only one), because that is the hardware "
+                       "actually playing the song. FF7 loads its whole bank for every song, so there the song "
+                       "figure and the bank total are the same; FF5 and FF6 load a per-song set out of the "
+                       "library they import."));
+  }
 
   // 5. DSP Reverb
   const char* presetName = nullptr;
@@ -920,12 +1015,22 @@ QString SongPanel::summary() const {
           .arg(facts_.noteCount)
           .arg(facts_.channelsUsed)
           .arg(facts_.channelsBudget);
-  const QString memory = QStringLiteral(" aramKiB=%1/%2 bankKiB=%3 driverKiB=%4 opcodesKiB=%5")
-                             .arg(kib(facts_.aramUsedBytes))
-                             .arg(kib(facts_.aramTotalBytes))
-                             .arg(kib(facts_.aramBankBytes))
-                             .arg(kib(facts_.aramDriverBytes))
-                             .arg(kib(facts_.aramOpcodesBytes));
+  // TEN VALUES, CHAINED IN TWO CALLS ON PURPOSE: a single `.arg(a…j)` cannot serve `%10` — Qt resolves the
+  // lowest placeholder first and `%1` is a prefix of `%10`, which is the classic way to print a number in the
+  // wrong slot. Splitting keeps every placeholder unambiguous.
+  const QString memory =
+      QStringLiteral(" aramKiB=%1/%2 songSamplesKiB=%3 libraryKiB=%4 driverKiB=%5 opcodesKiB=%6 echoKiB=%7 "
+                     "songArt=%8 bankArt=%9")
+          .arg(kib(facts_.aramUsedBytes))
+          .arg(kib(facts_.aramTotalBytes))
+          .arg(kib(facts_.aramSamplesBytes))
+          .arg(kib(facts_.aramLibraryBytes))
+          .arg(kib(facts_.aramDriverBytes))
+          .arg(kib(facts_.aramOpcodesBytes))
+          .arg(kib(facts_.aramEchoBytes))
+          .arg(facts_.aramSongArticulations)
+          .arg(facts_.aramBankArticulations) +
+      QStringLiteral(" unmappedPrograms=%1").arg(facts_.aramUnmappedPrograms);
   const QString reverb = QStringLiteral(" reverbType=%1").arg(facts_.reverbType);
   const QString derived =
       QStringLiteral(" lengthSeconds=%1 bpm=%2 loop=%3 dirty=%4 title=\"%5\"")

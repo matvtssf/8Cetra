@@ -174,30 +174,45 @@ because the metadata is the editor's channel and the export path needs its own e
 The user's report: *"The ARAM target at the top right of the UI is not for the entire sample library, it is
 only to show the estimated RAM usage of the currently loaded SONG."*
 
-Section 1 is the mechanism behind it: while FF5's bank was the opened song's subset, the ARAM figure WAS the
-song's subset, because `MainWindow::aramFigures()` reads the loaded bank. The ARAM work is owned separately
-from both drivers, and it found TWO defects behind the one sentence:
+Section 1 is the mechanism behind it: the FF5/FF6 bank became game-wide, so the ARAM figure would have become
+the LIBRARY's bytes, because `MainWindow::aramFigures()` read the loaded bank. The ARAM work is owned
+separately from both drivers.
 
-* the LIMIT came from `runningDriver()` — the session driver (ff7/PSX, 512 KiB) — so a Super Famicom import
-  was measured against a PlayStation budget and the meter could never go red however large the library grew.
-  Measured on the 20:15 binary (`--rom FF5 --snes-song 0 --replace-bank`): `72 KiB used of 512 KiB limit
-  (bank 61 + opcodes 1 + echo 10)`, bank = 15 articulations (one song's slots);
-* `refreshSongPanel` derived its own budget and its own used figure, so the pane and the Songs tab could
-  quote two machines. One computation was claimed and three existed.
+**⚠ ONE DEFECT, THEN A WRONG FIX, THEN THE USER'S CORRECTION — the sequence matters.** The real, confirmed
+defect was the SECOND one below (three derivations); on top of it this round also moved the LIMIT to the
+song's SOURCE driver and counted the whole imported library as USED. The user rejected both of those:
 
-AFTER: `aramOutputDriver()` answers with the SOURCE driver when this build can run it (`DriverStatus::Current`
-AND a real `aramBytes`, so the NES stamps' "not yet established" 0 is refused rather than printed as a
-budget), `aramFigures()` is the only computation, the Songs tab copies it, and both surfaces print TWO
-labelled budgets — the source machine's, which says whether the whole library ever fit where it came from
-(FF6: 416 KiB against 64 KiB, 649% — it did not, which is why the cartridge loads subsets per song), and the
-editing target's 512 KiB, which says whether the session can play what was imported (416 KiB fits). The same
-round found the FF6 hero card still reading `PS1 SPU` above an `ARAM SNES/SFC` meter, because the FF6 id was
-missing from a two-game test; with the whole-library bank landed the FF6 row is 71 articulations / 413,504
-bytes and the FF5 row must now read 40-42 / 236,336 instead of its old 14-15 / 34-129 KB subset.
+* *"The purpose of the ARAM output is to show the maximum of the current driver. Because FF7 is the only
+  current OUTPUT driver, 512K must be used. In the future when we have SNES output drivers, THEN we will use
+  64K."*
+* *"the amount of RAM used for the samples used in that song only ... samples may swap in and out at any time
+  based on what the musician uses from the master sound library, the usage should be re-evaluated if that's
+  the case"*, and *"anything used at that time and not the unused samples in the song."*
 
-Both defects were invisible to the whole suite: restoring `runningDriver()` leaves the build, `ctest` and
-`--ui-strings` green, which is why the screenshot is the check that catches it and why it shipped for a
-round.
+So the settled rule is: **LIMIT = the current output driver's maximum (512 KiB today, `runningDriver()`);
+USED = the loaded song's live working set** — the samples this song's programs select, resolved through the
+bank's own program map on every refresh, plus `seq_.size`, the driver runtime and the echo buffer for the
+selected reverb preset. FF7 is the case where the two coincide, because it loads its whole bank per song.
+
+Two defects were fixed here, and both were invisible to the whole suite:
+
+* `refreshSongPanel` derived its own budget and its own used figure, so the pane and the Songs tab could quote
+  two machines. One computation was claimed and three existed; now the tab copies `aramFigures()`.
+* the sample term read the loaded bank. With the whole-library bank landed that meant an FF5 import reported
+  the library's 236 KiB as one song's usage; measured now, `--rom FF5 --snes-song 0 --replace-bank` reads
+  `53 KiB used of 512 KiB limit (songSamples 42 + opcodes 1 + driver 0 + echo 10)` where the `snes-aram
+  samples:` line says the bank holds 236,336 B / 40 articulations and THIS SONG USES 42,576 B across 8
+  articulations from 8 programs. FF6 song 0 reads `44 KiB / 512 KiB (9%)`: 32,864 B across 5 articulations
+  out of a 421,376 B / 71-articulation library.
+
+The same round found the FF6 hero card still reading `PS1 SPU` above the ARAM meter, because the FF6 id was
+missing from a two-game test that listed `ff4` and `ff5`.
+
+Restoring any of the three broken behaviours leaves the build, `ctest` and `--ui-strings` green, which is why
+the `snes-aram` lines and the screenshots are the checks and why the wrong rule shipped for part of a round.
+The full account, the before/after table and the rejected rule are in docs/34 ("The ARAM readout: the LOADED
+SONG's working set, against the OUTPUT driver's maximum").
+
 
 ---
 

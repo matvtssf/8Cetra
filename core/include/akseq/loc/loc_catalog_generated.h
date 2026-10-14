@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 588> kCatalog = {{
+inline constexpr std::array<Entry, 590> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -39,11 +39,13 @@ inline constexpr std::array<Entry, 588> kCatalog = {{
     {"app.tab.songs.hint", "Songs - the folder's .minipsf files", "曲一覧 - フォルダ内の .minipsf"},
     {"app.title", "8Cetra", "8Cetra"},
     {"aram.breakdown", "samples {samples}   opcodes {opcodes}   echo {echo}", "サンプル {samples}   オペコード {opcodes}   エコー {echo}"},
+    {"aram.driver.hint", "Driver runtime (estimated): {driver}", "ドライバー実行部 (推定): {driver}"},
     {"aram.echo.hint", "Echo: {echo}", "エコー: {echo}"},
     {"aram.opcodes.hint", "Opcodes: {opcodes}", "オペコード: {opcodes}"},
     {"aram.reverb.hint", "Reverb: {reverb}", "リバーブ: {reverb}"},
-    {"aram.samples.hint", "Samples: {samples}", "サンプル: {samples}"},
+    {"aram.samples.hint", "Samples used by this song: {samples} ({articulations} articulation(s)); the loaded bank holds {library} ({bankArticulations} articulation(s)); {unmapped} program(s) select no sample", "この曲が使うサンプル: {samples} ({articulations} 個); 読み込まれたバンクは {library} ({bankArticulations} 個); サンプルを選ばないプログラム: {unmapped}"},
     {"aram.title", "ARAM  {driver}", "ARAM  {driver}"},
+    {"aram.used.hint", "Used: {used} of {limit} — samples + opcodes + driver runtime + echo", "使用: {used} / {limit} — サンプル + オペコード + ドライバー実行部 + エコー"},
     {"arrangement.level.hint", "track {track}  level {value}", "トラック {track}  レベル {value}"},
     {"arrangement.pan.centre", "centre", "中央"},
     {"arrangement.pan.hint", "track {track}  pan {value}", "トラック {track}  パン {value}"},

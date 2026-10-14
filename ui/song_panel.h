@@ -44,10 +44,26 @@ struct SongFacts {
   int channelsBudget = 0; // the driver's channel budget
   long long aramUsedBytes = 0;
   long long aramTotalBytes = 0;
-  long long aramBankBytes = 0;
+  // THE LOADED SONG'S OWN SAMPLES — the first cell of the breakdown, and the term the user's rule is about:
+  // "the amount of RAM used for the samples used in that song only", resolved live through the driver's own
+  // program map rather than read off the imported library.
+  long long aramSamplesBytes = 0;
+  // THE WHOLE LOADED BANK'S SAMPLE BYTES, beside it and labelled apart: for an FF5/FF6 import this is the
+  // game's imported library, and for a PSF song it equals `aramSamplesBytes` (FF7 loads its whole bank per
+  // song). It is never the figure the meter points at.
+  long long aramLibraryBytes = 0;
   long long aramDriverBytes = 0;   // an estimate
   long long aramOpcodesBytes = 0;
   long long aramEchoBytes = 0;
+  // WHAT THE SAMPLE FIGURE IS MADE OF, so the card can say which quantity it is: the distinct articulations the
+  // song's programs select, the bank's own count, and how many programs select no sample at all (percussion and
+  // noise voices) — counted and named rather than charged for.
+  int aramSongArticulations = 0;
+  int aramBankArticulations = 0;
+  int aramUnmappedPrograms = 0;
+  // THE DRIVER WHOSE MAXIMUM `aramTotalBytes` IS, by its own title ("FINAL FANTASY VII"), filled from the same
+  // driver `aramFigures` took the limit from so the name and the number cannot describe two machines.
+  QString aramBudgetOwner;
   int reverbType = 0;
   bool reverbDerived = false;
   double reverbDerivedDelayMs = 80.0;
@@ -138,11 +154,18 @@ class SongPanel : public QWidget {
   QFrame* aramCard_ = nullptr;
   QLabel* aramStatusBadge_ = nullptr;
   QLabel* aramBudgetVal_ = nullptr;
+  // The driver whose budget `aramBudgetVal_` is, in the row beside it — a dim parenthetical, so the 512 KiB
+  // total is attributable to the output driver making the sound.
+  QLabel* aramBudgetOwnerVal_ = nullptr;
   AramMeter* meter_ = nullptr;
   QLabel* aramBankVal_ = nullptr;
   QLabel* aramOpcodesVal_ = nullptr;
   QLabel* aramDriverVal_ = nullptr;
   QLabel* aramEchoVal_ = nullptr;
+  // WHICH MEMORY THESE FOUR CELLS ARE A FRACTION OF, filled from the facts on every refresh so it cannot be
+  // typed out of date: the resident bank's name and the budget owner. Four cells cannot say whose budget they
+  // are measured against, and that is the question the user's report asks.
+  QLabel* aramSourceVal_ = nullptr;
 
   // DSP Reverb & Echo Card
   QFrame* reverbCard_ = nullptr;

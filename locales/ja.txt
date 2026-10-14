@@ -602,8 +602,10 @@ status.open.list = 曲を開くには、レールの「曲」タブを使うか�
 # ARAM ペイン (ui/aram_pane.cpp)。ARAM はハードウェア自身の名称。
 aram.breakdown = サンプル {samples}   オペコード {opcodes}   エコー {echo}
 aram.title = ARAM  {driver}
-aram.samples.hint = サンプル: {samples}
+aram.samples.hint = この曲が使うサンプル: {samples} ({articulations} 個); 読み込まれたバンクは {library} ({bankArticulations} 個); サンプルを選ばないプログラム: {unmapped}
 aram.opcodes.hint = オペコード: {opcodes}
+aram.driver.hint = ドライバー実行部 (推定): {driver}
+aram.used.hint = 使用: {used} / {limit} — サンプル + オペコード + ドライバー実行部 + エコー
 aram.echo.hint = エコー: {echo}
 aram.reverb.hint = リバーブ: {reverb}
 

@@ -7,6 +7,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
+#include <QResizeEvent>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -44,12 +45,13 @@ AramMeter::AramMeter(const Theme& theme, QWidget* parent) : QWidget(parent), the
   setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 }
 
-void AramMeter::setUsage(long long usedBytes, long long limitBytes, long long bankBytes, long long opcodeBytes,
-                         long long echoBytes) {
+void AramMeter::setUsage(long long usedBytes, long long limitBytes, long long samplesBytes, long long opcodeBytes,
+                         long long driverRuntimeBytes, long long echoBytes) {
   usedBytes_ = std::max<long long>(0, usedBytes);
   limitBytes_ = std::max<long long>(0, limitBytes);
-  bankBytes_ = std::max<long long>(0, bankBytes);
+  samplesBytes_ = std::max<long long>(0, samplesBytes);
   opcodeBytes_ = std::max<long long>(0, opcodeBytes);
+  driverRuntimeBytes_ = std::max<long long>(0, driverRuntimeBytes);
   echoBytes_ = std::max<long long>(0, echoBytes);
   update();
 }
@@ -114,20 +116,28 @@ AramPane::AramPane(const Theme& theme, QWidget* parent) : QFrame(parent), theme_
 
   samplesCol_ = makeGroup(sidebarIcon(SidebarIcon::Samples, theme_.accent, 12), &samplesVal_);
   opcodesCol_ = makeGroup(chipIcon(theme_.accentHover, 12), &opcodesVal_);
+  // THE DRIVER'S OWN RUNTIME, which the Songs tab has always had a row for and the pane never did. It is the
+  // estimated part of the sum, and hiding it is how a reader who adds the visible columns up arrives at less
+  // than the total and concludes the numbers are broken. It is a narrow column and reads 0K until something
+  // measures it, which is the honest value rather than a number invented to fill the cell.
+  driverCol_ = makeGroup(chipIcon(theme_.textFaint, 12), &driverVal_);
   echoCol_ = makeGroup(transportIcon(TransportIcon::Reverb, theme_.soloed, 12), &echoVal_);
   botRow->addStretch(1);
   column->addLayout(botRow);
 }
 
-void AramPane::setUsage(long long usedBytes, long long limitBytes, long long bankBytes, long long opcodeBytes,
-                        long long echoBytes) {
+void AramPane::setUsage(long long usedBytes, long long limitBytes, long long samplesBytes, long long opcodeBytes,
+                        long long driverRuntimeBytes, long long echoBytes) {
   usedBytes_ = std::max<long long>(0, usedBytes);
   limitBytes_ = std::max<long long>(0, limitBytes);
-  bankBytes_ = std::max<long long>(0, bankBytes);
+  samplesBytes_ = std::max<long long>(0, samplesBytes);
   opcodeBytes_ = std::max<long long>(0, opcodeBytes);
+  driverRuntimeBytes_ = std::max<long long>(0, driverRuntimeBytes);
   echoBytes_ = std::max<long long>(0, echoBytes);
 
-  if (meter_ != nullptr) meter_->setUsage(usedBytes, limitBytes, bankBytes, opcodeBytes, echoBytes);
+  if (meter_ != nullptr) {
+    meter_->setUsage(usedBytes, limitBytes, samplesBytes, opcodeBytes, driverRuntimeBytes, echoBytes);
+  }
   if (readout_ != nullptr) {
     const int pct = limitBytes_ > 0
                         ? static_cast<int>(std::clamp(std::round(100.0 * usedBytes_ / limitBytes_), 0.0, 999.0))
@@ -140,16 +150,67 @@ void AramPane::setUsage(long long usedBytes, long long limitBytes, long long ban
   applyBreakdown();
 }
 
+// THE BREAKDOWN DROPS ITS FOURTH CELL WHEN THE PANE IS NARROW. See the declaration in the header for why: the
+// ribbon row cannot hold a two-row channel strip (384 px at the default 800 px window), a 208 px ARAM pane and
+// everything else, and what Qt does with the overflow is clip the RIGHTMOST widget — the pane, i.e. the surface
+// the user's report was about. Peeking at the layout only decides which of two arrangements is drawn; every
+// number is still computed and handed in, and the driver's share (the estimated one, normally 0K) is the part
+// that goes, into a tooltip rather than a cell.
+void AramPane::resizeEvent(QResizeEvent* event) {
+  QFrame::resizeEvent(event);
+  applyBreakdown();
+}
+
+void AramPane::setSampleDetail(long long libraryBytes, int songArticulations, int bankArticulations,
+                               int unmappedPrograms) {
+  libraryBytes_ = std::max<long long>(0, libraryBytes);
+  songArticulations_ = songArticulations;
+  bankArticulations_ = bankArticulations;
+  unmappedPrograms_ = unmappedPrograms;
+  applyBreakdown();
+}
+
 void AramPane::applyBreakdown() {
-  if (samplesVal_ != nullptr) samplesVal_->setText(asK(bankBytes_));
+  if (samplesVal_ != nullptr) samplesVal_->setText(asK(samplesBytes_));
   if (opcodesVal_ != nullptr) opcodesVal_->setText(asK(opcodeBytes_));
+  if (driverVal_ != nullptr) driverVal_->setText(asK(driverRuntimeBytes_));
   if (echoVal_ != nullptr) echoVal_->setText(asK(echoBytes_));
 
+  // FOUR CELLS OR THREE, decided from the width the pane actually has. The driver cell is the one that goes:
+  // it is the estimated share and normally reads 0K, while the other three are measured quantities.
+  constexpr int kFourCellWidth = 196;
+  const bool roomForAll = width() >= kFourCellWidth;
+  driverCellShown_ = roomForAll;
+  if (driverCol_ != nullptr) driverCol_->setVisible(roomForAll);
+
   if (samplesCol_ != nullptr) {
-    samplesCol_->setToolTip(text("aram.samples.hint", {{"samples", asK(bankBytes_).toStdString()}}));
+    // THE SAMPLES HINT SAYS WHICH QUANTITY THE CELL IS: this song's samples, with the loaded bank's total beside
+    // it, because "236 KiB of library" and "61 KiB this song uses" are the two readings of one number and the
+    // user's rule is the second one.
+    samplesCol_->setToolTip(text("aram.samples.hint",
+                                 {{"samples", asK(samplesBytes_).toStdString()},
+                                  {"articulations", std::to_string(songArticulations_)},
+                                  {"library", asK(libraryBytes_).toStdString()},
+                                  {"bankArticulations", std::to_string(bankArticulations_)},
+                                  {"unmapped", std::to_string(unmappedPrograms_)}}));
   }
   if (opcodesCol_ != nullptr) {
     opcodesCol_->setToolTip(text("aram.opcodes.hint", {{"opcodes", asK(opcodeBytes_).toStdString()}}));
+  }
+  if (driverCol_ != nullptr) {
+    // The tooltip exists whichever arrangement is drawn, so a hidden cell's number is still reachable.
+    driverCol_->setToolTip(text("aram.driver.hint", {{"driver", asK(driverRuntimeBytes_).toStdString()}}));
+  }
+  if (meter_ != nullptr) {
+    // THE READOUT'S OWN HINT: every part of the sum is named, so a reader who adds the four columns up and
+    // finds them short of the total knows which part to blame rather than assuming the arithmetic is wrong.
+    const QString hint = text("aram.used.hint",
+                              {{"used", asK(usedBytes_).toStdString()},
+                               {"limit", asK(limitBytes_).toStdString()}});
+    meter_->setToolTip(hint);
+    // THE TITLE CARRIES IT TOO, because the pane is 208 px and the title is what a reader hovers first. It is
+    // the same sentence as the bar's, from the same call, so the two cannot describe different sums.
+    if (title_ != nullptr) title_->setToolTip(hint);
   }
   if (echoCol_ != nullptr) {
     const bool isPsx = driverName_ == QLatin1String("PSX");
@@ -172,10 +233,12 @@ void AramPane::setDriverLabel(const QString& driverName) {
   if (title_ != nullptr) {
     title_->setText(text("aram.title", {{"driver", driverName.toStdString()}}));
   }
+  applyBreakdown();
 }
 
 
 QString AramPane::readoutText() const { return readout_ == nullptr ? QString() : readout_->text(); }
+bool AramPane::driverCellVisible() const { return driverCellShown_; }
 
 void AramMeter::paintEvent(QPaintEvent* event) {
   Q_UNUSED(event);
@@ -192,17 +255,19 @@ void AramMeter::paintEvent(QPaintEvent* event) {
 
   const QRectF inner = r.adjusted(1.5, 1.5, -1.5, -1.5);
   if (limitBytes_ > 0) {
-    // THE BREAKDOWN, BOTTOM LAYER: samples first, then opcodes, then echo, each as its own band. A single fill
-    // would say "full" without saying what filled it, and the point of the budget is to know WHAT to reduce.
+    // THE BREAKDOWN, BOTTOM LAYER: samples first, then opcodes, then the driver's own runtime, then echo, each
+    // as its own band. A single fill would say "full" without saying what filled it, and the point of the budget
+    // is to know WHAT to reduce.
     double at = 0.0;
     const double total = static_cast<double>(limitBytes_);
     const struct {
       long long bytes;
       QColor colour;
     } bands[] = {
-        {bankBytes_, theme_.accent},         // the samples: the real, measured quantity
-        {opcodeBytes_, theme_.accentHover},  // the sequence itself — grows with the song
-        {echoBytes_, theme_.soloed},         // the reverb delay line — grows with the echo setting
+        {samplesBytes_, theme_.accent},              // the samples: the real, measured quantity
+        {opcodeBytes_, theme_.accentHover},       // the sequence itself — grows with the song
+        {driverRuntimeBytes_, theme_.textFaint},  // the driver's own footprint — the estimated share
+        {echoBytes_, theme_.soloed},              // the reverb delay line — grows with the echo setting
     };
     QRectF fill = inner;
     for (const auto& band : bands) {
