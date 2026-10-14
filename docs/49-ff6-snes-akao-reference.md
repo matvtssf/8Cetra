@@ -1652,6 +1652,127 @@ reading the export log would have concluded the corrected law was never applied.
 `"through the driver's own coupled law (increment = ((rate + 1) x 256 / depth) & ~3) with its rate calibrated
 on the cartridge (kFf6LfoStepHz), re-quantised into FF7's grid"`.
 
+> ### ⚠ §14.5y's "kHz BAND / TIMER-DRIVEN / SAFE AT EVERY TEMPO" IS **RETRACTED** — SEE §14.5z
+>
+> The Lead's arithmetic check exposed a ~40x disagreement between that phase reading and the output-derived
+> calibration, and the reconciliation in §14.5z shows the phase reading was the artifact: the step routine's
+> `1310`/`1313` pair is `mov a,!$F6C0+x` then `mov !$F6C1+x,a`, **a copy from the low byte to the high byte**,
+> so pairing `$F6C0`/`$F6C1` as a 16-bit word measures THAT COPY rather than a phase accumulate. The real
+> output update rate is **2-42 per second**, not kHz. The cell identification stands; the rate conclusion does
+> not.
+
+### 14.5y THE LFO PHASE CELL (cell identification stands; the rate band was an artifact — see §14.5z) IS `$F6C0+x`, NOT `$F7C0` — AND THE STEP RATE IS IN THE kHz BAND, CONSTANT PER INCREMENT
+
+**THE PHASE CELL, NAMED BY THE STEP ROUTINE'S OWN BYTES.** The Lead's FF5 colleague polled `$F7C0..$F7CF` and
+saw no movement, and my own earlier readings treated `$F7C0` as the increment. **Both were the wrong cell.**
+Decoding the step at `$1302` byte by byte:
+
+```
+1302  e8 00      mov a,#$00
+1304  d5 c0 f8   mov !$F8C0+x,a      ; clear the OUTPUT pair
+1307  d5 c1 f8   mov !$F8C1+x,a
+130A  d5 40 f8   mov !$F840+x,a      ; a second cleared pair
+130D  d5 41 f8   mov !$F841+x,a
+1310  f5 c0 f6   mov a,!$F6C0+x      ; <-- THE PHASE, low byte
+1313  d5 c1 f6   mov !$F6C1+x,a      ; <-- THE PHASE, high byte
+1316  f5 c1 f7   mov a,!$F7C1+x      ; the INCREMENT source
+1319  fd         mov y,a
+131A  f5 c0 f7   mov a,!$F7C0+x
+131D  da 98      movw $98,ya         ; stash it in the dp $98/$99 pair
+...
+```
+So `$F6C0+x`/`$F6C1+x` is the phase the step advances, and `$F7C0+x` is the increment it ADDS. **MEASURED,
+40 s at ~2.1 kHz, per-byte change counts over the eight voices: `$F6C0` 7155 and `$F6C1` 7187, against
+`$F7C0` 2 and `$F7C1` 2.** That is the confirmation the earlier poll lacked: the phase cell moves, the cell
+that was polled does not.
+
+#### The step rate: kHz, and CONSTANT PER INCREMENT
+
+Accumulating the forward 16-bit advance of `$F6C0+x` against the frame counter (frame-bracketed, 340,289 polls
+over 13,001 frames = 216 s):
+
+```
+voice  phase advance  wraps   advance/frame   increment   implied step rate
+0      566822144      8649    43598.35        512         5117.6 per increment
+3      156172288      2383    12012.33        340         2123.3
+4      260896256      3981    20067.40        680         1773.6
+5      130023424      1984    10001.03        340         1767.8
+7      151715840      2315    11669.55        680         1031.4
+```
+**The phase advances tens of thousands of times per frame, i.e. in the kHz band, and the rate is
+CONSTANT-PER-INCREMENT within the measurement's handling of each voice's own increment** — the same shape
+`kFf6LfoStepHz` encodes, and NOT a music-tick rate.
+
+**WHAT THIS SETTLES, AND WHAT IT DOES NOT.** Settled: the step is **timer-driven, not tempo-driven** — a
+tempo-scaled (per-tick) step would put the advance in the ~10-100 per second band, and it is three orders of
+magnitude above that. **So the calibration `kFf6LfoStepHz` is safe at every tempo, and the 3.366x remains a
+MECHANISM puzzle (why the effective step rate is not the driver's own T0 rate), not a missing tempo term.**
+NOT settled: the per-tempo comparison the Lead asked for, because the tick cell was not identified — see
+below. The five implied rates also spread (1031..5118) rather than agreeing, which is stated rather than
+smoothed: the accumulator wraps 8649 times on the busiest voice, so a single missed poll between two reads
+undercounts a wrap and biases that voice's rate, and the spread is dominated by that, not by a real
+per-voice rate difference.
+
+#### The tick cell: NOT identified, with the addresses ruled out
+
+The Lead's `$7E` is not it and I did not find it. What was RULED OUT, by measurement rather than by guess:
+`$7E` (ff5b's poll, no movement), `$F7C0` (2 changes in 40 s), and every byte cell in the page-0 direct page
+was scanned for forward increments over 118 s — the candidates rank `$48` 18313/s, `$47` 15957/s, `$8F`
+6016/s, `$9A` 3355/s, `$C0` 3064/s, `$F3` 2653/s, `$F2` 2371/s, `$99` 2128/s, `$98` 1265/s, `$C2` 1166/s,
+`$A0` 905/s. **Every one is far above a 48-PPQN music tick (48-128/s at 60-160 BPM)**, and none is
+distinguishable as THE tick counter from this scan alone — several are per-voice or per-sample accumulators.
+**So the tick cell is recorded as unlocated, with the scan and the ruled-out addresses, rather than guessed** —
+which this round has already paid for three times.
+
+### 14.5z THE ~40x RECONCILED: IT WAS A COPY ARTIFACT, AND THE REAL UPDATE RATE IS 2-42/s
+
+**THE LEAD'S ARITHMETIC CHECK WAS RIGHT AND IT FOUND A REAL ERROR IN MY OWN READING.** §14.5y reported the
+phase advancing 43,598 per frame (= 5,117 increments/s at increment 512) against the output-derived
+calibration of 124.07/s — a factor of 41 that cannot describe the same accumulator. The reconciliation is that
+**my 16-bit pairing of `$F6C0`/`$F6C1` was wrong**, and the step routine's own bytes say why:
+
+```
+1310  f5 c0 f6   mov a,!$F6C0+x      ; read the low byte
+1313  d5 c1 f6   mov !$F6C1+x,a      ; WRITE IT INTO THE HIGH BYTE -- a COPY, not an accumulate
+```
+So `$F6C0+x` and `$F6C1+x` are two bytes the step COPIES BETWEEN, not the two halves of a 16-bit phase word.
+Pairing them as `low | high<<8` therefore measures the copy, and every time the copy re-writes the high byte
+the word appears to "wrap" — which is exactly what my advance figure was made of.
+
+**THE PROOF IS IN MY OWN DATA, once the two cells are read in the same loop.** Per voice, over 249,226 polls /
+15,166 frames (252.35 s), wrapping counted from CONSECUTIVE reads:
+
+```
+voice  wraps   phase chg  out chg  out chg/s  phase-chg/out-chg
+0      10054   10745      10485    41.55      1.025
+3      854     915        799      3.17       1.145
+4      4092    4375       4182     16.57      1.046
+5      3567    3812       3713     14.71      1.027
+7      539     578        552      2.19       1.047
+```
+1. **`wraps` ~= `phase chg`** (voice 0: 10,054 against 10,745). The "advance" was almost entirely the wraps,
+   i.e. entirely the copy — the artifact, isolated in one line of the output.
+2. **`out chg/s` is 2..42 per voice, NOT kHz.** The kHz band was the same artifact.
+3. **`phase-chg/out-chg` = 1.02..1.15, so there is NO DIVIDER**: the output follows the phase cell about 1:1.
+   A limiter or a per-event copy would show a large ratio; there is a ~2% excess and nothing more.
+4. **So voice 0's update rate is ~41.5/s against the calibrated 124.07/s — a factor of ~3, not ~40, and the
+   same order.** The calibration is **NOT refuted** by this measurement, and the tempo comparison would have
+   been made against a bogus 5,117/s had the Lead not checked the arithmetic.
+
+**WHAT IS SETTLED AND WHAT IS NOT.**
+* **Settled:** `$F6C0+x`/`$F6C1+x` move (7,155/7,187 byte changes in 40 s against `$F7C0`'s 2), so they are the
+  live cells the step touches and not the static increment cell; the output follows them ~1:1, so no divider
+  sits between them; and the real update band is **tens per second**, not kHz.
+* **NOT settled:** whether that update rate is constant or tempo-scaled. §14.5y's "kHz, therefore
+  timer-driven" is **withdrawn** — it was evidence about an artifact. The constant-versus-scaled question
+  needs the tick cell, which §14.5y records as unlocated with its scan and ruled-out addresses.
+* **The 3.366x conflict is unchanged and still open**, and this measurement does not narrow it: what §14.5y
+  claimed to narrow it with was the artifact.
+
+**This is the fourth wrong-cell/wrong-axis fault of this round and the first caught by arithmetic rather than
+by a second instrument** — which is the useful part: a number that contradicts a calibration you already
+trusted is itself a measurement, and the check cost one division.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

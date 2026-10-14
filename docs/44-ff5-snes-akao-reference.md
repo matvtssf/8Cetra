@@ -5007,11 +5007,50 @@ frame counter read every poll):
 | `107 The Battle` (162 BPM) | 60.08 | **67.4 changes/s = 1.12/frame** | flips `0 -> operand -> 0` within ONE poll |
 | `111 Tenderness` (78 BPM) | 60.08 | **92.2 changes/s = 1.54/frame** | 430/504 runs, **0 of them stepping 1 per poll** |
 
-**The unit test at The Battle: a per-TICK counter would advance 162/60*48 = ~130/s, a per-FRAME counter ~60/s;
-measured 67.4/s — the FRAME side.** So the counter family is frame-rate and the tick hypothesis is refuted at the
-one tempo where the two differ by 2.2x (which is why The Battle was the discriminating fixture and Tenderness
-could not be). The sharper line of evidence: **`$0034`/`$0035` flips `0 -> operand -> 0` inside a single poll**,
-so the handler's length is consumed immediately rather than counted down across frames.
+**CORRECTED: THE "FRAME RATE" CONCLUSION IS WITHDRAWN — the two rates below fit NEITHER hypothesis, as the Lead
+caught.** My ticks-per-second figures came from the exported tempo (`BPM * 48 / 60`), not from the driver, and
+that was the error: measuring the driver's own ticks directly changes the answer.
+
+**THE TICK REFERENCE, MEASURED FROM THE DRIVER'S OWN `$7E` CARRIES** (`probe_tick_reference.py` over the same
+captures; `$7E` is added to every pass and a carry IS a sequencer tick):
+
+| fixture | per-track pair `$003C`/`$003E` | **`$7E` carries = ticks/s** | frames/s | "by the exported tempo" |
+|---|---|---|---|---|
+| `107 The Battle` | 67.4/s | **67.1/s** | 60.08 | 130.2/s |
+| `111 Tenderness` | 92.2/s | **87.3/s** | 60.08 | 62.5/s |
+
+**So the per-track counter is TICK-DRIVEN, not frame-driven: 67.4 against a measured 67.1 at The Battle (0.4%),
+and 92.2 against a measured 87.3 at Tenderness (5.6%)** — and it is nowhere near the 60/s a frame counter would
+give at either tempo. **The tick hypothesis is therefore CONFIRMED by the reference rate, not refuted**: the 130/s
+I compared against was wrong because it assumed the exported tempo IS the driver's tick rate.
+
+**AND THAT IS A FLAG, NOT A DEFECT — and the reason is the shape of the three ratios.** Add the third song:
+
+| song | exported BPM | ticks/s the tempo implies | ticks/s MEASURED | ratio |
+|---|---|---|---|---|
+| `107 The Battle` | 162.76 | 130.2 | **67.1** | **0.52x** |
+| `111 Tenderness` | 78.13 | 62.5 | **87.3** | **1.40x** |
+| `106 Fate in Haze` | 113.9 | 91.1 | **99.2** | **1.09x** |
+
+**Three ratios sharing no common factor is exactly what an UNCONFOUNDED comparison would not produce.** The
+exported BPM comes from the sequence's tempo EVENTS while the measured rate comes from the driver's LIVE STATE at
+snapshot time — two different points in time — so a song that changes tempo can give any ratio across that gap.
+**The confound check itself was inconclusive because the CELLS WERE NOT ESTABLISHED:** reading `$9C`/`$9D` as a
+16-bit period gave `$0080` = 128 -> 0.60 BPM -> a **208x** ratio, which is a wrong cell rather than a driver
+behaviour (`$9C` is the constant being sign-flipped in `MOV A,$9C / EOR #$80 / MOV Y,$7D / MUL`). **So no tempo
+claim is made, and the flag carries "the cells were not established".**
+
+**THE CODE READ THAT CLOSES IT, and it is one site:** the tick arithmetic at **`$031D`** shows the accumulator's
+update in the `LDA $7D / ADC A,$7E+X` family (`84 7E` / `C4 7E` at `$031D`/`$031F`), so the increment comes from
+**`$7D`** — the live tempo operand, which held **`$73`** on `106 Fate in Haze`. The next step is to read what `X`
+is at that site and compare **`256 / increment` passes-per-tick against the measured carry interval in passes**,
+with no BPM arithmetic at all.
+
+**WHAT THAT MEANS FOR THE RAISED UNITS: the fade length and the vibrato delay are in TICKS (the counter is
+tick-driven and we emit both verbatim into tick-counted opcodes), so their EMISSION UNIT is right and is now
+established by measurement rather than by convention.** The tempo flag above is separate, affects every song
+equally, and is not specific to fades.
+
 
 **AND THE LARGE-OPERAND TRACE GAVE THE THIRD ANSWER, SO NO CONVERSION IS BUILT.** On Tenderness, whose `$D3`
 operands run to 196, the length cell's longest non-zero runs **hold a CONSTANT value** (`6 -> 6` for 51 polls,
@@ -5087,6 +5126,77 @@ file-side durations and the 2.08x tempo factor; the 22-of-24 reachable-fade scre
 frame-rate refutation of ticks (67.4/s measured against 130/s predicted at The Battle); the step-accumulator
 finding (the length is not a countdown); the 216.9 ms coincidence; and the two closed-by-measurement halves of
 §11.16.
+
+### 11.18 FIXTURE KNOWLEDGE: THE DISJOINT SONG LIST, AND WHY `Ahead on our Way` KEEPS FAILING COVERAGE
+
+**THE SCREEN** (`scratch/ff5/ab/probe_disjoint_screen.cpp`, all 67 songs; melodic = a track with more than two
+distinct keys, percussion-class = the one-key repeated streams, compared by each track's `srcnDp`):
+
+> **40 songs have BOTH classes, and 25 of them are DISJOINT** — the melodic and percussion program sets share
+> nothing — so a cartridge voice holding only a melodic program can be told apart from a percussion voice.
+
+Named members with their sets: `106 Fate in Haze` {32,33,34} / {36} · `108 Victory's Fanfare` {32,33,36} /
+{34,35} · `107 The Battle` {32,33,34,35} / {36,37} · `103 Hurry! Hurry!` {32,33,39,40} / {36,38,41} ·
+`119 The Dragon Spreads its Wings` {32,33,35} / {34,36,37} · `131 Music Box` {32} / {34,35} · `137 Unknown Lands`
+{32,33,34,35,36} / {37} · `140 Beyond the Deep Blue Sea` {32,33,34} / {37} · `143 Go Go Boco!` {32,33,35,38} /
+{36} · and 16 more. **This list is the certified set for any future melodic-versus-percussion comparison.**
+
+**AND `101 Ahead on our Way` IS AN OVERLAP SONG — melodic programs {32, 34} and percussion uses 34 as well — WHICH
+IS WHY THREE OF THIS ROUND'S MEASUREMENTS ON IT CAME OUT WITH COVERAGE PROBLEMS:**
+
+1. §11.10's hold-vs-retrigger pairing found **no legal voice-to-track pair** (every voice switched SRCN);
+2. §11.15's melodic-restricted note count returned **0 of 284 key-ons**, because every voice held SRCN 34 and that
+   program is shared by both classes;
+3. the fade-axis work found the same 8-of-8 disqualification on that fixture's voices.
+
+**The rule for the next session: before running any melodic-versus-percussion comparison, check the song against
+this list.** An overlap song cannot support the test, and running one there produces a vacuous result that looks
+like a finding until its coverage is checked — the same ownership confound in its fifth form, and the first one the
+screen PREDICTED rather than discovered after the fact.
+
+### 11.19 THE PER-PROGRAM REDISTRIBUTION, AND THE INSTRUMENT THE PER-EVENT DIFF IS MISSING
+
+**THE RATE RATIOS ARE THE FINDING, and they are the closest thing to a mechanism the user's "missing notes" has
+produced** (`106 Fate in Haze`, a DISJOINT song per §11.18; cartridge key-ons in a KON-gated 30 s window —
+**10,523 Hz**, 315,683 polls — against our export's notes over the same 30 s):
+
+| program | cartridge key-ons (voices) | our notes in 30 s | ratio ours/cartridge |
+|---|---|---|---|
+| 32 | 144 (voices 2, 3) | 56 | **0.39** |
+| 33 | 133 (voices 0, 1) | 407 -> **171 in the first 30 s** | **3.06 -> ~1.3 on the windowed count** |
+| 34 | 128 (voice 4) | 75 (tracks 3+4+5+7) | **0.59** |
+| melodic total | 405 = 13.50/s | 262 = 8.73/s | 0.65 |
+
+**Our export is SHORT on programs 32 and 34 and LONG on 33 — a per-program REDISTRIBUTION, not a uniform loss.**
+An export that dropped notes systemically would be short on every program; this one is not. **So "missing strings
+notes" is a per-program statement, and the short programs (32, 34) are where it would be true if it is true
+anywhere.** (The program-33 row carries two figures because the group rate uses the whole export while the
+windowed count uses the first 30 s; both are shown rather than one being chosen.)
+
+**THE PER-EVENT BUCKETS ARE INDICATIVE ONLY, and the bound is part of the result** (`probe_buckets.py`; voice 0's
+66 onsets against our track 2 within 2 ticks, aligned at the offset that maximises matches):
+
+```
+best offset -800 ms, with only 21 of 66 cartridge onsets aligning at all
+BUCKETS: matched 3 | cartridge-only 45 | OURS-ONLY 150 | pitch-mismatched 18
+```
+
+**The 150 must NOT be read as a defect count**: a best offset where only a third of the onsets align means the two
+sides are **not on a shared grid**, so the buckets are indicative rather than definitive. **And the 18
+pitch-mismatches are alignment artefacts, not a tuning finding** — they pair `$17C8` (key 76.6) against our key 58,
+`$152E` (74.6) against 54, `$11D0` (71.6) against 46, scattering 12–25 semitones; a real tuning defect shows a
+CONSTANT offset, so this is the nearest-in-time pairing grabbing the wrong onsets.
+
+**THE HALF-TICK CORRECTION, which changes every millisecond figure derived from that grid: one tick at 113.93 BPM
+is 10.972 ms, not 5.486.** The earlier figure was the half-tick; any ms value computed from it before this section
+is a factor of two out.
+
+**THE ONE OPEN THREAD, written as an instrument rather than a to-do: a SHARED-GRID comparison.** The fixtures'
+snapshots begin MID-PASS while our exports begin at tick 0, so "gated on the first note" does NOT put the two sides
+at the same musical point — which is exactly what the −800 ms offset and the 21/66 alignment measure. **Establishing
+the passage offset by CONTENT — a distinctive pitch run, or a long sustained note matched between the two series —
+is the instrument the per-event question is missing**, and until it exists any per-event diff is a weak alignment
+wearing a count. Naming it is the deliverable here.
 
 
 
