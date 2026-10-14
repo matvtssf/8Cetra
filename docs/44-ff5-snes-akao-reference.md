@@ -5198,6 +5198,69 @@ the passage offset by CONTENT — a distinctive pitch run, or a long sustained n
 is the instrument the per-event question is missing**, and until it exists any per-event diff is a weak alignment
 wearing a count. Naming it is the deliverable here.
 
+### 11.20 THE PLAYBACK-TEMPO THREAD: FINAL STATE
+
+**THE MODEL, read from the driver rather than assumed.** The tick arithmetic is at **`$0304`**, whose only reference
+is a `CALL` from **`$02C5`**, and the add itself is **`$0311` / `ADC A,$7D+X`** — a per-track add of the live tempo
+operand `$7D` into the accumulator `$7E`. (An earlier report of `$031D` / `$7E` was wrong on BOTH the address and
+the operand and stood for two turns; `$9C` is the sign-flip source in `MOV A,$9C / EOR #$80 / MOV Y,$7D / MUL`.)
+The validated interpreter's table (`scratch/ff5/trace/spc700run.py`, 256-entry `OPCODE_TABLE`) decodes the loop:
+**back-edge `$02E4` → `$02D7`, `INC X` twice (the 2-byte track stride), body calling the per-track routine
+`$0B43`**, with the bound held in **state cells (`dp $BF` under `ASL`, `dp $02` under `LSR`/`BCC`) rather than a
+counter** — so the iterations per pass are the ENABLED-TRACK MASK, not a constant.
+
+**THE MEASUREMENTS** (all from RPC polling of ARAM, one connection per window; `$7E` carries were counted directly):
+
+| song | window | `$7D` at carries | weighted popcount of `$BF` at carries | adds/carry `= 256/$7D` | carries/s | derived tick rate | our export implies | `D` |
+|---|---|---|---|---|---|---|---|---|
+| `107 The Battle` | 25 s | 44..78 | **0.98** | 5.23 | 42.4 | 226.6/s | 130.2/s | **0.57** |
+| `106 Fate in Haze` | 25 s | 150 | **0.98** | 1.71 | 96.2 | 167.7/s | 91.1/s | **0.54** |
+| `107 The Battle` | **90 s** | **78 dominant** | **0.98** | 3.28 | 60.3 | 201.9/s | 130.2/s | **0.64** |
+
+**THE WEIGHTED POPCOUNT IS THE TERM THAT MATTERS, and taking it rather than the cell's mean killed a 7.5x span**:
+`$BF` takes nine values in every window, but at the moment of a CARRY it is essentially one enabled track
+(**0.98 in all three windows**), so the earlier 27.6-to-208 ticks/s range was an artifact of an unweighted mean.
+
+**AND THE RESULT IS `D` = 0.57 / 0.54 / 0.64 — a shared factor near 0.55-0.65, i.e. within 5-18% rather than
+exactly.** The spread tracks WHICH `$7D` section the window caught (`$7D` = **78 dominant over 90 s**, 44 over a 25 s
+section of the same song, and 150 for Fate in Haze), which is the same-window requirement showing up as a
+measurement rather than a caveat.
+
+**A WITHDRAWAL, logged as the recurring error class: `carries/exported` = 0.326 (The Battle) vs 1.06 (Fate) was
+read as a song-dependent disagreement and IS NOT.** It divides carries by exported ticks while omitting the
+`256/$7D` term that the model says governs carries — comparing two quantities the model explicitly separates.
+**That is the same class this section records at §11.4, §11.5, §11.10, §11.15 and §11.18: a ratio whose two sides
+measure different things.** The model-aware reading (`D`) is the one that counts.
+
+**THE LOOP-PERIOD DISCRIMINATOR AND ITS NULL.** To decide between the two candidates below without any driver model,
+the captures' own series were autocorrelated (lags to 0.9 × window): the **90 s** `$7D`/`$BF`/`$7E` series on
+The Battle, plus the 25 s ones. **Every series is dominated by a ~1 s timescale (correlations 0.72-0.80), which is
+the system's own beat, not a musical pass.** `$BF` shows a peak at **31.98 s — within 3.4% of our 33.12 s pass — at
+a correlation of 0.034, the same order as its noise peaks (0.034 at 1.40 s, 0.025 at 12.59 s).** **It is explicitly
+NOT claimed**: a correlation indistinguishable from noise that happens to land near a prediction is the coincidence
+this document has retracted twice (§11.5, §11.14). **So the loop period is NOT measurable from these captures.**
+
+**THE TWO CANDIDATES, with NO DEFECT CLAIM:**
+1. **our exports truly tick at ~0.55-0.65x the driver's rate — our FF5 songs play roughly 1.5-1.8x slower than the
+   cartridge**; or
+2. **the derivation is high by the same factor** — one measured term (adds/carry, the weighted popcount, or the
+   "`$7E` advance is a music tick" assumption) is off in a way that cancels across songs.
+
+**TWO INDEPENDENT LINES POINT THE SAME WAY WITHOUT SETTLING IT,** and they are consistent with our export being
+**slower OR sparser**: the KON-gated note rate (**ours 8.97/s against the cartridge's 26.03/s** on Fate in Haze),
+and the per-program table (§11.19: **32 at 0.15x, 33 at ~1.3x, 34 at 0.34x**).
+
+**THE ONE MEASUREMENT THAT WOULD SETTLE IT:** a capture tied to a **MUSICAL signature** — a KON or pitch pattern
+repeat, matched between the cartridge and our export — rather than to driver state. That is the **shared-grid
+instrument** named in §11.19, and a duration comparison through it needs no driver model at all: our pass durations
+are **71.45 s (Fate in Haze) and 33.12 s (The Battle)**, and the cartridge's own loop period is the number they
+would be compared against.
+
+**THE FINAL FORMULA, with the same-window requirement:** `derived tick rate = carries/s × (256/$7D) / popcount($BF)
+at carries`, with **every term from ONE window**, `$7D` read per track, **`$46`** (ff6's independently confirmed
+live global tempo candidate, taking BPM-like values 25..76 and changing 0.44x/s) read globally, and the popcount
+taken **at the moments of the carries**.
+
 
 
 
