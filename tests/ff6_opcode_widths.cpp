@@ -776,6 +776,60 @@ int main() {
     }
   }
 
+  // ---- 15. THE HEADER'S SECOND POINTER SET IS NOW READ -- AND ITS MEANING IS AN OPEN QUESTION ------
+  //
+  // The 36-byte V4 header holds a u16 block at `header+4` AND ANOTHER at `header+20`; our reader only ever
+  // read the first. This records the SECOND as measured data, WITHOUT naming it, because a semantic was
+  // proposed and MEASURED FALSE. Recorded here so the next round does not have to re-derive it:
+  //
+  //   * the two sets are IDENTICAL for 75 of 77 songs and DIFFER for exactly two -- `103 Awakening` (all 8)
+  //     and `312 Fanatics` (tracks 6, 7, 8; the last two pointing at the song's END address = NULL);
+  //   * **"the second set is the per-track LOOP POINT" is REFUTED.** The sequence's own `$F6` loop
+  //     destination does not equal the second set on ANY track of the three songs measured: on
+  //     `107 Edgar and Sabin` it is 7-11 bytes LATER on all eight tracks (scratch/ff6/loop_compare.cpp).
+  //
+  // THE ANCHOR is therefore the measured COUNTS, not a semantic: exactly two songs differ, Awakening's eight
+  // entries are interior to their spans, and Fanatics' three split into one interior and two NULLs.
+  {
+    std::size_t songsWithDifferingSets = 0;
+    std::size_t awakeningInterior = 0;
+    std::size_t fanaticsInterior = 0;
+    std::size_t fanaticsNull = 0;
+    bool sawAwakening = false;
+    bool sawFanatics = false;
+    for (std::size_t s = 0; s < akseq::codec::snes::kFf6RomSongCount; ++s) {
+      const auto& song = akseq::codec::snes::kFf6RomSongs[s];
+      if (song.trackCount == 0 || song.romHeader + 0x24 > rom.size()) continue;
+      const auto dec = akseq::codec::snes::decodeFf6RomSong(rom, song);
+      if (!dec.ok()) continue;
+      const std::string name = song.title;
+      bool anyDiffer = false;
+      for (const auto& track : dec.value.tracks) {
+        const bool differs = dec.value.headerTrackPointers[static_cast<std::size_t>(track.index)] !=
+                             track.headerAltPointer;
+        if (differs) anyDiffer = true;
+        if (name == "103 Awakening" && track.headerAltIsInterior) ++awakeningInterior;
+        if (name == "312 Fanatics") {
+          if (track.headerAltIsInterior) ++fanaticsInterior;
+          if (track.headerAltPointer == song.endAddr) ++fanaticsNull;
+        }
+      }
+      if (anyDiffer) ++songsWithDifferingSets;
+      if (name == "103 Awakening") sawAwakening = true;
+      if (name == "312 Fanatics") sawFanatics = true;
+    }
+    Check(sawAwakening && sawFanatics, "both songs whose second set differs are present in the table");
+    Check(songsWithDifferingSets == 2,
+          "exactly the two measured songs have a second pointer set differing from the track pointers (" +
+              std::to_string(songsWithDifferingSets) + "; the measurement says 2)");
+    Check(awakeningInterior == 8,
+          "103 Awakening's EIGHT second-set entries are all interior to their tracks (" +
+              std::to_string(awakeningInterior) + " of 8); the pre-fix tree discarded all eight");
+    Check(fanaticsInterior == 1 && fanaticsNull == 2,
+          "312 Fanatics reads ONE interior second-set entry and TWO NULLs (= the end address) (" +
+              std::to_string(fanaticsInterior) + " interior, " + std::to_string(fanaticsNull) + " null)");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);

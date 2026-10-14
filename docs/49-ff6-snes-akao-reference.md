@@ -2226,6 +2226,206 @@ plays and which therefore exists as cartridge data. That search is the next acti
 the authority for this, and no snapshot-derived table should be baked until the ROM's per-song set has been
 looked for and either found or ruled out.
 
+### 14.5am THE TUNING HYPOTHESIS IS DEAD: FF6's `$1A00` IS A **CONSTANT**, NOT PER-PROGRAM — AND WHERE THE CONSTANTS LIVE
+
+**The Lead's hypothesis was that FF6's `$1A00` carries a per-program tuning that our flat bank ignores.** MEASURED
+across four different songs' snapshots:
+```
+316 The Prelude      $1A00  e1 a0 e1 a0 e1 a0 e1 a0 00 00 e1 a0 e1 a0 00 00
+103 Awakening        $1A00  e1 a0 e1 a0 e1 a0 e1 a0 00 00 e1 a0 e1 a0 00 00
+118 Gau              $1A00  e1 a0 e1 a0 e1 a0 e1 a0 00 00 e1 a0 e1 a0 00 00
+107 Edgar and Sabin  $1A00  e1 a0 e1 a0 e1 a0 e1 a0 00 00 e1 a0 e1 a0 00 00
+```
+**IDENTICAL in all four.** So `$1A00` is a single constant in this driver, exactly as the FF5 workstream found
+for its own `$1A00` ("a single constant, so it carries nothing per-program"). **There is no per-program base
+pitch to bake and no 30-50 cent per-program tuning error to fix.** The tuning half of this item is CLOSED as a
+measured NEGATIVE — and closing it cost one comparison rather than a wrong table.
+
+**AND THE CONSTANTS ARE IN THE ROM, at a named address.** Searched as byte patterns:
+```
+$1A00 first 16 bytes -> ROM 0x05204C
+$1A80 first 16 bytes -> ROM 0x05203A  (and 0x053E60+)
+```
+That is the resident/global table area immediately after the resident sample blob (`0x051EC7..0x051FF4`), and it
+is the same region the eight resident `(start, loop)` pairs are stored verbatim in at `0x052018`. **So the two
+tables the driver reads at key-on are ROM constants at `0x05203A` (ADSR) and `0x05204C` (pitch), not per-song
+data.** The per-song variation seen in the live Mesen capture (`AE D4`, `14 A3`, ... at `$1A80[8..]`) therefore
+comes from something the game writes at runtime that is NOT this constant, and the snapshot's `ff e0` x8 then
+`ff ff` is the un-patched state of that constant.
+
+### 14.5an THE PER-SONG INSTRUMENT SET IS NOT A CONTIGUOUS SRCN LIST IN THE ROM
+
+**Ruled out, with the searches named.**
+1. **The driver's own SRCN sequence for song 6 — `[32, 33, 33, 37, 34, 34, 35, 36]` from `$F601+2v` — does not
+   appear anywhere in the 3 MiB ROM.** So the per-song set is not stored as a plain list of slot numbers.
+2. **The most promising fixture-resident run mapped back to track data, not a table.** A 20-byte run at ARAM
+   `$1D3D` matched ROM `0x087A37`, which is `song 107's header + 0x13D` — INSIDE its track region. Checking the
+   same relative offset in 13 other songs gives 13 different byte runs, i.e. **it is track data that happens to
+   be copied, not a per-song parameter table.**
+3. So the slot -> sample identity map the game CPU writes into `$1B00` is **derived at runtime**, not read as a
+   per-song list from the cartridge — the same shape as `$1A80` (un-patched constant in ROM, real values only in
+   RAM after the game writes them).
+
+**WHAT THIS LEAVES.** The wrong-sample defect's source is the game CPU's own per-song sample-set code. The
+ROM holds the SAMPLES (the chain at `0x051EC7`/`0x054A35`, already fully imported as the 71-row library) and the
+global constants at `0x05203A`/`0x05204C`, but **not a per-song slot->sample table in the forms searched.** The
+remaining candidates are the 65816 routine that fills `$1B00` (its inputs would be a per-song list of sample
+addresses, most likely RELATIVE offsets into the sample chain rather than slot numbers) and any compressed
+per-song resource.
+
+### 14.5ao THE LOAD ORDER IS REAL AND PER-SONG — AND IT IS NOT STORED IN THE ROM IN ANY OF FIVE ENCODINGS
+
+**The cheap oracle the Lead proposed: sort each song's `$1B00` entries by their ARAM ADDRESS**, because the
+loader packs samples in load order, so the address order IS the load sequence. MEASURED for two songs:
+
+```
+107 Edgar and Sabin : slots 0-7 (resident), then 33:strings(21) 32:trumpet(22) 34:horn(16)
+                      35:crash(26) 36:timpani(30) 37:trombone(34)
+316 The Prelude     : slots 0-7 (resident), then 32:harp(35) 33:flute(15) 34:strings(21)
+                      35:choir(14) 36:bassstr(52)
+```
+**The load order is REAL and it is PER-SONG** — each song has its own sequence, and it is NOT the ROM library's
+order (indices `21,22,16,26,30,34` are not ascending; `35,15,21,14,52` likewise).
+
+**BUT THE SEQUENCE IS NOT IN THE ROM.** Searching the cartridge for song 6's load order in five encodings, and
+song 316's in two:
+```
+song 6 [strings, trumpet, horn, crash, timpani, trombone] = indices [21,22,16,26,30,34]
+   as 1-byte indices      -> NOT FOUND
+   as 2-byte LE indices   -> NOT FOUND
+   romAddress low bytes   -> NOT FOUND
+   romAddress as 3-byte   -> NOT FOUND
+   romAddress as 4-byte   -> NOT FOUND
+song 316 [35,15,21,14,52] as 1-byte and 2-byte -> NOT FOUND
+```
+And the 64 bytes immediately BEFORE song 107's header hold no such list either.
+
+**SO THE PER-SONG SET IS COMPUTED, NOT TABLED** — the same shape `$1A80` and `$1B00` themselves have: the ROM
+holds the samples and the global constants, and the per-song ASSIGNMENT is produced at load time by the 65816
+code. **The identified next target is that routine**, in the region already located as 65816 code
+(`0x050510-0x050710`, holding `STA $2140`/`STA $2141` and `REP #$20`), and the search has a starting address
+rather than a cold start.
+
+**AND THE SLOT->SAMPLE MAP OUR BANK USES IS STILL CORRECT FOR THE SNAPSHOT** — §14.5ak's content-verified
+comparison gives 0 disagreements — so this is not a mapping bug but a SOURCE bug: the snapshot is one moment,
+the ROM has no table, and the map is produced per load.
+
+### 14.5ap THE THREE-SURFACE NEGATIVE: DISPLAY, MODAL AND PLAYBACK ALL AGREE — THREE HYPOTHESES RETIRED AT ONCE
+
+**The user's sentence — "The track list shows the correct sample names but the playback is not playing back the
+correct samples" — is a statement that two of our paths disagree. They do not.** Measured for
+`107 Edgar and Sabin`:
+
+| surface | what it says for tracks 1-8 |
+|---|---|
+| **track list** (display path) | trumpet, strings, strings, trombone, horn, horn, crash, timpani |
+| **mapping modal** (Lead's screenshot `scratch/lead/shots/ff6-song6-mapmodal.png`) | INPUT #32 trumpet, #33 strings, #34 horn, #35 crash, #36 timpani, #37 trombone — every OUTPUT a "closest match", no row unmapped |
+| **playback** (`scratch/ff6/three_surfaces.cpp`) | identical: 0 of 8 tracks differ between the display expression and the resolver |
+
+The two code paths really are different expressions —
+`DISPLAY ui/shell.cpp:10619 bank->articulationNames[bank->programMap[program]]` against
+`PLAYBACK akao_bank.cpp:358 articulationForProgram(program)` with its `p % articulations.size()` fallback — and
+they can only diverge when `programMap[program] < 0`, which never happens for this song's emitted programs.
+
+**SO THREE HYPOTHESES ARE RETIRED TOGETHER:** (i) an app-internal display-vs-playback divergence; (ii) the
+`p % n` fallback firing; (iii) the mapping modal naming something the bank does not. **The wrongness the user
+hears is not one of our mapping paths** — it is either the per-song sample SET (the loader question) or how the
+samples SOUND (rate, loop, envelope).
+
+### 14.5aq THE 65816 SONG-UPLOAD DECODE, AND THE GAME'S SONG POINTER TABLE AT `0x053E96`
+
+**The routine at `0x050510` is the SONG UPLOAD, not the sample-set loader.** Decoded from the bytes (opcodes
+listed so the work is checkable — `A9 8D A5 CD D0 1A 29 85 C2 0A 18 65 AA E2 BF 64 A4 B7`):
+
+```
+050514  A9 02        LDA #$02
+050516  8D 41 21     STA $2141        ; APU port 1 = command 2
+050519  A5 1E        LDA $1E
+05051B  8D 40 21     STA $2140        ; port 0 = the byte
+05051E  CD 40 21     CMP $2140        ; WAIT FOR THE APU ECHO
+050521  D0 FB        BNE -5
+050531  0A/18/65 E2  ASL A / CLC / ADC $E2   ; A = 3 x index  -> 3-BYTE ENTRIES
+050538  BF 96 3E C5  LDA $C53E96,X    ; bank $C5 -> ROM 0x053E96
+05053E  BF 97 3E C5 / BF 98 3E C5    ; +1, +2 -> a 24-BIT POINTER in $10/$11/$12
+050550  B7 10        LDA [$10],Y      ; walk the pointed-to data
+```
+
+**AND THE TABLE IT READS IS NEW AND AUTHORITATIVE — the game's own song pointer table, 3 bytes per song:**
+```
+song  0 -> ROM 0x085C7A        song  6 -> 0x086733
+song  5 -> 0x08641E            song 10 -> 0x0878F8   ("107 Edgar and Sabin" header is 0x0878FA)
+```
+**Every entry points exactly TWO BYTES BEFORE a song's header** — the separator §14.5ad measured. Two facts worth
+their own line:
+* **it is indexed by the GAME's song number, and `107 Edgar and Sabin` is index 10, not 6** — our song table's
+  order is NOT the game's index order. That is authoritative for any future question of song identity or
+  numbering, and it corroborates the header table independently.
+* **the APU handshake `A9 02 / 8D 41 21 / … CMP $2140 / BNE` is a reusable search marker** for every CPU->APU
+  transfer routine. The sample-set uploader, if it exists, will carry it.
+
+**The routine uploads the SEQUENCE, so the sample-set loader is a DIFFERENT routine** — reported as a partial
+decode rather than dressed up as the sample-set mechanism.
+
+### 14.5ar ARM (b) ANSWERED: THE SEQUENCE DOES **NOT** SUPPLY THE ENVELOPE — 0 OF 8 TRACKS FOR SONG 6
+
+**The question the Lead set was whether the sequence's own `$DD`/`$E0`/`$DF` commands account for the
+cartridge's per-program `$1A80` table (103 distinct pairs across 128 programs).** MEASURED for `107 Edgar and
+Sabin` (`scratch/ff6/adsr_source.cpp`):
+
+```
+track  src $DD  src $E0  src $DF  emitted ADSR?
+1-8    0        0        0        *** NO -- gets the flat bank default ***  (0 AD, 0 AF, 0 B1)
+
+tracks with an envelope from the sequence: 0 of 8
+```
+**ZERO.** So for this song — the one the user is listening to — **no track receives an envelope from the
+sequence, and all eight fall back to the bank's single flat default (`00 0F 0F 7F 04 01 01 04`).** That is the
+user's *"AND it's missing the ADSR"*, measured, with a number: **0 of 8**.
+
+**AND IT SETTLES THE ARM AS A REAL, FIXABLE GAP RATHER THAN SOMETHING ALREADY HANDLED.** The converter's 739
+converted commands are per-TRACK and timed; the cartridge's `$1A80` is per-PROGRAM. They are different
+mechanisms, and where a song issues no command (this one, and the 41 of 77 songs with no `$DD`/`$E0` at all) the
+per-program value is simply lost. **The fix is to give the bank the per-program envelope — and the source is not
+the ROM constant, nor a snapshot moment (§14.5ae).** The loader decode above now points at where it may live:
+the per-song data the CPU uploads, which the song pointer table indexes.
+
+### 14.5as THE V4 HEADER'S SECOND POINTER SET: READ, MEASURED — AND **"IT IS THE LOOP POINT" IS REFUTED**
+
+**The find.** The 36-byte V4 header holds a u16 block at `header+4` AND ANOTHER at `header+20`. Our reader only
+ever read the first. The second is now read (`akao_snes_v4.cpp`, the track loop in the decoder).
+
+**The counts, over ALL 77 songs:**
+```
+sets identical : 75
+sets DIFFER    :  2 -- "103 Awakening" (all 8 entries) and "312 Fanatics" (tracks 6, 7, 8)
+103 Awakening  : all 8 second-set entries are INTERIOR to their own track's span
+                 (0x6444 -> 0x649D, 0x64F0 -> 0x6522, ... 0x6701 -> 0x6715)
+312 Fanatics   : track 6 interior (0xA369 -> 0xA3A8); tracks 7 and 8 point at the song's END address,
+                 which is this format's encoding for NULL (section 11)
+```
+
+**THE INTERPRETATION I PROPOSED, AND THE MEASUREMENT THAT KILLED IT.** Interior addresses one per track, with
+the sets matching for 75 songs, reads exactly like a per-track LOOP POINT set. **It is not.**
+`scratch/ff6/loop_compare.cpp` puts the header's second set beside the sequence's OWN `$F6` loop destination:
+```
+107 Edgar and Sabin   seq 0x087928  vs header 0x08791E   (+0x0A)   NOT EQUAL
+                      seq 0x0879F6  vs header 0x0879EF   (+0x07)   NOT EQUAL
+                      ... all eight tracks differ, by 7-11 bytes
+103 Awakening         all eight differ as well
+312 Fanatics          all eight differ as well
+```
+**The sequence's loop destination is 7-11 bytes LATER than the second set on EVERY track** — the loop returns to
+a point after the track's initialisation prologue, while the second set points at the track's start. So the
+second set is **not** where the track loops to, and **wiring it into the converter as a loop address would have
+emitted wrong loop points on every song.** The converter was therefore NOT changed.
+
+**WHAT LANDED, AND WHAT IS DELIBERATELY NOT CLAIMED.** The decoder reads the second set and carries it as a
+**measured unknown** — `headerAltPointer`, `headerAltRomAddress`, `headerAltIsInterior` — named after its
+position and not after a semantic, because a semantic was proposed and disproved. **The gate** (`tests/`
+`ff6_opcode_widths.cpp` section 15, checks 55 -> 59) anchors the measured COUNTS, not a meaning: exactly two
+songs differ, Awakening's eight are interior, Fanatics' split one interior and two NULLs. **The meaning of the
+second set is an open question for a future round; nothing may use it as a loop point until it is named.**
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

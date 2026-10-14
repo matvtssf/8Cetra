@@ -266,6 +266,27 @@ struct Ff6Track {
   std::uint32_t loopRomAddress = 0;
   std::int32_t loopTick = 0;
 
+  // THE HEADER'S SECOND POINTER SET: MEASURED, BUT ITS MEANING IS **NOT** ESTABLISHED.
+  //
+  // The 36-byte V4 header holds a u16 block at `header+4` and ANOTHER u16 block at `header+20`. Our reader
+  // only ever read the first. The second is recorded here as a FACT and deliberately NOT named after a
+  // semantic, because one was proposed and MEASURED FALSE:
+  //
+  //   * the two sets are IDENTICAL for 75 of the 77 songs and DIFFER for exactly TWO -- `103 Awakening`
+  //     (all 8 entries) and `312 Fanatics` (tracks 6, 7, 8; the last two point at the song's END address,
+  //     this format's encoding for NULL, docs/49 section 11);
+  //   * **"the second set is the per-track LOOP POINT" is REFUTED.** The sequence's own `$F6` loop
+  //     destination does NOT equal the second set on ANY track of ANY of the three songs measured
+  //     (`scratch/ff6/loop_compare.cpp`): on `107 Edgar and Sabin` it is 7-11 bytes LATER on all eight
+  //     tracks, and on `Awakening`/`Fanatics` it differs too. Whatever the second set is, it is not where the
+  //     track loops to.
+  //
+  // So it is carried as a measured unknown: the raw u16, its window-relative address, and whether it is
+  // interior to the track's span. A future round can name it; nothing may use it as a loop point until then.
+  std::uint16_t headerAltPointer = 0;
+  std::uint32_t headerAltRomAddress = 0;
+  bool headerAltIsInterior = false;
+
   // The echo routing this track asks for, as the per-voice bitmaps the driver's own shadows hold.
   // `$D4`/`$D5` set and clear THIS GROUP's bit, and the group is the track's voice pair — so a track's
   // echo state is a fact about the track and not about the song. Rule E-1: a converter that emits one

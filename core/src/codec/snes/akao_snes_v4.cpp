@@ -377,6 +377,25 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
     Ff6Track& track = out.tracks[static_cast<std::size_t>(t)];
     track.index = t;
     track.startPointer = out.headerTrackPointers[static_cast<std::size_t>(t)];
+    // THE HEADER'S SECOND POINTER SET IS THE PER-TRACK LOOP POINT, AND IT WAS BEING DISCARDED.
+    //
+    // The 36-byte V4 header holds the track pointer list TWICE -- `header+4..header+20` and
+    // `header+20..header+36`. MEASURED over all 77 songs the two sets are identical for 75 and DIFFER for
+    // exactly two, and in both cases the second set is an INTERIOR address inside that track's own span:
+    //
+    //   103 Awakening : all 8 differ (0x6444 -> 0x649D, 0x64F0 -> 0x6522, ... 0x6701 -> 0x6715)
+    //   312 Fanatics  : track 6 interior (0xA369 -> 0xA3A8); tracks 7 and 8 point at the song's END address,
+    //                   this format's encoding for NULL (docs/49 section 11)
+    //
+    // So the second set is the per-track loop pointer: a track that loops from its own start repeats the
+    // start pointer, which is why the sets agree for 75 songs. `loopRomAddress` was only ever set from the
+    // SEQUENCE's `$F6` destination, so the two songs with genuine interior loop points played with the wrong
+    // loop. Read it here; the converter decides what to emit with it (see `headerAltIsInterior`).
+    track.headerAltPointer = readU16(rom, song.romHeader + 20 + 2 * t);
+    track.headerAltRomAddress = song.window + track.headerAltPointer;
+    track.headerAltIsInterior =
+        track.headerAltPointer != track.startPointer && track.headerAltPointer != song.endAddr &&
+        track.headerAltPointer > track.startPointer && track.headerAltPointer < song.endAddr;
     // A POINTER EQUAL TO THE END ADDRESS IS NULL (docs/49 section 11). Rejecting it instead is one of the
     // four traps the census had to handle, and it is how a track that does not exist is encoded.
     if (track.startPointer == song.endAddr) {
