@@ -156,6 +156,64 @@ int main() {
         "every emitted opcode's operand width matches the table" +
             (firstMismatch.empty() ? std::string() : (" - first: " + firstMismatch)));
 
+  // ---- 3. FF6's $DB TUNING IS DROPPED, NOT GUESSED AT A WRONG SCALE -------------------------------
+  //
+  // FF7's 0xD8 Tuning is a signed byte spanning one octave. FF6's $DB scale is NOT established, and this
+  // file's own history records two confident readings of its handler that were both WRONG (a phantom
+  // `asl a,#6`, which was an artefact of disassembling from the wrong offset, and the pitch table at ROM
+  // 0x051C9F, which turned out to be a semitone ladder and not a fine tune). So the command is dropped
+  // with a counted reason, on the same grounds FF5's converter already records for its own tuning command.
+  //
+  // What this asserts is the DECISION, not the scale. If a future round establishes the scale, this
+  // check should be REPLACED with one asserting the conversion, not deleted.
+  //
+  // WHY IT COUNTS THE RAW COMMAND FIRST. The decoder's `$DB` case is a deliberate NO-OP -- it advances
+  // past the operand and emits no event -- so a check that only asserted "no 0xD8 events came out" would
+  // pass whether the converter dropped the tuning or never saw it. That is the same vacuous-check trap as
+  // `--ui-strings en`/`ja` (AGENTS.md section 5): a green light wired to nothing. So the raw count is
+  // asserted alongside, and the corpus really does exercise the path -- MEASURED, `$DB` appears in 8 of
+  // the 77 songs for 15 commands:
+  //
+  //     116 The Phantom Train 1    999 Rumbling 2    206 Spinach Rag 4    207c Overture (part 3) 3
+  //     999 Blazing Fire 1         210a Grand Finale (part 1) 2         301 New Continent 1
+  //     314e Dancing Mad (part 5) 1
+  //
+  // Those are the DECODER's counts, i.e. what its walk reaches before the first loop revisit. The census
+  // reports 9 for Dancing Mad part 5 because it counts the whole file; the walk stops at the loop, which
+  // is the decoder's documented behaviour rather than a discrepancy.
+  {
+    std::size_t rawTuningCommands = 0;
+    std::size_t tuningEvents = 0;
+    std::size_t songsWithTuning = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (decoded.ok()) {
+        const auto found = decoded.value.commandCounts.find(0xDB);
+        if (found != decoded.value.commandCounts.end()) rawTuningCommands += found->second;
+      }
+      const auto seq2 = decodeFf6RomSongToFf7(rom, i);
+      if (!seq2.ok()) continue;
+      bool any = false;
+      for (const akseq::codec::akao::Track& track : seq2.value.tracks) {
+        for (const akseq::codec::akao::Event& e : track.events) {
+          if (e.opcode == 0xD8) {
+            ++tuningEvents;
+            any = true;
+          }
+        }
+      }
+      if (any) ++songsWithTuning;
+    }
+    // The floor is what makes the next check meaningful rather than vacuous. If the decoder ever stops
+    // reaching these commands, THIS fails and says so, instead of the drop quietly checking nothing.
+    Check(rawTuningCommands >= 10,
+          "the corpus really exercises $DB (" + std::to_string(rawTuningCommands) +
+              " raw command(s) decoded; the check below is vacuous without them)");
+    Check(tuningEvents == 0,
+          "no FF6 $DB becomes an FF7 0xD8 Tuning event while the scale is unestablished (found " +
+              std::to_string(tuningEvents) + " in " + std::to_string(songsWithTuning) + " song(s))");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);
