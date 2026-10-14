@@ -49,8 +49,9 @@ click), and the loop-pitch sign was inverted in both drivers (FF5 mean fineTune 
   metadata).
 * **Fades and volume — enumerated, nothing silently lost.** FF5: `$D2` 1843 -> 1865 `0xA8`, `$D3` **104 ->
   104** `0xA9`, `$D4` 710 -> 806 `0xAA`, `$D5` **96 -> 96** `0xAB`, `$F4` **6 -> 6** `0xE9`, `$F5` 1 -> 1,
-  `$F6` **used by no song**, so even that limitation carries a zero count. The anchor rule is applied. The one
-  open sub-question is the LENGTH unit, now **raised and tested structurally**: the fade stepper `$0A62` is
+  `$F6` **used by no song**, so even that limitation carries a zero count. The anchor rule is applied. **And
+  the fades reach the FILE the user plays, not just the model**: across 30 exported FF5 PSFs, `psfinfo --disasm`
+  finds **32 `A9 ExpressionFade`** and **40 `AB PanFade`** events. The one open sub-question is the LENGTH unit, now **raised and tested structurally**: the fade stepper `$0A62` is
   called from two sites inside the tempo routine `$0304`, whose only reference is a `CALL` from `$02C5`, so it
   sits on the tick side; what remains is whether those sites are gated by the tick carry.
 * **`$DB` tuning — FIXED** (3 events; 0.293 cents per unit read from the driver's own `adc`).

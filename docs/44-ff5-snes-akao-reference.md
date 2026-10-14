@@ -4557,5 +4557,108 @@ so the printed `(at +0x...)` is `cur`, an index into the sequence the reader was
 project's offset formatting rather than a claim about the image. `cur = 0x10` is sequence byte 0x10, the header's
 `FF` track-bits byte -- and the mechanism that put it there is section 11.4's, not a mistyped pointer.
 
+### 11.10 HOLD VS RETRIGGER ON "Ahead on our Way": THE MERGED CAPTURE, TWO INSTRUMENT FAULTS, AND A LEAN
+
+**The merge.** `scratch/ff5/ab/capture_series.py` now records `[frame, voice, srcn, pitch, kon, envx]` — the first
+four fields unchanged, so `probe_clean_runs*.py` still reads every older capture. The key-on bit is the `$4C`
+latch, which is what makes "one sustained note" separable from "re-keyed at a new pitch". The static negatives
+that bound this song (the Lead's, §11.9): **0 dangling holds, 0 unresolved-jump stops, and every one of its 8
+programs selects a sample.**
+
+**TWO INSTRUMENT FAULTS, SELF-CAUGHT, RECORDED WITH THEIR NUMBERS:**
+
+1. **Counting SET BITS of the latch gave 1327 key-ons; the correct RISING-EDGE count is 284 — wrong by ~4.7x.**
+   The latch's bit persists across samples, so one key-on reads as `4402 4402 4402 4402 ...` four to six times.
+   A key-on is the transition from clear to set. (The §9.4 latch-undercount from the other side: there it saw
+   28% of ENVX attacks; here it over-reports if you count bits instead of edges.)
+2. **`spanSeconds` was NEGATIVE — -69.9 s on a 130 s capture.** It was computed as
+   `series[-1][0] - series[0][0]`, but the frame counter **wraps at 4096** and rows are appended eight per
+   sample, so the last row can sit a cycle before the first. The span is now the observed wall clock; the frame
+   column's unwrapping is the reader's job. **The next person who reaches for that subtraction will find this.**
+
+**The rates** (`probe_pair_rates.py`; capture **130 s** wall clock, our trace window **40 s**):
+
+| voice | key-ons | /s | | track | note-ons | /s | program |
+|---|---|---|---|---|---|---|---|
+| 0 | 17 | 0.131 | | 1 | 48 | 1.200 | 32 |
+| 1 | 42 | 0.323 | | 2 | 36 | 0.900 | 34 |
+| 2 | 37 | 0.285 | | 3 | 169 | 4.225 | 34 |
+| 3 | 37 | 0.285 | | 4 | 36 | 0.900 | 34 |
+| 4 | 13 | 0.100 | | 5 | 82 | 2.050 | 35 |
+| 5 | 25 | 0.192 | | 6 | 20 | 0.500 | 36 |
+| 6 | 64 | 0.492 | | 7 | 32 | 0.800 | 38 |
+| 7 | 49 | 0.377 | | | | | |
+
+**NO PAIR IS LEGAL ON THIS CAPTURE, and that is the coverage answer.** Applying `program == SRCN` strictly — a
+voice counts only if EVERY SRCN it holds during the window is one of the track's programs — leaves **all seven
+tracks UNPAIRED**, because every voice switches SRCN (voice 1 holds 33 and 35; voice 6 holds 32, 36 and 38; six
+voices hold SRCN 34). So the confound is stronger than "34 cannot separate tracks 2/3/4/7": **no voice is owned by
+one track for the whole window** — the same ownership problem that retracted the program-3 claim in §9.6.
+
+**What the unpaired rates still support, as an INEQUALITY rather than a ratio.** Granting every voice its own
+track — the most generous pairing that could exist — the cartridge's fastest voice runs at **0.492 key-ons/s**
+while our slowest track runs at **0.500/s** and our median at **0.900/s**; our melodic tracks run 2.4x, 4.2x and
+**8.6x** those rates. **So our note-emission rate is at or above the cartridge's key-on rate for every pair that
+could exist, and up to ~9x on the melodic tracks.** That leans toward "we retrigger where the cartridge
+sustains" — the "missing strings notes" shape and a fix in the hold classification — **but it is not the
+mechanical per-pair verdict the question asks for, and it is not written as one.**
+
+**AND IT IS AN UPPER BOUND, because the sustained share came out at 99.7-100% for every voice.** A latch read
+once per sample should not show a track that re-keys 36 times as almost entirely sustained, so the latch is
+missing writes (the read is every ~2 ms; a key-on written and cleared between reads is invisible). **284 is a
+FLOOR, so every ratio above is an upper bound on our over-retriggering.** The measurement that removes the
+caveat uses the ENVX attacks the merged series already carries instead of the latch — a one-line change to the
+rate probe — and it is the named next step for this item.
+
+### 11.11 THE ENVX-ATTACK COMPARISON, SPLIT BY TRACK KIND: ONE TRACK OVER-RETRIGGERS AND TWO DO NOT
+
+**The latch's 284 was a floor, and §9.4 predicted exactly how far under it was. Measured now: ENVX rises beat the
+latch by 2-7x per voice** (`probe_envx_verdict.py`):
+
+| voice | ENVX attacks | /s | latch edges | /s | longest one-pitch plateau (frames) |
+|---|---|---|---|---|---|
+| 0 | 116 | 0.892 | 17 | 0.131 | 7685 |
+| 1 | 155 | 1.192 | 42 | 0.323 | 816 |
+| 2 | 147 | 1.131 | 37 | 0.285 | 549 |
+| 3 | 163 | 1.254 | 37 | 0.285 | 1448 |
+| 4 | 47 | 0.362 | 13 | 0.100 | 1646 |
+| 5 | 174 | 1.338 | 25 | 0.192 | 7685 |
+| 6 | 160 | 1.231 | 64 | 0.492 | 6821 |
+| 7 | 223 | 1.715 | 50 | 0.385 | 2140 |
+
+**AND THE TRACK KIND MATTERS, so the comparison is split rather than pooled.** Our tracks 2, 4, 6 and 7 emit ONE
+key 20-36 times; that is the shape docs/44 gives for a **percussion track**, which issues an `$EA` per hit and
+takes its notes from `60 + noteIndex`, so per-hit retriggering there is CORRECT and its rate is not evidence
+either way. The user's sentence is about the STRINGS, and those are tracks **1 (keys 60..71), 3 (55..77) and 5
+(60..70)**, each with a longest same-key run of **2**.
+
+**The verdict, per melodic track, against the cartridge's fastest voice (1.715 ENVX attacks/s):**
+
+| our track | note-ons/s | ratio vs the fastest voice |
+|---|---|---|
+| 1 | 1.200 | **0.70 — below it** |
+| 5 | 2.050 | **1.20 — within it** |
+| 3 | 4.225 | **2.46 — ABOVE it** |
+
+Every cartridge voice runs **0.362..1.715 attacks/s** and our melodic tracks run **1.200..4.225 note-ons/s**, so
+the two ranges OVERLAP rather than one dominating: **tracks 1 and 5 are at or below the hardware's fastest voice,
+and track 3 is 2.46x above it.** There is no legal voice-to-track pairing on this capture (§11.10), so this is
+the inequality form — but it splits rather than generalising, and the honest sentence is: **if any melodic track
+over-retriggers it is track 3, not the song.**
+
+**AND NO LONG-HOLD-ACROSS-OUR-RUN was found, which removes the other candidate for this song.** The cartridge's
+longest single-pitch plateaus (7685 frames ≈ 128 s on voices 0 and 5) belong to voices whose material contains no
+place where our side emits 5-10 same-key notes; and our melodic tracks' longest same-key run is **2**. So the
+"one attack followed by a long sustain across a run of our notes" shape does not appear in the material that pairs
+with our melodic tracks, and **the hold/tie classification is not the defect for `Ahead on our Way`.**
+
+**What that leaves for the user's sentence, stated as the next measurement rather than a conclusion:** the
+attack RATE matches on two of three melodic tracks, so "missing strings notes" is not a note-emission rate
+problem song-wide; it is either **track 3's 2.46x** (a fix in that track's hold/tie handling) or **the envelope
+SHAPE** — a slow attack on the cartridge against a hard one on ours, which is what "like a legato" describes and
+is an ADSR-shape change rather than a note-emission one. The ENVX series already carries what decides it: the
+rise time from attack to peak per note on the cartridge against the 8 ms release/attack tables our converter
+emits from docs/46.
+
 
 
