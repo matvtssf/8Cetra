@@ -3205,8 +3205,16 @@ The builder keys each articulation's tuning by the FIRST slot holding that sampl
 68 snapshots finds **6 songs where two slots hold the same sample at different tunings**, and only one is
 material: 128 "The Day Will Come" holds sample `$6E6D` at slot 35 (`$A0FC`, -0.23) and slot 38 (`$B0E0`, -2.26), so
 one of the two is two semitones out whichever slot wins. The rest are 3-23 cents. **OPEN**: making the tuning a
-property of the slot rather than of the sample (one articulation per (sample, tuning) pair) is the fix; it is not
-done.
+property of the slot rather than of the sample (one articulation per (sample, tuning) pair) is the fix, and it is
+NOT a one-file change: `MainWindow::ff5BankWithNames` (ui/shell.cpp) joins names to articulations
+**positionally** -- "the bank's articulations are one per COPIED sample in ASCENDING library-position order, so
+the k-th articulation is the k-th wanted position". A clone for a second tuning breaks that order and would hand
+the affected songs' instruments the neighbouring name. The two changes have to land together.
+
+Also measured and clean, so the next round need not: no snapshot has a LOADED slot whose tuning word is the
+`$FFFF` sentinel (0 of 68, `probe_sentinel_slots.py`), so the builder's default of unity key 72 for a skipped word
+is never reached for a slot a song's directory names. If it were, the table's own law reads `$FFFF` as unity key
+69 and the default would be three semitones sharp.
 
 ### 9.3 The three resident wavetables are loops (FIXED, commit 08f406e)
 
