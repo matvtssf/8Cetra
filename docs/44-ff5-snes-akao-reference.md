@@ -4799,5 +4799,58 @@ line. And the origin is read from the fixture's live cell, so a song whose pass 
 and the capture is approximated by the subtraction rather than exactly reconstructed; the two `$00` songs and the
 `$0D` song are named in the diagnostics for exactly that reason.
 
+### 11.14 THE 70-NOTE RESIDUE: THREE CAUSES, AND TWO OF THEM ARE THE SONG
+
+**The measurement** (`scratch/ff5/ab/probe_ceiling_residue.cpp`): for every note whose pitch register exceeds
+`0x3FFF`, reconstruct the octave state from the source's own commands in stream order, attribute the note to the
+last command before it, and report that command. The residue is **not one cause**:
+
+| song | notes | track | the command that put the octave there |
+|---|---|---|---|
+| `20 Royal Palace` | 2 | 1 | **`$E4` operand 14 at tick 170** — an explicit absolute octave in the SOURCE; keys 169/173 follow |
+| `23 Nostalgia` | 20 | 7 | **`$E5` bumps only, 36 before the first offending note**, no `$E4` at all — keys 94/94/97/94 |
+| `46 Intension of the Earth` | 48 | 1 | **`$E5` bumps only, 22 before the first offending note** — keys 95, 98, 102, 107 |
+
+**The verdict is a finding about the SONGS, not a decoder defect.** The driver's `$E5`/`$E6` handlers are
+`INC`/`DEC` on the octave cell with **no mask and no range check** (§11.13), and these two songs issue dozens of
+`$E5` bumps without an `$E4` to re-establish a base, so the octave the driver itself would hold at those notes is
+8 or higher — above the eight classes the pitch path's `2^(octave−4)` shift and the register ceiling can express.
+The register these keys need is 16384 and up where the S-DSP tops out at `0x3FFF`, so **the cartridge is asking
+for a pitch the hardware cannot produce** — what an unchecked counter in the driver does, not something the
+decoder misread. The keys are `octave * 12 + noteIndex + transpose`, so keys 169 and 173 are that arithmetic on
+an `$E4` operand the source really contains.
+
+**What is closed and what is not.** Closed: the octave-origin defect (§11.13), 1,447 notes down to 70, with each
+of the 70 explained by the command that caused it. NOT closed at that point, and a separate item: whether the
+converter should CLAMP those 70 keys before emitting.
+
+**THE CEILING IS 191, DERIVED FROM THE FORMAT AND NOT FROM A CONVENTION — and a 127 clamp I briefly landed was
+WRONG and is retracted here.** I had taken 127 from MIDI's range, and the `127` strings I matched in the sibling
+driver are about **LFO depth** (`kFf6DepthFullScale = 128`), not note keys. The target's own decoder says
+otherwise (`akao_seq.cpp`):
+* a note key is spelled `octave * 12 + (op / 11)`;
+* `case 0xA5: octave = e.operand & 0x0F;` (and `0xA6`/`0xA7` are `(octave ± 1) & 0x0F`) — the octave field is
+  **four bits, 0..15**;
+* the note opcodes top out at `0xD1`, i.e. `op / 11 = 13`.
+So `15 * 12 + 13 = 193` is the largest faithful key and **191 is the practical ceiling** — the same number FF6's
+converter clamps to (`kFf6Ff7KeyMax = 191`, `"note key clamped to FF7's 191 ceiling"`) and the same one
+`akao_snes_v1.cpp` uses. **`Royal Palace`'s keys 169 and 173 ARE representable**, so folding them would have
+discarded pitch the target can carry.
+
+**MEASURED AT THE CORRECTED CEILING** (`scratch/ff5/ab/probe_clamp_effect.cpp`, the converter's own output):
+* **corpus: 136,177 emitted notes, 0 folded, in 0 songs.**
+* **`20 Royal Palace`: 60 emitted notes, max key 173** — the `$E4 14` pair is emitted at the source's own keys.
+**So the guard is in place and fires on NOTHING in this corpus**, which is the better outcome: the source's
+over-ceiling notes are still spellable, and the S-DSP's `0x3FFF` limit stays a PLAYBACK limit rather than
+becoming a conversion fold. The residue's **70** (a register/playback limit) and this **0** (a spelling limit)
+are different quantities, kept separate deliberately: **136,177 of 148,877 decoded notes reach the emitted
+stream** (the difference is rests and the index-12/13 classes, which are not `Note` events), so the two counts
+could never be the same number and are not presented as if they were.
+
+**VERIFIED:** `ctest --test-dir build-ui` **70/70**, `tests/ff5_walkable_export` **0 of 67 refused, 5 checks 0
+failures**. No digest moved at 191 — the clamp fires on nothing — and the `Royal Palace` line above is the
+positive evidence that the ceiling is measured rather than assumed: at 127 the same probe reported 2 folded, at
+191 it reports 0, so the probe distinguishes the two ceilings.
+
 
 

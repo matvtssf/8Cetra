@@ -641,7 +641,11 @@ void emitFf5NoteLike(Build& build, int ff5Ticks, Kind kind, int key, Tally& tall
 
     if (kind == Kind::Note && part == 0) {
       const int clamped = std::clamp(key, 0, kFf5Ff7KeyMax);
-      if (clamped != key) tally.bump("note key clamped to FF7's 191 ceiling");
+      if (clamped != key) {
+        // COUNTED, NOT SILENT. The ceiling is 191 and it is derived in the header from the format's own
+        // four-bit octave field and `op / 11` index; a key above it is one the target cannot spell.
+        tally.bump("note key clamped to FF7's 191 ceiling (the source asked for a pitch the target cannot spell)");
+      }
       ensureOctave(build, clamped / 12);
       build.pushNote(ff5Ff7NoteOpcode(clamped, index), Category::Note, "Note", ticks, clamped);
       build.haveSounding = true;

@@ -421,8 +421,21 @@ struct Ff5ConvertCensus {
   return static_cast<std::uint8_t>((key % 12) * 11 + lengthIndex);
 }
 
-// FF7's key ceiling. A part near it can be pushed past it by a per-instrument transpose, and the
-// clamp is counted rather than silent.
+// FF7's key ceiling, DERIVED FROM THE FORMAT rather than from a MIDI convention. A key is spelled as
+// `octave * 12 + (op / 11)`:
+//   * the octave is a FOUR-BIT field -- `akao_seq.cpp` reads `case 0xA5: octave = e.operand & 0x0F;` (and
+//     `0xA6`/`0xA7` are `(octave ± 1) & 0x0F`), so octave runs 0..15;
+//   * the note index is `op / 11`, and the encoder's note opcodes top out at `0xD1`, i.e. index 13, so the
+//     largest faithful key is `15 * 12 + 13 = 193`.
+// **191 is therefore the practical ceiling, NOT 127** -- 127 is MIDI's convention and this format carries more.
+// MEASURED CONSEQUENCE, and the reason this is not a fold at 127: `Royal Palace` emits keys 169 and 173 after the
+// octave-origin fix, and BOTH ARE REPRESENTABLE here, so folding them would discard pitch the target can spell.
+// The source's over-ceiling notes stay at their own key and the S-DSP's `0x3FFF` register limit remains a
+// PLAYBACK limit (docs/44 section 11.14).
+//
+// AND THE SIBLING DRIVER AGREES BY MEASUREMENT, not by accident: `akao_snes_v4_convert.h`'s `kFf6Ff7KeyMax` is
+// 191 and its converter bumps `"note key clamped to FF7's 191 ceiling"` at the same number, and
+// `akao_snes_v1.cpp` clamps to `0..191` too. One ceiling, three drivers.
 inline constexpr int kFf5Ff7KeyMax = 191;
 
 }  // namespace akseq::codec::snes
