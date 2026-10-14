@@ -593,8 +593,9 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
                                 ? "ARRANGE: FF6's LFO settings were discarded and FF7's default vibrato "
                                   "was used, which is what 'as if you were listening to it in FF7 "
                                   "itself' means"
-                                : "CONVERT: FF6's LFO settings were carried across through the physical "
-                                  "rate law f = 0.144 x (rate + 1) Hz, re-quantised into FF7's grid");
+                                : "CONVERT: FF6's LFO settings were carried across through the driver's own "
+                                  "coupled law (increment = ((rate + 1) x 256 / depth) & ~3) with its rate "
+                                  "calibrated on the cartridge (kFf6LfoStepHz), re-quantised into FF7's grid");
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;

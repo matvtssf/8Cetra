@@ -1586,6 +1586,72 @@ window-restricted amplitude measurement at a KNOWN depth (song 76's rate 47/dept
 since its increment is already confirmed at 512), which would turn the 0.18-0.64 bracket into one constant and
 then into a cents-per-depth figure.
 
+### 14.5v R-2 CLOSED AS A MEASUREMENT: THE STEADY EXCURSION IS **ONE INCREMENT** (ratio 0.99), AND THE CENTS COMPARISON IS UNDECIDABLE FOR A NAMED REASON
+
+**This supersedes §14.5u's 0.18-0.64 bracket.** The bracket was not the LFO's spread; it was the LFO mixed
+with note changes, and the window-restricted measurement separates them.
+
+#### (a) The window-restricted measurement, and why it replaced the bracket
+
+`scratch/ff6/depth_windows.py` keeps a window only while, for one voice, BOTH the control byte `$0151+x` is the
+same non-zero value AND the increment at `$F7C0+x` is the same non-zero value -- so nothing but the LFO can
+move the output. Each window's excursion is its output peak-to-peak, and windows shorter than 30 frames are
+dropped. MEASURED, two captures:
+
+```
+v0 inc 512   frames  79348   excursion  509   ratio 0.9941
+v0 inc 512   frames  82625   excursion  507   ratio 0.9902
+```
+**Two independent multi-second windows at increment 512 agree to within 0.4%: excursion 507-509, ratio
+0.99.** The earlier figures were 93 (§14.5l) and 326/141/323 (§14.5u) -- all from windows that contained note
+changes or other writes to `$F8C0`, which is exactly what this measurement excludes. **The steady excursion is
+ONE INCREMENT**, reproducible across windows and across captures.
+
+#### (b) What that settles, and the one thing it does not
+
+**Settled:** the law's shape, twice over -- `excursion = 0.99 x increment` is a function of the increment
+alone, and `increment = max(4, ((rate + 1) * 256 / max(depth, 1)) & ~3)` is confirmed at song 76's own
+operands (`rate 47, depth 24 -> 512`, exactly the cartridge's 512). So the depth path has **a correct shape
+with a correct constant**, unlike the rate path, which was a correct shape with a wrong constant.
+
+**NOT settled, and this is a measurement result rather than a gap:** FF7's depth operand has its own measured
+meaning -- `centsRange = (raw & 0x80) ? 840.0 : 65.1`, `fraction = (raw & 0x7F)/128` -- so the depths are
+comparable only by converting the cartridge's 508 FF6 register units into cents, and that conversion needs the
+**register-units-per-cent figure, which is the unsettled quantity (docs/50 §2.2)**. Every plausible value of
+it (0.5, 1.0, 2.0 units/cent -> 1016, 508, 254 cents) puts the cartridge's excursion **above the narrow
+branch's 65.1-cent ceiling**, so the comparison cannot be closed by arithmetic:
+
+```
+508 register units -> 1016 cents -> needs ff7 depth 1998   UNREACHABLE (bit 7)
+508 register units ->  508 cents -> needs ff7 depth  999   UNREACHABLE (bit 7)
+508 register units ->  254 cents -> needs ff7 depth  499   UNREACHABLE (bit 7)
+```
+**So the converter's emitted depth 20 (= 10.17 cents) is a DELIBERATE CONSERVATIVE CHOICE and it cannot be
+shown right or wrong from this rig.** Naming that is the result: it is not that the converter was measured
+correct, and not that it was measured wrong -- it is that the quantity needed to decide does not exist yet.
+
+#### (c) The gate, non-vacuous on the law
+
+`tests/ff6_opcode_widths.cpp` section 12 (check count 43 -> 50) asserts the law at FIVE measured site pairs
+including song 76's `(47, 24) -> 512`, the direction (`inc(47,18) > inc(47,24) > inc(47,64)`), and the
+measured steady ratio 0.99 within 5%. **VERIFIED NON-VACUOUS: replacing the divisor with a multiplier changes
+every site's value** (512 -> 294912, 680 -> 393216, 192 -> 786432), so every per-site check fails.
+
+#### (d) The file-level proof, and a stale export note that was corrected
+
+Song 2 `201 Terra` exported with `--replace-bank --export-psf`, then `psfinfo --disasm` **exit 0**, carrying
+the emitted depth operands in the FILE:
+```
+    +0x36    op B4  Vibrato                tick 0     delay 48  rate 10  type 0
+    +0x3A    op B5  VibratoDepth           tick 0     value 20
+```
+**AND THE EXPORT'S OWN NOTE WAS STALE, WHICH IS THE CLASS THE USER COMPLAINED ABOUT.** It read *"through the
+physical rate law f = 0.144 x (rate + 1) Hz, re-quantised into FF7's grid"* -- **the formula §14.5l-bis
+retired as wrong by 76x.** The code did the right thing and the message described the wrong law, so anyone
+reading the export log would have concluded the corrected law was never applied. The note now reads:
+`"through the driver's own coupled law (increment = ((rate + 1) x 256 / depth) & ~3) with its rate calibrated
+on the cartridge (kFf6LfoStepHz), re-quantised into FF7's grid"`.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

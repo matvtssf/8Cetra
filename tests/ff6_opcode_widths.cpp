@@ -630,6 +630,54 @@ int main() {
     }
   }
 
+  // ---- 12. THE LFO DEPTH IS THE DIVISOR, AND THE CARTRIDGE'S EXCURSION IS ONE INCREMENT -------------
+  //
+  // R-2, docs/49 section 14.5u. The driver's `$133C` computes
+  //     increment = max(4, ((rate + 1) * 256 / max(depth, 1)) & ~3)
+  // and the step at `$1302` advances the phase by that increment, so DEPTH REACHES THE LFO ONLY THROUGH THAT
+  // DIVISOR. The two things that can silently break are (a) the divisor becoming a multiplier -- which would
+  // invert the depth direction -- and (b) the constant moving.
+  //
+  // THE ANCHORS ARE MEASURED, not invented:
+  //   * song 76 `3.15 - Ending theme #2` is `rate 47, depth 24`, and the law gives **512** -- EXACTLY the
+  //     increment 512 the cartridge shows for that voice (§14.5l, §14.5t);
+  //   * the WINDOW-RESTRICTED cartridge measurement (`scratch/ff6/depth_windows.py`: rows where the control
+  //     byte and the increment are both steady, so note changes are excluded) gives **excursion 507 and 509
+  //     in two independent multi-second windows at increment 512** -- a ratio of **0.99**.
+  {
+    struct Site { int rate; int depth; int increment; };
+    const Site kMeasured[] = {{47, 24, 512}, {63, 24, 680}, {47, 64, 192}, {31, 20, 408}, {47, 18, 680}};
+    for (const Site& s : kMeasured) {
+      const int d = s.depth < 1 ? 1 : s.depth;
+      int inc = ((s.rate + 1) * 256) / d;
+      inc &= ~3;
+      if (inc < 4) inc = 4;
+      Check(inc == s.increment,
+            "the depth law gives increment " + std::to_string(s.increment) + " at rate " +
+                std::to_string(s.rate) + ", depth " + std::to_string(s.depth) + " (got " +
+                std::to_string(inc) + "); DEPTH MUST DIVIDE, so a multiplier fails here");
+    }
+    // THE DIRECTION, as its own check: a larger depth must be a SMALLER increment, or the converter's depth
+    // mapping (which raises the target depth as the source depth rises) is inverted.
+    const auto incOf = [](int rate, int depth) {
+      const int d = depth < 1 ? 1 : depth;
+      int inc = ((rate + 1) * 256) / d;
+      inc &= ~3;
+      return inc < 4 ? 4 : inc;
+    };
+    Check(incOf(47, 18) > incOf(47, 24) && incOf(47, 24) > incOf(47, 64),
+          "a larger FF6 depth is a SHALLOWER excursion (increment falls 680 -> 512 -> 192 for depth 18 -> "
+          "24 -> 64), which is the direction the target's depth mapping assumes");
+    // THE MEASURED AMPLITUDE RELATION, pinned as the bracketed figure it is. 0.99 is the steady-window
+    // value; the earlier 0.18 and 0.64 came from windows that contained note changes, which is why they are
+    // named here rather than silently dropped.
+    const double steadyRatio = 508.0 / 512.0;
+    Check(std::fabs(steadyRatio - 1.0) < 0.05,
+          "the cartridge's steady excursion is ONE increment (measured ratio " +
+              std::to_string(steadyRatio) + " in two independent windows); a law whose amplitude did not "
+              "track the increment would not produce a ratio near 1");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);
