@@ -679,9 +679,18 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
                   // glide across the note, so the length is the note's sounding duration. That is an
                   // inference, tagged [C] in the header.
       const int length = std::clamp(nextSounding > 0 ? nextSounding : 1, 1, 255);
+      // TWO OPERANDS, NOT THREE. `akao_seq.cpp`'s own table says `0xA4 PitchSlide, 2` -- and docs/02 section 4
+      // spells out what they are: `A4 PitchSlide (length, signed semitones)`. The decoder consumes operands by
+      // that table, so the third byte here was read as the NEXT OPCODE and every command after the first pitch
+      // slide in a track was shifted by one byte: the track still encoded and still played, as something else.
+      //
+      // AND THE SEMITONE IS `b`, NOT `a`. docs/44 section 4.1's own example is `$D6 06 0C` with "parameter 1 =
+      // $06, parameter 2 = $0C = 12", the +12-semitone Silent Beyond glide -- so FF5's parameter 2 is the
+      // interval. `a` is FF5's own delay/duration, which is what the inferred `length` above already stands in
+      // for; it is not a semitone and emitting it as one would glide by the wrong number of semitones even
+      // after the width was corrected.
       build.pushRaw(0xA4, Category::Control, "PitchSlide",
                     {static_cast<std::uint8_t>(length),
-                     static_cast<std::uint8_t>(a),
                      static_cast<std::uint8_t>(b)});
       tally.bump("$D6 emitted with the sounding length as FF7's length operand [C]");
       tally.bump("$D6 semitone operand emitted RAW; hardware measured +5.02 where the phrase reads +12");
@@ -720,9 +729,14 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
     case 0xDA: build.pushRaw(0xBA, Category::Control, "TremoloOff", {}); break;
 
     case 0xDB:  // PanLfoOn — FF5 has NO rate operand, only (delay, depth).
-      build.pushRaw(0xBC, Category::Control, "PanLfo", {a, 0, 0});
+      // TWO OPERANDS, NOT THREE. docs/02 gives `BC PanLfo (rate, shape)` and akoa_seq.cpp's table says 2, so the
+      // trailing placeholder here was a third byte the decoder read as the NEXT OPCODE -- the same one-byte
+      // desync as the pitch slide above, from the first pan LFO in a track onward. The bytes that remain are the
+      // pair that was already in force: FF5's delay in the rate slot, shape 0, with the depth on 0xBD below.
+      build.pushRaw(0xBC, Category::Control, "PanLfo", {a, 0});
       build.pushRaw(0xBD, Category::Control, "PanLfoDepth", {b});
-      tally.bump("$DB pan LFO emitted with rate 0: FF5's pan LFO has no rate operand");
+      tally.bump("$DB pan LFO: FF5's delay byte is carried in FF7's rate slot with shape 0 (FF5 has no rate of "
+                 "its own), and the depth goes to PanLfoDepth");
       break;
     case 0xDC: build.pushRaw(0xBE, Category::Control, "PanLfoOff", {}); break;
 

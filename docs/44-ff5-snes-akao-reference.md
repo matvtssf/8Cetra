@@ -3452,6 +3452,39 @@ tie is being emitted as a note. Track 5's classes are note=121 too, with holds o
 
 
 
+### 9.7 Two emitted opcodes had the WRONG OPERAND WIDTH, and the desync was visible in the file
+
+Found by the FF6 round's audit (`scratch/ff6/audit_converter_opcodes.py`, which compares every `pushRaw` operand
+count against the decoder's own table in `akao_seq.cpp`), reproduced here, and it is the "jumbled sequences" class
+exactly: the decoder consumes operands by that table, so a command emitted one byte too wide makes the operand
+after its last real one the NEXT OPCODE, and the track desyncs from that byte onward while still encoding and
+still playing.
+
+| site | was | table and docs say | now |
+|---|---|---|---|
+| `akao_snes_v3_convert.cpp` `$D6` -> `0xA4` PitchSlide | 3 operands `{length, a, b}` | 2: `(length, signed semitones)` (docs/02 section 4) | `{length, b}` |
+| `akao_snes_v3_convert.cpp` `$DB` -> `0xBC` PanLfo | 3 operands `{a, 0, 0}` | 2: `(rate, shape)` (docs/02 section 4) | `{a, 0}` |
+
+**THE SEMITONE IS FF5's SECOND OPERAND, and docs/44 section 4.1 is the witness**: its own example is `$D6 06 0C`
+with "parameter 1 = `$06`, parameter 2 = `$0C` = 12", the +12-semitone Silent Beyond glide. Emitting `a` in that
+slot -- which is what the old 3-byte form effectively did, since the decoder read the first two -- would have
+glided by FF5's delay byte even after the width was corrected.
+
+**BEFORE AND AFTER, on 218 "The Silent Beyond" (ROM index 51), exported through the ROM route:**
+
+* BEFORE the fix, `psfinfo --voice-trace` on the exported PSF **refuses the file**:
+  `error: UnknownOpcode: track 5: opcode 0xFF has no established meaning (VGMTrans maps it to EVENT_UNIMPLEMENTED)`
+  -- the stream the converter wrote could not be walked at all.
+* AFTER the fix the same export parses: 154 note-on(s) in the first 40 s, 71.6 BPM at 17.45 ms/tick.
+* The audit reports **0 problems** for the file (and 0 for the FF6 converter too), `ctest` is **67 of 67** with
+  zero warnings, and both `$D6`/`$DB` sites carry the table's width.
+
+**WHAT LET THIS THROUGH, recorded because it will happen again**: the whole suite was green with these two rows
+wrong, and so was playback. Nothing in this tree checked an emitted command's WIDTH against the table the decoder
+reads. The audit script does, and the durable fix is an output-level check -- convert a corpus, re-walk the emitted
+bytes with the table, and require a clean parse -- which is not written yet. docs/11 section 11.16 counts
+`PitchSlide` at 164 events across 12 songs, so this was not a corner of the corpus.
+
 ### 9.5 Ops notes for the next round
 
 * The MCP port takes many requests per connection; 9831 paced iterations of two calls each (2 ms sleep) ran clean
