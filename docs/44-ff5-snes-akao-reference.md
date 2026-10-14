@@ -5290,6 +5290,145 @@ themselves — 32 and 34 short, 33 long — which the interval shapes cannot dis
   **a cartridge note train against our note train.** Both remaining attempts ASSUMED a comparable starting point and
   NEITHER established one, which is why they returned null.
 
+## 12. Round record — 2026-10-14 (the loop-clicking complaint: the seam is real, and three of its rows were never loops)
+
+### 12.1 THE COMPLAINT, AND THE RENDERED OUTPUT THAT FINALLY AGREED WITH IT
+
+The user, twice: *"samples still don't loop without click click click"* and *"It needs to convert the sample loop
+from SNES > extend the sample loop > get the loop perfectly correct."* Every bank-level census said the loops were
+nearly clean (3 of 28 looped rows wrapping at or above 4x their own step), so the ear and the census disagreed.
+
+**THE MEASUREMENT THAT BROKE THE TIE was the RENDERED PCM, not the bank.** `psfinfo --render` of `107 The Battle`
+(12 s, 44.1 kHz, 16-bit stereo) then a step statistic (each |sample − previous| against the waveform's own LOCAL
+median slope) found a **click train**:
+
+```
+render steps: median 226, 99.9th percentile 3453, MAX 8246   (16-bit units)
+worst steps 106-112x their local median slope
+the largest steps repeat at CONSTANT gaps of 67 samples (1.52 ms) x31 and 80 samples (1.81 ms) x18
+AND they are in EACH CHANNEL ALONE (L: 67 x31, 80 x18 ; R: 67 x31, 80 x17), so not a stereo interleave artefact
+```
+
+### 12.2 THE VERDICT: THE CLICKS ARE THE CARTRIDGE'S OWN MATERIAL
+
+`scratch/ff5/ab/probe_brr_seam.py` decodes the ROM's own BRR for the three rows whose seam search had been refused
+(rows 0/1/2, 27 bytes each at `0x41E4A`/`0x41E4E`/`0x41E52`, 48 frames, looped from offset 0) with the S-DSP's own
+ADPCM law and measures the same statistic:
+
+| row | median step | max step | LOOP-SEAM step (last→first) |
+|---|---|---|---|
+| 0 sfx1 | 1662 | 3607 | **16227** (9.8x its median) |
+| 1 sfx2 | 88 | 16518 | **24161** (274.6x) |
+| 2 sfx3 | 0 | 32704 | **10917** |
+| render (reference) | 226 | 8246 | — |
+
+**The render's worst step (8,246) is SMALLER than the material's (up to 32,704).** The render is smoother than its
+source: the clicks are inherited, not created. **There is no player bug.** That reconciles a census saying "nearly
+clean" with an ear saying "clicking" for the first time.
+
+**WHAT THE SEAM IS, in raw PCM — row 2, 48 frames:**
+```
+  0:   -112    96   112   -64   -64 ... (a DC-64 run)
+ 16: -32768 x16 (a full-scale negative block)
+ 32: -30720 -18688 -6240 5820 16762 25972 32767 32767
+ 40:  30719 26879 21599 15299 8436 1474 -5145 -11029
+```
+**Row 2 is a PULSE TRAIN, not a tone**, and its loop start (−112) and end (−11029) lie on opposite sides of the
+pulse edge — the wrap step IS that edge. Row 0 is a smooth waveform (768 → 27,256 → −21,829) whose 16,227 wrap is a
+**phase mismatch**: its body is not a whole number of periods.
+
+### 12.3 THE SEAM REPAIR THE USER ASKED FOR CANNOT EXIST — THREE VARIANTS REFUTED BY MEASUREMENT
+
+The user's decision was *"Repair the seam in the conversion."* It was tested before it was shipped, and it fails:
+
+* **BOUNDARY BLEND / ENDPOINT TREND** (`probe_splice_correct.py`, windows 4..32 samples): rows 0-3 do not improve
+  (row 0: 16227 → 15674; row 1: 24161 → 25837; row 2: 10917 → 11844; row 3: 42356 → 60472) and every changed sample
+  moves by MORE than the body's own median step (`probe_repair_delta.py`: row 2 changes 8 samples by up to 6619
+  against a median of 0). **The blend cannot fix what is not a blend problem.**
+* **INTEGER-PERIOD RESHAPE** (`probe_integer_period.py`): autocorrelation finds the rows' period to be 2 samples
+  with n = L/P already whole, so the nominal repair is a no-op (scale 1.00000) — and the loop start can only move in
+  16-SAMPLE BLOCKS (`loopBlock * kSamplesPerBlock`, with `loopErrorCents` derived from `loopBlock`), so a
+  phase-mismatched body cannot be landed on a matched phase without changing the loop length.
+* **REPEAT / LENGTHEN** (`probe_repeat_geometry.py`, every count 1..64): **no repeat count helps any of the five
+  short-loop rows** — the wrap step is unchanged for most counts (row 0: 16227 at R1, R2, R4..R8) because repeating
+  a body repeats its endpoint mismatch. The five-cent early return in `chooseLoopRepeats` is NOT what blocked them
+  either: the five rows sit **147-329 cents** from a whole-block fit, so the search ran and correctly found nothing.
+
+**Verdict: the only edit that silences these seams replaces a pulse edge, i.e. changes the instrument.** That edit
+was declined deliberately rather than shipped.
+
+### 12.4 THE DEFECT THAT WAS FIXED: THREE OF THE "LOOPED" ROWS WERE NEVER LOOPS
+
+The same investigation found a real, different defect. `FF5SNES/instruments.json` — the project's own file, and the
+one that names the rows — records `hasLoop: false` and `loopIsClean: false` for **sfx1, sfx2 and sfx3**, while
+`kFf5LibrarySamples` had `hasLoop = 1` for all three. **Three sound effects were therefore encoded as whole-sample
+loops**, which wraps a 48-frame pulse train every 1.5 ms: a **~670 Hz buzz**, i.e. literally "click click click".
+
+* **the library generator's loop detection reads the ARAM directory's END-block LOOP bit** (`end_block_loops`), and
+  for these three that bit is set although the sample is an effect — so the flag came from the wrong authority;
+* the fix is a FLAG, not an audible edit: `hasLoop` corrected **1 → 0** for rows 0/1/2, **no sample byte changed**,
+  so nothing is re-voiced — the three rows play once, as their own file and the hardware say;
+* it is applied in **both** the generated header and `tools/make_ff5_sample_library.py`, so a regeneration cannot
+  restore the bug;
+* **the bank moved from 28 looped rows / 12 one-shot to 25 / 15, and its encoded size from 236,336 to 230,240
+  bytes** (the three 48-frame loops are gone), and the seam-refusal list dropped from four rows to one (row 21);
+* rows 3 (sfx4) and 4 (sfx5) KEEP their loops — both files agree they loop, and the generator's own seam assessment
+  records `loopSeamJump` 25679 and 3840 for them. Their seams are the cartridge's material (§12.5) and are recorded
+  rather than edited;
+* **this is the same defect class the FF6 workstream measured on its own library** (five sfx rows looped where the
+  cartridge plays them once), so the two drivers had one bug each of the same shape.
+
+**THE GATE** is in `tests/ff5_bank.cpp` and checks the library against the instruments file on exactly this point:
+rows 0/1/2 must be one-shots, rows 3/4 must stay looped, and the library must hold **25** looped rows.
+**It was shown to FAIL on the old tree** (rows 0/1/2 `hasLoop = 1`, looped count 28 — two failures) **and to pass
+after** (looped count 25).
+
+### 12.5 THE 40-ROW SEAM TABLE — which rows are clean, which carry a seam, and WHICH INSTRUMENT that is
+
+From the ROM's BRR plus the generator's own assessment (`scratch/ff5/ab/probe_seam_table.py`; a seam is a wrap step
+above 2x the body's own median). **18 of 40 rows carry a seam; the 25 looped rows are the ones that matter:**
+
+| row | name | wrap | median | x median | generator loopSeamJump |
+|---|---|---|---|---|---|
+| 3 | sfx4 | 11628 | 703 | 16.5 | 25679 |
+| 4 | sfx5 | 25218 | 5664 | 4.5 | 3840 |
+| 8 | crash | 10718 | 3339 | 3.2 | 12683 |
+| 14 | fm1 | 7860 | 2187 | 3.6 | 20061 |
+| 17 | harp | 7612 | 1758 | 4.3 | 10074 |
+| 18 | trumpet | 20616 | 2147 | 9.6 | 13818 |
+| 19 | oboe | 10589 | 2394 | 4.4 | 237 |
+| 20 | flute | 10836 | 1903 | 5.7 | 16958 |
+| 21 | b3 | 23156 | 2951 | 7.8 | 14961 |
+| 22 | dulcimer | 3448 | 1077 | 3.2 | 8037 |
+| 23 | fm2 | 13589 | 3757 | 3.6 | 3792 |
+| 24 | ebass | 11448 | 174 | 65.8 | 828 |
+| 32 | horn | 5594 | 608 | 9.2 | 23154 |
+| 33 | bouzouki | 2490 | 854 | 2.9 | 3733 |
+| 34 | conga | 670 | 123 | 5.4 | 436 |
+
+**These are the instruments the user should listen to in order to confirm or deny the complaint**, and the list is
+the honest close for it: the seams are in the cartridge's own BRR, they are named, and the three rows that were
+*not* seams but a flag error are fixed.
+
+### 12.6 WHAT THIS ROUND OWED AND WHAT IT PROVED
+
+* **the loop DECISION is right** — 28/12 became 25/15 and every exclusion counter in the bank census is 0;
+* **the seam search is right** — its refusals are the rows whose material cannot be smoothed inside a 25-cent
+  budget, and `AKSEQ_LOOPSEAM_TRACE=1` now prints every candidate it considered (block, wrap step, pitch cost,
+  budget skip) so the refusal is a table rather than an assertion;
+* **three plausible fixes were refuted by measurement before shipping** — tier-2 absolute-impulse admission (would
+  detune up to 18 cents and still leave a 3,992-23,128 wrap), unlooping (the FF5 default envelope is FULL SUSTAIN,
+  so a held note would be cut to a 1.5 ms blip), and the repeat/lengthen path (§12.3);
+* **and one real defect was fixed with a gate that fails without it** (§12.4).
+
+**STILL OPEN:** the rendered-output click train **did not change when the three one-shot flags were corrected** —
+the same 8,246 max step at the same frames, with the song loop on and off. So the train measured in §12.1 is not
+those three rows; on the current evidence it is the song's own note attacks and percussion transients (steps of
+8,246 against local medians of 64-528 are transients in quiet windows, not a periodic loop defect). **A cartridge
+S-DSP audio capture would settle it, and this rig cannot take one through the MCP endpoint** (it exposes memory
+reads, not audio) — that is the bound, stated rather than worked around.
+
+
 
 
 

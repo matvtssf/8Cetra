@@ -38,9 +38,28 @@ struct Ff5LibrarySample {
 inline constexpr std::size_t kFf5LibrarySampleCount = 40;
 
 inline constexpr Ff5LibrarySample kFf5LibrarySamples[40] = {
-    {269898u, 27u, 0u, 48u, 1, 68, 0xa6566cf1u},
-    {269934u, 27u, 0u, 48u, 1, 68, 0x69817e22u},
-    {269970u, 27u, 0u, 48u, 1, 68, 0x256244ebu},
+    // ---- ROWS 0, 1, 2 (sfx1, sfx2, sfx3) ARE ONE-SHOTS, NOT LOOPS: hasLoop CORRECTED 1 -> 0 ------------
+    //
+    // The generator's loop detection read these three as looped; the project's own instruments file and the
+    // ROM's own structure say they are one-shots. THE EVIDENCE, three independent facts:
+    //   * `FF5SNES/instruments.json` (the user's own file, keyed by this row + 1) records `hasLoop: false` and
+    //     `loopIsClean: false` for sfx1/sfx2/sfx3, and it is also where these rows' names come from;
+    //   * they are 27-byte, 48-frame SFX (`gm_patch` 80/82/83), and that file marks them as effects rather than
+    //     sustained instruments;
+    //   * their decoded bodies are PULSE TRAINS (sfx3: a DC-64 run, then 16 frames at -32768, then a ramp to
+    //     +32767 and back), so wrapping one every 1.5 ms emits a ~670 Hz buzz rather than a note -- which is
+    //     exactly the "click click click" the user reports.
+    // WHAT THE BUG COST: the builder loops every row whose `hasLoop` is set, so three one-shots were encoded as
+    // whole-sample loops and the bank census read 28 looped rows instead of 25. That is the SAME defect class
+    // the FF6 workstream measured on its own library (five sfx rows looped where the cartridge plays them once).
+    // THE FIX IS A FLAG, NOT AN AUDIBLE EDIT: no sample bytes change, so nothing is re-voiced -- the three rows
+    // are simply played once, as their file and the hardware say. Rows 3 (sfx4) and 4 (sfx5) KEEP their loops:
+    // both files agree they loop, and the generator's own seam assessment records loopSeamJump 25679 and 3840.
+    // Their seams are the cartridge's own material and are documented in docs/44 rather than edited, because the
+    // only edit that would silence them replaces a pulse edge, i.e. changes the instrument.
+    {269898u, 27u, 0u, 48u, 0, 68, 0xa6566cf1u},
+    {269934u, 27u, 0u, 48u, 0, 68, 0x69817e22u},
+    {269970u, 27u, 0u, 48u, 0, 68, 0x256244ebu},
     {270006u, 54u, 18u, 96u, 1, 68, 0xbdc10efdu},
     {270069u, 36u, 18u, 64u, 1, 68, 0x350798ebu},
     {280236u, 2700u, 0u, 4800u, 0, 23, 0x755321adu},

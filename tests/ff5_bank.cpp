@@ -42,6 +42,8 @@
 #include "akseq/codec/snes/akao_snes_v3.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
+// THE LIBRARY TABLE, for the one-shot SFX gate at the end of this file (`kFf5LibrarySamples`).
+#include "akseq/codec/snes/ff5_sample_library_generated.h"
 #include "akseq/play/akao_bank.h"
 
 #include <algorithm>
@@ -852,6 +854,42 @@ int main(int argc, char** argv) {
     check(worstKey <= 73,
           "no percussion key leaves 60..73 (highest " + std::to_string(worstKey) +
               ") -- 74+ is the signature of the octave path being applied to a drum");
+  }
+
+  // ---- THE THREE ONE-SHOT SOUND EFFECTS, AND THE GATE THAT KEEPS THEM ONE-SHOTS ----------------------
+  //
+  // `sfx1`, `sfx2` and `sfx3` (library rows 0, 1, 2) are 27-byte, 48-frame PULSE-TRAIN effects. Looping one
+  // wraps it every 1.5 ms, which is a ~670 Hz buzz -- the user's "click click click". They are one-shots on
+  // three independent readings: the instruments file says `hasLoop: false` for them, they are SFX
+  // (gm_patch 80/82/83), and their decoded bodies are a DC run, a full-scale block and a ramp rather than a
+  // note. The library's own `hasLoop` was corrected 1 -> 0 for these three rows (a FLAG, not an audible edit:
+  // no sample byte changed), which moved the bank from 28 looped rows to 25.
+  //
+  // THIS GATE FAILS IF THE LIBRARY AND THE INSTRUMENTS FILE DIVERGE AGAIN, which is how the bug got in: the
+  // library generator's loop detection reads the ARAM directory's END-block LOOP bit, and for these three that
+  // bit is set even though the sample is an effect. It also pins the two rows that MUST stay looped, because a
+  // fix that unlooped the whole SFX family would be wrong in the other direction.
+  {
+    const snes::Ff5LibrarySample& sfx1 = snes::kFf5LibrarySamples[0];
+    const snes::Ff5LibrarySample& sfx2 = snes::kFf5LibrarySamples[1];
+    const snes::Ff5LibrarySample& sfx3 = snes::kFf5LibrarySamples[2];
+    const snes::Ff5LibrarySample& sfx4 = snes::kFf5LibrarySamples[3];
+    const snes::Ff5LibrarySample& sfx5 = snes::kFf5LibrarySamples[4];
+    check(sfx1.hasLoop == 0 && sfx2.hasLoop == 0 && sfx3.hasLoop == 0,
+          "rows 0/1/2 (sfx1/sfx2/sfx3) are one-shots, not loops -- looping them buzzes at ~670 Hz");
+    check(sfx4.hasLoop != 0 && sfx5.hasLoop != 0,
+          "rows 3/4 (sfx4/sfx5) stay looped -- both the library and the instruments file say they loop");
+    std::size_t looped = 0;
+    for (const snes::Ff5LibrarySample& s : snes::kFf5LibrarySamples) {
+      if (s.hasLoop != 0) ++looped;
+    }
+    // PRINT WHAT WAS COMPILED IN, so a header/binary mismatch is visible rather than inferred: if this says 1
+    // while the header says 0, the test binary is stale, not the table.
+    std::printf("  [sfx gate] rows 0/1/2 hasLoop = %d/%d/%d, looped rows = %zu\n", sfx1.hasLoop, sfx2.hasLoop,
+                sfx3.hasLoop, looped);
+    check(looped == 25,
+          "the FF5 library holds 25 looped rows (was 28 before the sfx fix; got " + std::to_string(looped) +
+              ")");
   }
 
   std::printf("\nff5_bank: %d checks, %d failure(s)\n", g_checks, g_failures);

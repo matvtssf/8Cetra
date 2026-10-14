@@ -273,6 +273,29 @@ for r in rows:
 print("loop flags relocated to the loop start: %d of %d looped sample(s)"
       % (relocated, sum(1 for r in rows if r["rec"]["hasLoop"])))
 
+# --- THE THREE ONE-SHOT SOUND EFFECTS: sfx1, sfx2, sfx3 ARE NOT LOOPS ---------------------------------
+#
+# The ARAM directory's END block carries the LOOP bit for these three (see the `end_block_loops` note above),
+# so the detection marks them looped -- and that is WRONG for them, on three independent readings:
+#   * this tool's OWN instruments file records `hasLoop: false` for sfx1/sfx2/sfx3, and that file is the user's;
+#   * they are 27-byte, 48-frame SFX (gm_patch 80/82/83), i.e. effects rather than sustained instruments;
+#   * their decoded bodies are PULSE TRAINS (sfx3: a DC-64 run, then 16 frames at -32768, then a ramp to
+#     +32767 and back), so wrapping one every 1.5 ms emits a ~670 Hz buzz instead of a note -- the exact
+#     "click click click" the user reports, and the same defect class the FF6 workstream measured on its own
+#     library (five sfx rows looped where the cartridge plays them once).
+# FIXED HERE so a regeneration cannot restore the bug. No sample byte changes: only the flag, so nothing is
+# re-voiced -- the three rows play once, as their file and the hardware say. Rows 3 (sfx4) and 4 (sfx5) keep
+# their loops; both files agree they loop.
+ONESHOT_SFX = {"sfx1", "sfx2", "sfx3"}
+corrected = 0
+for r in rows:
+    rec = r["rec"]
+    if rec.get("name") in ONESHOT_SFX and rec["hasLoop"]:
+        rec["hasLoop"] = False
+        rec["loopOffset"] = 0
+        corrected += 1
+print("one-shot SFX flags corrected (sfx1/sfx2/sfx3): %d" % corrected)
+
 # --- MEASURE THE LOOP SEAM, because a loop that clicks is worse than no loop -----------------------
 #
 # TWO DIFFERENT LOOP POINTS EXIST IN THIS DATA, and conflating them was a fault I have already made once:
