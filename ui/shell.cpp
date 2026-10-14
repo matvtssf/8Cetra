@@ -3,6 +3,7 @@
 #include "aram_pane.h"
 #include "driver_change_dialog.h"
 #include "export_dialog.h"
+#include "help_dialogs.h"
 #include "icons.h"
 #include "insert_dialogs.h"
 #include "new_song_dialog.h"
@@ -2932,6 +2933,27 @@ void MainWindow::buildUi() {
   connect(restartAction, &QAction::triggered, this, &MainWindow::restartApplication);
   viewMenu->addAction(restartAction);
 
+  // The Options menu.
+  auto* optionsMenu = submenuText(menuBarForStrip_, "menu.options");
+  {
+    auto* prefsAction = menuText(optionsMenu, "menu.options.preferences");
+    prefsAction->setShortcut(QKeySequence::Preferences);
+    connect(prefsAction, &QAction::triggered, this, &MainWindow::openPreferencesDialog);
+  }
+
+  // The Help menu.
+  auto* helpMenu = submenuText(menuBarForStrip_, "menu.help");
+  {
+    auto* helpAction = menuText(helpMenu, "menu.help.help");
+    helpAction->setShortcut(QKeySequence::HelpContents);
+    connect(helpAction, &QAction::triggered, this, &MainWindow::openHelpDialog);
+
+    helpMenu->addSeparator();
+
+    auto* aboutAction = menuText(helpMenu, "menu.help.about");
+    connect(aboutAction, &QAction::triggered, this, &MainWindow::openAboutDialog);
+  }
+
   refreshEditActions();
 
   // NO HUD. The status bar's bottom-right corner held Undo and Redo buttons, and the user asked for them to
@@ -3742,9 +3764,11 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
     // redrawing the whole client to say something the status bar can say. The BINDINGS are what the user
     // needs; the panel was how GDI had to deliver them.
     case Qt::Key_F1:
+      openHelpDialog();
+      event->accept();
+      return;
     case Qt::Key_Question:
-      // `uiText`, not `tr`: pressing F1 used to print the literal key `help.bindings` into the status bar,
-      // because `tr` resolved to QObject::tr, which has no translator behind it (docs/21).
+      // `uiText`, not `tr`: pressing ? prints the bindings summary into the status bar.
       statusBar()->showMessage(uiText("help.bindings"), 15000);
       event->accept();
       return;
@@ -3840,6 +3864,21 @@ void MainWindow::openNewSongDialog() {
   NewSongDialog dialog(theme_, this);
   if (dialog.exec() != QDialog::Accepted) return;  // Cancel is a real answer, not an error
   newSong(QString::fromStdString(dialog.driverId()), dialog.trackCount());
+}
+
+void MainWindow::openPreferencesDialog() {
+  PreferencesDialog dialog(theme_, this);
+  dialog.exec();
+}
+
+void MainWindow::openAboutDialog() {
+  AboutDialog dialog(theme_, this);
+  dialog.exec();
+}
+
+void MainWindow::openHelpDialog() {
+  HelpDialog dialog(theme_, this);
+  dialog.exec();
 }
 
 void MainWindow::refreshSongPanel() {
@@ -5447,6 +5486,8 @@ std::vector<std::string> MainWindow::uiStringsReport() const {
   // shadowed-bridge defect was eventually proven.
   const char* keys[] = {
       "menu.file",           "menu.edit",          "menu.edit.undo",     "menu.edit.modulation",
+      "menu.options",        "menu.options.preferences", "menu.help",   "menu.help.help",     "menu.help.about",
+      "preferences.title",   "about.title",
       "transport.reverb",    "transport.snap.off", "transport.loop.on",  "transport.bpm",
       "transport.position",  "status.noundo",      "io.wav.export",      "pane.envelope",
       "app.tab.instruments", "instrument.name",
@@ -5947,6 +5988,15 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
   // Photographing a dialog needs it CONSTRUCTED and SHOWN, not exec()d - a modal loop blocks the timer
   // that takes the picture. So each branch builds the real dialog with representative values and hands
   // it back for the caller to show.
+  if (which == QLatin1String("preferences")) {
+    return new PreferencesDialog(theme_, this);
+  }
+  if (which == QLatin1String("about")) {
+    return new AboutDialog(theme_, this);
+  }
+  if (which == QLatin1String("help")) {
+    return new HelpDialog(theme_, this);
+  }
   if (which == QLatin1String("open")) {
     return new OpenChoiceDialog(theme_, this);
   }

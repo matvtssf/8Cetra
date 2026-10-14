@@ -17,6 +17,8 @@
 #include <QTimer>
 
 #include <cstdio>
+#include "akseq/version.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -32,10 +34,12 @@ int main(int argc, char** argv) {
   // musical pun and the user's own choice of spelling, so it is written exactly as they gave it.
   QApplication::setApplicationName(QStringLiteral("8Cetra"));
   QApplication::setOrganizationName(QStringLiteral("8Cetra"));
+  QApplication::setApplicationVersion(QString::fromUtf8(akseq::version::kDisplayString));
 
   QCommandLineParser parser;
   parser.setApplicationDescription(QStringLiteral("8Cetra — Akao Sequencer"));
   parser.addHelpOption();
+  parser.addVersionOption();
   QCommandLineOption folderOption(QStringLiteral("folder"),
                                   QStringLiteral("Folder of .minipsf songs to list."),
                                   QStringLiteral("path"));

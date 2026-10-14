@@ -11,7 +11,12 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 576> kCatalog = {{
+inline constexpr std::array<Entry, 588> kCatalog = {{
+    {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
+    {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
+    {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
+    {"about.title", "About 8Cetra", "8Cetra について"},
+    {"about.version", "Version {version}", "バージョン {version}"},
     {"action.export", "Export PSF", "PSF書き出し"},
     {"action.exportMidSf2", "Export MID/SF2", "MID/SF2書き出し"},
     {"action.exportWav", "Export WAV", "WAV書き出し"},
@@ -46,6 +51,7 @@ inline constexpr std::array<Entry, 576> kCatalog = {{
     {"arrangement.write.off", "write mode off for track {track}", "トラック {track} のライトモード OFF"},
     {"arrangement.write.on", "write mode ON for track {track}: mixer drags write into the song", "トラック {track} のライトモード ON: ミキサー操作が曲に書き込まれます"},
     {"dialog.cancel", "Cancel", "キャンセル"},
+    {"dialog.close", "Close", "閉じる"},
     {"dialog.ok", "OK", "OK"},
     {"driver.alloc", "CHANNEL MAPPING", "チャンネル割り当て"},
     {"driver.alloc.alterning", "tracks map one to one; a ringing ADSR release may take another channel", "トラックとチャンネルは 1 対 1 ですが、ADSR リリースが鳴っている間は別のチャンネルを使うことがあります"},
@@ -279,9 +285,14 @@ inline constexpr std::array<Entry, 576> kCatalog = {{
     {"menu.file.importMidi", "Import MIDI...", "MIDIを読み込む..."},
     {"menu.file.new", "New Song...", "新規楽曲..."},
     {"menu.file.quit", "Exit", "終了"},
+    {"menu.help", "Help", "ヘルプ"},
+    {"menu.help.about", "About 8Cetra...", "8Cetra について..."},
+    {"menu.help.help", "Help...", "ヘルプ..."},
     {"menu.insert", "Insert", "挿入"},
     {"menu.insert.meter", "Insert Time Signature Change...", "拍子変更を挿入..."},
     {"menu.insert.tempo", "Insert Tempo Change...", "テンポ変更を挿入..."},
+    {"menu.options", "Options", "オプション"},
+    {"menu.options.preferences", "Preferences...", "環境設定..."},
     {"menu.view", "View", "表示"},
     {"menu.view.lanes", "Effect lanes", "エフェクトレーン"},
     {"menu.view.language", "Language", "言語"},
@@ -353,6 +364,7 @@ inline constexpr std::array<Entry, 576> kCatalog = {{
     {"pane.measures", "MEASURES", "小節"},
     {"pane.sample", "SAMPLE VIEW", "サンプル表示"},
     {"pane.samples", "SAMPLES", "サンプル一覧"},
+    {"preferences.title", "Preferences", "環境設定"},
     {"rack.no.values", "no {effect} values on this track", "このトラックに {effect} の値はありません"},
     {"rack.tempo", "Tempo", "テンポ"},
     {"reverb.col.aram", "Buffer", "バッファ"},

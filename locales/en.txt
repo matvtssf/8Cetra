@@ -685,6 +685,11 @@ transport.meter.hint = time signature, e.g. 4/4 - edits this song's signature in
 menu.insert = Insert
 menu.insert.tempo = Insert Tempo Change...
 menu.insert.meter = Insert Time Signature Change...
+menu.options = Options
+menu.options.preferences = Preferences...
+menu.help = Help
+menu.help.help = Help...
+menu.help.about = About 8Cetra...
 insert.tempo.title = Insert a Tempo Change
 insert.meter.title = Insert a Time Signature Change
 insert.measure = Measure
@@ -697,6 +702,17 @@ insert.meter.unit = Beat Value
 insert.meter.note = The note value must divide evenly into the song's tick resolution, so 1, 2, 4, 8, 16, 32 and 64 work and 5 or 7 do not.
 dialog.ok = OK
 dialog.cancel = Cancel
+dialog.close = Close
+
+# Preferences dialog.
+preferences.title = Preferences
+
+# About dialog.
+about.title = About 8Cetra
+about.description = Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).
+about.version = Version {version}
+about.build = Pre-preview development build
+about.credits = Akao Sequencer Project
 status.insert.tempo = inserted {bpm} bpm at tick {tick} on track {track}
 status.insert.meter = inserted time signature {meter} at tick {tick} on track {track}
 status.insert.cancelled = insert cancelled

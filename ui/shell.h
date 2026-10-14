@@ -897,6 +897,9 @@ class MainWindow : public QMainWindow {
   QLabel* emptyHint_ = nullptr;
   // The New Song dialog, shared by the File menu and the Song panel's button so they cannot diverge.
   void openNewSongDialog();
+  void openPreferencesDialog();
+  void openAboutDialog();
+  void openHelpDialog();
   // (No `sidebarBody_`: the per-tab content column is gone along with the fixed left column. The rail
   // swaps tabs and the stack swaps panes, which is all the old column did.)
   int mmlTabIndex_ = 3;  // the rail's MML entry

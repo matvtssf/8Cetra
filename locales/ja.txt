@@ -530,6 +530,11 @@ transport.meter.hint = 拍子（例: 4/4）。この曲の拍子をその場で�
 menu.insert = 挿入
 menu.insert.tempo = テンポ変更を挿入...
 menu.insert.meter = 拍子変更を挿入...
+menu.options = オプション
+menu.options.preferences = 環境設定...
+menu.help = ヘルプ
+menu.help.help = ヘルプ...
+menu.help.about = 8Cetra について...
 insert.tempo.title = テンポ変更の挿入
 insert.meter.title = 拍子変更の挿入
 insert.measure = 小節
@@ -542,6 +547,17 @@ insert.meter.unit = 拍の音符値
 insert.meter.note = 音符の長さは曲のティック分解能を割り切れる必要があります（1・2・4・8・16・32・64 は可、5 や 7 は不可）。
 dialog.ok = OK
 dialog.cancel = キャンセル
+dialog.close = 閉じる
+
+# Preferences dialog.
+preferences.title = 環境設定
+
+# About dialog.
+about.title = 8Cetra について
+about.description = スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。
+about.version = バージョン {version}
+about.build = プレビュー前 開発ビルド
+about.credits = Akao Sequencer プロジェクト
 status.insert.tempo = ティック {tick}（トラック {track}）に {bpm} bpm を挿入しました
 status.insert.meter = ティック {tick}（トラック {track}）に拍子 {meter} を挿入しました
 status.insert.cancelled = 挿入をキャンセルしました
