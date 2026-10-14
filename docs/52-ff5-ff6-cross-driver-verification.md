@@ -585,3 +585,12 @@ gate — each converter is internally consistent, its tallies name a reason, and
 the sibling driver is put beside it. The user's own instruction ("look at what we have for the FF4 and FF7
 drivers to help — many opcodes may be similar as they are incremental versions") is what turns a tally into a
 test.
+
+**AND THE COMPLETENESS HALF OF THE SAME REQUEST, measured rather than asserted.** "Evaluate ALL opcodes" has a
+weaker form that is cheap to check and was never checked: *is any opcode that the corpus USES left unhandled?*
+Enumerating every source opcode from `0xD2`-`0xFF` (FF5) and `0xC0`-`0xFF` (FF6) through the production decode
+path, taking those with `sites > 0`, and looking for a `case 0xNN` in the corresponding converter returns **no
+opcode without a case, in either driver**. So nothing is silently ignored: every command either converts, or
+drops with a tally that names a reason, and the work this round has been about the QUALITY of those
+decisions — five of which the asymmetry test above proved wrong. The audit is one command and worth re-running
+after any new command is added to either driver.
