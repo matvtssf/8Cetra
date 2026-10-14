@@ -2091,6 +2091,48 @@ refuse rather than pick (no articulation, or the mapped one) so a harp can never
 the per-song map so the harp's GM patch lands on the harp — but choosing between them changes what every
 unmapped program sounds like, so it needs the Lead's call rather than my guess.
 
+### 14.5ai THE PER-TRACK INSTRUMENT CELL WAS **NOT** ESTABLISHED, AND THE SEARCH FOUND A STRUCTURAL ANOMALY INSTEAD
+
+**The job: find FF6's analogue of FF5's `dp $5C + 2t + 1` (`Ff5Track::srcnDp`), so the converter can emit each
+track's starting program. I did not find it, and I am reporting that plus what the search established rather
+than guessing an address on the user's highest-priority item.**
+
+**What was read, and what it gives.**
+* **The per-voice shadow map**, from every `mov !abs±index,a` store in the driver image: `$F600`, `$F620`,
+  `$F640`, `$F660`, `$F6A0`, `$F6C0`, `$F720`, `$F740`, `$F760`, `$F780`, `$F8A0`, `$F8C0`, `$F8E0`, `$F900`
+  (plus their +1 halves). The known members are `$F740/$F741` = pitch (fed from `$1A00+y`) and
+  `$F900/$F901` = ADSR (fed from `$1A80+y`), both established in §14.5af. **No cell in that family holds a
+  sample number**, so the instrument is not in the pitch/ADSR shadow group.
+* **The handler regions** around the decodes already done (`$1538`, `$1568`, `$157B`, `$158D`, `$174E`) — the
+  `$DC` ProgramChange handler was not located by inspection, so its destination cell is not named.
+
+**THE ANOMALY, MEASURED, BECAUSE IT BOUNDS WHERE THE CELL CAN BE.** The SPC700 can only reach the DSP by
+writing the APU ports `$2140`-`$2143`. Counted:
+```
+references to $2140-$2143 in the WHOLE 3 MiB ROM : 538
+references inside the driver image 0x050710..0x051EB6 : 0
+```
+**The driver image contains ZERO port references.** The hits elsewhere include real 65816 code just BELOW the
+driver (`0x05006a`, `0x05009c`: opcode `8d` = `STA abs`, i.e. `STA $2140`), which is the CPU side that uploads
+the SPC program — not the APU driver. And the port-shaped hits in the LIVE 64 KiB ARAM
+(`$499B`, `$4BC0`, `$4C20`, `$50F7`, `$5148`, `$56A4`, `$56BF`, `$5853`, `$6715`, `$6876`, `$7A6D`, `$7E66`,
+`$7F6B`, `$886C`) **do NOT match the ROM at the `+0x050510` delta**, so they are **sample data that
+coincidentally matches the pattern**, not code: 29 hits in 64 KiB of essentially random BRR is what coincidence
+looks like.
+
+**WHAT THIS MEANS, STATED AS A BOUND RATHER THAN A CONCLUSION.** Either the FF6 driver's DSP writes live in a
+part of the SPC program I have **not** mapped (the image I verified byte-for-byte is `ARAM $0200..$19A6`, and
+`$4900`-`$8900` of live ARAM is sample data), or the writes reach the DSP through a path whose operands are not
+the literal port addresses. **Until that is resolved the per-track instrument cell cannot be located by
+searching the region I have, which is exactly why the address is not being guessed.**
+
+**WHAT THE CELL MUST LOOK LIKE, so the next attempt has a target.** It is a **per-track byte** (or a per-track
+word) holding the current SRCN/sample number, **0..63**, read when a note keys on; it must be **written by the
+`$DC` handler's operand**, and it must be **per-track rather than per-voice** (FF5's is indexed `2t+1` because
+the driver keeps a track record with the instrument at that offset). The cheapest decisive test is therefore
+**measurement rather than more reading**: poll candidate per-track cells while a song issues `$DC` changes and
+take the byte that tracks the operand. That is the next step, and it needs the emulator.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

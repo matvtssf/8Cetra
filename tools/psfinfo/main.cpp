@@ -1548,7 +1548,7 @@ int renderSong(const fs::path& path, const fs::path& outPath, double maxSeconds,
 // and the D4/D5 commands in the song's own sequence - and prints, side by side, what reaches the PSX side
 // and what cannot.
 //
-// It is a REPORT, not a converter: `codec::snes::ff4EchoToPsx` is the one function that maps, and this
+// It is a REPORT, not a converter: `codec::snes::psxReverbFromEchoDelay` is the one function that maps, and this
 // calls it rather than restating its arithmetic, so a reader can check the table against the code.
 //
 // The snapshot is the authority for the registers (a .spc stores the 128 DSP registers at file offset
@@ -1639,20 +1639,20 @@ int ff4EchoReport(const fs::path& path, double delayOverrideMs) {
                 lastFeedback, lastFir);
   }
 
-  // THE TWO COLUMNS. Left is FF4, right is what the PSX side can hold. `ff4EchoToPsx` is the function the
+  // THE TWO COLUMNS. Left is FF4, right is what the PSX side can hold. `psxReverbFromEchoDelay` is the function the
   // converter calls, so this table cannot drift from the conversion.
   const int volume = lastVolume >= 0 ? lastVolume : static_cast<int>(evolL);
-  const akseq::codec::snes::Ff4EchoMapping mapping =
-      akseq::codec::snes::ff4EchoToPsx(volume, delay);
+  const akseq::chip::PsxReverbChoice mapping =
+      akseq::chip::psxReverbFromEchoDelay(volume, delay);
   std::printf("\n  %-34s | %s\n", "FF4 (S-DSP echo)", "PSX (8Cetra reverb)");
   std::printf("  %-34s-+-%s\n", "----------------------------------",
               "---------------------------------------------------------------");
   std::printf("  %-34s | 0xEA ReverbDepth %u of %u (%.1f%% wet)\n",
               ("echo volume " + std::to_string(volume) + "/127 (EVOL)").c_str(),
               static_cast<unsigned>(mapping.depth),
-              static_cast<unsigned>(akseq::codec::snes::kFf7ReverbDepthFullWet),
+              static_cast<unsigned>(akseq::chip::kPsxReverbDepthFullWet),
               100.0 * static_cast<double>(mapping.depth) /
-                  static_cast<double>(akseq::codec::snes::kFf7ReverbDepthFullWet));
+                  static_cast<double>(akseq::chip::kPsxReverbDepthFullWet));
   std::printf("  %-34s | NOT CONVERTED - the PSX reverb has no feedback register; the\n",
               ("echo feedback " + std::to_string(lastFeedback >= 0 ? lastFeedback : efb) +
                "/127 (EFB)")
@@ -1681,7 +1681,7 @@ int ff4EchoReport(const fs::path& path, double delayOverrideMs) {
   // THE TWO READINGS, BOTH PRINTED. Hall is emitted for every FF4 conversion (the user's request); the
   // nearest-extent rule is what the converter used before and is still computed, so a reader can see what
   // the choice used to be and how far Hall's own extent is from the single FF4 tap.
-  const double hallClosest = akseq::codec::snes::ff4ClosestHallPathMs(delay);
+  const double hallClosest = akseq::chip::closestHallPathMs(delay);
   std::printf("  %-34s |   Hall's extent %.1f ms is %.1f ms past the tap; its CLOSEST path\n", "",
               mapping.presetLongestPathMs, std::fabs(mapping.delayErrorMs));
   std::printf("  %-34s |   to it is %.1f ms (%.1f ms %s)\n", "", hallClosest,
@@ -1698,7 +1698,7 @@ int ff4EchoReport(const fs::path& path, double delayOverrideMs) {
   // where the nearest-extent rule would have put it.
   std::printf("\n  the reachable PSX presets, by their own delay fields\n");
   std::printf("  %-4s %-14s %10s %10s %12s\n", "type", "name", "shortest", "longest", "vs FF4");
-  for (const auto& preset : akseq::codec::snes::psxReverbInfo()) {
+  for (const auto& preset : akseq::chip::psxPresets()) {
     std::printf("  %-4u %-14s %8.1f ms %8.1f ms %+10.1f ms%s%s\n", preset.type, preset.name,
                 preset.shortestPathMs, preset.longestPathMs, preset.longestPathMs - delay,
                 preset.type == mapping.reverbType ? "  <- chosen" : "",

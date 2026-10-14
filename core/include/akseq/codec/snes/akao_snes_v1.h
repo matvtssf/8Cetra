@@ -111,7 +111,7 @@
 //   D5 EchoFeedbackFIR         dropped                               BOTH operands: EFB has no PSX
 //                                                                     register (the preset fixes the
 //                                                                     decay) and the PSX reverb has no
-//                                                                     user FIR. See ff4EchoToPsx.
+//                                                                     user FIR. See psxReverbFromEchoDelay.
 //   D6 PitchSlideOn            0xA4 PitchSlide (2)                   delay dropped
 //   D7 TremoloOn               0xB8 Tremolo (3) + 0xB9 depth (1)     depth goes to 0xB9, not 0xB8
 //   D8 VibratoOn               0xB4 Vibrato (3) + 0xB5 depth (1)     same reason
@@ -180,6 +180,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include "akseq/chip/psx_reverb.h"
 #include <span>
 #include <string>
 #include <vector>
@@ -361,7 +362,7 @@ struct SnesConvertOptions {
   // (measured: FF7 program 42 -> `42 % 22` -> a one-shot timbale in place of the looped strings).
   bool replaceSoundbank = false;
   // DERIVE THE REVERB PRESET FROM THE SONG'S OWN ECHO. When true (the default) `reverbType` is chosen by
-  // `ff4EchoToPsx` from `echoDelayMs`; when false, `reverbType` above is used as given. True by default
+  // `psxReverbFromEchoDelay` from `echoDelayMs`; when false, `reverbType` above is used as given. True by default
   // because FF4 has echo enabled in 66 of 67 snapshots while the previous default (7) names NO preset at
   // all - `reverbPresetForType` returns null for 0 and for anything >= the table size - so an imported
   // FF4 song played with the echo switched off entirely.
@@ -407,52 +408,17 @@ struct SnesConvertOptions {
 // 80 ms slap, and Hall's network (extent 504.5 ms) is the only reachable preset whose comb/all-pass
 // structure holds a tail of that length. The nearest-extent answer is still COMPUTED and REPORTED - see
 // `nearestExtentType` - so the rule that was replaced is on the record rather than deleted.
-struct PsxReverbInfo {
-  unsigned type = 0;  // the `reverbType` value
-  const char* name = "";
-  double shortestPathMs = 0.0;
-  double longestPathMs = 0.0;  // the extent: the preset's longest delay path
-};
-
-// The reachable presets, types 1..6. Type 0 is Room and `reverbPresetForType(0)` returns nullptr, so Room
-// is NOT reachable in this project and is deliberately not a candidate.
-[[nodiscard]] std::span<const PsxReverbInfo> psxReverbInfo() noexcept;
-
-// One FF4 echo setting as far as the PSX side can express it. `feedbackConverted` and `firConverted` are
-// constants - false - and are fields rather than comments so a caller cannot forget them.
-struct Ff4EchoMapping {
-  unsigned reverbType = 4;              // the preset the FF4 conversion emits: Hall (see above)
-  const char* presetName = "Hall";
-  double presetLongestPathMs = 0.0;     // that preset's extent
-  double delayErrorMs = 0.0;            // presetLongestPathMs - echoDelayMs; negative means the tail is shorter
-  // THE RULE THAT WAS REPLACED, KEPT AS A READING. A pure "match the FF4 delay" rule picks by extent, and
-  // for FF4's 80 ms echo that is Half Echo (79.9 ms). Reported so the difference between the two choices is
-  // visible in `psfinfo --ff4-echo` and in the conversion diagnostics, rather than only in this comment.
-  unsigned nearestExtentType = 4;
-  const char* nearestExtentName = "Hall";
-  double nearestExtentErrorMs = 0.0;    // that preset's extent minus the FF4 delay
-  std::uint16_t depth = 0;              // 0xEA depth, 0..10240, where 10240 is the observed full-wet value
-  bool feedbackConverted = false;
-  bool firConverted = false;
-};
-
-// The 0xEA depth the player treats as full wet (`spu_reverb.h` setDepth), exposed so a test and the
-// reporting mode do not have to re-type it.
-inline constexpr std::uint16_t kFf7ReverbDepthFullWet = 10240;
-
-// Map an FF4 echo volume (EVOL, 0..127) and echo delay (EDL, ms) onto what the PSX reverb can express.
-// Pure: no state and no side effects, so the table psfinfo prints is the table the converter uses.
-[[nodiscard]] Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept;
-
-// Just the preset choice, for the sequence header, which needs the type and not the depth. The FF4
-// conversion emits HALL for every delay (see `ff4EchoToPsx`), so the delay is accepted and ignored: it is
-// kept in the signature because callers have one and because the reading it would have decided is still
-// available as `Ff4EchoMapping::nearestExtentType`.
-[[nodiscard]] unsigned ff4ReverbTypeForDelay(double echoDelayMs) noexcept;
-
-// The Hall preset's own delay path closest to the FF4 echo delay, in ms - the number that answers "what
-// does the FF4 tap best match inside Hall". Measured from the preset table, not described.
-[[nodiscard]] double ff4ClosestHallPathMs(double echoDelayMs) noexcept;
+// THE PSX REVERB CHOOSER MOVED TO `akseq/chip/psx_reverb.h`, because it describes the two CHIPS
+// rather than any one game's driver: the source is a driver's echo delay and the target is the six PSX
+// presets. FF4 was the first caller, not the owner -- FF5 calls it too and FF6 will. `using` aliases
+// keep the FF4-side spelling short in this header's own declarations.
+using PsxReverbPreset = chip::PsxReverbPreset;
+using PsxReverbChoice = chip::PsxReverbChoice;
+using chip::closestHallPathMs;
+using chip::kPsxReverbDepthFullWet;
+using chip::psxPresets;
+using chip::psxReverbFromEchoDelay;
+using chip::reverbTypeForDelay;
 
 // The PSX DECAY field (0..15, the low nibble of 0xB0) the converter emits for an FF4 GAIN rate. FITTED
 // FROM MEASUREMENT rather than calibrated: the field is the argmin of |the PSX field's own decay time -

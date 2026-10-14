@@ -14,6 +14,7 @@ add_library(akseq_chip STATIC
   spu_adpcm.cpp
   spu_adsr.cpp
   spu_voice.cpp
+  psx_reverb.cpp
 )
 
 # Source layout does not mirror the include layout: headers are core/include/akseq/chip/ and sources

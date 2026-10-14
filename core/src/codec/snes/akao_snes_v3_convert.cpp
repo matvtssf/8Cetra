@@ -21,9 +21,11 @@
 //     every truncated track is named in diagnostics.
 
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
-// THE PSX REVERB PRESET TABLE AND ITS CHOOSER (`psxReverbInfo`, `ff4EchoToPsx`) live beside the V1/FF4
-// converter that first needed them. They are included rather than copied so the two drivers cannot drift to
-// different preset tables -- the drift FF4's own comment warns about.
+// THE PSX REVERB PRESET TABLE AND ITS CHOOSER (`chip::psxPresets`, `chip::psxReverbFromEchoDelay`) live in
+// `akseq/chip/psx_reverb.h`, because they describe the two CHIPS rather than any one game's driver -- FF4 was
+// the first caller, not the owner. They are included rather than copied so the drivers cannot drift to
+// different preset tables; `akao_snes_v1.h` re-exports them as aliases for the FF4-side spelling.
+#include "akseq/chip/psx_reverb.h"
 #include "akseq/codec/snes/akao_snes_v1.h"
 
 #include <algorithm>
@@ -1146,7 +1148,7 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     if (options.echoDelayMs > 0.0) {
       echoDelayMs = options.echoDelayMs;  // an explicit override wins, e.g. from a caller that measured it
     }
-    const Ff4EchoMapping echo = ff4EchoToPsx(0, echoDelayMs);
+    const PsxReverbChoice echo = psxReverbFromEchoDelay(0, echoDelayMs);
     seq.reverbType = static_cast<std::uint16_t>(echo.reverbType);
     char line[512];
     std::snprintf(line, sizeof(line),

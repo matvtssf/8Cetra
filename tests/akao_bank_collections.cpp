@@ -1410,8 +1410,8 @@ int main() {
   // ---------------------------------------------------------------------------------------------
   std::printf("\n[12] FF4 echo -> PSX reverb\n");
   {
-    const std::span<const akseq::codec::snes::PsxReverbInfo> presets =
-        akseq::codec::snes::psxReverbInfo();
+    const std::span<const akseq::chip::PsxReverbPreset> presets =
+        akseq::chip::psxPresets();
     AKSEQ_CHECK_EQ(presets.size(), 6u);
     // Type 0 is Room and `reverbPresetForType(0)` is null, so the candidate list must start at 1 and
     // must not contain Room: offering an unreachable preset would be offering silence.
@@ -1423,13 +1423,13 @@ int main() {
 
     // THE WET VOLUME, full scale onto full scale. 127 -> 10240 exactly, 0 -> 0, and the raw byte
     // 70 -> 5644 rather than 70: passing the byte through was the old behaviour and asks for 0.7% wet.
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4EchoToPsx(127, 80.0).depth,
-                   akseq::codec::snes::kFf7ReverbDepthFullWet);
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4EchoToPsx(0, 80.0).depth, 0);
-    const akseq::codec::snes::Ff4EchoMapping prelude = akseq::codec::snes::ff4EchoToPsx(70, 80.0);
+    AKSEQ_CHECK_EQ(akseq::chip::psxReverbFromEchoDelay(127, 80.0).depth,
+                   akseq::chip::kPsxReverbDepthFullWet);
+    AKSEQ_CHECK_EQ(akseq::chip::psxReverbFromEchoDelay(0, 80.0).depth, 0);
+    const akseq::chip::PsxReverbChoice prelude = akseq::chip::psxReverbFromEchoDelay(70, 80.0);
     std::printf("  volume 70/127 -> depth %u of %u; delay 80 ms -> type %u '%s' (longest %.1f ms, "
                 "%+.1f ms)\n", static_cast<unsigned>(prelude.depth),
-                static_cast<unsigned>(akseq::codec::snes::kFf7ReverbDepthFullWet), prelude.reverbType,
+                static_cast<unsigned>(akseq::chip::kPsxReverbDepthFullWet), prelude.reverbType,
                 prelude.presetName, prelude.presetLongestPathMs, prelude.delayErrorMs);
     AKSEQ_CHECK_EQ(prelude.depth, 5644u);
     // HALL IS THE DEFAULT FOR AN FF4 CONVERSION, at the user's request. It is not the nearest extent and
@@ -1450,7 +1450,7 @@ int main() {
     // HALL'S OWN FIT, MEASURED FROM ITS PRESET TABLE. The 80 ms FF4 tap lands between Hall's 56.96 ms and
     // 95.24 ms paths, so the closest path is 95.24 ms (+15.2 ms) - the number the report quotes for "what
     // the FF4 delay best matches in Hall".
-    const double hallClosest = akseq::codec::snes::ff4ClosestHallPathMs(80.0);
+    const double hallClosest = akseq::chip::closestHallPathMs(80.0);
     std::printf("  Hall's closest path to the 80 ms tap: %.1f ms (%+.1f ms)\n", hallClosest,
                 hallClosest - 80.0);
     AKSEQ_CHECK(hallClosest > 80.0 && hallClosest < 133.0);
@@ -1460,17 +1460,17 @@ int main() {
     // staying constant across the sweep is the positive statement that the choice no longer moves with it.
     double previousNearestExtent = 0.0;
     for (const double delay : {3.0, 20.0, 80.0, 200.0, 500.0, 900.0, 1400.0}) {
-      const akseq::codec::snes::Ff4EchoMapping mapped = akseq::codec::snes::ff4EchoToPsx(64, delay);
+      const akseq::chip::PsxReverbChoice mapped = akseq::chip::psxReverbFromEchoDelay(64, delay);
       AKSEQ_CHECK_EQ(mapped.reverbType, 4u);
       AKSEQ_CHECK_EQ(mapped.presetLongestPathMs, prelude.presetLongestPathMs);
-      AKSEQ_CHECK_EQ(mapped.reverbType, akseq::codec::snes::ff4ReverbTypeForDelay(delay));
+      AKSEQ_CHECK_EQ(mapped.reverbType, akseq::chip::reverbTypeForDelay(delay));
       AKSEQ_CHECK(mapped.nearestExtentErrorMs + delay >= previousNearestExtent);
       previousNearestExtent = mapped.nearestExtentErrorMs + delay;
     }
     // 240 ms and 80 ms both come back Hall; the 240 ms figure is kept because it used to land on Studio
     // Medium, so the assertion still fails if the preset choice is accidentally reverted to nearest-extent.
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(240.0), 4u);
-    AKSEQ_CHECK_EQ(akseq::codec::snes::ff4ReverbTypeForDelay(80.0), 4u);
+    AKSEQ_CHECK_EQ(akseq::chip::reverbTypeForDelay(240.0), 4u);
+    AKSEQ_CHECK_EQ(akseq::chip::reverbTypeForDelay(80.0), 4u);
 
     // THE TWO DROPS ARE FIELDS, not omissions: a caller reading the struct cannot mistake them for
     // converted values.

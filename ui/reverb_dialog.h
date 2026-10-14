@@ -16,7 +16,7 @@
 //   buffer      the SPU RAM the delay line occupies, which is the one part of the ARAM budget that moves
 //               when this choice changes
 //
-// UNITS. The delays come from `codec::snes::psxReverbInfo()`, which derives them from the preset table's own
+// UNITS. The delays come from `codec::snes::psxPresets()`, which derives them from the preset table's own
 // address fields - NOT from a second copy typed here, so the dialog cannot disagree with the converter about
 // what a preset is. That function also carries the ms-per-unit factor, which was corrected from 4 halfwords per
 // reverb step to 2; every extent in this table was double its real length before that.

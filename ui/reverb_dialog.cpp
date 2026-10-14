@@ -112,11 +112,11 @@ ReverbDialog::ReverbDialog(const Theme& theme, int currentType, bool derivedFrom
   table_->verticalHeader()->setDefaultSectionSize(30);
 
   // THE ROWS COME FROM THE CONVERTER'S OWN TABLE.
-  const std::span<const akseq::codec::snes::PsxReverbInfo> presets = akseq::codec::snes::psxReverbInfo();
+  const std::span<const akseq::chip::PsxReverbPreset> presets = akseq::chip::psxPresets();
   table_->setRowCount(static_cast<int>(presets.size()));
   int currentRow = -1;
   for (int row = 0; row < static_cast<int>(presets.size()); ++row) {
-    const akseq::codec::snes::PsxReverbInfo& preset = presets[static_cast<std::size_t>(row)];
+    const akseq::chip::PsxReverbPreset& preset = presets[static_cast<std::size_t>(row)];
     types_.push_back(preset.type);
 
     const bool isCurrent = static_cast<int>(preset.type) == currentType_;
@@ -193,7 +193,7 @@ int ReverbDialog::chosenType() const {
 QString ReverbDialog::summary() const {
   const int chosen = chosenType();
   const char* name = "?";
-  for (const akseq::codec::snes::PsxReverbInfo& preset : akseq::codec::snes::psxReverbInfo()) {
+  for (const akseq::chip::PsxReverbPreset& preset : akseq::chip::psxPresets()) {
     if (static_cast<int>(preset.type) == chosen) name = preset.name;
   }
   return QStringLiteral("reverb preset %1 (type %2), was type %3, of %4 reachable")

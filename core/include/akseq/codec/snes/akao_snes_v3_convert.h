@@ -299,7 +299,7 @@ struct Ff5ConvertOptions {
   int reverbType = 7;
 
   // WHETHER THE PRESET IS DERIVED FROM THE SONG'S OWN ECHO STATE, exactly as FF4's converter does it. When
-  // true (the default), the preset comes from `ff4EchoToPsx` -- the SAME table and rule FF4 uses, included
+  // true (the default), the preset comes from `psxReverbFromEchoDelay` -- the SAME table and rule FF4 uses, included
   // rather than copied so the two drivers cannot drift -- and `reverbType` above is ignored. When false,
   // `reverbType` is written as given, which is the pass-through that made FF4 (and then FF5) import with NO
   // reverb at all, because the shell fed 7 and `reverbPresetForType` rejects it.

@@ -927,7 +927,7 @@ void SongPanel::refresh() {
   // 5. DSP Reverb
   const char* presetName = nullptr;
   double extentMs = 0.0;
-  for (const akseq::codec::snes::PsxReverbInfo& preset : akseq::codec::snes::psxReverbInfo()) {
+  for (const akseq::chip::PsxReverbPreset& preset : akseq::chip::psxPresets()) {
     if (static_cast<int>(preset.type) == facts_.reverbType) {
       presetName = preset.name;
       extentMs = preset.longestPathMs;

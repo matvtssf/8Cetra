@@ -849,10 +849,10 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
       // function of the FF4 volume and nothing else; the PRESET is a property of the sequence header, is
       // chosen in `decodeAram` from the delay, and is reported there beside the header it is written into.
       // An earlier version passed the delay in here too and named the preset in this line - which, with
-      // `deriveReverbFromEcho` off, described a preset the header was not carrying. `ff4EchoToPsx` still
+      // `deriveReverbFromEcho` off, described a preset the header was not carrying. `psxReverbFromEchoDelay` still
       // returns both because the reporting mode prints them as one table; the converter uses only what
       // each site owns.
-      const Ff4EchoMapping echo = ff4EchoToPsx(args[0], 0.0);
+      const PsxReverbChoice echo = psxReverbFromEchoDelay(args[0], 0.0);
       const std::array<std::uint8_t, 2> raw{static_cast<std::uint8_t>(echo.depth & 0xFFu),
                                             static_cast<std::uint8_t>(echo.depth >> 8)};
       pushFf7(walk, 0xEA, Category::Control, "ReverbDepth", tick, raw);
@@ -861,8 +861,8 @@ void SongDecoder::convertCommand(TrackWalk& walk, std::uint8_t opcode,
                     "echo depth: FF4 D4 volume %u of 127 -> 0xEA depth %u of %u (EVOL's full scale onto "
                     "the player's full wet; the raw byte would have been %.1f%% wet)",
                     static_cast<unsigned>(args[0]), static_cast<unsigned>(echo.depth),
-                    static_cast<unsigned>(kFf7ReverbDepthFullWet),
-                    100.0 * static_cast<double>(args[0]) / static_cast<double>(kFf7ReverbDepthFullWet));
+                    static_cast<unsigned>(kPsxReverbDepthFullWet),
+                    100.0 * static_cast<double>(args[0]) / static_cast<double>(kPsxReverbDepthFullWet));
       if (diagnostics_ != nullptr && !echoReported_) {
         echoReported_ = true;
         diagnostics_->push_back(line);
@@ -1784,9 +1784,9 @@ Result<Ff4Song> decodeAram(std::span<const std::uint8_t> aram, const SnesConvert
   // imported FF4 song played with NO reverb while FF4 itself has echo on in 66 of 67 snapshots. When
   // `deriveReverbFromEcho` is set, the preset is chosen from the song's own echo delay instead.
   if (options.deriveReverbFromEcho) {
-    const Ff4EchoMapping echo = ff4EchoToPsx(0, options.echoDelayMs);
+    const PsxReverbChoice echo = psxReverbFromEchoDelay(0, options.echoDelayMs);
     seq.reverbType = static_cast<std::uint16_t>(echo.reverbType);
-    const double hallClosestMs = ff4ClosestHallPathMs(options.echoDelayMs);
+    const double hallClosestMs = closestHallPathMs(options.echoDelayMs);
     const double nearestExtentMs = echo.nearestExtentErrorMs + options.echoDelayMs;
     char line[512];
     // WHAT THE CHOICE IS, AND WHAT THE RULE IT REPLACED WOULD HAVE SAID. Hall is the default for an FF4
@@ -2090,136 +2090,6 @@ double ff4TempoToBpm(int tempoByte) noexcept {
   if (tempoByte <= 0) return 0.0;
   return 60000000.0 / (static_cast<double>(kPpqn) * (125.0 * kFf4Timer0Freq)) *
          (static_cast<double>(tempoByte) / 256.0);
-}
-
-// ---------------------------------------------------------------------------
-// FF4 echo -> PSX reverb
-// ---------------------------------------------------------------------------
-//
-// The two devices are different topologies (see the header), so this is a nearest-neighbour mapping with
-// the error reported, not a conversion. Everything below is derived from the PSX preset table rather than
-// typed in, so it cannot drift away from the presets the player actually runs.
-//
-// UNITS. `spu_reverb.h`'s `offset()` is `value * 4` halfwords, i.e. the address/delay fields are in 8-byte
-// units and one unit is four 16-bit samples. The reverb runs at 22050 Hz in hardware (one step per stereo
-// frame at 44100). See the corrected unit note below the call.
-// The preset's own delay PATHS in milliseconds: every non-zero buffer address field, which is what a
-// reverb "tap" length is. `psxReverbInfo` derives the shortest and longest from these, and the FF4 delay
-// comparison uses the closest one, so all three readings come from one list rather than three copies.
-[[nodiscard]] static std::array<double, 16> presetPathsMs(const chip::spu::ReverbPreset& preset) noexcept {
-  // CORRECTED: IT USED TO READ `n * 4 / 22050` - twice as long - because it counted one 8-byte unit as four
-  // reverb STEPS rather than as four halfwords. `SpuReverb::step()` advances the work address by two halfwords
-  // per 22050 Hz step (one L and one R sample), so a unit is TWO steps. Every extent this table reports was
-  // therefore double its real length, and the FF4 preset choice was made on those extents: 240 ms used to land
-  // on Studio Small (90 ms) when it belongs to Studio Medium (209 ms), and the distance reported for the 80 ms
-  // delay FF4 actually uses was +79.8 ms when it is +0.1 ms. The factor is corrected here rather than in the
-  // renderer because `addr_ += 2` is the ported PeOPS behaviour and matches the hardware; this arithmetic was
-  // the guess.
-  constexpr double kMsPerUnit = 2.0 / 22050.0 * 1000.0;
-  const std::array<std::uint16_t, 16> fields = {
-      preset.mLSAME,  preset.mRSAME,  preset.mLCOMB1, preset.mRCOMB1, preset.mLCOMB2,
-      preset.mRCOMB2, preset.mLDIFF,  preset.mRDIFF,  preset.mLCOMB3, preset.mRCOMB3,
-      preset.mLCOMB4, preset.mRCOMB4, preset.mLAPF1,  preset.mRAPF1,  preset.mLAPF2,
-      preset.mRAPF2};
-  std::array<double, 16> out{};
-  for (std::size_t i = 0; i < out.size(); ++i) {
-    out[i] = static_cast<double>(fields[i]) * kMsPerUnit;
-  }
-  return out;
-}
-
-std::span<const PsxReverbInfo> psxReverbInfo() noexcept {
-  static const std::array<PsxReverbInfo, 6> table = [] {
-    std::array<PsxReverbInfo, 6> out{};
-    for (std::size_t i = 0; i < out.size(); ++i) {
-      // Types 1..6: 0 is Room and is not reachable through reverbPresetForType.
-      const chip::spu::ReverbPreset& preset = chip::spu::kReverbPresets[i + 1];
-      const std::array<double, 16> paths = presetPathsMs(preset);
-      double shortest = 0.0;
-      double longest = 0.0;
-      bool first = true;
-      for (const double path : paths) {
-        if (path <= 0.0) continue;  // a zero address is a disabled section, not a zero-length delay
-        shortest = first ? path : std::min(shortest, path);
-        longest = std::max(longest, path);
-        first = false;
-      }
-      out[i].type = static_cast<unsigned>(i + 1);
-      out[i].name = preset.name;
-      out[i].shortestPathMs = shortest;
-      out[i].longestPathMs = longest;
-    }
-    return out;
-  }();
-  return table;
-}
-
-Ff4EchoMapping ff4EchoToPsx(int echoVolume, double echoDelayMs) noexcept {
-  Ff4EchoMapping mapping;
-
-  // THE WET VOLUME, full scale onto full scale. FF4's EVOL is a 7-bit echo return level and the FF7
-  // depth is compared against 10240 as full wet (`spu_reverb.h` setDepth), so the honest mapping is
-  // 0..127 -> 0..10240. Passing the raw byte through - which is what this converter used to do - asks for
-  // 127/10240 = 1.2% wet, i.e. no audible echo at all.
-  const int volume = std::clamp(echoVolume, 0, 127);
-  const double scaled =
-      static_cast<double>(volume) * static_cast<double>(kFf7ReverbDepthFullWet) / 127.0;
-  mapping.depth = static_cast<std::uint16_t>(std::lround(scaled));
-
-  // THE PRESET THE FF4 CONVERSION EMITS: HALL. The user's request, and the topology's answer. See the
-  // header for why a single 80 ms tap plus a feedback is closer to Hall's long diffuse network than to
-  // Half Echo's 79.9 ms extent - which is what the previous nearest-extent rule chose, exactly right on
-  // the delay and wrong on the tail.
-  const std::span<const PsxReverbInfo> presets = psxReverbInfo();
-  constexpr unsigned kHallType = 4;
-  for (const PsxReverbInfo& preset : presets) {
-    if (preset.type != kHallType) continue;
-    mapping.reverbType = preset.type;
-    mapping.presetName = preset.name;
-    mapping.presetLongestPathMs = preset.longestPathMs;
-    break;
-  }
-  mapping.delayErrorMs = mapping.presetLongestPathMs - echoDelayMs;
-
-  // THE RULE THAT WAS REPLACED, COMPUTED ANYWAY AND REPORTED. Nearest EXTENT was the old choice, and it is
-  // kept as a reading so `psfinfo --ff4-echo` and the conversion diagnostics can show both answers instead
-  // of silently dropping the old one.
-  double bestError = 1.0e18;
-  for (const PsxReverbInfo& preset : presets) {
-    const double error = std::fabs(preset.longestPathMs - echoDelayMs);
-    if (error < bestError) {
-      bestError = error;
-      mapping.nearestExtentType = preset.type;
-      mapping.nearestExtentName = preset.name;
-      mapping.nearestExtentErrorMs = preset.longestPathMs - echoDelayMs;
-    }
-  }
-
-  // NOT CONVERTED, and false by construction rather than by omission.
-  mapping.feedbackConverted = false;
-  mapping.firConverted = false;
-  return mapping;
-}
-
-// The Hall preset's own delay path closest to the FF4 echo delay, in ms. This is the number the user's
-// question actually asks for - "what does the 80 ms tap best match inside Hall" - and it is measured from
-// the preset table rather than described, for the same reason every other figure here is.
-double ff4ClosestHallPathMs(double echoDelayMs) noexcept {  const chip::spu::ReverbPreset& hall = chip::spu::kReverbPresets[4];  // Room is 0, so Hall is 4
-  double best = 0.0;
-  double bestError = 1.0e18;
-  for (const double path : presetPathsMs(hall)) {
-    if (path <= 0.0) continue;  // a disabled section is not a delay
-    const double error = std::fabs(path - echoDelayMs);
-    if (error < bestError) {
-      bestError = error;
-      best = path;
-    }
-  }
-  return best;
-}
-
-unsigned ff4ReverbTypeForDelay(double echoDelayMs) noexcept {
-  return ff4EchoToPsx(0, echoDelayMs).reverbType;
 }
 
 // The public face of the fitted table, so a check can assert the mapping rather than only its effect on one
