@@ -1355,6 +1355,25 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
 
       if (takeCommand) {
         const Ff5Event& ev = source.events[ei];
+        // ---- THE OUTPUT CLOCK STOOD STILL ACROSS A TRACK'S HEADER, AND IT SWALLOWED EVERY MID-SONG TEMPO ----
+        //
+        // `build.tick` is the OUTPUT position and advances by note DURATIONS; an event's `tick` is the
+        // decoder's ABSOLUTE source position. Those are the same number only once the first note has been
+        // merged, and a track's commands before its first note were therefore all emitted at output tick 0.
+        //
+        // MEASURED, and this is the user's "tempos are off": on "111 Tenderness in the Air" the decoder finds
+        // NINE `$F3` tempo commands at ticks 0, 48, 96, 144, 1680, 1728, 1776, 1824 and 1872, and the probe that
+        // instruments this walk printed `walktick_before=0` for ALL NINE. The `$F3` handler skips a command at
+        // tick 0 ("a tick-0 `$F3` is already the head tempo the prologue wrote", which is true of exactly one of
+        // them), so EIGHT of the nine were silently dropped and the song played its whole length at its opening
+        // tempo. The same mechanism drops any command in a header block, which is where FF5 puts them.
+        //
+        // THE FIX: a command's own tick is a FLOOR on the output position. `MAX` and not assignment, because the
+        // note accumulator can legitimately be AHEAD of the next event's tick -- the trim below drops notes
+        // before a loop point, and a rest is emitted without a note -- so moving the clock backwards would
+        // duplicate the notes between the two positions. Moving it forwards is exactly "wait until the time the
+        // source says this command happens".
+        if (ev.tick > build.tick) build.tick = ev.tick;
         const int nextSounding = ni < source.notes.size()
                                      ? static_cast<int>(source.notes[ni].sounding)
                                      : 0;
