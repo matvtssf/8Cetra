@@ -3388,6 +3388,16 @@ larger structure), or the frame-4097 event is a different kind of jump than the 
 would reload the dump's ARAM and re-enter at the snapshot's own pointers, which are the table starts
 `$1C27 $1CDD $1D95 $1E4C $1F07 $1FFE $20C6 $20EE` -- and the observed destinations are none of those.
 
+**THE INSTRUCTION SEGMENTATION IS NOT THE PROBLEM, WHICH IS WORTH HAVING CHECKED.** Seven of those eight restart
+addresses are neither the decoder's command addresses nor obviously aligned, so they were checked against the
+UNION of the decoder's commands and notes (`Ff5Song`'s 285 command addresses plus its 753 note addresses): **all
+eight land on an instruction boundary of our decode** -- `$1C2B $1CCF $1D19 $1DBF $1DEF $1E01 $1E58` on note
+bytes and `$1C81` on a command. So the width table and the stream walk agree with the driver at every one of those
+points, and the remaining disagreement is not segmentation: it is WHICH backward jump each track loops at. The
+driver loops some tracks at a short phrase (the frame-3789 event, -90 to -218 bytes) and all of them at the
+frame-4097 event, while our decoder records one backward jump per track and calls that the loop.
+
+
 
 
 
