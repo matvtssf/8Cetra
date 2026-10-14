@@ -355,7 +355,7 @@ driver.alloc.alterning = tracks map one to one; a ringing ADSR release may take 
 driver.alloc.lowest = no mapping: the lowest-priority free channel is used, whichever track it is
 #. The user, of Final Fantasy 8 and 9: "they use channel priority systems where it doesn't map, it
 #. just finds the lowest channel priority and utilizes that, it doesn't matter what channel it is."
-driver.version = AKAO {version}
+driver.version = {version}
 driver.score.channels = HARDWARE CHANNELS
 driver.score.tracks = TRACKS
 driver.score.aram = ARAM

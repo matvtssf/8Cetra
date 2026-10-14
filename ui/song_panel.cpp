@@ -805,7 +805,7 @@ void SongPanel::refresh() {
   heroFileName_->setText(facts_.fileName.isEmpty() ? QStringLiteral("—") : facts_.fileName);
   heroBankName_->setText(facts_.bankName.isEmpty() ? QStringLiteral("—") : facts_.bankName);
 
-  // THE BADGE NAMES THE GENERATION, FROM THE REGISTRY, AND THE PREFIX DEPENDS ON THE FAMILY.
+  // THE BADGE NAMES THE GENERATION, FROM THE REGISTRY, AND THE PREFIX IS PART OF THE NAME.
   //
   // It used to have a second branch here that hardcoded "SNES AKAO V1/V3/V4" per driver id, because the
   // registry carried `AkaoVersion::Unknown` for the SNES line and the badge had to say something true.
@@ -813,15 +813,11 @@ void SongPanel::refresh() {
   // now has its real generation, so that branch is gone and this one reads it — which also removes the
   // way it could disagree with the codec, the tests and the docs.
   //
-  // The prefix is per FAMILY because the names already carry their hardware where that is part of the
-  // name: the PlayStation enum names are bare (`VERSION_1_0`), so they get "AKAO "; the SNES names are
-  // `SNES AKAO V3` and the 2A03 row is `NES 2A03`, so prefixing those would print "AKAO SNES AKAO V3".
+  // `akaoVersionDisplayName` is the single place the "AKAO " prefix lives, so the badge and the Driver
+  // Architecture row below it cannot disagree about how a generation is written.
   if (knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown) {
-    const std::string_view name = akseq::config::akaoVersionName(driver->akaoVersion);
-    const bool ps1 = akseq::config::akaoVersionFamily(driver->akaoVersion) ==
-                     akseq::config::AkaoVersionFamily::Ps1;
-    heroVersionBadge_->setText(ps1 ? QStringLiteral("AKAO %1").arg(QString::fromLatin1(name))
-                                   : QString::fromLatin1(name));
+    heroVersionBadge_->setText(
+        QString::fromLatin1(akseq::config::akaoVersionDisplayName(driver->akaoVersion)));
     heroVersionBadge_->show();
   } else {
     heroVersionBadge_->hide();
@@ -874,11 +870,15 @@ void SongPanel::refresh() {
   // real generation (the 2026-10-14 request: "The akao version field needs to be updated for
   // FF1/2/3/4/5/6/7"). The old `driverId == "ff4"` special case existed only because the SNES entries
   // were `Unknown`, and a special case per game is how this row and the Song List drifted apart.
+  //
+  // THE DISPLAY NAME, NOT THE BARE ONE: `akaoVersionDisplayName` carries the "AKAO " prefix for the
+  // PlayStation generations only, because the SNES names already say their hardware. Feeding the bare name
+  // to a template that adds the prefix produced "AKAO SNES AKAO V3" here, which a look at the pane caught.
   driverAkaoVer_->setText(
       knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown
           ? QString::fromStdString(akseq::loc::tr(
                 "driver.version",
-                {{"version", std::string(akseq::config::akaoVersionName(driver->akaoVersion))}}))
+                {{"version", std::string(akseq::config::akaoVersionDisplayName(driver->akaoVersion))}}))
           : QStringLiteral("—"));
 
   // 4. Memory (ARAM)

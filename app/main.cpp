@@ -5453,7 +5453,7 @@ void drawApp(HWND hwnd, HDC target) {
         y += 26;
         const std::string version =
             std::string(akseq::loc::tr("driver.version",
-                                       {{"version", std::string(akseq::config::akaoVersionName(
+                                       {{"version", std::string(akseq::config::akaoVersionDisplayName(
                                                         shown.akaoVersion))}}));
         SetTextColor(target, RGB(150, 162, 186));
         RECT vr2{panel.left + pad, y, panel.left + pad + 190, y + 16};

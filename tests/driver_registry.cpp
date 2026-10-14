@@ -242,6 +242,31 @@ int main() {
   Check(akaoVersionFamily(AkaoVersion::Nes2A03) == AkaoVersionFamily::Nes, "NES 2A03 is 2A03");
   Check(akaoVersionFamily(AkaoVersion::Unknown) == AkaoVersionFamily::None, "Unknown is no family");
 
+  // --- THE DISPLAY NAME, WHICH IS WHERE THE PREFIX LIVES ----------------------------------------
+  //
+  // `akaoVersionName` is the bare identification and `akaoVersionDisplayName` is what a card or a badge
+  // prints. They are separate because the PlayStation names are bare and the SNES ones are not, and
+  // concatenating a prefix in the view is how the Song Info card came to read **"AKAO SNES AKAO V3"** over
+  // an FF5 import — caught by looking at the pane, not by a test. These checks are that look, made
+  // permanent and applied to every row.
+  Check(std::string(akaoVersionDisplayName(AkaoVersion::V1_0)) == "AKAO VERSION_1_0",
+        "the PlayStation display name carries the prefix");
+  Check(std::string(akaoVersionDisplayName(AkaoVersion::SnesV3)) == "SNES AKAO V3",
+        "the SNES display name is the codec's own name, unprefixed");
+  Check(std::string(akaoVersionDisplayName(AkaoVersion::Nes2A03)) == "NES 2A03",
+        "the 2A03 display name is the hardware designation");
+  for (const MusicSystemDriver& driver : drivers()) {
+    const std::string shown(akaoVersionDisplayName(driver.akaoVersion));
+    const std::string onePrefix = std::string("driver ") + std::string(driver.id) +
+                                  " prints a name with one AKAO prefix, not a doubled one: " + shown;
+    Check(shown.find("AKAO SNES") == std::string::npos &&
+              shown.find("AKAO NES") == std::string::npos,
+          onePrefix.c_str());
+    const std::string noDouble =
+        std::string("driver ") + std::string(driver.id) + " does not double the prefix";
+    Check(shown.find("AKAO AKAO") == std::string::npos, noDouble.c_str());
+  }
+
   // --- THE CHANNEL RULE, which is the whole reason the allocation field exists -----------------
   Check(driverById("ff7")->allocation == ChannelAllocation::OneToOneWithReleaseAlternation,
         "FF7 maps one to one, with the release alternation the user described for Tifa's Theme");

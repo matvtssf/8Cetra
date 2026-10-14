@@ -422,6 +422,33 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
   return "unknown";
 }
 
+// THE NAME AS THE UI PRINTS IT, prefix included — the function to use for a badge or a row value.
+//
+// WHY THERE ARE TWO NAMES. `akaoVersionName` is the bare identification ("VERSION_1_0", "SNES AKAO V3"),
+// and it is what a status field or a log wants. A row in the Song Info card reads "AKAO VERSION_1_0" for
+// the PlayStation generations, because the enum's own names there are bare; but the SNES names already
+// carry their hardware ("SNES AKAO V3") and the 2A03 row is "NES 2A03", so prefixing THOSE produced the
+// string this function exists to make impossible: the Song Info card read **"AKAO SNES AKAO V3"** over an
+// FF5 import — a defect introduced while removing the hardcoded versions, caught by looking at the pane
+// rather than by any test. Build the display text here, once, and let no caller concatenate a prefix.
+[[nodiscard]] constexpr std::string_view akaoVersionDisplayName(AkaoVersion version) noexcept {
+  switch (version) {
+    case AkaoVersion::V1_0: return "AKAO VERSION_1_0";
+    case AkaoVersion::V1_2: return "AKAO VERSION_1_2";
+    case AkaoVersion::V2: return "AKAO VERSION_2";
+    case AkaoVersion::V3_0: return "AKAO VERSION_3_0";
+    case AkaoVersion::V3_1: return "AKAO VERSION_3_1";
+    case AkaoVersion::V3_2: return "AKAO VERSION_3_2";
+    case AkaoVersion::SnesV1: return "SNES AKAO V1";
+    case AkaoVersion::SnesV2: return "SNES AKAO V2";
+    case AkaoVersion::SnesV3: return "SNES AKAO V3";
+    case AkaoVersion::SnesV4: return "SNES AKAO V4";
+    case AkaoVersion::Nes2A03: return "NES 2A03";
+    case AkaoVersion::Unknown: break;
+  }
+  return "unknown";
+}
+
 // The catalogue key for a status word. Every driver label goes through the catalog, so a Japanese
 // build says the same thing (docs/07 7.2, L-1: a missing key fails the build rather than falling back).
 [[nodiscard]] constexpr std::string_view driverStatusKey(DriverStatus status) noexcept {
