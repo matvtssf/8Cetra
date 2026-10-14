@@ -1,0 +1,86 @@
+# Runs EVERY `--selftest-*` flag with the FIXTURE IT NEEDS, and reports one table.
+#
+# WHY THIS EXISTS. The AGENTS.md section 7 bar says "every `--selftest-*` flag exits 0", and more than one
+# round has reported that item as NOT MET -- "three selftests need absent fixtures" -- because they were run
+# bare. Run bare, four of the seven exit 1 with "no song is loaded" / "no ROM is open", which looks exactly
+# like a product defect and is not one: the fixtures are in the tree, and each flag documents what it wants.
+#
+# The invocations below were DERIVED, not guessed -- each fixture was found in the tree and each flag's own
+# refusal message was read to learn what it needed:
+#
+#   selftest-snes-modal    "no ROM is open"                         -> --rom, the FF6 ROM
+#   selftest-reverb-bank   "playback holds no replaced bank"        -> a song loaded WITH --replace-bank
+#   selftest-edit          "no song loaded"                         -> any song, positionally
+#   selftest-nes-import    "no NES ROM is open (pass --nes-rom)"    -> --nes-rom
+#   selftest-dividers      needs nothing
+#   selftest-transport     needs nothing (reports "nothing to test" and exits 0)
+#   selftest-ui            needs nothing
+#
+# MEASURED 2026-10-13, all seven exit 0 with these fixtures. If a fixture is genuinely missing on this
+# machine the run says SKIP for that flag and the table shows it, so a missing fixture can never be
+# mistaken for a pass -- and never for a failure either.
+param(
+  [string]$BuildDir = "build-ui",
+  [int]$ExitAfterMs = 20000,
+  [switch]$Quiet
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$exe = Join-Path $root "$BuildDir\ui\akseq-qt.exe"
+if (-not (Test-Path $exe)) { Write-Output "FAIL: no app at $exe"; exit 1 }
+
+$env:QT_QPA_PLATFORM = "offscreen"
+$qtBin = "C:\Qt\6.9.3\msvc2022_64\bin"
+if (Test-Path $qtBin) { $env:Path = "$qtBin;$env:Path" }
+
+$ff6 = Join-Path $root "FF6SNES\Final Fantasy VI (Japan).sfc"
+$psf = Join-Path $root "FF7PSF\101 The Prelude.minipsf"
+$nes = Join-Path $root "FF123NES\Final Fantasy (USA).nes"
+
+# flag, extra argument array, what fixture it needs
+$cases = @(
+  @{ flag = "selftest-dividers";     args = @();                                                        needs = "nothing" },
+  @{ flag = "selftest-ui";           args = @();                                                        needs = "nothing" },
+  @{ flag = "selftest-transport";    args = @();                                                        needs = "nothing" },
+  @{ flag = "selftest-edit";         args = @($psf);                                                    needs = "a song" },
+  @{ flag = "selftest-snes-modal";   args = @("--rom", $ff6);                                           needs = "the FF6 ROM" },
+  @{ flag = "selftest-reverb-bank";  args = @("--rom", $ff6, "--snes-song", "0", "--replace-bank");     needs = "a REPLACED bank" },
+  @{ flag = "selftest-nes-import";   args = @("--nes-rom", $nes);                                       needs = "a NES ROM" }
+)
+
+$rows = @()
+$failed = 0
+$skipped = 0
+foreach ($case in $cases) {
+  # A missing fixture is a SKIP, named as such, never a pass and never a failure.
+  $skip = $false
+  foreach ($a in $case.args) {
+    if ($a -like "*.sfc" -or $a -like "*.nes" -or $a -like "*.minipsf") {
+      if (-not (Test-Path $a)) { $skip = $true }
+    }
+  }
+  if ($skip) {
+    $rows += [pscustomobject]@{ flag = $case.flag; exit = "SKIP"; fixture = "MISSING ($($case.needs))" }
+    $skipped++
+    continue
+  }
+
+  $argv = @($case.args) + @("--$($case.flag)", "--exit-after", "$ExitAfterMs")
+  $out = & $exe @argv 2>&1 | Out-String
+  $code = $LASTEXITCODE
+  if ($code -ne 0) { $failed++ }
+  $line = ($out -split "`n" | Where-Object { $_ -match 'self-test:|PASS|FAIL|nothing to test' } | Select-Object -Last 1)
+  $rows += [pscustomobject]@{
+    flag    = $case.flag
+    exit    = $code
+    fixture = $case.needs
+    verdict = if ($line) { $line.Trim() } else { "(no verdict line)" }
+  }
+}
+
+$rows | Format-Table -AutoSize -Wrap
+Write-Output ""
+Write-Output ("selftests: {0} run, {1} failed, {2} skipped (of {3} flag(s))" -f ($rows.Count - $skipped), $failed, $skipped, $rows.Count)
+if ($failed -gt 0) { exit 1 }
+exit 0
