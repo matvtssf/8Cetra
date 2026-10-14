@@ -629,32 +629,35 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         case 0xC5:  // VolumeFade: (fadeLength, targetVolume)
           if (options.convertSwellsToExpressionFade) {
             anchorExpression(build, tally);
-            build.pushRaw(0xB2, Category::Control, "ExpressionFade",
-                          {volumeToFf7(b), 0, a});
+            build.pushRaw(0xA9, Category::Control, "ExpressionFade",
+                          {volumeToFf7(b), static_cast<std::uint8_t>(a)});
           } else {
             tally.bump("$C5 volume fade dropped (convertSwellsToExpressionFade is off)");
           }
           break;
         case 0xC6:  // Pan
-          build.pushRaw(0xA4, Category::Control, "Pan", {panToFf7(a)});
+          build.pushRaw(0xAA, Category::Control, "Pan", {panToFf7(a)});
           break;
         case 0xC7:  // PanFade: (fadeLength, targetPan)
-          build.pushRaw(0xB3, Category::Control, "PanFade", {panToFf7(b), 0, a});
+          build.pushRaw(0xAB, Category::Control, "PanFade", {panToFf7(b), static_cast<std::uint8_t>(a)});
           break;
         case 0xC8: {  // PitchSlide / Portamento: (length, semitones)
-          // Rule P-1: a PER-NOTE RAMP accumulated into the pitch addend, total excursion
-          // `length x semitones` over `length` notes - NOT a within-note glide. The target's pitch is
-          // named in cents, so the conversion goes through the interval rather than copying the operand,
-          // which is what a "pitch slide" command with a semitone operand requires.
+          // 0xC0 IS FF7'S TRANSPOSE: ONE SIGNED SEMITONE OPERAND, and this emitted TWO bytes for a 16-bit
+          // "cents" value that FF7 has no such command for. The target decoder reads operands by the
+          // table's own widths -- 0xC0 takes one -- so my second byte was decoded as the NEXT OPCODE,
+          // desyncing the track from every portamento onward. The table is `akao_seq.cpp`'s, which is the
+          // same one the decoder and the player read, so a converter cannot invent widths against it.
+          //
+          // WHAT IS LOST, stated because it is Rule P-1's own loss: FF6 accumulates `length x semitones`
+          // over `length` notes, while 0xC0 applies an absolute offset AT ONCE. The interval is preserved
+          // exactly; the RAMP is not, and the tally says so. FF7's nearest ramp command is the
+          // `0xDA PortamentoOn(1)`/`0xDB PortamentoOff(0)` pair, whose glide semantics this round has not
+          // established -- so it is not used rather than guessed at.
           const int semitones = static_cast<std::int8_t>(b);
-          // FF7's 0xC0 PitchBend-ish command carries a signed 16-bit offset in the master's own units;
-          // ONE SEMITONE is 100 cents and the model's unit here is cents, so the operand is scaled rather
-          // than copied. The sign is preserved because the direction is the gesture.
-          const int cents = semitones * 100;
-          build.pushRaw(0xC0, Category::Control, "PitchSlide",
-                        {static_cast<std::uint8_t>(cents & 0xFF),
-                         static_cast<std::uint8_t>((cents >> 8) & 0xFF)});
-          tally.bump("$C8 portamento emitted as a pitch offset in cents; the ramped shape is P-1's loss");
+          build.pushRaw(0xC0, Category::Control, "Transpose",
+                        {static_cast<std::uint8_t>(semitones & 0xFF)});
+          tally.bump("$C8 portamento emitted as an immediate transpose: the interval is preserved and the "
+                     "RAMP is lost, because FF7's 0xC0 applies an offset at once (Rule P-1)");
           break;
         }
         case 0xC9: {  // VibratoOn: (delay, rate, depth)
@@ -690,26 +693,34 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         case 0xCB: {  // TremoloOn: (delay, rate, depth)
           const std::uint8_t depth = ev.raw[2];
           if (options.arrange) {
-            build.pushRaw(0xB7, Category::Control, "Tremolo",
+            build.pushRaw(0xB8, Category::Control, "Tremolo",
                           {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
-            build.pushRaw(0xB8, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
+            build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
             tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
             break;
           }
           const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
-          build.pushRaw(0xB7, Category::Control, "Tremolo",
+          build.pushRaw(0xB8, Category::Control, "Tremolo",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB8, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
+          build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
           if (conv.clamped) tally.bump("a tremolo rate clamped to the target's range");
           break;
         }
         case 0xCC:  // TremoloOff
-          build.pushRaw(0xB9, Category::Control, "TremoloOff", {});
+          build.pushRaw(0xBA, Category::Control, "TremoloOff", {});
           break;
         case 0xCD:  // PanSlide: (speed, targetPan) - a slide, NOT an LFO (docs/50 section 4)
-          build.pushRaw(0xBB, Category::Control, "PanSlide", {panToFf7(b), 0, a});
+          // DROPPED, BECAUSE THE NEAREST OPCODE IS A DIFFERENT COMMAND. This used to emit 0xBB as
+          // "PanSlide" with three operands; 0xBB is AdsrSustainMode with ONE, so the two extra bytes were
+          // read as the next event and the stream desynced from that point on. FF7's nearest real commands
+          // are 0xBC PanLfo(2) and 0xAB PanFade(2), and NEITHER is a slide: a slide travels once to a
+          // value, an LFO oscillates, and a fade arrives over a length. Substituting one of those would
+          // invent a gesture the cartridge did not ask for, so the slide is dropped and COUNTED, the way
+          // every other loss in this converter is.
+          tally.bump("$CD pan slide dropped: FF7's nearest commands are an LFO and a fade, neither of which "
+                     "is a one-way slide");
           break;
         case 0xCE:  // PanSlideOff
           tally.bump("$CE pan slide off dropped: FF7 has no matching command");
@@ -724,10 +735,10 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           tally.bump("$D1 noise off dropped: the corresponding noise was dropped too");
           break;
         case 0xD2:  // PitchModOn
-          build.pushRaw(0xBD, Category::Control, "PitchModOn", {});
+          build.pushRaw(0xC6, Category::Control, "PitchModOn", {});
           break;
         case 0xD3:  // PitchModOff
-          build.pushRaw(0xBE, Category::Control, "PitchModOff", {});
+          build.pushRaw(0xC7, Category::Control, "PitchModOff", {});
           break;
         case 0xD4:  // EchoOn - per VOICE in FF6, global in FF7 (Rule E-1)
           build.echoed = true;
@@ -745,13 +756,26 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           ensureOctave(build, build.octave - 1);
           break;
         case 0xD9:  // TransposeAbs
-          build.pushRaw(0xA6, Category::Control, "TransposeAbs", {a});
+          build.pushRaw(0xC0, Category::Control, "Transpose", {a});
           break;
         case 0xDA:  // TransposeRel
-          build.pushRaw(0xA7, Category::Control, "TransposeRel", {a});
+          build.pushRaw(0xC1, Category::Control, "TransposeRel", {a});
           break;
         case 0xDB:  // Tuning: per-note fine tune
-          build.pushRaw(0xAB, Category::Control, "Tuning", {a});
+          // DROPPED, AND FOR THE REASON FF5'S CONVERTER ALREADY RECORDS FOR ITS OWN TUNING COMMAND:
+          // FF7's 0xD8 is a DIFFERENT SCALE and no mapping between the two is established. This used to
+          // emit 0xAB, which is PAN FADE -- a two-operand command, so a tuning byte was being read as a
+          // fade length and the following byte as its target: a pan gesture invented out of a tuning
+          // operand, with the stream desynced behind it.
+          //
+          // WHAT I DID *NOT* DO, because a wrong reading is worse than a stated gap: I first decoded FF6's
+          // $DB handler as `asl a,#6` and concluded 1/64 semitone per unit, which would have made the
+          // mapping `2 x operand` onto 0xD8's documented 1/128. Re-reading the bytes showed that shift was
+          // an artefact of disassembling from the wrong offset -- the handler at ARAM $174E is `d5 60 f7`
+          // (read a word), `6f` (ret), then the NEXT handler -- and the scale is NOT established. So the
+          // command is dropped and counted rather than guessed.
+          tally.bump("$DB tuning dropped: FF7's 0xD8 is a different scale and no mapping is established "
+                     "(the same reason FF5's converter drops its own tuning command)");
           break;
         case 0xDC: {  // ProgramChange - the operand IS the sample number
           int program = a;
@@ -824,7 +848,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           build.pushRaw(0xEA, Category::Control, "ReverbDepth", {static_cast<std::uint8_t>(a >> 1), 0});
           break;
         case 0xF3:  // PanFade (the second one)
-          build.pushRaw(0xB3, Category::Control, "PanFade", {panToFf7(b), 0, a});
+          build.pushRaw(0xAB, Category::Control, "PanFade", {panToFf7(b), static_cast<std::uint8_t>(a)});
           break;
         case 0xF4:  // MasterVolume
           tally.bump("$F4 master volume dropped: FF7's master volume is not a sequence command");
