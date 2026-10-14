@@ -3582,39 +3582,48 @@ to -33 cents with both signs present (the melody track is +14, most single-key r
 global offset either. Wrong octaves would now have to come from material none of these measurements covers -- a
 sample whose note sets never overlap between the two captures, or a track none of the three songs exercises.
 
-**AND THE RESIDUAL IS LOCALISED TO ONE PROGRAM, WHICH IS A LEAD RATHER THAN A FIX.**
-`probe_pitch_per_program.py` splits the emitted notes by PROGRAM and compares each group against the cartridge rates
-for that SRCN only -- the per-track fit had been letting a pitch match a rate belonging to a DIFFERENT sample of the
-same voice, which is why 216's melody looked like a tight 4.4-cent fit when it was not. On 216:
+**THE PROGRAM-3 LEAD IS RETRACTED -- AND BOTH REASONS ARE MEASUREMENTS, NOT DOUBTS.** The per-program split below
+is still worth having, because part of it is a real agreement:
 
 | track | program | distinct pitches | median cents | spread | within 10 c |
 |---|---|---|---|---|---|
 | 1 | 32 (ROM sample) | 11 | **-0.4** | 0.7 | **11/11** |
 | 1 | 33 | 11 | +1.6 | 74.0 | 6/11 |
-| 1 | **3** | 9 | **+398.1** | 309.2 | **1/9** |
+| 1 | 3 | 9 | +398.1 | 309.2 | 1/9 |
 | 2, 3 | 32 | 1 each | -1.4, -0.4 | 0.0 | 1/1 each |
 | 4, 6, 8 | 34 | 1 each | +1.0, -199.1, +0.8 | 0.0 | 1/1, 0/1, 1/1 |
 | 5 | 35 | 1 | +0.0 | 0.0 | 1/1 |
 | 7 | 36 | 1 | +3.8 | 0.0 | 1/1 |
 
-The raw pairs (`probe_program_detail.py`) show our program-3 pitches stepping a clean ~100 cents per key and
-spanning `$858..$EDE` (0.52-0.93 x 4096), while the cartridge's observed rates for SRCN 3 span `$0EDA..$353C`
-(0.93-3.33 x 4096): **our highest program-3 pitch is the cartridge's lowest.** Our bank's program 3 is articulation
-3, looping 80 bytes (140 samples at 44100 Hz) into the sample, and the cartridge's directory id 3 is a 63-byte
-resident wavetable whose loop sits 27 bytes in -- while our generated library DOES carry the resident rows as its
-first entries (27, 27, 27, 54, 36 bytes).
+Program 32's 11 of 11 at -0.4 cents is a real agreement and the split itself is a better instrument than the
+per-track fit (which had been matching a pitch against a rate belonging to a DIFFERENT sample of the same voice).
+The program-3 row, however, does not mean what an earlier note in this section said it meant:
 
-So what is wrong for program 3 looks like the SLOT -> SAMPLE mapping (which sample a slot plays), not the tuning
-table: program 32 on the same track agrees to 0.4 cents with 11 of 11 pitches, and the per-slot tuning fix is
-verified elsewhere. The handoff puts mapping OUT OF SCOPE, so this is recorded as a located lead with its evidence
-rather than changed -- and it is the one place in three songs where the user's "some notes playing wrong octaves"
-could still be real.
+1. **THE SLOT -> SAMPLE MAPPING IS CORRECT.** `kFf5SlotMap[49][3] = 3` (`ff5_slot_map_generated.h`), i.e. slot 3
+   resolves to `kFf5LibrarySamples[3]` = romAddress 270006, **54 BRR bytes (96 PCM frames), loopOffset 18 bytes =
+   frame 32, hasLoop 1** -- the resident wavetable, and it matches this song's directory id 3 (start `$486C`,
+   loop `$4887`, i.e. 27 bytes = the library's 18 plus the 9-byte delimiter). The builder's own comment already
+   records that row: `slot 3 : library 18  directory 27`. So there is nothing wrong to fix here, and the claim that
+   our bank plays a different sample was wrong.
+2. **THE "80 BYTES" IS NOT A WHOLE-SAMPLE LOOP, IT IS THE SECOND COPY'S START.** 96 source frames with the loop at
+   frame 32 give a 64-frame body; `chooseLoopRepeats` duplicates that body, and after the x441/320 resample
+   `outLoop = round(96 x 1.378) = 132`, `loopBlock = (132+14)/28 = 5`, so the PSX loop sits 5 blocks = 80 bytes in
+   -- by design, with `loopErrorCents` computed for exactly the period change it implies.
+3. **A PITCH REGISTER IS NOT A PITCH, FOR A LOOPED WAVETABLE.** Audible pitch is register x rate / loop period, and
+   our exporter quantises the period to whole PSX blocks on purpose, so comparing registers measures the period
+   difference as if it were mistuning. Worse, the cartridge side was pooled per SRCN over 30 s of a voice that
+   plays SEVERAL tracks -- the dynamic voice -> track assignment section 9.7 records -- so voice 0's SRCN-3 rates
+   span 22 semitones while our track 1 uses program 3 across 11. Neither side of that comparison is like-for-like.
 
-One dead end kept for the next round: comparing the cartridge's `$1A00` scale table for slots 0-3 and 5-7 (it reads
-`$A0E0` throughout, scale 0.87744, -2.264 semitones -- the same value section 9.2 records) against our exported
-`unity`/`fine` is APPLES TO ORANGES. Ours is an FF7-side table origin produced by `basePitchTableFor`, not the FF5
-slot's scale; the two differ by design, and a first pass at that comparison produced a spurious "140 cents" that was
-not a defect at all.
+So there is NO established tuning defect at program 3, the round-7 note must not be acted on, and the measurement
+that would settle pitch for a looped wavetable is a time-aligned one: identify the track each voice is playing at
+each instant, then compare AUDIBLE pitch (register divided by the loop period, in the same units) -- not registers.
+
+One dead end also kept: comparing the cartridge's `$1A00` scale table for slots 0-3 and 5-7 (it reads `$A0E0`
+throughout, scale 0.87744, -2.264 semitones -- the value section 9.2 records) against our exported `unity`/`fine` is
+APPLES TO ORANGES. Ours is an FF7-side table origin produced by `basePitchTableFor`, not the FF5 slot's scale, and
+a first pass at that comparison produced a spurious "140 cents" that was not a defect at all.
+
 
 
 
@@ -3633,9 +3642,19 @@ not a defect at all.
   UNDERCOUNT retriggers by ~3.5x on percussive voices and should not be quoted as note counts). The frame counter
   wraps at 4096; both scripts unwrap it. Read them with `probe_tempo_fit.py` and `probe_pair_intervals.py`. The
   decoder's own notes, with address, class and program, come from `probe_track_events.cpp`.
-* `ninja -C build-ui` refuses `ui/akseq-qt.exe` with LNK1104 whenever any instance of the app is running -- it
+* `ninja -C build-ui` refuses `ui/akseq_qt.exe` with LNK1104 whenever any instance of the app is running -- it
   does not have to be yours, and `tools/package_dist.ps1 -BuildDir build-ui` refuses for the same reason. Retry;
   do not kill.
+* DO NOT COMPARE PITCH REGISTERS BETWEEN PLAYERS FOR A LOOPED SAMPLE. Audible pitch is register x rate / loop
+  period, and this exporter quantises the loop period to whole PSX blocks on purpose (`chooseLoopRepeats`,
+  `loopBlock` rounding, `loopErrorCents`), so a register-vs-register difference also contains the period
+  difference. And a cartridge rate set pooled per SRCN over tens of seconds mixes SEVERAL TRACKS, because the
+  voice -> track assignment is dynamic (that is why voice 0 held SRCN 3 over 22 semitones while our track 1 uses
+  program 3 over 11). Both mistakes together produced the retracted "program 3 is 400 cents flat" reading, so a
+  pitch comparison needs the voice's track identified at each instant and the AUDIBLE pitch on both sides.
+* THE MCP ENDPOINT CAPS A READ AT 256 BYTES: 16/64/256 come back exact, 1024 and 4096 come back as 256. A chunked
+  reader that asks for more and treats the short answer as failure will report a confident negative from dumps that
+  never happened -- which is exactly what the first re-point search did.
 
 ### 9.8 The standing FF4 dbass report, measured in the file a player reads
 
