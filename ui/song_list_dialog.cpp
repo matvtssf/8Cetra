@@ -302,10 +302,12 @@ void SongListDialog::setFolderSongs(const std::vector<std::filesystem::path>& pa
 }
 
 void SongListDialog::setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
-                                 const akseq::codec::snes::SnesRomInfo& rom, int currentRow) {
+                                 const akseq::codec::snes::SnesRomInfo& rom,
+                                 const std::string& driverId, int currentRow) {
   mode_ = Mode::Rom;
   romSongs_ = songs;
   rom_ = rom;
+  romDriverId_ = driverId;
   list_->clear();
   for (const auto& song : songs) {
     const QString label = QStringLiteral("%1: %2")
@@ -396,8 +398,10 @@ void SongListDialog::onRowChanged(int row) {
     if (driver != nullptr) {
       infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
       // The hardware designation, untranslated like "SNES AKAO V1": this is the 2A03, and the game's
-      // music system rather than an AKAO version.
-      infoRow(Field::Akao).value->setText(QStringLiteral("NES 2A03"));
+      // music system rather than an AKAO version. It comes from the registry — the ff1/ff2/ff3 entries
+      // carry `AkaoVersion::Nes2A03` — so the NES column and the New Song dialog cannot disagree.
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(driver->akaoVersion))));
       infoRow(Field::Tracks).value->setText(QString::number(driver->budget.maxTracks));
       infoRow(Field::Channels)
           .value->setText(QStringLiteral("%1").arg(driver->budget.channels));
@@ -413,21 +417,30 @@ void SongListDialog::onRowChanged(int row) {
     infoRow(Field::Title).value->setText(QString::fromStdString(song.title));
     infoRow(Field::File).value->setText(QString());
     infoRow(Field::Game).value->setText(QString::fromStdString(rom_.title));
+
+    // THE ADDRESS ROW IS LABELLED BY WHAT THE NUMBER IS. FF4's and FF6's song catalogs are in the
+    // cartridge, so those rows say "ROM OFFSET"; FF5's songs are ARAM state and the ROM holds no song
+    // table at all, so its row says "ARAM BASE" and shows the address the song's own eight track pointers
+    // are expressed against. Printing a ROM offset for FF5 would be inventing one, and printing 0x0 for
+    // every song of two games (which is what the shell used to hand this dialog) read as a fact.
+    infoRow(Field::Offset).caption->setText(
+        QString::fromStdString(akseq::loc::tr(song.addressIsAram ? "songlist.aramBase" : "songlist.offset")));
     infoRow(Field::Offset).value->setText(QStringLiteral("0x%1").arg(song.romOffset, 0, 16));
     infoRow(Field::Bytes).value->setText(QString::number(song.length));
 
     // THE DRIVER AND THE HARDWARE, from the registry the import itself uses — the same way
     // `refreshSongPanel` reports them for the loaded song, so the dialog cannot promise a driver the
-    // import will not use.
-    const auto* driver = akseq::config::driverById("ff4");
+    // import will not use. THE ID COMES FROM THE ROM THAT WAS OPENED (`setRomSongs`'s `driverId`), not
+    // from a literal: this row used to say `driverById("ff4")` and `"SNES AKAO V1"` for every game, which
+    // is why an FF5 ROM showed the wrong driver AND the wrong AKAO generation.
+    const auto* driver = romDriverId_.empty() ? nullptr : akseq::config::driverById(romDriverId_);
     if (driver != nullptr) {
       infoRow(Field::Driver).value->setText(QString::fromStdString(akseq::loc::tr(driver->title)));
-      // THE FORMAT'S OWN NAME, not the registry's PS1 version enum: the ff4 entry records
-      // AkaoVersion::Unknown because the SNES variant predates and sits outside that table, and
-      // printing "unknown" over an import this build demonstrably decodes would be a lie. "SNES AKAO
-      // V1" is the name the codec, the tests and docs/24 all use for it — a hardware designation, so
-      // it travels untranslated like the reverb preset names.
-      infoRow(Field::Akao).value->setText(QStringLiteral("SNES AKAO V1"));
+      // The format's own name, from the ONE place that knows it. `AkaoVersion` carries a real generation
+      // for every game in the registry (the SNES series and the 2A03 engines have their own enumerators),
+      // so this line needs no per-driver string and cannot drift from the codec or the docs.
+      infoRow(Field::Akao).value->setText(
+          QString::fromStdString(std::string(akseq::config::akaoVersionName(driver->akaoVersion))));
       infoRow(Field::Tracks).value->setText(QString::number(driver->budget.maxTracks));
       infoRow(Field::Channels).value->setText(
           QStringLiteral("%1 %2")

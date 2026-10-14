@@ -96,6 +96,11 @@ std::vector<SnesImportSong> ff4ListSongs(std::span<const std::uint8_t> rom) {
     song.title = e.title;
     song.driverId = "ff4";
     song.verified = true;  // FF4's ROM path has no unverified set; every song it lists decodes.
+    // FF4 IS THE ONE DRIVER WHOSE SONG CATALOG IS IN THE CARTRIDGE, so its address is a ROM file offset
+    // and the shell can label the row "ROM offset" without qualification.
+    song.address = e.romOffset;
+    song.length = e.length;
+    song.addressIsAram = false;
     out.push_back(std::move(song));
   }
   return out;
@@ -149,6 +154,12 @@ std::vector<SnesImportSong> ff5ListSongs(std::span<const std::uint8_t> rom) {
     // every caller consult `ff5RomSongIsVerified` itself. It is what lets the shell choose the ROM route or
     // the snapshot beside it without knowing anything about FF5.
     song.verified = ff5RomSongIsVerified(i);
+    // FF5'S ADDRESS IS AN ARAM BASE, NOT A ROM OFFSET, and the flag says so. The whole table is ARAM
+    // state and the ROM has no song table (see the field's comment in the header); every song is copied
+    // to `aramBase` when it plays, so that IS the address, and `dataLength` is the song's own extent.
+    song.address = kFf5RomSongs[i].aramBase;
+    song.length = kFf5RomSongs[i].dataLength;
+    song.addressIsAram = true;
     out.push_back(std::move(song));
   }
   return out;
@@ -212,6 +223,14 @@ std::vector<SnesImportSong> ff6ListSongs(std::span<const std::uint8_t> rom) {
     // reports. Unlike FF5, the flag here is not "can this be reproduced at all": every FF6 song decodes,
     // and what differs is whether the decode is the WHOLE song.
     song.verified = ff6RomSongIsComplete(i);
+    // FF6'S ADDRESS IS A REAL ROM FILE OFFSET: `romHeader` is the 36-byte V4 header's own position in
+    // the verified image, and the song's bytes are that header (`0x24`) followed by its track region
+    // (`span`, whose end is the table's `endAddr`). So the extent is header + span and not span alone —
+    // the header carries the track pointers and the instrument set, and a byte count that omitted it
+    // would under-report every song in the game.
+    song.address = kFf6RomSongs[i].romHeader;
+    song.length = static_cast<std::size_t>(0x24) + kFf6RomSongs[i].span;
+    song.addressIsAram = false;
     out.push_back(std::move(song));
   }
   return out;

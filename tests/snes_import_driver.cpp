@@ -112,6 +112,47 @@ int main(int argc, char** argv) {
     if (s.driverId != "ff4") { check(false, "an FF4 song is tagged with the wrong driver"); break; }
   }
 
+  // --- WHERE EACH SONG LIVES, WHICH IS WHAT THE SONG LIST PRINTS ---------------------------------
+  //
+  // The user, 2026-10-14: "the rom offset and bytes looks incorrect too". They were: the shell handed the
+  // dialog 0/0 for FF5 and FF6 ("a table entry, not a ROM address"), so every song of two games printed
+  // `0x0` and `0`. These checks pin the real answer for each driver AND which KIND of address it is,
+  // because the two games answer differently and the difference is the point:
+  //   * FF4 — a ROM file offset: its song catalog is in the cartridge, so `listSnesSongs` reads it there.
+  //   * FF5 — an ARAM base: the ROM has no song table at all (ff5_rom_songs_generated.h's provenance note,
+  //     tested at both byte alignments), and `akao_snes_v3_rom.cpp:102` copies the song to `aramBase`.
+  // A zero here is a failure, not a placeholder: it is the value the user saw.
+  {
+    std::size_t aram = 0, zeroLength = 0;
+    for (const auto& s : songs) {
+      if (s.addressIsAram) ++aram;
+      if (s.length == 0) ++zeroLength;
+    }
+    check(aram == songs.size(),
+          "every FF5 song reports an ARAM address, not a fabricated ROM offset (" + std::to_string(aram) +
+              " of " + std::to_string(songs.size()) + ")");
+    check(zeroLength == 0, "no FF5 song reports a zero length");
+    // Song 0 is "Ahead on our Way": aramBase 0x1B80 and 1554 bytes, straight out of the generated table.
+    // Song 101's eight track pointers (0x1C29..0x2091) all fall inside that span, so the base is the
+    // address the pointers are expressed against rather than a decorative field.
+    check(songs[0].address == 0x1B80u,
+          "FF5 song 0's ARAM base is 0x1B80, got 0x" + [&] {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "%X", songs[0].address);
+            return std::string(buf);
+          }());
+    check(songs[0].length == 1554u, "FF5 song 0 is 1554 bytes of song data");
+  }
+  {
+    std::size_t romOffsets = 0, zeroLength = 0;
+    for (const auto& s : ff4Songs) {
+      if (!s.addressIsAram) ++romOffsets;
+      if (s.length == 0) ++zeroLength;
+    }
+    check(romOffsets == ff4Songs.size(), "every FF4 song reports a real ROM offset");
+    check(zeroLength == 0, "no FF4 song reports a zero length");
+  }
+
   std::printf("=== decode goes through the same call the application uses ===\n");
   codec::snes::SnesImportOptions opts;
   // A VERIFIED SONG, so the ROM route is the one being exercised.

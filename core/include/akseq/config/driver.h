@@ -76,18 +76,70 @@
 
 namespace akseq::config {
 
-// The AKAO driver generation a music system's data is encoded in. Values are the reference
-// implementation's own ordering (`AkaoPs1Version`), so `driver.akaoVersion` can be compared and shown
-// without a second naming scheme.
+// The AKAO driver generation a music system's data is encoded in.
+//
+// TWO FAMILIES, AND THAT IS WHY THE ENUM HAS TWO RANGES. The values below VERSION_1_0's range are
+// VGMTrans's PlayStation-authored `AkaoPs1Version`, in its own ordering, so `driver.akaoVersion` can be
+// compared and shown without a second naming scheme; the SNES range is VGMTrans's
+// `AkaoSnesVersion` — a DIFFERENT enum from a different codebase — and the 2A03 range is this project's
+// own, because the three NES engines predate and sit outside both version series.
+//
+// WHY THE FAMILIES ARE SEPARATE ENUMERATORS RATHER THAN ONE SEQUENCE. The user, 2026-10-14: "The akao
+// version field needs to be updated for FF1/2/3/4/5/6/7." Every one of those games now carries its real
+// identity here. The alternative — putting `V3_1` on FF5 because the strings look similar — is the
+// category error the FF4/FF5/FF6 entries used to document as their reason for `Unknown`, and it would
+// make "migrate the driver" a label change that silently targeted the PlayStation reverb. Keeping the
+// SNES and 2A03 generations in their own ranges means a comparison ACROSS families is not meaningful,
+// which is exactly what `akaoVersionFamily()` below makes explicit for the one predicate that compares.
 enum class AkaoVersion : std::uint8_t {
   Unknown = 0,
-  V1_0 = 1,  // Final Fantasy 7
-  V1_2 = 3,  // Front Mission 2, Chocobo's Mysterious Dungeon
-  V2 = 4,    // Parasite Eve
-  V3_0 = 5,  // Another Mind
-  V3_1 = 6,  // Final Fantasy 8
-  V3_2 = 7,  // Final Fantasy 9
+  // --- VGMTrans's PlayStation line (`AkaoPs1Version`): the values are that enum's own -------------
+  V1_0 = 1,   // Final Fantasy 7
+  V1_2 = 3,   // Front Mission 2, Chocobo's Mysterious Dungeon
+  V2 = 4,     // Parasite Eve
+  V3_0 = 5,   // Another Mind
+  V3_1 = 6,   // Final Fantasy 8
+  V3_2 = 7,   // Final Fantasy 9
+  // --- VGMTrans's SNES line (`AkaoSnesVersion`), docs/44 section 1 ---------------------------------
+  SnesV1 = 16,  // Final Fantasy IV / Final Fantasy II (SNES)
+  SnesV2 = 17,  // Romancing SaGa
+  SnesV3 = 18,  // Final Fantasy V
+  SnesV4 = 19,  // Romancing SaGa 2, Final Fantasy VI, Chrono Trigger and others
+  // --- The 2A03 line: three engines, none of them an AKAO version in either series -----------------
+  Nes2A03 = 24,  // Final Fantasy / II / III on the NES: 2A03 sources, not output formats
 };
+
+// WHICH VERSION SERIES A VALUE BELONGS TO. One predicate, so the range comparisons below cannot silently
+// mix the families: a bare `<` between a PlayStation value and a SNES one would be meaningless, and the
+// legato check downstream is exactly the kind of comparison that would have gone wrong quietly.
+enum class AkaoVersionFamily : std::uint8_t {
+  None = 0,   // Unknown
+  Ps1 = 1,    // VERSION_1_0 .. VERSION_3_2
+  Snes = 2,   // SNES V1 .. V4
+  Nes = 3,    // the 2A03 engines
+};
+
+[[nodiscard]] constexpr AkaoVersionFamily akaoVersionFamily(AkaoVersion version) noexcept {
+  switch (version) {
+    case AkaoVersion::V1_0:
+    case AkaoVersion::V1_2:
+    case AkaoVersion::V2:
+    case AkaoVersion::V3_0:
+    case AkaoVersion::V3_1:
+    case AkaoVersion::V3_2:
+      return AkaoVersionFamily::Ps1;
+    case AkaoVersion::SnesV1:
+    case AkaoVersion::SnesV2:
+    case AkaoVersion::SnesV3:
+    case AkaoVersion::SnesV4:
+      return AkaoVersionFamily::Snes;
+    case AkaoVersion::Nes2A03:
+      return AkaoVersionFamily::Nes;
+    case AkaoVersion::Unknown:
+      break;
+  }
+  return AkaoVersionFamily::None;
+}
 
 // HOW A DRIVER DECIDES WHICH VOICE A NOTE USES. This is the user's own distinction, stated twice:
 // "channels are typically mapped 1 to 1 in this driver", and of FF8/FF9 "it doesn't map, it just
@@ -218,13 +270,13 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // use Future for everything." Two words for one state made the list read as two shelves when it is one:
     // everything here except FF7 is a music system this project intends to support, at whatever distance. The
     // `Todo` status survives as an enumerator but no entry uses it — see the enum's own comment.
-    {"ff1", "driver.title.ff1", AkaoVersion::Unknown, DriverStatus::Future,
+    {"ff1", "driver.title.ff1", AkaoVersion::Nes2A03, DriverStatus::Future,
      ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},
 
-    {"ff2", "driver.title.ff2", AkaoVersion::Unknown, DriverStatus::Future,
+    {"ff2", "driver.title.ff2", AkaoVersion::Nes2A03, DriverStatus::Future,
      ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},
 
-    {"ff3", "driver.title.ff3", AkaoVersion::Unknown, DriverStatus::Future,
+    {"ff3", "driver.title.ff3", AkaoVersion::Nes2A03, DriverStatus::Future,
      ChannelAllocation::LowestPriority, {5, 0, 5}, false, false},
 
     // FF4, FF5 AND FF6 WERE MISSING ENTIRELY. The user: "Where's FF4 5 and 6's listings?" — the list jumped
@@ -245,7 +297,7 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // entry from a placeholder (see `supportedEntriesAreHonest`). Nothing about the STATUS gates the import:
     // the ROM path sets `driverId_ = "ff4"` on its own, which is exactly why the wrong status could sit here
     // unnoticed for so long.
-    {"ff4", "driver.title.ff4", AkaoVersion::Unknown, DriverStatus::Current,
+    {"ff4", "driver.title.ff4", AkaoVersion::SnesV1, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 
     // FF5 IS `Current` NOW, and the entry's own numbers were already right.
@@ -262,12 +314,17 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // and fell through to FF7. The import itself did not depend on the status, which is exactly how a wrong
     // status can sit unnoticed -- the same trap FF4's entry documents above.
     //
-    // `akaoVersion` stays `Unknown` DELIBERATELY. The field quotes VGMTrans's PlayStation-authored
-    // `AkaoFormatVersion` enum, whose values are VERSION_1_0/3_1/3_2 and name FF7/FF8/FF9. FF5 is AKAO SNES
-    // V3 -- a different enum from a different codebase (docs/44 §1) -- and putting `V3_1` here because the
-    // strings look similar would be a category error: it would make "migrate the driver" a label change
-    // that silently targeted the PlayStation reverb. FF4's entry carries `Unknown` for the same reason.
-    {"ff5", "driver.title.ff5", AkaoVersion::Unknown, DriverStatus::Current,
+    // `akaoVersion` CARRIES `SnesV3` NOW, AND THAT IS A CHANGE THE USER ASKED FOR. It used to be
+    // `Unknown`, with this reasoning: the field quoted VGMTrans's PlayStation-authored enum
+    // (VERSION_1_0/3_1/3_2, naming FF7/FF8/FF9), FF5 is AKAO SNES V3 -- a different enum from a different
+    // codebase (docs/44 §1) -- and writing `V3_1` here because the strings look similar would be a
+    // category error that made "migrate the driver" a label change silently targeting the PlayStation
+    // reverb. The reasoning was right and the conclusion was wrong: the fix is a SEPARATE ENUMERATOR for
+    // the SNES series (see the enum's own comment), not a blank field. `Unknown` meant the New Song
+    // dialog printed "unknown" against FF4, FF5 and FF6, and the Song List had to hardcode
+    // "SNES AKAO V1/V3/V4" at each site -- which is exactly how an FF5 ROM came to read "SNES AKAO V1".
+    // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7."
+    {"ff5", "driver.title.ff5", AkaoVersion::SnesV3, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 
     // FF6 IS `Current` NOW, and the entry's numbers were already right for the same reason FF5's are:
@@ -279,10 +336,11 @@ inline constexpr MusicSystemDriver kDrivers[] = {
     // "PS1 SPU", "ARAM PSX", a 512 KiB budget -- while the import itself worked. The import never depends
     // on this status, which is exactly how a wrong status sits unnoticed.
     //
-    // `akaoVersion` stays `Unknown` for the reason FF4's and FF5's do: the field quotes VGMTrans's
-    // PLAYSTATION-authored enum (VERSION_1_0/3_1/3_2). FF6 is AKAO SNES V4 -- a different enum from a
-    // different codebase (docs/49 section 1) -- so `UnsupportedVersion`-style guesses are a category error.
-    {"ff6", "driver.title.ff6", AkaoVersion::Unknown, DriverStatus::Current,
+    // `akaoVersion` CARRIES `SnesV4` for the reason FF5's entry now documents: the blank was the problem,
+    // not the family distinction, and VGMTrans's SNES classification names FF6's generation V4 (docs/49
+    // section 1). FF6 and FF5 keep their own enumerators, so a comparison across the two families is not
+    // silently meaningful -- `akaoVersionFamily` is the predicate that says which family a value is in.
+    {"ff6", "driver.title.ff6", AkaoVersion::SnesV4, DriverStatus::Current,
      ChannelAllocation::LowestPriority, {8, 64u * 1024u, 8}, false, false},
 };
 
@@ -341,6 +399,11 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
 
 // The AKAO version's own name, for a provenance line in the UI. Untranslated, like an error code:
 // "VERSION_1_0" identifies a format, and a translated format name helps nobody.
+//
+// THE SNES AND 2A03 NAMES CARRY THEIR HARDWARE because those generations are NOT PlayStation versions:
+// the string the Song List and the Song Info badge show is "SNES AKAO V3" for FF5, and the codec, the
+// tests and docs/44 all call it that. Before these cases existed the UI hardcoded those strings at each
+// site, which is how an FF5 ROM came to display "SNES AKAO V1" in one of them.
 [[nodiscard]] constexpr std::string_view akaoVersionName(AkaoVersion version) noexcept {
   switch (version) {
     case AkaoVersion::V1_0: return "VERSION_1_0";
@@ -349,6 +412,11 @@ inline constexpr std::string_view kDefaultDriverId = "ff7";
     case AkaoVersion::V3_0: return "VERSION_3_0";
     case AkaoVersion::V3_1: return "VERSION_3_1";
     case AkaoVersion::V3_2: return "VERSION_3_2";
+    case AkaoVersion::SnesV1: return "SNES AKAO V1";
+    case AkaoVersion::SnesV2: return "SNES AKAO V2";
+    case AkaoVersion::SnesV3: return "SNES AKAO V3";
+    case AkaoVersion::SnesV4: return "SNES AKAO V4";
+    case AkaoVersion::Nes2A03: return "NES 2A03";
     case AkaoVersion::Unknown: break;
   }
   return "unknown";
@@ -422,14 +490,16 @@ namespace detail {
 // beside each other, and a row that asserts the capability without the basis is a build error.
 //
 // The basis is exactly "the format implicitly cuts the note, so there is something to suppress":
-// `version < VERSION_3_0` (`tools/vgmref/vgmref_akao.py:363`). The SNES line carries
-// `AkaoVersion::Unknown` because its AKAO V1 is a different family entirely, and `akao_snes_v1.cpp`
-// records that V1 has no slur or legato command — so Unknown is refused here too, which also covers
-// the three 2A03 rows (sources, not output formats).
+// `version < VERSION_3_0` (`tools/vgmref/vgmref_akao.py:363`). That comparison is only meaningful WITHIN
+// the PlayStation family, so the family is asked first: the SNES generations are a different series
+// entirely and `akao_snes_v1.cpp` records that the SNES line has no slur or legato command at all, while
+// the three 2A03 rows are SOURCES rather than output formats. Both are refused here by family rather than
+// by the accident that their enumerators happen to sort above VERSION_3_0 — which is what a bare `<`
+// comparison would have relied on once those enumerators existed.
 [[nodiscard]] constexpr bool legatoClaimsAreHonest() noexcept {
   for (const MusicSystemDriver& driver : drivers()) {
     if (!driver.legatoMode) continue;
-    if (driver.akaoVersion == AkaoVersion::Unknown) return false;
+    if (akaoVersionFamily(driver.akaoVersion) != AkaoVersionFamily::Ps1) return false;
     if (driver.akaoVersion >= AkaoVersion::V3_0) return false;
   }
   return true;

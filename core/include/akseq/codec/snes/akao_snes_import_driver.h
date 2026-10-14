@@ -60,6 +60,34 @@ struct SnesImportSong {
   // this rather than hiding the song: a song that opens with a stated caveat is more useful than one that
   // is withheld, and hiding it is how a wrong decode stays invisible.
   bool verified = true;
+
+  // =============================================================================================
+  // WHERE THIS SONG'S BYTES LIVE — in the only terms that are TRUE for this driver
+  // =============================================================================================
+  //
+  // The Song List shows an address and a byte count, and until this field existed the shell filled them
+  // with `0`/`0` for FF5 and FF6 ("a table entry, not a ROM address"), so the dialog printed `0x0` and
+  // `0` for every song of two whole games. That is worse than showing nothing: a wrong address reads as
+  // a fact.
+  //
+  // THE ADDRESS IS NOT ALWAYS A ROM OFFSET, which is why `addressIsAram` exists rather than three
+  // near-identical fields:
+  //   * FF4 — a real ROM file offset (`SnesSongEntry::romOffset`), because FF4's song catalog IS in the
+  //     cartridge and `listSnesSongs` reads it there.
+  //   * FF6 — a real ROM file offset: `Ff6RomSong::romHeader`, the 36-byte V4 header, which
+  //     `ff6_rom_songs_generated.h` records from the verified image.
+  //   * FF5 — **NO ROM OFFSET EXISTS.** `ff5_rom_songs_generated.h`'s own provenance note: the ROM has
+  //     no song table at all (tested at both byte alignments), and what plays a song is ARAM state that
+  //     the SNES CPU placed there. `akao_snes_v3_rom.cpp:102` is the authority —
+  //     `memcpy(aram + song.aramBase, kFf5SongData + song.dataOffset, song.dataLength)` — so the song's
+  //     bytes occupy ARAM `[aramBase, aramBase + dataLength)` and the honest address is the ARAM base.
+  //     Printing a ROM offset here would be inventing one.
+  //
+  // `length` is the byte count of the song's own data (FF5's `dataLength`, FF6's header + track region),
+  // not the span to the next song: a caller that wants extents computes them from the table it holds.
+  std::uint32_t address = 0;
+  std::size_t length = 0;
+  bool addressIsAram = false;
 };
 
 // WHAT A DRIVER NEEDS TO KNOW BEFORE IT CAN DECODE. Driver-neutral on purpose: the application fills these

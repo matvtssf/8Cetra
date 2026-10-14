@@ -6147,7 +6147,7 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     auto* dialog = new SongListDialog(
         theme_, romOpen ? SongListDialog::Mode::Rom : SongListDialog::Mode::Folder, this);
     if (romOpen) {
-      dialog->setRomSongs(snesSongs_, romInfo_, activeSnesSongIndex_);
+      dialog->setRomSongs(snesSongs_, romInfo_, driverId_, activeSnesSongIndex_);
     } else {
       const std::vector<std::filesystem::path> paths = folderSongPaths();
       int current = -1;
@@ -6785,10 +6785,18 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
         akseq::codec::snes::SnesSongEntry entry;
         entry.index = static_cast<int>(i);  // the table position, which the decoder takes
         entry.title = std::string(s.title);
-        entry.romOffset = 0;  // a table entry, not a ROM address
-        entry.length = 0;
+        // AN ARAM ADDRESS, NOT A ROM OFFSET, AND THE ROW SAYS SO. FF5's ROM has no song table at all
+        // (ff5_rom_songs_generated.h's own provenance note, tested at both byte alignments): what plays a
+        // song is ARAM state, and `akao_snes_v3_rom.cpp:102` copies `dataLength` bytes to `aramBase`. So
+        // `aramBase` is the address the song's own eight track pointers are expressed against, and it is
+        // the only true answer here. `dataOffset` is deliberately NOT shown: it indexes the generated
+        // `kFf5SongData` blob, which is a build artefact rather than a place in any file.
+        entry.romOffset = s.aramBase;
+        entry.length = s.dataLength;
+        entry.addressIsAram = true;
         snesSongs_.push_back(std::move(entry));
       }
+      driverId_ = "ff5";
       romRefusal_.clear();
       statusBar()->showMessage(uiText("status.rom.ff5Loaded",
                                       {{"songs", std::to_string(snesSongs_.size())},
@@ -6829,8 +6837,13 @@ void MainWindow::openRom(const std::filesystem::path& romPath) {
       akseq::codec::snes::SnesSongEntry entry;
       entry.index = s.index;
       entry.title = s.title;
-      entry.romOffset = 0;  // a table entry, not a ROM address
-      entry.length = 0;
+      // THE DRIVER'S OWN ANSWER, not a placeholder: FF6's catalog IS in the cartridge, so `listSongs`
+      // fills `address` with the V4 header's ROM file offset and `length` with the header plus its track
+      // region. This used to be 0/0 here ("a table entry, not a ROM address") for both FF5 and FF6, which
+      // made every song of two games print `0x0` and `0`.
+      entry.romOffset = s.address;
+      entry.length = s.length;
+      entry.addressIsAram = s.addressIsAram;
       snesSongs_.push_back(std::move(entry));
     }
     driverId_ = importDriver->id;
@@ -7832,7 +7845,7 @@ bool MainWindow::showSongListDialog(SongListDialog::Mode mode) {
     }
     dialog.setFolderSongs(folderPaths, current);
   } else {
-    dialog.setRomSongs(snesSongs_, romInfo_, activeSnesSongIndex_);
+    dialog.setRomSongs(snesSongs_, romInfo_, driverId_, activeSnesSongIndex_);
   }
 
   if (dialog.exec() != QDialog::Accepted) return false;
@@ -11417,10 +11430,17 @@ class MainWindow::ShellDebugSeam final : public akseq::mcp::DebugSeam {
   static constexpr double kOutputRate = 44100.0;
 
   [[nodiscard]] std::string formatName() const {
+    // FROM THE REGISTRY, and that corrects two wrong answers this line used to give: FF5 reported
+    // "SNES V1" (it is SNES AKAO V3) and FF6 was absent from the test entirely, so an FF6 song reported
+    // "unknown" while it was playing. docs/47 quotes this field, so the value has to be the generation the
+    // import actually used rather than a literal per driver id.
+    if (!w_->hasSong()) return "unknown";
     const std::string& driver = w_->driverId_;
-    if (driver == "ff7") return w_->hasSong() ? "AKAO V1_0" : "unknown";
-    if (driver == "ff4" || driver == "ff5") return "SNES V1";
-    if (driver == "nes") return "NES import";
+    // The NES rows are SOURCES rather than an output generation, so they keep the name docs/47 records.
+    if (driver == "ff1" || driver == "ff2" || driver == "ff3" || driver == "nes") return "NES import";
+    if (const auto* d = akseq::config::driverById(driver); d != nullptr) {
+      return std::string(akseq::config::akaoVersionName(d->akaoVersion));
+    }
     return "unknown";
   }
 

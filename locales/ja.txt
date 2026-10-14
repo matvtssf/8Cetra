@@ -705,6 +705,7 @@ songlist.akao = AKAO バージョン
 songlist.length = 長さ
 songlist.tempo = テンポ
 songlist.offset = ROM オフセット
+songlist.aramBase = ARAM ベース
 songlist.bytes = バイト数
 map.reverb = リバーブ
 map.reverb.hint = この取り込みがシーケンスヘッダーに書き込むリバーブプリセットです。すべてのトラックがリバーブに接続されるため、取り込んだ曲はこの音で鳴ります。「なし」を選ぶとヘッダーのプリセットは変更されません。

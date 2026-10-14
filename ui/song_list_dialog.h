@@ -50,9 +50,14 @@ class SongListDialog : public QDialog {
 
   // FOLDER MODE. `currentRow` selects the row matching the loaded song (-1 for none).
   void setFolderSongs(const std::vector<std::filesystem::path>& paths, int currentRow);
-  // ROM MODE. The probe's own facts (game title) head the info column.
+  // ROM MODE. The probe's own facts (game title) head the info column. `driverId` is the "ff4"/"ff5"/"ff6"
+  // the OPENED ROM identified as, so the column reads its driver, its AKAO generation and its hardware out
+  // of the same registry the import uses. It is a parameter rather than a lookup because the dialog cannot
+  // know which game a `SnesSongEntry` list came from, and hardcoding "ff4" here is exactly how an FF5 ROM
+  // came to display FF4's driver and "SNES AKAO V1".
   void setRomSongs(const std::vector<akseq::codec::snes::SnesSongEntry>& songs,
-                   const akseq::codec::snes::SnesRomInfo& rom, int currentRow);
+                   const akseq::codec::snes::SnesRomInfo& rom, const std::string& driverId,
+                   int currentRow);
   // NES MODE. One title per song in ROM order (empty means the table does not reach that row, and the
   // list says so rather than inventing one); `driverId` is the "ff1"/"ff2"/"ff3" the image identified
   // as, so the info column reads its facts out of the same registry the import uses.
@@ -91,6 +96,9 @@ class SongListDialog : public QDialog {
   std::vector<std::filesystem::path> folderPaths_;
   std::vector<akseq::codec::snes::SnesSongEntry> romSongs_;
   akseq::codec::snes::SnesRomInfo rom_{};
+  // THE DRIVER THE OPENED ROM IS, so the info column cannot report a different game's driver than the one
+  // the import will use. Empty means "not set yet", and the column then says so rather than guessing ff4.
+  std::string romDriverId_;
   // NES MODE's own rows: one title per song in ROM order, and the driver id the image identified as.
   std::vector<std::string> nesTitles_;
   std::string nesDriverId_;

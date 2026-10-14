@@ -805,24 +805,23 @@ void SongPanel::refresh() {
   heroFileName_->setText(facts_.fileName.isEmpty() ? QStringLiteral("—") : facts_.fileName);
   heroBankName_->setText(facts_.bankName.isEmpty() ? QStringLiteral("—") : facts_.bankName);
 
+  // THE BADGE NAMES THE GENERATION, FROM THE REGISTRY, AND THE PREFIX DEPENDS ON THE FAMILY.
+  //
+  // It used to have a second branch here that hardcoded "SNES AKAO V1/V3/V4" per driver id, because the
+  // registry carried `AkaoVersion::Unknown` for the SNES line and the badge had to say something true.
+  // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7." Every driver
+  // now has its real generation, so that branch is gone and this one reads it — which also removes the
+  // way it could disagree with the codec, the tests and the docs.
+  //
+  // The prefix is per FAMILY because the names already carry their hardware where that is part of the
+  // name: the PlayStation enum names are bare (`VERSION_1_0`), so they get "AKAO "; the SNES names are
+  // `SNES AKAO V3` and the 2A03 row is `NES 2A03`, so prefixing those would print "AKAO SNES AKAO V3".
   if (knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown) {
-    heroVersionBadge_->setText(QStringLiteral("AKAO %1")
-                                   .arg(QString::fromLatin1(akseq::config::akaoVersionName(driver->akaoVersion))));
-    heroVersionBadge_->show();
-  } else if (driverId == "ff4" || driverId == "ff5" || driverId == "ff6") {
-    // FF5 AND FF6 ARE SUPER FAMICOM DRIVERS TOO, and ff6 was MISSING from this test until the ARAM round's own
-    // screenshots showed it: an FF6 ROM import rendered **"PS1 SPU"** beside a 64 KiB Super Famicom budget,
-    // which is the very contradiction the FF5 half of this comment was written about ("these y is the ram
-    // budget 512KB? Am I missing something?"). The original test listed only "ff4"; FF5 was added; FF6 was left
-    // out, so it fell through to the PlayStation branch below. An ARAM meter answering to the SFC while the
-    // badge above it says PlayStation is exactly the mismatch this round is about.
-    //
-    // The version differs because the drivers do: FF4 is AKAO SNES V1, FF5 is AKAO SNES V3 and FF6 is AKAO SNES
-    // V4 -- different enums from different codebases (docs/44 section 1, docs/49 section 1) -- so each is named
-    // rather than merged under one label.
-    heroVersionBadge_->setText(driverId == "ff5"   ? QStringLiteral("SNES AKAO V3")
-                               : driverId == "ff6" ? QStringLiteral("SNES AKAO V4")
-                                                   : QStringLiteral("SNES AKAO V1"));
+    const std::string_view name = akseq::config::akaoVersionName(driver->akaoVersion);
+    const bool ps1 = akseq::config::akaoVersionFamily(driver->akaoVersion) ==
+                     akseq::config::AkaoVersionFamily::Ps1;
+    heroVersionBadge_->setText(ps1 ? QStringLiteral("AKAO %1").arg(QString::fromLatin1(name))
+                                   : QString::fromLatin1(name));
     heroVersionBadge_->show();
   } else {
     heroVersionBadge_->hide();
@@ -871,12 +870,16 @@ void SongPanel::refresh() {
   // 3. The driver in force, then the architecture of the song's own engine.
   updateCurrentDriverRow();
 
+  // The version, from the registry — no per-driver fallback, because every driver in it now carries a
+  // real generation (the 2026-10-14 request: "The akao version field needs to be updated for
+  // FF1/2/3/4/5/6/7"). The old `driverId == "ff4"` special case existed only because the SNES entries
+  // were `Unknown`, and a special case per game is how this row and the Song List drifted apart.
   driverAkaoVer_->setText(
       knownDriver && driver->akaoVersion != akseq::config::AkaoVersion::Unknown
           ? QString::fromStdString(akseq::loc::tr(
                 "driver.version",
                 {{"version", std::string(akseq::config::akaoVersionName(driver->akaoVersion))}}))
-          : (driverId == "ff4" ? QStringLiteral("SNES AKAO V1") : QStringLiteral("—")));
+          : QStringLiteral("—"));
 
   // 4. Memory (ARAM)
   const bool overBudget = facts_.aramTotalBytes > 0 && facts_.aramUsedBytes > facts_.aramTotalBytes;

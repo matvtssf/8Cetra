@@ -207,6 +207,41 @@ int main() {
   Check(std::string(akaoVersionName(AkaoVersion::V1_0)) == "VERSION_1_0",
         "the version name is the reference's spelling, untranslated");
 
+  // --- THE SNES AND 2A03 GENERATIONS, WHICH USED TO BE `Unknown` -------------------------------
+  //
+  // The user, 2026-10-14: "The akao version field needs to be updated for FF1/2/3/4/5/6/7." Every one of
+  // those rows now names its generation. The SNES values are VGMTrans's `AkaoSnesVersion` (docs/44 §1:
+  // V1 = FF4, V2 = Romancing SaGa, V3 = FF5, V4 = Romancing SaGa 2 / FF6 / Chrono Trigger); the 2A03 rows
+  // are this project's own, because the three NES engines predate both version series.
+  //
+  // EACH CHECK NAMES ITS GAME, so a row edited back to a blank fails by name rather than by a cell that
+  // silently reads "unknown" in a dialog — which is exactly the state the user reported.
+  Check(driverById("ff1")->akaoVersion == AkaoVersion::Nes2A03, "FF1 is a 2A03 engine");
+  Check(driverById("ff2")->akaoVersion == AkaoVersion::Nes2A03, "FF2 is a 2A03 engine");
+  Check(driverById("ff3")->akaoVersion == AkaoVersion::Nes2A03, "FF3 is a 2A03 engine");
+  Check(driverById("ff4")->akaoVersion == AkaoVersion::SnesV1, "FF4 is AKAO SNES V1");
+  Check(driverById("ff5")->akaoVersion == AkaoVersion::SnesV3, "FF5 is AKAO SNES V3");
+  Check(driverById("ff6")->akaoVersion == AkaoVersion::SnesV4, "FF6 is AKAO SNES V4");
+  // The NAMES, because they are what the Song List, the Song Info badge and the MCP status print: a
+  // wrong string is the defect the user actually saw, even when the enumerator behind it is right.
+  Check(std::string(akaoVersionName(driverById("ff5")->akaoVersion)) == "SNES AKAO V3",
+        "the FF5 row prints SNES AKAO V3, not the SNES AKAO V1 the dialog used to hardcode");
+  Check(std::string(akaoVersionName(driverById("ff6")->akaoVersion)) == "SNES AKAO V4",
+        "the FF6 row prints SNES AKAO V4");
+  Check(std::string(akaoVersionName(AkaoVersion::Nes2A03)) == "NES 2A03",
+        "the NES rows keep their hardware designation");
+  // NO ROW IS BLANK. This is the check that would have caught the field the user reported.
+  for (const MusicSystemDriver& driver : drivers()) {
+    Check(driver.akaoVersion != AkaoVersion::Unknown,
+          "every driver in the registry names its AKAO generation");
+  }
+  // AND THE FAMILIES DO NOT MIX: a bare `<` between a SNES value and a PlayStation one would be
+  // meaningless, so the family predicate is what any comparison has to ask first.
+  Check(akaoVersionFamily(AkaoVersion::V1_0) == AkaoVersionFamily::Ps1, "VERSION_1_0 is PlayStation");
+  Check(akaoVersionFamily(AkaoVersion::SnesV3) == AkaoVersionFamily::Snes, "SNES V3 is SNES");
+  Check(akaoVersionFamily(AkaoVersion::Nes2A03) == AkaoVersionFamily::Nes, "NES 2A03 is 2A03");
+  Check(akaoVersionFamily(AkaoVersion::Unknown) == AkaoVersionFamily::None, "Unknown is no family");
+
   // --- THE CHANNEL RULE, which is the whole reason the allocation field exists -----------------
   Check(driverById("ff7")->allocation == ChannelAllocation::OneToOneWithReleaseAlternation,
         "FF7 maps one to one, with the release alternation the user described for Tifa's Theme");
@@ -246,8 +281,11 @@ int main() {
       whoClaimsIt = std::string(driver.id);
       Check(driver.akaoVersion != AkaoVersion::Unknown,
             "a driver claiming legato names an AKAO generation that has the command");
-      Check(driver.akaoVersion < AkaoVersion::V3_0,
-            "a driver claiming legato is below VERSION_3_0, where the note's length is implicit");
+      Check(akaoVersionFamily(driver.akaoVersion) == AkaoVersionFamily::Ps1 &&
+                driver.akaoVersion < AkaoVersion::V3_0,
+            "a driver claiming legato is a PlayStation generation below VERSION_3_0, where the note's "
+            "length is implicit -- asked BY FAMILY, because the SNES and 2A03 enumerators sort above it "
+            "and a bare `<` would have answered for the wrong reason");
     }
     Check(legatoRows == 1, "exactly one driver in the registry claims a legato mode");
     Check(whoClaimsIt == "ff7", "and it is FF7, the driver this build plays");

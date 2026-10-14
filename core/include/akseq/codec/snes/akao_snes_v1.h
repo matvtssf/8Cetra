@@ -488,8 +488,14 @@ struct SnesRomInfo {
 struct SnesSongEntry {
   int index = 0;
   std::string title;
+  // WHERE THE SONG IS, in the terms that are true for the driver that listed it: a ROM file offset for
+  // FF4 (its catalog is in the cartridge), an ARAM base for FF5 (the ROM has no song table at all and the
+  // song IS ARAM state — see `SnesImportSong::address` for the authority), a ROM file offset for FF6.
   std::uint32_t romOffset = 0;
   std::size_t length = 0;
+  // True when `romOffset` is really an ARAM address. The Song List relabels the row for it rather than
+  // printing an address that claims to be in the cartridge, which is what `0x0` for every song implied.
+  bool addressIsAram = false;
   // THE USED SAMPLES, in slot order, zeros removed. This is the list the mapping UI shows and the
   // scorer maps; it is NOT positional - see `sampleSlots`.
   std::vector<int> sampleIds;
