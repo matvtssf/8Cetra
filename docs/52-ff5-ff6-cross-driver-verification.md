@@ -461,3 +461,36 @@ track 1 at +0x0E holds `FD 30 04 FE 01 00`, matching `psfinfo`'s own `TimeSignat
 not a command stream, and the lowest pointer lands 4-16 bytes into the first command because FF5's track
 header is `$E4`/`$D2`/`$D4`/`$F3` followed by one note byte whose index is ORed into the note, so the walk
 already starts at the track's first note.
+
+### 11.1 RESOLVED: a stray `$F1` was emitted as a stray `0xC9`, and the stream could not be read
+
+The cause was neither a layout nor a pointer problem — both of those readings were proposed and WITHDRAWN, and
+the arithmetic that settles them is in this section's text above. It was a **converter emission** defect of the
+same class as the `0xA4`/`0xBC` width bug: every existing gate was green while the converter wrote a stream no
+reader could walk.
+
+* The `$F1 LoopEnd` handler fell back to `passes = 1` when its own loop stack was empty and emitted `0xC9 1`
+  anyway. MEASURED: **1,089 `0xC9`/`0xCA` closes with no open `0xC8`** across the 67 conversions, each leaving
+  the reader's loop state inconsistent and taking a back-edge it should never have taken, which is why the PC
+  always ended at sequence byte `0x10` (the header's `0xFF` track-bits byte) and why every refusal named the
+  same address.
+* The symmetric leak existed too: a `$F0` whose `$F1` the walk never reached left a `0xC8` open — **5** across
+  the corpus — and every open still held at a track's end is now closed with `0xCA LoopAgain`, which is what an
+  FF5 `$F0` with no `$F1` means.
+
+BEFORE/AFTER, on four instruments including the Lead's own, and the file the user plays:
+
+| instrument | before | after |
+|---|---|---|
+| `tests/ff5_walkable_export.cpp`, `akao::decodeAt` on the ENCODER's bytes | **31 of 67 REFUSED** | **0 of 67** |
+| `probe_file_decode.cpp`, the decoder on the 67 EXPORTED FILES | 31 refused | 0 |
+| `walkable_all.ps1`, `psfinfo --disasm` on the 67 exported files | 25 failed | **0** |
+| the Lead's `scratch/lead/ff5_pushwalk` (independent, written from the decoder's contract) | 31 (per the above) | **67 converted, 0 REFUSED** |
+| stray closes with no open `0xC8` / `0xC8` left unclosed | 1,089 / 5 | **0 / 0** |
+| the Lead's opcode census, emitted loop opcodes | `C8 498 / C9 1611 / CA 294` | `C8 837 / C9 482 / CA 339` |
+| an exported song that used to refuse (song 19, `psfinfo --disasm`) | `UnknownOpcode ... (at +0x1C0010)` | prints its header and sequence |
+
+The gate is anchored on the DECODER, not on a hand-rolled walk: the linear walk stays as the encoder half and
+`akao::decodeAt` is the real check, with the loop-nesting counts printed every run — because the linear walk
+cannot see a misresolved jump and therefore passed while the oracle refused 25 files. Without this change the
+decoder count returns to **31 of 67**, the stray closes to **1,089** and the leaked opens to **5**.
