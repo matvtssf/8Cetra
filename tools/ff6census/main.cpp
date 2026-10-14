@@ -317,12 +317,42 @@ int main(int argc, char** argv) {
     if (!firstFailure.empty()) std::cout << "  first failure: " << firstFailure << "\n";
   }
 
-  // ---- THE SAMPLE BANK, FOR EVERY SONG ---------------------------------------------------------------
+  // ---- THE TEMPO LAW, EVALUATED AT EVERY OPERAND THE CORPUS NAMES ------------------------------------
+  //
+  // Reported directly rather than through a converted sequence, because reading it back through the
+  // encoder only says what got STORED: a period that hits the FF7 header's 16-bit ceiling reads as
+  // "304.82 BPM" whatever the operand was, so four songs with different `$F0` operands printed the SAME
+  // tempo and the defect looked like a constant rather than a clamp. This prints the law itself.
+  {
+    using namespace akseq::codec::snes;
+    std::map<int, int> operands;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (!decoded.ok() || decoded.value.tempoOperand <= 0) continue;
+      operands[decoded.value.tempoOperand] += 1;
+    }
+    std::cout << "tempo law: " << operands.size() << " distinct operand(s) across the corpus\n";
+    int clamped = 0;
+    for (const auto& [operand, count] : operands) {
+      const double bpm = ff6BpmForTempoOperand(operand);
+      const std::uint16_t period = ff6PeriodForTempoOperand(operand);
+      const bool hitCeiling = period >= 65535;
+      if (hitCeiling) ++clamped;
+      std::printf("  operand %3d (%2d song(s)): %7.2f BPM, period %5u%s\n", operand, count, bpm,
+                  static_cast<unsigned>(period), hitCeiling ? "   <-- CLAMPED AT THE 16-BIT CEILING" : "");
+    }
+    std::cout << "tempo law: " << clamped << " operand(s) clamp; a clamped period is a SILENTLY WRONG "
+                 "tempo, so this number must be 0\n";
+  }
+
   //
   // FF6's program map is PER SONG -- `$DC` writes straight into SRCN, and slot 33 holds 24 different
   // samples across the corpus -- so a bank is only correct if it was built FOR this song. That makes "does
   // it build for all 77, and does every program the song names resolve" the check that matters, and it is
   // a different question from whether the library itself is sound (the extraction answers that).
+
+
+  // ---- THE SAMPLE BANK, FOR EVERY SONG ---------------------------------------------------------------
   {
     using namespace akseq::codec::snes;
     int built = 0;

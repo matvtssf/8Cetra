@@ -249,7 +249,7 @@ int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept {
   if (targetTickHz <= 0.0) return delayTicks;  // no target rate: keep the code rather than invent one
   // Rule V-3: through SECONDS, never as a raw code. FF6's tick is 36.8664 Hz against FF5/FF4's 36.3636,
   // and FF7's is the master tick - a 1.4 % error that compounds with the note length.
-  const double seconds = static_cast<double>(delayTicks) / kFf6Timer0Hz;
+  const double seconds = static_cast<double>(delayTicks) / kFf6DelayTickHz;
   return static_cast<int>(std::lround(seconds * targetTickHz));
 }
 
@@ -257,11 +257,44 @@ int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept {
 
 double ff6BpmForTempoOperand(int operand) noexcept {
   if (operand <= 0) return 0.0;
-  // The same shape FF5's converter uses, with FF6's timer target: the operand is a fraction of a period,
-  // `ticksPerSecond = 125 x TIMER0_FREQUENCY`, and BPM follows at 48 ticks per quarter.
-  const double ticksPerSecond = 125.0 * kFf6Timer0Hz;
-  const double noteTicksPerSecond = ticksPerSecond * static_cast<double>(operand) / 256.0;
-  return noteTicksPerSecond * 60.0 / kFf6TicksPerQuarter;
+  // VGMTRANS' LAW, UNMODIFIED, WITH FF6'S TIMER TARGET. This is FF5's expression exactly -- its final
+  // line, after that file's long record of what was tried and withdrawn:
+  //
+  //     BPM = 60000000 / (SEQ_PPQN * (125 * TIMER0_FREQUENCY) * overflowsPerTick) * (operand / 256)
+  //
+  //     SEQ_PPQN = 48,  TIMER0_FREQUENCY = $27 for V4 ($24 for V1-V3),  overflowsPerTick = 1
+  //
+  // THREE WRONG ANSWERS WERE PRODUCED HERE BEFORE THIS ONE, and the sequence is worth recording because
+  // each looked reasonable in isolation:
+  //
+  //   1. THE CLAMP, which is what the import report exposed: with a divisor of four, `316 The Prelude`'s
+  //      operand 75 computed 446 BPM, `ff6PeriodForTempoOperand` saturated the FF7 header's 16-bit period
+  //      at 65535, and the readback printed "304.82 BPM" for EVERY song regardless of operand. A clamped
+  //      period is a silently wrong tempo that looks like a working import, which is why the corpus-wide
+  //      evaluation in `tools/ff6census` now prints the law at every operand the corpus names and counts
+  //      how many clamp -- that count is 27 of 30 before this fix and 0 after.
+  //
+  //   2. "THE TARGET BYTE IS THE SCALE, NOT A FREQUENCY" -- a reading of FF5's `kFf5Timer0Hz = 125 * 0x24`
+  //      as though 4500 were a dimensionless scale. It is a frequency-like product; the misreading changed
+  //      the result by a factor of a hundred in the other direction.
+  //
+  //   3. THE DIVISION OF FOUR, which is the subtle one and is FF5's own warning: that file carries a
+  //      division by four, and then records that IT WAS REVERTED. The onset grid that "verified" it came
+  //      from a detector sampling the DSP about twice per frame against a sequencer running sixty, so it
+  //      undercounted by exactly the ratio it then "measured"; operand 28 gave SEVEN BPM and the user
+  //      reported "tempos are broken". FF5's guard that pinned the four passed for the wrong side. **A
+  //      number derived from its own assumption is not a measurement**, and reintroducing it here would
+  //      have been copying a withdrawn guess because its comment read confidently.
+  //
+  // WHAT THIS LEAVES OPEN IS THE LAW'S SHAPE, NOT ITS SLOPE, and that is FF5's honest state too: FF6's
+  // operands run 20..200, and at this scale they span 68 BPM to 681 BPM -- the top of which is not music.
+  // A law linear in the operand cannot span that range, which is exactly what FF5's file records. So the
+  // slope is VGMTrans' and the SHAPE is a known open question, not a claim.
+  constexpr double kSeqPpqn = 48.0;             // VGMTrans SEQ_PPQN
+  constexpr double kTimer0Frequency = 0x27;     // VGMTrans TIMER0_FREQUENCY for AKAO V4 (FF6)
+  constexpr double kTimerOverflowsPerTick = 1.0;
+  return 60000000.0 / (kSeqPpqn * (125.0 * kTimer0Frequency) * kTimerOverflowsPerTick) *
+         (static_cast<double>(operand) / 256.0);
 }
 
 std::uint16_t ff6PeriodForTempoOperand(int operand) noexcept {
@@ -581,7 +614,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           if (options.arrange) {
             // ARRANGE: FF7's own default vibrato, and FF6's setting is DISCARDED by design.
             build.pushRaw(0xB4, Category::Control, "Vibrato",
-                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoShape)});
             build.pushRaw(0xB5, Category::Control, "VibratoDepth",
@@ -592,7 +625,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           // CONVERT: carry FF6's setting across through the physical law (Rule V-1) and report the error.
           const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
           build.pushRaw(0xB4, Category::Control, "Vibrato",
-                        {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                        {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
           build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ev.raw[2]});
           seq.diagnostics.push_back(
@@ -611,7 +644,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           const std::uint8_t depth = ev.raw[2];
           if (options.arrange) {
             build.pushRaw(0xB7, Category::Control, "Tremolo",
-                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                          {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
             build.pushRaw(0xB8, Category::Control, "TremoloDepth", {depth});
             tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
@@ -619,7 +652,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           }
           const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
           build.pushRaw(0xB7, Category::Control, "Tremolo",
-                        {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6Timer0Hz)),
+                        {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
           build.pushRaw(0xB8, Category::Control, "TremoloDepth", {depth});
           if (conv.clamped) tally.bump("a tremolo rate clamped to the target's range");

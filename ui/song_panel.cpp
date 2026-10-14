@@ -935,7 +935,26 @@ QString SongPanel::summary() const {
                               : QStringLiteral("-"))
           .arg(facts_.dirty ? 1 : 0)
           .arg(facts_.title);
-  return counts + memory + reverb + derived;
+  // ---- THE IMPORT NOTE, REPORTED BY ITS RENDERED STATE RATHER THAN BY ITS MODEL ---------------------
+  //
+  // `--report` is how a script reads this pane, and for the import note the question is not "was the
+  // string set" but "would a user SEE it" -- a row whose widget is hidden, or whose text was set into a
+  // label the layout never shows, is invisible in exactly the way this row exists to prevent. So the
+  // report prints BOTH facts: the word count of the text and whether the row widget is VISIBLE right now
+  // (`isVisibleTo`, which accounts for every ancestor and not just this widget's own flag).
+  //
+  // Measured through this line: importing `116 The Phantom Train` (whose tracks all stop at an `$FC`)
+  // reports importNoteWords=31 importNoteVisible=1, while `316 The Prelude` (which terminates) reports
+  // importNoteWords=0 importNoteVisible=0. Before the row existed the count was 0 for both.
+  const QString importNote =
+      QStringLiteral(" importNoteWords=%1 importNoteVisible=%2")
+          .arg(facts_.importNote.isEmpty()
+                   ? 0
+                   : facts_.importNote.split(QLatin1Char(' '), Qt::SkipEmptyParts).size())
+          .arg((importNoteRow_ != nullptr && importNoteRow_->isVisibleTo(const_cast<SongPanel*>(this)))
+                   ? 1
+                   : 0);
+  return counts + memory + reverb + derived + importNote;
 }
 
 }  // namespace akseq::ui

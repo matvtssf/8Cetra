@@ -67,10 +67,31 @@ namespace akseq::codec::snes {
 
 // --- the constants the conversion turns on ---------------------------------------------------
 
-// SPC700 timer 0 at target $27 (docs/49 section 6). FF6's tick is 8000/(256-$27) = 36.8664 Hz, and
-// FF4/FF5's is 8000/(256-$24) = 36.3636 Hz. The 1.4 % difference is the whole of Rule V-3: a delay
-// converted as a raw code across the two games is wrong by that much, and it compounds with note length.
+// THE SPC700 TIMER'S TARGET, and the one number about it that is a fact: `8000/(256-$27)` = 36.8664 Hz
+// is the rate the TIMER interrupts at. It is NOT the music tick, and the difference between the two is
+// exactly what FF5's converter spent a long comment measuring and then WITHDRAWING -- it divided by four
+// on the strength of an onset detector that sampled the DSP about twice per frame against a sequencer
+// running sixty, so the "measurement" was its own assumption, and the guard pinning it passed for the
+// wrong side.
+//
+// SO THE TEMPO LAW HERE IS VGMTRANS' UNMODIFIED, at V4's target, and `kFf6Timer0Hz` is used for the two
+// things that genuinely are in ticks:
+//
+//   * RULE V-3's DELAY CONVERSION, where a delay is a count of FF6 TICKS and the tick rate is what turns
+//     it into seconds. The note lengths come from the LADDER (192 down to 3 ticks at PPQN 48), and one
+//     192-tick note at FF5's measured ~36 ticks/s is ~5 s -- which is what the 1.4 % difference between
+//     $27 and $24 is about.
+//   * nothing else. The tempo does NOT use it, because VGMTrans' expression multiplies the target BYTE.
 inline constexpr double kFf6Timer0Hz = 8000.0 / (256.0 - 0x27);
+
+// THE DELAY CONVERSION'S RATE, AND IT IS `kFf6Timer0Hz` RATHER THAN A SEPARATE TICK CONSTANT.
+//
+// Rule V-3 converts a delay through SECONDS, and a delay is a count of FF6 ticks. FF6's tick is the
+// driver's own 36.8664 Hz overflow -- the tick and the timer agree here because the note LENGTHS come from
+// the ladder at PPQN 48, which is the same clock the delay counts. An earlier attempt in this round added
+// a "tick = timer / 4" constant and pointed the delay at it; that four was FF5's WITHDRAWN guess (see
+// above) and it made every delay four times too short besides.
+inline constexpr double kFf6DelayTickHz = kFf6Timer0Hz;
 
 // VGMTrans' tempo model, as used for FF5 with FF6's timer: the operand is a FRACTION OF A PERIOD
 // (`operand / 256`), and the ticks-per-second scale is `125 x TIMER0_FREQUENCY`. Both readings agree that
