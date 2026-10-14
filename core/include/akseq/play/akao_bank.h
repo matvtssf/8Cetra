@@ -418,28 +418,37 @@ struct Ff4Bank {
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr);
 
-// ---- THE FF5 BANK, and why it is much simpler than FF4's -------------------------------------------
+// ---- THE FF5 BANK, and what it actually does to the samples ----------------------------------------
 //
-// FF4's builder RESAMPLES and RE-ENCODES every sample, which is why it needs `chooseLoopRepeats` to extend
-// short loops: a re-encode lands the loop start on a block boundary by rounding, and a short loop rounded
-// onto the block grid is detuned. THE FF5 BANK ENCODES NOTHING. The cartridge already holds FF5's samples
-// as BRR at the exact rate the S-DSP plays them, so the bytes are copied verbatim. Consequences, each of
-// which removes work rather than adding it:
+// The cartridge holds FF5's samples as BRR at 32 kHz; the PlayStation SPU plays 44.1 kHz SPU-ADPCM. So this
+// bank is a TRANSCODE, exactly as FF4's is: every library row is decoded from the ROM's BRR
+// (`decodeBrr`), RESAMPLED 32000 -> 44100 with the loop-aware sinc (`resamplePcm`), and RE-ENCODED to SPU
+// ADPCM (`encodeSpuAdpcm`) -- which is why `chooseLoopRepeats` is used here too, and why the PSX block grid
+// can move a loop start and detune a short loop. The bank's own report line states the measured count, e.g.
+// "resampled 15 of 40 sample(s) from 32000 Hz to 44100 Hz" (`lead_census bank`, scratch/lead).
 //
-//   * NO RESAMPLING, so no loop can be detuned by a ratio that is not 1.
-//   * EVERY LOOP IS ALREADY BLOCK-ALIGNED. Measured on the generated library: all 60 loop offsets are whole
-//     multiples of 9 bytes (`loopOffsetBytes % 9 == 0` for every row), which is the structural reason no
-//     `chooseLoopRepeats` equivalent is needed here.
-//   * NO ENCODER, so there is no SNR figure to report -- and reporting one would be a fabrication.
+// THIS BLOCK USED TO CLAIM THE OPPOSITE -- "THE FF5 BANK ENCODES NOTHING ... the bytes are copied
+// verbatim", "NO RESAMPLING, so no loop can be detuned by a ratio that is not 1", "EVERY LOOP IS ALREADY
+// BLOCK-ALIGNED ... all 60 loop offsets are whole multiples of 9 bytes". All three were false against the
+// code below them, and the falsehood reached the user: the import report printed a hard-coded "resampled 0
+// (FF5's samples are already at the DSP's rate)". The loop offsets ARE whole BRR blocks in the library
+// (`loopOffset % 9 == 0`, which is a fact about the SOURCE), but the loop that reaches the SPU is snapped
+// to a whole number of 28-sample PSX blocks by `(outLoop + 14) / 28`, so its LENGTH can be wrong by up to
+// half a block. That residual is measured per sample as `loopErrorCents` and folded into the articulation's
+// `fineTuneCents`; it is a pitch correction, not a click correction, and the seam itself is not touched by
+// it. See docs/44's round record for the loop-seam measurement.
 //
 // The bank is assembled from `ff5_sample_library_generated.h`, which is sourced FROM THE ROM: one
 // articulation per unique sample, in library order. `programMap` maps an FF5 program (its sample slot) to
-// the articulation that holds that sample, resolved through the library by CONTENT, because a song's slot
+// the articulation that holds that sample, reached through the recorded slot table, because a song's slot
 // number is not the library's index.
 //
-// `spc`, when the caller has the song's snapshot, RESTRICTS the bank to the samples that snapshot had
-// loaded -- the same per-song subset rule `buildFf4BankForImport` follows, and the reason a replacement
-// reaches the right instrument rather than the whole cartridge.
+// `spc`, when the caller has the song's snapshot, and `songTitle` when it names a ROM song, currently
+// RESTRICT the bank to the samples that song had loaded -- the same per-song subset rule
+// `buildFf4BankForImport` follows. The user's requirement is the opposite for the ROM import: the ENTIRE
+// GAME's sample library must be imported, not the opened song's subset (measured before the change:
+// 10-15 articulations per FF5 song against a 40-row library, `lead_census bank`). The restriction is being
+// removed in the FF5 work; this comment must be re-read against the code after it lands.
 [[nodiscard]] std::shared_ptr<const AkaoBank> buildFf5BankForImport(
     std::span<const std::uint8_t> rom, std::span<const std::uint8_t> spc = {},
     std::string* detail = nullptr, const char* songTitle = nullptr);
