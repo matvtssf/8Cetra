@@ -31,7 +31,14 @@
 #
 # Usage:
 #   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>"                       headless, ready, leaves it running
-#   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>" -TimeoutSeconds 600   how long it self-runs
+#   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>" -TimeoutSeconds 600   how long before it is stopped
+#
+# TWO MEASURED TRAPS IN THIS AREA, both paid for by the FF6 round:
+#   * `--timeout=<n>` IS NOT HONOURED by this fork: an instance with `-TimeoutSeconds 900` was still serving
+#     MCP at 83,190 emulated frames. This script therefore starts a detached WATCHER that stops the pid it
+#     launched (re-checking pid, name and start time first), so the bound in the message is true.
+#   * `Mesen.exe --help` STARTS AN EMULATOR with no ROM instead of printing help. Do not run it to inspect
+#     the flags; read this file's argument list instead.
 #   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>" -ProbeArgb            also dump ARAM + DSP evidence
 #   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>" -Seconds 20 -Shot out.png -Aram out.bin
 # Exit codes: 0 ready | 2 bad arguments | 3 binary/runtime missing or blocked | 4 port never answered
@@ -39,7 +46,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Rom,
-    # How long Mesen will run before it stops itself. The process exits on its own - nothing to kill.
+    # How long this instance is allowed to run. A detached watcher stops pid it launched after this many
+    # seconds (see the end of the file): the fork's own `--timeout` is passed but NOT honoured, measured.
     [int]$TimeoutSeconds = 600,
     # How long to wait for the MCP port to answer.
     [int]$ReadySeconds = 40,
@@ -186,5 +194,30 @@ print(json.dumps(out))
 }
 
 Write-Host ("MESEN_READY {{""pid"":{0},""port"":{1},""headless"":{2}}}" -f $proc.Id, $Port, ($wins -eq 0))
-Write-Host "mesen_launch: this instance stops itself after $TimeoutSeconds s. Nothing to kill."
+
+# --- enforce the bound ourselves, because the fork's --timeout does NOT do it -----------------------
+#
+# MEASURED (FF6 round, 2026-10-13/14): with `-TimeoutSeconds 900` the instance was still serving MCP at
+# 83,190 emulated frames, well past the bound, so the line that used to be printed here ("this instance
+# stops itself... nothing to kill") was FALSE and invited an agent to leave an emulator running for the rest
+# of a session. The flag stays (harmless, and correct on a build that honours it) and a detached watcher now
+# makes the documented contract true.
+#
+# IT ONLY EVER STOPS THE PROCESS THIS SCRIPT STARTED, and it re-checks the pid, the process NAME and the
+# START TIME before doing so, so a recycled pid cannot be hit and a Mesen another agent launched cannot be
+# touched. That is the same rule the rest of this repository follows: never kill what you did not start.
+$pwshPath = (Get-Process -Id $PID).Path
+$startTicks = $proc.StartTime.Ticks
+$watcher = "Start-Sleep -Seconds $TimeoutSeconds; " +
+           "`$p = Get-Process -Id $($proc.Id) -ErrorAction SilentlyContinue; " +
+           "if (`$p -and `$p.ProcessName -eq 'Mesen' -and `$p.StartTime.Ticks -eq $startTicks) { " +
+           "Stop-Process -Id $($proc.Id) -Force }"
+try {
+    Start-Process -FilePath $pwshPath -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', $watcher) `
+                  -WindowStyle Hidden | Out-Null
+    Write-Host "mesen_launch: a watcher will stop pid $($proc.Id) after $TimeoutSeconds s (Mesen's own --timeout is not honoured by this fork)"
+} catch {
+    Write-Host "mesen_launch: WARNING - could not start the stop watcher; stop pid $($proc.Id) yourself when done"
+}
+Write-Host "mesen_launch: manual stop, if you need it earlier: Stop-Process -Id $($proc.Id) -Force"
 exit 0
