@@ -3582,6 +3582,41 @@ to -33 cents with both signs present (the melody track is +14, most single-key r
 global offset either. Wrong octaves would now have to come from material none of these measurements covers -- a
 sample whose note sets never overlap between the two captures, or a track none of the three songs exercises.
 
+**AND THE RESIDUAL IS LOCALISED TO ONE PROGRAM, WHICH IS A LEAD RATHER THAN A FIX.**
+`probe_pitch_per_program.py` splits the emitted notes by PROGRAM and compares each group against the cartridge rates
+for that SRCN only -- the per-track fit had been letting a pitch match a rate belonging to a DIFFERENT sample of the
+same voice, which is why 216's melody looked like a tight 4.4-cent fit when it was not. On 216:
+
+| track | program | distinct pitches | median cents | spread | within 10 c |
+|---|---|---|---|---|---|
+| 1 | 32 (ROM sample) | 11 | **-0.4** | 0.7 | **11/11** |
+| 1 | 33 | 11 | +1.6 | 74.0 | 6/11 |
+| 1 | **3** | 9 | **+398.1** | 309.2 | **1/9** |
+| 2, 3 | 32 | 1 each | -1.4, -0.4 | 0.0 | 1/1 each |
+| 4, 6, 8 | 34 | 1 each | +1.0, -199.1, +0.8 | 0.0 | 1/1, 0/1, 1/1 |
+| 5 | 35 | 1 | +0.0 | 0.0 | 1/1 |
+| 7 | 36 | 1 | +3.8 | 0.0 | 1/1 |
+
+The raw pairs (`probe_program_detail.py`) show our program-3 pitches stepping a clean ~100 cents per key and
+spanning `$858..$EDE` (0.52-0.93 x 4096), while the cartridge's observed rates for SRCN 3 span `$0EDA..$353C`
+(0.93-3.33 x 4096): **our highest program-3 pitch is the cartridge's lowest.** Our bank's program 3 is articulation
+3, looping 80 bytes (140 samples at 44100 Hz) into the sample, and the cartridge's directory id 3 is a 63-byte
+resident wavetable whose loop sits 27 bytes in -- while our generated library DOES carry the resident rows as its
+first entries (27, 27, 27, 54, 36 bytes).
+
+So what is wrong for program 3 looks like the SLOT -> SAMPLE mapping (which sample a slot plays), not the tuning
+table: program 32 on the same track agrees to 0.4 cents with 11 of 11 pitches, and the per-slot tuning fix is
+verified elsewhere. The handoff puts mapping OUT OF SCOPE, so this is recorded as a located lead with its evidence
+rather than changed -- and it is the one place in three songs where the user's "some notes playing wrong octaves"
+could still be real.
+
+One dead end kept for the next round: comparing the cartridge's `$1A00` scale table for slots 0-3 and 5-7 (it reads
+`$A0E0` throughout, scale 0.87744, -2.264 semitones -- the same value section 9.2 records) against our exported
+`unity`/`fine` is APPLES TO ORANGES. Ours is an FF7-side table origin produced by `basePitchTableFor`, not the FF5
+slot's scale; the two differ by design, and a first pass at that comparison produced a spurious "140 cents" that was
+not a defect at all.
+
+
 
 
 ### 9.7 Ops notes for the next round
