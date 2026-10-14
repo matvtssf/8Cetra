@@ -54,7 +54,10 @@ struct StatusInfo {
   bool stopped = true;
   std::string path;          // the file as opened
   std::string displayName;   // the title the shell shows, if it has one
-  std::string format;        // "AKAO V1_0" | "SNES V1" | "NES import" | "unknown"
+  std::string format;        // the registry's own generation name: "VERSION_1_0" | "SNES AKAO V3" |
+                             // "SNES AKAO V4" | "NES import" | "unknown". Read from the driver registry
+                             // rather than written per driver id, which is what stopped FF5 reporting
+                             // "SNES V1" and a playing FF6 song reporting "unknown".
   std::string driverId;      // "ff7" | "ff4" | "ff5" | "nes" ...
   std::string bankName;      // "FF7 sample bank" | "preview" | the override's own label
   std::string audioStatus;   // the device's own sentence

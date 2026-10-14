@@ -26,10 +26,18 @@ was prose. This round made it a readout, moved the list into a modal, and hid th
      250 ms so arrowing a hundred-row folder does not read a multi-megabyte `_lib` per row — and shows
      title (the PSF's own `title` tag when it has one), file name, folder, driver, AKAO version, track
      count, the tags' length, tempo.
-   - **Rom**: the songs `listSnesSongs` read, with game title (from `probeSnesRom`), driver, AKAO ("SNES
-     AKAO V1" — the registry's PS1 version enum has no entry for the SNES variant, and printing "unknown"
-     over an import this build demonstrably decodes would be a lie), tracks, hardware channels ("8 of 8"),
-     ROM offset, length in bytes.
+   - **Rom**: the songs `listSnesSongs` read, with game title (from `probeSnesRom`), driver, AKAO version,
+     tracks, hardware channels ("8 of 8"), address, length in bytes.
+     **ALL FOUR OF THOSE COME FROM THE OPENED ROM AND THE REGISTRY AS OF 2026-10-14**, and three of them
+     were wrong before that: the driver and the AKAO row were hardcoded (`driverById("ff4")` and the literal
+     `"SNES AKAO V1"`) so an FF5 or FF6 ROM reported FF4's driver and FF4's generation, and the address row
+     was handed `0`/`0` for FF5 and FF6 ("a table entry, not a ROM address") so every song of two games
+     printed `0x0` and `0`. The dialog now takes the driver id from `akaoSnesDriverForRom`, reads the
+     generation from the registry, and shows the address in the terms that are true for each driver — a ROM
+     offset for FF4 and FF6, an **ARAM base** for FF5, whose row is relabelled rather than printing a ROM
+     offset the cartridge does not have. Looked at, both games, from the shipped binary
+     (`--rom ... --shot-dialog songlist`): FF5 → `FINAL FANTASY V  SNES AKAO V3  ARAM BASE 0x1b80  1554`;
+     FF6 → `FINAL FANTASY VI  SNES AKAO V4  ROM OFFSET 0x85ca2  1916`.
    The dialog opens when the load happens: Open → Folder → the picker; `openRom` → the picker over the
    ROM's songs; a `.minipsf` passed on the command line → the picker once the window has painted (200 ms,
    so it shows over the shell). Accept loads through the shipping paths (`openSong` / `openSnesSong`);
@@ -305,6 +313,14 @@ from two codebases, docs/44 §1 / docs/49 §1). Re-shot and looked at
 `Super Nintendo`. A deliberately broken build (removing `"ff6"` from those two tests again) is exactly what the
 pre-fix screenshot shows — `PS1 SPU` above a 512 KiB meter — so the screenshot is the check that catches it;
 no test in `ctest` covers the badge string.
+
+**SUPERSEDED 2026-10-14: THE BRANCH THIS SECTION DESCRIBES IS GONE, AND THE SAME DEFECT APPEARED ONE
+LEVEL UP.** The badge and the `driverAkaoVer_` row no longer hardcode `SNES AKAO V1/V3/V4` per driver id:
+they read `akaoVersionName(driver->akaoVersion)` like every other version display, because the registry now
+carries a real generation for FF1–FF7 (the SNES and 2A03 series have their own enumerators —
+`config/driver.h`). The hardcoding below this point was a symptom of `AkaoVersion::Unknown`, and leaving it
+in place is exactly how the Song List kept saying `SNES AKAO V1` for an FF5 ROM. `tests/driver_registry.cpp`
+now pins every row's generation and both SNES names, so the blank cannot come back silently.
 
 ### Found by looking at the default window: the ARAM pane was CLIPPED, and the cause was the channel strip
 

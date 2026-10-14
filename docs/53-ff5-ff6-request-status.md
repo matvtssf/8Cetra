@@ -6,6 +6,65 @@ its instrument is named; every open item names the exact next step. The detailed
 (§14.5), [50-ff6-effects-specification.md](50-ff6-effects-specification.md) (§2.1/§2.1a) and the Lead's
 [52-ff5-ff6-cross-driver-verification.md](52-ff5-ff6-cross-driver-verification.md) (§1–§12).
 
+## 0. The follow-up report of 2026-10-14 — three items, all three root-caused
+
+**0.1 "in the song list for FF5 and FF6, why does it quote the wrong driver mode and akao version? the rom
+offset and bytes looks incorrect too" — FIXED, and all three were real.** The driver and the AKAO row were
+**hardcoded** in the Song List's ROM mode (`driverById("ff4")` and the literal `"SNES AKAO V1"`), so an FF5 or
+FF6 ROM reported FF4's driver and FF4's generation; and the address rows were handed `0`/`0` for FF5 and FF6,
+so **every song of two games printed `0x0` and `0`**. Both are gone: the dialog now takes the driver id from
+the ROM that was opened (`akaoSnesDriverForRom`) and reads the generation from the registry, and each driver
+reports its address in the terms that are TRUE for it —
+
+| game | what the address IS | what the row now shows | the row's label |
+|---|---|---|---|
+| FF4 | a ROM file offset (its catalog is in the cartridge) | e.g. the table's own offset | ROM OFFSET |
+| FF6 | a ROM file offset: `romHeader` / `0x24 + span` | `0x85ca2` / `1916` (`316 The Prelude`) | ROM OFFSET |
+| FF5 | **an ARAM base** — the ROM has **no song table at all** | `0x1b80` / `1554` (`Ahead on our Way`) | **ARAM BASE** |
+
+FF5's row is **relabelled** rather than given a plausible-looking ROM offset, because there is none to give:
+`ff5_rom_songs_generated.h` records that the ROM stores no song table (tested at both byte alignments), what
+plays a song is ARAM state, and `akao_snes_v3_rom.cpp:102` copies the song to `aramBase`. FF6's rule is
+verified against the file by the FF6 workstream: the gap to the next song is `0x24 + span + 2`, a 2-byte
+separator that is not part of the song. **Looked at, from the shipped binary, both games**: FF5 →
+`FINAL FANTASY V · SNES AKAO V3 · ARAM BASE 0x1b80 · 1554`; FF6 → `FINAL FANTASY VI · SNES AKAO V4 · ROM
+OFFSET 0x85ca2 · 1916`.
+
+**0.2 "The akao version field needs to be updated for FF1/2/3/4/5/6/7" — DONE, and the field was blank for
+seven games.** `AkaoVersion` was VGMTrans's **PlayStation** enum, so FF1–FF6 all carried `Unknown` and the New
+Song dialog printed **"unknown"** against FF4, FF5 and FF6 — which is *why* the Song List and the Song Info
+badge hardcoded their strings, and how one of them came to say `SNES AKAO V1` over an FF5 ROM. The enum now has
+**three families**, and every row names its generation:
+
+| game | generation | name shown |
+|---|---|---|
+| FF1 / FF2 / FF3 | `Nes2A03` (the three NES engines predate both AKAO series) | `NES 2A03` |
+| FF4 | `SnesV1` | `SNES AKAO V1` |
+| FF5 | `SnesV3` | `SNES AKAO V3` |
+| FF6 | `SnesV4` | `SNES AKAO V4` |
+| FF7 | `V1_0` | `VERSION_1_0` |
+
+The SNES values are VGMTrans's own `AkaoSnesVersion` classification (docs/44 §1: V1 = FF4, V2 = Romancing
+SaGa, V3 = FF5, V4 = Romancing SaGa 2 / FF6 / Chrono Trigger), kept in a **separate range** from the
+PlayStation values so a comparison cannot silently mix the series (`akaoVersionFamily` is the predicate, and
+the legato check asks it first now that the SNES enumerators sort above `VERSION_3_0`). Two more wrong answers
+were fixed with it: the MCP status reported **"SNES V1" for FF5** and **"unknown" for a playing FF6 song**.
+
+**0.3 "The sample playback for FF6 is still incorrect" — LOCATED, and the fix is under way.** Four candidates
+measured against the ROM on `316 The Prelude`: uploaded BRR bytes **2272 checked, 0 wrong**; loop points all
+inside their own sample except **articulation 68, whose loop is zero-length** (`spuLoop == spuStart`); tuning
+**one `unityKey` (72) across all 71 articulations**; and **ADSR — ONE envelope for all 71**, FF4's neutral
+default `[00 0F 0F 7F 04 01 01 04]`, where the cartridge carries **103 distinct (ADSR1, ADSR2) pairs** across
+its 128 programs. **That is the defect the user hears: every FF6 instrument plays with the same envelope.**
+The values are not in the ROM (the game's CPU patches `$1A00` base pitch and `$1A80` ADSR at runtime, and
+docs/49 §14.5n found them nowhere in the 3 MiB image) — **but they ARE in the `.spc` snapshots, which are ARAM
+at the moment the song plays**, exactly as FF5's generated tables were derived. So the fix is a
+snapshot-derived per-song table (ADSR + base pitch) baked like FF5's, applied to the bank, and pinned by a
+check that the exported bank's distinct-envelope count matches the snapshot's. The zero-length loop is fixed
+in the same pass.
+
+---
+
 ## 1. Clicking sample loops — FIXED in both drivers
 
 | | before | after | the cartridge's own rate |
