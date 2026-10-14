@@ -5215,10 +5215,33 @@ void MainWindow::newSong(const QString& driverId, int trackCount) {
 
 std::vector<std::string> MainWindow::uiSelfTest() {
   std::vector<std::string> out;
+  // THE REPORT LINES ARE NOT CAPPED AT 256 ANY MORE, AND THEY WERE BEING SILENTLY CUT.
+  //
+  // This used `char buf[256]; std::snprintf(...); out.push_back(buf);` -- so every line longer than 255
+  // characters lost its TAIL with no error, no ellipsis and no failing check. `std::snprintf` RETURNS the
+  // length it would have written, which is exactly what is needed to size the buffer, and that return value
+  // was being discarded.
+  //
+  // MEASURED, four lines in one `--selftest-ui` run all landed on 255 characters, which is the signature of
+  // a cap rather than of content:
+  //
+  //     instruments model: ... 255      instruments keyboard: ... 255
+  //     samples model: ... 255          songs tab content: ... 255
+  //
+  // AND WHAT VANISHED WAS THE PART THAT MATTERS MOST: `SongPanel::summary()` appends the IMPORT NOTE last,
+  // so `importNoteWords` / `importNoteVisible` -- the two facts the Song Info pane's import note is verified
+  // BY, and the whole reason that row exists -- had never once been printed. A check reading this report
+  // would conclude the note was absent while the note was present. Same class as the `--ui-strings en|ja`
+  // flag that took no argument: a diagnostic that cannot report what it was built to report, passing anyway.
   auto say = [&out](const char* fmt, auto... args) {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), fmt, args...);
-    out.push_back(buf);
+    const int needed = std::snprintf(nullptr, 0, fmt, args...);
+    if (needed < 0) {
+      out.push_back("(a report line could not be formatted)");
+      return;
+    }
+    std::string line(static_cast<std::size_t>(needed), '\0');
+    std::snprintf(line.data(), line.size() + 1, fmt, args...);
+    out.push_back(std::move(line));
   };
 
   // THE INVARIANT CHANGED AGAIN, and the check changes with it. It used to assert that the rail AND the song
@@ -6198,10 +6221,33 @@ void MainWindow::startPlaybackForCheck() {
 
 std::vector<std::string> MainWindow::editSelfTest() {
   std::vector<std::string> out;
+  // THE REPORT LINES ARE NOT CAPPED AT 256 ANY MORE, AND THEY WERE BEING SILENTLY CUT.
+  //
+  // This used `char buf[256]; std::snprintf(...); out.push_back(buf);` -- so every line longer than 255
+  // characters lost its TAIL with no error, no ellipsis and no failing check. `std::snprintf` RETURNS the
+  // length it would have written, which is exactly what is needed to size the buffer, and that return value
+  // was being discarded.
+  //
+  // MEASURED, four lines in one `--selftest-ui` run all landed on 255 characters, which is the signature of
+  // a cap rather than of content:
+  //
+  //     instruments model: ... 255      instruments keyboard: ... 255
+  //     samples model: ... 255          songs tab content: ... 255
+  //
+  // AND WHAT VANISHED WAS THE PART THAT MATTERS MOST: `SongPanel::summary()` appends the IMPORT NOTE last,
+  // so `importNoteWords` / `importNoteVisible` -- the two facts the Song Info pane's import note is verified
+  // BY, and the whole reason that row exists -- had never once been printed. A check reading this report
+  // would conclude the note was absent while the note was present. Same class as the `--ui-strings en|ja`
+  // flag that took no argument: a diagnostic that cannot report what it was built to report, passing anyway.
   auto say = [&out](const char* fmt, auto... args) {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), fmt, args...);
-    out.push_back(buf);
+    const int needed = std::snprintf(nullptr, 0, fmt, args...);
+    if (needed < 0) {
+      out.push_back("(a report line could not be formatted)");
+      return;
+    }
+    std::string line(static_cast<std::size_t>(needed), '\0');
+    std::snprintf(line.data(), line.size() + 1, fmt, args...);
+    out.push_back(std::move(line));
   };
 
   if (!hasSong()) {
