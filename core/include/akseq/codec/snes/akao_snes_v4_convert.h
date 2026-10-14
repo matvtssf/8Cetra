@@ -254,6 +254,10 @@ struct Ff6ConvertOptions {
   // retuned; this moves where notes are named and placed.
   std::map<int, int> instrumentTransposeSemitones;
 
+  // When true, the sequence addresses the FF6 sample bank with FF6's native sample numbers (slots),
+  // bypassing instrumentMapping. This matches FF4's replaceSoundbank and FF5's useSampleIdsAsPrograms.
+  bool replaceSoundbank = false;
+
   // THE TWO PATHS. False = CONVERT (carry FF6's LFO across, converted). True = ARRANGE (discard the FF6
   // LFO and use FF7's default vibrato, and map onto FF7's own samples).
   bool arrange = false;

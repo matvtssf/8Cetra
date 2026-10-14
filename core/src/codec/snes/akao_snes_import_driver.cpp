@@ -42,6 +42,7 @@ SnesConvertOptions ff4Options(const SnesImportOptions& o) {
   for (const auto& [sampleId, program] : o.instrumentMapping) out.instrumentMapping[sampleId] = program;
   for (const auto& [sampleId, semis] : o.transpose) out.instrumentTransposeSemitones[sampleId] = semis;
   out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
+  out.replaceSoundbank = o.replaceSoundbank;
   return out;
 }
 
@@ -51,6 +52,7 @@ Ff5ConvertOptions ff5Options(const SnesImportOptions& o) {
   for (const auto& [sampleId, semis] : o.transpose) out.instrumentTransposeSemitones[sampleId] = semis;
   out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
   out.reverbType = o.reverbType;
+  out.useSampleIdsAsPrograms = o.replaceSoundbank;
   return out;
 }
 
@@ -65,6 +67,7 @@ Ff6ConvertOptions ff6Options(const SnesImportOptions& o) {
   out.convertSwellsToExpressionFade = o.convertSwellsToExpressionFade;
   out.reverbType = o.reverbType;
   out.arrange = o.arrange;
+  out.replaceSoundbank = o.replaceSoundbank;
   return out;
 }
 

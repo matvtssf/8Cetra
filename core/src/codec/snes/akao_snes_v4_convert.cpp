@@ -724,11 +724,13 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
 
         int key = note.key;
         // A per-sample transpose moves where the NOTE is named, not how the source sounds.
-        int program = note.program;
-        if (program < 0) program = source.lastProgram;
-        if (const auto it = options.instrumentTransposeSemitones.find(program);
-            it != options.instrumentTransposeSemitones.end()) {
-          key += it->second;
+        if (!options.replaceSoundbank) {
+          int program = note.program;
+          if (program < 0) program = source.lastProgram;
+          if (const auto it = options.instrumentTransposeSemitones.find(program);
+              it != options.instrumentTransposeSemitones.end()) {
+            key += it->second;
+          }
         }
         emitNoteLike(build, note.duration, kind, key, tally);
         continue;
@@ -938,7 +940,13 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         }
         case 0xDC: {  // ProgramChange - the operand IS the sample number
           int program = a;
-          if (options.arrange && options.arrangeProgram >= 0) {
+          if (options.replaceSoundbank) {
+            // REPLACE SOUNDBANK: The FF6 bank's programMap maps FF6 sample numbers (slots) directly to
+            // articulations. Keeping the operand as the FF6 sample number (a) ensures the FF6 bank
+            // addresses the correct sample.
+            program = a;
+            tally.bump("REPLACE SOUNDBANK: the FF6 sample number was kept as the program");
+          } else if (options.arrange && options.arrangeProgram >= 0) {
             // ARRANGE: map the whole song onto ONE FF7 program, which is what "re-maps the entire song
             // to FF7's samples ... as if you were listening to the song in FF7 itself" asks for when the
             // caller has chosen a target.

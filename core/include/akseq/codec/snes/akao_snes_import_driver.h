@@ -114,6 +114,12 @@ struct SnesImportOptions {
   // on for them changes nothing — which is a fact about their sources rather than a silent failure, and
   // this comment is where a reader learns it instead of inferring it from an unused parameter.
   bool arrange = false;
+
+  // Whether the soundbank was replaced with the source game's native sample bank (from the mapping modal's
+  // "Convert Original" / "Replace Soundbank" choice). When true, the sequence keeps the source sample IDs
+  // as its program numbers because the replaced soundbank maps those sample IDs to its articulations.
+  // When false (Arrange to Driver / map to FF7), instrumentMapping translates sample IDs to FF7 programs.
+  bool replaceSoundbank = false;
 };
 
 // THE CONTRACT. Every method is pure with respect to the application: the same bytes and options must give

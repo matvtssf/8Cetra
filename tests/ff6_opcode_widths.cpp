@@ -830,6 +830,50 @@ int main() {
               std::to_string(fanaticsInterior) + " interior, " + std::to_string(fanaticsNull) + " null)");
   }
 
+  // ---- 16. THE FF6 BANK MUST CARRY FF6'S OWN DEFAULT ENVELOPE, NOT FF4's -----------------------------
+  //
+  // THE DEFECT THIS PINS. Every FF6 articulation used `ff4AdsrFields()` -- FF4's GAIN-envelope
+  // declick/marcato default `00 0F 0F 7F 04 01 01 04` -- while FF5's builder had already been converted to
+  // the driver's own default. The user's words sit on FF5's side of that fix: "FF5 and FF6 should not be
+  // using FF4 ADSR." FF6's own default IS in the cartridge: a live read of ARAM `$1A80` (docs/49 section
+  // 14.5au) shows programs 0-7 holding `FF E0`, which is exactly the sixteen `ff e0` bytes at ROM
+  // **0x05203A**. The builder now reads that address.
+  //
+  // THE ANCHOR IS TWO-SIDED: the ROM address must hold `FF E0` (so the source is real), and no articulation
+  // may carry FF4's neutral. The second half FAILS on the pre-fix tree, where all 71 held it.
+  {
+    const std::array<std::uint8_t, 8> ff4Neutral = {0x00, 0x0F, 0x0F, 0x7F, 0x04, 0x01, 0x01, 0x04};
+    Check(rom.size() > 0x05203B + 1, "the ROM is large enough to hold the FF6 default envelope constant");
+    if (rom.size() > 0x05203B + 1) {
+      Check(rom[0x05203A] == 0xFF && rom[0x05203B] == 0xE0,
+            "ROM 0x05203A holds the FF6 default (ADSR1,ADSR2) = FF E0, the constant the builder reads");
+    }
+    const auto bank = akseq::play::akaoSnesBankForImport(
+        "ff6", rom, {}, akseq::codec::snes::kFf6RomSongs[0].title, nullptr);
+    Check(bank != nullptr, "the FF6 bank still builds, so the envelope check is not vacuous");
+    if (bank) {
+      std::size_t ff4Count = 0;
+      std::size_t distinct = 0;
+      std::vector<std::array<std::uint8_t, 8>> seen;
+      for (const auto& art : bank->articulations) {
+        if (art.adsrFields == ff4Neutral) ++ff4Count;
+        if (std::find(seen.begin(), seen.end(), art.adsrFields) == seen.end()) {
+          seen.push_back(art.adsrFields);
+          ++distinct;
+        }
+      }
+      Check(bank->articulations.size() >= 71,
+            "all 71 articulations were examined (" + std::to_string(bank->articulations.size()) + ")");
+      Check(ff4Count == 0,
+            "NO FF6 articulation carries FF4's neutral envelope (" + std::to_string(ff4Count) + " of " +
+                std::to_string(bank->articulations.size()) +
+                " do; the pre-fix tree had all of them, so a return to ff4AdsrFields() fails here)");
+      Check(distinct == 1,
+            "the FF6 bank carries ONE default envelope, the driver's own (" + std::to_string(distinct) +
+                " distinct; the per-program patches still need a live capture, docs/49 R-6)");
+    }
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);

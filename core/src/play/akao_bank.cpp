@@ -1222,6 +1222,42 @@ void accumulateError(std::span<const std::int16_t> reference, std::span<const st
 
 }  // namespace
 
+// AN S-DSP (ADSR1, ADSR2) PAIR TO THIS PROJECT'S EIGHT-FIELD FF7 ENVELOPE DESCRIPTOR.
+//
+// This was a lambda inside the FF5 builder, which is why the FF6 builder could not use it and reached for
+// `ff4AdsrFields()` instead -- a cross-driver leak. It is the SAME conversion the converter applies to the
+// sequence's `$DD`/`$E0`/`$DF` commands (docs/46 sections 5.2-5.5: attack rate, decay rate, sustain level
+// `(SL*2)+1`, sustain rate, and Standard-KOFF release), so hoisting it keeps one mapping in one place. The
+// names below are still FF5's because FF5's driver is where the mapping was measured; the mapping itself is
+// the S-DSP's, and FF6's own constant goes through it unchanged.
+[[nodiscard]] std::array<std::uint8_t, 8> akaoSnesEnvelopeFor(std::uint8_t adsr1,
+                                                             std::uint8_t adsr2) noexcept {
+  const std::uint8_t ar = static_cast<std::uint8_t>((adsr1 >> 4) & 0x0F);
+  const std::uint8_t dr = static_cast<std::uint8_t>(adsr1 & 0x07);
+  const std::uint8_t sl = static_cast<std::uint8_t>((adsr2 >> 5) & 0x07);
+  const std::uint8_t sr = static_cast<std::uint8_t>(adsr2 & 0x1F);
+  namespace sc = akseq::codec::snes;
+  std::array<std::uint8_t, 8> fields{};
+  fields[0] = sc::kFf5AttackRateToFf7Exp[ar];
+  fields[1] = sc::kFf5DecayRateToFf7[dr];
+  fields[2] = static_cast<std::uint8_t>((sl * 2) + 1);
+  fields[3] = sc::kFf5SustainRateToFf7[sr];
+  fields[4] = sc::kFf5ReleaseRateFf7;
+  fields[5] = ar == 15 ? sc::kFf5AttackModeLinear : sc::kFf5AttackModeExponential;
+  fields[6] = sr == 0 ? sc::kFf5SustainModeHold : sc::kFf5SustainModeDecrease;
+  fields[7] = sc::kFf5ReleaseModeExponential;
+  return fields;
+}
+
+// FF6'S DEFAULT ENVELOPE LIVES IN THE ROM AT A NAMED ADDRESS, AND THAT IS WHY THIS CONSTANT EXISTS.
+//
+// A live read of ARAM `$1A80` from the running cartridge (docs/49 section 14.5au) shows programs 0-7 holding
+// `FF E0` -- exactly the sixteen bytes of `ff e0` at ROM **0x05203A**, followed by `10 00`. So the per-program
+// table's DEFAULT is cartridge data even though its per-program PATCHES are runtime state. The FF6 builder
+// reads this address rather than using FF4's GAIN default, which was a cross-driver leak: all 71 FF6
+// articulations measured FF4's neutral `00 0F 0F 7F 04 01 01 04` before the change.
+inline constexpr std::uint32_t kFf6DefaultAdsrRomAddress = 0x05203A;
+
 std::array<std::uint8_t, 8> ff4AdsrFields() noexcept {
   // FF4's own note-on envelope is fixed: ADSR1 = 0xFF (instant attack, maximum decay rate, ADSR on) and
   // ADSR2 = 0xE0 (sustain level 7 = 100%, sustain rate 0 = hold for ever), with a GAIN exponential
@@ -2014,20 +2050,7 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
 //            Standard KOFF is RR 6 with an exponential release mode -- 7.94 ms measured against 8.00 ms, 0.8
 //            per cent. FF4's 0x04 belongs to FF4's GAIN envelope and is not used here.
 const auto ff5EnvelopeFor = [](std::uint8_t adsr1, std::uint8_t adsr2) {
-  const std::uint8_t ar = static_cast<std::uint8_t>((adsr1 >> 4) & 0x0F);
-  const std::uint8_t dr = static_cast<std::uint8_t>(adsr1 & 0x07);
-  const std::uint8_t sl = static_cast<std::uint8_t>((adsr2 >> 5) & 0x07);
-  const std::uint8_t sr = static_cast<std::uint8_t>(adsr2 & 0x1F);
-  std::array<std::uint8_t, 8> fields{};
-  fields[0] = snes::kFf5AttackRateToFf7Exp[ar];
-  fields[1] = snes::kFf5DecayRateToFf7[dr];
-  fields[2] = static_cast<std::uint8_t>((sl * 2) + 1);
-  fields[3] = snes::kFf5SustainRateToFf7[sr];
-  fields[4] = snes::kFf5ReleaseRateFf7;
-  fields[5] = ar == 15 ? snes::kFf5AttackModeLinear : snes::kFf5AttackModeExponential;
-  fields[6] = sr == 0 ? snes::kFf5SustainModeHold : snes::kFf5SustainModeDecrease;
-  fields[7] = snes::kFf5ReleaseModeExponential;
-  return fields;
+  return akaoSnesEnvelopeFor(adsr1, adsr2);
 };
 
 // THE FALLBACK FOR A ROW THIS SONG DOES NOT LOAD IS THE DRIVER'S OWN DEFAULT, CONVERTED -- NOT FF4's.
@@ -2704,27 +2727,32 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     AkaoArticulation art;
     art.spuStart = artStart;
     art.spuLoop = artLoop;
-    // FF4'S NEUTRAL ENVELOPE, AND THE REASON IT IS STILL THIS IS MEASURED RATHER THAN ACCEPTED.
+    // FF6'S OWN DEFAULT ENVELOPE, READ FROM THE ROM -- NOT FF4's, AND NOT A GUESS AT THE RUNTIME TABLE.
     //
     // `$DC ProgChange` (ARAM $1502) reads `!$1A80+y`/`!$1A81+y` with `y = 2*program` and writes those straight
-    // to the voice's ADSR1/ADSR2, so ARAM $1A80 IS the per-program envelope table. **But $1A80 is
-    // RUNTIME-BUILT and cannot be read from the ROM**: the driver image ends at ARAM $19B6 (ROM 0x051EB6),
-    // and the live dump `scratch/ff6/D/aram_216_calib.bin` reads `$1A80` as `ff e0 ff e0 ff e0 ...` where the
-    // ROM at 0x051F90 reads `e0 21 fd df 24 2f ...`. The two DISAGREE, so the ROM bytes there are NOT this
-    // table -- they are whatever data follows the driver image.
+    // to the voice's ADSR1/ADSR2, so ARAM $1A80 IS the per-program envelope table. It is RUNTIME-BUILT: the
+    // driver image ends at ARAM $19B6 (ROM 0x051EB6), and a live read (§14.5au) shows programs 0-7 holding
+    // `FF E0` -- which is exactly the ROM constant at **0x05203A**, sixteen bytes of `ff e0` followed by
+    // `10 00`. So the table's DEFAULT is in the cartridge even though its per-program PATCHES are not.
     //
-    // AN EARLIER VERSION OF THIS BUILDER READ ROM 0x051F90 AS THE TABLE AND GOT 54 PLAUSIBLE-LOOKING
-    // ENVELOPES OUT OF IT, which is exactly the failure shape this file's other comments warn about: values
-    // that look like ADSR pairs because the byte range is wide, not because they are envelopes. That version
-    // was REVERTED. The table is built at runtime by the driver's own init, and reading it needs either that
-    // init code or a live capture -- not the cartridge image.
+    // WHAT THIS REPLACES, AND WHY IT WAS A CROSS-DRIVER LEAK. These three lines used to call
+    // `ff4AdsrFields()` -- FF4's GAIN-envelope declick/marcato default. FF5's builder was converted away from
+    // that long ago (`ff5DefaultEnvelope` above, with the user's own words in its comment: "FF5 and FF6
+    // should not be using FF4 ADSR"); FF6's was not, so an FF6 bank carried an FF4 envelope. MEASURED before
+    // this change: all 71 FF6 articulations held FF4's neutral `00 0F 0F 7F 04 01 01 04`.
     //
-    // SO THE ENVELOPE STAYS FF4's NEUTRAL ONE for now, and the user's "the ADSR is not being assigned" stands
-    // as a NAMED, OPEN defect for FF6 (docs/49 section 14.6, question R-6). FF5's builder has the same three
-    // lines, and its own comment records the same problem: FF5's varying table is ALSO runtime-built
-    // (`$1AC0`, read from a snapshot beside the ROM), which is why FF5 could fix it and FF6 cannot yet --
-    // FF6 has no snapshot import path by the user's own constraint.
-    const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
+    // AN EARLIER VERSION READ ROM 0x051F90 AS THE PER-PROGRAM TABLE AND GOT 54 PLAUSIBLE-LOOKING ENVELOPES
+    // OUT OF IT -- reverted, and rightly: that range is data following the driver image, not a table. This is
+    // a single constant read from a NAMED, verified address, and the gate pins both its value and the fact
+    // that it is no longer FF4's. The per-program PATCHES remain a named open defect (docs/49 §14.6, R-6):
+    // they need a live capture, and a snapshot or a ROM range cannot supply them.
+    std::uint8_t ff6Adsr1 = 0xFF;
+    std::uint8_t ff6Adsr2 = 0xE0;
+    if (static_cast<std::size_t>(kFf6DefaultAdsrRomAddress) + 2 <= rom.size()) {
+      ff6Adsr1 = rom[kFf6DefaultAdsrRomAddress];
+      ff6Adsr2 = rom[kFf6DefaultAdsrRomAddress + 1];
+    }
+    const std::array<std::uint8_t, 8> neutralEnvelope = akaoSnesEnvelopeFor(ff6Adsr1, ff6Adsr2);
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
     // UNITY KEY 72 AND THE LOOP ERROR ONLY. FF6's per-note tuning is a SEQUENCE command (`$DB`) rather

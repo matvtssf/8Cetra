@@ -8123,6 +8123,7 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     opts.reverbType = 7;
     opts.convertSwellsToExpressionFade = true;
     opts.arrange = snesArrange_;
+    opts.replaceSoundbank = replaceSnesBank_;
 
     if (importDriver->decodeRomSong == nullptr) {
       if (error) *error = QStringLiteral("FF6 decode: this build's FF6 driver cannot decode a ROM song");

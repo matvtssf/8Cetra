@@ -281,7 +281,8 @@ target_link_libraries(snes_import_driver PRIVATE akseq_core)
 target_compile_options(snes_import_driver PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 target_compile_definitions(snes_import_driver PRIVATE
     "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
-    "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\"")
+    "AKSEQ_FF4_DIR=\"${CMAKE_SOURCE_DIR}/FF4SNES\""
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 add_test(NAME snes_import_driver COMMAND snes_import_driver)
 # THE WORKING DIRECTORY IS PART OF THE TEST, because a driver's `nameForRow` reads its names from a RELATIVE
 # path -- `FF5SNES/instruments.json` -- exactly as the rest of the application does. Under `ctest` the

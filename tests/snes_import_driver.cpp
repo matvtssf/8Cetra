@@ -48,6 +48,11 @@ static std::vector<std::uint8_t> readFile(const std::string& p, bool* ok) {
 int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : AKSEQ_FF5_DIR;
   const std::string ff4Dir = argc > 2 ? argv[2] : AKSEQ_FF4_DIR;
+#ifdef AKSEQ_FF6_DIR
+  const std::string ff6Dir = argc > 3 ? argv[3] : AKSEQ_FF6_DIR;
+#else
+  const std::string ff6Dir = argc > 3 ? argv[3] : "FF6SNES";
+#endif
 
   bool ok = false;
   const auto ff5Rom = readFile(dir + "/Final Fantasy V (Japan).sfc", &ok);
@@ -59,6 +64,8 @@ int main(int argc, char** argv) {
   bool ok6 = false;
   const auto ff4Spc = readFile(ff4Dir + "/01 The Prelude.spc", &ok6);
   if (!ok4 || !ok5 || !ok6) { std::printf("SKIP: fixtures incomplete\n"); return 3; }
+  bool okFf6 = false;
+  const auto ff6Rom = readFile(ff6Dir + "/Final Fantasy VI (Japan).sfc", &okFf6);
 
   std::printf("=== the registry is well formed ===\n");
   const auto drivers = codec::snes::snesImportDrivers();
@@ -250,6 +257,70 @@ int main(int argc, char** argv) {
       // FF4's names come from its own file and built-in table, so a row it lists should be nameable.
       const std::string n = forFf4->nameForRow(ff4Rom, ff4Songs.front().index, ff4Rows.front());
       check(!n.empty(), "the FF4 driver names its first row: '" + n + "'");
+    }
+  }
+
+  if (okFf6) {
+    std::printf("=== FF6 import driver ===\n");
+    const auto* forFf6 = codec::snes::akaoSnesDriverForRom(ff6Rom);
+    check(forFf6 != nullptr && std::string(forFf6->id) == "ff6",
+          "the FF6 ROM resolves to the FF6 driver");
+
+    const auto ff6Songs = forFf6->listSongs(ff6Rom);
+    check(ff6Songs.size() == 77, "FF6 lists all 77 songs");
+
+    // Test Edgar & Sabin (index 6)
+    const int edgarIndex = 6;
+    const auto edgarRows = forFf6->mappingRows(ff6Rom, edgarIndex);
+    check(edgarRows.size() == 6, "Edgar & Sabin has 6 mapping rows: " + std::to_string(edgarRows.size()));
+    const std::vector<int> expectedEdgarRows = {32, 33, 34, 35, 36, 37};
+    check(edgarRows == expectedEdgarRows, "Edgar & Sabin mapping rows match {32..37}");
+
+    check(forFf6->nameForRow(ff6Rom, edgarIndex, 32) == "trumpet", "row 32 is trumpet");
+    check(forFf6->nameForRow(ff6Rom, edgarIndex, 33) == "strings", "row 33 is strings");
+    check(forFf6->nameForRow(ff6Rom, edgarIndex, 34) == "horn", "row 34 is horn");
+    check(forFf6->nameForRow(ff6Rom, edgarIndex, 35) == "crash", "row 35 is crash");
+    check(forFf6->nameForRow(ff6Rom, edgarIndex, 36) == "timpani", "row 36 is timpani");
+    check(forFf6->nameForRow(ff6Rom, edgarIndex, 37) == "trombone", "row 37 is trombone");
+
+    // Test decode with replaceSoundbank = true: ProgramChange must retain FF6 sample IDs (32..37)
+    // even if instrumentMapping has remapped them to FF7 programs
+    codec::snes::SnesImportOptions replaceOpts;
+    replaceOpts.replaceSoundbank = true;
+    replaceOpts.instrumentMapping.push_back({32, 28}); // Map trumpet to FF7 program 28
+    replaceOpts.instrumentMapping.push_back({33, 40}); // Map strings to FF7 program 40
+    auto decReplace = forFf6->decodeRomSong(ff6Rom, edgarIndex, replaceOpts);
+    check(decReplace.ok(), "decode Edgar & Sabin with replaceSoundbank = true succeeded");
+    if (decReplace.ok()) {
+      int trk0Prog = -1;
+      for (const auto& e : decReplace.value.tracks[0].events) {
+        if (e.opcode == 0xA1 && e.category == codec::akao::Category::Control) {
+          trk0Prog = e.operand;
+          break;
+        }
+      }
+      check(trk0Prog == 32,
+            "in replaceSoundbank mode, track 0 retains FF6 sample id 32 (got " +
+                std::to_string(trk0Prog) + ")");
+    }
+
+    // Test decode with replaceSoundbank = false: ProgramChange must use instrumentMapping
+    codec::snes::SnesImportOptions mapOpts;
+    mapOpts.replaceSoundbank = false;
+    mapOpts.instrumentMapping.push_back({32, 28});
+    auto decMap = forFf6->decodeRomSong(ff6Rom, edgarIndex, mapOpts);
+    check(decMap.ok(), "decode Edgar & Sabin with replaceSoundbank = false succeeded");
+    if (decMap.ok()) {
+      int trk0Prog = -1;
+      for (const auto& e : decMap.value.tracks[0].events) {
+        if (e.opcode == 0xA1 && e.category == codec::akao::Category::Control) {
+          trk0Prog = e.operand;
+          break;
+        }
+      }
+      check(trk0Prog == 28,
+            "in mapping mode, track 0 uses mapped FF7 program 28 (got " +
+                std::to_string(trk0Prog) + ")");
     }
   }
 
