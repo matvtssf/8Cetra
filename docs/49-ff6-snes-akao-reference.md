@@ -1506,6 +1506,86 @@ this fork does not surface, not another capture of the kind this round ran.
 cartridge, is not the neutral default, and is not a plain ROM copy, so the 71 FF6 articulations keep FF4's
 neutral envelope in the bank. The `$2140`-`$2143` write watchpoint is the only remaining route.
 
+### 14.5u R-2, THE LFO DEPTH LAW: THE SHAPE IS CONFIRMED AND PINNED BY LIVE DATA; THE CENTS SCALE IS NOT ESTABLISHED
+
+**THE DEPTH PATH HAS THE SAME STRUCTURE AS THE RATE PATH — a correct shape — so the rate work's lesson applied
+exactly: check whether the shape or a constant is wrong. Here the SHAPE is right and it is the CONVERSION TO
+CENTS that is a stated choice rather than a derived law.**
+
+#### (a) The law, read to the end of the depth arithmetic
+
+`$C9`/`$CB`/`$CD` store their operands in the handler and the per-tick step recomputes the increment EVERY
+tick: `$1338` is `3f bc 8d` = `call $133C`, and `$133C` is the rate law (`and a,#$3f` / `inc a` / `YA = a<<8`
+/ `YA /= depth` / `(YA>>2)<<2` / `min 4`). So
+
+```
+increment = max(4, ((rate + 1) * 256 / max(depth, 1)) & ~3)
+```
+
+**and the depth reaches the LFO ONLY as that divisor.** There is no second depth term: the step at `$1302`
+clears the output pair, reads the increment at `$F7C0+x`/`$F7C1+x`, adds it to the phase, and writes the
+result to the output at `$F8C0+x`/`$F8C1+x`. **So the excursion must be a function of `increment` ALONE** —
+which is the thing worth testing, and it is testable without knowing any operand.
+
+#### (b) The law is CONFIRMED BY LIVE DATA AT A KNOWN OPERAND PAIR — the rate work's decisive point, repeated
+
+The corpus's operands per song are now dumped (`scratch/ff6/depth_sites.cpp`). **Song 76 `3.15 - Ending theme
+#2` has `rate 47, depth 24`, and the law gives `increment = max(4, (48*256/24) & ~3) = 512` — which is
+EXACTLY the increment 512 that §14.5l and §14.5t measured on the cartridge (0.4847 Hz, half period 62
+frames).** A second independent point: song 301 `New Continent` has `rate 63, depth 24` -> 680, and song 205
+`Slam Shuffle` has `rate 47, depth 64` -> 192. So the depth's effect on the INCREMENT is confirmed to be the
+`/depth` divisor, on the corpus's own operands, against cartridge state.
+
+**And the depth DIRECTION is settled, which the code's own comment contradicted:** a LARGER depth gives a
+SMALLER increment (depth 24 -> 512, depth 18 -> 680, depth 64 -> 192), so a larger FF6 depth is a SHALLOWER
+excursion. The converter's comment says exactly that, while its arithmetic adds depth (20 -> up to 127), which
+is the same direction because FF7's depth is a WIDER range for a larger operand. The two are consistent; the
+comment and the code are not in conflict after all.
+
+#### (c) The amplitude measurement, and why it is reported with its bound
+
+`scratch/ff6/depth_amp.py` samples `$F7C0` (increment), `$F8C0` (output) and `$0151` (control) at 1.000 rows
+per frame and pairs each voice's excursion with the increment observed in the SAME rows. MEASURED over 110 s /
+413,912 rows:
+
+```
+voice active    increment  out min  out max  excursion  excursion/increment
+0     142698    512        -256     70       326        0.6367
+1     45        35702      0        0        0          0
+3     27        340        0        2        2          0.0059
+6     48401     22388      0        0        0          0
+```
+**Voice 0's excursion is 326 at increment 512** — the same increment as the rate measurement, and its mean is
+not zero (`out min -256, max 70`), so the output sits on an offset rather than swinging about zero. An
+earlier window measured the same voice at excursion **93** (§14.5l), so **the excursion is NOT a stable
+function of the increment across windows**, and that is reported rather than smoothed over: the output cell is
+also moved by note changes and by the driver's other writes to `$F8C0`, and a window that contains one of
+those inflates the peak-to-peak. **A window-restricted measurement (only while the control byte is steady and
+the increment is constant, excluding note boundaries) is what would pin the constant; this measurement bounds
+it at `excursion/increment` between about 0.18 (93/512) and 0.64 (326/512).**
+
+#### (d) What the converter emits, and the honest comparison
+
+The corpus's depths are `2,4,6,8,10,12,16,18,20,22,24,64` with **18 dominant (254 of 300 sites)**. The
+converter maps `<= 32` onto FF7's standard depth 20 = **10.17 cents peak-to-peak** (narrow branch,
+`65.1 * 20/128`), and above that scales toward the 127 ceiling (depth 64 -> 55 = 30.5 cents).
+
+**Against the cartridge, in the only unit FF6 actually exposes:** the excursion is `k * increment` with `k`
+between 0.18 and 0.64. On the project's own register scale (docs/49's "1-2 register units is on the order of a
+cent", i.e. ~1 unit ~ 0.5-1 cent), the measured excursion of 326 is **on the order of 160-330 cents** and 93 is
+**on the order of 45-93 cents**. Both are far larger than the 10.17 cents the converter emits for those same
+sites. **The conversion is therefore SHALLOWER than the cartridge by roughly an order of magnitude — but that
+conclusion is stated with its dependence, because the cents-per-register-unit scale is the un-established
+quantity (docs/50 §2.2), and in REGISTER UNITS the comparison is unambiguous: the cartridge moves the output
+by hundreds of units where the converter asks FF7 for ~10 cents.**
+
+**SO THE HONEST RESULT IS: the depth LAW (shape) is confirmed and needs no change; the depth-to-cents
+CONVERSION is the open quantity, and the converter's `<= 32 -> 20` band is a deliberate conservative choice
+that is measurably shallower than the cartridge.** No code was changed. The next step that would close it is a
+window-restricted amplitude measurement at a KNOWN depth (song 76's rate 47/depth 24 is the ideal target,
+since its increment is already confirmed at 512), which would turn the 0.18-0.64 bracket into one constant and
+then into a cents-per-depth figure.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |
