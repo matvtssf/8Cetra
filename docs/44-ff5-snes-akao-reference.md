@@ -3187,6 +3187,17 @@ same sample at the same key, both sides read as a 12.4 playback rate:
 Concretely, track 1 key 62 gives `$0A95` (2709) and the cartridge holds `$0A97` (2711) for the same sample: 1.3
 cents. Track 1 key 64 gives `$0BE0` (3040) against `$0BE4` (3044): 2.3 cents.
 
+**A SECOND SONG WAS TRIED AND IS INCONCLUSIVE, which is recorded rather than smoothed over.** For 104 "Hurry!
+Hurry!" the capture has all eight voices with rich rate sets (SRCN 32, 33 x3, 34, 35 x2, 36), and the pairing is
+anchored by SRCN == program rather than searched (`probe_pitch_pairs.py`, written because the search in
+`pair_tracks.py` picked the richest voice for six different tracks -- over-fitting). The fits where they engage have
+TIGHT residuals -- 0.1 to 0.3 cents -- but they explain only part of each emitted pitch set (5/5, 8/12, 1/1, 2/2),
+and the three voices that all hold SRCN 33 disagree with each other on track 3 (-7.8, +1.2, +9.3 cents). A fit that
+explains 3 to 8 of 12 pitches cannot support a tuning claim, and the cause is the window: our export's pass is
+15.5 s while the cartridge capture is a different phase of a longer song, so the two pitch SETS barely overlap.
+The Battle therefore remains the one song where pitch agreement is established (8 of 8 tracks, a few cents), and the
+way to broaden it is a song, or a sample, whose notes are few enough that the sets must coincide.
+
 **THE "CLAMPED ARTICULATION" WAS MEASURED ON THE WRONG BANK.** `art 32` reaching `$3FFF` came from a PSF exported
 with `--spc`, and that export carries the **FF7 host bank byte for byte** -- `psfinfo --bank` on it and on a plain
 FF7 export differ in **0 of 99 rows**. The FF5 bank is spliced only when `bankWasOverridden()` is true, which needs
