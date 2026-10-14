@@ -1106,7 +1106,54 @@ base::Result<Ff5Song> decodeFf5SpcSong(std::span<const std::uint8_t> spcBytes,
 
     WalkState st;
     st.pc = start;
-    st.octave = kFf5OctaveStartDefault;
+    // ---- THE OCTAVE ORIGIN IS THE FIXTURE'S OWN CELL, NOT A CONSTANT (docs/44 section 11.13) ------------
+    //
+    // MEASURED DEFECT THIS FIXES: this used to be `kFf5OctaveStartDefault` for every track, while the driver's
+    // per-track octave state at dp `$3D + 2t` holds a value the fixtures carry -- and the distribution over the
+    // 68 snapshots is `$00 x2, $03 x1, $04 x15, $05 x30, $06 x17, $07 x2, $0D x1`, whose MODE is 5 and which
+    // sits inside 0..7 in 66 of them. The constant 6 is the second commonest value, not the representative one,
+    // and every note's key is `octave * 12 + noteIndex + transpose`, so the constant shifts whole tracks by
+    // octaves: song 7's track 0 reached key 103 where the cartridge's material for that articulation tops out
+    // at 83, and its `$3FFF` pitch pins exist only because the key was an octave (or two) too high.
+    //
+    // THE HANDLERS, read from the driver (`scratch/ff5/ab/probe_octave_driver.py`): `$E4` stores the operand
+    // into `$003D+X` (`MOV $003D+X,A` at $084A); `$E5`/`$E6` load that cell, `INC`/`DEC` it and store it back
+    // (`$0840`/`$0846`). NO MASK AND NO RANGE CHECK anywhere on that cell, so the driver's arithmetic is the
+    // unbounded counting ours does -- the origin was the only wrong input.
+    //
+    // THE SUBTRACTION. The live cell is the value at SNAPSHOT time, after the pass was already running, while
+    // this walk begins at the track's entry. So the entry origin is `live - (net $E5/$E6 the source applies
+    // before the first note)`, which is computable from the track's own event list.
+    //
+    // OUT-OF-BAND CELLS ARE NOT GUESSED AT. The two `$00` fixtures and the one `$0D` are outside the observed
+    // 3..7 band, and a `$0D` origin is not an octave the driver's own range uses; for those the constant is
+    // kept and the song is NAMED in the diagnostics rather than silently handed an invented origin.
+    std::uint8_t octaveCell = spc.aram[0x3D + 2u * static_cast<std::uint32_t>(t)];
+    bool octaveOriginFromFixture = octaveCell >= 3u && octaveCell <= 7u;
+    int octaveBumps = 0;
+    if (octaveOriginFromFixture) {
+      // COUNT ONLY THE BUMPS BEFORE THE FIRST NOTE, which is what the snapshot's live value has already
+      // absorbed when the pass it was taken in had run past them.
+      const std::int32_t firstNoteTick = track.notes.empty() ? -1 : track.notes.front().tick;
+      for (const Ff5Event& ev : track.events) {
+        if (firstNoteTick >= 0 && ev.tick > firstNoteTick) break;
+        if (ev.opcode == 0xE5) {
+          ++octaveBumps;
+        } else if (ev.opcode == 0xE6) {
+          --octaveBumps;
+        }
+      }
+    }
+    st.octave = octaveOriginFromFixture ? static_cast<int>(octaveCell) - octaveBumps
+                                        : kFf5OctaveStartDefault;
+    if (!octaveOriginFromFixture) {
+      static const char* kHexDigits = "0123456789ABCDEF";
+      const std::string cellHex = std::string(1, kHexDigits[(octaveCell >> 4) & 0x0F]) +
+                                  std::string(1, kHexDigits[octaveCell & 0x0F]);
+      song.diagnostics.emplace_back("track " + dec(static_cast<int>(t)) + ": dp $3D holds $" + cellHex +
+                                    ", outside the observed 3..7 band; the octave origin stayed at the constant " +
+                                    dec(kFf5OctaveStartDefault));
+    }
     // AND THE TRACK'S STARTING PROGRAM, so a note carries one even before the first $EA. Most FF5 tracks never
     // issue a ProgramChange at all -- measured on "104 Hurry! Hurry!", tracks 0-4 and 7 have ZERO $EA events
     // and only 5 and 6 have any -- so leaving the program unset made most of the music unattributable to an

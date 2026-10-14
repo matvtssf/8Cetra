@@ -165,11 +165,21 @@ const Expected kSongs[] = {
      // with the SAME eight addresses, and "101 Ahead on our Way" still matches its old digest exactly. So the
      // change is in what the walk READ, not in where it went -- which is what a corrected jump resolution
      // should do.
-     0x4B2D264C23787154ULL,
+     // RE-PINNED 2026-10-14 FOR THE OCTAVE ORIGIN (docs/44 section 11.13), deliberately and with the old values
+     // recorded rather than waved through:
+     //     218 The Silent Beyond.spc : 0x4B2D264C23787154 -> 0x6578F9D3E9E3EEC4
+     //     101 Ahead on our Way.spc  : 0xD05D91AAC1F00E69 -> 0x6176AD1480A8C169
+     // WHY: the decoder now takes each track's octave origin from the fixture's own dp `$3D` (minus the net
+     // `$E5`/`$E6` before the first note) instead of the constant 6, and these are the two songs whose cell
+     // differs. Keys feed the hash, so a digest change here is the RE-PIN PROMPT, not a failure: the same change
+     // removed every `$3FFF` pitch pin in Victory's Fanfare (key 103 -> 86, against the cartridge's 41..83 for
+     // that articulation) and took the corpus's above-ceiling notes from 1,447 to 70. The track-start addresses
+     // above are UNCHANGED, which is what distinguishes a change in what the walk READ from one in where it went.
+     0x6578F9D3E9E3EEC4ULL,
      true},
     {"101 Ahead on our Way.spc",
      {0x1C29, 0x1CC7, 0x1D4E, 0x1E41, 0x1EC5, 0x1FA8, 0x1FD9, 0x2091},
-     0xD05D91AAC1F00E69ULL,
+     0x6176AD1480A8C169ULL,
      true},
 };
 

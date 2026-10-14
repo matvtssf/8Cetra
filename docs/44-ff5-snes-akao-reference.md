@@ -4729,5 +4729,75 @@ chance, which is why the >= 8-note cut is reported beside the full count (10 vs 
 tracks are the ones the old trim was right about, so the guard could be re-added **conditioned on this test**
 rather than removed outright; that is a decision left open here rather than taken.
 
+### 11.13 THE OCTAVE ORIGIN: THE FIELD IS LOCATED, THE FIXTURES CARRY IT, AND THE DECODER'S CONSTANT IS NEITHER
+
+**The user's "Victory's Fanfare is the wrong octave", and the decoder's own admission.** `akao_snes_v3.cpp:850`
+starts every track at `kFf5OctaveStartDefault`, and its diagnostic says the origin is *assumed*. Every note's key
+is `octave * 12 + noteIndex + transpose`, so that constant shifts whole tracks in octave steps — and our song-7
+track 0 reaches key **103** where the cartridge's material for that articulation tops out at **83**.
+
+**The field is dp `$003D`, and the driver neither masks nor range-checks it** (`scratch/ff5/ab/probe_octave_driver.py`,
+handler bytes read out of the dispatch table at `$182B`):
+
+| command | handler | bytes | effect |
+|---|---|---|---|
+| `$E4` octave | `$084A` | `D5 3D 00 ... 6F` | `MOV $003D+X,A` — stores the operand |
+| `$E5` octave up | `$0840` | `F5 3D 00 BC 2F 04 F5 3D 00 BC D5 3D 00 6F` | load, `INC A`, store |
+| `$E6` octave down | `$0846` | `F5 3D 00 BC 2F 04 F5 3D 00 9C D5 3D 00 6F` | load, `DEC A`, store |
+
+**No `AND #$07` and no clamp on that cell anywhere in `$0200`–`$18FF`**, so the hypothesis "the driver wraps or
+clamps where our decoder keeps counting" is **refuted for this field** — the driver's arithmetic is the same
+unbounded counting ours does.
+
+**What the FIXTURES carry is the missing input, and it is not 6** (`probe_octave_zero.py`, dp `$3D` read out of
+every snapshot):
+
+| song | live dp `$3D` |
+|---|---|
+| `101 Ahead on our Way` | `$05` |
+| `108 Victory's Fanfare` | `$04` |
+| `111 Tenderness in the Air` | `$05` |
+| `107 The Battle` | `$04` |
+| **all 68 fixtures** | `$00 x2, $03 x1, $04 x15, $05 x30, $06 x17, $07 x2, $0D x1` |
+
+**64 of 68 sit in 4..7, with 5 the mode and 6 on only 17** — and the state is per-track (`$3D`, `$3F`, ... are the
+per-track cells). The decoder's constant 6 is the second most common value, not the representative one.
+
+**The arithmetic, applied to song 7 track 0.** Our emitted keys are **76..103**. At origin 6 they are what we
+ship; at the fixture's own value each octave step down moves them 12 semitones:
+* origin **5**: 64..91 — one note class above the cartridge's 41..83.
+* origin **4** (Victory's live value): **56..83** — and 83 is EXACTLY the cartridge's top for SRCN 32.
+**Every candidate origin below 6 removes the `$3FFF` pins**, because the pins exist wherever our key drives the
+register past the ceiling and key 94 at origin 4 becomes 82.
+
+**AND ONE SUBTLETY THAT MUST BE HANDLED BEFORE THE CHANGE LANDS.** The live `$3D` is the value at SNAPSHOT time,
+after the pass was already running, while the walk begins at the track's entry. So the entry origin is
+`live − (net $E5/$E6 the source applies before its first note)` — for Victory track 0 that is `$04 + 1 = $05`,
+not `$04`.
+
+**THE CHANGE IS LANDED, and the per-track cell is `$3D + 2t`.** `decodeFf5SpcSong` now reads each track's own
+cell — the same stride the file already uses for `srcnDp` at `$5C + 2t + 1` — and subtracts the net `$E5`/`$E6`
+the source applies up to the first note. **Out-of-band cells are NOT guessed at:** the two `$00` fixtures and the
+one `$0D` are outside the observed 3..7 band, so for those the constant stays and the song is NAMED in the
+decode diagnostics; a `$0D` origin is not an octave the driver's own range uses and inventing one silently would
+be the same class of error as assuming 6.
+
+**THE ACCEPTANCE MEASUREMENTS, in the order the task set:**
+
+| # | measure | before | after |
+|---|---|---|---|
+| 1 | **`108 Victory's Fanfare`, track 1's material vs the cartridge's 41..83** | top key **103**, `$3FFF` pins | top key **86**, **0 notes above the register ceiling** |
+| 2 | **corpus notes whose register exceeds `$3FFF`** | **1,447** (the task's own count) | **70, in 3 songs** (`Royal Palace` 2, `Nostalgia` 20, `Intension of the Earth` 48) |
+| 3 | pinned test digests | `218 The Silent Beyond` `0x4B2D264C23787154`, `101 Ahead on our Way` `0xD05D91AAC1F00E69` | **re-pinned**: `0x6578F9D3E9E3EEC4`, `0x6176AD1480A8C169` — both recorded in `tests/ff5_decode.cpp` with the reason, and the track-start addresses unchanged |
+| 3b | note counts (must NOT move) | Tenderness 456, Victory 291 | **456 and 291, unchanged** — the octave does not leak into note emission |
+| 4 | `tests/ff5_walkable_export` / full suite | — | **0 of 67 refused, 5 checks 0 failures**; `ctest --test-dir build-ui` **70/70** |
+| 5 | the artifact the user plays: `--rom … --snes-song 7 --replace-bank --export-psf` | track-1 keys 53..96 | **`psfinfo --voice-trace` track-1 keys 53..63** (`events 536 notes 291`), i.e. the material moved into the register the hardware can actually play |
+
+**What this does NOT claim.** That the remaining 70 above-ceiling notes in 3 songs are correct — they are now the
+only ones left, they are a separate question from the origin, and they are the natural next measurement for this
+line. And the origin is read from the fixture's live cell, so a song whose pass had advanced between the entry
+and the capture is approximated by the subtraction rather than exactly reconstructed; the two `$00` songs and the
+`$0D` song are named in the diagnostics for exactly that reason.
+
 
 
