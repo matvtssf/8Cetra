@@ -3677,3 +3677,42 @@ measured, and every FF4 one-shot in the same image reads loopOff 0 with `$00 / $
 loop. The audible result was not heard by an agent; if the report stands, the remaining candidates are the seam
 (the generator reports 3 of 28 looped rows that will click) and pitch, not the loop's existence or position.
 
+### 9.9 A NEW DEFECT CLASS, FOUND BY THE LITERAL READING OF "no note pins at $3FFF"
+
+The objective's own wording turned out to be checkable, and it fails. The driver's pitch law is written out in
+`basePitchTableFor` (`akao_bank.cpp`):
+
+    PITCH(K) = table[K % 12] * 2^(floor(K/12) - 6),   table[c] = 4096 * 2^((72 + c - unity + fine/100) / 12)
+
+and the PSX SPU clips a step above `0x3FFF` to `0x4000` (`spu_pitch.h`). `scratch/ff5/ab/probe_pitch_pins.cpp`
+walks every converted song's notes, computes that step for the articulation its program maps to, and counts:
+
+| | count |
+|---|---|
+| notes whose step exceeds `0x3FFF` | **1,447** |
+| songs with at least one such note | **28 of 67 (42 %)** |
+| articulations needing a whole-table downshift | 0 |
+| most-pinned song | 120 "The Dragon Spreads it's Wings" -- **206 notes** |
+
+**AND THE CARTRIDGE DOES NOT GO THERE.** `capture_voices.py` on that same song (25 s, 9,779 reads) plus
+`probe_ceiling_rates.py` gives its highest pitch register as **`$326C` = 3.151 x 4096**, with **nothing at or above
+`$3F00`** -- the driver kept every note inside the 14-bit range while our export puts 206 of them above the
+ceiling. So our pins are NOT the hardware's own behaviour being reproduced: those notes play at the clipped 4x
+rate in our export and at their intended pitch (<= 3.15x) on the cartridge, which is audibly the difference
+between "the right note" and "a note an octave or more low". That is the shape of the standing report, "SOME notes
+playing wrong octaves", for the first time with a measurement behind it.
+
+CAVEATS, stated so the next round does not over-claim: the capture is a 25-second window of a song that is longer,
+so "never reached the ceiling" is bounded to that window; and the census's pinned notes are not yet aligned
+note-for-note with the cartridge's rates. The next measurement is therefore the key one: take the pinned song's
+cartridge rates, convert them to the keys they imply through the same articulation, and compare that distribution
+with the keys our decoder produces for those notes -- a systematic offset of a whole number of octaves names the
+cause (keys decoded too high, or a unity too low for those samples).
+
+TWO THINGS THIS ALSO SETTLES. First, the pitch comparisons that established the tuning were in the LINEAR region:
+the three measured songs have max steps `$1FF1` (104), `$1F93` (107) and `$11FA` (216), all far below the ceiling,
+so those fits were not contaminated by clipping. Second, a key above 127 is legitimate here and not an artifact:
+FF7's note keys run to `191` (`kFf5Ff7KeyMax`), and the converter counts a clamp to it -- a first pass that
+filtered keys at 127 wrongly discarded 81 real notes.
+
+
