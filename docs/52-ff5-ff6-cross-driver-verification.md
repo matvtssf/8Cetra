@@ -1,0 +1,203 @@
+# 52. FF5 + FF6 cross-driver verification record (Lead)
+
+**Written 2026-10-13, during the consolidated FF5+FF6 accuracy round.** This is the LEAD's record: the
+measurements taken independently of the two driver workstreams, so a claim in
+[44](44-ff5-snes-akao-reference.md) or [49](49-ff6-snes-akao-reference.md) can be checked against a second
+instrument rather than believed. It is deliberately about the two games at once, because the most useful
+facts here are the DIFFERENCES between them.
+
+Every number below came from two probes under `scratch/lead/` (gitignored, like the other workstream
+probes). Their reproduction recipe is [section 6](#6-reproducing-every-number-here); the figures are
+repeated here because a probe in a gitignored directory is not a citation.
+
+---
+
+## 1. What each ROM import actually builds (the "entire game sample library" report)
+
+The user's report: *"imported roms are only importing sample libraries from the songs that are opened, and
+NOT for the entire game like it should be."*
+
+`akaoSnesBankForImport(driver, rom, {}, title, &detail)` is the call the import path makes, so the census
+drives exactly that — once per song, for every song in both games.
+
+| game | songs | library rows | articulations per song | SPU-ADPCM bytes per song |
+|---|---|---|---|---|
+| FF5 | 67 | 40 | **9-15** (mean ~13) | 34,128 - 78,864 |
+| FF6 | 77 | 71 | **71, every song** | **413,504, every song** |
+
+FF5 with NO song title (the whole-cartridge path) builds **40 articulations / 236,336 bytes**, which is the
+measurable target for the whole-library fix: the same number must appear for every one of the 67 songs once
+the per-song restriction is removed.
+
+**So the report is CONFIRMED for FF5 and REFUTED at the bank level for FF6.** The FF6 bank already carries
+the entire 71-sample library for every song; what is per-song is the PROGRAM MAP ("13 of 128 program(s)
+mapped through the PER-SONG slot table for '316 The Prelude'"), and that per-song map is correct by
+construction — slot 33 holds 24 different samples across the corpus (docs/49 section 10A). The FF6 half of
+the report therefore needs the *surface* checked (which rows the mapping modal offers, which instruments the
+app lists), not the bank.
+
+**Consequence the reader must not mistake for a defect:** the whole-game FF5 library is 236,336 bytes and
+FF6's is 413,504, against a Super Famicom ARAM of 64 KiB. Both are "over budget" against the SOURCE machine,
+and that is the honest number: the target here is the FF7 driver's 512 KiB SPU RAM, and the ARAM readout
+(see [section 5](#5-the-aram-readout)) must say which budget it is quoting. Capping the library to fit 64 KiB
+would re-introduce exactly the per-song subset the user reported.
+
+Both builders report their own transcode, and the wording is worth keeping: *"resampled 15 of 40 sample(s)
+from 32000 Hz to 44100 Hz"* (FF5) and *"resampled 71 of 71 sample(s)"* (FF6). Neither bank copies cartridge
+bytes verbatim; `core/include/akseq/play/akao_bank.h` claimed otherwise for FF5 until commit `301a8e3`.
+
+---
+
+## 2. Loop seams: the "sample loops are clicking" report, measured
+
+A click at a loop point is a step the waveform did not have. The probe decodes the BUILT bank's own SPU-ADPCM
+back to PCM with the hardware's flag semantics (`chip::spu::decodeBlock`), finds the loop-start block and the
+End|Repeat block, and measures
+
+```
+seam  = |pcm[loopStart] - pcm[N-1]|          (the step the hardware takes when it wraps)
+ratio = seam / median(|pcm[i] - pcm[i-1]|)   (that step against the waveform's own step)
+```
+
+`ratio >= 4` is called a click; the ratio is the number to quote, the threshold is only a convention.
+
+| measurement | looped articulations | ratio >= 4 | worst |
+|---|---|---|---|
+| FF5 built bank (whole 40-row library) | 28 | **10 (36%)** | 112x |
+| FF5 CARTRIDGE BRR, same rows, library's own loop offset | 25 | **2 (7%)** | 5.5x |
+| FF6 built bank (song 0, whole library) | 44 | **21 (48%)** | 30x |
+| FF6 CARTRIDGE BRR, same rows | 43 | **3 (7%)** | — |
+
+**This is the sentence that matters: our transcode turns ~7% of clean cartridge loops into ~36-48% clicking
+loops.** The cartridge control is on the SAME rows with the SAME metric, so the metric discriminates and the
+cause is ours, not the source's.
+
+The mechanism is visible in the code and matches the numbers: `resamplePcm` lands the loop in the 44.1 kHz
+domain and then `loopBlock = (outLoop + 14) / 28` snaps the loop START up to half a PSX block (~±14 samples,
+~0.3 ms) away from the source's loop phase, while the loop END is the stream's last block. `loopErrorCents`
+measures the resulting LENGTH error and is folded into `fineTuneCents` as a pitch correction — it does not
+touch the seam. Two source rows (FF5 rows 3 and 18) are discontinuous in the cartridge itself, so those loops
+are not ours to fix.
+
+---
+
+## 3. Loop flags: the library's `hasLoop` against the cartridge's own BRR bit
+
+A loop is only a loop if the BRR end block's Loop bit is set; `hasLoop` in the generated library is the
+extractor's reading of the DSP directory instead. Where they disagree, one side is wrong.
+
+| game | ROM rows | library says looped | cartridge flag says looped | disagree |
+|---|---|---|---|---|
+| FF5 | 40 | 28 | 28 | **0** |
+| FF6 | 71 | 44 | 48 | **6** |
+
+FF6's six: rows **0, 1, 2, 5, 6** are marked one-shot in the library while their end block HAS the loop bit
+(they are 36/36/36/18/18 bytes = the tiny boot samples), and row **41** is marked looped with
+`loopOffset 1125` of `lengthBytes 1233` while its end block has NO loop bit. The two directions have
+different audible consequences: the first group plays once for us and loops on hardware (or vice versa,
+depending on which side the DSP's repeat-address register follows), and row 41 **sustains forever for us and
+stops on the cartridge** — the "note that never ends" shape. FF5's zero is the comparison that says this is
+not an inherent limit of the method.
+
+---
+
+## 4. The opcode census: what the corpus carries and what we emit
+
+`tools/ff5tempo` and `tools/ff6census` measure one driver each; this census is the cross-driver view, and it
+comes from the converters' OWN ledgers (`Ff5ConvertCensus::commandCounts`, `Ff6ConvertCensus::commandCounts`)
+rather than a second walker, so it can be compared with what the emitters produce.
+
+| | FF5 (V3) | FF6 (V4) |
+|---|---|---|
+| songs converted | 67 / 67 | 77 / 77 |
+| distinct SOURCE commands | 44 | 46 |
+| source command occurrences | 17,051 | 36,971 |
+| distinct EMITTED opcodes | 188 | 174 |
+| emitted events | 66,198 | 104,597 |
+| operand-width mismatches | **0** | **0** |
+| opcodes missing from the table | **0** | **0** |
+| ticks: total vs emitted | 2,183,765 == 2,183,765 | 3,057,790 == 3,057,790 |
+| undecomposable notes | 0 | 0 |
+
+**One number in that table is a defect report on its own: `worstLfoErrorCents = 3072.34`** over FF6's 300
+converted vibratos and 24 tremolos. 3072 cents is 2.56 octaves — a factor of ~5.9 in frequency — which is
+the same order as the 5.46 Hz-vs-law discrepancy `scratch/ff6/FF6-STATUS.md` section 3a records. The
+converter's own ledger says the rule it implements (docs/50 section 2.1) is off by more than a factor of
+five for the worst song, where a correct rule would report a handful of cents. This is what settles
+item 3 of the FF6 work: not a re-derivation of the law from the census's site list, but the ledger the
+shipping code already keeps.
+
+Two differences between the emitters worth a reader's attention, both needing a measurement rather than an
+assumption:
+
+* **`0xA3 Volume`: FF6 emits 4,808 of them over 77 songs; FF5 emits ONE over 67 songs.** Either FF5's
+  volume command is being carried by `0xA8 Expression` (1,865) instead, or FF5's driver sets its volume
+  another way. The FF4 (V1) volume law and `docs/10` section 10.3 are the reference where the incremental
+  answer lives.
+* **`0xA5 Octave`: FF5 emits 10,649.** That is a third of all FF5 commands, so it is worth checking against
+  the source's octave-command count (docs/44 records `$E5`/`$E6` counts) before it is called correct.
+
+Two absences that are NOT defects, recorded so nobody "fixes" them: FF6 emits no `0xA0 End` (the encoder
+guarantees the AKAO terminator on every track, `akao_encode.cpp` ~775) and no `0xC8`/`0xC9` (its converter
+represents a loop as track metadata — `Track::loops/loopPoint/loopEnd`, `akao_snes_v4_convert.cpp` ~586-601
+and ~949-969 — which `player.cpp` ~450-520 honours). FF5 emits both an End and the loop opcodes. What
+remains an open question for FF6 is functional: whether an EXPORTED PSF loops at the cartridge's loop point,
+because the metadata is the editor's channel and the export path needs its own evidence.
+
+---
+
+## 5. The ARAM readout
+
+The user's report: *"The ARAM target at the top right of the UI is not for the entire sample library, it is
+only to show the estimated RAM usage of the currently loaded SONG."*
+
+Section 1 is the mechanism behind it: while FF5's bank was the opened song's subset, the ARAM figure WAS the
+song's subset, because `MainWindow::aramFigures()` reads the loaded bank. Once the FF5 bank is the whole
+library the figure becomes 236,336 bytes (FF5) / 413,504 bytes (FF6) — the library's own size — and the pane
+must say which budget it compares against, because the whole library genuinely does not fit the source
+machine's 64 KiB. The ARAM work is owned separately from both drivers for this reason, and its measurements
+are recorded with the UI change rather than here.
+
+---
+
+## 6. Reproducing every number here
+
+Neither probe is committed: both live under `scratch/lead/`, which `.gitignore` excludes, like every other
+workstream's probes in this repository. Nothing in this document depends on having them, but regenerating a
+figure takes one compile and one run:
+
+```powershell
+. C:\AI_Work\Akao_Sequencer\tools\devshell.ps1
+cd C:\AI_Work\Akao_Sequencer
+cl /nologo /std:c++20 /EHsc /MD /O2 /I core\include scratch\lead\lead_census.cpp `
+   /Fe:scratch\lead\lead_census.exe `
+   /link build-ui\core\akseq_core.lib build-ui\_deps\zlib-build\zlibstatic.lib build-ui\core\src\chip\akseq_chip.lib
+
+.\scratch\lead\lead_census.exe bank       # section 1 (67 FF5 + 77 FF6 rows)
+.\scratch\lead\lead_census.exe seam ff5 - # section 2, FF5 whole-library bank
+.\scratch\lead\lead_census.exe seam ff6 0 # section 2, FF6
+.\scratch\lead\lead_census.exe seamsrc ff5  # section 2's cartridge control
+.\scratch\lead\lead_census.exe loopflags ff6 # section 3
+
+cl /nologo /std:c++20 /EHsc /MD /O2 /I core\include scratch\lead\opcode_census.cpp `
+   /Fe:scratch\lead\opcode_census.exe `
+   /link build-ui\core\akseq_core.lib build-ui\_deps\zlib-build\zlibstatic.lib build-ui\core\src\chip\akseq_chip.lib
+.\scratch\lead\opcode_census.exe ff5 ff6    # section 4
+```
+
+`seam` needs no fixtures beyond the two ROMs the rest of the SNES work already uses
+(`FF5SNES/Final Fantasy V (Japan).sfc`, `FF6SNES/Final Fantasy VI (Japan).sfc`); `bank` and `seam` on FF5
+with no song title exercise the whole-cartridge path.
+
+---
+
+## 7. What this record does NOT claim
+
+* The seam metric is a step measure, not a listening test: it says the waveform takes a step many times its
+  own typical step at the wrap. It cannot hear the SPU's Gaussian interpolation soften or fail to soften
+  that step, and the `ratio >= 4` threshold is a convention rather than a measured audibility floor.
+* The source control covers the rows the generated library marks looped. A row the library calls a one-shot
+  is not measured on either side, so section 2 says nothing about one-shots played as loops (section 3 is
+  where that class lives).
+* FF4 and the FF7 bank were not measured: the two SNES drivers under change are the subject, and the FF7
+  bank's own loops have a different provenance (a PSF image) that this probe does not open.
