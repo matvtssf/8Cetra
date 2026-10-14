@@ -3463,6 +3463,30 @@ tie is being emitted as a note. Track 5's classes are note=121 too, with holds o
 
 
 
+**THE RE-POINT IS COMPUTED, NOT STORED -- AND THE FIRST ATTEMPT AT THAT WAS A FALSE NEGATIVE.** The first search
+(`probe_repoint_state.py`) read all 64 KB of ARAM and reported "no re-point address appears anywhere in ARAM" from
+84 attempts in a 42 s window. That window is the tell: 84 attempts at 3 s each is impossible, so almost every dump
+had FAILED, and the conclusion was an inconclusive result dressed as a negative. `probe_repoint_state2.py` then
+measured what the MCP endpoint actually serves:
+
+| requested read | bytes returned |
+|---|---|
+| 16, 64, 256 | exact |
+| **1024, 4096** | **256 -- the endpoint CAPS a read at 256 bytes** |
+
+With 16-byte reads the eight frame-4097 addresses (`$1C2B $1C81 $1CCF $1D19 $1DBF $1DEF $1E01 $1E58`) were
+searched for -- singly and as one consecutive block -- in the driver's low RAM (`$0000-$0200`), the
+`$1A00-$1B80` pitch/ADSR/directory tables, and the song data area (`$1B80-$2600`), over 12 dumps that all
+completed: **0 hits**. So within those regions the driver does not read those addresses; it computes them.
+
+**AND THE POINTER TABLE LOOKS VOICE-INDEXED, NOT TRACK-INDEXED.** In that same run, at frame 462, the eight slots
+held `$1C3A $1C67 $1C8F $1CB0 $1CD3 $1CF7 $1F9F $1F9F` -- six distinct positions inside the compact region with
+the **last two slots sharing `$1F9F`**. Section 9.4's measurement had eight distinct positions spread one per
+region. Both observations fit a table indexed by VOICE with tracks assigned to voices dynamically, where an idle or
+doubled voice shares a value; neither fits "slot *t* always holds track *t*". That does not disturb the note data --
+per-track notes, programs and loop points all match the cartridge, and SRCN == program still anchors the samples --
+but it means a SLOT NUMBER IS NOT A TRACK NUMBER, which the next round should know before comparing them.
+
 ### 9.5 Two emitted opcodes had the WRONG OPERAND WIDTH, and the desync was visible in the file
 
 Found by the FF6 round's audit (`scratch/ff6/audit_converter_opcodes.py`, which compares every `pushRaw` operand
