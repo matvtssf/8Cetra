@@ -3165,3 +3165,105 @@ what stops the next round re-opening it.
 | Q-18 | **What does the shared four-song ending script at ARAM `$25FE` do?** It is byte-identical in 217/218/219/220 and absent in 221. | **OPEN.** Same measurement as Q-17. Its last two commands are `D2 FA` (volume) and then `D4 82` (pan), so it is a short scripted outro rather than a jump into a phrase. §4.1. |
 | Q-12 | Which opcodes does FF5 use, completely? | **OPEN.** The census's opcode totals exclude 152 tracks whose walk failed on entering the static region; `$F5`–`$F7` are currently unobserved across 43 of 46 mapped opcodes. Re-walking *through* the static region with events labelled `shared` is the fix, and the totals must be re-reported. |
 | Q-13 | Is there a ROM song table? | **OPEN, and probably no.** Re-tested with the correct HiROM mapping: longest consecutive pointer run is 1; the 67 offsets have 65 distinct gaps, refuting a `base + index × stride`; and 31 of 66 adjacent filename pairs are ROM-order inverted. §6.2. |
+
+## 9. Round record — 2026-10-13 (accuracy round: tuning, loops, sequences)
+
+Probes for everything below live in `scratch/ff5/ab/` (gitignored); each number names the probe that produced it
+so it can be re-run.
+
+### 9.1 The base key is 69, and it is measured, not inherited
+
+The open question was VGMTrans' 69 against the bank's old 72. It is settled by comparing the two players on the
+same sample at the same key, both sides read as a 12.4 playback rate:
+
+* `psfinfo --voice-trace` on a PSF that carries the FF5 bank gives every note's PITCH and the KEY it was keyed at.
+* The cartridge gives the pitch register `$x2/$x3` and `$x4` (SRCN), read live through the Mesen 2 MCP
+  (`capture_voices.py`).
+* `pair_tracks.py` fits ONE transposition per track that explains the most emitted pitches, which needs no key on
+  the cartridge side and cannot be fooled by the two captures covering different loop passes. Over the five
+  multi-key tracks of "The Battle" the fit is -2.1, -0.1, +4.9, +2.9 and +0.1 cents -- **the tuning is already
+  right to within a few cents**, and moving the base to 72 would move every one of them by +300.
+
+Concretely, track 1 key 62 gives `$0A95` (2709) and the cartridge holds `$0A97` (2711) for the same sample: 1.3
+cents. Track 1 key 64 gives `$0BE0` (3040) against `$0BE4` (3044): 2.3 cents.
+
+**THE "CLAMPED ARTICULATION" WAS MEASURED ON THE WRONG BANK.** `art 32` reaching `$3FFF` came from a PSF exported
+with `--spc`, and that export carries the **FF7 host bank byte for byte** -- `psfinfo --bank` on it and on a plain
+FF7 export differ in **0 of 99 rows**. The FF5 bank is spliced only when `bankWasOverridden()` is true, which needs
+the ROM route: `--rom "FF5SNES/Final Fantasy V (Japan).sfc" --snes-song 6 --replace-bank --export-psf <out>`. The
+clamp was the FF5 sequence played through FF7's instruments. Any pitch, loop or envelope figure taken from a
+`--spc` export before this round is a figure about the FF7 bank.
+
+### 9.2 The tuning table, and the one place per-slot matters
+
+`$1A00 + slot*2` for the slots a song uses (32..41) decodes under the table's own law to the rates the cartridge
+plays: slot 38 is `$00C0` = 0.75 = -4.98 semitones, and the DSP holds `$0C00` (0.75 of unity) and nothing else;
+slot 34 is `$A0FC` = -0.230 and the DSP holds `$0FC9/$0FCA` (0.985) beside a dominant `$1000`. Slots 0..7 are
+`$A0E0` (-2.263) and slots 8..31 are the `$FFFF` sentinel.
+
+The builder keys each articulation's tuning by the FIRST slot holding that sample. `probe_tuning_scope.py` over all
+68 snapshots finds **6 songs where two slots hold the same sample at different tunings**, and only one is
+material: 128 "The Day Will Come" holds sample `$6E6D` at slot 35 (`$A0FC`, -0.23) and slot 38 (`$B0E0`, -2.26), so
+one of the two is two semitones out whichever slot wins. The rest are 3-23 cents. **OPEN**: making the tuning a
+property of the slot rather than of the sample (one articulation per (sample, tuning) pair) is the fix; it is not
+done.
+
+### 9.3 The three resident wavetables are loops (FIXED, commit 08f406e)
+
+Every song loads three 27-byte wavetables into slots 0, 1, 2. Their directory entry is `start == loop` and a
+9-byte delimiter block sits at `start`:
+
+```
+slot 0   DIR start $4800 loop $4800
+  $4800  02 00 00 00 00 00 00 00 00   (delimiter; its own bit 1 is set)
+  $481B  8B DC CB CC DC CC CC CC CD   END=1 LOOP=1
+```
+
+`tools/make_ff5_sample_library.py` measured the loop with `loop_field > data_start`, and `data_start` is the
+post-delimiter address, so `loop_field` ($4800) was 9 bytes BELOW it, the test could not pass, and the library
+recorded `hasLoop: 0` for all three. The bank emitted the most-used instruments in the game as one-shots: 48
+samples of audio and then silence, where the S-DSP repeats the stream for ever because its END block says LOOP.
+
+Over all 882 loaded slots of the 67 snapshots (`probe_loop_corpus.py`):
+
+| | before | after |
+|---|---|---|
+| the library calls looped | 526 | 727 |
+| "one-shot, but the cartridge END block LOOPS" | 201 | 0 |
+| looped rows whose directory offset is the library's exactly | 0 | 201 |
+
+(The other 517 match it plus the one-block delimiter, which `akao_bank.cpp` already documents.) At the SPU level
+(`probe_ff5_flags.cpp`), "The Battle"'s bank goes from 7 looped / 7 one-shot to **10 looped / 4 one-shot**, and
+each resident now encodes END|REPEAT (`$03`) on its last block with LOOP-START (`$04`) on the block its record's
+`spuLoop` names -- the two flags that make a PSX voice repeat rather than stop.
+
+`tests/ff5_bank` asserted `samples.size() % 9 != 0` as a "raw BRR got through" check. 4401 SPU-ADPCM blocks is
+70416 bytes, a multiple of 16 **and** of 9, and the residents' repeats made the section exactly that size, so the
+check fired on a correct bank. It is replaced by the invariant that actually separates the encodings: every
+articulation's own extent is a whole number of 16-byte blocks.
+
+### 9.4 Sequences: what is verified, and the oracle that is NOT one
+
+The loop-point fix (d4aff18) is verified by note count and by every track ending at tick 3840. This round added
+the cartridge side of the same question and found a limit worth recording:
+
+* `get_state` DOES return `frame_count`, and the fork advances it at ~60 frames/s while paced MCP reads are being
+  made, so **frame_count is a usable music clock** -- `capture_keyons.py` times every `$x4C` KEYON edge per voice
+  against it. Over 25 s of "The Battle" that is 8, 8, 8, 19, 41, 10, 14 and 4 key-ons per voice.
+* **THE KEYON LATCH IS A LOWER BOUND, NOT A COUNTER.** It is a write latch the driver re-writes with a mask, so an
+  edge-detector misses a key-on whose bit was already set, and per-voice counts and interval medians are therefore
+  under- and over-estimates respectively. It cannot decide note timing on its own.
+* What it does say is that the clock is real: the capture covers 24.8 s of music at 60 frames/s. Deciding timing
+  needs the **note-on REQUEST stream** (`dp $BD`/`$BF`, the same stream Q-14 already names) correlated with `$CF`,
+  not the resulting latch. That is the next measurement, and it is why this round does not claim defect 3
+  verified against the cartridge.
+
+### 9.5 Ops notes for the next round
+
+* The MCP port takes many requests per connection; 9831 paced iterations of two calls each (2 ms sleep) ran clean
+  for 25 s with 0 errors.
+* A `--spc` PSF export is not an FF5 measurement. Use `--rom ... --snes-song <n> --replace-bank --export-psf`.
+  Song index 6 is "The Battle" (`kFf5RomSongs`, 0-based).
+* `ninja -C build-ui` refuses `ui/akseq-qt.exe` with LNK1104 whenever any instance of the app is running -- it
+  does not have to be yours, and `tools/package_dist.ps1 -BuildDir build-ui` refuses for the same reason. Retry;
+  do not kill.
