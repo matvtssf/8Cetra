@@ -63,6 +63,70 @@ snapshot-derived per-song table (ADSR + base pitch) baked like FF5's, applied to
 check that the exported bank's distinct-envelope count matches the snapshot's. The zero-length loop is fixed
 in the same pass.
 
+**0.4 "That needs to be removed, it's too sloppy, too much info and is not needed" — DONE.** The hardcoded
+English paragraph under the ARAM cells ("Counted: the loaded song's working set in %1 — %2 articulation(s) …
+The imported bank holds %4 articulation(s) / %5 KiB.") and its tooltip are deleted, with the label. Nothing
+replaced them: the four cells and the "WITHIN BUDGET" badge carry the facts. It was hardcoded rather than in
+the catalogue, which is why no Japanese existed for it. Verified by looking at the card.
+
+**0.5 "assign to FF5 and FF6's sub agents the implementation of the closest psx reverb just like FF4 does it.
+Try to avoid the echo settings as they sound way too feedback-y."**
+* **FF5 — DONE and looked at.** `Ff5ConvertOptions.deriveReverbFromEcho` (default true) + `echoDelayMs`; the
+  preset is chosen from the song's OWN echo state — `$7D` (EDL, 16 ms units) is read from the snapshot, so
+  `EDL 5 -> 80.0 ms -> preset 4 'Hall'` for `101 Ahead on our Way`. The DSP REVERB & ECHO card now reads
+  **`Reverb Preset: Hall (504.5 ms)`** where it read `None (Bypassed)` — because the old code passed the
+  shell's `7` straight through and `reverbPresetForType` rejects 7, so **every imported FF5 song had no
+  reverb at all**. Depth comes from EVOL at full scale onto full scale (25/127 -> 2016 of 10240). **NOT
+  forwarded, named for "later": EFB feedback, FIR0..7 filter, ESA ring address, per-track EON routing.**
+* **THE CHOOSER IS NOW DRIVER-NEUTRAL**, at the user's instruction — *"We shouldn't call it FF4's chooser, it
+  should be generic, because FF4 isn't the only input driver we're supporting."* It lives in
+  `core/include/akseq/chip/psx_reverb.h` (+ `.cpp`) in namespace `akseq::chip`, and the FF4-flavoured names are
+  gone (`psxReverbFromEchoDelay`, `reverbTypeForDelay`, `closestHallPathMs`, `PsxReverbChoice`,
+  `kPsxReverbDepthFullWet`). **FF4's behaviour is proven unchanged**: its pinned test passes 630/0 and an
+  independent print reproduces every value (depth 10240/5160/2016/0; `reverbTypeForDelay(240)=4`, `(80)=4`;
+  `closestHallPathMs(80.0)=95.2 ms`).
+* **FF6 — queued** behind the wrong-sample defect; it is now a one-line call into the same header.
+
+**0.6 "all the playback samples in FF6 are playing the wrong sound … The track list shows the correct sample
+names but the playback is not playing back the correct samples."** Open, and the hunt has been narrowed by
+elimination rather than guesswork:
+* **REFUTED BY MEASUREMENT, in order:** the sample DATA and names agree (names vs addresses 0/71, data pushed
+  in the same branch); the BRR bytes we upload match the ROM (2272 checked, 0 wrong); per-row extents cannot
+  pull in a neighbour's audio (the extension reads `source.end()` in all three builders — a fix was READ
+  before being written and correctly retracted, with line numbers); and **all 8 tracks of `107 Edgar and
+  Sabin` DO emit a program at tick 0**, so "the starting program is never emitted" does not explain this song
+  either (that finding came from 515 `0xA1` events across 77 songs against 8 tracks each, and has since been
+  retracted for emitted programs — every emitted program resolves).
+* **WHAT IS MEASURED:** for `107 Edgar and Sabin` our track resolution names tracks 1 and 4 `trumpet` and
+  `trombone` where the reference list says `strings`, while the AUDIO path for track 4 reports `strings` — **a
+  name lookup and an audio path disagreeing about the same program**, which points at a second resolver or the
+  slot map rather than at the sample data.
+* **THE NEXT TEST, named:** read `kFf6SlotMap[6]` against the snapshot's own `$1B00` directory for that song,
+  and trace ONE track from the `$DC` operand through `programMap[operand]` -> articulation -> collection ->
+  `spuStart` -> the bytes at that address, doing the same for the name the panel shows. Whichever step differs
+  is the defect.
+* **AND A REAL CLICK SOURCE WAS FOUND BY THE SAME WORK:** our loop decision disagrees with the library on
+  **6 of 71 rows** — `sfx1`, `sfx2`, `sfx3`, `sfx6`, `sfx7` are LOOPED where the cartridge plays them once
+  (their length ratios 41-61x are the same wrong flag showing up), and `kick` is played once where the
+  cartridge loops. A one-shot we loop clicks on every wrap.
+
+**0.7 "The FF5 agent still hasn't fixed the sequence playback errors of the Battle theme … Focus solely on
+the Battle 1 Theme. Do pitch traces in the sequencer, compare it to the Battle theme playing back from
+Mesen 2 MCP."** In progress and treated as the FF5 workstream's sole task until answered: a per-note sounding
+pitch trace from our own playback against the same passage polled from the cartridge in Mesen 2 MCP, diffed
+into a mismatch table (which notes are at the wrong pitch, whether the error is a constant transposition or
+per-note, missing/extra notes, and any pitch drift we produce that the cartridge does not).
+
+**0.8 THE LOOP CLICKING — "It needs to convert the sample loop from SNES > extend the sample loop > get the
+loop perfectly correct. The FF4 input driver is doing this correctly."** Open, with one candidate already
+eliminated: **FF4, FF5 and FF6 all call the same `chooseLoopStartBlock` helper with the same 25-cent budget**
+(`akao_bank.cpp` ~1520 / ~2113 / ~2540), so the seam search and the tuning budget are NOT the difference. The
+live leads are the 6 wrong loop flags above (FF6), the same per-row loop-decision check on FF5 (in progress),
+and a rendered-output discontinuity measurement — the bank-level census (3 of 28 FF5, 3 of 44 FF6 against the
+cartridge's 2 of 25 and 3 of 43) measures the BANK; if the user hears more clicks than that, the cause is
+downstream (the player's interpolation across the loop, the envelope reaching the loop point, or the loop
+address granularity) and that is where the next measurement goes.
+
 ---
 
 ## 1. Clicking sample loops — FIXED in both drivers
