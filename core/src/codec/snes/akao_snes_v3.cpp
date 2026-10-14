@@ -669,6 +669,23 @@ std::vector<Ff5SampleDirectoryEntry> readFf5SampleDirectory(const SpcFile& spc) 
   std::vector<Ff5SampleDirectoryEntry> out;
   const std::uint8_t page = spc.dsp[0x5D];
   const std::uint32_t base = static_cast<std::uint32_t>(page) << 8;
+  // ---- THE WALK GOES TO 42, AND THE CHAINING THAT LOOKED LIKE GARBAGE IS REAL DATA --------------------
+  //
+  // I BOUNDED THIS TO THE RESIDENT EIGHT AND WAS WRONG, AND ff5_decode CAUGHT IT: two of its checks are
+  // "the song's own ten sample slots are found" and "slots 32-41 are present", both verified by an earlier round
+  // and both broken by the bound. REVERTED, and the reasoning I used is recorded here so it is not repeated.
+  //
+  // WHAT MISLED ME. Reading the region gives values that CHAIN -- slot 36's loop is slot 37's start, slot 37's
+  // loop is slot 38's start, and so on -- and I read that as "arbitrary bytes interpreted as pairs". IT IS NOT.
+  // THE SECOND FIELD IS AN ADDRESS, NOT A LOOP OFFSET (docs/44 §2.3 and §6 say so, and this file's own notes
+  // repeat it): a sample's second field points at where its data ENDS, so FOR CONTIGUOUS SAMPLES EACH ONE'S END
+  // IS THE NEXT ONE'S START BY DEFINITION. The chaining is the strongest evidence the parse is CORRECT, not
+  // evidence against it.
+  //
+  // AND THE RESIDENT EIGHT BEHAVE DIFFERENTLY IN A WAY THAT FITS: at $1B00 the eight have loop == start
+  // ($4800/$4800, $4824/$4824, ...), which for an address field means a sample whose end is its own start --
+  // i.e. the resident entries are not the same kind of entry, or are unused placeholders. Either way the two
+  // regions are read the same way and the test says the result is what the rest of the code expects.
   for (int i = 0; i < 42; ++i) {
     const std::uint32_t a = base + 4u * static_cast<std::uint32_t>(i);
     if (a + 4 > kSpcAramSize) break;
