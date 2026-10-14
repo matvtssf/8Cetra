@@ -3709,6 +3709,13 @@ walks every converted song's notes, computes that step for the articulation its 
 | articulations needing a whole-table downshift | 0 |
 | most-pinned song | 120 "The Dragon Spreads it's Wings" -- **206 notes** |
 
+> **SUPERSEDED BY §11.13 — READ THAT BEFORE ACTING ON THE TABLE ABOVE.** The cause was the decoder's ASSUMED
+> octave origin, not the pitch path: the fixtures carry their own value at `dp $3D + 2t`, and reading it takes
+> the corpus from **1,447 notes in 28 songs to 70 notes in 3 songs**, with Victory's top key from 103 to 86 and
+> each of the remaining 70 attributed to the command that put it there (two of the three songs genuinely drive
+> the register past `$3FFF`). The numbers above are the PRE-FIX measurement, kept as the record of what the
+> defect looked like rather than as the current state.
+
 **AND THE CARTRIDGE DOES NOT GO THERE.** `capture_voices.py` on that same song (25 s, 9,779 reads) plus
 `probe_ceiling_rates.py` gives its highest pitch register as **`$326C` = 3.151 x 4096**, with **nothing at or above
 `$3F00`** -- the driver kept every note inside the 14-bit range while our export puts 206 of them above the
@@ -4314,7 +4321,9 @@ leaves the music exactly as the source plays it. `ctest -R 'ff5_|ff4_import|gate
 and the whole suite **70/70**.
 
 **WHAT THE FIX COMMIT MUST SAY, because it is the assertion's anchor:** without it the decoder count returns to
-31 of 67 and the loop-nesting count to 1,089; the gate prints both numbers today and they are the evidence.
+31 of 67 and the loop-nesting count to 1,089. The gate prints the CURRENT numbers on every run — **0 of 67
+refused, 0 stray closes, 0 leaked opens** — and the pre-fix pair is the anchor the assertion was flipped onto,
+not something the gate reports today.
 
 **AND THE TWO READINGS THAT WERE WRONG, RECORDED SO THEY ARE NOT RE-DERIVED.** Two of my own conclusions this
 round were refuted by measurement and are withdrawn rather than left standing:
