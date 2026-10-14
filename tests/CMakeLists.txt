@@ -617,3 +617,24 @@ target_compile_definitions(snes_library_scope PRIVATE
     "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 add_test(NAME snes_library_scope COMMAND snes_library_scope)
 set_tests_properties(snes_library_scope PROPERTIES SKIP_RETURN_CODE 3)
+
+# EVERY CONVERTED FF5 SONG'S ENCODED BYTES, WALKED BY THE DECODER'S OWN TABLE. `ff5_opcode_widths` checks the
+# MODEL against the table the encoder uses, which is why it cannot see a stream the READER cannot walk; this
+# one encodes each song with the export's own encoder and walks the result from the model's `Track::offset`
+# with `opcodeInfo`, failing on the first unknown opcode.
+#
+# ITS HONEST LIMIT, stated in the file and here: it covers the IN-MEMORY half only. The FILE half is why it
+# exists -- 25 of 67 FF5 exports re-walk as `UnknownOpcode: track N: opcode 0xFF` at image `+0x1C0010` while
+# the same songs' in-memory bytes walk clean (docs/44 11.3) -- so a green run here means the encoder is not the
+# cause, NOT that the exports are walkable. The file-level check is the next increment on that defect.
+add_executable(ff5_walkable_export ff5_walkable_export.cpp)
+target_link_libraries(ff5_walkable_export PRIVATE akseq_core)
+target_compile_options(ff5_walkable_export PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_walkable_export PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_walkable_export COMMAND ff5_walkable_export)
+# THE WORKING DIRECTORY IS PART OF THE TEST, and this bit on the first run: the test opens the ROM by a
+# RELATIVE path (`FF5SNES/Final Fantasy V (Japan).sfc`), ctest starts it in the build directory, and the check
+# therefore reported SKIP on a machine that has the ROM. Measured: registering it without this line made it
+# `***Skipped` while `FF5SNES/` was present. Same reason `snes_import_driver` sets it.
+set_tests_properties(ff5_walkable_export PROPERTIES SKIP_RETURN_CODE 3
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

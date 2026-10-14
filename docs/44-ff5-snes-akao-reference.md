@@ -4219,5 +4219,57 @@ the `--output-driver` option and its application, and `ui/shell.h` gained the tw
 (`setOutputDriverForCheck`, `onDriverChange`) plus `rebuildInstrumentModelFromTargetManifest`. They are the
 measurement instrument the user's report could not be checked without.
 
+### 11.3 THE EXPORTED PSF CANNOT BE RE-WALKED FOR 25 OF 67 SONGS (MEASURED; CAUSE NARROWED, NOT YET FOUND)
+
+**The measurement.** `scratch/ff5/ab/walkable_all.ps1` exports every ROM song through the shipped path
+(`--rom ... --snes-song N --replace-bank --export-psf`) and runs `psfinfo --disasm` on each file. The reader
+refuses **25 of 67** with
+
+```
+error: UnknownOpcode: track 1: opcode 0xFF has no established meaning (VGMTrans maps it to EVENT_UNIMPLEMENTED)
+       (at +0x1C0010)
+```
+
+failing tracks are 1, 2, 3, 5, 7 or 8 and the reported address is `+0x1C0010` in 24 of the 25 (song 17 reports
+`+0x1C0006`, opcode `0xFC`). The songs: 12, 13, 15, 17, 18, 19, 21, 23, 27, 29, 30, 33, 34, 35, 37, 39, 40, 41,
+43, 45, 46, 47, 49, 50, 55.
+
+**A FIRST CENSUS WAS WRONG, AND THE WAY IT WAS WRONG IS THE POINT.** The first script ran the app from a Python
+subprocess with no Qt on `PATH`, so every export silently wrote nothing -- and the script counted a missing file
+as "walkable", reporting **"67 walkable, 0 failed"**. `scratch/ff5/ab/probe_export_walkable.py` now records
+`NOT EXPORTED` separately and `walkable_all.ps1` asserts the file exists; an export that wrote no file is a
+failure, not a pass.
+
+**WHAT IS *NOT* THE CAUSE, each ruled out by measurement:**
+
+* **Not an empty track.** `scratch/ff5/ab/probe_empty_tracks.cpp`, all 67 ROM songs: songs with an EMPTY emitted
+  track = **0**. Every track carries at least one event.
+* **Not the in-memory sequence.** `tests/ff5_walkable_export.cpp` (written this round, to be registered by the
+  Lead as a ctest gate) converts all 67 songs, ENCODES each to bytes with the same encoder the export uses, and
+  walks those bytes from the model's own `Track::offset`: **2 checks, 0 failures, 0 songs unwalkable.** The
+  bytes the encoder produces are readable; the bytes the FILE carries are not, so the difference is in the export
+  path rather than in the converter or the encoder.
+* **Not the file's size or the sequence's placement in it.** Decompressing the body
+  (`scratch/ff5/ab/probe_seq_header.py`, `probe_image_bytes.py`): the image is 1,968,128 bytes and the `AKAO`
+  signature is at image **+0x1C0800** in BOTH a working export (song 7) and a failing one (song 19). The track
+  pointer table is at `AKAO + 0x14` -- eight u16 whose values are `0x000E, 0x006A, 0x02E4, 0x0304, 0x035B,
+  0x03A0, 0x03D7, 0x03E7` for song 19, all inside the sequence and matching `psfinfo`'s own track offsets
+  (`track 1 offset +0x24` = `0x14 + 0x10`).
+* **Not the region the reader reports.** Image `+0x1C0000` and `+0x1C0010` are **all zero** in the exported file,
+  while the sequence starts 0x800 bytes later -- so `+0x1C0010`, the address the reader blames, is not where the
+  track data is. The reader is reaching that address through the header, and the dump above is what a
+  case-by-case comparison of the two headers has to start from.
+
+**WHAT REMAINS.** The exported file's sequence bytes and the in-memory encoded bytes disagree; the next
+measurement is a byte-level diff of the two for one failing song (song 19), which needs the PSF body's sequence
+region read out of the image at `AKAO + 0x14` rather than at the image base. The gate
+`tests/ff5_walkable_export.cpp` covers the in-memory half and will not catch this until it reads the file.
+
+**AND ONE FALSE LEAD OF MY OWN, RECORDED BEFORE IT COULD BE QUOTED.** I reported to the Lead that `--disasm`
+behaves differently with and without a track cap, and it does not: song 19 fails all three ways (no cap, cap 40,
+cap 900). What I had done was read `events 712 notes 340 ...` out of the *Tenderness* disassembly and attribute it
+to the *dragon* file in the same round. A per-file check settled it in one command; the lesson is the section's
+own, that a number is only a measurement if it names the file it came from.
+
 
 
