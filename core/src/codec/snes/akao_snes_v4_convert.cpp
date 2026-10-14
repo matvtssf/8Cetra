@@ -125,6 +125,53 @@ std::uint8_t volumeToFf7(std::uint8_t ff6Volume) noexcept { return ff6Volume & 0
 // 7-bit as well.
 std::uint8_t panToFf7(std::uint8_t ff6Pan) noexcept { return ff6Pan & 0x7F; }
 
+// FF6's LFO DEPTH -> FF7's, AND THIS IS A MEASURED ANCHOR RATHER THAN A COPY.
+//
+// WHY THE COPY WAS CATASTROPHIC: FF7's depth operand is a BITFIELD. `player.cpp:1435` reads
+//
+//     centsRange = (raw & 0x80) ? 840.0 : 65.1;
+//     fraction   = (raw & 0x7F) / 128.0;
+//
+// so BIT 7 SELECTS A 13x WIDER RANGE. FF6's depth `255` is `0xFF`, bit 7 set, and copying it emitted
+// 840 * 127/128 = **833 cents peak-to-peak** -- nearly an octave of vibrato. The user heard it as "comically
+// deep", and it is the loudest defect this converter had.
+//
+// MEASURED, from the cartridge's own PITCH registers (`scratch/ff6/D/trace_216_dense.jsonl`, one row per
+// frame, segmented to oscillating held notes so note changes and portamento are excluded): the cartridge's
+// vibrato is **71.5 cents peak-to-peak**, median over 23 oscillating windows.
+//
+// THE ANCHOR, read off the player's own law in the NARROW branch it is calibrated for: depth 10 gives
+// 10.17 cents peak-to-peak (`player.cpp:1430`, calibrated against PeOPS hardware), i.e. **1.017 cents per
+// unit**, so 71.5 cents is **depth 70**. The other branch is a different scale entirely -- 840/128 = 6.56
+// cents per unit -- which is precisely why bit 7 must never be set by accident.
+//
+// WHAT THIS IS NOT: a conversion law. FF6's depth is a DIVISOR in its *rate* law -- a larger depth means a
+// slower AND shallower excursion -- so the mapping is very likely not proportional, and docs/50 section 2.2
+// says the cents-per-depth-unit relation is not established. What is established is one point (FF6 depth
+// 239 -> 71.5 cents) and the shape's DIRECTION. So this anchors at the measured point, scales below it, and
+// COUNTS every clamp so the assumption is visible in the diagnostics rather than silent.
+constexpr int kFf7DepthForMeasuredCartridgeVibrato = 70;
+constexpr int kFf6DepthAtFullScale = 128;  // FF6 depths 191..255 all sit above this, i.e. at the shallow end
+constexpr int kFf7DepthMaxWithoutWideRange = 127;
+
+[[nodiscard]] std::uint8_t ff6DepthToFf7(std::uint8_t ff6Depth, Tally& tally) {
+  int depth = 0;
+  if (ff6Depth >= kFf6DepthAtFullScale) {
+    depth = kFf7DepthForMeasuredCartridgeVibrato;
+    ++tally.counts["an LFO depth at FF6's shallow end mapped to the measured cartridge excursion"];
+  } else {
+    // BELOW THE ANCHOR, SCALE. A smaller FF6 depth is a LARGER excursion by the rate law's divisor, so the
+    // direction is upward from the anchor; it is capped so bit 7 can never be set.
+    depth = kFf7DepthForMeasuredCartridgeVibrato * kFf6DepthAtFullScale / std::max<int>(1, ff6Depth);
+  }
+  if (depth > kFf7DepthMaxWithoutWideRange) {
+    depth = kFf7DepthMaxWithoutWideRange;
+    ++tally.counts["an LFO depth CLAMPED below FF7's 840-cent branch (bit 7)"];
+  }
+  if (depth < 1) depth = 1;
+  return static_cast<std::uint8_t>(depth);
+}
+
 // Emit one FF6 note/rest/tie as one or two FF7 events. `kind` decides what the PARTS mean: a split note
 // is note + TIE, a split rest is rest + rest, a split tie is tie + tie.
 void emitNoteLike(Build& build, int ff6Ticks, Kind kind, int key, Tally& tally) {
@@ -627,7 +674,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           build.pushRaw(0xB4, Category::Control, "Vibrato",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ev.raw[2]});
+          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff6DepthToFf7(ev.raw[2], tally)});
           seq.diagnostics.push_back(
               "vibrato at tick " + std::to_string(ev.tick) + ": FF6 rate " + std::to_string(b) + " = " +
               std::to_string(conv.sourceHz) + " Hz -> FF7 rate " + std::to_string(conv.targetRate) +
@@ -646,7 +693,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
             build.pushRaw(0xB7, Category::Control, "Tremolo",
                           {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                            static_cast<std::uint8_t>(kFf7DefaultVibratoRate), 0});
-            build.pushRaw(0xB8, Category::Control, "TremoloDepth", {depth});
+            build.pushRaw(0xB8, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
             tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
             break;
           }
@@ -654,7 +701,7 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           build.pushRaw(0xB7, Category::Control, "Tremolo",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB8, Category::Control, "TremoloDepth", {depth});
+          build.pushRaw(0xB8, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
           if (conv.clamped) tally.bump("a tremolo rate clamped to the target's range");
           break;
         }
