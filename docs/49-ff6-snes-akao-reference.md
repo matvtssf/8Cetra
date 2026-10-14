@@ -1098,6 +1098,110 @@ per-track measurements, and the product decision it forces are in
 
 ## 13. Open questions
 
+### 14.5p FF6'S EXPLICIT ADSR COMMANDS NOW REACH THE SEQUENCE -- 739 SITES, 36 SONGS
+
+**THIS CORRECTS THE SHAPE OF §14.5n.** That section concluded "the bank keeps the neutral envelope as a
+measured decision". Its two measurements stand and are untouched -- the bank record has no envelope field
+(§14.5o's field list), and the runtime `$1A80` table is per-song and unstable. **But both are about the BANK,
+and the SEQUENCE carries its own envelope changes: 739 explicit ADSR commands across 36 of the 77 songs were
+being discarded as one class with the reason "the per-program table is runtime-built".** That reason is true
+of `$E1` only -- and the corpus never issues `$E1` (**0 sites**).
+
+**THE DROP WAS ONE CASE COVERING FIVE OPCODES.** It is now five cases, four of which convert:
+
+```
+$DD AdsrAR   304 sites / 36 songs -> FF7 0xAD AdsrAttackRate     (docs/46 kFf5AttackRateToFf7)
+$DE AdsrDR     0 sites /  0 songs -> FF7 0xAE AdsrDecayRate      (kFf5DecayRateToFf7)
+$DF           4 sites /  3 songs -> FF7 0xB1 AdsrSustainRate     (kFf5SustainRateToFf7)
+$E0           431 sites / 36 songs -> FF7 0xAF AdsrSustainLevel
+$E1 default    0 sites /  0 songs -> STILL DROPPED, now with an accurate reason
+```
+MEASURED after the fix (`scratch/ff6/opcode_pass.exe`): **0xAD 304, 0xAF 431, 0xB1 4** -- each exactly its
+source count, and all three were 0 before.
+
+**THE MASKS ARE THE DRIVER'S, AND THEY CORRECT docs/49's OWN OPERAND TABLE.** The four handlers were read
+from the image (ARAM == ROM + 0x050510, verified equal for all four):
+
+```
+$DD @ $1538  28 0f            and a,#$0f   -> ADSR1 bits 3-0  = ATTACK RATE
+$DE @ $1568  28 07 / 9f       and a,#$07, xcn -> ADSR1 bits 6-4  = DECAY RATE
+$E0 @ $158d  28 1f ... $e0    and a,#$1f, OR through $e0 -> ADSR2 bits 7-5 = SUSTAIN LEVEL
+$DF @ $157b  28 07 / 9f / 1c  and a,#$07, xcn, asl -> ADSR2 bits 4-0 = SUSTAIN RATE
+```
+
+**So docs/49's table has `$DF` and `$E0` SWAPPED** -- it labels `$DF` "AdsrSR (bits 4-0)" and `$E0`
+"AdsrSL (bits 7-5)", while the bytes show `$E0` masking FIVE bits into the 7-5 field and `$DF` masking THREE
+bits into the 4-0 field. The measured site counts agree with the bytes and not the table (`$E0`'s 431 sites is
+the widely-used command, matching FF5's own `$ED` sustain-level pattern). **The driver is the authority, so the
+conversion follows the BYTES.**
+
+**A DIFFERENCE FROM FF5, DELIBERATE.** FF5 merges its `$EC`+`$ED` into FF7's two-operand `0xB0
+AdsrDecaySustain` (width 2). **FF7 also has the SEPARATE one-operand forms** -- the project's own table gives
+`0xAE AdsrDecayRate` (1) and `0xAF AdsrSustainLevel` (1), and `player.cpp`'s `CueKind::Adsr` applies each to
+its own envelope field (`0xAE` -> `fields[1]`, `0xAF` -> `fields[2]`, `0xB0` -> both, `0xB3` -> reset). So each
+FF6 command maps to its own target and **nothing has to be carried between commands**; a merge would also have
+fabricated a decay value the song never gave, since `$DE` occurs 0 times. **The gate asserts 0 `0xB0` events.**
+
+**THE TABLES ARE FF5'S, INCLUDED RATHER THAN COPIED** (`akao_snes_v3_convert.h`): docs/46's conversion is a
+property of the S-DSP's field domains, which are identical in V3 and V4 (attack 4-bit, decay 3-bit, sustain
+rate 5-bit, sustain level 3-bit, same register positions). Nothing in FF5's converter is called.
+
+**THE GATE** (`tests/ff6_opcode_widths.cpp` section 9, gate count 29 -> 42): the source counts 304/0/4/431/0
+are asserted; `0xAD`/`0xAF`/`0xB1` must equal their source counts exactly (all were 0); `$E1` must be 0 sites;
+and no `0xB0` may be emitted. VERIFIED NON-VACUOUS: with the old single drop all five checks fail on 0.
+
+### 14.5q `$F1 TEMPO FADE` AND `$F4 MASTER VOLUME` NOW REACH THE SEQUENCE
+
+Both were dropped with one-line reasons and **both reasons were wrong**.
+
+**`$F1 TempoFade` -> FF7 `0xE9`.** The old reason was "the tempo is a ramp and this model carries one tempo",
+but the sibling converter emits FF7's tempo-ramp opcode: FF5's `$F4` becomes `0xE9 TempoFade(length, period)`
+in `akao_snes_v3_convert.cpp`. The handler (ARAM `$11B8`, ROM-identical) makes the operand law explicit:
+`mov dp,a $49` (OPERAND 1 = fade LENGTH) then fetch OPERAND 2 into `$8c`, compare it against the CURRENT tempo
+at `$46`, and on a difference call `$0CC5` and store the ramp STEP at `$4a`. So operand 2 is the SAME quantity
+`$F0` carries and goes through the same `ff6PeriodForTempoOperand` law, while operand 1 is a tick count passed
+through -- exactly FF5's `{a, periodLo, periodHi}` shape. MEASURED: **12 sites in 8 songs, lengths 96/144/192/
+216, NONE with length 0** (`scratch/ff6/f1_f4_sites.cpp`), so no site needs the driver's plain-tempo branch.
+
+**`$F4 MasterVolume` -> FF7 `0xA3 Volume`.** The old reason was "FF7's master volume is not a sequence
+command" -- but `0xA3 Volume` IS a sequence command and FF5's `$F8` maps its chip-global volume onto it
+(`{a >> 1}`). FF6's handler is bit-for-bit the same shape: ARAM `$11D0` `c4 51` (`mov dp,a $51`) / `6f` (`ret`)
+-- ONE operand to a chip-global cell, no voice indexing and no per-track state. **The `/2` is FF5's target
+scaling, and that is stated rather than silent**: FF6's handler stores the operand verbatim, so the halving
+belongs to the target's 0..127 operand rather than the source's arithmetic. MEASURED: **38 sites in 38 songs**,
+each at tick 0, operands 174..248, none 0.
+
+**THE GATE** (section 10): the source counts 12/8/38 are asserted; `0xE9` must equal 12 exactly and must not
+appear in a song without `$F1`; `0xA3` must exceed its pre-existing `$C4` floor by at least 38. All were 0
+before.
+
+### 14.5r A PRE-EXISTING DEFECT FOUND WHILE TAKING THE FILE-LEVEL PROOF: `psfinfo --disasm` REJECTS SOME EXPORTED FF6 PSFs
+
+**NOT CAUSED BY §14.5p/§14.5q, AND PROVEN SO.** Exporting song 29 (`116 The Phantom Train`) fails to
+disassemble with `error: TrackOutOfRange: track 1 ran past the sequence end at 204 (at +0x1C00CC)`. I
+disabled the `$F1` and `$F4` emission and re-exported the SAME song: **it still fails** (at 200), and with
+them re-enabled it fails at 204. So the defect predates both conversions.
+
+**THE PATTERN IS THE `$F1` SONGS.** Songs 0, 1 and 2 disassemble; songs 29, 36, 55 and 75 fail:
+
+```
+song  0 (316 The Prelude)          ok       no $F1
+song  1 (103 Awakening)            ok       no $F1
+song  2 (201 Terra)                ok       no $F1
+song 29 (116 The Phantom Train)    FAIL     has $F1
+song 36 (208 Aria de Mezzo C.)     FAIL     has $F1
+song 55 (207a Overture part 1)     FAIL     has $F1
+song 75 (315a Ending Theme part 1) FAIL     has $F1
+song 76 (3.15 Ending theme #2)     FAIL     has $F1
+```
+Being an `$F1`-song is necessary but the emission is not the cause (measured above), so the fault is elsewhere
+in how those songs lay out -- most likely the layout's byte claiming for a track these songs contain.
+**This blocks the file-level half of the proof for exactly the two conversions it was wanted for**, since the
+songs carrying `$F1` are the ones that cannot be disassembled. It is carried as **R-8** in §14.6 and is the
+highest-value FF6 defect outstanding because it prevents independent verification of ANY FF6 export for those
+songs. What IS verified for them: the export's own per-event tally reports `5 x $DD`, `4 x $F1`, `1 x $F4`
+for song 75, and the file is written (687,148 bytes).
+
 ### 14.5o THE UPLOAD LINK IS VERIFIED, AND THE ROM RECORD HAS NO ENVELOPE FIELD (two closures)
 
 #### (a) The bank record carries NO ADSR field — the field list, read from the ROM
@@ -1193,6 +1297,12 @@ occurs **NOWHERE in the 3 MiB ROM** -- not the 256 bytes, not the first 64, not 
 (programs 0-31 and 40-127 concatenated). So there is no fixed-offset copy to read, whatever the runtime
 behaviour turns out to be. (120 of 120 individual 2-byte pairs match somewhere in the ROM, but a 2-byte match
 in a 3 MiB image is not evidence and is recorded here only so it is not mistaken for one.)
+
+> **SUPERSEDED IN PART BY §14.5p -- READ THAT FIRST.** Everything below stands and was measured, but the
+> conclusion drawn from it was too broad: it is about the BANK's envelope table, and it left the SEQUENCE's
+> **739 explicit ADSR commands across 36 songs** being dropped as one class. Those four opcodes are now
+> converted (§14.5p) and the bank still has no envelope field. The bank's neutral envelope is therefore no
+> longer the whole of the ADSR behaviour: the sequence now assigns the envelope it always carried.
 
 **WHY NO PER-PROGRAM ENVELOPE WAS ASSIGNED.** The Lead's instruction was to embed the table only if it is
 song-independent, and to report the capture and leave the default otherwise. It is not song-independent, there

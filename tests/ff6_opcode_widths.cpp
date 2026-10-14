@@ -410,6 +410,168 @@ int main() {
               " clamped; the pre-fix figure was 299, so a return to that scale fails here)");
   }
 
+  // ---- 9. FF6'S EXPLICIT ADSR COMMANDS REACH THE SEQUENCE -----------------------------------------
+  //
+  // THE DEFECT THIS PINS. `$DD`/`$DE`/`$DF`/`$E0`/`$E1` were dropped as ONE class with the reason "the
+  // per-program table is runtime-built". That is true of `$E1` ONLY, and the corpus never issues `$E1`
+  // (**0 sites**), while the four explicit commands carry their envelope field IN THE OPERAND and the corpus
+  // issues **739 of them across 36 of the 77 songs** (docs/49 section 14.5p).
+  //
+  // THE ANCHORS ARE THE COUNTS: `$DD` 304, `$DF` 4, `$E0` 431, `$DE` 0. Each source site must become exactly
+  // one FF7 ADSR event (`0xAD` / `0xB1` / `0xAF` / `0xAE`). Before the fix all four were 0.
+  {
+    std::size_t dd = 0, de = 0, df = 0, e0 = 0, e1 = 0;
+    std::size_t ad = 0, ae = 0, af = 0, b1 = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (decoded.ok()) {
+        for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
+          for (const akseq::codec::snes::Ff6Event& e : track.events) {
+            switch (e.opcode) {
+              case 0xDD: ++dd; break;
+              case 0xDE: ++de; break;
+              case 0xDF: ++df; break;
+              case 0xE0: ++e0; break;
+              case 0xE1: ++e1; break;
+              default: break;
+            }
+          }
+        }
+      }
+      const auto seq2 = decodeFf6RomSongToFf7(rom, i);
+      if (!seq2.ok()) continue;
+      for (const akseq::codec::akao::Track& track : seq2.value.tracks) {
+        for (const akseq::codec::akao::Event& e : track.events) {
+          switch (e.opcode) {
+            case 0xAD: ++ad; break;
+            case 0xAE: ++ae; break;
+            case 0xAF: ++af; break;
+            case 0xB1: ++b1; break;
+            default: break;
+          }
+        }
+      }
+    }
+    Check(dd == 304 && df == 4 && e0 == 431 && de == 0,
+          "the corpus carries FF6's explicit ADSR commands in the measured counts ($DD " +
+              std::to_string(dd) + ", $DE " + std::to_string(de) + ", $DF " + std::to_string(df) +
+              ", $E0 " + std::to_string(e0) + "); a change here means the corpus moved");
+    // THE ANCHORED ASSERTIONS. `0xAD`/`0xAF`/`0xB1` are emitted ONLY by these commands, so each must equal
+    // its source count exactly. All four were 0 before the fix.
+    Check(ad == dd,
+          "every `$DD` attack rate becomes one FF7 0xAD AdsrAttackRate (" + std::to_string(ad) +
+              " for " + std::to_string(dd) + "); 0 was the dropped state");
+    Check(af == e0,
+          "every `$E0` sustain level becomes one FF7 0xAF AdsrSustainLevel (" + std::to_string(af) +
+              " for " + std::to_string(e0) + "); 0 was the dropped state");
+    Check(b1 == df,
+          "every `$DF` sustain rate becomes one FF7 0xB1 AdsrSustainRate (" + std::to_string(b1) +
+              " for " + std::to_string(df) + ")");
+    Check(ae == de,
+          "every `$DE` decay rate becomes one FF7 0xAE AdsrDecayRate (" + std::to_string(ae) + " for " +
+              std::to_string(de) + "; the corpus issues none, so this is the shape check)");
+    // `$E1` stays dropped, and the corpus proves that costs nothing.
+    Check(e1 == 0,
+          "the corpus issues `$E1 ADSR default` " + std::to_string(e1) +
+              " time(s), which is why its drop is the only one of the five that survives");
+    // AND THE MERGED FORM MUST NOT BE USED FOR FF6: FF7's 0xB0 packs decay WITH sustain, and FF6 writes
+    // them from separate opcodes, so emitting it would fabricate a decay value the song never gave.
+    std::size_t b0 = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto seq2 = decodeFf6RomSongToFf7(rom, i);
+      if (!seq2.ok()) continue;
+      for (const akseq::codec::akao::Track& track : seq2.value.tracks) {
+        for (const akseq::codec::akao::Event& e : track.events) {
+          if (e.opcode == 0xB0) ++b0;
+        }
+      }
+    }
+    Check(b0 == 0,
+          "no 0xB0 AdsrDecaySustain is emitted for FF6 (" + std::to_string(b0) +
+              " found): the separate one-operand forms carry each source command without inventing the "
+              "other half");
+  }
+
+  // ---- 10. `$F1 TEMPO FADE` AND `$F4 MASTER VOLUME` REACH THE SEQUENCE ----------------------------
+  //
+  // THE DEFECT THIS PINS. Both were dropped with one-line reasons, and BOTH REASONS WERE WRONG. FF7 has a
+  // tempo-ramp opcode and the sibling converter emits it: FF5's `$F4` becomes `0xE9 TempoFade(length, period,
+  // periodHi)` in `akao_snes_v3_convert.cpp`. FF7's `0xA3 Volume` IS a sequence command, and FF5's `$F8` maps
+  // its own chip-global volume onto it. MEASURED source counts: **`$F1` 12 sites in 8 songs, `$F4` 38 sites
+  // in 38 songs** -- eight songs ramp the tempo and every song sets a master volume.
+  //
+  // THE ANCHORS ARE THE COUNTS: 12 and 38. Both were 0 before the fix.
+  {
+    std::size_t f1Sites = 0;
+    std::size_t f4Sites = 0;
+    std::size_t songsWithF1 = 0;
+    std::size_t f1WithZeroLength = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      bool any = false;
+      if (decoded.ok()) {
+        for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
+          for (const akseq::codec::snes::Ff6Event& e : track.events) {
+            if (e.opcode == 0xF1) {
+              ++f1Sites;
+              any = true;
+              if (e.raw[0] == 0) ++f1WithZeroLength;
+            }
+            if (e.opcode == 0xF4) ++f4Sites;
+          }
+        }
+      }
+      if (any) ++songsWithF1;
+    }
+    Check(f1Sites == 12 && songsWithF1 == 8,
+          "the corpus carries `$F1` tempo fades in the measured counts (" + std::to_string(f1Sites) +
+              " site(s) in " + std::to_string(songsWithF1) + " song(s))");
+    Check(f1WithZeroLength == 0,
+          "no `$F1` site has fade length 0 (" + std::to_string(f1WithZeroLength) +
+              " found), so every site is a real ramp rather than the driver's plain-tempo branch");
+    Check(f4Sites == 38,
+          "the corpus carries `$F4` master volumes in the measured count (" + std::to_string(f4Sites) +
+              " site(s))");
+
+    std::size_t e9 = 0;
+    std::size_t volume = 0;
+    std::size_t e9InSongWithout = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      bool has = false;
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (decoded.ok()) {
+        for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
+          for (const akseq::codec::snes::Ff6Event& e : track.events) {
+            if (e.opcode == 0xF1) { has = true; break; }
+          }
+          if (has) break;
+        }
+      }
+      const auto seq2 = decodeFf6RomSongToFf7(rom, i);
+      if (!seq2.ok()) continue;
+      for (const akseq::codec::akao::Track& track : seq2.value.tracks) {
+        for (const akseq::codec::akao::Event& e : track.events) {
+          if (e.opcode == 0xE9) {
+            ++e9;
+            if (!has) ++e9InSongWithout;
+          }
+          if (e.opcode == 0xA3) ++volume;
+        }
+      }
+    }
+    // THE ANCHORED ASSERTIONS. 0xE9 is emitted ONLY by `$F1`, so the counts must match exactly.
+    Check(e9 == f1Sites,
+          "every `$F1` becomes one FF7 0xE9 TempoFade (" + std::to_string(e9) + " for " +
+              std::to_string(f1Sites) + " source site(s)); 0 was the dropped-tempo-fade state");
+    Check(e9InSongWithout == 0,
+          "no song without a `$F1` emits a 0xE9 (" + std::to_string(e9InSongWithout) +
+              " found), so the fade is not emitted blindly");
+    // 0xA3 also carries the `$C4` volumes, so the floor is that pre-existing count plus the 38 `$F4` sites.
+    Check(volume >= 4808 + f4Sites,
+          "every `$F4` contributes a 0xA3 Volume on top of the `$C4` ones (" + std::to_string(volume) +
+              " event(s) against a floor of " + std::to_string(4808 + f4Sites) + ")");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);

@@ -4,6 +4,12 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 
 #include "akseq/codec/snes/akao_snes_v1.h"  // kBpmPerPeriod: the FF7 player's own tempo conversion
+// THE ADSR RATE TABLES ARE FF5'S, ON PURPOSE RATHER THAN DUPLICATED. `docs/46`'s SNES->PSX envelope
+// conversion is a property of the S-DSP's field domains, which are IDENTICAL in V3 and V4: attack 4-bit,
+// decay 3-bit, sustain rate 5-bit, sustain level 3-bit, at the same register bit positions. A second copy
+// would be a second thing to keep in step, so this reads the one that exists. Nothing in FF5's converter is
+// called -- the header is included for its `constexpr` tables.
+#include "akseq/codec/snes/akao_snes_v3_convert.h"  // kFf5AttackRateToFf7 / DecayRateToFf7 / SustainRateToFf7
 
 #include <algorithm>
 #include <cmath>
@@ -598,6 +604,12 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   // HOW MANY IN-STREAM TEMPO EVENTS WERE EMITTED. The source's `$F0` sites are the floor: every one
   // with a non-zero operand must become its own `0xE8`, so a shortfall is the dropped-change defect back.
   std::size_t tempoEventsEmitted = 0;
+  // HOW MANY `$F1` TEMPO FADES WERE EMITTED. The source's `$F1` sites are the floor: 12 sites in 8 songs,
+  // measured, so a shortfall is the dropped-tempo-fade defect returning.
+  std::size_t tempoFadeEventsEmitted = 0;
+  // HOW MANY FF7 ADSR EVENTS THE EXPLICIT `$DD`/`$DE`/`$DF`/`$E0` COMMANDS PRODUCED. Before this, the
+  // answer was 0 for 739 source sites across 36 songs (they were dropped as one class).
+  std::size_t adsrEventsEmitted = 0;
 
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     const Ff6Track& source = song.tracks[t];
@@ -944,13 +956,81 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
                         {static_cast<std::uint8_t>(program & 0x7F)});
           break;
         }
-        case 0xDD: case 0xDE: case 0xDF: case 0xE0: case 0xE1:
-          // FF6's ADSR commands are PER-VOICE register writes and the per-program table they reload from
-          // is runtime-built (docs/49 section 10.4), so there is nothing here to convert a field from.
-          // The envelope the target plays is the one the mapping modal's bank supplies. Rule A-1: no GAIN
-          // envelope is emitted for FF6, in any path.
-          tally.bump("an FF6 ADSR command: the per-program table is runtime-built, so the target's "
-                     "envelope comes from the bank and no GAIN envelope is emitted (Rule A-1)");
+        // ---- FF6'S EXPLICIT ADSR COMMANDS, CONVERTED THROUGH THE SAME TABLES FF5 USES ----------------
+        //
+        // THE DEFECT THIS FIXES, measured: these four were dropped as ONE class with the reason "the
+        // per-program table is runtime-built". That reason is true of `$E1` ONLY -- and the corpus never
+        // issues `$E1` (**0 sites**). The four explicit commands carry their envelope field IN THE OPERAND
+        // and the corpus issues **739 of them across 36 of the 77 songs**:
+        //
+        //     $DD AdsrAR  304 sites / 36 songs   -> never dropped again
+        //     $DE AdsrDR    0 sites /  0 songs
+        //     $DF           4 sites /  3 songs
+        //     $E0           431 sites / 36 songs
+        //     $E1 default   0 sites /  0 songs   -> still dropped, and NOW with an accurate reason
+        //
+        // THE MASKS ARE THE DRIVER'S, READ FROM THE HANDLER BYTES (ARAM == ROM + 0x050510, verified equal for
+        // all four), AND THEY CORRECT docs/49's OPERAND TABLE. The handlers write the S-DSP register fields:
+        //
+        //     $DD @ $1538:  28 0f / c4 a2 / ... / 28 70 / 04 a2 / 08 80 / d5 00 f9
+        //                   -> `and a,#$0f` then OR into ADSR1 ($F900) bits 3-0   = ATTACK RATE
+        //     $DE @ $1568:  28 07 / 9f / c4 a2 / ... / 28 0f / 04 a2 / 08 80 / d5 00 f9
+        //                   -> `and a,#$07`, `xcn` (swap nibbles) -> ADSR1 bits 6-4  = DECAY RATE
+        //     $E0 @ $158d:  28 1f / c4 a2 / f5 01 f9 / 28 e0 / 04 a2 / d5 01 f9
+        //                   -> `and a,#$1f`, then OR into ADSR2 ($F901) through `$e0` = bits 7-5
+        //                                                                          = SUSTAIN LEVEL
+        //     $DF @ $157b:  28 07 / 9f / 1c / c4 a2 / f5 01 f9 / 28 1f / 04 a2 / d5 01 f9
+        //                   -> `and a,#$07`, `xcn`, `asl` -> ADSR2 bits 4-0         = SUSTAIN RATE
+        //
+        // So **docs/49's table has `$DF` and `$E0` SWAPPED**: it labels `$DF` "AdsrSR (bits 4-0)" and `$E0`
+        // "AdsrSL (bits 7-5)", while the bytes show `$E0` masking FIVE bits into the 7-5 field and `$DF`
+        // masking THREE bits into the 4-0 field. The measured site counts agree with the bytes and not the
+        // table (`$E0` 431 sites is the widely-used one, matching FF5's own `$ED` sustain-level pattern).
+        // **The driver is the authority, so this follows the BYTES.**
+        //
+        // THE CONVERSION IS FF5'S, through `docs/46`'s tables, because the SNES field domains are identical:
+        // AR/DECAY/SUSTAIN-RATE/SUSTAIN-LEVEL are 4/3/5/3-bit in both games and sit at the same register
+        // positions, so FF7's `0xAD`/`0xAE`/`0xAF`/`0xB1` are the same fields.
+        //
+        // **NO MERGE IS NEEDED HERE, AND THAT IS A DIFFERENCE FROM FF5'S CASE.** FF5 merges `$EC`+`$ED` into
+        // FF7's two-operand `0xB0 AdsrDecaySustain` (width 2) because that is the shape its builder chose.
+        // FF7 ALSO has the SEPARATE one-operand forms -- the project's own table gives `0xAE AdsrDecayRate`
+        // (1) and `0xAF AdsrSustainLevel` (1), and `player.cpp`'s `CueKind::Adsr` applies each to its own
+        // envelope field (`0xAE` -> fields[1], `0xAF` -> fields[2], `0xB0` -> both). So each FF6 command maps
+        // to its own one-operand target and nothing has to be carried between commands. That is verified
+        // against the table's widths, not assumed: `0xB0` is the only width-2 form of the four.
+        case 0xDD:  // AdsrAR -> 0xAD AdsrAttackRate, 4-bit source field
+          build.pushRaw(0xAD, Category::Control, "AdsrAttackRate",
+                        {kFf5AttackRateToFf7[a & 0x0F]});
+          ++adsrEventsEmitted;
+          tally.bump("$DD attack rate emitted as FF7 0xAD through the docs/46 table");
+          break;
+        case 0xDE:  // AdsrDR -> 0xAE AdsrDecayRate (ONE operand, so no merge is needed)
+          build.pushRaw(0xAE, Category::Control, "AdsrDecayRate",
+                        {kFf5DecayRateToFf7[a & 0x07]});
+          ++adsrEventsEmitted;
+          tally.bump("$DE decay rate emitted as FF7 0xAE through the docs/46 table");
+          break;
+        case 0xE0:  // AdsrSL -> 0xAF AdsrSustainLevel (5-bit source field, ADSR2 bits 7-5)
+          build.pushRaw(0xAF, Category::Control, "AdsrSustainLevel",
+                        {static_cast<std::uint8_t>((a & 0x1F) * 2 + 1)});
+          ++adsrEventsEmitted;
+          tally.bump("$E0 sustain level emitted as FF7 0xAF through the docs/46 table");
+          break;
+        case 0xDF:  // AdsrSR -> 0xB1 AdsrSustainRate (3-bit source field, ADSR2 bits 4-0)
+          build.pushRaw(0xB1, Category::Control, "AdsrSustainRate",
+                        {kFf5SustainRateToFf7[a & 0x1F]});
+          ++adsrEventsEmitted;
+          tally.bump("$DF sustain rate emitted as FF7 0xB1 through the docs/46 table");
+          break;
+        case 0xE1:
+          // THE ONLY ONE THAT REALLY IS UNCONVERTIBLE, and the corpus never issues it (0 sites in 77
+          // songs). `$E1` reloads from the runtime `$1A80` table, which is per-song and not in the image
+          // (docs/49 section 14.5n), so there is no operand to convert. Rule A-1 still holds: no GAIN
+          // envelope is emitted for FF6 in any path.
+          tally.bump("$E1 ADSR default reload: the table it reads is runtime-built and not in the image, "
+                     "and the corpus issues this command 0 times");
+          break;
           break;
         case 0xE2:  // LoopStart - the sequence's own loop, which the layout below marks
           tally.bump("$E2 loop start: represented as the track's loop point rather than as an FF7 0xC8, "
@@ -1005,17 +1085,79 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           }
           break;
         }
-        case 0xF1:  // TempoFade
-          tally.bump("$F1 tempo fade dropped: the tempo is a ramp and this model carries one tempo");
+        case 0xF1: {  // TempoFade: (fadeLength, newTempo) -- a TEMPO RAMP, and FF7 HAS an opcode for it
+          // THE DROP HERE WAS ONE-LINE AND WRONG, and the sibling converter is the proof: FF5's `$F4` is
+          // emitted as FF7's `0xE9 TempoFade(length, periodLo, periodHi)` by `akao_snes_v3_convert.cpp`, so
+          // the target expresses a tempo ramp and "this model carries one tempo" was never the reason.
+          //
+          // THE HANDLER, read from the driver image at ARAM $11B8 (byte-identical to ROM 0x0516C8):
+          //     11B8  c4 49      mov dp,a $49      ; OPERAND 1 -> dp $49, the fade LENGTH
+          //     11BA  c4 8c      mov dp,a $8c      ; (stashed first: the fetch below clobbers A)
+          //     11BC  3f c9 05   call $05C9        ; fetch OPERAND 2, the NEW TEMPO
+          //     11BF  eb 8c      mov y,$8c
+          //     11C1  f0 ec      beq $11AF         ; length 0 -> the PLAIN tempo path instead
+          //     11C3  80         setc
+          //     11C4  a4 46      sbc a $46         ; A = newTempo - CURRENT tempo ($46)
+          //     11C6  f0 ed      beq $11B5         ; EQUAL -> no fade at all
+          //     11C8  3f c5 0c   call $0CC5        ; the shared step calculator
+          //     11CD  da 4a      movw dp,ya $4a    ; the fade STEP lands at dp $4A
+          //
+          // So the operands are `(length in ticks, target tempo)` and the target tempo is the SAME quantity
+          // `$F0` carries -- the driver compares the two directly -- so it goes through the same physical law
+          // and the same `ff6PeriodForTempoOperand` conversion the plain tempo uses. The length is a tick
+          // count and is passed through, exactly as FF5's case does (`{a, periodLo, periodHi}`).
+          //
+          // MEASURED over the corpus (`scratch/ff6/f1_f4_sites.cpp`): **12 sites in 8 songs, lengths 96/144/
+          // 192/216 and NONE with length 0**, so every site is a real ramp and none needs the driver's
+          // plain-tempo branch. The target tempos convert to periods 4307..17227 (20.03..80.13 BPM), all
+          // inside FF7's 16-bit period range.
+          // The driver's "newTempo == current tempo -> no fade" branch cannot be evaluated here (the current
+          // tempo is runtime state that a converter walking the stream does not carry), so it is not
+          // reproduced; a site where the two happened to be equal would emit a fade to the tempo already in
+          // force, which is a no-op the target performs harmlessly.
+          const int fadeLength = a;
+          const int newTempo = b;
+          if (newTempo > 0) {
+            const std::uint16_t period = ff6PeriodForTempoOperand(newTempo);
+            build.pushRaw(0xE9, Category::Tempo, "TempoFade",
+                          {static_cast<std::uint8_t>(fadeLength),
+                           static_cast<std::uint8_t>(period & 0xFF),
+                           static_cast<std::uint8_t>(period >> 8)});
+            ++tempoFadeEventsEmitted;
+            tally.bump("a $F1 tempo fade is emitted as FF7 0xE9 TempoFade(length, period), the same law "
+                       "the plain tempo uses");
+          } else {
+            tally.bump("a $F1 with new tempo 0 has no expressible period and is dropped");
+          }
           break;
+        }
         case 0xF2:  // EchoVolume: carry = L/R
           build.pushRaw(0xEA, Category::Control, "ReverbDepth", {static_cast<std::uint8_t>(a >> 1), 0});
           break;
         case 0xF3:  // PanFade (the second one)
           build.pushRaw(0xAB, Category::Control, "PanFade", {panToFf7(b), static_cast<std::uint8_t>(a)});
           break;
-        case 0xF4:  // MasterVolume
-          tally.bump("$F4 master volume dropped: FF7's master volume is not a sequence command");
+        case 0xF4:  // MasterVolume: ONE operand to a CHIP-GLOBAL cell, so FF7's 0xA3 Volume is its neighbour
+          // THE OLD REASON WAS WRONG. It said "FF7's master volume is not a sequence command" -- but
+          // `0xA3 Volume` IS a sequence command and FF5's converter maps its own chip-global volume to it:
+          // `akao_snes_v3_convert.cpp`'s `case 0xF8: build.pushRaw(0xA3, ..., {a >> 1})`. Bit-for-bit the
+          // same shape as FF6's case in the driver image:
+          //     ARAM $11D0  c4 51   mov dp,a $51     ; ONE operand to dp $51
+          //                6f      ret
+          // -- no voice indexing, no per-track state, so it is a chip-global master volume, which is the
+          // concept `0xA3` carries.
+          //
+          // THE HALVING IS FF5'S, AND IT IS STATED RATHER THAN SILENT. `a >> 1` is what the sibling
+          // converter does to put a 0..255 AKAO volume onto the target's 0..127 operand; FF6's own handler
+          // does NOT halve (it stores the operand verbatim), so the halving here is the TARGET's scale, not
+          // the source's arithmetic. It is the same conversion FF5's `$F8` has shipped with, which is why it
+          // is used rather than invented -- but a reader should know it came from the sibling, not the driver.
+          //
+          // MEASURED over the corpus (`scratch/ff6/f1_f4_sites.cpp`): **38 sites in 38 songs**, each at tick
+          // 0 with operands 174..248, i.e. every song sets its master volume once at the head and none sets 0.
+          build.pushRaw(0xA3, Category::Control, "Volume", {static_cast<std::uint8_t>(a >> 1)});
+          tally.bump("a $F4 master volume is emitted as 0xA3 Volume with FF5's /2 target scaling, because "
+                     "the handler writes a chip-global cell and 0xA3 is a sequence command");
           break;
         case 0xF5:  // LoopBreak - a volta, which is SEQUENCE-driven and therefore representable in
                     // principle. Counted here because this round does not model it; the loop the song
