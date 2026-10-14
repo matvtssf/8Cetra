@@ -5942,10 +5942,20 @@ std::vector<std::string> MainWindow::mmlSpanReport() const {
     out.push_back(buf);
   }
 
-  // THE ACTUAL INVARIANT: a track's spans must TILE its timeline, so at any tick at most ONE span per
-  // track contains it. A histogram of counts cannot show an overlap, and an overlap would make "which
-  // token is under the playhead" ambiguous rather than wrong-looking — the kind of defect that survives.
-  // Checked by sorting each track's spans and looking for one that starts before the previous ended.
+  // THE INVARIANT THIS CAN ACTUALLY ASSERT, and the previous version asserted one the model never promised.
+  //
+  // It counted ANY `start < previous end` as an overlap and failed the check on 1,143 of them in *101 The
+  // Prelude*. That number is `mml.h`'s OWN documented measurement: a token's range runs to the next token
+  // whose tick is STRICTLY LATER, so "several tokens that share a tick have the SAME range and deliberately
+  // overlap" — a track opens with `o4` and its first note both at tick 0, and a `%x` or a `p` sits at the
+  // same tick as the note it colours. The header says so in as many words, with 1,143 for this exact song
+  // and 3,486 for *417 World Crisis*, i.e. the check was failing on the normal case.
+  //
+  // What the model DOES guarantee, and what is checked here instead:
+  //   * a group of simultaneous tokens shares ONE range, so two spans may overlap only when their ranges are
+  //     IDENTICAL — an overlap with different ranges is a real tiling defect and is counted as `overlaps`;
+  //   * consecutive ranges are contiguous, so a tick with no token is a `gaps` defect;
+  //   * every track's last span ends at the track's own `endTick`, so the union covers the song.
   std::vector<std::vector<akseq::mml::MmlTokenSpan>> byTrack(seq_.tracks.size());
   for (const auto& s : spans) {
     if (s.track >= 0 && s.track < static_cast<int>(seq_.tracks.size())) {
@@ -5954,19 +5964,40 @@ std::vector<std::string> MainWindow::mmlSpanReport() const {
   }
   int overlaps = 0;
   int gaps = 0;
-  for (auto& v : byTrack) {
+  int simultaneous = 0;
+  int shortOfEnd = 0;
+  for (std::size_t t = 0; t < byTrack.size(); ++t) {
+    auto& v = byTrack[t];
     std::sort(v.begin(), v.end(),
               [](const akseq::mml::MmlTokenSpan& a, const akseq::mml::MmlTokenSpan& b) {
                 return a.startTick < b.startTick;
               });
     for (std::size_t i = 1; i < v.size(); ++i) {
-      if (v[i].startTick < v[i - 1].endTick) ++overlaps;
+      if (v[i].startTick < v[i - 1].endTick) {
+        const bool sameRange = v[i].startTick == v[i - 1].startTick && v[i].endTick == v[i - 1].endTick;
+        if (sameRange) {
+          ++simultaneous;
+        } else {
+          ++overlaps;
+        }
+      }
       if (v[i].startTick > v[i - 1].endTick) ++gaps;
     }
+    // THE MAXIMUM end, not the last span's: spans are sorted by START, and a group of simultaneous tokens
+    // shares one range, so `v.back()` is an arbitrary member of the last group and can carry a shorter range
+    // than one beside it. Measured: comparing `v.back()` reported all 13 tracks short of their endTick, which
+    // is the check's own bug -- the same class the overlap rule above was wrong about.
+    std::int32_t maxEndTick = 0;
+    for (const auto& s : v) maxEndTick = std::max(maxEndTick, s.endTick);
+    if (!v.empty() && maxEndTick < seq_.tracks[t].endTick) ++shortOfEnd;
   }
-  std::snprintf(buf, sizeof(buf), "mml span tiling: overlaps=%d gaps=%d %s", overlaps, gaps,
-                overlaps == 0 ? "PASS: at most one span per track at any tick"
-                              : "FAIL: spans overlap within a track");
+  std::snprintf(buf, sizeof(buf),
+                "mml span tiling: overlaps=%d gaps=%d simultaneous=%d shortOfEndTick=%d %s", overlaps, gaps,
+                simultaneous, shortOfEnd,
+                (overlaps == 0 && gaps == 0 && shortOfEnd == 0)
+                    ? "PASS: simultaneous tokens share one range, ranges are contiguous, every track is "
+                      "covered to its endTick"
+                    : "FAIL: a track's spans do not tile its timeline under the model's own rule");
   out.push_back(buf);
   return out;
 }
