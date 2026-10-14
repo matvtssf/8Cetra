@@ -3250,6 +3250,11 @@ each resident now encodes END|REPEAT (`$03`) on its last block with LOOP-START (
 check fired on a correct bank. It is replaced by the invariant that actually separates the encodings: every
 articulation's own extent is a whole number of 16-byte blocks.
 
+**AND IT REACHES THE FILE THE USER RUNS.** `dist\8Cetra\8Cetra.exe` (the packaged binary, not the build tree)
+exported `--rom ... --snes-song 6 --replace-bank` and its bank reads 10 looped / 4 one-shot, with records 0-2
+looping at `spuStart + 0x20` over 2080-byte samples. The same command against the pre-fix binary gave 7 looped /
+7 one-shot with records 0-2 reading `spuLoop == spuStart` and 48-byte samples.
+
 ### 9.4 Sequences: what is verified, and the oracle that is NOT one
 
 The loop-point fix (d4aff18) is verified by note count and by every track ending at tick 3840. This round added
