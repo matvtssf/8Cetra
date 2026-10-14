@@ -2426,6 +2426,46 @@ position and not after a semantic, because a semantic was proposed and disproved
 songs differ, Awakening's eight are interior, Fanatics' split one interior and two NULLs. **The meaning of the
 second set is an open question for a future round; nothing may use it as a loop point until it is named.**
 
+### 14.5at THE PER-PROGRAM ENVELOPE **CANNOT BE BAKED** FROM ANY ARTIFACT ON DISK — THE LIVE VALUES WERE NEVER SAVED
+
+**The instruction was to bake the per-program envelope from the live capture `scratch/ff6/D/aram_216_calib.bin`
+(§14.5n's "103 distinct (ADSR1,ADSR2) pairs across 128 programs"). MEASURED, that file does not contain them.**
+
+**What `$1A80` actually holds in every ARAM capture on disk** (read as 128 `(ADSR1,ADSR2)` pairs, since the
+driver's key-on path is `$1A80+y` with `y = 2 x program`, so index == PROGRAM):
+```
+scratch/ff6/D/aram_120.bin        16 distinct   88 of 128 are FF FF
+scratch/ff6/D/aram_216.bin        17 distinct   88 of 128 are FF FF
+scratch/ff6/D/aram_216_calib.bin  17 distinct   88 of 128 are FF FF
+                                  first 16 pairs: FF E0 x16, then FF FF ...
+```
+`FF E0` is the ROM CONSTANT (found at ROM `0x05203A`, section 14.5am) and `FF FF` is unwritten RAM. **So all
+three captures hold the UN-PATCHED table — they were taken before the game CPU wrote it.** The eight live values
+recorded earlier (`AE D4, 14 A3, 49 37, A5 F3, EB 5A, B6 19, AA 8C, DC 55`) are `FF FF` in this file.
+
+**AND THE 103 VALUES ARE NOT ON DISK IN ANY FORM.** A workspace-wide search for the recorded four-value run
+`AE D4 14 A3` finds **NO hits**. Every `AE D4` occurrence is a single coincidental byte pair at ARAM `$30C1`,
+identical in all 166 `.spc` fixtures and in all three `.bin` captures -- sample data, not a table. The
+`distinct 128` results from `.psf` files are meaningless: those are our own EXPORTS, read as if raw ARAM.
+
+**SO BAKING FROM THIS FILE WOULD BAKE 17 DISTINCT PAIRS OF WHICH 88 ARE `FF FF`** — the un-patched constant
+wearing a per-program table's clothes. That is the failure mode sections 14.5ae/14.5am already cost us, and it is
+refused here rather than discovered later.
+
+**CAN THE VALUES BE TIED TO PROGRAM NUMBERS? YES, STRUCTURALLY** — `$1A80+y` with `y = 2 x program` makes the
+index the program number directly, so a populated capture needs no further join. **The blocker is purely that no
+populated capture exists on disk.** What would supply one:
+1. **a fresh live read of ARAM `$1A80` (and `$1A00`) from a RUNNING FF6, after the game has patched it** -- the
+   Mesen MCP with `memory_type=21` (ARAM), while a song is playing, which is how the original 103-distinct
+   measurement was made and is the only source that has ever produced populated values;
+2. and the same read repeated for a second song, to show whether the table is per-song or global -- the question
+   section 14.5ae left open.
+
+**UNTIL THEN THE BANK KEEPS ITS FLAT DEFAULT, AND THAT IS STILL A REAL DEFECT**: measured, **0 of 8 tracks of
+`107 Edgar and Sabin` receive an envelope from the sequence and 41 of 77 songs issue no `$DD`/`$E0` at all**, so
+those tracks play with one FF4-neutral envelope regardless of instrument. The user's "missing the ADSR" is real;
+its per-program source is simply not on this disk.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |
