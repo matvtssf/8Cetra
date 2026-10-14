@@ -3517,6 +3517,22 @@ temporary edit returns it to 0. A check that passes before and after the fix wou
 that was measured rather than assumed. The suite is 68 tests, all green, the FF6 converter's own analogue
 (`ff6_opcode_widths`) having landed in the same round.
 
+**AND THE FIX IS NOT A CORNER OF THE CORPUS** (`scratch/ff5/ab/probe_width_scope.cpp`, which decodes every snapshot
+and counts the FF5 commands the two bad rows came from):
+
+| | count |
+|---|---|
+| songs decoded | 67 |
+| with a `$D6` pitch slide | 15 |
+| with a `$DB` pan LFO | 3 |
+| with either | **16 (24 %)** |
+| commands | 729 pitch slide(s), 8 pan LFO(s) |
+
+Every one of those 16 songs emitted at least one command one operand too wide before ce73e66, and its stream
+desynced from that byte onward -- which is what the user's "sequences jumbled and all over the place" was on a
+quarter of the corpus.
+
+
 
 ### 9.5 Ops notes for the next round
 
