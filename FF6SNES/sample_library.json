@@ -59,7 +59,7 @@
   {
    "index": 1,
    "key": "snes_srcn_01",
-   "name": "",
+   "name": "sfx1",
    "tags": [],
    "romAddress": 335561,
    "romAddressHex": "0x051EC9",
@@ -335,7 +335,7 @@
   {
    "index": 2,
    "key": "snes_srcn_02",
-   "name": "",
+   "name": "sfx2",
    "tags": [],
    "romAddress": 335597,
    "romAddressHex": "0x051EED",
@@ -611,7 +611,7 @@
   {
    "index": 3,
    "key": "snes_srcn_03",
-   "name": "",
+   "name": "sfx3",
    "tags": [],
    "romAddress": 335633,
    "romAddressHex": "0x051F11",
@@ -887,7 +887,7 @@
   {
    "index": 4,
    "key": "snes_srcn_04",
-   "name": "",
+   "name": "sfx4",
    "tags": [],
    "romAddress": 335669,
    "romAddressHex": "0x051F35",
@@ -1165,7 +1165,7 @@
   {
    "index": 5,
    "key": "snes_srcn_05",
-   "name": "",
+   "name": "sfx5",
    "tags": [],
    "romAddress": 335732,
    "romAddressHex": "0x051F74",
@@ -5369,7 +5369,7 @@
   {
    "index": 53,
    "key": "snes_srcn_53",
-   "name": "",
+   "name": "guiro",
    "tags": [],
    "romAddress": 482397,
    "romAddressHex": "0x075C5D",
@@ -5411,7 +5411,7 @@
   {
    "index": 54,
    "key": "snes_srcn_54",
-   "name": "",
+   "name": "conga",
    "tags": [],
    "romAddress": 486107,
    "romAddressHex": "0x076ADB",
@@ -5451,7 +5451,7 @@
   {
    "index": 55,
    "key": "snes_srcn_55",
-   "name": "",
+   "name": "maracas",
    "tags": [],
    "romAddress": 489115,
    "romAddressHex": "0x07769B",
@@ -5500,7 +5500,7 @@
   {
    "index": 56,
    "key": "snes_srcn_56",
-   "name": "",
+   "name": "clave",
    "tags": [],
    "romAddress": 491304,
    "romAddressHex": "0x077F28",
@@ -5546,7 +5546,7 @@
   {
    "index": 57,
    "key": "snes_srcn_57",
-   "name": "",
+   "name": "dulcimer",
    "tags": [],
    "romAddress": 493835,
    "romAddressHex": "0x07890B",
