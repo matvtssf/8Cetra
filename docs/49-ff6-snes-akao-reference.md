@@ -1773,6 +1773,44 @@ voice  wraps   phase chg  out chg  out chg/s  phase-chg/out-chg
 by a second instrument** — which is the useful part: a number that contradicts a calibration you already
 trusted is itself a measurement, and the check cost one division.
 
+### 14.5aa THE MUSIC-ADVANCE REGION IS $0300-$0420; dp $46 IS THE TEMPO CELL (CONFIRMED LIVE); `$F600+x` IS NOT THE TICK CELL
+
+**Found by reading the code, as instructed — the scan could not do it.** Two reads of the driver image locate the
+music-advance region and one of its cells:
+
+```
+$030B  e4 46      mov a,$46        ; the CURRENT TEMPO, read inside the main loop
+$040E  f5 00 f6   mov a,!$F600+x   ; a per-voice counter, also read inside the main loop
+```
+and `$F600+x` has BOTH adjustment helpers, at `$1456` (`f5 00 f6` / `bc` / `2f 04` = read, `inc a`, store) and
+`$145C` (`f5 00 f6` / `9c` / `d5 00 f6` = read, `dec a`, store) — **so it is a per-voice running counter the
+driver both increments and decrements, and it is not a tick that only advances.**
+
+**MEASURED, 201,614 polls / 12,124 frames (201.73 s):**
+
+```
+$F600+x changes/s : voice 0 0.19, 1 0.02, 2 0.04, 3 0.01, 4 0.08, 5 0.01, 6 0.14, 7 0.01
+dp $46 changes/s  : 0.44   -- distinct values seen: 1, 25, 30, 40, 50, 55, 60, 65, 70, 74, 75, 76
+```
+**dp $46 IS the current-tempo cell, confirmed live** — it takes the BPM-like values the tempo law predicts
+(25..76) and changes 0.44 times a second as the music changes tempo. **`$F600+x` is NOT the tick cell**: at
+0.01-0.19 changes/s it is two to three orders of magnitude below a 48-PPQN tick rate, so it is a slow per-voice
+state (a gate or a phase-of-note), not the music clock. **The global tick cell remains UNLOCATED**, and the
+region it lives in is now named: `$0300`-$0420.
+
+**Why the tick is not a byte cell this driver counts up, as far as the reads go.** Both attempts agree:
+(a) the page-0 scan found every forward-incrementing byte far above a tick rate, and (b) the two cells the
+music-advance region demonstrably touches are the TEMPO (`$46`, read every pass) and a per-voice counter that
+is incremented and decremented rather than committed. **The consistent reading is that this driver does not
+keep a global music-tick byte at all — the advance is governed by comparing the tempo cell against a running
+divider — and the divider is the cell still to be named.** That is recorded as the state, with the region and
+the two ruled-out cells ($7E, $F7C0) plus the newly-ruled-out `$F600+x`, rather than as a fifth guessed
+address.
+
+**THE ACCURACY QUESTION IS THEREFORE STILL OPEN**, and I am not re-answering it: the tempo comparison needs a
+cell this read did not produce. What the round does now have is (1) the region, (2) the tempo cell confirmed
+live, and (3) three addresses ruled out by measurement rather than by preference.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |
