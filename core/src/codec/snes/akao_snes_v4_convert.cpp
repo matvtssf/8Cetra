@@ -589,6 +589,9 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;
+  // HOW MANY TRACKS GOT AN IN-STREAM LOOP. Reported through the diagnostics (a `tally` line) so a
+  // regression to metadata-only is visible in the conversion's own output rather than only in the probe.
+  std::size_t loopsEmitted = 0;
   const int tempoOperand = song.tempoOperand > 0 ? song.tempoOperand : 0;
 
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
@@ -657,9 +660,27 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       // Mark where the loop returns to, using the tick the decoder recorded rather than a re-derivation.
       // The tick is widened rather than the comparison narrowed: a loop tick is a non-negative count of
       // ticks, and `item.tick` is signed only because the model carries -1 for "not a note".
+      //
+      // AND EMIT THE IN-STREAM LOOP, WHICH WAS THE MISSING HALF. `Track::loops`/`loopPoint`/`loopEnd` are
+      // the EDITOR's and this engine's channel; an exported AKAO sequence loops only through a `0xC8
+      // LoopStart` .. back-edge pair, and `akao_encode.cpp` writes loop bytes ONLY for events of
+      // `Category::Loop`. MEASURED before this (`scratch/ff6/loop_export.exe`, all 77 songs): **61 songs
+      // carried loop metadata on at least one track, 458 tracks in total, and 0 of them carried an
+      // in-stream Loop event** -- so a PSF exported from any looping FF6 song played once and stopped,
+      // while the app looped it correctly from the metadata. That is the user's "some looped sequences are
+      // not looping and are not being treated like FF4 and FF7 treat them", and it is the same defect FF5's
+      // converter fixed on its side (docs/51 section 11; `akao_snes_v3_convert.cpp` ~1327-1392).
+      //
+      // FF6's `$F6 Goto` is an unconditional back-edge the driver keeps taking, so the loop is INFINITE and
+      // the matching back-edge is FF7's `0xCA LoopAgain` -- no operands, returns to the enclosing `0xC8` for
+      // ever. `0xC9 LoopUntil` is the COUNTED close and is not what a `$F6` means; FF6's counted loops are
+      // `$E2`/`$E3`, which this converter already represents as the track's loop point rather than as FF7
+      // nesting.
       if (loopTick > 0 && !loopMarked && static_cast<std::uint32_t>(std::max(0, item.tick)) >= loopTick) {
+        build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
         build.ff7->loops = true;
         loopMarked = true;
+        ++loopsEmitted;
       }
 
       if (item.isNote) {
@@ -998,6 +1019,16 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
     // notes at all needs none. `ensureOctave` is called by the notes themselves, so this only covers the
     // case where a track HAS notes but the walk never saw an octave command - which cannot happen with
     // this decoder, and is asserted rather than assumed.
+    //
+    // A LOOPING TRACK IS CLOSED WITH THE BACK-EDGE, NOT WITH NOTHING. FF6's `$F6 Goto` keeps returning, so
+    // the converted track ends at `0xCA LoopAgain` (which `akao_seq.cpp` implements as a return to the
+    // enclosing `0xC8` for ever) instead of simply stopping. A track whose walk stopped at an `$FC` is NOT
+    // looping and gets no back-edge -- its music after the gate is genuinely not in the sequence.
+    if (loopMarked) {
+      build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+      tally.bump("a looped FF6 track is emitted with 0xC8 LoopStart / 0xCA LoopAgain, so an EXPORTED file "
+                 "loops and not only the editor");
+    }
     seq.tracks[t].endTick = build.tick;
     if (source.end == Ff6TrackEnd::GotoLoop) {
       seq.tracks[t].loops = true;

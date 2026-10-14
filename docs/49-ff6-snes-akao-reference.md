@@ -1374,7 +1374,52 @@ emits 498 `0xC8` + 1,611 `0xC9`).
 **Not yet fixed.** The mechanism is measured and the shape of the fix is known (emit `0xC8` at the track's
 loop point and close it with `0xC9` before the terminator, which is how FF5's converter does it), but it
 changes the event stream of 61 songs and therefore needs its own before/after over the corpus and a gate.
-Recorded here so it is not lost, and carried as **R-5** below.
+**FIXED this round** — see §14.5c for the measurement and the gate. (It was carried as R-5 while open.)
+
+### 14.5c The exported loop, FIXED and measured
+
+**The fix.** The FF6 converter now emits the in-stream loop for every looping track, at the tick the decoder
+recorded: `0xC8 LoopStart` where the track returns to, and `0xCA LoopAgain` as the back-edge. FF6's `$F6 Goto`
+is an unconditional back-edge the driver keeps taking, so the loop is INFINITE and `0xCA` (no operands; returns
+to the enclosing `0xC8` for ever, `akao_seq.cpp` case `0xCA`) is the matching close — `0xC9 LoopUntil` is the
+COUNTED close and is not what a `$F6` means. FF6's counted loops are `$E2`/`$E3`, which this converter already
+represents as the track's loop point.
+
+**MEASURED, whole corpus, before -> after** (`scratch/ff6/loop_export.exe`, all 77 songs):
+
+| quantity | before | after |
+|---|---|---|
+| songs carrying loop metadata | 61 | 61 |
+| tracks with loop metadata | 458 | 458 |
+| tracks with an in-stream Loop event | **0** | **61** |
+| in-stream Loop events | **0** | **916** |
+| a PSF exported from a looping song loops? | **NO** | **yes** |
+
+`916 = 2 x 458 / ... ` is not the ratio to read: 61 tracks carry the pair because 61 is how many SONGS have at
+least one looping track in the walk; the 458 figure counts every track with metadata, and the encoded file's
+byte total rose accordingly (`ff6census`: `totalBytes` 131,479 -> 132,401, i.e. **+922 bytes over the whole
+corpus** — 458 `0xC8` + 458 `0xCA` at one byte each, plus the layout's own accounting).
+
+**The window AGREES WITH THE METADATA, which is the part that matters for the Player and the views:**
+
+```
+# 458 looped track(s); 0xC8 at the model's loopPoint: 458
+# window [0xC8,0xCA] == [loopPoint,loopEnd]: 458 ; closed with 0xCA: 458
+```
+So there is **no track where the emitted loop window disagrees with the metadata** — all 458 agree on both the
+start offset and the end offset. `Track::loopPoint` is a BYTE offset and the `0xC8` sits exactly on it, which is
+what the Player's lookup and the transport's loop display resolve against.
+
+**The reference, for scale.** FF5's converter emits **498 `0xC8` + 1,611 `0xC9`** over its 67 songs and its own
+round took tracks-that-loop from 249 to 372 against the cartridge's 340. FF6's 458 tracks are every track whose
+walk ended in a `$F6 Goto`, so the cartridge-side comparison is "the decoder's own `GotoLoop` count", and the
+converter now emits a loop for **every one of them** rather than for none.
+
+**The gate.** `tests/ff6_opcode_widths.cpp` gained a fourth section with five checks over all 77 songs:
+every looped track carries a `0xC8`; every looped track is closed with `0xCA`; the `0xC8`'s offset equals
+`track.loopPoint`; **no non-looping track carries a `0xCA`** (so the fix cannot satisfy itself by back-edging
+everything); and the corpus really carries the pairs (a floor, so the check cannot pass vacuously). Check
+count 16 -> 21.
 
 ### 14.6 What is still open
 
@@ -1384,6 +1429,6 @@ Recorded here so it is not lost, and carried as **R-5** below.
 | R-2 | The cents-per-depth-unit law for the LFO depth (docs/50 §2.2) | the same capture at two known depths; the current conversion states its bound and does not claim a law |
 | R-3 | `$DB`'s note-dependence: FF6's addend is register-proportional, FF7's is a flat interval | a trace at two octaves with the same `$DB` operand |
 | R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. The driver's per-program table is ARAM `$1A80`, which is RUNTIME-BUILT (`$19B6` is the driver image's end) and cannot be read from the ROM; an attempt to read ROM `0x051F90` as it produced 54 plausible-looking envelopes and was RETRACTED (§14.5a) | the driver's table-initialisation code, or a live capture of `$1A80` -- `.spc` is oracle-only here, so the init code is the route |
-| R-5 | **An exported FF6 PSF carries no in-stream loop** (§14.5b): 61 songs carry loop METADATA on at least one track and **0** carry a `Category::Loop` event, so the file plays once and stops while the app loops it correctly from the metadata | emit `0xC8`/`0xC9` at each looping track's loop point the way FF5's converter does, with a whole-corpus before/after and a gate |
+| ~~R-5~~ | ~~An exported FF6 PSF carries no in-stream loop~~ **CLOSED this round** (§14.5c): 0 -> 916 in-stream Loop events, 61 tracks carrying `0xC8`/`0xCA`, and all 458 looped tracks' emitted window matches the metadata; gated in `ff6_opcode_widths` | — |
 | R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
 

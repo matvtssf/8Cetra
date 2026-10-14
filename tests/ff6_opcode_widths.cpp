@@ -241,6 +241,83 @@ int main() {
           "operand 2 asks for 0.05 cents, which the target cannot express, so it emits nothing");
   }
 
+  // ---- 4. AN EXPORTED FF6 SEQUENCE CARRIES AN IN-STREAM LOOP ----------------------------------------
+  //
+  // THE DEFECT THIS PINS. The converter represents a loop as per-track METADATA (`Track::loops` /
+  // `loopPoint` / `loopEnd`), which is the editor's and this engine's channel. An exported AKAO sequence
+  // loops only through a `0xC8 LoopStart` .. back-edge pair, and `akao_encode.cpp` writes loop bytes ONLY for
+  // events of `Category::Loop`. MEASURED before the fix, over all 77 songs: **61 songs carried loop metadata
+  // on at least one track, 458 tracks in total, and 0 of them carried an in-stream Loop event** -- so a PSF
+  // exported from any looping FF6 song played once and stopped, while the app looped it from the metadata.
+  // That is the user's "some looped sequences are not looping and are not being treated like FF4 and FF7
+  // treat them", and FF5's converter had the same defect on its side (docs/49 section 14.5b, docs/51 §11).
+  //
+  // WHAT IS ASSERTED, and each half is needed:
+  //   * a track with `loops` set MUST carry a `0xC8` LoopStart -- the file has to say what the metadata says;
+  //   * it MUST be closed by `0xCA LoopAgain`, because FF6's `$F6 Goto` is an unconditional back-edge the
+  //     driver keeps taking (an infinite loop), and `0xCA` is FF7's for-ever return to the enclosing `0xC8`;
+  //   * the `0xC8`'s byte offset MUST equal the track's `loopPoint`, because that is the offset the Player and
+  //     the views resolve against -- a loop the file carries but the model points somewhere else is the same
+  //     "the app knows and the file does not say" failure in a different place;
+  //   * and a track that does NOT loop must carry NO `0xCA`, so the fix cannot be satisfied by back-edging
+  //     everything.
+  {
+    std::size_t loopedTracks = 0;
+    std::size_t tracksWithC8 = 0;
+    std::size_t tracksWithCa = 0;
+    std::size_t loopEventCount = 0;
+    std::size_t c8AtLoopPoint = 0;
+    std::size_t nonLoopingWithCa = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto seq = decodeFf6RomSongToFf7(rom, i);
+      if (!seq.ok()) continue;
+      for (const akseq::codec::akao::Track& track : seq.value.tracks) {
+        std::size_t count = 0;
+        bool hasC8 = false;
+        bool hasCa = false;
+        std::uint32_t c8Offset = 0;
+        for (const akseq::codec::akao::Event& e : track.events) {
+          if (e.category != akseq::codec::akao::Category::Loop) continue;
+          ++count;
+          if (e.opcode == 0xC8 && !hasC8) {
+            hasC8 = true;
+            c8Offset = e.offset;
+          }
+          if (e.opcode == 0xCA) hasCa = true;
+        }
+        loopEventCount += count;
+        if (track.loops) {
+          ++loopedTracks;
+          if (hasC8) ++tracksWithC8;
+          if (hasCa) ++tracksWithCa;
+          if (hasC8 && c8Offset == track.loopPoint) ++c8AtLoopPoint;
+        } else if (hasCa) {
+          ++nonLoopingWithCa;
+        }
+      }
+    }
+    Check(loopedTracks > 0,
+          "the corpus has tracks with loop metadata, so the checks below are not vacuous (" +
+              std::to_string(loopedTracks) + " track(s))");
+    Check(tracksWithC8 == loopedTracks,
+          "every looped track carries an in-stream 0xC8 LoopStart (" + std::to_string(tracksWithC8) +
+              " of " + std::to_string(loopedTracks) +
+              "); a shortfall is the exported-PSF-plays-once defect");
+    Check(tracksWithCa == loopedTracks,
+          "every looped track is closed with 0xCA LoopAgain (" + std::to_string(tracksWithCa) + " of " +
+              std::to_string(loopedTracks) + ")");
+    Check(c8AtLoopPoint == loopedTracks,
+          "every looped track's 0xC8 sits at the offset the model calls the loop point (" +
+              std::to_string(c8AtLoopPoint) + " of " + std::to_string(loopedTracks) +
+              "); a mismatch means the file loops somewhere other than the model says");
+    Check(nonLoopingWithCa == 0,
+          "no NON-looping track carries a 0xCA back-edge (" + std::to_string(nonLoopingWithCa) +
+              " found), so the fix does not satisfy itself by back-edging everything");
+    Check(loopEventCount >= 2 * loopedTracks,
+          "the corpus carries the paired loop events (" + std::to_string(loopEventCount) +
+              " Loop event(s) over " + std::to_string(loopedTracks) + " looped track(s))");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);
