@@ -162,10 +162,9 @@ class SongPanel : public QWidget {
   QLabel* aramOpcodesVal_ = nullptr;
   QLabel* aramDriverVal_ = nullptr;
   QLabel* aramEchoVal_ = nullptr;
-  // WHICH MEMORY THESE FOUR CELLS ARE A FRACTION OF, filled from the facts on every refresh so it cannot be
-  // typed out of date: the resident bank's name and the budget owner. Four cells cannot say whose budget they
-  // are measured against, and that is the question the user's report asks.
-  QLabel* aramSourceVal_ = nullptr;
+  // (There was an `aramSourceVal_` label here, holding a hardcoded English paragraph under the ARAM cells.
+  // The user asked for it to be removed on 2026-10-14: "That needs to be removed, it's too sloppy, too much
+  // info and is not needed". Nothing took its place — the four cells and the budget badge carry the facts.)
 
   // DSP Reverb & Echo Card
   QFrame* reverbCard_ = nullptr;

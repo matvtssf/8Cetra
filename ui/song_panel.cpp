@@ -479,13 +479,13 @@ void SongPanel::build() {
                                   "while reverb is not implemented."),
                    &aramEchoVal_);
 
-  // ONE MORE SENTENCE UNDER THE CELLS, because four cells cannot say which machine's budget they are a
-  // fraction of. `refresh()` fills it with the driver the figures came from, so it cannot be typed out of date.
-  aramSourceVal_ = new QLabel(aramBody);
-  aramSourceVal_->setObjectName(QStringLiteral("songRowHint"));
-  aramSourceVal_->setWordWrap(true);
-  aramBodyLayout->addWidget(aramSourceVal_);
-
+  // NO EXPLANATORY SENTENCE UNDER THE CELLS. There used to be one — a hardcoded English paragraph
+  // ("Counted: the loaded song's working set in %1 — %2 articulation(s) used by this song + the sequence +
+  // the driver runtime + echo, against %3. The imported bank holds %4 articulation(s) / %5 KiB.") — and the
+  // user, 2026-10-14: *"That needs to be removed, it's too sloppy, too much info and is not needed (someone
+  // didn't even put in a japanese version of it but I still don't want it)"*. It is gone rather than
+  // translated: the four cells above say what they measure, the badge names the budget's owner, and the
+  // sentences were doing the job the labels already do.
   aramBodyLayout->addWidget(breakdownFrame);
   aramCard_->layout()->addWidget(aramBody);
   leftCol->addWidget(aramCard_);
@@ -921,31 +921,8 @@ void SongPanel::refresh() {
   // budget they are measured against, and that is exactly the question the user's report asks. The sentence
   // names what was COUNTED (the resident bank) and what it was measured AGAINST (the driver's budget) — the
   // budget owner itself is named by the badge in the header, and both come from the same call.
-  if (aramSourceVal_ != nullptr) {
-    const QString bank = facts_.bankName.isEmpty() ? QStringLiteral("no bank loaded") : facts_.bankName;
-    const QString owner = facts_.aramBudgetOwner.isEmpty() ? QStringLiteral("the output driver's maximum")
-                                                           : facts_.aramBudgetOwner + QStringLiteral("'s maximum");
-    // THE SENTENCE SAYS WHICH QUANTITY THE NUMBER IS, and names the library beside it. "the whole library
-    // resident in the bank" is what this read before, and it was wrong: the meter is the loaded song's working
-    // set, and the library's total is the second figure.
-    aramSourceVal_->setText(
-        QStringLiteral("Counted: the loaded song's working set in %1 — %2 articulation(s) used by this song + "
-                       "the sequence + the driver runtime + echo, against %3. The imported bank holds %4 "
-                       "articulation(s) / %5 KiB.")
-            .arg(bank)
-            .arg(facts_.aramSongArticulations)
-            .arg(owner)
-            .arg(facts_.aramBankArticulations)
-            .arg(kib(facts_.aramLibraryBytes)));
-    aramSourceVal_->setToolTip(
-        QStringLiteral("The SONG SAMPLES cell is the samples this song's programs select, resolved through the "
-                       "driver's own program map on every refresh — not the whole imported library, and not the "
-                       "samples the song does not use. The maximum is the CURRENT OUTPUT driver's sample RAM "
-                       "(512 KiB while Final Fantasy VII is the only one), because that is the hardware "
-                       "actually playing the song. FF7 loads its whole bank for every song, so there the song "
-                       "figure and the bank total are the same; FF5 and FF6 load a per-song set out of the "
-                       "library they import."));
-  }
+  // (The "Counted: ..." paragraph that used to live here was removed at the user's request on 2026-10-14 —
+  // see the note where its label was created. Nothing replaces it: the cells and the badge carry the facts.)
 
   // 5. DSP Reverb
   const char* presetName = nullptr;
