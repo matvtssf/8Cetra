@@ -3302,10 +3302,29 @@ or is retriggered from an already-high envelope, produces no detectable attack. 
 in 29.9 s while holding a sustained note, and our track 3 has 71 notes -- so the per-voice table is a floor in both
 directions and the index pairing is not established for voices other than 4 and 5.
 
-**WHAT IS STILL OPEN.** The ORDER of the notes and their absolute timing (this is a rate and a set of intervals,
-not a sequence alignment). Answering those needs the driver's track pointers walked address by address against the
-decoder's own note addresses -- `Ff5Note::address` exists for it, and `probe_track_events.exe` prints them beside
-each note's class and program.
+**THE ORDER QUESTION, FIRST MEASUREMENT: THE POINTERS DO NOT MATCH THE DECODED TRACKS.** The driver walks the same
+ARAM the decoder reads, and section 2.4 puts the eight track pointers at `dp $0C + 2t`. `capture_pointers.py`
+sampled them for 25 s on "The Battle" (9870 samples, 0 rejected frames) and the two sides were made comparable
+first: `probe_snapshot_song.py` shows the snapshot's ARAM `$1B80..$24A2` is the ROM song blob's slice for song 107
+**2338 of 2338 bytes identical**, so the fixture is the song the table names and the addresses are the same space.
+
+| pointer slot | walked | decoded track(s) whose events lie in that range |
+|---|---|---|
+| 0 | `$1C48..$1C72` | track 0, 9/9 events (100 %) |
+| 1 | `$1C95..$1CC0` | track 0, 11/11 (100 %) |
+| 2 | `$1CE4..$1D0F` | track 1, 10/10 (100 %) |
+| 3 | `$1D2A..$1DB5` | track 1 15/15 and track 2 10/10 (both 100 %) |
+| 4,5,6 | `$1DD6..$1E49` | track 2, 17/17 (100 %) |
+| 7 | `$1E6E..$1E7B` | no decoded event at all |
+
+Every event address inside a walked range WAS visited, so the driver is reading exactly the bytes the decoder
+attributes to those tracks -- but **two pointers walk what we call track 0 and four walk what we call track 2**,
+while nothing walks our tracks 4-7. So the per-track split is the disagreement, not the event identities, and the
+named candidate is the shared-phrase / relative-jump question already open at Q-17 and Q-18: the decoder does not
+follow a jump whose base is a runtime value, so a track that jumps into a shared phrase stays in its own linear
+region here while the cartridge's pointer is inside the phrase. That is the next measurement, and it is the
+"track assignment" half of the objective rather than the note-rate half (which agrees to 14 %).
+
 
 **WHAT THE DECODER ACTUALLY EMITS, recorded while the wrong claim was being chased** (and still worth having): our
 track 6 is 121 one-byte note opcodes ($8C/$8F) at consecutive ARAM addresses $2002-$202B, every one at key 69,
