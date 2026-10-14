@@ -1811,6 +1811,286 @@ address.
 cell this read did not produce. What the round does now have is (1) the region, (2) the tempo cell confirmed
 live, and (3) three addresses ruled out by measurement rather than by preference.
 
+### 14.5ab THE TEMPO COMPARISON COULD NOT BE TAKEN, AND THE RUN EXPOSED WHY: THE RIG'S TIME BASE IS THE POLL COUNT, NOT WALL CLOCK
+
+**Two honest results, and the second one matters more than the first.**
+
+**(a) No tempo variation was captured.** The robust run sampled 840,692 polls over 300 s and closed five
+usable windows — **all of them at `tempo = 80`**, voice 0, increment 512. `dp $46` was 80 throughout the
+window in which an LFO was measurably active, so **there are no two tempos to compare and the question stays
+OPEN**. The verdict logic had nothing to work on.
+
+**(b) THE WINDOWS EXPOSED A METHOD FAULT, and it invalidates the Hz figure rather than refining it.**
+```
+window frames : 56052   40824   58426   59894   58290     (total 273,486)
+my computed s:  932.7   679.3   972.2   996.6   969.9     (frames / 60.0988)
+capture ran  :  300 s total
+crossings    :  692     694     692     692     692
+```
+1. **The frame counts cannot fit the run** — 273,486 frames at 60.0988 fps would take **4,551 s**, and the
+   capture ran 300 s. So the frame counter advanced at **>= 912 frames/s** in this run.
+2. **The crossing counts are essentially IDENTICAL (692, 694, 692, 692, 692) while the durations differ by
+   1.47x.** A constant-frequency oscillator cannot do that: crossings must scale with duration. **So the
+   windows are not independent time bases — each spans a similar number of POLLS, not a similar time.**
+3. **The consequence is the finding: with the MCP driving a headless emulator, emulated time advances with my
+   READ ACTIVITY, not with wall clock.** The poll count is the time base, and `f = crossings / (2 * frames /
+   60.0988)` is therefore **not a frequency in Hz at all** — it is cycles per poll-scaled interval. **Any
+   "Hz" figure produced this way is invalid unless the emulator is running FREE and the frame rate is verified
+   in the same run.**
+
+**WHAT THIS RETROSPECTIVELY MEANS FOR THE EARLIER MEASUREMENTS, stated because it bears on the calibration.**
+§14.5l's 0.4847 Hz was computed the same way, BUT that run reported a frame span of 13,001 frames over 216.33 s
+= **60.1 fps, verified in the same run**, so that measurement had a real time base and stands. This run did not
+verify its frame rate and does not. **The rule this leaves: every frequency measurement must report the frame
+rate it actually observed, and a run that cannot state it produces no Hz.** The `lfo_cells.py`/`lfo_tempo.py`
+probes must be changed to bracket each window with wall-clock timestamps and a frame-count check, and to REFUSE
+to print Hz when the two disagree — which this round did not do and which is why a 60-fps constant produced
+0.35-0.51 Hz numbers that mean nothing.
+
+**So the tempo-dependence question remains OPEN**, and the method the Lead proposed — compare the audible
+frequency at two tempos — needs a rig whose time base is verified per window, which this probe now does not
+have. The tick cell stays unlocated (§14.5aa), and R-1's mechanism still needs a watchpoint.
+
+### 14.5ac ITEM 1: THE FOUR PLAYBACK DECIDERS, MEASURED — (d) IS THE DEFECT, AND (c) IS ITS TWIN
+
+**The user's report: "The sample playback for FF6 is still incorrect."** Measured for song 0 `316 The Prelude`
+by `scratch/ff6/playback_four.cpp`, which dumps all four against the ROM in one pass:
+
+| | measurement | verdict |
+|---|---|---|
+| **(a) uploaded BRR bytes** | **2272 bytes checked, 0 WRONG** | correct |
+| **(b) loop points** | all 71 articulations carry `spuLoop` inside their sample; **articulation 68 has `spuLoop == spuStart`** (a ZERO-LENGTH loop) | one degenerate loop |
+| **(c) tuning** | **1 distinct `unityKey` (72) across all 71**; 27 distinct `fineTuneCents` | no per-program base pitch |
+| **(d) ADSR** | **1 distinct envelope across all 71** = `[00 0F 0F 7F 04 01 01 04]` | **THE DEFECT** |
+
+**(a) IS CONFIRMED AGAIN, 0 WRONG** — so the bytes the bank uploads are the ROM's bytes and the defect is not
+in the sample data.
+
+**(d) IS THE DEFECT, AND IT IS THE ONE THE USER HEARS.** All 71 articulations share **one** envelope,
+`[00 0F 0F 7F 04 01 01 04]` — **FF4's neutral default** — while the cartridge carries **103 distinct
+(ADSR1, ADSR2) pairs** across its 128 programs (measured live in §14.5n). So every FF6 instrument plays with
+the same envelope on the cartridge's most expressive dimension. The user's earlier correction — *"FF5 and FF6
+should not be using FF4 ADSR … FF6 is straight sample ADSR"* — is exactly this, and it is a real audible
+defect rather than a modelling preference.
+
+**(c) IS THE SAME DEFECT'S TWIN, and both live in the SAME place.** A single `unityKey` of 72 for all 71
+articulations means every sample is assumed to play at its natural rate on that key. On the cartridge the
+per-program base pitch comes from the **`$1A00` table**, and the per-program ADSR from **`$1A80`** — the two
+runtime tables §14.5n measured, patched per song, **103 distinct values, not present anywhere in the 3 MiB
+ROM**. So:
+
+* **they are NOT applied by our import**, which is why all 71 are flat;
+* **they cannot be read from the ROM image** — §14.5n's search found the live `$1A80` table nowhere in the ROM,
+  as a whole or in any 64-byte prefix, and `$1A00` likewise;
+* therefore this is **a located defect that the ROM cannot supply the values for.** It is not a case of a table
+  we forgot to wire up: there is no ROM-side table to wire. The honest fix path is the one §14.5n named —
+  the game's own 65816 code or an APU-port watchpoint — which this rig lacks.
+
+**So the answer to "which of the four is wrong": (d), with (c) as its twin, both sourced from the per-song
+runtime tables `$1A00`/`$1A80` that are absent from the ROM image.** (a) is proven correct, (b) is carried with
+one zero-length loop at articulation 68, and the remaining candidates the Lead listed (voice allocation,
+key-on timing, pitch-register arithmetic, the interpolated rate) are NOT implicated by anything measured here:
+the pitch path was proven rate-correct in §14.5o and the upload in (a).
+
+### 14.5ad ITEM 2: THE SONG LIST'S OFFSET AND BYTES — `romHeader` AND `0x24 + span`
+
+**The upstream cause is recorded where the Lead found it** (`ui/shell.cpp:6832` sets `entry.romOffset = 0;
+entry.length = 0` for every FF6 song). **The values it should carry, verified against the ROM:**
+
+**The 36-byte V4 header's structure, read from the bytes at `0x085CA2` for `316 The Prelude`:**
+```
+bytes  0-1  : D, the track region's ARAM address   = 0x5CC6
+bytes  2-3  : E, the end address                   = 0x641E
+bytes  4-19 : the EIGHT track pointers             = 0x5CC6 0x5E89 0x5F83 0x6065 0x6119 0x61DB 0x6289 0x6363
+bytes 20-35 : THE SAME EIGHT POINTERS AGAIN
+span = E - D = 0x641E - 0x5CC6 = 1880
+```
+That is exactly `0x24` = 36 bytes, which is why `Ff6RomSong::romTrackRegion == romHeader + 0x24`.
+
+**THE ANSWER: offset = `romHeader`, bytes = `0x24 + span`.** The header is part of the song (it holds D, E and
+the track pointers), so the song's extent in the file is header + track region. **VERIFIED across the whole
+table**: for every song whose successor is stored contiguously, the gap to the next song's `romHeader` is
+**`0x24 + span + 2`** — e.g. song 0: 0x24+1880 = 1916 against an observed gap of 1918; `103 Awakening` 787
+against 789; `201 Terra` 1588 against 1590 — i.e. **a consistent 2-byte separator between songs**, not part of
+the song.
+
+```
+song                romHeader   span    0x24+span   next header   gap
+316 The Prelude     0x085CA2    1880    1916        0x086420      1918
+103 Awakening       0x086420     751     787        0x086735       789
+201 Terra           0x086735    1552    1588        0x086D6B      1590
+```
+**Where the gap is LARGER the table's order is simply not the file's order** (e.g. `203 Techno de Chocobo`
+1918-ish expected against 2674 observed, `121 Under Martial Law`, `314a Dancing Mad (part 1)`, `304 Rest in
+Peace`, `214 Devil's Lab`), so those songs' successors sit elsewhere in the ROM; the extent rule itself is
+unchanged for all of them.
+
+**So the dialog should print `entry.romOffset = song.romHeader` and `entry.length = 0x24 + song.span`.**
+
+### 14.5ae THE SNAPSHOT ROUTE FOR `$1A80` FAILS ITS OWN VALIDATION — I STOPPED RATHER THAN BAKE A WRONG TABLE
+
+**The Lead's instruction was explicit: validate the snapshot region against the live measurement, and if it does
+not reproduce it, say so and STOP.** It does not reproduce it, so nothing was baked and nothing was applied.
+
+**(1) The pairing, and the region parse, are both sound — so the failure is not a parsing error.**
+74 of 77 songs paired to a snapshot by title (`scratch/ff6/snapshot_tables.py`); the 3 unpaired are
+`212 Johnny C. Bad`, `109 Mt. Koltz` and `3.15 - Ending theme #2 fixed for TSSF`. **The SPC layout is
+VERIFIED, not assumed**: the snapshot's signature is `SNES-SPC700 Sound File Data v0.30`, and with ARAM taken
+at file offset `0x100`, **snapshot ARAM[$0200..] equals the ROM's driver image byte-for-byte** — the same
+standard every table read in this project has had to pass. **So the region address `$1A80` is being read
+correctly and the bytes are real.**
+
+**(2) THE VALIDATION FAILS, DECISIVELY.**
+```
+snapshots:  each song has 40 programs populated, giving 13-17 distinct (ADSR1,ADSR2) pairs
+UNION across all 74 paired snapshots:            23 distinct
+live measurement (docs/49 section 14.5n):       103 distinct across 128 programs
+```
+**And the specific values do not merely differ in count — NONE of the eight live values appears anywhere in
+any snapshot:**
+```
+live p8..p15 : AE D4, 14 A3, 49 37, A5 F3, EB 5A, B6 19, AA 8C, DC 55
+in the snapshots: ALL EIGHT ABSENT
+```
+The snapshots hold `FF E0` for programs 0-7 and `FF FF` from program 8 onward, with real values at other
+indices; the live table held `AE D4` at p8, `14 A3` at p9, and so on. **Same ARAM address, materially
+different content, and not one live value reproduced.**
+
+**(3) `$1A00` IS consistent, which sharpens the finding.** The snapshot's `$1A00` reads
+`E1A0 E1A0 E1A0 E1A0 0000 E1A0 E1A0 0000 FF FF …` — **exactly** the pattern the saved live dump
+(`scratch/ff6/D/aram_216_calib.bin`) shows for the same region. **So the pitch table matches between the
+snapshot and the live capture, and only the ADSR table does not.** That is the shape of a real difference
+rather than a bad offset: if my ARAM parse were shifted, `$1A00` would be wrong too.
+
+**(4) WHAT I THEREFORE DID NOT DO, and why that is the right call.** No table was baked, nothing was added
+under `tools/`, and the converter is unchanged. **A per-program envelope table generated from a region that
+does not reproduce the live measurement would have applied 13-17 wrong envelopes per song to all 71
+articulations** — a change that would have looked like the fix, passed a self-referential check, and been
+wrong for every instrument. That is exactly the failure mode §14.5n already paid for once, and the Lead's
+step 2 is written to prevent it.
+
+**(5) THE OPEN QUESTION THIS LEAVES, stated precisely.** Two real captures of ARAM `$1A80` disagree: the live
+Mesen run (§14.5n: 103 distinct, shaped, `AE D4` at p8) and every snapshot (23 distinct union, `FF FF` at p8).
+At least one of the two is reading a table that is not the per-song envelope. The candidates, in order of how
+cheaply they can be separated: **(a)** the two captures are at different points in a LAZY patch sequence — the
+table is filled as programs are first used, so a snapshot taken early and a run that has played longer hold
+different amounts of it; **(b)** the live `$1A80` reading picked up a different structure because the driver
+rewrites `$1A80` per song and Mesen was at a song boundary. **Distinguishing them needs the same song captured
+in BOTH ways at the same moment**, which is a bounded next step rather than a new theory.
+
+**So Item 1's (d) remains the located defect with no applied fix**: the per-program ADSR is still FF4's neutral
+for all 71, and the snapshot route does not supply it as specified.
+
+### 14.5af THE ADSR PATH READ FROM THE DRIVER: `$1A80` **IS** THE TABLE, READ AT KEY-ON AND INDEXED BY **Y**
+
+**The mechanism is settled, and it also settles §14.5ae's lazy-fill question.**
+
+**The key-on path, ARAM `$1502`..`$1528` (ROM-identical, so this is the driver's own code):**
+```
+1502  d5 01 f6   mov !$F601+x,a
+1505  1c         asl a                ; Y = A << 1  == 2 x the voice index
+1506  fd         mov y,a              ; <-- THE INDEX IS Y, NOT X
+1507  f6 00 1a   mov a,!$1A00+y      ; PITCH TABLE, low byte
+150A  d5 40 f7   mov !$F740+x,a      ; -> the pitch shadow
+150D  f6 01 1a   mov a,!$1A01+y      ; pitch high byte
+1510  d5 41 f7   mov !$F741+x,a
+1513  f6 80 1a   mov a,!$1A80+y      ; *** ADSR1 ***
+1516  d5 00 f9   mov !$F900+x,a      ; -> the ADSR1 shadow
+1519  f6 81 1a   mov a,!$1A81+y      ; *** ADSR2 ***
+151C  d5 01 f9   mov !$F901+x,a      ; -> the ADSR2 shadow
+```
+
+**SO `$1A80` IS THE ADSR TABLE AND `$1A00` IS THE BASE-PITCH TABLE**, and the driver copies each pair into the
+`$F900`/`$F901` shadow cells that become the voice's ADSR1/ADSR2 registers. There is a **second reader** at
+`$15A2` doing the same pair (`f6 80 1a` -> `d5 00 f9`, `f6 81 1a` -> `d5 01 f9`), so both key-on paths agree.
+
+**AND THIS CORRECTS §14.5n's REASONING, which is why the table looked unreachable.** §14.5n searched for
+`mov a,!$1A80+x` and found nothing, and concluded the table was not in the image's code path. **The reads exist
+— with `y` as the index, not `x`** (`f6` = `mov a,!abs+y`). The search pattern was wrong, not the table.
+
+**WHY THERE ARE NO WRITES, WHICH IS THE LAZY-FILL ANSWER.** The driver image contains no write to either table
+because **the WRITER IS THE GAME CPU, not the APU driver.** The game writes each voice's `$1A00`/`$1A80` entry
+when it assigns a program to that voice, and the driver then reads it at key-on. **That is a lazy, per-use fill,
+which is exactly the mechanism §14.5ae could not decide between** — and it explains why a snapshot (taken at one
+moment, 40 entries populated) and a longer live run (128 entries, 103 distinct) hold different amounts of the
+same table. **The `$1A80` disagreement is a timing difference, not a wrong region**, and §14.5ae's candidate (a)
+is the one that survives.
+
+**WHAT THIS MEANS FOR THE FIX, stated without over-claiming.** The table is confirmed as the ADSR source, so the
+right source for a generated per-program table is `$1A80` — but a snapshot only holds the entries the game had
+written BY THAT MOMENT, so a table built from one snapshot per song is incomplete by construction, and the
+union across the 74 paired snapshots was only 23 distinct (§14.5ae). **Baking it therefore needs either many
+snapshots of the same song at different points, or the game CPU's own source — not one snapshot per song.**
+
+### 14.5ag ARTICULATION 68: MY "ZERO-LENGTH LOOP" READING WAS **WRONG** — RETRACTED BEFORE ANY CHANGE LANDED
+
+I reported (`§14.5ac`) that articulation 68's `spuLoop == spuStart` was "a ZERO-LENGTH loop", and the Lead asked
+for it to be treated as NO LOOP. **The fix was written, built, and MEASURED — and it did not change articulation
+68 at all**, which is what exposed the error:
+
+```
+after the change : art 68  spuStart 0x63F10  spuLoop 0x63F10  loopOff 0
+```
+Articulation 68 is a **LOOPED** row whose loop point sits at its **first block**, and `spuLoop == spuStart`
+in that case means "loop from the beginning of the sample" — **a normal full-sample loop, not a zero-length
+one.** The loop's EXTENT is set by the BRR END block, not by the start equalling the loop point, so a loop that
+begins at block 0 and ends at the END block is the ordinary shape. **Nothing about articulation 68 is
+degenerate, and there was no click to fix.**
+
+**The unverified change was REVERTED**, so the shared `akao_bank.cpp` is left exactly as it was. Recorded
+because this is the round's fifth wrong-cell/wrong-axis fault and the second caught by measuring the change
+rather than trusting the reading: the probe that showed art 68 unchanged is what found it, and the fix's own
+premise was the error.
+
+### 14.5ah ITEM A — THE HARP SYMPTOM IS REPRODUCED IN OUR OWN RESOLVER: **PROGRAM 46, THE HARP'S OWN GM PATCH, RESOLVES TO `cho`**
+
+**The user: "I don't want the 'cho' 'Co' 'bo' sounds to be playing when a harp is playing."** That is
+reproduced exactly, and the mechanism is in our resolver rather than in the sample data.
+
+**(1) FF6's sample DIRECTORY IS PER-SONG RUNTIME STATE, so a SLOT NUMBER IS NOT A LIBRARY ROW INDEX.** The
+library's own metadata records it: `ARAM $1B00`, 4-byte `(start, loop)` pairs, 64 slots, `DIR = $1B in 166/166
+snapshots`. And the per-song sets differ:
+
+```
+song 0 '316 The Prelude' : slot 32 -> library row 35 = 'harp'
+                           but library row 32        = 'Abass'
+```
+**Same slot number, different sample per song** (`111 Shadow` puts `mouthharp` in the same slot 32). So the
+per-song directory the Lead predicted is REAL and measured — the ROM is only a default.
+
+**(2) OUR BANK RESOLVES THE HARP CORRECTLY WHERE THE MAP HAS IT** — `program 32 -> articulation 34 = 'harp'`,
+`spuStart 0x374D0`, `spuLoop 0x37A10` (a real loop 0x540 bytes in). So the per-song join works when it applies.
+
+**(3) THE DEFECT IS THE FALLBACK, AND IT LANDS ON A VOCAL SAMPLE.**
+```
+bank: 71 articulation(s), 71 name(s), programMap 128 entry(ies)
+program 46 -> articulation 46 = 'cho'          <-- and the library records harp's gm_patch = 46
+program 13 -> articulation 13 = 'choir'
+program 35 -> articulation 13 = 'choir'
+program 84 -> articulation 13 = 'choir'
+```
+**FF6's library gives the harp `gm_patch: 46`. Our bank resolves program 46 to `cho`** (library row 46/47,
+`gm_patch: 53`) — a VOICE. **That is precisely "a harp playing, and 'cho' coming out."** The rows that produce
+vocals are `14 choir` and `47 cho`, and the resolution reaching them is the **`p % articulations.size()`
+fallback**: `articulationForProgram` returns `p % articulations.size()` when `programMap[p] < 0`, so a program
+number absent from the per-song map maps to an ARBITRARY library row — and row 46 is the vocal `cho`.
+
+**(4) WHY THE HARP LANDS ON 46.** The library's own `gm_patch` for the harp is **46**, so the harp's GM identity
+and the fallback index coincide: the emitter numbers the harp as program 46 (the GM patch), the bank's
+`programMap` has no entry for 46, and the fallback takes row 46 — the voice. **The two sides of our own
+pipeline number the harp the same way but resolve it differently.**
+
+**(5) SO THE DEFECT IS ARITHMETIC, NOT A PER-SONG SAMPLE SET** — answering the Lead's question directly:
+the per-song directory is real, but it is ALREADY modelled correctly for mapped programs; the failure is that an
+UNMAPPED program falls back to `program % 71`, which is an arbitrary instrument. The three mechanisms the Lead
+listed collapse to **(1) the wrong sample is selected for that program**, via a fallback that has no business
+choosing an instrument at all.
+
+**A FIX WAS NOT IMPLEMENTED AND IS NOT CLAIMED.** The measured shape points at two options — make the fallback
+refuse rather than pick (no articulation, or the mapped one) so a harp can never resolve to a voice, or extend
+the per-song map so the harp's GM patch lands on the harp — but choosing between them changes what every
+unmapped program sounds like, so it needs the Lead's call rather than my guess.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

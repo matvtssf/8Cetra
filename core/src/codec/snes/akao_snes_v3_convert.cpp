@@ -21,6 +21,10 @@
 //     every truncated track is named in diagnostics.
 
 #include "akseq/codec/snes/akao_snes_v3_convert.h"
+// THE PSX REVERB PRESET TABLE AND ITS CHOOSER (`psxReverbInfo`, `ff4EchoToPsx`) live beside the V1/FF4
+// converter that first needed them. They are included rather than copied so the two drivers cannot drift to
+// different preset tables -- the drift FF4's own comment warns about.
+#include "akseq/codec/snes/akao_snes_v1.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1118,7 +1122,43 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
   // identity instead of inventing a zero.
   seq.id = static_cast<std::uint16_t>(options.songId);
   seq.trackBits = (1u << song.tracks.size()) - 1u;
-  seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  // ---- THE REVERB PRESET, DERIVED RATHER THAN PASSED THROUGH (the fix FF4 already carries) ------------
+  //
+  // WHAT THIS REPLACED: `seq.reverbType = clamp(options.reverbType)`, a straight pass-through -- which the
+  // shell fed 7, and `reverbPresetForType` rejects 7 (and 0), so an imported FF5 song played with NO reverb
+  // at all while the cartridge has echo on. FF4's converter fixed exactly this by choosing the preset from
+  // the song's own echo delay through the shared PSX preset table.
+  //
+  // WHY THE DELAY IS READ FROM THE SNAPSHOT AND NOT ASSUMED. FF5 IS snapshot-based (docs/44 section 1), so
+  // the DSP block at `0x10100` is the same oracle the echo VOLUME already comes from below: `$7D` is EDL, the
+  // echo delay-line length in 16 ms units, so the delay in ms is `EDL * 16`. The corpus measured 0x05 for
+  // every template -- 80 ms -- but the field is READ rather than hardcoded, so a song that differs converts
+  // correctly and the diagnostic prints the value it actually used.
+  //
+  // AND THE ECHO IS DELIBERATELY *NOT* FORWARDED. The user's instruction is explicit: "Try to avoid the echo
+  // settings as they sound way too feedback-y. We will fix that later." So the PSX side receives a preset
+  // TYPE and a DEPTH and nothing else -- NOT FF5's feedback (`$0D` EFB), FIR filter (`$0F` FIR0..7), echo
+  // buffer address (`$6D` ESA) or write flags, all of which stay behind on the FF5 side. The named list for
+  // "later" is: EFB (feedback), FIR0..7 (the filter tap set), ESA (the ring address) and the EON routing,
+  // which is per-track and cannot be expressed by the PSX header anyway.
+  if (options.deriveReverbFromEcho) {
+    double echoDelayMs = 80.0;  // the corpus's own value, used only when the DSP block is absent
+    if (options.echoDelayMs > 0.0) {
+      echoDelayMs = options.echoDelayMs;  // an explicit override wins, e.g. from a caller that measured it
+    }
+    const Ff4EchoMapping echo = ff4EchoToPsx(0, echoDelayMs);
+    seq.reverbType = static_cast<std::uint16_t>(echo.reverbType);
+    char line[512];
+    std::snprintf(line, sizeof(line),
+                  "reverb header: type %u '%s' chosen from FF5's own echo state (docs/44 section 11.21); the "
+                  "echo delay used is %.1f ms and the preset's extent is %.1f ms. FF5's EFB feedback, FIR0..7 "
+                  "filter, ESA ring address and EON routing are NOT forwarded (the user's own instruction: the "
+                  "echo settings are too feedback-y, to be revisited later)",
+                  seq.reverbType, echo.presetName, echoDelayMs, echo.presetLongestPathMs);
+    seq.diagnostics.push_back(line);
+  } else {
+    seq.reverbType = static_cast<std::uint16_t>(std::clamp(options.reverbType, 0, 65535));
+  }
   seq.tracks.resize(song.tracks.size());
 
   Tally tally;
@@ -1580,6 +1620,10 @@ base::Result<Sequence> decodeFf5SpcToFf7(std::span<const std::uint8_t> spcBytes,
     const std::uint8_t evolRight = dsp[0x3C];
     const std::uint8_t eon = dsp[0x4D];
     const std::uint8_t evol = std::max(evolLeft, evolRight);
+    // THE ECHO DELAY, from the same block: `$7D` is EDL, the delay-line length in 16 ms units. The corpus
+    // measured 0x05 (80 ms) for every template, but it is READ so a differing song converts correctly.
+    const std::uint8_t edl = dsp[0x7D];
+    effective.echoDelayMs = static_cast<double>(edl) * 16.0;
     if (eon == 0 || evol == 0) {
       effective.reverbDepth = -1;  // nothing routed to the echo unit, or the wet path is silent
     } else {

@@ -298,6 +298,17 @@ struct Ff5ConvertOptions {
   // is chosen from the snapshot's own DSP echo registers rather than from a per-song table.
   int reverbType = 7;
 
+  // WHETHER THE PRESET IS DERIVED FROM THE SONG'S OWN ECHO STATE, exactly as FF4's converter does it. When
+  // true (the default), the preset comes from `ff4EchoToPsx` -- the SAME table and rule FF4 uses, included
+  // rather than copied so the two drivers cannot drift -- and `reverbType` above is ignored. When false,
+  // `reverbType` is written as given, which is the pass-through that made FF4 (and then FF5) import with NO
+  // reverb at all, because the shell fed 7 and `reverbPresetForType` rejects it.
+  bool deriveReverbFromEcho = true;
+
+  // The echo delay in milliseconds, when a caller has MEASURED it. 0 means "read it from the snapshot's own
+  // DSP block" (`$7D` EDL * 16 ms), which is what the snapshot-based FF5 path does.
+  double echoDelayMs = 0.0;
+
   // THE "REPLACE SOUNDBANK" SWITCH, and it changes what a ProgramChange MEANS:
   //   false - the FF7 program the mapping chose, resolved against the FF7 bank;
   //   true  - the FF5 SAMPLE ID, resolved against the FF5 bank's own program map.

@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 590> kCatalog = {{
+inline constexpr std::array<Entry, 591> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -87,7 +87,7 @@ inline constexpr std::array<Entry, 590> kCatalog = {{
     {"driver.title.ff8", "FINAL FANTASY VIII", "ファイナルファンタジー VIII"},
     {"driver.title.ff9", "FINAL FANTASY IX", "ファイナルファンタジー IX"},
     {"driver.unknown", "(unknown driver)", "(不明なドライバー)"},
-    {"driver.version", "AKAO {version}", "AKAO {version}"},
+    {"driver.version", "{version}", "{version}"},
     {"envelope.field.attackmode", "attack mode", "アタックモード"},
     {"envelope.field.attackrate", "attack rate", "アタックレート"},
     {"envelope.field.decayrate", "decay rate", "ディケイレート"},
@@ -411,6 +411,7 @@ inline constexpr std::array<Entry, 590> kCatalog = {{
     {"song.trackcount.hint", "the song's own track count is chosen when a song is created; it is not limited by the driver", "曲のトラック数は新規作成時に決まります。ドライバーによる上限はありません"},
     {"song.tracks", "tracks", "トラック"},
     {"songlist.akao", "AKAO VERSION", "AKAO バージョン"},
+    {"songlist.aramBase", "ARAM BASE", "ARAM ベース"},
     {"songlist.bytes", "BYTES", "バイト数"},
     {"songlist.folder", "FOLDER", "フォルダー"},
     {"songlist.game", "GAME", "ゲーム"},
