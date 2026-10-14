@@ -176,8 +176,21 @@ int main(int argc, char** argv) {
   // Print the text of the fixed UI strings. THE POINT IS THE ABSENCE OF RAW KEYS: a call that resolves
   // through the wrong function (or a missing catalog entry) shows the key itself, so this report is how
   // "the UI is localized" becomes checkable rather than assumed.
-  QCommandLineOption stringsOption(QStringLiteral("ui-strings"),
-                                   QStringLiteral("Print resolved UI strings, then exit."));
+  // ⚠ THE LANGUAGE ARGUMENT IS NOT READ HERE, AND THIS FLAG USED TO LOOK LIKE IT TOOK ONE.
+  //
+  // The verification bar says "`--ui-strings` resolves in both `en` and `ja`", and an earlier round checked
+  // it as `--ui-strings en` / `--ui-strings ja`. `QCommandLineOption("ui-strings", "...")` with no value
+  // name takes NO argument, so `en` and `ja` were POSITIONAL arguments that nothing ever read -- and the
+  // two runs produced BYTE-IDENTICAL output. The check passed while exercising the English table twice.
+  //
+  // The real switch is `--locale en|ja`, which must come with it: `--locale ja --ui-strings`. MEASURED, the
+  // two runs differ on 104 lines, so the Japanese table is real and reachable. The help text now says so,
+  // and a stray argument is REPORTED rather than silently dropped, because a check that cannot fail is
+  // worse than no check at all -- it is a green light wired to nothing.
+  QCommandLineOption stringsOption(
+      QStringLiteral("ui-strings"),
+      QStringLiteral("Print resolved UI strings, then exit. Takes NO argument: to choose the language, pass "
+                     "--locale en|ja as well."));
   parser.addOption(stringsOption);
   // Drives the transport and asserts each action. Added because the transport was reported broken — "stop
   // replays the song, pause doesn't work" — and both were true while every existing check passed.
@@ -618,6 +631,17 @@ int main(int argc, char** argv) {
   }
 
   if (parser.isSet(stringsOption)) {
+    // A STRAY ARGUMENT AFTER `--ui-strings` IS REPORTED, NOT SWALLOWED. Passing `en` or `ja` here is the
+    // mistake the verification bar itself made for several rounds, and the failure was invisible: the run
+    // printed a full, passing report for the WRONG language. Anything positional is therefore named, and
+    // the flag still exits 0 because the report it did produce is valid -- it is a warning about the
+    // invocation, not a claim that a string failed to resolve.
+    if (!parser.positionalArguments().isEmpty()) {
+      std::fprintf(stderr,
+                   "warning: --ui-strings takes NO argument; '%s' was ignored. To choose the language use "
+                   "--locale en|ja, e.g. `--locale ja --ui-strings`.\n",
+                   parser.positionalArguments().first().toStdString().c_str());
+    }
     QTimer::singleShot(800, [&window, &app, &quitCleanly]() {
       bool ok = true;
       for (const std::string& line : window.uiStringsReport()) {
