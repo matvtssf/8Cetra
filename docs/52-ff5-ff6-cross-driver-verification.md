@@ -417,3 +417,47 @@ large at all is R-1: the corrected coupled law's clamps fire on **299 of 300** s
 common (rate 47, depth 18) computes to a ~49 Hz LFO that no FF7 grid can express. So the ledger's size is a
 symptom of the open 49 Hz question, NOT of the operand-role fix — which stands independently on the 292-of-300
 mask evidence (operand 3 values that a 6-bit field cannot hold, while operand 2 stays in 0..24).
+
+## 11. The FF5 EXPORT is not walkable for 25 of 67 songs — found by the check that did not exist
+
+**THE ORACLE REFUSES A THIRD OF FF5's EXPORTS.** `psfinfo --disasm` on a PSF exported through the shipped
+`--rom ... --replace-bank --export-psf` path fails for **25 of the 67 ROM songs** with
+
+    error: UnknownOpcode: track 1: opcode 0xFF has no established meaning (VGMTrans maps it to EVENT_UNIMPLEMENTED)
+    (at +0x1C0010)
+
+Songs 12, 13, 15, 17, 18, 19, 21, 23, 27, 29, 30, 33, 34, 35, 37, 39, 40, 41, 43, 45, 46, 47, 49, 50, 55 —
+failing tracks 1/2/3/5/7/8, and 24 of the 25 report the SAME coordinate (song 17 differs: `+0x1C0006`, opcode
+`0xFC`). The Lead reproduced it independently on song 19 from three exports, in all three `--disasm` variants
+(no cap, cap 400) and under `--voice-trace`, while the same file's song disassembles fine one song over.
+
+**WHY THE SUITE WAS GREEN: THE GATE THAT DID NOT EXIST.** `tests/ff5_opcode_widths.cpp` checks each emitted
+command's OPERAND COUNT against `opcodeInfo` — a property of the MODEL — so a layout whose operand runs and
+terminators do not close is invisible to it. The new gate `tests/ff5_walkable_export.cpp` (registered as test
+70, `WORKING_DIRECTORY` set because it opens the ROM by a relative path) converts all 67 songs, encodes each
+with the export's own encoder, and walks the bytes from the model's layout: **2 checks, 0 failures, 0 songs
+unwalkable.** That PASS is the finding, not a closure: the encoder's bytes walk and the FILE's bytes do not, so
+the disagreement lives in the export path — the sequence's placement in the image, or the pointer table's base
+— and not in the model, the converter or the encoder.
+
+**A FALSE LEAD, WITHDRAWN BY ITS OWN AUTHOR, and the reason it is recorded:** a cap-dependent difference in
+`--disasm` was claimed and then withdrawn after a per-file measurement showed all three variants fail on the
+failing file and all three pass on a working one — a number quoted without the file it came from. The census
+script's own first version reported "67 walkable, 0 failed" because it launched the app from a subprocess with
+no Qt on PATH, so every export wrote NO FILE and a missing file was counted as walkable; that is the docs/44
+5A.4 trap, and it is corrected in the script before its numbers are used. Both are in docs/44 11.3.
+
+**THE LEAD HANDED TO THE NEXT SESSION, pinned by the author:** in `akao_seq.cpp:328` the failing message's
+`cur` is an index into the sequence the decoder was handed, while the printed `+0x...` is the IMAGE OFFSET of
+that sequence — so the two files differ not at that address but in the SEQUENCE BASE and in how many bytes
+precede the `FD` prologue (long songs carry more track-pointer bytes before it: Dragon's prologue sits at
+sequence +0x0E with pointers `0x02E4`/`0x0304`, Victory's at +0x12 with `0x009E`/`0x00DD`). The next
+measurement is a byte diff of the two files' sequence regions from their common `AKAO` start, plus a table walk
+of Dragon's track 1 from its absolute offsets (`0x000E, 0x006A, 0x02E4, ...`, verified internally consistent —
+track 1 at +0x0E holds `FD 30 04 FE 01 00`, matching `psfinfo`'s own `TimeSignature/Measure` opening).
+
+**AND ONE MORE CLOSED EARLIER IN THE SAME INVESTIGATION**, because it would otherwise be re-tried: the
+"171 bytes in front of the lowest track pointer are the missing intro" hypothesis is RETRACTED — those bytes are
+not a command stream, and the lowest pointer lands 4-16 bytes into the first command because FF5's track
+header is `$E4`/`$D2`/`$D4`/`$F3` followed by one note byte whose index is ORed into the note, so the walk
+already starts at the track's first note.
