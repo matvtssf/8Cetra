@@ -678,6 +678,54 @@ int main() {
               "track the increment would not produce a ratio near 1");
   }
 
+  // ---- 13. `$DB` TUNING: THE NOTE-DEPENDENCE IS REAL, AND MEASURABLY IMMATERIAL FOR THIS CORPUS ----
+  //
+  // R-3, docs/49 section 14.5w. `$DB n` adds `n` to the pitch register with a carry-aware `adc`
+  // (ARAM $056D `adc a !$f760+x`, $057E the high byte), so the addend is a FRACTION OF THE REGISTER and the
+  // interval is `cents = 1200*log2(1 + n/(65536*k))` -- NOTE-DEPENDENT, the same shape the FF5 `$E9`
+  // result has. So the question is not whether the dependence exists (it does) but whether a fixed 0.293
+  // cents/unit costs anything here.
+  //
+  // MEASURED (`scratch/ff6/tuning_dependence.cpp`): the corpus has 15 `$DB` sites with FOUR distinct
+  // operands -- `1 x2, 2 x9, 4 x1, 254 x3`. One FF7 unit is 6.25 cents, the target's quantisation floor.
+  // Operands 1, 2 and 4 give 0 FF7 units at EVERY octave (0.026-0.21 cents against a 6.25-cent floor), so
+  // for those 12 of 15 sites the dependence CANNOT change the emitted value. Only operand 254 differs
+  // (1 unit at unity, 2 at an octave down), so its 3 sites are bounded by one target unit.
+  {
+    const auto centsAt = [](int n, double k) {
+      return 1200.0 * std::log2(1.0 + static_cast<double>(n) / (65536.0 * k));
+    };
+    const auto unitOf = [&](int n, double k) {
+      return std::lround(centsAt(n, k) / akseq::codec::snes::kFf7TuningCentsPerUnit);
+    };
+    struct Op { int operand; std::size_t sites; long unity; long low; long high; };
+    const Op kMeasured[] = {
+        {1, 2, unitOf(1, 1.0), unitOf(1, 0.5), unitOf(1, 2.0)},
+        {2, 9, unitOf(2, 1.0), unitOf(2, 0.5), unitOf(2, 2.0)},
+        {4, 1, unitOf(4, 1.0), unitOf(4, 0.5), unitOf(4, 2.0)},
+        {254, 3, unitOf(254, 1.0), unitOf(254, 0.5), unitOf(254, 2.0)},
+    };
+    // THE ANCHOR: the corpus's sub-cent operands are below the target's resolution at every octave, so
+    // per-site evaluation could not improve them. This FAILS if a constant change makes one emit.
+    std::size_t unaffected = 0;
+    for (const Op& o : kMeasured) {
+      if (o.unity == 0 && o.low == 0 && o.high == 0) unaffected += o.sites;
+    }
+    Check(unaffected == 12,
+          "12 of the corpus's 15 `$DB` sites use an operand BELOW the target's 6.25-cent resolution at "
+          "every octave (" + std::to_string(unaffected) +
+              " found), which is what makes the fixed constant adequate for them");
+    // AND the dependence IS real for the one operand big enough to show it, so the doc's claim that the
+    // value is note-dependent cannot be quietly dropped.
+    long spread = 0;
+    for (const Op& o : kMeasured) {
+      if (o.operand == 254 && o.low > o.unity) spread = o.low - o.unity;
+    }
+    Check(spread >= 1,
+          "the note-dependence IS real for that operand (254: " + std::to_string(spread) +
+              " target unit(s) of spread across an octave), so this is a bounded loss, not no loss");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);

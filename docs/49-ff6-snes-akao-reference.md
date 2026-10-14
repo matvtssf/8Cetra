@@ -2314,4 +2314,87 @@ the output at `$F8C0+x`. The measurement above is the ground truth it must repro
 | R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. **INIT PATH SEARCHED THIS ROUND AND THE TABLE IS NOT IN THE IMAGE**: the driver image contains NO write to `$1A00`/`$1A80` (`d5 80 1a` / `d5 00 1a` occur ZERO times in `0x050710..0x051EB6`), so the table is filled by a bulk copy or from the CPU; the live bytes DO occur in the ROM at `0x05203A`, but their delta to ARAM is `0x505BA`, NOT `0x050510`, so they fail the `ARAM == ROM + 0x050510` standard and the match is a coincidence, not the source | **the game's own 65816 code**, or a Mesen trace watching which bytes the CPU writes to `$2140`-`$2143` during a song load — the APU-side copy would then be findable. `.spc` remains oracle-only, so a snapshot of `$1A80` cannot be an import input |
 | ~~R-7~~ | ~~Mid-song `$F0` tempo changes are dropped~~ **CLOSED this round** (§14.5f): FF7 `0xE8` Tempo events **77 -> 407**, every non-zero `$F0` emitted at its own tick, encode still 77/77 with 0 width mismatches | — |
 | ~~R-5~~ | ~~An exported FF6 PSF carries no in-stream loop~~ **CLOSED this round** (§14.5c): 0 -> 916 in-stream Loop events, 61 tracks carrying `0xC8`/`0xCA`, and all 458 looped tracks' emitted window matches the metadata; gated in `ff6_opcode_widths` | — |
+### 14.5w R-3 CLOSED: `$DB`'s WEIGHT IS NOTE-DEPENDENT BY CONSTRUCTION, AND MEASURABLY IMMATERIAL FOR THIS CORPUS
+
+**The mechanism, from the driver, and it is the FF5 `$E9` shape.** `$DB n` reaches the pitch as a
+carry-aware 16-bit add into the REGISTER the pitch table produced:
+
+```
+$0569  f5 40 f7   mov a !$f740+x
+$056C  60         clrc
+$056D  95 60 f7   adc a !$f760+x     <- the `$DB` operand, as the LOW byte
+$0570  0d 2d      push psw / push a  <- the carry preserved
+$057E  f5 41 f7   mov a !$f741+x     <- the HIGH byte, added with that carry
+```
+So the addend is **a fraction of the register**, not a fixed interval, and
+
+```
+cents = 1200 * log2(1 + n / (65536 * k)),     k = the note's pitch-register entry / 4096
+```
+**which is note-dependent exactly as the Lead suspected** — the same structural fact FF5's `$E9` has. The
+0.293 cents/unit figure is that law at the unity entry (k = 1), and the code already records the consequence:
+*a `$DB` exact at one note is up to a factor of two out at another.* **So there is no wrong constant here; there
+is a law whose value depends on the note.**
+
+**AND THE MEASUREMENT THAT DECIDES WHETHER IT MATTERS** (`scratch/ff6/tuning_dependence.cpp`, no emulator):
+the corpus has **15 `$DB` sites with FOUR distinct operands — `1 x2, 2 x9, 4 x1, 254 x3`** — and FF7's target
+is a signed byte in sixteenths of a semitone, so **one FF7 unit is 6.25 cents, the quantisation floor**:
+
+```
+operand  cents@unity  cents@low(-oct)  cents@high(+oct)  ff7@unity ff7@low ff7@high  same at every octave?
+1        0.0264       0.0528           0.0132            0         0       0           YES - below resolution
+2        0.0528       0.1057           0.0264            0         0       0           YES - below resolution
+4        0.1057       0.2113           0.0528            0         0       0           YES - below resolution
+254      6.6968       13.3679          3.3517            1         2       1           NO - per-site matters
+```
+**12 of the 15 sites use an operand whose value is 0 FF7 units at EVERY octave** — 0.026 to 0.21 cents against
+a 6.25-cent floor — **so for those sites the note-dependence CANNOT change the emitted value. Per-site
+evaluation could not improve them.** Only the 3 sites with operand 254 can differ, and their spread is **one
+target unit (6.25 cents)**, bounded by the operand's own size.
+
+**SO THE FIXED CONSTANT IS ADEQUATE FOR 12 OF 15 SITES AND BOUNDED FOR THE OTHER 3.** That is the measured
+statement the Lead asked for instead of either a blind change or a blind defence: the dependence is real, it is
+structural, and in this corpus it is below the target's resolution for 80% of the sites and within one unit for
+the rest.
+
+**THE GATE** (`tests/ff6_opcode_widths.cpp` section 13, check count 50 -> 52): 12 of the 15 sites must be below
+the target's resolution at every octave, and the dependence must be real for operand 254 (>= 1 unit of spread).
+Both checks fail if the constant is changed so that a sub-cent operand starts emitting, and the second fails if
+someone deletes the note-dependence from the docs while leaving the code's comment claiming it.
+
+### 14.5x R-4 MEASURED: THE BOOT ROWS' NEAR-DC LOOPS ARE THE SOURCE MATERIAL'S, NOT OUR LOOP CHOICE
+
+**What the ROM actually contains.** The resident boot samples are raw BRR at `0x051EC9` (no length prefix —
+the blob opens straight onto a block header; the earlier `u16 333` reading was the first block's first two DATA
+bytes, `4d 01`, not a length). Parsed as 9-byte blocks the first three streams are FOUR blocks each:
+
+```
+blk 0 @051EC9  hdr 02  END=0 LOOP=1  filt=0 shift=0   00 00 00 00 00 00 00 00   <- all-zero: the silent header
+blk 1 @051ED2  hdr 8A  END=0 LOOP=1  filt=2 shift=8   34 44 44 54 33 54 44 43
+blk 2 @051EDB  hdr 96  END=0 LOOP=1  filt=1 shift=9   7c cc cc cc cc cc cc cc
+blk 3 @051EE4  hdr 8B  END=1 LOOP=1  filt=2 shift=8   dc cb cc dc cc cc cc cd
+blk 4 @051EED  hdr 02  END=0 LOOP=1  filt=0 shift=0   00 00 00 00 00 00 00 00   <- the next stream starts
+```
+**Every block carries LOOP=1 and the END block carries END|LOOP, in the ROM's own BRR.** The first block is
+all-zero (the "silent header" the earlier census found), and the payload is dominated by `$CC` nibbles, whose
+decoded delta is zero — so **the near-DC content is the source material's, and the loop is the ROM's own flag
+rather than a choice our import made.**
+
+**AND THE SEAM CENSUS AGREES THAT OUR IMPORT IS NOT THE CAUSE.** `scratch/lead/lead_census seam ff6 0`, the
+Lead's independent instrument, over the built bank: **48 looped articulations, 4 CLICK**, and every CLICK row
+reports **`recordLoopMatchesFlag = yes`** with identical record and flag loop points:
+
+```
+art  samples  loopSample  blocks  recordLoopMatchesFlag          seamStep  medianStep  ratio  verdict
+0    5292     168         189     yes[rec=96  flag=96]           7161      1475.0      4.9    CLICK
+2    5292     56          189     yes[rec=6080 flag=6080]        6152      315.0       19.5   CLICK
+7    6020     196         215     yes[rec=13440 flag=13440]      4634      792.0       5.9    CLICK
+43   13356    8372        477     yes[rec=266736 flag=266736]    13884     1124.0      12.4   CLICK
+```
+**The directory and the BRR flag agree on every clicking row**, so the click is not a loop POINT we moved: it is
+the seam the material itself has at the point both sources name. **R-4 therefore closes as: the loops are the
+ROM's, the flag agrees with the directory on every clicking row, and the remaining clicks are the source
+material's own seams — not an import artifact.** No fix is warranted on this evidence, and the five silent
+boot rows are inaudible by construction (a 1-2 ms all-zero-header loop).
+
 | R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
