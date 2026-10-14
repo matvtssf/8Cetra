@@ -3267,3 +3267,25 @@ the cartridge side of the same question and found a limit worth recording:
 * `ninja -C build-ui` refuses `ui/akseq-qt.exe` with LNK1104 whenever any instance of the app is running -- it
   does not have to be yours, and `tools/package_dist.ps1 -BuildDir build-ui` refuses for the same reason. Retry;
   do not kill.
+
+### 9.6 The standing FF4 dbass report, measured in the file a player reads
+
+"FF4's dbass no longer looping properly" is verified at every layer this tree controls, without the GUI (which
+another instance held open all round):
+
+* the BANK (`probe_ff4_loops.cpp`): id 9 is looped, ROM loop point 2400 of 2688 source samples, 21 repeats,
+  12040 SPU samples, loop length error -1.9 cents corrected by +2;
+* the SPLICED FILE (`probe_ff4_export.cpp`: build the real flag-4 bank, `replaceBankInImage` it into
+  `FF7PSF/101 The Prelude.minipsf`, read the records back out):
+
+```
+  sampleId artIndex   spuStart   spuLoop    loopOff  looped    flags at loop / last
+  9        9          $0000B770 $0000BFB0  2112      yes      $04 / $03   <-- DBASS
+```
+
+`$04` is LOOP-START at the block the record's `spuLoop` names, `$03` is END|REPEAT on the sample's last block:
+the two flags that make a PSX voice repeat rather than stop. 2112 bytes is the same figure the bank-level probe
+measured, and every FF4 one-shot in the same image reads loopOff 0 with `$00 / $01`, so nothing was turned into a
+loop. The audible result was not heard by an agent; if the report stands, the remaining candidates are the seam
+(the generator reports 3 of 28 looped rows that will click) and pitch, not the loop's existence or position.
+
