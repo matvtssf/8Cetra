@@ -49,9 +49,20 @@ click), and the loop-pitch sign was inverted in both drivers (FF5 mean fineTune 
   every song) because FF7 has no reverb feedback fade and FF6's FIR indices cannot be named — a drop with a
   count and a reason. The anchor rule is applied. **And the fades reach the FILE the user plays, not just the
   model**: across 30 exported FF5 PSFs, `psfinfo --disasm`
-  finds **32 `A9 ExpressionFade`** and **40 `AB PanFade`** events. The one open sub-question is the LENGTH unit, now **raised and tested structurally**: the fade stepper `$0A62` is
-  called from two sites inside the tempo routine `$0304`, whose only reference is a `CALL` from `$02C5`, so it
-  sits on the tick side; what remains is whether those sites are gated by the tick carry.
+  finds **32 `A9 ExpressionFade`** and **40 `AB PanFade`** events. **The file-side durations are measured**: an
+  emitted fade is **180.0 ms** (`song003`, length 96 at 184.5 BPM), **176.1 ms** (`song005`, length 192 at
+  113.9 BPM) and **220.3 ms** (`song033`, length 192 at 162.8 BPM), with the conversion
+  `ms = length × 60000 / (BPM × 48)`. **The LENGTH UNIT is the one item left RAISED**, and it is raised with
+  measurements rather than left vague: the tick hypothesis is **refuted** (a 3,148 Hz poll measured a **67.4/s**
+  counter against 130/s predicted, at the one tempo where frames and ticks differ by 2.2×), and the length is
+  **not a countdown at all** — it holds a constant value across 49–51 polls and moves with no per-poll step
+  (0 of 430 runs), i.e. a **step accumulator**, so a `frames→ticks` conversion would have changed the wrong
+  *shape* and was deliberately not built. A file-side screen then found **22 of the 24 fade-carrying exports have
+  their first fade at tick 0**, and a run on one of them caught a ~217 ms same-voice ramp against our 176.1 ms
+  (ratio 1.23) which **reverses instead of resting at its target** — recorded as a coincidence candidate, not a
+  match. The corrected instrument (watch `VOL_L` and `VOL_R` separately: a pan fade is opposing-channel and a
+  volume fade is same-channel) is named, together with the self-caught fault that made the first run miss a
+  pan fade entirely.
 * **ADSR — FIXED in BOTH drivers now, and the FF6 half was 739 commands.** FF5: one envelope for 40
   articulations became **5 on song 0 and 4 on song 6** through docs/46 (the RR-6 exponential release measured at
   7.94 ms against the SNES's 8.00 ms). FF6: the bank still carries no envelope (the ROM record is `u16 length` +
@@ -61,10 +72,11 @@ click), and the loop-pitch sign was inverted in both drivers (FF5 mean fineTune 
   workstream's counts exactly. The same census found a **documentation error the driver resolved**: docs/49's
   operand table had `$DF` and `$E0` **swapped**, and the handler bytes (five masked bits into ADSR2 7-5 for
   `$E0`) corrected it.
-* **`$DB` tuning — FIXED** (3 events; 0.293 cents per unit read from the driver's own `adc`).
+* **`$DB` tuning — FIXED, and its octave dependence is now measured rather than assumed (R-3).** The converted law is 0.293 cents/unit, and the driver shows the operand is a **carry-aware ADD into the pitch register**, so its cents weight is `1200*log2(1 + n/(65536*k))` — note-dependent. **But the corpus decides whether that matters: 15 sites with operands `1×2, 2×9, 4×1, 254×3`, and 12 of the 15 give ZERO FF7 units at every octave** (0.03–0.21 cents against FF7's 6.25-cent quantisation floor), while the three operand-254 sites differ by at most **one target unit**. So the fixed constant is adequate for 80% of the sites and bounded by one unit for the rest — a measured statement, and the opposite outcome to FF5's `$E9` below, whose corpus disproved any constant.
+* **The FF6 boot rows' near-DC loops (R-4) — measured, and the clicks are the ROM's own material.** The blob at `0x051EC9` is raw BRR whose every block carries `LOOP=1` with `END|LOOP` on the last, and the Lead's independent seam census reproduces **48 looped rows / 4 CLICK with every clicking row reporting `recordLoopMatchesFlag = yes`** (record and flag loop points identical) — so the discontinuity is the seam the material itself has where both sources say to loop, not a loop point our import moved. No fix warranted. (The same section corrects the workstream's own earlier "u16 length prefix" misreading of that blob.)
 * The remaining FF6 measurement questions are stated with their next steps and unattempted: R-1's mechanism
-  (a write-watchpoint this MCP does not expose), R-2 the depth law, R-3 `$DB`'s octave dependence, R-4 the five
-  boot rows' near-DC loops.
+  (a write-watchpoint this MCP does not expose), the **3.366x LFO timer conflict** (open, separate), and the
+  wrong-samples report (triangulated to the snapshot data — every software link proven, including upload 71/71).
 
 ## 3. Mapping modal and tuning — FIXED and looked at
 
