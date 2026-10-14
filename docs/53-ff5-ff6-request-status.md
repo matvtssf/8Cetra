@@ -100,18 +100,36 @@ promised; fixed, and falsified by construction).
 
 ## Open, with the exact next step
 
-1. **FF5 missing intros** (`111 Tenderness in the Air`, Victory). Three mechanisms are refuted (a chained table
-   entry, a data-level skip, a byte-region scan) and the capture proves the snapshot's pointers are **mid-body**
-   with the loop target 35–215 bytes deeper. The intro is material BELOW the loop target, and the decode never
-   walks it. **Next step: a capture that carries a song START**, which needs the game driven to trigger the
-   song (the `.spc` cannot supply one), or a Mesen build with watchpoints.
-2. **FF5 missing notes / late legato bend** (`101 Ahead on our Way`). The decode loses nothing measurable: 0
-   dangling holds, 0 unresolved-jump stops, every one of its 8 programs selects a sample. Our side emits
-   20–36 retriggers per sustained track. **Next step (in flight): add KON and ENVX to the voice capture** so
-   "one sustained note" can be told from "a retrigger we collapsed into a tie".
-3. **Victory's octave** (`108 Victory's Fanfare`, 8 of 211 notes reaching `$3FFF`). Articulation unity is
-   **measured and excluded** (two programs on one track at identical shift; five of eight tracks within 2.5
-   cents). **Next step (in flight): the song-7 implied-key comparison.**
+1. **FF5 missing intros — FIXED, and it was us deleting them.** The trim dropped every note before a looping
+   track's loop point. Its premise was right (the fixture's `dp $0C` is a mid-pass position — the live driver
+   reaches addresses *below* it, and Victory's own restart set lands on those minima) but its conclusion was
+   wrong: the material between the entry and the loop target is the **first pass the song plays**, not a
+   previous pass's tail. A content test with no addresses in it — does the pre-loop (key, duration) sequence
+   appear as a contiguous run of the loop body's own sequence? — split the corpus: **100 of 135 tracks carry
+   openings (2,397 notes), 35 carry genuine tails (286 notes)**, and on substantial pre-loops it is **54 against
+   10**. The drop is now **conditional**, with the threshold (`>= 8` notes) and the asymmetry justified in code
+   (an opening called a tail deletes music; a tail called an opening replays a few notes, so ambiguity keeps).
+   Through the shipped binary: `111 Tenderness in the Air` **340 -> 456 notes** (`events 887 notes 456`, loop
+   intact), `108 Victory's Fanfare` **211 -> 291**. Pinned in **both** directions: removing the condition fails
+   the per-song checks at 340/211, never dropping fails the tail check.
+2. **FF5 missing notes / late legato bend** (`101 Ahead on our Way`). The missing-notes half is largely the same
+   defect as item 1 — its tracks 0/2/4/6 were in the 100 restored openings — and the decode loses nothing else
+   measurable: 0 dangling holds, 0 unresolved-jump stops, every one of its 8 programs selects a sample. The
+   "legato" half is narrowed to two candidates by measurement: **one melodic track re-attacks at 2.46x the
+   hardware's fastest voice while two are at or below it** (tracks 2/4/6/7 are percussion, where per-hit
+   re-attack is correct), or the **envelope shape** — the next measurement is the cartridge's ENVX rise time per
+   note against the envelopes our converter emits from docs/46.
+3. **Victory's octave** (`108 Victory's Fanfare`). Articulation unity is **measured and excluded** (two programs
+   on one track at identical shift; five of eight tracks within 2.5 cents), and the implied-key comparison found
+   **no legal voice-to-track pairing** (three voices hold the same SRCN), so its ±10–17 semitone spread is the
+   ownership confound rather than a tuning offset. **The live lead is the decoder's own admission**:
+   `akao_snes_v3.cpp:850` starts every track at an ASSUMED octave (`kFf5OctaveStartDefault`) and the decoder's
+   diagnostic says the origin is unestablished — our keys reach 103 where the cartridge's material for that
+   articulation tops out at 83, which is the shape of one octave too many. **Next step: read the driver's own
+   octave field from its `$E5`/`$E6` handlers** (is it masked or range-checked?) **and what initialises it
+   before the first `$E4`** — the captured per-song zero page is the candidate origin. The repeating
+   `E5 0B 47 74` figure is NOT a desync, by the way: `noteIndex = opcode / 15` makes it noteIndex 0/4/7 — a
+   rising triad with a constant duration index.
 4. **FF5's LFO oracle** and **the fade carry gate** — both need a trace/watchpoint this MCP does not expose.
 5. **FF6 wrong-samples report** — triangulated: every software link is verified (program->row join, naming,
    library hashes 0/71, slot map 0/77, exported records, **upload 71/71**, pitch rate-corrected). The only
