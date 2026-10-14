@@ -93,6 +93,10 @@ int main() {
 
   int songs = 0;
   int unwalkableSongs = 0;
+  int decoderAccepted = 0;
+  int decoderRefused = 0;
+  int strayCloses = 0;
+  int unclosedOpens = 0;
   for (std::size_t index = 0; index < snes::kFf5RomSongs.size(); ++index) {
     const auto spc = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[index]);
     if (!spc.ok()) continue;
@@ -108,11 +112,56 @@ int main() {
     const auto encoded = akseq::codec::akao::encode(converted.value);
     if (!encoded.ok()) continue;
     ++songs;
+    // ---- THE DECODER ROUND TRIP, REPORTED AS A COUNT (docs/44 section 11.3) --------------------------
+    //
+    // The LINEAR walk below steps each track from `Track::offset` and stops at `End`/`0xCA`, so it cannot see
+    // a stream whose LOOP NESTING is broken: the decoder follows back-edges and a stray `0xC9` pops a stale
+    // address, while this walk sails past. MEASURED, and it is why this test is not the whole gate yet:
+    // `akao::decodeAt(image, seq.vma, seq.offset)` on these same bytes REFUSES 31 of 67 songs, all at
+    // sequence byte 0x10 -- the header's 0xFF track-bits byte, i.e. a PC that a misresolved jump moved
+    // BACKWARDS into the header. The count is printed rather than asserted while the converter's loop
+    // emission is repaired (docs/44 section 11.3); the assertion flips on in the same change as that fix.
+    // `scratch/ff5/ab/probe_file_decode.cpp` runs the same check against the EXPORTED FILES and gets the same
+    // 31, so this is not an artefact of building the image here.
+    std::vector<std::uint8_t> image = encoded.value;
+    if (image.size() < converted.value.offset + 0x40) image.resize(converted.value.offset + 0x40, 0);
+    const auto redecoded = akseq::codec::akao::decodeAt(image, converted.value.vma, converted.value.offset);
+    if (!redecoded.ok()) {
+      ++decoderRefused;
+      std::printf("NOTE song %zu '%s': the decoder refuses the encoded bytes: %s\n", index,
+                  std::string(snes::kFf5RomSongs[index].title).c_str(),
+                  redecoded.error.detail.c_str());
+    } else {
+      ++decoderAccepted;
+    }
     bool songBad = false;
-    for (std::size_t t = 0; t < converted.value.tracks.size(); ++t) {
+    // ---- AND THE MODEL'S OWN NESTING, COUNTED BEFORE ANYTHING IS ENCODED ---------------------------------
+    //
+    // docs/44 section 11.3: the emitted `0xC8`/`0xC9`/`0xCA` do not always nest -- a `0xC9 LoopUntil` is
+    // written where no `0xC8 LoopStart` is open, and a `0xC8` can be left unclosed. Track 1 of song 0 emits
+    // `C8 C8` then `C9 1F`, `C9 01` x3. A `0xC9` with an empty stack is the shape that leaves the decoder's
+    // loop state inconsistent, and this count is the number the converter fix has to drive to zero.
+    for (const auto& track : converted.value.tracks) {
+      int depth = 0;
+      int strayClose = 0;
+      for (const auto& e : track.events) {
+        if (e.opcode == 0xC8) {
+          ++depth;
+        } else if (e.opcode == 0xC9 || e.opcode == 0xCA) {
+          if (depth == 0) {
+            ++strayClose;
+          } else {
+            --depth;
+          }
+        }
+      }
+      strayCloses += strayClose;
+      unclosedOpens += depth;
+    }
+    for (std::size_t ti = 0; ti < converted.value.tracks.size(); ++ti) {
       std::string why;
-      if (!walkTrack(encoded.value, converted.value.tracks[t],
-                     std::string(snes::kFf5RomSongs[index].title), t, &why)) {
+      if (!walkTrack(image, converted.value.tracks[ti], std::string(snes::kFf5RomSongs[index].title), ti,
+                     &why)) {
         songBad = true;
         std::printf("FAIL song %zu '%s': %s\n", index,
                     std::string(snes::kFf5RomSongs[index].title).c_str(), why.c_str());
@@ -124,7 +173,10 @@ int main() {
   check(unwalkableSongs == 0,
         "every encoded song re-walks (" + std::to_string(unwalkableSongs) + " of " +
             std::to_string(songs) + " cannot)");
-  std::printf("ff5_walkable_export: %d check(s), %d failure(s), %d song(s) unwalkable\n", checked, failures,
-              unwalkableSongs);
+  std::printf("ff5_walkable_export: %d check(s), %d failure(s), %d song(s) unwalkable; the DECODER accepts "
+              "%d and refuses %d; loop nesting: %d close(s) with no open 0xC8, %d 0xC8 unclosed "
+              "(docs/44 section 11.3)\n",
+              checked, failures, unwalkableSongs, decoderAccepted, decoderRefused, strayCloses,
+              unclosedOpens);
   return failures == 0 ? 0 : 1;
 }

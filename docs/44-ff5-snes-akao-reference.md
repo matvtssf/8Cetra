@@ -4260,16 +4260,90 @@ failure, not a pass.
   track data is. The reader is reaching that address through the header, and the dump above is what a
   case-by-case comparison of the two headers has to start from.
 
-**WHAT REMAINS.** The exported file's sequence bytes and the in-memory encoded bytes disagree; the next
-measurement is a byte-level diff of the two for one failing song (song 19), which needs the PSF body's sequence
-region read out of the image at `AKAO + 0x14` rather than at the image base. The gate
-`tests/ff5_walkable_export.cpp` covers the in-memory half and will not catch this until it reads the file.
+### 11.4 THE CAUSE: 1,089 STRAY LOOP CLOSES, AND THE DECODER ROUND TRIP AT 31/67 -> 0/67 (FIXED)
+
+**The gate found it, exactly as predicted.** `tests/ff5_walkable_export.cpp` was rewritten to call the DECODER on
+the bytes the encoder produces -- `akao::decodeAt(image, seq.vma, seq.offset)` -- instead of walking them by hand.
+A hand walk steps `1 + operands` and stops at `End`/`0xCA`, so it cannot see a stream whose LOOP NESTING is
+broken: the decoder follows back-edges and a stray close moves the PC where the linear walk sails past. The
+result, before the fix:
+
+| | before | after |
+|---|---|---|
+| songs whose encoded bytes `akao::decodeAt` REFUSES | **31 of 67** | **0 of 67** |
+| `0xC9`/`0xCA` closes emitted with NO open `0xC8` | **1,089** | **0** |
+| `0xC8` left unclosed | 5 | **0** |
+| exported FILES refused by the decoder (`probe_file_decode.cpp`, 67 files) | 31 | **0** |
+| exported files refused by `psfinfo --disasm` (`walkable_all.ps1`) | 25 | **0** |
+| `ctest` (whole suite) | 70/70 | **70/70** |
+
+**The cause, named: a stray `$F1 LoopEnd` was emitted as a stray `0xC9 LoopUntil`.** The converter's `$F1`
+handler fell back to `passes = 1` when its loop stack was empty and emitted `0xC9 1` anyway. The emitted
+sequences therefore carried 1,089 closes with no open, and a `0xC9` with an empty loop stack is NOT inert in the
+reader: the loop state goes inconsistent and the PC is moved by a back-edge the track should never have taken,
+ending the walk inside the sequence header -- which is why every refusal reported the same byte, the header's
+`0xFF` track-bits byte. The sources carry more `$F1` than `$F0` because a track's walk and its source stream are
+not the same list: a walk that follows a backward `$FA` reads a shared loop body twice, and `$F1` sites inside
+that body land in a track that never saw the matching `$F0`.
+
+**AND THE SYMMETRIC LEAK, FIXED IN THE SAME CHANGE.** The `$F1` fix left 5 `0xC8 LoopStart`s open at their
+track's End across the corpus (a `$F0` whose `$F1` the walk never reached). A leaked open is benign in today's
+reader -- it falls through to `End` -- but the reader's loop stack is left holding an address that any later
+close would silently spend, so the converter now closes every open it still holds at the track's end with
+`0xCA LoopAgain`, which is what an FF5 `$F0` with no `$F1` means. Stray closes 1,089 -> **0**, leaked opens
+5 -> **0**, decoder round-trip 31 -> **0**, and the whole suite **70/70**.
+
+**The fix, in `akao_snes_v3_convert.cpp`'s `$F1` case:** a close with nothing open is DROPPED rather than guessed
+at, with a tally naming it. The driver's own behaviour for a stray `$F1` is to fall through, and a dropped close
+leaves the music exactly as the source plays it. `ctest -R 'ff5_|ff4_import|gate_'` **17/17**, zero warnings,
+and the whole suite **70/70**.
+
+**WHAT THE FIX COMMIT MUST SAY, because it is the assertion's anchor:** without it the decoder count returns to
+31 of 67 and the loop-nesting count to 1,089; the gate prints both numbers today and they are the evidence.
+
+**AND THE TWO READINGS THAT WERE WRONG, RECORDED SO THEY ARE NOT RE-DERIVED.** Two of my own conclusions this
+round were refuted by measurement and are withdrawn rather than left standing:
+
+1. **"THE TRACK POINTERS ARE 2 BYTES TOO LARGE."** They are not. The writer stores `track.offset - (entry + 2)`
+   and the reader computes `p + 2 + value`, so a stored `0x000E` resolves to `0x24`, which IS the track's first
+   byte. My `0x22` came from omitting the reader's `+2`. The Lead refuted this from the code and from
+   `scratch/lead/export_diff.exe`, and the fix is not in the pointer table.
+2. **"THE EXPORT PATH DIFFERS FROM THE MODEL."** It does not: `export_diff.exe` diffs the file's sequence region
+   against `akao::encode(converted)` and finds ONE difference in the whole stream -- the `id` u16 at `+0x04`,
+   which is the song's table ordinal and correct. The bytes are wrong in the MODEL, and the file carries them.
+
+Both wrong readings are kept because the thing that settled them is the thing this section exists for: the gate
+had to call the actual walker. A hand-rolled walk that shares the encoder's assumptions cannot be the check on
+the encoder.
+
+**AND THE WRONG TURN THAT COST THIS ROUND AN HOUR, LEFT IN PLACE AS A WARNING.** I read the pointer table at
+three candidate bases (`scratch/ff5/ab/ptrdump.py`) and compared `0x14 + ptr[t]` against the track offsets, got
+`0x22` against `0x24`, and concluded the pointers were two bytes too large -- proposing a change to
+`akao_encode.cpp`. **THAT IS WRONG AND MUST NOT BE ACTED ON.** The reader computes
+`trackOffset = p + kTrackPointerSize + readLe16(&seq[p])` (the `+2`), and the writer stores
+`track.offset - (entry + kTrackPointerSize)`, so `0x14 + 2 + 0x0E = 0x24`, which is exactly the track's first
+byte. My `0x22` came from omitting the reader's `+2`. Nothing is wrong with the pointer table: the full byte diff
+(`scratch/lead/export_diff.exe`) shows the file's sequence is the encoder's, all 1,122 bytes, with ONE difference
+in the whole stream -- the `id` u16 at `+0x04`, which is the song's table ordinal and correct. The real cause is
+section 11.4's stray loop closes, and the lesson is that a hand-rolled offset comparison is not a reading of the
+reader.
 
 **AND ONE FALSE LEAD OF MY OWN, RECORDED BEFORE IT COULD BE QUOTED.** I reported to the Lead that `--disasm`
 behaves differently with and without a track cap, and it does not: song 19 fails all three ways (no cap, cap 40,
 cap 900). What I had done was read `events 712 notes 340 ...` out of the *Tenderness* disassembly and attribute it
 to the *dragon* file in the same round. A per-file check settled it in one command; the lesson is the section's
 own, that a number is only a measurement if it names the file it came from.
+
+**AND THE ERROR'S COORDINATE SYSTEM, PINNED SO THE NEXT READER DOES NOT HAVE TO RE-DERIVE IT.** The failure comes
+from `akao_seq.cpp` line 328:
+
+    return fail<Track>(Code::UnknownOpcode,
+                       "track " + N + ": opcode 0x" + hex(op) +
+                           " has no established meaning (VGMTrans maps it to EVENT_UNIMPLEMENTED)", cur);
+
+so the printed `(at +0x...)` is `cur`, an index into the sequence the reader was handed, and the `+` is this
+project's offset formatting rather than a claim about the image. `cur = 0x10` is sequence byte 0x10, the header's
+`FF` track-bits byte -- and the mechanism that put it there is section 11.4's, not a mistyped pointer.
 
 
 

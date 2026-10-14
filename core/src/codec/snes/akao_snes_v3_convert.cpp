@@ -899,12 +899,26 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
 
     case 0xF1: {  // LoopEnd
       std::uint8_t passes = 1;
-      if (!build.loopCounts.empty()) {
-        passes = build.loopCounts.back();
-        build.loopCounts.pop_back();
-      } else {
-        tally.bump("$F1 with no matching $F0");
+      if (build.loopCounts.empty()) {
+        // ---- A STRAY `$F1` MUST NOT BECOME A STRAY `0xC9`, WHICH CORRUPTS THE DECODER ----------------
+        //
+        // MEASURED (docs/44 section 11.3): the emitted sequences carry **1,089** `0xC9 LoopUntil`/`0xCA
+        // LoopAgain closes with NO open `0xC8 LoopStart`, and the FF5 sources carry more `$F1` than `$F0` --
+        // because a track's walk and its source stream are not the same list (a decoder that follows a
+        // backward `$FA` reads the loop body twice, and `$F1` sites inside the shared body land in a track
+        // that never saw the matching `$F0`). A `0xC9` with an empty loop stack is not inert: the reader's
+        // loop state goes inconsistent, the PC is moved by a back-edge it should never have taken, and the
+        // walk ends inside the sequence header. That is the defect this round found: `akao::decodeAt` on our
+        // own encoded bytes REFUSES 31 of 67 songs.
+        //
+        // So a close with nothing open is DROPPED rather than guessed at. The driver's own behaviour for a
+        // stray `$F1` is to fall through (there is no enclosing loop to spend the count on), and a dropped
+        // close leaves the music exactly as the source plays it.
+        tally.bump("$F1 with no matching $F0 dropped rather than emitted as a stray 0xC9");
+        break;
       }
+      passes = build.loopCounts.back();
+      build.loopCounts.pop_back();
       if (passes == 0) {
         // AN INFINITE FF5 LOOP IS EMITTABLE, AND THE COMMENT HERE USED TO SAY IT WAS NOT.
         //
@@ -1401,6 +1415,18 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     }
 
     // ---- the tail ----------------------------------------------------------------------------
+    // ---- AND EVERY `0xC8` THIS TRACK OPENED IS CLOSED, OR THE NESTING LEAKS --------------------------
+    //
+    // MEASURED (docs/44 section 11.4): 5 `0xC8 LoopStart`s across the corpus were left open at the track's
+    // End. A leaked open is benign in today's reader -- it falls through to `End` -- but it is not a state a
+    // converter should emit: the reader's loop stack is left holding an address, and any later close in the
+    // same track silently spends it. So an open the source never closed is closed HERE, with `0xCA LoopAgain`,
+    // which is what an FF5 `$F0` with no `$F1` means: the driver returns to the loop's start for ever.
+    while (!build.loopCounts.empty()) {
+      build.loopCounts.pop_back();
+      build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+      tally.bump("a $F0 with no matching $F1 closed with 0xCA LoopAgain at the track's end");
+    }
     if (source.loopsForever && loopStartEmitted) {
       // A TRACK THAT LOOPS FOR EVER IS CLOSED WITH THE BACK-EDGE, NOT WITH `End`. The driver's `0xCA`
       // LoopAgain returns to the enclosing `0xC8` for ever, which is the FF5 behaviour being reproduced; an
