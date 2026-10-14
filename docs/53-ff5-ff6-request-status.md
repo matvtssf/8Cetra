@@ -28,16 +28,6 @@ click), and the loop-pitch sign was inverted in both drivers (FF5 mean fineTune 
   *"sequences are jumbled / out of order"*.
 * **Tempo — FIXED:** a frozen output clock swallowed mid-song changes (`211 -> 240` emitted `0xE8`; songs with
   a short read **17 -> 0**; Tenderness `1 of 9 -> 9 of 9`).
-* **ADSR — FF5 FIXED, and FF6's is now IN FLIGHT because a census found the real cause.** FF5 went from one
-  envelope for 40 articulations to **5 on song 0 and 4 on song 6**, converted through
-  [46-snes-psx-adsr-conversion.md](46-snes-psx-adsr-conversion.md) (attack, sustain and the RR-6 exponential
-  release at 7.94 ms against the SNES's 8.00 ms); FF4's GAIN envelope is gone. For FF6, the bank keeps the
-  neutral envelope for two measured reasons (the ROM bank record is exactly `u16 length` + BRR with **no
-  envelope field anywhere**, and the runtime `$1A80` table is patched per-song while the game runs) — **but those
-  are measurements about the BANK, and the SEQUENCE carries its own envelope: `$DD`/`$DF`/`$E0` (attack rate,
-  sustain rate, sustain level) are used 739 times across 36 of the 77 songs and were being DROPPED as one class
-  with a reason that is true only of `$E1 AdsrDefault`, which no song uses.** FF5's converter already converts
-  exactly those fields through docs/46, so FF6's are being converted now, with a gate anchored on the 739.
 * **LFO — FF6 FIXED against a cartridge measurement; FF5's mapping verified, its oracle missing.** The FF6 law
   was **76x too fast** (`f = increment * 36.8664 / 512` predicted 36.87 Hz; headless Mesen measured
   **0.4847 Hz** at one sample per frame). Corrected to `f = increment * 124.0736 / 131072`, clamps
@@ -50,13 +40,27 @@ click), and the loop-pitch sign was inverted in both drivers (FF5 mean fineTune 
   the cartridge (was 3) and **no regressions**; FF6's bank agrees with the hardware's BRR loop bit on **all 71
   rows**, and an exported PSF now carries the loop (**0 -> 916** in-stream events, all 458 windows matching the
   metadata).
-* **Fades and volume — enumerated, nothing silently lost.** FF5: `$D2` 1843 -> 1865 `0xA8`, `$D3` **104 ->
+* **Fades, volume and tempo fades — FIXED for both drivers, nothing silently lost.** FF5: `$D2` 1843 -> 1865 `0xA8`, `$D3` **104 ->
   104** `0xA9`, `$D4` 710 -> 806 `0xAA`, `$D5` **96 -> 96** `0xAB`, `$F4` **6 -> 6** `0xE9`, `$F5` 1 -> 1,
-  `$F6` **used by no song**, so even that limitation carries a zero count. The anchor rule is applied. **And
-  the fades reach the FILE the user plays, not just the model**: across 30 exported FF5 PSFs, `psfinfo --disasm`
+  `$F6` **used by no song**, so even that limitation carries a zero count. FF6: `$C5` **570 -> 570** `0xA9`,
+  `$C7` **225 -> 225** `0xAB`, and two gaps this round's cross-driver census found are now closed — **`$F1
+  TempoFade` 12 sites -> 12 `0xE9`** (it had been dropped for a reason FF5's own converter disproves) and
+  **`$F4 MasterVolume` 38 sites -> 38 `0xA3`**. FF6's `$F7`/`$F8` echo fades stay dropped (81/80 sites, i.e.
+  every song) because FF7 has no reverb feedback fade and FF6's FIR indices cannot be named — a drop with a
+  count and a reason. The anchor rule is applied. **And the fades reach the FILE the user plays, not just the
+  model**: across 30 exported FF5 PSFs, `psfinfo --disasm`
   finds **32 `A9 ExpressionFade`** and **40 `AB PanFade`** events. The one open sub-question is the LENGTH unit, now **raised and tested structurally**: the fade stepper `$0A62` is
   called from two sites inside the tempo routine `$0304`, whose only reference is a `CALL` from `$02C5`, so it
   sits on the tick side; what remains is whether those sites are gated by the tick carry.
+* **ADSR — FIXED in BOTH drivers now, and the FF6 half was 739 commands.** FF5: one envelope for 40
+  articulations became **5 on song 0 and 4 on song 6** through docs/46 (the RR-6 exponential release measured at
+  7.94 ms against the SNES's 8.00 ms). FF6: the bank still carries no envelope (the ROM record is `u16 length` +
+  BRR, and the runtime `$1A80` table is patched per song), but **the SEQUENCE carries one and it was being
+  dropped** — `$DD` **304 sites -> 304 `0xAD`**, `$E0` **431 -> 431 `0xAF`**, `$DF` **4 -> 4 `0xB1`**, with `$E1`
+  (0 sites) the only command that genuinely has no source. Verified by the Lead's own opcode census, matching the
+  workstream's counts exactly. The same census found a **documentation error the driver resolved**: docs/49's
+  operand table had `$DF` and `$E0` **swapped**, and the handler bytes (five masked bits into ADSR2 7-5 for
+  `$E0`) corrected it.
 * **`$DB` tuning — FIXED** (3 events; 0.293 cents per unit read from the driver's own `adc`).
 * The remaining FF6 measurement questions are stated with their next steps and unattempted: R-1's mechanism
   (a write-watchpoint this MCP does not expose), R-2 the depth law, R-3 `$DB`'s octave dependence, R-4 the five
@@ -135,3 +139,12 @@ promised; fixed, and falsified by construction).
    library hashes 0/71, slot map 0/77, exported records, **upload 71/71**, pitch rate-corrected). The only
    remaining candidate is the **snapshot data the join was derived from**, which is oracle-only. If you can
    hear a specific wrong sample, naming the song and the instrument is what would let it be chased further.
+6. **R-8, FOUND THIS ROUND AND OPEN: some FF6 exports cannot be READ.** `psfinfo --disasm` rejects the exported
+   PSF with `TrackOutOfRange: track 1 ran past the sequence end` — reproduced by the Lead independently through
+   the shipped binary on songs **29** (at 204) and **55** (at 1577). It is the same *class* as this round's
+   biggest FF5 find (a stream the converter wrote that no reader can walk), it is **not** caused by the new ADSR
+   or tempo-fade conversion (the workstream disabled both and the same song still failed), and the pattern is the
+   `$F1` songs: 0/1/2 disassemble, 29/36/55/75/76 fail. It blocks independent verification of any FF6 export for
+   those songs and it is the FF6 workstream's top item. Next step: make the FF6 gate call the **decoder** on the
+   encoder's bytes (the FF5 side learned that a width gate cannot see a layout that does not close), then walk
+   track 1 until the PC exceeds the sequence length and name the command that moved it.
