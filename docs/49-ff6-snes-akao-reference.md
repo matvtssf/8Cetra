@@ -1421,6 +1421,83 @@ every looped track carries a `0xC8`; every looped track is closed with `0xCA`; t
 everything); and the corpus really carries the pairs (a floor, so the check cannot pass vacuously). Check
 count 16 -> 21.
 
+### 14.5d THE MISALIGNMENT: the loop-length correction had its SIGN INVERTED
+
+**The user's report**: *"all their samples are misaligned"*, alongside *"the sequence isn't having any
+errors"* — so a pitch defect, not a decoding one. Measured as a DISTRIBUTION over the 71 articulations
+(`scratch/ff6/misalign.cpp`), which is what separates the three candidate causes:
+
+| candidate | prediction | measured |
+|---|---|---|
+| a constant offset | one non-zero correction everywhere, or a uniform ratio | **no**: `unityKey` is 72 on all 71 rows and 31 rows carry a correction of exactly 0 |
+| a per-sample error | corrections scattered by row | **yes, but only the looped rows**: 40 of the 40 non-zero corrections are on looped rows, and 0 on the 31 one-shot rows |
+| a shifted join | a row carrying its neighbour's numbers | **no**: the Lead's `ff6map <song>` checked the track list's row against the bank's `programMap` and found 0 disagreements on song 0 |
+
+**So the only per-row pitch quantity in the bank is the loop-length correction**, and it was being applied
+with the wrong SIGN.
+
+**The arithmetic.** A looped tone's sounding pitch is `register / loop duration`, so a loop body that came out
+LONGER than the ideal plays FLAT. `loopErrorCents` is `1200*log2(ideal/actual)`, which is therefore already
+the sounding error — negative when the loop is long. The correction that cancels it is its NEGATIVE.
+`buildFf6BankForImport` did `+round(loopErrorCents)`, which doubles the error; MEASURED:
+
+```
+actual=990, ideal=1000  ->  loopErrorCents = +17.40
+   FF6 (was):  +17  -> residual sounding error  +34.4 cents   (DOUBLES)
+   FF4/FF5:    -17  -> residual sounding error   +0.4 cents   (CANCELS)
+```
+
+**FF4 and FF5 had it right all along on the identical quantity and from the identical pipeline** —
+`row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)` in FF4's builder, and the same in FF5's.
+FF6 was the only one of the three with the sign backwards.
+
+**Changed and measured.** The line is now `-round(loopErrorCents)`. Per-row distribution after
+(`scratch/ff6/misalign.cpp`): **mean correction +1.0 -> -1.0 cents**, worst |cents| 28 on both sides of the
+change (the sign flips, the magnitude is the fix's target and stays), 40 looped rows corrected, 0 one-shot
+rows. The residual error per row therefore falls from up to ~57 cents (2 x 28) to at most ~1 cent of rounding.
+The bank's byte size, loop counts and seam numbers are unchanged: `71 articulation(s) (48 looped, 23
+one-shot), 421,376 bytes`.
+
+**The bound, stated rather than implied.** The correction only exists on LOOPED rows, so a one-shot sample
+plays at its natural rate and cannot be misaligned by the bank at all. If the user is still hearing an
+alignment problem after this, it is on looped material or it is not a bank-tuning defect, and the next step is
+a RENDERED pitch (`psfinfo --voice-trace`, or the app's MCP) rather than any further reading of the bank.
+
+### 14.5e THE TEMPO LAW, verified against VGMTrans' own constants — and the real tempo defect is the dropped changes
+
+**The law is right, and it now has two independent sources rather than one.** `docs/46`'s
+`AkaoSnesSeq::getTempoInBPM` (VGMTrans, `scratch/ff6/vgmtrans_src`) is
+
+```
+BPM = 60000000 / (SEQ_PPQN * (125 * TIMER0_FREQUENCY)) * (tempo / 256)      SEQ_PPQN = 48
+```
+and for `AKAOSNES_V4` (FF6) its `TIMER0_FREQUENCY` is **0x27** — which is byte for byte the constant
+`ff6BpmForTempoOperand` already used. `docs/46`'s `AkaoSnesSeq.cpp` also names the EVENT MAP the operand comes
+from: `EventMap[0xf0] = EVENT_TEMPO` with one operand, `EventMap[0xf1] = EVENT_TEMPO_FADE` — so `$F0` is the
+tempo and `$F1` is the fade, exactly as this project's decoder reads them.
+
+**The target side**, from `AkaoSeq::getTempoInBPM` (VGMTrans' PSX driver):
+```
+BPM = 60 / (ppqn * (65536/period) * (0x43D1 / (33868800/8)))   ->   BPM = period * 0.00465120
+```
+which is precisely `kBpmPerPeriod = 60 * 4233600 / (48 * 65536 * 17361)` in `akao_snes_v1.h`, and
+`ff6PeriodForTempoOperand` uses its exact inverse. **So source law and target law are both VGMTrans' and they
+agree**: operand 75 -> 75.12 BPM -> period 16151 -> 75.12 BPM, which is the `tempo 16151` the PSF SPU oracle
+measured on an exported FF6 song.
+
+**THEREFORE THE TEMPO DEFECT IS NOT THE LAW, and the corpus says what it is:**
+
+```
+390 x $F0 Tempo sites in the source stream
+ 77 x an FF7 Tempo event emitted (one per song, the LAST operand)
+312 x "a mid-song $F0 tempo change dropped: AKAO holds ONE tempo per song"
+ 23 x "a song with MORE THAN ONE $F0: only the last is written"
+```
+There are **390 tempo writes across the 77 songs and the converter emits 77** — one per song, the last one.
+FF6's `$F0` can change the tempo mid-song, and AKAO's header carries a single period, so a song that changes
+tempo plays every section at its final tempo. That is the "tempos are off" shape, and it is a real,
+counted loss rather than a wrong constant. Carried as **R-7** below.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |
@@ -1429,6 +1506,7 @@ count 16 -> 21.
 | R-2 | The cents-per-depth-unit law for the LFO depth (docs/50 §2.2) | the same capture at two known depths; the current conversion states its bound and does not claim a law |
 | R-3 | `$DB`'s note-dependence: FF6's addend is register-proportional, FF7's is a flat interval | a trace at two octaves with the same `$DB` operand |
 | R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. The driver's per-program table is ARAM `$1A80`, which is RUNTIME-BUILT (`$19B6` is the driver image's end) and cannot be read from the ROM; an attempt to read ROM `0x051F90` as it produced 54 plausible-looking envelopes and was RETRACTED (§14.5a) | the driver's table-initialisation code, or a live capture of `$1A80` -- `.spc` is oracle-only here, so the init code is the route |
+| R-7 | **Mid-song `$F0` tempo changes are dropped**: 390 `$F0` sites across the 77 songs, 77 FF7 Tempo events emitted (one per song, the last operand), 312 changes dropped. A song that changes tempo plays every section at its final tempo (§14.5e) | an FF7 tempo event per `$F0` (the target's `0xE8` is a sequence command, so this is expressible); needs a per-song before/after on the emitted timeline |
 | ~~R-5~~ | ~~An exported FF6 PSF carries no in-stream loop~~ **CLOSED this round** (§14.5c): 0 -> 916 in-stream Loop events, 61 tracks carrying `0xC8`/`0xCA`, and all 458 looped tracks' emitted window matches the metadata; gated in `ff6_opcode_widths` | — |
 | R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
 

@@ -2655,7 +2655,22 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     // than a per-slot table the way FF5's is, so there is no slot tuning to add here -- and inventing one
     // would be a different kind of wrong from leaving it out. The resampling error is ours and is applied.
     art.unityKey = 72;
-    art.fineTuneCents = isLooped ? static_cast<int>(std::lround(loopErrorCents)) : 0;
+    // THE CORRECTION'S SIGN, WHICH WAS INVERTED, AND IT IS THE USER'S "ALL THE SAMPLES ARE MISALIGNED".
+    //
+    // A looped tone's sounding pitch is `register / loop duration`, so a loop body that came out LONGER than
+    // the ideal plays FLAT. `loopErrorCents` is `1200*log2(ideal/actual)`, which is therefore ALREADY THE
+    // SOUNDING ERROR -- negative when the loop is long. The correction that cancels it is its NEGATIVE.
+    //
+    // This line used to ADD it (`+round(loopErrorCents)`), which DOUBLES the error instead of removing it:
+    // MEASURED, `scratch/ff6/misalign.cpp` and the arithmetic in docs/49 section 14.5d -- a 990-sample loop
+    // against an ideal 1000 has `loopErrorCents = +17.4`, and adding +17 leaves a residual of **+34.4 cents**
+    // while subtracting it leaves **+0.4**. That is up to ~57 cents on the rows this affects (the corpus's
+    // worst single correction is 28, doubling to 56), on 40 of the 71 articulations.
+    //
+    // FF4's builder has had the right sign all along on the identical quantity and from the identical
+    // pipeline -- `row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)` -- and FF5's does the
+    // same, so FF6 was the only one of the three getting it backwards.
+    art.fineTuneCents = isLooped ? -static_cast<int>(std::lround(loopErrorCents)) : 0;
     if (isLooped) ++looped;
     articulationForRow[i] = static_cast<std::int32_t>(bank.articulations.size());
     bank.articulations.push_back(art);
