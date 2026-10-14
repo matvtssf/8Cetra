@@ -4946,5 +4946,56 @@ prevents on THIS capture. The measurement that closes it is a capture where one 
 one track by count and contour, or an export-side read of the ADSR our converter writes for the song whose voice
 this is; both are named here rather than assumed.
 
+**CORRECTED: THE CARTRIDGE'S ATTACK IS INSTANT, AND THE ~666 ms CLIMB ABOVE IS NOT AN ATTACK.** The comparison was
+then run export-side, and it retracts this section's own sentence (`probe_adsr_table.py`, `probe_adsr_rise.cpp`):
+
+| what | value |
+|---|---|
+| `$1AC0`, the per-patch ADSR table (all 68 fixtures) | slots 0–8 = `ADSR1 $FF`, `ADSR2 $E0/$E1/$EC/$F2/$F0` → **AR 15 (INSTANT)**, DR 7, SL 7; slot 9 = `$0000` (unused) |
+| `$1A80`, the driver's default envelope | `ADSR1 $FF ADSR2 $E0` → **AR 15 (INSTANT)** |
+| what our converter emits (`--snes-song 0`) | `AdsrAttack op AD $41` — **`kFf5AttackRateToFf7[15] = 65`**, the table's own row for AR 15 — plus `B0 $08 $0F` and `B1 $7F/$4A/$2E` tracking each slot's SR |
+
+**So the conversion is faithful and the cartridge's instrument envelopes are instantaneous by design.** A voice
+with AR 15 cannot spend 666 ms climbing as part of its ATTACK, so the ENVX rises measured above are a
+**modulation effect** (pitch modulation dragging the envelope reading, or the rising-edge rule catching a
+modulated sustain), not the attack. **The corrected statement: the attack is instant, so "bending the note a
+quarter note after it starts like a legato" is NOT the attack shape** — and no code changed, because nothing
+measured here is wrong in the converter; only this section's sentence was.
+
+**WHERE THE PHRASE POINTS NOW.** With the envelope excluded and the note stream measured (§11.11: track 3 the
+only over-retriggerer at 2.46×, tracks 1 and 5 at or below the hardware), the remaining candidate is the
+**pitch-modulation family**: `$D6 PitchSlide` (715 sites / 14 songs, emitted) and `$D7 VibratoOn` (134 sites,
+delay operands 4..64, emitted verbatim). A vibrato delay of one quarter note at 141 BPM is ≈0.43 s ≈ 26 frames,
+inside our emitted range — so whether ours ARRIVES at the right time under a different tempo is the measurable
+question, and its unit is §11.17.
+
+### 11.17 THE FADE LENGTH AND THE VIBRATO DELAY: ONE ROUTINE FAMILY, ONE OPEN UNIT
+
+**The counters, from the handlers** (`probe_d7_site.py`; handler addresses resolved through the dispatch tables):
+
+| command | handler | operands | counter cells it writes |
+|---|---|---|---|
+| `$D3` volume fade | `$06AE` | 2 (length, target) | `$0034`/`$0035` (the length), `$FA80+X` |
+| `$D5` pan fade | `$073C` | 2 | `$0034`/`$0035`, `$FA81+X` |
+| `$D6` pitch slide | `$0778` | 2 | `$FAC1+X`, `$0120+X`, `$FB61+X` |
+| `$D7` vibrato | `$07B7` | 3 (delay, rate, depth) | `$0160+X` (delay), `$FAA0+X`/`$FAE0+X`, `$0121+X` |
+
+**AND THEY SHARE A ROUTINE FAMILY.** The fade counter `$FA80` is read by the stepper at **`$0A62`** (the address
+§11.8 and §5.3.1 name), whose call sites are `$0362`/`$03DD` inside the routine entered at **`$0304`** — the tempo
+arithmetic of §7.3g, whose ONLY reference in the image is a `CALL` from `$02C5`. The vibrato delay `$0160` is read
+at **`$045F`/`$1484`** and written at `$07B7`/`$1639`, the same per-track update family. **So both counters are
+advanced on the tick-side routine, not on the per-frame mixer path** — the Lead's first question, answered from
+the call sites rather than from a convention (and §11.8 already recorded the same conclusion for the fade stepper).
+
+**WHAT IT STILL NEEDS, AND WHY I AM NOT CLOSING IT HERE.** The tick-side pass may run once per MUSIC TICK or once
+per driver PASS with the tick carry gating the stepper; the fade stepper's call sites sit after the carry
+arithmetic, but the carry gate's branch is not decoded, and choosing a unit from a plausible-looking convention is
+precisely the mistake §11.14's 127 ceiling records. **The measurement that closes it is one watchpoint on `$FA80`
+during a fade while the frame counter is read in the same connection:** ~60 decrements a second means frames, the
+song's own tick rate means ticks, and the two differ by **2.2x at The Battle's 162 BPM** against ~1.0x at
+Tenderness's 78 BPM — which is why the fade census's open question looked tempo-dependent in the first place. Until
+that watchpoint runs, the fade `length` unit and the vibrato delay unit stay **structurally located, pending the
+watchpoint**, and NO frames→ticks conversion is built (the Lead's explicit instruction, and the right one).
+
 
 
