@@ -3255,51 +3255,63 @@ exported `--rom ... --snes-song 6 --replace-bank` and its bank reads 10 looped /
 looping at `spuStart + 0x20` over 2080-byte samples. The same command against the pre-fix binary gave 7 looped /
 7 one-shot with records 0-2 reading `spuLoop == spuStart` and 48-byte samples.
 
-### 9.4 Sequences: the cartridge-side note counter, and a discrepancy that is NOT the tempo
+### 9.4 Sequences: the cartridge-side note counter, and a retraction
 
-The loop-point fix (d4aff18) is verified by note count and by every track ending at tick 3840. This round built the
-cartridge-side counter that question needs, and it changed the picture twice.
+The loop-point fix (d4aff18) is verified by note count and by every track ending at tick 3840. This section records
+the cartridge-side counter that question needs -- including the round in which the first counter built here was
+found to be wrong, because the number it gave was quoted before it was cross-checked.
 
-**THE ORACLE, AND WHY IT IS BETTER THAN THE ONE BEFORE IT.** `get_state` returns `frame_count`, and the series is
-monotone under a jump guard (0-1 per sample; one capture recorded stray 0 and 4079 inside a 225..1037 window, so a
-sample that jumps more than a few frames is DISCARDED rather than used as a timestamp). On that clock,
-`capture_requests.py` counts RISING EDGES of the driver's own request bitmaps: `dp $BC` is the key-on request and
-`dp $BD` the key-off (docs section 4.1's TSET1/TCLR1 sites), and `$BC` is a STATE -- set when a note starts, cleared
-when it ends -- which is exactly the property the DSP's KEYON latch lacks. The two bitmaps cross-check each other.
+**THE FRAME CLOCK.** `get_state` returns `frame_count`; it advances 0-1 per sample while paced reads are being made
+and it **WRAPS AT 4096 FRAMES** (68.1 s of music) -- one capture recorded stray frames 0 and 4079 inside a
+225..1037 window and another ran a 980..52 span, which is what identified the wrap. Any counter has to add 4096 on
+a step back and DISCARD a step forward larger than a few frames per sample.
 
-**CONTROL SONG: THE OLD 4.096 WAS THE LATCH UNDERCOUNTING.** For "Hurry! Hurry!" (operand 170) the bitmaps give
-**824 note-ons and 653 key-offs over 24.6 s of music = 33.5 note-ons/s**, against this export's 638 note-ons over
-its 15.53 s pass = 41.1/s: agreement within 22 %. The register-latch detector that produced the 4.096 ratio, on
-which a division by four was once applied and then removed, was undercounting by about four on this very song. The
-removal was right, and this is the measurement that says so.
+**COUNTER 1 (WRONG): THE DRIVER'S REQUEST BITMAPS.** `capture_requests.py` counted rising edges of `dp $BC`
+(key-on request) and `dp $BD` (key-off), which docs section 4.1 establishes from TSET1/TCLR1 sites. It gave
+**226 note-ons / 7.53 per second** on "The Battle" and 824 / 33.5 per second on "Hurry! Hurry!", and on those
+figures this section previously claimed a 2.4x note-density defect. **THAT CLAIM IS RETRACTED.** `$BC` is cleared
+at a KEY-OFF, so a percussive voice that is RETRIGGERED while its bit is still set produces one edge for a whole
+run of hits -- and the tracks that "disagreed" were exactly the drum tracks.
 
-**AND THEN "THE BATTLE" DISAGREES BY 2.4x, WHICH NO TICK LAW EXPLAINS.** The same oracle gives **226 note-ons and
-199 key-offs over 30.0 s = 7.53/s** there, against 524 emitted over the 29.5 s pass = 17.8/s. Per voice the excess
-is concentrated, and the pairing is not guessed: voice 4 holds only SRCN 34 and our track 5 uses program 34, voice
-5 holds SRCN 38/39 and our track 6 uses programs 38/39. Those two pairs are **40 vs 126** and **40 vs 111**.
+**COUNTER 2: ENVX ATTACKS, AND IT AGREES WITH THE EXPORT.** A key-on with a fast attack resets the voice's
+envelope, so `ENVX` ($x8) jumps back up at every hit; `capture_envx.py` counts those jumps per voice on the same
+clock. Over **29.9 s of music** on "The Battle":
 
-* Our track 6 (0-based 5) is 121 one-byte note opcodes ($8C/$8F) at consecutive ARAM addresses $2002-$202B, every
-  one at key 69, alternating programs 38 and 39 -- a drum pattern, and the decoder's own `Ff5Note::cls` says `note`
-  for all 121 (no tie is being emitted as a note; the file's classes are note=121, key-off-suppressed 0). The
-  cartridge keys that voice once per 0.532 s against our 0.184 s.
-* Our pass (3840 ticks at 7.68 ms) is 29.5 s and the cartridge's own track-pointer repeat for tracks 0-2 was
-  1553 frames = 25.8 s -- within 15 %, so the pass is not obviously the wrong length.
-* No 8!-voice-to-track assignment relates the two interval sets by one factor: the best leaves a **42 % spread**
-  (`probe_tempo_fit.py`), so a uniform tempo error is rejected as the explanation of the aggregate difference.
+| counter | count | per second |
+|---|---|---|
+| `ENVX` attacks (any key-on) | 466 | 15.58 |
+| `dp $BC` rising edges | 131 | 4.38 |
+| `$x4C` KEYON latch edges | 77 | 2.57 |
 
-**WHAT WOULD HAVE TO BE TRUE FOR THE 2.4x TO BE A TEMPO ERROR, AND WHY IT CANNOT BE.** Taking our decoded notes per
-pass as the cartridge's own (524 on "The Battle", 638 on "Hurry! Hurry!") gives an implied tick of **18.1 ms** for
-one song and **8.3 ms** for the other -- from tempo operands 150 and 170, which are 13 % apart. No monotone operand
-law, and no constant, produces a 2.2x tick change over a 13 % operand change. So the arithmetic does not close as a
-tempo defect, and the next measurement is structural: find which of our emitted note-ons on tracks 5 and 6 the
-driver does not key -- candidates are the loop-point emission duplicating a section the driver plays once, and a
-note whose key-off request is suppressed while the driver still re-keys (the `$CF` bitmap, whose changes the
-capture records). The tooling is in `capture_requests.json` (per-voice note-on frames with SRCN and pitch) and
-`probe_track_events.exe` (the decoder's notes with address, class and program).
+So the bitmap saw **28 %** of the attacks and the register latch **17 %** -- and the latch's 4.096 ratio, on which a
+division by four was once applied and then removed, is the same artifact seen from the other end. (The removal was
+right; this is a second, independent reason it was.)
 
-**THE KEYON LATCH, QUANTIFIED.** `capture_keyons.py` on the same song and clock found 112 key-ons over 24.8 s =
-4.5/s against the bitmap's 7.53/s -- so the latch's floor is about 60 % of the truth, which is why it could not
-decide anything on its own.
+Against our export's 524 emitted note-ons over the 29.5 s pass = **17.8/s**, the attack counter's 15.58/s is
+**within 14 %**, and the two SRCN-anchored pairs now read: voice 4 (only SRCN 34) **3.48 attacks/s against track
+5's 4.27** and voice 5 (SRCN 38/39) **3.41 against track 6's 3.76** -- 10-23 % apart. `ENVX` is itself a floor (a
+retrigger from an already-high envelope makes no jump), so the cartridge's true rate is at or above 15.58/s and our
+17.8/s sits just above it, which is the agreement the note *density* question needed.
+
+**THE RHYTHM ITSELF MATCHES.** Per-voice attack-interval MEDIANS on the cartridge are 0.183 s (three voices),
+0.349 s (three voices) and 0.715 s -- ratios 1 : 1.91 : 3.91, which is the doubling structure our duration table
+exists to express -- against our per-track medians of 0.184 s (two tracks) and 0.369 s (five). The fastest agrees
+to **0.5 %** and the next to **5.7 %**. What differs is how many tracks carry the fast figure (three voices against
+two) and the 14 % total-rate residual, which is inside the attack counter's own floor: a voice that HOLDS a note,
+or is retriggered from an already-high envelope, produces no detectable attack. Cartridge voice 2 shows ONE attack
+in 29.9 s while holding a sustained note, and our track 3 has 71 notes -- so the per-voice table is a floor in both
+directions and the index pairing is not established for voices other than 4 and 5.
+
+**WHAT IS STILL OPEN.** The ORDER of the notes and their absolute timing (this is a rate and a set of intervals,
+not a sequence alignment). Answering those needs the driver's track pointers walked address by address against the
+decoder's own note addresses -- `Ff5Note::address` exists for it, and `probe_track_events.exe` prints them beside
+each note's class and program.
+
+**WHAT THE DECODER ACTUALLY EMITS, recorded while the wrong claim was being chased** (and still worth having): our
+track 6 is 121 one-byte note opcodes ($8C/$8F) at consecutive ARAM addresses $2002-$202B, every one at key 69,
+alternating programs 38 and 39 -- a drum pattern, `Ff5Note::cls` = `note` on all 121, key-off-suppressed 0, so no
+tie is being emitted as a note. Track 5's classes are note=121 too, with holds of 24 and 48 ticks.
+
 
 
 ### 9.5 Ops notes for the next round
@@ -3311,9 +3323,11 @@ decide anything on its own.
   Song index 6 is "The Battle" and index 3 is "Hurry! Hurry!" (`kFf5RomSongs`, 0-based); `dist\8Cetra\8Cetra.exe`
   is the packaged binary and exports the same bank as the build tree, which is how the shipped loop fix was
   verified without relinking.
-* The cartridge-side note counter is `capture_requests.py <seconds> <out.json>`; read it with
-  `probe_tempo_fit.py` (interval assignment search) and `probe_timing.py` (per-voice/track medians). The decoder's
-  own notes, with address, class and program, come from `probe_track_events.cpp`.
+* The cartridge-side counters are `capture_envx.py <seconds> [out.json]` (ENVX attacks per voice -- the one to
+  use, plus `$BC`/`$x4C` edge counts for comparison) and `capture_requests.py` (the bitmaps alone, which
+  UNDERCOUNT retriggers by ~3.5x on percussive voices and should not be quoted as note counts). The frame counter
+  wraps at 4096; both scripts unwrap it. Read them with `probe_tempo_fit.py` and `probe_pair_intervals.py`. The
+  decoder's own notes, with address, class and program, come from `probe_track_events.cpp`.
 * `ninja -C build-ui` refuses `ui/akseq-qt.exe` with LNK1104 whenever any instance of the app is running -- it
   does not have to be yours, and `tools/package_dist.ps1 -BuildDir build-ui` refuses for the same reason. Retry;
   do not kill.
