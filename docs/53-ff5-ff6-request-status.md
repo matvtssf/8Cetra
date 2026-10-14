@@ -123,17 +123,24 @@ promised; fixed, and falsified by construction).
    hardware's fastest voice while two are at or below it** (tracks 2/4/6/7 are percussion, where per-hit
    re-attack is correct), or the **envelope shape** — the next measurement is the cartridge's ENVX rise time per
    note against the envelopes our converter emits from docs/46.
-3. **Victory's octave** (`108 Victory's Fanfare`). Articulation unity is **measured and excluded** (two programs
-   on one track at identical shift; five of eight tracks within 2.5 cents), and the implied-key comparison found
-   **no legal voice-to-track pairing** (three voices hold the same SRCN), so its ±10–17 semitone spread is the
-   ownership confound rather than a tuning offset. **The live lead is the decoder's own admission**:
-   `akao_snes_v3.cpp:850` starts every track at an ASSUMED octave (`kFf5OctaveStartDefault`) and the decoder's
-   diagnostic says the origin is unestablished — our keys reach 103 where the cartridge's material for that
-   articulation tops out at 83, which is the shape of one octave too many. **Next step: read the driver's own
-   octave field from its `$E5`/`$E6` handlers** (is it masked or range-checked?) **and what initialises it
-   before the first `$E4`** — the captured per-song zero page is the candidate origin. The repeating
-   `E5 0B 47 74` figure is NOT a desync, by the way: `noteIndex = opcode / 15` makes it noteIndex 0/4/7 — a
-   rising triad with a constant duration index.
+3. **Victory's octave — FIXED, and it was the decoder ignoring the fixture's own state.** The standing item
+   (docs/44 §9.9) was **1,447 notes whose pitch register exceeds the `$3FFF` ceiling**, against a cartridge that
+   never exceeds `$326C`. The cause: the decoder started every track at an ASSUMED octave constant (6) while the
+   driver's real octave cell is `dp $3D + 2t` and the fixtures carry **$00 x2, $03 x1, $04 x15, $05 x30, $06
+   x17, $07 x2, $0D x1** — mode 5, so the constant was merely the second-most-common value. Each track now
+   derives its origin from the fixture, minus the `$E5`/`$E6` bumps before its first note, and out-of-band cells
+   (2 x `$00`, 1 x `$0D`) keep the constant and are named in the diagnostics rather than guessed. Result:
+   **1,447 above-ceiling notes -> 70, in 3 songs**; `108 Victory's Fanfare`'s top key **103 -> 86** with **0
+   notes above the register ceiling**; the export the user plays now traces **keys 50..86** (was 76..103); and
+   the note counts did NOT move (Tenderness 456, Victory 291), which is the check that the octave does not leak
+   into note emission. Two pinned digests moved exactly where predicted and were re-pinned **with the old values
+   recorded in the test source**. What remains open on this line is the **70 notes in 3 songs** (`Royal Palace`
+   2, `Nostalgia` 20, `Intension of the Earth` 48) — a different question (an `$E4` operand or a repeated `$E5`
+   past the playable register) and the next measurement on it. Articulation unity was separately **measured and
+   excluded** (two programs on one track at identical shift; five of eight tracks within 2.5 cents), and the
+   implied-key comparison found no legal voice-to-track pairing, so its ±10–17 semitone spread was the ownership
+   confound rather than a tuning offset. The repeating `E5 0B 47 74` figure is NOT a desync: `noteIndex =
+   opcode / 15` makes it noteIndex 0/4/7 — a rising triad with a constant duration index.
 4. **FF5's LFO oracle** and **the fade carry gate** — both need a trace/watchpoint this MCP does not expose.
 5. **FF6 wrong-samples report** — triangulated: every software link is verified (program->row join, naming,
    library hashes 0/71, slot map 0/77, exported records, **upload 71/71**, pitch rate-corrected). The only
