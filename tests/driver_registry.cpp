@@ -65,7 +65,16 @@ int main() {
 // all 67 of its songs was the same lie FF4's entry documents: the status said "not supported"
 // about a driver in use. It also had a visible cost -- `runningDriver()` refused FF5 and fell
 // through to FF7, so an FF5 song reported PlayStation hardware and a 512 KiB budget.
-Check(currentCount == 3, "three drivers are marked Current: FF7, FF4 and FF5");
+  // FOUR, NOT THREE, because FF6'S IMPORT NOW WORKS and the same argument that moved FF4 and FF5 applies
+  // to it word for word. Leaving FF6 `Future` while a user can open all 77 of its songs would be the same
+  // lie: the status would say "not supported" about a driver in use, and `runningDriver()` refuses a
+  // non-Current driver, so an FF6 song's Song Info pane would report the PLAYSTATION's hardware -- "PS1
+  // SPU", "ARAM PSX", a 512 KiB budget -- for a Super Famicom game with 64 KiB and eight voices.
+  //
+  // MEASURED, before this line changed: the ROM lists 77 songs, `--snes-song 0` and `--snes-song 55` both
+  // import at exit 0, all 77 convert and encode, and all 77 build a sample bank whose 1109 named programs
+  // resolve. `Current` means "this build plays it", which is now the case.
+  Check(currentCount == 4, "four drivers are marked Current: FF7, FF4, FF5 and FF6");
   Check(driverById("ff7")->status == DriverStatus::Current, "FF7 is Current");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, because this build really does open FF4 music");
@@ -77,7 +86,15 @@ Check(currentCount == 3, "three drivers are marked Current: FF7, FF4 and FF5");
   // 64 KiB. `Current` means "this build plays it", which is now the case.
   Check(driverById("ff5")->status == DriverStatus::Current,
         "FF5 is Current: its songs open, decode and convert");
-  Check(driverById("ff6")->status == DriverStatus::Future, "FF6 is Future");
+  Check(driverById("ff6")->status == DriverStatus::Current,
+        "FF6 is Current: its 77 ROM songs open, decode, convert and build a bank");
+  // FF6'S OWN BUDGET NUMBERS, asserted because they are the facts the pane reports and because a
+  // PlayStation figure here is the exact defect FF4's and FF5's entries were flipped to fix.
+  Check(driverById("ff6")->budget.channels == 8, "FF6 outputs on all eight SPC700 voices");
+  Check(driverById("ff6")->budget.aramBytes == 64u * 1024u,
+        "FF6's budget is the SPC700's 64 KiB, not a PlayStation figure");
+  Check(driverById("ff6")->budget.maxTracks == 8,
+        "FF6's track ceiling is eight, because the V4 song header is eight pointers");
   Check(defaultDriver().status == DriverStatus::Current, "the default driver is the Current one");
   Check(defaultDriver().id == kDefaultDriverId, "defaultDriver() resolves kDefaultDriverId");
 
@@ -153,7 +170,11 @@ Check(currentCount == 3, "three drivers are marked Current: FF7, FF4 and FF5");
   Check(driverById("ff4")->status == DriverStatus::Current,
         "FF4 is Current, not Future: this build really does open FF4 music");
   Check(driverById("ff5")->status == DriverStatus::Current, "FF5 is Current");
-  Check(driverById("ff6")->status == DriverStatus::Future, "FF6 is Future");
+  // FF6 WAS THE LAST SNES DRIVER ON THIS LINE, and it moved for the same measured reason the other two did:
+  // its 77 ROM songs list, import and convert, and its sample bank builds for every one of them. A driver
+  // this build can play is not a promise, and this line is where the registry says which it is.
+  Check(driverById("ff6")->status == DriverStatus::Current,
+        "FF6 is Current, not Future: this build opens, converts and banks its 77 ROM songs");
   int todoCount = 0;
   for (const MusicSystemDriver& driver : drivers()) {
     if (driver.status == DriverStatus::Todo) ++todoCount;
