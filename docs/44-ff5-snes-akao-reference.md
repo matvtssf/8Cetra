@@ -5261,6 +5261,35 @@ at carries`, with **every term from ONE window**, `$7D` read per track, **`$46`*
 live global tempo candidate, taking BPM-like values 25..76 and changing 0.44x/s) read globally, and the popcount
 taken **at the moments of the carries**.
 
+**THREE DISCRIMINATORS WERE THEN RUN AGAINST THAT MODEL, AND ALL THREE RETURNED NULL — WITH ONE COMMON CAUSE.**
+
+| discriminator | fixture / method | result |
+|---|---|---|
+| **autocorrelation** | 90 s of `$7D`/`$BF`/`$7E` on The Battle, lags to 0.9 × window | every series dominated by a **~1 s** timescale (0.72-0.80); `$BF`'s 31.98 s peak at **0.034**, i.e. noise level — **not claimed** |
+| **stretch-and-correlate** | our onset train vs the cartridge's key-on train, scales 0.40-1.60, lags ±5 s | **5 hits of 284** (1.8%), best scale **0.46 at the search edge** — not a peak |
+| **interval medians** | legal pair `voice 0 ↔ track 2` (program 33) | cartridge intervals **0.47-17.1 s** (median 1.847, skewed); ours **half exactly 0.213 s** — median ratio 0.115 **DISCARDED** because the shapes differ |
+
+**THE COMMON CAUSE, and it is the deliverable of these three attempts: every one of them compared OUR NOTE TRAIN
+against THE CARTRIDGE'S KEY-ON TRAIN, and those are not the same object.** Ours is a **sequencer grid — the trace
+reports a uniform 8th-note grid at exactly 0.213 s for that track**, i.e. **that track plays a CONTINUOUS line
+where the cartridge's matching voice keys sparsely** (16 key-ons in the window against our 35 onsets on a rigid
+grid). The cartridge's series is per-voice RE-KEYING, including modulation and percussion. **So the nulls measure a
+note-EMISSION difference, not a tempo one** — and that difference runs in the same direction as §11.19's
+per-program table (32 at **0.15x**, 34 at **0.34x**, while 33 is LONG at ~**1.3x**), which is the redistribution
+finding. **If those are one phenomenon, the tempo thread's nulls are explained by note emission and the user's
+"missing notes" lead is the one to chase; if they are two, the evidence separating them is the note-count ratios
+themselves — 32 and 34 short, 33 long — which the interval shapes cannot distinguish because our train is a grid.**
+
+**THE THREAD'S CLOSING STATE, without softening:**
+* **candidate 2 — the derivation is ~1.8x high — is the BETTER-SUPPORTED reading** (three independent estimators
+  failed to find our tempo wrong, and the nulls have a named cause that is not tempo);
+* **candidate 1 — our songs play ~1.5-1.8x slower — is UNRESOLVED, not dismissed.** `D` = 0.57 / 0.54 / 0.64 still
+  stands as a shared factor within 5-18%, and nothing here rules it out;
+* **the one instrument that would settle it is the SHARED-GRID CONTENT MATCH** (§11.19): establish the passage
+  offset by a distinctive pitch run matched between the two series, and compare the SAME object on both sides —
+  **a cartridge note train against our note train.** Both remaining attempts ASSUMED a comparable starting point and
+  NEITHER established one, which is why they returned null.
+
 
 
 
