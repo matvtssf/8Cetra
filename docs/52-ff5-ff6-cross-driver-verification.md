@@ -338,3 +338,71 @@ through `AkoBank::articulationForProgram`, plus sequence, driver runtime and the
 recomputed so re-mapping moves it, with the library total labelled beside it. FF7 keeps its own answer because
 it loads its whole bank per song. The Lead's earlier reading (the whole library) is recorded as WRONG here and
 in docs/34, because it was briefed that way and a round was built on it.
+
+## 10. Round 3: the sign that was inverted in all three drivers, and the clock that was frozen
+
+**THE SAME ONE-LINE DEFECT EXISTED IN THREE DRIVERS, and the incremental versions are what settled it.** A
+looped tone's pitch is `register / loop duration`, so a loop body that came out LONGER than the ideal plays
+FLAT; `loopErrorCents = 1200*log2(ideal/actual)` is therefore ALREADY the sounding error (negative when the
+loop is long) and the correction that cancels it is its NEGATIVE. FF4's builder has always carried
+`-round(loopLengthErrorCents)`; FF5 was fixed in `3438c9a` and FF6 in `edbcf8a`, and both had been ADDING it,
+which doubles the error instead of cancelling it.
+
+| driver | mean `fineTuneCents` before | after | measured by |
+|---|---|---|---|
+| FF5 whole library | +2.70 | **-2.70** | the Lead's `lead_census tune ff5 -` |
+| FF6 song 0 | +1.0 | **-0.99** | the Lead's `lead_census tune ff6 0` |
+
+FF6's fix came out of the user's "all their samples are misaligned" report, and the DISTRIBUTION is what
+found it: `unityKey` is 72 on all 71 rows (so not a constant offset), the correction is 0 on 31 rows and
+non-zero on 40 (so not uniform), and **all 40 non-zero corrections are on LOOPED rows while 0 of the 31
+one-shot rows has one** — so the bank's only per-row pitch quantity was the loop correction and its sign was
+backwards. Residual falls from up to ~57 cents (2 x 28) to at most ~1 cent of rounding. The bound worth
+keeping: this can only affect looped rows, because a one-shot plays at its natural rate and cannot carry a
+bank tuning error.
+
+**TEMPO: THE LAWS ARE EXACT AND WHAT WAS WRONG WAS THE CLOCK.** Both laws were checked against VGMTrans, which
+is in this tree at `scratch/ff6/vgmtrans_src/`:
+`BPM = period * 60*4233600/(48*65536*17361) = period * 0.00465120` for the target (`AkaoSeq.cpp:207`) and
+`BPM = 60000000/(48*(125*TIMER))*operand/256` with `TIMER = 0x24` for V1/V3 and `0x27` for V4
+(`AkaoSnesSeq.cpp:547`). They are exact inverses — operand 130 -> 141.059 BPM -> period 30327 -> 141.059 — so
+the user's "tempos are off" was never a scale error.
+* FF5: `build.tick` (the OUTPUT position, advanced by note durations) diverged from the decoder's ABSOLUTE
+  source tick, and FF5 writes its opening commands BEFORE the first note. Instrumented on `111 Tenderness in
+  the Air`: nine source tempo commands at ticks 0/48/96/144/1680/1728/1776/1824/1872 and `walktick_before = 0`
+  for ALL NINE, so the "a tick-0 tempo is the head tempo" guard dropped eight. The fix is one line — a
+  command's own tick is a FLOOR on the output position, applied as a MAX — and it took emitted tempo events
+  **211 -> 240** with **17 songs short -> 0**. The Lead verified the count with a different instrument
+  (`lead_census`/`opcode_census ff5`: 211 before, 240 after over the same 67 songs).
+* The same frozen clock collapsed EVERY header command — octave, program change, volume, pan, ADSR, transpose
+  — into output tick 0, so a track's whole opening state arrived at once instead of over its first beat. That
+  is a candidate for the user's "the music sequence is out of order" and for the fades and volume shaping
+  reading wrong; it is recorded as a candidate, not asserted as the cause.
+* FF6: the constant was right but the converter wrote **one tempo per song** — 390 source `$F0` sites, 77
+  emitted, **312 mid-song changes dropped** — so a song that changes tempo played every section at its final
+  tempo (and the header carried the LAST operand rather than the opening one). Fixed in `edbcf8a`'s follow-up:
+  **77 -> 407 emitted `0xE8` events**, the head tempo written only when the source has no tick-0 `$F0`, and the
+  head operand now the one the song OPENS with. Gated (`emitted >= source`, plus a floor on the sites).
+  The belief that blocked it — "AKAO holds ONE tempo per song" — was refuted by FF5 emitting 211 `0xE8`
+  over 67 songs and FF4 135 over 66, i.e. by the other two drivers in this same tree.
+
+**THE EXPORT PATH WAS SUSPECTED FOR "THE WRONG SAMPLES PLAY" AND IS CLEARED.** The user reports samples listed
+correctly in the track list but the wrong ones sounding. The Lead measured: (a) the bank's `programMap` agrees
+with the track list's library row on **13 of 13** mapped programs of FF6 song 0 (`lead_census ff6map 0`), and
+(b) a FRESH export (`--rom FF6SNES/... --snes-song 0 --replace-bank --export-psf`, log shows `bank REPLACED`)
+whose `psfinfo --voice-trace` shows program 32 at `art 32 / spuStart 0x364F0`. That looked like the FF7 driver
+resolving `program % articulationCount` — it is not: the splice shifts every articulation address by
+`bank.spuStart - 0x2000 + 0x1010 + 0x10`, i.e. `0x374D0 - 0xFE0 = 0x364F0`, exactly what our program-32
+articulation (art 34, `spuStart 226512`) becomes. Our articulation 0 (`0x2000`) lands at `0x1020` the same way.
+**So the exported file carries and plays OUR records**, and the wrong-samples question is left where it
+belongs: the app's own resolution/upload path, and whether the per-song SLOT MAP's library row is the sample
+the cartridge actually loads — the map and the naming agreeing with each other is not evidence that the map is
+right.
+
+**An LFO FIGURE WAS CORRECTED, and the correction matters more than the number.** FF6's converter ledger read
+`worstLfoErrorCents = 3072.34`, then `672.34` in an intermediate tree state, and reads **7374.41** in the
+committed tree; the 672.34 was quoted before it could be reproduced and is withdrawn. The reason the ledger is
+large at all is R-1: the corrected coupled law's clamps fire on **299 of 300** sites, because the corpus's
+common (rate 47, depth 18) computes to a ~49 Hz LFO that no FF7 grid can express. So the ledger's size is a
+symptom of the open 49 Hz question, NOT of the operand-role fix — which stands independently on the 292-of-300
+mask evidence (operand 3 values that a 6-bit field cannot hold, while operand 2 stays in 0..24).
