@@ -28,13 +28,16 @@ click), and the loop-pitch sign was inverted in both drivers (FF5 mean fineTune 
   *"sequences are jumbled / out of order"*.
 * **Tempo — FIXED:** a frozen output clock swallowed mid-song changes (`211 -> 240` emitted `0xE8`; songs with
   a short read **17 -> 0**; Tenderness `1 of 9 -> 9 of 9`).
-* **ADSR — FF5 FIXED, FF6 closed with evidence.** FF5 went from one envelope for 40 articulations to **5 on
-  song 0 and 4 on song 6**, converted through [46-snes-psx-adsr-conversion.md](46-snes-psx-adsr-conversion.md)
-  (attack, sustain and the RR-6 exponential release at 7.94 ms against the SNES's 8.00 ms); FF4's GAIN envelope
-  is gone. FF6 keeps the neutral envelope as a **measured decision on two grounds**: the ROM bank record is
-  exactly `u16 length` + BRR with **no envelope field anywhere**, and the runtime `$1A80` table is patched
-  per-song while the game runs (5 distinct images in 150 s, the 32–39 slots moving), so no single capture can
-  establish it.
+* **ADSR — FF5 FIXED, and FF6's is now IN FLIGHT because a census found the real cause.** FF5 went from one
+  envelope for 40 articulations to **5 on song 0 and 4 on song 6**, converted through
+  [46-snes-psx-adsr-conversion.md](46-snes-psx-adsr-conversion.md) (attack, sustain and the RR-6 exponential
+  release at 7.94 ms against the SNES's 8.00 ms); FF4's GAIN envelope is gone. For FF6, the bank keeps the
+  neutral envelope for two measured reasons (the ROM bank record is exactly `u16 length` + BRR with **no
+  envelope field anywhere**, and the runtime `$1A80` table is patched per-song while the game runs) — **but those
+  are measurements about the BANK, and the SEQUENCE carries its own envelope: `$DD`/`$DF`/`$E0` (attack rate,
+  sustain rate, sustain level) are used 739 times across 36 of the 77 songs and were being DROPPED as one class
+  with a reason that is true only of `$E1 AdsrDefault`, which no song uses.** FF5's converter already converts
+  exactly those fields through docs/46, so FF6's are being converted now, with a gate anchored on the 739.
 * **LFO — FF6 FIXED against a cartridge measurement; FF5's mapping verified, its oracle missing.** The FF6 law
   was **76x too fast** (`f = increment * 36.8664 / 512` predicted 36.87 Hz; headless Mesen measured
   **0.4847 Hz** at one sample per frame). Corrected to `f = increment * 124.0736 / 131072`, clamps

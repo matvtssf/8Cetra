@@ -550,6 +550,17 @@ the production decode path over all 67 FF5 and all 77 FF6 songs.
 | MasterVolume / global volume | `$F8` **0 / 0** | `$F4` **38 / 38** | `0xA3 Volume` | **DROPPED** ("FF7's master volume is not a sequence command") |
 | Tuning | `$E9` **10 / 3** | `$DB` 3 / 3 | **DROPPED** ("FF7's `0xD8` is a different scale") | `0xD8 Tuning`, law measured at **0.293 cents/unit** |
 | VolumeFade / PanFade | `$D3` 97 / `$D5` 96 | `$C5` 570 / `$C7` 225 | `0xA9` / `0xAB` | `0xA9` / `0xAB` |
+| **ADSR (explicit register fields)** | `$EB`-`$EE` 6534 / all songs | `$DD` 304, `$DF` 4, `$E0` 431 / **36 songs** | `0xAD` / `0xB0` + sustain-rate, via docs/46 | **DROPPED** (all as one class) |
+| ADSR default (runtime table) | `$EF` 0 | `$E1` **0 sites** | synthesised pair, not `0xB3` | dropped — and the corpus never uses it |
+
+**AND THE LARGEST GAP THE TABLE FOUND, because it is a user-facing one:** FF6's `$DD AdsrAR` / `$DE AdsrDR` /
+`$DF AdsrSR` / `$E0 AdsrSL` carry the **same SNES ADSR1/ADSR2 register fields** that FF5's `$EB`-`$EE` convert to
+FF7's per-voice ADSR commands through the docs/46 tables — measured `304 / 0 / 4 / 431` sites, i.e. **739
+explicit envelope changes across 36 of the 77 songs, discarded as one class** with the reason that "the
+per-program table is runtime-built". That reason is true of `$E1 AdsrDefault` alone, **which the corpus never
+uses**, and it hid a real conversion. This supersedes the ADSR closure recorded elsewhere: the bank's record
+genuinely has no envelope field and the runtime `$1A80` table is genuinely unstable, but the SEQUENCE carries
+its own envelope changes and those are the ones the user hears.
 
 **TWO GAPS THE TABLE EXPOSES, both in the FF6 converter and both queued as fixes:**
 1. **`$F1 TempoFade` is dropped for a reason the sibling driver refutes.** FF5's `$F4 TempoFade` is emitted as
