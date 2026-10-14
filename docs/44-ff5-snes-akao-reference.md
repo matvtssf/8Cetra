@@ -4316,6 +4316,76 @@ Both wrong readings are kept because the thing that settled them is the thing th
 had to call the actual walker. A hand-rolled walk that shares the encoder's assumptions cannot be the check on
 the encoder.
 
+### 11.5 THE LOOP TRIM, THE MISSING INTRO, AND ONE CIRCULAR TEST WITHDRAWN
+
+**The question.** `convertFf5SongToFf7` starts a looping track at its loop point and drops the notes before it.
+Measured over all 67 songs (`scratch/ff5/ab/probe_loop_trim.cpp`, 535 tracks): **7,841 decoded notes are dropped
+before a loop point**, with `111 Tenderness in the Air` losing **158 of its 564** (track 0: 98 decoded, 48 dropped,
+39 emitted; track 2: 186 decoded, 62 dropped, 122 emitted). That is the only mechanism in this converter that
+removes an opening, and it is the shape of the user's "Tenderness in the Air is missing its intro".
+
+**A test I ran and WITHDREW, because it cannot discriminate.** `probe_ptr_capture.cpp` compared
+`kFf5RomSong::trackPointers` against the snapshot's live `dp $0C` and found them identical for **66 of 67** songs
+(the exception is `219 Dear Friends` slot 7, `$0000` recorded against `$E1C5` live — the known stale register the
+generator blanks). I first read that as "the snapshot was taken at the song's start". **IT IS NOT EVIDENCE OF
+THAT AT ALL:** `tools/make_ff5_table.py`'s own header says the table is **DERIVED FROM THE SNAPSHOTS**, so the two
+sides are the same number measured against itself, and they come out equal whether the capture was taken at the
+start or mid-song. This is the same defect as the FF6 ADSR read (`ARAM == ROM` never held), the `$1A00` misread
+and the raw-PSF `find` probe: a quantity compared with something that is not another measurement of it.
+
+**The trim's actual evidence, re-measured and it STANDS** (`probe_pointer_floor.py`, from the capture on disk —
+`scratch/ff5/ab/cart_pointers.json`, 9,870 samples over 25 s of "The Battle" playing, frames 278..1781 — and using
+nothing from the table):
+
+| slot | snapshot `dp $0C` | first seen | minimum reached | min − snapshot |
+|---|---|---|---|---|
+| 0 | `$1C27` | `$1C49` | `$1C48` | +33 |
+| 1 | `$1CDD` | `$1C96` | `$1C95` | **−72** |
+| 2 | `$1D95` | `$1CE5` | `$1CE4` | **−177** |
+| 3 | `$1E4C` | `$1D2E` | `$1D2A` | **−290** |
+| 4 | `$1F07` | `$1DD6` | `$1DD6` | **−305** |
+| 5 | `$1FFE` | `$1DF2` | `$1DF2` | **−524** |
+| 6 | `$20C6` | `$1E17` | `$1E17` | **−687** |
+| 7 | `$20EE` | `$1E6E` | `$1E6E` | **−640** |
+
+**7 of 8 slots reached an address DEEPER than the snapshot carries**, so the driver was somewhere the capture
+did not contain and the bytes before the captured pointer ARE material it plays. **What that establishes: the
+capture is mid-play. What it CANNOT distinguish: whether the pre-pointer bytes are an INTRO or a PASS TAIL.** The
+next test that could separate them is a content one — the bytes immediately before the pointer against the bytes
+immediately before the loop point; a pass tail must continue the loop body's pitch/duration run and an intro must
+not — or a cartridge capture with the game driven to the song (the `.spc` does not auto-play in this Mesen fork;
+measured, Victory silent 44 s, then all eight voices at once). Until then the loop trim keeps its documented
+reason and the intro stays open.
+
+### 11.6 THE FF5 LFO LEDGER: A CORRECT MAPPING AND A MISSING ORACLE
+
+**The asks were the worst emitted LFO rate error in cents, and whether the operand we treat as rate is the one
+the driver masks.** Measured over all 67 songs (`scratch/ff5/ab/probe_lfo_ledger.cpp`):
+
+| | value |
+|---|---|
+| `$D7 VibratoOn` sites in the corpus | **134** |
+| `0xB4` / `0xB5` events emitted | **134 / 134** — one for one, nothing dropped |
+| source operands | delay 4..64 (7 distinct), **rate 8..64 (6 distinct)**, **depth 195..255 (7 distinct)** |
+| emitted | `0xB4` rate 8..64 (identical range), shape always `2`, `0xB5` depth 195..255 (identical) |
+| most common site | rate 20 on 128 of 134, depth 195 on 97 |
+
+**Roles are not swapped and nothing is masked.** `scratch/ff5/ab/probe_lfo_mask.py` searches the snapshot's
+driver region for every X-indexed access to the two cells the `$D7` handler fills — `$0779 MOV $FAC1+X,A`
+(parameter 1) and `$077F MOV $0120+X,A` (parameter 2) — and prints any `AND A,#imm` / `OR A,#imm` beside each:
+
+* **`$0120`, the depth cell: 6 access sites and ZERO mask instructions.** Nothing turns operand 2 into a 5-bit
+  field, so the `0b100000 -> 0` masking that would make a `64` mean "fastest" does NOT happen on FF5's depth.
+* **`$FAC1`, parameter 1: 6 access sites and ONE mask in the whole set** — `$1673 AND A #$FE`, ten bytes after the
+  load at `$1669`. `$FE` clears bit 0 only; it is not a range mask and it is not on the depth path.
+
+**So FF6's `worstLfoErrorCents` defect class — an operand-role inversion — does NOT apply to FF5.** The mapping is
+correct as written, and what is missing is the oracle: **no cents figure is derivable for FF5 and
+`worstLfoErrorCents` must not be invented from the operand range.** docs/44 §5.1 records the modulation row as
+`BLOCKED_ON_MEASUREMENT` because the driver's LFO routine is read from code and never traced, and FF6's calibrated
+`f = increment * 124.0736 / 131072` came from a cartridge measurement FF5 does not have. A measured number and an
+unmeasurable one must not be compared.
+
 **AND THE WRONG TURN THAT COST THIS ROUND AN HOUR, LEFT IN PLACE AS A WARNING.** I read the pointer table at
 three candidate bases (`scratch/ff5/ab/ptrdump.py`) and compared `0x14 + ptr[t]` against the track offsets, got
 `0x22` against `0x24`, and concluded the pointers were two bytes too large -- proposing a change to

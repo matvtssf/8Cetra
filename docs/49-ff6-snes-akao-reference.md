@@ -1098,6 +1098,46 @@ per-track measurements, and the product decision it forces are in
 
 ## 13. Open questions
 
+### 14.5n R-6: WHAT THE LIVE ENVELOPE TABLE CONTAINS, AND WHY THE ROM CANNOT SUPPLY IT
+
+**The trace that was asked for.** A headless Mesen run of the ROM (`tools/mesen_launch.ps1`, Zone.Identifier
+absent, its own watcher stopping the pid it launched), reading ARAM `$1A00` and `$1A80` from the running
+cartridge.
+
+**The table IS real, IS per-program, and is NOT the neutral default.** `$1A80` holds 128 two-byte
+(ADSR1, ADSR2) pairs with **103 DISTINCT values**, including clearly-shaped entries:
+
+```
+program  0-7 : FF E0   (AR 15, DR 7, SL 7, SR 0 -- the instant-attack / hold default)
+program    8 : AE D4   (AR 14, DR 2, SL 6, SR 20)
+program    9 : 14 A3   (AR  4, DR 1, SL 5, SR  3)
+program   10 : 49 37   (AR  9, DR 4, SL 1, SR 23)
+program   11 : A5 F3   (AR  5, DR 2, SL 7, SR 19)
+program   12 : EB 5A   (AR 11, DR 6, SL 2, SR 26)
+program   13 : B6 19   (AR  6, DR 3, SL 0, SR 25)
+```
+
+So FF6's per-program envelope exists on the cartridge and varies by program; the sound is not inherently
+neutral, we simply cannot read the values from the ROM.
+
+**IT IS NOT A ROM COPY, measured rather than assumed.** The live 256-byte `$1A80` table occurs **NOWHERE in
+the 3 MiB ROM** -- neither whole nor as its first 64 bytes (programs 0-31) -- and neither does the live
+`$1A00` table. It is filled at runtime from a transformed (compressed or assembled) source, or computed.
+**The `ARAM == ROM + 0x050510` route is closed for both tables**: that test can only pass on byte-identical
+data at a fixed offset, and this data has no such copy anywhere.
+
+**The port-write trace (docs/44 §7.3c) is the remaining route, and the MCP cannot take it.** Available verbs
+are `read_memory`, `write_memory`, `step_frame`, `get_state`, `register_writes` (S-DSP registers only),
+`list_voices`, `take_screenshot` and the app's `akseq_*` tools -- **no write-watchpoint and no instruction
+trace.** Observing the CPU's writes to `$2140`-`$2143` needs a debugger breakpoint or a trace-log feature
+this fork does not surface, not another capture of the kind this round ran.
+
+**R-6 settles as a PROVEN NEGATIVE for the ROM route:** the envelope is per-program and 103-valued on the
+cartridge, is not the neutral default, and is not a plain ROM copy, so the 71 FF6 articulations keep FF4's
+neutral envelope in the bank. The `$2140`-`$2143` write watchpoint is the only remaining route.
+
+### 14.6 What is still open
+
 | # | question | what would close it |
 |---|---|---|
 | ~~Q-1~~ | ~~Does a slur suppress the key-off as well as the key-on?~~ **CLOSED** in §8.4: they are gates on different events — the tie latch `$0059`/`$005A` suppresses the **key-off** at `$034C`, the slur flags suppress the **key-on** at `$0465`. A slur does *not* hold a note past its own duration | — |
@@ -1752,11 +1792,10 @@ the output at `$F8C0+x`. The measurement above is the ground truth it must repro
 
 | # | question | what would close it |
 |---|---|---|
-| R-1 | The LFO tick rate: the corrected law gives ~49 Hz for the corpus's common operands with the dispatcher at the SPC700 timer's 36.8664 Hz | a trace that reads the phase accumulator `$F7C0+x` and the DSP `PITCH` for one voice at 1.000 rows per frame with a KNOWN `$C9` operand pair, so the step rate is measured rather than assumed |
+| R-1 | **The LFO step rate's MECHANISM.** The law is FIXED and calibrated on the measurement (§14.5l-bis: 0.4847 Hz at increment 512; clamps 299/300 -> 0/300), but the driver's own timer init starts T0 at **36.8664 Hz** while the measured step rate is **124.07 Hz** -- a **3.366x** conflict with no established cause (the delay counter can only REDUCE the rate) | a debugger write-watchpoint on the per-tick step, or a trace that reads `$F7C0+x` and the SPC700 timer counter together, so the event rate is observed rather than inferred |
 | R-2 | The cents-per-depth-unit law for the LFO depth (docs/50 §2.2) | the same capture at two known depths; the current conversion states its bound and does not claim a law |
 | R-3 | `$DB`'s note-dependence: FF6's addend is register-proportional, FF7's is a flat interval | a trace at two octaves with the same `$DB` operand |
 | R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. **INIT PATH SEARCHED THIS ROUND AND THE TABLE IS NOT IN THE IMAGE**: the driver image contains NO write to `$1A00`/`$1A80` (`d5 80 1a` / `d5 00 1a` occur ZERO times in `0x050710..0x051EB6`), so the table is filled by a bulk copy or from the CPU; the live bytes DO occur in the ROM at `0x05203A`, but their delta to ARAM is `0x505BA`, NOT `0x050510`, so they fail the `ARAM == ROM + 0x050510` standard and the match is a coincidence, not the source | **the game's own 65816 code**, or a Mesen trace watching which bytes the CPU writes to `$2140`-`$2143` during a song load — the APU-side copy would then be findable. `.spc` remains oracle-only, so a snapshot of `$1A80` cannot be an import input |
 | ~~R-7~~ | ~~Mid-song `$F0` tempo changes are dropped~~ **CLOSED this round** (§14.5f): FF7 `0xE8` Tempo events **77 -> 407**, every non-zero `$F0` emitted at its own tick, encode still 77/77 with 0 width mismatches | — |
 | ~~R-5~~ | ~~An exported FF6 PSF carries no in-stream loop~~ **CLOSED this round** (§14.5c): 0 -> 916 in-stream Loop events, 61 tracks carrying `0xC8`/`0xCA`, and all 458 looped tracks' emitted window matches the metadata; gated in `ff6_opcode_widths` | — |
 | R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
-
