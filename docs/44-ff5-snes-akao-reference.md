@@ -3335,10 +3335,60 @@ drawing a conclusion, and both are negative results worth keeping:
   `$1C49..$1E77` rather than spreading over the eight table starts ($1C27..$20EE).
 
 So the tracks start where the table says and the voices end up somewhere much narrower, while our decoder keeps each
-track linearly in its own region. THE NEXT MEASUREMENT is what makes a pointer leave its region: Q-17 already names
-the mechanism (a `$FA`/`$F9` destination is RELATIVE to a base in `dp $06`/`$07`, a runtime value the snapshot
-cannot supply), so the measurement is that base read LIVE at the moment a pointer crosses a jump site -- a watch on
-`dp $06`/`$07` alongside the pointer, which the MCP can do in the same read window.
+track linearly in its own region. THE NEXT MEASUREMENT was what makes a pointer leave its region: Q-17 already
+names the mechanism (a `$FA`/`$F9` destination is RELATIVE to a base in `dp $06`/`$07`, a runtime value the
+snapshot cannot supply), so the base was read LIVE.
+
+**THE JUMP BASE, MEASURED LIVE, AND THE RESTARTS IT EXPLAINS.** `capture_jumpbase.py` samples `dp $06`/`$07`, the
+eight pointers and the frame clock in one window (7856 samples, 37.4 s of music, 0 rejected frames, and the 4096
+wrap unwrapped):
+
+* **`dp $06`/`$07` reads `$5BCC`** through the song -- the same figure the earlier round derived from five `$FA`
+  branches ($5BDA $5BDA $5BD1 $5BD1 $5BCF, within 11 bytes) and it is now confirmed on the running driver rather
+  than solved for. It is NOT constant: around the restart below it reads `$F381`, so a decoder that caches it once
+  will be wrong at those moments.
+* The pointer set starts ONE PER TABLE REGION -- at frame 2942 it is
+  `$1CA4 $1D5B $1E1C $1EDF $1F83 $2081 $20D6 $212F`, i.e. regions 0,1,2,3,4,5,6,7 in order.
+* Then three times the pointers jump BACKWARDS TOGETHER, which is what a loop event looks like:
+  * frame 3789, slots 0-5 and 7: -90 to -218 bytes (the tracks' own inner phrase loops);
+  * **frame 4097, all eight**: `$1C6E->$1C2B  $1D2A->$1C81  $1DDD->$1CCF  $1E9F->$1D19  $1F41->$1DBF
+    $2037->$1DEF  $20CF->$1E01  $2114->$1E58` -- i.e. the eight tracks restart at
+    **$1C2B $1C81 $1CCF $1D19 $1DBF $1DEF $1E01 $1E58**, a compact body inside $1C2B..$1E58;
+  * frame 5163, slots 0-3 and 6: -42 to -139 bytes.
+* AND THOSE ARE NOT THE DECODER'S LOOP POINTS. Our `Ff5Track::loopAddress` for the same song is $2014 (track 5),
+  $20CB (track 6) and $20F2 (track 7) -- inside each track's own ENTRY region -- and after frame 4097 the eight
+  live pointers are all in regions 0-3, which is exactly the state the earlier capture caught.
+
+So the defect this pins down is not the note data (the identities matched at 100 % inside every walked range) but
+**the loop structure**: the cartridge's tracks restart into a shared body at eight addresses our decoder does not
+use, and the decoder loops each track back to a point inside its own entry region.
+
+**THE TWO SETS, SIDE BY SIDE, WITH THE DECODER'S OWN JUMP BYTES.** `probe_track_events.exe` now prints each
+track's backward `$FA` jump with its address and raw operand bytes, so the reconciliation has its inputs:
+
+| track | decoder loopAddress | its backward jump | raw bytes |
+|---|---|---|---|
+| 0 | `$1C4A` | `$1CD0` | `7E C0` |
+| 1 | `$1D06` | `$1D87` | `3A C1` |
+| 2 | `$1DC9` | `$1E3E` | `FD C1` |
+| 3 | `$1E86` | `$1EF9` | `BA C2` |
+| 4 | `$1F19` | `$1FF6` | `4D C3` |
+| 5 | `$2014` | `$20BB` | `48 C4` |
+| 6 | `$20CB` | `$20E4` | `FF C4` |
+| 7 | (none) | | |
+
+against the cartridge's frame-4097 restarts `$1C2B $1C81 $1CCF $1D19 $1DBF $1DEF $1E01 $1E58`. The decoder's
+offsets from its jump sites are -134, -129, -117, -115, -221, -167 and -25 bytes; the cartridge's are -165 and
+then -712, -613, -567, -716, -739, -728 -- so it is not one wrong base or one wrong sign. Two readings remain, and
+the next measurement separates them: either the driver's loop body is a COMPACT shared section whose eight
+per-track starts are those addresses (in which case our decoder's per-track loop points are simply a different,
+larger structure), or the frame-4097 event is a different kind of jump than the one the decoder records.
+
+**AND IT IS NOT THE .SPC FILE RESTARTING IN MESEN**, which is the cheap explanation to rule out: a file restart
+would reload the dump's ARAM and re-enter at the snapshot's own pointers, which are the table starts
+`$1C27 $1CDD $1D95 $1E4C $1F07 $1FFE $20C6 $20EE` -- and the observed destinations are none of those.
+
+
 
 
 
