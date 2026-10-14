@@ -1175,6 +1175,146 @@ each at tick 0, operands 174..248, none 0.
 appear in a song without `$F1`; `0xA3` must exceed its pre-existing `$C4` floor by at least 38. All were 0
 before.
 
+### 14.5t R-8 FIXED: THE FF6 BUILDER LEFT NON-LOOPING TRACKS UNTERMINATED — 17 OF 77 REFUSED, NOW 0
+
+**AND §14.5s's "4-byte disagreement" WAS WRONG. THE CORRECTION COMES FIRST, because the wrong figure pointed
+at the wrong file.** §14.5s concluded the track pointer table resolved 4 bytes below the event layout. It does
+not. MEASURED with both sides computed from the SAME encoded bytes (`scratch/ff6/ptr_compare.cpp`): for every
+track of both a passing and a failing song, the encoder's relative value, the raw table word and the
+reader's resolved offset **all agree exactly** (`encRel == tblRaw == decResolved`), and the reader's own
+decoded track starts equal the model's offsets. The pointer arithmetic is correct and must not be touched --
+had I "fixed" the 4 bytes I believed I had found, I would have broken the table for every driver.
+
+**THE ACTUAL CAUSE: THERE WAS NO TERMINATOR.** The reader's walk ends at byte `0xA0 End`
+(akao_seq.cpp:489) or when it revisits an address. Comparing the TAILS of the tracks
+(`scratch/ff6/track_tails.cpp`):
+
+```
+PASSING song 2, every track:  ... 0x5C 0x72 [0xC8 LoopStart] [0xCA LoopAgain]   TRANSFER-ENDED
+FAILING song 74, every track: ... 0x8F 0x39 0x38 [0x86]                          *** NO TRANSFER ***
+```
+Every track of a passing song ends with the loop back-edge; every track of a failing song ends on a note or
+rest byte. So the walk ran off the end of track 1, through the next track's stream, and out of the sequence --
+which is exactly `TrackOutOfRange: track 1 ran past the sequence end at 331`.
+
+**WHY THE FF6 PATH HAD NO TERMINATOR WHILE THE NES PATH DID.**
+`layoutImageLessSequence` already appends `0xA0 End` to a track with none (akao_encode.cpp:782-801, added for
+the NES import), and `exportSong` calls it when `edited.length == 0`. **The FF6 conversion produces a model
+whose `length` is NOT zero** (song 74: `length 331, size 315`), so it takes the OTHER branch --
+`encodePreservingSource` -- and the End byte was never appended. Nothing in `akao_snes_v4_convert.cpp` closed
+a non-looping track either; only `loopMarked` tracks got a terminator.
+
+**THE FIX, ONE ADDITION IN THE FF6 BUILDER** (22 lines, `akao_snes_v4_convert.cpp`, immediately after the
+`loopMarked` case): a track that is not loop-marked and whose last event is not already `0xA0` gets
+`build.pushRaw(0xA0, Category::End, "End", {})`. **A byte, not a back-edge** -- `0xCA LoopAgain` would be a
+lie for a track that does not loop, and `0xC8/0xCA` needs a matching pair; `0xA0 End` is the format's own
+"this track stops here" and is what the NES layout already emits for the same reason.
+
+**MEASURED, BEFORE AND AFTER** (`scratch/ff6/roundtrip.cpp`, the reader on the writer's bytes, all 77):
+
+| | before | after |
+|---|---|---|
+| songs whose bytes the READER can walk | **60 of 77** | **77 of 77** |
+| DECODE-refused | **17** | **0** |
+| ENCODE-refused | 0 | 0 |
+
+**THE GATE, NON-VACUOUS BY CONSTRUCTION.** `tests/ff6_opcode_widths.cpp` section 11 calls
+`akao::decode` on `akao::encode`'s bytes for every song and asserts **all 77 round-trip**. Check count
+42 -> 43. VERIFIED BY RUNNING IT AGAINST THE PRE-FIX BEHAVIOUR (terminator disabled, rebuilt):
+`FAIL every FF6 song's exported bytes are walked by the READER (60 of 77 round-trip, 17 DECODE-refused ...)`
+-- so it is the 17 that fail, not a shape.
+
+**THE FILE-LEVEL PROOF THAT WAS BLOCKED IS NOW TAKEN.** Song 75 `315a Ending Theme (part 1)` -- which has
+`$DD`, `$F1` AND `$F4` and was in the failing set -- exported with `--replace-bank --export-psf`, then
+`psfinfo --disasm`: **exit 0, 9413 lines**, carrying
+
+```
+    +0x2D    op A3  Volume                 tick 0     value 117
+    +0x4A    op E9  TempoFade              tick 960   length 192  tempo 8614
+    +0x52    op E9  TempoFade              tick 1152  length 96   tempo 16151
+    +0x72    op E9  TempoFade              tick 1824  length 96   tempo 4307
+```
+counted in the file: **`5 x AD AdsrAttackRate`, `4 x E9 TempoFade`, `359 x A3 Volume`** (measured by the
+reader from the exported bytes; the `AF AdsrSustainLevel` for that song is 0, as its own source has no `$E0`).
+So `$F1`/`$F4`/`$DD`/`$DF`/`$E0` all demonstrably reach the files the user plays -- the half a tally cannot
+prove, and the half §14.5s had to defer.
+
+**BUILD FACTS MEASURED THIS ROUND, worth keeping** (the Lead asked for both):
+* **`akseq-qt.exe` does NOT relink when only `akseq_core` is rebuilt.** An export after a core-only build
+  printed the OLD conversion notes and produced an old file; the tree has to be built (`ninja` with no target)
+  before an export tests the current conversion.
+* **The app needs `tools/devshell.ps1` sourced or it dies with `STATUS_DLL_NOT_FOUND`** -- exit
+  `-1073741515`, no output at all, because it cannot find the Qt DLLs.
+
+> ### ⚠ THE "4 BYTES" IN THIS SECTION IS WRONG — SEE §14.5t, WHICH IS THE FIX
+>
+> The pointer table is NOT 4 bytes below the layout. Measured with both sides computed from the same bytes
+> (`scratch/ff6/ptr_compare.cpp`), the encoder's relative value, the raw table word and the reader's resolved
+> offset **agree exactly** for every track of both a passing and a failing song. **Do not act on the 4-byte
+> figure below.** The real cause is that the FF6 builder left non-looping tracks UNTERMINATED, so the reader's
+> walk ran out of the track and out of the sequence (§14.5t). This section is kept because the isolation
+> experiment in it is what proved the defect was not caused by the `$F1`/`$F4` emission.
+
+### 14.5s R-8 LOCALIZED: the byte-by-byte isolation (CONCLUSION SUPERSEDED — the cause is in §14.5t)
+
+**THE READER GATE, AND THE SCOPE.** `scratch/ff6/roundtrip.cpp` calls the READER on the WRITER's bytes for
+every song, through the export's own path (`decodeFf6RomSongToFf7` -> `layoutImageLessSequence` when the model
+is image-less -> `akao::encode` -> `akao::decode`):
+
+```
+# TOTAL 77 song(s): 60 round-trip, 0 ENCODE-refused, 17 DECODE-refused, 0 conversion-refused
+```
+**The count the user needs to hear: 17 of 77 FF6 songs export to a file no reader can walk.** Sixteen fail as
+`track 1 ran past the sequence end at <N>` and one as `track 6 ran past the sequence end at 9327`. The failing
+songs are 101a/101b/101c Opening Theme, 116 The Phantom Train, 999 Unused Fanfare, 208 Aria de Mezzo Carattere,
+999 Good Night, 314a Dancing Mad (part 1), 304 Rest in Peace, 207a/207b Overture, 209b/209c Wedding Waltz-Duel,
+210a Grand Finale, 314d Dancing Mad (part 4), 315a Ending Theme (part 1), and 76.
+
+**THE BYTE, FOUND BY COMPARING A PASSING SONG WITH A FAILING ONE.** The AKAO header is
+`"AKAO"` + 10 bytes + a u16 pointer table from **offset 0x14**, and the decoder resolves a track as
+`offset = kTrackPointerTable + 0x12 + readLe16(table + t*2)` (akao_seq.cpp:706-721). Reading that table from
+the encoder's OWN bytes:
+
+```
+PASSING song 0 '316 The Prelude' (2336 B), table at 0x14:
+  2C 02  4A 03  5D 04  2F 05  20 06 ...   -> offsets 580, 866, 1141, 1353, 1596 ...  == the MODEL's spans
+FAILING song 74 '314d Dancing Mad (part 4)' (331 B), table at 0x14:
+  50 00  77 00  99 00  BA 00  DA 00 ...   -> offsets  98, 137, 171, 204, 236 ...    != the MODEL's spans
+```
+The failing song's model spans are **36, 104, 145, 181, 216, 250, 285, 305** and the pointer table resolves to
+**32, 98, 137, 171, 204, 236, 269, 287** -- **exactly 4 less, in every entry.** So the pointer table is written
+4 bytes below the addresses the events were laid out at, and the decoder walks the pointers: track 1 lands 4
+bytes early, inside the previous track's event stream, and the walk never terminates because the byte it lands
+on is a valid control byte rather than a terminator. Walking off the end then raises `TrackOutOfRange`.
+
+**WHY IT CORRELATES WITH `$F1` WITHOUT BEING CAUSED BY IT.** Every `$F1` song is in the failing set, but
+§14.5r already proved the emission is not the cause (disabling it still failed). The correlation is a
+CONSEQUENCE, not a cause: a tempo fade is a command that has no event-owning timing byte, and its introduction
+changes the event layout enough to move the run where the 4-byte disagreement becomes fatal. Songs that
+round-trip today have layouts where the same disagreement happens to land favourably.
+
+**WHAT IS ESTABLISHED AND WHAT IS NOT.** Established, by measurement: the disagreement is exactly 4 bytes and
+consistent across these eight entries; it is in the pointer table relative to the layout (`layoutImageLessSequence`
+plus the encoder's track placement), not in the FF6 conversion; it affects 17 of 77 songs; and it is
+pre-existing (proved in §14.5r by disabling the new emission). **Not yet done: the fix itself** -- it belongs in
+`akao_encode.cpp`'s track placement / `layoutImageLessSequence` pointer write, and the reader gate below is
+what will confirm it.
+
+**THE FILE-LEVEL PROOF THAT IS AVAILABLE TODAY.** For the songs that DO round-trip the export is provably
+readable, and the ADSR conversion is visible in the bytes. Song 2 `201 Terra`, `--replace-bank --export-psf`,
+then `psfinfo --disasm` **exit 0, 2044 lines**, carrying:
+
+```
+    +0x100   op AD  AdsrAttackRate         tick 0     value 54
+    +0x15A   op AD  AdsrAttackRate         tick 0     value 54
+    +0x102   op AF  AdsrSustainLevel       tick 0     value 17
+    +0x15C   op AF  AdsrSustainLevel       tick 0     value 17
+    +0x55E   op AF  AdsrSustainLevel       tick 384   value 27
+```
+-- **2 `0xAD` and 3 `0xAF`**, matching the export's own tally for that song exactly, and read by the
+independent reader. So the ADSR conversion reaches the files the user plays, verified in the file rather than
+in a tally. `$F1`/`$F4` cannot be shown this way yet because every song carrying them is in R-8's failing set.
+
 ### 14.5r A PRE-EXISTING DEFECT FOUND WHILE TAKING THE FILE-LEVEL PROOF: `psfinfo --disasm` REJECTS SOME EXPORTED FF6 PSFs
 
 **NOT CAUSED BY §14.5p/§14.5q, AND PROVEN SO.** Exporting song 29 (`116 The Phantom Train`) fails to

@@ -1208,6 +1208,28 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
       build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
       tally.bump("a looped FF6 track is emitted with 0xC8 LoopStart / 0xCA LoopAgain, so an EXPORTED file "
                  "loops and not only the editor");
+    } else if (!build.ff7->events.empty() && build.ff7->events.back().opcode != 0xA0) {
+      // ---- A NON-LOOPING TRACK NEEDS ITS OWN TERMINATOR, OR THE READER WALKS OUT OF IT ----------------
+      //
+      // THE DEFECT THIS FIXES (docs/49 §14.5t). Every FF6 track that does not end in a back-edge used to
+      // end on a note or rest byte, and the reader has NO terminator to stop at: `akao_seq.cpp`'s walk
+      // only ends at byte `0xA0 End` (line 489) or when it revisits an address. So the walk ran off the
+      // end of the track, through the NEXT track's stream, and out of the sequence:
+      //
+      //     TrackOutOfRange: track 1 ran past the sequence end at 331
+      //
+      // MEASURED: **17 of the 77 FF6 songs** exported to a file no reader could walk, and the failing
+      // tracks' tails were all the same shape -- `... 0x8F 0x39 0x38 0x86`, no transfer -- while every
+      // track of a PASSING song ended `0xC8 LoopStart / 0xCA LoopAgain`. `layoutImageLessSequence`
+      // already appends exactly this `0xA0` for the image-less NES path (akao_encode.cpp:782-801), so
+      // this is the FF6 builder doing what that path does for the reason that path records.
+      //
+      // THE BYTE, NOT A BACK-EDGE. `0xCA LoopAgain` would be a lie for a track that does not loop, and
+      // `0xC8/0xCA` needs a matching pair. `0xA0 End` is the format's own "this track stops here", the
+      // reader's documented terminator, and it is what the NES layout already emits.
+      build.pushRaw(0xA0, Category::End, "End", {});
+      tally.bump("a non-looping FF6 track is closed with 0xA0 End, so the exported file's walk stops at "
+                 "the track instead of running out of the sequence (R-8)");
     }
     seq.tracks[t].endTick = build.tick;
     if (source.end == Ff6TrackEnd::GotoLoop) {

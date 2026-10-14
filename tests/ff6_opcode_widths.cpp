@@ -42,6 +42,8 @@
 #include <vector>
 
 #include "akseq/codec/akao/akao_seq.h"
+// R-8's gate calls the READER on the WRITER's bytes, so it needs the encoder too.
+#include "akseq/codec/akao/akao_encode.h"
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
@@ -570,6 +572,62 @@ int main() {
     Check(volume >= 4808 + f4Sites,
           "every `$F4` contributes a 0xA3 Volume on top of the `$C4` ones (" + std::to_string(volume) +
               " event(s) against a floor of " + std::to_string(4808 + f4Sites) + ")");
+  }
+
+  // ---- 11. THE READER ON THE WRITER'S BYTES: EVERY SONG MUST ROUND-TRIP ---------------------------
+  //
+  // THE DEFECT THIS PINS (R-8, docs/49 section 14.5t). Operand widths are a property of the MODEL and cannot
+  // see a layout whose runs or terminators do not close -- the lesson the FF5 side learned when its width
+  // gate was green while 31 of 67 songs' bytes were refused. So this calls the READER.
+  //
+  // MEASURED BEFORE THE FIX: **17 of the 77 songs** encoded and then could not be decoded, every one with a
+  // track that ended on a note or rest byte and no terminator, so the walk ran out of the sequence:
+  // `TrackOutOfRange: track 1 ran past the sequence end at 331`. The FF6 builder now closes a non-looping
+  // track with `0xA0 End`, the reader's own terminator (akao_seq.cpp:489) and what
+  // `layoutImageLessSequence` already emits for the image-less NES path.
+  //
+  // THE ANCHOR IS ZERO, and it is the number the fix produced: 77 round-trip, 0 refused. Non-vacuous because
+  // the message carries the pre-fix figure of 17.
+  {
+    std::size_t roundTripped = 0;
+    std::size_t encodeRefused = 0;
+    std::size_t decodeRefused = 0;
+    std::vector<std::string> refusedTitles;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto conv = akseq::codec::snes::decodeFf6RomSongToFf7(rom, i);
+      if (!conv.ok()) {
+        ++encodeRefused;
+        continue;
+      }
+      akseq::codec::akao::Sequence seq = conv.value;
+      if (seq.length == 0) akseq::codec::akao::layoutImageLessSequence(seq);
+      const auto bytes = akseq::codec::akao::encode(seq);
+      if (!bytes.ok()) {
+        ++encodeRefused;
+        continue;
+      }
+      const auto back =
+          akseq::codec::akao::decode(std::span<const std::uint8_t>(bytes.value), 0x80010000u);
+      if (!back.ok()) {
+        ++decodeRefused;
+        refusedTitles.push_back(akseq::codec::snes::kFf6RomSongs[i].title);
+        continue;
+      }
+      ++roundTripped;
+    }
+    Check(roundTripped == kFf6RomSongCount,
+          "every FF6 song's exported bytes are walked by the READER (" + std::to_string(roundTripped) +
+              " of " + std::to_string(kFf6RomSongCount) + " round-trip, " +
+              std::to_string(decodeRefused) + " DECODE-refused, " + std::to_string(encodeRefused) +
+              " ENCODE-refused); the pre-fix figure was 17 refused, so a track left unterminated fails here");
+    if (!refusedTitles.empty()) {
+      std::string names;
+      for (std::size_t k = 0; k < refusedTitles.size() && k < 6; ++k) {
+        if (k != 0) names += ", ";
+        names += refusedTitles[k];
+      }
+      Check(false, "songs whose bytes no reader can walk: " + names);
+    }
   }
 
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
