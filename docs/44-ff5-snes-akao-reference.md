@@ -3255,28 +3255,65 @@ exported `--rom ... --snes-song 6 --replace-bank` and its bank reads 10 looped /
 looping at `spuStart + 0x20` over 2080-byte samples. The same command against the pre-fix binary gave 7 looped /
 7 one-shot with records 0-2 reading `spuLoop == spuStart` and 48-byte samples.
 
-### 9.4 Sequences: what is verified, and the oracle that is NOT one
+### 9.4 Sequences: the cartridge-side note counter, and a discrepancy that is NOT the tempo
 
-The loop-point fix (d4aff18) is verified by note count and by every track ending at tick 3840. This round added
-the cartridge side of the same question and found a limit worth recording:
+The loop-point fix (d4aff18) is verified by note count and by every track ending at tick 3840. This round built the
+cartridge-side counter that question needs, and it changed the picture twice.
 
-* `get_state` DOES return `frame_count`, and the fork advances it at ~60 frames/s while paced MCP reads are being
-  made, so **frame_count is a usable music clock** -- `capture_keyons.py` times every `$x4C` KEYON edge per voice
-  against it. Over 25 s of "The Battle" that is 8, 8, 8, 19, 41, 10, 14 and 4 key-ons per voice.
-* **THE KEYON LATCH IS A LOWER BOUND, NOT A COUNTER.** It is a write latch the driver re-writes with a mask, so an
-  edge-detector misses a key-on whose bit was already set, and per-voice counts and interval medians are therefore
-  under- and over-estimates respectively. It cannot decide note timing on its own.
-* What it does say is that the clock is real: the capture covers 24.8 s of music at 60 frames/s. Deciding timing
-  needs the **note-on REQUEST stream** (`dp $BD`/`$BF`, the same stream Q-14 already names) correlated with `$CF`,
-  not the resulting latch. That is the next measurement, and it is why this round does not claim defect 3
-  verified against the cartridge.
+**THE ORACLE, AND WHY IT IS BETTER THAN THE ONE BEFORE IT.** `get_state` returns `frame_count`, and the series is
+monotone under a jump guard (0-1 per sample; one capture recorded stray 0 and 4079 inside a 225..1037 window, so a
+sample that jumps more than a few frames is DISCARDED rather than used as a timestamp). On that clock,
+`capture_requests.py` counts RISING EDGES of the driver's own request bitmaps: `dp $BC` is the key-on request and
+`dp $BD` the key-off (docs section 4.1's TSET1/TCLR1 sites), and `$BC` is a STATE -- set when a note starts, cleared
+when it ends -- which is exactly the property the DSP's KEYON latch lacks. The two bitmaps cross-check each other.
+
+**CONTROL SONG: THE OLD 4.096 WAS THE LATCH UNDERCOUNTING.** For "Hurry! Hurry!" (operand 170) the bitmaps give
+**824 note-ons and 653 key-offs over 24.6 s of music = 33.5 note-ons/s**, against this export's 638 note-ons over
+its 15.53 s pass = 41.1/s: agreement within 22 %. The register-latch detector that produced the 4.096 ratio, on
+which a division by four was once applied and then removed, was undercounting by about four on this very song. The
+removal was right, and this is the measurement that says so.
+
+**AND THEN "THE BATTLE" DISAGREES BY 2.4x, WHICH NO TICK LAW EXPLAINS.** The same oracle gives **226 note-ons and
+199 key-offs over 30.0 s = 7.53/s** there, against 524 emitted over the 29.5 s pass = 17.8/s. Per voice the excess
+is concentrated, and the pairing is not guessed: voice 4 holds only SRCN 34 and our track 5 uses program 34, voice
+5 holds SRCN 38/39 and our track 6 uses programs 38/39. Those two pairs are **40 vs 126** and **40 vs 111**.
+
+* Our track 6 (0-based 5) is 121 one-byte note opcodes ($8C/$8F) at consecutive ARAM addresses $2002-$202B, every
+  one at key 69, alternating programs 38 and 39 -- a drum pattern, and the decoder's own `Ff5Note::cls` says `note`
+  for all 121 (no tie is being emitted as a note; the file's classes are note=121, key-off-suppressed 0). The
+  cartridge keys that voice once per 0.532 s against our 0.184 s.
+* Our pass (3840 ticks at 7.68 ms) is 29.5 s and the cartridge's own track-pointer repeat for tracks 0-2 was
+  1553 frames = 25.8 s -- within 15 %, so the pass is not obviously the wrong length.
+* No 8!-voice-to-track assignment relates the two interval sets by one factor: the best leaves a **42 % spread**
+  (`probe_tempo_fit.py`), so a uniform tempo error is rejected as the explanation of the aggregate difference.
+
+**WHAT WOULD HAVE TO BE TRUE FOR THE 2.4x TO BE A TEMPO ERROR, AND WHY IT CANNOT BE.** Taking our decoded notes per
+pass as the cartridge's own (524 on "The Battle", 638 on "Hurry! Hurry!") gives an implied tick of **18.1 ms** for
+one song and **8.3 ms** for the other -- from tempo operands 150 and 170, which are 13 % apart. No monotone operand
+law, and no constant, produces a 2.2x tick change over a 13 % operand change. So the arithmetic does not close as a
+tempo defect, and the next measurement is structural: find which of our emitted note-ons on tracks 5 and 6 the
+driver does not key -- candidates are the loop-point emission duplicating a section the driver plays once, and a
+note whose key-off request is suppressed while the driver still re-keys (the `$CF` bitmap, whose changes the
+capture records). The tooling is in `capture_requests.json` (per-voice note-on frames with SRCN and pitch) and
+`probe_track_events.exe` (the decoder's notes with address, class and program).
+
+**THE KEYON LATCH, QUANTIFIED.** `capture_keyons.py` on the same song and clock found 112 key-ons over 24.8 s =
+4.5/s against the bitmap's 7.53/s -- so the latch's floor is about 60 % of the truth, which is why it could not
+decide anything on its own.
+
 
 ### 9.5 Ops notes for the next round
 
 * The MCP port takes many requests per connection; 9831 paced iterations of two calls each (2 ms sleep) ran clean
-  for 25 s with 0 errors.
+  for 25 s with 0 errors. A second instance cannot start while the first holds the port, and the fork outlives a
+  capture -- stop the instance YOU launched, by pid, before relaunching (the launcher refuses rather than killing).
 * A `--spc` PSF export is not an FF5 measurement. Use `--rom ... --snes-song <n> --replace-bank --export-psf`.
-  Song index 6 is "The Battle" (`kFf5RomSongs`, 0-based).
+  Song index 6 is "The Battle" and index 3 is "Hurry! Hurry!" (`kFf5RomSongs`, 0-based); `dist\8Cetra\8Cetra.exe`
+  is the packaged binary and exports the same bank as the build tree, which is how the shipped loop fix was
+  verified without relinking.
+* The cartridge-side note counter is `capture_requests.py <seconds> <out.json>`; read it with
+  `probe_tempo_fit.py` (interval assignment search) and `probe_timing.py` (per-voice/track medians). The decoder's
+  own notes, with address, class and program, come from `probe_track_events.cpp`.
 * `ninja -C build-ui` refuses `ui/akseq-qt.exe` with LNK1104 whenever any instance of the app is running -- it
   does not have to be yours, and `tools/package_dist.ps1 -BuildDir build-ui` refuses for the same reason. Retry;
   do not kill.
