@@ -318,6 +318,48 @@ int main() {
               " Loop event(s) over " + std::to_string(loopedTracks) + " looped track(s))");
   }
 
+  // ---- 5. EVERY `$F0` TEMPO CHANGE REACHES THE SEQUENCE AS ITS OWN `0xE8` --------------------------
+  //
+  // THE DEFECT THIS PINS. The converter used to drop every `$F0` after the first, on the belief that AKAO
+  // holds one tempo per song. FF7's `0xE8 Tempo` is an IN-STREAM command, so the header period is only the
+  // INITIAL tempo; FF5's converter emits 211 `0xE8` over 67 songs and FF4's emits 135 over 66, which is the
+  // precedent. MEASURED before the fix: 390 `$F0` sites across the 77 songs, 77 emitted, **312 dropped** --
+  // a song that changes tempo played every section at its final tempo (docs/49 section 14.5f).
+  //
+  // THE STRONG FORM the Lead asked for: the emitted `0xE8` count must be at least the source `$F0` count,
+  // and the shortfall must be zero. A song whose first `$F0` is not at tick 0 also gets the head tempo, so
+  // the emitted count may EXCEED the source count; equality is therefore a lower bound, not an exact match.
+  {
+    std::size_t sourceTempoSites = 0;
+    std::size_t emittedTempoEvents = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (decoded.ok()) {
+        const auto it = decoded.value.commandCounts.find(0xF0);
+        if (it != decoded.value.commandCounts.end()) sourceTempoSites += it->second;
+      }
+      const auto seq2 = decodeFf6RomSongToFf7(rom, i);
+      if (!seq2.ok()) continue;
+      for (const akseq::codec::akao::Track& track : seq2.value.tracks) {
+        for (const akseq::codec::akao::Event& e : track.events) {
+          if (e.opcode == 0xE8) ++emittedTempoEvents;
+        }
+      }
+    }
+    Check(sourceTempoSites >= 300,
+          "the corpus really issues mid-song tempo changes (" + std::to_string(sourceTempoSites) +
+              " $F0 site(s); the checks below are vacuous without them)");
+    Check(emittedTempoEvents >= sourceTempoSites,
+          "every $F0 tempo site is emitted as an FF7 0xE8 (" + std::to_string(emittedTempoEvents) +
+              " event(s) for " + std::to_string(sourceTempoSites) +
+              " source site(s)); a shortfall is the DROPPED-tempo-change defect");
+    // The floor on the growth, so a regression to one-tempo-per-song cannot pass: 77 songs means a
+    // one-per-song converter caps out well below the source's 300+ sites.
+    Check(emittedTempoEvents > 2 * kFf6RomSongCount,
+          "more than one tempo per song reaches the sequence (" + std::to_string(emittedTempoEvents) +
+              " event(s) over " + std::to_string(kFf6RomSongCount) + " song(s))");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);

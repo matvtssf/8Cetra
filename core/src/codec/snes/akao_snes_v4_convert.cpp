@@ -592,7 +592,9 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
   // HOW MANY TRACKS GOT AN IN-STREAM LOOP. Reported through the diagnostics (a `tally` line) so a
   // regression to metadata-only is visible in the conversion's own output rather than only in the probe.
   std::size_t loopsEmitted = 0;
-  const int tempoOperand = song.tempoOperand > 0 ? song.tempoOperand : 0;
+  // HOW MANY IN-STREAM TEMPO EVENTS WERE EMITTED. The source's `$F0` sites are the floor: every one
+  // with a non-zero operand must become its own `0xE8`, so a shortfall is the dropped-change defect back.
+  std::size_t tempoEventsEmitted = 0;
 
   for (std::size_t t = 0; t < song.tracks.size(); ++t) {
     const Ff6Track& source = song.tracks[t];
@@ -604,25 +606,40 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
     if (t == 0) {
       // THE METER AND TEMPO PROLOGUE. FF6's driver has no time-signature command, and tools that
       // identify a sequence as AKAO look for 0xFD/0xFE near the tempo; without the pair a converted file
-      // renders but is not recognised. AKAO's tempo is SEQUENCER state - one tempo for the whole song -
-      // so it belongs on the first track and nowhere else.
+      // renders but is not recognised.
       build.pushRaw(0xFD, Category::Meter, "TimeSignature", {48, 4});
       build.pushRaw(0xFE, Category::Meter, "Measure", {1, 0});
-      if (tempoOperand > 0) {
-        const std::uint16_t period = ff6PeriodForTempoOperand(tempoOperand);
+      // A HEAD TEMPO IS ONLY WRITTEN WHEN THE SOURCE HAS NO `$F0` AT TICK 0, AND THAT IS THE FIX FOR
+      // R-7. FF7's `0xE8 Tempo` is an IN-STREAM command -- `akao_seq.cpp` gives it two operands and the
+      // Player reads it wherever it appears -- so it can change the tempo mid-song, and the header period
+      // is only the INITIAL value. This comment used to say "AKAO's tempo is SEQUENCER state - one tempo
+      // for the whole song", and the `$F0` case below DROPPED every change on that belief.
+      //
+      // THE BELIEF WAS WRONG, and FF5's converter in this same tree disproves it: it emits **211 `0xE8`
+      // Tempo events over its 67 songs** (FF4's V1 emits 135 over 66). MEASURED on FF6 before this fix:
+      // **390 `$F0` sites across the 77 songs, 77 emitted, 312 dropped** -- so a song that changes tempo
+      // played EVERY section at its final tempo. That is the user's "the tempos are off".
+      //
+      // `song.tempoOperands.front()` is the FIRST `$F0` in stream order, so the head tempo carries the
+      // tempo the song opens with rather than the one it ends on, and the `$F0` case in the stream loop
+      // emits every site (including this one, at its own tick) so nothing is written twice.
+      const bool tempoAtTickZero = !song.tempoOperands.empty() && song.tracks[0].events.size() > 0 &&
+                                   source.events.front().opcode == 0xF0 && source.events.front().tick == 0;
+      const int headTempo = song.tempoOperands.empty() ? 0 : song.tempoOperands.front();
+      if (headTempo > 0 && !tempoAtTickZero) {
+        const std::uint16_t period = ff6PeriodForTempoOperand(headTempo);
         build.pushRaw(0xE8, Category::Tempo, "Tempo",
                       {static_cast<std::uint8_t>(period & 0xFF),
                        static_cast<std::uint8_t>(period >> 8)});
-        seq.diagnostics.push_back("head tempo: FF6 $F0 operand " + std::to_string(tempoOperand) +
-                                  " -> " +
-                                  std::to_string(static_cast<long long>(ff6BpmForTempoOperand(tempoOperand))) +
+        seq.diagnostics.push_back("head tempo: FF6 $F0 operand " + std::to_string(headTempo) + " -> " +
+                                  std::to_string(static_cast<long long>(ff6BpmForTempoOperand(headTempo))) +
                                   " BPM, FF7 period " + std::to_string(period));
-      } else {
+      } else if (headTempo == 0) {
         tally.bump("no $F0 in the stream: the FF7 header carries no tempo and the transport decides");
       }
       if (song.tempoChangeCount > 1) {
-        tally.bump("a song with MORE THAN ONE $F0: only the last is written, because AKAO holds one "
-                   "tempo per song");
+        tally.bump("a song with MORE THAN ONE $F0: EVERY one is now emitted as its own 0xE8 at its own "
+                   "tick, so the tempo changes where the source changes it");
       }
       // Rule E-1: the echo decision is ONE global switch, and a song whose tracks disagree cannot be
       // represented by one. It says so rather than picking.
@@ -963,10 +980,28 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           // two notes; FF7 has no in-stream end, so it is dropped and counted.
           tally.bump("an in-stream end opcode dropped: FF7 has no equivalent");
           break;
-        case 0xF0:  // Tempo - already written by the prologue, or superseded by a later one
-          if (ev.tick == 0) break;
-          tally.bump("a mid-song $F0 tempo change dropped: AKAO holds ONE tempo per song");
+        case 0xF0: {  // Tempo - EVERY site becomes its own 0xE8 at its own tick (R-7)
+          // THE 312 DROPPED TEMPO CHANGES, FIXED. This used to skip a `$F0` at tick 0 and DROP every later
+          // one, on the belief that AKAO holds a single tempo per song. FF7's `0xE8` is an in-stream
+          // command, and FF5's converter emits 211 of them over 67 songs, so the belief was wrong for the
+          // target as well as for the source. MEASURED: 390 `$F0` sites, 77 emitted, 312 dropped.
+          //
+          // The tempo goes through the SAME physical law as the head tempo (`ff6BpmForTempoOperand` ->
+          // `ff6PeriodForTempoOperand`, VGMTrans' SNES law and the exact inverse of the target's own), so a
+          // mid-song change lands on the period the source asks for rather than on a re-scaled one.
+          const int operand = a;
+          if (operand > 0) {
+            const std::uint16_t period = ff6PeriodForTempoOperand(operand);
+            build.pushRaw(0xE8, Category::Tempo, "Tempo",
+                          {static_cast<std::uint8_t>(period & 0xFF),
+                           static_cast<std::uint8_t>(period >> 8)});
+            ++tempoEventsEmitted;
+            tally.bump("a $F0 tempo is emitted as an in-stream 0xE8 at its own tick");
+          } else {
+            tally.bump("a $F0 with operand 0 cannot be expressed as a period and is dropped");
+          }
           break;
+        }
         case 0xF1:  // TempoFade
           tally.bump("$F1 tempo fade dropped: the tempo is a ramp and this model carries one tempo");
           break;

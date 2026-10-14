@@ -1498,6 +1498,91 @@ FF6's `$F0` can change the tempo mid-song, and AKAO's header carries a single pe
 tempo plays every section at its final tempo. That is the "tempos are off" shape, and it is a real,
 counted loss rather than a wrong constant. Carried as **R-7** below.
 
+### 14.5f R-7 FIXED: every `$F0` becomes its own in-stream `0xE8`, so tempo changes where the source changes it
+
+**The belief that was wrong.** The `$F0` case in the converter's stream loop dropped every `$F0` after the
+first, with the comment *"AKAO holds ONE tempo per song"*. **That is false for the target**: FF7's `0xE8 Tempo`
+is an in-stream command (`akao_seq.cpp` gives it two operands and the Player reads it wherever it appears), so
+the header period is only the INITIAL tempo. FF5's converter in this same tree disproves it directly — it
+emits **211 `0xE8` Tempo events over its 67 songs**, and FF4's V1 emits 135 over 66.
+
+**Measured before:** 390 `$F0` sites across the 77 songs, **77** FF7 Tempo events emitted, **312 dropped** —
+so a song that changes tempo played every section at its final tempo. That is the user's "the tempos are off".
+
+**Changed.** Every `$F0` with a non-zero operand now emits its own `0xE8` at its own tick, through the same
+physical law as the head tempo (`ff6BpmForTempoOperand` -> `ff6PeriodForTempoOperand`). The head tempo is
+written only when the source has no `$F0` at tick 0, so nothing is written twice, and it now carries
+`tempoOperands.front()` — the tempo the song OPENS with — rather than the one it ends on.
+
+**Measured after:** FF7 `0xE8` Tempo events **77 -> 407** across the corpus; encoded total is unchanged at
+132,401 bytes because the layout absorbs the new events, and `convert+encode: convert=77/77 arrange=77
+failed=0`, with **0 width mismatches and 0 unknown opcodes** over 105,846 events (was 104,600). The source's
+390 `$F0` sites and the emitted 407 differ by the songs whose first `$F0` is not at tick 0 (the head tempo
+plus every site), which is the intended accounting rather than a shortfall.
+
+### 14.5g The round's most reusable lesson: three drivers, one quantity, and FF6 was the last to get the sign right
+
+The loop-length pitch correction is computed by **three** builders in `akao_bank.cpp` from the identical
+quantity and the identical pipeline. FF4 and FF5 have always applied it as
+**`-round(loopErrorCents)`** — `row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)` in FF4's
+builder, the same in FF5's. **FF6 applied `+round(loopErrorCents)`** and doubled the error on every looped
+row (§14.5d). The Lead's independent probe now reads FF6's `fineTuneCents` mean as **-0.99** against FF5's
+**-2.70**, so all three agree in sign.
+
+**The rule for the next reader: when two of three implementations of one quantity agree and the third does
+not, the third is the suspect, and the agreement is the reference.** It cost a user-visible defect ("all their
+samples are misaligned") to learn that here, and the same test would have caught the ADSR misread (§14.5a) and
+the `$1A00` misread in one step — because in all three cases the answer was already written in a sibling
+implementation or in a live ARAM dump, and the failing move was reading a NEW source instead of comparing
+against one that already worked.
+
+### 14.5h V4's output clock is NOT split (checked because FF5's was), and the check that "found" a split was a measurement artefact
+
+**Why it was checked.** FF5's converter had its OUTPUT clock (`build.tick`) diverge from the decoder's absolute
+source tick, so every command written before a track's first note landed at output tick 0 — measured on
+`111 Tenderness in the Air`, nine source tempo commands at ticks 0/48/96/144/1680/1728/1776/1824/1872 all
+reported `walktick_before = 0`, and eight were dropped. That collapses octave, program change, volume, pan,
+ADSR and transpose for every track's opening state, and it is a plausible cause of *"the music sequence is out
+of order"*.
+
+**V4 is not affected.** Its stream loop advances the output clock from the source tick before EVERY event:
+`build.tick = std::max(build.tick, item.tick);` at `akao_snes_v4_convert.cpp` (~675), where `mergedTimeline`
+has already sorted notes and commands by tick. **MEASURED**: of 304 tracks with two or more header commands,
+**0** have a source-vs-emitted tick collapse, and the hardest case checks out numerically — `119 The Serpent
+Trench` track 0 has `decoder endTick = 5952` and `emitted endTick = 5952`, with the first note at tick 0.
+
+**AND THE FIRST VERSION OF THIS CHECK REPORTED 15 "SPLIT" TRACKS, WHICH WAS WRONG.** It compared the number of
+DISTINCT SOURCE ticks among a track's pre-first-note commands against the number of DISTINCT EMITTED ticks in
+the same window. But a command that legitimately produces NO output event — `$E3 LoopEnd` above all, which is
+represented as the track's loop rather than as an FF7 command — contributes a source tick and no emitted one,
+so the counts differ for a reason that has nothing to do with the clock. The worst "collapse" was
+`119 Serpent Trench` track 0, whose window is one `$E2 LoopStart 0x0F` at tick 0 followed by **fifteen `$E3`s
+at ticks 192..2880** — all fifteen emit nothing by design. **A count of distinct ticks on either side of a
+transformation is only comparable when both sides carry the same events**, and the corrected check compares
+what the decoder's own `endTick` says against the emitted track's, which is 0 lost ticks over all 616 tracks.
+Recorded because it is the same failure shape as the `$1A00`/`$1A80` misreads: a plausible number produced by
+comparing two quantities that were not the same quantity.
+
+### 14.5i The EXPORT path is CLEARED for the wrong-samples report, with the shift arithmetic
+
+The Lead exported a fresh PSF (`scratch/ff6/fresh_ff6_song0.psf`) through the app's real path and ran the
+per-note trace the export question needed. **The export plays OUR records**, and the arithmetic settles it
+rather than a visual match: the splice shifts every articulation address by the host/bank destination
+difference, so
+
+```
+spliced_address = bank.spuStart - 0x2000 + 0x1010 + 0x10        shift = 0xFE0
+```
+and our bank's program 32 resolves to articulation 34 with `spuStart 226512 = 0x374D0`, which lands at
+`0x364F0` — byte for byte what `psfinfo --voice-trace` prints for every program-32 note. Our articulation 0
+(`0x2000`) lands at `0x1020`, also exact. `psfinfo --bank` on the fresh file reads 128 records with idx 0 at
+`0x001020` and unity 72, i.e. OUR spliced table, against the host's 99 records / `0x001010` / unity 68.
+
+**So the wrong-samples report is NOT the export path and NOT the bank's program->row join** (the Lead's
+`ff6map` shows the map and the naming agree on all 13 mapped programs of song 0). What remains is the APP's own
+resolution/upload path, and the separate question of whether the per-song SLOT MAP's library row is the sample
+the cartridge actually loads — `ff6map` proves the map agrees with the NAMING, not that the map is right.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |
@@ -1505,8 +1590,8 @@ counted loss rather than a wrong constant. Carried as **R-7** below.
 | R-1 | The LFO tick rate: the corrected law gives ~49 Hz for the corpus's common operands with the dispatcher at the SPC700 timer's 36.8664 Hz | a trace that reads the phase accumulator `$F7C0+x` and the DSP `PITCH` for one voice at 1.000 rows per frame with a KNOWN `$C9` operand pair, so the step rate is measured rather than assumed |
 | R-2 | The cents-per-depth-unit law for the LFO depth (docs/50 §2.2) | the same capture at two known depths; the current conversion states its bound and does not claim a law |
 | R-3 | `$DB`'s note-dependence: FF6's addend is register-proportional, FF7's is a flat interval | a trace at two octaves with the same `$DB` operand |
-| R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. The driver's per-program table is ARAM `$1A80`, which is RUNTIME-BUILT (`$19B6` is the driver image's end) and cannot be read from the ROM; an attempt to read ROM `0x051F90` as it produced 54 plausible-looking envelopes and was RETRACTED (§14.5a) | the driver's table-initialisation code, or a live capture of `$1A80` -- `.spc` is oracle-only here, so the init code is the route |
-| R-7 | **Mid-song `$F0` tempo changes are dropped**: 390 `$F0` sites across the 77 songs, 77 FF7 Tempo events emitted (one per song, the last operand), 312 changes dropped. A song that changes tempo plays every section at its final tempo (§14.5e) | an FF7 tempo event per `$F0` (the target's `0xE8` is a sequence command, so this is expressible); needs a per-song before/after on the emitted timeline |
+| R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. **INIT PATH SEARCHED THIS ROUND AND THE TABLE IS NOT IN THE IMAGE**: the driver image contains NO write to `$1A00`/`$1A80` (`d5 80 1a` / `d5 00 1a` occur ZERO times in `0x050710..0x051EB6`), so the table is filled by a bulk copy or from the CPU; the live bytes DO occur in the ROM at `0x05203A`, but their delta to ARAM is `0x505BA`, NOT `0x050510`, so they fail the `ARAM == ROM + 0x050510` standard and the match is a coincidence, not the source | **the game's own 65816 code**, or a Mesen trace watching which bytes the CPU writes to `$2140`-`$2143` during a song load — the APU-side copy would then be findable. `.spc` remains oracle-only, so a snapshot of `$1A80` cannot be an import input |
+| ~~R-7~~ | ~~Mid-song `$F0` tempo changes are dropped~~ **CLOSED this round** (§14.5f): FF7 `0xE8` Tempo events **77 -> 407**, every non-zero `$F0` emitted at its own tick, encode still 77/77 with 0 width mismatches | — |
 | ~~R-5~~ | ~~An exported FF6 PSF carries no in-stream loop~~ **CLOSED this round** (§14.5c): 0 -> 916 in-stream Loop events, 61 tracks carrying `0xC8`/`0xCA`, and all 458 looped tracks' emitted window matches the metadata; gated in `ff6_opcode_widths` | — |
 | R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
 
