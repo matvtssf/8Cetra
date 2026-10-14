@@ -8265,6 +8265,31 @@ std::vector<std::string> MainWindow::snesImportReport() const {
   // says whether the replacement is real, so it belongs in the report a script already reads.
   if (!snesBankDetail_.empty()) out.push_back("snes-bank: " + snesBankDetail_);
 
+  // ---- MUSIC THIS IMPORT DOES NOT CONTAIN ------------------------------------------------------------
+  //
+  // The decoder records WHY a track stopped, and for FF6 the reason that matters musically is an `$FC
+  // CpuControlledJump` -- the jump is taken only if a bit the GAME CPU writes is set, so a track that ends
+  // there is TRUNCATED (`116 The Phantom Train` loses everything after its gate; `Dancing Mad` gates a
+  // first region and then a second). Those notes used to live only in `Sequence::diagnostics`, which the
+  // headless check printed and NO USER-VISIBLE SURFACE READ.
+  //
+  // This line is the assertion that they now reach the pane: it reports what `SongFacts::importNote` would
+  // say, and it is checked by comparing two songs -- one that terminates and one that does not -- so a
+  // silent regression to "always empty" cannot pass. `refreshSongPanel` is what fills that field, and it
+  // matches on the decoder's own phrase, which is produced in exactly one place (`akao_snes_v4.cpp`).
+  {
+    int truncatedTracks = 0;
+    for (const std::string& d : seq_.diagnostics) {
+      if (d.find("CpuControlledJump") != std::string::npos) ++truncatedTracks;
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "snes-import-note: %d track(s) stop at a game-controlled gate%s", truncatedTracks,
+                  truncatedTracks > 0 ? " - the Song Info pane shows this as an IMPORT NOTE, because the "
+                                        "music after that point is not in this import"
+                                      : "");
+    out.push_back(buf);
+  }
+
   // THE SLOT-POSITIONAL LIST, NOT THE USED-ONLY ONE. The line below says "0x40+k selects the k-th of
   // them", and `sampleIds` has the zeros removed - so for a manifest with a gap the k-th entry of that
   // list is NOT what `0x40+k` selects. `sampleSlots` keeps the zeros, so the row for a gap says so
