@@ -3405,18 +3405,38 @@ computes `(0x5BCC + operandLE16) & 0xFFFF`:
 Seven of seven. The earlier derivation could only say "within 11 bytes"; the live base makes it exact, and it means
 the decoder's arithmetic is not what is wrong.
 
-**TWO RECONCILIATIONS WERE TRIED AND BOTH ARE BOUNDED, NOT SETTLED.** First: the driver may have jumped to
-`$1C4A` and then run forward through commands to `$1C58` before the next timed event, which would make the sampled
-value a mid-tick position rather than a destination -- that fits the frame-3789 step (`$1C4A + 14`). It CANNOT
-explain the frame-4097 destinations, because slot 0's is `$1C2B`, which is 31 bytes BEFORE our law's `$1C4A`: no
-forward command run reaches it. Second: they might be the track-local loop family the decoder expands instead of
-recording, `$C8 LoopStart`/`$C9 LoopUntil` -- but `probe_track_events.exe` finds **no `$C8`/`$C9` event at all** in
-any of the eight tracks of this song. So at least one backward jump exists that the decoder does not record as a
-backjump, at a site the current probe does not print, and the instrument that would settle it directly -- a watch
-on the driver's instruction pointer at `$1CD0` -- is exactly what the Mesen MCP does NOT offer (no trace, no
-breakpoints, no stepping; four commands only). That is the boundary this round reached: the law is verified, one
-destination pair is not, and the honest next step is either a pointer-level watch from inside the emulator's own
-tooling or a wider probe over the driver's jump opcodes.
+**THE DRIVER'S OWN LOOP POINTS ARE OURS -- 8 OF 8, MEASURED, AND THIS CORRECTS THE PARAGRAPHS ABOVE.** A sampled
+pointer is not a jump TARGET: between events the driver runs forward through every untimed command, so the value it
+waits on is the target plus a short command run. Comparing the frame-3789 steps that way
+(`probe_loop_targets.py`) gives:
+
+| slot | observed | our loopAddress | ours + command run |
+|---|---|---|---|
+| 0 | `$1C58` | `$1C4A` | +14 MATCH |
+| 1 | `$1D14` | `$1D06` | +14 MATCH |
+| 2 | `$1DCE` | `$1DC9` | +5 MATCH |
+| 3 | `$1E8B` | `$1E86` | +5 MATCH |
+| 4 | `$1F1C` | `$1F19` | +3 MATCH |
+| 5 | `$2017` | `$2014` | +3 MATCH |
+| 6 | `$20CC` | `$20CB` | +1 MATCH |
+| 7 | `$20F9` | `$20F2` | +7 MATCH (track 7 has no backjump; it advances to its end) |
+
+**8 of 8.** So the per-track loop points our decoder records ARE the ones the driver loops to, and the law and base
+above are what produce them. The two earlier paragraphs' reading -- that the cartridge "restarts into a compact body
+our decoder does not loop to" -- is therefore WITHDRAWN as an account of the LOOP POINTS: what was compared there
+were wait positions against targets.
+
+**WHAT REMAINS, AND IT IS A SECOND MECHANISM RATHER THAN A WRONG LOOP POINT.** At frame 4097 (all eight) and frame
+5163 (seven) the observed positions are 31-714 bytes BEFORE our loop targets -- values no forward command run can
+produce -- and `probe_restart_site.py` finds **no byte pair in the whole song** encoding any of the eight frame-4097
+destinations as `base + operand` (0 of 8; frame 5163 likewise 0 of 7). So those two events are not operand-encoded
+jumps at all: something re-points the tracks backwards without an operand in the song data, which is what a
+STATE-BASED re-point looks like (a section change or restart the driver performs from its own RAM state). After
+frame 4097 the eight pointers sit in the compact `$1C2B..$1E6E` and loop there at 5163, which is consistent with
+them having been moved into a shared section. Naming WHICH state the driver re-points from is the next measurement,
+and it needs either a wider probe over the driver's opcode set or a watch the MCP does not provide (four commands,
+no trace or breakpoints).
+
 
 
 
