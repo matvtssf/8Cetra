@@ -1722,9 +1722,22 @@ fraction at `$FA00` and clears the fade counter at `$FA80`). Range 0–255. **Be
 cancels any running fade.** This is the command the user calls *expression*.
 
 **[V] `$D3 <len> <target>` is a fade, and length 0 degenerates to `$D2`** (`BEQ $06A2`). The ramp is
-**linear via a 16-bit signed fractional step**: the step `(target − current) / length` is computed **once**
-at `$06CA`/`$06CF` into `$FA20`/`$FA21`, then accumulated into `$FA00`/`$FA01` each tick by the stepper at
-`$0A62` (`ADDW YA,dp $34`). One volume unit therefore takes exactly `length` ticks.
+**linear via a 16-bit signed fractional step**: the step `(target − current) / length` is computed **once**,
+then accumulated into `$FA00`/`$FA01` each tick by the stepper at `$0A62` (`ADDW YA,dp $34`). One volume unit
+therefore takes exactly `length` ticks.
+
+> **CORRECTED 2026-10-14: THE `$06CA`/`$06CF` ADDRESSES IN THE SENTENCE ABOVE ARE NOT IN THE DRIVER IMAGE, SO
+> THE STEP-COMPUTATION SITE IS NOT YET LOCATED.** The search that showed it, so it can be re-run rather than
+> trusted: scan every `3F lo hi` (`CALL`) and `5F lo hi` (`JMP`) in ARAM `$0200`–`$1900` and count the
+> references to the address. `$06CA` and `$06CF` have **zero**; so do `$06A2`, `$0690`, `$0680` and `$06B6`,
+> which the paragraph quotes as the `$D3` handler region and the `BEQ` target — the bytes at `$06A0`+ are
+> ordinary handler code, not that routine. **No replacement address is offered here on purpose**: an honest "the
+> step site is not yet located" is worth more than a second unverified address, and this is the same class as
+> the two readings this round withdrew (an address quoted from a draft and never re-checked against the image).
+> What the same search DID establish is in §11.8: the stepper `$0A62` is called from `$0362` and `$03DD`, both
+> inside the routine whose entry is `$0304` (the tempo arithmetic of §7.3g), whose only reference is a `CALL`
+> from `$02C5` — so the stepper is on the TICK-side routine, and the "one unit per tick" reading is consistent
+> with that. The carry gate (`$0350`–`$03E0`) is the one remaining check.
 
 **[V] A fade that reaches its target — or reaches 0 — simply stops the counter. It does NOT key the note
 off**, so a note can be left playing silently. That distinction matters for an importer: a fade to zero is
@@ -2868,10 +2881,12 @@ lists ... FF5 Battle theme only had 4 samples when I know it has more than that.
 
 **[V] The cause.** `buildFf5MappingSource` built the modal's rows from `ff5SongProgramOperands` alone —
 the `$EA` operands the DECODER's walk reaches — and §7.3f records that a large fraction of tracks stop
-early (96 on an unresolved jump, 102 looping for ever, and some walks leave their own track). The row list
-was therefore exactly as complete as the least reliable part of the pipeline. The fallback that listed the
-song's LOADED slots ran only when the operand list was **empty**, so a song with four operands and eighteen
-loaded samples got four rows.
+early (96 on an unresolved jump, 102 looping for ever, and some walks leave their own track). **CORRECTED
+(§11.9): the unresolved-jump count is 54, not 96** — the Lead re-measured all 535 tracks and the figure that
+belongs here is reachedEnd 105, loopsForever 376, budgetExhausted 0, empty 1, stoppedOnUnresolvedJump 54. The
+argument is unchanged: the row list was exactly as complete as the least reliable part of the pipeline. The
+fallback that listed the song's LOADED slots ran only when the operand list was **empty**, so a song with four
+operands and eighteen loaded samples got four rows.
 
 Measured over the 67 snapshots (`scratch/ff5/tempo/probe_sample_coverage.cpp`):
 
@@ -4219,7 +4234,7 @@ the `--output-driver` option and its application, and `ui/shell.h` gained the tw
 (`setOutputDriverForCheck`, `onDriverChange`) plus `rebuildInstrumentModelFromTargetManifest`. They are the
 measurement instrument the user's report could not be checked without.
 
-### 11.3 THE EXPORTED PSF CANNOT BE RE-WALKED FOR 25 OF 67 SONGS (MEASURED; CAUSE NARROWED, NOT YET FOUND)
+### 11.3 THE EXPORTED PSF COULD NOT BE RE-WALKED FOR 25 OF 67 SONGS (MEASURED; CAUSE FOUND IN §11.4)
 
 **The measurement.** `scratch/ff5/ab/walkable_all.ps1` exports every ROM song through the shipped path
 (`--rom ... --snes-song N --replace-bank --export-psf`) and runs `psfinfo --disasm` on each file. The reader
@@ -4385,6 +4400,133 @@ correct as written, and what is missing is the oracle: **no cents figure is deri
 `BLOCKED_ON_MEASUREMENT` because the driver's LFO routine is read from code and never traced, and FF6's calibrated
 `f = increment * 124.0736 / 131072` came from a cartridge measurement FF5 does not have. A measured number and an
 unmeasurable one must not be compared.
+
+### 11.7 ARTICULATION UNITY vs KEYS, SETTLED ON "THE BATTLE" — AND IT IS NEITHER
+
+The user's "Victory's track one has an octave problem" reduces to one of two shapes: a per-program ARTICULATION
+UNITY error, or a global KEYS/notation error. Both were tested on `The Battle` (index 6), the corpus's named
+two-program-per-track song, by the handed-over recipe: export `--rom ... --snes-song 6 --replace-bank
+--export-psf` (8 tracks, 524 notes, 162.76 BPM, period 34993), capture the cartridge with `capture_series.py`
+(**122,266 voice samples over 70.2 s** of music, 19,231 reads), and run the fixed discriminator
+`probe_clean_runs3.py cart_series_battle.json r5_battle.trace.txt 12 0.6 50`.
+
+**The discriminator's own question — is ONE track matched by TWO programs whose shifts differ by whole octaves?**
+
+```
+VERDICT INPUT: tracks carrying more than one program
+  track 6: prog 38 -5.0 c, prog 39 -5.0 c
+    prog 38 vs prog 39: +0.0 c = not a whole octave
+```
+
+Track 6 is matched by programs 38 (kick) and 39 (rsnare) and the shifts are **identical to 0.0 cents**. The rule
+the brief states — a per-program shift differing between two programs of the SAME track in whole octaves is the
+ARTICULATION UNITY — therefore does not fire: **UNITY IS NOT THE CAUSE**, and two different samples anchored at
+the same transposition on one track is the strongest single result in the run.
+
+**Per track, tight fits only (band <= 50 cents):**
+
+| track | program | shift | pairings |
+|---|---|---|---|
+| 2 | 33 | +300.0 c | 2 |
+| 3 | 32 | +855.0 c | 2 |
+| 4 | 32 | −2.5 c | 2 |
+| 5 | 34 | −5.0 c | 1 |
+| 6 | 38 / 39 | −5.0 c / −5.0 c | 27 / 2 |
+| 7 | 35 | −277.5 c | 2 |
+| 8 | 36 | −5.0 c | 7 |
+
+**Five of the eight tracks agree within 2.5 cents of one another and every tight single-pitch pairing lands at
+exactly −5.0 c with a 10-cent band.** An octave error is 1200 cents and the fit searches ±2400 in 5-cent steps, so
+an octave could not hide in this instrument. The two outliers (track 3 +855 c, track 2 +300 c) are not whole
+octaves either and rest on one or two pairings of wide-range material, where the voice → track assignment is
+still unestablished — the same confound that retracted the program-3 claim in §9.6.
+
+**Conclusion: neither a global KEYS shift nor a per-program ARTICULATION UNITY error is present in the measured
+material.** What is present is a small negative detune (~5 cents) and two thinly-covered outliers.
+
+**Consequence for the pins.** Song 7's worst note needs unity **73.42** against its 69 — a **4.42-SEMITONE**
+(442-cent) ask — while the measured per-track agreement is ~5 cents with one sample anchored through two
+programs. So the pins are **not** explained by the articulation unity being wrong for those samples in general.
+The remaining explanation is the KEY the notes decode to in that track, or a sample-specific unity on an
+articulation this capture never exercised (the uncovered material §9.9 already flags). The next measurement is
+therefore per-song: for song 7's track 1, convert the cartridge's own program-32 pitch values to implied keys
+against articulation 9's unity and compare that set with the keys our decoder produces for the track — a
+systematic offset names the keys, a match moves the question back to the articulation.
+
+### 11.8 FADES: EVERY ONE IS EMITTED, AND THE OPEN QUESTION IS THE LENGTH OPERAND'S UNIT
+
+The user lists "volume fade ins and outs" explicitly. `scratch/ff5/ab/probe_fade_census.cpp` counts every
+fade-family command the 67 snapshots carry against every emit the converter makes:
+
+| source command | sites | emitted |
+|---|---|---|
+| `$D2 Volume` | 1843 | 1865 `0xA8 Expression` (the extra 22 are the documented anchors) |
+| `$D3 VolumeFade` | **104** | **104 `0xA9 ExpressionFade`** |
+| `$D4 Pan` | 710 | 806 `0xAA Pan` |
+| `$D5 PanFade` | **96** | **96 `0xAB PanFade`** |
+| `$F4 TempoFade` | **6** | **6 `0xE9 TempoFade`** |
+| `$F5 EchoVolume` | 1 | 1 `0xEA ReverbDepth` |
+| `$F6 EchoVolumeFade` | **0 in the whole corpus** | — |
+
+**NOTHING IS SILENTLY LOST.** Every fade the corpus carries is emitted one for one; the only fade command with
+no FF7 equivalent is `$F6`, which no FF5 song uses, so even that is a recorded limitation with a zero count. The
+converter's two fade-related drop sentences are both deliberate anchors (`$D5` emits a Pan anchor before the
+fade; an expression fade with no preceding `$D2` is anchored at full 127).
+
+**WHERE THE REMAINING QUESTION IS.** The fade LENGTH operand — FF5's first operand, carried verbatim into
+`0xA9 (length, target)` — runs **24..196 for `$D3`** and **48..192 for `$D5`**, with **no length-0 (degenerate)
+sites in the corpus**. FF5's driver stores that operand in per-track state and a per-frame routine decrements it,
+i.e. it reads as driver FRAMES; the player implements the FF7 command as a ramp over `length` TICKS
+(`player.cpp` case 0xA9/0xAB). At "The Battle"'s 162.76 BPM (7.68 ms/tick) a length of 192 is 1.47 s as ticks
+and 3.20 s as 60 Hz frames — a **2.2x difference in fade rate**. No constant was applied, because the unit is
+not established from a trace and choosing one would be inventing it; the measurement that settles it is the
+`$D2`/`$D3` state cell sampled while a fade runs on the cartridge — the same missing oracle as the LFO row.
+
+**THE UNIT QUESTION HAS NOW BEEN TESTED STRUCTURALLY, AND THE CALL SITE LANDS ON THE TICK SIDE.**
+`scratch/ff5/ab/probe_fade_callsite.py` + `probe_fade_routine.py`, on the driver image every snapshot carries:
+
+* **the fade stepper `$0A62` is called from exactly TWO sites — `$0362` and `$03DD`** (both `3F 62 0A`, with
+  `3D 3D` immediately before);
+* **both sites are inside the routine whose entry is `$0304`** — the tempo arithmetic of §7.3g
+  (`MOV A,$9C / EOR #$80 / MOV Y,$7D / MUL`, then `ADC $7E` whose CARRY is a sequencer tick);
+* **`$0304` has exactly ONE reference in the whole image: `CALL` from `$02C5`** — so the sequencer's clock and
+  the fade stepper share one caller and one pass, and the per-frame structure (`$028C`, entered by `$0301 JMP`
+  and `$0EB7 JMP`) is a different path.
+
+**WHAT THAT SETTLES AND WHAT IT DOES NOT.** It settles that the fade stepper is reached from the TICK-side
+routine rather than the per-frame mixer path, which is the discriminator §5.3.1's `[V]` line needs, and it means
+**the converter's verbatim pass-through is not contradicted by the call site**. It does NOT settle whether
+`$0362`/`$03DD` are gated by the tick CARRY — i.e. entered only on the pass that actually advances a tick — or
+run on every pass of `$0304`. That last step needs a verified disassembly of `$0350`–`$03E0` (the branch feeding
+those call sites) or one emulator watch on `$FA00`/`$FA01`, and `scratch/ff5/trace/spc700run.py` is the tool,
+since its instruction-length table is the validated one. **So the length unit is: raised, tested structurally,
+and pending ONE carry-gate check — not an open question about whether to scale by frames.**
+
+**AND A CORRECTION TO §5.3.1 FROM THE SAME SEARCH.** That paragraph names `$06CA`/`$06CF` as where the fade step
+is computed once; **those addresses have ZERO references anywhere in the driver image**, as do `$06A2`, `$0690`,
+`$0680` and `$06B6` (the `$D3` handler region the paragraph quotes). A reader who follows those addresses lands
+nowhere. It is the same class as the two readings this round already withdrew: an address quoted from a draft
+and never re-checked against the image.
+
+### 11.9 THE CURRENT TIE AND TRACK-STOP COUNTS (the Lead's, and §10.0's 96 IS STALE)
+
+Two corpus-wide counts, measured by the Lead's probes (`scratch/lead/`), recorded here because they supersede
+numbers this document carries elsewhere:
+
+* **Ties and dangling holds** (`ff5_tie_census`, all 67): **136,352 notes / 2,991 ties / 52 dangling holds /
+  9,534 rests**, where a "dangling hold" is a hold with nothing sounding that the converter emits as a rest.
+  For the songs the user names — `Ahead on our Way`, `Tenderness in the Air`, `Victory's Fanfare`, `The Battle`
+  — the dangling count is **0**. So the tie classification is not dropping those songs' notes.
+* **Track stops** (`ff5_track_stops`, 535 tracks): **reachedEnd 105, loopsForever 376, budgetExhausted 0, empty 1,
+  stoppedOnUnresolvedJump 54**. §10.0's "96 tracks stop on an unresolved jump" is therefore **stale** — the real
+  limitation is smaller — and the named songs are at **0 unresolved / 0 truncated**, except `Tenderness in the
+  Air` at **2 unresolved, both truncated**.
+
+**So for `Ahead on our Way` the decode carries every note the driver played and the converter emits them.** The
+remaining explanations are about what SOUNDS: a note whose program resolves to a row with no sample (silent), or
+a hold class over-applied so a line that retriggers at a new pitch collapses into one tie. The discriminator for
+the second is the cartridge's own per-voice pitch and key-on series against our note events for the same track —
+a note-level truth test, not another static analysis — and it reuses the `capture_series.py` machinery.
 
 **AND THE WRONG TURN THAT COST THIS ROUND AN HOUR, LEFT IN PLACE AS A WARNING.** I read the pointer table at
 three candidate bases (`scratch/ff5/ab/ptrdump.py`) and compared `0x14 + ptr[t]` against the track offsets, got

@@ -1098,7 +1098,127 @@ per-track measurements, and the product decision it forces are in
 
 ## 13. Open questions
 
-### 14.5n R-6: WHAT THE LIVE ENVELOPE TABLE CONTAINS, AND WHY THE ROM CANNOT SUPPLY IT
+### 14.5o THE UPLOAD LINK IS VERIFIED, AND THE ROM RECORD HAS NO ENVELOPE FIELD (two closures)
+
+#### (a) The bank record carries NO ADSR field — the field list, read from the ROM
+
+The Lead's suggestion was that the importer's own bank records might carry the per-instrument envelope. They
+do not, and the record layout is short enough to state in full. Each record is **exactly two fields**:
+
+```
+offset 0  : u16 little-endian LENGTH of the BRR payload that follows
+offset 2  : the BRR stream itself, LENGTH bytes, 9-byte blocks, ending at the END-flagged block
+```
+
+MEASURED on the resident blob (`0x051EC7`, prefix = 333) and on the per-song chain (`0x054A35`): record 0 is
+`u16 3033` at `0x054A35` spanning to `0x055610`; record 1 is `u16 1161` at `0x055610` to `0x055A9B`; record 2 is
+`u16 4401` to `0x056BCE`; record 3 is `u16 4986` to `0x057F4A`. Each payload's first block has header `0x02`
+(END=0, LOOP=1, shift 0, filter 0) — BRR, nothing else. **There is no envelope field, no per-instrument
+parameter block, and no trailing bytes between records**; the next record begins immediately at
+`2 + length`. So the envelope is NOT in the records this importer walks, which is why the FF6/FF5 builders
+both fall back to the neutral envelope from the per-slot tuning path rather than reading one.
+
+This is a stronger statement than "the live table is unstable": it means the per-program envelope at ARAM
+`$1A80` is assembled from something the importer never sees — a per-song source the game CPU supplies over the
+APU ports, consistent with `$1A80`'s observed behaviour (8 of 128 programs, the 32..39 per-song sample slots,
+patching while the game runs).
+
+#### (b) The UPLOAD link is verified — 71/71 articulations, 0 wrong, 0 overlaps
+
+The last untested link in the wrong-samples report. `scratch/ff6/upload_check.cpp` builds the FF6 bank for a
+song, uploads it into a fresh SPU RAM image exactly as `Player::reset()` does
+(`bank->upload(chip_.ram)`), then compares what the RAM actually holds against each record's own bytes:
+
+```
+# bank.spuDest 0x02000, samples 421376 B, 71 articulation(s), collections 0
+# articulations pointing at their own bytes: 71 checked, 0 WRONG, 0 with no sample
+# distinct spuStart addresses: 71; articulations SHARING a start: 0
+# program   0 -> programMap   0 -> articulationForProgram   0 (spuStart 0x02000)
+# program  32 -> programMap  34 -> articulationForProgram  34 (spuStart 0x374D0)
+# VERDICT: upload places every articulation's own bytes at its own address; resolution consistent
+```
+
+So the engine puts each articulation's own bytes where its record says, no two articulations share or overlap
+a start address, and `articulationForProgram` agrees with `programMap` for every mapped program. **The upload
+path is not the defect.**
+
+#### (c) And the pitch path is already rate-correct
+
+The one remaining way a CORRECT sample could still sound wrong is the output-rate factor. `player.cpp` passes
+`sampleRate_` into `bank_->pitchFor(key, articulation, sampleRate)`, and that function carries the factor the
+code's own comment calls load-bearing ("Without it the bank path is 147 cents sharp at 48000 Hz"). So the
+48 kHz path is handled, and the same comment records that the fault this fixes was already found and fixed.
+
+#### What is therefore left on the wrong-samples report
+
+Every software link is now independently verified: the bank's program->row join (`ff6map`, 0 disagreements),
+the naming join, the library's content integrity (recomputed sha1 per row span, **0 of 71 mismatch**), the
+per-song slot map (agrees with the manifest's own `slotsBySong`, **0 of 77 songs**), the exported PSF's
+records (the splice-shift arithmetic), the **upload** (71/71, above), and the **pitch** (rate-corrected). The
+join's single source of truth is the SNAPSHOTS' runtime DSP directories — a snapshot that recorded the wrong
+sample for a slot would make the map, the name and the bank agree with each other and disagree with the
+cartridge, which is exactly the reported symptom. **That source is oracle-only by the user's own constraint
+and cannot be corrected from the ROM.** So the finding is: *the report cannot be reproduced in any
+software link, and the only remaining candidate is the snapshot data the join was derived from.*
+
+### 14.5n R-6: THE LIVE ENVELOPE TABLE IS NOT A STABLE, EMBEDDABLE TABLE — measured, and the negative is the result
+
+**The question this had to answer before any fix.** A first capture showed `$1A80` carrying 128 (ADSR1, ADSR2)
+pairs with **103 distinct values**, which looked like a per-program table that could be embedded. The Lead's
+condition for embedding it was that it be **song-independent**, and this round has four recorded examples of a
+quantity compared against something that was not the same quantity, so it was tested rather than assumed.
+
+**IT IS NOT STABLE. MEASURED**, headless Mesen on the ROM, `$1A80` read in full every second for 150 s:
+**FIVE distinct 256-byte images in that window**, and 8 of the 128 programs change across them --
+
+```
+programs whose pair CHANGES across the 5 images: 8 -> [32, 33, 34, 35, 36, 37, 38, 39]
+programs IDENTICAL across all 5                : 120
+```
+
+-- and the eight are exactly the **per-song sample slots** the slot map already documents (`ff6_slot_map`'s
+32..47 range is where songs differ from each other). So the table is populated and PATCHED while the game
+runs, not written once.
+
+**AND THE PATCH VALUES DO NOT LOOK LIKE SETTLED PER-PROGRAM DATA, which is why nothing was embedded.** Across
+the five captures, program 34 reads `FFF0`, `FFE0` and `F2A6` in different images, and `F2A6` appears
+simultaneously across runs of many adjacent programs (33..39 together in two images). A settled per-program
+table would not have one program take three different values in a single run of one song. The most likely
+reading is that `$1A80` is a runtime buffer being filled/refreshed as voices key on, and that the capture
+window samples it mid-fill -- **which means a single capture CANNOT establish the table's intended content**,
+and neither can `psfinfo`-style static reading.
+
+**THE ROM ROUTE REMAINS CLOSED, and this is the part that is independent of the instability.** The live table
+occurs **NOWHERE in the 3 MiB ROM** -- not the 256 bytes, not the first 64, not the 240-byte static subset
+(programs 0-31 and 40-127 concatenated). So there is no fixed-offset copy to read, whatever the runtime
+behaviour turns out to be. (120 of 120 individual 2-byte pairs match somewhere in the ROM, but a 2-byte match
+in a 3 MiB image is not evidence and is recorded here only so it is not mistaken for one.)
+
+**WHY NO PER-PROGRAM ENVELOPE WAS ASSIGNED.** The Lead's instruction was to embed the table only if it is
+song-independent, and to report the capture and leave the default otherwise. It is not song-independent, there
+is no ROM copy, and the values move within a single run in a way that is not per-program-consistent, so
+**embedding any single capture would put unverified bytes into the bank**. The bank therefore keeps
+`ff4AdsrFields()` on all 71 articulations, and **that is now the measured decision rather than a gap**: the
+cartridge's envelope cannot be read from the image, and the runtime table cannot be captured reliably by the
+means available.
+
+**WHAT WOULD ACTUALLY SETTLE IT** (and both need capability this rig does not expose -- see the MCP verb list
+below):
+1. **a debugger write-watchpoint on `$1A80`** during a song load, which would show the exact bytes written and
+   where they come from -- the loop that writes it is either a copy (source visible) or a computation
+   (formula visible);
+2. **a capture keyed to a KNOWN song start** rather than to wall time, so "the table at rest for song X" is
+   well defined.
+The MCP offers `read_memory`, `write_memory`, `step_frame`, `get_state`, `register_writes` (S-DSP registers
+only), `list_voices`, `take_screenshot` and the app's `akseq_*` tools -- **no write-watchpoint and no
+instruction trace** -- so neither is reachable by another capture of the kind this round ran.
+
+**The original text of this section (the "103 distinct pairs" reading) is preserved below, because it is the
+measurement that prompted the test and because its conclusion was too hasty.**
+
+---
+
+#### What the first capture found (kept; superseded by the stability test above)
 
 **The trace that was asked for.** A headless Mesen run of the ROM (`tools/mesen_launch.ps1`, Zone.Identifier
 absent, its own watcher stopping the pid it launched), reading ARAM `$1A00` and `$1A80` from the running
