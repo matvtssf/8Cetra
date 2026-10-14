@@ -5030,6 +5030,64 @@ stay RAISED with these numbers attached** — and the measurement that would clo
 the user-visible one: the fade's own DURATION in milliseconds in the exported artifact against the cartridge's,
 since a duration is observable whether or not the counter is a countdown.
 
+**THE DURATION TEST WAS THEN ATTEMPTED ON BOTH SIDES, AND THE CARTRIDGE SIDE CLOSES AS "NOT OBSERVABLE IN THESE
+FIXTURES" WITH A MEASURED REASON.**
+
+**File side, measured** (`probe_fade_duration.py` + the disassembly; `ms = length * 60000 / (BPM * 48)`,
+`BPM = period * 0.0046512016`):
+
+| export | fades | length | duration |
+|---|---|---|---|
+| `song003` (`104 Hurry! Hurry!`) | 24 `AB` | 96 | **180.0 ms** |
+| `song005` (`106 Fate in Haze`) | 15 `A9` + 1 `AB` | 192 | **176.1 ms** |
+| `song033` | 16 `AB` | 192 | **220.3 ms** |
+
+and the factor that makes any length checkable: **1 tick = 7.6800 ms at 162.76 BPM and 15.9990 ms at 78.13 BPM —
+a 2.08x difference for the same operand**, which is the tempo-dependence the complaint shows.
+
+**The screen, and it corrected an earlier conclusion** (`screen_fade_reach.py`, all 67 exports, no cartridge
+time): **24 exports carry fades and 22 have their FIRST fade at tick 0** — `song001/002/003/005/007/013/018/022/
+028/034/040/044/045/049/051/054/055/056/057`, plus `song047` at 24 and `song026` at 48. Only `song033` (4416) and
+`song036` (6144) are out of reach of the snapshot's pass. So the earlier "the fixture's loop does not reach the
+fades" was **wrong for 22 songs**.
+
+**AND THE INSTRUMENT FAULT THAT EARLIER NULL HID: a PAN fade moves `VOL_L` and `VOL_R` in OPPOSITE directions, so
+it is INVISIBLE to a detector watching their SUM.** The first 70 s poll ran on `104 Hurry! Hurry!`, whose first
+event is a **`PanFade` length 96**, and watched `VOL_L + VOL_R` — the one quantity a pan fade does not change. The
+"no fade fired" bound was about the wrong AXIS, not about the cartridge. **The rule from here: trace `VOL_L` and
+`VOL_R` separately; same direction = volume/expression fade, opposite = pan fade.**
+
+**The cartridge side, five windows at ~4.2 kHz, 0 errors:**
+```
+107 The Battle   25 s  3,148 Hz   $FA80 static; no length countdown (constant holds 49-51 polls)
+111 Tenderness   25 s  3,148 Hz   $FA80 static; 0 of 430 runs stepping once per poll
+104 Hurry! Hurry! 30 s 4,210 Hz   modulation pairs only; $FA80 static
+104 Hurry! Hurry! 40 s 4,104 Hz   same
+106 Fate in Haze  35 s 4,387 Hz   $FA80 static; voice 4: 44->0 over 4061.8 ms, 0->33 over 216.9 ms,
+                                  33->11 over 216.2 ms, 11->33 over 200.5 ms
+106 Fate in Haze  35 s 4,155 Hz   EVERY per-channel ramp REVERSES: voice 7 VOL_L 38->22 over 365.2 ms and
+                                  back, repeatedly, at 350-1066 ms
+```
+**VERDICT — the rule applied mechanically: a ramp that is same-channel, monotone and RESTS at its target is the
+fade; a ramp that reverses is modulation. EVERY captured ramp reverses (none rests), and `$FA80` was static in all
+five windows.** So:
+
+> **The cartridge's fade duration is NOT OBSERVABLE in these fixtures, and the fade length unit stays RAISED.**
+
+**The `216.9 ms` candidate is recorded as a COINCIDENCE with its numbers:** it is against our emitted **176.1 ms**
+(ratio 1.23) — inside no tolerance defensible from one sample — and the same voice then reverses to 11 rather than
+resting at a target, which a fade does not do. It is not the comparison; it is a one-sample coincidence logged so
+nobody re-derives it.
+
+**The vibrato delay keeps its own fixture gap:** `$0160` was unchanged in every window, so no `$D7` fired and its
+arrival time is not available from this data.
+
+**WHAT THIS LEAVES AS THE RECORD, so the next session starts from knowledge rather than a 70-second null:** the
+file-side durations and the 2.08x tempo factor; the 22-of-24 reachable-fade screen; the pan/volume axis rule; the
+frame-rate refutation of ticks (67.4/s measured against 130/s predicted at The Battle); the step-accumulator
+finding (the length is not a countdown); the 216.9 ms coincidence; and the two closed-by-measurement halves of
+§11.16.
+
 
 
 
