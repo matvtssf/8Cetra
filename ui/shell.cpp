@@ -7747,13 +7747,24 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
       ++snesMappingAsks_;
       snesMappingLeaked_ = static_cast<int>(rememberedSnesMapping_.size());
       if (!snesMappingProbe_) {
-        // THE PREVIEW BANKS. The source side is the FF6 bank, which is not built yet (the library is being
-        // extracted from the ROM and the user names it afterwards), so an empty source bank makes the
-        // input audition fall back to the synthetic preview -- stated here rather than left to be
-        // discovered, because a preview button that beeps while claiming to demonstrate FF6's samples is
-        // exactly the FF4 defect this block's counterpart records.
+        // THE PREVIEW BANKS. The source side is the FF6 bank for THIS song, built from the library and the
+        // PER-SONG slot table. The song's title is not optional here: FF6's program map is per song (slot
+        // 33 holds 24 different samples across the corpus), so `buildFf6BankForImport` REFUSES a bank it
+        // cannot attribute to a song rather than mapping most programs to the wrong sample. An earlier
+        // version of this call passed `nullptr` and therefore always got the refusal -- the input column
+        // would have auditioned the synthetic preview while claiming to demonstrate FF6's samples, which
+        // is precisely the FF4 defect this block's counterpart records.
         akseq::ui::ImportPreviewBanks preview;
-        preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {}, nullptr);
+        preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {},
+                                                               snesEntry.title.c_str(), nullptr);
+        // A SOURCE BANK THAT COULD NOT BE BUILT IS SAID, NOT SILENTLY SUBSTITUTED. Nothing else here can
+        // report it -- the modal has no field for it -- and an input column that auditions a synthetic
+        // preview while claiming to demonstrate the cartridge's samples is the FF4 defect this block's
+        // counterpart records, so the fact goes into the bank detail the import already prints.
+        if (preview.sourceBank == nullptr) {
+          snesBankDetail_ = "FF6 bank: the source side of the mapping preview could not be built for '" +
+                            snesEntry.title + "', so the input audition is NOT the cartridge's samples";
+        }
         preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "import step");
         preview.image = flattened_;
         InstrumentMappingDialog mapDlg(theme_, ids, ff6Names, ff6Gm, instrumentModel_, this, ff6Kinds,
@@ -7814,7 +7825,8 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     std::shared_ptr<const akseq::play::AkaoBank> bankOverride;
     if (replaceSnesBank_) {
       std::string detail;
-      bankOverride = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {}, nullptr, &detail);
+      bankOverride = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {}, snesEntry.title.c_str(),
+                                                        &detail);
       snesBankDetail_ = detail;
     }
     if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, bankOverride, "FF6 sample bank")) {

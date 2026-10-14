@@ -240,12 +240,19 @@ int main(int argc, char** argv) {
     int failed = 0;
     std::size_t totalBytes = 0;
     std::string firstFailure;
-    // A REPRESENTATIVE SONG FOR THE ARRANGE PATH rather than all 77: Arrange only changes what an LFO and
-    // a program change emit, and `216 uh` is the corpus's LFO-dense song.
-    std::size_t arrangeSample = 0;
-    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
-      if (std::string(kFf6RomSongs[i].title).find("216") != std::string::npos) arrangeSample = i;
-    }
+    // CONVERT vs ARRANGE, MEASURED ACROSS THE WHOLE CORPUS.
+    //
+    // The user asked for two buttons with two meanings -- CONVERT "translates over the music from the FF6
+    // music system into the current driver's (including LFO)", ARRANGE "keeps the default FF7 vibrato, and
+    // re-maps the entire song to FF7's samples" -- and a measurement on ONE song proves nothing about the
+    // path: an earlier version of this check picked `216 uh`, whose own command census says it issues ZERO
+    // vibrato commands, so it reported bytesDiffer=NO and looked exactly like a missing feature. The two
+    // paths are compared for EVERY song, and the songs that differ are counted.
+    int differ = 0;
+    int identical = 0;
+    int songsWithVibratoOrTremolo = 0;
+    int vibratoEventsTotal = 0;
+    std::string firstIdenticalSong;
     for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
       const auto seq = decodeFf6RomSongToFf7(rom, i, Ff6ConvertOptions{});
       if (!seq.ok()) {
@@ -266,20 +273,47 @@ int main(int argc, char** argv) {
       }
       ++encodedConvert;
       totalBytes += bytes.value.size();
-      if (i == arrangeSample) {
-        Ff6ConvertOptions arrange;
-        arrange.arrange = true;
-        const auto arranged = decodeFf6RomSongToFf7(rom, i, arrange);
-        if (arranged.ok()) {
-          akseq::codec::akao::EncodeReport arrangeReport;
-          const auto arrangeBytes = akseq::codec::akao::encode(arranged.value, &arrangeReport);
-          if (arrangeBytes.ok()) ++encodedArrange;
+
+      Ff6ConvertOptions arrange;
+      arrange.arrange = true;
+      const auto arranged = decodeFf6RomSongToFf7(rom, i, arrange);
+      if (!arranged.ok()) continue;
+      akseq::codec::akao::EncodeReport arrangeReport;
+      const auto arrangeBytes = akseq::codec::akao::encode(arranged.value, &arrangeReport);
+      if (!arrangeBytes.ok()) continue;
+      ++encodedArrange;
+
+      int convertLfo = 0;
+      for (const auto& track : seq.value.tracks) {
+        for (const auto& e : track.events) {
+          if (e.opcode == 0xB4 || e.opcode == 0xB7) ++convertLfo;  // Vibrato, Tremolo
+        }
+      }
+      if (convertLfo > 0) {
+        ++songsWithVibratoOrTremolo;
+        vibratoEventsTotal += convertLfo;
+      }
+      if (bytes.value != arrangeBytes.value) {
+        ++differ;
+      } else {
+        ++identical;
+        // A SONG THAT DOES NOT USE THE LFO *SHOULD* ENCODE IDENTICALLY -- the two paths differ only in what
+        // they do with FF6's modulators. Naming the first identical song that HAS no LFO keeps that from
+        // being mistaken for a fault, and a song with LFO that still came out identical would be one.
+        if (convertLfo == 0 && firstIdenticalSong.empty()) {
+          firstIdenticalSong = std::string(kFf6RomSongs[i].title) + " (no $C9/$CB in the stream)";
         }
       }
     }
     std::cout << "convert+encode: convert=" << encodedConvert << "/" << kFf6RomSongCount
-              << "  arrange(path exercised on the LFO-dense song)=" << encodedArrange
-              << "  failed=" << failed << "  totalBytes=" << totalBytes << "\n";
+              << "  arrange=" << encodedArrange << "  failed=" << failed
+              << "  totalBytes=" << totalBytes << "\n";
+    std::cout << "convert vs arrange: differ=" << differ << "  identical=" << identical
+              << "  songsWithVibratoOrTremolo=" << songsWithVibratoOrTremolo
+              << "  vibratoEvents=" << vibratoEventsTotal << "\n";
+    if (!firstIdenticalSong.empty()) {
+      std::cout << "  an identical song with no LFO to convert (expected): " << firstIdenticalSong << "\n";
+    }
     if (!firstFailure.empty()) std::cout << "  first failure: " << firstFailure << "\n";
   }
 
