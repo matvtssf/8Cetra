@@ -4987,15 +4987,41 @@ at **`$045F`/`$1484`** and written at `$07B7`/`$1639`, the same per-track update
 advanced on the tick-side routine, not on the per-frame mixer path** — the Lead's first question, answered from
 the call sites rather than from a convention (and §11.8 already recorded the same conclusion for the fade stepper).
 
-**WHAT IT STILL NEEDS, AND WHY I AM NOT CLOSING IT HERE.** The tick-side pass may run once per MUSIC TICK or once
-per driver PASS with the tick carry gating the stepper; the fade stepper's call sites sit after the carry
-arithmetic, but the carry gate's branch is not decoded, and choosing a unit from a plausible-looking convention is
-precisely the mistake §11.14's 127 ceiling records. **The measurement that closes it is one watchpoint on `$FA80`
-during a fade while the frame counter is read in the same connection:** ~60 decrements a second means frames, the
-song's own tick rate means ticks, and the two differ by **2.2x at The Battle's 162 BPM** against ~1.0x at
-Tenderness's 78 BPM — which is why the fade census's open question looked tempo-dependent in the first place. Until
-that watchpoint runs, the fade `length` unit and the vibrato delay unit stay **structurally located, pending the
-watchpoint**, and NO frames→ticks conversion is built (the Lead's explicit instruction, and the right one).
+**WHAT IT STILL NEEDED — AND THE POLL HAS NOW BEEN RUN, PRODUCING A THIRD ANSWER.** The MCP has **no
+write-watchpoint** (ff6 enumerated the verbs: `read_memory`, `write_memory`, `step_frame`, `get_state`,
+`register_writes`, `list_voices`, `take_screenshot`), so the measurement was taken by POLLING at **3,148 Hz** —
+52x the fastest hypothesis, so no decrement can hide (`scratch/ff5/ab/poll_fade_counter.py`, one connection, the
+frame counter read every poll):
+
+| fixture | frames/s measured | per-track pair `$003C`/`$003E` | handler's length cell `$0034`/`$0035` |
+|---|---|---|---|
+| `107 The Battle` (162 BPM) | 60.08 | **67.4 changes/s = 1.12/frame** | flips `0 -> operand -> 0` within ONE poll |
+| `111 Tenderness` (78 BPM) | 60.08 | **92.2 changes/s = 1.54/frame** | 430/504 runs, **0 of them stepping 1 per poll** |
+
+**The unit test at The Battle: a per-TICK counter would advance 162/60*48 = ~130/s, a per-FRAME counter ~60/s;
+measured 67.4/s — the FRAME side.** So the counter family is frame-rate and the tick hypothesis is refuted at the
+one tempo where the two differ by 2.2x (which is why The Battle was the discriminating fixture and Tenderness
+could not be). The sharper line of evidence: **`$0034`/`$0035` flips `0 -> operand -> 0` inside a single poll**,
+so the handler's length is consumed immediately rather than counted down across frames.
+
+**AND THE LARGE-OPERAND TRACE GAVE THE THIRD ANSWER, SO NO CONVERSION IS BUILT.** On Tenderness, whose `$D3`
+operands run to 196, the length cell's longest non-zero runs **hold a CONSTANT value** (`6 -> 6` for 51 polls,
+`14 -> 14` for 49) or move with no per-poll step (`6 -> 4` over 107 polls, `6 -> 2` over 51): **0 of 430 runs step
+once per poll.** So the fade length is **not decremented as a visible per-poll countdown at all**; the `$FA80`
+target cells stayed static in both windows (no fade fired), and the decrementing counter in the region is the
+per-track state pair at 1.12-1.54 steps per frame rather than 1.00.
+
+**CONCLUSION, as the honest bound it is: the UNIT IS NOT ESTABLISHED and the frames->ticks conversion is NOT
+built.** Established: (a) the counters advance at frame-rate rather than tick-rate, refuting the tick hypothesis;
+(b) the fade length is not a simple decrementing counter, so the unit question is about a **step accumulator**
+rather than a countdown — the same design §5.3.1 describes for the fade ramp, where the step is computed once and
+accumulated; (c) a frames->ticks scaling would therefore be a change of the wrong SHAPE, and applying it would be
+guessing at a mechanism this measurement shows is not there. **The fade `length` unit and the vibrato delay unit
+stay RAISED with these numbers attached** — and the measurement that would close them without needing the unit is
+the user-visible one: the fade's own DURATION in milliseconds in the exported artifact against the cartridge's,
+since a duration is observable whether or not the counter is a countdown.
+
+
 
 
 
