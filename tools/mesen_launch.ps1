@@ -39,6 +39,15 @@
 #     launched (re-checking pid, name and start time first), so the bound in the message is true.
 #   * `Mesen.exe --help` STARTS AN EMULATOR with no ROM instead of printing help. Do not run it to inspect
 #     the flags; read this file's argument list instead.
+#
+# VERIFIED 2026-10-13, end to end: launched with `-TimeoutSeconds 90` on the FF5 ROM, it reported
+# `MCP READY on 127.0.0.1:12345 pid=62556 visible_windows=0`, and 100 s later that pid was gone with no Mesen
+# process left on the machine -- so the bound printed here is kept, not promised.
+#
+# IF A CAPTURE'S SOCKET REFUSES WHILE THE PORT LOOKS READY, CHECK `-TimeoutSeconds` FIRST: the watcher stops
+# the pid at that bound, so a capture that needs 45 s of ROM boot plus a watch window must pass a bound larger
+# than the whole window. A listening port is also not the same as an emulator that answers an RPC -- poll
+# `get_state` until a real response arrives before starting a watch.
 #   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>" -ProbeArgb            also dump ARAM + DSP evidence
 #   pwsh -File tools/mesen_launch.ps1 -Rom "<rom>" -Seconds 20 -Shot out.png -Aram out.bin
 # Exit codes: 0 ready | 2 bad arguments | 3 binary/runtime missing or blocked | 4 port never answered
