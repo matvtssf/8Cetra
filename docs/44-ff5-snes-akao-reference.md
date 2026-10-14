@@ -4852,5 +4852,49 @@ failures**. No digest moved at 191 — the clamp fires on nothing — and the `R
 positive evidence that the ceiling is measured rather than assumed: at 127 the same probe reported 2 folded, at
 191 it reports 0, so the probe distinguishes the two ceilings.
 
+### 11.15 `$E9` TUNING: THE REASON IS STRUCTURAL, AND THE DETUNE IT LEAVES IS QUANTIFIED
+
+**The handler, read from the dispatch table** (`scratch/ff5/ab/probe_tuning_addend.py`): `$E9`'s handler is
+**`$0A42`** and its only store is **`MOV $FB40+X,A`** — a 2-byte per-track cell, the same stride `$EA` uses for
+`$FB20`/`$FB21`. The pitch law (§6) is
+
+```
+pitch = pitchTable[semitone] * (FB20 + FB40) * 2^(octave − 4)
+```
+
+**WHY IT CANNOT BE A FIXED FF7 `0xD8` VALUE.** The addend is an ADDEND: it is summed with the per-program tuning
+and the SUM multiplies the table, so one unit changes the multiplier by a ratio to the running total rather than
+by a constant. FF6's `$DB` conversion is a measured **0.293 cents/unit**, a fixed weight, so the two are not the
+same kind of quantity — and that contrast IS the finding. Two structural facts make it more than a formality:
+
+* the tuning table at **`$1A00` is identical in all 68 fixtures** — `A0 E0` in entries 0–3 and 5–7, and **entry 4
+  is zero** (the unpopulated slot §6 records);
+* but **`$FB20`/`$FB21` is a RUNTIME cell** carrying whatever `$EA` set at snapshot time (`$60FC`, `$00FE`,
+  `$90E0`, `$A0E0`, `$0000` ...), while **`$FB40`/`$FB41` is LOW-BYTE-ONLY in every observed sample**. The addend
+  is a small integer added to a runtime-scaled tuning, which is exactly why its weight moves.
+
+**WHAT THE DROP COSTS, MEASURED PER SITE** (`scratch/ff5/ab/probe_e9_sites.cpp`, the corpus's own `$E9` events
+with each track's live `$FB20` from its fixture):
+
+| song | sites | operands | detune left on the table |
+|---|---|---|---|
+| `102 A Presentiment` | 7 | 1, 2, 2, 0, 0, 3, 0, 0 | **+0.047 cents each** |
+| `114 Cursed Earths` | 1 | 2 | +0.047 cents |
+| `209 Waltz Suomi` | 4 | 56, 56, 56, 4 | +0.047 cents each |
+| **`212 The Book of Sealings`** | 1 | 2 | **+701.955 cents** (`$FB20 = $0000`) |
+
+**14 sites across 4 songs, +702.562 cents in total — and ONE site is 701.955 of it.** The near-unity figure is the
+state where `$FB20 = $90E0` (37088) holds, which is every site's state in three of the four songs; the outlier is
+`The Book of Sealings` track 4, where the per-program tuning is ZERO and the addend is consequently the entire
+multiplier — a whole tritone of detune from an operand of **2**. **That single site is the strongest justification
+for refusing a constant: a fixed weight taken from the common case (+0.047 cents/unit) would have encoded roughly
+0.1 cents where the cartridge applies 702.** The site count here is the walk's, so it is **14** rather than the 10
+the source-opcode census reported; the difference is stated rather than smoothed.
+
+**THE DECISION, and the sentence to carry:** `$E9` stays **UNCONVERTED — not dropped for lack of a reason, but
+because its weight is a function of a runtime tuning cell, and the corpus itself contains the disproof of any
+constant** (the 702-cent site). A faithful conversion would need per-site evaluation of `$FB20` during the walk;
+that is not built, and the cost of the omission is the table above.
+
 
 
