@@ -698,10 +698,34 @@ int main(int argc, char** argv) {
       }
     });
     QTimer::singleShot(1800, &window, [&app, path, &quitCleanly]() {
+      // SIZE THE DIALOG TO WHAT IT SAYS IT NEEDS BEFORE GRABBING IT.
+      //
+      // On a display with room Qt does this by itself and this line changes nothing. On a small virtual
+      // screen it is the difference between a usable photograph and a misleading one: the offscreen
+      // platform here reports 800x800, while the FF6 mapping table wants 887px, so the dialog was capped
+      // at the screen and its right-hand column was laid out past the edge -- `wanted 887, got 752`. The
+      // shot then showed a modal apparently missing its output column, which is a fact about the capture
+      // environment and not about the dialog. Sizing to `minimumSizeHint` makes the photograph show what
+      // a user with a normal display sees, which is the whole point of the flag.
+      if (dialogHolder != nullptr) {
+        const QSize want = dialogHolder->minimumSizeHint();
+        if (want.width() > dialogHolder->width() || want.height() > dialogHolder->height()) {
+          dialogHolder->resize(want);
+        }
+      }
       const QPixmap shot = dialogHolder != nullptr ? dialogHolder->grab() : QPixmap();
       const bool saved = !shot.isNull() && shot.save(path, "PNG");
       std::printf("dialog shot %s: %s (%dx%d)\n", saved ? "saved" : "FAILED",
                   path.toUtf8().constData(), shot.width(), shot.height());
+      // WANTED VERSUS GOT, kept because a clipped right-hand column is invisible in a screenshot of a
+      // dialog that fits its own grab while its CONTENT overflows.
+      if (dialogHolder != nullptr) {
+        const QSize want = dialogHolder->minimumSizeHint();
+        const QSize have = dialogHolder->size();
+        std::printf("dialog shot: wanted at least %dx%d, got %dx%d%s\n", want.width(), want.height(),
+                    have.width(), have.height(), have.width() < want.width() ? "  <-- CLIPPED" : "");
+        std::fflush(stdout);
+      }
       std::fflush(stdout);
       quitCleanly(saved ? 0 : 1);
     });

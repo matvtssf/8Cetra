@@ -969,6 +969,17 @@ InstrumentMappingDialog::InstrumentMappingDialog(
     combo->setCurrentIndex(bestIdx);
     combos_[snesId] = combo;
     rowLabels_[snesId] = label;
+    // THE ROW'S RESULT, IN WORDS, under the same trace switch the input resolution uses above. Added
+    // because the FF6 defect was reported as "the modal still shows instrument numbers and not the brr
+    // samples", and the screenshot of that modal renders every glyph as a box when no font is installed --
+    // so "which label did the row get, and did the OUTPUT column find anything" was unanswerable from the
+    // photograph. `label` is what the INPUT cell shows; `suggested` is the entry actually selected.
+    if (qEnvironmentVariableIsSet("AKSEQ_NAMES_TRACE")) {
+      std::fprintf(stderr, "map output row %-4d input='%s' suggested='%s'%s\n", snesId,
+                   label.toUtf8().constData(), combo->currentText().toUtf8().constData(),
+                   match.instrument != nullptr ? "" : "  (NO MATCH)");
+      std::fflush(stderr);
+    }
 
     // ---- THE TRANSPOSE COLUMN: a value box with OUR two arrows stacked at its right ----
     //
@@ -1115,16 +1126,35 @@ InstrumentMappingDialog::InstrumentMappingDialog(
   // dropdown whose text the user cannot read. Asked of the widget that has to fit (its minimum plus the
   // scrollbar it may need), and CAPPED by the screen: a translation wider than the display must get a
   // scrollbar rather than a window whose right edge is off screen.
+  //
+  // ⚠ IT DID NOT DO THAT, AND THE COMMENT WAS TRUE OF THE INTENT RATHER THAN THE CODE. `scroll` was given
+  // `contentMinimum` unconditionally, and the DIALOG's minimum was then capped by the screen -- so on a
+  // display narrower than the table the DIALOG stopped at the screen while the SCROLL AREA inside it kept
+  // asking for the full width. The result is a viewport wider than its own window: the right-hand column
+  // is laid out past the edge and is simply not on screen, with no scrollbar to reach it, because the
+  // scroll area believes it already has the room. MEASURED on the 800x800 offscreen display with an FF6
+  // song: `wanted at least 887x177, got 752x400` -- 135px of the instrument column laid out where nobody
+  // can see or scroll to it.
+  //
+  // So the CAP IS APPLIED TO THE SCROLL AREA, which is the widget that would otherwise overflow, and the
+  // dialog is sized from the result. On a display with room nothing changes (887 <= 1872, so the table
+  // gets its full width). On a narrow one the viewport takes what fits and the horizontal scrollbar
+  // appears, which is what this block always said should happen.
+  //
+  // THE DIALOG'S WIDTH IS THEN ASKED OF THE LAYOUT RATHER THAN SUMMED BY HAND. Adding the scroll area's
+  // width to the column's margins looked right and was 3px short -- a `QScrollArea` frame that no margin
+  // in this file accounts for -- which left the dialog reporting `wanted 755, got 752` and still clipping
+  // a sliver. `minimumSizeHint()` after the cap is the layout's own answer and cannot drift from it.
   {
     const int contentMinimum =
         scrollWidget->minimumSizeHint().width() + metrics::kScrollBarThickness;
-    scroll->setMinimumWidth(contentMinimum);
     const QMargins margins = col->contentsMargins();
-    const int dialogMinimum = contentMinimum + margins.left() + margins.right();
     const QScreen* screen = QGuiApplication::primaryScreen();
     const int available =
-        screen != nullptr ? screen->availableGeometry().width() - 48 : dialogMinimum;
-    setMinimumWidth(std::max(540, std::min(dialogMinimum, available)));
+        screen != nullptr ? screen->availableGeometry().width() - 48 : contentMinimum;
+    const int roomForViewport = std::max(240, available - margins.left() - margins.right());
+    scroll->setMinimumWidth(std::min(contentMinimum, roomForViewport));
+    setMinimumWidth(std::max(540, std::min(minimumSizeHint().width(), available)));
   }
 
   scroll->setWidget(scrollWidget);

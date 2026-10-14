@@ -43,6 +43,9 @@ set(AKSEQ_CORE_SOURCES
   src/codec/snes/akao_snes_v4.cpp
   src/codec/snes/akao_snes_v4_rom.cpp
   src/codec/snes/akao_snes_v4_convert.cpp
+  # The FF6 library's NAMES, read at run time from the manifest the user's namer writes. Kept out of the
+  # generated table on purpose -- see the header: the table is facts, the names are the user's.
+  src/codec/snes/ff6_sample_names.cpp
   src/codec/snes/akao_snes_v5_bank.cpp
   src/codec/nes/nes_ff1.cpp
   src/codec/nes/nes_ff2.cpp

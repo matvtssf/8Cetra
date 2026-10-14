@@ -33,6 +33,7 @@
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
 // THE IMPORT-DRIVER REGISTRY. Adding a game means adding a registry entry, not another branch here.
 #include "akseq/codec/snes/akao_snes_import_driver.h"
+#include "akseq/codec/snes/ff6_rom_songs_generated.h"
 #include "akseq/codec/snes/ff5_slot_map_generated.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/play/timeline_expand.h"
@@ -6121,6 +6122,43 @@ QWidget* MainWindow::dialogForCheck(const QString& which) {
     std::map<int, int> gm;
     std::map<int, akseq::config::InstrumentKind> kinds;
 
+    // AN FF6 ROM PHOTOGRAPHS THE FF6 MODAL, built from the same driver answers the import uses. WITHOUT
+    // THIS BRANCH the FF6 ROM fell through to the FF4 files below and the photograph showed FF4's
+    // twenty-two sample ids with borrowed banks -- which is precisely the mistake this branch's own FF5
+    // sibling documents ("the photograph has to come from the same source as the thing it claims to
+    // show, or it is evidence of nothing"). MEASURED before it: `AKSEQ_NAMES_TRACE` on the FF6 ROM
+    // printed `map input row 1 .. 16`, ids that are FF4's, with `bank=target(borrowed)` -- so the shot
+    // showed an input column auditioning the PlayStation bank while claiming to demonstrate the
+    // cartridge's samples.
+    if (const auto* ff6Driver = akseq::codec::snes::akaoSnesDriverForRom(romBytes_);
+        ff6Driver != nullptr && std::string_view(ff6Driver->id) == "ff6" && !snesSongs_.empty()) {
+      const int idx = activeSnesSongIndex_ >= 0 ? activeSnesSongIndex_ : 0;
+      if (ff6Driver->mappingRows != nullptr) {
+        ids = ff6Driver->mappingRows(romBytes_, idx);
+      }
+      // THE NAMES COME FROM THE DRIVER, which owns the program -> library-row -> name join. Resolving
+      // them here is what the FF5 sibling's comment records having cost five separate faults.
+      if (ff6Driver->nameForRow != nullptr) {
+        for (const int id : ids) {
+          const std::string n = ff6Driver->nameForRow(romBytes_, idx, id);
+          if (!n.empty()) names[id] = n;
+        }
+      }
+      akseq::ui::ImportPreviewBanks preview;
+      std::string previewTitle;
+      if (idx >= 0 && static_cast<std::size_t>(idx) < akseq::codec::snes::kFf6RomSongCount) {
+        previewTitle = akseq::codec::snes::kFf6RomSongs[static_cast<std::size_t>(idx)].title;
+      }
+      preview.sourceBank = akseq::play::akaoSnesBankForImport("ff6", romBytes_, {},
+                                                             previewTitle.c_str(), nullptr);
+      preview.targetBank = lockedFf7ProjectBank(flattened_, playback_, "FF6 ROM map shot");
+      preview.image = flattened_;
+      InstrumentMappingDialog* dlg =
+          new InstrumentMappingDialog(theme_, ids, names, gm, instrumentModel_, this, kinds, preview);
+      dlg->setPlayback(&playback_);
+      return dlg;
+    }
+
     // THE SAME TWO SOURCES THE REAL CALL SITE USES, in the same order, so the photograph is of the
     // dialog a user actually gets rather than of a differently-populated one. `openSnesSong` reads the
     // short names from FF4SNES/names.json and the patch and drum flag from FF4SNES/instruments.json;
@@ -7826,11 +7864,26 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     if (importDriver->mappingRows != nullptr) {
       ids = importDriver->mappingRows(romBytes_, snesEntry.index);
     }
-    // NAMES ARE EMPTY ON PURPOSE. `nameForRow` returns nothing until the user has named the library, and
-    // the driver's contract says an empty string is a legitimate answer the caller falls back from.
+    // NAMES, ASKED OF THE DRIVER. This used to be three empty maps, on the reasoning that *"`nameForRow`
+    // returns nothing until the user has named the library"* -- which was true when it was written and
+    // stopped being true when the user finished naming all 71. It then cost the reported defect: the modal
+    // showed `#32 Instrument 32` instead of the sample's name, because a row with no name has nothing to
+    // label it with AND -- far worse -- nothing for `matchInstrumentForName` to score against, so the
+    // OUTPUT column read "no suggestion" on every row even though the FF7 catalogue names `flute`, `banjo`,
+    // `marimba`, `kick`, `snare` and the rest.
+    //
+    // The driver owns this join: program -> library row -> name, across two numbering schemes (the
+    // manifest's 1-based `index` and the generated table's 0-based position). That is the same seam FF5
+    // uses, and the comment on `ff6NameForRow` records why the crossing lives there rather than here.
     std::map<int, std::string> ff6Names;
     std::map<int, int> ff6Gm;
     std::map<int, akseq::config::InstrumentKind> ff6Kinds;
+    if (importDriver->nameForRow != nullptr) {
+      for (const int id : ids) {
+        const std::string n = importDriver->nameForRow(romBytes_, snesEntry.index, id);
+        if (!n.empty()) ff6Names[id] = n;
+      }
+    }
 
     if (!ids.empty() && !snesAutoMap_) {
       ++snesMappingAsks_;

@@ -15,6 +15,8 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+#include "akseq/codec/snes/ff6_sample_names.h"
+#include "akseq/codec/snes/ff6_slot_map_generated.h"
 // For `buildFf5MappingSource`, which answers the FF5 driver's `mappingRows`: the rows are the programs the
 // song's SEQUENCE selects, so they come from the decoded events rather than from a table, and a caller
 // cannot work them out without decoding first -- which is exactly why the driver answers this itself.
@@ -241,9 +243,30 @@ base::Result<akseq::codec::akao::Sequence> ff6DecodeRomSong(std::span<const std:
   return decodeFf6RomSongToFf7(rom, static_cast<std::size_t>(songIndex), ff6Options(options));
 }
 
-// FF6's own names: none yet, and empty is a legitimate answer the caller falls back from. The user names
-// every sample themselves, so a driver that invented names here would be putting words in their mouth.
-std::string ff6NameForRow(std::span<const std::uint8_t>, int, int) { return {}; }
+// FF6'S OWN NAMES, JOINED THROUGH THE SONG'S SLOT TABLE. This returned an empty string for the whole
+// first round of FF6 work, on the reasoning that the user names every sample themselves so a driver that
+// invented names would be putting words in their mouth. That reasoning was right about INVENTING and wrong
+// about the job: the names are not the driver's to invent, but they ARE the driver's to LOOK UP, and
+// `SnesImportDriver::nameForRow` is the seam that exists for exactly this.
+//
+// WHAT THE EMPTY STRING COST, reported from use: *"FF6 imports are not showing the BRR samples and the
+// likely FF7 matches in the mapping modal"*. The rows were built and the input bank was right; with no
+// name on a row the modal cannot label it and, far more importantly, `matchInstrumentForName` has nothing
+// to score against -- so the OUTPUT column came back "no suggestion" on every row even though the FF7
+// catalogue does name `flute`, `banjo`, `marimba`, `kick`, `snare`, `tamb` and the rest.
+//
+// THE JOIN IS PROGRAM -> LIBRARY ROW -> NAME, and the two hops are different numbering schemes:
+//   * `ff6LibraryRowFor(song, program)` is the manifest's own 1-BASED `index` field;
+//   * `ff6LibraryNameAt` indexes the generated table, which is 0-BASED.
+// The conversion happens once, here, at the crossing -- and it is the same `row - 1` the bank builder
+// needed. Getting it wrong is not a crash but a one-place shift where every instrument takes its
+// neighbour's name, which is why it is written out rather than folded into the lookup.
+std::string ff6NameForRow(std::span<const std::uint8_t>, int songIndex, int program) {
+  if (program < 0) return {};
+  const std::int16_t row = ff6LibraryRowFor(songIndex, program);
+  if (row == kFf6NoLibraryRow) return {};
+  return ff6LibraryNameAt(static_cast<std::size_t>(row - 1));
+}
 
 // --- THE DRIVERS' OWN INSTRUMENT NAMES ---------------------------------------------------------------
 //
