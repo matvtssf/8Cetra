@@ -146,12 +146,16 @@ promised; fixed, and falsified by construction).
    library hashes 0/71, slot map 0/77, exported records, **upload 71/71**, pitch rate-corrected). The only
    remaining candidate is the **snapshot data the join was derived from**, which is oracle-only. If you can
    hear a specific wrong sample, naming the song and the instrument is what would let it be chased further.
-6. **R-8, FOUND THIS ROUND AND OPEN: some FF6 exports cannot be READ.** `psfinfo --disasm` rejects the exported
-   PSF with `TrackOutOfRange: track 1 ran past the sequence end` — reproduced by the Lead independently through
-   the shipped binary on songs **29** (at 204) and **55** (at 1577). It is the same *class* as this round's
-   biggest FF5 find (a stream the converter wrote that no reader can walk), it is **not** caused by the new ADSR
-   or tempo-fade conversion (the workstream disabled both and the same song still failed), and the pattern is the
-   `$F1` songs: 0/1/2 disassemble, 29/36/55/75/76 fail. It blocks independent verification of any FF6 export for
-   those songs and it is the FF6 workstream's top item. Next step: make the FF6 gate call the **decoder** on the
-   encoder's bytes (the FF5 side learned that a width gate cannot see a layout that does not close), then walk
-   track 1 until the PC exceeds the sequence length and name the command that moved it.
+6. **R-8 — FIXED: some FF6 exports could not be READ, and it was the same class as the FF5 stream defect.**
+   `psfinfo --disasm` refused the exported PSF with `TrackOutOfRange: track 1 ran past the sequence end` for
+   **17 of the 77 songs** (reproduced by the Lead on songs 29 and 55 before the fix). The tracks were **not
+   terminated**: the reader's walk ends at `0xA0 End` or on a revisit, and the FF6 builder only ended the tracks
+   it had marked as looping — `layoutImageLessSequence`, which appends `0xA0 End`, is called only when
+   `edited.length == 0`, and the FF6 model's length is non-zero. A non-looping track whose last event is not
+   `0xA0` now gets one (22 lines, the FF6 builder only; the shared encoder's pointer arithmetic was **not**
+   touched, and a first "the pointer table is 4 bytes low" diagnosis was **retracted against the code** before it
+   could do damage). After: the reader walks **77 of 77**, the Lead's independent round-trip reads **77
+   converted / 0 refused** (FF5 still 67/0), and songs 29 and 55 disassemble. The gate now calls the reader on
+   the writer's bytes and asserts all 77 — non-vacuous, since it reports exactly `60 of 77, 17 DECODE-refused`
+   with the terminator disabled. The file-level proof R-8 had blocked is taken: song 75 (which carries `$DD`,
+   `$F1` and `$F4`) disassembles cleanly carrying `5 x AD`, `4 x E9`, `359 x A3`.
