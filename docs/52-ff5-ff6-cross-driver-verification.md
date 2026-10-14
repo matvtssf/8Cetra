@@ -494,3 +494,44 @@ The gate is anchored on the DECODER, not on a hand-rolled walk: the linear walk 
 `akao::decodeAt` is the real check, with the loop-nesting counts printed every run — because the linear walk
 cannot see a misresolved jump and therefore passed while the oracle refused 25 files. Without this change the
 decoder count returns to **31 of 67**, the stray closes to **1,089** and the leaked opens to **5**.
+
+## 12. The FF5 "missing notes" report, measured: not the tie path, not early stops
+
+The user named *"Ahead on our Way"* for missing strings notes and a bend arriving like a legato. Two mechanisms
+could remove material from a decode, and the Lead's own probes refuse both for that song.
+
+**1. The tie path is not the leak.** FF5 has no slur opcode — legato IS the tie note class (`$B4`-`$C2`), which
+suppresses the voice's key-off — and the converter classifies each note as Note / Tie / Rest, where a tie is
+usable only when something is already sounding. `scratch/lead/ff5_tie_census` over all 67 songs:
+**notes 136,352 · ties 2,991 · DANGLING 52 · rests 9,534** — and **0 dangling for song 0 "Ahead on our Way"**
+(496 notes, 32 ties, 221 rests), 0 for Tenderness, Victory and The Battle. A dangling hold is emitted as a rest,
+so this is the path where notes could vanish silently; it is 0.04% of the corpus and 0% of the named songs.
+
+**2. Early stops are not the leak for that song either.** `scratch/lead/ff5_track_stops` over all 67 songs:
+**535 tracks — reachedEnd 105, loopsForever 376, budgetExhausted 0, empty 1, `stoppedOnUnresolvedJump` 54.**
+For the named songs: "Ahead on our Way" **unresolved 0, truncated 0**; Victory **0/0**; The Battle **0/0**;
+Tenderness **2 unresolved, both truncated**. (The 54 is also the current honest number where docs/44 10.0 still
+carries an older snapshot's 96.)
+
+**WHAT THAT LEAVES**, and it is where the FF6 side's remaining item also points: the notes are decoded AND
+emitted, so what is missing is what SOUNDS — the articulation/program a track's notes resolve to in the bank, or
+the envelope/volume applied. Two shapes fit the user's sentence and both are checkable without the cartridge:
+a program whose sample the import did not bring in (a silent note is a fix, not a mystery), or a hold class
+applied to a line that actually retriggers at a new pitch (our FF7 tie would then extend one note for ever,
+which a listener describes as missing notes plus a late bend). The discriminator is the cartridge's own
+per-voice pitch and key-on series against our note events for the same track — the note-level truth test, not
+another static analysis.
+
+**AND ONE STRUCTURAL FACT WORTH KEEPING**, because it prevents a fourth attempt at the same thing: `aramBase`
+in `kFf5RomSongs` is where the song's **BRR SAMPLE data** sits, not its command stream. Measured on
+`111 Tenderness in the Air.spc` at `aramBase` 0x1B80: `1C 6E 6A 71 BA C0 0C C3 9D AA 96 C0 ...`, which as
+8 LE u16 gives `6E1C 716A C0BA ...` — values far outside any song block — and whose shapes are BRR blocks. So
+the "171 bytes in front of the lowest track pointer are not a command stream" retraction above is right for the
+reason that they are SAMPLES, the song's tracks live above that region, and the lowest track pointer is already
+inside song data. The same measurement reframes the missing-intro question: the minimum address a track reaches
+in a cartridge capture is its LOOP POINT (the driver can only go lower by a backward jump), the snapshot's
+`dp $0C` is a position inside the loop body, and the intro is the material between the track's TRUE start and
+that loop point — which the decode never walks because it begins mid-body. The true start is what a capture of
+a song START (a re-triggering jingle) can supply; that measurement is in flight, and until it lands the intro
+question has three refuted hypotheses (a chained table entry, a data-level skip, and a byte-region scan) and
+one that is measured-but-undecidable (the mid-play capture, whose circular test is withdrawn in docs/44 11.5).
