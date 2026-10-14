@@ -7711,6 +7711,36 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
 
+    // THE FF7 HOST IMAGE MUST BE LOADED, and this is the same requirement the FF4 path documents at
+    // length further down. Without it `flattened_` is EMPTY, which costs two things at once:
+    //
+    //   * `AkaoBank::find(flattened_)` finds nothing, so `instrumentModel_` is built from an articulation
+    //     count of ZERO and every row of the mapping modal comes back "no suggestion";
+    //   * the PSF export's overlay check compares the sequence's frame offset against `flattened_.size()`,
+    //     so an empty image refuses with "the source frame holds 0 byte(s) with the sequence at 1835008,
+    //     which cannot hold a 2442-byte sequence".
+    //
+    // MEASURED on FF6 before this block existed: `--snes-song 0 --export-psf <path>` failed with exactly
+    // that sentence, so NO FF6 song could be exported and the PSF SPU oracle -- this project's own check
+    // that a converted file is still recognised as AKAO and that voices actually sound -- could not be run
+    // on this driver at all. Same resolution order as the FF4 path, so the two cannot disagree about which
+    // container an export lands in.
+    if (flattened_.empty()) {
+      std::filesystem::path defaultPsf = songFolder_.empty()
+                                             ? std::filesystem::path()
+                                             : (songFolder_ / "101 The Prelude.minipsf");
+      if (defaultPsf.empty() || !std::filesystem::exists(defaultPsf)) {
+        defaultPsf = "FF7PSF/101 The Prelude.minipsf";
+      }
+      if (std::filesystem::exists(defaultPsf)) {
+        auto chain = akseq::psf::loadChain(defaultPsf);
+        if (chain.ok()) {
+          auto prog = akseq::psf::flatten(chain.value);
+          if (prog.ok()) flattened_ = prog.value.image;
+        }
+      }
+    }
+
     // The FF7 catalogue has to exist before the modal, for the reason the FF4 path documents at length:
     // the OUTPUT column is the set being mapped INTO, and an empty model makes every row "no suggestion".
     if (instrumentModel_.empty() && !flattened_.empty()) {
