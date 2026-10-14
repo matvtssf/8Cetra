@@ -8,6 +8,7 @@
 #include "akseq/chip/spu_adsr.h"
 // THE FF5 BANK READS THE CARTRIDGE THROUGH THE SNES CODEC, which is the layer that knows the ROM's layout.
 // `play` depending on `codec` is the direction the FF4 bank already takes.
+#include "akseq/codec/snes/akao_snes_v3_convert.h"
 #include "akseq/codec/snes/akao_snes_v3_rom.h"
 #include "akseq/codec/snes/akao_snes_v5_bank.h"
 #include "akseq/codec/snes/ff5_sample_library_generated.h"
@@ -831,8 +832,9 @@ struct LoopStartChoice {
 // its OWN budget basis can still call the seam search. It is not a silent default: a caller that omits
 // `periodOut` cannot have a budget computed for it (zero would read as an infinite correction and reject every
 // candidate), so it gets the plain seam-minimising search, which is the pre-budget behaviour, and it is that
-// caller's job to bound the result -- FF5's builder does exactly that with its own absolute
-// `kFf5LoopCorrectionBudgetCents`. `periodOut` is ONE SOURCE PERIOD SCALED BY THE RESAMPLE RATIO, i.e. the
+// caller's job to bound the result. BOTH builders now pass `periodOut`, so both get the budget; the 2-arg
+// form is kept only so this stays a usable seam search on its own. `periodOut` is ONE SOURCE PERIOD SCALED BY
+// THE RESAMPLE RATIO, i.e. the
 // loop body over its repeat count, which is what both builders already have to hand for their correction.
 [[nodiscard]] LoopStartChoice chooseLoopStartBlock(std::span<const std::int16_t> resampled,
                                                    std::size_t idealStartSample,
@@ -1914,6 +1916,64 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
   }
 }
 
+// ---- THE ENVELOPE, WHICH WAS FF4'S NEUTRAL ONE FOR EVERY FF5 ARTICULATION --------------------------
+//
+// THE REPORTED DEFECT, in the user's words: "The ADSR is not being assigned." It was true: every FF5
+// articulation was given `ff4AdsrFields()` -- FF4's instant-attack/hold-for-ever default -- and the
+// instrument's OWN envelope was never read, so every FF5 instrument played with the same envelope regardless
+// of what the cartridge does.
+//
+// WHERE THE DRIVER'S ENVELOPE LIVES. `$1A80` is EIGHT IDENTICAL `$FF/$E0` entries in every one of the 68
+// fixtures (a uniform default); the table that varies is `$1AC0`, ten entries for the song's ten sample slots
+// 32..41, and `Ff5Song::instruments.slotAdsr` is the decoder's own read of it. docs/44's header comment on
+// that table records the measurement that ties it to the hardware: "slot 1 is $FF/$E1 where the live SRCN
+// 32-34 voices are $FF/$E1, slot 2 is $FF/$EC where SRCN 36 is $FF/$EC".
+//
+// THE CONVERSION IS THE CONVERTER'S OWN, not a second one. `$EA`'s handler in `akao_snes_v3_convert.cpp`
+// already turns a slot's ADSR1/ADSR2 into FF7 fields through `kFf5AttackRateToFf7`,
+// `kFf5DecayRateToFf7` and `kFf5SustainRateToFf7` (docs/46 section 5's measured tables: SNES AR 15 is
+// fastest and PS1 AR 0 is, so a verbatim nibble copy INVERTS the envelope). The same three tables are used
+// here, with the same nibble extraction, so a bank articulation and a sequence's own `$EA` envelope cannot
+// disagree about the same instrument.
+//
+// THE MODES AND THE RELEASE STAY FF4's, and that is deliberate: FF5's release is the S-DSP KOFF quick cut,
+// not an ADSR field, which is the same finding that produced `ff4AdsrFields`' release 0x04 (4.7 ms) and the
+// "hold" sustain mode. Only the four fields the S-DSP's ADSR1/ADSR2 actually carry are taken from the song.
+std::vector<std::array<std::uint8_t, 2>> adsrByRow(
+    static_cast<std::size_t>(snes::kFf5LibrarySampleCount), {0u, 0u});
+std::size_t adsrSlotsUsed = 0;
+if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf5SlotMapRows &&
+    !spcForMap.empty()) {
+  const auto decoded = snes::decodeFf5SpcSong(spcForMap);
+  if (decoded.ok()) {
+    const auto& slotAdsr = decoded.value.instruments.slotAdsr;
+    for (std::uint16_t slot = 32; slot <= 41; ++slot) {
+      const std::size_t entry = static_cast<std::size_t>(slot - 32);
+      if (entry >= slotAdsr.size()) break;
+      if (slotAdsr[entry][0] == 0 && slotAdsr[entry][1] == 0) continue;  // an unloaded slot, not an envelope
+      if (slot >= snes::kFf5SlotMap[0].size()) break;
+      const int libIndex = snes::kFf5SlotMap[static_cast<std::size_t>(snapshotOrdinal)][slot];
+      if (libIndex < 0 || libIndex >= static_cast<int>(snes::kFf5LibrarySampleCount)) continue;
+      auto& target = adsrByRow[static_cast<std::size_t>(libIndex)];
+      if (target[0] != 0 || target[1] != 0) continue;  // the first slot holding the sample wins, as for tuning
+      target = slotAdsr[entry];
+      ++adsrSlotsUsed;
+    }
+  }
+}
+const auto ff5EnvelopeFor = [](std::uint8_t adsr1, std::uint8_t adsr2) {
+  const std::uint8_t ar = static_cast<std::uint8_t>((adsr1 >> 4) & 0x0F);
+  const std::uint8_t dr = static_cast<std::uint8_t>(adsr1 & 0x07);
+  const std::uint8_t sl = static_cast<std::uint8_t>((adsr2 >> 5) & 0x07);
+  const std::uint8_t sr = static_cast<std::uint8_t>(adsr2 & 0x1F);
+  std::array<std::uint8_t, 8> fields = ff4AdsrFields();
+  fields[0] = snes::kFf5AttackRateToFf7[ar];
+  fields[1] = snes::kFf5DecayRateToFf7[dr];
+  fields[2] = static_cast<std::uint8_t>((sl * 2) + 1);
+  fields[3] = snes::kFf5SustainRateToFf7[sr];
+  return fields;
+};
+
   // THE BANK IS THE WHOLE GAME'S LIBRARY, WITH THIS SONG'S OWN ROWS FIRST.
   //
   // The user's requirement, verbatim: "ROM import must bring the ENTIRE GAME's sample library, not only the
@@ -2126,7 +2186,12 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     AkaoArticulation art;
     art.spuStart = artStart;
     art.spuLoop = artLoop;
-    const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
+    // THE SAMPLE'S OWN ENVELOPE WHEN THIS SONG CARRIES ONE, FF4's neutral default when it does not (a row the
+    // song does not load has no slot, and so no envelope, to read). `ff5EnvelopeFor` is above; ITS comment
+    // carries the source (`$1AC0` via the decoder's `slotAdsr`) and why the conversion is the converter's own.
+    const std::array<std::uint8_t, 2>& rowAdsr = adsrByRow[static_cast<std::size_t>(i)];
+    const std::array<std::uint8_t, 8> neutralEnvelope =
+        (rowAdsr[0] != 0 || rowAdsr[1] != 0) ? ff5EnvelopeFor(rowAdsr[0], rowAdsr[1]) : ff4AdsrFields();
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());
     art.unityKey = tuningUnityKey[static_cast<std::size_t>(i)];
@@ -2533,6 +2598,26 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     AkaoArticulation art;
     art.spuStart = artStart;
     art.spuLoop = artLoop;
+    // FF4'S NEUTRAL ENVELOPE, AND THE REASON IT IS STILL THIS IS MEASURED RATHER THAN ACCEPTED.
+    //
+    // `$DC ProgChange` (ARAM $1502) reads `!$1A80+y`/`!$1A81+y` with `y = 2*program` and writes those straight
+    // to the voice's ADSR1/ADSR2, so ARAM $1A80 IS the per-program envelope table. **But $1A80 is
+    // RUNTIME-BUILT and cannot be read from the ROM**: the driver image ends at ARAM $19B6 (ROM 0x051EB6),
+    // and the live dump `scratch/ff6/D/aram_216_calib.bin` reads `$1A80` as `ff e0 ff e0 ff e0 ...` where the
+    // ROM at 0x051F90 reads `e0 21 fd df 24 2f ...`. The two DISAGREE, so the ROM bytes there are NOT this
+    // table -- they are whatever data follows the driver image.
+    //
+    // AN EARLIER VERSION OF THIS BUILDER READ ROM 0x051F90 AS THE TABLE AND GOT 54 PLAUSIBLE-LOOKING
+    // ENVELOPES OUT OF IT, which is exactly the failure shape this file's other comments warn about: values
+    // that look like ADSR pairs because the byte range is wide, not because they are envelopes. That version
+    // was REVERTED. The table is built at runtime by the driver's own init, and reading it needs either that
+    // init code or a live capture -- not the cartridge image.
+    //
+    // SO THE ENVELOPE STAYS FF4's NEUTRAL ONE for now, and the user's "the ADSR is not being assigned" stands
+    // as a NAMED, OPEN defect for FF6 (docs/49 section 14.6, question R-6). FF5's builder has the same three
+    // lines, and its own comment records the same problem: FF5's varying table is ALSO runtime-built
+    // (`$1AC0`, read from a snapshot beside the ROM), which is why FF5 could fix it and FF6 cannot yet --
+    // FF6 has no snapshot import path by the user's own constraint.
     const std::array<std::uint8_t, 8> neutralEnvelope = ff4AdsrFields();
     art.adsrFields = neutralEnvelope;
     art.adsr = adsrFromFields(neutralEnvelope.data());

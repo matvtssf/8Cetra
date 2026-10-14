@@ -132,37 +132,57 @@ std::uint8_t panToFf7(std::uint8_t ff6Pan) noexcept { return ff6Pan & 0x7F; }
 //     centsRange = (raw & 0x80) ? 840.0 : 65.1;
 //     fraction   = (raw & 0x7F) / 128.0;
 //
-// so BIT 7 SELECTS A 13x WIDER RANGE. FF6's depth `255` is `0xFF`, bit 7 set, and copying it emitted
-// 840 * 127/128 = **833 cents peak-to-peak** -- nearly an octave of vibrato. The user heard it as "comically
-// deep", and it is the loudest defect this converter had.
+// so BIT 7 SELECTS A 13x WIDER RANGE. FF6's depth values reach 255 (`0xFF`, bit 7 set), and copying one
+// emitted 840 * 127/128 = **833 cents peak-to-peak** -- nearly an octave of vibrato. The user heard it as
+// "comically deep", and it is the loudest defect this converter had. THE CLAMP BELOW IS THE FIX FOR THAT,
+// and it is the one part of this function that is not an estimate: bit 7 must never be set, because no FF6
+// operand is an amplitude in two ranges.
 //
-// MEASURED, from the cartridge's own PITCH registers (`scratch/ff6/D/trace_216_dense.jsonl`, one row per
-// frame, segmented to oscillating held notes so note changes and portamento are excluded): the cartridge's
-// vibrato is **71.5 cents peak-to-peak**, median over 23 oscillating windows.
+// WHAT THE ANCHOR IS, AND WHAT IT IS NOT. FF7's own standard is `kFf7DefaultVibratoDepth` = 20, which in
+// the narrow branch is 65.1 * 20/128 = **10.17 cents peak-to-peak** -- a documented, hardware-calibrated
+// figure. FF6's depth operand is the DIVISOR in the rate law (see the role note on `Ff6LfoSetting`), and the
+// corpus's common values are 12, 18, 20, 22 and 24, with the mode in that range. So the usable anchor is:
+// **the corpus's common depths and FF7's standard depth are the same kind of value, and the conversion maps
+// the common band onto FF7's standard rather than pretending to know a cents-per-unit law.**
 //
-// THE ANCHOR, read off the player's own law in the NARROW branch it is calibrated for: depth 10 gives
-// 10.17 cents peak-to-peak (`player.cpp:1430`, calibrated against PeOPS hardware), i.e. **1.017 cents per
-// unit**, so 71.5 cents is **depth 70**. The other branch is a different scale entirely -- 840/128 = 6.56
-// cents per unit -- which is precisely why bit 7 must never be set by accident.
+// THE "71.5 CENTS" FIGURE THIS FUNCTION USED TO ANCHOR ON HAS BEEN RETRACTED. It came from an
+// autocorrelation over the dense `216 uh` trace, and re-measuring the same trace directly shows the material
+// does not support it: after excluding note changes and portamento, the oscillating windows are carried by
+// voices whose pitch moves by **1-2 register units** (65315 -> 65322 over a 1,400-frame half period), which
+// is on the order of a CENT, not 71.5. The autocorrelation was reporting a real regularity at ~0.75 on a
+// signal whose whole variance is about one cent, so its "peak-to-peak" was noise blown up by a near-perfect
+// fit -- exactly the class of error docs/50 section 10.2 records for the 2-frame stride, in the other
+// direction. The old code therefore emitted FF7 depth 70 (35.6 cents) for FF6 depth 239, about **35x too
+// deep**, which is the same complaint the copy had.
 //
-// WHAT THIS IS NOT: a conversion law. FF6's depth is a DIVISOR in its *rate* law -- a larger depth means a
-// slower AND shallower excursion -- so the mapping is very likely not proportional, and docs/50 section 2.2
-// says the cents-per-depth-unit relation is not established. What is established is one point (FF6 depth
-// 239 -> 71.5 cents) and the shape's DIRECTION. So this anchors at the measured point, scales below it, and
-// COUNTS every clamp so the assumption is visible in the diagnostics rather than silent.
-constexpr int kFf7DepthForMeasuredCartridgeVibrato = 70;
-constexpr int kFf6DepthAtFullScale = 128;  // FF6 depths 191..255 all sit above this, i.e. at the shallow end
+// SO THE LAW IS A CHOICE WITH A STATED BOUND, not a derived scale: FF6's common band (<= 32) maps to FF7's
+// standard 20, deeper FF6 values scale up linearly to the narrow branch's ceiling, and the clamp to 127
+// keeps bit 7 clear. `docs/50` section 2.2 already carries "the cents-per-depth-unit relation is not
+// established" as an open question, and this is the conversion that does not pretend otherwise.
+constexpr int kFf7DepthAtFf6CommonDepth = kFf7DefaultVibratoDepth;  // 20, FF7's own standard
+constexpr int kFf6DepthCommonBand = 32;                             // the corpus's common depths top out here
+constexpr int kFf6DepthFullScale = 128;   // depths at or above this get the narrow branch's ceiling
 constexpr int kFf7DepthMaxWithoutWideRange = 127;
 
 [[nodiscard]] std::uint8_t ff6DepthToFf7(std::uint8_t ff6Depth, Tally& tally) {
   int depth = 0;
-  if (ff6Depth >= kFf6DepthAtFullScale) {
-    depth = kFf7DepthForMeasuredCartridgeVibrato;
-    ++tally.counts["an LFO depth at FF6's shallow end mapped to the measured cartridge excursion"];
+  if (ff6Depth <= 0) {
+    // Depth 0 would divide by zero in the driver's rate law; the driver guards it. Treat it as the shallow
+    // end and COUNT it rather than emitting a zero depth, which FF7's player ignores (`cue.a > 0`).
+    depth = 1;
+    ++tally.counts["an LFO depth of 0, which the driver's own law guards, mapped to the target's minimum"];
+  } else if (ff6Depth <= kFf6DepthCommonBand) {
+    depth = kFf7DepthAtFf6CommonDepth;
+    ++tally.counts["an LFO depth in the corpus's common band mapped to FF7's standard depth"];
   } else {
-    // BELOW THE ANCHOR, SCALE. A smaller FF6 depth is a LARGER excursion by the rate law's divisor, so the
-    // direction is upward from the anchor; it is capped so bit 7 can never be set.
-    depth = kFf7DepthForMeasuredCartridgeVibrato * kFf6DepthAtFullScale / std::max<int>(1, ff6Depth);
+    // ABOVE THE COMMON BAND, SCALE UP toward the narrow branch's ceiling. The direction is stated rather
+    // than derived: FF6's depth is the divisor, so a larger value is a SHALLOWER excursion, and this
+    // mapping is the one place that assumption is visible.
+    depth = kFf7DepthAtFf6CommonDepth +
+            (kFf7DepthMaxWithoutWideRange - kFf7DepthAtFf6CommonDepth) *
+                (static_cast<int>(ff6Depth) - kFf6DepthCommonBand) /
+                std::max(1, kFf6DepthFullScale - kFf6DepthCommonBand);
+    ++tally.counts["an LFO depth above the corpus's common band scaled toward the target's ceiling"];
   }
   if (depth > kFf7DepthMaxWithoutWideRange) {
     depth = kFf7DepthMaxWithoutWideRange;
@@ -262,7 +282,8 @@ Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept {
   Ff6LfoConversion out;
   if (rate < 0) return out;
   out.valid = true;
-  // FF6's physical law. A LARGER FF6 rate is a FASTER LFO.
+  // FF6's physical law. A LARGER FF6 rate is a FASTER LFO. This overload is the `depth = 255` case, which
+  // docs/50 section 2.1 derives as the clean linear form; `ff6ConvertLfoRateWithDepth` is the general one.
   out.sourceHz = kFf6LfoHzPerRateStep * static_cast<double>(rate + 1);
 
   // FF7's grid runs the OTHER WAY: `kAkaoVibratoRate1Hz / code`, so the nearest code to the wanted
@@ -285,6 +306,46 @@ Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept {
   // In cents, because that is how a rate error is heard: a 5 % rate difference is about 84 cents of
   // modulation speed and is audible in a sustained note, while the same 5 % in absolute Hz is not a
   // number anyone can judge.
+  if (out.sourceHz > 0.0) {
+    out.errorCents = 1200.0 * std::log2(out.targetHz / out.sourceHz);
+  }
+  return out;
+}
+
+Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept {
+  Ff6LfoConversion out;
+  if (rate < 0) return out;
+  out.valid = true;
+  // THE DRIVER'S OWN `$133C`, step for step, INCLUDING the arithmetic that makes it non-linear:
+  //
+  //     A = (rate & $3F) + 1 ;  YA = A << 8 ;  if depth != 0: YA /= depth ;  (YA >> 2) << 2 ;  min 4
+  //
+  // The `>>2 / <<2` pair CLEARS THE LOW TWO BITS rather than rounding, and the driver raises a zero result to
+  // 4 - both are visible in the code (docs/50 section 2.1) and both are reproduced here rather than smoothed
+  // into a formula, because at the corpus's depths they are the difference between a vibrato and a siren.
+  const int masked = (rate & 0x3F) + 1;
+  std::int64_t increment = static_cast<std::int64_t>(masked) << 8;
+  if (depth != 0) increment /= depth;
+  increment &= ~static_cast<std::int64_t>(3);
+  if (increment == 0) increment = 4;
+
+  // ONE PHASE STEP PER TICK, and the phase word is 16 bits: the accumulator adds `increment` per tick and
+  // wraps, so one cycle is `2 * 65536 / increment` ticks.
+  out.sourceHz = static_cast<double>(increment) * kFf6LfoTickHz / 512.0;
+
+  const double wanted = kFf7LfoHzAtRate1 / out.sourceHz;
+  int code = static_cast<int>(std::lround(wanted));
+  if (code > kFf7LfoMaxRate) {
+    code = kFf7LfoMaxRate;
+    out.clamped = true;
+  }
+  if (code < kFf7LfoMinRate) {
+    code = kFf7LfoMinRate;
+    out.clamped = true;
+  }
+  out.targetRate = code;
+  out.targetHz = kFf7LfoHzAtRate1 / static_cast<double>(code);
+  out.errorHz = out.targetHz - out.sourceHz;
   if (out.sourceHz > 0.0) {
     out.errorCents = 1200.0 * std::log2(out.targetHz / out.sourceHz);
   }
@@ -411,12 +472,12 @@ Ff6ConvertCensus ff6CensusForConversion(const Ff6Song& song, const Ff6ConvertOpt
     }
     for (const Ff6LfoSetting& lfo : track.vibrato) {
       ++out.vibratoConverted;
-      const Ff6LfoConversion c = ff6ConvertLfoRate(lfo.rate);
+      const Ff6LfoConversion c = ff6ConvertLfoRateWithDepth(lfo.rate, lfo.depth);
       if (c.valid) out.worstLfoErrorCents = std::max(out.worstLfoErrorCents, std::abs(c.errorCents));
     }
     for (const Ff6LfoSetting& lfo : track.tremolo) {
       ++out.tremoloConverted;
-      const Ff6LfoConversion c = ff6ConvertLfoRate(lfo.rate);
+      const Ff6LfoConversion c = ff6ConvertLfoRateWithDepth(lfo.rate, lfo.depth);
       if (c.valid) out.worstLfoErrorCents = std::max(out.worstLfoErrorCents, std::abs(c.errorCents));
     }
   }
@@ -673,11 +734,15 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
             break;
           }
           // CONVERT: carry FF6's setting across through the physical law (Rule V-1) and report the error.
-          const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
+          // THE OPERANDS' ROLES ARE THE DRIVER'S, NOT THE ORDER THEY ARRIVE IN: `b` (raw[1]) is the
+          // DEPTH the rate law divides by, and `ev.raw[2] & $3F` is the RATE the law advances by. See the
+          // role note on `Ff6LfoSetting`; the decoder has already masked the rate.
+          const Ff6LfoConversion conv =
+              ff6ConvertLfoRateWithDepth(ev.raw[2] & 0x3F, static_cast<int>(b));
           build.pushRaw(0xB4, Category::Control, "Vibrato",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff6DepthToFf7(ev.raw[2], tally)});
+          build.pushRaw(0xB5, Category::Control, "VibratoDepth", {ff6DepthToFf7(b, tally)});
           seq.diagnostics.push_back(
               "vibrato at tick " + std::to_string(ev.tick) + ": FF6 rate " + std::to_string(b) + " = " +
               std::to_string(conv.sourceHz) + " Hz -> FF7 rate " + std::to_string(conv.targetRate) +
@@ -700,11 +765,12 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
             tally.bump("$CB replaced by FF7's default tremolo (Arrange)");
             break;
           }
-          const Ff6LfoConversion conv = ff6ConvertLfoRate(b);
+          const Ff6LfoConversion conv =
+              ff6ConvertLfoRateWithDepth(ev.raw[2] & 0x3F, static_cast<int>(b));
           build.pushRaw(0xB8, Category::Control, "Tremolo",
                         {static_cast<std::uint8_t>(ff6ConvertLfoDelay(a, kFf6DelayTickHz)),
                          static_cast<std::uint8_t>(conv.targetRate), 0});
-          build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(depth, tally)});
+          build.pushRaw(0xB9, Category::Control, "TremoloDepth", {ff6DepthToFf7(b, tally)});
           if (conv.clamped) tally.bump("a tremolo rate clamped to the target's range");
           break;
         }
@@ -761,22 +827,61 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         case 0xDA:  // TransposeRel
           build.pushRaw(0xC1, Category::Control, "TransposeRel", {a});
           break;
-        case 0xDB:  // Tuning: per-note fine tune
-          // DROPPED, AND FOR THE REASON FF5'S CONVERTER ALREADY RECORDS FOR ITS OWN TUNING COMMAND:
-          // FF7's 0xD8 is a DIFFERENT SCALE and no mapping between the two is established. This used to
-          // emit 0xAB, which is PAN FADE -- a two-operand command, so a tuning byte was being read as a
-          // fade length and the following byte as its target: a pan gesture invented out of a tuning
-          // operand, with the stream desynced behind it.
+        case 0xDB: {  // Tuning: an absolute 16-bit addend on the sounding pitch register
+          // THE SCALE IS ESTABLISHED NOW, FROM THE DRIVER'S OWN ARITHMETIC, and the two earlier wrong
+          // readings are recorded below so they are not tried again.
           //
-          // WHAT I DID *NOT* DO, because a wrong reading is worse than a stated gap: I first decoded FF6's
-          // $DB handler as `asl a,#6` and concluded 1/64 semitone per unit, which would have made the
-          // mapping `2 x operand` onto 0xD8's documented 1/128. Re-reading the bytes showed that shift was
-          // an artefact of disassembling from the wrong offset -- the handler at ARAM $174E is `d5 60 f7`
-          // (read a word), `6f` (ret), then the NEXT handler -- and the scale is NOT established. So the
-          // command is dropped and counted rather than guessed.
-          tally.bump("$DB tuning dropped: FF7's 0xD8 is a different scale and no mapping is established "
-                     "(the same reason FF5's converter drops its own tuning command)");
+          // THE HANDLER is ARAM $174E and it is four bytes: `d5 60 f7` (`mov $F760+x,a`) then `6f` (`ret`).
+          // ONE operand byte, written as the LOW byte of a 16-bit cell. Its high byte (`$F761`) is zeroed at
+          // voice/SFX init (ARAM $0B2F) and by `$D3 PitchModOff` (ARAM $14F2), and nothing on the music path
+          // increments it -- so the addend is simply the operand, and the command is ABSOLUTE, not
+          // accumulating. That is the fact the earlier `asl a,#6` reading got wrong: there is no shift, and
+          // the two bytes after the handler are the NEXT handler.
+          //
+          // THE CONSUMER is the pitch routine at ARAM $0554, and it is a carry-aware 16-bit add into the
+          // register the pitch table produced:
+          //     $0569  f5 40 f7   mov a !$f740+x
+          //     $056C  60         clrc
+          //     $056D  95 60 f7   adc a !$f760+x     <- the operand's LOW byte
+          //     $0570  0d 2d      push psw / push a  <- carry preserved
+          //     $057E  f5 41 f7   mov a !$f741+x     <- the HIGH byte, added with that carry
+          //
+          // SO THE UNIT IS A FRACTION OF THE PITCH REGISTER, NOT A SEMITONE LADDER: `$DB n` adds `n/65536`
+          // of the register, and the interval it produces therefore DEPENDS ON THE NOTE,
+          //     cents = 1200 * log2(1 + n/(65536 * k)),   k = the note's pitch-table entry / 4096,
+          // which at the table's unity entry (4096, i.e. B at octave 4) is `1200*log2(1 + n/65536)`:
+          // **0.293 cents per unit, 0.0029 semitones per unit**. MEASURED over the corpus
+          // (`scratch/ff6/db_tuning.exe`): 15 commands in 8 songs, and FOUR distinct operands --
+          // `1 x2, 2 x9, 4 x1, 254 x3` -- i.e. +0.03, +0.05, +0.11 and +6.70 cents. FF6's tuning is a
+          // FINE tune: the largest addend any of the 77 songs asks for is a fourteenth of a semitone.
+          //
+          // WHAT THE SECOND WRONG READING WAS, recorded: the pitch table at ROM 0x051C9F is a 100-cent
+          // SEMITONE ladder (+99.8 cents at its top) and says nothing about this command, because the
+          // command never reads it -- it adds to the register the table produced.
+          //
+          // THE TARGET. FF7's `0xD8 Tuning` is a signed byte in SIXTEENTHS OF A SEMITONE -- `player.cpp`
+          // divides it by 16 to get semitones and `akao_seq.cpp`'s table gives it one operand -- so one FF7
+          // unit is 6.25 cents. The conversion is therefore `units = round(cents / 6.25)` with the
+          // quantisation error counted, exactly the way every other loss in this converter is counted.
+          //
+          // WHAT IS LOST, and it is the one thing the target cannot express: FF7's value is a FLAT interval
+          // while FF6's is register-proportional, so a `$DB` that is exact at one note is up to a factor of
+          // two out at another (the corpus's deepest note would get 13.4 cents where its top note gets 3.4).
+          // The error is bounded by the operand's own size, which is why it is stated rather than modelled.
+          const double cents = ff6TuningCentsAtUnity(a);
+          const long units = std::lround(cents / kFf7TuningCentsPerUnit);
+          const long clamped = std::clamp<long>(units, -128, 127);
+          if (clamped != units) tally.bump("$DB tuning clamped to the target's signed-byte range");
+          if (clamped != 0) {
+            build.pushRaw(0xD8, Category::Control, "Tuning",
+                          {static_cast<std::uint8_t>(static_cast<std::int8_t>(clamped))});
+          }
+          tally.bump(cents == 0.0
+                         ? "$DB tuning: the operand asks for no pitch change and no event is emitted"
+                         : "$DB tuning converted from the driver's own register addend (0.293 cents/unit at "
+                           "unity) into FF7's 1/16-semitone scale, error counted");
           break;
+        }
         case 0xDC: {  // ProgramChange - the operand IS the sample number
           int program = a;
           if (options.arrange && options.arrangeProgram >= 0) {

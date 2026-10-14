@@ -1112,3 +1112,278 @@ per-track measurements, and the product decision it forces are in
 | Q-12 | **A sampling stride at the period of the thing measured aliases it to a constant.** The same song, sampled at 2.00 frames per row, showed **0** mid-note pitch changes; at 1.00 frame per row, **1133**. Any future pitch-shape claim must state its stride | — (a method rule, not a fact to close) |
 | Q-10 | Why does the ROM's driver image start at `0x050710` rather than at a rounder base? | a CPU-side trace of the transfer, or the same two-sided argument applied to a second anchor |
 | Q-11 | The `$E9`/`$EA` SFX jump destination model | a song that uses them, traced — the 77-song census found **none** that does |
+
+---
+
+## 14. Round record — loops, `$DB`, the LFO operand roles, and the loop flags (2026-10-13)
+
+**Shape: what was measured, what changed, what is still unknown, what was retracted.** Every number below is
+re-derivable with the probe named beside it, and each probe was relinked against the current `akseq_core.lib`
+before its number was used (a stale link is a stale number, and the FF6 loop work was bitten by that once).
+
+### 14.1 Sample loops: the click was the loop START being rounded to a block, and the fix is a search with a tuning budget
+
+**Measured before.** `scratch/lead/lead_census.exe seam ff6 0`, which decodes the BANK's own SPU-ADPCM with
+the hardware's block semantics and compares the wrap step against the loop's own median step: of 44 looped
+articulations, **21 had a wrap step at or above 4x the waveform's own step**. The control,
+`lead_census seamsrc ff6`, measures the CARTRIDGE's own BRR the same way: **3 of 43**. So the transcode was
+manufacturing about seven times as many clicking loops as the source material contains.
+
+**Cause.** The FF6 builder rounded the ideal loop start to the nearest PSX block,
+`(outLoop + 14) / 28`, which moves the start by up to +-14 output samples, while the loop END is the stream's
+last encoded block and is never moved. That error IS the wrap step.
+
+**Fix, in two parts.** `chooseLoopStartBlock` (a shared helper next to `chooseLoopRepeats`, used by the FF5
+and FF6 builders) searches +-6 blocks for the candidate whose wrap step is smallest. **Because moving the
+start moves the loop's LENGTH and therefore its pitch**, the search is bounded by a budget: a candidate is
+admissible only if the `loopErrorCents` it implies is within `kLoopStartMaxCentsShift` = **25 cents** of the
+correction the old nearest-block start would have produced. The budget is evaluated per candidate, in the same
+period-based quantity the builder applies — passing a single rounded ideal instead (an intermediate version)
+let two rows through with 69- and 54-cent corrections.
+
+**Measured after, the Lead's probe.** `seam ff6 0`: **3 of 44** — the same rate as the cartridge's own 3 of
+43. `seam ff6 4` (a second song): 3 of 44, so it is not song-specific. The budget's cost is reported in the
+bank's own summary line, e.g. `316 The Prelude`: *"5 looped row(s) kept their seam (every start within 6
+block(s) would have moved the tuning correction by more than 25 cent(s), or the admissible start was the old
+one)"*. Bank size is unchanged by the search: 71 articulations, 44 looped / 27 one-shot.
+
+**The tuning cost of the fix, per row** (`scratch/ff6/finetune_shift.exe`), because `fineTuneCents` retunes
+the whole voice, attack included. Worst rows, `centsOld` being the pre-search nearest-block correction:
+
+| row | blocks | oldBlk | newBlk | dBlk | centsOld | centsNew = bankFineTune | shift |
+|---|---|---|---|---|---|---|---|
+| 60 | 293 | 230 | 226 | -4 | 0.0 | -2.0 | -2.0 |
+| 64 | 391 | 100 | 96 | -4 | -2.6 | -26.0 | -23.4 |
+| 66 | 702 | 235 | 229 | -6 | -2.9 | -25.0 | -22.1 |
+| 65 | 271 | 46 | 49 | +3 | -4.4 | +19.0 | +23.4 |
+| 43 | 477 | 297 | 299 | +2 | -4.5 | +15.0 | +19.5 |
+
+**Worst |centsNew - centsOld| = 23.4 cents**, against 107 cents for the uncapped search (row 60 read -107
+before the budget). `bankFineTune == centsNew` on every row, which is the evidence that the correction is
+computed from the CHOSEN block and not from the old one.
+
+**A second, separate defect found in the same block, and it is NOT the same as the click.** `loopErrorCents`
+was computed against `round((encodeSource.size() - loopStartSample) * ratio)` — the ideal length of the loop
+BEFORE the search moved it. The sounding pitch of a looped tone is the harmonic series of `L / k`, where `L`
+is the loop length and `k` the whole number of source periods in it, so the ideal must be `k * q` with `q` one
+source period scaled by the resample ratio. FF5 measured the same defect independently: its resident
+wavetables came out -63.2 / -29.7 / -29.8 cents wrong and two rows +33.5 / +36.9, because a -49-cent
+correction had been computed for 54 periods on a loop that held 52. FF6 now uses the period-based ideal too.
+
+**RETRACTED, and it was mine.** I reported that the FF6 builder "computed `chooseLoopRepeats` and never used
+it" (`loopRepeats = choice.repeats;` missing). **That was false.** `git show HEAD:core/src/play/akao_bank.cpp`
+contains the assignment in the FF6 builder; my own first edit had deleted it while replacing a block, and the
+next edit restored it. A diff artefact was reported as a pre-existing bug. There is ONE fix here, not two.
+
+### 14.2 `$DB Tuning`: the scale, from the driver, and the two retracted readings
+
+**The handler** (ARAM `$174E`, ROM `0x051C5E`) is four bytes: `d5 60 f7` (`mov $F760+x,a`) then `6f` (`ret`).
+One operand byte, written as the LOW byte of a 16-bit cell. Its high byte `$F761` is zeroed at voice/SFX init
+(ARAM `$0B2F`) and by `$D3 PitchModOff` (ARAM `$14F2`), and nothing on the music path increments it — so the
+addend is the operand, and the command is ABSOLUTE rather than accumulating.
+
+**The consumer** (ARAM `$0554`) is a carry-aware 16-bit add into the register the pitch table produced:
+
+```
+0569  f5 40 f7   mov a !$f740+x
+056C  60         clrc
+056D  95 60 f7   adc a !$f760+x     ; the operand's LOW byte
+0570  0d 2d      push psw / push a  ; carry preserved
+057E  f5 41 f7   mov a !$f741+x     ; the HIGH byte, added WITH that carry
+```
+
+So `$DB n` adds `n/65536` OF THE PITCH REGISTER, and the interval is note-dependent:
+`cents = 1200*log2(1 + n/(65536*k))`, `k` = the note's pitch-table entry / 4096. At the table's unity entry
+(4096) that is **0.293 cents per unit, 0.0029 semitones per unit**.
+
+**Measured over all 77 songs** (`scratch/ff6/db_tuning.exe`): `$DB` appears in 8 songs for **15 commands**,
+with **four distinct operands — 1 x2, 2 x9, 4 x1, 254 x3** = +0.03, +0.05, +0.11 and +6.70 cents at C4. FF6's
+tuning is a FINE tune; no song asks for as much as a seventh of a semitone.
+
+**Conversion.** FF7's `0xD8 Tuning` is a signed byte in SIXTEENTHS of a semitone (`player.cpp` divides by 16;
+`akao_seq.cpp`'s table gives it one operand), so one unit is 6.25 cents and the conversion is
+`units = round(cents / 6.25)`. Three of the four operands round to ZERO units and correctly emit nothing;
+only 254 reaches one unit. Measured after: **3 `0xD8` events in 1 song**, against 0 before. The loss the
+target cannot express is that FF7's value is a FLAT interval while FF6's is register-proportional, so a `$DB`
+exact at one note is out by up to a factor of two at another; bounded by the operand's own size.
+
+**READING 1, WITHDRAWN (kept from the earlier record):** "the handler is `asl a,#6`, so 1/64 semitone per
+unit" — an artefact of disassembling from the wrong offset; the bytes are `d5 60 f7 | 6f | ab 7b | 6f`, i.e.
+*read a value, return, increment, return*, and the "shift" was the tail of this handler plus the head of the
+next one.
+
+**READING 2, WITHDRAWN:** the pitch table at ROM `0x051C9F` as a tuning scale. Read against SPU unity it is a
+**100-cent semitone ladder** (+99.8 cents at its top), so it is the driver's semitone/interpolation lookup and
+says nothing about `$DB`, which never reads it — the command ADDS to the register the table produced.
+
+### 14.3 The LFO: the 3072-cent "rate error" was an OPERAND-ROLE INVERSION
+
+**The fingerprint.** The converter's own ledger read `worstLfoErrorCents = 3072.34`, and
+`1200*log2(6.25 / (0.144*256)) = -3072.5`. That is a **DEPTH of 255 being fed to `f = 0.144*(rate+1)` as
+though it were a rate** — not a rate law that is slightly out.
+
+**Which operand is which, from the driver's own instruction.** The `$C9` handler (ARAM `$12E3`) stores operand
+2 with `mov dp,a $98`, and the rate law `$133C` reads its DIVISOR from `$98`; it stores operand 3 at
+`$0151+x`, and `$133C` BEGINS `and a,#$3f` — **the 6-bit mask is on operand 3.**
+
+**Measured over the corpus** (`scratch/ff6/lfo_swap.exe`, 300 vibrato sites, all 77 songs):
+**operand 3 exceeds 63 at 292 of 300 sites** — a value a 6-bit field cannot hold, so the mask must be doing
+work — while **operand 2 stays in 0..24**, which is what a divisor is. Confirmed to the byte on the live dump:
+`216 uh` voice 2 holds increment **680** at `$F7C0`, and `((47+1)*256/18) & ~3` = **680** exactly, with
+operand 3 = `0x2F` = 47 and operand 2 = 18.
+
+**Changed.** The decoder writes `rate = raw[2] & 0x3F` and `depth = raw[1]` (the mask applied once, where the
+driver applies it); the converter and census use those roles; `ff6ConvertLfoRateWithDepth` implements the
+driver's `$133C` step for step, including the `>>2 / <<2` clear and the driver's floor of 4. **Measured: worst
+LFO rate error 3072.34 -> 672.34 cents**, with 0 width mismatches and 0 unknown opcodes. The residual 672
+cents is FF6 rate 63 against the target's fastest-code clamp — a real grid limit, not a role bug.
+
+**The depth conversion, corrected and its old anchor RETRACTED.** `ff6DepthToFf7` used to emit FF7 depth 70
+(35.6 cents peak-to-peak) from an anchor of "FF6 depth 239 -> 71.5 cents". **That 71.5 figure does not survive
+re-measurement**: the oscillating windows in `trace_216_dense.jsonl` move **1-2 register units** (65315 ->
+65322 over a ~1,400-frame half period), on the order of one cent, so the autocorrelation was reporting a
+regularity at r ~ 0.75 over a signal whose whole variance is about a cent. The old anchor was ~35x too deep.
+The conversion now maps the corpus's common depth band onto FF7's own standard `kFf7DefaultVibratoDepth` = 20
+(65.1 * 20/128 = **10.17 cents p-p**, the player's hardware-calibrated figure) and scales deeper values toward
+the narrow branch's ceiling, never setting bit 7.
+
+**STILL UNKNOWN, and recorded rather than smoothed over.** Under the corrected law the corpus's common pair
+(operand 3 = 47, operand 2 = 18) computes to an LFO around **49 Hz**, which is not a musical vibrato
+(`scratch/ff6/lfo_dist.cpp`: 207 of 300 sites land in that bucket). That is what the driver's own arithmetic
+gives with the tick rate at the SPC700 timer's `8000/(256-$27)` = 36.8664 Hz, so either that tick rate is
+wrong for the per-tick dispatcher or those operand pairs are not what the census implies. Note the `/512`
+divisor in `f = increment * 36.8664 / 512` is FIXED by the driver's own documented case: at depth 255 and rate
+0 the increment is 256 and docs/50's measured law says 0.144 Hz, and `256 * 36.8664 / 512 = 0.144`. The
+OPERAND ROLE fix stands regardless of which way the tick rate resolves, because a 6-bit mask on a
+292-of-300 out-of-range value is not a coincidence.
+
+**The "5.46 Hz" figure is SUPERSEDED and the "3.85 Hz" before it was withdrawn.** Both came from methods that
+treated a near-constant pitch series as an oscillation; the measured behaviour is a very slow, very shallow
+modulation (see `216 uh` above).
+
+### 14.4 The loop flags: the BRR END|LOOP bit decides, and the directory only decides where
+
+`scratch/lead/lead_census.exe loopflags ff6` compares the library's `hasLoop` (the extraction's reading of the
+RUNTIME DSP directory's `loop == start` convention: `loop > start and loop < end` -> a loop, `loop == start`
+-> none, `loop >= end` -> parked) against the cartridge's own BRR END-block LOOP bit. **6 of 71 rows
+disagree.**
+
+| rows | library says | BRR end block | what the hardware does | what we did |
+|---|---|---|---|---|
+| 0, 1, 2 | one-shot | `0x8B` = END=1 **LOOP=1** on every block | loops; the directory sets loop == start, so it repeats the whole stream | played once |
+| 5, 6 | one-shot | `0x97`/`0x8B` = END=1 **LOOP=1** | the same | played once |
+| 41 (`kick`) | loop at offset 1125 | `0x05` = END=1 **LOOP=0** | plays ONCE | **sustained it forever** |
+
+**Resolution, and it is the opposite of what was suggested to me.** The directory's convention is right about
+WHERE a loop starts when there is one, but it cannot override the BRR bit: the S-DSP repeats a voice only when
+the END-flagged block also carries LOOP, and `akao_bank.cpp`'s `decodeBrr` already latches exactly that bit
+from the END block. So **the BRR bit decides WHETHER and the library decides WHERE**; when the bit is set and
+the directory found no interior point, the loop begins at the stream start, which is what a directory with
+`loop == start` means. Every disagreement is counted and reported in the bank summary.
+
+**Measured after:** `71 articulation(s) (48 looped, 23 one-shot), 421,376 bytes`. Before: `44 looped / 27
+one-shot / 413,504 bytes`. The cartridge's flagged count is 48 of 71, so the bank now agrees with the hardware
+on every row. Row 41's loop is gone — that is the "note that never stops" defect removed.
+
+**The honest tradeoff, measured.** The five newly-looped rows are the tiny boot samples: 88 output samples
+(2 ms, ~500 Hz) for rows 0/1/2 and 44 samples (1 ms, ~1000 Hz) for rows 5/6, and each begins with a 16-frame
+SILENT header block, so they are near-DC loops and inaudible. Row 41's removed loop was 108 output samples =
+6 ms = a ~167 Hz buzz, so honouring the flag strictly improves it. The seam census therefore moved from
+3 to 4 of 48 looped articulations: rows 0 and 2 of the silent streams now register as seam >= 4x, on a
+waveform whose median step is ~300.
+
+### 14.5 The whole-game sample library: the bank was already game-wide, and the numbers
+
+`scratch/lead/lead_census.exe bank`, all 77 FF6 ROM songs, identical for every song:
+**71 articulations, 71 of 71 library rows encoded, 413,504 bytes of SPU-ADPCM** (421,376 after §14.4, which
+adds five looped rows). The only per-song quantity is the PROGRAM MAP — `N of 128 program(s) mapped through
+the PER-SONG slot table` — and that is correct by construction: `$DC` writes its operand straight into SRCN,
+and slot 33 holds 24 different samples across the corpus, so a single program -> row table would play the
+wrong sample while reporting success.
+
+**So the user's belief — "imported roms are only importing sample libraries from the songs that are opened,
+and NOT for the entire game" — is REFUTED at the bank level.** What is genuinely song-scoped is
+`ff6MappingRows`, which returns the samples THIS song's `$DC` operands name, because the mapping modal's rows
+are the song's instruments. That is a listing scope, not a bank scope.
+
+### 14.5a ADSR: every articulation plays FF4's neutral envelope, and the driver's table is UNREADABLE FROM THE ROM (RETRACTED FIX)
+
+**Measured before.** `scratch/lead/lead_census.exe adsr ff6` reports **`71 articulation(s), 1 DISTINCT
+envelope(s)`** — attackRate 0, decayRate 15, sustainLevel 15, sustainRate 127, releaseRate 4, attackMode 1,
+sustainMode 1, releaseMode 4, i.e. `ff4AdsrFields()`, FF4's instant-attack/hold-for-ever default. Seventy-one
+instruments, one envelope. The user's complaint is *"the ADSR is not being assigned"*, and the three lines are
+`neutralEnvelope` / `art.adsrFields` / `art.adsr` in `buildFf6BankForImport`. **This is still true as of this
+round: the defect is NOT fixed.**
+
+**Where the driver's envelope is, and why it cannot be read here.** `$DC ProgChange` (ARAM `$1502`) does
+
+```
+1505  1c         asl a                  ; y = 2 * program
+1507  f6 00 1a   mov a !$1a00+y         ; the sample's base pitch
+150a  d5 40 f7   mov abs+x,a $40 $f7
+1513  f6 80 1a   mov a !$1a80+y         ; ADSR1
+1516  d5 00 f9   mov abs+x,a $00 $f9
+1519  f6 81 1a   mov a !$1a81+y         ; ADSR2
+151c  d5 01 f9   mov abs+x,a $01 $f9
+```
+
+so the pair for program `p` is ARAM `$1A80 + 2p`. **But `$1A80` is RUNTIME-BUILT.** The driver image ends at
+ARAM `$19B6` (ROM `0x051EB6`), and the live dump `scratch/ff6/D/aram_216_calib.bin` reads `$1A80` as
+`ff e0 ff e0 ff e0 ...` while the ROM at `0x051F90` reads `e0 21 fd df 24 2f ...`. **The two disagree**, so the
+ROM bytes at that address are NOT this table — they are whatever data follows the driver's image.
+
+**A FIX WAS ATTEMPTED, MEASURED, AND RETRACTED.** Reading ROM `0x051F90` as the table produced
+`71 articulation(s), 54 DISTINCT envelope(s)` — a number that looks like a success and is not one, because
+those bytes are not envelopes. It is the same failure shape as the `$1A00` misread recorded below: a wide byte
+range will always contain plausible-looking (ADSR1, ADSR2) pairs. The change was reverted, and the builder
+carries the reason in its own comment so the next attempt does not repeat it.
+
+**What would actually fix it**, and neither is available today: the driver's own table-initialisation code
+(the routine that fills `$1A00`/`$1A80` at boot), or a live capture of `$1A80` for a song — which is how FF5
+solved the same problem with its `$1AC0` table (read from the snapshot beside the ROM). **FF6 has no snapshot
+import path by the user's own constraint** (`.spc` is oracle-only), so the init code is the route. Carried as
+**R-6**.
+
+**One real finding that survives, and it bounds the problem.** `$1A80` is one table for ALL 128 programs, not
+a per-song table — so unlike FF5's, FF6's per-instrument envelope is a property of the PROGRAM and does not
+vary by song. Whatever the table turns out to contain, it is the same for every song that maps the same
+program, which is what makes it worth reading once.
+
+### 14.5b A THIRD loop defect, measured: an exported FF6 PSF carries NO loop at all
+
+**This one is about EXPORT, not playback, and it is the largest remaining gap on the user's list**
+(*"looped sequences that do not loop and are not treated like FF4 and FF7 treat them"*).
+
+The converter represents a loop as per-track **METADATA** (`Track::loops` / `loopPoint` / `loopEnd`), which is
+the editor's and this engine's channel. An exported AKAO sequence, however, loops by virtue of an in-stream
+`0xC8 LoopStart` .. `0xC9 LoopUntil count` pair, and `akao_encode.cpp` writes loop bytes only for events of
+`Category::Loop`.
+
+**MEASURED, whole corpus** (`scratch/ff6/loop_export.exe`):
+```
+77 song(s) converted; 61 carry loop METADATA on at least one track
+458 track(s) with loop metadata; 0 track(s) with an in-stream Loop event; 0 loop event(s)
+=> an encoded PSF of any FF6 song carries NO in-stream loop
+```
+So a PSF exported from any of the 61 looping FF6 songs plays once and stops in an external player, while the
+app itself loops it correctly from the metadata. This is the **"the app knows" versus "the file says"**
+distinction docs/51 §6 draws for `$FC`, applied to the ordinary loop — and it is a real defect rather than a
+limitation, because FF7 expresses an ordinary loop perfectly well (`0xC8`/`0xC9`, and FF5's converter already
+emits 498 `0xC8` + 1,611 `0xC9`).
+
+**Not yet fixed.** The mechanism is measured and the shape of the fix is known (emit `0xC8` at the track's
+loop point and close it with `0xC9` before the terminator, which is how FF5's converter does it), but it
+changes the event stream of 61 songs and therefore needs its own before/after over the corpus and a gate.
+Recorded here so it is not lost, and carried as **R-5** below.
+
+### 14.6 What is still open
+
+| # | question | what would close it |
+|---|---|---|
+| R-1 | The LFO tick rate: the corrected law gives ~49 Hz for the corpus's common operands with the dispatcher at the SPC700 timer's 36.8664 Hz | a trace that reads the phase accumulator `$F7C0+x` and the DSP `PITCH` for one voice at 1.000 rows per frame with a KNOWN `$C9` operand pair, so the step rate is measured rather than assumed |
+| R-2 | The cents-per-depth-unit law for the LFO depth (docs/50 §2.2) | the same capture at two known depths; the current conversion states its bound and does not claim a law |
+| R-3 | `$DB`'s note-dependence: FF6's addend is register-proportional, FF7's is a flat interval | a trace at two octaves with the same `$DB` operand |
+| R-6 | **FF6's ADSR is not assigned**: all 71 articulations get `ff4AdsrFields()`. The driver's per-program table is ARAM `$1A80`, which is RUNTIME-BUILT (`$19B6` is the driver image's end) and cannot be read from the ROM; an attempt to read ROM `0x051F90` as it produced 54 plausible-looking envelopes and was RETRACTED (§14.5a) | the driver's table-initialisation code, or a live capture of `$1A80` -- `.spc` is oracle-only here, so the init code is the route |
+| R-5 | **An exported FF6 PSF carries no in-stream loop** (§14.5b): 61 songs carry loop METADATA on at least one track and **0** carry a `Category::Loop` event, so the file plays once and stops while the app loops it correctly from the metadata | emit `0xC8`/`0xC9` at each looping track's loop point the way FF5's converter does, with a whole-corpus before/after and a gate |
+| R-4 | The five boot rows' degenerate loops (a silent-header stream looping at ~500-1000 Hz) | decide whether the DSP directory's `loop == start` should override the BRR LOOP bit for the eight RESIDENT rows specifically; today the hardware's bit wins, which is the conservative reading |
+

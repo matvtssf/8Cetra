@@ -1085,6 +1085,132 @@ glide. *Loss:* a target that glides within one note will produce a different ges
 | 9 | **Why `$E5`/`$E7` point at a `ret`** | slur intent | a song that uses them, traced — they are issued 4,173 and 438 times, so the driver *does* dispatch them |
 | 10 | **Is `dur = len - 2` a release-timing rule everywhere, or is it also a length rule?** §6.2 reads the key-off firing when the counter reaches 2; whether the note's *sounding* length is also shortened needs one trace | the duration model | trace one note's envelope start and `KOFF` against the ladder value |
 
+---
+
+## 15. Round record — the rate law's operands, the depth law, and `$DB` (2026-10-13)
+
+**Shape: measured / changed / unknown / retracted.** This section CORRECTS §2.1, §2.2, §12.1 and §14 above;
+where it disagrees with them, this section is the newer measurement. Nothing above has been rewritten in
+place, so a reader can see what was claimed before and why it moved.
+
+### 15.1 The rate error was an OPERAND-ROLE INVERSION, not a wrong law
+
+**The detector.** The converter's own rate-error ledger read **`worstLfoErrorCents = 3072.34`**, and
+
+```
+1200*log2( 6.25 / (0.144 * 256) ) = -3072.5 cents
+```
+
+which is the figure §2.1's `f = 0.144 x (rate + 1)` produces when a **DEPTH of 255** is fed to it as though
+it were a RATE. The ledger was not measuring a slightly-wrong law; it was measuring the wrong operand.
+
+**Which operand is which — from the driver's own instruction, not from the operand order.** The `$C9` handler
+at ARAM `$12E3` stores operand 2 with `mov dp,a $98`, and `$133C` (the rate law) reads its **DIVISOR** from
+`$98`; it stores operand 3 at `$0151+x`, and `$133C` **begins `and a,#$3f`**. The 6-bit mask is therefore on
+**operand 3**, which is the driver saying in its own code that operand 3 is the RATE and operand 2 is the
+divisor. So the operands are, by role: **1 = delay, 2 = depth (the rate law's divisor), 3 = rate (0..63)**.
+
+**Measured over the corpus** (`scratch/ff6/lfo_swap.exe`, 300 vibrato sites in all 77 songs):
+
+| role as the driver uses it | values above 63 |
+|---|---|
+| operand 3 (the one `$133C` masks with `$3F`) | **292 of 300** |
+| operand 2 (the one `$133C` divides by) | **1 of 300**, and the rest are 0..24 |
+
+A 6-bit field cannot hold 292 of those values, so the mask must be doing work; and a divisor of 0..24 is what
+a shallow vibrato's divisor looks like. **Confirmed to the byte on the live ARAM dump**: `216 uh` voice 2
+holds increment **680** at `$F7C0`, and the driver's own law with operand 3 = `0x2F` = 47 and operand 2 = 18
+gives `((47+1) * 256 / 18) & ~3 = 680` exactly.
+
+**Changed.** The decoder now writes `rate = raw[2] & 0x3F` and `depth = raw[1]` — the mask applied once,
+where the driver applies it — and the converter and census use those roles.
+`ff6ConvertLfoRateWithDepth` implements `$133C` step for step, including the `>>2 / <<2` low-bit clear and the
+driver's "a zero result is raised to 4" guard, because at the corpus's depths those are the difference
+between a vibrato and a siren.
+
+**Measured after:** worst LFO rate error **3072.34 -> 672.34 cents**, 0 operand-width mismatches, 0 unknown
+opcodes. The residual 672 cents is FF6 `rate 63` against the target's fastest-code clamp — a real limit of
+FF7's grid, not a role bug.
+
+### 15.2 The law itself, and the one part of it that is NOT verified
+
+With the roles right, the driver's law is §2.1's, at the real depth rather than at 255:
+
+```
+increment = max(4, floor( ((rate + 1) x 256) / max(depth, 1) ) )   with the low 2 bits cleared
+f         = increment x 36.8664 / 512
+```
+
+The divisor `/512` is not a free parameter: it is fixed by §2.1's OWN measured case. At `depth = 255` and
+`rate = 0` the increment is 256, and §2.1 says that case is `0.144 Hz`; `256 * 36.8664 / 512 = 0.144`. The
+same expression therefore holds at the one depth the document's derivation used and at every other depth.
+
+**UNKNOWN, and now the sharpest open question in this document.** At the corpus's most common pair
+(operand 3 = 47, operand 2 = 18) that law gives an LFO around **49 Hz** — not a musical vibrato.
+`scratch/ff6/lfo_dist.cpp` prints the whole distribution: 207 of 300 sites land in the ~49 Hz bucket. So
+either the per-tick dispatcher at ARAM `$042E` does NOT run at the SPC700 timer's `8000/(256-$27)` = 36.8664 Hz,
+or those operand pairs are not what the census implies. **The operand-role fix does not depend on which**: a
+6-bit mask applied to a value that is out of range at 292 of 300 sites is not a coincidence. §14 item 2's
+question ("is `f = 0.144 x (rate + 1)` right?") is therefore **narrowed but not closed** — the law's SHAPE is
+now read from the driver, and its ABSOLUTE SCALE is what a trace has to settle.
+
+### 15.3 The depth law (§2.2), corrected, and the "71.5 cents" anchor RETRACTED
+
+§2.2 records that the cents-per-depth-unit relation is **not established**, and that is still true. What
+changed is which way the conversion leans, and one measurement was withdrawn.
+
+**RETRACTED: "the cartridge's vibrato is 71.5 cents peak-to-peak".** That figure came from an autocorrelation
+over the dense `216 uh` trace (`scratch/ff6/D/trace_216_dense.jsonl`) and it does **not** survive
+re-measurement. Reading the same trace's per-voice `PITCH` directly: after excluding note changes and
+portamento, the oscillating windows are carried by voices whose pitch moves by **1-2 register units**
+(65315 -> 65322 over a ~1,400-frame half period) — on the order of **one cent**, not 71.5. The autocorrelation
+was reporting a genuine regularity (r ~ 0.75) over a signal whose entire variance is about a cent, so its
+"peak-to-peak" was noise amplified by a near-perfect fit. This is §10.2's aliasing lesson in the opposite
+direction: there a stride hid a real modulation, here a fit invented an amplitude.
+
+**Also superseded: the "5.46 Hz" rate figure**, and the "3.85 Hz" reversal-count figure before it. Both treat a
+near-constant pitch series as an oscillation.
+
+**Changed.** `ff6DepthToFf7` used to emit FF7 depth **70** (35.6 cents peak-to-peak) from that anchor — about
+**35x** the excursion the trace supports. It now maps the corpus's common depth band onto FF7's own standard
+`kFf7DefaultVibratoDepth` = **20**, which in `player.cpp`'s narrow branch is `65.1 * 20/128` = **10.17 cents
+peak-to-peak** — a documented, hardware-calibrated figure — and scales deeper FF6 values toward the narrow
+branch's ceiling. The clamp that keeps **bit 7 clear** is unchanged and remains the fix for the user's
+"comically deep" report: bit 7 selects FF7's 840-cent range, a 13x jump no FF6 operand can be asking for.
+
+§14 item 3 (the cents-per-depth-unit law) therefore **stays open**, with its bound stated rather than a law
+claimed.
+
+### 15.4 `$DB Tuning` (§12.1's "not established" row) is now established
+
+FF6's `$DB` handler (ARAM `$174E`) is `d5 60 f7` (`mov $F760+x,a`) / `6f` (`ret`): **one operand byte into the
+LOW byte of a 16-bit cell**, whose high byte is zeroed at voice init and by `$D3`, so the command is
+**absolute**. The pitch routine at ARAM `$0554` adds `$F760`/`$F761` to the pitch register with a carry-aware
+16-bit `adc`, so:
+
+```
+$DB n  adds  n/65536 OF THE PITCH REGISTER
+cents = 1200*log2(1 + n/(65536*k))        k = the note's pitch-table entry / 4096
+      = 0.293 cents per unit at the table's unity entry (4096)
+```
+
+**Measured over all 77 songs** (`scratch/ff6/db_tuning.exe`): 15 commands in 8 songs, **four distinct
+operands — 1 x2, 2 x9, 4 x1, 254 x3** = +0.03, +0.05, +0.11 and +6.70 cents. FF7's `0xD8` is 1/16 semitone
+(6.25 cents) per unit, so the three small operands round to zero units and emit nothing and only 254 reaches
+one unit: **3 `0xD8` events in 1 song**, against 0 before. **This replaces §12.1's row for `$DB` and closes
+§14's `$DB` gap**; the loss the target cannot express is that FF7's value is a flat interval while FF6's is
+register-proportional.
+
+### 15.5 Two corrections to §12.1's cross-system table
+
+| field | §12.1 said | this round measured |
+|---|---|---|
+| rate unit | "6-bit code, 0-63" | **correct, but it is OPERAND 3, not operand 2** (§15.1) |
+| depth unit | "not independent of rate — the same operand is the divisor" | **correct; the divisor is OPERAND 2** (§15.1) |
+| rate law | "`increment = (rate + 1) x 256` at depth = 255, so `f = 0.144 x (rate + 1)`" | **correct only at depth 255**; the general form is §15.2, and the corpus's depths are 12..255 with the mode in the low band, so the collapse describes a minority of sites |
+| `$DB` tuning | "not established" (§12.1 does not carry it; §11 lists `$DB` among the commands) | **established** — §15.4 |
+
+
 
 
 

@@ -699,3 +699,54 @@ $py = "C:\Users\I'm Mat Man\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\p
 
 Each script asserts the ROM's sha256 against `scratch/ff6/rom_song_table.json` before reading
 anything, so a different ROM fails loudly instead of producing plausible wrong numbers.
+
+---
+
+## 11. Round record — the two LOOP defects that are not about `$FC` (2026-10-13)
+
+This document is about a loop the *sequence cannot decide* (`$FC`). This round found and fixed two loop
+defects that are adjacent but different, and they belong here because both change what the app LOOPS, and
+because §6's known limitation is about to meet a bank whose loop behaviour has changed.
+
+### 11.1 A looped SAMPLE clicked because its loop START was rounded to a PSX block
+
+**Measured** (`scratch/lead/lead_census.exe seam ff6 0`, which decodes the BANK's own SPU-ADPCM with the
+hardware's block semantics and compares the wrap step against the loop's own median step): of **44** looped
+articulations, **21** wrapped with a step at or above 4x the waveform's own step. The control — the
+CARTRIDGE's own BRR measured the same way (`seamsrc ff6`) — has **3 of 43**. So our transcode was
+manufacturing about seven times as many clicking loops as the source contains.
+
+**Cause.** The loop start was rounded to the nearest block (`(outLoop + 14) / 28`), which moves it by up to
++-14 output samples, while the loop END is the stream's last block and never moves. That error is the wrap
+step. **Fix:** search +-6 blocks for the candidate whose wrap step is smallest, bounded by a 25-cent budget on
+the pitch correction it moves (see [49](49-ff6-snes-akao-reference.md) §14.1 for the full rule and the table).
+**Measured after: 3 of 44**, the same rate as the cartridge's own.
+
+### 11.2 Six rows looped wrongly, because the DIRECTORY's convention was used instead of the BRR bit
+
+`scratch/lead/lead_census.exe loopflags ff6` compares the library's `hasLoop` (the extraction's reading of the
+runtime DSP directory's `loop == start` convention) with the cartridge's own **BRR END-block LOOP bit**. They
+disagree on 6 of 71 rows, and the BRR bit is the one that makes the hardware repeat:
+
+| rows | BRR end header | hardware | we did |
+|---|---|---|---|
+| 0, 1, 2, 5, 6 (resident boot streams) | `0x8B` / `0x97` = END=1 **LOOP=1** | loops; the directory sets loop == start, so it repeats the whole stream | played once |
+| 41 (`kick`) | `0x05` = END=1 **LOOP=0** | plays ONCE | **sustained it forever** |
+
+**THE RULE: the BRR bit decides WHETHER a sample loops; the library/directory decides WHERE.** A directory
+whose `loop` equals its `start` is not an instruction to ignore the LOOP bit — it says the repeat address is
+the stream start. Row 41 is the "note that never stops" shape, and it is gone.
+
+**Measured after:** the bank reports `71 articulation(s) (48 looped, 23 one-shot), 421,376 bytes` against the
+cartridge's flagged count of **48 of 71**. The five newly-looped rows are 1-2 ms near-DC streams (88 samples
+at ~500 Hz, 44 at ~1000 Hz), each led by a silent 16-frame block, so they are inaudible; row 41's removed loop
+was 6 ms of ~167 Hz buzz. The seam census therefore reads 4 of 48 looped rather than 3 of 44 — rows 0 and 2 of
+the silent streams now register a seam on a waveform whose median step is ~300.
+
+### 11.3 What this does NOT change
+
+**Nothing here touches `$FC`.** §1's mechanism, §4's measurements and §6's limitation are unaffected: a
+`$FC` gate's condition is still a bit in `dp $dd` that the game CPU writes, and the decoder still stops the
+track and says so. §7's binding requirement stands and is now MORE visible, because the bank around it is
+correct: the app must still never present `Dancing Mad` as one song with one loop.
+

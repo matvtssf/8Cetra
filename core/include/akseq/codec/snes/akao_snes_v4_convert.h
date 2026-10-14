@@ -57,6 +57,7 @@
 #include "akseq/codec/snes/akao_snes_v4.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <span>
@@ -99,16 +100,36 @@ inline constexpr double kFf6DelayTickHz = kFf6Timer0Hz;
 // absolute scale" and it is not re-litigated here.
 inline constexpr double kFf6TicksPerQuarter = 48.0;
 
-// FF6's LFO rate law, docs/50 section 2.1, at the depth the handlers actually pass:
+// FF6's LFO rate law, docs/50 section 2.1's derivation AT THE DEPTH THE HANDLERS ACTUALLY PASS:
 //
-//     increment = (rate + 1) x 256        at depth = 255
-//     f_LFO     = 0.144 x (rate + 1) Hz
+//     increment = max(4, floor( ((rate + 1) x 256) / max(depth, 1) ))   (low 2 bits cleared)
+//     f_LFO     = increment x TICK_HZ / 512
 //
-// giving 0.144 Hz at rate 0 up to 9.25 Hz at rate 63, and A LARGER RATE IS A FASTER LFO. The derivation
-// was inverted in the first draft of docs/49 - `f = 9.2166 / (rate + 1)` - because a disassembler
-// printed `dp,dp` operands in encoding order and transposed the rate and depth registers. The corrected
-// law is monotone increasing, and this constant is where that matters.
+// giving 0.144 Hz at rate 0 up to 9.25 Hz at rate 63 **when depth is 255**, and A LARGER RATE IS A FASTER
+// LFO. The derivation was inverted in the first draft of docs/49 - `f = 9.2166 / (rate + 1)` - because a
+// disassembler printed `dp,dp` operands in encoding order and transposed the rate and depth registers.
+//
+// THE DEPTH IS WHY THE SIMPLE FORM IS NOT ENOUGH. `f = 0.144 x (rate + 1)` is that law with `depth` set to
+// 255, and the corpus's depths are 12..255 with the mode in the low band, so the simple form is wrong for
+// almost every site: at rate 47 and depth 18 the coupled law gives `increment` 672 where the simple form
+// gives 12,288, an 18x error. The coupled law below is what the driver's own `$133C` computes.
+//
+// `kFf6LfoHzPerRateStep` is the DOCUMENTED simple form's slope, kept because `ff6ConvertLfoRate` (the
+// depth-255 special case) is the derivation the tests pin; the emitter uses the coupled overload.
 inline constexpr double kFf6LfoHzPerRateStep = 0.144;
+inline constexpr double kFf6LfoIncrementPerRateStep = 256.0;
+
+// FF6's TICK RATE, and the one number in this file that is a driver constant rather than a measurement:
+// `8000/(256-$27)` = 36.8664 Hz is the SPC700 timer interrupt, and the driver's per-tick dispatcher at ARAM
+// `$042E` runs from it (docs/49 section 6). The LFO's phase accumulator advances once per tick, so the
+// frequency is `increment/65536` cycles per tick over a half period, i.e. `increment x TICK_HZ / 512`.
+//
+// WHAT IS *NOT* VERIFIED: that the dispatcher really runs once per timer interrupt and not at some divisor
+// of it. MEASURED on the live `216 uh` dump the increment is 680 with a period of about 96 steps, and the
+// trace shows that voice's pitch reversing on a **~1,400-2,300 frame** half period - which puts the step
+// rate in the tens of Hz, consistent with 36.87 Hz and NOT with the 5.46 Hz an earlier autocorrelation
+// claimed. docs/50 section 2.1 already lists the combination as unmeasured; it stays listed.
+inline constexpr double kFf6LfoTickHz = kFf6Timer0Hz;
 
 // FF7's side of the same contract, from the player's own law: `kAkaoVibratoRate1Hz / code`, so a LARGER
 // FF7 code is a SLOWER LFO - the opposite direction from FF6's. Both directions are stated because a
@@ -163,8 +184,35 @@ struct Ff6LfoConversion {
 
 [[nodiscard]] Ff6LfoConversion ff6ConvertLfoRate(int rate) noexcept;
 
+// THE SAME CONVERSION WITH THE COUPLED LAW, which is what the driver actually computes. `ff6ConvertLfoRate`
+// above is the depth=255 special case kept for the tests that pin the historical derivation; this overload
+// is what the emitter uses, because every real site has a depth.
+[[nodiscard]] Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept;
+
 // Rule V-3: a delay in FF6 ticks becomes a delay in the target's ticks through SECONDS.
 [[nodiscard]] int ff6ConvertLfoDelay(int delayTicks, double targetTickHz) noexcept;
+
+// --- FF6's `$DB` tuning: an ABSOLUTE 16-BIT ADDEND ON THE PITCH REGISTER ----------------------
+//
+// Derived from the driver, not from a ladder: the handler (ARAM $174E) writes the one operand byte as the
+// LOW byte of `$F760+x`, and the pitch routine (ARAM $0554) adds `$F760`/`$F761` into the pitch register
+// with a carry-aware 16-bit `adc`. So `$DB n` adds `n/65536` OF THE REGISTER, and the interval depends on
+// the note: `cents = 1200*log2(1 + n/(65536*k))` with `k` the note's pitch-table entry over 4096.
+//
+// `ff6TuningCentsAtUnity` is that law at the table's UNITY entry (4096, B at octave 4), which is what the
+// converter uses: **0.293 cents per unit, 0.0029 semitones per unit.** Measured over the corpus, the four
+// distinct operands in use are 1, 2, 4 and 254 -- +0.03, +0.05, +0.11 and +6.70 cents -- so FF6's tuning
+// is a FINE tune and no song asks for as much as a seventh of a semitone.
+//
+// One FF6 `$DB` operand as cents at the unity pitch-register entry.
+[[nodiscard]] inline double ff6TuningCentsAtUnity(int operand) noexcept {
+  return 1200.0 * std::log2(1.0 + static_cast<double>(operand) / 65536.0);
+}
+
+// FF7's `0xD8 Tuning` resolution: `player.cpp` divides the operand by 16 to get semitones, so one unit is
+// 1/16 semitone = 6.25 cents. A converter must quantise through this, and the corpus's operands are small
+// enough that three of the four round to zero -- which is why the converter counts that as a loss.
+inline constexpr double kFf7TuningCentsPerUnit = 6.25;
 
 // --- the tempo law ---------------------------------------------------------------------------
 

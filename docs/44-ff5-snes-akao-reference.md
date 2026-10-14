@@ -3996,5 +3996,74 @@ unestablished (section 9.7). So the tight rows are the only ones that might be e
 the ownership question answered before they can be read as an octave defect. **They are not yet evidence, and
 the pins are not fixed.**
 
+### 10.8 SEQUENCE LOOPS: 91 CARTRIDGE-LOOPING TRACKS WERE EMITTED WITH NO LOOP (FIXED)
+
+The user's *"looped sequences not looping and not treated like FF4 and FF7 treat them"* is measurable per track:
+the decoder records a `loopAddress` for a track whose stream carries a backward `$FA`/`$F9` jump, and the
+converter is supposed to turn that into an FF7 loop. `scratch/ff5/ab/probe_track_loops.cpp` compares the two
+sides over all 67 snapshots:
+
+| | cartridge | emitted, before | emitted, after |
+|---|---|---|---|
+| tracks that loop | **340** | 249 | **372** |
+| songs with FEWER looping tracks than the cartridge | -- | **27 of 67** | **3 of 67** |
+| tracks closed with `0xCA LoopAgain` | -- | 0 | 294 |
+
+**[V] The cause.** Only the source's own `$F0` command emitted a `0xC8 LoopStart`. A track that loops by the
+DRIVER's means -- a backward jump, which the decoder records as `loopsForever` plus a `loopAddress` -- was
+trimmed to one pass and closed with `0xA0 End`, so it played its body once and stopped while the song looped
+around it. Every track of "Tenderness in the Air", "Reminiscence", "My Home, Sweet Home" and "The Land
+Unknown" was in that class (8 of 8 tracks each, 0 emitted loops) -- and "Tenderness in the Air" is one of the
+songs the user names.
+
+**[V] The fix, in `akao_snes_v3_convert.cpp`.** When the decoder says a track loops for ever, the converter now
+emits `0xC8 LoopStart` at the tick the cartridge returns to and closes the track with `0xCA LoopAgain` -- the
+driver's own for-ever back-edge (`akao_seq.cpp` case 0xCA, zero operands) -- instead of `End`. The pre-loop
+COMMANDS stay (they carry the state the loop runs under; section 4.1's failed attempt dropped them) and the
+pre-loop NOTES were already dropped by the existing trim.
+
+**[V] AND AN INFINITE `$F0` LOOP IS EMITTABLE, WHICH THE CODE SAID IT WAS NOT.** The `$F1` handler wrote
+`0xC9 1` for a count of 0, on the reading that "FF7's LoopUntil cannot express for ever" -- true of `0xC9`,
+false of the driver, which has `0xCA LoopAgain` for exactly that. **MEASURED: 0 of the corpus's 498 `$F0`
+commands carry a count of 0**, so that case never fires on this material; the fix is correct and inert here,
+and it is recorded so the wrong claim in the comment is not left standing.
+
+**[?] What remains.** Three songs are still short by one looping track: 106 "Fate in Haze" (8/7), 214 "The
+Prelude of Empty Skies" (8/7), 218 "The Silent Beyond" (7/6). The emitted `LoopStart` count is now HIGHER than
+the cartridge's tracked loops (372 vs 340) because a track may carry both a driver back-edge and its own nested
+`$F0`/`$F1` loop. `ctest -R 'ff5_|ff4_import'` is 9/9 on the new bytes, including the opcode-width gate.
+
+### 10.9 THE ENVELOPE WAS FF4'S NEUTRAL ONE FOR ALL 40 FF5 ARTICULATIONS (FIXED)
+
+The user: *"The ADSR is not being assigned."* True, and the Lead measured it before the fix: **40 FF5
+articulations, 1 distinct envelope** -- `attackRate 0, decayRate 15, sustainLevel 15, sustainRate 127,
+releaseRate 4, modes 1/1/4`, i.e. `ff4AdsrFields()`. `$1A80` (the table the bank module read) is EIGHT
+IDENTICAL `$FF/$E0` entries in all 68 fixtures, which is why the table that matters was missed: the envelope
+the driver actually loads is per SONG SLOT, at `$1AC0`, ten entries for slots 32..41, and
+`Ff5Song::instruments.slotAdsr` is the decoder's own read of it (its header records the measurement that ties
+it to the hardware: "slot 1 is `$FF/$E1` where the live SRCN 32-34 voices are `$FF/$E1`, slot 2 is `$FF/$EC`
+where SRCN 36 is `$FF/$EC`").
+
+**The fix uses the CONVERTER'S OWN conversion**, not a second one: the `$EA` handler in
+`akao_snes_v3_convert.cpp` already turns a slot's ADSR1/ADSR2 into FF7 fields through
+`kFf5AttackRateToFf7` / `kFf5DecayRateToFf7` / `kFf5SustainRateToFf7` (docs/46 section 5's measured tables --
+SNES AR 15 is fastest and PS1 AR 0 is, so a verbatim nibble copy INVERTS the envelope). The bank now assigns
+each articulation the envelope of the FIRST song slot that holds its sample (the same rule the tuning uses),
+and keeps FF4's modes and 0x04 release, because FF5's release is the S-DSP KOFF quick cut rather than an ADSR
+field.
+
+**[V] Measured, per articulation** (`scratch/ff5/ab/probe_adsr.exe`, which prints the song's own `$1AC0` word
+beside the fields the bank writes):
+
+| song | bank | distinct envelopes | from the song's own table | example |
+|---|---|---|---|---|
+| 0 "Ahead on our Way" | 40 articulations | **6** (was 1) | 10 | slot 41 `$FF/$F0` -> atk 0, dec 8, susL 15, **susR 54**; slot 33 `$FF/$E1` -> **susR 74**; slot 38 `$FF/$E0` -> susR 127 |
+| 6 "The Battle" | 40 articulations | **5** (was 1) | 9 | slot 34 `$FF/$EC` -> **susR 59**; slot 35/40 `$FF/$F0` -> susR 54; slot 33 `$FF/$E1` -> susR 74 |
+
+Rows the song does not load (no slot, so no envelope to read) keep the FF4 neutral default, which is why the
+count is 5-6 rather than ten; the whole-cartridge bank (no song at all) therefore still reports ONE envelope,
+by construction, and that is not the path a song plays through -- the song route is the one the user hears, and
+it is fixed. `ctest -R 'ff5_|ff4_import'` 9/9, including `ff5_bank`'s envelope check.
+
 
 

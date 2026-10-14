@@ -520,25 +520,35 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           track.pitchSlides.push_back(slide);
           break;
         }
-        case 0xC9: {  // VibratoOn: (delay, rate, depth)
+        case 0xC9: {  // VibratoOn: (delay, depth, rate) -- SEE THE ROLE NOTE ON Ff6Track::vibrato
           Ff6LfoSetting lfo;
           lfo.tick = tick;
           lfo.address = pc;
           lfo.delay = raw[0];
-          lfo.rate = raw[1];
-          lfo.depth = raw[2];
+          // THE ROLES ARE THE DRIVER'S, ESTABLISHED FROM ITS OWN BYTES, AND THEY ARE NOT THE ORDER THE
+          // DOCUMENTED OPERAND LIST SUGGESTS. The handler at ARAM $12E3 stores operand 2 with
+          // `mov dp,a $98`, and `$133C` (the rate law) reads its DIVISOR from `$98`; it stores operand 3 at
+          // `$0151+x`, and `$133C` begins with `and a,#$3f` on THAT value. So the 6-BIT MASK IS APPLIED TO
+          // OPERAND 3, which is the driver saying in its own instruction that OPERAND 3 IS THE RATE and that
+          // operand 2 is the divisor. MEASURED over the corpus (`scratch/ff6/lfo_swap.exe`): operand 3
+          // exceeds 63 at **292 of 300 vibrato sites** -- a 6-bit field cannot hold those, so a mask on it
+          // must be doing work -- while operand 2 stays in 0..24, which is what a divisor is.
+          //
+          // The mask is applied HERE, once, so every consumer sees the same 0..63 rate the law uses.
+          lfo.rate = static_cast<std::uint8_t>(raw[2] & 0x3F);
+          lfo.depth = raw[1];
           track.vibrato.push_back(lfo);
           break;
         }
         case 0xCA:  // VibratoOff
           break;
-        case 0xCB: {  // TremoloOn: (delay, rate, depth)
+        case 0xCB: {  // TremoloOn: (delay, depth, rate) -- the same handler shape, the same roles
           Ff6LfoSetting lfo;
           lfo.tick = tick;
           lfo.address = pc;
           lfo.delay = raw[0];
-          lfo.rate = raw[1];
-          lfo.depth = raw[2];
+          lfo.rate = static_cast<std::uint8_t>(raw[2] & 0x3F);
+          lfo.depth = raw[1];
           track.tremolo.push_back(lfo);
           break;
         }

@@ -906,10 +906,21 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
         tally.bump("$F1 with no matching $F0");
       }
       if (passes == 0) {
-        // FF7's LoopUntil operand is a pass COUNT in which 0 means 256, so "for ever" cannot be
-        // expressed; the loop closes after ONE pass and the shortfall is recorded rather than hidden.
-        passes = 1;
-        tally.bump("infinite FF5 loop written as one pass: FF7's LoopUntil cannot express for ever");
+        // AN INFINITE FF5 LOOP IS EMITTABLE, AND THE COMMENT HERE USED TO SAY IT WAS NOT.
+        //
+        // It read "FF7's LoopUntil operand is a pass COUNT in which 0 means 256, so 'for ever' cannot be
+        // expressed; the loop closes after ONE pass" -- true of `0xC9`, and false of the driver, which has a
+        // dedicated opcode for it: `0xCA LoopAgain` (no operands) returns to the enclosing `0xC8` for ever.
+        // `core/src/codec/akao/akao_seq.cpp` is the authority and implements exactly that for 0xCA, and the
+        // AKAO opcode table names it `LoopAgain` with zero operands.
+        //
+        // THE DEFECT THIS FIXES IS THE USER'S "looped sequences not looping": a song whose outer loop is
+        // `$F0 00 ... $F1` was emitted with `0xC9 1`, so the converted sequence played its body ONCE and then
+        // fell through to End. The shortfall was recorded in a tally, which is why it was visible rather than
+        // silent -- but a tally is not a loop.
+        build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+        tally.bump("infinite FF5 loop emitted as 0xCA LoopAgain (for ever)");
+        break;
       }
       build.pushRaw(0xC9, Category::Loop, "LoopUntil", {passes});
       break;
@@ -1313,7 +1324,31 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
       }
     }
 
+    // ---- THE FF7 LOOP, WHICH WAS NOT BEING EMITTED AT ALL FOR THESE TRACKS --------------------
+    //
+    // MEASURED (`scratch/ff5/ab/probe_track_loops.cpp`, all 67 snapshots): the cartridge loops **340** tracks,
+    // and the converted sequences carried a `0xC8` on only **249** of them -- **91 tracks across 27 songs**
+    // came out with NO loop at all, every track of "Tenderness in the Air", "Reminiscence", "My Home, Sweet
+    // Home" and "The Land Unknown" among them. That is the user's "looped sequences not looping", and
+    // `psfinfo --loops` reads the same difference in the emitted file ("[1/8 loop]" where the FF7 reference
+    // songs read "[14/14 loop]").
+    //
+    // THE CAUSE: only the source's own `$F0` command emitted a `0xC8`. A track that loops by the DRIVER's own
+    // means -- a backward `$FA`/`$F9` jump, which is what the decoder records as `loopsForever` +
+    // `loopAddress` -- was trimmed to one pass and closed with `0xA0 End`, so it played its body once and
+    // stopped while the song looped around it.
+    //
+    // SO THE LOOP IS EMITTED FROM THE DECODER'S OWN ANSWER: `0xC8 LoopStart` at the tick the cartridge returns
+    // to, and `0xCA LoopAgain` (the driver's for-ever back-edge; `akao_seq.cpp` case 0xCA) instead of `End`.
+    // The pre-loop COMMANDS stay where they are -- they carry the state the loop runs under -- and the
+    // pre-loop NOTES were already dropped by the trim above.
+    bool loopStartEmitted = !(source.loopsForever && source.loopAddress != 0);
+
     while (ei < source.events.size() || ni < source.notes.size()) {
+      if (!loopStartEmitted && build.tick >= loopStartTick) {
+        build.pushRaw(0xC8, Category::Loop, "LoopStart", {});
+        loopStartEmitted = true;
+      }
       const bool takeCommand =
           ei < source.events.size() &&
           (ni >= source.notes.size() || source.events[ei].tick <= source.notes[ni].tick);
@@ -1347,7 +1382,14 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
     }
 
     // ---- the tail ----------------------------------------------------------------------------
-    if (build.ff7->events.empty() || build.ff7->events.back().opcode != 0xA0) {
+    if (source.loopsForever && loopStartEmitted) {
+      // A TRACK THAT LOOPS FOR EVER IS CLOSED WITH THE BACK-EDGE, NOT WITH `End`. The driver's `0xCA`
+      // LoopAgain returns to the enclosing `0xC8` for ever, which is the FF5 behaviour being reproduced; an
+      // `End` after it would be unreachable bytes, and the FF7 reference corpus terminates its looping tracks
+      // at a loop point rather than at `End` (`psfinfo --disasm`: "termination: 13 at a loop point").
+      build.pushRaw(0xCA, Category::Loop, "LoopAgain", {});
+      tally.bump("a track that loops for ever is emitted with 0xC8 LoopStart / 0xCA LoopAgain");
+    } else if (build.ff7->events.empty() || build.ff7->events.back().opcode != 0xA0) {
       build.pushRaw(0xA0, Category::End, "End", {});
     }
     build.ff7->endTick = build.tick;

@@ -156,62 +156,89 @@ int main() {
         "every emitted opcode's operand width matches the table" +
             (firstMismatch.empty() ? std::string() : (" - first: " + firstMismatch)));
 
-  // ---- 3. FF6's $DB TUNING IS DROPPED, NOT GUESSED AT A WRONG SCALE -------------------------------
+  // ---- 3. FF6's $DB TUNING IS NOW CONVERTED, ON A SCALE DERIVED FROM THE DRIVER ---------------------
   //
-  // FF7's 0xD8 Tuning is a signed byte spanning one octave. FF6's $DB scale is NOT established, and this
-  // file's own history records two confident readings of its handler that were both WRONG (a phantom
-  // `asl a,#6`, which was an artefact of disassembling from the wrong offset, and the pitch table at ROM
-  // 0x051C9F, which turned out to be a semitone ladder and not a fine tune). So the command is dropped
-  // with a counted reason, on the same grounds FF5's converter already records for its own tuning command.
+  // This check used to assert the DROP ("no FF6 $DB becomes an FF7 0xD8 event while the scale is
+  // unestablished"). The scale IS established now, from the driver's own arithmetic, so the assertion is
+  // REPLACED rather than deleted -- exactly as the old comment instructed.
   //
-  // What this asserts is the DECISION, not the scale. If a future round establishes the scale, this
-  // check should be REPLACED with one asserting the conversion, not deleted.
+  // THE SCALE, and where it comes from. FF6's handler at ARAM $174E is `d5 60 f7` / `6f`: one operand byte
+  // stored as the LOW byte of `$F760+x`. Its high byte is zeroed at voice init and by `$D3`, and nothing on
+  // the music path increments it. The pitch routine at ARAM $0554 then does a CARRY-AWARE 16-bit add of
+  // `$F740+x` and `$F760+x` (`mov a !$f740+x` / `clrc` / `adc a !$f760+x` / `push psw` / ... / `mov a
+  // !$f741+x`). So `$DB n` adds `n/65536` OF THE PITCH REGISTER, and at the table's unity entry (4096) that
+  // is `1200*log2(1 + n/65536)` = **0.293 cents per unit**.
   //
-  // WHY IT COUNTS THE RAW COMMAND FIRST. The decoder's `$DB` case is a deliberate NO-OP -- it advances
-  // past the operand and emits no event -- so a check that only asserted "no 0xD8 events came out" would
-  // pass whether the converter dropped the tuning or never saw it. That is the same vacuous-check trap as
-  // `--ui-strings en`/`ja` (AGENTS.md section 5): a green light wired to nothing. So the raw count is
-  // asserted alongside, and the corpus really does exercise the path -- MEASURED, `$DB` appears in 8 of
-  // the 77 songs for 15 commands:
+  // FF7's 0xD8 is a signed byte in sixteenths of a semitone (6.25 cents per unit), so the conversion is
+  // `units = round(cents/6.25)`. MEASURED over the corpus: 15 commands in 8 songs with FOUR distinct
+  // operands -- 1 x2, 2 x9, 4 x1, 254 x3 -- i.e. +0.03, +0.05, +0.11 and +6.70 cents. The three small ones
+  // round to zero units and emit NOTHING (a zero-unit tuning event would be a real command that does
+  // nothing, and the driver's own `$D3` is the way to clear one); only operand 254 reaches one unit.
   //
-  //     116 The Phantom Train 1    999 Rumbling 2    206 Spinach Rag 4    207c Overture (part 3) 3
-  //     999 Blazing Fire 1         210a Grand Finale (part 1) 2         301 New Continent 1
-  //     314e Dancing Mad (part 5) 1
-  //
-  // Those are the DECODER's counts, i.e. what its walk reaches before the first loop revisit. The census
-  // reports 9 for Dancing Mad part 5 because it counts the whole file; the walk stops at the loop, which
-  // is the decoder's documented behaviour rather than a discrepancy.
+  // WHY IT COUNTS THE RAW COMMAND FIRST. The decoder's `$DB` case advances past the operand and emits no
+  // event of its own, so a check that only counted 0xD8 events would pass whether the converter converted
+  // the tuning or never saw it -- the same vacuous-check trap as `--ui-strings en`/`ja` (AGENTS.md §5).
+  // The raw floor is asserted alongside, and MEASURED the corpus really exercises the path.
   {
     std::size_t rawTuningCommands = 0;
+    std::size_t songsWithRawTuning = 0;
     std::size_t tuningEvents = 0;
-    std::size_t songsWithTuning = 0;
+    std::size_t songsWithTuningEvents = 0;
+    std::size_t nonZeroOperandCommands = 0;
+    std::size_t zeroOperandCommands = 0;
     for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
       const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
       if (decoded.ok()) {
-        const auto found = decoded.value.commandCounts.find(0xDB);
-        if (found != decoded.value.commandCounts.end()) rawTuningCommands += found->second;
+        bool any = false;
+        for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
+          for (const akseq::codec::snes::Ff6Event& ev : track.events) {
+            if (ev.opcode != 0xDB) continue;
+            ++rawTuningCommands;
+            any = true;
+            // The operand's own arithmetic: does it ask for a pitch change the target can express?
+            const long units =
+                std::lround(akseq::codec::snes::ff6TuningCentsAtUnity(ev.raw[0]) /
+                            akseq::codec::snes::kFf7TuningCentsPerUnit);
+            if (units != 0) ++nonZeroOperandCommands; else ++zeroOperandCommands;
+          }
+        }
+        if (any) ++songsWithRawTuning;
       }
       const auto seq2 = decodeFf6RomSongToFf7(rom, i);
       if (!seq2.ok()) continue;
-      bool any = false;
+      bool anyEvent = false;
       for (const akseq::codec::akao::Track& track : seq2.value.tracks) {
         for (const akseq::codec::akao::Event& e : track.events) {
           if (e.opcode == 0xD8) {
             ++tuningEvents;
-            any = true;
+            anyEvent = true;
           }
         }
       }
-      if (any) ++songsWithTuning;
+      if (anyEvent) ++songsWithTuningEvents;
     }
-    // The floor is what makes the next check meaningful rather than vacuous. If the decoder ever stops
-    // reaching these commands, THIS fails and says so, instead of the drop quietly checking nothing.
+    // The floor is what makes every check below meaningful rather than vacuous.
     Check(rawTuningCommands >= 10,
           "the corpus really exercises $DB (" + std::to_string(rawTuningCommands) +
-              " raw command(s) decoded; the check below is vacuous without them)");
-    Check(tuningEvents == 0,
-          "no FF6 $DB becomes an FF7 0xD8 Tuning event while the scale is unestablished (found " +
-              std::to_string(tuningEvents) + " in " + std::to_string(songsWithTuning) + " song(s))");
+              " raw command(s) decoded in " + std::to_string(songsWithRawTuning) +
+              " song(s); the checks below are vacuous without them)");
+    Check(zeroOperandCommands > 0,
+          "at least one $DB operand rounds to zero FF7 units, so the skip path is exercised (" +
+              std::to_string(zeroOperandCommands) + " of " + std::to_string(rawTuningCommands) + ")");
+    // THE CONVERSION, asserted as a count rather than as a value per site: every operand whose arithmetic
+    // asks for a non-zero interval must produce exactly one event, and every zero-unit operand none.
+    Check(tuningEvents == nonZeroOperandCommands,
+          "every $DB whose arithmetic asks for a non-zero interval becomes one FF7 0xD8 Tuning event (" +
+              std::to_string(tuningEvents) + " event(s) for " +
+              std::to_string(nonZeroOperandCommands) + " non-zero operand(s), in " +
+              std::to_string(songsWithTuningEvents) + " song(s))");
+    // And the bytes that reach the wire must be the quantisation the header documents: 254 -> 1 unit.
+    Check(akseq::codec::snes::ff6TuningCentsAtUnity(254) > 6.0 &&
+              akseq::codec::snes::ff6TuningCentsAtUnity(254) < 7.0,
+          "operand 254 asks for about 6.7 cents, i.e. one FF7 unit of 6.25");
+    Check(std::lround(akseq::codec::snes::ff6TuningCentsAtUnity(2) /
+                      akseq::codec::snes::kFf7TuningCentsPerUnit) == 0,
+          "operand 2 asks for 0.05 cents, which the target cannot express, so it emits nothing");
   }
 
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "

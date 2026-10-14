@@ -224,12 +224,28 @@ enum class Ff6TrackEnd : std::uint8_t {
 // One V4 LFO setting (`$C9` vibrato, `$CB` tremolo), exactly as the stream carries it. The rate and the
 // depth are NOT independent — depth is the divisor in the rate law — which is what Rule V-2 is about, so
 // both are carried and neither is pre-converted here.
+//
+// THE THREE FIELDS ARE IN THE ROLES THE DRIVER USES, NOT IN THE ORDER THE OPERANDS ARRIVE, and that is a
+// measured correction rather than a preference. The handler at ARAM $12E3 stores operand 2 with
+// `mov dp,a $98`, and the rate law `$133C` reads its DIVISOR from `$98`; it stores operand 3 at `$0151+x`,
+// and `$133C` begins `and a,#$3f` — so THE 6-BIT MASK IS ON OPERAND 3. Over the corpus, operand 3 exceeds
+// 63 at 292 of 300 vibrato sites: a value a 6-bit field cannot hold, so the mask must be doing work, and
+// operand 2 stays in 0..24, which is what a divisor is. Therefore:
+//
+//   * `rate`  = **operand 3, masked to 0..63 here** — the faster-is-larger parameter in the rate law;
+//   * `depth` = **operand 2** — the DIVISOR in the rate law, so a larger depth means a slower AND shallower
+//     excursion (Rule V-2);
+//   * `delay` = operand 1, an 8-bit tick count.
+//
+// The converter used to feed operand 2 into `f = 0.144 x (rate + 1)` as though it were the rate, and the
+// fingerprint of that is in its own ledger: operand 2 reaches 255 among the DEPTH values (mode 239), and
+// `1200*log2(6.25 / (0.144*256)) = -3072.5` cents is exactly the "worst rate error" the ledger reported.
 struct Ff6LfoSetting {
   std::int32_t tick = 0;
   std::uint32_t address = 0;
   std::uint8_t delay = 0;
-  std::uint8_t rate = 0;
-  std::uint8_t depth = 0;
+  std::uint8_t rate = 0;   // operand 3, ALREADY masked to $3F the way the driver masks it
+  std::uint8_t depth = 0;  // operand 2, the rate law's divisor
 };
 
 struct Ff6Track {
