@@ -1883,6 +1883,24 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
   // sample bytes. The FF4 builder has used 128 all along; this one differed for no reason.
   bank.programMap.assign(kProgramMapSize, -1);
   if (loadedSpc.has_value()) {
+    // THE DRIVER'S PER-SLOT TUNING, so a slot can be given ITS OWN pitch rather than the library row's.
+    //
+    // ---- WHY THIS EXISTS, AND WHY THE COPIES GO AT THE END ------------------------------------------
+    //
+    // `tuningUnityKey` above is keyed by LIBRARY ROW and takes the first slot that holds the sample, because
+    // an articulation is one per unique sample. But the tuning is the SONG's per-slot property: over the 68
+    // snapshots `probe_tuning_scope.py` finds 6 songs where two slots hold the same sample at different
+    // tunings, and one of them is material -- 128 "The Day Will Come" holds sample $6E6D at slot 35
+    // ($A0FC = -0.23 semitones) and at slot 38 ($B0E0 = -2.26). Whichever slot wins, the other program is two
+    // semitones out. MEASURED for the reference song, where the table is already right: all eight tracks of
+    // "The Battle" match the cartridge's own pitch registers within a few cents, so this changes nothing there
+    // and fixes the songs where the two slots disagree.
+    //
+    // THE COPY IS APPENDED, NOT INSERTED. `MainWindow::ff5BankWithNames` (ui/shell.cpp) joins the instrument
+    // names to articulations POSITIONALLY -- "the k-th articulation is the k-th wanted position" -- and it
+    // names only the first `positions.size()` entries. Appending keeps that join exact and leaves the copies
+    // unnamed, which is the only ordering that does not hand some song's instruments their neighbour's name.
+    const std::vector<snes::Ff5InstrumentSlot> slotTuning = snes::ff5InstrumentSlots(*loadedSpc);
     for (std::uint16_t slot = 0; slot < 42; ++slot) {
       const snes::Ff5ProgramSample res =
           snes::ff5ResolveProgram(*loadedSpc, static_cast<std::uint8_t>(slot));
@@ -1892,10 +1910,29 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
       const auto it = spuStartByIndex.find(static_cast<std::uint8_t>(row));
       if (it == spuStartByIndex.end()) continue;
       for (std::size_t a = 0; a < bank.articulations.size(); ++a) {
-        if (bank.articulations[a].spuStart == it->second) {
-          bank.programMap[slot] = static_cast<std::int32_t>(a);
-          break;
+        if (bank.articulations[a].spuStart != it->second) continue;
+        std::size_t chosen = a;
+        if (slot < slotTuning.size() && !slotTuning[slot].tuningIsSentinel &&
+            static_cast<std::size_t>(row) < tuningFineCents.size()) {
+          int unity = 72;
+          int fine = 0;
+          ff5Tuning(slotTuning[slot].tuning, unity, fine);
+          // THE LOOP-LENGTH CORRECTION IS PART OF THE ARTICULATION, so a copy carries it too: the difference
+          // between what this articulation holds and the tuning table's own fine tune for its row.
+          const int loopCorrected = fine + (bank.articulations[a].fineTuneCents -
+                                            tuningFineCents[static_cast<std::size_t>(row)]);
+          if (bank.articulations[a].unityKey != unity ||
+              bank.articulations[a].fineTuneCents != loopCorrected) {
+            AkaoArticulation copy = bank.articulations[a];
+            copy.unityKey = unity;
+            copy.fineTuneCents = loopCorrected;
+            bank.articulations.push_back(copy);
+            bank.articulationNames.emplace_back();
+            chosen = bank.articulations.size() - 1;
+          }
         }
+        bank.programMap[slot] = static_cast<std::int32_t>(chosen);
+        break;
       }
     }
   }
