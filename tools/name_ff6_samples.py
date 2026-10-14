@@ -4,15 +4,27 @@
 WHICH SCRIPT THIS IS ADAPTED FROM, AND WHY. Not `tools/fill_ff5_gm.py` / `tools/fill_ff7_gm.py`:
 those are batch metadata fillers. They classify from a HARDCODED table (`NAMED_GM`, `FF7_DRUM_NOTES`),
 have no audition loop, no resume, and their `--write` rewrites the whole file from that table -- which is
-exactly the opposite of what this job needs. `tools/sample_namer.py` is the right model: it plays a folder
-of audition WAVs one at a time, keeps the user in the loop, and saves after EVERY name. So this tool keeps
-sample_namer's window, playback and persistence behaviour and swaps only its storage:
+exactly the opposite of what this job needs. `tools/sample_namer.py` is the right model, and it is the
+window the FF5 bank was named in: it plays a folder of audition WAVs one at a time, keeps you in the loop,
+offers the GM patch (a keyword suggestion you can overwrite) and the drum flag, and saves after EVERY
+entry. This tool keeps that window and its behaviour, and swaps only its storage:
 
     tools/sample_namer.py                        tools/name_ff6_samples.py
     names keyed by the WAV file stem ("42")      names keyed by the row's stable `key`
-    writes <bank>/names.json                     writes FF6SNES/sample_library.json, `name` ONLY
-    also derives instruments.json with           writes NO gm_patch, NO gm_bank, NO drum note,
-    gm_patch / gm_bank / is_drum                 and leaves `tags` exactly as it found it
+    writes <bank>/names.json                     writes FF6SNES/sample_library.json
+    + <bank>/instruments.json for the            + the four metadata fields ON THE ROW, in the same
+    gm_patch / gm_bank / is_drum fields          order FF5 wrote them: gm_patch, gm_bank, is_drum,
+                                                 drum_note (FF7's kit-note column)
+
+WHAT YOU CAN FILL IN PER SAMPLE, exactly as in FF5's window and its files
+    name        the sample's name
+    gm_patch    GM program 0..127, or 128 = this project's "percussion, unspecified" marker, or -1
+    gm_bank     the GM bank (FF5 and FF7 both use 0)
+    is_drum     the "Is Drum / Percussion Hit" flag
+    drum_note   the GM percussion note (35..81) of a kit piece -- FF7's own `drum_note` column.
+                FF5 records a drum's kit note in `gm_patch` instead; FF6 keeps BOTH columns, so the
+                note can be written where you want it read from.
+A row you have not filled in stays at the neutral default (-1 / 0 / false / -1).
 
 WHY THE KEY AND NOT THE SLOT. An FF6 row's identity is `key` (`snes_srcn_NN`) -- the slot map and the
 sample bank both hang off it -- while a slot number is per song and an index is per game. The join to
@@ -32,13 +44,12 @@ USAGE
 WHAT IT REFUSES TO DO
     * It never invents a name. A sample with no cross-game content match keeps an EMPTY `name`, which is
       the correct state for your own pass, not a gap.
-    * It never writes a GM number, a bank number or a drum number, and it hides the GM/drum widgets so
-      there is nothing on screen that looks like it would.
     * It never renames `key`. Before writing anything it checks that `key == "snes_srcn_%02d" % index`
       and that every row's `wav` is the file that row points at; a manifest that fails those checks is
       left alone and reported.
-    * It refuses to write if any field OTHER than `name` differs from what was loaded (fingerprint check),
-      so a bug here cannot quietly rewrite romAddress/loop facts.
+    * It refuses to write if any field OTHER than `name`, `tags` and those four metadata columns differs
+      from what was loaded (fingerprint check), so a bug here cannot quietly rewrite romAddress/loop facts.
+    * It never writes `tags`, and it never writes a metadata field you have not committed.
 """
 
 from __future__ import annotations
@@ -69,6 +80,20 @@ FF7_AUDITION = os.path.join(REPO_ROOT, "scratch", "ff6", "samples", "ff7")
 # not carry them. The two conventions have to be reconciled before two hashes can be compared.
 SILENT_BLOCKS = (b"\x02" + b"\x00" * 8, b"\x00" * 9)
 KEY_FORMAT = "snes_srcn_%02d"
+
+# THE FOUR METADATA FIELDS, the ones FF5's namer and its instruments.json carry. They live on the
+# manifest row (this library's one per-sample table) in this order, right after `tags`, and the
+# generator emits and preserves them. Neutral default = not filled in: -1 for a patch or a note,
+# bank 0, is_drum false. Nothing here is ever guessed by a script; the window shows a keyword
+# suggestion from tools/sample_namer.py exactly as the FF5 namer does, and saves what you see.
+#
+#   gm_patch   the GM PROGRAM (0..127), or 128 = this project's "percussion, unspecified" marker,
+#              or -1 = none. FF5 puts a DRUM's kit NOTE in this column (kick = 35); FF6 can do the
+#              same, which is why the drum NOTE box below exists beside it rather than instead of it.
+#   gm_bank    the GM bank (FF5 and FF7 both use 0).
+#   is_drum    this row is a drum/percussion hit rather than a melodic instrument.
+#   drum_note  the GM PERCUSSION NOTE (35..81) for a kit piece, FF7's `drum_note` column; -1 = none.
+METADATA_FIELDS = {"gm_patch": -1, "gm_bank": 0, "is_drum": False, "drum_note": -1}
 
 
 def _load_namer():
@@ -133,12 +158,15 @@ class Manifest:
             self.rows_by_index[index] = row
         self.fingerprint = self._fingerprint()
 
-    # Everything except `name`/`tags`: if a write ever changes another field, this catches it.
+    # Everything except `name`/`tags` and the four metadata fields: if a write ever changes another
+    # field -- a romAddress, a loop fact, a sha1 -- this catches it.
     def _fingerprint(self) -> str:
         clone = copy.deepcopy(self.data)
         for row in clone.get("samples", []):
             row["name"] = ""
             row["tags"] = []
+            for field, default in METADATA_FIELDS.items():
+                row[field] = default
         return hashlib.sha1(json.dumps(clone, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
     def names(self) -> dict[int, str]:
@@ -146,6 +174,32 @@ class Manifest:
 
     def set_name(self, index: int, name: str) -> None:
         self.rows_by_index[index]["name"] = name.strip()
+
+    def metadata(self, index: int) -> dict:
+        """gm_patch / gm_bank / is_drum / drum_note, with the neutral default for anything unset."""
+        row = self.rows_by_index[index]
+        out = {}
+        for field, default in METADATA_FIELDS.items():
+            value = row.get(field, default)
+            out[field] = value if isinstance(value, type(default)) else default
+        return out
+
+    def set_metadata(self, index: int, gm_patch: int, gm_bank: int, is_drum: bool,
+                     drum_note: int) -> None:
+        """Write the four fields, in the same order the generator emits them (right after `tags`)."""
+        row = self.rows_by_index[index]
+        values = {"gm_patch": int(gm_patch), "gm_bank": int(gm_bank),
+                  "is_drum": bool(is_drum), "drum_note": int(drum_note)}
+        if not all(field in row for field in METADATA_FIELDS):
+            rebuilt = {}
+            for field, value in row.items():
+                rebuilt[field] = value
+                if field == "tags":                      # keep the file's shape stable
+                    rebuilt.update(values)
+            row.clear()
+            row.update(rebuilt)
+        else:
+            row.update(values)
 
     def serialize(self) -> str:
         """The manifest's own shape: 1-space indent, key order as loaded, one trailing newline."""
@@ -156,7 +210,8 @@ class Manifest:
 
     def save(self) -> None:
         if self._fingerprint() != self.fingerprint:
-            raise ManifestError("refusing to write %s: a field other than `name`/`tags` changed" % self.path)
+            raise ManifestError("refusing to write %s: a field other than `name`/`tags` and the four "
+                                "metadata fields changed" % self.path)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(self.serialize())
@@ -167,12 +222,12 @@ class Manifest:
 # The namer's storage: sample_namer.Sampler, pointed at the manifest.
 # --------------------------------------------------------------------------------------------------
 class Ff6Sampler(namer.Sampler):
-    """sample_namer's Sampler with the manifest as the store and no GM/bank/drum writes at all."""
+    """sample_namer's Sampler (the FF5 window's model) storing into the manifest's row per `key`."""
 
     def __init__(self, folder, names_path=None, candidates_path=None, instruments_path=None):
         self.manifest = Manifest(names_path or MANIFEST)
-        # instruments_path is pointed at a name that does not exist on purpose: even the inherited
-        # save() could then never write an instruments.json beside the FF6 bank.
+        # No instruments.json beside the FF6 bank: this tool writes the manifest, and the four
+        # metadata fields live on the manifest row. Even the inherited save() cannot write one.
         super().__init__(folder, self.manifest.path, candidates_path,
                          os.path.join(folder, "_no_instruments.json"))
 
@@ -181,7 +236,19 @@ class Ff6Sampler(namer.Sampler):
         # sample_namer fills `rows` from a manifest.tsv, which the audition folder here does not have.
         # The row facts come from the manifest instead, so the waveform draws its LOOP marker where
         # the sample really loops (spuLoop is read as BRR bytes and converted to PCM frames by the UI).
+        # The metadata the window edits comes from the rows too: a value the user has already set is
+        # authoritative, and only a row with no stored value keeps sample_namer's keyword suggestion.
+        self.gm_banks: dict[str, int] = getattr(self, "gm_banks", {})
+        self.drum_notes: dict[str, int] = getattr(self, "drum_notes", {})
         for index, row in self.manifest.rows_by_index.items():
+            key = str(index)
+            meta = self.manifest.metadata(index)
+            self.gm_banks[key] = int(meta["gm_bank"])
+            self.drum_notes[key] = int(meta["drum_note"])
+            if meta["gm_patch"] != -1:
+                self.gm_patches[key] = int(meta["gm_patch"])
+            if meta["is_drum"]:
+                self.is_drums[key] = True
             self.rows[index] = {
                 "unityKey": "--",
                 "fineCents": "--",
@@ -209,14 +276,20 @@ class Ff6Sampler(namer.Sampler):
             return out
         return namer.Sampler._read_names(path)
 
-    @staticmethod
-    def guess_gm(_name: str) -> tuple[int, bool]:
-        """FF6 gets no GM guess: the manifest has no gm field and none may be written."""
-        return -1, False
+    def metadata_of(self, position: int) -> dict:
+        return self.manifest.metadata(self.index_of_wav(self.wavs[position]))
 
-    def set_entry(self, position: int, name: str, gm_patch: int = -1, is_drum: bool = False) -> None:
-        """The window's GM/drum widgets are ignored. A name is the only thing that can be saved."""
-        self.set_name(position, name)
+    def set_entry(self, position: int, name: str, gm_patch: int = -1, gm_bank: int = 0,
+                  is_drum: bool = False, drum_note: int = -1) -> None:
+        """One commit: the name AND the four metadata fields, saved straight away."""
+        index = self.index_of_wav(self.wavs[position])
+        key = str(index)
+        self.names[key] = name.strip()
+        self.gm_patches[key] = int(gm_patch)
+        self.gm_banks[key] = int(gm_bank)
+        self.is_drums[key] = bool(is_drum)
+        self.drum_notes[key] = int(drum_note)
+        self.save()
 
     def save(self) -> None:
         for key, name in self.names.items():
@@ -224,8 +297,14 @@ class Ff6Sampler(namer.Sampler):
                 index = int(key)
             except (TypeError, ValueError):
                 continue
-            if index in self.manifest.rows_by_index:
-                self.manifest.set_name(index, name)
+            if index not in self.manifest.rows_by_index:
+                continue
+            self.manifest.set_name(index, name)
+            self.manifest.set_metadata(index,
+                                       gm_patch=self.gm_patches.get(key, -1),
+                                       gm_bank=self.gm_banks.get(key, 0),
+                                       is_drum=self.is_drums.get(key, False),
+                                       drum_note=self.drum_notes.get(key, -1))
         self.manifest.save()
 
     def first_unnamed(self) -> int:
@@ -246,7 +325,7 @@ def _walk(widget):
 
 
 class Ff6App(namer.App):
-    """sample_namer's window, trimmed to what FF6 has: a name, a loop marker, and nothing to classify."""
+    """sample_namer's FF5-style window: name, GM patch, GM bank, drum note, drum flag, loop marker."""
 
     def __init__(self, root, folder, manifest_path, candidates_path=None):
         # App.__init__ and App.open_folder both build `Sampler` from the namer module's global, so the
@@ -254,30 +333,93 @@ class Ff6App(namer.App):
         namer.Sampler = Ff6Sampler
         super().__init__(root, folder, manifest_path, candidates_path)
         self.root.title("FF6 sample namer -- FF6SNES/sample_library.json")
+        self._add_metadata_widgets()
         self._trim_ui()
+        # Size the window to what the four columns actually need. sample_namer's fixed default is too
+        # narrow once the GM Bank and Drum NOTE boxes are beside the GM patch column, and Tk then clips
+        # the right-hand panel -- measured: at 916x599 the metadata row was cut off at the window edge.
+        self.root.update_idletasks()
+        want_w = min(self.root.winfo_reqwidth(), self.root.winfo_screenwidth() - 80)
+        want_h = min(self.root.winfo_reqheight(), self.root.winfo_screenheight() - 80)
+        self.root.geometry("%dx%d" % (want_w, want_h))
         self._show(self.sampler.first_unnamed())     # resume at the first unnamed sample
 
+    def _add_metadata_widgets(self) -> None:
+        """The FF5 window has the GM patch column and the drum flag; FF6 adds the bank and the kit note.
+
+        They go beside the patch column, and they are ordinary entry boxes with a spin control, so a
+        value can be typed, arrowed, or cleared. Nothing is written until a name is committed.
+        """
+        import tkinter as tk
+        from tkinter import ttk
+        col = ttk.Frame(self.gm_combo.master.master)          # the row that holds the Name + GM columns
+        col.pack(side="left", padx=(10, 0), anchor="n")
+        ttk.Label(col, text="GM Bank", font=("Segoe UI", 10)).pack(anchor="w")
+        self.bank_spin = tk.Spinbox(col, from_=-1, to=127, width=6, font=("Segoe UI", 10))
+        self.bank_spin.pack(anchor="w", pady=(2, 0))
+        self.bank_spin.bind("<Return>", self._commit_and_next)
+        col2 = ttk.Frame(self.gm_combo.master.master)
+        col2.pack(side="left", padx=(10, 0), anchor="n")
+        ttk.Label(col2, text="Drum NOTE (kit piece)", font=("Segoe UI", 10)).pack(anchor="w")
+        self.drum_note_spin = tk.Spinbox(col2, from_=-1, to=127, width=6, font=("Segoe UI", 10))
+        self.drum_note_spin.pack(anchor="w", pady=(2, 0))
+        self.drum_note_spin.bind("<Return>", self._commit_and_next)
+
     def _trim_ui(self) -> None:
-        try:
-            self.gm_combo.master.pack_forget()       # the whole "General MIDI Patch" column
-        except Exception:
-            pass
+        # The FF6 bank has no SoundFont matcher, so the "Probables" box would only ever say so.
         for widget in _walk(self.root):
             try:
                 text = str(widget.cget("text"))
             except Exception:
                 continue
-            low = text.lower()
-            if "general midi patch" in low or "is drum" in low:
-                widget.pack_forget()
-            elif low.startswith("probables"):
+            if text.lower().startswith("probables"):
                 if self.sampler.candidates_path:
                     widget.config(text="FF7 guesses -- unverified, press A -> B")
                 else:
                     widget.pack_forget()
 
+    def _selected_bank(self) -> int:
+        try:
+            return int(self.bank_spin.get())
+        except (TypeError, ValueError):
+            return 0
+
+    def _selected_drum_note(self) -> int:
+        try:
+            return int(self.drum_note_spin.get())
+        except (TypeError, ValueError):
+            return -1
+
+    def _commit_and_next(self, _event: object = None) -> str:
+        """sample_namer's commit, extended with the bank and the kit note. Saves, then jumps on."""
+        if not self.sampler.wavs:
+            return "break"
+        self.sampler.set_entry(self.position, self.entry.get().strip(),
+                               gm_patch=self._selected_gm(),
+                               gm_bank=self._selected_bank(),
+                               is_drum=self.is_drum_var.get(),
+                               drum_note=self._selected_drum_note())
+        self._refresh_list()
+        self._show(self.sampler.next_unnamed(self.position))
+        self._refresh_header()
+        if self.autoplay.get():
+            self.play_current()
+        return "break"
+
     def _show(self, position: int) -> None:
         super()._show(position)
+        meta = self.sampler.metadata_of(position)
+        # App.__init__ calls _show(0) before this subclass has built the two extra boxes, so they are
+        # optional here and synced on the next _show, which __init__ issues after building them.
+        bank_spin = getattr(self, "bank_spin", None)
+        note_spin = getattr(self, "drum_note_spin", None)
+        if bank_spin is not None:
+            bank_spin.delete(0, "end")
+            bank_spin.insert(0, str(meta["gm_bank"]))
+        if note_spin is not None:
+            note_spin.delete(0, "end")
+            note_spin.insert(0, str(meta["drum_note"]))
+            note_spin.config(state="normal" if meta["is_drum"] else "readonly")
         row = self.sampler.row_of(position)
         if not row:
             return
@@ -525,6 +667,12 @@ def report(manifest: Manifest) -> int:
     print("  nothing is pre-named from FF7. The pair worth auditioning first is snes_srcn_32 against FF7")
     print("  'Abass' (first in BOTH probes: scratch/ff6/samples/wav/032.wav vs scratch/ff6/samples/ff7/056.wav).")
     print()
+    filled = sum(1 for i in names if manifest.metadata(i) != dict(METADATA_FIELDS))
+    flagged = sum(1 for i in names if manifest.metadata(i)["is_drum"])
+    print("METADATA: gm_patch/gm_bank/is_drum/drum_note filled in on %d of %d rows (%d marked a drum)"
+          % (filled, len(names), flagged))
+    print("  the window edits these beside the name; every commit saves all five fields at once.")
+    print()
     print("STILL TO NAME (%d): %s" % (len(empty), ", ".join(manifest.rows_by_index[i]["key"] for i in empty)))
     return 0
 
@@ -559,6 +707,8 @@ def selftest() -> int:
     blanked = copy.deepcopy(manifest.data)
     for row in blanked["samples"]:
         row["name"] = ""
+        for field, default in METADATA_FIELDS.items():
+            row[field] = default
     with tempfile.TemporaryDirectory() as tmp:
         copy_path = os.path.join(tmp, "sample_library.json")
         with open(copy_path, "w", encoding="utf-8", newline="\n") as fh:
@@ -583,13 +733,34 @@ def selftest() -> int:
               "position %d" % again.first_unnamed())
         check(Manifest(copy_path).fingerprint == manifest.fingerprint,
               "nothing but `name` changed")
-        check(not any("gm_patch" in r or "gm_bank" in r or "drum_note" in r
-                      for r in Manifest(copy_path).rows_by_index.values()),
-              "no gm/bank/drum field was added to any row")
         check(all(r.get("tags") == [] for r in Manifest(copy_path).rows_by_index.values()),
               "every row's tags is still empty")
         check(not os.path.exists(os.path.join(WAV_DIR, "_no_instruments.json")),
               "no instruments.json was written beside the WAVs")
+
+        print("\n[2b] the FF5-style metadata columns: gm_patch, gm_bank, is_drum, drum_note")
+        check(all(set(METADATA_FIELDS) <= set(r) for r in Manifest(copy_path).rows_by_index.values()),
+              "all four columns exist on every row")
+        check(Manifest(copy_path).metadata(3) == dict(METADATA_FIELDS),
+              "an untouched row still reads the neutral default",
+              str(Manifest(copy_path).metadata(3)))
+        sampler.set_entry(2, "third-name", gm_patch=35, gm_bank=1, is_drum=True, drum_note=35)
+        after = Manifest(copy_path)
+        check(after.metadata(3) == {"gm_patch": 35, "gm_bank": 1, "is_drum": True, "drum_note": 35},
+              "a commit wrote all four values on the row", str(after.metadata(3)))
+        check(after.rows_by_index[3]["name"] == "third-name", "and the name with them")
+        check(after.fingerprint == manifest.fingerprint,
+              "the four columns are the only other thing that changed")
+        reopened = Ff6Sampler(WAV_DIR, copy_path)
+        check(reopened.metadata_of(2) == {"gm_patch": 35, "gm_bank": 1, "is_drum": True,
+                                          "drum_note": 35},
+              "a re-run reads the metadata back")
+        check(reopened.gm_patches.get("3") == 35 and reopened.gm_banks.get("3") == 1
+              and reopened.is_drums.get("3") is True and reopened.drum_notes.get("3") == 35,
+              "the window's widgets are fed from those columns")
+        check(Ff6Sampler.guess_gm("kick") == (35, True),
+              "the FF5 keyword suggestion is back for the GM column",
+              str(Ff6Sampler.guess_gm("kick")))
 
         # ... and on the manifest as it actually is right now, typed names and all.
         real_path = os.path.join(tmp, "real.json")
@@ -604,6 +775,7 @@ def selftest() -> int:
 
     print("\n[3] the window builds on this manifest")
     root = tk.Tk()
+    root.withdraw()          # the check must not steal focus from a live naming session
     app = Ff6App(root, WAV_DIR, MANIFEST)
     root.update_idletasks()
     app.draw_waveform()
@@ -613,7 +785,40 @@ def selftest() -> int:
     check(app.position == app.sampler.first_unnamed(),
           "the window opened on the first unnamed sample", "position %d" % app.position)
     check(peak is not None and peak > 0.0, "the waveform drew a non-zero peak", "peak %s" % peak)
-    check(app.sampler.guess_gm("kick") == (-1, False), "no GM guess is made for a name")
+    check(hasattr(app, "bank_spin") and hasattr(app, "drum_note_spin"),
+          "the GM Bank and Drum NOTE boxes are on the window")
+    check(app.gm_combo.master.winfo_manager() == "pack" and len(app.gm_combo.cget("values")) > 100,
+          "the GM patch column is on the window, as in the FF5 namer",
+          app.gm_combo.master.winfo_manager())
+    def _label(widget):
+        try:
+            return str(widget.cget("text"))
+        except Exception:                       # a widget with no -text option
+            return ""
+
+    drum_box = [w for w in _walk(root) if "is drum" in _label(w).lower()]
+    check(bool(drum_box) and all(w.winfo_manager() == "pack" for w in drum_box),
+          "the Is Drum checkbox is on the window", "%d widget(s)" % len(drum_box))
+    meta = app.sampler.metadata_of(app.position)
+    check(app._selected_bank() == meta["gm_bank"] and app._selected_drum_note() == meta["drum_note"],
+          "the Bank and Drum NOTE boxes show the current row's values",
+          "bank %s, note %s" % (app._selected_bank(), app._selected_drum_note()))
+    edge = (app.drum_note_spin.winfo_rootx() - root.winfo_rootx()
+            + app.drum_note_spin.winfo_width())
+    if root.winfo_rootx() != 0 or edge != 0:
+        check(edge <= root.winfo_reqwidth() + 2,
+              "the rightmost metadata box is inside the window's width (nothing clipped)",
+              "box ends at %d, window needs %d" % (edge, root.winfo_reqwidth()))
+    else:
+        print("  SKIP  the box-position check needs a mapped window (this runs withdrawn so it cannot")
+        print("        steal focus from a live naming session); the geometry check below covers it")
+    geo_w = int(str(root.geometry()).split("x")[0].split("+")[0])
+    check(geo_w >= root.winfo_reqwidth() or root.winfo_reqwidth() > root.winfo_screenwidth() - 80,
+          "the window is at least as wide as its content needs, so the panel cannot be clipped",
+          "geometry %d px, content asks for %d px" % (geo_w, root.winfo_reqwidth()))
+    check(app.sampler.guess_gm("kick") == (35, True) and app.sampler.guess_gm("zzz") == (-1, False),
+          "the GM column suggests from the name exactly as the FF5 namer does",
+          "kick -> %s, unknown -> %s" % (app.sampler.guess_gm("kick"), app.sampler.guess_gm("zzz")))
     check(app.sampler.candidates_path is None or os.path.exists(app.sampler.candidates_path),
           "any candidate list it points at exists")
     print("        %d/%d named, store %s" % (app.sampler.named_count, len(app.sampler.wavs),
