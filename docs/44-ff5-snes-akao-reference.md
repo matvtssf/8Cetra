@@ -3405,14 +3405,19 @@ computes `(0x5BCC + operandLE16) & 0xFFFF`:
 Seven of seven. The earlier derivation could only say "within 11 bytes"; the live base makes it exact, and it means
 the decoder's arithmetic is not what is wrong.
 
-**THE REMAINING CONTRADICTION, STATED WITH BOTH NUMBERS.** At frame 3789 the driver's slot-0 pointer went
-`$1CD0 -> $1C58`, and `$1CD0` is exactly the site of track 0's recorded backjump whose law-and-live-base answer is
-`$1C4A` -- 14 bytes earlier. Both are valid instruction boundaries in our decode, and there is only ONE `$FA`/`$F9`
-in track 0's stream, so the driver did not take a different instruction. Either the driver's destination carries
-something beyond `base + operand` (a per-track offset, or a loop-level-dependent adjustment), or the byte pair the
-decoder reads at `$1CD0` is not the pair the driver consumes there. Deciding that needs the driver's own operand
-read, i.e. a watch on the instruction pointer at `$1CD0` -- the next measurement, and the only thing now standing
-between this round's evidence and the order fix.
+**TWO RECONCILIATIONS WERE TRIED AND BOTH ARE BOUNDED, NOT SETTLED.** First: the driver may have jumped to
+`$1C4A` and then run forward through commands to `$1C58` before the next timed event, which would make the sampled
+value a mid-tick position rather than a destination -- that fits the frame-3789 step (`$1C4A + 14`). It CANNOT
+explain the frame-4097 destinations, because slot 0's is `$1C2B`, which is 31 bytes BEFORE our law's `$1C4A`: no
+forward command run reaches it. Second: they might be the track-local loop family the decoder expands instead of
+recording, `$C8 LoopStart`/`$C9 LoopUntil` -- but `probe_track_events.exe` finds **no `$C8`/`$C9` event at all** in
+any of the eight tracks of this song. So at least one backward jump exists that the decoder does not record as a
+backjump, at a site the current probe does not print, and the instrument that would settle it directly -- a watch
+on the driver's instruction pointer at `$1CD0` -- is exactly what the Mesen MCP does NOT offer (no trace, no
+breakpoints, no stepping; four commands only). That is the boundary this round reached: the law is verified, one
+destination pair is not, and the honest next step is either a pointer-level watch from inside the emulator's own
+tooling or a wider probe over the driver's jump opcodes.
+
 
 
 
