@@ -867,6 +867,39 @@ struct LoopStartChoice {
     const double shift = budgetEnforced ? loopCentsForBlock(b, periodOut, resampled.size()) -
                                               referenceCents
                                         : 0.0;
+    // A CANDIDATE TABLE, PRINTED RATHER THAN INFERRED. `rejected` means the BUDGET refused the best candidate,
+    // not that no candidate was better, and the two readings lead to different fixes: a candidate with a small
+    // wrap step refused only by the 25-cent budget is the tier-2 family, while a candidate set where every step
+    // is large is an endpoint mismatch no start can fix. `AKSEQ_LOOPSEAM_TRACE=1` prints every candidate
+    // considered (block, the wrap step it would give, its pitch cost, and whether the budget skipped it), which
+    // is the table that decides it. An env var because this is a diagnostic, not a behaviour.
+    //
+    // MEASURED WITH IT, for FF5's three short-loop rows (the census's "rejected" rows): the BEST wrap step any
+    // candidate offers is 3,992 counts for one row and 15,123 / 23,128 for the other two, with most candidates
+    // between 23,000 and 39,000. **So the GEOMETRY refused these rows, not the budget**: a start that would
+    // bring the wrap near zero does not exist in their candidate sets, which is what an endpoint mismatch inside
+    // the body looks like -- a body full of near-full-scale jumps gives a large step at every ~16-frame block
+    // boundary, so there is no smooth start to find, and admitting a 60-cent candidate would detune the row
+    // without removing the click.
+    // MSVC deprecates `std::getenv` (C4996) and this tree is zero-warning, so the environment is read through
+    // the platform's own call. A tiny local helper rather than a project-wide one because this is the only
+    // site that needs it.
+# if defined(_MSC_VER)
+    char* traceEnv = nullptr;
+    std::size_t traceEnvLen = 0;
+    const bool traceSeam = _dupenv_s(&traceEnv, &traceEnvLen, "AKSEQ_LOOPSEAM_TRACE") == 0 && traceEnv != nullptr;
+    std::free(traceEnv);
+# else
+    const bool traceSeam = std::getenv("AKSEQ_LOOPSEAM_TRACE") != nullptr;
+# endif
+    if (traceSeam) {
+      const std::int64_t traceStep =
+          std::abs(static_cast<std::int64_t>(resampled[b * kBlock]) - static_cast<std::int64_t>(last));
+      std::fprintf(stderr, "    [cand] block %3zu of %3zu  wrapStep %7lld  shift %+8.2f cents%s%s\n", b,
+                   totalBlocks, static_cast<long long>(traceStep), shift,
+                   (budgetEnforced && std::fabs(shift) > kLoopStartMaxCentsShift) ? "  BUDGET-SKIPPED" : "",
+                   (b == idealBlock) ? "  <- ideal (nearest block)" : "");
+    }
     if (budgetEnforced && std::fabs(shift) > kLoopStartMaxCentsShift) continue;
     const std::int64_t step =
         std::abs(static_cast<std::int64_t>(resampled[b * kBlock]) - static_cast<std::int64_t>(last));
