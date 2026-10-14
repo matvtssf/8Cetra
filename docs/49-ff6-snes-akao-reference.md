@@ -2197,6 +2197,35 @@ plays with.** The candidates, in order of how cheaply they separate:
 across several snapshots**, and checking whether a snapshot exists whose directory matches the instruments the
 user's list shows (strings on 1-4) rather than trombone on 4.
 
+### 14.5al THE ORACLE TEST ANSWERS THE BLOCKER: NO SNAPSHOT MOMENT MATCHES, AND OUR SONG-6 SNAPSHOT IS UNREPRESENTATIVE
+
+**The oracle.** The user states that `107 Edgar and Sabin`'s tracks 1-4 are STRINGS. That is a scoring rule, and it
+was applied to **every one of the 166 snapshots**: read `$1B00`, walk each slot's BRR to its END block, sha1 the
+range and match it to a library row by content.
+
+```
+snapshots where slots 32, 33 AND 37 are all strings : 0 of 166
+what the snapshots actually hold:
+  slot 32 : strings 45, organl 14, flute 14, trumpet 12, piano 10, horn 10
+  slot 33 : trumpet 26, strings 24, flute 16, (absent) 16, bassstr 13
+  slot 37 : (absent) 50, timpani 30, dbass2 10, ohh 10, horn 7
+```
+**THREE FINDINGS, ALL DECISIVE.**
+1. **NO snapshot moment reproduces the user's list.** So the answer to "which snapshot is the song's own" is
+   **none of them** — the per-song directory is not a usable oracle for this song, exactly the risk §14.5ae
+   raised when the `$1A80` union came out at 23 against a live 103.
+2. **OUR SONG-6 SNAPSHOT IS UNREPRESENTATIVE.** It holds `slot 32 = trumpet`, where **`strings` is the single
+   most common value across the other snapshots (45 of 166)**. So the moment we captured is not the moment the
+   song plays, which is the mechanism §14.5ak predicted from the name-versus-audio disagreement.
+3. **`slot 37` is NEVER strings in ANY snapshot** (absent 50, timpani 30, ...). Our model resolves track 4 to
+   program 37, so if track 4 really is strings, **the track->program assignment is ALSO suspect** — not only the
+   slot->sample map. That is a second, separate question which the oracle now makes askable.
+
+**SO THE SOURCE MUST BE THE ROM'S OWN PER-SONG SET**, which the game CPU has to load into ARAM before a song
+plays and which therefore exists as cartridge data. That search is the next action; a snapshot can no longer be
+the authority for this, and no snapshot-derived table should be baked until the ROM's per-song set has been
+looked for and either found or ruled out.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

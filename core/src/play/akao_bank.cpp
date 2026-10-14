@@ -2032,6 +2032,11 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
   std::size_t excludedNoResample = 0;
   std::size_t excludedNoBlocks = 0;
   std::size_t seamRejected = 0;  // looped rows whose seam-optimal start the tuning budget refused
+// WHICH ROWS THOSE ARE, named rather than counted. The count alone ("4 looped rows kept the old loop start")
+// tells a reader that four instruments still wrap on a discontinuous waveform but not WHICH, so the user cannot
+// listen to them and a future session cannot reproduce the click. The indices are the library row indices, the
+// same numbering the census prints.
+std::vector<int> seamRejectedRows;
   std::size_t seamAcceptedOverBudget = 0;  // rows TIER 2 moved, paying up to 60 cents to remove a click
 
   for (const std::uint8_t rowByte : order) {
@@ -2197,7 +2202,12 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
       // not the one the budget's reference was measured at, and `loopErrorCents` is the number the articulation
       // carries, so it has to describe the loop that was actually encoded.
       loopErrorCents = loopCentsForBlock(loopBlock, periodOut, resampled.size());
-      if (startChoice.rejected) ++seamRejected;
+      if (startChoice.rejected) {
+        ++seamRejected;
+        // `i` IS the library row index (see the `order` loop above), so this is the row the census counts and
+        // the row a listener can be pointed at.
+        seamRejectedRows.push_back(static_cast<int>(i));
+      }
       if (startChoice.overBudget) ++seamAcceptedOverBudget;
     }
 
@@ -2351,7 +2361,7 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
   // bank with no explanation is the failure mode this line exists to prevent.
   const std::size_t excluded = excludedNoData + excludedOutOfRange + excludedNotWholeBlocks +
                                excludedTooShort + excludedNoResample + excludedNoBlocks;
-  char counts[560];
+  char counts[768];
   std::snprintf(counts, sizeof(counts),
                 "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot) from the WHOLE %zu-row library -- "
                 "%zu of them the song's own rows first, %zu excluded (no data %zu, past the ROM end %zu, not "
@@ -2368,6 +2378,21 @@ const std::array<std::uint8_t, 8> ff5DefaultEnvelope =
                 static_cast<int>(chip::spu::kSpuNativeRate), seamRejected,
                 static_cast<int>(kLoopStartMaxCentsShift), seamAcceptedOverBudget,
                 static_cast<int>(kLoopStartOverBudgetCents));
+    // WHICH ROWS, by library index, so a user can be pointed at them and a later session can reproduce the
+    // click by listening to those instruments specifically. Sorted because `order` puts the song's own rows
+    // first, so the list would otherwise read in a song-dependent order.
+    {
+      std::vector<int> rows = seamRejectedRows;
+      std::sort(rows.begin(), rows.end());
+      std::size_t used = std::strlen(counts);
+      std::snprintf(counts + used, sizeof(counts) - used,
+                    "; the row(s) whose loop start the budget refused:");
+      for (int row : rows) {
+        used = std::strlen(counts);
+        if (used + 6 >= sizeof(counts)) break;
+        std::snprintf(counts + used, sizeof(counts) - used, " %d", row);
+      }
+    }
   if (detail != nullptr) *detail = counts;
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
