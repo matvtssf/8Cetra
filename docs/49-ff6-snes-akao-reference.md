@@ -2133,6 +2133,70 @@ the driver keeps a track record with the instrument at that offset). The cheapes
 **measurement rather than more reading**: poll candidate per-track cells while a song issues `$DC` changes and
 take the byte that tracks the operand. That is the next step, and it needs the emulator.
 
+### 14.5aj THE LOOP FLAG FIXED — THE LIBRARY'S PER-ROW FLAG NOW DECIDES, 48 -> 44 LOOPING, 6 -> 0 DISAGREEMENTS
+
+**The defect.** §14.5 made the BRR END|LOOP bit the authority for WHETHER a row loops. MEASURED against the
+cartridge's own directory, that disagreed on **6 of the 71 rows**:
+
+```
+sfx1, sfx2, sfx3, sfx6, sfx7 : we LOOPED them; the library says they play ONCE
+                               (their lengths came out 41x-61x their row's resampled size, because the
+                                loop-extension repeated a one-shot)
+kick                         : we played it ONCE; the library says it LOOPS
+```
+A one-shot we loop repeats a non-looping waveform and **clicks on every wrap** — the user's standing "sample
+looping clicking" report — and the 41-61x inflation was the same wrong flag showing up in the length table
+rather than a second defect. The five rows are resident samples whose directory entry has `loop == start`, and
+the library's documented convention is **`loop == start` means NO LOOP**; our derived `spuLoop > spuStart` test
+cannot see that because the loop-extension hands them a non-zero offset.
+
+**The fix** (`akao_bank.cpp`, the FF6 builder): `isLooped = (s.hasLoop != 0)` — the library's explicit per-row
+fact — with the loop point taken from `s.loopOffset`. The BRR bit is still READ and every disagreement is
+still COUNTED and named in the bank summary, so the reversal of §14.5 stays visible rather than silent.
+
+**MEASURED BEFORE/AFTER:**
+```
+                        before   after   library
+rows we loop              48       44      44
+rows disagreeing           6        0       0
+rows >1.3x their length   34       30       -
+bank.samples bytes    421376   413504       -
+```
+**THE GATE** (`tests/ff6_opcode_widths.cpp` section 14, check count 52 -> 55): for all 71 rows our loop
+decision must equal `kFf6LibrarySamples[a].hasLoop`. VERIFIED NON-VACUOUS by restoring the old derivation:
+`FAIL our loop decision matches the library's own per-row flag on every row (6 disagreement(s): sfx1(we loop),
+sfx2(we loop), sfx3(we loop), sfx6(we loop), sfx7(we loop), kick(we play once))`.
+
+### 14.5ak THE SLOT MAP IS FAITHFUL TO THE SNAPSHOT — SO THE SNAPSHOT'S OWN DIRECTORY IS THE QUESTIONABLE LINK
+
+**The test the wrong-sample defect needed**: read the song's own snapshot `$1B00` directory, walk each slot's BRR
+to its END-flagged block, sha1 that byte range, and match it against the library's content hashes — giving the
+slot -> sample map **from the snapshot itself** rather than from our generated table.
+
+**RESULT: the generated map agrees with the snapshot's own directory on EVERY slot — 0 disagreements.** And the
+mapping it confirms for `107 Edgar and Sabin` is:
+
+```
+slot 32 -> trumpet     slot 35 -> crash
+slot 33 -> strings     slot 36 -> timpani
+slot 34 -> horn        slot 37 -> trombone
+```
+So our `programMap` for this song is **faithful to the snapshot**, and by content hash the samples are the right
+library rows. **The slot map is NOT the wrong-sample defect.**
+
+**AND THAT MOVES THE QUESTION ONE LINK FURTHER BACK, WHICH IS THE FINDING.** The user's track list shows
+**strings on tracks 1-4**, and the user reports track 4's audio as CORRECT (strings) — while this song's own
+snapshot says **slot 37 = trombone**, which is what our model resolves for track 4. **A name source and an audio
+source that both disagree with the snapshot's directory means the snapshot's directory is not the state the song
+plays with.** The candidates, in order of how cheaply they separate:
+1. **the snapshot was captured at a different moment than the song** (the directory is runtime state, patched per
+   use, so a snapshot taken before/after a song change holds another song's assignment);
+2. the song loads its set AFTER the snapshot point, so the directory we read is the previous song's.
+
+**The decisive next test** is therefore not another map comparison — it is **comparing the SAME song's directory
+across several snapshots**, and checking whether a snapshot exists whose directory matches the instruments the
+user's list shows (strings on 1-4) rather than trombone on 4.
+
 ### 14.6 What is still open
 
 | # | question | what would close it |

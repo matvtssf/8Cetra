@@ -47,6 +47,9 @@
 #include "akseq/codec/snes/akao_snes_v4_convert.h"
 #include "akseq/codec/snes/akao_snes_v4_rom.h"
 #include "akseq/codec/snes/ff6_rom_songs_generated.h"
+// The per-row loop flag this gate compares our bank against.
+#include "akseq/codec/snes/ff6_sample_library_generated.h"
+#include "akseq/play/akao_bank.h"
 
 namespace {
 
@@ -724,6 +727,53 @@ int main() {
     Check(spread >= 1,
           "the note-dependence IS real for that operand (254: " + std::to_string(spread) +
               " target unit(s) of spread across an octave), so this is a bounded loss, not no loss");
+  }
+
+  // ---- 14. EVERY ROW'S LOOP DECISION MUST MATCH THE LIBRARY'S OWN FLAG -----------------------------
+  //
+  // THE DEFECT THIS PINS. §14.5 made the BRR END|LOOP bit the authority for WHETHER a row loops. MEASURED,
+  // that disagreed with the cartridge's own directory on **6 of the 71 rows**:
+  //
+  //     sfx1 sfx2 sfx3 sfx6 sfx7 : we LOOPED them, the library says they play ONCE
+  //                                (their length came out 41x-61x their row's resampled size, because the
+  //                                 loop-extension repeated a one-shot)
+  //     kick                     : we played it ONCE, the library says it LOOPS
+  //
+  // A one-shot we loop repeats a non-looping waveform and CLICKS on every wrap -- the user's standing
+  // "sample looping clicking" report. The library's flag is the explicit per-row fact; the derived
+  // `spuLoop > spuStart` test cannot see it, and neither could the BRR bit.
+  //
+  // THE ANCHOR IS ZERO DISAGREEMENTS, and it was SIX before the fix. The articulation order IS the library
+  // order (names are pushed in the same branch as the articulations), so row `a` is articulation `a`.
+  {
+    const auto bank = akseq::play::akaoSnesBankForImport(
+        "ff6", rom, {}, akseq::codec::snes::kFf6RomSongs[0].title, nullptr);
+    Check(bank != nullptr, "the FF6 bank still builds, so the loop-flag check is not vacuous");
+    if (bank) {
+      std::size_t compared = 0;
+      std::size_t disagreements = 0;
+      std::string firstFew;
+      const std::size_t rows = std::min(bank->articulations.size(),
+                                        akseq::codec::snes::kFf6LibrarySampleCount);
+      for (std::size_t a = 0; a < rows; ++a) {
+        const bool oursLoops = bank->articulations[a].spuLoop > bank->articulations[a].spuStart;
+        const bool libraryLoops = akseq::codec::snes::kFf6LibrarySamples[a].hasLoop != 0;
+        ++compared;
+        if (oursLoops == libraryLoops) continue;
+        ++disagreements;
+        if (disagreements <= 6) {
+          if (!firstFew.empty()) firstFew += ", ";
+          firstFew += bank->articulationNames[a] + (oursLoops ? "(we loop)" : "(we play once)");
+        }
+      }
+      Check(compared >= 71,
+            "all 71 library rows were compared (" + std::to_string(compared) + " compared)");
+      Check(disagreements == 0,
+            "our loop decision matches the library's own per-row flag on every row (" +
+                std::to_string(disagreements) + " disagreement(s)" +
+                (firstFew.empty() ? "" : ": " + firstFew) +
+                "); the pre-fix figure was SIX, so a return to the BRR bit fails here");
+    }
   }
 
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "

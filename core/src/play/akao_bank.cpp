@@ -2515,26 +2515,44 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     // `loop` equals its `start` means, and it is the only loop address the driver ever loaded for those
     // rows. Every disagreement is COUNTED so it stays visible.
     const bool brrLoops = brr.looped;
-    bool isLooped = brrLoops;
+    // ================================================================================================
+    // THE LIBRARY'S OWN PER-ROW LOOP FLAG DECIDES, NOT THE BRR BIT — A REVERSAL, WITH THE NUMBERS
+    // ================================================================================================
+    //
+    // §14.5 made the BRR END|LOOP bit the authority ("the hardware's"). MEASURED, that choice disagrees with
+    // the cartridge's own directory on **6 of the 71 rows**, and the disagreement is not harmless:
+    //
+    //     sfx1, sfx2, sfx3, sfx6, sfx7 : we LOOPED them; the library says they play ONCE
+    //                                    (their length came out 41x-61x their row's resampled size, because
+    //                                     the loop-extension repeated a one-shot)
+    //     kick                         : we played it ONCE; the library says it LOOPS
+    //
+    // A one-shot that we loop repeats a non-looping waveform, which CLICKS on every wrap — the user's
+    // standing "sample looping clicking" report — and the 41-61x inflation is the same wrong flag showing up
+    // in the length table rather than a second defect. The five rows are resident samples whose directory
+    // entry has `loop == start`: the library's documented convention is **`loop == start` means NO LOOP**
+    // (`loopConvention` in `FF6SNES/sample_library.json`), which our derived `spuLoop > spuStart` test cannot
+    // see because the loop-extension hands them a non-zero offset.
+    //
+    // SO THE LIBRARY FLAG WINS: it is the explicit per-row fact, and the BRR bit was a derived guess at it.
+    // Every disagreement is still COUNTED and named, so the reversal stays visible.
+    bool isLooped = (s.hasLoop != 0);
     std::size_t sourceLoop = source.size();
-    if (brrLoops) {
-      std::size_t loopBlock = (s.hasLoop != 0) ? (s.loopOffset / 9u) : 0u;
+    if (isLooped) {
+      std::size_t loopBlock = s.loopOffset / 9u;
       const std::size_t blocks = source.size() / 16u;
       if (loopBlock >= blocks) loopBlock = 0;
       sourceLoop = loopBlock * 16u;
     }
-    if (brrLoops != (s.hasLoop != 0)) {
+    if (brrLoops != isLooped) {
       ++loopFlagDisagreements;
       if (detail != nullptr && loopFlagDisagreements == 1) {
         *detail += std::string(detail->empty() ? "" : "; ") +
                    "FF6 bank: the library's hasLoop and the BRR END|LOOP flag DISAGREE on this row (" +
                    (brrLoops ? "the BRR loops" : "the BRR does not loop") +
-                   ", the library says the opposite); the BRR bit is the hardware's and is what was used";
+                   ", the library says the opposite); the LIBRARY's own per-row flag is used, because a "
+                   "one-shot looped by mistake clicks on every wrap";
       }
-    }
-    if (brrLoops || s.hasLoop != 0) {
-      // A row the library called a loop but the BRR plays once still has its `loopOffset` recorded; it is
-      // simply not used, which `isLooped` false already expresses.
     }
 
     std::size_t loopRepeats = 1;
