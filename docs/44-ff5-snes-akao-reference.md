@@ -3388,14 +3388,32 @@ larger structure), or the frame-4097 event is a different kind of jump than the 
 would reload the dump's ARAM and re-enter at the snapshot's own pointers, which are the table starts
 `$1C27 $1CDD $1D95 $1E4C $1F07 $1FFE $20C6 $20EE` -- and the observed destinations are none of those.
 
-**THE INSTRUCTION SEGMENTATION IS NOT THE PROBLEM, WHICH IS WORTH HAVING CHECKED.** Seven of those eight restart
-addresses are neither the decoder's command addresses nor obviously aligned, so they were checked against the
-UNION of the decoder's commands and notes (`Ff5Song`'s 285 command addresses plus its 753 note addresses): **all
-eight land on an instruction boundary of our decode** -- `$1C2B $1CCF $1D19 $1DBF $1DEF $1E01 $1E58` on note
-bytes and `$1C81` on a command. So the width table and the stream walk agree with the driver at every one of those
-points, and the remaining disagreement is not segmentation: it is WHICH backward jump each track loops at. The
-driver loops some tracks at a short phrase (the frame-3789 event, -90 to -218 bytes) and all of them at the
-frame-4097 event, while our decoder records one backward jump per track and calls that the loop.
+**THE RESOLUTION LAW IS VERIFIED AGAINST THE LIVE BASE -- Q-17's base for this song is `$5BCC`, exactly.**
+`probe_jump_law.py` takes the seven recorded backjumps with their raw operand bytes and the base measured live, and
+computes `(0x5BCC + operandLE16) & 0xFFFF`:
+
+| track | loopAddress | jump | operand | base + operand |
+|---|---|---|---|---|
+| 0 | `$1C4A` | `$1CD0` | `$C07E` | `$1C4A` MATCH |
+| 1 | `$1D06` | `$1D87` | `$C13A` | `$1D06` MATCH |
+| 2 | `$1DC9` | `$1E3E` | `$C1FD` | `$1DC9` MATCH |
+| 3 | `$1E86` | `$1EF9` | `$C2BA` | `$1E86` MATCH |
+| 4 | `$1F19` | `$1FF6` | `$C34D` | `$1F19` MATCH |
+| 5 | `$2014` | `$20BB` | `$C448` | `$2014` MATCH |
+| 6 | `$20CB` | `$20E4` | `$C4FF` | `$20CB` MATCH |
+
+Seven of seven. The earlier derivation could only say "within 11 bytes"; the live base makes it exact, and it means
+the decoder's arithmetic is not what is wrong.
+
+**THE REMAINING CONTRADICTION, STATED WITH BOTH NUMBERS.** At frame 3789 the driver's slot-0 pointer went
+`$1CD0 -> $1C58`, and `$1CD0` is exactly the site of track 0's recorded backjump whose law-and-live-base answer is
+`$1C4A` -- 14 bytes earlier. Both are valid instruction boundaries in our decode, and there is only ONE `$FA`/`$F9`
+in track 0's stream, so the driver did not take a different instruction. Either the driver's destination carries
+something beyond `base + operand` (a per-track offset, or a loop-level-dependent adjustment), or the byte pair the
+decoder reads at `$1CD0` is not the pair the driver consumes there. Deciding that needs the driver's own operand
+read, i.e. a watch on the instruction pointer at `$1CD0` -- the next measurement, and the only thing now standing
+between this round's evidence and the order fix.
+
 
 
 
