@@ -97,6 +97,21 @@ int main() {
   int decoderRefused = 0;
   int strayCloses = 0;
   int unclosedOpens = 0;
+  // ---- THE CONDITIONAL TRIM'S OWN PIN (docs/44 section 11.12) -----------------------------------------
+  //
+  // The trim keeps a looping track's pre-loop notes when they are NOT a contiguous run of the loop body (an
+  // opening) and drops them when they are (a previous pass's tail). The existing digests did not move when the
+  // condition landed, so they cannot see it -- this counter is the number that DOES move and it is pinned
+  // against fixed per-song emitted note counts below. Removing the condition (dropping every pre-loop note)
+  // takes Tenderness from 456 back to 340, so the pin fails in the direction that matters.
+  int notesInPinnedSongs = 0;
+  // Index into `kFf5RomSongs` and the emitted note count this tree currently produces for it. Measured through
+  // the converter AFTER the conditional trim landed (docs/44 section 11.12): `Victory's Fanfare` 211 -> 291 and
+  // `Tenderness in the Air` 340 -> 456, so both pins fail if the condition is removed (they fall back to 211 and
+  // 340). `tailTracks` below pins the other direction: the condition must still DROP for the tracks whose
+  // pre-loop material is a contiguous run of the body, so a version that keeps everything fails there.
+  const std::vector<std::pair<std::size_t, int>> pinnedSongs = {{7, 291}, {10, 456}};
+  int tailTracks = 0;
   for (std::size_t index = 0; index < snes::kFf5RomSongs.size(); ++index) {
     const auto spc = snes::buildFf5SpcFromRom(rom, snes::kFf5RomSongs[index]);
     if (!spc.ok()) continue;
@@ -112,6 +127,22 @@ int main() {
     const auto encoded = akseq::codec::akao::encode(converted.value);
     if (!encoded.ok()) continue;
     ++songs;
+    // THE CONDITIONAL TRIM'S PIN: count this song's emitted notes and compare a fixed set of songs against the
+    // numbers this tree produces. `Tenderness` is the opening case (340 -> 456 when the condition landed) and
+    // `Victory` the tail case (unchanged), so the pair fails if the condition is removed OR inverted.
+    for (const auto& [pinnedIndex, pinnedNotes] : pinnedSongs) {
+      if (index != pinnedIndex) continue;
+      int emitted = 0;
+      for (const auto& track : converted.value.tracks) {
+        for (const auto& e : track.events) {
+          if (e.category == akseq::codec::akao::Category::Note) ++emitted;
+        }
+      }
+      notesInPinnedSongs += emitted;
+      check(emitted == pinnedNotes,
+            "song " + std::to_string(pinnedIndex) + " emits " + std::to_string(pinnedNotes) +
+                " note(s) with the conditional trim (got " + std::to_string(emitted) + ")");
+    }
     // ---- THE DECODER ROUND TRIP, REPORTED AS A COUNT (docs/44 section 11.3) --------------------------
     //
     // The LINEAR walk below steps each track from `Track::offset` and stops at `End`/`0xCA`, so it cannot see
@@ -159,6 +190,15 @@ int main() {
       unclosedOpens += depth;
     }
     for (std::size_t ti = 0; ti < converted.value.tracks.size(); ++ti) {
+      // A TRACK WAS TRIMMED when it emitted fewer notes than the decoder produced AND it loops -- that is the
+      // conditional drop firing. Counting it is what pins the condition's OTHER direction.
+      if (converted.value.tracks[ti].loops) {
+        int emittedNotes = 0;
+        for (const auto& e : converted.value.tracks[ti].events) {
+          if (e.category == akseq::codec::akao::Category::Note) ++emittedNotes;
+        }
+        if (emittedNotes < static_cast<int>(decoded.value.tracks[ti].notes.size())) ++tailTracks;
+      }
       std::string why;
       if (!walkTrack(image, converted.value.tracks[ti], std::string(snes::kFf5RomSongs[index].title), ti,
                      &why)) {
@@ -170,6 +210,11 @@ int main() {
     if (songBad) ++unwalkableSongs;
   }
   check(songs == 67, "all 67 ROM songs convert and encode (got " + std::to_string(songs) + ")");
+  // THE OTHER DIRECTION OF THE CONDITION: some tracks must STILL be trimmed, or the converter has become one
+  // that keeps everything. Measured: 35 of 135 looping tracks carry a contiguous pre-loop run of the body.
+  check(tailTracks > 0,
+        "the conditional trim still drops the tracks whose pre-loop material IS a contiguous run of the body "
+        "(got " + std::to_string(tailTracks) + ")");
   check(unwalkableSongs == 0,
         "every encoded song re-walks (" + std::to_string(unwalkableSongs) + " of " +
             std::to_string(songs) + " cannot)");

@@ -65,6 +65,42 @@ Result<T> ok(T value) {
 constexpr std::array<std::uint8_t, 15> kFf5NoteLengthsDocumented{
     0xC0, 0x90, 0x60, 0x40, 0x48, 0x30, 0x20, 0x24, 0x18, 0x10, 0x0C, 0x08, 0x06, 0x04, 0x03};
 
+// ---- IS THIS TRACK'S PRE-LOOP MATERIAL THE TAIL OF A PASS, OR THE SONG'S OPENING? ----------------
+//
+// The trim below drops a looping track's notes before its loop point. That is right when those notes are the
+// tail of a pass the snapshot caught mid-way, and WRONG when they are the song's opening -- which is the user's
+// "Tenderness in the Air is missing its intro".
+//
+// THE TEST, measured rather than assumed (`scratch/ff5/ab/probe_intro_content.cpp`, all 67 snapshots, 135
+// looping tracks with pre-loop notes): take the pre-loop sequence as (key, duration) pairs and ask whether it
+// appears as a CONTIGUOUS RUN of the loop body's own sequence. A tail of the same material must appear there;
+// material the song otherwise never plays cannot. Result: 100 tracks / 2,397 notes do NOT appear (openings,
+// including `Ahead on our Way` tracks 0/2/4/6, `The Battle` 0/1/2/3/5 and `Tenderness in the Air` 0/2), and 35
+// tracks / 286 notes DO (tails). Restricted to substantial pre-loops (>= 8 notes, where a match cannot be
+// coincidence) it is 10 tails against **54 openings**.
+//
+// THE THRESHOLD AND ITS JUSTIFICATION. The full pre-loop must match, and it must be at least
+// `kFf5TailMatchMinNotes` notes long. Below that, a match cannot be distinguished from coincidence -- and the
+// two failure modes are not symmetric: calling an OPENING a tail deletes music the user hears as missing notes,
+// while calling a TAIL an opening replays a few notes before the loop. So the default for a short or ambiguous
+// pre-loop is KEEP (the harmless direction), and only a substantial contiguous match drops.
+inline constexpr std::size_t kFf5TailMatchMinNotes = 8;
+
+bool ff5PreLoopIsPassTail(std::span<const Ff5Note> preLoop, std::span<const Ff5Note> body) noexcept {
+  if (preLoop.size() < kFf5TailMatchMinNotes || preLoop.size() > body.size()) return false;
+  for (std::size_t i = 0; i + preLoop.size() <= body.size(); ++i) {
+    bool same = true;
+    for (std::size_t j = 0; j < preLoop.size(); ++j) {
+      if (body[i + j].key != preLoop[j].key || body[i + j].duration != preLoop[j].duration) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::span<const std::uint8_t> ff5DocumentedConvertNoteLengths() noexcept {
@@ -1326,14 +1362,27 @@ base::Result<Sequence> convertFf5SongToFf7(const Ff5Song& song,
           loopStartTick = n.tick;
         }
       }
-      // ONLY TRIM WHEN THE LOOP POINT LIES AFTER THE ENTRY. If it equals the entry there is nothing to drop, and
-      // a tick of zero would mean the loop begins at the start already.
+      // ---- THE TRIM IS CONDITIONAL, AND THE CONDITION IS MEASURED (docs/44 section 11.12) ---------------
+      //
+      // Dropping every pre-loop note cost 2,397 notes across the corpus, 110 of them in `111 Tenderness in
+      // the Air`. The content test above shows most of that material is the song's OPENING (material the loop
+      // body never plays), while 35-25 tracks carry a genuine pass tail. So the drop is applied only when the
+      // test says TAIL, and the notes are kept when it says OPENING or when the pre-loop is too short to tell
+      // (the harmless direction -- see `ff5PreLoopIsPassTail` for why the asymmetry is deliberate).
       if (loopStartTick > 0) {
-        const std::size_t ntBefore = ni;
-        while (ni < source.notes.size() && source.notes[ni].tick < loopStartTick) ++ni;
-        if (ni > ntBefore) {
-          tally.bump("a looping track is emitted FROM ITS LOOP POINT, keeping the pre-loop COMMANDS for the state "
-                     "they establish: the notes before it are the tail of a pass the snapshot caught mid-way");
+        std::size_t before = 0;
+        while (before < source.notes.size() && source.notes[before].tick < loopStartTick) ++before;
+        if (before > 0) {
+          const std::span<const Ff5Note> preLoop(source.notes.data(), before);
+          const std::span<const Ff5Note> body(source.notes.data() + before, source.notes.size() - before);
+          if (ff5PreLoopIsPassTail(preLoop, body)) {
+            ni = before;
+            tally.bump("a looping track's pre-loop notes ARE a contiguous run of the loop body: dropped as the "
+                       "tail of a pass the snapshot caught mid-way (docs/44 section 11.12)");
+          } else {
+            tally.bump("a looping track's pre-loop notes are NOT in the loop body: kept as the song's opening "
+                       "(docs/44 section 11.12)");
+          }
         }
       }
     }

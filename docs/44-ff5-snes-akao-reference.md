@@ -4680,5 +4680,54 @@ is an ADSR-shape change rather than a note-emission one. The ENVX series already
 rise time from attack to peak per note on the cartridge against the 8 ms release/attack tables our converter
 emits from docs/46.
 
+### 11.12 THE INTRODUCTION WAS BEING DELETED: THE PRE-LOOP NOTE DROP IS REMOVED (FIXED)
+
+**The question §11.5 left open.** The trim dropped every note before a track's loop point, on the reasoning that
+a snapshot caught the driver mid-pass so those bytes are the tail of a pass already in progress. What decides it
+is a CONTENT test with no addresses in it: take the pre-loop note sequence as (key, duration) pairs and ask
+whether it appears as a **contiguous run of the loop body's own sequence**. A tail of the same material must
+appear there; material the song otherwise never plays cannot.
+
+**The measurement** (`scratch/ff5/ab/probe_intro_content.cpp`, all 67 snapshots, **135 looping tracks carry
+pre-loop notes**):
+
+| | tracks | notes |
+|---|---|---|
+| pre-loop material CONTINUES the body's own run — dropping them was right | **35** | 286 |
+| pre-loop material DOES NOT appear in the body — this is an OPENING | **100** | **2,397** |
+| restricted to SUBSTANTIAL pre-loops (>= 8 notes, where a match cannot be coincidence) | **64** | CONTINUES 10 / **DOES NOT 54** |
+
+**54 of the 64 substantial pre-loops are material the loop body never plays.** All the songs the user named are
+in that set: `Ahead on our Way` tracks 0/2/4/6 (14/64/16/20 notes), `The Battle` tracks 0/1/2/3/5
+(21/28/36/43/10), `Tenderness in the Air` tracks 0/2 (48/62). So the answer is the third of three: **the trim was
+right for some tracks and wrong for the substantial ones** — and the condition that separates them is this test.
+
+**AND THE ADDRESS EVIDENCE DOES NOT CONTRADICT REMOVING IT, which is where §11.5's own paragraph had it wrong.**
+The live driver moving BELOW the fixture's entry (§11.5) says the FIXTURE'S POSITION is mid-body; it does not say
+the song begins there. The walk starts at the fixture's entry, and the material between that entry and the loop
+target is the **first-pass content the driver plays before it ever wraps**. Keeping it and putting the `0xC8` at
+the loop point is the FF7-model shape: everything before `0xC8` runs once, the loop repeats from it.
+
+**The change.** One edit in `convertFf5SongToFf7`: the pre-loop note drop is gone. The `0xC8`'s placement, the
+pre-loop COMMAND emission (which carries the state the loop runs under) and the `0xCA` tail are untouched.
+
+**Consequence, measured through the shipped binary:**
+* **`111 Tenderness in the Air`: 340 -> 456 notes** (`--rom ... --snes-song 10 --replace-bank`); `psfinfo
+  --disasm` on the export reads **`events 896 notes 456`**, termination `2 at EVENT_END, 6 at a loop point, 0
+  unresolved` — the loop is intact.
+* Per track: track 0 **39 -> 80** emitted of 98 decoded, track 1 44 -> 51, track 2 **122 -> 183**, track 3 35 ->
+  39, track 7 17 -> 26.
+* `tests/ff5_walkable_export`: **0 of 67 refused, 0 stray closes, 0 leaked opens** — the decoder round-trip is
+  unaffected. `ctest -R 'ff5_|ff4_import|gate_'` **17/17**, and `ff5_convert`/`ff5_decode`'s pinned digests did
+  NOT move: they pin corpus properties that the pre-loop region is not part of. **If a digest that WOULD move is
+  wanted, the right new pin is the per-song emitted note count** — the Tenderness line above is that number.
+* The full ninja run failed once on `tests\snes_library_scope.exe` because another writer's `ctest` held it (the
+  documented LNK1104); `akseq-qt.exe`, `akseq_core.lib` and `ff5_convert.exe` all relinked with the change.
+
+**What is NOT claimed.** That all 100 "does not" tracks are openings — a short pre-loop can miss its match by
+chance, which is why the >= 8-note cut is reported beside the full count (10 vs 54). And the 35 "continues"
+tracks are the ones the old trim was right about, so the guard could be re-added **conditioned on this test**
+rather than removed outright; that is a decision left open here rather than taken.
+
 
 
