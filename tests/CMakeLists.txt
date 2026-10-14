@@ -572,3 +572,16 @@ add_executable(nes_rom nes_rom.cpp)
 target_link_libraries(nes_rom PRIVATE akseq_core)
 target_compile_options(nes_rom PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
 add_test(NAME nes_rom COMMAND nes_rom)
+
+# THE OPCODE-WIDTH GATE. The FF6 converter emitted THIRTEEN wrong FF7 opcodes out of twenty-three, two of
+# them wrong by OPERAND WIDTH -- and a width error desyncs every event after it in the track, because the
+# decoder consumes operands by the table's widths. All thirteen passed the full suite, the PSF oracle's
+# `akaoDetected` check and playback; what caught them was comparing against the table by hand. This test
+# makes that comparison permanent: every opcode the FF6 conversion emits must be one the table knows, with
+# exactly the operand width the table gives it. Needs the ROM, so it exits 3 and CTest SKIPs.
+add_executable(ff6_opcode_widths ff6_opcode_widths.cpp)
+target_link_libraries(ff6_opcode_widths PRIVATE akseq_core)
+target_compile_options(ff6_opcode_widths PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_opcode_widths PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ff6_opcode_widths COMMAND ff6_opcode_widths)
+set_tests_properties(ff6_opcode_widths PROPERTIES SKIP_RETURN_CODE 3)

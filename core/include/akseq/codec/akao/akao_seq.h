@@ -260,6 +260,30 @@ struct CoverageReport {
   }
 };
 
+// --- what an opcode IS, asked rather than remembered -------------------------------------------
+//
+// WHY THIS EXISTS, AND IT IS A DEFECT REPORT RATHER THAN AN API. The FF6 converter emitted THIRTEEN
+// wrong FF7 opcodes out of twenty-three, including two that were wrong by OPERAND WIDTH -- and a width
+// error does not merely sound wrong, because the decoder consumes operands by this table's widths: the
+// byte after the last real operand is then read as the NEXT OPCODE and the track desyncs from there on,
+// while still encoding and still playing. Every one of those thirteen passed the full test suite, the
+// PSF oracle's `akaoDetected` check, and playback.
+//
+// The table below has always been the single source of truth -- the decoder, the player and the encoder
+// all read it -- but a CONVERTER could only reach it by knowing the numbers. Adding an opcode meant
+// remembering two facts that live in different files, and getting either wrong failed silently. This
+// accessor is what makes the check possible: a test can now ask the table what each emitted event claims
+// to be and fail when the answer disagrees with what was written.
+struct OpcodeInfo {
+  bool known = false;      // false for a byte VGMTrans maps to EVENT_UNIMPLEMENTED
+  std::uint8_t operands = 0;
+  const char* mnemonic = "?";
+};
+
+// The operand width and mnemonic for an opcode byte, from the same table the decoder walks by.
+// A byte below 0xA0 is a note/tie/rest and never reaches the table; `known` is false for it.
+[[nodiscard]] OpcodeInfo opcodeInfo(std::uint8_t opcode) noexcept;
+
 // Requires `seq` to have been decoded from `image` (seq.offset indexes into it).
 [[nodiscard]] CoverageReport measureCoverage(std::span<const std::uint8_t> image,
                                             const Sequence& seq);

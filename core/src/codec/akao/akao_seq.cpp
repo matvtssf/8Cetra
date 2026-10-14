@@ -139,6 +139,8 @@ constexpr std::array<OpInfo, 96> kOpTable{{
     /* 0xFF */ {nullptr, Category::Unknown, 0},
 }};
 
+
+
 std::uint16_t readLe16(const std::uint8_t* p) {
   return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
 }
@@ -497,6 +499,23 @@ Result<Track> decodeTrack(std::span<const std::uint8_t> seq, std::uint32_t start
 }
 
 }  // namespace
+
+// THE PUBLIC VIEW OF THE TABLE ABOVE, and it is OUTSIDE the anonymous namespace on purpose: the first
+// version sat inside it and got INTERNAL LINKAGE, so the test that exists to consult this table could not
+// link against it. The namespace closes a few lines up; public functions live here, beside
+// `measureCoverage` and `categoryName`.
+OpcodeInfo opcodeInfo(std::uint8_t opcode) noexcept {
+  OpcodeInfo out;
+  if (opcode < 0xA0) return out;  // a note/tie/rest: not in this table
+  const std::size_t index = static_cast<std::size_t>(opcode - 0xA0);
+  if (index >= kOpTable.size()) return out;
+  const OpInfo& info = kOpTable[index];
+  if (info.mnemonic == nullptr) return out;  // EVENT_UNIMPLEMENTED: the walk stops here
+  out.known = true;
+  out.operands = info.operands;
+  out.mnemonic = info.mnemonic;
+  return out;
+}
 
 CoverageReport measureCoverage(std::span<const std::uint8_t> image, const Sequence& seq) {
   CoverageReport report;
