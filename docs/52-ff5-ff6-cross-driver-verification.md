@@ -266,6 +266,17 @@ Measured green on the fixed tree: `67 song(s) built; articulations 40..42 (libra
 
 ## 8. What this record does NOT claim
 
+**A PRE-EXISTING RED CHECK, BISECTED RATHER THAN ATTRIBUTED.** The verification bar's `--mml-spans` check fails
+on the FF7 Prelude with `mml span tiling: overlaps=1143 gaps=0 FAIL: spans overlap within a track`, and it is
+NOT this round's: the same count appears in three builds whose sources span the whole round — the pre-round
+package `8Cetra-78ab27d` (2026-10-13 19:24), the round-start package `8Cetra-83b7f5b` (20:16) and HEAD —
+while `git log 83b7f5b..HEAD -- core/src/codec/akao core/src/play/player.cpp core/src/play/timeline_expand.cpp
+ui/mml_view.cpp` is EMPTY, i.e. no file on that path was touched. Everything else in `tools/verify_checks.ps1`
+is green (selftest-ui, selftest-transport, selftest-edit, mml-click, and `--ui-strings` 64 of 64 in en AND ja),
+and `ctest` is 69/69 with every gate. The defect is left recorded rather than fixed here because it is the MML
+view's span tiling on an FF7 song — outside this round's scope — but it is a real red check and the next round
+should not have to bisect it again.
+
 **Still open when this was written**, listed so the record is not read as a completion claim: FF6's six
 library rows that disagree with the cartridge's own BRR End|LOOP bit (rows 0, 1, 2, 5, 6, 41) and FF6's LFO
 rate law (`worstLfoErrorCents = 3072.34` from the converter's own ledger) are both under measurement, as are
