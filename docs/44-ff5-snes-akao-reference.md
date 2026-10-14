@@ -4372,6 +4372,26 @@ not — or a cartridge capture with the game driven to the song (the `.spc` does
 measured, Victory silent 44 s, then all eight voices at once). Until then the loop trim keeps its documented
 reason and the intro stays open.
 
+**THE CONTRADICTION WITH §10.6, AND ITS RESOLUTION — the two claims are about DIFFERENT addresses, so both are
+true.** §10.6 measures that *"every track pointer sits AT its track's entry address"*: the snapshot's live
+`dp $0C` IS the address the decode begins from. That is a tautology about the pointer (the live value and the
+entry are the same set of numbers), and it says nothing about whether the address is the song's FIRST byte or a
+position inside a pass. The trim's claim is the second, narrower one: the address is a position the driver is
+already at. **The three captures decide the second claim, and none of them uses the table:**
+
+| song | snapshot entry (slot 0) | deepest address the LIVE pointer reached | direction |
+|---|---|---|---|
+| `107 The Battle` | `$1C27` | `$1C48` | +33 (deeper minima elsewhere: −72 … −687 on slots 1-7) |
+| `108 Victory's Fanfare` | `$1C2B` | **`$1C14`** | **−23: BELOW the entry** |
+| `111 Tenderness in the Air` | `$1C2B` | `$1C14` | **−23: BELOW the entry** |
+
+A track that begins at its entry can never visit an address BELOW it, and Victory's own frame-4097 restart set
+(`$1C14 $1CB7 $1D40 $1E33 $1EBB $1FA1 $1FCF $2085`) matches those minima exactly — the driver RETURNS to a lower
+address than the snapshot's entry and keys the song from there. **So the entries in these fixtures are positions
+inside a pass, §10.6 does not contradict that, and the trim's premise is measured rather than assumed.** What
+stays open is only whether the pre-loop material is the song's intro or the tail of the previous pass, which is
+the content test named above.
+
 ### 11.6 THE FF5 LFO LEDGER: A CORRECT MAPPING AND A MISSING ORACLE
 
 **The asks were the worst emitted LFO rate error in cents, and whether the operand we treat as rate is the one
