@@ -596,3 +596,24 @@ target_compile_options(ff6_opcode_widths PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permi
 target_compile_definitions(ff6_opcode_widths PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
 add_test(NAME ff6_opcode_widths COMMAND ff6_opcode_widths)
 set_tests_properties(ff6_opcode_widths PROPERTIES SKIP_RETURN_CODE 3)
+
+# THE SCOPE OF WHAT A ROM IMPORT BUILDS, AND THE QUALITY OF THE LOOPS IN IT. The user's report was that
+# "imported roms are only importing sample libraries from the songs that are opened, and NOT for the entire
+# game" -- measured before the fix, FF5's bank held 9-15 articulations against a 40-row library while FF6's
+# held all 71 for every song, so the FF5 half was real and the FF6 half was not. And "sample loops are
+# clicking" -- measured as the wrap step of the bank's own decoded PCM against the waveform's own median
+# step: 10 of 28 FF5 looped articulations and 21 of 44 FF6 ones were at or above 4x, against 2 of 25 and 3 of
+# 43 on the CARTRIDGE's own BRR over the same rows. This gate pins both, per song and against the cartridge:
+# every song's bank must hold the whole library's bytes and at least the library's row count (a slot with a
+# different tuning appends a COPY, which shares bytes -- hence two assertions, not one), and the bank may add
+# at most four clicking loops over what the source material already has. Reverting the whole-library change
+# fails the first (9-15 rows); reverting the seam fix fails the second (10 vs a bound of 6). Needs the ROMs,
+# so it exits 3 and CTest reports SKIP without them -- a skipped check is not a passing one.
+add_executable(snes_library_scope snes_library_scope.cpp)
+target_link_libraries(snes_library_scope PRIVATE akseq_core)
+target_compile_options(snes_library_scope PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(snes_library_scope PRIVATE
+    "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\""
+    "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME snes_library_scope COMMAND snes_library_scope)
+set_tests_properties(snes_library_scope PROPERTIES SKIP_RETURN_CODE 3)

@@ -22,12 +22,17 @@ drives exactly that — once per song, for every song in both games.
 
 | game | songs | library rows | articulations per song | SPU-ADPCM bytes per song |
 |---|---|---|---|---|
-| FF5 | 67 | 40 | **9-15** (mean ~13) | 34,128 - 78,864 |
-| FF6 | 77 | 71 | **71, every song** | **413,504, every song** |
+| FF5 BEFORE | 67 | 40 | **9-15** (mean ~13) | 34,128 - 78,864 |
+| FF5 AFTER | 67 | 40 | **40-42, every song** | **236,336, every song** |
+| FF6 (unchanged) | 77 | 71 | **71, every song** | **413,504, every song** |
 
-FF5 with NO song title (the whole-cartridge path) builds **40 articulations / 236,336 bytes**, which is the
-measurable target for the whole-library fix: the same number must appear for every one of the 67 songs once
-the per-song restriction is removed.
+FF5 with NO song title (the whole-cartridge path) builds **40 articulations / 236,336 bytes**, which was the
+measurable target and is now what every one of the 67 songs builds. The 40-42 range AFTER is the design, not
+a leak: `buildFf5BankForImport` appends a TUNING COPY for a slot whose tuning differs from the first slot
+holding the same sample, and a copy shares its `spuStart`, so the sample BYTES are identical across all 67
+songs while the articulation count can exceed the row count by the copies (6 songs: indices 1, 4, 14, 27, 62,
+66). That is why the durable gate (`tests/snes_library_scope.cpp`) asserts two things rather than one —
+bytes equal to the whole-cartridge bank, and articulation count at least the library's rows.
 
 **So the report is CONFIRMED for FF5 and REFUTED at the bank level for FF6.** The FF6 bank already carries
 the entire 71-sample library for every song; what is per-song is the PROGRAM MAP ("13 of 128 program(s)
@@ -63,21 +68,39 @@ ratio = seam / median(|pcm[i] - pcm[i-1]|)   (that step against the waveform's o
 
 | measurement | looped articulations | ratio >= 4 | worst |
 |---|---|---|---|
-| FF5 built bank (whole 40-row library) | 28 | **10 (36%)** | 112x |
+| FF5 built bank BEFORE | 28 | **10 (36%)** | 112x |
+| FF5 built bank AFTER (budgeted search) | 28 | **4 (14%)** | — |
+| FF5 built bank (uncapped search, NOT shipped) | 28 | **3 (11%)** | — |
 | FF5 CARTRIDGE BRR, same rows, library's own loop offset | 25 | **2 (7%)** | 5.5x |
-| FF6 built bank (song 0, whole library) | 44 | **21 (48%)** | 30x |
+| FF6 built bank BEFORE | 44 | **21 (48%)** | 30x |
+| FF6 built bank AFTER | 44 | **3 (7%)** | — |
 | FF6 CARTRIDGE BRR, same rows | 43 | **3 (7%)** | — |
 
-**This is the sentence that matters: our transcode turns ~7% of clean cartridge loops into ~36-48% clicking
-loops.** The cartridge control is on the SAME rows with the SAME metric, so the metric discriminates and the
-cause is ours, not the source's.
+**This is the sentence that matters: our transcode turned ~7% of clean cartridge loops into ~36-48% clicking
+loops, and after the fix FF5 is at 14% and FF6 is at exactly the cartridge's own 7%.** The cartridge control
+is on the SAME rows with the SAME metric, so the metric discriminates and the cause was ours, not the
+source's.
 
 The mechanism is visible in the code and matches the numbers: `resamplePcm` lands the loop in the 44.1 kHz
-domain and then `loopBlock = (outLoop + 14) / 28` snaps the loop START up to half a PSX block (~±14 samples,
-~0.3 ms) away from the source's loop phase, while the loop END is the stream's last block. `loopErrorCents`
-measures the resulting LENGTH error and is folded into `fineTuneCents` as a pitch correction — it does not
-touch the seam. Two source rows (FF5 rows 3 and 18) are discontinuous in the cartridge itself, so those loops
-are not ours to fix.
+domain and then the loop START was rounded to the nearest PSX block (`(outLoop + 14) / 28`), up to ±14 output
+samples (~0.3 ms) away from the source's loop phase, while the loop END is the stream's last block — so the
+wrap step was decided by luck. `loopErrorCents` measured the resulting LENGTH error and folded it into
+`fineTuneCents` as a pitch correction; it never touched the seam. Two source rows (FF5 rows 3 and 18) are
+discontinuous in the cartridge itself.
+
+THE FIX AND ITS PRICE, because the price is the interesting part. The shared helper
+`chooseLoopStartBlock` searches ±6 blocks for the candidate with the smallest wrap step. Moving the start
+moves the loop LENGTH (the END is fixed), which moves the pitch correction, which retunes the WHOLE voice
+including its attack — measured uncapped, that reached **107 cents** on one FF6 row, i.e. a click traded for a
+semitone of detune, which is the user's other complaint. So the search is BUDGETED: a candidate is admissible
+only if the correction IT implies is within **25 cents** of what the old nearest-block start would have given,
+and a row with no admissible clean start keeps its click, counted and named in the bank's own report line
+(FF6 `316 The Prelude`: 5 such rows). Uncapped, FF5 reaches 3 of 28 with corrections up to 57 cents; budgeted
+it is 4 of 28 with the worst correction at 22 cents. FF6: uncapped 4 of 44, budgeted 3 of 44, worst
+correction 23.4 cents (uncapped -107). The budget was also measured to be evaluated on the SAME quantity the
+builder applies, PER CANDIDATE: an earlier version passed one rounded ideal instead of the period, let rows
+through at 69 and 54 cents, and read 4 of 44 instead of 3 — the difference between a rule that protects the
+tuning and one that only looks like it does.
 
 ---
 
@@ -152,11 +175,29 @@ The user's report: *"The ARAM target at the top right of the UI is not for the e
 only to show the estimated RAM usage of the currently loaded SONG."*
 
 Section 1 is the mechanism behind it: while FF5's bank was the opened song's subset, the ARAM figure WAS the
-song's subset, because `MainWindow::aramFigures()` reads the loaded bank. Once the FF5 bank is the whole
-library the figure becomes 236,336 bytes (FF5) / 413,504 bytes (FF6) — the library's own size — and the pane
-must say which budget it compares against, because the whole library genuinely does not fit the source
-machine's 64 KiB. The ARAM work is owned separately from both drivers for this reason, and its measurements
-are recorded with the UI change rather than here.
+song's subset, because `MainWindow::aramFigures()` reads the loaded bank. The ARAM work is owned separately
+from both drivers, and it found TWO defects behind the one sentence:
+
+* the LIMIT came from `runningDriver()` — the session driver (ff7/PSX, 512 KiB) — so a Super Famicom import
+  was measured against a PlayStation budget and the meter could never go red however large the library grew.
+  Measured on the 20:15 binary (`--rom FF5 --snes-song 0 --replace-bank`): `72 KiB used of 512 KiB limit
+  (bank 61 + opcodes 1 + echo 10)`, bank = 15 articulations (one song's slots);
+* `refreshSongPanel` derived its own budget and its own used figure, so the pane and the Songs tab could
+  quote two machines. One computation was claimed and three existed.
+
+AFTER: `aramOutputDriver()` answers with the SOURCE driver when this build can run it (`DriverStatus::Current`
+AND a real `aramBytes`, so the NES stamps' "not yet established" 0 is refused rather than printed as a
+budget), `aramFigures()` is the only computation, the Songs tab copies it, and both surfaces print TWO
+labelled budgets — the source machine's, which says whether the whole library ever fit where it came from
+(FF6: 416 KiB against 64 KiB, 649% — it did not, which is why the cartridge loads subsets per song), and the
+editing target's 512 KiB, which says whether the session can play what was imported (416 KiB fits). The same
+round found the FF6 hero card still reading `PS1 SPU` above an `ARAM SNES/SFC` meter, because the FF6 id was
+missing from a two-game test; with the whole-library bank landed the FF6 row is 71 articulations / 413,504
+bytes and the FF5 row must now read 40-42 / 236,336 instead of its old 14-15 / 34-129 KB subset.
+
+Both defects were invisible to the whole suite: restoring `runningDriver()` leaves the build, `ctest` and
+`--ui-strings` green, which is why the screenshot is the check that catches it and why it shipped for a
+round.
 
 ---
 
@@ -191,7 +232,32 @@ with no song title exercise the whole-cartridge path.
 
 ---
 
-## 7. What this record does NOT claim
+## 7. The durable gate
+
+The two claims that were prose above are now a test, `tests/snes_library_scope.cpp` (registered in
+`tests/CMakeLists.txt`, fixture-gated so it exits 3 and CTest reports SKIP without the ROMs). 14 checks:
+
+* FF5: every one of the 67 songs' import banks holds the whole-cartridge bank's BYTES (236,336) and at least
+  the library's row count — two assertions, because a per-slot tuning copy legitimately appends an
+  articulation that shares its sample. Reverting the whole-library change fails this with 9-15 rows.
+* FF5 and FF6: the bank may add at most four clicking loops over the CARTRIDGE's own count, with the
+  cartridge's own count asserted as well so a broken source reading cannot make the comparison vacuous.
+  Reverting the seam fix fails this (FF5 10 against a bound of 6).
+* FF6: every one of the 77 songs' banks is 71 articulations / 413,504 bytes, identical.
+
+Measured green on the fixed tree: `67 song(s) built; articulations 40..42 (library 40); 0 byte mismatch(es);
+0 song(s) missing a library row`, `28 looped; wrap >= 4x on 4 of them; the cartridge's own BRR is 2`, and FF6
+`44 looped; wrap >= 4x on 3 of them; the cartridge's own BRR is 3`.
+
+## 8. What this record does NOT claim
+
+**Still open when this was written**, listed so the record is not read as a completion claim: FF6's six
+library rows that disagree with the cartridge's own BRR End|LOOP bit (rows 0, 1, 2, 5, 6, 41) and FF6's LFO
+rate law (`worstLfoErrorCents = 3072.34` from the converter's own ledger) are both under measurement, as are
+FF5's opcode-by-opcode pass, its mapping-modal tuning/output-driver work, and FF6's `$DB` scale. FF5's
+standing "wrong octaves" octave/pin item has had its oracle killed by measurement — the snapshot DSP
+registers used as an instantaneous-pitch reference were captured at a song transition — and that retraction
+belongs in docs/44 with its evidence rather than being left looking merely unfinished.
 
 * The seam metric is a step measure, not a listening test: it says the waveform takes a step many times its
   own typical step at the wrap. It cannot hear the SPU's Gaussian interpolation soften or fail to soften
