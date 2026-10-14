@@ -3463,7 +3463,7 @@ tie is being emitted as a note. Track 5's classes are note=121 too, with holds o
 
 
 
-### 9.7 Two emitted opcodes had the WRONG OPERAND WIDTH, and the desync was visible in the file
+### 9.5 Two emitted opcodes had the WRONG OPERAND WIDTH, and the desync was visible in the file
 
 Found by the FF6 round's audit (`scratch/ff6/audit_converter_opcodes.py`, which compares every `pushRaw` operand
 count against the decoder's own table in `akao_seq.cpp`), reproduced here, and it is the "jumbled sequences" class
@@ -3534,7 +3534,33 @@ quarter of the corpus.
 
 
 
-### 9.5 Ops notes for the next round
+### 9.6 The standing "wrong octaves" report, measured on three songs
+
+An octave error is 1200 cents, and the fit here cannot hide one: it searches a transposition over +/-1300 cents and
+reports the value that explains the most emitted pitches, so a sample keyed an octave out would come back at +/-1200,
+not at a few cents. Three songs measured, each by SRCN == program anchoring rather than by a "best voice" search:
+
+| song | pairing | explained | transposition | residual spread |
+|---|---|---|---|---|
+| 107 The Battle | 5 multi-key tracks, 8 total | 8/8 tracks | -2.1 to +4.9 c | a few cents |
+| 104 Hurry! Hurry! | anchored pairs, partial coverage | 5/5 .. 8/12 | -25 to +10 c | 0.1-0.3 c |
+| **216 The Decisive Battle** | **track 1 (programs 32/33/3, keys 60-71) against voice 0 (SRCN 32/33/3)** | **29/31** | **+14.1 c** | **4.4 c** |
+| 216, single-key tracks | 12 anchored pairs | 1/1 each | -0.1, -1.8, -4.0, -4.1, -8.1, -10.0, -12.0, -12.1, -14.0, -31.1, -33.3 c | 0.0 c |
+
+The third song is the strongest of the three because its melody track has a twelve-key span AND the cartridge voice
+it must be is identified by all three of the samples that track uses, so 29 of its 31 distinct emitted pitches
+finding a cartridge rate within 10 cents at ONE transposition is not a coincidence of a search. **That
+transposition is +14.1 cents, not +/-1200: there is no octave error on the widest-range material measured**, and the
+same holds for The Battle (-2.1 to +4.9) and for every anchored pair on Hurry! Hurry!.
+
+WHAT IS LEFT IS A SMALL DETUNE, and it is recorded rather than rounded to zero: the anchored rows scatter from -0.1
+to -33 cents with both signs present (the melody track is +14, most single-key rows are negative), so it is not one
+global offset either. Wrong octaves would now have to come from material none of these measurements covers -- a
+sample whose note sets never overlap between the two captures, or a track none of the three songs exercises.
+
+
+
+### 9.7 Ops notes for the next round
 
 * The MCP port takes many requests per connection; 9831 paced iterations of two calls each (2 ms sleep) ran clean
   for 25 s with 0 errors. A second instance cannot start while the first holds the port, and the fork outlives a
@@ -3552,7 +3578,7 @@ quarter of the corpus.
   does not have to be yours, and `tools/package_dist.ps1 -BuildDir build-ui` refuses for the same reason. Retry;
   do not kill.
 
-### 9.6 The standing FF4 dbass report, measured in the file a player reads
+### 9.8 The standing FF4 dbass report, measured in the file a player reads
 
 "FF4's dbass no longer looping properly" is verified at every layer this tree controls, without the GUI (which
 another instance held open all round):
