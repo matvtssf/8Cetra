@@ -7711,6 +7711,19 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
     rememberedSnesMapping_.clear();
     rememberedSnesTranspose_.clear();
 
+    // ---- THE BANK CHOICE, WHICH THIS BRANCH WAS DROPPING ------------------------------------------
+    //
+    // `replaceSnesBank_ = replaceBankForThisImport` sits BELOW the FF4 path's own code, several hundred
+    // lines after this branch RETURNS -- so for an FF6 song the flag was never assigned and kept whatever
+    // the last import left, which is false. MEASURED: `--snes-song 0 --replace-bank` reported
+    // "snes import: soundbank left as the FF7 bank" and then "bank in use: FF7 sample bank, 99
+    // articulation(s)", i.e. the FF6 bank was built for nobody and the song played through the
+    // PlayStation bank's samples. This is the same class of defect as the FF5 branch that "skipped the
+    // per-import resets, the bank choice and the FF5 CONVERSION" by returning early, which that branch's
+    // comment records having been fixed once already -- the early return is what hides it.
+    replaceSnesBank_ = replaceBankForThisImport;
+    snesBankDetail_.clear();
+
     // THE FF7 HOST IMAGE MUST BE LOADED, and this is the same requirement the FF4 path documents at
     // length further down. Without it `flattened_` is EMPTY, which costs two things at once:
     //
