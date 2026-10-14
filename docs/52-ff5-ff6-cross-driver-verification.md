@@ -535,3 +535,42 @@ that loop point — which the decode never walks because it begins mid-body. The
 a song START (a re-triggering jingle) can supply; that measurement is in flight, and until it lands the intro
 question has three refuted hypotheses (a chained table entry, a data-level skip, and a byte-region scan) and
 one that is measured-but-undecidable (the mid-play capture, whose circular test is withdrawn in docs/44 11.5).
+
+## 13. THE TWO CONVERTERS DISAGREE ABOUT THE SAME COMMANDS — a source-opcode census, and two real gaps
+
+The user's request is that every opcode be evaluated *against the reference drivers*, and the sharpest
+instrument for that turned out to be the two drivers' own disagreement: a command that one converter maps and
+the other drops is either a defect in the dropping side or a reason that needs to be measured rather than
+asserted. Lead probes `scratch/lead/ff5_source_census` and `ff6_source_census` count each source opcode through
+the production decode path over all 67 FF5 and all 77 FF6 songs.
+
+| command | FF5 sites / songs | FF6 sites / songs | FF5 -> FF7 | FF6 -> FF7 |
+|---|---|---|---|---|
+| TempoFade | `$F4` **2 / 1** | `$F1` **12 / 8** | `0xE9 TempoFade` | **DROPPED** ("the tempo is a ramp and this model carries one tempo") |
+| MasterVolume / global volume | `$F8` **0 / 0** | `$F4` **38 / 38** | `0xA3 Volume` | **DROPPED** ("FF7's master volume is not a sequence command") |
+| Tuning | `$E9` **10 / 3** | `$DB` 3 / 3 | **DROPPED** ("FF7's `0xD8` is a different scale") | `0xD8 Tuning`, law measured at **0.293 cents/unit** |
+| VolumeFade / PanFade | `$D3` 97 / `$D5` 96 | `$C5` 570 / `$C7` 225 | `0xA9` / `0xAB` | `0xA9` / `0xAB` |
+
+**TWO GAPS THE TABLE EXPOSES, both in the FF6 converter and both queued as fixes:**
+1. **`$F1 TempoFade` is dropped for a reason the sibling driver refutes.** FF5's `$F4 TempoFade` is emitted as
+   FF7's `0xE9 TempoFade` — the target opcode exists and we already emit it — so "this model carries one tempo"
+   is not a reason to lose **12 sites in 8 songs**. The operand law has to come from the driver (docs/49 records
+   `$F1` at `$11B8` writing `dp $49` length and `dp $8C` new tempo with `dp $46` current, i.e. a three-variable
+   model), which is why it is a measurement rather than a copy.
+2. **`$F4 MasterVolume` is dropped as "not a sequence command" while FF5's global volume becomes `0xA3 Volume`**,
+   which is a sequence command — **38 sites, one in every one of the 38 songs**.
+**AND ONE APPARENT GAP THAT IS AN EVALUATED COMPROMISE, recorded so it is not re-opened:** FF5's per-track
+`$E2`/`$E3` echo routing (208 + 115 sites) is dropped in favour of ONE global `0xC2` at tick 0
+(`akao_snes_v3_convert.cpp:1168`), and FF6's converter does the same class of thing for its per-voice echo with
+an explicit "echo routing DISAGREES between tracks: FF7's `0xC2`/`0xC3` are global, so one switch" tally. Both
+approximate one global EON mask by design.
+**AND ONE FF5 GAP:** `$E9 tuning` — 10 sites in 3 songs — is dropped as "a different scale" while FF6's tuning
+is converted through a measured law. docs/44 line 604 already records what is needed to settle it ("`FB40` is
+the `$E9` addend", with the pitch law in section 6), so the task is a derivation, not a hunt: express one unit
+of the addend in cents through the pitch law and compare it to FF7 `0xD8`'s measured units.
+
+**WHY THIS INSTRUMENT IS WORTH KEEPING:** five of the six findings above are invisible to any single-driver
+gate — each converter is internally consistent, its tallies name a reason, and the reason reads plausibly until
+the sibling driver is put beside it. The user's own instruction ("look at what we have for the FF4 and FF7
+drivers to help — many opcodes may be similar as they are incremental versions") is what turns a tally into a
+test.
