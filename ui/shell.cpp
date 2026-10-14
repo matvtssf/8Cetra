@@ -4568,7 +4568,25 @@ QString MainWindow::instrumentManifestPath() const {
 // implemented as a target in this build (`runningDriver()`), and its catalogue is the project's own.
 QString MainWindow::targetInstrumentManifestPath() const {
   if (runningDriver().id == "ff7") return QStringLiteral("FF7PSF/instruments.json");
-  return QString();
+  // THE OUTPUT DRIVER IS FF7 EVEN WHEN THE SESSION'S DRIVER IS A SNES ONE, AND RETURNING EMPTY HERE PUT THE
+  // SOURCE GAME'S OWN SAMPLE LIST INTO THE MAPPING MODAL'S OUTPUT COLUMN.
+  //
+  // MEASURED (the trace switch `AKSEQ_NAMES_TRACE`, opening an FF5 ROM song with each session driver):
+  //   session driver ff7 -> output row 32 = "31: oboe2 (GM 68) - closest match"      (the FF7 catalogue)
+  //   session driver ff5 -> output row 32 = "3: sfx3 (GM 83) - closest match"        (FF5SNES/instruments.json)
+  // The empty return makes every caller fall back to `instrumentManifestPath()`, which for a ROM song is
+  // `FF5SNES/instruments.json` -- the SOURCE library's 398 rows of FF5 sample names with their GM numbers.
+  // The suggestion column exists to name the set the sequence is converted INTO, so a source sample name
+  // there is the source bank's words applied to a target program, which is the defect this function's own
+  // comment above says the function exists to prevent.
+  //
+  // THIS BUILD PRODUCES EXACTLY ONE TARGET: FF7. `drivers()` marks ff4/ff5/ff6 `Current` because they can be
+  // LOADED and PLAYED (docs/34's ARAM rule reads their hardware from that status), not because a converter
+  // writes them -- there is no SNES output path. So "the currently opened output driver's catalogue" is FF7's
+  // project catalogue in every session, and a driver with no catalogue of its own must resolve to it rather
+  // than to the song folder's. The same fallback is documented for the NES route, which also converts into
+  // this project's own target set.
+  return QStringLiteral("FF7PSF/instruments.json");
 }
 
 InsertPosition MainWindow::currentPosition() const {
@@ -5244,7 +5262,25 @@ void MainWindow::openDriverChangeDialog() {
   // NOTHING CHANGED IS THE ORDINARY ANSWER TODAY: this build has exactly one playable driver, so the
   // dialog's selection IS the driver in force. Silence beats announcing a no-op.
   if (picked.empty() || picked == currentDriverId_) return;
+  onDriverChange(QString::fromStdString(picked));
+}
 
+std::string MainWindow::setOutputDriverForCheck(const QString& driverId) {
+  const std::string wanted = driverId.toStdString();
+  // THE SAME WRITE THE ACCEPTED DIALOG PERFORMS. A check that set `currentDriverId_` itself would pass even
+  // if the path a click takes had no refresh in it, which is the defect being measured.
+  if (wanted.empty() || wanted == currentDriverId_) return currentDriverId_;
+  const akseq::config::MusicSystemDriver* chosen = akseq::config::driverById(wanted);
+  if (chosen == nullptr || chosen->status != akseq::config::DriverStatus::Current) return std::string();
+  onDriverChange(driverId);
+  return currentDriverId_;
+}
+
+void MainWindow::onDriverChange(const QString& driverId) {
+  const std::string picked = driverId.toStdString();
+  if (picked.empty() || picked == currentDriverId_) return;
+  const akseq::config::MusicSystemDriver* known = akseq::config::driverById(picked);
+  if (known == nullptr || known->status != akseq::config::DriverStatus::Current) return;
   // EVERY ENTRY THE DIALOG CAN OFFER IS PLAYABLE (`driver_change_dialog.h` offers only `Current` rows), so
   // this is a music system this build can run. What it is NOT is a rewrite of the song already loaded:
   // converting a song from one driver's data to another's is migration, which is still a to-do — the same
@@ -5252,6 +5288,12 @@ void MainWindow::openDriverChangeDialog() {
   // on a control that could not do anything.
   currentDriverId_ = picked;
   refreshSongPanel();
+  // AND THE OUTPUT CATALOGUE MOVES WITH IT. `refreshSongPanel` fills the Song Info pane and never touches
+  // `instrumentModel_`, so before this call the mapping modal's OUTPUT suggestions were still scored against
+  // the catalogue of the driver the session was in BEFORE the change: the user's "output suggestions don't
+  // seem to always map to the currently opened output driver". The same helper the load paths use rebuilds
+  // both copies of the model, so the screen and the conversion cannot disagree.
+  rebuildInstrumentModelFromTargetManifest();
   const akseq::config::MusicSystemDriver* chosen = akseq::config::driverById(currentDriverId_);
   statusBar()->showMessage(
       QStringLiteral("%1: %2").arg(
@@ -7495,20 +7537,10 @@ bool MainWindow::openNesSong(int songIndex, QString* error, bool askAboutMapping
     }
   }
   if (instrumentModel_.empty() && !flattened_.empty()) {
-    std::size_t articulationCount = 0;
-    if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
-      articulationCount = found->articulationCount();
-    }
-    instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
-    QString jsonPath = targetInstrumentManifestPath();
-    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
-    QFile jsonFile(jsonPath);
-    if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      const std::string jsonText = jsonFile.readAll().toStdString();
-      jsonFile.close();
-      std::string jsonError;
-      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
-    }
+    // ONE CONSTRUCTION, EVERY PATH. This block was copied here, into the FF6 import and into
+    // `refreshFromModel`; the helper is that same construction, so the FF5/FF6 imports and the session's
+    // driver change cannot disagree about which catalogue the mapping scores against.
+    rebuildInstrumentModelFromTargetManifest();
   }
 
   akseq::codec::nes::NesTargetOptions targetOptions{};
@@ -8150,39 +8182,23 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
   // the user needs on the OUTPUT dropdown is the program's name in the set the sequence is being
   // converted INTO, and that set is always the FF7 catalogue here. It is read out of `flattened_`, which
   // the block above guarantees is the FF7 image even when the FF4 bank is the one playing.
+  //
+  // WHERE THE FF7 NAMES COME FROM, and why there is a fallback. `instrumentManifestPath()` answers
+  // "instruments.json beside the SONG", and on a ROM import `songPath_` is not assigned until after the
+  // decode - so it returned empty, the names never loaded, and every FF7 instrument reached the scorer
+  // unnamed. The scorer then had nothing to match "harp", "strings" or "flute" against, which is why all
+  // three came back "no suggestion" even though each is an EXACT name match. A bank with no names is a bank
+  // the name-first mapping cannot use at all. The fallback is the TARGET set's manifest, never the song
+  // folder's: `songFolder_/instruments.json` for a song opened out of `FF4SNES/` is the FF4 instrument list,
+  // which is the SOURCE bank's words handed to a mapping whose target is the FF7 bank.
+  //
+  // THE CONSTRUCTION NOW LIVES IN ONE HELPER, and the paragraphs above are why it must: this block was
+  // copied into four load paths and the session's driver change had no copy at all. The helper resolves the
+  // catalogue through `targetInstrumentManifestPath()`, which answers the project's own FF7 catalogue for a
+  // driver with none of its own -- the defect that put `FF5SNES/instruments.json`'s source sample names in
+  // the OUTPUT column.
   if (instrumentModel_.empty() && !flattened_.empty()) {
-    std::size_t articulationCount = 0;
-    if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
-      articulationCount = found->articulationCount();
-    }
-    instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
-    // WHERE THE FF7 NAMES COME FROM, and why there is a fallback here. `instrumentManifestPath()`
-    // answers "instruments.json beside the SONG", and on a ROM import `songPath_` is not assigned until
-    // after the decode - so it returned empty, the names never loaded, and every FF7 instrument reached
-    // the scorer unnamed. The scorer then had nothing to match "harp", "strings" or "flute" against,
-    // which is why all three came back "no suggestion" even though each is an EXACT name match. A bank
-    // with no names is a bank the name-first mapping cannot use at all.
-    //
-    // THE FALLBACK IS THE TARGET SET'S MANIFEST, NOT THE SONG FOLDER'S. It used to reach for
-    // `songFolder_/instruments.json`, which for a song opened out of `FF4SNES/` is the FF4 instrument
-    // list - the SOURCE bank's words handed to a mapping whose target is the FF7 bank. Selected by the
-    // running driver instead, which is the set the conversion produces.
-    // THE DRIVER'S MANIFEST COMES FIRST, AND THAT IS THE FIX FOR THE USER'S "mapping no longer works
-    // because it doesn't display the driver's manifest anymore". This used to read `instrumentManifestPath()`
-    // first - "instruments.json beside the SONG" - which for a ROM import resolves to nothing, so the ONLY
-    // vocabulary in the model was the seed from `instrumentNames_`, loaded from `songFolder_`. Working in
-    // `FF4SNES/` therefore named the FF7 bank's programs with FF4's words (measured: program 1 -> 'strings',
-    // where the FF7 catalogue says 'Bsine'), and the modal's OUTPUT column - which is the list a user maps
-    // INTO - offered the wrong set. The target set is the running driver's, always.
-    QString jsonPath = targetInstrumentManifestPath();
-    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
-    QFile jsonFile(jsonPath);
-    if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      const std::string jsonText = jsonFile.readAll().toStdString();
-      jsonFile.close();
-      std::string jsonError;
-      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
-    }
+    rebuildInstrumentModelFromTargetManifest();
   }
 
   // Collect SNES instrument metadata from FF4SNES/names.json and instruments.json
@@ -9245,6 +9261,73 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   return QMainWindow::eventFilter(watched, event);
 }
 
+void MainWindow::rebuildInstrumentModelFromTargetManifest() {
+  // THE SHAPE COMES FROM THE FF7 IMAGE, THE WORDS FROM THE TARGET CATALOGUE. `instrumentNames_` is the FF7
+  // bank's own name seed; the file at `targetInstrumentManifestPath()` is the set the sequence is converted
+  // INTO and it is what the mapping modal scores the INPUT rows against. The fallback is kept even though
+  // `targetInstrumentManifestPath()` answers the project catalogue for every driver today, because an empty
+  // answer means "this driver has no catalogue", and a model with the seed's names beats a model with none.
+  {
+    std::size_t articulationCount = 0;
+    if (const auto found = akseq::play::AkaoBank::find(flattened_)) {
+      articulationCount = found->articulationCount();
+    }
+    instrumentModel_ = akseq::config::modelFromBank(articulationCount, instrumentNames_);
+    QString jsonPath = targetInstrumentManifestPath();
+    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
+    QFile jsonFile(jsonPath);
+    if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      const std::string jsonText = jsonFile.readAll().toStdString();
+      jsonFile.close();
+      // THE PANE GETS IT TOO, and this call is why the helper carries both: the pane SHOWS the model while
+      // the shell converts with it, so refreshing only one would put the screen and the export on two
+      // different catalogues.
+      if (instruments_ != nullptr) instruments_->applyInstrumentJson(jsonText);
+      std::string jsonError;
+      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
+    }
+  }
+  // AND THE MANIFEST, WHICH THE APPLICATION WROTE AND NEVER READ BACK.
+  //
+  // `onExportManifest` writes one through `config::writeManifest`, and `config::parseManifest` is its
+  // documented other half -- but NOTHING in the Qt shell ever called the parser. The retired Win32
+  // shell did (`app/main.cpp:1346`), so this is a gap the port left: an edit made in the pane could be
+  // exported to a `.manifest` and then lost on the next load, because the only file the load path
+  // read was `instruments.json`. That made the pane's fields effectively read-only for anything the
+  // JSON does not carry -- which is exactly the GM drum NOTE the drum-kit round added.
+  //
+  // IT RUNS AFTER `instruments.json` ON PURPOSE. `parseManifest` leaves fields it does not mention
+  // untouched, so the JSON establishes the catalogue and the manifest overlays the user's own edits on
+  // top. The reverse order would let a stale JSON overwrite an edit without saying so.
+  {
+    QString manifestPath = targetInstrumentManifestPath();
+    if (manifestPath.isEmpty()) manifestPath = instrumentManifestPath();
+    if (!manifestPath.isEmpty() && manifestPath.endsWith(QStringLiteral("instruments.json"))) {
+      // The JSON path and the manifest path are the same BASE name only when the song folder has an
+      // `instruments.json`; the manifest is `instruments.manifest` beside it.
+      manifestPath.chop(QStringLiteral("instruments.json").size());
+      manifestPath += QStringLiteral("instruments.manifest");
+    }
+    QFile manifestFile(manifestPath);
+    if (!manifestPath.isEmpty() && manifestFile.exists() &&
+        manifestFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+      const std::string manifestText = manifestFile.readAll().toStdString();
+      manifestFile.close();
+      // THE PANE GETS IT TOO. Applying it only to the shell's copy would leave the screen showing one
+      // model and an export writing another, which is the failure the `instruments.json` block above
+      // was written to prevent, one file over.
+      if (instruments_ != nullptr) instruments_->applyManifest(manifestText);
+      std::string manifestError;
+      akseq::config::parseManifest(manifestText, instrumentModel_, &manifestError);
+      // REPORTED, NOT SWALLOWED. A malformed line is a typo the user can fix, and the parser's whole
+      // contract is that it names them rather than dropping them in silence.
+      if (!manifestError.empty()) {
+        std::fprintf(stderr, "instruments.manifest: %s", manifestError.c_str());
+      }
+    }
+  }
+}
+
 void MainWindow::refreshFromModel() {
   const QString name = songPath_.isEmpty() ? QString() : QFileInfo(songPath_).fileName();
 
@@ -9287,61 +9370,12 @@ void MainWindow::refreshFromModel() {
   //
   // It runs AFTER both models exist, which matters: applied before `modelFromBank`, the patch numbers would be
   // thrown away by the construction that follows.
-  {
-    // THE DRIVER'S MANIFEST FIRST, for the reason spelled out in `openSnesSong`: the model is the TARGET
-    // catalogue, and the song folder's vocabulary is the source bank's words. Loading the song-side file
-    // first was what left FF4 names on FF7 programs after an import from `FF4SNES/`.
-    QString jsonPath = targetInstrumentManifestPath();
-    if (jsonPath.isEmpty()) jsonPath = instrumentManifestPath();
-    QFile jsonFile(jsonPath);
-    if (!jsonPath.isEmpty() && jsonFile.exists() && jsonFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      const std::string jsonText = jsonFile.readAll().toStdString();
-      jsonFile.close();
-      instruments_->applyInstrumentJson(jsonText);
-      std::string jsonError;
-      akseq::config::loadInstrumentJson(jsonText, instrumentModel_, &jsonError);
-    }
-  }
-
-  // AND THE MANIFEST, WHICH THE APPLICATION WROTE AND NEVER READ BACK.
   //
-  // `onExportManifest` writes one through `config::writeManifest`, and `config::parseManifest` is its
-  // documented other half -- but NOTHING in the Qt shell ever called the parser. The retired Win32
-  // shell did (`app/main.cpp:1346`), so this is a gap the port left: an edit made in the pane could be
-  // exported to a `.manifest` and then lost on the next load, because the only file the load path
-  // read was `instruments.json`. That made the pane's fields effectively read-only for anything the
-  // JSON does not carry -- which is exactly the GM drum NOTE the drum-kit round added.
-  //
-  // IT RUNS AFTER `instruments.json` ON PURPOSE. `parseManifest` leaves fields it does not mention
-  // untouched, so the JSON establishes the catalogue and the manifest overlays the user's own edits on
-  // top. The reverse order would let a stale JSON overwrite an edit without saying so.
-  {
-    QString manifestPath = targetInstrumentManifestPath();
-    if (manifestPath.isEmpty()) manifestPath = instrumentManifestPath();
-    if (!manifestPath.isEmpty() && manifestPath.endsWith(QStringLiteral("instruments.json"))) {
-      // The JSON path and the manifest path are the same BASE name only when the song folder has an
-      // `instruments.json`; the manifest is `instruments.manifest` beside it.
-      manifestPath.chop(QStringLiteral("instruments.json").size());
-      manifestPath += QStringLiteral("instruments.manifest");
-    }
-    QFile manifestFile(manifestPath);
-    if (!manifestPath.isEmpty() && manifestFile.exists() &&
-        manifestFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-      const std::string manifestText = manifestFile.readAll().toStdString();
-      manifestFile.close();
-      // THE PANE GETS IT TOO. Applying it only to the shell's copy would leave the screen showing one
-      // model and an export writing another, which is the failure the `instruments.json` block above
-      // was written to prevent, one file over.
-      instruments_->applyManifest(manifestText);
-      std::string manifestError;
-      akseq::config::parseManifest(manifestText, instrumentModel_, &manifestError);
-      // REPORTED, NOT SWALLOWED. A malformed line is a typo the user can fix, and the parser's whole
-      // contract is that it names them rather than dropping them in silence.
-      if (!manifestError.empty()) {
-        std::fprintf(stderr, "instruments.manifest: %s", manifestError.c_str());
-      }
-    }
-  }
+  // THIS BLOCK AND THE MANIFEST BLOCK BELOW NOW LIVE IN ONE HELPER. They were copied into four load paths, and
+  // the session's DRIVER CHANGE — the one path that also needs them — had no copy, so a driver change left
+  // `instrumentModel_` built under the previous driver and the mapping modal's OUTPUT suggestions describing
+  // the wrong catalogue. One construction, every path.
+  rebuildInstrumentModelFromTargetManifest();
 
   // FF4'S OWN NAMES, BY SAMPLE ID, for an FF4 import's track rows. The block above loads the manifest
   // beside the SONG - which for a ROM import is nothing, and the model then carries whatever the FF7

@@ -271,6 +271,16 @@ int main(int argc, char** argv) {
       QStringLiteral("Create a new song: <driver>:<tracks>, e.g. ff7:16. For a headless check."),
       QStringLiteral("spec"));
   parser.addOption(newSongOption);
+  // WHICH DRIVER THE SESSION IS IN, WITHOUT THE MODAL. The Song Info pane's "Current Driver System" change
+  // is otherwise reachable only by clicking through a dialog, so "do the mapping modal's OUTPUT suggestions
+  // follow the currently opened output driver" could not be measured at all -- the user's own report. This
+  // runs the SAME write the accepted dialog runs (`MainWindow::setOutputDriverForCheck` -> `onDriverChange`),
+  // and it is applied BEFORE any song is opened so the catalogue the import resolves is the one in force.
+  QCommandLineOption outputDriverOption(
+      QStringLiteral("output-driver"),
+      QStringLiteral("Put this driver in force for the run (e.g. ff5), as the Song Info pane's change does."),
+      QStringLiteral("id"));
+  parser.addOption(outputDriverOption);
   // Exit by itself after N milliseconds.
   //
   // THIS EXISTS BECAUSE ITS ABSENCE MADE EVERY SMOKE TEST HANG. `--rail`, `--track` and `--report` only
@@ -330,6 +340,20 @@ int main(int argc, char** argv) {
 
   if (parser.isSet(folderOption)) {
     window.setSongFolder(parser.value(folderOption).toStdString());
+  }
+
+  // THE SESSION'S DRIVER, BEFORE ANY SONG. Printed because the measurement this exists for is "which catalogue
+  // did the mapping modal resolve", and a run that silently ignored the flag would otherwise look identical
+  // to one that honoured it. An unknown or non-`Current` id is refused here rather than half-applied.
+  if (parser.isSet(outputDriverOption)) {
+    const QString wanted = parser.value(outputDriverOption).trimmed();
+    const std::string inForce = window.setOutputDriverForCheck(wanted);
+    if (inForce.empty() || inForce != wanted.toStdString()) {
+      std::fprintf(stderr, "--output-driver: '%s' is not a driver this build can run\n",
+                   wanted.toUtf8().constData());
+      return 1;
+    }
+    std::printf("output-driver: %s in force\n", inForce.c_str());
   }
 
   // THE SONG-LIST MODAL IS SUPPRESSED FOR EVERY CHECK RUN — and the decision is made BEFORE any load,

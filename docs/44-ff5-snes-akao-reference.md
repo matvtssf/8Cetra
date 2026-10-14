@@ -4091,5 +4091,133 @@ Rows the song does not load keep the FF5 driver default (no slot envelope to rea
 is not the path a song plays through -- the song route is the one the user hears, and
 it is fixed. `ctest -R 'ff5_|ff4_import'` 9/9, including `ff5_bank`'s envelope check.
 
+---
+
+## 11. Round record — 2026-10-13/14, round 2 (the defects the user names by song)
+
+Probes for this section live in `scratch/ff5/ab/` and each number names the probe that produced it. Every claim
+below was measured this round; nothing is inherited from section 10.
+
+### 11.1 THE OUTPUT CLOCK WAS FROZEN ACROSS A TRACK'S HEADER, AND IT DROPPED EVERY MID-SONG TEMPO (FIXED)
+
+**The user's "tempos are off", and the cause is not a constant.** The two laws were evaluated numerically rather
+than read, and they are exact inverses of each other:
+
+| law | expression | check |
+|---|---|---|
+| target (FF7/PSX), `docs/49`/`AkaoSeq::getTempoInBPM` | `bpm = period * 60*4233600/(48*65536*17361)` = `period * 0.00465120` | 16797 -> 78.12, 20996 -> 97.66, 30327 -> 141.06 |
+| source (SNES V3), `AkaoSnesSeq::getTempoInBPM` | `bpm = 60000000/(48*(125*0x24)) * operand/256` | 72 -> 78.12, 90 -> 97.66, 130 -> 141.06 |
+
+The converter's own pair (`ff5BpmForTempoOperand`, `ff5PeriodForTempoOperand`) round-trips to the same number at
+every operand checked. **There is no wrong constant, and the round does not claim one.** What there is, is a
+mechanism that threw the changes away.
+
+**`build.tick` is the OUTPUT position; `Ff5Event::tick` is the decoder's ABSOLUTE source position.** They are the
+same number only once the first note has been merged, and FF5 writes its opening commands BEFORE its first note.
+So every command in a header block was emitted at output tick 0. Instrumenting the walk
+(`scratch/ff5/ab/probe_tempo_events.cpp`) printed the tick it stood at when each `$F3` arrived:
+
+```
+"111 Tenderness in the Air", 9 source $F3 at ticks 0, 48, 96, 144, 1680, 1728, 1776, 1824, 1872
+  walktick_before = 0 for ALL NINE
+```
+
+The `$F3` handler skips a command seen at tick 0 -- *"a tick-0 `$F3` is already the head tempo the prologue
+wrote"* -- which is true of exactly ONE of those nine. **Eight were dropped**, and the song played its whole
+length at its opening tempo. Restoring them takes one line.
+
+**A command's own tick is a FLOOR on the output position, not an assignment.** `if (ev.tick > build.tick)
+build.tick = ev.tick;` in the merge walk. `MAX` and not `=` because the note accumulator can legitimately be
+AHEAD of the next command: the loop trim below drops notes, and a rest is emitted without a note, so moving the
+clock backwards would duplicate every note between the two positions.
+
+**MEASURED, whole corpus** (`scratch/ff5/ab/probe_tempo_corpus.cpp`, all 67 snapshots, source `$F3` counted
+against emitted `0xE8`):
+
+| | before | after |
+|---|---|---|
+| songs whose emitted count is short of the source's | 17 | **0** |
+| source `$F3` sites | 172 (in 19 songs) | 174 (in 21 songs) |
+| emitted `0xE8` events | 208 | **240** |
+
+Every song now emits its source count plus the single head tempo the prologue writes (`$F3` 0 -> `0xE8` 1,
+`$F3` 9 -> `0xE8` 9, `$F3` 57 -> `0xE8` 58). Exported file, through the shipped path:
+`--rom "FF5SNES/Final Fantasy V (Japan).sfc" --snes-song 10 --replace-bank` now reports
+`snes-tempo: 78.13 BPM (period 16797, 9 tempo event(s) in the sequence)` where it reported **1**; track 1's
+emitted events go 120 -> 128, its loop target `+0xDA` -> `+0x8B`, and the note count is unchanged at 340.
+
+**AND THE SAME FROZEN CLOCK COLLAPSED EVERY OTHER HEADER COMMAND INTO TICK 0** -- octave, program change,
+volume, pan, ADSR and transpose -- so a track's whole opening state arrived at once instead of over its first
+beat. That is recorded here rather than claimed as a fix for the reports it may lie behind: sections 11.4 and
+11.5 are the places to look for those.
+
+**Still open.** The law's SHAPE across the corpus's operand range (18..250) is the only tempo question left. The
+cartridge bound measured this round: on "A New Origin" (operand 90 -> 78.1 ticks/s under the law) the fastest
+voice keys on every **2-3 frames** (`capture_intro2.py` + `probe_cart_tick_rate.py`), which for 3-tick notes is
+**90-135 ticks/s** -- within 1.15-1.7x of the law, i.e. the right order and not a factor of four. No corrective
+constant is applied and none should be invented from that spread; the residual is the length of the note the
+onset train actually carries, which the capture cannot name.
+
+### 11.2 THE MAPPING MODAL'S OUTPUT SUGGESTIONS FOLLOW THE OUTPUT DRIVER, AND ONE PATH DID NOT (FIXED)
+
+**The user's "output suggestions don't seem to always map to the currently opened output driver".** The
+suggestions score the INPUT row's name and GM patch against `instrumentModel_`, and `InstrumentMappingDialog`
+resolves its target bank from the caller's `targetBank` and reports `modelDescribesTarget_` when the model's
+instrument count matches it.
+
+**The measurement had no instrument, so one was added.** The session's driver is otherwise reachable only by
+clicking through the Song Info pane's change dialog, so `--output-driver <id>` was added
+(`ui/main.cpp`, `MainWindow::setOutputDriverForCheck`, and `onDriverChange`, which is the SAME write the accepted
+dialog performs -- a check that set the id alone would pass whether or not the real path refreshed anything).
+Two runs of the shipped headless path, the trace switch `AKSEQ_NAMES_TRACE`:
+
+```
+--rom "FF5SNES/Final Fantasy V (Japan).sfc" --snes-song 0 --shot-dialog map
+  row 32 in '#32 oboe'    out '31: oboe2 (GM 68) - closest match'
+  row 33 in '#33 trumpet' out '49: trumpet (GM 56) - closest match'
+  row 34 in '#34 strings' out '42: strings (GM 48) - closest match'
+
+... the same three rows with --output-driver ff5 in force
+  row 32 in '#32 oboe'    out '31: oboe2 (GM 68) - closest match'
+  row 33 in '#33 trumpet' out '49: trumpet (GM 56) - closest match'
+  row 34 in '#34 strings' out '42: strings (GM 48) - closest match'
+```
+
+So the suggestions DO follow the output driver, and the driver is named as FF7 in the label's GM numbers because
+FF7 is the only target this build produces (`drivers()` marks ff4/ff5/ff6 `Current` because they can be LOADED,
+which is what `runningDriver()` feeds the ARAM budget; there is no SNES output writer).
+
+**BUT THE SECOND DRIVER EXPOSED A REAL DEFECT, WHICH WAS THAT THE DRIVER CHANGE NEVER REBUILT THE MODEL.**
+`onDriverChange` set `currentDriverId_` and called `refreshSongPanel()`, which fills the Song Info pane and never
+touches `instrumentModel_`. So after a driver change the OUTPUT column kept the catalogue of the driver the
+session was in BEFORE the change. And `targetInstrumentManifestPath()` returned **empty** for every driver but
+ff7, which made four callers fall back to `instrumentManifestPath()` -- "instruments.json beside the SONG" -- and
+for an FF5 ROM song that is `FF5SNES/instruments.json`: **398 rows of the SOURCE library's own sample names.**
+Measured at the function, before the fix, `runningDriver().id == "ff5"` returned empty, and the fallback path
+resolves to `FF5SNES/instruments.json`. That is the source bank's words applied to a target program, which is the
+defect the function's own comment says it exists to prevent.
+
+**The fix, in `ui/shell.cpp`:** the model construction that was copied into four load paths now lives in one
+helper, `rebuildInstrumentModelFromTargetManifest()`, called by every load path AND by the driver change; and
+`targetInstrumentManifestPath()` answers the project's own FF7 catalogue when the running driver has none of its
+own, because this build produces exactly one target. Both copies of the model -- the shell's and the pane's --
+are rebuilt, so an export and the screen cannot disagree.
+
+**Before/after at the measurement above:** the FF5-driver run's label is `oboe2 (GM 68)`, a row of
+`FF7PSF/instruments.json` (program 31, `gm_patch` 68), NOT `sfx3`/`Sample 42 (...)` from the source library.
+The check that would have caught the absence: run the modal with `--output-driver ff5` and read the three rows --
+with the old fallback the label is the source library's, whose entries carry names like
+`Sample 42 (per-song slot 38, 352 samples, used by 1 songs)` and `gm_patch` 80/82/83 or 128 rather than a GM
+melodic patch.
+
+**AND THE OUTPUT DRIVER IS NOT THE ONLY THING TYING THE MODEL TO THE SESSION.** The rebuild now happens on every
+load, which is what the previous behaviour did too; the change is that the DRIVER CHANGE is a path that refreshes
+it, and that a driver with no catalogue of its own resolves to the one this build writes.
+
+**Scope note for the Lead, because two files are outside this task's stated write scope:** `ui/main.cpp` gained
+the `--output-driver` option and its application, and `ui/shell.h` gained the two declarations
+(`setOutputDriverForCheck`, `onDriverChange`) plus `rebuildInstrumentModelFromTargetManifest`. They are the
+measurement instrument the user's report could not be checked without.
+
 
 

@@ -682,7 +682,8 @@ class MainWindow : public QMainWindow {
   [[nodiscard]] QString instrumentManifestPath() const;
   // THE MANIFEST OF THE SET THE SEQUENCE IS BEING CONVERTED INTO - selected by the running driver, not
   // by the song's folder, so a ROM import gets the FF7 catalogue rather than the FF4 list that sits in
-  // an FF4SNES song folder. Empty when no implemented driver owns a catalogue.
+  // an FF4SNES song folder. Answers the project's own FF7 catalogue when the running driver has none of its
+  // own, because a source game's sample list is not a target set (see the definition's measurement).
   [[nodiscard]] QString targetInstrumentManifestPath() const;
   // The frameless window's title strip. `QWidget::setWindowTitle` is NOT virtual, so there is no override to
   // hang this on; every caller goes through this helper instead, which sets both the OS title (the task
@@ -809,6 +810,14 @@ class MainWindow : public QMainWindow {
   // THE SONG INFO PANE'S "Current Driver System" CHANGE BUTTON: build the modal, and if it is accepted put
   // the chosen driver in force. The pane asks and this writes, the same split every other pane action uses.
   void openDriverChangeDialog();
+  // PUT A DRIVER IN FORCE WITHOUT THE MODAL, for a headless check. This is the same write the accepted dialog
+  // performs (`onDriverChange`), not a second path: the check exists to measure what the SESSION does when the
+  // output driver changes, and a stub that set the id alone would measure nothing. Returns the driver id that
+  // ended up in force, or empty when the id is not a `Current` driver this build can run.
+  [[nodiscard]] std::string setOutputDriverForCheck(const QString& driverId);
+  // The write itself, separated from the modal so the check and the click share one body: a check that set
+  // `currentDriverId_` on its own could pass while the path a user takes did nothing.
+  void onDriverChange(const QString& driverId);
   // Why the metre field reads what it does, for the report: blank has two causes and they need different fixes.
   QString meterFieldDebug_;
   // The mixer's mute/solo semantics. Solo is expressed to the Player as "mute everything else" rather
@@ -855,6 +864,16 @@ class MainWindow : public QMainWindow {
   void buildUi();
   void applyTheme();
   void refreshFromModel();
+  // REBUILD THE OUTPUT CATALOGUE THE MAPPING MODAL'S SUGGESTIONS SCORE AGAINST.
+  //
+  // `refreshFromModel` builds it from the PLAYER's bank, which for a source import is the SOURCE game's bank,
+  // and then overlays the catalogue at `targetInstrumentManifestPath()`. Every load path needs that same
+  // construction, and the one path that did not have it is the session's DRIVER CHANGE: `onDriverChange`
+  // switched the driver and refreshed the panes, so the suggestions kept the model built under the previous
+  // driver. This helper is the single place the construction lives, so a path that changes which catalogue is
+  // the target cannot leave the model behind. Both the pane's copy and the shell's are rebuilt, because the
+  // pane shows the model and the shell converts with it.
+  void rebuildInstrumentModelFromTargetManifest();
   // The folder's .psf/.minipsf files, in the sorted order the modal lists them. One helper for both the
   // dialog and the check that photographs it, so the two cannot disagree about what a row is.
   [[nodiscard]] std::vector<std::filesystem::path> folderSongPaths() const;
