@@ -100,35 +100,59 @@ inline constexpr double kFf6DelayTickHz = kFf6Timer0Hz;
 // absolute scale" and it is not re-litigated here.
 inline constexpr double kFf6TicksPerQuarter = 48.0;
 
-// FF6's LFO rate law, docs/50 section 2.1's derivation AT THE DEPTH THE HANDLERS ACTUALLY PASS:
+// FF6's LFO rate law. THE DOCUMENTED FORM WAS OVER-GENERALISED FROM A SINGLE ANCHOR; this is the
+// correction, measured from the cartridge at 1.000 rows per emulated frame.
 //
-//     increment = max(4, floor( ((rate + 1) x 256) / max(depth, 1) ))   (low 2 bits cleared)
-//     f_LFO     = increment x TICK_HZ / 512
+// WHAT THE DRIVER DOES, read to the end of the per-tick step (ARAM `$1302..$133B`) and of the rate law it
+// calls (`$133C..$1365`):
 //
-// giving 0.144 Hz at rate 0 up to 9.25 Hz at rate 63 **when depth is 255**, and A LARGER RATE IS A FASTER
-// LFO. The derivation was inverted in the first draft of docs/49 - `f = 9.2166 / (rate + 1)` - because a
-// disassembler printed `dp,dp` operands in encoding order and transposed the rate and depth registers.
+//     handler `$12E3`:  operand 2 -> the rate law's DIVISOR (`mov dp,a $98`)
+//                       operand 3 -> `and a,#$3f`, the RATE (0..63)
+//                       -> increment at `$F7C0+x` (low) / `$F7C1+x` (high)
+//     step    `$1302`:  YA = increment; --YA; YA = phase + YA; phase = YA    (phase is `$F7C0+x`)
+//                       ... then the depth law, then the output at `$F8C0+x`
+//     rate law `$133C`: `and a,#$3f` / `inc a` / YA = a<<8 / YA /= depth / (YA>>2)<<2 / min 4
 //
-// THE DEPTH IS WHY THE SIMPLE FORM IS NOT ENOUGH. `f = 0.144 x (rate + 1)` is that law with `depth` set to
-// 255, and the corpus's depths are 12..255 with the mode in the low band, so the simple form is wrong for
-// almost every site: at rate 47 and depth 18 the coupled law gives `increment` 672 where the simple form
-// gives 12,288, an 18x error. The coupled law below is what the driver's own `$133C` computes.
+// so `increment = max(4, ((rate + 1) x 256 / max(depth,1)) & ~3)` -- the COUPLED LAW this project already
+// implements, and it is CORRECT.
 //
-// `kFf6LfoHzPerRateStep` is the DOCUMENTED simple form's slope, kept because `ff6ConvertLfoRate` (the
-// depth-255 special case) is the derivation the tests pin; the emitter uses the coupled overload.
+// WHAT WAS WRONG IS THE SCALE FACTOR. docs/50 §2.1 pins `f = increment x 36.8664 / 512` on ONE anchor: at
+// `depth 255, rate 0` the increment is 256 and the doc says 0.144 Hz, and `256 x 36.8664 / 512 = 0.144`.
+// That anchor is consistent with the simple form and does NOT generalise. MEASURED on the cartridge
+// (`scratch/ff6/lfo_cells.py`, `$F8C0+x` sampled once per emulated frame for 40 s): **increment 512 gives
+// 0.485 Hz**, half period 62 frames at 60.0988 fps. The `/512` form predicts **36.87 Hz for that voice --
+// 76x the measurement.**
+//
+// The measured point fixes the scale instead:
+//
+//     f = increment x kFf6LfoStepHz / kFf6LfoPhaseWord
+//
+// `kFf6LfoPhaseWord` is `2 x 65536`: the phase word is 16 bits and the driver's triangle negates the output
+// at each half period, so one full cycle is two wraps. `kFf6LfoStepHz` is then fixed by the measurement at
+// **124.0736 Hz** for increment 512 (`0.4847 x 131072 / 512`).
+//
+// THE ONE THING NOT EXPLAINED, stated rather than hidden: the driver's OWN timer init (ARAM `$0F8D`) writes
+// `#$27` to `$FA` with `$F1 = 06` then `07` -- T0 enabled and started -- and `8000/(256-$27)` = **36.8664
+// Hz**. That timer is real and confirmed, and IF the step ran once per timer interrupt the law would be
+// `f = increment x 36.8664 / 131072`, which reproduces docs/50's single anchor EXACTLY (increment 256 ->
+// 0.1440 Hz) and gives **0.1440 Hz** for increment 512. The cartridge gives **0.4847 Hz**. So the timer and
+// the live measurement DISAGREE by 3.366x, and this constant is calibrated on the measurement because that
+// is the thing the user hears. Which of the two is authoritative is R-1's open half: every reading of the
+// step routine checked so far advances the phase by the full increment once per event (`movw ya,$98` /
+// `mov a,!$f7c0+x` / `movw ya,$98` / `addw ya,$c0`), so the event rate itself is what differs.
+inline constexpr double kFf6LfoStepHz = 124.0736;      // measured: 0.4847 Hz at increment 512
+inline constexpr double kFf6LfoPhaseWord = 131072.0;   // 2 x 65536: one cycle is two half-period wraps
+
+// The simple form's slope AT THE DEPTH docs/50's single anchor used. Kept ONLY so the historical derivation
+// and `ff6ConvertLfoRate` (the depth-255 special case the tests pin) stay reproducible -- it is NOT the
+// general law, and it is named so a reader cannot mistake it for one.
 inline constexpr double kFf6LfoHzPerRateStep = 0.144;
+inline constexpr double kFf6LfoDocumentedAnchorHz = 0.144;  // depth 255, rate 0 -- ONE point
 inline constexpr double kFf6LfoIncrementPerRateStep = 256.0;
 
-// FF6's TICK RATE, and the one number in this file that is a driver constant rather than a measurement:
-// `8000/(256-$27)` = 36.8664 Hz is the SPC700 timer interrupt, and the driver's per-tick dispatcher at ARAM
-// `$042E` runs from it (docs/49 section 6). The LFO's phase accumulator advances once per tick, so the
-// frequency is `increment/65536` cycles per tick over a half period, i.e. `increment x TICK_HZ / 512`.
-//
-// WHAT IS *NOT* VERIFIED: that the dispatcher really runs once per timer interrupt and not at some divisor
-// of it. MEASURED on the live `216 uh` dump the increment is 680 with a period of about 96 steps, and the
-// trace shows that voice's pitch reversing on a **~1,400-2,300 frame** half period - which puts the step
-// rate in the tens of Hz, consistent with 36.87 Hz and NOT with the 5.46 Hz an earlier autocorrelation
-// claimed. docs/50 section 2.1 already lists the combination as unmeasured; it stays listed.
+// FF6's TIMER, and its relation to the LFO. `8000/(256-$27)` = 36.8664 Hz is the SPC700 timer interrupt and
+// the driver really does start it (`$0F8D`, above); the DELAY counters run on it. The LFO's phase
+// accumulator does NOT: see `kFf6LfoStepHz`, which is measured, and R-1 for the unexplained 3.366x.
 inline constexpr double kFf6LfoTickHz = kFf6Timer0Hz;
 
 // FF7's side of the same contract, from the player's own law: `kAkaoVibratoRate1Hz / code`, so a LARGER

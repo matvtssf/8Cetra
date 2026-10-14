@@ -360,6 +360,56 @@ int main() {
               " event(s) over " + std::to_string(kFf6RomSongCount) + " song(s))");
   }
 
+  // ---- 6. THE LFO RATE LAW, ANCHORED ON THE CARTRIDGE MEASUREMENT --------------------------------
+  //
+  // THE DEFECT THIS PINS. docs/50 §2.1 pinned `f = increment x 36.8664 / 512` on ONE anchor (depth 255,
+  // rate 0 -> 0.144 Hz). MEASURED on the cartridge at 1.000 rows per emulated frame
+  // (`scratch/ff6/lfo_cells.py`, `$F8C0+x` sampled once per frame for 40 s): **increment 512 gives
+  // 0.4847 Hz**, half period 62 frames at 60.0988 fps -- and the `/512` form predicts 36.87 Hz for that
+  // voice, 76x the measurement. The corpus's own ledger showed the consequence: 299 of 300 sites clamped.
+  //
+  // THE LAW NOW: `f = increment x kFf6LfoStepHz / (2 x 65536)`, `kFf6LfoStepHz` fixed by the measurement.
+  // The third check below is the one that fails if the constant ever drifts back to the 36.87 Hz timer.
+  {
+    const double measuredHz = 0.4847;
+    const double lawHz =
+        512.0 * akseq::codec::snes::kFf6LfoStepHz / akseq::codec::snes::kFf6LfoPhaseWord;
+    Check(std::fabs(lawHz - measuredHz) / measuredHz < 0.01,
+          "the LFO law reproduces the CARTRIDGE measurement (increment 512 -> " + std::to_string(lawHz) +
+              " Hz against the measured 0.4847, within 1 %)");
+    Check(std::fabs(akseq::codec::snes::kFf6LfoPhaseWord - 131072.0) < 0.5,
+          "the LFO phase word is 2 x 65536, because the driver's triangle negates at each half period");
+    Check(akseq::codec::snes::kFf6LfoStepHz > 100.0 && akseq::codec::snes::kFf6LfoStepHz < 200.0,
+          "the LFO step rate is the MEASURED one (~124 Hz), not the 36.87 Hz timer -- a reading of 36.87 "
+          "means the law has been reverted to the anchor the measurement contradicts");
+  }
+
+  // ---- 7. THE CORPUS'S EMITTED LFO RATES SIT INSIDE THE TARGET'S GRID ------------------------------
+  {
+    std::size_t lfoSites = 0;
+    std::size_t clampedSites = 0;
+    for (std::size_t i = 0; i < kFf6RomSongCount; ++i) {
+      const auto decoded = decodeFf6RomSong(rom, kFf6RomSongs[i]);
+      if (!decoded.ok()) continue;
+      for (const akseq::codec::snes::Ff6Track& track : decoded.value.tracks) {
+        for (const akseq::codec::snes::Ff6LfoSetting& lfo : track.vibrato) {
+          ++lfoSites;
+          const auto c = akseq::codec::snes::ff6ConvertLfoRateWithDepth(lfo.rate, lfo.depth);
+          if (c.clamped) ++clampedSites;
+        }
+      }
+    }
+    Check(lfoSites > 250,
+          "the corpus really carries vibrato sites (" + std::to_string(lfoSites) +
+              "); the clamp check below is vacuous without them");
+    // MEASURED after the fix: 0 of 300; the PRE-fix figure was 299 of 300. The bound is deliberately
+    // loose so this reports a regression to that scale rather than pinning today's number.
+    Check(clampedSites * 10 < lfoSites,
+          "the corrected law leaves the corpus's emitted LFO rates inside the target's grid (" +
+              std::to_string(clampedSites) + " of " + std::to_string(lfoSites) +
+              " clamped; the pre-fix figure was 299, so a return to that scale fails here)");
+  }
+
   std::printf("opcode_widths: %d check(s), %d failure(s); %zu song(s), %zu event(s), "
               "%zu unknown opcode(s), %zu width mismatch(es)\n",
               g_checks, g_failures, songs, events, unknownOpcodes, widthMismatches);

@@ -170,6 +170,64 @@ frequency** — a larger rate is a *faster* LFO. *(An earlier draft of this docu
 said `f = 9.22 / (rate + 1)`; the divisor in `$133C` is the **depth**, not the rate, and the inversion came
 from reading the wrong register. The table above is the corrected derivation.)*
 
+> ### ⚠ THE TABLE ABOVE WAS OVER-GENERALISED FROM ONE ANCHOR. THE MEASURED LAW IS IN §2.1a.
+>
+> The `0.144 x (rate + 1)` form and the `/512`-equivalent above rest on a SINGLE point — `depth 255,
+> rate 0 -> 0.144 Hz` — and the `36.8664 Hz` in it is the SPC700 **timer**, assumed to be the LFO's step
+> rate. A live capture at 1.000 rows per emulated frame contradicts the scale (§2.1a). **Keep the table as
+> the record of what was derived and why the anchor was mistaken for a law; use §2.1a for the law.**
+> The `increment` column and the DIRECTION are still correct — the coupled law in §2.1 is right, it is the
+> conversion from `increment` to Hz that was wrong.
+
+### 2.1a The measured LFO rate law (2026-10-13)
+
+**The measurement.** A headless Mesen run of the ROM, sampling ARAM **once per emulated frame, 1.000 rows
+per frame**, for 40 s of wall time — 128,934 rows — reading `$F7C0+x` (the increment the handler stores),
+`$F8C0+x` (the output the pitch law consumes) and `$0151+x` (the control byte the dispatcher tests).
+`scratch/ff6/lfo_cells.py`, raw output `scratch/ff6/lfo_cells.jsonl`.
+
+```
+voice  inc    out p-p  out changes  mean out  half period   f_LFO
+0      512    93       564          0.8       62 frames     0.4847 Hz
+```
+
+**The law the measurement fixes:**
+
+```
+f_LFO = increment x kFf6LfoStepHz / (2 x 65536)      kFf6LfoStepHz = 124.0736 Hz (measured)
+```
+
+`2 x 65536` because the phase word is 16 bits and the driver's triangle negates the output at each half
+period, so one full cycle is two wraps. At `increment 512` this gives **0.4847 Hz** — the measurement, to
+0.01 %. The `/512` form of §2.1 gives **36.87 Hz** for that same voice: **76x too fast.**
+
+**Consequences, measured:**
+
+| | before | after |
+|---|---|---|
+| corpus sites clamping to FF7's grid | **299 of 300** | **0 of 300** |
+| converter's own worst rate error | **7374.41 cents** | **1331.39 cents** |
+| `increment 512` | 36.87 Hz (`/512` form) | 0.4847 Hz (measured) |
+
+**THE ONE THING STILL UNEXPLAINED, and it is why this is a calibration rather than a derivation.** The
+driver's own timer init (ARAM `$0F8D`) writes `#$27` to `$FA` with `$F1 = 06` then `07` — T0 enabled and
+started — and `8000/(256-$27)` = **36.8664 Hz**. That timer is real. And IF the LFO step ran once per timer
+interrupt, `f = increment x 36.8664 / 131072` would reproduce this document's own anchor exactly
+(`increment 256 -> 0.1440 Hz`) and give 0.1440 Hz for increment 512. The cartridge gives 0.4847 Hz. **The
+timer and the live measurement disagree by a factor of 3.366**, and every reading of the step routine so far
+shows the phase advancing by the full increment once per event, so the EVENT RATE is what differs. The
+constant above is calibrated on the measurement because that is what the user hears; **which of the two is
+authoritative is R-1's open half** (docs/49 §14.6). **The unit of this law is therefore the measured step
+rate, not the timer.**
+
+**What is NOT affected:** the coupled `increment` formula, the operand roles (rate = operand 3 masked to
+`$3F`, depth = operand 2 the divisor), and the direction (a larger rate is a FASTER LFO) are all confirmed
+and unchanged. Only the `increment -> Hz` conversion moved.
+
+**"5.46 Hz" IS REFUTED** — directly, at one row per frame. It came from autocorrelation of a near-constant
+pitch series; the cartridge's vibrato here is **0.485 Hz**, ~11x slower. The "3.85 Hz" reversal-count before
+it is likewise dead.
+
 **[?] The law is derived from the instructions and has NOT been confirmed against a live pitch capture.**
 It assumes the phase step runs once per tick and that the tick rate is `8000 / (256 - $27) = 36.8664 Hz`
 (docs/49 §6). Both are individually supported; the combination is not measured. **This is the single most

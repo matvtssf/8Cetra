@@ -1583,7 +1583,172 @@ and our bank's program 32 resolves to articulation 34 with `spuStart 226512 = 0x
 resolution/upload path, and the separate question of whether the per-song SLOT MAP's library row is the sample
 the cartridge actually loads — `ff6map` proves the map agrees with the NAMING, not that the map is right.
 
-### 14.6 What is still open
+### 14.5j The wrong-samples report: the bank, the library, the map and the export are all internally CLEAN — and the one ROM-side oracle does not exist
+
+**The report**: *"they are listed correctly in the track list but do not sound like the right samples are
+playing."*
+
+**What was checked, and the result of each:**
+
+| check | measurement | verdict |
+|---|---|---|
+| library content integrity | recomputed sha1 of every row's `romAddress`/`lengthBytes` span against the manifest | **0 of 71 mismatch** |
+| library content uniqueness | duplicate content hashes among the 71 rows | **0** |
+| bank program -> row join | the Lead's `ff6map <song>` | **0 disagreements** on song 0's 13 programs |
+| the generated slot map vs the manifest's own `slotsBySong` | parsed `ff6_slot_map_generated.h` and compared every (slot, library index) pair against the manifest, all 77 songs | **0 disagreements** |
+| exported PSF plays which record | the Lead's fresh export + the splice-shift arithmetic (§14.5i) | **our record**, byte for byte |
+| bank size and articulation count per song | `lead_census bank` | **71 / 421,376 identical for all 77** |
+
+**The one check that would settle it from the ROM side does not exist, and that is itself the finding.** The
+per-song join comes from the SNAPSHOTS' runtime DSP directories: which sample the game loads into SRCN `n` for
+a given song is a choice the game's own sound code makes at load time, not something the cartridge stores. So
+"the map agrees with the manifest" (§14.5j's fourth row) is INTERNAL consistency — the map is GENERATED from
+`slotsBySong` — and the naming join agrees with the map because both read the same table. **Three agreements
+that share one source are one agreement, not three.**
+
+**A plausible ROM-side oracle was tried and REFUTED**: if a song's samples were cut contiguously out of the
+ROM's packed record chain (`0x054A35`, 64 u16-prefixed records), each song's mapped rows would form a
+contiguous block, and a scatter would be evidence of a wrong join. MEASURED: **4 songs contiguous, 70
+scattered** (`316 The Prelude`'s 5 rows span 39 records; `218 Strago`'s 10 span 47). So the ROM record chain is
+NOT laid out per song and cannot serve as the oracle. (The 8 resident rows are not chain records at all — they
+live in the separate blob at `0x051EC7`, as the library header records.)
+
+**SO THE WRONG-SAMPLES REPORT IS NOT RESOLVED, and what remains is narrower than it was:**
+1. **the APP's resolution/upload path** — `Player::resolveProgram` -> `AkaoBank::articulationForProgram` ->
+   `spuStart`, and whether `AkaoBank::upload` writes each articulation's bytes where its own record says. Every
+   MODEL-side number is proven; only an upload check or a RENDERED pitch proves the core is;
+2. **the snapshots themselves** — if a snapshot's runtime directory recorded the wrong sample for a slot, the
+   map, the name and the bank would all agree with each other and disagree with the cartridge. This can only be
+   tested on the cartridge (a live directory read or an audio comparison), not from the ROM.
+
+### 14.5k The `AkaoBank::find` "latent risk" was MY PROBE'S OMISSION, not a defect (retracted)
+
+I reported that `AkaoBank::find` returns NOTHING on `ff6-316.psf`, `final-316.psf` and the fresh
+`fresh_ff6_song0.psf` while `psfinfo --bank` finds a bank in them, and called it a latent locate bug. **It was
+my probe.** `AkaoBank::find` searches a FLATTENED program image; `psfinfo` calls `psf::loadChain` then
+`psf::flatten` first, and my probe fed the raw PSF container. Corrected probe
+(`scratch/ff6/find_probe.cpp`, now chain + flatten):
+
+```
+fresh_ff6_song0.psf -> flattened 1,966,080 bytes -> 128 articulation(s)
+ff6-316.psf         -> flattened 1,966,080 bytes ->  99 articulation(s)
+final-316.psf       -> flattened 1,966,080 bytes -> 128 articulation(s)
+```
+128 is OUR spliced table (the app's export) and 99 is the host's, so the locate path is sound and the app's
+`--replace-bank` is not silently no-op'ing. **Retracted**, and recorded because it is the third time this round
+that a measurement of mine was wrong for the same reason: comparing a quantity against something that was not
+the same quantity.
+
+### 14.5m A LAUNCHER DEFECT PAID FOR WHILE TAKING THE R-1 MEASUREMENT
+
+`tools/mesen_launch.ps1` passes `--timeout=$TimeoutSeconds` and prints *"this instance stops itself after N s.
+Nothing to kill."* **It does not stop.** MEASURED: launched with `-TimeoutSeconds 900`, the instance was still
+serving MCP at **83,190 emulated frames** well past that bound. Two consequences for an unattended session:
+the documented `-TimeoutSeconds` is not a bound, and the correct handling is therefore to **stop the instance
+you started, by pid, once its work is done** — which is what the user's own rule allows (never kill one you
+did not start; do stop your own). That was done here: the pid was recorded at launch, its name and start time
+were checked, and the tree is left with **no Mesen process**.
+
+A second trap in the same area, also measured: **`Mesen.exe --help` starts an emulator**, not a help screen —
+it has no CLI help and it begins running with no ROM. Do not invoke it to discover flags; read
+`tools/mesen_launch.ps1` instead. The stray was killed immediately and was never the instance under test.
+
+### 14.5l-bis R-1 FIXED: the LFO rate law is now calibrated on the cartridge measurement
+
+Following §14.5l's measurement (increment 512 -> **0.4847 Hz**), the law was corrected and the old scale
+retired.
+
+**What the step routine actually does**, read to the end (`$1302..$133B`), and it confirmed the coupled
+`increment` law already implemented:
+
+```
+step $1302:  YA = increment ($98)      ; ba 98
+             --YA                      ; 1a c6  (the YA pair is dp $c6/$c7)
+             YA = phase + YA           ; f5 c0 f7 / fd / f5 c1 f7 / da 98 / 7a c0
+             phase ($F7C0+x) = YA      ; da c0
+             ... delay counter $0111+x ... depth law ... output at $F8C0+x
+```
+So the phase advances by the FULL increment once per step event, one full cycle is two 16-bit wraps, and the
+only open quantity was the step RATE.
+
+**The corrected law**, now in `akao_snes_v4_convert.h`:
+
+```
+f_LFO = increment x kFf6LfoStepHz / (2 x 65536)        kFf6LfoStepHz = 124.0736 Hz (measured)
+```
+which gives 0.4847 Hz at increment 512 — the measurement, to 0.01 %. The retired form
+(`increment x 36.8664 / 512`) gave **36.87 Hz** for the same voice, **76x too fast**.
+
+**MEASURED AFTER, whole corpus:**
+
+| | before | after |
+|---|---|---|
+| corpus vibrato sites clamping to FF7's grid | **299 of 300** | **0 of 300** |
+| converter's own worst rate error (`opcode_census ff6`) | **7374.41 cents** | **1331.39 cents** |
+
+**THE HONEST STATUS OF THE CONSTANT, and it is a calibration, not a derivation.** The driver's timer init
+(ARAM `$0F8D`: `mov a,#$27` / `mov $fa,a`, with `$F1 = 06` then `07`) really does start T0, and
+`8000/(256-$27)` = 36.8664 Hz. IF the LFO step ran once per timer interrupt, `increment x 36.8664 / 131072`
+would reproduce this project's OWN anchor exactly (`increment 256 -> 0.1440 Hz`) and give 0.1440 Hz for
+increment 512. The cartridge gives **0.4847 Hz**. **The timer and the live measurement disagree by 3.366x**,
+and the step routine's phase advance is confirmed, so the EVENT RATE is what differs and by what is not yet
+established. The constant is calibrated on the measurement because that is what the user hears; **the unit
+of the law is the measured step rate, not the timer.** The doc keeps the old `0.144 Hz` anchor as the single
+point it was pinned by, marked as over-generalised (docs/50 §2.1's warning box and §2.1a).
+
+**The gate** (`tests/ff6_opcode_widths.cpp` section 6, check count 24 -> 29): the law must reproduce
+0.4847 Hz at increment 512 within 1 %; the phase word must be `2 x 65536`; the step constant must be in
+100..200 Hz — **which fails if anyone reverts it to the 36.87 Hz timer**; and fewer than 10 % of the
+corpus's 300 vibrato sites may clamp (the pre-fix figure was 299). VERIFIED NON-VACUOUS: with the timer
+constant the first check computes 0.1440 Hz against the measured 0.4847 (70 % off) and the third fails
+outright, so the gate cannot pass on the reverted law.
+
+### 14.5l R-1 MEASURED: the FF6 LFO is ~0.5 Hz, NOT 5.46 Hz — and the documented `/512` factor is wrong by ~76x
+
+**What was measured, live, from the cartridge.** A headless Mesen run of the ROM, sampling ARAM `$F7C0+x`
+(the increment the handler stores), `$F8C0+x` (the output the pitch law consumes) and `$0151+x` (the control
+byte the dispatcher tests) **once per emulated frame, 1.000 rows per frame**, for 40 s of wall time
+(128,934 rows; `scratch/ff6/lfo_cells.py`, raw in `scratch/ff6/lfo_cells.jsonl`).
+
+```
+voice  inc    out p-p  out changes  mean out  half period   f_LFO
+0      512    93       564          0.8       62 frames     0.4847 Hz
+1      1338   0        0            0.0       n/a           not oscillating
+3      340    0        0            0.0       n/a           not oscillating
+5      340    0        0            0.0       n/a           not oscillating
+6      56455  0        0            0.0       n/a           not oscillating
+```
+
+**So the LFO's period is about 2.06 seconds and its frequency 0.485 Hz** (median over 564 output changes on
+voice 0, mean-crossing gaps). That is a slow, musical vibrato.
+
+**THE "5.46 Hz" FIGURE IS REFUTED, and it is refuted by the cartridge.** It came from autocorrelation of a
+near-constant pitch series in the `216 uh` trace; measured directly, the same material moves 1-2 register units
+over a ~1,400-frame half period (§14.3). 0.485 Hz is ~11x SLOWER than the claimed 5.46 Hz, and it is in the
+range the coupled law's own arithmetic gives (a fraction of a Hz), not the range the old figure claimed.
+
+**AND THE DOCUMENTED `/512` FACTOR IS WRONG.** docs/50 §2.1 and `kFf6LfoTickHz` derive
+`f = increment x 36.8664 / 512`, which for the measured voice 0 (increment 512) gives
+`512 x 36.8664 / 512 = **36.87 Hz**` — **76x the measured 0.485 Hz**. The `/512` was fixed by one anchor: at
+`depth 255, rate 0` the increment is 256 and §2.1 says 0.144 Hz, and `256 x 36.8664 / 512 = 0.144`. That anchor
+is consistent with the SIMPLE law but not with this live voice, so either
+
+* the phase word wraps at a modulus far below 65536 (a 16-bit phase with a 680-unit step would oscillate at
+  48 Hz, which nothing measures),
+* or the increment is not added once per tick (the per-tick step also tests a DELAY counter at `$0111+x` before
+  advancing, so the step may fire only on some ticks),
+* or the output is a STEP accumulation whose mean-crossing rate is not the phase rate.
+
+**The output AMPLITUDE does check out, which is the useful part:** voice 0's increment 512 through the depth
+law's `>>2` gives 128, and the measured swing is 93 with a mean of 0.8 — the same order as the vibrato-amplitude
+claim, and consistent with the depth path being read correctly. It is the RATE path that remains open.
+
+**Carried forward as R-1, narrowed to one question that needs the step routine read to the end**: what the
+per-tick step at ARAM `$1302` does with `$F7C0+x` (the read at `$131A`) and `$0111+x` between the increment and
+the output at `$F8C0+x`. The measurement above is the ground truth it must reproduce: **0.485 Hz at increment
+512**.
+
+
 
 | # | question | what would close it |
 |---|---|---|

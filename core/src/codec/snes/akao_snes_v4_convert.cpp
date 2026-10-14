@@ -329,9 +329,12 @@ Ff6LfoConversion ff6ConvertLfoRateWithDepth(int rate, int depth) noexcept {
   increment &= ~static_cast<std::int64_t>(3);
   if (increment == 0) increment = 4;
 
-  // ONE PHASE STEP PER TICK, and the phase word is 16 bits: the accumulator adds `increment` per tick and
-  // wraps, so one cycle is `2 * 65536 / increment` ticks.
-  out.sourceHz = static_cast<double>(increment) * kFf6LfoTickHz / 512.0;
+  // ONE PHASE STEP PER STEP EVENT, and the phase word is 16 bits: the accumulator adds `increment` and the
+  // driver's triangle negates the output at each half period, so one full cycle is TWO wraps --
+  // `2 x 65536 = kFf6LfoPhaseWord`. The step rate is `kFf6LfoStepHz`, which is MEASURED (0.4847 Hz at
+  // increment 512), NOT the SPC700 timer -- see that constant's comment and docs/49 R-1 for the
+  // unexplained 3.366x between the driver's started timer and the LFO's actual step rate.
+  out.sourceHz = static_cast<double>(increment) * kFf6LfoStepHz / kFf6LfoPhaseWord;
 
   const double wanted = kFf7LfoHzAtRate1 / out.sourceHz;
   int code = static_cast<int>(std::lround(wanted));
