@@ -3709,6 +3709,33 @@ cartridge rates, convert them to the keys they imply through the same articulati
 with the keys our decoder produces for those notes -- a systematic offset of a whole number of octaves names the
 cause (keys decoded too high, or a unity too low for those samples).
 
+**THAT MEASUREMENT HAS NOW BEEN TAKEN, AND IT POINTS AT THE ARTICULATIONS RATHER THAN AT THE KEYS.**
+`probe_implied_keys.py`: through our own articulation (unity U, fine F) a cartridge rate R implies the key
+`K = U - F/100 + 12*log2(R/4096)`; compare that with the keys we decode for the same program:
+
+| program | unity/fine | our keys | implied keys | median |
+|---|---|---|---|---|
+| 32 | 70, +84 | 77..86 | 58.8..74.1 | **+8.0** |
+| 33 | 65, +75 | 72..**105** | 36.0..70.1 | **+11.9** |
+| 34 | 70, +76 | 74..74 | 42.2..74.0 | **+10.0** |
+| 35 | 69, +1 | 63..88 | 51.0..76.0 | **+0.04 (agrees)** |
+| 36 | 70, +99 | 81..81 | 58.8..70.8 | **+16.2** |
+| 37 | 73, -98 | 69..69 | 69.0..74.0 | -2.5 |
+| 38 | 70, +99 | 69..69 | 48.7..69.0 | **+15.3** |
+
+Program 33's own registers in our export reach **`$3FFF` -- the pin** -- while the cartridge's rates for SRCN 33 top
+out at `$1672`; and the one program that agrees (35, unity 69) is the one whose unity came out at 69 rather than
+70-73. A positive median here means we play HIGHER than the cartridge for the same note, which is the sign a unity
+that is too LOW produces.
+
+NOT YET A CAUSE, for a reason worth keeping: those implied-key sets are pooled per SRCN across a whole voice, and
+9.7 records that a voice plays SEVERAL tracks, so the sets mix key ranges from different parts of the song -- which
+is exactly the confound that retracted the program-3 claim. What the table does establish is the SHAPE: most
+programs of this song sit 8-16 semitones out while one is exact, which is not one global key error and not one
+global tuning error either. Isolating it needs the same per-program comparison restricted to one voice playing one
+track at a time.
+
+
 TWO THINGS THIS ALSO SETTLES. First, the pitch comparisons that established the tuning were in the LINEAR region:
 the three measured songs have max steps `$1FF1` (104), `$1F93` (107) and `$11FA` (216), all far below the ceiling,
 so those fits were not contaminated by clipping. Second, a key above 127 is legitimate here and not an artifact:
