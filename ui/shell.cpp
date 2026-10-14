@@ -7928,8 +7928,13 @@ bool MainWindow::openSnesSong(int songIndex, QString* error, bool replaceBankFor
         songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
       }
     } else if (!ids.empty() && snesAutoMap_) {
-      // A scripted import answers for itself: no names to score against, so every row keeps the converter's
-      // own default (which for FF6 is the sample number itself, since program IS SRCN).
+      // A SCRIPTED IMPORT ANSWERS FOR ITSELF: no modal is shown, so nothing is asked and every row keeps
+      // the converter's own default (for FF6 that is the sample number itself, since program IS SRCN).
+      //
+      // THIS COMMENT USED TO SAY "no names to score against", and that stopped being true when the user
+      // finished naming the library -- the names exist and the modal above now scores with them. The
+      // AUTO-MAP path deliberately does not: it is the non-interactive one, and asking the scorer here
+      // would make a scripted import depend on names it never shows anyone.
       songSourceLabel_ = QString::fromStdString(romPath_.stem().string());
     }
 
