@@ -35,6 +35,8 @@ USAGE
     python tools/name_ff6_samples.py                 # the namer window (this is the one you run)
     python tools/name_ff6_samples.py --report        # naming state + the cross-game join evidence
     python tools/name_ff6_samples.py --prefill       # write the byte-identical FF5 names, then stop
+    python tools/name_ff6_samples.py --classify      # GM numbers + drum flags: report only
+    python tools/name_ff6_samples.py --classify --write   # ... and apply them
     python tools/name_ff6_samples.py --selftest      # build the UI and check the store, no window
 
     Names persist after every entry: every keystroke that commits a name rewrites the manifest
@@ -240,15 +242,23 @@ class Ff6Sampler(namer.Sampler):
         # authoritative, and only a row with no stored value keeps sample_namer's keyword suggestion.
         self.gm_banks: dict[str, int] = getattr(self, "gm_banks", {})
         self.drum_notes: dict[str, int] = getattr(self, "drum_notes", {})
+        neutral = (-1, 0, False, -1)
         for index, row in self.manifest.rows_by_index.items():
             key = str(index)
             meta = self.manifest.metadata(index)
             self.gm_banks[key] = int(meta["gm_bank"])
             self.drum_notes[key] = int(meta["drum_note"])
-            if meta["gm_patch"] != -1:
+            if (meta["gm_patch"], meta["gm_bank"], meta["is_drum"], meta["drum_note"]) != neutral:
+                # CLASSIFIED: the manifest decides, and that includes a deliberate "not a drum".
+                # sample_namer's keyword guess would otherwise re-mark `sfx1` as [Drum] (its shared
+                # table maps "sfx" to the 128 percussion marker) and save that back on the next commit.
                 self.gm_patches[key] = int(meta["gm_patch"])
-            if meta["is_drum"]:
-                self.is_drums[key] = True
+                if meta["is_drum"]:
+                    self.is_drums[key] = True
+                else:
+                    self.is_drums.pop(key, None)
+            elif meta["gm_patch"] != -1:
+                self.gm_patches[key] = int(meta["gm_patch"])
             self.rows[index] = {
                 "unityKey": "--",
                 "fineCents": "--",
@@ -626,6 +636,176 @@ def prefill(manifest: Manifest) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------------------------------
+# The GM numbers and the drum flags. YOUR rules: percussion becomes a DRUM with patch 128 and a kit
+# note in `drum_note` (sfx are NOT drums), a sound with no GM number of its own gets one of the higher
+# GM numbers in the FX band, and every bank stays 0.
+#
+# WHERE EACH VALUE COMES FROM, in order of strength:
+#   1. CONTENT. Ten rows are byte-identical to a sample you already named AND classified in FF5. Those
+#      take FF5's own decided values, read live from FF5SNES/instruments.json (see `classify`); FF5
+#      records a drum's kit note in `gm_patch`, so it is moved to `drum_note` and the patch becomes 128.
+#   2. NAME + THE PROJECT'S OWN TABLES. The names are yours, and several are already in the shared
+#      keyword table (`tools/sample_namer.py` GM_KEYWORD_MAP) or in the FF5/FF7 files you filled in:
+#      `kick` 35, `rsnare` 40, `hsnare` 38, `chh` 42, `ohh` 46, `crash` 49, `conga` 62, `maracas` 70,
+#      `clave` 75, `guiro` 73, `timpani` 47, `choir` 52, `bongo`... The confidence column says which.
+#   3. AUDIO. Where a two-letter name identifies nothing (`cho`, `co`, `bo`), the waveform decides: all
+#      three are a clean harmonic series at 87 Hz (peaks at 261/348/434/521/607/696/782/868 Hz, exactly
+#      3..10 x 87) used by ONE song (203 Techno de Chocobo) -- a sung syllable, not a drum, whose
+#      inharmonic partials would not line up like that. They get GM 53 Voice Oohs, flagged MED.
+#
+# CONFIDENCE. HIGH = the name IS the GM instrument's own word, or FF5 already decided it. MED = the
+# family is certain and the member is a judgement. LOW = a placeholder, listed for your audit.
+_FF6_CLASSIFY: list[tuple[int, str, int, bool, int, str, str]] = [
+    # idx, name,        gm_patch, is_drum, drum_note, conf,   why
+    (1, "sfx1", 80, False, -1, "HIGH", "byte-identical to FF5 id 1 sfx1, whose own entry is gm 80, is_drum false"),
+    (2, "sfx2", 82, False, -1, "HIGH", "byte-identical to FF5 id 2 sfx2: gm 82, not a drum"),
+    (3, "sfx3", 83, False, -1, "HIGH", "byte-identical to FF5 id 3 sfx3: gm 83, not a drum"),
+    (4, "sfx4", 84, False, -1, "HIGH", "byte-identical to FF5 id 4 sfx4: gm 84, not a drum"),
+    (5, "sfx5", 85, False, -1, "HIGH", "byte-identical to FF5 id 5 sfx5: gm 85, not a drum"),
+    (6, "sfx6", 86, False, -1, "LOW", "1 ms resident blip; the FF5 file gives the shared resident sfx the LEAD family (80/82-85), so this continues at 86 Lead 7 (fifths) -- family only, not an identification"),
+    (7, "sfx7", 87, False, -1, "LOW", "1 ms resident blip; continues the same lead family at 87 Lead 8 (bass+lead)"),
+    (8, "epianotone", 4, False, -1, "HIGH", "the name says EP tone; GM 4 Electric Piano 1 (Rhodes)"),
+    (9, "nguit1", 24, False, -1, "HIGH", "nylon guitar -> GM 24 Acoustic Guitar (nylon)"),
+    (10, "dbass2", 32, False, -1, "MED", "dbass = acoustic/double bass -> GM 32, the shared keyword table's own read"),
+    (11, "panflute", 75, False, -1, "HIGH", "GM 75 Pan Flute"),
+    (12, "banjo", 105, False, -1, "HIGH", "GM 105 Banjo"),
+    (13, "cello", 42, False, -1, "HIGH", "GM 42 Cello"),
+    (14, "choir", 52, False, -1, "HIGH", "GM 52 Choir Aahs; FF5's identical name is 52"),
+    (15, "flute", 73, False, -1, "HIGH", "GM 73 Flute; FF5's identical name is 73"),
+    (16, "horn", 60, False, -1, "HIGH", "GM 60 French Horn; FF5's identical name is 60"),
+    (17, "7thpulse", 80, False, -1, "MED", "a pulse-wave lead -> GM 80 Lead 1 (square), the pulse family"),
+    (18, "oboe", 68, False, -1, "HIGH", "GM 68 Oboe"),
+    (19, "b3", 17, False, -1, "MED", "mirrors FF5's bank, where the identical name b3 is 17; GM 16 Drawbar is the Hammond answer if you prefer it"),
+    (20, "piano", 0, False, -1, "HIGH", "GM 0 Acoustic Grand Piano"),
+    (21, "strings", 48, False, -1, "HIGH", "GM 48 String Ensemble 1"),
+    (22, "trumpet", 56, False, -1, "HIGH", "GM 56 Trumpet"),
+    (23, "chh", 128, True, 42, "HIGH", "a closed hi-hat: 42 Closed Hi-Hat"),
+    (24, "mouthharp", 22, False, -1, "MED", "harmonic tone at 182 Hz with a 2.4-3.4 kHz formant cluster, used only by 111 Shadow -> GM 22 Harmonica"),
+    (25, "ohh", 128, True, 46, "HIGH", "an open hi-hat: 46 Open Hi-Hat"),
+    (26, "crash", 128, True, 49, "HIGH", "49 Crash Cymbal 1"),
+    (27, "breath", 121, False, -1, "HIGH", "GM 121 is literally Breath Noise"),
+    (28, "rsnare", 128, True, 40, "HIGH", "the second/rim snare: 40 Electric Snare (FF5's rsnare is 40)"),
+    (29, "drip", 122, False, -1, "LOW", "a water drop, used by 102 The Mines of Narshe; GM's only water program is 122 Seashore"),
+    (30, "timpani", 47, False, -1, "HIGH", "GM has a dedicated program, 47 Timpani; the kit has no timpani note, and FF5's identical name is 47 melodic"),
+    (31, "toms", 128, True, 47, "MED", "percussion, so a drum by your rule, and the GM kit's tom is 47 Low-Mid Tom; FF5 kept this name melodic at 47, so this is the one row where the two games differ"),
+    (32, "Abass", 32, False, -1, "HIGH", "acoustic bass -> GM 32; FF7's bank calls the same instrument Abass"),
+    (33, "pizz", 45, False, -1, "HIGH", "GM 45 Pizzicato Strings"),
+    (34, "trombone", 57, False, -1, "HIGH", "GM 57 Trombone"),
+    (35, "harp", 46, False, -1, "HIGH", "GM 46 Orchestral Harp"),
+    (36, "sbass", 38, False, -1, "HIGH", "synth bass -> GM 38 Synth Bass 1"),
+    (37, "bouzouki", 107, False, -1, "MED", "GM has no bouzouki; mirrors FF5's bank, where bouzouki is 107"),
+    (38, "dguit", 30, False, -1, "HIGH", "distortion guitar -> GM 30"),
+    (39, "whistle", 78, False, -1, "HIGH", "GM 78 Whistle"),
+    (40, "celeste", 8, False, -1, "HIGH", "GM 8 Celesta"),
+    (41, "hsnare", 128, True, 38, "HIGH", "38 Acoustic Snare; no periodic frames at all, a pure noise hit"),
+    (42, "kick", 128, True, 35, "HIGH", "35 Bass Drum 1"),
+    (43, "agogo", 128, True, 67, "HIGH", "67 High Agogo, the kit note FF7's per3 uses"),
+    (44, "tbell", 14, False, -1, "HIGH", "tubular bells are tuned, so GM's program 14 Tubular Bells, not a kit note"),
+    (45, "organl", 16, False, -1, "MED", "the low organ -> GM 16 Drawbar Organ (the full-bodied one)"),
+    (46, "guica", 128, True, 78, "LOW", "read as a typo for cuica: 78 Mute Cuica; the audio is a short 653 Hz tone, so the name is doing the work here"),
+    (47, "cho", 53, False, -1, "MED", "NOT a drum: a clean harmonic series at 87 Hz (peaks at exactly 3..10 x 87), used only by 203 Techno de Chocobo -> a sung syllable, GM 53 Voice Oohs"),
+    (48, "co", 53, False, -1, "MED", "same clean 87 Hz harmonic series as cho, same single song -> GM 53 Voice Oohs"),
+    (49, "bo", 53, False, -1, "MED", "same clean 87 Hz harmonic series as cho, same single song -> GM 53 Voice Oohs"),
+    (50, "snap", 128, True, 39, "MED", "a finger snap is a hand sound: 39 Hand Clap (FF7's own snap row uses 39)"),
+    (51, "rim", 128, True, 37, "HIGH", "37 Side Stick; a 41 ms click with no pitch"),
+    (52, "bassstr", 43, False, -1, "MED", "bass strings -> GM 43 Contrabass (48 String Ensemble is already row 21)"),
+    (53, "guiro", 128, True, 73, "HIGH", "byte-identical to FF5 id 39 guiro, whose entry is the kit note 73 (Short Guiro)"),
+    (54, "conga", 128, True, 62, "HIGH", "byte-identical to FF5 id 35 conga: kit note 62 High Conga"),
+    (55, "maracas", 128, True, 70, "HIGH", "byte-identical to FF5 id 36 maracas: kit note 70"),
+    (56, "clave", 128, True, 75, "HIGH", "byte-identical to FF5 id 37 clave: kit note 75 Claves"),
+    (57, "dulcimer", 15, False, -1, "HIGH", "byte-identical to FF5 id 23 dulcimer: GM 15 Dulcimer"),
+    (58, "nguit2", 24, False, -1, "HIGH", "nylon guitar -> GM 24"),
+    (59, "bagpipes", 109, False, -1, "HIGH", "GM 109 Bagpipe"),
+    (60, "shaku", 77, False, -1, "HIGH", "shakuhachi -> GM 77"),
+    (61, "recorder", 74, False, -1, "HIGH", "GM 74 Recorder"),
+    (62, "flutophone", 79, False, -1, "LOW", "a toy flute; the flute family's remaining members are 72 Piccolo and 79 Ocarina, and Ocarina is the closer tone"),
+    (63, "jingles", 128, True, 54, "MED", "broadband to 11 kHz with no pitch = a jingle ring, not a bell -> 54 Tambourine"),
+    (64, "ralse", 99, False, -1, "LOW", "you said this has no GM number: 99 FX 4 (atmosphere), a sustained harmonic pad at 227 Hz"),
+    (65, "draco", 100, False, -1, "LOW", "no GM number: 100 FX 5 (brightness) -- the brightest of the three (centroid 2068 Hz) with an unstable pitch"),
+    (66, "celes", 98, False, -1, "LOW", "no GM number: 98 FX 3 (crystal) -- the purest tone of the three (f0 744 Hz, periodicity 0.95)"),
+    (67, "organh", 17, False, -1, "MED", "the high organ -> GM 17 Percussive Organ, paired with organl's 16"),
+    (68, "metalhit10", 128, True, 53, "LOW", "a metallic hit used by 214 Devil's Lab; pitched at 269 Hz with inharmonic partials, so the kit's 53 Ride Bell rather than a cymbal -- audit this one"),
+    (69, "metalhitlow", 128, True, 52, "LOW", "the same metal hit, lower and broadband (no pitch) -> 52 Chinese Cymbal; audit this one"),
+    (70, "marimba", 12, False, -1, "HIGH", "GM 12 Marimba"),
+    (71, "crowd", 126, False, -1, "HIGH", "a crowd IS GM 126 Applause"),
+]
+
+
+def classify(manifest: Manifest, write: bool) -> int:
+    """Fill gm_patch / is_drum / drum_note for every row. Prints every change; `--write` applies it.
+
+    Row 1's source is the content join to FF5 wherever one exists (measured live, not hardcoded);
+    everything else comes from _FF6_CLASSIFY above. A row whose NAME does not match the table is
+    reported and skipped rather than written, so a shifted manifest cannot be silently mislabelled.
+    """
+    matches, _ambiguous, _stats = ff5_prenames(manifest)
+    with open(FF5_INSTRUMENTS, encoding="utf-8") as fh:
+        ff5 = json.load(fh)
+    from_ff5: dict[int, tuple[str, int, bool, int, str, str]] = {}
+    for match in matches:
+        name = manifest.rows_by_index[match["index"]]["name"]
+        entry = ff5.get(str(match["ff5_id"])) or {}
+        gm = int(entry.get("gm_patch", -1))
+        if entry.get("is_drum"):
+            from_ff5[match["index"]] = (name, 128, True, gm, "HIGH",
+                                        "CONTENT: byte-identical to FF5 id %d %r, which is a drum there "
+                                        "with the kit note %d in gm_patch" % (match["ff5_id"], entry.get("name"), gm))
+        else:
+            from_ff5[match["index"]] = (name, gm, False, -1, "HIGH",
+                                        "CONTENT: byte-identical to FF5 id %d %r, which is gm %d there"
+                                        % (match["ff5_id"], entry.get("name"), gm))
+
+    table = {entry[0]: entry[1:] for entry in _FF6_CLASSIFY}
+    changes, skipped = [], []
+    for index in sorted(manifest.rows_by_index):
+        row = manifest.rows_by_index[index]
+        name = row.get("name", "").strip()
+        entry = from_ff5.get(index) or table.get(index)
+        if entry is None:
+            skipped.append((index, name, "no entry in the table"))
+            continue
+        expected, gm, is_drum, note, conf, why = entry
+        if name != expected:
+            skipped.append((index, name, "the manifest says %r, the table expects %r" % (name, expected)))
+            continue
+        before = (int(row.get("gm_patch", -1)), bool(row.get("is_drum", False)), int(row.get("drum_note", -1)))
+        after = (int(gm), bool(is_drum), int(note))
+        changes.append((index, name, before, after, conf, why))
+
+    for index, name, before, after, conf, why in changes:
+        mark = "  " if before == after else "->"
+        print("  %-3d %-12s %-4s gm %-4s drum %-5s note %-4s %s"
+              % (index, name, mark, after[0], after[1], after[2], conf))
+        print("        %s" % why)
+        if before != after:
+            print("        was gm %s, drum %s, note %s" % (before[0], before[1], before[2]))
+    for index, name, why in skipped:
+        print("  %-3d %-12s SKIPPED: %s" % (index, name, why))
+    print()
+    drums = sum(1 for _i, _n, _b, a, _c, _w in changes if a[1])
+    low = [c for c in changes if c[4] == "LOW"]
+    med = [c for c in changes if c[4] == "MED"]
+    banks = {int(r.get("gm_bank", 0)) for r in manifest.rows_by_index.values()}
+    print("%d rows: %d drums (patch 128 + a kit note), %d melodic; confidence HIGH %d, MED %d, LOW %d"
+          % (len(changes), drums, len(changes) - drums,
+             len(changes) - len(low) - len(med), len(med), len(low)))
+    print("gm_bank values present: %s (your instruction: leave banks at 0)" % sorted(banks))
+    print("AUDIT LIST (MED/LOW): %s"
+          % ", ".join("%s(%s)" % (c[1], c[4][0]) for c in low + med))
+    if not write:
+        print()
+        print("-- report only; pass --classify --write to apply")
+        return 0
+    for index, _name, _before, after, _conf, _why in changes:
+        manifest.set_metadata(index, gm_patch=after[0], gm_bank=0, is_drum=after[1], drum_note=after[2])
+    manifest.save()
+    print()
+    print("wrote gm_patch/is_drum/drum_note on %d rows in %s (names and every other field untouched)"
+          % (len(changes), manifest.path))
+    return 0
+
+
 def report(manifest: Manifest) -> int:
     matches, ambiguous, stats = ff5_prenames(manifest)
     names = manifest.names()
@@ -819,6 +999,15 @@ def selftest() -> int:
     check(app.sampler.guess_gm("kick") == (35, True) and app.sampler.guess_gm("zzz") == (-1, False),
           "the GM column suggests from the name exactly as the FF5 namer does",
           "kick -> %s, unknown -> %s" % (app.sampler.guess_gm("kick"), app.sampler.guess_gm("zzz")))
+    # The shared keyword table maps "sfx" to the 128 percussion marker. A row the manifest has
+    # CLASSIFIED as not-a-drum must not come back as a drum in the window, or the next commit would
+    # re-write is_drum=True over the classification.
+    check(app.sampler.is_drums.get("1", False) is False and app.sampler.gm_patches.get("1") == 80
+          and "Drum" not in app.sampler.label(0),
+          "a classified not-a-drum row is not re-marked by the keyword guess",
+          "row 1 -> %s" % app.sampler.label(0))
+    check(app.sampler.is_drums.get("23") is True and "Drum" in app.sampler.label(22),
+          "a classified drum row does show as a drum", "row 23 -> %s" % app.sampler.label(22))
     check(app.sampler.candidates_path is None or os.path.exists(app.sampler.candidates_path),
           "any candidate list it points at exists")
     print("        %d/%d named, store %s" % (app.sampler.named_count, len(app.sampler.wavs),
@@ -836,6 +1025,8 @@ def main(argv: list[str]) -> int:
         return selftest()
     if "--report" in args:
         return report(Manifest(MANIFEST))
+    if "--classify" in args:
+        return classify(Manifest(MANIFEST), write="--write" in args)
     if "--prefill" in args:
         print("pre-naming the samples that are byte-identical to FF5 names (join on sha1/contentHash)")
         return prefill(Manifest(MANIFEST))
