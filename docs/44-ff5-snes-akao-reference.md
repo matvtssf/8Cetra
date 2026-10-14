@@ -3319,11 +3319,27 @@ first: `probe_snapshot_song.py` shows the snapshot's ARAM `$1B80..$24A2` is the 
 
 Every event address inside a walked range WAS visited, so the driver is reading exactly the bytes the decoder
 attributes to those tracks -- but **two pointers walk what we call track 0 and four walk what we call track 2**,
-while nothing walks our tracks 4-7. So the per-track split is the disagreement, not the event identities, and the
-named candidate is the shared-phrase / relative-jump question already open at Q-17 and Q-18: the decoder does not
-follow a jump whose base is a runtime value, so a track that jumps into a shared phrase stays in its own linear
-region here while the cartridge's pointer is inside the phrase. That is the next measurement, and it is the
-"track assignment" half of the objective rather than the note-rate half (which agrees to 14 %).
+while nothing walks our tracks 4-7.
+
+**THE SHARED-PHRASE CANDIDATE IS REFUTED, AND THE ENTRY POINTERS AGREE EXACTLY.** Two checks were run before
+drawing a conclusion, and both are negative results worth keeping:
+
+* The decoder's own `Ff5Track::stoppedOnUnresolvedJump` is **false for all eight tracks** of "The Battle", so the
+  mismatch is not "the decoder gave up at a jump". (Each track also reports a full `endTick`: 4224 for tracks 5 and
+  6, 288 for track 7.)
+* `Ff5Song::trackPointers`, the snapshot's OWN `dp $0C + 2t` values at dump time, are
+  `$1C27 $1CDD $1D95 $1E4C $1F07 $1FFE $20C6 $20EE` -- **exactly the eight starts in the ROM song table**, so the
+  table, the snapshot and the decoder agree at the entry. What disagrees is where the voices are LATER: the live
+  capture's first sample is `$1C49 $1C96 $1CE5 $1D2E $1DD6 $1DF2 $1E17 $1E6E` and its last is
+  `$1C71 $1CBF $1D0E $1DA0 $1DE2 $1DF2 $1E32 $1E77` -- the eight pointers have CONVERGED into a region roughly
+  `$1C49..$1E77` rather than spreading over the eight table starts ($1C27..$20EE).
+
+So the tracks start where the table says and the voices end up somewhere much narrower, while our decoder keeps each
+track linearly in its own region. THE NEXT MEASUREMENT is what makes a pointer leave its region: Q-17 already names
+the mechanism (a `$FA`/`$F9` destination is RELATIVE to a base in `dp $06`/`$07`, a runtime value the snapshot
+cannot supply), so the measurement is that base read LIVE at the moment a pointer crosses a jump site -- a watch on
+`dp $06`/`$07` alongside the pointer, which the MCP can do in the same read window.
+
 
 
 **WHAT THE DECODER ACTUALLY EMITS, recorded while the wrong claim was being chased** (and still worth having): our
