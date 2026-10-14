@@ -457,6 +457,28 @@ large enough to make every duration wrong in the last decimal.
 and timer `$27`. *This is read from the reference implementation, not re-derived here, and the constant
 `125` has not been independently checked against FF6's own tempo accumulator.*
 
+> **IMPLEMENTATION NOTE (2026-10-13): the formula above is what shipped, and the first attempt at it
+> CLAMPED EVERY SONG TO ONE TEMPO.** The round implemented the law by treating the timer's OVERFLOW RATE
+> (36.8664 Hz) as the scale, which multiplies the result by about a hundred: `316 The Prelude`'s operand 75
+> computed 446 BPM, `akao::Sequence`'s 16-bit period saturated at 65535, and the import report printed
+> **`304.82 BPM (period 65535)` for every song whatever its `$F0` operand was** — 27 of the 30 operands the
+> corpus names. A clamped period is a silently wrong tempo that looks like a working import.
+>
+> The shipped law is the expression above **unmodified**, at V4's target, and it is `1 : 1` in the operand:
+> 20 → 20.03 BPM, 75 → 75.12, 120 → 120.19, 200 → 200.32, with 0 operands clamping. Note that
+> `125 × TIMER0_FREQUENCY` multiplies the TARGET BYTE (`$27`), not a rate in hertz — the product is a
+> scale of 4875, and reading it as either "the overflow rate" or "a dimensionless constant" both give wrong
+> answers by different factors.
+>
+> **What remains open is the law's SHAPE, not its slope**, and FF5's tree records the same state for its
+> own identical expression: a law linear in the operand spans FF6's operands (20..200) as 20..200 BPM, and
+> a linear law may not be musically right across that range. FF5's converter carries a division by four
+> that was tried and **withdrawn** — the onset grid that "verified" it was sampling the DSP twice per frame
+> against a sequencer running sixty, so it undercounted by exactly the ratio it then measured, and the
+> guard pinning it passed for the wrong side. That withdrawal is why the four is NOT applied here.
+> **The measurement that would settle the shape is a Mesen onset trace of one FF6 song**, the same
+> experiment FF5's guard was meant to be.
+
 **[D] FF6's tempo state is `dp $8C`** (task-3): the `$F0 Tempo` handler at ARAM `$11AF` writes `$8C` and
 `$F1 TempoFade` at `$11B8` writes `$49` and `$8C` and then calls `$0CC5` with `SBC A,$46`. So `$46` holds
 the current tempo, `$8C` the new one, and `$49` the fade length — a three-variable tempo model, which is
