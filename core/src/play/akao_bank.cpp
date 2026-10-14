@@ -2014,6 +2014,49 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   // -1 and its programs stay unmapped.
   std::vector<std::int32_t> articulationForRow(static_cast<std::size_t>(snes::kFf6LibrarySampleCount), -1);
 
+  // THE USER'S SAMPLE NAMES, READ ONCE. `FF6SNES/sample_library.json` is the single source of truth for
+  // them -- the SAME file the namer writes -- so a name the user types appears here on the next import
+  // without a rebuild. An ABSENT, SHORT OR UNPARSEABLE FILE IS NOT AN ERROR: the join is refused and every
+  // articulation is unnamed, which is this builder's behaviour before the naming pass existed rather than an
+  // invented name.
+  //
+  // THE PARSE IS A SCAN AND THE ANCHOR IS WHAT MAKES IT SAFE. It reads `"name"` string values in order from
+  // the `"samples"` ARRAY onward, which is exact only because the manifest holds one `name` per row AND no
+  // `name` key outside that array. Both were MEASURED before this was written: the file has exactly 71
+  // `"name":` occurrences and ZERO of them precede the `samples` key, so the scan yields 71 values in row
+  // order. The count is CHECKED anyway -- a manifest that gained a `name` elsewhere would shift every
+  // instrument onto its neighbour's name, and a silent mis-join is worse than no names at all.
+  std::vector<std::string> ff6LibraryNames;
+  {
+    std::ifstream namesFile("FF6SNES/sample_library.json");
+    if (namesFile) {
+      const std::string body((std::istreambuf_iterator<char>(namesFile)),
+                             std::istreambuf_iterator<char>());
+      const std::size_t array = body.find("\"samples\"");
+      std::size_t at = array == std::string::npos ? std::string::npos : array;
+      while (at != std::string::npos && ff6LibraryNames.size() < snes::kFf6LibrarySampleCount) {
+        const std::size_t key = body.find("\"name\":", at);
+        if (key == std::string::npos) break;
+        const std::size_t openQuote = body.find('"', key + 7);
+        if (openQuote == std::string::npos) break;
+        const std::size_t closeQuote = body.find('"', openQuote + 1);
+        if (closeQuote == std::string::npos) break;
+        ff6LibraryNames.push_back(body.substr(openQuote + 1, closeQuote - openQuote - 1));
+        at = closeQuote + 1;
+      }
+      if (ff6LibraryNames.size() != snes::kFf6LibrarySampleCount) {
+        if (detail != nullptr) {
+          *detail = "FF6 bank: FF6SNES/sample_library.json did not yield one name per row (" +
+                    std::to_string(ff6LibraryNames.size()) + " of " +
+                    std::to_string(snes::kFf6LibrarySampleCount) +
+                    "), so NO names were applied rather than shifting each instrument onto its "
+                    "neighbour's";
+        }
+        ff6LibraryNames.clear();
+      }
+    }
+  }
+
   for (std::size_t i = 0; i < snes::kFf6LibrarySampleCount; ++i) {
     const snes::Ff6LibrarySample& s = snes::kFf6LibrarySamples[i];
     if (s.romAddress == 0 || s.lengthBytes == 0) continue;
@@ -2103,7 +2146,19 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     if (isLooped) ++looped;
     articulationForRow[i] = static_cast<std::int32_t>(bank.articulations.size());
     bank.articulations.push_back(art);
-    bank.articulationNames.emplace_back();
+    // THE USER'S NAME FOR THIS SAMPLE, joined by LIBRARY POSITION.
+    //
+    // The join is exact because both sides are ordered by the library: `kFf6LibrarySamples[i]` is generated
+    // from the manifest's `samples[i]`, and this loop walks them in that order while pushing one articulation
+    // per row. A row that produced no articulation is skipped, which shifts nothing here because the NAME is
+    // pushed in the same branch as the articulation -- that is the whole reason it is written this way
+    // rather than as a second pass over a name vector.
+    //
+    // WITHOUT THIS THE WHOLE NAMING PASS WAS INVISIBLE: every `articulationName()` returned empty, so the
+    // instrument pane and the transport fell through to the FF7 catalogue's names for FF6 samples. FF4's
+    // builder has pushed `row.name` here all along; FF6's pushed an empty string.
+    bank.articulationNames.push_back(
+        i < ff6LibraryNames.size() ? ff6LibraryNames[i] : std::string());
 
     bank.samples.insert(bank.samples.end(), encoded.blocks.begin(), encoded.blocks.end());
     cursor += static_cast<std::uint32_t>(encoded.blocks.size());

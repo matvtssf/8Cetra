@@ -418,6 +418,32 @@ int main(int argc, char** argv) {
               << "  songsWhoseNamedProgramsAllResolve=" << songsWhoseProgramsAreCovered << "\n";
     if (!firstRefusal.empty()) std::cout << "  first refusal: " << firstRefusal << "\n";
     if (!firstProgramGap.empty()) std::cout << "  first program gap: " << firstProgramGap << "\n";
+
+    // ---- DO THE USER'S NAMES REACH THE ARTICULATIONS? -----------------------------------------------
+    //
+    // The whole naming pass is invisible if the bank leaves `articulationNames` empty: the instrument pane
+    // and the transport then fall through to the FF7 catalogue and show the WRONG instrument's name for an
+    // FF6 sample. Measured on ONE song rather than all 77, because the join is per library row and the
+    // builder applies it identically for every song -- and on a song whose own samples are non-trivial.
+    {
+      std::string detail;
+      const auto bank =
+          akseq::play::akaoSnesBankForImport("ff6", rom, {}, kFf6RomSongs[0].title, &detail);
+      if (bank != nullptr) {
+        std::size_t named = 0;
+        std::string sample;
+        for (const std::string& n : bank->articulationNames) {
+          if (!n.empty()) {
+            ++named;
+            if (sample.empty()) sample = n;
+          }
+        }
+        std::cout << "ff6 bank names: " << named << " of " << bank->articulations.size()
+                  << " articulation(s) carry a name";
+        if (!sample.empty()) std::cout << " (first: '" << sample << "')";
+        std::cout << "  [0 = the FF6SNES/sample_library.json join did not happen]\n";
+      }
+    }
   }
 
   std::cout << "\nagree=" << agree << "  lower-bound=" << notTerminated << "  disagree=" << disagree
