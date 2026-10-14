@@ -3496,6 +3496,28 @@ reads. The audit script does, and the durable fix is an output-level check -- co
 bytes with the table, and require a clean parse -- which is not written yet. docs/11 section 11.16 counts
 `PitchSlide` at 164 events across 12 songs, so this was not a corner of the corpus.
 
+**AND THE MISSING CHECK NOW EXISTS: `tests/ff5_opcode_widths.cpp`.** It converts the whole corpus and requires
+every emitted command's operand count to equal `akao::opcodeInfo(opcode).operands` -- the same table the decoder
+walks by -- at the OUTPUT level, so a wrong width is caught however it was produced. It runs both option sets (the
+mapped path and the replace-soundbank path the user's FF5 import takes), skips the FF6-derived files that live in
+`FF5SNES/` the way `ff5_bank` does, and exits 3 (CTest SKIP) on a tree without fixtures.
+
+| | count |
+|---|---|
+| snapshots x option sets | 67 x 2 = 134 conversions |
+| events walked | 132,396 |
+| commands checked | 46,890 |
+| width mismatches | **0** |
+| opcodes missing from the table | **0** |
+
+**AND IT IS PROVEN TO CATCH THE DEFECT, which is the part that makes it worth keeping**: restoring the two
+3-operand forms makes it report **1,474 width mismatches** and name them --
+`116 Harvest.spc track 0: 0xA4 PitchSlide emitted with 3 operand(s), the table says 2` -- and reverting the
+temporary edit returns it to 0. A check that passes before and after the fix would have been worthless here, so
+that was measured rather than assumed. The suite is 68 tests, all green, the FF6 converter's own analogue
+(`ff6_opcode_widths`) having landed in the same round.
+
+
 ### 9.5 Ops notes for the next round
 
 * The MCP port takes many requests per connection; 9831 paced iterations of two calls each (2 ms sleep) ran clean

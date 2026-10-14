@@ -209,6 +209,17 @@ target_compile_definitions(ff5_bank PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}
 add_test(NAME ff5_bank COMMAND ff5_bank)
 set_tests_properties(ff5_bank PROPERTIES SKIP_RETURN_CODE 3)
 
+# EVERY CONVERTED COMMAND'S OPERAND WIDTH AGAINST THE TABLE THE DECODER WALKS BY. Two FF5 opcodes were once
+# emitted one operand too wide and the whole suite stayed green: the stray byte became the next opcode, the track
+# desynced from the first pitch slide onward, and the exported PSF was refused with UnknownOpcode. This check is at
+# the OUTPUT level, after conversion, so a wrong width is caught however it was produced. Needs the fixtures.
+add_executable(ff5_opcode_widths ff5_opcode_widths.cpp)
+target_link_libraries(ff5_opcode_widths PRIVATE akseq_core)
+target_compile_options(ff5_opcode_widths PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff5_opcode_widths PRIVATE "AKSEQ_FF5_DIR=\"${CMAKE_SOURCE_DIR}/FF5SNES\"")
+add_test(NAME ff5_opcode_widths COMMAND ff5_opcode_widths)
+set_tests_properties(ff5_opcode_widths PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE FF5 GM NUMBERS, READ BY THE APPLICATION'S OWN LOADER. `FF5SNES/instruments.json` carried -1 in
 # every `gm_patch` until the round that filled them in, and a file of numbers is worth nothing if the
 # reader does not read it -- this project already shipped a build where the GM fields showed -1
