@@ -127,6 +127,44 @@ cartridge's 2 of 25 and 3 of 43) measures the BANK; if the user hears more click
 downstream (the player's interpolation across the loop, the envelope reaching the loop point, or the loop
 address granularity) and that is where the next measurement goes.
 
+**0.9 PROGRESS SINCE 0.6-0.8 WAS WRITTEN (same day, later measurements):**
+* **FF6's loop-flag defect is FIXED.** Six of 71 rows had the wrong loop decision — five resident rows were
+  LOOPED that the cartridge plays ONCE (a one-shot we loop clicks on every wrap, and it also inflated their
+  lengths 41-61x), and `kick` was the reverse. The cause was that `isLooped` came from the **BRR END|LOOP
+  bit**, a guess at the library's own flag, and the loop extension then gave those one-shots a non-zero
+  `spuLoop` so a derived `spuLoop > spuStart` test agreed with the wrong value. **Rows we loop 48 -> 44 (the
+  library's 44), disagreements 6 -> 0, bank 421,376 -> 413,504 bytes**, with a gate (checks 52 -> 55) that
+  fails on all six rows if the old derivation is restored.
+* **The wrong-sample defect is ONE LINK from being named.** The FF6 driver's per-track instrument cell is
+  **`$F601+x` (x = 2 x voice)**, written to DSP register `$04` (SRCN) at key-on; its values for
+  `107 Edgar and Sabin` are 32, 33, 33, 37, 34, 34, 35, 36 — **exactly what our converter emits**, so the
+  **track->program join is faithful** and the defect is the **per-song slot->sample map**. The oracle scan
+  settles it: reading `$1B00` from all **166** snapshots and matching each slot's BRR by content,
+  **0 of 166 reproduce the user's list** (tracks 1-4 strings); our song's snapshot holds `slot 32 = trumpet`
+  where `strings` is the most common value elsewhere (45 of 166); and **`slot 37` is NEVER strings in any
+  snapshot.** So the map is being taken from an unrepresentative snapshot moment — **no snapshot-derived
+  table may be baked** — and the authoritative source is the **ROM's own per-song instrument set**, which the
+  game CPU must load before a song plays. That search is the live action.
+* **The per-program tuning is the same shape and waits on the same source**: the driver reads a base pitch
+  per program at key-on (`$1A00+y -> $F740/$F741`, FF6), and **our bank is flat — one `unityKey` (72) across
+  all 71 articulations** — while the cartridge's is not. Nothing is baked from a fixture the oracle has just
+  failed.
+* **FF5's loop DECISION is clean**: 28 looped / 12 one-shot across the whole 40-row library, every exclusion
+  counter at 0, and no row where our decision contradicts the library's. **The FF5 click candidate is now a
+  named row set: 4 looped rows that kept their old loop start because every candidate that smoothed the wrap
+  cost more than the 25-cent tuning budget** — known-discontinuous by construction, and where the
+  rendered-output test is aimed.
+* **The Battle theme's note-level checks have all come back clean, after five filters**: the duplicate tracks
+  are **in the source data** (two streams share their opening 28 bytes and differ only in a pan operand); key 0
+  is the **index-12/13 tie/rest class**, not a misread note; the constant-key tracks are **percussion-shaped**;
+  the entry-offset hypothesis is **refuted** (entry pointers equal the decode's start on four songs — though
+  both come from the snapshots, so the entry cannot be established from these fixtures at all); and the
+  "different material" reading is **WITHDRAWN** because it compared two unaligned windows. **What blocks every
+  remaining pitch comparison is the two sides' per-sample base rates** — the cartridge's captured registers
+  need `$FB20` (the runtime per-program tuning, which the capture did not record) to become true keys. The
+  measured spread so far is **30-50 cents per voice**, which is the user's own tuning complaint and is one
+  short window away from being a per-sample cents table.
+
 ---
 
 ## 1. Clicking sample loops — FIXED in both drivers
