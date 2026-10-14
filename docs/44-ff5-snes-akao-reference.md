@@ -4896,5 +4896,55 @@ because its weight is a function of a runtime tuning cell, and the corpus itself
 constant** (the 702-cent site). A faithful conversion would need per-site evaluation of `$FB20` during the walk;
 that is not built, and the cost of the omission is the table above.
 
+**AND THE LARGE WEIGHT SITS ON A TRACK THAT IS NOT SOUNDING AT THE SNAPSHOT** (`probe_bookofsealings.py`, the
+fixture's own DSP block at ARAM `$10100`, one byte along per §2.4):
+
+* `212 The Book of Sealings` **voice 4** — the voice whose SRCN `$24` is track 4's `srcnDp` `$04` — holds
+  **VOL_L `$1C` / VOL_R `$10`**, so it is not volume-muted, but **ENVX `$00`**: the envelope is at zero, i.e. the
+  voice is not sounding at snapshot time. **Voice 5 is the only one with a non-zero ENVX (`$4B`)**; voices 0–4
+  and 6–7 all read `$00`.
+* its per-track octave cell reads **`$C0`**, outside the field's own 3..7 band, so it is a stale/garbage cell at
+  this snapshot rather than a position the driver would play from.
+* `$FB40`/`$FB41` = `$3200` for that track, `$FB20` = `$0000`.
+
+**SO THE HONEST SENTENCE IS THE SHARPER ONE:** the only large weight in the corpus belongs to a track whose
+tuning base is zero **and whose voice is not sounding in the fixture**, so **the audible loss from dropping `$E9`
+is the 12 common sites at +0.047 cents each — about 0.56 cents in total.** The 702-cent figure remains the proof
+that no constant can be justified (the arithmetic is real and the `$FB20 = $0000` state exists), but it is not
+audible material at this snapshot, and both halves are stated rather than one being used to carry the argument.
+
+### 11.16 THE "LEGATO" HALF: THE CARTRIDGE'S OWN RISE TIMES
+
+**The user's phrase** — "bending the note a quarter note after it starts like a legato" — is what a SLOW ATTACK
+sounds like, so this measures the cartridge's own attack shape from the merged DSP series' `envx` field
+(`scratch/ff5/ab/probe_envx_rise.py`, capture `cart_series_ahead_kon.json`, 252,116 voice samples):
+
+| | rise frames | in ms |
+|---|---|---|
+| all voices (n=46 rise runs) | min **21**, q25 **39**, median **40**, q75 **53**, max **12,210** | **349 .. 203,166 ms**, median **666 ms** |
+| per voice, medians | v0 722, v1 405, v2 21, v3 21, v4 10,272, v5 177, v6 34, v7 39 | |
+
+**The distribution is BIMODAL and the tight cluster is the interesting part: q25..q75 is 39..53 frames — about
+649 to 882 ms — i.e. the cartridge's typical voice takes two thirds of a second to climb from its attack to its
+envelope peak.** The long tail (10,272 and 12,210 frames) is a different effect: an ENVX that keeps rising for
+minutes is a sustained envelope under modulation, not an attack, and it is reported rather than averaged away. So
+the answer to "is this an ADSR shape" is: **the cartridge's typical attack is slow — of the order of 650 ms —
+which is exactly what "like a legato" describes, and it is an ENVELOPE property rather than a note-stream one.**
+
+**COVERAGE, and it is the confound that has bitten this line twice.** The capture exercised **SRCNs 32/33/34/36/39**
+across the voices, and **no voice holds only one SRCN** (voice 0 holds 32, 34 and 39; voice 1 holds 33 and 36;
+voice 2 holds 33 and 34), so **no voice-to-track pairing is legal on this capture** — the same §9.6/§11.10
+ownership confound. **The rise-time distribution is therefore a property of the CARTRIDGE'S VOICES as a set, not
+of a named melodic track**, and the melodic-track comparison (track 3's 2.46x over-retriggering, tracks 1 and 5
+at or below the hardware) stays on the rate side where it was measured.
+
+**WHAT THIS DOES AND DOES NOT SETTLE.** It establishes that the cartridge's attacks are slow (median ~40 frames /
+666 ms) and that this is the envelope rather than the note stream, which is the shape of the user's complaint. It
+does NOT yet compare that distribution against the ADSR values our converter emits through docs/46 — that
+comparison needs the emitted ADSR read out of an export and paired to these voices, which the ownership confound
+prevents on THIS capture. The measurement that closes it is a capture where one voice's material can be matched to
+one track by count and contour, or an export-side read of the ADSR our converter writes for the song whose voice
+this is; both are named here rather than assumed.
+
 
 
