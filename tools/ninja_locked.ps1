@@ -6,20 +6,41 @@
 # (LNK1104, truncated .obj, a binary that is half of two builds) and cost a round to diagnose. The lock is a
 # named mutex, so it is released even if a builder is interrupted.
 #
-# USAGE (same arguments as ninja, the tree is implied):
+# USAGE (everything that is not -BuildDir or -TimeoutSeconds is passed to ninja verbatim):
 #
-#     pwsh -File tools/ninja_locked.ps1                 # build the default target
-#     pwsh -File tools/ninja_locked.ps1 akseq_core      # one target
-#     pwsh -File tools/ninja_locked.ps1 -j 4            # pass flags through
+#     pwsh -File tools/ninja_locked.ps1                    # build the default target
+#     pwsh -File tools/ninja_locked.ps1 akseq_core         # one target
+#     pwsh -File tools/ninja_locked.ps1 -j 4               # flags pass through
+#     pwsh -File tools/ninja_locked.ps1 -BuildDir build-ui
 #
-# It dot-sources tools/devshell.ps1 first, so cl/cmake/ninja/ctest and Qt's bin are on PATH. It does NOT
-# launch anything through a .cmd/.bat (the user's rule) and never touches a running process.
-param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$NinjaArgs,
-    [string]$BuildDir = 'build-ui',
-    [int]$TimeoutSeconds = 3600
-)
+# WHY THERE IS NO `param()` BLOCK, and this is the whole point of the file's second revision. The first version
+# declared `[Parameter(ValueFromRemainingArguments = $true)][string[]]$NinjaArgs` BEFORE `$BuildDir`, and under
+# `pwsh -File` that is unusable in two separate ways, both proved by two agents independently before they found
+# a workaround:
+#
+#   * with NO arguments, `pwsh -File` binds an EMPTY STRING into the remaining-arguments array, so ninja was
+#     handed an empty target and died with `ninja: error: empty path` on every invocation;
+#   * with one argument, `pwsh -File tools/ninja_locked.ps1 akseq_core`, the named `$BuildDir` swallowed it and
+#     ninja was told to chdir to `...\akseq_core`.
+#
+# Reading `$args` and parsing the two switches by hand removes the binding rules from the question entirely,
+# and the empty strings are dropped rather than forwarded. A wrapper nobody can call is worse than no wrapper,
+# because the workaround is an unlocked `ninja -C build-ui`.
+$argv = @($args | Where-Object { $_ -ne '' -and $null -ne $_ })
+$buildDir = 'build-ui'
+$timeoutSeconds = 3600
+$ninjaArgs = @()
+for ($i = 0; $i -lt @($argv).Count; ++$i) {
+    # `@($argv)` AND NOT `$argv` at every use: a one-element `Where-Object` result is a SCALAR string, and
+    # `$scalar[0]` is its first CHARACTER -- which is how a first draft of this fix passed `a` to ninja for the
+    # target `akseq_core` instead of the name. Caught by running it, which is the only reason it is written down.
+    $arg = [string]@($argv)[$i]
+    switch -Regex ($arg) {
+        '^-BuildDir$' { $buildDir = [string]@($argv)[++$i]; continue }
+        '^-TimeoutSeconds$' { $timeoutSeconds = [int]@($argv)[++$i]; continue }
+        default { $ninjaArgs += $arg }
+    }
+}
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -29,14 +50,14 @@ $root = Split-Path -Parent $PSScriptRoot
 $mutex = New-Object System.Threading.Mutex($false, 'Global\8CetraNinjaBuild')
 $held = $false
 try {
-    $held = $mutex.WaitOne([TimeSpan]::FromSeconds($TimeoutSeconds))
+    $held = $mutex.WaitOne([TimeSpan]::FromSeconds($timeoutSeconds))
     if (-not $held) {
-        Write-Host "ninja_locked: could not take the build lock within $TimeoutSeconds s" -ForegroundColor Red
+        Write-Host "ninja_locked: could not take the build lock within $timeoutSeconds s" -ForegroundColor Red
         exit 5
     }
-    Write-Host "ninja_locked: lock held; building '$BuildDir' $($NinjaArgs -join ' ')"
-    $ninjaArgs = @('-C', (Join-Path $root $BuildDir)) + $NinjaArgs
-    & ninja @ninjaArgs
+    $tree = Join-Path $root $buildDir
+    Write-Host "ninja_locked: lock held; ninja -C $buildDir $($ninjaArgs -join ' ')"
+    & ninja -C $tree @ninjaArgs
     exit $LASTEXITCODE
 }
 finally {
