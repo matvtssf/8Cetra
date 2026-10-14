@@ -3742,4 +3742,46 @@ so those fits were not contaminated by clipping. Second, a key above 127 is legi
 FF7's note keys run to `191` (`kFf5Ff7KeyMax`), and the converter counts a clamp to it -- a first pass that
 filtered keys at 127 wrongly discarded 81 real notes.
 
+### 9.10 A UNIT DEFECT IN MY OWN FITTING PROBES, FOUND BEFORE IT COULD BE USED
+
+Before the clean-run numbers from this round are read, the instrument that produced them has to be corrected, and
+this is a defect in the probes rather than in the product.
+
+Every pitch fit in `scratch/ff5/ab` (pair_tracks.py, probe_pitch_pairs.py, probe_pitch_per_program.py,
+probe_clean_runs.py) is written as:
+
+    for t10 in range(-13000, 13001, 10):    # the comment says "10-cent grid, +-13 semitones"
+        t = t10 / 100.0
+        want = p * (2.0 ** (t / 12.0))      # <-- t is treated as SEMITONES here
+
+`t` therefore runs over [-130, +130] in steps of 0.1, and the shift actually applied to a pitch is `2^(t/12)`,
+i.e. `t` SEMITONES -- while the code and every printed table label the number "c" (cents). So each reported
+transposition is 100x the shift it names: a printed "-24.0 c" is a shift of -24 semitones (two octaves), and the
+search covers +-130 semitones rather than the +-13 the comment claims. The matching criterion itself is sound
+(`cents = 1200*log2(near/want)` against a 10-cent tolerance), so the FITS found real alignments; only the reported
+quantity is mislabelled and the range is 10x wider than documented.
+
+WHAT THIS INVALIDATES, and what it does not:
+
+* INVALID until re-derived: every transposition printed by those four probes, including this document's earlier
+  "within a few cents" tables. The Battle's hand-checked figures are NOT affected -- "track 1 key 62 gives `$0A95`
+  against the cartridge's `$0A97`, 1.3 cents" is arithmetic on two register values, not a fit -- but any claim that
+  rests on a fit's printed transposition must be re-derived.
+* NOT AFFECTED: the implied-key medians in 9.9 (computed as plain key differences, in semitones), the pin census
+  and the cartridge-side ceiling figure (plain arithmetic), and every loop, jump, opcode-width and timing finding
+  in this document (none of them use a fit).
+
+THE CLEAN-RUN INSTRUMENT BUILT THIS ROUND IS OTHERWISE SOUND, and it is what makes the correction urgent rather
+than academic: `capture_series.py` stores the raw time series (50,203 voice samples over 73.6 s of music) and
+`probe_clean_runs.py` splits it into 350 runs where ONE voice holds ONE SRCN, then fits each run against one of our
+tracks. Those runs explain 13/14, 7/7, 6/6 and 5/6 of the track's distinct pitches at spreads of 0.1 to 0.8 cents
+-- a match far too tight to be coincidence -- and the shifts they name are 12, 19, 24 and 24 in the probe's own
+mislabelled units, i.e. whole semitones, which is the octave-class disagreement 9.9 found by a different route.
+
+So the next step is one line and a re-run, before any of it is acted on: make the exponent `t / 1200` (t in cents)
+or print the value as semitones, then re-derive the affected tables. `probe_unmatched_note.py` was run with a
+transposition 100x too small for exactly this reason and its "11 of 14 unmatched" output is an artifact, not a
+finding.
+
+
 
