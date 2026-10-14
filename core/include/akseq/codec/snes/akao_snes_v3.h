@@ -359,14 +359,19 @@ struct Ff5InstrumentTables {
   // first differing byte is $1A10. docs/44 §2.5 calls this range "varies" and §2.2's map implies
   // constant; the bytes say CONSTANT, and this decoder says so.
   //
-  // AND THE NAME IS WRONG -- THESE ARE NOT PITCH RATIOS. For "The Battle" the eight values are $A0E0 seven times
-  // with one $0000, which read as a 12.4 rate would be 10.05 TIMES UNITY -- not a frequency at all. $A0E0 IS AN
-  // ARAM ADDRESS, and seven identical pointers plus one zero is the shape of a POINTER TABLE for eight resident
-  // samples, not a tuning table. THE REAL TUNING WAS MEASURED SEPARATELY: sampling the DSP's own pitch registers
-  // ($x2/$x3) while the song plays gives $1000 (unity) on SRCN 34, 37 and 39 and $0C00 on SRCN 35 and 38 --
-  // EXACTLY 0.75 of it, which is 2^(-5/12), A PERFECT FOURTH BELOW. So the cartridge's tuning is PER SAMPLE and
-  // it is not in this table. Kept as `tuning` only because callers reference it; treat the values as opaque.
-  std::vector<std::uint16_t> tuning;   // 8 entries, NOT pitch ratios -- see above
+  // THESE ARE PITCH SCALES, AND AN EARLIER COMMENT HERE SAID THEY WERE POINTERS. THAT WAS WRONG and the rest of
+  // this project already knew it: `ff5Tuning` in akao_bank.cpp decodes each word with the documented law --
+  // scale = (t1 <= 0x7F ? 1 + t1/256 : t1/256) + t2/65536, semitones = 12*log2(scale), unityKey = 69 - coarse.
+  // For $A0E0 that gives 224/256 + 160/65536 = 0.87744, i.e. -2.263 SEMITONES, which the bank applies as
+  // unityKey 71 -- and the same word read by the decoder gives the same -2.264, which is the agreement that
+  // fixes the law, the endianness and the stride.
+  //
+  // THE MISTAKE IS WORTH NAMING BECAUSE IT WAS MADE FROM A REAL OBSERVATION: $A0E0 repeated seven times with one
+  // $0000 does LOOK like a pointer table for eight resident samples, and 10.05 times unity is not a frequency IF
+  // you read the word as a 12.4 rate. IT IS NOT A 12.4 RATE -- it is a two-byte scale with its own encoding, and
+  // judging it by the wrong one produced a confident, wrong conclusion. Judge a field by its documented law, not
+  // by the units you happen to have in mind.
+  std::vector<std::uint16_t> tuning;   // 8 entries, PITCH SCALES -- see the law above, not a 12.4 rate
   // ARAM $1A80, 8 x 2 bytes. Measured: EIGHT IDENTICAL $FF/$E0 ENTRIES in every fixture -- a uniform default,
   // which is why it cannot be the source of the envelopes the DSP actually holds.
   std::vector<std::array<std::uint8_t, 2>> adsr;  // 8 entries
