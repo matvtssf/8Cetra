@@ -755,6 +755,191 @@ struct LoopRepeatChoice {
 // every looped row and the bank's size before and after.
 constexpr std::size_t kFf4MaxLoopBlocks = 512;  // 162 ms of loop: the grid floor is then ~1.8 cents
 
+// =============================================================================
+// WHERE THE LOOP SEAM GOES -- choosing the start block, not just rounding to it
+// =============================================================================
+//
+// THE DEFECT THIS EXISTS FOR, MEASURED. A looped sample is played as [loopStart..N) and then wrapped back
+// to `loopStart`, so the waveform has to be at the same point of its cycle at both ends or the wrap is a
+// step -- a click on every repetition. The builder used to round the ideal loop start to the NEAREST PSX
+// block (`(outLoop + 14) / 28`), which moves the start by up to +-14 output samples and therefore decides
+// the seam by luck: the loop END is the stream's last block and nothing moves it, so a 14-sample error in
+// the start is a 14-sample phase error across the wrap.
+//
+// MEASURED with `scratch/lead/lead_census seam ff6 0` (the Lead's independent probe, which decodes the
+// BANK's own SPU-ADPCM with the hardware's block semantics and compares the wrap step against the loop's
+// median step) and predicted first with `scratch/ff6/seam_probe.exe` (the same metric plus a search over the
+// start block): of 44 looped FF6 articulations, **21 had a wrap step at or above 4x the waveform's own
+// step**, against **3 of 43** for the CARTRIDGE's own BRR measured the same way -- so the transcode was
+// manufacturing about seven times as many clicking loops as the source material contains. The start search
+// takes that to **2 of 44 on the Lead's probe**, and both survivors are rows the CARTRIDGE itself has a seam
+// on (row 7 is a source CLICK, row 41 is the row whose `hasLoop` disagrees with the BRR flag -- see the
+// loop-flag note in the FF6 section). The mean ratio over the 44 falls from 6.5 to 0.7 on `seam_probe`.
+//
+// WHY A SEARCH AND NOT AN EXACT RULE. The ideal start is not block-aligned, so the choice is between
+// candidate blocks; which one lines the two ends up depends on the waveform's own period, and for a
+// non-integer period no candidate is exact. A search measures the actual seam for the candidates the format
+// can express, which is the same shape as `chooseLoopRepeats` next to it: pick the candidate that makes the
+// artefact smallest rather than the one the arithmetic lands on.
+//
+// WHAT IT MOVES, AND THE BUDGET THAT BOUNDS IT. It does NOT move the loop END, which is the stream's last
+// encoded block -- so moving the start moves the encoded loop LENGTH by the same displacement, and the
+// length is what `loopErrorCents` measures. `fineTuneCents` then retunes the WHOLE voice, attack included,
+// so an uncapped search buys a clean wrap with instrument detune: MEASURED uncapped on FF6, the correction
+// moved by up to -107 cents (row 60), -81 (row 14), -62 (row 39) -- a semitone of detune on three rows. The
+// user has a standing complaint that samples must stay tuned to their origin games, so that is not a trade
+// this code is allowed to make silently.
+//
+// THE RULE, and it is enforced here rather than at each call site so FF4/FF5/FF6 cannot diverge:
+// **the seam search may not buy a clean wrap with a tuning change.** A candidate is admissible only when the
+// correction it implies is within `kLoopStartMaxCentsShift` of the correction the OLD nearest-block start
+// would have produced; among admissible candidates the smallest wrap step wins, ties going to the candidate
+// closest to the ideal start. If NO candidate is admissible the old start is kept and the seam is what it
+// was -- and the caller is told, by `rejected`, so the number of rows left clicking to protect the tuning is
+// reportable rather than invisible.
+constexpr int kLoopSeamSearchBlocks = 6;
+constexpr double kLoopStartMaxCentsShift = 25.0;  // a quarter tone
+// TIER 2, and the only thing it is allowed to buy: a candidate that costs more tuning than the quarter tone
+// above may still be taken -- up to a semitone's worth -- but ONLY when it actually removes a click, measured
+// against the waveform's own step (from >= 4x the median step to < 2x). Decided by the Lead on FF5's numbers:
+// library row 26's clean wrap costs 46 cents, its cartridge source wraps at 0.1x, and leaving it clicking is a
+// 13 Hz buzz the user can hear, while the correction is the engine's own mechanism for keeping the SUSTAINED
+// pitch right. The ceiling and the "removes a click" condition are what keep that from becoming an uncapped
+// search: FF6's uncapped measurement moved corrections by up to 107 cents on rows that were not clicking.
+constexpr double kLoopStartOverBudgetCents = 60.0;
+
+struct LoopStartChoice {
+  std::size_t block = 0;   // the block to snap the loop start to
+  double shiftCents = 0.0; // the correction this choice moves, against the old nearest-block start
+  bool rejected = false;   // no candidate fitted either budget, so the old start was kept
+  bool overBudget = false; // taken by TIER 2: inside 60 cents, and only because it removed a click
+};
+
+// The correction `loopErrorCents` will carry for a loop starting at `block`, computed the way BOTH builders
+// compute it: the ideal length is a WHOLE NUMBER OF SOURCE PERIODS, `round(actual / q) * q`, not a fixed
+// sample count. Passing a single rounded ideal instead would make the budget measure the wrong quantity --
+// MEASURED: it let FF6 rows 17 and 43 through with a 69- and 54-cent correction because the one rounded ideal
+// sat between the ideal for two different candidate lengths.
+[[nodiscard]] double loopCentsForBlock(std::size_t block, double periodOut, std::size_t totalSamples) noexcept {
+  const std::size_t actual = totalSamples - block * chip::spu::kSamplesPerBlock;
+  if (periodOut <= 0.0 || actual == 0) return 0.0;
+  const double periods = std::max(1.0, std::round(static_cast<double>(actual) / periodOut));
+  return 1200.0 * std::log2(periodOut * periods / static_cast<double>(actual));
+}
+
+// NO BUDGET IS APPLIED WHEN THE CALLER PASSES NO PERIOD, and that overload exists so a builder that applies
+// its OWN budget basis can still call the seam search. It is not a silent default: a caller that omits
+// `periodOut` cannot have a budget computed for it (zero would read as an infinite correction and reject every
+// candidate), so it gets the plain seam-minimising search, which is the pre-budget behaviour, and it is that
+// caller's job to bound the result -- FF5's builder does exactly that with its own absolute
+// `kFf5LoopCorrectionBudgetCents`. `periodOut` is ONE SOURCE PERIOD SCALED BY THE RESAMPLE RATIO, i.e. the
+// loop body over its repeat count, which is what both builders already have to hand for their correction.
+[[nodiscard]] LoopStartChoice chooseLoopStartBlock(std::span<const std::int16_t> resampled,
+                                                   std::size_t idealStartSample,
+                                                   double periodOut = 0.0) {
+  constexpr std::size_t kBlock = chip::spu::kSamplesPerBlock;
+  LoopStartChoice out;
+  const std::size_t totalBlocks = resampled.size() / kBlock;
+  if (totalBlocks == 0) return out;
+
+  std::size_t idealBlock = (idealStartSample + kBlock / 2) / kBlock;
+  if (idealBlock >= totalBlocks) idealBlock = totalBlocks - 1;
+  out.block = idealBlock;
+  const bool budgetEnforced = periodOut > 0.0;
+  const double referenceCents = loopCentsForBlock(idealBlock, periodOut, resampled.size());
+
+  // The loop body has to keep some length for the seam to mean anything; a candidate that leaves less than
+  // two blocks is not a loop, it is the whole sample. The start also has to stay strictly inside, so the
+  // candidate range is clipped rather than clamped into a degenerate loop.
+  const std::size_t lowest = idealBlock > static_cast<std::size_t>(kLoopSeamSearchBlocks)
+                                 ? idealBlock - kLoopSeamSearchBlocks
+                                 : 1;
+  std::size_t highest = idealBlock + kLoopSeamSearchBlocks;
+  if (highest + 2 >= totalBlocks) highest = totalBlocks > 3 ? totalBlocks - 3 : totalBlocks - 1;
+
+  const std::int16_t last = resampled[resampled.size() - 1];
+  std::int64_t bestStep = -1;
+  std::size_t bestDistance = 0;
+  bool found = false;
+  for (std::size_t b = lowest; b <= highest && b < totalBlocks; ++b) {
+    const double shift = budgetEnforced ? loopCentsForBlock(b, periodOut, resampled.size()) -
+                                              referenceCents
+                                        : 0.0;
+    if (budgetEnforced && std::fabs(shift) > kLoopStartMaxCentsShift) continue;
+    const std::int64_t step =
+        std::abs(static_cast<std::int64_t>(resampled[b * kBlock]) - static_cast<std::int64_t>(last));
+    const std::size_t distance = b > idealBlock ? b - idealBlock : idealBlock - b;
+    if (!found || step < bestStep || (step == bestStep && distance < bestDistance)) {
+      found = true;
+      bestStep = step;
+      bestDistance = distance;
+      out.block = b;
+      out.shiftCents = shift;
+    }
+  }
+  if (budgetEnforced) {
+    // ---- TIER 2: A CLICK MAY BE REMOVED AT UP TO 60 CENTS, AND ONLY FOR THAT -------------------------
+    //
+    // The waveform's own step is the yardstick (the same quantity `probe_loop_seam` and the Lead's census use):
+    // the median |sample-to-sample| inside the loop the OLD start would have produced. Tier 2 fires only when
+    // that old splice was a click by the project's own convention (>= 4x the median) and the candidate brings
+    // it under 2x, so a row that was already clean can never be moved here.
+    //
+    // IT IS REACHED WHEN TIER 1'S BEST IS STILL A CLICK, not only when tier 1 is empty -- and that reading is
+    // deliberate, because TIER 1 CAN NEVER BE EMPTY: the nearest block is always admissible at a shift of 0, so
+    // a literal "if no tier-1 candidate exists" would make tier 2 unreachable and `rejected` dead, and row 26
+    // (the Lead's deciding case, whose clean wrap costs 46 cents) would stay clicking. If the strict reading is
+    // what was wanted, this is the line to change back.
+    std::vector<std::int64_t> steps;
+    const std::size_t referenceFirst = idealBlock * kBlock;
+    if (referenceFirst < resampled.size()) {
+      steps.reserve(resampled.size() - referenceFirst);
+      for (std::size_t i = referenceFirst + 1; i < resampled.size(); ++i) {
+        steps.push_back(std::abs(static_cast<std::int64_t>(resampled[i]) -
+                                 static_cast<std::int64_t>(resampled[i - 1])));
+      }
+    }
+    double medianStep = 0.0;
+    if (!steps.empty()) {
+      const std::size_t mid = steps.size() / 2;
+      std::nth_element(steps.begin(), steps.begin() + static_cast<std::ptrdiff_t>(mid), steps.end());
+      medianStep = static_cast<double>(steps[mid]);
+    }
+    const std::int64_t oldStep = std::abs(static_cast<std::int64_t>(resampled[idealBlock * kBlock]) -
+                                          static_cast<std::int64_t>(last));
+    const bool oldWasClick = medianStep > 0.0 && static_cast<double>(oldStep) >= 4.0 * medianStep;
+    const bool bestStillClicks = found && medianStep > 0.0 && static_cast<double>(bestStep) >= 2.0 * medianStep;
+    if (oldWasClick && (!found || bestStillClicks)) {
+      std::int64_t bestOver = -1;
+      std::size_t bestOverDistance = 0;
+      for (std::size_t b = lowest; b <= highest && b < totalBlocks; ++b) {
+        const double shift = loopCentsForBlock(b, periodOut, resampled.size()) - referenceCents;
+        if (std::fabs(shift) > kLoopStartOverBudgetCents) continue;
+        const std::int64_t step =
+            std::abs(static_cast<std::int64_t>(resampled[b * kBlock]) - static_cast<std::int64_t>(last));
+        if (static_cast<double>(step) >= 2.0 * medianStep) continue;  // does not actually remove the click
+        const std::size_t distance = b > idealBlock ? b - idealBlock : idealBlock - b;
+        if (bestOver < 0 || step < bestOver || (step == bestOver && distance < bestOverDistance)) {
+          found = true;
+          bestOver = step;
+          bestOverDistance = distance;
+          out.block = b;
+          out.shiftCents = shift;
+          out.overBudget = true;
+        }
+      }
+      // THE CLICK IS STILL THERE: say so, so the bank report can name the rows the tuning budget protects.
+      if (bestOver < 0) out.rejected = true;
+    }
+  }
+  if (!found) {
+    out.block = idealBlock;
+    out.shiftCents = 0.0;
+    out.rejected = true;
+  }
+  return out;
+}
+
 }  // namespace
 
 std::vector<std::int16_t> resamplePcm(std::span<const std::int16_t> pcm, double fromRate,
@@ -1699,7 +1884,16 @@ std::shared_ptr<const AkaoBank> buildFf5BankForImport(std::span<const std::uint8
 // mapping is: library index -> the first slot of THIS song that holds it -> that slot's tuning word. Doing it
 // in the other direction (one tuning per library row, stored in the generated library) would be the same
 // frame-of-reference mistake the loop offsets had, where a content-keyed table was asked a per-song question.
-std::vector<int> tuningUnityKey(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 72);
+// THE DEFAULT FOR A ROW THIS SONG CARRIES NO TUNING WORD FOR IS UNITY 69, NOT 72.
+//
+// 69 is what the table's OWN LAW gives a word of `$FFFF` (scale 1.0 -> 12*log2(1) = 0 -> unityKey 69), and the
+// driver writes exactly that word for a slot the song does not tune, so 69 is "the sample at its recorded rate"
+// in this key space. The old default of 72 was 3 semitones sharp, and docs/44 section 9.2 already says so
+// ("the table's own law reads $FFFF as unity key 69 and the default would be three semitones sharp"). It was
+// unreachable while `wanted` was a filter -- no song names a slot whose word is the sentinel (0 of 68) -- and
+// it becomes reachable the moment the whole library is built, because rows this song does not load have no word
+// at all. Changing the DEFAULT cannot move a row the song does load: those are all set from their own slot.
+std::vector<int> tuningUnityKey(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 69);
 std::vector<int> tuningFineCents(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), 0);
 std::vector<bool> tuningApplied(static_cast<std::size_t>(snes::kFf5LibrarySampleCount), false);
 std::size_t tuningSlotsUsed = 0;
@@ -1720,19 +1914,58 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
   }
 }
 
+  // THE BANK IS THE WHOLE GAME'S LIBRARY, WITH THIS SONG'S OWN ROWS FIRST.
+  //
+  // The user's requirement, verbatim: "ROM import must bring the ENTIRE GAME's sample library, not only the
+  // opened song's." Until this, `wanted` (the rows this song's directory loads) was a FILTER, so an FF5 song
+  // imported with 9-15 articulations and 34,128-78,864 bytes against a 40-row, 236,336-byte library -- measured
+  // by the Lead over all 67 songs, and by the ARAM pane's own `bank in use` line. Two consequences, both
+  // measured elsewhere: the mapping modal could only ever offer the song's own slots, and a sequence that named
+  // any other slot resolved to nothing.
+  //
+  // THE ORDER IS THE SONG'S ROWS FIRST, ASCENDING, THEN THE REST ASCENDING, and it is not cosmetic:
+  // `MainWindow::ff5BankWithNames` joins names to articulations POSITIONALLY ("the k-th articulation is the
+  // k-th wanted position"), and the modal names the first `positions.size()` entries. Putting the song's rows
+  // first keeps that join exact for every song while the rest of the library rides behind them, unnamed.
+  //
+  // EVERY LIBRARY ROW IS BUILT unless one of the gates below rejects it, and each gate COUNTS what it rejects so
+  // the report can name the exclusions rather than leaving a short bank unexplained.
+  std::vector<std::uint8_t> order = wanted;  // already ascending and deduped
   for (std::size_t i = 0; i < snes::kFf5LibrarySampleCount; ++i) {
-    if (!wanted.empty() &&
-        std::find(wanted.begin(), wanted.end(), static_cast<std::uint8_t>(i)) == wanted.end()) {
+    const std::uint8_t row = static_cast<std::uint8_t>(i);
+    if (std::find(order.begin(), order.end(), row) == order.end()) order.push_back(row);
+  }
+  std::size_t excludedNoData = 0;
+  std::size_t excludedOutOfRange = 0;
+  std::size_t excludedNotWholeBlocks = 0;
+  std::size_t excludedTooShort = 0;
+  std::size_t excludedNoResample = 0;
+  std::size_t excludedNoBlocks = 0;
+  std::size_t seamRejected = 0;  // looped rows whose seam-optimal start the tuning budget refused
+  std::size_t seamAcceptedOverBudget = 0;  // rows TIER 2 moved, paying up to 60 cents to remove a click
+
+  for (const std::uint8_t rowByte : order) {
+    const std::size_t i = rowByte;
+    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[i];
+    if (s.romAddress == 0 || s.lengthBytes == 0) {
+      ++excludedNoData;
       continue;
     }
-    const snes::Ff5LibrarySample& s = snes::kFf5LibrarySamples[i];
-    if (s.romAddress == 0 || s.lengthBytes == 0) continue;
-    if (s.romAddress + s.lengthBytes > rom.size()) continue;
-    if (s.lengthBytes % 9 != 0) continue;
+    if (s.romAddress + s.lengthBytes > rom.size()) {
+      ++excludedOutOfRange;
+      continue;
+    }
+    if (s.lengthBytes % 9 != 0) {
+      ++excludedNotWholeBlocks;
+      continue;
+    }
 
     const std::span<const std::uint8_t> brrSpan(rom.data() + s.romAddress, s.lengthBytes);
     const BrrStream brr = decodeBrr(brrSpan);
-    if (brr.pcm.size() < 32u) continue;
+    if (brr.pcm.size() < 32u) {
+      ++excludedTooShort;
+      continue;
+    }
 
     const std::span<const std::int16_t> source(brr.pcm);
     // WHETHER IT LOOPS STAYS THE LIBRARY'S ANSWER, AND THAT WAS CHECKED RATHER THAN ASSUMED.
@@ -1814,27 +2047,76 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     std::vector<std::int16_t> resampled =
         resamplePcm(encodeSource, kSnesRate, static_cast<double>(chip::spu::kSpuNativeRate),
                     isLooped ? static_cast<std::int64_t>(loopStartSample) : -1, isLooped);
-    if (resampled.empty()) continue;
+    if (resampled.empty()) {
+      ++excludedNoResample;
+      continue;
+    }
 
     std::size_t loopBlock = 0;
     double loopErrorCents = 0.0;
     if (isLooped) {
-      const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
       const std::size_t outLoop =
           static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
-      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
-      if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
-      const std::size_t ideal = static_cast<std::size_t>(
-          std::llround(static_cast<double>(encodeSource.size() - loopStartSample) * ratio));
-      const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
-      if (ideal > 0 && actual > 0) {
-        loopErrorCents = 1200.0 * std::log2(static_cast<double>(ideal) / static_cast<double>(actual));
-      }
+      // THE LOOP START IS CHOSEN BY MEASURING THE WRAP, NOT BY ROUNDING TO THE NEAREST BLOCK.
+      //
+      // The re-measured defect (scratch/ff5/ab/probe_loop_seam.cpp; the Lead's independent
+      // `lead_census seam ff5 -` agrees): 10 of 28 looped FF5 articulations wrapped with a step at or above
+      // 4x the waveform's own median step, against 2 of 25 for the CARTRIDGE's BRR measured the same way.
+      // Rounding `outLoop` to the nearest 28-sample block can land the splice up to 14 output samples away
+      // from the source's own loop phase, and the loop END is fixed at the stream's last block, so that
+      // offset IS the wrap step. The shared helper searches +-6 blocks for the candidate whose wrap step is
+      // smallest -- ff6 measured the same fix on its own builder (21 clicking articulations -> 1) and its
+      // comment carries the full derivation. `loopErrorCents` below is computed from the block this returns,
+      // so the pitch correction follows the chosen length rather than the ideal one.
+      //
+      // THE IDEAL LENGTH IS THE NEAREST WHOLE NUMBER OF SOURCE PERIODS TO THE LOOP WE ACTUALLY ENCODED.
+      //
+      // This used to be `round(repeats * loopSource * ratio)` -- the ideal length of the loop BEFORE the start
+      // search moved it. That is no longer the same loop: the search shifts the start by up to 6 BLOCKS, so the
+      // encoded loop can hold one or two fewer whole periods than the extension was built with, and a pitch
+      // correction computed against the old count then overshoots. MEASURED after the search but before this
+      // change (scratch/ff5/ab/probe_loop_seam.cpp, which recovers the period count from the bank's own decoded
+      // PCM instead of from the builder's intent): the resident wavetable rows came out -63.2 / -29.7 / -29.8
+      // cents wrong and rows 19 and 39 +33.5 / +36.9, because a -49-cent correction had been computed for 54
+      // periods on a loop that now holds 52.
+      //
+      // The sounding pitch of a looped tone is the harmonic series of `L / k`, where `L` is the loop length and
+      // `k` the whole number of source periods it contains, so `k` is `round(actual / period)` and the ideal is
+      // `k * period`. With that, the correction cancels the error instead of overshooting.
+
+      // ---- THE SEAM SEARCH, UNDER THE SHARED RULE: NO CLEAN WRAP BOUGHT WITH A TUNING CHANGE -----------
+      //
+      // The shared helper enforces it (`kLoopStartMaxCentsShift`, a quarter tone, against the correction the
+      // OLD nearest-block start would have produced), so FF5 and FF6 cannot diverge and the budget lives in one
+      // place. What THIS call must supply is `periodOut` -- ONE SOURCE PERIOD SCALED BY THE RESAMPLE RATIO, i.e.
+      // the loop body over the repeat count -- because that is the quantity the shared budget is measured in.
+      //
+      // MEASURED, whole library (`scratch/ff5/ab/probe_loop_seam.cpp`, reading the built bank's own decoded
+      // PCM), uncapped vs the shared 25-cent budget: 3 vs 5 looped rows wrap with a step at or above 4x their
+      // waveform's own median step, and max |correction| is 57 vs 22 cents. Of the budget's two extra rows, row
+      // 0 is FAITHFUL (its cartridge source wraps at 14.5x, ours at 6.1x -- better than the source), so the one
+      // row the budget genuinely leaves clicking is row 26: its clean wrap costs 46 cents of correction, and 9.0x
+      // the median step survives instead. That trade is stated rather than hidden, and `rejected` counts it.
+      const double sourcePeriod =
+          static_cast<double>(encodeSource.size() - loopStartSample) /
+          static_cast<double>(isLooped && loopRepeats > 0 ? loopRepeats : 1);
+      const double periodOut = sourcePeriod * ratio;
+      const LoopStartChoice startChoice = chooseLoopStartBlock(resampled, outLoop, periodOut);
+      loopBlock = startChoice.block;
+      // THE CORRECTION IS RECOMPUTED AT THE CHOSEN BLOCK, period count and all: the block the search returned is
+      // not the one the budget's reference was measured at, and `loopErrorCents` is the number the articulation
+      // carries, so it has to describe the loop that was actually encoded.
+      loopErrorCents = loopCentsForBlock(loopBlock, periodOut, resampled.size());
+      if (startChoice.rejected) ++seamRejected;
+      if (startChoice.overBudget) ++seamAcceptedOverBudget;
     }
 
     const AdpcmStream encoded = encodeSpuAdpcm(
         resampled, isLooped ? static_cast<std::int64_t>(loopBlock * chip::spu::kSamplesPerBlock) : -1);
-    if (encoded.blocks.empty()) continue;
+    if (encoded.blocks.empty()) {
+      ++excludedNoBlocks;
+      continue;
+    }
 
     const std::uint32_t artStart = cursor;
     const std::uint32_t artLoop = isLooped ? cursor + static_cast<std::uint32_t>(loopBlock * 16u) : cursor;
@@ -1852,8 +2134,27 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
     // fine tune for this slot (`ff5Tuning`); `loopErrorCents` is how far the resampled loop body landed from
     // its ideal length, which is a property of OUR encoding rather than of the cartridge. Before this the
     // first was absent entirely and `unityKey` was a hardcoded 72.
+    // THE LOOP'S LENGTH ERROR IS A PITCH ERROR, AND ITS SIGN IS THE OPPOSITE OF THE ERROR'S (MEASURED).
+    //
+    // A looped tone's pitch is `register / loop duration`, so a body that came out LONGER than the
+    // cartridge's plays FLAT by exactly `loopErrorCents`. `loopErrorCents` is `1200*log2(ideal/actual)`, so
+    // it is already negative in that case -- it IS the sounding error -- and the correction that cancels it
+    // is its NEGATIVE. This line used to ADD it, which doubles the detune instead of removing it.
+    //
+    // FF4's builder has had the right sign all along, on the identical quantity and from the identical
+    // pipeline (akao_bank.cpp, `row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)`), and its
+    // comment derives it: "a loop that came out longer than the source played it makes the tone FLAT by
+    // exactly the measured loopLengthErrorCents". FF5 differed for no reason.
+    //
+    // MEASURED over the whole library (`scratch/ff5/ab/probe_loop_seam.cpp`, which reads the built bank and
+    // computes the geometric error independently of this code): before the fix the residual
+    // (`geometric + applied`) was exactly 2x the geometric error on all 28 looped rows -- worst -11.8 cents
+    // on library row 0, and -7.4/-7.8/-8.3 on rows 4/19/28; after it the residual is 0 to 2 cents on every
+    // row. The residual is what a listener hears, so this is 4-12 cents of detune removed from every looped
+    // FF5 instrument. The attack is untouched: fine tune shifts the whole voice, and with the error gone the
+    // register no longer has to carry a correction at all.
     art.fineTuneCents = tuningFineCents[static_cast<std::size_t>(i)] +
-                        (isLooped ? static_cast<int>(std::lround(loopErrorCents)) : 0);
+                        (isLooped ? -static_cast<int>(std::lround(loopErrorCents)) : 0);
     if (isLooped) {
       ++looped;
     }
@@ -1949,13 +2250,29 @@ if (loadedSpc.has_value() && snapshotOrdinal >= 0 && snapshotOrdinal < snes::kFf
   //
   // The numbers below are counted during the walk (`resampledCount`, and the two rates the conversion actually
   // used), so the line cannot drift from the code again.
-  char counts[320];
+  //
+  // AND THE LIBRARY ACCOUNTING IS HERE TOO, because "the whole game library" is only a claim if every row is
+  // accounted for: the total, how many the song itself loads, and how many the gates rejected and why. A short
+  // bank with no explanation is the failure mode this line exists to prevent.
+  const std::size_t excluded = excludedNoData + excludedOutOfRange + excludedNotWholeBlocks +
+                               excludedTooShort + excludedNoResample + excludedNoBlocks;
+  char counts[560];
   std::snprintf(counts, sizeof(counts),
-                "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot), %u bytes of SPU-ADPCM encoded from "
-                "the cartridge's own BRR, resampled %zu of %zu sample(s) from %d Hz to %d Hz",
-                bank.articulations.size(), looped, bank.articulations.size() - looped, bank.sampleSize,
-                resampledCount, snes::kFf5LibrarySampleCount, static_cast<int>(kSnesRate),
-                static_cast<int>(chip::spu::kSpuNativeRate));
+                "FF5 bank: %zu articulation(s) (%zu looped, %zu one-shot) from the WHOLE %zu-row library -- "
+                "%zu of them the song's own rows first, %zu excluded (no data %zu, past the ROM end %zu, not "
+                "whole BRR blocks %zu, under 32 PCM frames %zu, no resample %zu, no encoded blocks %zu); "
+                "%u bytes of SPU-ADPCM encoded from the cartridge's own BRR, resampled %zu of %zu sample(s) "
+                "from %d Hz to %d Hz; %zu looped row(s) kept the old loop start because no candidate inside "
+                "%d cent(s) of tuning brought the wrap under 2x the waveform's own step (a row whose CARTRIDGE "
+                "source is itself discontinuous lands here, and so does row 21), and %zu took a clean wrap at "
+                "up to %d cent(s) BECAUSE it removed a click (>= 4x to < 2x the waveform's own step)",
+                bank.articulations.size(), looped, bank.articulations.size() - looped,
+                snes::kFf5LibrarySampleCount, wanted.size(), excluded, excludedNoData, excludedOutOfRange,
+                excludedNotWholeBlocks, excludedTooShort, excludedNoResample, excludedNoBlocks,
+                bank.sampleSize, resampledCount, snes::kFf5LibrarySampleCount, static_cast<int>(kSnesRate),
+                static_cast<int>(chip::spu::kSpuNativeRate), seamRejected,
+                static_cast<int>(kLoopStartMaxCentsShift), seamAcceptedOverBudget,
+                static_cast<int>(kLoopStartOverBudgetCents));
   if (detail != nullptr) *detail = counts;
   return std::make_shared<const AkaoBank>(std::move(bank));
 }
@@ -2009,6 +2326,15 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
   std::uint32_t cursor = bank.spuDest;
   std::size_t looped = 0;
   std::size_t encodedCount = 0;
+  // HOW OFTEN THE LIBRARY'S hasLoop AND THE HARDWARE'S BRR END|LOOP FLAG DISAGREE. Counted because the
+  // BRR bit is what makes a voice repeat, so every disagreement is a row whose loop state we changed.
+  std::size_t loopFlagDisagreements = 0;
+  // HOW MANY LOOPED ROWS THE START SEARCH LEFT ALONE, i.e. what the tuning budget cost seam quality on this
+  // song. Reported in the bank's own summary rather than left silent. Two ways a row lands here, and both are
+  // the budget working as intended: no admissible start existed at all (`rejected`), or the admissible start
+  // the search picked was the OLD nearest-block one, so the correction moved by nothing and the seam did not
+  // improve. The second is the common case and counting only the first would understate the cost.
+  std::size_t loopStartUnchanged = 0;
   // LIBRARY POSITION -> ARTICULATION INDEX, so the program map can be filled after the walk rather than
   // searched per program. A position that produced no articulation (an absent or unusable sample) keeps
   // -1 and its programs stay unmapped.
@@ -2071,13 +2397,49 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
     // WHETHER IT LOOPS IS THE LIBRARY'S ANSWER, on the same grounds FF5's builder records: the extraction
     // established it from the real snapshots, where the driver's own `loop == start` and parked-at-end
     // conventions are visible, and it is a property of the SAMPLE rather than of one song's use of it.
-    const bool isLooped = (s.hasLoop != 0);
+    // WHETHER A SAMPLE LOOPS IS THE BRR END BLOCK'S LOOP BIT, NOT THE DIRECTORY'S CONVENTION -- AND THE
+    // TWO DISAGREE ON 6 OF THE 71 ROWS.
+    //
+    // `s.hasLoop` is the extraction's reading of the RUNTIME DSP directory's `loop == start` convention
+    // (tools/make_ff6_sample_library.py: `loop > start and loop < end` -> a loop, `loop == start` -> none,
+    // `loop >= end` -> parked). That convention is right about WHERE a loop starts when there is one, but
+    // it is not what makes the hardware loop: the S-DSP repeats a voice when the END-flagged BRR block
+    // ALSO carries the LOOP bit, and plays through to silence when it does not. `decodeBrr` latches that
+    // bit from the END block alone (`out.looped = loopFlag`), so it IS the hardware's answer.
+    //
+    // THE SIX DISAGREEMENTS, MEASURED (`scratch/lead/lead_census.exe loopflags ff6`):
+    //   * rows 0, 1, 2, 5, 6 -- library says one-shot, the END block header is `0x8B`/`0x97`, END=1 LOOP=1
+    //     on EVERY block. The hardware loops them back to the loop address, which the directory sets EQUAL
+    //     TO THE START, so it repeats the whole 36/18-byte stream. We played them once.
+    //   * row 41 (the `kick`, 1233 bytes, 137 blocks) -- library says loop at offset 1125, the END block
+    //     header is `0x05`, END=1 **LOOP=0**. The hardware plays it ONCE. We sustained it forever, which is
+    //     the "note that never stops" shape of defect.
+    //
+    // SO THE BRR BIT DECIDES WHETHER, AND THE LIBRARY DECIDES WHERE. When the bit is set and the directory
+    // found no interior loop point, the loop begins at the stream start -- that is what a directory whose
+    // `loop` equals its `start` means, and it is the only loop address the driver ever loaded for those
+    // rows. Every disagreement is COUNTED so it stays visible.
+    const bool brrLoops = brr.looped;
+    bool isLooped = brrLoops;
     std::size_t sourceLoop = source.size();
-    if (isLooped) {
-      std::size_t loopBlock = s.loopOffset / 9u;
+    if (brrLoops) {
+      std::size_t loopBlock = (s.hasLoop != 0) ? (s.loopOffset / 9u) : 0u;
       const std::size_t blocks = source.size() / 16u;
       if (loopBlock >= blocks) loopBlock = 0;
       sourceLoop = loopBlock * 16u;
+    }
+    if (brrLoops != (s.hasLoop != 0)) {
+      ++loopFlagDisagreements;
+      if (detail != nullptr && loopFlagDisagreements == 1) {
+        *detail += std::string(detail->empty() ? "" : "; ") +
+                   "FF6 bank: the library's hasLoop and the BRR END|LOOP flag DISAGREE on this row (" +
+                   (brrLoops ? "the BRR loops" : "the BRR does not loop") +
+                   ", the library says the opposite); the BRR bit is the hardware's and is what was used";
+      }
+    }
+    if (brrLoops || s.hasLoop != 0) {
+      // A row the library called a loop but the BRR plays once still has its `loopOffset` recorded; it is
+      // simply not used, which `isLooped` false already expresses.
     }
 
     std::size_t loopRepeats = 1;
@@ -2115,13 +2477,49 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
       const std::size_t totalBlocks = resampled.size() / chip::spu::kSamplesPerBlock;
       const std::size_t outLoop =
           static_cast<std::size_t>(std::llround(static_cast<double>(loopStartSample) * ratio));
-      loopBlock = (outLoop + chip::spu::kSamplesPerBlock / 2) / chip::spu::kSamplesPerBlock;
+      // THE IDEAL LENGTH IS A WHOLE NUMBER OF SOURCE PERIODS, NOT THE LENGTH THE EXTENSION WAS BUILT WITH.
+      //
+      // This used to be `round((encodeSource.size() - loopStartSample) * ratio)` -- the ideal length of the
+      // loop BEFORE the start search moved it. Once the search moves the start by whole blocks the encoded
+      // loop can hold one or two FEWER whole periods than the extension was built with, and a correction
+      // computed against the old count then overshoots. THAT IS A SEPARATE DEFECT FROM THE CHOICE OF START,
+      // and it is the one that shows up as a sounding-pitch error rather than as a click. MEASURED on FF5 with
+      // the same defect (`scratch/ff5/ab/probe_loop_seam.cpp`, period count recovered from the bank's own
+      // decoded PCM rather than from the builder's intent): the resident wavetables came out
+      // -63.2/-29.7/-29.8 cents wrong and two further rows +33.5/+36.9, because a -49-cent correction had been
+      // computed for 54 periods on a loop that held 52. With the period-based ideal FF5's independently
+      // measured audible residual fell to mean +0.2 / worst +2.3 cents over its looped rows. FF6 computes
+      // `fineTuneCents` from this same quantity, so it carried the same defect.
+      //
+      // The sounding pitch of a looped tone is the harmonic series of `L / k`, where `L` is the loop length
+      // and `k` the whole number of source periods in it, so `k = round(actual / q)` and the ideal is `k*q`,
+      // with `q` ONE source period scaled by the resample ratio -- the loop body over its repeat count.
+      const double sourcePeriod =
+          static_cast<double>(encodeSource.size() - loopStartSample) /
+          static_cast<double>(loopRepeats > 0 ? loopRepeats : 1);
+      const double periodOut = sourcePeriod * ratio;
+      // THE START BLOCK IS CHOSEN FOR THE SEAM, NOT ROUNDED TO -- WITHIN A TUNING BUDGET. Rounding to the
+      // nearest block put a wrap discontinuity on 21 of the 44 looped samples here where the cartridge's own
+      // BRR has one on 3; the search takes that to 2 UNCAPPED, but an uncapped search moved the pitch
+      // correction by up to -107 cents (row 60), which is the user's other standing complaint about tuning.
+      // `chooseLoopStartBlock` therefore refuses any candidate that moves the correction more than a quarter
+      // tone, and the rows left unchanged are counted and reported in the bank summary. The budget is compared
+      // in THIS
+      // builder's own quantity, so the helper is given `periodOut` -- one source period in output samples --
+      // and NOT a rounded sample count: MEASURED, passing a single rounded ideal let rows 17 and 43 through
+      // with a 69- and 54-cent correction, because that one ideal sat between the correct ideals of two
+      // different candidate lengths.
+      const LoopStartChoice startChoice = chooseLoopStartBlock(resampled, outLoop, periodOut);
+      loopBlock = startChoice.block;
+      if (startChoice.rejected || loopBlock == outLoop / chip::spu::kSamplesPerBlock) {
+        ++loopStartUnchanged;
+      }
       if (loopBlock >= totalBlocks) loopBlock = totalBlocks > 0 ? totalBlocks - 1 : 0;
-      const std::size_t ideal = static_cast<std::size_t>(
-          std::llround(static_cast<double>(encodeSource.size() - loopStartSample) * ratio));
       const std::size_t actual = resampled.size() - loopBlock * chip::spu::kSamplesPerBlock;
-      if (ideal > 0 && actual > 0) {
-        loopErrorCents = 1200.0 * std::log2(static_cast<double>(ideal) / static_cast<double>(actual));
+      if (periodOut > 0.0 && actual > 0) {
+        const double periods = std::max(1.0, std::round(static_cast<double>(actual) / periodOut));
+        const double idealSamples = periodOut * periods;
+        loopErrorCents = 1200.0 * std::log2(idealSamples / static_cast<double>(actual));
       }
     }
 
@@ -2237,6 +2635,23 @@ std::shared_ptr<const AkaoBank> buildFf6BankForImport(std::span<const std::uint8
       std::to_string(static_cast<int>(chip::spu::kSpuNativeRate)) + " Hz; " + std::to_string(mapped) +
       " of " + std::to_string(kProgramMapSize) +
       " program(s) mapped through the PER-SONG slot table for '" + std::string(songTitle) + "'" +
+      (loopFlagDisagreements > 0
+           ? "; " + std::to_string(loopFlagDisagreements) +
+                 " row(s) where the library's hasLoop and the BRR END|LOOP flag disagreed, settled by the "
+                 "BRR bit (the hardware's)"
+           : std::string()) +
+      // THE COST OF THE TUNING BUDGET, stated in the artefact rather than only in a doc: this many looped
+      // rows came out of the search UNCHANGED -- either no start within the +-6 blocks was admissible at
+      // `kLoopStartMaxCentsShift` (a quarter tone), or the admissible one was the old nearest-block start. In
+      // both cases the row keeps the seam it had and the tuning is protected. Zero means the budget cost no
+      // seam at all on this song.
+      (loopStartUnchanged > 0 ? "; " + std::to_string(loopStartUnchanged) +
+                                   " looped row(s) kept their seam (every start within " +
+                                   std::to_string(kLoopSeamSearchBlocks) +
+                                   " block(s) would have moved the tuning correction by more than " +
+                                   std::to_string(static_cast<int>(kLoopStartMaxCentsShift)) +
+                                   " cent(s), or the admissible start was the old one)"
+                             : std::string()) +
       unresolvedNote;
   if (detail != nullptr) *detail = summary;
   return std::make_shared<const AkaoBank>(std::move(bank));

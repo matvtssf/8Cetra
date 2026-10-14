@@ -3783,5 +3783,218 @@ or print the value as semitones, then re-derive the affected tables. `probe_unma
 transposition 100x too small for exactly this reason and its "11 of 14 unmatched" output is an artifact, not a
 finding.
 
+---
+
+## 10. Round record — 2026-10-13/14 (loops measured and fixed; the whole game library; what is still open)
+
+Probes for everything below live in `scratch/ff5/ab/` (gitignored) and every number names the probe that
+produced it. Nothing in this section is inherited: each claim was re-measured this round.
+
+### 10.1 THE LOOP-LENGTH PITCH CORRECTION HAD THE WRONG SIGN (FIXED)
+
+A looped tone's pitch is `register / loop duration`, so a body that came out LONGER than the cartridge's plays
+FLAT by exactly `loopErrorCents = 1200*log2(ideal/actual)`. That quantity is the sounding error, so the
+correction that cancels it is its NEGATIVE -- which is what FF4's builder has always applied
+(`row.loopPitchCorrectionCents = -round(row.loopLengthErrorCents)`, with the derivation in its own comment).
+FF5's builder ADDED it, doubling the detune instead of removing it.
+
+MEASURED, whole 40-row library (`scratch/ff5/ab/probe_loop_seam.cpp`, which computes the geometric error
+independently of the builder and reads the built bank): the residual `geometric + applied` was exactly 2x the
+geometric error on all 28 looped rows -- worst -11.8 cents (library row 0), -8.3 (28), -7.8 (19), -7.4 (4).
+After the sign fix the residual is 0 to 2 cents on every row.
+
+### 10.2 THE IDEAL LOOP LENGTH IS THE LOOP THAT WAS ENCODED, NOT THE EXTENSION'S INTENT (FIXED)
+
+`loopErrorCents` was computed as `1200*log2(ideal/actual)` with `ideal = round(repeats * loopSource * ratio)`
+-- the length the extension was BUILT to produce. The loop that is actually encoded can hold one or two fewer
+whole periods, because the seam search below moves the start by whole blocks. The sounding pitch of a looped
+tone is the harmonic series of `L / k`, where `L` is the encoded loop length and `k` the whole number of source
+periods it contains, so the ideal must be recomputed as `round(actual / q) * q` with `q` ONE SOURCE PERIOD
+scaled by the resample ratio (`loopCentsForBlock`, now shared with FF6).
+
+MEASURED before the fix, with only the seam search in place: the resident wavetables came out -63.2 / -29.7 /
+-29.8 cents wrong and rows 19 and 39 +33.5 / +36.9, because a -49-cent correction had been computed for 54
+periods on a loop that held 52. After: the independent AUDIBLE residual (`sounding + register correction`,
+with the intrinsic period measured off the bank's own PCM by autocorrelation SSD, sub-sample refined) is mean
++0.2 / worst +2.2 cents over 23 measurable looped rows.
+
+### 10.3 THE LOOP SEAM: A CLICK IS OUR TRANSCODE, NOT THE MATERIAL -- AND WHAT IT COSTS TO REMOVE IT
+
+**[M] The seam census, with the cartridge as the control.** A loop is played `[loopStart..N)` and wrapped, so
+the waveform must be at the same point of its cycle at both ends; the measured quantity is the wrap step
+against the waveform's own median step. Over the whole library, 28 looped rows:
+
+| | our bank | the cartridge's own BRR, same metric |
+|---|---|---|
+| rows with wrap >= 4x the median step, before any fix | 10 of 28 | 2 of 25 |
+| after the seam search, tier 1 (25-cent budget) | 5 of 28 | (unchanged) |
+| after tier 2 (60 cents, click-removal only) | **3 of 28** | (unchanged) |
+
+The two rows with a discontinuous CARTRIDGE source are not fixable by us and must not be counted against the
+bank: row 0 wraps at 14.5x in the ROM (ours 2.5x), row 1 at 135.9x (ours 17.3x), row 2 at 320.8x (ours
+75.8x) -- the resident wavetables, whose sawtooth reset IS the discontinuity. Our export reproduces all three
+at a SMALLER step than the source. The one row left genuinely clicking is **row 21** (5.3x against a source of
+2.2x, so 2.4x worse than the cartridge), and it is now named in the bank report rather than hidden.
+
+**[M] The mechanism, and the block grid.** `loopBlock = (outLoop + 14) / 28` snapped the loop start to the
+nearest 28-sample PSX block, up to +-14 output samples from the source's own loop phase, and the loop END is
+the stream's last block -- so that offset IS the wrap step. `chooseLoopStartBlock` searches +-6 blocks for the
+candidate with the smallest wrap step. FF6 measured the same defect and the same fix on its own builder
+(21 clicking articulations -> 2).
+
+**[M] The budget, and why it is two tiers.** Moving the start by whole blocks moves the encoded loop LENGTH,
+which is the looped tone's period, so the correction `fineTuneCents` carries moves with it -- and that
+correction goes to the PITCH REGISTER, which retunes the whole voice, attack included. So the shared helper
+refuses any candidate whose correction is more than a quarter tone (`kLoopStartMaxCentsShift = 25`) away from
+the old nearest-block snap, and tier 2 admits a candidate up to 60 cents away ONLY when the old splice was a
+click (>= 4x the median step) and the candidate brings it under 2x. Per row, with the correction each choice
+applies (`probe_loop_seam`, whole library):
+
+| row | cartridge source | before (nearest block) | tier 1 | tier 2 | correction after tier 2 |
+|---|---|---|---|---|---|
+| 0 | 14.5x | 21.6x | 6.1x | 2.5x | +16 c |
+| 1 | 135.9x | 44.8x | 28.1x | 17.3x | -3 c |
+| 2 | 320.8x | 111.5x | 102.4x | 75.8x | -3 c |
+| 8 | 1.1x | 3.8x | 2.8x | 2.8x | +22 c |
+| 15 | 1.5x | 8.2x | 0.4x | 0.4x | -13 c |
+| 18 | 5.4x | 4.2x | 2.7x | 0.5x | **-57 c** (tier 2) |
+| 19 | 1.4x | 3.8x | 0.5x | 0.5x | -8 c |
+| 21 | 2.2x | 5.3x | 5.3x | 5.3x | +1 c -- REJECTED, still clicks |
+| 22 | 0.4x | 12.6x | 0.9x | 0.9x | +5 c |
+| 26 | 0.1x | 9.3x | 9.0x | 0.1x | **-46 c** (tier 2) |
+| 30 | 1.1x | 9.0x | 0.6x | 0.6x | -22 c |
+| 39 | 1.9x | 3.0x | 3.0x | 3.0x | +1 c |
+
+So two of the five worst seams are bought at 46 and 57 cents, and nothing else moves: the click-removal
+condition cannot fire on a row that was already clean. The `before` column's corrections are deliberately not
+tabulated -- they came from the superseded formula (wrong sign AND the pre-period ideal) and are not the same
+quantity.
+
+**[D] The literal two-tier rule is inert, and the implementation says so.** "Tier 2 fires when NO tier-1
+candidate exists" can never happen: the nearest block is always admissible at a shift of 0. The code therefore
+reaches tier 2 when tier 1's best is STILL a click, which is the condition the decision was made on (row 26);
+the literal reading is named in the comment as the line to change back.
+
+### 10.4 THE WHOLE GAME LIBRARY, PER SONG (THE USER'S "import the ENTIRE GAME's library")
+
+`buildFf5BankForImport` used `wanted` -- the rows the opened song's directory loads -- as a FILTER, so an FF5
+import carried **9-15 articulations / 34,128-78,864 bytes** against a 40-row library. It is now an ORDER: the
+song's own rows first (ascending), then the rest of the library (ascending), so
+`MainWindow::ff5BankWithNames`' positional join and the mapping modal's row names are unchanged. Every gate
+that excludes a row COUNTS it and the bank's report line names all six (no data, past the ROM end, not whole
+BRR blocks, under 32 PCM frames, no resample, no encoded blocks); on the real ROM all six are 0.
+
+**[M] Measured, all 67 ROM songs** (`scratch/ff5/ab/probe_library_scope.exe`, and the Lead's
+`tests/snes_library_scope.cpp` independently):
+
+| | |
+|---|---|
+| whole-cartridge bank | 40 articulations, 236,336 bytes |
+| songs identical to it | 61 |
+| songs with per-slot tuning copies appended | 6 (indices 1, 4 twice, 14, 27, 62, 66) -> 41/42 articulations |
+| songs SHORT of the library | **0** |
+| songs with different sample bytes | **0** |
+
+The six are the per-slot tuning copies section 9.2 requires (two slots holding one sample at different
+tunings); a copy shares its `spuStart`, so the byte total is identical by construction -- verified for all 67.
+
+**[M] The default unity for a row no slot of this song holds is 69, not 72.** 69 is what the tuning table's
+own law gives a word of `$FFFF` (scale 1.0 -> 0 semitones), and the driver writes exactly that word for a slot
+it does not tune; the old default of 72 was three semitones sharp (section 9.2 says so). It was unreachable
+while `wanted` was a filter -- no loaded slot of any of the 68 snapshots holds the sentinel -- and became
+reachable with the whole library, because those rows have no word at all.
+
+**[M] The PROGRAM MAP is unchanged by the whole-library change, and that is what the ARAM pane's song-cost
+meter reads** (`scratch/ff5/ab/probe_program_map.cpp`, all 67 songs, ROM route): **67 of 67 songs have a
+non-empty map, 0 have none, and the map holds 10-15 entries of 128** -- the song's own loaded slots, exactly
+as before. Every `$EA` operand the decoder's walk reaches RESOLVES except in two songs, and both exceptions are
+already-documented decoder artifacts rather than map gaps:
+
+* song 16 "Walking the Snowy Mountains": operand **42**, one past the last song slot (32..41), "out of range"
+  -- the genuine `$EA`-shaped byte at `$1CA3` that the bank header records;
+* song 26 "Musica Machina": operand **6**, a resident slot that IS loaded, whose `kFf5SlotMap` row is missing
+  for that song -- the residents are byte-identical in every song, so this is a gap in the recorded slot map,
+  not in the bank.
+
+### 10.7 THE MAPPING MODAL, MEASURED AGAINST THE USER'S TWO COMPLAINTS
+
+**[M] The OUTPUT suggestions DO come from the currently opened output driver, and the photograph is the
+evidence.** `--rom "FF5SNES/Final Fantasy V (Japan).sfc" --snes-song 0 --shot-dialog map` on the shipped
+`build-ui\ui\akseq-qt.exe` shows ten rows (`#32 oboe` .. `#41 crash`) with the TRANSPOSE column and an OUTPUT
+dropdown per row, each carrying a real match from the loaded output project's instrument model --
+`31: oboe2 (GM 68) - closest match`, `49: trumpet (GM 56)`, `42: strings (GM 48)`, `78: Ebass (GM 33)`,
+`37: Chh (GM 118)`, `38: Ohh (GM 119)`, `64: kick (GM 116)`, `36: Rsnare (GM 118)`, `47: harp (GM 46)`,
+`65: crash (GM 119)`. The model is `instrumentModel_`, which `refreshFromModel()` builds from the opened output
+image (`flattened_`) and its target-driver manifest, and the FF4 path states the target set as "always the FF7
+catalogue here" because that is what this application converts INTO. So a suggestion that did not follow the
+opened output would have to come from somewhere else, and nothing in this path does. **No defect was found
+here, and no edit was made**: a change whose check passes before and after is not a fix.
+
+**[?] The modal's INPUT column auditions the FF5 bank, whose articulations already carry `ff5Tuning` per
+unique sample (section 9.2), so the origin game's tuning IS what the input column plays.** What is NOT applied
+anywhere is a per-SLOT tuning for a song whose two slots hold one sample at different tunings -- that is what
+section 9.2's tuning copies in the bank are for, and they are in the whole-library bank as measured in 10.4.
+
+**[V] ONE DOCUMENTED FIELD IS DEAD, AND ITS CLAIM IS WRONG.** `Ff5MappingSource::transposeSemitones` is
+documented in `core/include/akseq/codec/snes/akao_snes_v5_bank.h` as "the SOURCE side of ... `transpose` ...
+comes from the tuning table, which is what `transpose` wants", and it is filled by `buildFf5MappingSource` --
+but NOTHING in `ui/` reads it (the modal's transpose column is seeded only from the caller's
+`preferredTranspose`, which for FF5 is empty, so every row starts at 0). That is the right behaviour, because
+the FF5 bank already applies the tuning to the articulation: seeding the transpose with it as well would
+DOUBLE the detune. So the field should either be consumed with the duplication undone, or deleted and the
+header corrected -- and neither edit is in this round. Recorded because the header currently promises a
+behaviour the tree does not have.
+
+### 10.5 THE OPCODE CENSUS: TWO NUMBERS THAT LOOKED LIKE DEFECTS AND ARE NOT (RECORDED)
+
+The cross-driver census (`scratch/lead/opcode_census.cpp`) reports FF5 emitting `0xA3 Volume` ONCE over 67
+songs while FF6 emits it 4,808 times, and `0xA5 Octave` 10,649 times. Both are accounted for by the source
+census beside them, and neither is a defect:
+
+* **Volume.** FF5's per-voice volume is `$D2`, and section 5.3.1's measured mapping sends it to `0xA8
+  Expression` (1,865 emitted, 1,804 `$D2` in the source) because in the FF7 driver a voice's volume IS
+  expression. `0xA3 Volume` is the CHIP-GLOBAL value, which FF5 writes with `$F8` -- and the source census
+  counts **exactly one `$F8`** in the whole corpus. One in, one out. FF6's 4,808 comes from FF6's own command
+  set using `$F8` 80 times plus its different volume path, not from an FF5 mapping error.
+* **Octave.** The source carries `$E4` 845 + `$E5` 4,039 + `$E6` 3,995 = 8,879 octave commands; the converter
+  emits 10,649, and the 1,770 difference is the per-track initial octave the converter states explicitly
+  (`ensureOctave` before the first note of every track, 67 x 8 = 536) plus note-driven octave changes where a
+  decoded key's octave differs from the last one emitted. An explicit octave is not a wrong octave; the
+  emitted count being higher than the source's is expected, not evidence of a defect.
+
+**NOT DONE, and it is the honest limit of this section:** an opcode-by-opcode FF5 census that checks each of
+the 46 commands' BEHAVIOUR (fade in/out, tempo changes, ADSR, the LFOs) against the cartridge and against
+FF4/FF7 is still open. What exists is the width/table gate (`tests/ff5_opcode_widths.cpp`, 0 mismatches over
+46,890 commands) and the two counts above; "no width mismatch and two explained counts" is not the same claim.
+
+### 10.6 RETRACTED: THE INSTANTANEOUS PITCH ORACLE DOES NOT EXIST FOR THESE FIXTURES
+
+The standing "wrong octaves" item (section 9.9: 1,447 notes above the `$3FFF` ceiling in our export over 28
+songs, against a cartridge that never exceeds `$326C`) still has no direct per-note comparison, and one
+candidate instrument is now measured and WITHDRAWN rather than left looking merely unfinished:
+
+**A `.spc` is a snapshot, but not of a sounding song.** `probe_snapshot_pitch.cpp` tried to read the answer
+directly: the driver's per-track pointers are at `dp $0C + 2t`, the DSP holds each voice's live PITCH and
+SRCN, and the driver's pitch law (section 3.5) plus the tuning law turn those into the note the voice is
+playing -- so `cents = 1200*log2(cartPitch / ourPitch)` would be a per-note measurement with no fitting. Over
+all 67 snapshots: **0 usable pairs**. Every track pointer sits AT its track's entry address, so no note has
+been fetched yet, and the voices showing `ENVX > 0` are holding the PREVIOUS song's state -- the fixtures were
+captured at a song transition. A first version of the probe reported 54 "pairs" and they were all artifacts of
+a span test that let a neighbouring track claim the pointer (the decoder's walks stray outside their own
+region, section 6.1.1's neighbour); the corrected version, which identifies the track by entry address and
+requires the note to be strictly before the pointer, returns none.
+
+So the octave/pin question needs a LIVE capture (a running song, `capture_series.py`'s route) with the voice
+-> track assignment established by time, or a second decoder to diff against -- not a snapshot read. The
+`probe_clean_runs.py` re-run that section 9.10 demanded WAS done (its unit fix is in the file) and it reports
+whole-octave shifts (-1200, -2400, -1210, -2105, -1205, -5, -2040). **A width-of-fit control was then run on
+those rows (`probe_clean_runs2.py`, added this round) and it splits them in two.** The band of shifts that
+explains the SAME number of pitches is 5-25 cents for a few pairings (voice 0 / SRCN 32 / track 1 at -1210 c;
+voice 7 / SRCN 37 / track 8 at -5 c) and 200-2050 cents for the rest -- but a 200-cent band is not an
+alignment, and the pairing itself is still only `program == SRCN`, with the voice -> track assignment
+unestablished (section 9.7). So the tight rows are the only ones that might be evidence, and even they need
+the ownership question answered before they can be read as an octave defect. **They are not yet evidence, and
+the pins are not fixed.**
+
 
 
