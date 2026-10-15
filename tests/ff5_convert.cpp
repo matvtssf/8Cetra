@@ -315,7 +315,99 @@ int main() {
     }
   }
 
-  // --- REPLACE SOUNDBANK MUST CHANGE WHAT A PROGRAMCHANGE MEANS --------------------------------------
+  // --- THE SONG'S OWN ECHO STATE MUST REACH THE SEQUENCE, AND THE SHELL MUST DERIVE IT ---------------
+  //
+  // THE DEFECT THE USER HEARD, in their words: "Reverb is working for FF6 but not quite for FF5 yet."
+  // The preset was right -- the card read `Hall (504.5 ms)` -- and NOTHING WAS ROUTED: the import printed
+  // "reverb cues ... none", and `psfinfo --disasm` on the exported PSF showed no `0xC2` and no `0xEA`.
+  //
+  // The cause was a SPLIT PATH, not a missing derivation. `decodeFf5SpcToFf7` derives the echo state, but
+  // it decodes and converts in one call, and the shell cannot use it: its mapping modal has to sit between
+  // the two, so `openSpcBytes` calls `decodeFf5SpcSong` + `convertFf5SongToFf7` and never reached the
+  // derivation -- leaving `reverbDepth` at its struct default of -1, for which the converter correctly
+  // emits no cue. `ff5EchoStateFromSpc` is that derivation, exposed once and called by both.
+  //
+  // THE FIXTURE IS THE USER'S OWN SONG. "107 The Battle" has EON = 0x43 (voices 0, 1 and 6 sent to the
+  // echo unit), EVOL = 25 and EDL = 5 -- so the cartridge's own echo is 19.7% wet at 80 ms, and that is
+  // the number this asserts rather than a range it merely falls inside.
+  //
+  // WHY THE SECOND CONVERSION IS THE REAL CHECK: it converts the SAME song with the options the shipped
+  // path used to build (defaults, so `reverbDepth == -1`) and requires ZERO cues. A check that only
+  // asserted "cues appear" would pass on a build that emitted them unconditionally, from a constant, for
+  // every song; requiring the default to produce none is what makes the derived value the cause.
+  std::printf("\n=== the song's own echo state reaches the sequence (EON/EVOL/EDL) ===\n");
+  {
+    bool ok = false;
+    const auto bytes = readFile(std::string(dir) + "/107 The Battle.spc", &ok);
+    if (ok) {
+      const Ff5EchoState echo = ff5EchoStateFromSpc(bytes);
+      check(echo.readable, "the snapshot carries a readable DSP block");
+      check(echo.eon == 0x43, "EON is the song's own routing mask (0x" + [&] {
+              char b[8];
+              std::snprintf(b, sizeof(b), "%02X", echo.eon);
+              return std::string(b);
+            }() + ", expected 0x43)");
+      check(echo.routed, "at least one voice is routed into the echo unit");
+      check(echo.echoDelayMs == 80.0, "EDL 5 gives the documented 80 ms delay");
+      // 25 of 127 onto the player's full-wet 10240, which is 2015 -- the same scaling FF4's $D4 uses.
+      check(echo.reverbDepth == 2015,
+            "EVOL 25 scales to depth 2015 (19.7% wet), got " + std::to_string(echo.reverbDepth));
+
+      auto song = decodeFf5SpcSong(bytes);
+      if (song.ok()) {
+        // THE SHIPPED PATH'S OPTIONS: the echo state derived, as `openSpcBytes` now does it.
+        Ff5ConvertOptions derived{};
+        derived.echoDelayMs = echo.echoDelayMs;
+        derived.reverbDepth = echo.reverbDepth;
+        auto routed = convertFf5SongToFf7(*song, derived);
+        if (routed.ok()) {
+          std::size_t onAtZero = 0;
+          std::vector<int> depths;
+          for (const auto& track : routed->tracks) {
+            for (const auto& ev : track.events) {
+              if (ev.opcode == 0xC2 && ev.tick == 0) ++onAtZero;
+              if (ev.opcode == 0xEA && ev.operandBytes >= 2) {
+                depths.push_back(static_cast<int>(ev.raw[0]) | (static_cast<int>(ev.raw[1]) << 8));
+              }
+            }
+          }
+          // THE SONG-LEVEL CUE: one `0xC2` at tick 0, which is what a song with no `$E2` of its own
+          // depends on entirely. ("The Battle" also carries six `$E2` of its own, which the per-track
+          // routing emits independently -- so a count of "any 0xC2" would not isolate this fix.)
+          check(onAtZero > 0,
+                "the derived echo state emits the song-level 0xC2 ReverbOn at tick 0 (counted " +
+                    std::to_string(onAtZero) + ")");
+          const bool hasDerivedDepth = std::find(depths.begin(), depths.end(), 2015) != depths.end();
+          check(hasDerivedDepth,
+                "the emitted 0xEA depth is the song's own 2015 (" + std::to_string(depths.size()) +
+                    " depth event(s))");
+        }
+
+        // THE OLD OPTIONS, and this is the half that makes the check able to fail: the shipped path built
+        // these, so it must produce NO tick-0 cue and NO depth at all -- the dry reverb the user heard.
+        Ff5ConvertOptions defaults{};
+        auto dry = convertFf5SongToFf7(*song, defaults);
+        if (dry.ok()) {
+          std::size_t dryAtZero = 0;
+          std::size_t dryDepths = 0;
+          for (const auto& track : dry->tracks) {
+            for (const auto& ev : track.events) {
+              if (ev.opcode == 0xC2 && ev.tick == 0) ++dryAtZero;
+              if (ev.opcode == 0xEA) ++dryDepths;
+            }
+          }
+          check(dryAtZero == 0,
+                "with no derived echo state there is no song-level reverb cue, which is what the shipped "
+                "path used to produce (counted " + std::to_string(dryAtZero) + ")");
+          check(dryDepths == 0,
+                "and no reverb depth either, so the wet path was silent (counted " +
+                    std::to_string(dryDepths) + ")");
+        }
+      }
+    } else {
+      std::printf("  NOTE  fixture missing; echo-state checks skipped\n");
+    }
+  }
   //
   // THE FF4 PATH'S DEFECT, WHICH THE FF5 PATH ALSO HAD. Pressing "Replace Soundbank" loads the source
   // game's own bank, and a bank's `programMap` is keyed by that game's OWN ids (`bank.programMap[slot]`,

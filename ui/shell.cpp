@@ -7339,6 +7339,28 @@ bool MainWindow::openSpcBytes(std::vector<std::uint8_t>& bytes, QString* error,
   // picks the preset from the snapshot's own DSP echo registers. 7 is the same default the FF4 path
   // uses and the converter overrides it from the snapshot when it can.
   opts.reverbType = 7;
+  // ---- AND THE DEPTH, WHICH THIS PATH NEVER DERIVED ------------------------------------------------
+  //
+  // THE DEFECT THE USER HEARD: "Reverb is working for FF6 but not quite for FF5 yet." The preset above was
+  // right and the ROUTING was absent -- no `0xC2 ReverbOn` and no `0xEA ReverbDepth` in the converted
+  // sequence, so every channel stayed dry while the card read `Hall`.
+  //
+  // THE CAUSE IS THE SHAPE OF THIS PATH. `decodeFf5SpcToFf7` derives the echo state from the snapshot's DSP
+  // block, but it decodes AND converts in one call, and this function cannot use it: the mapping modal has
+  // to sit between the two. So it calls `decodeFf5SpcSong` + `convertFf5SongToFf7` and never reached that
+  // derivation, leaving `reverbDepth` at its struct default of -1 -- and the converter, correctly, emits no
+  // cue for -1. Verified before the fix: the import printed "reverb cues: ... 3 track(s)" listing only
+  // ReverbOff events, and `psfinfo --disasm` on the exported PSF showed no `0xC2` and no `0xEA` anywhere.
+  //
+  // Deriving it here, through the SAME helper `decodeFf5SpcToFf7` uses, is what keeps the two from
+  // drifting: one function reads EON/EVOL/EDL and produces the depth and the delay.
+  {
+    const akseq::codec::snes::Ff5EchoState echo = akseq::codec::snes::ff5EchoStateFromSpc(bytes);
+    if (echo.readable) {
+      opts.echoDelayMs = echo.echoDelayMs;
+      opts.reverbDepth = echo.reverbDepth;
+    }
+  }
 
   auto converted = akseq::codec::snes::convertFf5SongToFf7(song, opts);
   if (!converted.ok()) {

@@ -1619,24 +1619,35 @@ base::Result<Sequence> decodeFf5SpcToFf7(std::span<const std::uint8_t> spcBytes,
   // than from a per-song table. FF5 seals its echo delay at 80 ms in all 57 templates and selects
   // FIR set 0 in all 56 non-silent ones, so the tone is fixed and only the amount and the routing
   // vary; the routing is per-track and cannot be expressed, which is why EON is not emitted.
-  if (spcBytes.size() >= kSpcDspOffset + kSpcDspSize) {
-    const std::uint8_t* dsp = spcBytes.data() + kSpcDspOffset;
-    const std::uint8_t evolLeft = dsp[0x2C];
-    const std::uint8_t evolRight = dsp[0x3C];
-    const std::uint8_t eon = dsp[0x4D];
-    const std::uint8_t evol = std::max(evolLeft, evolRight);
-    // THE ECHO DELAY, from the same block: `$7D` is EDL, the delay-line length in 16 ms units. The corpus
-    // measured 0x05 (80 ms) for every template, but it is READ so a differing song converts correctly.
-    const std::uint8_t edl = dsp[0x7D];
-    effective.echoDelayMs = static_cast<double>(edl) * 16.0;
-    if (eon == 0 || evol == 0) {
-      effective.reverbDepth = -1;  // nothing routed to the echo unit, or the wet path is silent
-    } else {
-      // FF5's EVOL is a 7-bit register; v1 scales FF4's 0..127 onto FF7's 0..10240.
-      effective.reverbDepth = static_cast<int>((static_cast<unsigned>(evol) * 10240u) / 127u);
-    }
+  //
+  // THE DERIVATION ITSELF IS `ff5EchoStateFromSpc`, shared with the shell, BECAUSE THIS FUNCTION IS NOT
+  // THE ONE THE APP IMPORTS THROUGH. See the helper's comment in the header: the shipped path decodes and
+  // converts separately (the mapping modal sits between them), so this copy of the logic never ran and the
+  // FF5 import carried no reverb cue at all.
+  const Ff5EchoState echo = ff5EchoStateFromSpc(spcBytes);
+  if (echo.readable) {
+    effective.echoDelayMs = echo.echoDelayMs;
+    effective.reverbDepth = echo.reverbDepth;
   }
   return convertFf5SongToFf7(decoded.value, effective);
+}
+
+Ff5EchoState ff5EchoStateFromSpc(std::span<const std::uint8_t> spcBytes) {
+  Ff5EchoState out;
+  if (spcBytes.size() < kSpcDspOffset + kSpcDspSize) return out;
+  const std::uint8_t* dsp = spcBytes.data() + kSpcDspOffset;
+  out.readable = true;
+  out.eon = dsp[0x4D];
+  out.evol = std::max(dsp[0x2C], dsp[0x3C]);  // EVOL_L/EVOL_R: the louder half is the song's amount
+  out.edl = dsp[0x7D];
+  out.echoDelayMs = static_cast<double>(out.edl) * 16.0;
+  out.routed = (out.eon != 0) && (out.evol != 0);
+  // FF5's EVOL is a 7-bit register; v1 scales FF4's 0..127 onto FF7's 0..10240. -1 means "emit no cue",
+  // which is the honest answer when nothing is routed into the echo unit or the wet path is silent.
+  out.reverbDepth = out.routed
+                        ? static_cast<int>((static_cast<unsigned>(out.evol) * 10240u) / 127u)
+                        : -1;
+  return out;
 }
 
 }  // namespace akseq::codec::snes

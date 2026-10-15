@@ -405,6 +405,35 @@ struct Ff5ConvertCensus {
 // Emits nothing and cannot fail.
 [[nodiscard]] Ff5ConvertCensus ff5CensusForConversion(const Ff5Song& song);
 
+// --- the song's own echo state, read from a snapshot's DSP block ---------------------------------
+
+// WHAT THE CARTRIDGE'S ECHO WAS DOING, and the two `Ff5ConvertOptions` fields it fills.
+//
+// WHY THIS IS A FUNCTION RATHER THAN A BLOCK INSIDE `decodeFf5SpcToFf7`, which is where it used to live:
+// THE SHIPPED IMPORT PATH NEVER CALLED THAT FUNCTION. `openSpcBytes` -- which is what BOTH the FF5 ROM
+// import (via `buildFf5SpcFromRom`) and the `.spc` open route run -- decodes with `decodeFf5SpcSong` and
+// then converts with `convertFf5SongToFf7`, because it must show the mapping modal between the two. So it
+// never reached the one place that derived the echo state, `options.reverbDepth` kept its struct default of
+// **-1**, and the converter's `if (options.reverbDepth >= 0)` never fired: NO `0xC2 ReverbOn` and NO
+// `0xEA ReverbDepth` were written, every channel stayed dry, and the card still read `Hall` because the
+// PRESET is chosen from `echoDelayMs` separately. The user heard the result: "Reverb is working for FF6 but
+// not quite for FF5 yet."
+//
+// So the derivation lives here, once, and both callers use it. `routed` is EON != 0 -- at least one voice
+// is sent to the echo unit -- and `reverbDepth` is that song's EVOL scaled onto the player's full-wet
+// range, or -1 when nothing is routed or the wet path is silent.
+struct Ff5EchoState {
+  bool routed = false;            // EON != 0: at least one voice reaches the echo unit
+  int reverbDepth = -1;           // the `0xEA` depth, or -1 for "emit no reverb cue"
+  double echoDelayMs = 0.0;       // EDL x 16 ms
+  std::uint8_t eon = 0;
+  std::uint8_t evol = 0;
+  std::uint8_t edl = 0;
+  bool readable = false;          // false when the image is too short to hold a DSP block
+};
+
+[[nodiscard]] Ff5EchoState ff5EchoStateFromSpc(std::span<const std::uint8_t> spcBytes);
+
 // --- entry points -----------------------------------------------------------------------------
 
 // Decode an FF5 `.spc` snapshot AND convert it. One call, mirroring `decodeSpcToFf7`.
