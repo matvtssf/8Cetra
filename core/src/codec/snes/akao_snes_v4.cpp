@@ -679,9 +679,22 @@ base::Result<Ff6Song> decodeFf6RomSong(std::span<const std::uint8_t> rom, const 
           --state.loopLevel;
           break;
         }
-        case 0xE4: state.slur = true; break;                           // SlurOn
+        case 0xE4:  // SlurOn
+          // THE TWO FLAGS ARE MUTUALLY EXCLUSIVE, and that is the driver's own code rather than a
+          // simplification: docs/50 section 6.1 reads `$E4` at ARAM `$15B4` as "sets this half's slur
+          // flag, clears its one-shot gate, and CLEARS LEGATO", and `$E6` at `$15DE` as the mirror. The
+          // two flags sit in the same key-on gate (`$046F`), so a track that issued one and then the
+          // other had both set here -- which no run of the driver can produce. The notes it stamped were
+          // therefore counted under both headings, and (now that the converter emits the run as FF7's
+          // `0xCC`) the two readings would agree on the emission and disagree on the census.
+          state.slur = true;
+          state.legato = false;
+          break;
         case 0xE5: break;                                              // SlurOff: a `ret` stub, does nothing
-        case 0xE6: state.legato = true; break;                         // LegatoOn
+        case 0xE6:  // LegatoOn
+          state.legato = true;
+          state.slur = false;
+          break;
         case 0xE7: break;                                              // LegatoOff: the same stub
         case 0xE8: break;                                              // OnetimeDuration
         case 0xE9: case 0xEA:                                          // JumpToSfxLo/Hi

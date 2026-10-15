@@ -60,6 +60,10 @@ struct Build {
   bool anchoredExpression = false;
   bool haveSounding = false;
   bool echoed = false;   // has this track asked for echo (Rule E-1's per-track fact)
+  // FF7's slur state as THIS track has it, so the `0xCC`/`0xCD` pair is emitted once per run rather than at
+  // every note. Rule S-1: FF6's slur (`$E4`) and legato (`$E6`) are a KEY-ON SUPPRESSION, which is exactly
+  // what `0xCC` means in the target, so the run becomes state and not a note length.
+  bool slurEmitted = false;
 
   void pushRaw(std::uint8_t opcode, Category cat, const char* mnemonic,
                std::initializer_list<std::uint8_t> raw) {
@@ -745,6 +749,54 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
         const bool isRest = (note.cls == Ff6NoteClass::Index13) == kFf6Index12IsTie;
         const Kind kind = isRest ? Kind::Rest : (isTie ? Kind::Tie : Kind::Note);
 
+        // ---- FF6's SLUR AND LEGATO, NOW ACTUALLY EMITTED (Rule S-1) --------------------------------
+        //
+        // The user's request: "FF6 does support slurring the same way as FF7 supports Slurring ... We need
+        // to enable slurring in FF5 and 6 please."
+        //
+        // WHAT WAS WRONG. The decoder has carried the driver's flag onto every note it covers since the
+        // FF6 round -- `Ff6Note::slur` / `Ff6Note::legato`, and docs/50 section 9 counts 9,415 `$E4` sites
+        // in 45 of the 77 songs -- but the EMITTER used them for nothing at all. `note.slur` reached one
+        // census counter and one tally line, and every slurred note came out as an ordinary note: a fresh
+        // attack on every note of every slurred passage.
+        //
+        // WHY THE TARGET'S `0xCC` IS THE RIGHT COUNTERPART, from the two drivers rather than from the
+        // similarity of the names (docs/49 section 8.4, docs/50 section 6):
+        //
+        //   * FF6's flag re-sets the held latch `$0059` on every note byte, so the key-off at `$034C` is
+        //     skipped and the voice is never released; and after the first slurred note has consumed the
+        //     one-shot gate `$005D`, the key-on is suppressed as well, so the envelope is not restarted.
+        //   * FF7's `0xCC` makes the next note RETUNE the sounding voice instead of re-attacking it, and
+        //     `player.cpp` retargets the previous note's own note-off to the end of the slurred note, so
+        //     the voice is never released either. Its FIRST note after SlurOn has nothing to bend from and
+        //     therefore sounds normally -- FF6's one-shot gate, reached by a different mechanism.
+        //
+        // THE LENGTH IS NOT TOUCHED, which is the whole of Rule S-1: VGMTrans models FF6's slur as
+        // `dur = len` (no two-tick cut) and the driver's own slur path does not read the duration at all,
+        // so this emits state and leaves every note's written length alone.
+        //
+        // THE STATE MACHINE IS DRIVEN BY THE NOTES, NOT BY THE `$E4`/`$E6` COMMANDS, because the flag is
+        // the decoder's own reading of the driver: `$E5 SlurOff` and `$E7 LegatoOff` are four-byte `ret`
+        // stubs (`$0FD3`) that clear nothing, and only a REST clears the flag (docs/49 section 8.4). So a
+        // run ends where the decoder says it ends, and a `$E4` with no note after it emits nothing.
+        //
+        // ONLY NOTES START OR END A RUN. A tie or a rest is not a key-on, so neither can be slurred INTO
+        // and neither should close the state by itself; the next NOTE decides, and if the flag was cleared
+        // in between then that is where the `0xCD` lands. Nothing re-attacks in between, so the emitted
+        // state is in force exactly over the notes the driver held.
+        if (kind == Kind::Note) {
+          const bool wantSlur = note.slur || note.legato;
+          if (wantSlur != build.slurEmitted) {
+            if (wantSlur) {
+              build.pushRaw(0xCC, Category::Control, "SlurOn", {});
+              tally.bump("an FF6 $E4 slur / $E6 legato run is emitted as FF7 0xCC SlurOn (Rule S-1)");
+            } else {
+              build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+            }
+            build.slurEmitted = wantSlur;
+          }
+        }
+
         int key = note.key;
         // A per-sample transpose moves where the NOTE is named, not how the source sounds.
         if (!options.replaceSoundbank) {
@@ -1095,13 +1147,16 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           tally.bump("$E3 loop end: the loop is the track's, marked on the layout rather than closed");
           break;
         case 0xE4:  // SlurOn - Rule S-1: a key-on/off suppression, not a note length
-          tally.bump("$E4 slur: FF6 suppresses the key-off, and FF7's counterpart is the key-on "
-                     "suppression the notation layer already models (Rule S-1)");
+          // THE COMMAND IS NOT EMITTED HERE; THE RUN IS. The decoder stamps `Ff6Note::slur` onto every note
+          // the flag covers, and the note path above turns that flag into the `0xCC`/`0xCD` pair -- so the
+          // state lands on the notes the driver actually held rather than at this byte's tick, which
+          // matters when a `$E4` sits between a note and its tie. The tally line that used to stand here
+          // said the notation layer "already models" the suppression, which was true of the MODEL and
+          // false of this converter: it emitted nothing at all.
           break;
         case 0xE5:  // SlurOff - a `ret` stub (Rule S-2)
           break;
-        case 0xE6:  // LegatoOn
-          tally.bump("$E6 legato: same treatment as the slur (Rule S-1)");
+        case 0xE6:  // LegatoOn - the same treatment as the slur (Rule S-1: both gate the key-on)
           break;
         case 0xE7:  // LegatoOff - the same stub
           break;
@@ -1256,6 +1311,15 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           tally.bump("an unmapped command");
           break;
       }
+    }
+
+    // A RUN THAT REACHES THE END OF THE TRACK IS CLOSED, so the emitted state never dangles. This costs
+    // one byte and buys a sequence a reader can walk without carrying slur state into the next track —
+    // the same reason every other opened construct here is closed explicitly.
+    if (build.slurEmitted) {
+      build.pushRaw(0xCD, Category::Control, "SlurOff", {});
+      build.slurEmitted = false;
+      tally.bump("a slur still in force at the end of a track is closed with 0xCD SlurOff");
     }
 
     // A track that never issued an octave still needs one before its first note, and a track with no
