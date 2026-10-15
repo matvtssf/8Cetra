@@ -644,6 +644,31 @@ U-7. It matters because it removes the debug seam from exactly the pane this rou
 screenshots above went through the CLI instead. Next step for whoever picks it up: sample the GUI thread's
 stack while wedged — the step U-7 also left untaken.
 
+**A SECOND symptom of the same class, measured later: PLAYBACK over the seam wedges it too, intermittently.**
+With `--mcp-port` on the songs page, `akseq_play` answers and `akseq_spu_log` / `akseq_cue_log` / `akseq_track`
+were read back fine after 5 s of playback in one run — and in the next, `akseq_pause` (issued after a 6 s
+`akseq_play`) **never answered**: the GUI thread stayed busy past the tool's own 60 s deadline, four attempts
+running. `akseq_cue_log` with `since: 0, limit: 256` against a few hundred accumulated records behaved the same
+way, while `limit: 32` answered instantly, so the log must be PAGED with the `next_since` cursor it returns
+(that is what `scratch/lead/seam_slur_cues.py` now does). `scratch/lead/seam_slur_events.py` therefore uses
+the seam only for what it is dependable for — `akseq_track`, no playback — which is also how §8.6 was taken.
+
+### 8.6 The seam's own view of the slur, which needs no playback
+
+The in-app MCP server is one of the oracles the request names, and `akseq_track` returns a track's DECODED
+events through the same loader the application uses. Two-sided, with no playback involved:
+
+| song, track | events | `SlurOn` | `SlurOff` | `Tie` | `Note` | `Rest` |
+|---|---|---|---|---|---|---|
+| FF6 `119 The Serpent Trench` t1 | 553 | **1** | **1** | 0 | 384 | 9 |
+| FF5 `218 The Silent Beyond` t4 | 158 | **0** | **0** | **25** | 76 | 22 |
+
+Both rows are exactly the converter census's own numbers for those tracks (`0xCC=1`/`0xCD=1`/384 notes for
+FF6's track 1; `0xCC=0` and 25 ties for FF5's track 4). That is the point: **the FF6 track carries the slur
+opcode the converter now emits, and the FF5 track carries ties and no slur opcode at all** — FF5's slur form
+is the tie, which is why no `0xCC` was added for it, and both statements are visible through the shipped
+application's own seam rather than only in a scratch probe.
+
 ### 8.5 ADSR into the PSF export — MEASURED, and NO divergence reproduced
 
 The second half of the request: *"One thing I'm noticing also is ADSR is not working correctly when
