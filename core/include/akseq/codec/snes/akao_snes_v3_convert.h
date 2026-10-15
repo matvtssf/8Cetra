@@ -116,6 +116,7 @@
 #pragma once
 
 #include "akseq/base/error.h"
+#include "akseq/chip/psx_reverb.h"
 #include "akseq/codec/akao/akao_seq.h"
 #include "akseq/codec/snes/akao_snes_v3.h"
 

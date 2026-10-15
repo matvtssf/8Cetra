@@ -1156,9 +1156,15 @@ base::Result<Sequence> convertFf6SongToFf7(const Ff6Song& song, const Ff6Convert
           }
           break;
         }
-        case 0xF2:  // EchoVolume: carry = L/R
-          build.pushRaw(0xEA, Category::Control, "ReverbDepth", {static_cast<std::uint8_t>(a >> 1), 0});
+        case 0xF2: {  // EchoVolume: FF6's EVOL 0..127 scaled ONTO the player's full-wet range, as FF4's
+                      // $D4 does. The old `{a >> 1, 0}` peaked at 63 of 10240 = 0.6% wet, which is why the
+                      // reverb flag was on and nothing was heard.
+          const unsigned depth = static_cast<unsigned>(a) * chip::kPsxReverbDepthFullWet / 127u;
+          build.pushRaw(0xEA, Category::Control, "ReverbDepth",
+                        {static_cast<std::uint8_t>(depth & 0xFF),
+                         static_cast<std::uint8_t>((depth >> 8) & 0xFF)});
           break;
+        }
         case 0xF3:  // PanFade (the second one)
           build.pushRaw(0xAB, Category::Control, "PanFade", {panToFf7(b), static_cast<std::uint8_t>(a)});
           break;

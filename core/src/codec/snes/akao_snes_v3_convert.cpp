@@ -1025,10 +1025,15 @@ void emitFf5Command(Build& build, const Ff5Event& ev, int nextSounding,
       break;
     }
 
-    case 0xF5:  // EchoVolume — FF5's one operand sets BOTH EVOL halves and the driver halves it.
+    case 0xF5: {  // EchoVolume — FF5's EVOL 0..127 scaled ONTO the player's full-wet range, as FF4's
+                  // $D4 does. The old `{a >> 1, 0}` peaked at 63 of 10240 = 0.6% wet: a reverb the user
+                  // could not hear.
+      const unsigned depth = static_cast<unsigned>(a) * chip::kPsxReverbDepthFullWet / 127u;
       build.pushRaw(0xEA, Category::Control, "ReverbDepth",
-                    {static_cast<std::uint8_t>(a >> 1), 0});
+                    {static_cast<std::uint8_t>(depth & 0xFF),
+                     static_cast<std::uint8_t>((depth >> 8) & 0xFF)});
       break;
+    }
     case 0xF6: tally.bump("$F6 echo volume fade dropped: FF7 has no reverb fade"); break;
     case 0xF7: tally.bump("$F7 echo feedback/FIR dropped: the FIR has no FF7 equivalent"); break;
 
