@@ -3463,3 +3463,158 @@ The looped branch is lines ~2740-2822 and the pitch fields are ~2881-2904. Repla
 6. **A rendered check, not just arithmetic**: render the flute through the real voice and confirm the wrap step
    is `<=` the loop body's own typical step -- NOT "under 4x", the threshold that produced four wrong verdicts in
    this thread.
+
+---
+
+## 17. Round record — 2026-10-16/17: the exact loop is WIRED for FF6, and the period menu was measured and reverted
+
+### 17.1 WHAT SHIPPED
+
+`planExactLoop` is now the FF6 builder's only loop path (`core/src/play/akao_bank.cpp`,
+`buildFf6BankForImport`). Per looped row:
+
+* **the start menu is the copy boundaries** (`periodSource = 0`), so the loop start is the cartridge's own loop
+  point plus a whole number of bodies -- never before it, which was the user's first complaint;
+* the row is **extended by `plan.copies` whole bodies appended at the end** and then resampled ONCE, from 32000
+  to `plan.rate`, with `plan.startSource` as the wrap point (`resamplePcm`), so the whole source duration is
+  stored -- nothing is cropped from the attack;
+* **the two grid conditions are asserted in the builder before a byte reaches the bank**: `startOutput % 28 == 0`,
+  `outputSamples % 28 == 0`, and `resampled.size() == plan.outputSamples`. A mismatch refuses the whole bank with
+  the row's numbers rather than shipping a click;
+* **the encoder is checked too**: `encodeSpuAdpcm` rounds the loop point DOWN to a block, which is harmless only
+  because the plan already put it on one -- if it ever moves, the bank is refused;
+* **one-shots are not rate-converted at all** (the user's hybrid rule): they are encoded at the cartridge's own
+  32000 Hz, and the SPU register carries the difference. They are also the only rows that skip the loop grid;
+* **pitch bookkeeping is `rateTuningShift`**, the law `12*log2(rate/44100)` split into whole semitones for
+  `unityKey` and a cents remainder for `fineTuneCents` -- which is what makes the EXPORTED articulation record
+  sound right on hardware, not only in this player. `AkaoArticulation::storedRateHz` records the rate the fold
+  was for, so a check can undo it. The old loop-length correction (`loopErrorCents`) is gone: the loop is exact,
+  so there is no length error left to correct.
+
+The bank's own summary reports the split (`N looped row(s) aligned AT THE SOURCE RATE (no resampling), M at a
+rate the solve chose, K whole copies appended`) instead of the seam-search counters it used to carry, which no
+longer apply.
+
+### 17.2 THE NUMBERS, MEASURED ON THE BUILT BANK
+
+```
+bank total          old (searching conversion)  409152 bytes
+                    new (exact solve)           371920 bytes   -37232 (-9.1%)
+looped rows         stored 300320 bytes against 131229 source bytes
+rates that occur    28000 x15, 32000 x12, 56000 x17
+routes              12 rows aligned AT THE SOURCE RATE (no resampling, no pitch offset),
+                    32 rows at a rate the solve chose; 127 whole copies appended in total
+flute (art 14)      rate 32000, 2352 samples = 84 blocks = 1344 bytes,
+                    loop at source 2128 = 76 blocks, loop 224 samples = 7 whole 32-sample bodies
+                    against 4480 samples / 2560 bytes before, and FF7's native flute at 2432
+strings (art 20)    rate 56000, loop 26796 samples = EXACTLY one 15312-sample source body, at the
+                    cartridge's own loop start; seam 0.8x at 3.5% of peak
+```
+
+`28000` is 0.875x the source and `56000` is 1.75x; `32000` is the identity. The two rates are the only ones
+route B can reach for a 16-aligned loop start (`g = gcd(start,total)` is a multiple of 16, so
+`R = 896000/g` is 56000 or 28000), which is why the band must include both.
+
+### 17.3 THE PERIOD MENU: IMPLEMENTED, MEASURED, REVERTED
+
+The plan's start menu can be widened from copy boundaries to every whole PERIOD of the body, and that is what
+the copy menu costs: with only copy boundaries the solver must grow a long-bodied row by WHOLE BODIES until the
+grid cooperates, so four rows balloon --
+
+```
+library row   old bank   copy-menu   period menu      source bytes
+14 (cello)      7232 B     37824 B       9168 B           5157
+20              14944 B     29120 B      10048 B           7065
+26              12704 B     20544 B      20544 B           4293
+64               5232 B     45120 B       3312 B           3726
+```
+
+and the period menu also takes the bank from 371920 to 308560 bytes. **It was reverted anyway**, because it
+manufactures clicks:
+
+* `snes_library_scope`'s own metric: **4 clicking rows of 44 with the copy menu, 7 with the period menu**
+  (the cartridge's own material has 3);
+* the row the user reported by ear, **strings**: the period menu picks a period of 50 samples in a 15312-sample
+  body (306 periods, snapped to 50.04 -- a 0.08% snap error), stores the row at 28000 Hz and measures a wrap
+  step of **6.1x the body's own median step at 52.6% of peak**. The copy menu's copy-boundary join measures
+  **0.8x at 3.5% of peak**. 52.6% of peak is an audible click, and it is what the user heard while the
+  period-menu build was running.
+
+WHY THE ESTIMATOR DID NOT CATCH IT is the part worth keeping: a string ensemble is not periodic at ANY lag --
+vibrato and chorus mean `x[i] != x[i+50]` for every `i` -- yet the lag still shows a local correlation maximum,
+the snapped period still agrees with it, and the mean cross-lag step (a test built on the body's MEDIAN step)
+still passes because the average is dominated by the well-behaved majority of the body. Two constraints were
+added to `measureLoopPeriodSource` while chasing this and are kept, because they are necessary even if not
+sufficient: the splice test (`mean |x[i]-x[i-lag]| <= 2 x median |x[i]-x[i-1]|`, which is what refuses a
+decaying transient -- FF6's kick, +231 of the 539 clicking occurrences), and the snap test (the body must be a
+whole number of periods to within 0.2%, and hold at least 32 of them).
+
+SO THE PRECONDITION FOR SWITCHING THE PERIOD MENU ON IS A RENDERED ONE, per row: the row's rendered wrap,
+measured through the real voice, must be no worse than the cartridge's own join. The source-domain statistics
+have now been wrong in both directions on this corpus, and `measureLoopPeriodSource` stays in the library --
+tested, documented, and UNUSED for FF6 -- as the instrument for that increment and for FF4/FF5, where the
+bodies are longer.
+
+### 17.4 THE A/B ON THE FLUTE, WHICH IS THE ROW EVERY FIGURE IS QUOTED AGAINST
+
+`scratch/ff6/flute_wrap_ab.cpp`, the same measurement compiled twice (the pre-change library plus HEAD's headers,
+and the new library), on "118 Gau", articulation 14:
+
+```
+                                        old bank      new bank    the CARTRIDGE's own loop
+row                                     2560 B/160blk 1344 B/84blk 1968 source samples
+loop                                    1540 samples  224 samples  32-sample body
+decoded wrap / body median               0.22x         3.36x        3.29x  (step 9389 / median 2858)
+through the REAL SPU VOICE               2.42x         2.91x        3.29x
+```
+
+THE OLD 0.22x IS THE DEFECT, NOT A CLEAN LOOP, and this is the cleanest statement of it the project has: the old
+loop was 1540 output samples = 34.92 periods of 44.1, i.e. 3.5 samples out of phase, and the step that phase
+slip produces happens to be SMALL -- 0.22x the body's own median step. The new loop's wrap step is 3.36x, which
+IS the cartridge's own join (3.29x), i.e. the new bank splices exactly where the game itself splices. The same
+comparison through the real voice gives 2.91x against the cartridge's 3.29x. **The flute's own cartridge loop
+steps 3.29x its body's median sample step**, so any absolute threshold below about 3.3x flags the cartridge
+itself -- the other half of why four earlier verdicts disagreed with the ear.
+
+Across all 77 song banks the project's own seam probe reads: **old 154 of 3388 (song, articulation) occurrences
+above 4x, worst art 43 at 12.4x and 104.2% of peak; new 308, worst art 41 at 236.8x and 54.7% of peak.** That
+count going UP is not a regression and is not evidence of the opposite either: the metric is amplitude-only, so
+it read the old phase slip as *clean*, and art 41 is the kick, whose own material join the cartridge shares. The
+verdict on this work therefore rests on the structural assertions (17.5) plus the phase comparison above.
+
+### 17.5 ACCEPTANCE, AND WHAT WOULD FAIL IF THIS WERE REVERTED
+
+`tests/ff6_loops.cpp` (20 checks, a committed gate, SKIP without the ROM):
+
+1. every row's start, loop start and end are whole 16-byte blocks (71/71);
+2. every row covers its source's duration and keeps its loop start on a whole-copy boundary at or after the
+   cartridge's own loop point (71/71) -- the truncation bug of section 16.2 fails this;
+3. every looped row's stored rate, loop offset and stored length EQUAL `planExactLoop` re-run from the ROM
+   (44/44) -- this is the wiring check, and a builder that solved correctly then stored something else fails;
+4. the 44 looped rows and 27 one-shots are classified as the library says;
+5. the flute: rate 32000, 1344 bytes, loop offset 1216 bytes, 224-sample loop = 7 whole bodies;
+6. the strings: rate 56000, a loop of exactly ONE source body, at the cartridge's own loop start -- the
+   regression guard for the click the user heard;
+7. the bank is under the old 409152 bytes (371920);
+8. the flute's decoded wrap IS the cartridge's own join (3.36x against 3.29x, within 1.0 ratio), and its
+   rendered wrap is no worse than the cartridge's own join (2.91x against 3.29x).
+
+`ctest --test-dir build-ui` -> **73 of 73 pass** (72 before this round, plus `ff6_loops`), zero warnings; the
+`gate_` tests are green. `scratch/ff6/dump_bank_facts.cpp` independently reports `0 row(s) disagree with the
+plan` against the same solve.
+
+### 17.6 OPEN, WITH NUMBERS
+
+* **FOUR ROWS ARE STILL INFLATED** by the copy menu (section 17.3's table): library rows 14, 20, 26 and 64 are
+  5.2x, 1.9x, 1.6x and 8.6x their old stored size (132608 bytes for the four, against 40112 before), even though
+  the bank is 37232 bytes smaller overall. The fix is the period menu for exactly these rows, and it is blocked
+  on the rendered acceptance test above -- not on the arithmetic, which already solves them at 9168/10048/20544/
+  3312 bytes.
+* **FF4 AND FF5 ARE UNTOUCHED**, by the user's instruction ("hold off, we need to test it with FF6"). Their
+  builders still use `chooseLoopRepeats` + `chooseLoopStartBlock`; the shared solver, the rate fold and the
+  period estimator are ready for them, and FF5's `strings` (a 10240-sample body over ~140 periods) is the row
+  the period menu was designed for.
+* **THE SAMPLE VIEW'S LOOP-START CONTROL** still offers all block positions. Under this build the meaningful
+  starts are the copy boundaries, so the control should snap to those (or to the cartridge's own loop point),
+  which is a UI increment rather than a conversion one.
+

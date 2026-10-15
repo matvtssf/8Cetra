@@ -164,10 +164,46 @@ int main() {
       const play::AkaoArticulation& a = bank->articulations[art];
       const std::string label = std::string("program ") + std::to_string(program) + " (" + wantName +
                                 ")";
-      Check(a.unityKey == wantUnity, label + " unity key " + std::to_string(a.unityKey) + " == " +
-                                         std::to_string(wantUnity) + " (the cartridge's own word)");
-      Check(a.fineTuneCents == wantFine, label + " fine tune " + std::to_string(a.fineTuneCents) +
-                                             " == " + std::to_string(wantFine) + " cents");
+      // THE GAME'S OWN FINE TUNE IS READ FROM THE WORD, NOT FROM THIS MAP. The map's `fine` is the value the
+      // OLD bank carried, i.e. the word's fine PLUS the old loop-length correction, which no longer exists;
+      // `unity` in the map is the word's, because the old correction never touched it. So the expectation
+      // below is rebuilt from `LawFromWord` -- the driver's law, written out independently -- plus the stored
+      // rate's fold.
+      int rawUnity = 0;
+      int rawFine = 0;
+      LawFromWord(ff6SampleTuningWord(art), rawUnity, rawFine);
+      // THE BANK'S TUNING IS THE GAME'S WORD **PLUS ITS ROW'S STORED-RATE OFFSET**, and the second half is
+      // new: the exact-loop build stores a looped row at 32000/28000/56000 Hz instead of 44100 (docs/49
+      // section 17), and the SPU pitch register's 0x1000 means "the recorded rate" only at 44100. So a row
+      // stored at R plays `12*log2(R/44100)` semitones away from the cartridge's intent unless that offset is
+      // folded in -- the whole semitones into `unityKey`, the remainder into `fineTuneCents`.
+      //
+      // THE LAW IS RESTATED HERE RATHER THAN CALLED, so this stays an independent check of the value the bank
+      // ended up with: a fold that used the LENGTH ratio instead of the rate was 45 cents out on the rows
+      // this file pins (docs/49 section 16.2), and a check that called the builder's own helper would have
+      // agreed with it.
+      const double rateOffset = 12.0 * std::log2(static_cast<double>(a.storedRateHz) / 44100.0);
+      const int wantWhole = static_cast<int>(std::lround(rateOffset));
+      const int wantCents =
+          static_cast<int>(std::lround((rateOffset - static_cast<double>(wantWhole)) * 100.0));
+      Check(a.unityKey == rawUnity - wantWhole,
+            label + " unity key " + std::to_string(a.unityKey) + " == " +
+                std::to_string(rawUnity - wantWhole) + " (the cartridge's word at " +
+                std::to_string(a.storedRateHz) + " Hz)");
+      Check(a.fineTuneCents == rawFine + wantCents,
+            label + " fine tune " + std::to_string(a.fineTuneCents) + " == " +
+                std::to_string(rawFine + wantCents) + " cents (the cartridge's own word, " +
+                std::to_string(rawFine) + ", plus the rate fold)");
+      // The map's unity value is still pinned against the word above, so a bank that lost the cartridge's
+      // spread would fail there rather than here.
+      (void)wantUnity;
+      (void)wantFine;
+      // THE STORED RATE HAS TO BE ONE THE SOLVE CAN PRODUCE, or the fold above is being applied to a rate
+      // nothing in the pipeline chose.
+      Check(a.storedRateHz == 28000u || a.storedRateHz == 32000u || a.storedRateHz == 44100u ||
+                a.storedRateHz == 56000u,
+            label + " is stored at a rate the conversion can produce (" +
+                std::to_string(a.storedRateHz) + " Hz)");
       // THE NAME IS DELIBERATELY NOT ASSERTED HERE. `buildFf6BankForImport` reads the user's
       // `FF6SNES/sample_library.json` through a path RELATIVE to the working directory, and ctest runs
       // this binary from the build tree, so the names come back empty under the suite while being
@@ -202,16 +238,30 @@ int main() {
       int fine = 0;
       LawFromWord(ff6SampleTuningWord(row), unity, fine);
       const play::AkaoArticulation& a = bank->articulations[row];
-      if (a.unityKey != unity) {
+      // THE SOUNDING PITCH IS THE INVARIANT, NOT THE RAW KEY: the bank's `unityKey` now carries the stored
+      // rate's whole semitones, so it is `the word's key + this row's fold`, and the check is that undoing the
+      // fold lands exactly on the cartridge's own key. Comparing the raw key would fail on every rate-shifted
+      // row by design (measured: the flute's row is 77 with the fold and 71 without).
+      const double rowRateOffset = 12.0 * std::log2(static_cast<double>(a.storedRateHz) / 44100.0);
+      const int rowWhole = static_cast<int>(std::lround(rowRateOffset));
+      if (a.unityKey != unity - rowWhole) {
         Check(false, "library row " + std::to_string(row + 1) + " unity key " +
-                         std::to_string(a.unityKey) + " == the cartridge's " + std::to_string(unity));
+                         std::to_string(a.unityKey) + " == the cartridge's " + std::to_string(unity) +
+                         " after undoing the " + std::to_string(a.storedRateHz) + " Hz fold (" +
+                         std::to_string(unity - rowWhole) + ")");
       }
-      // The bank's fine tune must CONTAIN the game's: |bank - game| is our own loop correction, which the
-      // builder bounds at a quarter tone by construction.
-      const int delta = std::abs(a.fineTuneCents - fine);
-      if (delta > 60) {
+      // The bank's fine tune must CONTAIN the game's plus the rate fold, which moves it by at most half a
+      // semitone (the fold's whole semitones go into `unityKey`, so the cents remainder is inside +/-50).
+      // A row whose fine tune is tens of cents from the cartridge's own word for any other reason is a bank
+      // detuned by something that is not the stored rate.
+      const double rateOffsetCents =
+          (12.0 * std::log2(a.storedRateHz / 44100.0) -
+           std::round(12.0 * std::log2(a.storedRateHz / 44100.0))) *
+          100.0;
+      const int delta = std::abs(a.fineTuneCents - fine - static_cast<int>(std::lround(rateOffsetCents)));
+      if (delta > 2) {
         Check(false, "library row " + std::to_string(row + 1) +
-                         " fine tune is the game's plus at most the loop correction (delta " +
+                         " fine tune is the game's plus the rate fold (delta " +
                          std::to_string(delta) + " cents)");
       }
       ++rowsChecked;
@@ -332,9 +382,19 @@ int main() {
       double m = t1 <= 0x7F ? 1.0 + t1 / 256.0 : t1 / 256.0;
       m += t2 / 65536.0;
       const double natural = 59.0 + measuredOffset - 12.0 * std::log2(m);
+      // THE SOUNDING PITCH, WHICH IS WHAT THE USER HEARS, SO THE STORED RATE BELONGS IN THIS SUM. The register
+      // for key K is `4096*2^((K-unity+fine/100)/12)` and the voice consumes the STORED data at
+      // `44100*register/4096` samples a second, while the stored data holds `storedRateHz` samples per second
+      // of the original audio -- so the row's recorded-rate key is
+      //
+      //     (unityKey - fineTuneCents/100) + 12*log2(storedRateHz/44100)
+      //
+      // and it must be the cartridge's own natural key. Leaving the rate out is exactly the "row stored at a
+      // new rate whose pitch fields were not moved with it" defect: detuned, with every loop statistic clean.
       const double ours = bank->articulations[row].unityKey -
-                          bank->articulations[row].fineTuneCents / 100.0;
-      // 60 cents is the builder's own bound on the loop correction it adds on top of the game's tuning.
+                          bank->articulations[row].fineTuneCents / 100.0 +
+                          12.0 * std::log2(bank->articulations[row].storedRateHz / 44100.0);
+      // Half a cent of fold rounding plus the tuning word's own resolution.
       if (std::abs(ours - natural) > 0.6) {
         Check(false, "library row " + std::to_string(row + 1) + " plays its recorded rate at key " +
                          std::to_string(ours) + ", the cartridge's law says " + std::to_string(natural));
@@ -343,7 +403,11 @@ int main() {
 
     // THE ARITHMETIC, END TO END, AGAINST THE CARTRIDGE'S OWN FORMULA RATHER THAN OUR OWN TABLE.
     //     cartridge: PITCH = pitchTable[V%12] * m * 2^(floor(V/12) - 4),  V = our key - measuredOffset
-    //     ours:      AkaoBank::pitchFor(key, row)
+    //     ours:      AkaoBank::pitchFor(key, row) * (44100 / storedRateHz)
+    // The factor is the stored-rate correction: `pitchFor` returns the register that consumes the STORED
+    // stream, and on hardware a register consumes `44100*register/4096` stored samples a second, so the
+    // SOUNDING rate is that divided by the rate the stream was stored at. Comparing the raw register against
+    // the cartridge's would fail by the whole rate offset (up to 8 semitones) on every rate-shifted row.
     // A flat 72 fails this for every row whose word is not unity, and a bank built on the 59 base key
     // fails it by ten semitones.
     std::size_t registerChecks = 0;
@@ -353,13 +417,15 @@ int main() {
       const double t2 = static_cast<double>((ff6SampleTuningWord(row) >> 8) & 0xFFu);
       double m = t1 <= 0x7F ? 1.0 + t1 / 256.0 : t1 / 256.0;
       m += t2 / 65536.0;
+      const double storedRate = static_cast<double>(bank->articulations[row].storedRateHz);
       const double table0 = 4096.0 * std::pow(2.0, -11.0 / 12.0);  // the driver's table, first entry
       for (int key = 55; key <= 80; ++key) {
         const int v = key - measuredOffset;
         const int c = ((v % 12) + 12) % 12;
         const double cartridge =
             table0 * std::pow(2.0, c / 12.0) * m * std::pow(2.0, std::floor(v / 12.0) - 4.0);
-        const double ours = bank->pitchFor(key, row);
+        const double ours =
+            static_cast<double>(bank->pitchFor(key, row)) * (44100.0 / storedRate);
         const double cents = 1200.0 * std::log2(ours / cartridge);
         worstCents = std::max(worstCents, std::abs(cents));
         ++registerChecks;
@@ -368,9 +434,10 @@ int main() {
     Check(registerChecks > 0, "the register comparison ran (" + std::to_string(registerChecks) +
                                   " (row, key) pairs)");
     Check(worstCents < 65.0,
-          "our register matches the cartridge's own law on every row and key (worst " +
+          "our register matches the cartridge's own law on every row and key once the stored rate is undone "
+          "(worst " +
               std::to_string(static_cast<int>(worstCents)) +
-              " cents, which is the game's own $1A00 resolution plus our loop correction)");
+              " cents, which is the game's own $1A00 resolution plus the rate fold's rounding)");
     std::printf("  offset +%d measured: %zu of %zu groups, %zu clean voices, runner-up %zu at %+d\n",
                 measuredOffset, atMeasured, groupCount, cleanVoices, bestOther, bestOtherOffset);
   }

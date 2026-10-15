@@ -57,6 +57,16 @@ struct AkaoArticulation {
   std::array<std::uint8_t, 8> adsrFields{};
   int unityKey = 72;           // the key that plays the sample at its natural rate
   int fineTuneCents = 0;       // residual tuning, in cents
+  // THE RATE THIS ARTICULATION'S SAMPLE BYTES ARE STORED AT, in Hz. 44100 (the SPU's own) for every bank
+  // read out of a PSF image and for FF4's and FF5's builds, which resample to it.
+  //
+  // FF6's exact-loop build stores each row at the rate its loop alignment chose -- 32000 when the grid
+  // already allowed it, which is the only case with no resampling at all, and 28000/56000 when the grid
+  // forced the rate to move. The offset from 44100 is FOLDED INTO `unityKey`/`fineTuneCents` (see
+  // `rateTuningShift`), which is what makes the exported record sound right on hardware; this field records
+  // which rate the fold was for, so a report can state it and a check can undo it. It is NOT read by the
+  // player: the register already carries the correction.
+  std::uint32_t storedRateHz = 44100;
 };
 
 // Compose the SPU's 32-bit ADSR register from the eight AKAO rate/mode bytes, as the reference

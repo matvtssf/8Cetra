@@ -17,8 +17,11 @@
 // samples at the source rate, in 7 whole copies.
 #include "akseq/play/loop_alignment.h"
 
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -138,6 +141,94 @@ int main() {
     // of loop. The solver must say so rather than return something plausible.
     const ExactLoopPlan p = planExactLoop(40, 30, 10.0, 32000.0, kMin, kMax, 40);
     check(!p.solved, "a sub-block body is refused, not guessed");
+  }
+
+  std::printf("\n=== the stored rate's tuning offset, which every FF6 row now carries ===\n");
+  {
+    // 44100 is the rate the SPU's pitch register assumes, so it needs no offset at all -- that is the
+    // control, and it is what every bank read out of a PSF image and every FF4/FF5 row keeps.
+    const RateTuningShift none = rateTuningShift(44100.0);
+    check(none.semitones == 0 && none.cents == 0, "44100 needs no tuning offset");
+
+    // THE THREE RATES FF6's SOLVE CAN PRODUCE. The whole semitones go in `unityKey` and the leftover in
+    // `fineTuneCents`, and the two must reconstruct the law `12*log2(R/44100)` to well inside a cent -- a
+    // fold that loses more than that is a detuned bank, which is the defect being avoided.
+    const double rates[] = {32000.0, 28000.0, 56000.0};
+    for (const double rate : rates) {
+      const RateTuningShift shift = rateTuningShift(rate);
+      const double want = 12.0 * std::log2(rate / 44100.0);
+      const double got = static_cast<double>(shift.semitones) + shift.cents / 100.0;
+      std::printf("      rate %5.0f -> unity %+d, cents %+d  (law %+0.3f semitones, folded %+0.3f)\n", rate,
+                  -shift.semitones, shift.cents, want, got);
+      check(std::fabs(got - want) < 0.005, "the fold reconstructs 12*log2(rate/44100) to under half a cent");
+      check(std::fabs(static_cast<double>(shift.cents)) <= 50, "the cents remainder stays inside a semitone");
+    }
+    // THE SIGN, because this fold was once derived from the LENGTH ratio and came out 45 cents wrong
+    // (docs/49 section 16.2). A row stored BELOW 44100 plays sharp uncompensated, so it must be tuned FLAT:
+    // `unityKey` goes UP (a higher unity key is flatter) and the rate's offset is negative.
+    const RateTuningShift low = rateTuningShift(32000.0);
+    check(-low.semitones > 0, "a rate below 44100 raises the unity key, i.e. tunes the row flatter");
+    check(rateTuningShift(56000.0).semitones > 0, "a rate above 44100 lowers the unity key, i.e. sharper");
+  }
+
+  std::printf("\n=== the period is MEASURED, and noise is refused rather than guessed at ===\n");
+  {
+    // A body that is exactly `period` samples of a pseudo-random pattern repeated. The pattern has no
+    // accidental sub-period, so the only lags that correlate are the true period's multiples -- which is
+    // what makes this a test of the estimator rather than of the pattern.
+    const auto periodicBody = [](std::size_t period, std::size_t length) {
+      std::vector<std::int16_t> body(length);
+      std::uint32_t state = 0x12345678u;
+      std::vector<std::int16_t> pattern(period);
+      for (std::size_t i = 0; i < period; ++i) {
+        state = state * 1664525u + 1013904223u;
+        pattern[i] = static_cast<std::int16_t>((state >> 16) & 0x3FFFu) - 8192;
+      }
+      for (std::size_t i = 0; i < length; ++i) body[i] = pattern[i % period];
+      return body;
+    };
+    const std::vector<std::int16_t> p32 = periodicBody(32, 32 * 20);
+    const std::size_t found32 = measureLoopPeriodSource(p32);
+    std::printf("      a 32-sample pattern repeated: measured period %zu\n", found32);
+    check(found32 == 32, "the flute's case: a one-body period is found, not dismissed");
+
+    // 73, NOT 146: the second harmonic correlates just as well, so an estimator that takes the GLOBAL
+    // maximum reports two periods and makes the solver snap the loop to the wrong count.
+    const std::vector<std::int16_t> p73 = periodicBody(73, 73 * 8);
+    const std::size_t found73 = measureLoopPeriodSource(p73);
+    std::printf("      a 73-sample pattern repeated: measured period %zu\n", found73);
+    check(found73 == 73, "a 73-sample period is reported as 73, not as its second harmonic");
+
+    // Noise must come back 0, so a caller cannot be handed a plausible-looking number.
+    std::vector<std::int16_t> noise(2048);
+    std::uint32_t state = 0xC0FFEEu;
+    for (std::size_t i = 0; i < noise.size(); ++i) {
+      state = state * 1664525u + 1013904223u;
+      noise[i] = static_cast<std::int16_t>((state >> 16) & 0x7FFFu) - 16384;
+    }
+    check(measureLoopPeriodSource(noise) == 0, "white noise reports NO period rather than a guess");
+
+    // A DECAYING TRANSIENT MUST BE REFUSED, AND THIS IS THE CASE THAT MADE THE SPLICE TEST NECESSARY. FF6's
+    // kick is a percussive attack plus a decay: it correlates well with itself at every short lag while being
+    // periodic at none, so a correlation-only estimator reported a period and the solver spliced there --
+    // measured on the real bank, that alone took the wrap>=4x count from 154 of 3388 to 539, worst 236.8x.
+    // The body below is white noise under an exponential envelope, which is that shape.
+    std::vector<std::int16_t> transient(2048);
+    state = 0xBADF00Du;
+    for (std::size_t i = 0; i < transient.size(); ++i) {
+      state = state * 1664525u + 1013904223u;
+      const double envelope = std::exp(-3.0 * static_cast<double>(i) / static_cast<double>(transient.size()));
+      transient[i] = static_cast<std::int16_t>(envelope * (static_cast<double>((state >> 16) & 0x3FFFu) - 8192.0));
+    }
+    const std::size_t transientPeriod = measureLoopPeriodSource(transient);
+    std::printf("      a decaying transient: measured period %zu\n", transientPeriod);
+    check(transientPeriod == 0, "a decaying transient reports NO period (the kick's failure mode)");
+
+    std::vector<std::int16_t> tiny(64, 100);
+    check(measureLoopPeriodSource(tiny) == 0, "a body too short to hold two periods is refused");
+
+    std::vector<std::int16_t> flat(2048, 1234);
+    check(measureLoopPeriodSource(flat) == 0, "a near-DC body with no steps is refused");
   }
 
   std::printf("\nchecks: %d passed, %d failed\n", g_checks - g_failures, g_failures);

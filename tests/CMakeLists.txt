@@ -628,6 +628,25 @@ target_compile_definitions(ff6_tuning PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DI
 add_test(NAME ff6_tuning COMMAND ff6_tuning)
 set_tests_properties(ff6_tuning PROPERTIES SKIP_RETURN_CODE 3)
 
+# THE EXACT FF6 LOOP, ON THE BUILT BANK. The user's loop report -- the loop "starts before an actual original
+# loop point" and "on an odd part of the waveform", and the strings "clicking when they play" -- is answered
+# here STRUCTURALLY rather than with another seam statistic, because the project's seam statistic called the
+# old flute loop clean (0.22x) while a listener could see it clicking. It asserts, per row: both ends of the
+# loop on the PSX's 28-sample grid; no material dropped (`storedSamples/storedRate == sourceSamples/32000`);
+# the bank's stored rate, loop offset and length EQUAL a `planExactLoop` re-run from the ROM; the flute's exact
+# 1344-byte / 76-block / 7-copy geometry; the strings row is ONE source body at the cartridge's own loop start,
+# stored at 56000 Hz (the period-menu variant that spliced it on a 50-sample "period" measured 6.1x the body's
+# own step at 52.6% of peak and is what the user heard); and finally the flute rendered through the REAL SPU
+# voice, where the wrap step must be the step the cartridge's own loop makes at the same join -- the one
+# quantity a phase slip moves and an amplitude threshold cannot see. Needs the ROM, so it exits 3 and CTest
+# reports SKIP without it.
+add_executable(ff6_loops ff6_loops.cpp)
+target_link_libraries(ff6_loops PRIVATE akseq_core)
+target_compile_options(ff6_loops PRIVATE $<IF:$<BOOL:${MSVC}>,/W4 /permissive-,-Wall -Wextra -Wpedantic>)
+target_compile_definitions(ff6_loops PRIVATE "AKSEQ_FF6_DIR=\"${CMAKE_SOURCE_DIR}/FF6SNES\"")
+add_test(NAME ff6_loops COMMAND ff6_loops)
+set_tests_properties(ff6_loops PROPERTIES SKIP_RETURN_CODE 3)
+
 # THE SCOPE OF WHAT A ROM IMPORT BUILDS, AND THE QUALITY OF THE LOOPS IN IT. The user's report was that
 # "imported roms are only importing sample libraries from the songs that are opened, and NOT for the entire
 # game" -- measured before the fix, FF5's bank held 9-15 articulations against a 40-row library while FF6's

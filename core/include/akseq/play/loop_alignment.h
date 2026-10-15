@@ -38,6 +38,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace akseq::play {
@@ -59,6 +60,10 @@ struct ExactLoopPlan {
 // The two grids. The PSX repeat address is a 16-byte block; the SPU encodes 28 samples per block.
 inline constexpr std::size_t kPsxSamplesPerBlock = 28;
 inline constexpr double kSnesSourceRate = 32000.0;
+
+// THE RATE THE SPU'S PITCH REGISTER ASSUMES. `chip::spu::kSpuNativeRate` is the authority and this is the
+// same number; it is restated here so the solver and its tuning law stay free of a chip dependency.
+inline constexpr double kPitchRegisterRate = 44100.0;
 
 // 896000 = 32000 * 28: route B's numerator, so `R = 896000 / g` puts both ends on the grid.
 inline constexpr std::size_t kRateNumerator = 896000;
@@ -83,5 +88,42 @@ inline constexpr std::size_t kRateNumerator = 896000;
 // every whole period, and (always) the copy boundaries. Deduplicated and ascending. Exposed so a test can
 // assert the menu rather than trusting the solver's use of it.
 [[nodiscard]] std::vector<std::size_t> exactLoopStartOffsets(std::size_t bodySource, double periodSource);
+
+// THE LOOP BODY'S PERIOD, MEASURED RATHER THAN ASSUMED -- normalized autocorrelation over integer lags.
+//
+// WHY THE SOLVER WANTS IT. The start menu for a loop is every valid SPLICE, and a long body has one per
+// period: FF5's `strings` is 10240 samples over ~140 periods, so its copy menu alone needs a 9x extension
+// where the period grid solves it with none (header above). The period must be a lag the body is really
+// periodic at, so it is measured and then SNAPPED by the solver (`periods = round(body/period)`), which is
+// exactly why the cartridge's own loop is seamless.
+//
+// RETURNS 0 WHEN NOTHING IS PERIODIC ENOUGH, so a caller cannot be handed a plausible-looking number from
+// noise. A candidate must pass TWO tests, and the second one is measured rather than theoretical: a local
+// maximum of the normalized autocorrelation at least `minCorrelation` (and 0.9 of the best lag's), AND a
+// SPLICE TEST -- the mean step across the lag must be no worse than twice the body's own median sample step.
+// The correlation alone is not enough: FF6's kick is a decaying transient, which correlates well with itself
+// at every short lag while being periodic at none, and the first version of this function accepted such a lag
+// and produced a bank whose wrap step was >= 4x the material's own step on 539 of 3388 (song, articulation)
+// occurrences (docs/49 section 17). The splice test is the same yardstick the rendered acceptance check uses.
+[[nodiscard]] std::size_t measureLoopPeriodSource(std::span<const std::int16_t> body,
+                                                  std::size_t minLag = kPsxSamplesPerBlock,
+                                                  double minCorrelation = 0.5);
+
+// A RATE THE SPU'S PITCH REGISTER DOES NOT KNOW ABOUT, AND THE TUNING THAT CANCELS IT.
+//
+// The register's 0x1000 means "the sample plays at its recorded rate" only for a sample stored at the chip's
+// own 44100 Hz, so a row stored at `rateHz` has to be retuned by `12*log2(rateHz/44100)` semitones or it
+// plays at the wrong pitch. This is the law the FF6 wiring was got wrong on once (docs/49 section 16.2): it
+// derived pitch from the LENGTH RATIO instead of the rate and was up to 45 cents out on rows whose length
+// changed for any other reason.
+//
+// The whole semitones go in `unityKey` and the remainder in `fineTuneCents`, which is the pair the
+// articulation record already carries -- so the export path needs no new field to sound right on hardware.
+struct RateTuningShift {
+  int semitones = 0;  // whole semitones: `unityKey` moves by MINUS this
+  int cents = 0;      // the leftover, in cents, ADDED to `fineTuneCents`
+};
+
+[[nodiscard]] RateTuningShift rateTuningShift(double rateHz);
 
 }  // namespace akseq::play
