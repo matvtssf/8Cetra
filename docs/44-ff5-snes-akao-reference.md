@@ -5549,7 +5549,7 @@ song 6  "107 The Battle"     EVOL 25 ->  op EA  ReverbDepth  tick 0   depth 2015
 and the generated table agrees with the **live cartridge**: "The Battle" measures EON 0x43, EVOL 25, EDL 5 on
 the running ROM, and its table row reads `67, 25, 5`. `ctest` 70/70, zero warnings.
 
-### 13.7 A LIVE CAPTURE THAT REFUTED ITS OWN HYPOTHESIS, AND FOUND THE PITCH TRACE INSTEAD
+### 13.7 A LIVE CAPTURE THAT REFUTED ITS OWN HYPOTHESIS, AND THEN REFUTED THE REPLACEMENT TOO
 
 The Battle theme's pitch comparison was blocked on "per-sample base rates at `$FB20`". Taken live
 (`scratch/lead/live_ff5_pitch.py`, Mesen headless, ARAM `memory_type=21`, FF5 ROM booting and playing — the same
@@ -5562,8 +5562,6 @@ $1A00 : first 16 bytes are the documented constant (A0E0 x7 then 0000) -> the tu
         BUT $1A10..$1A1F is NON-ZERO and varies: fa99e81a 7217683c 10871aa4 eabdd67d
 $1AC0 : the per-slot envelope table, live and matching the decoder's fields:
         ffe1 ffe1 ffe0 ffec ffe0 ffe0 ffe0 ffe0 fff2 fff0
-$F600 : EIGHT u16 VALUES THAT TRACK THE MUSIC, e.g. 078C 0A8E 0458 0842 03AC 05EE 032A 0322, and they
-        change every poll (F8FF x8 appears as an all-voices-idle sentinel)
 ```
 
 **`$FB20` IS REFUTED as a static per-sample base-rate table.** A table of ~40 sample rates is small, stable and
@@ -5571,14 +5569,55 @@ mostly distinct against a handful of values; this is 128 words of which 111 are 
 changing between polls — that is live scratch, not a table. Recording the refutation is the point: the address
 should not be proposed as the base-rate source again without a different argument.
 
-**`$F600 + 2v` is the find.** Eight u16 values, one per voice, that change with the music, in a region our decoder
-does not reference at all. If those are the driver's live per-voice pitch registers — and the shape says they are,
-with `F8FF` as the idle sentinel — then the pitch trace the user asked for (*"Do pitch traces in the sequencer,
-compare it to the Battle theme playing back from Mesen 2 MCP"*) is available **as a memory read**, with no audio
-capture needed. **The next measurement is to correlate it against known notes**: play a song with a known melodic
-line, sample `$F600+2v` at the note onsets, and check whether the values are in the S-DSP's 14-bit pitch domain
-(0x1000 = 1.0x playback rate) and proportional to the notated frequencies. That is stated as the next step rather
-than claimed as done, because the values have not yet been tied to notes.
+#### (a) AND THE REPLACEMENT HYPOTHESIS IS REFUTED TOO — `$F600+2v` IS THE ECHO RING, NOT PITCH
+
+The first version of this section proposed `$F600 + 2v` as the driver's live per-voice pitch, on the evidence
+that it holds eight u16 values which change with the music, with `F8FF` looking like an idle sentinel. **That was
+wrong, and it is refuted by a test designed to fail** (`scratch/lead/ff5_voice_pitch.py`).
+
+**The test needs no melody.** If the eight values are pitch registers, then when a voice moves between notes the
+ratio of successive values must be a power of two to the twelfth, so the cents difference between consecutive
+distinct values must cluster on multiples of 100. A pitch register gives nearly 100 %; an arbitrary
+continuously-varying quantity gives the chance rate of about 24 % (12-cent windows cover 24 % of the semitone
+grid). Sampled at maximum rate for 120 s — **2,013,191 samples**:
+
+```
+voice 0: 9444 moves, 2343 on a semitone multiple (24.8 %)
+voice 1: 9418 moves, 2240 (23.8 %)      voice 2: 9421, 2282 (24.2 %)
+voice 3: 9421, 2261 (24.0 %)            voice 4: 9425, 2376 (25.2 %)
+voice 5: 9432, 2356 (25.0 %)            voice 6: 9422, 2323 (24.7 %)
+voice 7: 9417, 2358 (25.0 %)
+OVERALL: 18539 of 75400 moves (24.6 %)   <- chance
+```
+
+**And the values say what the region actually is.** They are near-zero-centred signed quantities changing at
+every sample: `0274 FDEE 0274 FD46 01D2 FC9C 0132 FC4A`, then `FB52 F91C FC20 FA24 FCFC FBB2 FE34 FD5C`. That is
+**digital audio**, and the address arithmetic confirms where: ESA is `$D2` (`$D200`) and EDL is 5, so the echo
+delay line runs `$D200 + 5 x 0x800 = $D200..$FA00` — **`$F600` is inside the echo ring buffer.** The eight u16
+"voices" are just successive samples of the ring read as words.
+
+The `F8FF` sentinel was a coincidence of the audio data, not an idle marker. The lesson is the one this project
+keeps relearning: a field's *shape* looking right is not evidence — test it against the law it must obey, and
+design the test so it can fail.
+
+#### (b) THE PITCH TRACE IS BOUNDED BY THE MCP'S VERB SET, MEASURED
+
+The obvious remaining source is the S-DSP's own per-voice pitch registers. **They cannot be read with this
+fork.** Probed directly against a running instance, while the cartridge played:
+
+```
+list_voices      -> {"ok":false,"error":"invalid command"}
+register_writes  -> {"ok":false,"error":"invalid command"}
+get_state        -> {"ok":true,"result":{"rom_loaded":true,"console_type":0,
+                                          "mode":"free_running","frame_count":71062,"pc":8361054}}
+```
+
+So the verbs are `read_memory`, `write_memory`, `step_frame`, `get_state` and `take_screenshot`, plus the app's
+own tools — **memory reads only, and ARAM is the only address space they reach.** A cartridge-accurate pitch
+trace therefore needs either a driver-disassembly answer (which ARAM zero-page cell mirrors the per-voice pitch,
+the way `dp $5C + 2t + 1` was identified as the per-track SRCN) or a different emulator build. That is the bound,
+stated rather than worked around.
+
 
 
 

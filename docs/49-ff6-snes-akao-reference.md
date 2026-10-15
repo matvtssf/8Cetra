@@ -1497,10 +1497,23 @@ the 3 MiB ROM** -- neither whole nor as its first 64 bytes (programs 0-31) -- an
 data at a fixed offset, and this data has no such copy anywhere.
 
 **The port-write trace (docs/44 §7.3c) is the remaining route, and the MCP cannot take it.** Available verbs
-are `read_memory`, `write_memory`, `step_frame`, `get_state`, `register_writes` (S-DSP registers only),
-`list_voices`, `take_screenshot` and the app's `akseq_*` tools -- **no write-watchpoint and no instruction
-trace.** Observing the CPU's writes to `$2140`-`$2143` needs a debugger breakpoint or a trace-log feature
-this fork does not surface, not another capture of the kind this round ran.
+are `read_memory`, `write_memory`, `step_frame`, `get_state`, `take_screenshot` and the app's `akseq_*` tools --
+**no write-watchpoint and no instruction trace.**
+
+**CORRECTION (measured 2026-10-15): `register_writes` AND `list_voices` ARE NOT AVAILABLE IN THIS FORK.** Both
+were listed in earlier revisions of this section as offering S-DSP registers. Probing a live instance while the
+cartridge played returns, for each:
+
+```
+list_voices      -> {"ok":false,"error":"invalid command"}
+register_writes  -> {"ok":false,"error":"invalid command"}
+get_state        -> {"ok":true,"result":{"rom_loaded":true,"console_type":0,
+                                          "mode":"free_running","frame_count":71062,"pc":8361054}}
+```
+
+So ARAM is the only address space the transport reaches, and any conclusion resting on reading the DSP's own
+registers needs a different emulator build. Recorded because the false verb list sent a round looking for a
+watchpoint through a channel that does not exist (docs/44 §13.7b takes the same measurement from the FF5 side).
 
 **R-6 settles as a PROVEN NEGATIVE for the ROM route:** the envelope is per-program and 103-valued on the
 cartridge, is not the neutral default, and is not a plain ROM copy, so the 71 FF6 articulations keep FF4's
