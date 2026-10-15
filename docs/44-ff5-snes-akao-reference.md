@@ -5577,6 +5577,42 @@ candidates left are the ones this probe deliberately does not exercise:
 search window or the repeat-extension count explains the audible clicks. The window was widened (5.3x -> 1.0x on
 FF5's worst row) and the rendered sweep still shows no click at the loop point.
 
+### 12.10 WHAT ROUND 19 REFUTED, AND THE HONEST STATE OF THIS THREAD
+
+Three more hypotheses were tested and none survives, so they are written down rather than left to be
+re-proposed:
+
+**1. "The player seeds the repeat address differently from the probe, so the app loops somewhere else."**
+REFUTED by reading the call sites: `player.cpp` sets `voice.loop.repeatAddress = art.spuLoop / 16u` at every
+voice-setup site (lines 1871, 2052, 2092, 2181, 2697), which is exactly what the rendered sweep does. The app
+and the probe loop at the same address.
+
+**2. "The note ONSET clicks, because FF6's default envelope is an instant attack (`FF E0`) and a sample that
+does not start at zero therefore steps to full level in one sample."** NOT ESTABLISHED, and the first test of it
+was **confounded**: it asked whether the output reaches near-peak within 64 frames, but 64 frames at 1 kHz is
+more than a whole cycle, so ANY sustained tone reaches near-peak there whatever the envelope did. It flagged 3
+of 44 rows and the flag carries no information. To test this properly the measure has to be the level at the
+FIRST FEW frames against the steady-state level (`out[0]`, `out[1]`, `out[2]`), not the peak within a window
+that contains a cycle.
+
+**3. "The seam ratio, the search window or the repeat count explains the audible clicks."** Already refuted in
+§12.6-12.9 and must not be resurrected: the window was widened (FF5's worst row 5.3x -> 1.0x) and 79 looped rows
+across FF4/FF5/FF6 render with **no** wrap step at or above 4x the body's own median at three pitches.
+
+**THE STATE OF THE EVIDENCE, stated plainly because it matters more than any single number:**
+
+* every loop statistic this document has produced says the three converted banks' loop points are clean;
+* the ONE artifact the user supplied that showed a click train was **the Lead's own bad export** (28.3 Hz
+  measured on it, matching the image exactly — §12.9), not the bank;
+* no other reproduction of an audible click has been obtained.
+
+**So the honest position is that the reported clicking is NOT YET REPRODUCED**, and inventing a fourth mechanism
+without one would be the exact failure mode this thread has already had four times. What is needed is a
+reproduction with a TIME: a song, and roughly when in it, so the passage can be rendered through the player and
+the transient found. `psfinfo --render <file> [out.wav] [seconds] [noloop] [rateHz] [muteMaskHex]` renders
+through the real player and takes a mute mask, so a single track can be isolated, and that is the instrument to
+point at the reported passage once it is named.
+
 ### 12.7 BOTH DRIVERS' SOURCE MATERIAL, MEASURED IN THE SAME UNITS — the user's ear, confirmed
 
 The user, after the FF5 loop work: *"you may need to isolate a single sample and analyze the sample loop, there
