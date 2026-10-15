@@ -532,11 +532,39 @@ explanation does not cover, and it is the analogue of FF6's one-shot gate:
 ```
 
 i.e. a PITCHED note can re-use the sounding voice without a key-on, which is a true slur rather than a tie.
-What sets `$BA|$BB` is **not established**: the driver writes those bytes only at boot (`$0DD8`, `$0DDA`)
-and in the `$17xx` region, and no read of this gate has been traced live. It is therefore NOT used by the
-converter — a conversion built on it would be a guess — and it is recorded here as the one place FF5 could
-still turn out to slur pitched notes after all. **What would decide it:** a live watch of `dp $BA`/`$BB`
-against the note stream in The Silent Beyond's strings, a Mesen trace this round did not take.
+What sets `$BA|$BB` is **not established statically** (the driver writes those bytes only at boot —
+`$0DD8`, `$0DDA` — and in the `$17xx` region).
+
+**SETTLED BY THE MESEN 2 ORACLE: THE GATE NEVER FIRES, in the window measured.** `dp $BA` and `dp $BB` are
+**zero in all 14,000 samples** of a headless Mesen watch of The Silent Beyond, while everything the same
+gate and the same routine use is demonstrably live in the same samples:
+
+| watched byte (page 0) | min | max | what it is |
+|---|---|---|---|
+| `$B9` | 127 | 255 | the per-tick loop's active-voice bitmap — moves, so the loop is running |
+| `$BA` | **0** | **0** | the gate's own bitmap — **never set** |
+| `$BB` | **0** | **0** | the gate's own bitmap — **never set** |
+| `$BF` | 0 | 128 | the voice mask the gate ANDs with — every one of the eight bits |
+| `$CF` | 0 | 241 | the TIE bitmap the key-off gate reads — moves, i.e. ties are happening |
+
+so **`($BA|$BB) & $BF` is nonzero in 0 of 14,000 samples**: the pitched-note key-on suppression is inert in
+this song, and FF5's slurring in it is the tie alone — which the converter already emits. (`KON`/`KOFF` fired
+20/34 bit-writes over the same run, so the music was playing; the run is
+`scratch/lead/ff5_ba_gate_probe.py` → `scratch/lead/ff5_ba_gate_probe.json`.)
+
+WHY PAGE 0 IS THE PAGE IN FORCE, decided by the data rather than by convention: the gate's `AND A,$BF` must
+be the VOICE MASK, `$00BF` is the byte that moves through all eight single bits, and `$01BF` is a constant
+`$FF` — an `$01FF` mask would suppress every key-on in the song, which is not what the cartridge does. The
+tie gates at `$034B`/`$03C6` read the same page's `$00CF`/`$00D0`, which also move. Page 1 is recorded as the
+control: it is a different variable set, constant `$FF` here, which is exactly why reading the wrong page
+would have produced a confident wrong answer.
+
+**THE BOUND, stated rather than implied:** the window is frames 1,826–8,861 of the snapshot's playback
+(≈7,000 emulated frames, ~2 minutes) starting from the `.spc`'s own entry point, not the whole song. What
+makes a zero reading expected for the rest of it as well is static: those two bytes are written only at boot
+and in the `$17xx` region, and nothing else in the driver writes them. A whole-song watch would close the
+bound; nothing in this round's conclusion depends on it, because the converter emits no `0xCC` for FF5 either
+way.
 
 ### 8.3 The notation: all the notes change colour, and the figure overlaps the previous note
 
