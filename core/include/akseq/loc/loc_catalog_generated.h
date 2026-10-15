@@ -11,7 +11,7 @@
 
 namespace akseq::loc {
 
-inline constexpr std::array<Entry, 591> kCatalog = {{
+inline constexpr std::array<Entry, 593> kCatalog = {{
     {"about.build", "Pre-preview development build", "プレビュー前 開発ビルド"},
     {"about.credits", "Akao Sequencer Project", "Akao Sequencer プロジェクト"},
     {"about.description", "Sequencer and sound driver tool for Squaresoft PlayStation, Super Famicom, and NES sound formats (AKAO).", "スクウェアのPlayStation、スーパーファミコン、ファミコン用サウンドフォーマット（AKAO）向けシーケンサー＆サウンドドライバツール。"},
@@ -381,6 +381,8 @@ inline constexpr std::array<Entry, 591> kCatalog = {{
     {"reverb.unit.ms", "ms", "ms"},
     {"sample.list.hint", "click a sample to show it; the keys above show the sample number that serves them", "サンプルをクリックすると表示します。上の鍵には、その鍵を担当するサンプル番号が出ます"},
     {"sample.list.more", "{hidden} more below", "さらに {hidden} 件"},
+    {"sample.loopStart", "Loop start", "ループ開始"},
+    {"sample.loopStart.hint", "where the sample repeats from, in 16-byte SPU blocks (the PSX repeat register's unit; an SPC output mode will count the S-DSP's own unit instead)", "サンプルが繰り返し始める位置。16 バイト単位の SPU ブロック (PSX のリピート レジスタの単位) で指定します。SPC 出力モードでは S-DSP 自身の単位で数えます"},
     {"sample.number", "#{id}", "#{id}"},
     {"sample.repeat", "repeat", "リピート"},
     {"sample.title.info", "Sample {id} — {count} samples, loop {start}..{end}", "サンプル {id} — {count} サンプル、ループ {start}..{end}"},

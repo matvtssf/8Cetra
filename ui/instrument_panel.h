@@ -126,6 +126,10 @@ class InstrumentPanel : public QWidget {
   void auditionRequested(int sampleId, int key, int velocity,
                          const std::array<std::uint8_t, 8>& adsr);
   void auditionStopped();
+  // THE LOOP START MOVED, forwarded from the sample pane's own control. `block` is an SPU 16-byte block index
+  // (PSX rules; see SampleViewPane::setLoopStartBlock for why the unit is the output mode's). The panel does
+  // not own the bank -- the shell does -- so the edit is passed up rather than applied here.
+  void sampleLoopStartEdited(int sampleId, int block);
 
  private:
   void rebuildList();

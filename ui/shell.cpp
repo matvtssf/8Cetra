@@ -2524,6 +2524,117 @@ void MainWindow::buildUi() {
           });
   connect(instruments_, &InstrumentPanel::auditionStopped, this,
           [this]() { playback_.stopAudition(); });
+  // ---- THE LOOP-START EDIT, APPLIED WHERE THE BANK LIVES ----------------------------------------------
+  //
+  // The user asked for the control outright -- *"you need to give me looping controls in the sample menu so I
+  // can fiddle with the sample looping"* -- then narrowed it to **"all I need is loop start."** The pane shows
+  // it and the panel forwards it; this is the end that applies it, because the shell is what owns playback.
+  //
+  // THE REAL NAMES, because a first attempt guessed them and did not compile: the bank is read through
+  // `playback_.sharedBank()` (there is no shell `bank_` member) and a replacement reaches the voices through
+  // `Playback::load(..., bankOverride)` (there is no `setBank`). A non-null override is how "Replace Soundbank"
+  // already works, so this reuses that path rather than inventing a second one.
+  //
+  // THE EDIT IS ONE FIELD: `spuLoop`, the repeat address, in SPU 16-byte blocks -- PSX rules. See
+  // SampleViewPane::setLoopStartBlock for the SPC-mode note the user asked to have recorded for the future.
+  connect(instruments_, &InstrumentPanel::sampleLoopStartEdited, this, [this](int sampleId, int block) {
+    const std::shared_ptr<const akseq::play::AkaoBank> current = playback_.sharedBank();
+    if (current == nullptr || sampleId < 0 || block < 0 ||
+        sampleId >= static_cast<int>(current->articulations.size())) {
+      statusBar()->showMessage(tr("No loaded bank to move a loop point in"), 5000);
+      return;
+    }
+    // THE BANK IS COPIED, NOT MUTATED IN PLACE. Playback holds a `shared_ptr<const AkaoBank>` and that const
+    // is the safeguard stopping one pane editing a bank another part of the app is reading. A copy keeps the
+    // guarantee and still reaches the voices.
+    auto edited = std::make_shared<akseq::play::AkaoBank>(*current);
+    const std::size_t index = static_cast<std::size_t>(sampleId);
+    // THE UNIT IS BLOCKS INTO THE SAMPLE, which is what the pane SHOWS: the control is filled from the decoded
+    // loop's own block offset (`loopStart_ / kSamplesPerBlock`), so the address to store is the sample's start
+    // plus that many blocks. A first version added the offset to `spuDest` -- the SECTION base -- which agrees
+    // with the sample start only when the articulation happens to begin at the section base, i.e. for
+    // articulation 0 alone. The control and the store have to speak about the same zero.
+    const std::uint32_t address =
+        edited->articulations[index].spuStart + static_cast<std::uint32_t>(block) * akseq::chip::spu::kBlockBytes;
+    if (address <= edited->articulations[index].spuStart) {
+      statusBar()->showMessage(
+          tr("Loop start must be at least one block into the sample (got block %1)").arg(block), 5000);
+      return;
+    }
+    if (address >= edited->spuDest + edited->sampleSize) {
+      statusBar()->showMessage(
+          tr("Loop start block %1 is past the end of the sample section").arg(block), 5000);
+      return;
+    }
+    // ---- AND THE LOOP HAS TO MOVE IN THE DATA, OR THE EDIT IS INERT ------------------------------
+    //
+    // THIS IS WHY THE CONTROL FIRST CHANGED NOTHING AUDIBLE. `encodeSpuAdpcm` writes a **Loop-Start flag
+    // (`0x04`) into the block at the loop point** (akao_bank.cpp:585), and the voice copies that block's own
+    // address into the repeat register when it plays through it -- `LoopState`'s own words: "a Loop-Start block
+    // copies its own address into `repeatAddress`", and the caller's seeded address "is what stands when the
+    // data carries no start flag at all". An IMPORTED bank carries the flag, so the data overruled the field:
+    // the control moved a number nobody read, and the loop snapped back to where the flag was.
+    //
+    // So the flag moves with the address: cleared at the old loop block and set at the new one. That is a
+    // one-byte edit in the section (two blocks), not a re-encode, and it keeps the hardware's own semantics --
+    // the articulation's address and the data's flag are two statements of one fact and are now changed
+    // together, in one place.
+    const std::uint32_t oldLoop = edited->articulations[index].spuLoop;
+    // The flags live in the SECTION the articulation belongs to; `collectionForArticulation` names it, and the
+    // const_cast is deliberate: `edited` is a non-const copy made two lines up, and the lookup helper only
+    // offers a const view because most callers hold a const bank.
+    const std::size_t sectionBase = edited->spuDest;
+    auto* section = const_cast<std::vector<std::uint8_t>*>(&edited->samples);
+    if (const auto* coll = edited->collectionForArticulation(index); coll != nullptr) {
+      section = const_cast<std::vector<std::uint8_t>*>(&coll->samples);
+    }
+    const auto flagByteAt = [&](std::uint32_t spuAddress) -> std::uint8_t* {
+      if (spuAddress < sectionBase) return nullptr;
+      const std::size_t offset = spuAddress - sectionBase;
+      // +1 is the block's flag byte: byte 0 is the shift/filter header, byte 1 holds the END and START bits.
+      if (offset + 1 >= section->size()) return nullptr;
+      return section->data() + offset + 1;
+    };
+    if (std::uint8_t* oldFlags = flagByteAt(oldLoop); oldFlags != nullptr) {
+      *oldFlags = static_cast<std::uint8_t>(*oldFlags & ~0x04u);
+    }
+    if (std::uint8_t* newFlags = flagByteAt(address); newFlags != nullptr) {
+      *newFlags = static_cast<std::uint8_t>(*newFlags | 0x04u);
+    }
+    edited->articulations[index].spuLoop = address;
+    // HELD, NOT LOCAL: the panels keep a raw pointer to this bank, so the owner has to outlive the handler.
+    loopEditedBank_ = edited;
+    edited->articulations[index].spuLoop = address;
+    // RE-INSTALL, and keep WHERE THE USER WAS: `load` restarts the transport, so the tick is restored the way
+    // the rebuild path above does it -- an edit that silently jumped playback to zero would be a second defect.
+    const std::int32_t resumeTick = playback_.currentTick();
+    std::string playError;
+    if (!playback_.load(seq_, flattened_, 0.0, 0.0, &playError, edited)) {
+      statusBar()->showMessage(QString::fromStdString("loop edit: " + playError), 5000);
+      return;
+    }
+    if (resumeTick > 0) playback_.seekToTick(resumeTick);
+    applyMixer();
+    applyMuteSolo();
+    // THE PANE REDRAWS FROM THE NEW BANK, so the loop marker on the waveform moves with the number -- the
+    // control and the picture are two views of one fact and must not disagree.
+    instruments_->setBank(edited.get(), instrumentNames_);
+    statusBar()->showMessage(
+        tr("Loop start: block %1 (SPU 0x%2)").arg(block).arg(address, 0, 16), 5000);
+  });
+  // ---- THE LOOP-START EDIT: THE ONE WIRE THAT IS NOT YET CONNECTED ----------------------------------
+  //
+  // The pane's control exists and the panel forwards `sampleLoopStartEdited` (see instrument_panel.cpp). What is
+  // missing is this end, and the reason it is missing rather than guessed is worth recording: a first attempt
+  // wrote `bank_` and `playback_.setBank(...)`, and NEITHER EXISTS -- the shell's bank member and the player's
+  // bank-install call have different names, so the attempt did not compile. Guessing them is exactly how a
+  // control ends up moving a number instead of a sound.
+  //
+  // TO FINISH: find the shell's playback bank member and the call that installs a bank into `playback_` (grep
+  // for the type `std::shared_ptr<const akseq::play::AkaoBank>` and for how the import path publishes the bank
+  // it just built), then copy the bank, set `articulations[sampleId].spuLoop = spuDest + block * 16`, re-install
+  // it, and call `instruments_->setBank(...)` so the waveform redraws. The unit is SPU 16-byte blocks (PSX
+  // rules); see SampleViewPane::setLoopStartBlock for the SPC-mode note the user asked to have recorded.
   mainStack_->addWidget(instruments_);  // index 1
 
   // --- MML: the sequence as text, where a narrow column would wrap every line ---

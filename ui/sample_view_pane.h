@@ -32,6 +32,9 @@
 
 class QLabel;
 class QListWidget;
+class QSpinBox;
+class QPushButton;
+class QCheckBox;
 
 namespace akseq::ui {
 
@@ -86,6 +89,19 @@ class SampleViewPane : public QWidget {
   [[nodiscard]] int loopEnd() const { return loopEnd_; }
   [[nodiscard]] bool loopRepeats() const { return loopRepeats_; }
   [[nodiscard]] int articulationId() const { return articulationId_; }
+
+  // ---- THE LOOP-START CONTROL -------------------------------------------------------------------
+  //
+  // The user, after several rounds of me measuring the loop instead of letting them hear it: *"okay this is a
+  // bit assinine, you need to give me looping controls in the sample menu so I can fiddle with the sample
+  // looping"* and then, narrowing it exactly: **"all I need is loop start."**
+  //
+  // So there is one control, and it is the loop START, in SPU blocks -- 16-byte block addresses are the only
+  // granularity the hardware's repeat register has. Changing it emits `loopStartEdited` with the articulation
+  // and the block index; the CALLER applies it, because this pane holds a const view of the bank and owning
+  // the edit here would mean two writers to one bank.
+  void setLoopStartBlock(int block, bool repeats);
+  [[nodiscard]] int loopStartBlock() const;
   // Why there is no waveform, when there is none. "Empty graph" and "the decode refused" look identical,
   // and the guards here are the kind that are wrong silently — so the reason is carried, not inferred.
   [[nodiscard]] const QString& emptyReason() const { return emptyReason_; }
@@ -103,6 +119,9 @@ class SampleViewPane : public QWidget {
   // The user clicked a sample in the left column. The keyboard then shows that sample's NUMBER on the keys
   // it serves (docs/19 item 4), which is the caller's job: this pane does not know about the keyboard.
   void sampleSelected(int id);
+  // The user moved the loop-start control. `block` is an SPU 16-byte block index. The caller owns the bank,
+  // so it applies this and re-keys playback; the pane only reports the intent.
+  void loopStartEdited(int articulationId, int block);
 
  private:
   void rebuild();
@@ -122,6 +141,11 @@ class SampleViewPane : public QWidget {
   int loopStart_ = -1;
   int loopEnd_ = -1;
   bool loopRepeats_ = false;
+  // The loop-start control. `loopStartSpin_` is null until the pane is built, and it is guarded rather than
+  // assumed because `setLoopStartBlock` is called from `setArticulation` during construction.
+  QSpinBox* loopStartSpin_ = nullptr;
+  QLabel* loopStartLabel_ = nullptr;
+  bool loopStartSyncing_ = false;  // true while the pane writes INTO the control, so it does not echo back
   std::uint32_t sampleStartAddr_ = 0;
   std::uint32_t sampleEndAddr_ = 0;
   // The record's own loop address, kept beside the decoded loop-START address so the waveform can mark both

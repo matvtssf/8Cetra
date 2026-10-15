@@ -251,6 +251,12 @@ InstrumentPanel::InstrumentPanel(const Theme& theme, QWidget* parent) : QWidget(
     updateSummary();
   });
   detailColumn->addWidget(sampleView_);
+  // THE LOOP-START EDIT, PASSED UP RATHER THAN APPLIED. This panel holds a const view of the bank and the
+  // shell owns it, so the panel reports the intent and the shell does the edit -- the same split the pane
+  // documents, kept in one direction so there is exactly one writer to the bank.
+  connect(sampleView_, &SampleViewPane::loopStartEdited, this, [this](int id, int block) {
+    emit sampleLoopStartEdited(id, block);
+  });
 
   // ---- 3. THE ENVELOPE, below the sample view.
   envelope_ = new EnvelopePane(theme_, details);
@@ -369,8 +375,15 @@ void InstrumentPanel::setBank(const akseq::play::AkaoBank* bank,
   // view's (docs/19 item 4), so there is no `setCurrentRow(0)` to select the first sample for it as there is
   // for the instrument list — and without this the tab would open with no waveform, no envelope and no
   // number on any key. `showSample` on the first row is what the instrument list already does implicitly.
-  if (tab_ == 1 && currentSampleId_ < 0 && !model_.samples.empty()) {
-    showSample(model_.samples.front().id);
+  //
+  // IT RE-SHOWS THE **CURRENT** SAMPLE, not only the first one, and that is the fix for "I need to see the loop
+  // line move when I change the loop": this function used to fire only while nothing was selected, so a bank
+  // replaced under an already-selected sample (which is exactly what a loop edit does) left the waveform pane
+  // drawing the PREVIOUS bank's decode and its old loop marker. Re-showing re-decodes through the new bank, so
+  // the marker and the control are reading the same bank again.
+  if (tab_ == 1 && !model_.samples.empty()) {
+    const int wanted = currentSampleId_ >= 0 ? currentSampleId_ : model_.samples.front().id;
+    showSample(wanted);
   }
 }
 

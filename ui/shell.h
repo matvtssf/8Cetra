@@ -489,6 +489,13 @@ class MainWindow : public QMainWindow {
   // is the PSF folder -- measured: it resolved to .../FF7PSF, so a snapshot lookup through it found
   // nothing and the fallback silently did not fire.
   std::filesystem::path snesRomFolder_;
+  // THE BANK THE LOOP-START CONTROL IS EDITING, held here because the panel and the pane keep a RAW POINTER to
+  // it (`InstrumentPanel::setBank(const AkaoBank*)`). A local `shared_ptr` inside the edit handler freed the
+  // bank the moment the handler returned, so the pane then decoded from freed memory -- which is what "the
+  // waveform disappears when I change the loop" was. The owner lives here, so the pointer the panels hold stays
+  // valid. This is shell.h, so the type is spelled out with a forward declaration above it rather than an
+  // include; see the `akao_bank.h` include at the top of this header.
+  std::shared_ptr<const akseq::play::AkaoBank> loopEditedBank_;
   // THE SOURCE A SONG WAS OPENED FROM, for the "[source] title" subtitle. Empty falls back to the song's
   // own title, which is what the old code always used -- and that produced "[The Battle] The Battle".
   QString songSourceLabel_;

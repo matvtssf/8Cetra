@@ -285,6 +285,8 @@ keyboard.one.to.one = in this driver each track sounds on its own channel
 pane.samples = SAMPLES
 #. The heading over the sample list, which now lives in the left column of the SAMPLE VIEW pane.
 sample.list.hint = click a sample to show it; the keys above show the sample number that serves them
+sample.loopStart = Loop start
+sample.loopStart.hint = where the sample repeats from, in 16-byte SPU blocks (the PSX repeat register's unit; an SPC output mode will count the S-DSP's own unit instead)
 sample.list.more = {hidden} more below
 #. Shown when the pane cannot hold every sample the bank has.
 sample.number = #{id}

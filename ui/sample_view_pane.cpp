@@ -9,6 +9,7 @@
 #include <QListWidgetItem>
 #include <QPainter>
 #include <QPainterPath>
+#include <QSpinBox>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -117,6 +118,38 @@ SampleViewPane::SampleViewPane(const Theme& theme, QWidget* parent) : QWidget(pa
   metadata_->setWordWrap(true);
   metadata_->setFont(theme_.uiFont(-1));
   waveColumn->addWidget(metadata_);
+
+  // ---- THE LOOP-START CONTROL, UNDER THE METADATA IT BELONGS WITH ------------------------------
+  //
+  // The user: *"you need to give me looping controls in the sample menu so I can fiddle with the sample
+  // looping"*, then narrowed to **"all I need is loop start."** One row: a label and a spin box holding the
+  // repeat address in SPU 16-byte blocks, which is the only granularity the hardware's register has. The
+  // waveform above it already marks the loop, so the control and the picture move together.
+  {
+    auto* loopRow = new QHBoxLayout();
+    loopRow->setContentsMargins(0, 0, 0, 0);
+    loopRow->setSpacing(metrics::kPad);
+    loopStartLabel_ = new QLabel(this);
+    loopStartLabel_->setObjectName(QStringLiteral("sampleLoopStartLabel"));
+    loopStartLabel_->setText(QString::fromStdString(akseq::loc::tr("sample.loopStart")));
+    loopStartLabel_->setFont(theme_.uiFont(-1));
+    loopRow->addWidget(loopStartLabel_);
+    loopStartSpin_ = new QSpinBox(this);
+    loopStartSpin_->setObjectName(QStringLiteral("sampleLoopStart"));
+    loopStartSpin_->setRange(0, 65535);
+    loopStartSpin_->setKeyboardTracking(false);
+    loopStartSpin_->setToolTip(QString::fromStdString(akseq::loc::tr("sample.loopStart.hint")));
+    loopRow->addWidget(loopStartSpin_);
+    // WRITTEN FROM INSIDE `setArticulation`, so the pane must not treat its own update as the user's edit --
+    // without the guard, selecting a sample would emit an edit for the value it had just read.
+    QObject::connect(loopStartSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this,
+                     [this](int block) {
+                       if (loopStartSyncing_) return;
+                       emit loopStartEdited(articulationId_, block);
+                     });
+    loopRow->addStretch(1);
+    waveColumn->addLayout(loopRow);
+  }
   row->addLayout(waveColumn, 1);
 
   auto* listColumn = new QVBoxLayout();
@@ -268,6 +301,34 @@ int SampleViewPane::listHeight() const { return list_ == nullptr ? 0 : list_->he
 int SampleViewPane::waveWidth() const { return wave_ == nullptr ? 0 : wave_->width(); }
 
 int SampleViewPane::waveHeight() const { return wave_ == nullptr ? 0 : wave_->height(); }
+
+// ---- THE LOOP-START CONTROL, AND THE UNIT IT SPEAKS ----------------------------------------------
+//
+// THE UNIT IS DRIVER-DEPENDENT, AND THAT IS A REQUIREMENT RATHER THAN AN IMPLEMENTATION DETAIL. In PSX output
+// mode the repeat address is a PSX SPU address whose granularity is a 16-byte block, so this control counts
+// BLOCKS. When an SPC output mode arrives it must count what the S-DSP's own repeat register counts, which is
+// not the same quantity or the same range -- the S-DSP loops on its own address units and its samples are BRR
+// blocks with their own alignment. **The user's instruction: "the loop needs to follow PSX rules when in PSX
+// mode, and SPC rules when in SPC mode, that needs to be noted. Currently we are not using an SPC output mode
+// YET but that will change in the future."**
+//
+// So this control is built for the ONE output mode that exists (see `AkaoBank`'s PSX SPU model) and the switch
+// belongs where the mode is known: when the SPC writer lands, this setter takes the mode's unit and range
+// rather than gaining a second control, so there cannot be two loop numbers that disagree.
+int SampleViewPane::loopStartBlock() const {
+  return loopStartSpin_ != nullptr ? loopStartSpin_->value() : -1;
+}
+
+void SampleViewPane::setLoopStartBlock(int block, bool repeats) {
+  if (loopStartSpin_ == nullptr) return;
+  loopStartSyncing_ = true;
+  loopStartSpin_->setValue(std::max(0, block));
+  // A ONE-SHOT HAS NO LOOP POINT TO MOVE: its record still carries an address (FF4's build sets it equal to
+  // the start), so the control would offer an edit that means nothing. Disabled rather than hidden, so the
+  // number stays visible as the fact it is.
+  loopStartSpin_->setEnabled(repeats);
+  loopStartSyncing_ = false;
+}
 
 void SampleViewPane::setBank(const akseq::play::AkaoBank* bank) {
   bank_ = bank;
@@ -454,6 +515,13 @@ void SampleViewPane::rebuild() {
     // range printed as `start..start` - "0..0" for anything looping from its first block.
     loopEnd_ = static_cast<int>(samples_.size());
   }
+  // SHOW THE LOOP START IN THE CONTROL, in the unit the control speaks: PSX SPU blocks. `loopStart_` is a
+  // SAMPLE index (it comes from the decoded blocks), so the conversion is explicit rather than implied -- and
+  // it is the one place a driver's unit is turned into a number a person edits.
+  setLoopStartBlock(loopStart_ >= 0
+                        ? loopStart_ / static_cast<int>(akseq::chip::spu::kSamplesPerBlock)
+                        : 0,
+                    loopRepeats_);
 
   // ONE sentence with its numbers as placeholders, not a composed line. The loop range and the sample
   // count belong to the same statement, so a translator has to be able to reorder them as a unit

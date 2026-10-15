@@ -240,6 +240,8 @@ keyboard.one.to.one = このドライバーでは、各トラックがそれぞ�
 # --- サンプル表示内のサンプル一覧 ---------------------------------------------------------------
 pane.samples = サンプル一覧
 sample.list.hint = サンプルをクリックすると表示します。上の鍵には、その鍵を担当するサンプル番号が出ます
+sample.loopStart = ループ開始
+sample.loopStart.hint = サンプルが繰り返し始める位置。16 バイト単位の SPU ブロック (PSX のリピート レジスタの単位) で指定します。SPC 出力モードでは S-DSP 自身の単位で数えます
 sample.list.more = さらに {hidden} 件
 sample.number = #{id}
 
