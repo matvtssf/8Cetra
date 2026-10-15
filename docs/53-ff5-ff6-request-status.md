@@ -606,6 +606,23 @@ first (the first drew 766 — a single-shot check would have passed); and after 
 `noteBoxFor()` — the function that draws the notes — a temporary probe colour in `theme_.slurCurve` counted
 **53,919 pixels on a track with 383 spans against 16 on a control track with 0 spans.**
 
+**AND THE FIGURE IS NOW A NUMBER THE SHIPPED PATH PRINTS.** That arc failure is the reason: the notation is
+the one pane a screenshot cannot settle alone (a mid-range track's notes sit below the pane's default
+vertical scroll, so a correct pane screenshots as an empty grid) and the debug seam wedges on this exact page
+(§8.4), so `--report` is the only channel left. `noteOrderReport` now counts the figure it draws, and the
+counts agree with the independent core census (`scratch/lead/slur_layout_census.exe`), which is two paths
+measuring the same thing:
+
+| song, track | drawn | `inSlur` | `slurredInto` (arcs) | `heldInto` (tie) | the report's own verdict |
+|---|---|---|---|---|---|
+| FF6 `119 The Serpent Trench` t2 | 384 | 384 | **383** | 0 | arcs are drawn for those notes |
+| FF6 `119` t1 | 28 | 2 | 0 | 2 | held notes only |
+| FF5 `218 The Silent Beyond` t5 | — | 116 | 0 | **116** | held notes only: FF5's tie form, no Onset to bend |
+| FF7 `120 Still More Fighting` t4 | 491 | 40 | **18** | 4 | arcs are drawn for those notes |
+
+The FF6 row is the one to read first: 383 arcs on 384 notes is the single `$E4` run the census found on that
+track, now visible from the CLI without a screenshot and without the seam.
+
 **LOOKED AT, on the current sources**, with the pane's vertical scroll fitted (`zoomPianoRollV=0.30` in a
 private settings file — the app resolves `akseq-settings.txt` CWD-relatively and reads the newest candidate,
 so the user's own file was never touched):

@@ -715,6 +715,32 @@ std::string PianoRollView::noteOrderReport() const {
     drawn.push_back(&note);
   }
   out += " selectedTrack=" + std::to_string(selectedTrack_) + " drawn=" + std::to_string(drawn.size());
+
+  // ---- THE SLUR FIGURE, AS A NUMBER ------------------------------------------------------------------
+  //
+  // The user's request has a display half ("all the notes should change colour ... overlapping the previous
+  // note"), and the only way this report can speak to it is by counting the figure it draws. It earns its
+  // place because the notation is the one pane a screenshot cannot settle alone: the notes of a mid-range
+  // track sit BELOW the pane's default vertical scroll, so a correct pane screenshots as an empty grid
+  // (measured, and the reason the shots for this round needed `zoomPianoRollV=0.30`), and the debug seam
+  // wedges on this exact page (docs/53 s8.4) so `akseq_ui_state` cannot be asked. `--report` can.
+  //
+  // What the numbers mean: `inSlur` is the set that changes colour; `slurredInto` is the set that carries an
+  // arc (`0xCC` spans, FF6's converted runs and FF7's own slurs); `heldInto` is the TIE continuations, which
+  // is FF5's slur form and has no arc because a tie has no Onset to bend. A track with no slur reads 0/0/0.
+  {
+    std::size_t inSlur = 0, slurredInto = 0, heldInto = 0;
+    for (const akseq::view::NoteRect* note : drawn) {
+      if (note->inSlur) ++inSlur;
+      if (note->slurredInto) ++slurredInto;
+      if (note->heldInto) ++heldInto;
+    }
+    out += " | slur figure: inSlur=" + std::to_string(inSlur) +
+           " slurredInto=" + std::to_string(slurredInto) + " heldInto=" + std::to_string(heldInto) +
+           (slurredInto > 0 ? " -> arcs are drawn for those notes"
+                            : (heldInto > 0 ? " -> held notes only: FF5's tie form, no Onset to bend"
+                                            : " -> no slur in the drawn track"));
+  }
   const std::size_t n = std::min<std::size_t>(drawn.size(), 8);
   out += " | first " + std::to_string(n) + ":";
   for (std::size_t i = 0; i < n; ++i) {
