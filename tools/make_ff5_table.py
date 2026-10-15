@@ -36,7 +36,22 @@ snaps = sorted(glob.glob(os.path.join(D, '*.spc')))
 songs = []
 for f in snaps:
     name = os.path.basename(f)
-    a = open(f, 'rb').read()[0x100:0x10100]
+    raw = open(f, 'rb').read()
+    a = raw[0x100:0x10100]
+    # THE DSP REGISTER FILE, which is what tells the loader whether this song's echo was ON, how loud,
+    # and at what delay. A `.spc` is header, then ARAM, then the DSP's 128 registers, so EON ($4D),
+    # EVOL_L/R ($2C/$3C) and EDL ($7D) sit at 0x10100 + those offsets.
+    #
+    # WHY THE TABLE NEEDS THEM. `buildFf5SpcFromRom` synthesises the `.spc` a ROM song would have had,
+    # and it cannot invent a per-song echo: without these fields it wrote one corpus default and every
+    # ROM song imported at the same 25 % wet. MEASURED across the corpus: EON is 0 in 12 of 68 songs
+    # and non-zero in 56, and EVOL ranges over 20, 25, 35, 37, 40, 42, 45, 50, 60 -- so a single
+    # default is wrong for most songs in one direction or the other. "The Battle" is EVOL 25 -> depth
+    # 2015, "Fate in Haze" is EVOL 60 -> 4837.
+    dsp = raw[0x10100:0x10180] if len(raw) >= 0x10180 else b''
+    eon = dsp[0x4D] if len(dsp) > 0x4D else 0
+    evol = max(dsp[0x2C], dsp[0x3C]) if len(dsp) > 0x3C else 0
+    edl = dsp[0x7D] if len(dsp) > 0x7D else 0
     ptrs = [a[0x0C + 2 * t] | (a[0x0D + 2 * t] << 8) for t in range(8)]
     live = [p for p in ptrs if 0x0200 <= p < 0xD200]
     if not live:
@@ -109,6 +124,8 @@ for f in snaps:
         # not, which is exactly the pattern measured: 20 of 67 matched with a shared driver image.
         "zp": bytes(a[0x0000:0x0100]),
         "lo": cap_lo, "data": bytes(a[cap_lo:lo + ext]), "ext": (lo + ext) - cap_lo,
+        # THE SONG'S OWN ECHO STATE, from its captured DSP block (see the read at the top of this loop).
+        "eon": eon, "evol": evol, "edl": edl,
     })
 
 print("songs: %d" % len(songs))
@@ -193,6 +210,13 @@ w("  std::array<std::uint16_t, 8> trackPointers{};  // written to dp $0C by the 
 w("  std::uint8_t directoryIndex = 0;               // into kFf5SampleDirectories")
 w("  std::uint32_t zeroPageOffset = 0;              // into kFf5ZeroPages")
 w("  std::uint32_t lowPatchIndex = 0;               // into kFf5LowPatches")
+w("  // THE SONG'S OWN ECHO STATE, captured from the DSP register file of the snapshot it came from.")
+w("  // `buildFf5SpcFromRom` writes these into the synthesised image so a ROM import carries the echo")
+w("  // the cartridge had: EON is the per-voice routing mask, EVOL the wet amount (0..127) and EDL the")
+w("  // delay-line length in 16 ms units. Without them every ROM song imported at one corpus default.")
+w("  std::uint8_t echoOn = 0;      // EON, DSP $4D")
+w("  std::uint8_t echoVolume = 0;  // EVOL, the louder of DSP $2C/$3C")
+w("  std::uint8_t echoDelay = 0;   // EDL, DSP $7D, in 16 ms units")
 w("};")
 w("")
 w("// The zero page is PER-SONG runtime state rather than shared code: it holds the driver's working")
@@ -272,7 +296,8 @@ for i, s in enumerate(songs):
     ptr_text = ', '.join('0x%04Xu' % p for p in s["ptrs"])
     esc = s["title"].replace('\\', '\\\\').replace('"', '\\"')
     w(f'    {{{s["id"]}, "{esc}", 0x{s["lo"]:04X}u, {offsets[i]}u, {s["ext"]}u, '
-      f'{{{ptr_text}}}, {s["directoryIndex"]}, {i}, {i}}},')
+      f'{{{ptr_text}}}, {s["directoryIndex"]}, {i}, {i}, '
+      f'{s["eon"]}, {s["evol"]}, {s["edl"]}}},')
 w("}};")
 w("")
 w("}  // namespace akseq::codec::snes")

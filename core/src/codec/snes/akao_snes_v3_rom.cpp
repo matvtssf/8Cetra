@@ -188,13 +188,26 @@ base::Result<std::vector<std::uint8_t>> buildFf5SpcFromRom(std::span<const std::
                   "a .spc is the header, then ARAM, then the DSP register file");
     spc[kDsp + 0x5D] = 0x1B;  // DIR  -> ARAM $1B00, where the sample directory was copied above
     spc[kDsp + 0x6D] = 0xD2;  // ESA  -> the echo ring's start page
-    spc[kDsp + 0x7D] = 0x05;  // EDL  -> the echo ring's length
     spc[kDsp + 0x0C] = 0x7F;  // MVOL_L, the driver's own full-scale master volume
     spc[kDsp + 0x1C] = 0x7F;  // MVOL_R
-    spc[kDsp + 0x2C] = 0x20;  // EVOL_L -> typical echo volume
-    spc[kDsp + 0x3C] = 0x20;  // EVOL_R
-    spc[kDsp + 0x4D] = 0xFF;  // EON    -> all 8 channels routed to echo by default
-    spc[kDsp + 0x0D] = 100;   // EFB    -> 100/127 standard feedback
+    // ---- THE SONG'S OWN ECHO, FROM ITS SNAPSHOT, NOT A CORPUS DEFAULT ------------------------------
+    //
+    // THIS BLOCK USED TO WRITE ONE DEFAULT FOR EVERY SONG -- EDL 5, EVOL 0x20, EON 0xFF, EFB 100 -- and
+    // the consequence was measurable: every ROM-imported FF5 song came out at depth 2580 of 10240, 25.2 %
+    // wet, whatever the cartridge did. The user's "The Battle" is EVOL 25 (depth 2015) and "Fate in Haze"
+    // is EVOL 60 (depth 4837), so the default was wrong for both, in opposite directions. The comment
+    // above used to justify the zeros by saying the echo registers are runtime state that cannot be
+    // copied from another song -- which is true, and was the reason to CAPTURE them per song rather than
+    // to ship a constant. `tools/make_ff5_table.py` now reads EON ($4D), EVOL ($2C/$3C) and EDL ($7D) out
+    // of each snapshot's DSP file and the table carries them (Ff5RomSong::echoOn/echoVolume/echoDelay).
+    //
+    // VERIFIED on the live cartridge: "The Battle" measures EON 0x43, EVOL 25, EDL 5, and the table row
+    // for song 107 reads 67, 25, 5 -- the capture and the generator agree.
+    spc[kDsp + 0x7D] = static_cast<std::uint8_t>(song.echoDelay & 0x0F);   // EDL, 16 ms units
+    spc[kDsp + 0x2C] = song.echoVolume;                                     // EVOL_L
+    spc[kDsp + 0x3C] = song.echoVolume;                                     // EVOL_R
+    spc[kDsp + 0x4D] = song.echoOn;                                         // EON, the routing mask
+    spc[kDsp + 0x0D] = 100;                                                 // EFB, 100/127 in all 68
   }
 
   base::Result<std::vector<std::uint8_t>> out;
