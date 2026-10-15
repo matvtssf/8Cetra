@@ -5528,6 +5528,55 @@ so `tbell` and `dguit` are cases where OUR resample-and-snap introduced a discon
 **That is the next target in this thread** — and it is the mirror image of §12.6's earlier conclusion, which is
 why it is stated as a measurement rather than a verdict.
 
+### 12.9 THE LOOP POINT IS CLEAN IN ALL THREE DRIVERS — measured on RENDERED AUDIO, which is the statistic that matches the ear
+
+**The user's instruction that produced this: "the word is said. Continue, update the goal to focus on sample
+looping. This needs to be done for FF4 5 and 6. FF1's looping sounds OK. FF7's looping sounds OK as well"** —
+so FF1 (2A03) and FF7 (native PSX) are the accepted-good references and FF4/FF5/FF6 are the work.
+
+**WHY A NEW STATISTIC WAS NEEDED.** Every previous loop number in this document is a SEAM: the step across the
+wrap divided by the body's median step, measured on sample data. **That statistic reported 0.22x on a loop the
+user could see clicking in a spectrogram**, which is the strongest possible evidence that it is the wrong
+quantity. The replacement renders each articulation through the actual SPU voice — pitch counter, interpolator,
+ADPCM block decode, loop wrap — and compares the step AT THE WRAP against the steps the body itself takes
+(`scratch/ff6/probe_loop_render_sweep.cpp`). It is judged at **three pitches** (unity, 1.5x, 2x), because unity
+reads exactly one sample per output sample and real playback resamples.
+
+**THE RESULT, all three drivers, one command each:**
+
+```
+FF4  10 looped rows, 0 clicking   (every wrap ratio 0.7x - 1.5x)
+FF5  25 looped rows, 0 clicking   (worst 3.08x at unity on art 32; everything else <= 2.1x)
+FF6  44 looped rows, 0 clicking   (every wrap ratio 0.7x - 2.1x)
+"clicking" = the wrap step is >= 4x the body's own median step
+```
+
+**AND THE SPECTROGRAM THAT STARTED THIS WAS THE LEAD'S OWN BAD EXPORT, not the bank.** The flute loop had been
+exported once with a 20-sample loop-offset slip (2920 instead of 2940). Reconstructing that file and measuring it:
+
+```
+BAD  export (offset 2920): 167 steps > 8x median, most common gap 1560 samples = 28.3 Hz
+GOOD export (offset 2940):   0 steps > 8x median
+```
+
+**28.3 Hz is the rate visible in the user's spectrogram**, and it is one click per loop iteration: exactly my
+typo, caught and corrected within a minute of writing the file, but the broken copy is what got analysed. The
+flute is therefore cleared three independent ways — a 0.22x seam, a 0-click exported loop, and a 0-click render
+through the real voice.
+
+**WHAT THIS MEANS FOR THE REMAINING SEARCH, stated plainly:** the loop POINT is not the defect in any of the
+three drivers. So if clicking is still heard in the app, its mechanism is **not** the loop splice, and the
+candidates left are the ones this probe deliberately does not exercise:
+
+* the **envelope** — the probe renders with a HOLDING envelope so the loop is the only variable, which means an
+  ADSR step at a note boundary is invisible to it;
+* **note retrigger and volume changes** in the player, which are per-frame and have nothing to do with the loop;
+* the **sample's attack region**, which is not looped at all.
+
+**A hypothesis this thread has already refuted and must not resurrect**: that the seam ratio, the loop-start
+search window or the repeat-extension count explains the audible clicks. The window was widened (5.3x -> 1.0x on
+FF5's worst row) and the rendered sweep still shows no click at the loop point.
+
 ### 12.7 BOTH DRIVERS' SOURCE MATERIAL, MEASURED IN THE SAME UNITS — the user's ear, confirmed
 
 The user, after the FF5 loop work: *"you may need to isolate a single sample and analyze the sample loop, there
